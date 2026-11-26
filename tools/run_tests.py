@@ -56,6 +56,7 @@ GATE_MODULES = (
     "tests.test_exception_taxonomy",
     "tests.test_static_quality_gate",
     "tests.test_runtime_dependency_contract",
+    "tests.test_qt_widget_cleanup",
 )
 # Unit / Simulation 不发现门禁模块，因此测试前单独执行一次。
 STATIC_PRE_CHECK_MODULES = (
@@ -66,12 +67,12 @@ LAYERS = ("offline", "unit", "simulation", "ui", "integration", "hardware")
 # pytest 会收集没有 __init__.py 的目录，因此硬件测试必须显式排除。
 PARALLEL_EXCLUSIONS = (
     "tests/hardware",
-    "tests/integration/test_gui_two_phase_flow.py",
+    "tests/integration",
     "tests/test_static_quality_gate.py",
+    "tests/test_exception_taxonomy.py",
 )
-# 并行完成后串行补跑：Qt 可能终止 worker 进程，静态扫描是全局基线检查。
+# 全局扫描单独补跑；接线模块始终各用一个进程。
 PARALLEL_SERIAL_MODULES = (
-    "tests.integration.test_gui_two_phase_flow",
     "tests.test_static_quality_gate",
     "tests.test_exception_taxonomy",
 )
@@ -103,6 +104,36 @@ def discover_arguments(directory: str, top_level: bool = False) -> tuple[str, ..
     if top_level:
         arguments += ["-t", "."]
     return (*arguments, "-p", "test_*.py", "-v")
+
+
+def root_test_modules() -> tuple[str, ...]:
+    """返回 ``tests/`` 根目录下的测试模块名（按名字排序）。
+
+    全量验证按目录分进程执行：根目录的模块单独一次，子目录各自一次。这样可以在
+    文件系统增删测试时自动跟上，不需要维护第二份模块清单。
+    """
+    tests_directory = PROJECT_ROOT / "tests"
+    return tuple(
+        f"tests.{path.stem}"
+        for path in sorted(tests_directory.glob("test_*.py"))
+    )
+
+
+def integration_module_steps() -> tuple[Step, ...]:
+    """接线测试按模块分进程执行。
+
+    同进程连续运行接线模块曾触发 Windows 原生访问冲突（``0xC0000005``）。
+    独立进程隔离模块间的 Qt 状态，不把原生崩溃解释成测试通过。
+    """
+    directory = PROJECT_ROOT / "tests" / "integration"
+    modules = (
+        ".".join(path.relative_to(PROJECT_ROOT).with_suffix("").parts)
+        for path in sorted(directory.rglob("test_*.py"))
+    )
+    return tuple(
+        Step(f"接线测试（{module}）", unit_arguments(module))
+        for module in modules
+    )
 
 
 def parallel_arguments(workers: int = 0) -> tuple[str, ...]:
@@ -140,21 +171,21 @@ def build_plan(
         steps.append(Step("表现层测试", discover_arguments("tests/ui", top_level=True)))
     elif layer == "integration":
         steps.append(Step("表现层测试", discover_arguments("tests/ui", top_level=True)))
-        steps.append(Step("接线测试", discover_arguments("tests/integration", top_level=True)))
+        steps.extend(integration_module_steps())
     elif layer == "hardware":
         steps.append(Step("硬件冒烟", discover_arguments(HARDWARE_DIRECTORY)))
     elif parallel:
         steps.append(Step("并行离线测试", parallel_arguments(workers)))
         steps.append(Step("串行补跑", unit_arguments(*PARALLEL_SERIAL_MODULES)))
+        steps.extend(integration_module_steps())
     else:
-        # 全量也以仓库根为顶层目录。若只给 ``-s tests``，unittest 会把
-        # ``tests/integration`` 导入成 ``integration.*``，而测试文件内部又导入
-        # ``tests.integration.*``；同名模块的两份副本会让 Qt 线程/单例状态错位
-        # （``test_previous_step_returns_to_the_connection_page`` 曾在第二次扫描
-        # 的 ``worker.wait()`` 处 access violation）。
         steps.append(
-            Step("全量离线测试", discover_arguments("tests", top_level=True))
+            Step("全量离线测试（根目录模块）", unit_arguments(*root_test_modules()))
         )
+        steps.append(Step("单元测试", discover_arguments("tests/unit")))
+        steps.append(Step("仿真测试", discover_arguments("tests/simulation")))
+        steps.append(Step("表现层测试", discover_arguments("tests/ui", top_level=True)))
+        steps.extend(integration_module_steps())
     return tuple(steps)
 
 
@@ -260,6 +291,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="直接传给 unittest 的参数，例如 discover -s tests -v",
     )
     arguments = parser.parse_args(raw)
+    if arguments.unittest_arguments[:1] == ["--"]:
+        del arguments.unittest_arguments[0]
 
     supported, detail = python_version_supported()
     if not supported:

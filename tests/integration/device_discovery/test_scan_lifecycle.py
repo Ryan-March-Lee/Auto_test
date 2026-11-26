@@ -5,7 +5,9 @@
 网络的开发机上扫描器必须默认走模拟数据。
 """
 
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
@@ -17,6 +19,7 @@ from infrastructure.discovery.instrument_discovery import (
     InstrumentDiscoveryError,
     build_scanner,
 )
+from infrastructure.filesystem.paths import PathService
 from infrastructure.persistence.instrument_registry import InstrumentRegistry
 from presentation.qt.instrument_discovery_panel import BOX_STATE_BUSY, BOX_STATE_IDLE
 
@@ -372,15 +375,87 @@ class DiscoveryPanelTests(DiscoveryPanelTestCase):
 class DiscoveryEnabledOfflineDefaultsTests(unittest.TestCase):
     """没有设备网络的开发机上，默认扫描器必须是模拟数据，绝不偷偷发真实连接。"""
 
+    SUPPLY_IP = "192.168.1.140"
+
+    def setUp(self):
+        # 设备表是本机文件（``instruments.json`` 不入库）：这里显式给一份临时设备表
+        # 与临时根，断言不依赖开发机上是否登记过仪器。
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.paths = PathService(self.root)
+        self.registry = InstrumentRegistry(
+            path=self.paths.instruments_file,
+            document={
+                "schema_version": 4,
+                "instruments": [
+                    {
+                        "vendor": "Rohde&Schwarz",
+                        "model": "SMW200A",
+                        "full_code": "105462",
+                        "role": "signal_generator",
+                        "status": "online",
+                        "current_ip": "192.168.1.201",
+                        "options": [],
+                        "known_ips": [
+                            {
+                                "ip": "192.168.1.201",
+                                "idn_port": 5025,
+                                "scpi_port": 5025,
+                                "source": "scan",
+                            }
+                        ],
+                    },
+                    {
+                        "vendor": "Ceyear Technologies",
+                        "model": "4082F",
+                        "full_code": "QZNI000866",
+                        "role": "spectrum_analyzer",
+                        "status": "online",
+                        "current_ip": "192.168.1.202",
+                        "options": [],
+                        "known_ips": [
+                            {
+                                "ip": "192.168.1.202",
+                                "idn_port": 5025,
+                                "scpi_port": 5025,
+                                "source": "scan",
+                            }
+                        ],
+                    },
+                    {
+                        "vendor": "RIGOL TECHNOLOGIES",
+                        "model": "DP832A",
+                        "full_code": "DP8B214901519",
+                        "role": "power_supply",
+                        "status": "online",
+                        "current_ip": self.SUPPLY_IP,
+                        "options": [],
+                        "known_ips": [
+                            {
+                                "ip": self.SUPPLY_IP,
+                                "idn_port": 5555,
+                                "scpi_port": 5555,
+                                "source": "scan",
+                            }
+                        ],
+                    },
+                ],
+            },
+        )
+        self.registry.save()
+        network_probe = patch(
+            "infrastructure.discovery.instrument_discovery.TcpIdnProbe.query_idn",
+            side_effect=AssertionError("模拟模式不得打开真实连接"),
+        )
+        network_probe.start()
+        self.addCleanup(network_probe.stop)
+
     def test_composition_factory_simulates_by_default_mode(self):
         from presentation.qt.composition import build_device_scanner_factory
 
-        with patch(
-            "infrastructure.discovery.instrument_discovery.TcpIdnProbe.query_idn",
-            side_effect=AssertionError("模拟模式不得打开真实连接"),
-        ):
-            scanner = build_device_scanner_factory()(SCAN_MODE_SIMULATED)
-            result = scanner.scan("192.168.1.200/30")
+        scanner = build_device_scanner_factory(self.paths)(SCAN_MODE_SIMULATED)
+        result = scanner.scan("192.168.1.200/30")
 
         # /30 的两个可用地址都有演示响应：SMW200A 与 4082F。
         self.assertEqual(len(result.devices), 2)
@@ -389,8 +464,8 @@ class DiscoveryEnabledOfflineDefaultsTests(unittest.TestCase):
         """离线演示展示设备表里登记的全部仪器，并保留一台未登记设备。"""
         from presentation.qt.composition import build_device_scanner_factory
 
-        registered = InstrumentRegistry.load()
-        scanner = build_device_scanner_factory()(SCAN_MODE_SIMULATED)
+        registered = InstrumentRegistry.load(self.paths.instruments_file)
+        scanner = build_device_scanner_factory(self.paths)(SCAN_MODE_SIMULATED)
 
         result = scanner.scan("192.168.1.0/24")
 
@@ -400,3 +475,5 @@ class DiscoveryEnabledOfflineDefaultsTests(unittest.TestCase):
         )
         self.assertEqual(len(result.unknown), 1)
         self.assertEqual(result.unknown[0].identity.model, "N9020A")
+        supply = next(device for device in result.known if device.identity.model == "DP832A")
+        self.assertEqual(supply.ip, self.SUPPLY_IP)

@@ -4,6 +4,7 @@
 门禁、硬件测试不进入并行全量。
 """
 
+from collections import Counter
 import os
 import subprocess
 import sys
@@ -35,6 +36,22 @@ def _flatten(plan):
 class TestRunnerPlanTests(unittest.TestCase):
     """每个改动面的步骤顺序。"""
 
+    def _assert_integration_coverage(self, plan):
+        expected = Counter(
+            ".".join(path.relative_to(ROOT).with_suffix("").parts)
+            for path in (ROOT / "tests" / "integration").rglob("test_*.py")
+        )
+        actual = Counter()
+        for step in plan:
+            modules = tuple(arg for arg in step.arguments if arg.startswith("tests.integration."))
+            if modules:
+                self.assertEqual(len(modules), 1)
+                self.assertEqual(step.arguments, ("-m", "unittest", modules[0], "-v"))
+                actual.update(modules)
+        self.assertTrue(expected)
+        self.assertEqual(actual, expected)
+        self.assertFalse(any(arg.startswith("tests.hardware.") for arg in _flatten(plan)))
+
     def test_every_layer_runs_compile_then_dependency_checks_first(self):
         for layer in LAYERS:
             with self.subTest(layer=layer):
@@ -45,44 +62,46 @@ class TestRunnerPlanTests(unittest.TestCase):
 
     def test_default_layer_is_the_full_offline_suite(self):
         plan = build_plan()
-        self.assertEqual(_labels(plan)[-1], "全量离线测试")
-        # 全量发现必须以仓库根为顶层目录（``-t .``），避免 tests.integration
-        # 以 integration.* 再导入一份同名模块。
-        self.assertEqual(
-            plan[-1].arguments,
-            (
-                "-m",
-                "unittest",
-                "discover",
-                "-s",
-                "tests",
-                "-t",
-                ".",
-                "-p",
-                "test_*.py",
-                "-v",
-            ),
-        )
+        self.assertEqual(_labels(plan)[:2], ["编译检查", "依赖核对"])
+        self._assert_integration_coverage(plan)
         self.assertNotIn("--parallel", _flatten(plan))
+        # 每个测试目录都会被访问到：根目录模块、unit、simulation、ui、integration。
+        flattened = _flatten(plan)
+        self.assertTrue(any(argument.startswith("tests.") for argument in flattened))
+        self.assertIn("tests/ui", flattened)
+        self.assertIn("tests/unit", flattened)
+        self.assertIn("tests/simulation", flattened)
 
     def test_a_ui_change_runs_all_gates_and_only_the_presentation_tests(self):
         plan = build_plan(layer="ui")
         self.assertEqual(_labels(plan), ["编译检查", "依赖核对", "仓库门禁", "表现层测试"])
         for module in GATE_MODULES:
             self.assertIn(module, plan[2].arguments)
+        self.assertIn("tests.test_qt_widget_cleanup", plan[2].arguments)
         self.assertIn("tests/ui", plan[3].arguments)
         self.assertNotIn("tests/integration", _flatten(plan))
 
+    def test_the_integration_layer_runs_each_module_in_its_own_process(self):
+        """接线层按模块分进程：一次离屏 Qt 会话跑完所有接线模块会偶发访问冲突。"""
+        plan = build_plan(layer="integration")
+        self.assertEqual(_labels(plan)[:3], ["编译检查", "依赖核对", "仓库门禁"])
+        self.assertIn("tests.test_qt_widget_cleanup", plan[2].arguments)
+        self.assertIn("tests/ui", plan[3].arguments)
+        self._assert_integration_coverage(plan[4:])
+
     def test_parallel_plan_excludes_hardware_qt_flow_and_global_scan(self):
         plan = build_plan(parallel=True, workers=2)
-        self.assertEqual(_labels(plan)[-2:], ["并行离线测试", "串行补跑"])
-        parallel = plan[-2].arguments
+        self.assertEqual(_labels(plan)[2:4], ["并行离线测试", "串行补跑"])
+        parallel = plan[2].arguments
         self.assertIn("pytest", parallel)
         self.assertIn("2", parallel)
+        for directory in ("tests/hardware", "tests/integration"):
+            self.assertIn(("--ignore", directory), tuple(zip(parallel, parallel[1:])))
         for exclusion in PARALLEL_EXCLUSIONS:
             self.assertIn(exclusion, parallel)
         for module in PARALLEL_SERIAL_MODULES:
-            self.assertIn(module, plan[-1].arguments)
+            self.assertIn(module, plan[3].arguments)
+        self._assert_integration_coverage(plan)
 
     def test_the_hardware_layer_never_runs_through_parallel_discovery(self):
         plan = build_plan(layer="hardware")

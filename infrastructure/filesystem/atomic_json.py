@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Mapping, Union
 
@@ -32,6 +33,26 @@ from infrastructure.filesystem.paths import ensure_directory
 PathLike = Union[str, Path]
 
 logger = logging.getLogger(__name__)
+
+# WinError 5 也可能是永久拒绝访问，因此与共享/锁冲突一起做有限重试。
+_RETRYABLE_REPLACE_WINERRORS = frozenset({5, 32, 33})
+REPLACE_ATTEMPTS = 5
+REPLACE_RETRY_SECONDS = 0.05
+
+
+def _replace_with_retry(temporary_path: Path, destination: Path) -> None:
+    """原子替换目标文件；瞬时占用时短暂重试，最终仍按原语义抛错。"""
+    for attempt in range(1, REPLACE_ATTEMPTS + 1):
+        try:
+            os.replace(temporary_path, destination)
+            return
+        except OSError as error:
+            if (
+                getattr(error, "winerror", None) not in _RETRYABLE_REPLACE_WINERRORS
+                or attempt == REPLACE_ATTEMPTS
+            ):
+                raise
+            time.sleep(REPLACE_RETRY_SECONDS * attempt)
 
 
 def _discard_temporary_file(path: Path) -> None:
@@ -55,6 +76,7 @@ def write_json_atomic(
     indent: int = 4,
     ensure_ascii: bool = False,
     encoder: type[json.JSONEncoder] = json.JSONEncoder,
+    newline: str | None = None,
 ) -> Path:
     """以临时文件加原子替换的方式写入 JSON 对象。
 
@@ -73,6 +95,7 @@ def write_json_atomic(
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
+            newline=newline,
             dir=str(destination.parent),
             prefix=f".{destination.name}.",
             suffix=".tmp",
@@ -82,7 +105,7 @@ def write_json_atomic(
             json.dump(payload, temporary_file, indent=indent, ensure_ascii=ensure_ascii, cls=encoder)
             temporary_file.flush()
             os.fsync(temporary_file.fileno())
-        os.replace(temporary_path, destination)
+        _replace_with_retry(temporary_path, destination)
     except Exception:
         if temporary_path is not None:
             # 清理失败不得顶替原始异常：目标文件状态与失败原因都优先如实上报。

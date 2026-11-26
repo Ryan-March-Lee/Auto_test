@@ -19,7 +19,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 import time
 from collections.abc import Callable, Mapping
@@ -50,6 +49,7 @@ from application.simulation_run import (
 from domain.run.models import generate_run_id, utc_now_iso
 from infrastructure.config.json_config_repository import load_combined_configuration
 from infrastructure.filesystem.atomic_json import write_json_atomic
+from infrastructure.filesystem.line_endings import canonical_file_sha256
 from infrastructure.filesystem.paths import (
     DEFAULT_PATHS,
     MockDataPathService,
@@ -399,16 +399,18 @@ def _require_digest(path: Path, expected: str, description: str) -> None:
 
 
 def _file_sha256(path: Path, description: str) -> str:
-    digest = hashlib.sha256()
+    """按行尾规范化后的字节取摘要。
+
+    ``readings.json`` 记录的是"生成时的内容事实"，而同一份入库内容在不同机器上会
+    因 ``core.autocrlf`` 检出成 CRLF 或 LF；只把换行规范化、其余字节逐字节比较，
+    才不会让数据包结论随检出方式漂移。
+    """
     try:
-        with Path(path).open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
+        return canonical_file_sha256(path)
     except OSError as error:
         raise SimulationReadingsError(
             f"无法读取{description}: {path}"
         ) from error
-    return digest.hexdigest()
 
 
 def _relative_mock_reference(mock_paths: MockDataPathService, path: Path) -> str:

@@ -426,16 +426,18 @@ class DriftDetectionTests(unittest.TestCase):
             self.paths.readings_path(stage).unlink()
             written = write_readings(stage, mock_paths=self.paths)
             self.assertTrue(written.is_file())
+            self.assertEqual(written.read_bytes(), build_readings_bytes(stage, mock_paths=self.paths))
             ok, message = check_readings(stage, mock_paths=self.paths)
             self.assertTrue(ok, message)
 
     def test_rewriting_is_idempotent(self):
         for stage in MockStage:
             with self.subTest(stage=stage.value):
-                before = self.paths.readings_path(stage).read_bytes()
+                path = write_readings(stage, mock_paths=self.paths)
+                first = path.read_bytes()
+                self.assertNotIn(b"\r\n", first)
                 write_readings(stage, mock_paths=self.paths)
-                after = self.paths.readings_path(stage).read_bytes()
-                self.assertEqual(before, after)
+                self.assertEqual(path.read_bytes(), first)
 
 
 if __name__ == "__main__":

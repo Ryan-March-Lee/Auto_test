@@ -37,7 +37,6 @@ r"""从 Mock 场景与打包正式结果反算原始读数，生成 ``mock_data/
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
 from pathlib import Path
@@ -77,6 +76,10 @@ from domain.measurement.values import (  # noqa: E402
     PowerDbm,
 )
 from infrastructure.filesystem.atomic_json import write_json_atomic  # noqa: E402
+from infrastructure.filesystem.line_endings import (  # noqa: E402
+    canonical_file_sha256,
+    normalize_line_endings,
+)
 from infrastructure.filesystem.paths import (  # noqa: E402
     DEFAULT_MOCK_DATA_PATHS,
     MockDataPathService,
@@ -112,7 +115,13 @@ def _raw_reading(value: float) -> float:
 
 
 def _sha256_file(path: Path) -> str:
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    """按行尾规范化后的字节取摘要。
+
+    生成与核对必须使用同一个摘要口径：入库内容是 LF，而本机 ``core.autocrlf`` 会把
+    场景文件检出成 CRLF；只规范化换行、其余字节仍逐字节比较，才能让 ``readings.json``
+    的摘要与检出平台无关。
+    """
+    return canonical_file_sha256(path)
 
 
 def _require_close(
@@ -921,11 +930,11 @@ def render_readings(document: dict[str, Any]) -> bytes:
 def _lf_bytes(data: bytes) -> bytes:
     """把工作区换行规范成 LF（git 的 autocrlf 可能把检出写成 CRLF）。
 
-    只规范换行本身：任何数据变化仍然逐字节可见；仓库里的其它 JSON 数据文件同样
-    以 CRLF 检出、以 LF 入库，因此比较前统一换行才能让 ``--check`` 与本机/CI
-    的检出方式无关。
+    只规范换行本身：任何数据变化仍然逐字节可见。这个口径与
+    :func:`infrastructure.filesystem.line_endings.canonical_file_sha256` 相同，
+    因此 ``source`` 里的摘要和 ``--check`` 的字节比较不会各用一套规则。
     """
-    return data.replace(b"\r\n", b"\n")
+    return normalize_line_endings(data)
 
 
 def build_readings_bytes(
@@ -947,6 +956,7 @@ def write_readings(
         document,
         indent=READINGS_INDENT,
         ensure_ascii=False,
+        newline="\n",
     )
 
 

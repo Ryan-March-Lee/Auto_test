@@ -21,6 +21,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QPoint
 from PySide6.QtWidgets import QApplication
 
+from tests.support.qt_cleanup import destroy_widgets
+
 from application.configuration_editing import ValidationIssue, ValidationResult
 from application.configuration_view_model import ConfigurationViewState
 from application.device_binding import (
@@ -99,7 +101,7 @@ class InstrumentSetupPagePortTests(unittest.TestCase):
 
     def make_page(self, port):
         page = InstrumentSetupPage(port, scanner_factory=_scanner_factory)
-        self.addCleanup(page.close)
+        self.addCleanup(destroy_widgets, page)
         return page
 
     def test_constructor_takes_a_port_instead_of_a_test_config_page(self):
@@ -323,7 +325,7 @@ class InstrumentSetupPageStaticLayoutTests(unittest.TestCase):
 
     def make_page(self):
         page = InstrumentSetupPage(_StubPort(), scanner_factory=_scanner_factory)
-        self.addCleanup(page.close)
+        self.addCleanup(destroy_widgets, page)
         return page
 
     def test_page_shows_its_title_and_page_actions(self):

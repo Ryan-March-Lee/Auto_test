@@ -12,6 +12,8 @@ from PySide6.QtCore import QEvent, QPointF  # noqa: E402
 from PySide6.QtGui import QColor, QEnterEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 
+from tests.support.qt_cleanup import destroy_widgets  # noqa: E402
+
 
 def _application():
     from presentation.qt.main_window import build_application
@@ -100,7 +102,7 @@ class AnimatedActionButtonTests(unittest.TestCase):
 
     def test_only_the_enabled_button_reports_clicks(self):
         button = _button(enabled=False)
-        self.addCleanup(button.close)
+        self.addCleanup(destroy_widgets, button)
         clicks = []
         button.clicked.connect(lambda: clicks.append(True))
 
@@ -125,7 +127,7 @@ class OutlineActionButtonTests(unittest.TestCase):
 
     def test_disabled_outline_button_does_not_report_clicks(self):
         button = _outline_button(enabled=False)
-        self.addCleanup(button.close)
+        self.addCleanup(destroy_widgets, button)
         clicks = []
         button.clicked.connect(lambda: clicks.append(True))
 

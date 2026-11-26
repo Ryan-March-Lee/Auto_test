@@ -19,6 +19,8 @@ from PySide6.QtCore import QPoint, QPointF, QRectF  # noqa: E402
 from PySide6.QtGui import QColor, QPixmap  # noqa: E402
 from PySide6.QtWidgets import QWidget  # noqa: E402
 
+from tests.support.qt_cleanup import destroy_widgets  # noqa: E402
+
 
 def _application():
     from presentation.qt.main_window import build_application
@@ -100,7 +102,7 @@ class CardDealAnimationTests(unittest.TestCase):
             deck = QPointF(host.width() / 2.0, host.height() - 40.0)
         layer.start(items, deck)
         layer._timer.stop()
-        self.addCleanup(host.close)
+        self.addCleanup(destroy_widgets, host)
         return layer, items
 
     # ---- 时间轴 -------------------------------------------------------------
@@ -175,7 +177,7 @@ class CardDealAnimationTests(unittest.TestCase):
         host.resize(300, 300)
         layer = CardDealAnimation(host)
         layer.setGeometry(host.rect())
-        self.addCleanup(host.close)
+        self.addCleanup(destroy_widgets, host)
         self.addCleanup(layer.cancel, reveal=False, reason="test-cleanup")
         items = [
             CardDealItem(
@@ -204,7 +206,7 @@ class CardDealAnimationTests(unittest.TestCase):
         host.resize(300, 300)
         layer = CardDealAnimation(host)
         layer.setGeometry(host.rect())
-        self.addCleanup(host.close)
+        self.addCleanup(destroy_widgets, host)
         asset = _solid_asset()
 
         with self.assertRaises(ValueError):

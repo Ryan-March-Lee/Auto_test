@@ -17,6 +17,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QVBoxLayout, QWidget  # noqa: E402
 
+from tests.support.qt_cleanup import destroy_widgets  # noqa: E402
+
 
 def _application():
     from presentation.qt.main_window import build_application
@@ -52,7 +54,7 @@ class AnimationOverlayTests(unittest.TestCase):
     def test_the_overlay_covers_the_page_root_and_is_only_a_picture(self):
         """覆盖层铺满页面根容器；点击、悬停与键盘焦点都留给下面的普通内容。"""
         host, _content, overlay, _layout = _host_with_content()
-        self.addCleanup(host.close)
+        self.addCleanup(destroy_widgets, host)
 
         self.assertEqual(overlay.objectName(), "pageAnimationOverlay")
         self.assertEqual(overlay.geometry(), host.rect(), "覆盖层要铺满页面根容器")

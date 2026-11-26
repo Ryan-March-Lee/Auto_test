@@ -95,7 +95,7 @@ class MainWindow(ConfigurationSnapshotActions, QMainWindow):
         )
         self.coordinator.load_configuration()
         self.init_ui()
-        self.log_timer = QTimer()
+        self.log_timer = QTimer(self)
         self.log_timer.timeout.connect(self.update_status)
         self.log_timer.start(100)  # 100ms更新一次
 
@@ -664,7 +664,7 @@ class MainWindow(ConfigurationSnapshotActions, QMainWindow):
         连接线程停止之后。
         """
         coordinator = self.coordinator
-        measurement_active = self.measurement_controller.state.is_active
+        measurement_active = self.measurement_controller.is_busy
         needs_attention = (
             measurement_active
             or coordinator.has_instrument_worker()
@@ -689,12 +689,12 @@ class MainWindow(ConfigurationSnapshotActions, QMainWindow):
             return self._keep_window_open(event, "仪器端口未能确认清理；请在现场确认后重试清理")
         if coordinator.has_unreleased_ports():
             return self._keep_window_open(event, "仍有未完成的仪器清理；清理完成前不能退出")
+        connection_page = getattr(self, "connection_page", None)
+        if connection_page is not None and not connection_page.close():
+            return self._keep_window_open(event, "设备扫描线程尚未退出；窗口保持打开")
         self._disconnect_page_signals()
         for page in getattr(self, "pages", {}).values():
             page.close()
-        connection_page = getattr(self, "connection_page", None)
-        if connection_page is not None:
-            connection_page.close()
         event.accept()
 
     def _keep_window_open(self, event, message: str) -> None:

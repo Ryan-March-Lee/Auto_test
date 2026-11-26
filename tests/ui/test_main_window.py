@@ -81,7 +81,7 @@ class MainWindowCloseEventTests(unittest.TestCase):
     def _window(self, *, measurement_active=False, worker_running=False,
                 worker_reference=False, shutdown_ok=True, stop_ok=True,
                 release_ok=True, unreleased=False, pending_run=False,
-                pending_discard_ok=True):
+                pending_discard_ok=True, measurement_draining=False):
         from PySide6.QtWidgets import QMessageBox
 
         from presentation.qt.application_coordinator import RunFlowState
@@ -89,6 +89,7 @@ class MainWindowCloseEventTests(unittest.TestCase):
 
         controller = Mock()
         controller.state.is_active = measurement_active
+        controller.is_busy = measurement_active or measurement_draining
         controller.shutdown.return_value = shutdown_ok
         coordinator = Mock()
         coordinator.state = RunFlowState.CONFIGURING
@@ -202,6 +203,17 @@ class MainWindowCloseEventTests(unittest.TestCase):
         window.coordinator.stop_instrument_worker.assert_called_once_with(5000)
         event.ignore.assert_called_once_with()
         event.accept.assert_not_called()
+
+    def test_close_does_not_release_port_while_completed_thread_is_draining(self):
+        MainWindow, window, event, _pages, _tab = self._window(
+            measurement_draining=True, shutdown_ok=False
+        )
+        with patch("presentation.qt.main_window.QMessageBox.question", return_value=self.Yes):
+            MainWindow.closeEvent(window, event)
+
+        window.measurement_controller.shutdown.assert_called_once_with(timeout_ms=5000)
+        window.coordinator.release_instrument_port.assert_not_called()
+        event.ignore.assert_called_once_with()
 
     def test_close_event_stays_open_when_the_port_cannot_be_cleaned(self):
         MainWindow, window, event, pages, _tab = self._window(

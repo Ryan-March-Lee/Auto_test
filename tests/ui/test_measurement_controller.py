@@ -1,11 +1,20 @@
+import os
 import unittest
 from pathlib import Path
+from threading import Event
+
+from PySide6.QtCore import QThread
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+from shiboken6 import isValid
 
 from presentation.qt.measurement_controller import MeasurementController
 from presentation.qt.measurement_controller_contract import MeasurementCommand
 from presentation.qt.measurement_state import MeasurementKind, MeasurementStatus
+from presentation.qt.workers import BaseWorker
 
 from tests.contract_doubles import contract_run
+from tests.support.qt_cleanup import flush_deferred_deletes
 
 
 # 测量命令在构造期就要求有效运行契约（D1/D10），因此空替身不再够用：
@@ -399,6 +408,89 @@ class MeasurementControllerTests(unittest.TestCase):
         worker.signals.finished.emit()
 
         self.assertEqual(events, [None])
+
+    def test_completed_worker_is_owned_until_exit_and_stale_callbacks_are_ignored(self):
+        def factory(command, *, measurement_port=None):
+            worker = Worker()
+            worker.finished = Signal()
+            self.workers.append(worker)
+            return worker
+
+        controller = MeasurementController({MeasurementKind.AMPLIFIER: factory}, lambda: "config.json")
+        completions = []
+        controller.signals.thread_finished.connect(lambda: completions.append(controller.current_worker))
+        command = MeasurementCommand("config.json", _PREPARED_RUN)
+        self.assertTrue(controller.start_amplifier(command))
+        worker = self.workers[-1]
+        stale_exit, = worker.finished.slots
+        stale_error, = worker.signals.error.slots
+        worker.signals.result.emit({"value": 1})
+        worker.signals.finished.emit()
+
+        self.assertEqual(controller.state.status, MeasurementStatus.COMPLETED)
+        self.assertTrue(controller.is_busy)
+        self.assertFalse(controller.start_amplifier(command))
+        with self.assertRaises(RuntimeError):
+            controller.set_measurement_port(None)
+        worker.wait_result = False
+        self.assertFalse(controller.shutdown(0))
+        self.assertIs(controller.current_worker, worker)
+        worker.wait_result = True
+        self.assertTrue(controller.shutdown(0))
+        self.assertEqual(worker.stop_calls, 0)
+        self.assertEqual(completions, [None])
+
+        self.assertTrue(controller.start_amplifier(command))
+        stale_error("旧线程失败")
+        stale_exit()
+        self.assertIs(controller.current_worker, self.workers[-1])
+        self.assertEqual(controller.state.status, MeasurementStatus.RUNNING)
+        self.assertEqual(completions, [None])
+        self.workers[-1].finished.emit()
+        self.assertEqual(completions, [None, None])
+
+
+class QtMeasurementThreadTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_business_completion_waits_for_real_qthread_to_exit(self):
+        allow_exit = Event()
+
+        class HeldWorker(BaseWorker):
+            def run(self):
+                self.signals.result.emit({"value": 1})
+                self.signals.finished.emit()
+                allow_exit.wait(10)
+
+        worker = HeldWorker()
+        controller = MeasurementController(
+            {MeasurementKind.AMPLIFIER: lambda *args, **kwargs: worker}, lambda: "config.json"
+        )
+        deliveries = []
+        controller.signals.finished.connect(lambda: deliveries.append(QThread.currentThread()))
+        completions = []
+        controller.signals.thread_finished.connect(lambda: completions.append(controller.current_worker))
+        try:
+            self.assertTrue(controller.start_amplifier(MeasurementCommand("config.json", _PREPARED_RUN)))
+            for _ in range(200):
+                if deliveries:
+                    break
+                QTest.qWait(5)
+            self.assertEqual(deliveries, [self.app.thread()])
+            self.assertEqual(controller.state.status, MeasurementStatus.COMPLETED)
+            self.assertTrue(worker.isRunning())
+            self.assertFalse(controller.shutdown(0))
+            self.assertEqual(completions, [])
+        finally:
+            allow_exit.set()
+            self.assertTrue(worker.wait(5000))
+            self.app.processEvents()
+            flush_deferred_deletes()
+        self.assertEqual(completions, [None])
+        self.assertFalse(isValid(worker))
 
 
 if __name__ == "__main__":

@@ -158,7 +158,7 @@ class FrequencyFilmstrip(QWidget):
     def _rebuild(self, values: tuple[float, ...]) -> None:
         for chip in self._chips:
             self._row.removeWidget(chip)
-            chip.setParent(None)
+            chip.hide()
             chip.deleteLater()
         self._chips.clear()
         self._append_chips(values, start=0)

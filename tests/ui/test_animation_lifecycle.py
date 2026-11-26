@@ -10,6 +10,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QScrollArea, QVBoxLayout, QWidget  # noqa: E402
 
+from tests.support.qt_cleanup import destroy_widgets  # noqa: E402
+
 
 def _application():
     from presentation.qt.main_window import build_application
@@ -61,7 +63,7 @@ class OverlayLifecycleTests(unittest.TestCase):
         host, overlay = _host_with_overlay()
         host.show()
         self.app.processEvents()
-        self.addCleanup(host.close)
+        self.addCleanup(destroy_widgets, host)
         lifecycle = OverlayLifecycle(overlay)
         cancel = RecordingCancel()
         lifecycle.attach(cancel)

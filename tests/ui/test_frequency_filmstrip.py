@@ -7,9 +7,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication
+from shiboken6 import isValid
 
 from presentation.qt.frequency_filmstrip import FrequencyFilmstrip, format_frequency
 from presentation.qt.theme import build_stylesheet
+from tests.support.qt_cleanup import flush_deferred_deletes
 
 
 def _destroy(widget):
@@ -102,6 +104,18 @@ class FrequencyFilmstripTests(unittest.TestCase):
         self.assertEqual(strip.chips(), ())
         self.assertEqual(strip.current_index(), -1)
         strip.clear()  # 幂等
+
+    def test_replaced_chip_keeps_its_parent_until_deferred_delete(self):
+        strip = self._strip()
+        strip.set_frequencies([2.4], 0)
+        old_chip, = strip.chips()
+        owner = old_chip.parentWidget()
+        strip.set_frequencies([2.45], 0)
+
+        self.assertIs(old_chip.parentWidget(), owner)
+        self.assertTrue(old_chip.isHidden())
+        flush_deferred_deletes()
+        self.assertFalse(isValid(old_chip))
 
     def test_invalid_payloads_are_rejected(self):
         strip = self._strip()

@@ -8,6 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication
+from shiboken6 import isValid
 
 from presentation.qt.realtime_plot import (
     ALL_PANELS,
@@ -19,6 +20,7 @@ from presentation.qt.realtime_plot import (
 from presentation.qt.realtime_buffer import RealtimeMeasurementBuffer
 from presentation.qt.realtime_page import RealtimePageMixin
 from presentation.qt.theme import TOKENS, build_stylesheet
+from tests.support.qt_cleanup import flush_deferred_deletes
 
 
 def _destroy(widget):
@@ -216,9 +218,16 @@ class PanelSelectionTests(_PlotCase):
     def test_switching_panels_rebuilds_the_figure_and_waits_for_new_data(self):
         plot = self._plot()
         plot.update_plot(dict(_SWEEP))
+        old_canvas = plot.canvas
+        owner = old_canvas.parentWidget()
 
         plot.set_panels(DRIVER_MAPPING_PANELS)
 
+        self.assertIs(old_canvas.parentWidget(), owner)
+        self.assertTrue(old_canvas.isHidden())
+        self.assertFalse(old_canvas.has_pending_rebuild())
+        flush_deferred_deletes()
+        self.assertFalse(isValid(old_canvas))
         self.assertEqual(plot.panel_keys(), ("input_output", "gain"))
         self.assertEqual(len(plot.figure.axes), 2)
         self.assertEqual([text.get_text() for text in plot.ax1.texts], ["等待数据"])

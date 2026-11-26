@@ -12,6 +12,8 @@ from dataclasses import replace
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
+
+from tests.support.qt_cleanup import destroy_widgets
 from PySide6.QtCore import (
     QMimeData,
     QPoint,
@@ -101,8 +103,7 @@ class RackOverviewPageTests(unittest.TestCase):
         page.show()
         self.app.processEvents()
         page.enter(_entries() if entries is None else entries)
-        self.addCleanup(page.close)
-        self.addCleanup(page.deleteLater)
+        self.addCleanup(destroy_widgets, page)
         return page
 
     # ---- 动画与门禁 -------------------------------------------------------
@@ -156,8 +157,7 @@ class RackOverviewPageTests(unittest.TestCase):
         page = RackOverviewPage()
         page.resize(1180, 760)
         page.show()
-        self.addCleanup(page.close)
-        self.addCleanup(page.deleteLater)
+        self.addCleanup(destroy_widgets, page)
 
         page.enter(_entries(), animate=False)
 

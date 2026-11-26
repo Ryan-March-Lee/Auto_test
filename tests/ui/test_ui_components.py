@@ -6,6 +6,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
+from tests.support.qt_cleanup import destroy_widgets
+
 from presentation.qt.realtime_plot import RealTimePlotWidget
 
 
@@ -28,8 +30,7 @@ class DeferredPlotCanvasTests(unittest.TestCase):
     def _widget(self):
         widget = RealTimePlotWidget()
         widget.resize(640, 480)
-        self.addCleanup(widget.close)
-        self.addCleanup(widget.deleteLater)
+        self.addCleanup(destroy_widgets, widget)
         self.addCleanup(widget.canvas.cancel_rebuild)
         return widget
 

@@ -226,6 +226,18 @@ class PortCleanupContractTests(unittest.TestCase):
         self.assertEqual(port.close_calls, 1)
         self.assertFalse(coordinator.has_unreleased_ports())
 
+    def test_release_refuses_while_a_completed_worker_still_owns_the_port(self):
+        coordinator = _coordinator()
+        port = _OkPort()
+        coordinator.instrument_ctrl = port
+        coordinator.controller.state.is_active = False
+        coordinator.controller.is_busy = True
+
+        self.assertFalse(coordinator.release_instrument_port())
+        self.assertFalse(coordinator.release_instrument_for_new_run())
+        self.assertIs(coordinator.instrument_ctrl, port)
+        self.assertEqual(port.close_calls, 0)
+
     def test_release_failure_keeps_the_reference_for_retry(self):
         coordinator = _coordinator()
         port = _FailingPort("RF 未确认关闭", "电源仍在输出")

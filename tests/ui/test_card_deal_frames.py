@@ -16,6 +16,8 @@ from PySide6.QtGui import QColor, QImage, QPixmap  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QWidget  # noqa: E402
 
+from tests.support.qt_cleanup import destroy_widgets  # noqa: E402
+
 #: 关键帧基准图：与测试同一个离屏平台渲染，纯色资产，不依赖字体或系统主题。
 _BASELINE_DIR = (
     Path(__file__).resolve().parent / "visual_baselines" / "card_deal_frames"
@@ -145,7 +147,7 @@ class CardDealFrameTests(unittest.TestCase):
             deck = QPointF(host.width() / 2.0, host.height() - 60.0)
         layer.start(items, deck, clip_rect=clip_rect)
         layer._timer.stop()
-        self.addCleanup(host.close)
+        self.addCleanup(destroy_widgets, host)
         return layer, items, assets
 
     @staticmethod

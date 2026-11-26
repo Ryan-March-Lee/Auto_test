@@ -112,7 +112,7 @@ class _DeferredCanvas(FigureCanvas):
 
     # ---- 所有者 -------------------------------------------------------------
 
-    def bind_owner(self, owner: Any) -> None:
+    def bind_owner(self, owner: Any | None) -> None:
         """绑定持有背景缓存的绘图控件；只存引用，不拥有它。"""
         self._owner = owner
 
@@ -563,9 +563,10 @@ class RealTimePlotWidget(QWidget):
         if canvas is None:
             return
         canvas.cancel_rebuild()
+        canvas.bind_owner(None)
         canvas.removeEventFilter(self)
         self._canvas_layout.removeWidget(canvas)
-        canvas.setParent(None)
+        canvas.hide()
         canvas.deleteLater()
 
     def _attach_axes(self) -> None:

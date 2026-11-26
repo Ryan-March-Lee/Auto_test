@@ -91,7 +91,6 @@ class MeasurementController:
             self._on_thread_finished,
         )
         self._shutdown_waiting = False
-        self._ignore_thread_finished_once = False
         self._stop_intent: StopIntent | None = None
         self._runtime = MeasurementRuntimeCoordinator()
 
@@ -104,9 +103,14 @@ class MeasurementController:
         """当前活动 worker；仅供生命周期诊断，不转移 worker 所有权。"""
         return self._worker
 
+    @property
+    def is_busy(self) -> bool:
+        """业务已到终态，但尚未收完线程时，端口仍不能交接。"""
+        return self._state.is_active or self._worker is not None
+
     def set_measurement_port(self, measurement_port: Any) -> None:
         """更新由 GUI/runtime 注入的当前测量端口引用。"""
-        if self._state.is_active:
+        if self.is_busy:
             raise RuntimeError("测量运行期间不能替换测量端口")
         self._measurement_port = measurement_port
 
@@ -122,10 +126,9 @@ class MeasurementController:
     def _start(self, kind: MeasurementKind, command: MeasurementCommand) -> bool:
         if not isinstance(command, MeasurementCommand):
             raise TypeError("command 必须是 MeasurementCommand")
-        if self._state.is_active:
+        if self.is_busy:
             self.signals.rejected.emit("已有测量正在运行")
             return False
-        self._ignore_thread_finished_once = False
         self._stop_intent = None
         self._runtime = MeasurementRuntimeCoordinator()
 
@@ -161,8 +164,7 @@ class MeasurementController:
             worker.start()
             return True
         except Exception as error:
-            self._worker_lifecycle.disconnect()
-            self._worker = None
+            self._cleanup_worker()
             self._set_state(kind, preparing.fail(str(error) or error.__class__.__name__))
             # 阶段没有进入 worker，就不会有线程结束事件；端口必须在这里交给所有者
             # 按异常阶段关闭，不能留到下一阶段被当成可复用端口。先收尾再报错，避免
@@ -270,9 +272,6 @@ class MeasurementController:
     def _on_thread_finished(self) -> None:
         if self._shutdown_waiting:
             return
-        if self._ignore_thread_finished_once:
-            self._ignore_thread_finished_once = False
-            return
         if self._state.is_active:
             text = "worker 线程结束但未报告终态"
             view = self._state.view_state
@@ -291,8 +290,12 @@ class MeasurementController:
             self.signals.thread_finished.emit()
 
     def _cleanup_worker(self) -> None:
+        """只在启动失败、非线程 worker 完成、或线程退出已确认后解除所有权。"""
+        worker = self._worker
         self._worker_lifecycle.disconnect()
         self._worker = None
+        if isinstance(worker, QObject):
+            worker.deleteLater()
 
     def stop(self) -> bool:
         if not self._state.is_active or self._worker is None:
@@ -324,23 +327,21 @@ class MeasurementController:
         if not isinstance(timeout_ms, int) or timeout_ms < 0:
             raise ValueError("timeout_ms 必须是非负整数")
         worker = self._worker
-        if not self._state.is_active or worker is None:
-            return True
-        if not self._request_stop():
+        if worker is None:
+            return not self._state.is_active
+        if self._state.is_active and not self._request_stop():
             return False
-        if self._worker is None:
-            return True
+        if self._worker is not worker:
+            return not self.is_busy
         wait = getattr(worker, "wait", None)
-        if wait is None:
+        if not callable(wait):
             return False
         try:
             self._shutdown_waiting = True
             completed = wait(timeout_ms)
-        except TypeError:
-            completed = wait()
         finally:
             self._shutdown_waiting = False
-        if completed is False:
+        if not completed:
             self.signals.error.emit("测量线程未能在关闭期限内停止")
             return False
 
@@ -349,7 +350,6 @@ class MeasurementController:
             reason = view.stop_reason or "用户停止"
             self._set_state(view.kind, view.stop(reason))
             self.signals.stopped.emit(reason)
-        self._ignore_thread_finished_once = True
         self._cleanup_worker()
         self.signals.thread_finished.emit()
         return True

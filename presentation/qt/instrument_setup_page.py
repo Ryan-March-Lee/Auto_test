@@ -557,15 +557,17 @@ class InstrumentSetupPage(QWidget):
 
     # ---- 生命周期 ---------------------------------------------------------
 
-    def close(self) -> None:
-        """关闭页面：协作停止设备扫描线程（幂等，可重复调用）。"""
-        lifecycle = getattr(self, "animation_lifecycle", None)
-        if lifecycle is not None:
-            # 页面关闭时收尾动画但不恢复即将销毁的控件；计时器由动画自己停。
-            lifecycle.shutdown()
+    def closeEvent(self, event) -> None:
+        """扫描线程无法停止时拒绝关闭，并保留面板所有权。"""
         panel = getattr(self, "discovery_panel", None)
         if panel is not None and not panel.shutdown():
             self.log_message.emit("设备扫描线程未能在关闭期限内停止")
+            event.ignore()
+            return
+        lifecycle = getattr(self, "animation_lifecycle", None)
+        if lifecycle is not None:
+            lifecycle.shutdown()
+        super().closeEvent(event)
 
 
 __all__ = ["InstrumentSetupPage"]

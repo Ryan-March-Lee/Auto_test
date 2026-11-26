@@ -10,6 +10,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QImage, QPixmap
 from PySide6.QtTest import QTest
 
+from tests.support.qt_cleanup import destroy_widgets
+
 from infrastructure.discovery.instrument_discovery import SCAN_MODE_SIMULATED, build_scanner
 from presentation.qt.device_cards import (
     CARD_HEIGHT,
@@ -158,7 +160,7 @@ class CardPresentationTests(DiscoveryPanelTestCase):
                 )
             )
             card.show()
-            self.addCleanup(card.close)
+            self.addCleanup(destroy_widgets, card)
             self.app.processEvents()
             drawn = card.image.picture_rect()
             self.assertFalse(drawn.isEmpty(), f"{role} 的图片没有画出来")

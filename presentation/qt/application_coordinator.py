@@ -388,7 +388,10 @@ class ApplicationCoordinator:
         释放旧端口或重新打开仪器的入口都必须在动作前拒绝。
         """
         state = getattr(self.controller, "state", None)
-        return getattr(state, "is_active", False) is True
+        return (
+            getattr(self.controller, "is_busy", False) is True
+            or getattr(state, "is_active", False) is True
+        )
 
     def _refuse_while_measuring(self, title: str) -> bool:
         """测量进行中时给出统一提示并返回 ``True``（调用方应立即失败）。"""
@@ -1961,6 +1964,9 @@ class ApplicationCoordinator:
 
     def release_instrument_port(self) -> bool:
         """释放当前端口；失败时端口进入未决清理清单，返回 ``False``。"""
+        if self._measurement_is_active():
+            self._log("测量线程尚未收尾，保留仪器端口")
+            return False
         port = self.instrument_ctrl
         if port is None:
             return True
@@ -1970,6 +1976,9 @@ class ApplicationCoordinator:
 
     def release_instrument_for_new_run(self) -> bool:
         """切换运行前释放已连接端口；失败时保留未决引用并返回 ``False``。"""
+        if self._measurement_is_active():
+            self._log("测量线程尚未收尾，保留仪器端口")
+            return False
         port = self.instrument_ctrl
         if port is None:
             return True

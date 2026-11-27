@@ -58,6 +58,10 @@ class NumericTextField(QLineEdit):
     def value(self) -> float:
         return self._value
 
+    def has_valid_number(self) -> bool:
+        """Whether the displayed text can be read with the field's number format."""
+        return self.hasAcceptableInput() and self._parse(self.text()) is not None
+
     def setValue(self, value) -> None:
         number = self._clamp(value)
         changed = number != self._value

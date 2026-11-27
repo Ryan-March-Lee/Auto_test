@@ -36,7 +36,7 @@ def save_named_configuration(
     ``rack_slots`` 随快照元数据保存，只用于下次加载时恢复仪器排布页的九宫格，
     不进入正式配置文档。
     """
-    name, accepted = QInputDialog.getText(parent, "保存配置", "配置名称：")
+    name, accepted = _request_snapshot_name(parent)
     if not accepted:
         log("已取消保存配置")
         return False
@@ -70,6 +70,14 @@ def save_named_configuration(
     return True
 
 
+def _request_snapshot_name(parent: QWidget) -> tuple[str, bool]:
+    if getattr(parent, "quick_configuration_wizard", False) is True:
+        from .quick.snapshot import request_name
+
+        return request_name(parent)
+    return QInputDialog.getText(parent, "保存配置", "配置名称：")
+
+
 def choose_configuration_snapshot(
     parent: QWidget,
     repository: Any,
@@ -81,11 +89,20 @@ def choose_configuration_snapshot(
         log("配置加载失败: 配置快照仓储未装配")
         QMessageBox.warning(parent, "加载配置", "配置快照仓储未装配")
         return None
-    dialog = ConfigurationSnapshotDialog(repository, log_callback=log, parent=parent)
-    if dialog.exec() != QDialog.DialogCode.Accepted:
+    quick = getattr(parent, "quick_configuration_wizard", False) is True
+    if quick:
+        from .quick.snapshot import SnapshotPicker
+
+        dialog = SnapshotPicker(repository, log, parent)
+    else:
+        dialog = ConfigurationSnapshotDialog(repository, log_callback=log, parent=parent)
+    accepted = dialog.exec() == QDialog.DialogCode.Accepted
+    snapshot = dialog.selected_snapshot if accepted else None
+    if quick:
+        dialog.deleteLater()
+    if not accepted:
         log("已取消加载配置")
         return None
-    snapshot = dialog.selected_snapshot
     if snapshot is None:
         log("已取消加载配置")
         return None
@@ -105,6 +122,10 @@ class ConfigurationSnapshotActions:
 
     def save_config(self) -> None:
         """保存命名配置快照；写入由协调器完成。"""
+        errors = self.configuration_editor.input_errors()
+        if errors:
+            self.test_config_page.validation_failed.emit("；".join(errors.values()))
+            return
         save_named_configuration(
             self,
             self.coordinator,
@@ -155,9 +176,6 @@ class ConfigurationSnapshotActions:
         # Mock 快照在加载后就是模拟模式：徽标立刻显示模拟状态，不等到“连接仪器”。
         self.workspace_binding.set_simulation_mode(self.coordinator.is_mock_mode())
         self.coordinator.begin_configuration()
-        self.configuration_editor.set_read_only(
-            self.coordinator.editing_read_only_reason()
-        )
         supply_ids = configured_power_supply_ids(self.coordinator.config)
         layout = normalize_rack_slots(rack_slots, supply_ids)
         if supply_ids and not rack_slots:

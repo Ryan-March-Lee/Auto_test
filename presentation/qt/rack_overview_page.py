@@ -610,6 +610,9 @@ class _RackBoard(QWidget):
     def power_supply_ids(self) -> tuple[str, ...]:
         return tuple(self._power_ids)
 
+    def rack_entries(self) -> tuple[RackCardEntry, ...]:
+        return tuple(self._entries)
+
     def slot_of(self, supply_id: str) -> int | None:
         return self._slot_of.get(supply_id)
 
@@ -1444,6 +1447,7 @@ class RackOverviewPage(QWidget):
 
     next_requested = Signal()
     back_requested = Signal()
+    presentation_changed = Signal()
 
     def __init__(self, parent: Any = None) -> None:
         super().__init__(parent)
@@ -1452,6 +1456,7 @@ class RackOverviewPage(QWidget):
         self._back_pending = False
         #: 去电源配置页的淡出正在播放：结束时只发一次 ``next_requested``。
         self._next_pending = False
+        self._quick_view = None
         self._build_ui()
         self._next_animation = QVariantAnimation(self)
         self._next_animation.setDuration(_FINISH_MS)
@@ -1571,6 +1576,14 @@ class RackOverviewPage(QWidget):
         self.back_btn.clicked.connect(self.request_back)
         self.next_btn.clicked.connect(self.request_next)
 
+    def use_quick_view(self) -> None:
+        from .quick.configuration_form import mount_form
+        from .quick.rack import RackBinding
+
+        host, self._quick_view = mount_form(self, "RackOverview.qml", RackBinding)
+        self._content.hide()
+        self.layout().insertWidget(1, host, 100)
+
     # ---- 进入 -------------------------------------------------------------
 
     def enter(
@@ -1594,7 +1607,7 @@ class RackOverviewPage(QWidget):
         self._header_pending = False
         self._header_animation.stop()
         self._set_header_opacity(0.0)
-        self.board.enter(entries, driver_enabled=driver_enabled, animate=animate)
+        self.board.enter(entries, driver_enabled=driver_enabled, animate=animate and self._quick_view is None)
         if self.board.transition_running():
             # 卡片还在飞：标题行留到动画结束（见 :meth:`_sync_header_visibility`）。
             self._header_pending = True
@@ -1751,6 +1764,7 @@ class RackOverviewPage(QWidget):
             if ready
             else "请先把全部电源拖入九宫格"
         )
+        self.presentation_changed.emit()
 
     # ---- 标题行显隐 -------------------------------------------------------
 

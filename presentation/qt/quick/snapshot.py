@@ -1,0 +1,110 @@
+"""Modal Qt Quick forms for selecting or naming a configuration snapshot."""
+
+from PySide6.QtCore import QObject, Property, Qt, Signal, Slot
+from PySide6.QtWidgets import QDialog, QVBoxLayout
+
+from ..configuration_snapshot_dialog import _format_saved_at
+from ..theme import TOKENS
+from .host import QuickHost
+
+
+class _SnapshotDialog(QDialog):
+    def _mount(self, component, binding):
+        host = QuickHost(self)
+        host.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        host.load_component(component, {"form": binding, "theme": TOKENS})
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(host)
+        self.setFocusProxy(host)
+
+
+class _SnapshotList(QObject):
+    changed = Signal()
+
+    def __init__(self, repository, log, dialog):
+        super().__init__(dialog)
+        self._repository = repository
+        self._log = log
+        self._dialog = dialog
+        self._generation = 0
+        self._snapshots = {}
+        self._message = ""
+        self.refresh()
+
+    @Property("QVariantList", notify=changed)
+    def entries(self):
+        return [
+            {"key": key, "name": snapshot.display_name,
+             "savedAt": "项目内置模板" if snapshot.is_template else _format_saved_at(snapshot.saved_at)}
+            for key, snapshot in self._snapshots.items()
+        ]
+
+    @Property(str, notify=changed)
+    def message(self):
+        return self._message
+
+    @Slot()
+    def refresh(self):
+        self._generation += 1
+        self._snapshots.clear()
+        try:
+            snapshots = tuple(self._repository.list())
+        except (OSError, ValueError, RuntimeError) as error:
+            self._message = "读取已保存配置失败，请刷新重试。"
+            self._log(f"读取已保存配置失败: {error}")
+        else:
+            self._snapshots = {f"{self._generation}:{i}": item for i, item in enumerate(snapshots)}
+            self._message = "" if snapshots else "还没有已保存的配置。"
+        self.changed.emit()
+
+    @Slot(str)
+    def choose(self, key):
+        snapshot = self._snapshots.get(key)
+        if snapshot is not None and self._dialog.isVisible():
+            self._dialog.selected_snapshot = snapshot
+            self._dialog.accept()
+
+    @Slot()
+    def cancel(self):
+        self._dialog.reject()
+
+
+class SnapshotPicker(_SnapshotDialog):
+    def __init__(self, repository, log, parent):
+        super().__init__(parent)
+        self.selected_snapshot = None
+        self.setWindowTitle("加载配置")
+        self.setMinimumSize(360, 260)
+        self.resize(560, 400)
+        self._mount("ConfigurationSnapshotPicker.qml", _SnapshotList(repository, log, self))
+
+
+class _SnapshotName(QObject):
+    def __init__(self, dialog):
+        super().__init__(dialog)
+        self._dialog = dialog
+        self.name = ""
+
+    @Slot(str)
+    def submit(self, value):
+        if self._dialog.isVisible():
+            self.name = value
+            self._dialog.accept()
+
+    @Slot()
+    def cancel(self):
+        self._dialog.reject()
+
+
+def request_name(parent):
+    dialog = _SnapshotDialog(parent)
+    dialog.setWindowTitle("保存配置")
+    dialog.setMinimumSize(320, 130)
+    dialog.resize(440, 130)
+    binding = _SnapshotName(dialog)
+    dialog._mount("ConfigurationSnapshotName.qml", binding)
+    accepted = dialog.exec() == QDialog.DialogCode.Accepted
+    name = binding.name
+    dialog.deleteLater()
+    return name, accepted

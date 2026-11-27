@@ -250,7 +250,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         from presentation.qt.main_window import MainWindow
 
         # 构造窗口本身不应弹窗；构造后再安装对话框替身，保证失败路径可断言。
-        window = MainWindow(paths=self.paths)
+        window = MainWindow(paths=self.paths, quick_configuration_wizard=False)
         self.addCleanup(_destroy_window, window)
         return window
 
@@ -2912,9 +2912,8 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertIsNone(window.prepared_run)
         self.assertEqual(port.close_calls, 1)
         self.assertTrue(window.coordinator.has_unreleased_ports())
-        self.assertEqual(
-            window.test_config_page.run_status_label.text(), "当前执行: 未连接"
-        )
+        self.assertIs(window.coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+        self.assertIn("仪器清理未完成", window.test_config_page.run_status_label.text())
         dialogs["warning"].assert_called_once()
 
     def test_measurement_start_is_blocked_until_a_port_is_connected(self):

@@ -4,6 +4,12 @@ from PySide6.QtTest import QTest
 
 
 def quick_control(host, name):
+    items = [host.rootObject()]
+    while items:
+        item = items.pop()
+        if item.objectName() == name:
+            return item
+        items.extend(item.childItems())
     item = host.rootObject().findChild(QQuickItem, name)
     assert item is not None, name
     return item

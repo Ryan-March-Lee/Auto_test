@@ -414,14 +414,20 @@ class ProductionDependencyTests(unittest.TestCase):
 
     def test_main_window_separates_instrument_worker_callbacks(self):
         source = MAIN_WINDOW_SOURCE.read_text(encoding="utf-8-sig")
+        binding_source = MAIN_WINDOW_SOURCE.with_name("connection_worker_binding.py").read_text(encoding="utf-8")
+        self.assertIn("self._connection_binding.bind(worker)", source)
         self.assertIn(
-            "worker.signals.error.connect(self.on_instrument_error)",
-            source,
+            "worker.signals.error.connect(self._on_connection_error)",
+            binding_source,
         )
         self.assertIn(
-            "worker.signals.stopped.connect(self.on_instrument_stopped)",
-            source,
+            "worker.signals.stopped.connect(self._on_connection_stopped)",
+            binding_source,
         )
+        for callback in ("_on_connection_error", "_on_connection_stopped"):
+            method = next(node for node in ast.walk(ast.parse(binding_source))
+                          if isinstance(node, ast.FunctionDef) and node.name == callback)
+            self.assertIn("self._is_current_connection_signal()", ast.get_source_segment(binding_source, method))
         self.assertIn(
             "error_callback=lambda message: self.on_measurement_error(message)",
             source,

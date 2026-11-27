@@ -474,6 +474,7 @@ class InstrumentDiscoveryPanel(QWidget):
     phase_changed = Signal(str)
     #: 本次结果的勾选变化（用户点选/取消）；页面据此更新“下一步”。
     selection_changed = Signal()
+    presentation_changed = Signal()
     #: 收牌动画开始（True）/ 结束或取消（False）：页面据此把页头文字留到动画播完再出现。
     return_animation_changed = Signal(bool)
 
@@ -499,6 +500,7 @@ class InstrumentDiscoveryPanel(QWidget):
         # 读不出身份的地址按“访客”编号（1、2、…），同一台设备两次刷新拿到同一个号。
         self._visitor_numbers: dict[tuple[str, int], int] = {}
         self._closed = False
+        self.quick_view = False
         # 扫描已有结论、但等待动画还没播完一整轮时先挂在这里：结果必须等牌堆复原才
         # 进入下一步。``("completed", 结果)`` / ``("failed", 说明)`` / ``("cancelled", None)``。
         self._pending_outcome: tuple[str, Any] | None = None
@@ -698,6 +700,7 @@ class InstrumentDiscoveryPanel(QWidget):
         self.status_label.setText(text)
         self.status_label.setVisible(self._status_visible(self._phase))
         self._sync_results_height()
+        self.presentation_changed.emit()
 
     def clear_results(self) -> None:
         """清空上一次扫描结果；切换/重新加载配置或按“返回”时调用。
@@ -1397,6 +1400,13 @@ class InstrumentDiscoveryPanel(QWidget):
         self.scan_btn.setEnabled(enabled)
         self.subnet_edit.setEnabled(enabled)
         self.mode_combo.setEnabled(enabled)
+        self.presentation_changed.emit()
+
+    def cancel_scan(self) -> None:
+        if self._phase not in (DiscoveryPhase.SCANNING, DiscoveryPhase.RESULT_PENDING):
+            return
+        self.clear_results()
+        self._show_cancelled()
 
     def _on_progress(self, done: int, total: int) -> None:
         if self._closed or self._is_stale_scan_signal():
@@ -1419,7 +1429,7 @@ class InstrumentDiscoveryPanel(QWidget):
         """把扫描结论挂到 ``RESULT_PENDING``，并应用结果消费策略。"""
         self._pending_outcome = (kind, payload)
         self._set_phase(DiscoveryPhase.RESULT_PENDING, outcome=kind)
-        if not WAIT_FOR_FULL_CYCLE:
+        if self.quick_view or not WAIT_FOR_FULL_CYCLE:
             self._consume_pending_outcome()
 
     def _on_wait_cycle_finished(self) -> None:
@@ -1478,6 +1488,15 @@ class InstrumentDiscoveryPanel(QWidget):
             self.deal_animation.skip(reason="no-cards")
             self._set_phase(DiscoveryPhase.IDLE, outcome="completed-empty")
             self.log_message.emit(f"设备扫描完成: {message}")
+            return
+        if self.quick_view:
+            self._set_phase(DiscoveryPhase.DEALING, outcome="completed")
+            self._fill_cards(devices)
+            self._set_status(self._results_message(result, devices))
+            self._set_phase(DiscoveryPhase.INTERACTIVE, outcome="completed")
+            summary = f"设备扫描完成: 发现 {len(devices)} 台设备"
+            details = self.status_label.text()
+            self.log_message.emit(f"{summary}；{details}" if details else summary)
             return
         # 先把结果区切到 DEALING（卡片区可见、状态行隐藏、卡片区禁用），再生成卡片：
         # 卡片因此在可见的卡片区里完成布局，落点冻结之后不会因为刚显示出来而重排。
@@ -2070,6 +2089,7 @@ class InstrumentDiscoveryPanel(QWidget):
             rows.append({"device": device, "card": card})
         self._rows = rows
         self._apply_cards_layout()
+        self.presentation_changed.emit()
 
     def _on_card_activated(self, _card: InstrumentCard) -> None:
         """用户点击了某张卡片：卡片自己已经切换选中，这里只通知页面刷新动作状态。"""

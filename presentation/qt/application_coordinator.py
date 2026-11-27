@@ -57,7 +57,7 @@ from .composition import (
     default_paths,
 )
 from .config_projection import ConfigBackfillError
-from .configuration_editor import apply_config_to_pages
+from .configuration_editor import ConfigurationEditor, apply_config_to_pages
 from .measurement_controller import MeasurementController
 from .measurement_state import MeasurementKind, MeasurementStatus
 from .measurement_worker_factories import build_measurement_worker_factories
@@ -330,6 +330,7 @@ class ApplicationCoordinator:
         self.seeded_configuration_from_template = False
         self.test_config_page: TestConfigurationPagePort | None = None
         self.power_page: PowerConfigurationPagePort | None = None
+        self.configuration_editor: ConfigurationEditor | None = None
         self.config: dict[str, Any] = {}
         self.prepared_run: Any = None
         # 上一次连接成功后保留、可被下一次相同配置连接复用的执行上下文。它已有
@@ -353,6 +354,7 @@ class ApplicationCoordinator:
         # 必须按当前配置重新冻结上下文，不能静默重连旧会话。
         self._saved_configuration_pending = False
         self._reconnecting = False
+        self.connection_cancelling = False
         self._state = RunFlowState.DEVICE_SELECTION
         # 清理失败的端口进入未决清单：绝不因为一次失败就丢掉引用，现场可重试。
         self._unreleased_ports: list[Any] = []
@@ -600,6 +602,9 @@ class ApplicationCoordinator:
         """
         reason = self.editing_read_only_reason()
         mock_reason = self.simulation_read_only_reason()
+        if self.configuration_editor is not None:
+            self.configuration_editor.set_read_only(reason, simulation_reason=mock_reason)
+            return reason
         page = self.test_config_page
         if page is not None:
             setter = getattr(page, "set_read_only", None)
@@ -623,6 +628,8 @@ class ApplicationCoordinator:
         ``dut_config.drain_channel`` 合并进来，因此两页尚未保存的编辑都不会被对方
         整段覆盖。
         """
+        if self.configuration_editor is not None:
+            return self.configuration_editor.build_config(self.config)
         page = self._require_test_config_page()
         config = page.build_config(self.config)
         power = self.power_page
@@ -751,6 +758,12 @@ class ApplicationCoordinator:
             failure = RuntimeError("配置快照仓储未装配")
             self.last_save_error = failure
             return ConfigurationSaveOutcome(False, None, failure)
+        if self.configuration_editor is not None:
+            errors = self.configuration_editor.input_errors()
+            if errors:
+                failure = ValueError("；".join(errors.values()))
+                self.last_save_error = failure
+                return ConfigurationSaveOutcome(False, None, failure)
         # 先同步两页读数，再只做配置页字段校验；电源页的“是否可运行”留给连接事务。
         self.update_configuration_from_ui()
         page = self.test_config_page
@@ -823,7 +836,7 @@ class ApplicationCoordinator:
             if page is None:
                 raise RuntimeError("未登记配置页，无法回填配置")
             draft = copy.deepcopy(document)
-            apply_config_to_pages([page, self.power_page], draft, log=self._log)
+            self._apply_configuration_to_pages(draft)
         except (OSError, ValueError, RuntimeError) as failure:
             self.last_load_error = failure
             self._log(f"加载配置失败: {failure}")
@@ -1378,6 +1391,9 @@ class ApplicationCoordinator:
             self._log(f"配置保存失败: {self.last_save_error}")
             self._warn("最终化失败", f"配置保存失败: {self.last_save_error}")
             return False
+        if self.configuration_editor is not None:
+            self.configuration_editor.mark_clean()
+            return True
         for page in (self.test_config_page, self.power_page):
             mark_clean = getattr(page, "mark_clean", None)
             if callable(mark_clean):
@@ -1487,6 +1503,10 @@ class ApplicationCoordinator:
         新端口注入失败时关闭刚拿到的端口，并走失败补偿；调用方据此不要导航到
         测量区。
         """
+        if self._state is RunFlowState.FINALIZING and self.connection_cancelling:
+            self._close_and_record(controller)
+            self._abort_finalization("用户取消连接")
+            return False
         if self._state is not RunFlowState.FINALIZING:
             self._log("没有进行中的最终动作；忽略迟到的端口提交")
             errors = close_instrument_port(controller)
@@ -1497,6 +1517,7 @@ class ApplicationCoordinator:
             return False
         target = self.prepared_run if self._reconnecting else self._pending_run
         if target is None:
+            self._close_and_record(controller)
             self._abort_finalization("待提交运行缺失，不能提交端口")
             return False
         if not self.accept_instrument_controller(controller):
@@ -1525,6 +1546,15 @@ class ApplicationCoordinator:
         """连接检查失败：关闭新端口、补偿待提交运行并标记后续状态。"""
         return self._abort_finalization(reason or "仪器连接失败")
 
+    def request_connection_cancel(self) -> bool:
+        """Record cancellation before asking the worker to stop handing off a port."""
+        worker = self.instrument_worker
+        if self._state is not RunFlowState.FINALIZING or worker is None or self.connection_cancelling:
+            return False
+        self.connection_cancelling = True
+        worker.stop()
+        return True
+
     def cancel_finalization(self, reason: str = "") -> bool:
         """用户取消最终动作：与失败补偿共用同一套清理，但不弹错误提示。"""
         return self._abort_finalization(reason or "用户取消最终动作")
@@ -1540,11 +1570,15 @@ class ApplicationCoordinator:
             return False
         if self.instrument_ctrl is not None:
             self.release_instrument_port()
+        self.connection_cancelling = False
+        reconnecting, self._reconnecting = self._reconnecting, False
+        if self.has_unreleased_ports():
+            self._require_manual_cleanup(reason)
+            return False
         compensated = True
-        if not self._reconnecting and self._pending_run is not None:
+        if not reconnecting and self._pending_run is not None:
             compensated = self._compensate_pending_run()
-        self._reconnecting = False
-        if not compensated or self.has_unreleased_ports():
+        if not compensated:
             self._require_manual_cleanup(reason)
             self._log(f"最终动作未完成且需要人工清理: {reason}")
             return False
@@ -1592,6 +1626,8 @@ class ApplicationCoordinator:
         """
         if self._pending_run is None:
             return True
+        if self.has_unreleased_ports():
+            return False
         if self.instrument_worker_running():
             self._log("仪器连接线程仍在运行；停止后才能撤销待提交运行")
             return False
@@ -1729,7 +1765,7 @@ class ApplicationCoordinator:
             # 草稿与运行快照必须隔离：加载后的界面编辑不能就地改写 ``hardware_config``，
             # 否则“配置语义是否变化”会被污染，复用判断会把改动当成未变化。
             draft = copy.deepcopy(config)
-            apply_config_to_pages([page, self.power_page], draft, log=self._log)
+            self._apply_configuration_to_pages(draft)
         except ConfigBackfillError as failure:
             self._log(f"冻结配置同步到配置页失败: {failure}")
             return False
@@ -1741,7 +1777,15 @@ class ApplicationCoordinator:
         self._sync_page_read_only()
         return True
 
+    def _apply_configuration_to_pages(self, draft: dict[str, Any]) -> None:
+        if self.configuration_editor is not None:
+            self.configuration_editor.apply_config(draft)
+        else:
+            apply_config_to_pages([self.test_config_page, self.power_page], draft, log=self._log)
+
     def run_status_text(self) -> str:
+        if self._state is RunFlowState.MANUAL_CLEANUP_REQUIRED:
+            return "当前执行: 仪器清理未完成，请在现场确认后重试清理"
         if self._simulated_run is not None:
             suffix = (
                 "（端口已释放，需重连仿真运行）"
@@ -1825,6 +1869,8 @@ class ApplicationCoordinator:
         在日志里说出来，不能静默。``is_dirty()`` 只是控件值与基线的比较，不吞异常：
         它抛错说明配置页状态已坏，应当在连接前暴露，而不是被这条提示掩盖。
         """
+        if self.configuration_editor is not None:
+            return self.configuration_editor.is_dirty()
         checker = getattr(self.test_config_page, "is_dirty", None)
         if not callable(checker):
             return False
@@ -2078,8 +2124,10 @@ class ApplicationCoordinator:
 
     def retry_unreleased_ports(self) -> bool:
         """重试未决端口清理；返回是否已全部清理完成。"""
-        if not self._unreleased_ports:
-            return True
+        if self.instrument_worker_running():
+            return False
+        if not self._unreleased_ports and self._pending_run is None:
+            return self._state is not RunFlowState.MANUAL_CLEANUP_REQUIRED
         remaining = []
         for port in list(self._unreleased_ports):
             errors = close_instrument_port(port)
@@ -2090,6 +2138,8 @@ class ApplicationCoordinator:
                 )
         self._unreleased_ports = remaining
         if not remaining and self._state is RunFlowState.MANUAL_CLEANUP_REQUIRED:
+            if not self.abandon_pending_run():
+                return False
             if self.prepared_run is not None:
                 self._set_state(RunFlowState.RECONNECT_REQUIRED)
             else:
@@ -2124,6 +2174,10 @@ class ApplicationCoordinator:
             self._log("仪器连接线程未能在关闭期限内停止")
             return False
         self._adopt_worker_unreleased_port()
+        take_port = getattr(type(worker), "take_handoff_port", None)
+        port = take_port(worker) if take_port is not None else None
+        if port is not None:
+            self._close_and_record(port)
         self.instrument_worker = None
         return True
 

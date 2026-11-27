@@ -63,8 +63,9 @@ DUT 功率扫描计划按行编辑：每行由 :mod:`presentation.qt.power_sweep
 """
 
 import copy
+from dataclasses import replace
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
     QFrame, QGridLayout, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea,
@@ -124,6 +125,8 @@ __all__ = [
 class TestConfigurationPage(PageControllerBindingMixin, QWidget):
     save_requested = Signal()
     finalize_run_requested = Signal()
+    cancel_connection_requested = Signal()
+    retry_cleanup_requested = Signal()
     #: 底部“上一步”：回上一级电源配置页；切页由主窗口完成，参数原地保留。
     power_step_requested = Signal()
     validation_failed = Signal(str)
@@ -132,6 +135,8 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
     #: 一次设备勾选写入的完整结果：(DeviceBindingResult, 面向操作员的提示文案)。
     #: 面板归连接页所有，本页只交出结果；回写由配置会话完成。
     device_selection_finished = Signal(object, str)
+    form_changed = Signal()
+    form_projected = Signal()
 
     def __init__(self, config=None, parent=None):
         PageControllerBindingMixin.__init__(self)
@@ -145,8 +150,13 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         self._simulation_locked_enabled: dict[QWidget, bool] = {}
         # 最终动作进行中：页面不接受重复提交，参数与回退入口都禁用，直到窗口把结果交回。
         self._finalizing = False
+        self._connection_cancelling = False
+        self._cleanup_required = False
         # 端口丢失时最终按钮改为“重新连接仪器”：不保存配置、不创建新运行。
         self._reconnect_required = False
+        self._projecting = False
+        self._quick_form = None
+        self.shared_editing = False
         # 进入最终动作前这些控件各自的可用状态；退出时按原样恢复，不能一律启用。
         self._finalizing_enabled: dict[QWidget, bool] = {}
         # 设备身份绑定：信号源/频谱仪各一条（角色键），电源按 ``supply_id`` 多条
@@ -207,6 +217,14 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         """按页面协议构建并返回配置页根 widget。"""
         self._build_ui()
         return self
+
+    def use_quick_form(self) -> None:
+        from .quick.configuration_form import TestFormBinding, mount_form
+
+        host, self._quick_form = mount_form(self, "TestConfigurationForm.qml", TestFormBinding)
+        for index in range(self.layout().count()):
+            self.layout().itemAt(index).widget().hide()
+        self.layout().addWidget(host, 1)
 
     def _build_ui(self):
         root = QVBoxLayout(self)
@@ -586,6 +604,7 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         self.power_scan_import_error = None
         self._sync_power_scan_plan_actions()
         self._refresh_power_scan_previews()
+        self._notify_form_edit()
 
     def _sync_power_scan_plan_actions(self) -> None:
         """结构错误存在时显示“重建计划”，正常编辑时不打扰用户。"""
@@ -628,6 +647,8 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         )
         row.remove_requested.connect(self.remove_power_scan_plan)
         row.values_changed.connect(self._refresh_power_scan_previews)
+        for field in (row.start_power, row.step, row.stop_power):
+            field.textChanged.connect(self._notify_form_edit)
         self.power_scan_plan_layout.addWidget(row)
         self.power_scan_plan_rows.append(row)
         return row
@@ -649,6 +670,7 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
             row.set_number(number)
             row.delete_button.setEnabled(removable)
         self._refresh_power_scan_previews()
+        self._notify_form_edit()
 
     def _refresh_power_scan_previews(self) -> None:
         """按当前行读数刷新每段点位文本与汇总；只改显示，不改用户输入。
@@ -830,6 +852,17 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         for widget in (self.freq_start, self.freq_stop, self.freq_step):
             widget.valueChanged.connect(self._on_frequency_changed)
         self.freq_extra.textChanged.connect(self._on_frequency_changed)
+        for field in (
+            self.freq_start, self.freq_stop, self.freq_step, self.freq_extra,
+            self.max_input_power, self.driver_gain, self.driver_max_input_power,
+        ):
+            field.textChanged.connect(self._notify_form_edit)
+        for field in (self.compression_combo, self.attenuator_combo):
+            field.currentTextChanged.connect(self._notify_form_edit)
+
+    def _notify_form_edit(self, *_args) -> None:
+        if not self._projecting:
+            self.form_changed.emit()
 
     def _on_frequency_changed(self, *_args) -> None:
         """用户改动了任一频率字段：清除加载错误并刷新预览。"""
@@ -859,7 +892,7 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
             set_tone(self.freq_summary, preview.summary_tone)
 
     def request_save(self):
-        if self.read_only_reason or self._simulation_mode:
+        if self._finalizing or self.read_only_reason or self._simulation_mode:
             return
         if self.validate(): self.save_requested.emit()
 
@@ -905,6 +938,7 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
                 widget.setEnabled(
                     previous.get(widget, True) and not self.read_only_reason
                 )
+        self.form_projected.emit()
 
     def set_read_only(self, reason: str | None) -> None:
         """按统一会话给出的版本结论切换只读态。
@@ -939,6 +973,7 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
             self._read_only_enabled = {}
             for widget in widgets:
                 widget.setEnabled(previous.get(widget, True))
+        self.form_projected.emit()
 
     def set_finalizing(self, active: bool) -> None:
         """进入/退出最终动作状态：禁用提交、回退与参数编辑。
@@ -959,10 +994,12 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
             self.driver_parameters_group,
         )
         self._finalizing = active
+        self._connection_cancelling = False
         if active:
             self._finalizing_enabled = {widget: widget.isEnabled() for widget in widgets}
             for widget in widgets:
                 widget.setEnabled(False)
+            self.form_projected.emit()
             return
         previous = self._finalizing_enabled
         self._finalizing_enabled = {}
@@ -979,6 +1016,19 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
                 widget.setEnabled(False)
         if self.read_only_reason:
             self.finalize_run_btn.setEnabled(False)
+        self.form_projected.emit()
+
+    def set_connection_cancelling(self) -> None:
+        self._connection_cancelling = True
+        self.form_projected.emit()
+
+    def set_cleanup_required(self, active: bool) -> None:
+        self._cleanup_required = active
+        self.form_projected.emit()
+
+    def show_power_validation_error(self, message: str) -> None:
+        if self._quick_form is not None and self.isVisible():
+            self._quick_form.show_error(f"电源配置：{message}")
 
     def set_run_status(self, text: str) -> None:
         """显示当前执行状态；由窗口在连接/清理后更新。
@@ -988,6 +1038,7 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         """
         state = self.view_model.set_run_status(text)
         self.run_status_label.setText(state.run_status)
+        self.form_projected.emit()
 
     def set_reconnect_required(self, required: bool) -> None:
         """切换最终按钮的语义：已有运行但端口丢失时只重连，不重建运行。"""
@@ -997,12 +1048,14 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
             self.finalize_run_btn.setToolTip(
                 "使用当前执行上下文的冻结硬件快照重新连接仪器"
             )
+            self.form_projected.emit()
             return
         self.finalize_run_btn.setText("连接仪器")
         self.finalize_run_btn.setToolTip(
             "校验并保存当前配置，释放旧端口并冻结执行上下文，然后检查全部仪器；"
             "连接成功后才进入测量，失败会留在本页"
         )
+        self.form_projected.emit()
 
     def validate(self):
         """校验当前表单；先同步整份控件读数，再汇总页面错误。
@@ -1014,10 +1067,21 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         # 明确失败，保存就会把对应条目的地址清空，看起来像“电源无故消失”。
         self.build_config()
         errors = list(getattr(self, "binding_problems", []))
+        errors.extend(self.input_errors().values())
         errors.extend(self.form_adapter.validation_errors())
         return self.form_adapter.report_errors(errors)
 
+    def input_errors(self) -> dict[str, str]:
+        return self._quick_form.input_errors() if self._quick_form is not None else {}
+
     def build_config(self, base=None):
+        reading = self.read_configuration_form(base)
+        if not self.shared_editing:
+            self.view_model.update_form(reading.document, bindings=self.device_bindings)
+            self.view_model.update_test_parameters(reading.test_parameters)
+        return reading.document
+
+    def read_configuration_form(self, base=None):
         """按当前控件值组装完整配置（控件读数经表单 Adapter）。
 
         ``base`` 是组装基线（缺省为页面自己的配置副本）。运行协调器传入它持有的
@@ -1027,10 +1091,6 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         """
         reading = self.form_adapter.read_form(base)
         config = reading.document
-        self.view_model.update_form(config, bindings=self.device_bindings)
-        # 测试参数是视图模型的类型化快照：非法频率文本不进入快照，页面校验仍按原文案
-        # 报告（步骤 6 的读数边界，步骤 7 保持），但快照与上面的文档来自同一次读数。
-        self.view_model.update_test_parameters(reading.test_parameters)
         # 设备身份绑定随配置一起保存：角色 -> 完整设备码等稳定标识。各仪器的 address 由
         # 绑定里的当前地址写入（当前测量链路按地址连接），身份用于下次扫描时按完整设备码
         # 重新识别同一台设备，而不是依赖可能变化的 IP。
@@ -1039,7 +1099,7 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         else:
             # 页面没有绑定时清掉基线里的旧绑定，避免保存出“地址已换、身份还是上一台”的配置。
             config.pop("device_bindings", None)
-        return config
+        return replace(reading, document=config)
 
     def _apply_driver_gain_state(self) -> None:
         """按驱动模式显示或隐藏整张驱放参数卡。
@@ -1056,8 +1116,10 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         self._apply_driver_gain_state()
         self._dirty_baseline = copy.deepcopy(self.build_config(self.config))
         # 切换测试模式本身不算“已修改”：页面与视图模型同时重置干净基线。
-        self.view_model.mark_clean()
+        if not self.shared_editing:
+            self.view_model.mark_clean()
         self.driver_mode_changed.emit(self.test_mode_enabled)
+        self.form_projected.emit()
 
     def is_dirty(self) -> bool:
         """当前控件读数是否与上次干净基线不同。
@@ -1067,17 +1129,71 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         保证视图模型在判定前已经看到本次控件读数。
         """
         current = self.build_config(self.config)
-        return self.view_model.dirty or current != self._dirty_baseline
+        return (not self.shared_editing and self.view_model.dirty) or current != self._dirty_baseline or bool(self.input_errors())
 
     def mark_clean(self) -> None:
         self._dirty_baseline = copy.deepcopy(self.build_config(self.config))
-        self.view_model.mark_clean()
+        if not self.shared_editing:
+            self.view_model.mark_clean()
 
     def driver_mode_requested(self) -> bool:
         """返回欢迎页选择的驱放测试模式。"""
         return bool(self.test_mode_enabled)
 
     # -- 冻结运行配置回填 ---------------------------------------------------
+    def capture_edit_state(self):
+        fields = self.text_fields()
+        return (
+            self.config, self.build_config(), self._dirty_baseline,
+            self.device_bindings, self.binding_problems,
+            self.frequency_import_error, self.power_scan_import_error,
+            {key: (field.text(), field.value() if hasattr(field, "value") else None)
+             for key, field in fields.items()},
+            [row.values() for row in self.power_scan_plan_rows],
+            self._quick_form.capture_input() if self._quick_form is not None else None,
+        )
+
+    def restore_edit_state(self, state) -> None:
+        (config, document, baseline, bindings, problems, frequency_error,
+         scan_error, texts, plans, draft_input) = state
+        self.apply_config(document)
+        self.config = config
+        self._dirty_baseline = baseline
+        self.device_bindings = bindings
+        self.binding_problems = problems
+        self._projecting = True
+        try:
+            self._replace_power_scan_plan_rows(plans)
+        finally:
+            self._projecting = False
+        self.frequency_import_error = frequency_error
+        self.power_scan_import_error = scan_error
+        for key, field in self.text_fields().items():
+            with QSignalBlocker(field):
+                text, value = texts[key]
+                if value is not None:
+                    field.setValue(value)
+                field.setText(text)
+        self._sync_power_scan_plan_actions()
+        self._refresh_power_scan_previews()
+        self._refresh_frequency_preview()
+        if self._quick_form is not None and draft_input is not None:
+            self._quick_form.restore_input(draft_input)
+        self.form_projected.emit()
+
+    def text_fields(self):
+        names = (
+            "freq_start", "freq_step", "freq_stop", "freq_extra", "max_input_power",
+            "driver_gain", "driver_max_input_power",
+        )
+        fields = {name: getattr(self, name) for name in names}
+        for index, row in enumerate(self.power_scan_plan_rows):
+            fields.update({
+                f"scan_{index}_{name}": getattr(row, name)
+                for name in ("start_power", "step", "stop_power")
+            })
+        return fields
+
     def apply_config(self, config) -> None:
         """把一份已冻结的配置编写文档确定性地投影到控件。
 
@@ -1099,12 +1215,15 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         previous_bindings = self.device_bindings
         previous_problems = self.binding_problems
         self.device_bindings = bindings
+        self._projecting = True
         try:
             projected = self.form_adapter.apply_configuration(config)
         except ConfigBackfillError:
             self.device_bindings = previous_bindings
             self.binding_problems = previous_problems
             raise
+        finally:
+            self._projecting = False
         self.config = projected
         self._refresh_frequency_preview()
         self._apply_driver_gain_state()
@@ -1117,4 +1236,8 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         # 规范化结果，刚回填完的页面不算已修改。
         built = self.build_config(self.config)
         self._dirty_baseline = copy.deepcopy(built)
-        self.view_model.load(built, bindings=self.device_bindings)
+        if not self.shared_editing:
+            self.view_model.load(built, bindings=self.device_bindings)
+        if self._quick_form is not None:
+            self._quick_form.clear_error()
+        self.form_projected.emit()

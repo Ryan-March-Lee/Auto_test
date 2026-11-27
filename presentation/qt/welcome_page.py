@@ -516,6 +516,19 @@ class WelcomePage(QWidget):
         # 构造时窗口还没有实际尺寸，先按缩放 1 落一遍字号，避免露出样式表的通用字号。
         self._apply_scale(force=True)
 
+    def use_quick_view(self) -> None:
+        from .quick.configuration_form import mount_form
+        from .quick.welcome import WelcomeBinding
+
+        layout = self.layout()
+        while layout.count():
+            layout.takeAt(0)
+        for widget in (self._title, self._subtitle, *self._buttons, self._load_link):
+            widget.hide()
+        layout.setContentsMargins(0, 0, 0, 0)
+        host, self._quick_view = mount_form(self, "Welcome.qml", WelcomeBinding)
+        layout.addWidget(host)
+
     # ---- 随窗口缩放 ---------------------------------------------------------
 
     def _layout_scale(self) -> float:

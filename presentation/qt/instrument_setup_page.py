@@ -377,6 +377,15 @@ class InstrumentSetupPage(QWidget):
         self.next_btn.clicked.connect(self.request_next)
         self.return_welcome_btn.clicked.connect(self.return_welcome_requested.emit)
 
+    def use_quick_view(self) -> None:
+        from .quick.configuration_form import mount_form
+        from .quick.discovery import DiscoveryBinding
+
+        self.discovery_panel.quick_view = True
+        host, self._quick_view = mount_form(self, "DeviceDiscovery.qml", DiscoveryBinding)
+        self.overlay_host.hide()
+        self.layout().addWidget(host, 1)
+
     def _on_discovery_phase_changed(self, _phase: str) -> None:
         """发现流程推进后更新页面动作：只有可交互的本次结果才给这些入口。"""
         self._sync_actions()

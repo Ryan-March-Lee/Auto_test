@@ -1,7 +1,7 @@
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QCoreApplication
 
@@ -591,6 +591,18 @@ class GuiWorkerTests(unittest.TestCase):
         self.assertEqual(results, [port])
         self.assertIs(worker.measurement_port, port)
 
+    def test_instrument_worker_cancelled_before_start_skips_connection(self):
+        connect = Mock()
+        worker = InstrumentWorker(self._contract_run(), connect_factory=connect)
+        stopped = []
+        worker.signals.stopped.connect(stopped.append)
+        worker.stop()
+        worker.run()
+
+        connect.assert_not_called()
+        self.assertIsNone(worker.measurement_port)
+        self.assertEqual(stopped, ["用户停止"])
+
     def test_shared_instrument_worker_stops_after_connecting_before_handoff(self):
         class _Port:
             def __init__(self):
@@ -600,10 +612,7 @@ class GuiWorkerTests(unittest.TestCase):
                 self.close_calls.append(close_rf)
 
         port = _Port()
-        worker = InstrumentWorker(
-            self._contract_run(), sleep_fn=lambda _seconds: None
-        )
-        worker.stop()
+        worker = InstrumentWorker(self._contract_run(), sleep_fn=lambda _seconds: worker.stop())
         stopped = []
         worker.signals.stopped.connect(stopped.append)
         with patch("app.gui_runtime.connect_instruments", return_value=port):
@@ -626,12 +635,16 @@ class GuiWorkerTests(unittest.TestCase):
         worker = InstrumentWorker(
             self._contract_run(), sleep_fn=lambda _seconds: None
         )
-        worker.stop()
         stopped = []
         messages = []
         worker.signals.stopped.connect(stopped.append)
         worker.signals.message.connect(messages.append)
-        with patch("app.gui_runtime.connect_instruments", return_value=port):
+
+        def connect(_run):
+            worker.stop()
+            return port
+
+        with patch("app.gui_runtime.connect_instruments", side_effect=connect):
             worker.run()
 
         # 关闭未确认时不能丢引用：协调器必须能看到它并转入人工清理。

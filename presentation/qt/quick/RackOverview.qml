@@ -1,0 +1,168 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtQuick.Controls.Basic
+import QtQuick.Layouts
+
+Rectangle {
+    id: root
+    required property var form
+    required property var theme
+    color: theme.canvas
+
+    function dropSupply(supply: string, position: point) {
+        const trayPoint = tray.mapFromItem(null, position);
+        if (tray.contains(trayPoint)) {
+            form.place(supply, -1);
+            return;
+        }
+        for (let i = 0; i < slots.count; ++i) {
+            const slot = slots.itemAt(i);
+            if (slot && slot.contains(slot.mapFromItem(null, position))) {
+                form.place(supply, i);
+                return;
+            }
+        }
+    }
+
+    component SupplyCard: MeasurementButton {
+        id: card
+        required property string supply
+        theme: root.theme
+        text: supply
+        objectName: (slotIndex < 0 ? "tray_" : "slot_") + supply
+        highlighted: root.form.state.selected === supply
+        onClicked: {
+            const selected = root.form.state.selected;
+            if (slotIndex >= 0 && selected && selected !== supply) root.form.placeSelected(slotIndex);
+            else root.form.select(supply);
+        }
+        property int slotIndex: -1
+        DragHandler {
+            id: drag
+            target: null
+            enabled: card.visible && root.visible
+            onGrabChanged: (transition, point) => {
+                if (transition === PointerDevice.UngrabExclusive && enabled)
+                    root.dropSupply(card.supply, point.scenePosition);
+            }
+        }
+        z: drag.active ? 1 : 0
+        transform: Translate {
+            x: drag.active ? drag.activeTranslation.x : 0
+            y: drag.active ? drag.activeTranslation.y : 0
+        }
+    }
+
+    ColumnLayout {
+        width: Math.min(1000, root.width - 36)
+        x: (root.width - width) / 2
+        y: 18
+        height: root.height - 36
+        spacing: 10
+        Label {
+            text: "仪器排布"
+            Layout.alignment: Qt.AlignHCenter
+            font.pixelSize: 26
+            font.bold: true
+            color: root.theme.text
+        }
+        Label {
+            Layout.alignment: Qt.AlignHCenter
+            text: [root.form.state.source || "信号源", root.form.state.driver ? "驱动功放" : "",
+                   "主功放", root.form.state.analyzer || "频谱仪"].filter(Boolean).join("  →  ")
+            color: root.theme.text
+            textFormat: Text.PlainText
+        }
+        WizardGroup {
+            Layout.fillWidth: true
+            theme: root.theme
+            title: "待排布电源"
+            contentHeight: tray.implicitHeight
+            Item {
+                id: tray
+                width: parent.width
+                readonly property int columns: Math.max(1, Math.floor(width / 140))
+                implicitHeight: Math.max(1, Math.ceil(root.form.tray.length / columns)) * 38
+                Label {
+                    visible: root.form.tray.length === 0
+                    text: root.form.state.total > 0 ? "全部电源已放入架位" : "当前没有电源"
+                    color: root.theme.text_secondary
+                }
+                Repeater {
+                    model: root.form.tray
+                    delegate: SupplyCard {
+                        required property int index
+                        required property string modelData
+                        supply: modelData
+                        x: (index % tray.columns) * 140
+                        y: Math.floor(index / tray.columns) * 38
+                        width: 132
+                    }
+                }
+            }
+        }
+        Label {
+            text: "将电源拖入架位，或选中电源后点击架位。"
+            color: root.theme.text_secondary
+        }
+        GridLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            columns: 3
+            Repeater {
+                id: slots
+                model: 9
+                delegate: Rectangle {
+                    id: slot
+                    required property int index
+                    readonly property string supply: root.form.state.slots[index] ?? ""
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    Layout.minimumHeight: 46
+                    color: root.theme.surface
+                    border.color: root.theme.border_strong
+                    radius: parseFloat(root.theme.radius_card)
+                    MeasurementButton {
+                        objectName: "rackSlot" + slot.index
+                        anchors.fill: parent
+                        anchors.margins: 5
+                        theme: root.theme
+                        text: "架位 " + (slot.index + 1)
+                        visible: slot.supply.length === 0 || root.form.state.selected.length > 0
+                        onClicked: root.form.placeSelected(slot.index)
+                    }
+                    SupplyCard {
+                        anchors.centerIn: parent
+                        supply: slot.supply
+                        slotIndex: slot.index
+                        visible: supply.length > 0
+                    }
+                }
+            }
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            MeasurementButton { theme: root.theme; text: "上一步"; onClicked: root.form.request("back") }
+            MeasurementButton {
+                theme: root.theme
+                text: "退回托盘"
+                enabled: root.form.state.selected.length > 0
+                      && root.form.state.slots.indexOf(root.form.state.selected) >= 0
+                onClicked: root.form.placeSelected(-1)
+            }
+            Item { Layout.fillWidth: true }
+            Label {
+                text: root.form.state.placed + " / " + root.form.state.total + " 台电源已排布"
+                color: root.theme.text_secondary
+            }
+            MeasurementButton {
+                objectName: "rackNext"
+                theme: root.theme
+                text: "下一步"
+                enabled: root.form.state.ready
+                highlighted: true
+                onClicked: root.form.request("next")
+            }
+        }
+    }
+}

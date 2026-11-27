@@ -145,6 +145,12 @@ class InstrumentWorker(BaseWorker):
         self.connect_factory = connect_factory
         # 自行关闭但未确认关闭的端口：保留引用，由协调器收管为未决清理。
         self.unreleased_port = None
+        self._handoff_port = None
+
+    def take_handoff_port(self):
+        """Claim the result once, from the GUI thread or after waiting for shutdown."""
+        port, self._handoff_port = self._handoff_port, None
+        return port
 
     def _close_own_port(self, controller) -> None:
         """关闭尚未交接的端口；未确认关闭时保留引用并报告，绝不静默丢弃。"""
@@ -175,6 +181,9 @@ class InstrumentWorker(BaseWorker):
             # 缺少运行契约时明确失败：连接仪器必须绑定本次运行，绝不使用全局配置。
             prepared = require_prepared_run(self.prepared_run, "仪器连接")
             connect_instruments = self.connect_factory or self._default_factory("connect_instruments")
+            if self._stop_requested:
+                self._emit_stopped(self.stop_reason)
+                return
             controller = connect_instruments(prepared)
             self.measurement_port = controller
             if self._stop_requested:
@@ -183,8 +192,12 @@ class InstrumentWorker(BaseWorker):
                 return
             self.signals.progress.emit(75)
             self.sleep_fn(1)
+            if self._stop_requested:
+                self._close_own_port(controller)
+                self._emit_stopped(self.stop_reason)
+                return
             self.signals.progress.emit(100)
-            self.emit_message("仪器连接成功！")
+            self._handoff_port = controller
             handed_off = True
             self.signals.result.emit(controller)
             self.signals.finished.emit()

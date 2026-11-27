@@ -361,7 +361,10 @@ class SimulatedRunLifecycleTests(unittest.TestCase):
             "app.gui_runtime.connect_instruments",
             side_effect=AssertionError("仿真运行不得打开 VISA"),
         ) as visa:
-            window._finalize_run()
+            window.show()
+            self.app.processEvents()
+            self.assertTrue(window.power_page.read_only_reason)
+            click_quick_control(window.test_config_page.findChild(QuickHost), "configurationFinalize")
             visa.assert_not_called()
 
         self.assertTrue(coordinator.is_simulated_run_active())

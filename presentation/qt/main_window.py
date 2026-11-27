@@ -29,6 +29,7 @@ from presentation.qt.configuration_snapshot_actions import ConfigurationSnapshot
 from presentation.qt.test_configuration_page import TestConfigurationPage
 from presentation.qt.configuration_session import ConfigurationSession
 from presentation.qt.connection_dialog import ConnectionDialog
+from presentation.qt.connection_worker_binding import ConnectionWorkerBinding
 from presentation.qt.instrument_setup_page import InstrumentSetupPage
 from presentation.qt.power_configuration_page import PowerConfigurationPage
 from presentation.qt.rack_overview_page import RackOverviewPage
@@ -71,8 +72,10 @@ def apply_light_theme(app: QApplication) -> None:
 class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMainWindow):
     """主窗口：只组装 Qt 界面、注册页面并连接信号。"""
 
-    def __init__(self, config_path=None, *, paths: Any | None = None):
+    def __init__(self, config_path=None, *, paths: Any | None = None,
+                 quick_configuration_wizard: bool = True):
         super().__init__()
+        self.quick_configuration_wizard = quick_configuration_wizard
         self.paths = paths or default_paths()
         self.setWindowTitle("PA自动测试系统 v1.0")
         # 初始几何按屏幕可用区域计算（居中、避开任务栏）；包体尺寸见 window_geometry。
@@ -86,6 +89,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
             configuration_snapshots=build_configuration_snapshot_repository(self.paths),
             mock_paths=build_mock_data_paths(self.paths),
         )
+        self._connection_binding = ConnectionWorkerBinding(self)
         self.measurement_controller.signals.thread_finished.connect(
             self._on_measurement_controller_thread_finished
         )
@@ -156,7 +160,6 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         )
         self.view_stack.addWidget(self.welcome_page)
 
-        # 常驻外壳接管测量区外观：标签页降为内容宿主，注册与生命周期都不变。
         self.measurement_workspace = MeasurementWorkspace(MEASUREMENT_STAGES)
         self.measurement_workspace.configuration_requested.connect(
             self._open_workspace_configuration
@@ -171,8 +174,6 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         )
         self._pending_stage_result_loader = None
         self._register_pages()
-        # 外壳动效开关只由工作台拥有；窗口只把它转发给页面里自绘的读数条，
-        # 页面不反向读取工作台，也不新增第二个开关。
         self.measurement_workspace.animations_changed.connect(
             self._apply_page_animations
         )
@@ -198,7 +199,6 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         self.configuration_editor.set_read_only(
             self.coordinator.editing_read_only_reason()
         )
-        # 测试模式徽标并入工作台页头右侧：系统名与版本号已由窗口标题栏显示，不再重复一行。
         self.measurement_workspace.add_right_widget(self.mode_badge)
         self.workspace_binding.reset_identity()
 
@@ -237,6 +237,13 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         self.power_page.back_requested.connect(self._return_to_rack_page)
         self.power_page.next_requested.connect(self._open_workspace_configuration)
         self.view_stack.insertWidget(3, self.power_page)
+        if self.quick_configuration_wizard:
+            self.welcome_page.use_quick_view()
+            self.connection_page.use_quick_view()
+            self.rack_page.use_quick_view()
+            self.power_page.use_quick_form()
+            self.test_config_page.use_quick_form()
+            self.view_stack.currentChanged.connect(self._cancel_scan_when_leaving_discovery)
 
         central_layout = QVBoxLayout(central_widget)
         central_layout.setContentsMargins(0, 0, 0, 0)
@@ -289,7 +296,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
     def _open_test_configuration_page(self) -> None:
         """排布完成：进整屏电源配置页，把排布页的电源卡片展开成通道卡片。"""
         # 与选择页卡片起点一样，排布卡片的屏幕位置也要在来源页隐藏前读取。
-        start_rects = self.rack_page.power_tile_rects_global()
+        start_rects = {} if self.quick_configuration_wizard else self.rack_page.power_tile_rects_global()
         self.coordinator.begin_configuration()
         # 新测试会话的第一次进入从电源初始值开始；本次会话内返回再进入保留已填参数。
         self.power_page.enter()
@@ -351,6 +358,10 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
             self.workspace_binding.reset_identity()
             self._clear_loaded_rack_layout()
             self.view_stack.setCurrentWidget(self.welcome_page)
+
+    def _cancel_scan_when_leaving_discovery(self, index: int) -> None:
+        if self.view_stack.widget(index) is not self.connection_page:
+            self.connection_page.discovery_panel.cancel_scan()
 
     def _register_pages(self):
         """构造标签页并登记；测量页面通过共享 controller 连接。
@@ -467,6 +478,8 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         tab = TestConfigurationPage(self.config, self)
         tab.save_requested.connect(self.save_config)
         tab.finalize_run_requested.connect(self._finalize_run)
+        tab.cancel_connection_requested.connect(self._connection_binding.cancel)
+        tab.retry_cleanup_requested.connect(self._connection_binding.retry_cleanup)
         tab.power_step_requested.connect(self._return_to_power_configuration)
         tab.validation_failed.connect(
             lambda message: self.add_log_message(f"配置校验失败: {message}")
@@ -490,6 +503,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
             page,
             log=self.add_log_message,
         )
+        self.coordinator.configuration_editor = self.configuration_editor
         return page
 
     def create_visualization_tab(self):
@@ -555,22 +569,19 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
             page.set_reconnect_required(
                 self.coordinator.can_reconnect_current_run()
             )
+            page.set_cleanup_required(self.coordinator.state is RunFlowState.MANUAL_CLEANUP_REQUIRED)
         # 执行上下文切换后页头身份可能变化；配置保存/加载本身不创建执行上下文。
         binding = getattr(self, "workspace_binding", None)
         if binding is not None:
             binding.sync_run_identity(self.coordinator.current_run_id())
 
     def _bind_instrument_worker_signals(self, worker):
-        worker.signals.finished.connect(self.on_instrument_connected)
-        worker.signals.result.connect(self.on_instrument_controller_ready)
-        worker.signals.stopped.connect(self.on_instrument_stopped)
-        worker.signals.error.connect(self.on_instrument_error)
-        worker.signals.message.connect(self.add_log_message)
+        self._connection_binding.bind(worker)
 
     def on_instrument_controller_ready(self, controller):
         """连接结果：由协调器原子提交新端口与待提交运行。"""
         if not self.coordinator.commit_finalization(controller):
-            self.add_log_message("仪器端口提交失败；最终动作未生效，请重试")
+            self.add_log_message("仪器端口未提交")
 
     def on_instrument_connected(self):
         """连接完成：只有协调器已交出正式运行或模拟会话才进入测量区。
@@ -679,6 +690,9 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         if coordinator.state is RunFlowState.FINALIZING and not (
             coordinator.cancel_finalization("窗口关闭")
         ):
+            restore = getattr(self, "_restore_test_config_page", None)
+            if restore is not None:
+                restore()
             return self._keep_window_open(event, "最终动作未能安全撤销；请完成仪器清理后再退出")
         if coordinator.has_pending_run() and not coordinator.abandon_pending_run():
             return self._keep_window_open(event, "待提交运行未能撤销；请完成仪器清理后再退出")

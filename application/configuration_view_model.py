@@ -449,6 +449,7 @@ class ConfigurationViewModel:
         self._draft = ConfigurationDraft()
         self._bindings: Mapping[str, Any] = MappingProxyType({})
         self._validation = ValidationResult()
+        self._input_issues: tuple[ValidationIssue, ...] = ()
         # 最近一次问题来自正式校验（validate()）还是文档转换（load/apply）：正式校验的
         # 结论描述的是那一刻的整份配置，任何字段再被改写后都不能只删一部分继续展示。
         self._validation_is_formal = False
@@ -464,7 +465,7 @@ class ConfigurationViewModel:
         return ConfigurationPageState(
             draft=self._draft,
             bindings=self._bindings,
-            validation=self._validation,
+            validation=self.validation,
             run_status=self._run_status,
             dirty=self.dirty,
         )
@@ -479,7 +480,9 @@ class ConfigurationViewModel:
 
     @property
     def validation(self) -> ValidationResult:
-        return self._validation
+        if not self._input_issues:
+            return self._validation
+        return _merge_issues(self._validation, self._input_issues)
 
     @property
     def run_status(self) -> str:
@@ -488,7 +491,14 @@ class ConfigurationViewModel:
     @property
     def dirty(self) -> bool:
         """当前配置文档与上次干净基线不同。"""
-        return self._authoring_document() != self._clean_baseline
+        return bool(self._input_issues) or self._authoring_document() != self._clean_baseline
+
+    def set_input_errors(self, errors: Mapping[str, str]) -> None:
+        """Record raw field errors that the last parsed configuration cannot represent."""
+        self._input_issues = tuple(
+            ValidationIssue(path=path, code="invalid_input", message=message)
+            for path, message in errors.items()
+        )
 
     def view_state(self) -> ConfigurationViewState:
         """返回连接页读取的只读配置视图（步骤 8）。
@@ -518,6 +528,7 @@ class ConfigurationViewModel:
         不猜默认设备。
         """
         self._read_document(document, bindings)
+        self._input_issues = ()
         self._clean_baseline = self._authoring_document()
         return self.state
 
@@ -612,7 +623,7 @@ class ConfigurationViewModel:
             ConfigurationEditingDocument.from_mapping(self._authoring_document())
         )
         self._validation_is_formal = True
-        return self._validation
+        return self.validation
 
     def save(self) -> ConfigurationAction:
         """请求保存配置：返回带正式文档的 Effect；校验失败时文档为空。"""

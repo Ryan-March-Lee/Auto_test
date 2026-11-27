@@ -121,6 +121,9 @@ class PowerConfigurationPage(PageControllerBindingMixin, QWidget):
     efficiency_calibration_changed = Signal(str, str, bool)
     #: 任一电源字段变化时发出；统一会话用它汇总 dirty（步骤 13 接线）。
     fragment_changed = Signal()
+    input_changed = Signal()
+    form_projected = Signal()
+    configuration_loaded = Signal()
     #: 底部“上一步”：回仪器排布页；切页由主窗口完成。
     back_requested = Signal()
     #: 底部“下一步”：进入工作区的“测试配置”标签页；切页由主窗口完成。
@@ -147,6 +150,7 @@ class PowerConfigurationPage(PageControllerBindingMixin, QWidget):
         #: 卡面上尚未提交的通道上电间隔；计划/绑定刷新时用它覆盖配置里的旧值。
         self._edited_delays: dict[tuple[str, str], float] = {}
         self._finalizing = False
+        self._quick_form = None
         self._fragment_signal_connections: list[tuple[Any, Any]] = []
         #: 仪器排布页的九宫格结果（``supply_id -> 格位下标``），卡片视图按它排相对位置。
         self._rack_slots: dict[str, int] = {}
@@ -254,6 +258,16 @@ class PowerConfigurationPage(PageControllerBindingMixin, QWidget):
         # 构造页面时把文档里的漏极（单条或列表）投影成对应通道的 Cal. 标记。
         self._apply_drain_routes_to_calibration()
         return self
+
+    def use_quick_form(self) -> None:
+        from .quick.configuration_form import mount_form
+        from .quick.power_form import PowerFormBinding
+
+        host, self._quick_form = mount_form(self, "PowerConfigurationForm.qml", PowerFormBinding)
+        content = self._header_row.parentWidget()
+        content.hide()
+        self.layout().takeAt(0)
+        self.layout().addWidget(host)
 
     def _build_power_widgets(self, layout: Any = None) -> None:
         # 卡片下方的「效率测量」框已删除；计划与漏极状态留在页面对象里，
@@ -623,6 +637,10 @@ class PowerConfigurationPage(PageControllerBindingMixin, QWidget):
             else:
                 driver.set_route_checked(route, False)
                 dut.set_route_checked(route, False)
+            if mode != "dut":
+                drains = [item for item in section.read_drain_channels()
+                          if (item["supply_id"], item["channel"]) != route]
+                section.select_drain_routes(drains)
             # 计划里可能没有这条路由候选（例如电源刚解绑）；以计划实际状态为准
             # 回写卡片，避免滚筒停留在一个没有落库的档位。
             self._sync_cards_from_plans()
@@ -706,6 +724,7 @@ class PowerConfigurationPage(PageControllerBindingMixin, QWidget):
                     cleaned[str(supply_id)] = value
         self._rack_slots = cleaned
         self._refresh_card_wall(preserve_edit_state=True)
+        self.form_projected.emit()
 
     def _card_cards(self) -> list[tuple[str, Any]]:
         """当前配置里每台电源的卡片数据；两个通道都显示，档位按上电计划回填。
@@ -1018,6 +1037,7 @@ class PowerConfigurationPage(PageControllerBindingMixin, QWidget):
             self._silent = False
         self._refresh_card_wall(preserve_edit_state=True)
         self._sync_cards_from_plans()
+        self.form_projected.emit()
         self._emit_fragment_changed()
 
     # ---- 配置输入（只取本页负责的字段） ------------------------------------
@@ -1133,7 +1153,40 @@ class PowerConfigurationPage(PageControllerBindingMixin, QWidget):
         不再重复展示绑定问题，只校验通道参数、上电计划与漏极。
         """
         errors = list(self.form_adapter.power_validation_errors(self.config))
+        errors.extend(self.input_errors().values())
         return self.form_adapter.report_errors(errors)
+
+    def input_errors(self) -> dict[str, str]:
+        return self._quick_form.input_errors() if self._quick_form is not None else {}
+
+    def capture_edit_state(self):
+        document = self.build_config()
+        document["driver_mode"] = {"enabled": self.test_mode_enabled}
+        for group, editor in (("dut_amplifier", self.dut_power_plan_editor),
+                              ("driver_amplifier", self.driver_power_plan_editor)):
+            document["power_supply_assignment"][group]["power_plan"] = editor.read_plan()
+        return (
+            self.config, document, self._dirty_baseline,
+            self.device_bindings, self._entry_reset_pending, dict(self._edited_delays),
+            self.card_wall.cards(),
+            self._quick_form.capture_input() if self._quick_form is not None else None,
+        )
+
+    def restore_edit_state(self, state) -> None:
+        config, document, baseline, bindings, reset_pending, delays, cards, draft_input = state
+        self.apply_config(document)
+        self.config = config
+        self._dirty_baseline = baseline
+        self.device_bindings = bindings
+        self._entry_reset_pending = reset_pending
+        self._edited_delays = delays
+        self._refresh_power_plans()
+        self.card_wall.set_cards(
+            [(cell.supply_id, cell.data) for cell in cards], self._rack_slots
+        )
+        if self._quick_form is not None and draft_input is not None:
+            self._quick_form.restore_input(draft_input)
+        self.form_projected.emit()
 
     def apply_config(self, config: Any) -> None:
         """把同一份编辑草稿里的电源字段确定性地回填到控件。"""
@@ -1188,6 +1241,8 @@ class PowerConfigurationPage(PageControllerBindingMixin, QWidget):
             self.mark_clean()
         finally:
             self._silent = False
+        self.configuration_loaded.emit()
+        self.form_projected.emit()
 
     # ---- dirty --------------------------------------------------------------
 
@@ -1217,6 +1272,7 @@ class PowerConfigurationPage(PageControllerBindingMixin, QWidget):
                 and not bool(self.read_only_reason)
                 and self._card_morph is None
             )
+        self.form_projected.emit()
 
     def set_finalizing(self, active: bool) -> None:
         """最终动作进行中禁用电源表单，防止提交后继续改片段。"""
@@ -1230,7 +1286,7 @@ class PowerConfigurationPage(PageControllerBindingMixin, QWidget):
         self._dirty_baseline = copy.deepcopy(self.build_config(self.config))
 
     def is_dirty(self) -> bool:
-        return self.build_config(self.config) != self._dirty_baseline
+        return self.build_config(self.config) != self._dirty_baseline or bool(self.input_errors())
 
     # ---- 控件只读入口（表单组件持有，页面不重复保存） ----------------------
 

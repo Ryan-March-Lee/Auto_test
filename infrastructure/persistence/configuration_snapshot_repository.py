@@ -40,7 +40,10 @@ from application.ports.configuration_snapshots import ConfigurationSnapshot
 from application.ports.types import PathLike
 from infrastructure.config.json_io import load_json_object
 from infrastructure.filesystem.atomic_json import write_json_atomic
-from infrastructure.filesystem.paths import DEFAULT_PATHS, PathService
+from infrastructure.filesystem.paths import (
+    DEFAULT_PATHS,
+    PathService,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +105,7 @@ class FileConfigurationSnapshotRepository:
         root: PathLike | None = None,
         *,
         paths: PathService | None = None,
+        bundled_mock_config: PathLike | None = None,
     ) -> None:
         if root is not None and paths is not None:
             raise ValueError("root 与 paths 只能提供一个")
@@ -110,6 +114,11 @@ class FileConfigurationSnapshotRepository:
             if root is not None
             else (paths or DEFAULT_PATHS).configuration_snapshots_dir
         ).resolve()
+        self.bundled_mock_config = (
+            Path(bundled_mock_config).expanduser().resolve()
+            if bundled_mock_config is not None
+            else None
+        )
 
     def save(
         self,
@@ -183,7 +192,7 @@ class FileConfigurationSnapshotRepository:
                     if path.is_dir() and not path.name.startswith(".")
                 )
             except FileNotFoundError:
-                return ()
+                directories = ()
             except OSError as error:
                 logger.warning("无法列出配置快照目录 %s: %s", self.root, error)
                 return ()
@@ -194,6 +203,20 @@ class FileConfigurationSnapshotRepository:
                 if snapshot is not None:
                     snapshots.append(snapshot)
             snapshots.sort(key=lambda item: item.saved_at, reverse=True)
+            if self.bundled_mock_config is not None and not any(
+                item.display_name.casefold() == "mock" for item in snapshots
+            ) and self.bundled_mock_config.is_file():
+                template = self.bundled_mock_config
+                snapshots.append(
+                    ConfigurationSnapshot(
+                        display_name="Mock",
+                        directory=template.parent,
+                        configuration_path=template,
+                        metadata_path=None,
+                        saved_at="",
+                        is_template=True,
+                    )
+                )
             return tuple(snapshots)
 
     # ---- 提交与恢复 ---------------------------------------------------------
@@ -267,7 +290,11 @@ class FileConfigurationSnapshotRepository:
     # ---- 读取边界 -----------------------------------------------------------
 
     def _existing_for_name(self, name: str) -> ConfigurationSnapshot | None:
-        matches = [snapshot for snapshot in self.list() if snapshot.display_name == name]
+        matches = [
+            snapshot
+            for snapshot in self.list()
+            if snapshot.display_name == name and not snapshot.is_template
+        ]
         return matches[0] if matches else None
 
     def _read_snapshot(self, directory: Path) -> ConfigurationSnapshot | None:
@@ -308,6 +335,12 @@ class FileConfigurationSnapshotRepository:
 
     def _require_configuration_path(self, path: PathLike) -> Path:
         candidate = Path(path).expanduser().resolve()
+        if (
+            self.bundled_mock_config is not None
+            and candidate == self.bundled_mock_config
+            and candidate.is_file()
+        ):
+            return candidate
         root = self.root.resolve()
         try:
             relative = candidate.relative_to(root)

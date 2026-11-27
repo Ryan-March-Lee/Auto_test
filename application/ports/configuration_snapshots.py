@@ -22,15 +22,17 @@ class ConfigurationSnapshot:
     ``rack_slots`` 是仪器排布页的界面恢复信息（``supply_id -> 九宫格格位``），
     与正式配置文档分开保存：正式配置仍只由 ``configuration_path`` 指向的文件
     表达，排布不会进入运行校验、执行上下文或配置迁移。旧快照没有这段信息时为
-    ``None``，界面按配置顺序补位。
+    ``None``，界面按配置顺序补位。内置模板没有独立元数据文件，``is_template`` 为
+    ``True`` 且 ``metadata_path`` 为 ``None``。
     """
 
     display_name: str
     directory: Path
     configuration_path: Path
-    metadata_path: Path
+    metadata_path: Path | None
     saved_at: str
     rack_slots: Mapping[str, int] | None = None
+    is_template: bool = False
 
 
 @dataclass(frozen=True)

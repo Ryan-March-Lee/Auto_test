@@ -18,6 +18,7 @@ from infrastructure.discovery.instrument_discovery import (
 from infrastructure.discovery.simulated_network import demo_idn_responses
 from infrastructure.filesystem.paths import (
     DEFAULT_PATHS,
+    MOCK_CONFIG_FILENAME,
     MockDataPathService,
     PathService,
 )
@@ -51,8 +52,12 @@ def default_paths() -> PathService:
 def build_configuration_snapshot_repository(
     paths: PathService | None = None,
 ) -> FileConfigurationSnapshotRepository:
-    """装配用户配置快照仓储；配置页面不直接依赖基础设施实现。"""
-    return FileConfigurationSnapshotRepository(paths=paths or DEFAULT_PATHS)
+    """装配用户快照仓储，并公开仓库内置的 Mock 配置模板。"""
+    paths = paths or DEFAULT_PATHS
+    return FileConfigurationSnapshotRepository(
+        paths=paths,
+        bundled_mock_config=paths.project_root / MOCK_CONFIG_FILENAME,
+    )
 
 
 def build_configuration_template_loader(

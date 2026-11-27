@@ -98,6 +98,49 @@ class ConfigurationSnapshotRepositoryTests(unittest.TestCase):
         )
         self.assertEqual(len(self.repository.list()), 2)
 
+    def test_bundled_mock_template_is_listed_and_loadable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            template = Path(directory) / "config.mock.json"
+            document = self._document()
+            template.write_text(json.dumps(document), encoding="utf-8")
+            repository = FileConfigurationSnapshotRepository(
+                Path(directory) / "configurations",
+                bundled_mock_config=template,
+            )
+
+            snapshots = repository.list()
+
+            self.assertEqual(len(snapshots), 1)
+            self.assertEqual(snapshots[0].display_name, "Mock")
+            self.assertTrue(snapshots[0].is_template)
+            self.assertIsNone(snapshots[0].metadata_path)
+            self.assertEqual(repository.load(template), document)
+
+    def test_user_mock_snapshot_takes_precedence_over_bundled_template(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "configurations"
+            template = Path(directory) / "config.mock.json"
+            template.write_text("{}", encoding="utf-8")
+            repository = FileConfigurationSnapshotRepository(
+                root, bundled_mock_config=template
+            )
+            saved = repository.save("Mock", self._document())
+
+            snapshots = repository.list()
+
+            self.assertEqual(len(snapshots), 1)
+            self.assertEqual(snapshots[0].configuration_path, saved.configuration_path)
+            with self.assertRaises(ValueError):
+                repository.load(Path(directory) / "other.json")
+
+    def test_bundled_template_is_not_accepted_without_explicit_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            template = Path(directory) / "config.mock.json"
+            template.write_text("{}", encoding="utf-8")
+
+            with self.assertRaises(ValueError):
+                self.repository.load(template)
+
     def test_load_round_trips_user_selected_file(self):
         snapshot = self.repository.save("功放测试", self._document())
         self.assertEqual(

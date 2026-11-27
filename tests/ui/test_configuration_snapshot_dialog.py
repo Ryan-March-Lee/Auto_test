@@ -40,6 +40,18 @@ def _snapshot(name: str, saved_at: str) -> ConfigurationSnapshot:
     )
 
 
+def _template(name: str) -> ConfigurationSnapshot:
+    path = Path("project") / "config.mock.json"
+    return ConfigurationSnapshot(
+        display_name=name,
+        directory=path.parent,
+        configuration_path=path,
+        metadata_path=None,
+        saved_at="",
+        is_template=True,
+    )
+
+
 class _Repository:
     def __init__(self, snapshots=(), error=None):
         self.snapshots = tuple(snapshots)
@@ -107,6 +119,11 @@ class ConfigurationSnapshotDialogTests(unittest.TestCase):
         self.assertEqual(dialog.table.rowCount(), 0)
         self.assertTrue(dialog.empty_hint.isVisible())
         self.assertIn("还没有已保存的配置", dialog.empty_hint.text())
+
+    def test_bundled_template_is_labeled_instead_of_showing_a_saved_time(self):
+        dialog = self._dialog(_Repository((_template("Mock"),)))
+
+        self.assertEqual(dialog.table.item(0, 1).text(), "项目内置模板")
 
     def test_read_failure_is_shown_as_an_empty_state(self):
         messages = []

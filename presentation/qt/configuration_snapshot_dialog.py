@@ -147,7 +147,12 @@ class ConfigurationSnapshotDialog(QDialog):
             for index, snapshot in enumerate(snapshots):
                 self.table.insertRow(index)
                 _set_cell(self.table, index, 0, snapshot.display_name)
-                _set_cell(self.table, index, 1, _format_saved_at(snapshot.saved_at))
+                saved_at = (
+                    "项目内置模板"
+                    if snapshot.is_template
+                    else _format_saved_at(snapshot.saved_at)
+                )
+                _set_cell(self.table, index, 1, saved_at)
         self.empty_hint.setText(
             "还没有已保存的配置。请先在测试配置页“保存配置”后再加载。"
         )

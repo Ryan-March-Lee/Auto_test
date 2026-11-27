@@ -70,7 +70,7 @@ class AmplifierPage(
     load_driver_mapping_requested = Signal()
 
     #: 页面已显示的数据变化（新频点、清空）时发出；工作台据此刷新阶段摘要。
-    stage_summary_changed = Signal()
+    stage_summary_changed = Signal(object)
 
     def __init__(
         self,
@@ -111,8 +111,6 @@ class AmplifierPage(
             run_provider=run_provider,
         )
         self.realtime_buffer = RealtimeMeasurementBuffer()
-        # 上一份已展示的摘要：只有真正变化时才通知工作台刷新阶段条。
-        self._last_stage_summary: StageSummary | None = None
         self.root = self.build_ui()
 
     def build_ui(self) -> QWidget:
@@ -470,22 +468,6 @@ class AmplifierPage(
         if not frequencies:
             return StageSummary.not_started()
         return StageSummary(frequency_headline(len(frequencies)))
-
-    def _refresh_stage_summary(self) -> None:
-        """把频点数摘要写进阶段条，并通知工作台刷新。
-
-        同一份摘要重复写入时不发信号：实时测量按频点刷新时，阶段条只在频点数真的
-        变化时才需要更新。
-        """
-        summary = self.stage_summary()
-        if summary == self._last_stage_summary:
-            return
-        self._last_stage_summary = summary
-        self.stage_summary_changed.emit()
-
-    def _update_navigation(self) -> None:
-        super()._update_navigation()
-        self._refresh_stage_summary()
 
     def _update_plot(self, data: Mapping[str, Any]) -> None:
         update_plot = getattr(self.amplifier_plot_widget, "update_plot", None)

@@ -1,8 +1,7 @@
-"""阶段摘要的纯数据契约（重构计划步骤 15）。
+"""阶段摘要的数据与发布契约（重构计划步骤 15）。
 
 三个测量页各自从“已经显示出来的数据”里取一句话摘要交给工作台，工作台只负责把它
-排版到阶段条，不重新统计频点、不读结果 DTO，也不发起新的业务查询。本模块只定义
-这份摘要的形状与一个纯格式函数：
+排版到阶段条，不重新统计频点、不读结果 DTO，也不发起新的业务查询。
 
 - :class:`StageSummary`：阶段条上的一句话摘要（``headline``）；有数据时写频点数，
   没有数据时统一写“未开始”，不显示 0 或占位假值；
@@ -19,6 +18,8 @@ from typing import Any
 __all__ = [
     "NOT_STARTED",
     "StageSummary",
+    "StageSummaryMixin",
+    "StageSummaryPublication",
     "frequency_headline",
 ]
 
@@ -51,6 +52,39 @@ class StageSummary:
     def not_started(cls) -> "StageSummary":
         """空态摘要：阶段条只说“未开始”，不伪造数量。"""
         return cls(NOT_STARTED)
+
+
+@dataclass(frozen=True)
+class StageSummaryPublication:
+    """页面在 GUI 线程发布的摘要，附带当时的展示代次。"""
+
+    generation: int
+    summary: StageSummary
+
+
+class StageSummaryMixin:
+    """三个测量页共用的发布逻辑；只在接收结果、载入或清空时调用。"""
+
+    _stage_summary_generation = 0
+    _published_stage_summary: StageSummaryPublication | None = None
+    _suspend_stage_summary = False
+
+    def set_stage_summary_generation(self, generation: int) -> None:
+        # 保留上次发布时的代次；换运行不等于页面接收了新数据。
+        self._stage_summary_generation = generation
+
+    def stage_summary_publication(self) -> StageSummaryPublication | None:
+        return self._published_stage_summary
+
+    def _refresh_stage_summary(self) -> None:
+        if self._suspend_stage_summary:
+            return
+        publication = StageSummaryPublication(
+            self._stage_summary_generation, self.stage_summary()
+        )
+        if publication != self._published_stage_summary:
+            self._published_stage_summary = publication
+            self.stage_summary_changed.emit(publication)
 
 
 def frequency_headline(count: int) -> str:

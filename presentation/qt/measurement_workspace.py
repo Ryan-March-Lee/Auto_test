@@ -67,8 +67,8 @@ from .measurement_stage import (
     StageDescriptor,
     StageState,
 )
-from .measurement_stage_rail import MeasurementStageRail
 from .motion import RevealDirection, RevealHandle, reveal
+from .quick.stage_rail import QuickStageRail
 from .stage_summary import StageSummary
 from .theme import MOTION_REVEAL_MS, TOKENS, set_button_variant
 
@@ -268,7 +268,7 @@ class MeasurementWorkspace(QWidget):
         top_layout.setContentsMargins(*_TOP_BAR_MARGINS)
         top_layout.setSpacing(12)
 
-        self.rail = MeasurementStageRail(self._stages, self.top_bar)
+        self.rail = QuickStageRail(self._stages, self.top_bar)
         self.rail.setObjectName("measurementWorkspaceRail")
         self.rail.stage_selected.connect(self._on_rail_stage_selected)
         top_layout.addWidget(self.rail, 1)
@@ -327,8 +327,8 @@ class MeasurementWorkspace(QWidget):
 
     # ---- 读取 ---------------------------------------------------------------
 
-    def stage_rail(self) -> MeasurementStageRail:
-        """常驻阶段条；窗口在步骤 5 之后可据此做细粒度检查。"""
+    def stage_rail(self) -> QuickStageRail:
+        """工作台顶栏的 QML 阶段条。"""
         return self.rail
 
     def current_stage(self) -> str | None:

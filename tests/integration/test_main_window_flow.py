@@ -39,6 +39,13 @@ from presentation.qt.measurement_state import (
 )
 from presentation.qt.theme import MOTION_COMPLETE_MS
 from tests.integration.test_gui_two_phase_flow import _fully_valid_gui_config
+from tests.support.quick_stage_rail import (
+    click_stage,
+    completion_running,
+    pulse_running,
+    stage_button,
+    wait_for_quick,
+)
 from tests.ui.test_gui_import import gui_dependencies_available
 
 
@@ -1086,7 +1093,10 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self._silence_dialogs()
         window = self._window()
         window._enter_test_mode(False)
+        window.show()
+        self.app.processEvents()
         workspace = window.measurement_workspace
+        rail = workspace.stage_rail()
 
         self.assertIs(window.tab_widget.currentWidget(), window.test_config_page)
         self.assertTrue(workspace.is_utility_view())
@@ -1096,13 +1106,21 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
             "已经在测试配置页时“配置”不能留下可点的空动作",
         )
 
-        workspace.stage_rail().stage_button("amplifier").click()
+        click_stage(rail, "amplifier")
         self.app.processEvents()
 
         self.assertIs(window.tab_widget.currentWidget(), window.amplifier_page)
         self.assertEqual(workspace.current_stage(), "amplifier")
         self.assertTrue(workspace.configuration_btn.isEnabled())
         self.assertIs(window.status_panel.parentWidget(), window.amplifier_page.status_slot)
+
+        # 标签页不可见时导航被拒绝，QML 仍以实际当前页为准。
+        visualization = window.tab_widget.indexOf(window.visualization_page)
+        window.tab_widget.setTabVisible(visualization, False)
+        click_stage(rail, "visualization")
+        self.assertIs(window.tab_widget.currentWidget(), window.amplifier_page)
+        self.assertTrue(stage_button(rail, "amplifier").property("selected"))
+        self.assertFalse(stage_button(rail, "visualization").property("selected"))
 
         window.tab_widget.setCurrentWidget(window.test_config_page)
         self.app.processEvents()
@@ -1116,7 +1134,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         window = self._window()
         window._enter_test_mode(False)
         workspace = window.measurement_workspace
-        workspace.stage_rail().stage_button("cable_loss").click()
+        stage_button(workspace.stage_rail(), "cable_loss").click()
         self.app.processEvents()
 
         page = window.cable_loss_page
@@ -1159,13 +1177,13 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self._silence_dialogs()
         window = self._window()
         window._enter_test_mode(False)
+        window.show()
+        self.app.processEvents()
         workspace = window.measurement_workspace
-        button = workspace.stage_rail().stage_button("cable_loss")
-        self.assertNotEqual(
-            button.focusPolicy(), Qt.FocusPolicy.NoFocus, "阶段项必须可聚焦"
-        )
-
-        QTest.keyClick(button, Qt.Key.Key_Space)
+        rail = workspace.stage_rail()
+        rail.setFocus()
+        stage_button(rail, "cable_loss").forceActiveFocus(Qt.FocusReason.TabFocusReason)
+        QTest.keyClick(rail, Qt.Key.Key_Space)
         self.app.processEvents()
 
         self.assertIs(window.tab_widget.currentWidget(), window.cable_loss_page)
@@ -1175,7 +1193,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self._silence_dialogs()
         window = self._window()
         window._enter_test_mode(False)
-        window.measurement_workspace.stage_rail().stage_button("cable_loss").click()
+        stage_button(window.measurement_workspace.stage_rail(), "cable_loss").click()
         self.app.processEvents()
 
         window.measurement_workspace.configuration_btn.click()
@@ -1370,7 +1388,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         )
 
         self.assertTrue(workspace.progress_active())
-        self.assertTrue(workspace.stage_rail().is_pulsing())
+        self.assertTrue(pulse_running(workspace.stage_rail()))
 
         window.measurement_controller.signals.progress.emit(46)
         self.app.processEvents()
@@ -1381,10 +1399,10 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         )
 
         self.assertFalse(workspace.progress_active())
-        self.assertFalse(workspace.stage_rail().is_pulsing())
+        self.assertFalse(pulse_running(workspace.stage_rail()))
         self.assertEqual(workspace.progress_value(), 0)
 
-    def test_completion_sweep_plays_once_and_stops_on_the_configuration_page(self):
+    def test_completion_feedback_plays_once_and_motion_stops_on_configuration(self):
         self._silence_dialogs()
         window = self._connected_window()
         window.show()
@@ -1400,36 +1418,36 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
             window, MeasurementKind.CABLE_LOSS, MeasurementStatus.COMPLETED
         )
 
-        self.assertTrue(rail.is_sweeping())
-        self.assertEqual(rail.sweep_target_key(), "cable_loss")
+        self.assertTrue(completion_running(rail, "cable_loss"))
 
-        rail.sweep_animation().setCurrentTime(MOTION_COMPLETE_MS)
-        self.app.processEvents()
-        self.assertFalse(rail.is_sweeping())
+        self.assertTrue(wait_for_quick(
+            lambda: not completion_running(rail, "cable_loss"),
+            timeout_ms=MOTION_COMPLETE_MS + 1000,
+        ))
 
         self._emit_measurement_state(
             window, MeasurementKind.CABLE_LOSS, MeasurementStatus.COMPLETED
         )
         self.assertFalse(
-            rail.is_sweeping(), "重复写入完成态不重播扫过"
+            completion_running(rail, "cable_loss"), "重复写入完成态不重播完成动效"
         )
 
         self._emit_measurement_state(
             window, MeasurementKind.CABLE_LOSS, MeasurementStatus.RUNNING
         )
-        self.assertTrue(rail.is_pulsing())
+        self.assertTrue(pulse_running(rail))
 
         window.measurement_workspace.configuration_btn.click()
         self.app.processEvents()
 
         self.assertTrue(workspace.is_utility_view())
         self.assertFalse(
-            rail.is_pulsing(),
+            pulse_running(rail),
             "切到配置页时阶段条动画必须停止，不能留在后台空转",
         )
 
-    def test_completion_while_the_configuration_page_is_open_does_not_sweep(self):
-        """配置页把阶段条降为参考信息：此时完成只落绿，不播扫过。"""
+    def test_completion_while_the_configuration_page_is_open_is_static(self):
+        """配置页把阶段条降为参考信息：此时完成直接显示终态。"""
         self._silence_dialogs()
         window = self._connected_window()
         window.show()
@@ -1451,10 +1469,9 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
 
         self.assertIs(rail.state_for("cable_loss"), StageState.COMPLETED)
         self.assertFalse(
-            rail.is_sweeping(),
-            "没有当前阶段时不播扫过，完成态等回到测量页再看",
+            completion_running(rail, "cable_loss"),
+            "没有当前阶段时不播放完成动效",
         )
-        self.assertIsNone(rail.sweep_target_key())
 
     def test_closing_the_window_stops_the_running_micro_motion(self):
         self._silence_dialogs()
@@ -1467,15 +1484,15 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self._emit_measurement_state(
             window, MeasurementKind.CABLE_LOSS, MeasurementStatus.RUNNING
         )
-        self.assertTrue(rail.is_pulsing())
+        self.assertTrue(pulse_running(rail))
 
         window.close()
         self.app.processEvents()
 
         self.assertFalse(
-            rail.is_pulsing(), "窗口关闭后不能留下呼吸计时器"
+            pulse_running(rail), "窗口关闭后不能留下呼吸计时器"
         )
-        self.assertFalse(rail.is_sweeping())
+        self.assertFalse(completion_running(rail, "cable_loss"))
 
     # ---- 步骤 8：controller 状态 → 阶段条 ------------------------------------
 
@@ -1569,7 +1586,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
             window, MeasurementKind.CABLE_LOSS, MeasurementStatus.COMPLETED
         )
 
-        rail.stage_button("amplifier").click()
+        stage_button(rail, "amplifier").click()
         self.app.processEvents()
         window.measurement_workspace.configuration_btn.click()
         self.app.processEvents()

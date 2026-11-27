@@ -42,6 +42,7 @@ from presentation.qt.measurement_workspace import (  # noqa: E402
 from presentation.qt.stage_summary import (  # noqa: E402
     NOT_STARTED,
     StageSummary,
+    StageSummaryMixin,
 )
 from presentation.qt.workspace_binding import WorkspaceBinding  # noqa: E402
 
@@ -92,13 +93,14 @@ def _destroy(widget):
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
-class _SummaryPage(QWidget):
-    """带阶段摘要的最小页面替身：绑定层只依赖 ``stage_summary`` 与变更信号。"""
+class _SummaryPage(StageSummaryMixin, QWidget):
+    """用真实的摘要发布逻辑替代测量数据来源。"""
 
     def __init__(self, summary=None):
         super().__init__()
         self.stage_summary_changed = _FakeSignal()
         self._summary = summary or StageSummary.not_started()
+        self._refresh_stage_summary()
 
     def set_summary(self, summary):
         self._summary = summary
@@ -107,7 +109,7 @@ class _SummaryPage(QWidget):
         return self._summary
 
     def notify_summary_changed(self):
-        self.stage_summary_changed.emit()
+        self._refresh_stage_summary()
 
 
 class WorkspaceBindingTests(unittest.TestCase):
@@ -251,6 +253,45 @@ class WorkspaceBindingTests(unittest.TestCase):
         self.assertEqual(summary.headline, NOT_STARTED)
         self.assertEqual(self.workspace.current_stage(), "cable_loss")
 
+    def test_switching_runs_clears_old_summary_even_after_navigation_sync(self):
+        page, binding = self._summary_binding()
+        binding.bind_run_identity("first", False)
+        page.notify_summary_changed()
+        binding.sync()
+        rail = self.workspace.stage_rail()
+        self.assertEqual(rail.summary_for("cable_loss"), "6 频点")
+        previous = page.stage_summary_publication()
+
+        binding.bind_run_identity("second", False)
+        binding.sync()
+
+        self.assertIsNone(self.workspace.stage_summary("cable_loss"))
+        self.assertEqual(rail.summary_for("cable_loss"), "")
+        page.stage_summary_changed.emit(previous)
+        self.assertEqual(rail.summary_for("cable_loss"), "")
+
+        # 新运行发布同样的频点数；代次不同，不能被去重。
+        page.notify_summary_changed()
+        self.assertEqual(rail.summary_for("cable_loss"), "6 频点")
+        page.set_summary(StageSummary("7 频点"))
+        page.notify_summary_changed()
+        page.stage_summary_changed.emit(previous)
+        self.assertEqual(rail.summary_for("cable_loss"), "7 频点")
+        binding.bind_run_identity("second", False)
+        self.assertEqual(rail.summary_for("cable_loss"), "7 频点")
+
+    def test_new_session_rejects_even_an_old_summary_never_read_by_the_workspace(self):
+        page, binding = self._summary_binding()
+        self.assertIsNone(self.workspace.stage_summary("cable_loss"))
+
+        binding.start_session(False)
+        binding.sync()
+        binding.refresh_summaries()
+
+        self.assertIsNone(self.workspace.stage_summary("cable_loss"))
+        page.notify_summary_changed()
+        self.assertEqual(self.workspace.stage_rail().summary_for("cable_loss"), "6 频点")
+
     def test_invalid_or_missing_summaries_leave_the_last_good_one(self):
         page, binding = self._summary_binding()
         binding.sync()
@@ -261,10 +302,10 @@ class WorkspaceBindingTests(unittest.TestCase):
         def explode():
             raise RuntimeError("摘要读取失败")
 
-        page.stage_summary = explode
-        page.notify_summary_changed()
-        page.stage_summary = None
-        page.notify_summary_changed()
+        page.stage_summary_publication = explode
+        binding.refresh_stage_summary("cable_loss")
+        page.stage_summary_publication = None
+        binding.refresh_stage_summary("cable_loss")
         binding.refresh_stage_summary("not_a_stage")
         binding.refresh_stage_summary(42)
 

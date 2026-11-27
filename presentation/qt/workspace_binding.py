@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Any, Mapping
 
 from .measurement_controller_contract import ControllerState
 from .measurement_workspace import MeasurementWorkspace, mode_text
-from .stage_summary import StageSummary
+from .stage_summary import StageSummary, StageSummaryPublication
 from .workspace_state import WorkspaceRunState
 
 if TYPE_CHECKING:  # pragma: no cover - 只给类型检查器看，运行时不导入 Qt
@@ -56,20 +56,20 @@ def _clean_run_id(value: Any) -> str | None:
     return cleaned or None
 
 
-def _page_stage_summary(page: Any) -> StageSummary | None:
-    """读取页面的阶段摘要；页面没有该方法或返回非契约对象时静默放弃。
+def _page_stage_summary(page: Any) -> StageSummaryPublication | None:
+    """读取页面已经发布的摘要；不从页面的旧数据重新计算。
 
     摘要是展示数据，不是业务事实：这里的读取失败不能让切页或数据更新中断，也不能
     清掉上一个有效摘要。
     """
-    method = getattr(page, "stage_summary", None)
+    method = getattr(page, "stage_summary_publication", None)
     if not callable(method):
         return None
     try:
         summary = method()
     except (TypeError, ValueError, RuntimeError, AttributeError):
         return None
-    return summary if isinstance(summary, StageSummary) else None
+    return summary if isinstance(summary, StageSummaryPublication) else None
 
 
 class WorkspaceBinding:
@@ -100,6 +100,7 @@ class WorkspaceBinding:
         # 页面在数据变化时发出摘要变更；绑定层只负责把摘要转发给外壳。保存槽引用，
         # 避免 Qt 连接依赖临时 lambda 的生命周期。
         self._summary_connections: list[tuple[Any, Any]] = []
+        self._summary_generation = 0
         self._connect_stage_summaries()
         if controller is not None:
             controller.signals.state_changed.connect(
@@ -169,9 +170,18 @@ class WorkspaceBinding:
             connect = getattr(signal, "connect", None)
             if not callable(connect):
                 continue
-            slot = lambda _value=None, key=key: self.refresh_stage_summary(key)
+            slot = lambda value=None, key=key: self._apply_stage_summary(key, value)
             connect(slot)
             self._summary_connections.append((signal, slot))
+
+    def _apply_stage_summary(self, key: str, publication: Any) -> None:
+        if (
+            isinstance(publication, StageSummaryPublication)
+            and publication.generation == self._summary_generation
+            and isinstance(publication.summary, StageSummary)
+            and self._workspace.has_stage(key)
+        ):
+            self._workspace.set_stage_summary(key, publication.summary)
 
     def refresh_summaries(self) -> None:
         """重新读取全部阶段页的摘要；只写展示，不触发页面导航或测量。"""
@@ -179,7 +189,7 @@ class WorkspaceBinding:
             self.refresh_stage_summary(key)
 
     def refresh_stage_summary(self, key: str) -> None:
-        """把一个页面的 ``stage_summary()`` 写进阶段条与顶栏。
+        """把一个页面在当前展示代次已发布的摘要写进阶段条。
 
         摘要由页面从已经显示的数据里取好；本层不统计、不读结果 DTO。未知 key、
         非阶段页、页面没有该方法或载荷不符合契约时静默忽略，信号槽不抛异常。
@@ -189,10 +199,7 @@ class WorkspaceBinding:
         page = self._pages.get(key)
         if page is None or not self._workspace.has_stage(key):
             return
-        summary = _page_stage_summary(page)
-        if summary is None:
-            return
-        self._workspace.set_stage_summary(key, summary)
+        self._apply_stage_summary(key, _page_stage_summary(page))
 
     def set_stage_enabled(self, key: str, enabled: bool) -> None:
         """启用/停用阶段条上的一个阶段；不改变当前阶段，也不切页。"""
@@ -242,9 +249,8 @@ class WorkspaceBinding:
         """
         self._identity_run_id = None
         self._simulation_mode = False
+        self._sync_run_state(None, new_session=True)
         self._apply_driver_mode(driver_enabled)
-        self._workspace.set_measurement_active(False)
-        self._sync_run_state(None)
 
     def set_simulation_mode(self, active: bool) -> None:
         """切换 Mock 模拟会话徽标；不改驱动模式、阶段可用性与运行边界。
@@ -280,9 +286,9 @@ class WorkspaceBinding:
         驱动映射标签页与阶段条必须一起更新。运行标识本身不再写入顶栏；测量页左栏
         控制台负责把开始时间呈现给用户。
         """
-        self._apply_driver_mode(driver_enabled)
         self._identity_run_id = _clean_run_id(run_id)
         self.sync_run_identity(run_id)
+        self._apply_driver_mode(driver_enabled)
 
     def sync_run_identity(self, run_id: str | None) -> None:
         """刷新运行边界，不改变模式或标签页。
@@ -303,13 +309,20 @@ class WorkspaceBinding:
         """当前会话模式；``None`` 表示尚未选择测试模式。"""
         return self._driver_mode
 
-    def _sync_run_state(self, run_id: str | None) -> None:
-        """run 变化时把上一轮阶段状态清回未开始，并收起发丝线；同一 run 保持不变。"""
+    def _sync_run_state(self, run_id: str | None, *, new_session: bool = False) -> None:
+        """运行或配置会话变化时清除阶段状态、摘要和进度。"""
         cleaned = _clean_run_id(run_id)
-        if self._run_state.run_id() == cleaned:
+        if not new_session and self._run_state.run_id() == cleaned:
             return
+        self._summary_generation += 1
         for key, stage_state in self._run_state.reset_run(cleaned).items():
             self._workspace.set_stage_state(key, stage_state)
+        for key, page in self._pages.items():
+            if self._workspace.has_stage(key):
+                set_generation = getattr(page, "set_stage_summary_generation", None)
+                if callable(set_generation):
+                    set_generation(self._summary_generation)
+                self._workspace.set_stage_summary(key, None)
         # 换 run 或清空身份时上一轮的活动测量已结束：发丝线跟着收掉。
         self._workspace.set_measurement_active(False)
 

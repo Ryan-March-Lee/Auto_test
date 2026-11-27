@@ -49,6 +49,7 @@ from .realtime_buffer import normalize_frequency
 from .realtime_plot import CABLE_LOSS_PANELS
 from .stage_summary import (
     StageSummary,
+    StageSummaryMixin,
     frequency_headline,
 )
 from .status_panel import StatusSlot
@@ -74,13 +75,13 @@ class _CableLossPoint:
     losses: dict[int, float] = field(default_factory=dict)
 
 
-class CableLossPage(ArchivalPageMixin, PageControllerBindingMixin, QWidget):
+class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingMixin, QWidget):
     """线损测量输入、接线确认与结果展示。"""
 
     load_result_requested = Signal()
 
     #: 页面已显示的数据变化（新频点、清空、加载结果）时发出；工作台据此刷新阶段摘要。
-    stage_summary_changed = Signal()
+    stage_summary_changed = Signal(object)
 
     def __init__(
         self,
@@ -104,10 +105,6 @@ class CableLossPage(ArchivalPageMixin, PageControllerBindingMixin, QWidget):
         self._connection_dialog_factory = connection_dialog_factory
         self._log_callback = log_callback or (lambda _message: None)
         self._error_callback = error_callback or self._show_error
-        # 批量载入结果期间先不逐点重算摘要，循环结束后只刷新一次。
-        self._suspend_stage_summary = False
-        # 上一份已展示的摘要：只有真正变化时才通知工作台刷新阶段条。
-        self._last_stage_summary: StageSummary | None = None
         # 已显示的频点，按到达顺序保存；绘图用的横轴排序在取序列时再做。
         self._points: list[_CableLossPoint] = []
         self._setup_archival(
@@ -419,20 +416,6 @@ class CableLossPage(ArchivalPageMixin, PageControllerBindingMixin, QWidget):
         self._refresh_monitor()
         self._refresh_result_summary()
         self._refresh_stage_summary()
-
-    def _refresh_stage_summary(self) -> None:
-        """把频点数摘要写进阶段条，并通知工作台刷新。
-
-        同一份摘要重复出现时不发信号：实时测量按频点追加数据时，阶段条只在频点数
-        真的变化时才需要更新。
-        """
-        if self._suspend_stage_summary:
-            return
-        summary = self.stage_summary()
-        if summary == self._last_stage_summary:
-            return
-        self._last_stage_summary = summary
-        self.stage_summary_changed.emit()
 
     def _set_source_filename(self, filename: str | None) -> None:
         """显示/隐藏已加载结果的来源文件名；清空时不给旧文件名留残影。"""

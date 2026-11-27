@@ -25,7 +25,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtCore import QCoreApplication, QEvent, QObject
 from PySide6.QtWidgets import QDialog
 
 from infrastructure.filesystem.paths import MockDataPathService, PathService
@@ -33,7 +33,9 @@ from infrastructure.persistence.configuration_snapshot_repository import (
     FileConfigurationSnapshotRepository,
 )
 from presentation.qt.application_coordinator import RunFlowState
+from presentation.qt.measurement_stage import MEASUREMENT_STAGES
 from presentation.qt.measurement_state import MeasurementStatus
+from tests.support.quick_stage_rail import click_stage, stage_button
 from tests.ui.test_gui_import import gui_dependencies_available
 
 PROJECT_ROOT = Path(__file__).parents[2]
@@ -235,6 +237,11 @@ class SimulatedRunLifecycleTests(unittest.TestCase):
         self.assertIs(window.tab_widget.currentWidget(), window.cable_loss_page)
         self.assertEqual(window.mode_badge.text(), "仿真运行")
         self.assertTrue(coordinator.measurement_session_ready())
+        window.show()
+        window.measurement_workspace.set_animations_enabled(False)
+        self.app.processEvents()
+        rail = window.measurement_workspace.stage_rail()
+        self.assertFalse(rail.grabFramebuffer().isNull())
         # 仿真配置只读：进入运行不重写 config.json。
         self.assertEqual(self.paths.config_file.read_bytes(), config_before)
 
@@ -246,6 +253,9 @@ class SimulatedRunLifecycleTests(unittest.TestCase):
         window.cable_loss_page.start_measurement()
         self._wait_for_status(window, MeasurementStatus.COMPLETED)
         self.assertEqual(window.cable_loss_page.point_count(), 11)
+        cable_button = stage_button(rail, "cable_loss")
+        self.assertEqual(cable_button.property("displayState"), "completed")
+        self.assertEqual(cable_button.findChild(QObject, "stageDetail").property("text"), "11 频点")
         logs = "\n".join(window.status_panel.messages())
         self.assertIn("线损阶段结果已自动归档", logs)
         self.assertNotIn("仅展示", logs)
@@ -266,7 +276,8 @@ class SimulatedRunLifecycleTests(unittest.TestCase):
         self.assertIn("阶段结果已自动归档", logs)
 
         # -- 驱动映射：自动回填的线损来源直接可用 ------------------------------
-        window.driver_mapping_page.on_activated()
+        click_stage(rail, "driver_mapping")
+        self.assertIs(window.tab_widget.currentWidget(), window.driver_mapping_page)
         window.driver_mapping_page.start_measurement()
         self._wait_for_status(window, MeasurementStatus.COMPLETED)
         driver_page = window.driver_mapping_page
@@ -284,7 +295,8 @@ class SimulatedRunLifecycleTests(unittest.TestCase):
         )
 
         # -- 主功放：两份新校准输入都来自本次仿真运行 --------------------------
-        window.amplifier_page.on_activated()
+        click_stage(rail, "amplifier")
+        self.assertIs(window.tab_widget.currentWidget(), window.amplifier_page)
         window.amplifier_page.start_measurement()
         self._wait_for_status(window, MeasurementStatus.COMPLETED)
         amplifier_page = window.amplifier_page
@@ -326,12 +338,69 @@ class SimulatedRunLifecycleTests(unittest.TestCase):
         self.assertIsNone(coordinator.current_simulated_run())
         self.assertIsNone(coordinator.prepared_run)
         self.assertEqual(window.mode_badge.text(), "未选择测试模式")
+        for stage in MEASUREMENT_STAGES:
+            if stage.kind is None:
+                continue
+            button = stage_button(rail, stage.key)
+            self.assertEqual(button.property("modelData").stateName, "pending")
+            self.assertEqual(button.property("modelData").summary, "")
 
         # 再次加载普通配置：没有残留仿真身份、端口或输入来源。
         self._load_snapshot(window, self.normal_snapshot)
         self.assertFalse(coordinator.is_mock_mode())
         self.assertFalse(coordinator.measurement_session_ready())
         self.assertTrue(coordinator.run_status_text().startswith("当前执行: 未连接"))
+
+    def test_second_simulated_run_does_not_republish_old_summaries_on_navigation(self):
+        window = self._window()
+        window.show()
+        workspace = window.measurement_workspace
+        workspace.set_animations_enabled(False)
+        rail = workspace.stage_rail()
+        coordinator = window.coordinator
+        page = window.cable_loss_page
+
+        self._load_snapshot(window, self.mock_snapshot)
+        window._finalize_run()
+        first_run = coordinator.current_run_id()
+        self.assertIsNotNone(first_run)
+        page.start_measurement()
+        self._wait_for_status(window, MeasurementStatus.COMPLETED)
+        old_publication = page.stage_summary_publication()
+        self.assertEqual(rail.summary_for("cable_loss"), "11 频点")
+        old_result = window.driver_mapping_page.cable_loss_selection
+        self.assertIsNotNone(old_result)
+        # 功放页在第一轮未打开；模拟它在后台缓存了旧频点。
+        window.amplifier_page.realtime_buffer.store({"frequency": 1.0})
+
+        window._return_to_welcome()
+        self._load_snapshot(window, self.mock_snapshot)
+        window._finalize_run()
+        second_run = coordinator.current_run_id()
+        self.assertIsNotNone(second_run)
+        self.assertNotEqual(first_run, second_run)
+        self.app.processEvents()
+
+        click_stage(rail, "amplifier")
+        self.assertIs(window.tab_widget.currentWidget(), window.amplifier_page)
+        self.assertEqual(rail.summary_for("amplifier"), "")
+        click_stage(rail, "cable_loss")
+        self.assertIs(window.tab_widget.currentWidget(), page)
+        page.stage_summary_changed.emit(old_publication)
+        self.assertEqual(rail.summary_for("cable_loss"), "")
+
+        with patch(
+            "presentation.qt.stage_result_selection.QFileDialog.getOpenFileName",
+            return_value=(str(old_result.path), ""),
+        ):
+            window._load_cable_loss_result()
+        self.assertEqual(rail.summary_for("cable_loss"), "11 频点")
+        self.assertEqual(stage_button(rail, "cable_loss").property("displayState"), "pending")
+
+        page.start_measurement()
+        self._wait_for_status(window, MeasurementStatus.COMPLETED)
+        self.assertEqual(rail.summary_for("cable_loss"), "11 频点")
+        self.assertEqual(stage_button(rail, "cable_loss").property("displayState"), "completed")
 
 
 def _tree_snapshot(root: Path) -> dict[str, tuple]:

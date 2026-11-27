@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from .realtime_buffer import RealtimeMeasurementBuffer, normalize_frequency
+from .stage_summary import StageSummaryMixin
 
 __all__ = [
     "RealtimePageMixin",
@@ -32,7 +33,7 @@ def format_latest_number(values: Any, digits: int = 1) -> str:
     return "—" if number is None else f"{number:.{digits}f}"
 
 
-class RealtimePageMixin:
+class RealtimePageMixin(StageSummaryMixin):
     """图表和历史浏览属于页面，回调只向外提供聊天上下文。"""
 
     def clear_realtime_data(self) -> None:
@@ -48,6 +49,7 @@ class RealtimePageMixin:
         self.realtime_buffer.clear()
         self._reset_readout()
         self._update_navigation()
+        self._refresh_stage_summary()
 
     def update_realtime(self, data: Any) -> None:
         if not isinstance(data, Mapping) or "frequency" not in data:
@@ -65,11 +67,13 @@ class RealtimePageMixin:
                     self._update_plot(dict(current))
                     self._update_readout(dict(current))
             self._update_navigation()
+            self._refresh_stage_summary()
             self._realtime_data_callback(dict(data))
             return
         self._update_plot(dict(data))
         self._update_readout(dict(data))
         self._update_navigation()
+        self._refresh_stage_summary()
         self._realtime_data_callback(dict(data))
 
     def _accept_realtime_data(self) -> bool:

@@ -75,7 +75,7 @@ class DriverMappingPage(
     load_cable_loss_requested = Signal()
 
     #: 页面已显示的数据变化（新频点、清空）时发出；工作台据此刷新阶段摘要。
-    stage_summary_changed = Signal()
+    stage_summary_changed = Signal(object)
 
     def __init__(
         self,
@@ -105,10 +105,6 @@ class DriverMappingPage(
         self._clear_realtime_callback = clear_realtime_callback or (lambda: None)
         self._log_callback = log_callback or (lambda _message: None)
         self._error_callback = error_callback or self._show_error
-        # 批量载入结果期间先不逐行重算摘要，循环结束后只刷新一次。
-        self._suspend_stage_summary = False
-        # 上一份已展示的摘要：只有真正变化时才通知工作台刷新阶段条。
-        self._last_stage_summary: StageSummary | None = None
         self._setup_archival(
             MeasurementKind.DRIVER_MAPPING,
             location_provider=archival_location_provider,
@@ -409,24 +405,6 @@ class DriverMappingPage(
         if not frequencies:
             return StageSummary.not_started()
         return StageSummary(frequency_headline(len(frequencies)))
-
-    def _refresh_stage_summary(self) -> None:
-        """把频点数摘要写进阶段条，并通知工作台刷新。
-
-        同一份摘要重复写入时不发信号：批量载入已经暂停逐行刷新，普通刷新也只在该
-        阶段摘要真的变化时才更新阶段条。
-        """
-        if self._suspend_stage_summary:
-            return
-        summary = self.stage_summary()
-        if summary == self._last_stage_summary:
-            return
-        self._last_stage_summary = summary
-        self.stage_summary_changed.emit()
-
-    def _update_navigation(self) -> None:
-        super()._update_navigation()
-        self._refresh_stage_summary()
 
     def _update_plot(self, data: Mapping[str, Any]) -> None:
         update_plot = getattr(self.driver_plot_widget, "update_plot", None)

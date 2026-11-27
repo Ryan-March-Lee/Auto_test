@@ -12,6 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import (  # noqa: E402
     QCoreApplication,
     QEvent,
+    QObject,
     QRectF,
     Qt,
 )
@@ -24,19 +25,18 @@ from presentation.qt.measurement_stage import (  # noqa: E402
     StageDescriptor,
     StageState,
 )
-from presentation.qt.measurement_stage_rail import (  # noqa: E402
-    MeasurementStageRail,
-)
 from presentation.qt.measurement_workspace import (  # noqa: E402
     MeasurementWorkspace,
     mode_text,
 )
 from presentation.qt.motion import RevealDirection, SlideFadeEffect  # noqa: E402
+from presentation.qt.quick.stage_rail import QuickStageRail  # noqa: E402
 from presentation.qt.stage_summary import (  # noqa: E402
     NOT_STARTED,
     StageSummary,
 )
 from presentation.qt.theme import MOTION_SLIDE_PX, TOKENS  # noqa: E402
+from tests.support.quick_stage_rail import click_stage, stage_buttons  # noqa: E402
 
 
 def _destroy(widget):
@@ -68,22 +68,19 @@ class _WorkspaceTestCase(unittest.TestCase):
             self.app.processEvents()
 
     def click_stage(self, key):
-        button = self.workspace.stage_rail().stage_button(key)
-        QTest.mouseClick(
-            button, Qt.MouseButton.LeftButton, pos=button.rect().center()
-        )
+        click_stage(self.workspace.stage_rail(), key)
         self.app.processEvents()
 
 
 class ConstructionTests(_WorkspaceTestCase):
     def test_shell_has_stage_rail_header_and_empty_content_slot(self):
         self.assertIsInstance(
-            self.workspace.stage_rail(), MeasurementStageRail
+            self.workspace.stage_rail(), QuickStageRail
         )
         self.assertEqual(
             tuple(
-                button.key()
-                for button in self.workspace.stage_rail().stage_buttons()
+                button.property("modelData").key
+                for button in stage_buttons(self.workspace.stage_rail())
             ),
             tuple(stage.key for stage in MEASUREMENT_STAGES),
         )
@@ -114,7 +111,8 @@ class CurrentStageTests(_WorkspaceTestCase):
 
         rail = self.workspace.stage_rail()
         self.assertEqual(rail.current_key(), "cable_loss")
-        self.assertTrue(rail.indicator_visible())
+        indicator = rail.rootObject().findChild(QObject, "stageIndicator")
+        self.assertTrue(indicator.property("visible"))
         self.assertEqual(self.workspace.current_stage(), "cable_loss")
         self.assertFalse(self.workspace.is_utility_view())
         self.assertIsNone(self.workspace.stage_summary("cable_loss"))
@@ -242,9 +240,10 @@ class UtilityViewTests(_WorkspaceTestCase):
 
         rail = self.workspace.stage_rail()
         self.assertIsNone(rail.current_key())
-        self.assertFalse(rail.indicator_visible())
+        indicator = rail.rootObject().findChild(QObject, "stageIndicator")
+        self.assertFalse(indicator.property("visible"))
         self.assertTrue(
-            all(not button.is_current() for button in rail.stage_buttons()),
+            all(not button.property("selected") for button in stage_buttons(rail)),
             "测试配置不是第五个阶段，不能点亮任何阶段",
         )
         self.assertIsNone(self.workspace.current_stage())

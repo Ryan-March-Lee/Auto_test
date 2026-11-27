@@ -432,35 +432,13 @@ def _align_annotation(annotation: Any, horizontal: str, vertical: str) -> None:
     )
 
 
-class RealTimePlotWidget(QWidget):
-    """Plot the common sweep data shape used by measurement pages."""
+class PlotFigure:
+    """Shared Matplotlib artists and frame cache; the host owns scheduling and display."""
 
-    prev_clicked = Signal()
-    next_clicked = Signal()
-    #: 用户点击胶片条上的频点；载荷是频率（GHz），页面负责切换当前频点。
-    frequency_selected = Signal(float)
-
-    #: 重绘节流：实时点按频点到达时最多每 100ms 真正画一次，坐标轴仍立即更新。
-    DRAW_INTERVAL_MS = 100
-
-    def __init__(self, show_nav_buttons=False, panels=None):
-        super().__init__()
-        self.setObjectName("plotPanel")
-        self.show_nav_buttons = show_nav_buttons
+    def _init_plot(self, panels=None):
         self._panel_keys = _panel_keys(panels)
         self.figure: Figure | None = None
-        self.canvas: _DeferredCanvas | None = None
-        # 不用 constrained layout：背景重建只在切页/尺寸变化/量程扩展时发生，固定
-        # 边距能把这一次重建里的布局开销省掉；数据更新走 blit，不经过布局引擎。
-        self.scroll_area = QScrollArea()
-        self.scroll_area.setWidgetResizable(True)
-        self.scroll_area.setFrameShape(QScrollArea.NoFrame)
-        self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self._canvas_host = QWidget()
-        self._canvas_layout = QVBoxLayout(self._canvas_host)
-        self._canvas_layout.setContentsMargins(0, 0, 0, 0)
-        self.scroll_area.setWidget(self._canvas_host)
+        self.canvas = None
         self._panels: list[_PanelArtists] = []
         self._axes: list[Any] = []
         self._target_bands: tuple[PlotTargetBand, ...] = ()
@@ -468,44 +446,8 @@ class RealTimePlotWidget(QWidget):
         self._background_size: tuple[int, int] = (0, 0)
         self._overlay_regions: list[Any] = []
         self._static_dirty = True
-        self._render_pending = False
         # 增益图的 x 轴当前是否显示“输出功率”；没有输出功率时退回“测量点”。
         self._output_axis = True
-        self._draw_timer = QTimer(self)
-        self._draw_timer.setSingleShot(True)
-        self._draw_timer.setInterval(self.DRAW_INTERVAL_MS)
-        self._draw_timer.timeout.connect(self._flush_draw)
-        self._draw_ready = True
-        self._draw_pending = False
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 10)
-        layout.setSpacing(8)
-        if show_nav_buttons:
-            row = QHBoxLayout()
-            row.setSpacing(8)
-            nav_label = QLabel("频点浏览")
-            nav_label.setProperty("role", "hint")
-            row.addWidget(nav_label)
-            self.nav_prev_btn = QPushButton("◀")
-            self.nav_next_btn = QPushButton("▶")
-            for button in (self.nav_prev_btn, self.nav_next_btn):
-                set_button_variant(button, "secondary")
-                button.setMinimumSize(34, 28)
-                button.setMaximumSize(34, 28)
-            self.nav_prev_btn.setToolTip("上一个频点")
-            self.nav_next_btn.setToolTip("下一个频点")
-            self.nav_prev_btn.clicked.connect(self.prev_clicked.emit)
-            self.nav_next_btn.clicked.connect(self.next_clicked.emit)
-            row.addWidget(self.nav_prev_btn)
-            self.frequency_filmstrip = FrequencyFilmstrip(self)
-            self.frequency_filmstrip.frequency_selected.connect(
-                self.frequency_selected.emit
-            )
-            row.addWidget(self.frequency_filmstrip, 1)
-            row.addWidget(self.nav_next_btn)
-            layout.addLayout(row)
-        layout.addWidget(self.scroll_area, 1)
-        self.setFocusPolicy(Qt.WheelFocus)
         self._build_figure(self._panel_keys)
 
     # -- 面板集合 -----------------------------------------------------------
@@ -531,9 +473,7 @@ class RealTimePlotWidget(QWidget):
         self._discard_canvas()
         figure = Figure(figsize=(6.4, 4.8), dpi=100)
         figure.set_facecolor(TOKENS["surface"])
-        canvas = _DeferredCanvas(figure)
-        canvas.bind_owner(self)
-        canvas.setMinimumSize(480, 340)
+        canvas = self._create_canvas(figure)
         count = len(panel_keys)
         columns = 2 if count > 1 else 1
         rows = math.ceil(count / columns)
@@ -552,22 +492,9 @@ class RealTimePlotWidget(QWidget):
         self._background_size = (0, 0)
         self._overlay_regions = []
         self._output_axis = True
-        self._canvas_layout.addWidget(canvas)
-        canvas.installEventFilter(self)
+        self._mount_canvas(canvas)
         self._attach_axes()
         self.setup_empty_plots()
-
-    def _discard_canvas(self) -> None:
-        """换面板时丢掉旧画布；旧画布的重建定时器必须先停，不能再整图绘制。"""
-        canvas = self.canvas
-        if canvas is None:
-            return
-        canvas.cancel_rebuild()
-        canvas.bind_owner(None)
-        canvas.removeEventFilter(self)
-        self._canvas_layout.removeWidget(canvas)
-        canvas.hide()
-        canvas.deleteLater()
 
     def _attach_axes(self) -> None:
         """按当前面板暴露 ``ax1``…``axN``；切到更少面板时删掉多余属性。"""
@@ -612,8 +539,7 @@ class RealTimePlotWidget(QWidget):
         “至少 N 像素”反推 hspace/wspace：窗口变小时间距不会跟着缩到文字重叠。
         标题去掉后上沿只需容纳刻度，行间距也只需容纳下一排的 x 轴标签。
         """
-        width = max(int(self.canvas.width()), 1)
-        height = max(int(self.canvas.height()), 1)
+        width, height = (max(value, 1) for value in self._frame_size())
         left = max(0.08, 54.0 / width)
         right = 1.0 - max(0.06, 46.0 / width)
         top = 1.0 - max(0.05, 20.0 / height)
@@ -642,7 +568,7 @@ class RealTimePlotWidget(QWidget):
         ]
         self._static_dirty = True
         # 构造时控件还不可见：draw_idle 只记待办，第一次上屏时再 blit / 重建。
-        self.canvas.draw_idle()
+        self.invalidate_background()
 
     def _build_panel(self, key: str, axis) -> _PanelArtists:
         """一个面板的静态件与空动态件；动态件先隐藏，有数据后再显示。
@@ -781,7 +707,7 @@ class RealTimePlotWidget(QWidget):
             static_changed = False
             for panel in self._panels:
                 static_changed = (
-                    self._apply_series(panel, series.get(panel.spec.key))
+                    self._apply_series(panel, series.get(panel.spec.key), data.get("marker_frequency"))
                     or static_changed
                 )
             # 增益图的横轴是输出功率；没有输出功率时退回“测量点”。面板不在时跳过。
@@ -856,6 +782,7 @@ class RealTimePlotWidget(QWidget):
         self,
         panel: _PanelArtists,
         series: tuple[list[float], list[float]] | None,
+        marker_frequency: float | None = None,
     ) -> bool:
         """把一条扫频写进已有艺术家；返回“静态背景是否需要重建”。
 
@@ -886,12 +813,17 @@ class RealTimePlotWidget(QWidget):
             static_changed = True
         panel.has_data = True
         panel.line.set_data(xs, ys)
-        panel.marker.set_data([xs[-1]], [ys[-1]])
-        panel.annotation.xy = (xs[-1], ys[-1])
-        panel.annotation.set_text(f"{ys[-1]:.{panel.spec.digits}f}")
-        for artist in (panel.line, panel.marker, panel.annotation):
-            if not artist.get_visible():
-                artist.set_visible(True)
+        marker_index = -1 if marker_frequency is None else (
+            xs.index(marker_frequency) if marker_frequency in xs else None
+        )
+        panel.line.set_visible(True)
+        panel.marker.set_visible(marker_index is not None)
+        panel.annotation.set_visible(marker_index is not None)
+        if marker_index is not None:
+            x, y = xs[marker_index], ys[marker_index]
+            panel.marker.set_data([x], [y])
+            panel.annotation.xy = (x, y)
+            panel.annotation.set_text(f"{y:.{panel.spec.digits}f}")
         static_changed = self._expand_view(panel, xs, ys) or static_changed
         self._place_annotation(panel)
         return static_changed
@@ -1019,28 +951,6 @@ class RealTimePlotWidget(QWidget):
         panel.ylim = (0.0, 1.0)
         panel.view_from_data = False
 
-    # -- 频点浏览 -----------------------------------------------------------
-
-    def set_measured_frequencies(
-        self, frequencies: Sequence[float], current_index: int = 0
-    ) -> None:
-        """同步实时测量已经收到数据的频点。
-
-        这里的频点语义必须与配置中的“计划频点”区分开：实时测量页的胶片条只展示
-        ``RealtimeMeasurementBuffer`` 已经收到的频点，不能用测试计划预填。单独提供
-        这个命名入口，让实时页面的调用点表达并约束这一语义；历史可视化仍使用自己
-        的 ``FrequencyFilmstrip.set_frequencies``，不会被这条规则影响。
-        """
-        self.set_frequencies(frequencies, current_index)
-
-    def set_frequencies(
-        self, frequencies: Sequence[float], current_index: int = 0
-    ) -> None:
-        """同步胶片条；没有胶片条（未请求导航）时静默跳过。"""
-        filmstrip = getattr(self, "frequency_filmstrip", None)
-        if filmstrip is not None:
-            filmstrip.set_frequencies(frequencies, current_index)
-
     # -- 背景缓存与 blit -----------------------------------------------------
 
     def clear_plots(self) -> None:
@@ -1066,32 +976,8 @@ class RealTimePlotWidget(QWidget):
         self._static_dirty = True
         self._request_draw()
 
-    def invalidate_background(self) -> None:
-        """静态内容变了：可见时防抖重建一次，隐藏时只标记。"""
-        self._static_dirty = True
-        schedule = getattr(self.canvas, "schedule_rebuild", None)
-        if callable(schedule):
-            schedule()
-
-    def on_canvas_shown(self) -> None:
-        """页面切到前台：缓存有效就立即 blit，否则等过渡结束再重建。"""
-        if self._background_valid():
-            self._blit()
-            return
-        self.canvas.schedule_rebuild(_BACKGROUND_SHOW_DEFER_MS)
-
-    def rebuild_background(self) -> None:
-        """整图绘制一次并缓存为背景，随后 blit 动态层。"""
-        if not self.canvas.isVisible():
-            return
-        if self._background_valid():
-            # 防抖定时器可能排在一次立即重建之后：已经有效就只补一次 blit。
-            self._blit()
-            return
-        width = int(self.canvas.width())
-        height = int(self.canvas.height())
-        if width <= 0 or height <= 0:
-            return
+    def _rebuild_frame(self) -> None:
+        """Draw and cache static artists, then restore the dynamic artists."""
         self._apply_layout()
         dynamic = [artist for panel in self._panels for artist in panel.dynamics()]
         previous = [(artist, artist.get_visible()) for artist in dynamic]
@@ -1102,13 +988,10 @@ class RealTimePlotWidget(QWidget):
         finally:
             for artist, visible in previous:
                 artist.set_visible(visible)
-        self.canvas.clear_pending_draw()
         self._background = self.canvas.copy_from_bbox(self.figure.bbox)
-        self._background_size = (width, height)
+        self._background_size = self._frame_size()
         self._overlay_regions = self._capture_overlays()
         self._static_dirty = False
-        self._render_pending = False
-        self._blit()
 
     def _capture_overlays(self) -> list[Any]:
         """截取静态层里压在数据之上的元素（目标带标签）。
@@ -1143,15 +1026,11 @@ class RealTimePlotWidget(QWidget):
         return (
             self._background is not None
             and not self._static_dirty
-            and self._background_size
-            == (int(self.canvas.width()), int(self.canvas.height()))
+            and self._background_size == self._frame_size()
         )
 
-    def _blit(self) -> None:
-        """恢复背景后只重画动态层；背景失效时退回一次重建。"""
-        if not self._background_valid():
-            self.rebuild_background()
-            return
+    def _draw_dynamic(self) -> None:
+        """Restore the cached background and redraw dynamic artists."""
         self.canvas.restore_region(self._background)
         for panel in self._panels:
             for artist in (panel.line, panel.marker):
@@ -1165,6 +1044,125 @@ class RealTimePlotWidget(QWidget):
             annotation = panel.annotation
             if annotation is not None and annotation.get_visible():
                 self.figure.draw_artist(annotation)
+
+
+class RealTimePlotWidget(QWidget, PlotFigure):
+    """Widgets host for the shared plot figure."""
+
+    prev_clicked = Signal()
+    next_clicked = Signal()
+    frequency_selected = Signal(float)
+    DRAW_INTERVAL_MS = 100
+
+    def __init__(self, show_nav_buttons=False, panels=None):
+        super().__init__()
+        self.setObjectName("plotPanel")
+        self.show_nav_buttons = show_nav_buttons
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setFrameShape(QScrollArea.NoFrame)
+        self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._canvas_host = QWidget()
+        self._canvas_layout = QVBoxLayout(self._canvas_host)
+        self._canvas_layout.setContentsMargins(0, 0, 0, 0)
+        self.scroll_area.setWidget(self._canvas_host)
+        self._render_pending = False
+        self._draw_timer = QTimer(self)
+        self._draw_timer.setSingleShot(True)
+        self._draw_timer.setInterval(self.DRAW_INTERVAL_MS)
+        self._draw_timer.timeout.connect(self._flush_draw)
+        self._draw_ready = True
+        self._draw_pending = False
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 10)
+        layout.setSpacing(8)
+        if show_nav_buttons:
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            nav_label = QLabel("频点浏览")
+            nav_label.setProperty("role", "hint")
+            row.addWidget(nav_label)
+            self.nav_prev_btn = QPushButton("◀")
+            self.nav_next_btn = QPushButton("▶")
+            for button in (self.nav_prev_btn, self.nav_next_btn):
+                set_button_variant(button, "secondary")
+                button.setMinimumSize(34, 28)
+                button.setMaximumSize(34, 28)
+            self.nav_prev_btn.setToolTip("上一个频点")
+            self.nav_next_btn.setToolTip("下一个频点")
+            self.nav_prev_btn.clicked.connect(self.prev_clicked.emit)
+            self.nav_next_btn.clicked.connect(self.next_clicked.emit)
+            row.addWidget(self.nav_prev_btn)
+            self.frequency_filmstrip = FrequencyFilmstrip(self)
+            self.frequency_filmstrip.frequency_selected.connect(self.frequency_selected.emit)
+            row.addWidget(self.frequency_filmstrip, 1)
+            row.addWidget(self.nav_next_btn)
+            layout.addLayout(row)
+        layout.addWidget(self.scroll_area, 1)
+        self.setFocusPolicy(Qt.WheelFocus)
+        self._init_plot(panels)
+
+    def _create_canvas(self, figure):
+        canvas = _DeferredCanvas(figure)
+        canvas.bind_owner(self)
+        canvas.setMinimumSize(480, 340)
+        return canvas
+
+    def _mount_canvas(self, canvas):
+        self._canvas_layout.addWidget(canvas)
+        canvas.installEventFilter(self)
+
+    def _discard_canvas(self) -> None:
+        canvas = self.canvas
+        if canvas is None:
+            return
+        canvas.cancel_rebuild()
+        canvas.bind_owner(None)
+        canvas.removeEventFilter(self)
+        self._canvas_layout.removeWidget(canvas)
+        canvas.hide()
+        canvas.deleteLater()
+
+    def _frame_size(self) -> tuple[int, int]:
+        return self.canvas.width(), self.canvas.height()
+
+    def set_measured_frequencies(self, frequencies: Sequence[float], current_index: int = 0) -> None:
+        """同步已收到数据的频点（不是配置中的计划频点）。"""
+        self.set_frequencies(frequencies, current_index)
+
+    def set_frequencies(self, frequencies: Sequence[float], current_index: int = 0) -> None:
+        filmstrip = getattr(self, "frequency_filmstrip", None)
+        if filmstrip is not None:
+            filmstrip.set_frequencies(frequencies, current_index)
+
+    def invalidate_background(self) -> None:
+        self._static_dirty = True
+        if self.canvas.isVisible():
+            self.canvas.schedule_rebuild()
+        else:
+            self.canvas.draw_idle()
+
+    def on_canvas_shown(self) -> None:
+        if self._background_valid():
+            self._blit()
+        else:
+            self.canvas.schedule_rebuild(_BACKGROUND_SHOW_DEFER_MS)
+
+    def rebuild_background(self) -> None:
+        if not self.canvas.isVisible() or min(self._frame_size()) <= 0:
+            return
+        if not self._background_valid():
+            self._rebuild_frame()
+            self.canvas.clear_pending_draw()
+        self._render_pending = False
+        self._blit()
+
+    def _blit(self) -> None:
+        if not self._background_valid():
+            self.rebuild_background()
+            return
+        self._draw_dynamic()
         self.canvas.blit(self.figure.bbox)
 
     def _render(self) -> None:

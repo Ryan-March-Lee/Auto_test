@@ -69,6 +69,7 @@ from .measurement_stage import (
 )
 from .motion import RevealDirection, RevealHandle, reveal
 from .quick.stage_rail import QuickStageRail
+from .quick.workspace_progress import MeasurementProgressHairline as QuickMeasurementProgressHairline
 from .stage_summary import StageSummary
 from .theme import MOTION_REVEAL_MS, TOKENS, set_button_variant
 
@@ -197,6 +198,9 @@ class MeasurementProgressHairline(QWidget):
         painter.fillRect(
             0, 0, width, self.HEIGHT, QColor(TOKENS["primary"])
         )
+
+
+MeasurementProgressHairline = QuickMeasurementProgressHairline
 
 
 class MeasurementWorkspace(QWidget):

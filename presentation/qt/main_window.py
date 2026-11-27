@@ -36,13 +36,15 @@ from presentation.qt.history_view_model import HistoryViewModel
 from presentation.qt.measurement_stage import MEASUREMENT_STAGES
 from presentation.qt.measurement_workspace import MeasurementWorkspace, mode_text
 from presentation.qt.pages import PageContext, build_pages
-from presentation.qt.realtime_plot import RealTimePlotWidget
+from presentation.qt.quick.plot import QuickPlotWidget
+from presentation.qt.quick.stage_result_picker import StageResultPicker
+from presentation.qt.quick.stage_result_binding import (
+    StageResultSelectionBinding,
+    dispatch_selected_result,
+)
+from presentation.qt.quick.workspace_status import WorkspaceStatusBadge
 from presentation.qt.stage_result_selection import (
     backfill_simulated_calibration,
-    load_amplifier_cable_loss,
-    load_amplifier_driver_mapping,
-    load_cable_loss_result,
-    load_driver_mapping_cable_loss,
 )
 from presentation.qt.status_panel import StatusPanel
 from presentation.qt.theme import apply_theme, build_stylesheet
@@ -66,7 +68,7 @@ def apply_light_theme(app: QApplication) -> None:
     apply_theme(app)
 
 
-class MainWindow(ConfigurationSnapshotActions, QMainWindow):
+class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMainWindow):
     """主窗口：只组装 Qt 界面、注册页面并连接信号。"""
 
     def __init__(self, config_path=None, *, paths: Any | None = None):
@@ -163,6 +165,11 @@ class MainWindow(ConfigurationSnapshotActions, QMainWindow):
         self.tab_widget.setObjectName("mainTabs")
         self.tab_widget.setDocumentMode(True)
         self.measurement_workspace.set_content(self.tab_widget)
+        self.stage_result_picker = StageResultPicker(self)
+        self.stage_result_picker.selected.connect(
+            lambda path: dispatch_selected_result(self, path)
+        )
+        self._pending_stage_result_loader = None
         self._register_pages()
         # 外壳动效开关只由工作台拥有；窗口只把它转发给页面里自绘的读数条，
         # 页面不反向读取工作台，也不新增第二个开关。
@@ -243,8 +250,7 @@ class MainWindow(ConfigurationSnapshotActions, QMainWindow):
 
     def _build_mode_badge(self):
         """当前测试模式徽标（只读展示），显示在工作台页头右侧。"""
-        self.mode_badge = QLabel(mode_text(None))
-        self.mode_badge.setObjectName("appModeBadge")
+        self.mode_badge = WorkspaceStatusBadge(mode_text(None))
         return self.mode_badge
 
     def _enter_test_mode(self, driver_enabled: bool) -> None:
@@ -358,7 +364,7 @@ class MainWindow(ConfigurationSnapshotActions, QMainWindow):
             run_provider=self.coordinator.resolve_measurement_session,
             driver_mode_provider=self._current_driver_mode,
             connection_dialog_factory=lambda kind, parent: ConnectionDialog(kind, parent),
-            plot_widget_factory=lambda _parent: RealTimePlotWidget(show_nav_buttons=True),
+            plot_widget_factory=lambda parent: QuickPlotWidget(parent),
             log_callback=self.add_log_message,
             error_callback=lambda message: self.on_measurement_error(message),
             archival_location_provider=self.coordinator.archival_location,
@@ -612,25 +618,9 @@ class MainWindow(ConfigurationSnapshotActions, QMainWindow):
         self.coordinator.release_port_after_measurement()
         self._sync_finalize_entry()
 
-    def _load_cable_loss_result(self):
-        """由用户显式选择线损结果文件；取消或失败都保留当前显示。"""
-        load_cable_loss_result(self)
-
     def _backfill_simulated_calibration(self, reference):
         """仿真运行阶段完成后回填下游页面校准来源；正式运行不做任何事。"""
         backfill_simulated_calibration(self, reference)
-
-    def _load_driver_mapping_cable_loss(self):
-        """显式选择驱动映射使用的线损结果；页面回显来源文件与测量时间。"""
-        load_driver_mapping_cable_loss(self)
-
-    def _load_amplifier_cable_loss(self):
-        """显式选择主功放使用的线损结果；页面回显来源文件与测量时间。"""
-        load_amplifier_cable_loss(self)
-
-    def _load_amplifier_driver_mapping(self):
-        """显式选择主功放使用的驱动映射结果；与线损选择互不覆盖。"""
-        load_amplifier_driver_mapping(self)
 
     def clear_real_time_data(self):
         """清除实时测量的历史数据（两个实时测量页面都提供同名缓存入口）。"""
@@ -678,7 +668,10 @@ class MainWindow(ConfigurationSnapshotActions, QMainWindow):
         if needs_attention and not self._confirm_exit():
             event.ignore()
             return
-        if measurement_active and not self.measurement_controller.shutdown(timeout_ms=5000):
+        cable_loss_page = getattr(self, "cable_loss_page", None)
+        if cable_loss_page is not None:
+            cable_loss_page.invalidate_wiring(stop_waiting=False)
+        if self.measurement_controller.is_busy and not self.measurement_controller.shutdown(timeout_ms=5000):
             return self._keep_window_open(event, "测量线程未能在关闭期限内停止；窗口保持打开")
         if not coordinator.stop_instrument_worker(5000):
             return self._keep_window_open(event, "仪器连接线程未能在关闭期限内停止；窗口保持打开")

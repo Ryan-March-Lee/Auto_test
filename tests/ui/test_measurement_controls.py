@@ -322,14 +322,28 @@ class MeasurementPagesUseThePresenterTests(unittest.TestCase):
                     for node in ast.walk(methods["_on_state_changed"])
                     if isinstance(node, ast.Attribute)
                 }
-                self.assertIn("apply", state_attributes)
+                quick = name in {
+                    "cable_loss_page.py",
+                    "driver_mapping_page.py",
+                    "amplifier_page.py",
+                }
+                self.assertIn("_refresh_controls" if quick else "apply", state_attributes)
+                if quick:
+                    self.assertTrue(any(isinstance(node, ast.Attribute) and node.attr == "availability"
+                                        for node in ast.walk(methods["_refresh_controls"])))
                 for terminal in ("_on_error", "_on_stopped", "_on_finished"):
                     terminal_attributes = {
                         node.attr
                         for node in ast.walk(methods[terminal])
                         if isinstance(node, ast.Attribute)
                     }
-                    self.assertIn("show_idle", terminal_attributes)
+                    if quick:
+                        self.assertTrue(
+                            {"_refresh_controls", "_publish_idle_controls"}
+                            & terminal_attributes
+                        )
+                    else:
+                        self.assertIn("show_idle", terminal_attributes)
 
                 declared = {
                     node.attr

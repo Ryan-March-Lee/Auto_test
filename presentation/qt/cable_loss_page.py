@@ -8,6 +8,7 @@ Max / Min / Avg。页面不持有测量状态机、不读结果文件、不发�
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -19,7 +20,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMessageBox,
-    QPushButton,
     QVBoxLayout,
     QWidget,
 )
@@ -33,6 +33,7 @@ from .measurement_console import (
 )
 from .measurement_start_facade import MeasurementStartFacade, StartMeasurementRequest
 from application.dto import CableLossMeasurementResult
+from domain.measurement.values import Frequency
 from .archival_page import ArchivalPageMixin
 from .measurement_controls import (
     MeasurementAction,
@@ -47,16 +48,17 @@ from .measurement_surface import (
 from .pages import PageControllerBindingMixin
 from .realtime_buffer import normalize_frequency
 from .realtime_plot import CABLE_LOSS_PANELS
+from .quick.measurement_controls import QuickMeasurementControls
+from .quick.wiring_confirmation import WiringConfirmation
 from .stage_summary import (
     StageSummary,
     StageSummaryMixin,
     frequency_headline,
 )
 from .status_panel import StatusSlot
-from .theme import (
-    MEASUREMENT_LEFT_PANEL_WIDTH,
-    set_button_variant,
-)
+from .theme import MEASUREMENT_LEFT_PANEL_WIDTH
+
+logger = logging.getLogger(__name__)
 
 #: 四条线缆的展示顺序与读数标签；图表键名统一由下标派生，不重复写字面字段名。
 _CABLE_LABELS = tuple(f"线缆{index}" for index in range(1, 5))
@@ -73,6 +75,15 @@ class _CableLossPoint:
     frequency: float
     text: str
     losses: dict[int, float] = field(default_factory=dict)
+
+
+@dataclass
+class _PendingWiring:
+    controller: Any
+    run_id: str | None
+    request: StartMeasurementRequest | None = None
+    worker: Any = None
+    dialog: QDialog | None = None
 
 
 class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingMixin, QWidget):
@@ -94,6 +105,7 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         error_callback: Callable[[str], Any] | None = None,
         archival_location_provider: Callable[[str, str | None], str | None] | None = None,
         archival_run_id_provider: Callable[[], str | None] | None = None,
+        wiring_dialog_factory: Callable[[str, QWidget], QDialog] = WiringConfirmation,
     ) -> None:
         PageControllerBindingMixin.__init__(self)
         QWidget.__init__(self)
@@ -103,10 +115,14 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
             config_path_provider=config_path_provider,
         )
         self._connection_dialog_factory = connection_dialog_factory
+        self._wiring_dialog_factory = wiring_dialog_factory
+        self._pending_wiring: _PendingWiring | None = None
+        self._submitting = False
+        self._launch_events: list[tuple[Callable[[Any], Any], Any]] | None = None
         self._log_callback = log_callback or (lambda _message: None)
         self._error_callback = error_callback or self._show_error
         # 已显示的频点，按到达顺序保存；绘图用的横轴排序在取序列时再做。
-        self._points: list[_CableLossPoint] = []
+        self._points: dict[float, _CableLossPoint] = {}
         self._setup_archival(
             MeasurementKind.CABLE_LOSS,
             location_provider=archival_location_provider,
@@ -130,43 +146,13 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
 
         control_surface = build_surface(CONTROL_SURFACE, title="测量控制")
         control_layout = control_surface.layout()
-        self.start_measurement_btn = QPushButton("开始测试")
-        self.load_data_btn = QPushButton("加载数据")
-        self.stop_cable_loss_btn = QPushButton("停止测量")
-        set_button_variant(self.start_measurement_btn, "primary")
-        set_button_variant(self.stop_cable_loss_btn, "secondary")
-        set_button_variant(self.load_data_btn, "secondary")
-        self.start_measurement_btn.clicked.connect(self.start_measurement)
-        self.load_data_btn.clicked.connect(self.load_result_requested.emit)
-        self.stop_cable_loss_btn.clicked.connect(self.stop_measurement)
-        # 接线说明只保留一个连接图入口：两条路径在同一窗口里上下展示，按钮只用于防止忘记。
-        self.show_cable_loss_diagram_btn = QPushButton("查看连接图")
-        set_button_variant(self.show_cable_loss_diagram_btn, "secondary")
-        self.show_cable_loss_diagram_btn.clicked.connect(
-            lambda: self._show_diagram("cable_loss_paths")
-        )
+        self.quick_controls = QuickMeasurementControls(control_surface)
+        self.quick_controls.adapter.action_requested.connect(self._on_control_action)
         self.controls = MeasurementControlPresenter(
             MeasurementKind.CABLE_LOSS,
-            {
-                MeasurementAction.START: self.start_measurement_btn,
-                MeasurementAction.STOP: self.stop_cable_loss_btn,
-            },
+            (MeasurementAction.START, MeasurementAction.STOP),
         )
-        self.controls.show_idle()
-        # 第一行是运行控制（开始仍是唯一的主操作），第二行是加载数据与连接图：
-        # 加载数据在左，查看连接图在右，与另两个测量页一致。
-        action_row = QHBoxLayout()
-        action_row.setContentsMargins(0, 0, 0, 0)
-        action_row.setSpacing(8)
-        action_row.addWidget(self.start_measurement_btn, 1)
-        action_row.addWidget(self.stop_cable_loss_btn, 1)
-        control_layout.addLayout(action_row)
-        load_row = QHBoxLayout()
-        load_row.setContentsMargins(0, 0, 0, 0)
-        load_row.setSpacing(8)
-        load_row.addWidget(self.load_data_btn, 1)
-        load_row.addWidget(self.show_cable_loss_diagram_btn, 1)
-        control_layout.addLayout(load_row)
+        control_layout.addWidget(self.quick_controls)
         # 运行控制台回答“这是哪次运行、开始前还缺什么”，放在左栏顶部、控制面上方。
         self.console = MeasurementRunConsole()
         left_layout.addWidget(self.console)
@@ -206,6 +192,7 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         layout.addWidget(result_surface, 1)
         self._refresh_stage_summary()
         self._refresh_console()
+        self._refresh_controls()
         return self
 
     def _connect_controller_signals(self, controller: Any) -> None:
@@ -218,36 +205,58 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         self._connect_signal(signals.error, self._on_error)
         self._connect_signal(signals.stopped, self._on_stopped)
         self._connect_signal(signals.finished, self._on_finished)
+        if hasattr(signals, "thread_finished"):
+            self._connect_signal(signals.thread_finished, self._refresh_controls)
+        self._refresh_controls()
+
+    def bind_controller(self, controller: Any) -> None:
+        if controller is not self.controller:
+            self.invalidate_wiring()
+        super().bind_controller(controller)
+
+    def close(self) -> None:
+        self.invalidate_wiring()
+        super().close()
+
+    def set_stage_summary_generation(self, generation: int) -> None:
+        if generation != self._stage_summary_generation:
+            self.invalidate_wiring()
+        super().set_stage_summary_generation(generation)
+
+    def _on_control_action(self, action: str) -> None:
+        if self._closed or not self.quick_controls.isEnabled():
+            return
+        if action == "start":
+            self.start_measurement()
+        elif action == "stop" and self.quick_controls.adapter.canStop:
+            self.stop_measurement()
+        elif action == "load" and self.quick_controls.adapter.canLoad:
+            self.load_result_requested.emit()
+        elif action == "diagram":
+            self._show_diagram("cable_loss_paths")
+
+    def _request_start(self) -> StartMeasurementRequest:
+        return StartMeasurementRequest.from_session(MeasurementKind.CABLE_LOSS, self._run_provider())
 
     def start_measurement(self) -> None:
-        # 前置检查与命令构造完全走 facade，页面不复制运行契约判据。
-        # controller 只在 prepare 时读取一次：决策携带检查过的那个对象，接线对话框
-        # 的嵌套事件循环返回后不会重新读取 self.controller。
-        decision = self._start_facade.prepare(
-            lambda: StartMeasurementRequest.from_session(
-                MeasurementKind.CABLE_LOSS, self._run_provider()
-            ),
-            controller=self.controller,
-            confirm_connection=self._confirm_start_connection,
-        )
-        if not decision.ready:
-            decision.report(self._log_callback, self._error_callback)
+        if self._closed or self._pending_wiring is not None or self._submitting:
             return
-        self._log_callback("线损路径1现场接线已确认")
-        self.clear_results()
-        self._archival_try_start(
-            lambda: decision.launch(),
-            "线损测量未能启动，未开始测量",
-        )
-
-    def _confirm_start_connection(self) -> bool:
-        return (
-            self._connection_dialog_factory("cable_loss_path1", self).exec()
-            == QDialog.Accepted
-        )
+        controller = self.controller
+        self._submitting = True
+        try:
+            checked = self._start_facade.preflight(self._request_start, controller=controller)
+            if isinstance(checked, StartMeasurementRequest):
+                pending = _PendingWiring(controller, checked.prepared_run.run_id, request=checked)
+                self._open_wiring(pending, "cable_loss_path1")
+            else:
+                checked.report(self._log_callback, self._error_callback)
+        finally:
+            self._submitting = False
+            self._refresh_controls()
 
     def stop_measurement(self) -> None:
         if self.controller is not None:
+            self.invalidate_wiring(stop_waiting=False)
             self.controller.stop()
 
     def _show_diagram(self, diagram_type: str) -> None:
@@ -255,21 +264,141 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
 
     def _on_step_pause(self, message: str) -> None:
         self._log_callback(message)
-        if self.controller is None or self.controller.state.status is not MeasurementStatus.WAITING_FOR_CONTINUE:
+        controller = self.controller
+        worker = getattr(controller, "current_worker", None)
+        if self._closed or worker is None or not self._waiting_for_path2(controller):
             return
-        dialog = self._connection_dialog_factory("cable_loss_path2", self)
-        if dialog.exec() == QDialog.Accepted:
-            self.controller.continue_cable_loss_stage2()
+        if self._pending_wiring is not None:
+            return
+        self._flush_plot()
+        self._open_wiring(_PendingWiring(controller, self._current_run_id(), worker=worker), "cable_loss_path2")
+
+    @staticmethod
+    def _waiting_for_path2(controller: Any) -> bool:
+        state = controller.state
+        return state.kind is MeasurementKind.CABLE_LOSS and state.status is MeasurementStatus.WAITING_FOR_CONTINUE
+
+    def _open_wiring(self, pending: _PendingWiring, diagram_type: str) -> None:
+        self._pending_wiring = pending
+        self._refresh_controls()
+        try:
+            dialog = self._wiring_dialog_factory(diagram_type, self)
+        except (OSError, RuntimeError, ValueError) as error:
+            self._finish_wiring(pending, QDialog.Rejected)
+            self._error_callback(f"无法打开接线确认: {error}")
+            return
+        pending.dialog = dialog
+        dialog.finished.connect(lambda result: self._finish_wiring(pending, result))
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.open()
+
+    def invalidate_wiring(self, *, stop_waiting: bool = True) -> None:
+        pending, self._pending_wiring = self._pending_wiring, None
+        if pending is not None:
+            if pending.dialog is not None:
+                pending.dialog.reject()
+            if stop_waiting and self._still_waiting(pending):
+                pending.controller.stop()
+            self._refresh_controls()
+
+    def _still_waiting(self, pending: _PendingWiring) -> bool:
+        return (
+            pending.worker is not None
+            and getattr(pending.controller, "current_worker", None) is pending.worker
+            and self._waiting_for_path2(pending.controller)
+        )
+
+    def _finish_wiring(self, pending: _PendingWiring, result: int) -> None:
+        if self._pending_wiring is not pending:
+            return
+        self._pending_wiring = None
+        self._submitting = True
+        try:
+            self._submit_wiring(pending, result == QDialog.Accepted)
+        finally:
+            self._submitting = False
+            self._refresh_controls()
+
+    def _submit_wiring(self, pending: _PendingWiring, accepted: bool) -> None:
+        controller = pending.controller
+        if self._closed or self.controller is not controller:
+            return
+        if self._archival_run_id_provider is not None and self._current_run_id() != pending.run_id:
+            if self._still_waiting(pending):
+                controller.stop()
+            return
+        if pending.request is not None:
+            if not accepted:
+                return
+            checked = self._start_facade.preflight(self._request_start, controller=controller)
+            if not isinstance(checked, StartMeasurementRequest):
+                checked.report(self._log_callback, self._error_callback)
+                return
+            if (self._closed or self.controller is not controller
+                    or checked.prepared_run is not pending.request.prepared_run
+                    or checked != pending.request):
+                return
+            decision = self._start_facade.prepare_confirmed(pending.request, controller=controller)
+            self._log_callback("线损路径1现场接线已确认")
+            self._archival_try_start(
+                lambda: self._launch_replacing_results(decision.launch),
+                "线损测量未能启动，未开始测量",
+            )
+        elif not self._still_waiting(pending):
+            return
+        elif accepted:
+            controller.continue_cable_loss_stage2()
         else:
-            self.controller.stop()
+            controller.stop()
+
+    def _launch_replacing_results(self, launch: Callable[[], bool]) -> bool:
+        # A synchronous controller may publish data before it returns acceptance.
+        events: list[tuple[Callable[[Any], Any], Any]] = []
+        self._launch_events = events
+        try:
+            started = launch()
+        finally:
+            self._launch_events = None
+        if started is not False:
+            self.clear_results()
+            for receive, payload in events:
+                receive(payload)
+        return started
+
+    def _refresh_controls(self) -> None:
+        controller = self.controller
+        state = getattr(controller, "state", None)
+        own = self._archival_is_for_this_page()
+        active = bool(getattr(controller, "is_busy", getattr(state, "is_active", False)))
+        pending = self._pending_wiring
+        idle = not active and pending is None and not self._submitting and not self._closed
+        status = getattr(state, "status", MeasurementStatus.IDLE) if own else MeasurementStatus.IDLE
+        availability = self.controls.availability(state)
+        self.quick_controls.adapter.publish(
+            start=idle and controller is not None and availability.is_enabled(MeasurementAction.START),
+            stop=(not self._closed and availability.is_enabled(MeasurementAction.STOP)
+                  and status is not MeasurementStatus.STOPPING),
+            load=idle,
+            status=status,
+            confirming=pending is not None and pending.request is not None,
+        )
 
     def _on_state_changed(self, state: Any) -> None:
-        self.controls.apply(state)
+        pending = self._pending_wiring
+        if pending is not None:
+            if pending.request is not None and state.is_active:
+                self.invalidate_wiring()
+            elif pending.worker is not None and not self._waiting_for_path2(self.controller):
+                self.invalidate_wiring()
+        self._refresh_controls()
         self._refresh_console()
 
     def on_activated(self) -> None:
         """回到本页时刷新运行事实：运行可能已在配置页重新连接。"""
         super().on_activated()
+        if (self._archival_run_id_provider is not None and self._pending_wiring is not None
+                and self._current_run_id() != self._pending_wiring.run_id):
+            self.invalidate_wiring()
         self._refresh_console()
 
     def _refresh_console(self) -> None:
@@ -300,20 +429,23 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
     def _on_error(self, message: str) -> None:
         if not self._archival_is_for_this_page():
             return
-        self.controls.show_idle()
+        self._flush_plot()
+        self._refresh_controls()
         self._archival_test_failed(message)
         self._error_callback(message)
 
     def _on_stopped(self, reason: str) -> None:
         if not self._archival_is_for_this_page():
             return
-        self.controls.show_idle()
+        self._flush_plot()
+        self._refresh_controls()
         self._archival_test_stopped(reason, self._partial_result_path())
 
     def _on_finished(self) -> None:
         if not self._archival_is_for_this_page():
             return
-        self.controls.show_idle()
+        self._flush_plot()
+        self._refresh_controls()
         self._archival_test_finished()
 
     def clear_results(self) -> None:
@@ -347,7 +479,7 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
     def _cable_stats(self) -> tuple[CableLossStats, ...]:
         """按线缆汇总已显示频点：单次遍历分桶，缺项不按 0 计入。"""
         samples: list[list[float]] = [[] for _ in _CABLE_LABELS]
-        for point in self._points:
+        for point in self._points.values():
             for index, bucket in enumerate(samples, start=1):
                 value = point.losses.get(index)
                 if value is not None:
@@ -380,7 +512,7 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         peak_cable = ""
         peak_text = ""
         for index, cable_label in enumerate(_CABLE_LABELS, start=1):
-            for point in self._points:
+            for point in self._points.values():
                 value = point.losses.get(index)
                 if value is None or (peak is not None and value <= peak):
                     continue
@@ -393,14 +525,28 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
 
     def _refresh_plot(self) -> None:
         """把已显示的频点整理成每幅图一条“线损 vs 频率”曲线并交给绘图控件。"""
-        update_plot = getattr(self.cable_loss_plot, "update_plot", None)
-        if update_plot is None:
+        update_snapshot = getattr(self.cable_loss_plot, "update_plot_snapshot", None)
+        if update_snapshot is not None:
+            update_snapshot(self._plot_snapshot)
             return
-        update_plot({"series": self._plot_series()})
+        update_plot = getattr(self.cable_loss_plot, "update_plot", None)
+        if update_plot is not None:
+            update_plot(self._plot_snapshot())
+
+    def _plot_snapshot(self) -> dict[str, Any]:
+        return {"series": self._plot_series()}
+
+    def _flush_plot(self) -> None:
+        flush = getattr(self.cable_loss_plot, "flush_pending", None)
+        if flush is not None:
+            try:
+                flush()
+            except (ArithmeticError, AttributeError, MemoryError, OSError, RuntimeError, TypeError, ValueError):
+                logger.exception("线损图表未能刷新")
 
     def _plot_series(self) -> dict[str, tuple[list[float], list[float]]]:
         """按线缆拆成 (频率, 线损) 序列；只包含该线缆已有数值的频点。"""
-        ordered = sorted(self._points, key=lambda point: point.frequency)
+        ordered = sorted(self._points.values(), key=lambda point: point.frequency)
         series: dict[str, tuple[list[float], list[float]]] = {}
         for index in range(1, 5):
             xs = [
@@ -460,6 +606,11 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         批量载入结果期间只累积数据，由调用方在循环结束后统一刷新一次：逐点重绘
         四幅图在几十个频点上会白付几十次整图绘制的钱。
         """
+        if self._launch_events is not None:
+            self._launch_events.append((self.update_realtime, data))
+            return
+        if not self._suspend_stage_summary and not self._archival_is_for_this_page():
+            return
         if not isinstance(data, Mapping) or "frequency" not in data:
             return
         frequency = normalize_frequency(data.get("frequency"))
@@ -493,19 +644,20 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         self, frequency: float, text: str, losses: dict[int, float]
     ) -> None:
         """按频率合并一个频点：已有则补齐/更新数值，没有则追加到末尾。"""
-        for point in self._points:
-            if point.frequency == frequency:
-                point.losses.update(losses)
-                if text:
-                    point.text = text
-                return
-        self._points.append(
-            _CableLossPoint(frequency=frequency, text=text, losses=dict(losses))
-        )
+        point = self._points.get(frequency)
+        if point is None:
+            self._points[frequency] = _CableLossPoint(frequency, text, dict(losses))
+        else:
+            point.losses.update(losses)
+            if text:
+                point.text = text
 
     def show_result(self, reference: Any) -> bool:
         if getattr(reference, "kind", None) is not MeasurementKind.CABLE_LOSS:
             return False
+        if self._launch_events is not None:
+            self._launch_events.append((self.show_result, reference))
+            return True
         value = getattr(reference, "value", None)
         if isinstance(value, CableLossPageResultState):
             self._suspend_stage_summary = True
@@ -521,7 +673,7 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
                 for row in value.points:
                     self.update_realtime(
                         {
-                            "frequency": row.frequency_ghz,
+                            "frequency": Frequency.from_document_key(row.frequency_ghz).ghz,
                             "cable_losses": row.cable_losses.to_mapping(),
                         }
                     )

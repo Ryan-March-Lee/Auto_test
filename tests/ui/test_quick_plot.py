@@ -1,0 +1,142 @@
+"""Behavior of the shared Agg-to-QML chart surface."""
+
+import os
+import unittest
+from unittest.mock import patch
+
+from PySide6.QtCore import QEvent
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+from presentation.qt.quick.plot import QuickPlotWidget
+from presentation.qt.realtime_plot import CABLE_LOSS_PANELS, RealTimePlotWidget
+from tests.support.qt_cleanup import destroy_widgets
+from tests.support.quick_controls import click_quick_control, quick_control
+from tests.support.quick_stage_rail import wait_for_quick
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+
+class QuickPlotTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _chart(self):
+        chart = QuickPlotWidget(panels=CABLE_LOSS_PANELS)
+        self.addCleanup(destroy_widgets, chart)
+        chart.resize(820, 540)
+        chart.show()
+        chart.update_plot({"series": {"cable1": ([2.4, 3.5], [1.0, 2.0])}})
+        chart.flush_pending()
+        return chart
+
+    def test_failed_frame_keeps_last_good_image_and_retries_on_request(self):
+        chart = self._chart()
+        before = chart._adapter.source
+        chart.update_plot({"series": {"cable1": ([2.4, 3.5], [3.0, 4.0])}})
+        with patch("presentation.qt.quick.plot.agg_image", side_effect=RuntimeError("copy failed")):
+            with self.assertLogs("presentation.qt.quick.plot", level="ERROR"):
+                chart.flush_pending()
+        self.assertEqual(chart._adapter.source, before)
+        self.assertFalse(chart._timer.isActive())
+        chart.flush_pending()
+        self.assertNotEqual(chart._adapter.source, before)
+        self.assertEqual(list(chart.ax1.lines[0].get_ydata()), [3.0, 4.0])
+
+    def test_empty_plot_resets_zoom_before_next_frequency(self):
+        chart = self._chart()
+        limits = chart.ax1.get_xlim()
+        click_quick_control(chart, "plotZoomIn")
+        chart.flush_pending()
+        self.assertNotEqual(chart.ax1.get_xlim(), limits)
+        chart.update_plot({"series": {}})
+        chart.flush_pending()
+        self.assertFalse(quick_control(chart, "plotZoomReset").isEnabled())
+        chart.update_plot({"series": {"cable1": ([2.4, 3.5], [1.0, 2.0])}})
+        chart.flush_pending()
+        self.assertEqual(chart.ax1.get_xlim(), limits)
+
+    def test_device_pixel_ratio_change_republishes_without_new_data_or_size(self):
+        chart = self._chart()
+        visible_source = chart._adapter.source
+        with patch.object(chart, "devicePixelRatioF", return_value=2.0):
+            self.app.sendEvent(chart, QEvent(QEvent.Type.DevicePixelRatioChange))
+            self.assertTrue(wait_for_quick(lambda: chart._adapter.source != visible_source))
+            self.assertEqual(chart.figure.dpi, 200)
+        chart.hide()
+        with patch.object(chart, "devicePixelRatioF", return_value=2.5):
+            self.app.sendEvent(chart, QEvent(QEvent.Type.DevicePixelRatioChange))
+            self.assertFalse(chart._timer.isActive())
+            chart.show()
+            self.assertTrue(wait_for_quick(lambda: chart.figure.dpi == 250))
+
+    def test_snapshot_is_coalesced_while_hidden_and_published_on_show(self):
+        chart = QuickPlotWidget(panels=CABLE_LOSS_PANELS)
+        self.addCleanup(destroy_widgets, chart)
+        chart.resize(820, 540)
+        chart.show()
+        chart.flush_pending()
+        frame = quick_control(chart, "plotFrame")
+        old_source = frame.property("source")
+        self.assertFalse(quick_control(chart, "plotZoomIn").isEnabled())
+        chart.hide()
+
+        calls = []
+        chart.update_plot_snapshot(lambda: calls.append("superseded"))
+        chart.update_plot_snapshot(lambda: calls.append("current") or {
+            "series": {"cable1": ([2.4, 3.5], [1.0, 2.0])},
+        })
+        QTest.qWait(120)
+        self.assertEqual(calls, [])
+        self.assertEqual(frame.property("source"), old_source)
+
+        chart.show()
+        self.assertTrue(wait_for_quick(lambda: calls == ["current"]))
+        self.assertNotEqual(frame.property("source"), old_source)
+        self.assertGreater(frame.property("sourceSize").width(), 0)
+        self.assertFalse(chart.grabFramebuffer().isNull())
+        limits = chart.ax1.get_xlim()
+        self.assertEqual(chart.ax1.get_xlabel(), "频率 (GHz)")
+        self.assertEqual(chart.ax1.get_ylabel(), "线缆1 线损 (dB)")
+        click_quick_control(chart, "plotZoomIn")
+        chart.flush_pending()
+        self.assertGreater(chart.ax1.get_xlim()[0], limits[0])
+        self.assertLess(chart.ax1.get_xlim()[1], limits[1])
+        click_quick_control(chart, "plotZoomReset")
+        chart.flush_pending()
+        self.assertEqual(chart.ax1.get_xlim(), limits)
+        current_source = frame.property("source")
+        chart.hide()
+        chart.show()
+        self.assertFalse(chart._timer.isActive())
+        chart.flush_pending()
+        self.assertEqual(frame.property("source"), current_source)
+
+    def test_qml_and_widgets_share_coordinates_and_reject_invalid_series(self):
+        for panels, record in (
+            (CABLE_LOSS_PANELS, {"series": {
+                "cable1": ([2.4, 3.5], [1.0, 2.0]),
+                "cable2": ([2.4], [float("nan")]),
+            }}),
+            (None, {"sweep_data": {
+                "input_power_dut": [-20, -10], "output_power_dut": [4, 14],
+                "gain": [24, 25], "efficiency": [5, 12], "dc_power": [0.5, 1.2],
+            }}),
+        ):
+            quick = QuickPlotWidget(panels=panels)
+            legacy = RealTimePlotWidget(panels=panels)
+            self.addCleanup(destroy_widgets, quick, legacy)
+            quick.show()
+            quick.update_plot(record)
+            quick.flush_pending()
+            legacy.update_plot(record)
+            for actual, expected in zip(quick.figure.axes, legacy.figure.axes, strict=True):
+                self.assertEqual(actual.get_xlim(), expected.get_xlim())
+                self.assertEqual(actual.get_ylim(), expected.get_ylim())
+                self.assertEqual(actual.get_xlabel(), expected.get_xlabel())
+                self.assertEqual(actual.get_ylabel(), expected.get_ylabel())
+                for line, baseline in zip(actual.lines, expected.lines, strict=True):
+                    self.assertEqual(line.get_visible(), baseline.get_visible())
+                    self.assertEqual(list(line.get_xdata()), list(baseline.get_xdata()))
+                    self.assertEqual(list(line.get_ydata()), list(baseline.get_ydata()))

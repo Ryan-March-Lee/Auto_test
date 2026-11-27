@@ -16,14 +16,8 @@ from collections import deque
 from html import escape
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (
-    QFrame,
-    QHBoxLayout,
-    QLabel,
-    QSizePolicy,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
+from .quick.status_line import StatusPanel as QuickStatusPanel
 
 __all__ = ["StatusPanel", "StatusSlot"]
 
@@ -130,7 +124,7 @@ class StatusSlot(QWidget):
         panel.hide()
 
 
-class StatusPanel(QFrame):
+class StatusPanel(QuickStatusPanel):
     """一行运行状态：最近一条消息 + 最近几条的 tooltip 历史。"""
 
     #: 面板最小宽度：再窄状态文本就只剩几个字了。左栏固定 288px 后，这里从 300
@@ -138,61 +132,4 @@ class StatusPanel(QFrame):
     MINIMUM_WIDTH = 260
 
     def __init__(self, *, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("statusPanel")
-        self.setMinimumWidth(self.MINIMUM_WIDTH)
-        self.setSizePolicy(
-            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
-        )
-        # 面板只展示最后一条；历史留在内存里供 tooltip 与测试读取，不回头解析
-        # 控件文本。一条消息可能包含多行，压缩显示只发生在这里。
-        self._messages: deque[str] = deque(maxlen=_MAX_MESSAGES)
-
-        status_layout = QHBoxLayout(self)
-        # 面板嵌在测量页左栏里，左边缘与“测量控制”分组框对齐，不画自己的外框。
-        # 上下各留 4px：单行文字不会贴着控制面或归档提示条。
-        status_layout.setContentsMargins(0, 4, 0, 4)
-        status_layout.setSpacing(8)
-
-        self.caption = QLabel("最近状态", self)
-        self.caption.setObjectName("statusCaption")
-        status_layout.addWidget(self.caption)
-
-        self.status_line = _StatusLine(self)
-        self.status_line.setObjectName("statusLine")
-        status_layout.addWidget(self.status_line, 1)
-
-    # ---- 消息 ---------------------------------------------------------------
-
-    def add_log_message(self, message: str) -> None:
-        """接收一条消息：写入历史，并把最后一条放到这一行。"""
-        text = str(message)
-        self._messages.append(text)
-        self.status_line.set_full_text(_single_line(text))
-        self._sync_tooltip()
-
-    def messages(self) -> tuple[str, ...]:
-        """本次会话收到的消息原文（按到达顺序，最多 ``_MAX_MESSAGES`` 条）。"""
-        return tuple(self._messages)
-
-    def latest_message(self) -> str | None:
-        """最近一条消息原文；还没有消息时为 ``None``。"""
-        return self._messages[-1] if self._messages else None
-
-    def status_text(self) -> str:
-        """当前一行的完整文本（未按宽度省略）。"""
-        return self.status_line.full_text()
-
-    def clear_log(self) -> None:
-        """清空消息历史并回到占位文本。"""
-        self._messages.clear()
-        self.status_line.set_full_text(_NO_STATUS_TEXT)
-        self._sync_tooltip()
-
-    def _sync_tooltip(self) -> None:
-        recent = list(self._messages)[-_TOOLTIP_HISTORY:]
-        tooltip = _tooltip(recent)
-        self.status_line.setToolTip(tooltip)
-
-    def update_status(self) -> None:
-        """保留定时器扩展点，当前无额外轮询状态。"""
+        super().__init__(parent=parent)

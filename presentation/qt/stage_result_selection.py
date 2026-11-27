@@ -34,6 +34,7 @@ def choose_stage_result(
     title: str,
     label: str,
     log: Callable[[str], Any],
+    selected_path: str | None = None,
 ) -> tuple[str, LoadedResultDto] | None:
     """选择并加载一个阶段结果文件；用户取消或加载失败时返回 ``None``。
 
@@ -41,9 +42,11 @@ def choose_stage_result(
     （``OSError``/``ValueError``）；两者都通过日志呈现，不吞掉其他程序错误。
     调用方在返回 ``None`` 时保持页面原样，不覆盖已有选择。
     """
-    path, _selected_filter = QFileDialog.getOpenFileName(
-        parent, title, str(directory), JSON_FILTER
-    )
+    path = selected_path
+    if path is None:
+        path, _selected_filter = QFileDialog.getOpenFileName(
+            parent, title, str(directory), JSON_FILTER
+        )
     if not path:
         log(f"已取消选择{label}")
         return None
@@ -98,6 +101,7 @@ def _choose_and_show(
     label: str,
     directory: Any,
     show: Callable[..., Any],
+    selected_path: str | None = None,
 ) -> None:
     """选文件、按显式路径加载，再把来源信息与文件事实交回页面。
 
@@ -105,7 +109,11 @@ def _choose_and_show(
     查询实现没有返回可复核的文件事实，这份选择不能进入测量启动链路，因此按加载失败
     处理，而不是留下一个“看起来能开始”的空壳选择。
     """
-    selected = _choose(window, stage, title=title, label=label, directory=directory)
+    selected = choose_stage_result(
+        window, results=_result_query(window), directory=directory, stage=stage,
+        title=title, label=label, log=window.add_log_message,
+        selected_path=selected_path,
+    )
     if selected is None:
         return
     path, loaded = selected
@@ -124,12 +132,20 @@ def _choose_and_show(
     )
 
 
-def load_cable_loss_result(window: Any) -> None:
+def load_cable_loss_result(window: Any, selected_path: str | None = None) -> None:
     """由用户显式选择线损页展示的结果文件；取消或失败都保留当前显示。"""
-    selected = _choose(
-        window, MeasurementStage.CABLE_LOSS,
-        title="选择线损测量结果", label="线损测量结果",
-        directory=_result_paths(window).cable_loss_results_dir,
+    selected = (
+        _choose(window, MeasurementStage.CABLE_LOSS,
+                title="选择线损测量结果", label="线损测量结果",
+                directory=_result_paths(window).cable_loss_results_dir)
+        if selected_path is None else
+        choose_stage_result(
+            window, results=_result_query(window),
+            directory=_result_paths(window).cable_loss_results_dir,
+            stage=MeasurementStage.CABLE_LOSS, title="选择线损测量结果",
+            label="线损测量结果", log=window.add_log_message,
+            selected_path=selected_path,
+        )
     )
     if selected is None:
         return
@@ -145,7 +161,7 @@ def load_cable_loss_result(window: Any) -> None:
     )
 
 
-def load_driver_mapping_cable_loss(window: Any) -> None:
+def load_driver_mapping_cable_loss(window: Any, selected_path: str | None = None) -> None:
     """显式选择驱动映射使用的线损结果；页面回显来源文件与测量时间。"""
     _choose_and_show(
         window, MeasurementStage.CABLE_LOSS,
@@ -153,10 +169,11 @@ def load_driver_mapping_cable_loss(window: Any) -> None:
         label="驱动映射使用的线损测量结果",
         directory=_result_paths(window).cable_loss_results_dir,
         show=window.driver_mapping_page.show_loaded_cable_loss,
+        selected_path=selected_path,
     )
 
 
-def load_amplifier_cable_loss(window: Any) -> None:
+def load_amplifier_cable_loss(window: Any, selected_path: str | None = None) -> None:
     """显式选择主功放使用的线损结果；页面回显来源文件与测量时间。"""
     _choose_and_show(
         window, MeasurementStage.CABLE_LOSS,
@@ -164,10 +181,11 @@ def load_amplifier_cable_loss(window: Any) -> None:
         label="主功放使用的线损测量结果",
         directory=_result_paths(window).cable_loss_results_dir,
         show=window.amplifier_page.show_loaded_cable_loss,
+        selected_path=selected_path,
     )
 
 
-def load_amplifier_driver_mapping(window: Any) -> None:
+def load_amplifier_driver_mapping(window: Any, selected_path: str | None = None) -> None:
     """显式选择主功放使用的驱动映射结果；与线损选择互不覆盖。"""
     _choose_and_show(
         window, MeasurementStage.DRIVER_MAPPING,
@@ -175,6 +193,7 @@ def load_amplifier_driver_mapping(window: Any) -> None:
         label="主功放使用的驱动映射结果",
         directory=_result_paths(window).driver_mapping_results_dir,
         show=window.amplifier_page.show_loaded_driver_mapping,
+        selected_path=selected_path,
     )
 
 

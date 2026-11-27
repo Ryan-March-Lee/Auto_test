@@ -18,6 +18,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from application.dto import (
     AmplifierFrequencyResult,
     AmplifierMeasurementResult,
+    CableLossMeasurementResult,
+    CableLossRow,
     DriverMappingRawPoint,
     DriverPowerMappingMeasurementResult,
 )
@@ -26,7 +28,7 @@ from application.dto.run_history import ResultReportLocation, ResultReportState
 from application.ports.gui_data_service import LoadedResultDto
 from PySide6.QtWidgets import QDialog, QFrame
 from presentation.qt.history_view_model import HistoryViewModel
-from presentation.qt.realtime_plot import ALL_PANELS, DRIVER_MAPPING_PANELS
+from presentation.qt.realtime_plot import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS
 from presentation.qt.visualization_page import VisualizationPage
 
 
@@ -227,6 +229,27 @@ class VisualizationPageTests(unittest.TestCase):
             driver_page.data_plot_widget.panel_keys(), DRIVER_MAPPING_PANELS
         )
         self.assertEqual(len(driver_page.data_plot_widget.figure.axes), 2)
+
+    def test_historical_cable_curves_keep_all_points_and_mark_the_selection(self):
+        result = CableLossMeasurementResult(run_id=RUN_ID, points=(
+            CableLossRow("3500 MHz", {"cable1": 2.0, "cable4": 4.0}),
+            CableLossRow("2.40", {"cable1": 1.0}),
+        ))
+        page = self._page(chooser=lambda: LoadedResultDto(RESULT_ID, "cable.json", result))
+        page.resize(1100, 650)
+        page.show()
+        self.assertTrue(page.load_test_data())
+        plot = page.data_plot_widget
+        plot.flush_pending()
+        self.assertEqual(plot.panel_keys(), CABLE_LOSS_PANELS)
+        self.assertEqual(list(plot.ax1.lines[0].get_xdata()), [2.4, 3.5])
+        self.assertEqual(list(plot.ax1.lines[0].get_ydata()), [1.0, 2.0])
+        self.assertEqual(list(plot.ax1.lines[1].get_xdata()), [2.4])
+        self.assertFalse(plot.ax4.lines[1].get_visible())
+        page.freq_next_btn.click()
+        plot.flush_pending()
+        self.assertEqual(list(plot.ax4.lines[1].get_ydata()), [4.0])
+        self.assertEqual(plot.target_bands(), ())
 
     # -- 另存为：只针对已加载结果 -------------------------------------------
 

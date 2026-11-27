@@ -119,19 +119,27 @@ class MeasurementControlPresenter:
     def __init__(
         self,
         kind: MeasurementKind,
-        buttons: Mapping[MeasurementAction, EnableSink],
+        buttons: Mapping[MeasurementAction, EnableSink] | tuple[MeasurementAction, ...],
     ) -> None:
         if not isinstance(kind, MeasurementKind):
             raise TypeError("kind 必须是 MeasurementKind")
-        if not isinstance(buttons, Mapping):
-            raise TypeError("buttons 必须是 MeasurementAction 到控件的映射")
-        for action, sink in buttons.items():
+        if isinstance(buttons, Mapping):
+            sinks = dict(buttons)
+            actions = tuple(sinks)
+        elif isinstance(buttons, tuple):
+            sinks = {}
+            actions = buttons
+        else:
+            raise TypeError("buttons 必须是动作元组或 MeasurementAction 到控件的映射")
+        for action in actions:
             if not isinstance(action, MeasurementAction):
                 raise TypeError("buttons 的键必须是 MeasurementAction")
+        for action, sink in sinks.items():
             if not callable(getattr(sink, "setEnabled", None)):
                 raise TypeError(f"{action.value} 对应的控件必须提供 setEnabled")
         self._kind = kind
-        self._buttons = MappingProxyType(dict(buttons))
+        self._buttons = MappingProxyType(sinks)
+        self._actions = frozenset(actions)
 
     @property
     def kind(self) -> MeasurementKind:
@@ -139,7 +147,7 @@ class MeasurementControlPresenter:
 
     @property
     def supported_actions(self) -> frozenset[MeasurementAction]:
-        return frozenset(self._buttons)
+        return self._actions
 
     def availability(self, state: Any) -> MeasurementControlAvailability:
         """计算某个 controller 状态下本页面各动作的可用性，不写控件。"""
@@ -165,7 +173,7 @@ class MeasurementControlPresenter:
     ) -> MeasurementControlAvailability:
         # 页面没有登记的动作不参与计算，避免把“不支持”误显示成“暂时不可用”。
         return MeasurementControlAvailability(
-            frozenset(actions & set(self._buttons))
+            frozenset(actions & self._actions)
         )
 
     def _write(self, availability: MeasurementControlAvailability) -> None:

@@ -33,8 +33,11 @@ from infrastructure.persistence.configuration_snapshot_repository import (
     FileConfigurationSnapshotRepository,
 )
 from presentation.qt.application_coordinator import RunFlowState
+from presentation.qt.cable_loss_page import CableLossPage
 from presentation.qt.measurement_stage import MEASUREMENT_STAGES
 from presentation.qt.measurement_state import MeasurementStatus
+from presentation.qt.quick.host import QuickHost
+from tests.support.quick_controls import click_quick_control
 from tests.support.quick_stage_rail import click_stage, stage_button
 from tests.ui.test_gui_import import gui_dependencies_available
 
@@ -122,6 +125,7 @@ class SimulatedRunLifecycleTests(unittest.TestCase):
 
         # 假时钟：只去掉仿真快放的等待，保留事件顺序与进度分母。
         self.sleep_scales = []
+        self.point_delay = 0
         patcher = patch(
             "app.simulation_runtime.simulation_sleep_fn",
             side_effect=self._fake_sleep_fn,
@@ -149,17 +153,19 @@ class SimulatedRunLifecycleTests(unittest.TestCase):
 
     def _fake_sleep_fn(self, time_scale):
         self.sleep_scales.append(time_scale)
+        if self.point_delay:
+            return lambda _seconds: time.sleep(self.point_delay)
         return lambda _seconds: None
 
     def _window(self):
         from presentation.qt.main_window import MainWindow
 
         window = MainWindow(paths=self.paths)
+        window._confirm_exit = lambda: True
         self.addCleanup(_destroy_window, window)
         # Mock 场景/正式结果仍读仓库跟踪的数据包；仿真数据根由窗口的临时根派生。
         window.coordinator._mock_paths = MockDataPathService(PROJECT_ROOT)
         for page in (
-            window.cable_loss_page,
             window.driver_mapping_page,
             window.amplifier_page,
         ):
@@ -196,8 +202,149 @@ class SimulatedRunLifecycleTests(unittest.TestCase):
             f"测量未到达 {status}；当前状态 {controller.state.status}",
         )
 
-    def test_simulated_run_uses_the_formal_pages_and_backfills_calibration(self):
+    def _wiring_dialog(self, window, path):
+        page = window.cable_loss_page
+
+        def visible():
+            pending = page._pending_wiring
+            return pending is not None and pending.dialog is not None and pending.dialog.isVisible()
+
+        self.assertTrue(self._pump_until(visible, timeout=20))
+        dialog = page._pending_wiring.dialog
+        self.assertIn(f"路径 {path}", dialog.windowTitle())
+        return dialog
+
+    def _complete_cable_wiring(self, window):
+        page = window.cable_loss_page
+        click_quick_control(page.quick_controls, "startCableLoss")
+        first = self._wiring_dialog(window, 1)
+        self.assertIsNone(window.measurement_controller.current_worker)
+        click_quick_control(first.findChild(QuickHost), "acceptWiring")
+        second = self._wiring_dialog(window, 2)
+        self.assertIs(window.measurement_controller.state.status, MeasurementStatus.WAITING_FOR_CONTINUE)
+        self.assertEqual(page.point_count(), len(EXPECTED_FREQUENCIES))
+        self.assertEqual(page._plot_series()["cable3"], ([], []))
+        click_quick_control(second.findChild(QuickHost), "acceptWiring")
+
+    @staticmethod
+    def _displayed_cable_curves(page):
+        return tuple(
+            (list(axis.lines[0].get_xdata()), list(axis.lines[0].get_ydata()))
+            for axis in page.cable_loss_plot.figure.axes
+        )
+
+    def _observe_cable_run(self, *, drop_path2_point=False):
+        before_result = []
+        received = {}
+
+        def capture_before_backfill(page, reference):
+            if reference.kind is page._archival_kind and not before_result:
+                page.cable_loss_plot.flush_pending()
+                before_result.append(self._displayed_cable_curves(page))
+            return CableLossPage.show_result(page, reference)
+
+        def receive(page, data):
+            losses = data.get("cable_losses", {})
+            if drop_path2_point and not page._suspend_stage_summary and (
+                float(data["frequency"]) == EXPECTED_FREQUENCIES[-1] and "cable4" in losses
+            ):
+                return
+            return CableLossPage.update_realtime(page, data)
+
+        # The page binds its slots during construction. Keep the original class methods
+        # restored before dispatch, so the probes can delegate without recursion.
+        with patch.object(CableLossPage, "show_result", capture_before_backfill), patch.object(
+            CableLossPage, "update_realtime", receive,
+        ):
+            window = self._window()
+
+        def record(data):
+            if "cable_losses" in data:
+                received.setdefault(float(data["frequency"]), {}).update(data["cable_losses"])
+
+        window.measurement_controller.signals.data_update.connect(record)
+        return window, received, before_result
+
+    def _assert_cable_curves(self, curves, saved):
+        self.assertEqual(len(curves), 4)
+        for index, (xs, ys) in enumerate(curves, 1):
+            self.assertEqual(xs, EXPECTED_FREQUENCIES)
+            self.assertEqual(ys, [saved[str(x)][f"cable{index}"] for x in xs])
+
+    def test_realtime_probe_detects_a_point_hidden_by_formal_result_backfill(self):
+        window, received, before_result = self._observe_cable_run(drop_path2_point=True)
+        window.show()
+        self._load_snapshot(window, self.mock_snapshot)
+        window._finalize_run()
+        self._complete_cable_wiring(window)
+        self._wait_for_status(window, MeasurementStatus.COMPLETED)
+        path = window.driver_mapping_page.cable_loss_selection.path
+        saved = json.loads(Path(path).read_text(encoding="utf-8"))["cable_losses"]
+        self.assertIn("cable4", received[EXPECTED_FREQUENCIES[-1]])
+        self.assertEqual(before_result[0][3][0], EXPECTED_FREQUENCIES[:-1])
+        self._assert_cable_curves(self._displayed_cable_curves(window.cable_loss_page), saved)
+
+    def test_page_close_stops_waiting_simulation_worker(self):
         window = self._window()
+        window.show()
+        self._load_snapshot(window, self.mock_snapshot)
+        window._finalize_run()
+        page = window.cable_loss_page
+        click_quick_control(page.quick_controls, "startCableLoss")
+        first = self._wiring_dialog(window, 1)
+        click_quick_control(first.findChild(QuickHost), "acceptWiring")
+        self._wiring_dialog(window, 2)
+        page.close()
+        self._wait_for_status(window, MeasurementStatus.CANCELLED, timeout=5)
+
+    def test_cable_wiring_cancel_and_stop_keep_partial_points(self):
+        window = self._window()
+        window.show()
+        self._load_snapshot(window, self.mock_snapshot)
+        window._finalize_run()
+        self.app.processEvents()
+        page = window.cable_loss_page
+        controller = window.measurement_controller
+
+        click_quick_control(page.quick_controls, "startCableLoss")
+        first = self._wiring_dialog(window, 1)
+        click_quick_control(first.findChild(QuickHost), "rejectWiring")
+        self.assertIsNone(controller.current_worker)
+        self.assertEqual(page.point_count(), 0)
+
+        click_quick_control(page.quick_controls, "startCableLoss")
+        first = self._wiring_dialog(window, 1)
+        click_quick_control(first.findChild(QuickHost), "acceptWiring")
+        second = self._wiring_dialog(window, 2)
+        second.close()
+        self._wait_for_status(window, MeasurementStatus.CANCELLED)
+        self.assertEqual(page.point_count(), len(EXPECTED_FREQUENCIES))
+        self.assertEqual(list(page.cable_loss_plot.ax1.lines[0].get_xdata()), EXPECTED_FREQUENCIES)
+        self.assertEqual(page._plot_series()["cable4"], ([], []))
+        self.assertIsNone(window.driver_mapping_page.cable_loss_selection)
+
+    def test_cable_stop_button_interrupts_a_running_scan(self):
+        self.point_delay = 0.12
+        window = self._window()
+        window.show()
+        self._load_snapshot(window, self.mock_snapshot)
+        window._finalize_run()
+        page = window.cable_loss_page
+        self.app.processEvents()
+        click_quick_control(page.quick_controls, "startCableLoss")
+        first = self._wiring_dialog(window, 1)
+        click_quick_control(first.findChild(QuickHost), "acceptWiring")
+        self.assertTrue(self._pump_until(lambda: page.point_count() > 0, timeout=10))
+        self.assertIs(window.measurement_controller.state.status, MeasurementStatus.RUNNING)
+        started = time.monotonic()
+        click_quick_control(page.quick_controls, "stopCableLoss")
+        self._wait_for_status(window, MeasurementStatus.CANCELLED, timeout=5)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertLess(page.point_count(), len(EXPECTED_FREQUENCIES))
+        self.assertEqual(len(page.cable_loss_plot.ax1.lines[0].get_xdata()), page.point_count())
+
+    def test_simulated_run_uses_the_formal_pages_and_backfills_calibration(self):
+        window, received, before_result = self._observe_cable_run()
         self._load_snapshot(window, self.mock_snapshot)
         coordinator = window.coordinator
 
@@ -250,7 +397,7 @@ class SimulatedRunLifecycleTests(unittest.TestCase):
         self.assertEqual(
             display_run_id(window.cable_loss_page), str(run.run_id)
         )
-        window.cable_loss_page.start_measurement()
+        self._complete_cable_wiring(window)
         self._wait_for_status(window, MeasurementStatus.COMPLETED)
         self.assertEqual(window.cable_loss_page.point_count(), 11)
         cable_button = stage_button(rail, "cable_loss")
@@ -266,6 +413,15 @@ class SimulatedRunLifecycleTests(unittest.TestCase):
         cable_selection = window.driver_mapping_page.cable_loss_selection
         self.assertIsNotNone(cable_selection)
         self.assertTrue(Path(cable_selection.path).is_relative_to(stage_dir))
+        saved_curves = json.loads(Path(cable_selection.path).read_text(encoding="utf-8"))["cable_losses"]
+        self.assertEqual(sorted(received), EXPECTED_FREQUENCIES)
+        self.assertEqual(len(before_result), 1)
+        for frequency, losses in received.items():
+            for index in range(1, 5):
+                key = f"cable{index}"
+                self.assertEqual(losses[key], saved_curves[str(frequency)][key])
+        self._assert_cable_curves(before_result[0], saved_curves)
+        self._assert_cable_curves(self._displayed_cable_curves(window.cable_loss_page), saved_curves)
         amplifier_cable = window.amplifier_page.cable_loss_selection
         self.assertIsNotNone(amplifier_cable)
         self.assertEqual(Path(amplifier_cable.path), Path(cable_selection.path))
@@ -364,7 +520,8 @@ class SimulatedRunLifecycleTests(unittest.TestCase):
         window._finalize_run()
         first_run = coordinator.current_run_id()
         self.assertIsNotNone(first_run)
-        page.start_measurement()
+        self.app.processEvents()
+        self._complete_cable_wiring(window)
         self._wait_for_status(window, MeasurementStatus.COMPLETED)
         old_publication = page.stage_summary_publication()
         self.assertEqual(rail.summary_for("cable_loss"), "11 频点")
@@ -397,7 +554,7 @@ class SimulatedRunLifecycleTests(unittest.TestCase):
         self.assertEqual(rail.summary_for("cable_loss"), "11 频点")
         self.assertEqual(stage_button(rail, "cable_loss").property("displayState"), "pending")
 
-        page.start_measurement()
+        self._complete_cable_wiring(window)
         self._wait_for_status(window, MeasurementStatus.COMPLETED)
         self.assertEqual(rail.summary_for("cable_loss"), "11 频点")
         self.assertEqual(stage_button(rail, "cable_loss").property("displayState"), "completed")

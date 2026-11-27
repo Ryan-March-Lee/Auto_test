@@ -43,6 +43,7 @@ from .measurement_readout import MeasurementReadout, ReadoutMetric
 from .measurement_state import (
     DriverMappingPageResultState,
     MeasurementKind,
+    MeasurementStatus,
     StageResultSelection,
 )
 from .measurement_surface import (
@@ -63,6 +64,7 @@ from .theme import (
     MEASUREMENT_LEFT_PANEL_WIDTH,
     set_button_variant,
 )
+from .quick.measurement_controls import QuickMeasurementControls
 
 
 class DriverMappingPage(
@@ -130,42 +132,19 @@ class DriverMappingPage(
 
         control_surface = build_surface(CONTROL_SURFACE, title="测量控制")
         control_layout = control_surface.layout()
-        self.driver_mapping_btn = QPushButton("开始测试")
-        set_button_variant(self.driver_mapping_btn, "primary")
-        self.driver_mapping_btn.clicked.connect(self.start_measurement)
-        self.driver_stop_btn = QPushButton("停止测量")
-        set_button_variant(self.driver_stop_btn, "secondary")
-        self.driver_stop_btn.clicked.connect(self.stop_measurement)
-        self.show_driver_diagram_btn = QPushButton("查看连接图")
-        set_button_variant(self.show_driver_diagram_btn, "secondary")
-        self.show_driver_diagram_btn.clicked.connect(self.show_connection_diagram)
         # 一个“加载数据”入口：本页只有线损一种数据，点击直接进入文件选择器；
         # 已选来源放在按钮 tooltip 里，控制面不再是“按钮 + 来源文字”的纵向堆叠。
-        self.load_data_btn = QPushButton("加载数据")
-        set_button_variant(self.load_data_btn, "secondary")
-        self.load_data_btn.clicked.connect(self.load_cable_loss_requested.emit)
+        self.quick_controls = QuickMeasurementControls(control_surface)
+        self.quick_controls.adapter.action_requested.connect(self._on_control_action)
+        self.driver_mapping_btn = self.quick_controls.action_button("startMeasurement")
+        self.driver_stop_btn = self.quick_controls.action_button("stopMeasurement")
+        self.show_driver_diagram_btn = self.quick_controls.action_button("viewConnectionDiagram")
+        self.load_data_btn = self.quick_controls.action_button("loadMeasurementData")
         self.controls = MeasurementControlPresenter(
             MeasurementKind.DRIVER_MAPPING,
-            {
-                MeasurementAction.START: self.driver_mapping_btn,
-                MeasurementAction.STOP: self.driver_stop_btn,
-            },
+            (MeasurementAction.START, MeasurementAction.STOP),
         )
-        self.controls.show_idle()
-        # 第一行是运行控制（开始仍是唯一的主操作），第二行是加载数据与连接图：
-        # 加载数据在左，查看连接图在右，与另两个测量页一致。
-        action_row = QHBoxLayout()
-        action_row.setContentsMargins(0, 0, 0, 0)
-        action_row.setSpacing(8)
-        action_row.addWidget(self.driver_mapping_btn, 1)
-        action_row.addWidget(self.driver_stop_btn, 1)
-        control_layout.addLayout(action_row)
-        load_row = QHBoxLayout()
-        load_row.setContentsMargins(0, 0, 0, 0)
-        load_row.setSpacing(8)
-        load_row.addWidget(self.load_data_btn, 1)
-        load_row.addWidget(self.show_driver_diagram_btn, 1)
-        control_layout.addLayout(load_row)
+        control_layout.addWidget(self.quick_controls)
         # 运行控制台放在左栏顶部：运行时间、线损输入是否已选、接线与归档位置。
         self.console = MeasurementRunConsole()
         left_layout.addWidget(self.console)
@@ -220,6 +199,24 @@ class DriverMappingPage(
         self._connect_signal(signals.error, self._on_error)
         self._connect_signal(signals.stopped, self._on_stopped)
         self._connect_signal(signals.finished, self._on_finished)
+        self._refresh_controls()
+
+    def _on_control_action(self, action):
+        if action == "start": self.start_measurement()
+        elif action == "stop": self.stop_measurement()
+        elif action == "load": self.load_cable_loss_requested.emit()
+        elif action == "diagram": self.show_connection_diagram()
+
+    def _refresh_controls(self, state=None):
+        if state is None:
+            state = getattr(self.controller, "state", None)
+        availability = self.controls.availability(state)
+        self.quick_controls.adapter.publish(
+            start=not self._closed and availability.is_enabled(MeasurementAction.START),
+            stop=not self._closed and availability.is_enabled(MeasurementAction.STOP),
+            load=not self._closed and not state_is_active(state),
+            status=getattr(state, "status", MeasurementStatus.IDLE),
+        )
 
     def start_measurement(self) -> None:
         # 线损是驱动映射的前置输入：没有用户显式选择时不去读取运行目录或最新结果，
@@ -486,6 +483,7 @@ class DriverMappingPage(
 
     def _on_state_changed(self, state: Any) -> None:
         self.controls.apply(state)
+        self._refresh_controls(state)
         readout = getattr(self, "readout", None)
         if readout is not None:
             readout.set_active(self._measurement_active())
@@ -526,7 +524,7 @@ class DriverMappingPage(
     def _on_error(self, message: str) -> None:
         if not self._archival_is_for_this_page():
             return
-        self.controls.show_idle()
+        self._publish_idle_controls()
         if getattr(self, "readout", None) is not None:
             self.readout.set_active(False)
         self._archival_test_failed(message)
@@ -535,7 +533,7 @@ class DriverMappingPage(
     def _on_stopped(self, reason: str) -> None:
         if not self._archival_is_for_this_page():
             return
-        self.controls.show_idle()
+        self._publish_idle_controls()
         if getattr(self, "readout", None) is not None:
             self.readout.set_active(False)
         self._archival_test_stopped(reason, self._partial_result_path())
@@ -543,10 +541,17 @@ class DriverMappingPage(
     def _on_finished(self) -> None:
         if not self._archival_is_for_this_page():
             return
-        self.controls.show_idle()
+        self._publish_idle_controls()
         if getattr(self, "readout", None) is not None:
             self.readout.set_active(False)
         self._archival_test_finished()
+
+    def _publish_idle_controls(self):
+        self.controls.show_idle()
+        self.quick_controls.adapter.publish(
+            start=not self._closed, stop=False, load=not self._closed,
+            status=MeasurementStatus.IDLE,
+        )
 
     def _show_error(self, message: str) -> None:
         QMessageBox.critical(self, "错误", message)

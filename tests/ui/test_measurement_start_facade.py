@@ -453,8 +453,15 @@ class MeasurementPagesUseTheFacadeTests(unittest.TestCase):
                     for node in ast.walk(start)
                     if isinstance(node, ast.Attribute)
                 }
-                self.assertIn("prepare", attributes)
-                self.assertIn("launch", attributes)
+                if name == "cable_loss_page.py":
+                    self.assertIn("preflight", attributes)
+                    submit = next(node for node in ast.walk(tree)
+                                  if isinstance(node, ast.FunctionDef) and node.name == "_submit_wiring")
+                    submitted = {node.attr for node in ast.walk(submit) if isinstance(node, ast.Attribute)}
+                    self.assertTrue({"preflight", "prepare_confirmed", "launch"} <= submitted)
+                else:
+                    self.assertIn("prepare", attributes)
+                    self.assertIn("launch", attributes)
 
     def test_cable_loss_continues_path2_from_the_step_pause_checkpoint(self):
         source = (QT_ROOT / "cable_loss_page.py").read_text(encoding="utf-8")

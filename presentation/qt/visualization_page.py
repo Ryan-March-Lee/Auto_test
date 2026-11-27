@@ -35,7 +35,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from application.dto import MeasurementResult
+from application.dto import CableLossMeasurementResult, MeasurementResult
+from domain.measurement.values import Frequency
 from application.dto.export_requests import (
     ExportFormat,
     ExportOutcome,
@@ -46,7 +47,8 @@ from application.ports.gui_data_service import (
     ResultExportServicePort,
     RunHistoryServicePort,
 )
-from .history_result_dialog import HistoryResultDialog
+from .quick.history_results import QuickHistoryResultsDialog
+HistoryResultDialog = QuickHistoryResultsDialog
 from .history_view_model import (
     HistoryViewModel,
     result_kind,
@@ -62,10 +64,12 @@ from .measurement_surface import (
 )
 from .realtime_plot import (
     ALL_PANELS,
+    CABLE_LOSS_PANELS,
     DRIVER_MAPPING_PANELS,
     PlotTargetBand,
-    RealTimePlotWidget,
 )
+from .quick.plot import QuickPlotWidget
+from .quick.history_actions import QuickHistoryActions
 from .theme import (
     MEASUREMENT_LEFT_PANEL_WIDTH,
     set_button_variant,
@@ -91,6 +95,19 @@ _COMPRESSION_TARGETS_DB = {"1db": 1.0, "3db": 3.0, "5db": 5.0}
 # 目标带的可视厚度（±dB）：压缩点是一个增益值，这里只把线画成一条容易看见的窄带，
 # 不代表任何合格/不合格容差。
 _TARGET_BAND_HALF_DB = 0.1
+
+
+class _ExportMenuAction:
+    def __init__(self, text):
+        self._text = text
+
+    def text(self):
+        return self._text
+
+
+class _ExportMenuProxy:
+    def actions(self):
+        return [_ExportMenuAction(text) for text, _format in _SAVE_AS_ACTIONS]
 
 __all__ = [
     "VisualizationPage",
@@ -154,6 +171,7 @@ class VisualizationPage(QWidget):
         self.export_service = export_service
         self.run_history_service = run_history_service
         self.log_callback = log_callback or (lambda _message: None)
+        self._report_available = False
         self._build_ui()
 
     # -- 只读视图（窗口与聊天上下文只通过这里读取） -------------------------
@@ -215,71 +233,16 @@ class VisualizationPage(QWidget):
 
         controls = build_surface(CONTROL_SURFACE, title="结果浏览")
         control_layout = controls.layout()
-
-        self.load_data_btn = QPushButton("加载测试数据")
-        set_button_variant(self.load_data_btn, "primary")
-        self.load_data_btn.clicked.connect(lambda _checked=False: self.load_test_data())
-        control_layout.addWidget(self.load_data_btn)
-
-        self.open_report_button = QPushButton("打开测试报告")
-        set_button_variant(self.open_report_button, "secondary")
-        self.open_report_button.setToolTip(_REPORT_HINT_UNLOADED)
-        self.open_report_button.setEnabled(False)
-        self.open_report_button.clicked.connect(
-            lambda _checked=False: self.open_test_report()
-        )
-        control_layout.addWidget(self.open_report_button)
-
-        self.save_as_button = QPushButton("另存为…")
-        set_button_variant(self.save_as_button, "secondary")
-        self.save_as_button.setToolTip(
-            "将当前已加载的历史结果另存为 JSON、CSV 或测试报告副本"
-        )
-        self.save_as_menu = QMenu(self.save_as_button)
-        for text, export_format in _SAVE_AS_ACTIONS:
-            action = self.save_as_menu.addAction(text)
-            action.triggered.connect(
-                lambda _checked=False, value=export_format: self.export(value)
-            )
-        self.save_as_button.setMenu(self.save_as_menu)
-        # 没有已加载结果时没有任何可另存的对象，按钮保持禁用。
-        self.save_as_button.setEnabled(False)
-        control_layout.addWidget(self.save_as_button)
-
-        control_layout.addWidget(hairline())
-        control_layout.addWidget(section_caption("频点浏览"))
-        navigation = QHBoxLayout()
-        navigation.setSpacing(8)
-        # 窄栏里两个方向键只占图标宽度，文字含义放在 tooltip 与可访问名称里；
-        # 频点徽标仍是这一行的主体，占用剩余宽度。
-        self.freq_prev_btn = QPushButton("◀")
-        set_button_variant(self.freq_prev_btn, "secondary")
-        self.freq_prev_btn.setToolTip("上一个频点")
-        self.freq_prev_btn.setAccessibleName("上一个频点")
-        self.freq_prev_btn.setEnabled(False)
-        self.freq_prev_btn.clicked.connect(self.prev_frequency)
-        navigation.addWidget(self.freq_prev_btn)
-        self.freq_label = QLabel("未加载数据")
-        self.freq_label.setObjectName("freqBadge")
-        self.freq_label.setAlignment(Qt.AlignCenter)
-        self.freq_label.setMinimumWidth(88)
-        navigation.addWidget(self.freq_label, 1)
-        self.freq_next_btn = QPushButton("▶")
-        set_button_variant(self.freq_next_btn, "secondary")
-        self.freq_next_btn.setToolTip("下一个频点")
-        self.freq_next_btn.setAccessibleName("下一个频点")
-        self.freq_next_btn.setEnabled(False)
-        self.freq_next_btn.clicked.connect(self.next_frequency)
-        navigation.addWidget(self.freq_next_btn)
-        control_layout.addLayout(navigation)
-
-        self.hint_label = QLabel(
-            "结果与报告在测试完成时自动归档；这里可以加载历史结果动态查看、"
-            "打开归档的最终报告，或用“另存为…”获取 JSON / CSV / 报告副本。"
-        )
-        self.hint_label.setProperty("role", "hint")
-        self.hint_label.setWordWrap(True)
-        control_layout.addWidget(self.hint_label)
+        self.quick_actions = QuickHistoryActions(controls)
+        self.quick_actions.adapter.action_requested.connect(self._on_quick_action)
+        control_layout.addWidget(self.quick_actions)
+        self.load_data_btn = self.quick_actions.action_proxy("loadHistory")
+        self.open_report_button = self.quick_actions.action_proxy("openReport")
+        self.save_as_button = self.quick_actions.action_proxy("saveAs")
+        self.save_as_menu = _ExportMenuProxy()
+        self.freq_prev_btn = self.quick_actions.action_proxy("previousFrequency")
+        self.freq_label = self.quick_actions.action_proxy("frequencyLabel")
+        self.freq_next_btn = self.quick_actions.action_proxy("nextFrequency")
         control_layout.addStretch(1)
         left_layout.addWidget(controls)
         left_layout.addStretch(1)
@@ -292,14 +255,60 @@ class VisualizationPage(QWidget):
         self.frequency_filmstrip = FrequencyFilmstrip(results)
         self.frequency_filmstrip.frequency_selected.connect(self._select_frequency)
         result_layout.addWidget(self.frequency_filmstrip)
-        self.data_plot_widget = RealTimePlotWidget()
+        # History is driven by user actions; coalesce in one event turn without
+        # the realtime sampling delay used by the live chart.
+        self.data_plot_widget = QuickPlotWidget(results, draw_interval_ms=0)
         result_layout.addWidget(self.data_plot_widget, 1)
         layout.addWidget(results, 1)
         self.control_panel = left_panel
 
+    def _on_quick_action(self, action: str) -> None:
+        if action == "load":
+            self.load_test_data()
+        elif action == "report":
+            self.open_test_report()
+        elif action == "json":
+            self.export(ExportFormat.JSON)
+        elif action == "csv":
+            self.export(ExportFormat.CSV)
+        elif action == "reportCopy":
+            self.export(ExportFormat.REPORT)
+        elif action == "previous":
+            self.prev_frequency()
+        elif action == "next":
+            self.next_frequency()
+
+    def _publish_quick_actions(self) -> None:
+        loaded = self.history.loaded
+        self.quick_actions.adapter.publish(
+            loaded=loaded is not None,
+            report_available=self._report_available,
+            previous=self.history.has_previous,
+            next_=self.history.has_next,
+            frequency=(
+                f"{self.history.current_frequency} GHz "
+                f"({self.history.frequency_index + 1}/{self.history.frequency_count})"
+                if loaded is not None else "未加载数据"
+            ),
+        )
+
+    def _refresh_report_button_state(self):
+        loaded = self.history.loaded
+        if loaded is None or self.run_history_service is None:
+            self._report_available = False
+            return False
+        try:
+            report = self.run_history_service.report_for_result(loaded.result_id)
+        except (OSError, ValueError, RuntimeError):
+            self._report_available = False
+            return False
+        self._report_available = report.state is ResultReportState.AVAILABLE and bool(report.location)
+        return self._report_available
+
     def on_activated(self):
         """页面可见时重新校验报告可用性：报告可能在后台补生成或由外部工具更新。"""
         self._refresh_report_button()
+        self._publish_quick_actions()
 
     def _log(self, message: str):
         self.log_callback(message)
@@ -309,23 +318,32 @@ class VisualizationPage(QWidget):
         loaded = self.history.loaded
         self.open_report_button.setEnabled(False)
         if loaded is None:
+            self._report_available = False
             self.open_report_button.setToolTip(_REPORT_HINT_UNLOADED)
+            self._publish_quick_actions()
             return None
         if self.run_history_service is None:
+            self._report_available = False
             self.open_report_button.setToolTip(_REPORT_HINT_NO_SERVICE)
+            self._publish_quick_actions()
             return None
         try:
             report = self.run_history_service.report_for_result(loaded.result_id)
         except (OSError, ValueError, RuntimeError) as error:
+            self._report_available = False
             self.open_report_button.setToolTip(f"无法定位测试报告: {error}")
+            self._publish_quick_actions()
             return None
         if report.state is ResultReportState.AVAILABLE and report.location:
+            self._report_available = True
             self.open_report_button.setEnabled(True)
             self.open_report_button.setToolTip(_REPORT_HINT_READY)
         else:
+            self._report_available = False
             self.open_report_button.setToolTip(
                 report.reason or _REPORT_HINT_NO_REPORT
             )
+        self._publish_quick_actions()
         return report
 
     def _set_empty_state(self, message: str):
@@ -340,6 +358,7 @@ class VisualizationPage(QWidget):
         self.save_as_button.setEnabled(False)
         self.open_report_button.setEnabled(False)
         self.open_report_button.setToolTip(_REPORT_HINT_UNLOADED)
+        self._publish_quick_actions()
 
     # -- 用户动作 -----------------------------------------------------------
 
@@ -351,10 +370,12 @@ class VisualizationPage(QWidget):
                 return False
             view = self.history.show(loaded)
             self._sync_plot_panels(view)
+            self.data_plot_widget.clear_plots()
             self.update_frequency_display()
             self.display_current_frequency_data()
             self.save_as_button.setEnabled(True)
             self._refresh_report_button()
+            self._publish_quick_actions()
             self._log(
                 f"已加载{view.label}数据: {view.filename}（结果 {view.result_id}）"
             )
@@ -366,7 +387,10 @@ class VisualizationPage(QWidget):
 
     def _sync_plot_panels(self, view) -> None:
         """按结果类型选择面板：驱动映射没有效率与 DC 功耗数据，只画两张图。"""
-        panels = ALL_PANELS if view.result.is_amplifier else DRIVER_MAPPING_PANELS
+        if isinstance(view.result, CableLossMeasurementResult):
+            panels = CABLE_LOSS_PANELS
+        else:
+            panels = ALL_PANELS if view.result.is_amplifier else DRIVER_MAPPING_PANELS
         set_panels = getattr(self.data_plot_widget, "set_panels", None)
         if set_panels is not None:
             set_panels(panels)
@@ -426,6 +450,7 @@ class VisualizationPage(QWidget):
             self.freq_prev_btn.setEnabled(False)
             self.freq_next_btn.setEnabled(False)
             self.frequency_filmstrip.clear()
+            self._publish_quick_actions()
             return
         self.freq_label.setText(
             f"{frequency} GHz ({self.history.frequency_index + 1}/{self.history.frequency_count})"
@@ -437,6 +462,7 @@ class VisualizationPage(QWidget):
             loaded.frequencies if loaded is not None else (),
             self.history.frequency_index,
         )
+        self._publish_quick_actions()
 
     def display_current_frequency_data(self):
         loaded = self.history.loaded
@@ -450,6 +476,7 @@ class VisualizationPage(QWidget):
         )
         self.data_plot_widget.update_plot(record)
         self._log(f"显示频率 {record['frequency']} GHz 的数据")
+        self._publish_quick_actions()
 
     def _target_bands_for_current_frequency(self) -> tuple[PlotTargetBand, ...]:
         """当前频点结果自带压缩目标时，在增益图画出目标增益带。
@@ -467,7 +494,9 @@ class VisualizationPage(QWidget):
             frequencies
         ):
             return ()
-        item = frequencies[index]
+        frequency = loaded.frequencies[index]
+        item = next((row for row in frequencies
+                     if Frequency.from_document_key(row.frequency_ghz).ghz == frequency), None)
         small_signal_gain = getattr(item, "small_signal_gain_db", None)
         compression_type = getattr(item, "compression_type", None)
         if small_signal_gain is None or not isinstance(compression_type, str):

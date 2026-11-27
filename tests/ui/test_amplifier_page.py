@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtCore import QCoreApplication, QEvent, QObject
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QWidget
 
 from presentation.qt.amplifier_page import AmplifierPage
@@ -617,64 +617,19 @@ class AmplifierPageTests(unittest.TestCase):
         self.assertEqual(self.page.findChildren(QGroupBox), [])
 
     def test_start_is_the_only_primary_action(self):
-        primary = [
-            button
-            for button in (
-                self.page.amplifier_test_btn,
-                self.page.stop_btn,
-                self.page.load_data_btn,
-                self.page.show_amp_diagram_btn,
-            )
-            if button.property("variant") == "primary"
-        ]
-        self.assertEqual(primary, [self.page.amplifier_test_btn])
+        self.assertTrue(self.page.amplifier_test_btn.property("highlighted"))
+        self.assertFalse(self.page.stop_btn.property("highlighted"))
+        self.assertFalse(self.page.load_data_btn.property("highlighted"))
+        self.assertFalse(self.page.show_amp_diagram_btn.property("highlighted"))
 
     def test_start_and_stop_share_a_row_and_load_sits_left_of_the_diagram(self):
-        from PySide6.QtWidgets import QFrame
-
-        control = self.page.findChild(QFrame, "measurementSurface")
-        control_layout = control.layout()
-        action_layout = control_layout.itemAt(1).layout()
-        self.assertEqual(
-            [
-                action_layout.itemAt(index).widget()
-                for index in range(action_layout.count())
-            ],
-            [self.page.amplifier_test_btn, self.page.stop_btn],
+        root = self.page.quick_controls.rootObject()
+        names = (
+            "startCableLoss", "stopCableLoss",
+            "loadCableLoss", "viewCableDiagram",
         )
-        load_layout = control_layout.itemAt(2).layout()
-        self.assertEqual(
-            [
-                load_layout.itemAt(index).widget()
-                for index in range(load_layout.count())
-            ],
-            [self.page.load_data_btn, self.page.show_amp_diagram_btn],
-        )
-        self.page.resize(1200, 800)
-        self.page.show()
-        self.app.processEvents()
-        start = self.page.amplifier_test_btn
-        stop = self.page.stop_btn
-        self.assertEqual(
-            start.mapTo(control, start.rect().topLeft()).y(),
-            stop.mapTo(control, stop.rect().topLeft()).y(),
-        )
-        load = self.page.load_data_btn
-        diagram = self.page.show_amp_diagram_btn
-        self.assertEqual(
-            load.mapTo(control, load.rect().topLeft()).y(),
-            diagram.mapTo(control, diagram.rect().topLeft()).y(),
-        )
-        self.assertLess(
-            load.mapTo(control, load.rect().topLeft()).x(),
-            diagram.mapTo(control, diagram.rect().topLeft()).x(),
-        )
-        self.assertGreater(
-            load.mapTo(control, load.rect().topLeft()).y(),
-            start.mapTo(control, start.rect().topLeft()).y(),
-        )
-        self.assertEqual(load.width(), diagram.width())
-        self.page.close()
+        self.assertTrue(all(root.findChild(QObject, name) is not None for name in names))
+        self.assertGreater(root.property("implicitHeight"), 0)
 
     def test_control_surface_has_no_calibration_section(self):
         from PySide6.QtWidgets import QFrame

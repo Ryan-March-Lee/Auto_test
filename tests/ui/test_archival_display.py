@@ -445,10 +445,12 @@ class CableLossPageArchivalLogTests(unittest.TestCase):
     def setUp(self):
         self.controller = Controller()
         self.logs = []
+        run = _run()
         self.page = CableLossPage(
             config_path_provider=lambda: "config.json",
-            run_provider=lambda: _run(),
+            run_provider=lambda: run,
             connection_dialog_factory=lambda *_: Dialog(),
+            wiring_dialog_factory=lambda _kind, parent: QDialog(parent),
             plot_widget_factory=lambda parent: Plot(parent),
             log_callback=self.logs.append,
             error_callback=lambda _message: None,
@@ -458,8 +460,12 @@ class CableLossPageArchivalLogTests(unittest.TestCase):
         self.addCleanup(_destroy_widget, self.page)
         self.page.bind_controller(self.controller)
 
-    def test_stage_archive_is_announced_without_deliverables(self):
+    def _start_confirmed(self):
         self.page.start_measurement()
+        self.page._pending_wiring.dialog.accept()
+
+    def test_stage_archive_is_announced_without_deliverables(self):
+        self._start_confirmed()
         self.controller.signals.archival.emit(
             _partial_outcome("cable_loss", "inputs/cable_loss.json")
         )
@@ -470,7 +476,7 @@ class CableLossPageArchivalLogTests(unittest.TestCase):
         self.assertIn(f"结果目录：{RUN_DIRECTORY}", text)
 
     def test_loading_a_historical_result_clears_the_archive_summary(self):
-        self.page.start_measurement()
+        self._start_confirmed()
         self.page.show_loaded_result(
             type(
                 "Reference",
@@ -504,7 +510,7 @@ class CableLossPageArchivalLogTests(unittest.TestCase):
     def test_rejected_start_does_not_leave_a_waiting_log(self):
         self.controller.start_result = False
 
-        self.page.start_measurement()
+        self._start_confirmed()
 
         self.assertIsNone(self.page._archival_summary)
         self.assertFalse(self.page._archival_pending)

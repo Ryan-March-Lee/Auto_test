@@ -3,7 +3,7 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtCore import QCoreApplication, QEvent, QObject
 from PySide6.QtWidgets import (
     QApplication,
     QProgressBar,
@@ -14,6 +14,9 @@ from PySide6.QtWidgets import (
 
 from presentation.qt.realtime_buffer import RealtimeMeasurementBuffer
 from presentation.qt.status_panel import StatusPanel, StatusSlot
+from presentation.qt.quick.workspace_status import WorkspaceStatusBadge
+from presentation.qt.theme import TOKENS
+from tests.support.qt_cleanup import destroy_widgets
 
 
 def _destroy(widget):
@@ -131,6 +134,41 @@ class StatusPanelTests(unittest.TestCase):
         self.assertEqual(panel.messages(), ("first", "second"))
         self.assertIn("first", panel.status_line.toolTip())
         self.assertIn("second", panel.status_line.toolTip())
+        self.assertEqual(panel.status_line.text(), "second")
+
+    def test_status_proxy_preserves_label_text_and_tooltip_methods(self):
+        panel = self._panel()
+
+        panel.status_line.set_full_text("compatibility text")
+        panel.status_line.setToolTip("compatibility tooltip")
+
+        self.assertEqual(panel.status_line.full_text(), "compatibility text")
+        self.assertEqual(panel.status_line.text(), "compatibility text")
+        self.assertEqual(panel.status_line.toolTip(), "compatibility tooltip")
+        self.assertEqual(panel.adapter.text, "compatibility text")
+
+    def test_status_line_qml_keeps_text_selectable_and_theme_bound(self):
+        panel = self._panel()
+        status = panel.host.rootObject().findChild(QObject, "statusLine")
+
+        self.assertIsNotNone(status)
+        self.assertTrue(status.property("selectByMouse"))
+        self.assertEqual(status.property("color"), panel.adapter.textColor)
+        caption = panel.host.rootObject().findChild(QObject, "statusCaption")
+        self.assertEqual(caption.property("color"), panel.adapter.secondaryText)
+
+    def test_workspace_mode_badge_uses_existing_theme_roles(self):
+        badge = WorkspaceStatusBadge("仿真运行")
+        self.addCleanup(destroy_widgets, badge)
+        item = badge.rootObject().findChild(QObject, "workspaceModeBadge")
+        background = badge.rootObject().findChild(QObject, "workspaceModeBadgeBackground")
+
+        self.assertIsNotNone(item)
+        self.assertIsNotNone(background)
+        self.assertEqual(item.property("color"), TOKENS["primary_pressed"])
+        self.assertEqual(badge.adapter.borderColor, TOKENS["primary_soft_border"])
+        self.assertEqual(background.property("color"), TOKENS["primary_soft"])
+        self.assertEqual(background.property("radius"), 11)
 
     def test_multiline_message_is_compressed_on_the_line_and_kept_in_tooltip(self):
         panel = self._panel()

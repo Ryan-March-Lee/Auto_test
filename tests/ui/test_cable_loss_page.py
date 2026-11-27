@@ -10,7 +10,8 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QWidget
 
 from application.dto import CableLossMeasurementResult, CableLossRow
@@ -25,6 +26,7 @@ from presentation.qt.measurement_state import (
 )
 from presentation.qt.realtime_plot import CABLE_LOSS_PANELS
 from presentation.qt.stage_summary import NOT_STARTED
+from tests.support.quick_controls import click_quick_control, quick_control
 
 
 def _destroy_widget(widget):
@@ -63,6 +65,7 @@ class Controller:
     def __init__(self):
         self.signals = Signals()
         self.calls = []
+        self.current_worker = None
         self.state = type("State", (), {"kind": None, "status": MeasurementStatus.IDLE, "is_active": False})()
 
     def start_cable_loss(self, command):
@@ -117,10 +120,17 @@ class CableLossPageTests(unittest.TestCase):
         self.controller = Controller()
         self.dialog_results = [QDialog.Accepted]
         self.dialog_types = []
+        self.wiring_dialogs = []
 
         def dialog_factory(diagram_type, _parent):
             self.dialog_types.append(diagram_type)
             return Dialog(self.dialog_results.pop(0))
+
+        def wiring_dialog_factory(diagram_type, parent):
+            self.dialog_types.append(diagram_type)
+            dialog = QDialog(parent)
+            self.wiring_dialogs.append(dialog)
+            return dialog
 
         self.logs = []
         self.errors = []
@@ -133,6 +143,7 @@ class CableLossPageTests(unittest.TestCase):
             config_path_provider=lambda: "config.json",
             run_provider=lambda: self.run,
             connection_dialog_factory=dialog_factory,
+            wiring_dialog_factory=wiring_dialog_factory,
             plot_widget_factory=lambda parent: Plot(parent),
             log_callback=self.logs.append,
             error_callback=self.errors.append,
@@ -141,14 +152,22 @@ class CableLossPageTests(unittest.TestCase):
         self.page.bind_controller(self.controller)
         self.addCleanup(_destroy_widget, self.page)
 
-        self.assertEqual(self.page.start_measurement_btn.text(), "开始测试")
-        self.assertFalse(self.page.stop_cable_loss_btn.isEnabled())
+        self.assertEqual(quick_control(self.page.quick_controls, "startCableLoss").property("text"), "开始测试")
+        self.assertFalse(self.page.quick_controls.adapter.canStop)
         self.assertFalse(hasattr(self.page, "stage2_measurement_btn"))
         self.assertFalse(hasattr(self.page, "cable_loss_table"))
         self.assertEqual(self.page.cable_loss_plot.panels, CABLE_LOSS_PANELS)
 
     def test_start_is_forwarded_as_measurement_command(self):
         self.page.start_measurement()
+        self.page.start_measurement()
+        self.assertEqual(self.dialog_types, ["cable_loss_path1"])
+        self.assertFalse(self.page.quick_controls.adapter.canStart)
+        self.assertEqual(self.controller.calls, [])
+        pending = self.page._pending_wiring
+        self.wiring_dialogs[-1].accept()
+        self.page._finish_wiring(pending, QDialog.Accepted)
+        self.assertEqual(len(self.controller.calls), 1)
 
         self.assertEqual(self.controller.calls[0][0], "start")
         command = self.controller.calls[0][1]
@@ -162,6 +181,97 @@ class CableLossPageTests(unittest.TestCase):
         )()
         self.page.start_measurement()
         self.assertEqual(self.controller.calls, [])
+
+    def test_start_is_keyboard_accessible(self):
+        self.page.show()
+        self.app.processEvents()
+        host = self.page.quick_controls
+        host.setFocus()
+        quick_control(host, "startCableLoss").forceActiveFocus()
+        QTest.keyClick(host, Qt.Key.Key_Return)
+        self.assertEqual(self.dialog_types, ["cable_loss_path1"])
+        self.wiring_dialogs[-1].reject()
+        self.assertEqual(self.controller.calls, [])
+
+    def test_pending_start_cannot_follow_a_replaced_run_or_controller(self):
+        self.page.start_measurement()
+        # Even replacing a run with the same display ID must require confirmation again.
+        self.run = type(self.run)()
+        self.wiring_dialogs[-1].accept()
+        self.assertEqual(self.controller.calls, [])
+
+        self.page.start_measurement()
+        pending = self.page._pending_wiring
+        replacement = Controller()
+        self.page.bind_controller(replacement)
+        self.page._finish_wiring(pending, QDialog.Accepted)
+        self.assertEqual(self.controller.calls, [])
+        self.assertEqual(replacement.calls, [])
+
+    def test_pending_continue_cannot_target_a_new_worker_or_closed_page(self):
+        self.controller.state = type("State", (), {
+            "kind": MeasurementKind.CABLE_LOSS,
+            "status": MeasurementStatus.WAITING_FOR_CONTINUE,
+        })()
+        self.controller.current_worker = object()
+        self.controller.signals.step_pause.emit("请重新接线")
+        self.controller.current_worker = object()
+        self.wiring_dialogs[-1].accept()
+        self.assertEqual(self.controller.calls, [])
+
+        self.controller.signals.step_pause.emit("请重新接线")
+        pending = self.page._pending_wiring
+        self.page.close()
+        self.page._finish_wiring(pending, QDialog.Accepted)
+        self.assertEqual(self.controller.calls, [("stop",)])
+
+    def test_rebinding_stops_the_original_waiting_worker_once(self):
+        self.controller.state.kind = MeasurementKind.CABLE_LOSS
+        self.controller.state.status = MeasurementStatus.WAITING_FOR_CONTINUE
+        self.controller.current_worker = object()
+        self.controller.signals.step_pause.emit("请重新接线")
+        pending = self.page._pending_wiring
+        replacement = Controller()
+        self.page.bind_controller(replacement)
+        self.page._finish_wiring(pending, QDialog.Accepted)
+        self.assertEqual(self.controller.calls, [("stop",)])
+        self.assertEqual(replacement.calls, [])
+
+    def test_plot_failure_does_not_block_wiring_or_terminal_feedback(self):
+        self.controller.state.kind = MeasurementKind.CABLE_LOSS
+        self.controller.state.status = MeasurementStatus.WAITING_FOR_CONTINUE
+        self.controller.current_worker = object()
+
+        def fail():
+            raise RuntimeError("frame failed")
+
+        self.page.cable_loss_plot.flush_pending = fail
+        with self.assertLogs("presentation.qt.cable_loss_page", level="ERROR"):
+            self.controller.signals.step_pause.emit("请重新接线")
+            self.wiring_dialogs[-1].accept()
+            self.controller.signals.error.emit("测量故障")
+        self.assertEqual(self.controller.calls, [("continue",)])
+        self.assertEqual(self.errors, ["测量故障"])
+
+    def test_rejected_start_preserves_previous_result_and_accepted_start_keeps_first_point(self):
+        self.page.update_realtime({"frequency": 2.4, "cable_losses": {"cable1": 1.0}})
+        self.page._set_source_filename("prior.json")
+
+        def launch(accepted):
+            self.controller.signals.data_update.emit({"frequency": 3.5, "cable_losses": {"cable1": 2.0}})
+            return accepted
+
+        self.controller.start_cable_loss = lambda _command: launch(False)
+        self.page.start_measurement()
+        self.wiring_dialogs[-1].accept()
+        self.assertEqual(self.page.cable_loss_plot.latest_series()["cable1"], ([2.4], [1.0]))
+        self.assertIn("prior.json", self.page.cable_loss_source_label.text())
+
+        self.controller.start_cable_loss = lambda _command: launch(True)
+        self.page.start_measurement()
+        self.wiring_dialogs[-1].accept()
+        self.assertEqual(self.page.cable_loss_plot.latest_series()["cable1"], ([3.5], [2.0]))
+        self.assertFalse(self.page.cable_loss_source_label.text())
 
     def test_realtime_and_structured_result_fill_the_same_frequency_point(self):
         """实时与结构化结果按频率合并：同一频点的四条线缆进入同一组曲线点。"""
@@ -216,20 +326,27 @@ class CableLossPageTests(unittest.TestCase):
         )
 
     def test_pause_accept_continues_and_reject_stops(self):
+        self.controller.current_worker = object()
         self.controller.state = type(
             "State", (), {"kind": MeasurementKind.CABLE_LOSS, "status": MeasurementStatus.WAITING_FOR_CONTINUE}
         )()
         self.controller.signals.step_pause.emit("请重新接线")
+        self.controller.signals.step_pause.emit("请重新接线")
+        self.assertEqual(self.dialog_types, ["cable_loss_path2"])
+        self.assertEqual(self.controller.calls, [])
+        self.wiring_dialogs[-1].accept()
         self.assertEqual(self.controller.calls, [("continue",)])
 
-        self.dialog_results.append(QDialog.Rejected)
         self.controller.signals.step_pause.emit("请重新接线")
+        self.wiring_dialogs[-1].close()
         self.assertEqual(self.controller.calls, [("continue",), ("stop",)])
 
     def test_load_results_requests_window_owned_structured_result(self):
         requests = []
         self.page.load_result_requested.connect(lambda: requests.append(True))
-        self.page.load_data_btn.click()
+        self.page.show()
+        self.app.processEvents()
+        click_quick_control(self.page.quick_controls, "loadCableLoss")
         self.assertEqual(requests, [True])
         self.page.show_loaded_result(MeasurementResultReference(
             "loaded-result",
@@ -341,7 +458,7 @@ class CableLossPageTests(unittest.TestCase):
         control = self.page.findChild(QFrame, "measurementSurface")
         self.assertIsNotNone(control)
         self.assertIs(
-            self.page.show_cable_loss_diagram_btn.parentWidget(), control
+            self.page.quick_controls.parentWidget(), control
         )
         self.assertFalse(hasattr(self.page, "show_path1_btn"))
         self.assertFalse(hasattr(self.page, "show_path2_btn"))
@@ -352,16 +469,16 @@ class CableLossPageTests(unittest.TestCase):
         page.resize(1200, 800)
         page.show()
         self.app.processEvents()
-        start = page.start_measurement_btn
-        stop = page.stop_cable_loss_btn
-        self.assertEqual(start.geometry().top(), stop.geometry().top())
-        self.assertLess(start.geometry().left(), stop.geometry().left())
-        load = page.load_data_btn
-        diagram = page.show_cable_loss_diagram_btn
-        self.assertEqual(load.geometry().top(), diagram.geometry().top())
-        self.assertLess(load.geometry().left(), diagram.geometry().left())
-        self.assertGreater(load.geometry().top(), start.geometry().top())
-        self.assertEqual(load.geometry().width(), diagram.geometry().width())
+        start = quick_control(page.quick_controls, "startCableLoss")
+        stop = quick_control(page.quick_controls, "stopCableLoss")
+        load = quick_control(page.quick_controls, "loadCableLoss")
+        diagram = quick_control(page.quick_controls, "viewCableDiagram")
+        self.assertEqual(start.y(), stop.y())
+        self.assertLess(start.x(), stop.x())
+        self.assertEqual(load.y(), diagram.y())
+        self.assertLess(load.x(), diagram.x())
+        self.assertGreater(load.y(), start.y())
+        self.assertAlmostEqual(load.width(), diagram.width(), delta=1)
         page.close()
 
     def test_result_surface_holds_the_plot_monitor_and_source_label(self):
@@ -374,7 +491,9 @@ class CableLossPageTests(unittest.TestCase):
         self.assertFalse(self.page.cable_loss_plot.isHidden())
 
     def test_view_diagram_button_opens_the_combined_diagram(self):
-        self.page.show_cable_loss_diagram_btn.click()
+        self.page.show()
+        self.app.processEvents()
+        click_quick_control(self.page.quick_controls, "viewCableDiagram")
         self.assertEqual(self.dialog_types, ["cable_loss_paths"])
 
     def test_stage_summary_starts_at_not_started_without_a_fake_zero(self):

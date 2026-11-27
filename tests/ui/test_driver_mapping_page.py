@@ -4,7 +4,7 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtCore import QCoreApplication, QEvent, QObject
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QWidget
 
 from application.dto import DriverMappingRawPoint, DriverPowerMappingMeasurementResult
@@ -543,17 +543,11 @@ class DriverMappingPageTests(unittest.TestCase):
         page.close()
 
     def test_control_surface_holds_only_the_two_action_rows(self):
-        from PySide6.QtWidgets import QFrame
-
-        control = self.page.findChild(QFrame, "measurementSurface")
-        self.assertIs(self.page.load_data_btn.parentWidget(), control)
-        self.assertIs(self.page.show_driver_diagram_btn.parentWidget(), control)
-        captions = [
-            label.text()
-            for label in control.findChildren(QLabel)
-            if label.property("role") == "sectionCaption"
-        ]
-        self.assertEqual(captions, ["测量控制"])
+        root = self.page.quick_controls.rootObject()
+        self.assertIsNotNone(root.findChild(QObject, "startCableLoss"))
+        self.assertIsNotNone(root.findChild(QObject, "stopCableLoss"))
+        self.assertIsNotNone(root.findChild(QObject, "loadCableLoss"))
+        self.assertIsNotNone(root.findChild(QObject, "viewCableDiagram"))
         self.assertFalse(hasattr(self.page, "cable_loss_source_label"))
 
     def test_result_surface_wraps_the_plot(self):

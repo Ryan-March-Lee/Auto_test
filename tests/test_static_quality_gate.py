@@ -218,7 +218,7 @@ BROAD_CATCH_BASELINE = {
         "PageControllerBindingMixin._disconnect_controller_signals#1",
     ),
     "presentation/qt/realtime_plot.py": (
-        "RealTimePlotWidget.update_plot#1",
+        "PlotFigure.update_plot#1",
     ),
     "presentation/qt/visualization_page.py": (
         "VisualizationPage.load_test_data#1",

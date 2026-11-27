@@ -265,9 +265,27 @@ class MeasurementStartFacade:
             raise TypeError("request_factory 必须可调用")
         if not callable(confirm_connection):
             raise TypeError("confirm_connection 必须可调用")
+        checked = self.preflight(request_factory, controller=controller)
+        if isinstance(checked, StartMeasurementDecision):
+            return checked
+        if not confirm_connection():
+            return self._decision(
+                StartMeasurementStatus.CONNECTION_CANCELLED,
+                request=checked,
+                controller=controller,
+            )
+        return self.prepare_confirmed(checked, controller=controller)
+
+    def preflight(
+        self,
+        request_factory: Callable[[], StartMeasurementRequest],
+        *,
+        controller: Any,
+    ) -> StartMeasurementRequest | StartMeasurementDecision:
+        """Check the prerequisites without opening a dialog or building a command."""
         if controller is None:
             return self._decision(StartMeasurementStatus.NO_CONTROLLER)
-        if is_busy(controller):
+        if is_busy(controller) or getattr(controller, "current_worker", None) is not None:
             return self._decision(
                 StartMeasurementStatus.BUSY,
                 controller=controller,
@@ -285,12 +303,12 @@ class MeasurementStartFacade:
                     f"正式{START_LABELS[request.kind]}必须先连接仪器"
                 ),
             )
-        if not confirm_connection():
-            return self._decision(
-                StartMeasurementStatus.CONNECTION_CANCELLED,
-                request=request,
-                controller=controller,
-            )
+        return request
+
+    def prepare_confirmed(
+        self, request: StartMeasurementRequest, *, controller: Any
+    ) -> StartMeasurementDecision:
+        """Construct the command after confirmation. Async callers recheck the live request first."""
         command = MeasurementCommand(
             self._config_path_provider(),
             prepared_run=request.prepared_run,

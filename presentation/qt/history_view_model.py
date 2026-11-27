@@ -20,7 +20,7 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import Any, Iterable, Mapping, Protocol
 
-from application.dto import MeasurementResult, normalize_frequency_key
+from application.dto import CableLossMeasurementResult, MeasurementResult, normalize_frequency_key
 from application.dto.run_history import (
     RunArchiveState,
     RunArtifactSummary,
@@ -34,6 +34,7 @@ from application.ports.gui_data_service import (
     ResultQueryPort,
 )
 from domain.run.models import ArtifactKind, ArtifactStatus, RunStatus
+from domain.measurement.values import Frequency
 
 UNREGISTERED_SOURCE_LABEL = "未登记来源"
 
@@ -49,6 +50,15 @@ def result_plot_series(
     series: dict[str, dict[str, Any]] = {}
     if not isinstance(result, MeasurementResult):
         raise ValueError("绘图数据必须来自正式结果 DTO")
+    if isinstance(result, CableLossMeasurementResult):
+        for row in result.points:
+            key = str(Frequency.from_document_key(row.frequency_ghz).ghz)
+            if key in series:
+                raise ValueError(f"重复频率: {key}")
+            series[key] = {"sweep_data": {
+                name: [value] for name, value in row.cable_losses.to_mapping().items()
+            }}
+        return series, sorted(float(key) for key in series)
     for frequency, rows in result.sweep_rows().items():
         key = normalize_frequency_key(frequency)
         if key is None or not math.isfinite(float(key)):
@@ -289,6 +299,8 @@ class LoadedHistoryResult:
 
     @property
     def label(self) -> str:
+        if isinstance(self.result, CableLossMeasurementResult):
+            return "线损测量"
         return "功放测试" if self.result.is_amplifier else "驱动映射"
 
     def columns_at(self, index: int) -> Mapping[str, tuple[Any, ...]] | None:
@@ -310,6 +322,16 @@ class LoadedHistoryResult:
         sweep_data = self.sweep_data_at(index)
         if sweep_data is None:
             return None
+        if isinstance(self.result, CableLossMeasurementResult):
+            curves = {f"cable{i}": ([], []) for i in range(1, 5)}
+            for frequency in self.frequencies:
+                columns = self.series[normalize_frequency_key(frequency)]
+                for name, (xs, ys) in curves.items():
+                    if name in columns:
+                        xs.append(frequency)
+                        ys.append(columns[name][0])
+            return {"frequency": self.frequencies[index], "series": curves,
+                    "marker_frequency": self.frequencies[index]}
         return {"frequency": self.frequencies[index], "sweep_data": sweep_data}
 
     def series_snapshot(self) -> dict[str, dict[str, Any]]:

@@ -1045,10 +1045,12 @@ class _RackBoard(QWidget):
             painter,
             progress,
         )
-        tray = self._tray_layout()
         for supply_id in self._power_ids:
             entry = self._power_entry(supply_id)
-            end = tray.get(supply_id)
+            # Restored layouts may already place a supply in the grid. Animate it
+            # to its visible tile instead of looking only in the tray, which would
+            # make the supply disappear until the transition ends.
+            end = self._tile_rect(supply_id)
             if entry is None or end is None:
                 continue
             start = self._design_rect_from_global(entry.start_rect_global)

@@ -273,13 +273,17 @@ class MainWindow(ConfigurationSnapshotActions, QMainWindow):
         """仪表配置完成：先在“仪器排布”确认电源架位，再进入测试配置页。"""
         cards = [card for card in self.connection_page.discovery_panel.cards()
                  if card.is_checked()]
-        self.view_stack.setCurrentWidget(self.rack_page)
+        # 卡片起点必须在选择页仍可见、布局尚未因切页而变化时冻结；隐藏页面后再取
+        # mapToGlobal()，部分 Qt 布局/滚动容器会给出已经失效的全局位置。
         entries = RackOverviewPage.entries_from_cards(cards)
+        self.view_stack.setCurrentWidget(self.rack_page)
         self.rack_page.enter(entries, driver_enabled=self._current_driver_mode())
         self._restore_loaded_rack_layout()
 
     def _open_test_configuration_page(self) -> None:
         """排布完成：进整屏电源配置页，把排布页的电源卡片展开成通道卡片。"""
+        # 与选择页卡片起点一样，排布卡片的屏幕位置也要在来源页隐藏前读取。
+        start_rects = self.rack_page.power_tile_rects_global()
         self.coordinator.begin_configuration()
         # 新测试会话的第一次进入从电源初始值开始；本次会话内返回再进入保留已填参数。
         self.power_page.enter()
@@ -288,7 +292,7 @@ class MainWindow(ConfigurationSnapshotActions, QMainWindow):
         self.view_stack.setCurrentWidget(self.power_page)
         self._sync_status_panel_visibility()
         self._sync_finalize_entry()
-        self.power_page.play_card_morph(self.rack_page.power_tile_rects_global())
+        self.power_page.play_card_morph(start_rects)
 
     def _open_workspace_configuration(self) -> None:
         """电源配置完成：回工作区的“测试配置”标签页，继续参数与连接。

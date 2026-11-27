@@ -969,6 +969,138 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertIs(window.view_stack.currentWidget(), window.workspace_page)
         self.assertIs(window.tab_widget.currentWidget(), window.test_config_page)
 
+    def test_selected_power_supply_visibly_shrinks_on_rack_entry(self):
+        """真实选择流程进入排布页时，电源卡片要有可见的收拢中间帧。"""
+        from PySide6.QtCore import QPoint, QRect
+        from PySide6.QtGui import QImage
+        from presentation.qt.rack_overview_page import RackOverviewPage
+
+        def image_difference(first, second):
+            first = first.convertToFormat(QImage.Format.Format_RGBA8888)
+            second = second.convertToFormat(QImage.Format.Format_RGBA8888)
+            first_bytes = bytes(first.constBits())
+            second_bytes = bytes(second.constBits())
+            return sum(a != b for a, b in zip(first_bytes, second_bytes)) / max(
+                1, min(len(first_bytes), len(second_bytes))
+            )
+
+        self._silence_dialogs()
+        window = self._window()
+        window.resize(1280, 820)
+        window.show()
+        window._enter_test_mode(True)
+        from tests.integration.device_discovery.support import two_supply_factory
+
+        panel = window.connection_page.discovery_panel
+        panel.scanner_factory = two_supply_factory
+        panel.request_scan()
+        panel.worker.wait(5000)
+        self.app.processEvents()
+        self.app.processEvents()
+        self.assertIsNone(panel.worker)
+        panel.wait_stack.finish_cycle()
+        self.app.processEvents()
+        self.app.processEvents()
+        if panel.deal_animation.is_running():
+            panel.deal_animation.finish()
+            self.app.processEvents()
+        power_heading = next(
+            card.data.heading
+            for card in panel.cards()
+            if card.checkable and card.data.role == "电源"
+        )
+        panel.set_card_checked(power_heading, True)
+        self.app.processEvents()
+        self.assertTrue(window.connection_page.next_btn.isEnabled())
+        selected, problems = panel.selected_assignments()
+        self.assertFalse(problems, problems)
+        self.assertTrue(
+            any(item["role"] == "power_supply" for item in selected), selected
+        )
+        power_card = panel.card_for(power_heading)
+        power_start = QRect(
+            power_card.mapToGlobal(QPoint(0, 0)), power_card.size()
+        )
+        original_entries_from_cards = RackOverviewPage.entries_from_cards
+
+        def capture_entries(cards):
+            self.assertTrue(
+                window.connection_page.isVisible(),
+                "卡片起点要在选择页隐藏前读取",
+            )
+            entries = original_entries_from_cards(cards)
+            power_entry = next(
+                entry
+                for entry in entries
+                if entry.role_key == "power_supply"
+            )
+            self.assertEqual(power_entry.start_rect_global, power_start)
+            return entries
+
+        with patch.object(
+            RackOverviewPage,
+            "entries_from_cards",
+            side_effect=capture_entries,
+        ):
+            window.connection_page.next_btn.click()
+        self.assertIs(window.view_stack.currentWidget(), window.rack_page)
+        board = window.rack_page.board
+        self.assertTrue(board.transition_running())
+        self.assertEqual(board.power_supply_ids(), ("DP8B1519",))
+
+        board._animation.setCurrentTime(0)
+        first = board.grab().toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+        board._animation.setCurrentTime(350)
+        middle = board.grab().toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+        board._animation.setCurrentTime(700)
+        final = board.grab().toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+
+        self.assertGreater(
+            image_difference(first, middle), 0.01,
+            "入场动画中间帧必须有变化，不能仅切换到静止设备码卡片",
+        )
+        self.assertGreater(
+            image_difference(middle, final), 0.01,
+            "电源卡片中间帧应继续收拢到最终设备码卡片",
+        )
+
+        window.rack_page.place_supply("DP8B1519", 4)
+        power_tile_rect = window.rack_page.power_tile_rects_global()["DP8B1519"]
+        window.rack_page.next_btn.click()
+        self.assertTrue(window.rack_page.next_transition_running())
+        original_tile_rects_global = window.rack_page.power_tile_rects_global
+
+        def capture_tile_rects_global():
+            self.assertIs(
+                window.view_stack.currentWidget(),
+                window.rack_page,
+                "卡片起点要在排布页隐藏前读取",
+            )
+            return original_tile_rects_global()
+
+        with patch.object(
+            window.rack_page,
+            "power_tile_rects_global",
+            side_effect=capture_tile_rects_global,
+        ):
+            window.rack_page.finish_transition()
+
+        self.assertIs(window.view_stack.currentWidget(), window.power_page)
+        self.assertTrue(
+            window.power_page.card_morph_running(),
+            "电源配置页应接手并播放卡片展开过渡",
+        )
+        item = window.power_page._card_morph.items()[0]
+        self.assertEqual(
+            item.start.topLeft(),
+            window.power_page.mapFromGlobal(power_tile_rect.topLeft()),
+        )
+        self.assertEqual(
+            (item.start.width(), item.start.height()),
+            (power_tile_rect.width(), power_tile_rect.height()),
+        )
+        window.power_page.finish_card_morph()
+
     def test_first_entry_to_the_power_step_starts_from_default_channels(self):
         """上次保存的电源配置不再带入页面：首次进入全是 OFF / 0 / 2s。"""
         from presentation.qt.power_card import DEFAULT_POWER_ON_DELAY_S

@@ -8,6 +8,7 @@
 import os
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -165,6 +166,30 @@ class RackOverviewPageTests(unittest.TestCase):
         self.assertFalse(page.next_btn.isEnabled(), "电源还没恢复格位")
         page.set_slot_assignments({"DP8B1519": 4, "DP8B0885": 7})
         self.assertTrue(page.next_btn.isEnabled())
+
+    def test_animated_enter_shrinks_supplies_to_restored_slots_and_tray(self):
+        page = self._page(_entries(sides=False))
+        page.set_slot_assignments({"DP8B1519": 4})
+        board = page.board
+        animation = board._animation
+        animation.setCurrentTime(animation.duration() // 2)
+
+        with patch.object(
+            board, "_paint_power_morph", wraps=board._paint_power_morph
+        ) as paint_morph:
+            board.grab()
+
+        targets = {
+            call.args[1].code: call.args[3]
+            for call in paint_morph.call_args_list
+        }
+        self.assertEqual(
+            targets,
+            {
+                "DP8B1519": board._slot_rects()[4],
+                "DP8B0885": board._tray_layout()["DP8B0885"],
+            },
+        )
 
     def test_set_slot_assignments_filters_unknown_and_invalid_entries(self):
         page = self._page()

@@ -11,9 +11,11 @@ from ..window_geometry import fit_window_to_screen
 CONFIGURATION_WINDOW = Path(__file__).resolve().with_name("ConfigurationWindow.qml")
 
 
-def load_application_window(initial_properties: dict, *, source=CONFIGURATION_WINDOW):
+def load_application_window(initial_properties: dict, *, source=CONFIGURATION_WINDOW, plots=()):
     """Return the owning engine and its hidden (already positioned) root window."""
     engine = QQmlApplicationEngine()
+    for plot in plots:
+        plot.register_provider(engine)
     diagnostics = []
 
     def capture(errors):

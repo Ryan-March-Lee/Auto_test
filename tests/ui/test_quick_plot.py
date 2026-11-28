@@ -1,14 +1,17 @@
 """Behavior of the shared Agg-to-QML chart surface."""
 
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtCore import QEvent
+from PySide6.QtCore import QCoreApplication, QEvent, QSize
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from presentation.qt.quick.plot import QuickPlotWidget
+from presentation.qt.quick.application_window import load_application_window
+from presentation.qt.quick.plot import QuickPlot, QuickPlotWidget
 from presentation.qt.realtime_plot import CABLE_LOSS_PANELS, RealTimePlotWidget
 from tests.support.qt_cleanup import destroy_widgets
 from tests.support.quick_controls import click_quick_control, quick_control
@@ -30,6 +33,63 @@ class QuickPlotTests(unittest.TestCase):
         chart.update_plot({"series": {"cable1": ([2.4, 3.5], [1.0, 2.0])}})
         chart.flush_pending()
         return chart
+
+    def test_independent_engine_keeps_plot_frames_isolated_and_catches_up_on_show(self):
+        first = QuickPlot("first", panels=("cable1",))
+        second = QuickPlot("second", panels=("cable1",))
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "PlotWindow.qml"
+            quick = Path(__file__).resolve().parents[2] / "presentation" / "qt" / "quick"
+            source.write_text(f'''import QtQuick
+import QtQuick.Controls.Basic
+import "{quick.as_uri()}" as Local
+ApplicationWindow {{
+    id: root
+    required property var first
+    required property var second
+    property bool showFirst: true
+    Local.PlotFrame {{
+        width: parent.width / 2; height: parent.height
+        visible: root.showFirst; plot: root.first; adapter: root.first.adapter
+        theme: ({{surface: "white"}})
+    }}
+    Local.PlotFrame {{
+        x: parent.width / 2; width: parent.width / 2; height: parent.height
+        plot: root.second; adapter: root.second.adapter; theme: ({{surface: "white"}})
+    }}
+}}
+''', encoding="utf-8")
+            engine, window = load_application_window(
+                {"first": first, "second": second}, source=source, plots=(first, second),
+            )
+        try:
+            window.show()
+            first.update_plot({"series": {"cable1": ([2.4, 3.5], [1, 2])}})
+            second.update_plot({"series": {"cable1": ([2.4, 3.5], [7, 8])}})
+            self.assertTrue(wait_for_quick(lambda: first.adapter.source and second.adapter.source))
+            self.assertNotEqual(first.adapter.source, second.adapter.source)
+            self.assertNotEqual(first._provider.requestImage("", QSize(), QSize()),
+                                second._provider.requestImage("", QSize(), QSize()))
+            old = first.adapter.source
+            window.setProperty("showFirst", False)
+            first.update_plot({"series": {"cable1": ([2.4, 3.5], [3, 4])}})
+            self.assertFalse(first._timer.isActive())
+            first.flush_pending()
+            self.assertEqual(first.adapter.source, old)
+            window.setProperty("showFirst", True)
+            self.assertTrue(wait_for_quick(lambda: first.adapter.source != old))
+            self.assertEqual(list(first.ax1.lines[0].get_ydata()), [3, 4])
+            limits = first.ax1.get_xlim()
+            first.adapter.zoom(1)
+            first.flush_pending()
+            self.assertNotEqual(first.ax1.get_xlim(), limits)
+            first.adapter.zoom(0)
+            first.flush_pending()
+            self.assertEqual(first.ax1.get_xlim(), limits)
+        finally:
+            window.close()
+            engine.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
     def test_failed_frame_keeps_last_good_image_and_retries_on_request(self):
         chart = self._chart()

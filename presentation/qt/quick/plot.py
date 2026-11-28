@@ -38,15 +38,16 @@ class _PlotAdapter(QObject):
     changed = Signal()
     zoom_requested = Signal(int)
 
-    def __init__(self, parent):
+    def __init__(self, parent, provider_name):
         super().__init__(parent)
+        self._provider_name = provider_name
         self.revision = 0
         self.zoom_level = 0
         self.has_data = False
 
     @Property(str, notify=changed)
     def source(self):
-        return f"image://plot/frame-{self.revision}" if self.revision else ""
+        return f"image://{self._provider_name}/frame-{self.revision}" if self.revision else ""
 
     @Property(bool, notify=changed)
     def canZoom(self):
@@ -61,18 +62,14 @@ class _PlotAdapter(QObject):
         self.zoom_requested.emit(delta)
 
 
-class QuickPlotWidget(QuickHost, PlotFigure):
-    """Plot surface shared by the history and cable-loss pages."""
+class _AggPlot(PlotFigure):
+    """Frame scheduling and projection shared by both Qt Quick hosts."""
 
     DRAW_INTERVAL_MS = 100
 
-    def __init__(self, parent=None, panels=None, *, draw_interval_ms=DRAW_INTERVAL_MS):
-        super().__init__(parent)
-        self.setObjectName("quickPlotPanel")
-        self.setMinimumSize(480, 370)
+    def _setup_frame(self, provider_name, draw_interval_ms):
         self._provider = FrameProvider()
-        self.engine().addImageProvider("plot", self._provider)
-        self._adapter = _PlotAdapter(self)
+        self._adapter = _PlotAdapter(self, provider_name)
         self._adapter.zoom_requested.connect(self._zoom)
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -80,8 +77,6 @@ class QuickPlotWidget(QuickHost, PlotFigure):
         self._timer.timeout.connect(self.flush_pending)
         self._pending_record = None
         self._frame_failed = False
-        self.load_component("PlotFrame.qml", {"adapter": self._adapter, "theme": TOKENS})
-        self._init_plot(panels)
 
     def _create_canvas(self, figure):
         return FigureCanvasAgg(figure)
@@ -92,28 +87,6 @@ class QuickPlotWidget(QuickHost, PlotFigure):
     def _discard_canvas(self):
         self._pending_record = None
         self._adapter.zoom_level = 0
-
-    def _frame_size(self):
-        height = self.rootObject().property("plotHeight") if self.rootObject() else self.height()
-        return max(480, self.width()), max(340, int(height))
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        self._request_draw()
-
-    def hideEvent(self, event):
-        self._timer.stop()
-        super().hideEvent(event)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.invalidate_background()
-
-    def event(self, event):
-        handled = super().event(event)
-        if event.type() == QEvent.Type.DevicePixelRatioChange and hasattr(self, "_timer"):
-            self._request_draw()
-        return handled
 
     def invalidate_background(self):
         self._static_dirty = True
@@ -204,3 +177,80 @@ class QuickPlotWidget(QuickHost, PlotFigure):
                     setter(*limits)
                     self._static_dirty = True
             self._place_annotation(panel)
+
+
+class QuickPlotWidget(QuickHost, _AggPlot):
+    """Plot surface hosted by the Widgets entry point."""
+
+    def __init__(self, parent=None, panels=None, *, draw_interval_ms=_AggPlot.DRAW_INTERVAL_MS):
+        super().__init__(parent)
+        self.setObjectName("quickPlotPanel")
+        self.setMinimumSize(480, 370)
+        self._setup_frame("plot", draw_interval_ms)
+        self.engine().addImageProvider("plot", self._provider)
+        self.load_component("PlotFrame.qml", {"adapter": self._adapter, "theme": TOKENS})
+        self._init_plot(panels)
+
+    def _frame_size(self):
+        height = self.rootObject().property("plotHeight") if self.rootObject() else self.height()
+        return max(480, self.width()), max(340, int(height))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._request_draw()
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.invalidate_background()
+
+    def event(self, event):
+        handled = super().event(event)
+        if event.type() == QEvent.Type.DevicePixelRatioChange and hasattr(self, "_timer"):
+            self._request_draw()
+        return handled
+
+
+class QuickPlot(QObject, _AggPlot):
+    """One plot projection whose provider belongs to the independent QML engine."""
+
+    def __init__(self, name, parent=None, panels=None):
+        super().__init__(parent)
+        self._provider_name = f"plot-{name}"
+        self._size = (480, 340)
+        self._pixel_ratio = 1.0
+        self._visible = False
+        self._setup_frame(self._provider_name, self.DRAW_INTERVAL_MS)
+        self._init_plot(panels)
+
+    adapter = Property(QObject, lambda self: self._adapter, constant=True)
+
+    def register_provider(self, engine):
+        if engine.imageProvider(self._provider_name) is not None:
+            raise ValueError(f"图表提供器名称重复：{self._provider_name}")
+        engine.addImageProvider(self._provider_name, self._provider)
+
+    def isVisible(self):
+        return self._visible
+
+    def devicePixelRatioF(self):
+        return self._pixel_ratio
+
+    def _frame_size(self):
+        return self._size
+
+    @Slot(bool, float, float, float)
+    def setViewport(self, visible, width, height, ratio):
+        size = max(480, round(width)), max(340, round(height))
+        if size != self._size or ratio != self._pixel_ratio:
+            self._size = size
+            self._pixel_ratio = ratio
+            self._static_dirty = True
+        self._visible = visible
+        if visible:
+            self._request_draw()
+        else:
+            self._timer.stop()

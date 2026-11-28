@@ -33,7 +33,7 @@ class QuickApplicationWindowTests(unittest.TestCase):
             try:
                 engine, window = load_application_window({
                     "wizard": nav, "welcomeForm": welcome, "tokens": WIZARD_THEME,
-                    "discoveryForm": nav, "rackForm": nav,
+                    "discoveryForm": nav, "rackForm": nav, "testForm": nav,
                 })
             finally:
                 os.chdir(previous)

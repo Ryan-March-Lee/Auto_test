@@ -86,6 +86,8 @@ from .config_form_bindings import (
 )
 from .config_form_adapter import ConfigurationFormAdapter
 from .config_projection import (
+    ATTENUATOR_TYPES,
+    COMPRESSION_TYPES,
     DEFAULT_ATTENUATOR_TYPE,
     DEFAULT_COMPRESSION_TYPE,
     DEFAULT_DRIVER_GAIN_ESTIMATE,
@@ -102,7 +104,7 @@ from .config_projection import (
     bool_or_default,
     driver_gain_text,
     driver_max_input_power_text,
-    number_or_none,
+    power_scan_plan_values,
 )
 from .config_page_widgets import (
     build_action_bar,
@@ -313,8 +315,8 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         attenuator = self.config.get("attenuator", {})
         if not isinstance(compression, dict): compression = {}
         if not isinstance(attenuator, dict): attenuator = {}
-        self.compression_combo = combo_box(("1dB", "3dB", "5dB"), compression.get("type", DEFAULT_COMPRESSION_TYPE))
-        self.attenuator_combo = combo_box(("30dB", "40dB"), attenuator.get("type", DEFAULT_ATTENUATOR_TYPE))
+        self.compression_combo = combo_box(COMPRESSION_TYPES, compression.get("type", DEFAULT_COMPRESSION_TYPE))
+        self.attenuator_combo = combo_box(ATTENUATOR_TYPES, attenuator.get("type", DEFAULT_ATTENUATOR_TYPE))
         dut = self.config.get("dut_config", {})
         if not isinstance(dut, dict): dut = {}
         self.max_input_power = number_field(dut.get("max_input_power", DEFAULT_MAX_INPUT_POWER), 0, 50)
@@ -457,77 +459,6 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
             float(DEFAULT_POWER_SCAN_PLAN[2]),
         )
 
-    #: 旧 1.1 单计划的标量字段；只在三个字段整体存在时才能包装成一段。
-    _POWER_SCAN_SCALAR_FIELDS = ("start_power", "step", "stop_power")
-
-    @classmethod
-    def _power_scan_plan_values(
-        cls, signal_source
-    ) -> tuple[list[tuple[float, float, float]], str | None]:
-        """把配置里的功率扫描段读成有序行值，并返回结构错误（若有）。
-
-        读取边界与 ``ConfigurationDraft._read_sweeps`` 保持一致：计划字段按键判断，
-        ``power_scan_plans`` 是 1.2 的唯一来源，旧标量只在三字段整体存在时包装成一行。
-        缺字段、两种形状并存或元素不可读都不伪造可用计划：能读出的段照原顺序展示，
-        其余问题作为导入错误阻止保存，直到用户明确重建。
-
-        ``signal_source`` 为 ``None`` 表示键缺失（新建页面的空基线），默认创建一行；
-        显式的空对象 ``{}`` 说明配置声明了扫描区却没有计划，按缺失计划报错。
-        """
-        default = cls._default_power_scan_values()
-        if signal_source is None:
-            return [default], None
-        if not isinstance(signal_source, dict):
-            return (
-                [default],
-                "配置的 DUT 功率扫描计划格式不正确：signal_source 必须是对象",
-            )
-        scalar_fields = [
-            key for key in cls._POWER_SCAN_SCALAR_FIELDS if key in signal_source
-        ]
-        if "power_scan_plans" in signal_source:
-            if scalar_fields:
-                return (
-                    [default],
-                    "配置同时包含 power_scan_plans 与 start_power/stop_power/step，"
-                    "DUT 功率扫描只能有一个来源",
-                )
-            plans = signal_source.get("power_scan_plans")
-            if not isinstance(plans, (list, tuple)) or not plans:
-                return [default], "配置的 DUT 功率扫描计划为空或格式不正确"
-            values: list[tuple[float, float, float]] = []
-            problems: list[str] = []
-            for index, item in enumerate(plans, 1):
-                if not isinstance(item, dict):
-                    problems.append(f"第 {index} 段不是计划对象")
-                    continue
-                start = number_or_none(item.get("start_power"))
-                step = number_or_none(item.get("step"))
-                stop = number_or_none(item.get("stop_power"))
-                if start is None or step is None or stop is None:
-                    problems.append(f"第 {index} 段缺少有效的起始/步长/终止功率")
-                    continue
-                values.append((start, step, stop))
-            if problems:
-                # 能读出的段仍然展示；剩余问题保留为导入错误，行编辑不能清除它。
-                return (
-                    values or [default],
-                    "配置的 DUT 功率扫描计划无法完整读取：" + "；".join(problems),
-                )
-            return values, None
-        if not scalar_fields:
-            return [default], "配置缺少 DUT 功率扫描计划"
-        start = number_or_none(signal_source.get("start_power"))
-        step = number_or_none(signal_source.get("step"))
-        stop = number_or_none(signal_source.get("stop_power"))
-        if start is None or step is None or stop is None:
-            return (
-                [default],
-                "配置的旧版 DUT 功率扫描参数不完整：需要同时提供 "
-                "start_power、step 和 stop_power",
-            )
-        return [(start, step, stop)], None
-
     def _build_power_scan_plan_editor(self, form, row: int, signal_source) -> int:
         """在测试参数组里建立计划标题、加号按钮和行容器，返回下一参数行号。"""
         header = QHBoxLayout()
@@ -580,7 +511,7 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         结构错误先写进页面状态再重建行：预览汇总要用它判断“当前可见行是否就是配置里
         的全部计划”，否则回填后的第一次刷新会按上一份配置的错误结论排版。
         """
-        plans, error = self._power_scan_plan_values(signal_source)
+        plans, error = power_scan_plan_values(signal_source)
         self.power_scan_import_error = error
         self._replace_power_scan_plan_rows(plans)
         self._sync_power_scan_plan_actions()

@@ -160,15 +160,17 @@ class ConfigurationEditor:
         config = reading.document
         if self.power_page is not None:
             config = self.power_page.build_config(config)
-        self.view_model.set_input_errors(self.input_errors())
+        self.view_model.set_input_errors(self.input_errors(edited_only=True))
         self.view_model.update_form(config, bindings=page.device_bindings)
         self.view_model.update_test_parameters(reading.test_parameters)
         return config
 
-    def input_errors(self) -> dict[str, str]:
+    def input_errors(self, *, edited_only: bool = False) -> dict[str, str]:
         errors = {}
         for page in self.pages():
             reader = getattr(page, "input_errors", None)
+            if edited_only:
+                reader = getattr(page, "edited_input_errors", reader)
             if callable(reader):
                 errors.update(reader())
         return errors

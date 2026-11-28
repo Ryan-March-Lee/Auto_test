@@ -61,6 +61,9 @@ from .frequency_sweep import (
 # ``DEFAULT_SIGNAL_SOURCE`` 只是旧标量控件基线的派生别名（保留键名兼容），新增代码
 # 应直接读元组，不要把它当成第二个默认值来源。
 DEFAULT_POWER_SCAN_PLAN = (-38.0, 1.0, -16.0)
+POWER_SCAN_FIELDS = ("start_power", "step", "stop_power")
+COMPRESSION_TYPES = ("1dB", "3dB", "5dB")
+ATTENUATOR_TYPES = ("30dB", "40dB")
 DEFAULT_SIGNAL_SOURCE = {
     "start_power": DEFAULT_POWER_SCAN_PLAN[0],
     "step": DEFAULT_POWER_SCAN_PLAN[1],
@@ -98,6 +101,40 @@ def number_or_none(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value)
+
+
+def power_scan_plan_values(signal_source):
+    """Project current and legacy scan plans without dropping unreadable rows silently."""
+    default = [DEFAULT_POWER_SCAN_PLAN]
+    if signal_source is None:
+        return default, None
+    if not isinstance(signal_source, dict):
+        return default, "配置的 DUT 功率扫描计划格式不正确：signal_source 必须是对象"
+    scalar_fields = any(key in signal_source for key in POWER_SCAN_FIELDS)
+    if "power_scan_plans" not in signal_source:
+        if not scalar_fields:
+            return default, "配置缺少 DUT 功率扫描计划"
+        values = tuple(number_or_none(signal_source.get(key)) for key in POWER_SCAN_FIELDS)
+        if None in values:
+            return default, "配置的旧版 DUT 功率扫描参数不完整：需要同时提供 start_power、step 和 stop_power"
+        return [values], None
+    if scalar_fields:
+        return default, "配置同时包含 power_scan_plans 与 start_power/stop_power/step，DUT 功率扫描只能有一个来源"
+    plans = signal_source["power_scan_plans"]
+    if not isinstance(plans, (list, tuple)) or not plans:
+        return default, "配置的 DUT 功率扫描计划为空或格式不正确"
+    rows, problems = [], []
+    for index, plan in enumerate(plans, 1):
+        if not isinstance(plan, dict):
+            problems.append(f"第 {index} 段不是计划对象")
+            continue
+        row = tuple(number_or_none(plan.get(key)) for key in POWER_SCAN_FIELDS)
+        if None in row:
+            problems.append(f"第 {index} 段缺少有效的起始/步长/终止功率")
+        else:
+            rows.append(row)
+    error = "配置的 DUT 功率扫描计划无法完整读取：" + "；".join(problems) if problems else None
+    return rows or default, error
 
 
 def _numeric_text(value: Any, default: str) -> str:

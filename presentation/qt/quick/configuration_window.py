@@ -9,12 +9,14 @@ from ..application_coordinator import ApplicationCoordinator
 from ..composition import (build_configuration_snapshot_repository, build_device_scanner_factory,
                            build_mock_data_paths, default_paths)
 from ..config_form_bindings import effective_device_bindings
+from ..configuration_editor import ConfigurationEditor
 from ..configuration_session import apply_discovered_devices
 from ..test_mode import apply_test_mode
 from ..theme import PAGE_CONTENT_MAX_WIDTH, TOKENS
 from .application_window import load_application_window
 from .discovery_session import DiscoverySession
 from .rack_session import RackSession
+from .test_edit_session import TestEditSession
 from .welcome import WelcomeBinding
 
 _LOG = logging.getLogger(__name__)
@@ -37,6 +39,10 @@ class ConfigurationWizard(QObject):
         self.view_model = ConfigurationViewModel()
         self.discovery = DiscoverySession(self, scanner_factory)
         self.rack = RackSession(self)
+        self.test = TestEditSession(self, self.view_model)
+        self.editor = ConfigurationEditor(self.test)
+        coordinator.bind_test_config_page(self.test)
+        coordinator.configuration_editor = self.editor
 
     @Property(str, notify=pageChanged)
     def page(self):
@@ -68,7 +74,7 @@ class ConfigurationWizard(QObject):
         coordinator = self.coordinator
         config = apply_test_mode(dict(coordinator.load_configuration()), driver_enabled)
         coordinator.config = config
-        self.view_model.load(config, bindings=effective_device_bindings(config))
+        self.editor.apply_config(config)
         self.discovery.reset(self.view_model.view_state().instrument_addresses)
         self._rack_confirmed = False
         self.rack.load(config)
@@ -91,6 +97,9 @@ class ConfigurationWizard(QObject):
         if not outcome.result.ok:
             return "；".join(issue.message for issue in outcome.result.issues)
         self.coordinator.config["device_bindings"] = outcome.state.bindings_snapshot()
+        self.test.device_bindings = effective_device_bindings(self.coordinator.config)
+        self.test.device_selection_finished.emit(outcome.result, "已应用设备")
+        self.editor.refresh()
         self.rack.load(self.coordinator.config, self.rack.slots() if self._rack_confirmed else None)
         self.show_page("rack")
         return "已应用设备"
@@ -98,7 +107,7 @@ class ConfigurationWizard(QObject):
     def accept_rack(self):
         self._rack_confirmed = True
         self.coordinator.begin_configuration()
-        self.show_page("power")
+        self.show_page("test")
 
 
 def build_configuration_window(*, paths=None, config_path=None, scanner_factory=None):
@@ -115,5 +124,6 @@ def build_configuration_window(*, paths=None, config_path=None, scanner_factory=
         "wizard": wizard, "welcomeForm": wizard.welcome, "tokens": WIZARD_THEME,
         "discoveryForm": wizard.discovery,
         "rackForm": wizard.rack,
+        "testForm": wizard.test,
     })
     return engine, window, wizard

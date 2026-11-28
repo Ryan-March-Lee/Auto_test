@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 from datetime import datetime
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
@@ -27,7 +28,7 @@ from application.ports.gui_data_service import LoadedResultDto, ResultFileDto
 from application.dto.run_history import ResultReportLocation, ResultReportState
 from application.export_service import ResultExportUseCase
 from domain.instruments.models import InstrumentIdentity
-from infrastructure.discovery.instrument_discovery import SCAN_MODE_SIMULATED, build_scanner
+from infrastructure.discovery.instrument_discovery import SCAN_MODE_NETWORK, SCAN_MODE_SIMULATED, build_scanner
 from infrastructure.filesystem.paths import MockDataPathService, PathService
 from presentation.qt.application_coordinator import RunFlowState
 from presentation.qt.config_projection import DEFAULT_POWER_ON_DELAY_S
@@ -564,6 +565,75 @@ class IndependentWizardTests(unittest.TestCase):
                 self.assertIs(coordinator.instrument_ctrl, port)
                 self.assertEqual(port.close_calls, 0)
                 self.wizard.returnToWelcome()
+
+    def configure_new_no_driver_run(self):
+        wizard = self.wizard
+        self.click("welcomeWithoutDriver")
+        self.scan_devices()
+        self.click("discoverySelectAll")
+        self.click("discoveryApply")
+        for slot, supply in enumerate(wizard.rack.tray):
+            wizard.rack.place(supply, slot)
+        self.click("rackNext")
+        wizard.power.role("DP8B1519", "CH2", "dut")
+        wizard.power.edit("DP8B1519", "CH2", "voltage", "5.0")
+        wizard.power.edit("DP8B1519", "CH2", "current", "2.0")
+        wizard.power.toggle("DP8B1519", "CH2", "calibration", True)
+        self.click("powerNext")
+        self.assertEqual(wizard.page, "test")
+        self.assertFalse(wizard.test.state["driver"])
+
+    def test_new_configuration_and_legacy_snapshot_round_trip_without_resubmission(self):
+        wizard = self.wizard
+        wizard.motionEnabled = False
+        coordinator = wizard.coordinator
+        registry = migrated_registry()
+        registry.upsert(InstrumentIdentity.from_idn(SMW_IDN), role="signal_generator")
+        registry.upsert(InstrumentIdentity.from_idn(CEYEAR_IDN), role="spectrum_analyzer")
+        scanner = build_scanner(registry=registry, mode=SCAN_MODE_SIMULATED, timeout_s=0.02, responses={
+            ("192.168.1.201", 5025): SMW_IDN,
+            ("192.168.1.202", 5025): CEYEAR_IDN,
+            ("192.168.1.102", 5555): DP832A_IDN,
+        })
+        scan = scanner.scan
+        # The connection double needs a formal binding, but discovery still uses scripted responses.
+        scanner.scan = lambda *args, **kwargs: replace(scan(*args, **kwargs), mode=SCAN_MODE_NETWORK)
+        wizard.discovery.scanner_factory = lambda _mode: scanner
+        self.configure_new_no_driver_run()
+        repository = coordinator.configuration_snapshots
+        repository.save("Legacy", _fully_valid_gui_config())
+        for from_snapshot in (False, True):
+            with self.subTest(from_snapshot=from_snapshot):
+                if from_snapshot:
+                    self.click("welcomeLoadSnapshot")
+                    index = next(i for i, row in enumerate(wizard.snapshots.entries) if row["name"] == "Legacy")
+                    self.click(f"snapshotRow{index}")
+                    self.click("snapshotLoad")
+                    self.assertEqual(wizard.rack.slots(), {"DP8B1519": 0})
+                    self.assertEqual(wizard.power.rack_slots(), wizard.rack.slots())
+                fields = wizard.test.fields
+                port = _ConnectedPort()
+                coordinator._instrument_worker_factory = Mock(side_effect=lambda run: InstrumentWorker(
+                    run, connect_factory=lambda _run: port, sleep_fn=lambda _seconds: None,
+                ))
+                with patch.object(coordinator, "finalize_configuration", wraps=coordinator.finalize_configuration) as submit:
+                    self.click("configurationFinalize")
+                    self.assertTrue(wait_for_quick(lambda: wizard.page == "cable_loss"),
+                                    (wizard.message, wizard.test.state["error"], wizard.workspace.status.text))
+                    run = coordinator.prepared_run
+                    wizard.workspace.navigate("visualization")
+                    for _ in range(2):
+                        self.click("cableLossReturn")
+                        self.assertEqual(wizard.test.fields, fields)
+                        self.click("configurationReturnToMeasurement")
+                        self.assertEqual(wizard.page, "visualization")
+                        self.assertIs(coordinator.prepared_run, run)
+                        self.assertIs(coordinator.instrument_ctrl, port)
+                    submit.assert_called_once()
+                    coordinator._instrument_worker_factory.assert_called_once()
+                wizard.returnToWelcome()
+                self.assertEqual(wizard.page, "welcome")
+                self.assertEqual(port.close_calls, 1)
 
     def test_history_selection_groups_by_type_and_preserves_loaded_result_on_error(self):
         self.enter_mock_measurement()

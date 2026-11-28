@@ -5,24 +5,16 @@ from PySide6.QtCore import QAbstractListModel, QModelIndex, Property, Qt, QUrl, 
 from ..instrument_discovery_panel import DiscoveryPhase, SCAN_MODE_CHOICES
 
 
-class DiscoveryBinding(QAbstractListModel):
+class DeviceListModel(QAbstractListModel):
     changed = Signal()
     _roles = (
         "key", "code", "description", "address", "status", "detail", "picture",
         "selectable", "selected",
     )
 
-    def __init__(self, page, parent):
+    def __init__(self, parent):
         super().__init__(parent)
-        self._page = page
-        self._panel = panel = page.discovery_panel
         self._rows = []
-        panel.presentation_changed.connect(self.refresh)
-        panel.phase_changed.connect(self.refresh)
-        panel.selection_changed.connect(self.refresh)
-        panel.subnet_edit.textChanged.connect(self.changed.emit)
-        panel.mode_combo.currentIndexChanged.connect(self.changed.emit)
-        self.refresh()
 
     def roleNames(self):
         return {Qt.ItemDataRole.UserRole + i: name.encode() for i, name in enumerate(self._roles)}
@@ -36,17 +28,7 @@ class DiscoveryBinding(QAbstractListModel):
             return self._rows[index.row()][offset]
         return None
 
-    @Slot()
-    def refresh(self):
-        panel = self._panel
-        rows = []
-        for card in panel.cards():
-            data, device = card.data, card.tag
-            identity = device.identity.device_key if device.identity is not None else ""
-            key = f"{panel._scan_token}:{identity}:{device.ip}:{device.port}"
-            picture = QUrl.fromLocalFile(str(data.picture_path)) if data.picture_path else QUrl()
-            rows.append((key, data.code or data.heading, " · ".join(filter(None, (data.model, data.role))),
-                         data.address, data.status, data.tooltip, picture, data.checkable, card.is_checked()))
+    def replace_rows(self, rows):
         if [row[0] for row in rows] != [row[0] for row in self._rows]:
             self.beginResetModel()
             self._rows = rows
@@ -65,6 +47,35 @@ class DiscoveryBinding(QAbstractListModel):
 
     @Property("QVariantMap", notify=changed)
     def state(self):
+        return self.discovery_state()
+
+
+class DiscoveryBinding(DeviceListModel):
+    def __init__(self, page, parent):
+        super().__init__(parent)
+        self._page = page
+        self._panel = panel = page.discovery_panel
+        panel.presentation_changed.connect(self.refresh)
+        panel.phase_changed.connect(self.refresh)
+        panel.selection_changed.connect(self.refresh)
+        panel.subnet_edit.textChanged.connect(self.changed.emit)
+        panel.mode_combo.currentIndexChanged.connect(self.changed.emit)
+        self.refresh()
+
+    @Slot()
+    def refresh(self):
+        panel = self._panel
+        rows = []
+        for card in panel.cards():
+            data, device = card.data, card.tag
+            identity = device.identity.device_key if device.identity is not None else ""
+            key = f"{panel._scan_token}:{identity}:{device.ip}:{device.port}"
+            picture = QUrl.fromLocalFile(str(data.picture_path)) if data.picture_path else QUrl()
+            rows.append((key, data.code or data.heading, " · ".join(filter(None, (data.model, data.role))),
+                         data.address, data.status, data.tooltip, picture, data.checkable, card.is_checked()))
+        self.replace_rows(rows)
+
+    def discovery_state(self):
         panel = self._panel
         scanning = panel.phase() in (DiscoveryPhase.SCANNING, DiscoveryPhase.RESULT_PENDING)
         selectable = panel.is_interactive() and panel.has_selectable_devices()

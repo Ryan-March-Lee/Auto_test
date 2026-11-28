@@ -7,6 +7,7 @@ Rectangle {
     id: root
     required property var form
     required property var theme
+    property bool motionEnabled: false
     color: theme.canvas
 
     ColumnLayout {
@@ -69,11 +70,44 @@ Rectangle {
             color: root.theme.text
             textFormat: Text.PlainText
         }
+        Item {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            visible: root.form.state.scanning
+            Item {
+                id: deck
+                objectName: "discoveryWaitDeck"
+                anchors.centerIn: parent
+                width: 86
+                height: 116
+                property real spread: 0
+                SequentialAnimation on spread {
+                    running: deck.visible && root.motionEnabled
+                    loops: Animation.Infinite
+                    NumberAnimation { to: 1; duration: 430; easing.type: Easing.InOutCubic }
+                    NumberAnimation { to: 0; duration: 430; easing.type: Easing.InOutCubic }
+                    onStopped: deck.spread = 0
+                }
+                Repeater {
+                    model: 7
+                    delegate: Rectangle {
+                        required property int index
+                        anchors.fill: parent
+                        transformOrigin: Item.Bottom
+                        rotation: (index - 3) * (2 + 9 * deck.spread)
+                        radius: 6
+                        border.color: root.theme.primary
+                        color: index % 2 === 0 ? root.theme.primary_soft : root.theme.surface
+                    }
+                }
+            }
+        }
         ListView {
             id: list
             objectName: "discoveryDevices"
             Layout.fillWidth: true
             Layout.fillHeight: true
+            visible: !root.form.state.scanning
             model: root.form
             spacing: 6
             clip: true
@@ -128,7 +162,12 @@ Rectangle {
         }
         RowLayout {
             Layout.fillWidth: true
-            MeasurementButton { theme: root.theme; text: "返回欢迎页"; onClicked: root.form.request("welcome") }
+            MeasurementButton {
+                objectName: "discoveryWelcome"
+                theme: root.theme
+                text: "返回欢迎页"
+                onClicked: root.form.request("welcome")
+            }
             MeasurementButton {
                 theme: root.theme
                 text: "清除结果"

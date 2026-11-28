@@ -3,12 +3,17 @@
 import logging
 
 from PySide6.QtCore import QObject, Property, Signal, Slot
+from application.configuration_view_model import ConfigurationViewModel
 
 from ..application_coordinator import ApplicationCoordinator
-from ..composition import build_configuration_snapshot_repository, build_mock_data_paths, default_paths
+from ..composition import (build_configuration_snapshot_repository, build_device_scanner_factory,
+                           build_mock_data_paths, default_paths)
+from ..config_form_bindings import effective_device_bindings
+from ..configuration_session import apply_discovered_devices
 from ..test_mode import apply_test_mode
 from ..theme import PAGE_CONTENT_MAX_WIDTH, TOKENS
 from .application_window import load_application_window
+from .discovery_session import DiscoverySession
 from .welcome import WelcomeBinding
 
 _LOG = logging.getLogger(__name__)
@@ -20,13 +25,15 @@ class ConfigurationWizard(QObject):
     motionChanged = Signal()
     sessionReset = Signal()
 
-    def __init__(self, coordinator):
+    def __init__(self, coordinator, scanner_factory):
         super().__init__()
         self.coordinator = coordinator
         self.welcome = WelcomeBinding(None, self)
         self.welcome.modeSelected.connect(self.start_session)
         self._page = "welcome"
         self._motion_enabled = True
+        self.view_model = ConfigurationViewModel()
+        self.discovery = DiscoverySession(self, scanner_factory)
 
     @Property(str, notify=pageChanged)
     def page(self):
@@ -58,6 +65,8 @@ class ConfigurationWizard(QObject):
         coordinator = self.coordinator
         config = apply_test_mode(dict(coordinator.load_configuration()), driver_enabled)
         coordinator.config = config
+        self.view_model.load(config, bindings=effective_device_bindings(config))
+        self.discovery.reset(self.view_model.view_state().instrument_addresses)
         self.reset_measurement_projection()
         coordinator.begin_device_selection()
         self.show_page("discovery")
@@ -65,11 +74,23 @@ class ConfigurationWizard(QObject):
     @Slot()
     def returnToWelcome(self):
         if self._page != "welcome" and self.coordinator.abandon_current_session():
+            self.discovery.clear()
             self.reset_measurement_projection()
             self.show_page("welcome")
 
+    def apply_discovery(self, devices, *, simulated):
+        reason = self.coordinator.editing_read_only_reason()
+        if reason:
+            return reason
+        outcome = apply_discovered_devices(self.view_model, devices, simulated=simulated)
+        if not outcome.result.ok:
+            return "；".join(issue.message for issue in outcome.result.issues)
+        self.coordinator.config["device_bindings"] = outcome.state.bindings_snapshot()
+        self.show_page("rack")
+        return "已应用设备"
 
-def build_configuration_window(*, paths=None, config_path=None):
+
+def build_configuration_window(*, paths=None, config_path=None, scanner_factory=None):
     paths = paths or default_paths()
     coordinator = ApplicationCoordinator(
         paths=paths, config_path=config_path,
@@ -78,8 +99,9 @@ def build_configuration_window(*, paths=None, config_path=None):
         configuration_snapshots=build_configuration_snapshot_repository(paths),
         mock_paths=build_mock_data_paths(paths),
     )
-    wizard = ConfigurationWizard(coordinator)
+    wizard = ConfigurationWizard(coordinator, scanner_factory or build_device_scanner_factory(paths))
     engine, window = load_application_window({
         "wizard": wizard, "welcomeForm": wizard.welcome, "tokens": WIZARD_THEME,
+        "discoveryForm": wizard.discovery,
     })
     return engine, window, wizard

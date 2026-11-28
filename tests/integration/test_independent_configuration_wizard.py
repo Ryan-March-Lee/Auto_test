@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -14,8 +15,9 @@ from PySide6.QtGui import QGuiApplication
 
 from infrastructure.filesystem.paths import PathService
 from presentation.qt.quick.configuration_window import build_configuration_window
+from tests.integration.device_discovery.support import two_supply_factory
 from tests.integration.test_gui_two_phase_flow import _fully_valid_gui_config
-from tests.support.quick_controls import click_quick_control
+from tests.support.quick_controls import click_quick_control, quick_control
 
 
 class IndependentWizardTests(unittest.TestCase):
@@ -28,12 +30,15 @@ class IndependentWizardTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         paths = PathService(Path(temporary.name))
         paths.config_file.write_text(json.dumps(_fully_valid_gui_config()), encoding="utf-8")
-        self.engine, self.window, self.wizard = build_configuration_window(paths=paths)
+        self.engine, self.window, self.wizard = build_configuration_window(
+            paths=paths, scanner_factory=two_supply_factory,
+        )
         self.addCleanup(self.destroy_window)
         self.window.show()
         self.app.processEvents()
 
     def destroy_window(self):
+        self.assertTrue(self.wizard.discovery.shutdown())
         self.window.close()
         self.engine.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -57,3 +62,50 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertIs(self.wizard.coordinator, coordinator)
         self.assertFalse(coordinator.config["driver_mode"]["enabled"])
         self.assertEqual(len(resets), 3)
+
+    def test_scan_and_apply_stable_device_bindings(self):
+        release = threading.Event()
+
+        def delayed_factory(mode):
+            release.wait(5)
+            return two_supply_factory(mode)
+
+        self.wizard.discovery.scanner_factory = delayed_factory
+        self.click("welcomeWithoutDriver")
+        self.click("discoveryScan")
+        try:
+            self.assertTrue(quick_control(self.window, "discoveryWaitDeck").isVisible())
+        finally:
+            release.set()
+            self.assertTrue(self.wizard.discovery.worker.wait(5000))
+        self.app.processEvents()
+        self.assertEqual(self.wizard.discovery.rowCount(), 2)
+        self.click("discoverySelectAll")
+        self.click("discoveryApply")
+        self.assertEqual(self.wizard.page, "rack")
+        bindings = self.wizard.coordinator.config["device_bindings"]["power_supplies"]
+        self.assertEqual(set(bindings), {"DP8B1519", "DP8B0885"})
+        self.assertEqual(bindings["DP8B1519"]["device_key"], "rigol technologies:dp8b214901519")
+
+    def test_return_invalidates_queued_scan_results(self):
+        release = threading.Event()
+
+        def delayed_factory(mode):
+            release.wait(5)
+            return two_supply_factory(mode)
+
+        self.wizard.discovery.scanner_factory = delayed_factory
+        self.click("welcomeWithDriver")
+        self.click("discoveryScan")
+        worker = self.wizard.discovery.worker
+        try:
+            self.click("discoveryScan")
+            self.assertTrue(worker.cancel_event.is_set())
+            self.click("discoveryWelcome")
+            self.click("welcomeWithoutDriver")
+        finally:
+            release.set()
+            self.assertTrue(worker.wait(5000))
+        self.app.processEvents()
+        self.assertEqual(self.wizard.discovery.rowCount(), 0)
+        self.assertTrue(self.wizard.discovery.state["ready"])

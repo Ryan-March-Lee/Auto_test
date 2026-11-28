@@ -30,6 +30,21 @@ from application.device_binding import ApplyDeviceSelectionRequest, DeviceBindin
 __all__ = ["ConfigurationSession"]
 
 
+def apply_discovered_devices(view_model, devices, *, simulated):
+    """Submit raw discovery identities to the existing binding use case."""
+    assignments = [
+        {
+            "role": device.role, "label": device.label, "supply_id": device.supply_id,
+            "address": device.visa_address, "vendor": device.identity.vendor,
+            "model": device.identity.model, "full_code": device.identity.full_code,
+            "device_key": device.identity.device_key, "ip": device.ip, "port": device.port,
+            "known": device.is_known, "simulated": simulated,
+        }
+        for device in devices
+    ]
+    return view_model.apply_device_selection(ApplyDeviceSelectionRequest.from_assignments(assignments))
+
+
 class ConfigurationBindingTarget(Protocol):
     """配置页提供给会话的窄接口（结构类型，不绑定具体 QWidget）。
 

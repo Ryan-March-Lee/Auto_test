@@ -11,6 +11,7 @@ Rectangle {
     color: theme.canvas
 
     function cardRect(key: string, destination: Item): rect {
+        list.forceLayout();
         for (let i = 0; i < list.count; ++i) {
             const card = list.itemAtIndex(i) as DiscoveryCard;
             if (card && card.key === key)

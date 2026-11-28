@@ -35,6 +35,7 @@ __all__ = [
     "calculate_path1_cable_losses",
     "calculate_gain", "calculate_efficiency",
     "calculate_compression_result",
+    "calculate_small_signal_gain",
 ]
 
 
@@ -226,6 +227,17 @@ def _small_gain_point_count(value: Any) -> int:
     return value
 
 
+def calculate_small_signal_gain(gains: Iterable[Decibels], small_gain_points: int = 3) -> Decibels:
+    """Use the first complete baseline, or the first point for a short finished sweep."""
+    values = _sequence(gains, Decibels, "gains")
+    count = _small_gain_point_count(small_gain_points)
+    if not values:
+        raise ValueError("压缩点计算至少需要一个有效扫描点")
+    if len(values) < count:
+        return values[0]
+    return Decibels(float(np.mean([value.db for value in values[:count]])))
+
+
 def calculate_compression_result(gains: Iterable[Decibels],
                                  input_powers: Iterable[PowerDbm],
                                  output_powers: Iterable[PowerDbm],
@@ -273,18 +285,9 @@ def calculate_compression_result(gains: Iterable[Decibels],
     }
     if len(lengths) != 1:
         raise ValueError("压缩点计算要求增益、输入/输出功率、效率和信号源功率列等长")
-    if not gain_values:
-        raise ValueError("压缩点计算至少需要一个有效扫描点")
-
+    baseline = calculate_small_signal_gain(gain_values, point_count)
     gains_arr = np.array([value.db for value in gain_values])
-
-    small_signal_gain = (
-        float(np.mean(gains_arr[:point_count]))
-        if len(gains_arr) >= point_count
-        else float(gains_arr[0])
-    )
-
-    compression_gains = small_signal_gain - gains_arr
+    compression_gains = baseline.db - gains_arr
     compression_achieved = bool(np.any(compression_gains >= target.db))
 
     idx = int(np.abs(compression_gains - target.db).argmin())
@@ -300,7 +303,7 @@ def calculate_compression_result(gains: Iterable[Decibels],
 
     return CompressionResult(
         compression_point=compression_point,
-        small_signal_gain=Decibels(small_signal_gain),
+        small_signal_gain=baseline,
         compression_achieved=compression_achieved,
         max_compression=Decibels(float(compression_gains.max())),
     )

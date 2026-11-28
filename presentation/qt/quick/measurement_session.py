@@ -27,7 +27,9 @@ from .plot import QuickPlot
 
 
 class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject):
-    changed = Signal()
+    consoleChanged = Signal()
+    resultChanged = Signal()
+    archivalChanged = Signal()
 
     def __init__(self, workspace, kind, diagram, title):
         QObject.__init__(self, workspace)
@@ -52,28 +54,35 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
     controls = Property(QObject, lambda self: self._controls, constant=True)
     title = Property(str, lambda self: self._title, constant=True)
     key = Property(str, lambda self: self.kind.value, constant=True)
+    result = Property("QVariantMap", lambda self: self._result, notify=resultChanged)
 
-    @Property(str, notify=changed)
+    @Property(str, notify=archivalChanged)
     def archivalText(self):
         summary = self._archival_summary
         return f"{summary.headline}：{summary.detail}" if summary else ""
 
     def _show_archival_summary(self, summary):
         super()._show_archival_summary(summary)
-        self.changed.emit()
+        self.archivalChanged.emit()
+
+    def _clear_archival_summary(self):
+        super()._clear_archival_summary()
+        self.archivalChanged.emit()
 
     def input_checks(self):
         return ()
 
-    @Property("QVariantMap", notify=changed)
+    @Property("QVariantMap", notify=consoleChanged)
     def console(self):
         coordinator = self.workspace.coordinator
         run_id = coordinator.current_run_id()
         directory = self._archival_directory(run_id)
         ready = coordinator.measurement_session_ready()
+        block = self.workspace.stage_start_reason(self.kind)
         checks = (
             ConsoleCheck("执行会话", CheckState.READY if ready else CheckState.WAITING,
                          "已就绪" if ready else coordinator.run_status_text()),
+            *((ConsoleCheck("开始测量", CheckState.WAITING, block),) if ready and block else ()),
             *self.input_checks(), wiring_check(), archive_check(directory, configured=True),
         )
         return {"runId": run_id or "", "started": run_started_text(run_id) or "",
@@ -85,7 +94,6 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         signals = controller.signals
         self._connect_archival_signals(controller)
         self._connect_signal(signals.state_changed, self._state_changed)
-        self._connect_signal(signals.thread_finished, self.refresh_controls)
         self._connect_signal(signals.error, self._on_error)
         self._connect_signal(signals.stopped, self._on_stopped)
         self._connect_signal(signals.finished, self._on_finished)
@@ -94,7 +102,7 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
     def _act(self, action):
         if self._closed or self.workspace.stage != self.kind.value or self.workspace.dialog_blocked():
             return
-        if action == "start" and self._controls.canStart:
+        if action == "start" and not self.controller.is_busy and not self._start_pending and not self._submitting:
             self.start()
         elif action == "stop" and self._controls.canStop:
             self.stop()
@@ -117,17 +125,23 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
     def start_block_reason(self):
         return None
 
+    def _preflight_start(self):
+        reason = self.workspace.stage_start_reason(self.kind, refresh=True) or self.start_block_reason()
+        if reason:
+            self._error_callback(reason)
+            return None
+        requested = self._start_facade.preflight(self._request, controller=self.controller)
+        if isinstance(requested, StartMeasurementRequest):
+            return requested
+        requested.report(self._log_callback, self._error_callback)
+        return None
+
     def start(self):
         if not self.workspace.coordinator.measurement_session_ready():
             self._error_callback(self.workspace.coordinator.run_status_text())
             return
-        reason = self.start_block_reason()
-        if reason:
-            self._error_callback(reason)
-            return
-        requested = self._start_facade.preflight(self._request, controller=self.controller)
-        if not isinstance(requested, StartMeasurementRequest):
-            requested.report(self._log_callback, self._error_callback)
+        requested = self._preflight_start()
+        if requested is None:
             return
         self._start_pending = self.workspace.wiring.open(
             self.diagram(), self.start_confirmation_title(), lambda accepted: self._confirm_start(requested, accepted),
@@ -141,38 +155,49 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         self._start_pending = False
         self._submitting = True
         try:
-            if not accepted or self._closed or not self.workspace.coordinator.measurement_session_ready():
+            if (not accepted or self._closed or self.workspace.stage != self.key
+                    or not self.workspace.coordinator.measurement_session_ready()):
                 return
-            current = self._start_facade.preflight(self._request, controller=self.controller)
-            if not isinstance(current, StartMeasurementRequest):
-                current.report(self._log_callback, self._error_callback)
-                return
-            if current.prepared_run is not original.prepared_run or current != original:
+            current = self._preflight_start()
+            if current is None or current.prepared_run is not original.prepared_run or current != original:
                 return
             decision = self._start_facade.prepare_confirmed(original, controller=self.controller)
             self._log_callback(f"{self._title}现场接线已确认")
-            self._archival_try_start(lambda: self._launch(decision), f"{self._title}未能启动")
+            self._launch(decision)
         finally:
             self._submitting = False
             self.refresh_controls()
 
     def _launch(self, decision):
-        # A synchronous controller can report data before returning acceptance.
+        # Publish acceptance before replaying events emitted inside worker.start().
         self._launch_events = []
-        try:
-            started = decision.launch()
-        finally:
-            events, self._launch_events = self._launch_events, None
-        if started:
-            self.clear_results()
-            for receive, payload in events:
-                receive(payload)
-        return started
 
-    def _defer_launch_event(self, receive, payload):
+        def start():
+            started = decision.launch()
+            if started:
+                self.clear_results()
+            else:
+                self._replay_launch_events(accepted=False)
+            return started
+
+        try:
+            started = self._archival_try_start(start, f"{self._title}未能启动")
+            if started:
+                self._replay_launch_events(accepted=True)
+            return started
+        finally:
+            self._launch_events = None
+
+    def _replay_launch_events(self, *, accepted):
+        events, self._launch_events = self._launch_events, None
+        for receive, args in events:
+            if accepted or receive == self._on_error:
+                receive(*args)
+
+    def _defer_launch_event(self, receive, *args):
         if self._launch_events is None:
             return False
-        self._launch_events.append((receive, payload))
+        self._launch_events.append((receive, args))
         return True
 
     def invalidate_wiring(self):
@@ -183,19 +208,19 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         controller = self.controller
         state = getattr(controller, "state", None)
         own = state is not None and state.kind is self.kind
-        status = state.status if own else MeasurementStatus.IDLE
+        status = self.workspace.stage_status(self.kind)
         available = self._presenter.availability(state)
         idle = controller is not None and not controller.is_busy and not self._start_pending and not self._submitting
         self._controls.publish(
             start=idle and self.workspace.coordinator.measurement_session_ready()
-            and not self._closed and available.is_enabled(MeasurementAction.START),
+            and not self._closed and not self.workspace.stage_start_reason(self.kind)
+            and available.is_enabled(MeasurementAction.START),
             stop=not self._closed and own and available.is_enabled(MeasurementAction.STOP)
             and status is not MeasurementStatus.STOPPING,
             load=idle and not self._closed,
             status=status,
             confirming=self.kind is MeasurementKind.CABLE_LOSS and self._start_pending,
         )
-        self.changed.emit()
 
     def _state_changed(self, state):
         if self._start_pending and state.is_active:
@@ -207,20 +232,34 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         self.controller.stop()
 
     def _on_error(self, message):
+        if self._defer_launch_event(self._on_error, message):
+            return
         if self.controller.state.kind is self.kind:
             self.flush_results()
             self._archival_test_failed(message)
             self._error_callback(message)
 
     def _on_stopped(self, reason):
+        if self._defer_launch_event(self._on_stopped, reason):
+            return
         if self.controller.state.kind is self.kind:
             self.flush_results()
             self._archival_test_stopped(reason, self._partial_result_path())
 
     def _on_finished(self):
+        if self._defer_launch_event(self._on_finished):
+            return
         if self.controller.state.kind is self.kind:
             self.flush_results()
             self._archival_test_finished()
+
+    def _on_archival_progress(self, value):
+        if self.controller.state.kind is self.kind and not self._defer_launch_event(self._on_archival_progress, value):
+            super()._on_archival_progress(value)
+
+    def show_archival(self, outcome):
+        if getattr(outcome, "stage", None) == self.key and not self._defer_launch_event(self.show_archival, outcome):
+            super().show_archival(outcome)
 
     def flush_results(self):
         pass
@@ -238,9 +277,11 @@ class CableLossSession(MeasurementSession):
     def __init__(self, workspace):
         super().__init__(workspace, MeasurementKind.CABLE_LOSS, "cable_loss_path1", "线损测量")
         self._path2_worker = None
+        self._path2_run_id = None
         self._points = CableLossProjection()
         self._plot = QuickPlot(self.kind.value, self, CABLE_LOSS_PANELS)
-        self._frequency = 0.0
+        self._selected_frequency = None
+        self._latest_frequency = None
         self._source = ""
         self._result = {}
         self._result_timer = QTimer(self, singleShot=True, interval=QuickPlot.DRAW_INTERVAL_MS)
@@ -248,7 +289,6 @@ class CableLossSession(MeasurementSession):
         self._publish_result()
 
     plot = Property(QObject, lambda self: self._plot, constant=True)
-    result = Property("QVariantMap", lambda self: self._result, notify=MeasurementSession.changed)
 
     def _connect_controller_signals(self, controller):
         super()._connect_controller_signals(controller)
@@ -271,14 +311,27 @@ class CableLossSession(MeasurementSession):
                 and state.kind is self.kind and state.status is MeasurementStatus.WAITING_FOR_CONTINUE)
 
     def _on_step_pause(self, message):
+        if self._defer_launch_event(self._on_step_pause, message):
+            return
         worker = self.controller.current_worker
         if self._path2_worker is not None or not self._waiting(worker) or self.workspace.closing:
             return
         self._log_callback(message)
         self.flush_results()
-        self.workspace.wiring.invalidate()
         self._path2_worker = worker
-        run_id = self._current_run_id()
+        self._path2_run_id = self._current_run_id()
+        self.resume_path2()
+
+    def resume_path2(self):
+        worker = self._path2_worker
+        if (worker is None or not self._waiting(worker) or self.workspace.closing
+                or self.workspace.wizard.closeConfirmationOpen or self.workspace.wiring.confirmation):
+            return
+        run_id = self._path2_run_id
+        if self._current_run_id() != run_id:
+            self.stop()
+            return
+        self.workspace.wiring.invalidate()
         if not self.workspace.wiring.open(
             "cable_loss_path2", "确认线损路径 2 接线",
             lambda accepted: self._confirm_path2(worker, run_id, accepted),
@@ -292,7 +345,8 @@ class CableLossSession(MeasurementSession):
         if not self._waiting(worker):
             return
         if accepted and self._current_run_id() == run_id:
-            self.controller.continue_cable_loss_stage2()
+            if not self.controller.continue_cable_loss_stage2() and self._waiting(worker):
+                self.controller.stop()
         else:
             self.controller.stop()
 
@@ -315,6 +369,7 @@ class CableLossSession(MeasurementSession):
         if self._defer_launch_event(self._receive_point, data):
             return
         if self.controller.state.kind is self.kind and self._points.store(data):
+            self._latest_frequency = normalize_frequency(data["frequency"])
             if not self._result_timer.isActive():
                 self._result_timer.start()
 
@@ -329,6 +384,8 @@ class CableLossSession(MeasurementSession):
             return
         for row in rows:
             self._points.store(row)
+        if self._latest_frequency is None:
+            self._latest_frequency = max(self._points.points, default=None)
         self.flush_results()
 
     def show_loaded_result(self, reference, *, filename):
@@ -340,6 +397,7 @@ class CableLossSession(MeasurementSession):
         self._clear_archival_summary()
         for row in rows:
             self._points.store(row)
+        self._latest_frequency = max(self._points.points, default=None)
         self._source = f"来源文件：{filename}"
         self.flush_results()
         self._log_callback(f"已加载线损测量结果，共 {len(self._points.points)} 个频点")
@@ -347,7 +405,8 @@ class CableLossSession(MeasurementSession):
     def clear_results(self):
         self._result_timer.stop()
         self._points.points.clear()
-        self._frequency = 0.0
+        self._selected_frequency = None
+        self._latest_frequency = None
         self._source = ""
         self._plot.clear_plots()
         self._publish_result()
@@ -358,22 +417,22 @@ class CableLossSession(MeasurementSession):
 
     def flush_results(self):
         self._result_timer.stop()
-        if not self._points.points:
-            return
         self._publish_result()
-        self._plot.update_plot_snapshot(lambda: {"series": self._points.series()})
-        self._plot.flush_pending()
+        if self._points.points:
+            self._plot.update_plot_snapshot(lambda: {"series": self._points.series()})
+            self._plot.flush_pending()
 
     def _publish_result(self):
         points = self._points.points
         frequencies = sorted(points)
-        current = points.get(self._frequency) or (points[frequencies[-1]] if frequencies else None)
+        frequency = self._selected_frequency if self._selected_frequency is not None else self._latest_frequency
+        current = points.get(frequency)
         self._result = {
             "frequencies": frequencies,
             "current": current.frequency if current else 0.0,
             "summary": self._points.summary(),
             "source": self._source,
-            "columns": [], "rows": [], "browsing": False,
+            "columns": [], "rows": [], "browsing": self._selected_frequency is not None,
             "metrics": [
                 {"label": label, "value": f"{current.losses[index]:.3f} dB"
                  if current and index in current.losses else "—"}
@@ -387,16 +446,22 @@ class CableLossSession(MeasurementSession):
             ],
         }
         self.workspace.rail.set_summary(self.kind.value, frequency_headline(len(points)) if points else "")
-        self.changed.emit()
+        self.resultChanged.emit()
 
     @Slot(float)
     def selectFrequency(self, frequency):
         if frequency in self._points.points:
-            self._frequency = frequency
+            self._selected_frequency = None if frequency == self._latest_frequency else frequency
             self._publish_result()
+
+    @Slot()
+    def followLatest(self):
+        self._selected_frequency = None
+        self._publish_result()
 
 
 class CalibratedSession(MeasurementSession):
+    calibrationSourcesChanged = Signal()
     def __init__(self, workspace, kind, diagram, title, panels):
         super().__init__(workspace, kind, diagram, title)
         self.cable_loss_selection = None
@@ -410,7 +475,6 @@ class CalibratedSession(MeasurementSession):
         self._target_bands = {}
 
     plot = Property(QObject, lambda self: self._plot, constant=True)
-    result = Property("QVariantMap", lambda self: self._result, notify=MeasurementSession.changed)
 
     def _connect_controller_signals(self, controller):
         super()._connect_controller_signals(controller)
@@ -478,6 +542,7 @@ class CalibratedSession(MeasurementSession):
         for (key, label, unit), values in zip(columns, series, strict=True):
             value = format_latest_number(values, 2 if key == "dc_power" else 1)
             metrics.append({"label": label, "value": f"{value} {unit}" if value != "—" else value})
+        metrics.extend(self.additional_metrics(sweep, frequencies))
         self._plot.set_target_bands(self._target_bands.get(record.get("frequency"), ()))
         self._plot.update_plot(record)
         self._plot.flush_pending()
@@ -489,7 +554,10 @@ class CalibratedSession(MeasurementSession):
             "columns": [f"{label} ({unit})" for _, label, unit in columns],
             "rows": rows, "browsing": self._buffer.user_browsing,
         }
-        self.changed.emit()
+        self.resultChanged.emit()
+
+    def additional_metrics(self, sweep, frequencies):
+        return ()
 
     @Slot(float)
     def selectFrequency(self, frequency):
@@ -541,9 +609,10 @@ class CalibratedSession(MeasurementSession):
 
     def _report_selection(self, selection):
         self._log_callback(f"已选择{self._title}的校准输入：{selection.filename}（{selection.created_at}）")
-        self.changed.emit()
+        self.consoleChanged.emit()
+        self.calibrationSourcesChanged.emit()
 
-    @Property("QStringList", notify=MeasurementSession.changed)
+    @Property("QStringList", notify=calibrationSourcesChanged)
     def calibrationSources(self):
         return [f"{label}：{selection.filename}（{selection.created_at}）" for label, selection in (
             ("线损", self.cable_loss_selection),
@@ -554,6 +623,8 @@ class CalibratedSession(MeasurementSession):
         self.cable_loss_selection = None
         self.driver_mapping_selection = None
         super().reset()
+        self.consoleChanged.emit()
+        self.calibrationSourcesChanged.emit()
 
 
 class DriverMappingSession(CalibratedSession):
@@ -569,6 +640,14 @@ class DriverMappingSession(CalibratedSession):
     def result_columns(self):
         return (("input_power_sg", "输入功率", "dBm"),
                 ("output_power_driver", "输出功率", "dBm"), ("gain", "增益", "dB"))
+
+    def additional_metrics(self, sweep, frequencies):
+        points = max((len(values) for key in ("input_power_sg", "output_power_driver")
+                      if isinstance(values := sweep.get(key), (list, tuple))), default=0)
+        return (
+            {"label": "扫频点", "value": f"{points} 点" if points else "—"},
+            {"label": "已测频点", "value": f"{len(frequencies)} 个" if frequencies else "—"},
+        )
 
 
 class AmplifierSession(CalibratedSession):

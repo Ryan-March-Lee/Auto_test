@@ -71,6 +71,7 @@ ColumnLayout {
                                 theme: root.theme
                             }
                             Label {
+                                objectName: "measurementArchival"
                                 Layout.fillWidth: true
                                 text: stageLoader.modelData.archivalText
                                 textFormat: Text.PlainText
@@ -82,6 +83,8 @@ ColumnLayout {
                                 model: stageLoader.modelData.calibrationSources ?? []
                                 delegate: Label {
                                     required property string modelData
+                                    required property int index
+                                    objectName: "measurementCalibrationSource" + index
                                     Layout.fillWidth: true
                                     text: modelData
                                     textFormat: Text.PlainText

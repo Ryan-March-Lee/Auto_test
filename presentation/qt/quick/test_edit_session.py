@@ -228,6 +228,7 @@ class TestEditSession(QObject):
             "readOnly": self.read_only_reason or self.wizard.run_edit_block_reason() or "",
             "simulation": self.simulation_reason or "", "editable": self._editable(),
             "back": not self._finalizing and not cleanup,
+            "returnToMeasurement": self.wizard.can_return_to_measurement(),
             "finalize": self.can_finalize(),
             "cleanupRequired": cleanup,
             "finalizeText": "重新连接仪器" if reconnect else "进入模拟会话" if self.simulation_reason else "连接仪器",
@@ -293,6 +294,8 @@ class TestEditSession(QObject):
             self.wizard.connection.retry_cleanup()
         elif action == "back" and self.state["back"]:
             self.wizard.show_page("power")
+        elif action == "returnToMeasurement":
+            self.wizard.return_to_measurement()
         elif action == "save" and self._editable():
             self.wizard.open_snapshot_name()
         elif action == "finalize" and self.state["finalize"]:

@@ -4,6 +4,8 @@ import math
 
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
+from application.run_stages import stage_start_block_reason
+from ..measurement_state import MeasurementStatus
 from ..measurement_stage import MEASUREMENT_STAGES
 from ..measurement_workspace import mode_text
 from ..stage_result_selection import (
@@ -54,6 +56,8 @@ class Workspace(QObject):
         self._badge = BadgeAdapter(self, mode_text(None))
         self._status = StatusAdapter(self)
         self._run_state = WorkspaceRunState()
+        self._stage_statuses = {}
+        self._start_blocks = {}
         self._stage = ""
         self._wiring = Wiring(self)
         self.cable_loss_page = CableLossSession(self)
@@ -67,9 +71,9 @@ class Workspace(QObject):
         self._picker.selection_cancelled.connect(self._result_cancelled)
         self._pending_result = None
         self._calibration_open = False
+        self.controller.signals.state_changed.connect(self._observe_state)
         for session in self._sessions.values():
             session.bind_controller(self.controller)
-        self.controller.signals.state_changed.connect(self._observe_state)
         self.controller.signals.progress.connect(self._observe_progress)
         self.controller.signals.message.connect(wizard.add_log_message)
         self.controller.signals.rejected.connect(wizard.add_log_message)
@@ -78,7 +82,7 @@ class Workspace(QObject):
         wizard.motionChanged.connect(self._sync_motion)
         wizard.pageChanged.connect(self._sync_page)
         wizard.sessionReset.connect(self.reset)
-        wizard.test.runStatusChanged.connect(self.refresh_controls)
+        wizard.test.runStatusChanged.connect(self._session_changed)
 
     rail = Property(QObject, lambda self: self._rail, constant=True)
     progress = Property(QObject, lambda self: self._progress, constant=True)
@@ -170,10 +174,31 @@ class Workspace(QObject):
         driver_enabled = self.coordinator.amplifier_driver_mode()
         self._rail.set_stage_enabled("driver_mapping", driver_enabled)
         self._badge.set_text(mode_text(driver_enabled, simulation=self.coordinator.is_simulated_run_active()))
-        self.refresh_controls()
+        self._session_changed()
+
+    def stage_status(self, kind):
+        return self._stage_statuses.get(kind, MeasurementStatus.IDLE)
+
+    def stage_start_reason(self, kind, *, refresh=False):
+        if refresh:
+            self._session_changed()
+        return self._start_blocks.get(kind.value)
+
+    def _refresh_start_blocks(self):
+        run = self.coordinator.prepared_run
+        blocks = {}
+        if self.coordinator.measurement_session_ready() and run is not None:
+            try:
+                manifest = run.run_repository.load_manifest(run.run_id)
+                blocks = {key: stage_start_block_reason(manifest, key) for key in self._stages}
+            except (OSError, ValueError) as error:
+                blocks = dict.fromkeys(self._stages, f"无法确认测量阶段状态：{error}")
+        self._start_blocks = blocks
 
     def reset(self, run_id=None):
         self._pending_result = None
+        self._stage_statuses.clear()
+        self._start_blocks.clear()
         self.invalidate_wiring()
         for session in self._sessions.values():
             session.reset()
@@ -186,6 +211,8 @@ class Workspace(QObject):
 
     def _observe_state(self, state):
         if self._run_state.run_id() is not None:
+            if state.kind is not None:
+                self._stage_statuses[state.kind] = state.status
             for key, stage_state in self._run_state.observe(state).items():
                 self._rail.set_state(key, stage_state)
         self._progress.set_active(state.is_active)
@@ -198,8 +225,16 @@ class Workspace(QObject):
     def _thread_finished(self):
         if not self.closing:
             self.coordinator.release_port_after_measurement()
-        self.refresh_controls()
+            self._session_changed()
+        else:
+            self.refresh_controls()
         self.changed.emit()
+
+    def _session_changed(self):
+        self._refresh_start_blocks()
+        self.refresh_controls()
+        for session in self._sessions.values():
+            session.consoleChanged.emit()
 
     def refresh_controls(self):
         for session in self._sessions.values():

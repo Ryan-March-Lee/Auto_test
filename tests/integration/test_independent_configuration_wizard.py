@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -16,6 +17,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
 
+from application.run_stages import RunStageRecorder
 from domain.instruments.models import InstrumentIdentity
 from infrastructure.discovery.instrument_discovery import SCAN_MODE_SIMULATED, build_scanner
 from infrastructure.filesystem.paths import MockDataPathService, PathService
@@ -520,6 +522,29 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertEqual(workspace.rail.item("cable_loss").summary, "")
         self.assertIsNone(workspace.rail.current_key())
 
+    def test_configuration_returns_to_same_stage_of_bound_run(self):
+        for driver_mode in (True, False):
+            with self.subTest(driver_mode=driver_mode):
+                coordinator = self.open_saved_test_configuration(_fully_valid_gui_config(driver_enabled=driver_mode))
+                port = _ConnectedPort()
+                coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
+                    run, connect_factory=lambda _run: port, sleep_fn=lambda _seconds: None,
+                )
+                self.click("configurationFinalize")
+                self.assertTrue(wait_for_quick(lambda: self.wizard.page == "cable_loss"))
+                workspace = self.wizard.workspace
+                stage = "driver_mapping" if driver_mode else "amplifier"
+                workspace.navigate(stage)
+                run = coordinator.prepared_run
+                self.click("cableLossReturn")
+                self.assertEqual(self.wizard.page, "test")
+                self.click("configurationReturnToMeasurement")
+                self.assertEqual(workspace.stage, stage)
+                self.assertIs(coordinator.prepared_run, run)
+                self.assertIs(coordinator.instrument_ctrl, port)
+                self.assertEqual(port.close_calls, 0)
+                self.wizard.returnToWelcome()
+
     def test_switching_stages_during_measurement_preserves_worker_and_subscriptions(self):
         with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: QTest.qSleep(30)):
             controller = self.enter_mock_measurement()
@@ -561,8 +586,9 @@ class IndependentWizardTests(unittest.TestCase):
         index = next(i for i, entry in enumerate(self.wizard.snapshots.entries) if entry["name"] == "Mock")
         self.click(f"snapshotRow{index}")
         self.click("snapshotLoad")
-        self.click("configurationFinalize")
+        self.wizard.test.request("finalize")
         self.assertEqual(self.wizard.page, "cable_loss", self.wizard.message)
+        self.app.processEvents()
         return coordinator.controller
 
     def wait_for_wiring(self, title):
@@ -605,6 +631,49 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertIsNone(controller.current_worker)
             self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
 
+    def test_path2_arriving_during_close_confirmation_cannot_cover_exit(self):
+        with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: None):
+            controller = self.enter_mock_measurement()
+            self.click("startCableLoss")
+            wiring = self.wait_for_wiring("路径 1")
+            # Close before queued worker events can open the second dialog.
+            click_quick_control(self.window, "acceptWiring")
+            self.assertFalse(self.window.close())
+            self.assertTrue(wait_for_quick(lambda: controller.state.status is MeasurementStatus.WAITING_FOR_CONTINUE))
+            self.assertTrue(self.wizard.closeConfirmationOpen)
+            self.assertFalse(wiring.dialogOpen)
+            self.click("cancelWizardClose")
+            self.wait_for_wiring("路径 2")
+            self.click("acceptWiring")
+            self.finish_measurement(controller)
+
+    def test_exit_can_be_confirmed_while_new_path2_request_is_deferred(self):
+        with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: None):
+            controller = self.enter_mock_measurement()
+            self.click("startCableLoss")
+            wiring = self.wait_for_wiring("路径 1")
+            revision = wiring.revision
+            click_quick_control(self.window, "acceptWiring")
+            self.assertFalse(self.window.close())
+            self.assertTrue(wait_for_quick(lambda: controller.state.status is MeasurementStatus.WAITING_FOR_CONTINUE))
+            self.assertFalse(wiring.dialogOpen)
+            self.click("confirmWizardClose")
+            self.assertTrue(wait_for_quick(lambda: not self.window.isVisible()))
+            wiring.finish(revision, True)
+            self.assertFalse(wiring.dialogOpen)
+            self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
+
+    def test_failed_close_reports_reason_in_workbench_and_can_retry(self):
+        self.enter_mock_measurement()
+        with patch.object(self.wizard.coordinator, "stop_instrument_worker", return_value=False):
+            self.assertFalse(self.window.close())
+            self.assertTrue(self.window.isVisible())
+            self.assertIn("仪器连接线程未能", self.wizard.workspace.status.text)
+            status = quick_control(self.window, "statusLine")
+            self.assertIn("仪器连接线程未能", status.property("text"))
+        self.window.close()
+        self.assertTrue(wait_for_quick(lambda: not self.window.isVisible()))
+
     def test_cable_results_flush_to_four_curves_and_match_archived_simulation(self):
         with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: None):
             controller = self.enter_mock_measurement()
@@ -615,6 +684,8 @@ class IndependentWizardTests(unittest.TestCase):
             session = self.wizard.workspace.session
             self.assertGreater(len(session.result["frequencies"]), 0)
             self.assertEqual(session.result["metrics"][-1]["value"], "—")
+            self.assertTrue(quick_control(self.window, "measurementFrequency1").isVisible())
+            self.assertIn("dB", quick_control(self.window, "measurementMetric线缆1").property("text"))
             self.click("acceptWiring")
             self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=30000))
             self.assertIs(controller.state.status, MeasurementStatus.COMPLETED)
@@ -626,6 +697,35 @@ class IndependentWizardTests(unittest.TestCase):
                 expected = [point.cable_losses.to_mapping()[f"cable{index}"] for point in archived.points]
                 self.assertEqual(list(axis.lines[0].get_ydata()), expected)
             self.assertIn("归档", session.archivalText)
+            self.assertIn("dB", quick_control(self.window, "measurementMetric线缆4").property("text"))
+
+    def test_cable_live_frequency_follows_latest_sample_across_paths(self):
+        controller = self.enter_mock_measurement()
+        self.window.resize(1100, 680)
+        session = self.wizard.workspace.session
+        kind = MeasurementKind.CABLE_LOSS
+        controller._set_state(kind, MeasurementViewState(kind, MeasurementStatus.RUNNING))
+
+        def point(frequency, **losses):
+            controller.signals.data_update.emit({"frequency": frequency, "cable_losses": losses})
+            session.flush_results()
+
+        try:
+            point(1.0, cable1=3)
+            point(2.0, cable1=4)
+            point(1.0, cable3=5)
+            self.assertTrue(quick_control(self.window, "measurementFrequency1").property("highlighted"))
+            self.assertIn("5.000", quick_control(self.window, "measurementMetric线缆3").property("text"))
+            frequencies = quick_control(self.window, "measurementFrequencies")
+            self.assertTrue(wait_for_quick(lambda: frequencies.height() > 0))
+            self.click("measurementFrequency2")
+            self.assertTrue(quick_control(self.window, "measurementFrequency2").property("highlighted"))
+            point(1.0, cable3=6)
+            self.assertEqual(session.result["current"], 2.0)
+            self.click("measurementFollowLatest")
+            self.assertIn("6.000", quick_control(self.window, "measurementMetric线缆3").property("text"))
+        finally:
+            controller._state = ControllerState()
 
     def finish_measurement(self, controller):
         self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=30000),
@@ -670,6 +770,7 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertEqual(amplifier.cable_loss_selection, selected)
             workspace.navigate("driver_mapping")
             self.assertEqual(driver.console["runId"], amplifier.console["runId"])
+            self.assertIn(selected.filename, quick_control(self.window, "measurementCalibrationSource0").property("text"))
             with patch.object(workspace.picker, "open"):
                 driver.controls.request("load")
                 self.pick_measurement_file()
@@ -680,6 +781,16 @@ class IndependentWizardTests(unittest.TestCase):
                 self.pick_measurement_file(corrupt)
                 self.assertIs(driver.cable_loss_selection, selected)
                 self.assertIn("失败", workspace.status.text)
+                workspace.navigate("amplifier")
+                alternate = Path(selected.path).with_name("chosen.json")
+                amplifier.show_loaded_cable_loss(path=str(alternate), filename=alternate.name,
+                                                 created_at=selected.created_at, sha256=selected.digest.sha256,
+                                                 size_bytes=selected.digest.size_bytes)
+                self.assertIn(alternate.name, quick_control(self.window, "measurementCalibrationSource0").property("text"))
+                amplifier.show_loaded_cable_loss(path=selected.path, filename=selected.filename,
+                                                 created_at=selected.created_at, sha256=selected.digest.sha256,
+                                                 size_bytes=selected.digest.size_bytes)
+                workspace.navigate("driver_mapping")
             with patch.object(controller, "start_driver_mapping", wraps=controller.start_driver_mapping) as start:
                 self.click("startCableLoss")
                 self.wait_for_wiring("驱动映射")
@@ -690,6 +801,9 @@ class IndependentWizardTests(unittest.TestCase):
                 self.assertEqual(command.cable_loss_digest, selected.digest)
             self.assertEqual(len(driver.plot.figure.axes), 2)
             self.assertTrue(driver.result["rows"])
+            self.assertEqual(quick_control(self.window, "measurementResultTable").property("count"), len(driver.result["rows"]))
+            self.assertIn("点", quick_control(self.window, "measurementMetric扫频点").property("text"))
+            self.assertIn("个", quick_control(self.window, "measurementMetric已测频点").property("text"))
             self.assertGreater(len(driver.result["frequencies"]), 1)
             first = driver.result["frequencies"][0]
             driver.selectFrequency(first)
@@ -699,12 +813,21 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertEqual(driver.result["current"], driver.result["frequencies"][-1])
             self.assertEqual(amplifier.driver_mapping_selection.path, mapping.result_reference["archive_path"])
             workspace.navigate("amplifier")
+            live_bands = {}
+
+            def observe_live_band(data):
+                if "small_signal_gain_db" in data and data["small_signal_gain_db"] is not None:
+                    live_bands.setdefault(data["frequency"], amplifier._target_bands.get(data["frequency"]))
+
+            controller.signals.data_update.connect(observe_live_band)
             self.click("startCableLoss")
             self.wait_for_wiring("主功放")
             self.click("acceptWiring")
             completed = self.finish_measurement(controller)
+            controller.signals.data_update.disconnect(observe_live_band)
             self.assertEqual(len(amplifier.plot.figure.axes), 4)
             self.assertTrue(amplifier.result["rows"])
+            self.assertEqual(quick_control(self.window, "measurementResultTable").property("count"), len(amplifier.result["rows"]))
             self.assertEqual(len(amplifier.result["frequencies"]), len(completed.frequencies))
             self.assertIn("归档", amplifier.archivalText)
             series, frequencies = result_plot_series(completed)
@@ -713,6 +836,9 @@ class IndependentWizardTests(unittest.TestCase):
                 expected = series[str(frequency)]["sweep_data"]
                 self.assertEqual(list(amplifier.plot.ax2.lines[0].get_ydata()), expected["gain"])
                 archived = next(row for row in completed.frequencies if float(row.frequency_ghz) == frequency)
+                self.assertEqual(live_bands[frequency], compression_target_bands(
+                    archived.small_signal_gain_db, archived.compression_type,
+                ))
                 self.assertEqual(amplifier.plot.target_bands(), compression_target_bands(
                     archived.small_signal_gain_db, archived.compression_type,
                 ))
@@ -796,6 +922,21 @@ class IndependentWizardTests(unittest.TestCase):
         with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: None):
             controller = self.enter_mock_measurement()
             result = self.run_cable_loss(controller)
+            workspace = self.wizard.workspace
+            port = self.wizard.coordinator.instrument_ctrl
+            self.assertFalse(quick_control(self.window, "startCableLoss").isEnabled())
+            completed = workspace.session.result
+            with patch.object(controller, "start_cable_loss", wraps=controller.start_cable_loss) as start:
+                workspace.session.controls.request("start")
+                start.assert_not_called()
+            self.assertEqual(workspace.session.result, completed)
+            self.assertFalse(workspace.wiring.dialogOpen)
+            self.assertIs(self.wizard.coordinator.instrument_ctrl, port)
+            previous_run = self.wizard.coordinator.current_run_id()
+            self.wizard.returnToWelcome()
+            controller = self.enter_mock_measurement()
+            self.assertNotEqual(self.wizard.coordinator.current_run_id(), previous_run)
+            self.assertEqual(quick_control(self.window, "cableMeasurementStatus").property("text"), "等待测量")
             session = self.wizard.workspace.session
             with patch.object(self.wizard.workspace.picker, "open"):
                 self.click("loadCableLoss")
@@ -805,14 +946,56 @@ class IndependentWizardTests(unittest.TestCase):
                 self.click("loadCableLoss")
                 self.pick_measurement_file()
                 self.assertEqual(session.result, projected)
-            # The completed stage cannot be restarted in the same run. Exercise the
-            # display reset with an accepted start instead of weakening that contract.
-            with patch.object(controller, "start_cable_loss", return_value=True):
-                self.click("startCableLoss")
-                self.wait_for_wiring("路径 1")
-                self.click("acceptWiring")
-                self.assertEqual(session.result["source"], "")
-                self.assertFalse(session.result["frequencies"])
+            self.click("startCableLoss")
+            self.wait_for_wiring("路径 1")
+            self.click("acceptWiring")
+            self.assertEqual(session.result["source"], "")
+            self.wait_for_wiring("路径 2")
+            self.click("rejectWiring")
+            self.assertTrue(wait_for_quick(lambda: not controller.is_busy))
+
+    def test_inline_launch_events_keep_terminal_archival_status_and_rejected_results(self):
+        controller = self.enter_mock_measurement()
+        session = self.wizard.workspace.session
+        kind = MeasurementKind.CABLE_LOSS
+        view = MeasurementViewState(kind, MeasurementStatus.RUNNING)
+        for outcome in ("completed", "stopped", "failed", "rejected"):
+            with self.subTest(outcome=outcome):
+                controller._set_state(kind, view)
+                controller.signals.data_update.emit({"frequency": 1.0, "cable_losses": {"cable1": 2}})
+                session.flush_results()
+
+                def launch():
+                    controller.signals.data_update.emit({"frequency": 2.0, "cable_losses": {"cable1": 3}})
+                    if outcome == "completed":
+                        controller.signals.finished.emit()
+                    elif outcome == "stopped":
+                        controller.signals.stopped.emit("同步停止")
+                    else:
+                        controller.signals.error.emit("同步失败")
+                    return outcome != "rejected"
+
+                try:
+                    self.assertEqual(session._launch(SimpleNamespace(launch=launch)), outcome != "rejected")
+                    self.assertFalse(session._archival_pending)
+                    self.assertEqual(session.result["frequencies"], [1.0] if outcome == "rejected" else [2.0])
+                    self.assertIn({"completed": "未知", "stopped": "停止", "failed": "失败", "rejected": "失败"}[outcome],
+                                  quick_control(self.window, "measurementArchival").property("text"))
+                finally:
+                    controller._state = ControllerState()
+                    session.reset()
+
+    def test_confirmation_rechecks_stage_eligibility_before_starting_worker(self):
+        controller = self.enter_mock_measurement()
+        run = self.wizard.coordinator.prepared_run
+        self.click("startCableLoss")
+        self.wait_for_wiring("路径 1")
+        RunStageRecorder(run.run_repository, run.run_id).fail("cable_loss", "阶段已由运行服务结算")
+        with patch.object(controller, "start_cable_loss", wraps=controller.start_cable_loss) as start:
+            self.click("acceptWiring")
+            start.assert_not_called()
+        self.assertFalse(quick_control(self.window, "startCableLoss").isEnabled())
+        self.assertTrue(self.wizard.coordinator.measurement_session_ready())
 
     def test_cancel_queued_connection_and_retry_cleanup(self):
         coordinator = self.open_saved_test_configuration()
@@ -970,6 +1153,7 @@ class IndependentWizardTests(unittest.TestCase):
 
     def test_rack_transition_uses_selected_instrument_identities_and_rectangles(self):
         wizard = self.wizard
+        self.window.resize(1000, 680)
         registry = migrated_registry()
         registry.upsert(InstrumentIdentity.from_idn(SMW_IDN), role="signal_generator")
         registry.upsert(InstrumentIdentity.from_idn(CEYEAR_IDN), role="spectrum_analyzer")
@@ -1016,7 +1200,7 @@ class IndependentWizardTests(unittest.TestCase):
                 self.assertTrue(transition.property("running"))
                 self.assertEqual(animation_rects(), {role: (origins[role], ends[role]) for role in origins})
                 self.click("rackBack")
-                self.assertTrue(transition.property("running"))
+                self.assertTrue(wait_for_quick(lambda: transition.property("running")))
                 returned = {card["role"]: rect("discovered_" + card["key"]) for card in cards}
                 self.assertEqual(animation_rects(), {role: (ends[role], returned[role]) for role in origins})
         self.click("wizardMotion")

@@ -120,6 +120,16 @@ class StageResultNotRecorded(ConfigurationError, RuntimeError):
         )
 
 
+def stage_start_block_reason(manifest: RunManifest, stage: str) -> str | None:
+    """Return the same start eligibility used by the stage transaction."""
+    if manifest.status in TERMINAL_RUN_STATUSES:
+        return f"运行 {manifest.run_id} 已处于终态 {manifest.status.value}，不能开始新的阶段"
+    status = manifest.stage(stage).status
+    if status not in (StageStatus.PENDING, StageStatus.RUNNING):
+        return f"阶段 {stage} 当前状态为 {status.value}，不能重新开始"
+    return None
+
+
 class RunStageRecorder:
     """在指定运行目录内记录单个阶段的状态和结果。
 
@@ -232,17 +242,12 @@ class RunStageRecorder:
         ``cancelled`` 终态后也不允许再开始新阶段，避免终态运行被跑出新结果。
         """
         manifest = self.repository.load_manifest(self.run_id)
-        if manifest.status in TERMINAL_RUN_STATUSES:
-            raise ValueError(
-                f"运行 {self.run_id} 已处于终态 {manifest.status.value}，不能开始新的阶段"
-            )
+        reason = stage_start_block_reason(manifest, stage)
+        if reason:
+            raise ValueError(reason)
         record = manifest.stage(stage)
         if record.status is StageStatus.RUNNING:
             return manifest
-        if record.status is not StageStatus.PENDING:
-            raise ValueError(
-                f"阶段 {stage} 当前状态为 {record.status.value}，不能重新开始"
-            )
         manifest = self._mark_run_running(manifest, now=now)
         manifest = manifest.transition_stage(stage, StageStatus.RUNNING, now=now)
         return self.repository.update_manifest(self.run_id, manifest, now=now)

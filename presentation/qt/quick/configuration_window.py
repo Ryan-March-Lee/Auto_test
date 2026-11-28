@@ -82,6 +82,7 @@ class ConfigurationWizard(QObject):
         self._shutdown_complete = False
         self._shutdown_failed = False
         self._handoff_deferred = False
+        self._measurement_return = None
         self.workspace = Workspace(self)
         self.wiringInvalidated.connect(self.workspace.invalidate_wiring)
         self.shutdown = WindowShutdown(coordinator, coordinator.controller, CloseActions(
@@ -91,7 +92,7 @@ class ConfigurationWizard(QObject):
             restore_configuration=self._restore_test_config_page,
             stop_scan=self.discovery.shutdown,
             release_pages=self._release_wizard,
-            report_failure=self.report_message,
+            report_failure=self.report_shutdown_failure,
         ))
         self.close_binding = WindowCloseBinding(self._request_close, self)
 
@@ -129,7 +130,10 @@ class ConfigurationWizard(QObject):
 
     @Slot(str)
     def reportCloseError(self, message):
-        self.report_message(message)
+        self.report_shutdown_failure(message)
+
+    def report_shutdown_failure(self, message):
+        self.report_warning("退出失败", message)
 
     def add_log_message(self, message):
         _LOG.info(message)
@@ -258,6 +262,7 @@ class ConfigurationWizard(QObject):
             self._show_cleanup_page()
             return
         self.discovery.clear()
+        self._measurement_return = None
         self.reset_measurement_projection()
         self.show_page("welcome")
 
@@ -334,7 +339,18 @@ class ConfigurationWizard(QObject):
     @Slot()
     def returnToConfiguration(self):
         if self.workspace.active and not self.coordinator.controller.is_busy and not self.workspace.dialog_blocked():
+            self._measurement_return = (self.coordinator.current_run_id(), self.workspace.stage)
             self.show_page("test")
+
+    def can_return_to_measurement(self):
+        return (self._page == "test" and self._measurement_return is not None
+                and self._measurement_return[0] == self.coordinator.current_run_id()
+                and self.coordinator.measurement_session_ready())
+
+    def return_to_measurement(self):
+        if self.can_return_to_measurement() and not self.workspace.dialog_blocked():
+            _, stage = self._measurement_return
+            self.show_page(stage)
 
     def shutdown_in_progress(self):
         return self._shutdown_active or self._shutdown_complete
@@ -385,8 +401,10 @@ class ConfigurationWizard(QObject):
                 self.close_binding.requestClose()
             finally:
                 self._close_approved = False
-        elif deferred:
-            self.on_instrument_connected()
+        else:
+            if deferred:
+                self.on_instrument_connected()
+            self.workspace.cable_loss_page.resume_path2()
 
     def _release_wizard(self):
         self.dismissSnapshotPicker()

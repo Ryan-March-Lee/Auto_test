@@ -187,7 +187,16 @@ Rectangle {
                 ToolTip.visible: hovered
                 ToolTip.text: root.form.state.finalizeTip
                 visible: !root.form.state.connecting && !root.form.state.cleanupRequired
+                    && !root.form.state.returnToMeasurement
                 onClicked: root.form.request("finalize")
+            }
+            MeasurementButton {
+                objectName: "configurationReturnToMeasurement"
+                theme: root.theme
+                text: "返回测量"
+                highlighted: true
+                visible: !!root.form.state.returnToMeasurement
+                onClicked: root.form.request("returnToMeasurement")
             }
             MeasurementButton {
                 objectName: "configurationRetryCleanup"

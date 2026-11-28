@@ -33,6 +33,7 @@ ColumnLayout {
         Layout.fillWidth: true
         visible: root.result.frequencies.length > 0
         Flickable {
+            objectName: "measurementFrequencies"
             Layout.fillWidth: true
             Layout.preferredHeight: frequencyRow.implicitHeight
             contentWidth: frequencyRow.width
@@ -46,6 +47,7 @@ ColumnLayout {
                     model: root.result.frequencies
                     delegate: MeasurementButton {
                         required property real modelData
+                        objectName: "measurementFrequency" + modelData
                         theme: root.theme
                         text: modelData + " GHz"
                         highlighted: modelData === root.result.current
@@ -55,6 +57,7 @@ ColumnLayout {
             }
         }
         MeasurementButton {
+            objectName: "measurementFollowLatest"
             theme: root.theme
             visible: root.result.browsing
             text: qsTr("跟随最新")
@@ -68,6 +71,7 @@ ColumnLayout {
             model: root.result.metrics
             delegate: Label {
                 required property var modelData
+                objectName: "measurementMetric" + modelData.label
                 text: modelData.label + "  " + modelData.value
                 color: root.theme.text
             }

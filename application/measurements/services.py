@@ -31,8 +31,6 @@ from collections.abc import Mapping as MappingABC
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol
 
-import numpy as np
-
 from app.cancellation import CancellationToken
 from app.events import CheckpointEvent, EventSink, MessageEvent, ProgressEvent, RealtimeDataEvent
 from app.events import StoppedEvent
@@ -60,6 +58,7 @@ from domain.measurement.calculations import (
     calculate_compression_result,
     calculate_efficiency,
     calculate_gain,
+    calculate_small_signal_gain,
     compensate_amplifier_output_power,
     compensate_driver_output_power,
 )
@@ -1153,6 +1152,9 @@ class AmplifierMeasurementService(_Service):
         point_count = max(len(scan_points), 1)
         frequency_complete = True
         last_progress = 0.0
+        baseline = None
+        baseline_points = 3
+        compression_type = f"{compression_value.db:g}dB"
         self.inst_ctrl.rf_output_on()
         try:
             for index, (dut_target, sg_set, driver_output) in enumerate(scan_points):
@@ -1214,8 +1216,12 @@ class AmplifierMeasurementService(_Service):
                 data["gain"].append(gain.db)
                 data["voltages"].append(voltage); data["currents"].append(current)
                 data["dc_power"].append(dc_power); data["efficiency"].append(efficiency.percent)
+                if len(data["gain"]) == baseline_points:
+                    baseline = calculate_small_signal_gain(map(Decibels, data["gain"]), baseline_points)
                 _publish(self.event_sink, RealtimeDataEvent(self.run_id, measurement=self.measurement_type,
                     data={"frequency": frequency, "sweep_data": {key: list(value) for key, value in data.items()},
+                          "compression_type": compression_type,
+                          "small_signal_gain_db": baseline.db if baseline is not None else None,
                           "current_point": {"sg_power": sg_power.dbm, "dut_input_power": dut_input.dbm,
                                             "output_power": output.dbm, "gain": gain.db,
                                             "efficiency": data["efficiency"][-1],
@@ -1224,9 +1230,7 @@ class AmplifierMeasurementService(_Service):
                     frequency_index + (index + 1) / point_count
                 ) / frequency_count
                 self._progress(last_progress, "scan")
-                if index >= 3 and (
-                    Decibels(float(np.mean(data["gain"][:3]))) - gain
-                ).db >= compression_value.db:
+                if baseline is not None and index >= baseline_points and (baseline - gain).db >= compression_value.db:
                     break
             # 压缩提前结束也代表本频点完成：补发结尾进度，避免进度停在中途、
             # 下个频点又从本频点起点倒退。正常扫完整组点时结尾已发布过，不重复。
@@ -1243,9 +1247,9 @@ class AmplifierMeasurementService(_Service):
             [Percent(value) for value in data["efficiency"]],
             [PowerDbm(value) for value in data["sg_power"]],
             compression_value,
-            small_gain_points=3,
+            small_gain_points=baseline_points,
         )
-        return {"compression_type": f"{compression_value.db:g}dB",
+        return {"compression_type": compression_type,
                 "compression_point": result.compression_point.to_mapping(),
                 "small_signal_gain": result.small_signal_gain.db, "sweep_data": data,
                 "compression_achieved": result.compression_achieved}

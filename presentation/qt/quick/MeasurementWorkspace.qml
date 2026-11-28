@@ -48,18 +48,42 @@ ColumnLayout {
             objectName: "measurementStageContent"
             width: parent.width
             height: parent.height
-            Loader {
-                anchors.fill: parent
-                anchors.margins: 12
-                active: root.workspace.session !== null
-                sourceComponent: RowLayout {
-                    MeasurementControls {
-                        Layout.preferredWidth: 260
-                        Layout.alignment: Qt.AlignTop
-                        adapter: root.workspace.session?.controls
-                        theme: root.theme
+            Repeater {
+                model: root.workspace.sessions
+                delegate: Loader {
+                    id: stageLoader
+                    required property var modelData
+                    anchors.fill: parent
+                    anchors.margins: 12
+                    active: root.workspace.stage === modelData.key
+                    sourceComponent: RowLayout {
+                        ColumnLayout {
+                            Layout.preferredWidth: 260
+                            Layout.alignment: Qt.AlignTop
+                            MeasurementControls {
+                                Layout.fillWidth: true
+                                adapter: stageLoader.modelData.controls
+                                theme: root.theme
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                text: stageLoader.modelData.archivalText
+                                textFormat: Text.PlainText
+                                visible: text.length > 0
+                                wrapMode: Text.Wrap
+                                color: root.theme.text_secondary
+                            }
+                        }
+                        Loader {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            active: stageLoader.modelData.key === "cable_loss"
+                            sourceComponent: MeasurementResults {
+                                session: stageLoader.modelData
+                                theme: root.theme
+                            }
+                        }
                     }
-                    Item { Layout.fillWidth: true; Layout.fillHeight: true }
                 }
             }
         }
@@ -91,25 +115,6 @@ ColumnLayout {
                 stageContent.opacity = 0.75;
                 reveal.start();
             }
-        }
-    }
-    Dialog {
-        id: wiringDialog
-        objectName: "measurementWiringDialog"
-        anchors.centerIn: Overlay.overlay
-        width: Math.min(920, root.width - 32)
-        height: Math.min(490, root.height - 32)
-        title: root.workspace.wiring.title
-        modal: true
-        focus: true
-        visible: root.workspace.wiring.dialogOpen
-        closePolicy: Popup.CloseOnEscape
-        onRejected: root.workspace.wiring.finish(root.workspace.wiring.revision, false)
-        contentItem: WiringConfirmation {
-            adapter: root.workspace.wiring
-            theme: root.theme
-            revision: root.workspace.wiring.revision
-            confirmation: root.workspace.wiring.confirmation
         }
     }
 }

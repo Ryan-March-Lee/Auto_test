@@ -42,7 +42,7 @@ class QuickApplicationWindowTests(unittest.TestCase):
                     "wizard": nav, "welcomeForm": welcome, "tokens": WIZARD_THEME,
                     "discoveryForm": nav, "rackForm": nav, "testForm": nav, "powerForm": nav,
                     "snapshotForm": nav, "snapshotNameForm": nav,
-                    "closeBinding": close_binding,
+                    "closeBinding": close_binding, "workspaceForm": None,
                 })
             finally:
                 os.chdir(previous)

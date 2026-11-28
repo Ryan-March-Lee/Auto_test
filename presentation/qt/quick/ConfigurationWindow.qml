@@ -15,7 +15,7 @@ ApplicationWindow {
     required property var snapshotNameForm
     required property var tokens
     required property var closeBinding
-    property var workspaceForm: null
+    required property var workspaceForm
     objectName: "configurationWindow"
     title: "PA自动测试系统 v1.0"
     visible: false
@@ -146,6 +146,15 @@ ApplicationWindow {
             workspace: root.workspaceForm
             theme: root.tokens
             wizard: root.wizard
+        }
+    }
+    Loader {
+        active: root.workspaceForm !== null
+        sourceComponent: MeasurementDialogs {
+            workspace: root.workspaceForm
+            theme: root.tokens
+            windowWidth: root.width
+            windowHeight: root.height
         }
     }
     MeasurementButton {

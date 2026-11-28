@@ -450,9 +450,9 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertIsNone(coordinator.instrument_worker)
         self.assertIsNone(coordinator.prepared_run)
 
-    def open_saved_test_configuration(self):
+    def open_saved_test_configuration(self, config=None):
         wizard = self.wizard
-        wizard.coordinator.configuration_snapshots.save("Configured", _fully_valid_gui_config())
+        wizard.coordinator.configuration_snapshots.save("Configured", config or _fully_valid_gui_config())
         self.click("welcomeLoadSnapshot")
         index = next(i for i, entry in enumerate(wizard.snapshots.entries) if entry["name"] == "Configured")
         self.click(f"snapshotRow{index}")
@@ -516,6 +516,34 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertEqual(workspace.rail.item("cable_loss").summary, "")
         self.assertIsNone(workspace.rail.current_key())
 
+    def test_switching_stages_during_measurement_preserves_worker_and_subscriptions(self):
+        with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: QTest.qSleep(30)):
+            controller = self.enter_mock_measurement()
+            workspace = self.wizard.workspace
+            self.click("startCableLoss")
+            self.wait_for_wiring("路径 1")
+            self.click("acceptWiring")
+            worker = controller.current_worker
+            self.assertIsNotNone(worker)
+            for _ in range(3):
+                workspace.navigate("amplifier")
+                self.assertEqual(workspace.stage, "amplifier")
+                self.assertEqual(quick_control(self.window, "measurementStageContent").opacity(), 1)
+                self.click("cableLossReturn")
+                self.assertEqual(workspace.stage, "amplifier")
+                workspace.navigate("cable_loss")
+            self.assertIs(controller.current_worker, worker)
+            before = len(workspace.status.messages_list)
+            controller.signals.message.emit("切页后公共日志")
+            self.assertEqual(len(workspace.status.messages_list), before + 1)
+            self.wait_for_wiring("路径 2")
+            self.click("rejectWiring")
+            self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=5000))
+            self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
+            session = workspace.cable_loss_page
+            self.assertTrue(session.result["frequencies"])
+            self.assertEqual(session.result["metrics"][-1]["value"], "—")
+
     def enter_mock_measurement(self):
         coordinator = self.wizard.coordinator
         coordinator._mock_paths = MockDataPathService(Path(__file__).resolve().parents[2])
@@ -566,6 +594,28 @@ class IndependentWizardTests(unittest.TestCase):
             wiring.finish(revision, True)
             self.assertIsNone(controller.current_worker)
             self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
+
+    def test_cable_results_flush_to_four_curves_and_match_archived_simulation(self):
+        with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: None):
+            controller = self.enter_mock_measurement()
+            self.click("startCableLoss")
+            self.wait_for_wiring("路径 1")
+            self.click("acceptWiring")
+            self.wait_for_wiring("路径 2")
+            session = self.wizard.workspace.session
+            self.assertGreater(len(session.result["frequencies"]), 0)
+            self.assertEqual(session.result["metrics"][-1]["value"], "—")
+            self.click("acceptWiring")
+            self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=30000))
+            self.assertIs(controller.state.status, MeasurementStatus.COMPLETED)
+            value = controller.state.view_state.result.value
+            query = self.wizard.coordinator.current_result_query()
+            archived = query.load_stage_result("cable_loss", value.result_reference["archive_path"]).result
+            self.assertTrue(archived.points)
+            for index, axis in enumerate(session.plot.figure.axes, 1):
+                expected = [point.cable_losses.to_mapping()[f"cable{index}"] for point in archived.points]
+                self.assertEqual(list(axis.lines[0].get_ydata()), expected)
+            self.assertIn("归档", session.archivalText)
 
     def test_cancel_queued_connection_and_retry_cleanup(self):
         coordinator = self.open_saved_test_configuration()

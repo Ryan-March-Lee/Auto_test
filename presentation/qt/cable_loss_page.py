@@ -9,9 +9,7 @@ Max / Min / Avg。页面不持有测量状态机、不读结果文件、不发�
 from __future__ import annotations
 
 import logging
-import math
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from PySide6.QtCore import Signal
@@ -25,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from .cable_loss_monitor import CableLossMonitor, CableLossStats
+from .cable_loss_projection import CABLE_LABELS, CableLossProjection, cable_loss_rows
 from .measurement_console import (
     MeasurementRunConsole,
     archive_check,
@@ -33,7 +32,6 @@ from .measurement_console import (
 )
 from .measurement_start_facade import MeasurementStartFacade, StartMeasurementRequest
 from application.dto import CableLossMeasurementResult
-from domain.measurement.values import Frequency
 from .archival_page import ArchivalPageMixin
 from .measurement_controls import (
     MeasurementAction,
@@ -46,7 +44,6 @@ from .measurement_surface import (
     build_surface,
 )
 from .pages import PageControllerBindingMixin
-from .realtime_buffer import normalize_frequency
 from .realtime_plot import CABLE_LOSS_PANELS
 from .quick.measurement_controls import QuickMeasurementControls
 from .quick.wiring_confirmation import WiringConfirmation
@@ -59,23 +56,6 @@ from .status_panel import StatusSlot
 from .theme import MEASUREMENT_LEFT_PANEL_WIDTH
 
 logger = logging.getLogger(__name__)
-
-#: 四条线缆的展示顺序与读数标签；图表键名统一由下标派生，不重复写字面字段名。
-_CABLE_LABELS = tuple(f"线缆{index}" for index in range(1, 5))
-
-
-@dataclass
-class _CableLossPoint:
-    """一个频点已经显示的线缆损耗。
-
-    ``losses`` 只保存已有数值的线缆下标（1–4）。路径1 阶段只有线缆1/2，路径2 完成后
-    才补齐四条；缺项保持缺失，读数条写“—”，不按 0 处理。
-    """
-
-    frequency: float
-    text: str
-    losses: dict[int, float] = field(default_factory=dict)
-
 
 @dataclass
 class _PendingWiring:
@@ -122,7 +102,8 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         self._log_callback = log_callback or (lambda _message: None)
         self._error_callback = error_callback or self._show_error
         # 已显示的频点，按到达顺序保存；绘图用的横轴排序在取序列时再做。
-        self._points: dict[float, _CableLossPoint] = {}
+        self._projection = CableLossProjection()
+        self._points = self._projection.points
         self._setup_archival(
             MeasurementKind.CABLE_LOSS,
             location_provider=archival_location_provider,
@@ -170,7 +151,7 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         # 怎么走”；最新频点的读数已经由绘图控件自带的胶片条承担，不再重复一遍。
         result_surface = build_surface(RESULT_SURFACE, title="测量结果")
         result_layout = result_surface.layout()
-        self.cable_loss_monitor = CableLossMonitor(_CABLE_LABELS, result_surface)
+        self.cable_loss_monitor = CableLossMonitor(CABLE_LABELS, result_surface)
         result_layout.addWidget(self.cable_loss_monitor)
         # 用户通过文件选择器加载结果时，在这里显示来源文件名；新测量或清空后隐藏。
         self.cable_loss_source_label = QLabel("")
@@ -478,15 +459,7 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
 
     def _cable_stats(self) -> tuple[CableLossStats, ...]:
         """按线缆汇总已显示频点：单次遍历分桶，缺项不按 0 计入。"""
-        samples: list[list[float]] = [[] for _ in _CABLE_LABELS]
-        for point in self._points.values():
-            for index, bucket in enumerate(samples, start=1):
-                value = point.losses.get(index)
-                if value is not None:
-                    bucket.append(value)
-        return tuple(
-            CableLossStats.from_values(bucket) for bucket in samples
-        )
+        return self._projection.stats()
 
     def _refresh_monitor(self) -> None:
         """把四条线缆的累计统计写进总览带；清空后四格一起回到“—”。"""
@@ -507,20 +480,7 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
             label.clear()
             label.hide()
             return
-        parts = [f"{len(self._points)} 频点"]
-        peak: float | None = None
-        peak_cable = ""
-        peak_text = ""
-        for index, cable_label in enumerate(_CABLE_LABELS, start=1):
-            for point in self._points.values():
-                value = point.losses.get(index)
-                if value is None or (peak is not None and value <= peak):
-                    continue
-                peak, peak_cable, peak_text = value, cable_label, point.text
-        if peak is not None:
-            suffix = f" @ {peak_text} GHz" if peak_text else ""
-            parts.append(f"{peak_cable} 峰值 {peak:.3f} dB{suffix}")
-        label.setText(" · ".join(parts))
+        label.setText(self._projection.summary())
         label.show()
 
     def _refresh_plot(self) -> None:
@@ -546,15 +506,7 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
 
     def _plot_series(self) -> dict[str, tuple[list[float], list[float]]]:
         """按线缆拆成 (频率, 线损) 序列；只包含该线缆已有数值的频点。"""
-        ordered = sorted(self._points.values(), key=lambda point: point.frequency)
-        series: dict[str, tuple[list[float], list[float]]] = {}
-        for index in range(1, 5):
-            xs = [
-                point.frequency for point in ordered if index in point.losses
-            ]
-            ys = [point.losses[index] for point in ordered if index in point.losses]
-            series[f"cable{index}"] = (xs, ys)
-        return series
+        return self._projection.series()
 
     def _refresh_display(self) -> None:
         """一次刷新图表、总览带、摘要与阶段条：数据到达与批量载入共用这一条路径。"""
@@ -611,46 +563,11 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
             return
         if not self._suspend_stage_summary and not self._archival_is_for_this_page():
             return
-        if not isinstance(data, Mapping) or "frequency" not in data:
+        if not self._projection.store(data):
             return
-        frequency = normalize_frequency(data.get("frequency"))
-        if frequency is None:
-            return
-        losses = self._losses_from(data)
-        if not losses:
-            return
-        self._store_point(frequency, str(data["frequency"]).strip(), losses)
         if self._suspend_stage_summary:
             return
         self._refresh_display()
-
-    @staticmethod
-    def _losses_from(data: Mapping[str, Any]) -> dict[int, float]:
-        """读取 ``cable1``…``cable4`` 的有限数值；缺项或非数值保持缺失。"""
-        raw = data.get("cable_losses")
-        if not isinstance(raw, Mapping):
-            return {}
-        losses: dict[int, float] = {}
-        for index in range(1, 5):
-            try:
-                value = float(raw.get(f"cable{index}"))
-            except (TypeError, ValueError):
-                continue
-            if math.isfinite(value):
-                losses[index] = value
-        return losses
-
-    def _store_point(
-        self, frequency: float, text: str, losses: dict[int, float]
-    ) -> None:
-        """按频率合并一个频点：已有则补齐/更新数值，没有则追加到末尾。"""
-        point = self._points.get(frequency)
-        if point is None:
-            self._points[frequency] = _CableLossPoint(frequency, text, dict(losses))
-        else:
-            point.losses.update(losses)
-            if text:
-                point.text = text
 
     def show_result(self, reference: Any) -> bool:
         if getattr(reference, "kind", None) is not MeasurementKind.CABLE_LOSS:
@@ -658,31 +575,17 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         if self._launch_events is not None:
             self._launch_events.append((self.show_result, reference))
             return True
-        value = getattr(reference, "value", None)
-        if isinstance(value, CableLossPageResultState):
-            self._suspend_stage_summary = True
-            try:
-                for item in value.rows:
-                    self.update_realtime(item)
-            finally:
-                self._suspend_stage_summary = False
-                self._refresh_display()
-        elif isinstance(value, CableLossMeasurementResult):
-            self._suspend_stage_summary = True
-            try:
-                for row in value.points:
-                    self.update_realtime(
-                        {
-                            "frequency": Frequency.from_document_key(row.frequency_ghz).ghz,
-                            "cable_losses": row.cable_losses.to_mapping(),
-                        }
-                    )
-            finally:
-                self._suspend_stage_summary = False
-                self._refresh_display()
-        else:
+        rows = cable_loss_rows(getattr(reference, "value", None))
+        if rows is None:
             self._error_callback("线损测量结果不是正式结果模型，无法显示")
             return False
+        self._suspend_stage_summary = True
+        try:
+            for row in rows:
+                self.update_realtime(row)
+        finally:
+            self._suspend_stage_summary = False
+            self._refresh_display()
         return True
 
     def _show_error(self, message: str) -> None:

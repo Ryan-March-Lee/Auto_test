@@ -1,13 +1,19 @@
 """Persistent Python controls for a measurement stage in the independent window."""
 
-from PySide6.QtCore import QObject, Property, Signal
+
+from PySide6.QtCore import QObject, Property, QTimer, Signal, Slot
+
 
 from ..archival_page import ArchivalPageMixin
+from ..cable_loss_projection import CABLE_LABELS, CableLossProjection, cable_loss_rows
 from ..measurement_controls import MeasurementAction, MeasurementControlPresenter
 from ..measurement_start_facade import MeasurementStartFacade, StartMeasurementRequest
 from ..measurement_state import MeasurementKind, MeasurementStatus
 from ..pages import PageControllerBindingMixin
+from ..realtime_plot import CABLE_LOSS_PANELS
+from ..stage_summary import frequency_headline
 from .measurement_controls import ControlAdapter
+from .plot import QuickPlot
 
 
 class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject):
@@ -22,6 +28,7 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         self._title = title
         self._start_pending = False
         self._submitting = False
+        self._launch_events = None
         self._controls = ControlAdapter(self, {})
         self._controls.action_requested.connect(self._act)
         self._presenter = MeasurementControlPresenter(kind, (MeasurementAction.START, MeasurementAction.STOP))
@@ -34,6 +41,16 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
 
     controls = Property(QObject, lambda self: self._controls, constant=True)
     title = Property(str, lambda self: self._title, constant=True)
+    key = Property(str, lambda self: self.kind.value, constant=True)
+
+    @Property(str, notify=changed)
+    def archivalText(self):
+        summary = self._archival_summary
+        return f"{summary.headline}：{summary.detail}" if summary else ""
+
+    def _show_archival_summary(self, summary):
+        super()._show_archival_summary(summary)
+        self.changed.emit()
 
     def _connect_controller_signals(self, controller):
         signals = controller.signals
@@ -61,14 +78,24 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         return self._diagram
 
     def load(self):
-        pass
+        raise NotImplementedError
 
     def _request(self):
         return StartMeasurementRequest.from_session(
             self.kind, self.workspace.coordinator.resolve_measurement_session(),
         )
 
+    def start_block_reason(self):
+        return None
+
     def start(self):
+        if not self.workspace.coordinator.measurement_session_ready():
+            self._error_callback(self.workspace.coordinator.run_status_text())
+            return
+        reason = self.start_block_reason()
+        if reason:
+            self._error_callback(reason)
+            return
         requested = self._start_facade.preflight(self._request, controller=self.controller)
         if not isinstance(requested, StartMeasurementRequest):
             requested.report(self._log_callback, self._error_callback)
@@ -85,7 +112,7 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         self._start_pending = False
         self._submitting = True
         try:
-            if not accepted or self._closed:
+            if not accepted or self._closed or not self.workspace.coordinator.measurement_session_ready():
                 return
             current = self._start_facade.preflight(self._request, controller=self.controller)
             if not isinstance(current, StartMeasurementRequest):
@@ -101,7 +128,23 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
             self.refresh_controls()
 
     def _launch(self, decision):
-        return decision.launch()
+        # A synchronous controller can report data before returning acceptance.
+        self._launch_events = []
+        try:
+            started = decision.launch()
+        finally:
+            events, self._launch_events = self._launch_events, None
+        if started:
+            self.clear_results()
+            for receive, payload in events:
+                receive(payload)
+        return started
+
+    def _defer_launch_event(self, receive, payload):
+        if self._launch_events is None:
+            return False
+        self._launch_events.append((receive, payload))
+        return True
 
     def invalidate_wiring(self):
         self._start_pending = False
@@ -115,7 +158,8 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         available = self._presenter.availability(state)
         idle = controller is not None and not controller.is_busy and not self._start_pending and not self._submitting
         self._controls.publish(
-            start=idle and not self._closed and available.is_enabled(MeasurementAction.START),
+            start=idle and self.workspace.coordinator.measurement_session_ready()
+            and not self._closed and available.is_enabled(MeasurementAction.START),
             stop=not self._closed and own and available.is_enabled(MeasurementAction.STOP)
             and status is not MeasurementStatus.STOPPING,
             load=idle and not self._closed,
@@ -155,22 +199,42 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
     def reset(self):
         self.invalidate_wiring()
         self._clear_archival_summary()
+        self.clear_results()
+
+    def clear_results(self):
+        raise NotImplementedError
 
 
 class CableLossSession(MeasurementSession):
     def __init__(self, workspace):
         super().__init__(workspace, MeasurementKind.CABLE_LOSS, "cable_loss_path1", "线损测量")
         self._path2_worker = None
+        self._points = CableLossProjection()
+        self._plot = QuickPlot(self.kind.value, self, CABLE_LOSS_PANELS)
+        self._frequency = 0.0
+        self._source = ""
+        self._result = {}
+        self._result_timer = QTimer(self, singleShot=True, interval=QuickPlot.DRAW_INTERVAL_MS)
+        self._result_timer.timeout.connect(self.flush_results)
+        self._publish_result()
+
+    plot = Property(QObject, lambda self: self._plot, constant=True)
+    result = Property("QVariantMap", lambda self: self._result, notify=MeasurementSession.changed)
 
     def _connect_controller_signals(self, controller):
         super()._connect_controller_signals(controller)
         self._connect_signal(controller.signals.step_pause, self._on_step_pause)
+        self._connect_signal(controller.signals.data_update, self._receive_point)
+        self._connect_signal(controller.signals.result, self._receive_result)
 
     def diagram(self, *, view_only=False):
         return "cable_loss_paths" if view_only else super().diagram()
 
     def start_confirmation_title(self):
         return "确认线损路径 1 接线"
+
+    def load(self):
+        pass
 
     def _waiting(self, worker):
         state = self.controller.state
@@ -217,3 +281,74 @@ class CableLossSession(MeasurementSession):
         self.workspace.wiring.invalidate()
         self.invalidate_wiring()
         super().stop()
+
+    def _receive_point(self, data):
+        if self._defer_launch_event(self._receive_point, data):
+            return
+        if self.controller.state.kind is self.kind and self._points.store(data):
+            if not self._result_timer.isActive():
+                self._result_timer.start()
+
+    def _receive_result(self, reference):
+        if reference.kind is not self.kind:
+            return
+        if self._defer_launch_event(self._receive_result, reference):
+            return
+        rows = cable_loss_rows(reference.value)
+        if rows is None:
+            self._error_callback("线损测量结果不是正式结果模型，无法显示")
+            return
+        for row in rows:
+            self._points.store(row)
+        self.flush_results()
+
+    def clear_results(self):
+        self._result_timer.stop()
+        self._points.points.clear()
+        self._frequency = 0.0
+        self._source = ""
+        self._plot.clear_plots()
+        self._publish_result()
+
+    def close(self):
+        self._result_timer.stop()
+        super().close()
+
+    def flush_results(self):
+        self._result_timer.stop()
+        if not self._points.points:
+            return
+        self._publish_result()
+        self._plot.update_plot_snapshot(lambda: {"series": self._points.series()})
+        self._plot.flush_pending()
+
+    def _publish_result(self):
+        points = self._points.points
+        frequencies = sorted(points)
+        current = points.get(self._frequency) or (points[frequencies[-1]] if frequencies else None)
+        self._result = {
+            "frequencies": frequencies,
+            "current": current.frequency if current else 0.0,
+            "summary": self._points.summary(),
+            "source": self._source,
+            "columns": [], "rows": [], "browsing": False,
+            "metrics": [
+                {"label": label, "value": f"{current.losses[index]:.3f} dB"
+                 if current and index in current.losses else "—"}
+                for index, label in enumerate(CABLE_LABELS, 1)
+            ],
+            "overview": [
+                {"label": label, "value": " / ".join(
+                    f"{value:.3f}" if value is not None else "—"
+                    for value in (stats.maximum, stats.minimum, stats.average)
+                )} for label, stats in zip(CABLE_LABELS, self._points.stats(), strict=True)
+            ],
+        }
+        self.workspace.rail.set_summary(self.kind.value, frequency_headline(len(points)) if points else "")
+        self.changed.emit()
+
+    @Slot(float)
+    def selectFrequency(self, frequency):
+        if frequency in self._points.points:
+            self._frequency = frequency
+            self._publish_result()

@@ -36,7 +36,8 @@ class Workspace(QObject):
         self._run_state = WorkspaceRunState()
         self._stage = ""
         self._wiring = Wiring(self)
-        self._sessions = {"cable_loss": CableLossSession(self)}
+        self.cable_loss_page = CableLossSession(self)
+        self._sessions = {self.cable_loss_page.key: self.cable_loss_page}
         for session in self._sessions.values():
             session.bind_controller(self.controller)
         self.controller.signals.state_changed.connect(self._observe_state)
@@ -47,6 +48,7 @@ class Workspace(QObject):
         wizard.motionChanged.connect(self._sync_motion)
         wizard.pageChanged.connect(self._sync_page)
         wizard.sessionReset.connect(self.reset)
+        wizard.test.runStatusChanged.connect(self.refresh_controls)
 
     rail = Property(QObject, lambda self: self._rail, constant=True)
     progress = Property(QObject, lambda self: self._progress, constant=True)
@@ -55,6 +57,7 @@ class Workspace(QObject):
     railTheme = Property("QVariantMap", lambda self: self._rail_theme, constant=True)
     wiring = Property(QObject, lambda self: self._wiring, constant=True)
     session = Property(QObject, lambda self: self._sessions.get(self._stage), notify=changed)
+    sessions = Property("QVariantList", lambda self: list(self._sessions.values()), constant=True)
 
     @property
     def closing(self):
@@ -71,6 +74,9 @@ class Workspace(QObject):
     def release_sessions(self):
         for session in self._sessions.values():
             session.close()
+
+    def image_providers(self):
+        return self.wiring, self.cable_loss_page.plot
 
     @Property(str, notify=changed)
     def stage(self):
@@ -91,6 +97,7 @@ class Workspace(QObject):
         driver_enabled = self.coordinator.amplifier_driver_mode()
         self._rail.set_stage_enabled("driver_mapping", driver_enabled)
         self._badge.set_text(mode_text(driver_enabled, simulation=self.coordinator.is_simulated_run_active()))
+        self.refresh_controls()
 
     def reset(self, run_id=None):
         self.invalidate_wiring()
@@ -115,8 +122,14 @@ class Workspace(QObject):
             self._progress.set_value(value)
 
     def _thread_finished(self):
-        self.coordinator.release_port_after_measurement()
+        if not self.closing:
+            self.coordinator.release_port_after_measurement()
+        self.refresh_controls()
         self.changed.emit()
+
+    def refresh_controls(self):
+        for session in self._sessions.values():
+            session.refresh_controls()
 
     def _sync_motion(self):
         self._rail.set_animations_enabled(self.wizard.motionEnabled)
@@ -127,12 +140,14 @@ class Workspace(QObject):
         current = self._stages.get(self.wizard.page)
         self._stage = current.key if current else ""
         self._rail.set_host_visible(self.active)
+        self._rail.set_animations_enabled(self.canAnimate)
         self._rail.set_current(self._stage or None)
         direction = 0
-        if previous and current and self.canAnimate:
+        if previous and current and previous != current and self.canAnimate:
             direction = 1 if current.order > previous.order else -1
         self.changed.emit()
         self.stageChanged.emit(direction)
+        self._rail.set_animations_enabled(self.wizard.motionEnabled)
 
     @Slot(str)
     def navigate(self, key):

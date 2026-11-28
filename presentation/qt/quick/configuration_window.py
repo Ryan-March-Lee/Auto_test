@@ -417,5 +417,5 @@ def build_configuration_window(*, paths=None, config_path=None, scanner_factory=
         "snapshotNameForm": wizard.snapshot_name,
         "closeBinding": wizard.close_binding,
         "workspaceForm": wizard.workspace,
-    }, plots=(wizard.workspace.wiring,))
+    }, plots=wizard.workspace.image_providers())
     return engine, window, wizard

@@ -68,7 +68,7 @@ class Wiring(QObject):
         if not self._open or revision != self._revision or (accepted and not self._ready):
             return
         callback = self._confirm
-        if accepted and self.parent().wizard.closeConfirmationOpen:
+        if accepted and (self.parent().closing or self.parent().wizard.closeConfirmationOpen):
             return
         self.invalidate()
         if callback is not None:

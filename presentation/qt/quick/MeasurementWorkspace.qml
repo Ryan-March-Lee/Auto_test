@@ -85,14 +85,11 @@ ColumnLayout {
                                 }
                             }
                         }
-                        Loader {
+                        MeasurementResults {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
-                            active: stageLoader.modelData.key === "cable_loss"
-                            sourceComponent: MeasurementResults {
-                                session: stageLoader.modelData
-                                theme: root.theme
-                            }
+                            session: stageLoader.modelData
+                            theme: root.theme
                         }
                     }
                 }

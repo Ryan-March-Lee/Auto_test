@@ -1,17 +1,24 @@
 """Persistent Python controls for a measurement stage in the independent window."""
 
+from collections.abc import Mapping
+from itertools import zip_longest
+from math import isfinite
 
 from PySide6.QtCore import QObject, Property, QTimer, Signal, Slot
 
+from application.dto import DriverPowerMappingMeasurementResult
 from application.dto.measurement_requests import StageResultDigest
 
 from ..archival_page import ArchivalPageMixin
 from ..cable_loss_projection import CABLE_LABELS, CableLossProjection, cable_loss_rows
+from ..history_view_model import result_plot_series
 from ..measurement_controls import MeasurementAction, MeasurementControlPresenter
 from ..measurement_start_facade import MeasurementStartFacade, StartMeasurementRequest
 from ..measurement_state import MeasurementKind, MeasurementStatus, StageResultSelection
 from ..pages import PageControllerBindingMixin
-from ..realtime_plot import CABLE_LOSS_PANELS
+from ..realtime_buffer import RealtimeMeasurementBuffer
+from ..realtime_page import format_latest_number
+from ..realtime_plot import CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS
 from ..stage_summary import frequency_headline
 from .measurement_controls import ControlAdapter
 from .plot import QuickPlot
@@ -356,13 +363,110 @@ class CableLossSession(MeasurementSession):
 
 
 class CalibratedSession(MeasurementSession):
-    def __init__(self, workspace, kind, diagram, title):
+    def __init__(self, workspace, kind, diagram, title, panels):
         super().__init__(workspace, kind, diagram, title)
         self.cable_loss_selection = None
         self.driver_mapping_selection = None
+        self._buffer = RealtimeMeasurementBuffer()
+        self._plot = QuickPlot(kind.value, self, panels)
+        self._result = {"overview": [], "metrics": [], "frequencies": [], "current": 0.0,
+                        "summary": "", "source": "", "columns": [], "rows": [], "browsing": False}
+        self._result_timer = QTimer(self, singleShot=True, interval=QuickPlot.DRAW_INTERVAL_MS)
+        self._result_timer.timeout.connect(self.flush_results)
+        self._target_bands = {}
+
+    plot = Property(QObject, lambda self: self._plot, constant=True)
+    result = Property("QVariantMap", lambda self: self._result, notify=MeasurementSession.changed)
+
+    def _connect_controller_signals(self, controller):
+        super()._connect_controller_signals(controller)
+        self._connect_signal(controller.signals.data_update, self._receive_point)
+        self._connect_signal(controller.signals.result, self._receive_result)
+
+    def _receive_point(self, data):
+        if self._defer_launch_event(self._receive_point, data):
+            return
+        if isinstance(data, Mapping) and self.controller.state.kind is self.kind and self._buffer.store(data):
+            self.workspace.coordinator.store_realtime_data(dict(data))
+            self._store_live_target_bands(data)
+            if not self._result_timer.isActive():
+                self._result_timer.start()
+
+    def _receive_result(self, reference):
+        if reference.kind is not self.kind:
+            return
+        if self._defer_launch_event(self._receive_result, reference):
+            return
+        value = reference.value
+        if not isinstance(value, self.result_type):
+            self._error_callback(f"{self._title}结果不是正式结果模型，无法显示")
+            return
+        series, frequencies = result_plot_series(value)
+        self.set_archived_target_bands(value)
+        for frequency in frequencies:
+            record = {"frequency": frequency, **series[str(frequency)]}
+            self._buffer.store(record)
+        self.flush_results()
+
+    def set_archived_target_bands(self, result):
+        pass
+
+    def _store_live_target_bands(self, data):
+        pass
 
     def clear_results(self):
-        pass
+        self._buffer.clear()
+        self._target_bands.clear()
+        self._plot.clear_plots()
+        self.workspace.coordinator.clear_realtime_data()
+        self.flush_results()
+
+    def close(self):
+        self._result_timer.stop()
+        super().close()
+
+    def flush_results(self):
+        self._result_timer.stop()
+        current = self._buffer.current()
+        frequencies = self._buffer.frequencies
+        columns = self.result_columns()
+        record = current or {}
+        sweep = record.get("sweep_data")
+        if not isinstance(sweep, Mapping):
+            sweep = {}
+        series = [sweep.get(key) for key, _, _ in columns]
+        series = [values if isinstance(values, (list, tuple)) else () for values in series]
+        rows = [
+            [f"{value:.3f}" if isinstance(value, (float, int)) and isfinite(value) else "—" for value in row]
+            for row in zip_longest(*series, fillvalue=None)
+        ]
+        metrics = []
+        for (key, label, unit), values in zip(columns, series, strict=True):
+            value = format_latest_number(values, 2 if key == "dc_power" else 1)
+            metrics.append({"label": label, "value": f"{value} {unit}" if value != "—" else value})
+        self._plot.set_target_bands(self._target_bands.get(record.get("frequency"), ()))
+        self._plot.update_plot(record)
+        self._plot.flush_pending()
+        headline = frequency_headline(len(frequencies)) if frequencies else ""
+        self.workspace.rail.set_summary(self.kind.value, headline)
+        self._result = {
+            "frequencies": frequencies, "current": record.get("frequency", 0.0),
+            "metrics": metrics, "overview": [], "summary": headline, "source": "",
+            "columns": [f"{label} ({unit})" for _, label, unit in columns],
+            "rows": rows, "browsing": self._buffer.user_browsing,
+        }
+        self.changed.emit()
+
+    @Slot(float)
+    def selectFrequency(self, frequency):
+        index = self._buffer.index_of(frequency)
+        if index is not None and self._buffer.select(index):
+            self.flush_results()
+
+    @Slot()
+    def followLatest(self):
+        self._buffer.follow_latest()
+        self.flush_results()
 
     def requires_driver_mapping(self):
         return False
@@ -416,8 +520,15 @@ class CalibratedSession(MeasurementSession):
 
 
 class DriverMappingSession(CalibratedSession):
+    result_type = DriverPowerMappingMeasurementResult
+
     def __init__(self, workspace):
-        super().__init__(workspace, MeasurementKind.DRIVER_MAPPING, "driver_mapping", "驱动映射")
+        super().__init__(workspace, MeasurementKind.DRIVER_MAPPING, "driver_mapping", "驱动映射",
+                         DRIVER_MAPPING_PANELS)
 
     def load(self):
         self.workspace.choose_result("driver_cable_loss")
+
+    def result_columns(self):
+        return (("input_power_sg", "输入功率", "dBm"),
+                ("output_power_driver", "输出功率", "dBm"), ("gain", "增益", "dB"))

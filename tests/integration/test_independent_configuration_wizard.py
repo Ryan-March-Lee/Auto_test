@@ -671,10 +671,19 @@ class IndependentWizardTests(unittest.TestCase):
                 self.click("startCableLoss")
                 self.wait_for_wiring("驱动映射")
                 self.click("acceptWiring")
-                self.finish_measurement(controller)
+                mapping = self.finish_measurement(controller)
                 command = start.call_args.args[0]
                 self.assertEqual(command.cable_loss_path, Path(selected.path))
                 self.assertEqual(command.cable_loss_digest, selected.digest)
+            self.assertEqual(len(driver.plot.figure.axes), 2)
+            self.assertTrue(driver.result["rows"])
+            self.assertGreater(len(driver.result["frequencies"]), 1)
+            first = driver.result["frequencies"][0]
+            driver.selectFrequency(first)
+            self.assertEqual(driver.result["current"], first)
+            self.assertTrue(driver.result["browsing"])
+            driver.followLatest()
+            self.assertEqual(driver.result["current"], driver.result["frequencies"][-1])
     def test_cancel_queued_connection_and_retry_cleanup(self):
         coordinator = self.open_saved_test_configuration()
 

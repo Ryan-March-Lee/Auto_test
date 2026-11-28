@@ -54,6 +54,12 @@ ColumnLayout {
                 }
             }
         }
+        MeasurementButton {
+            theme: root.theme
+            visible: root.result.browsing
+            text: qsTr("跟随最新")
+            onClicked: root.session.followLatest()
+        }
     }
     Flow {
         Layout.fillWidth: true
@@ -73,6 +79,49 @@ ColumnLayout {
         plot: root.session.plot
         adapter: root.session.plot.adapter
         theme: root.theme
+    }
+    RowLayout {
+        Layout.fillWidth: true
+        visible: root.result.rows.length > 0
+        Repeater {
+            model: root.result.columns
+            delegate: Label {
+                required property string modelData
+                Layout.fillWidth: true
+                Layout.preferredWidth: 1
+                text: modelData
+                font.bold: true
+                color: root.theme.text_secondary
+                horizontalAlignment: Text.AlignRight
+            }
+        }
+    }
+    ListView {
+        id: resultTable
+        objectName: "measurementResultTable"
+        Layout.fillWidth: true
+        Layout.preferredHeight: Math.min(contentHeight, 100)
+        visible: count > 0
+        clip: true
+        model: root.result.rows
+        ScrollBar.vertical: ScrollBar {}
+        delegate: RowLayout {
+            id: resultRow
+            required property var modelData
+            width: resultTable.width - 12
+            Repeater {
+                model: resultRow.modelData
+                delegate: Label {
+                    required property string modelData
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 1
+                    text: modelData
+                    color: root.theme.text
+                    font.family: root.theme.font_mono
+                    horizontalAlignment: Text.AlignRight
+                }
+            }
+        }
     }
     Label {
         Layout.fillWidth: true

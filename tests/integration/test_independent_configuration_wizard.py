@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
@@ -15,6 +16,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
 
 from infrastructure.filesystem.paths import PathService
+from presentation.qt.config_projection import ConfigBackfillError
 from presentation.qt.quick.configuration_window import build_configuration_window
 from tests.integration.device_discovery.support import two_supply_factory
 from tests.integration.test_gui_two_phase_flow import _fully_valid_gui_config
@@ -166,3 +168,39 @@ class IndependentWizardTests(unittest.TestCase):
         before = form.fields
         form.edit("freq_start", "19")
         self.assertEqual(form.fields, before)
+
+    def test_power_plan_writeback_and_two_page_rollback(self):
+        self.click("welcomeWithoutDriver")
+        wizard = self.wizard
+        supply = "DP8B1519"
+        wizard.show_page("power")
+        self.app.processEvents()
+        wizard.power.role(supply, "CH1", "dut")
+        wizard.power.edit(supply, "CH1", "voltage", "12.5")
+        wizard.power.edit(supply, "CH1", "power_on_delay", "0.5")
+        wizard.power.order(supply, "CH1", 0)
+        wizard.power.toggle(supply, "CH1", "calibration", True)
+        document = wizard.coordinator.build_configuration_from_ui()
+        channel = document["instruments"]["power_supplies"][supply]["channels"]["CH1"]
+        self.assertEqual(channel["voltage"]["value"], 12.5)
+        self.assertEqual(channel["power_on_delay_s"], 0.5)
+        plan = document["power_supply_assignment"]["dut_amplifier"]["power_plan"]
+        self.assertEqual(plan["power_sequence"][0], {"supply_id": supply, "channel": "CH1"})
+        self.assertIn({"supply_id": supply, "channel": "CH1"}, wizard.power.read_drain_channels())
+        self.click("powerNext")
+        self.assertEqual(wizard.page, "test")
+        wizard.test.edit("freq_start", "")
+        self.click("configurationBack")
+        wizard.power.edit(supply, "CH1", "voltage", "-")
+        before = (wizard.test.fields, wizard.power.devices)
+        project = wizard.power.apply_config
+
+        def fail_after_projection(document):
+            project(document)
+            raise ConfigBackfillError("power backfill failed")
+
+        with patch.object(wizard.power, "apply_config", side_effect=fail_after_projection):
+            with self.assertRaises(ConfigBackfillError):
+                wizard.editor.apply_config(wizard.coordinator.config)
+        self.assertEqual((wizard.test.fields, wizard.power.devices), before)
+        self.assertTrue(wizard.editor.is_dirty())

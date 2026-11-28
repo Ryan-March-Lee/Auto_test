@@ -15,6 +15,7 @@ from ..test_mode import apply_test_mode
 from ..theme import PAGE_CONTENT_MAX_WIDTH, TOKENS
 from .application_window import load_application_window
 from .discovery_session import DiscoverySession
+from .power_edit_session import PowerEditSession
 from .rack_session import RackSession
 from .test_edit_session import TestEditSession
 from .welcome import WelcomeBinding
@@ -40,8 +41,10 @@ class ConfigurationWizard(QObject):
         self.discovery = DiscoverySession(self, scanner_factory)
         self.rack = RackSession(self)
         self.test = TestEditSession(self, self.view_model)
-        self.editor = ConfigurationEditor(self.test)
+        self.power = PowerEditSession(self)
+        self.editor = ConfigurationEditor(self.test, self.power)
         coordinator.bind_test_config_page(self.test)
+        coordinator.bind_power_page(self.power)
         coordinator.configuration_editor = self.editor
 
     @Property(str, notify=pageChanged)
@@ -77,6 +80,7 @@ class ConfigurationWizard(QObject):
         self.editor.apply_config(config)
         self.discovery.reset(self.view_model.view_state().instrument_addresses)
         self._rack_confirmed = False
+        self.power.set_rack_slots({})
         self.rack.load(config)
         self.reset_measurement_projection()
         coordinator.begin_device_selection()
@@ -107,7 +111,8 @@ class ConfigurationWizard(QObject):
     def accept_rack(self):
         self._rack_confirmed = True
         self.coordinator.begin_configuration()
-        self.show_page("test")
+        self.power.set_rack_slots(self.rack.slots())
+        self.show_page("power")
 
 
 def build_configuration_window(*, paths=None, config_path=None, scanner_factory=None):
@@ -125,5 +130,6 @@ def build_configuration_window(*, paths=None, config_path=None, scanner_factory=
         "discoveryForm": wizard.discovery,
         "rackForm": wizard.rack,
         "testForm": wizard.test,
+        "powerForm": wizard.power,
     })
     return engine, window, wizard

@@ -236,7 +236,7 @@ class PowerPlanState(QObject):
         return self.read_plan()
 
 
-class PowerFormSection(QWidget):
+class _PowerFormState:
     """不可见的电源状态容器：两份计划状态与漏极路由状态。
 
     上电角色、顺序与每通道间隔都在卡片上编辑，``Cal.`` 标记是效率计算通道的唯一
@@ -244,10 +244,7 @@ class PowerFormSection(QWidget):
     计划状态，页面通过 :attr:`plan_changed` 同步卡片；漏极状态保存全部已标记路由。
     """
 
-    #: ``(group, supply_id, channel, checked)``：计划成员变化，页面据此同步卡片。
-    plan_changed = Signal(str, str, str, bool)
-
-    def __init__(
+    def _initialize_power_form(
         self,
         *,
         sources: PowerSupplySources,
@@ -256,9 +253,7 @@ class PowerFormSection(QWidget):
         dut_power_plan: Any = None,
         driver_power_plan: Any = None,
         drain_channel: Any = None,
-        parent: Any = None,
     ) -> None:
-        super().__init__(parent)
         self._driver_plan_active = bool(driver_plan_active)
         # 计划候选：已绑定电源的声明通道（没有声明时回落到每台电源固定的 CH1/CH2）。
         # 两个状态使用同一份候选，器件归属由卡片滚筒决定。
@@ -391,6 +386,30 @@ class PowerFormSection(QWidget):
             {"supply_id": supply_id, "channel": channel}
             for supply_id, channel in self._drain_routes
         ]
+
+
+class PowerFormState(QObject, _PowerFormState):
+    plan_changed = Signal(str, str, str, bool)
+
+    def __init__(self, *, sources: PowerSupplySources, choices: PowerSupplyChoices, parent=None):
+        QObject.__init__(self, parent)
+        self._initialize_power_form(sources=sources, choices=choices)
+
+
+class PowerFormSection(QWidget, _PowerFormState):
+    """Compatibility container for the Widgets power page."""
+
+    plan_changed = Signal(str, str, str, bool)
+
+    def __init__(self, *, sources: PowerSupplySources, choices: PowerSupplyChoices,
+                 driver_plan_active=True, dut_power_plan=None, driver_power_plan=None,
+                 drain_channel=None, parent=None):
+        QWidget.__init__(self, parent)
+        self._initialize_power_form(
+            sources=sources, choices=choices, driver_plan_active=driver_plan_active,
+            dut_power_plan=dut_power_plan, driver_power_plan=driver_power_plan,
+            drain_channel=drain_channel,
+        )
 
 def _group_plan(assignment: Mapping[str, Any], group: str) -> Any:
     block = assignment.get(group)

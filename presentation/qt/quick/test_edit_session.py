@@ -263,4 +263,4 @@ class TestEditSession(QObject):
     @Slot(str)
     def request(self, action):
         if self.wizard.page == "test" and action == "back" and not self._finalizing:
-            self.wizard.show_page("rack")
+            self.wizard.show_page("power")

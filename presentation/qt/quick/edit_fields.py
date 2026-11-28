@@ -62,3 +62,14 @@ class Selection:
 
     def currentText(self):
         return self.choices[self.index]
+
+
+class CheckField:
+    def __init__(self):
+        self.setChecked(False)
+
+    def setChecked(self, checked):
+        self._checked = bool(checked)
+
+    def isChecked(self):
+        return self._checked

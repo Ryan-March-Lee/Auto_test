@@ -25,6 +25,7 @@ WIZARD_THEME = {**TOKENS, "contentWidth": PAGE_CONTENT_MAX_WIDTH}
 
 
 class ConfigurationWizard(QObject):
+    pageLeaving = Signal(str, str)
     pageChanged = Signal()
     motionChanged = Signal()
     sessionReset = Signal()
@@ -53,6 +54,7 @@ class ConfigurationWizard(QObject):
 
     def show_page(self, page):
         if page != self._page:
+            self.pageLeaving.emit(self._page, page)
             self._page = page
             self.pageChanged.emit()
 

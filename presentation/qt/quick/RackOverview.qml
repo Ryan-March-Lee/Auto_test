@@ -9,6 +9,18 @@ Rectangle {
     required property var theme
     color: theme.canvas
 
+    function cardRect(supply: string, destination: Item): rect {
+        for (let i = 0; i < trayCards.count; ++i) {
+            const card = trayCards.itemAt(i) as SupplyCard;
+            if (card && card.supply === supply)
+                return card.mapToItem(destination, Qt.rect(0, 0, card.width, card.height));
+        }
+        const index = form.state.slots.indexOf(supply);
+        const slot = index < 0 ? null : slots.itemAt(index);
+        return slot ? slot.mapToItem(destination, Qt.rect(5, 5, slot.width - 10, slot.height - 10))
+                    : Qt.rect(root.width / 2 - 66, root.height / 2 - 16, 132, 32);
+    }
+
     function dropSupply(supply: string, position: point) {
         const trayPoint = tray.mapFromItem(null, position);
         if (tray.contains(trayPoint)) {
@@ -89,6 +101,7 @@ Rectangle {
                     color: root.theme.text_secondary
                 }
                 Repeater {
+                    id: trayCards
                     model: root.form.tray
                     delegate: SupplyCard {
                         required property int index

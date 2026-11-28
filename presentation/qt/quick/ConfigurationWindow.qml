@@ -16,6 +16,58 @@ ApplicationWindow {
     visible: false
     color: tokens.canvas
 
+    property var pendingCards: []
+    property int transitionGeneration: 0
+
+    function captureCards(previous: string, next: string) {
+        cardTransition.finish();
+        ++transitionGeneration;
+        pendingCards = [];
+        const entering = previous === "discovery" && next === "rack";
+        const returning = previous === "rack" && next === "discovery";
+        if (!wizard.motionEnabled || (!entering && !returning))
+            return;
+        const source = entering ? discoveryView.item : rackView.item;
+        if (!source)
+            return;
+        const supplies = rackForm.tray.concat(rackForm.state.slots.filter(Boolean));
+        pendingCards = supplies.map(supply => ({supply: supply, from: source.cardRect(supply, cardTransition)}));
+    }
+
+    function finishPageChange() {
+        if (pendingCards.length === 0)
+            return;
+        const generation = transitionGeneration;
+        Qt.callLater(function() {
+            if (generation !== root.transitionGeneration || !root.wizard.motionEnabled)
+                return;
+            const entering = root.wizard.page === "rack";
+            const target = entering ? rackView.item : discoveryView.item;
+            if (target) {
+                cardTransition.play(root.pendingCards.map((entry, index) => ({
+                    supply: entry.supply,
+                    from: entry.from,
+                    to: target.cardRect(entry.supply, cardTransition),
+                    tilt: (index % 2 ? -1 : 1) * (entering ? 14 : 10)
+                })));
+            }
+            root.pendingCards = [];
+        });
+    }
+
+    Connections {
+        target: root.wizard
+        ignoreUnknownSignals: true
+        function onPageLeaving(previous, next) { root.captureCards(previous, next); }
+        function onPageChanged() { root.finishPageChange(); }
+    }
+    WizardCardTransition {
+        id: cardTransition
+        anchors.fill: parent
+        tokens: root.tokens
+        motionEnabled: root.wizard.motionEnabled
+    }
+
     Welcome {
         anchors.fill: parent
         visible: root.wizard.page === "welcome"
@@ -24,6 +76,7 @@ ApplicationWindow {
         motionEnabled: root.wizard.motionEnabled
     }
     Loader {
+        id: discoveryView
         anchors.fill: parent
         active: root.wizard.page === "discovery"
         sourceComponent: DeviceDiscovery {
@@ -33,6 +86,7 @@ ApplicationWindow {
         }
     }
     Loader {
+        id: rackView
         anchors.fill: parent
         active: root.wizard.page === "rack"
         sourceComponent: RackOverview { form: root.rackForm; theme: root.tokens }

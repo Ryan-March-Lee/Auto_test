@@ -10,6 +10,15 @@ Rectangle {
     property bool motionEnabled: false
     color: theme.canvas
 
+    function cardRect(supply: string, destination: Item): rect {
+        for (let i = 0; i < list.count; ++i) {
+            const card = list.itemAtIndex(i) as DiscoveryCard;
+            if (card && card.code === supply)
+                return card.mapToItem(destination, Qt.rect(0, 0, card.width, card.height));
+        }
+        return Qt.rect(root.width / 2 - 43, root.height / 2 - 58, 86, 116);
+    }
+
     ColumnLayout {
         width: Math.max(0, Math.min(root.theme.contentWidth, root.width - 36))
         x: (root.width - width) / 2
@@ -112,7 +121,9 @@ Rectangle {
             spacing: 6
             clip: true
             ScrollBar.vertical: ScrollBar {}
-            delegate: CheckDelegate {
+            delegate: DiscoveryCard { width: list.width - 12 }
+        }
+        component DiscoveryCard: CheckDelegate {
                 id: card
                 required property string key
                 required property string code
@@ -123,7 +134,6 @@ Rectangle {
                 required property url picture
                 required property bool selectable
                 required property bool selected
-                width: list.width - 12
                 checked: selected
                 checkable: selectable
                 hoverEnabled: true
@@ -158,7 +168,6 @@ Rectangle {
                         }
                     }
                 }
-            }
         }
         RowLayout {
             Layout.fillWidth: true

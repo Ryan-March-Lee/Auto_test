@@ -78,7 +78,7 @@ from .device_cards import (
     instrument_picture_path,
 )
 from .instrument_discovery_panel import role_label
-from .rack_layout import configured_power_supply_ids
+from .rack_layout import configured_power_supply_ids, move_rack_supply, valid_rack_slots
 from .theme import (
     CARD_RADIUS,
     PAGE_CONTENT_MAX_WIDTH,
@@ -626,26 +626,7 @@ class _RackBoard(QWidget):
         只接受本页电源与合法且不重复的格位；未给出的电源留在托盘里。调用方通常
         已经用 :func:`presentation.qt.rack_layout.normalize_rack_slots` 补过位。
         """
-        cleaned: dict[str, int] = {}
-        used: set[int] = set()
-        if isinstance(assignments, Mapping):
-            for raw_id, raw_index in assignments.items():
-                supply_id = str(raw_id or "").strip()
-                if (
-                    not supply_id
-                    or supply_id not in self._power_ids
-                    or supply_id in cleaned
-                    or isinstance(raw_index, bool)
-                ):
-                    continue
-                try:
-                    index = int(raw_index)
-                except (TypeError, ValueError):
-                    continue
-                if 0 <= index < _SLOT_COUNT and index not in used:
-                    cleaned[supply_id] = index
-                    used.add(index)
-        self._slot_of = cleaned
+        self._slot_of = valid_rack_slots(assignments, self._power_ids)
         self._notify_state()
         self.update()
 
@@ -666,16 +647,9 @@ class _RackBoard(QWidget):
         index = int(slot_index)
         if not 0 <= index < _SLOT_COUNT:
             raise ValueError(f"格位下标必须在 0..{_SLOT_COUNT - 1}：{slot_index!r}")
-        previous = self._slot_of.get(supply_id)
-        if previous == index:
+        if self._slot_of.get(supply_id) == index:
             return
-        occupant = self._occupant(index)
-        if occupant is not None:
-            if previous is None:
-                self._slot_of.pop(occupant, None)
-            else:
-                self._slot_of[occupant] = previous
-        self._slot_of[supply_id] = index
+        move_rack_supply(self._slot_of, supply_id, index)
         self._notify_state()
         self.update()
 

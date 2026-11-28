@@ -7,6 +7,7 @@ ApplicationWindow {
     required property var wizard
     required property var welcomeForm
     required property var discoveryForm
+    required property var rackForm
     required property var tokens
     objectName: "configurationWindow"
     title: "PA自动测试系统 v1.0"
@@ -28,6 +29,11 @@ ApplicationWindow {
             theme: root.tokens
             motionEnabled: root.wizard.motionEnabled
         }
+    }
+    Loader {
+        anchors.fill: parent
+        active: root.wizard.page === "rack"
+        sourceComponent: RackOverview { form: root.rackForm; theme: root.tokens }
     }
     MeasurementButton {
         objectName: "wizardMotion"

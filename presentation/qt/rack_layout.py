@@ -62,7 +62,24 @@ def normalize_rack_slots(
     仍应能加载配置，只是排布退回默认。
     """
     ids = _ordered_ids(supply_ids)
-    known = set(ids)
+    slot_of = valid_rack_slots(assignments, ids)
+    used = set(slot_of.values())
+    next_slot = 0
+    for supply_id in ids:
+        if supply_id in slot_of:
+            continue
+        while next_slot in used:
+            next_slot += 1
+        if next_slot >= SLOT_COUNT:
+            break
+        slot_of[supply_id] = next_slot
+        used.add(next_slot)
+    return {supply_id: slot_of[supply_id] for supply_id in ids if supply_id in slot_of}
+
+
+def valid_rack_slots(assignments: Any, supply_ids: Iterable[str]) -> dict[str, int]:
+    """Keep explicit valid placements; leave other supplies in the tray."""
+    known = set(supply_ids)
     slot_of: dict[str, int] = {}
     used: set[int] = set()
     if isinstance(assignments, Mapping):
@@ -81,17 +98,24 @@ def normalize_rack_slots(
             slot_of[supply_id] = index
             used.add(index)
 
-    next_slot = 0
-    for supply_id in ids:
-        if supply_id in slot_of:
-            continue
-        while next_slot in used:
-            next_slot += 1
-        if next_slot >= SLOT_COUNT:
-            break
-        slot_of[supply_id] = next_slot
-        used.add(next_slot)
-    return {supply_id: slot_of[supply_id] for supply_id in ids if supply_id in slot_of}
+    return slot_of
+
+
+def move_rack_supply(slots: dict[str, int], supply_id: str, target: int) -> None:
+    """Swap occupied slots or return the displaced supply to the tray."""
+    previous = slots.get(supply_id)
+    if target == previous:
+        return
+    if target < 0:
+        slots.pop(supply_id, None)
+        return
+    occupant = next((key for key, index in slots.items() if index == target), None)
+    if occupant is not None:
+        if previous is None:
+            slots.pop(occupant)
+        else:
+            slots[occupant] = previous
+    slots[supply_id] = target
 
 
 def _ordered_ids(supply_ids: Iterable[str]) -> list[str]:

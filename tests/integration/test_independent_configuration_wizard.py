@@ -10,8 +10,9 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
-from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QGuiApplication
+from PySide6.QtTest import QTest
 
 from infrastructure.filesystem.paths import PathService
 from presentation.qt.quick.configuration_window import build_configuration_window
@@ -109,3 +110,33 @@ class IndependentWizardTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(self.wizard.discovery.rowCount(), 0)
         self.assertTrue(self.wizard.discovery.state["ready"])
+
+    def test_rack_drag_click_and_rebuild(self):
+        self.click("welcomeWithoutDriver")
+        click_quick_control(self.window, "discoveryScan")
+        self.assertTrue(self.wizard.discovery.worker.wait(5000))
+        self.app.processEvents()
+        self.click("discoverySelectAll")
+        self.click("discoveryApply")
+
+        def center(name):
+            item = quick_control(self.window, name)
+            return item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint()
+
+        def drag(end):
+            start = center("tray_DP8B1519")
+            QTest.mousePress(self.window, Qt.MouseButton.LeftButton, pos=start)
+            QTest.mouseMove(self.window, (start + end) / 2)
+            QTest.mouseMove(self.window, end)
+            QTest.mouseRelease(self.window, Qt.MouseButton.LeftButton, pos=end)
+            self.app.processEvents()
+
+        drag(QPoint(2, 2))
+        self.assertEqual(self.wizard.rack.slots(), {})
+        drag(center("rackSlot4"))
+        self.click("tray_DP8B0885")
+        self.click("rackSlot6")
+        self.assertEqual(self.wizard.rack.slots(), {"DP8B1519": 4, "DP8B0885": 6})
+        self.click("rackBack")
+        self.click("discoveryApply")
+        self.assertEqual(self.wizard.rack.slots(), {})

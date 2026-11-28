@@ -142,7 +142,12 @@ Rectangle {
         }
         RowLayout {
             Layout.fillWidth: true
-            MeasurementButton { theme: root.theme; text: "上一步"; onClicked: root.form.request("back") }
+            MeasurementButton {
+                objectName: "rackBack"
+                theme: root.theme
+                text: "上一步"
+                onClicked: root.form.request("back")
+            }
             MeasurementButton {
                 theme: root.theme
                 text: "退回托盘"

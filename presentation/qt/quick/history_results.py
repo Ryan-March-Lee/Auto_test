@@ -49,6 +49,7 @@ class _HistoryAdapter(QObject):
         self._rows = []
         self._selected_index = -1
         self._empty_text = "尚无历史结果：测量完成归档后结果会出现在这里。"
+        self._error = ""
 
     @Property("QVariantList", notify=changed)
     def rows(self): return self._rows
@@ -65,8 +66,12 @@ class _HistoryAdapter(QObject):
     @Property(str, notify=changed)
     def emptyText(self): return self._empty_text
 
+    @Property(str, notify=changed)
+    def errorText(self): return self._error
+
     @Slot()
     def refresh(self):
+        self._error = ""
         try:
             rows = self.parent().history.reload()
         except (OSError, ValueError, RuntimeError) as error:
@@ -87,6 +92,7 @@ class _HistoryAdapter(QObject):
 
     @Slot(int)
     def select(self, index):
+        self._error = ""
         self._selected_index = index if 0 <= index < len(self._rows) else -1
         self.parent().history.select(self._selected_index)
         self.changed.emit()
@@ -100,5 +106,5 @@ class _HistoryAdapter(QObject):
     def cancel(self): self.cancel_requested.emit()
 
     def set_error(self, message):
-        self._empty_text = message
+        self._error = message
         self.changed.emit()

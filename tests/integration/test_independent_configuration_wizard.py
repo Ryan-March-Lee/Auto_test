@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
@@ -18,6 +19,8 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
 
 from application.run_stages import RunStageRecorder
+from application.dto import AmplifierFrequencyResult, AmplifierMeasurementResult
+from application.ports.gui_data_service import LoadedResultDto, ResultFileDto
 from domain.instruments.models import InstrumentIdentity
 from infrastructure.discovery.instrument_discovery import SCAN_MODE_SIMULATED, build_scanner
 from infrastructure.filesystem.paths import MockDataPathService, PathService
@@ -556,6 +559,56 @@ class IndependentWizardTests(unittest.TestCase):
                 self.assertIs(coordinator.instrument_ctrl, port)
                 self.assertEqual(port.close_calls, 0)
                 self.wizard.returnToWelcome()
+
+    def test_history_selection_groups_by_type_and_preserves_loaded_result_on_error(self):
+        self.enter_mock_measurement()
+        self.wizard.motionEnabled = False
+        workspace = self.wizard.workspace
+        coordinator = self.wizard.coordinator
+        workspace.navigate("visualization")
+        view = workspace.history
+        run = coordinator.prepared_run
+        amplifier = workspace.amplifier_page
+        calibration = (amplifier.cable_loss_selection, amplifier.driver_mapping_selection)
+        rows = [
+            ResultFileDto(key, key + ".json", kind, datetime(2026, 10, day))
+            for key, kind, day in (("current", "功放", 3), ("broken", "线损", 2), ("older", "功放", 1))
+        ]
+        result = AmplifierMeasurementResult(run_id=run.run_id, frequencies=(
+            AmplifierFrequencyResult(frequency_ghz="4.8", sweep_data={"input_power_dut": [-20]}),
+        ))
+        view.history.query = SimpleNamespace(
+            list_results=lambda: rows,
+            load=lambda key: LoadedResultDto(key, key + ".json", result) if key != "broken" else self.missing_history(),
+        )
+        self.click("historyChoose")
+        self.assertEqual([row["group"] for row in view.rows], ["功放", "", "线损"])
+        self.assertEqual([row["filename"] for row in view.rows], ["current.json", "older.json", "broken.json"])
+        self.click("historyRow1")
+        self.click("historyLoad")
+        self.assertEqual(view.history.loaded.result_id, "older")
+        self.assertEqual(self.visible_control("historyLoadedName").property("text"), "older.json")
+        self.click("historyChoose")
+        self.click("historyRow2")
+        self.click("historyLoad")
+        self.assertIn("读取失败", self.visible_control("historyPickerError").property("text"))
+        workspace.navigate("cable_loss")
+        self.assertEqual(workspace.stage, "visualization")
+        self.click("historyCancel")
+        self.click("historyChoose")
+        view.history.query.list_results = self.missing_history
+        view.refresh()
+        self.assertFalse(view.hasSelection)
+        self.assertEqual(view.rows, [])
+        self.assertIn("读取历史结果失败", view.errorText)
+        self.click("historyCancel")
+        self.assertEqual(view.history.loaded.result_id, "older")
+        self.assertIs(coordinator.prepared_run, run)
+        self.assertEqual((amplifier.cable_loss_selection, amplifier.driver_mapping_selection), calibration)
+
+    @staticmethod
+    def missing_history():
+        raise FileNotFoundError("读取失败")
 
     def test_switching_stages_during_measurement_preserves_worker_and_subscriptions(self):
         with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: QTest.qSleep(30)):

@@ -48,6 +48,12 @@ ColumnLayout {
             objectName: "measurementStageContent"
             width: parent.width
             height: parent.height
+            Loader {
+                anchors.fill: parent
+                anchors.margins: 12
+                active: root.workspace.stage === "visualization"
+                sourceComponent: HistoryWorkspace { history: root.workspace.history; theme: root.theme }
+            }
             Repeater {
                 model: root.workspace.sessions
                 delegate: Loader {

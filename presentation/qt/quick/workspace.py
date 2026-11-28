@@ -16,6 +16,7 @@ from ..stage_result_selection import (
     load_driver_mapping_cable_loss,
 )
 from ..workspace_state import WorkspaceRunState
+from .history_session import HistorySession
 from .measurement_session import AmplifierSession, CableLossSession, DriverMappingSession
 from .stage_result_picker import PickerAdapter
 from .stage_rail import StageRailAdapter, stage_rail_theme
@@ -46,9 +47,8 @@ class Workspace(QObject):
         self.wizard = wizard
         self.coordinator = wizard.coordinator
         self.controller = self.coordinator.controller
-        self._stages = {stage.key: stage for stage in MEASUREMENT_STAGES if stage.kind is not None}
+        self._stages = {stage.key: stage for stage in MEASUREMENT_STAGES}
         self._rail = StageRailAdapter(MEASUREMENT_STAGES, self)
-        self._rail.set_stage_enabled("visualization", False)
         self._rail.set_stage_enabled("driver_mapping", False)
         self._rail.stage_selected.connect(self.navigate)
         self._rail_theme = stage_rail_theme()
@@ -71,6 +71,12 @@ class Workspace(QObject):
         self._picker.selection_cancelled.connect(self._result_cancelled)
         self._pending_result = None
         self._calibration_open = False
+        self._history = HistorySession(
+            self.coordinator.gui_data_service.results, parent=self,
+            can_open=lambda: (self._stage == "visualization" and not self.dialog_blocked()
+                              and not self.controller.is_busy),
+            log=wizard.add_log_message,
+        )
         self.controller.signals.state_changed.connect(self._observe_state)
         for session in self._sessions.values():
             session.bind_controller(self.controller)
@@ -91,6 +97,7 @@ class Workspace(QObject):
     railTheme = Property("QVariantMap", lambda self: self._rail_theme, constant=True)
     wiring = Property(QObject, lambda self: self._wiring, constant=True)
     picker = Property(QObject, lambda self: self._picker, constant=True)
+    history = Property(QObject, lambda self: self._history, constant=True)
     session = Property(QObject, lambda self: self._sessions.get(self._stage), notify=changed)
     sessions = Property("QVariantList", lambda self: list(self._sessions.values()), constant=True)
     calibrationOpen = Property(bool, lambda self: self._calibration_open, notify=calibrationChanged)
@@ -101,7 +108,7 @@ class Workspace(QObject):
 
     def dialog_blocked(self):
         return (self.closing or self.wizard.closeConfirmationOpen or self._wiring.dialogOpen
-                or self._pending_result is not None or self._calibration_open)
+                 or self._pending_result is not None or self._calibration_open or self._history.pickerOpen)
 
     def add_log_message(self, message):
         self.wizard.add_log_message(message)
@@ -149,6 +156,7 @@ class Workspace(QObject):
 
     def release_sessions(self):
         self._pending_result = None
+        self._history.cancel()
         for session in self._sessions.values():
             session.close()
 
@@ -190,9 +198,9 @@ class Workspace(QObject):
         if self.coordinator.measurement_session_ready() and run is not None:
             try:
                 manifest = run.run_repository.load_manifest(run.run_id)
-                blocks = {key: stage_start_block_reason(manifest, key) for key in self._stages}
+                blocks = {key: stage_start_block_reason(manifest, key) for key in self._sessions}
             except (OSError, ValueError) as error:
-                blocks = dict.fromkeys(self._stages, f"无法确认测量阶段状态：{error}")
+                blocks = dict.fromkeys(self._sessions, f"无法确认测量阶段状态：{error}")
         self._start_blocks = blocks
 
     def reset(self, run_id=None):
@@ -248,6 +256,8 @@ class Workspace(QObject):
         previous = self._stages.get(self._stage)
         current = self._stages.get(self.wizard.page)
         self._stage = current.key if current else ""
+        if self._stage != "visualization":
+            self._history.cancel()
         self._rail.set_host_visible(self.active)
         self._rail.set_animations_enabled(self.canAnimate)
         self._rail.set_current(self._stage or None)

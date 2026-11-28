@@ -5,6 +5,7 @@ import math
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
 from application.run_stages import stage_start_block_reason
+from ..composition import build_gui_data_service
 from ..measurement_state import MeasurementStatus
 from ..measurement_stage import MEASUREMENT_STAGES
 from ..measurement_workspace import mode_text
@@ -71,6 +72,7 @@ class Workspace(QObject):
         self._picker.selection_cancelled.connect(self._result_cancelled)
         self._pending_result = None
         self._calibration_open = False
+        self._simulation_history_services = None
         self._history = HistorySession(
             self.coordinator.gui_data_service.results,
             reports=self.coordinator.gui_data_service.run_history,
@@ -208,6 +210,15 @@ class Workspace(QObject):
 
     def reset(self, run_id=None):
         self._pending_result = None
+        if self.coordinator.is_simulated_run_active():
+            if self._simulation_history_services is None:
+                paths = self.coordinator.paths
+                self._simulation_history_services = build_gui_data_service(
+                    paths.simulation_paths, runs_root=paths.simulation_runs_root,
+                )
+            self._history.use_services(self._simulation_history_services)
+        else:
+            self._history.use_services(self.coordinator.gui_data_service)
         self._stage_statuses.clear()
         self._start_blocks.clear()
         self.invalidate_wiring()

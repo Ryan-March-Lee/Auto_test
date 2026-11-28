@@ -29,7 +29,9 @@ from application.dto.run_history import ResultReportLocation, ResultReportState
 from application.export_service import ResultExportUseCase
 from domain.instruments.models import InstrumentIdentity
 from infrastructure.discovery.instrument_discovery import SCAN_MODE_NETWORK, SCAN_MODE_SIMULATED, build_scanner
+from infrastructure.filesystem.line_endings import canonical_file_sha256
 from infrastructure.filesystem.paths import MockDataPathService, PathService
+from domain.run.models import StageStatus
 from presentation.qt.application_coordinator import RunFlowState
 from presentation.qt.config_projection import DEFAULT_POWER_ON_DELAY_S
 from presentation.qt.config_projection import ConfigBackfillError
@@ -583,10 +585,7 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertEqual(wizard.page, "test")
         self.assertFalse(wizard.test.state["driver"])
 
-    def test_new_configuration_and_legacy_snapshot_round_trip_without_resubmission(self):
-        wizard = self.wizard
-        wizard.motionEnabled = False
-        coordinator = wizard.coordinator
+    def install_scripted_discovery(self, *, formal_binding=False):
         registry = migrated_registry()
         registry.upsert(InstrumentIdentity.from_idn(SMW_IDN), role="signal_generator")
         registry.upsert(InstrumentIdentity.from_idn(CEYEAR_IDN), role="spectrum_analyzer")
@@ -596,9 +595,16 @@ class IndependentWizardTests(unittest.TestCase):
             ("192.168.1.102", 5555): DP832A_IDN,
         })
         scan = scanner.scan
-        # The connection double needs a formal binding, but discovery still uses scripted responses.
-        scanner.scan = lambda *args, **kwargs: replace(scan(*args, **kwargs), mode=SCAN_MODE_NETWORK)
-        wizard.discovery.scanner_factory = lambda _mode: scanner
+        if formal_binding:
+            # The connection double requires a formal binding; the probe still uses scripted responses.
+            scanner.scan = lambda *args, **kwargs: replace(scan(*args, **kwargs), mode=SCAN_MODE_NETWORK)
+        self.wizard.discovery.scanner_factory = lambda _mode: scanner
+
+    def test_new_configuration_and_legacy_snapshot_round_trip_without_resubmission(self):
+        wizard = self.wizard
+        wizard.motionEnabled = False
+        coordinator = wizard.coordinator
+        self.install_scripted_discovery(formal_binding=True)
         self.configure_new_no_driver_run()
         repository = coordinator.configuration_snapshots
         repository.save("Legacy", _fully_valid_gui_config())
@@ -868,6 +874,8 @@ class IndependentWizardTests(unittest.TestCase):
             self.click("rejectWiring")
             self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=5000))
             self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
+            self.assertIs(run.run_repository.load_manifest(run.run_id).stages["cable_loss"].status,
+                          StageStatus.CANCELLED)
             session = workspace.cable_loss_page
             self.assertTrue(session.result["frequencies"])
             self.assertEqual(session.result["metrics"][-1]["value"], "—")
@@ -878,9 +886,10 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertEqual(session.console["runId"], run_id)
             self.assertEqual(session.console["checks"][0]["state"], "ready")
 
-    def enter_mock_measurement(self):
+    def enter_mock_measurement(self, *, bundled_data=True):
         coordinator = self.wizard.coordinator
-        coordinator._mock_paths = MockDataPathService(Path(__file__).resolve().parents[2])
+        if bundled_data:
+            coordinator._mock_paths = MockDataPathService(Path(__file__).resolve().parents[2])
         self.click("welcomeLoadSnapshot")
         index = next(i for i, entry in enumerate(self.wizard.snapshots.entries) if entry["name"] == "Mock")
         self.click(f"snapshotRow{index}")
@@ -889,6 +898,99 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertEqual(self.wizard.page, "cable_loss", self.wizard.message)
         self.app.processEvents()
         return coordinator.controller
+
+    def install_no_driver_readings(self, root, configuration):
+        source = Path(__file__).resolve().parents[2] / "mock_data"
+        shutil.copytree(source, root / "mock_data")
+        for stage in ("cable_loss", "driver_mapping", "amplifier"):
+            folder = root / "mock_data" / stage
+            scenario_path = folder / "scenario.json"
+            scenario = json.loads(scenario_path.read_text(encoding="utf-8"))
+            scenario["source_config"]["driver_enabled"] = False
+            scenario["source_config"]["driver_estimated_gain_db"] = configuration["driver_mode"]["estimated_gain_db"]
+            scenario["source_config"]["driver_max_input_power_dbm"] = configuration["driver_mode"]["max_input_power"]
+            scenario_path.write_text(json.dumps(scenario, ensure_ascii=False), encoding="utf-8")
+            readings_path = folder / "readings.json"
+            readings = json.loads(readings_path.read_text(encoding="utf-8"))
+            readings["source"]["scenario_sha256"] = canonical_file_sha256(scenario_path)
+            if stage == "amplifier":
+                readings["source"].update(driver_mapping_result=None, driver_mapping_sha256=None)
+                # Direct drive uses a different source-power range. Supply synthetic
+                # readings with a linear region followed by compression in that range.
+                for bucket in readings["payload"]["frequencies"].values():
+                    point = bucket["points"][0]
+                    bucket["points"] = [dict(point, sg_power_dbm=power, raw_output_dbm=output)
+                                        for power, output in ((-30, -43), (0, -13), (10, -16))]
+            readings_path.write_text(json.dumps(readings, ensure_ascii=False), encoding="utf-8")
+
+    def test_no_driver_simulation_archives_completed_results_without_exposing_stopped_results(self):
+        wizard = self.wizard
+        wizard.motionEnabled = False
+        coordinator = wizard.coordinator
+        root = coordinator.paths.project_root
+        # Start a new configuration with the bundled test grid, then save it as a
+        # Mock snapshot matched by the test-only direct-drive readings.
+        shutil.copy2(root / "config.mock.json", coordinator.paths.config_file)
+        self.install_scripted_discovery()
+        self.configure_new_no_driver_run()
+        self.click("configurationSave")
+        wizard.snapshot_name.submit("Mock")
+        snapshot = coordinator.last_configuration_snapshot
+        self.assertIsNotNone(snapshot, (wizard.message, wizard.test.state["error"]))
+        self.install_no_driver_readings(root, coordinator.config)
+        wizard.returnToWelcome()
+        with (patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: None),
+              patch("infrastructure.persistence.stage_artifact_repository._default_report_plots", return_value=({}, ())),
+              patch.object(coordinator, "_instrument_worker_factory", side_effect=AssertionError("仿真不得连接仪器"))):
+            controller = self.enter_mock_measurement(bundled_data=False)
+            run = coordinator.prepared_run
+            self.assertTrue(run.run_directory.is_relative_to(coordinator.paths.simulation_runs_root))
+            workspace = wizard.workspace
+            workspace.navigate("driver_mapping")
+            self.assertEqual(workspace.stage, "cable_loss")
+            self.click("startCableLoss")
+            self.wait_for_wiring("路径 1")
+            self.click("acceptWiring")
+            self.wait_for_wiring("路径 2")
+            self.click("rejectWiring")
+            self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=5000))
+            self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
+            workspace.navigate("visualization")
+            view = workspace.history
+            view.openPicker()
+            self.assertEqual(view.rows, [])
+            view.cancel()
+            wizard.returnToWelcome()
+            controller = self.enter_mock_measurement(bundled_data=False)
+            previous_run = run
+            run = coordinator.prepared_run
+            self.assertNotEqual(run.run_id, previous_run.run_id)
+            cable = self.run_cable_loss(controller)
+            workspace.navigate("amplifier")
+            amplifier = workspace.amplifier_page
+            self.assertEqual(amplifier.cable_loss_selection.path, cable.result_reference["archive_path"])
+            self.assertIsNone(amplifier.driver_mapping_selection)
+            self.click("startCableLoss")
+            self.wait_for_wiring("主功放")
+            self.click("acceptWiring")
+            completed = self.finish_measurement(controller)
+            manifest = run.run_repository.load_manifest(run.run_id)
+            self.assertIs(manifest.stages["driver_mapping"].status, StageStatus.SKIPPED)
+            self.assertIsNone(manifest.stages["driver_mapping"].result)
+            self.assertIs(manifest.stages["amplifier"].status, StageStatus.COMPLETED)
+            workspace.navigate("visualization")
+            view.openPicker()
+            archive = Path(completed.result_reference["archive_path"])
+            self.assertTrue(archive.is_file())
+            self.assertEqual({row["filename"] for row in view.rows},
+                             {archive.name, Path(cable.result_reference["archive_path"]).name})
+            view.select(next(i for i, row in enumerate(view.rows) if row["filename"] == archive.name))
+            view.loadSelected()
+            self.assertEqual(view.history.loaded.result.measurement_id, completed.measurement_id)
+            self.assertEqual(coordinator.gui_data_service.results.list_results(), [])
+            wizard.returnToWelcome()
+            self.assertIs(view.history.query, coordinator.gui_data_service.results)
+            self.assertIsNone(view.history.loaded)
 
     def wait_for_wiring(self, title):
         wiring = self.wizard.workspace.wiring

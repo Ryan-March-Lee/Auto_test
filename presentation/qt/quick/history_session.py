@@ -53,6 +53,20 @@ class HistorySession(QObject):
     plot = Property(QObject, lambda self: self._plot, constant=True)
     feedback = Property(str, lambda self: self._feedback, notify=feedbackChanged)
 
+    def use_services(self, services):
+        if self.history.query is services.results:
+            return
+        self.cancel()
+        self.cancelExport()
+        self.history = HistoryViewModel(services.results)
+        self._reports = services.run_history
+        self._exports = services.export_requests
+        self._set_feedback("")
+        self._plot.adapter.set_frequency_navigation((), -1, False)
+        self._plot.clear_plots()
+        self.frequencyChanged.emit()
+        self.changed.emit()
+
     @Property(str, notify=frequencyChanged)
     def frequencyText(self):
         frequency = self.history.current_frequency

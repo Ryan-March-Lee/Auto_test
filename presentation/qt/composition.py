@@ -79,12 +79,13 @@ def build_configuration_template_loader(
 
 
 def build_gui_data_service(
-    paths: PathService | None = None, *, config_path: Path | None = None
+    paths: PathService | None = None, *, config_path: Path | None = None,
+    runs_root: Path | None = None,
 ) -> GuiDataService:
     paths = paths or DEFAULT_PATHS
     # 历史查看/导出只注入运行目录历史：旧全局兼容副本已退役，正式测量结果仓储
     # 不进入 GUI 数据服务，从依赖关系上保证历史数据不会成为新运行的输入。
-    runs = RunRepository(paths=paths)
+    runs = RunRepository(root=runs_root, paths=paths)
     run_history = FileRunHistoryRepository(runs=runs)
     query = ResultQueryAdapter(
         paths,

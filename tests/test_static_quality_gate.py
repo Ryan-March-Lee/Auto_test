@@ -840,8 +840,12 @@ class RunFlowEntryGateTests(unittest.TestCase):
         )
 
 
-    def test_only_the_window_opens_the_finalization_transaction(self):
-        """事务入口只允许由主窗口调用；第二个调用文件就是第二个提交端口入口。"""
+    def test_only_window_assemblies_open_the_finalization_transaction(self):
+        """两种装配互斥，均须经同一个协调器的待提交运行与端口事务。"""
+        expected = {
+            "presentation/qt/main_window.py",
+            "presentation/qt/quick/configuration_window.py",
+        }
         entry_names = set(SINGLE_FINALIZATION_ENTRY_NAMES)
         callers: dict[str, set[str]] = {}
         for path in _production_sources():
@@ -850,14 +854,13 @@ class RunFlowEntryGateTests(unittest.TestCase):
         problems = []
         for name in SINGLE_FINALIZATION_ENTRY_NAMES:
             actual = callers.get(name, set())
-            if actual == {"presentation/qt/main_window.py"}:
+            if actual == expected:
                 continue
             problems.append(f"{name} 的调用文件为 {sorted(actual)}")
         self.assertEqual(
             problems,
             [],
-            "最终化/提交/失败补偿只能由主窗口转发到协调器；出现第二个调用入口时"
-            "必须先在评审中说明为什么它不会绕过待提交运行与端口事务: "
+            "最终化/提交/失败补偿只能由登记的窗口装配转发到协调器: "
             + "; ".join(problems),
         )
 

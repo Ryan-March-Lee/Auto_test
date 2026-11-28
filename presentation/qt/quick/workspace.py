@@ -10,6 +10,7 @@ from ..stage_result_selection import (
     backfill_simulated_calibration,
     load_amplifier_cable_loss,
     load_amplifier_driver_mapping,
+    load_cable_loss_result,
     load_driver_mapping_cable_loss,
 )
 from ..workspace_state import WorkspaceRunState
@@ -23,6 +24,7 @@ from .wiring import Wiring
 
 
 _RESULT_PICKERS = {
+    "cable_loss": ("选择线损测量结果", "cable_loss_results_dir", load_cable_loss_result),
     "driver_cable_loss": ("选择驱动映射使用的线损测量结果", "cable_loss_results_dir",
                           load_driver_mapping_cable_loss),
     "amplifier_cable_loss": ("选择主功放使用的线损测量结果", "cable_loss_results_dir",

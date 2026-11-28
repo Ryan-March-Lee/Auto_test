@@ -243,7 +243,7 @@ class CableLossSession(MeasurementSession):
         return "确认线损路径 1 接线"
 
     def load(self):
-        pass
+        self.workspace.choose_result("cable_loss")
 
     def _waiting(self, worker):
         state = self.controller.state
@@ -310,6 +310,19 @@ class CableLossSession(MeasurementSession):
         for row in rows:
             self._points.store(row)
         self.flush_results()
+
+    def show_loaded_result(self, reference, *, filename):
+        rows = cable_loss_rows(reference.value) if reference.kind is self.kind else None
+        if rows is None:
+            self._error_callback("线损测量结果不是正式结果模型，无法显示")
+            return
+        self.clear_results()
+        self._clear_archival_summary()
+        for row in rows:
+            self._points.store(row)
+        self._source = f"来源文件：{filename}"
+        self.flush_results()
+        self._log_callback(f"已加载线损测量结果，共 {len(self._points.points)} 个频点")
 
     def clear_results(self):
         self._result_timer.stop()

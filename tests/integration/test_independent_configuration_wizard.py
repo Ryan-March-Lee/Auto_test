@@ -785,6 +785,28 @@ class IndependentWizardTests(unittest.TestCase):
         finally:
             controller._state = ControllerState()
 
+    def test_load_cable_result_preserves_selection_on_cancel_and_clears_source_at_start(self):
+        with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: None):
+            controller = self.enter_mock_measurement()
+            result = self.run_cable_loss(controller)
+            session = self.wizard.workspace.session
+            with patch.object(self.wizard.workspace.picker, "open"):
+                self.click("loadCableLoss")
+                self.pick_measurement_file(result.result_reference["archive_path"])
+                projected = session.result
+                self.assertIn(Path(result.result_reference["archive_path"]).name, projected["source"])
+                self.click("loadCableLoss")
+                self.pick_measurement_file()
+                self.assertEqual(session.result, projected)
+            # The completed stage cannot be restarted in the same run. Exercise the
+            # display reset with an accepted start instead of weakening that contract.
+            with patch.object(controller, "start_cable_loss", return_value=True):
+                self.click("startCableLoss")
+                self.wait_for_wiring("路径 1")
+                self.click("acceptWiring")
+                self.assertEqual(session.result["source"], "")
+                self.assertFalse(session.result["frequencies"])
+
     def test_cancel_queued_connection_and_retry_cleanup(self):
         coordinator = self.open_saved_test_configuration()
 

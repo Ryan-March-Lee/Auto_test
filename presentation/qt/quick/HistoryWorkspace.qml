@@ -20,6 +20,23 @@ Item {
                 text: qsTr("加载历史结果")
                 onClicked: root.history.openPicker()
             }
+            MeasurementButton {
+                objectName: "historyOpenReport"
+                Layout.fillWidth: true
+                theme: root.theme
+                text: qsTr("打开测试报告")
+                enabled: root.history.loadedName.length > 0
+                onClicked: root.history.openReport()
+            }
+            Label {
+                objectName: "historyFeedback"
+                Layout.fillWidth: true
+                text: root.history.feedback
+                visible: text.length > 0
+                textFormat: Text.PlainText
+                wrapMode: Text.WrapAnywhere
+                color: root.theme.text_secondary
+            }
         }
         ColumnLayout {
             Layout.fillWidth: true

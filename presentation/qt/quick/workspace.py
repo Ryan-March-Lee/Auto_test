@@ -72,7 +72,8 @@ class Workspace(QObject):
         self._pending_result = None
         self._calibration_open = False
         self._history = HistorySession(
-            self.coordinator.gui_data_service.results, parent=self,
+            self.coordinator.gui_data_service.results,
+            reports=self.coordinator.gui_data_service.run_history, parent=self,
             can_open=lambda: (self._stage == "visualization" and not self.dialog_blocked()
                               and not self.controller.is_busy),
             log=wizard.add_log_message,

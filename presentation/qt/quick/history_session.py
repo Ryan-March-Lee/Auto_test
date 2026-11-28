@@ -1,8 +1,10 @@
 """Read-only history projection for the independent workbench."""
 
-from PySide6.QtCore import QObject, Property, Signal, Slot
+from PySide6.QtCore import QObject, Property, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices
 
 from application.dto import CableLossMeasurementResult
+from application.dto.run_history import ResultReportState
 from ..history_view_model import HistoryViewModel
 from ..realtime_plot import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS, compression_target_bands
 from .plot import QuickPlot
@@ -14,12 +16,15 @@ class HistorySession(QObject):
     pickerChanged = Signal()
     changed = Signal()
     frequencyChanged = Signal()
+    feedbackChanged = Signal()
 
-    def __init__(self, query, *, parent, can_open, log):
+    def __init__(self, query, *, reports, parent, can_open, log):
         super().__init__(parent)
         self.history = HistoryViewModel(query)
         self._can_open = can_open
         self._log = log
+        self._reports = reports
+        self._feedback = ""
         self._picker_open = False
         self._rows = []
         self._indices = []
@@ -40,6 +45,7 @@ class HistorySession(QObject):
     errorText = Property(str, lambda self: self._error, notify=selectionChanged)
     loadedName = Property(str, lambda self: self.history.loaded.filename if self.history.loaded else "", notify=changed)
     plot = Property(QObject, lambda self: self._plot, constant=True)
+    feedback = Property(str, lambda self: self._feedback, notify=feedbackChanged)
 
     @Property(str, notify=frequencyChanged)
     def frequencyText(self):
@@ -103,6 +109,7 @@ class HistorySession(QObject):
             self._selection_error(f"加载历史结果失败：{error}")
             return
         self.cancel()
+        self._set_feedback("")
         if isinstance(result.result, CableLossMeasurementResult):
             panels = CABLE_LOSS_PANELS
         else:
@@ -112,6 +119,29 @@ class HistorySession(QObject):
         self._update_frequency()
         self.changed.emit()
         self._log(f"已加载{result.label}数据：{result.filename}（结果 {result.result_id}）")
+
+    def _set_feedback(self, text):
+        self._feedback = text
+        self.feedbackChanged.emit()
+        if text:
+            self._log(text)
+
+    @Slot()
+    def openReport(self):
+        loaded = self.history.loaded
+        if loaded is None or not self._can_open():
+            return
+        try:
+            report = self._reports.report_for_result(loaded.result_id)
+        except (OSError, ValueError, RuntimeError) as error:
+            self._set_feedback(f"无法定位测试报告：{error}")
+            return
+        if report.state is not ResultReportState.AVAILABLE:
+            self._set_feedback(report.reason or "当前结果没有可打开的最终报告")
+        elif not QDesktopServices.openUrl(QUrl.fromLocalFile(report.location)):
+            self._set_feedback(f"系统无法打开测试报告：{report.location}")
+        else:
+            self._set_feedback(f"已打开测试报告：{report.location}")
 
     def _update_frequency(self):
         loaded = self.history.loaded

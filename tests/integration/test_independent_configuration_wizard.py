@@ -24,6 +24,7 @@ from application.dto import (
     CableLossRow, DriverMappingRawPoint, DriverPowerMappingMeasurementResult,
 )
 from application.ports.gui_data_service import LoadedResultDto, ResultFileDto
+from application.dto.run_history import ResultReportLocation, ResultReportState
 from domain.instruments.models import InstrumentIdentity
 from infrastructure.discovery.instrument_discovery import SCAN_MODE_SIMULATED, build_scanner
 from infrastructure.filesystem.paths import MockDataPathService, PathService
@@ -612,6 +613,41 @@ class IndependentWizardTests(unittest.TestCase):
     @staticmethod
     def missing_history():
         raise FileNotFoundError("读取失败")
+
+    def load_sample_history(self, view, result_ids):
+        result = AmplifierMeasurementResult(run_id=self.wizard.coordinator.current_run_id(), frequencies=(
+            AmplifierFrequencyResult(frequency_ghz="4.8", sweep_data={"input_power_dut": [-20]}),
+        ))
+        view.history.query = SimpleNamespace(
+            list_results=lambda: [ResultFileDto(key, key + ".json", "功放", datetime(2026, 10, 1))
+                                  for key in result_ids],
+            load=lambda key: LoadedResultDto(key, key + ".json", result),
+        )
+        view.openPicker()
+        view.select(0)
+        view.loadSelected()
+
+    def test_history_opens_only_loaded_report_and_rechecks_missing_file(self):
+        self.enter_mock_measurement()
+        self.wizard.motionEnabled = False
+        workspace = self.wizard.workspace
+        workspace.navigate("visualization")
+        view = workspace.history
+        self.assertFalse(self.visible_control("historyOpenReport").isEnabled())
+        self.load_sample_history(view, ("loaded", "other"))
+        view.openPicker()
+        view.select(1)
+        view.cancel()
+        path = Path(self.wizard.coordinator.paths.project_root) / "历史 报告.html"
+        with (patch.object(view._reports, "report_for_result", side_effect=(
+            ResultReportLocation("loaded", ResultReportState.AVAILABLE, str(path)),
+            ResultReportLocation("loaded", ResultReportState.MISSING, reason="归档报告文件缺失"),
+        )) as locate, patch("presentation.qt.quick.history_session.QDesktopServices.openUrl", return_value=True) as open_url):
+            view.openReport()
+            view.openReport()
+            self.assertEqual([call.args for call in locate.call_args_list], [("loaded",), ("loaded",)])
+            open_url.assert_called_once_with(QUrl.fromLocalFile(str(path)))
+            self.assertEqual(self.visible_control("historyFeedback").property("text"), "归档报告文件缺失")
 
     def test_history_curves_match_archived_values_and_keep_frequency_across_navigation(self):
         self.enter_mock_measurement()

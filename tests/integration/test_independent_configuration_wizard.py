@@ -22,7 +22,9 @@ from infrastructure.filesystem.paths import MockDataPathService, PathService
 from presentation.qt.application_coordinator import RunFlowState
 from presentation.qt.config_projection import DEFAULT_POWER_ON_DELAY_S
 from presentation.qt.config_projection import ConfigBackfillError
-from presentation.qt.measurement_state import MeasurementStatus
+from presentation.qt.measurement_controller_contract import ControllerState
+from presentation.qt.measurement_state import MeasurementKind, MeasurementStatus, MeasurementViewState
+from presentation.qt.test_mode import apply_test_mode
 from presentation.qt.quick.configuration_window import build_configuration_window
 from presentation.qt.workers import InstrumentWorker
 from tests.integration.device_discovery.support import (
@@ -654,8 +656,10 @@ class IndependentWizardTests(unittest.TestCase):
             workspace.navigate("cable_loss")
             cable = self.run_cable_loss(controller)
             driver = workspace.driver_mapping_page
+            amplifier = workspace.amplifier_page
             selected = driver.cable_loss_selection
             self.assertEqual(selected.path, cable.result_reference["archive_path"])
+            self.assertEqual(amplifier.cable_loss_selection, selected)
             workspace.navigate("driver_mapping")
             with patch.object(workspace.picker, "open"):
                 driver.controls.request("load")
@@ -684,6 +688,57 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertTrue(driver.result["browsing"])
             driver.followLatest()
             self.assertEqual(driver.result["current"], driver.result["frequencies"][-1])
+            self.assertEqual(amplifier.driver_mapping_selection.path, mapping.result_reference["archive_path"])
+    def test_no_driver_amplifier_asks_only_for_cable_loss(self):
+        coordinator = self.open_saved_test_configuration(apply_test_mode(_fully_valid_gui_config(), False))
+        coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
+            run, connect_factory=lambda _run: _ConnectedPort(), sleep_fn=lambda _seconds: None,
+        )
+        self.click("configurationFinalize")
+        self.assertTrue(wait_for_quick(lambda: self.wizard.page == "cable_loss"))
+        workspace = self.wizard.workspace
+        workspace.navigate("driver_mapping")
+        self.assertEqual(workspace.stage, "cable_loss")
+        workspace.navigate("amplifier")
+        self.click("startCableLoss")
+        self.assertIn("线损", workspace.status.text)
+        self.assertFalse(workspace.wiring.dialogOpen)
+        with patch.object(workspace.picker, "open") as picker:
+            self.click("loadCableLoss")
+            picker.assert_called_once()
+            self.assertIn("线损", picker.call_args.args[0])
+            self.assertFalse(workspace.calibrationOpen)
+            self.pick_measurement_file()
+        amplifier = workspace.amplifier_page
+        amplifier.show_loaded_cable_loss(path="cable.json", filename="cable.json",
+                                         created_at="2026-11-28", sha256="a" * 64, size_bytes=10)
+        amplifier.show_loaded_driver_mapping(path="mapping.json", filename="mapping.json",
+                                              created_at="2026-11-28", sha256="b" * 64, size_bytes=10)
+        controller = coordinator.controller
+        with patch.object(controller, "start_amplifier", return_value=False) as start:
+            self.click("startCableLoss")
+            self.wait_for_wiring("主功放")
+            self.click("acceptWiring")
+            command = start.call_args.args[0]
+            self.assertEqual(command.cable_loss_path, Path("cable.json"))
+            self.assertIsNone(command.driver_mapping_path)
+            self.assertIsNone(command.driver_mapping_digest)
+            self.assertIsNone(controller.current_worker)
+
+        kind = MeasurementKind.AMPLIFIER
+        view = MeasurementViewState(kind, MeasurementStatus.RUNNING)
+        controller._set_state(kind, view)
+        try:
+            with patch.object(controller, "stop") as stop:
+                self.click("stopCableLoss")
+                stop.assert_called_once_with()
+            stopped = view.stop("用户停止")
+            controller._set_state(kind, stopped)
+            controller.signals.stopped.emit(stopped.stop_reason)
+            self.assertIn("停止", amplifier.archivalText)
+        finally:
+            controller._state = ControllerState()
+
     def test_cancel_queued_connection_and_retry_cleanup(self):
         coordinator = self.open_saved_test_configuration()
 

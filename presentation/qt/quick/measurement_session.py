@@ -363,10 +363,11 @@ class CableLossSession(MeasurementSession):
 
 
 class CalibratedSession(MeasurementSession):
-    def __init__(self, workspace, kind, diagram, title, panels):
+    def __init__(self, workspace, kind, diagram, title, panels, *, project=True):
         super().__init__(workspace, kind, diagram, title)
         self.cable_loss_selection = None
         self.driver_mapping_selection = None
+        self._projects_results = project
         self._buffer = RealtimeMeasurementBuffer()
         self._plot = QuickPlot(kind.value, self, panels)
         self._result = {"overview": [], "metrics": [], "frequencies": [], "current": 0.0,
@@ -380,6 +381,8 @@ class CalibratedSession(MeasurementSession):
 
     def _connect_controller_signals(self, controller):
         super()._connect_controller_signals(controller)
+        if not self._projects_results:
+            return
         self._connect_signal(controller.signals.data_update, self._receive_point)
         self._connect_signal(controller.signals.result, self._receive_result)
 
@@ -427,6 +430,8 @@ class CalibratedSession(MeasurementSession):
 
     def flush_results(self):
         self._result_timer.stop()
+        if not self._projects_results:
+            return
         current = self._buffer.current()
         frequencies = self._buffer.frequencies
         columns = self.result_columns()
@@ -532,3 +537,22 @@ class DriverMappingSession(CalibratedSession):
     def result_columns(self):
         return (("input_power_sg", "输入功率", "dBm"),
                 ("output_power_driver", "输出功率", "dBm"), ("gain", "增益", "dB"))
+
+
+class AmplifierSession(CalibratedSession):
+    result_type = None
+
+    def __init__(self, workspace):
+        super().__init__(workspace, MeasurementKind.AMPLIFIER, "amplifier_test", "主功放测量", DRIVER_MAPPING_PANELS, project=False)
+
+    def requires_driver_mapping(self):
+        return self.workspace.coordinator.amplifier_driver_mode()
+
+    def diagram(self, *, view_only=False):
+        return "amplifier_test" if self.requires_driver_mapping() else "amplifier_test_no_driver"
+
+    def load(self):
+        if self.requires_driver_mapping():
+            self.workspace.open_calibration_choices()
+        else:
+            self.workspace.choose_result("amplifier_cable_loss")

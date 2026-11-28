@@ -8,10 +8,12 @@ from ..measurement_stage import MEASUREMENT_STAGES
 from ..measurement_workspace import mode_text
 from ..stage_result_selection import (
     backfill_simulated_calibration,
+    load_amplifier_cable_loss,
+    load_amplifier_driver_mapping,
     load_driver_mapping_cable_loss,
 )
 from ..workspace_state import WorkspaceRunState
-from .measurement_session import CableLossSession, DriverMappingSession
+from .measurement_session import AmplifierSession, CableLossSession, DriverMappingSession
 from .stage_result_picker import PickerAdapter
 from .stage_rail import StageRailAdapter, stage_rail_theme
 from .status_line import StatusAdapter
@@ -23,12 +25,17 @@ from .wiring import Wiring
 _RESULT_PICKERS = {
     "driver_cable_loss": ("选择驱动映射使用的线损测量结果", "cable_loss_results_dir",
                           load_driver_mapping_cable_loss),
+    "amplifier_cable_loss": ("选择主功放使用的线损测量结果", "cable_loss_results_dir",
+                             load_amplifier_cable_loss),
+    "amplifier_driver_mapping": ("选择主功放使用的驱动映射结果", "driver_mapping_results_dir",
+                                  load_amplifier_driver_mapping),
 }
 
 
 class Workspace(QObject):
     changed = Signal()
     stageChanged = Signal(int)
+    calibrationChanged = Signal()
 
     def __init__(self, wizard):
         super().__init__(wizard)
@@ -49,13 +56,15 @@ class Workspace(QObject):
         self._wiring = Wiring(self)
         self.cable_loss_page = CableLossSession(self)
         self.driver_mapping_page = DriverMappingSession(self)
+        self.amplifier_page = AmplifierSession(self)
         self._sessions = {session.key: session for session in (
-            self.cable_loss_page, self.driver_mapping_page,
+            self.cable_loss_page, self.driver_mapping_page, self.amplifier_page,
         )}
         self._picker = PickerAdapter(self)
         self._picker.selected.connect(self._result_selected)
         self._picker.selection_cancelled.connect(self._result_cancelled)
         self._pending_result = None
+        self._calibration_open = False
         for session in self._sessions.values():
             session.bind_controller(self.controller)
         self.controller.signals.state_changed.connect(self._observe_state)
@@ -78,6 +87,7 @@ class Workspace(QObject):
     picker = Property(QObject, lambda self: self._picker, constant=True)
     session = Property(QObject, lambda self: self._sessions.get(self._stage), notify=changed)
     sessions = Property("QVariantList", lambda self: list(self._sessions.values()), constant=True)
+    calibrationOpen = Property(bool, lambda self: self._calibration_open, notify=calibrationChanged)
 
     @property
     def closing(self):
@@ -85,7 +95,7 @@ class Workspace(QObject):
 
     def dialog_blocked(self):
         return (self.closing or self.wizard.closeConfirmationOpen or self._wiring.dialogOpen
-                or self._pending_result is not None)
+                or self._pending_result is not None or self._calibration_open)
 
     def add_log_message(self, message):
         self.wizard.add_log_message(message)
@@ -101,6 +111,19 @@ class Workspace(QObject):
         directory = getattr(self.coordinator.current_result_paths(), directory_name)
         self._picker.open(title, directory)
 
+    def open_calibration_choices(self):
+        self._calibration_open = True
+        self.calibrationChanged.emit()
+
+    @Slot(str)
+    def finishCalibration(self, target):
+        if not self._calibration_open:
+            return
+        self._calibration_open = False
+        self.calibrationChanged.emit()
+        if target in ("amplifier_cable_loss", "amplifier_driver_mapping") and self._stage == "amplifier":
+            self.choose_result(target)
+
     def _result_selected(self, path):
         pending, self._pending_result = self._pending_result, None
         if pending is None or self.closing or self.wizard.closeConfirmationOpen or self.controller.is_busy:
@@ -114,6 +137,7 @@ class Workspace(QObject):
 
     def invalidate_wiring(self):
         self._wiring.invalidate()
+        self.finishCalibration("")
         for session in self._sessions.values():
             session.invalidate_wiring()
 
@@ -123,7 +147,7 @@ class Workspace(QObject):
             session.close()
 
     def image_providers(self):
-        return (self.wiring, *(session.plot for session in self._sessions.values()))
+        return (self.wiring, *(session.plot for session in (self.cable_loss_page, self.driver_mapping_page)))
 
     @Property(str, notify=changed)
     def stage(self):

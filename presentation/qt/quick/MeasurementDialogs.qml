@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic
+import QtQuick.Layouts
 
 Item {
     id: root
@@ -10,6 +11,31 @@ Item {
     required property real windowHeight
 
     StageResultPicker { adapter: root.workspace.picker }
+    Dialog {
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        focus: true
+        title: qsTr("加载校准数据")
+        visible: root.workspace.calibrationOpen
+        onRejected: root.workspace.finishCalibration("")
+        contentItem: RowLayout {
+            MeasurementButton {
+                theme: root.theme
+                text: qsTr("线损数据")
+                onClicked: root.workspace.finishCalibration("amplifier_cable_loss")
+            }
+            MeasurementButton {
+                theme: root.theme
+                text: qsTr("驱动映射数据")
+                onClicked: root.workspace.finishCalibration("amplifier_driver_mapping")
+            }
+            MeasurementButton {
+                theme: root.theme
+                text: qsTr("取消")
+                onClicked: root.workspace.finishCalibration("")
+            }
+        }
+    }
     Dialog {
         objectName: "measurementWiringDialog"
         anchors.centerIn: Overlay.overlay

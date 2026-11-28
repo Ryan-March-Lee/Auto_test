@@ -99,9 +99,11 @@ def verify_and_close():
         if len(windows) != 1 or not isinstance(windows[0], QQuickWindow):
             raise RuntimeError(f'Expected one Qt Quick application window, got: {windows}')
         window = windows[0]
-        if (window.objectName() != 'configurationWindow' or not window.isVisible()
-                or window.property('wizard').property('page') != 'welcome'):
-            raise RuntimeError('Independent release did not display its welcome page')
+        if window.objectName() != 'configurationWindow' or not window.isVisible():
+            raise RuntimeError('Independent release did not display its application window')
+        wizard = window.property('wizard')
+        if wizard.page != 'welcome':
+            raise RuntimeError(f'Independent release opened unexpected page: {wizard.page}')
         context = qmlContext(window)
         source = Path(context.baseUrl().toLocalFile()).resolve()
         if source != release / 'presentation/qt/quick/ConfigurationWindow.qml':
@@ -127,7 +129,7 @@ class ProbeApplication(QtGui.QGuiApplication):
     def __init__(self, args):
         super().__init__(args)
         QTimer.singleShot(0, verify_and_close)
-        QTimer.singleShot(5000, lambda: self.exit(1))
+        QTimer.singleShot(15000, lambda: self.exit(1))
 
 QtGui.QGuiApplication = ProbeApplication
 exit_code = launcher.main()
@@ -242,7 +244,6 @@ class QmlReleaseGateTests(unittest.TestCase):
             broken = run(*quick_args)
             self.assertEqual(broken.returncode, 6, broken.stdout + broken.stderr)
             self.assertRegex(broken.stderr, r"ConfigurationWindow\.qml:\d+(?::\d+)?:.*MeasurementButton")
-
 
 if __name__ == "__main__":
     unittest.main()

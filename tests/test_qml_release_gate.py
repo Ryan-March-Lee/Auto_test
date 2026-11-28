@@ -115,8 +115,11 @@ def verify_and_close():
                 raise RuntimeError(f'Unexpected QML import path: {entry}')
         verified = True
     finally:
-        if not windows or not windows[0].close():
+        if not windows:
             app.exit(1)
+        else:
+            # The first close is intercepted by QML, which queues the permitted retry.
+            windows[0].close()
 
 # A queued callback installed during application construction runs inside app.exec().
 from PySide6 import QtGui
@@ -124,6 +127,7 @@ class ProbeApplication(QtGui.QGuiApplication):
     def __init__(self, args):
         super().__init__(args)
         QTimer.singleShot(0, verify_and_close)
+        QTimer.singleShot(5000, lambda: self.exit(1))
 
 QtGui.QGuiApplication = ProbeApplication
 exit_code = launcher.main()

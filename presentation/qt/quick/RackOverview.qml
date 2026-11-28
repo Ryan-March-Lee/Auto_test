@@ -8,6 +8,12 @@ Rectangle {
     required property var form
     required property var theme
     color: theme.canvas
+    readonly property bool editable: form.state.editable ?? true
+
+    function instrumentRect(role: string, destination: Item): rect {
+        const item = role === "signal_generator" ? signalSource : spectrumAnalyzer;
+        return item.mapToItem(destination, Qt.rect(0, 0, item.width, item.height));
+    }
 
     function cardRect(supply: string, destination: Item): rect {
         for (let i = 0; i < trayCards.count; ++i) {
@@ -42,6 +48,7 @@ Rectangle {
         theme: root.theme
         text: supply
         objectName: (slotIndex < 0 ? "tray_" : "slot_") + supply
+        enabled: root.editable
         highlighted: root.form.state.selected === supply
         onClicked: {
             const selected = root.form.state.selected;
@@ -52,7 +59,7 @@ Rectangle {
         DragHandler {
             id: drag
             target: null
-            enabled: card.visible && root.visible
+            enabled: card.enabled && card.visible && root.visible
             onGrabChanged: (transition, point) => {
                 if (transition === PointerDevice.UngrabExclusive && enabled)
                     root.dropSupply(card.supply, point.scenePosition);
@@ -78,12 +85,26 @@ Rectangle {
             font.bold: true
             color: root.theme.text
         }
-        Label {
+        RowLayout {
             Layout.alignment: Qt.AlignHCenter
-            text: [root.form.state.source || "信号源", root.form.state.driver ? "驱动功放" : "",
-                   "主功放", root.form.state.analyzer || "频谱仪"].filter(Boolean).join("  →  ")
-            color: root.theme.text
-            textFormat: Text.PlainText
+            Label {
+                id: signalSource
+                objectName: "rackSignalSource"
+                text: root.form.state.source || "信号源"
+                color: root.theme.text
+                textFormat: Text.PlainText
+            }
+            Label {
+                text: root.form.state.driver ? "→  驱动功放  →  主功放  →" : "→  主功放  →"
+                color: root.theme.text
+            }
+            Label {
+                id: spectrumAnalyzer
+                objectName: "rackSpectrumAnalyzer"
+                text: root.form.state.analyzer || "频谱仪"
+                color: root.theme.text
+                textFormat: Text.PlainText
+            }
         }
         WizardGroup {
             Layout.fillWidth: true
@@ -115,6 +136,7 @@ Rectangle {
             }
         }
         Label {
+            visible: root.editable
             text: "将电源拖入架位，或选中电源后点击架位。"
             color: root.theme.text_secondary
         }
@@ -142,6 +164,7 @@ Rectangle {
                         theme: root.theme
                         text: "架位 " + (slot.index + 1)
                         visible: slot.supply.length === 0 || root.form.state.selected.length > 0
+                        enabled: root.editable
                         onClicked: root.form.placeSelected(slot.index)
                     }
                     SupplyCard {
@@ -158,12 +181,13 @@ Rectangle {
             MeasurementButton {
                 objectName: "rackBack"
                 theme: root.theme
-                text: "上一步"
+                text: root.editable ? "上一步" : "返回欢迎页"
                 onClicked: root.form.request("back")
             }
             MeasurementButton {
                 theme: root.theme
                 text: "退回托盘"
+                visible: root.editable
                 enabled: root.form.state.selected.length > 0
                       && root.form.state.slots.indexOf(root.form.state.selected) >= 0
                 onClicked: root.form.placeSelected(-1)
@@ -177,7 +201,7 @@ Rectangle {
                 objectName: "rackNext"
                 theme: root.theme
                 text: "下一步"
-                enabled: root.form.state.ready
+                enabled: !root.editable || root.form.state.ready
                 highlighted: true
                 onClicked: root.form.request("next")
             }

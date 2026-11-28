@@ -32,6 +32,7 @@ class ScanRow:
 
 class TestEditSession(QObject):
     changed = Signal()
+    runStatusChanged = Signal()
     form_changed = Signal()
     device_selection_finished = Signal(object, str)
 
@@ -50,7 +51,6 @@ class TestEditSession(QObject):
         self.attenuator_combo = Selection(ATTENUATOR_TYPES)
         self.read_only_reason = None
         self.simulation_reason = None
-        self._frozen_reason = None
         self._finalizing = False
         self._clean = None
         self.apply_config({})
@@ -120,14 +120,11 @@ class TestEditSession(QObject):
 
     def set_run_status(self, text):
         self.view_model.set_run_status(text)
+        self.runStatusChanged.emit()
         self.changed.emit()
 
     def set_read_only(self, reason):
         self.read_only_reason = reason
-        self.changed.emit()
-
-    def set_run_frozen(self, reason):
-        self._frozen_reason = reason
         self.changed.emit()
 
     def set_simulation_mode(self, _active, reason):
@@ -157,7 +154,7 @@ class TestEditSession(QObject):
         for index in range(self.scanCount):
             labels.update({f"scan_{index}_{key}": f"计划 {index + 1} {label}" for key, label in SCAN_FIELDS})
         errors = {
-            key: f"{labels[key]} 需要输入有效数值"
+            key: f"{labels[key]} 需要输入范围内的数值，最多 {field.decimals} 位小数"
             for key, field in fields.items() if isinstance(field, NumberField) and field.number() is None
         }
         if self.test_mode_enabled:
@@ -227,11 +224,11 @@ class TestEditSession(QObject):
         reconnect = coordinator.can_reconnect_current_run()
         cancelling = self._finalizing and coordinator.connection_cancelling
         return {
-            "driver": self.test_mode_enabled, "readOnly": self.read_only_reason or self._frozen_reason or "",
+            "driver": self.test_mode_enabled,
+            "readOnly": self.read_only_reason or self.wizard.run_edit_block_reason() or "",
             "simulation": self.simulation_reason or "", "editable": self._editable(),
             "back": not self._finalizing and not cleanup,
-            "finalize": not (self.read_only_reason or self._finalizing or cleanup)
-                        and (not self._frozen_reason or reconnect),
+            "finalize": self.can_finalize(),
             "cleanupRequired": cleanup,
             "finalizeText": "重新连接仪器" if reconnect else "进入模拟会话" if self.simulation_reason else "连接仪器",
             "finalizeTip": "", "status": "正在取消连接…" if cancelling else self.view_model.run_status,
@@ -240,7 +237,14 @@ class TestEditSession(QObject):
         }
 
     def _editable(self):
-        return not (self._finalizing or self.read_only_reason or self.simulation_reason or self._frozen_reason)
+        return not (self._finalizing or self.wizard.write_block_reason())
+
+    def can_finalize(self):
+        coordinator = self.wizard.coordinator
+        return (
+            not (self.read_only_reason or self._finalizing)
+            and (not self.wizard.run_edit_block_reason() or coordinator.can_reconnect_current_run())
+        )
 
     def _edited(self):
         self._error = ""

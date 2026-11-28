@@ -12,16 +12,21 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
-from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
 
-from infrastructure.filesystem.paths import PathService
+from domain.instruments.models import InstrumentIdentity
+from infrastructure.discovery.instrument_discovery import SCAN_MODE_SIMULATED, build_scanner
+from infrastructure.filesystem.paths import MockDataPathService, PathService
 from presentation.qt.application_coordinator import RunFlowState
+from presentation.qt.config_projection import DEFAULT_POWER_ON_DELAY_S
 from presentation.qt.config_projection import ConfigBackfillError
 from presentation.qt.quick.configuration_window import build_configuration_window
 from presentation.qt.workers import InstrumentWorker
-from tests.integration.device_discovery.support import two_supply_factory
+from tests.integration.device_discovery.support import (
+    CEYEAR_IDN, DP832A_IDN, SMW_IDN, migrated_registry, two_supply_factory,
+)
 from tests.integration.test_gui_two_phase_flow import _fully_valid_gui_config
 from tests.integration.test_main_window_flow import _ConnectedPort
 from tests.support.quick_controls import click_quick_control, quick_control
@@ -58,6 +63,70 @@ class IndependentWizardTests(unittest.TestCase):
     def click(self, name):
         click_quick_control(self.window, name)
         self.app.processEvents()
+
+    def scan_devices(self):
+        click_quick_control(self.window, "discoveryScan")
+        self.assertTrue(self.wizard.discovery.worker.wait(5000))
+        self.app.processEvents()
+
+    def test_new_session_resets_power_once_after_binding(self):
+        self.click("welcomeWithoutDriver")
+        self.scan_devices()
+        self.click("discoverySelectAll")
+        self.click("discoveryApply")
+        wizard = self.wizard
+        for slot, supply in enumerate(wizard.rack.tray):
+            wizard.rack.place(supply, slot)
+        self.click("rackNext")
+        self.assertEqual(wizard.page, "power")
+        self.assertEqual(set(wizard.power.supplies), {"DP8B1519", "DP8B0885"})
+        for device in wizard.power.devices.values():
+            for channel in device["channels"].values():
+                self.assertEqual(channel["mode"], "off")
+                self.assertEqual(float(channel["voltage"]), 0)
+                self.assertEqual(float(channel["current"]), 0)
+                self.assertEqual(float(channel["power_on_delay"]), DEFAULT_POWER_ON_DELAY_S)
+                self.assertFalse(channel["voltageProtection"] or channel["currentProtection"])
+        self.assertEqual(wizard.power.read_drain_channels(), [])
+        document = wizard.coordinator.build_configuration_from_ui()
+        self.assertEqual(document["power_supply_assignment"]["dut_amplifier"]["power_plan"]["power_sequence"], [])
+        wizard.power.role("DP8B1519", "CH1", "dut")
+        wizard.power.edit("DP8B1519", "CH1", "voltage", "12.5")
+        self.click("powerBack")
+        self.click("rackNext")
+        self.assertEqual(wizard.power.devices["DP8B1519"]["channels"]["CH1"]["voltage"], "12.5")
+
+    def test_numeric_input_cannot_save_unrepresentable_precision(self):
+        coordinator = self.open_saved_test_configuration()
+        wizard = self.wizard
+        wizard.test.edit("max_input_power", "32.345")
+        self.assertIn("max_input_power", wizard.test.invalid)
+        self.click("configurationSave")
+        self.assertFalse(wizard.snapshotNameOpen)
+        self.click("configurationFinalize")
+        self.assertIsNone(coordinator.prepared_run)
+        self.assertIsNone(coordinator.instrument_worker)
+        wizard.test.edit("max_input_power", "32.35")
+        for name in ("freq_start", "freq_stop"):
+            wizard.test.edit(name, "3.0000001")
+            self.assertIn(name, wizard.test.invalid)
+            wizard.test.edit(name, "3.000001")
+        self.click("configurationBack")
+        wizard.power.edit("DP8B1519", "CH1", "voltage", "2.812")
+        self.assertTrue(wizard.power.devices["DP8B1519"]["channels"]["CH1"]["voltageInvalid"])
+        wizard.power.edit("DP8B1519", "CH1", "voltage", "2.81")
+        self.click("powerNext")
+        self.click("configurationSave")
+        wizard.snapshot_name.submit("Precision")
+        saved = coordinator.last_configuration_snapshot
+        self.assertIsNotNone(saved, wizard.message)
+        before = coordinator.configuration_snapshots.load(saved.configuration_path)
+        wizard.returnToWelcome()
+        wizard.load_snapshot(saved)
+        self.click("configurationSave")
+        wizard.snapshot_name.submit("Precision")
+        after = coordinator.configuration_snapshots.load(saved.configuration_path)
+        self.assertEqual(before, after)
 
     def test_modes_share_one_coordinator_and_publish_session_reset(self):
         coordinator = self.wizard.coordinator
@@ -265,6 +334,80 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertTrue(wizard.power.state["readOnly"])
         self.assertIsNone(wizard.coordinator.prepared_run)
 
+    def test_read_only_snapshots_cannot_change_bindings_or_rack_slots(self):
+        wizard = self.wizard
+        coordinator = wizard.coordinator
+        repository = coordinator.configuration_snapshots
+        mock = next(entry for entry in repository.list() if entry.is_template)
+        legacy = _fully_valid_gui_config()
+        legacy["schema_version"] = "1.0"
+        for snapshot in (repository.save("Read only", legacy), mock):
+            with self.subTest(snapshot=snapshot.display_name):
+                wizard.load_snapshot(snapshot)
+                self.app.processEvents()
+                original_config = repository.load(snapshot.configuration_path)
+                original_slots = wizard.rack.slots()
+                self.click("configurationBack")
+                self.click("powerBack")
+                self.assertEqual(wizard.page, "rack")
+                supply = next(iter(original_slots))
+                self.assertFalse(quick_control(self.window, f"slot_{supply}").isEnabled())
+                wizard.rack.place(supply, 8)
+                self.assertEqual(wizard.rack.slots(), original_slots)
+                # A delayed/programmatic apply must be rejected even without going through the UI.
+                scan = two_supply_factory("simulated").scan("192.168.1.0/24")
+                self.assertEqual(len(scan.devices), 2)
+                self.assertEqual(wizard.apply_discovery(scan.devices, simulated=True), wizard.write_block_reason())
+                self.assertEqual(coordinator.config, original_config)
+                self.click("rackNext")
+                self.click("powerNext")
+                self.assertEqual(wizard.page, "test")
+                self.assertFalse(wizard.test.state["editable"])
+                if snapshot is mock:
+                    coordinator._mock_paths = MockDataPathService(Path(__file__).resolve().parents[2])
+                    with patch.object(coordinator, "_instrument_worker_factory") as real_worker:
+                        self.click("configurationFinalize")
+                        real_worker.assert_not_called()
+                    self.assertEqual(wizard.page, "cable_loss", wizard.message)
+                    self.assertTrue(coordinator.is_simulated_run_active())
+                wizard.returnToWelcome()
+                self.assertEqual(wizard.page, "welcome")
+
+    def test_snapshot_projects_one_driver_mode_and_keeps_state_on_failure(self):
+        wizard = self.wizard
+        coordinator = wizard.coordinator
+        repository = coordinator.configuration_snapshots
+        for mode in ({"enabled": False}, None, "false", {"enabled": 0}, ...):
+            with self.subTest(mode=mode):
+                config = _fully_valid_gui_config()
+                if mode is ...:
+                    config.pop("driver_mode", None)
+                else:
+                    config["driver_mode"] = mode
+                wizard.load_snapshot(repository.save("Driver mode", config))
+                self.assertEqual(wizard.page, "test", wizard.message)
+                expected = not (isinstance(mode, dict) and mode.get("enabled") is False)
+                self.assertEqual(wizard.rack.state["driver"], expected)
+                self.assertEqual(wizard.power.state["driver"], expected)
+                self.assertEqual(wizard.test.state["driver"], expected)
+                wizard.returnToWelcome()
+
+        original = (coordinator.config, wizard.test.fields, wizard.power.devices, wizard.rack.state)
+        resets = []
+        wizard.sessionReset.connect(lambda: resets.append(True))
+        self.assertTrue(coordinator.store_realtime_data({"frequency": 2.4}))
+        snapshot = repository.save("Failed projection", _fully_valid_gui_config(), rack_slots={"DP8B1519": 3})
+        for target, method in ((wizard.rack, "project"), (wizard.power, "apply_config")):
+            with self.subTest(target=method), patch.object(
+                target, method, side_effect=ConfigBackfillError("projection failed"),
+            ):
+                wizard.load_snapshot(snapshot)
+                self.assertIn("projection failed", wizard.message)
+                self.assertEqual(wizard.page, "welcome")
+                self.assertEqual((coordinator.config, wizard.test.fields, wizard.power.devices, wizard.rack.state), original)
+                self.assertEqual(resets, [])
+                self.assertEqual(coordinator.realtime_buffer.frequencies, [2.4])
+
     def test_named_save_cancel_overwrite_and_partial_success_without_connecting(self):
         self.click("welcomeWithoutDriver")
         wizard = self.wizard
@@ -444,6 +587,122 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertEqual(len(invalidations), 2)
         self.assertFalse(pending.exists())
         self.assertIsNone(coordinator.instrument_ctrl)
+
+    def test_close_failure_after_connection_commit_keeps_forms_frozen(self):
+        coordinator = self.open_saved_test_configuration()
+
+        class Port(_ConnectedPort):
+            def close_all(self, *, close_rf=False):
+                super().close_all(close_rf=close_rf)
+                return [RuntimeError("close unconfirmed")] if self.close_calls == 1 else []
+
+        port = Port()
+        coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
+            run, connect_factory=lambda _run: port, sleep_fn=lambda _seconds: None,
+        )
+        click_quick_control(self.window, "configurationFinalize")
+        self.assertTrue(coordinator.instrument_worker.wait(5000))
+        self.assertFalse(self.window.close())
+        self.app.processEvents()
+        run = coordinator.prepared_run
+        self.assertIsNotNone(run)
+        self.assertEqual(self.wizard.page, "test")
+        self.assertFalse(self.wizard.test.state["editable"])
+        self.click("confirmWizardClose")
+        self.assertTrue(self.window.isVisible())
+        self.assertEqual(self.wizard.page, "test")
+        self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+        self.assertFalse(self.wizard.test.state["editable"])
+        self.assertFalse(self.wizard.power.state["editable"])
+        self.click("configurationRetryCleanup")
+        self.assertIs(coordinator.state, RunFlowState.RECONNECT_REQUIRED)
+        self.assertIs(coordinator.prepared_run, run)
+        self.assertTrue(run.run_directory.is_dir())
+        self.assertTrue(self.wizard.test.state["finalize"])
+        self.assertFalse(self.wizard.test.state["editable"])
+        self.assertEqual(port.close_calls, 2)
+        reconnected = _ConnectedPort()
+        coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
+            run, connect_factory=lambda _run: reconnected, sleep_fn=lambda _seconds: None,
+        )
+        click_quick_control(self.window, "configurationFinalize")
+        self.assertTrue(coordinator.instrument_worker.wait(5000))
+        self.app.processEvents()
+        self.assertEqual(self.wizard.page, "cable_loss")
+        self.assertIs(coordinator.prepared_run, run)
+        self.assertIs(coordinator.instrument_ctrl, reconnected)
+
+    def test_cancel_close_after_connection_commit_resumes_deferred_handoff(self):
+        coordinator = self.open_saved_test_configuration()
+        port = _ConnectedPort()
+        coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
+            run, connect_factory=lambda _run: port, sleep_fn=lambda _seconds: None,
+        )
+        click_quick_control(self.window, "configurationFinalize")
+        self.assertTrue(coordinator.instrument_worker.wait(5000))
+        self.assertFalse(self.window.close())
+        self.app.processEvents()
+        self.assertEqual(self.wizard.page, "test")
+        self.assertFalse(self.wizard.test.state["editable"])
+        self.click("cancelWizardClose")
+        self.assertEqual(self.wizard.page, "cable_loss")
+        self.assertIs(coordinator.instrument_ctrl, port)
+        self.assertEqual(port.close_calls, 0)
+        self.assertFalse(coordinator.controller.is_busy)
+
+    def test_rack_transition_uses_selected_instrument_identities_and_rectangles(self):
+        wizard = self.wizard
+        registry = migrated_registry()
+        registry.upsert(InstrumentIdentity.from_idn(SMW_IDN), role="signal_generator")
+        registry.upsert(InstrumentIdentity.from_idn(CEYEAR_IDN), role="spectrum_analyzer")
+        wizard.discovery.scanner_factory = lambda _mode: build_scanner(
+            registry=registry, mode=SCAN_MODE_SIMULATED, timeout_s=0.02,
+            responses={
+                ("192.168.1.201", 5025): SMW_IDN,
+                ("192.168.1.202", 5025): CEYEAR_IDN,
+                ("192.168.1.102", 5555): DP832A_IDN,
+            },
+        )
+        self.click("welcomeWithoutDriver")
+        self.scan_devices()
+        self.click("discoverySelectAll")
+        transition = quick_control(self.window, "wizardCardTransition")
+
+        def rect(name):
+            item = quick_control(self.window, name)
+            return item.mapRectToItem(transition, QRectF(0, 0, item.width(), item.height()))
+
+        def animation_rects():
+            return {entry["role"]: (entry["from"], entry["to"])
+                    for entry in transition.property("cards").toVariant()}
+
+        destinations = {"signal_generator": "rackSignalSource", "spectrum_analyzer": "rackSpectrumAnalyzer"}
+        for include_power in (False, True):
+            with self.subTest(include_power=include_power):
+                if include_power:
+                    self.click("discoverySelectAll")
+                else:
+                    for choice in wizard.discovery.selectedCards:
+                        if choice["role"] == "power_supply":
+                            wizard.discovery.select(choice["key"], False)
+                cards = wizard.discovery.selectedCards
+                origins = {card["role"]: rect("discovered_" + card["key"]) for card in cards}
+                expected_roles = set(destinations) | ({"power_supply"} if include_power else set())
+                self.assertEqual(set(origins), expected_roles)
+                target_names = dict(destinations)
+                for card in cards:
+                    if card["role"] == "power_supply":
+                        target_names[card["role"]] = "tray_" + card["supply"]
+                self.click("discoveryApply")
+                ends = {role: rect(name) for role, name in target_names.items()}
+                self.assertTrue(transition.property("running"))
+                self.assertEqual(animation_rects(), {role: (origins[role], ends[role]) for role in origins})
+                self.click("rackBack")
+                self.assertTrue(transition.property("running"))
+                returned = {card["role"]: rect("discovered_" + card["key"]) for card in cards}
+                self.assertEqual(animation_rects(), {role: (ends[role], returned[role]) for role in origins})
+        self.click("wizardMotion")
+        self.assertFalse(transition.property("running"))
 
     def test_power_card_morph_uses_rack_and_form_rectangles_in_both_directions(self):
         self.open_saved_test_configuration()

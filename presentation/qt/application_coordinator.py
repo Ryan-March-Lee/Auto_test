@@ -792,7 +792,8 @@ class ApplicationCoordinator:
         return ConfigurationSaveOutcome(True, snapshot, None)
 
     def load_named_configuration(
-        self, path: str | Path, *, display_name: str | None = None
+        self, path: str | Path, *, display_name: str | None = None,
+        prepare_projection: Callable[[dict[str, Any]], None] | None = None,
     ) -> bool:
         """加载用户明确选择的配置快照，只更新编辑草稿，不创建执行上下文。
 
@@ -800,6 +801,8 @@ class ApplicationCoordinator:
         候选入口，真正的配置匹配与场景检查在“连接仪器”时完成。省略名称时按普通
         配置处理，避免把调用方没声明的配置误当成仿真配置。Mock 配置与执行会话
         严格互斥：只有当前没有运行、端口或待提交运行时才允许加载。
+
+        ``prepare_projection`` 在回填和提交前计算额外的界面投影，不得修改草稿或界面。
         """
         self.last_load_error = None
         mock_name = (
@@ -836,6 +839,8 @@ class ApplicationCoordinator:
             if page is None:
                 raise RuntimeError("未登记配置页，无法回填配置")
             draft = copy.deepcopy(document)
+            if prepare_projection is not None:
+                prepare_projection(draft)
             self._apply_configuration_to_pages(draft)
         except (OSError, ValueError, RuntimeError) as failure:
             self.last_load_error = failure
@@ -1265,9 +1270,9 @@ class ApplicationCoordinator:
                 page.config = page_config
             except (AttributeError, RuntimeError, TypeError, ValueError) as restore_failure:
                 self._log(f"恢复页面配置副本失败: {restore_failure}")
+        self._state = snapshot["state"]
         released = self.release_instrument_port()
         discarded = self._discard_simulated_assembly(assembly)
-        self._state = snapshot["state"]
         if not released or not discarded or self.has_unreleased_ports():
             self._enter_manual_cleanup("仿真运行提交失败且清理未完成")
         else:
@@ -2009,7 +2014,7 @@ class ApplicationCoordinator:
         return True
 
     def release_instrument_port(self) -> bool:
-        """释放当前端口；失败时端口进入未决清理清单，返回 ``False``。"""
+        """释放当前端口；已连接运行随结果进入需重连或人工清理。"""
         if self._measurement_is_active():
             self._log("测量线程尚未收尾，保留仪器端口")
             return False
@@ -2018,7 +2023,12 @@ class ApplicationCoordinator:
             return True
         self.instrument_ctrl = None
         self._detach_measurement_port()
-        return self._close_and_record(port)
+        released = self._close_and_record(port)
+        if self._state is RunFlowState.CONNECTED:
+            self._set_state(
+                RunFlowState.RECONNECT_REQUIRED if released else RunFlowState.MANUAL_CLEANUP_REQUIRED
+            )
+        return released
 
     def release_instrument_for_new_run(self) -> bool:
         """切换运行前释放已连接端口；失败时保留未决引用并返回 ``False``。"""

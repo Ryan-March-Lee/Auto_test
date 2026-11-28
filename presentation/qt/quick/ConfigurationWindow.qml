@@ -39,6 +39,14 @@ ApplicationWindow {
         return null;
     }
 
+    function cardRect(page: string, item: var, card: var): rect {
+        if (page === "discovery")
+            return item.cardRect(card.key, cardTransition);
+        if (page === "rack" && card.role !== "power_supply")
+            return item.instrumentRect(card.role, cardTransition);
+        return item.cardRect(card.supply, cardTransition);
+    }
+
     function captureCards(previous: string, next: string) {
         cardTransition.finish();
         ++transitionGeneration;
@@ -52,9 +60,12 @@ ApplicationWindow {
         const source = pageItem(previous);
         if (!source)
             return;
-        const supplies = rackForm.tray.concat(rackForm.state.slots.filter(Boolean));
+        const cards = rackDiscovery ? discoveryForm.selectedCards
+            : rackForm.state.slots.filter(Boolean).map(supply => ({
+                label: supply, role: "power_supply", supply: supply
+            }));
         transitionSource = previous;
-        pendingCards = supplies.map(supply => ({supply: supply, from: source.cardRect(supply, cardTransition)}));
+        pendingCards = cards.map(card => ({card: card, from: cardRect(previous, source, card)}));
     }
 
     function finishPageChange() {
@@ -69,9 +80,10 @@ ApplicationWindow {
             const powerMorph = next === "power" || root.transitionSource === "power";
             if (target) {
                 cardTransition.play(root.pendingCards.map((entry, index) => ({
-                    supply: entry.supply,
+                    label: entry.card.label,
+                    role: entry.card.role,
                     from: entry.from,
-                    to: target.cardRect(entry.supply, cardTransition),
+                    to: root.cardRect(next, target, entry.card),
                     tilt: powerMorph ? 0 : (index % 2 ? -1 : 1) * (next === "rack" ? 14 : 10)
                 })));
             }

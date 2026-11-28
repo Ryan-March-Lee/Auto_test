@@ -1,6 +1,6 @@
 """Independent device-discovery state and queued scan delivery."""
 
-from PySide6.QtCore import QUrl, Slot
+from PySide6.QtCore import Property, QUrl, Slot
 
 from ..device_cards import device_code, instrument_picture_path
 from ..instrument_discovery_panel import (
@@ -33,10 +33,20 @@ class DiscoverySession(DeviceListModel):
             "hint": ("模拟数据仅用于离线演示，不能用于真实测量。" if self._mode == 0
                      else "真实网络扫描只查询仪器身份。"),
             "status": self._status, "scanning": self._visible_scan,
+            "editable": not self.wizard.write_block_reason(),
             "ready": self.worker is None, "selectable": bool(applicable),
             "allSelected": bool(applicable) and self._selected == applicable,
             "selected": bool(self._selected), "hasResults": bool(self._devices),
         }
+
+    @Property("QVariantList", notify=DeviceListModel.changed)
+    def selectedCards(self):
+        cards = []
+        for key, label, *_ in self._rows:
+            if key in self._selected:
+                device = self._devices[key]
+                cards.append({"key": key, "label": label, "role": device.role, "supply": device.supply_id or ""})
+        return cards
 
     def _applicable_keys(self):
         return {key for key, device in self._devices.items() if device_applicable(device)}
@@ -82,7 +92,8 @@ class DiscoverySession(DeviceListModel):
 
     @Slot(str, bool)
     def select(self, key, checked):
-        if self.wizard.page != "discovery" or key not in self._applicable_keys():
+        if (self.wizard.page != "discovery" or self.wizard.write_block_reason()
+                or key not in self._applicable_keys()):
             return
         if checked:
             self._selected.add(key)
@@ -100,7 +111,7 @@ class DiscoverySession(DeviceListModel):
             self.cancel()
         elif action == "clear":
             self.clear()
-        elif action == "all":
+        elif action == "all" and not self.wizard.write_block_reason():
             self._selected = self._applicable_keys()
             self._refresh()
         elif action == "apply" and self._selected:

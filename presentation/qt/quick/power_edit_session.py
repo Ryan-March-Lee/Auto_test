@@ -10,7 +10,7 @@ from application.dto.amplifier_inputs import MAX_INTER_CHANNEL_DELAY_S
 from ..config_form_adapter import ConfigurationFormAdapter
 from ..config_form_bindings import bound_power_supply_entries, effective_device_bindings
 from ..config_power_section import POWER_SUPPLY_CHANNELS, PowerFormState
-from ..config_projection import ConfigBackfillError
+from ..config_projection import ConfigBackfillError, projected_driver_mode
 from ..power_card import VALUE_LIMITS
 from ..rack_layout import normalize_rack_slots
 from .edit_fields import CheckField, NumberField
@@ -36,7 +36,6 @@ class PowerEditSession(QObject):
         self._slots = {}
         self._supplies = []
         self.read_only_reason = None
-        self._frozen_reason = None
         self._finalizing = False
         self.apply_config({})
 
@@ -80,8 +79,7 @@ class PowerEditSession(QObject):
         if not isinstance(config, dict):
             raise ConfigBackfillError("电源配置必须是 JSON 对象")
         self.device_bindings = effective_device_bindings(config)
-        mode = config.get("driver_mode")
-        self.test_mode_enabled = bool(mode.get("enabled", True)) if isinstance(mode, Mapping) else True
+        self.test_mode_enabled = projected_driver_mode(config)
         self._build_channels(config, keep_fields=False)
         self.config = self._adapter().apply_power_configuration(config, driver_plan_active=self.test_mode_enabled)
         self._error = ""
@@ -120,10 +118,6 @@ class PowerEditSession(QObject):
 
     def set_read_only(self, reason):
         self.read_only_reason = reason
-        self.changed.emit()
-
-    def set_run_frozen(self, reason):
-        self._frozen_reason = reason
         self.changed.emit()
 
     def set_finalizing(self, active):
@@ -169,7 +163,9 @@ class PowerEditSession(QObject):
     def input_errors(self):
         labels = {"voltage": "电压", "current": "电流", "power_on_delay": "上电间隔"}
         return {
-            f"instruments.power_supplies.{supply}.{channel}.{key}": f"{supply} {channel} {labels[key]}需要输入有效数值"
+            f"instruments.power_supplies.{supply}.{channel}.{key}": (
+                f"{supply} {channel} {labels[key]}需要输入范围内的数值，最多 {fields[key].decimals} 位小数"
+            )
             for supply, item in self.power_config_widgets.items()
             for channel, fields in item["channels"].items() if self._mode((supply, channel)) != "off"
             for key in _NUMERIC if fields[key].number() is None
@@ -187,10 +183,10 @@ class PowerEditSession(QObject):
 
     @Property("QVariantMap", notify=changed)
     def state(self):
-        reason = self.read_only_reason or self._frozen_reason
+        reason = self.read_only_reason or self.wizard.run_edit_block_reason()
         return {"driver": self.test_mode_enabled, "editable": not (reason or self._finalizing),
                 "readOnly": reason or "", "back": True, "navigable": not self._finalizing,
-                "backText": "返回欢迎页" if self._frozen_reason else "上一步",
+                "backText": "返回欢迎页" if self.wizard.run_edit_block_reason() else "上一步",
                 "error": self._error}
 
     @Property("QVariantMap", notify=changed)
@@ -221,7 +217,7 @@ class PowerEditSession(QObject):
         return records
 
     def _fields(self, supply, channel):
-        if self.wizard.page == "power" and self.state["editable"]:
+        if self.wizard.page == "power" and self.state["editable"] and not self.wizard.write_block_reason():
             return self.power_config_widgets.get(supply, {}).get("channels", {}).get(channel)
         return None
 
@@ -288,7 +284,7 @@ class PowerEditSession(QObject):
         if self.wizard.page != "power" or self._finalizing:
             return
         if action == "back":
-            if self._frozen_reason:
+            if self.wizard.run_edit_block_reason():
                 self.wizard.returnToWelcome()
             else:
                 self.wizard.show_page("rack")

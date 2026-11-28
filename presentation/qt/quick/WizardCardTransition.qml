@@ -58,7 +58,8 @@ Item {
             Text {
                 anchors.centerIn: parent
                 color: effect.tokens.text
-                text: card.modelData.supply
+                text: card.modelData.label
+                textFormat: Text.PlainText
                 font.bold: true
                 opacity: card.t
             }

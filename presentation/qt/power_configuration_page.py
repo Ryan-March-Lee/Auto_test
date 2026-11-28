@@ -83,8 +83,8 @@ from .config_power_section import (
     PowerSupplySources,
 )
 from .config_projection import (
-    DEFAULT_POWER_CHANNEL_VALUE,
     ConfigBackfillError,
+    default_power_config,
 )
 from .pages import PageControllerBindingMixin
 from .power_card import CHANNEL_NAMES, DEFAULT_POWER_ON_DELAY_S
@@ -941,62 +941,7 @@ class PowerConfigurationPage(PageControllerBindingMixin, QWidget):
 
     def reset_to_defaults(self) -> None:
         """把本页负责的电源字段恢复成初始值；设备身份与绑定保持不变。"""
-        self.apply_config(self._default_power_config())
-
-    def _default_power_config(self) -> dict[str, Any]:
-        """复制当前配置，并把本页负责的字段写成卡片初始值。
-
-        通道工作值与保护回到 0、间隔回到 2s，两份计划的成员清空，漏极回到未指定；
-        测试参数、仪器身份与设备绑定原样保留，因此回填后只是“电源设置是新的”。
-
-        设备绑定必须以页面**当前**持有的集合为准，不能照抄 ``self.config``：本次会话
-        刚扫描并应用的电源可能还没有写进配置副本，照抄旧配置会把新增的电源重新过滤
-        掉，表现为“排布了三台、进入电源页只剩一台”。``self.config`` 也因此只用来
-        保留测试参数与仪器身份，绑定集合在返回前被替换成当前值。
-        """
-        config = copy.deepcopy(self.config)
-        bindings = self.device_bindings
-        if isinstance(bindings, Mapping) and bindings:
-            config["device_bindings"] = copy.deepcopy(bindings)
-        else:
-            config.pop("device_bindings", None)
-        instruments = config.get("instruments")
-        supplies = (
-            instruments.get("power_supplies")
-            if isinstance(instruments, dict)
-            else None
-        )
-        if isinstance(supplies, dict):
-            for entry in supplies.values():
-                if not isinstance(entry, dict):
-                    continue
-                channels = entry.get("channels")
-                if not isinstance(channels, dict):
-                    continue
-                for channel in channels.values():
-                    if not isinstance(channel, dict):
-                        continue
-                    for kind in ("voltage", "current"):
-                        block = channel.get(kind)
-                        block = dict(block) if isinstance(block, dict) else {}
-                        block["value"] = DEFAULT_POWER_CHANNEL_VALUE
-                        block["protection"] = DEFAULT_POWER_CHANNEL_VALUE
-                        block["protection_enabled"] = False
-                        channel[kind] = block
-                    channel["power_on_delay_s"] = DEFAULT_POWER_ON_DELAY_S
-        assignment = config.get("power_supply_assignment")
-        if isinstance(assignment, dict):
-            for group in ("driver_amplifier", "dut_amplifier"):
-                block = assignment.get(group)
-                if isinstance(block, dict):
-                    block["power_plan"] = {
-                        "power_sequence": [],
-                        "inter_channel_delay_s": 0.0,
-                    }
-        dut = config.get("dut_config")
-        if isinstance(dut, dict):
-            dut["drain_channel"] = None
-        return config
+        self.apply_config(default_power_config(self.config, self.device_bindings))
 
     def showEvent(self, event: Any) -> None:
         """每次显示电源页按当前计划回显通道档位（清空时机见 :meth:`enter`）。"""

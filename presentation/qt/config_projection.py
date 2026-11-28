@@ -96,6 +96,48 @@ def bool_or_default(value: Any, default: bool) -> bool:
     return value if isinstance(value, bool) else default
 
 
+def projected_driver_mode(config: Mapping[str, Any]) -> bool:
+    mode = config.get("driver_mode")
+    enabled = mode.get("enabled") if isinstance(mode, Mapping) else None
+    return bool_or_default(enabled, DEFAULT_DRIVER_MODE_ENABLED)
+
+
+def default_power_config(config: dict[str, Any], bindings: Mapping[str, Any]) -> dict[str, Any]:
+    """Reset power values and plans for a new session, using its current bindings."""
+    config = copy.deepcopy(config)
+    if bindings:
+        config["device_bindings"] = copy.deepcopy(dict(bindings))
+    else:
+        config.pop("device_bindings", None)
+    instruments = config.get("instruments")
+    supplies = instruments.get("power_supplies") if isinstance(instruments, dict) else None
+    if isinstance(supplies, dict):
+        for entry in supplies.values():
+            channels = entry.get("channels") if isinstance(entry, dict) else None
+            if not isinstance(channels, dict):
+                continue
+            for channel in channels.values():
+                if not isinstance(channel, dict):
+                    continue
+                for kind in ("voltage", "current"):
+                    block = channel.get(kind)
+                    block = dict(block) if isinstance(block, dict) else {}
+                    block.update(value=DEFAULT_POWER_CHANNEL_VALUE, protection=DEFAULT_POWER_CHANNEL_VALUE,
+                                 protection_enabled=False)
+                    channel[kind] = block
+                channel["power_on_delay_s"] = DEFAULT_POWER_ON_DELAY_S
+    assignment = config.get("power_supply_assignment")
+    if isinstance(assignment, dict):
+        for group in ("driver_amplifier", "dut_amplifier"):
+            block = assignment.get(group)
+            if isinstance(block, dict):
+                block["power_plan"] = {"power_sequence": [], "inter_channel_delay_s": 0.0}
+    dut = config.get("dut_config")
+    if isinstance(dut, dict):
+        dut["drain_channel"] = None
+    return config
+
+
 def number_or_none(value: Any) -> float | None:
     """只接受非 bool 的数字；其它类型（含 ``"12"``/``True``）视为缺失。"""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -419,7 +461,7 @@ def _apply_test_parameter_widgets(widgets: Any, config: Mapping[str, Any]) -> No
     set_combo(widgets.attenuator_combo, attenuator.get("type"))
     mode = config.get("driver_mode")
     mode = mode if isinstance(mode, dict) else {}
-    widgets.test_mode_enabled = bool_or_default(mode.get("enabled"), DEFAULT_DRIVER_MODE_ENABLED)
+    widgets.test_mode_enabled = projected_driver_mode(config)
     # 预估增益缺失或类型不对时回到空基线（“尚未填写”），不替用户猜一个 0 dB。
     widgets.driver_gain.setText(driver_gain_text(mode.get("estimated_gain_db")))
     # 驱放最大输入同理：缺失表示尚未填写，不补默认功率。

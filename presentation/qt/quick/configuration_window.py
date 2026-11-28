@@ -10,6 +10,7 @@ from ..connection_worker_binding import ConnectionWorkerBinding
 from ..composition import (build_configuration_snapshot_repository, build_device_scanner_factory,
                            build_mock_data_paths, default_paths)
 from ..config_form_bindings import effective_device_bindings
+from ..config_projection import default_power_config
 from ..configuration_editor import ConfigurationEditor
 from ..configuration_session import apply_discovered_devices
 from ..rack_layout import configured_power_supply_ids, normalize_rack_slots
@@ -49,6 +50,7 @@ class ConfigurationWizard(QObject):
         self._page = "welcome"
         self._motion_enabled = True
         self._rack_confirmed = False
+        self._reset_power_on_entry = False
         self._snapshot_picker_open = False
         self._snapshot_name_open = False
         self._message = ""
@@ -71,6 +73,7 @@ class ConfigurationWizard(QObject):
         coordinator.bind_power_page(self.power)
         coordinator.configuration_editor = self.editor
         self.test_config_page = self.test
+        self.test.runStatusChanged.connect(self.power.changed)
         self.connection = ConnectionWorkerBinding(self, warn=self.report_warning)
         self._confirming_close = False
         self._close_approved = False
@@ -132,6 +135,20 @@ class ConfigurationWizard(QObject):
         _LOG.warning("%s: %s", title, message)
         self.report_message(f"{title}：{message}")
 
+    def write_block_reason(self):
+        """The same guard applies to all configuration mutations, regardless of page."""
+        return (self.test.read_only_reason or self.test.simulation_reason
+                or self.run_edit_block_reason())
+
+    def run_edit_block_reason(self):
+        if self.coordinator.state is RunFlowState.MANUAL_CLEANUP_REQUIRED:
+            return "请先完成仪器清理。"
+        if self.coordinator.prepared_run is not None or self.coordinator.is_simulated_run_active():
+            return _FROZEN_RUN_REASON
+        if self.coordinator.state is RunFlowState.FINALIZING:
+            return "正在连接仪器。"
+        return None
+
     @Property(bool, notify=snapshotPickerChanged)
     def snapshotPickerOpen(self):
         return self._snapshot_picker_open
@@ -150,20 +167,31 @@ class ConfigurationWizard(QObject):
             self.snapshotPickerChanged.emit()
 
     def load_snapshot(self, snapshot):
+        if self._page != "welcome":
+            return
         self.dismissSnapshotPicker()
         coordinator = self.coordinator
-        if not coordinator.load_named_configuration(snapshot.configuration_path, display_name=snapshot.display_name):
+
+        def prepare(config):
+            nonlocal rack_projection
+            ids = configured_power_supply_ids(config)
+            slots = normalize_rack_slots(snapshot.rack_slots, ids)
+            rack_projection = self.rack.project(config, slots, supply_ids=ids)
+
+        rack_projection = None
+        if not coordinator.load_named_configuration(
+            snapshot.configuration_path, display_name=snapshot.display_name, prepare_projection=prepare,
+        ):
             self.report_message(f"加载配置失败：{coordinator.last_load_error}")
             return
         self.report_message("")
-        self.reset_measurement_projection()
         self.discovery.reset(self.view_model.view_state().instrument_addresses)
-        ids = configured_power_supply_ids(coordinator.config)
-        slots = normalize_rack_slots(snapshot.rack_slots, ids)
-        self.rack.load(coordinator.config, slots, supply_ids=ids)
-        self.power.set_rack_slots(slots)
+        self.rack.apply_projection(rack_projection)
+        self.power.set_rack_slots(self.rack.slots())
         self._rack_confirmed = True
+        self._reset_power_on_entry = False
         coordinator.begin_configuration()
+        self.reset_measurement_projection()
         self.show_page("test")
 
     @Property(bool, notify=snapshotNameChanged)
@@ -171,6 +199,8 @@ class ConfigurationWizard(QObject):
         return self._snapshot_name_open
 
     def open_snapshot_name(self):
+        if self.write_block_reason():
+            return
         errors = self.editor.input_errors()
         if errors:
             self.test.show_error("；".join(errors.values()))
@@ -187,6 +217,8 @@ class ConfigurationWizard(QObject):
 
     def save_snapshot(self, name):
         self.dismissSnapshotName()
+        if self.write_block_reason():
+            return
         outcome = self.coordinator.save_named_configuration(name.strip(), rack_slots=self.power.rack_slots())
         if outcome.configuration_saved:
             self.editor.mark_clean()
@@ -206,6 +238,7 @@ class ConfigurationWizard(QObject):
         self.editor.apply_config(config)
         self.discovery.reset(self.view_model.view_state().instrument_addresses)
         self._rack_confirmed = False
+        self._reset_power_on_entry = True
         self.power.set_rack_slots({})
         self.rack.load(config)
         self.reset_measurement_projection()
@@ -214,15 +247,17 @@ class ConfigurationWizard(QObject):
 
     @Slot()
     def returnToWelcome(self):
-        if self._page != "welcome" and self.coordinator.abandon_current_session():
-            self.test.set_run_frozen(None)
-            self.power.set_run_frozen(None)
-            self.discovery.clear()
-            self.reset_measurement_projection()
-            self.show_page("welcome")
+        if self._page == "welcome":
+            return
+        if not self.coordinator.abandon_current_session():
+            self._show_cleanup_page()
+            return
+        self.discovery.clear()
+        self.reset_measurement_projection()
+        self.show_page("welcome")
 
     def apply_discovery(self, devices, *, simulated):
-        reason = self.coordinator.editing_read_only_reason()
+        reason = self.write_block_reason()
         if reason:
             return reason
         outcome = apply_discovered_devices(self.view_model, devices, simulated=simulated)
@@ -237,13 +272,19 @@ class ConfigurationWizard(QObject):
         return "已应用设备"
 
     def accept_rack(self):
+        if self.write_block_reason():
+            return
+        if self._reset_power_on_entry:
+            self.power.apply_config(default_power_config(self.power.config, self.power.device_bindings))
+            self.editor.refresh()
+        self._reset_power_on_entry = False
         self._rack_confirmed = True
         self.coordinator.begin_configuration()
         self.power.set_rack_slots(self.rack.slots())
         self.show_page("power")
 
     def finalize(self):
-        if self._snapshot_name_open or self.coordinator.state is RunFlowState.FINALIZING:
+        if self._page != "test" or self._snapshot_name_open or not self.test.can_finalize():
             return
         self.report_message("")
         self.test.show_error("")
@@ -267,10 +308,12 @@ class ConfigurationWizard(QObject):
             return
         if (not self._shutdown_active and not self._shutdown_complete
                 and self.coordinator.measurement_session_ready() and self._page == "test"):
-            self.test.set_run_frozen(_FROZEN_RUN_REASON)
-            self.power.set_run_frozen(_FROZEN_RUN_REASON)
             self.report_message("")
             self.show_page("cable_loss")
+
+    def _show_cleanup_page(self):
+        if self.coordinator.state is RunFlowState.MANUAL_CLEANUP_REQUIRED:
+            self.show_page("test")
 
     def on_instrument_error(self, message):
         self.coordinator.fail_finalization(message)
@@ -299,7 +342,7 @@ class ConfigurationWizard(QObject):
             or coordinator.state is RunFlowState.FINALIZING or coordinator.has_pending_run()
             or self.discovery.worker is not None
         )
-        if needs_confirmation and not self._close_approved:
+        if (needs_confirmation or self._confirming_close) and not self._close_approved:
             if not self._confirming_close:
                 self._confirming_close = True
                 self.closeConfirmationChanged.emit()
@@ -312,6 +355,8 @@ class ConfigurationWizard(QObject):
                     return False
             self._shutdown_complete = self.shutdown()
             self._shutdown_failed = not self._shutdown_complete
+            if self._shutdown_failed:
+                self._show_cleanup_page()
             return self._shutdown_complete
         finally:
             self._shutdown_active = False

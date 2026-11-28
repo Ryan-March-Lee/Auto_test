@@ -10,10 +10,10 @@ Rectangle {
     property bool motionEnabled: false
     color: theme.canvas
 
-    function cardRect(supply: string, destination: Item): rect {
+    function cardRect(key: string, destination: Item): rect {
         for (let i = 0; i < list.count; ++i) {
             const card = list.itemAtIndex(i) as DiscoveryCard;
-            if (card && card.code === supply)
+            if (card && card.key === key)
                 return card.mapToItem(destination, Qt.rect(0, 0, card.width, card.height));
         }
         return Qt.rect(root.width / 2 - 43, root.height / 2 - 58, 86, 116);
@@ -135,7 +135,8 @@ Rectangle {
                 required property bool selectable
                 required property bool selected
                 checked: selected
-                checkable: selectable
+                checkable: selectable && (root.form.state.editable ?? true)
+                objectName: "discovered_" + key
                 hoverEnabled: true
                 padding: 10
                 Accessible.name: [code, description, status].filter(Boolean).join(" · ")
@@ -189,7 +190,7 @@ Rectangle {
                 theme: root.theme
                 text: "全选"
                 visible: root.form.state.selectable
-                enabled: !root.form.state.allSelected
+                enabled: (root.form.state.editable ?? true) && !root.form.state.allSelected
                 onClicked: root.form.request("all")
             }
             MeasurementButton {
@@ -197,7 +198,7 @@ Rectangle {
                 theme: root.theme
                 text: "应用设备并继续"
                 visible: root.form.state.selectable
-                enabled: root.form.state.selected
+                enabled: (root.form.state.editable ?? true) && root.form.state.selected
                 highlighted: true
                 onClicked: root.form.request("apply")
             }

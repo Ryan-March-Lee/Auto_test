@@ -1,5 +1,6 @@
 """In-memory readings for the shared configuration projection."""
 
+from decimal import Decimal, InvalidOperation
 import math
 
 
@@ -23,10 +24,12 @@ class NumberField(TextField):
 
     def number(self):
         try:
+            decimal = Decimal(self.text())
             number = float(self.text())
-        except ValueError:
+        except (InvalidOperation, ValueError):
             return None
-        if self.minimum <= number <= self.maximum:
+        # Compare the original decimal, since float parsing alone can hide extra digits.
+        if self.minimum <= number <= self.maximum and decimal == Decimal(str(round(number, self.decimals))):
             return number
         return None
 

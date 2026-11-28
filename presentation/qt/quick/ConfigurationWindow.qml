@@ -10,6 +10,7 @@ ApplicationWindow {
     required property var rackForm
     required property var testForm
     required property var powerForm
+    required property var snapshotForm
     required property var tokens
     objectName: "configurationWindow"
     title: "PA自动测试系统 v1.0"
@@ -109,5 +110,30 @@ ApplicationWindow {
         theme: root.tokens
         text: root.wizard.motionEnabled ? "关闭动效" : "开启动效"
         onClicked: root.wizard.motionEnabled = !root.wizard.motionEnabled
+    }
+    Label {
+        anchors.bottom: parent.bottom
+        anchors.horizontalCenter: parent.horizontalCenter
+        width: Math.min(parent.width - 24, 560)
+        text: root.wizard.message
+        visible: text.length > 0
+        wrapMode: Text.Wrap
+        textFormat: Text.PlainText
+        padding: 10
+        color: root.tokens.text
+        background: Rectangle { color: root.tokens.surface }
+    }
+    Popup {
+        id: snapshotPicker
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(560, root.width - 24)
+        height: Math.min(400, root.height - 24)
+        padding: 0
+        modal: true
+        focus: true
+        visible: root.wizard.snapshotPickerOpen
+        closePolicy: Popup.CloseOnEscape
+        onClosed: root.wizard.dismissSnapshotPicker()
+        contentItem: ConfigurationSnapshotPicker { form: root.snapshotForm; theme: root.tokens }
     }
 }

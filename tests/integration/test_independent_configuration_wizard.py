@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
@@ -32,6 +33,7 @@ class IndependentWizardTests(unittest.TestCase):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         paths = PathService(Path(temporary.name))
+        shutil.copy2(Path(__file__).resolve().parents[2] / "config.mock.json", paths.project_root)
         paths.config_file.write_text(json.dumps(_fully_valid_gui_config()), encoding="utf-8")
         self.engine, self.window, self.wizard = build_configuration_window(
             paths=paths, scanner_factory=two_supply_factory,
@@ -225,3 +227,31 @@ class IndependentWizardTests(unittest.TestCase):
         self.click("discoveryApply")
         self.assertEqual(self.wizard.page, "rack")
         self.assertFalse(transition.property("running"))
+
+    def test_snapshot_picker_cancel_then_load_legacy_and_mock(self):
+        wizard = self.wizard
+        repository = wizard.coordinator.configuration_snapshots
+        repository.save("Legacy", _fully_valid_gui_config())
+        self.click("welcomeLoadSnapshot")
+        self.click("snapshotCancel")
+        self.assertEqual(wizard.page, "welcome")
+        self.assertFalse(wizard.snapshotPickerOpen)
+
+        def load(template):
+            self.click("welcomeLoadSnapshot")
+            index = next(i for i, snapshot in enumerate(repository.list()) if snapshot.is_template == template)
+            self.click(f"snapshotRow{index}")
+            self.click("snapshotLoad")
+            self.assertEqual(wizard.page, "test")
+
+        load(False)
+        self.assertEqual(wizard.rack.slots(), {"DP8B1519": 0})
+        self.assertEqual(wizard.power.rack_slots(), wizard.rack.slots())
+        self.assertTrue(wizard.test.state["editable"])
+        wizard.returnToWelcome()
+        load(True)
+        self.assertTrue(wizard.coordinator.is_mock_mode())
+        self.assertFalse(wizard.test.state["editable"])
+        self.assertTrue(wizard.test.state["simulation"])
+        self.assertTrue(wizard.power.state["readOnly"])
+        self.assertIsNone(wizard.coordinator.prepared_run)

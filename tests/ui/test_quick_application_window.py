@@ -24,6 +24,9 @@ class QuickApplicationWindowTests(unittest.TestCase):
         class Navigation(QObject):
             page = Property(str, lambda self: "welcome", constant=True)
             motionEnabled = Property(bool, lambda self: False, constant=True)
+            message = Property(str, lambda self: "", constant=True)
+            snapshotPickerOpen = Property(bool, lambda self: False, constant=True)
+            entries = Property("QVariantList", lambda self: [], constant=True)
 
         nav = Navigation()
         welcome = WelcomeBinding(None, nav)
@@ -34,6 +37,7 @@ class QuickApplicationWindowTests(unittest.TestCase):
                 engine, window = load_application_window({
                     "wizard": nav, "welcomeForm": welcome, "tokens": WIZARD_THEME,
                     "discoveryForm": nav, "rackForm": nav, "testForm": nav, "powerForm": nav,
+                    "snapshotForm": nav,
                 })
             finally:
                 os.chdir(previous)

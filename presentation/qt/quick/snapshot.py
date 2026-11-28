@@ -19,14 +19,16 @@ class _SnapshotDialog(QDialog):
         self.setFocusProxy(host)
 
 
-class _SnapshotList(QObject):
+class SnapshotList(QObject):
     changed = Signal()
 
-    def __init__(self, repository, log, dialog):
-        super().__init__(dialog)
+    def __init__(self, repository, log, parent, *, choose, cancel, active):
+        super().__init__(parent)
         self._repository = repository
         self._log = log
-        self._dialog = dialog
+        self._choose = choose
+        self._cancel = cancel
+        self._active = active
         self._generation = 0
         self._snapshots = {}
         self._message = ""
@@ -61,13 +63,12 @@ class _SnapshotList(QObject):
     @Slot(str)
     def choose(self, key):
         snapshot = self._snapshots.get(key)
-        if snapshot is not None and self._dialog.isVisible():
-            self._dialog.selected_snapshot = snapshot
-            self._dialog.accept()
+        if snapshot is not None and self._active():
+            self._choose(snapshot)
 
     @Slot()
     def cancel(self):
-        self._dialog.reject()
+        self._cancel()
 
 
 class SnapshotPicker(_SnapshotDialog):
@@ -77,7 +78,13 @@ class SnapshotPicker(_SnapshotDialog):
         self.setWindowTitle("加载配置")
         self.setMinimumSize(360, 260)
         self.resize(560, 400)
-        self._mount("ConfigurationSnapshotPicker.qml", _SnapshotList(repository, log, self))
+        self._mount("ConfigurationSnapshotPicker.qml", SnapshotList(
+            repository, log, self, choose=self._accept_snapshot, cancel=self.reject, active=self.isVisible,
+        ))
+
+    def _accept_snapshot(self, snapshot):
+        self.selected_snapshot = snapshot
+        self.accept()
 
 
 class _SnapshotName(QObject):

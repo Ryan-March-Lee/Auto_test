@@ -11,12 +11,14 @@ from ..composition import (build_configuration_snapshot_repository, build_device
 from ..config_form_bindings import effective_device_bindings
 from ..configuration_editor import ConfigurationEditor
 from ..configuration_session import apply_discovered_devices
+from ..rack_layout import configured_power_supply_ids, normalize_rack_slots
 from ..test_mode import apply_test_mode
 from ..theme import PAGE_CONTENT_MAX_WIDTH, TOKENS
 from .application_window import load_application_window
 from .discovery_session import DiscoverySession
 from .power_edit_session import PowerEditSession
 from .rack_session import RackSession
+from .snapshot import SnapshotList
 from .test_edit_session import TestEditSession
 from .welcome import WelcomeBinding
 
@@ -29,15 +31,25 @@ class ConfigurationWizard(QObject):
     pageChanged = Signal()
     motionChanged = Signal()
     sessionReset = Signal()
+    snapshotPickerChanged = Signal()
+    messageChanged = Signal()
 
     def __init__(self, coordinator, scanner_factory):
         super().__init__()
         self.coordinator = coordinator
         self.welcome = WelcomeBinding(None, self)
         self.welcome.modeSelected.connect(self.start_session)
+        self.welcome.loadRequested.connect(self.open_snapshot_picker)
         self._page = "welcome"
         self._motion_enabled = True
         self._rack_confirmed = False
+        self._snapshot_picker_open = False
+        self._message = ""
+        self.snapshots = SnapshotList(
+            coordinator.configuration_snapshots, _LOG.warning, self,
+            choose=self.load_snapshot, cancel=self.dismissSnapshotPicker,
+            active=lambda: self._snapshot_picker_open and self._page == "welcome",
+        )
         self.view_model = ConfigurationViewModel()
         self.discovery = DiscoverySession(self, scanner_factory)
         self.rack = RackSession(self)
@@ -72,10 +84,53 @@ class ConfigurationWizard(QObject):
         self.coordinator.clear_realtime_data()
         self.sessionReset.emit()
 
+    @Property(str, notify=messageChanged)
+    def message(self):
+        return self._message
+
+    def report_message(self, message):
+        self._message = message
+        self.messageChanged.emit()
+
+    @Property(bool, notify=snapshotPickerChanged)
+    def snapshotPickerOpen(self):
+        return self._snapshot_picker_open
+
+    @Slot()
+    def open_snapshot_picker(self):
+        if self._page == "welcome":
+            self.snapshots.refresh()
+            self._snapshot_picker_open = True
+            self.snapshotPickerChanged.emit()
+
+    @Slot()
+    def dismissSnapshotPicker(self):
+        if self._snapshot_picker_open:
+            self._snapshot_picker_open = False
+            self.snapshotPickerChanged.emit()
+
+    def load_snapshot(self, snapshot):
+        self.dismissSnapshotPicker()
+        coordinator = self.coordinator
+        if not coordinator.load_named_configuration(snapshot.configuration_path, display_name=snapshot.display_name):
+            self.report_message(f"加载配置失败：{coordinator.last_load_error}")
+            return
+        self.report_message("")
+        self.reset_measurement_projection()
+        self.discovery.reset(self.view_model.view_state().instrument_addresses)
+        ids = configured_power_supply_ids(coordinator.config)
+        slots = normalize_rack_slots(snapshot.rack_slots, ids)
+        self.rack.load(coordinator.config, slots, supply_ids=ids)
+        self.power.set_rack_slots(slots)
+        self._rack_confirmed = True
+        coordinator.begin_configuration()
+        self.show_page("test")
+
     @Slot(bool)
     def start_session(self, driver_enabled):
-        if self._page != "welcome":
+        if self._page != "welcome" or self._snapshot_picker_open:
             return
+        self.report_message("")
         coordinator = self.coordinator
         config = apply_test_mode(dict(coordinator.load_configuration()), driver_enabled)
         coordinator.config = config
@@ -133,5 +188,6 @@ def build_configuration_window(*, paths=None, config_path=None, scanner_factory=
         "rackForm": wizard.rack,
         "testForm": wizard.test,
         "powerForm": wizard.power,
+        "snapshotForm": wizard.snapshots,
     })
     return engine, window, wizard

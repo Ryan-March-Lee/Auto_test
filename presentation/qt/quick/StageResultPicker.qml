@@ -6,6 +6,11 @@ Item {
     required property var adapter
     property string title: ""
 
+    Connections {
+        target: root.adapter
+        function onRequested(title, directory) { root.open(title, directory); }
+    }
+
     FileDialog {
         id: picker
         title: root.title

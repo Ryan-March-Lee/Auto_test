@@ -12,7 +12,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
-from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QRectF, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QRectF, Qt, QUrl
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
 
@@ -617,6 +617,64 @@ class IndependentWizardTests(unittest.TestCase):
                 self.assertEqual(list(axis.lines[0].get_ydata()), expected)
             self.assertIn("归档", session.archivalText)
 
+    def finish_measurement(self, controller):
+        self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=30000),
+                        (controller.state.status, self.wizard.workspace.status.text))
+        self.assertIs(controller.state.status, MeasurementStatus.COMPLETED, self.wizard.workspace.status.text)
+        return controller.state.view_state.result.value
+
+    def run_cable_loss(self, controller):
+        self.click("startCableLoss")
+        self.wait_for_wiring("路径 1")
+        self.click("acceptWiring")
+        self.wait_for_wiring("路径 2")
+        self.click("acceptWiring")
+        return self.finish_measurement(controller)
+
+    def pick_measurement_file(self, path=None):
+        workspace = self.wizard.workspace
+        self.assertIsNotNone(workspace._pending_result)
+        if path is None:
+            workspace.picker.cancel()
+        else:
+            workspace.picker.selectedFile(QUrl.fromLocalFile(str(path)))
+        self.app.processEvents()
+
+    def test_driver_and_amplifier_use_archived_calibrations_and_project_results(self):
+        with (patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: None),
+              patch("infrastructure.persistence.stage_artifact_repository._default_report_plots",
+                    return_value=({}, ()))):
+            controller = self.enter_mock_measurement()
+            workspace = self.wizard.workspace
+            workspace.navigate("driver_mapping")
+            self.assertEqual(workspace.stage, "driver_mapping")
+            self.click("startCableLoss")
+            self.assertFalse(workspace.wiring.dialogOpen)
+            self.assertIn("请先加载", workspace.status.text)
+            workspace.navigate("cable_loss")
+            cable = self.run_cable_loss(controller)
+            driver = workspace.driver_mapping_page
+            selected = driver.cable_loss_selection
+            self.assertEqual(selected.path, cable.result_reference["archive_path"])
+            workspace.navigate("driver_mapping")
+            with patch.object(workspace.picker, "open"):
+                driver.controls.request("load")
+                self.pick_measurement_file()
+                self.assertIs(driver.cable_loss_selection, selected)
+                corrupt = Path(selected.path).with_name("corrupt.json")
+                corrupt.write_text("{", encoding="utf-8")
+                driver.controls.request("load")
+                self.pick_measurement_file(corrupt)
+                self.assertIs(driver.cable_loss_selection, selected)
+                self.assertIn("失败", workspace.status.text)
+            with patch.object(controller, "start_driver_mapping", wraps=controller.start_driver_mapping) as start:
+                self.click("startCableLoss")
+                self.wait_for_wiring("驱动映射")
+                self.click("acceptWiring")
+                self.finish_measurement(controller)
+                command = start.call_args.args[0]
+                self.assertEqual(command.cable_loss_path, Path(selected.path))
+                self.assertEqual(command.cable_loss_digest, selected.digest)
     def test_cancel_queued_connection_and_retry_cleanup(self):
         coordinator = self.open_saved_test_configuration()
 

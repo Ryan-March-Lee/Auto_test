@@ -11,7 +11,7 @@ class StageResultPicker(QuickHost):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.adapter = _PickerAdapter(self)
+        self.adapter = PickerAdapter(self)
         self.adapter.selected.connect(self.selected)
         self.adapter.selection_cancelled.connect(self.selection_cancelled)
         self.load_component("StageResultPicker.qml", {"adapter": self.adapter})
@@ -22,9 +22,13 @@ class StageResultPicker(QuickHost):
             root.open(title, QUrl.fromLocalFile(str(directory)))
 
 
-class _PickerAdapter(QObject):
+class PickerAdapter(QObject):
     selected = Signal(str)
     selection_cancelled = Signal()
+    requested = Signal(str, QUrl)
+
+    def open(self, title, directory):
+        self.requested.emit(title, QUrl.fromLocalFile(str(directory)))
 
     @Slot(QUrl)
     def selectedFile(self, url):

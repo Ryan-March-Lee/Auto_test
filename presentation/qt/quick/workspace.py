@@ -6,13 +6,24 @@ from PySide6.QtCore import QObject, Property, Signal, Slot
 
 from ..measurement_stage import MEASUREMENT_STAGES
 from ..measurement_workspace import mode_text
+from ..stage_result_selection import (
+    backfill_simulated_calibration,
+    load_driver_mapping_cable_loss,
+)
 from ..workspace_state import WorkspaceRunState
-from .measurement_session import CableLossSession
+from .measurement_session import CableLossSession, DriverMappingSession
+from .stage_result_picker import PickerAdapter
 from .stage_rail import StageRailAdapter, stage_rail_theme
 from .status_line import StatusAdapter
 from .workspace_progress import ProgressAdapter
 from .workspace_status import BadgeAdapter
 from .wiring import Wiring
+
+
+_RESULT_PICKERS = {
+    "driver_cable_loss": ("选择驱动映射使用的线损测量结果", "cable_loss_results_dir",
+                          load_driver_mapping_cable_loss),
+}
 
 
 class Workspace(QObject):
@@ -37,7 +48,14 @@ class Workspace(QObject):
         self._stage = ""
         self._wiring = Wiring(self)
         self.cable_loss_page = CableLossSession(self)
-        self._sessions = {self.cable_loss_page.key: self.cable_loss_page}
+        self.driver_mapping_page = DriverMappingSession(self)
+        self._sessions = {session.key: session for session in (
+            self.cable_loss_page, self.driver_mapping_page,
+        )}
+        self._picker = PickerAdapter(self)
+        self._picker.selected.connect(self._result_selected)
+        self._picker.selection_cancelled.connect(self._result_cancelled)
+        self._pending_result = None
         for session in self._sessions.values():
             session.bind_controller(self.controller)
         self.controller.signals.state_changed.connect(self._observe_state)
@@ -45,6 +63,7 @@ class Workspace(QObject):
         self.controller.signals.message.connect(wizard.add_log_message)
         self.controller.signals.rejected.connect(wizard.add_log_message)
         self.controller.signals.thread_finished.connect(self._thread_finished)
+        self.controller.signals.result.connect(self._backfill_calibration)
         wizard.motionChanged.connect(self._sync_motion)
         wizard.pageChanged.connect(self._sync_page)
         wizard.sessionReset.connect(self.reset)
@@ -56,6 +75,7 @@ class Workspace(QObject):
     status = Property(QObject, lambda self: self._status, constant=True)
     railTheme = Property("QVariantMap", lambda self: self._rail_theme, constant=True)
     wiring = Property(QObject, lambda self: self._wiring, constant=True)
+    picker = Property(QObject, lambda self: self._picker, constant=True)
     session = Property(QObject, lambda self: self._sessions.get(self._stage), notify=changed)
     sessions = Property("QVariantList", lambda self: list(self._sessions.values()), constant=True)
 
@@ -64,7 +84,33 @@ class Workspace(QObject):
         return self.wizard.shutdown_in_progress()
 
     def dialog_blocked(self):
-        return self.closing or self.wizard.closeConfirmationOpen or self._wiring.dialogOpen
+        return (self.closing or self.wizard.closeConfirmationOpen or self._wiring.dialogOpen
+                or self._pending_result is not None)
+
+    def add_log_message(self, message):
+        self.wizard.add_log_message(message)
+
+    def _backfill_calibration(self, reference):
+        backfill_simulated_calibration(self, reference)
+
+    def choose_result(self, target):
+        if self.dialog_blocked() or self.controller.is_busy:
+            return
+        title, directory_name, loader = _RESULT_PICKERS[target]
+        self._pending_result = (self.coordinator.current_run_id(), self._stage, loader)
+        directory = getattr(self.coordinator.current_result_paths(), directory_name)
+        self._picker.open(title, directory)
+
+    def _result_selected(self, path):
+        pending, self._pending_result = self._pending_result, None
+        if pending is None or self.closing or self.wizard.closeConfirmationOpen or self.controller.is_busy:
+            return
+        run_id, stage, loader = pending
+        if (self.coordinator.current_run_id(), self._stage) == (run_id, stage):
+            loader(self, path)
+
+    def _result_cancelled(self):
+        self._result_selected("")
 
     def invalidate_wiring(self):
         self._wiring.invalidate()
@@ -72,6 +118,7 @@ class Workspace(QObject):
             session.invalidate_wiring()
 
     def release_sessions(self):
+        self._pending_result = None
         for session in self._sessions.values():
             session.close()
 
@@ -100,6 +147,7 @@ class Workspace(QObject):
         self.refresh_controls()
 
     def reset(self, run_id=None):
+        self._pending_result = None
         self.invalidate_wiring()
         for session in self._sessions.values():
             session.reset()

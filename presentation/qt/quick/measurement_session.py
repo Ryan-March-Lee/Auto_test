@@ -3,12 +3,13 @@
 
 from PySide6.QtCore import QObject, Property, QTimer, Signal, Slot
 
+from application.dto.measurement_requests import StageResultDigest
 
 from ..archival_page import ArchivalPageMixin
 from ..cable_loss_projection import CABLE_LABELS, CableLossProjection, cable_loss_rows
 from ..measurement_controls import MeasurementAction, MeasurementControlPresenter
 from ..measurement_start_facade import MeasurementStartFacade, StartMeasurementRequest
-from ..measurement_state import MeasurementKind, MeasurementStatus
+from ..measurement_state import MeasurementKind, MeasurementStatus, StageResultSelection
 from ..pages import PageControllerBindingMixin
 from ..realtime_plot import CABLE_LOSS_PANELS
 from ..stage_summary import frequency_headline
@@ -352,3 +353,71 @@ class CableLossSession(MeasurementSession):
         if frequency in self._points.points:
             self._frequency = frequency
             self._publish_result()
+
+
+class CalibratedSession(MeasurementSession):
+    def __init__(self, workspace, kind, diagram, title):
+        super().__init__(workspace, kind, diagram, title)
+        self.cable_loss_selection = None
+        self.driver_mapping_selection = None
+
+    def clear_results(self):
+        pass
+
+    def requires_driver_mapping(self):
+        return False
+
+    def start_block_reason(self):
+        missing = []
+        if self.cable_loss_selection is None:
+            missing.append("线损测量结果")
+        if self.requires_driver_mapping() and self.driver_mapping_selection is None:
+            missing.append("驱动映射测量结果")
+        return f"请先加载{self._title}使用的" + "和".join(missing) if missing else None
+
+    def _request(self):
+        cable = self.cable_loss_selection
+        mapping = self.driver_mapping_selection if self.requires_driver_mapping() else None
+        return StartMeasurementRequest.from_session(
+            self.kind, self.workspace.coordinator.resolve_measurement_session(),
+            cable_loss_path=cable.path if cable else None,
+            cable_loss_digest=cable.digest if cable else None,
+            driver_mapping_path=mapping.path if mapping else None,
+            driver_mapping_digest=mapping.digest if mapping else None,
+        )
+
+    def show_loaded_cable_loss(self, *, path, filename, created_at, sha256, size_bytes):
+        self.cable_loss_selection = StageResultSelection(
+            path, filename, created_at, StageResultDigest(sha256, size_bytes),
+        )
+        self._report_selection(self.cable_loss_selection)
+
+    def show_loaded_driver_mapping(self, *, path, filename, created_at, sha256, size_bytes):
+        self.driver_mapping_selection = StageResultSelection(
+            path, filename, created_at, StageResultDigest(sha256, size_bytes),
+        )
+        self._report_selection(self.driver_mapping_selection)
+
+    def _report_selection(self, selection):
+        self._log_callback(f"已选择{self._title}的校准输入：{selection.filename}（{selection.created_at}）")
+        self.changed.emit()
+
+    @Property("QStringList", notify=MeasurementSession.changed)
+    def calibrationSources(self):
+        return [f"{label}：{selection.filename}（{selection.created_at}）" for label, selection in (
+            ("线损", self.cable_loss_selection),
+            ("驱动映射", self.driver_mapping_selection if self.requires_driver_mapping() else None),
+        ) if selection is not None]
+
+    def reset(self):
+        self.cable_loss_selection = None
+        self.driver_mapping_selection = None
+        super().reset()
+
+
+class DriverMappingSession(CalibratedSession):
+    def __init__(self, workspace):
+        super().__init__(workspace, MeasurementKind.DRIVER_MAPPING, "driver_mapping", "驱动映射")
+
+    def load(self):
+        self.workspace.choose_result("driver_cable_loss")

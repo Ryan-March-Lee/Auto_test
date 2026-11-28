@@ -73,6 +73,17 @@ ColumnLayout {
                                 wrapMode: Text.Wrap
                                 color: root.theme.text_secondary
                             }
+                            Repeater {
+                                model: stageLoader.modelData.calibrationSources ?? []
+                                delegate: Label {
+                                    required property string modelData
+                                    Layout.fillWidth: true
+                                    text: modelData
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.WrapAnywhere
+                                    color: root.theme.text_secondary
+                                }
+                            }
                         }
                         Loader {
                             Layout.fillWidth: true

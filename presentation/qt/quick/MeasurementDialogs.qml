@@ -9,6 +9,7 @@ Item {
     required property real windowWidth
     required property real windowHeight
 
+    StageResultPicker { adapter: root.workspace.picker }
     Dialog {
         objectName: "measurementWiringDialog"
         anchors.centerIn: Overlay.overlay

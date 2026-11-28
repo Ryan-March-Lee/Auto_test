@@ -66,7 +66,7 @@ finally:
         raise RuntimeError('Production window refused to close')
 """
 
-# 让启动器照常进入独立窗口的事件循环，通过定时器验证生产装配并正常关窗。
+# 让启动器以无参数默认入口进入独立窗口的事件循环，通过定时器验证生产装配并正常关窗。
 _LOAD_QUICK_RELEASE = """
 import sys
 from pathlib import Path
@@ -231,8 +231,8 @@ class QmlReleaseGateTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertNotRegex(result.stderr, r"\.qml:\d+(?::\d+)?:")
 
-            quick_args = ("-c", _LOAD_QUICK_RELEASE, str(release), "--quick-preview")
-            result = run(*quick_args)
+            default_args = ("-c", _LOAD_QUICK_RELEASE, str(release))
+            result = run(*default_args)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertNotRegex(result.stderr, r"\.qml:\d+(?::\d+)?:")
 
@@ -241,7 +241,7 @@ class QmlReleaseGateTests(unittest.TestCase):
             self.assertNotEqual(broken.returncode, 0, broken.stdout + broken.stderr)
             self.assertRegex(broken.stderr, r"Welcome\.qml:\d+(?::\d+)?:.*MeasurementButton")
 
-            broken = run(*quick_args)
+            broken = run(*default_args)
             self.assertEqual(broken.returncode, 6, broken.stdout + broken.stderr)
             self.assertRegex(broken.stderr, r"ConfigurationWindow\.qml:\d+(?::\d+)?:.*MeasurementButton")
 

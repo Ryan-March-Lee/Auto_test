@@ -204,7 +204,7 @@ Rectangle {
             MeasurementButton {
                 objectName: "powerBack"
                 theme: root.theme
-                text: "上一步"
+                text: root.form.state.backText ?? "上一步"
                 visible: root.form.state.back
                 enabled: root.form.state.navigable
                 onClicked: root.form.request("back")

@@ -50,6 +50,7 @@ class TestEditSession(QObject):
         self.attenuator_combo = Selection(ATTENUATOR_TYPES)
         self.read_only_reason = None
         self.simulation_reason = None
+        self._frozen_reason = None
         self._finalizing = False
         self._clean = None
         self.apply_config({})
@@ -123,6 +124,10 @@ class TestEditSession(QObject):
 
     def set_read_only(self, reason):
         self.read_only_reason = reason
+        self.changed.emit()
+
+    def set_run_frozen(self, reason):
+        self._frozen_reason = reason
         self.changed.emit()
 
     def set_simulation_mode(self, _active, reason):
@@ -222,10 +227,12 @@ class TestEditSession(QObject):
         reconnect = coordinator.can_reconnect_current_run()
         cancelling = self._finalizing and coordinator.connection_cancelling
         return {
-            "driver": self.test_mode_enabled, "readOnly": self.read_only_reason or "",
+            "driver": self.test_mode_enabled, "readOnly": self.read_only_reason or self._frozen_reason or "",
             "simulation": self.simulation_reason or "", "editable": self._editable(),
             "back": not self._finalizing and not cleanup,
-            "finalize": not (self.read_only_reason or self._finalizing or cleanup), "cleanupRequired": cleanup,
+            "finalize": not (self.read_only_reason or self._finalizing or cleanup)
+                        and (not self._frozen_reason or reconnect),
+            "cleanupRequired": cleanup,
             "finalizeText": "重新连接仪器" if reconnect else "进入模拟会话" if self.simulation_reason else "连接仪器",
             "finalizeTip": "", "status": "正在取消连接…" if cancelling else self.view_model.run_status,
             "connecting": self._finalizing, "cancelling": cancelling, "error": self._error,
@@ -233,7 +240,7 @@ class TestEditSession(QObject):
         }
 
     def _editable(self):
-        return not (self._finalizing or self.read_only_reason or self.simulation_reason)
+        return not (self._finalizing or self.read_only_reason or self.simulation_reason or self._frozen_reason)
 
     def _edited(self):
         self._error = ""

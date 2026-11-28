@@ -36,6 +36,7 @@ class PowerEditSession(QObject):
         self._slots = {}
         self._supplies = []
         self.read_only_reason = None
+        self._frozen_reason = None
         self._finalizing = False
         self.apply_config({})
 
@@ -121,6 +122,10 @@ class PowerEditSession(QObject):
         self.read_only_reason = reason
         self.changed.emit()
 
+    def set_run_frozen(self, reason):
+        self._frozen_reason = reason
+        self.changed.emit()
+
     def set_finalizing(self, active):
         self._finalizing = active
         self.changed.emit()
@@ -182,8 +187,10 @@ class PowerEditSession(QObject):
 
     @Property("QVariantMap", notify=changed)
     def state(self):
-        return {"driver": self.test_mode_enabled, "editable": not (self.read_only_reason or self._finalizing),
-                "readOnly": self.read_only_reason or "", "back": True, "navigable": not self._finalizing,
+        reason = self.read_only_reason or self._frozen_reason
+        return {"driver": self.test_mode_enabled, "editable": not (reason or self._finalizing),
+                "readOnly": reason or "", "back": True, "navigable": not self._finalizing,
+                "backText": "返回欢迎页" if self._frozen_reason else "上一步",
                 "error": self._error}
 
     @Property("QVariantMap", notify=changed)
@@ -281,7 +288,10 @@ class PowerEditSession(QObject):
         if self.wizard.page != "power" or self._finalizing:
             return
         if action == "back":
-            self.wizard.show_page("rack")
+            if self._frozen_reason:
+                self.wizard.returnToWelcome()
+            else:
+                self.wizard.show_page("rack")
         elif action == "next":
             errors = self.input_errors()
             if errors:

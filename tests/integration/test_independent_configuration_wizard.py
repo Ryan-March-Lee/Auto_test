@@ -68,11 +68,13 @@ class IndependentWizardTests(unittest.TestCase):
         self.click("welcomeWithDriver")
         self.assertEqual(self.wizard.page, "discovery")
         self.assertTrue(coordinator.config["driver_mode"]["enabled"])
+        self.assertTrue(coordinator.store_realtime_data({"frequency": 2.4}))
         self.click("discoveryWelcome")
         self.assertEqual(self.wizard.page, "welcome")
         self.click("welcomeWithoutDriver")
         self.assertIs(self.wizard.coordinator, coordinator)
         self.assertFalse(coordinator.config["driver_mode"]["enabled"])
+        self.assertEqual(coordinator.realtime_buffer.frequencies, [])
         self.assertEqual(len(resets), 3)
 
     def test_scan_and_apply_stable_device_bindings(self):
@@ -343,7 +345,13 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertFalse(coordinator.controller.is_busy)
         self.click("cableLossReturn")
         self.assertEqual(self.wizard.page, "test")
-        self.assertTrue(coordinator.release_instrument_port())
+        self.assertFalse(quick_control(self.window, "freq_startInput").isEnabled())
+        self.assertIn("冻结配置", self.wizard.test.state["readOnly"])
+        self.click("configurationBack")
+        self.assertFalse(self.wizard.power.state["editable"])
+        self.click("powerBack")
+        self.assertEqual(self.wizard.page, "welcome")
+        self.assertEqual(port.close_calls, 1)
 
     def test_cancel_queued_connection_and_retry_cleanup(self):
         coordinator = self.open_saved_test_configuration()

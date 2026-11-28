@@ -26,6 +26,7 @@ from .welcome import WelcomeBinding
 
 _LOG = logging.getLogger(__name__)
 WIZARD_THEME = {**TOKENS, "contentWidth": PAGE_CONTENT_MAX_WIDTH}
+_FROZEN_RUN_REASON = "当前执行会话使用冻结配置；返回欢迎页可开始新的配置会话。"
 
 
 class ConfigurationWizard(QObject):
@@ -214,6 +215,8 @@ class ConfigurationWizard(QObject):
     @Slot()
     def returnToWelcome(self):
         if self._page != "welcome" and self.coordinator.abandon_current_session():
+            self.test.set_run_frozen(None)
+            self.power.set_run_frozen(None)
             self.discovery.clear()
             self.reset_measurement_projection()
             self.show_page("welcome")
@@ -264,6 +267,8 @@ class ConfigurationWizard(QObject):
             return
         if (not self._shutdown_active and not self._shutdown_complete
                 and self.coordinator.measurement_session_ready() and self._page == "test"):
+            self.test.set_run_frozen(_FROZEN_RUN_REASON)
+            self.power.set_run_frozen(_FROZEN_RUN_REASON)
             self.report_message("")
             self.show_page("cable_loss")
 

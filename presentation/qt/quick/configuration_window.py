@@ -24,6 +24,7 @@ from .rack_session import RackSession
 from .snapshot import SnapshotList, SnapshotName
 from .test_edit_session import TestEditSession
 from .welcome import WelcomeBinding
+from .workspace import Workspace
 
 _LOG = logging.getLogger(__name__)
 WIZARD_THEME = {**TOKENS, "contentWidth": PAGE_CONTENT_MAX_WIDTH}
@@ -81,6 +82,7 @@ class ConfigurationWizard(QObject):
         self._shutdown_complete = False
         self._shutdown_failed = False
         self._handoff_deferred = False
+        self.workspace = Workspace(self)
         self.shutdown = WindowShutdown(coordinator, coordinator.controller, CloseActions(
             confirm=lambda: self._close_approved,
             invalidate_wiring=self.wiringInvalidated.emit,
@@ -130,10 +132,12 @@ class ConfigurationWizard(QObject):
 
     def add_log_message(self, message):
         _LOG.info(message)
+        self.workspace.status.add_log_message(message)
 
     def report_warning(self, title, message):
         _LOG.warning("%s: %s", title, message)
         self.report_message(f"{title}：{message}")
+        self.workspace.status.add_log_message(self.message)
 
     def write_block_reason(self):
         """The same guard applies to all configuration mutations, regardless of page."""
@@ -309,6 +313,8 @@ class ConfigurationWizard(QObject):
         if (not self._shutdown_active and not self._shutdown_complete
                 and self.coordinator.measurement_session_ready() and self._page == "test"):
             self.report_message("")
+            self.workspace.bind_run()
+            self.add_log_message(self.coordinator.measurement_entry_message())
             self.show_page("cable_loss")
 
     def _show_cleanup_page(self):
@@ -326,7 +332,7 @@ class ConfigurationWizard(QObject):
 
     @Slot()
     def returnToConfiguration(self):
-        if self._page == "cable_loss":
+        if self.workspace.active and not self.coordinator.controller.is_busy and not self._confirming_close:
             self.show_page("test")
 
     @Property(bool, notify=closeConfirmationChanged)
@@ -389,7 +395,8 @@ def build_configuration_window(*, paths=None, config_path=None, scanner_factory=
 
     coordinator = ApplicationCoordinator(
         paths=paths, config_path=config_path,
-        log=_LOG.info, warn=warn, error=lambda message: warn("错误", message),
+        log=lambda message: wizard.add_log_message(message), warn=warn,
+        error=lambda message: warn("错误", message),
         configuration_snapshots=build_configuration_snapshot_repository(paths),
         mock_paths=build_mock_data_paths(paths),
     )
@@ -403,5 +410,6 @@ def build_configuration_window(*, paths=None, config_path=None, scanner_factory=
         "snapshotForm": wizard.snapshots,
         "snapshotNameForm": wizard.snapshot_name,
         "closeBinding": wizard.close_binding,
+        "workspaceForm": wizard.workspace,
     })
     return engine, window, wizard

@@ -9,7 +9,7 @@ from ..theme import TOKENS
 class WorkspaceStatusBadge(QuickHost):
     def __init__(self, text, parent=None):
         super().__init__(parent)
-        self.adapter = _BadgeAdapter(self, text)
+        self.adapter = BadgeAdapter(self, text)
         self.load_component("WorkspaceStatus.qml", {"adapter": self.adapter})
         self.setFixedHeight(36)
 
@@ -17,7 +17,7 @@ class WorkspaceStatusBadge(QuickHost):
     def text(self): return self.adapter._text
 
 
-class _BadgeAdapter(QObject):
+class BadgeAdapter(QObject):
     changed = Signal()
 
     def __init__(self, parent, text):

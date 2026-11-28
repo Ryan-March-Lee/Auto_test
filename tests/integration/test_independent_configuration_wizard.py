@@ -496,6 +496,24 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertEqual(self.wizard.page, "welcome")
         self.assertEqual(port.close_calls, 1)
 
+    def test_workbench_navigation_keeps_selection_on_refusal_and_resets_summaries(self):
+        coordinator = self.open_saved_test_configuration()
+        workspace = self.wizard.workspace
+        self.wizard.show_page("cable_loss")
+        workspace.rail.requestStage("driver_mapping")
+        self.assertEqual(workspace.rail.current_key(), "cable_loss")
+        workspace.rail.requestStage("amplifier")
+        self.assertEqual(self.wizard.page, "amplifier")
+        self.wizard.motionEnabled = False
+        workspace.rail.requestStage("cable_loss")
+        self.assertEqual(quick_control(self.window, "measurementStageContent").opacity(), 1)
+        coordinator.controller.signals.message.emit("公共状态")
+        self.assertEqual(workspace.status.text, "公共状态")
+        workspace.rail.set_summary("cable_loss", "旧结果")
+        self.wizard.returnToWelcome()
+        self.assertEqual(workspace.rail.item("cable_loss").summary, "")
+        self.assertIsNone(workspace.rail.current_key())
+
     def test_cancel_queued_connection_and_retry_cleanup(self):
         coordinator = self.open_saved_test_configuration()
 

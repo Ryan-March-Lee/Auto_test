@@ -15,6 +15,7 @@ ApplicationWindow {
     required property var snapshotNameForm
     required property var tokens
     required property var closeBinding
+    property var workspaceForm: null
     objectName: "configurationWindow"
     title: "PA自动测试系统 v1.0"
     visible: false
@@ -140,19 +141,11 @@ ApplicationWindow {
     }
     Loader {
         anchors.fill: parent
-        active: root.wizard.page === "cable_loss"
-        sourceComponent: Item {
-            objectName: "cableLossTarget"
-            ColumnLayout {
-                anchors.centerIn: parent
-                Label { text: "线损测量 · 流程验证"; color: root.tokens.text }
-                MeasurementButton {
-                    objectName: "cableLossReturn"
-                    theme: root.tokens
-                    text: "返回测试配置"
-                    onClicked: root.wizard.returnToConfiguration()
-                }
-            }
+        active: root.workspaceForm !== null && root.workspaceForm.active
+        sourceComponent: MeasurementWorkspace {
+            workspace: root.workspaceForm
+            theme: root.tokens
+            wizard: root.wizard
         }
     }
     MeasurementButton {
@@ -161,6 +154,7 @@ ApplicationWindow {
         anchors.right: parent.right
         anchors.margins: 12
         theme: root.tokens
+        visible: root.workspaceForm === null || !root.workspaceForm.active
         text: root.wizard.motionEnabled ? "关闭动效" : "开启动效"
         onClicked: root.wizard.motionEnabled = !root.wizard.motionEnabled
     }
@@ -170,7 +164,7 @@ ApplicationWindow {
         anchors.horizontalCenter: parent.horizontalCenter
         width: Math.min(parent.width - 24, 560)
         text: root.wizard.message
-        visible: text.length > 0
+        visible: text.length > 0 && (root.workspaceForm === null || !root.workspaceForm.active)
         wrapMode: Text.Wrap
         textFormat: Text.PlainText
         padding: 10

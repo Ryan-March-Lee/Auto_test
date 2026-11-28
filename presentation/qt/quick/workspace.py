@@ -1,0 +1,124 @@
+"""Persistent workbench state for the independent QML window."""
+
+import math
+
+from PySide6.QtCore import QObject, Property, Signal, Slot
+
+from ..measurement_stage import MEASUREMENT_STAGES
+from ..measurement_workspace import mode_text
+from ..workspace_state import WorkspaceRunState
+from .stage_rail import StageRailAdapter, stage_rail_theme
+from .status_line import StatusAdapter
+from .workspace_progress import ProgressAdapter
+from .workspace_status import BadgeAdapter
+
+
+class Workspace(QObject):
+    changed = Signal()
+    stageChanged = Signal(int)
+
+    def __init__(self, wizard):
+        super().__init__(wizard)
+        self.wizard = wizard
+        self.coordinator = wizard.coordinator
+        self.controller = self.coordinator.controller
+        self._stages = {stage.key: stage for stage in MEASUREMENT_STAGES if stage.kind is not None}
+        self._rail = StageRailAdapter(MEASUREMENT_STAGES, self)
+        self._rail.set_stage_enabled("visualization", False)
+        self._rail.set_stage_enabled("driver_mapping", False)
+        self._rail.stage_selected.connect(self.navigate)
+        self._rail_theme = stage_rail_theme()
+        self._progress = ProgressAdapter(self)
+        self._badge = BadgeAdapter(self, mode_text(None))
+        self._status = StatusAdapter(self)
+        self._run_state = WorkspaceRunState()
+        self._stage = ""
+        self.controller.signals.state_changed.connect(self._observe_state)
+        self.controller.signals.progress.connect(self._observe_progress)
+        self.controller.signals.message.connect(wizard.add_log_message)
+        self.controller.signals.rejected.connect(wizard.add_log_message)
+        self.controller.signals.thread_finished.connect(self._thread_finished)
+        wizard.motionChanged.connect(self._sync_motion)
+        wizard.pageChanged.connect(self._sync_page)
+        wizard.sessionReset.connect(self.reset)
+
+    rail = Property(QObject, lambda self: self._rail, constant=True)
+    progress = Property(QObject, lambda self: self._progress, constant=True)
+    badge = Property(QObject, lambda self: self._badge, constant=True)
+    status = Property(QObject, lambda self: self._status, constant=True)
+    railTheme = Property("QVariantMap", lambda self: self._rail_theme, constant=True)
+
+    @Property(str, notify=changed)
+    def stage(self):
+        return self._stage
+
+    @Property(bool, notify=changed)
+    def active(self):
+        return bool(self._stage)
+
+    @Property(bool, notify=changed)
+    def canAnimate(self):
+        return self.wizard.motionEnabled and not self.controller.is_busy
+
+    def bind_run(self):
+        run_id = self.coordinator.current_run_id()
+        if run_id != self._run_state.run_id():
+            self.reset(run_id)
+        driver_enabled = self.coordinator.amplifier_driver_mode()
+        self._rail.set_stage_enabled("driver_mapping", driver_enabled)
+        self._badge.set_text(mode_text(driver_enabled, simulation=self.coordinator.is_simulated_run_active()))
+
+    def reset(self, run_id=None):
+        for key, state in self._run_state.reset_run(run_id).items():
+            self._rail.set_state(key, state)
+        for key in self._stages:
+            self._rail.set_summary(key, "")
+        self._progress.set_active(False)
+        self._status.clear_log()
+
+    def _observe_state(self, state):
+        if self._run_state.run_id() is not None:
+            for key, stage_state in self._run_state.observe(state).items():
+                self._rail.set_state(key, stage_state)
+        self._progress.set_active(state.is_active)
+        self.changed.emit()
+
+    def _observe_progress(self, value):
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            self._progress.set_value(value)
+
+    def _thread_finished(self):
+        self.coordinator.release_port_after_measurement()
+        self.changed.emit()
+
+    def _sync_motion(self):
+        self._rail.set_animations_enabled(self.wizard.motionEnabled)
+        self.changed.emit()
+
+    def _sync_page(self):
+        previous = self._stages.get(self._stage)
+        current = self._stages.get(self.wizard.page)
+        self._stage = current.key if current else ""
+        self._rail.set_host_visible(self.active)
+        self._rail.set_current(self._stage or None)
+        direction = 0
+        if previous and current and self.canAnimate:
+            direction = 1 if current.order > previous.order else -1
+        self.changed.emit()
+        self.stageChanged.emit(direction)
+
+    @Slot(str)
+    def navigate(self, key):
+        if not self.active or key not in self._stages or not self._rail.item(key).available:
+            return
+        if not self.wizard.closeConfirmationOpen:
+            self.wizard.show_page(key)
+
+    @Slot()
+    def returnToConfiguration(self):
+        if not self.active or self.wizard.closeConfirmationOpen:
+            return
+        if self.controller.is_busy:
+            self.wizard.add_log_message("测量正在运行；请先结束或停止测量，再返回配置")
+            return
+        self.wizard.returnToConfiguration()

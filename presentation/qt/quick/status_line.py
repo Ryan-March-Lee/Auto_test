@@ -17,8 +17,7 @@ class StatusPanel(QFrame):
         self.setObjectName("statusPanel")
         self.setMinimumWidth(self.MINIMUM_WIDTH)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        self.messages_list = []
-        self.adapter = _StatusAdapter(self)
+        self.adapter = StatusAdapter(self)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 4, 0, 4)
         self.host = QuickHost(self)
@@ -29,40 +28,48 @@ class StatusPanel(QFrame):
         self.add_log_message("", initial=True)
 
     def add_log_message(self, message, *, initial=False):
-        if not initial:
-            self.messages_list.append(str(message))
-            self.messages_list = self.messages_list[-200:]
-        text = str(message)
-        self.adapter.publish(
-            text=("暂无状态" if initial else " ".join(text.split()) or "—"),
-            history=self._tooltip(),
-        )
+        self.adapter.add_log_message(message, initial=initial)
 
-    def _tooltip(self):
-        blocks = [
-            escape(message.replace("\r\n", "\n").replace("\r", "\n")).replace("\n", "<br>")
-            for message in self.messages_list[-6:] if message.strip()
-        ]
-        return f"<qt>{'<br><br>'.join(blocks)}</qt>" if blocks else ""
+    @property
+    def messages_list(self):
+        return self.adapter.messages_list
 
     def messages(self): return tuple(self.messages_list)
     def latest_message(self): return self.messages_list[-1] if self.messages_list else None
     def status_text(self): return self.adapter._text
 
     def clear_log(self):
-        self.messages_list.clear()
-        self.adapter.publish(text="暂无状态", history="")
+        self.adapter.clear_log()
 
     def update_status(self): pass
 
 
-class _StatusAdapter(QObject):
+class StatusAdapter(QObject):
     changed = Signal()
 
     def __init__(self, parent):
         super().__init__(parent)
         self._text = "暂无状态"
         self._history = ""
+        self.messages_list = []
+
+    def add_log_message(self, message, *, initial=False):
+        text = str(message)
+        if not initial:
+            self.messages_list.append(text)
+            del self.messages_list[:-200]
+        blocks = [
+            escape(entry.replace("\r\n", "\n").replace("\r", "\n")).replace("\n", "<br>")
+            for entry in self.messages_list[-6:] if entry.strip()
+        ]
+        self.publish(
+            text=("暂无状态" if initial else " ".join(text.split()) or "—"),
+            history=f"<qt>{'<br><br>'.join(blocks)}</qt>" if blocks else "",
+        )
+
+    def clear_log(self):
+        self.messages_list.clear()
+        self.publish(text="暂无状态", history="")
 
     @Property(str, notify=changed)
     def text(self): return self._text

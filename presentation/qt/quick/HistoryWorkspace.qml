@@ -8,6 +8,7 @@ Item {
     id: root
     required property var history
     required property var theme
+    property FileDialog saveDialog: null
 
     RowLayout {
         anchors.fill: parent
@@ -19,6 +20,7 @@ Item {
                 Layout.fillWidth: true
                 theme: root.theme
                 text: qsTr("加载历史结果")
+                enabled: root.history.actionsEnabled
                 onClicked: root.history.openPicker()
             }
             MeasurementButton {
@@ -26,7 +28,7 @@ Item {
                 Layout.fillWidth: true
                 theme: root.theme
                 text: qsTr("打开测试报告")
-                enabled: root.history.loadedName.length > 0
+                enabled: root.history.actionsEnabled && root.history.reportAvailable
                 onClicked: root.history.openReport()
             }
             MeasurementButton {
@@ -34,14 +36,39 @@ Item {
                 Layout.fillWidth: true
                 theme: root.theme
                 text: qsTr("另存为…")
-                enabled: root.history.loadedName.length > 0
+                enabled: root.history.actionsEnabled && root.history.loadedName.length > 0
                 onClicked: exportMenu.open()
                 Menu {
                     id: exportMenu
-                    MenuItem { text: qsTr("JSON…"); onTriggered: root.history.requestExport("json") }
-                    MenuItem { text: qsTr("CSV…"); onTriggered: root.history.requestExport("csv") }
-                    MenuItem { text: qsTr("测试报告副本"); onTriggered: root.history.requestExport("report") }
+                    MenuItem {
+                        objectName: "historyExportJson"
+                        text: qsTr("JSON…")
+                        onTriggered: root.history.requestExport("json")
+                    }
+                    MenuItem {
+                        objectName: "historyExportCsv"
+                        text: qsTr("CSV…")
+                        enabled: root.history.supportsDetailedExport
+                        onTriggered: root.history.requestExport("csv")
+                    }
+                    MenuItem {
+                        objectName: "historyExportReport"
+                        text: qsTr("测试报告副本")
+                        enabled: root.history.supportsDetailedExport
+                        onTriggered: root.history.requestExport("report")
+                    }
                 }
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: text.length > 0
+                text: !root.history.actionsEnabled && !root.history.pickerOpen && !root.history.exportRevision
+                      ? qsTr("工作台忙碌，暂不能操作历史结果")
+                      : root.history.loadedName.length > 0 && !root.history.reportAvailable
+                        ? root.history.reportHint : ""
+                textFormat: Text.PlainText
+                wrapMode: Text.WrapAnywhere
+                color: root.theme.text_secondary
             }
             Label {
                 objectName: "historyFeedback"
@@ -94,21 +121,39 @@ Item {
         onClosed: root.history.cancel()
         contentItem: HistoryResults { adapter: root.history; grouped: true }
     }
-    FileDialog {
-        id: saveDialog
-        objectName: "historySaveDialog"
-        fileMode: FileDialog.SaveFile
-        onAccepted: root.history.acceptExport(selectedFile)
-        onRejected: root.history.cancelExport()
+    Component {
+        id: saveDialogComponent
+        FileDialog {
+            id: dialog
+            required property int revision
+            objectName: "historySaveDialog"
+            fileMode: FileDialog.SaveFile
+            onAccepted: root.history.acceptExport(dialog.revision, dialog.selectedFile)
+            onRejected: root.history.cancelExport(dialog.revision)
+        }
     }
     Connections {
         target: root.history
-        function onExportRequested(label, suffix, suggestedFile) {
-            saveDialog.title = qsTr("另存 %1").arg(label);
-            saveDialog.defaultSuffix = suffix;
-            saveDialog.nameFilters = [label + " (*." + suffix + ")"];
-            saveDialog.selectedFile = suggestedFile;
-            saveDialog.open();
+        function onExportRequested(revision, label, suffix, suggestedFile) {
+            root.saveDialog = saveDialogComponent.createObject(root, {
+                revision: revision,
+                title: qsTr("另存 %1").arg(label),
+                defaultSuffix: suffix,
+                nameFilters: [label + " (*." + suffix + ")"],
+                selectedFile: suggestedFile
+            });
+            if (root.saveDialog)
+                root.saveDialog.open();
+            else
+                root.history.exportDialogFailed(revision);
+        }
+        function onExportChanged() {
+            if (!root.history.exportRevision && root.saveDialog) {
+                const dialog = root.saveDialog;
+                root.saveDialog = null;
+                dialog.close();
+                dialog.destroy();
+            }
         }
     }
 }

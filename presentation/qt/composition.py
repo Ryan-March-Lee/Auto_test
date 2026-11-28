@@ -33,6 +33,7 @@ from infrastructure.persistence.configuration_snapshot_repository import (
 )
 from infrastructure.persistence.instrument_registry import InstrumentRegistry
 from infrastructure.persistence.run_deletion import FileRunDeletion
+from infrastructure.persistence.run_directory import default_runs_root
 from infrastructure.persistence.run_history_repository import FileRunHistoryRepository
 from infrastructure.persistence.run_repository import RunRepository
 from infrastructure.persistence.stage_artifact_repository import (
@@ -80,7 +81,7 @@ def build_configuration_template_loader(
 
 def build_gui_data_service(
     paths: PathService | None = None, *, config_path: Path | None = None,
-    runs_root: Path | None = None,
+    runs_root: Path | None = None, formal_export_paths: PathService | None = None,
 ) -> GuiDataService:
     paths = paths or DEFAULT_PATHS
     # 历史查看/导出只注入运行目录历史：旧全局兼容副本已退役，正式测量结果仓储
@@ -108,7 +109,10 @@ def build_gui_data_service(
     return GuiDataService(
         JsonConfigurationAdapter(config_path or paths),
         query,
-        ResultExportAdapter(query, paths),
+        ResultExportAdapter(
+            query, paths, formal_paths=formal_export_paths,
+            protected_roots=(runs.root, default_runs_root(paths=formal_export_paths or paths)),
+        ),
         run_history=RunHistoryService(
             statuses=run_history,
             archival=archival,

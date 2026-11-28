@@ -1,13 +1,16 @@
 """The independent configuration wizard, without a Widgets host or equipment."""
 
+import csv
 import json
 import os
+import re
 import shutil
 from datetime import datetime
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
+from time import monotonic, sleep
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -80,15 +83,19 @@ class IndependentWizardTests(unittest.TestCase):
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
     def visible_control(self, name):
-        def ready():
+        deadline = monotonic() + 5
+        while True:
             try:
                 item = quick_control(self.window, name)
             except AssertionError:
-                return False
-            return item.isVisible() and item.width() > 0 and item.height() > 0
-
-        self.assertTrue(wait_for_quick(ready), f"控件未就绪：{name}")
-        return quick_control(self.window, name)
+                pass
+            else:
+                if item.isVisible() and item.width() > 0 and item.height() > 0:
+                    return item
+            if monotonic() >= deadline:
+                self.fail(f"控件未就绪：{name}（页面 {self.wizard.page}，窗口 {self.window.size()}）")
+            self.app.processEvents()
+            sleep(0.01)
 
     def click(self, name):
         self.visible_control(name)
@@ -637,9 +644,23 @@ class IndependentWizardTests(unittest.TestCase):
                         self.assertIs(coordinator.instrument_ctrl, port)
                     submit.assert_called_once()
                     coordinator._instrument_worker_factory.assert_called_once()
+                    if from_snapshot:
+                        view = wizard.workspace.history
+                        with patch.object(view.history.query, "list_results", return_value=[
+                            ResultFileDto("formal-only", "formal-only.json", "功放", datetime(2026, 10, 1)),
+                        ]):
+                            view.openPicker()
+                            self.assertEqual([row["filename"] for row in view.rows], ["formal-only.json"])
+                            view.cancel()
                 wizard.returnToWelcome()
                 self.assertEqual(wizard.page, "welcome")
                 self.assertEqual(port.close_calls, 1)
+        # A formal result projection must not survive entering a simulated workbench.
+        self.assertEqual([row["filename"] for row in view.rows], ["formal-only.json"])
+        self.enter_mock_measurement()
+        self.assertEqual(view.rows, [])
+        self.assertIsNone(view.history.loaded)
+        self.assertIs(view.history.query, wizard.workspace._simulation_history_services.results)
 
     def test_history_selection_groups_by_type_and_preserves_loaded_result_on_error(self):
         self.enter_mock_measurement()
@@ -677,11 +698,18 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertEqual(workspace.stage, "visualization")
         self.click("historyCancel")
         self.click("historyChoose")
-        view.history.query.list_results = self.missing_history
+        view.history.query.list_results = lambda: [object()]
         view.refresh()
         self.assertFalse(view.hasSelection)
         self.assertEqual(view.rows, [])
         self.assertIn("读取历史结果失败", view.errorText)
+        self.click("historyCancel")
+        workspace.navigate("cable_loss")
+        self.assertEqual(workspace.stage, "cable_loss")
+        workspace.navigate("visualization")
+        view.history.query.list_results = lambda: rows
+        self.click("historyChoose")
+        self.assertEqual(len(view.rows), 3)
         self.click("historyCancel")
         self.assertEqual(view.history.loaded.result_id, "older")
         self.assertIs(coordinator.prepared_run, run)
@@ -711,20 +739,26 @@ class IndependentWizardTests(unittest.TestCase):
         workspace.navigate("visualization")
         view = workspace.history
         self.assertFalse(self.visible_control("historyOpenReport").isEnabled())
-        self.load_sample_history(view, ("loaded", "other"))
-        view.openPicker()
-        view.select(1)
-        view.cancel()
         path = Path(self.wizard.coordinator.paths.project_root) / "历史 报告.html"
-        with (patch.object(view._reports, "report_for_result", side_effect=(
-            ResultReportLocation("loaded", ResultReportState.AVAILABLE, str(path)),
-            ResultReportLocation("loaded", ResultReportState.MISSING, reason="归档报告文件缺失"),
-        )) as locate, patch("presentation.qt.quick.history_session.QDesktopServices.openUrl", return_value=True) as open_url):
-            view.openReport()
-            view.openReport()
-            self.assertEqual([call.args for call in locate.call_args_list], [("loaded",), ("loaded",)])
+        available = ResultReportLocation("loaded", ResultReportState.AVAILABLE, str(path))
+        missing = ResultReportLocation("loaded", ResultReportState.MISSING, reason="归档报告文件缺失")
+        with (patch.object(view._reports, "report_for_result", return_value=available) as locate,
+              patch("presentation.qt.quick.history_session.QDesktopServices.openUrl", return_value=True) as open_url):
+            self.load_sample_history(view, ("loaded", "other"))
+            view.openPicker()
+            view.select(1)
+            view.cancel()
+            self.click("historyOpenReport")
+            locate.return_value = missing
+            self.click("historyOpenReport")
+            self.assertEqual([call.args for call in locate.call_args_list], [("loaded",)] * 3)
             open_url.assert_called_once_with(QUrl.fromLocalFile(str(path)))
             self.assertEqual(self.visible_control("historyFeedback").property("text"), "归档报告文件缺失")
+            self.assertFalse(self.visible_control("historyOpenReport").isEnabled())
+            locate.return_value = available
+            workspace.navigate("cable_loss")
+            workspace.navigate("visualization")
+            self.assertTrue(self.visible_control("historyOpenReport").isEnabled())
 
     def test_history_exports_use_local_dialog_destination_and_loaded_identity(self):
         self.enter_mock_measurement()
@@ -739,36 +773,57 @@ class IndependentWizardTests(unittest.TestCase):
         exports.export_report.return_value = str(report_copy)
         view._exports = ResultExportUseCase(history=view.history.query, exports=exports)
         self.app.processEvents()
+        self.click("historySaveAs")
+        documents = "presentation.qt.quick.history_session.QStandardPaths.writableLocation"
+        with patch(documents, return_value=str(base)):
+            self.click("historyExportJson")
         dialog = self.window.findChild(QObject, "historySaveDialog")
         self.assertIsNotNone(dialog)
-        view.requestExport("json")
         self.assertEqual(dialog.property("defaultSuffix"), "json")
-        suggested = dialog.property("selectedFile")
+        target = base / "loaded.json"
+        self.assertEqual(dialog.property("selectedFile").toLocalFile(), target.as_posix())
         self.assertTrue(QMetaObject.invokeMethod(dialog, "accept"))
-        exports.export_json.assert_called_once_with("loaded", suggested.toLocalFile())
-        view.requestExport("csv")
+        self.app.processEvents()
+        exports.export_json.assert_called_once_with("loaded", target.as_posix())
+        with patch(documents, return_value=str(base)):
+            view.requestExport("csv")
+        dialog = next(dialog for dialog in self.window.findChildren(QObject, "historySaveDialog")
+                      if dialog.property("revision") == view.exportRevision)
         self.assertEqual(dialog.property("defaultSuffix"), "csv")
-        target = base / "另存 结果.csv"
-        view.acceptExport(QUrl.fromLocalFile(str(target)))
-        exports.export_csv.assert_called_once_with("loaded", target.as_posix())
+        old_revision = view.exportRevision
+        workspace.navigate("cable_loss")
+        workspace.returnToConfiguration()
+        self.assertEqual(workspace.stage, "visualization")
         self.assertTrue(QMetaObject.invokeMethod(dialog, "reject"))
         self.app.processEvents()
         view.requestExport("report")
         exports.export_report.assert_called_once_with("loaded")
         self.assertIn("测试报告.html", view.feedback)
-        view.requestExport("csv")
-        self.assertTrue(QMetaObject.invokeMethod(dialog, "reject"))
+        with patch(documents, return_value=str(base)):
+            view.requestExport("csv")
+        revision = view.exportRevision
+        self.assertNotEqual(revision, old_revision)
+        view.acceptExport(old_revision, QUrl.fromLocalFile(str(base / "stale.csv")))
+        view.cancelExport(old_revision)
+        self.assertEqual(view.exportRevision, revision)
+        exports.export_csv.assert_not_called()
+        target = base / "loaded.csv"
+        dialog = next(dialog for dialog in self.window.findChildren(QObject, "historySaveDialog")
+                      if dialog.property("revision") == view.exportRevision)
+        self.assertEqual(dialog.property("selectedFile").toLocalFile(), target.as_posix())
+        self.assertTrue(QMetaObject.invokeMethod(dialog, "accept"))
         self.app.processEvents()
-        view.acceptExport(QUrl.fromLocalFile(str(base / "stale.csv")))
-        exports.export_csv.assert_called_once()
+        view.acceptExport(revision, QUrl.fromLocalFile(str(base / "second.csv")))
+        exports.export_csv.assert_called_once_with("loaded", target.as_posix())
         view.requestExport("pdf")
         self.assertIn("未知导出格式", view.feedback)
-        view.requestExport("json")
-        view.acceptExport(QUrl("https://example.invalid/result.json"))
-        self.assertIn("请选择本地文件", view.feedback)
+        for url in ("https://example.invalid/result.json", "file://server/share/result.json",
+                    "file:////server/share/result.json"):
+            view.requestExport("json")
+            view.acceptExport(view.exportRevision, QUrl(url))
+            self.assertIn("请选择本机文件", view.feedback)
+            self.app.processEvents()
         exports.export_json.assert_called_once()
-        self.assertTrue(QMetaObject.invokeMethod(dialog, "reject"))
-        self.app.processEvents()
 
     def test_history_curves_match_archived_values_and_keep_frequency_across_navigation(self):
         self.enter_mock_measurement()
@@ -806,6 +861,12 @@ class IndependentWizardTests(unittest.TestCase):
                 view.select(0)
                 view.loadSelected()
                 self.assertEqual(view.loadedName, f"{name}.json", view.errorText)
+                self.click("historySaveAs")
+                self.assertTrue(self.visible_control("historyExportJson").isEnabled())
+                self.assertEqual(self.visible_control("historyExportCsv").isEnabled(), name == "amplifier")
+                self.assertEqual(self.visible_control("historyExportReport").isEnabled(), name == "amplifier")
+                QTest.keyClick(self.window, Qt.Key.Key_Escape)
+                self.app.processEvents()
                 self.visible_control("plotFrame")
                 plot.flush_pending()
                 axes = plot.figure.axes
@@ -856,14 +917,20 @@ class IndependentWizardTests(unittest.TestCase):
         view.cancel()
 
     def test_switching_stages_during_measurement_preserves_worker_and_subscriptions(self):
-        with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: QTest.qSleep(30)):
-            controller = self.enter_mock_measurement()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: release.wait(15)):
+            controller = self.enter_mock_measurement(motion=True)
             workspace = self.wizard.workspace
             self.click("startCableLoss")
             self.wait_for_wiring("路径 1")
             self.click("acceptWiring")
             worker = controller.current_worker
             self.assertIsNotNone(worker)
+            workspace.navigate("visualization")
+            self.assertEqual(workspace.stage, "visualization")
+            self.assertFalse(self.visible_control("historyChoose").isEnabled())
+            self.assertFalse(workspace.history.pickerOpen)
             for _ in range(3):
                 workspace.navigate("amplifier")
                 self.assertEqual(workspace.stage, "amplifier")
@@ -875,6 +942,7 @@ class IndependentWizardTests(unittest.TestCase):
             before = len(workspace.status.messages_list)
             controller.signals.message.emit("切页后公共日志")
             self.assertEqual(len(workspace.status.messages_list), before + 1)
+            release.set()
             self.wait_for_wiring("路径 2")
             self.click("rejectWiring")
             self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=5000))
@@ -889,7 +957,8 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertEqual(session.console["runId"], run_id)
             self.assertEqual(session.console["checks"][0]["state"], "ready")
 
-    def enter_mock_measurement(self, *, bundled_data=True):
+    def enter_mock_measurement(self, *, bundled_data=True, motion=False):
+        self.wizard.motionEnabled = motion
         coordinator = self.wizard.coordinator
         if bundled_data:
             coordinator._mock_paths = MockDataPathService(Path(__file__).resolve().parents[2])
@@ -972,9 +1041,11 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertNotEqual(run.run_id, previous_run.run_id)
             cable = self.run_cable_loss(controller)
             workspace.navigate("amplifier")
+            self.assertEqual(workspace.stage, "amplifier")
             amplifier = workspace.amplifier_page
             self.assertEqual(amplifier.cable_loss_selection.path, cable.result_reference["archive_path"])
             self.assertIsNone(amplifier.driver_mapping_selection)
+            self.assertTrue(self.visible_control("startCableLoss").isEnabled(), workspace.status.text)
             self.click("startCableLoss")
             self.wait_for_wiring("主功放")
             self.click("acceptWiring")
@@ -996,6 +1067,9 @@ class IndependentWizardTests(unittest.TestCase):
             wizard.returnToWelcome()
             self.assertIs(view.history.query, coordinator.gui_data_service.results)
             self.assertIsNone(view.history.loaded)
+            self.assertEqual(view.rows, [])
+            self.assertEqual(view.errorText, "")
+            self.assertFalse(view.hasSelection)
 
     def wait_for_wiring(self, title):
         wiring = self.wizard.workspace.wiring
@@ -1106,8 +1180,11 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertIn("dB", quick_control(self.window, "measurementMetric线缆4").property("text"))
 
     def test_cable_live_frequency_follows_latest_sample_across_paths(self):
+        self.wizard.motionEnabled = False
         controller = self.enter_mock_measurement()
         self.window.resize(1100, 680)
+        self.app.processEvents()
+        self.visible_control("plotFrame")
         session = self.wizard.workspace.session
         kind = MeasurementKind.CABLE_LOSS
         controller._set_state(kind, MeasurementViewState(kind, MeasurementStatus.RUNNING))
@@ -1120,6 +1197,8 @@ class IndependentWizardTests(unittest.TestCase):
             point(1.0, cable1=3)
             point(2.0, cable1=4)
             point(1.0, cable3=5)
+            self.assertEqual(session.result["frequencies"], [1.0, 2.0])
+            self.assertEqual(session.result["current"], 1.0)
             self.assertTrue(self.visible_control("measurementFrequency1").property("highlighted"))
             self.assertIn("5.000", quick_control(self.window, "measurementMetric线缆3").property("text"))
             self.visible_control("measurementFrequencies")
@@ -1132,9 +1211,13 @@ class IndependentWizardTests(unittest.TestCase):
         finally:
             controller._state = ControllerState()
 
-    def finish_measurement(self, controller):
-        self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=30000),
-                        (controller.state.status, self.wizard.workspace.status.text))
+    def finish_measurement(self, controller, *, timeout_ms=30000):
+        deadline = monotonic() + timeout_ms / 1000
+        while controller.is_busy and monotonic() < deadline:
+            self.app.processEvents()
+            # Let the Python measurement and Agg report worker make progress.
+            sleep(0.01)
+        self.assertFalse(controller.is_busy, (controller.state.status, self.wizard.workspace.status.text))
         self.assertIs(controller.state.status, MeasurementStatus.COMPLETED, self.wizard.workspace.status.text)
         return controller.state.view_state.result.value
 
@@ -1156,9 +1239,7 @@ class IndependentWizardTests(unittest.TestCase):
         self.app.processEvents()
 
     def test_driver_and_amplifier_use_archived_calibrations_and_project_results(self):
-        with (patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: None),
-              patch("infrastructure.persistence.stage_artifact_repository._default_report_plots",
-                    return_value=({}, ()))):
+        with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: None):
             controller = self.enter_mock_measurement()
             workspace = self.wizard.workspace
             workspace.navigate("driver_mapping")
@@ -1228,7 +1309,7 @@ class IndependentWizardTests(unittest.TestCase):
             self.click("startCableLoss")
             self.wait_for_wiring("主功放")
             self.click("acceptWiring")
-            completed = self.finish_measurement(controller)
+            completed = self.finish_measurement(controller, timeout_ms=120000)
             controller.signals.data_update.disconnect(observe_live_band)
             self.assertEqual(len(amplifier.plot.figure.axes), 4)
             self.assertTrue(amplifier.result["rows"])
@@ -1268,8 +1349,17 @@ class IndependentWizardTests(unittest.TestCase):
             report = view._reports.report_for_result(view.history.loaded.result_id)
             self.assertIs(report.state, ResultReportState.AVAILABLE, report.reason)
             report_path = Path(report.location)
-            self.assertTrue(report_path.is_file())
-            self.assertTrue(archive.with_suffix(".csv").is_file())
+            html = report_path.read_text(encoding="utf-8")
+            images = re.findall(r'<img src="([^"]+)"', html)
+            self.assertTrue(images, html)
+            for image in images:
+                self.assertTrue((report_path.parent / image).read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+            archived_csv = archive.with_suffix(".csv")
+            self.assertIn(f'href="{archived_csv.name}"', html)
+            with archived_csv.open(encoding="utf-8-sig", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(len(rows), len(completed.report_rows()))
+            self.assertAlmostEqual(float(rows[0]["gain"]), completed.report_rows()[0]["gain"])
             with patch("presentation.qt.quick.history_session.QDesktopServices.openUrl", return_value=True) as open_url:
                 view.openReport()
                 open_url.assert_called_once_with(QUrl.fromLocalFile(str(report_path)))
@@ -1280,10 +1370,18 @@ class IndependentWizardTests(unittest.TestCase):
                 target = export_dir / f"仿真结果.{suffix}"
                 with patch.object(view, "exportRequested"):
                     view.requestExport(suffix)
-                view.acceptExport(QUrl.fromLocalFile(str(target)))
+                view.acceptExport(view.exportRevision, QUrl.fromLocalFile(str(target)))
                 self.assertTrue(target.is_file(), view.feedback)
                 if suffix == "json":
                     self.assertEqual(target.read_bytes(), archive.read_bytes())
+            formal_target = coordinator.paths.amplifier_results_dir / "other.json"
+            formal_target.parent.mkdir(parents=True, exist_ok=True)
+            formal_target.write_bytes(b"formal archive")
+            with patch.object(view, "exportRequested"):
+                view.requestExport("json")
+            view.acceptExport(view.exportRevision, QUrl.fromLocalFile(str(formal_target)))
+            self.assertIn("受保护", view.feedback)
+            self.assertEqual(formal_target.read_bytes(), b"formal archive")
             self.assertFalse(controller.is_busy)
             self.window.close()
             self.assertTrue(wait_for_quick(lambda: not self.window.isVisible()), self.wizard.message)
@@ -1346,6 +1444,7 @@ class IndependentWizardTests(unittest.TestCase):
         controller = self.enter_mock_measurement()
         workspace = self.wizard.workspace
         workspace.navigate("amplifier")
+        self.visible_control("plotFrame")
         session = workspace.amplifier_page
         kind = MeasurementKind.AMPLIFIER
         view = MeasurementViewState(kind, MeasurementStatus.RUNNING)
@@ -1443,6 +1542,7 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertTrue(self.wizard.coordinator.measurement_session_ready())
 
     def test_cancel_queued_connection_and_retry_cleanup(self):
+        self.wizard.motionEnabled = False
         coordinator = self.open_saved_test_configuration()
 
         class Port(_ConnectedPort):
@@ -1454,8 +1554,10 @@ class IndependentWizardTests(unittest.TestCase):
         coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
             run, connect_factory=lambda _run: port, sleep_fn=lambda _seconds: None,
         )
+        self.assertTrue(self.visible_control("configurationFinalize").isEnabled())
         click_quick_control(self.window, "configurationFinalize")
         worker = coordinator.instrument_worker
+        self.assertIsNotNone(worker, (self.wizard.message, coordinator.state))
         pending = worker.prepared_run.run_directory
         self.assertTrue(worker.wait(5000))
         self.click("configurationCancelConnection")
@@ -1498,6 +1600,7 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertEqual(self.wizard.discovery.rowCount(), 0)
 
     def test_close_reclaims_queued_connection_and_retries_failed_cleanup(self):
+        self.wizard.motionEnabled = False
         coordinator = self.open_saved_test_configuration()
 
         class Port(_ConnectedPort):
@@ -1509,8 +1612,10 @@ class IndependentWizardTests(unittest.TestCase):
         coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
             run, connect_factory=lambda _run: port, sleep_fn=lambda _seconds: None,
         )
+        self.assertTrue(self.visible_control("configurationFinalize").isEnabled())
         click_quick_control(self.window, "configurationFinalize")
         worker = coordinator.instrument_worker
+        self.assertIsNotNone(worker, (self.wizard.message, coordinator.state))
         pending = worker.prepared_run.run_directory
         self.assertTrue(worker.wait(5000))
         invalidations = []

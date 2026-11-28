@@ -41,14 +41,14 @@ class ResultExportUseCase:
         if not isinstance(request, ExportRequest):
             raise ExportRequestError("导出入口只接受 ExportRequest")
         loaded = self._require_history_result(request.result_id)
+        if not request.format.supports_result(is_amplifier=loaded.result.is_amplifier):
+            raise ExportRequestError(f"只有功放测试结果支持 {request.format.label} 导出")
         if request.format is ExportFormat.JSON:
             self.exports.export_json(request.result_id, request.target_path)
             return self._outcome(request, loaded, request.target_path)
         if request.format is ExportFormat.CSV:
-            self._require_amplifier(loaded, request.format)
             self.exports.export_csv(request.result_id, request.target_path)
             return self._outcome(request, loaded, request.target_path)
-        self._require_amplifier(loaded, request.format)
         return self._outcome(request, loaded, self._export_report(request.result_id))
 
     # -- 内部工具 -----------------------------------------------------------
@@ -78,13 +78,6 @@ class ResultExportUseCase:
         except (OSError, ValueError) as error:
             raise ExportRequestError(f"无法读取历史结果列表: {error}") from error
         return any(row.result_id == result_id for row in rows)
-
-    @staticmethod
-    def _require_amplifier(loaded: LoadedResultDto, export_format: ExportFormat) -> None:
-        if not loaded.result.is_amplifier:
-            raise ExportRequestError(
-                f"只有功放测试结果支持 {export_format.label} 导出"
-            )
 
     @staticmethod
     def _outcome(

@@ -24,6 +24,7 @@ import logging
 import os
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Mapping, Union
 
@@ -90,11 +91,25 @@ def write_json_atomic(
         raise ValueError("JSON 根节点必须是映射")
     destination = Path(path)
     ensure_directory(destination.parent)
+    with _atomic_file(destination, mode="w", encoding="utf-8", newline=newline) as temporary_file:
+        json.dump(payload, temporary_file, indent=indent, ensure_ascii=ensure_ascii, cls=encoder)
+    return destination
+
+
+@contextmanager
+def open_binary_atomic(destination: Path):
+    """Write a binary copy atomically into an existing destination directory."""
+    with _atomic_file(destination, mode="wb") as handle:
+        yield handle
+
+
+@contextmanager
+def _atomic_file(destination: Path, *, mode: str, encoding=None, newline=None):
     temporary_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
+            mode=mode,
+            encoding=encoding,
             newline=newline,
             dir=str(destination.parent),
             prefix=f".{destination.name}.",
@@ -102,16 +117,15 @@ def write_json_atomic(
             delete=False,
         ) as temporary_file:
             temporary_path = Path(temporary_file.name)
-            json.dump(payload, temporary_file, indent=indent, ensure_ascii=ensure_ascii, cls=encoder)
+            yield temporary_file
             temporary_file.flush()
             os.fsync(temporary_file.fileno())
         _replace_with_retry(temporary_path, destination)
-    except Exception:
+        temporary_path = None
+    finally:
         if temporary_path is not None:
             # 清理失败不得顶替原始异常：目标文件状态与失败原因都优先如实上报。
             _discard_temporary_file(temporary_path)
-        raise
-    return destination
 
 
 def read_json(path: PathLike) -> Any:
@@ -120,4 +134,4 @@ def read_json(path: PathLike) -> Any:
         return json.load(handle)
 
 
-__all__ = ["PathLike", "read_json", "write_json_atomic"]
+__all__ = ["PathLike", "open_binary_atomic", "read_json", "write_json_atomic"]

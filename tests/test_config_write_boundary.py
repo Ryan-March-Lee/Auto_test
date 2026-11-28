@@ -90,6 +90,7 @@ RESULT_DOCUMENT_FORMAT_SITES = {
 
 # 适配器不该出现的“自己动手写文件”的痕迹。
 FILE_WRITE_TRACES = {
+    "open_binary_atomic",
     "open",
     "write_json_atomic",
     "NamedTemporaryFile",
@@ -495,11 +496,8 @@ class ConfigurationWriteSourceBoundaryTests(unittest.TestCase):
             [],
             "配置适配器只能委托配置仓储，不得自己打开文件、序列化或管理临时文件",
         )
-        self.assertNotIn(
-            "infrastructure.filesystem.atomic_json",
-            _imported_modules(_tree(ADAPTER_SOURCE)),
-            "适配器不得直接依赖原子写入原语；写入细节归配置仓储",
-        )
+        self.assertNotIn(_relative(ADAPTER_SOURCE), _atomic_write_importers(),
+                         "共用模块不得导入原子 JSON 写入，正式配置写入细节归配置仓储")
         adapter_writes = sorted(
             site
             for site in _file_write_sites()

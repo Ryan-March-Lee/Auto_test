@@ -56,6 +56,9 @@ class ExportFormat(str, Enum):
         """是否需要调用方指定目标文件。"""
         return self is not ExportFormat.REPORT
 
+    def supports_result(self, *, is_amplifier: bool) -> bool:
+        return self is ExportFormat.JSON or is_amplifier
+
 
 @dataclass(frozen=True)
 class ExportRequest:

@@ -77,11 +77,14 @@ class Workspace(QObject):
             self.coordinator.gui_data_service.results,
             reports=self.coordinator.gui_data_service.run_history,
             exports=self.coordinator.gui_data_service.export_requests, parent=self,
-            can_open=lambda: (self._stage == "visualization" and not self.dialog_blocked()
+            can_open=lambda: (self._stage == "visualization" and not self._other_dialog_blocked()
                               and not self.controller.is_busy),
             log=wizard.add_log_message,
         )
         self.controller.signals.state_changed.connect(self._observe_state)
+        self._wiring.changed.connect(self._history.actionsChanged.emit)
+        self.calibrationChanged.connect(self._history.actionsChanged.emit)
+        wizard.closeConfirmationChanged.connect(self._history.actionsChanged.emit)
         for session in self._sessions.values():
             session.bind_controller(self.controller)
         self.controller.signals.progress.connect(self._observe_progress)
@@ -103,7 +106,9 @@ class Workspace(QObject):
     picker = Property(QObject, lambda self: self._picker, constant=True)
     history = Property(QObject, lambda self: self._history, constant=True)
     session = Property(QObject, lambda self: self._sessions.get(self._stage), notify=changed)
-    sessions = Property("QVariantList", lambda self: list(self._sessions.values()), constant=True)
+    cableLossSession = Property(QObject, lambda self: self.cable_loss_page, constant=True)
+    driverMappingSession = Property(QObject, lambda self: self.driver_mapping_page, constant=True)
+    amplifierSession = Property(QObject, lambda self: self.amplifier_page, constant=True)
     calibrationOpen = Property(bool, lambda self: self._calibration_open, notify=calibrationChanged)
 
     @property
@@ -111,8 +116,11 @@ class Workspace(QObject):
         return self.wizard.shutdown_in_progress()
 
     def dialog_blocked(self):
+        return self._other_dialog_blocked() or self._history.pickerOpen or bool(self._history.exportRevision)
+
+    def _other_dialog_blocked(self):
         return (self.closing or self.wizard.closeConfirmationOpen or self._wiring.dialogOpen
-                 or self._pending_result is not None or self._calibration_open or self._history.pickerOpen)
+                or self._pending_result is not None or self._calibration_open)
 
     def add_log_message(self, message):
         self.wizard.add_log_message(message)
@@ -125,6 +133,7 @@ class Workspace(QObject):
             return
         title, directory_name, loader = _RESULT_PICKERS[target]
         self._pending_result = (self.coordinator.current_run_id(), self._stage, loader)
+        self._history.actionsChanged.emit()
         directory = getattr(self.coordinator.current_result_paths(), directory_name)
         self._picker.open(title, directory)
 
@@ -143,6 +152,7 @@ class Workspace(QObject):
 
     def _result_selected(self, path):
         pending, self._pending_result = self._pending_result, None
+        self._history.actionsChanged.emit()
         if pending is None or self.closing or self.wizard.closeConfirmationOpen or self.controller.is_busy:
             return
         run_id, stage, loader = pending
@@ -161,7 +171,7 @@ class Workspace(QObject):
     def release_sessions(self):
         self._pending_result = None
         self._history.cancel()
-        self._history.cancelExport()
+        self._history.invalidate_export()
         for session in self._sessions.values():
             session.close()
 
@@ -210,11 +220,14 @@ class Workspace(QObject):
 
     def reset(self, run_id=None):
         self._pending_result = None
+        self._history.cancel()
+        self._history.invalidate_export()
         if self.coordinator.is_simulated_run_active():
             if self._simulation_history_services is None:
                 paths = self.coordinator.paths
                 self._simulation_history_services = build_gui_data_service(
                     paths.simulation_paths, runs_root=paths.simulation_runs_root,
+                    formal_export_paths=paths,
                 )
             self._history.use_services(self._simulation_history_services)
         else:
@@ -230,6 +243,7 @@ class Workspace(QObject):
             self._rail.set_summary(key, "")
         self._progress.set_active(False)
         self._status.clear_log()
+        self._history.actionsChanged.emit()
 
     def _observe_state(self, state):
         if self._run_state.run_id() is not None:
@@ -238,6 +252,7 @@ class Workspace(QObject):
             for key, stage_state in self._run_state.observe(state).items():
                 self._rail.set_state(key, stage_state)
         self._progress.set_active(state.is_active)
+        self._history.actionsChanged.emit()
         self.changed.emit()
 
     def _observe_progress(self, value):
@@ -250,6 +265,7 @@ class Workspace(QObject):
             self._session_changed()
         else:
             self.refresh_controls()
+        self._history.actionsChanged.emit()
         self.changed.emit()
 
     def _session_changed(self):
@@ -272,7 +288,10 @@ class Workspace(QObject):
         self._stage = current.key if current else ""
         if self._stage != "visualization":
             self._history.cancel()
-            self._history.cancelExport()
+            self._history.invalidate_export()
+        elif previous != current:
+            self._history.refresh_report()
+        self._history.actionsChanged.emit()
         self._rail.set_host_visible(self.active)
         self._rail.set_animations_enabled(self.canAnimate)
         self._rail.set_current(self._stage or None)

@@ -54,60 +54,70 @@ ColumnLayout {
                 active: root.workspace.stage === "visualization"
                 sourceComponent: HistoryWorkspace { history: root.workspace.history; theme: root.theme }
             }
+            Loader {
+                anchors.fill: parent
+                anchors.margins: 12
+                active: root.workspace.stage === "cable_loss"
+                sourceComponent: MeasurementStagePage { session: root.workspace.cableLossSession }
+            }
+            Loader {
+                anchors.fill: parent
+                anchors.margins: 12
+                active: root.workspace.stage === "driver_mapping"
+                sourceComponent: MeasurementStagePage { session: root.workspace.driverMappingSession }
+            }
+            Loader {
+                anchors.fill: parent
+                anchors.margins: 12
+                active: root.workspace.stage === "amplifier"
+                sourceComponent: MeasurementStagePage { session: root.workspace.amplifierSession }
+            }
+        }
+    }
+    component MeasurementStagePage: RowLayout {
+        id: measurementStage
+        required property var session
+        ColumnLayout {
+            Layout.preferredWidth: 260
+            Layout.alignment: Qt.AlignTop
+            RunConsole {
+                Layout.fillWidth: true
+                facts: measurementStage.session.console
+                theme: root.theme
+            }
+            MeasurementControls {
+                Layout.fillWidth: true
+                adapter: measurementStage.session.controls
+                theme: root.theme
+            }
+            Label {
+                objectName: "measurementArchival"
+                Layout.fillWidth: true
+                text: measurementStage.session.archivalText
+                textFormat: Text.PlainText
+                visible: text.length > 0
+                wrapMode: Text.Wrap
+                color: root.theme.text_secondary
+            }
             Repeater {
-                model: root.workspace.sessions
-                delegate: Loader {
-                    id: stageLoader
-                    required property var modelData
-                    anchors.fill: parent
-                    anchors.margins: 12
-                    active: root.workspace.stage === modelData.key
-                    sourceComponent: RowLayout {
-                        ColumnLayout {
-                            Layout.preferredWidth: 260
-                            Layout.alignment: Qt.AlignTop
-                            RunConsole {
-                                Layout.fillWidth: true
-                                facts: stageLoader.modelData.console
-                                theme: root.theme
-                            }
-                            MeasurementControls {
-                                Layout.fillWidth: true
-                                adapter: stageLoader.modelData.controls
-                                theme: root.theme
-                            }
-                            Label {
-                                objectName: "measurementArchival"
-                                Layout.fillWidth: true
-                                text: stageLoader.modelData.archivalText
-                                textFormat: Text.PlainText
-                                visible: text.length > 0
-                                wrapMode: Text.Wrap
-                                color: root.theme.text_secondary
-                            }
-                            Repeater {
-                                model: stageLoader.modelData.calibrationSources ?? []
-                                delegate: Label {
-                                    required property string modelData
-                                    required property int index
-                                    objectName: "measurementCalibrationSource" + index
-                                    Layout.fillWidth: true
-                                    text: modelData
-                                    textFormat: Text.PlainText
-                                    wrapMode: Text.WrapAnywhere
-                                    color: root.theme.text_secondary
-                                }
-                            }
-                        }
-                        MeasurementResults {
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
-                            session: stageLoader.modelData
-                            theme: root.theme
-                        }
-                    }
+                model: measurementStage.session.calibrationSources ?? []
+                delegate: Label {
+                    required property string modelData
+                    required property int index
+                    objectName: "measurementCalibrationSource" + index
+                    Layout.fillWidth: true
+                    text: modelData
+                    textFormat: Text.PlainText
+                    wrapMode: Text.WrapAnywhere
+                    color: root.theme.text_secondary
                 }
             }
+        }
+        MeasurementResults {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            session: measurementStage.session
+            theme: root.theme
         }
     }
     StatusLine {

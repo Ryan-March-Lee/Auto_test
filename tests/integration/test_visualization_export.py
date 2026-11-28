@@ -5,7 +5,7 @@ import unittest
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -528,6 +528,81 @@ class StageDirectoryVisualizationTests(unittest.TestCase):
             self.assertTrue(page.export(ExportFormat.JSON))
 
         self.assertEqual(target.read_bytes(), query.read_bytes(row.result_id))
+
+
+class ResultExportDestinationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.paths = PathService(Path(temporary.name))
+        self.query = Mock()
+        self.query.read_bytes.return_value = b'{"result": "source"}'
+        self.query.load.return_value = LoadedResultDto("loaded", "amp.json", _amplifier_result())
+        self.adapter = ResultExportAdapter(self.query, self.paths)
+
+    def test_both_formats_refuse_protected_destinations_before_reading(self):
+        external_runs = self.paths.root / "external-runs"
+        adapter = ResultExportAdapter(self.query, self.paths, protected_roots=(external_runs,))
+        for folder in (self.paths.amplifier_results_dir, self.paths.test_results_dir / "runs",
+                       self.paths.simulation_runs_root, self.paths.simulation_paths.amplifier_results_dir,
+                       external_runs):
+            folder.mkdir(parents=True, exist_ok=True)
+            for suffix, export in (("json", adapter.export_json), ("csv", adapter.export_csv)):
+                target = folder / f"other.{suffix}"
+                with self.subTest(target=target):
+                    target.write_bytes(b"original")
+                    with self.assertRaisesRegex(ValueError, "受保护"):
+                        export("loaded", str(target))
+                    self.assertEqual(target.read_bytes(), b"original")
+        self.query.read_bytes.assert_not_called()
+        self.query.load.assert_not_called()
+
+    def test_directory_alias_cannot_overwrite_archive(self):
+        archive = self.paths.amplifier_results_dir / "other.json"
+        archive.parent.mkdir(parents=True)
+        archive.write_bytes(b"original")
+        alias = self.paths.root / "alias"
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(archive.parent), str(alias))
+        else:
+            alias.symlink_to(archive.parent, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "受保护"):
+            self.adapter.export_json("loaded", str(alias / archive.name))
+        self.assertEqual(archive.read_bytes(), b"original")
+
+    def test_relocated_stage_directory_is_protected_by_both_scopes(self):
+        relocated = self.paths.root / "relocated-stage"
+        relocated.mkdir()
+        stage = self.paths.amplifier_results_dir
+        stage.parent.mkdir()
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(relocated), str(stage))
+        else:
+            stage.symlink_to(relocated, target_is_directory=True)
+        archive = relocated / "other.json"
+        archive.write_bytes(b"original")
+        simulation = ResultExportAdapter(self.query, self.paths.simulation_paths, formal_paths=self.paths)
+        for adapter in (self.adapter, simulation):
+            with self.assertRaisesRegex(ValueError, "受保护"):
+                adapter.export_json("loaded", str(archive))
+        self.assertEqual(archive.read_bytes(), b"original")
+
+    def test_failed_replace_preserves_destination_and_removes_staging_file(self):
+        for suffix, export in (("json", self.adapter.export_json), ("csv", self.adapter.export_csv)):
+            with self.subTest(suffix=suffix):
+                target = self.paths.root / f"user-copy.{suffix}"
+                target.write_bytes(b"original")
+                with patch("infrastructure.filesystem.atomic_json.os.replace", side_effect=OSError("replace failed")):
+                    with self.assertRaisesRegex(OSError, "replace failed"):
+                        export("loaded", str(target))
+                self.assertEqual(target.read_bytes(), b"original")
+                self.assertEqual(list(target.parent.glob(f".{target.name}.*.tmp")), [])
+                export("loaded", str(target))
+                self.assertNotEqual(target.read_bytes(), b"original")
 
 
 class ResultExportReportContractTests(unittest.TestCase):

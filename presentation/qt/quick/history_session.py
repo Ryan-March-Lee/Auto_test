@@ -1,13 +1,13 @@
 """Read-only history projection for the independent workbench."""
 
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from PySide6.QtCore import QObject, Property, QStandardPaths, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 
 from application.dto import CableLossMeasurementResult
 from application.dto.export_requests import ExportFormat, ExportRequest
-from application.dto.run_history import ResultReportState
+from application.dto.run_history import ResultReportLocation, ResultReportState
 from ..history_view_model import HistoryViewModel
 from ..realtime_plot import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS, compression_target_bands
 from .plot import QuickPlot
@@ -20,7 +20,9 @@ class HistorySession(QObject):
     changed = Signal()
     frequencyChanged = Signal()
     feedbackChanged = Signal()
-    exportRequested = Signal(str, str, QUrl)
+    actionsChanged = Signal()
+    exportChanged = Signal()
+    exportRequested = Signal(int, str, str, QUrl)
 
     def __init__(self, query, *, reports, exports, parent, can_open, log):
         super().__init__(parent)
@@ -30,6 +32,9 @@ class HistorySession(QObject):
         self._reports = reports
         self._exports = exports
         self._pending_export = None
+        self._export_revision = 0
+        self._report_available = False
+        self._report_hint = "请先加载历史结果"
         self._feedback = ""
         self._picker_open = False
         self._rows = []
@@ -52,20 +57,30 @@ class HistorySession(QObject):
     loadedName = Property(str, lambda self: self.history.loaded.filename if self.history.loaded else "", notify=changed)
     plot = Property(QObject, lambda self: self._plot, constant=True)
     feedback = Property(str, lambda self: self._feedback, notify=feedbackChanged)
+    exportRevision = Property(int, lambda self: self._pending_export[0] if self._pending_export else 0,
+                              notify=exportChanged)
+    actionsEnabled = Property(bool, lambda self: self._can_open() and not self.pickerOpen
+                              and not self.exportRevision, notify=actionsChanged)
+    reportAvailable = Property(bool, lambda self: self._report_available, notify=changed)
+    reportHint = Property(str, lambda self: self._report_hint, notify=changed)
+    supportsDetailedExport = Property(bool, lambda self: self._supports_export(ExportFormat.CSV), notify=changed)
 
     def use_services(self, services):
         if self.history.query is services.results:
             return
         self.cancel()
-        self.cancelExport()
+        self.invalidate_export()
         self.history = HistoryViewModel(services.results)
         self._reports = services.run_history
         self._exports = services.export_requests
+        self._reset_picker_rows()
         self._set_feedback("")
         self._plot.adapter.set_frequency_navigation((), -1, False)
         self._plot.clear_plots()
         self.frequencyChanged.emit()
-        self.changed.emit()
+        self.rowsChanged.emit()
+        self.selectionChanged.emit()
+        self.refresh_report()
 
     @Property(str, notify=frequencyChanged)
     def frequencyText(self):
@@ -76,25 +91,28 @@ class HistorySession(QObject):
 
     @Slot()
     def openPicker(self):
-        if self._picker_open or self._pending_export is not None or not self._can_open():
+        if not self.actionsEnabled:
             return
         self._picker_open = True
-        self.refresh()
         self.pickerChanged.emit()
+        self.actionsChanged.emit()
+        self.refresh()
+
+    def _reset_picker_rows(self):
+        self._rows = []
+        self._indices = []
+        self._error = ""
+        self._selection = -1
+        self.history.reset_results()
 
     @Slot()
     def refresh(self):
         if not self._picker_open:
             return
-        self._rows = []
-        self._indices = []
-        self._error = ""
-        self._selection = -1
-        self.history.select(None)
+        self._reset_picker_rows()
         try:
             rows = self.history.reload()
-        except (OSError, ValueError, RuntimeError) as error:
-            self.history.reset_results()
+        except (OSError, ValueError, RuntimeError, TypeError) as error:
             self._selection_error(f"读取历史结果失败：{error}")
         else:
             groups = {}
@@ -137,7 +155,7 @@ class HistorySession(QObject):
         self._plot.set_panels(panels)
         self._plot.clear_plots()
         self._update_frequency()
-        self.changed.emit()
+        self.refresh_report()
         self._log(f"已加载{result.label}数据：{result.filename}（结果 {result.result_id}）")
 
     def _set_feedback(self, text):
@@ -146,32 +164,57 @@ class HistorySession(QObject):
         if text:
             self._log(text)
 
+    def refresh_report(self):
+        loaded = self.history.loaded
+        location = None
+        if loaded is None:
+            hint = "请先加载历史结果"
+        elif not loaded.result.is_amplifier:
+            hint = "只有功放测试结果有归档报告"
+        else:
+            try:
+                report = self._reports.report_for_result(loaded.result_id)
+                if not isinstance(report, ResultReportLocation) or report.result_id != loaded.result_id:
+                    raise ValueError("报告定位未返回当前结果的位置")
+            except (OSError, ValueError, RuntimeError, TypeError) as error:
+                hint = f"无法定位测试报告：{error}"
+            else:
+                if report.state is ResultReportState.AVAILABLE:
+                    location = report.location
+                hint = "打开归档报告" if location else report.reason or "当前结果没有可打开的最终报告"
+        self._report_available = location is not None
+        self._report_hint = hint
+        self.changed.emit()
+        return location
+
     @Slot()
     def openReport(self):
-        loaded = self.history.loaded
-        if loaded is None or self._pending_export is not None or not self._can_open():
+        if self.history.loaded is None or not self.actionsEnabled:
             return
-        try:
-            report = self._reports.report_for_result(loaded.result_id)
-        except (OSError, ValueError, RuntimeError) as error:
-            self._set_feedback(f"无法定位测试报告：{error}")
-            return
-        if report.state is not ResultReportState.AVAILABLE:
-            self._set_feedback(report.reason or "当前结果没有可打开的最终报告")
-        elif not QDesktopServices.openUrl(QUrl.fromLocalFile(report.location)):
-            self._set_feedback(f"系统无法打开测试报告：{report.location}")
+        location = self.refresh_report()
+        if location is None:
+            self._set_feedback(self._report_hint)
+        elif not QDesktopServices.openUrl(QUrl.fromLocalFile(location)):
+            self._set_feedback(f"系统无法打开测试报告：{location}")
         else:
-            self._set_feedback(f"已打开测试报告：{report.location}")
+            self._set_feedback(f"已请求系统打开测试报告：{location}")
+
+    def _supports_export(self, export_format):
+        loaded = self.history.loaded
+        return loaded is not None and export_format.supports_result(is_amplifier=loaded.result.is_amplifier)
 
     @Slot(str)
     def requestExport(self, format_name):
         loaded = self.history.loaded
-        if loaded is None or self._pending_export is not None or not self._can_open():
+        if loaded is None or not self.actionsEnabled:
             return
         try:
             export_format = ExportFormat(format_name)
         except ValueError:
             self._set_feedback(f"未知导出格式：{format_name}")
+            return
+        if not self._supports_export(export_format):
+            self._set_feedback(f"只有功放测试结果支持 {export_format.label} 导出")
             return
         if not export_format.needs_target:
             self._export(loaded.result_id, export_format)
@@ -181,25 +224,45 @@ class HistorySession(QObject):
         if not folder.is_dir():
             folder = Path.home()
         filename = f"{Path(loaded.filename).stem}.{export_format.suffix}"
-        self._pending_export = (loaded, export_format)
-        self.exportRequested.emit(export_format.label, export_format.suffix,
+        self._export_revision += 1
+        self._pending_export = (self._export_revision, loaded, export_format)
+        self.exportChanged.emit()
+        self.actionsChanged.emit()
+        self.exportRequested.emit(self._export_revision, export_format.label, export_format.suffix,
                                   QUrl.fromLocalFile(str(folder / filename)))
 
-    @Slot(QUrl)
-    def acceptExport(self, url):
-        pending, self._pending_export = self._pending_export, None
-        if pending is None or pending[0] is not self.history.loaded or not self._can_open():
+    @Slot(int, QUrl)
+    def acceptExport(self, revision, url):
+        pending = self._pending_export
+        if pending is None or pending[0] != revision:
             return
-        loaded, export_format = pending
+        self.invalidate_export()
+        _, loaded, export_format = pending
+        if loaded is not self.history.loaded or not self.actionsEnabled:
+            return
         target = url.toLocalFile()
-        if not url.isLocalFile() or not Path(target).is_absolute():
-            self._set_feedback("另存失败：请选择本地文件")
+        if (not url.isLocalFile() or url.host() or PureWindowsPath(target).drive.startswith("\\\\")
+                or not Path(target).is_absolute()):
+            self._set_feedback("另存失败：请选择本机文件，暂不支持 UNC 共享路径")
             return
         self._export(loaded.result_id, export_format, target)
 
-    @Slot()
-    def cancelExport(self):
-        self._pending_export = None
+    @Slot(int)
+    def cancelExport(self, revision):
+        if revision == self.exportRevision:
+            self.invalidate_export()
+
+    @Slot(int)
+    def exportDialogFailed(self, revision):
+        if self.exportRevision == revision:
+            self.invalidate_export()
+            self._set_feedback("无法打开另存对话框")
+
+    def invalidate_export(self):
+        if self._pending_export is not None:
+            self._pending_export = None
+            self.exportChanged.emit()
+            self.actionsChanged.emit()
 
     def _export(self, result_id, export_format, target=None):
         try:
@@ -248,3 +311,4 @@ class HistorySession(QObject):
             self.history.select(None)
             self.selectionChanged.emit()
             self.pickerChanged.emit()
+            self.actionsChanged.emit()

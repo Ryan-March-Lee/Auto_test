@@ -111,7 +111,6 @@ BROAD_CATCH_BASELINE = {
     ),
     "infrastructure/filesystem/atomic_json.py": (
         "_discard_temporary_file#1",
-        "write_json_atomic#1",
     ),
     "infrastructure/persistence/json_result_repository.py": (
         "save_json_result#1",

@@ -29,6 +29,7 @@ import logging
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Mapping
 
 from application.dto.measurement_results import (
@@ -65,6 +66,7 @@ from domain.run.models import ArtifactKind
 from analysis.visualization import DataVisualization
 from infrastructure.config.json_config_repository import JsonConfigurationRepository
 from infrastructure.config.json_io import load_config_file
+from infrastructure.filesystem.atomic_json import open_binary_atomic
 from infrastructure.filesystem.paths import (
     PathService,
     unique_directory_name,
@@ -537,23 +539,44 @@ class ResultQueryAdapter:
 
 
 class ResultExportAdapter:
-    def __init__(self, query: ResultQueryAdapter, paths: PathService):
+    def __init__(self, query: ResultQueryAdapter, paths: PathService, *,
+                 protected_roots: tuple[Path, ...] = (), formal_paths: PathService | None = None):
         self.query = query
         self.paths = paths
+        formal_paths = formal_paths or paths
+        archive_paths = (formal_paths, formal_paths.simulation_paths)
+        self._protected_roots = (
+            formal_paths.simulation_root, formal_paths.simulation_runs_root, *protected_roots,
+            *(root for scope in archive_paths for root in (
+                scope.test_results_dir, scope.cable_loss_results_dir,
+                scope.driver_mapping_results_dir, scope.amplifier_results_dir,
+            )),
+        )
+
+    def _export_destination(self, target: str) -> Path:
+        requested = Path(target).absolute()
+        destination = requested.resolve()
+        for root in self._protected_roots:
+            if requested.is_relative_to(root.absolute()) or destination.is_relative_to(root.resolve()):
+                raise ValueError("不能另存到受保护的结果或运行归档目录，请选择其他位置")
+        return destination
 
     def export_json(self, result_id: str, target: str) -> None:
-        # 逐字节复制已校验的源文件，导出不会改动源文件。
-        Path(target).write_bytes(self.query.read_bytes(result_id))
+        destination = self._export_destination(target)
+        data = self.query.read_bytes(result_id)
+        with open_binary_atomic(destination) as output:
+            output.write(data)
 
     def export_csv(self, result_id: str, target: str) -> None:
-        # 结果读取走运行结果查询，分析层只接收已解析的正式结果 DTO。
+        destination = self._export_destination(target)
         result = self.query.load(result_id).result
-        visualizer = DataVisualization(output_dir=self._report_output_dir())
-        visualizer.generate_csv_report(result)
-        generated = Path(visualizer.output_dir) / "full_sweep_data.csv"
-        if not generated.is_file():
-            raise FileNotFoundError(str(generated))
-        shutil.copy2(generated, Path(target))
+        with TemporaryDirectory() as staging:
+            visualizer = DataVisualization(output_dir=Path(staging))
+            generated = visualizer.generate_csv_report(result)
+            if generated is None:
+                raise ValueError("没有可导出的 CSV 数据")
+            with generated.open("rb") as source, open_binary_atomic(destination) as output:
+                shutil.copyfileobj(source, output)
 
     def export_report(self, result_id: str) -> str:
         """生成测试汇总报告（HTML + 图表），返回实际报告位置。

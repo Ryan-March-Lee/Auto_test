@@ -33,21 +33,13 @@ from PySide6.QtWidgets import (
 )
 
 from .theme import FONT_FAMILIES, TOKENS, WELCOME_BACKGROUND_FILE
+from .test_mode import apply_test_mode
 
 
 @lru_cache(maxsize=1)
 def _welcome_background() -> QPixmap:
     """欢迎页背景图；只解码一次，缩放交给绘制时完成。"""
     return QPixmap(str(WELCOME_BACKGROUND_FILE))
-
-
-def apply_test_mode(config: dict, driver_enabled: bool) -> dict:
-    """把欢迎页选择的测试模式写进配置副本的 ``driver_mode``。"""
-    mode = config.get("driver_mode")
-    mode = dict(mode) if isinstance(mode, dict) else {}
-    mode["enabled"] = bool(driver_enabled)
-    config["driver_mode"] = mode
-    return config
 
 
 # ---- 随窗口缩放的版式基准 ----------------------------------------------------

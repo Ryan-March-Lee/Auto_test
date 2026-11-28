@@ -6,10 +6,12 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
-from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, Property
 from PySide6.QtWidgets import QApplication
 
 from presentation.qt.quick.application_window import load_application_window
+from presentation.qt.quick.configuration_window import WIZARD_THEME
+from presentation.qt.quick.welcome import WelcomeBinding
 from presentation.qt.window_geometry import WINDOW_SIZE_HINT
 
 
@@ -19,11 +21,19 @@ class QuickApplicationWindowTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def test_window_loads_outside_repository_and_fits_available_screen(self):
+        class Navigation(QObject):
+            page = Property(str, lambda self: "welcome", constant=True)
+            motionEnabled = Property(bool, lambda self: False, constant=True)
+
+        nav = Navigation()
+        welcome = WelcomeBinding(None, nav)
         with TemporaryDirectory() as outside:
             previous = Path.cwd()
             os.chdir(outside)
             try:
-                engine, window = load_application_window({})
+                engine, window = load_application_window({
+                    "wizard": nav, "welcomeForm": welcome, "tokens": WIZARD_THEME,
+                })
             finally:
                 os.chdir(previous)
         engine.deleteLater()

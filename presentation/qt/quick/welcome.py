@@ -1,14 +1,20 @@
 """Welcome screen intents for the existing configuration wizard."""
 
-from PySide6.QtCore import QObject, Property, QUrl, Slot
+from PySide6.QtCore import QObject, Property, QUrl, Signal, Slot
 
 from ..theme import WELCOME_BACKGROUND_FILE
 
 
 class WelcomeBinding(QObject):
+    modeSelected = Signal(bool)
+    loadRequested = Signal()
+
     def __init__(self, page, parent):
         super().__init__(parent)
-        self._page = page
+        self._active = page.isVisible if page is not None else lambda: True
+        if page is not None:
+            self.modeSelected.connect(page.mode_selected.emit)
+            self.loadRequested.connect(page.load_config_requested.emit)
 
     @Property(QUrl, constant=True)
     def background(self):
@@ -16,10 +22,10 @@ class WelcomeBinding(QObject):
 
     @Slot(bool)
     def chooseMode(self, driver):
-        if self._page.isVisible():
-            self._page.mode_selected.emit(driver)
+        if self._active():
+            self.modeSelected.emit(driver)
 
     @Slot()
     def load(self):
-        if self._page.isVisible():
-            self._page.load_config_requested.emit()
+        if self._active():
+            self.loadRequested.emit()

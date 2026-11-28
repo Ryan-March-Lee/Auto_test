@@ -7,14 +7,35 @@ Rectangle {
     id: root
     required property var form
     required property var theme
+    property bool motionEnabled: true
     color: theme.readout_body
 
     component ModeButton: MeasurementButton {
+        id: modeButton
+        property real sweep: hovered || down ? 1 : 0
         theme: root.theme
         padding: 14
         font.pixelSize: 18
-        scale: down ? 0.98 : hovered ? 1.025 : 1
-        Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+        Behavior on sweep {
+            enabled: root.motionEnabled && root.visible
+            NumberAnimation { duration: 700; easing.type: Easing.InOutCubic }
+        }
+        background: Rectangle {
+            implicitWidth: 180
+            implicitHeight: 52
+            radius: height / 2
+            color: modeButton.theme.surface
+            border.color: modeButton.visualFocus ? modeButton.theme.primary : modeButton.theme.surface
+            border.width: modeButton.visualFocus ? 3 : 1
+            Rectangle {
+                x: 4
+                y: 4
+                width: (parent.width - 8) * modeButton.sweep
+                height: parent.height - 8
+                radius: height / 2
+                color: modeButton.down ? modeButton.theme.accent_pressed : modeButton.theme.accent
+            }
+        }
     }
     Image {
         anchors.fill: parent
@@ -60,7 +81,7 @@ Rectangle {
                 onClicked: root.form.chooseMode(true)
             }
         }
-        MeasurementButton {
+            MeasurementButton {
             objectName: "welcomeLoadSnapshot"
             Layout.alignment: Qt.AlignHCenter
             theme: root.theme

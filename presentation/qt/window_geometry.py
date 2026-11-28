@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QRect, QSize
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QWidget
+from typing import Protocol
 
 __all__ = [
     "WINDOW_SIZE_HINT",
@@ -24,7 +24,13 @@ WINDOW_SIZE_HINT = QSize(1600, 1000)
 SCREEN_FILL_RATIO = 0.92
 
 
-def screen_for_window(window: QWidget):
+class ScreenWindow(Protocol):
+    def screen(self): ...
+
+    def setGeometry(self, geometry: QRect) -> None: ...
+
+
+def screen_for_window(window: ScreenWindow):
     """返回窗口应当放置到的屏幕；没有可用屏幕时返回 ``None``。
 
     优先使用窗口当前所在的屏幕，多屏环境下不会把窗口从用户正在使用的显示器
@@ -35,7 +41,7 @@ def screen_for_window(window: QWidget):
 
 
 def fit_window_to_screen(
-    window: QWidget,
+    window: ScreenWindow,
     size_hint: QSize = WINDOW_SIZE_HINT,
     *,
     fill_ratio: float = SCREEN_FILL_RATIO,

@@ -1,0 +1,46 @@
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QT_QUICK_BACKEND", "software")
+
+from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtWidgets import QApplication
+
+from presentation.qt.quick.application_window import load_application_window
+from presentation.qt.window_geometry import WINDOW_SIZE_HINT
+
+
+class QuickApplicationWindowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_window_loads_outside_repository_and_fits_available_screen(self):
+        with TemporaryDirectory() as outside:
+            previous = Path.cwd()
+            os.chdir(outside)
+            try:
+                engine, window = load_application_window({})
+            finally:
+                os.chdir(previous)
+        engine.deleteLater()
+        self.addCleanup(QCoreApplication.sendPostedEvents, None, QEvent.Type.DeferredDelete)
+        self.assertEqual(window.objectName(), "configurationWindow")
+        self.assertFalse(window.isVisible())
+        screen = window.screen().availableGeometry()
+        geometry = window.geometry()
+        self.assertTrue(screen.contains(geometry))
+        self.assertLessEqual(geometry.width(), min(WINDOW_SIZE_HINT.width(), int(screen.width() * .92)))
+        self.assertLessEqual(geometry.height(), min(WINDOW_SIZE_HINT.height(), int(screen.height() * .92)))
+        self.assertLessEqual((screen.center() - geometry.center()).manhattanLength(), 2)
+
+    def test_missing_qml_type_includes_source_file_and_line(self):
+        with TemporaryDirectory() as outside:
+            source = Path(outside) / "ConfigurationWindow.qml"
+            source.write_text("import QtQuick\nimport QtQuick.Controls.Basic\nApplicationWindow {\n"
+                              "    MissingPage {}\n}\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, r"ConfigurationWindow\.qml:4:\d+: MissingPage"):
+                load_application_window({}, source=source)

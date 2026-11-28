@@ -14,10 +14,19 @@ ApplicationWindow {
     required property var snapshotForm
     required property var snapshotNameForm
     required property var tokens
+    required property var closeBinding
     objectName: "configurationWindow"
     title: "PA自动测试系统 v1.0"
     visible: false
     color: tokens.canvas
+
+    onClosing: function(closeEvent) { closeHandler.handleClosing(closeEvent); }
+    WindowCloseHandler {
+        id: closeHandler
+        targetWindow: root
+        closeBinding: root.closeBinding
+        onFailed: message => root.wizard.reportCloseError(message)
+    }
 
     property var pendingCards: []
     property int transitionGeneration: 0
@@ -169,6 +178,34 @@ ApplicationWindow {
         contentItem: Loader {
             active: root.wizard.snapshotNameOpen
             sourceComponent: ConfigurationSnapshotName { form: root.snapshotNameForm; theme: root.tokens }
+        }
+    }
+    Dialog {
+        objectName: "wizardCloseConfirmation"
+        anchors.centerIn: Overlay.overlay
+        title: "退出"
+        modal: true
+        visible: root.wizard.closeConfirmationOpen
+        onAccepted: root.wizard.confirmClose(true)
+        onRejected: root.wizard.confirmClose(false)
+        Label {
+            text: "当前操作尚未结束，确定停止并退出吗？"
+            color: root.tokens.text
+        }
+        footer: RowLayout {
+            Item { Layout.fillWidth: true }
+            MeasurementButton {
+                objectName: "confirmWizardClose"
+                theme: root.tokens
+                text: "退出"
+                onClicked: root.wizard.confirmClose(true)
+            }
+            MeasurementButton {
+                objectName: "cancelWizardClose"
+                theme: root.tokens
+                text: "取消"
+                onClicked: root.wizard.confirmClose(false)
+            }
         }
     }
 }

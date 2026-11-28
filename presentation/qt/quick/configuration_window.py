@@ -15,6 +15,7 @@ from ..configuration_session import apply_discovered_devices
 from ..rack_layout import configured_power_supply_ids, normalize_rack_slots
 from ..test_mode import apply_test_mode
 from ..theme import PAGE_CONTENT_MAX_WIDTH, TOKENS
+from ..window_close import CloseActions, WindowCloseBinding, WindowShutdown
 from .application_window import load_application_window
 from .discovery_session import DiscoverySession
 from .power_edit_session import PowerEditSession
@@ -35,6 +36,8 @@ class ConfigurationWizard(QObject):
     snapshotPickerChanged = Signal()
     snapshotNameChanged = Signal()
     messageChanged = Signal()
+    closeConfirmationChanged = Signal()
+    wiringInvalidated = Signal()
 
     def __init__(self, coordinator, scanner_factory):
         super().__init__()
@@ -68,6 +71,22 @@ class ConfigurationWizard(QObject):
         coordinator.configuration_editor = self.editor
         self.test_config_page = self.test
         self.connection = ConnectionWorkerBinding(self, warn=self.report_warning)
+        self._confirming_close = False
+        self._close_approved = False
+        self._shutdown_active = False
+        self._shutdown_complete = False
+        self._shutdown_failed = False
+        self._handoff_deferred = False
+        self.shutdown = WindowShutdown(coordinator, coordinator.controller, CloseActions(
+            confirm=lambda: self._close_approved,
+            invalidate_wiring=self.wiringInvalidated.emit,
+            compensate_finalization=lambda: coordinator.cancel_finalization("窗口关闭"),
+            restore_configuration=self._restore_test_config_page,
+            stop_scan=self.discovery.shutdown,
+            release_pages=self._release_wizard,
+            report_failure=self.report_message,
+        ))
+        self.close_binding = WindowCloseBinding(self._request_close, self)
 
     @Property(str, notify=pageChanged)
     def page(self):
@@ -100,6 +119,10 @@ class ConfigurationWizard(QObject):
     def report_message(self, message):
         self._message = message
         self.messageChanged.emit()
+
+    @Slot(str)
+    def reportCloseError(self, message):
+        self.report_message(message)
 
     def add_log_message(self, message):
         _LOG.info(message)
@@ -236,7 +259,11 @@ class ConfigurationWizard(QObject):
 
     def on_instrument_connected(self):
         self._restore_test_config_page()
-        if self.coordinator.measurement_session_ready() and self._page == "test":
+        if self._confirming_close:
+            self._handoff_deferred = True
+            return
+        if (not self._shutdown_active and not self._shutdown_complete
+                and self.coordinator.measurement_session_ready() and self._page == "test"):
             self.report_message("")
             self.show_page("cable_loss")
 
@@ -253,6 +280,56 @@ class ConfigurationWizard(QObject):
     def returnToConfiguration(self):
         if self._page == "cable_loss":
             self.show_page("test")
+
+    @Property(bool, notify=closeConfirmationChanged)
+    def closeConfirmationOpen(self):
+        return self._confirming_close
+
+    def _request_close(self):
+        if self._shutdown_complete:
+            return True
+        coordinator = self.coordinator
+        needs_confirmation = (
+            coordinator.controller.is_busy or coordinator.has_instrument_worker()
+            or coordinator.state is RunFlowState.FINALIZING or coordinator.has_pending_run()
+            or self.discovery.worker is not None
+        )
+        if needs_confirmation and not self._close_approved:
+            if not self._confirming_close:
+                self._confirming_close = True
+                self.closeConfirmationChanged.emit()
+            return False
+        self._shutdown_active = True
+        try:
+            if self._shutdown_failed and coordinator.has_unreleased_ports():
+                if not coordinator.retry_unreleased_ports():
+                    self.report_warning("仪器清理未完成", coordinator.run_status_text())
+                    return False
+            self._shutdown_complete = self.shutdown()
+            self._shutdown_failed = not self._shutdown_complete
+            return self._shutdown_complete
+        finally:
+            self._shutdown_active = False
+
+    @Slot(bool)
+    def confirmClose(self, confirmed):
+        if not self._confirming_close:
+            return
+        self._confirming_close = False
+        self.closeConfirmationChanged.emit()
+        deferred, self._handoff_deferred = self._handoff_deferred, False
+        if confirmed:
+            self._close_approved = True
+            try:
+                self.close_binding.requestClose()
+            finally:
+                self._close_approved = False
+        elif deferred:
+            self.on_instrument_connected()
+
+    def _release_wizard(self):
+        self.dismissSnapshotPicker()
+        self.dismissSnapshotName()
 
 
 def build_configuration_window(*, paths=None, config_path=None, scanner_factory=None):
@@ -275,5 +352,6 @@ def build_configuration_window(*, paths=None, config_path=None, scanner_factory=
         "powerForm": wizard.power,
         "snapshotForm": wizard.snapshots,
         "snapshotNameForm": wizard.snapshot_name,
+        "closeBinding": wizard.close_binding,
     })
     return engine, window, wizard

@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication
 from presentation.qt.quick.application_window import load_application_window
 from presentation.qt.quick.configuration_window import WIZARD_THEME
 from presentation.qt.quick.welcome import WelcomeBinding
+from presentation.qt.window_close import WindowCloseBinding
 from presentation.qt.window_geometry import WINDOW_SIZE_HINT
 
 
@@ -27,10 +28,12 @@ class QuickApplicationWindowTests(unittest.TestCase):
             message = Property(str, lambda self: "", constant=True)
             snapshotPickerOpen = Property(bool, lambda self: False, constant=True)
             snapshotNameOpen = Property(bool, lambda self: False, constant=True)
+            closeConfirmationOpen = Property(bool, lambda self: False, constant=True)
             entries = Property("QVariantList", lambda self: [], constant=True)
 
         nav = Navigation()
         welcome = WelcomeBinding(None, nav)
+        close_binding = WindowCloseBinding(lambda: True, nav)
         with TemporaryDirectory() as outside:
             previous = Path.cwd()
             os.chdir(outside)
@@ -39,6 +42,7 @@ class QuickApplicationWindowTests(unittest.TestCase):
                     "wizard": nav, "welcomeForm": welcome, "tokens": WIZARD_THEME,
                     "discoveryForm": nav, "rackForm": nav, "testForm": nav, "powerForm": nav,
                     "snapshotForm": nav, "snapshotNameForm": nav,
+                    "closeBinding": close_binding,
                 })
             finally:
                 os.chdir(previous)

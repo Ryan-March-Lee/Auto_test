@@ -46,8 +46,12 @@ class IndependentWizardTests(unittest.TestCase):
         self.app.processEvents()
 
     def destroy_window(self):
-        self.assertTrue(self.wizard.discovery.shutdown())
-        self.window.close()
+        if self.window.isVisible():
+            self.window.close()
+            if self.wizard.closeConfirmationOpen:
+                self.wizard.confirmClose(True)
+            self.app.processEvents()
+            self.assertFalse(self.window.isVisible(), self.wizard.message)
         self.engine.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
@@ -366,3 +370,69 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertFalse(pending.exists())
         self.assertIs(coordinator.state, RunFlowState.CONFIGURING)
         self.assertIsNone(coordinator.prepared_run)
+
+    def test_close_during_scan_can_be_cancelled_then_releases_worker(self):
+        release = threading.Event()
+
+        def delayed_factory(mode):
+            release.wait(5)
+            return two_supply_factory(mode)
+
+        self.wizard.discovery.scanner_factory = delayed_factory
+        self.click("welcomeWithoutDriver")
+        self.click("discoveryScan")
+        worker = self.wizard.discovery.worker
+        try:
+            self.assertFalse(self.window.close())
+            self.app.processEvents()
+            self.click("cancelWizardClose")
+            self.assertTrue(self.window.isVisible())
+            self.assertFalse(worker.cancel_event.is_set())
+            self.assertFalse(self.wizard.closeConfirmationOpen)
+            self.assertFalse(self.window.close())
+            self.app.processEvents()
+            release.set()
+            self.click("confirmWizardClose")
+            QTest.qWait(30)
+        finally:
+            release.set()
+        self.assertFalse(self.window.isVisible(), self.wizard.message)
+        self.assertIsNone(self.wizard.discovery.worker)
+        self.assertEqual(self.wizard.discovery.rowCount(), 0)
+
+    def test_close_reclaims_queued_connection_and_retries_failed_cleanup(self):
+        coordinator = self.open_saved_test_configuration()
+
+        class Port(_ConnectedPort):
+            def close_all(self, *, close_rf=False):
+                super().close_all(close_rf=close_rf)
+                return [RuntimeError("close unconfirmed")] if self.close_calls == 1 else []
+
+        port = Port()
+        coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
+            run, connect_factory=lambda _run: port, sleep_fn=lambda _seconds: None,
+        )
+        click_quick_control(self.window, "configurationFinalize")
+        worker = coordinator.instrument_worker
+        pending = worker.prepared_run.run_directory
+        self.assertTrue(worker.wait(5000))
+        invalidations = []
+        self.wizard.wiringInvalidated.connect(lambda: invalidations.append(True))
+        self.assertFalse(self.window.close())
+        self.assertTrue(self.wizard.closeConfirmationOpen)
+        self.wizard.confirmClose(True)
+        self.app.processEvents()
+        self.assertTrue(self.window.isVisible())
+        self.assertEqual(self.wizard.page, "test")
+        self.assertEqual(port.close_calls, 1)
+        self.assertTrue(pending.is_dir())
+        self.assertTrue(coordinator.has_unreleased_ports())
+
+        self.assertFalse(self.window.close())
+        self.wizard.confirmClose(True)
+        self.app.processEvents()
+        self.assertFalse(self.window.isVisible())
+        self.assertEqual(port.close_calls, 2)
+        self.assertEqual(len(invalidations), 2)
+        self.assertFalse(pending.exists())
+        self.assertIsNone(coordinator.instrument_ctrl)

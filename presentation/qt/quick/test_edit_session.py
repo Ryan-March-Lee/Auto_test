@@ -5,6 +5,7 @@ import math
 
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
+from ..application_coordinator import RunFlowState
 from ..config_form_adapter import ConfigurationFormAdapter
 from ..config_form_bindings import effective_device_bindings, power_supply_binding_problems
 from ..config_page_widgets import POWER_RANGE_DBM, POWER_STEP_RANGE_DB
@@ -132,6 +133,9 @@ class TestEditSession(QObject):
         self._finalizing = active
         self.changed.emit()
 
+    def set_connection_cancelling(self):
+        self.changed.emit()
+
     def show_error(self, message):
         self._error = message
         self.changed.emit()
@@ -212,12 +216,19 @@ class TestEditSession(QObject):
 
     @Property("QVariantMap", notify=changed)
     def state(self):
+        coordinator = self.wizard.coordinator
+        # The coordinator is the source of connection/cleanup state.
+        cleanup = coordinator.state is RunFlowState.MANUAL_CLEANUP_REQUIRED
+        reconnect = coordinator.can_reconnect_current_run()
+        cancelling = self._finalizing and coordinator.connection_cancelling
         return {
             "driver": self.test_mode_enabled, "readOnly": self.read_only_reason or "",
             "simulation": self.simulation_reason or "", "editable": self._editable(),
-            "back": not self._finalizing, "finalize": False, "cleanupRequired": False,
-            "finalizeText": "连接仪器", "finalizeTip": "", "status": self.view_model.run_status,
-            "connecting": self._finalizing, "cancelling": False, "error": self._error,
+            "back": not self._finalizing and not cleanup,
+            "finalize": not (self.read_only_reason or self._finalizing or cleanup), "cleanupRequired": cleanup,
+            "finalizeText": "重新连接仪器" if reconnect else "进入模拟会话" if self.simulation_reason else "连接仪器",
+            "finalizeTip": "", "status": "正在取消连接…" if cancelling else self.view_model.run_status,
+            "connecting": self._finalizing, "cancelling": cancelling, "error": self._error,
             "compression": self.compression_combo.index, "attenuator": self.attenuator_combo.index,
         }
 
@@ -262,9 +273,16 @@ class TestEditSession(QObject):
 
     @Slot(str)
     def request(self, action):
-        if self.wizard.page != "test" or self._finalizing:
+        if self.wizard.page != "test":
             return
-        if action == "back":
+        if action == "cancel" and self._finalizing:
+            self.wizard.connection.cancel()
+        elif action == "retryCleanup" and self.state["cleanupRequired"] and not self._finalizing:
+            self.wizard.report_message("")
+            self.wizard.connection.retry_cleanup()
+        elif action == "back" and self.state["back"]:
             self.wizard.show_page("power")
         elif action == "save" and self._editable():
             self.wizard.open_snapshot_name()
+        elif action == "finalize" and self.state["finalize"]:
+            self.wizard.finalize()

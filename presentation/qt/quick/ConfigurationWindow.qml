@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic
+import QtQuick.Layouts
 
 ApplicationWindow {
     id: root
@@ -102,6 +103,23 @@ ApplicationWindow {
         anchors.fill: parent
         active: root.wizard.page === "test"
         sourceComponent: TestConfigurationForm { form: root.testForm; theme: root.tokens }
+    }
+    Loader {
+        anchors.fill: parent
+        active: root.wizard.page === "cable_loss"
+        sourceComponent: Item {
+            objectName: "cableLossTarget"
+            ColumnLayout {
+                anchors.centerIn: parent
+                Label { text: "线损测量 · 流程验证"; color: root.tokens.text }
+                MeasurementButton {
+                    objectName: "cableLossReturn"
+                    theme: root.tokens
+                    text: "返回测试配置"
+                    onClicked: root.wizard.returnToConfiguration()
+                }
+            }
+        }
     }
     MeasurementButton {
         objectName: "wizardMotion"

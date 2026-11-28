@@ -7,10 +7,11 @@ from .application_coordinator import RunFlowState
 
 
 class ConnectionWorkerBinding(QObject):
-    def __init__(self, window):
+    def __init__(self, window, *, warn=None):
         super().__init__(window)
         self._window = window
         self._coordinator = window.coordinator
+        self._warn = warn or (lambda title, message: QMessageBox.warning(window, title, message))
 
     def bind(self, worker) -> None:
         worker.signals.finished.connect(self._on_connection_finished)
@@ -58,5 +59,5 @@ class ConnectionWorkerBinding(QObject):
     def retry_cleanup(self) -> None:
         if self._coordinator.state is RunFlowState.MANUAL_CLEANUP_REQUIRED:
             if not self._coordinator.retry_unreleased_ports():
-                QMessageBox.warning(self._window, "仪器清理未完成", self._coordinator.run_status_text())
+                self._warn("仪器清理未完成", self._coordinator.run_status_text())
             self._window._restore_test_config_page()

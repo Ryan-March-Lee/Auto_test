@@ -17,10 +17,13 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
 
 from infrastructure.filesystem.paths import PathService
+from presentation.qt.application_coordinator import RunFlowState
 from presentation.qt.config_projection import ConfigBackfillError
 from presentation.qt.quick.configuration_window import build_configuration_window
+from presentation.qt.workers import InstrumentWorker
 from tests.integration.device_discovery.support import two_supply_factory
 from tests.integration.test_gui_two_phase_flow import _fully_valid_gui_config
+from tests.integration.test_main_window_flow import _ConnectedPort
 from tests.support.quick_controls import click_quick_control, quick_control
 
 
@@ -294,4 +297,72 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertEqual(json.loads(coordinator.paths.config_file.read_text(encoding="utf-8"))["test_frequencies"], [4.0])
         self.assertFalse(wizard.editor.is_dirty())
         self.assertIsNone(coordinator.instrument_worker)
+        self.assertIsNone(coordinator.prepared_run)
+
+    def open_saved_test_configuration(self):
+        wizard = self.wizard
+        wizard.coordinator.configuration_snapshots.save("Configured", _fully_valid_gui_config())
+        self.click("welcomeLoadSnapshot")
+        index = next(i for i, entry in enumerate(wizard.snapshots.entries) if entry["name"] == "Configured")
+        self.click(f"snapshotRow{index}")
+        self.click("snapshotLoad")
+        self.assertEqual(wizard.page, "test")
+        return wizard.coordinator
+
+    def test_connection_commit_and_failure_compensation(self):
+        coordinator = self.open_saved_test_configuration()
+
+        def fail(_run):
+            raise RuntimeError("offline connection failure")
+
+        coordinator._instrument_worker_factory = lambda run: InstrumentWorker(run, connect_factory=fail)
+        click_quick_control(self.window, "configurationFinalize")
+        worker = coordinator.instrument_worker
+        self.assertIs(coordinator.state, RunFlowState.FINALIZING)
+        self.assertIsNone(coordinator.prepared_run)
+        self.assertTrue(worker.wait(5000))
+        self.app.processEvents()
+        self.assertFalse(worker.prepared_run.run_directory.exists())
+        self.assertEqual(self.wizard.page, "test")
+        port = _ConnectedPort()
+        coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
+            run, connect_factory=lambda _run: port, sleep_fn=lambda _seconds: None,
+        )
+        click_quick_control(self.window, "configurationFinalize")
+        worker = coordinator.instrument_worker
+        self.assertEqual(self.wizard.page, "test")
+        self.assertTrue(worker.wait(5000))
+        self.app.processEvents()
+        self.assertIs(coordinator.prepared_run, worker.prepared_run)
+        self.assertIs(coordinator.instrument_ctrl, port)
+        self.assertEqual(self.wizard.page, "cable_loss")
+        self.assertFalse(coordinator.controller.is_busy)
+        self.click("cableLossReturn")
+        self.assertEqual(self.wizard.page, "test")
+        self.assertTrue(coordinator.release_instrument_port())
+
+    def test_cancel_queued_connection_and_retry_cleanup(self):
+        coordinator = self.open_saved_test_configuration()
+
+        class Port(_ConnectedPort):
+            def close_all(self, *, close_rf=False):
+                super().close_all(close_rf=close_rf)
+                return [RuntimeError("close unconfirmed")] if self.close_calls == 1 else []
+
+        port = Port()
+        coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
+            run, connect_factory=lambda _run: port, sleep_fn=lambda _seconds: None,
+        )
+        click_quick_control(self.window, "configurationFinalize")
+        worker = coordinator.instrument_worker
+        pending = worker.prepared_run.run_directory
+        self.assertTrue(worker.wait(5000))
+        self.click("configurationCancelConnection")
+        self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+        self.assertTrue(pending.is_dir())
+        self.assertEqual(self.wizard.page, "test")
+        self.click("configurationRetryCleanup")
+        self.assertEqual(port.close_calls, 2)
+        self.assertFalse(pending.exists())
+        self.assertIs(coordinator.state, RunFlowState.CONFIGURING)
         self.assertIsNone(coordinator.prepared_run)

@@ -5,7 +5,8 @@ import logging
 from PySide6.QtCore import QObject, Property, Signal, Slot
 from application.configuration_view_model import ConfigurationViewModel
 
-from ..application_coordinator import ApplicationCoordinator
+from ..application_coordinator import ApplicationCoordinator, RunFlowState
+from ..connection_worker_binding import ConnectionWorkerBinding
 from ..composition import (build_configuration_snapshot_repository, build_device_scanner_factory,
                            build_mock_data_paths, default_paths)
 from ..config_form_bindings import effective_device_bindings
@@ -65,6 +66,8 @@ class ConfigurationWizard(QObject):
         coordinator.bind_test_config_page(self.test)
         coordinator.bind_power_page(self.power)
         coordinator.configuration_editor = self.editor
+        self.test_config_page = self.test
+        self.connection = ConnectionWorkerBinding(self, warn=self.report_warning)
 
     @Property(str, notify=pageChanged)
     def page(self):
@@ -97,6 +100,13 @@ class ConfigurationWizard(QObject):
     def report_message(self, message):
         self._message = message
         self.messageChanged.emit()
+
+    def add_log_message(self, message):
+        _LOG.info(message)
+
+    def report_warning(self, title, message):
+        _LOG.warning("%s: %s", title, message)
+        self.report_message(f"{title}：{message}")
 
     @Property(bool, notify=snapshotPickerChanged)
     def snapshotPickerOpen(self):
@@ -206,13 +216,53 @@ class ConfigurationWizard(QObject):
         self.power.set_rack_slots(self.rack.slots())
         self.show_page("power")
 
+    def finalize(self):
+        if self._snapshot_name_open or self.coordinator.state is RunFlowState.FINALIZING:
+            return
+        self.report_message("")
+        self.test.show_error("")
+        self.editor.set_finalizing(True)
+        if not self.coordinator.finalize_configuration(self.connection.bind):
+            self._restore_test_config_page()
+        elif self.coordinator.is_simulated_run_active():
+            self.on_instrument_connected()
+
+    def _restore_test_config_page(self):
+        self.editor.set_finalizing(False)
+        self.test.changed.emit()
+
+    def on_instrument_controller_ready(self, controller):
+        self.coordinator.commit_finalization(controller)
+
+    def on_instrument_connected(self):
+        self._restore_test_config_page()
+        if self.coordinator.measurement_session_ready() and self._page == "test":
+            self.report_message("")
+            self.show_page("cable_loss")
+
+    def on_instrument_error(self, message):
+        self.coordinator.fail_finalization(message)
+        self._restore_test_config_page()
+        self.report_warning("连接失败", message)
+
+    def on_instrument_stopped(self, reason):
+        self.coordinator.cancel_finalization(reason)
+        self._restore_test_config_page()
+
+    @Slot()
+    def returnToConfiguration(self):
+        if self._page == "cable_loss":
+            self.show_page("test")
+
 
 def build_configuration_window(*, paths=None, config_path=None, scanner_factory=None):
     paths = paths or default_paths()
+    def warn(title, message):
+        wizard.report_warning(title, message)
+
     coordinator = ApplicationCoordinator(
         paths=paths, config_path=config_path,
-        log=_LOG.info, warn=lambda title, message: _LOG.warning("%s: %s", title, message),
-        error=_LOG.error,
+        log=_LOG.info, warn=warn, error=lambda message: warn("错误", message),
         configuration_snapshots=build_configuration_snapshot_repository(paths),
         mock_paths=build_mock_data_paths(paths),
     )

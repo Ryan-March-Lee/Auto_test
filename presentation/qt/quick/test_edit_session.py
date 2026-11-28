@@ -262,5 +262,9 @@ class TestEditSession(QObject):
 
     @Slot(str)
     def request(self, action):
-        if self.wizard.page == "test" and action == "back" and not self._finalizing:
+        if self.wizard.page != "test" or self._finalizing:
+            return
+        if action == "back":
             self.wizard.show_page("power")
+        elif action == "save" and self._editable():
+            self.wizard.open_snapshot_name()

@@ -11,6 +11,7 @@ ApplicationWindow {
     required property var testForm
     required property var powerForm
     required property var snapshotForm
+    required property var snapshotNameForm
     required property var tokens
     objectName: "configurationWindow"
     title: "PA自动测试系统 v1.0"
@@ -112,7 +113,8 @@ ApplicationWindow {
         onClicked: root.wizard.motionEnabled = !root.wizard.motionEnabled
     }
     Label {
-        anchors.bottom: parent.bottom
+        objectName: "wizardMessage"
+        anchors.top: parent.top
         anchors.horizontalCenter: parent.horizontalCenter
         width: Math.min(parent.width - 24, 560)
         text: root.wizard.message
@@ -135,5 +137,20 @@ ApplicationWindow {
         closePolicy: Popup.CloseOnEscape
         onClosed: root.wizard.dismissSnapshotPicker()
         contentItem: ConfigurationSnapshotPicker { form: root.snapshotForm; theme: root.tokens }
+    }
+    Popup {
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(440, root.width - 24)
+        height: 130
+        padding: 0
+        modal: true
+        focus: true
+        visible: root.wizard.snapshotNameOpen
+        closePolicy: Popup.CloseOnEscape
+        onClosed: root.wizard.dismissSnapshotName()
+        contentItem: Loader {
+            active: root.wizard.snapshotNameOpen
+            sourceComponent: ConfigurationSnapshotName { form: root.snapshotNameForm; theme: root.tokens }
+        }
     }
 }

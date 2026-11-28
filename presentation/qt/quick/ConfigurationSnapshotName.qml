@@ -22,7 +22,12 @@ Rectangle {
         RowLayout {
             Layout.fillWidth: true
             Item { Layout.fillWidth: true }
-            MeasurementButton { theme: root.theme; text: "取消"; onClicked: root.form.cancel() }
+            MeasurementButton {
+                objectName: "snapshotNameCancel"
+                theme: root.theme
+                text: "取消"
+                onClicked: root.form.cancel()
+            }
             MeasurementButton {
                 objectName: "snapshotSave"
                 theme: root.theme

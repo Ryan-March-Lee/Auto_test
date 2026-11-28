@@ -18,7 +18,7 @@ from .application_window import load_application_window
 from .discovery_session import DiscoverySession
 from .power_edit_session import PowerEditSession
 from .rack_session import RackSession
-from .snapshot import SnapshotList
+from .snapshot import SnapshotList, SnapshotName
 from .test_edit_session import TestEditSession
 from .welcome import WelcomeBinding
 
@@ -32,6 +32,7 @@ class ConfigurationWizard(QObject):
     motionChanged = Signal()
     sessionReset = Signal()
     snapshotPickerChanged = Signal()
+    snapshotNameChanged = Signal()
     messageChanged = Signal()
 
     def __init__(self, coordinator, scanner_factory):
@@ -44,11 +45,16 @@ class ConfigurationWizard(QObject):
         self._motion_enabled = True
         self._rack_confirmed = False
         self._snapshot_picker_open = False
+        self._snapshot_name_open = False
         self._message = ""
         self.snapshots = SnapshotList(
             coordinator.configuration_snapshots, _LOG.warning, self,
             choose=self.load_snapshot, cancel=self.dismissSnapshotPicker,
             active=lambda: self._snapshot_picker_open and self._page == "welcome",
+        )
+        self.snapshot_name = SnapshotName(
+            self, submit=self.save_snapshot, cancel=self.dismissSnapshotName,
+            active=lambda: self._snapshot_name_open and self._page == "test",
         )
         self.view_model = ConfigurationViewModel()
         self.discovery = DiscoverySession(self, scanner_factory)
@@ -126,6 +132,35 @@ class ConfigurationWizard(QObject):
         coordinator.begin_configuration()
         self.show_page("test")
 
+    @Property(bool, notify=snapshotNameChanged)
+    def snapshotNameOpen(self):
+        return self._snapshot_name_open
+
+    def open_snapshot_name(self):
+        errors = self.editor.input_errors()
+        if errors:
+            self.test.show_error("；".join(errors.values()))
+            return
+        self.test.show_error("")
+        self._snapshot_name_open = True
+        self.snapshotNameChanged.emit()
+
+    @Slot()
+    def dismissSnapshotName(self):
+        if self._snapshot_name_open:
+            self._snapshot_name_open = False
+            self.snapshotNameChanged.emit()
+
+    def save_snapshot(self, name):
+        self.dismissSnapshotName()
+        outcome = self.coordinator.save_named_configuration(name.strip(), rack_slots=self.power.rack_slots())
+        if outcome.configuration_saved:
+            self.editor.mark_clean()
+        if outcome.snapshot is not None:
+            self.report_message(f"配置已保存：{outcome.snapshot.display_name}")
+        else:
+            self.report_message(str(outcome.error or "配置保存失败"))
+
     @Slot(bool)
     def start_session(self, driver_enabled):
         if self._page != "welcome" or self._snapshot_picker_open:
@@ -189,5 +224,6 @@ def build_configuration_window(*, paths=None, config_path=None, scanner_factory=
         "testForm": wizard.test,
         "powerForm": wizard.power,
         "snapshotForm": wizard.snapshots,
+        "snapshotNameForm": wizard.snapshot_name,
     })
     return engine, window, wizard

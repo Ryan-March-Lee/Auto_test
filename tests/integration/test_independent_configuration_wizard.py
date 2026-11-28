@@ -255,3 +255,43 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertTrue(wizard.test.state["simulation"])
         self.assertTrue(wizard.power.state["readOnly"])
         self.assertIsNone(wizard.coordinator.prepared_run)
+
+    def test_named_save_cancel_overwrite_and_partial_success_without_connecting(self):
+        self.click("welcomeWithoutDriver")
+        wizard = self.wizard
+        coordinator = wizard.coordinator
+        wizard.show_page("power")
+        wizard.power.role("DP8B1519", "CH2", "off")
+        self.assertFalse(wizard.power.validate())
+        wizard.show_page("test")
+        self.app.processEvents()
+        self.click("configurationSave")
+        self.click("snapshotNameCancel")
+        self.assertIsNone(coordinator.last_configuration_snapshot)
+
+        def save(name):
+            self.click("configurationSave")
+            field = quick_control(self.window, "configurationSnapshotNameInput")
+            field.forceActiveFocus()
+            for character in name:
+                QTest.keyClick(self.window, ord(character.upper()))
+            self.click("snapshotSave")
+
+        save("Draft")
+        first = coordinator.last_configuration_snapshot
+        self.assertIsNotNone(first, coordinator.last_save_error)
+        wizard.test.edit("freq_start", "3")
+        wizard.test.edit("freq_stop", "3")
+        save("Draft")
+        second = coordinator.last_configuration_snapshot
+        self.assertEqual(first.directory, second.directory)
+        self.assertEqual(coordinator.configuration_snapshots.load(second.configuration_path)["test_frequencies"], [3.0])
+        wizard.test.edit("freq_start", "4")
+        wizard.test.edit("freq_stop", "4")
+        with patch.object(coordinator.configuration_snapshots, "save", side_effect=OSError("offline")):
+            save("Draft")
+        self.assertIn("当前工作配置已保存，但命名配置快照未保存", wizard.message)
+        self.assertEqual(json.loads(coordinator.paths.config_file.read_text(encoding="utf-8"))["test_frequencies"], [4.0])
+        self.assertFalse(wizard.editor.is_dirty())
+        self.assertIsNone(coordinator.instrument_worker)
+        self.assertIsNone(coordinator.prepared_run)

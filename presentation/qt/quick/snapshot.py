@@ -87,21 +87,21 @@ class SnapshotPicker(_SnapshotDialog):
         self.accept()
 
 
-class _SnapshotName(QObject):
-    def __init__(self, dialog):
-        super().__init__(dialog)
-        self._dialog = dialog
-        self.name = ""
+class SnapshotName(QObject):
+    def __init__(self, parent, *, submit, cancel, active):
+        super().__init__(parent)
+        self._submit = submit
+        self._cancel = cancel
+        self._active = active
 
     @Slot(str)
     def submit(self, value):
-        if self._dialog.isVisible():
-            self.name = value
-            self._dialog.accept()
+        if self._active():
+            self._submit(value)
 
     @Slot()
     def cancel(self):
-        self._dialog.reject()
+        self._cancel()
 
 
 def request_name(parent):
@@ -109,9 +109,15 @@ def request_name(parent):
     dialog.setWindowTitle("保存配置")
     dialog.setMinimumSize(320, 130)
     dialog.resize(440, 130)
-    binding = _SnapshotName(dialog)
+    names = []
+
+    def accept(value):
+        names.append(value)
+        dialog.accept()
+
+    binding = SnapshotName(dialog, submit=accept, cancel=dialog.reject, active=dialog.isVisible)
     dialog._mount("ConfigurationSnapshotName.qml", binding)
     accepted = dialog.exec() == QDialog.DialogCode.Accepted
-    name = binding.name
+    name = names[0] if names else ""
     dialog.deleteLater()
     return name, accepted

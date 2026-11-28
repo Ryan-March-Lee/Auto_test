@@ -1,8 +1,9 @@
-"""Independent wizard composition; not a launcher entry point."""
+"""Independent Qt Quick window composition."""
 
 import logging
 
 from PySide6.QtCore import QObject, Property, Signal, Slot
+from PySide6.QtGui import QGuiApplication
 from application.configuration_view_model import ConfigurationViewModel
 
 from ..application_coordinator import ApplicationCoordinator, RunFlowState
@@ -16,6 +17,7 @@ from ..configuration_session import apply_discovered_devices
 from ..rack_layout import configured_power_supply_ids, normalize_rack_slots
 from ..test_mode import apply_test_mode
 from ..theme import PAGE_CONTENT_MAX_WIDTH, TOKENS
+from ..window_geometry import fit_window_to_screen
 from ..window_close import CloseActions, WindowCloseBinding, WindowShutdown
 from .application_window import load_application_window
 from .discovery_session import DiscoverySession
@@ -437,3 +439,15 @@ def build_configuration_window(*, paths=None, config_path=None, scanner_factory=
         "workspaceForm": wizard.workspace,
     }, plots=wizard.workspace.image_providers())
     return engine, window, wizard
+
+
+def run_application(argv):
+    app = QGuiApplication.instance() or QGuiApplication(argv)
+    app.setApplicationName("PA自动测试系统")
+    app.setApplicationVersion("1.0")
+    app.setOrganizationName("PA Test Lab")
+    # Keep the engine and the injected adapters alive for the whole event loop.
+    engine, window, wizard = build_configuration_window()
+    window.show()
+    fit_window_to_screen(window)
+    return app.exec()

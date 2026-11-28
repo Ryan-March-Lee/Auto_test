@@ -210,13 +210,45 @@ class LauncherTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(launcher.main(["--silent"]), launcher.EXIT_DEPENDENCY_ERROR)
 
-    def test_gui_entry_has_no_version_or_package_selection(self):
-        """技术债步骤 11：启动器只有无版本选择的单一 GUI 入口。"""
+    def test_gui_entry_has_only_an_explicit_quick_preview_switch(self):
         self.assertFalse(hasattr(launcher, "get_gui_version"))
         self.assertFalse(hasattr(launcher, "launch_gui_version"))
         parameters = inspect.signature(launcher.launch_gui).parameters
-        self.assertEqual(list(parameters), ["silent"])
+        self.assertEqual(list(parameters), ["silent", "quick_preview"])
         self.assertIs(parameters["silent"].default, False)
+        self.assertIs(parameters["quick_preview"].default, False)
+
+    def test_preview_dispatches_exclusively_and_preserves_qml_diagnostics(self):
+        mixed = types.ModuleType("presentation.qt.main_window")
+        mixed.main = Mock()
+        preview = types.ModuleType("presentation.qt.quick.configuration_window")
+        preview.run_application = Mock(return_value=0)
+        with patch.dict(sys.modules, {mixed.__name__: mixed, preview.__name__: preview}):
+            self.assertTrue(launcher.launch_gui(quick_preview=True, silent=True))
+            preview.run_application.assert_called_once_with([])
+            mixed.main.assert_not_called()
+            preview.run_application.side_effect = RuntimeError("ConfigurationWindow.qml:4:5: MissingPage")
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                self.assertFalse(launcher.launch_gui(quick_preview=True, silent=True))
+            self.assertIn("ConfigurationWindow.qml:4:5", stderr.getvalue())
+            mixed.main.assert_not_called()
+
+    def test_preview_argument_routes_only_gui_commands(self):
+        with (patch.object(launcher, "check_environment", return_value=True),
+              patch.object(launcher, "check_packages", return_value={}),
+              patch.object(launcher, "check_dependency_lock"),
+              patch.object(launcher, "setup_logging"),
+              patch.object(launcher, "launch_gui", return_value=True) as launch):
+            for args, preview in (([], False), (["--quick-preview"], True)):
+                self.assertEqual(launcher.main(["--silent", *args]), launcher.EXIT_SUCCESS)
+                launch.assert_called_with(silent=True, quick_preview=preview)
+            launch.reset_mock()
+            with redirect_stderr(io.StringIO()):
+                for args in (["--check"], ["--validate-config"], ["--list-runs"],
+                             ["--run-id", "run"], ["--verify-run", "run"], ["--resume-run", "run"]):
+                    self.assertEqual(launcher.main(["--quick-preview", *args]), 2)
+            launch.assert_not_called()
 
     def test_gui_entry_starts_the_main_window_module(self):
         fake_gui = types.ModuleType("presentation.qt.main_window")

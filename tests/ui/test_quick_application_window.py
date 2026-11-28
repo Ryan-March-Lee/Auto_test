@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
@@ -10,7 +11,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, QObject, Property
 from PySide6.QtWidgets import QApplication
 
 from presentation.qt.quick.application_window import load_application_window
-from presentation.qt.quick.configuration_window import WIZARD_THEME
+from presentation.qt.quick.configuration_window import WIZARD_THEME, run_application
 from presentation.qt.quick.welcome import WelcomeBinding
 from presentation.qt.window_close import WindowCloseBinding
 from presentation.qt.window_geometry import WINDOW_SIZE_HINT
@@ -64,3 +65,23 @@ class QuickApplicationWindowTests(unittest.TestCase):
                               "    MissingPage {}\n}\n", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, r"ConfigurationWindow\.qml:4:\d+: MissingPage"):
                 load_application_window({}, source=source)
+
+    def test_preview_event_loop_starts_one_independent_window(self):
+        from PySide6.QtGui import QGuiApplication
+
+        from presentation.qt.quick.configuration_window import build_configuration_window
+
+        def check_window():
+            windows = [window for window in self.app.topLevelWindows() if window.isVisible()]
+            self.assertEqual([window.objectName() for window in windows], ["configurationWindow"])
+            windows[0].close()
+            self.app.processEvents()
+            self.assertFalse(windows[0].isVisible())
+            return 0
+
+        with (patch("presentation.qt.quick.configuration_window.build_configuration_window",
+                    wraps=build_configuration_window) as build,
+              patch.object(QGuiApplication, "exec", side_effect=check_window),
+              patch.object(QApplication, "exec", side_effect=check_window)):
+            self.assertEqual(run_application([]), 0)
+            build.assert_called_once_with()

@@ -66,6 +66,72 @@ finally:
         raise RuntimeError('Production window refused to close')
 """
 
+# 让启动器照常进入独立窗口的事件循环，通过定时器验证生产装配并正常关窗。
+_LOAD_QUICK_RELEASE = """
+import sys
+from pathlib import Path
+
+import PySide6
+from PySide6.QtCore import QCoreApplication, QLibraryInfo, QTimer
+from PySide6.QtQml import qmlContext
+from PySide6.QtQuick import QQuickWindow
+
+release = Path(sys.argv.pop(1)).resolve()
+sys.path.insert(0, str(release))
+import launcher
+
+runtime = Path(PySide6.__file__).resolve().parent
+interpreter_directory = Path(sys.executable).resolve().parent
+plugins = Path(QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath)).resolve()
+if not plugins.is_relative_to(runtime):
+    raise RuntimeError(f'Qt plugins are outside the locked PySide6 package: {plugins}')
+QCoreApplication.setLibraryPaths([str(plugins)])
+
+verified = False
+
+def verify_and_close():
+    global verified
+    from PySide6.QtGui import QGuiApplication
+
+    app = QGuiApplication.instance()
+    windows = app.topLevelWindows()
+    try:
+        if len(windows) != 1 or not isinstance(windows[0], QQuickWindow):
+            raise RuntimeError(f'Expected one Qt Quick application window, got: {windows}')
+        window = windows[0]
+        if (window.objectName() != 'configurationWindow' or not window.isVisible()
+                or window.property('wizard').property('page') != 'welcome'):
+            raise RuntimeError('Independent release did not display its welcome page')
+        context = qmlContext(window)
+        source = Path(context.baseUrl().toLocalFile()).resolve()
+        if source != release / 'presentation/qt/quick/ConfigurationWindow.qml':
+            raise RuntimeError(f'Independent window loaded outside the release: {source}')
+        engine = context.engine()
+        for entry in engine.importPathList():
+            if entry.startswith('qrc:'):
+                continue
+            path = Path(entry).resolve()
+            if path != interpreter_directory and not path.is_relative_to(runtime):
+                raise RuntimeError(f'Unexpected QML import path: {entry}')
+        verified = True
+    finally:
+        if not windows or not windows[0].close():
+            app.exit(1)
+
+# A queued callback installed during application construction runs inside app.exec().
+from PySide6 import QtGui
+class ProbeApplication(QtGui.QGuiApplication):
+    def __init__(self, args):
+        super().__init__(args)
+        QTimer.singleShot(0, verify_and_close)
+
+QtGui.QGuiApplication = ProbeApplication
+exit_code = launcher.main()
+if exit_code == 0 and not verified:
+    raise RuntimeError('Independent release exited before the window was verified')
+sys.exit(exit_code)
+"""
+
 
 def _qml_sources():
     return sorted(path.relative_to(ROOT) for path in (ROOT / QML_DIRECTORY).rglob("*.qml"))
@@ -132,10 +198,11 @@ class QmlReleaseGateTests(unittest.TestCase):
                     shutil.copy2(source, target)
 
             env = os.environ.copy()
-            for name in ("QML_IMPORT_PATH", "QML2_IMPORT_PATH", "QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH"):
+            for name in ("QML_IMPORT_PATH", "QML2_IMPORT_PATH", "QT_PLUGIN_PATH",
+                         "QT_QPA_PLATFORM_PLUGIN_PATH", "QT_QUICK_CONTROLS_CONF"):
                 env.pop(name, None)
             env.update(QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software",
-                       AUTO_TEST_PYTHON=sys.executable)
+                       QML_DISABLE_DISK_CACHE="1", AUTO_TEST_PYTHON=sys.executable)
 
             def run(*args):
                 return subprocess.run(
@@ -158,10 +225,19 @@ class QmlReleaseGateTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertNotRegex(result.stderr, r"\.qml:\d+(?::\d+)?:")
 
+            quick_args = ("-c", _LOAD_QUICK_RELEASE, str(release), "--quick-preview")
+            result = run(*quick_args)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotRegex(result.stderr, r"\.qml:\d+(?::\d+)?:")
+
             (release / QML_DIRECTORY / "MeasurementButton.qml").unlink()
             broken = run(*load_args, (QML_DIRECTORY / "Welcome.qml").as_posix())
             self.assertNotEqual(broken.returncode, 0, broken.stdout + broken.stderr)
             self.assertRegex(broken.stderr, r"Welcome\.qml:\d+(?::\d+)?:.*MeasurementButton")
+
+            broken = run(*quick_args)
+            self.assertEqual(broken.returncode, 6, broken.stdout + broken.stderr)
+            self.assertRegex(broken.stderr, r"ConfigurationWindow\.qml:\d+(?::\d+)?:.*MeasurementButton")
 
 
 if __name__ == "__main__":

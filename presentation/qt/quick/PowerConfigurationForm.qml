@@ -9,6 +9,17 @@ Rectangle {
     required property var theme
     color: theme.canvas
 
+    function cardRect(supply: string, destination: Item): rect {
+        const index = form.supplies.indexOf(supply);
+        const card = index < 0 ? null : supplyCards.itemAt(index);
+        if (card) {
+            const bounds = card.mapToItem(destination, Qt.rect(0, 0, card.width, card.height));
+            if (bounds.y < destination.height && bounds.y + bounds.height > 0)
+                return bounds;
+        }
+        return Qt.rect(root.width / 2 - 66, root.height / 2 - 16, 132, 32);
+    }
+
     component ChannelField: WizardField {
         required property var owner
         required property string fieldKey
@@ -142,6 +153,7 @@ Rectangle {
                     color: root.theme.text_secondary
                 }
                 Repeater {
+                    id: supplyCards
                     model: root.form.supplies
                     delegate: WizardGroup {
                         id: device
@@ -190,6 +202,7 @@ Rectangle {
         RowLayout {
             Layout.fillWidth: true
             MeasurementButton {
+                objectName: "powerBack"
                 theme: root.theme
                 text: "上一步"
                 visible: root.form.state.back

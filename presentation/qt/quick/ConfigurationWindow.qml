@@ -30,19 +30,30 @@ ApplicationWindow {
 
     property var pendingCards: []
     property int transitionGeneration: 0
+    property string transitionSource: ""
+
+    function pageItem(page: string): var {
+        if (page === "discovery") return discoveryView.item;
+        if (page === "rack") return rackView.item;
+        if (page === "power") return powerView.item;
+        return null;
+    }
 
     function captureCards(previous: string, next: string) {
         cardTransition.finish();
         ++transitionGeneration;
         pendingCards = [];
-        const entering = previous === "discovery" && next === "rack";
-        const returning = previous === "rack" && next === "discovery";
-        if (!wizard.motionEnabled || (!entering && !returning))
+        const rackDiscovery = previous === "discovery" && next === "rack"
+                           || previous === "rack" && next === "discovery";
+        const rackPower = previous === "rack" && next === "power"
+                       || previous === "power" && next === "rack";
+        if (!wizard.motionEnabled || (!rackDiscovery && !rackPower))
             return;
-        const source = entering ? discoveryView.item : rackView.item;
+        const source = pageItem(previous);
         if (!source)
             return;
         const supplies = rackForm.tray.concat(rackForm.state.slots.filter(Boolean));
+        transitionSource = previous;
         pendingCards = supplies.map(supply => ({supply: supply, from: source.cardRect(supply, cardTransition)}));
     }
 
@@ -53,14 +64,15 @@ ApplicationWindow {
         Qt.callLater(function() {
             if (generation !== root.transitionGeneration || !root.wizard.motionEnabled)
                 return;
-            const entering = root.wizard.page === "rack";
-            const target = entering ? rackView.item : discoveryView.item;
+            const next = root.wizard.page;
+            const target = root.pageItem(next);
+            const powerMorph = next === "power" || root.transitionSource === "power";
             if (target) {
                 cardTransition.play(root.pendingCards.map((entry, index) => ({
                     supply: entry.supply,
                     from: entry.from,
                     to: target.cardRect(entry.supply, cardTransition),
-                    tilt: (index % 2 ? -1 : 1) * (entering ? 14 : 10)
+                    tilt: powerMorph ? 0 : (index % 2 ? -1 : 1) * (next === "rack" ? 14 : 10)
                 })));
             }
             root.pendingCards = [];
@@ -104,6 +116,7 @@ ApplicationWindow {
         sourceComponent: RackOverview { form: root.rackForm; theme: root.tokens }
     }
     Loader {
+        id: powerView
         anchors.fill: parent
         active: root.wizard.page === "power"
         sourceComponent: PowerConfigurationForm { form: root.powerForm; theme: root.tokens }

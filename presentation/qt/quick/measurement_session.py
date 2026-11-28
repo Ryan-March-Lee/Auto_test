@@ -13,6 +13,7 @@ from domain.measurement.values import Frequency
 from ..archival_page import ArchivalPageMixin
 from ..cable_loss_projection import CABLE_LABELS, CableLossProjection, cable_loss_rows
 from ..history_view_model import result_plot_series
+from ..measurement_console import CheckState, ConsoleCheck, archive_check, input_check, run_started_text, wiring_check
 from ..measurement_controls import MeasurementAction, MeasurementControlPresenter
 from ..measurement_start_facade import MeasurementStartFacade, StartMeasurementRequest
 from ..measurement_state import MeasurementKind, MeasurementStatus, StageResultSelection
@@ -60,6 +61,25 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
     def _show_archival_summary(self, summary):
         super()._show_archival_summary(summary)
         self.changed.emit()
+
+    def input_checks(self):
+        return ()
+
+    @Property("QVariantMap", notify=changed)
+    def console(self):
+        coordinator = self.workspace.coordinator
+        run_id = coordinator.current_run_id()
+        directory = self._archival_directory(run_id)
+        ready = coordinator.measurement_session_ready()
+        checks = (
+            ConsoleCheck("执行会话", CheckState.READY if ready else CheckState.WAITING,
+                         "已就绪" if ready else coordinator.run_status_text()),
+            *self.input_checks(), wiring_check(), archive_check(directory, configured=True),
+        )
+        return {"runId": run_id or "", "started": run_started_text(run_id) or "",
+                "directory": directory or "", "checks": [
+                    {"label": item.label, "state": item.state.value, "detail": item.detail} for item in checks
+                ]}
 
     def _connect_controller_signals(self, controller):
         signals = controller.signals
@@ -485,6 +505,9 @@ class CalibratedSession(MeasurementSession):
     def requires_driver_mapping(self):
         return False
 
+    def input_checks(self):
+        return (input_check("线损结果", self.cable_loss_selection is not None),)
+
     def start_block_reason(self):
         missing = []
         if self.cable_loss_selection is None:
@@ -556,6 +579,12 @@ class AmplifierSession(CalibratedSession):
 
     def requires_driver_mapping(self):
         return self.workspace.coordinator.amplifier_driver_mode()
+
+    def input_checks(self):
+        mapping = (input_check("驱动映射结果", self.driver_mapping_selection is not None)
+                   if self.requires_driver_mapping()
+                   else ConsoleCheck("驱动映射结果", CheckState.OPTIONAL, "无驱放模式不使用"))
+        return (*super().input_checks(), mapping)
 
     def diagram(self, *, view_only=False):
         return "amplifier_test" if self.requires_driver_mapping() else "amplifier_test_no_driver"

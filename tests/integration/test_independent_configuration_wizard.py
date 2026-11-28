@@ -547,6 +547,12 @@ class IndependentWizardTests(unittest.TestCase):
             session = workspace.cable_loss_page
             self.assertTrue(session.result["frequencies"])
             self.assertEqual(session.result["metrics"][-1]["value"], "—")
+            self.assertEqual(session.console["checks"][0]["state"], "waiting")
+            run_id = session.console["runId"]
+            self.click("cableLossReturn")
+            self.click("configurationFinalize")
+            self.assertEqual(session.console["runId"], run_id)
+            self.assertEqual(session.console["checks"][0]["state"], "ready")
 
     def enter_mock_measurement(self):
         coordinator = self.wizard.coordinator
@@ -663,6 +669,7 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertEqual(selected.path, cable.result_reference["archive_path"])
             self.assertEqual(amplifier.cable_loss_selection, selected)
             workspace.navigate("driver_mapping")
+            self.assertEqual(driver.console["runId"], amplifier.console["runId"])
             with patch.object(workspace.picker, "open"):
                 driver.controls.request("load")
                 self.pick_measurement_file()

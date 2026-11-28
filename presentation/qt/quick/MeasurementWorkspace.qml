@@ -60,6 +60,11 @@ ColumnLayout {
                         ColumnLayout {
                             Layout.preferredWidth: 260
                             Layout.alignment: Qt.AlignTop
+                            RunConsole {
+                                Layout.fillWidth: true
+                                facts: stageLoader.modelData.console
+                                theme: root.theme
+                            }
                             MeasurementControls {
                                 Layout.fillWidth: true
                                 adapter: stageLoader.modelData.controls

@@ -677,11 +677,12 @@ class PlotFigure:
             )
             if band.label:
                 panel.bands.append(
-                    axis.text(
-                        0.99,
-                        float(band.high),
+                    # Agg 会先定位字形再裁剪；窄量程下必须在布局前跳过视野外的锚点。
+                    axis.annotate(
                         band.label,
-                        transform=axis.get_yaxis_transform(),
+                        xy=(0.99, float(band.high)),
+                        xycoords=("axes fraction", "data"),
+                        annotation_clip=True,
                         ha="right",
                         va="bottom",
                         fontsize=7.0,
@@ -1026,7 +1027,9 @@ class PlotFigure:
                 if not isinstance(artist, Text) or not artist.get_visible():
                     continue
                 try:
-                    boxes.append(artist.get_window_extent(renderer).padded(1.0))
+                    box = artist.get_tightbbox(renderer)
+                    if box is not None and all(math.isfinite(value) for value in box.extents):
+                        boxes.append(box.padded(1.0))
                 except (AttributeError, RuntimeError, ValueError):
                     pass
         regions: list[Any] = []

@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QApplication
 
 from presentation.qt.quick.application_window import load_application_window
 from presentation.qt.quick.plot import QuickPlot, QuickPlotWidget
-from presentation.qt.realtime_plot import CABLE_LOSS_PANELS, RealTimePlotWidget
+from presentation.qt.realtime_plot import CABLE_LOSS_PANELS, PlotTargetBand, RealTimePlotWidget
 from tests.support.qt_cleanup import destroy_widgets
 from tests.support.quick_controls import click_quick_control, quick_control
 from tests.support.quick_stage_rail import wait_for_quick
@@ -103,6 +103,21 @@ ApplicationWindow {{
         chart.flush_pending()
         self.assertNotEqual(chart._adapter.source, before)
         self.assertEqual(list(chart.ax1.lines[0].get_ydata()), [3.0, 4.0])
+
+    def test_target_label_outside_narrow_gain_limits_does_not_block_frames(self):
+        chart = QuickPlot("narrow-gain")
+        chart.setViewport(True, 1023, 625, 1.0)
+        chart.set_target_bands([PlotTargetBand(1, 29.9, 30.1, "5dB 压缩目标")])
+        chart.update_plot({"sweep_data": {"gain": [35.0, 35.0 + 1e-10]}})
+        chart.flush_pending()
+        self.assertTrue(chart.adapter.has_data)
+        self.assertEqual(chart._overlay_regions, [])
+
+        revision = chart.adapter.revision
+        chart.update_plot({"sweep_data": {"gain": [35.0, 30.0]}})
+        chart.flush_pending()
+        self.assertGreater(chart.adapter.revision, revision)
+        self.assertEqual(len(chart._overlay_regions), 1)
 
     def test_empty_plot_resets_zoom_before_next_frequency(self):
         chart = self._chart()

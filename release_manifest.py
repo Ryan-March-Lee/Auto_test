@@ -26,12 +26,18 @@ from infrastructure.runtime import (
 
 RELEASE_FILES = (
     "launcher.py",
+    DEPENDENCY_DIRECT_FILE,
+    DEPENDENCY_LOCK_FILE,
+    "config.default.json",
+    "config.mock.json",
+    "mock_data",
     # 界面运行必需的图片资源：压缩规则与预算见 docs/静态资源版本管理.md。
     "assets",
     "domain/measurement",
     "domain/configuration",
     "infrastructure/config",
     "infrastructure/persistence",
+    "infrastructure",
     "domain",
     "app",
     "application",

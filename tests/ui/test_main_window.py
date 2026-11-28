@@ -108,18 +108,23 @@ class MainWindowCloseEventTests(unittest.TestCase):
             measurement_controller=controller,
             coordinator=coordinator,
             tab_widget=SimpleNamespace(currentChanged=tab_signal),
+            _page_signals_connected=True,
+            cable_loss_page=Mock(),
+            connection_page=Mock(**{"close.return_value": True}),
+            centralWidget=Mock(),
+            statusBar=Mock(),
             pages=pages,
             add_log_message=Mock(),
         )
         window._on_page_changed = Mock()
-        # 未通过 __init__ 构造的替身窗口需要显式绑定确认/收尾方法。
-        window._confirm_exit = lambda: MainWindow._confirm_exit(window)
-        window._keep_window_open = lambda event, message: MainWindow._keep_window_open(
-            window, event, message
-        )
-        window._disconnect_page_signals = lambda: MainWindow._disconnect_page_signals(
-            window
-        )
+        for method in (
+            MainWindow._confirm_exit, MainWindow._cancel_finalization_for_close,
+            MainWindow._restore_test_config_page, MainWindow._sync_finalize_entry,
+            MainWindow._release_pages_for_close, MainWindow._disconnect_page_signals,
+            MainWindow._report_close_failure,
+        ):
+            setattr(window, method.__name__, method.__get__(window))
+        window._shutdown_window = MainWindow._build_window_shutdown(window)
         event = Mock()
         self.Yes = QMessageBox.Yes
         self.No = QMessageBox.No
@@ -152,6 +157,21 @@ class MainWindowCloseEventTests(unittest.TestCase):
         window.measurement_controller.shutdown.assert_called_once_with(timeout_ms=5000)
         window.coordinator.stop_instrument_worker.assert_called_once_with(5000)
         event.accept.assert_called_once_with()
+
+    def test_page_signal_disconnect_failure_is_retried(self):
+        MainWindow, window, event, pages, tab_signal = self._window()
+        tab_signal.disconnect.side_effect = [RuntimeError("disconnect failed"), True]
+
+        with self.assertLogs("presentation.qt.window_close", level="ERROR"):
+            MainWindow.closeEvent(window, event)
+        event.accept.assert_not_called()
+        self.assertTrue(window._page_signals_connected)
+        for page in pages.values():
+            page.close.assert_not_called()
+
+        MainWindow.closeEvent(window, event)
+        event.accept.assert_called_once_with()
+        self.assertFalse(window._page_signals_connected)
 
     def test_close_event_cancelled_confirmation_changes_nothing(self):
         MainWindow, window, event, pages, _tab = self._window(
@@ -348,6 +368,46 @@ class MainWindowCloseEventTests(unittest.TestCase):
         window.coordinator.cancel_finalization.assert_not_called()
         window.coordinator.abandon_pending_run.assert_not_called()
         event.accept.assert_called_once_with()
+
+    def test_real_close_event_keeps_window_visible_when_page_cleanup_raises(self):
+        from PySide6.QtWidgets import QApplication, QMainWindow, QWidget
+        from tests.support.qt_cleanup import destroy_widgets
+
+        MainWindow, owner, _, pages, _ = self._window()
+        app = QApplication.instance() or QApplication([])
+
+        class CloseProbe(QMainWindow):
+            closeEvent = MainWindow.closeEvent
+            _report_close_failure = MainWindow._report_close_failure
+            _release_pages_for_close = MainWindow._release_pages_for_close
+            _build_window_shutdown = MainWindow._build_window_shutdown
+
+        window = CloseProbe()
+        window.setCentralWidget(QWidget())
+        window.coordinator = owner.coordinator
+        window.measurement_controller = owner.measurement_controller
+        window.cable_loss_page = owner.cable_loss_page
+        window.connection_page = owner.connection_page
+        window.pages = pages
+        window.add_log_message = owner.add_log_message
+        window._confirm_exit = owner._confirm_exit
+        window._cancel_finalization_for_close = owner._cancel_finalization_for_close
+        window._restore_test_config_page = owner._restore_test_config_page
+        window._disconnect_page_signals = owner._disconnect_page_signals
+        window._shutdown_window = window._build_window_shutdown()
+        self.addCleanup(destroy_widgets, window)
+        pages["first"].close.side_effect = [RuntimeError("page cleanup failed"), None, None]
+        window.show()
+        app.processEvents()
+
+        with self.assertLogs("presentation.qt.window_close", level="ERROR") as logs:
+            self.assertFalse(window.close())
+        self.assertIn("Traceback", logs.output[0])
+        self.assertTrue(window.isVisible())
+        self.assertFalse(window.centralWidget().isEnabled())
+        self.assertIn("page cleanup failed", window.statusBar().currentMessage())
+        self.assertTrue(window.close())
+        self.assertFalse(window.isVisible())
 
 class StatusPanelPlacementTests(unittest.TestCase):
     """唯一的进度与日志面板跟着当前测量页走：测量页挂进左栏，浏览/配置页收起。"""

@@ -55,6 +55,7 @@ GATE_MODULES = (
     "tests.test_presentation_boundaries",
     "tests.test_exception_taxonomy",
     "tests.test_static_quality_gate",
+    "tests.test_qml_release_gate",
     "tests.test_runtime_dependency_contract",
     "tests.test_qt_widget_cleanup",
 )

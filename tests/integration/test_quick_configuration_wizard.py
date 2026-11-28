@@ -1,4 +1,4 @@
-"""Drive the default wizard through the embedded Qt Quick controls."""
+"""Drive the opt-in full Quick wizard through its embedded Qt Quick controls."""
 
 import copy
 import json
@@ -39,7 +39,7 @@ class QuickWizardTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         paths = PathService(Path(temporary.name))
         paths.config_file.write_text(json.dumps(_fully_valid_gui_config()), encoding="utf-8")
-        self.window = MainWindow(paths=paths)
+        self.window = MainWindow(paths=paths, quick_configuration_wizard=True)
         self.window._confirm_exit = lambda: True
         for method in ("warning", "critical", "information"):
             patcher = patch.object(QMessageBox, method)

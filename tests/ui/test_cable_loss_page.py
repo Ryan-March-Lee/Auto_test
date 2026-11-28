@@ -208,6 +208,17 @@ class CableLossPageTests(unittest.TestCase):
         self.assertEqual(self.controller.calls, [])
         self.assertEqual(replacement.calls, [])
 
+    def test_window_shutdown_invalidates_a_late_wiring_confirmation(self):
+        self.page.start_measurement()
+        pending = self.page._pending_wiring
+        self.assertIsNotNone(pending)
+
+        self.page.invalidate_wiring(stop_waiting=False)
+        self.page._finish_wiring(pending, QDialog.Accepted)
+
+        self.assertIsNone(self.page._pending_wiring)
+        self.assertEqual(self.controller.calls, [])
+
     def test_pending_continue_cannot_target_a_new_worker_or_closed_page(self):
         self.controller.state = type("State", (), {
             "kind": MeasurementKind.CABLE_LOSS,

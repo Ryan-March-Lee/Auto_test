@@ -52,6 +52,7 @@ from presentation.qt.theme import apply_theme, build_stylesheet
 from presentation.qt.visualization_page import VisualizationPage
 from presentation.qt.welcome_page import WelcomePage, apply_test_mode
 from presentation.qt.window_geometry import fit_window_to_screen
+from presentation.qt.window_close import CloseActions, WindowShutdown
 from presentation.qt.workspace_binding import WorkspaceBinding
 
 # 全局样式表来自统一主题层：颜色、字号与控件外观只在 presentation.qt.theme 定义一次。
@@ -73,9 +74,11 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
     """主窗口：只组装 Qt 界面、注册页面并连接信号。"""
 
     def __init__(self, config_path=None, *, paths: Any | None = None,
-                 quick_configuration_wizard: bool = True):
+                 quick_configuration_wizard: bool | None = None):
         super().__init__()
-        self.quick_configuration_wizard = quick_configuration_wizard
+        # 默认保留有完整动效的前四页；显式 True/False 仍选择整套 QML/Widgets 向导。
+        self._quick_wizard_views = quick_configuration_wizard is True
+        self.quick_configuration_wizard = quick_configuration_wizard is not False
         self.paths = paths or default_paths()
         self.setWindowTitle("PA自动测试系统 v1.0")
         # 初始几何按屏幕可用区域计算（居中、避开任务栏）；包体尺寸见 window_geometry。
@@ -101,6 +104,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         )
         self.coordinator.load_configuration()
         self.init_ui()
+        self._shutdown_window = self._build_window_shutdown()
         self.log_timer = QTimer(self)
         self.log_timer.timeout.connect(self.update_status)
         self.log_timer.start(100)  # 100ms更新一次
@@ -237,11 +241,12 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         self.power_page.back_requested.connect(self._return_to_rack_page)
         self.power_page.next_requested.connect(self._open_workspace_configuration)
         self.view_stack.insertWidget(3, self.power_page)
-        if self.quick_configuration_wizard:
+        if self._quick_wizard_views:
             self.welcome_page.use_quick_view()
             self.connection_page.use_quick_view()
             self.rack_page.use_quick_view()
             self.power_page.use_quick_form()
+        if self.quick_configuration_wizard:
             self.test_config_page.use_quick_form()
             self.view_stack.currentChanged.connect(self._cancel_scan_when_leaving_discovery)
 
@@ -296,7 +301,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
     def _open_test_configuration_page(self) -> None:
         """排布完成：进整屏电源配置页，把排布页的电源卡片展开成通道卡片。"""
         # 与选择页卡片起点一样，排布卡片的屏幕位置也要在来源页隐藏前读取。
-        start_rects = {} if self.quick_configuration_wizard else self.rack_page.power_tile_rects_global()
+        start_rects = {} if self._quick_wizard_views else self.rack_page.power_tile_rects_global()
         self.coordinator.begin_configuration()
         # 新测试会话的第一次进入从电源初始值开始；本次会话内返回再进入保留已填参数。
         self.power_page.enter()
@@ -660,70 +665,47 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         QMessageBox.critical(self, "错误", error_message)
 
     def closeEvent(self, event):
-        """窗口关闭：确认一次后停止线程、撤销未开始运行并安全清理端口。
-
-        连接线程未停止、待提交运行撤销失败或端口未确认清理时窗口保持打开：没有
-        “确认后带着未清理端口退出”的旁路，也不会把未完成清理报告成成功。收尾顺序为
-        测量线程 → 连接 worker（含已跑完但未收尾的引用）→ 最终动作补偿 → 残留待提交
-        运行 → 端口 → 未决清理；后一步以前一步完成为前提，因此撤销运行目录只发生在
-        连接线程停止之后。
-        """
-        coordinator = self.coordinator
-        measurement_active = self.measurement_controller.is_busy
-        needs_attention = (
-            measurement_active
-            or coordinator.has_instrument_worker()
-            or coordinator.state is RunFlowState.FINALIZING
-            or coordinator.has_pending_run()
-        )
-        if needs_attention and not self._confirm_exit():
-            event.ignore()
-            return
-        cable_loss_page = getattr(self, "cable_loss_page", None)
-        if cable_loss_page is not None:
-            cable_loss_page.invalidate_wiring(stop_waiting=False)
-        if self.measurement_controller.is_busy and not self.measurement_controller.shutdown(timeout_ms=5000):
-            return self._keep_window_open(event, "测量线程未能在关闭期限内停止；窗口保持打开")
-        if not coordinator.stop_instrument_worker(5000):
-            return self._keep_window_open(event, "仪器连接线程未能在关闭期限内停止；窗口保持打开")
-        # 重新读取状态：确认框期间最终动作可能已自行完成，已提交的运行不能被放弃流程删掉。
-        if coordinator.state is RunFlowState.FINALIZING and not (
-            coordinator.cancel_finalization("窗口关闭")
-        ):
-            restore = getattr(self, "_restore_test_config_page", None)
-            if restore is not None:
-                restore()
-            return self._keep_window_open(event, "最终动作未能安全撤销；请完成仪器清理后再退出")
-        if coordinator.has_pending_run() and not coordinator.abandon_pending_run():
-            return self._keep_window_open(event, "待提交运行未能撤销；请完成仪器清理后再退出")
-        if not coordinator.release_instrument_port():
-            return self._keep_window_open(event, "仪器端口未能确认清理；请在现场确认后重试清理")
-        if coordinator.has_unreleased_ports():
-            return self._keep_window_open(event, "仍有未完成的仪器清理；清理完成前不能退出")
-        connection_page = getattr(self, "connection_page", None)
-        if connection_page is not None and not connection_page.close():
-            return self._keep_window_open(event, "设备扫描线程尚未退出；窗口保持打开")
-        self._disconnect_page_signals()
-        for page in getattr(self, "pages", {}).values():
-            page.close()
-        event.accept()
-
-    def _keep_window_open(self, event, message: str) -> None:
-        """记录关闭被拒绝的原因并保持窗口打开。"""
-        self.add_log_message(message)
+        """Keep the window open unless the ordered shutdown completes."""
         event.ignore()
+        if self._shutdown_window():
+            event.accept()
+
+    def _build_window_shutdown(self) -> WindowShutdown:
+        invalidate_wiring = self.cable_loss_page.invalidate_wiring
+        actions = CloseActions(
+            confirm=lambda: self._confirm_exit(),
+            invalidate_wiring=lambda: invalidate_wiring(stop_waiting=False),
+            compensate_finalization=self._cancel_finalization_for_close,
+            restore_configuration=self._restore_test_config_page,
+            stop_scan=self.connection_page.close,
+            release_pages=self._release_pages_for_close,
+            report_failure=self._report_close_failure,
+        )
+        return WindowShutdown(self.coordinator, self.measurement_controller, actions)
+
+    def _release_pages_for_close(self) -> None:
+        # Once teardown starts, some pages may already be unusable after a failure.
+        self.centralWidget().setEnabled(False)
+        self._disconnect_page_signals()
+        for page in self.pages.values():
+            if page.close() is False:
+                raise RuntimeError(f"{type(page).__name__} 拒绝关闭")
+
+    def _report_close_failure(self, message: str) -> None:
+        self.statusBar().showMessage(message)
+        self.add_log_message(message)
 
     def _disconnect_page_signals(self) -> None:
         """幂等断开页签切换信号；重复关闭不再触发 libpyside 断开警告。"""
-        if getattr(self, "_page_signals_connected", True) is False:
+        if not self._page_signals_connected:
             return
+        if self.tab_widget.currentChanged.disconnect(self._on_page_changed) is False:
+            raise RuntimeError("无法断开页面切换信号")
         self._page_signals_connected = False
-        if not hasattr(self, "tab_widget"):
-            return
-        try:
-            self.tab_widget.currentChanged.disconnect(self._on_page_changed)
-        except (RuntimeError, TypeError):
-            pass
+
+    def _cancel_finalization_for_close(self) -> bool:
+        """Keep shutdown's finalization compensation in the sole GUI boundary."""
+        return self.coordinator.cancel_finalization("窗口关闭")
 
     def _confirm_exit(self) -> bool:
         """退出前的唯一确认点；返回 True 表示后续停止动作已获授权。"""

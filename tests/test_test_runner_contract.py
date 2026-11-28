@@ -77,6 +77,7 @@ class TestRunnerPlanTests(unittest.TestCase):
         self.assertEqual(_labels(plan), ["编译检查", "依赖核对", "仓库门禁", "表现层测试"])
         for module in GATE_MODULES:
             self.assertIn(module, plan[2].arguments)
+        self.assertIn("tests.test_qml_release_gate", GATE_MODULES)
         self.assertIn("tests.test_qt_widget_cleanup", plan[2].arguments)
         self.assertIn("tests/ui", plan[3].arguments)
         self.assertNotIn("tests/integration", _flatten(plan))

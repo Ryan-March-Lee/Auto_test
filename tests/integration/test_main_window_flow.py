@@ -969,11 +969,13 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertIs(window.view_stack.currentWidget(), window.workspace_page)
         self.assertIs(window.tab_widget.currentWidget(), window.test_config_page)
 
-    def test_selected_power_supply_visibly_shrinks_on_rack_entry(self):
-        """真实选择流程进入排布页时，电源卡片要有可见的收拢中间帧。"""
-        from PySide6.QtCore import QPoint, QRect
-        from PySide6.QtGui import QImage
+    def test_default_wizard_preserves_motion_through_power_configuration(self):
+        """默认启动必须显示欢迎扫色、等待发牌、排布收拢和电源卡片展开。"""
+        from PySide6.QtCore import QPoint, QPointF, QRect
+        from PySide6.QtGui import QEnterEvent, QImage
+        from presentation.qt.main_window import MainWindow
         from presentation.qt.rack_overview_page import RackOverviewPage
+        from presentation.qt.welcome_page import ModeChoiceButton
 
         def image_difference(first, second):
             first = first.convertToFormat(QImage.Format.Format_RGBA8888)
@@ -985,10 +987,20 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
             )
 
         self._silence_dialogs()
-        window = self._window()
+        window = MainWindow(paths=self.paths)
+        self.addCleanup(_destroy_window, window)
         window.resize(1280, 820)
         window.show()
-        window._enter_test_mode(True)
+        self.app.processEvents()
+        welcome = next(button for button in window.welcome_page.findChildren(ModeChoiceButton)
+                       if button.text() == "有驱放测试")
+        self.assertTrue(welcome.isVisible())
+        point = QPointF(welcome.rect().center())
+        self.app.sendEvent(welcome, QEnterEvent(point, point, point))
+        welcome._fill_animation.setCurrentTime(200)
+        self.assertGreater(welcome._fill, 0.0)
+        self.assertLess(welcome._fill, 1.0)
+        welcome.click()
         from tests.integration.device_discovery.support import two_supply_factory
 
         panel = window.connection_page.discovery_panel
@@ -998,12 +1010,14 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.app.processEvents()
         self.app.processEvents()
         self.assertIsNone(panel.worker)
+        self.assertTrue(panel.wait_stack.isVisible())
         panel.wait_stack.finish_cycle()
         self.app.processEvents()
+        self.assertTrue(panel.deal_animation.is_running())
+        self.assertFalse(panel.is_interactive())
+        panel.deal_animation.finish()
         self.app.processEvents()
-        if panel.deal_animation.is_running():
-            panel.deal_animation.finish()
-            self.app.processEvents()
+        self.assertTrue(panel.is_interactive())
         power_heading = next(
             card.data.heading
             for card in panel.cards()
@@ -1473,12 +1487,15 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         window.measurement_workspace.set_animations_enabled(False)
 
     def test_the_transition_effect_is_removed_when_it_finishes(self):
-        """真实可见窗口的端到端检查：进入页有 220ms 过渡，结束不留效果。"""
+        """默认窗口切换测量阶段时，阶段条滑动，内容过渡结束后摘除绘制效果。"""
+        from PySide6.QtCore import QObject
+        from presentation.qt.main_window import MainWindow
         from presentation.qt.motion import SlideFadeEffect
         from presentation.qt.theme import MOTION_REVEAL_MS
 
         self._silence_dialogs()
-        window = self._window()
+        window = MainWindow(paths=self.paths)
+        self.addCleanup(_destroy_window, window)
         window._enter_test_mode(False)
         window.show()
         window.view_stack.setCurrentWidget(window.workspace_page)
@@ -1487,6 +1504,9 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         window.tab_widget.setCurrentWidget(window.cable_loss_page)
         self.app.processEvents()
         window.tab_widget.setCurrentWidget(window.amplifier_page)
+        rail = window.measurement_workspace.stage_rail()
+        slide = rail.rootObject().findChild(QObject, "stageSlide")
+        self.assertTrue(slide.property("running"))
         self.app.processEvents()
 
         effect = window.amplifier_page.graphicsEffect()

@@ -7,10 +7,21 @@ ColumnLayout {
     id: root
     required property var adapter
     required property var theme
+    property bool confirmation: true
+    property int revision: -1
+    function reportReady() {
+        if (revision < 0) adapter.setImageReady(imageReady);
+        else adapter.imageReady(revision, imageReady);
+    }
+    function finish(accepted: bool) {
+        if (revision < 0) adapter.finish(accepted);
+        else adapter.finish(revision, accepted);
+    }
     readonly property bool imageReady: adapter.available && diagram.status === Image.Ready
         && diagram.sourceSize.width > 0 && diagram.sourceSize.height > 0
-    onImageReadyChanged: adapter.setImageReady(imageReady)
-    Component.onCompleted: adapter.setImageReady(imageReady)
+    onImageReadyChanged: reportReady()
+    onRevisionChanged: reportReady()
+    Component.onCompleted: reportReady()
     spacing: 12
 
     Image {
@@ -21,7 +32,7 @@ ColumnLayout {
         visible: root.imageReady
         source: root.adapter.source
         fillMode: Image.PreserveAspectFit
-        Accessible.name: qsTr("线损测量接线图")
+        Accessible.name: qsTr("测量接线图")
     }
     Label {
         objectName: "wiringUnavailable"
@@ -40,16 +51,17 @@ ColumnLayout {
         MeasurementButton {
             theme: root.theme
             objectName: "rejectWiring"
-            text: qsTr("取消")
-            onClicked: root.adapter.finish(false)
+            text: root.confirmation ? qsTr("取消") : qsTr("关闭")
+            onClicked: root.finish(false)
         }
         MeasurementButton {
             theme: root.theme
             objectName: "acceptWiring"
             text: qsTr("我已正确连接")
             highlighted: true
+            visible: root.confirmation
             enabled: root.imageReady
-            onClicked: root.adapter.finish(true)
+            onClicked: root.finish(true)
         }
     }
 }

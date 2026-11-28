@@ -7,10 +7,12 @@ from PySide6.QtCore import QObject, Property, Signal, Slot
 from ..measurement_stage import MEASUREMENT_STAGES
 from ..measurement_workspace import mode_text
 from ..workspace_state import WorkspaceRunState
+from .measurement_session import CableLossSession
 from .stage_rail import StageRailAdapter, stage_rail_theme
 from .status_line import StatusAdapter
 from .workspace_progress import ProgressAdapter
 from .workspace_status import BadgeAdapter
+from .wiring import Wiring
 
 
 class Workspace(QObject):
@@ -33,6 +35,10 @@ class Workspace(QObject):
         self._status = StatusAdapter(self)
         self._run_state = WorkspaceRunState()
         self._stage = ""
+        self._wiring = Wiring(self)
+        self._sessions = {"cable_loss": CableLossSession(self)}
+        for session in self._sessions.values():
+            session.bind_controller(self.controller)
         self.controller.signals.state_changed.connect(self._observe_state)
         self.controller.signals.progress.connect(self._observe_progress)
         self.controller.signals.message.connect(wizard.add_log_message)
@@ -47,6 +53,24 @@ class Workspace(QObject):
     badge = Property(QObject, lambda self: self._badge, constant=True)
     status = Property(QObject, lambda self: self._status, constant=True)
     railTheme = Property("QVariantMap", lambda self: self._rail_theme, constant=True)
+    wiring = Property(QObject, lambda self: self._wiring, constant=True)
+    session = Property(QObject, lambda self: self._sessions.get(self._stage), notify=changed)
+
+    @property
+    def closing(self):
+        return self.wizard.shutdown_in_progress()
+
+    def dialog_blocked(self):
+        return self.closing or self.wizard.closeConfirmationOpen or self._wiring.dialogOpen
+
+    def invalidate_wiring(self):
+        self._wiring.invalidate()
+        for session in self._sessions.values():
+            session.invalidate_wiring()
+
+    def release_sessions(self):
+        for session in self._sessions.values():
+            session.close()
 
     @Property(str, notify=changed)
     def stage(self):
@@ -69,6 +93,9 @@ class Workspace(QObject):
         self._badge.set_text(mode_text(driver_enabled, simulation=self.coordinator.is_simulated_run_active()))
 
     def reset(self, run_id=None):
+        self.invalidate_wiring()
+        for session in self._sessions.values():
+            session.reset()
         for key, state in self._run_state.reset_run(run_id).items():
             self._rail.set_state(key, state)
         for key in self._stages:
@@ -111,12 +138,12 @@ class Workspace(QObject):
     def navigate(self, key):
         if not self.active or key not in self._stages or not self._rail.item(key).available:
             return
-        if not self.wizard.closeConfirmationOpen:
+        if not self.dialog_blocked():
             self.wizard.show_page(key)
 
     @Slot()
     def returnToConfiguration(self):
-        if not self.active or self.wizard.closeConfirmationOpen:
+        if not self.active or self.dialog_blocked():
             return
         if self.controller.is_busy:
             self.wizard.add_log_message("测量正在运行；请先结束或停止测量，再返回配置")

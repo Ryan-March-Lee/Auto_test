@@ -364,10 +364,8 @@ def _render_diagram(key):
     """按 :data:`DIAGRAM_DEVICES` 画一张连接图。"""
     configure_diagram_style()
     width = DIAGRAM_VIEWS[key][0]
-    figure, axis = plt.subplots(
-        1, 1, figsize=(width, _diagram_height(key)), layout="constrained"
-    )
-    _draw_diagram(axis, key)
+    figure = Figure(figsize=(width, _diagram_height(key)), layout="constrained")
+    _draw_diagram(figure.subplots(), key)
     return figure
 
 
@@ -379,9 +377,8 @@ def _render_combined_diagrams(keys):
         sum(_diagram_height(key, width) for key in keys)
         + _COMBINED_GAP_INCHES * (len(keys) - 1)
     )
-    figure, axes = plt.subplots(
-        len(keys), 1, figsize=(width, height), layout="constrained", squeeze=False
-    )
+    figure = Figure(figsize=(width, height), layout="constrained")
+    axes = figure.subplots(len(keys), 1, squeeze=False)
     for axis, key in zip(axes[:, 0], keys):
         _draw_diagram(axis, key)
     return figure

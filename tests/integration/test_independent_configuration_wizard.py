@@ -22,6 +22,7 @@ from infrastructure.filesystem.paths import MockDataPathService, PathService
 from presentation.qt.application_coordinator import RunFlowState
 from presentation.qt.config_projection import DEFAULT_POWER_ON_DELAY_S
 from presentation.qt.config_projection import ConfigBackfillError
+from presentation.qt.measurement_state import MeasurementStatus
 from presentation.qt.quick.configuration_window import build_configuration_window
 from presentation.qt.workers import InstrumentWorker
 from tests.integration.device_discovery.support import (
@@ -30,6 +31,7 @@ from tests.integration.device_discovery.support import (
 from tests.integration.test_gui_two_phase_flow import _fully_valid_gui_config
 from tests.integration.test_main_window_flow import _ConnectedPort
 from tests.support.quick_controls import click_quick_control, quick_control
+from tests.support.quick_stage_rail import wait_for_quick
 
 
 class IndependentWizardTests(unittest.TestCase):
@@ -513,6 +515,57 @@ class IndependentWizardTests(unittest.TestCase):
         self.wizard.returnToWelcome()
         self.assertEqual(workspace.rail.item("cable_loss").summary, "")
         self.assertIsNone(workspace.rail.current_key())
+
+    def enter_mock_measurement(self):
+        coordinator = self.wizard.coordinator
+        coordinator._mock_paths = MockDataPathService(Path(__file__).resolve().parents[2])
+        self.click("welcomeLoadSnapshot")
+        index = next(i for i, entry in enumerate(self.wizard.snapshots.entries) if entry["name"] == "Mock")
+        self.click(f"snapshotRow{index}")
+        self.click("snapshotLoad")
+        self.click("configurationFinalize")
+        self.assertEqual(self.wizard.page, "cable_loss", self.wizard.message)
+        return coordinator.controller
+
+    def wait_for_wiring(self, title):
+        wiring = self.wizard.workspace.wiring
+        self.assertTrue(wait_for_quick(lambda: wiring.dialogOpen and title in wiring.title and wiring._ready,
+                                       timeout_ms=15000), self.wizard.message)
+        return wiring
+
+    def test_cable_wiring_cancel_and_close_during_path2_ignore_late_confirmation(self):
+        with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: None):
+            controller = self.enter_mock_measurement()
+            self.click("viewCableDiagram")
+            self.assertFalse(self.wait_for_wiring("连接图").confirmation)
+            self.click("rejectWiring")
+            self.click("startCableLoss")
+            wiring = self.wait_for_wiring("路径 1")
+            old = wiring.revision
+            self.click("rejectWiring")
+            self.assertIsNone(controller.current_worker)
+            self.click("startCableLoss")
+            self.wait_for_wiring("路径 1")
+            wiring.finish(old, True)
+            self.assertIsNone(controller.current_worker)
+            self.click("acceptWiring")
+            self.wait_for_wiring("路径 2")
+            self.assertIs(controller.state.status, MeasurementStatus.WAITING_FOR_CONTINUE)
+            revision = wiring.revision
+            self.window.close()
+            self.app.processEvents()
+            self.assertTrue(self.wizard.closeConfirmationOpen)
+            wiring.finish(revision, True)
+            self.assertIs(controller.state.status, MeasurementStatus.WAITING_FOR_CONTINUE)
+            self.wizard.confirmClose(False)
+            self.assertTrue(wiring.dialogOpen)
+            self.window.close()
+            self.app.processEvents()
+            self.wizard.confirmClose(True)
+            self.assertTrue(wait_for_quick(lambda: not self.window.isVisible()))
+            wiring.finish(revision, True)
+            self.assertIsNone(controller.current_worker)
+            self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
 
     def test_cancel_queued_connection_and_retry_cleanup(self):
         coordinator = self.open_saved_test_configuration()

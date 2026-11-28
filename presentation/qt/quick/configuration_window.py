@@ -83,6 +83,7 @@ class ConfigurationWizard(QObject):
         self._shutdown_failed = False
         self._handoff_deferred = False
         self.workspace = Workspace(self)
+        self.wiringInvalidated.connect(self.workspace.invalidate_wiring)
         self.shutdown = WindowShutdown(coordinator, coordinator.controller, CloseActions(
             confirm=lambda: self._close_approved,
             invalidate_wiring=self.wiringInvalidated.emit,
@@ -332,8 +333,11 @@ class ConfigurationWizard(QObject):
 
     @Slot()
     def returnToConfiguration(self):
-        if self.workspace.active and not self.coordinator.controller.is_busy and not self._confirming_close:
+        if self.workspace.active and not self.coordinator.controller.is_busy and not self.workspace.dialog_blocked():
             self.show_page("test")
+
+    def shutdown_in_progress(self):
+        return self._shutdown_active or self._shutdown_complete
 
     @Property(bool, notify=closeConfirmationChanged)
     def closeConfirmationOpen(self):
@@ -347,6 +351,7 @@ class ConfigurationWizard(QObject):
             coordinator.controller.is_busy or coordinator.has_instrument_worker()
             or coordinator.state is RunFlowState.FINALIZING or coordinator.has_pending_run()
             or self.discovery.worker is not None
+            or self.workspace.wiring.dialogOpen
         )
         if (needs_confirmation or self._confirming_close) and not self._close_approved:
             if not self._confirming_close:
@@ -386,6 +391,7 @@ class ConfigurationWizard(QObject):
     def _release_wizard(self):
         self.dismissSnapshotPicker()
         self.dismissSnapshotName()
+        self.workspace.release_sessions()
 
 
 def build_configuration_window(*, paths=None, config_path=None, scanner_factory=None):
@@ -411,5 +417,5 @@ def build_configuration_window(*, paths=None, config_path=None, scanner_factory=
         "snapshotNameForm": wizard.snapshot_name,
         "closeBinding": wizard.close_binding,
         "workspaceForm": wizard.workspace,
-    })
+    }, plots=(wizard.workspace.wiring,))
     return engine, window, wizard

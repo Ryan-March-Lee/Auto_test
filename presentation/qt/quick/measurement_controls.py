@@ -18,13 +18,14 @@ _STATUS_TEXT = {
     MeasurementStatus.CANCELLED: "测量已停止",
     MeasurementStatus.COMPLETED: "测量已完成",
     MeasurementStatus.FAILED: "测量失败",
+    MeasurementStatus.EMERGENCY_STOPPED: "测量已急停",
 }
 
 
 class QuickMeasurementControls(QuickHost):
     def __init__(self, parent, *, labels=None):
         super().__init__(parent)
-        self.adapter = _ControlAdapter(self, labels or {})
+        self.adapter = ControlAdapter(self, labels or {})
         self.load_component("MeasurementControls.qml", {"adapter": self.adapter, "theme": TOKENS})
         root = self.rootObject()
         if root is not None:
@@ -45,7 +46,7 @@ class QuickMeasurementControls(QuickHost):
         self.setFixedHeight(round(self.rootObject().implicitHeight()))
 
 
-class _ControlAdapter(QObject):
+class ControlAdapter(QObject):
     changed = Signal()
     action_requested = Signal(str)
 

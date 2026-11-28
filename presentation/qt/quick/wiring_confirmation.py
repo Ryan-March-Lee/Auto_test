@@ -10,6 +10,21 @@ from .host import QuickHost
 from .plot import FrameProvider, agg_image
 
 
+def render_wiring(diagram_type):
+    figure, reason = build_diagram(diagram_type)
+    frame = None
+    if reason is None:
+        try:
+            canvas = FigureCanvasAgg(figure)
+            canvas.draw()
+            frame = agg_image(canvas)
+            if frame.isNull():
+                reason = "连接图渲染失败：图像为空"
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
+            reason = f"连接图渲染失败: {error}"
+    return figure, frame, reason
+
+
 class WiringConfirmation(QDialog):
     def __init__(self, diagram_type, parent):
         super().__init__(parent)
@@ -17,16 +32,9 @@ class WiringConfirmation(QDialog):
         self.setModal(True)
         host = QuickHost(self)
         provider = FrameProvider()
-        figure, reason = build_diagram(diagram_type)
-        if reason is None:
-            try:
-                canvas = FigureCanvasAgg(figure)
-                canvas.draw()
-                provider.frame = agg_image(canvas)
-                if provider.frame.isNull():
-                    reason = "连接图渲染失败：图像为空"
-            except (OSError, RuntimeError, TypeError, ValueError) as error:
-                reason = f"连接图渲染失败: {error}"
+        figure, frame, reason = render_wiring(diagram_type)
+        if frame is not None:
+            provider.frame = frame
         host.engine().addImageProvider("wiring", provider)
         adapter = _WiringAdapter(self, reason)
         self._adapter = adapter

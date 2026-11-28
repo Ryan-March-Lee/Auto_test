@@ -380,7 +380,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
             run_provider=self.coordinator.resolve_measurement_session,
             driver_mode_provider=self._current_driver_mode,
             connection_dialog_factory=lambda kind, parent: ConnectionDialog(kind, parent),
-            plot_widget_factory=lambda parent: QuickPlotWidget(parent),
+            plot_widget_factory=lambda parent: QuickPlotWidget(parent, show_nav_buttons=True),
             log_callback=self.add_log_message,
             error_callback=lambda message: self.on_measurement_error(message),
             archival_location_provider=self.coordinator.archival_location,

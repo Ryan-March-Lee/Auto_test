@@ -129,6 +129,10 @@ class RealtimePageMixin(StageSummaryMixin):
     def _update_navigation(self) -> None:
         buffer = self.realtime_buffer
         widget = self._realtime_plot_widget
+        publish = getattr(widget, "set_frequency_navigation", None)
+        if callable(publish):
+            publish(buffer.frequencies, buffer.current_index, buffer.user_browsing)
+            return
         previous = getattr(widget, "nav_prev_btn", None)
         following = getattr(widget, "nav_next_btn", None)
         if previous is not None:

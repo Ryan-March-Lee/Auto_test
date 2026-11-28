@@ -32,29 +32,12 @@ ColumnLayout {
     RowLayout {
         Layout.fillWidth: true
         visible: root.result.frequencies.length > 0
-        Flickable {
-            objectName: "measurementFrequencies"
+        FrequencyStrip {
             Layout.fillWidth: true
-            Layout.preferredHeight: frequencyRow.implicitHeight
-            contentWidth: frequencyRow.width
-            contentHeight: frequencyRow.height
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
-            Row {
-                id: frequencyRow
-                spacing: 4
-                Repeater {
-                    model: root.result.frequencies
-                    delegate: MeasurementButton {
-                        required property real modelData
-                        objectName: "measurementFrequency" + modelData
-                        theme: root.theme
-                        text: modelData + " GHz"
-                        highlighted: modelData === root.result.current
-                        onClicked: root.session.selectFrequency(modelData)
-                    }
-                }
-            }
+            theme: root.theme
+            frequencies: root.result.frequencies
+            selectedIndex: frequencies.indexOf(root.result.current)
+            onFrequencySelected: frequency => root.session.selectFrequency(frequency)
         }
         MeasurementButton {
             objectName: "measurementFollowLatest"

@@ -68,7 +68,19 @@ class IndependentWizardTests(unittest.TestCase):
         self.engine.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
+    def visible_control(self, name):
+        def ready():
+            try:
+                item = quick_control(self.window, name)
+            except AssertionError:
+                return False
+            return item.isVisible() and item.width() > 0 and item.height() > 0
+
+        self.assertTrue(wait_for_quick(ready), f"控件未就绪：{name}")
+        return quick_control(self.window, name)
+
     def click(self, name):
+        self.visible_control(name)
         click_quick_control(self.window, name)
         self.app.processEvents()
 
@@ -684,7 +696,7 @@ class IndependentWizardTests(unittest.TestCase):
             session = self.wizard.workspace.session
             self.assertGreater(len(session.result["frequencies"]), 0)
             self.assertEqual(session.result["metrics"][-1]["value"], "—")
-            self.assertTrue(quick_control(self.window, "measurementFrequency1").isVisible())
+            self.visible_control("measurementFrequency1")
             self.assertIn("dB", quick_control(self.window, "measurementMetric线缆1").property("text"))
             self.click("acceptWiring")
             self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=30000))
@@ -714,12 +726,11 @@ class IndependentWizardTests(unittest.TestCase):
             point(1.0, cable1=3)
             point(2.0, cable1=4)
             point(1.0, cable3=5)
-            self.assertTrue(quick_control(self.window, "measurementFrequency1").property("highlighted"))
+            self.assertTrue(self.visible_control("measurementFrequency1").property("highlighted"))
             self.assertIn("5.000", quick_control(self.window, "measurementMetric线缆3").property("text"))
-            frequencies = quick_control(self.window, "measurementFrequencies")
-            self.assertTrue(wait_for_quick(lambda: frequencies.height() > 0))
+            self.visible_control("measurementFrequencies")
             self.click("measurementFrequency2")
-            self.assertTrue(quick_control(self.window, "measurementFrequency2").property("highlighted"))
+            self.assertTrue(self.visible_control("measurementFrequency2").property("highlighted"))
             point(1.0, cable3=6)
             self.assertEqual(session.result["current"], 2.0)
             self.click("measurementFollowLatest")

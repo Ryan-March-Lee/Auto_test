@@ -39,6 +39,7 @@ from presentation.qt.measurement_state import (
 )
 from presentation.qt.theme import MOTION_COMPLETE_MS
 from tests.integration.test_gui_two_phase_flow import _fully_valid_gui_config
+from tests.support.quick_controls import click_quick_control, quick_control
 from tests.support.quick_stage_rail import (
     click_stage,
     completion_running,
@@ -1438,6 +1439,64 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
 
         window.measurement_workspace.set_animations_enabled(True)
         self.assertTrue(readout.animations_enabled())
+
+    def test_default_window_restores_frequency_navigation_for_calibrated_stages(self):
+        from presentation.qt.main_window import MainWindow
+
+        self._silence_dialogs()
+        window = MainWindow(paths=self.paths)
+        self.addCleanup(_destroy_window, window)
+        window._enter_test_mode(True)
+        window.measurement_workspace.set_animations_enabled(False)
+        window.resize(1200, 750)
+        window.show()
+        window.view_stack.setCurrentWidget(window.workspace_page)
+        controller = window.measurement_controller
+
+        try:
+            for kind, page, x_key, y_key in (
+                (MeasurementKind.DRIVER_MAPPING, window.driver_mapping_page, "input_power_sg", "output_power_driver"),
+                (MeasurementKind.AMPLIFIER, window.amplifier_page, "input_power_dut", "output_power_dut"),
+            ):
+                with self.subTest(kind=kind):
+                    window.tab_widget.setCurrentWidget(page)
+                    controller._set_state(kind, _measurement_state(kind, MeasurementStatus.RUNNING).view_state)
+                    plot = page._realtime_plot_widget
+                    strip = quick_control(plot, "measurementFrequencies")
+                    self.assertFalse(strip.isVisible())
+
+                    def receive(frequency, gain):
+                        controller.signals.data_update.emit({
+                            "frequency": frequency,
+                            "sweep_data": {x_key: [0.0], y_key: [gain], "gain": [gain]},
+                        })
+
+                    receive(2.4, 20.0)
+                    receive(2.5, 21.0)
+                    self.assertTrue(wait_for_quick(lambda: strip.isVisible() and strip.width() > 150))
+                    self.assertTrue(quick_control(plot, "measurementFrequency2.5").property("highlighted"))
+                    click_quick_control(plot, "measurementFrequency2.4")
+                    receive(2.6, 22.0)
+                    plot.flush_pending()
+                    self.assertTrue(quick_control(plot, "measurementFrequency2.4").property("highlighted"))
+                    self.assertEqual(list(plot.ax2.lines[0].get_ydata()), [20.0])
+                    click_quick_control(plot, "plotNextFrequency")
+                    click_quick_control(plot, "plotNextFrequency")
+                    self.assertEqual(page.realtime_buffer.current()["frequency"], 2.6)
+                    self.assertFalse(page.realtime_buffer.user_browsing)
+                    click_quick_control(plot, "plotPreviousFrequency")
+                    self.assertEqual(page.realtime_buffer.current()["frequency"], 2.5)
+                    for frequency in range(3, 23):
+                        receive(frequency, 23.0)
+                    page.select_frequency(22)
+                    self.assertTrue(wait_for_quick(lambda: strip.property("contentX") > 0))
+                    button = quick_control(plot, "measurementFrequency22")
+                    self.assertTrue(button.property("highlighted"))
+                    self.assertLessEqual(button.x() + button.width() - strip.property("contentX"), strip.width() + 1)
+                    page.clear_realtime_buffer()
+                    self.assertFalse(strip.isVisible())
+        finally:
+            controller._state = ControllerState()
 
     def test_an_active_measurement_switches_pages_without_a_transition(self):
         """测量进行中切页必须瞬时，监控与数据不能被 220ms 过场推迟。"""

@@ -36,7 +36,12 @@ class FrameProvider(QQuickImageProvider):
 
 class _PlotAdapter(QObject):
     changed = Signal()
+    frequencies_changed = Signal()
+    selection_changed = Signal()
     zoom_requested = Signal(int)
+    previous_requested = Signal()
+    next_requested = Signal()
+    frequency_selected = Signal(float)
 
     def __init__(self, parent, provider_name):
         super().__init__(parent)
@@ -44,6 +49,7 @@ class _PlotAdapter(QObject):
         self.revision = 0
         self.zoom_level = 0
         self.has_data = False
+        self._frequency_navigation = ((), -1, False)
 
     @Property(str, notify=changed)
     def source(self):
@@ -60,6 +66,32 @@ class _PlotAdapter(QObject):
     @Slot(int)
     def zoom(self, delta):
         self.zoom_requested.emit(delta)
+
+    frequencies = Property("QVariantList", lambda self: list(self._frequency_navigation[0]), notify=frequencies_changed)
+    frequencyIndex = Property(int, lambda self: self._frequency_navigation[1], notify=selection_changed)
+    frequencyBrowsing = Property(bool, lambda self: self._frequency_navigation[2], notify=selection_changed)
+
+    def set_frequency_navigation(self, frequencies, current_index, browsing):
+        values = tuple(frequencies)
+        state = (values, current_index if values else -1, browsing)
+        previous = self._frequency_navigation
+        self._frequency_navigation = state
+        if values != previous[0]:
+            self.frequencies_changed.emit()
+        if state[1:] != previous[1:]:
+            self.selection_changed.emit()
+
+    @Slot()
+    def previousFrequency(self):
+        self.previous_requested.emit()
+
+    @Slot()
+    def nextFrequency(self):
+        self.next_requested.emit()
+
+    @Slot(float)
+    def selectFrequency(self, frequency):
+        self.frequency_selected.emit(frequency)
 
 
 class _AggPlot(PlotFigure):
@@ -182,14 +214,27 @@ class _AggPlot(PlotFigure):
 class QuickPlotWidget(QuickHost, _AggPlot):
     """Plot surface hosted by the Widgets entry point."""
 
-    def __init__(self, parent=None, panels=None, *, draw_interval_ms=_AggPlot.DRAW_INTERVAL_MS):
+    prev_clicked = Signal()
+    next_clicked = Signal()
+    frequency_selected = Signal(float)
+
+    def __init__(self, parent=None, panels=None, *, draw_interval_ms=_AggPlot.DRAW_INTERVAL_MS,
+                 show_nav_buttons=False):
         super().__init__(parent)
         self.setObjectName("quickPlotPanel")
         self.setMinimumSize(480, 370)
         self._setup_frame("plot", draw_interval_ms)
+        self._adapter.previous_requested.connect(self.prev_clicked)
+        self._adapter.next_requested.connect(self.next_clicked)
+        self._adapter.frequency_selected.connect(self.frequency_selected)
         self.engine().addImageProvider("plot", self._provider)
-        self.load_component("PlotFrame.qml", {"adapter": self._adapter, "theme": TOKENS})
+        self.load_component("PlotFrame.qml", {
+            "adapter": self._adapter, "theme": TOKENS, "frequencyNavigation": show_nav_buttons,
+        })
         self._init_plot(panels)
+
+    def set_frequency_navigation(self, frequencies, current_index, browsing):
+        self._adapter.set_frequency_navigation(frequencies, current_index, browsing)
 
     def _frame_size(self):
         height = self.rootObject().property("plotHeight") if self.rootObject() else self.height()

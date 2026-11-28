@@ -35,7 +35,6 @@ from PySide6.QtWidgets import (
 )
 
 from application.dto import CableLossMeasurementResult, MeasurementResult
-from domain.measurement.values import Frequency
 from application.dto.export_requests import (
     ExportFormat,
     ExportOutcome,
@@ -481,18 +480,7 @@ class VisualizationPage(QWidget):
         loaded = self.history.loaded
         if loaded is None:
             return ()
-        frequencies = getattr(loaded.result, "frequencies", ())
-        index = self.history.frequency_index
-        if not isinstance(frequencies, (list, tuple)) or not 0 <= index < len(
-            frequencies
-        ):
-            return ()
-        frequency = loaded.frequencies[index]
-        item = next((row for row in frequencies
-                     if Frequency.from_document_key(row.frequency_ghz).ghz == frequency), None)
-        return compression_target_bands(
-            getattr(item, "small_signal_gain_db", None), getattr(item, "compression_type", None),
-        )
+        return compression_target_bands(*loaded.compression_target_at(self.history.frequency_index))
 
     def prev_frequency(self):
         if self.history.previous_frequency():

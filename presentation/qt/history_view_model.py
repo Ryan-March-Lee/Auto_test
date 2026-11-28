@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -52,7 +51,7 @@ def result_plot_series(
         raise ValueError("绘图数据必须来自正式结果 DTO")
     if isinstance(result, CableLossMeasurementResult):
         for row in result.points:
-            key = str(Frequency.from_document_key(row.frequency_ghz).ghz)
+            key = Frequency.from_document_key(row.frequency_ghz).key
             if key in series:
                 raise ValueError(f"重复频率: {key}")
             series[key] = {"sweep_data": {
@@ -60,9 +59,7 @@ def result_plot_series(
             }}
         return series, sorted(float(key) for key in series)
     for frequency, rows in result.sweep_rows().items():
-        key = normalize_frequency_key(frequency)
-        if key is None or not math.isfinite(float(key)):
-            raise ValueError(f"包含非法频率: {frequency}")
+        key = Frequency.from_document_key(frequency).key
         if key in series:
             raise ValueError(f"重复频率: {frequency}")
         columns: dict[str, list[Any]] = {}
@@ -309,6 +306,16 @@ class LoadedHistoryResult:
             return None
         key = normalize_frequency_key(self.frequencies[index])
         return self.series.get(key) if key else None
+
+    def compression_target_at(self, index: int) -> tuple[float | None, str | None]:
+        """Return the archived target inputs for the displayed (sorted) frequency."""
+        if not self.result.is_amplifier or not 0 <= index < len(self.frequencies):
+            return None, None
+        frequency = self.frequencies[index]
+        for row in self.result.frequencies:
+            if Frequency.from_document_key(row.frequency_ghz).ghz == frequency:
+                return row.small_signal_gain_db, row.compression_type
+        return None, None
 
     def sweep_data_at(self, index: int) -> dict[str, list[Any]] | None:
         """返回指定频率的 ``sweep_data`` 可变副本；越界时返回 ``None``。"""

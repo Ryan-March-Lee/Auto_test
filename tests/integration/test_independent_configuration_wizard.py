@@ -19,7 +19,10 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
 
 from application.run_stages import RunStageRecorder
-from application.dto import AmplifierFrequencyResult, AmplifierMeasurementResult
+from application.dto import (
+    AmplifierFrequencyResult, AmplifierMeasurementResult, CableLossMeasurementResult,
+    CableLossRow, DriverMappingRawPoint, DriverPowerMappingMeasurementResult,
+)
 from application.ports.gui_data_service import LoadedResultDto, ResultFileDto
 from domain.instruments.models import InstrumentIdentity
 from infrastructure.discovery.instrument_discovery import SCAN_MODE_SIMULATED, build_scanner
@@ -609,6 +612,90 @@ class IndependentWizardTests(unittest.TestCase):
     @staticmethod
     def missing_history():
         raise FileNotFoundError("读取失败")
+
+    def test_history_curves_match_archived_values_and_keep_frequency_across_navigation(self):
+        self.enter_mock_measurement()
+        self.wizard.motionEnabled = False
+        workspace = self.wizard.workspace
+        workspace.navigate("visualization")
+        view = workspace.history
+        self.assertEqual(self.visible_control("historyLoadedName").property("text"), "未加载历史结果")
+        run_id = self.wizard.coordinator.current_run_id()
+        samples = {
+            "cable": CableLossMeasurementResult(run_id=run_id, points=(
+                CableLossRow("3500 MHz", {"cable1": 2, "cable2": 3, "cable3": 4, "cable4": 5}),
+                CableLossRow("2.40", {"cable1": 1}),
+            )),
+            "driver": DriverPowerMappingMeasurementResult(run_id=run_id, raw_points=(
+                DriverMappingRawPoint(frequency_ghz="2400 MHz", source_power_dbm=-20, driver_output_power_dbm=-10),
+                DriverMappingRawPoint(frequency_ghz="2400 MHz", source_power_dbm=-15, driver_output_power_dbm=-3),
+            )),
+            "amplifier": AmplifierMeasurementResult(run_id=run_id, frequencies=(
+                AmplifierFrequencyResult(frequency_ghz="3.5", sweep_data={"input_power_dut": [-20], "gain": [11]}),
+                AmplifierFrequencyResult(frequency_ghz="2400 MHz", compression_type="3dB", small_signal_gain_db=30,
+                    sweep_data={"input_power_dut": [-20, -10], "output_power_dut": [10, 17],
+                                "gain": [30, 27], "efficiency": [10, 20], "dc_power": [2, 3]}),
+            )),
+        }
+        plot = view.plot
+        for name, sample in samples.items():
+            with self.subTest(name=name):
+                view.history.query = SimpleNamespace(
+                    list_results=lambda: [ResultFileDto(name, f"{name}.json", name, datetime(2026, 10, 1))],
+                    load=lambda key: LoadedResultDto(key, f"{key}.json", sample),
+                )
+                view.openPicker()
+                view.select(0)
+                view.loadSelected()
+                self.assertEqual(view.loadedName, f"{name}.json", view.errorText)
+                self.visible_control("plotFrame")
+                plot.flush_pending()
+                axes = plot.figure.axes
+                self.assertIn("2.4 GHz", self.visible_control("historyFrequency").property("text"))
+                if name == "cable":
+                    self.assertEqual(len(axes), 4)
+                    self.assertEqual(list(axes[0].lines[0].get_xdata()), [2.4, 3.5])
+                    self.assertEqual(list(axes[0].lines[0].get_ydata()), [1, 2])
+                    self.assertEqual(list(axes[0].lines[1].get_xdata()), [2.4])
+                    self.assertFalse(axes[3].lines[1].get_visible())
+                    self.assertIn("GHz", axes[0].get_xlabel())
+                    for axis, expected in zip(axes[1:], (3, 4, 5), strict=True):
+                        self.assertEqual(list(axis.lines[0].get_ydata()), [expected])
+                        self.assertIn("dB", axis.get_ylabel())
+                    plot.adapter.nextFrequency()
+                    plot.flush_pending()
+                    self.assertEqual(list(axes[3].lines[1].get_ydata()), [5])
+                elif name == "driver":
+                    self.assertEqual(len(axes), 2)
+                    self.assertEqual(list(axes[0].lines[0].get_xdata()), [-20, -15])
+                    self.assertEqual(list(axes[0].lines[0].get_ydata()), [-10, -3])
+                    self.assertEqual(list(axes[1].lines[0].get_ydata()), [10, 12])
+                    self.assertIn("dBm", axes[0].get_ylabel())
+                    self.assertIn("(dB)", axes[1].get_ylabel())
+                else:
+                    self.assertEqual(len(axes), 4)
+                    for axis, values, unit in zip(axes, ([10, 17], [30, 27], [10, 20], [2, 3]),
+                                                  ("dBm", "dB", "%", "W"), strict=True):
+                        self.assertEqual(list(axis.lines[0].get_ydata()), values)
+                        self.assertIn(f"({unit})", axis.get_ylabel())
+                    self.assertEqual(plot.target_bands(), compression_target_bands(30, "3dB"))
+                    self.visible_control("measurementFrequency3.5")
+                    plot.adapter.selectFrequency(3.5)
+                    plot.flush_pending()
+                    self.assertEqual(plot.target_bands(), ())
+                    self.assertFalse(axes[2].lines[0].get_visible())
+                    workspace.navigate("cable_loss")
+                    workspace.navigate("visualization")
+                    self.assertEqual(self.visible_control("historyFrequency").property("text"), "3.5 GHz (2/2)")
+        view.openPicker()
+        view.select(0)
+        def load_corrupt(_key):
+            AmplifierFrequencyResult(frequency_ghz="2.4", sweep_data={"gain": [float("nan")]})
+        view.history.query.load = load_corrupt
+        view.loadSelected()
+        self.assertIn("加载历史结果失败", view.errorText)
+        self.assertEqual(view.frequencyText, "3.5 GHz (2/2)")
+        view.cancel()
 
     def test_switching_stages_during_measurement_preserves_worker_and_subscriptions(self):
         with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: QTest.qSleep(30)):

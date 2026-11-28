@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
@@ -20,13 +21,31 @@ Item {
                 onClicked: root.history.openPicker()
             }
         }
-        Label {
-            objectName: "historyLoadedName"
+        ColumnLayout {
             Layout.fillWidth: true
-            horizontalAlignment: Text.AlignHCenter
-            wrapMode: Text.WrapAnywhere
-            textFormat: Text.PlainText
-            text: root.history.loadedName || qsTr("未加载历史结果")
+            Layout.fillHeight: true
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    objectName: "historyLoadedName"
+                    Layout.fillWidth: true
+                    elide: Text.ElideMiddle
+                    textFormat: Text.PlainText
+                    text: root.history.loadedName || qsTr("未加载历史结果")
+                }
+                Label { objectName: "historyFrequency"; text: root.history.frequencyText }
+            }
+            Loader {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                active: root.history.loadedName.length > 0
+                sourceComponent: PlotFrame {
+                    adapter: root.history.plot.adapter
+                    plot: root.history.plot
+                    theme: root.theme
+                    frequencyNavigation: true
+                }
+            }
         }
     }
     Popup {

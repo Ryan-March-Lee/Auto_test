@@ -262,13 +262,13 @@ class QuickPlotWidget(QuickHost, _AggPlot):
 class QuickPlot(QObject, _AggPlot):
     """One plot projection whose provider belongs to the independent QML engine."""
 
-    def __init__(self, name, parent=None, panels=None):
+    def __init__(self, name, parent=None, panels=None, *, draw_interval_ms=_AggPlot.DRAW_INTERVAL_MS):
         super().__init__(parent)
         self._provider_name = f"plot-{name}"
         self._size = (480, 340)
         self._pixel_ratio = 1.0
         self._visible = False
-        self._setup_frame(self._provider_name, self.DRAW_INTERVAL_MS)
+        self._setup_frame(self._provider_name, draw_interval_ms)
         self._init_plot(panels)
 
     adapter = Property(QObject, lambda self: self._adapter, constant=True)

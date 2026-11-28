@@ -2,7 +2,10 @@
 
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
+from application.dto import CableLossMeasurementResult
 from ..history_view_model import HistoryViewModel
+from ..realtime_plot import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS, compression_target_bands
+from .plot import QuickPlot
 
 
 class HistorySession(QObject):
@@ -10,6 +13,7 @@ class HistorySession(QObject):
     rowsChanged = Signal()
     pickerChanged = Signal()
     changed = Signal()
+    frequencyChanged = Signal()
 
     def __init__(self, query, *, parent, can_open, log):
         super().__init__(parent)
@@ -21,6 +25,11 @@ class HistorySession(QObject):
         self._indices = []
         self._selection = -1
         self._error = ""
+        self._plot = QuickPlot("history", self, draw_interval_ms=0)
+        adapter = self._plot.adapter
+        adapter.previous_requested.connect(self._previous_frequency)
+        adapter.next_requested.connect(self._next_frequency)
+        adapter.frequency_selected.connect(self._select_frequency)
 
     pickerOpen = Property(bool, lambda self: self._picker_open, notify=pickerChanged)
     rows = Property("QVariantList", lambda self: self._rows, notify=rowsChanged)
@@ -30,6 +39,14 @@ class HistorySession(QObject):
     emptyText = Property(str, lambda self: "尚无历史结果：测量完成归档后结果会出现在这里。", constant=True)
     errorText = Property(str, lambda self: self._error, notify=selectionChanged)
     loadedName = Property(str, lambda self: self.history.loaded.filename if self.history.loaded else "", notify=changed)
+    plot = Property(QObject, lambda self: self._plot, constant=True)
+
+    @Property(str, notify=frequencyChanged)
+    def frequencyText(self):
+        frequency = self.history.current_frequency
+        if frequency is None:
+            return ""
+        return f"{frequency:g} GHz ({self.history.frequency_index + 1}/{self.history.frequency_count})"
 
     @Slot()
     def openPicker(self):
@@ -86,8 +103,41 @@ class HistorySession(QObject):
             self._selection_error(f"加载历史结果失败：{error}")
             return
         self.cancel()
+        if isinstance(result.result, CableLossMeasurementResult):
+            panels = CABLE_LOSS_PANELS
+        else:
+            panels = ALL_PANELS if result.result.is_amplifier else DRIVER_MAPPING_PANELS
+        self._plot.set_panels(panels)
+        self._plot.clear_plots()
+        self._update_frequency()
         self.changed.emit()
         self._log(f"已加载{result.label}数据：{result.filename}（结果 {result.result_id}）")
+
+    def _update_frequency(self):
+        loaded = self.history.loaded
+        index = self.history.frequency_index
+        self._plot.adapter.set_frequency_navigation(loaded.frequencies, index, False)
+        self._plot.set_target_bands(compression_target_bands(*loaded.compression_target_at(index)))
+        self._plot.update_plot(loaded.plot_record(index))
+        self.frequencyChanged.emit()
+
+    def _previous_frequency(self):
+        if self.history.previous_frequency():
+            self._update_frequency()
+
+    def _next_frequency(self):
+        if self.history.next_frequency():
+            self._update_frequency()
+
+    def _select_frequency(self, frequency):
+        if self.history.loaded is None:
+            return
+        try:
+            index = self.history.loaded.frequencies.index(frequency)
+        except ValueError:
+            return
+        if index != self.history.frequency_index and self.history.select_frequency(index):
+            self._update_frequency()
 
     def _selection_error(self, message):
         self._error = message

@@ -22,8 +22,10 @@ from infrastructure.filesystem.paths import MockDataPathService, PathService
 from presentation.qt.application_coordinator import RunFlowState
 from presentation.qt.config_projection import DEFAULT_POWER_ON_DELAY_S
 from presentation.qt.config_projection import ConfigBackfillError
+from presentation.qt.history_view_model import result_plot_series
 from presentation.qt.measurement_controller_contract import ControllerState
 from presentation.qt.measurement_state import MeasurementKind, MeasurementStatus, MeasurementViewState
+from presentation.qt.realtime_plot import compression_target_bands
 from presentation.qt.test_mode import apply_test_mode
 from presentation.qt.quick.configuration_window import build_configuration_window
 from presentation.qt.workers import InstrumentWorker
@@ -689,6 +691,29 @@ class IndependentWizardTests(unittest.TestCase):
             driver.followLatest()
             self.assertEqual(driver.result["current"], driver.result["frequencies"][-1])
             self.assertEqual(amplifier.driver_mapping_selection.path, mapping.result_reference["archive_path"])
+            workspace.navigate("amplifier")
+            self.click("startCableLoss")
+            self.wait_for_wiring("主功放")
+            self.click("acceptWiring")
+            completed = self.finish_measurement(controller)
+            self.assertEqual(len(amplifier.plot.figure.axes), 4)
+            self.assertTrue(amplifier.result["rows"])
+            self.assertEqual(len(amplifier.result["frequencies"]), len(completed.frequencies))
+            self.assertIn("归档", amplifier.archivalText)
+            series, frequencies = result_plot_series(completed)
+            for frequency in (frequencies[0], frequencies[-1]):
+                amplifier.selectFrequency(frequency)
+                expected = series[str(frequency)]["sweep_data"]
+                self.assertEqual(list(amplifier.plot.ax2.lines[0].get_ydata()), expected["gain"])
+                archived = next(row for row in completed.frequencies if float(row.frequency_ghz) == frequency)
+                self.assertEqual(amplifier.plot.target_bands(), compression_target_bands(
+                    archived.small_signal_gain_db, archived.compression_type,
+                ))
+            self.wizard.returnToWelcome()
+            self.assertIsNone(driver.cable_loss_selection)
+            self.assertIsNone(amplifier.driver_mapping_selection)
+            self.assertEqual(workspace.rail.item("amplifier").summary, "")
+
     def test_no_driver_amplifier_asks_only_for_cable_loss(self):
         coordinator = self.open_saved_test_configuration(apply_test_mode(_fully_valid_gui_config(), False))
         coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
@@ -736,6 +761,27 @@ class IndependentWizardTests(unittest.TestCase):
             controller._set_state(kind, stopped)
             controller.signals.stopped.emit(stopped.stop_reason)
             self.assertIn("停止", amplifier.archivalText)
+        finally:
+            controller._state = ControllerState()
+
+    def test_amplifier_failure_flushes_pending_measurement_points(self):
+        controller = self.enter_mock_measurement()
+        workspace = self.wizard.workspace
+        workspace.navigate("amplifier")
+        session = workspace.amplifier_page
+        kind = MeasurementKind.AMPLIFIER
+        view = MeasurementViewState(kind, MeasurementStatus.RUNNING)
+        controller._set_state(kind, view)
+        try:
+            controller.signals.data_update.emit({"frequency": 1.0, "sweep_data": {"gain": [20.0]}})
+            controller.signals.data_update.emit({"frequency": 1.1, "sweep_data": {"gain": [21.0]}})
+            self.assertFalse(session.result["frequencies"])
+            failed = view.fail("测试注入的测量失败")
+            controller._set_state(kind, failed)
+            controller.signals.error.emit(failed.error_text)
+            self.assertEqual(session.result["frequencies"], [1.0, 1.1])
+            self.assertEqual(list(session.plot.ax2.lines[0].get_ydata()), [21.0])
+            self.assertIn("失败", session.archivalText)
         finally:
             controller._state = ControllerState()
 

@@ -6,8 +6,9 @@ from math import isfinite
 
 from PySide6.QtCore import QObject, Property, QTimer, Signal, Slot
 
-from application.dto import DriverPowerMappingMeasurementResult
+from application.dto import AmplifierMeasurementResult, DriverPowerMappingMeasurementResult
 from application.dto.measurement_requests import StageResultDigest
+from domain.measurement.values import Frequency
 
 from ..archival_page import ArchivalPageMixin
 from ..cable_loss_projection import CABLE_LABELS, CableLossProjection, cable_loss_rows
@@ -16,9 +17,9 @@ from ..measurement_controls import MeasurementAction, MeasurementControlPresente
 from ..measurement_start_facade import MeasurementStartFacade, StartMeasurementRequest
 from ..measurement_state import MeasurementKind, MeasurementStatus, StageResultSelection
 from ..pages import PageControllerBindingMixin
-from ..realtime_buffer import RealtimeMeasurementBuffer
+from ..realtime_buffer import RealtimeMeasurementBuffer, normalize_frequency
 from ..realtime_page import format_latest_number
-from ..realtime_plot import CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS
+from ..realtime_plot import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS, compression_target_bands
 from ..stage_summary import frequency_headline
 from .measurement_controls import ControlAdapter
 from .plot import QuickPlot
@@ -363,11 +364,10 @@ class CableLossSession(MeasurementSession):
 
 
 class CalibratedSession(MeasurementSession):
-    def __init__(self, workspace, kind, diagram, title, panels, *, project=True):
+    def __init__(self, workspace, kind, diagram, title, panels):
         super().__init__(workspace, kind, diagram, title)
         self.cable_loss_selection = None
         self.driver_mapping_selection = None
-        self._projects_results = project
         self._buffer = RealtimeMeasurementBuffer()
         self._plot = QuickPlot(kind.value, self, panels)
         self._result = {"overview": [], "metrics": [], "frequencies": [], "current": 0.0,
@@ -381,8 +381,6 @@ class CalibratedSession(MeasurementSession):
 
     def _connect_controller_signals(self, controller):
         super()._connect_controller_signals(controller)
-        if not self._projects_results:
-            return
         self._connect_signal(controller.signals.data_update, self._receive_point)
         self._connect_signal(controller.signals.result, self._receive_result)
 
@@ -430,8 +428,6 @@ class CalibratedSession(MeasurementSession):
 
     def flush_results(self):
         self._result_timer.stop()
-        if not self._projects_results:
-            return
         current = self._buffer.current()
         frequencies = self._buffer.frequencies
         columns = self.result_columns()
@@ -540,10 +536,10 @@ class DriverMappingSession(CalibratedSession):
 
 
 class AmplifierSession(CalibratedSession):
-    result_type = None
+    result_type = AmplifierMeasurementResult
 
     def __init__(self, workspace):
-        super().__init__(workspace, MeasurementKind.AMPLIFIER, "amplifier_test", "主功放测量", DRIVER_MAPPING_PANELS, project=False)
+        super().__init__(workspace, MeasurementKind.AMPLIFIER, "amplifier_test", "主功放测量", ALL_PANELS)
 
     def requires_driver_mapping(self):
         return self.workspace.coordinator.amplifier_driver_mode()
@@ -556,3 +552,20 @@ class AmplifierSession(CalibratedSession):
             self.workspace.open_calibration_choices()
         else:
             self.workspace.choose_result("amplifier_cable_loss")
+
+    def set_archived_target_bands(self, result):
+        self._target_bands = {
+            Frequency.from_document_key(row.frequency_ghz).ghz:
+                compression_target_bands(row.small_signal_gain_db, row.compression_type)
+            for row in result.frequencies
+        }
+
+    def _store_live_target_bands(self, data):
+        bands = compression_target_bands(data.get("small_signal_gain_db", data.get("small_signal_gain")),
+                                         data.get("compression_type"))
+        if bands:
+            self._target_bands[normalize_frequency(data["frequency"])] = bands
+
+    def result_columns(self):
+        return (("input_power_dut", "输入功率", "dBm"), ("output_power_dut", "输出功率", "dBm"),
+                ("gain", "增益", "dB"), ("efficiency", "效率", "%"), ("dc_power", "DC功耗", "W"))

@@ -18,7 +18,6 @@
 
 from __future__ import annotations
 
-import math
 from typing import Any, Callable
 
 from PySide6.QtCore import Qt, QUrl
@@ -67,6 +66,7 @@ from .realtime_plot import (
     CABLE_LOSS_PANELS,
     DRIVER_MAPPING_PANELS,
     PlotTargetBand,
+    compression_target_bands,
 )
 from .quick.plot import QuickPlotWidget
 from .quick.history_actions import QuickHistoryActions
@@ -89,13 +89,6 @@ _REPORT_HINT_UNLOADED = "请先加载一条历史结果"
 _REPORT_HINT_READY = "打开这次运行归档的最终报告"
 _REPORT_HINT_NO_SERVICE = "未装配历史运行服务，无法打开测试报告"
 _REPORT_HINT_NO_REPORT = "当前结果没有可打开的最终报告"
-
-# 主功放结果里的压缩点目标：只有结果自己带 ``compression_type`` 时才画目标带。
-_COMPRESSION_TARGETS_DB = {"1db": 1.0, "3db": 3.0, "5db": 5.0}
-# 目标带的可视厚度（±dB）：压缩点是一个增益值，这里只把线画成一条容易看见的窄带，
-# 不代表任何合格/不合格容差。
-_TARGET_BAND_HALF_DB = 0.1
-
 
 class _ExportMenuAction:
     def __init__(self, text):
@@ -497,27 +490,8 @@ class VisualizationPage(QWidget):
         frequency = loaded.frequencies[index]
         item = next((row for row in frequencies
                      if Frequency.from_document_key(row.frequency_ghz).ghz == frequency), None)
-        small_signal_gain = getattr(item, "small_signal_gain_db", None)
-        compression_type = getattr(item, "compression_type", None)
-        if small_signal_gain is None or not isinstance(compression_type, str):
-            return ()
-        target_db = _COMPRESSION_TARGETS_DB.get(compression_type.strip().lower())
-        if target_db is None:
-            return ()
-        try:
-            small_signal_gain_db = float(small_signal_gain)
-        except (TypeError, ValueError):
-            return ()
-        if not math.isfinite(small_signal_gain_db):
-            return ()
-        target_gain = small_signal_gain_db - target_db
-        return (
-            PlotTargetBand(
-                1,
-                target_gain - _TARGET_BAND_HALF_DB,
-                target_gain + _TARGET_BAND_HALF_DB,
-                f"{compression_type.strip()} 压缩目标",
-            ),
+        return compression_target_bands(
+            getattr(item, "small_signal_gain_db", None), getattr(item, "compression_type", None),
         )
 
     def prev_frequency(self):

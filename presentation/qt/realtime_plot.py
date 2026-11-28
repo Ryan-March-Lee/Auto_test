@@ -350,6 +350,22 @@ class PlotTargetBand:
             raise TypeError("目标带 label 必须是字符串")
 
 
+def compression_target_bands(small_signal_gain, compression_type) -> tuple[PlotTargetBand, ...]:
+    if small_signal_gain is None or not isinstance(compression_type, str):
+        return ()
+    label = compression_type.strip()
+    compression = {"1db": 1.0, "3db": 3.0, "5db": 5.0}.get(label.lower())
+    if compression is None:
+        return ()
+    try:
+        target = float(small_signal_gain) - compression
+    except (TypeError, ValueError):
+        return ()
+    if not math.isfinite(target):
+        return ()
+    return (PlotTargetBand(1, target - 0.1, target + 0.1, f"{label} 压缩目标"),)
+
+
 def _numeric_list(values: Any) -> list[float] | None:
     """把一段序列读成有限浮点列表；空序列或任一非法值返回 ``None``。"""
     if isinstance(values, (str, bytes)) or not isinstance(values, (list, tuple)):

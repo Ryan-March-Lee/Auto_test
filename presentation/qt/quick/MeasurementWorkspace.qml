@@ -86,7 +86,6 @@ ColumnLayout {
                             }
                         }
                         MeasurementResults {
-                            visible: stageLoader.modelData.key !== "amplifier"
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             session: stageLoader.modelData

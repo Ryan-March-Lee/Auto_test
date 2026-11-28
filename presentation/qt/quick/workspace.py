@@ -147,7 +147,7 @@ class Workspace(QObject):
             session.close()
 
     def image_providers(self):
-        return (self.wiring, *(session.plot for session in (self.cable_loss_page, self.driver_mapping_page)))
+        return (self.wiring, *(session.plot for session in self._sessions.values()))
 
     @Property(str, notify=changed)
     def stage(self):

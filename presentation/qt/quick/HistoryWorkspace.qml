@@ -58,7 +58,9 @@ Item {
             Layout.fillHeight: true
             RowLayout {
                 Layout.fillWidth: true
+                Layout.minimumHeight: loadedName.implicitHeight
                 Label {
+                    id: loadedName
                     objectName: "historyLoadedName"
                     Layout.fillWidth: true
                     elide: Text.ElideMiddle

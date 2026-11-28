@@ -1,8 +1,9 @@
 import os
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
@@ -11,7 +12,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, QObject, Property
 from PySide6.QtWidgets import QApplication
 
 from presentation.qt.quick.application_window import load_application_window
-from presentation.qt.quick.configuration_window import WIZARD_THEME, run_application
+from presentation.qt.quick.configuration_window import WIZARD_THEME
 from presentation.qt.quick.welcome import WelcomeBinding
 from presentation.qt.window_close import WindowCloseBinding
 from presentation.qt.window_geometry import WINDOW_SIZE_HINT
@@ -67,21 +68,39 @@ class QuickApplicationWindowTests(unittest.TestCase):
                 load_application_window({}, source=source)
 
     def test_preview_event_loop_starts_one_independent_window(self):
-        from PySide6.QtGui import QGuiApplication
+        # Other UI tests share a QApplication. Use the production QGuiApplication
+        # path in an isolated process and let the normal close handler end its loop.
+        script = """
+from unittest.mock import patch
+from PySide6.QtCore import QTimer
+from PySide6.QtGui import QGuiApplication
+from presentation.qt.quick import configuration_window
 
-        from presentation.qt.quick.configuration_window import build_configuration_window
+names = []
+build = configuration_window.build_configuration_window
 
-        def check_window():
-            windows = [window for window in self.app.topLevelWindows() if window.isVisible()]
-            self.assertEqual([window.objectName() for window in windows], ["configurationWindow"])
-            windows[0].close()
-            self.app.processEvents()
-            self.assertFalse(windows[0].isVisible())
-            return 0
+def build_and_schedule_close():
+    assembled = build()
+    QTimer.singleShot(0, close_preview)
+    return assembled
 
-        with (patch("presentation.qt.quick.configuration_window.build_configuration_window",
-                    wraps=build_configuration_window) as build,
-              patch.object(QGuiApplication, "exec", side_effect=check_window),
-              patch.object(QApplication, "exec", side_effect=check_window)):
-            self.assertEqual(run_application([]), 0)
-            build.assert_called_once_with()
+def close_preview():
+    app = QGuiApplication.instance()
+    windows = [window for window in app.topLevelWindows() if window.isVisible()]
+    names.extend(window.objectName() for window in windows)
+    if names != ['configurationWindow']:
+        app.exit(1)
+        return
+    windows[0].close()
+
+assert QGuiApplication.instance() is None
+with patch.object(configuration_window, 'build_configuration_window', side_effect=build_and_schedule_close) as assemble:
+    assert configuration_window.run_application([]) == 0, names
+    assemble.assert_called_once_with()
+assert names == ['configurationWindow'], names
+"""
+        completed = subprocess.run(
+            [sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[2],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)

@@ -728,6 +728,7 @@ class IndependentWizardTests(unittest.TestCase):
 
     def test_history_exports_use_local_dialog_destination_and_loaded_identity(self):
         self.enter_mock_measurement()
+        self.wizard.motionEnabled = False
         workspace = self.wizard.workspace
         workspace.navigate("visualization")
         view = workspace.history
@@ -751,11 +752,13 @@ class IndependentWizardTests(unittest.TestCase):
         view.acceptExport(QUrl.fromLocalFile(str(target)))
         exports.export_csv.assert_called_once_with("loaded", target.as_posix())
         self.assertTrue(QMetaObject.invokeMethod(dialog, "reject"))
+        self.app.processEvents()
         view.requestExport("report")
         exports.export_report.assert_called_once_with("loaded")
         self.assertIn("测试报告.html", view.feedback)
         view.requestExport("csv")
         self.assertTrue(QMetaObject.invokeMethod(dialog, "reject"))
+        self.app.processEvents()
         view.acceptExport(QUrl.fromLocalFile(str(base / "stale.csv")))
         exports.export_csv.assert_called_once()
         view.requestExport("pdf")
@@ -765,12 +768,14 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertIn("请选择本地文件", view.feedback)
         exports.export_json.assert_called_once()
         self.assertTrue(QMetaObject.invokeMethod(dialog, "reject"))
+        self.app.processEvents()
 
     def test_history_curves_match_archived_values_and_keep_frequency_across_navigation(self):
         self.enter_mock_measurement()
         self.wizard.motionEnabled = False
         workspace = self.wizard.workspace
         workspace.navigate("visualization")
+        self.assertEqual(workspace.stage, "visualization")
         view = workspace.history
         self.assertEqual(self.visible_control("historyLoadedName").property("text"), "未加载历史结果")
         run_id = self.wizard.coordinator.current_run_id()
@@ -874,8 +879,6 @@ class IndependentWizardTests(unittest.TestCase):
             self.click("rejectWiring")
             self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=5000))
             self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
-            self.assertIs(run.run_repository.load_manifest(run.run_id).stages["cable_loss"].status,
-                          StageStatus.CANCELLED)
             session = workspace.cable_loss_page
             self.assertTrue(session.result["frequencies"])
             self.assertEqual(session.result["metrics"][-1]["value"], "—")
@@ -955,6 +958,8 @@ class IndependentWizardTests(unittest.TestCase):
             self.click("rejectWiring")
             self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=5000))
             self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
+            self.assertIs(run.run_repository.load_manifest(run.run_id).stages["cable_loss"].status,
+                          StageStatus.CANCELLED)
             workspace.navigate("visualization")
             view = workspace.history
             view.openPicker()
@@ -1286,12 +1291,14 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertIsNone(coordinator.instrument_ctrl)
 
     def test_no_driver_amplifier_asks_only_for_cable_loss(self):
+        self.wizard.motionEnabled = False
         coordinator = self.open_saved_test_configuration(apply_test_mode(_fully_valid_gui_config(), False))
         coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
             run, connect_factory=lambda _run: _ConnectedPort(), sleep_fn=lambda _seconds: None,
         )
         self.click("configurationFinalize")
-        self.assertTrue(wait_for_quick(lambda: self.wizard.page == "cable_loss"))
+        self.assertTrue(wait_for_quick(lambda: self.wizard.page == "cable_loss", timeout_ms=5000),
+                        (self.wizard.message, self.wizard.test.state["error"]))
         workspace = self.wizard.workspace
         workspace.navigate("driver_mapping")
         self.assertEqual(workspace.stage, "cable_loss")

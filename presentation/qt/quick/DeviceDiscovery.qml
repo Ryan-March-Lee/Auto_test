@@ -11,6 +11,7 @@ Rectangle {
     color: theme.canvas
 
     function cardRect(key: string, destination: Item): rect {
+        pageLayout.ensurePolished();
         list.forceLayout();
         for (let i = 0; i < list.count; ++i) {
             const card = list.itemAtIndex(i) as DiscoveryCard;
@@ -21,6 +22,7 @@ Rectangle {
     }
 
     ColumnLayout {
+        id: pageLayout
         width: Math.max(0, Math.min(root.theme.contentWidth, root.width - 36))
         x: (root.width - width) / 2
         y: 18
@@ -149,21 +151,28 @@ Rectangle {
                     radius: parseFloat(root.theme.radius_card)
                     border.color: card.activeFocus || card.checked ? root.theme.primary : root.theme.border
                 }
-                contentItem: RowLayout {
-                    anchors.rightMargin: 36
+                contentItem: Item {
+                    // Compute height at the delegate's actual width before ListView positions it.
+                    implicitHeight: Math.max(pictureFrame.visible ? pictureFrame.height : 0,
+                                             codeLabel.implicitHeight + detailsLabel.implicitHeight)
                     Image {
+                        id: pictureFrame
                         source: card.picture
                         visible: status === Image.Ready
-                        Layout.preferredWidth: 90
-                        Layout.preferredHeight: 48
+                        width: 90
+                        height: 48
+                        anchors.verticalCenter: parent.verticalCenter
                         fillMode: Image.PreserveAspectFit
                     }
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        Label { text: card.code; font.bold: true; textFormat: Text.PlainText }
+                    Column {
+                        x: pictureFrame.visible ? pictureFrame.width + 5 : 0
+                        width: Math.max(0, card.availableWidth - x - 36)
+                        anchors.verticalCenter: parent.verticalCenter
+                        Label { id: codeLabel; text: card.code; font.bold: true; textFormat: Text.PlainText }
                         Label {
+                            id: detailsLabel
                             text: [card.description, card.address, card.status].filter(Boolean).join(" · ")
-                            Layout.fillWidth: true
+                            width: parent.width
                             wrapMode: Text.Wrap
                             color: root.theme.text_secondary
                             textFormat: Text.PlainText

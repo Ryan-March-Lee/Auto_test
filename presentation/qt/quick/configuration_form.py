@@ -132,7 +132,7 @@ class TestFormBinding(QObject):
             "simulation": page.simulation_notice.text() if page._simulation_mode else "",
             "editable": self._editable(),
             "back": not page._finalizing,
-            "finalize": not (page.read_only_reason or page._finalizing or page._cleanup_required),
+            "finalize": page.finalize_run_btn.isEnabledTo(page) and not page._cleanup_required,
             "cleanupRequired": page._cleanup_required,
             "finalizeText": page.finalize_run_btn.text(),
             "finalizeTip": page.finalize_run_btn.toolTip(),

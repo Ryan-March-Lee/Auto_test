@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic
+import QtQuick.Dialogs
 import QtQuick.Layouts
 
 Item {
@@ -27,6 +28,20 @@ Item {
                 text: qsTr("打开测试报告")
                 enabled: root.history.loadedName.length > 0
                 onClicked: root.history.openReport()
+            }
+            MeasurementButton {
+                objectName: "historySaveAs"
+                Layout.fillWidth: true
+                theme: root.theme
+                text: qsTr("另存为…")
+                enabled: root.history.loadedName.length > 0
+                onClicked: exportMenu.open()
+                Menu {
+                    id: exportMenu
+                    MenuItem { text: qsTr("JSON…"); onTriggered: root.history.requestExport("json") }
+                    MenuItem { text: qsTr("CSV…"); onTriggered: root.history.requestExport("csv") }
+                    MenuItem { text: qsTr("测试报告副本"); onTriggered: root.history.requestExport("report") }
+                }
             }
             Label {
                 objectName: "historyFeedback"
@@ -76,5 +91,22 @@ Item {
         closePolicy: Popup.CloseOnEscape
         onClosed: root.history.cancel()
         contentItem: HistoryResults { adapter: root.history; grouped: true }
+    }
+    FileDialog {
+        id: saveDialog
+        objectName: "historySaveDialog"
+        fileMode: FileDialog.SaveFile
+        onAccepted: root.history.acceptExport(selectedFile)
+        onRejected: root.history.cancelExport()
+    }
+    Connections {
+        target: root.history
+        function onExportRequested(label, suffix, suggestedFile) {
+            saveDialog.title = qsTr("另存 %1").arg(label);
+            saveDialog.defaultSuffix = suffix;
+            saveDialog.nameFilters = [label + " (*." + suffix + ")"];
+            saveDialog.selectedFile = suggestedFile;
+            saveDialog.open();
+        }
     }
 }

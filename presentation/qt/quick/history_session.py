@@ -1,9 +1,12 @@
 """Read-only history projection for the independent workbench."""
 
-from PySide6.QtCore import QObject, Property, QUrl, Signal, Slot
+from pathlib import Path
+
+from PySide6.QtCore import QObject, Property, QStandardPaths, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 
 from application.dto import CableLossMeasurementResult
+from application.dto.export_requests import ExportFormat, ExportRequest
 from application.dto.run_history import ResultReportState
 from ..history_view_model import HistoryViewModel
 from ..realtime_plot import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS, compression_target_bands
@@ -17,13 +20,16 @@ class HistorySession(QObject):
     changed = Signal()
     frequencyChanged = Signal()
     feedbackChanged = Signal()
+    exportRequested = Signal(str, str, QUrl)
 
-    def __init__(self, query, *, reports, parent, can_open, log):
+    def __init__(self, query, *, reports, exports, parent, can_open, log):
         super().__init__(parent)
         self.history = HistoryViewModel(query)
         self._can_open = can_open
         self._log = log
         self._reports = reports
+        self._exports = exports
+        self._pending_export = None
         self._feedback = ""
         self._picker_open = False
         self._rows = []
@@ -56,7 +62,7 @@ class HistorySession(QObject):
 
     @Slot()
     def openPicker(self):
-        if self._picker_open or not self._can_open():
+        if self._picker_open or self._pending_export is not None or not self._can_open():
             return
         self._picker_open = True
         self.refresh()
@@ -129,7 +135,7 @@ class HistorySession(QObject):
     @Slot()
     def openReport(self):
         loaded = self.history.loaded
-        if loaded is None or not self._can_open():
+        if loaded is None or self._pending_export is not None or not self._can_open():
             return
         try:
             report = self._reports.report_for_result(loaded.result_id)
@@ -142,6 +148,52 @@ class HistorySession(QObject):
             self._set_feedback(f"系统无法打开测试报告：{report.location}")
         else:
             self._set_feedback(f"已打开测试报告：{report.location}")
+
+    @Slot(str)
+    def requestExport(self, format_name):
+        loaded = self.history.loaded
+        if loaded is None or self._pending_export is not None or not self._can_open():
+            return
+        try:
+            export_format = ExportFormat(format_name)
+        except ValueError:
+            self._set_feedback(f"未知导出格式：{format_name}")
+            return
+        if not export_format.needs_target:
+            self._export(loaded.result_id, export_format)
+            return
+        directory = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+        folder = Path(directory) if directory else Path.home()
+        if not folder.is_dir():
+            folder = Path.home()
+        filename = f"{Path(loaded.filename).stem}.{export_format.suffix}"
+        self._pending_export = (loaded, export_format)
+        self.exportRequested.emit(export_format.label, export_format.suffix,
+                                  QUrl.fromLocalFile(str(folder / filename)))
+
+    @Slot(QUrl)
+    def acceptExport(self, url):
+        pending, self._pending_export = self._pending_export, None
+        if pending is None or pending[0] is not self.history.loaded or not self._can_open():
+            return
+        loaded, export_format = pending
+        target = url.toLocalFile()
+        if not url.isLocalFile() or not Path(target).is_absolute():
+            self._set_feedback("另存失败：请选择本地文件")
+            return
+        self._export(loaded.result_id, export_format, target)
+
+    @Slot()
+    def cancelExport(self):
+        self._pending_export = None
+
+    def _export(self, result_id, export_format, target=None):
+        try:
+            outcome = self._exports.execute(ExportRequest(result_id, export_format, target))
+        except (OSError, ValueError, RuntimeError, TypeError) as error:
+            self._set_feedback(f"另存失败：{error}")
+            return
+        self._set_feedback(f"{outcome.format.label} 已另存：{outcome.artifact_path}")
 
     def _update_frequency(self):
         loaded = self.history.loaded

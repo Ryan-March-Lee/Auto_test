@@ -73,7 +73,8 @@ class Workspace(QObject):
         self._calibration_open = False
         self._history = HistorySession(
             self.coordinator.gui_data_service.results,
-            reports=self.coordinator.gui_data_service.run_history, parent=self,
+            reports=self.coordinator.gui_data_service.run_history,
+            exports=self.coordinator.gui_data_service.export_requests, parent=self,
             can_open=lambda: (self._stage == "visualization" and not self.dialog_blocked()
                               and not self.controller.is_busy),
             log=wizard.add_log_message,
@@ -158,6 +159,7 @@ class Workspace(QObject):
     def release_sessions(self):
         self._pending_result = None
         self._history.cancel()
+        self._history.cancelExport()
         for session in self._sessions.values():
             session.close()
 
@@ -259,6 +261,7 @@ class Workspace(QObject):
         self._stage = current.key if current else ""
         if self._stage != "visualization":
             self._history.cancel()
+            self._history.cancelExport()
         self._rail.set_host_visible(self.active)
         self._rail.set_animations_enabled(self.canAnimate)
         self._rail.set_current(self._stage or None)

@@ -9,12 +9,12 @@ from tempfile import TemporaryDirectory
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
-from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QRectF, Qt, QUrl
+from PySide6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, QPoint, QPointF, QRectF, Qt, QUrl
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
 
@@ -25,6 +25,7 @@ from application.dto import (
 )
 from application.ports.gui_data_service import LoadedResultDto, ResultFileDto
 from application.dto.run_history import ResultReportLocation, ResultReportState
+from application.export_service import ResultExportUseCase
 from domain.instruments.models import InstrumentIdentity
 from infrastructure.discovery.instrument_discovery import SCAN_MODE_SIMULATED, build_scanner
 from infrastructure.filesystem.paths import MockDataPathService, PathService
@@ -648,6 +649,46 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertEqual([call.args for call in locate.call_args_list], [("loaded",), ("loaded",)])
             open_url.assert_called_once_with(QUrl.fromLocalFile(str(path)))
             self.assertEqual(self.visible_control("historyFeedback").property("text"), "归档报告文件缺失")
+
+    def test_history_exports_use_local_dialog_destination_and_loaded_identity(self):
+        self.enter_mock_measurement()
+        workspace = self.wizard.workspace
+        workspace.navigate("visualization")
+        view = workspace.history
+        self.load_sample_history(view, ("loaded", "other"))
+        base = self.wizard.coordinator.paths.project_root
+        report_copy = base / "测试报告.html"
+        exports = Mock()
+        exports.export_report.return_value = str(report_copy)
+        view._exports = ResultExportUseCase(history=view.history.query, exports=exports)
+        self.app.processEvents()
+        dialog = self.window.findChild(QObject, "historySaveDialog")
+        self.assertIsNotNone(dialog)
+        view.requestExport("json")
+        self.assertEqual(dialog.property("defaultSuffix"), "json")
+        suggested = dialog.property("selectedFile")
+        self.assertTrue(QMetaObject.invokeMethod(dialog, "accept"))
+        exports.export_json.assert_called_once_with("loaded", suggested.toLocalFile())
+        view.requestExport("csv")
+        self.assertEqual(dialog.property("defaultSuffix"), "csv")
+        target = base / "另存 结果.csv"
+        view.acceptExport(QUrl.fromLocalFile(str(target)))
+        exports.export_csv.assert_called_once_with("loaded", target.as_posix())
+        self.assertTrue(QMetaObject.invokeMethod(dialog, "reject"))
+        view.requestExport("report")
+        exports.export_report.assert_called_once_with("loaded")
+        self.assertIn("测试报告.html", view.feedback)
+        view.requestExport("csv")
+        self.assertTrue(QMetaObject.invokeMethod(dialog, "reject"))
+        view.acceptExport(QUrl.fromLocalFile(str(base / "stale.csv")))
+        exports.export_csv.assert_called_once()
+        view.requestExport("pdf")
+        self.assertIn("未知导出格式", view.feedback)
+        view.requestExport("json")
+        view.acceptExport(QUrl("https://example.invalid/result.json"))
+        self.assertIn("请选择本地文件", view.feedback)
+        exports.export_json.assert_called_once()
+        self.assertTrue(QMetaObject.invokeMethod(dialog, "reject"))
 
     def test_history_curves_match_archived_values_and_keep_frequency_across_navigation(self):
         self.enter_mock_measurement()

@@ -1242,10 +1242,48 @@ class IndependentWizardTests(unittest.TestCase):
                 self.assertEqual(amplifier.plot.target_bands(), compression_target_bands(
                     archived.small_signal_gain_db, archived.compression_type,
                 ))
-            self.wizard.returnToWelcome()
-            self.assertIsNone(driver.cable_loss_selection)
-            self.assertIsNone(amplifier.driver_mapping_selection)
-            self.assertEqual(workspace.rail.item("amplifier").summary, "")
+            coordinator = self.wizard.coordinator
+            run = coordinator.prepared_run
+            manifest = run.run_repository.load_manifest(run.run_id)
+            for stage in ("cable_loss", "driver_mapping", "amplifier"):
+                self.assertIs(manifest.stages[stage].status, StageStatus.COMPLETED)
+            workspace.navigate("visualization")
+            view = workspace.history
+            view.openPicker()
+            archive = Path(completed.result_reference["archive_path"])
+            self.assertEqual({row["filename"] for row in view.rows}, {Path(result.result_reference["archive_path"]).name
+                             for result in (cable, mapping, completed)})
+            view.select(next(i for i, row in enumerate(view.rows) if row["filename"] == archive.name))
+            view.loadSelected()
+            self.assertEqual(view.history.loaded.result.measurement_id, completed.measurement_id)
+            self.visible_control("plotFrame")
+            view.plot.flush_pending()
+            self.assertEqual(len(view.plot.figure.axes), 4)
+            self.assertEqual(list(view.plot.ax2.lines[0].get_ydata()), series[str(frequencies[0])]["sweep_data"]["gain"])
+            report = view._reports.report_for_result(view.history.loaded.result_id)
+            self.assertIs(report.state, ResultReportState.AVAILABLE, report.reason)
+            report_path = Path(report.location)
+            self.assertTrue(report_path.is_file())
+            self.assertTrue(archive.with_suffix(".csv").is_file())
+            with patch("presentation.qt.quick.history_session.QDesktopServices.openUrl", return_value=True) as open_url:
+                view.openReport()
+                open_url.assert_called_once_with(QUrl.fromLocalFile(str(report_path)))
+            # Exercise the real export service against archived simulation data.
+            export_dir = coordinator.paths.project_root / "export"
+            export_dir.mkdir()
+            for suffix in ("json", "csv"):
+                target = export_dir / f"仿真结果.{suffix}"
+                with patch.object(view, "exportRequested"):
+                    view.requestExport(suffix)
+                view.acceptExport(QUrl.fromLocalFile(str(target)))
+                self.assertTrue(target.is_file(), view.feedback)
+                if suffix == "json":
+                    self.assertEqual(target.read_bytes(), archive.read_bytes())
+            self.assertFalse(controller.is_busy)
+            self.window.close()
+            self.assertTrue(wait_for_quick(lambda: not self.window.isVisible()), self.wizard.message)
+            self.assertIsNone(controller.current_worker)
+            self.assertIsNone(coordinator.instrument_ctrl)
 
     def test_no_driver_amplifier_asks_only_for_cable_loss(self):
         coordinator = self.open_saved_test_configuration(apply_test_mode(_fully_valid_gui_config(), False))

@@ -9,12 +9,9 @@ from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from ..measurement_stage import MEASUREMENT_STAGES, StageDescriptor, StageState
-from ..theme import (
-    MOTION_BREATH_MS, MOTION_COMPLETE_MS, MOTION_REVEAL_MS,
-    MOTION_SLIDE_PX, MOTION_STAGE_MS, TOKENS,
-    base_font, card_status_font,
-)
+from ..theme import base_font, card_status_font
 from .host import QuickHost
+from .theme import quick_theme
 
 
 class StageItem(QObject):
@@ -185,21 +182,27 @@ class StageRailAdapter(QObject):
 
 
 def stage_rail_theme() -> dict:
+    """阶段条主题：颜色与字号与 QML 主题同源，动效时长取 ``MOTION_*`` 常量。
+
+    ``titleFont`` / ``badgeFont`` / ``smallFont`` 是给 QML ``font:`` 属性用的字体对象，
+    其余数值（圆角、时长）直接来自 :func:`quick_theme`，因此阶段条的指示块、呼吸点与
+    切页过渡和 Widgets 入口的 ``measurement_stage_rail`` 用同一份时间轴。
+    """
+    theme = quick_theme()
     title = base_font()
     title.setWeight(QFont.Weight.DemiBold)
     badge = card_status_font()
     badge.setBold(True)
     return {
-        **TOKENS,
+        **theme,
         "titleFont": title,
         "badgeFont": badge,
         "smallFont": card_status_font(),
-        "controlRadius": float(TOKENS["radius_control"].removesuffix("px")),
-        "slideMs": MOTION_STAGE_MS,
-        "completionMs": MOTION_COMPLETE_MS,
-        "pulseMs": MOTION_BREATH_MS,
-        "revealMs": MOTION_REVEAL_MS,
-        "revealSlidePx": MOTION_SLIDE_PX,
+        "slideMs": theme["motionStageMs"],
+        "completionMs": theme["motionCompleteMs"],
+        "pulseMs": theme["motionBreathMs"],
+        "revealMs": theme["motionRevealMs"],
+        "revealSlidePx": theme["motionSlidePx"],
     }
 
 

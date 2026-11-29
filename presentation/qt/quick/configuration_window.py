@@ -16,7 +16,6 @@ from ..configuration_editor import ConfigurationEditor
 from ..configuration_session import apply_discovered_devices
 from ..rack_layout import configured_power_supply_ids, normalize_rack_slots
 from ..test_mode import apply_test_mode
-from ..theme import PAGE_CONTENT_MAX_WIDTH, TOKENS
 from ..window_geometry import fit_window_to_screen
 from ..window_close import CloseActions, WindowCloseBinding, WindowShutdown
 from .application_window import load_application_window
@@ -25,11 +24,12 @@ from .power_edit_session import PowerEditSession
 from .rack_session import RackSession
 from .snapshot import SnapshotList, SnapshotName
 from .test_edit_session import TestEditSession
+from .theme import quick_theme
 from .welcome import WelcomeBinding
 from .workspace import Workspace
 
 _LOG = logging.getLogger(__name__)
-WIZARD_THEME = {**TOKENS, "contentWidth": PAGE_CONTENT_MAX_WIDTH}
+WIZARD_THEME = quick_theme()
 _FROZEN_RUN_REASON = "当前执行会话使用冻结配置；返回欢迎页可开始新的配置会话。"
 
 

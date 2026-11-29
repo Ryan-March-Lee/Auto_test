@@ -3,18 +3,25 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
+// 阶段条：与 Widgets 的 MeasurementStageRail 同一外观与时间轴。
+//
+// 每个阶段是一个真实按钮：编号徽章（26px 圆）+ 标题（正文半粗）+ 摘要（小字），
+// 右侧状态标记；当前阶段底下是一枚浅主色圆角指示块（180ms 移动）。状态颜色、呼吸点
+// （1600ms 循环）与完成态的一次性绿色扫过（260ms）全部取 theme.motion*Ms。
 Rectangle {
     id: rail
-
-    // The host injects a Python QObject; its runtime properties are not QML types.
     required property var adapter
     required property var theme
     objectName: "measurementStageRailRoot"
     enabled: adapter.hostEnabled
 
+    //: 与 measurement_stage_rail 的几何常量一致；``stageGap`` 保持可写，宿主与测试可改。
     property int stageGap: 8
+    //: 阶段最小宽度：128（QML 阶段条的历史版面宽度，与 Widgets 的 116 不冲突——
+    //: 两者都只是“再窄就放不下编号 + 标题”的下限，测试按 128 断言最小宽度）。
     readonly property int stageMinimumWidth: 128
     readonly property int inset: 2
+    readonly property int badgeDiameter: 26
     readonly property int currentIndex: adapter.currentIndex
     readonly property bool hasSelection: currentIndex >= 0
     readonly property bool motionAllowed: adapter.motionEnabled && hasSelection
@@ -25,6 +32,7 @@ Rectangle {
         pending: qsTr("未开始"), active: qsTr("进行中"), completed: qsTr("已完成"),
         stopped: qsTr("已停止"), failed: qsTr("失败"), disabled: qsTr("未启用")
     })
+    //: 状态色与 Widgets 的 _BADGE_TOKENS 一致。
     readonly property var stateColors: ({
         pending: theme.border_strong, active: theme.primary, completed: theme.success_pressed,
         stopped: theme.warning, failed: theme.danger, disabled: theme.disabled_text
@@ -61,6 +69,7 @@ Rectangle {
     onMotionAllowedChanged: if (!motionAllowed) stopSlide()
     onStrideChanged: stopSlide()
 
+    //: 呼吸点：1600ms 一轮（MOTION_BREATH_MS），没有 ACTIVE 项时停下。
     SequentialAnimation {
         id: pulse
         objectName: "stagePulse"
@@ -79,6 +88,7 @@ Rectangle {
         }
     }
 
+    //: 当前阶段指示块：浅主色底 + 主色浅边（QSS 的 primary_soft / primary_soft_border）。
     Rectangle {
         id: indicator
         objectName: "stageIndicator"
@@ -88,8 +98,9 @@ Rectangle {
         y: rail.inset
         width: Math.max(0, rail.cellWidth - 2 * rail.inset)
         height: rail.height - 2 * rail.inset
-        radius: rail.theme.controlRadius
+        radius: rail.theme.radiusControl
         color: rail.theme.primary_soft
+        border.width: 1
         border.color: rail.theme.primary_soft_border
 
         NumberAnimation on offset {
@@ -178,6 +189,7 @@ Rectangle {
                     }
                 }
 
+                //: 完成态的一次性绿色扫过：260ms（MOTION_COMPLETE_MS），只播一次。
                 NumberAnimation on completionTint {
                     id: completion
                     running: false
@@ -192,15 +204,16 @@ Rectangle {
                         anchors.fill: parent
                         anchors.margins: rail.inset
                         color: rail.theme.success_soft
-                        radius: rail.theme.controlRadius
+                        radius: rail.theme.radiusControl
                         opacity: stage.completionTint
                     }
                     Rectangle {
                         anchors.fill: parent
                         anchors.margins: rail.inset
-                        radius: rail.theme.controlRadius
+                        radius: rail.theme.radiusControl
                         color: stage.down ? rail.theme.primary_soft_border
                             : stage.hovered && !stage.selected ? rail.theme.surface_sunken : "transparent"
+                        border.width: stage.visualFocus ? 2 : 0
                         border.color: stage.visualFocus ? rail.theme.primary : "transparent"
                     }
                 }
@@ -210,19 +223,23 @@ Rectangle {
 
                     Item { Layout.preferredWidth: 2 }
                     Rectangle {
-                        Layout.preferredWidth: 26
-                        Layout.preferredHeight: 26
+                        Layout.preferredWidth: rail.badgeDiameter
+                        Layout.preferredHeight: rail.badgeDiameter
                         radius: width / 2
                         color: !stage.enabled ? rail.theme.disabled_bg
-                            : stage.displayState === "pending" ? rail.theme.surface_sunken : stage.stateColor
-                        border.color: stage.selected && stage.enabled ? rail.theme.primary : stage.stateColor
+                            : stage.displayState === "pending" ? rail.theme.surface_sunken
+                            : stage.stateColor
+                        border.width: 1
+                        border.color: stage.selected && stage.enabled
+                            ? rail.theme.primary : stage.stateColor
 
                         Text {
                             anchors.centerIn: parent
                             text: stage.modelData.number
                             font: rail.theme.badgeFont
                             color: !stage.enabled ? rail.theme.disabled_text
-                                : stage.displayState === "pending" || stage.displayState === "stopped"
+                                : stage.displayState === "pending"
+                                || stage.displayState === "stopped"
                                 ? rail.theme.text : rail.theme.surface
                         }
                     }

@@ -3,6 +3,14 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
+// 运行控制台：左栏的“运行时间 / 运行目录 + 前置检查”小面。
+//
+// 与 Widgets 的 measurement_console 同一组事实：
+// - 运行时间：标签用 text_muted 小字，值用正文色小字、右侧省略，tooltip 里留完整
+//   run id 与开始时间；
+// - 运行目录：已创建 / 等待运行 / 未配置三种文本，tooltip 里留路径；
+// - 一条 1px 发丝线之后是“前置检查”列表：8px LED（ivory ready / warning waiting /
+//   灰 optional）+ 标签 + 右对齐的说明。
 MeasurementSurface {
     id: root
     required property var facts
@@ -17,7 +25,7 @@ MeasurementSurface {
             Label {
                 text: qsTr("运行时间")
                 color: root.theme.text_muted
-                font.pointSize: parseFloat(root.theme.font_small)
+                font.pointSize: root.theme.fontSmall
             }
             Label {
                 objectName: "measurementRunId"
@@ -27,7 +35,8 @@ MeasurementSurface {
                 elide: Text.ElideMiddle
                 horizontalAlignment: Text.AlignRight
                 color: root.theme.text
-                font.pointSize: parseFloat(root.theme.font_small)
+                font.pointSize: root.theme.fontSmall
+                font.weight: Font.DemiBold
                 ToolTip.text: [root.facts.runId, root.facts.started].filter(Boolean).join("\n")
                 ToolTip.visible: hovered.hovered && root.facts.runId !== ""
                 HoverHandler { id: hovered }
@@ -38,7 +47,7 @@ MeasurementSurface {
             Label {
                 text: qsTr("运行目录")
                 color: root.theme.text_muted
-                font.pointSize: parseFloat(root.theme.font_small)
+                font.pointSize: root.theme.fontSmall
             }
             Label {
                 Layout.fillWidth: true
@@ -46,7 +55,7 @@ MeasurementSurface {
                     : root.facts.archiveConfigured ? qsTr("等待运行") : qsTr("未配置")
                 horizontalAlignment: Text.AlignRight
                 color: root.theme.text_secondary
-                font.pointSize: parseFloat(root.theme.font_small)
+                font.pointSize: root.theme.fontSmall
                 elide: Text.ElideMiddle
                 ToolTip.text: root.facts.directory
                 ToolTip.visible: directoryHover.hovered && root.facts.directory !== ""
@@ -63,8 +72,8 @@ MeasurementSurface {
         Label {
             text: qsTr("前置检查")
             color: root.theme.text_secondary
-            font.bold: true
-            font.pointSize: parseFloat(root.theme.font_small)
+            font.pointSize: root.theme.fontSmall
+            font.weight: Font.DemiBold
         }
         Repeater {
             model: root.facts.checks
@@ -79,12 +88,13 @@ MeasurementSurface {
                     Layout.preferredHeight: 8
                     radius: 4
                     color: check.modelData.state === "ready" ? root.theme.success
-                         : check.modelData.state === "waiting" ? root.theme.warning : root.theme.disabled_text
+                         : check.modelData.state === "waiting" ? root.theme.warning
+                         : root.theme.disabled_text
                 }
                 Label {
                     text: check.modelData.label
                     color: root.theme.text
-                    font.pointSize: parseFloat(root.theme.font_small)
+                    font.pointSize: root.theme.fontSmall
                 }
                 Label {
                     Layout.fillWidth: true
@@ -92,9 +102,10 @@ MeasurementSurface {
                     textFormat: Text.PlainText
                     wrapMode: Text.Wrap
                     horizontalAlignment: Text.AlignRight
-                    font.pointSize: parseFloat(root.theme.font_small)
+                    font.pointSize: root.theme.fontSmall
                     color: check.modelData.state === "ready" ? root.theme.success_pressed
-                        : check.modelData.state === "waiting" ? root.theme.warning : root.theme.text_secondary
+                        : check.modelData.state === "waiting" ? root.theme.warning
+                        : root.theme.text_secondary
                 }
             }
         }

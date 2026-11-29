@@ -7,8 +7,8 @@ from PySide6.QtCore import QObject, Property, Qt, Signal, Slot
 from ..config_form_state import driver_gain_value, driver_max_input_power_value
 from ..frequency_sweep import FrequencySweepError, parse_extra_frequencies
 from ..input_controls import NumericTextField
-from ..theme import PAGE_CONTENT_MAX_WIDTH, TOKENS
 from .host import QuickHost
+from .theme import quick_theme
 
 TEST_FIELDS = (
     ("freq_start", "起始频率 (GHz)"),
@@ -24,14 +24,15 @@ SCAN_FIELDS = (
     ("step", "步长 (dB)"),
     ("stop_power", "终止功率 (dBm)"),
 )
-WIZARD_THEME = {**TOKENS, "contentWidth": PAGE_CONTENT_MAX_WIDTH}
+WIZARD_THEME = quick_theme()
 
 
 def mount_form(page, component, adapter):
     host = QuickHost(page)
     host.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
     binding = adapter(page, host)
-    host.load_component(component, {"form": binding, "theme": WIZARD_THEME})
+    # 主题由 QuickHost 统一注入（quick_theme），这里不再各传一份只有颜色令牌的字典。
+    host.load_component(component, {"form": binding})
     return host, binding
 
 

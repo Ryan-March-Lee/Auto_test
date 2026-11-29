@@ -3,6 +3,10 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
+// 测量控制：状态行 + 2×2 动作按钮，与 Widgets 的 measurement_controls 同一组动作。
+//
+// 按钮层级与 QSS 一致：开始用主操作（highlighted），停止/加载/查看连接图用次要；
+// 2×2 网格等宽等高，与左栏 288 宽的控制面正好排成两列。
 ColumnLayout {
     id: root
     required property var adapter
@@ -14,6 +18,7 @@ ColumnLayout {
         objectName: "cableMeasurementStatus"
         text: root.adapter.statusText
         color: root.theme.text_secondary
+        font.pointSize: root.theme.fontBody
         wrapMode: Text.Wrap
     }
     GridLayout {

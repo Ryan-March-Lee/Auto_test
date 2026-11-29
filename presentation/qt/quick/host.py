@@ -1,10 +1,20 @@
-"""Local QML loading and diagnostics for embedded Qt Quick components."""
+"""QuickHost：把 QML 组件装进 Widgets 页面的宿主，并统一注入主题。
+
+两套入口（完整 Widgets 窗口与独立 QML 窗口）都要看到同一份颜色、字号与圆角。主题因此
+不在这里手写：:func:`presentation.qt.quick.theme.quick_theme` 把 ``theme.TOKENS`` 与
+样式表里的字号、圆角、动效时长换算成 QML 能直接用的数值，宿主把它作为 ``theme``
+注入。组件只写 ``theme.primary`` / ``theme.fontBody``，不再各写字号。
+"""
+
+from __future__ import annotations
 
 import logging
 from pathlib import Path
 
 from PySide6.QtCore import QUrl
 from PySide6.QtQuickWidgets import QQuickWidget
+
+from .theme import quick_theme
 
 _LOGGER = logging.getLogger(__name__)
 _QML_DIR = Path(__file__).resolve().parent
@@ -17,7 +27,14 @@ class QuickHost(QQuickWidget):
         self.statusChanged.connect(self._report_load_error)
 
     def load_component(self, source: str | Path, initial_properties: dict) -> None:
-        self.setInitialProperties(initial_properties)
+        """加载组件；调用方没给 ``theme`` 时注入统一主题。
+
+        阶段条等组件自带更细的主题（字体对象、动效时长），它们显式传入 ``theme``，
+        这里不能覆盖：覆盖会让 ``theme.titleFont`` 之类的键消失。
+        """
+        properties = dict(initial_properties)
+        properties.setdefault("theme", quick_theme())
+        self.setInitialProperties(properties)
         self.setSource(QUrl.fromLocalFile(str(_QML_DIR / source)))
 
     def _report_load_error(self, status: QQuickWidget.Status) -> None:

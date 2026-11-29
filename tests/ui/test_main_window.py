@@ -34,15 +34,15 @@ class MainWindowTests(unittest.TestCase):
                 f"{role} 颜色为 {color.name()}，深色调色板会让分组框边距和容器间隙露出黑底",
             )
 
-    def test_launcher_defaults_to_independent_qml_window(self):
+    def test_launcher_defaults_to_original_mixed_window(self):
         import launcher
 
-        fake_module = type(sys)("presentation.qt.quick.configuration_window")
-        fake_module.run_application = Mock(return_value=0)
+        fake_module = type(sys)("presentation.qt.main_window")
+        fake_module.main = Mock()
         with patch.dict(sys.modules, {fake_module.__name__: fake_module}):
             with patch.object(launcher, "PROJECT_ROOT", ROOT):
                 self.assertTrue(launcher.launch_gui(silent=True))
-        fake_module.run_application.assert_called_once_with([])
+        fake_module.main.assert_called_once_with()
 
     def test_new_main_window_has_no_reverse_compatibility_import(self):
         source = (ROOT / "presentation" / "qt" / "main_window.py").read_text(

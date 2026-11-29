@@ -293,8 +293,9 @@ def validate_default_config() -> int:
 def launch_gui(
     silent: bool = False, *, quick_preview: bool = False, widgets: bool = False
 ) -> bool:
-    """每次只装配一个前端；默认启动独立 QML 窗口。"""
-    use_widgets = widgets and not quick_preview
+    """每次只装配一个前端；默认保留原混合窗口，QML 通过试用开关进入。"""
+    use_quick = quick_preview and not widgets
+    use_widgets = not use_quick
     gui_file = PROJECT_ROOT / "presentation" / "qt" / "main_window.py"
     if use_widgets and not gui_file.exists():
         if not silent:
@@ -312,7 +313,7 @@ def launch_gui(
 
         return run_application([]) == 0
     except Exception as error:
-        if not use_widgets:
+        if use_quick:
             print(f"独立 QML 窗口启动失败: {error}", file=sys.stderr)
         elif not silent:
             print(f"GUI 启动失败: {error}")
@@ -338,9 +339,9 @@ def show_installation_guide(packages: Dict[str, Dict[str, object]]) -> None:
 def show_help() -> None:
     """显示帮助信息。"""
     rows = (
-        (interpreter_command("launcher.py"), "启动独立 Qt Quick 窗口（默认）"),
-        (interpreter_command("launcher.py", "--widgets"), "启动旧版 Qt Widgets 窗口（回退）"),
-        (interpreter_command("launcher.py", "--quick-preview"), "显式启动默认的独立 Qt Quick 窗口"),
+        (interpreter_command("launcher.py"), "启动原混合窗口（默认，保持原卡片与动效）"),
+        (interpreter_command("launcher.py", "--quick-preview"), "试用独立 Qt Quick 窗口"),
+        (interpreter_command("launcher.py", "--widgets"), "显式启动原混合窗口（回退）"),
         (verification_commands()["launcher_check"], "检查 Python 和依赖包"),
         (verification_commands()["dependency_lock"], "核对依赖锁定清单与当前环境"),
         (verification_commands()["static_quality"], "静态质量门禁（异常写法、输出、旧入口导入）"),
@@ -384,10 +385,10 @@ def build_argument_parser() -> argparse.ArgumentParser:
     command_group.add_argument("--verify-run", metavar="RUN_ID", help="校验运行文件与配置快照")
     command_group.add_argument("--list-runs", action="store_true", help="列出运行及状态")
     command_group.add_argument(
-        "--quick-preview", action="store_true", help="显式启动默认的独立 Qt Quick 窗口"
+        "--quick-preview", action="store_true", help="显式试用独立 Qt Quick 窗口"
     )
     command_group.add_argument(
-        "--widgets", action="store_true", help="启动旧版 Qt Widgets 窗口（回退）"
+        "--widgets", action="store_true", help="显式启动原混合窗口（回退）"
     )
     parser.add_argument("--runs-root", metavar="PATH", help="指定 runs 目录（离线归档或迁移目录）")
     parser.add_argument("--silent", action="store_true", help="隐藏常规启动输出")

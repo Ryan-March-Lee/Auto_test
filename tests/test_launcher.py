@@ -210,7 +210,7 @@ class LauncherTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(launcher.main(["--silent"]), launcher.EXIT_DEPENDENCY_ERROR)
 
-    def test_gui_entry_defaults_to_qml_and_exposes_a_widgets_fallback(self):
+    def test_gui_entry_defaults_to_mixed_window_and_exposes_qml_preview(self):
         self.assertFalse(hasattr(launcher, "get_gui_version"))
         self.assertFalse(hasattr(launcher, "launch_gui_version"))
         parameters = inspect.signature(launcher.launch_gui).parameters
@@ -219,19 +219,29 @@ class LauncherTests(unittest.TestCase):
         self.assertIs(parameters["quick_preview"].default, False)
         self.assertIs(parameters["widgets"].default, False)
 
-    def test_default_entry_starts_qml_and_preserves_diagnostics(self):
+    def test_default_entry_starts_the_original_mixed_window(self):
         mixed = types.ModuleType("presentation.qt.main_window")
         mixed.main = Mock()
         preview = types.ModuleType("presentation.qt.quick.configuration_window")
         preview.run_application = Mock(return_value=0)
         with patch.dict(sys.modules, {mixed.__name__: mixed, preview.__name__: preview}):
             self.assertTrue(launcher.launch_gui(silent=True))
+            mixed.main.assert_called_once_with()
+            preview.run_application.assert_not_called()
+
+    def test_quick_preview_starts_qml_and_preserves_diagnostics(self):
+        mixed = types.ModuleType("presentation.qt.main_window")
+        mixed.main = Mock()
+        preview = types.ModuleType("presentation.qt.quick.configuration_window")
+        preview.run_application = Mock(return_value=0)
+        with patch.dict(sys.modules, {mixed.__name__: mixed, preview.__name__: preview}):
+            self.assertTrue(launcher.launch_gui(quick_preview=True, silent=True))
             preview.run_application.assert_called_once_with([])
             mixed.main.assert_not_called()
             preview.run_application.side_effect = RuntimeError("ConfigurationWindow.qml:4:5: MissingPage")
             stderr = io.StringIO()
             with redirect_stderr(stderr):
-                self.assertFalse(launcher.launch_gui(silent=True))
+                self.assertFalse(launcher.launch_gui(quick_preview=True, silent=True))
             self.assertIn("ConfigurationWindow.qml:4:5", stderr.getvalue())
             mixed.main.assert_not_called()
 

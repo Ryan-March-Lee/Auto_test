@@ -166,7 +166,7 @@ class MockConfigurationMatcherTests(unittest.TestCase):
 
     def test_other_names_are_refused_even_when_the_summary_matches(self):
         message = self._mismatch_message("Mock 副本")
-        self.assertIn("不是 Mock 模拟配置", message)
+        self.assertIn("不是 Mock 仿真配置", message)
 
     def test_non_string_name_is_refused(self):
         with self.assertRaises(MockConfigurationError) as caught:

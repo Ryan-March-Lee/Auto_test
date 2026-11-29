@@ -94,7 +94,7 @@ def set_auxiliary_inputs_enabled(
 ) -> None:
     """按外部会话事实启用/禁用非测量动作控件。
 
-    例如模拟会话使用固定校准结果时，手动“加载校准输入”不属于 START/STOP 测量动作，
+    例如仿真运行使用固定校准结果时，手动“加载校准输入”不属于 START/STOP 测量动作，
     但页面仍需明确禁用它们。控件写入集中在本模块，页面只声明输入可用性判定。
     """
     if not isinstance(enabled, bool):

@@ -1,4 +1,4 @@
-"""阶段运行状态模型的契约（重构计划步骤 8）。
+"""阶段运行状态模型的契约。
 
 这里不构造 Qt 控件：``WorkspaceRunState`` 是纯 Python，只把
 ``ControllerState`` 的 ``kind`` / ``status`` 折叠成阶段条的 ``StageState``。真实窗口

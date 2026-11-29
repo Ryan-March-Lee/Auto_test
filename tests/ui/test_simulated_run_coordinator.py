@@ -1,4 +1,4 @@
-"""阶段四：协调器仿真运行状态机（重构计划步骤 18～20）。
+"""协调器仿真运行状态机。
 
 UI 层用例只使用表现层与 application DTO/端口替身：真实运行装配在
 ``tests/test_simulation_runtime.py`` 与 ``tests/integration`` 覆盖。这里验证：

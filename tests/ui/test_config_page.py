@@ -74,7 +74,7 @@ class ConfigurationPageTests(unittest.TestCase):
         self.assertTrue(page.save_config_btn.isEnabled())
 
     def test_mock_simulation_mode_locks_save_but_keeps_the_finalize_entry(self):
-        """Mock 配置只锁参数与保存；“连接仪器”仍是进入模拟会话的唯一确认动作。"""
+        """Mock 配置只锁参数与保存；“连接仪器”仍是进入仿真运行的唯一确认动作。"""
         page = self.make_page()
         saves = []
         page.save_requested.connect(lambda: saves.append(True))

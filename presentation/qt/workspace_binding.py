@@ -245,7 +245,7 @@ class WorkspaceBinding:
         ``None`` 表示尚未选择测试模式：驱动映射页隐藏、02 阶段停用、徽标显示
         “未选择测试模式”。会话一开始就解除旧运行的关联，之后
         :meth:`sync_run_identity` 不会把上一轮运行重新挂回来；阶段状态与顶栏进度
-        发丝线也一起清空。模拟模式也在这里复位，下一份普通配置不会继承上一轮 Mock。
+        发丝线也一起清空。仿真徽标也在这里复位，下一份普通配置不会继承上一轮 Mock。
         """
         self._identity_run_id = None
         self._simulation_mode = False
@@ -253,9 +253,9 @@ class WorkspaceBinding:
         self._apply_driver_mode(driver_enabled)
 
     def set_simulation_mode(self, active: bool) -> None:
-        """切换 Mock 模拟会话徽标；不改驱动模式、阶段可用性与运行边界。
+        """切换仿真运行徽标；不改驱动模式、阶段可用性与运行边界。
 
-        Mock 快照加载后立刻显示模拟状态，“连接仪器”进入模拟会话时保持同一徽标；
+        Mock 快照加载后立刻显示仿真状态，“连接仪器”进入仿真运行时保持同一徽标；
         返回欢迎页时 :meth:`reset_identity` 会把它清掉，普通配置不会残留。
         """
         active = bool(active)
@@ -265,7 +265,7 @@ class WorkspaceBinding:
         self._apply_mode_badge()
 
     def simulation_mode(self) -> bool:
-        """当前是否显示 Mock 模拟模式徽标。"""
+        """当前是否显示仿真运行徽标。"""
         return self._simulation_mode
 
     def set_session_mode(self, driver_enabled: bool) -> None:

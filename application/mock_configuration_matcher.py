@@ -1,4 +1,4 @@
-"""Mock 配置匹配：把“Mock 快照 + 配置文档”收敛为一次模拟模式判定。
+"""Mock 配置匹配：把“Mock 快照 + 配置文档”收敛为一次仿真运行判定。
 
 Mock 数据固定对应一份配置摘要（``scenario.json`` 的 ``source_config``）。本模块只做
 纯 Python 比较，不读文件、不依赖窗口或协调器、不修改配置文档：
@@ -7,7 +7,7 @@ Mock 数据固定对应一份配置摘要（``scenario.json`` 的 ``source_confi
   :data:`MOCK_CONFIGURATION_NAME` 才算候选。名称不匹配不是错误，调用方先用
   :func:`is_mock_configuration_name` 或 :meth:`MockConfigurationMatcher.matches_name`
   分流，普通配置继续走正式连接流程。
-- 名称为 Mock 之后，配置摘要必须与每个 Mock 场景的事实一致，否则拒绝进入模拟模式。
+- 名称为 Mock 之后，配置摘要必须与每个 Mock 场景的事实一致，否则拒绝进入仿真运行。
   比较只覆盖影响回放数据的关键事实（频点与单位、衰减器与单位、压缩点、驱放参数、
   DUT 上限、功率扫描计划与单位、功率基准），不比较设备 IP、VISA 地址、配置模板
   文件名和电源通道设置。扫描计划与旧标量同时出现时直接拒绝，不替调用方选一个来源。
@@ -49,7 +49,7 @@ _NUMBER_ABSOLUTE_TOLERANCE = 1e-12
 class MockConfigurationError(ConfigurationError):
     """快照名称或配置摘要不能被当作 Mock 模拟配置。
 
-    与配置类错误一致：同时是 ``ValueError``，调用方在进入模拟模式前失败，不需要靠
+    与配置类错误一致：同时是 ``ValueError``，调用方在进入仿真运行前失败，不需要靠
     字符串匹配判断原因。
     """
 
@@ -110,10 +110,10 @@ class _ConfigurationFacts:
 
 
 def is_mock_configuration_name(display_name: Any) -> bool:
-    """快照名称是否是 Mock 模拟模式的候选入口。
+    """快照名称是否是仿真运行的候选入口。
 
     去除首尾空白后大小写不敏感地等于 ``Mock``；其余名称（包括“Mock 副本”）都按普通
-    配置处理，避免一份改过名的快照悄悄进入模拟模式。
+    配置处理，避免一份改过名的快照悄悄进入仿真运行。
     """
     if not isinstance(display_name, str):
         return False
@@ -168,7 +168,7 @@ class MockConfigurationMatcher:
         if problems:
             raise MockConfigurationError(
                 f"快照「{snapshot_name}」的配置与 Mock 数据不一致，"
-                "不能进入模拟模式：" + "\n".join(problems)
+                "不能进入仿真运行：" + "\n".join(problems)
             )
         return MockConfigurationMatch(
             snapshot_name=snapshot_name, scenarios=self._scenarios
@@ -222,9 +222,9 @@ def _require_mock_name(display_name: Any) -> str:
     snapshot_name = display_name.strip()
     if not is_mock_configuration_name(snapshot_name):
         raise MockConfigurationError(
-            f"配置快照「{display_name}」不是 Mock 模拟配置；"
+            f"配置快照「{display_name}」不是 Mock 仿真配置；"
             f"只有名称去除首尾空白后等于 {MOCK_CONFIGURATION_NAME!r}"
-            "（大小写不敏感）的快照可以进入模拟模式"
+            "（大小写不敏感）的快照可以进入仿真运行"
         )
     return snapshot_name
 
@@ -265,7 +265,7 @@ def _require_test_plan_document(document: Any) -> Mapping[str, Any]:
     if "test_plan" not in document:
         raise MockConfigurationError(
             "配置文档缺少 test_plan 段，无法与 Mock 数据比较；"
-            "请先保存配置快照再进入模拟模式"
+            "请先保存配置快照再进入仿真运行"
         )
     test_plan = document["test_plan"]
     if not isinstance(test_plan, Mapping):

@@ -22,7 +22,7 @@ class MeasurementKind(str, Enum):
     AMPLIFIER = "amplifier"
 
 
-#: 页面测量入口 → 正式测量类型。模拟会话按正式测量类型索引场景与校准输入；
+#: 页面测量入口 → 正式测量类型。仿真运行按正式测量类型索引场景与校准输入；
 #: 页面、worker 工厂与 Mock 完成载荷共用这一份映射，避免各写一套别名。
 MEASUREMENT_TYPES: Mapping[MeasurementKind, MeasurementType] = MappingProxyType(
     {

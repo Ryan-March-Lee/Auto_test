@@ -806,7 +806,7 @@ class DynamicDeviceRoutingTests(unittest.TestCase):
 
 
 class RunFlowEntryGateTests(unittest.TestCase):
-    """阶段五：旧运行流程入口保持删除，最终化与补偿链保持冻结。"""
+    """旧运行流程入口保持删除，最终化与补偿链保持冻结。"""
 
     def test_production_code_has_no_retired_run_flow_entry(self):
         offenders = [

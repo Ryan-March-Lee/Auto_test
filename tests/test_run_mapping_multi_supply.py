@@ -1,4 +1,4 @@
-"""门禁：正式运行映射的多电源集合（重构计划步骤 10）。
+"""门禁：正式运行映射的多电源集合。
 
 ``RunResourceMapping`` 的电源段是集合 ``instruments.power_supplies``，不再读取旧单数结构。
 本文件固定三件事：
@@ -239,7 +239,7 @@ class MultiSupplyMappingTests(unittest.TestCase):
         self.assertIn("dut_power_channels[1].channel", paths)
 
     def test_duplicate_supply_role_is_no_longer_rejected(self):
-        """步骤 5：通道不再按角色寻址，两台电源写同一个角色不再有意义。"""
+        """通道不再按角色寻址，两台电源写同一个角色不再有意义。"""
         data = two_supply_mapping()
         data["dut_power_channels"][1]["role"] = "gate"
 

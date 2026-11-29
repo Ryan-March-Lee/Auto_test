@@ -132,8 +132,8 @@ SIMULATION_CONFIGS_DIRNAME = "configs"
 class MockDataPathError(ConfigurationError):
     """Mock 数据路径契约失败：未知阶段、非法文件名或文件缺失。
 
-    归入配置类异常（同时保留 :class:`ValueError` 基类），使步骤 8 的回放 worker
-    与 :class:`application.dto.mock_scenario.MockScenarioError` 使用同一错误类别。
+    归入配置类异常（同时保留 :class:`ValueError` 基类），与
+    :class:`application.dto.mock_scenario.MockScenarioError` 使用同一错误类别。
     """
 
 
@@ -262,7 +262,7 @@ def mock_measurement_type_for_stage(stage: Union[MockStage, str]) -> str:
 
     返回值与 :class:`application.dto.measurement_results.MeasurementType` 的取值
     一一对应。路径模块只保存字符串，以免基础设施反向依赖应用层；转换成正式枚举
-    由步骤 2 的场景契约负责，取值漂移由跨层一致性用例发现。
+    由场景契约负责，取值漂移由跨层一致性用例发现。
     """
     return mock_stage_entry(stage).measurement_type
 
@@ -396,7 +396,7 @@ class MockDataPathService:
 
     服务不创建目录、不读取场景内容，也不改变正式 :class:`PathService` 的结果目录。
     场景或结果缺失由 :meth:`require_scenario_path` / :meth:`require_result_path`
-    以 :class:`MockDataPathError` 报告，方便后续回放服务在播放前失败。
+    以 :class:`MockDataPathError` 报告，方便仿真运行在进入前失败。
 
     两个 ``require_*`` 入口都在读取前解析链接，并确认 ``mock_data`` 仍在项目根目录
     内、阶段目录仍在 ``mock_data`` 内、目标仍是阶段目录的直接子文件；返回的是解析
@@ -465,7 +465,7 @@ class MockDataPathService:
     def require_scenario_path_for(self, measurement_type: str) -> Path:
         """按正式测量类型返回已存在的场景文件。
 
-        模拟会话只持有测量类型（例如 ``driver_power_mapping``），目录名
+        仿真运行只持有测量类型（例如 ``driver_power_mapping``），目录名
         （``driver_mapping``）与枚举的对应关系仍只在本模块维护；调用方不需要再
         自己拼接 ``mock_data`` 路径。
         """
@@ -491,18 +491,6 @@ class MockDataPathService:
             MOCK_READINGS_FILENAME,
             description=f"Mock {target_stage.value} 原始读数文件",
         )
-
-    def require_readings_path_for(self, measurement_type: str) -> Path:
-        """按正式测量类型返回已存在的原始读数文件。"""
-        stage = mock_stage_for_measurement_type(measurement_type)
-        return self.require_readings_path(stage)
-
-    def require_result_path_for(
-        self, measurement_type: str, filename: str
-    ) -> Path:
-        """按正式测量类型返回已存在的正式结果文件；文件名仍按纯文件名校验。"""
-        stage = mock_stage_for_measurement_type(measurement_type)
-        return self.require_result_path(stage, filename)
 
     def require_reference_path(self, reference: str) -> Path:
         """解析场景里的 ``mock_data/<stage>/<文件名>`` 校准引用并确认文件存在。

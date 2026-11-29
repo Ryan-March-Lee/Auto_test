@@ -1,4 +1,4 @@
-r"""工具契约：``tools/build_simulation_readings.py``（重构计划步骤 3）。
+r"""工具契约：``tools/build_simulation_readings.py``。
 
 验收重点：
 

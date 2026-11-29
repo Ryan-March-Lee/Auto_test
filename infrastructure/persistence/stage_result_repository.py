@@ -1,7 +1,7 @@
 """阶段结果文件仓储：把正式测量结果原子写入各自阶段目录并显式加载。
 
 本模块实现 :class:`application.ports.stage_result_repository.StageResultRepository`
-的保存与加载契约（重构计划步骤 5、6）。
+的保存与加载契约。
 
 保存侧：
 

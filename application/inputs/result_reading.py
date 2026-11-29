@@ -30,7 +30,7 @@ def build_report_result(
 
     ``configuration`` 与 ``measurement_time`` 只用于**同一运行内**的归档编排：历史
     结果的报告副本不得用它们改写已归档的配置快照或测量时间，否则报告内容会随“现在
-    的页面配置/生成时刻”漂移，无法再追溯到当时的运行（重构计划步骤 8）。
+    的页面配置/生成时刻”漂移，无法再追溯到当时的运行。
     """
     result = require_formal_result(result)
     updates: dict[str, Any] = {}

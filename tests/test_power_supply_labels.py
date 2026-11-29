@@ -1,4 +1,4 @@
-"""单元测试：设备短标签生成器（重构计划步骤 2）。
+"""单元测试：设备短标签生成器。
 
 规则来源是短标签规则（``domain.instruments.labels`` 的模块文档）：
 归一化、前缀提取、末四位与冲突扩展。短标签对所有登记设备生效（电源同时把它当
@@ -276,7 +276,7 @@ class ContractFixtureTests(unittest.TestCase):
 
 
 class PurityTests(unittest.TestCase):
-    """步骤 2 的执行策略：纯 Python，不依赖 Qt、文件系统或网络。"""
+    """纯 Python，不依赖 Qt、文件系统或网络。"""
 
     ALLOWED_IMPORTS = {
         "__future__",

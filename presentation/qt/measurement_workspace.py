@@ -98,8 +98,8 @@ def mode_text(driver_enabled: bool | None, *, simulation: bool = False) -> str:
     """把驱动模式折成状态簇与徽标共用的唯一文案。
 
     ``None`` 表示还没有选择测试模式（欢迎页或刚返回欢迎页）；``True`` / ``False``
-    分别表示有驱放测试与无驱放测试。``simulation=True`` 表示当前是 Mock 模拟会话，
-    徽标优先显示“Mock 模拟模式”，避免把模拟状态误读成真实仪器连接。这是纯展示
+    分别表示有驱放测试与无驱放测试。``simulation=True`` 表示当前是仿真运行，
+    徽标优先显示“仿真运行”，避免把仿真状态误读成真实仪器连接。这是纯展示
     格式，不读取配置，也不决定页面状态。
     """
     if driver_enabled is not None and not isinstance(driver_enabled, bool):

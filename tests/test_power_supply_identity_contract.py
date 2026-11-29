@@ -1,4 +1,4 @@
-"""门禁：电源设备身份与配置数据契约（重构计划步骤 1）。
+"""门禁：电源设备身份与配置数据契约。
 
 本文件是这份数据契约的可执行版本，与 `tests/fixtures/power_supply_identity/` 里的样例一一
 对应。它校验样例数据是否自洽，并守住两条边界：样例与生产代码都不许重新依赖固定槽位
@@ -461,7 +461,7 @@ class TargetConfigurationContractTests(unittest.TestCase):
 
 
 class NoFixedSlotDependencyTests(unittest.TestCase):
-    """门禁：生产代码不再依赖固定槽位（重构计划步骤 15）。
+    """门禁：生产代码不再依赖固定槽位。
 
     旧槽位不再被读取或识别；生产代码也不得再写 ``PS1..PS4``，不得拿序号拼电源键：新增
     第 5 台电源只按 ``supply_id`` 落键，不需要改任何常量。门禁覆盖写死的槽位名与按序号拼接

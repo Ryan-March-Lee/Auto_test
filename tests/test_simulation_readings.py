@@ -1,4 +1,4 @@
-r"""契约：``application/dto/simulation_readings.py``（重构计划步骤 2）。
+r"""契约：``application/dto/simulation_readings.py``。
 
 覆盖 ``readings.json`` 的严格解析：顶层与嵌套字段、数值有限性、线损有序序列、
 驱动/主功放按频点的功率记录点、通道集合一致性，以及频率网格与冻结配置的逐点
@@ -24,7 +24,6 @@ from application.dto.simulation_readings import (
     SimulationDriverMappingPayload,
     SimulationReadings,
     SimulationReadingsError,
-    simulation_readings_from_document,
 )
 from application.errors import ConfigurationError
 from domain.measurement.values import Frequency
@@ -123,19 +122,19 @@ def _amplifier_document():
 
 
 def _parse_cable_loss(document=None, **kwargs):
-    return simulation_readings_from_document(
+    return SimulationReadings.from_document(
         _cable_loss_document() if document is None else document, **kwargs
     )
 
 
 def _parse_driver(document=None, **kwargs):
-    return simulation_readings_from_document(
+    return SimulationReadings.from_document(
         _driver_document() if document is None else document, **kwargs
     )
 
 
 def _parse_amplifier(document=None, **kwargs):
-    return simulation_readings_from_document(
+    return SimulationReadings.from_document(
         _amplifier_document() if document is None else document, **kwargs
     )
 
@@ -246,7 +245,7 @@ class TopLevelValidationTests(unittest.TestCase):
         for document in (None, [], "text", 3):
             with self.subTest(document=document):
                 with self.assertRaises(SimulationReadingsError):
-                    simulation_readings_from_document(document)
+                    SimulationReadings.from_document(document)
 
     def test_measurement_type_must_match_the_payload_shape(self):
         document = _cable_loss_document()
@@ -265,7 +264,7 @@ class TopLevelValidationTests(unittest.TestCase):
     def test_unknown_measurement_type_is_rejected(self):
         document = _cable_loss_document() | {"measurement_type": "unknown"}
         with self.assertRaises(SimulationReadingsError) as raised:
-            simulation_readings_from_document(document)
+            SimulationReadings.from_document(document)
         self.assertIn("measurement_type", str(raised.exception))
 
 
@@ -644,7 +643,7 @@ class RepositoryDataTests(unittest.TestCase):
                         stage.value
                     ),
                 )
-                readings = simulation_readings_from_document(
+                readings = SimulationReadings.from_document(
                     document,
                     expected_measurement_type=measurement_type_for_stage(
                         stage.value

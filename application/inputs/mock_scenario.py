@@ -1,9 +1,9 @@
-"""Mock 场景文件读取入口：一次读取、一次校验，失败发生在回放之前。
+"""Mock 场景文件读取入口：一次读取、一次校验。
 
 读取器只负责“文件 → JSON → :class:`MockScenario`”的边界转换；路径越界与文件缺失
 中的目录边界仍由 :class:`infrastructure.filesystem.paths.MockDataPathService` 在
 调用前确认。任何读取、解码或结构错误都翻译成
-:class:`application.dto.mock_scenario.MockScenarioError`，回放线程不需要自己判断
+:class:`application.dto.mock_scenario.MockScenarioError`，调用方不需要自己判断
 JSON 细节。
 """
 
@@ -28,7 +28,7 @@ def load_mock_scenario(
     """读取并校验一个 ``scenario.json``。
 
     ``expected_measurement_type`` 省略时只校验场景自身；给出时场景的
-    ``measurement_type`` 必须与之一致，否则拒绝交给回放器。
+    ``measurement_type`` 必须与之一致，否则拒绝交给读数生成器。
     """
     candidate = Path(path)
     try:

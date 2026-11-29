@@ -27,7 +27,7 @@ def load_mock_result(
 ) -> MeasurementResult:
     """读取并校验一份 Mock 正式结果文件。
 
-    ``expected_measurement_type`` 由模拟会话给出该阶段应当展示的测量类型；类型不一致
+    ``expected_measurement_type`` 由仿真运行给出该阶段应当展示的测量类型；类型不一致
     时不把结果交给页面，避免把线损结果当成主功放结果展示。
     """
     candidate = Path(path)

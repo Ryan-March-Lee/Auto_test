@@ -3,8 +3,8 @@
 本模块实现 :class:`application.ports.result_artifacts.ResultArtifactGeneratorPort`，
 是应用层 ``analysis`` 能力的唯一出口（``application`` 不得导入 ``analysis``）：
 
-- :class:`CsvArtifactGenerator` 生成 CSV 交付产物（重构计划步骤 4）；
-- :class:`ReportArtifactGenerator` 生成测试报告交付产物（重构计划步骤 5）；
+- :class:`CsvArtifactGenerator` 生成 CSV 交付产物；
+- :class:`ReportArtifactGenerator` 生成测试报告交付产物；
 - :class:`ArchiveArtifactGenerator` 把两者组合成自动归档使用的唯一生成入口。
 
 三个实现共享同一套输入/输出边界：
@@ -243,7 +243,7 @@ class _RegisteredResultGenerator:
 
 
 class CsvArtifactGenerator(_RegisteredResultGenerator):
-    """主功放 CSV 交付产物的生成端口实现（重构计划步骤 4）。"""
+    """主功放 CSV 交付产物的生成端口实现。"""
 
     kind_label = "CSV"
     supported_kinds = frozenset({ArtifactKind.CSV})
@@ -263,7 +263,7 @@ class CsvArtifactGenerator(_RegisteredResultGenerator):
 
 
 class ReportArtifactGenerator(_RegisteredResultGenerator):
-    """主功放测试报告产物的生成端口实现（重构计划步骤 5）。"""
+    """主功放测试报告产物的生成端口实现。"""
 
     kind_label = "报告"
     supported_kinds = frozenset({ArtifactKind.REPORT})

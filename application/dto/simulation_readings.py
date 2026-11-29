@@ -921,20 +921,6 @@ def _require_matching_grid(
             )
 
 
-def simulation_readings_from_document(
-    document: Any,
-    *,
-    expected_measurement_type: MeasurementType | str | None = None,
-    expected_frequencies_ghz: Sequence[Any] | None = None,
-) -> SimulationReadings:
-    """模块级解析入口；与 :meth:`SimulationReadings.from_document` 等价。"""
-    return SimulationReadings.from_document(
-        document,
-        expected_measurement_type=expected_measurement_type,
-        expected_frequencies_ghz=expected_frequencies_ghz,
-    )
-
-
 __all__ = [
     "SIMULATION_FREQUENCY_TOLERANCE_GHZ",
     "SIMULATION_READINGS_KIND",
@@ -953,5 +939,4 @@ __all__ = [
     "SimulationReadingsError",
     "SimulationReadingsPayload",
     "SimulationReadingsSource",
-    "simulation_readings_from_document",
 ]

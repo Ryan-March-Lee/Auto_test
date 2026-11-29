@@ -1,6 +1,6 @@
-"""阶段三：无 GUI 的真实用例验证（重构计划步骤 10～14）。
+"""无 GUI 的真实用例验证：仿真运行整条链路。
 
-测试按重构计划的三条约束组链：
+测试按三条约束组链：
 
 - 只替换``MeasurementInstrumentPort`` 的读数，时钟用 ``sleep_fn`` 快进；
   用例、服务、阶段记录、manifest、归档与部分结果保存全部是正式代码；
@@ -11,11 +11,11 @@
 
 覆盖验收：
 
-- 步骤 10：临时根目录创建真实 ``PreparedRun``、阶段仓库与归档服务；
-- 步骤 11：线损用例逐点对照打包正式结果与场景实时事件，停止后保存部分结果；
-- 步骤 12：驱动映射 31 个目标、每频点 33 次探测，严格模式只用记录点；
-- 步骤 13：主功放 27～29 点/频点，压缩点与打包结果一致，CSV/报告生成；
-- 步骤 14：线损 → 驱动映射 → 主功放连续运行，raw 不变、按新校准重算。
+- 夹具：临时根目录创建真实 ``PreparedRun``、阶段仓库与归档服务；
+- 线损：逐点对照打包正式结果与场景实时事件，停止后保存部分结果；
+- 驱动映射：31 个目标、每频点 33 次探测，严格模式只用记录点；
+- 主功放：27～29 点/频点，压缩点与打包结果一致，CSV/报告生成；
+- 全链路：线损 → 驱动映射 → 主功放连续运行，raw 不变、按新校准重算。
 """
 
 import bisect
@@ -148,7 +148,7 @@ class _EventRecorder:
 
 
 class SimulationChainTestCase(unittest.TestCase):
-    """步骤 10 夹具：临时仿真根里的真实运行、阶段仓库和归档服务。"""
+    """夹具：临时仿真根里的真实运行、阶段仓库和归档服务。"""
 
     def setUp(self):
         self._temporary = tempfile.TemporaryDirectory()
@@ -179,8 +179,8 @@ class SimulationChainTestCase(unittest.TestCase):
     def _load_readings(self):
         readings = {}
         for stage in MEASUREMENT_STAGES:
-            path = DEFAULT_MOCK_DATA_PATHS.require_readings_path_for(
-                stage.measurement_type
+            path = DEFAULT_MOCK_DATA_PATHS.require_readings_path(
+                _mock_stage(stage)
             )
             document = json.loads(path.read_text(encoding="utf-8"))
             readings[stage.measurement_type] = SimulationReadings.from_document(
@@ -549,7 +549,7 @@ class SimulationChainTestCase(unittest.TestCase):
 
 
 class SimulationChainFixtureTests(SimulationChainTestCase):
-    """步骤 10：夹具本身的可验收性。"""
+    """夹具本身的可验收性。"""
 
     def test_run_layout_matches_the_simulation_root_contract(self):
         prepared = self.new_run()
@@ -583,7 +583,7 @@ class SimulationChainFixtureTests(SimulationChainTestCase):
 
 
 class CableLossSimulationChainTests(SimulationChainTestCase):
-    """步骤 11：线损用例 + 回放端口的无 GUI 对照。"""
+    """线损用例 + 仿真端口的无 GUI 对照。"""
 
     def test_cable_loss_reproduces_packaged_result_and_realtime_events(self):
         prepared = self.new_run()
@@ -668,7 +668,7 @@ class CableLossSimulationChainTests(SimulationChainTestCase):
 
 
 class DriverMappingSimulationChainTests(SimulationChainTestCase):
-    """步骤 12：驱动映射用例在严格模式下逐点对照。"""
+    """驱动映射用例在严格模式下逐点对照。"""
 
     def test_driver_mapping_strict_replay_matches_packaged_grid(self):
         prepared = self.new_run()
@@ -819,7 +819,7 @@ class DriverMappingSimulationChainTests(SimulationChainTestCase):
 
 
 class AmplifierSimulationChainTests(SimulationChainTestCase):
-    """步骤 13：主功放用例在严格模式下逐点对照。"""
+    """主功放用例在严格模式下逐点对照。"""
 
     def test_amplifier_strict_replay_matches_packaged_metrics_and_archives(self):
         prepared = self.new_run()
@@ -1004,7 +1004,7 @@ class AmplifierSimulationChainTests(SimulationChainTestCase):
 
 
 class FullSimulationChainTests(SimulationChainTestCase):
-    """步骤 14：线损 → 驱动映射 → 主功放连续运行与重算。"""
+    """线损 → 驱动映射 → 主功放连续运行与重算。"""
 
     def test_full_chain_uses_new_calibration_and_recomputes_from_raw(self):
         prepared = self.new_run()

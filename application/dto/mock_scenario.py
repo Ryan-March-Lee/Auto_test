@@ -1,8 +1,8 @@
 """Mock 场景的纯 Python 契约：阶段、事件、完成语义与配置摘要。
 
-本模块定义 ``mock_data/<stage>/scenario.json`` 的唯一读取形状。回放器、配置匹配器和
+本模块定义 ``mock_data/<stage>/scenario.json`` 的唯一读取形状。读数生成器、配置匹配器和
 界面适配都消费这里的数据对象，不直接读取 JSON 字典；读取与解析入口见
-:mod:`application.inputs.mock_scenario`。契约只描述“回放需要看到什么”，不启动线程、
+:mod:`application.inputs.mock_scenario`。契约只描述“场景记录了哪些事件”，不启动线程、
 不读取正式结果文件、不判断 Mock 路径边界（由
 :mod:`infrastructure.filesystem.paths` 负责）。
 
@@ -91,7 +91,7 @@ class MockScenarioError(ConfigurationError):
 
 
 class MockEventType(str, Enum):
-    """阶段内回放事件的语义；对应 README 中数据文件的 ``type``。"""
+    """阶段内事件的语义；对应 README 中数据文件的 ``type``。"""
 
     MESSAGE = "message"
     PROGRESS = "progress"
@@ -341,7 +341,7 @@ class MockPowerScanPlan:
 class MockSourceConfig:
     """Mock 数据对应的配置事实摘要。
 
-    显式字段只覆盖回放识别需要比较的事实；``document`` 保留完整摘要（冻结），
+    显式字段只覆盖配置匹配需要比较的事实；``document`` 保留完整摘要（冻结），
     供审计和后续步骤取用校准结果文件名、电源通道等未纳入匹配的字段。
     """
 
@@ -522,7 +522,7 @@ class MockRunInfo:
 
 @dataclass(frozen=True)
 class MockScenarioEvent:
-    """阶段内单个回放事件；``at_ms`` 只用于校验顺序，不控制首期播放速度。"""
+    """阶段内单个事件；``at_ms`` 只用于校验顺序，不控制任何播放速度。"""
 
     at_ms: int
 
@@ -649,7 +649,7 @@ class MockUserConfirmPhaseStart(MockPhaseStart):
 
 @dataclass(frozen=True)
 class MockPhase:
-    """按顺序执行的回放阶段。"""
+    """场景里的一个测量阶段。"""
 
     name: str
     title: str
@@ -775,7 +775,7 @@ _COMPLETION_RANK = {
 
 @dataclass(frozen=True)
 class MockScenario:
-    """一次 Mock 回放的完整只读描述。"""
+    """一份 Mock 场景的完整只读描述。"""
 
     kind: ClassVar[str] = MOCK_SCENARIO_KIND
 
@@ -1186,7 +1186,7 @@ def mock_scenario_from_document(
     """校验一个已解析的 JSON 文档并返回 :class:`MockScenario`。
 
     ``expected_measurement_type`` 由调用方给出该场景应当服务的测量类型（通常来自
-    阶段索引）。类型一致后场景才会交给回放器，避免把线损场景放进驱动映射页面。
+    阶段索引）。类型一致后场景才会交给读数生成器，避免把线损场景当成驱动映射场景。
     """
     root = _require_object(
         document,

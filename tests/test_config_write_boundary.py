@@ -1,4 +1,4 @@
-"""门禁：正式用户配置只有一个写入入口（重构计划步骤 3）。
+"""门禁：正式用户配置只有一个写入入口。
 
 配置 JSON 的生产写入点盘点后只剩四类用途，本文件把它们各自钉死：
 
@@ -83,7 +83,7 @@ OFFICIAL_CONFIGURATION_FORMAT_SITE = (
     "JsonConfigurationRepository.save_document",
 )
 # 结果 JSON 明细写入复用同样的缩进/非 ASCII 策略，但写的是测量结果文档，与用户配置无关；
-# 结果格式的收敛不属于本步骤，因此单独登记为已知声明点而不是放宽断言。
+# 结果格式的收敛不属于本门禁，因此单独登记为已知声明点而不是放宽断言。
 RESULT_DOCUMENT_FORMAT_SITES = {
     ("infrastructure/persistence/json_result_repository.py", "save_json_result"),
 }
@@ -105,7 +105,7 @@ FILE_WRITE_TRACES = {
 }
 
 # 写入类 API：一旦出现在生产代码里，就说明某处正在落盘。``write_text``/``write_bytes``
-# 只在载荷来自 ``json.dumps`` 时才算 JSON 写入点，其余（CSV/HTML/报告）不在本步骤范围。
+# 只在载荷来自 ``json.dumps`` 时才算 JSON 写入点，其余（CSV/HTML/报告）不在本门禁范围。
 FILE_WRITE_APIS = {
     "write_text",
     "write_bytes",

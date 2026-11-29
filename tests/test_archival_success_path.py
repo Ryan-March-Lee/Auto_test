@@ -1,6 +1,6 @@
-"""步骤 4：把自动归档（CSV 生成）接入三类测试的成功完成路径。
+"""把自动归档（CSV 生成）接入三类测试的成功完成路径。
 
-覆盖重构计划「步骤 4：把 CSV 生成接入成功完成路径」的接线口径：
+覆盖把 CSV 生成接入成功完成路径的接线口径：
 
 - 主功放阶段 ``complete()`` + ``complete_run()`` 都成功后自动归档，CSV 出现在运行目录
   ``artifacts/`` 的约定位置，路径登记在归档结果与 manifest 中；
@@ -383,7 +383,7 @@ class SuccessPathArchivalTests(unittest.TestCase):
         csv_text = self._csv_file().read_text(encoding="utf-8-sig")
         self.assertIn(RUN_ID, csv_text)
         self.assertIn("amplifier", csv_text)
-        # 完整成功同时产出测试报告（计划步骤 5）：所有适用产物完成后归档才算完成。
+        # 完整成功同时产出测试报告：所有适用产物完成后归档才算完成。
         self.assertIs(outcome.report.status, ArtifactStatus.COMPLETED)
         self.assertEqual(outcome.report.path, REPORT_PATH)
         self.assertTrue(self._report_file().is_file())
@@ -640,7 +640,7 @@ class CompositionWiringTests(unittest.TestCase):
         self.assertIsInstance(amplifier_case.archival_service, ResultArchivalService)
         result = amplifier_case.measure_all_frequencies()
 
-        # 步骤 20：正式结果与交付产物在同一阶段目录，运行目录只保留引用。
+        # 正式结果与交付产物在同一阶段目录，运行目录只保留引用。
         stage_path = Path(result.result_reference["archive_path"])
         self.assertTrue(stage_path.is_file())
         self.assertEqual(stage_path.parent.name, MeasurementStage.AMPLIFIER.value)
@@ -666,7 +666,7 @@ class CompositionWiringTests(unittest.TestCase):
         self.assertEqual(manifest.stage(STAGE_AMPLIFIER).status, StageStatus.COMPLETED)
 
     def test_composition_report_locator_finds_the_stage_report_without_run_page(self):
-        """步骤 20：数据可视化按阶段结果直接打开同目录报告，不依赖历史运行页。"""
+        """数据可视化按阶段结果直接打开同目录报告，不依赖历史运行页。"""
         from app.gui_runtime import (
             create_amplifier_measurement,
             create_cable_loss_measurement,
@@ -737,7 +737,7 @@ class CompositionWiringTests(unittest.TestCase):
         )
 
     def test_artifact_generation_failure_keeps_the_formal_result(self):
-        """步骤 20：CSV/报告是可选派生物，生成失败不改变正式 JSON、阶段或运行状态。"""
+        """CSV/报告是可选派生物，生成失败不改变正式 JSON、阶段或运行状态。"""
         from app.gui_runtime import (
             create_amplifier_measurement,
             create_cable_loss_measurement,

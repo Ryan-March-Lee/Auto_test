@@ -14,7 +14,7 @@
 
 端口是**运行级 router**：一次仿真运行只创建一个端口，构造时接收本次运行加载的冻结
 读数包（单个阶段或按阶段索引的多份读数），``activate(measurement_type)`` 选择对应
-读数包。生命周期与所有权（见 ``docs/仿真运行链路分阶段重构计划.md`` 第 3 节第 14 条）：
+读数包。协调器是端口的唯一所有者，worker 以 ``owns_measurement_port=False`` 使用：
 
 ```text
 控制器 begin_stage()  →  worker 工厂 activate(measurement_type)  →  worker.start()

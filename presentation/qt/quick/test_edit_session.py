@@ -231,7 +231,7 @@ class TestEditSession(QObject):
             "returnToMeasurement": self.wizard.can_return_to_measurement(),
             "finalize": self.can_finalize(),
             "cleanupRequired": cleanup,
-            "finalizeText": "重新连接仪器" if reconnect else "进入模拟会话" if self.simulation_reason else "连接仪器",
+            "finalizeText": "重新连接仪器" if reconnect else "进入仿真运行" if self.simulation_reason else "连接仪器",
             "finalizeTip": "", "status": "正在取消连接…" if cancelling else self.view_model.run_status,
             "connecting": self._finalizing, "cancelling": cancelling, "error": self._error,
             "compression": self.compression_combo.index, "attenuator": self.attenuator_combo.index,

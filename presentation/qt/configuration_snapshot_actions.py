@@ -173,7 +173,7 @@ class ConfigurationSnapshotActions:
         """
         driver_enabled = self.coordinator.amplifier_driver_mode()
         self.workspace_binding.start_session(driver_enabled)
-        # Mock 快照在加载后就是模拟模式：徽标立刻显示模拟状态，不等到“连接仪器”。
+        # Mock 快照在加载后就是仿真配置：徽标立刻显示仿真状态，不等到“连接仪器”。
         self.workspace_binding.set_simulation_mode(self.coordinator.is_mock_mode())
         self.coordinator.begin_configuration()
         supply_ids = configured_power_supply_ids(self.coordinator.config)

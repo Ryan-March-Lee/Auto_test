@@ -589,10 +589,10 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
             self.add_log_message("仪器端口未提交")
 
     def on_instrument_connected(self):
-        """连接完成：只有协调器已交出正式运行或模拟会话才进入测量区。
+        """连接完成：只有协调器已交出正式运行或仿真运行才进入测量区。
 
-        正式连接与模拟会话共用这一条交接路径，但都不自动开始测量；模拟模式只把
-        状态写成“模拟会话已就绪”，不打开任何端口。
+        正式连接与仿真运行共用这一条交接路径，但都不自动开始测量；最终入口只把
+        运行身份交给工作区，不打开任何端口。
         """
         if not self.coordinator.measurement_session_ready():
             self._restore_test_config_page()

@@ -1,6 +1,6 @@
 """仿真运行端口（``instrument/simulation_port.py``）的契约与读数测试。
 
-覆盖重构计划步骤 5～9：
+覆盖：
 
 - 端口能力、生命周期（``begin_stage`` / ``activate`` / ``end_stage`` / ``close_all``）
   与安全清理路径；
@@ -8,7 +8,7 @@
 - 端口模块的导入边界：不依赖 VISA、驱动、传输或文件读取。
 
 测试只用内存里的小型读数包，不读写 ``mock_data``，也不构造 VISA/驱动对象。
-真实数据与时序由阶段三的无 GUI 用例对照覆盖。
+真实数据与时序由无 GUI 的仿真链路用例对照覆盖。
 """
 
 import ast
@@ -164,7 +164,7 @@ def _measure_cable_loss(port, frequency):
 
 
 class SimulationPortLifecycleTests(unittest.TestCase):
-    """步骤 5：控制面、阶段生命周期与关闭语义。"""
+    """控制面、阶段生命周期与关闭语义。"""
 
     def setUp(self):
         self.readings = _cable_loss_readings()
@@ -418,7 +418,7 @@ class SimulationPortLifecycleTests(unittest.TestCase):
 
 
 class SimulationCableLossReadingTests(unittest.TestCase):
-    """步骤 6：线损按有序序列消费并校验频率。"""
+    """线损按有序序列消费并校验频率。"""
 
     def setUp(self):
         self.readings = _cable_loss_readings()
@@ -469,7 +469,7 @@ class SimulationCableLossReadingTests(unittest.TestCase):
 
 
 class SimulationDriverMappingReadingTests(unittest.TestCase):
-    """步骤 7：驱动映射按 (频率, 源功率) 查找，区间内插值、禁止外推。"""
+    """驱动映射按 (频率, 源功率) 查找，区间内插值、禁止外推。"""
 
     def setUp(self):
         self.readings = _driver_readings()
@@ -580,7 +580,7 @@ class SimulationDriverMappingReadingTests(unittest.TestCase):
 
 
 class SimulationAmplifierReadingTests(unittest.TestCase):
-    """步骤 8：主功放扫描点、V/I 绑定与插值。"""
+    """主功放扫描点、V/I 绑定与插值。"""
 
     def setUp(self):
         self.readings = _amplifier_readings()
@@ -670,7 +670,7 @@ class SimulationAmplifierReadingTests(unittest.TestCase):
 
 
 class SimulationPortSafetyCleanupTests(unittest.TestCase):
-    """步骤 9：能力、安全清理与导入边界。"""
+    """能力、安全清理与导入边界。"""
 
     def test_cleanup_closes_the_port_and_reports_every_step(self):
         port = _activated_port(

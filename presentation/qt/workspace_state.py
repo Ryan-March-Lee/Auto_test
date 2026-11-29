@@ -1,4 +1,4 @@
-"""测量工作台的阶段运行状态模型（重构计划步骤 8）。
+"""测量工作台的阶段运行状态模型。
 
 阶段条自己只保存“画什么”，运行状态由本模型按当前 run 记录：controller 的每一次
 :class:`~presentation.qt.measurement_controller_contract.ControllerState` 只折叠成一个

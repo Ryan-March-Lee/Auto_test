@@ -1,4 +1,4 @@
-"""真实窗口手动验收：仪器发现页的等待、发牌与翻牌（重构计划步骤 10）。
+"""真实窗口手动验收：仪器发现页的等待、发牌与翻牌。
 
 脚本打开一个真实的 Windows 窗口（不是 ``offscreen``），按固定场景驱动设备发现页，
 把关键帧截图、阶段序列与发牌诊断写成一份可复查的报告：
@@ -48,7 +48,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-#: 验收窗口的逻辑尺寸（计划步骤 10 指定的 1366×768）。
+#: 验收窗口的逻辑尺寸（1366×768）。
 WINDOW_WIDTH = 1366
 WINDOW_HEIGHT = 768
 #: 验收用的最小配置：不接现场配置，也不读写任何运行目录。

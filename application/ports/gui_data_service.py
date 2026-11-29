@@ -17,7 +17,7 @@ from .stage_result_repository import MeasurementStage
 
 
 # 历史结果来自两个来源：
-# - ``stage``：独立阶段目录里的正式结果（重构计划步骤 19 起的浏览主来源）；
+# - ``stage``：独立阶段目录里的正式结果（浏览主来源）；
 # - ``run``：旧运行目录里的完整正式结果文档，按只读兼容分支保留。
 # 旧全局兼容副本仍不参与历史查看。
 RESULT_SOURCE_RUN = "run"
@@ -128,7 +128,7 @@ class ResultQueryPort(Protocol):
     ) -> str | None:
         """返回阶段目录中按 ``measurement_id`` 关联的交付产物位置。
 
-        步骤 20 起 CSV 与报告与正式阶段结果同目录（``<id>.csv`` /
+        CSV 与报告与正式阶段结果同目录（``<id>.csv`` /
         ``<id>_report.html``）。实现只按阶段、测量身份与产物类型定位，不扫描目录、
         不按时间选择；文件不存在时返回 ``None``，参数非法或目标在展开符号链接后不再
         直接位于阶段目录内时抛出 ``ValueError``。页面不得退回“该运行第一份报告”。

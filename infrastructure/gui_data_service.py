@@ -4,7 +4,7 @@
 （``JsonConfigurationRepository.save_document``），由它统一套用原子 JSON 原语。保存失败
 时原配置文件保持不变，写入失败原因原样上抛，清理临时文件失败也不会顶替该原因。
 
-历史查看、导出和报告读取的是正式结果：步骤 19 起浏览主来源改为独立阶段目录，
+历史查看、导出和报告读取的是正式结果：浏览主来源是独立阶段目录，
 ``list_results()`` 直接扫描 ``test_results/cable_loss/``、``driver_mapping/``、
 ``amplifier/`` 并解析正式结果 DTO，``result_id`` 使用 ``stage::<阶段>::<measurement_id>``
 编码。旧运行目录里仍保留的完整结果文档通过只读兼容分支继续列出（``result_id`` 为
@@ -14,12 +14,12 @@
 适配器在读取边界调用唯一解析入口 ``measurement_result_from_document()``，因此上层拿到
 的一律是正式结果 DTO；不再扫描 ``test_results/`` 下的旧全局结果文件，也不提供旧历史
 回退。逐字节导出使用加载时校验过的那份字节，不会在校验之后重读可能已被替换的文件。
-步骤 20 起交付产物与阶段结果同目录：查询端口按 ``measurement_id`` 定位
+交付产物与阶段结果同目录：查询端口按 ``measurement_id`` 定位
 ``<id>.csv`` / ``<id>_report.html``，报告定位不再依赖运行目录或历史运行页面。
 
 报告只有一个适配器实现：:meth:`ResultExportAdapter.export_report`。它把归档结果交给
 ``build_report_result()`` 后再渲染，因此不存在第二个“页面配置 + 生成时刻”的报告入口
-（重构计划步骤 8 删除的 ``ReportAdapter``）。
+（已删除的 ``ReportAdapter``）。
 """
 
 from __future__ import annotations
@@ -124,7 +124,7 @@ def _decode_stage_result_id(
 
 
 def _stage_directory(paths: PathService, stage: MeasurementStage) -> Path:
-    """返回阶段正式结果目录；产物与正式结果同目录（步骤 20）。"""
+    """返回阶段正式结果目录；产物与正式结果同目录。"""
     directories = {
         MeasurementStage.CABLE_LOSS: paths.cable_loss_results_dir,
         MeasurementStage.DRIVER_MAPPING: paths.driver_mapping_results_dir,
@@ -528,7 +528,7 @@ class ResultQueryAdapter:
     def _measurement_result(self, document: Mapping[str, Any]) -> MeasurementResult:
         """把运行目录登记的结果文档解析为正式结果 DTO。
 
-        运行目录里可能只是阶段结果引用（步骤 7 起的阶段正式结果）：此时按引用中的
+        运行目录里可能只是阶段结果引用（阶段正式结果）：此时按引用中的
         阶段、路径与校验值读取阶段目录里的权威结果，列表和导出因此看到同一份已校验
         的正式 DTO。引用不是正式结果文档时仍按原路径解析，保持旧运行目录的读取语义。
         """
@@ -583,8 +583,7 @@ class ResultExportAdapter:
 
         报告内容只来自**归档结果**：配置快照、测量时间与来源文件名都按结果契约读取。
         适配器既不接收“当前配置”，也不写入生成时刻，因此历史结果的报告副本与自动归档
-        写回运行目录的报告使用同一份结果事实，可以追溯到明确的 ``run_id`` 与结果标识
-        （重构计划步骤 8）。
+        写回运行目录的报告使用同一份结果事实，可以追溯到明确的 ``run_id`` 与结果标识。
         """
         loaded = self.query.load(result_id)
         report_result = build_report_result(

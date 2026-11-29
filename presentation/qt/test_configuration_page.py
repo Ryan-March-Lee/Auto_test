@@ -147,7 +147,7 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         # 1.0 编辑文档（或其他不可写版本）只读：禁用参数与保存/最终入口，保留回退入口。
         self.read_only_reason: str | None = None
         self._read_only_enabled: dict[QWidget, bool] = {}
-        # Mock 模拟配置：参数与保存锁定，但保留最终入口用于“进入模拟会话”。
+        # Mock 仿真配置：参数与保存锁定，但保留最终入口用于“进入仿真运行”。
         self._simulation_mode = False
         self._simulation_locked_enabled: dict[QWidget, bool] = {}
         # 最终动作进行中：页面不接受重复提交，参数与回退入口都禁用，直到窗口把结果交回。
@@ -257,8 +257,8 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         self.read_only_notice.setWordWrap(True)
         self.read_only_notice.setVisible(False)
         page_column.addWidget(self.read_only_notice, 0, 0, 1, 2)
-        # Mock 模拟配置只在参数区上方说明“参数固定、不会连接真机”，仍允许点击
-        # “连接仪器”进入模拟会话；它与版本只读是两种独立原因。
+        # Mock 仿真配置只在参数区上方说明“参数固定、不会连接真机”，仍允许点击
+        # “连接仪器”进入仿真运行；它与版本只读是两种独立原因。
         self.simulation_notice = QLabel()
         self.simulation_notice.setObjectName("configurationSimulationNotice")
         self.simulation_notice.setProperty("tone", "info")
@@ -839,10 +839,10 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
             self.finalize_run_requested.emit()
 
     def set_simulation_mode(self, active: bool, reason: str | None = None) -> None:
-        """Mock 模拟模式：锁定参数与保存，但保留“连接仪器”进入模拟会话。
+        """Mock 仿真模式：锁定参数与保存，但保留“连接仪器”进入仿真运行。
 
-        模拟配置不要求用户编辑，也不允许保存或连接真实仪器；最终入口仍是本页唯一
-        的“进入模拟会话”确认动作，因此不能被 ``set_read_only`` 一起禁用。原因文
+        仿真配置不要求用户编辑，也不允许保存或连接真实仪器；最终入口仍是本页唯一
+        的“进入仿真运行”确认动作，因此不能被 ``set_read_only`` 一起禁用。原因文
         案由协调器给出，页面只负责展示与控件可用性。
         """
         active = bool(active)

@@ -1,6 +1,6 @@
-"""步骤 4：主功放 CSV 交付产物的自动生成测试。
+"""主功放 CSV 交付产物的自动生成测试。
 
-覆盖重构计划「步骤 4：把 CSV 生成接入成功完成路径」的验收口径：
+覆盖把 CSV 生成接入成功完成路径的验收口径：
 
 - 成功运行结束后 CSV 自动落在运行目录 ``artifacts/`` 的约定位置，路径登记在归档结果与
   manifest 中，校验值与实际文件一致；
@@ -251,7 +251,7 @@ class CsvArtifactGeneratorTests(RunDirectoryFixture):
             )
 
     def test_csv_generator_rejects_the_report_kind(self):
-        """CSV 适配器只生成 CSV；报告由 ReportArtifactGenerator 负责（步骤 5）。"""
+        """CSV 适配器只生成 CSV；报告由 ReportArtifactGenerator 负责。"""
         self._complete_cable_loss()
         self._complete_amplifier()
 
@@ -400,7 +400,7 @@ class ArchivalCsvIntegrationTests(RunDirectoryFixture):
 
         self.assertIs(outcome.csv.status, ArtifactStatus.COMPLETED)
         self.assertEqual(outcome.csv.path, CSV_PATH)
-        # 报告生成在计划步骤 5 接入：端口未声明时不伪造失败，保持 pending。
+        # 报告生成不归本适配器：端口未声明时不伪造失败，保持 pending。
         self.assertIs(outcome.report.status, ArtifactStatus.PENDING)
         self.assertIs(outcome.archive_status, ArchivalStatus.PENDING)
 

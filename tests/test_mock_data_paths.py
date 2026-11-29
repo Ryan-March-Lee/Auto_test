@@ -516,30 +516,20 @@ class MockDataPathServiceTests(unittest.TestCase):
 
 
 class MockMeasurementTypePathTests(unittest.TestCase):
-    """模拟会话按正式测量类型取路径，不自行拼接阶段目录名。"""
+    """仿真运行按正式测量类型取路径，不自行拼接阶段目录名。"""
 
     def setUp(self):
         self.paths = MockDataPathService(PROJECT_ROOT)
 
-    def test_scenario_and_result_paths_resolve_by_formal_measurement_type(self):
-        for measurement_type, filename in (
-            (MeasurementType.CABLE_LOSS.value, MOCK_RESULT_FILES[MockStage.CABLE_LOSS]),
-            (
-                MeasurementType.DRIVER_POWER_MAPPING.value,
-                MOCK_RESULT_FILES[MockStage.DRIVER_MAPPING],
-            ),
-            (
-                MeasurementType.AMPLIFIER.value,
-                MOCK_RESULT_FILES[MockStage.AMPLIFIER],
-            ),
+    def test_scenario_paths_resolve_by_formal_measurement_type(self):
+        for measurement_type in (
+            MeasurementType.CABLE_LOSS.value,
+            MeasurementType.DRIVER_POWER_MAPPING.value,
+            MeasurementType.AMPLIFIER.value,
         ):
             with self.subTest(measurement_type=measurement_type):
                 scenario = self.paths.require_scenario_path_for(measurement_type)
-                result = self.paths.require_result_path_for(
-                    measurement_type, filename
-                )
                 self.assertTrue(scenario.is_file())
-                self.assertTrue(result.is_file())
         self.assertEqual(
             self.paths.require_scenario_path_for("driver_power_mapping").parent.name,
             "driver_mapping",
@@ -548,25 +538,6 @@ class MockMeasurementTypePathTests(unittest.TestCase):
     def test_unknown_measurement_type_has_a_readable_error(self):
         with self.assertRaises(MockDataPathError):
             self.paths.require_scenario_path_for("not_a_measurement")
-
-    def test_readings_paths_resolve_by_formal_measurement_type(self):
-        for measurement_type in (
-            MeasurementType.CABLE_LOSS.value,
-            MeasurementType.DRIVER_POWER_MAPPING.value,
-            MeasurementType.AMPLIFIER.value,
-        ):
-            with self.subTest(measurement_type=measurement_type):
-                readings = self.paths.require_readings_path_for(measurement_type)
-                self.assertTrue(readings.is_file())
-                self.assertEqual(readings.name, "readings.json")
-        self.assertEqual(
-            self.paths.require_readings_path_for(
-                "driver_power_mapping"
-            ).parent.name,
-            "driver_mapping",
-        )
-        with self.assertRaises(MockDataPathError):
-            self.paths.require_readings_path_for("not_a_measurement")
 
     def test_calibration_reference_resolves_inside_its_stage(self):
         reference = (

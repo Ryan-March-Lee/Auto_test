@@ -55,6 +55,14 @@ Item {
             radius: 6
             border.color: effect.tokens.primary
             color: t < 0.35 ? effect.tokens.primary_soft : effect.tokens.surface
+            Image {
+                anchors.fill: parent
+                anchors.margins: 5
+                source: card.modelData.picture ?? ""
+                fillMode: Image.PreserveAspectFit
+                visible: source.toString().length > 0
+                opacity: Math.max(0, card.t)
+            }
             Text {
                 anchors.centerIn: parent
                 color: effect.tokens.text
@@ -62,6 +70,8 @@ Item {
                 textFormat: Text.PlainText
                 font.bold: true
                 opacity: card.t
+                style: Text.Outline
+                styleColor: effect.tokens.surface
             }
         }
     }

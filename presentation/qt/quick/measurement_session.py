@@ -13,7 +13,14 @@ from domain.measurement.values import Frequency
 from ..archival_page import ArchivalPageMixin
 from ..cable_loss_projection import CABLE_LABELS, CableLossProjection, cable_loss_rows
 from ..history_view_model import result_plot_series
-from ..measurement_console import CheckState, ConsoleCheck, archive_check, input_check, run_started_text, wiring_check
+from ..measurement_console import (
+    CheckState,
+    ConsoleCheck,
+    archive_check,
+    input_check,
+    run_started_text,
+    wiring_check,
+)
 from ..measurement_controls import MeasurementAction, MeasurementControlPresenter
 from ..measurement_start_facade import MeasurementStartFacade, StartMeasurementRequest
 from ..measurement_state import MeasurementKind, MeasurementStatus, StageResultSelection
@@ -72,21 +79,32 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
     def input_checks(self):
         return ()
 
+    def update_activity(self, active):
+        result = getattr(self, "_result", None)
+        if result is None or result.get("active") == active:
+            return
+        self._result = {**result, "active": active}
+        self.resultChanged.emit()
+
     @Property("QVariantMap", notify=consoleChanged)
     def console(self):
         coordinator = self.workspace.coordinator
         run_id = coordinator.current_run_id()
         directory = self._archival_directory(run_id)
+        archive_configured = self._archival_location_provider is not None
         ready = coordinator.measurement_session_ready()
-        block = self.workspace.stage_start_reason(self.kind)
         checks = (
-            ConsoleCheck("执行会话", CheckState.READY if ready else CheckState.WAITING,
-                         "已就绪" if ready else coordinator.run_status_text()),
-            *((ConsoleCheck("开始测量", CheckState.WAITING, block),) if ready and block else ()),
-            *self.input_checks(), wiring_check(), archive_check(directory, configured=True),
+            ConsoleCheck(
+                "执行会话",
+                CheckState.READY if ready else CheckState.WAITING,
+                "已就绪" if ready else coordinator.run_status_text(),
+            ),
+            *self.input_checks(), wiring_check(),
+            archive_check(directory, configured=archive_configured),
         )
         return {"runId": run_id or "", "started": run_started_text(run_id) or "",
-                "directory": directory or "", "checks": [
+                "directory": directory or "", "archiveConfigured": archive_configured,
+                "checks": [
                     {"label": item.label, "state": item.state.value, "detail": item.detail} for item in checks
                 ]}
 
@@ -430,6 +448,8 @@ class CableLossSession(MeasurementSession):
         self._result = {
             "frequencies": frequencies,
             "current": current.frequency if current else 0.0,
+            "active": (self.workspace.controller.state.kind is self.kind
+                       and self.workspace.controller.state.is_active),
             "summary": self._points.summary(),
             "source": self._source,
             "columns": [], "rows": [], "browsing": self._selected_frequency is not None,
@@ -439,10 +459,17 @@ class CableLossSession(MeasurementSession):
                 for index, label in enumerate(CABLE_LABELS, 1)
             ],
             "overview": [
-                {"label": label, "value": " / ".join(
-                    f"{value:.3f}" if value is not None else "—"
-                    for value in (stats.maximum, stats.minimum, stats.average)
-                )} for label, stats in zip(CABLE_LABELS, self._points.stats(), strict=True)
+                {
+                    "label": label,
+                    "value": " / ".join(
+                        f"{value:.3f}" if value is not None else "—"
+                        for value in (stats.maximum, stats.minimum, stats.average)
+                    ),
+                    "maximum": f"{stats.maximum:.3f}" if stats.maximum is not None else "—",
+                    "minimum": f"{stats.minimum:.3f}" if stats.minimum is not None else "—",
+                    "average": f"{stats.average:.3f}" if stats.average is not None else "—",
+                }
+                for label, stats in zip(CABLE_LABELS, self._points.stats(), strict=True)
             ],
         }
         self.workspace.rail.set_summary(self.kind.value, frequency_headline(len(points)) if points else "")
@@ -469,6 +496,7 @@ class CalibratedSession(MeasurementSession):
         self._buffer = RealtimeMeasurementBuffer()
         self._plot = QuickPlot(kind.value, self, panels)
         self._result = {"overview": [], "metrics": [], "frequencies": [], "current": 0.0,
+                        "active": False,
                         "summary": "", "source": "", "columns": [], "rows": [], "browsing": False}
         self._result_timer = QTimer(self, singleShot=True, interval=QuickPlot.DRAW_INTERVAL_MS)
         self._result_timer.timeout.connect(self.flush_results)
@@ -550,6 +578,8 @@ class CalibratedSession(MeasurementSession):
         self.workspace.rail.set_summary(self.kind.value, headline)
         self._result = {
             "frequencies": frequencies, "current": record.get("frequency", 0.0),
+            "active": (self.workspace.controller.state.kind is self.kind
+                       and self.workspace.controller.state.is_active),
             "metrics": metrics, "overview": [], "summary": headline, "source": "",
             "columns": [f"{label} ({unit})" for _, label, unit in columns],
             "rows": rows, "browsing": self._buffer.user_browsing,

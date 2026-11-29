@@ -1,6 +1,10 @@
 """Publish the rack board's placement state to Qt Quick."""
 
-from PySide6.QtCore import QObject, Property, Signal, Slot
+from pathlib import Path
+
+from PySide6.QtCore import QObject, Property, Signal, Slot, QUrl
+
+from ..device_cards import instrument_picture_path
 
 class RackBinding(QObject):
     changed = Signal()
@@ -36,6 +40,13 @@ class RackBinding(QObject):
         supplies = page.power_supply_ids()
         occupants = {index: key for key, index in slots.items()}
         entries = page.board.rack_entries()
+        signal = next((entry for entry in entries if entry.role_key == "signal_generator"), None)
+        spectrum = next((entry for entry in entries if entry.role_key == "spectrum_analyzer"), None)
+        assets = {
+            "signal": self._picture_url(signal),
+            "spectrum": self._picture_url(spectrum),
+            "cable": self._asset_url("cable.png"),
+        }
         return {
             "selected": self._selected,
             "slots": [occupants.get(i, "") for i in range(9)],
@@ -45,7 +56,31 @@ class RackBinding(QObject):
             "driver": page.board._driver_enabled,
             "placed": len(slots),
             "total": len(supplies),
+            "signalPicture": assets["signal"],
+            "spectrumPicture": assets["spectrum"],
+            "cablePicture": assets["cable"],
+            "sourceModel": signal.model if signal else "",
+            "sourceRole": signal.role if signal else "信号发生器",
+            "sourceAddress": signal.address if signal else "",
+            "analyzerModel": spectrum.model if spectrum else "",
+            "analyzerRole": spectrum.role if spectrum else "频谱分析仪",
+            "analyzerAddress": spectrum.address if spectrum else "",
         }
+
+    @staticmethod
+    def _picture_url(entry):
+        if entry is None:
+            return QUrl()
+        path = instrument_picture_path(entry.role_key, entry.model)
+        return QUrl.fromLocalFile(str(path)) if path else QUrl()
+
+    @staticmethod
+    def _asset_url(name):
+        assets = Path(__file__).resolve().parents[3] / "assets"
+        path = assets / "instrument_pic" / name if name in (
+            "signal_source.png", "spectrum_analyzer.png"
+        ) else assets / name
+        return QUrl.fromLocalFile(str(path))
 
     @Slot(str)
     def select(self, supply):

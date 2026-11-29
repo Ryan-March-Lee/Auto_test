@@ -6,6 +6,7 @@ RowLayout {
     id: root
     required property var adapter
     spacing: 8
+    implicitHeight: 32
     Label {
         objectName: "statusCaption"
         text: qsTr("最近状态")

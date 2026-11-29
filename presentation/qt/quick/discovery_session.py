@@ -45,7 +45,14 @@ class DiscoverySession(DeviceListModel):
         for key, label, *_ in self._rows:
             if key in self._selected:
                 device = self._devices[key]
-                cards.append({"key": key, "label": label, "role": device.role, "supply": device.supply_id or ""})
+                picture = next(row[6] for row in self._rows if row[0] == key)
+                cards.append({
+                    "key": key,
+                    "label": label,
+                    "role": device.role,
+                    "supply": device.supply_id or "",
+                    "picture": picture,
+                })
         return cards
 
     def _applicable_keys(self):

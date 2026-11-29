@@ -83,6 +83,7 @@ ApplicationWindow {
                 cardTransition.play(root.pendingCards.map((entry, index) => ({
                     label: entry.card.label,
                     role: entry.card.role,
+                    picture: entry.card.picture ?? "",
                     from: entry.from,
                     to: root.cardRect(next, target, entry.card),
                     tilt: powerMorph ? 0 : (index % 2 ? -1 : 1) * (next === "rack" ? 14 : 10)
@@ -126,13 +127,21 @@ ApplicationWindow {
         id: rackView
         anchors.fill: parent
         active: root.wizard.page === "rack"
-        sourceComponent: RackOverview { form: root.rackForm; theme: root.tokens }
+        sourceComponent: RackOverview {
+            form: root.rackForm
+            theme: root.tokens
+            motionEnabled: root.wizard.motionEnabled
+        }
     }
     Loader {
         id: powerView
         anchors.fill: parent
         active: root.wizard.page === "power"
-        sourceComponent: PowerConfigurationForm { form: root.powerForm; theme: root.tokens }
+        sourceComponent: PowerConfigurationForm {
+            form: root.powerForm
+            theme: root.tokens
+            motionEnabled: root.wizard.motionEnabled
+        }
     }
     Loader {
         anchors.fill: parent

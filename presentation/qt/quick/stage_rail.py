@@ -10,7 +10,8 @@ from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from ..measurement_stage import MEASUREMENT_STAGES, StageDescriptor, StageState
 from ..theme import (
-    MOTION_BREATH_MS, MOTION_COMPLETE_MS, MOTION_STAGE_MS, TOKENS,
+    MOTION_BREATH_MS, MOTION_COMPLETE_MS, MOTION_REVEAL_MS,
+    MOTION_SLIDE_PX, MOTION_STAGE_MS, TOKENS,
     base_font, card_status_font,
 )
 from .host import QuickHost
@@ -197,6 +198,8 @@ def stage_rail_theme() -> dict:
         "slideMs": MOTION_STAGE_MS,
         "completionMs": MOTION_COMPLETE_MS,
         "pulseMs": MOTION_BREATH_MS,
+        "revealMs": MOTION_REVEAL_MS,
+        "revealSlidePx": MOTION_SLIDE_PX,
     }
 
 

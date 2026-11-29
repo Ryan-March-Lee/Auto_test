@@ -253,6 +253,9 @@ class Workspace(QObject):
                 self._rail.set_state(key, stage_state)
         self._progress.set_active(state.is_active)
         self._history.actionsChanged.emit()
+        for session in self._sessions.values():
+            session.consoleChanged.emit()
+            session.update_activity(state.kind is session.kind and state.is_active)
         self.changed.emit()
 
     def _observe_progress(self, value):

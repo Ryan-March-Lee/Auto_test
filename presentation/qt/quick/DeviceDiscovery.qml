@@ -7,210 +7,272 @@ Rectangle {
     id: root
     required property var form
     required property var theme
-    property bool motionEnabled: false
+    property bool motionEnabled: true
     color: theme.canvas
+    readonly property int cardWidth: 190
+    readonly property int cardHeight: 252
+    readonly property int contentWidth: Math.min(theme.contentWidth, width - 32)
+    readonly property int columnCount: Math.max(1, Math.min(6,
+        Math.floor((contentWidth - 16) / (cardWidth + 10))))
+    readonly property real cardScale: Math.min(1,
+        Math.max(160, (contentWidth - 10 * (columnCount - 1)) / columnCount) / cardWidth)
+    readonly property int cardGap: 10
+    readonly property int rowHeight: Math.round(cardHeight * cardScale)
 
     function cardRect(key: string, destination: Item): rect {
-        pageLayout.ensurePolished();
-        list.forceLayout();
-        for (let i = 0; i < list.count; ++i) {
-            const card = list.itemAtIndex(i) as DiscoveryCard;
-            if (card && card.key === key)
+        for (let i = 0; i < cardRepeater.count; ++i) {
+            const card = cardRepeater.itemAt(i);
+            if (card && card.objectName === "discovered_" + key)
                 return card.mapToItem(destination, Qt.rect(0, 0, card.width, card.height));
         }
-        return Qt.rect(root.width / 2 - 43, root.height / 2 - 58, 86, 116);
+        return Qt.rect(root.width / 2 - cardWidth / 2, root.height / 2 - cardHeight / 2,
+                       cardWidth, cardHeight);
     }
 
     ColumnLayout {
         id: pageLayout
-        width: Math.max(0, Math.min(root.theme.contentWidth, root.width - 36))
+        width: root.contentWidth
         x: (root.width - width) / 2
-        y: 18
-        height: root.height - 36
-        spacing: 12
+        y: 8
+        height: root.height - 16
+        spacing: 0
 
         Label {
-            text: "仪表配置"
             Layout.alignment: Qt.AlignHCenter
-            font.pixelSize: 26
+            text: "仪表配置"
+            font.pixelSize: 28
             font.bold: true
             color: root.theme.text
         }
+        Item { Layout.preferredHeight: 24 }
         RowLayout {
-            Layout.fillWidth: true
-            WizardField {
-                theme: root.theme
-                objectName: "scanSubnet"
-                label: "扫描网段"
-                Layout.fillWidth: true
-                enabled: root.form.state.ready && !root.form.state.scanning
+            Layout.alignment: Qt.AlignHCenter
+            spacing: 8
+            Label { text: "扫描网段:"; color: root.theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
+            TextField {
+                objectName: "scanSubnetInput"
+                Layout.preferredWidth: 200
                 text: root.form.state.subnet
-                onEdited: value => root.form.editSubnet(value)
-            }
-            ColumnLayout {
-                Label { text: "扫描方式"; color: root.theme.text_secondary }
-                ComboBox {
-                    Accessible.name: "扫描方式"
-                    enabled: root.form.state.ready && !root.form.state.scanning
-                    model: root.form.modes
-                    currentIndex: root.form.state.mode
-                    onActivated: index => root.form.chooseMode(index)
+                enabled: root.form.state.ready && !root.form.state.scanning
+                selectByMouse: true
+                onTextEdited: root.form.editSubnet(text)
+                background: Rectangle {
+                    radius: parseFloat(root.theme.radius_control)
+                    color: "white"
+                    border.color: parent.activeFocus ? root.theme.primary : root.theme.border_strong
                 }
             }
-            MeasurementButton {
-                objectName: "discoveryScan"
-                theme: root.theme
-                Layout.alignment: Qt.AlignBottom
-                text: root.form.state.scanning ? "停止扫描" : "查找设备"
-                highlighted: !root.form.state.scanning
-                enabled: root.form.state.scanning || root.form.state.ready
-                onClicked: root.form.request(root.form.state.scanning ? "stop" : "scan")
+            Item { Layout.preferredWidth: 8 }
+            Label { text: "扫描方式:"; color: root.theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
+            ComboBox {
+                objectName: "scanMode"
+                Layout.preferredWidth: 190
+                model: root.form.modes
+                currentIndex: root.form.state.mode
+                enabled: root.form.state.ready && !root.form.state.scanning
+                onActivated: index => root.form.chooseMode(index)
             }
         }
+        Item { Layout.preferredHeight: 18 }
         Label {
-            Layout.fillWidth: true
+            Layout.alignment: Qt.AlignHCenter
+            Layout.maximumWidth: parent.width
             text: root.form.state.hint
             wrapMode: Text.Wrap
-            color: root.theme.text_secondary
+            horizontalAlignment: Text.AlignHCenter
+            color: root.form.state.mode === 0 ? root.theme.warning : root.theme.text_secondary
             textFormat: Text.PlainText
         }
-        Label {
-            Layout.fillWidth: true
-            text: root.form.state.status
-            visible: text.length > 0
-            wrapMode: Text.Wrap
-            color: root.theme.text
-            textFormat: Text.PlainText
-        }
-        Item {
+        Item { Layout.preferredHeight: 34 }
+
+        Flickable {
+            id: resultsSurface
             Layout.fillWidth: true
             Layout.fillHeight: true
-            visible: root.form.state.scanning
+            contentWidth: width
+            contentHeight: root.form.state.hasResults
+                ? Math.max(height, cardGrid.height) : height
+            interactive: root.form.state.hasResults && cardGrid.height > height
+            boundsBehavior: Flickable.StopAtBounds
+            clip: true
+            ScrollBar.vertical: ScrollBar { }
+
             Item {
-                id: deck
+                id: cardGrid
+                objectName: "discoveryDevices"
+                width: parent.width
+                height: (root.rowHeight + root.cardGap)
+                    * Math.max(1, Math.ceil(cardRepeater.count / root.columnCount))
+                anchors.top: parent.top
+
+                Repeater {
+                    id: cardRepeater
+                    model: root.form
+                    delegate: Item {
+                        id: cardWrapper
+                        required property int index
+                        required property string key
+                        required property string code
+                        required property string description
+                        required property string address
+                        required property string status
+                        required property string detail
+                        required property url picture
+                        required property bool selectable
+                        required property bool selected
+                        objectName: "discovered_" + key
+                        readonly property int row: Math.floor(index / root.columnCount)
+                        readonly property int column: index % root.columnCount
+                        readonly property int itemsInRow: Math.min(root.columnCount,
+                            cardRepeater.count - row * root.columnCount)
+                        readonly property real rowWidth: itemsInRow * root.cardWidth * root.cardScale
+                            + (itemsInRow - 1) * root.cardGap
+                        readonly property real rowLeft: (cardGrid.width - rowWidth) / 2
+                        readonly property real finalX: rowLeft + column * (root.cardWidth * root.cardScale + root.cardGap)
+                        readonly property real finalY: row * (root.rowHeight + root.cardGap)
+                        width: root.cardWidth * root.cardScale
+                        height: root.rowHeight
+                        x: finalX
+                        y: finalY
+                        opacity: root.form.state.scanning ? 0 : 1
+                        Behavior on opacity { enabled: root.motionEnabled; NumberAnimation { duration: 240 } }
+
+                        InstrumentCard {
+                            anchors.fill: parent
+                            theme: root.theme
+                            cardScale: root.cardScale
+                            code: cardWrapper.code
+                            model: cardWrapper.description.split(" · ")[0] ?? ""
+                            role: cardWrapper.description.split(" · ").slice(1).join(" · ")
+                            address: cardWrapper.address
+                            status: cardWrapper.status
+                            detail: cardWrapper.detail
+                            picture: cardWrapper.picture
+                            selected: cardWrapper.selected
+                            selectable: cardWrapper.selectable
+                            enabled: root.form.state.editable && !root.form.state.scanning
+                            mutedPicture: cardWrapper.selectable && !cardWrapper.selected
+                            onActivated: root.form.select(cardWrapper.key, !cardWrapper.selected)
+                        }
+                    }
+                }
+            }
+
+            ScanPromptCard {
+                id: scanCard
+                objectName: root.form.state.scanning ? "discoveryScanStart" : "discoveryScan"
+                theme: root.theme
+                motionEnabled: root.motionEnabled
+                anchors.horizontalCenter: parent.horizontalCenter
+                y: Math.max(0, (parent.height - height) / 2)
+                visible: !root.form.state.scanning && !root.form.state.hasResults
+                onClicked: root.form.request("scan")
+            }
+            Item {
+                id: waitDeck
                 objectName: "discoveryWaitDeck"
-                anchors.centerIn: parent
-                width: 86
-                height: 116
+                width: 420
+                height: 340
+                anchors.horizontalCenter: parent.horizontalCenter
+                y: scanCard.y + scanCard.height / 2 - height / 2
+                visible: root.form.state.scanning
                 property real spread: 0
                 SequentialAnimation on spread {
-                    running: deck.visible && root.motionEnabled
+                    running: waitDeck.visible && root.motionEnabled
                     loops: Animation.Infinite
-                    NumberAnimation { to: 1; duration: 430; easing.type: Easing.InOutCubic }
-                    NumberAnimation { to: 0; duration: 430; easing.type: Easing.InOutCubic }
-                    onStopped: deck.spread = 0
+                    NumberAnimation { to: 1; duration: 520; easing.type: Easing.InOutCubic }
+                    PauseAnimation { duration: 720 }
+                    NumberAnimation { to: 0; duration: 520; easing.type: Easing.InOutCubic }
+                    PauseAnimation { duration: 380 }
+                    onStopped: waitDeck.spread = 0
                 }
                 Repeater {
                     model: 7
                     delegate: Rectangle {
                         required property int index
-                        anchors.fill: parent
+                        width: 190
+                        height: 252
+                        x: (parent.width - width) / 2 + (index - 3) * 28 * waitDeck.spread
+                        y: (parent.height - height) / 2 + Math.abs(index - 3) * 5 * waitDeck.spread
                         transformOrigin: Item.Bottom
-                        rotation: (index - 3) * (2 + 9 * deck.spread)
-                        radius: 6
-                        border.color: root.theme.primary
-                        color: index % 2 === 0 ? root.theme.primary_soft : root.theme.surface
+                        rotation: (index - 3) * 5.2 * waitDeck.spread
+                        radius: parseFloat(root.theme.radius_card)
+                        border.color: index === 6 ? "#1F8B75" : "#526070"
+                        color: index === 6 ? "#101827" : (index % 2 ? "#F6FAFF" : "#E9F1FB")
+                        opacity: 1 - index * 0.06
+                        z: index
                     }
                 }
             }
+            MeasurementButton {
+                objectName: root.form.state.scanning ? "discoveryScan" : "discoveryScanStop"
+                theme: root.theme
+                text: "停止扫描"
+                visible: root.form.state.scanning
+                anchors.horizontalCenter: parent.horizontalCenter
+                y: Math.min(parent.height - height,
+                            waitDeck.y + waitDeck.height + 8)
+                onClicked: root.form.request("stop")
+            }
+            Label {
+                anchors.horizontalCenter: parent.horizontalCenter
+                y: waitDeck.y + waitDeck.height + 4
+                visible: root.form.state.scanning || root.form.state.status.length > 0
+                text: root.form.state.scanning
+                    ? (root.form.state.status.length > 0 ? root.form.state.status : "正在查找设备 …")
+                    : root.form.state.status
+                color: root.theme.text_secondary
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignHCenter
+                width: Math.min(parent.width, 760)
+                textFormat: Text.PlainText
+            }
         }
-        ListView {
-            id: list
-            objectName: "discoveryDevices"
+
+        Item {
+            id: actionBar
             Layout.fillWidth: true
-            Layout.fillHeight: true
-            visible: !root.form.state.scanning
-            model: root.form
-            spacing: 6
-            clip: true
-            ScrollBar.vertical: ScrollBar {}
-            delegate: DiscoveryCard { width: list.width - 12 }
-        }
-        component DiscoveryCard: CheckDelegate {
-                id: card
-                required property string key
-                required property string code
-                required property string description
-                required property string address
-                required property string status
-                required property string detail
-                required property url picture
-                required property bool selectable
-                required property bool selected
-                checked: selected
-                checkable: selectable && (root.form.state.editable ?? true)
-                objectName: "discovered_" + key
-                hoverEnabled: true
-                padding: 10
-                Accessible.name: [code, description, status].filter(Boolean).join(" · ")
-                onToggled: root.form.select(key, checked)
-                ToolTip.visible: hovered && detail.length > 0
-                ToolTip.text: detail
-                background: Rectangle {
-                    color: card.checked || card.hovered ? root.theme.primary_soft : root.theme.surface
-                    radius: parseFloat(root.theme.radius_card)
-                    border.color: card.activeFocus || card.checked ? root.theme.primary : root.theme.border
-                }
-                contentItem: Item {
-                    // Compute height at the delegate's actual width before ListView positions it.
-                    implicitHeight: Math.max(pictureFrame.visible ? pictureFrame.height : 0,
-                                             codeLabel.implicitHeight + detailsLabel.implicitHeight)
-                    Image {
-                        id: pictureFrame
-                        source: card.picture
-                        visible: status === Image.Ready
-                        width: 90
-                        height: 48
-                        anchors.verticalCenter: parent.verticalCenter
-                        fillMode: Image.PreserveAspectFit
-                    }
-                    Column {
-                        x: pictureFrame.visible ? pictureFrame.width + 5 : 0
-                        width: Math.max(0, card.availableWidth - x - 36)
-                        anchors.verticalCenter: parent.verticalCenter
-                        Label { id: codeLabel; text: card.code; font.bold: true; textFormat: Text.PlainText }
-                        Label {
-                            id: detailsLabel
-                            text: [card.description, card.address, card.status].filter(Boolean).join(" · ")
-                            width: parent.width
-                            wrapMode: Text.Wrap
-                            color: root.theme.text_secondary
-                            textFormat: Text.PlainText
-                        }
-                    }
-                }
-        }
-        RowLayout {
-            Layout.fillWidth: true
+            Layout.topMargin: 10
+            Layout.preferredHeight: 42
             MeasurementButton {
                 objectName: "discoveryWelcome"
                 theme: root.theme
                 text: "返回欢迎页"
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
                 onClicked: root.form.request("welcome")
             }
             MeasurementButton {
-                theme: root.theme
-                text: "清除结果"
-                visible: root.form.state.hasResults
-                onClicked: root.form.request("clear")
-            }
-            Item { Layout.fillWidth: true }
-            MeasurementButton {
+                id: selectAllButton
                 objectName: "discoverySelectAll"
                 theme: root.theme
                 text: "全选"
                 visible: root.form.state.selectable
-                enabled: (root.form.state.editable ?? true) && !root.form.state.allSelected
+                enabled: root.form.state.editable && !root.form.state.allSelected
+                x: (parent.width - (width + 10 + applyButton.width)) / 2
+                anchors.verticalCenter: parent.verticalCenter
                 onClicked: root.form.request("all")
             }
             MeasurementButton {
+                id: applyButton
                 objectName: "discoveryApply"
                 theme: root.theme
                 text: "应用设备并继续"
                 visible: root.form.state.selectable
-                enabled: (root.form.state.editable ?? true) && root.form.state.selected
+                enabled: root.form.state.editable && root.form.state.selected
+                x: selectAllButton.x + selectAllButton.width + 10
+                anchors.verticalCenter: parent.verticalCenter
                 highlighted: true
                 onClicked: root.form.request("apply")
+            }
+            MeasurementButton {
+                objectName: "discoveryClear"
+                theme: root.theme
+                text: "清除结果"
+                visible: root.form.state.hasResults
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                onClicked: root.form.request("clear")
             }
         }
     }

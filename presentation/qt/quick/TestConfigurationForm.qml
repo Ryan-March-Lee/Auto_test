@@ -146,16 +146,34 @@ Rectangle {
                         }
                     }
                 }
-                WizardGroup {
-                    theme: root.theme
+                RowLayout {
                     Layout.fillWidth: true
-                    title: "驱放参数"
-                    visible: root.form.state.driver
-                    enabled: root.form.state.editable
-                    RowLayout {
-                        width: parent.width
-                        Field { label: "驱动功放预估增益 (dB)"; fieldKey: "driver_gain" }
-                        Field { label: "驱放最大输入功率 (dBm)"; fieldKey: "driver_max_input_power" }
+                    spacing: 12
+                    WizardGroup {
+                        theme: root.theme
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 3
+                        title: "驱放参数"
+                        visible: root.form.state.driver
+                        enabled: root.form.state.editable
+                        RowLayout {
+                            width: parent.width
+                            Field { label: "驱动功放预估增益 (dB)"; fieldKey: "driver_gain" }
+                            Field { label: "驱放最大输入功率 (dBm)"; fieldKey: "driver_max_input_power" }
+                        }
+                    }
+                    WizardGroup {
+                        theme: root.theme
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 2
+                        title: "仪器连接"
+                        Label {
+                            width: parent.width
+                            text: root.form.state.status
+                            color: root.theme.text_secondary
+                            wrapMode: Text.Wrap
+                            textFormat: Text.PlainText
+                        }
                     }
                 }
             }
@@ -163,7 +181,6 @@ Rectangle {
         Note { text: root.form.state.error; visible: text.length > 0; color: root.theme.danger }
         RowLayout {
             Layout.fillWidth: true
-            Note { text: root.form.state.status }
             MeasurementButton {
                 objectName: "configurationBack"
                 theme: root.theme

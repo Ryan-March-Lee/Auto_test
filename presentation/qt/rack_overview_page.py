@@ -347,6 +347,9 @@ class RackCardEntry:
     front: QPixmap
     start_rect_global: QRect
     code_row: QRectF | None = None
+    model: str = ""
+    role: str = ""
+    address: str = ""
 
 
 def _cable_source() -> tuple[QPixmap, QRectF] | None:
@@ -1811,6 +1814,9 @@ class RackOverviewPage(QWidget):
                     front=front,
                     start_rect_global=QRect(top_left, card.size()),
                     code_row=code_row,
+                    model=data.model,
+                    role=data.role,
+                    address=data.address,
                 )
             )
         return entries
@@ -1900,4 +1906,7 @@ class RackOverviewPage(QWidget):
             front=front,
             start_rect_global=QRect(),
             code_row=code_row,
+            model=model,
+            role=role_label(role_key),
+            address=address,
         )

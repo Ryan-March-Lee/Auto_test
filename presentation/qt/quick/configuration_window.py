@@ -253,6 +253,7 @@ class ConfigurationWizard(QObject):
         self.power.set_rack_slots({})
         self.rack.load(config)
         self.reset_measurement_projection()
+        self.workspace.set_session_mode(driver_enabled)
         coordinator.begin_device_selection()
         self.show_page("discovery")
 

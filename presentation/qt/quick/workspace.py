@@ -199,6 +199,19 @@ class Workspace(QObject):
         self._badge.set_text(mode_text(driver_enabled, simulation=self.coordinator.is_simulated_run_active()))
         self._session_changed()
 
+    def set_session_mode(self, driver_enabled):
+        """把本次配置会话的测试模式写进顶栏：徽标与阶段条一起更新。
+
+        Widgets 的欢迎页一选完模式就同步徽标（``workspace_binding.start_session``），
+        因此测试配置工具页的顶栏也显示“无驱放测试/有驱放测试”，不再是“未选择”。
+        已经提交的运行由 :meth:`bind_run` 写入冻结模式，这里只用于会话内的配置页。
+        """
+        enabled = True if driver_enabled else False
+        self._rail.set_stage_enabled("driver_mapping", enabled)
+        self._badge.set_text(mode_text(
+            enabled, simulation=self.coordinator.is_simulated_run_active()))
+        self.changed.emit()
+
     def stage_status(self, kind):
         return self._stage_statuses.get(kind, MeasurementStatus.IDLE)
 

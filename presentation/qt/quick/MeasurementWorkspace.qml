@@ -22,54 +22,17 @@ ColumnLayout {
     readonly property int topBarHeight: 52
 
     // ---- 顶栏 ---------------------------------------------------------------
-    Item {
+    WorkspaceTopBar {
         Layout.fillWidth: true
-        Layout.preferredHeight: root.topBarHeight
-        Rectangle {
-            anchors.fill: parent
-            gradient: Gradient {
-                GradientStop { position: 0; color: root.theme.surface }
-                GradientStop { position: 1; color: root.theme.surface_tint }
-            }
-            Rectangle {
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.bottom: parent.bottom
-                height: 1
-                color: root.theme.border
-            }
-        }
-        RowLayout {
-            anchors.fill: parent
-            anchors.leftMargin: 16
-            anchors.rightMargin: 16
-            spacing: 12
-            StageRail {
-                Layout.fillWidth: true
-                Layout.preferredHeight: implicitHeight
-                adapter: root.workspace.rail
-                theme: root.workspace.railTheme
-            }
-            Rectangle {
-                Layout.preferredWidth: 1
-                Layout.preferredHeight: 22
-                color: root.theme.border
-            }
-            WorkspaceStatus { adapter: root.workspace.badge }
-            MeasurementButton {
-                objectName: "workspaceMotion"
-                theme: root.theme
-                text: root.wizard.motionEnabled ? qsTr("关闭动效") : qsTr("开启动效")
-                onClicked: root.wizard.motionEnabled = !root.wizard.motionEnabled
-            }
-            // “配置”是工具动作，不是第五个阶段：与 measure_workspace 的 ghost 入口一致。
-            MeasurementButton {
-                objectName: "cableLossReturn"
-                theme: root.theme
-                text: qsTr("配置")
-                onClicked: root.workspace.returnToConfiguration()
-            }
-        }
+        theme: root.theme
+        railAdapter: root.workspace.rail
+        railTheme: root.workspace.railTheme
+        badgeAdapter: root.workspace.badge
+        //: Widgets 的顶栏只有阶段条、模式徽标与“配置”，没有动效开关。
+        motionVisible: false
+        configVisible: true
+        configEnabled: true
+        onConfigureRequested: root.workspace.returnToConfiguration()
     }
     WorkspaceProgress {
         Layout.fillWidth: true

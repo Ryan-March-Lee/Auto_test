@@ -31,7 +31,13 @@ class QuickHost(QQuickWidget):
 
         阶段条等组件自带更细的主题（字体对象、动效时长），它们显式传入 ``theme``，
         这里不能覆盖：覆盖会让 ``theme.titleFont`` 之类的键消失。
+
+        欢迎页的 ``ModeButtonPainted`` 来自 ``ParityButton`` 模块，必须在引擎里先注册，
+        因此加载任何组件之前都走一次 :func:`register_mode_button_type`。
         """
+        from .qml_types import register_mode_button_type
+
+        register_mode_button_type()
         properties = dict(initial_properties)
         properties.setdefault("theme", quick_theme())
         self.setInitialProperties(properties)

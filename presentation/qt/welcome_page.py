@@ -1,5 +1,6 @@
 """启动欢迎页与测试模式选择。"""
 
+from collections.abc import Sequence
 from functools import lru_cache
 
 from PySide6.QtCore import (
@@ -97,6 +98,205 @@ _TEXT_HOVER = QColor("#F9FAFB")
 _ARROW_BORDER = QColor("#374151")
 _ARROW_FACE = QColor("#F9FAFB")
 _ARROW_GLYPH = QColor("#1F2937")
+
+
+@lru_cache(maxsize=8)
+def _mode_button_shadow_paths(
+    pill: tuple[float, float, float, float],
+) -> tuple[QPainterPath, ...]:
+    """预算投影轮廓：一串由外向内收窄的形状，绘制时按由外到内叠半透明色即可。
+
+    只在尺寸变化时算一次，动画每帧只画几个现成的路径。``pill`` 是胶囊矩形
+    ``(x, y, width, height)``，因此 Widgets 控件与 QML 的绘制项可以共用同一份缓存。
+    """
+    x, y, width, height = pill
+    if width <= 0.0 or height <= 0.0:
+        return ()
+    rect = QRectF(x, y, width, height)
+    diameter = height
+    silhouette = QPainterPath()
+    silhouette.addRoundedRect(
+        rect.translated(0.0, float(SHADOW_OFFSET)), diameter / 2.0, diameter / 2.0
+    )
+    paths: list[QPainterPath] = []
+    for step in range(SHADOW_LAYERS):
+        stroker = QPainterPathStroker()
+        stroker.setWidth(2.0 * SHADOW_SPREAD * (step + 1) / SHADOW_LAYERS)
+        paths.append(stroker.createStroke(silhouette).united(silhouette))
+    return tuple(paths)
+
+
+def mode_button_size(text: str, scale: float) -> QSize:
+    """模式按钮的控件尺寸：胶囊 + 两侧投影留白，与 :class:`ModeChoiceButton` 同一条公式。
+
+    Widgets 的 ``sizeHint`` 是 ``QSize(int(content) + 2*SHADOW_MARGIN,
+    int(PILL_HEIGHT * scale) + 2*SHADOW_MARGIN)``；QML 的绘制项也按这个整数量取尺寸，
+    两个入口的按钮因此逐像素同宽同高，四周留白也一致。
+    """
+    scale = max(0.1, float(scale))
+    font = _mode_button_font(MODE_BUTTON_POINT_SIZE * scale)
+    text_width = QFontMetricsF(font).horizontalAdvance(text)
+    content = (
+        2.0 * PILL_PADDING_X * scale
+        + text_width
+        + CONTENT_GAP * scale
+        + ARROW_SIZE * scale
+    )
+    return QSize(
+        int(content) + 2 * SHADOW_MARGIN,
+        int(PILL_HEIGHT * scale) + 2 * SHADOW_MARGIN,
+    )
+
+
+def mode_button_text_width(text: str, scale: float) -> float:
+    """模式按钮的文字宽度：按按钮自己的字体量，不取样式表覆盖过的控件字体。"""
+    return QFontMetricsF(
+        _mode_button_font(MODE_BUTTON_POINT_SIZE * max(0.1, float(scale)))
+    ).horizontalAdvance(text)
+
+
+def _mode_button_pill(rect: QRectF) -> QRectF:
+    """胶囊本体在控件里的矩形：四边留出画投影的余地（Widgets 与 QML 共用的坐标）。"""
+    return QRectF(rect).adjusted(
+        SHADOW_MARGIN, SHADOW_MARGIN, -SHADOW_MARGIN, -SHADOW_MARGIN
+    )
+
+
+def _sweep_circle(pill: QRectF, progress: float) -> QPainterPath:
+    """色块当前占据的圆形区域：与按钮等宽，静止时整个停在左边界外。"""
+    center = QPointF(
+        pill.left() - pill.width() / 2.0 + progress * pill.width(), pill.center().y()
+    )
+    reach = pill.width() * (1.0 + 0.5 * progress) / 2.0
+    circle = QPainterPath()
+    circle.addEllipse(center, reach, reach)
+    return circle
+
+
+def _paint_arrow_glyph(
+    painter: QPainter, arrow: QRectF, progress: float, scale: float
+) -> None:
+    """描边圆在悬停时淡出为白底，箭头同时从 45° 转到 90°。"""
+    if progress > 0.0:
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(_with_alpha(_ARROW_FACE, progress))
+        painter.drawEllipse(arrow)
+    if progress < 1.0:
+        painter.setPen(
+            QPen(_with_alpha(_ARROW_BORDER, 1.0 - progress), max(1.0, scale))
+        )
+        painter.setBrush(Qt.NoBrush)
+        painter.drawEllipse(arrow.adjusted(0.5, 0.5, -0.5, -0.5))
+
+    painter.save()
+    painter.translate(arrow.center())
+    painter.rotate(45.0 + 45.0 * progress)
+    glyph_scale = ARROW_GLYPH_HEIGHT * scale / 19.0
+    painter.scale(glyph_scale, glyph_scale)
+    painter.translate(-8.0, -9.5)
+    pen = QPen(_ARROW_GLYPH, 2.0)
+    pen.setCapStyle(Qt.RoundCap)
+    pen.setJoinStyle(Qt.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.NoBrush)
+    painter.drawPath(_arrow_glyph())
+    painter.restore()
+
+
+def paint_mode_button(
+    painter: QPainter,
+    rect: QRectF,
+    text: str,
+    *,
+    scale: float,
+    sweep: float,
+    foreground: float,
+    pressed: bool = False,
+    focus_visible: bool = False,
+    shadow_paths: Sequence[QPainterPath] | None = None,
+) -> None:
+    """画一枚欢迎页模式按钮：投影 → 胶囊底 → 扫入的圆形色块 → 白描边 → 文字与箭头。
+
+    Widgets 的 :class:`ModeChoiceButton` 与 QML 的
+    :class:`~presentation.qt.quick.mode_button_item.ModeButtonPaintedItem` 都调用这一个
+    函数，因此两个入口的按钮是同一份绘制结果：同样的胶囊与投影尺寸、同样的色块扫过
+    位置、同样的字宽与箭头。
+
+    ``scale`` 是相对设计基准的缩放；``sweep`` / ``foreground`` 是色块与前景的两条进度
+    （0..1）；``shadow_paths`` 可由调用方预先算好（见 :func:`_mode_button_shadow_paths`），
+    省略时按 ``rect`` 现算。
+    """
+    scale = max(0.1, float(scale))
+    progress = max(0.0, min(1.0, float(sweep)))
+    foreground_progress = max(0.0, min(1.0, float(foreground)))
+
+    painter.save()
+    painter.setRenderHint(QPainter.Antialiasing, True)
+
+    pill = _mode_button_pill(rect)
+    radius = pill.height() / 2.0
+    capsule = QPainterPath()
+    capsule.addRoundedRect(pill, radius, radius)
+
+    if shadow_paths is None:
+        shadow_paths = _mode_button_shadow_paths(
+            (pill.x(), pill.y(), pill.width(), pill.height())
+        )
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor(15, 23, 42, SHADOW_ALPHA))
+    for silhouette in shadow_paths:
+        painter.drawPath(silhouette)
+
+    painter.setBrush(_PILL_FACE)
+    painter.drawPath(capsule)
+
+    if progress > 0.0:
+        painter.save()
+        painter.setClipPath(capsule)
+        painter.setBrush(_ACCENT_PRESSED if pressed else _ACCENT)
+        painter.drawPath(_sweep_circle(pill, progress))
+        painter.restore()
+
+    painter.setPen(QPen(_PILL_BORDER, 2.0 * scale))
+    painter.setBrush(Qt.NoBrush)
+    painter.drawPath(capsule)
+
+    # 文字与箭头整组水平居中，按 ``gap`` 分开（原效果的 ``justify-center gap-2``）。
+    text_width = mode_button_text_width(text, scale)
+    gap = CONTENT_GAP * scale
+    arrow_size = ARROW_SIZE * scale
+    left = pill.center().x() - (text_width + gap + arrow_size) / 2.0
+    # 量宽只给排版用，画字时右侧留一点余量，避免末字的右边距被矩形裁掉。
+    text_rect = QRectF(left, pill.top(), text_width + 4.0, pill.height())
+    flags = int(Qt.AlignLeft | Qt.AlignVCenter)
+    font = _mode_button_font(MODE_BUTTON_POINT_SIZE * scale)
+
+    painter.setFont(font)
+    painter.setPen(_TEXT_REST)
+    painter.drawText(text_rect, flags, text)
+    if progress > 0.0:
+        # 在色块扫过的地方把字重画成白色：字色始终跟着底色走，扫到哪儿白到哪儿。
+        swept = _sweep_circle(pill, progress).intersected(capsule)
+        painter.save()
+        painter.setClipPath(swept)
+        painter.setPen(_TEXT_HOVER)
+        painter.drawText(text_rect, flags, text)
+        painter.restore()
+
+    arrow = QRectF(
+        left + text_width + gap,
+        pill.center().y() - arrow_size / 2.0,
+        arrow_size,
+        arrow_size,
+    )
+    _paint_arrow_glyph(painter, arrow, foreground_progress, scale)
+
+    if focus_visible:
+        ring = pill.adjusted(-3.0, -3.0, 3.0, 3.0)
+        painter.setPen(QPen(QColor(TOKENS["primary"]), 2.0))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(ring, ring.height() / 2.0, ring.height() / 2.0)
+    painter.restore()
 
 
 def _with_alpha(color: QColor, ratio: float) -> QColor:
@@ -199,29 +399,18 @@ class ModeChoiceButton(QPushButton):
         self.update()
 
     def sizeHint(self) -> QSize:  # noqa: N802 - Qt 覆盖方法
-        content = (
-            2.0 * PILL_PADDING_X * self._scale
-            + self._text_width()
-            + CONTENT_GAP * self._scale
-            + ARROW_SIZE * self._scale
-        )
-        return QSize(
-            int(content) + 2 * SHADOW_MARGIN,
-            int(PILL_HEIGHT * self._scale) + 2 * SHADOW_MARGIN,
-        )
+        return mode_button_size(self.text(), self._scale)
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt 覆盖方法
         return self.sizeHint()
 
     def _text_width(self) -> float:
-        """文字宽度：按按钮自己的字体量，不取样式表覆盖过的控件字体。"""
-        return QFontMetricsF(self._font, self).horizontalAdvance(self.text())
+        """文字宽度（见 :func:`mode_button_text_width`）。"""
+        return mode_button_text_width(self.text(), self._scale)
 
     def _pill_rect(self) -> QRectF:
-        """胶囊本体在控件里的矩形：四边留出画投影的余地。"""
-        return QRectF(self.rect()).adjusted(
-            SHADOW_MARGIN, SHADOW_MARGIN, -SHADOW_MARGIN, -SHADOW_MARGIN
-        )
+        """胶囊本体在控件里的矩形（见 :func:`_mode_button_pill`）。"""
+        return _mode_button_pill(QRectF(self.rect()))
 
     # ---- 动画 ---------------------------------------------------------------
 
@@ -292,136 +481,32 @@ class ModeChoiceButton(QPushButton):
         self._rebuild_shadow()
 
     def _rebuild_shadow(self) -> None:
-        """预算投影轮廓：一串由外向内收窄的形状，绘制时按由外到内叠半透明色即可。
-
-        只在尺寸变化时算一次，动画每帧只画几个现成的路径。
-        """
+        """预算投影轮廓（见 :func:`_mode_button_shadow_paths`）：同一尺寸只算一次。"""
         pill = self._pill_rect()
-        self._shadow_paths = []
-        if pill.isEmpty():
-            return
-        radius = pill.height() / 2.0
-        silhouette = QPainterPath()
-        silhouette.addRoundedRect(
-            pill.translated(0.0, float(SHADOW_OFFSET)), radius, radius
+        self._shadow_paths = list(
+            _mode_button_shadow_paths(
+                (pill.x(), pill.y(), pill.width(), pill.height())
+            )
         )
-        for step in range(SHADOW_LAYERS):
-            stroker = QPainterPathStroker()
-            stroker.setWidth(2.0 * SHADOW_SPREAD * (step + 1) / SHADOW_LAYERS)
-            grown = stroker.createStroke(silhouette).united(silhouette)
-            self._shadow_paths.append(grown)
 
     def paintEvent(self, event):  # noqa: N802 - Qt 覆盖方法
-        """投影 → 胶囊底 → 扫入的圆形色块 → 白描边 → 文字与箭头。"""
+        """整块交给 :func:`paint_mode_button`：QML 的绘制项调用同一个函数。"""
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, True)
-
-        pill = self._pill_rect()
-        radius = pill.height() / 2.0
-        capsule = QPainterPath()
-        capsule.addRoundedRect(pill, radius, radius)
-
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(15, 23, 42, SHADOW_ALPHA))
-        for silhouette in self._shadow_paths:
-            painter.drawPath(silhouette)
-
-        painter.setBrush(_PILL_FACE)
-        painter.drawPath(capsule)
-
-        if self._fill > 0.0:
-            painter.save()
-            painter.setClipPath(capsule)
-            painter.setBrush(_ACCENT_PRESSED if self.isDown() else _ACCENT)
-            painter.drawPath(self._sweep_circle(pill))
-            painter.restore()
-
-        painter.setPen(QPen(_PILL_BORDER, 2.0 * self._scale))
-        painter.setBrush(Qt.NoBrush)
-        painter.drawPath(capsule)
-
-        self._paint_content(painter, pill, capsule)
-
-        if self._focus_visible:
-            ring = pill.adjusted(-3.0, -3.0, 3.0, 3.0)
-            painter.setPen(QPen(QColor(TOKENS["primary"]), 2.0))
-            painter.setBrush(Qt.NoBrush)
-            painter.drawRoundedRect(ring, ring.height() / 2.0, ring.height() / 2.0)
+        paint_mode_button(
+            painter,
+            QRectF(self.rect()),
+            self.text(),
+            scale=self._scale,
+            sweep=self._fill,
+            foreground=self._foreground,
+            pressed=self.isDown(),
+            focus_visible=self._focus_visible,
+            shadow_paths=self._shadow_paths,
+        )
 
     def _sweep_circle(self, pill: QRectF) -> QPainterPath:
-        """色块当前占据的圆形区域：与按钮等宽，静止时整个停在左边界外。
-
-        左移到位的位移与放大到 1.5 倍在同一段时间里完成，因此圆心与半径都随进度插值。
-        """
-        progress = self._fill
-        center = QPointF(
-            pill.left() - pill.width() / 2.0 + progress * pill.width(), pill.center().y()
-        )
-        reach = pill.width() * (1.0 + 0.5 * progress) / 2.0
-        circle = QPainterPath()
-        circle.addEllipse(center, reach, reach)
-        return circle
-
-    def _paint_content(
-        self, painter: QPainter, pill: QRectF, capsule: QPainterPath
-    ) -> None:
-        """文字与箭头整组水平居中，按 ``gap`` 分开，与原效果的 ``justify-center gap-2`` 一致。"""
-        text_width = self._text_width()
-        gap = CONTENT_GAP * self._scale
-        arrow_size = ARROW_SIZE * self._scale
-        left = pill.center().x() - (text_width + gap + arrow_size) / 2.0
-        # 量宽只给排版用，画字时右侧留一点余量，避免末字的右边距被矩形裁掉。
-        text_rect = QRectF(left, pill.top(), text_width + 4.0, pill.height())
-        flags = int(Qt.AlignLeft | Qt.AlignVCenter)
-
-        painter.setFont(self._font)
-        painter.setPen(_TEXT_REST)
-        painter.drawText(text_rect, flags, self.text())
-        if self._fill > 0.0:
-            # 在色块扫过的地方把字重画成白色：字色始终跟着底色走，扫到哪儿白到哪儿，
-            # 不会出现“白字压在还没扫到的白底上”的闪失。
-            swept = self._sweep_circle(pill).intersected(capsule)
-            painter.save()
-            painter.setClipPath(swept)
-            painter.setPen(_TEXT_HOVER)
-            painter.drawText(text_rect, flags, self.text())
-            painter.restore()
-
-        arrow = QRectF(
-            left + text_width + gap,
-            pill.center().y() - arrow_size / 2.0,
-            arrow_size,
-            arrow_size,
-        )
-        self._paint_arrow(painter, arrow)
-
-    def _paint_arrow(self, painter: QPainter, arrow: QRectF) -> None:
-        """描边圆在悬停时淡出为白底，箭头同时从 45° 转到 90°。"""
-        progress = self._foreground
-        if progress > 0.0:
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(_with_alpha(_ARROW_FACE, progress))
-            painter.drawEllipse(arrow)
-        if progress < 1.0:
-            painter.setPen(
-                QPen(_with_alpha(_ARROW_BORDER, 1.0 - progress), max(1.0, self._scale))
-            )
-            painter.setBrush(Qt.NoBrush)
-            painter.drawEllipse(arrow.adjusted(0.5, 0.5, -0.5, -0.5))
-
-        painter.save()
-        painter.translate(arrow.center())
-        painter.rotate(45.0 + 45.0 * progress)
-        scale = ARROW_GLYPH_HEIGHT * self._scale / 19.0
-        painter.scale(scale, scale)
-        painter.translate(-8.0, -9.5)
-        pen = QPen(_ARROW_GLYPH, 2.0)
-        pen.setCapStyle(Qt.RoundCap)
-        pen.setJoinStyle(Qt.RoundJoin)
-        painter.setPen(pen)
-        painter.setBrush(Qt.NoBrush)
-        painter.drawPath(_arrow_glyph())
-        painter.restore()
+        """色块当前占据的圆形区域（见 :func:`_sweep_circle`）。"""
+        return _sweep_circle(pill, self._fill)
 
 
 class WelcomePage(QWidget):

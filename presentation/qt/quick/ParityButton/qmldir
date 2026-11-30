@@ -1,0 +1,3 @@
+module ParityButton
+import QtQuick
+typeinfo paritybutton.qmltypes

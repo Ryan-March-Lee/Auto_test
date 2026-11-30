@@ -15,11 +15,16 @@ Rectangle {
     property bool motionEnabled: true
     color: theme.canvas
 
-    //: 与 power_card.py 的 POWER_CARD_WIDTH / POWER_CARD_HEIGHT、power_card_wall._CARD_GAP 一致。
-    readonly property int cardWidth: 440
-    readonly property int cardHeight: 186
-    readonly property int cardGap: 22
-    readonly property int cardColumns: 3
+    //: 与 power_card.py 的 POWER_CARD_WIDTH / POWER_CARD_HEIGHT、
+    //: power_card_wall._CARD_GAP / _SIDE_MARGIN / _SHADOW_PAD 一致。
+    readonly property int cardWidth: root.theme.powerCardWidth
+    readonly property int cardHeight: root.theme.powerCardHeight
+    readonly property int cardGap: root.theme.powerCardGap
+    readonly property int cardColumns: root.theme.powerCardColumns
+    //: 卡片墙两侧留白与每张卡片外圈的投影余量（Widgets 的 ``_SIDE_MARGIN`` /
+    //: ``_SHADOW_PAD``），QML 墙面的缩窄比例因此与 Widgets 相同。
+    readonly property int wallSideMargin: 16
+    readonly property int wallShadowPad: 8
 
     readonly property int occupiedCount: root.form.supplies.length
     readonly property int minRow: root._minSlotRow()
@@ -28,9 +33,15 @@ Rectangle {
     readonly property int maxColumn: root._maxSlotColumn()
     readonly property int columns: Math.max(1, maxColumn - minColumn + 1)
     readonly property int rows: Math.max(1, maxRow - minRow + 1)
+    //: 卡片墙的实际宽度：Widgets 的 ``PowerCardWall`` 铺满滚动区内容（体列右侧只留 4px）。
+    readonly property real wallWidth: Math.max(1, scroller.availableWidth - 4)
+    //: 缩窄比例：Widgets 的 ``power_card_wall._layout_for_width`` 同一公式
+    //: （墙面宽度扣掉两侧留白与列间距，再按自然宽度取 min(1.0, …)）。
     readonly property real cardScale: Math.min(1,
-        Math.max(0.35, (Math.min(theme.contentWidth, width - 48)
-            - (columns - 1) * cardGap) / (columns * cardWidth)))
+        Math.max(0.35, (root.wallWidth
+                        - 2 * root.wallSideMargin
+                        - (root.columns - 1) * root.cardGap)
+                       / (root.columns * root.cardWidth)))
 
     function _slotFor(supply, fallback) {
         const slot = root.form.devices[supply]?.slot;
@@ -66,6 +77,14 @@ Rectangle {
                     : Qt.rect(root.width / 2 - 100, root.height / 2 - 50, 200, 100);
     }
 
+    //: Widgets 的版心：内容列最宽 ``theme.contentWidth``（1180）并在页面里居中，
+    //: 列内再留 24 / 12 / 24 / 16 的边距；页面 1280 宽时内容落在 74..1206。
+    Item {
+        id: contentColumn
+        anchors.centerIn: parent
+        width: Math.min(root.theme.contentWidth, root.width)
+        height: parent.height
+
     ColumnLayout {
         anchors.fill: parent
         anchors.leftMargin: 24
@@ -100,10 +119,15 @@ Rectangle {
 
             Item {
                 id: cardWall
-                width: Math.min(root.theme.contentWidth, scroller.availableWidth)
-                x: (scroller.availableWidth - width) / 2
-                height: root.rows * (root.cardHeight * root.cardScale)
-                    + (root.rows - 1) * root.cardGap + 16
+                //: 墙面铺满滚动区（右侧让出 4px，与 Widgets 的 ``inner.setContentsMargins(0,0,4,0)``
+                //: 一致）；缩放比例与卡片位置都按这条宽度算。
+                width: root.wallWidth
+                x: 0
+                height: 2 * root.wallShadowPad
+                    + root.rows * (root.cardHeight * root.cardScale)
+                    + (root.rows - 1) * root.cardGap
+
+                //: 每张卡片外圈那层柔和投影由卡片自己的两层轮廓画，不另设占位。
 
                 Repeater {
                     id: supplyCards
@@ -113,14 +137,38 @@ Rectangle {
                         required property int index
                         required property string modelData
                         readonly property int slot: root._slotFor(modelData, index)
-                        readonly property int row: Math.floor(slot / root.cardColumns) - root.minRow
-                        readonly property int column: slot % root.cardColumns - root.minColumn
+                        readonly property int row:
+                            Math.floor(slot / root.cardColumns) - root.minRow
+                        readonly property int column:
+                            slot % root.cardColumns - root.minColumn
                         readonly property var device: root.form.devices[modelData]
                         width: root.cardWidth * root.cardScale
                         height: root.cardHeight * root.cardScale
-                        x: (cardWall.width - root.columns * width - (root.columns - 1) * root.cardGap) / 2
+                        x: (cardWall.width - root.columns * width
+                            - (root.columns - 1) * root.cardGap) / 2
                             + column * (width + root.cardGap)
-                        y: 8 + row * (height + root.cardGap)
+                        y: root.wallShadowPad + row * (height + root.cardGap)
+
+                        //: 投影：与 Widgets 的 ``_paint_card_shadow`` 同一组三层轮廓
+                        //: （外扩 1.5 / 3 / 4.5，下移 1 / 2 / 3，透明度 0.05 / 0.04 / 0.03）。
+                        Repeater {
+                            model: [
+                                {grow: 1.5, drop: 1.0, alpha: 0.05},
+                                {grow: 3.0, drop: 2.0, alpha: 0.04},
+                                {grow: 4.5, drop: 3.0, alpha: 0.03}
+                            ]
+                            delegate: Rectangle {
+                                required property var modelData
+                                x: -modelData.grow * root.cardScale
+                                y: (-modelData.grow + modelData.drop) * root.cardScale
+                                width: wrapper.width + 2 * modelData.grow * root.cardScale
+                                height: wrapper.height + 2 * modelData.grow * root.cardScale
+                                radius: (root.theme.powerCardRadius + modelData.grow)
+                                    * root.cardScale
+                                color: "#0F172A"
+                                opacity: modelData.alpha
+                            }
+                        }
 
                         PowerSupplyCard {
                             anchors.fill: parent
@@ -172,5 +220,6 @@ Rectangle {
                 onClicked: root.form.request("next")
             }
         }
+    }
     }
 }

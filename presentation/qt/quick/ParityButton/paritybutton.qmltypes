@@ -1,0 +1,15 @@
+import QtQuick.tooling 1.2 as T
+Module {
+    Component {
+        name: "ModeButtonPainted"
+        exports: ["ParityButton/ModeButtonPainted 1.0"]
+        prototype: "QQuickItem"
+        Property { name: "text"; type: "QString" }
+        Property { name: "layoutScale"; type: "double" }
+        Property { name: "sweep"; type: "double" }
+        Property { name: "foreground"; type: "double" }
+        Property { name: "pressed"; type: "bool" }
+        Property { name: "focusVisible"; type: "bool" }
+    }
+}
+

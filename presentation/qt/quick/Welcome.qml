@@ -2,16 +2,20 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
+import ParityButton 1.0
 
 // 独立 QML 窗口的欢迎页：与 Widgets 入口 ``welcome_page.WelcomePage`` 同一版式。
 //
 // 背景图铺满整页（Stretch，与 Widgets 的 drawPixmap(rect) 一致），其上叠一层自上而下
-// 变淡的黑色蒙版；标题、副标题与两个模式按钮按窗口尺寸整体缩放（参考尺寸 1600×1000，
-// 缩放夹在 0.6–1.5），与 Widgets 的 REFERENCE_SIZE / SCALE_MIN / SCALE_MAX 同源。
+// 变淡的黑色蒙版；标题、副标题与两个模式按钮按窗口尺寸整体缩放（参考尺寸
+// ``theme.welcomeReferenceWidth`` × ``theme.welcomeReferenceHeight``，缩放夹在
+// ``theme.welcomeScaleMin``–``theme.welcomeScaleMax``），与 Widgets 的
+// REFERENCE_SIZE / SCALE_MIN / SCALE_MAX 同源。
 //
-// 模式按钮复刻 ``ModeChoiceButton``：白胶囊 + 从左侧涌入并放大的圆形色块（700ms，
-// cubic-bezier(0.4, 0, 0.2, 1)），文字扫过转白、箭头 300ms 内由 45° 转到 90° 并从描边圆
-// 淡成实心白圆。两个进度值分别推进色块与前景，颜色全部来自 quick_theme。
+// 模式按钮复刻 ``ModeChoiceButton``：白胶囊 + 从左侧涌入并放大的圆形色块
+// （``theme.motionWelcomeFillMs``，cubic-bezier(0.4, 0, 0.2, 1)），文字扫过转白、箭头在
+// ``theme.motionWelcomeForegroundMs`` 内由 45° 转到 90° 并从描边圆淡成实心白圆。
+// 胶囊高度、左右内边距、内容间距、箭头尺寸与阴影留白全部取 ``theme.welcome*``。
 Rectangle {
     id: root
     required property var form
@@ -19,41 +23,37 @@ Rectangle {
     property bool motionEnabled: true
     color: theme.readout_body
 
-    //: 与 Widgets 的版式基准一致：参考窗口 1600×1000，缩放夹在 0.6–1.5。
-    readonly property real referenceWidth: 1600
-    readonly property real referenceHeight: 1000
-    readonly property real layoutScale: Math.max(0.6, Math.min(1.5,
-        Math.min(width / referenceWidth, height / referenceHeight)))
-    readonly property real titlePointSize: 56 * layoutScale
-    readonly property real subtitlePointSize: 13 * layoutScale
-    readonly property real modePointSize: 13 * layoutScale
-    readonly property real loadPointSize: 11 * layoutScale
+    //: 与 Widgets 的版式基准一致：参考窗口与缩放上下限都来自主题。
+    readonly property real referenceWidth: root.theme.welcomeReferenceWidth
+    readonly property real referenceHeight: root.theme.welcomeReferenceHeight
+    readonly property real layoutScale: Math.max(root.theme.welcomeScaleMin,
+        Math.min(root.theme.welcomeScaleMax,
+            Math.min(width / referenceWidth, height / referenceHeight)))
+    readonly property real titlePointSize: root.theme.welcomeTitlePointSize
+        * layoutScale
+    readonly property real subtitlePointSize: root.theme.welcomeSubtitlePointSize
+        * layoutScale
+    readonly property real modePointSize: root.theme.welcomeModePointSize
+        * layoutScale
+    readonly property real loadPointSize: root.theme.welcomeLoadPointSize
+        * layoutScale
 
     // ---- 模式按钮（胶囊 + 扫入色块 + 箭头旋转） -----------------------------
-    //: 底子是页面统一的 MeasurementButton（同一套字体、焦点与键盘处理），背景与
-    //: 内容整体换成为欢迎页自绘的胶囊 + 色块 + 箭头。
+    //: 画面整块交给 ``ModeButtonPainted``（``QQuickPaintedItem``），它内部调用 Widgets 的
+    //: ``welcome_page.paint_mode_button``：投影、胶囊、扫入色块、白描边、文字与箭头都由
+    //: 同一份绘制代码画出来，尺寸也取自 ``mode_button_size``。这里只把两条动效进度
+    //: （``sweep`` / ``foreground``）按 Widgets 的时长与缓动推进。
     component ModeButton: MeasurementButton {
         id: modeButton
         theme: root.theme
         property real sweep: 0
         property real foregroundProgress: 0
-        readonly property color restText: root.theme.primary_pressed
-        readonly property real pillHeight: 52 * root.layoutScale
-        readonly property real pillPaddingX: 26 * root.layoutScale
-        readonly property real contentGap: 12 * root.layoutScale
-        readonly property real arrowSize: 32 * root.layoutScale
-        //: 投影画在控件矩形内部：Widgets 侧 SHADOW_MARGIN=18，两边一致。
-        readonly property real shadowMargin: 18
 
         hoverEnabled: true
         focusPolicy: Qt.StrongFocus
         padding: 0
-        font.family: "Microsoft YaHei UI"
-        font.pointSize: root.modePointSize
-        font.weight: Font.DemiBold
-        implicitWidth: 2 * pillPaddingX + label.implicitWidth + contentGap
-            + arrowSize + 2 * shadowMargin
-        implicitHeight: pillHeight + 2 * shadowMargin
+        implicitWidth: paintedButton.implicitWidth
+        implicitHeight: paintedButton.implicitHeight
 
         function animateHover() {
             const target = visible && hovered ? 1 : 0;
@@ -64,9 +64,11 @@ Rectangle {
                 foregroundProgress = target;
                 return;
             }
-            sweepAnimation.duration = Math.round(700 * Math.abs(sweep - target));
-            foregroundAnimation.duration =
-                Math.round(300 * Math.abs(foregroundProgress - target));
+            sweepAnimation.duration = Math.round(
+                root.theme.motionWelcomeFillMs * Math.abs(sweep - target));
+            foregroundAnimation.duration = Math.round(
+                root.theme.motionWelcomeForegroundMs
+                * Math.abs(foregroundProgress - target));
             sweepAnimation.to = target;
             sweepAnimation.start();
             foregroundAnimation.to = target;
@@ -100,105 +102,18 @@ Rectangle {
             easing.type: Easing.Linear
         }
 
-        background: Item {
-            id: buttonSurface
-            //: 胶囊在控件里的内缩：与阴影留白同宽。
-            readonly property real inset: modeButton.shadowMargin
-
-            Rectangle {
-                id: pill
-                anchors.fill: parent
-                anchors.margins: buttonSurface.inset
-                radius: height / 2
-                color: "#F9FAFB"
-                border.color: "#F9FAFB"
-                border.width: Math.max(1, 2 * root.layoutScale)
-
-                Canvas {
-                    id: sweepSurface
-                    anchors.fill: parent
-                    readonly property real progress: modeButton.sweep
-                    readonly property color fillColor: modeButton.down
-                        ? root.theme.accent_pressed : root.theme.accent
-                    onProgressChanged: requestPaint()
-                    onFillColorChanged: requestPaint()
-                    onPaint: {
-                        const ctx = getContext("2d");
-                        ctx.reset();
-                        const inset = pill.border.width;
-                        const radius = height / 2 - inset;
-                        if (progress <= 0 || radius <= 0 || width <= height)
-                            return;
-                        ctx.beginPath();
-                        ctx.arc(height / 2, height / 2, radius, Math.PI / 2, Math.PI * 1.5);
-                        ctx.arc(width - height / 2, height / 2, radius, -Math.PI / 2, Math.PI / 2);
-                        ctx.closePath();
-                        ctx.clip();
-                        ctx.beginPath();
-                        ctx.arc(width * (progress - 0.5), height / 2,
-                                width * (1 + 0.5 * progress) / 2, 0, Math.PI * 2);
-                        ctx.fillStyle = fillColor;
-                        ctx.fill();
-                    }
-                }
-            }
-            Rectangle {
-                anchors.fill: pill
-                anchors.margins: -3
-                radius: pill.height / 2 + 3
-                color: "transparent"
-                border.width: modeButton.visualFocus ? 2 : 0
-                border.color: modeButton.visualFocus ? root.theme.primary : "transparent"
-            }
+        //: 按钮就是这张卡片：按钮控件本身不画，``background`` 只放绘制项。
+        background: ModeButtonPainted {
+            id: paintedButton
+            anchors.fill: parent
+            text: modeButton.text
+            layoutScale: root.layoutScale
+            sweep: modeButton.sweep
+            foreground: modeButton.foregroundProgress
+            pressed: modeButton.pressed
+            focusVisible: modeButton.visualFocus
         }
-
-        contentItem: RowLayout {
-            anchors.centerIn: parent
-            spacing: modeButton.contentGap
-            Text {
-                id: label
-                text: modeButton.text
-                font: modeButton.font
-                color: Qt.rgba(
-                    modeButton.restText.r * (1 - modeButton.sweep) + modeButton.sweep,
-                    modeButton.restText.g * (1 - modeButton.sweep) + modeButton.sweep,
-                    modeButton.restText.b * (1 - modeButton.sweep) + modeButton.sweep,
-                    1
-                )
-                verticalAlignment: Text.AlignVCenter
-            }
-            Item {
-                Layout.preferredWidth: modeButton.arrowSize
-                Layout.preferredHeight: modeButton.arrowSize
-                Rectangle {
-                    anchors.fill: parent
-                    radius: width / 2
-                    color: Qt.rgba(1, 1, 1, modeButton.foregroundProgress)
-                    border.color: Qt.rgba(0.216, 0.255, 0.318,
-                                           1 - modeButton.foregroundProgress)
-                    border.width: Math.max(1, root.layoutScale)
-                }
-                Canvas {
-                    anchors.fill: parent
-                    rotation: 45 + 45 * modeButton.foregroundProgress
-                    onPaint: {
-                        const context = getContext("2d");
-                        context.clearRect(0, 0, width, height);
-                        context.strokeStyle = "#1F2937";
-                        context.lineWidth = Math.max(1, 2 * root.layoutScale);
-                        context.lineCap = "round";
-                        context.lineJoin = "round";
-                        context.beginPath();
-                        context.moveTo(width * 0.37, height * 0.45);
-                        context.lineTo(width * 0.5, height * 0.31);
-                        context.lineTo(width * 0.63, height * 0.45);
-                        context.moveTo(width * 0.5, height * 0.31);
-                        context.lineTo(width * 0.5, height * 0.69);
-                        context.stroke();
-                    }
-                }
-            }
-        }
+        contentItem: Item {}
 
         Keys.onReturnPressed: function (event) {
             if (!event.isAutoRepeat)
@@ -256,6 +171,7 @@ Rectangle {
         }
         Label {
             id: titleLabel
+            objectName: "welcomeTitle"
             Layout.alignment: Qt.AlignHCenter
             text: qsTr("功放自动测试系统")
             font.family: "Microsoft YaHei UI"
@@ -270,6 +186,7 @@ Rectangle {
         Item { Layout.preferredHeight: 6; Layout.minimumHeight: 6 }
         Label {
             id: subtitleLabel
+            objectName: "welcomeSubtitle"
             Layout.alignment: Qt.AlignHCenter
             text: qsTr("请选择本次测试模式")
             font.family: "Microsoft YaHei UI"

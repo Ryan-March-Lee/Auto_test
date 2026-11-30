@@ -41,6 +41,11 @@ for image in images:
     if not image.resolve().is_relative_to(release) or QImageReader(str(image)).read().isNull():
         raise RuntimeError(f'Release image not found or cannot be decoded: {image}')
 
+# QML 组件里引用的 Python 注册类型（欢迎页的 ModeButtonPainted）必须先注册，与生产
+# 装配（QuickHost / QQmlApplicationEngine 加载路径）一致。
+from presentation.qt.quick.qml_types import register_mode_button_type
+register_mode_button_type()
+
 engine = QQmlEngine()
 for relative in sys.argv[3:]:
     component = QQmlComponent(engine, QUrl.fromLocalFile(str(release / relative)))
@@ -109,12 +114,14 @@ def verify_and_close():
         if source != release / 'presentation/qt/quick/ConfigurationWindow.qml':
             raise RuntimeError(f'Independent window loaded outside the release: {source}')
         engine = context.engine()
+        allowed = {interpreter_directory, release, release / 'presentation/qt/quick'}
         for entry in engine.importPathList():
             if entry.startswith('qrc:'):
                 continue
             path = Path(entry).resolve()
-            if path != interpreter_directory and not path.is_relative_to(runtime):
-                raise RuntimeError(f'Unexpected QML import path: {entry}')
+            if path == interpreter_directory or path.is_relative_to(runtime) or path in allowed:
+                continue
+            raise RuntimeError(f'Unexpected QML import path: {entry}')
         verified = True
     finally:
         if not windows:

@@ -3,16 +3,40 @@
 from pathlib import Path
 
 from PySide6.QtCore import QUrl
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
 
+from ..theme import base_font
 from ..window_geometry import fit_window_to_screen
 
 CONFIGURATION_WINDOW = Path(__file__).resolve().with_name("ConfigurationWindow.qml")
 
 
+def apply_base_font() -> None:
+    """把 Widgets 的 ``base_font()`` 装到当前应用，QML 的默认文字度量才会与之一致。
+
+    QML 里没写 ``font.family`` 的文字沿用应用默认字体。不装这份字体时 Qt 只回落到
+    ``Sans Serif``（9pt），中文字形的上下伸与行距都和 ``Microsoft YaHei UI`` 不同：
+    28pt 标题会从 Widgets 的 47px 变成 49px，整页内容因此向下错开 2px。字体族与磅值
+    都取自同一份常量，两个入口的默认文字因此同源。
+    """
+    app = QGuiApplication.instance()
+    if app is None:
+        return
+    font = base_font()
+    current = app.font()
+    if list(current.families()) == list(font.families()) and current.pointSizeF() == font.pointSizeF():
+        return
+    app.setFont(font)
+
+
 def load_application_window(initial_properties: dict, *, source=CONFIGURATION_WINDOW, plots=()):
     """Return the owning engine and its hidden (already positioned) root window."""
+    from .qml_types import register_mode_button_type
+
+    apply_base_font()
+    register_mode_button_type()
     engine = QQmlApplicationEngine()
     for plot in plots:
         plot.register_provider(engine)

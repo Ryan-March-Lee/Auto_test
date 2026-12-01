@@ -1,0 +1,1204 @@
+{
+  "baseline_commit": "c87e8d1d601d80b198833d90db42882d979248c5",
+  "capture_tool": "tools/capture_qml_widget_baseline.py",
+  "window_client_size_logical_px": [
+    1280,
+    820
+  ],
+  "fixture": "Each capture gets a fresh temporary data root. The tracked config.mock.json and mock_data/ supply the bundled Mock run. The editable draft and simulated registry are derived from config.mock.json with two supplies.",
+  "data_state": "Discovery page: four selectable devices selected and one unknown. Rack page: DP8B1519 in slot 0 and DP8B0885 in slot 1. Power page: both supplies and both channels OFF. Test configuration page: driver mode enabled; the preceding flow sets DP8B1519 CH2 to DUT before entering the page. Measurement pages: bundled Mock connected, idle, no measurement results. History page: no loaded result.",
+  "hardware": "The scanner is explicitly built in SCAN_MODE_SIMULATED using demo_idn_responses from the temporary fixture registry. No TCP scan, VISA resource, or real instrument connection is used.",
+  "production_assembly": "Same window factories and application types as launcher.py --widgets and --quick-preview, called directly for fixture injection. MainWindow uses its default hybrid composition.",
+  "capture": "Fresh process per capture. Full 1280x820 logical client area via QWidget.grab or QQuickWindow.grabWindow; Qt Quick software rendering on both sides, native Windows platform.",
+  "animations": "Static end states; Widgets animations and QML wizard motion are disabled before display. The production motion toggle remains visible. QML wizard transitions are checked for a settled state before each grab.",
+  "source_files": {
+    "welcome": [
+      "presentation/qt/welcome_page.py",
+      "presentation/qt/quick/welcome.py",
+      "presentation/qt/quick/Welcome.qml"
+    ],
+    "discovery": [
+      "presentation/qt/instrument_setup_page.py",
+      "presentation/qt/instrument_discovery_panel.py",
+      "presentation/qt/quick/discovery_session.py",
+      "presentation/qt/quick/DeviceDiscovery.qml"
+    ],
+    "rack": [
+      "presentation/qt/rack_overview_page.py",
+      "presentation/qt/quick/rack_session.py",
+      "presentation/qt/quick/RackOverview.qml"
+    ],
+    "power": [
+      "presentation/qt/power_configuration_page.py",
+      "presentation/qt/power_card_wall.py",
+      "presentation/qt/quick/power_edit_session.py",
+      "presentation/qt/quick/PowerConfigurationForm.qml"
+    ],
+    "test_configuration": [
+      "presentation/qt/test_configuration_page.py",
+      "presentation/qt/quick/test_edit_session.py",
+      "presentation/qt/quick/TestConfigurationPage.qml",
+      "presentation/qt/quick/TestConfigurationForm.qml"
+    ],
+    "cable_loss": [
+      "presentation/qt/cable_loss_page.py",
+      "presentation/qt/quick/measurement_session.py",
+      "presentation/qt/quick/MeasurementWorkspace.qml"
+    ],
+    "driver_mapping": [
+      "presentation/qt/driver_mapping_page.py",
+      "presentation/qt/quick/measurement_session.py",
+      "presentation/qt/quick/MeasurementWorkspace.qml"
+    ],
+    "amplifier": [
+      "presentation/qt/amplifier_page.py",
+      "presentation/qt/quick/measurement_session.py",
+      "presentation/qt/quick/MeasurementWorkspace.qml"
+    ],
+    "history": [
+      "presentation/qt/visualization_page.py",
+      "presentation/qt/quick/history_session.py",
+      "presentation/qt/quick/HistoryWorkspace.qml",
+      "presentation/qt/quick/MeasurementWorkspace.qml"
+    ]
+  },
+  "tests": {
+    "welcome": [
+      "tests/ui/test_quick_host.py",
+      "tests/integration/test_main_window_flow.py"
+    ],
+    "discovery": [
+      "tests/ui/test_quick_discovery_layout.py",
+      "tests/integration/device_discovery/test_discovery_phase.py",
+      "tests/integration/device_discovery/test_panel_presentation.py"
+    ],
+    "rack": [
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_independent_configuration_wizard.py"
+    ],
+    "power": [
+      "tests/ui/test_quick_power_card.py",
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_independent_configuration_wizard.py"
+    ],
+    "test_configuration": [
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_independent_configuration_wizard.py"
+    ],
+    "cable_loss": [
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_simulated_run_lifecycle.py"
+    ],
+    "driver_mapping": [
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_simulated_run_lifecycle.py"
+    ],
+    "amplifier": [
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_simulated_run_lifecycle.py"
+    ],
+    "history": [
+      "tests/integration/test_run_history_service.py",
+      "tests/integration/test_visualization_export.py"
+    ]
+  },
+  "major_interactions": {
+    "welcome": [
+      "Select test mode",
+      "Load a saved configuration"
+    ],
+    "discovery": [
+      "Edit subnet/mode",
+      "Simulated scan",
+      "Select discovered devices",
+      "Apply selection or return"
+    ],
+    "rack": [
+      "Place/move power cards in nine slots",
+      "Back/continue"
+    ],
+    "power": [
+      "Set channel role",
+      "Set voltage/current/protection and order",
+      "Back/continue"
+    ],
+    "test_configuration": [
+      "Edit frequencies, power plans, DUT/driver parameters",
+      "Save, return, simulate final action"
+    ],
+    "cable_loss": [
+      "Configure wiring",
+      "Start/stop/load",
+      "Navigate to another stage"
+    ],
+    "driver_mapping": [
+      "Configure wiring",
+      "Start/stop/load",
+      "Navigate to another stage"
+    ],
+    "amplifier": [
+      "Configure wiring",
+      "Start/stop/load",
+      "Navigate to another stage"
+    ],
+    "history": [
+      "Open/filter/load history",
+      "Browse frequencies",
+      "Open report/export"
+    ]
+  },
+  "not_compared": {
+    "welcome": [
+      "Button hover fill/foreground animation",
+      "Link/button focus and pressed states"
+    ],
+    "discovery": [
+      "Wait-stack and dealing animation frames",
+      "Scan failure/cancel, empty result, partial selection",
+      "Tooltips/focus"
+    ],
+    "rack": [
+      "Enter/exit/deal animation frames",
+      "Empty/partially filled rack",
+      "Interactive drag gesture"
+    ],
+    "power": [
+      "Card morph and intro animation frames",
+      "Edited numeric values, invalid, disabled and read-only states",
+      "Different layouts with other supply counts"
+    ],
+    "test_configuration": [
+      "Validation/read-only/finalizing/error states",
+      "Long-form scrolling, edited data"
+    ],
+    "cable_loss": [
+      "Active/waiting/error/completed states",
+      "Stage results, calibration source and graph data",
+      "Connection dialogs"
+    ],
+    "driver_mapping": [
+      "Active/waiting/error/completed states",
+      "Calibration source and graph data",
+      "Connection dialogs"
+    ],
+    "amplifier": [
+      "Active/waiting/error/completed states",
+      "Calibration sources and graph data",
+      "Connection dialogs"
+    ],
+    "history": [
+      "Non-empty history and plotted data",
+      "Picker/load error/export/report dialogs"
+    ]
+  },
+  "screenshots": {
+    "welcome.widgets": {
+      "file": "welcome-widgets.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "welcome",
+      "motionEnabled": false,
+      "pageState": {
+        "mock": false,
+        "simulated_run": false,
+        "busy": false
+      }
+    },
+    "welcome.qml": {
+      "file": "welcome-qml.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "welcome",
+      "motionEnabled": false,
+      "pageState": {
+        "mock": false,
+        "simulated_run": false,
+        "busy": false
+      }
+    },
+    "discovery.widgets": {
+      "file": "discovery-widgets.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "discovery",
+      "motionEnabled": false,
+      "pageState": {
+        "cards": [
+          {
+            "code": "5462",
+            "checkable": true,
+            "selected": true
+          },
+          {
+            "code": "DP8B1519",
+            "checkable": true,
+            "selected": true
+          },
+          {
+            "code": "DP8B0885",
+            "checkable": true,
+            "selected": true
+          },
+          {
+            "code": "QZNI0866",
+            "checkable": true,
+            "selected": true
+          },
+          {
+            "code": "MY51234567",
+            "checkable": false,
+            "selected": false
+          }
+        ],
+        "selected_count": 4,
+        "scanning": false
+      }
+    },
+    "discovery.qml": {
+      "file": "discovery-qml.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "discovery",
+      "motionEnabled": false,
+      "pageState": {
+        "cards": [
+          {
+            "code": "5462",
+            "checkable": true,
+            "selected": true
+          },
+          {
+            "code": "DP8B1519",
+            "checkable": true,
+            "selected": true
+          },
+          {
+            "code": "DP8B0885",
+            "checkable": true,
+            "selected": true
+          },
+          {
+            "code": "QZNI0866",
+            "checkable": true,
+            "selected": true
+          },
+          {
+            "code": "MY51234567",
+            "checkable": false,
+            "selected": false
+          }
+        ],
+        "selected_count": 4,
+        "scanning": false
+      }
+    },
+    "rack.widgets": {
+      "file": "rack-widgets.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "rack",
+      "motionEnabled": false,
+      "pageState": {
+        "slots": {
+          "DP8B1519": 0,
+          "DP8B0885": 1
+        }
+      }
+    },
+    "rack.qml": {
+      "file": "rack-qml.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "rack",
+      "motionEnabled": false,
+      "pageState": {
+        "slots": {
+          "DP8B1519": 0,
+          "DP8B0885": 1
+        }
+      }
+    },
+    "power.widgets": {
+      "file": "power-widgets.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "power",
+      "motionEnabled": false,
+      "pageState": {
+        "supplies": {
+          "DP8B1519": {
+            "CH1": "off",
+            "CH2": "off"
+          },
+          "DP8B0885": {
+            "CH1": "off",
+            "CH2": "off"
+          }
+        }
+      }
+    },
+    "power.qml": {
+      "file": "power-qml.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "power",
+      "motionEnabled": false,
+      "pageState": {
+        "supplies": {
+          "DP8B1519": {
+            "CH1": "off",
+            "CH2": "off"
+          },
+          "DP8B0885": {
+            "CH1": "off",
+            "CH2": "off"
+          }
+        }
+      }
+    },
+    "test_configuration.widgets": {
+      "file": "test_configuration-widgets.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "test_configuration",
+      "motionEnabled": false,
+      "pageState": {
+        "driver_mode": true,
+        "dut_channel": "dut"
+      }
+    },
+    "test_configuration.qml": {
+      "file": "test_configuration-qml.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "test_configuration",
+      "motionEnabled": false,
+      "pageState": {
+        "driver_mode": true,
+        "dut_channel": "dut"
+      }
+    },
+    "cable_loss.widgets": {
+      "file": "cable_loss-widgets.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "cable_loss",
+      "motionEnabled": false,
+      "pageState": {
+        "mock": true,
+        "simulated_run": true,
+        "busy": false
+      }
+    },
+    "cable_loss.qml": {
+      "file": "cable_loss-qml.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "cable_loss",
+      "motionEnabled": false,
+      "pageState": {
+        "mock": true,
+        "simulated_run": true,
+        "busy": false
+      }
+    },
+    "driver_mapping.widgets": {
+      "file": "driver_mapping-widgets.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "driver_mapping",
+      "motionEnabled": false,
+      "pageState": {
+        "mock": true,
+        "simulated_run": true,
+        "busy": false
+      }
+    },
+    "driver_mapping.qml": {
+      "file": "driver_mapping-qml.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "driver_mapping",
+      "motionEnabled": false,
+      "pageState": {
+        "mock": true,
+        "simulated_run": true,
+        "busy": false
+      }
+    },
+    "amplifier.widgets": {
+      "file": "amplifier-widgets.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "amplifier",
+      "motionEnabled": false,
+      "pageState": {
+        "mock": true,
+        "simulated_run": true,
+        "busy": false
+      }
+    },
+    "amplifier.qml": {
+      "file": "amplifier-qml.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "amplifier",
+      "motionEnabled": false,
+      "pageState": {
+        "mock": true,
+        "simulated_run": true,
+        "busy": false
+      }
+    },
+    "history.widgets": {
+      "file": "history-widgets.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "history",
+      "motionEnabled": false,
+      "pageState": {
+        "mock": true,
+        "simulated_run": true,
+        "busy": false,
+        "history_loaded": false
+      }
+    },
+    "history.qml": {
+      "file": "history-qml.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "history",
+      "motionEnabled": false,
+      "pageState": {
+        "mock": true,
+        "simulated_run": true,
+        "busy": false,
+        "history_loaded": false
+      }
+    }
+  },
+  "observed_differences": {
+    "welcome": [
+      "静态截图中 QML 右上角仍显示生产动效开关“开启动效”；Widgets 窗口没有对应悬浮控件。"
+    ],
+    "discovery": [
+      "两端均显示四台可选设备和一台未知设备；卡片宽度、图片比例、操作区几何位置及返回链接位置存在可见差异。"
+    ],
+    "rack": [
+      "两端的两台电源格位及仪器链路一致；QML 动效开关与页脚状态控件的表达不同。"
+    ],
+    "power": [
+      "两端均显示 DP8B1519、DP8B0885 且四个通道均为 OFF；卡片文字度量、间距、阴影和控件细节仍待量测。"
+    ],
+    "test_configuration": [
+      "两端主要表单事实和分区均存在；顶栏操作入口及细部宽度/间距仍有差异。"
+    ],
+    "cable_loss": [
+      "QML 图表绘制区被压缩在结果面的底部，Widgets 则使用可用结果高度；这是阻断级布局差异。"
+    ],
+    "driver_mapping": [
+      "QML 图表绘制区被压缩在结果面的底部，Widgets 则使用可用结果高度；这是阻断级布局差异。"
+    ],
+    "amplifier": [
+      "QML 图表绘制区被压缩在结果面的底部，Widgets 则使用可用结果高度；这是阻断级布局差异。"
+    ],
+    "history": [
+      "QML 历史空态缺少 Widgets 左侧完整的操作/频点控件布局。"
+    ]
+  },
+  "next_page": "welcome",
+  "baseline_status": "phase_0_baseline_only; no page is marked visually equivalent",
+  "capture_generated_at_utc": "2026-12-01T03:34:45.777213+00:00",
+  "working_tree_status": [
+    " M \"docs/QML\\350\\247\\206\\350\\247\\211\\347\\255\\211\\344\\273\\267\\344\\270\\216Widgets\\351\\200\\200\\345\\275\\271\\347\\237\\255\\350\\267\\257\\347\\272\\277\\345\\233\\276.md\"",
+    " M tests/test_simulation_chain.py",
+    " M tests/test_simulation_runtime.py",
+    "?? docs/qml-widget-baseline/",
+    "?? tools/capture_qml_widget_baseline.py"
+  ],
+  "source_digests_sha256": {
+    "presentation/qt/welcome_page.py": "8afcf053ba642f852b787ef275ac0ae4ebcbc473bdc69ab8f18972a73a85517b",
+    "presentation/qt/quick/welcome.py": "fa300b98258bb5c6beda5840a61fcd66ab04df75c86be20ff9141bc7fee1bd3c",
+    "presentation/qt/quick/Welcome.qml": "b1ed05d941cba2b7ba0606154e7025ed28bd510c414c6ed4d41a27e0d7f974c0",
+    "presentation/qt/instrument_setup_page.py": "ff3b5667f7f7ccadac3c4ab886323012627a4f44b9ed0fdce4b9f11fa553f608",
+    "presentation/qt/instrument_discovery_panel.py": "c961e282acdc3e0f265103000f194e9ba95d9066817623c55703e2f1bf55cccb",
+    "presentation/qt/quick/discovery_session.py": "562895afee9c7784f1932339663ca224704cca9f23966819760dd2a70b285dda",
+    "presentation/qt/quick/DeviceDiscovery.qml": "2314038c643690d660a82d7bc21f117bb2d0198332db2a50cb1b377114fdd853",
+    "presentation/qt/rack_overview_page.py": "8379c3eb8696e5cb7436f1f6c49b75b0ee37dec09c50bc8d58a33ae8eaf6ecaf",
+    "presentation/qt/quick/rack_session.py": "9818925e5d5ec6b3166a1805def589a8c8a2aee638457f8f0b9932c6e4b90b06",
+    "presentation/qt/quick/RackOverview.qml": "31325452739366a50ac6695be7c9f14cee174b97339e8fca69a0c24848ec6b87",
+    "presentation/qt/power_configuration_page.py": "0789c2250d5df6a71025eaf566aa107291250638b7674a7206c508c838265ff0",
+    "presentation/qt/power_card_wall.py": "c0a1d32d0fbe0cbe3e5f9ed1e54dc69d38a2b6d249ffa301c40c926ef9f79edb",
+    "presentation/qt/quick/power_edit_session.py": "f0318e39fac9b6296b3b7f80068a0af46394d0cf76d8c92577882a2a0e0899b3",
+    "presentation/qt/quick/PowerConfigurationForm.qml": "e50fdf6f802e5ee48240adb3e98e9b4067a7f83de94cc7ed465246a2de6f7d02",
+    "presentation/qt/test_configuration_page.py": "1c5432c8abf572a7f9bf3c18399ade2c13b07644f44b18d6d0e3de8f8080980b",
+    "presentation/qt/quick/test_edit_session.py": "1ea5c97c33b08fe843f8fb43cfcbcca48fcca18de6ead30e279cbca3496f33f9",
+    "presentation/qt/quick/TestConfigurationPage.qml": "cef4959246779caf4d3b8eb78438009b6d422a4c9a1ba34ecec7d49660615f53",
+    "presentation/qt/quick/TestConfigurationForm.qml": "b31a0d26ea9569a05d4487d0f6c7c0ec79d6149ecd59c77d5a3c660a542c7797",
+    "presentation/qt/cable_loss_page.py": "52f695efcd1570b0b6b67930e6b91915c1e1962f374db4c9be01475949f32fa4",
+    "presentation/qt/quick/measurement_session.py": "53ab5626079de72fdfa37c5ee5359f9e06b9ef571b7405de199592dd01afdef6",
+    "presentation/qt/quick/MeasurementWorkspace.qml": "4e1ad8bdd61b18ab0d58dab54c1fb78d43859c0f462d71881231e5ea4f28ebd6",
+    "presentation/qt/driver_mapping_page.py": "1e8e8909ce6e8ee95034ebd77a06f4dc5cc433b8e7d48c890d572bd38bebb8b1",
+    "presentation/qt/amplifier_page.py": "20f64d34572f2290edc1e507e12452f6244846bc724271b80265d2255dfb1957",
+    "presentation/qt/visualization_page.py": "44e5fc51ac50323e53c5b148e9eb8f74deb0fa6ee36be8295e03a57eee571f66",
+    "presentation/qt/quick/history_session.py": "f3d85effd812c41df194b9e3fc84d797246e26343999bb42c5184bf0872131fa",
+    "presentation/qt/quick/HistoryWorkspace.qml": "986b09b1bef2f4e76ad8100bdaebb2d2e2ec9112974dfd2979e494f30b733ff9",
+    "tests/ui/test_quick_host.py": "f93e0b87482ccefbb72373368a55a39cd42589932b3041f62eaf96e5233dbf55",
+    "tests/integration/test_main_window_flow.py": "d925dd529e4b7afe7d9f64e60ddc2951f08773c86749dab59404173c2f5f0392",
+    "tests/ui/test_quick_discovery_layout.py": "15fefc29ef84f8372fb6e75b3e45faf2d99a9ecfdee31efc0c7276e1f1504bbd",
+    "tests/integration/device_discovery/test_discovery_phase.py": "205be56d057444cad2326054bd089642c7cb436714b9c0f133910f89ad53b350",
+    "tests/integration/device_discovery/test_panel_presentation.py": "8ee8ff0dfe7a3094c7cf0b710e1f25ae0632f3d3bfe3cd6a7c967df8c0622c25",
+    "tests/integration/test_independent_configuration_wizard.py": "ecd34bf1a9b76f1dd906d947d8532f4b3b28619f6ab4c645e07758bb6f219326",
+    "tests/ui/test_quick_power_card.py": "14f883bc43af37cc7fe86249e6bd31b614cb4d07a1202f85c0d4c3313f8f1f4d",
+    "tests/integration/test_simulated_run_lifecycle.py": "ee41824181175fef464d4537150e12c98f495cdde1a94adca8ae7c7330593cb3",
+    "tests/integration/test_run_history_service.py": "63e071afe1f2ff3bec54ff5d6a0b772dcb634b6a647e63fabc03efec72ac175b",
+    "tests/integration/test_visualization_export.py": "6bba18cf963de1cdf7a3af4b7b7fcd627fbcdd0c731f8ff29b43229cc227f704",
+    "tools/capture_qml_widget_baseline.py": "3b6554bf57b3af3ab5445c43629fecb24ec0f75cda08810512905d36f70937c0"
+  },
+  "fixture_digests_sha256": {
+    "config.mock.json": "bd2d3ce569fe2fa7fd086c905427b6b3e624f974752fc16b37f3e47b793d5c75",
+    "mock_data/README.md": "61e68ca6d75fb55408eecfee14245ca24c99380e0233a1dee34c694f668a3dea",
+    "mock_data/amplifier/20261117T070237Z_7b3d9f21.json": "225ec66c7234f9510792e9905702383c530426a74ca98ed0fa669f8f7a237307",
+    "mock_data/amplifier/readings.json": "42360eef62b3fd201eb0d6078468851a82c3800d85ce25356abb517b011ec98b",
+    "mock_data/amplifier/scenario.json": "ba9a0dd9546e64811bc93b45c08e5c9c1fbde9548208f30bc89f6b9178d1bdc4",
+    "mock_data/cable_loss/20261117T060245Z_9b2e7d10.json": "6c6a77906f98e786da21e1e610e6e9b235d4052d24844fa42ec50b0f2172d480",
+    "mock_data/cable_loss/readings.json": "e9e32e1f0b0dd6d05d8aa92913c10323d77407d54f5ab39d930b17fa3f1d4a2d",
+    "mock_data/cable_loss/scenario.json": "7200f64b21b0f5359a4892c511d2dde76f137e479e98f7fe525df7fadb7d1c6e",
+    "mock_data/driver_mapping/20261117T060600Z_5c1d9e42.json": "e3e8ab3af822582bd5be9942ff7dd76f5fa0df1c76624d1995e5a13f37ceeb80",
+    "mock_data/driver_mapping/readings.json": "b76ec1a2ca19965e2497cf6860544fe3315bf57d4c2f95dfbc69b69ee00eb9f6",
+    "mock_data/driver_mapping/scenario.json": "07f35114a8cf5495ad95a4182e6c5451af70c4648ad24ce92314daddd71bcfb2"
+  },
+  "capture_conditions": {
+    "window_client_size_logical_px": [
+      1280,
+      820
+    ],
+    "screen_geometry": [
+      0,
+      0,
+      1920,
+      1080
+    ],
+    "available_geometry": [
+      0,
+      0,
+      1920,
+      1032
+    ],
+    "window_geometry": [
+      201,
+      41,
+      1280,
+      820
+    ],
+    "logical_dpi": 96.0,
+    "device_pixel_ratio": 1.0,
+    "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+    "resolved_font": "Microsoft YaHei UI",
+    "qt": "6.11.2",
+    "platform": "windows",
+    "qt_quick_backend": "software",
+    "motion_enabled": false
+  },
+  "capture_verification": {
+    "page_count": 9,
+    "paired_screenshot_count": 18,
+    "all_page_states_equal": true,
+    "all_capture_conditions_equal": true,
+    "all_frontends_use_static_motion": true
+  }
+}

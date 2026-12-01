@@ -80,6 +80,7 @@ from instrument.simulation_port import (
 
 PROJECT_ROOT = Path(__file__).parents[1]
 MOCK_CONFIG_PATH = PROJECT_ROOT / "config.mock.json"
+PARITY_EVIDENCE_TOP_LEVELS = ("parity",)
 MEASUREMENT_STAGES = (
     MeasurementStage.CABLE_LOSS,
     MeasurementStage.DRIVER_MAPPING,
@@ -101,7 +102,7 @@ def _frequency(value):
     return Frequency.from_ghz(float(value))
 
 
-def _snapshot_tree(root):
+def _snapshot_tree(root, *, ignored_top_levels=()):
     """记录目录的元数据指纹；用于证明真实 runs/ 与 test_results/ 未被改动。
 
     只读文件系统信息，不读取/散列文件内容：真实结果目录可能很大，而验收要证明的是
@@ -111,9 +112,20 @@ def _snapshot_tree(root):
     root = Path(root)
     if not root.exists():
         return ()
-    stat = root.stat()
-    entries = [(".", "dir", 0, stat.st_mtime_ns)]
-    for path in sorted(root.rglob("*")):
+    ignored = frozenset(ignored_top_levels)
+    if not ignored:
+        stat = root.stat()
+        entries = [(".", "dir", 0, stat.st_mtime_ns)]
+        paths = sorted(root.rglob("*"))
+    else:
+        paths = [
+            path for path in sorted(root.rglob("*"))
+            if path.relative_to(root).parts[0] not in ignored
+        ]
+        if not paths:
+            return ()
+        entries = [(".", "dir", 0, 0)]
+    for path in paths:
         item = path.stat()
         if path.is_dir():
             entries.append(
@@ -365,7 +377,9 @@ class SimulationChainTestCase(unittest.TestCase):
 
     def _snapshot_real_directories(self):
         return tuple(
-            (label, _snapshot_tree(path)) for label, path in self._real_roots
+            (label, _snapshot_tree(path, ignored_top_levels=PARITY_EVIDENCE_TOP_LEVELS)
+             if label == "test_results" else _snapshot_tree(path))
+            for label, path in self._real_roots
         )
 
     def _assert_real_directories_untouched(self, run_id=None):

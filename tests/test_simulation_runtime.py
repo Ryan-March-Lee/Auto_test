@@ -45,16 +45,28 @@ MOCK_TYPES = (
     MeasurementType.DRIVER_POWER_MAPPING,
     MeasurementType.AMPLIFIER,
 )
+PARITY_EVIDENCE_TOP_LEVELS = ("parity",)
 
 
-def _snapshot_tree(root):
+def _snapshot_tree(root, *, ignored_top_levels=()):
     """目录元数据指纹：证明真实数据根在测试期间没有新增/删除/改写条目。"""
     root = Path(root)
     if not root.exists():
         return ()
-    stat = root.stat()
-    entries = [(".", "dir", 0, stat.st_mtime_ns)]
-    for path in sorted(root.rglob("*")):
+    ignored = frozenset(ignored_top_levels)
+    if not ignored:
+        stat = root.stat()
+        entries = [(".", "dir", 0, stat.st_mtime_ns)]
+        paths = sorted(root.rglob("*"))
+    else:
+        paths = [
+            path for path in sorted(root.rglob("*"))
+            if path.relative_to(root).parts[0] not in ignored
+        ]
+        if not paths:
+            return ()
+        entries = [(".", "dir", 0, 0)]
+    for path in paths:
         item = path.stat()
         entries.append(
             (
@@ -95,14 +107,17 @@ class SimulationRuntimeTestCase(unittest.TestCase):
             ("test_results", DEFAULT_PATHS.test_results_dir),
         )
         self.real_before = tuple(
-            (name, _snapshot_tree(path)) for name, path in self.real_roots
+            (name, _snapshot_tree(path, ignored_top_levels=PARITY_EVIDENCE_TOP_LEVELS)
+             if name == "test_results" else _snapshot_tree(path))
+            for name, path in self.real_roots
         )
 
     def tearDown(self):
         try:
             for name, path in self.real_roots:
                 self.assertEqual(
-                    _snapshot_tree(path),
+                    (_snapshot_tree(path, ignored_top_levels=PARITY_EVIDENCE_TOP_LEVELS)
+                     if name == "test_results" else _snapshot_tree(path)),
                     dict(self.real_before)[name],
                     f"真实 {name} 目录在仿真运行装配测试中被改动",
                 )
@@ -119,6 +134,28 @@ class SimulationRuntimeTestCase(unittest.TestCase):
             **overrides,
         )
 
+
+class SimulationRuntimeSnapshotTests(unittest.TestCase):
+    def test_parity_evidence_is_ignored_but_business_results_are_not(self):
+        with tempfile.TemporaryDirectory() as directory:
+            results_root = Path(directory) / "test_results"
+            parity = results_root / "parity" / "baseline.json"
+            parity.parent.mkdir(parents=True)
+            parity.write_text("evidence", encoding="utf-8")
+            before_business_write = _snapshot_tree(
+                results_root,
+                ignored_top_levels=PARITY_EVIDENCE_TOP_LEVELS,
+            )
+            self.assertEqual(before_business_write, ())
+
+            business_result = results_root / "cable_loss" / "result.json"
+            business_result.parent.mkdir(parents=True)
+            business_result.write_text("business result", encoding="utf-8")
+            after_business_write = _snapshot_tree(
+                results_root,
+                ignored_top_levels=PARITY_EVIDENCE_TOP_LEVELS,
+            )
+            self.assertNotEqual(after_business_write, before_business_write)
 
 class PrepareSimulatedRunTests(SimulationRuntimeTestCase):
     def test_prepare_creates_a_real_run_marker_and_frozen_readings(self):

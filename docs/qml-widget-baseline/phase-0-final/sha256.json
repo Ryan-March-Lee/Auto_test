@@ -1,0 +1,20 @@
+{
+  "welcome-widgets.png": "25f9772200010a34c52624ea7506f2e94e9fed7f318650471d4da0822d6b0cc5",
+  "welcome-qml.png": "a2572736cfa51c2ff527d2ddb15296176758dc14bddee1643ed951d6ea5f4158",
+  "discovery-widgets.png": "5543bc7357b1eeb7cd9cbcc48dce28be47cb01d53bcf234648e7a78abad72f1b",
+  "discovery-qml.png": "e65baa39241be98c94681db2e07f96c6afdfbd2e09232275ea92bf1303decba0",
+  "rack-widgets.png": "bc4c3851c6d6929376ac24bbfcf807928d8f166e6bbb8819a195e3d7e925937f",
+  "rack-qml.png": "629ca6fa8a8bceddceb56cbee97a05b6ffcaf8bd66ce2de12240ec225d3ec972",
+  "power-widgets.png": "385b973812db85a10e9cb4fd685a36456fcd035528b08b23e8b66efe69a8bd86",
+  "power-qml.png": "cdd3edda10e2fe2733342ee92258514c713b284d23c3380780fadfb5fe8a07bd",
+  "test_configuration-widgets.png": "0ec24c60455789584f5e041e871f39a3ab5703022356c624b5b5d166e95e8a8f",
+  "test_configuration-qml.png": "6c0fcea07ead190ee25359c9e69c05deab1af816f88ff398eeddc7a804ca3fb8",
+  "cable_loss-widgets.png": "f4efae32aabc9f98b6417c3033bf2136c7a1af280ee3b227b64ffb198986bc16",
+  "cable_loss-qml.png": "395e65d6a7e958df9c379dd19bc48bd328d4ee387ca81c2fe9f5a88cc924a049",
+  "driver_mapping-widgets.png": "955500b899252cf96487ba5e1daaaef2b436bda62464e7c7faf505b4081b1590",
+  "driver_mapping-qml.png": "db43f7d5b8ace1f2e24c77e04c5f860c6cbf89930be7e9d9eb7586f25dec71a0",
+  "amplifier-widgets.png": "a765e9976595e4125a7331f864d0b63d0956248ec2abdb1c8d8d1c4ea4c1164c",
+  "amplifier-qml.png": "e12f4c6d11e88a11c881912b13f8aac3cbde3d79ab05c01997b60b28e2ce2dc9",
+  "history-widgets.png": "8be7403afe4e55d826a591372da08ed63c75eb48565a04a6ee4b01ae5944fb71",
+  "history-qml.png": "e97cdce20a4e1dd8111ac40b815e30cf42c8b018b7587c0d58d96ccd23be851c"
+}

@@ -78,3 +78,14 @@
 - 每页开始前阅读对应 Widgets/QML 实现和测试，先复现差异再修改；不能凭组件名称推断两边行为一致。
 - 未经用户要求，不整理无关文件、不重写应用架构、不提前切换默认入口或删除回退代码。
 - 每次汇报当前阶段/页面、通过与未通过项、截图位置、测试命令及结果、下一页面或阻塞原因。仅在证据满足门槛后更新状态。
+
+## 阶段 0 收尾记录（2026-12-01）
+
+- 九个页面均已使用 `--widgets` 与 `--quick-preview` 的生产窗口装配完成成对截图；固定客户区为 1280×820 逻辑像素，使用独立临时 fixture、模拟扫描和 bundled Mock，不连接真实仪器。
+- 静态基线在两个前端显示前关闭动效，保留真实的 QML 动效开关；采集器对窗口条件、页面业务状态和截图哈希执行双端校验，失败采集目录自动清理。
+- 最终可交接证据归档于 `docs/qml-widget-baseline/phase-0-final/`；本地复现输出使用 `test_results/parity/<commit>/`。归档包含 18 张截图、`baseline.json`、`README.md` 和 `sha256.json`。
+- `baseline.json` 记录源文件/fixture SHA-256、采集时工作树状态、窗口/DPI/DPR/字体/Qt 条件、逐页业务状态和未对照项。当前没有页面被标记为阶段 1 视觉通过。
+- `test_results/parity/` 被定义为独立的视觉证据子树；仿真目录快照只忽略该顶层子树，业务结果目录及 `runs/` 仍严格保护。新增回归已证明 parity 证据不会污染测试，而写入 `test_results/cable_loss/` 等业务目录仍会被检测。
+- 首个阶段 1 页面仍为欢迎页；默认入口、Widgets 回退入口和生产业务规则均未改变。
+- 最终验证：仿真目录守卫用例 19 项通过；`tools/run_tests.py --layer ui` 通过（1354 tests）；`tools/run_tests.py` 在 `test_results/parity/<commit>/stage-0-final` 存在时通过（2521 tests，10 skipped）；`launcher.py --check` 和 `launcher.py --validate-config` 均通过。配置校验仅报告现有模拟绑定警告。
+- 测试日志：`C:\Users\dell\OneDrive\opencode\phase0-test-staging\phase0-ui-final-release.log`、`phase0-offline-final-release.log`、`phase0-launcher-check-release.log`、`phase0-config-validation-release.log`、`phase0-sim-final.log`。

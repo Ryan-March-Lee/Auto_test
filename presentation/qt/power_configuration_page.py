@@ -972,9 +972,20 @@ class PowerConfigurationPage(PageControllerBindingMixin, QWidget):
         """用新的设备绑定刷新电源选项与卡片，保留尚未提交的编辑。
 
         绑定写入仍由仪器设置页经配置会话完成；本页只接收结果，不自己扫描设备、
-        不挑默认电源，也不改写配置引用。
+        不挑默认电源。新绑定是本次电源集合的权威来源；删除旧配置中未重新选择的
+        电源，避免离线扫描留下的设备继续显示。
         """
         self.device_bindings = bindings if isinstance(bindings, Mapping) else {}
+        instruments = self.config.get("instruments")
+        if isinstance(instruments, dict):
+            records = power_supply_bindings(self.device_bindings)
+            supplies = instruments.get("power_supplies")
+            if isinstance(supplies, dict):
+                instruments["power_supplies"] = {
+                    supply_id: entry
+                    for supply_id, entry in supplies.items()
+                    if supply_id in records
+                }
         self._silent = True
         try:
             self._refresh_power_plans(preserve=True)

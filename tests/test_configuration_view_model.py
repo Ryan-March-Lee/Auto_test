@@ -432,6 +432,9 @@ class ConfigurationViewModelBindingTests(unittest.TestCase):
         self.assertEqual(
             list(outcome.state.bindings["power_supplies"]), ["DP8B0885"]
         )
+        self.assertEqual(
+            [item.supply_id for item in outcome.state.draft.power_supplies], []
+        )
         # 页面拿到的是可以自由读写的副本。
         snapshot = outcome.state.bindings_snapshot()
         snapshot["power_supplies"].clear()
@@ -439,6 +442,29 @@ class ConfigurationViewModelBindingTests(unittest.TestCase):
             list(view.bindings["power_supplies"]), ["DP8B0885"]
         )
         self.assertTrue(outcome.state.dirty)
+
+    def test_selection_drops_power_parameters_from_previous_scan(self):
+        document = _config()
+        document["instruments"]["power_supplies"]["DP8B0885"] = {
+            "label": "DP8B0885",
+            "model": "DP832A",
+            "full_code": "DP8B174400885",
+            "device_key": "rigol technologies:dp8b174400885",
+            "address": "sim::old-ps",
+            "enabled": True,
+            "channels": {},
+        }
+        view = _loaded(document)
+
+        outcome = view.apply_device_selection(
+            _selection_request(_discovered_power_supply("DP8B1519"))
+        )
+
+        self.assertTrue(outcome.ok, outcome.messages())
+        document = view.state.draft.to_document()
+        self.assertEqual(
+            list(document["instruments"]["power_supplies"]), ["DP8B1519"]
+        )
 
     def test_rejected_selection_keeps_the_previous_bindings_and_state(self):
         view = _loaded()

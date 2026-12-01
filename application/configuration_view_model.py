@@ -602,7 +602,19 @@ class ConfigurationViewModel:
 
         self._bindings = _bindings_snapshot(result.to_mapping())
         read = ConfigurationDraft.from_document({}, bindings=self._bindings)
-        self._draft = replace(self._draft, bindings=read.draft.bindings)
+        selected_supply_ids = set(read.draft.bindings.power_supplies)
+        # 设备选择是整批替换。只保留新选择中仍存在的电源参数，否则上一次模拟扫描
+        # 遗留的条目会在下一次写配置时与新绑定取并集而重新出现。
+        current_supplies = tuple(
+            supply
+            for supply in self._draft.power_supplies
+            if supply.supply_id in selected_supply_ids
+        )
+        self._draft = replace(
+            self._draft,
+            bindings=read.draft.bindings,
+            power_supplies=current_supplies,
+        )
         previous = (
             ValidationResult()
             if self._validation_is_formal

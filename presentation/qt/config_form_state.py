@@ -525,6 +525,14 @@ class ConfigFormState:
         config = copy.deepcopy(base if base is not None else self.config)
         instruments = _dict_copy(config.get("instruments"))
         supplies = _dict_copy(instruments.get("power_supplies"))
+        # 成功的设备选择是整批替换。存在绑定时，绑定集合就是电源集合的权威来源；
+        # 合并当前卡片读数前，先丢弃上一次模拟扫描遗留的条目。
+        bindings = getattr(self.widgets, "device_bindings", None)
+        records = power_supply_bindings(bindings) if isinstance(bindings, Mapping) else None
+        if records is not None:
+            supplies = {
+                name: value for name, value in supplies.items() if name in records
+            }
         fragment = self.read_power_supply_config().get("instruments", {}).get(
             "power_supplies", {}
         )
@@ -537,9 +545,7 @@ class ConfigFormState:
         # 连接状态只来自设备绑定：电源页校验的是“这次绑定的设备能不能按计划上电”，
         # 因此先把每台电源的地址/启用状态按当前绑定刷新一遍，再交给正式校验。绑定写入
         # 与测试配置页共用同一个 `_apply_device_binding`，不另立一套判据。
-        bindings = getattr(self.widgets, "device_bindings", None)
-        if isinstance(bindings, Mapping):
-            records = power_supply_bindings(bindings)
+        if records is not None:
             for name in list(supplies):
                 item = _dict_copy(supplies.get(name))
                 _apply_device_binding(item, records.get(name))

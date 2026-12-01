@@ -32,6 +32,7 @@ ColumnLayout {
         motionVisible: false
         configVisible: true
         configEnabled: true
+        measurementLayout: true
         onConfigureRequested: root.workspace.returnToConfiguration()
     }
     WorkspaceProgress {
@@ -68,7 +69,6 @@ ColumnLayout {
                 anchors.fill: parent
                 anchors.leftMargin: 16
                 anchors.rightMargin: 12
-                anchors.topMargin: 4
                 anchors.bottomMargin: 12
                 active: root.workspace.stage === "cable_loss"
                 sourceComponent: MeasurementStagePage { session: root.workspace.cableLossSession }
@@ -77,7 +77,6 @@ ColumnLayout {
                 anchors.fill: parent
                 anchors.leftMargin: 16
                 anchors.rightMargin: 12
-                anchors.topMargin: 4
                 anchors.bottomMargin: 12
                 active: root.workspace.stage === "driver_mapping"
                 sourceComponent: MeasurementStagePage { session: root.workspace.driverMappingSession }
@@ -86,7 +85,6 @@ ColumnLayout {
                 anchors.fill: parent
                 anchors.leftMargin: 16
                 anchors.rightMargin: 12
-                anchors.topMargin: 4
                 anchors.bottomMargin: 12
                 active: root.workspace.stage === "amplifier"
                 sourceComponent: MeasurementStagePage { session: root.workspace.amplifierSession }
@@ -96,13 +94,18 @@ ColumnLayout {
 
     component MeasurementStagePage: RowLayout {
         id: measurementStage
+        objectName: "measurementStagePage"
         required property var session
+        property bool detailsVisible: false
         spacing: 12
         ColumnLayout {
+            objectName: "measurementLeftPanel"
+            Layout.minimumWidth: root.leftPanelWidth
             Layout.preferredWidth: root.leftPanelWidth
             Layout.maximumWidth: root.leftPanelWidth
             Layout.fillHeight: true
             Layout.alignment: Qt.AlignTop
+            Layout.topMargin: 4
             spacing: 12
             RunConsole {
                 Layout.fillWidth: true
@@ -110,26 +113,33 @@ ColumnLayout {
                 theme: root.theme
             }
             MeasurementSurface {
+                objectName: "measurementControlSurface"
                 Layout.fillWidth: true
+                Layout.fillHeight: false
+                measurementInsets: true
                 theme: root.theme
                 title: qsTr("测量控制")
                 MeasurementControls {
                     Layout.fillWidth: true
                     adapter: measurementStage.session.controls
                     theme: root.theme
+                    loadToolTip: measurementStage.session.loadToolTip
                 }
             }
             // 归档提示：浅暖底 + 警示边（archivalBanner），只在有归档结果时出现。
             Label {
                 objectName: "measurementArchival"
                 Layout.fillWidth: true
-                text: measurementStage.session.archivalText
+                text: measurementStage.session.archivalBannerText
                 textFormat: Text.PlainText
                 visible: text.length > 0
                 wrapMode: Text.Wrap
                 color: root.theme.text
                 font.pointSize: root.theme.fontSmall
-                padding: 8
+                leftPadding: 13
+                rightPadding: 13
+                topPadding: 9
+                bottomPadding: 9
                 background: Rectangle {
                     color: root.theme.warning_soft
                     border.width: 1
@@ -137,38 +147,46 @@ ColumnLayout {
                     radius: 10
                 }
             }
-            // 校准来源：一行一条，等宽省略（与测量页的“数据来源”同样式）。
-            Repeater {
-                model: measurementStage.session.calibrationSources ?? []
-                delegate: Label {
-                    required property string modelData
-                    required property int index
-                    objectName: "measurementCalibrationSource" + index
-                    Layout.fillWidth: true
-                    text: modelData
-                    textFormat: Text.PlainText
-                    wrapMode: Text.WrapAnywhere
-                    color: root.theme.text_secondary
-                    font.pointSize: root.theme.fontSmall
-                }
-            }
-            StatusLine {
+            Item {
+                objectName: "measurementStatusPanel"
                 Layout.fillWidth: true
-                adapter: root.workspace.status
-                theme: root.theme
+                Layout.preferredHeight: 32
+                StatusLine {
+                    anchors.fill: parent
+                    anchors.topMargin: 4
+                    anchors.bottomMargin: 4
+                    opaqueBackground: true
+                    adapter: root.workspace.status
+                    theme: root.theme
+                }
             }
             Item { Layout.fillHeight: true }
         }
         MeasurementSurface {
+            objectName: "measurementResultSurface"
             Layout.fillWidth: true
             Layout.fillHeight: true
+            Layout.topMargin: 4
+            measurementInsets: true
             title: qsTr("测量结果")
             theme: root.theme
+            accessory: MeasurementButton {
+                objectName: "measurementResultDetails"
+                height: 28
+                theme: root.theme
+                ghost: true
+                checkable: true
+                visible: measurementStage.session.result.frequencies.length > 0
+                text: checked ? qsTr("收起明细") : qsTr("查看明细")
+                onToggled: measurementStage.detailsVisible = checked
+            }
             MeasurementResults {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 session: measurementStage.session
                 theme: root.theme
+                motionEnabled: root.wizard.motionEnabled
+                detailsVisible: measurementStage.detailsVisible
             }
         }
     }
@@ -176,6 +194,7 @@ ColumnLayout {
     //: 阶段切换过渡：只动画进入的页（旧页立即隐藏），220ms 淡入 + 10px 轻移。
     ParallelAnimation {
         id: reveal
+        objectName: "measurementStageReveal"
         NumberAnimation {
             target: stageContent
             property: "opacity"
@@ -208,7 +227,7 @@ ColumnLayout {
             //: direction 约定与 workspace.py 一致：1 表示阶段序号增大（新页从右侧滑入），
             //: -1 表示回退（从左侧滑入）；0 是不位移的瞬时切换。
             if (direction !== 0 && root.visible) {
-                stageContent.x = -root.theme.motionSlidePx * direction;
+                stageContent.x = root.theme.motionSlidePx * direction;
                 stageContent.opacity = 0;
                 reveal.start();
             }

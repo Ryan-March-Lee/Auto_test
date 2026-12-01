@@ -13,11 +13,13 @@ from domain.measurement.values import Frequency
 from ..archival_page import ArchivalPageMixin
 from ..cable_loss_projection import CABLE_LABELS, CableLossProjection, cable_loss_rows
 from ..history_view_model import result_plot_series
+from ..load_data_dialog import LoadTarget, load_tooltip, selection_source_text
 from ..measurement_console import (
     CheckState,
     ConsoleCheck,
     archive_check,
     input_check,
+    run_session_check,
     run_started_text,
     wiring_check,
 )
@@ -37,6 +39,7 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
     consoleChanged = Signal()
     resultChanged = Signal()
     archivalChanged = Signal()
+    loadToolTipChanged = Signal()
 
     def __init__(self, workspace, kind, diagram, title):
         QObject.__init__(self, workspace)
@@ -61,12 +64,21 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
     controls = Property(QObject, lambda self: self._controls, constant=True)
     title = Property(str, lambda self: self._title, constant=True)
     key = Property(str, lambda self: self.kind.value, constant=True)
+    loadToolTip = Property(str, lambda self: self.load_tooltip_text(), notify=loadToolTipChanged)
     result = Property("QVariantMap", lambda self: self._result, notify=resultChanged)
+
+    def load_tooltip_text(self):
+        return ""
 
     @Property(str, notify=archivalChanged)
     def archivalText(self):
         summary = self._archival_summary
         return f"{summary.headline}：{summary.detail}" if summary else ""
+
+    @Property(str, notify=archivalChanged)
+    def archivalBannerText(self):
+        summary = self._archival_summary
+        return self.archivalText if summary and summary.can_regenerate and summary.run_id else ""
 
     def _show_archival_summary(self, summary):
         super()._show_archival_summary(summary)
@@ -97,7 +109,7 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
             ConsoleCheck(
                 "执行会话",
                 CheckState.READY if ready else CheckState.WAITING,
-                "已就绪" if ready else coordinator.run_status_text(),
+                run_session_check(run_id).detail if ready else coordinator.run_status_text(),
             ),
             *self.input_checks(), wiring_check(),
             archive_check(directory, configured=archive_configured),
@@ -227,6 +239,10 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         state = getattr(controller, "state", None)
         own = state is not None and state.kind is self.kind
         status = self.workspace.stage_status(self.kind)
+        # Calibrated stages return the command area to idle after the run;
+        # the stage rail and recent status still report the terminal outcome.
+        if self.kind is not MeasurementKind.CABLE_LOSS and status.is_terminal:
+            status = MeasurementStatus.IDLE
         available = self._presenter.availability(state)
         idle = controller is not None and not controller.is_busy and not self._start_pending and not self._submitting
         self._controls.publish(
@@ -488,19 +504,22 @@ class CableLossSession(MeasurementSession):
 
 
 class CalibratedSession(MeasurementSession):
-    calibrationSourcesChanged = Signal()
+    frequencyBrowsed = Signal()
     def __init__(self, workspace, kind, diagram, title, panels):
         super().__init__(workspace, kind, diagram, title)
         self.cable_loss_selection = None
         self.driver_mapping_selection = None
         self._buffer = RealtimeMeasurementBuffer()
         self._plot = QuickPlot(kind.value, self, panels)
-        self._result = {"overview": [], "metrics": [], "frequencies": [], "current": 0.0,
+        self._result = {"overview": [], "metrics": self.readout_metrics({}, ()), "frequencies": [], "current": 0.0,
                         "active": False,
                         "summary": "", "source": "", "columns": [], "rows": [], "browsing": False}
         self._result_timer = QTimer(self, singleShot=True, interval=QuickPlot.DRAW_INTERVAL_MS)
         self._result_timer.timeout.connect(self.flush_results)
         self._target_bands = {}
+        self._plot.adapter.previous_requested.connect(self.previous_frequency)
+        self._plot.adapter.next_requested.connect(self.next_frequency)
+        self._plot.adapter.frequency_selected.connect(self.selectFrequency)
 
     plot = Property(QObject, lambda self: self._plot, constant=True)
 
@@ -566,11 +585,10 @@ class CalibratedSession(MeasurementSession):
             [f"{value:.3f}" if isinstance(value, (float, int)) and isfinite(value) else "—" for value in row]
             for row in zip_longest(*series, fillvalue=None)
         ]
-        metrics = []
-        for (key, label, unit), values in zip(columns, series, strict=True):
-            value = format_latest_number(values, 2 if key == "dc_power" else 1)
-            metrics.append({"label": label, "value": f"{value} {unit}" if value != "—" else value})
-        metrics.extend(self.additional_metrics(sweep, frequencies))
+        metrics = self.readout_metrics(sweep, frequencies)
+        self._plot.adapter.set_frequency_navigation(
+            frequencies, self._buffer.current_index, self._buffer.user_browsing,
+        )
         self._plot.set_target_bands(self._target_bands.get(record.get("frequency"), ()))
         self._plot.update_plot(record)
         self._plot.flush_pending()
@@ -586,14 +604,30 @@ class CalibratedSession(MeasurementSession):
         }
         self.resultChanged.emit()
 
-    def additional_metrics(self, sweep, frequencies):
-        return ()
+    def readout_metrics(self, sweep, frequencies):
+        return [
+            {"label": label, "value": format_latest_number(sweep.get(key), 2 if key == "dc_power" else 1),
+             "unit": unit}
+            for key, label, unit in self.result_columns()
+            if key != "input_power_dut"
+        ]
+
+    def previous_frequency(self):
+        self._buffer.previous()
+        self.flush_results()
+        self.frequencyBrowsed.emit()
+
+    def next_frequency(self):
+        self._buffer.next()
+        self.flush_results()
+        self.frequencyBrowsed.emit()
 
     @Slot(float)
     def selectFrequency(self, frequency):
         index = self._buffer.index_of(frequency)
         if index is not None and self._buffer.select(index):
             self.flush_results()
+            self.frequencyBrowsed.emit()
 
     @Slot()
     def followLatest(self):
@@ -640,21 +674,21 @@ class CalibratedSession(MeasurementSession):
     def _report_selection(self, selection):
         self._log_callback(f"已选择{self._title}的校准输入：{selection.filename}（{selection.created_at}）")
         self.consoleChanged.emit()
-        self.calibrationSourcesChanged.emit()
+        self.loadToolTipChanged.emit()
 
-    @Property("QStringList", notify=calibrationSourcesChanged)
-    def calibrationSources(self):
-        return [f"{label}：{selection.filename}（{selection.created_at}）" for label, selection in (
-            ("线损", self.cable_loss_selection),
-            ("驱动映射", self.driver_mapping_selection if self.requires_driver_mapping() else None),
-        ) if selection is not None]
+    def load_tooltip_text(self):
+        targets = [LoadTarget("cable_loss", "线损数据", selection_source_text(self.cable_loss_selection))]
+        if self.requires_driver_mapping():
+            targets.append(LoadTarget("driver_mapping", "驱放数据",
+                                      selection_source_text(self.driver_mapping_selection)))
+        return load_tooltip(targets)
 
     def reset(self):
         self.cable_loss_selection = None
         self.driver_mapping_selection = None
         super().reset()
         self.consoleChanged.emit()
-        self.calibrationSourcesChanged.emit()
+        self.loadToolTipChanged.emit()
 
 
 class DriverMappingSession(CalibratedSession):
@@ -671,13 +705,14 @@ class DriverMappingSession(CalibratedSession):
         return (("input_power_sg", "输入功率", "dBm"),
                 ("output_power_driver", "输出功率", "dBm"), ("gain", "增益", "dB"))
 
-    def additional_metrics(self, sweep, frequencies):
+    def readout_metrics(self, sweep, frequencies):
         points = max((len(values) for key in ("input_power_sg", "output_power_driver")
                       if isinstance(values := sweep.get(key), (list, tuple))), default=0)
-        return (
-            {"label": "扫频点", "value": f"{points} 点" if points else "—"},
-            {"label": "已测频点", "value": f"{len(frequencies)} 个" if frequencies else "—"},
-        )
+        return [
+            *super().readout_metrics(sweep, frequencies)[:2],
+            {"label": "扫频点", "value": str(points) if points else "—", "unit": "点"},
+            {"label": "已测频点", "value": str(len(frequencies)) if frequencies else "—", "unit": "个"},
+        ]
 
 
 class AmplifierSession(CalibratedSession):

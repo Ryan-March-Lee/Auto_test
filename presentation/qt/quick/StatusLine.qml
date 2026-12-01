@@ -11,6 +11,7 @@ RowLayout {
     id: root
     required property var adapter
     required property var theme
+    property bool opaqueBackground: false
     spacing: 8
     implicitHeight: 32
     Label {
@@ -28,13 +29,14 @@ RowLayout {
         Layout.minimumHeight: 24
         Layout.maximumHeight: 24
         text: root.adapter.text
+        onTextChanged: cursorPosition = 0
         color: root.adapter.textColor
         font.pointSize: root.theme.fontSmall
         readOnly: true
         selectByMouse: true
         leftPadding: 0
         rightPadding: 0
-        background: Rectangle { color: "transparent" }
+        background: Rectangle { color: root.opaqueBackground ? root.theme.surface : "transparent" }
         ToolTip.text: root.adapter.history
         ToolTip.visible: hover.hovered && root.adapter.history !== ""
         HoverHandler { id: hover }

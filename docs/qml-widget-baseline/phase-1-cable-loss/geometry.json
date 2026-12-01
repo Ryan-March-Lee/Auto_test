@@ -1,0 +1,3294 @@
+{
+  "tolerance": 2,
+  "geometry": {
+    "idle": {
+      "page": {
+        "widgets": [
+          16,
+          54,
+          1252,
+          754
+        ],
+        "qml": [
+          16.0,
+          54.0,
+          1252.0,
+          754.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "left": {
+        "widgets": [
+          16,
+          58,
+          288,
+          750
+        ],
+        "qml": [
+          16.0,
+          58.0,
+          288.0,
+          750.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "console": {
+        "widgets": [
+          16,
+          58,
+          288,
+          176
+        ],
+        "qml": [
+          16.0,
+          58.0,
+          288.0,
+          177.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "withinTolerance": true
+      },
+      "controls": {
+        "widgets": [
+          16,
+          246,
+          288,
+          151
+        ],
+        "qml": [
+          16.0,
+          247.0,
+          288.0,
+          151.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "status": {
+        "widgets": [
+          16,
+          409,
+          288,
+          32
+        ],
+        "qml": [
+          16.0,
+          410.0,
+          288.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "result": {
+        "widgets": [
+          316,
+          58,
+          952,
+          750
+        ],
+        "qml": [
+          316.0,
+          58.0,
+          952.0,
+          750.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "header": {
+        "widgets": [
+          333,
+          97,
+          918,
+          127
+        ],
+        "qml": [
+          333.0,
+          97.0,
+          918.0,
+          127.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plot": {
+        "widgets": [
+          333,
+          234,
+          918,
+          558
+        ],
+        "qml": [
+          333.0,
+          234.0,
+          918.0,
+          558.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "divider": {
+        "widgets": [
+          1081,
+          15,
+          1,
+          22
+        ],
+        "qml": [
+          1081.0,
+          15.0,
+          1.0,
+          22.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "badge": {
+        "widgets": [
+          1094.0,
+          15.0,
+          70.0,
+          21.0
+        ],
+        "qml": [
+          1094.0,
+          15.0,
+          70.0,
+          21.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "configure": {
+        "widgets": [
+          1208,
+          10,
+          56,
+          32
+        ],
+        "qml": [
+          1208.0,
+          10.0,
+          56.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomOut": {
+        "widgets": [
+          1091.0,
+          234.0,
+          48.0,
+          32.0
+        ],
+        "qml": [
+          1091.0,
+          234.0,
+          48.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomIn": {
+        "widgets": [
+          1143.0,
+          234.0,
+          48.0,
+          32.0
+        ],
+        "qml": [
+          1143.0,
+          234.0,
+          48.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomReset": {
+        "widgets": [
+          1195.0,
+          234.0,
+          56.0,
+          32.0
+        ],
+        "qml": [
+          1195.0,
+          234.0,
+          56.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "viewport": {
+        "widgets": [
+          333.0,
+          270.0,
+          918.0,
+          522.0
+        ],
+        "qml": [
+          333.0,
+          270.0,
+          918.0,
+          522.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "startCableLoss": {
+        "widgets": [
+          33.0,
+          309.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          33.0,
+          310.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stopCableLoss": {
+        "widgets": [
+          164.0,
+          309.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          164.0,
+          310.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "loadCableLoss": {
+        "widgets": [
+          33.0,
+          349.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          33.0,
+          350.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "viewCableDiagram": {
+        "widgets": [
+          164.0,
+          349.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          164.0,
+          350.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_cable_loss": {
+        "widgets": [
+          16.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          16.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_driver_mapping": {
+        "widgets": [
+          281.0,
+          0.0,
+          258.0,
+          52.0
+        ],
+        "qml": [
+          281.0,
+          0.0,
+          258.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_amplifier": {
+        "widgets": [
+          547.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          547.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_visualization": {
+        "widgets": [
+          812.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          812.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "consoleTitle": {
+        "widgets": [
+          33,
+          73,
+          254,
+          14
+        ],
+        "qml": [
+          33.0,
+          73.0,
+          254.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "controlsTitle": {
+        "widgets": [
+          33,
+          261,
+          254,
+          14
+        ],
+        "qml": [
+          33.0,
+          262.0,
+          254.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "resultTitle": {
+        "widgets": [
+          333,
+          73,
+          918,
+          14
+        ],
+        "qml": [
+          333.0,
+          73.0,
+          918.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      }
+    },
+    "loaded": {
+      "page": {
+        "widgets": [
+          16,
+          54,
+          1252,
+          754
+        ],
+        "qml": [
+          16.0,
+          54.0,
+          1252.0,
+          754.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "left": {
+        "widgets": [
+          16,
+          58,
+          288,
+          750
+        ],
+        "qml": [
+          16.0,
+          58.0,
+          288.0,
+          750.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "console": {
+        "widgets": [
+          16,
+          58,
+          288,
+          176
+        ],
+        "qml": [
+          16.0,
+          58.0,
+          288.0,
+          177.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "withinTolerance": true
+      },
+      "controls": {
+        "widgets": [
+          16,
+          246,
+          288,
+          151
+        ],
+        "qml": [
+          16.0,
+          247.0,
+          288.0,
+          151.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "status": {
+        "widgets": [
+          16,
+          409,
+          288,
+          32
+        ],
+        "qml": [
+          16.0,
+          410.0,
+          288.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "result": {
+        "widgets": [
+          316,
+          58,
+          952,
+          750
+        ],
+        "qml": [
+          316.0,
+          58.0,
+          952.0,
+          750.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "header": {
+        "widgets": [
+          333,
+          97,
+          918,
+          127
+        ],
+        "qml": [
+          333.0,
+          97.0,
+          918.0,
+          127.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plot": {
+        "widgets": [
+          333,
+          270,
+          918,
+          484
+        ],
+        "qml": [
+          333.0,
+          270.0,
+          918.0,
+          484.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "divider": {
+        "widgets": [
+          1081,
+          15,
+          1,
+          22
+        ],
+        "qml": [
+          1081.0,
+          15.0,
+          1.0,
+          22.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "badge": {
+        "widgets": [
+          1094.0,
+          15.0,
+          70.0,
+          21.0
+        ],
+        "qml": [
+          1094.0,
+          15.0,
+          70.0,
+          21.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "configure": {
+        "widgets": [
+          1208,
+          10,
+          56,
+          32
+        ],
+        "qml": [
+          1208.0,
+          10.0,
+          56.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomOut": {
+        "widgets": [
+          1091.0,
+          270.0,
+          48.0,
+          32.0
+        ],
+        "qml": [
+          1091.0,
+          270.0,
+          48.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomIn": {
+        "widgets": [
+          1143.0,
+          270.0,
+          48.0,
+          32.0
+        ],
+        "qml": [
+          1143.0,
+          270.0,
+          48.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomReset": {
+        "widgets": [
+          1195.0,
+          270.0,
+          56.0,
+          32.0
+        ],
+        "qml": [
+          1195.0,
+          270.0,
+          56.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "viewport": {
+        "widgets": [
+          333.0,
+          306.0,
+          918.0,
+          448.0
+        ],
+        "qml": [
+          333.0,
+          306.0,
+          918.0,
+          448.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "startCableLoss": {
+        "widgets": [
+          33.0,
+          309.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          33.0,
+          310.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stopCableLoss": {
+        "widgets": [
+          164.0,
+          309.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          164.0,
+          310.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "loadCableLoss": {
+        "widgets": [
+          33.0,
+          349.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          33.0,
+          350.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "viewCableDiagram": {
+        "widgets": [
+          164.0,
+          349.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          164.0,
+          350.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_cable_loss": {
+        "widgets": [
+          16.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          16.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_driver_mapping": {
+        "widgets": [
+          281.0,
+          0.0,
+          258.0,
+          52.0
+        ],
+        "qml": [
+          281.0,
+          0.0,
+          258.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_amplifier": {
+        "widgets": [
+          547.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          547.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_visualization": {
+        "widgets": [
+          812.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          812.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "consoleTitle": {
+        "widgets": [
+          33,
+          73,
+          254,
+          14
+        ],
+        "qml": [
+          33.0,
+          73.0,
+          254.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "controlsTitle": {
+        "widgets": [
+          33,
+          261,
+          254,
+          14
+        ],
+        "qml": [
+          33.0,
+          262.0,
+          254.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "resultTitle": {
+        "widgets": [
+          333,
+          73,
+          918,
+          14
+        ],
+        "qml": [
+          333.0,
+          73.0,
+          918.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      }
+    },
+    "running": {
+      "page": {
+        "widgets": [
+          16,
+          54,
+          1252,
+          754
+        ],
+        "qml": [
+          16.0,
+          54.0,
+          1252.0,
+          754.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "left": {
+        "widgets": [
+          16,
+          58,
+          288,
+          750
+        ],
+        "qml": [
+          16.0,
+          58.0,
+          288.0,
+          750.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "console": {
+        "widgets": [
+          16,
+          58,
+          288,
+          176
+        ],
+        "qml": [
+          16.0,
+          58.0,
+          288.0,
+          177.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "withinTolerance": true
+      },
+      "controls": {
+        "widgets": [
+          16,
+          246,
+          288,
+          151
+        ],
+        "qml": [
+          16.0,
+          247.0,
+          288.0,
+          151.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "status": {
+        "widgets": [
+          16,
+          409,
+          288,
+          32
+        ],
+        "qml": [
+          16.0,
+          410.0,
+          288.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "result": {
+        "widgets": [
+          316,
+          58,
+          952,
+          750
+        ],
+        "qml": [
+          316.0,
+          58.0,
+          952.0,
+          750.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "header": {
+        "widgets": [
+          333,
+          97,
+          918,
+          127
+        ],
+        "qml": [
+          333.0,
+          97.0,
+          918.0,
+          127.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plot": {
+        "widgets": [
+          333,
+          234,
+          918,
+          520
+        ],
+        "qml": [
+          333.0,
+          234.0,
+          918.0,
+          520.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "divider": {
+        "widgets": [
+          1081,
+          15,
+          1,
+          22
+        ],
+        "qml": [
+          1081.0,
+          15.0,
+          1.0,
+          22.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "badge": {
+        "widgets": [
+          1094.0,
+          15.0,
+          70.0,
+          21.0
+        ],
+        "qml": [
+          1094.0,
+          15.0,
+          70.0,
+          21.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "configure": {
+        "widgets": [
+          1208,
+          10,
+          56,
+          32
+        ],
+        "qml": [
+          1208.0,
+          10.0,
+          56.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomOut": {
+        "widgets": [
+          1091.0,
+          234.0,
+          48.0,
+          32.0
+        ],
+        "qml": [
+          1091.0,
+          234.0,
+          48.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomIn": {
+        "widgets": [
+          1143.0,
+          234.0,
+          48.0,
+          32.0
+        ],
+        "qml": [
+          1143.0,
+          234.0,
+          48.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomReset": {
+        "widgets": [
+          1195.0,
+          234.0,
+          56.0,
+          32.0
+        ],
+        "qml": [
+          1195.0,
+          234.0,
+          56.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "viewport": {
+        "widgets": [
+          333.0,
+          270.0,
+          918.0,
+          484.0
+        ],
+        "qml": [
+          333.0,
+          270.0,
+          918.0,
+          484.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "startCableLoss": {
+        "widgets": [
+          33.0,
+          309.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          33.0,
+          310.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stopCableLoss": {
+        "widgets": [
+          164.0,
+          309.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          164.0,
+          310.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "loadCableLoss": {
+        "widgets": [
+          33.0,
+          349.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          33.0,
+          350.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "viewCableDiagram": {
+        "widgets": [
+          164.0,
+          349.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          164.0,
+          350.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_cable_loss": {
+        "widgets": [
+          16.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          16.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_driver_mapping": {
+        "widgets": [
+          281.0,
+          0.0,
+          258.0,
+          52.0
+        ],
+        "qml": [
+          281.0,
+          0.0,
+          258.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_amplifier": {
+        "widgets": [
+          547.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          547.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_visualization": {
+        "widgets": [
+          812.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          812.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "consoleTitle": {
+        "widgets": [
+          33,
+          73,
+          254,
+          14
+        ],
+        "qml": [
+          33.0,
+          73.0,
+          254.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "controlsTitle": {
+        "widgets": [
+          33,
+          261,
+          254,
+          14
+        ],
+        "qml": [
+          33.0,
+          262.0,
+          254.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "resultTitle": {
+        "widgets": [
+          333,
+          73,
+          918,
+          14
+        ],
+        "qml": [
+          333.0,
+          73.0,
+          918.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      }
+    },
+    "waiting-path2": {
+      "page": {
+        "widgets": [
+          16,
+          54,
+          1252,
+          754
+        ],
+        "qml": [
+          16.0,
+          54.0,
+          1252.0,
+          754.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "left": {
+        "widgets": [
+          16,
+          58,
+          288,
+          750
+        ],
+        "qml": [
+          16.0,
+          58.0,
+          288.0,
+          750.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "console": {
+        "widgets": [
+          16,
+          58,
+          288,
+          176
+        ],
+        "qml": [
+          16.0,
+          58.0,
+          288.0,
+          177.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "withinTolerance": true
+      },
+      "controls": {
+        "widgets": [
+          16,
+          246,
+          288,
+          151
+        ],
+        "qml": [
+          16.0,
+          247.0,
+          288.0,
+          151.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "status": {
+        "widgets": [
+          16,
+          409,
+          288,
+          32
+        ],
+        "qml": [
+          16.0,
+          410.0,
+          288.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "result": {
+        "widgets": [
+          316,
+          58,
+          952,
+          750
+        ],
+        "qml": [
+          316.0,
+          58.0,
+          952.0,
+          750.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "header": {
+        "widgets": [
+          333,
+          97,
+          918,
+          127
+        ],
+        "qml": [
+          333.0,
+          97.0,
+          918.0,
+          127.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plot": {
+        "widgets": [
+          333,
+          234,
+          918,
+          520
+        ],
+        "qml": [
+          333.0,
+          234.0,
+          918.0,
+          520.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "divider": {
+        "widgets": [
+          1081,
+          15,
+          1,
+          22
+        ],
+        "qml": [
+          1081.0,
+          15.0,
+          1.0,
+          22.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "badge": {
+        "widgets": [
+          1094.0,
+          15.0,
+          70.0,
+          21.0
+        ],
+        "qml": [
+          1094.0,
+          15.0,
+          70.0,
+          21.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "configure": {
+        "widgets": [
+          1208,
+          10,
+          56,
+          32
+        ],
+        "qml": [
+          1208.0,
+          10.0,
+          56.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomOut": {
+        "widgets": [
+          1091.0,
+          234.0,
+          48.0,
+          32.0
+        ],
+        "qml": [
+          1091.0,
+          234.0,
+          48.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomIn": {
+        "widgets": [
+          1143.0,
+          234.0,
+          48.0,
+          32.0
+        ],
+        "qml": [
+          1143.0,
+          234.0,
+          48.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomReset": {
+        "widgets": [
+          1195.0,
+          234.0,
+          56.0,
+          32.0
+        ],
+        "qml": [
+          1195.0,
+          234.0,
+          56.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "viewport": {
+        "widgets": [
+          333.0,
+          270.0,
+          918.0,
+          484.0
+        ],
+        "qml": [
+          333.0,
+          270.0,
+          918.0,
+          484.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "startCableLoss": {
+        "widgets": [
+          33.0,
+          309.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          33.0,
+          310.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stopCableLoss": {
+        "widgets": [
+          164.0,
+          309.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          164.0,
+          310.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "loadCableLoss": {
+        "widgets": [
+          33.0,
+          349.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          33.0,
+          350.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "viewCableDiagram": {
+        "widgets": [
+          164.0,
+          349.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          164.0,
+          350.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_cable_loss": {
+        "widgets": [
+          16.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          16.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_driver_mapping": {
+        "widgets": [
+          281.0,
+          0.0,
+          258.0,
+          52.0
+        ],
+        "qml": [
+          281.0,
+          0.0,
+          258.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_amplifier": {
+        "widgets": [
+          547.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          547.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_visualization": {
+        "widgets": [
+          812.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          812.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "consoleTitle": {
+        "widgets": [
+          33,
+          73,
+          254,
+          14
+        ],
+        "qml": [
+          33.0,
+          73.0,
+          254.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "controlsTitle": {
+        "widgets": [
+          33,
+          261,
+          254,
+          14
+        ],
+        "qml": [
+          33.0,
+          262.0,
+          254.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "resultTitle": {
+        "widgets": [
+          333,
+          73,
+          918,
+          14
+        ],
+        "qml": [
+          333.0,
+          73.0,
+          918.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      }
+    },
+    "completed": {
+      "page": {
+        "widgets": [
+          16,
+          54,
+          1252,
+          754
+        ],
+        "qml": [
+          16.0,
+          54.0,
+          1252.0,
+          754.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "left": {
+        "widgets": [
+          16,
+          58,
+          288,
+          750
+        ],
+        "qml": [
+          16.0,
+          58.0,
+          288.0,
+          750.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "console": {
+        "widgets": [
+          16,
+          58,
+          288,
+          176
+        ],
+        "qml": [
+          16.0,
+          58.0,
+          288.0,
+          177.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "withinTolerance": true
+      },
+      "controls": {
+        "widgets": [
+          16,
+          246,
+          288,
+          151
+        ],
+        "qml": [
+          16.0,
+          247.0,
+          288.0,
+          151.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "status": {
+        "widgets": [
+          16,
+          409,
+          288,
+          32
+        ],
+        "qml": [
+          16.0,
+          410.0,
+          288.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "result": {
+        "widgets": [
+          316,
+          58,
+          952,
+          750
+        ],
+        "qml": [
+          316.0,
+          58.0,
+          952.0,
+          750.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "header": {
+        "widgets": [
+          333,
+          97,
+          918,
+          127
+        ],
+        "qml": [
+          333.0,
+          97.0,
+          918.0,
+          127.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plot": {
+        "widgets": [
+          333,
+          234,
+          918,
+          520
+        ],
+        "qml": [
+          333.0,
+          234.0,
+          918.0,
+          520.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "divider": {
+        "widgets": [
+          1081,
+          15,
+          1,
+          22
+        ],
+        "qml": [
+          1081.0,
+          15.0,
+          1.0,
+          22.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "badge": {
+        "widgets": [
+          1094.0,
+          15.0,
+          70.0,
+          21.0
+        ],
+        "qml": [
+          1094.0,
+          15.0,
+          70.0,
+          21.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "configure": {
+        "widgets": [
+          1208,
+          10,
+          56,
+          32
+        ],
+        "qml": [
+          1208.0,
+          10.0,
+          56.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomOut": {
+        "widgets": [
+          1091.0,
+          234.0,
+          48.0,
+          32.0
+        ],
+        "qml": [
+          1091.0,
+          234.0,
+          48.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomIn": {
+        "widgets": [
+          1143.0,
+          234.0,
+          48.0,
+          32.0
+        ],
+        "qml": [
+          1143.0,
+          234.0,
+          48.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomReset": {
+        "widgets": [
+          1195.0,
+          234.0,
+          56.0,
+          32.0
+        ],
+        "qml": [
+          1195.0,
+          234.0,
+          56.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "viewport": {
+        "widgets": [
+          333.0,
+          270.0,
+          918.0,
+          484.0
+        ],
+        "qml": [
+          333.0,
+          270.0,
+          918.0,
+          484.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "startCableLoss": {
+        "widgets": [
+          33.0,
+          309.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          33.0,
+          310.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stopCableLoss": {
+        "widgets": [
+          164.0,
+          309.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          164.0,
+          310.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "loadCableLoss": {
+        "widgets": [
+          33.0,
+          349.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          33.0,
+          350.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "viewCableDiagram": {
+        "widgets": [
+          164.0,
+          349.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          164.0,
+          350.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_cable_loss": {
+        "widgets": [
+          16.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          16.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_driver_mapping": {
+        "widgets": [
+          281.0,
+          0.0,
+          258.0,
+          52.0
+        ],
+        "qml": [
+          281.0,
+          0.0,
+          258.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_amplifier": {
+        "widgets": [
+          547.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          547.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_visualization": {
+        "widgets": [
+          812.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          812.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "consoleTitle": {
+        "widgets": [
+          33,
+          73,
+          254,
+          14
+        ],
+        "qml": [
+          33.0,
+          73.0,
+          254.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "controlsTitle": {
+        "widgets": [
+          33,
+          261,
+          254,
+          14
+        ],
+        "qml": [
+          33.0,
+          262.0,
+          254.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "resultTitle": {
+        "widgets": [
+          333,
+          73,
+          918,
+          14
+        ],
+        "qml": [
+          333.0,
+          73.0,
+          918.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      }
+    },
+    "failed": {
+      "page": {
+        "widgets": [
+          16,
+          54,
+          1252,
+          754
+        ],
+        "qml": [
+          16.0,
+          54.0,
+          1252.0,
+          754.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "left": {
+        "widgets": [
+          16,
+          58,
+          288,
+          750
+        ],
+        "qml": [
+          16.0,
+          58.0,
+          288.0,
+          750.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "console": {
+        "widgets": [
+          16,
+          58,
+          288,
+          176
+        ],
+        "qml": [
+          16.0,
+          58.0,
+          288.0,
+          177.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "withinTolerance": true
+      },
+      "controls": {
+        "widgets": [
+          16,
+          246,
+          288,
+          151
+        ],
+        "qml": [
+          16.0,
+          247.0,
+          288.0,
+          151.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "status": {
+        "widgets": [
+          16,
+          409,
+          288,
+          32
+        ],
+        "qml": [
+          16.0,
+          410.0,
+          288.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "result": {
+        "widgets": [
+          316,
+          58,
+          952,
+          750
+        ],
+        "qml": [
+          316.0,
+          58.0,
+          952.0,
+          750.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "header": {
+        "widgets": [
+          333,
+          97,
+          918,
+          127
+        ],
+        "qml": [
+          333.0,
+          97.0,
+          918.0,
+          127.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plot": {
+        "widgets": [
+          333,
+          234,
+          918,
+          520
+        ],
+        "qml": [
+          333.0,
+          234.0,
+          918.0,
+          520.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "divider": {
+        "widgets": [
+          1081,
+          15,
+          1,
+          22
+        ],
+        "qml": [
+          1081.0,
+          15.0,
+          1.0,
+          22.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "badge": {
+        "widgets": [
+          1094.0,
+          15.0,
+          70.0,
+          21.0
+        ],
+        "qml": [
+          1094.0,
+          15.0,
+          70.0,
+          21.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "configure": {
+        "widgets": [
+          1208,
+          10,
+          56,
+          32
+        ],
+        "qml": [
+          1208.0,
+          10.0,
+          56.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomOut": {
+        "widgets": [
+          1091.0,
+          234.0,
+          48.0,
+          32.0
+        ],
+        "qml": [
+          1091.0,
+          234.0,
+          48.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomIn": {
+        "widgets": [
+          1143.0,
+          234.0,
+          48.0,
+          32.0
+        ],
+        "qml": [
+          1143.0,
+          234.0,
+          48.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomReset": {
+        "widgets": [
+          1195.0,
+          234.0,
+          56.0,
+          32.0
+        ],
+        "qml": [
+          1195.0,
+          234.0,
+          56.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "viewport": {
+        "widgets": [
+          333.0,
+          270.0,
+          918.0,
+          484.0
+        ],
+        "qml": [
+          333.0,
+          270.0,
+          918.0,
+          484.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "startCableLoss": {
+        "widgets": [
+          33.0,
+          309.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          33.0,
+          310.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stopCableLoss": {
+        "widgets": [
+          164.0,
+          309.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          164.0,
+          310.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "loadCableLoss": {
+        "widgets": [
+          33.0,
+          349.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          33.0,
+          350.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "viewCableDiagram": {
+        "widgets": [
+          164.0,
+          349.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          164.0,
+          350.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_cable_loss": {
+        "widgets": [
+          16.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          16.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_driver_mapping": {
+        "widgets": [
+          281.0,
+          0.0,
+          258.0,
+          52.0
+        ],
+        "qml": [
+          281.0,
+          0.0,
+          258.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_amplifier": {
+        "widgets": [
+          547.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          547.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_visualization": {
+        "widgets": [
+          812.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          812.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "consoleTitle": {
+        "widgets": [
+          33,
+          73,
+          254,
+          14
+        ],
+        "qml": [
+          33.0,
+          73.0,
+          254.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "controlsTitle": {
+        "widgets": [
+          33,
+          261,
+          254,
+          14
+        ],
+        "qml": [
+          33.0,
+          262.0,
+          254.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "resultTitle": {
+        "widgets": [
+          333,
+          73,
+          918,
+          14
+        ],
+        "qml": [
+          333.0,
+          73.0,
+          918.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      }
+    }
+  },
+  "controlStatesEqual": true
+}

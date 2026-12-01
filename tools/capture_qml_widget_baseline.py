@@ -1,8 +1,8 @@
 """Capture the QML/Widgets phase-0 baseline through production window assemblies.
 
-Run from the repository root with the locked project interpreter::
+Run from the repository root with the interpreter configured in .env::
 
-    & "D:\\Anaconda\\envs\\Auto_test\\python.exe" tools/capture_qml_widget_baseline.py
+    & $python tools/capture_qml_widget_baseline.py
 
 Captures are isolated by frontend under a fresh ``test_results/parity/<commit>/``
 directory.  The completed directory can be copied to the versioned baseline
@@ -25,7 +25,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-INTERPRETER = Path(r"D:\Anaconda\envs\Auto_test\python.exe")
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+from infrastructure.runtime import validate_python_interpreter, python_version_supported
+from infrastructure.filesystem.line_endings import canonical_file_sha256
+
+INTERPRETER = Path(sys.executable).resolve()
 WINDOW_SIZE = (1280, 820)
 PAGES = (
     "welcome", "discovery", "rack", "power", "test_configuration",
@@ -68,11 +73,17 @@ OBSERVED_DIFFERENCES = {
 }
 
 
-def _prepare_fixture(root: Path) -> None:
+def _prepare_fixture(root: Path, *, no_driver: bool = False) -> None:
     root.mkdir(parents=True, exist_ok=True)
     mock = root / "config.mock.json"
     shutil.copy2(PROJECT_ROOT / mock.name, mock)
     config = json.loads(mock.read_text(encoding="utf-8"))
+    if no_driver:
+        config["driver_mode"]["enabled"] = False
+        config["power_supply_assignment"]["driver_amplifier"]["power_plan"]["power_sequence"] = []
+        for key in ("test_plan", "run_mapping"):
+            config.pop(key, None)
+        mock.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
     bindings = config["device_bindings"]
     devices = [(role, bindings[role]) for role in ("signal_generator", "spectrum_analyzer")]
     power_ids = ("DP8B1519", "DP8B0885")
@@ -89,7 +100,8 @@ def _prepare_fixture(root: Path) -> None:
         json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     # Keep the editable draft in the GUI format; the full bundled Mock stays intact.
-    del config["test_plan"], config["run_mapping"]
+    for key in ("test_plan", "run_mapping"):
+        config.pop(key, None)
     for section in (config["instruments"], bindings):
         section["power_supplies"] = {key: section["power_supplies"][key] for key in power_ids}
     config["power_supply_assignment"]["driver_amplifier"]["power_plan"]["power_sequence"] = []
@@ -97,9 +109,25 @@ def _prepare_fixture(root: Path) -> None:
         json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     shutil.copytree(PROJECT_ROOT / "mock_data", root / "mock_data", dirs_exist_ok=True)
+    if no_driver:
+        # The capture injects its own fixed sweep and never consumes these readings.
+        # Keep Mock preflight's scenario and upstream calibration metadata consistent.
+        for stage in ("cable_loss", "driver_mapping", "amplifier"):
+            directory = root / "mock_data" / stage
+            scenario_path = directory / "scenario.json"
+            scenario = json.loads(scenario_path.read_text(encoding="utf-8"))
+            scenario["source_config"]["driver_enabled"] = False
+            scenario_path.write_text(json.dumps(scenario, ensure_ascii=False), encoding="utf-8")
+            readings = directory / "readings.json"
+            document = json.loads(readings.read_text(encoding="utf-8"))
+            document["source"]["scenario_sha256"] = canonical_file_sha256(scenario_path)
+            if stage == "amplifier":
+                document["source"].update(driver_mapping_result=None, driver_mapping_sha256=None)
+            readings.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
 
 
-def _child_source(frontend: str, fixture: Path, page: str, output: Path) -> str:
+def _child_source(frontend: str, fixture: Path, page: str, output: Path,
+                  measurement_parity: bool = False) -> str:
     return f'''\
 import json
 import os
@@ -141,6 +169,7 @@ def fixed_scanner_factory(mode):
 
 if frontend == "widgets":
     from presentation.qt.main_window import MainWindow, build_application
+    from PySide6.QtWidgets import QMessageBox
     app = build_application([], paths=paths)
     window = MainWindow(paths=paths)
     window._confirm_exit = lambda: True
@@ -402,7 +431,9 @@ def open_measurement_stage(stage):
         ),
     ):
         if frontend == "widgets":
-            window._finalize_run()
+            with patch.object(QMessageBox, "warning", side_effect=lambda _, title, message: print(title, message)), \
+                 patch.object(QMessageBox, "critical", side_effect=lambda _, title, message: print(title, message)):
+                window._finalize_run()
             window.workspace_binding.navigate(stage)
         else:
             wizard.test.request("finalize")
@@ -439,7 +470,13 @@ else:
     if wizard.page != expected:
         raise RuntimeError(f"Wrong QML page for {{page_name}}: {{wizard.page}}")
 
-print(json.dumps(capture(page_name), ensure_ascii=True))
+record = capture(page_name)
+if {measurement_parity!r}:
+    from tools.capture_measurement_parity import capture_measurement_states
+    record["measurementParity"] = capture_measurement_states(
+        frontend, window, None if frontend == "widgets" else wizard, stage, output, pump,
+    )
+print(json.dumps(record, ensure_ascii=True))
 if frontend == "widgets":
     if not window.close():
         raise RuntimeError("Production Widgets window refused to close")
@@ -458,25 +495,29 @@ pump(5)
 '''
 
 
-def _run_capture(frontend: str, page: str, fixture: Path, output: Path) -> dict:
-    script_path = output / f"_{frontend}_{page}.py"
-    script_path.write_text(
-        _child_source(frontend, fixture, page, output), encoding="utf-8"
-    )
+def _run_capture(frontend: str, page: str, fixture: Path, output: Path,
+                 measurement_parity: bool = False) -> dict:
     environment = dict(os.environ)
     environment["QT_QUICK_BACKEND"] = "software"
+    environment["PYTHONIOENCODING"] = "utf-8"
     environment.pop("QT_QPA_PLATFORM", None)
     conda_bin = INTERPRETER.parent / "Library" / "bin"
     environment["PATH"] = os.pathsep.join(
         [str(INTERPRETER.parent), str(conda_bin), environment.get("PATH", "")]
     )
     try:
-        completed = subprocess.run(
-            [str(INTERPRETER), str(script_path)],
-            cwd=PROJECT_ROOT, env=environment,
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=180,
-        )
+        # Keep transient Python source out of the repository's architecture scans.
+        with TemporaryDirectory(prefix="qml-parity-child-") as temporary:
+            script_path = Path(temporary) / f"{frontend}_{page}.py"
+            script_path.write_text(
+                _child_source(frontend, fixture, page, output, measurement_parity), encoding="utf-8",
+            )
+            completed = subprocess.run(
+                [str(INTERPRETER), str(script_path)],
+                cwd=PROJECT_ROOT, env=environment,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=180,
+            )
     except subprocess.TimeoutExpired as error:
         stdout = error.stdout or ""
         stderr = error.stderr or ""
@@ -488,8 +529,6 @@ def _run_capture(frontend: str, page: str, fixture: Path, output: Path) -> dict:
             f"{frontend}/{page} exceeded the 180-second capture limit:\n"
             f"{stdout}\n{stderr}"
         ) from error
-    finally:
-        script_path.unlink(missing_ok=True)
     if completed.returncode:
         raise RuntimeError(
             f"{frontend}/{page} failed (exit {completed.returncode}):\n"
@@ -506,9 +545,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path,
                         help="New output directory (default: test_results/parity/<HEAD>/stage-0-<timestamp>)")
     parser.add_argument("--page", choices=PAGES, action="append")
+    parser.add_argument("--measurement-parity", action="store_true",
+                        help="Also capture geometry, live data, and transitions for one measurement page")
+    parser.add_argument("--no-driver", action="store_true", help="Use the direct-drive amplifier fixture")
     args = parser.parse_args(argv)
-    if not INTERPRETER.is_file():
-        parser.error(f"Required project interpreter is missing: {INTERPRETER}")
+    if args.measurement_parity and (not args.page or len(args.page) != 1 or args.page[0] not in (
+            "cable_loss", "driver_mapping", "amplifier")):
+        parser.error("--measurement-parity requires exactly one measurement --page")
+    if args.no_driver and (not args.measurement_parity or args.page != ["amplifier"]):
+        parser.error("--no-driver requires --measurement-parity --page amplifier")
+    for check in (validate_python_interpreter, python_version_supported):
+        valid, detail = check()
+        if not valid:
+            parser.error(detail)
 
     current_commit = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=PROJECT_ROOT,
@@ -527,9 +576,11 @@ def main(argv: list[str] | None = None) -> int:
             for frontend in ("widgets", "qml"):
                 with TemporaryDirectory(prefix="fixture-", dir=output) as directory:
                     fixture = Path(directory)
-                    _prepare_fixture(fixture)
+                    _prepare_fixture(fixture, no_driver=args.no_driver)
                     print(f"Capturing {page}/{frontend} ...", flush=True)
-                    records[f"{page}.{frontend}"] = _run_capture(frontend, page, fixture, output)
+                    records[f"{page}.{frontend}"] = _run_capture(
+                        frontend, page, fixture, output, args.measurement_parity,
+                    )
             widgets, qml = (records[f"{page}.{frontend}"] for frontend in ("widgets", "qml"))
             conditions = ("width", "height", "devicePixelRatio", "logicalDpi", "clientSize",
                           "fontFamilies", "font", "resolvedFont", "qt", "platform",
@@ -539,12 +590,19 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError(f"Capture conditions differ for {page}: {widgets} / {qml}")
             if widgets["pageState"] != qml["pageState"]:
                 raise RuntimeError(f"Page state differs for {page}: {widgets['pageState']} / {qml['pageState']}")
+            if args.measurement_parity:
+                from tools.capture_measurement_parity import compare_measurement_states
+                comparison = compare_measurement_states(widgets, qml)
+                (output / "geometry.json").write_text(
+                    json.dumps(comparison, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+                )
     except Exception:
         shutil.rmtree(output, ignore_errors=True)
         raise
 
     common = {
         "baseline_commit": current_commit,
+        "no_driver": args.no_driver,
         "capture_tool": "tools/capture_qml_widget_baseline.py",
         "window_client_size_logical_px": list(WINDOW_SIZE),
         "fixture": "Each capture gets a fresh temporary data root. The tracked config.mock.json and mock_data/ supply the bundled Mock run. The editable draft and simulated registry are derived from config.mock.json with two supplies.",
@@ -619,6 +677,11 @@ def main(argv: list[str] | None = None) -> int:
     source_digests[capture_tool.relative_to(PROJECT_ROOT).as_posix()] = hashlib.sha256(
         capture_tool.read_bytes()
     ).hexdigest()
+    if args.measurement_parity:
+        for path in (PROJECT_ROOT / "presentation/qt/quick").glob("*.qml"):
+            source_digests[path.relative_to(PROJECT_ROOT).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+        helper = PROJECT_ROOT / "tools/capture_measurement_parity.py"
+        source_digests[helper.relative_to(PROJECT_ROOT).as_posix()] = hashlib.sha256(helper.read_bytes()).hexdigest()
     fixture_digests = {}
     for path in (PROJECT_ROOT / "config.mock.json", *(PROJECT_ROOT / "mock_data").rglob("*")):
         if path.is_file():
@@ -709,10 +772,20 @@ def main(argv: list[str] | None = None) -> int:
         "```",
         "",
     ])
+    if args.measurement_parity:
+        lines = [
+            f"# QML / Widgets measurement parity: {selected_pages[0]}",
+            "",
+            f"- Base commit: `{current_commit}`.",
+            "- Production windows use isolated Mock fixtures and a fixed 1280×820 logical-pixel client area.",
+            "- `baseline.json` records capture conditions, source digests, and per-frontend states and frames.",
+            "- `geometry.json` records critical rectangles and their per-coordinate logical-pixel deltas.",
+            "- `sha256.json` records every PNG produced by this run.",
+            "",
+        ]
     (output / "README.md").write_text("\n".join(lines), encoding="utf-8")
     hashes = {}
-    for record in records.values():
-        path = output / record["file"]
+    for path in sorted(output.glob("*.png")):
         hashes[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
     (output / "sha256.json").write_text(
         json.dumps(hashes, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

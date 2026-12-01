@@ -5,16 +5,14 @@ import QtQuick.Layouts
 
 // 测量结果：与 Widgets 入口的结果面同一内容顺序与配色。
 //
-// 结果面自上而下：线损监控台（四条通道的 Max/Min/Avg 深色玻璃格）→ 统计芯片行 →
-// 深色读数条（当前频点大字 + 最新测量值芯片）→ 频点胶片条 + “跟随最新” → 曲线 →
-// 结果表（等宽数字、右对齐）→ 摘要与来源。
-//
-// 深色读数条的底色、网格与内高光由 readout_surface.paint_readout_surface 自绘；这里用
-// Canvas 复刻同一份画法（c8f0ff 网格 8% 透明度、顶部 20% 高光、1px readout_border）。
+// 线损显示统计带、来源、曲线和摘要；驱动映射与功放显示读数条和可浏览频点的曲线。
+// 独立窗口原有的详细数据通过标题栏入口按需展开。
 ColumnLayout {
     id: root
     required property var session
     required property var theme
+    required property bool motionEnabled
+    property bool detailsVisible: false
     readonly property var result: session.result
     readonly property bool cableLoss: session.key === "cable_loss"
     //: 与 measurement_readout.MeasurementReadout.MINIMUM_HEIGHT 一致。
@@ -23,85 +21,123 @@ ColumnLayout {
     spacing: 10
 
     // ---- 线损监控台：四格深色统计卡 ------------------------------------------
-    RowLayout {
+    Rectangle {
+        objectName: "cableLossMonitor"
         Layout.fillWidth: true
-        Layout.preferredHeight: root.monitorHeight
+        Layout.fillHeight: false
+        Layout.preferredHeight: Math.max(root.monitorHeight, overviewRow.implicitHeight + 20)
+        implicitHeight: Layout.preferredHeight
         visible: root.cableLoss && root.result.overview.length > 0
-        spacing: 8
+        radius: 8
+        color: root.theme.readout_body_bottom
+        ReadoutGlass { anchors.fill: parent; theme: root.theme }
 
-        Repeater {
-            model: root.result.overview
-            delegate: Rectangle {
-                id: overviewCard
-                required property var modelData
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                radius: root.theme.radiusControl
-                color: root.theme.readout_chip_bg
-                border.width: 1
-                border.color: root.theme.readout_chip_border
+        RowLayout {
+            id: overviewRow
+            anchors.fill: parent
+            anchors.leftMargin: 14
+            anchors.rightMargin: 14
+            anchors.topMargin: 10
+            anchors.bottomMargin: 10
+            spacing: 8
+            uniformCellSizes: true
 
-                ColumnLayout {
-                    anchors.fill: parent
-                    anchors.margins: 12
-                    spacing: 2
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Label {
-                            text: overviewCard.modelData.label
-                            color: root.theme.readout_text
-                            font.pointSize: root.theme.fontBody
-                            font.weight: Font.Bold
-                        }
-                        Item { Layout.fillWidth: true }
-                        Label {
-                            text: qsTr("dB")
-                            color: root.theme.readout_text_muted
-                            font.pointSize: root.theme.fontSmall
-                        }
-                    }
-                    Rectangle {
-                        Layout.fillWidth: true
-                        Layout.topMargin: 3
-                        Layout.bottomMargin: 3
-                        Layout.preferredHeight: 1
-                        color: root.theme.readout_chip_border
-                    }
-                    Repeater {
-                        model: [
-                            {label: qsTr("Max"), value: overviewCard.modelData.maximum},
-                            {label: qsTr("Min"), value: overviewCard.modelData.minimum},
-                            {label: qsTr("Avg"), value: overviewCard.modelData.average}
-                        ]
-                        delegate: RowLayout {
-                            required property var modelData
-                            id: overviewMetric
+            Repeater {
+                model: root.result.overview
+                delegate: Rectangle {
+                    id: overviewCard
+                    required property var modelData
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    implicitHeight: overviewText.implicitHeight + 16
+                    radius: 8
+                    color: root.theme.readout_chip_bg
+                    border.width: 1
+                    border.color: root.theme.readout_chip_border
+
+                    ColumnLayout {
+                        id: overviewText
+                        anchors.fill: parent
+                        anchors.leftMargin: 12
+                        anchors.rightMargin: 12
+                        anchors.topMargin: 8
+                        anchors.bottomMargin: 8
+                        spacing: 2
+                        RowLayout {
                             Layout.fillWidth: true
                             Label {
-                                text: overviewMetric.modelData.label
-                                color: root.theme.readout_text_muted
-                                font.pointSize: root.theme.fontSmall
+                                text: overviewCard.modelData.label
+                                color: root.theme.readout_text
+                                font.pointSize: root.theme.fontBody
+                                font.weight: Font.Bold
                             }
                             Item { Layout.fillWidth: true }
                             Label {
-                                text: overviewMetric.modelData.value
-                                color: root.theme.readout_text
-                                font.family: root.theme.font_mono
-                                font.pointSize: root.theme.fontMonitorValue
-                                font.weight: Font.DemiBold
+                                text: qsTr("dB")
+                                color: root.theme.readout_text_muted
+                                font.pointSize: root.theme.fontSmall
                             }
                         }
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.topMargin: 4
+                            Layout.bottomMargin: 3
+                            Layout.preferredHeight: 1
+                            color: root.theme.readout_chip_border
+                        }
+                        Repeater {
+                            model: [
+                                {label: qsTr("Max"), value: overviewCard.modelData.maximum},
+                                {label: qsTr("Min"), value: overviewCard.modelData.minimum},
+                                {label: qsTr("Avg"), value: overviewCard.modelData.average}
+                            ]
+                            delegate: RowLayout {
+                                id: overviewMetric
+                                required property var modelData
+                                Layout.fillWidth: true
+                                Label {
+                                    text: overviewMetric.modelData.label
+                                    color: root.theme.readout_text_muted
+                                    font.pointSize: root.theme.fontSmall
+                                    font.weight: Font.DemiBold
+                                }
+                                Item { Layout.fillWidth: true }
+                                Label {
+                                    text: overviewMetric.modelData.value
+                                    color: root.theme.readout_text
+                                    font.family: root.theme.font_mono
+                                    font.pointSize: root.theme.fontMonitorValue
+                                    font.weight: Font.DemiBold
+                                }
+                            }
+                        }
+                        Item { Layout.fillHeight: true }
                     }
-                    Item { Layout.fillHeight: true }
                 }
             }
         }
     }
 
+    Label {
+        objectName: "measurementResultSource"
+        Layout.fillWidth: true
+        Layout.fillHeight: false
+        text: root.result.source
+        textFormat: Text.PlainText
+        visible: root.cableLoss && text.length > 0
+        elide: Text.ElideMiddle
+        leftPadding: 2
+        rightPadding: 2
+        topPadding: 6
+        bottomPadding: 6
+        color: root.theme.text_muted
+        font.pointSize: root.theme.fontSmall
+    }
+
     // ---- 线损页的统计芯片行（非读数条场景） ------------------------------------
     Flow {
         Layout.fillWidth: true
-        visible: root.cableLoss && root.result.frequencies.length > 0
+        visible: root.detailsVisible && root.cableLoss && root.result.frequencies.length > 0
         spacing: 8
         Repeater {
             model: root.result.metrics
@@ -124,53 +160,27 @@ ColumnLayout {
 
     // ---- 深色读数条：自绘底色与网格，文字芯片在上 ---------------------------------
     Rectangle {
+        objectName: "measurementReadout"
         Layout.fillWidth: true
-        Layout.preferredHeight: root.readoutHeight
+        Layout.fillHeight: false
+        Layout.preferredHeight: Math.max(root.readoutHeight + (root.result.active ? 3 : 0),
+                                         readoutIdentity.implicitHeight + 20)
         visible: !root.cableLoss
         radius: 8
-        border.width: 1
-        border.color: root.theme.readout_border
-        gradient: Gradient {
-            GradientStop { position: 0; color: root.theme.readout_body }
-            GradientStop { position: 1; color: root.theme.readout_body_bottom }
-        }
-        //: readout_surface：22px 网格、8% 透明度、顶部 20% 高光。
-        Canvas {
-            anchors.fill: parent
-            onPaint: {
-                const ctx = getContext("2d");
-                ctx.reset();
-                const w = width, h = height;
-                if (w <= 0 || h <= 0)
-                    return;
-                ctx.strokeStyle = Qt.rgba(1, 1, 1, 8 / 255);
-                ctx.lineWidth = 1;
-                for (let x = 0; x < w; x += 22) {
-                    ctx.beginPath();
-                    ctx.moveTo(x + 0.5, 0);
-                    ctx.lineTo(x + 0.5, h);
-                    ctx.stroke();
-                }
-                for (let y = 0; y < h; y += 22) {
-                    ctx.beginPath();
-                    ctx.moveTo(0, y + 0.5);
-                    ctx.lineTo(w, y + 0.5);
-                    ctx.stroke();
-                }
-                ctx.strokeStyle = Qt.rgba(1, 1, 1, 20 / 255);
-                ctx.beginPath();
-                ctx.moveTo(10.5, 1.5);
-                ctx.lineTo(w - 10.5, 1.5);
-                ctx.stroke();
-            }
-        }
+        color: root.theme.readout_body_bottom
+        ReadoutGlass { anchors.fill: parent; theme: root.theme }
 
         RowLayout {
+            id: readoutContent
+            objectName: "measurementReadoutContent"
             anchors.fill: parent
-            anchors.margins: 14
+            anchors.leftMargin: 14
+            anchors.rightMargin: 14
+            anchors.topMargin: 10
+            anchors.bottomMargin: 10
             spacing: 14
             ColumnLayout {
-                Layout.preferredWidth: 190
+                id: readoutIdentity
                 Layout.fillHeight: true
                 spacing: 0
                 Label {
@@ -185,13 +195,14 @@ ColumnLayout {
                     Label {
                         objectName: "measurementCurrentFrequency"
                         text: root.result.frequencies.length > 0
-                            ? Number(root.result.current).toFixed(3) : "—"
+                            ? String(root.result.current) + (Number.isInteger(root.result.current) ? ".0" : "") : "—"
                         color: root.theme.readout_text
                         font.family: root.theme.font_mono
                         font.pointSize: root.theme.fontReadout
                         font.weight: Font.Bold
                     }
                     Label {
+                        Layout.alignment: Qt.AlignBottom
                         text: root.result.frequencies.length > 0 ? qsTr("GHz") : ""
                         color: root.theme.readout_text_muted
                         font.pointSize: root.theme.fontBody
@@ -200,14 +211,41 @@ ColumnLayout {
                 Rectangle {
                     visible: root.result.active
                     Layout.alignment: Qt.AlignLeft
-                    Layout.preferredWidth: 72
-                    Layout.preferredHeight: 20
+                    Layout.topMargin: 2
+                    Layout.preferredWidth: liveLabel.implicitWidth + 30
+                    Layout.preferredHeight: liveLabel.implicitHeight + 4
                     radius: 10
                     color: root.theme.readout_chip_bg
                     border.width: 1
                     border.color: root.theme.readout_accent
+                    Rectangle {
+                        id: livePulse
+                        anchors.left: parent.left
+                        anchors.leftMargin: 7
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 10
+                        height: width
+                        radius: width / 2
+                        color: root.theme.readout_accent
+                        opacity: 0.2
+                        SequentialAnimation on opacity {
+                            running: root.motionEnabled && root.result.active && root.visible
+                            loops: Animation.Infinite
+                            onStopped: livePulse.opacity = 0.2
+                            NumberAnimation { from: 0.2; to: 0.55; duration: root.theme.motionBreathMs / 2; easing.type: Easing.InOutSine }
+                            NumberAnimation { from: 0.55; to: 0.2; duration: root.theme.motionBreathMs / 2; easing.type: Easing.InOutSine }
+                        }
+                    }
+                    Rectangle {
+                        x: livePulse.x + 3
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 4; height: 4; radius: 2
+                        color: root.theme.readout_accent
+                    }
                     Label {
-                        anchors.centerIn: parent
+                        id: liveLabel
+                        x: 22
+                        anchors.verticalCenter: parent.verticalCenter
                         text: qsTr("测量中")
                         color: root.theme.readout_accent
                         font.pointSize: root.theme.fontSmall
@@ -215,11 +253,6 @@ ColumnLayout {
                     }
                 }
                 Item { Layout.fillHeight: true }
-            }
-            Rectangle {
-                Layout.preferredWidth: 1
-                Layout.fillHeight: true
-                color: root.theme.readout_border
             }
             ColumnLayout {
                 Layout.fillWidth: true
@@ -231,9 +264,9 @@ ColumnLayout {
                     font.pointSize: root.theme.fontSmall
                     font.weight: Font.DemiBold
                 }
-                Flow {
+                RowLayout {
                     Layout.fillWidth: true
-                    Layout.fillHeight: true
+                    uniformCellSizes: true
                     spacing: 5
                     Repeater {
                         model: root.result.metrics
@@ -241,36 +274,76 @@ ColumnLayout {
                             id: metricCard
                             required property var modelData
                             objectName: "measurementMetric" + modelData.label
-                            property string text: modelData.label + "  " + modelData.value
-                            width: Math.max(96, (parent.width - 15) / Math.min(4, root.result.metrics.length))
-                            height: 54
-                            radius: root.theme.radiusControl
+                            property string text: modelData.label + "  " + modelData.value + " " + modelData.unit
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            implicitHeight: chipText.implicitHeight + 8
+                            radius: 8
                             color: root.theme.readout_chip_bg
                             border.width: 1
                             border.color: root.theme.readout_chip_border
                             Column {
+                                id: chipText
                                 anchors.fill: parent
-                                anchors.margins: 8
-                                spacing: 2
+                                anchors.leftMargin: 8
+                                anchors.rightMargin: 8
+                                anchors.topMargin: 4
+                                anchors.bottomMargin: 4
                                 Label {
                                     width: parent.width
                                     text: metricCard.modelData.label
                                     color: root.theme.readout_text_muted
                                     font.pointSize: root.theme.fontSmall
-                                    elide: Text.ElideRight
-                                }
-                                Label {
-                                    width: parent.width
-                                    text: metricCard.modelData.value
-                                    color: root.theme.readout_text
-                                    font.family: root.theme.font_mono
-                                    font.pointSize: root.theme.fontSmall
                                     font.weight: Font.DemiBold
                                     elide: Text.ElideRight
+                                }
+                                Row {
+                                    width: parent.width
+                                    spacing: 2
+                                    Label {
+                                        text: metricCard.modelData.value
+                                        color: root.theme.readout_text
+                                        font.family: root.theme.font_mono
+                                        font.pointSize: 11
+                                        font.weight: Font.DemiBold
+                                    }
+                                    Label {
+                                        anchors.bottom: parent.bottom
+                                        text: metricCard.modelData.unit
+                                        color: root.theme.readout_text_muted
+                                        font.pointSize: root.theme.fontSmall
+                                    }
                                 }
                             }
                         }
                     }
+                }
+                Item { Layout.fillHeight: true }
+            }
+        }
+        NumberAnimation {
+            id: readoutFade
+            objectName: "measurementReadoutFade"
+            target: readoutContent
+            property: "opacity"
+            from: 0.55
+            to: 1
+            duration: root.theme.motionDataMs
+            easing.type: Easing.OutCubic
+        }
+        Connections {
+            target: root.cableLoss ? null : root.session
+            function onFrequencyBrowsed() {
+                if (root.motionEnabled && root.visible && !readoutFade.running)
+                    readoutFade.start();
+            }
+        }
+        Connections {
+            target: root
+            function onMotionEnabledChanged() {
+                if (!root.motionEnabled) {
+                    readoutFade.stop();
+                    readoutContent.opacity = 1;
                 }
             }
         }
@@ -279,7 +352,7 @@ ColumnLayout {
     // ---- 频点胶片条 + 跟随最新 -----------------------------------------------
     RowLayout {
         Layout.fillWidth: true
-        visible: root.result.frequencies.length > 0
+        visible: root.detailsVisible && root.cableLoss && root.result.frequencies.length > 0
         spacing: 8
         FrequencyStrip {
             Layout.fillWidth: true
@@ -298,8 +371,11 @@ ColumnLayout {
     }
 
     PlotFrame {
+        objectName: "measurementPlot"
         Layout.fillWidth: true
         Layout.fillHeight: true
+        Layout.preferredHeight: 1
+        frequencyNavigation: !root.cableLoss
         plot: root.session.plot
         adapter: root.session.plot.adapter
         theme: root.theme
@@ -308,7 +384,7 @@ ColumnLayout {
     // ---- 结果表：等宽数字、右对齐、带表头与横向网格 ----------------------------
     RowLayout {
         Layout.fillWidth: true
-        visible: root.result.rows.length > 0
+        visible: root.detailsVisible && root.result.rows.length > 0
         spacing: 0
         Repeater {
             model: root.result.columns
@@ -329,7 +405,7 @@ ColumnLayout {
     Rectangle {
         Layout.fillWidth: true
         Layout.preferredHeight: 1
-        visible: root.result.rows.length > 0
+        visible: root.detailsVisible && root.result.rows.length > 0
         color: root.theme.border
     }
     ListView {
@@ -337,7 +413,7 @@ ColumnLayout {
         objectName: "measurementResultTable"
         Layout.fillWidth: true
         Layout.preferredHeight: Math.min(contentHeight, Math.max(0, Math.round(24 * 4.2)))
-        visible: count > 0
+        visible: root.detailsVisible && count > 0
         clip: true
         spacing: 0
         model: root.result.rows
@@ -381,27 +457,23 @@ ColumnLayout {
         }
     }
     Label {
+        objectName: "measurementResultSummary"
         Layout.fillWidth: true
+        Layout.fillHeight: false
         text: root.result.summary
-        visible: text.length > 0
-        elide: Text.ElideRight
+        visible: root.cableLoss && text.length > 0
+        wrapMode: Text.Wrap
         color: root.theme.text_secondary
         font.pointSize: root.theme.fontSmall
-        padding: 6
+        leftPadding: 10
+        rightPadding: 10
+        topPadding: 7
+        bottomPadding: 7
         background: Rectangle {
             color: root.theme.surface_sunken
             border.width: 1
             border.color: root.theme.border
             radius: 10
         }
-    }
-    Label {
-        Layout.fillWidth: true
-        text: root.result.source
-        textFormat: Text.PlainText
-        visible: text.length > 0
-        elide: Text.ElideMiddle
-        color: root.theme.text_secondary
-        font.pointSize: root.theme.fontSmall
     }
 }

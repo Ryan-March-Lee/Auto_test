@@ -3,7 +3,7 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
-// 曲线面：与 Widgets 的 plotPanel 同一张“白卡 + 细边 + 14px 圆角 + 底部 2px 承托边”。
+// 曲线面：可选的频点行、缩放操作和双端共用的 Agg 绘图区。
 //
 // 图表本身由 Python 的 Matplotlib Agg 缓存帧经 QQuickImageProvider 提供（与 Widgets
 // 入口共用同一份渲染），这里只负责：可选的上一个/下一个频点行、右上角的缩放按钮
@@ -20,7 +20,8 @@ ColumnLayout {
     spacing: 4
 
     function publishViewport() {
-        if (plot) plot.setViewport(viewportVisible, frame.width, frame.height, pixelRatio);
+        if (plot) plot.setViewport(viewportVisible && frame.width > 0 && frame.height > 0,
+                                   frame.width, frame.height, pixelRatio);
     }
     onViewportVisibleChanged: publishViewport()
     onPixelRatioChanged: publishViewport()
@@ -72,6 +73,7 @@ ColumnLayout {
             objectName: "plotZoomOut"
             theme: root.theme
             text: "−"
+            square: true
             Accessible.name: qsTr("缩小图表")
             ToolTip.text: Accessible.name
             ToolTip.visible: hovered
@@ -82,6 +84,7 @@ ColumnLayout {
             objectName: "plotZoomIn"
             theme: root.theme
             text: "+"
+            square: true
             Accessible.name: qsTr("放大图表")
             ToolTip.text: Accessible.name
             ToolTip.visible: hovered
@@ -92,18 +95,20 @@ ColumnLayout {
             objectName: "plotZoomReset"
             theme: root.theme
             text: qsTr("复位")
+            square: true
+            Layout.preferredWidth: 56
             enabled: root.adapter.canReset
             onClicked: root.adapter.zoom(0)
         }
     }
 
-    // 白卡：与 QSS 的 QWidget#plotPanel 同一外观（白底、1px 冷蓝边、14px 圆角、
-    // 底部 2px 浅承托边）。
+    // 白底细边与底部承托边。
     Rectangle {
         id: frame
+        objectName: "plotViewport"
         Layout.fillWidth: true
         Layout.fillHeight: true
-        radius: root.theme.radiusSoft
+        radius: 0
         border.width: 1
         border.color: root.theme.border
         color: root.theme.surface
@@ -116,7 +121,6 @@ ColumnLayout {
             anchors.bottom: parent.bottom
             anchors.margins: 1
             height: 2
-            radius: root.theme.radiusSoft - 1
             color: root.theme.card_shadow
         }
         Image {

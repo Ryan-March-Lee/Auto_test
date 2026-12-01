@@ -2,6 +2,7 @@
 
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
+from ..connection_dialog import _dialog_size
 from .plot import FrameProvider
 from .wiring_confirmation import render_wiring
 
@@ -17,6 +18,7 @@ class Wiring(QObject):
         self._ready = False
         self._title = ""
         self._reason = ""
+        self._preferred_height = 280
         self._confirm = None
 
     def register_provider(self, engine):
@@ -28,6 +30,7 @@ class Wiring(QObject):
     reason = Property(str, lambda self: self._reason, notify=changed)
     title = Property(str, lambda self: self._title, notify=changed)
     confirmation = Property(bool, lambda self: self._confirm is not None, notify=changed)
+    preferredHeight = Property(int, lambda self: self._preferred_height, notify=changed)
 
     @Property(str, notify=changed)
     def source(self):
@@ -36,7 +39,7 @@ class Wiring(QObject):
     def open(self, diagram, title, confirm=None):
         if self._open:
             return False
-        _figure, frame, reason = render_wiring(diagram)
+        figure, frame, reason = render_wiring(diagram)
         if reason and confirm is not None:
             self.parent().wizard.report_warning("无法打开接线确认", reason)
             return False
@@ -45,6 +48,7 @@ class Wiring(QObject):
         self._revision += 1
         self._ready = False
         self._title = title
+        self._preferred_height = _dialog_size(figure)[1]
         self._reason = reason or ""
         self._confirm = confirm
         self._open = True

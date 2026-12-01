@@ -13,10 +13,12 @@ Item {
     id: root
     required property var theme
     property string title: ""
+    property bool measurementInsets: false
+    property alias accessory: headerAccessory.data
     default property alias content: surfaceContent.data
 
-    implicitWidth: surfaceContent.implicitWidth + 32
-    implicitHeight: surfaceContent.implicitHeight + 28
+    implicitWidth: surfaceContent.implicitWidth + surfaceContent.anchors.leftMargin + surfaceContent.anchors.rightMargin
+    implicitHeight: surfaceContent.implicitHeight + surfaceContent.anchors.topMargin + surfaceContent.anchors.bottomMargin
 
     Rectangle {
         anchors.fill: parent
@@ -42,13 +44,14 @@ Item {
     ColumnLayout {
         id: surfaceContent
         anchors.fill: parent
-        anchors.leftMargin: 16
-        anchors.rightMargin: 16
-        anchors.topMargin: 14
-        anchors.bottomMargin: 14
+        anchors.leftMargin: root.measurementInsets ? 17 : 16
+        anchors.rightMargin: anchors.leftMargin
+        anchors.topMargin: root.measurementInsets ? 15 : 14
+        anchors.bottomMargin: root.measurementInsets ? 16 : 14
         spacing: 10
 
         Label {
+            objectName: "measurementSurfaceTitle"
             Layout.fillWidth: true
             visible: root.title.length > 0
             text: root.title
@@ -56,5 +59,13 @@ Item {
             font.pointSize: root.theme.fontSmall
             font.weight: Font.Bold
         }
+    }
+    Item {
+        id: headerAccessory
+        anchors.right: parent.right
+        anchors.rightMargin: 17
+        y: 7
+        width: childrenRect.width
+        height: childrenRect.height
     }
 }

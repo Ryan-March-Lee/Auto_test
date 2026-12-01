@@ -1215,8 +1215,7 @@ class IndependentWizardTests(unittest.TestCase):
             session = self.wizard.workspace.session
             self.assertGreater(len(session.result["frequencies"]), 0)
             self.assertEqual(session.result["metrics"][-1]["value"], "—")
-            self.visible_control("measurementFrequency1")
-            self.assertIn("dB", quick_control(self.window, "measurementMetric线缆1").property("text"))
+            self.assertIn("dB", session.result["metrics"][0]["value"])
             self.click("acceptWiring")
             self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=30000))
             self.assertIs(controller.state.status, MeasurementStatus.COMPLETED)
@@ -1228,6 +1227,9 @@ class IndependentWizardTests(unittest.TestCase):
                 expected = [point.cable_losses.to_mapping()[f"cable{index}"] for point in archived.points]
                 self.assertEqual(list(axis.lines[0].get_ydata()), expected)
             self.assertIn("归档", session.archivalText)
+            self.click("measurementResultDetails")
+            self.visible_control("measurementFrequency1")
+            self.assertIn("dB", quick_control(self.window, "measurementMetric线缆1").property("text"))
             self.assertIn("dB", quick_control(self.window, "measurementMetric线缆4").property("text"))
 
     def test_cable_live_frequency_follows_latest_sample_across_paths(self):
@@ -1248,6 +1250,7 @@ class IndependentWizardTests(unittest.TestCase):
             point(1.0, cable1=3)
             point(2.0, cable1=4)
             point(1.0, cable3=5)
+            self.click("measurementResultDetails")
             self.assertEqual(session.result["frequencies"], [1.0, 2.0])
             self.assertEqual(session.result["current"], 1.0)
             self.assertTrue(self.visible_control("measurementFrequency1").property("highlighted"))
@@ -1307,7 +1310,7 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertEqual(amplifier.cable_loss_selection, selected)
             workspace.navigate("driver_mapping")
             self.assertEqual(driver.console["runId"], amplifier.console["runId"])
-            self.assertIn(selected.filename, quick_control(self.window, "measurementCalibrationSource0").property("text"))
+            self.assertIn(selected.filename, quick_control(self.window, "loadCableLoss").property("loadTip"))
             with patch.object(workspace.picker, "open"):
                 driver.controls.request("load")
                 self.pick_measurement_file()
@@ -1323,7 +1326,7 @@ class IndependentWizardTests(unittest.TestCase):
                 amplifier.show_loaded_cable_loss(path=str(alternate), filename=alternate.name,
                                                  created_at=selected.created_at, sha256=selected.digest.sha256,
                                                  size_bytes=selected.digest.size_bytes)
-                self.assertIn(alternate.name, quick_control(self.window, "measurementCalibrationSource0").property("text"))
+                self.assertIn(alternate.name, quick_control(self.window, "loadCableLoss").property("loadTip"))
                 amplifier.show_loaded_cable_loss(path=selected.path, filename=selected.filename,
                                                  created_at=selected.created_at, sha256=selected.digest.sha256,
                                                  size_bytes=selected.digest.size_bytes)
@@ -1338,11 +1341,17 @@ class IndependentWizardTests(unittest.TestCase):
                 self.assertEqual(command.cable_loss_digest, selected.digest)
             self.assertEqual(len(driver.plot.figure.axes), 2)
             self.assertTrue(driver.result["rows"])
-            self.assertEqual(quick_control(self.window, "measurementResultTable").property("count"), len(driver.result["rows"]))
+            self.click("measurementResultDetails")
+            self.assertEqual(self.visible_control("measurementResultTable").property("count"), len(driver.result["rows"]))
+            self.click("measurementResultDetails")
             self.assertIn("点", quick_control(self.window, "measurementMetric扫频点").property("text"))
             self.assertIn("个", quick_control(self.window, "measurementMetric已测频点").property("text"))
             self.assertGreater(len(driver.result["frequencies"]), 1)
             first = driver.result["frequencies"][0]
+            self.click("plotPreviousFrequency")
+            self.assertEqual(driver.result["current"], driver.result["frequencies"][-2])
+            self.click("plotNextFrequency")
+            self.assertEqual(driver.result["current"], driver.result["frequencies"][-1])
             driver.selectFrequency(first)
             self.assertEqual(driver.result["current"], first)
             self.assertTrue(driver.result["browsing"])
@@ -1364,7 +1373,9 @@ class IndependentWizardTests(unittest.TestCase):
             controller.signals.data_update.disconnect(observe_live_band)
             self.assertEqual(len(amplifier.plot.figure.axes), 4)
             self.assertTrue(amplifier.result["rows"])
-            self.assertEqual(quick_control(self.window, "measurementResultTable").property("count"), len(amplifier.result["rows"]))
+            self.click("measurementResultDetails")
+            self.assertEqual(self.visible_control("measurementResultTable").property("count"), len(amplifier.result["rows"]))
+            self.click("measurementResultDetails")
             self.assertEqual(len(amplifier.result["frequencies"]), len(completed.frequencies))
             self.assertIn("归档", amplifier.archivalText)
             series, frequencies = result_plot_series(completed)
@@ -1575,7 +1586,8 @@ class IndependentWizardTests(unittest.TestCase):
                     self.assertFalse(session._archival_pending)
                     self.assertEqual(session.result["frequencies"], [1.0] if outcome == "rejected" else [2.0])
                     self.assertIn({"completed": "未知", "stopped": "停止", "failed": "失败", "rejected": "失败"}[outcome],
-                                  quick_control(self.window, "measurementArchival").property("text"))
+                                  quick_control(self.window, "statusLine").property("text"))
+                    self.assertFalse(quick_control(self.window, "measurementArchival").isVisible())
                 finally:
                     controller._state = ControllerState()
                     session.reset()

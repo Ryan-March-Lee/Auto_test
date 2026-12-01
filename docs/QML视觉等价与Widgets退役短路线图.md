@@ -103,3 +103,9 @@
 - 处理的主要差异：卡片正文行位与仪器图、未选中去色、动作胶囊圆角填充、描边胶囊外沿、全选半像素、等待牌堆扇形、扫描状态行与空态文案及颜色、查找卡片投影下沿、返回按钮宽度与位置、输入框与下拉框文字起笔列。
 - 有意保留：右上角悬浮动效开关（QML 有、Widgets 无）；等待牌堆旋转边缘与卡片抗锯齿的逐像素差。
 - `tools/run_tests.py --layer ui` 通过（1,358 项，含新增 `tests/ui/test_quick_wait_deck.py`）；`--layer integration` 通过；全量离线套件 `tools/run_tests.py` 除上游 `6b7213a` 引入的 1 项既有失败（`test_main_window_flow` 的 `test_rebinding_power_supplies_keeps_unsaved_power_edits`，在纯 `origin/main` 上同样可复现，与本页无关）外全部通过；锁定 `qmllint --max-warnings 0` 与 QML 发布隔离加载门禁通过；`launcher.py --check` 与 `--validate-config` 通过（仅报告既有模拟绑定警告）。下一页面为仪器排布页；整个阶段 1 尚未完成。
+
+## 阶段 1 · 线损、驱动映射、功放（2026-12-02）
+
+- [线损](qml-widget-baseline/phase-1-cable-loss/README.md)、[驱动映射](qml-widget-baseline/phase-1-driver-mapping/README.md)、[功放](qml-widget-baseline/phase-1-amplifier/README.md) 各自记录生产窗口的状态截图、主体几何、交互回归及动效，功放覆盖有驱放和无驱放。每个状态量取 26 项矩形，三页最大差均为 1 个逻辑像素，控制按钮状态一致。
+- 锁定 QML 门禁、启动检查和独立 QML 测量集成通过。全量离线与补跑合计有两项电源配置失败，均在干净基准 `e1be8c4` 上复现。复现流程、验证命令及本轮剩余差异见 [测量页对照说明](qml-widget-baseline/phase-1-measurement.md)。
+- 三页主画面达到量测门槛。接线弹窗仍采用各自的模态呈现，读数与切页中帧存在渲染时序差。逐页记录保留这些差异，阶段 1 的整体勾选保持待完成。

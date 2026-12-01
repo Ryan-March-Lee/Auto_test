@@ -66,7 +66,7 @@ Item {
         objectName: "measurementWiringDialog"
         anchors.centerIn: Overlay.overlay
         width: Math.min(920, root.windowWidth - 32)
-        height: Math.min(490, root.windowHeight - 32)
+        height: Math.min(root.workspace.wiring.preferredHeight, root.windowHeight - 32)
         title: root.workspace.wiring.title
         modal: true
         focus: true

@@ -16,6 +16,8 @@ MeasurementSurface {
     required property var facts
     objectName: "measurementRunConsole"
     title: qsTr("运行控制台")
+    measurementInsets: true
+    Layout.fillHeight: false
 
     ColumnLayout {
         Layout.fillWidth: true
@@ -33,7 +35,7 @@ MeasurementSurface {
                 text: root.facts.started || (root.facts.runId ? qsTr("已连接运行") : qsTr("未连接"))
                 textFormat: Text.PlainText
                 elide: Text.ElideMiddle
-                horizontalAlignment: Text.AlignRight
+                Layout.leftMargin: 83
                 color: root.theme.text
                 font.pointSize: root.theme.fontSmall
                 font.weight: Font.DemiBold
@@ -53,8 +55,9 @@ MeasurementSurface {
                 Layout.fillWidth: true
                 text: root.facts.directory ? qsTr("已创建")
                     : root.facts.archiveConfigured ? qsTr("等待运行") : qsTr("未配置")
-                horizontalAlignment: Text.AlignRight
-                color: root.theme.text_secondary
+                Layout.leftMargin: 83
+                color: root.theme.text
+                font.weight: Font.DemiBold
                 font.pointSize: root.theme.fontSmall
                 elide: Text.ElideMiddle
                 ToolTip.text: root.facts.directory
@@ -62,19 +65,22 @@ MeasurementSurface {
                 HoverHandler { id: directoryHover }
             }
         }
-        Rectangle {
-            Layout.fillWidth: true
-            Layout.topMargin: 4
-            Layout.bottomMargin: 2
-            Layout.preferredHeight: 1
-            color: root.theme.border
-        }
-        Label {
-            text: qsTr("前置检查")
-            color: root.theme.text_secondary
-            font.pointSize: root.theme.fontSmall
-            font.weight: Font.DemiBold
-        }
+    }
+    Rectangle {
+        Layout.fillWidth: true
+        Layout.preferredHeight: 1
+        color: root.theme.border
+    }
+    Label {
+        text: qsTr("前置检查")
+        color: root.theme.text_secondary
+        font.pointSize: root.theme.fontSmall
+        font.weight: Font.DemiBold
+    }
+    ColumnLayout {
+        Layout.fillWidth: true
+        Layout.topMargin: 1
+        spacing: 2
         Repeater {
             model: root.facts.checks
             delegate: RowLayout {
@@ -103,9 +109,7 @@ MeasurementSurface {
                     wrapMode: Text.Wrap
                     horizontalAlignment: Text.AlignRight
                     font.pointSize: root.theme.fontSmall
-                    color: check.modelData.state === "ready" ? root.theme.success_pressed
-                        : check.modelData.state === "waiting" ? root.theme.warning
-                        : root.theme.text_secondary
+                    color: root.theme.text_secondary
                 }
             }
         }

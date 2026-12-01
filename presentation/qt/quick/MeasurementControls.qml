@@ -11,6 +11,7 @@ ColumnLayout {
     id: root
     required property var adapter
     required property var theme
+    property string loadToolTip: ""
     spacing: 8
 
     Label {
@@ -34,6 +35,7 @@ ColumnLayout {
             objectName: "startCableLoss"
             text: root.adapter.startText
             highlighted: true
+            square: true
             enabled: root.adapter.canStart
             onClicked: root.adapter.request("start")
         }
@@ -42,6 +44,7 @@ ColumnLayout {
             Layout.fillWidth: true
             objectName: "stopCableLoss"
             text: root.adapter.stopText
+            square: true
             enabled: root.adapter.canStop
             onClicked: root.adapter.request("stop")
         }
@@ -50,6 +53,11 @@ ColumnLayout {
             Layout.fillWidth: true
             objectName: "loadCableLoss"
             text: root.adapter.loadText
+            square: true
+            readonly property string loadTip: root.loadToolTip
+            ToolTip.text: loadTip
+            ToolTip.visible: hovered && root.loadToolTip.length > 0
+            ToolTip.delay: 500
             enabled: root.adapter.canLoad
             onClicked: root.adapter.request("load")
         }
@@ -58,6 +66,7 @@ ColumnLayout {
             Layout.fillWidth: true
             objectName: "viewCableDiagram"
             text: root.adapter.diagramText
+            square: true
             onClicked: root.adapter.request("diagram")
         }
     }

@@ -18,6 +18,7 @@ Item {
     property bool motionEnabled: true
     property bool motionVisible: false
     property bool configEnabled: true
+    property bool measurementLayout: false
     //: Widgets 的工具页没有可见的动效开关，测试配置页因此隐藏它。
     property bool configVisible: true
 
@@ -64,30 +65,43 @@ Item {
             }
         }
         Rectangle {
+            objectName: "workspaceTopBarDivider"
             Layout.preferredWidth: 1
             Layout.preferredHeight: 22
             color: bar.theme.border
         }
-        Loader {
-            active: bar.badgeAdapter !== null
-            sourceComponent: WorkspaceStatus { adapter: bar.badgeAdapter }
-        }
-        MeasurementButton {
-            objectName: bar.motionObjectName
-            visible: bar.motionVisible
-            theme: bar.theme
-            text: bar.motionEnabled ? qsTr("关闭动效") : qsTr("开启动效")
-            onClicked: bar.motionToggled()
-        }
-        // “配置”是工具动作，不是第五个阶段：与 Widgets 的 ghost 入口一致。
-        MeasurementButton {
-            objectName: bar.configObjectName
-            visible: bar.configVisible
-            theme: bar.theme
-            ghost: true
-            enabled: bar.configEnabled
-            text: qsTr("配置")
-            onClicked: bar.configureRequested()
+        RowLayout {
+            spacing: bar.measurementLayout ? 8 : 12
+            Layout.preferredWidth: bar.measurementLayout ? 170 : implicitWidth
+            Layout.maximumWidth: bar.measurementLayout ? 170 : Number.POSITIVE_INFINITY
+            Layout.fillWidth: false
+            Loader {
+                active: bar.badgeAdapter !== null
+                sourceComponent: WorkspaceStatus { adapter: bar.badgeAdapter }
+            }
+            MeasurementButton {
+                objectName: bar.motionObjectName
+                visible: bar.motionVisible
+                theme: bar.theme
+                text: bar.motionEnabled ? qsTr("关闭动效") : qsTr("开启动效")
+                onClicked: bar.motionToggled()
+            }
+            Item {
+                visible: bar.measurementLayout
+                Layout.fillWidth: true
+            }
+            // “配置”是工具动作，不是第五个阶段。
+            MeasurementButton {
+                objectName: bar.configObjectName
+                Layout.preferredWidth: bar.measurementLayout ? 56 : implicitWidth
+                Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
+                visible: bar.configVisible
+                theme: bar.theme
+                ghost: true
+                enabled: bar.configEnabled
+                text: qsTr("配置")
+                onClicked: bar.configureRequested()
+            }
         }
     }
 }

@@ -16,6 +16,7 @@ Button {
     id: control
     required property var theme
     property bool ghost: false
+    property bool square: false
     hoverEnabled: true
     focusPolicy: Qt.StrongFocus
     padding: 0
@@ -56,7 +57,7 @@ Button {
         Rectangle {
             id: face
             anchors.fill: parent
-            radius: control.theme.radiusControl
+            radius: control.square ? 0 : control.theme.radiusControl
             border.width: control.ghost
                 ? (control.enabled ? (control.hovered ? 1 : 0) : 1)
                 : 1
@@ -94,7 +95,7 @@ Button {
             anchors.right: parent.right
             anchors.bottom: parent.bottom
             height: 2
-            radius: control.theme.radiusControl
+            radius: control.square ? 0 : control.theme.radiusControl
             color: !control.enabled ? control.theme.border
                 : control.highlighted ? control.theme.primary_pressed
                 : control.theme.button_shadow

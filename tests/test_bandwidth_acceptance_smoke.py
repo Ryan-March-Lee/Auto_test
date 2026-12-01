@@ -10,7 +10,8 @@ from hardware.read_only_smoke import SmokeExecutionError
 
 class _SpectrumAnalyzerResource:
     def __init__(self, *, identity="Ceyear Technologies,4082F,QZNI000866,1.12.04",
-                 clamp_rbw=False, fail_restore=False, fail_bandwidth_read=False):
+                 clamp_rbw=False, fail_restore=False, fail_restore_read=False,
+                 fail_bandwidth_read=False, fail_fixed_apply=False):
         self.timeout = None
         self.identity = identity
         self.center_hz = 1.9e9
@@ -21,7 +22,13 @@ class _SpectrumAnalyzerResource:
         self.vbw_auto = False
         self.clamp_rbw = clamp_rbw
         self.fail_restore = fail_restore
+        self.fail_restore_read = fail_restore_read
         self.fail_bandwidth_read = fail_bandwidth_read
+        self.fail_fixed_apply_on = (
+            1 if fail_fixed_apply is True else int(fail_fixed_apply) if fail_fixed_apply else None
+        )
+        self.fixed_apply_attempts = 0
+        self.restore_attempted = False
         self.operations = []
         self.closed = False
 
@@ -35,6 +42,10 @@ class _SpectrumAnalyzerResource:
             self.vbw_auto = argument == "ON"
         elif head == "BAND:RES":
             value = float(argument)
+            if value == 1e6:
+                self.fixed_apply_attempts += 1
+            if value == 1e6 and self.fixed_apply_attempts == self.fail_fixed_apply_on:
+                raise RuntimeError("simulated fixed-bandwidth write failure")
             self.rbw_hz = 2e6 if self.clamp_rbw and value == 1e6 else value
         elif head == "BAND:VID":
             self.vbw_hz = float(argument)
@@ -43,6 +54,7 @@ class _SpectrumAnalyzerResource:
             if self.fail_restore and value == 1.9e9:
                 raise RuntimeError("simulated center-frequency restore failure")
             self.center_hz = value
+            self.restore_attempted = value == 1.9e9
         elif head == "FREQ:SPAN":
             self.span_hz = float(argument)
         else:
@@ -54,7 +66,7 @@ class _SpectrumAnalyzerResource:
             "*IDN?": self.identity,
             "SYST:ERR?": '+0,"No Error"',
             "*OPC?": "1",
-            "FREQ:CENT?": str(self.center_hz),
+            "FREQ:CENT?": str(2.0e9 if self.fail_restore_read and self.restore_attempted else self.center_hz),
             "FREQ:SPAN?": str(self.span_hz),
             "BAND:RES?": str(self.rbw_hz),
             "BAND:VID?": str(self.vbw_hz),
@@ -102,9 +114,9 @@ class BandwidthAcceptanceSmokeTests(unittest.TestCase):
                 "result_path": "result.local.json",
                 "devices": {"spectrum_analyzer": {"address": "sim::analyzer", "timeout_ms": 4000}},
             },
+            manager,
             config_path=config_path,
             hardware_root=hardware_root,
-            resource_manager_factory=lambda: manager,
         )
         return report, manager, hardware_root / "result.local.json"
 
@@ -116,7 +128,14 @@ class BandwidthAcceptanceSmokeTests(unittest.TestCase):
         self.assertTrue(report["resources_closed"])
         self.assertTrue(resource.closed)
         self.assertTrue(manager.closed)
+        self.assertEqual(manager.opened_addresses, [("sim::analyzer", 4000)])
         self.assertTrue(report_path.is_file())
+        idn_index = next(index for index, item in enumerate(resource.operations) if item == ("query", "*IDN?"))
+        first_bandwidth_index = next(
+            index for index, (operation, command) in enumerate(resource.operations)
+            if operation == "write" and command.startswith("BAND:")
+        )
+        self.assertLess(idn_index, first_bandwidth_index)
         result = report["devices"]["spectrum_analyzer"]
         self.assertEqual(result["auto_start"]["before"]["rbw_auto"], True)
         self.assertEqual(result["auto_start"]["before"]["vbw_auto"], True)
@@ -162,6 +181,53 @@ class BandwidthAcceptanceSmokeTests(unittest.TestCase):
 
         self.assertIn("restore failed", str(raised.exception).lower())
         self.assertTrue(raised.exception.report["devices"]["spectrum_analyzer"]["restore_errors"])
+
+    def test_geometry_restore_readback_mismatch_fails(self):
+        resource = _SpectrumAnalyzerResource(fail_restore_read=True)
+        with self.assertRaises(SmokeExecutionError) as raised:
+            self._run(resource)
+
+        self.assertIn("Restore verification", raised.exception.report["error"])
+        self.assertTrue(resource.closed)
+
+    def test_failure_during_auto_start_restores_original_bandwidth_and_auto_state(self):
+        resource = _SpectrumAnalyzerResource(fail_fixed_apply=True)
+        with self.assertRaises(SmokeExecutionError) as raised:
+            self._run(resource)
+
+        result = raised.exception.report["devices"]["spectrum_analyzer"]
+        self.assertEqual(result["original_bandwidth"]["rbw_hz"], 250e3)
+        self.assertEqual(result["original_bandwidth"]["vbw_hz"], 150e3)
+        self.assertFalse(result.get("bandwidth_restore_errors"))
+        self.assertEqual(resource.rbw_hz, 250e3)
+        self.assertEqual(resource.vbw_hz, 150e3)
+        self.assertFalse(resource.rbw_auto)
+        self.assertFalse(resource.vbw_auto)
+
+    def test_failure_during_manual_probe_restores_original_bandwidth(self):
+        resource = _SpectrumAnalyzerResource(fail_fixed_apply=2)
+        # AUTO 起始状态的 helper 成功，第二次（手动起始状态）helper 失败。
+        with self.assertRaises(SmokeExecutionError):
+            self._run(resource)
+
+        self.assertEqual(resource.rbw_hz, 250e3)
+        self.assertEqual(resource.vbw_hz, 150e3)
+        self.assertFalse(resource.rbw_auto)
+        self.assertFalse(resource.vbw_auto)
+
+    def test_bandwidth_state_restore_failure_is_reported(self):
+        resource = _SpectrumAnalyzerResource(fail_fixed_apply=True)
+        original_write = resource.write
+
+        def write(command):
+            if command == "BAND:RES 250000":
+                raise RuntimeError("simulated original RBW restore failure")
+            return original_write(command)
+
+        resource.write = write
+        with self.assertRaises(SmokeExecutionError) as raised:
+            self._run(resource)
+        self.assertTrue(raised.exception.report["devices"]["spectrum_analyzer"]["bandwidth_restore_errors"])
 
     def test_unsupported_identity_fails_before_any_write(self):
         resource = _SpectrumAnalyzerResource(identity="Other Vendor,4082F,123,1.0")

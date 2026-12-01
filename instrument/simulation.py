@@ -143,8 +143,10 @@ class SimulatedSpectrumAnalyzer(_SimulatedDevice):
         self.configured = False
         # 模拟仪器的带宽持续状态：设定后一直保留，跨 span/频率改动也不变，
         # 与真机（Ceyear 4082F）的继承行为一致。
-        self.resolution_bandwidth_hz = None
-        self.video_bandwidth_hz = None
+        # 仿真仪器也有可被装配覆盖的“上电现状”，这样固定带宽初始化可以先保存
+        # 现状、失败后恢复，而不是因为仿真对象没有初始读数而跳过这条安全契约。
+        self.resolution_bandwidth_hz = 3_000_000.0
+        self.video_bandwidth_hz = 1_000_000.0
         self.resolution_bandwidth_auto = True
         self.video_bandwidth_auto = True
 
@@ -169,9 +171,13 @@ class SimulatedSpectrumAnalyzer(_SimulatedDevice):
 
     def set_resolution_bandwidth_hz(self, bandwidth_hz, *, timeout_s=5.0):
         self._command("resolution_bandwidth_hz", bandwidth_hz)
+        try:
+            bandwidth_hz = float(bandwidth_hz)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("resolution bandwidth must be numeric") from exc
         if not self.connected or not math.isfinite(bandwidth_hz) or bandwidth_hz <= 0:
             raise ValueError("analyzer must be connected and resolution bandwidth positive")
-        self.resolution_bandwidth_hz = float(bandwidth_hz)
+        self.resolution_bandwidth_hz = bandwidth_hz
 
     def read_resolution_bandwidth_hz(self, *, timeout_s=5.0):
         return self._read_bandwidth(
@@ -180,9 +186,13 @@ class SimulatedSpectrumAnalyzer(_SimulatedDevice):
 
     def set_video_bandwidth_hz(self, bandwidth_hz, *, timeout_s=5.0):
         self._command("video_bandwidth_hz", bandwidth_hz)
+        try:
+            bandwidth_hz = float(bandwidth_hz)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("video bandwidth must be numeric") from exc
         if not self.connected or not math.isfinite(bandwidth_hz) or bandwidth_hz <= 0:
             raise ValueError("analyzer must be connected and video bandwidth positive")
-        self.video_bandwidth_hz = float(bandwidth_hz)
+        self.video_bandwidth_hz = bandwidth_hz
 
     def read_video_bandwidth_hz(self, *, timeout_s=5.0):
         return self._read_bandwidth("read_video_bandwidth_hz", self.video_bandwidth_hz)

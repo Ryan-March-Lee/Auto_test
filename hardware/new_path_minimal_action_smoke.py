@@ -148,9 +148,14 @@ def run_new_path_minimal_action(
             str(application_config_path), mode="hardware", recorder=record
         )
         power_drivers = _power_drivers(port)
+        # 装配器已在任何带宽写入前核对频谱仪身份，复用该次应答。
+        analyzer_identity = next(
+            item["response"] for item in report["operations"]
+            if item["operation"] == "query" and item["command"] == "*IDN?"
+        )
         identities = {
             "signal_generator": _identity(port.signal_generator, _remaining(deadline, action_timeout, clock)),
-            "spectrum_analyzer": _identity(port.spectrum_analyzer, _remaining(deadline, action_timeout, clock)),
+            "spectrum_analyzer": analyzer_identity,
         }
         _assert_model("signal_generator", identities["signal_generator"], rf_config.get("model"))
         _assert_model("spectrum_analyzer", identities["spectrum_analyzer"], analyzer_config.get("model"))

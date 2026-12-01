@@ -131,7 +131,7 @@ def create_measurement_port(
     session.prepare()
     try:
         apply_spectrum_analyzer_bandwidth(spectrum)
-    except (AutoTestError, RuntimeError, ValueError) as error:
+    except (AutoTestError, RuntimeError, ValueError, TypeError) as error:
         try:
             session.close()
         except CleanupError as cleanup_error:
@@ -331,7 +331,10 @@ def _create_hardware_measurement_port(hardware_config_path: str, *, recorder=Non
         resources.append(signal_resource)
         spectrum_resource = _open_device(manager, plan.spectrum.address, "频谱仪")
         resources.append(spectrum_resource)
-        spectrum_identity = _query(spectrum_resource, "*IDN?", "频谱仪")
+        # 先经有明确 I/O 超时的 transport 验证身份；型号不支持时，在开电源及任何
+        # 带宽写入前失败。该 transport 随后交给驱动复用，避免为同一资源重复包装。
+        spectrum_transport = VisaScpiTransport(spectrum_resource, recorder=recorder)
+        spectrum_identity = spectrum_transport.query("*IDN?").strip()
         require_supported_spectrum_analyzer(spectrum_identity)
 
         configured_supplies = {}
@@ -393,7 +396,7 @@ def _create_hardware_measurement_port(hardware_config_path: str, *, recorder=Non
         )
         # 上面已核对型号；使用该设备规格，不能依赖设备端的静默钳位。
         spectrum = ScpiSpectrumAnalyzerDriver(
-            VisaScpiTransport(spectrum_resource, recorder=recorder),
+            spectrum_transport,
             min_resolution_bandwidth_hz=SPECTRUM_RBW_MIN_HZ,
             max_resolution_bandwidth_hz=SPECTRUM_RBW_MAX_HZ,
             min_video_bandwidth_hz=SPECTRUM_VBW_MIN_HZ,

@@ -608,6 +608,48 @@ class ConnectionErrorClassificationTests(unittest.TestCase):
         self.assertTrue(all(resource.closed for resource in manager.resources))
         self.assertTrue(manager.closed)
 
+    def test_bandwidth_setup_failure_closes_all_hardware_resources(self):
+        manager = _FakeResourceManager()
+        close_order = []
+        failure = RuntimeError("simulated bandwidth setup failure")
+
+        def fail_setup(_analyzer):
+            for resource in manager.resources:
+                def close(resource=resource):
+                    close_order.append(resource.address)
+                    resource.closed = True
+                    if resource.address == "SA":
+                        raise OSError("simulated close failure")
+                resource.close = close
+            raise failure
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = _hardware_config_path(directory)
+            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager), patch(
+                "instrument.measurement_factory.apply_spectrum_analyzer_bandwidth",
+                side_effect=fail_setup,
+            ):
+                with self.assertRaises(RuntimeError) as raised:
+                    create_measurement_port(path, mode="hardware")
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(close_order, ["PS", "SA", "SG"])
+        self.assertFalse(any(kind == "write" for res in manager.resources for kind, _ in res.commands))
+        self.assertTrue(all(resource.closed for resource in manager.resources))
+        self.assertTrue(manager.closed)
+
+    def test_simulation_bandwidth_setup_failure_closes_session(self):
+        from instrument.simulation import CommandRecorder
+
+        recorder = CommandRecorder()
+        with patch(
+            "instrument.measurement_factory.apply_spectrum_analyzer_bandwidth",
+            side_effect=RuntimeError("simulated bandwidth setup failure"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "bandwidth setup failure"):
+                create_measurement_port(mode="simulation", recorder=recorder)
+        closed = [device for device, action, _value in recorder.commands if action == "close"]
+        self.assertCountEqual(closed, ["signal_generator", "spectrum_analyzer", "power_supply"])
+
 
 if __name__ == "__main__":
     unittest.main()

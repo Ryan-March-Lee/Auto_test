@@ -2,13 +2,13 @@
 
 ## Python Environment
 
-This project must use the following Python interpreter:
+This project must use the Python interpreter configured in the repository-root `.env` file:
 
 ```text
-D:\Anaconda\envs\Auto_test\python.exe
+AUTO_TEST_PYTHON=<repository-root .env value>
 ```
 
-The Conda environment name is `Auto_test`. Do not use the Anaconda `base` environment, a bare `python` command, or a different interpreter path for project commands. Agent/tool processes may not inherit the user's activated Conda environment, so prefer the absolute interpreter path.
+The Conda environment name is `Auto_test`. `.env` is machine-local and is the single source of truth for the absolute interpreter path; never assume a drive or Anaconda install location from another machine. Do not use the Anaconda `base` environment, a bare `python` command, or a different interpreter path for project commands. Agent/tool processes may not inherit the user's activated Conda environment, so read and verify `AUTO_TEST_PYTHON` from `.env` before running project commands.
 
 The interpreter must be the Python 3.11.x series. Dependencies come from `requirements.lock.txt` (pinned, including transitive packages). Details: `docs/依赖与运行时契约.md`. Do not install dependencies at runtime and do not run bare `pip install <package>` into this environment. Never hand-edit or `pip freeze >` the lock file: change dependencies, then regenerate it with `tools/export_dependency_lock.py` and run the full test suite.
 
@@ -17,7 +17,9 @@ The interpreter must be the Python 3.11.x series. Dependencies come from `requir
 Run tests through the repository runner:
 
 ```powershell
-& "D:\Anaconda\envs\Auto_test\python.exe" tools/run_tests.py
+$python = ((Get-Content .env | Where-Object { $_ -match '^AUTO_TEST_PYTHON=' } | Select-Object -First 1) -replace '^AUTO_TEST_PYTHON=', '').Trim().Trim('"').Trim("'")
+if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interpreter not found: $python" }
+& $python tools/run_tests.py
 ```
 
 The runner resolves the interpreter from `.env`, puts the Conda runtime directories on `PATH` (Qt and matplotlib DLLs load lazily), runs the in-memory compile check and the dependency-lock check, then the selected scope. The first failing step stops the run. A raw `-m unittest discover -s tests -v` skips the compile and dependency-lock checks, so prefer the runner unless you deliberately need a single module.
@@ -50,7 +52,7 @@ Where a change belongs and which tests come first: visual changes stay in `prese
 
 ```powershell
 $env:HARDWARE_SMOKE_ENABLED = "1"
-& "D:\Anaconda\envs\Auto_test\python.exe" tools/run_tests.py --layer hardware `
+& $python tools/run_tests.py --layer hardware `
     --config hardware/smoke_config.local.json --confirm-hardware-smoke
 ```
 
@@ -59,9 +61,9 @@ Never set `HARDWARE_SMOKE_CONFIRM=1` yourself to make a run pass: that switch st
 Verify dependencies and the application with:
 
 ```powershell
-& "D:\Anaconda\envs\Auto_test\python.exe" tools/export_dependency_lock.py --check
-& "D:\Anaconda\envs\Auto_test\python.exe" launcher.py --check
-& "D:\Anaconda\envs\Auto_test\python.exe" launcher.py --validate-config
+& $python tools/export_dependency_lock.py --check
+& $python launcher.py --check
+& $python launcher.py --validate-config
 ```
 
-Before running commands, verify that `D:\Anaconda\envs\Auto_test\python.exe` exists. If it does not exist, report the missing environment instead of trying `base` or installing dependencies into another environment.
+Before running commands, read `AUTO_TEST_PYTHON` from `.env` and verify that exact path exists. If it does not exist, report the missing configured environment instead of trying `base` or installing dependencies into another environment.

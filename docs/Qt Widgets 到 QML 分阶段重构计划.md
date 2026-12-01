@@ -67,7 +67,7 @@ C 组复审增加了对可见 QML 读数、表格行和校准来源的断言。�
 
 ### D. 装配历史结果页与试用入口
 
-在仓库目录执行 `& "D:\Anaconda\envs\Auto_test\python.exe" launcher.py`。默认入口继续使用原混合窗口，保持原有卡片和动效；需要验证独立 QML 时显式执行 `launcher.py --quick-preview`。离线展示可在对应欢迎页载入内置 `Mock` 快照并进入仿真运行，完成测量后从「数据可视化」查看该仿真会话的归档。
+在仓库目录从 `.env` 读取 `AUTO_TEST_PYTHON` 并执行 `launcher.py`。默认入口继续使用原混合窗口，保持原有卡片和动效；需要验证独立 QML 时显式执行 `launcher.py --quick-preview`。离线展示可在对应欢迎页载入内置 `Mock` 快照并进入仿真运行，完成测量后从「数据可视化」查看该仿真会话的归档。
 
 复审修复后全量离线回归：4,363 项通过、10 项跳过；独立窗口集成模块 42 项通过。另行启用的真实报告渲染测试 3 项通过。发现与排布双向动画在 D 组初次验收中连续复验 35 次通过。锁定 `qmllint` 零告警，`launcher.py --check` 与 `launcher.py --validate-config` 均通过。配置校验提示当前设备绑定来自模拟扫描。独立候选的发布与本机展示验收见 E 组。
 
@@ -107,5 +107,5 @@ C 组复审增加了对可见 QML 读数、表格行和校准来源的断言。�
 
 ## 验证口径
 
-- 统一使用 `D:\Anaconda\envs\Auto_test\python.exe`。纯表现层运行 `tools/run_tests.py --layer ui`；真实装配、跨页交接与仿真运行 `tools/run_tests.py --layer integration`，沿用接线模块独立进程；应用层、启动器、发布或 DTO/端口变动使用 `tools/run_tests.py` 全量离线套件。
+- 统一使用 `.env` 中 `AUTO_TEST_PYTHON` 指定的解释器。纯表现层运行 `tools/run_tests.py --layer ui`；真实装配、跨页交接与仿真运行 `tools/run_tests.py --layer integration`，沿用接线模块独立进程；应用层、启动器、发布或 DTO/端口变动使用 `tools/run_tests.py` 全量离线套件。
 - 本轮交付前运行全量离线测试、QML 发布加载门禁、`launcher.py --check` 和 `launcher.py --validate-config`。目标工作站 DPI、操作响应与真机连接不属于本轮展示验收；Mock 绑定仅用于离线展示。

@@ -77,8 +77,9 @@ test_results/configurations/Mock_20261114_1020/Mock.json
 - **生成**：三份 `readings.json` 由工具生成，不要手写：
 
   ```powershell
-  & "D:\Anaconda\envs\Auto_test\python.exe" tools/build_simulation_readings.py
-  & "D:\Anaconda\envs\Auto_test\python.exe" tools/build_simulation_readings.py --check
+  $python = ((Get-Content .env | Where-Object { $_ -match '^AUTO_TEST_PYTHON=' } | Select-Object -First 1) -replace '^AUTO_TEST_PYTHON=', '').Trim().Trim('"').Trim("'")
+  & $python tools/build_simulation_readings.py
+  & $python tools/build_simulation_readings.py --check
   ```
 
   `--check` 只生成到内存并逐字节比对，数据漂移时退出非 0；全量离线测试也会在内存中

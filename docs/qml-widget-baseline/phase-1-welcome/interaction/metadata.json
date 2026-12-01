@@ -1,0 +1,238 @@
+{
+  "frontends": {
+    "widgets": {
+      "frames": {
+        "rest": {
+          "file": "widgets-rest.png",
+          "fill": 0.0,
+          "foreground": 0.0,
+          "elapsedMs": null
+        },
+        "enter-middle": {
+          "file": "widgets-enter-middle.png",
+          "fill": 0.2298,
+          "foreground": 0.5767,
+          "elapsedMs": 188
+        },
+        "hover": {
+          "file": "widgets-hover.png",
+          "fill": 1.0,
+          "foreground": 1.0,
+          "elapsedMs": 797
+        },
+        "pressed": {
+          "file": "widgets-pressed.png",
+          "fill": 1.0,
+          "foreground": 1.0,
+          "elapsedMs": null
+        },
+        "interrupted": {
+          "file": "widgets-interrupted.png",
+          "fill": 0.7199,
+          "foreground": 1.0,
+          "elapsedMs": 328
+        },
+        "reverse-middle": {
+          "file": "widgets-reverse-middle.png",
+          "fill": 0.7062,
+          "foreground": 0.8533,
+          "elapsedMs": 63
+        },
+        "reverse-end": {
+          "file": "widgets-reverse-end.png",
+          "fill": 0.0,
+          "foreground": 0.0,
+          "elapsedMs": 829
+        },
+        "focus": {
+          "file": "widgets-focus.png",
+          "fill": 0.0,
+          "foreground": 0.0,
+          "elapsedMs": null
+        }
+      },
+      "geometry": {
+        "page": [
+          0,
+          0,
+          1280,
+          820
+        ],
+        "title": [
+          48,
+          177,
+          1184,
+          84
+        ],
+        "subtitle": [
+          48,
+          267,
+          1184,
+          18
+        ],
+        "withoutDriver": [
+          450,
+          313,
+          182,
+          77
+        ],
+        "withDriver": [
+          648,
+          313,
+          182,
+          77
+        ],
+        "load": [
+          616,
+          404,
+          48,
+          15
+        ]
+      },
+      "conditions": {
+        "clientSize": [
+          1280,
+          820
+        ],
+        "devicePixelRatio": 1.0,
+        "logicalDpi": 96.0,
+        "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+        "fontFamily": "Microsoft YaHei UI",
+        "platform": "windows",
+        "qt": "6.11.2"
+      },
+      "crop": [
+        442,
+        305,
+        396,
+        122
+      ]
+    },
+    "qml": {
+      "frames": {
+        "rest": {
+          "file": "qml-rest.png",
+          "fill": 0.0,
+          "foreground": 0.0,
+          "elapsedMs": null
+        },
+        "enter-middle": {
+          "file": "qml-enter-middle.png",
+          "fill": 0.272,
+          "foreground": 0.6167,
+          "elapsedMs": 187
+        },
+        "hover": {
+          "file": "qml-hover.png",
+          "fill": 1.0,
+          "foreground": 1.0,
+          "elapsedMs": 781
+        },
+        "pressed": {
+          "file": "qml-pressed.png",
+          "fill": 1.0,
+          "foreground": 1.0,
+          "elapsedMs": null
+        },
+        "interrupted": {
+          "file": "qml-interrupted.png",
+          "fill": 0.6997,
+          "foreground": 1.0,
+          "elapsedMs": 328
+        },
+        "reverse-middle": {
+          "file": "qml-reverse-middle.png",
+          "fill": 0.6893,
+          "foreground": 0.8733,
+          "elapsedMs": 63
+        },
+        "reverse-end": {
+          "file": "qml-reverse-end.png",
+          "fill": 0.0,
+          "foreground": 0.0,
+          "elapsedMs": 829
+        },
+        "focus": {
+          "file": "qml-focus.png",
+          "fill": 0.0,
+          "foreground": 0.0,
+          "elapsedMs": null
+        }
+      },
+      "geometry": {
+        "page": [
+          0,
+          0,
+          1280,
+          820
+        ],
+        "title": [
+          48,
+          177,
+          1184,
+          84
+        ],
+        "subtitle": [
+          48,
+          267,
+          1184,
+          18
+        ],
+        "withoutDriver": [
+          450,
+          313,
+          182,
+          77
+        ],
+        "withDriver": [
+          648,
+          313,
+          182,
+          77
+        ],
+        "load": [
+          616,
+          404,
+          48,
+          15
+        ]
+      },
+      "conditions": {
+        "clientSize": [
+          1280,
+          820
+        ],
+        "devicePixelRatio": 1.0,
+        "logicalDpi": 96.0,
+        "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+        "fontFamily": "Microsoft YaHei UI",
+        "platform": "windows",
+        "qt": "6.11.2"
+      },
+      "crop": [
+        442,
+        305,
+        396,
+        122
+      ]
+    }
+  },
+  "sha256": {
+    "qml-enter-middle.png": "552ab91eaea7be1fc3657ae77233fb82f6b08fedc148b03190b976ed1855cabb",
+    "qml-focus.png": "ddde59d0eac01b530c48bf09a220c4d45c5db81ed90e88df46f5f4101d444295",
+    "qml-hover.png": "a125c7f87768a22f72866a38358ae064be8a3c62b768df7512f0a4dd475eba2b",
+    "qml-interrupted.png": "01f1075c3cbfd500326e33f51e74aa90ad6583666bfbb3e11410d2f60d8c9100",
+    "qml-pressed.png": "99685d15bc224074b948199c273cec8fb07a0daa49c4925302f856babb710b20",
+    "qml-rest.png": "96dc1ad228d6c6eb414fe6d719df004ee8973d1781460dddf91365ef099d2f49",
+    "qml-reverse-end.png": "96dc1ad228d6c6eb414fe6d719df004ee8973d1781460dddf91365ef099d2f49",
+    "qml-reverse-middle.png": "798d4a344f55618fa7adeed5d66b2a1b2cfba690c75996cbc84e8c0e594bc2ef",
+    "widgets-enter-middle.png": "d7e22c8836895d89f6cc3df6dd1d17d6033e86ace2065eb0261d8db2b9419a32",
+    "widgets-focus.png": "9f1dba7cb72bc01a5c7eb18ece68fde9bc2fb1b48a07d56aede5647f01667aa1",
+    "widgets-hover.png": "95d9bbd20050cfe1fec18242f01009daf44f723ff8a864df968e9c347a2a4888",
+    "widgets-interrupted.png": "b252e9e08dc7927a4ce792f516bd9a62f0743863635af906bde80f492590ef76",
+    "widgets-pressed.png": "02a1ec693b6b188987949b6d4e084ae34cc5484f008d4c67ea72a7e6a5156320",
+    "widgets-rest.png": "524691fbf1cb1ac9ad45503bf9212af44a7ccfa370e6639218c2d9818c10a0c4",
+    "widgets-reverse-end.png": "524691fbf1cb1ac9ad45503bf9212af44a7ccfa370e6639218c2d9818c10a0c4",
+    "widgets-reverse-middle.png": "86a1220a5f2df3a43d340074684cc29a88e2e49d37553a4a61b9f0f8de508bc0"
+  }
+}

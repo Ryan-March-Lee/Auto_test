@@ -172,12 +172,13 @@ Rectangle {
         Label {
             id: titleLabel
             objectName: "welcomeTitle"
-            Layout.alignment: Qt.AlignHCenter
+            Layout.fillWidth: true
             text: qsTr("功放自动测试系统")
             font.family: "Microsoft YaHei UI"
             font.pointSize: root.titlePointSize
             font.weight: Font.Bold
             color: root.theme.surface
+            horizontalAlignment: Text.AlignHCenter
             leftPadding: 18
             rightPadding: 18
             topPadding: 4
@@ -187,11 +188,12 @@ Rectangle {
         Label {
             id: subtitleLabel
             objectName: "welcomeSubtitle"
-            Layout.alignment: Qt.AlignHCenter
+            Layout.fillWidth: true
             text: qsTr("请选择本次测试模式")
             font.family: "Microsoft YaHei UI"
             font.pointSize: root.subtitlePointSize
             color: root.theme.readout_text
+            horizontalAlignment: Text.AlignHCenter
             leftPadding: 18
             rightPadding: 18
         }
@@ -224,8 +226,8 @@ Rectangle {
             font.family: "Microsoft YaHei UI"
             font.pointSize: root.loadPointSize
             font.underline: true
-            implicitWidth: loadLabel.implicitWidth + 2
-            implicitHeight: loadLabel.implicitHeight + 2
+            implicitWidth: loadLabel.implicitWidth
+            implicitHeight: loadLabel.implicitHeight
             contentItem: Text {
                 id: loadLabel
                 text: loadButton.text

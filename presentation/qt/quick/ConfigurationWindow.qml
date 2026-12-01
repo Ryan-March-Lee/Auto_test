@@ -177,8 +177,8 @@ ApplicationWindow {
         anchors.right: parent.right
         anchors.margins: 12
         theme: root.tokens
-        //: 工作台（含测试配置工具页）自带顶栏，配置向导页才需要这枚悬浮开关。
-        visible: root.wizard.page !== "test"
+        //: 欢迎页保持整页背景；工作台另有顶栏。只在后续向导页面显示悬浮开关。
+        visible: root.wizard.page !== "welcome" && root.wizard.page !== "test"
             && (root.workspaceForm === null || !root.workspaceForm.active)
         text: root.wizard.motionEnabled ? "关闭动效" : "开启动效"
         onClicked: root.wizard.motionEnabled = !root.wizard.motionEnabled

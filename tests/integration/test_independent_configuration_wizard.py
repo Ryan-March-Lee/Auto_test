@@ -170,8 +170,6 @@ class IndependentWizardTests(unittest.TestCase):
         coordinator = self.wizard.coordinator
         resets = []
         self.wizard.sessionReset.connect(lambda: resets.append(True))
-        self.click("wizardMotion")
-        self.assertFalse(self.wizard.motionEnabled)
         self.click("welcomeWithDriver")
         self.assertEqual(self.wizard.page, "discovery")
         self.assertTrue(coordinator.config["driver_mode"]["enabled"])
@@ -183,6 +181,59 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertFalse(coordinator.config["driver_mode"]["enabled"])
         self.assertEqual(coordinator.realtime_buffer.frequencies, [])
         self.assertEqual(len(resets), 3)
+
+    def test_welcome_hides_motion_toggle_and_accepts_keyboard_mode_selection(self):
+        welcome = self.visible_control("welcomeWithoutDriver")
+        motion_toggle = quick_control(self.window, "wizardMotion")
+        self.assertFalse(motion_toggle.isVisible())
+
+        names = ("welcomeWithoutDriver", "welcomeWithDriver", "welcomeLoadSnapshot")
+        self.window.requestActivate()
+        self.app.processEvents()
+        QTest.keyClick(self.window, Qt.Key.Key_Tab)
+        self.assertIs(self.window.activeFocusItem(), welcome)
+        for name in names[1:]:
+            QTest.keyClick(self.window, Qt.Key.Key_Tab)
+            self.assertIs(self.window.activeFocusItem(), quick_control(self.window, name))
+        for name in reversed(names[:-1]):
+            QTest.keyClick(self.window, Qt.Key.Key_Tab, Qt.KeyboardModifier.ShiftModifier)
+            self.assertIs(self.window.activeFocusItem(), quick_control(self.window, name))
+        self.assertTrue(welcome.property("visualFocus"))
+        QTest.keyClick(self.window, Qt.Key.Key_Return)
+        self.app.processEvents()
+
+        self.assertEqual(self.wizard.page, "discovery")
+        self.assertTrue(motion_toggle.isVisible())
+        self.click("wizardMotion")
+        self.assertFalse(self.wizard.motionEnabled)
+
+        self.click("discoveryWelcome")
+        self.assertEqual(self.wizard.page, "welcome")
+        self.assertFalse(motion_toggle.isVisible())
+        self.assertFalse(self.wizard.motionEnabled)
+
+    def test_welcome_hover_motion_reverses_and_can_be_disabled_immediately(self):
+        button = self.visible_control("welcomeWithoutDriver")
+        center = button.mapToScene(QPointF(button.width() / 2, button.height() / 2)).toPoint()
+        outside = QPoint(2, 2)
+
+        def progress():
+            return button.property("sweep"), button.property("foregroundProgress")
+
+        QTest.mouseMove(self.window, outside)
+        QTest.mouseMove(self.window, center)
+        self.assertTrue(wait_for_quick(lambda: all(0 < axis < 1 for axis in progress())))
+        before_reverse = progress()
+        QTest.mouseMove(self.window, outside)
+        self.assertTrue(wait_for_quick(lambda: progress()[0] < before_reverse[0]))
+        self.assertTrue(wait_for_quick(lambda: progress() == (0, 0)))
+
+        QTest.mouseMove(self.window, center)
+        self.assertTrue(wait_for_quick(lambda: all(0 < axis < 1 for axis in progress())))
+        self.wizard.motionEnabled = False
+        self.assertEqual(progress(), (1, 1))
+        QTest.mouseMove(self.window, outside)
+        self.assertEqual(progress(), (0, 0))
 
     def test_scan_and_apply_stable_device_bindings(self):
         release = threading.Event()

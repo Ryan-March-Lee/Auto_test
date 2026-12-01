@@ -84,8 +84,14 @@
 - 九个页面均已使用 `--widgets` 与 `--quick-preview` 的生产窗口装配完成成对截图；固定客户区为 1280×820 逻辑像素，使用独立临时 fixture、模拟扫描和 bundled Mock，不连接真实仪器。
 - 静态基线在两个前端显示前关闭动效，保留真实的 QML 动效开关；采集器对窗口条件、页面业务状态和截图哈希执行双端校验，失败采集目录自动清理。
 - 最终可交接证据归档于 `docs/qml-widget-baseline/phase-0-final/`；本地复现输出使用 `test_results/parity/<commit>/`。归档包含 18 张截图、`baseline.json`、`README.md` 和 `sha256.json`。
-- `baseline.json` 记录源文件/fixture SHA-256、采集时工作树状态、窗口/DPI/DPR/字体/Qt 条件、逐页业务状态和未对照项。当前没有页面被标记为阶段 1 视觉通过。
+- `baseline.json` 记录源文件/fixture SHA-256、采集时工作树状态、窗口/DPI/DPR/字体/Qt 条件、逐页业务状态和未对照项。归档时没有页面被标记为阶段 1 视觉通过。
 - `test_results/parity/` 被定义为独立的视觉证据子树；仿真目录快照只忽略该顶层子树，业务结果目录及 `runs/` 仍严格保护。新增回归已证明 parity 证据不会污染测试，而写入 `test_results/cable_loss/` 等业务目录仍会被检测。
-- 首个阶段 1 页面仍为欢迎页；默认入口、Widgets 回退入口和生产业务规则均未改变。
+- 确定欢迎页为阶段 1 的首个页面；保留默认入口、Widgets 回退入口和生产业务规则。
 - 最终验证：仿真目录守卫用例 19 项通过；`tools/run_tests.py --layer ui` 通过（1354 tests）；`tools/run_tests.py` 在 `test_results/parity/<commit>/stage-0-final` 存在时通过（2521 tests，10 skipped）；`launcher.py --check` 和 `launcher.py --validate-config` 均通过。配置校验仅报告现有模拟绑定警告。
 - 测试日志：`C:\Users\dell\OneDrive\opencode\phase0-test-staging\phase0-ui-final-release.log`、`phase0-offline-final-release.log`、`phase0-launcher-check-release.log`、`phase0-config-validation-release.log`、`phase0-sim-final.log`。
+
+## 阶段 1 · 欢迎页（2026-12-01）
+
+- [欢迎页验收记录](qml-widget-baseline/phase-1-welcome/README.md)：包含生产窗口整页截图、关键矩形、双端动效关键帧、控件与导航状态、复现命令和验证记录。
+- 欢迎页通过固定条件下的单页对照：QML 隐藏额外悬浮动效开关，1280×820 下六项关键矩形与 Widgets 一致。后续待验收页面为仪表发现页；整个阶段 1 尚未完成。
+- 全量离线测试 4,404 项通过、10 项跳过；锁定 `qmllint --max-warnings 0`、QML 发布隔离加载门禁和启动检查均通过。

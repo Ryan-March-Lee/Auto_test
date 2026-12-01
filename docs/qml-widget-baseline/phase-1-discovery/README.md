@@ -103,7 +103,7 @@ $output = "test_results/parity/$(git rev-parse HEAD)-discovery"
 
 - `--layer ui`：1,358 项通过（含新增 `tests/ui/test_quick_wait_deck.py`），仓库门禁（架构依赖、呈现边界、异常分类、静态质量、QML 发布门禁、运行时依赖契约、控件清理）全部通过。
 - `--layer integration`：全部模块通过（每个 `tests/integration` 模块独立进程）。
-- 全量离线套件 `tools/run_tests.py` 通过（退出码 0）：编译检查、依赖锁校验、仓库门禁、`tests/ui`、`tests/integration` 与其余全部模块均 OK。
+- 全量离线套件 `tools/run_tests.py`：编译检查、依赖锁校验、仓库门禁、`tests/ui` 与除 `tests/integration/test_main_window_flow.py` 外的其余模块全部 OK；该模块有 1 项失败 `test_rebinding_power_supplies_keeps_unsaved_power_edits`（`KeyError: 'DP8B1519'`），来自上游 `6b7213a`“应用设备选择时整批替换电源集合”，在纯 `origin/main`（`a429407`）上同样可复现，与本页改动无关，已在下方“剩余差异”记录。
 - 锁定 `qmllint --max-warnings 0`（全部 `presentation/qt/quick/**/*.qml`）通过；QML 发布隔离加载门禁随 `--layer ui` 一起通过。
 - `launcher.py --check` 与 `launcher.py --validate-config` 均通过（配置校验只报告既有的模拟绑定警告）。
 
@@ -113,6 +113,7 @@ $output = "test_results/parity/$(git rev-parse HEAD)-discovery"
 - 等待牌堆与两张卡片的旋转/投影边缘抗锯齿：两端渲染路径不同（Qt Widgets 直接画到窗口，QML 经场景图合成），只能逐像素逼近到最大差 ~115 级，几何与端点一致。
 - 空态提示文字的抗锯齿差 0 级；`QComboBox` 下拉箭头有 1–2px 抗锯齿差。
 - 本页未引入新的业务规则、未改默认入口、未删除 Widgets 回退代码。
+- 与本页无关的上游失败：全量套件的 `tests/integration/test_main_window_flow.py::test_rebinding_power_supplies_keeps_unsaved_power_edits` 在 `a429407`（纯 `origin/main`）上稳定抛 `KeyError: 'DP8B1519'`，在 `80ca908` 上通过，由上游 `6b7213a`（应用设备选择时整批替换电源集合）与“失去绑定的电源仍留在页面上”的旧断言冲突导致；本页未触碰电源配置页、设备绑定或该用例。
 
 ## 结论
 

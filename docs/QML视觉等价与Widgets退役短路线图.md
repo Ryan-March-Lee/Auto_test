@@ -102,4 +102,4 @@
 - 通过固定条件下的单页对照：1280×820 下结果区、五张卡片、动作行、全选/下一步/返回、查找设备卡片、等待牌堆舞台、扫描网段/扫描方式十二项矩形与 Widgets 全部一致（最大差 0）。等待牌堆与“查找设备”卡片的绘制改为与 Widgets 共用同一份实现与时间轴，冻结同帧后最大差 2 级。
 - 处理的主要差异：卡片正文行位与仪器图、未选中去色、动作胶囊圆角填充、描边胶囊外沿、全选半像素、等待牌堆扇形、扫描状态行与空态文案及颜色、查找卡片投影下沿、返回按钮宽度与位置、输入框与下拉框文字起笔列。
 - 有意保留：右上角悬浮动效开关（QML 有、Widgets 无）；等待牌堆旋转边缘与卡片抗锯齿的逐像素差。
-- `tools/run_tests.py --layer ui` 通过（1,358 项，含新增 `tests/ui/test_quick_wait_deck.py`）；`--layer integration` 通过；全量离线套件 `tools/run_tests.py` 通过（退出码 0）；锁定 `qmllint --max-warnings 0` 与 QML 发布隔离加载门禁通过；`launcher.py --check` 与 `--validate-config` 通过（仅报告既有模拟绑定警告）。下一页面为仪器排布页；整个阶段 1 尚未完成。
+- `tools/run_tests.py --layer ui` 通过（1,358 项，含新增 `tests/ui/test_quick_wait_deck.py`）；`--layer integration` 通过；全量离线套件 `tools/run_tests.py` 除上游 `6b7213a` 引入的 1 项既有失败（`test_main_window_flow` 的 `test_rebinding_power_supplies_keeps_unsaved_power_edits`，在纯 `origin/main` 上同样可复现，与本页无关）外全部通过；锁定 `qmllint --max-warnings 0` 与 QML 发布隔离加载门禁通过；`launcher.py --check` 与 `--validate-config` 通过（仅报告既有模拟绑定警告）。下一页面为仪器排布页；整个阶段 1 尚未完成。

@@ -1,0 +1,41 @@
+import QtQuick.tooling 1.2 as T
+Module {
+    Component {
+        name: "CardFrontPainted"
+        exports: ["ParityCard/CardFrontPainted 1.0"]
+        prototype: "QQuickItem"
+        Property { name: "code"; type: "QString" }
+        Property { name: "model"; type: "QString" }
+        Property { name: "role"; type: "QString" }
+        Property { name: "address"; type: "QString" }
+        Property { name: "status"; type: "QString" }
+        Property { name: "picture"; type: "QUrl" }
+        Property { name: "selected"; type: "bool" }
+        Property { name: "selectable"; type: "bool" }
+        Property { name: "hovered"; type: "bool" }
+    }
+    Component {
+        name: "CardShadowPainted"
+        exports: ["ParityCard/CardShadowPainted 1.0"]
+        prototype: "QQuickItem"
+        Property { name: "radius"; type: "double" }
+        Property { name: "insetLeft"; type: "double" }
+        Property { name: "insetTop"; type: "double" }
+        Property { name: "insetRight"; type: "double" }
+        Property { name: "insetBottom"; type: "double" }
+    }
+    Component {
+        name: "ScanCardPainted"
+        exports: ["ParityCard/ScanCardPainted 1.0"]
+        prototype: "QQuickItem"
+        Property { name: "hover"; type: "double" }
+        Property { name: "ambient"; type: "double" }
+        Property { name: "particlePhase"; type: "double" }
+    }
+    Component {
+        name: "WaitDeckPainted"
+        exports: ["ParityCard/WaitDeckPainted 1.0"]
+        prototype: "QQuickItem"
+        Property { name: "elapsedMs"; type: "double" }
+    }
+}

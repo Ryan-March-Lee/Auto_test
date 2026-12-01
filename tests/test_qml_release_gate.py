@@ -41,10 +41,16 @@ for image in images:
     if not image.resolve().is_relative_to(release) or QImageReader(str(image)).read().isNull():
         raise RuntimeError(f'Release image not found or cannot be decoded: {image}')
 
-# QML 组件里引用的 Python 注册类型（欢迎页的 ModeButtonPainted）必须先注册，与生产
-# 装配（QuickHost / QQmlApplicationEngine 加载路径）一致。
-from presentation.qt.quick.qml_types import register_mode_button_type
+# QML 组件里引用的 Python 注册类型（欢迎页的 ModeButtonPainted、仪器卡片的绘制项）必须先
+# 注册，与生产装配（QuickHost / QQmlApplicationEngine 加载路径）一致。
+from presentation.qt.quick.qml_types import (
+    register_action_type,
+    register_card_types,
+    register_mode_button_type,
+)
 register_mode_button_type()
+register_card_types()
+register_action_type()
 
 engine = QQmlEngine()
 for relative in sys.argv[3:]:

@@ -30,8 +30,9 @@ class DiscoverySession(DeviceListModel):
         applicable = self._applicable_keys()
         return {
             "subnet": self._subnet, "mode": self._mode,
-            "hint": ("模拟数据仅用于离线演示，不能用于真实测量。" if self._mode == 0
-                     else "真实网络扫描只查询仪器身份。"),
+            "hint": ("模拟数据仅用于离线演示：结果不会写入设备表，也不能用于真实测量。"
+                     if self._mode == 0
+                     else "将向网段内每个地址发送一条 *IDN? 只读查询；不会改变仪器状态。"),
             "status": self._status, "scanning": self._visible_scan,
             "editable": not self.wizard.write_block_reason(),
             "ready": self.worker is None, "selectable": bool(applicable),
@@ -140,7 +141,9 @@ class DiscoverySession(DeviceListModel):
         worker.finished.connect(self._finished)
         self.worker = worker
         self._visible_scan = True
-        self._status = "正在查找设备…"
+        #: 扫描期间状态行写的是“正在查找设备 … 192.168.1.0/24”，与 Widgets 的
+        #: ``LOADING_TEXT`` 加上本次网段一模一样：两端在等待牌堆下面看到的是同一句话。
+        self._status = f"正在查找设备 … {self._subnet.strip()}"
         self.changed.emit()
         try:
             worker.start()
@@ -156,7 +159,8 @@ class DiscoverySession(DeviceListModel):
     @Slot(int, int)
     def _progress(self, done, total):
         if self._current():
-            self._status = f"正在查找设备… {done}/{total}"
+            #: 与 Widgets 的 ``LOADING_TEXT`` 同一条进度写法（省略号前后都有空格）。
+            self._status = f"正在查找设备 … {done}/{total}"
             self.changed.emit()
 
     @Slot(object)
@@ -173,7 +177,7 @@ class DiscoverySession(DeviceListModel):
             self._devices[key] = device
         messages = [*result.failures, *getattr(result, "notices", ())]
         if not self._devices:
-            messages.insert(0, "未发现设备")
+            messages.insert(0, "未发现设备，可调整网段或扫描方式后重新查找")
         self._set_outcome("；".join(messages))
 
     @Slot(str)

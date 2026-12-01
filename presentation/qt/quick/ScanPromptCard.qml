@@ -1,16 +1,18 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import ParityCard 1.0
 
 // “查找设备”卡片按钮：与 Widgets 的 ``scan_card.ScanPromptCard`` 同一张深色卡片。
 //
-// 尺寸与仪器卡片一致（``theme.cardWidth`` × ``theme.cardHeight``）、``theme.radiusCard``
-// 圆角；卡面来自 PhotonCard（45° 近黑渐变、青绿柔光、三团光斑、靛蓝角标、漂浮粒子），
-// 卡片外再描 ``theme.scanCardEdgeWidth``（3px）的冷灰边与一圈 1px 内框。
+// 卡面整块交给 ``ScanCardPainted``：它调用 ``scan_card.paint_scan_card``，与 Widgets
+// 的 ``ScanPromptCard.paintEvent`` 共用同一份画法——预渲染卡面（45° 近黑渐变、青绿柔光、
+// 三团光斑、靛蓝角标）、四条横向光带、自上而下的扫描线、六个外飘粒子、青绿→天蓝渐变
+// 标题、底边半透明副标题与高亮词、125° 镜面高光，以及 3px 的 ``EDGE`` 描边。因此卡面
+// 的每一层都与 Widgets 逐项同源，不再各画一套。
 //
-// 标题“查找设备”是青绿到天蓝的渐变字（``theme.photonAccent`` → ``theme.photonAccentBlue``，
-// 28px、字距 4），底边一行“网段内 全部仪器”（12px、半透明白 + 靛蓝→紫高亮）。
-// 扫描线自下而上扫过卡面（2000ms 一去一回、中间停 1000ms），与 Widgets 的环境动效同节奏；
-// 悬停时两行字淡到看不见（600ms，与 ``scan_card.HOVER_DURATION`` 同值）。
+// 时间轴仍在 QML 里按 Widgets 的时长推进：扫描线 2000ms 一去一回、中间停 1000ms；粒子
+// 相位取 ``theme.photonParticlePeriodMs``（2000ms）；悬停时两行字淡到看不见（600ms，
+// ``theme.motionScanHoverMs`` 与 ``scan_card.HOVER_DURATION`` 同值）。
 Item {
     id: card
     required property var theme
@@ -24,133 +26,57 @@ Item {
     width: card.theme.cardWidth
     height: card.theme.cardHeight
 
-    readonly property int edgeWidth: Math.round(card.theme.scanCardEdgeWidth)
-
-    // 投影：卡片下方一层深色柔边（向下 6px、15% 不透明度）。
-    Rectangle {
-        anchors.fill: face
-        anchors.margins: card.theme.scanBackdropMarginX
-        y: 6
-        radius: card.theme.radiusCard
-        color: "#0F172A"
-        opacity: 0.15
+    //: 悬停淡出的进度（0..1）：按下立刻回到 0 之外，方向与 Widgets 的 0.6s 时间轴一致。
+    property real hoverProgress: 0
+    Behavior on hoverProgress {
+        enabled: card.motionEnabled
+        NumberAnimation {
+            duration: card.theme.motionScanHoverMs
+            easing.type: Easing.BezierSpline
+            //: ``cubic-bezier(0.175, 0.885, 0.32, 1.275)``（``scan_card.HOVER_CURVE``）。
+            easing.bezierCurve: [0.175, 0.885, 0.32, 1.275, 1, 1]
+        }
     }
-    Rectangle {
-        id: face
+    onHoveredChanged: hoverProgress = hovered ? 1 : 0
+    onMotionEnabledChanged: if (!motionEnabled) hoverProgress = hovered ? 1 : 0
+
+    //: 投影：卡片背后那层装饰，与 Widgets 的 ``_CardBackdrop`` 同一组五层描边。
+    //:
+    //: Widgets 的投影画在一张与卡片同级的覆盖层上，而那个覆盖层的父控件（结果区里的
+    //: 引导区）正好止于卡片下沿，因此投影只在左右与上方露出来，下沿被父控件裁掉。
+    //: 这里用同样大小的覆盖层重现这一条：三边各让 8px，下沿与卡片齐平。
+    Item {
         anchors.fill: parent
-        radius: card.theme.radiusCard
-        color: card.theme.photonFaceStart
-        border.width: card.edgeWidth
-        border.color: "#526070"
-
-        PhotonCard {
+        anchors.leftMargin: -8
+        anchors.topMargin: -8
+        anchors.rightMargin: -8
+        clip: true
+        CardShadowPainted {
             anchors.fill: parent
-            anchors.margins: card.edgeWidth
-            theme: card.theme
-            particlePhase: particle.phase
-            radius: Math.max(1, card.theme.radiusCard - card.edgeWidth)
-        }
-        //: 内圈 1px 细框：与 Widgets 的 ``.rim`` 一致。
-        Rectangle {
-            anchors.fill: parent
-            anchors.margins: 10
-            radius: Math.max(1, card.theme.radiusCard - 4)
-            color: "transparent"
-            border.width: 1
-            border.color: "#254647"
-        }
-        //: 扫描线：自下而上扫过卡面（青绿 16% 透明度）。
-        Rectangle {
-            x: 14
-            y: 16 + 196 * (1 - card.sweepProgress)
-            width: parent.width - 28
-            height: 1
-            color: card.theme.photonAccent
-            opacity: 0.16
-        }
-
-        //: 顶部三颗状态点：第一颗亮青、其余暗青。
-        Row {
-            anchors.horizontalCenter: parent.horizontalCenter
-            anchors.top: parent.top
-            anchors.topMargin: 12
-            spacing: 4
-            Repeater {
-                model: 3
-                delegate: Rectangle {
-                    required property int index
-                    width: 4
-                    height: 4
-                    radius: 2
-                    color: index === 0 ? "#5AF0C3" : "#315352"
-                }
-            }
-        }
-
-        //: 标题：青绿→天蓝渐变字，28px、字距 4、加粗。
-        Text {
-            id: title
-            anchors.horizontalCenter: parent.horizontalCenter
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.verticalCenterOffset: -7
-            text: qsTr("查找设备")
-            font.family: "Microsoft YaHei UI"
-            font.pixelSize: 28
-            font.bold: true
-            font.letterSpacing: 4
-            opacity: 1 - card.hovered * 0.72
-            color: card.theme.photonAccent
-            Behavior on opacity {
-                enabled: card.motionEnabled
-                NumberAnimation {
-                    duration: card.theme.motionScanHoverMs
-                    easing.type: Easing.OutCubic
-                }
-            }
-        }
-        //: 底边小字：普通词用半透明白，高亮词用靛蓝→紫渐变。
-        Row {
-            anchors.horizontalCenter: parent.horizontalCenter
-            anchors.bottom: parent.bottom
-            anchors.bottomMargin: 10
-            spacing: 5
-            opacity: 1 - card.hovered * 0.72
-            Behavior on opacity {
-                enabled: card.motionEnabled
-                NumberAnimation {
-                    duration: card.theme.motionScanHoverMs
-                    easing.type: Easing.OutCubic
-                }
-            }
-            Text {
-                text: qsTr("网段内")
-                color: Qt.rgba(1, 1, 1, 0.6)
-                font.family: "Microsoft YaHei UI"
-                font.pixelSize: 12
-                font.letterSpacing: 2
-            }
-            Text {
-                text: qsTr("全部仪器")
-                font.family: "Microsoft YaHei UI"
-                font.pixelSize: 12
-                font.bold: true
-                font.letterSpacing: 2
-                color: card.theme.photonIndigo
-            }
+            radius: card.theme.radiusCard
+            insetLeft: 8
+            insetTop: 8
+            insetRight: 8
+            insetBottom: 0
         }
     }
 
-    //: 粒子相位：与 Widgets 的 ``PARTICLE_PERIOD_MS``（2000ms）同周期。
-    QtObject {
-        id: particle
-        property real phase: 0
-        NumberAnimation on phase {
-            from: 0
-            to: 1
-            duration: card.theme.photonParticlePeriodMs
-            loops: Animation.Infinite
-            running: card.motionEnabled && card.visible
-        }
+    ScanCardPainted {
+        anchors.fill: parent
+        hover: card.hoverProgress
+        ambient: card.sweepProgress
+        particlePhase: card.particlePhase
+    }
+
+    //: 粒子相位：与 Widgets 的 ``PARTICLE_PERIOD_MS``（2000ms）同周期。相位放在根属性上，
+    //: 截图/低动效环境可以把两端的粒子冻在同一刻。
+    property real particlePhase: 0
+    NumberAnimation on particlePhase {
+        from: 0
+        to: 1
+        duration: card.theme.photonParticlePeriodMs
+        loops: Animation.Infinite
+        running: card.motionEnabled && card.visible
     }
 
     //: 扫描线 2000ms 一去、停 1000ms、2000ms 一回、再停 1000ms。

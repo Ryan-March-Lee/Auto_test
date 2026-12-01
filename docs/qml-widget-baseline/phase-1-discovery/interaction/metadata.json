@@ -1,0 +1,320 @@
+{
+  "frontends": {
+    "widgets": {
+      "frames": {
+        "idle": "widgets-idle.png",
+        "deck-0": "widgets-deck-0.png",
+        "deck-260": "widgets-deck-260.png",
+        "deck-640": "widgets-deck-640.png",
+        "deck-1300": "widgets-deck-1300.png",
+        "results": "widgets-results.png",
+        "selected": "widgets-selected.png",
+        "empty": "widgets-empty.png"
+      },
+      "geometry": {
+        "idle": {
+          "results": [
+            66,
+            283,
+            1148,
+            527
+          ],
+          "scanCard": [
+            545,
+            426,
+            190,
+            252
+          ],
+          "actions": [
+            78,
+            686,
+            1124,
+            46
+          ],
+          "subnet": [
+            439,
+            155,
+            160,
+            36
+          ],
+          "mode": [
+            700,
+            155,
+            218,
+            36
+          ]
+        },
+        "prompt": {
+          "scanCard": [
+            545,
+            426,
+            190,
+            252
+          ]
+        },
+        "deck": {
+          "waitStack": [
+            430,
+            382,
+            420,
+            340
+          ]
+        },
+        "results": {
+          "results": [
+            66,
+            32,
+            1148,
+            614
+          ],
+          "actions": [
+            78,
+            308,
+            1124,
+            46
+          ],
+          "selectAll": [
+            543,
+            308,
+            86,
+            46
+          ],
+          "next": [
+            639,
+            308,
+            99,
+            46
+          ],
+          "back": [
+            1146,
+            315,
+            56,
+            32
+          ],
+          "cards": [
+            [
+              145,
+              46,
+              190,
+              252
+            ],
+            [
+              345,
+              46,
+              190,
+              252
+            ],
+            [
+              545,
+              46,
+              190,
+              252
+            ],
+            [
+              745,
+              46,
+              190,
+              252
+            ],
+            [
+              945,
+              46,
+              190,
+              252
+            ]
+          ]
+        }
+      },
+      "states": {
+        "resultsStatusVisible": false,
+        "resultsStatus": "",
+        "selectedCount": 4,
+        "nextEnabled": true,
+        "emptyStatus": "未发现设备，可调整网段或扫描方式后重新查找",
+        "emptyVisible": true,
+        "emptyCards": 0
+      },
+      "conditions": {
+        "clientSize": [
+          1280,
+          820
+        ],
+        "devicePixelRatio": 1.0,
+        "logicalDpi": 96.0,
+        "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+        "fontFamily": "Microsoft YaHei UI",
+        "platform": "windows",
+        "qt": "6.11.2"
+      }
+    },
+    "qml": {
+      "frames": {
+        "idle": "qml-idle.png",
+        "deck-0": "qml-deck-0.png",
+        "deck-260": "qml-deck-260.png",
+        "deck-640": "qml-deck-640.png",
+        "deck-1300": "qml-deck-1300.png",
+        "results": "qml-results.png",
+        "selected": "qml-selected.png",
+        "empty": "qml-empty.png"
+      },
+      "geometry": {
+        "idle": {
+          "results": [
+            66.0,
+            283.0,
+            1148.0,
+            527.0
+          ],
+          "scanCard": [
+            545.0,
+            426.0,
+            190.0,
+            252.0
+          ],
+          "actions": [
+            78.0,
+            686.0,
+            1124.0,
+            46.0
+          ],
+          "subnet": [
+            439.0,
+            155.0,
+            160.0,
+            36.0
+          ],
+          "mode": [
+            700.0,
+            155.0,
+            218.0,
+            36.0
+          ]
+        },
+        "prompt": {
+          "scanCard": [
+            545.0,
+            426.0,
+            190.0,
+            252.0
+          ]
+        },
+        "deck": {
+          "waitStack": [
+            430.0,
+            382.0,
+            420.0,
+            340.0
+          ]
+        },
+        "results": {
+          "results": [
+            66.0,
+            32.0,
+            1148.0,
+            614.0
+          ],
+          "actions": [
+            78.0,
+            308.0,
+            1124.0,
+            46.0
+          ],
+          "selectAll": [
+            543.0,
+            308.0,
+            86.0,
+            46.0
+          ],
+          "next": [
+            639.0,
+            308.0,
+            99.0,
+            46.0
+          ],
+          "back": [
+            1146.0,
+            315.0,
+            56.0,
+            32.0
+          ],
+          "cards": [
+            [
+              145.0,
+              46.0,
+              190.0,
+              252.0
+            ],
+            [
+              345.0,
+              46.0,
+              190.0,
+              252.0
+            ],
+            [
+              545.0,
+              46.0,
+              190.0,
+              252.0
+            ],
+            [
+              745.0,
+              46.0,
+              190.0,
+              252.0
+            ],
+            [
+              945.0,
+              46.0,
+              190.0,
+              252.0
+            ]
+          ]
+        }
+      },
+      "states": {
+        "resultsStatusVisible": false,
+        "resultsStatus": "",
+        "selectedCount": 4,
+        "nextEnabled": true,
+        "emptyStatus": "未发现设备，可调整网段或扫描方式后重新查找",
+        "emptyHasResults": false,
+        "emptyRows": 0
+      },
+      "conditions": {
+        "clientSize": [
+          1280,
+          820
+        ],
+        "devicePixelRatio": 1.0,
+        "logicalDpi": 96.0,
+        "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+        "fontFamily": "Microsoft YaHei UI",
+        "platform": "windows",
+        "qt": "6.11.2"
+      }
+    }
+  },
+  "sha256": {
+    "qml-deck-0.png": "69f40a8e8f4c852ba8e04c0a3b26e4a411cffce7318ce50415302bbeab8e79d8",
+    "qml-deck-1300.png": "9c6b3f09559388ddd84dba38dc250228e390e5d7b5492455964a8832b6a03a15",
+    "qml-deck-260.png": "42fa642a379e2038a00181edba5ac32d9c85851894c1744217dcdb839bf85252",
+    "qml-deck-640.png": "efc46ff430fd4df8d09df32bb4927a0022130208568db09767d563e120c05cc5",
+    "qml-empty.png": "139d61c4c91d52b089ee1fe387b1117baa709dd9c8d351f0ff002be0cce878c2",
+    "qml-idle.png": "f847804f8992224fb4a241635069a89387f3cdf7949d458f83c414dcfb877628",
+    "qml-prompt-0-0.png": "ab43702b80e9ac4dc59d8497d2eff8a65ecebf7cc9f6d14fe3124db82580343c",
+    "qml-prompt-45-80.png": "466e256281c4fdc5b82a7381f68264731260b00101f0fc24fdc048e1709aa6b2",
+    "qml-results.png": "0b93c740b848215a3ce7081b9228b63cf98d016071b6bfbb6a567480a37f32e1",
+    "qml-selected.png": "6f479b1f34271e420c65220348ee9691f540f5576a3cb11cf980dde92b06e94c",
+    "widgets-deck-0.png": "df620e22248b726859e778e611054de1a317948bf1a0f66172b65f4b069b4ba5",
+    "widgets-deck-1300.png": "f871a13568ccdcf59eeadd998c0e0bb8437146951c04ff494490c05012459fe2",
+    "widgets-deck-260.png": "087e68eaed81eaed1e7c3cd1dc01a36f86cf4c37810a102600dcbe9c3c5077d0",
+    "widgets-deck-640.png": "29f77b470344ea75c59fec195f44a05b50e1f8451f6d73fcb5a35cc8bf4f6dcc",
+    "widgets-empty.png": "496c94255d0a2c2df1d86ebb28b1db9a702c05feb11aa4f1dcf1a979507ec9cd",
+    "widgets-idle.png": "2c4d8fae6b8893aee23677324bf1a6d8a3c9ee0c4582aa1d94f85316e02ddb3b",
+    "widgets-prompt-0-0.png": "0bd1efaaa95623a9e8e3bd671097f618bdb218eeccca07280586534f7a53e478",
+    "widgets-prompt-45-80.png": "26d54f8d64f30f61a66642c746cdd1ca52e22bb82c129b5c8d955f3e9e1f3aae",
+    "widgets-results.png": "d20804e96634bd0e5ae585c6ffcfb0fd148482e395ba9261b56551a5ab8b9820",
+    "widgets-selected.png": "0fccff5ebb60f1d2b00d67459048acbfd3cce8b0d81ec5f621dff06909158f96"
+  }
+}

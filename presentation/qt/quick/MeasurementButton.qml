@@ -20,7 +20,9 @@ Button {
     focusPolicy: Qt.StrongFocus
     padding: 0
     implicitHeight: 32
-    implicitWidth: Math.max(48, contentItem.implicitWidth + 2 * 14)
+    //: 与 QSS 的 ``QPushButton`` sizeHint 同一条公式：左右内边距各 14，再加左右各 1px
+    //: 描边（样式表把 ``border`` 算进控件内部，布局尺寸因此要多出这 2px）。
+    implicitWidth: Math.max(48, contentItem.implicitWidth + 2 * 14 + 2)
     font.family: "Microsoft YaHei UI"
     font.pointSize: control.theme.fontBase
     font.weight: control.highlighted ? Font.DemiBold : Font.Medium

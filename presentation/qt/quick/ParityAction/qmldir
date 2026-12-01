@@ -1,0 +1,3 @@
+module ParityAction
+import QtQuick
+typeinfo parityaction.qmltypes

@@ -33,10 +33,16 @@ def apply_base_font() -> None:
 
 def load_application_window(initial_properties: dict, *, source=CONFIGURATION_WINDOW, plots=()):
     """Return the owning engine and its hidden (already positioned) root window."""
-    from .qml_types import register_mode_button_type
+    from .qml_types import (
+        register_action_type,
+        register_card_types,
+        register_mode_button_type,
+    )
 
     apply_base_font()
     register_mode_button_type()
+    register_card_types()
+    register_action_type()
     engine = QQmlApplicationEngine()
     for plot in plots:
         plot.register_provider(engine)

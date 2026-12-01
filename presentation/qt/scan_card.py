@@ -123,6 +123,9 @@ from .theme import CARD_RADIUS, FONT_FAMILIES, TOKENS
 __all__ = [
     "ScanPromptCard",
     "ScanWaitStack",
+    "paint_scan_card",
+    "wait_open_amounts_at",
+    "wait_poses_at",
     "CARD_HEIGHT",
     "CARD_WIDTH",
     "BACKDROP_MARGIN_X",
@@ -132,6 +135,15 @@ __all__ = [
     "WAIT_STACK_CARDS",
     "WAIT_STACK_WIDTH",
     "WAIT_STACK_HEIGHT",
+    "WAIT_FAN_PIVOT",
+    "WAIT_FAN_STEP_DEG",
+    "WAIT_FAN_MS",
+    "WAIT_HOLD_MS",
+    "WAIT_PAUSE_MS",
+    "WAIT_RIPPLE_MS",
+    "WAIT_RIPPLE_STAGGER_MS",
+    "WAIT_RIPPLE_LIFT",
+    "WAIT_FAN_STAGGER_MS",
 ]
 
 # ---- 从 photon_card 借用的短名字 ----------------------------------------------
@@ -302,6 +314,77 @@ class _CardPose:
         return self.x == 0.0 and self.y == 0.0 and self.angle == 0.0
 
 
+def wait_open_amounts_at(elapsed_ms: float) -> tuple[float, ...]:
+    """等待动画里这一刻每张卡各自摊开了多少（0 是叠在牌堆里，1 是扇形上自己的位置）。
+
+    第 0 项是最上面那张（落笔最晚）。它和压在它下面的右半边几张一起转开：这几张
+    本来就叠在它的边上，比例与摊满时一致，任何时刻都不会有一张从它的右边或上边
+    探出去（那看起来就像下层卡压到了最上面那张）。正中间那张角度始终是 0，跟谁同步
+    都一样；左半边的牌按离中间那张的远近依次错开，牌因此还是一张张摊开的。
+    叠回时反过来：左半边由外向内先收，最上面那一组最后收起。整轮的最后一段是停顿，
+    所有项都回到 0。
+
+    这段时间轴是纯函数：Widgets 的 :class:`ScanWaitStack` 与 QML 的等待牌堆都读它，
+    两边因此摊开、停顿、叠回、再停的每一刻都一致。
+    """
+    elapsed = float(elapsed_ms) % WAIT_CYCLE_MS
+    centre_slot = (WAIT_STACK_CARDS - 1) // 2
+    outer_count = WAIT_STACK_CARDS - 1 - centre_slot
+    # 每张卡自己走完的时长一样长，只有起步时刻错开，牌才是一张张摊开、一张张收起的；
+    # 最靠外那张晚起步多少，每张卡就走短多少，整段摊开 / 叠回仍正好是 WAIT_FAN_MS。
+    span = WAIT_FAN_MS - outer_count * WAIT_FAN_STAGGER_MS
+    close_start = WAIT_FAN_MS + WAIT_HOLD_MS
+    amounts = []
+    for index in range(WAIT_STACK_CARDS):
+        # 右半边（含最上面那张与中间那张）的 rank 是 0，永远走在最前面；左半边的
+        # 牌由内到外 rank 1、2、3，摊开时依次晚一点起步，叠回时依次早一点收。
+        rank = max(0, index - centre_slot)
+        open_delay = rank * WAIT_FAN_STAGGER_MS
+        close_delay = (outer_count - rank) * WAIT_FAN_STAGGER_MS
+        if elapsed < WAIT_FAN_MS:
+            local = elapsed - open_delay
+            amount = _ease_in_out_cubic(local / span) if local > 0.0 else 0.0
+        elif elapsed < close_start:
+            amount = 1.0
+        elif elapsed < close_start + WAIT_FAN_MS:
+            local = elapsed - close_start - close_delay
+            amount = 1.0 if local <= 0.0 else 1.0 - _ease_in_out_cubic(local / span)
+        else:
+            amount = 0.0
+        amounts.append(max(0.0, min(1.0, amount)))
+    return tuple(amounts)
+
+
+def wait_poses_at(elapsed_ms: float) -> tuple[_CardPose, ...]:
+    """等待动画里这一刻每张卡的位置与角度（第 0 项是最上面那张）。
+
+    扇形以中间那张（角度始终为 0）为准对称摊开：卡片绕 :data:`WAIT_FAN_PIVOT` 下方的
+    转轴转，因此左右错开、上沿略低，像手里摊开的一把牌。停顿里的“捻牌”波纹只把卡向上
+    抬一点，不改变扇形角度（再转就撑出舞台了）。与 :func:`wait_open_amounts_at` 一样是
+    纯函数，Widgets 与 QML 共用。
+    """
+    elapsed = float(elapsed_ms) % WAIT_CYCLE_MS
+    poses = []
+    # 整叠牌以中间那张为准对称摊开：扇形中心正对最上面那张的落点，两边各露出几张，
+    # 不会整把牌都歪向一侧。
+    centre_slot = (WAIT_STACK_CARDS - 1) / 2.0
+    for index, amount in enumerate(wait_open_amounts_at(elapsed)):
+        angle = (centre_slot - index) * WAIT_FAN_STEP_DEG * amount
+        radians = math.radians(angle)
+        start = WAIT_FAN_MS + (WAIT_STACK_CARDS - 1 - index) * WAIT_RIPPLE_STAGGER_MS
+        local = (elapsed - start) / WAIT_RIPPLE_MS
+        lift = WAIT_RIPPLE_LIFT * math.sin(math.pi * local) if 0.0 < local < 1.0 else 0.0
+        poses.append(
+            _CardPose(
+                x=WAIT_FAN_PIVOT * math.sin(radians),
+                y=WAIT_FAN_PIVOT * (1.0 - math.cos(radians)) - lift,
+                angle=angle,
+            )
+        )
+    return tuple(poses)
+
+
+
 @lru_cache(maxsize=6)
 def _card_font(pixel_size: int, weight: int, letter_spacing: float) -> QFont:
     """卡片上的一档字体：字号按原效果的 px 给，字距用绝对间距（``letter-spacing``）。"""
@@ -374,10 +457,190 @@ def _hover_curve() -> QEasingCurve:
     return curve
 
 
+# ---- 整张卡面的绘制：按钮本体与 QML 绘制项共用同一份 --------------------------
+
+
+def paint_scan_card(
+    painter: QPainter,
+    card: QRectF,
+    *,
+    face: QPixmap,
+    halo: QPixmap,
+    ambient: float,
+    particle: float,
+    hover: float,
+    text: str = CARD_TEXT,
+    focus_visible: bool = False,
+) -> None:
+    """把“查找设备”卡片整张画出来：卡面 → 光带 / 扫描线 / 粒子 → 两行字 → 高光 → 描边。
+
+    Widgets 的 :class:`ScanPromptCard` 与 QML 的 ``ScanCardPainted`` 都调用这一个函数：
+    卡面与标题光晕两张预渲染位图由调用方给（它们只在尺寸与屏幕像素比变化时重建），
+    四条光带、扫描线、六个粒子、渐变标题与副标题、斜向高光和 3px 卡片描边都在这里一次
+    画完。``ambient``（0..1，3s 一轮的光带 / 扫描线相位）、``particle``（0..1，2s 一轮）
+    与 ``hover``（0..1，两行字的淡出）都是“这一刻走到哪了”，不决定画法。
+
+    投影要露在卡片外面，不属于这张图：按钮把它画在同级装饰层上，QML 则按自己的卡片
+    投影画（见 ``QuickCardShadow``）。
+    """
+    if card.isEmpty():
+        return
+    silhouette = QPainterPath()
+    silhouette.addRoundedRect(card, CARD_RADIUS, CARD_RADIUS)
+    painter.drawPixmap(QPointF(card.left(), card.top()), face)
+    painter.save()
+    # ``overflow: hidden``：卡片里的装饰一律裁在圆角内。
+    painter.setClipPath(silhouette)
+    _paint_cyber_lines(painter, card, ambient)
+    _paint_scan_line(painter, card, ambient)
+    _paint_card_particles(painter, card, particle)
+    _paint_card_text(painter, card, halo, hover, text)
+    _paint_card_glare(painter, card)
+    painter.restore()
+
+    painter.setPen(QPen(_EDGE, CARD_EDGE_WIDTH))
+    painter.setBrush(Qt.NoBrush)
+    painter.drawPath(silhouette)
+
+    if focus_visible:
+        # 焦点框画在卡片里侧：按钮就是卡片，没有外面那一圈可以落笔。
+        ring = card.adjusted(1.5, 1.5, -1.5, -1.5)
+        painter.setPen(QPen(QColor(TOKENS["primary"]), 2.0))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(ring, CARD_RADIUS - 1.5, CARD_RADIUS - 1.5)
+
+
+def _paint_cyber_lines(painter: QPainter, card: QRectF, ambient: float) -> None:
+    """四条横向光带：``scaleX`` 从中间向两端长出去再收回来（``lineGrow``）。"""
+    painter.setPen(Qt.NoPen)
+    period = _CYBER_PERIOD_MS / 1000.0
+    for ratio, from_left, delay in _CYBER_LINES:
+        # 每条光带都有自己的延迟：同一条 3s 时间轴错开起步。
+        phase = ((ambient * period - delay) % period) / period
+        grow = _triangle(phase)
+        if grow <= 0.0:
+            continue
+        width = card.width() * grow
+        y = card.top() + card.height() * ratio
+        left = card.left() if from_left else card.right() - width
+        gradient = QLinearGradient(left, y, left + width, y)
+        gradient.setColorAt(0.0, _alpha(_INDIGO, 0.0))
+        gradient.setColorAt(0.5, _alpha(_INDIGO, 0.2 * grow))
+        gradient.setColorAt(1.0, _alpha(_INDIGO, 0.0))
+        painter.setBrush(gradient)
+        painter.drawRect(QRectF(left, y, width, 1.0))
+
+
+def _paint_scan_line(painter: QPainter, card: QRectF, ambient: float) -> None:
+    """一条自上而下扫过的扫描线（``scanMove`` 2s 一轮）。"""
+    phase = (ambient * _CYBER_PERIOD_MS / _SCAN_PERIOD_MS) % 1.0
+    offset = (phase * 2.0 - 1.0) * card.height()
+    band = QRectF(card.left(), card.top() + offset, card.width(), card.height())
+    gradient = QLinearGradient(band.topLeft(), band.bottomLeft())
+    gradient.setColorAt(0.0, _alpha(_INDIGO, 0.0))
+    gradient.setColorAt(0.5, _alpha(_INDIGO, 0.1))
+    gradient.setColorAt(1.0, _alpha(_INDIGO, 0.0))
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(gradient)
+    painter.drawRect(band)
+
+
+def _paint_card_text(
+    painter: QPainter, card: QRectF, halo: QPixmap, hover: float, text: str
+) -> None:
+    """卡片上的两行字：悬停时淡出（鼠标移开再一起淡回来）。"""
+    fade = max(0.0, min(1.0, float(hover)))
+    opacity = painter.opacity() * (1.0 - fade)
+    if opacity <= 0.0:
+        return
+    painter.save()
+    painter.setOpacity(opacity)
+    _paint_title(painter, card, halo, text)
+    _paint_subtitle(painter, card)
+    painter.restore()
+
+
+def _paint_title(
+    painter: QPainter, card: QRectF, halo: QPixmap, text: str
+) -> None:
+    """卡片正中的渐变大字：字形墨迹盒的重心就是卡片中心，带一层青绿光晕。"""
+    path = _text_path(
+        text or CARD_TEXT, TITLE_PIXEL_SIZE, QFont.Weight.ExtraBold.value, TITLE_LETTER_SPACING
+    )
+    box = path.boundingRect()
+    left = card.center().x() - box.center().x()
+    top = card.center().y() - box.center().y()
+
+    # ``drop-shadow(0 0 15px rgba(0, 255, 170, 0.3))``：预渲染好的光晕垫在字下面。
+    painter.drawPixmap(QPointF(left - _HALO_PAD, top - _HALO_PAD), halo)
+
+    painter.save()
+    painter.translate(left, top)
+    gradient = _diagonal_gradient(box)
+    gradient.setColorAt(0.0, _ACCENT)
+    gradient.setColorAt(1.0, _ACCENT_BLUE)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(gradient)
+    painter.drawPath(path)
+    painter.restore()
+
+
+def _paint_subtitle(painter: QPainter, card: QRectF) -> None:
+    """底边一行小字与它的高亮词：``bottom: 40px`` 再下移 30px。"""
+    spacing = SUBTITLE_LETTER_SPACING
+    plain = _card_font(SUBTITLE_PIXEL_SIZE, QFont.Weight.Normal.value, spacing)
+    plain_path = _text_path(
+        SUBTITLE_TEXT, SUBTITLE_PIXEL_SIZE, QFont.Weight.Normal.value, spacing
+    )
+    highlight_path = _text_path(
+        SUBTITLE_HIGHLIGHT, SUBTITLE_PIXEL_SIZE, QFont.Weight.Bold.value, spacing
+    )
+    plain_width = QFontMetricsF(plain).horizontalAdvance(SUBTITLE_TEXT)
+    highlight_width = QFontMetricsF(plain).horizontalAdvance(SUBTITLE_HIGHLIGHT)
+    total = plain_width + HIGHLIGHT_GAP + highlight_width
+    left = card.center().x() - total / 2.0
+    top = card.bottom() - 40.0 + 30.0 - QFontMetricsF(plain).height()
+
+    painter.save()
+    painter.translate(left, top)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(_SUBTITLE_COLOR)
+    painter.drawPath(plain_path)
+    painter.translate(plain_width + HIGHLIGHT_GAP, 0.0)
+    gradient = _horizontal_gradient(highlight_path.boundingRect())
+    gradient.setColorAt(0.0, _INDIGO)
+    gradient.setColorAt(1.0, _VIOLET)
+    painter.setBrush(gradient)
+    painter.drawPath(highlight_path)
+    painter.restore()
+
+
+def _paint_card_glare(painter: QPainter, card: QRectF) -> None:
+    """斜向扫过的一道镜面高光（``linear-gradient(125deg, …)``）。"""
+    radians = math.radians(125.0)
+    dx, dy = math.sin(radians), -math.cos(radians)
+    half = (abs(card.width() * dx) + abs(card.height() * dy)) / 2.0
+    center = card.center()
+    start = QPointF(center.x() - dx * half, center.y() - dy * half)
+    end = QPointF(center.x() + dx * half, center.y() + dy * half)
+    gradient = QLinearGradient(start, end)
+    for position, alpha in (
+        (0.00, 0.00),
+        (0.45, 0.05),
+        (0.50, 0.10),
+        (0.55, 0.05),
+        (1.00, 0.00),
+    ):
+        gradient.setColorAt(position, _alpha(_WHITE, alpha))
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(gradient)
+    painter.drawRect(card)
+
+
 # ---- 牌背（等待动画下层的卡）：更安静的斜纹 ----------------------------------
 
 
-def _paint_card_back(painter: QPainter, card: QRectF) -> None:
+def paint_card_back(painter: QPainter, card: QRectF) -> None:
     """牌背：斜向细纹 + 一圈内框 + 正中一个小菱形，全是压得很低的装饰。
 
     等待动画里只有最上面那张是“查找设备”的卡面，下面几张都是牌背。牌背要能一眼看出
@@ -436,7 +699,7 @@ def _render_card_back(width: int, height: int, ratio: float) -> QPixmap:
     silhouette.addRoundedRect(card, CARD_RADIUS, CARD_RADIUS)
     painter.setClipPath(silhouette)
     _paint_card_face(painter, card)
-    _paint_card_back(painter, card)
+    paint_card_back(painter, card)
     painter.end()
     return pixmap
 
@@ -853,7 +1116,7 @@ class ScanPromptCard(QPushButton):
     # ---- 绘制 ---------------------------------------------------------------
 
     def paintEvent(self, event):  # noqa: N802 - Qt 覆盖方法
-        """预渲染的卡面 → 光带/扫描线/粒子 → 标题与副标题 → 高光 → 描边。
+        """整张卡面交给 :func:`paint_scan_card`：与 QML 的 ``ScanCardPainted`` 同一份画法。
 
         投影要露在卡片外面，画在同级的装饰层上（:class:`_CardBackdrop`），不在这里：
         按钮本体只有卡片那么大。
@@ -867,32 +1130,17 @@ class ScanPromptCard(QPushButton):
         card = self._card_rect()
         if card.isEmpty():
             return
-        silhouette = QPainterPath()
-        silhouette.addRoundedRect(card, CARD_RADIUS, CARD_RADIUS)
-
-        # 卡面、柔光与角标不随时间变化：预渲染成一张位图，逐帧只贴一次。
-        painter.drawPixmap(QPointF(0.0, 0.0), self._card_face())
-
-        painter.save()
-        # ``overflow: hidden``：卡片里的装饰一律裁在圆角内。
-        painter.setClipPath(silhouette)
-        self._paint_cyber_lines(painter, card)
-        self._paint_scan_line(painter, card)
-        self._paint_particles(painter, card)
-        self._paint_text(painter, card)
-        self._paint_glare(painter, card)
-        painter.restore()
-
-        painter.setPen(QPen(_EDGE, CARD_EDGE_WIDTH))
-        painter.setBrush(Qt.NoBrush)
-        painter.drawPath(silhouette)
-
-        if self._focus_visible:
-            # 焦点框画在卡片里侧：按钮就是卡片，没有外面那一圈可以落笔。
-            ring = card.adjusted(1.5, 1.5, -1.5, -1.5)
-            painter.setPen(QPen(QColor(TOKENS["primary"]), 2.0))
-            painter.setBrush(Qt.NoBrush)
-            painter.drawRoundedRect(ring, CARD_RADIUS - 1.5, CARD_RADIUS - 1.5)
+        paint_scan_card(
+            painter,
+            card,
+            face=self._card_face(),
+            halo=self._title_halo(),
+            ambient=self._ambient,
+            particle=self._particle,
+            hover=self._text_fade(),
+            text=self.text() or CARD_TEXT,
+            focus_visible=self._focus_visible,
+        )
 
     def _card_face(self) -> QPixmap:
         """卡面那一叠的预渲染图：只在尺寸或屏幕像素比变化时重建。"""
@@ -915,80 +1163,6 @@ class ScanPromptCard(QPushButton):
         """
         return max(0.0, min(1.0, self._hover))
 
-    def _paint_text(self, painter: QPainter, card: QRectF) -> None:
-        """卡片上的两行字：悬停时淡出（鼠标移开再一起淡回来）。"""
-        # 灰掉的卡片整块已经淡过一档，这里只在当前不透明度上再乘一次淡出。
-        opacity = painter.opacity() * (1.0 - self._text_fade())
-        if opacity <= 0.0:
-            return
-        painter.save()
-        painter.setOpacity(opacity)
-        self._paint_title(painter, card)
-        self._paint_subtitle(painter, card)
-        painter.restore()
-
-    def _paint_cyber_lines(self, painter: QPainter, card: QRectF) -> None:
-        """四条横向光带：``scaleX`` 从中间向两端长出去再收回来（``lineGrow``）。"""
-        painter.setPen(Qt.NoPen)
-        period = _CYBER_PERIOD_MS / 1000.0
-        for ratio, from_left, delay in _CYBER_LINES:
-            # 每条光带都有自己的延迟：同一条 3s 时间轴错开起步。
-            phase = ((self._ambient * period - delay) % period) / period
-            grow = _triangle(phase)
-            if grow <= 0.0:
-                continue
-            width = card.width() * grow
-            y = card.top() + card.height() * ratio
-            left = card.left() if from_left else card.right() - width
-            gradient = QLinearGradient(left, y, left + width, y)
-            gradient.setColorAt(0.0, _alpha(_INDIGO, 0.0))
-            gradient.setColorAt(0.5, _alpha(_INDIGO, 0.2 * grow))
-            gradient.setColorAt(1.0, _alpha(_INDIGO, 0.0))
-            painter.setBrush(gradient)
-            painter.drawRect(QRectF(left, y, width, 1.0))
-
-    def _paint_scan_line(self, painter: QPainter, card: QRectF) -> None:
-        """一条自上而下扫过的扫描线（``scanMove`` 2s 一轮）。"""
-        phase = (self._ambient * _CYBER_PERIOD_MS / _SCAN_PERIOD_MS) % 1.0
-        offset = (phase * 2.0 - 1.0) * card.height()
-        band = QRectF(card.left(), card.top() + offset, card.width(), card.height())
-        gradient = QLinearGradient(band.topLeft(), band.bottomLeft())
-        gradient.setColorAt(0.0, _alpha(_INDIGO, 0.0))
-        gradient.setColorAt(0.5, _alpha(_INDIGO, 0.1))
-        gradient.setColorAt(1.0, _alpha(_INDIGO, 0.0))
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(gradient)
-        painter.drawRect(band)
-
-    def _paint_particles(self, painter: QPainter, card: QRectF) -> None:
-        """六个小亮点向外飘散：``0 → 1 → 0`` 的透明度，位移最远 30px。"""
-        _paint_card_particles(painter, card, self._particle)
-
-    def _paint_title(self, painter: QPainter, card: QRectF) -> None:
-        """卡片正中的渐变大字：字形墨迹盒的重心就是卡片中心，带一层青绿光晕。"""
-        text = self.text() or CARD_TEXT
-        path = _text_path(
-            text, TITLE_PIXEL_SIZE, QFont.Weight.ExtraBold.value, TITLE_LETTER_SPACING
-        )
-        box = path.boundingRect()
-        left = card.center().x() - box.center().x()
-        top = card.center().y() - box.center().y()
-
-        # ``drop-shadow(0 0 15px rgba(0, 255, 170, 0.3))``：预渲染好的光晕垫在字下面。
-        painter.drawPixmap(
-            QPointF(left - _HALO_PAD, top - _HALO_PAD), self._title_halo()
-        )
-
-        painter.save()
-        painter.translate(left, top)
-        gradient = _diagonal_gradient(box)
-        gradient.setColorAt(0.0, _ACCENT)
-        gradient.setColorAt(1.0, _ACCENT_BLUE)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(gradient)
-        painter.drawPath(path)
-        painter.restore()
-
     def _title_halo(self) -> QPixmap:
         """标题光晕的预渲染图：按文字与屏幕像素比缓存，尺寸变化时才重建。"""
         ratio = float(self.devicePixelRatioF())
@@ -997,56 +1171,6 @@ class ScanPromptCard(QPushButton):
             self._halo = _render_title_halo(key[0], key[1])
             self._halo_key = key
         return self._halo
-
-    def _paint_subtitle(self, painter: QPainter, card: QRectF) -> None:
-        """底边一行小字与它的高亮词：``bottom: 40px`` 再下移 30px。"""
-        spacing = SUBTITLE_LETTER_SPACING
-        plain = _card_font(SUBTITLE_PIXEL_SIZE, QFont.Weight.Normal.value, spacing)
-        plain_path = _text_path(
-            SUBTITLE_TEXT, SUBTITLE_PIXEL_SIZE, QFont.Weight.Normal.value, spacing
-        )
-        highlight_path = _text_path(
-            SUBTITLE_HIGHLIGHT, SUBTITLE_PIXEL_SIZE, QFont.Weight.Bold.value, spacing
-        )
-        plain_width = QFontMetricsF(plain).horizontalAdvance(SUBTITLE_TEXT)
-        highlight_width = QFontMetricsF(plain).horizontalAdvance(SUBTITLE_HIGHLIGHT)
-        total = plain_width + HIGHLIGHT_GAP + highlight_width
-        left = card.center().x() - total / 2.0
-        top = card.bottom() - 40.0 + 30.0 - QFontMetricsF(plain).height()
-
-        painter.save()
-        painter.translate(left, top)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(_SUBTITLE_COLOR)
-        painter.drawPath(plain_path)
-        painter.translate(plain_width + HIGHLIGHT_GAP, 0.0)
-        gradient = _horizontal_gradient(highlight_path.boundingRect())
-        gradient.setColorAt(0.0, _INDIGO)
-        gradient.setColorAt(1.0, _VIOLET)
-        painter.setBrush(gradient)
-        painter.drawPath(highlight_path)
-        painter.restore()
-
-    def _paint_glare(self, painter: QPainter, card: QRectF) -> None:
-        """斜向扫过的一道镜面高光（``linear-gradient(125deg, …)``）。"""
-        radians = math.radians(125.0)
-        dx, dy = math.sin(radians), -math.cos(radians)
-        half = (abs(card.width() * dx) + abs(card.height() * dy)) / 2.0
-        center = card.center()
-        start = QPointF(center.x() - dx * half, center.y() - dy * half)
-        end = QPointF(center.x() + dx * half, center.y() + dy * half)
-        gradient = QLinearGradient(start, end)
-        for position, alpha in (
-            (0.00, 0.00),
-            (0.45, 0.05),
-            (0.50, 0.10),
-            (0.55, 0.05),
-            (1.00, 0.00),
-        ):
-            gradient.setColorAt(position, _alpha(_WHITE, alpha))
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(gradient)
-        painter.drawRect(card)
 
 
 class ScanWaitStack(QWidget):
@@ -1121,78 +1245,12 @@ class ScanWaitStack(QWidget):
     # ---- 时间轴 -------------------------------------------------------------
 
     def open_amounts_at(self, elapsed_ms: float) -> tuple[float, ...]:
-        """这一刻每张卡各自摊开了多少（0 是叠在牌堆里，1 是扇形上自己的位置）。
-
-        第 0 项是最上面那张（落笔最晚）。它和压在它下面的右半边几张一起转开：这几张
-        本来就叠在它的边上，比例与摊满时一致，任何时刻都不会有一张从它的右边或上边
-        探出去（那看起来就像下层卡压到了最上面那张）。正中间那张角度始终是 0，跟谁同步
-        都一样；左半边的牌按离中间那张的远近依次错开，牌因此还是一张张摊开的。
-        叠回时反过来：左半边由外向内先收，最上面那一组最后收起。整轮的最后一段是停顿，
-        所有项都回到 0。
-        """
-        elapsed = float(elapsed_ms) % WAIT_CYCLE_MS
-        centre_slot = (WAIT_STACK_CARDS - 1) // 2
-        outer_count = WAIT_STACK_CARDS - 1 - centre_slot
-        # 每张卡自己走完的时长一样长，只有起步时刻错开，牌才是一张张摊开、一张张收起的；
-        # 最靠外那张晚起步多少，每张卡就走短多少，整段摊开 / 叠回仍正好是 WAIT_FAN_MS。
-        span = WAIT_FAN_MS - outer_count * WAIT_FAN_STAGGER_MS
-        close_start = WAIT_FAN_MS + WAIT_HOLD_MS
-        amounts = []
-        for index in range(WAIT_STACK_CARDS):
-            # 右半边（含最上面那张与中间那张）的 rank 是 0，永远走在最前面；左半边的
-            # 牌由内到外 rank 1、2、3，摊开时依次晚一点起步，叠回时依次早一点收。
-            rank = max(0, index - centre_slot)
-            open_delay = rank * WAIT_FAN_STAGGER_MS
-            close_delay = (outer_count - rank) * WAIT_FAN_STAGGER_MS
-            if elapsed < WAIT_FAN_MS:
-                local = elapsed - open_delay
-                amount = _ease_in_out_cubic(local / span) if local > 0.0 else 0.0
-            elif elapsed < close_start:
-                amount = 1.0
-            elif elapsed < close_start + WAIT_FAN_MS:
-                local = elapsed - close_start - close_delay
-                amount = 1.0 if local <= 0.0 else 1.0 - _ease_in_out_cubic(local / span)
-            else:
-                amount = 0.0
-            amounts.append(max(0.0, min(1.0, amount)))
-        return tuple(amounts)
+        """这一刻每张卡各自摊开了多少（同 :func:`wait_open_amounts_at`）。"""
+        return wait_open_amounts_at(elapsed_ms)
 
     def poses_at(self, elapsed_ms: float) -> tuple[_CardPose, ...]:
-        """这一刻每张卡的位置与角度（第 0 项是最上面那张，落笔时压在其他卡上）。
-
-        扇形以中间那张（角度始终为 0）为准对称摊开：卡片绕
-        :data:`WAIT_FAN_PIVOT` 下方的转轴转，因此左右错开、上沿略低，像手里摊开的一把牌。
-        停顿里的“捻牌”波纹只把卡向上抬一点，不改变扇形角度（再转就撑出舞台了）。
-        """
-        elapsed = float(elapsed_ms) % WAIT_CYCLE_MS
-        poses = []
-        # 整叠牌以中间那张为准对称摊开：扇形中心正对最上面那张的落点，两边各露出几张，
-        # 不会整把牌都歪向一侧。
-        centre_slot = (WAIT_STACK_CARDS - 1) / 2.0
-        for index, amount in enumerate(self.open_amounts_at(elapsed)):
-            angle = (centre_slot - index) * WAIT_FAN_STEP_DEG * amount
-            radians = math.radians(angle)
-            poses.append(
-                _CardPose(
-                    x=WAIT_FAN_PIVOT * math.sin(radians),
-                    y=WAIT_FAN_PIVOT * (1.0 - math.cos(radians))
-                    - self._ripple_lift(index, elapsed),
-                    angle=angle,
-                )
-            )
-        return tuple(poses)
-
-    def _ripple_lift(self, index: int, elapsed: float) -> float:
-        """这一步这张卡被“捻”起来多高（px）：0 是贴在扇面上。
-
-        波纹在停顿里从一侧传到另一侧（索引 4 → 0）：每张卡抬起
-        :data:`WAIT_RIPPLE_LIFT` 再落回去，一张接一张，像拇指从牌堆一侧拨过去。
-        """
-        start = WAIT_FAN_MS + (WAIT_STACK_CARDS - 1 - index) * WAIT_RIPPLE_STAGGER_MS
-        local = (elapsed - start) / WAIT_RIPPLE_MS
-        if local <= 0.0 or local >= 1.0:
-            return 0.0
-        return WAIT_RIPPLE_LIFT * math.sin(math.pi * local)
+        """这一刻每张卡的位置与角度（同 :func:`wait_poses_at`）。"""
+        return wait_poses_at(elapsed_ms)
 
     @property
     def current_poses(self) -> tuple[_CardPose, ...]:

@@ -35,9 +35,15 @@ class QuickHost(QQuickWidget):
         欢迎页的 ``ModeButtonPainted`` 来自 ``ParityButton`` 模块，必须在引擎里先注册，
         因此加载任何组件之前都走一次 :func:`register_mode_button_type`。
         """
-        from .qml_types import register_mode_button_type
+        from .qml_types import (
+            register_action_type,
+            register_card_types,
+            register_mode_button_type,
+        )
 
         register_mode_button_type()
+        register_card_types()
+        register_action_type()
         properties = dict(initial_properties)
         properties.setdefault("theme", quick_theme())
         self.setInitialProperties(properties)

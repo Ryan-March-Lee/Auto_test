@@ -84,6 +84,7 @@ from ..scan_card import (
     WAIT_STACK_CARDS,
     WAIT_STACK_HEIGHT,
     WAIT_STACK_WIDTH,
+    WAIT_CYCLE_MS,
 )
 from ..theme import (
     CARD_RADIUS,
@@ -212,7 +213,7 @@ DERIVED_KEY_SUFFIXES = (
     "motionWelcomeFillMs", "motionWelcomeForegroundMs", "motionScanHoverMs",
     "motionWaitFanMs", "motionWaitFanStaggerMs", "motionWaitHoldMs",
     "motionWaitPauseMs", "motionWaitRippleMs", "motionWaitRippleStaggerMs",
-    "motionWaitRippleLift",
+    "motionWaitRippleLift", "motionWaitCycleMs",
     "cardWidth", "cardHeight", "cardMinWidth", "cardBorderWidth",
     "cardCodeHeight", "cardPictureHeight", "cardPictureMargin",
     "cardPictureMutedOpacity", "cardContentMarginLeft", "cardContentMarginTop",
@@ -316,6 +317,8 @@ def quick_theme() -> dict:
         "motionWaitRippleMs": WAIT_RIPPLE_MS,
         "motionWaitRippleStaggerMs": WAIT_RIPPLE_STAGGER_MS,
         "motionWaitRippleLift": WAIT_RIPPLE_LIFT,
+        #: 一整轮等待动画的时长：QML 的牌堆按它循环推进 ``elapsedMs``。
+        "motionWaitCycleMs": WAIT_CYCLE_MS,
         # ---- 设备卡片（发现页与排布页共用同一份卡片资产） -------------------
         "cardWidth": CARD_WIDTH,
         "cardHeight": CARD_HEIGHT,

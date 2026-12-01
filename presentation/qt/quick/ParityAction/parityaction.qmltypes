@@ -1,0 +1,15 @@
+import QtQuick.tooling 1.2 as T
+Module {
+    Component {
+        name: "ActionPillPainted"
+        exports: ["ParityAction/ActionPillPainted 1.0"]
+        prototype: "QQuickItem"
+        Property { name: "text_"; type: "QString" }
+        Property { name: "enabled_"; type: "bool" }
+        Property { name: "fill"; type: "double" }
+        Property { name: "lift"; type: "double" }
+        Property { name: "pressed"; type: "bool" }
+        Property { name: "focusVisible"; type: "bool" }
+        Property { name: "outline"; type: "bool" }
+    }
+}

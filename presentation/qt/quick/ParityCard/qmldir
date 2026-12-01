@@ -1,0 +1,3 @@
+module ParityCard
+import QtQuick
+typeinfo paritycard.qmltypes

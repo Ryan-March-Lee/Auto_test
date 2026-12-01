@@ -16,7 +16,7 @@ from PySide6.QtQml import qmlRegisterType
 
 from .mode_button_item import ModeButtonPaintedItem
 
-__all__ = ["MODE_BUTTON_URI", "register_mode_button_type"]
+__all__ = ["MODE_BUTTON_URI", "register_mode_button_type", "register_card_types", "register_action_type"]
 
 #: QML 模块名与版本：组件里写 ``import ParityButton 1.0``。
 MODE_BUTTON_URI = "ParityButton"
@@ -30,3 +30,17 @@ def register_mode_button_type() -> None:
         return
     qmlRegisterType(ModeButtonPaintedItem, MODE_BUTTON_URI, 1, 0, "ModeButtonPainted")
     _registered = True
+
+
+def register_card_types() -> None:
+    """把卡片相关的绘制项注册给 QML：仪器卡片正面、投影与“查找设备”卡面。"""
+    from .card_paint_types import register_card_types as _register
+
+    _register()
+
+
+def register_action_type() -> None:
+    """把页面胶囊按钮的绘制项注册给 QML（与 Widgets 自绘按钮同一份画法）。"""
+    from .action_pill_item import register_action_type as _register
+
+    _register()

@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic
+import ParityCard 1.0
 
 // 仪表配置页：与 Widgets 入口 ``instrument_setup_page`` 同一版式与动效。
 //
@@ -187,7 +188,10 @@ Item {
             height: parent.height
             theme: root.theme
             font.pointSize: root.theme.fontField
-            leftPadding: 9
+            //: Widgets 的 QLineEdit 除了 QSS 的 ``padding: 5px 9px``，还会给光标留一点
+            //: 行内余量：实测文字起笔落在描边内侧 14px 处；QML 的 TextField 在 9 上还有
+            //: 2px 默认偏移，因此补到 12 才落在同一个像素列。
+            leftPadding: 12
             rightPadding: 9
             text: root.form.state.subnet
             enabled: root.form.state.ready && !root.form.state.scanning
@@ -213,7 +217,10 @@ Item {
             //: 取 12pt，右内边距留给 11px 的 chevron（QSS 的 ``padding: 5px 30px 5px 9px``）。
             theme: root.theme
             font.pointSize: root.theme.fontField
-            leftPadding: 9
+            //: Widgets 的 QComboBox 在 QSS 的 ``padding: 5px 30px 5px 9px`` 之外，文字还从
+            //: 内容矩形起笔；QML 的 ComboBox 在 ``leftPadding`` 之上另有 1px 默认偏移，
+            //: 因此写 10，两端文字才落在同一个像素列。
+            leftPadding: 10
             rightPadding: 30
             model: root.form.modes
             currentIndex: root.form.state.mode
@@ -240,10 +247,12 @@ Item {
     }
 
     //: “返回欢迎页”是页头最下面的一行蓝色下划线小字（Widgets 的 link 变体）。
+    //: 居中位置取整：Widgets 的布局把 640 中心两侧的半个像素进位到 613，这里同样
+    //: 进到同一个像素列，文字抗锯齿才落在同一点。
     Text {
         id: welcomeLink
         objectName: "discoveryWelcome"
-        anchors.horizontalCenter: parent.horizontalCenter
+        x: Math.round((parent.width - width) / 2)
         y: root.linkTop
         text: qsTr("返回欢迎页")
         visible: !root.form.state.hasResults
@@ -341,7 +350,6 @@ Item {
                         selectable: cardWrapper.selectable
                         cardEnabled: root.form.state.editable
                             && !root.form.state.scanning
-                        mutedPicture: cardWrapper.selectable && !cardWrapper.selected
                         onActivated: root.form.select(cardWrapper.key,
                                                       !cardWrapper.selected)
                     }
@@ -387,93 +395,25 @@ Item {
                 width: root.theme.waitStackWidth
                 height: root.theme.waitStackHeight
                 visible: root.form.state.scanning
-                readonly property int cardCount: root.theme.waitStackCards
-                readonly property int middle: Math.floor(cardCount / 2)
-                //: 与 Widgets 的 ScanWaitStack 同一套时间轴：摊开
-                //: ``motionWaitFanMs``、停 ``motionWaitHoldMs``、叠回同长，再停
-                //: ``motionWaitPauseMs``。
-                property real spread: 0
-                SequentialAnimation on spread {
-                    running: waitDeck.visible && root.motionEnabled
+                //: 与 Widgets 的 ``ScanWaitStack`` 同一条时间轴：牌堆的姿态由
+                //: ``scan_card.wait_poses_at`` 这条纯函数给出，摊开、停顿、捻牌、叠回
+                //: 的每一刻两边完全一致。QML 只推进“走到第几毫秒”。
+                //:
+                //: 这是“正在查找”的进度指示，不是装饰动效：Widgets 的牌堆也没有开关，
+                //: 因此它照常播放。``clockRunning`` 只给宿主（截图、低动效环境）把画面
+                //: 停在某一帧用的，不影响正常使用。
+                property real elapsed: 0
+                property bool clockRunning: true
+                NumberAnimation on elapsed {
+                    from: 0
+                    to: root.theme.motionWaitCycleMs
+                    duration: root.theme.motionWaitCycleMs
                     loops: Animation.Infinite
-                    NumberAnimation {
-                        to: 1
-                        duration: root.theme.motionWaitFanMs
-                        easing.type: Easing.InOutCubic
-                    }
-                    PauseAnimation { duration: root.theme.motionWaitHoldMs }
-                    NumberAnimation {
-                        to: 0
-                        duration: root.theme.motionWaitFanMs
-                        easing.type: Easing.InOutCubic
-                    }
-                    PauseAnimation { duration: root.theme.motionWaitPauseMs }
-                    onStopped: waitDeck.spread = 0
+                    running: waitDeck.visible && waitDeck.clockRunning
                 }
-                Repeater {
-                    model: waitDeck.cardCount
-                    delegate: Item {
-                        id: deckCard
-                        required property int index
-                        //: 最上面那张是完整光子卡面（index 0 最后落笔），其余是牌背。
-                        readonly property bool topmost: deckCard.index === 0
-                        //: Widgets 的 ``WAIT_FAN_PIVOT``：卡绕下方 260px 的转轴转，
-                        //: 因此左右错开、上沿略低，像手里摊开的一把牌。
-                        readonly property real angle:
-                            (waitDeck.middle - deckCard.index)
-                            * root.theme.waitFanStepDeg * waitDeck.spread
-                        width: root.cardWidth
-                        height: root.cardHeight
-                        x: (parent.width - width) / 2
-                            + root.theme.waitFanPivot * Math.sin(angle * Math.PI / 180)
-                        y: (parent.height - height) / 2
-                            + root.theme.waitFanPivot
-                              * (1 - Math.cos(angle * Math.PI / 180))
-                        rotation: deckCard.angle
-                        //: Widgets 按 index 0..6 从最上面到最底下叠放：越靠后越暗
-                        //: （``_WAIT_DIM`` = 0/20/36/52/66/78/90）。
-                        z: waitDeck.cardCount - deckCard.index
-                        //: 牌背：同样的深色卡面 + 压暗，不再是浅蓝色块。
-                        Rectangle {
-                            anchors.fill: parent
-                            radius: root.theme.radiusCard
-                            color: root.theme.photonFaceStart
-                            border.width: 1
-                            border.color: "transparent"
-                            opacity: 1
-                            Rectangle {
-                                anchors.fill: parent
-                                radius: root.theme.radiusCard
-                                color: Qt.rgba(0, 0, 0, [0, 20, 36, 52, 66, 78, 90][
-                                    Math.min(deckCard.index, 6)] / 255)
-                            }
-                            //: 里圈一道亮边勾出卡片轮廓（Widgets 的 1.4px 白 30% 边）。
-                            Rectangle {
-                                anchors.fill: parent
-                                anchors.margins: 1
-                                radius: root.theme.radiusCard - 1
-                                color: "transparent"
-                                border.width: 1.4
-                                border.color: Qt.rgba(1, 1, 1, 0.30)
-                            }
-                            //: 贴边一道暗缝：两张深色卡叠在一起时把上面那张的轮廓压出来。
-                            Rectangle {
-                                anchors.fill: parent
-                                radius: root.theme.radiusCard
-                                color: "transparent"
-                                border.width: 2
-                                border.color: Qt.rgba(0, 0, 0, 120 / 255)
-                            }
-                        }
-                        PhotonCard {
-                            anchors.fill: parent
-                            visible: deckCard.topmost
-                            theme: root.theme
-                            particlePhase: (deckCard.index * 0.13) % 1
-                            //: 牌面只负责画：鼠标要穿透到下面那一格“停止扫描”按钮。
-                            enabled: false
-                        }
-                    }
+                WaitDeckPainted {
+                    anchors.fill: parent
+                    elapsedMs: waitDeck.elapsed
                 }
             }
         }
@@ -490,8 +430,9 @@ Item {
                 ? (root.form.state.status.length > 0 ? root.form.state.status
                    : qsTr("正在查找设备 …"))
                 : root.form.state.status
-            color: root.form.state.scanning ? root.theme.text_secondary
-                : root.theme.warning
+            //: 与 Widgets 的 ``QLabel[role="hint"]`` 同色：扫描中与结果/空态提示都是次要
+            //: 文字色，不是警示色（基线里空态提示也因此是灰蓝，而不是橙色）。
+            color: root.theme.text_secondary
             font.pointSize: root.theme.fontSmall
             wrapMode: Text.Wrap
             horizontalAlignment: Text.AlignHCenter
@@ -517,7 +458,9 @@ Item {
                 cardEnabled: root.form.state.editable
                     && !root.form.state.allSelected
                 text: qsTr("全选")
-                x: (parent.width - (width + 10 + applyPill.width)) / 2
+                //: Widgets 的 ``QHBoxLayout`` 整组居中时把 .5 像素进位到整数；这里同样
+                //: 取整，按钮的整数矩形才与 Widgets 落在同一个像素列（543 / 639）。
+                x: Math.round((parent.width - (width + 10 + applyPill.width)) / 2)
                 anchors.verticalCenter: parent.verticalCenter
                 onClicked: root.form.request("all")
             }
@@ -535,9 +478,11 @@ Item {
             MeasurementButton {
                 objectName: "discoveryClear"
                 theme: root.theme
+                //: Widgets 的“返回”是 ``variant="ghost"`` 的蓝色文字按钮（``set_button_variant``），
+                //: 因此这里同样声明 ghost，文字才与 Widgets 一样是主色蓝。
+                ghost: true
                 text: qsTr("返回")
                 visible: root.form.state.hasResults
-                background: Rectangle { color: "transparent" }
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
                 onClicked: root.form.request("clear")

@@ -1,5 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import ParityAction 1.0
 
 // 页面主操作胶囊按钮：与 Widgets 的 ``action_button.AnimatedActionButton`` 同一外观与时间轴。
 //
@@ -11,6 +12,10 @@ import QtQuick
 // - 可用：蓝色圆形色块从中心（直径 20）展开到盖满胶囊（800ms，
 //   cubic-bezier(0.23, 1, 0.32, 1)），外圈 2px→5px 蓝色光晕，压住的文字转白；
 // - 悬停再上浮 2px（180ms OutCubic），按下整枚缩到 0.95。
+//
+// 画面整块交给 ``ActionPillPainted``（``QQuickPaintedItem``）：它调用与 Widgets 自绘按钮
+// **同一份**画法，圆形色块按胶囊轮廓裁剪，因此“可用”态和 Widgets 一样是圆角，而不再是
+// 一块溢出圆角的蓝方块。这里只推进状态与时间轴。
 //
 // 组件只读 ``theme`` 里的数值与颜色，因此与样式表里的同名令牌同源。
 Item {
@@ -28,19 +33,17 @@ Item {
 
     //: 外圈光晕最宽 5px、上浮 2px、按下缩放留余量：四边各留 8px。
     readonly property real glowMargin: control.theme.actionGlowMargin
-    readonly property real pillHeight: control.theme.actionPillHeight
-    readonly property real pillPaddingX: control.theme.actionPillPaddingX
-    readonly property real ringIdle: 2.0
-    readonly property real ringActive: 5.0
-    readonly property real liftOffset: 2.0
-    readonly property real pressScale: 0.95
 
     //: 激活进度（圆形填充与外圈光晕）与上浮进度，各一条时间轴。
     property real fill: 0
     property real lift: 0
+    //: 这一枚投影进画面里的填充进度：描边层级不播放填充动效。
+    property real drawnFill: control.outline ? 0 : control.fill
 
-    implicitWidth: Math.round(label.implicitWidth + 2 * pillPaddingX + 2 * glowMargin)
-    implicitHeight: Math.round(pillHeight + 2 * glowMargin)
+    implicitWidth: Math.round(label.implicitWidth
+        + 2 * control.theme.actionPillPaddingX + 2 * control.glowMargin)
+    implicitHeight: Math.round(control.theme.actionPillHeight
+        + 2 * control.glowMargin)
     enabled: cardEnabled
 
     function animateFill(target) {
@@ -124,97 +127,15 @@ Item {
         font.weight: Font.DemiBold
     }
 
-    //: 胶囊本体：四边留出光晕与投影的余地，悬停时整枚向上抬 2px。
-    Item {
-        id: surface
+    ActionPillPainted {
         anchors.fill: parent
-        y: -control.liftOffset * control.lift
-        transformOrigin: Item.Center
-        scale: control.pressed && control.cardEnabled ? control.pressScale : 1
-
-        //: 上浮时的柔影：由外到内叠三层低透明度轮廓。
-        Rectangle {
-            anchors.fill: capsule
-            anchors.margins: -4
-            y: 2 + 3 * control.lift
-            radius: capsule.height / 2 + 4
-            color: control.theme.tooltip_bg
-            opacity: control.lift * 9 / 255
-            visible: control.cardEnabled && control.lift > 0.01
-        }
-        Rectangle {
-            anchors.fill: capsule
-            anchors.margins: -2.5
-            y: 2 + 2.5 * control.lift
-            radius: capsule.height / 2 + 2.5
-            color: control.theme.tooltip_bg
-            opacity: control.lift * 13 / 255
-            visible: control.cardEnabled && control.lift > 0.01
-        }
-
-        Rectangle {
-            id: capsule
-            anchors.fill: parent
-            anchors.margins: control.glowMargin
-            radius: height / 2
-            color: control.cardEnabled ? control.theme.surface : control.theme.disabled_bg
-            clip: true
-
-            //: 圆形色块：从中心 10px 半径展开到盖住整枚胶囊。
-            Rectangle {
-                anchors.centerIn: parent
-                readonly property real startRadius: 10
-                readonly property real targetRadius:
-                    Math.sqrt(capsule.width * capsule.width + capsule.height * capsule.height) / 2 + 2
-                readonly property real reach: startRadius + (targetRadius - startRadius) * control.fill
-                width: 2 * reach
-                height: 2 * reach
-                radius: reach
-                color: control.pressed ? control.theme.primary_pressed : control.theme.primary
-                visible: control.cardEnabled && control.fill > 0
-                //: 参考按钮的 ``opacity 0 → 1``：前五分之一就到满，形状仍慢慢铺开。
-                opacity: Math.min(1, 0.5 + 2.5 * control.fill)
-            }
-
-            //: 文字：压在色块上的部分转白，扫到哪儿白到哪儿。
-            Text {
-                anchors.centerIn: parent
-                text: control.text
-                font.family: "Microsoft YaHei UI"
-                font.pointSize: control.theme.actionPointSize
-                font.weight: Font.DemiBold
-                color: !control.cardEnabled ? control.theme.disabled_text
-                    : control.outline ? control.theme.text
-                    : control.fill > 0 ? control.theme.surface : control.theme.primary
-            }
-        }
-
-        //: 外圈：不可用是 2px 浅灰边，可用后随填充长成 5px 蓝色光晕；
-        //: 描边层级固定 2px 正文色边、白底无填充（Widgets 的 ``OutlineActionButton``）。
-        Rectangle {
-            anchors.fill: parent
-            anchors.margins: control.glowMargin
-            radius: height / 2
-            color: "transparent"
-            border.width: control.outline ? control.ringIdle
-                : control.ringIdle + (control.ringActive - control.ringIdle)
-                  * (control.cardEnabled ? control.fill : 0)
-            border.color: control.outline
-                ? (control.cardEnabled ? control.theme.text : control.theme.border_strong)
-                : control.cardEnabled
-                  ? Qt.rgba(0.184, 0.42, 1, 0.22 + 0.20 * control.fill)
-                  : control.theme.border
-        }
-    }
-
-    //: 键盘焦点框：只在键盘走到这里时画。
-    Rectangle {
-        anchors.fill: parent
-        anchors.margins: control.glowMargin - control.ringActive - 3
-        radius: height / 2
-        color: "transparent"
-        border.width: control.visualFocus ? 2 : 0
-        border.color: control.theme.primary
+        text_: control.text
+        enabled_: control.cardEnabled
+        outline: control.outline
+        fill: control.drawnFill
+        lift: control.lift
+        pressed: control.pressed
+        focusVisible: control.visualFocus
     }
 
     MouseArea {

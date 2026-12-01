@@ -152,7 +152,7 @@ class MeasurementLoopRegressionTests(unittest.TestCase):
                 ("set_power", -40),
                 ("set_frequency", 1.0),
                 ("set_center_frequency", 1.0),
-                ("set_span", 10),
+                ("set_span", 0.3),
                 ("rf_output_on",),
                 ("set_power", -3.0),
             ],

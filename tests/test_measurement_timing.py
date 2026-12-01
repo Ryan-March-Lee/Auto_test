@@ -237,6 +237,21 @@ class SettleDelayFromConfigTests(unittest.TestCase):
 
 
 class MeasurementSettleTimingTests(unittest.TestCase):
+    def test_all_stages_use_300_khz_span_before_rf(self):
+        for case in _CASES:
+            stage, use_case_type, _, _ = case
+            with self.subTest(stage=stage):
+                request = _request(case, 0.0)
+                use_case = use_case_type(request, sleep_fn=lambda _: None)
+                use_case.measure_all_frequencies()
+                if stage == STAGE_CABLE_LOSS:
+                    use_case.continue_to_step2()
+                events = request.measurement_port.events
+                self.assertEqual(
+                    [events[index - 1] for index, event in enumerate(events) if event == ("rf_on",)],
+                    [("span", 0.3)] * (2 if stage == STAGE_CABLE_LOSS else 1),
+                )
+
     def test_all_stages_wait_once_per_sample_with_formal_default_and_override(self):
         for case in _CASES:
             stage, use_case_type, _, default = case

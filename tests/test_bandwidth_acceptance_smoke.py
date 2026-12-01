@@ -42,11 +42,11 @@ class _SpectrumAnalyzerResource:
             self.vbw_auto = argument == "ON"
         elif head == "BAND:RES":
             value = float(argument)
-            if value == 1e6:
+            if value == 10e3:
                 self.fixed_apply_attempts += 1
-            if value == 1e6 and self.fixed_apply_attempts == self.fail_fixed_apply_on:
+            if value == 10e3 and self.fixed_apply_attempts == self.fail_fixed_apply_on:
                 raise RuntimeError("simulated fixed-bandwidth write failure")
-            self.rbw_hz = 2e6 if self.clamp_rbw and value == 1e6 else value
+            self.rbw_hz = 2e6 if self.clamp_rbw and value == 10e3 else value
         elif head == "BAND:VID":
             self.vbw_hz = float(argument)
         elif head == "FREQ:CENT":
@@ -144,12 +144,12 @@ class BandwidthAcceptanceSmokeTests(unittest.TestCase):
         for state in (result["auto_start"]["after"], result["manual_start"]["after"], result["final_bandwidth"]):
             self.assertFalse(state["rbw_auto"])
             self.assertFalse(state["vbw_auto"])
-            self.assertEqual(state["rbw_hz"], 1e6)
-            self.assertEqual(state["vbw_hz"], 300e3)
+            self.assertEqual(state["rbw_hz"], 10e3)
+            self.assertEqual(state["vbw_hz"], 3e3)
         self.assertEqual(result["restored_geometry"], result["original_geometry"])
         self.assertEqual(
             [item[1] for item in resource.operations if item[0] == "write" and item[1].startswith("BAND:")].count(
-                "BAND:RES 1e+06"
+                "BAND:RES 10000"
             ),
             2,
         )

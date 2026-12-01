@@ -85,6 +85,9 @@ from instrument.ports import (
 )
 
 
+# 三个阶段共用的单音扫描跨度；测量端口以 MHz 接收。
+DEFAULT_MEASUREMENT_SPAN_MHZ = 0.3
+
 # 驱动映射扫描的收敛与安全边界。
 #
 # 起点公式：最低目标输入 - 驱动功放预估增益 - 安全余量。扫描在
@@ -489,7 +492,7 @@ class CableLossService(_Service):
         self.inst_ctrl.set_power(0)
         # 先配置频谱仪再开 RF：配置触发的重新扫描必须发生在信号到达之前。
         self.inst_ctrl.set_center_frequency(frequency)
-        self.inst_ctrl.set_span(10)
+        self.inst_ctrl.set_span(DEFAULT_MEASUREMENT_SPAN_MHZ)
         self.inst_ctrl.rf_output_on()
         try:
             self._wait_or_cancel(self.settle_delay_s)
@@ -762,7 +765,7 @@ class DriverPowerMappingService(_Service):
         self.inst_ctrl.set_power(min(-40.0, self.source_power_max_dbm))
         self.inst_ctrl.set_frequency(frequency.ghz)
         self.inst_ctrl.set_center_frequency(frequency.ghz)
-        self.inst_ctrl.set_span(10)
+        self.inst_ctrl.set_span(DEFAULT_MEASUREMENT_SPAN_MHZ)
         self.inst_ctrl.rf_output_on()
         try:
             self._measure_probe(
@@ -1223,7 +1226,7 @@ class AmplifierMeasurementService(_Service):
         self.inst_ctrl.set_power(initial_source_power)
         self.inst_ctrl.set_frequency(frequency)
         self.inst_ctrl.set_center_frequency(frequency)
-        self.inst_ctrl.set_span(10)
+        self.inst_ctrl.set_span(DEFAULT_MEASUREMENT_SPAN_MHZ)
         supplies = self.inputs.dut_supplies()
         # 效率只读用户指定的漏极路由（来自冻结的 test_plan.drain_channel）。多条
         # 漏极各自取电压 × 电流后相加；其它 DUT 通道照常逐通道采样并写入结果，但

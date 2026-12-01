@@ -5,7 +5,7 @@ BANDWIDTH_OPERATIONS = [
     ("query", "BAND:RES?"), ("query", "BAND:VID?"),
     ("query", "BAND:RES:AUTO?"), ("query", "BAND:VID:AUTO?"),
     ("write", "BAND:RES:AUTO OFF"), ("write", "BAND:VID:AUTO OFF"),
-    ("write", "BAND:RES 1e+06"), ("write", "BAND:VID 300000"),
+    ("write", "BAND:RES 10000"), ("write", "BAND:VID 3000"),
     ("query", "BAND:RES?"), ("query", "BAND:VID?"),
     ("query", "BAND:RES:AUTO?"), ("query", "BAND:VID:AUTO?"),
 ]

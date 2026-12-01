@@ -78,8 +78,8 @@ class _BandwidthTransport(MockScpiTransport):
 
 class BandwidthDefaultsTests(unittest.TestCase):
     def test_defaults_are_the_documented_measurement_conditions(self):
-        self.assertEqual(DEFAULT_RESOLUTION_BANDWIDTH_HZ, 1e6)
-        self.assertEqual(DEFAULT_VIDEO_BANDWIDTH_HZ, 300e3)
+        self.assertEqual(DEFAULT_RESOLUTION_BANDWIDTH_HZ, 10e3)
+        self.assertEqual(DEFAULT_VIDEO_BANDWIDTH_HZ, 3e3)
 
     def test_defaults_sit_inside_the_device_specification(self):
         for value, minimum, maximum, label in (
@@ -104,11 +104,11 @@ class ApplyBandwidthTests(unittest.TestCase):
     def test_applies_defaults_and_returns_the_device_values(self):
         driver, transport = self._driver()
         rbw, vbw = apply_spectrum_analyzer_bandwidth(driver)
-        self.assertEqual(transport.writes, ["BAND:RES:AUTO OFF", "BAND:VID:AUTO OFF", "BAND:RES 1e+06", "BAND:VID 300000"])
-        self.assertEqual((rbw, vbw), (1e6, 300e3))
+        self.assertEqual(transport.writes, ["BAND:RES:AUTO OFF", "BAND:VID:AUTO OFF", "BAND:RES 10000", "BAND:VID 3000"])
+        self.assertEqual((rbw, vbw), (10e3, 3e3))
 
     def test_rejects_a_value_the_device_clamped(self):
-        """设备把 1 MHz 钳成 20 MHz 时必须失败，不能带着错误带宽继续测量。"""
+        """设备把 10 kHz 钳成 20 MHz 时必须失败，不能带着错误带宽继续测量。"""
         transport = _BandwidthTransport({"BAND:RES:AUTO?": "0"}, clamp_rbw=True)
         driver = ScpiSpectrumAnalyzerDriver(transport)
         driver.connect()
@@ -149,8 +149,8 @@ class ApplyBandwidthTests(unittest.TestCase):
         self.assertTrue(any("恢复" in note for note in getattr(raised.exception, "__notes__", ())))
 
     def test_tolerates_numeric_formatting_from_the_device(self):
-        driver, _ = self._driver({"BAND:RES?": "1000000.0", "BAND:VID?": "300000.0"})
-        self.assertEqual(apply_spectrum_analyzer_bandwidth(driver), (1e6, 300e3))
+        driver, _ = self._driver({"BAND:RES?": "10000.0", "BAND:VID?": "3000.0"})
+        self.assertEqual(apply_spectrum_analyzer_bandwidth(driver), (10e3, 3e3))
 
     def test_out_of_range_value_fails_before_any_write(self):
         """驱动收到规格范围后越界在写入前失败，不依赖设备端的静默钳位。"""
@@ -173,7 +173,7 @@ class ApplyBandwidthTests(unittest.TestCase):
         apply_spectrum_analyzer_bandwidth(driver)
         self.assertEqual(
             transport.writes[:4],
-            ["BAND:RES:AUTO OFF", "BAND:VID:AUTO OFF", "BAND:RES 1e+06", "BAND:VID 300000"],
+            ["BAND:RES:AUTO OFF", "BAND:VID:AUTO OFF", "BAND:RES 10000", "BAND:VID 3000"],
         )
 
     def test_auto_mode_remaining_on_is_rejected(self):
@@ -204,7 +204,7 @@ class ApplyBandwidthTests(unittest.TestCase):
         def write(command):
             nonlocal elapsed
             original_write(command)
-            if command == "BAND:RES 1e+06":
+            if command == "BAND:RES 10000":
                 elapsed += 5.0
             elif elapsed >= 5.0:
                 elapsed += transport.timeout_s
@@ -235,10 +235,10 @@ class SimulationBandwidthStateTests(unittest.TestCase):
         analyzer.connect()
         apply_spectrum_analyzer_bandwidth(analyzer)
         analyzer.set_center_frequency_hz(2.3e9)
-        analyzer.set_span_hz(10e6)
+        analyzer.set_span_hz(300e3)
         analyzer.set_center_frequency_hz(1.5e9)
-        self.assertEqual(analyzer.resolution_bandwidth_hz, 1e6)
-        self.assertEqual(analyzer.video_bandwidth_hz, 300e3)
+        self.assertEqual(analyzer.resolution_bandwidth_hz, 10e3)
+        self.assertEqual(analyzer.video_bandwidth_hz, 3e3)
         self.assertEqual(
             [action for _device, action, _value in recorder.commands],
             [
@@ -271,8 +271,8 @@ class SimulationAssemblyAppliesBandwidthTests(unittest.TestCase):
     def test_simulation_assembly_configures_bandwidth_once(self):
         port = create_measurement_port(mode="simulation")
         analyzer = port.session.spectrum_analyzer
-        self.assertEqual(analyzer.resolution_bandwidth_hz, 1e6)
-        self.assertEqual(analyzer.video_bandwidth_hz, 300e3)
+        self.assertEqual(analyzer.resolution_bandwidth_hz, 10e3)
+        self.assertEqual(analyzer.video_bandwidth_hz, 3e3)
         self.assertEqual(port.close_all(), [])
 
 

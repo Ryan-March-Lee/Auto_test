@@ -68,13 +68,15 @@ write, and does not operate the RF source or power supplies.
 
 The test verifies two starting states by readback: both bandwidths in AUTO,
 and both in manual with RBW 300 kHz / VBW 100 kHz. It applies the production
-helper from each state and requires both AUTO flags off and RBW 1 MHz / VBW
-300 kHz. It checks that a center-frequency/span change preserves this state,
+helper from each state and requires both AUTO flags off and RBW 10 kHz / VBW
+3 kHz. It checks that a center-frequency/span change preserves this state,
 then restores and verifies the original center/span. Success leaves the analyzer
 at the fixed manual bandwidths. If a probe, readback or geometry restore fails,
 the test also attempts to restore the original bandwidth modes and manual values.
 Readback, restoration, and resource-close failures fail the test and are recorded
-in the local report. This mode passed on a Ceyear 4082F with firmware 1.12.04.
+in the local report. The previous 1 MHz / 300 kHz bandwidth acceptance passed on
+a Ceyear 4082F with firmware 1.12.04. The 300 kHz span with 10 kHz RBW and 3 kHz
+VBW was verified separately at 1.6 GHz during driver mapping diagnostics.
 
 PyVISA needs an available VISA backend to open the analyzer. The acceptance
 run used PyVISA-py 0.8.1 with `PYVISA_LIBRARY=@py` loaded from a temporary directory.

@@ -11,8 +11,8 @@ from application.errors import AutoTestError, DeviceCapabilityError, Measurement
 from .transport import ScpiTransportTimeoutError
 
 
-DEFAULT_RESOLUTION_BANDWIDTH_HZ = 1_000_000.0
-DEFAULT_VIDEO_BANDWIDTH_HZ = 300_000.0
+DEFAULT_RESOLUTION_BANDWIDTH_HZ = 10_000.0
+DEFAULT_VIDEO_BANDWIDTH_HZ = 3_000.0
 SPECTRUM_RBW_MIN_HZ = 0.1
 SPECTRUM_RBW_MAX_HZ = 20e6
 SPECTRUM_VBW_MIN_HZ = 1.0

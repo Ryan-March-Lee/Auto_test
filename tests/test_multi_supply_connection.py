@@ -432,7 +432,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
                 port.power_on_sequence()
                 port.start_measurement()
                 port.set_frequency(2.3)
-                port.set_span(10)
+                port.set_span(0.3)
                 port.rf_output_on()
                 port.measure_power_with_average()
                 port.rf_output_off()
@@ -448,7 +448,8 @@ class MultiSupplyConnectionTests(unittest.TestCase):
                 ],
                 BANDWIDTH_OPERATIONS,
             )
-            self.assertEqual(spectrum.bandwidth.hz, {"BAND:RES": 1e6, "BAND:VID": 300e3})
+            self.assertEqual(spectrum.bandwidth.hz, {"BAND:RES": 10e3, "BAND:VID": 3e3})
+            self.assertEqual(spectrum.commands.count(("write", "FREQ:SPAN 300000")), 3)
             self.assertEqual(manager.opened_addresses, opened)
             self.assertFalse(
                 any(resource.closed for resource in manager.resources),

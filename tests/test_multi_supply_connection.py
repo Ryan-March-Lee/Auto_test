@@ -39,6 +39,7 @@ from instrument.measurement_factory import (
 )
 from instrument.simulation import CommandRecorder, SimulatedPowerSupply
 from infrastructure.logging import app_logging
+from tests.support.spectrum_bandwidth import BANDWIDTH_OPERATIONS, SPECTRUM_IDENTITY, BandwidthState
 
 SIGNAL = "SG"
 SPECTRUM = "SA"
@@ -111,7 +112,7 @@ def _two_supply_config() -> dict:
 
 
 class _FakeResource:
-    """一台假的 DP832A；``outputs`` 返回初始输出状态。"""
+    """一台假的 DP832A／假仪器；``outputs`` 返回初始输出状态。"""
 
     def __init__(self, address, *, outputs="OFF", identity=None):
         self.address = address
@@ -119,14 +120,23 @@ class _FakeResource:
         self.closed = False
         self.closed_at = None
         self.commands = []
+        self.center_frequency_hz = 0.0
+        # 频谱仪的带宽持续状态：装配时下发一次，之后一直继承（与真机一致）。
+        self.bandwidth = BandwidthState()
         self._outputs = outputs
-        self._identity = identity or "RIGOL TECHNOLOGIES,DP832A,TEST,1.0"
+        self._identity = identity or (SPECTRUM_IDENTITY if address == SPECTRUM else "RIGOL TECHNOLOGIES,DP832A,TEST,1.0")
 
     def write(self, command):
         self.commands.append(("write", command))
+        if command.startswith("FREQ:CENT "):
+            self.center_frequency_hz = float(command.split(" ", 1)[1])
+        self.bandwidth.write(command)
 
     def query(self, command):
         self.commands.append(("query", command))
+        bandwidth = self.bandwidth.query(command)
+        if bandwidth is not None:
+            return bandwidth
         if command == "*IDN?":
             return self._identity
         if command.startswith("OUTP?"):
@@ -135,7 +145,16 @@ class _FakeResource:
             return "2.8"
         if command.startswith(":MEASure:CURRent?"):
             return "0.25"
-        return "-30.0"
+        return {
+            "*OPC?": "1",
+            "INIT:CONT?": "0",
+            "CALC:MARK1:TRAC?": "1",
+            "TRAC1:TYPE?": "WRIT",
+            "TRAC1:UPD?": "1",
+            "SWE:POIN?": "1001",
+            "SYST:ERR?": '0,"No Error"',
+            "CALC:MARK1:X?": repr(self.center_frequency_hz),
+        }.get(command, "-30.0")
 
     def close(self):
         self.closed = True
@@ -397,13 +416,15 @@ class MultiSupplyConnectionTests(unittest.TestCase):
             self.assertTrue(resource.closed)
 
     def test_two_stages_reuse_the_same_visa_resources(self):
-        """成功阶段结算后端口保留：连续两个阶段不再打开任何 VISA 资源。"""
+        """成功阶段结算后端口保留：跨阶段不重新打开资源或配置带宽。"""
         manager = _FakeResourceManager()
         with _ConfigFile(_two_supply_config()) as path, _PatchedManager(manager):
             port = create_measurement_port(path, mode="hardware")
             opened = list(manager.opened_addresses)
+            spectrum = manager.resource(SPECTRUM)
+            self.assertEqual(spectrum.commands, [("query", "*IDN?"), *BANDWIDTH_OPERATIONS])
 
-            for _stage in range(2):
+            for _stage in range(3):
                 port.begin_stage()
                 port.setup_driver_amplifier_power()
                 port.setup_dut_power()
@@ -419,6 +440,15 @@ class MultiSupplyConnectionTests(unittest.TestCase):
                 port.power_off_sequence()
                 port.end_stage()
 
+            # 三个阶段既不写入也不回读带宽；span 不会重置已锁定的带宽。
+            self.assertEqual(
+                [
+                    (kind, command) for kind, command in spectrum.commands
+                    if command.startswith("BAND:")
+                ],
+                BANDWIDTH_OPERATIONS,
+            )
+            self.assertEqual(spectrum.bandwidth.hz, {"BAND:RES": 1e6, "BAND:VID": 300e3})
             self.assertEqual(manager.opened_addresses, opened)
             self.assertFalse(
                 any(resource.closed for resource in manager.resources),
@@ -488,7 +518,8 @@ class MultiSupplyConnectionTests(unittest.TestCase):
                 identity=(
                     "RIGOL TECHNOLOGIES,DP832A,DP8B214901519,00.01.16"
                     if address == SUPPLY_A
-                    else "RIGOL TECHNOLOGIES,DP832A,DP8B174700950,00.01.14"
+                    else "RIGOL TECHNOLOGIES,DP832A,DP8B174700950,00.01.14" if address == SUPPLY_B
+                    else None
                 ),
             )
         )

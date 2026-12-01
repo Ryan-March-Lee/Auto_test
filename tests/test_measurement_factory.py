@@ -17,6 +17,7 @@ from instrument.measurement_factory import create_measurement_port, _VisaSession
 from instrument.power_control import PowerGroupPlan
 from instrument.ports import PowerSupplyPort
 from instrument.simulation import SimulatedSignalGenerator, SimulatedSpectrumAnalyzer, SimulatedPowerSupply
+from tests.support.spectrum_bandwidth import BANDWIDTH_OPERATIONS, SPECTRUM_IDENTITY, BandwidthState
 
 
 def _plan(*routes, delay=0.0):
@@ -102,6 +103,12 @@ class MeasurementFactoryTests(unittest.TestCase):
             with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
                 port = create_measurement_port(str(path), mode="hardware")
             self.assertEqual(manager.opened_addresses, ["SG", "SA", "PS"])
+            # 装配完成即下发默认带宽并回读确认：三个阶段沿用同一台频谱仪，设一次即可。
+            spectrum = manager.resources[1]
+            self.assertEqual(
+                spectrum.commands,
+                [("query", "*IDN?"), *BANDWIDTH_OPERATIONS],
+            )
             port.set_frequency(2.3)
             port.set_span(10)
             port.measure_power_with_average()
@@ -365,12 +372,38 @@ class _FakeResource:
         self.timeout = None
         self.closed = False
         self.commands = []
+        self.center_frequency_hz = 0.0
+        # 频谱仪的带宽持续状态：装配时下发一次，之后一直继承（与真机一致）。
+        self.bandwidth = BandwidthState()
 
     def write(self, command):
         self.commands.append(("write", command))
+        if command.startswith("FREQ:CENT "):
+            self.center_frequency_hz = float(command.split(" ", 1)[1])
+        self.bandwidth.write(command)
+
+    def bandwidth_response(self, command):
+        return self.bandwidth.query(command)
+
+    def sweep_response(self, command):
+        return {
+            "*OPC?": "1",
+            "INIT:CONT?": "0",
+            "CALC:MARK1:TRAC?": "1",
+            "TRAC1:TYPE?": "WRIT",
+            "TRAC1:UPD?": "1",
+            "SWE:POIN?": "1001",
+            "SYST:ERR?": '0,"No Error"',
+            "CALC:MARK1:X?": repr(self.center_frequency_hz),
+        }.get(command, "-30.0")
 
     def query(self, command):
         self.commands.append(("query", command))
+        bandwidth = self.bandwidth_response(command)
+        if bandwidth is not None:
+            return bandwidth
+        if command == "*IDN?" and self.address == "SA":
+            return SPECTRUM_IDENTITY
         if command == "*IDN?" and self.address.startswith("PS"):
             return "RIGOL TECHNOLOGIES,DP832A,TEST,1.0"
         if command.startswith("OUTP?") and self.address.startswith("PS"):
@@ -379,7 +412,7 @@ class _FakeResource:
             return "2.8"
         if command == ":MEASure:CURRent? CH2":
             return "1.0"
-        return "-30.0"
+        return self.sweep_response(command)
 
     def close(self):
         self.closed = True
@@ -431,11 +464,16 @@ class _DiscoveryResourceManager(_FakeResourceManager):
 class _DiscoveryResource(_FakeResource):
     def query(self, command):
         self.commands.append(("query", command))
+        bandwidth = self.bandwidth_response(command)
+        if bandwidth is not None:
+            return bandwidth
         if command == "*IDN?":
+            if self.address == "SA":
+                return SPECTRUM_IDENTITY
             return "RIGOL TECHNOLOGIES,DP832A,TEST,1.0" if self.address.startswith("PS-") else "TEST,DEVICE,1,1"
         if command.startswith("OUTP?"):
             return "OFF"
-        return "-30.0"
+        return self.sweep_response(command)
 
 
 class _IdentityFailingManager(_FakeResourceManager):
@@ -450,22 +488,33 @@ class _IdentityFailingManager(_FakeResourceManager):
 
 class _IdentityFailingResource(_FakeResource):
     def query(self, command):
-        if command == "*IDN?":
+        if command == "*IDN?" and self.address.startswith("PS"):
             raise errors.VisaIOError(constants.StatusCode.error_timeout)
         return super().query(command)
 
 
 class _WrongModelManager(_FakeResourceManager):
+    def __init__(self, wrong_address):
+        super().__init__()
+        self.wrong_address = wrong_address
+
     def open_resource(self, address):
         self.opened_addresses.append(address)
-        resource = _WrongModelResource(address)
+        resource = _WrongModelResource(address, self.wrong_address)
         self.resources.append(resource)
         return resource
 
 
 class _WrongModelResource(_FakeResource):
+    def __init__(self, address, wrong_address):
+        super().__init__(address)
+        self.wrong_address = wrong_address
+
     def query(self, command):
-        if command == "*IDN?" and self.address == "PS":
+        if command == "*IDN?" and self.address == self.wrong_address:
+            self.commands.append(("query", command))
+            if self.address == "SA":
+                return "KEYSIGHT TECHNOLOGIES,N9020A,TEST,1.0"
             return "KEYSIGHT TECHNOLOGIES,E3631A,0,1.0"
         return super().query(command)
 
@@ -534,7 +583,7 @@ class ConnectionErrorClassificationTests(unittest.TestCase):
         self.assertTrue(all(resource.closed for resource in manager.resources))
 
     def test_wrong_power_supply_model_is_reported_as_capability_error(self):
-        manager = _WrongModelManager()
+        manager = _WrongModelManager("PS")
         with tempfile.TemporaryDirectory() as directory:
             path = _hardware_config_path(directory)
             with patch(
@@ -545,6 +594,18 @@ class ConnectionErrorClassificationTests(unittest.TestCase):
 
         self.assertIs(raised.exception.category, ErrorCategory.CAPABILITY)
         self.assertIn("DP832A", str(raised.exception))
+        self.assertTrue(manager.closed)
+
+    def test_wrong_spectrum_model_is_rejected_before_any_bandwidth_write(self):
+        manager = _WrongModelManager("SA")
+        with tempfile.TemporaryDirectory() as directory:
+            path = _hardware_config_path(directory)
+            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+                with self.assertRaises(DeviceCapabilityError):
+                    create_measurement_port(path, mode="hardware")
+        self.assertEqual(manager.resources[1].commands, [("query", "*IDN?")])
+        self.assertEqual(manager.opened_addresses, ["SG", "SA"])
+        self.assertTrue(all(resource.closed for resource in manager.resources))
         self.assertTrue(manager.closed)
 
 

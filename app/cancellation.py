@@ -58,6 +58,11 @@ class CancellationToken:
     def request_stop(self, *, reason: str | None = None) -> None:
         self.cancel(CancellationMode.STOP, reason=reason)
 
+    def wait(self, timeout: float) -> None:
+        """等待指定秒数，停止请求会立即唤醒并抛出取消异常。"""
+        self._event.wait(timeout)
+        self.raise_if_cancelled()
+
     def raise_if_cancelled(self) -> None:
         if self.is_cancelled:
             raise MeasurementCancelled(self.mode or CancellationMode.STOP, self.reason)

@@ -19,6 +19,10 @@ from application.dto import (
     generate_measurement_id,
 )
 from application.measurements.services import DriverPowerMappingService
+from application.measurements.timing import (
+    DEFAULT_DRIVER_MAPPING_SETTLE_DELAY_S,
+    settle_delay_from_config,
+)
 from application.dto.calibration_inputs import CalibrationInputSource
 from application.dto.measurement_results import MeasurementType
 from application.inputs.explicit_stage_input import (
@@ -54,6 +58,11 @@ class DriverPowerMappingUseCase:
         self.request = request
         if request.measurement_port is None:
             raise ValueError("DriverPowerMappingUseCase 必须由应用组装层注入 measurement_port")
+        settle_delay_s = settle_delay_from_config(
+            request.configuration,
+            default=DEFAULT_DRIVER_MAPPING_SETTLE_DELAY_S,
+            stage="驱动映射",
+        )
         self.config = _service_config(request.configuration)
         self.inst_ctrl = request.measurement_port
         self.owns_measurement_port = bool(
@@ -85,7 +94,7 @@ class DriverPowerMappingUseCase:
         self._calibration_sources: list[CalibrationInputSource] = []
         self.loss_data = self._load_loss_data()
         self._record_calibration_sources()
-        self.sleep_fn = sleep_fn or time.sleep
+        self.sleep_fn = time.sleep if sleep_fn is None else sleep_fn
         self._token = request.cancellation_token or CancellationToken()
         self._service = DriverPowerMappingService(
             self.config,
@@ -96,7 +105,7 @@ class DriverPowerMappingUseCase:
             event_sink=request.event_sink,
             cancellation_token=self._token,
             sleep_fn=self.sleep_fn,
-            settle_delay_s=3.0,
+            settle_delay_s=settle_delay_s,
             owns_measurement_port=self.owns_measurement_port,
         )
         self.last_result: MeasurementResult | None = None

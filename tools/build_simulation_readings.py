@@ -4,7 +4,7 @@ r"""从 Mock 场景与打包正式结果反算原始读数，生成 ``mock_data/
 这里生成的是**频谱仪会返回的原始 dBm**，不是补偿后的结果：
 
 ```text
-线损      raw_dbm = -total_path（服务执行 abs(0 - value)）
+    线损      raw_dbm = -total_path（服务把 0 dBm 激励减去读数得到路径损耗，路径不含衰减器）
 驱动映射  raw     = driver_output_power - (attenuator + cable2)
 主功放    raw     = output_power_dut   - (cable4 + attenuator + cable2)
 ```
@@ -192,7 +192,11 @@ def _cable_loss_totals(result: Any) -> dict[Frequency, tuple[float, float]]:
 def _loss_inputs(
     scenario: MockScenario, *, mock_paths: MockDataPathService
 ) -> tuple[CableLossTable, Decibels]:
-    """读取场景引用的打包线损结果与衰减器，构造补偿输入。"""
+    """读取线损表，并从当前场景配置取得下游补偿所需的衰减器。
+
+    线损阶段本身不使用衰减器；驱动映射和主功放阶段仍可能在频谱仪路径中
+    使用衰减器，因此它们的补偿值必须来自各自的场景配置，而不是线损结果。
+    """
     reference = scenario.source_config.cable_loss_result
     if reference is None:
         raise ConfigurationError(
@@ -210,14 +214,6 @@ def _loss_inputs(
         }
     )
     attenuator = Decibels(float(scenario.source_config.attenuator_db))
-    if result.attenuator_value is None:
-        raise ConfigurationError(f"打包线损结果 {path.name} 缺少 attenuator_value")
-    _require_close(
-        float(result.attenuator_value),
-        attenuator.db,
-        label=f"打包线损结果 {path.name} 的衰减器",
-        tolerance=SCENARIO_TOLERANCE,
-    )
     return table, attenuator
 
 

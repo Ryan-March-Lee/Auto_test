@@ -52,6 +52,12 @@ from application.dto.amplifier_inputs import (
 )
 from application.dto.measurement_results import DriverMappingInput
 from application.measurements.driver_target_grid import require_driver_target_grid
+from application.measurements.timing import (
+    DEFAULT_AMPLIFIER_SETTLE_DELAY_S,
+    DEFAULT_CABLE_LOSS_SETTLE_DELAY_S,
+    DEFAULT_DRIVER_MAPPING_SETTLE_DELAY_S,
+    settle_delay_seconds,
+)
 from domain.measurement.calculations import (
     calculate_cable_losses,
     calculate_path1_cable_losses,
@@ -97,6 +103,15 @@ _SIGNAL_SOURCE_POWER_EPSILON_DB = 1e-9
 DRIVER_MAPPING_SOURCE_MIN_DBM = SIGNAL_SOURCE_POWER_MIN_DBM
 DRIVER_MAPPING_SOURCE_MAX_DBM = SIGNAL_SOURCE_POWER_MAX_DBM
 _DRIVER_MAPPING_SOURCE_EPSILON_DB = _SIGNAL_SOURCE_POWER_EPSILON_DB
+
+# 线损阶段的读数有效性边界（dB）。
+#
+# 线损阶段固定以 0 dBm 驱动无源链路：路径损耗只可能让读数下降。读数高于
+# ``+CABLE_LOSS_GAIN_TOLERANCE_DB`` 说明链路里出现了增益（接线错误、仪器内部
+# 前置放大等），低于 ``-CABLE_LOSS_MAX_LOSS_DB`` 说明根本没有信号（噪声地板，
+# 现场实测 -85…-102 dBm）。两种情形都不再按“损耗”计算，直接报错。
+CABLE_LOSS_GAIN_TOLERANCE_DB = 1.0
+CABLE_LOSS_MAX_LOSS_DB = 80.0
 
 
 class DriverMappingError(MeasurementError):
@@ -180,6 +195,10 @@ def _require_event_sink(sink: EventSink | None) -> EventSink | None:
     return sink
 
 
+_SYSTEM_SLEEP = time.sleep
+_LEGACY_CANCELLATION_POLL_S = 0.1
+
+
 def _require_sleep_fn(sleep: Callable[[float], None] | None) -> Callable[[float], None]:
     if sleep is None:
         return time.sleep
@@ -232,6 +251,40 @@ def _config_number(config: Mapping[str, Any], key: str, label: str) -> float:
     if not math.isfinite(number):
         raise ValueError(f"驱动映射配置的{label}必须是有限数值: {key}={value!r}")
     return number
+
+
+def _cable_loss_from_reading(raw: float, frequency: float) -> float:
+    """把 0 dBm 激励下的频谱仪读数换算成该频点的路径损耗（dB）。
+
+    线损阶段是**无源**拓扑，读数合法性由两条边界表达：
+
+    - 低于 ``-CABLE_LOSS_MAX_LOSS_DB``：链路已经没有可确认的信号（噪声地板、
+      RF 未真正打开、频谱仪停在上一条旧轨迹），不能当成一个巨大的损耗；
+    - 高于 ``+CABLE_LOSS_GAIN_TOLERANCE_DB``：链路出现了增益，说明接线或仪器配置
+      与无源假设不符。
+
+    两种情况都抛 :class:`MeasurementError`，错误文本带上频点、原始读数与判据，
+    现场据此检查接线或 RF 通路；不再用 ``abs(0 - value)`` 把任意读数伪装成损耗。
+    """
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise MeasurementError(f"线损读数必须是数值，收到 {type(raw).__name__}")
+    value = float(raw)
+    if not math.isfinite(value):
+        raise MeasurementError(f"线损读数必须是有限数值，收到 {raw!r}")
+    loss = 0.0 - value
+    if loss > CABLE_LOSS_MAX_LOSS_DB:
+        raise MeasurementError(
+            f"{frequency:g} GHz 线损读数 {value:g} dBm 低于有效下限："
+            f"路径损耗 {loss:g} dB 超过 {CABLE_LOSS_MAX_LOSS_DB:g} dB 上限；"
+            "该频点没有可确认的信号（请检查信号源 RF 输出、频谱仪扫描状态与接线）"
+        )
+    if loss < -CABLE_LOSS_GAIN_TOLERANCE_DB:
+        raise MeasurementError(
+            f"{frequency:g} GHz 线损读数 {value:g} dBm 高于 0 dBm 激励："
+            f"链路出现 {(-loss):g} dB 增益；线损阶段要求无源链路，"
+            "请检查接线与频谱仪内部前置放大"
+        )
+    return loss
 
 
 def _power_scan_schedule(config: Mapping[str, Any]) -> PowerScanSchedule:
@@ -312,20 +365,22 @@ class _Service:
     """
 
     measurement_type = "measurement"
+    default_settle_delay_s: float
 
     def __init__(self, config: Any, instrument: MeasurementInstrumentPort, *, run_id: str,
                  safety_cleanup: SafetyCleanupPort,
                  event_sink: EventSink | None = None, cancellation_token: CancellationToken | None = None,
                  result_repository: ResultRepository | Callable[[Any], Any] | None = None,
                  sleep_fn: Callable[[float], None] | None = None,
-                 settle_delay_s: float = 5.0,
+                 settle_delay_s: float,
                  owns_measurement_port: bool = True):
         if not isinstance(run_id, str) or not run_id.strip():
             raise ValueError("测量服务必须提供有效运行 ID")
         if isinstance(settle_delay_s, bool) or not isinstance(settle_delay_s, (int, float)):
             raise TypeError("settle_delay_s 必须是数值")
-        if not math.isfinite(settle_delay_s) or settle_delay_s < 0:
-            raise ValueError("settle_delay_s 必须是有限非负数")
+        self.settle_delay_s = settle_delay_seconds(
+            settle_delay_s, default=self.default_settle_delay_s, stage=self.measurement_type
+        )
         if cancellation_token is not None and not callable(
             getattr(cancellation_token, "raise_if_cancelled", None)
         ):
@@ -347,7 +402,6 @@ class _Service:
         self.result_repository = result_repository
         self._save_result = _require_result_saver(result_repository)
         self.sleep_fn = _require_sleep_fn(sleep_fn)
-        self.settle_delay_s = settle_delay_s
         self.owns_measurement_port = owns_measurement_port
         self.last_cleanup_record: CleanupRecord | None = None
 
@@ -358,6 +412,22 @@ class _Service:
 
     def _check_cancelled(self) -> None:
         self.cancellation_token.raise_if_cancelled()
+
+    def _wait_or_cancel(self, seconds: float) -> None:
+        """等待稳定，并在返回到采样前再次检查停止请求。"""
+        self._check_cancelled()
+        if self.sleep_fn is not _SYSTEM_SLEEP:
+            # 仿真倍率与测试时钟以整次等待为单位，不按真实时间重复调用。
+            self.sleep_fn(seconds)
+        elif isinstance(self.cancellation_token, CancellationToken):
+            self.cancellation_token.wait(seconds)
+        else:
+            # 兼容仅提供 raise_if_cancelled() 的旧注入令牌。
+            deadline = time.monotonic() + seconds
+            while (remaining := deadline - time.monotonic()) > 0:
+                _SYSTEM_SLEEP(min(remaining, _LEGACY_CANCELLATION_POLL_S))
+                self._check_cancelled()
+        self._check_cancelled()
 
     def _message(self, message: str) -> None:
         _publish(self.event_sink, MessageEvent(self.run_id, message=message))
@@ -385,13 +455,31 @@ class _Service:
 
 
 class CableLossService(_Service):
-    """Measure both cable paths and apply the single cable-loss calculation."""
+    """Measure both cable paths and apply the single cable-loss calculation.
+
+    线损读数的两个前提：
+
+    - **时序**：先把频谱仪配置到本次频点，再打开信号源 RF。连续扫描模式下，中心
+      频率/span 的写入会在仪器内部触发新一轮扫描；若 RF 已经打开而轨迹还在旧频点，
+      marker 会先在旧轨迹上搜峰值，读到的是噪声地板而不是本次频点的信号。
+    - **有效性**：源功率固定为 0 dBm、链路是无源拓扑，因此读数必须落在
+      ``[-CABLE_LOSS_MAX_LOSS_DB, +CABLE_LOSS_GAIN_TOLERANCE_DB]`` dBm 内。超出
+      该范围说明没有信号或不满足无源假设，直接报错，不再用 ``abs()`` 把任意读数
+      伪装成一个正的“损耗”。
+
+    RF 打开到读数之间的等待由 ``settle_delay_s`` 决定（默认 1 s，可由配置的
+    ``other_parameters.settle_delay_s`` 覆盖）。
+    """
 
     measurement_type = "cable_loss"
 
+    #: 没有配置时每个频点在 RF 打开后、读数之前的稳定时间（秒）。配置里的
+    #: ``other_parameters.settle_delay_s`` 会覆盖它；这里保留历史节奏（1 秒/点）。
+    default_settle_delay_s = DEFAULT_CABLE_LOSS_SETTLE_DELAY_S
+
     def __init__(self, config: Mapping[str, Any], instrument: MeasurementInstrumentPort, **kwargs: Any):
+        kwargs.setdefault("settle_delay_s", self.default_settle_delay_s)
         super().__init__(_mapping_config(config), instrument, **kwargs)
-        self.attenuator_value = Decibels.parse(config["attenuator"]["type"])
         self._path1_losses: dict[float, float] = {}
         self._path2_losses: dict[float, float] = {}
 
@@ -399,13 +487,14 @@ class CableLossService(_Service):
         self._check_cancelled()
         self.inst_ctrl.set_frequency(frequency)
         self.inst_ctrl.set_power(0)
+        # 先配置频谱仪再开 RF：配置触发的重新扫描必须发生在信号到达之前。
+        self.inst_ctrl.set_center_frequency(frequency)
+        self.inst_ctrl.set_span(10)
         self.inst_ctrl.rf_output_on()
         try:
-            self.inst_ctrl.set_center_frequency(frequency)
-            self.inst_ctrl.set_span(10)
-            value = self.inst_ctrl.measure_power_with_average()
-            self.sleep_fn(1)
-            return abs(0 - value)
+            self._wait_or_cancel(self.settle_delay_s)
+            raw = self.inst_ctrl.measure_power_with_average()
+            return _cable_loss_from_reading(raw, frequency)
         finally:
             self.inst_ctrl.rf_output_off()
 
@@ -428,7 +517,6 @@ class CableLossService(_Service):
                 frequency: calculate_cable_losses(
                     Decibels(self._path1_losses[frequency.ghz]),
                     Decibels(self._path2_losses[frequency.ghz]),
-                    self.attenuator_value,
                 )
                 for frequency in frequencies
                 if frequency.ghz in self._path1_losses
@@ -436,7 +524,6 @@ class CableLossService(_Service):
             }
         )
         return {
-            "attenuator_value": self.attenuator_value.db,
             "cable_losses": losses.to_document(),
         }
 
@@ -461,7 +548,6 @@ class CableLossService(_Service):
                     # 不发占位 0，缺项让页面显示“等待数据”。
                     profile = calculate_path1_cable_losses(
                         Decibels(path1[frequency.ghz]),
-                        self.attenuator_value,
                     )
                     _publish(
                         self.event_sink,
@@ -490,7 +576,6 @@ class CableLossService(_Service):
                 profile = calculate_cable_losses(
                     Decibels(path1[frequency.ghz]),
                     Decibels(path2[frequency.ghz]),
-                    self.attenuator_value,
                 )
                 _publish(
                     self.event_sink,
@@ -512,13 +597,11 @@ class CableLossService(_Service):
                     frequency: calculate_cable_losses(
                         Decibels(path1[frequency.ghz]),
                         Decibels(path2[frequency.ghz]),
-                        self.attenuator_value,
                     )
                     for frequency in frequencies
                 }
             )
-            result = {"attenuator_value": self.attenuator_value.db,
-                      "cable_losses": losses.to_document()}
+            result = {"cable_losses": losses.to_document()}
             self._save(result)
             self._progress(1.0, "complete")
             return result
@@ -550,9 +633,11 @@ class DriverPowerMappingService(_Service):
     """
 
     measurement_type = "driver_power_mapping"
+    default_settle_delay_s = DEFAULT_DRIVER_MAPPING_SETTLE_DELAY_S
 
     def __init__(self, config: Mapping[str, Any], instrument: MeasurementInstrumentPort,
                  loss_data: Mapping[str, Any], **kwargs: Any):
+        kwargs.setdefault("settle_delay_s", self.default_settle_delay_s)
         super().__init__(_mapping_config(config), instrument, **kwargs)
         # 输入文档在构造阶段收敛为值对象：缺失频率、未知字段或非数值在硬件动作前失败。
         # 服务只保留解析后的表，不再同时持有原始文档副本。
@@ -755,7 +840,7 @@ class DriverPowerMappingService(_Service):
         self._check_cancelled()
         source = PowerDbm(source_power)
         self.inst_ctrl.set_power(source.dbm)
-        self.sleep_fn(self.settle_delay_s)
+        self._wait_or_cancel(self.settle_delay_s)
         raw = self.inst_ctrl.measure_power_with_average()
         output = compensate_driver_output_power(
             PowerDbm(raw),
@@ -1001,6 +1086,7 @@ class AmplifierMeasurementService(_Service):
     """
 
     measurement_type = "amplifier_measurement"
+    default_settle_delay_s = DEFAULT_AMPLIFIER_SETTLE_DELAY_S
 
     def __init__(self, inputs: AmplifierMeasurementInputs, instrument: MeasurementInstrumentPort,
                  loss_data: Mapping[str, Any],
@@ -1020,6 +1106,7 @@ class AmplifierMeasurementService(_Service):
                 "效率计算读取这些物理通道的电压/电流并求和"
             )
         self.inputs = inputs
+        kwargs.setdefault("settle_delay_s", self.default_settle_delay_s)
         super().__init__(inputs, instrument, **kwargs)
         # 校准输入在构造阶段收敛为值对象，缺字段或错误单位不会等到扫描中途才暴露；
         # 服务只保留解析后的表，不再同时持有原始文档副本。
@@ -1175,7 +1262,7 @@ class AmplifierMeasurementService(_Service):
                     frequency_complete = False
                     break
                 self.inst_ctrl.set_power(sg_power.dbm)
-                self.sleep_fn(self.settle_delay_s)
+                self._wait_or_cancel(self.settle_delay_s)
                 raw = self.inst_ctrl.measure_power_with_average()
                 output = compensate_amplifier_output_power(
                     PowerDbm(raw),
@@ -1257,11 +1344,12 @@ class AmplifierMeasurementService(_Service):
     def run(self) -> dict[str, Any]:
         results = self._results
         try:
+            self._check_cancelled()
             if self.inputs.driver_enabled:
                 self.inst_ctrl.setup_driver_amplifier_power()
             self.inst_ctrl.setup_dut_power()
             self.inst_ctrl.power_on_sequence()
-            self.sleep_fn(2)
+            self._wait_or_cancel(2)
             frequencies = tuple(self.inputs.frequencies)
             for frequency_index, frequency in enumerate(frequencies):
                 self._check_cancelled()

@@ -465,7 +465,7 @@ class DrainEfficiencyTests(unittest.TestCase):
         self.assertEqual(first_operations, expected_order)
         self.assertEqual(second_operations, expected_order)
         # 上电后的稳定等待与每个扫描点的稳定延时都不随漏极变化。
-        self.assertEqual(first_sleeps, [2, 5.0])
+        self.assertEqual(first_sleeps, [2, 3.0])
         self.assertEqual(first_sleeps, second_sleeps)
 
     def test_service_rejects_inputs_without_a_drain(self):

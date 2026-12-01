@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app.gui_runtime import (
     _preflight_amplifier_inputs,
@@ -1093,6 +1093,18 @@ class GuiRuntimePreparationTests(unittest.TestCase):
                 prepare_configuration(str(path))
         finally:
             directory.cleanup()
+
+    def test_preparation_rejects_invalid_settle_delay_before_creating_run(self):
+        directory, path = self._write_fully_valid_config()
+        self.addCleanup(directory.cleanup)
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["test_plan"]["other_parameters"]["settle_delay_s"] = None
+        path.write_text(json.dumps(config), encoding="utf-8")
+
+        repository = Mock(spec=["create_run"])
+        with self.assertRaisesRegex(ValueError, r"other_parameters\.settle_delay_s"):
+            prepare_configuration(str(path), run_repository=repository)
+        repository.create_run.assert_not_called()
 
     def test_legacy_preparation_switches_are_removed(self):
         """旧的 ``run_contract`` / ``operation`` 兼容快照开关必须明确失败。"""

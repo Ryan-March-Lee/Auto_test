@@ -19,6 +19,10 @@ from application.dto import (
     generate_measurement_id,
 )
 from application.measurements.services import CableLossService
+from application.measurements.timing import (
+    DEFAULT_CABLE_LOSS_SETTLE_DELAY_S,
+    settle_delay_from_config,
+)
 from application.ports.measurement_session import CleanupRecord, SafetyCleanupError
 from application.ports.stage_result_repository import MeasurementStage
 from application.run_stages import StageResultNotRecorded
@@ -54,6 +58,11 @@ class CableLossUseCase:
         self.request = request
         if request.measurement_port is None:
             raise ValueError("CableLossUseCase 必须由应用组装层注入 measurement_port")
+        settle_delay_s = settle_delay_from_config(
+            request.configuration,
+            default=DEFAULT_CABLE_LOSS_SETTLE_DELAY_S,
+            stage="线损",
+        )
         self.config = _service_config(request.configuration)
         self.inst_ctrl = request.measurement_port
         self.owns_measurement_port = bool(
@@ -81,7 +90,7 @@ class CableLossUseCase:
         # 阶段成功提交后的自动归档入口；组装层总是注入。
         self.archival_service = request.archival_service
         self.last_archival_outcome: ArchivalOutcome | None = None
-        self.sleep_fn = sleep_fn or time.sleep
+        self.sleep_fn = time.sleep if sleep_fn is None else sleep_fn
         self._token = request.cancellation_token or CancellationToken()
         self._service = CableLossService(
             self.config,
@@ -91,6 +100,7 @@ class CableLossUseCase:
             event_sink=request.event_sink,
             cancellation_token=self._token,
             sleep_fn=self.sleep_fn,
+            settle_delay_s=settle_delay_s,
             owns_measurement_port=self.owns_measurement_port,
         )
         self._waiting_for_path2 = False
@@ -338,8 +348,6 @@ def _service_config(configuration: Any) -> Mapping[str, Any]:
     if isinstance(configuration, Mapping):
         return configuration
     plan = configuration.test_plan
-    attenuator = plan.attenuator_value
     return {
         "test_frequencies": list(plan.frequencies),
-        "attenuator": {"type": f"{attenuator}dB"},
     }

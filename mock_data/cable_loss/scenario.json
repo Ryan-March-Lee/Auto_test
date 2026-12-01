@@ -3,7 +3,7 @@
     "kind": "measurement_mock_scenario",
     "measurement_type": "cable_loss",
     "title": "线损测量 · Mock 回放",
-    "description": "按 config.mock.json（保存的 Mock 配置）的 11 个频点与 40 dB 衰减器回放一次正常的两路径线损测量。",
+    "description": "按 config.mock.json（保存的 Mock 配置）的 11 个频点回放一次不带衰减器的两路径线损测量。",
     "source_config": {
         "template": "config.mock.json",
         "copied_from": "test_results/configurations/Mock_20261114_1020/Mock.json",
@@ -63,11 +63,11 @@
                     "payload": {
                         "frequency": 1.0,
                         "path": 1,
-                        "path1_loss": 41.842,
+                        "path1_loss": 1.842,
                         "cable_losses": {
                             "cable1": 0.921,
                             "cable2": 0.921,
-                            "total_path1": 41.842
+                            "total_path1": 1.842
                         }
                     }
                 },
@@ -83,11 +83,11 @@
                     "payload": {
                         "frequency": 1.1,
                         "path": 1,
-                        "path1_loss": 41.888,
+                        "path1_loss": 1.888,
                         "cable_losses": {
                             "cable1": 0.944,
                             "cable2": 0.944,
-                            "total_path1": 41.888
+                            "total_path1": 1.888
                         }
                     }
                 },
@@ -103,11 +103,11 @@
                     "payload": {
                         "frequency": 1.2,
                         "path": 1,
-                        "path1_loss": 41.936,
+                        "path1_loss": 1.936,
                         "cable_losses": {
                             "cable1": 0.968,
                             "cable2": 0.968,
-                            "total_path1": 41.936
+                            "total_path1": 1.936
                         }
                     }
                 },
@@ -123,11 +123,11 @@
                     "payload": {
                         "frequency": 1.3,
                         "path": 1,
-                        "path1_loss": 41.986,
+                        "path1_loss": 1.986,
                         "cable_losses": {
                             "cable1": 0.993,
                             "cable2": 0.993,
-                            "total_path1": 41.986
+                            "total_path1": 1.986
                         }
                     }
                 },
@@ -143,11 +143,11 @@
                     "payload": {
                         "frequency": 1.4,
                         "path": 1,
-                        "path1_loss": 42.038,
+                        "path1_loss": 2.038,
                         "cable_losses": {
                             "cable1": 1.019,
                             "cable2": 1.019,
-                            "total_path1": 42.038
+                            "total_path1": 2.038
                         }
                     }
                 },
@@ -163,11 +163,11 @@
                     "payload": {
                         "frequency": 1.5,
                         "path": 1,
-                        "path1_loss": 42.092,
+                        "path1_loss": 2.092,
                         "cable_losses": {
                             "cable1": 1.046,
                             "cable2": 1.046,
-                            "total_path1": 42.092
+                            "total_path1": 2.092
                         }
                     }
                 },
@@ -183,11 +183,11 @@
                     "payload": {
                         "frequency": 1.6,
                         "path": 1,
-                        "path1_loss": 42.148,
+                        "path1_loss": 2.148,
                         "cable_losses": {
                             "cable1": 1.074,
                             "cable2": 1.074,
-                            "total_path1": 42.148
+                            "total_path1": 2.148
                         }
                     }
                 },
@@ -203,11 +203,11 @@
                     "payload": {
                         "frequency": 1.7,
                         "path": 1,
-                        "path1_loss": 42.206,
+                        "path1_loss": 2.206,
                         "cable_losses": {
                             "cable1": 1.103,
                             "cable2": 1.103,
-                            "total_path1": 42.206
+                            "total_path1": 2.206
                         }
                     }
                 },
@@ -223,11 +223,11 @@
                     "payload": {
                         "frequency": 1.8,
                         "path": 1,
-                        "path1_loss": 42.266,
+                        "path1_loss": 2.266,
                         "cable_losses": {
                             "cable1": 1.133,
                             "cable2": 1.133,
-                            "total_path1": 42.266
+                            "total_path1": 2.266
                         }
                     }
                 },
@@ -243,11 +243,11 @@
                     "payload": {
                         "frequency": 1.9,
                         "path": 1,
-                        "path1_loss": 42.328,
+                        "path1_loss": 2.328,
                         "cable_losses": {
                             "cable1": 1.164,
                             "cable2": 1.164,
-                            "total_path1": 42.328
+                            "total_path1": 2.328
                         }
                     }
                 },
@@ -263,11 +263,11 @@
                     "payload": {
                         "frequency": 2.0,
                         "path": 1,
-                        "path1_loss": 42.392,
+                        "path1_loss": 2.392,
                         "cable_losses": {
                             "cable1": 1.196,
                             "cable2": 1.196,
-                            "total_path1": 42.392
+                            "total_path1": 2.392
                         }
                     }
                 },
@@ -297,16 +297,16 @@
                     "payload": {
                         "frequency": 1.0,
                         "path": 2,
-                        "path1_loss": 41.842,
+                        "path1_loss": 1.842,
                         "cable_losses": {
                             "cable1": 0.921,
                             "cable2": 0.921,
                             "cable3": 0.788,
                             "cable4": 0.788,
-                            "total_path1": 41.842,
-                            "total_path2": 43.418
+                            "total_path1": 1.842,
+                            "total_path2": 3.418
                         },
-                        "path2_loss": 43.418
+                        "path2_loss": 3.418
                     }
                 },
                 {
@@ -321,16 +321,16 @@
                     "payload": {
                         "frequency": 1.1,
                         "path": 2,
-                        "path1_loss": 41.888,
+                        "path1_loss": 1.888,
                         "cable_losses": {
                             "cable1": 0.944,
                             "cable2": 0.944,
                             "cable3": 0.801,
                             "cable4": 0.801,
-                            "total_path1": 41.888,
-                            "total_path2": 43.49
+                            "total_path1": 1.888,
+                            "total_path2": 3.49
                         },
-                        "path2_loss": 43.49
+                        "path2_loss": 3.49
                     }
                 },
                 {
@@ -345,16 +345,16 @@
                     "payload": {
                         "frequency": 1.2,
                         "path": 2,
-                        "path1_loss": 41.936,
+                        "path1_loss": 1.936,
                         "cable_losses": {
                             "cable1": 0.968,
                             "cable2": 0.968,
                             "cable3": 0.815,
                             "cable4": 0.815,
-                            "total_path1": 41.936,
-                            "total_path2": 43.566
+                            "total_path1": 1.936,
+                            "total_path2": 3.566
                         },
-                        "path2_loss": 43.566
+                        "path2_loss": 3.566
                     }
                 },
                 {
@@ -369,16 +369,16 @@
                     "payload": {
                         "frequency": 1.3,
                         "path": 2,
-                        "path1_loss": 41.986,
+                        "path1_loss": 1.986,
                         "cable_losses": {
                             "cable1": 0.993,
                             "cable2": 0.993,
                             "cable3": 0.829,
                             "cable4": 0.829,
-                            "total_path1": 41.986,
-                            "total_path2": 43.644
+                            "total_path1": 1.986,
+                            "total_path2": 3.644
                         },
-                        "path2_loss": 43.644
+                        "path2_loss": 3.644
                     }
                 },
                 {
@@ -393,16 +393,16 @@
                     "payload": {
                         "frequency": 1.4,
                         "path": 2,
-                        "path1_loss": 42.038,
+                        "path1_loss": 2.038,
                         "cable_losses": {
                             "cable1": 1.019,
                             "cable2": 1.019,
                             "cable3": 0.844,
                             "cable4": 0.844,
-                            "total_path1": 42.038,
-                            "total_path2": 43.726
+                            "total_path1": 2.038,
+                            "total_path2": 3.726
                         },
-                        "path2_loss": 43.726
+                        "path2_loss": 3.726
                     }
                 },
                 {
@@ -417,16 +417,16 @@
                     "payload": {
                         "frequency": 1.5,
                         "path": 2,
-                        "path1_loss": 42.092,
+                        "path1_loss": 2.092,
                         "cable_losses": {
                             "cable1": 1.046,
                             "cable2": 1.046,
                             "cable3": 0.859,
                             "cable4": 0.859,
-                            "total_path1": 42.092,
-                            "total_path2": 43.81
+                            "total_path1": 2.092,
+                            "total_path2": 3.81
                         },
-                        "path2_loss": 43.81
+                        "path2_loss": 3.81
                     }
                 },
                 {
@@ -441,16 +441,16 @@
                     "payload": {
                         "frequency": 1.6,
                         "path": 2,
-                        "path1_loss": 42.148,
+                        "path1_loss": 2.148,
                         "cable_losses": {
                             "cable1": 1.074,
                             "cable2": 1.074,
                             "cable3": 0.875,
                             "cable4": 0.875,
-                            "total_path1": 42.148,
-                            "total_path2": 43.898
+                            "total_path1": 2.148,
+                            "total_path2": 3.898
                         },
-                        "path2_loss": 43.898
+                        "path2_loss": 3.898
                     }
                 },
                 {
@@ -465,16 +465,16 @@
                     "payload": {
                         "frequency": 1.7,
                         "path": 2,
-                        "path1_loss": 42.206,
+                        "path1_loss": 2.206,
                         "cable_losses": {
                             "cable1": 1.103,
                             "cable2": 1.103,
                             "cable3": 0.891,
                             "cable4": 0.891,
-                            "total_path1": 42.206,
-                            "total_path2": 43.988
+                            "total_path1": 2.206,
+                            "total_path2": 3.988
                         },
-                        "path2_loss": 43.988
+                        "path2_loss": 3.988
                     }
                 },
                 {
@@ -489,16 +489,16 @@
                     "payload": {
                         "frequency": 1.8,
                         "path": 2,
-                        "path1_loss": 42.266,
+                        "path1_loss": 2.266,
                         "cable_losses": {
                             "cable1": 1.133,
                             "cable2": 1.133,
                             "cable3": 0.908,
                             "cable4": 0.908,
-                            "total_path1": 42.266,
-                            "total_path2": 44.082
+                            "total_path1": 2.266,
+                            "total_path2": 4.082
                         },
-                        "path2_loss": 44.082
+                        "path2_loss": 4.082
                     }
                 },
                 {
@@ -513,16 +513,16 @@
                     "payload": {
                         "frequency": 1.9,
                         "path": 2,
-                        "path1_loss": 42.328,
+                        "path1_loss": 2.328,
                         "cable_losses": {
                             "cable1": 1.164,
                             "cable2": 1.164,
                             "cable3": 0.925,
                             "cable4": 0.925,
-                            "total_path1": 42.328,
-                            "total_path2": 44.178
+                            "total_path1": 2.328,
+                            "total_path2": 4.178
                         },
-                        "path2_loss": 44.178
+                        "path2_loss": 4.178
                     }
                 },
                 {
@@ -537,16 +537,16 @@
                     "payload": {
                         "frequency": 2.0,
                         "path": 2,
-                        "path1_loss": 42.392,
+                        "path1_loss": 2.392,
                         "cable_losses": {
                             "cable1": 1.196,
                             "cable2": 1.196,
                             "cable3": 0.943,
                             "cable4": 0.943,
-                            "total_path1": 42.392,
-                            "total_path2": 44.278
+                            "total_path1": 2.392,
+                            "total_path2": 4.278
                         },
-                        "path2_loss": 44.278
+                        "path2_loss": 4.278
                     }
                 },
                 {

@@ -580,7 +580,10 @@ class MeasurementResult:
 
 @dataclass(frozen=True, kw_only=True)
 class CableLossMeasurementResult(MeasurementResult):
-    """线损测量结果：每个频点的四段线缆损耗与衰减器取值。"""
+    """线损测量结果：每个频点的四段线缆损耗。
+
+    ``attenuator_value`` 仅用于读取旧版结果文档，新测量结果不再写入该字段。
+    """
 
     measurement_type: MeasurementType | str = MeasurementType.CABLE_LOSS
     attenuator_value: float | None = None
@@ -643,12 +646,16 @@ class CableLossMeasurementResult(MeasurementResult):
         }
 
     def result_document(self) -> dict[str, Any]:
-        return {
-            "attenuator_value": self.attenuator_value,
+        document = {
             "cable_losses": {
                 row.frequency_ghz: row.cable_losses.to_mapping() for row in self.points
             },
         }
+        # 新的线损服务不再提供衰减器字段；读取旧结果时保留原字段，保证历史
+        # 结果重新保存后仍可无损查看。
+        if self.attenuator_value is not None:
+            document["attenuator_value"] = self.attenuator_value
+        return document
 
     def report_rows(self) -> tuple[dict[str, Any], ...]:
         rows = []

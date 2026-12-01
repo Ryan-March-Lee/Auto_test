@@ -1,5 +1,6 @@
 import unittest
 import math
+from unittest.mock import patch
 
 from instrument.drivers import (
     ScpiPowerSupplyDriver,
@@ -17,6 +18,32 @@ from instrument.action import (
     SpectrumAnalyzerActions,
 )
 from instrument.signal_generator_factory import create_signal_generator_driver
+
+
+class _SpectrumTransport(MockScpiTransport):
+    def __init__(self, responses=None, *, continuous=False, **kwargs):
+        super().__init__({
+            "*OPC?": "+1",
+            "CALC:MARK1:TRAC?": "+1",
+            "TRAC1:TYPE?": "WRIT",
+            "TRAC1:UPD?": "1",
+            "SWE:POIN?": "1001",
+            "SYST:ERR?": '+0,"No Error"',
+            **(responses or {}),
+        }, **kwargs)
+        self.continuous = continuous
+
+    def query(self, command):
+        if command == "INIT:CONT?":
+            self.responses[command] = "1" if self.continuous else "0"
+        return super().query(command)
+
+    def write(self, command):
+        super().write(command)
+        if command == "INIT:CONT OFF":
+            self.continuous = False
+        elif command == "INIT:CONT ON":
+            self.continuous = True
 
 
 class InstrumentDriverTests(unittest.TestCase):
@@ -116,7 +143,11 @@ class InstrumentDriverTests(unittest.TestCase):
         self.assertTrue(transport.closed)
 
     def test_spectrum_analyzer_formats_commands_and_parses_peak(self):
-        transport = MockScpiTransport({"CALC:MARK1:Y?": " -23.75\n"})
+        transport = _SpectrumTransport({
+            "*OPC?": "+1",
+            "CALC:MARK1:Y?": " -23.75\n",
+            "CALC:MARK1:X?": "+2.4e+09",
+        }, continuous=True)
         driver = ScpiSpectrumAnalyzerDriver(transport)
         driver.connect()
         driver.set_center_frequency_hz(2.4e9)
@@ -124,11 +155,82 @@ class InstrumentDriverTests(unittest.TestCase):
         self.assertEqual(driver.measure_peak_power_dbm(), -23.75)
         self.assertEqual(
             transport.writes,
-            ["FREQ:CENT 2.4e+09", "FREQ:SPAN 1e+06", "CALC:MARK1:MAX"],
+            ["FREQ:CENT 2.4e+09", "FREQ:SPAN 1e+06", "INIT:CONT OFF", "INIT:IMM",
+             "CALC:MARK1:MODE POS", "CALC:MARK1:MAX", "INIT:CONT ON"],
+        )
+        # 每次读数都先同步扫描、再搜峰值、最后确认 marker 落点。
+        self.assertEqual(
+            transport.operations[6:], [
+                ("query", "SWE:POIN?"), ("write", "INIT:CONT OFF"), ("query", "*OPC?"),
+                ("write", "INIT:IMM"), ("query", "*OPC?"), ("query", "SYST:ERR?"),
+                ("query", "INIT:CONT?"), ("write", "CALC:MARK1:MODE POS"), ("write", "CALC:MARK1:MAX"),
+                ("query", "CALC:MARK1:Y?"), ("query", "CALC:MARK1:X?"), ("query", "SYST:ERR?"),
+                ("write", "INIT:CONT ON"), ("query", "INIT:CONT?"),
+            ],
         )
 
+    def test_spectrum_analyzer_waits_for_sweep_before_reading_each_attempt(self):
+        transport = _SpectrumTransport({
+            "*OPC?": "+1",
+            "CALC:MARK1:Y?": "-1.25",
+            "CALC:MARK1:X?": "+1.7e+09",
+        })
+        driver = ScpiSpectrumAnalyzerDriver(transport)
+        driver.connect()
+        driver.set_center_frequency_hz(1.7e9)
+        driver.set_span_hz(10e6)
+        self.assertEqual(driver.measure_peak_power_dbm(), -1.25)
+        self.assertEqual(transport.queries.count("*OPC?"), 1)
+        self.assertEqual(transport.writes.count("CALC:MARK1:MAX"), 1)
+        self.assertNotIn("INIT:CONT ON", transport.writes)
+
+    def test_spectrum_analyzer_retries_when_marker_still_on_stale_trace(self):
+        """marker 落在旧中心频率：先重试，下一次刷新到当前 span 才采用读数。"""
+        class _StaleThenFreshTransport(_SpectrumTransport):
+            def __init__(self):
+                super().__init__({"*OPC?": "+1"})
+                self.readings = ["-88.0", "-1.28"]
+                self.markers = ["+1.395e+09", "+1.7e+09"]
+
+            def query(self, command):
+                if command == "CALC:MARK1:Y?":
+                    self.queries.append(command)
+                    return self.readings.pop(0)
+                if command == "CALC:MARK1:X?":
+                    self.queries.append(command)
+                    return self.markers.pop(0)
+                return super().query(command)
+
+        transport = _StaleThenFreshTransport()
+        driver = ScpiSpectrumAnalyzerDriver(transport)
+        driver.connect()
+        driver.set_center_frequency_hz(1.7e9)
+        driver.set_span_hz(10e6)
+        self.assertEqual(driver.measure_peak_power_dbm(), -1.28)
+        self.assertEqual(transport.writes.count("CALC:MARK1:MAX"), 2)
+        self.assertEqual(transport.writes.count("INIT:IMM"), 2)
+
+    def test_spectrum_analyzer_fails_when_trace_never_refreshes(self):
+        """连续多次都停在旧轨迹时直接报错，绝不返回噪声地板当损耗。"""
+        transport = _SpectrumTransport({
+            "*OPC?": "+1",
+            "CALC:MARK1:Y?": "-90.0",
+            "CALC:MARK1:X?": "+1.395e+09",
+        })
+        driver = ScpiSpectrumAnalyzerDriver(transport)
+        driver.connect()
+        driver.set_center_frequency_hz(1.7e9)
+        driver.set_span_hz(10e6)
+        with self.assertRaisesRegex(SpectrumAnalyzerMeasurementError, "轨迹"):
+            driver.measure_peak_power_dbm()
+        self.assertEqual(transport.writes.count("CALC:MARK1:MAX"), 3)
+
     def test_spectrum_analyzer_supports_optional_bandwidth_configuration(self):
-        transport = MockScpiTransport({"CALC:MARK1:Y?": "-12.5"})
+        transport = _SpectrumTransport({
+            "*OPC?": "+1",
+            "CALC:MARK1:Y?": "-12.5",
+            "CALC:MARK1:X?": "+2.4e+09",
+        })
         driver = ScpiSpectrumAnalyzerDriver(transport)
         driver.connect()
         driver.set_center_frequency_hz(2.4e9)
@@ -138,11 +240,15 @@ class InstrumentDriverTests(unittest.TestCase):
         self.assertEqual(driver.measure_peak_power_dbm(), -12.5)
         self.assertEqual(transport.writes, [
             "FREQ:CENT 2.4e+09", "FREQ:SPAN 1e+06", "BAND:RES 10000",
-            "BAND:VID 30000", "CALC:MARK1:MAX",
+            "BAND:VID 30000", "INIT:IMM", "CALC:MARK1:MODE POS", "CALC:MARK1:MAX",
         ])
 
     def test_spectrum_analyzer_action_delegates_without_scpi_knowledge(self):
-        transport = MockScpiTransport({"CALC:MARK1:Y?": "-8"})
+        transport = _SpectrumTransport({
+            "*OPC?": "+1",
+            "CALC:MARK1:Y?": "-8",
+            "CALC:MARK1:X?": "+1e+09",
+        })
         actions = SpectrumAnalyzerActions(ScpiSpectrumAnalyzerDriver(transport))
         actions.connect()
         actions.set_center_frequency_hz(1e9)
@@ -152,7 +258,7 @@ class InstrumentDriverTests(unittest.TestCase):
         self.assertTrue(transport.closed)
 
     def test_spectrum_analyzer_rejects_bad_reading_and_unconfigured_measurement(self):
-        transport = MockScpiTransport({"CALC:MARK1:Y?": "not-a-number"})
+        transport = _SpectrumTransport({"CALC:MARK1:Y?": "not-a-number"})
         driver = ScpiSpectrumAnalyzerDriver(transport)
         driver.connect()
         with self.assertRaises(RuntimeError):
@@ -163,7 +269,7 @@ class InstrumentDriverTests(unittest.TestCase):
             driver.measure_peak_power_dbm()
 
     def test_spectrum_analyzer_rejects_empty_reading(self):
-        transport = MockScpiTransport({"CALC:MARK1:Y?": "  \n"})
+        transport = _SpectrumTransport({"CALC:MARK1:Y?": "  \n"})
         driver = ScpiSpectrumAnalyzerDriver(transport)
         driver.connect()
         driver.set_center_frequency_hz(1e9)
@@ -197,8 +303,23 @@ class InstrumentDriverTests(unittest.TestCase):
             driver.measure_peak_power_dbm()
 
     def test_spectrum_analyzer_preserves_transport_timeout_errors(self):
-        transport = MockScpiTransport(
-            {"CALC:MARK1:Y?": "-10"}, timeout_on_query="CALC:MARK1:Y?"
+        transport = _SpectrumTransport(
+            {"*OPC?": "+1", "CALC:MARK1:Y?": "-10"},
+            timeout_on_query="CALC:MARK1:Y?",
+            continuous=True,
+        )
+        driver = ScpiSpectrumAnalyzerDriver(transport)
+        driver.connect()
+        driver.set_center_frequency_hz(1e9)
+        driver.set_span_hz(1000)
+        with self.assertRaises(ScpiTransportTimeoutError):
+            driver.measure_peak_power_dbm()
+        self.assertTrue(transport.continuous)
+
+    def test_spectrum_analyzer_preserves_sweep_sync_timeout(self):
+        transport = _SpectrumTransport(
+            {"*OPC?": "+1", "CALC:MARK1:Y?": "-10"},
+            timeout_on_query="*OPC?",
         )
         driver = ScpiSpectrumAnalyzerDriver(transport)
         driver.connect()
@@ -210,7 +331,22 @@ class InstrumentDriverTests(unittest.TestCase):
     def test_spectrum_analyzer_rejects_non_numeric_and_non_finite_readings(self):
         for response in ("nan", "inf", "-inf"):
             with self.subTest(response=response):
-                transport = MockScpiTransport({"CALC:MARK1:Y?": response})
+                transport = _SpectrumTransport({"CALC:MARK1:Y?": response})
+                driver = ScpiSpectrumAnalyzerDriver(transport)
+                driver.connect()
+                driver.set_center_frequency_hz(1e9)
+                driver.set_span_hz(1000)
+                with self.assertRaises(SpectrumAnalyzerMeasurementError):
+                    driver.measure_peak_power_dbm()
+
+    def test_spectrum_analyzer_rejects_invalid_marker_frequency(self):
+        for response in ("nan", "inf", "  "):
+            with self.subTest(response=response):
+                transport = _SpectrumTransport({
+                    "*OPC?": "+1",
+                    "CALC:MARK1:Y?": "-10",
+                    "CALC:MARK1:X?": response,
+                })
                 driver = ScpiSpectrumAnalyzerDriver(transport)
                 driver.connect()
                 driver.set_center_frequency_hz(1e9)
@@ -219,7 +355,10 @@ class InstrumentDriverTests(unittest.TestCase):
                     driver.measure_peak_power_dbm()
 
     def test_spectrum_analyzer_converts_scpi_device_errors(self):
-        transport = MockScpiTransport({"CALC:MARK1:Y?": '-200,"Execution error"'})
+        transport = _SpectrumTransport({
+            "*OPC?": "+1",
+            "CALC:MARK1:Y?": '-200,"Execution error"',
+        })
         driver = ScpiSpectrumAnalyzerDriver(transport)
         driver.connect()
         driver.set_center_frequency_hz(1e9)
@@ -228,7 +367,11 @@ class InstrumentDriverTests(unittest.TestCase):
             driver.measure_peak_power_dbm()
 
     def test_spectrum_analyzer_requires_center_frequency_and_bandwidth(self):
-        transport = MockScpiTransport({"CALC:MARK1:Y?": "-10"})
+        transport = _SpectrumTransport({
+            "*OPC?": "+1",
+            "CALC:MARK1:Y?": "-10",
+            "CALC:MARK1:X?": "+1e+09",
+        })
         driver = ScpiSpectrumAnalyzerDriver(transport)
         driver.connect()
         driver.set_span_hz(1000)
@@ -244,6 +387,131 @@ class InstrumentDriverTests(unittest.TestCase):
         driver.set_center_frequency_hz(1e9)
         driver.set_span_hz(1000)
         with self.assertRaisesRegex(ScpiTransportError, "未配置 SCPI 查询响应"):
+            driver.measure_peak_power_dbm()
+
+    def test_spectrum_analyzer_needs_a_new_trigger_for_same_frequency_and_overlapping_spans(self):
+        class _SweepTransport(_SpectrumTransport):
+            def __init__(self):
+                super().__init__(continuous=True)
+                self.known_signal = (1.7e9, -25.0)
+                self.completed_trace = (1.7e9, -99.0)
+                self.armed = False
+
+            def write(self, command):
+                super().write(command)
+                if command == "INIT:IMM":
+                    if self.continuous:
+                        raise AssertionError("单次采集前必须退出连续扫描")
+                    self.armed = True
+
+            def query(self, command):
+                if command == "*OPC?" and self.armed:
+                    self.completed_trace = self.known_signal
+                    self.armed = False
+                self.responses["CALC:MARK1:X?"] = str(self.completed_trace[0])
+                self.responses["CALC:MARK1:Y?"] = str(self.completed_trace[1])
+                return super().query(command)
+
+        transport = _SweepTransport()
+        driver = ScpiSpectrumAnalyzerDriver(transport)
+        driver.connect()
+        driver.set_span_hz(10e6)
+        for frequency, power in ((1.7e9, -25.0), (1.7e9, -6.0), (1.701e9, -11.0)):
+            with self.subTest(frequency=frequency, power=power):
+                transport.known_signal = (frequency, power)
+                driver.set_center_frequency_hz(frequency)
+                self.assertEqual(driver.measure_peak_power_dbm(), power)
+                self.assertTrue(transport.continuous)
+        self.assertEqual(transport.writes.count("INIT:IMM"), 3)
+
+    def test_spectrum_analyzer_refuses_held_averaged_or_frozen_trace(self):
+        for options in ({"TRAC1:TYPE?": "MAXH"}, {"TRAC1:TYPE?": "AVER"}, {"TRAC1:UPD?": "0"}):
+            with self.subTest(options=options):
+                transport = _SpectrumTransport(options, continuous=True)
+                driver = ScpiSpectrumAnalyzerDriver(transport)
+                driver.connect()
+                driver.set_center_frequency_hz(1e9)
+                driver.set_span_hz(1000)
+                with self.assertRaisesRegex(SpectrumAnalyzerMeasurementError, "逐扫刷新"):
+                    driver.measure_peak_power_dbm()
+                self.assertNotIn("INIT:IMM", transport.writes)
+                self.assertTrue(transport.continuous)
+
+    def test_spectrum_analyzer_rejects_false_opc_and_restores_mode(self):
+        class _InvalidSweepCompletionTransport(_SpectrumTransport):
+            def query(self, command):
+                if command == "*OPC?" and self.writes[-1] != "INIT:IMM":
+                    return "1"
+                return super().query(command)
+
+        for response in ("", "0", "complete", '-113,"Undefined header"'):
+            with self.subTest(response=response):
+                transport = _InvalidSweepCompletionTransport({"*OPC?": response}, continuous=True)
+                driver = ScpiSpectrumAnalyzerDriver(transport)
+                driver.connect()
+                driver.set_center_frequency_hz(1e9)
+                driver.set_span_hz(1000)
+                with self.assertRaises(SpectrumAnalyzerMeasurementError):
+                    driver.measure_peak_power_dbm()
+                self.assertIn("INIT:IMM", transport.writes)
+                self.assertNotIn("CALC:MARK1:MAX", transport.writes)
+                self.assertTrue(transport.continuous)
+
+    def test_spectrum_analyzer_rejects_trigger_error_even_after_opc(self):
+        transport = _SpectrumTransport({"SYST:ERR?": '-221,"Settings conflict"'})
+        driver = ScpiSpectrumAnalyzerDriver(transport)
+        driver.connect()
+        driver.set_center_frequency_hz(1e9)
+        driver.set_span_hz(1000)
+        with self.assertRaisesRegex(SpectrumAnalyzerDeviceError, "-221"):
+            driver.measure_peak_power_dbm()
+        self.assertNotIn("CALC:MARK1:MAX", transport.writes)
+
+    def test_spectrum_analyzer_narrow_span_does_not_allow_a_fixed_100_khz_margin(self):
+        transport = _SpectrumTransport({
+            "CALC:MARK1:X?": "1000050000", "CALC:MARK1:Y?": "-100",
+        })
+        driver = ScpiSpectrumAnalyzerDriver(transport)
+        driver.connect()
+        driver.set_center_frequency_hz(1e9)
+        driver.set_span_hz(1000)
+        with self.assertRaisesRegex(SpectrumAnalyzerMeasurementError, "范围"):
+            driver.measure_peak_power_dbm()
+        transport.responses["CALC:MARK1:X?"] = "1000000000"
+        self.assertEqual(driver.measure_peak_power_dbm(), -100.0)
+
+    def test_spectrum_analyzer_attempts_share_the_deadline_and_restore_has_own_budget(self):
+        clock = [0.0]
+
+        class _SlowSweepTransport(_SpectrumTransport):
+            def query(self, command):
+                if command == "*OPC?" and self.writes[-1] == "INIT:IMM":
+                    clock[0] += 0.6
+                return super().query(command)
+
+        transport = _SlowSweepTransport({
+            "CALC:MARK1:X?": "1.3e9", "CALC:MARK1:Y?": "-5",
+        }, continuous=True)
+        driver = ScpiSpectrumAnalyzerDriver(transport)
+        driver.connect()
+        driver.set_center_frequency_hz(1e9)
+        driver.set_span_hz(1000)
+        with patch("instrument.drivers.spectrum_analyzer.monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(ScpiTransportTimeoutError):
+                driver.measure_peak_power_dbm(timeout_s=1)
+        self.assertEqual(transport.writes.count("INIT:IMM"), 2)
+        self.assertEqual(transport.writes[-1], "INIT:CONT ON")
+        self.assertTrue(transport.continuous)
+
+    def test_spectrum_analyzer_restore_failure_does_not_return_a_result(self):
+        transport = _SpectrumTransport({
+            "CALC:MARK1:X?": "1e9", "CALC:MARK1:Y?": "-5",
+        }, continuous=True, fail_on_write="INIT:CONT ON")
+        driver = ScpiSpectrumAnalyzerDriver(transport)
+        driver.connect()
+        driver.set_center_frequency_hz(1e9)
+        driver.set_span_hz(1000)
+        with self.assertRaisesRegex(ScpiTransportError, "INIT:CONT ON"):
             driver.measure_peak_power_dbm()
 
     def test_power_supply_formats_channel_commands_and_parses_readings(self):

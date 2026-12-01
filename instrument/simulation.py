@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import math
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 
@@ -140,6 +141,12 @@ class SimulatedSpectrumAnalyzer(_SimulatedDevice):
         self.input_power_source = input_power_source
         self.connected = False
         self.configured = False
+        # 模拟仪器的带宽持续状态：设定后一直保留，跨 span/频率改动也不变，
+        # 与真机（Ceyear 4082F）的继承行为一致。
+        self.resolution_bandwidth_hz = None
+        self.video_bandwidth_hz = None
+        self.resolution_bandwidth_auto = True
+        self.video_bandwidth_auto = True
 
     def _command(self, action, value=None):
         self._record(action, value)
@@ -162,13 +169,56 @@ class SimulatedSpectrumAnalyzer(_SimulatedDevice):
 
     def set_resolution_bandwidth_hz(self, bandwidth_hz, *, timeout_s=5.0):
         self._command("resolution_bandwidth_hz", bandwidth_hz)
-        if not self.connected or bandwidth_hz <= 0:
+        if not self.connected or not math.isfinite(bandwidth_hz) or bandwidth_hz <= 0:
             raise ValueError("analyzer must be connected and resolution bandwidth positive")
+        self.resolution_bandwidth_hz = float(bandwidth_hz)
+
+    def read_resolution_bandwidth_hz(self, *, timeout_s=5.0):
+        return self._read_bandwidth(
+            "read_resolution_bandwidth_hz", self.resolution_bandwidth_hz
+        )
 
     def set_video_bandwidth_hz(self, bandwidth_hz, *, timeout_s=5.0):
         self._command("video_bandwidth_hz", bandwidth_hz)
-        if not self.connected or bandwidth_hz <= 0:
+        if not self.connected or not math.isfinite(bandwidth_hz) or bandwidth_hz <= 0:
             raise ValueError("analyzer must be connected and video bandwidth positive")
+        self.video_bandwidth_hz = float(bandwidth_hz)
+
+    def read_video_bandwidth_hz(self, *, timeout_s=5.0):
+        return self._read_bandwidth("read_video_bandwidth_hz", self.video_bandwidth_hz)
+
+    def _read_bandwidth(self, action: str, value: float | None) -> float:
+        self._record(action, phase="query")
+        if not self.connected or value is None:
+            raise RuntimeError("analyzer must be connected with a configured bandwidth")
+        return float(value)
+
+    def set_resolution_bandwidth_auto(self, enabled: bool, *, timeout_s=5.0) -> None:
+        self._set_bandwidth_auto("resolution_bandwidth_auto", enabled)
+        self.resolution_bandwidth_auto = enabled
+
+    def set_video_bandwidth_auto(self, enabled: bool, *, timeout_s=5.0) -> None:
+        self._set_bandwidth_auto("video_bandwidth_auto", enabled)
+        self.video_bandwidth_auto = enabled
+
+    def read_resolution_bandwidth_auto(self, *, timeout_s=5.0) -> bool:
+        return self._read_bandwidth_auto("read_resolution_bandwidth_auto", self.resolution_bandwidth_auto)
+
+    def read_video_bandwidth_auto(self, *, timeout_s=5.0) -> bool:
+        return self._read_bandwidth_auto("read_video_bandwidth_auto", self.video_bandwidth_auto)
+
+    def _set_bandwidth_auto(self, action: str, enabled: bool) -> None:
+        if not self.connected:
+            raise RuntimeError("analyzer must be connected")
+        if not isinstance(enabled, bool):
+            raise TypeError("enabled must be bool")
+        self._record(action, enabled)
+
+    def _read_bandwidth_auto(self, action: str, enabled: bool) -> bool:
+        self._record(action, phase="query")
+        if not self.connected:
+            raise RuntimeError("analyzer must be connected")
+        return enabled
 
     def measure_peak_power_dbm(self, *, timeout_s=10.0):
         self._command("measure_peak_power_dbm")

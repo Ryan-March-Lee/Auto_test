@@ -25,6 +25,10 @@ from application.dto import (
 from application.errors import ConfigurationError
 from application.measurements.driver_target_grid import require_driver_target_grid
 from application.measurements.services import AmplifierMeasurementService
+from application.measurements.timing import (
+    DEFAULT_AMPLIFIER_SETTLE_DELAY_S,
+    settle_delay_from_config,
+)
 from application.dto.calibration_inputs import CalibrationInputSource
 from application.dto.measurement_results import MeasurementType
 from application.inputs.explicit_stage_input import (
@@ -59,7 +63,6 @@ AMPLIFIER_SPLIT_SCHEMA_VERSION = 1
 class AmplifierCalibrationError(ConfigurationError):
     """主功放校准输入（线损 / 驱动映射）结构无效。"""
 
-
 class AmplifierMeasurementUseCase:
     """Coordinate the amplifier sweep and its calibration inputs.
 
@@ -82,6 +85,11 @@ class AmplifierMeasurementUseCase:
         self.request = request
         if request.measurement_port is None:
             raise ValueError("AmplifierMeasurementUseCase 必须由应用组装层注入 measurement_port")
+        settle_delay_s = settle_delay_from_config(
+            request.configuration,
+            default=DEFAULT_AMPLIFIER_SETTLE_DELAY_S,
+            stage="主功放",
+        )
         # 正式输入模型是主功放唯一的输入表示（技术债步骤 8）：用例不再把运行配置
         # 重建成历史测量字典，频率/扫描/压缩目标/衰减器/DUT 限制/驱动模式/供电通道
         # 全部来自同一个类型化对象。
@@ -133,7 +141,7 @@ class AmplifierMeasurementUseCase:
         require_driver_target_grid(self.inputs, self.driver_mapping)
         # 输入通过结构校验后才登记来源：未真正消费的输入不留审计记录。
         self._record_calibration_sources()
-        self.sleep_fn = sleep_fn or time.sleep
+        self.sleep_fn = time.sleep if sleep_fn is None else sleep_fn
         self._token = request.cancellation_token or CancellationToken()
         self._service = AmplifierMeasurementService(
             self.inputs,
@@ -146,7 +154,7 @@ class AmplifierMeasurementUseCase:
             event_sink=request.event_sink,
             cancellation_token=self._token,
             sleep_fn=self.sleep_fn,
-            settle_delay_s=3.0,
+            settle_delay_s=settle_delay_s,
             owns_measurement_port=self.owns_measurement_port,
             configuration_snapshot=request.configuration_snapshot,
         )

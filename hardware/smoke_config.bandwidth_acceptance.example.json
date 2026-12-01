@@ -1,0 +1,14 @@
+{
+  "environment": "hardware_smoke",
+  "require_empty_setup": true,
+  "require_user_confirmation": true,
+  "smoke_mode": "bandwidth_acceptance",
+  "max_action_count": 0,
+  "result_path": "smoke_bandwidth_result.local.json",
+  "devices": {
+    "spectrum_analyzer": {
+      "address": "TCPIP0::REPLACE_WITH_DEVICE::inst0::INSTR",
+      "timeout_ms": 5000
+    }
+  }
+}

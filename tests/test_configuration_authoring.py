@@ -148,6 +148,39 @@ class ConfigurationAuthoringTests(unittest.TestCase):
             RunResourceMapping.from_dict(document["run_mapping"]),
         )
 
+    def test_settle_delay_in_formal_plan_survives_reauthoring(self):
+        original = author_official_configuration(_flat_config())
+        original["test_plan"]["other_parameters"] = {
+            "settle_delay_s": 0,
+            "site_options": {"enabled": True},
+        }
+        service = ConfigurationAuthoringService()
+        editable = ConfigurationEditingDocument.from_mapping(
+            json.loads(json.dumps(original))
+        )
+        self.assertFalse(service.stale_formal_sections(editable))
+        self.assertFalse(service.validate_document(editable).errors)
+        saved = service.author_document(editable)
+        self.assertEqual(
+            self._configuration(saved).test_plan.other_parameters,
+            original["test_plan"]["other_parameters"],
+        )
+        self.assertNotIn("other_parameters", saved)
+
+    def test_invalid_settle_delay_has_an_explicit_validation_path(self):
+        service = ConfigurationAuthoringService()
+        for value in (None, True, "3", -1, 61):
+            with self.subTest(value=value):
+                document = author_official_configuration(_flat_config())
+                document["test_plan"]["other_parameters"]["settle_delay_s"] = value
+                validation = service.validate_document(
+                    ConfigurationEditingDocument.from_mapping(document)
+                )
+                self.assertEqual(
+                    [issue.path for issue in validation.errors],
+                    ["other_parameters.settle_delay_s"],
+                )
+
     def test_authored_configuration_is_valid_official_schema(self):
         document = author_official_configuration(_flat_config())
         configuration = self._configuration(document)

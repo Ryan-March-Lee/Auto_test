@@ -693,6 +693,11 @@ def _author_test_plan(document: Mapping[str, Any]) -> dict[str, Any]:
     attenuator = _mapping(document.get("attenuator"))
     dut_config = _mapping(document.get("dut_config"))
     driver_mode = _mapping(document.get("driver_mode"))
+    # 编辑段没有这一项时沿用已加载正式段里的取值：``other_parameters`` 不在页面上
+    # 编辑，但手工写进配置的现场参数不能因为一次“保存”就消失。
+    other_parameters = document.get("other_parameters")
+    if other_parameters is None:
+        other_parameters = _mapping(document.get("test_plan")).get("other_parameters")
     return {
         "schema_version": OFFICIAL_SCHEMA_VERSION,
         "template": False,
@@ -728,7 +733,7 @@ def _author_test_plan(document: Mapping[str, Any]) -> dict[str, Any]:
             "max_input_power": driver_mode.get(DRIVER_MAX_INPUT_POWER_FIELD),
             "channel_settings": _author_channel_settings(document, "driver_amplifier"),
         },
-        "other_parameters": {},
+        "other_parameters": copy.deepcopy(_mapping(other_parameters)),
     }
 
 

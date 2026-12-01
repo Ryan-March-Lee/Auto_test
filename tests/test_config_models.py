@@ -212,6 +212,25 @@ class ConfigModelTests(unittest.TestCase):
         self.assertTrue(result.valid, result.errors)
         self.assertNotEqual(plan.dut_power_channels["gate"].voltage, plan.dut_power_channels["drain"].voltage)
 
+    def test_formal_run_validation_checks_explicit_settle_delay(self):
+        cases = (
+            (0, True), (60.0, True), (None, False), (False, False), ("3", False),
+            (float("nan"), False), (float("inf"), False), (-1, False), (61, False),
+        )
+        for value, valid in cases:
+            with self.subTest(value=value):
+                plan = complete_plan()
+                plan["other_parameters"]["settle_delay_s"] = value
+                configuration = RunConfiguration(
+                    TestPlan.from_dict(plan), RunResourceMapping.from_dict(complete_mapping())
+                )
+                result = validate_run_configuration(configuration)
+                self.assertEqual(result.valid, valid)
+                if not valid:
+                    self.assertEqual(
+                        [issue.path for issue in result.errors], ["other_parameters.settle_delay_s"]
+                    )
+
     def test_plan_rejects_unsupported_units_instead_of_assuming_canonical_units(self):
         for section, unit in (("frequencies", "MHz"), ("signal_source", "W"), ("attenuator", "dBm")):
             with self.subTest(section=section, unit=unit):

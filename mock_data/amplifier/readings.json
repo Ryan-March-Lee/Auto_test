@@ -6,7 +6,7 @@
     "scenario": "scenario.json",
     "scenario_sha256": "ba9a0dd9546e64811bc93b45c08e5c9c1fbde9548208f30bc89f6b9178d1bdc4",
     "cable_loss_result": "20261117T060245Z_9b2e7d10.json",
-    "cable_loss_sha256": "6c6a77906f98e786da21e1e610e6e9b235d4052d24844fa42ec50b0f2172d480",
+    "cable_loss_sha256": "fc78135d90f2e7e0401d524b6856d07cb62b8f5238623c8f6184643472a307af",
     "driver_mapping_result": "20261117T060600Z_5c1d9e42.json",
     "driver_mapping_sha256": "e3e8ab3af822582bd5be9942ff7dd76f5fa0df1c76624d1995e5a13f37ceeb80"
   },

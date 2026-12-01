@@ -149,6 +149,19 @@ class LauncherTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(launcher.validate_default_config(), launcher.EXIT_SUCCESS)
 
+    def test_validate_config_rejects_invalid_formal_settle_delay(self):
+        document = json.loads(CONFIG_FIXTURE.read_text(encoding="utf-8"))
+        document["test_plan"]["other_parameters"]["settle_delay_s"] = 61
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(json.dumps(document), encoding="utf-8")
+            with patch("infrastructure.config.json_io.CONFIG_FILE", path):
+                error = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(error):
+                    code = launcher.main(["--validate-config"])
+        self.assertEqual(code, launcher.EXIT_CONFIG_ERROR)
+        self.assertIn("other_parameters.settle_delay_s", error.getvalue())
+
     def test_validate_config_rejects_flat_config_without_official_sections(self):
         """只有扁平硬件字段的配置不能被 ``--validate-config`` 放行（步骤 5 契约）。"""
         document = json.loads(CONFIG_FIXTURE.read_text(encoding="utf-8"))

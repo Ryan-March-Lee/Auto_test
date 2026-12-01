@@ -18,8 +18,8 @@ from presentation.qt.connection_diagrams import ConnectionDiagram
 
 # 每张图从左到右的接线链；同时定义了设备的插入顺序。
 EXPECTED_CHAINS = {
-    "cable_loss_path1": ["信号源", "线缆①", "衰减器", "线缆②", "频谱仪"],
-    "cable_loss_path2": ["信号源", "线缆①", "线缆③", "线缆④", "衰减器", "线缆②", "频谱仪"],
+    "cable_loss_path1": ["信号源", "线缆①", "线缆②", "频谱仪"],
+    "cable_loss_path2": ["信号源", "线缆①", "线缆③", "线缆④", "线缆②", "频谱仪"],
     "driver_mapping": ["信号源", "线缆①", "驱动功放", "线缆③", "衰减器", "线缆②", "频谱仪"],
     "amplifier_test": [
         "信号源", "线缆①", "驱动功放", "线缆③", "主功放", "线缆④", "衰减器",
@@ -61,8 +61,12 @@ class ConnectionDiagramContentTests(unittest.TestCase):
     def test_diagram_device_positions_are_pinned(self):
         expected_positions = {
             "cable_loss_path1": {
-                "信号源": (1, 2), "线缆①": (2.5, 2), "衰减器": (4, 2),
-                "线缆②": (5.5, 2), "频谱仪": (7, 2),
+                "信号源": (1, 2), "线缆①": (3, 2), "线缆②": (5, 2),
+                "频谱仪": (7, 2),
+            },
+            "cable_loss_path2": {
+                "信号源": (1, 2), "线缆①": (2.2, 2), "线缆③": (3.4, 2),
+                "线缆④": (4.6, 2), "线缆②": (6, 2), "频谱仪": (7.4, 2),
             },
             "amplifier_test": {
                 "信号源": (1, 2), "线缆①": (2.2, 2), "驱动功放": (3.8, 2),

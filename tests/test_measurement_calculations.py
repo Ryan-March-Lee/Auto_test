@@ -7,7 +7,7 @@
 - GHz/Hz、dBm/W、dB/% 的换算有独立测试；
 - 线损拓扑用 :class:`CableLossProfile` / :class:`CableLossTable` 表达，字符串频率键
   与 ``cable1`` 等字段名只在值对象里出现；
-- 既有公式的数值结果与历史快照逐位一致。
+- 线损公式按不带衰减器的当前接线拓扑计算，其余公式保持既有数值契约。
 """
 
 import sys
@@ -302,16 +302,15 @@ class CableLossTableTests(unittest.TestCase):
 
 
 class CalculateCableLossesTests(unittest.TestCase):
-    """测试 calculate_cable_losses() —— 线损分摊公式（数值不变）。"""
+    """测试 calculate_cable_losses() —— 不带衰减器的线损分摊公式。"""
 
     # --- 正常值 ---
 
     def test_normal_values_match_snapshot_formula(self):
-        """cable12 = (p1 - atten) / 2; cable34 = (p2 - p1) / 2。"""
-        result = calculate_cable_losses(path1_loss=db(32.3), path2_loss=db(33.21),
-                                        attenuator_value=db(30.0))
-        self.assertAlmostEqual(result.cable1.db, (32.3 - 30.0) / 2)
-        self.assertAlmostEqual(result.cable2.db, (32.3 - 30.0) / 2)
+        """cable12 = p1 / 2; cable34 = (p2 - p1) / 2。"""
+        result = calculate_cable_losses(path1_loss=db(32.3), path2_loss=db(33.21))
+        self.assertAlmostEqual(result.cable1.db, 32.3 / 2)
+        self.assertAlmostEqual(result.cable2.db, 32.3 / 2)
         self.assertAlmostEqual(result.cable3.db, (33.21 - 32.3) / 2)
         self.assertAlmostEqual(result.cable4.db, (33.21 - 32.3) / 2)
         self.assertAlmostEqual(result.total_path1.db, 32.3)
@@ -319,35 +318,35 @@ class CalculateCableLossesTests(unittest.TestCase):
 
     def test_cable1_equals_cable2(self):
         """线①和线②假设相等。"""
-        result = calculate_cable_losses(db(25.0), db(30.0), db(20.0))
+        result = calculate_cable_losses(db(25.0), db(30.0))
         self.assertEqual(result.cable1, result.cable2)
 
     def test_cable3_equals_cable4(self):
         """线③和线④假设相等。"""
-        result = calculate_cable_losses(db(25.0), db(30.0), db(20.0))
+        result = calculate_cable_losses(db(25.0), db(30.0))
         self.assertEqual(result.cable3, result.cable4)
 
     def test_result_has_all_six_keys(self):
         """结果必须包含 cable1-cable4、total_path1、total_path2。"""
-        result = calculate_cable_losses(db(10.0), db(15.0), db(5.0))
+        result = calculate_cable_losses(db(10.0), db(15.0))
         expected_keys = {'cable1', 'cable2', 'cable3', 'cable4',
                          'total_path1', 'total_path2'}
         self.assertEqual(set(result.to_mapping()), expected_keys)
 
     # --- 零值 ---
 
-    def test_zero_path_losses_with_zero_attenuator(self):
-        """路径损耗和衰减器均为零时，所有线缆损耗为零。"""
-        result = calculate_cable_losses(db(0.0), db(0.0), db(0.0))
+    def test_zero_path_losses(self):
+        """路径损耗为零时，所有线缆损耗为零。"""
+        result = calculate_cable_losses(db(0.0), db(0.0))
         self.assertEqual(
             result.to_mapping(),
             {key: 0.0 for key in
              ('cable1', 'cable2', 'cable3', 'cable4', 'total_path1', 'total_path2')},
         )
 
-    def test_zero_attenuator_only(self):
-        """衰减器为零时，cable12 = p1 / 2。"""
-        result = calculate_cable_losses(db(10.0), db(14.0), db(0.0))
+    def test_path1_is_split_evenly_between_cable12(self):
+        """路径1不含衰减器，cable12 = p1 / 2。"""
+        result = calculate_cable_losses(db(10.0), db(14.0))
         self.assertAlmostEqual(result.cable1.db, 5.0)
         self.assertAlmostEqual(result.cable3.db, 2.0)
 
@@ -355,24 +354,18 @@ class CalculateCableLossesTests(unittest.TestCase):
 
     def test_negative_cable34_when_path2_less_than_path1(self):
         """path2 < path1 时 cable34 为负（如现场 2.3 GHz 数据）。"""
-        result = calculate_cable_losses(db(32.58), db(32.2), db(30.0))
+        result = calculate_cable_losses(db(32.58), db(32.2))
         self.assertAlmostEqual(result.cable3.db, (32.2 - 32.58) / 2)
         self.assertTrue(result.cable3.db < 0)
-
-    def test_negative_cable12_when_path1_less_than_attenuator(self):
-        """path1 < 衰减器时 cable12 为负。"""
-        result = calculate_cable_losses(db(5.0), db(10.0), db(30.0))
-        self.assertTrue(result.cable1.db < 0)
-        self.assertTrue(result.cable2.db < 0)
 
     # --- 浮点精度 ---
 
     def test_float_precision_matches_snapshot(self):
-        """与 cable_loss_results.json 中 0.8 GHz 的实际数据对比。"""
-        # p1=32.3, p2=33.21, atten=30.0
-        result = calculate_cable_losses(db(32.3), db(33.21), db(30.0))
-        # cable1 = (32.3 - 30) / 2 = 1.15
-        self.assertAlmostEqual(result.cable1.db, 1.15, places=10)
+        """验证不带衰减器时的线损浮点精度。"""
+        # p1=32.3, p2=33.21；路径1不含衰减器
+        result = calculate_cable_losses(db(32.3), db(33.21))
+        # cable1 = 32.3 / 2 = 16.15
+        self.assertAlmostEqual(result.cable1.db, 16.15, places=10)
         # cable3 = (33.21 - 32.3) / 2 = 0.455
         self.assertAlmostEqual(result.cable3.db, 0.455, places=10)
 
@@ -381,9 +374,9 @@ class CalculateCableLossesTests(unittest.TestCase):
     def test_raw_numbers_and_wrong_units_are_rejected(self):
         """裸浮点数与错误单位不能静默进入线损计算。"""
         with self.assertRaises(TypeError):
-            calculate_cable_losses(32.3, 33.21, 30.0)  # type: ignore[arg-type]
+            calculate_cable_losses(32.3, 33.21)  # type: ignore[arg-type]
         with self.assertRaises(TypeError):
-            calculate_cable_losses(dbm(32.3), db(33.21), db(30.0))  # type: ignore[arg-type]
+            calculate_cable_losses(dbm(32.3), db(33.21))  # type: ignore[arg-type]
 
 
 class CalculatePath1CableLossesTests(unittest.TestCase):
@@ -394,15 +387,15 @@ class CalculatePath1CableLossesTests(unittest.TestCase):
     """
 
     def test_cable12_follows_the_shared_formula(self):
-        """cable12 = (path1 - atten) / 2，与完整公式同值。"""
-        result = calculate_path1_cable_losses(db(32.3), db(30.0))
-        self.assertAlmostEqual(result.cable1.db, 1.15, places=10)
-        self.assertAlmostEqual(result.cable2.db, 1.15, places=10)
+        """cable12 = path1 / 2，与完整公式同值。"""
+        result = calculate_path1_cable_losses(db(32.3))
+        self.assertAlmostEqual(result.cable1.db, 16.15, places=10)
+        self.assertAlmostEqual(result.cable2.db, 16.15, places=10)
         self.assertAlmostEqual(result.total_path1.db, 32.3)
 
     def test_unmeasured_fields_are_absent_not_zero(self):
         """cable3/cable4/total_path2 缺失——to_mapping() 不输出占位键。"""
-        result = calculate_path1_cable_losses(db(10.0), db(5.0))
+        result = calculate_path1_cable_losses(db(10.0))
         self.assertEqual(
             set(result.to_mapping()), {"cable1", "cable2", "total_path1"}
         )
@@ -412,15 +405,15 @@ class CalculatePath1CableLossesTests(unittest.TestCase):
 
     def test_cable1_equals_cable2(self):
         """线①和线②假设相等。"""
-        result = calculate_path1_cable_losses(db(25.0), db(20.0))
+        result = calculate_path1_cable_losses(db(25.0))
         self.assertEqual(result.cable1, result.cable2)
 
     def test_raw_numbers_and_wrong_units_are_rejected(self):
         """裸浮点数与错误单位不能静默进入线损计算。"""
         with self.assertRaises(TypeError):
-            calculate_path1_cable_losses(32.3, 30.0)  # type: ignore[arg-type]
+            calculate_path1_cable_losses(32.3)  # type: ignore[arg-type]
         with self.assertRaises(TypeError):
-            calculate_path1_cable_losses(dbm(32.3), db(30.0))  # type: ignore[arg-type]
+            calculate_path1_cable_losses(dbm(32.3))  # type: ignore[arg-type]
 
 
 class CompensateAmplifierOutputPowerTests(unittest.TestCase):

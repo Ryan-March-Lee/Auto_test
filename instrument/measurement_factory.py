@@ -42,6 +42,7 @@ from typing import Any, Mapping
 import pyvisa
 
 from application.errors import (
+    AutoTestError,
     CleanupError,
     DeviceCapabilityError,
     DeviceConnectionError,
@@ -57,6 +58,14 @@ from .drivers import ScpiPowerSupplyDriver, SignalGeneratorDriver, ScpiSpectrumA
 from .measurement_adapter import PortMeasurementAdapter
 from .power_control import PowerGroupPlan
 from .session import ManagedInstrumentSession
+from .spectrum_bandwidth import (
+    SPECTRUM_RBW_MAX_HZ,
+    SPECTRUM_RBW_MIN_HZ,
+    SPECTRUM_VBW_MAX_HZ,
+    SPECTRUM_VBW_MIN_HZ,
+    apply_spectrum_analyzer_bandwidth,
+    require_supported_spectrum_analyzer,
+)
 from .transport import VisaScpiTransport
 from .simulation import (
     SimulatedPowerSupply,
@@ -111,14 +120,23 @@ def create_measurement_port(
 
     dut_plan = dut_power_plan or PowerGroupPlan()
     driver_plan = driver_power_plan or PowerGroupPlan()
+    spectrum = SimulatedSpectrumAnalyzer(recorder=recorder)
     session = ManagedInstrumentSession(
         SimulatedSignalGenerator(recorder),
-        SimulatedSpectrumAnalyzer(recorder=recorder),
+        spectrum,
         SimulatedPowerSupply(recorder),
     )
     session.validate()
     session.connect()
     session.prepare()
+    try:
+        apply_spectrum_analyzer_bandwidth(spectrum)
+    except (AutoTestError, RuntimeError, ValueError) as error:
+        try:
+            session.close()
+        except CleanupError as cleanup_error:
+            raise error from cleanup_error
+        raise
     return PortMeasurementAdapter(
         session,
         dut_power_plan=dut_plan,
@@ -313,6 +331,8 @@ def _create_hardware_measurement_port(hardware_config_path: str, *, recorder=Non
         resources.append(signal_resource)
         spectrum_resource = _open_device(manager, plan.spectrum.address, "频谱仪")
         resources.append(spectrum_resource)
+        spectrum_identity = _query(spectrum_resource, "*IDN?", "频谱仪")
+        require_supported_spectrum_analyzer(spectrum_identity)
 
         configured_supplies = {}
         # 顺序就是计划里 ``supplies`` 的顺序（按 ``supply_id`` 排序），急停顺序里的
@@ -371,8 +391,13 @@ def _create_hardware_measurement_port(hardware_config_path: str, *, recorder=Non
             min_power_dbm=plan.signal.min_power_dbm,
             max_power_dbm=plan.signal.max_power_dbm,
         )
+        # 上面已核对型号；使用该设备规格，不能依赖设备端的静默钳位。
         spectrum = ScpiSpectrumAnalyzerDriver(
-            VisaScpiTransport(spectrum_resource, recorder=recorder)
+            VisaScpiTransport(spectrum_resource, recorder=recorder),
+            min_resolution_bandwidth_hz=SPECTRUM_RBW_MIN_HZ,
+            max_resolution_bandwidth_hz=SPECTRUM_RBW_MAX_HZ,
+            min_video_bandwidth_hz=SPECTRUM_VBW_MIN_HZ,
+            max_video_bandwidth_hz=SPECTRUM_VBW_MAX_HZ,
         )
         # 路由键是 ``supply_id``；标签只用于日志、关闭失败记录与错误消息。
         power = _ConfiguredPowerSupply(
@@ -393,6 +418,10 @@ def _create_hardware_measurement_port(hardware_config_path: str, *, recorder=Non
             # 驱动层没翻译的底层连接失败仍必须属于连接分类。
             raise DeviceConnectionError(f"设备连接失败: {error}") from error
         session.prepare()
+        # 带宽只在装配时设一次：三个阶段复用同一台频谱仪与会话，RBW/VBW 是仪器内部
+        # 的持续状态，改 span、换频点、结算阶段都不会把它改回去（已在本机型实测）。
+        # 因此不需要在任一测量步骤里重复下发，也就不会为每个测量点增加命令。
+        apply_spectrum_analyzer_bandwidth(spectrum)
         return PortMeasurementAdapter(
             session,
             dut_power_plan=plan.dut_power_plan,

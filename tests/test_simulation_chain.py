@@ -440,7 +440,9 @@ class SimulationChainTestCase(unittest.TestCase):
                 for row in result.points
             }
         )
-        return table, Decibels(float(result.attenuator_value))
+        # 线损结果只提供线缆表；驱动映射/主功放的衰减器仍来自当前测试配置。
+        scenario = self._scenario(MeasurementStage.AMPLIFIER)
+        return table, Decibels(float(scenario.source_config.attenuator_db))
 
     @staticmethod
     def _quantized_power(power_dbm):
@@ -642,11 +644,12 @@ class CableLossSimulationChainTests(SimulationChainTestCase):
         prepared = self.new_run()
         token = CancellationToken()
         sleeps = {"count": 0}
+        path1_count = len(prepared.configuration.test_plan.frequencies)
 
         def sleep_fn(_seconds):
             sleeps["count"] += 1
-            # 路径 1 共 11 点；路径 2 测完 2 个频点后请求停止。
-            if sleeps["count"] >= 13:
+            # 在路径 2 的第 3 点读数前停止，前两个频点已完整完成。
+            if sleeps["count"] == path1_count + 3:
                 token.request_stop(reason="测试停止")
 
         port = self._start_port(MeasurementType.CABLE_LOSS)

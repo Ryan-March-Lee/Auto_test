@@ -1,7 +1,13 @@
 import unittest
 
 from app.cancellation import CancellationToken, MeasurementCancelled
-from application.measurements.services import CableLossService
+from application.errors import MeasurementError
+from application.measurements.services import (
+    CABLE_LOSS_GAIN_TOLERANCE_DB,
+    CABLE_LOSS_MAX_LOSS_DB,
+    CableLossService,
+    _cable_loss_from_reading,
+)
 from application.ports.measurement_session import CleanupStepStatus
 from app.events import CheckpointEvent, RealtimeDataEvent
 from tests.fakes import RecordingSafetyCleanup, safety_cleanup_for
@@ -45,7 +51,131 @@ class _Events:
         self.events.append(event)
 
 
+class _RecordingInstrument:
+    """按调用顺序记录动作，用于核对“先配置频谱仪、后开 RF”的时序。"""
+
+    signal_gen = object()
+
+    def __init__(self, readings=(-10.0,)):
+        self.operations = []
+        self.readings = list(readings)
+
+    def set_frequency(self, frequency):
+        self.operations.append(("set_frequency", frequency))
+
+    def set_power(self, power):
+        self.operations.append(("set_power", power))
+
+    def rf_output_on(self):
+        self.operations.append(("rf_output_on",))
+
+    def rf_output_off(self):
+        self.operations.append(("rf_output_off",))
+
+    def set_center_frequency(self, frequency):
+        self.operations.append(("set_center_frequency", frequency))
+
+    def set_span(self, span):
+        self.operations.append(("set_span", span))
+
+    def measure_power_with_average(self):
+        self.operations.append(("measure_power",))
+        value = self.readings.pop(0) if self.readings else -10.0
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    def close_all(self, close_rf=False):
+        return []
+
+
+class CableLossServiceTimingTests(unittest.TestCase):
+    """线损读数的时序：频谱仪必须先配置到本次频点，再打开 RF。"""
+
+    def _measure_once(self, instrument):
+        service = CableLossService(
+            {"test_frequencies": [1.0]},
+            instrument,
+            run_id="run-cable-loss-timing",
+            safety_cleanup=safety_cleanup_for(instrument),
+            sleep_fn=lambda seconds: instrument.operations.append(("settle", seconds)),
+        )
+        return service.measure_path_loss(1.0)
+
+    def test_analyzer_is_configured_before_rf_is_enabled(self):
+        instrument = _RecordingInstrument()
+        self._measure_once(instrument)
+        operations = [name for name, *_ in instrument.operations]
+        self.assertLess(
+            operations.index("set_center_frequency"),
+            operations.index("rf_output_on"),
+            "中心频率必须在 RF 打开之前写入，否则 marker 会停在旧轨迹上",
+        )
+        self.assertLess(operations.index("set_span"), operations.index("rf_output_on"))
+
+    def test_settle_wait_happens_before_the_reading(self):
+        instrument = _RecordingInstrument()
+        self._measure_once(instrument)
+        self.assertEqual(
+            instrument.operations[-4:],
+            [("rf_output_on",), ("settle", 1.0), ("measure_power",), ("rf_output_off",)],
+        )
+
+    def test_reading_is_reported_as_loss_with_point_information(self):
+        instrument = _RecordingInstrument(readings=(-1.28,))
+        self.assertAlmostEqual(self._measure_once(instrument), 1.28)
+
+    def test_noise_floor_reading_fails_instead_of_becoming_a_huge_loss(self):
+        """没有信号时（现场 -85…-102 dBm 的噪声地板）必须报错，不能给出 85 dB 损耗。"""
+        instrument = _RecordingInstrument(readings=(-88.0,))
+        with self.assertRaisesRegex(MeasurementError, "1 GHz"):
+            self._measure_once(instrument)
+        self.assertIn(("rf_output_off",), instrument.operations, "失败路径仍必须关闭 RF")
+
+    def test_gain_reading_fails_instead_of_becoming_negative_loss(self):
+        instrument = _RecordingInstrument(readings=(3.0,))
+        with self.assertRaisesRegex(MeasurementError, "增益"):
+            self._measure_once(instrument)
+
+    def test_reading_validation_boundaries(self):
+        self.assertAlmostEqual(
+            _cable_loss_from_reading(-(CABLE_LOSS_MAX_LOSS_DB), 1.0),
+            CABLE_LOSS_MAX_LOSS_DB,
+        )
+        self.assertAlmostEqual(
+            _cable_loss_from_reading(CABLE_LOSS_GAIN_TOLERANCE_DB, 1.0),
+            -CABLE_LOSS_GAIN_TOLERANCE_DB,
+        )
+        for value in (-CABLE_LOSS_MAX_LOSS_DB - 0.5, CABLE_LOSS_GAIN_TOLERANCE_DB + 0.5):
+            with self.subTest(value=value), self.assertRaises(MeasurementError):
+                _cable_loss_from_reading(value, 1.0)
+
+    def test_non_numeric_and_non_finite_readings_are_rejected(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value), self.assertRaises(MeasurementError):
+                _cable_loss_from_reading(value, 1.0)
+        with self.assertRaises(MeasurementError):
+            _cable_loss_from_reading(True, 1.0)
+        with self.assertRaises(MeasurementError):
+            _cable_loss_from_reading("-10", 1.0)
+
+
 class CableLossServiceTests(unittest.TestCase):
+    def test_attenuator_configuration_is_not_required(self):
+        instrument = _Instrument()
+        service = CableLossService(
+            {"test_frequencies": [1.0]},
+            instrument,
+            run_id="run-cable-loss-no-attenuator",
+            safety_cleanup=safety_cleanup_for(instrument),
+            sleep_fn=lambda _: None,
+        )
+
+        result = service.run()
+
+        self.assertNotIn("attenuator_value", result)
+        self.assertEqual(result["cable_losses"]["1.0"]["cable1"], 5.0)
+
     def test_path2_confirmation_is_not_published_again_when_continuing(self):
         events = _Events()
         instrument = _Instrument()
@@ -65,6 +195,7 @@ class CableLossServiceTests(unittest.TestCase):
 
         result = service.run(path2_confirmed=True)
         self.assertIn("cable_losses", result)
+        self.assertNotIn("attenuator_value", result)
         checkpoints = [event.checkpoint for event in events.events if isinstance(event, CheckpointEvent)]
         self.assertEqual(checkpoints, ["path1", "path2"])
 
@@ -75,7 +206,8 @@ class CableLossServiceTests(unittest.TestCase):
         self.assertEqual(
             set(path1_losses), {"cable1", "cable2", "total_path1"}
         )
-        self.assertEqual(realtime[-1].data["cable_losses"]["cable1"], 0.0)
+        self.assertEqual(realtime[-1].data["cable_losses"]["cable1"], 5.0)
+        self.assertEqual(realtime[0].data["cable_losses"]["cable1"], 5.0)
 
 
 class _CleanupObservableInstrument:

@@ -56,3 +56,22 @@ path changes, and record a fresh report before claiming the changed path is
 validated. A front-panel remote-control indicator may remain after VISA
 cleanup; use the instrument's documented Local operation and check for other
 VISA clients before treating that indicator as a connection leak.
+
+## Ceyear 4082F fixed-bandwidth acceptance
+
+Copy `smoke_config.bandwidth_acceptance.example.json` to an untracked file such
+as `smoke_config.bandwidth_acceptance.local.json` under `hardware/` and fill in
+the analyzer address. Use the same empty-setup gate and command above, passing
+`--config hardware/smoke_config.bandwidth_acceptance.local.json` instead. This
+mode opens only the analyzer, checks `*IDN?` for the Ceyear 4082F before any
+write, and does not operate the RF source or power supplies.
+
+The test verifies two starting states by readback: both bandwidths in AUTO,
+and both in manual with RBW 300 kHz / VBW 100 kHz. It applies the production
+helper from each state and requires both AUTO flags off and RBW 1 MHz / VBW
+300 kHz. It checks that a center-frequency/span change preserves this state,
+then restores and verifies the original center/span even on failure. Success
+leaves the analyzer at the fixed manual bandwidths, **not** its previous
+bandwidths. Readback, restoration, and resource-close failures fail the test
+and are recorded in the local report; if the run fails, check the analyzer
+state before use. This mode has not yet been run on site.

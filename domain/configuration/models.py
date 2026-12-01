@@ -712,6 +712,19 @@ class RunConfiguration:
     run_mapping: RunResourceMapping
 
 
+SETTLE_DELAY_KEY = "settle_delay_s"
+MAX_SETTLE_DELAY_S = 60.0
+
+
+def validate_settle_delay_seconds(value: Any) -> float:
+    """校验显式配置的稳定时间，并以秒为单位返回。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"必须是秒数，收到 {type(value).__name__}")
+    if not 0 <= value <= MAX_SETTLE_DELAY_S:
+        raise ValueError(f"必须在 0 与 {MAX_SETTLE_DELAY_S:g} 秒之间，收到 {value!r}")
+    return float(value)
+
+
 def validate_test_plan(plan: Union[TestPlan, Mapping[str, Any]]) -> ConfigValidationResult:
     plan = _as_test_plan(plan)
     errors: List[ConfigIssue] = []
@@ -766,6 +779,11 @@ def validate_test_plan(plan: Union[TestPlan, Mapping[str, Any]]) -> ConfigValida
         error("compression_point.type", "必须是 1dB、3dB 或 5dB")
     _number(plan.attenuator_value, "attenuator.value", error, non_negative=True)
     _number(plan.max_input_power, "dut.max_input_power", error)
+    if isinstance(plan.other_parameters, Mapping) and SETTLE_DELAY_KEY in plan.other_parameters:
+        try:
+            validate_settle_delay_seconds(plan.other_parameters[SETTLE_DELAY_KEY])
+        except ValueError as issue:
+            error(f"other_parameters.{SETTLE_DELAY_KEY}", str(issue))
     legacy = _is_legacy_plan(plan)
     if legacy:
         if not plan.dut_power_channels:

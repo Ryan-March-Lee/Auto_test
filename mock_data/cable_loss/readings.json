@@ -4,7 +4,7 @@
   "measurement_type": "cable_loss",
   "source": {
     "scenario": "scenario.json",
-    "scenario_sha256": "7200f64b21b0f5359a4892c511d2dde76f137e479e98f7fe525df7fadb7d1c6e",
+    "scenario_sha256": "5500374fc8c741965de03ce109d6c49af65e7dee582041e3ca69f76752c829b6",
     "cable_loss_result": null,
     "cable_loss_sha256": null,
     "driver_mapping_result": null,
@@ -15,112 +15,112 @@
       {
         "frequency_ghz": 1.0,
         "path": 1,
-        "raw_dbm": -41.842
+        "raw_dbm": -1.842
       },
       {
         "frequency_ghz": 1.1,
         "path": 1,
-        "raw_dbm": -41.888
+        "raw_dbm": -1.888
       },
       {
         "frequency_ghz": 1.2,
         "path": 1,
-        "raw_dbm": -41.936
+        "raw_dbm": -1.936
       },
       {
         "frequency_ghz": 1.3,
         "path": 1,
-        "raw_dbm": -41.986
+        "raw_dbm": -1.986
       },
       {
         "frequency_ghz": 1.4,
         "path": 1,
-        "raw_dbm": -42.038
+        "raw_dbm": -2.038
       },
       {
         "frequency_ghz": 1.5,
         "path": 1,
-        "raw_dbm": -42.092
+        "raw_dbm": -2.092
       },
       {
         "frequency_ghz": 1.6,
         "path": 1,
-        "raw_dbm": -42.148
+        "raw_dbm": -2.148
       },
       {
         "frequency_ghz": 1.7,
         "path": 1,
-        "raw_dbm": -42.206
+        "raw_dbm": -2.206
       },
       {
         "frequency_ghz": 1.8,
         "path": 1,
-        "raw_dbm": -42.266
+        "raw_dbm": -2.266
       },
       {
         "frequency_ghz": 1.9,
         "path": 1,
-        "raw_dbm": -42.328
+        "raw_dbm": -2.328
       },
       {
         "frequency_ghz": 2.0,
         "path": 1,
-        "raw_dbm": -42.392
+        "raw_dbm": -2.392
       },
       {
         "frequency_ghz": 1.0,
         "path": 2,
-        "raw_dbm": -43.418
+        "raw_dbm": -3.418
       },
       {
         "frequency_ghz": 1.1,
         "path": 2,
-        "raw_dbm": -43.49
+        "raw_dbm": -3.49
       },
       {
         "frequency_ghz": 1.2,
         "path": 2,
-        "raw_dbm": -43.566
+        "raw_dbm": -3.566
       },
       {
         "frequency_ghz": 1.3,
         "path": 2,
-        "raw_dbm": -43.644
+        "raw_dbm": -3.644
       },
       {
         "frequency_ghz": 1.4,
         "path": 2,
-        "raw_dbm": -43.726
+        "raw_dbm": -3.726
       },
       {
         "frequency_ghz": 1.5,
         "path": 2,
-        "raw_dbm": -43.81
+        "raw_dbm": -3.81
       },
       {
         "frequency_ghz": 1.6,
         "path": 2,
-        "raw_dbm": -43.898
+        "raw_dbm": -3.898
       },
       {
         "frequency_ghz": 1.7,
         "path": 2,
-        "raw_dbm": -43.988
+        "raw_dbm": -3.988
       },
       {
         "frequency_ghz": 1.8,
         "path": 2,
-        "raw_dbm": -44.082
+        "raw_dbm": -4.082
       },
       {
         "frequency_ghz": 1.9,
         "path": 2,
-        "raw_dbm": -44.178
+        "raw_dbm": -4.178
       },
       {
         "frequency_ghz": 2.0,
         "path": 2,
-        "raw_dbm": -44.278
+        "raw_dbm": -4.278
       }
     ]
   }

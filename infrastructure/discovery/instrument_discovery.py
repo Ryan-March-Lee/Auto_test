@@ -31,6 +31,7 @@ from __future__ import annotations
 import ipaddress
 import socket
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from enum import Enum
@@ -275,18 +276,29 @@ class IdnProbe(Protocol):
 
 def _read_idn(host: str, port: int, timeout_s: float) -> str:
     """用一次性 TCP 连接读取 ``*IDN?``；任何 IO 失败都由调用方计入未响应。"""
+    deadline = time.monotonic() + timeout_s
+
+    def remaining() -> float:
+        value = deadline - time.monotonic()
+        if value <= 0:
+            raise TimeoutError("SCPI 身份探测超时")
+        return value
+
     with socket.create_connection((host, port), timeout=timeout_s) as connection:
-        connection.settimeout(timeout_s)
+        connection.settimeout(remaining())
         connection.sendall(_IDN_COMMAND)
-        chunks: list[bytes] = []
-        while True:
-            chunk = connection.recv(4096)
+        response = bytearray()
+        while len(response) < 4096:
+            connection.settimeout(remaining())
+            chunk = connection.recv(4096 - len(response))
             if not chunk:
                 break
-            chunks.append(chunk)
+            response.extend(chunk)
             if b"\n" in chunk:
                 break
-    return b"".join(chunks).decode("ascii", errors="replace").strip()
+        else:
+            raise OSError("SCPI 身份响应过长")
+    return response.decode("ascii", errors="replace").strip()
 
 
 class TcpIdnProbe:
@@ -469,8 +481,10 @@ class InstrumentScanner:
     def cancelled(self) -> bool:
         return self._cancel.is_set()
 
-    def scan(self, subnet: Any, *, progress: Any = None) -> ScanResult:
-        """扫描网段，返回发现结果；``progress(已完成, 总数)`` 可用于界面进度。"""
+    def scan(
+        self, subnet: Any, *, progress: Any = None, resolve_duplicates: bool = True
+    ) -> ScanResult:
+        """扫描网段。定向重连保留重复身份，由调用方显式处理歧义。"""
         network = parse_scan_subnet(subnet)
         hosts = _hosts(network)
         targets = [(host, port) for host in hosts for port in self.ports]
@@ -521,6 +535,8 @@ class InstrumentScanner:
             executor.shutdown(wait=True, cancel_futures=True)
 
         resolved, notices = _resolve_devices(devices)
+        if not resolve_duplicates:
+            resolved = tuple(sorted(devices, key=lambda item: (_ip_sort_key(item.ip), item.port)))
         return ScanResult(
             devices=resolved,
             subnet=str(network),

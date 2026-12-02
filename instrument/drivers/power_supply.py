@@ -95,6 +95,19 @@ class ScpiPowerSupplyDriver(ScpiDriverBase):
         self._set_timeout(timeout_s)
         return self._read_non_negative_float(f":MEASure:VOLTage? {channel}", "voltage_v")
 
+    def read_output_enabled(self, channel: str, *, timeout_s: float = 5.0) -> bool:
+        channel, _number = self._validated_channel(channel)
+        self._set_timeout(timeout_s)
+        self._require_connected()
+        response = self.transport.query(f"OUTP? {channel}").strip().upper()
+        if response in {"0", "OFF"}:
+            self._outputs[channel] = False
+            return False
+        if response in {"1", "ON"}:
+            self._outputs[channel] = True
+            return True
+        raise ValueError(f"{channel} 输出状态无法识别: {response!r}")
+
     def read_current_a(self, channel: str, *, timeout_s: float = 5.0) -> float:
         channel, _number = self._validated_channel(channel)
         self._set_timeout(timeout_s)

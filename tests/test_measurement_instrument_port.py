@@ -192,10 +192,12 @@ class MeasurementInstrumentPortTests(unittest.TestCase):
             for call in ast.walk(node):
                 if not isinstance(call, ast.Call):
                     continue
-                for keyword in call.keywords:
-                    if keyword.arg != "power_cleanup":
-                        continue
-                    capability = _inst_ctrl_capability(keyword.value)
+                # 主功放在同一个设备关断能力外加重连策略，驱动映射直接传入。
+                targets = [keyword.value for keyword in call.keywords if keyword.arg == "power_cleanup"]
+                if isinstance(call.func, ast.Attribute) and call.func.attr == "_cleanup_amplifier":
+                    targets.extend(call.args)
+                for target in targets:
+                    capability = _inst_ctrl_capability(target)
                     self.assertIsNotNone(
                         capability,
                         f"{node.name} 的 power_cleanup 必须来自已声明的设备能力",

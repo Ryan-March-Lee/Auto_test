@@ -33,13 +33,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Mapping
 
 from domain.instruments.labels import supply_identity_text
 
-from .power_control import PowerGroupPlan
+from .power_control import DrainShutdownPolicy, PowerGroupPlan
 from .power_routing import (
     ChannelRouting,
     SupplyKeyResolution,
@@ -90,6 +92,10 @@ class SupplyPlan:
     full_code: Any
     identity_text: str
     declared_channels: tuple[str, ...]
+    # 物理通道 → (OVP 使能, OVP 阈值, OCP 使能, OCP 阈值)。
+    protections: Mapping[str, tuple[bool | None, float | None, bool | None, float | None]] = field(
+        default_factory=dict
+    )
 
 
 @dataclass(frozen=True)
@@ -103,6 +109,7 @@ class HardwareAssemblyPlan:
     driver_power_plan: PowerGroupPlan
     channel_labels: Mapping[str, str]
     emergency_channels: tuple[tuple[int, str], ...]
+    drain_shutdown_policy: DrainShutdownPolicy | None = None
 
     @property
     def supply_labels(self) -> dict[str, str]:
@@ -169,6 +176,7 @@ def hardware_assembly_plan(config: Mapping[str, Any]) -> HardwareAssemblyPlan:
         spectrum_address=spectrum_address,
         supplies=supplies,
         routing=routing,
+        drain_shutdown_policy=_drain_shutdown_policy(config, routing, routed),
     )
 
 
@@ -179,6 +187,7 @@ def _plan(
     spectrum_address: str,
     supplies: tuple[SupplyPlan, ...],
     routing: ChannelRouting,
+    drain_shutdown_policy: DrainShutdownPolicy | None,
 ) -> HardwareAssemblyPlan:
     """把已校验的事实装订成只读计划（映射冻结，避免构造方顺手改计划）。"""
     return HardwareAssemblyPlan(
@@ -195,6 +204,37 @@ def _plan(
         driver_power_plan=routing.driver_power_plan,
         channel_labels=_readonly(routing.channel_labels),
         emergency_channels=routing.emergency_channels,
+        drain_shutdown_policy=drain_shutdown_policy,
+    )
+
+
+def _drain_shutdown_policy(config, routing, resolution) -> DrainShutdownPolicy | None:
+    dut = _mapping_section(config, "dut_config", optional=True)
+    value = dut.get("drain_channel")
+    if value is None or value == []:
+        return None
+    routes = value if isinstance(value, (list, tuple)) else (value,)
+    drains = []
+    for route in routes:
+        if not isinstance(route, Mapping):
+            raise ValueError("漏极关断依赖必须是明确的供电通道路由")
+        reference = route.get("supply_id")
+        supply = resolution.supply_keys.get(reference, reference)
+        token = f"{supply}/{route.get('channel')}"
+        if token not in routing.dut_power_plan.tokens or token in drains:
+            raise ValueError(f"无效或重复的 DUT 漏极关断依赖: {token}")
+        drains.append(token)
+    parameters = _mapping_section(config, "other_parameters", optional=True)
+    formal = _mapping_section(config, "test_plan", optional=True)
+    formal_parameters = _mapping_section(formal, "other_parameters", "test_plan", optional=True)
+    voltage = parameters.get("drain_safe_voltage_v", formal_parameters.get("drain_safe_voltage_v"))
+    if voltage is not None and (
+        isinstance(voltage, bool) or not isinstance(voltage, (int, float))
+        or not 0 < voltage < math.inf
+    ):
+        raise ValueError("other_parameters.drain_safe_voltage_v 必须是经验证的有限正电压值")
+    return DrainShutdownPolicy(
+        tuple(drains), frozenset(routing.dut_power_plan.tokens).difference(drains), voltage
     )
 
 
@@ -207,6 +247,7 @@ def _supply_plan(
     """一台电源的构造事实：地址、短标签、身份字段、审计文本与声明通道。"""
     power_config = power_configs[supply_id]
     label = routed.supply_labels[supply_id]
+    channels = declared_channels(power_config, supply_id)
     return SupplyPlan(
         supply_id=supply_id,
         address=supply_addresses[supply_id],
@@ -218,8 +259,29 @@ def _supply_plan(
             power_config.get("full_code"),
             power_config.get("device_key"),
         ),
-        declared_channels=tuple(declared_channels(power_config, supply_id)),
+        declared_channels=tuple(channels),
+        protections=MappingProxyType({
+            channel: _channel_protections(settings) for channel, settings in channels.items()
+        }),
     )
+
+
+def _channel_protections(settings: Any) -> tuple[bool | None, float | None, bool | None, float | None]:
+    def protection(name: str) -> tuple[bool | None, float | None]:
+        values = settings.get(name) if isinstance(settings, Mapping) else None
+        if not isinstance(values, Mapping):
+            return None, None
+        enabled = values.get("protection_enabled")
+        threshold = values.get("protection")
+        valid = (
+            isinstance(threshold, (int, float)) and not isinstance(threshold, bool)
+            and 0 <= threshold < math.inf
+        )
+        return enabled if isinstance(enabled, bool) else None, float(threshold) if valid else None
+
+    ovp_enabled, ovp_threshold = protection("voltage")
+    ocp_enabled, ocp_threshold = protection("current")
+    return ovp_enabled, ovp_threshold, ocp_enabled, ocp_threshold
 
 
 def _checked_supply_addresses(

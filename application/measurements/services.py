@@ -27,15 +27,16 @@ from __future__ import annotations
 
 import logging
 import math
+import sys
 import time
 from collections.abc import Mapping as MappingABC
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol
 
-from app.cancellation import CancellationToken
+from app.cancellation import CancellationToken, MeasurementCancelled
 from app.events import CheckpointEvent, EventSink, MessageEvent, ProgressEvent, RealtimeDataEvent
-from app.events import StoppedEvent
-from application.errors import MeasurementError
+from app.events import RecoveryProgressEvent, StoppedEvent
+from application.errors import CleanupError, MeasurementError, PowerCommunicationError, ProtocolError
 from application.ports.measurement_session import (
     CleanupRecord,
     MeasurementSessionBinding,
@@ -82,6 +83,7 @@ from instrument.ports import (
     DUT_POWER_CAPABILITIES,
     SIGNAL_MEASUREMENT_CAPABILITIES,
     MeasurementInstrumentPort,
+    PowerRecoveryPort,
     require_measurement_capabilities,
 )
 
@@ -1262,6 +1264,8 @@ class AmplifierMeasurementService(_Service):
 
     measurement_type = "amplifier_measurement"
     default_settle_delay_s = DEFAULT_AMPLIFIER_SETTLE_DELAY_S
+    # 对整次测量限次，避免坏链路反复恢复又失联而长时间保持偏置。
+    max_sweep_recoveries = 3
 
     def __init__(self, inputs: AmplifierMeasurementInputs, instrument: MeasurementInstrumentPort,
                  loss_data: Mapping[str, Any],
@@ -1296,6 +1300,8 @@ class AmplifierMeasurementService(_Service):
         self.configuration_snapshot = dict(configuration_snapshot or {})
         # 完整频点的结果；停止时只保存已经完整扫完的频点。
         self._results: dict[str, Any] = {}
+        self._sweep_recoveries = 0
+        self._power_recovery = instrument if isinstance(instrument, PowerRecoveryPort) else None
 
     def partial_payload(self) -> dict[str, Any]:
         """返回已经完整扫完的主功放频点结果。"""
@@ -1417,8 +1423,9 @@ class AmplifierMeasurementService(_Service):
         baseline = None
         baseline_points = 3
         compression_type = f"{compression_value.db:g}dB"
-        self.inst_ctrl.rf_output_on()
         try:
+            self._check_cancelled()
+            self.inst_ctrl.rf_output_on()
             for index, (dut_target, sg_set, driver_output) in enumerate(scan_points):
                 self._check_cancelled()
                 # 无驱动模式记录的 DUT 输入就是目标点本身（不再二次扣减线损），
@@ -1501,7 +1508,7 @@ class AmplifierMeasurementService(_Service):
                 if last_progress < boundary:
                     self._progress(boundary, "scan")
         finally:
-            self.inst_ctrl.rf_output_off()
+            self._finish_action(self.inst_ctrl.rf_output_off, "扫频后的 RF 关闭")
         result = calculate_compression_result(
             [Decibels(value) for value in data["gain"]],
             [PowerDbm(value) for value in data["input_power_dut"]],
@@ -1516,6 +1523,84 @@ class AmplifierMeasurementService(_Service):
                 "small_signal_gain": result.small_signal_gain.db, "sweep_data": data,
                 "compression_achieved": result.compression_achieved}
 
+    def _recovery_event(self, supply_id, phase, message, done=0, total=0) -> None:
+        _publish(self.event_sink, RecoveryProgressEvent(
+            self.run_id, phase=phase, supply_id=supply_id, message=message,
+            done=done, total=total,
+        ))
+
+    def _recover_supply(self, error, *, verify_bias: bool) -> None:
+        port = self._power_recovery
+        assert port is not None
+        supply_id = error.supply_id
+        logger.warning("主功放电源通信故障 run_id=%s: %s", self.run_id, error, exc_info=error)
+        self._recovery_event(supply_id, "reconnecting", "正在确认射频已关闭")
+        self.inst_ctrl.rf_output_off()
+        port.confirm_rf_off()
+        port.recover_power_supply(
+            supply_id,
+            report=lambda phase, message, done=0, total=0: self._recovery_event(
+                supply_id, phase, message, done, total
+            ),
+            check_cancelled=self._check_cancelled if verify_bias else lambda: None,
+            verify_bias=verify_bias,
+        )
+
+    def _sweep_with_recovery(self, frequency, *, frequency_index, frequency_count):
+        port = self._power_recovery
+        while True:
+            self._check_cancelled()
+            try:
+                return self.perform_power_sweep(
+                    frequency.ghz, frequency_index=frequency_index, frequency_count=frequency_count,
+                )
+            except PowerCommunicationError as error:
+                if port is None:
+                    raise
+                try:
+                    if self._sweep_recoveries >= self.max_sweep_recoveries:
+                        raise MeasurementError("已达到本次测量的自动恢复上限")
+                    self._sweep_recoveries += 1
+                    self._recover_supply(error, verify_bias=True)
+                    self._check_cancelled()
+                except MeasurementCancelled:
+                    self._recovery_event(error.supply_id, "stopping", "已请求停止，正在安全下电")
+                    raise
+                except (ProtocolError, OSError, RuntimeError, ValueError) as recovery_error:
+                    message = f"电源 {error.supply_id} 恢复失败，偏置状态待人工确认: {recovery_error}"
+                    port.hold_power_shutdown(message, supply_id=error.supply_id)
+                    self._recovery_event(error.supply_id, "failed", message)
+                    raise MeasurementError(message) from error
+                self._recovery_event(error.supply_id, "recovered", f"供电核验通过，重扫 {frequency.key} GHz")
+
+    def _power_off_with_recovery(self, power_off: Callable[[], None]) -> None:
+        port = self._power_recovery
+        try:
+            power_off()
+        except CleanupError as error:
+            fault = self._power_communication_fault(error)
+            if fault is None or port is None:
+                raise
+            try:
+                self._recover_supply(fault, verify_bias=False)
+                power_off()
+            except (ProtocolError, OSError, RuntimeError, ValueError) as recovery_error:
+                message = f"安全下电未完成，偏置状态待人工确认: {recovery_error}"
+                port.hold_power_shutdown(message, supply_id=fault.supply_id)
+                self._recovery_event(fault.supply_id, "failed", message)
+                raise error from recovery_error
+            self._recovery_event(fault.supply_id, "recovered", "通信已恢复，安全下电已完成")
+
+    @staticmethod
+    def _power_communication_fault(error):
+        if isinstance(error, PowerCommunicationError):
+            return error
+        for failure in getattr(error, "failures", ()):
+            found = AmplifierMeasurementService._power_communication_fault(failure.error)
+            if found is not None:
+                return found
+        return None
+
     def run(self) -> dict[str, Any]:
         results = self._results
         try:
@@ -1528,16 +1613,34 @@ class AmplifierMeasurementService(_Service):
             frequencies = tuple(self.inputs.frequencies)
             for frequency_index, frequency in enumerate(frequencies):
                 self._check_cancelled()
-                results[frequency.key] = self.perform_power_sweep(
-                    frequency.ghz,
+                results[frequency.key] = self._sweep_with_recovery(
+                    frequency,
                     frequency_index=frequency_index,
                     frequency_count=len(frequencies),
                 )
             result = {"results": results, "configuration_snapshot": self.configuration_snapshot}
-            self._save(result)
-            return result
         finally:
-            self._cleanup(power_cleanup=self.inst_ctrl.power_off_sequence)
+            self._finish_action(
+                lambda: self._cleanup_amplifier(self.inst_ctrl.power_off_sequence), "主功放安全清理"
+            )
+        self._check_cancelled()
+        self._save(result)
+        return result
+
+    def _cleanup_amplifier(self, power_off: Callable[[], None]) -> None:
+        super()._cleanup(lambda: self._power_off_with_recovery(power_off))
+
+    def _finish_action(self, action: Callable[[], None], description: str) -> None:
+        primary = sys.exception()
+        if primary is not None and not isinstance(primary, MeasurementCancelled):
+            logger.error("主功放测量异常 run_id=%s", self.run_id, exc_info=primary)
+        try:
+            action()
+        except (CleanupError, ProtocolError, OSError, RuntimeError, ValueError) as error:
+            if primary is None:
+                raise
+            logger.exception("%s失败 run_id=%s", description, self.run_id)
+            primary.add_note(f"{description}失败: {error}")
 
 
 __all__ = [

@@ -27,6 +27,7 @@ class _ControllerSignals(QObject):
     """Qt signals keep page callbacks on their receiver's Qt thread."""
 
     progress = Signal(int)
+    recovery_progress = Signal(object)
     message = Signal(str)
     data_update = Signal(object)
     result = Signal(object)
@@ -76,9 +77,11 @@ class MeasurementController:
         self.signals = _ControllerSignals()
         self._state = ControllerState()
         self._worker: Any = None
+        self._active_run_id: str | None = None
         self._worker_lifecycle = WorkerLifecycleCoordinator(
             {
                 "progress": self._on_progress,
+                "recovery_progress": self._on_recovery_progress,
                 "message": self._on_message,
                 "data_update": self.signals.data_update.emit,
                 "result": self._on_result,
@@ -159,6 +162,7 @@ class MeasurementController:
                 measurement_port=self._measurement_port,
             )
             self._worker = worker
+            self._active_run_id = effective_command.prepared_run.run_id
             self._worker_lifecycle.bind(worker)
             self._set_state(kind, preparing.run())
             worker.start()
@@ -191,6 +195,14 @@ class MeasurementController:
         if self._state.view_state is not None and self._state.status is MeasurementStatus.RUNNING:
             self._update_view(progress=max(0, min(100, int(value))))
         self.signals.progress.emit(value)
+
+    def _on_recovery_progress(self, event: Any) -> None:
+        if event.run_id != self._active_run_id:
+            return
+        if self._state.kind is not MeasurementKind.AMPLIFIER:
+            return
+        if self._state.status in (MeasurementStatus.RUNNING, MeasurementStatus.STOPPING):
+            self.signals.recovery_progress.emit(event)
 
     def _on_message(self, text: str) -> None:
         if self._log_sink is not None:
@@ -294,6 +306,7 @@ class MeasurementController:
         worker = self._worker
         self._worker_lifecycle.disconnect()
         self._worker = None
+        self._active_run_id = None
         if isinstance(worker, QObject):
             worker.deleteLater()
 

@@ -7,8 +7,9 @@ from typing import Callable, Iterable, Mapping
 from application.errors import FailureRecord
 from infrastructure.logging.app_logging import get_logger
 
-from .power_control import PowerController, PowerGroupPlan
+from .power_control import PowerControlError, PowerController, PowerGroupPlan, PowerOffInterlock
 from .safety import InstrumentSafetyError
+from .session import ManagedInstrumentSession
 
 logger = get_logger(__name__)
 
@@ -77,6 +78,7 @@ class PortMeasurementAdapter:
             )
         )
         self._session_cleaned = False
+        self._held_supply_id: str | None = None
         self._active_power_groups: dict[str, tuple[str, ...]] = {}
         # 组本次尝试上电的先后顺序：阶段结算按它逆序关闭，先 DUT 后驱动功放。
         self._powered_group_order: list[str] = []
@@ -105,6 +107,8 @@ class PortMeasurementAdapter:
             channel_delays_s=delays,
             sleep_fn=self.sleep_fn,
             channel_labels=self.power_channel_labels,
+            shutdown_policy=self.session.shutdown_policy if isinstance(self.session, ManagedInstrumentSession) else None,
+            halt_on_failure=isinstance(self.session, ManagedInstrumentSession) and self.session.halt_power_off_on_failure,
         )
 
     def set_frequency(self, frequency_ghz: float, *, timeout_s: float = 5.0) -> None:
@@ -136,6 +140,37 @@ class PortMeasurementAdapter:
 
     def rf_output_off(self, *, timeout_s: float = 5.0) -> None:
         self.session.set_rf_enabled(False, timeout_s=timeout_s)
+
+    def confirm_rf_off(self, *, timeout_s: float = 5.0) -> None:
+        if self.signal_generator.read_rf_enabled(timeout_s=timeout_s) is not False:
+            raise RuntimeError("射频输出未确认关闭")
+
+    def recover_power_supply(
+        self, supply_id: str, *, report, check_cancelled, verify_bias: bool
+    ) -> None:
+        active = tuple(channel for group in self._powered_group_order
+                       for channel in self._active_power_groups[group])
+        self.power_supply.recover_supply(
+            supply_id, report=report, check_cancelled=check_cancelled,
+            verify_bias=verify_bias, active_channels=active,
+        )
+
+    def hold_power_shutdown(self, reason: str, *, supply_id: str) -> None:
+        self.session.power_shutdown_hold = reason
+        self._held_supply_id = supply_id
+
+    def retry_held_power_shutdown(self) -> None:
+        """仅供操作者主动重试清理：重新核对身份，仍由漏极联锁放行。"""
+        if self._held_supply_id is None:
+            return
+        self.rf_output_off()
+        self.confirm_rf_off()
+        self.recover_power_supply(
+            self._held_supply_id, report=lambda *args: None,
+            check_cancelled=lambda: None, verify_bias=False,
+        )
+        self.session.power_shutdown_hold = None
+        self._held_supply_id = None
 
     def start_measurement(self) -> None:
         """Enter the measurement state without enabling DUT power outputs."""
@@ -188,17 +223,22 @@ class PortMeasurementAdapter:
         """
         errors = []
         self._last_emergency_power_off_succeeded = []
-        for index, channel in self.emergency_channels:
-            try:
-                self.power_supply.set_output_enabled(channel, False, timeout_s=timeout_s)
-            except Exception as error:
-                logger.error(
-                    "紧急关闭电源通道失败 %s: %s", self._channel_display(channel), error
-                )
-                errors.append(error)
-            else:
-                logger.info("紧急关闭电源通道 %s", self._channel_display(channel))
-                self._last_emergency_power_off_succeeded.append((index, channel))
+        targets = tuple(channel for _, channel in reversed(self.emergency_channels))
+        controller = self._controller(PowerGroupPlan(), channels=targets)
+        try:
+            if isinstance(self.session, ManagedInstrumentSession):
+                self.session.require_power_shutdown_allowed()
+            controller.power_off(timeout_s=timeout_s)
+        except PowerControlError as error:
+            errors.extend(error.errors)
+        except PowerOffInterlock as error:
+            return [error]
+        remaining = set(controller.remaining_channels)
+        self._last_emergency_power_off_succeeded = [
+            pair for pair in self.emergency_channels if pair[1] not in remaining
+        ]
+        for _, channel in self._last_emergency_power_off_succeeded:
+            logger.info("紧急关闭电源通道 %s", self._channel_display(channel))
         return errors
 
     def _channel_display(self, channel) -> str:
@@ -232,6 +272,7 @@ class PortMeasurementAdapter:
         self._configure_plan(self.driver_power_plan)
 
     def setup_dut_power(self) -> None:
+        self._require_power_plan_ready("dut")
         self._configure_plan(self.dut_power_plan)
 
     def _configure_plan(self, plan: PowerGroupPlan) -> None:
@@ -247,9 +288,16 @@ class PortMeasurementAdapter:
     def power_on_sequence(self) -> None:
         self._power_group_on("dut", self.dut_power_plan)
 
+    def _require_power_plan_ready(self, group: str) -> None:
+        if isinstance(self.session, ManagedInstrumentSession):
+            self.session.require_power_shutdown_allowed()
+            if group == "dut" and self.session.shutdown_policy is not None:
+                self.session.shutdown_policy.require_threshold()
+
     def _power_group_on(self, group: str, plan: PowerGroupPlan) -> None:
         if plan.is_empty:
             return
+        self._require_power_plan_ready(group)
         # 先登记整组计划：上电中途失败或取消时，后续清理仍会重试所有可能已有输出的
         # 通道；控制器内部的 best-effort 回滚只是第一道清理，不是最后一道。会话
         # 同步登记同样的通道，这样 close()/end_stage() 不依赖适配器内部状态。

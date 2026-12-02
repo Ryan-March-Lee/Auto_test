@@ -38,6 +38,7 @@ class _Signals:
     def __init__(self):
         for name in (
             "progress",
+            "recovery_progress",
             "message",
             "data_update",
             "result",

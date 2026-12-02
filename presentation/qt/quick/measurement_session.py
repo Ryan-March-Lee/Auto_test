@@ -30,6 +30,7 @@ from ..pages import PageControllerBindingMixin
 from ..realtime_buffer import RealtimeMeasurementBuffer, normalize_frequency
 from ..realtime_page import format_latest_number
 from ..realtime_plot import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS, compression_target_bands
+from ..recovery_progress import RecoveryProgressWindow
 from ..stage_summary import frequency_headline
 from .measurement_controls import ControlAdapter
 from .plot import QuickPlot
@@ -720,6 +721,32 @@ class AmplifierSession(CalibratedSession):
 
     def __init__(self, workspace):
         super().__init__(workspace, MeasurementKind.AMPLIFIER, "amplifier_test", "主功放测量", ALL_PANELS)
+        self._recovery = RecoveryProgressWindow(
+            self, parent_window=lambda: workspace.window, request_stop=self.stop,
+        )
+
+    def _connect_controller_signals(self, controller):
+        self._recovery.clear()
+        super()._connect_controller_signals(controller)
+        recovery = getattr(controller.signals, "recovery_progress", None)
+        if recovery is not None:
+            self._connect_signal(recovery, self._on_recovery_progress)
+
+    def _on_recovery_progress(self, event):
+        if not self._closed and not self._defer_launch_event(self._on_recovery_progress, event):
+            self._recovery.receive(event, self.controller.state)
+
+    def _state_changed(self, state):
+        self._recovery.sync_state(state)
+        super()._state_changed(state)
+
+    def reset(self):
+        self._recovery.clear()
+        super().reset()
+
+    def close(self):
+        self._recovery.close()
+        super().close()
 
     def requires_driver_mapping(self):
         return self.workspace.coordinator.amplifier_driver_mode()

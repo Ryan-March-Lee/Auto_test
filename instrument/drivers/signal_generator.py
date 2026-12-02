@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 
+from application.errors import ProtocolError
+
 from ..transport.scpi_transport import ScpiTransportError
 from ._base import DriverTransport, ScpiDriverBase
 
@@ -80,6 +82,17 @@ class SignalGeneratorDriver(ScpiDriverBase):
             raise RuntimeError("RF 开启前必须完成频率设置")
         self.transport.write(f"OUTP:STAT {self._format_output_state(enabled)}")
         self.rf_enabled = enabled
+
+    def read_rf_enabled(self, *, timeout_s: float = 5.0) -> bool:
+        """查询仪器的实际 RF 输出状态，无法解析时禁止把它视为已关闭。"""
+        self._set_timeout(timeout_s)
+        self._require_connected()
+        response = self.transport.query("OUTP:STAT?").strip().upper()
+        if response in {"0", "OFF"}:
+            return False
+        if response in {"1", "ON"}:
+            return True
+        raise ProtocolError(f"信号源 RF 输出状态无法识别: {response!r}")
 
     def close(self, *, timeout_s: float = 5.0) -> None:
         if self.closed:

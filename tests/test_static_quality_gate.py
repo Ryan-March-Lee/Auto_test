@@ -173,7 +173,6 @@ BROAD_CATCH_BASELINE = {
     # 边界翻译（VISA/SCPI 第三方异常、装配失败后的资源释放、仿真替身）
     "instrument/measurement_adapter.py": (
         "PortMeasurementAdapter.end_stage#1",
-        "PortMeasurementAdapter.emergency_power_off_all#1",
         "PortMeasurementAdapter.close_all#1",
         "PortMeasurementAdapter.close_all#2",
     ),

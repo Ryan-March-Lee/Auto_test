@@ -41,6 +41,7 @@ class WorkerSignals(QObject):
     # 结构化归档结果（application.dto.archival.ArchivalOutcome）；未启用自动归档时不发。
     archival = Signal(object)
     progress = Signal(int)
+    recovery_progress = Signal(object)
     message = Signal(str)
     data_update = Signal(dict)
     step_pause = Signal(str)
@@ -398,6 +399,7 @@ class AmplifierWorker(BaseWorker):
                     cable_loss_digest=self.cable_loss_digest,
                     driver_mapping_digest=self.driver_mapping_digest,
                     progress_callback=self.signals.progress.emit, message_callback=self.signals.message.emit,
+                    recovery_progress_callback=self.signals.recovery_progress.emit,
                     data_callback=self.signals.data_update.emit, sleep_fn=self.sleep_fn,
                     measurement_port=self.measurement_port)
             except Exception as error:

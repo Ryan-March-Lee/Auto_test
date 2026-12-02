@@ -11,7 +11,7 @@ from collections.abc import Iterable, Mapping
 from application.errors import CleanupError, cause_of
 
 from .ports import InstrumentState
-from .power_control import PowerController
+from .power_control import DrainShutdownPolicy, PowerController, PowerOffInterlock
 from .safety import InstrumentSafetyError, shutdown_instruments
 
 
@@ -40,7 +40,9 @@ class ManagedInstrumentSession:
                  owns_spectrum_analyzer: bool = True,
                  owns_power_supply: bool = True,
                  can_disable_rf: bool = True,
-                 can_disable_power: bool = True,
+                  can_disable_power: bool = True,
+                  shutdown_policy: DrainShutdownPolicy | None = None,
+                  halt_power_off_on_failure: bool = False,
                  sleep_fn=None):
         self.signal_generator = signal_generator
         self.spectrum_analyzer = spectrum_analyzer
@@ -55,6 +57,9 @@ class ManagedInstrumentSession:
         self.owns_power_supply = owns_power_supply
         self.can_disable_rf = can_disable_rf
         self.can_disable_power = can_disable_power
+        self.shutdown_policy = shutdown_policy
+        self.halt_power_off_on_failure = halt_power_off_on_failure
+        self.power_shutdown_hold: str | None = None
         self.state = InstrumentState.CREATED
         self._attempted = []
         self._connected = []
@@ -160,6 +165,8 @@ class ManagedInstrumentSession:
             channel_delays_s=channel_delays_s,
             sleep_fn=self._sleep_fn,
             channel_labels=self.power_channel_labels,
+            shutdown_policy=self.shutdown_policy,
+            halt_on_failure=self.halt_power_off_on_failure,
         )
         try:
             powered = controller.power_on(timeout_s=timeout_s)
@@ -177,6 +184,7 @@ class ManagedInstrumentSession:
 
     def power_off(self, *, channels: Iterable[str] | None = None,
                   timeout_s: float = 10.0) -> None:
+        self.require_power_shutdown_allowed()
         if self.power_supply not in self._connected:
             return
         targets = (
@@ -191,6 +199,8 @@ class ManagedInstrumentSession:
             targets,
             sleep_fn=self._sleep_fn,
             channel_labels=self.power_channel_labels,
+            shutdown_policy=self.shutdown_policy,
+            halt_on_failure=self.halt_power_off_on_failure,
         )
         try:
             controller.power_off(timeout_s=timeout_s)
@@ -198,6 +208,10 @@ class ManagedInstrumentSession:
             self._sync_after_off(targets, controller.remaining_channels)
             raise
         self._sync_after_off(targets, ())
+
+    def require_power_shutdown_allowed(self) -> None:
+        if self.power_shutdown_hold is not None:
+            raise PowerOffInterlock(self.power_shutdown_hold)
 
     def mark_powered(self, *, channels: Iterable[str] | None = None) -> None:
         """登记调用方已按显式通道计划打开（或可能打开）的输出。
@@ -320,12 +334,14 @@ class ManagedInstrumentSession:
             owned = []
             if self.owns_spectrum_analyzer and self.spectrum_analyzer in self._attempted:
                 owned.append(self.spectrum_analyzer)
-            # 电源输出失败后仍关闭连接；下一次安全操作不能依赖一个
-            # 已知处于异常状态的 VISA 连接。RF 关闭失败则保留信号源，
-            # 以便现场重试关闭 RF。
-            if self.owns_power_supply and self.power_supply in self._attempted:
+            # 保留未完成关断的仪器。人工重试必须能重新回读 RF，再定向恢复电源会话。
+            keep_power = self.power_shutdown_hold is not None or (
+                (self.shutdown_policy is not None or self.halt_power_off_on_failure)
+                and not power_safe and self._powered_channels
+            )
+            if not keep_power and self.owns_power_supply and self.power_supply in self._attempted:
                 owned.append(self.power_supply)
-            if rf_safe and self.owns_signal_generator and self.signal_generator in self._attempted:
+            if rf_safe and not keep_power and self.owns_signal_generator and self.signal_generator in self._attempted:
                 owned.append(self.signal_generator)
             for device in owned:
                 try:

@@ -2,6 +2,7 @@ import os
 import unittest
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 from PySide6.QtCore import QThread
 from PySide6.QtTest import QTest
@@ -43,7 +44,7 @@ class Signals:
     def __init__(self):
         for name in (
             "progress", "message", "data_update", "result", "finished",
-            "stopped", "error", "step_pause",
+            "stopped", "error", "step_pause", "recovery_progress",
         ):
             setattr(self, name, Signal())
 
@@ -418,14 +419,19 @@ class MeasurementControllerTests(unittest.TestCase):
 
         controller = MeasurementController({MeasurementKind.AMPLIFIER: factory}, lambda: "config.json")
         completions = []
+        recoveries = []
         controller.signals.thread_finished.connect(lambda: completions.append(controller.current_worker))
+        controller.signals.recovery_progress.connect(recoveries.append)
         command = MeasurementCommand("config.json", _PREPARED_RUN)
         self.assertTrue(controller.start_amplifier(command))
         worker = self.workers[-1]
         stale_exit, = worker.finished.slots
         stale_error, = worker.signals.error.slots
+        stale_recovery, = worker.signals.recovery_progress.slots
+        event = SimpleNamespace(run_id=command.prepared_run.run_id, phase="reconnecting")
         worker.signals.result.emit({"value": 1})
         worker.signals.finished.emit()
+        worker.signals.recovery_progress.emit(event)
 
         self.assertEqual(controller.state.status, MeasurementStatus.COMPLETED)
         self.assertTrue(controller.is_busy)
@@ -442,7 +448,11 @@ class MeasurementControllerTests(unittest.TestCase):
 
         self.assertTrue(controller.start_amplifier(command))
         stale_error("旧线程失败")
+        stale_recovery(event)
         stale_exit()
+        self.assertEqual(recoveries, [])
+        self.workers[-1].signals.recovery_progress.emit(event)
+        self.assertEqual(recoveries, [event])
         self.assertIs(controller.current_worker, self.workers[-1])
         self.assertEqual(controller.state.status, MeasurementStatus.RUNNING)
         self.assertEqual(completions, [None])

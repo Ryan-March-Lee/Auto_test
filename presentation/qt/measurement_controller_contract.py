@@ -190,6 +190,7 @@ class MeasurementControllerSignals(Protocol):
     """controller 对页面转发的稳定事件及其载荷语义。"""
 
     progress: ControllerSignal  # (value: int)
+    recovery_progress: ControllerSignal  # (event: app.events.RecoveryProgressEvent)
     message: ControllerSignal  # (text: str)
     data_update: ControllerSignal  # (data: Mapping[str, Any])
     result: ControllerSignal  # (reference: MeasurementResultReference)

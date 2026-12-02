@@ -48,6 +48,7 @@ from .measurement_surface import CONTROL_SURFACE, RESULT_SURFACE, build_surface
 from .pages import PageControllerBindingMixin
 from .realtime_buffer import RealtimeMeasurementBuffer
 from .realtime_page import RealtimePageMixin, format_latest_number
+from .recovery_progress import RecoveryProgressWindow
 from .stage_summary import (
     StageSummary,
     frequency_headline,
@@ -112,6 +113,10 @@ class AmplifierPage(
             run_provider=run_provider,
         )
         self.realtime_buffer = RealtimeMeasurementBuffer()
+        self._recovery = RecoveryProgressWindow(
+            self, parent_window=lambda: self.window().windowHandle(),
+            request_stop=self.stop_measurement,
+        )
         self.root = self.build_ui()
 
     def build_ui(self) -> QWidget:
@@ -184,6 +189,10 @@ class AmplifierPage(
 
     def _connect_controller_signals(self, controller: Any) -> None:
         signals = controller.signals
+        self._recovery.clear()
+        recovery = getattr(signals, "recovery_progress", None)
+        if recovery is not None:
+            self._connect_signal(recovery, self._on_recovery_progress)
         self._connect_archival_signals(controller)
         self._connect_signal(signals.data_update, self.update_realtime)
         self._connect_signal(signals.state_changed, self._on_state_changed)
@@ -265,6 +274,10 @@ class AmplifierPage(
         """配置可能在别的页面被修改：回到本页时重新同步加载数据入口。"""
         super().on_activated()
         self._sync_driver_input_availability()
+
+    def close(self) -> None:
+        self._recovery.close()
+        super().close()
 
     def _confirm_start_connection(self) -> bool:
         """按驱动模式选择连接图，接受才算完成接线确认。"""
@@ -536,12 +549,17 @@ class AmplifierPage(
             )
 
     def _on_state_changed(self, state: Any) -> None:
+        self._recovery.sync_state(state)
         self.controls.apply(state)
         self._refresh_controls(state)
         readout = getattr(self, "readout", None)
         if readout is not None:
             readout.set_active(self._measurement_active())
         self._refresh_console()
+
+    def _on_recovery_progress(self, event) -> None:
+        if not self._closed:
+            self._recovery.receive(event, self.controller.state)
 
     def set_animations_enabled(self, enabled: bool) -> None:
         """外壳关闭动效时，读数条的数值淡入与呼吸点一起落到静态外观。"""

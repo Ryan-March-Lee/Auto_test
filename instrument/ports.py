@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Iterable, Protocol, cast, runtime_checkable
+from typing import Callable, Iterable, Protocol, cast, runtime_checkable
 
 from application.errors import DeviceCapabilityError
 
@@ -22,6 +22,7 @@ __all__ = [
     "InstrumentSession",
     "InstrumentState",
     "MeasurementInstrumentPort",
+    "PowerRecoveryPort",
     "PowerSupplyPort",
     "SignalGeneratorPort",
     "SpectrumAnalyzerPort",
@@ -253,6 +254,20 @@ class MeasurementInstrumentPort(Protocol):
 
     def close_all(self, *, close_rf: bool = False) -> list[BaseException]:
         """释放全部连接并返回未能完成的清理错误。"""
+
+
+@runtime_checkable
+class PowerRecoveryPort(Protocol):
+    """硬件主功放端口可选的供电恢复能力。"""
+
+    def confirm_rf_off(self) -> None: ...
+
+    def recover_power_supply(
+        self, supply_id: str, *, report: Callable[[str, str, int, int], None],
+        check_cancelled: Callable[[], None], verify_bias: bool,
+    ) -> None: ...
+
+    def hold_power_shutdown(self, reason: str, *, supply_id: str) -> None: ...
 
 
 class InstrumentCapabilityError(DeviceCapabilityError):

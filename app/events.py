@@ -23,6 +23,17 @@ class ProgressEvent(MeasurementEvent):
     stage: str = ""
 
 
+@dataclass(frozen=True, kw_only=True)
+class RecoveryProgressEvent(MeasurementEvent):
+    """电源保护恢复的阶段进度，独立于测量进度及测量终态。"""
+
+    phase: str
+    supply_id: str
+    message: str
+    done: int = 0
+    total: int = 0
+
+
 @dataclass(frozen=True)
 class MessageEvent(MeasurementEvent):
     message: str = ""
@@ -60,7 +71,7 @@ class FailedEvent(MeasurementEvent):
 
 
 MeasurementEventType: TypeAlias = (
-    ProgressEvent | MessageEvent | RealtimeDataEvent | CheckpointEvent |
+    ProgressEvent | RecoveryProgressEvent | MessageEvent | RealtimeDataEvent | CheckpointEvent |
     CompletedEvent | StoppedEvent | FailedEvent
 )
 

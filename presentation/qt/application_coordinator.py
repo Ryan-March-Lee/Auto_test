@@ -2140,7 +2140,13 @@ class ApplicationCoordinator:
             return self._state is not RunFlowState.MANUAL_CLEANUP_REQUIRED
         remaining = []
         for port in list(self._unreleased_ports):
-            errors = close_instrument_port(port)
+            retry = getattr(port, "retry_held_power_shutdown", None)
+            try:
+                if retry is not None:
+                    retry()
+                errors = close_instrument_port(port)
+            except (RuntimeError, OSError, ValueError) as error:
+                errors = (error,)
             if errors:
                 remaining.append(port)
                 self._log(

@@ -18,6 +18,7 @@ from typing import Callable, Iterable, Mapping
 
 from application.errors import (
     CleanupError,
+    DeviceCapabilityError,
     FailureRecord,
     MeasurementError,
     cause_of,
@@ -42,6 +43,45 @@ class PowerOnControlError(MeasurementError):
     上电是测量动作，不是清理动作：把它归入测量类别，调用方才能区分“没上去”与
     “上去了但关不回来”。回滚失败仍在同一个聚合里，不会被丢掉。
     """
+
+
+class PowerOffInterlock(CleanupError):
+    """无法确认漏极已安全断电，拒绝关断依赖它的偏置。"""
+
+
+@dataclass(frozen=True)
+class DrainShutdownPolicy:
+    """以配置中的 DUT 物理通道和台架阈值核验掉电。"""
+
+    drains: tuple[str, ...]
+    protected_channels: frozenset[str]
+    safe_voltage_v: float | None
+
+    def require_threshold(self) -> float:
+        if self.safe_voltage_v is None:
+            raise DeviceCapabilityError(
+                "缺少已验证的漏极安全电压阈值 other_parameters.drain_safe_voltage_v"
+            )
+        return self.safe_voltage_v
+
+    def require_safe(self, supply, drain: str, *, timeout_s: float) -> None:
+        limit = self.require_threshold()
+        if supply.read_output_enabled(drain, timeout_s=timeout_s) is not False:
+            raise PowerOffInterlock(f"{drain} 输出未确认关闭")
+        voltage = supply.read_voltage_v(drain, timeout_s=timeout_s)
+        if not math.isfinite(voltage) or not 0 <= voltage < limit:
+            raise PowerOffInterlock(f"{drain} 实测 {voltage:g} V，尚未低于 {limit:g} V")
+
+    def wait_until_safe(self, supply, drain: str, *, timeout_s: float, sleep_fn) -> None:
+        # 给电容放电留出短暂回读窗口；通信异常立即交给重连，不在旧会话反复等。
+        for attempt in range(5):
+            try:
+                self.require_safe(supply, drain, timeout_s=timeout_s)
+                return
+            except PowerOffInterlock:
+                if attempt == 4:
+                    raise
+                sleep_fn(0.2)
 
 
 def cleanup_failures_of(error: BaseException) -> tuple[FailureRecord, ...]:
@@ -185,6 +225,8 @@ class PowerController:
         channel_delays_s: Mapping[str, float] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         channel_labels: Mapping[str, str] | None = None,
+        shutdown_policy: DrainShutdownPolicy | None = None,
+        halt_on_failure: bool = False,
     ):
         tokens = tuple(_channel_text(channel) for channel in channels)
         if len(set(tokens)) != len(tokens):
@@ -209,6 +251,8 @@ class PowerController:
         # 本次运行真正发出过开启/关闭命令的通道；用于区分“没轮到”和“关掉了”。
         self._attempted_channels: list[str] = []
         self._power_attempted = False
+        self.shutdown_policy = shutdown_policy
+        self.halt_on_failure = halt_on_failure
 
     def channel_display(self, channel) -> str:
         """日志与失败记录里的通道名：``短标签/CHx``；没有登记时退回路由 token。"""
@@ -243,6 +287,8 @@ class PowerController:
         已尝试的通道一起逆序关断；关断失败的通道保留在 :attr:`remaining_channels`。
         """
         self._power_attempted = True
+        if self.shutdown_policy is not None and set(self.channels).intersection(self.shutdown_policy.drains):
+            self.shutdown_policy.require_threshold()
         powered: list[str] = []
         for index, channel in enumerate(self.channels):
             self._cancellation_guard(check_cancelled, timeout_s)
@@ -277,7 +323,7 @@ class PowerController:
         timeout_s: float = 10.0,
         channels: Iterable[object] | None = None,
     ) -> tuple[str, ...]:
-        """按实际尝试顺序逆序关断；单项失败不阻止其余通道。"""
+        """按关断依赖与逆序计划操作，保留尚未确认关闭的通道。"""
         if channels is None:
             targets = tuple(self._on_channels) if self._power_attempted else self.channels
         else:
@@ -292,7 +338,7 @@ class PowerController:
         failures = self._shutdown(targets, timeout_s=timeout_s)
         if failures:
             raise PowerControlError("供电安全掉电存在失败", failures) from cause_of(failures)
-        return tuple(reversed(targets))
+        return self._shutdown_order(targets)
 
     def _cancellation_guard(
         self,
@@ -331,25 +377,55 @@ class PowerController:
         *,
         timeout_s: float,
     ) -> list[FailureRecord]:
-        """逆序逐项尝试关闭；一项失败不阻止其余项，返回全部失败。
-
-        只有关闭命令成功返回的通道才会从“可能已上电”集合中移除；失败通道保留，
-        供调用方在后续清理中重试。
-        """
+        """按关断依赖尝试关闭，核验失败的通道保留待后续处理。"""
         failures: list[FailureRecord] = []
-        for channel in reversed(tuple(channels)):
+        policy = self.shutdown_policy
+        drain_failures: list[FailureRecord] = []
+        for channel in self._shutdown_order(channels):
             try:
-                self.power_supply.set_output_enabled(channel, False, timeout_s=timeout_s)
+                if policy is not None and channel in policy.protected_channels:
+                    if drain_failures:
+                        raise PowerOffInterlock("漏极关断尚未确认，保留偏置", drain_failures)
+                    for drain in policy.drains:
+                        policy.require_safe(self.power_supply, drain, timeout_s=timeout_s)
+                if policy is not None and channel in policy.drains:
+                    # 上一轮 OFF 可能已经执行。先回读，只有仍在输出时才补发 OFF。
+                    if self.power_supply.read_output_enabled(channel, timeout_s=timeout_s) is not False:
+                        self.power_supply.set_output_enabled(channel, False, timeout_s=timeout_s)
+                    policy.wait_until_safe(
+                        self.power_supply, channel, timeout_s=timeout_s, sleep_fn=self.sleep_fn,
+                    )
+                else:
+                    self.power_supply.set_output_enabled(channel, False, timeout_s=timeout_s)
             except Exception as error:
                 logger.error(
                     "关闭电源通道失败 %s: %s", self.channel_display(channel), error
                 )
-                failures.append(FailureRecord(self.channel_display(channel), error))
+                record = FailureRecord(self.channel_display(channel), error)
+                failures.append(record)
+                if policy is not None and channel in policy.drains:
+                    drain_failures.append(record)
+                elif self.halt_on_failure:
+                    break
             else:
                 if channel in self._on_channels:
                     self._on_channels.remove(channel)
                 logger.info("关闭电源通道 %s", self.channel_display(channel))
         return failures
+
+    def _shutdown_order(self, channels: Iterable[str]) -> tuple[str, ...]:
+        ordered = list(reversed(tuple(channels)))
+        policy = self.shutdown_policy
+        if policy is not None:
+            # 只重排 DUT 组的槽位，保留其他组原有的相对关断顺序。
+            dut_slots = [
+                i for i, token in enumerate(ordered)
+                if token in policy.drains or token in policy.protected_channels
+            ]
+            dut = sorted((ordered[i] for i in dut_slots), key=lambda token: token not in policy.drains)
+            for i, token in zip(dut_slots, dut):
+                ordered[i] = token
+        return tuple(ordered)
 
 
 __all__ = [

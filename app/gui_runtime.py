@@ -52,7 +52,7 @@ from application.run_service import (
 )
 from application.simulation_run import reject_simulated_prepared_run
 from domain.configuration.models import require_current_schema_version
-from app.events import MessageEvent, ProgressEvent, RealtimeDataEvent
+from app.events import MessageEvent, ProgressEvent, RealtimeDataEvent, RecoveryProgressEvent
 from application.dto import (
     AmplifierCalibrationInputs,
     AmplifierMeasurementInputs,
@@ -86,6 +86,8 @@ class _CallbackEventSink:
             self.callbacks["message_callback"](event.message)
         elif isinstance(event, RealtimeDataEvent) and self.callbacks.get("data_callback"):
             self.callbacks["data_callback"](dict(event.data))
+        elif isinstance(event, RecoveryProgressEvent) and self.callbacks.get("recovery_progress_callback"):
+            self.callbacks["recovery_progress_callback"](event)
 
 
 def connect_instruments(prepared_run: PreparedRun, *, recorder: Any = None) -> Any:

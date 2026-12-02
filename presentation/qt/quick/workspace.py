@@ -46,6 +46,7 @@ class Workspace(QObject):
     def __init__(self, wizard):
         super().__init__(wizard)
         self.wizard = wizard
+        self.window = None
         self.coordinator = wizard.coordinator
         self.controller = self.coordinator.controller
         self._stages = {stage.key: stage for stage in MEASUREMENT_STAGES}

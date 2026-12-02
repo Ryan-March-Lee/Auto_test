@@ -31,7 +31,8 @@ def apply_base_font() -> None:
     app.setFont(font)
 
 
-def load_application_window(initial_properties: dict, *, source=CONFIGURATION_WINDOW, plots=()):
+def load_application_window(initial_properties: dict, *, source=CONFIGURATION_WINDOW, plots=(),
+                            fit_to_screen=True):
     """Return the owning engine and its hidden (already positioned) root window."""
     from .qml_types import (
         register_action_type,
@@ -63,5 +64,6 @@ def load_application_window(initial_properties: dict, *, source=CONFIGURATION_WI
     finally:
         engine.warnings.disconnect(capture)
     window = roots[0]
-    fit_window_to_screen(window)
+    if fit_to_screen:
+        fit_window_to_screen(window)
     return engine, window

@@ -40,6 +40,7 @@ __all__ = [
     "ErrorCategory",
     "FailureRecord",
     "MeasurementError",
+    "PowerCommunicationError",
     "ProtocolError",
     "cause_of",
     "normalize_failures",
@@ -179,6 +180,19 @@ class ProtocolError(AutoTestError, RuntimeError):
     """设备命令/响应层失败（含超时）。"""
 
     category = ErrorCategory.PROTOCOL
+
+
+class PowerCommunicationError(ProtocolError):
+    """一次带物理路由的电源传输故障。"""
+
+    def __init__(self, channel: str, error: Exception) -> None:
+        self.channel = channel
+        self.supply_id = channel.split("/", 1)[0]
+        self.command = getattr(error, "command_summary", None)
+        original = getattr(error, "original_error", error)
+        self.error_code = getattr(original, "error_code", None)
+        detail = f"，VISA 状态码 {self.error_code}" if self.error_code is not None else ""
+        super().__init__(f"{channel}：{error}{detail}")
 
 
 class DeviceCapabilityError(AutoTestError, RuntimeError):

@@ -37,7 +37,7 @@ only logged.
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 import pyvisa
 
@@ -47,6 +47,7 @@ from application.errors import (
     DeviceCapabilityError,
     DeviceConnectionError,
     FailureRecord,
+    PowerCommunicationError,
     ProtocolError,
     cause_of,
 )
@@ -57,6 +58,7 @@ from .assembly_plan import hardware_assembly_plan
 from .drivers import ScpiPowerSupplyDriver, SignalGeneratorDriver, ScpiSpectrumAnalyzerDriver
 from .measurement_adapter import PortMeasurementAdapter
 from .power_control import PowerGroupPlan
+from .power_recovery import POWER_SUPPLY_MODEL, PowerSupplyRecovery
 from .session import ManagedInstrumentSession
 from .spectrum_bandwidth import (
     SPECTRUM_RBW_MAX_HZ,
@@ -67,14 +69,13 @@ from .spectrum_bandwidth import (
     require_supported_spectrum_analyzer,
 )
 from .transport import VisaScpiTransport
+from .transport.scpi_transport import ScpiTransportError, ScpiTransportTimeoutError
 from .simulation import (
     SimulatedPowerSupply,
     SimulatedSignalGenerator,
     SimulatedSpectrumAnalyzer,
 )
 
-# 本项目生产供电只使用 DP832A；身份不符仍属于能力问题，不是连接问题。
-POWER_SUPPLY_MODEL = "DP832A"
 # 初始输出检查逐通道查询：每台电源只查自己已配置的通道（不是固定 CH1/CH2）。
 POWER_OUTPUT_QUERY = "OUTP? {channel}"
 # 通道状态既能回 "ON"/"OFF"，也可能回 1/0：只有这些值表示输出已关闭。
@@ -187,10 +188,12 @@ class _ConfiguredPowerSupply:
         supplies: Mapping[str, Any],
         *,
         supply_labels: Mapping[str, str] | None = None,
+        recovery: PowerSupplyRecovery | None = None,
     ):
         if not supplies:
             raise ValueError("生产电源路由至少需要一个已配置电源")
         self.supplies = dict(supplies)
+        self._recovery = recovery
         labels = dict(supply_labels or {})
         self.supply_labels = {name: str(labels.get(name) or name) for name in self.supplies}
 
@@ -252,15 +255,58 @@ class _ConfiguredPowerSupply:
 
     def set_output_enabled(self, channel: str, enabled: bool, *, timeout_s: float = 5.0) -> None:
         supply, physical_channel = self._route(channel)
-        supply.set_output_enabled(physical_channel, enabled, timeout_s=timeout_s)
+        self._power_io(channel, supply.set_output_enabled, physical_channel, enabled, timeout_s=timeout_s)
+
+    def read_output_enabled(self, channel: str, *, timeout_s: float = 5.0) -> bool:
+        supply, physical_channel = self._route(channel)
+        return self._power_io(channel, supply.read_output_enabled, physical_channel, timeout_s=timeout_s)
 
     def read_voltage_v(self, channel: str, *, timeout_s: float = 5.0) -> float:
         supply, physical_channel = self._route(channel)
-        return supply.read_voltage_v(physical_channel, timeout_s=timeout_s)
+        return self._power_io(channel, supply.read_voltage_v, physical_channel, timeout_s=timeout_s)
 
     def read_current_a(self, channel: str, *, timeout_s: float = 5.0) -> float:
         supply, physical_channel = self._route(channel)
-        return supply.read_current_a(physical_channel, timeout_s=timeout_s)
+        return self._power_io(channel, supply.read_current_a, physical_channel, timeout_s=timeout_s)
+
+    @staticmethod
+    def _power_io(channel: str, action: Callable[..., Any], *args: Any, timeout_s: float) -> Any:
+        try:
+            return action(*args, timeout_s=timeout_s)
+        except ScpiTransportError as error:
+            # 查询/写入/设置 VISA 超时都可能因会话断开而失败。格式错误、未连接状态
+            # 和非传输异常保留原分类，不能误触发重连。
+            transfer = error.operation in {"query", "write", "configure_timeout"}
+            if transfer and (
+                isinstance(error, ScpiTransportTimeoutError)
+                or isinstance(error.original_error, (pyvisa.errors.VisaIOError, OSError))
+            ):
+                raise PowerCommunicationError(channel, error) from error
+            raise
+
+    def recover_supply(
+        self,
+        supply_id: str,
+        *,
+        report: Callable[..., None],
+        check_cancelled: Callable[[], None],
+        verify_bias: bool,
+        active_channels: Iterable[str] | None = None,
+    ) -> None:
+        """仅恢复指定电源。复测前核验调用方明确给出的所有活动通道。"""
+        check_cancelled()
+        if self._recovery is None or supply_id not in self.supplies:
+            raise DeviceCapabilityError(f"电源 {self.label(supply_id)} 没有可用的重连计划")
+        if self.supplies[supply_id].closed:
+            raise DeviceConnectionError(f"电源 {self.label(supply_id)} 驱动已关闭")
+        self._recovery.recover(
+            self.supplies,
+            supply_id,
+            report=report,
+            check_cancelled=check_cancelled,
+            verify_bias=verify_bias,
+            active_channels=active_channels,
+        )
 
     def set_voltage(self, channel: str, voltage_v: float, *, timeout_s: float = 5.0) -> None:
         self.set_voltage_v(channel, voltage_v, timeout_s=timeout_s)
@@ -404,7 +450,9 @@ def _create_hardware_measurement_port(hardware_config_path: str, *, recorder=Non
         )
         # 路由键是 ``supply_id``；标签只用于日志、关闭失败记录与错误消息。
         power = _ConfiguredPowerSupply(
-            configured_supplies, supply_labels=plan.supply_labels
+            configured_supplies,
+            supply_labels=plan.supply_labels,
+            recovery=PowerSupplyRecovery(manager, plan, recorder=recorder),
         )
         session = _VisaSession(
             manager,
@@ -413,6 +461,8 @@ def _create_hardware_measurement_port(hardware_config_path: str, *, recorder=Non
             power,
             # 通道动作日志用 ``短标签/CHx``；物理路由仍是上面的 token。
             power_channel_labels=plan.channel_labels,
+            shutdown_policy=plan.drain_shutdown_policy,
+            halt_power_off_on_failure=True,
         )
         session.validate()
         try:

@@ -385,10 +385,11 @@ class AmplifierMeasurementUseCase:
         if not self._stage_open:
             return
         self._stage_open = False
+        details = str(error) or error.__class__.__name__
+        if notes := getattr(error, "__notes__", ()):
+            details = "\n".join((details, *notes))
         self._try_record(
-            lambda: self.stage_recorder.fail(
-                STAGE_AMPLIFIER, str(error) or error.__class__.__name__
-            )
+            lambda: self.stage_recorder.fail(STAGE_AMPLIFIER, details)
         )
 
     def _record_cancel(self, reason: str) -> None:

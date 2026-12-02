@@ -1,0 +1,32 @@
+{
+    "schema_version": 4,
+    "updated_at": "2026-12-02T19:40:02+08:00",
+    "instruments": [
+        {
+            "vendor": "RIGOL TECHNOLOGIES",
+            "model": "DP821A",
+            "full_code": "DP8E214900358",
+            "label": "DP8E0358",
+            "order_no": null,
+            "firmware": "00.01.16",
+            "options": [],
+            "role": "power_supply",
+            "status": "online",
+            "current_ip": "192.168.1.103",
+            "notes": null,
+            "first_seen_at": "2026-12-02T19:40:02+08:00",
+            "last_seen_at": "2026-12-02T19:40:02+08:00",
+            "known_ips": [
+                {
+                    "ip": "192.168.1.103",
+                    "mac": null,
+                    "idn_port": 5555,
+                    "scpi_port": 5555,
+                    "visa_address": "TCPIP0::192.168.1.103::inst0::INSTR",
+                    "source": "scan",
+                    "last_seen": "2026-12-02T19:40:02+08:00"
+                }
+            ]
+        }
+    ]
+}

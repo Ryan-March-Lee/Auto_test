@@ -8,7 +8,7 @@ Window {
     required property var theme
 
     objectName: "recoveryProgressWindow"
-    title: qsTr("电源保护恢复")
+    title: qsTr("仪器通信恢复")
     flags: Qt.Dialog | Qt.CustomizeWindowHint | Qt.WindowTitleHint
     color: theme.surface
     width: 480

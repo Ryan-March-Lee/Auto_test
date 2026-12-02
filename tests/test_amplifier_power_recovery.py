@@ -4,8 +4,11 @@ import unittest
 from dataclasses import replace
 
 from app.cancellation import CancellationToken, MeasurementCancelled
-from app.events import RecoveryProgressEvent
-from application.errors import CleanupError, DeviceCapabilityError, MeasurementError, PowerCommunicationError
+from app.events import RealtimeDataEvent, RecoveryProgressEvent
+from application.errors import (
+    CleanupError, DeviceCapabilityError, DeviceConnectionError, MeasurementError,
+    PowerCommunicationError, SpectrumAnalyzerCommunicationError,
+)
 from application.measurements import AmplifierMeasurementUseCase
 from instrument.measurement_adapter import PortMeasurementAdapter
 from instrument.power_control import DrainShutdownPolicy, PowerGroupPlan
@@ -193,6 +196,125 @@ class _Sink:
 
     def publish(self, event):
         self.events.append(event)
+
+
+class _InterruptedSpectrum(_InterruptedSweep):
+    def __init__(self):
+        super().__init__()
+        self.failed = True  # 不从普通直流采样注入故障。
+        self.sweeps = 0
+        self.spectrum_attempts = 0
+        self.bias_error = None
+        self.reopen_error = None
+        self.rf_confirm_error = None
+        self.fail_every_sweep = False
+        self.disconnect_before_rf = False
+
+    def power_on_sequence(self):
+        self.actions.append("power_on")
+
+    def set_span(self, span):
+        if self.disconnect_before_rf:
+            self.disconnect_before_rf = False
+            raise SpectrumAnalyzerCommunicationError("频谱仪：FREQ:SPAN")
+
+    def confirm_rf_off(self):
+        super().confirm_rf_off()
+        self.actions.append("confirm_rf_off")
+        if self.rf_confirm_error:
+            raise self.rf_confirm_error
+
+    def measure_power_with_average(self):
+        self.sweeps += 1
+        if (self.sweeps == 1 and not self.spectrum_attempts) or self.fail_every_sweep:
+            raise SpectrumAnalyzerCommunicationError("频谱仪：SCPI 通信失败: INIT:CONT?")
+        return super().measure_power_with_average()
+
+    def recover_spectrum_analyzer(self, *, check_cancelled):
+        assert self.actions[-1] == "confirm_rf_off" and not self.rf
+        self.spectrum_attempts += 1
+        self.actions.append("recover_spectrum")
+        if self.reopen_error:
+            raise self.reopen_error
+        if self.stop:
+            self.stop.request_stop()
+        check_cancelled()
+
+    def verify_active_bias(self, *, check_cancelled):
+        assert not self.rf
+        check_cancelled()
+        self.actions.append("verify_bias")
+        if self.bias_error:
+            raise self.bias_error
+
+
+class SpectrumSweepRecoveryTests(unittest.TestCase):
+    def run_sweep(self, instrument, *, token=None):
+        self.sink = _Sink()
+        request = replace(_request(instrument, token=token), event_sink=self.sink)
+        return AmplifierMeasurementUseCase(request, sleep_fn=lambda _: None).measure_all_frequencies()
+
+    def test_spectrum_reconnect_and_verify_bias_before_retry_without_power_cycling(self):
+        instrument = _InterruptedSpectrum()
+        self.run_sweep(instrument)
+        relevant = {"rf_on", "confirm_rf_off", "recover_spectrum", "verify_bias", "power_on", "power_off"}
+        self.assertEqual([action for action in instrument.actions if action in relevant], [
+            "power_on", "rf_on", "confirm_rf_off", "recover_spectrum", "verify_bias", "rf_on", "power_off",
+        ])
+        self.assertEqual(sum(isinstance(event, RealtimeDataEvent) for event in self.sink.events), 1)
+        self.assertEqual(
+            [(event.device_kind, event.phase) for event in self.sink.events if isinstance(event, RecoveryProgressEvent)],
+            [("spectrum_analyzer", phase) for phase in ("reconnecting", "verifying", "recovered")],
+        )
+
+    def test_power_drop_detected_during_spectrum_recovery_must_also_be_recovered(self):
+        instrument = _InterruptedSpectrum()
+        instrument.bias_error = PowerCommunicationError(DRAIN, ConnectionResetError("断线"))
+        self.run_sweep(instrument)
+        self.assertIn(("drain", True), instrument.actions)
+        relevant = {"rf_on", "verify_bias", ("drain", True)}
+        self.assertEqual([action for action in instrument.actions if action in relevant], [
+            "rf_on", "verify_bias", ("drain", True), "rf_on",
+        ])
+
+    def test_failures_do_not_reenable_rf(self):
+        for field, error, attempts in (
+            ("rf_confirm_error", RuntimeError("RF 关断未确认"), 0),
+            ("reopen_error", DeviceConnectionError("断线"), 1),
+            ("bias_error", DeviceCapabilityError("保护状态不符"), 1),
+        ):
+            with self.subTest(field=field):
+                instrument = _InterruptedSpectrum()
+                setattr(instrument, field, error)
+                with self.assertRaisesRegex(MeasurementError, str(error)):
+                    self.run_sweep(instrument)
+                self.assertEqual(instrument.actions.count("rf_on"), 1)
+                self.assertEqual(instrument.actions.count("power_off"), 1)
+                self.assertEqual(instrument.spectrum_attempts, attempts)
+
+    def test_stop_during_reconnect_prevents_bias_verification_and_rf_resume(self):
+        token = CancellationToken()
+        instrument = _InterruptedSpectrum()
+        instrument.stop = token
+        with self.assertRaises(MeasurementCancelled):
+            self.run_sweep(instrument, token=token)
+        self.assertNotIn("verify_bias", instrument.actions)
+        self.assertEqual(instrument.actions.count("rf_on"), 1)
+        self.assertEqual(instrument.actions.count("power_off"), 1)
+
+    def test_repeated_failures_respect_sweep_recovery_limit(self):
+        instrument = _InterruptedSpectrum()
+        instrument.fail_every_sweep = True
+        with self.assertRaisesRegex(MeasurementError, "自动恢复上限"):
+            self.run_sweep(instrument)
+        self.assertEqual(instrument.spectrum_attempts, 3)
+
+    def test_spectrum_transfer_failure_during_frequency_setup_is_recovered(self):
+        instrument = _InterruptedSpectrum()
+        instrument.disconnect_before_rf = True
+        self.run_sweep(instrument)
+        self.assertEqual(instrument.actions.count("rf_on"), 1)
+        self.assertLess(instrument.actions.index("verify_bias"), instrument.actions.index("rf_on"))
 
 
 class SweepRecoveryTests(unittest.TestCase):

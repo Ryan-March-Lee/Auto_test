@@ -212,6 +212,16 @@ class TestDirectedRecovery(unittest.TestCase):
             )
         self.assertEqual(self.manager.opens, [])
 
+    def test_bias_verification_after_spectrum_reconnect_reports_the_disconnected_supply(self):
+        self.old.responses["*IDN?"] = ConnectionResetError("连接断开")
+        with self.assertRaises(PowerCommunicationError) as captured:
+            self.power.verify_active_bias(ACTIVE, check_cancelled=lambda: None)
+        self.assertEqual(captured.exception.channel, ACTIVE[1])
+        self.assertIn((":MEASure:CURRent? CH2", 600), self.gate.queries)
+        self.assertEqual(self.manager.opens, [])
+        self._recover()
+        self.power.verify_active_bias(ACTIVE, check_cancelled=lambda: None)
+
     def test_bias_rejects_invalid_readback_even_on_unrouted_healthy_supply(self):
         for command, response, error, message in (
             ("OUTP? CH2", "OFF", DeviceCapabilityError, "偏置输出已关闭"),

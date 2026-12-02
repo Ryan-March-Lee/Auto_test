@@ -34,6 +34,11 @@ class RecoveryProgressWindow(QObject):
     def phaseText(self):
         if self._stopping:
             return _PHASE_TEXT["stopping"]
+        if self._event and self._event.device_kind == "spectrum_analyzer":
+            if self._event.phase == "reconnecting":
+                return "正在重新连接频谱仪"
+            if self._event.phase == "failed":
+                return "频谱仪故障后未能恢复测量"
         return _PHASE_TEXT[self._event.phase] if self._event else ""
 
     supply = Property(str, lambda self: self._event.supply_id if self._event else "", notify=changed)

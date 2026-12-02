@@ -36,7 +36,10 @@ from typing import Any, Callable, Mapping, Protocol
 from app.cancellation import CancellationToken, MeasurementCancelled
 from app.events import CheckpointEvent, EventSink, MessageEvent, ProgressEvent, RealtimeDataEvent
 from app.events import RecoveryProgressEvent, StoppedEvent
-from application.errors import CleanupError, MeasurementError, PowerCommunicationError, ProtocolError
+from application.errors import (
+    CleanupError, MeasurementError, PowerCommunicationError, ProtocolError,
+    SpectrumAnalyzerCommunicationError,
+)
 from application.ports.measurement_session import (
     CleanupRecord,
     MeasurementSessionBinding,
@@ -84,6 +87,7 @@ from instrument.ports import (
     SIGNAL_MEASUREMENT_CAPABILITIES,
     MeasurementInstrumentPort,
     PowerRecoveryPort,
+    SpectrumRecoveryPort,
     require_measurement_capabilities,
 )
 
@@ -1302,6 +1306,7 @@ class AmplifierMeasurementService(_Service):
         self._results: dict[str, Any] = {}
         self._sweep_recoveries = 0
         self._power_recovery = instrument if isinstance(instrument, PowerRecoveryPort) else None
+        self._spectrum_recovery = instrument if isinstance(instrument, SpectrumRecoveryPort) else None
 
     def partial_payload(self) -> dict[str, Any]:
         """返回已经完整扫完的主功放频点结果。"""
@@ -1523,10 +1528,10 @@ class AmplifierMeasurementService(_Service):
                 "small_signal_gain": result.small_signal_gain.db, "sweep_data": data,
                 "compression_achieved": result.compression_achieved}
 
-    def _recovery_event(self, supply_id, phase, message, done=0, total=0) -> None:
+    def _recovery_event(self, supply_id, phase, message, done=0, total=0, *, device_kind="power_supply") -> None:
         _publish(self.event_sink, RecoveryProgressEvent(
             self.run_id, phase=phase, supply_id=supply_id, message=message,
-            done=done, total=total,
+            done=done, total=total, device_kind=device_kind,
         ))
 
     def _recover_supply(self, error, *, verify_bias: bool) -> None:
@@ -1546,8 +1551,62 @@ class AmplifierMeasurementService(_Service):
             verify_bias=verify_bias,
         )
 
-    def _sweep_with_recovery(self, frequency, *, frequency_index, frequency_count):
+    def _claim_sweep_recovery(self) -> None:
+        if self._sweep_recoveries >= self.max_sweep_recoveries:
+            raise MeasurementError("已达到本次测量的自动恢复上限")
+        self._sweep_recoveries += 1
+
+    def _recover_sweep_power(self, error: PowerCommunicationError, frequency: Frequency) -> None:
         port = self._power_recovery
+        assert port is not None
+        try:
+            self._check_cancelled()
+            self._claim_sweep_recovery()
+            self._recover_supply(error, verify_bias=True)
+            self._check_cancelled()
+        except MeasurementCancelled:
+            self._recovery_event(error.supply_id, "stopping", "已请求停止，正在安全下电")
+            raise
+        except (ProtocolError, OSError, RuntimeError, ValueError) as recovery_error:
+            message = f"电源 {error.supply_id} 恢复失败，偏置状态待人工确认: {recovery_error}"
+            port.hold_power_shutdown(message, supply_id=error.supply_id)
+            self._recovery_event(error.supply_id, "failed", message)
+            raise MeasurementError(message) from error
+        self._recovery_event(error.supply_id, "recovered", f"供电核验通过，重扫 {frequency.key} GHz")
+
+    def _recover_sweep_spectrum(self, error: SpectrumAnalyzerCommunicationError, frequency: Frequency) -> None:
+        spectrum, power = self._spectrum_recovery, self._power_recovery
+        assert spectrum is not None and power is not None
+
+        def report(phase: str, message: str) -> None:
+            self._recovery_event("", phase, message, device_kind="spectrum_analyzer")
+
+        logger.warning("主功放频谱仪通信故障 run_id=%s: %s", self.run_id, error, exc_info=error)
+        try:
+            self._check_cancelled()
+            self._claim_sweep_recovery()
+            report("reconnecting", "正在确认射频已关闭，再重连原地址")
+            self.inst_ctrl.rf_output_off()
+            power.confirm_rf_off()
+            spectrum.recover_spectrum_analyzer(check_cancelled=self._check_cancelled)
+            report("verifying", "频谱仪已重连，正在核验活动偏置通道")
+            spectrum.verify_active_bias(check_cancelled=self._check_cancelled)
+            self._check_cancelled()
+        except PowerCommunicationError as power_error:
+            # 频谱仪链路先报错时，直流掉线可能直到这次核验才被发现。
+            # 电源恢复会重新核验全部活动通道，不能直接使用故障点的读数。
+            self._recover_sweep_power(power_error, frequency)
+        except MeasurementCancelled:
+            report("stopping", "已请求停止，正在安全下电")
+            raise
+        except (ProtocolError, OSError, RuntimeError, ValueError) as recovery_error:
+            message = f"频谱仪故障后未能恢复测量：{recovery_error}（原始故障：{error}）"
+            report("failed", message)
+            raise MeasurementError(message) from recovery_error
+        else:
+            report("recovered", f"频谱仪和供电核验通过，重扫 {frequency.key} GHz")
+
+    def _sweep_with_recovery(self, frequency, *, frequency_index, frequency_count):
         while True:
             self._check_cancelled()
             try:
@@ -1555,23 +1614,13 @@ class AmplifierMeasurementService(_Service):
                     frequency.ghz, frequency_index=frequency_index, frequency_count=frequency_count,
                 )
             except PowerCommunicationError as error:
-                if port is None:
+                if self._power_recovery is None:
                     raise
-                try:
-                    if self._sweep_recoveries >= self.max_sweep_recoveries:
-                        raise MeasurementError("已达到本次测量的自动恢复上限")
-                    self._sweep_recoveries += 1
-                    self._recover_supply(error, verify_bias=True)
-                    self._check_cancelled()
-                except MeasurementCancelled:
-                    self._recovery_event(error.supply_id, "stopping", "已请求停止，正在安全下电")
+                self._recover_sweep_power(error, frequency)
+            except SpectrumAnalyzerCommunicationError as error:
+                if self._spectrum_recovery is None or self._power_recovery is None:
                     raise
-                except (ProtocolError, OSError, RuntimeError, ValueError) as recovery_error:
-                    message = f"电源 {error.supply_id} 恢复失败，偏置状态待人工确认: {recovery_error}"
-                    port.hold_power_shutdown(message, supply_id=error.supply_id)
-                    self._recovery_event(error.supply_id, "failed", message)
-                    raise MeasurementError(message) from error
-                self._recovery_event(error.supply_id, "recovered", f"供电核验通过，重扫 {frequency.key} GHz")
+                self._recover_sweep_spectrum(error, frequency)
 
     def _power_off_with_recovery(self, power_off: Callable[[], None]) -> None:
         port = self._power_recovery

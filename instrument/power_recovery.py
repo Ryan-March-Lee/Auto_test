@@ -9,7 +9,7 @@ from typing import Any
 
 from pyvisa.errors import Error as VisaError
 
-from application.errors import DeviceCapabilityError, DeviceConnectionError, ProtocolError
+from application.errors import DeviceCapabilityError, DeviceConnectionError, PowerCommunicationError, ProtocolError
 from domain.instruments.models import InstrumentIdentity, normalize_full_code
 from infrastructure.discovery.instrument_discovery import InstrumentScanner
 from infrastructure.logging.app_logging import get_logger
@@ -20,6 +20,7 @@ from .power_control import PowerChannelStep
 from .power_protection import ProtectionSettings, output_state, read_number, require_near, verify_protection
 from .transport import VisaScpiTransport
 from .transport.scpi_transport import ScpiTransportError
+from .transport.visa_transport import is_visa_transfer_failure
 
 logger = get_logger(__name__)
 
@@ -108,13 +109,22 @@ class PowerSupplyRecovery:
         _close_released(previous, current)
         logger.info("生产电源 %s 重连成功：%s → %s", plan.label, current, address)
 
+    def verify_active_bias(
+        self, supplies: Mapping[str, ScpiPowerSupplyDriver], active_channels: Iterable[str],
+        *, check_cancelled: Callable[[], None],
+    ) -> None:
+        steps = self._active_steps(None, active_channels)
+        self._verify(supplies, None, None, steps, lambda *args: None, _RecoveryBudget(check_cancelled))
+
     def _active_steps(
-        self, supply_id: str, channels: Iterable[str] | None
+        self, supply_id: str | None, channels: Iterable[str] | None
     ) -> tuple[PowerChannelStep, ...]:
         if channels is None:
             raise DeviceCapabilityError("恢复测量前需要明确提供当前活动偏置通道")
         tokens = tuple(dict.fromkeys(channels))
-        if not any(token.startswith(f"{supply_id}/") for token in tokens):
+        if not tokens:
+            raise DeviceCapabilityError("恢复测量前需要明确提供当前活动偏置通道")
+        if supply_id is not None and not any(token.startswith(f"{supply_id}/") for token in tokens):
             raise DeviceCapabilityError(f"故障电源 {supply_id} 没有明确的活动偏置通道")
         steps = []
         for token in tokens:
@@ -225,8 +235,8 @@ class PowerSupplyRecovery:
     def _verify(
         self,
         supplies: Mapping[str, ScpiPowerSupplyDriver],
-        supply_id: str,
-        candidate: VisaScpiTransport,
+        supply_id: str | None,
+        candidate: VisaScpiTransport | None,
         steps: tuple[PowerChannelStep, ...],
         report: Callable[..., None],
         budget: _RecoveryBudget,
@@ -234,18 +244,24 @@ class PowerSupplyRecovery:
         total = len(steps)
         budget.remaining()
         report("verifying", "正在核验所有活动偏置通道", 0, total)
-        checked_supplies = {supply_id}
+        checked_supplies = {supply_id} if candidate is not None else set()
         for done, step in enumerate(steps, 1):
             name, _, channel = step.channel.partition("/")
-            transport = candidate if name == supply_id else supplies[name].transport
+            transport = candidate if candidate is not None and name == supply_id else supplies[name].transport
             plan = self.plans[name]
-            if name not in checked_supplies:
-                full_code = _frozen_full_code(plan)
-                _require_identity(plan, self.addresses[name], full_code, budget.query(transport, "*IDN?"))
-                checked_supplies.add(name)
-            protection = plan.protections.get(channel, (None, None, None, None))
-            _verify_channel(budget, transport, step, channel, protection)
+            try:
+                if name not in checked_supplies:
+                    full_code = _frozen_full_code(plan)
+                    _require_identity(plan, self.addresses[name], full_code, budget.query(transport, "*IDN?"))
+                    checked_supplies.add(name)
+                protection = plan.protections.get(channel, (None, None, None, None))
+                _verify_channel(budget, transport, step, channel, protection)
+            except ScpiTransportError as error:
+                if candidate is None and is_visa_transfer_failure(error):
+                    raise PowerCommunicationError(step.channel, error) from error
+                raise
             report("verifying", f"已核验 {plan.label}/{channel}", done, total)
+        budget.remaining()
 
 
 def _frozen_full_code(plan: SupplyPlan) -> str:

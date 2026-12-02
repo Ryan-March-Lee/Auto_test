@@ -26,6 +26,7 @@ __all__ = [
     "PowerSupplyPort",
     "SignalGeneratorPort",
     "SpectrumAnalyzerPort",
+    "SpectrumRecoveryPort",
     "require_measurement_capabilities",
 ]
 
@@ -268,6 +269,15 @@ class PowerRecoveryPort(Protocol):
     ) -> None: ...
 
     def hold_power_shutdown(self, reason: str, *, supply_id: str) -> None: ...
+
+
+@runtime_checkable
+class SpectrumRecoveryPort(Protocol):
+    """频谱仪重连及续测前的供电核验；调用前须确认 RF 已关闭。"""
+
+    def recover_spectrum_analyzer(self, *, check_cancelled: Callable[[], None]) -> None: ...
+
+    def verify_active_bias(self, *, check_cancelled: Callable[[], None]) -> None: ...
 
 
 class InstrumentCapabilityError(DeviceCapabilityError):

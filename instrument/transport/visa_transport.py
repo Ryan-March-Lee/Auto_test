@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 import math
 
-from pyvisa import constants
+from pyvisa import constants, errors
 
 from .scpi_transport import (
     ScpiTransportError,
@@ -96,6 +96,13 @@ class VisaScpiTransport:
     def _ensure_open(self) -> None:
         if self.closed:
             raise ScpiTransportError("SCPI transport 已关闭", operation="transport")
+
+
+def is_visa_transfer_failure(error: ScpiTransportError) -> bool:
+    return error.operation in {"query", "write", "configure_timeout"} and (
+        isinstance(error, ScpiTransportTimeoutError)
+        or isinstance(error.original_error, (errors.VisaIOError, errors.InvalidSession, OSError))
+    )
 
 
 def _translate_error(error: Exception, command: str, operation: str) -> ScpiTransportError:

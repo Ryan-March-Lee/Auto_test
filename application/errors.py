@@ -42,6 +42,7 @@ __all__ = [
     "MeasurementError",
     "PowerCommunicationError",
     "ProtocolError",
+    "SpectrumAnalyzerCommunicationError",
     "cause_of",
     "normalize_failures",
 ]
@@ -193,6 +194,10 @@ class PowerCommunicationError(ProtocolError):
         self.error_code = getattr(original, "error_code", None)
         detail = f"，VISA 状态码 {self.error_code}" if self.error_code is not None else ""
         super().__init__(f"{channel}：{error}{detail}")
+
+
+class SpectrumAnalyzerCommunicationError(ProtocolError):
+    """频谱仪 VISA 传输失败，不包括无效的测量回读。"""
 
 
 class DeviceCapabilityError(AutoTestError, RuntimeError):

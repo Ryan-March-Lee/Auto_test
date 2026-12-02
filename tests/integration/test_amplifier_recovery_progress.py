@@ -71,8 +71,9 @@ class AmplifierRecoveryProgressTests(unittest.TestCase):
         events = self.services.get(timeout=5).events
         recovery = owner._recovery
 
-        def publish(phase, *, run_id=self.run.run_id, done=0, total=0):
-            event = RecoveryProgressEvent(run_id, phase=phase, supply_id="PS1",
+        def publish(phase, *, run_id=self.run.run_id, done=0, total=0, device_kind="power_supply"):
+            event = RecoveryProgressEvent(run_id, phase=phase, device_kind=device_kind,
+                                          supply_id="PS1" if device_kind == "power_supply" else "",
                                           message=phase, done=done, total=total)
             events.put(event)
             return event
@@ -85,6 +86,10 @@ class AmplifierRecoveryProgressTests(unittest.TestCase):
         self.assertIs(window.transientParent(), parent)
         self.assertEqual(self.received, [reconnecting])
         self.assertTrue(quick_control(window, "recoveryProgress").property("indeterminate"))
+
+        publish("reconnecting", device_kind="spectrum_analyzer")
+        self.assertTrue(wait_for_quick(lambda: recovery.phaseText == "正在重新连接频谱仪"))
+        self.assertEqual(recovery.supply, "")
 
         publish("scanning", done=3, total=5)
         self.assertTrue(wait_for_quick(lambda: recovery.done == 3))

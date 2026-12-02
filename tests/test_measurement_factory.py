@@ -11,7 +11,9 @@ from application.errors import (
     DeviceConnectionError,
     ErrorCategory,
     ProtocolError,
+    SpectrumAnalyzerCommunicationError,
 )
+from instrument.drivers.spectrum_analyzer import SpectrumAnalyzerMeasurementError
 from instrument.measurement_adapter import PortMeasurementAdapter
 from instrument.measurement_factory import create_measurement_port, _VisaSession
 from instrument.power_control import PowerGroupPlan
@@ -134,6 +136,54 @@ class MeasurementFactoryTests(unittest.TestCase):
             self.assertIn(("write", ":OUTPut CH1,ON"), resource.commands)
             self.assertEqual(port.close_all(close_rf=True), [])
             self.assertTrue(all(resource.closed for resource in manager.resources))
+
+    def test_spectrum_io_error_reopens_only_analyzer_and_restores_bandwidth(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager = _FakeResourceManager()
+            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+                port = create_measurement_port(_hardware_config_path(directory))
+            self.addCleanup(port.close_all, close_rf=True)
+            port.set_frequency(2.3)
+            port.set_span(0.3)
+            old = manager.resources[1]
+            original_query = old.query
+            with patch.object(old, "query", side_effect=lambda cmd: "garbled" if cmd == "INIT:CONT?" else original_query(cmd)):
+                with self.assertRaisesRegex(SpectrumAnalyzerMeasurementError, "无效开关状态"):
+                    port.measure_power_with_average()
+            visa_error = errors.VisaIOError(constants.StatusCode.error_io)
+            with patch.object(old, "query", side_effect=visa_error):
+                with self.assertRaisesRegex(SpectrumAnalyzerCommunicationError, r"频谱仪.*INIT:CONT\?") as captured:
+                    port.measure_power_with_average()
+            self.assertIs(captured.exception.__cause__.original_error, visa_error)
+            self.assertEqual(manager.opened_addresses, ["SG", "SA", "PS"])
+
+            port.recover_spectrum_analyzer(check_cancelled=lambda: None)
+            replacement = manager.resources[-1]
+            self.assertEqual(manager.opened_addresses, ["SG", "SA", "PS", "SA"])
+            self.assertIs(port.session.spectrum_analyzer.transport.resource, replacement)
+            self.assertTrue(old.closed)
+            self.assertEqual(replacement.commands, [("query", "*IDN?"), *BANDWIDTH_OPERATIONS])
+            port.set_frequency(2.3)
+            port.set_span(0.3)
+            self.assertEqual(port.measure_power_with_average(), -30.0)
+            self.assertEqual(port.close_all(close_rf=True), [])
+            self.assertTrue(all(resource.closed for resource in manager.resources))
+
+    def test_spectrum_recovery_rejects_a_different_serial_before_writing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager = _FakeResourceManager()
+            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+                port = create_measurement_port(_hardware_config_path(directory))
+            self.addCleanup(port.close_all, close_rf=True)
+            candidate = _FakeResource("SA")
+            with patch.object(manager, "open_resource", return_value=candidate):
+                with patch.object(candidate, "query", return_value=SPECTRUM_IDENTITY.replace(",TEST,", ",OTHER,")) as query:
+                    with self.assertRaisesRegex(DeviceCapabilityError, "不同设备身份"):
+                        port.recover_spectrum_analyzer(check_cancelled=lambda: None)
+            query.assert_called_once_with("*IDN?")
+            self.assertEqual(candidate.commands, [])
+            self.assertTrue(candidate.closed)
+            self.assertFalse(manager.resources[1].closed)
 
     def test_hardware_mode_rejects_missing_power_plan(self):
         config = _base_hardware_config()
@@ -436,7 +486,7 @@ class _FakeResourceManager:
         self.opened_addresses = []
         self.closed = False
 
-    def open_resource(self, address):
+    def open_resource(self, address, *, open_timeout=None):
         self.opened_addresses.append(address)
         resource = _FakeResource(address)
         self.resources.append(resource)

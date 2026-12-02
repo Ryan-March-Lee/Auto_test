@@ -69,8 +69,10 @@ from .spectrum_bandwidth import (
     apply_spectrum_analyzer_bandwidth,
     require_supported_spectrum_analyzer,
 )
+from .spectrum_recovery import SpectrumAnalyzerRecovery
 from .transport import VisaScpiTransport
-from .transport.scpi_transport import ScpiTransportError, ScpiTransportTimeoutError
+from .transport.scpi_transport import ScpiTransportError
+from .transport.visa_transport import is_visa_transfer_failure
 from .simulation import (
     SimulatedPowerSupply,
     SimulatedSignalGenerator,
@@ -277,11 +279,7 @@ class _ConfiguredPowerSupply:
         except ScpiTransportError as error:
             # 查询/写入/设置 VISA 超时都可能因会话断开而失败。格式错误、未连接状态
             # 和非传输异常保留原分类，不能误触发重连。
-            transfer = error.operation in {"query", "write", "configure_timeout"}
-            if transfer and (
-                isinstance(error, ScpiTransportTimeoutError)
-                or isinstance(error.original_error, (pyvisa.errors.VisaIOError, OSError))
-            ):
+            if is_visa_transfer_failure(error):
                 raise PowerCommunicationError(channel, error) from error
             raise
 
@@ -308,6 +306,11 @@ class _ConfiguredPowerSupply:
             verify_bias=verify_bias,
             active_channels=active_channels,
         )
+
+    def verify_active_bias(self, active_channels: Iterable[str], *, check_cancelled: Callable[[], None]) -> None:
+        if self._recovery is None:
+            raise DeviceCapabilityError("没有可用的电源核验计划")
+        self._recovery.verify_active_bias(self.supplies, active_channels, check_cancelled=check_cancelled)
 
     def set_voltage(self, channel: str, voltage_v: float, *, timeout_s: float = 5.0) -> None:
         self.set_voltage_v(channel, voltage_v, timeout_s=timeout_s)
@@ -484,6 +487,9 @@ def _create_hardware_measurement_port(hardware_config_path: str, *, recorder=Non
             emergency_channels=plan.emergency_channels,
             power_channel_labels=plan.channel_labels,
             prepare_power_group=PowerProtectionSetup(configured_supplies, plan),
+            reconnect_spectrum=SpectrumAnalyzerRecovery(
+                manager, plan.spectrum.address, spectrum_identity, spectrum, recorder=recorder,
+            ),
         )
     except Exception:  # 装配失败必须释放已打开的 VISA 资源后原样抛出
         for resource in reversed(resources):

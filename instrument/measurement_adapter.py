@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from typing import Callable, Iterable, Mapping
 
-from application.errors import FailureRecord
+from application.errors import FailureRecord, SpectrumAnalyzerCommunicationError
 from infrastructure.logging.app_logging import get_logger
 
 from .power_control import PowerControlError, PowerController, PowerGroupPlan, PowerOffInterlock
 from .safety import InstrumentSafetyError
 from .session import ManagedInstrumentSession
+from .transport.scpi_transport import ScpiTransportError
+from .transport.visa_transport import is_visa_transfer_failure
 
 logger = get_logger(__name__)
 
@@ -51,6 +53,7 @@ class PortMeasurementAdapter:
         sleep_fn: Callable[[float], None] | None = None,
         cancellation_check: Callable[[], None] | None = None,
         prepare_power_group: Callable[[tuple[str, ...], Callable[[], None] | None], None] | None = None,
+        reconnect_spectrum: Callable[[Callable[[], None]], None] | None = None,
     ):
         self.session = session
         self.signal_gen = session.signal_generator
@@ -61,6 +64,7 @@ class PortMeasurementAdapter:
         self.sleep_fn = sleep_fn
         self.cancellation_check = cancellation_check
         self._prepare_power_group = prepare_power_group
+        self._reconnect_spectrum = reconnect_spectrum
         # token -> 日志写法：只用于日志，``emergency_channels`` / ``_last_emergency_power_off``
         # 仍保存路由 token，安全记录必须能被程序再对一次。
         self.power_channel_labels = {
@@ -116,7 +120,7 @@ class PortMeasurementAdapter:
     def set_frequency(self, frequency_ghz: float, *, timeout_s: float = 5.0) -> None:
         frequency_hz = float(frequency_ghz) * 1e9
         self.signal_generator.set_frequency_hz(frequency_hz, timeout_s=timeout_s)
-        self.spectrum_analyzer.set_center_frequency_hz(frequency_hz, timeout_s=timeout_s)
+        self._spectrum_io(self.spectrum_analyzer.set_center_frequency_hz, frequency_hz, timeout_s=timeout_s)
 
     def set_power(self, power_dbm: float, *, timeout_s: float = 5.0) -> None:
         was_enabled = bool(self.signal_generator.rf_enabled)
@@ -129,13 +133,29 @@ class PortMeasurementAdapter:
             self.signal_generator.set_rf_enabled(True, timeout_s=timeout_s)
 
     def set_center_frequency(self, frequency_ghz: float, *, timeout_s: float = 5.0) -> None:
-        self.spectrum_analyzer.set_center_frequency_hz(float(frequency_ghz) * 1e9, timeout_s=timeout_s)
+        self._spectrum_io(self.spectrum_analyzer.set_center_frequency_hz, float(frequency_ghz) * 1e9, timeout_s=timeout_s)
 
     def set_span(self, span_mhz: float, *, timeout_s: float = 5.0) -> None:
-        self.spectrum_analyzer.set_span_hz(float(span_mhz) * 1e6, timeout_s=timeout_s)
+        self._spectrum_io(self.spectrum_analyzer.set_span_hz, float(span_mhz) * 1e6, timeout_s=timeout_s)
 
     def measure_power_with_average(self, *, timeout_s: float = 10.0) -> float:
-        return self.spectrum_analyzer.measure_peak_power_dbm(timeout_s=timeout_s)
+        return self._spectrum_io(self.spectrum_analyzer.measure_peak_power_dbm, timeout_s=timeout_s)
+
+    def _spectrum_io(self, action, *args, timeout_s):
+        try:
+            return action(*args, timeout_s=timeout_s)
+        except ScpiTransportError as error:
+            if self._reconnect_spectrum is not None and is_visa_transfer_failure(error):
+                raise SpectrumAnalyzerCommunicationError(f"频谱仪：{error}") from error
+            raise
+
+    def recover_spectrum_analyzer(self, *, check_cancelled: Callable[[], None]) -> None:
+        if self._reconnect_spectrum is None:
+            raise RuntimeError("没有可用的频谱仪重连计划")
+        self._reconnect_spectrum(check_cancelled)
+
+    def verify_active_bias(self, *, check_cancelled: Callable[[], None]) -> None:
+        self.power_supply.verify_active_bias(self._active_channels(), check_cancelled=check_cancelled)
 
     def rf_output_on(self, *, timeout_s: float = 5.0) -> None:
         self.session.set_rf_enabled(True, timeout_s=timeout_s)
@@ -150,12 +170,14 @@ class PortMeasurementAdapter:
     def recover_power_supply(
         self, supply_id: str, *, report, check_cancelled, verify_bias: bool
     ) -> None:
-        active = tuple(channel for group in self._powered_group_order
-                       for channel in self._active_power_groups[group])
         self.power_supply.recover_supply(
             supply_id, report=report, check_cancelled=check_cancelled,
-            verify_bias=verify_bias, active_channels=active,
+            verify_bias=verify_bias, active_channels=self._active_channels(),
         )
+
+    def _active_channels(self) -> tuple[str, ...]:
+        return tuple(channel for group in self._powered_group_order
+                     for channel in self._active_power_groups[group])
 
     def hold_power_shutdown(self, reason: str, *, supply_id: str) -> None:
         self.session.power_shutdown_hold = reason

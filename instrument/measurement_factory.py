@@ -59,7 +59,8 @@ from .drivers import ScpiPowerSupplyDriver, SignalGeneratorDriver, ScpiSpectrumA
 from .measurement_adapter import PortMeasurementAdapter
 from .power_control import PowerGroupPlan
 from .power_protection import PowerProtectionSetup
-from .power_recovery import POWER_SUPPLY_MODEL, PowerSupplyRecovery
+from .power_recovery import PowerSupplyRecovery
+from .power_supply_models import power_output_check_channels
 from .session import ManagedInstrumentSession
 from .spectrum_bandwidth import (
     SPECTRUM_RBW_MAX_HZ,
@@ -79,7 +80,7 @@ from .simulation import (
     SimulatedSpectrumAnalyzer,
 )
 
-# 初始输出检查逐通道查询：每台电源只查自己已配置的通道（不是固定 CH1/CH2）。
+# 初始输出检查逐通道查询，检查范围由型号与配置决定。
 POWER_OUTPUT_QUERY = "OUTP? {channel}"
 # 通道状态既能回 "ON"/"OFF"，也可能回 1/0：只有这些值表示输出已关闭。
 POWER_OUTPUT_OFF_STATES = frozenset({"0", "OFF"})
@@ -408,19 +409,13 @@ def _create_hardware_measurement_port(hardware_config_path: str, *, recorder=Non
                 identity,
                 verdict,
             )
-            if POWER_SUPPLY_MODEL not in identity.upper():
-                # 型号不符时设备仍然可用，但不能用于本项目的供电动作：
-                # 这是能力/前提问题，不是连接问题。
-                raise DeviceCapabilityError(
-                    f"{label} 设备身份不是 {POWER_SUPPLY_MODEL}: {identity}"
-                )
-            # 初始输出检查覆盖这台电源声明的全部通道：输出开着就禁止进入测量，
-            # 无论该通道这次有没有被分配。错误与日志都带 ``short-label/CHx``。
+            model, output_channels = power_output_check_channels(plan, supply, identity)
+            # 输出开着就禁止进入测量，无论该通道这次有没有被分配。
             checked = ", ".join(
-                f"{supply.label}/{channel}" for channel in supply.declared_channels
+                f"{supply.label}/{channel}" for channel in output_channels
             )
             states = []
-            for channel in supply.declared_channels:
+            for channel in output_channels:
                 states.append(
                     _query(
                         resource,
@@ -434,7 +429,7 @@ def _create_hardware_measurement_port(hardware_config_path: str, *, recorder=Non
                 )
             logger.info("生产电源 %s 连接成功，检查通道: %s", supply.label, checked)
             configured_supplies[supply.supply_id] = ScpiPowerSupplyDriver(
-                VisaScpiTransport(resource, recorder=recorder)
+                VisaScpiTransport(resource, recorder=recorder), model=model,
             )
 
         signal = SignalGeneratorDriver(

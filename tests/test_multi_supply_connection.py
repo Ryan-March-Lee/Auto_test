@@ -46,6 +46,7 @@ SPECTRUM = "SA"
 SUPPLY_A = "TCPIP0::192.168.1.102::inst0::INSTR"
 SUPPLY_B = "TCPIP0::192.168.1.103::inst0::INSTR"
 SUPPLY_C = "TCPIP0::192.168.1.104::inst0::INSTR"
+DP821A_IDN = "RIGOL TECHNOLOGIES,DP821A,DP8E214900358,00.01.16"
 
 
 def _supply(
@@ -112,6 +113,28 @@ def _two_supply_config() -> dict:
             },
         },
     }
+
+
+def _mixed_supply_config() -> dict:
+    config = _two_supply_config()
+    supplies = config["instruments"]["power_supplies"]
+    dp821a = supplies.pop("DP8B1519")
+    supplies["DP8E0358"] = dp821a
+    dp821a.update(model="DP821A", full_code="DP8E214900358", label="DP8E0358")
+    dp821a["channels"]["CH1"]["voltage"].update(value=32, protection=35.2, protection_enabled=True)
+    dp821a["channels"]["CH1"]["current"].update(value=1, protection=1.1, protection_enabled=True)
+    dp821a["channels"]["CH2"]["voltage"].update(value=5.3, protection=5.83)
+    dp821a["channels"]["CH2"]["current"].update(value=0.1, protection=0.11)
+    config["power_supply_assignment"]["dut_amplifier"]["power_plan"] = _routes_plan(
+        ("DP8E0358", "CH2"), ("DP8E0358", "CH1"),
+    )
+    return config
+
+
+def _mixed_supply_manager(identity=DP821A_IDN):
+    return _FakeResourceManager(resource_factory=lambda address: _FakeResource(
+        address, identity=identity if address == SUPPLY_A else None,
+    ))
 
 
 class _FakeResource:
@@ -275,6 +298,77 @@ class _ConfigFile:
 
 
 class MultiSupplyConnectionTests(unittest.TestCase):
+    def test_dp821a_and_dp832a_can_power_different_groups(self):
+        manager = _mixed_supply_manager()
+        with _ConfigFile(_mixed_supply_config()) as path, _PatchedManager(manager):
+            port = create_measurement_port(path, mode="hardware")
+            self.assertEqual(port.dut_power_plan.tokens, ("DP8E0358/CH2", "DP8E0358/CH1"))
+            port.setup_dut_power()
+            port.setup_driver_amplifier_power()
+            port.power_on_driver()
+            port.power_on_sequence()
+            port.power_off_sequence()
+            port.power_off_driver()
+            self.assertEqual(port.close_all(), [])
+        commands = manager.resource(SUPPLY_A).commands
+        self.assertIn(("write", ":SOURce1:VOLTage 32"), commands)
+        self.assertIn(("write", ":SOURce2:VOLTage 5.3"), commands)
+        self.assertIn(("query", ":OUTP:OCP:VAL? CH1"), commands[:commands.index(("write", ":OUTPut CH2,ON"))])
+        self.assertEqual([cmd for kind, cmd in commands if kind == "write" and cmd.startswith(":OUTPut ")], [
+            ":OUTPut CH2,ON", ":OUTPut CH1,ON", ":OUTPut CH1,OFF", ":OUTPut CH2,OFF",
+        ])
+
+    def test_dp821a_rejects_unsupported_channel_or_values_before_any_power_write(self):
+        for channel, kind, setting, value, message in (
+            ("CH3", "voltage", "value", 1, "没有通道 CH3"),
+            ("CH2", "voltage", "value", 28, "CH2 .*工作电压.*超出范围"),
+            ("CH1", "current", "value", 1.01, "CH1 .*限流.*超出范围"),
+            ("CH2", "voltage", "protection", 9, "CH2 .*OVP 阈值.*超出范围"),
+            ("CH1", "current", "protection", 1.2, "CH1 .*OCP 阈值.*超出范围"),
+        ):
+            with self.subTest(channel=channel, kind=kind, setting=setting):
+                config = _mixed_supply_config()
+                channels = config["instruments"]["power_supplies"]["DP8E0358"]["channels"]
+                channels.setdefault(channel, {}).setdefault(kind, {})[setting] = value
+                manager = _mixed_supply_manager()
+                with _ConfigFile(config) as path, _PatchedManager(manager):
+                    with self.assertRaisesRegex(DeviceCapabilityError, message):
+                        create_measurement_port(path, mode="hardware")
+                self.assertFalse(any(kind == "write" for kind, _ in manager.resource(SUPPLY_A).commands))
+                self.assertTrue(manager.closed)
+
+    def test_dp821a_checks_both_physical_outputs_even_with_one_declared_channel(self):
+        config = _mixed_supply_config()
+        del config["instruments"]["power_supplies"]["DP8E0358"]["channels"]["CH2"]
+        config["power_supply_assignment"]["dut_amplifier"]["power_plan"] = _routes_plan(("DP8E0358", "CH1"))
+
+        def resource(address):
+            device = _FakeResource(address, identity=DP821A_IDN if address == SUPPLY_A else None)
+            if address == SUPPLY_A:
+                device.output_overrides["CH2"] = "ON"
+            return device
+
+        manager = _FakeResourceManager(resource_factory=resource)
+        with _ConfigFile(config) as path, _PatchedManager(manager):
+            with self.assertRaisesRegex(DeviceCapabilityError, "初始输出未关闭.*DP8E0358/CH2"):
+                create_measurement_port(path, mode="hardware")
+        self.assertEqual(manager.resource(SUPPLY_A).commands, [
+            ("query", "*IDN?"), ("query", "OUTP? CH1"), ("query", "OUTP? CH2"),
+        ])
+
+    def test_dp821a_requires_an_exact_supported_model_and_vendor(self):
+        for identity, message in (
+            (DP821A_IDN.replace("DP821A", "DP821AX"), "不支持用于生产供电"),
+            (DP821A_IDN.replace("RIGOL", "NOT RIGOL"), "不支持用于生产供电"),
+            (DP821A_IDN.replace("DP821A", "DP832A"), "型号与配置不符"),
+        ):
+            with self.subTest(identity=identity):
+                manager = _mixed_supply_manager(identity)
+                with _ConfigFile(_mixed_supply_config()) as path, _PatchedManager(manager):
+                    with self.assertRaisesRegex(DeviceCapabilityError, message):
+                        create_measurement_port(path, mode="hardware")
+                self.assertEqual(manager.resource(SUPPLY_A).commands, [("query", "*IDN?")])
+
     def test_two_supplies_are_connected_and_checked_individually(self):
         config = _two_supply_config()
         manager = _FakeResourceManager(outputs={SUPPLY_B: "0"})

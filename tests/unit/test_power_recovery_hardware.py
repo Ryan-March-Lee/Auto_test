@@ -173,6 +173,26 @@ class TestDirectedRecovery(unittest.TestCase):
         self.assertEqual(self.gate.queries, [])
         self.assertIn("scanning", [phase for phase, _, _ in self.events])
 
+    def test_dp821a_can_recover_at_new_ip_with_bias_verification(self):
+        identity = _idn(DRAIN_SERIAL).replace("DP832A", "DP821A")
+        self.power.supplies[DRAIN].model = "DP821A"
+        self.candidate.responses["*IDN?"] = identity
+        self.candidate.responses[":MEASure:VOLTage? CH1"] = "20.060"
+        self.manager.resources = {_address(NEW_IP): self.candidate}
+        _, scanner = self._scanner({(NEW_IP, 5555): identity})
+        with scanner:
+            self._recover()
+        self.assertEqual(self.recovery.addresses[DRAIN], _address(NEW_IP))
+        self.assertIn((":MEASure:VOLTage? CH1", 600), self.candidate.queries)
+        self.assertEqual(self.old.close_count, 1)
+
+    def test_dp821a_reconnect_rejects_dp832a_even_with_same_serial(self):
+        self.power.supplies[DRAIN].model = "DP821A"
+        _, scanner = self._scanner({})
+        with scanner, self.assertRaisesRegex(DeviceConnectionError, "期望 RIGOL DP821A"):
+            self._recover(verify_bias=False)
+        self.assertIs(self.power.supplies[DRAIN].transport.resource, self.old)
+
     def test_scan_cannot_authorize_an_incorrect_visa_identity(self):
         self.manager.resources = {_address(NEW_IP): self.candidate}
         self.candidate.responses["*IDN?"] = _idn(GATE_SERIAL)

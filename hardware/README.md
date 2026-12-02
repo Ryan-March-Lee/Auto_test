@@ -57,6 +57,14 @@ validated. A front-panel remote-control indicator may remain after VISA
 cleanup; use the instrument's documented Local operation and check for other
 VISA clients before treating that indicator as a connection leak.
 
+## RIGOL DP821A 生产供电
+
+生产配置可以混用 DP821A 和 DP832A，绑定时保留设备的实际型号和完整设备码。
+DP821A 的 CH1 额定 60 V / 1 A，CH2 额定 8 V / 10 A；即使只使用一个通道，
+开始测试前也必须关闭两个通道的输出。复用其他电源的方案前，请重新核对接线、
+限流和 OVP/OCP 阈值。范围及共用 SCPI 命令参见 [RIGOL DP800 编程指南和数据手册](https://www.rigolna.com/products/dc-power-loads/dp800/#manual-programming-guides)。
+上文的硬件冒烟工具仍按本地配置显式指定的型号运行，不会自动采用生产绑定。
+
 ## Ceyear 4082F fixed-bandwidth acceptance
 
 Copy `smoke_config.bandwidth_acceptance.example.json` to an untracked file such

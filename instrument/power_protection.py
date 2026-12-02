@@ -1,4 +1,4 @@
-"""Apply and verify the frozen DP832A protections before enabling a power group."""
+"""在开启电源组之前应用并验证冻结的 DP800 保护设置。"""
 
 from __future__ import annotations
 
@@ -104,7 +104,7 @@ def verify_protection(
             f"（期望 {'ON' if expected_enabled else 'OFF'}，回读 {'ON' if enabled else 'OFF'}）"
         )
     _require_configured(token, protection, expected_enabled, expected_threshold)
-    # 关闭保护时，零阈值是配置占位值，DP832A 不接受；恢复只核验生效的阈值。
+    # 关闭保护时，零阈值是配置占位值，DP800 不接受；恢复只核验生效的阈值。
     if expected_threshold is None or expected_threshold <= 0 or not (enabled or verify_inactive_threshold):
         return
     threshold = read_number(query(f":OUTP:{protection}:VAL? {channel}"), f"{token} {protection} 阈值")

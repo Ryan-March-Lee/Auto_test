@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import re
 
+from ..power_supply_models import DP821A, DP821A_CHANNELS, DP832A
 from ._base import DriverTransport, ScpiDriverBase
 
 
 class ScpiPowerSupplyDriver(ScpiDriverBase):
-    def __init__(self, transport: DriverTransport) -> None:
+    def __init__(self, transport: DriverTransport, *, model: str = DP832A) -> None:
         super().__init__(transport)
+        self.model = model
         self._outputs: dict[str, bool] = {}
 
     @staticmethod
@@ -24,6 +26,8 @@ class ScpiPowerSupplyDriver(ScpiDriverBase):
     def set_voltage_v(self, channel: str, voltage_v: float, *, timeout_s: float = 5.0) -> None:
         voltage_v = self._non_negative(voltage_v, "voltage_v")
         channel, number = self._validated_channel(channel)
+        if self.model == DP821A:
+            DP821A_CHANNELS[channel].require_setpoints(f"{self.model}/{channel}", voltage_v, None)
         self._set_timeout(timeout_s)
         self._require_connected()
         if self._outputs.get(channel, False):
@@ -32,7 +36,9 @@ class ScpiPowerSupplyDriver(ScpiDriverBase):
 
     def set_current_limit_a(self, channel: str, current_a: float, *, timeout_s: float = 5.0) -> None:
         current_a = self._non_negative(current_a, "current_a")
-        _channel, number = self._validated_channel(channel)
+        channel, number = self._validated_channel(channel)
+        if self.model == DP821A:
+            DP821A_CHANNELS[channel].require_setpoints(f"{self.model}/{channel}", None, current_a)
         self._set_timeout(timeout_s)
         self._require_connected()
         self.transport.write(f":SOURce{number}:CURRent {current_a:g}")

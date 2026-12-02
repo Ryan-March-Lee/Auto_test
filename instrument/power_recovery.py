@@ -18,14 +18,13 @@ from .assembly_plan import HardwareAssemblyPlan, SupplyPlan
 from .drivers import ScpiPowerSupplyDriver
 from .power_control import PowerChannelStep
 from .power_protection import ProtectionSettings, output_state, read_number, require_near, verify_protection
+from .power_supply_models import DP821A, DP821A_CHANNELS, is_supported_power_identity, parse_power_identity
 from .transport import VisaScpiTransport
 from .transport.scpi_transport import ScpiTransportError
 from .transport.visa_transport import is_visa_transfer_failure
 
 logger = get_logger(__name__)
 
-POWER_SUPPLY_MODEL = "DP832A"
-_RIGOL_VENDORS = frozenset({"rigol technologies", "rigol"})
 _TCP_PROBE_TIMEOUT_S = 0.25
 _OPEN_TIMEOUT_S = 0.8
 _QUERY_TIMEOUT_S = 0.6
@@ -89,7 +88,7 @@ class PowerSupplyRecovery:
         full_code = _frozen_full_code(plan)
         steps = self._active_steps(supply_id, active_channels) if verify_bias else ()
         driver = supplies[supply_id]
-        address, candidate = self._reconnect(plan, current, full_code, report, budget)
+        address, candidate = self._reconnect(plan, current, full_code, driver.model, report, budget)
         accepted = False
         try:
             if verify_bias:
@@ -142,6 +141,7 @@ class PowerSupplyRecovery:
         plan: SupplyPlan,
         current: str,
         full_code: str,
+        model: str,
         report: Callable[..., None],
         budget: _RecoveryBudget,
     ) -> tuple[str, VisaScpiTransport]:
@@ -151,24 +151,24 @@ class PowerSupplyRecovery:
             budget.remaining()
             report("reconnecting", f"正在连接 {plan.label} 原 VISA 地址（第 {round_no} 轮）")
             try:
-                return current, self._open_checked(plan, current, full_code, budget)
+                return current, self._open_checked(plan, current, full_code, model, budget)
             except (DeviceConnectionError, DeviceCapabilityError, ProtocolError) as error:
                 last_error = error
                 logger.info("生产电源 %s 原址 %s 未能重连：%s", plan.label, current, error)
             if round_no != 1:
                 break
-            scanned = self._scan_address(plan, current, full_code, report, budget)
+            scanned = self._scan_address(plan, current, full_code, model, report, budget)
             if scanned is not None:
                 report("reconnecting", f"正在验证 {plan.label} 的新 VISA 地址 {scanned}")
                 try:
-                    return scanned, self._open_checked(plan, scanned, full_code, budget)
+                    return scanned, self._open_checked(plan, scanned, full_code, model, budget)
                 except (DeviceConnectionError, DeviceCapabilityError, ProtocolError) as error:
                     last_error = error
                     logger.info("生产电源 %s 候选地址 %s 未能通过 VISA 核对：%s", plan.label, scanned, error)
         raise DeviceConnectionError(f"{plan.label} 无法恢复 VISA 连接：{last_error}") from last_error
 
     def _open_checked(
-        self, plan: SupplyPlan, address: str, full_code: str, budget: _RecoveryBudget
+        self, plan: SupplyPlan, address: str, full_code: str, model: str, budget: _RecoveryBudget
     ) -> VisaScpiTransport:
         timeout_ms = max(1, int(min(_OPEN_TIMEOUT_S, budget.remaining()) * 1000))
         try:
@@ -180,7 +180,7 @@ class PowerSupplyRecovery:
         try:
             budget.remaining()
             transport = VisaScpiTransport(resource, timeout_s=_QUERY_TIMEOUT_S, recorder=self.recorder)
-            _require_identity(plan, address, full_code, budget.query(transport, "*IDN?"))
+            _require_identity(plan, address, full_code, model, budget.query(transport, "*IDN?"))
             verified = True
             return transport
         finally:
@@ -192,6 +192,7 @@ class PowerSupplyRecovery:
         plan: SupplyPlan,
         current: str,
         full_code: str,
+        model: str,
         report: Callable[..., None],
         budget: _RecoveryBudget,
     ) -> str | None:
@@ -219,10 +220,10 @@ class PowerSupplyRecovery:
             matching = {
                 device.ip: device.visa_address
                 for device in result.devices
-                if device.ip not in in_use and _matches_identity(device.identity, full_code)
+                if device.ip not in in_use and _matches_identity(device.identity, full_code, model)
             }
             if any(
-                device.ip in matching and not _matches_identity(device.identity, full_code)
+                device.ip in matching and not _matches_identity(device.identity, full_code, model)
                 for device in result.devices
                 if device.identity is not None
             ):
@@ -247,15 +248,18 @@ class PowerSupplyRecovery:
         checked_supplies = {supply_id} if candidate is not None else set()
         for done, step in enumerate(steps, 1):
             name, _, channel = step.channel.partition("/")
-            transport = candidate if candidate is not None and name == supply_id else supplies[name].transport
+            driver = supplies[name]
+            transport = candidate if candidate is not None and name == supply_id else driver.transport
             plan = self.plans[name]
             try:
                 if name not in checked_supplies:
                     full_code = _frozen_full_code(plan)
-                    _require_identity(plan, self.addresses[name], full_code, budget.query(transport, "*IDN?"))
+                    _require_identity(
+                        plan, self.addresses[name], full_code, driver.model, budget.query(transport, "*IDN?"),
+                    )
                     checked_supplies.add(name)
                 protection = plan.protections.get(channel, (None, None, None, None))
-                _verify_channel(budget, transport, step, channel, protection)
+                _verify_channel(budget, transport, step, channel, protection, driver.model)
             except ScpiTransportError as error:
                 if candidate is None and is_visa_transfer_failure(error):
                     raise PowerCommunicationError(step.channel, error) from error
@@ -271,24 +275,20 @@ def _frozen_full_code(plan: SupplyPlan) -> str:
     return full_code
 
 
-def _matches_identity(identity: InstrumentIdentity | None, full_code: str) -> bool:
+def _matches_identity(identity: InstrumentIdentity | None, full_code: str, model: str) -> bool:
     return (
         identity is not None
-        and identity.vendor.casefold() in _RIGOL_VENDORS
-        and identity.model == POWER_SUPPLY_MODEL
-        and identity.order_no is None
+        and is_supported_power_identity(identity)
+        and identity.model == model
         and identity.full_code == full_code
     )
 
 
-def _require_identity(plan: SupplyPlan, address: str, full_code: str, response: str) -> None:
-    try:
-        identity = InstrumentIdentity.from_idn(response)
-    except ValueError as error:
-        raise ProtocolError(f"{address} 无法解析 *IDN?：{response!r}") from error
-    if not _matches_identity(identity, full_code):
+def _require_identity(plan: SupplyPlan, address: str, full_code: str, model: str, response: str) -> None:
+    identity = parse_power_identity(response, address)
+    if not _matches_identity(identity, full_code, model):
         raise DeviceCapabilityError(
-            f"{plan.label} 身份不匹配，期望 RIGOL {POWER_SUPPLY_MODEL} {full_code}，"
+            f"{plan.label} 身份不匹配，期望 RIGOL {model} {full_code}，"
             f"{address} 应答 {response!r}"
         )
 
@@ -319,6 +319,7 @@ def _verify_channel(
     step: PowerChannelStep,
     channel: str,
     protection: ProtectionSettings,
+    model: str,
 ) -> None:
     def query(command: str) -> str:
         return budget.query(transport, command)
@@ -339,9 +340,13 @@ def _verify_channel(
     measured_voltage = read_number(query(f":MEASure:VOLTage? {channel}"), f"{token} 实测电压")
     measured_current = read_number(query(f":MEASure:CURRent? {channel}"), f"{token} 实测电流")
 
-    # 设定值容差覆盖 DP832A 的数字分辨率；实测留出其回读精度余量。
+    # 设定值容差覆盖 DP800 的数字分辨率；实测电压按型号留出精度余量。
     require_near(token, "电压设定", voltage_setting, voltage, 0.001)
     require_near(token, "限流设定", current_setting, limit, 0.001)
-    require_near(token, "实测电压", measured_voltage, voltage, 0.02 + 0.0005 * voltage)
+    voltage_tolerance = 0.02 + 0.0005 * voltage
+    if model == DP821A:
+        limits = DP821A_CHANNELS[channel]
+        voltage_tolerance = limits.voltage_tolerance_offset + limits.voltage_tolerance_ratio * voltage
+    require_near(token, "实测电压", measured_voltage, voltage, voltage_tolerance)
     if measured_current > limit + 0.01:
         raise DeviceCapabilityError(f"{token} 实测电流 {measured_current:g} A 超出冻结限流 {limit:g} A")

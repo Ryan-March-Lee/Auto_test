@@ -40,6 +40,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from domain.instruments.labels import supply_identity_text
+from domain.instruments.models import normalize_model
 
 from .power_control import DrainShutdownPolicy, PowerGroupPlan
 from .power_routing import (
@@ -96,6 +97,7 @@ class SupplyPlan:
     protections: Mapping[str, tuple[bool | None, float | None, bool | None, float | None]] = field(
         default_factory=dict
     )
+    model: str = ""
 
 
 @dataclass(frozen=True)
@@ -268,6 +270,7 @@ def _supply_plan(
         protections=MappingProxyType({
             channel: _channel_protections(settings) for channel, settings in channels.items()
         }),
+        model=normalize_model(power_config.get("model")),
     )
 
 

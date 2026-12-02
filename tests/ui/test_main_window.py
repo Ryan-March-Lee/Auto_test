@@ -80,8 +80,8 @@ class MainWindowCloseEventTests(unittest.TestCase):
 
     def _window(self, *, measurement_active=False, worker_running=False,
                 worker_reference=False, shutdown_ok=True, stop_ok=True,
-                release_ok=True, unreleased=False, pending_run=False,
-                pending_discard_ok=True, measurement_draining=False):
+                release_ok=True, unreleased=False, retry_ok=True,
+                pending_run=False, pending_discard_ok=True, measurement_draining=False):
         from PySide6.QtWidgets import QMessageBox
 
         from presentation.qt.application_coordinator import RunFlowState
@@ -97,7 +97,16 @@ class MainWindowCloseEventTests(unittest.TestCase):
         coordinator.has_instrument_worker.return_value = worker_running or worker_reference
         coordinator.stop_instrument_worker.return_value = stop_ok
         coordinator.release_instrument_port.return_value = release_ok
-        coordinator.has_unreleased_ports.return_value = unreleased
+        # 未决清理是关窗唯一会重试的状态：重试成功后才真正解除阻断。
+        cleanup = {"unreleased": unreleased}
+        coordinator.has_unreleased_ports.side_effect = lambda: cleanup["unreleased"]
+        coordinator.unreleased_port_count.side_effect = lambda: 1 if cleanup["unreleased"] else 0
+
+        def _retry():
+            cleanup["unreleased"] = not retry_ok
+            return retry_ok
+
+        coordinator.retry_unreleased_ports.side_effect = _retry
         coordinator.has_pending_run.return_value = pending_run
         coordinator.abandon_pending_run.return_value = pending_discard_ok
         coordinator.cancel_finalization.return_value = True
@@ -237,12 +246,13 @@ class MainWindowCloseEventTests(unittest.TestCase):
 
     def test_close_event_stays_open_when_the_port_cannot_be_cleaned(self):
         MainWindow, window, event, pages, _tab = self._window(
-            release_ok=False, unreleased=True
+            release_ok=False, unreleased=True, retry_ok=False
         )
 
         MainWindow.closeEvent(window, event)
 
-        # 阶段三：端口未确认清理时没有“确认后带病退出”的旁路，窗口必须保持打开。
+        # 阶段三：端口未确认清理且重试也无法确认时，没有“确认后带病退出”的旁路，
+        # 窗口必须保持打开。
         event.ignore.assert_called_once_with()
         event.accept.assert_not_called()
         for page in pages.values():
@@ -250,13 +260,14 @@ class MainWindowCloseEventTests(unittest.TestCase):
         self.assertTrue(
             any(
                 "仪器端口未能确认清理" in str(call.args[0])
+                or "重试清理后仍有" in str(call.args[0])
                 for call in window.add_log_message.call_args_list
             )
         )
 
     def test_close_event_stays_open_while_unreleased_ports_remain(self):
         MainWindow, window, event, pages, _tab = self._window(
-            release_ok=True, unreleased=True
+            release_ok=True, unreleased=True, retry_ok=False
         )
 
         MainWindow.closeEvent(window, event)
@@ -265,12 +276,27 @@ class MainWindowCloseEventTests(unittest.TestCase):
         event.accept.assert_not_called()
         for page in pages.values():
             page.close.assert_not_called()
+        # 关窗必须先真的重试一次清理；只检查未决清单会让窗口永久拒绝关闭。
+        window.coordinator.retry_unreleased_ports.assert_called_once_with()
         self.assertTrue(
             any(
-                "仍有未完成的仪器清理" in str(call.args[0])
+                "重试清理后仍有" in str(call.args[0])
                 for call in window.add_log_message.call_args_list
             )
         )
+
+    def test_close_event_closes_when_the_cleanup_retry_recovers(self):
+        MainWindow, window, event, pages, _tab = self._window(
+            release_ok=True, unreleased=True, retry_ok=True
+        )
+
+        MainWindow.closeEvent(window, event)
+
+        # 现场确认仪器已断开后，重试清理成功，窗口应当真正关闭。
+        window.coordinator.retry_unreleased_ports.assert_called_once_with()
+        event.accept.assert_called_once_with()
+        for page in pages.values():
+            page.close.assert_called_once_with()
 
     def test_close_event_stays_open_when_the_pending_run_cannot_be_discarded(self):
         MainWindow, window, event, pages, _tab = self._window(

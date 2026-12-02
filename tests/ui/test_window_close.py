@@ -80,6 +80,94 @@ class SharedWindowCloseTests(unittest.TestCase):
             replace(actions, stop_scan=None)
 
 
+class WindowShutdownUnreleasedPortTests(unittest.TestCase):
+    """关窗必须重试未决清理，否则只剩“检查”时窗口永久拒绝关闭。"""
+
+    def _shutdown(self, *, unreleased: bool, retry: bool, extra: dict | None = None):
+        from presentation.qt.application_coordinator import RunFlowState
+        from presentation.qt.window_close import CloseActions, WindowShutdown
+
+        trace = Mock()
+        trace.controller.is_busy = False
+        trace.coordinator.state = RunFlowState.MANUAL_CLEANUP_REQUIRED
+        trace.coordinator.stop_instrument_worker.return_value = True
+        trace.coordinator.instrument_worker_running.return_value = False
+        trace.coordinator.has_pending_run.return_value = False
+        trace.coordinator.abandon_pending_run.return_value = True
+        trace.coordinator.release_instrument_port.return_value = True
+        # 未决清理是关窗唯一会重试的状态：重试成功后才真正解除阻断。
+        cleanup = {"unreleased": unreleased}
+        trace.coordinator.has_unreleased_ports.side_effect = lambda: cleanup["unreleased"]
+        trace.coordinator.unreleased_port_count.side_effect = (
+            lambda: 1 if cleanup["unreleased"] else 0
+        )
+
+        def _retry():
+            cleanup["unreleased"] = not retry
+            return retry
+
+        trace.coordinator.retry_unreleased_ports.side_effect = _retry
+        trace.stop_scan.return_value = True
+        for name, value in (extra or {}).items():
+            setattr(trace.coordinator, name, value)
+        actions = CloseActions(
+            confirm=lambda: True, invalidate_wiring=trace.invalidate_wiring,
+            compensate_finalization=lambda: True,
+            restore_configuration=trace.restore_configuration, stop_scan=trace.stop_scan,
+            release_pages=trace.release_pages, report_failure=trace.report_failure,
+        )
+        return WindowShutdown(trace.coordinator, trace.controller, actions), trace
+
+    def test_recovered_port_retry_lets_the_window_close(self):
+        shutdown, trace = self._shutdown(unreleased=True, retry=True)
+
+        self.assertTrue(shutdown())
+
+        trace.coordinator.retry_unreleased_ports.assert_called_once_with()
+        trace.release_pages.assert_called_once_with()
+
+    def test_still_failing_port_keeps_the_window_open_with_a_field_hint(self):
+        shutdown, trace = self._shutdown(unreleased=True, retry=False)
+
+        self.assertFalse(shutdown())
+
+        trace.coordinator.retry_unreleased_ports.assert_called_once_with()
+        trace.release_pages.assert_not_called()
+        message = trace.report_failure.call_args.args[0]
+        self.assertIn("重试清理后仍有 1 个仪器端口未确认断开", message)
+        self.assertIn("请在现场手动确认仪器已断电", message)
+
+    def test_pending_run_retries_cleanup_before_abandoning(self):
+        # 协调器在存在未决端口时拒绝撤销待提交运行；关窗必须先重试清理再撤销。
+        shutdown, trace = self._shutdown(
+            unreleased=True, retry=True, extra={"has_pending_run": Mock(return_value=True)}
+        )
+        trace.coordinator.abandon_pending_run.side_effect = [False, True]
+
+        self.assertTrue(shutdown())
+
+        calls = trace.mock_calls
+        first_abandon = calls.index(unittest.mock.call.coordinator.abandon_pending_run())
+        retry_index = calls.index(unittest.mock.call.coordinator.retry_unreleased_ports())
+        self.assertLess(first_abandon, retry_index)
+        self.assertEqual(
+            sum(1 for call in calls if call == unittest.mock.call.coordinator.abandon_pending_run()),
+            2,
+        )
+
+    def test_port_still_held_by_measurement_still_blocks_the_close(self):
+        shutdown, trace = self._shutdown(
+            unreleased=False, retry=False,
+            extra={"release_instrument_port": Mock(return_value=False)},
+        )
+
+        self.assertFalse(shutdown())
+
+        trace.coordinator.retry_unreleased_ports.assert_not_called()
+        trace.release_pages.assert_not_called()
+        self.assertIn("仪器端口未能确认清理", trace.report_failure.call_args.args[0])
+
+
 class QmlWindowCloseBridgeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

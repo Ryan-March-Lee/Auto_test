@@ -141,6 +141,12 @@ RACK_GRID_TOP = 44.0 + 80.0 + 26.0
 RACK_GROUP_SLIDE = 664.0 - (44.0 + 80.0 + 26.0) + 24.0
 RACK_TRANSITION_MS = 700
 RACK_FINISH_MS = 260
+#: 排布页入场结束后标题行的淡入时长（``rack_overview_page._HEADER_FADE_IN_MS``）。
+RACK_HEADER_FADE_IN_MS = 160
+#: 电源页卡片展开与标题/导航淡入（``power_card_morph._MORPH_MS`` /
+#: ``power_configuration_page._INTRO_FADE_MS``）。
+POWER_CARD_MORPH_MS = 520
+POWER_INTRO_FADE_MS = 180
 #: 左右仪器卡片的外边距：与 ``rack_overview_page._CARD_MARGIN`` 同值。
 RACK_CARD_MARGIN = 24.0
 
@@ -225,7 +231,8 @@ DERIVED_KEY_SUFFIXES = (
     "waitFanStepDeg", "waitFanPivot",
     "rackDesignWidth", "rackDesignHeight", "rackTileWidth", "rackTileHeight",
     "rackTileGap", "rackTrayTop", "rackGridTop", "rackGroupSlide",
-    "rackTransitionMs", "rackFinishMs", "rackCardMargin",
+    "rackTransitionMs", "rackFinishMs", "rackHeaderFadeInMs",
+    "powerCardMorphMs", "powerIntroFadeMs", "rackCardMargin",
     "rackTraySceneLeft", "rackTraySceneTop", "rackTraySceneHeight", "rackGridLeft",
     "rackCardTop", "rackChainY", "rackChainLeft", "rackChainRight",
     "rackAmplifierWidth", "rackAmplifierHeight", "rackArrowWidth",
@@ -364,6 +371,9 @@ def quick_theme() -> dict:
         "rackGroupSlide": RACK_GROUP_SLIDE,
         "rackTransitionMs": RACK_TRANSITION_MS,
         "rackFinishMs": RACK_FINISH_MS,
+        "rackHeaderFadeInMs": RACK_HEADER_FADE_IN_MS,
+        "powerCardMorphMs": POWER_CARD_MORPH_MS,
+        "powerIntroFadeMs": POWER_INTRO_FADE_MS,
         "rackCardMargin": RACK_CARD_MARGIN,
         #: 顶部电源托盘与左右仪器卡片的相对位置（设计画布里直接量得）。
         "rackTraySceneLeft": 8.0,

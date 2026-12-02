@@ -15,6 +15,61 @@ Rectangle {
     property bool motionEnabled: true
     color: theme.canvas
 
+    //: 排布页的电源卡片展开完成后，标题与底部导航再淡入（Widgets 的 180ms
+    //: ``_INTRO_FADE_MS``）。卡片展开期间卡面墙先藏起来，覆盖层落位后再交给真实卡片。
+    property real introProgress: 1
+    property bool cardIntroActive: false
+    //: 从排布页切进来时，覆盖层马上接管卡片；页面第一帧就不要先闪出标题与卡片墙。
+    property bool expectCardIntro: false
+    readonly property bool introReady: root.introProgress >= 1 - 1e-6
+
+    function beginCardIntro() {
+        if (!root.motionEnabled) {
+            root.cardIntroActive = false;
+            root.introProgress = 1;
+            return;
+        }
+        introFade.stop();
+        root.cardIntroActive = true;
+        root.introProgress = 0;
+    }
+    function completeCardIntro() {
+        root.cardIntroActive = false;
+        if (!root.motionEnabled) {
+            introFade.stop();
+            root.introProgress = 1;
+            return;
+        }
+        if (root.introReady)
+            return;
+        introFade.restart();
+    }
+    onVisibleChanged: {
+        if (!visible) {
+            introFade.stop();
+            root.cardIntroActive = false;
+            root.introProgress = 1;
+        } else if (root.expectCardIntro && root.motionEnabled) {
+            root.beginCardIntro();
+        }
+    }
+    onMotionEnabledChanged: {
+        if (!root.motionEnabled) {
+            introFade.stop();
+            root.cardIntroActive = false;
+            root.introProgress = 1;
+        }
+    }
+    NumberAnimation {
+        id: introFade
+        target: root
+        property: "introProgress"
+        from: 0
+        to: 1
+        duration: root.theme.powerIntroFadeMs
+        easing.type: Easing.OutCubic
+    }
+
     //: 与 power_card.py 的 POWER_CARD_WIDTH / POWER_CARD_HEIGHT、
     //: power_card_wall._CARD_GAP / _SIDE_MARGIN / _SHADOW_PAD 一致。
     readonly property int cardWidth: root.theme.powerCardWidth
@@ -99,6 +154,7 @@ Rectangle {
             font.pointSize: root.theme.fontPageTitle
             font.weight: Font.Bold
             color: root.theme.text
+            opacity: root.introProgress
         }
         Label {
             Layout.fillWidth: true
@@ -119,6 +175,10 @@ Rectangle {
 
             Item {
                 id: cardWall
+                //: 卡片展开期间覆盖层接管画面；真实卡片墙等覆盖层落位后再出现，
+                //: 与 Widgets 的 ``set_paint_enabled(False)`` 一致。
+                opacity: root.cardIntroActive ? 0 : 1
+                enabled: !root.cardIntroActive
                 //: 墙面铺满滚动区（右侧让出 4px，与 Widgets 的 ``inner.setContentsMargins(0,0,4,0)``
                 //: 一致）；缩放比例与卡片位置都按这条宽度算。
                 width: root.wallWidth
@@ -202,12 +262,13 @@ Rectangle {
         RowLayout {
             Layout.fillWidth: true
             spacing: 10
+            opacity: root.introProgress
             MeasurementButton {
                 objectName: "powerBack"
                 theme: root.theme
                 text: root.form.state.backText ?? qsTr("上一步")
                 visible: root.form.state.back
-                enabled: root.form.state.navigable
+                enabled: root.introReady && root.form.state.navigable
                 onClicked: root.form.request("back")
             }
             Item { Layout.fillWidth: true }
@@ -216,7 +277,7 @@ Rectangle {
                 theme: root.theme
                 text: qsTr("下一步")
                 highlighted: true
-                enabled: root.form.state.navigable
+                enabled: root.introReady && root.form.state.navigable && !root.cardIntroActive
                 onClicked: root.form.request("next")
             }
         }

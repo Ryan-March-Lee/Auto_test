@@ -98,9 +98,30 @@ class IndependentWizardTests(unittest.TestCase):
             sleep(0.01)
 
     def click(self, name):
-        self.visible_control(name)
+        control = self.visible_control(name)
+        if name in ("rackNext", "powerBack", "powerNext"):
+            # 入场动画结束前“下一步/上一步”保持禁用（与 Widgets 的门禁一致）。
+            deadline = monotonic() + 5
+            while not control.isEnabled():
+                if monotonic() >= deadline:
+                    self.fail(f"控件一直不可用：{name}（页面 {self.wizard.page}）")
+                self.app.processEvents()
+                sleep(0.01)
+            control = self.visible_control(name)
         click_quick_control(self.window, name)
         self.app.processEvents()
+        if name == "rackNext":
+            # 排布页先淡出除电源卡片外的内容（260ms），再切到电源页播放卡片展开。
+            self.wait_for_page("power")
+            self.app.processEvents()
+
+    def wait_for_page(self, page, timeout=3):
+        deadline = monotonic() + timeout
+        while self.wizard.page != page:
+            if monotonic() >= deadline:
+                self.fail(f"页面未切到 {page}：当前 {self.wizard.page}（{self.wizard.message}）")
+            self.app.processEvents()
+            sleep(0.01)
 
     def scan_devices(self):
         click_quick_control(self.window, "discoveryScan")
@@ -289,6 +310,13 @@ class IndependentWizardTests(unittest.TestCase):
         self.app.processEvents()
         self.click("discoverySelectAll")
         self.click("discoveryApply")
+        # 卡片飞入排布页的 700ms 内电源卡不可拖动（与 Widgets 的过渡门禁一致）。
+        deadline = monotonic() + 5
+        while not quick_control(self.window, "tray_DP8B1519").isEnabled():
+            if monotonic() >= deadline:
+                self.fail("排布页电源卡一直不可用")
+            self.app.processEvents()
+            sleep(0.01)
 
         def center(name):
             item = quick_control(self.window, name)
@@ -1819,12 +1847,13 @@ class IndependentWizardTests(unittest.TestCase):
         self.click("wizardMotion")
         self.assertFalse(transition.property("running"))
 
-    def test_power_card_morph_uses_rack_and_form_rectangles_in_both_directions(self):
+    def test_power_card_morph_uses_rack_and_form_rectangles_and_back_is_static(self):
         self.open_saved_test_configuration()
         self.click("configurationBack")
         self.click("powerBack")
         transition = quick_control(self.window, "wizardCardTransition")
-        self.assertTrue(transition.property("running"))
+        # Widgets 的“上一步”直接回到排布页，不再反向播放卡片展开。
+        self.assertFalse(transition.property("running"))
         self.click("rackNext")
         self.assertEqual(self.wizard.page, "power")
         self.assertTrue(transition.property("running"))
@@ -1833,7 +1862,7 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertLess(transition.property("progress"), 1)
         self.click("powerBack")
         self.assertEqual(self.wizard.page, "rack")
-        self.assertTrue(transition.property("running"))
+        self.assertFalse(transition.property("running"))
         self.click("wizardMotion")
         self.assertFalse(transition.property("running"))
         self.click("rackNext")

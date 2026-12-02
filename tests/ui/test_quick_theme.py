@@ -208,6 +208,17 @@ class QuickThemeTests(unittest.TestCase):
         self.assertEqual(theme["motionCardIntroMs"],
                          rack_overview_page._TRANSITION_MS)
 
+    def test_configuration_motion_matches_the_page_implementations(self):
+        from presentation.qt import power_card_morph, power_configuration_page
+
+        theme = self.theme()
+        self.assertEqual(theme["rackHeaderFadeInMs"],
+                         rack_overview_page._HEADER_FADE_IN_MS)
+        self.assertEqual(theme["powerCardMorphMs"],
+                         power_card_morph._MORPH_MS)
+        self.assertEqual(theme["powerIntroFadeMs"],
+                         power_configuration_page._INTRO_FADE_MS)
+
     def test_page_title_line_height_matches_the_widgets_font_metrics(self):
         """页面标题行高 = 28pt 页面标题那一行的字体度量（Widgets 的 ``QLabel`` sizeHint）。
 

@@ -9,6 +9,8 @@ from ..device_cards import instrument_picture_path
 class RackBinding(QObject):
     changed = Signal()
     trayChanged = Signal()
+    entryPendingChanged = Signal()
+    entryRequested = Signal()
 
     def __init__(self, page, parent):
         super().__init__(parent)
@@ -81,6 +83,17 @@ class RackBinding(QObject):
             "signal_source.png", "spectrum_analyzer.png"
         ) else assets / name
         return QUrl.fromLocalFile(str(path))
+
+    @Property(bool, notify=entryPendingChanged)
+    def entryPending(self):
+        return bool(getattr(self._page, "_quick_entry_pending", False))
+
+    @Slot(result=bool)
+    def consumeEntry(self):
+        consume = getattr(self._page, "consume_quick_entry", None)
+        pending = bool(consume()) if consume is not None else False
+        self.entryPendingChanged.emit()
+        return pending
 
     @Slot(str)
     def select(self, supply):

@@ -32,6 +32,11 @@ ApplicationWindow {
     property var pendingCards: []
     property int transitionGeneration: 0
     property string transitionSource: ""
+    property string transitionKind: ""
+    property var transitionTarget: null
+    property string priorPage: "welcome"
+    property bool pendingPowerMorph: false
+    property bool rackEntryMotion: false
 
     function pageItem(page: string): var {
         if (page === "discovery") return discoveryView.item;
@@ -52,15 +57,23 @@ ApplicationWindow {
         cardTransition.finish();
         ++transitionGeneration;
         pendingCards = [];
+        transitionKind = "";
+        transitionTarget = null;
+        pendingPowerMorph = false;
+        rackEntryMotion = false;
         const rackDiscovery = previous === "discovery" && next === "rack"
                            || previous === "rack" && next === "discovery";
-        const rackPower = previous === "rack" && next === "power"
-                       || previous === "power" && next === "rack";
+        const rackPower = previous === "rack" && next === "power";
         if (!wizard.motionEnabled || (!rackDiscovery && !rackPower))
             return;
         const source = pageItem(previous);
         if (!source)
             return;
+        transitionKind = rackDiscovery
+            ? (previous === "rack" ? "rackReturn" : "rack")
+            : "power";
+        pendingPowerMorph = transitionKind === "power";
+        rackEntryMotion = transitionKind === "rack";
         const cards = rackDiscovery ? discoveryForm.selectedCards
             : rackForm.state.slots.filter(Boolean).map(supply => ({
                 label: supply, role: "power_supply", supply: supply
@@ -73,30 +86,53 @@ ApplicationWindow {
         if (pendingCards.length === 0)
             return;
         const generation = transitionGeneration;
+        const kind = root.transitionKind;
         Qt.callLater(function() {
             if (generation !== root.transitionGeneration || !root.wizard.motionEnabled)
                 return;
             const next = root.wizard.page;
             const target = root.pageItem(next);
-            const powerMorph = next === "power" || root.transitionSource === "power";
             if (target) {
-                cardTransition.play(root.pendingCards.map((entry, index) => ({
+                if (kind === "power" && typeof target.beginCardIntro === "function")
+                    target.beginCardIntro();
+                root.transitionTarget = target;
+                cardTransition.play(root.pendingCards.map(entry => ({
                     label: entry.card.label,
                     role: entry.card.role,
                     picture: entry.card.picture ?? "",
                     from: entry.from,
-                    to: root.cardRect(next, target, entry.card),
-                    tilt: powerMorph ? 0 : (index % 2 ? -1 : 1) * (next === "rack" ? 14 : 10)
-                })));
+                    to: root.cardRect(next, target, entry.card)
+                })), {
+                    duration: kind === "power"
+                        ? root.tokens.powerCardMorphMs : root.tokens.rackTransitionMs,
+                    easingType: kind === "power"
+                        ? Easing.InOutCubic : Easing.OutCubic,
+                    backdrop: kind === "power"
+                });
             }
             root.pendingCards = [];
+            root.pendingPowerMorph = false;
         });
+    }
+
+    function completeTransition() {
+        root.rackEntryMotion = false;
+        const target = root.transitionTarget;
+        const kind = root.transitionKind;
+        root.transitionTarget = null;
+        root.transitionKind = "";
+        if (kind === "power" && target
+                && typeof target.completeCardIntro === "function")
+            target.completeCardIntro();
     }
 
     Connections {
         target: root.wizard
         ignoreUnknownSignals: true
-        function onPageLeaving(previous, next) { root.captureCards(previous, next); }
+        function onPageLeaving(previous, next) {
+            root.priorPage = previous;
+            root.captureCards(previous, next);
+        }
         function onPageChanged() { root.finishPageChange(); }
     }
     WizardCardTransition {
@@ -104,6 +140,7 @@ ApplicationWindow {
         anchors.fill: parent
         tokens: root.tokens
         motionEnabled: root.wizard.motionEnabled
+        onFinished: root.completeTransition()
     }
 
     Welcome {
@@ -131,6 +168,8 @@ ApplicationWindow {
             form: root.rackForm
             theme: root.tokens
             motionEnabled: root.wizard.motionEnabled
+            restoreOnly: root.priorPage === "power"
+            entryMotion: root.rackEntryMotion
         }
     }
     Loader {
@@ -141,6 +180,7 @@ ApplicationWindow {
             form: root.powerForm
             theme: root.tokens
             motionEnabled: root.wizard.motionEnabled
+            expectCardIntro: root.pendingPowerMorph
         }
     }
     Loader {

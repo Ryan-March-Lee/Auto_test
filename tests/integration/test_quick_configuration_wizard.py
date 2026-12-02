@@ -92,6 +92,16 @@ class QuickWizardTests(unittest.TestCase):
         click_quick_control(discovery, "discoveryApply")
         self.app.processEvents()
         rack = self.host(window.rack_page)
+        # 卡片飞入的 700ms 内电源卡不可拖动（与 Widgets 的过渡门禁一致）。
+        deadline = __import__("time").monotonic() + 5
+        while True:
+            root = quick_control(rack, "rackOverviewRoot")
+            if not root.property("introRunning") and root.property("showTiles"):
+                break
+            self.assertLess(__import__("time").monotonic(), deadline,
+                            "排布页入场动画一直未结束")
+            QTest.qWait(20)
+            self.app.processEvents()
         source = quick_control(rack, "tray_DP8B1519")
         target = quick_control(rack, "rackSlot4")
         source_position = source.mapToScene(QPointF()).toPoint()
@@ -120,6 +130,12 @@ class QuickWizardTests(unittest.TestCase):
         self.assertEqual(window.rack_page.slot_assignments(), {"DP8B1519": 4, "DP8B0885": 6})
         click_quick_control(rack, "rackNext")
         self.app.processEvents()
+        # The rack page fades its chrome for 260 ms before handing over to the power page.
+        for _ in range(150):
+            if window.view_stack.currentWidget() is window.power_page:
+                break
+            QTest.qWait(20)
+            self.app.processEvents()
         self.assertIs(window.view_stack.currentWidget(), window.power_page)
         self.assertEqual(window.power_page.rack_slots(), window.rack_page.slot_assignments())
         self.assertFalse(window.test_config_page.test_mode_enabled)
@@ -255,6 +271,52 @@ class QuickWizardTests(unittest.TestCase):
             {"supply_id": supply, "channel": "CH2"},
         ])
         self.assertTrue(window.configuration_editor.view_model.state.dirty)
+
+    def test_power_card_reel_wraps_upward_and_calibration_uses_oriented_progress(self):
+        window = self.window
+        page = window.power_page
+        window.view_stack.setCurrentWidget(page)
+        self.app.processEvents()
+        host = self.host(page)
+        supply = "DP8B1519"
+        page._quick_form.role(supply, "CH1", "off")
+        self.app.processEvents()
+        name = f"{supply}_CH1_role"
+
+        def role_position():
+            return quick_control(host, name).property("reelPosition")
+
+        self.assertEqual(quick_control(host, name).property("reelMode"), "off")
+        click_quick_control(host, name)
+        self.app.processEvents()
+        QTest.qWait(100)
+        self.assertGreater(role_position(), 0)
+        self.assertLess(role_position(), 1)
+        QTest.qWait(700)
+        self.assertEqual(quick_control(host, name).property("reelMode"), "dut")
+        self.assertAlmostEqual(role_position(), 1, places=3)
+
+        click_quick_control(host, name)
+        self.app.processEvents()
+        QTest.qWait(100)
+        # DUT → OFF 继续向上滚到下一圈（位置 1 → 2），而不是从 1 倒回到 0。
+        self.assertGreater(role_position(), 1)
+        QTest.qWait(700)
+        self.assertEqual(quick_control(host, name).property("reelMode"), "off")
+        self.assertAlmostEqual(role_position(), 0, places=3)
+
+        page._quick_form.role(supply, "CH1", "dut")
+        QTest.qWait(800)
+        calibration = f"{supply}_CH1_calibration"
+        self.assertEqual(quick_control(host, calibration).property("calibrationValue"), 0)
+        click_quick_control(host, calibration)
+        self.app.processEvents()
+        QTest.qWait(100)
+        progress = quick_control(host, calibration).property("calibrationValue")
+        self.assertGreater(progress, 0)
+        self.assertLess(progress, 1)
+        QTest.qWait(300)
+        self.assertEqual(quick_control(host, calibration).property("calibrationValue"), 1)
 
     def test_invalid_power_input_blocks_snapshot_save_without_requiring_a_complete_plan(self):
         window = self.window

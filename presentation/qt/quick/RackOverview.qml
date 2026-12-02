@@ -15,9 +15,14 @@ import QtQuick.Layouts
 // 动作行 32，所以缩放比例与 Widgets 的 ``_transform`` 逐像素相同。
 Rectangle {
     id: root
+    objectName: "rackOverviewRoot"
     required property var form
     required property var theme
     property bool motionEnabled: true
+    //: 从电源配置页返回：页面保持静止终态，不重播从发现页飞入的入场。
+    property bool restoreOnly: false
+    //: 本次显示是否播放从发现页飞入的入场；由窗口按切页方向给出。
+    property bool entryMotion: true
     color: theme.canvas
 
     //: 页面版心与 Widgets 的列布局一致：居中的 1180 宽内容列 + 左右 24、上 12、下 16、
@@ -50,7 +55,20 @@ Rectangle {
     readonly property real sceneTop: root.boardTop
         + (root.boardHeight - root.sceneHeight) / 2
     //: 入场进度：与 rack_overview_page 的 _TRANSITION_MS（700ms）同一时长。
-    property real introProgress: motionEnabled ? 0 : 1
+    property real introProgress: motionEnabled && !restoreOnly ? 0 : 1
+    //: 只在首次进入本页时播一次入场；窗口最小化/隐藏后恢复不重播。
+    property bool introPlayed: false
+    //: 标题行在卡片动画完全停下后才开始淡入（Widgets 的 160ms OutCubic）。
+    property real headerProgress: motionEnabled && !restoreOnly ? 0 : 1
+    //: 去电源配置页时除电源卡片外的淡出进度（Widgets 的 260ms OutCubic）。
+    property real finishProgress: 0
+    property bool leavingNext: false
+    readonly property bool introRunning: intro.running
+    readonly property bool showTiles: root.introProgress >= 0.999
+        && !root.introRunning
+    readonly property real middleShift:
+        (1 - root.introProgress) * root.theme.rackGroupSlide
+    readonly property real chromeOpacity: 1 - root.finishProgress
     //: 拖动的电源：拖到哪儿就跟到哪儿，松手时落进格位或退回托盘。
     property string dragging: ""
     property real dragX: 0
@@ -158,6 +176,71 @@ Rectangle {
         return null;
     }
 
+    function finishIntro() {
+        intro.stop();
+        root.introPlayed = true;
+        root.introProgress = 1;
+        root.headerProgress = 1;
+    }
+    function startIntroIfNeeded() {
+        if (root.introPlayed) {
+            root.introProgress = 1;
+            root.headerProgress = 1;
+            return;
+        }
+        root.introPlayed = true;
+        let allowed = root.entryMotion;
+        if (root.form && root.form.entryPending !== undefined)
+            allowed = allowed && root.form.entryPending;
+        if (allowed && root.form && typeof root.form.consumeEntry === "function")
+            root.form.consumeEntry();
+        if (!root.motionEnabled || root.restoreOnly || !allowed) {
+            root.introProgress = 1;
+            root.headerProgress = 1;
+            return;
+        }
+        intro.stop();
+        headerFade.stop();
+        root.introProgress = 0;
+        root.headerProgress = 0;
+        intro.start();
+    }
+    function requestEntryMotion() {
+        root.introPlayed = false;
+        root.entryMotion = true;
+        root.startIntroIfNeeded();
+    }
+    Connections {
+        target: root.form
+        ignoreUnknownSignals: true
+        function onEntryRequested() { root.requestEntryMotion() }
+    }
+    function startHeaderFade() {
+        if (!root.motionEnabled || root.restoreOnly) {
+            root.headerProgress = 1;
+            return;
+        }
+        headerFade.restart();
+    }
+    function startNext() {
+        if (root.leavingNext || root.finishProgress > 0)
+            return;
+        if (root.introRunning) {
+            root.finishIntro();
+            return;
+        }
+        if (!root.showTiles) {
+            root.finishIntro();
+            return;
+        }
+        if (!root.motionEnabled || root.form.state.total === 0) {
+            root.form.request("next");
+            return;
+        }
+        root.leavingNext = true;
+        finishFade.restart();
+    }
+
     // ---- 电源卡片：托盘与格位共用同一张卡面（白底、1px 边、等宽设备码） ----------
     component SupplyTile: Rectangle {
         id: tile
@@ -175,7 +258,7 @@ Rectangle {
         z: tile.dragging ? 4 : 1
         //: 只读快照里卡片整块不可用（Widgets 的 ``setEnabled(False)``），
         //: 集成用例据此检查 ``slot_<设备码>`` 的可用状态。
-        enabled: root.form.state.editable
+        enabled: root.form.state.editable && root.showTiles && !root.leavingNext
 
         Text {
             anchors.fill: parent
@@ -240,7 +323,7 @@ Rectangle {
         color: root.theme.text
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
-        opacity: root.introProgress
+        opacity: root.headerProgress * (1 - root.finishProgress)
     }
 
     // ---- 画布：设计坐标先等比缩放，再居中到画布格子里 -------------------------
@@ -251,10 +334,10 @@ Rectangle {
         y: root.sceneTop
         width: root.sceneWidth
         height: root.sceneHeight
-        //: 入场只淡入，不整体位移：Widgets 的“整组上滑”是画布里的一次绘制偏移，
-        //: 卡片控件本身仍在静止位置（过渡动画读的正是这个静止矩形）。QML 的卡片是
-        //: 真实 item，位移会连带改变它们的矩形，因此这里保持静止、只做透明度。
-        opacity: 0.25 + 0.75 * root.introProgress
+        //: 入场只做“中间示意图整组上滑”：Widgets 的 ``_paint_middle`` 把托盘、九宫格、
+        //: 箭头与链路整体下移，卡片本身由配置窗口的覆盖层带进来。这里只改中间组件的
+        //: y，导览卡片在入场结束前保持隐藏。
+        opacity: 1
 
         Item {
             id: sceneContent
@@ -268,13 +351,15 @@ Rectangle {
                 id: tray
                 objectName: "rackTray"
                 x: 8
-                y: root.theme.rackTrayTop - 4
+                y: root.theme.rackTrayTop - 4 + root.middleShift
                 width: root.theme.rackDesignWidth - 16
                 height: root.theme.rackGridTop - root.theme.rackTrayTop
                 radius: root.theme.radiusCard
                 color: "transparent"
                 border.width: root.dragging.length > 0 ? 2 : 0
                 border.color: root.theme.primary
+                opacity: root.chromeOpacity
+                enabled: root.showTiles && !root.leavingNext
             }
 
             // ---- 3×3 格位：虚线圆角框（Widgets 的 ``_paint_empty_slot``） --------
@@ -289,9 +374,11 @@ Rectangle {
                     readonly property var rect: root.slotRect(slotItem.index)
                     objectName: "rackSlot" + slotItem.index
                     x: slotItem.rect.x
-                    y: slotItem.rect.y
+                    y: slotItem.rect.y + root.middleShift
                     width: root.theme.rackTileWidth
                     height: root.theme.rackTileHeight
+                    opacity: root.chromeOpacity
+                    enabled: root.showTiles && !root.leavingNext
 
                     Canvas {
                         id: slotCanvas
@@ -349,6 +436,7 @@ Rectangle {
                     supply: modelData.supply
                     x: modelData.x
                     y: modelData.y
+                    visible: root.showTiles
                     highlighted: root.form.state.selected === modelData.supply
                     dragging: root.dragging === modelData.supply
                 }
@@ -363,7 +451,7 @@ Rectangle {
                     supply: modelData
                     slotIndex: index
                     objectName: modelData.length > 0 ? "slot_" + modelData : ""
-                    visible: modelData.length > 0
+                    visible: modelData.length > 0 && root.showTiles
                     x: rect.x
                     y: rect.y
                     highlighted: root.form.state.selected === modelData
@@ -389,9 +477,10 @@ Rectangle {
             Canvas {
                 id: arrow
                 x: (root.theme.rackDesignWidth - root.theme.rackArrowWidth) / 2
-                y: root.theme.rackArrowTop
+                y: root.theme.rackArrowTop + root.middleShift
                 width: root.theme.rackArrowWidth
                 height: root.theme.rackArrowHeight
+                opacity: root.chromeOpacity
                 onPaint: {
                     const ctx = getContext("2d");
                     ctx.reset();
@@ -422,10 +511,11 @@ Rectangle {
                 picture: root.form.state.cablePicture
                 source: root.form.state.cableSource
                 x: root.theme.rackChainLeft
-                y: root.theme.rackChainY - height / 2
+                y: root.theme.rackChainY - height / 2 + root.middleShift
                 width: (root.form.state.driver ? root.driverX : root.soloDutX)
                     - root.theme.rackChainLeft
                 height: 24
+                opacity: root.chromeOpacity
             }
             CableSpan {
                 objectName: "rackCable2"
@@ -434,9 +524,10 @@ Rectangle {
                 picture: root.form.state.cablePicture
                 source: root.form.state.cableSource
                 x: root.driverX + root.theme.rackAmplifierWidth
-                y: root.theme.rackChainY - height / 2
+                y: root.theme.rackChainY - height / 2 + root.middleShift
                 width: root.dutX - root.driverX - root.theme.rackAmplifierWidth
                 height: 24
+                opacity: root.chromeOpacity
             }
             CableSpan {
                 objectName: "rackCable3"
@@ -446,12 +537,13 @@ Rectangle {
                 x: root.form.state.driver
                     ? root.dutX + root.theme.rackAmplifierWidth
                     : root.soloDutX + root.theme.rackAmplifierWidth
-                y: root.theme.rackChainY - height / 2
+                y: root.theme.rackChainY - height / 2 + root.middleShift
                 width: root.theme.rackChainRight
                     - (root.form.state.driver
                        ? root.dutX + root.theme.rackAmplifierWidth
                        : root.soloDutX + root.theme.rackAmplifierWidth)
                 height: 24
+                opacity: root.chromeOpacity
             }
 
             //: 功放三角：白底、2.4px 正文色描边，Inside 放标签（Widgets 的
@@ -500,13 +592,17 @@ Rectangle {
                 visible: root.form.state.driver
                 x: root.driverX
                 y: root.theme.rackChainY - root.theme.rackAmplifierHeight / 2
+                    + root.middleShift
                 label: "Driver"
+                opacity: root.chromeOpacity
             }
             AmplifierShape {
                 objectName: "rackDut"
                 x: root.form.state.driver ? root.dutX : root.soloDutX
                 y: root.theme.rackChainY - root.theme.rackAmplifierHeight / 2
+                    + root.middleShift
                 label: "DUT"
+                opacity: root.chromeOpacity
             }
 
             // ---- 左右两张仪器卡片：与设备发现页同一份卡片资产 --------------------
@@ -515,7 +611,8 @@ Rectangle {
             InstrumentCard {
                 id: signalCard
                 objectName: "rackSignalSource"
-                visible: root.form.state.source.length > 0
+                visible: root.form.state.source.length > 0 && root.showTiles
+                opacity: root.chromeOpacity
                 x: root.theme.rackCardMargin
                 y: root.theme.rackCardTop
                 width: root.theme.cardWidth
@@ -532,7 +629,8 @@ Rectangle {
             InstrumentCard {
                 id: spectrumCard
                 objectName: "rackSpectrumAnalyzer"
-                visible: root.form.state.analyzer.length > 0
+                visible: root.form.state.analyzer.length > 0 && root.showTiles
+                opacity: root.chromeOpacity
                 x: root.theme.rackDesignWidth - root.theme.rackCardMargin
                     - root.theme.cardWidth
                 y: root.theme.rackCardTop
@@ -571,11 +669,13 @@ Rectangle {
         width: root.boardWidth
         height: root.actionsHeight
         spacing: 10
+        opacity: root.chromeOpacity
 
         MeasurementButton {
             objectName: "rackBack"
             theme: root.theme
             text: qsTr("上一步")
+            enabled: !root.leavingNext
             onClicked: root.form.request("back")
         }
         Item { Layout.fillWidth: true }
@@ -591,7 +691,8 @@ Rectangle {
             theme: root.theme
             text: qsTr("退回托盘")
             visible: root.form.state.editable
-            enabled: root.form.state.selected.length > 0
+            enabled: !root.leavingNext && !root.introRunning && root.showTiles
+                && root.form.state.selected.length > 0
                 && root.form.state.slots.indexOf(root.form.state.selected) >= 0
             onClicked: root.form.placeSelected(-1)
         }
@@ -599,9 +700,10 @@ Rectangle {
             objectName: "rackNext"
             theme: root.theme
             text: qsTr("下一步")
-            enabled: !root.form.state.editable || root.form.state.ready
+            enabled: !root.leavingNext && !root.introRunning && root.showTiles
+                && (!root.form.state.editable || root.form.state.ready)
             highlighted: true
-            onClicked: root.form.request("next")
+            onClicked: root.startNext()
         }
     }
 
@@ -614,21 +716,56 @@ Rectangle {
         to: 1
         duration: root.theme.rackTransitionMs
         easing.type: Easing.OutCubic
+        onFinished: root.startHeaderFade()
     }
-    onVisibleChanged: {
-        if (visible && motionEnabled) {
-            intro.stop();
-            introProgress = 0;
-            intro.start();
-        } else if (!motionEnabled) {
-            intro.stop();
-            introProgress = 1;
+    //: 标题行在卡片完全落位后才淡入，时长与 Widgets 的 _HEADER_FADE_IN_MS 一致。
+    NumberAnimation {
+        id: headerFade
+        target: root
+        property: "headerProgress"
+        from: 0
+        to: 1
+        duration: root.theme.rackHeaderFadeInMs
+        easing.type: Easing.OutCubic
+    }
+    //: 去电源配置页：先淡出除电源卡片外的全部内容，再切页播放卡片展开。
+    NumberAnimation {
+        id: finishFade
+        target: root
+        property: "finishProgress"
+        from: 0
+        to: 1
+        duration: root.theme.rackFinishMs
+        easing.type: Easing.OutCubic
+        onFinished: {
+            root.leavingNext = false;
+            root.form.request("next");
         }
     }
-    Component.onCompleted: {
-        if (!motionEnabled)
-            introProgress = 1;
-        else
-            intro.start();
+    onVisibleChanged: {
+        if (!visible) {
+            if (root.introRunning) {
+                intro.stop();
+                root.introProgress = 1;
+                root.headerProgress = 1;
+            }
+            headerFade.stop();
+            finishFade.stop();
+            root.leavingNext = false;
+            root.finishProgress = 0;
+        }
     }
+    onMotionEnabledChanged: {
+        if (!root.motionEnabled) {
+            intro.stop();
+            headerFade.stop();
+            finishFade.stop();
+            root.leavingNext = false;
+            root.introPlayed = true;
+            root.introProgress = 1;
+            root.headerProgress = 1;
+            root.finishProgress = 0;
+        }
+    }
+    Component.onCompleted: root.startIntroIfNeeded()
 }

@@ -68,13 +68,79 @@ Item {
             readonly property bool isLeft: modelData === "CH1"
             readonly property var settings: card.device.channels[modelData]
             readonly property bool active: settings.enabled
-            //: 连续档位：0=OFF、1=DUT、2=Driver；换档时 700ms 滚动（与 Widgets 的
-            //: ``_reel_animations`` 同一条时长）。
-            property real reelPosition:
-                settings.mode === "dut" ? 1 : settings.mode === "driver" ? 2 : 0
-            Behavior on reelPosition {
-                enabled: card.motionEnabled
-                NumberAnimation { duration: 700; easing.type: Easing.OutExpo }
+            //: 连续档位：0=OFF、1=DUT、2=Driver；换档时 700ms 向上滚动（与 Widgets
+            //: 的 ``_reel_animations`` 同一条时长）。程序化回填与计划同步直接落位。
+            property string mode: settings.mode
+            property real reelPosition: 0
+            property int reelTarget: 0
+            property bool animateNext: false
+            property bool calibrationMarked: settings.calibration
+            property real calibrationProgress: 0
+            readonly property bool selectorHovered: roleButton.hovered
+            readonly property bool selectorPressed: roleButton.down
+            readonly property bool strikeDriver: !card.form.state.driver
+
+            function modeIndex(value) {
+                return value === "dut" ? 1 : value === "driver" ? 2 : 0;
+            }
+            function mixColor(start, end, amount) {
+                const ratio = Math.max(0, Math.min(1, amount));
+                return Qt.rgba(
+                    start.r + (end.r - start.r) * ratio,
+                    start.g + (end.g - start.g) * ratio,
+                    start.b + (end.b - start.b) * ratio,
+                    start.a + (end.a - start.a) * ratio);
+            }
+            function startReel(target) {
+                const count = 3;
+                const current = channel.reelPosition;
+                const at = current % count;
+                const delta = ((target - at) % count + count) % count;
+                channel.reelTarget = target;
+                if (delta < 1e-6) {
+                    reelAnimation.stop();
+                    channel.reelPosition = target;
+                    return;
+                }
+                reelAnimation.stop();
+                reelAnimation.from = current;
+                reelAnimation.to = current + delta;
+                reelAnimation.start();
+            }
+            onModeChanged: {
+                const target = channel.modeIndex(channel.mode);
+                if (channel.animateNext && card.motionEnabled)
+                    channel.startReel(target);
+                else {
+                    reelAnimation.stop();
+                    channel.reelPosition = target;
+                }
+            }
+            onCalibrationMarkedChanged: {
+                channel.calibrationProgress = channel.calibrationMarked ? 1 : 0;
+            }
+            Component.onCompleted: {
+                channel.reelPosition = channel.modeIndex(channel.mode);
+                channel.calibrationProgress = channel.calibrationMarked ? 1 : 0;
+            }
+
+            Timer {
+                id: animateNextReset
+                interval: 0
+                repeat: false
+                onTriggered: channel.animateNext = false
+            }
+            NumberAnimation {
+                id: reelAnimation
+                target: channel
+                property: "reelPosition"
+                duration: 700
+                easing.type: Easing.OutExpo
+                onFinished: channel.reelPosition = channel.reelTarget
+            }
+            Behavior on calibrationProgress {
+                enabled: card.motionEnabled && channel.animateNext
+                NumberAnimation { duration: 240; easing.type: Easing.OutCubic }
             }
 
             x: channel.isLeft ? 0 : card.halfWidth * card.scaleFactor
@@ -151,8 +217,10 @@ Item {
                 Rectangle {
                     anchors.fill: parent
                     radius: card.theme.powerSelectorRadius * card.scaleFactor
-                    border.width: 1
-                    border.color: card.theme.mode_selector_border
+                    border.width: 1.4
+                    border.color: channel.selectorHovered
+                        ? card.theme.mode_selector_border_hover
+                        : card.theme.mode_selector_border
                     gradient: Gradient {
                         GradientStop { position: 0; color: "#1F1F1F" }
                         GradientStop {
@@ -186,24 +254,32 @@ Item {
                     color: card.theme.mode_selector_accent
                 }
                 Item {
+                    id: labelLayer
                     anchors.fill: parent
+                    y: channel.selectorPressed ? 0.8 * card.scaleFactor : 0
                     clip: true
                     Repeater {
-                        model: ["OFF", "DUT", "Driver"]
+                        model: 7
                         delegate: Text {
+                            id: reelLabel
                             required property int index
-                            required property string modelData
-                            readonly property real distance:
-                                Math.abs(index - channel.reelPosition)
-                            readonly property bool current: distance < 0.5
-                            x: 8 * card.scaleFactor
-                            y: parent.height / 2
-                                + (index - channel.reelPosition)
-                                  * (parent.height / 3)
-                                  - parent.height / 6
-                            width: parent.width - 16 * card.scaleFactor
+                            readonly property int step: index - 2
+                            readonly property real offset: step - channel.reelPosition
+                            readonly property real distance: Math.abs(offset)
+                            readonly property real emphasis:
+                                Math.max(0, 1 - distance)
+                            readonly property bool current: emphasis > 0.55
+                            readonly property string label:
+                                ["OFF", "DUT", "Driver"][((step % 3) + 3) % 3]
+                            readonly property bool strike:
+                                label === "Driver" && channel.strikeDriver
+                            visible: distance <= 2.25
+                            x: (parent.width - width) / 2 + 1 * card.scaleFactor
+                            y: parent.height / 2 + offset * (parent.height / 3)
+                                - parent.height / 6
+                            width: parent.width - 22 * card.scaleFactor
                             height: parent.height / 3
-                            text: modelData
+                            text: label
                             color: current ? card.theme.mode_selector_text
                                 : card.theme.mode_selector_text_idle
                             //: 当前档 9pt 黑体、邻档 6pt 半粗（Widgets 的
@@ -214,16 +290,32 @@ Item {
                             font.letterSpacing: -0.2 * card.scaleFactor
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
-                            opacity: current ? 1
-                                : Math.max(0.10,
-                                    0.10 + 0.90 * Math.pow(
-                                        Math.max(0, 1 - distance), 1.45))
+                            opacity: (0.10 + 0.90 * Math.pow(emphasis, 1.45))
+                                * (strike ? 0.28 : 1)
+                            transform: Scale {
+                                origin.x: reelLabel.width / 2
+                                origin.y: reelLabel.height / 2
+                                xScale: 1 - 0.08 * Math.min(reelLabel.distance, 2)
+                                yScale: 1 - 0.20 * Math.min(reelLabel.distance, 2)
+                            }
+                            Rectangle {
+                                visible: reelLabel.strike
+                                anchors.verticalCenter: parent.verticalCenter
+                                x: parent.width * 0.14
+                                width: parent.width * 0.72
+                                height: Math.max(1, card.scaleFactor)
+                                color: card.theme.mode_selector_text_idle
+                                opacity: 0.75
+                            }
                         }
                     }
                 }
                 Button {
+                    id: roleButton
                     objectName: card.supply + "_" + channel.modelData + "_role"
                     property string currentValue: channel.settings.mode
+                    readonly property real reelPosition: channel.reelPosition
+                    readonly property string reelMode: channel.mode
                     anchors.fill: parent
                     Accessible.name: channel.modelData + " 供电角色 "
                         + card.modeLabel(channel.settings.mode)
@@ -234,11 +326,15 @@ Item {
                         const modes = card.form.state.driver
                             ? ["off", "dut", "driver"] : ["off", "dut"];
                         const index = modes.indexOf(channel.settings.mode);
+                        channel.animateNext = true;
+                        animateNextReset.restart();
                         card.form.role(card.supply, channel.modelData,
                             modes[(index + 1) % modes.length]);
                     }
                     Keys.onPressed: event => {
                         if (event.key === Qt.Key_Home) {
+                            channel.animateNext = true;
+                            animateNextReset.restart();
                             card.form.role(card.supply, channel.modelData, "off");
                             event.accepted = true;
                         }
@@ -250,6 +346,46 @@ Item {
             Button {
                 id: calibration
                 objectName: card.supply + "_" + channel.modelData + "_calibration"
+                readonly property real calibrationValue: channel.calibrationProgress
+                readonly property color accent: channel.isLeft
+                    ? card.theme.warning : card.theme.primary
+                readonly property color idleFill: channel.active
+                    ? card.theme.surface : card.theme.surface_alt
+                readonly property color activeFill: channel.active
+                    ? accent : card.theme.border_strong
+                readonly property color hoverFill:
+                    channel.mixColor(idleFill, accent, 0.12)
+                readonly property color idleText: (calibration.hovered && channel.active)
+                    ? accent
+                    : channel.active ? card.theme.text_muted
+                    : card.theme.disabled_text
+                readonly property color activeText: channel.active
+                    ? "#FFFFFF" : card.theme.surface
+                readonly property color idleBorder:
+                    (calibration.hovered && channel.active)
+                    ? accent : card.theme.border_strong
+                readonly property color activeBorder:
+                    channel.mixColor(accent, "#FFFFFF", 0.28)
+                readonly property color fill:
+                    calibration.down && calibrationValue < 0.5
+                    ? hoverFill : idleFill
+                readonly property color fillTop: channel.mixColor(
+                    fill, channel.mixColor(activeFill, "#FFFFFF", 0.12),
+                    calibrationValue)
+                readonly property color fillBottom: channel.mixColor(
+                    fill, channel.mixColor(activeFill, "#000000", 0.12),
+                    calibrationValue)
+                readonly property color borderColor: channel.mixColor(
+                    idleBorder, activeBorder, calibrationValue)
+                readonly property color textColor: channel.mixColor(
+                    idleText, activeText, calibrationValue)
+                readonly property real borderWidth: 1 + 0.3
+                    * (channel.active ? calibrationValue : 0)
+                readonly property real pulse: calibrationValue > 0
+                    && calibrationValue < 1
+                    ? Math.sin(Math.PI * calibrationValue) : 0
+                readonly property real motionScale: (1 + 0.05 * pulse)
+                    * (calibration.down ? 0.97 : 1)
                 x: (channel.isLeft
                     ? card.theme.powerSelectorInsetX + card.theme.powerSelectorWidth
                       + card.theme.powerCalibrationGap
@@ -264,36 +400,73 @@ Item {
                 height: card.theme.powerCalibrationHeight * card.scaleFactor
                 text: "Cal."
                 enabled: card.form.state.editable && channel.active
-                background: Rectangle {
-                    radius: card.theme.powerCalibrationRadius * card.scaleFactor
-                    color: channel.settings.calibration
-                        ? (channel.isLeft ? card.theme.warning : card.theme.primary)
-                        : card.theme.surface
-                    border.width: channel.settings.calibration ? 0 : 1
-                    border.color: card.theme.border_strong
-                    Behavior on color {
-                        enabled: card.motionEnabled
-                        ColorAnimation { duration: 240; easing.type: Easing.OutCubic }
+                scale: motionScale
+                background: Item {
+                    //: 外圈辉光只随标记进度出现，越接近启用越亮。
+                    Rectangle {
+                        anchors.fill: parent
+                        anchors.margins: -1.4 * card.scaleFactor
+                        radius: (card.theme.powerCalibrationRadius
+                            + 1.4) * card.scaleFactor
+                        color: calibration.accent
+                        opacity: channel.active ? 0.20 * calibration.calibrationValue : 0
                     }
-                }
-                //: 标记时轻微放大（Widgets 的 1.04，按下再收 0.97）。
-                scale: channel.settings.calibration ? (down ? 0.97 : 1.04) : 1
-                Behavior on scale {
-                    enabled: card.motionEnabled
-                    NumberAnimation { duration: 240; easing.type: Easing.OutCubic }
+                    Rectangle {
+                        anchors.fill: parent
+                        anchors.margins: -2.8 * card.scaleFactor
+                        radius: (card.theme.powerCalibrationRadius
+                            + 2.8) * card.scaleFactor
+                        color: calibration.accent
+                        opacity: channel.active ? 0.12 * calibration.calibrationValue : 0
+                    }
+                    Rectangle {
+                        anchors.fill: parent
+                        anchors.margins: -4.2 * card.scaleFactor
+                        radius: (card.theme.powerCalibrationRadius
+                            + 4.2) * card.scaleFactor
+                        color: calibration.accent
+                        opacity: channel.active ? 0.06 * calibration.calibrationValue : 0
+                    }
+                    Rectangle {
+                        anchors.fill: parent
+                        anchors.margins: calibration.borderWidth / 2
+                            * card.scaleFactor
+                        radius: (card.theme.powerCalibrationRadius
+                            - calibration.borderWidth / 2) * card.scaleFactor
+                        gradient: Gradient {
+                            GradientStop { position: 0; color: calibration.fillTop }
+                            GradientStop { position: 1; color: calibration.fillBottom }
+                        }
+                        border.width: calibration.borderWidth * card.scaleFactor
+                        border.color: calibration.borderColor
+                    }
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.margins: 1.2 * card.scaleFactor
+                        height: Math.max(1, card.scaleFactor)
+                        color: "#FFFFFF"
+                        opacity: channel.active
+                            ? 0.30 * calibration.calibrationValue : 0
+                        visible: calibration.calibrationValue > 0.01
+                    }
                 }
                 contentItem: Text {
                     text: "Cal."
                     font.family: card.theme.font_mono
                     font.pointSize: 8.5 * card.scaleFactor
                     font.bold: true
-                    color: channel.settings.calibration ? "#FFFFFF"
-                        : card.theme.text_muted
+                    color: calibration.textColor
                     horizontalAlignment: Text.AlignHCenter
                     verticalAlignment: Text.AlignVCenter
                 }
-                onClicked: card.form.toggle(card.supply, channel.modelData,
-                    "calibration", !channel.settings.calibration)
+                onClicked: {
+                    channel.animateNext = true;
+                    animateNextReset.restart();
+                    card.form.toggle(card.supply, channel.modelData,
+                        "calibration", !channel.settings.calibration);
+                }
                 ToolTip.visible: hovered
                 ToolTip.text: channel.modelData + " 效率计算通道"
             }
@@ -385,6 +558,7 @@ Item {
                     width: card.theme.powerCellWidth * card.scaleFactor
                     height: card.theme.powerProtectionRowHeight * card.scaleFactor
                     MouseArea {
+                        id: protectionHit
                         anchors.fill: parent
                         enabled: card.form.state.editable && channel.active
                         hoverEnabled: true
@@ -409,10 +583,15 @@ Item {
                               : card.theme.border_strong
                         border.width: protection.checked ? 0
                             : (channel.active ? 1.5 : 1)
-                        border.color: channel.active
-                            ? (channel.isLeft ? card.theme.warning
-                                              : card.theme.primary)
-                            : card.theme.border_strong
+                        border.color: protection.checked
+                            ? (channel.active
+                               ? (channel.isLeft ? card.theme.warning
+                                                 : card.theme.primary)
+                               : card.theme.border_strong)
+                            : (protectionHit.containsMouse && channel.active
+                               ? (channel.isLeft ? card.theme.warning
+                                                 : card.theme.primary)
+                               : card.theme.border_strong)
                         Canvas {
                             anchors.fill: parent
                             visible: protection.checked

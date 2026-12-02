@@ -1434,6 +1434,8 @@ class RackOverviewPage(QWidget):
         #: 去电源配置页的淡出正在播放：结束时只发一次 ``next_requested``。
         self._next_pending = False
         self._quick_view = None
+        #: 独立 QuickHost 首次进入本页是否播放入场；QML 取走一次后复位。
+        self._quick_entry_pending = False
         self._build_ui()
         self._next_animation = QVariantAnimation(self)
         self._next_animation.setDuration(_FINISH_MS)
@@ -1561,6 +1563,12 @@ class RackOverviewPage(QWidget):
         self._content.hide()
         self.layout().insertWidget(1, host, 100)
 
+    def consume_quick_entry(self) -> bool:
+        """QML 取走“本次进入要播入场”的标记；取走一次即复位。"""
+        pending = self._quick_entry_pending
+        self._quick_entry_pending = False
+        return pending
+
     # ---- 进入 -------------------------------------------------------------
 
     def enter(
@@ -1584,6 +1592,12 @@ class RackOverviewPage(QWidget):
         self._header_pending = False
         self._header_animation.stop()
         self._set_header_opacity(0.0)
+        entries = list(entries)
+        self._quick_entry_pending = bool(
+            self._quick_view is not None and animate and entries
+        )
+        if self._quick_entry_pending and self._quick_view is not None:
+            self._quick_view.entryRequested.emit()
         self.board.enter(entries, driver_enabled=driver_enabled, animate=animate and self._quick_view is None)
         if self.board.transition_running():
             # 卡片还在飞：标题行留到动画结束（见 :meth:`_sync_header_visibility`）。

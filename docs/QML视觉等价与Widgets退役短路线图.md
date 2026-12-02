@@ -109,3 +109,24 @@
 - [线损](qml-widget-baseline/phase-1-cable-loss/README.md)、[驱动映射](qml-widget-baseline/phase-1-driver-mapping/README.md)、[功放](qml-widget-baseline/phase-1-amplifier/README.md) 各自记录生产窗口的状态截图、主体几何、交互回归及动效，功放覆盖有驱放和无驱放。每个状态量取 26 项矩形，三页最大差均为 1 个逻辑像素，控制按钮状态一致。
 - 锁定 QML 门禁、启动检查和独立 QML 测量集成通过。全量离线与补跑合计有两项电源配置失败，均在干净基准 `e1be8c4` 上复现。复现流程、验证命令及本轮剩余差异见 [测量页对照说明](qml-widget-baseline/phase-1-measurement.md)。
 - 三页主画面达到量测门槛。接线弹窗仍采用各自的模态呈现，读数与切页中帧存在渲染时序差。逐页记录保留这些差异，阶段 1 的整体勾选保持待完成。
+
+## 阶段 1 · 配置页动效（2026-12-02）
+
+本轮只处理配置流程的动效，不改业务规则、页面静态几何或默认入口；`--widgets` 仍是视觉基准。
+
+- **仪器排布**：入场改为与 Widgets 同一条 700ms / OutCubic 时间轴：托盘、九宫格、箭头与链路整体自下向上落位，电源卡与左右仪器卡在入场期间隐藏，由配置窗口的卡片覆盖层带入；标题行等卡片完全停下后再以 160ms / OutCubic 淡入。入场期间电源卡、“上一步/下一步”和格位点击与 Widgets 一样不可用；隐藏/恢复窗口不重播入场。点“下一步”先以 260ms / OutCubic 淡出除电源卡片外的页头、动作行与链路，再切页播放电源卡片展开。
+- **电源配置**：卡片展开改为 520ms / InOutCubic，展开期间真实卡片墙隐藏，覆盖层落位后才显示；标题与底部导航随后以 180ms / OutCubic 淡入，期间导航禁用。“上一步”按 Widgets 直接回排布页，不再反向播放卡片展开；从排布页返回时也不会重播入场。
+- **电源卡内部**：角色滚筒按连续档位向上滚动（OFF → DUT → Driver → OFF 时 2 继续到 3 再回到 0），700ms / OutExpo，邻档同步缩放、减淡并保留循环副本；程序化回填与上电计划同步直接落位，不播滚动。`Cal.` 改由单一 0–1 进度驱动（240ms / OutCubic）：填充渐变、描边、文字色、外圈辉光和中段轻微脉冲同源，按下时再收 0.97；外部回填直接到终态。滚筒与 `Cal.` 的悬停/按下状态、保护勾选悬停描边同步补齐。
+- **卡片覆盖层**：排布 ↔ 发现沿用 700ms 卡片飞行；排布 → 电源使用电源展开的 520ms / InOutCubic 与画布遮罩；去掉了 Widgets 没有的卡片旋转和逐卡错峰，恢复窗口缩放/关闭动效时统一立即收尾。电源 → 排布不再播放 Widgets 没有的反向展开。
+
+验证：
+
+- 新增 `tests/integration/test_quick_configuration_wizard.py::QuickWizardTests::test_power_card_reel_wraps_upward_and_calibration_uses_oriented_progress`，在 100ms 中帧与 700/240ms 终态上核对滚筒向上换圈和 `Cal.` 单进度；排布页交互用例改为等待入场结束后再拖动，覆盖 Widgets 的过渡门禁。
+- `tools/run_tests.py --layer ui` 通过（1,359 项）；`tools/run_tests.py --layer integration` 除既有 `test_main_window_flow.py::test_rebinding_power_supplies_keeps_unsaved_power_edits`（`KeyError: 'DP8B1519'`，干净基准同样失败）外通过；`tests.integration.test_quick_configuration_wizard` 除既有 `test_unbound_supply_can_be_removed_from_the_plan_in_qml` 外通过。
+- 锁定 `qmllint --max-warnings 0` 通过；静态复核截图保存在 `C:\Users\dell\OneDrive\opencode\config-animation-check\`（rack/power 各一对），只用于确认本轮没有改动静止画面。
+
+剩余差异与未完成项：
+
+- 排布页“上一步”仍由通用卡片覆盖层带回发现页，中间示意图没有单独播放下滑反向帧；这是与 Widgets 反向动画最明显的剩余差异。
+- 覆盖层卡片仍是通用卡片视觉，不是 Widgets 电源卡的逐像素位图；卡片展开时卡片墙隐藏/显示点已对齐，但边缘抗锯齿仍可能有逐像素差。
+- 本轮没有归档配置页的逐帧双端截图，配置页也尚未按阶段 1 单页门槛标记通过。

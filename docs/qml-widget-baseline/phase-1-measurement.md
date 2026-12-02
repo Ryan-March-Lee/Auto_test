@@ -32,6 +32,6 @@ foreach ($page in @('cable_loss', 'driver_mapping', 'amplifier')) {
 ## 回归结果
 
 - `tools/run_tests.py` 的编译、锁定校验、根目录门禁、单元、仿真、UI 和独立 QML 的 44 项集成测试均通过。运行器在 `test_main_window_flow` 的电源重绑用例退出，后续接线模块按相同的逐模块隔离方式补跑。
-- 全量与补跑合计 4,475 项通过、10 项跳过、2 项失败。两项电源配置失败在干净的 `e1be8c4` 上均可复现。`test_rebinding_power_supplies_keeps_unsaved_power_edits` 抛出 `KeyError: 'DP8B1519'`，`test_unbound_supply_can_be_removed_from_the_plan_in_qml` 找不到 `DP8B1519_CH2_role`。
+- 全量与补跑合计 4,475 项通过、10 项跳过、2 项失败。两项电源配置失败在干净的 `e1be8c4` 上均可复现。`test_rebinding_power_supplies_keeps_unsaved_power_edits` 抛出 `KeyError: 'DP8B1519'`，`test_unbound_supply_can_be_removed_from_the_plan_in_qml` 找不到 `DP8B1519_CH2_role`。（后续修正：两项失败源于上游 `6b7213a` 的电源集合整批替换规则与旧断言冲突，相关断言已按新规则改写，用例不再失败。）
 - 锁定 `qmllint --max-warnings 0`、QML 发布边界和隔离加载门禁均通过。`launcher.py --check`、`launcher.py --validate-config` 均通过，配置校验报告既有模拟绑定警告。本机项目环境按现有 `requirements.lock.txt` 补齐了 5 项缺失依赖。
 - 最终编译、依赖核对和指定的 138 项架构、表现层、质量与 QML 发布门禁通过。测试日志位于 `C:\Users\dell\OneDrive\opencode` 的 `phase1-measurement-verification.log`、`phase1-measurement-offline-remainder.log` 和 `phase1-measurement-final-gates.log`。

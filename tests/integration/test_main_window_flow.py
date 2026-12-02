@@ -2851,7 +2851,13 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         )
 
     def test_rebinding_power_supplies_keeps_unsaved_power_edits(self):
-        """绑定回写是派生刷新：仍有效的未保存通道/计划/漏极编辑必须保留。"""
+        """绑定回写是派生刷新：仍有效的未保存通道/计划/漏极编辑必须保留。
+
+        设备选择是整批替换（``6b7213ab``）：新绑定是本次电源集合的权威来源，未重新
+        选择的电源连同其卡片一起离开页面。这里同时锁住两条结论——仍被选择的电源保住
+        未提交编辑，失去绑定的电源不再有卡片，而它的计划/漏极引用留在文档里交给正式
+        校验报告，绝不静默改写。
+        """
         from application.device_binding import ApplyDeviceSelectionRequest
 
         self._silence_dialogs()
@@ -2911,8 +2917,16 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertEqual(
             power.get_enabled_power_supplies(), ["DP8B1519", "DP8B0885"]
         )
+        power.power_config_widgets["DP8B0885"]["channels"]["CH1"][
+            "voltage"
+        ].setValue(12.5)
+        self.assertTrue(
+            window.configuration_editor.is_dirty(),
+            "新绑定电源的卡面参数同样是未提交编辑",
+        )
 
-        # 旧电源失去绑定：未提交的编辑仍留在页面上，引用保持空选择并交给校验报告。
+        # 旧电源失去绑定：整批替换把它的卡片移出页面，未提交的计划/漏极引用留在文档里
+        # 交给正式校验报告，而不是静默改指另一台或悄悄消失。
         window.test_config_page.apply_device_selection(
             ApplyDeviceSelectionRequest.from_assignments(
                 [
@@ -2928,18 +2942,38 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
                 ]
             )
         )
-        channel = power.power_config_widgets["DP8B1519"]["channels"]["CH1"]
-        self.assertEqual(channel["voltage"].value(), 7.5)
+        self.assertEqual(
+            set(power.power_config_widgets),
+            {"DP8B0885"},
+            "未重新选择的电源连同卡片一起离开页面，不再残留模拟扫描的旧条目",
+        )
+        self.assertEqual(power.get_enabled_power_supplies(), ["DP8B0885"])
+        channel = power.power_config_widgets["DP8B0885"]["channels"]["CH1"]
+        self.assertEqual(
+            channel["voltage"].value(),
+            12.5,
+            "仍被绑定的电源不能因为整批替换丢掉卡面未提交的参数",
+        )
         self.assertIn(
             ("DP8B1519", "CH1"),
             power.dut_power_plan_editor.routes(),
             "失去绑定的电源路由仍留在计划里，交给校验报告",
         )
+        self.assertEqual(
+            power.read_drain_channels(),
+            expected_drain,
+            "失去绑定的漏极引用同样保留，交给校验报告",
+        )
+        self.assertEqual(
+            list(power.build_config()["instruments"]["power_supplies"]),
+            ["DP8B0885"],
+            "写回文档只含本次绑定的电源",
+        )
         failures = []
         power.validation_failed.connect(failures.append)
 
         self.assertFalse(power.validate())
-        self.assertIn("没有已应用的设备", "；".join(failures))
+        self.assertIn("上电顺序引用了不存在的电源", "；".join(failures))
 
     def test_driver_mode_switch_updates_both_configuration_pages(self):
         self._silence_dialogs()

@@ -120,8 +120,8 @@
 
 验证：
 
-- `tools/run_tests.py --layer ui` 通过（1,359 项）；`tools/run_tests.py --layer integration` 除既有 `test_main_window_flow.py::test_rebinding_power_supplies_keeps_unsaved_power_edits`（干净基准同样失败）外通过。
-- `tests/integration/test_independent_configuration_wizard.py` 45 项通过，新增 `test_discovery_waits_for_one_wait_cycle_then_deals_cards` 覆盖“挂起 → 一轮牌堆 → 发牌 → 返回收牌”；`test_power_card_morph_uses_rack_and_form_rectangles_and_back_is_static` 增加真实卡面展开层的可见性与进度校验。`tests/integration/test_quick_configuration_wizard.py` 除既有 `test_unbound_supply_can_be_removed_from_the_plan_in_qml` 外通过。
+- `tools/run_tests.py --layer ui` 通过（1,359 项）；`tools/run_tests.py --layer integration` 全部模块通过（电源重绑用例原先随上游 `6b7213a` 的整批替换规则失败，断言已按新规则改写）。
+- `tests/integration/test_independent_configuration_wizard.py` 45 项通过，新增 `test_discovery_waits_for_one_wait_cycle_then_deals_cards` 覆盖“挂起 → 一轮牌堆 → 发牌 → 返回收牌”；`test_power_card_morph_uses_rack_and_form_rectangles_and_back_is_static` 增加真实卡面展开层的可见性与进度校验。`tests/integration/test_quick_configuration_wizard.py` 全部通过（其中 `test_unbound_supply_can_be_removed_from_the_plan_in_qml` 已按整批替换规则改写为 `test_unbound_supply_leaves_the_card_wall_but_stays_in_the_plan_in_qml`）。
 - 锁定 `qmllint --max-warnings 0` 通过（新增类型已登记到 `ParityCard/paritycard.qmltypes`）；`launcher.py --check` 与 `--validate-config` 通过（仅报告既有模拟绑定警告）。
 - 动效关键帧截图保存在 `C:\Users\dell\OneDrive\opencode\animation-check\`（Widgets/QML 各 300/800/1500ms 发牌帧，及 180/300/460ms 电源展开帧），发牌帧的落点、翻面顺序与牌背画面一致。
 
@@ -143,7 +143,7 @@
 验证：
 
 - 新增 `tests/integration/test_quick_configuration_wizard.py::QuickWizardTests::test_power_card_reel_wraps_upward_and_calibration_uses_oriented_progress`，在 100ms 中帧与 700/240ms 终态上核对滚筒向上换圈和 `Cal.` 单进度；排布页交互用例改为等待入场结束后再拖动，覆盖 Widgets 的过渡门禁。
-- `tools/run_tests.py --layer ui` 通过（1,359 项）；`tools/run_tests.py --layer integration` 除既有 `test_main_window_flow.py::test_rebinding_power_supplies_keeps_unsaved_power_edits`（`KeyError: 'DP8B1519'`，干净基准同样失败）外通过；`tests.integration.test_quick_configuration_wizard` 除既有 `test_unbound_supply_can_be_removed_from_the_plan_in_qml` 外通过。
+- `tools/run_tests.py --layer ui` 通过（1,359 项）；`tools/run_tests.py --layer integration` 全部模块通过。记录期间的两条失败（`test_main_window_flow.py::test_rebinding_power_supplies_keeps_unsaved_power_edits` 抛 `KeyError: 'DP8B1519'`、`test_quick_configuration_wizard.py::test_unbound_supply_can_be_removed_from_the_plan_in_qml` 找不到 `DP8B1519_CH2_role`）来自上游 `6b7213a` 的整批替换规则与旧断言冲突，已按新规则改写断言。
 - 锁定 `qmllint --max-warnings 0` 通过；静态复核截图保存在 `C:\Users\dell\OneDrive\opencode\config-animation-check\`（rack/power 各一对），只用于确认本轮没有改动静止画面。
 
 剩余差异与未完成项：

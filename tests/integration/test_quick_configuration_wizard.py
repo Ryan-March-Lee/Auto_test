@@ -356,7 +356,14 @@ class QuickWizardTests(unittest.TestCase):
         self.assertTrue(outcome.configuration_saved, outcome.error)
         self.assertIsNotNone(outcome.snapshot)
 
-    def test_unbound_supply_can_be_removed_from_the_plan_in_qml(self):
+    def test_unbound_supply_leaves_the_card_wall_but_stays_in_the_plan_in_qml(self):
+        """设备选择整批替换后，失去绑定的电源卡片离开页面，计划引用留在文档里。
+
+        ``6b7213ab`` 把本次绑定定为电源集合的权威来源：未重新选择的电源连同卡片一起
+        从页面上移除，所以它的滚筒不再可切换。这并不等于静默把它从计划里删掉——旧路由
+        仍按原顺序保留，由正式校验报告“引用了不存在的电源”；仍被绑定的电源保留自己的
+        顺序与通道间隔。
+        """
         window = self.window
         page = window.power_page
         document = copy.deepcopy(window.config)
@@ -380,19 +387,28 @@ class QuickWizardTests(unittest.TestCase):
         page.apply_device_bindings(document["device_bindings"])
         self.app.processEvents()
         host = self.host(page)
-        role = quick_control(host, "DP8B1519_CH2_role")
-        self.assertTrue(role.isEnabled())
-        host.setFocus()
-        role.forceActiveFocus()
-        QTest.keyClick(host, Qt.Key.Key_Home)
-        self.app.processEvents()
-        self.assertEqual(role.property("currentValue"), "off")
-        self.assertNotIn(("DP8B1519", "CH2"), page.dut_power_plan_editor.checked_routes())
-        self.assertEqual(page.read_drain_channels(), [{"supply_id": second, "channel": "CH1"}])
-        self.assertFalse(role.isEnabled())
+        # 失去绑定的电源不再有卡片：它的滚筒既不存在也不可切换，页面只留重新选择的电源。
+        self.assertEqual([cell.supply_id for cell in page.card_wall.cards()], [second])
+        self.assertEqual(page._quick_form.supplies, [second])
         remaining = page._quick_form.devices[second]["channels"]["CH1"]
-        self.assertEqual(remaining["order"], 1)
+        self.assertEqual(remaining["order"], 2, "仍被绑定的通道保住自己的上电位次")
         self.assertEqual(remaining["power_on_delay"], "3.5")
+        # 失去绑定的引用不静默消失：计划按原顺序保留，由正式校验报告。
+        self.assertEqual(
+            page.dut_power_plan_editor.checked_routes(),
+            (("DP8B1519", "CH1"), ("DP8B1519", "CH2"), (second, "CH1")),
+            "整批替换不能改写已有上电顺序",
+        )
+        self.assertIn(("DP8B1519", "CH2"), page.dut_power_plan_editor.routes())
+        self.assertEqual(page.read_drain_channels(), [{"supply_id": second, "channel": "CH1"}])
+        failures = []
+        page.validation_failed.connect(failures.append)
+        self.assertFalse(page.validate())
+        self.assertIn("上电顺序引用了不存在的电源", "；".join(failures))
+        self.assertIsNone(
+            page.card_wall.supply_card("DP8B1519"),
+            "失去绑定的电源已没有卡片，因此也不存在它的滚筒",
+        )
 
     def test_snapshot_name_picker_and_rack_round_trip(self):
         window = self.window

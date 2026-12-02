@@ -83,6 +83,12 @@ Item {
     readonly property int resultsNaturalHeight: 2 * root.innerMargin
         + 2 * root.cardHeight + root.cardGap + 2 * root.innerSpacing
         + root.statusLineHeight + root.actionRowHeight
+    //: 发牌切换结果区之前，牌堆仍按未查找时的 resultsTop 定位。它的圆心需要从同一套
+    //: idle 高度公式重建；结果落位后不能再 map 隐藏的 scanStage，因为 resultsTop 和
+    //: centreLead 已按结果页布局重算，取到的会是跳过后的新位置。
+    readonly property int scanResultsHeight: Math.max(root.innerMargin + root.cardHeight,
+        Math.min(root.resultsNaturalHeight,
+                 height - root.resultsTopIdle - root.pageBottomMargin))
     readonly property int resultsHeight: Math.max(root.innerMargin + root.cardHeight,
         Math.min(root.resultsNaturalHeight,
                  height - root.resultsTop - root.pageBottomMargin))
@@ -123,6 +129,9 @@ Item {
         + root.statusLineHeight + 2 * root.innerSpacing
     readonly property int deckOverhang: Math.max(0,
         Math.round((root.theme.waitStackHeight - root.cardHeight) / 2))
+    readonly property int scanCentreLead: Math.min(208, Math.max(0,
+        root.scanResultsHeight - root.centreChrome - root.theme.scanCardHeadroom
+        - (root.theme.waitStackHeight - root.deckOverhang)))
     readonly property int maxCentreLead: Math.max(0, root.resultsHeight
         - root.centreChrome - root.theme.scanCardHeadroom
         - (root.theme.waitStackHeight - root.deckOverhang))
@@ -177,8 +186,9 @@ Item {
         return records;
     }
     function stageCentre() {
-        return scanStage.mapToItem(dealLayer, scanStage.width / 2,
-                                   scanStage.height / 2);
+        return Qt.point(root.width / 2, root.resultsTopIdle + root.innerMargin
+                        + root.scanCentreLead + root.theme.scanCardHeadroom
+                        + root.cardHeight / 2);
     }
     //: 卡片委托是否已经按最终版面就位：模型重置时 Repeater 会同步建好委托并算好
     //: 每张卡的矩形，``dealCards`` 里的每个 key 都能在这里找到对应的委托。

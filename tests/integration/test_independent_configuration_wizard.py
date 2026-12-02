@@ -304,6 +304,7 @@ class IndependentWizardTests(unittest.TestCase):
     def test_discovery_waits_for_one_wait_cycle_then_deals_cards(self):
         """扫描结论要等牌堆完整走完一轮，再从牌堆发牌；返回时反向收牌。"""
         self.wizard.discovery.scanner_factory = two_supply_factory
+        self.window.resize(1280, 820)
         self.click("welcomeWithoutDriver")
         self.click("discoveryScan")
         self.assertTrue(self.wizard.discovery.worker.wait(5000))
@@ -313,11 +314,22 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertTrue(self.wizard.discovery.state["scanning"])
         self.assertEqual(self.wizard.discovery.rowCount(), 0)
         self.assertFalse(deal.property("running"))
+        deck = quick_control(self.window, "discoveryWaitDeck")
+        self.assertTrue(deck.isVisible())
+        deck_centre = deck.mapToItem(deal, QPointF(deck.width() / 2, deck.height() / 2))
         self.assertTrue(
             wait_for_quick(lambda: deal.property("running"), 4000),
             "牌堆走完一轮后没有开始发牌",
         )
+        self.assertEqual(deal._scene().deck, deck_centre, "发牌起点偏离等待牌堆中心")
         self.assertEqual(deal.property("cardCount"), 2)
+        for index, card in enumerate(self.wizard.discovery.dealCards):
+            item = quick_control(self.window, "discovered_" + card["key"])
+            position = item.mapToItem(deal, QPointF())
+            self.assertEqual(deal.targetRect(index), {
+                "x": position.x(), "y": position.y(),
+                "width": item.width(), "height": item.height(),
+            })
         self.assertTrue(self.wizard.discovery.state["selectable"])
         self.assertTrue(
             wait_for_quick(lambda: not deal.property("running"), 3000),
@@ -328,6 +340,7 @@ class IndependentWizardTests(unittest.TestCase):
         # 返回：先翻回背面再飞回牌堆；收牌期间“查找设备”卡面先藏着。
         self.click("discoveryClear")
         self.assertTrue(wait_for_quick(lambda: deal.property("running"), 1500))
+        self.assertEqual(deal._scene().deck, deck_centre, "收牌落点偏离等待牌堆中心")
         self.assertEqual(self.wizard.discovery.rowCount(), 0)
         self.assertEqual(quick_control(self.window, "discoveryScanStage").opacity(), 0)
         self.assertTrue(wait_for_quick(lambda: not deal.property("running"), 2500))

@@ -27,7 +27,10 @@ class QuickHistoryResultsDialog(QDialog):
         self.adapter.refresh()
 
     def _load_selected(self):
-        row = self.history.select(self.adapter.selected_index)
+        # The adapter exposes ``selectedIndex`` to QML; its Python-side state is
+        # intentionally private. Selection is already mirrored into the view model
+        # by ``_HistoryAdapter.select()``, so use that canonical selection here.
+        row = self.history.selected
         if row is None or self.history.query is None:
             return
         try:

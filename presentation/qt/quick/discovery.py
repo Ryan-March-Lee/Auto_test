@@ -87,6 +87,20 @@ class DiscoveryBinding(DeviceListModel):
             "selected": panel.has_selected_devices(), "hasResults": bool(self._rows),
         }
 
+    @Property("QVariantList", notify=DeviceListModel.changed)
+    def dealCards(self):
+        """发牌画面要用的卡片事实：与卡片委托读同一组行。"""
+        cards = []
+        for row in self._rows:
+            key, code, description, address, status, detail, picture, selectable, selected = row
+            model, _, role = description.partition(" · ")
+            cards.append({
+                "key": key, "code": code, "model": model, "role": role,
+                "address": address, "status": status, "detail": detail,
+                "picture": picture, "selected": selected, "selectable": selectable,
+            })
+        return cards
+
     @Slot(str)
     def editSubnet(self, text):
         if self._page.isVisible() and self._panel.worker is None:

@@ -59,6 +59,7 @@ from .photon_card import PARTICLE_PERIOD_MS, paint_photon_particles
 __all__ = [
     "CardDealAnimation",
     "CardDealItem",
+    "DealScene",
     "DEAL_FLY_MS",
     "DEAL_STAGGER_MS",
     "DEAL_SETTLE_MS",
@@ -201,6 +202,439 @@ def _card_silhouette(width: float, height: float, radius: float) -> QPainterPath
     return path
 
 
+class DealScene:
+    """发牌/收牌画面的一次冻结输入：资产、落点、时间与可见区域。
+
+    这一层只画画面，不持有 ``QWidget``、不连信号、不读页面状态：
+    :class:`CardDealAnimation` 在自己的 ``paintEvent`` 里建一份它，
+    ``presentation.qt.quick.card_paint_types.CardDealPainted`` 在 QML 的
+    ``QQuickPaintedItem`` 里建同一份。两端的弧线、缩放、角度、翻面与牌背粒子因此
+    读同一份代码，不再各写一套时间轴。
+
+    ``bounds`` 是覆盖层自己的矩形（可见性判断用），``device_pixel_ratio`` 由调用方
+    给出（QML 绘制项不能再去问窗口）。
+    """
+
+    def __init__(
+        self,
+        items: Sequence[CardDealItem],
+        *,
+        deck: QPointF,
+        elapsed: float = 0.0,
+        direction: str = DIRECTION_DEAL,
+        revealed: Sequence[bool] | None = None,
+        clip: QRectF | None = None,
+        deck_extent: tuple[float, float] | None = None,
+        device_pixel_ratio: float = 1.0,
+        bounds: QRectF | None = None,
+    ) -> None:
+        self.items = list(items)
+        self.revealed = (
+            list(revealed)
+            if revealed is not None
+            else [False] * len(self.items)
+        )
+        self.deck = QPointF(deck)
+        self.elapsed = float(elapsed)
+        self.direction = direction
+        self.clip = QRectF(clip) if clip is not None else None
+        self.deck_extent = deck_extent
+        self.device_pixel_ratio = float(device_pixel_ratio) or 1.0
+        self.bounds = QRectF(bounds) if bounds is not None else QRectF()
+
+    # ---- 时间轴 ---------------------------------------------------------
+
+    def duration_ms(self) -> float:
+        count = len(self.items)
+        if count <= 0:
+            return 0.0
+        if self.direction == DIRECTION_RETURN:
+            return float(
+                self._return_flip_end_ms()
+                + (count - 1) * RETURN_FLY_STAGGER_MS
+                + RETURN_FLY_MS
+            )
+        deal_end = (count - 1) * DEAL_STAGGER_MS + DEAL_FLY_MS
+        return float(
+            deal_end + DEAL_SETTLE_MS + (count - 1) * FLIP_STAGGER_MS + FLIP_MS
+        )
+
+    def _return_flip_end_ms(self) -> float:
+        count = len(self.items)
+        if count <= 0:
+            return 0.0
+        return float((count - 1) * RETURN_FLIP_STAGGER_MS + RETURN_FLIP_MS)
+
+    def phase_at(self, elapsed_ms: float | None = None) -> str:
+        count = len(self.items)
+        if count <= 0:
+            return DEAL_PHASE_IDLE
+        elapsed = self.elapsed if elapsed_ms is None else float(elapsed_ms)
+        if self.direction == DIRECTION_RETURN:
+            if elapsed < self._return_flip_end_ms():
+                return DEAL_PHASE_FLIPPING_BACK
+            if elapsed < self.duration_ms():
+                return DEAL_PHASE_RETURNING
+            return DEAL_PHASE_FINISHED
+        deal_end = (count - 1) * DEAL_STAGGER_MS + DEAL_FLY_MS
+        if elapsed < deal_end:
+            return DEAL_PHASE_DEALING
+        if elapsed < deal_end + DEAL_SETTLE_MS:
+            return DEAL_PHASE_SETTLING
+        if elapsed < self.duration_ms():
+            return DEAL_PHASE_FLIPPING
+        return DEAL_PHASE_FINISHED
+
+    def deal_progress(self, index: int, elapsed_ms: float | None = None) -> float:
+        if index < 0 or index >= len(self.items):
+            return 0.0
+        elapsed = self.elapsed if elapsed_ms is None else float(elapsed_ms)
+        local = elapsed - index * DEAL_STAGGER_MS
+        return max(0.0, min(1.0, local / DEAL_FLY_MS))
+
+    def flip_progress(self, index: int, elapsed_ms: float | None = None) -> float:
+        if index < 0 or index >= len(self.items):
+            return 0.0
+        elapsed = self.elapsed if elapsed_ms is None else float(elapsed_ms)
+        count = len(self.items)
+        deal_end = (count - 1) * DEAL_STAGGER_MS + DEAL_FLY_MS
+        start = deal_end + DEAL_SETTLE_MS + index * FLIP_STAGGER_MS
+        return max(0.0, min(1.0, (elapsed - start) / FLIP_MS))
+
+    def return_flip_progress(
+        self, index: int, elapsed_ms: float | None = None
+    ) -> float:
+        if index < 0 or index >= len(self.items):
+            return 0.0
+        elapsed = self.elapsed if elapsed_ms is None else float(elapsed_ms)
+        slot = len(self.items) - 1 - index
+        start = slot * RETURN_FLIP_STAGGER_MS
+        return max(0.0, min(1.0, (elapsed - start) / RETURN_FLIP_MS))
+
+    def return_fly_progress(
+        self, index: int, elapsed_ms: float | None = None
+    ) -> float:
+        if index < 0 or index >= len(self.items):
+            return 0.0
+        elapsed = self.elapsed if elapsed_ms is None else float(elapsed_ms)
+        slot = len(self.items) - 1 - index
+        start = self._return_flip_end_ms() + slot * RETURN_FLY_STAGGER_MS
+        return max(0.0, min(1.0, (elapsed - start) / RETURN_FLY_MS))
+
+    # ---- 几何 -----------------------------------------------------------
+
+    def _target_rect(self, index: int) -> QRectF:
+        if index < 0 or index >= len(self.items):
+            return QRectF()
+        return QRectF(self.items[index].target_rect)
+
+    def _flight_center(self, index: int, progress: float) -> QPointF:
+        target = self._target_rect(index).center()
+        start = self.deck
+        control = QPointF(
+            (start.x() + target.x()) / 2.0,
+            min(start.y(), target.y()) - DEAL_ARC_LIFT,
+        )
+        eased = _ease_out_cubic(progress)
+        inverse = 1.0 - eased
+        return QPointF(
+            start.x() * inverse * inverse
+            + control.x() * 2.0 * inverse * eased
+            + target.x() * eased * eased,
+            start.y() * inverse * inverse
+            + control.y() * 2.0 * inverse * eased
+            + target.y() * eased * eased,
+        )
+
+    def _return_flight_center(self, index: int, progress: float) -> QPointF:
+        target = self._target_rect(index).center()
+        deck = self.deck
+        control = QPointF(
+            (target.x() + deck.x()) / 2.0,
+            min(target.y(), deck.y()) - DEAL_ARC_LIFT,
+        )
+        eased = _ease_out_cubic(progress)
+        inverse = 1.0 - eased
+        return QPointF(
+            target.x() * inverse * inverse
+            + control.x() * 2.0 * inverse * eased
+            + deck.x() * eased * eased,
+            target.y() * inverse * inverse
+            + control.y() * 2.0 * inverse * eased
+            + deck.y() * eased * eased,
+        )
+
+    # ---- 绘制 -----------------------------------------------------------
+
+    def _draw_surface(
+        self,
+        painter: QPainter,
+        rect: QRectF,
+        pixmap: QPixmap,
+        asset: CardAsset,
+        angle: float = 0.0,
+        *,
+        particle_phase: float | None = None,
+    ) -> bool:
+        if pixmap.isNull() or not self._is_visible_draw(painter, rect, asset):
+            return False
+        ratio = self.device_pixel_ratio
+        shadow = _render_shadow(
+            int(asset.width),
+            int(asset.height),
+            float(asset.radius),
+            int(asset.shadow_margin),
+            ratio,
+        )
+        painter.save()
+        painter.translate(rect.center())
+        painter.rotate(float(angle))
+        painter.scale(
+            rect.width() / float(asset.width),
+            rect.height() / float(asset.height),
+        )
+        painter.translate(-asset.width / 2.0, -asset.height / 2.0)
+        margin = float(asset.shadow_margin)
+        painter.drawPixmap(
+            QPointF(-margin, -margin + float(_SHADOW_DROP)),
+            shadow,
+        )
+        painter.drawPixmap(QPointF(0.0, 0.0), pixmap)
+        if particle_phase is not None:
+            self._paint_back_particles(painter, asset, particle_phase)
+        painter.restore()
+        return True
+
+    def _paint_back_particles(
+        self, painter: QPainter, asset: CardAsset, phase: float
+    ) -> None:
+        card = QRectF(0.0, 0.0, float(asset.width), float(asset.height))
+        painter.save()
+        painter.setClipPath(
+            _card_silhouette(
+                float(asset.width), float(asset.height), float(asset.radius)
+            )
+        )
+        paint_photon_particles(painter, card, phase)
+        painter.restore()
+
+    def _back_particle_phase(self, index: int) -> float:
+        return (
+            self.elapsed / float(PARTICLE_PERIOD_MS)
+            + index * _BACK_PARTICLE_PHASE_STEP
+        ) % 1.0
+
+    def _draw_back(
+        self,
+        painter: QPainter,
+        rect: QRectF,
+        asset: CardAsset,
+        angle: float = 0.0,
+        *,
+        index: int = 0,
+    ) -> bool:
+        phase = self._back_particle_phase(index) if asset.back_particles else None
+        return self._draw_surface(
+            painter, rect, asset.back, asset, angle, particle_phase=phase
+        )
+
+    def _draw_front(self, painter: QPainter, rect: QRectF, index: int) -> bool:
+        if index < 0 or index >= len(self.items):
+            return False
+        return self._draw_surface(
+            painter, rect, self.items[index].asset.front, self.items[index].asset
+        )
+
+    def _is_visible_draw(
+        self, painter: QPainter, rect: QRectF, asset: CardAsset
+    ) -> bool:
+        if rect.width() <= 0.0 or rect.height() <= 0.0:
+            return False
+        pad = float(asset.shadow_margin)
+        padded = rect.adjusted(-pad, -pad, pad, pad)
+        visible = painter.clipBoundingRect()
+        if visible.isNull():
+            visible = QRectF(self.bounds)
+        return padded.intersects(visible)
+
+    def paint(self, painter: QPainter) -> int:
+        """画这一帧，返回真的画到可见区域的牌数（镜头外的不算）。"""
+        if not self.items:
+            return 0
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        if self.direction == DIRECTION_RETURN:
+            return self._paint_return(painter)
+        count = len(self.items)
+        drawn = 0
+        dealt = sum(
+            1 for index in range(count) if self.deal_progress(index) > 0.0
+        )
+        remaining = count - dealt
+        if remaining > 0:
+            deck_asset = self.items[0].asset
+            for depth in range(min(DEAL_DECK_DEPTH, remaining) - 1, -1, -1):
+                rect = QRectF(
+                    self.deck.x() - deck_asset.width / 2.0,
+                    self.deck.y() - deck_asset.height / 2.0 - depth * 2.0,
+                    float(deck_asset.width),
+                    float(deck_asset.height),
+                )
+                if self._draw_back(painter, rect, deck_asset, index=depth):
+                    drawn += 1
+        clip = self._cards_clip_rect()
+        for index in range(count):
+            if self.revealed[index]:
+                continue
+            deal = self.deal_progress(index)
+            if deal <= 0.0:
+                continue
+            target = self._target_rect(index)
+            if clip is not None and not clip.intersects(target):
+                continue
+            if deal < 1.0:
+                eased = _ease_out_cubic(deal)
+                scale = DEAL_START_SCALE + (1.0 - DEAL_START_SCALE) * eased
+                angle = (
+                    DEAL_START_ANGLE
+                    * (1.0 - eased)
+                    * (1.0 if index % 2 == 0 else -1.0)
+                )
+                width = target.width() * scale
+                height = target.height() * scale
+                center = self._flight_center(index, deal)
+                rect = QRectF(
+                    center.x() - width / 2.0,
+                    center.y() - height / 2.0,
+                    width,
+                    height,
+                )
+                painted = self._draw_back(
+                    painter, rect, self.items[index].asset, angle, index=index
+                )
+            else:
+                painted = self._paint_settled(painter, target, index, clip)
+            if painted:
+                drawn += 1
+        return drawn
+
+    def _paint_return(self, painter: QPainter) -> int:
+        count = len(self.items)
+        drawn = 0
+        landed = sum(
+            1
+            for index in range(count)
+            if self.return_fly_progress(index) >= 1.0
+        )
+        deck_layers = min(DEAL_DECK_DEPTH, landed)
+        deck_asset = self.items[0].asset
+        deck_width, deck_height = self.deck_extent or (
+            float(deck_asset.width),
+            float(deck_asset.height),
+        )
+        for depth in range(deck_layers - 1, -1, -1):
+            rect = QRectF(
+                self.deck.x() - deck_width / 2.0,
+                self.deck.y() - deck_height / 2.0 - depth * 2.0,
+                deck_width,
+                deck_height,
+            )
+            if self._draw_back(painter, rect, deck_asset, index=depth):
+                drawn += 1
+        clip = self._cards_clip_rect()
+        for index in range(count - 1, -1, -1):
+            target = self._target_rect(index)
+            fly = self.return_fly_progress(index)
+            if fly >= 1.0:
+                continue
+            if clip is not None and not clip.intersects(target):
+                continue
+            flip = self.return_flip_progress(index)
+            if flip < 1.0:
+                if clip is not None:
+                    painter.save()
+                    painter.setClipRect(clip, Qt.IntersectClip)
+                try:
+                    painted = self._paint_flip(painter, target, index, 1.0 - flip)
+                finally:
+                    if clip is not None:
+                        painter.restore()
+            else:
+                eased = _ease_out_cubic(fly)
+                scale = 1.0 - (1.0 - DEAL_START_SCALE) * eased
+                angle = (
+                    DEAL_START_ANGLE
+                    * eased
+                    * (1.0 if index % 2 == 0 else -1.0)
+                )
+                width = target.width() * scale
+                height = target.height() * scale
+                center = self._return_flight_center(index, fly)
+                rect = QRectF(
+                    center.x() - width / 2.0,
+                    center.y() - height / 2.0,
+                    width,
+                    height,
+                )
+                painted = self._draw_back(
+                    painter, rect, self.items[index].asset, angle, index=index
+                )
+            if painted:
+                drawn += 1
+        return drawn
+
+    def _paint_settled(
+        self, painter: QPainter, target: QRectF, index: int, clip: QRectF | None
+    ) -> bool:
+        if clip is not None:
+            painter.save()
+            painter.setClipRect(clip, Qt.IntersectClip)
+        try:
+            flip = self.flip_progress(index)
+            if flip <= 0.0:
+                return self._draw_back(
+                    painter, target, self.items[index].asset, index=index
+                )
+            if flip < 1.0:
+                return self._paint_flip(painter, target, index, flip)
+            return self._draw_front(painter, target, index)
+        finally:
+            if clip is not None:
+                painter.restore()
+
+    def _cards_clip_rect(self) -> QRectF | None:
+        if self.clip is None or self.clip.isEmpty():
+            return None
+        return QRectF(self.clip)
+
+    def _paint_flip(
+        self, painter: QPainter, target: QRectF, index: int, progress: float
+    ) -> bool:
+        asset = self.items[index].asset
+        squeeze = abs(math.cos(math.pi * progress))
+        squeeze = max(0.035, squeeze)
+        grow = 1.0 + 0.04 * math.sin(math.pi * progress)
+        width = target.width() * squeeze
+        height = target.height() * grow
+        rect = QRectF(
+            target.center().x() - width / 2.0,
+            target.center().y() - height / 2.0,
+            width,
+            height,
+        )
+        if progress < 0.5:
+            painted = self._draw_back(painter, rect, asset, index=index)
+        else:
+            painted = self._draw_front(painter, rect, index)
+        shade = round(70 * math.sin(math.pi * progress))
+        if shade:
+            path = QPainterPath()
+            radius = max(1.0, asset.radius * (rect.width() / asset.width))
+            path.addRoundedRect(rect, radius, radius)
+            painter.fillPath(path, QColor(0, 0, 0, shade))
+        return painted
+
+
 class CardDealAnimation(QWidget):
     """发牌与翻牌：从牌堆往目标槽位发牌，背面朝上，再逐张翻开。
 
@@ -302,26 +736,11 @@ class CardDealAnimation(QWidget):
 
     def duration_ms(self) -> float:
         """这一次动画的整段时长；没有牌时为 0。"""
-        count = len(self._items)
-        if count <= 0:
-            return 0.0
-        if self._direction == DIRECTION_RETURN:
-            return float(
-                self._return_flip_end_ms()
-                + (count - 1) * RETURN_FLY_STAGGER_MS
-                + RETURN_FLY_MS
-            )
-        deal_end = (count - 1) * DEAL_STAGGER_MS + DEAL_FLY_MS
-        return float(
-            deal_end + DEAL_SETTLE_MS + (count - 1) * FLIP_STAGGER_MS + FLIP_MS
-        )
+        return self._scene().duration_ms()
 
     def _return_flip_end_ms(self) -> float:
         """收牌第一段（全部翻回背面）结束的时刻。"""
-        count = len(self._items)
-        if count <= 0:
-            return 0.0
-        return float((count - 1) * RETURN_FLIP_STAGGER_MS + RETURN_FLIP_MS)
+        return self._scene()._return_flip_end_ms()
 
     def phase_at(self, elapsed_ms: float | None = None) -> str:
         """按已走时长判断阶段。
@@ -329,24 +748,7 @@ class CardDealAnimation(QWidget):
         发牌：``dealing`` → ``settling`` → ``flipping`` → ``finished``；
         收牌：``flipping-back`` → ``returning`` → ``finished``。
         """
-        count = len(self._items)
-        if count <= 0:
-            return DEAL_PHASE_IDLE
-        elapsed = self._elapsed if elapsed_ms is None else float(elapsed_ms)
-        if self._direction == DIRECTION_RETURN:
-            if elapsed < self._return_flip_end_ms():
-                return DEAL_PHASE_FLIPPING_BACK
-            if elapsed < self.duration_ms():
-                return DEAL_PHASE_RETURNING
-            return DEAL_PHASE_FINISHED
-        deal_end = (count - 1) * DEAL_STAGGER_MS + DEAL_FLY_MS
-        if elapsed < deal_end:
-            return DEAL_PHASE_DEALING
-        if elapsed < deal_end + DEAL_SETTLE_MS:
-            return DEAL_PHASE_SETTLING
-        if elapsed < self.duration_ms():
-            return DEAL_PHASE_FLIPPING
-        return DEAL_PHASE_FINISHED
+        return self._scene().phase_at(elapsed_ms)
 
     def diagnostics(self) -> dict[str, Any]:
         """最近一次动画的诊断快照（字段名见 :mod:`presentation.qt.animation_diagnostics`）。
@@ -457,43 +859,23 @@ class CardDealAnimation(QWidget):
 
     def deal_progress(self, index: int, elapsed_ms: float | None = None) -> float:
         """第 ``index`` 张牌飞到了哪里（0 刚离开牌堆，1 已落定）。"""
-        if index < 0 or index >= len(self._items):
-            return 0.0
-        elapsed = self._elapsed if elapsed_ms is None else float(elapsed_ms)
-        local = elapsed - index * DEAL_STAGGER_MS
-        return max(0.0, min(1.0, local / DEAL_FLY_MS))
+        return self._scene().deal_progress(index, elapsed_ms)
 
     def flip_progress(self, index: int, elapsed_ms: float | None = None) -> float:
         """第 ``index`` 张牌翻到了哪里（0 还没动，0.5 侧对屏幕，1 已翻开）。"""
-        if index < 0 or index >= len(self._items):
-            return 0.0
-        elapsed = self._elapsed if elapsed_ms is None else float(elapsed_ms)
-        count = len(self._items)
-        deal_end = (count - 1) * DEAL_STAGGER_MS + DEAL_FLY_MS
-        start = deal_end + DEAL_SETTLE_MS + index * FLIP_STAGGER_MS
-        return max(0.0, min(1.0, (elapsed - start) / FLIP_MS))
+        return self._scene().flip_progress(index, elapsed_ms)
 
     def return_flip_progress(
         self, index: int, elapsed_ms: float | None = None
     ) -> float:
         """收牌时第 ``index`` 张翻回背面到了哪里（0 还是正面，1 已是背面）。"""
-        if index < 0 or index >= len(self._items):
-            return 0.0
-        elapsed = self._elapsed if elapsed_ms is None else float(elapsed_ms)
-        slot = len(self._items) - 1 - index
-        start = slot * RETURN_FLIP_STAGGER_MS
-        return max(0.0, min(1.0, (elapsed - start) / RETURN_FLIP_MS))
+        return self._scene().return_flip_progress(index, elapsed_ms)
 
     def return_fly_progress(
         self, index: int, elapsed_ms: float | None = None
     ) -> float:
         """收牌时第 ``index`` 张飞回牌堆到了哪里（0 还在结果位，1 已落回牌堆）。"""
-        if index < 0 or index >= len(self._items):
-            return 0.0
-        elapsed = self._elapsed if elapsed_ms is None else float(elapsed_ms)
-        slot = len(self._items) - 1 - index
-        start = self._return_flip_end_ms() + slot * RETURN_FLY_STAGGER_MS
-        return max(0.0, min(1.0, (elapsed - start) / RETURN_FLY_MS))
+        return self._scene().return_fly_progress(index, elapsed_ms)
 
     def targets(self) -> tuple[QRectF, ...]:
         """本次动画冻结的落点（覆盖层坐标）；没有在播时为空。"""
@@ -877,374 +1259,41 @@ class CardDealAnimation(QWidget):
             self._reveal(index)
         self.update()
 
-    # ---- 几何 ---------------------------------------------------------------
+    # ---- 场景 ---------------------------------------------------------------
+
+    def _scene(self) -> DealScene:
+        """按当前状态建一份只读画面；QML 的绘制项也建同一份。"""
+        return DealScene(
+            self._items,
+            deck=self._deck,
+            elapsed=self._elapsed,
+            direction=self._direction,
+            revealed=self._revealed,
+            clip=self._clip,
+            deck_extent=self._deck_extent,
+            device_pixel_ratio=float(self.devicePixelRatioF()),
+            bounds=QRectF(self.rect()),
+        )
 
     def _target_rect(self, index: int) -> QRectF:
         """第 ``index`` 张卡在覆盖层里的落点：开始时就冻结好的坐标，不再现取。"""
-        if index < 0 or index >= len(self._items):
-            return QRectF()
-        return QRectF(self._items[index].target_rect)
+        return self._scene()._target_rect(index)
 
     def _flight_center(self, index: int, progress: float) -> QPointF:
         """飞行中的牌中心：从牌堆到落点的一条向上拱起的二次曲线。"""
-        target = self._target_rect(index).center()
-        start = self._deck
-        control = QPointF(
-            (start.x() + target.x()) / 2.0,
-            min(start.y(), target.y()) - DEAL_ARC_LIFT,
-        )
-        eased = _ease_out_cubic(progress)
-        inverse = 1.0 - eased
-        return QPointF(
-            start.x() * inverse * inverse
-            + control.x() * 2.0 * inverse * eased
-            + target.x() * eased * eased,
-            start.y() * inverse * inverse
-            + control.y() * 2.0 * inverse * eased
-            + target.y() * eased * eased,
-        )
+        return self._scene()._flight_center(index, progress)
 
     def _return_flight_center(self, index: int, progress: float) -> QPointF:
         """收牌飞行中的牌中心：沿发牌同一条弧线，从落点飞回牌堆。"""
-        target = self._target_rect(index).center()
-        deck = self._deck
-        control = QPointF(
-            (target.x() + deck.x()) / 2.0,
-            min(target.y(), deck.y()) - DEAL_ARC_LIFT,
-        )
-        eased = _ease_out_cubic(progress)
-        inverse = 1.0 - eased
-        return QPointF(
-            target.x() * inverse * inverse
-            + control.x() * 2.0 * inverse * eased
-            + deck.x() * eased * eased,
-            target.y() * inverse * inverse
-            + control.y() * 2.0 * inverse * eased
-            + deck.y() * eased * eased,
-        )
-
-    # ---- 绘制 ---------------------------------------------------------------
-
-    def _draw_surface(
-        self,
-        painter: QPainter,
-        rect: QRectF,
-        pixmap: QPixmap,
-        asset: CardAsset,
-        angle: float = 0.0,
-        *,
-        particle_phase: float | None = None,
-    ) -> bool:
-        """把一张卡（投影 + 卡面）按 ``rect`` 缩放、旋转着贴上去。
-
-        ``particle_phase`` 不为 ``None`` 时，再在牌背上叠一层绿色粒子：粒子是动效，
-        不能烘进 ``asset.back``，只能每帧按相位画在卡片自己的坐标系里（圆角裁切与
-        卡片一致）。文件本身给出 ``0..1`` 的相位；错开由调用方决定。
-
-        返回是否真的画到了可见区域：``False`` 表示这一笔要么没有贴图，要么整块落在
-        覆盖层/裁剪区之外，不能算作“卡片已画出”。
-        """
-        if pixmap.isNull() or not self._is_visible_draw(painter, rect, asset):
-            return False
-        ratio = float(self.devicePixelRatioF())
-        shadow = _render_shadow(
-            int(asset.width),
-            int(asset.height),
-            float(asset.radius),
-            int(asset.shadow_margin),
-            ratio,
-        )
-        painter.save()
-        painter.translate(rect.center())
-        painter.rotate(float(angle))
-        painter.scale(
-            rect.width() / float(asset.width),
-            rect.height() / float(asset.height),
-        )
-        painter.translate(-asset.width / 2.0, -asset.height / 2.0)
-        margin = float(asset.shadow_margin)
-        painter.drawPixmap(
-            QPointF(-margin, -margin + float(_SHADOW_DROP)),
-            shadow,
-        )
-        # 资产位图按卡片逻辑尺寸（含屏幕像素比）渲染，这里不再自己缩放一次。
-        painter.drawPixmap(QPointF(0.0, 0.0), pixmap)
-        if particle_phase is not None:
-            self._paint_back_particles(painter, asset, particle_phase)
-        painter.restore()
-        return True
-
-    def _paint_back_particles(
-        self, painter: QPainter, asset: CardAsset, phase: float
-    ) -> None:
-        """在牌背上画那六个绿色粒子：坐标系已经在卡片里（原点在卡片左上角）。"""
-        card = QRectF(0.0, 0.0, float(asset.width), float(asset.height))
-        painter.save()
-        painter.setClipPath(
-            _card_silhouette(
-                float(asset.width), float(asset.height), float(asset.radius)
-            )
-        )
-        paint_photon_particles(painter, card, phase)
-        painter.restore()
-
-    def _back_particle_phase(self, index: int) -> float:
-        """牌背粒子的相位：按“第几张”错开一点，六张牌不会一起亮、一起灭。"""
-        return (
-            self._elapsed / float(PARTICLE_PERIOD_MS) + index * _BACK_PARTICLE_PHASE_STEP
-        ) % 1.0
-
-    def _draw_back(
-        self,
-        painter: QPainter,
-        rect: QRectF,
-        asset: CardAsset,
-        angle: float = 0.0,
-        *,
-        index: int = 0,
-    ) -> bool:
-        """按 ``rect`` 缩放、旋转着贴牌背（投影由 :meth:`_draw_surface` 补）。
-
-        ``asset.back_particles`` 打开时，牌背朝上的每一帧都叠着绿色粒子；相位按
-        ``index`` 错开。
-        """
-        phase = self._back_particle_phase(index) if asset.back_particles else None
-        return self._draw_surface(
-            painter, rect, asset.back, asset, angle, particle_phase=phase
-        )
-
-    def _draw_front(self, painter: QPainter, rect: QRectF, index: int) -> bool:
-        """把第 ``index`` 张的正面按 ``rect`` 缩放贴上去，并在下面补一层同样的投影。"""
-        if index < 0 or index >= len(self._items):
-            return False
-        return self._draw_surface(
-            painter, rect, self._items[index].asset.front, self._items[index].asset
-        )
-
-    def _is_visible_draw(
-        self, painter: QPainter, rect: QRectF, asset: CardAsset
-    ) -> bool:
-        """``rect``（含投影边距）是否与覆盖层当前的可见区域相交。"""
-        if rect.width() <= 0.0 or rect.height() <= 0.0:
-            return False
-        pad = float(asset.shadow_margin)
-        padded = rect.adjusted(-pad, -pad, pad, pad)
-        visible = painter.clipBoundingRect()
-        if visible.isNull():
-            visible = QRectF(self.rect())
-        return padded.intersects(visible)
+        return self._scene()._return_flight_center(index, progress)
 
     def paintEvent(self, event):  # noqa: N802 - Qt 覆盖方法
-        """先画剩下的牌堆，再画飞出去的牌 / 落定的背面；翻到后半程贴正面。
-
-        牌堆与飞行中的牌整段可见（不套卡片区裁剪），只有已经落定的牌才受裁剪约束：
-        裁剪是为了挡住滚动后看不见的结果行，而飞行段必须从牌堆一路连到槽位，不能
-        在卡片区边界上被平切。
-        """
+        """把这一帧交给 :class:`DealScene`：与 QML 绘制项共用同一份画法。"""
         if not self._items:
             return
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        if self._direction == DIRECTION_RETURN:
-            self._paint_return(painter)
-            return
-        count = len(self._items)
-        drawn = 0
-        dealt = sum(
-            1 for index in range(count) if self.deal_progress(index) > 0.0
-        )
-        remaining = count - dealt
-        if remaining > 0:
-            # 牌堆最多叠三张：发走一张，剩下的少一层，看得出“牌是从这叠里出去的”。
-            deck_asset = self._items[0].asset
-            for depth in range(min(DEAL_DECK_DEPTH, remaining) - 1, -1, -1):
-                rect = QRectF(
-                    self._deck.x() - deck_asset.width / 2.0,
-                    self._deck.y() - deck_asset.height / 2.0 - depth * 2.0,
-                    float(deck_asset.width),
-                    float(deck_asset.height),
-                )
-                if self._draw_back(painter, rect, deck_asset, index=depth):
-                    drawn += 1
-        clip = self._cards_clip_rect()
-        for index in range(count):
-            if self._revealed[index]:
-                continue
-            deal = self.deal_progress(index)
-            if deal <= 0.0:
-                continue
-            target = self._target_rect(index)
-            if clip is not None and not clip.intersects(target):
-                # 落点不在可见的卡片区里：这张牌怎么飞都看不见，不要画到状态行/
-                # 动作行上（发牌期间它们仍然占着自己的位置）。
-                continue
-            if deal < 1.0:
-                # 飞行段从牌堆出发，而牌堆按设计就在卡片视口之外；这一段不套卡片区
-                # 裁剪，否则牌只会从卡片区边界“平切”进来（见模块 docstring）。
-                eased = _ease_out_cubic(deal)
-                scale = DEAL_START_SCALE + (1.0 - DEAL_START_SCALE) * eased
-                angle = (
-                    DEAL_START_ANGLE
-                    * (1.0 - eased)
-                    * (1.0 if index % 2 == 0 else -1.0)
-                )
-                width = target.width() * scale
-                height = target.height() * scale
-                center = self._flight_center(index, deal)
-                rect = QRectF(
-                    center.x() - width / 2.0,
-                    center.y() - height / 2.0,
-                    width,
-                    height,
-                )
-                painted = self._draw_back(
-                    painter, rect, self._items[index].asset, angle, index=index
-                )
-            else:
-                painted = self._paint_settled(painter, target, index, clip)
-            if painted:
-                drawn += 1
-        self._record_paint(drawn)
-
-    def _paint_return(self, painter: QPainter) -> None:
-        """收牌画面：落回牌堆的牌叠成一叠，其余先翻回背面，再飞回牌堆。
-
-        牌堆画在 ``_deck``（“查找设备”卡片的位置）。已经到位的牌按
-        :data:`DEAL_DECK_DEPTH` 叠成牌堆；还在结果位的牌先原地翻面，翻完后沿发牌
-        弧线飞回牌堆。与发牌一致，只有停在结果位上的牌受卡片区裁剪约束，飞行段
-        整段可见。
-        """
-        count = len(self._items)
-        drawn = 0
-        landed = sum(
-            1
-            for index in range(count)
-            if self.return_fly_progress(index) >= 1.0
-        )
-        # 牌堆只画已经落回的牌：收牌刚开始时目的地还是空的，先在那里放一张牌背会让
-        # 人看到下方“凭空多出一张牌”。第一张牌落回才出现第一层，之后按落回顺序叠高。
-        deck_layers = min(DEAL_DECK_DEPTH, landed)
-        deck_asset = self._items[0].asset
-        deck_width, deck_height = self._deck_extent or (
-            float(deck_asset.width),
-            float(deck_asset.height),
-        )
-        for depth in range(deck_layers - 1, -1, -1):
-            rect = QRectF(
-                self._deck.x() - deck_width / 2.0,
-                self._deck.y() - deck_height / 2.0 - depth * 2.0,
-                deck_width,
-                deck_height,
-            )
-            if self._draw_back(painter, rect, deck_asset, index=depth):
-                drawn += 1
-        clip = self._cards_clip_rect()
-        # 倒着画：最后才飞走的第一张压在其它牌上面，收牌过程不会有牌中途“钻到”
-        # 还没动的那张下面。
-        for index in range(count - 1, -1, -1):
-            target = self._target_rect(index)
-            fly = self.return_fly_progress(index)
-            if fly >= 1.0:
-                continue
-            if clip is not None and not clip.intersects(target):
-                # 这张牌的落点本来就不在可见的卡片区里：收牌时也不把它画到
-                # 状态行/动作行上。
-                continue
-            flip = self.return_flip_progress(index)
-            if flip < 1.0:
-                if clip is not None:
-                    painter.save()
-                    painter.setClipRect(clip, Qt.IntersectClip)
-                try:
-                    painted = self._paint_flip(painter, target, index, 1.0 - flip)
-                finally:
-                    if clip is not None:
-                        painter.restore()
-            else:
-                eased = _ease_out_cubic(fly)
-                scale = 1.0 - (1.0 - DEAL_START_SCALE) * eased
-                angle = (
-                    DEAL_START_ANGLE
-                    * eased
-                    * (1.0 if index % 2 == 0 else -1.0)
-                )
-                width = target.width() * scale
-                height = target.height() * scale
-                center = self._return_flight_center(index, fly)
-                rect = QRectF(
-                    center.x() - width / 2.0,
-                    center.y() - height / 2.0,
-                    width,
-                    height,
-                )
-                painted = self._draw_back(
-                    painter, rect, self._items[index].asset, angle, index=index
-                )
-            if painted:
-                drawn += 1
-        self._record_paint(drawn)
-
-    def _paint_settled(
-        self, painter: QPainter, target: QRectF, index: int, clip: QRectF | None
-    ) -> bool:
-        """画一张已经落定的牌（背面、翻面过程或正面），只在这时套卡片区裁剪。
-
-        裁剪的用途是“结果多到要滚动时，看不见的行不画到状态行/动作行上”，只对已经
-        停在槽位上的牌成立。牌堆与飞行中的牌不裁剪：牌堆按设计就在卡片视口之外
-        （它继承“查找设备”按钮的位置），套上视口裁剪会让牌从边界平切进来，看起来
-        不是从牌堆发出来的。
-        """
-        if clip is not None:
-            painter.save()
-            painter.setClipRect(clip, Qt.IntersectClip)
         try:
-            flip = self.flip_progress(index)
-            if flip <= 0.0:
-                return self._draw_back(
-                    painter, target, self._items[index].asset, index=index
-                )
-            if flip < 1.0:
-                return self._paint_flip(painter, target, index, flip)
-            # 翻完了但收尾信号还没到：直接贴正面，下一帧就会恢复真正的卡片。
-            return self._draw_front(painter, target, index)
+            drawn = self._scene().paint(painter)
         finally:
-            if clip is not None:
-                painter.restore()
-
-    def _cards_clip_rect(self) -> QRectF | None:
-        """卡片区的可见矩形（覆盖层坐标）：开始时冻结，之后不再追踪滚动。
-
-        只用于已经落定的牌；飞行段与牌堆不裁剪（见 :meth:`paintEvent`）。
-        """
-        if self._clip is None or self._clip.isEmpty():
-            return None
-        return QRectF(self._clip)
-
-    def _paint_flip(
-        self, painter: QPainter, target: QRectF, index: int, progress: float
-    ) -> bool:
-        """绕竖直轴翻面：前半程背面收窄，后半程正面展开；返回是否画到可见区域。"""
-        asset = self._items[index].asset
-        squeeze = abs(math.cos(math.pi * progress))
-        squeeze = max(0.035, squeeze)
-        grow = 1.0 + 0.04 * math.sin(math.pi * progress)
-        width = target.width() * squeeze
-        height = target.height() * grow
-        rect = QRectF(
-            target.center().x() - width / 2.0,
-            target.center().y() - height / 2.0,
-            width,
-            height,
-        )
-        if progress < 0.5:
-            painted = self._draw_back(painter, rect, asset, index=index)
-        else:
-            painted = self._draw_front(painter, rect, index)
-        shade = round(70 * math.sin(math.pi * progress))
-        if shade:
-            path = QPainterPath()
-            radius = max(1.0, asset.radius * (rect.width() / asset.width))
-            path.addRoundedRect(rect, radius, radius)
-            painter.fillPath(path, QColor(0, 0, 0, shade))
-        return painted
+            painter.end()
+        self._record_paint(drawn)

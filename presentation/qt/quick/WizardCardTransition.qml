@@ -1,5 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import ParityCard 1.0
 
 Item {
     id: effect
@@ -8,6 +9,9 @@ Item {
     property var cards: []
     property real progress: 0
     property bool backdrop: false
+    //: 电源排布 → 电源配置：卡片用真实通道卡面展开，画布底色与 Widgets 同一条
+    //: 时间轴；不再画一张与真实卡片无关的白底占位。
+    property bool powerMorph: false
     property int moveDuration: 700
     property int easingType: Easing.OutCubic
     readonly property bool running: motion.running
@@ -31,6 +35,7 @@ Item {
         const settings = options ?? {};
         cards = records;
         backdrop = settings.backdrop ?? false;
+        powerMorph = settings.powerMorph ?? false;
         moveDuration = settings.duration ?? 700;
         easingType = settings.easingType ?? Easing.OutCubic;
         progress = 0;
@@ -53,13 +58,22 @@ Item {
     //: 电源卡片展开时，Widgets 覆盖层用画布底色盖住真实页面，后 40% 再露出。
     Rectangle {
         anchors.fill: parent
-        visible: effect.backdrop && effect.running
+        visible: effect.backdrop && !effect.powerMorph && effect.running
         color: effect.tokens.canvas
         opacity: effect.progress <= 0.6
             ? 1 : Math.max(0, (1 - effect.progress) / 0.4)
     }
+    //: 电源卡片：真实通道卡面从排布格位拉开到卡片墙格位，与 Widgets 的
+    //: ``PowerCardMorphOverlay`` 共用 ``paint_power_card_morph``；没有白底占位。
+    PowerCardMorphPainted {
+        anchors.fill: parent
+        objectName: "wizardPowerMorph"
+        visible: effect.powerMorph && effect.running
+        progress: effect.progress
+        cards: effect.powerMorph ? effect.cards : []
+    }
     Repeater {
-        model: effect.cards
+        model: effect.powerMorph ? [] : effect.cards
         delegate: Rectangle {
             id: card
             required property var modelData

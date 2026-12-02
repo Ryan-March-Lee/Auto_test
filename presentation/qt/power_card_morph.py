@@ -35,7 +35,7 @@ from PySide6.QtWidgets import QWidget
 
 from .theme import CARD_RADIUS, TOKENS, card_code_font
 
-__all__ = ["PowerCardMorphItem", "PowerCardMorphOverlay"]
+__all__ = ["PowerCardMorphItem", "PowerCardMorphOverlay", "paint_power_card_morph"]
 
 _CANVAS = QColor(TOKENS["canvas"])
 _SURFACE = QColor(TOKENS["surface"])
@@ -94,6 +94,76 @@ def _draw_pixmap(painter: QPainter, pixmap: QPixmap, target: QRectF) -> None:
     painter.scale(target.width() / width, target.height() / height)
     painter.drawPixmap(QPointF(0.0, 0.0), pixmap)
     painter.restore()
+
+
+def _tile_opacity(progress: float) -> float:
+    """卡片在前 60% 里淡出，卡片同时淡入。"""
+    return max(0.0, 1.0 - min(1.0, progress / 0.6))
+
+
+def _backdrop_opacity(progress: float) -> float:
+    """画布底色到后 40% 才淡出，露出电源配置页本身。"""
+    if progress <= 0.6:
+        return 1.0
+    return max(0.0, (1.0 - progress) / 0.4)
+
+
+def _paint_tile(painter: QPainter, rect: QRectF, code: str, opacity: float) -> None:
+    if opacity <= 0.001 or rect.isEmpty():
+        return
+    font = card_code_font()
+    painter.save()
+    painter.setOpacity(opacity)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.fillPath(_rounded(rect), _SURFACE)
+    painter.setBrush(Qt.NoBrush)
+    painter.setPen(QPen(_BORDER, 1.0))
+    painter.drawPath(_rounded(rect, 0.5))
+    painter.setFont(font)
+    painter.setPen(_INK)
+    inner = rect.adjusted(_TEXT_INSET, 0.0, -_TEXT_INSET, 0.0)
+    painter.drawText(
+        inner,
+        int(Qt.AlignCenter),
+        _elided(font, code, inner.width()),
+    )
+    painter.restore()
+
+
+def paint_power_card_morph(
+    painter: QPainter,
+    items: Iterable[PowerCardMorphItem],
+    progress: float,
+    bounds: QRectF,
+) -> None:
+    """把一次卡片展开画到 ``painter`` 上；Widgets 覆盖层与 QML 绘制项共用这一份。
+
+    ``progress`` 是已经过 InOutCubic 缓动的时间进度（0..1）。画布底色只在前 60%
+    盖住页面，后 40% 淡出；同一条进度上，收拢的电源格位淡出、真实通道卡片淡入，
+    拉开的卡片因此是“从格位里长出来”的，而不是一张白底占位图在页面上滑。
+    """
+    items = list(items)
+    if not items:
+        return
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.setRenderHint(QPainter.TextAntialiasing, True)
+    painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+    backdrop = _backdrop_opacity(progress)
+    if backdrop > 0.0:
+        painter.save()
+        painter.setOpacity(backdrop)
+        painter.fillRect(bounds, _CANVAS)
+        painter.restore()
+    tile_opacity = _tile_opacity(progress)
+    card_opacity = 1.0 - tile_opacity
+    for item in items:
+        rect = _lerp_rect(item.start, item.target, progress)
+        _paint_tile(painter, rect, item.code, tile_opacity)
+        if card_opacity > 0.001:
+            painter.save()
+            painter.setOpacity(card_opacity)
+            _draw_pixmap(painter, item.pixmap, rect)
+            painter.restore()
 
 
 class PowerCardMorphOverlay(QWidget):
@@ -156,59 +226,13 @@ class PowerCardMorphOverlay(QWidget):
 
     # ---- 绘制 -------------------------------------------------------------
 
-    def _tile_opacity(self, progress: float) -> float:
-        """卡片在前 60% 里淡出，卡片同时淡入。"""
-        return max(0.0, 1.0 - min(1.0, progress / 0.6))
-
-    def _backdrop_opacity(self, progress: float) -> float:
-        """画布底色到后 40% 才淡出，露出电源配置页本身。"""
-        if progress <= 0.6:
-            return 1.0
-        return max(0.0, (1.0 - progress) / 0.4)
-
-    def _paint_tile(self, painter: QPainter, rect: QRectF, code: str, opacity: float) -> None:
-        if opacity <= 0.001 or rect.isEmpty():
-            return
-        font = card_code_font()
-        painter.save()
-        painter.setOpacity(opacity)
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        painter.fillPath(_rounded(rect), _SURFACE)
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(_BORDER, 1.0))
-        painter.drawPath(_rounded(rect, 0.5))
-        painter.setFont(font)
-        painter.setPen(_INK)
-        inner = rect.adjusted(_TEXT_INSET, 0.0, -_TEXT_INSET, 0.0)
-        painter.drawText(
-            inner,
-            int(Qt.AlignCenter),
-            _elided(font, code, inner.width()),
-        )
-        painter.restore()
-
     def paintEvent(self, event) -> None:
         if not self._items:
             return
         painter = QPainter(self)
         try:
-            painter.setRenderHint(QPainter.Antialiasing, True)
-            painter.setRenderHint(QPainter.TextAntialiasing, True)
-            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
-            backdrop = self._backdrop_opacity(self._progress)
-            if backdrop > 0.0:
-                painter.setOpacity(backdrop)
-                painter.fillRect(self.rect(), _CANVAS)
-                painter.setOpacity(1.0)
-            tile_opacity = self._tile_opacity(self._progress)
-            card_opacity = 1.0 - tile_opacity
-            for item in self._items:
-                rect = _lerp_rect(item.start, item.target, self._progress)
-                self._paint_tile(painter, rect, item.code, tile_opacity)
-                if card_opacity > 0.001:
-                    painter.save()
-                    painter.setOpacity(card_opacity)
-                    _draw_pixmap(painter, item.pixmap, rect)
-                    painter.restore()
+            paint_power_card_morph(
+                painter, self._items, self._progress, QRectF(self.rect())
+            )
         finally:
             painter.end()

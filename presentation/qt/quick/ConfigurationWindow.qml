@@ -76,7 +76,8 @@ ApplicationWindow {
         rackEntryMotion = transitionKind === "rack";
         const cards = rackDiscovery ? discoveryForm.selectedCards
             : rackForm.state.slots.filter(Boolean).map(supply => ({
-                label: supply, role: "power_supply", supply: supply
+                label: supply, role: "power_supply", supply: supply,
+                device: root.powerForm.devices[supply] ?? ({})
             }));
         transitionSource = previous;
         pendingCards = cards.map(card => ({card: card, from: cardRect(previous, source, card)}));
@@ -100,6 +101,8 @@ ApplicationWindow {
                     label: entry.card.label,
                     role: entry.card.role,
                     picture: entry.card.picture ?? "",
+                    supply: entry.card.supply ?? "",
+                    device: entry.card.device ?? ({}),
                     from: entry.from,
                     to: root.cardRect(next, target, entry.card)
                 })), {
@@ -107,7 +110,8 @@ ApplicationWindow {
                         ? root.tokens.powerCardMorphMs : root.tokens.rackTransitionMs,
                     easingType: kind === "power"
                         ? Easing.InOutCubic : Easing.OutCubic,
-                    backdrop: kind === "power"
+                    backdrop: kind === "power",
+                    powerMorph: kind === "power"
                 });
             }
             root.pendingCards = [];

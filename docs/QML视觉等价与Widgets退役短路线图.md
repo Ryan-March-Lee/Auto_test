@@ -110,6 +110,27 @@
 - 锁定 QML 门禁、启动检查和独立 QML 测量集成通过。全量离线与补跑合计有两项电源配置失败，均在干净基准 `e1be8c4` 上复现。复现流程、验证命令及本轮剩余差异见 [测量页对照说明](qml-widget-baseline/phase-1-measurement.md)。
 - 三页主画面达到量测门槛。接线弹窗仍采用各自的模态呈现，读数与切页中帧存在渲染时序差。逐页记录保留这些差异，阶段 1 的整体勾选保持待完成。
 
+## 阶段 1 · 发现页发牌与电源展开动效（2026-12-02）
+
+本轮只补齐“查找设备”后的开扇/发牌与电源排布确认后的卡片展开，不改业务规则、静态版面或默认入口；`--widgets` 仍是视觉基准。
+
+- **发现页**：扫描结论不再一回来就替换牌堆，而是先挂起，等等待牌堆完整走完一轮（`WAIT_CYCLE_MS`）后才落位；发牌从牌堆中心出发，延迟 70ms 逐张起飞、320ms 落定，停 140ms 后逐张翻面（260ms / 105ms 间隔），翻到哪张才显示哪张真实卡片。实现由 `DealScene` 统一绘制，QML 的 `CardDealPainted` 与 Widgets 的 `CardDealAnimation` 读同一份弧线、缩放、角度、翻面与牌背粒子；按“返回”时先全部翻回背面，再沿同一条弧线飞回牌堆，收牌期间“查找设备”卡面与页头文字隐藏到全部落回。
+- **电源配置**：卡片展开改用真实通道卡面，不再画白底占位矩形。`paint_power_card_morph` 由 Widgets 覆盖层与 QML 的 `PowerCardMorphPainted` 共用：前 60% 格位淡出、真实卡片从排布格位拉开到卡片墙格位，后 40% 画布底色淡出。QML 侧根据 `powerForm.devices` 的通道事实用 `render_power_card` 渲染动画卡面，落位后的真实卡片与动画末帧一致。
+- **其它**：从排布页返回发现页时不重播发牌；发牌/翻牌期间动作行、状态行与卡片交互与 Widgets 一样暂不可用；动效关闭、页面隐藏或离开时立即落到终态，不留中间帧。
+
+验证：
+
+- `tools/run_tests.py --layer ui` 通过（1,359 项）；`tools/run_tests.py --layer integration` 除既有 `test_main_window_flow.py::test_rebinding_power_supplies_keeps_unsaved_power_edits`（干净基准同样失败）外通过。
+- `tests/integration/test_independent_configuration_wizard.py` 45 项通过，新增 `test_discovery_waits_for_one_wait_cycle_then_deals_cards` 覆盖“挂起 → 一轮牌堆 → 发牌 → 返回收牌”；`test_power_card_morph_uses_rack_and_form_rectangles_and_back_is_static` 增加真实卡面展开层的可见性与进度校验。`tests/integration/test_quick_configuration_wizard.py` 除既有 `test_unbound_supply_can_be_removed_from_the_plan_in_qml` 外通过。
+- 锁定 `qmllint --max-warnings 0` 通过（新增类型已登记到 `ParityCard/paritycard.qmltypes`）；`launcher.py --check` 与 `--validate-config` 通过（仅报告既有模拟绑定警告）。
+- 动效关键帧截图保存在 `C:\Users\dell\OneDrive\opencode\animation-check\`（Widgets/QML 各 300/800/1500ms 发牌帧，及 180/300/460ms 电源展开帧），发牌帧的落点、翻面顺序与牌背画面一致。
+
+剩余差异与未完成项：
+
+- 发现页尚未把本轮逐帧截图归档进 `docs/qml-widget-baseline/phase-1-discovery/`；现有归档仍是静态与本轮之前的动效证据。
+- 发现 → 排布的卡片飞行仍使用通用卡片占位（本轮只替换了电源展开），未改成逐张真实卡片位图。
+- 电源展开的 QML 卡面按 `powerForm.devices` 重绘，字体抗锯齿与真实卡片可能有逐像素差；配置页仍未按阶段 1 单页门槛标记通过。
+
 ## 阶段 1 · 配置页动效（2026-12-02）
 
 本轮只处理配置流程的动效，不改业务规则、页面静态几何或默认入口；`--widgets` 仍是视觉基准。

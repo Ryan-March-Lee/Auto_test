@@ -27,6 +27,14 @@ Item {
     required property var theme
     property bool motionEnabled: true
 
+    //: 发牌：结果卡片先由 ``CardDealPainted`` 从等待牌堆发出并逐张翻开，翻到哪张才
+    //: 显示哪张真实卡片。返回时反过来先翻回背面、再飞回牌堆。
+    property bool dealRunning: false
+    property bool returnAnimation: false
+    property var dealVisibleCards: []
+    property bool _hadResults: false
+    property int _dealGeneration: 0
+
     Rectangle {
         anchors.fill: parent
         color: root.theme.canvas
@@ -137,6 +145,123 @@ Item {
                        root.resultsTop + root.cardTop, root.cardWidth, root.cardHeight);
     }
 
+    // ---- 发牌 / 收牌 -------------------------------------------------------
+    //: 卡片事实由 form.dealCards 给出（与卡片委托同源），落点取卡片此刻的真实矩形。
+    function dealRecords() {
+        const source = root.form.dealCards ?? [];
+        const records = [];
+        for (let i = 0; i < source.length; ++i) {
+            const card = source[i];
+            const rect = root.cardRect(card.key, dealLayer);
+            records.push({
+                key: card.key, code: card.code, model: card.model,
+                role: card.role, address: card.address, status: card.status,
+                detail: card.detail, picture: card.picture,
+                selected: card.selected, selectable: card.selectable,
+                x: rect.x, y: rect.y, width: rect.width, height: rect.height
+            });
+        }
+        return records;
+    }
+    function stageCentre() {
+        return scanStage.mapToItem(dealLayer, scanStage.width / 2,
+                                   scanStage.height / 2);
+    }
+    function scheduleDeal() {
+        if (!root.motionEnabled)
+            return;
+        const generation = ++root._dealGeneration;
+        Qt.callLater(function() {
+            if (generation !== root._dealGeneration || !root.motionEnabled)
+                return;
+            if (cardRepeater.count === 0) {
+                Qt.callLater(function() {
+                    if (generation === root._dealGeneration)
+                        root.beginDeal();
+                });
+            } else {
+                root.beginDeal();
+            }
+        });
+    }
+    function beginDeal() {
+        if (!root.motionEnabled || root.dealRunning || root.returnAnimation)
+            return;
+        const records = root.dealRecords();
+        if (records.length === 0)
+            return;
+        const centre = root.stageCentre();
+        root.dealVisibleCards = [];
+        root.dealRunning = true;
+        dealLayer.start(records, centre.x, centre.y);
+    }
+    function syncDealState() {
+        const hasResults = root.form.state.hasResults && !root.form.state.scanning;
+        if (hasResults && !root._hadResults) {
+            root._hadResults = true;
+            root.scheduleDeal();
+        } else if (!root.form.state.hasResults) {
+            root._hadResults = false;
+        }
+    }
+    function cardOpacity(index) {
+        if (!root.form.state.hasResults || root.form.state.scanning)
+            return 0;
+        if (root.dealRunning)
+            return root.dealVisibleCards[index] ? 1 : 0;
+        return 1;
+    }
+    function requestClear() {
+        // 发牌还没翻完时与 Widgets 一样直接清空，不播半截收牌。
+        if (!root.motionEnabled || root.dealRunning || root.returnAnimation
+                || !root.form.state.hasResults || root.form.state.scanning) {
+            root._dealGeneration += 1;
+            root.finishDeal();
+            root.form.request("clear");
+            return;
+        }
+        const records = root.dealRecords();
+        root._dealGeneration += 1;
+        root.form.request("clear");
+        if (records.length === 0)
+            return;
+        root.returnAnimation = true;
+        Qt.callLater(function() {
+            if (!root.returnAnimation)
+                return;
+            const centre = root.stageCentre();
+            dealLayer.startReturn(records, centre.x, centre.y,
+                                  root.cardWidth, root.cardHeight);
+        });
+    }
+    function finishDeal() {
+        if (root.dealRunning) {
+            root.dealRunning = false;
+            dealLayer.cancel();
+        }
+        root.dealVisibleCards = [];
+        root.returnAnimation = false;
+    }
+    onMotionEnabledChanged: {
+        if (!root.motionEnabled) {
+            root.finishDeal();
+            if (root.form.finishPendingScan !== undefined)
+                root.form.finishPendingScan();
+        }
+    }
+    onVisibleChanged: {
+        if (!visible) {
+            root.finishDeal();
+            if (root.form.finishPendingScan !== undefined)
+                root.form.finishPendingScan();
+        }
+    }
+    Connections {
+        target: root.form
+        ignoreUnknownSignals: true
+        function onChanged() { root.syncDealState(); }
+    }
+
     // ---- 页头：有结果时整块让位 ------------------------------------------------
     Label {
         id: titleLabel
@@ -155,7 +280,7 @@ Item {
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
         //: 查找中只淡出文字、保留高度：按钮与等待牌堆因此不会上下跳。
-        opacity: root.form.state.scanning ? 0 : 1
+        opacity: root.form.state.scanning || root.returnAnimation ? 0 : 1
         Behavior on opacity {
             enabled: root.motionEnabled
             NumberAnimation { duration: root.theme.motionDataMs }
@@ -169,7 +294,7 @@ Item {
         height: root.scanRowHeight
         spacing: 8
         visible: !root.form.state.hasResults
-        opacity: root.form.state.scanning ? 0 : 1
+        opacity: root.form.state.scanning || root.returnAnimation ? 0 : 1
 
         Label {
             anchors.verticalCenter: parent.verticalCenter
@@ -243,7 +368,7 @@ Item {
         //: QSS ``QLabel[role="note"]`` 是正文 9.5pt（不是 8.5 的小字）。
         font.pointSize: root.theme.fontBody
         textFormat: Text.PlainText
-        opacity: root.form.state.scanning ? 0 : 1
+        opacity: root.form.state.scanning || root.returnAnimation ? 0 : 1
     }
 
     //: “返回欢迎页”是页头最下面的一行蓝色下划线小字（Widgets 的 link 变体）。
@@ -259,7 +384,7 @@ Item {
         color: hover.containsMouse ? root.theme.primary_pressed : root.theme.primary
         font.pointSize: root.theme.fontSmall
         font.underline: true
-        opacity: root.form.state.scanning ? 0 : 1
+        opacity: root.form.state.scanning || root.returnAnimation ? 0 : 1
         MouseArea {
             id: hover
             anchors.fill: parent
@@ -323,16 +448,9 @@ Item {
                     x: (resultsSurface.width - rowWidth) / 2
                         + column * (root.cardWidth + root.cardGap)
                     y: row * (root.cardHeight + root.cardGap)
-                    //: 卡片按 Widgets 的发牌 / 翻牌节奏淡入：与 ``DEAL_FLY_MS`` 同档。
-                    opacity: root.form.state.hasResults
-                        && !root.form.state.scanning ? 1 : 0
-                    Behavior on opacity {
-                        enabled: root.motionEnabled
-                        NumberAnimation {
-                            duration: root.theme.motionDealFlyMs
-                            easing.type: Easing.OutCubic
-                        }
-                    }
+                    //: 发牌翻到哪张才显示哪张（Widgets 的 ``card_revealed`` 同一条路径）；
+                    //: 发牌结束或没有发牌时全部可见。
+                    opacity: root.cardOpacity(cardWrapper.index)
 
                     InstrumentCard {
                         anchors.fill: parent
@@ -349,7 +467,7 @@ Item {
                         selected: cardWrapper.selected
                         selectable: cardWrapper.selectable
                         cardEnabled: root.form.state.editable
-                            && !root.form.state.scanning
+                            && !root.form.state.scanning && !root.dealRunning
                         onActivated: root.form.select(cardWrapper.key,
                                                       !cardWrapper.selected)
                     }
@@ -360,11 +478,13 @@ Item {
         // “查找设备”卡片 / 扫描期间的等待牌堆：共用同一个圆心，两者互斥。
         Item {
             id: scanStage
+            objectName: "discoveryScanStage"
             anchors.horizontalCenter: parent.horizontalCenter
             y: root.cardTop
             width: root.cardWidth
             height: root.cardHeight
             visible: !root.form.state.hasResults
+            opacity: root.returnAnimation ? 0 : 1
 
             ScanPromptCard {
                 //: 与 Widgets 一致：未查找时按钮是“查找设备”（discoveryScan），
@@ -425,7 +545,7 @@ Item {
             width: resultsBox.width - 2 * root.innerMargin
             y: root.statusTop
             height: root.statusHeight
-            visible: root.statusHeight > 0
+            visible: root.statusHeight > 0 && !root.dealRunning
             text: root.form.state.scanning
                 ? (root.form.state.status.length > 0 ? root.form.state.status
                    : qsTr("正在查找设备 …"))
@@ -448,6 +568,9 @@ Item {
             y: root.actionsTop
             width: resultsBox.width - 2 * root.innerMargin
             height: root.actionRowHeight
+            //: Widgets 在发牌/翻牌期间把动作行与状态行一起藏起来，翻完最后一张才出现。
+            opacity: root.dealRunning ? 0 : 1
+            enabled: !root.dealRunning
 
             ActionPill {
                 id: selectAllPill
@@ -485,8 +608,43 @@ Item {
                 visible: root.form.state.hasResults
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                onClicked: root.form.request("clear")
+                onClicked: root.requestClear()
             }
         }
+    }
+
+    // ---- 发牌 / 收牌覆盖层：铺满页面，坐标与结果卡片同一套 ------------------
+    //: 等待牌堆走完一整轮（牌堆复原）才让挂起的扫描结论落位；与 Widgets 的
+    //: ``ScanWaitStack.cycle_finished`` 同一条时间轴。
+    Timer {
+        id: waitCycleTimer
+        interval: root.theme.motionWaitCycleMs
+        repeat: true
+        running: root.form.state.scanning
+        onTriggered: {
+            if (root.form.waitCycleFinished !== undefined)
+                root.form.waitCycleFinished();
+        }
+    }
+    CardDealPainted {
+        id: dealLayer
+        objectName: "discoveryDeal"
+        anchors.fill: parent
+        z: 20
+        visible: root.dealRunning || root.returnAnimation
+        onCardRevealed: function(index) {
+            const next = root.dealVisibleCards.slice();
+            next[index] = true;
+            root.dealVisibleCards = next;
+        }
+        onFinished: {
+            root.dealRunning = false;
+            root.dealVisibleCards = [];
+            root.returnAnimation = false;
+        }
+    }
+    //: 从排布页返回时结果还在：这是已有画面，不再重播一次发牌。
+    Component.onCompleted: {
+        root._hadResults = root.form.state.hasResults && !root.form.state.scanning;
     }
 }

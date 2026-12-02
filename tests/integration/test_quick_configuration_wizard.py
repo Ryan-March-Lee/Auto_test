@@ -88,6 +88,14 @@ class QuickWizardTests(unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(panel.is_interactive())
         self.assertEqual(page._quick_view.rowCount(), 2)
+        # QML 发牌覆盖层还在翻牌时动作行是藏起来的（与 Widgets 的 DEALING 一致）。
+        deal = quick_control(discovery, "discoveryDeal")
+        for _ in range(100):
+            if not deal.property("running"):
+                break
+            QTest.qWait(20)
+            self.app.processEvents()
+        self.assertFalse(deal.property("running"))
         click_quick_control(discovery, "discoverySelectAll")
         click_quick_control(discovery, "discoveryApply")
         self.app.processEvents()

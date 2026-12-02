@@ -127,6 +127,26 @@ class IndependentWizardTests(unittest.TestCase):
         click_quick_control(self.window, "discoveryScan")
         self.assertTrue(self.wizard.discovery.worker.wait(5000))
         self.app.processEvents()
+        self.wait_for_scan_results()
+
+    def wait_for_scan_results(self, timeout_ms=5000):
+        """扫描结论要等等待牌堆完整走完一轮才落位（与 Widgets 同一规则）。"""
+        self.assertTrue(
+            wait_for_quick(
+                lambda: not self.wizard.discovery.state["scanning"], timeout_ms
+            ),
+            "扫描结论在等待牌堆一轮结束后仍未落位",
+        )
+        deal = quick_control(self.window, "discoveryDeal")
+        if self.wizard.motionEnabled and self.wizard.discovery.dealCards:
+            self.assertTrue(
+                wait_for_quick(lambda: deal.property("running"), 2000),
+                "结果落位后没有开始发牌",
+            )
+            self.assertTrue(
+                wait_for_quick(lambda: not deal.property("running"), 3000),
+                "发牌动画没有在结果落位后结束",
+            )
 
     def test_new_session_resets_power_once_after_binding(self):
         self.click("welcomeWithoutDriver")
@@ -272,6 +292,7 @@ class IndependentWizardTests(unittest.TestCase):
             release.set()
             self.assertTrue(self.wizard.discovery.worker.wait(5000))
         self.app.processEvents()
+        self.wait_for_scan_results()
         self.assertEqual(self.wizard.discovery.rowCount(), 2)
         self.click("discoverySelectAll")
         self.click("discoveryApply")
@@ -279,6 +300,38 @@ class IndependentWizardTests(unittest.TestCase):
         bindings = self.wizard.coordinator.config["device_bindings"]["power_supplies"]
         self.assertEqual(set(bindings), {"DP8B1519", "DP8B0885"})
         self.assertEqual(bindings["DP8B1519"]["device_key"], "rigol technologies:dp8b214901519")
+
+    def test_discovery_waits_for_one_wait_cycle_then_deals_cards(self):
+        """扫描结论要等牌堆完整走完一轮，再从牌堆发牌；返回时反向收牌。"""
+        self.wizard.discovery.scanner_factory = two_supply_factory
+        self.click("welcomeWithoutDriver")
+        self.click("discoveryScan")
+        self.assertTrue(self.wizard.discovery.worker.wait(5000))
+        self.app.processEvents()
+        deal = quick_control(self.window, "discoveryDeal")
+        # 扫描线程已经结束，但牌堆还没复原：结论挂起，卡片与动作都还没进页面。
+        self.assertTrue(self.wizard.discovery.state["scanning"])
+        self.assertEqual(self.wizard.discovery.rowCount(), 0)
+        self.assertFalse(deal.property("running"))
+        self.assertTrue(
+            wait_for_quick(lambda: deal.property("running"), 4000),
+            "牌堆走完一轮后没有开始发牌",
+        )
+        self.assertEqual(deal.property("cardCount"), 2)
+        self.assertTrue(self.wizard.discovery.state["selectable"])
+        self.assertTrue(
+            wait_for_quick(lambda: not deal.property("running"), 3000),
+            "发牌动画没有在预期时间内结束",
+        )
+        key = self.wizard.discovery.dealCards[0]["key"]
+        self.assertEqual(quick_control(self.window, "discovered_" + key).opacity(), 1)
+        # 返回：先翻回背面再飞回牌堆；收牌期间“查找设备”卡面先藏着。
+        self.click("discoveryClear")
+        self.assertTrue(wait_for_quick(lambda: deal.property("running"), 1500))
+        self.assertEqual(self.wizard.discovery.rowCount(), 0)
+        self.assertEqual(quick_control(self.window, "discoveryScanStage").opacity(), 0)
+        self.assertTrue(wait_for_quick(lambda: not deal.property("running"), 2500))
+        self.assertEqual(quick_control(self.window, "discoveryScanStage").opacity(), 1)
 
     def test_return_invalidates_queued_scan_results(self):
         release = threading.Event()
@@ -308,6 +361,7 @@ class IndependentWizardTests(unittest.TestCase):
         click_quick_control(self.window, "discoveryScan")
         self.assertTrue(self.wizard.discovery.worker.wait(5000))
         self.app.processEvents()
+        self.wait_for_scan_results()
         self.click("discoverySelectAll")
         self.click("discoveryApply")
         # 卡片飞入排布页的 700ms 内电源卡不可拖动（与 Widgets 的过渡门禁一致）。
@@ -407,6 +461,7 @@ class IndependentWizardTests(unittest.TestCase):
         click_quick_control(self.window, "discoveryScan")
         self.assertTrue(self.wizard.discovery.worker.wait(5000))
         self.app.processEvents()
+        self.wait_for_scan_results()
         self.click("discoverySelectAll")
         self.click("discoveryApply")
         transition = quick_control(self.window, "wizardCardTransition")
@@ -1824,6 +1879,12 @@ class IndependentWizardTests(unittest.TestCase):
             with self.subTest(include_power=include_power):
                 if include_power:
                     self.click("discoverySelectAll")
+                    self.assertTrue(
+                        wait_for_quick(
+                            lambda: len(wizard.discovery.selectedCards) == 3, 2000
+                        ),
+                        "返回后发现页的全选没有重新选中电源",
+                    )
                 else:
                     for choice in wizard.discovery.selectedCards:
                         if choice["role"] == "power_supply":
@@ -1837,10 +1898,14 @@ class IndependentWizardTests(unittest.TestCase):
                     if card["role"] == "power_supply":
                         target_names[card["role"]] = "tray_" + card["supply"]
                 self.click("discoveryApply")
+                self.assertEqual(self.wizard.page, "rack")
+                QTest.qWait(50)
                 ends = {role: rect(name) for role, name in target_names.items()}
                 self.assertTrue(transition.property("running"))
                 self.assertEqual(animation_rects(), {role: (origins[role], ends[role]) for role in origins})
                 self.click("rackBack")
+                self.assertEqual(self.wizard.page, "discovery")
+                QTest.qWait(50)
                 self.assertTrue(wait_for_quick(lambda: transition.property("running")))
                 returned = {card["role"]: rect("discovered_" + card["key"]) for card in cards}
                 self.assertEqual(animation_rects(), {role: (ends[role], returned[role]) for role in origins})
@@ -1857,9 +1922,14 @@ class IndependentWizardTests(unittest.TestCase):
         self.click("rackNext")
         self.assertEqual(self.wizard.page, "power")
         self.assertTrue(transition.property("running"))
+        self.assertTrue(transition.property("powerMorph"))
+        morph = quick_control(self.window, "wizardPowerMorph")
+        self.assertTrue(morph.isVisible())
         QTest.qWait(100)
         self.assertGreater(transition.property("progress"), 0)
         self.assertLess(transition.property("progress"), 1)
+        self.assertAlmostEqual(morph.property("progress"),
+                               transition.property("progress"), places=3)
         self.click("powerBack")
         self.assertEqual(self.wizard.page, "rack")
         self.assertFalse(transition.property("running"))

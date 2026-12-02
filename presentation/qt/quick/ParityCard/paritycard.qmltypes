@@ -38,4 +38,23 @@ Module {
         prototype: "QQuickItem"
         Property { name: "elapsedMs"; type: "double" }
     }
+    Component {
+        name: "CardDealPainted"
+        exports: ["ParityCard/CardDealPainted 1.0"]
+        prototype: "QQuickItem"
+        Property { name: "running"; type: "bool"; isReadonly: true }
+        Property { name: "durationMs"; type: "double"; isReadonly: true }
+        Property { name: "elapsedMs"; type: "double"; isReadonly: true }
+        Property { name: "cardCount"; type: "int"; isReadonly: true }
+        Property { name: "cards"; type: "QVariantList"; isReadonly: true }
+        Signal { name: "cardRevealed"; Parameter { name: "index"; type: "int" } }
+        Signal { name: "finished" }
+    }
+    Component {
+        name: "PowerCardMorphPainted"
+        exports: ["ParityCard/PowerCardMorphPainted 1.0"]
+        prototype: "QQuickItem"
+        Property { name: "progress"; type: "double" }
+        Property { name: "cards"; type: "QVariantList" }
+    }
 }

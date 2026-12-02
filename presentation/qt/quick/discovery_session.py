@@ -2,12 +2,15 @@
 
 from PySide6.QtCore import Property, QUrl, Slot
 
+from time import monotonic
+
 from ..device_cards import device_code, instrument_picture_path
 from ..instrument_discovery_panel import (
     DEMO_SUBNET, SCAN_MODE_CHOICES, SCAN_MODE_SIMULATED, DiscoveryWorker,
     card_model, card_status_text, device_applicable, order_devices_for_cards, role_label,
     subnet_from_address,
 )
+from ..scan_card import WAIT_CYCLE_MS
 from .discovery import DeviceListModel
 
 
@@ -25,6 +28,12 @@ class DiscoverySession(DeviceListModel):
         self._devices = {}
         self._selected = set()
         self._simulated = True
+        #: 扫描结论先挂在这里，等等待牌堆至少完整走完一轮再换进结果区：与 Widgets 的
+        #: ``WAIT_FOR_FULL_CYCLE`` 同一条产品规则，发牌不会从半开的扇形里突然开始。
+        self._pending_result = None
+        self._wait_cycle_seen = False
+        self._scan_started = 0.0
+        self._scan_mode = SCAN_MODE_SIMULATED
 
     def discovery_state(self):
         applicable = self._applicable_keys()
@@ -71,6 +80,9 @@ class DiscoverySession(DeviceListModel):
         self._devices.clear()
         self._selected.clear()
         self._status = ""
+        self._pending_result = None
+        self._wait_cycle_seen = False
+        self._scan_started = 0.0
         self.cancel()
         self.replace_rows([])
 
@@ -85,6 +97,20 @@ class DiscoverySession(DeviceListModel):
         if worker is not None and not worker.wait(3000):
             return False
         return True
+
+    @Property("QVariantList", notify=DeviceListModel.changed)
+    def dealCards(self):
+        """发牌画面要用的卡片事实：与 ``DeviceDiscovery.qml`` 的卡片委托同源。"""
+        cards = []
+        for row in self._rows:
+            key, code, description, address, status, detail, picture, selectable, selected = row
+            model, _, role = description.partition(" · ")
+            cards.append({
+                "key": key, "code": code, "model": model, "role": role,
+                "address": address, "status": status, "detail": detail,
+                "picture": picture, "selected": selected, "selectable": selectable,
+            })
+        return cards
 
     @Slot(str)
     def editSubnet(self, text):
@@ -141,6 +167,10 @@ class DiscoverySession(DeviceListModel):
         worker.finished.connect(self._finished)
         self.worker = worker
         self._visible_scan = True
+        self._scan_mode = mode
+        self._scan_started = monotonic()
+        self._pending_result = None
+        self._wait_cycle_seen = False
         #: 扫描期间状态行写的是“正在查找设备 … 192.168.1.0/24”，与 Widgets 的
         #: ``LOADING_TEXT`` 加上本次网段一模一样：两端在等待牌堆下面看到的是同一句话。
         self._status = f"正在查找设备 … {self._subnet.strip()}"
@@ -168,9 +198,40 @@ class DiscoverySession(DeviceListModel):
         if not self._current():
             return
         if self.worker.cancel_event.is_set():
+            self._pending_result = None
             self._set_outcome("扫描已取消")
             return
-        self._simulated = getattr(result, "mode", self.worker.mode) == SCAN_MODE_SIMULATED
+        # 先挂起结论：等待牌堆至少完整走完一轮再换进结果区（与 Widgets 同一条规则）。
+        self._pending_result = result
+        self._maybe_finish_scan()
+
+    @Slot()
+    def waitCycleFinished(self):
+        """等待牌堆一整轮走完（牌堆复原）：这时才允许把挂起的结论换进页面。"""
+        self._wait_cycle_seen = True
+        self._maybe_finish_scan()
+
+    @Slot()
+    def finishPendingScan(self):
+        """动效关闭或页面离开：不再等牌堆周期，结论立即落位。"""
+        self._wait_cycle_seen = True
+        self._maybe_finish_scan()
+
+    def _maybe_finish_scan(self):
+        result = self._pending_result
+        if result is None:
+            return
+        elapsed = monotonic() - self._scan_started
+        # 动效关闭时与 ``quick_view`` 一样不等周期；扫描本身已经超过一轮也直接落位。
+        if (self.wizard.motionEnabled and not self._wait_cycle_seen
+                and elapsed < WAIT_CYCLE_MS / 1000.0):
+            return
+        self._pending_result = None
+        self._apply_result(result)
+
+    def _apply_result(self, result):
+        self._simulated = getattr(result, "mode", self._scan_mode) == SCAN_MODE_SIMULATED
+        self._devices.clear()
         for device in order_devices_for_cards(result.devices):
             identity = device.identity.device_key if device.identity is not None else ""
             key = f"{self._generation}:{identity}:{device.ip}:{device.port}"
@@ -183,11 +244,13 @@ class DiscoverySession(DeviceListModel):
     @Slot(str)
     def _failed(self, message):
         if self._current():
+            self._pending_result = None
             self._set_outcome(message)
 
     @Slot()
     def _cancelled(self):
         if self._current():
+            self._pending_result = None
             self._set_outcome("扫描已取消")
 
     @Slot()
@@ -195,7 +258,9 @@ class DiscoverySession(DeviceListModel):
         worker = self.sender()
         if worker is self.worker:
             self.worker = None
-            self._visible_scan = False
+            # 结论还在等牌堆走完一轮时，牌堆必须继续转；落位那一步会把扫描状态收回。
+            if self._pending_result is None:
+                self._visible_scan = False
             self.changed.emit()
         worker.deleteLater()
 

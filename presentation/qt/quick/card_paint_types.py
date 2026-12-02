@@ -31,13 +31,37 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Property, QPointF, QRectF, QSize, Qt, QUrl
+from PySide6.QtCore import (
+    Property,
+    QElapsedTimer,
+    QPointF,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+    Slot,
+)
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtQml import qmlRegisterType
 from PySide6.QtQuick import QQuickPaintedItem
 
-from ..card_assets import render_card_front
+from ..card_assets import CardAsset, render_card_asset, render_card_front
+from ..card_deal_animation import (
+    DEAL_FRAME_MS,
+    DIRECTION_DEAL,
+    DIRECTION_RETURN,
+    CardDealItem,
+    DealScene,
+)
 from ..device_cards import CARD_HEIGHT, CARD_WIDTH, InstrumentCardData
+from ..power_card import (
+    PowerChannelData,
+    PowerSupplyCardData,
+    render_power_card,
+)
+from ..power_card_morph import PowerCardMorphItem, paint_power_card_morph
 from ..scan_card import (
     CARD_TEXT,
     WAIT_CYCLE_MS,
@@ -593,6 +617,436 @@ class WaitDeckPainted(QQuickPaintedItem):
         painter.restore()
 
 
+class CardDealPainted(QQuickPaintedItem):
+    """QML 里的发牌 / 收牌画面：与 Widgets 的 ``CardDealAnimation`` 同一份绘制。
+
+    QML 侧只递两样东西：卡片事实（与卡片委托同源）和它们在覆盖层里的落点；牌背、
+    正面、弧线、翻面与粒子都交给 :class:`presentation.qt.card_deal_animation.DealScene`
+    画。时间轴由这个绘制项自己推进（16ms），翻到哪一张就发 ``cardRevealed(index)``，
+    让 QML 把对应的真实卡片恢复显示；整段播完发 ``finished()``。
+
+    这里不访问窗口：屏幕像素比只在 ``windowChanged`` 时问一次屏幕，绘制期间只贴
+    已经渲染好的位图（与 ``CardFrontPainted`` 的约束相同）。
+    """
+
+    cardRevealed = Signal(int)
+    finished = Signal()
+    runningChanged = Signal()
+
+    def __init__(self, parent=None) -> None:  # noqa: ANN001 - QML 构造
+        super().__init__(parent)
+        self._items: list[CardDealItem] = []
+        self._records: list[dict] = []
+        self._revealed: list[bool] = []
+        self._deck = QPointF()
+        self._deck_extent: tuple[float, float] | None = None
+        self._direction = DIRECTION_DEAL
+        self._elapsed = 0.0
+        self._duration = 0.0
+        self._running = False
+        self._ratio = 1.0
+        self._clock = QElapsedTimer()
+        self._timer = QTimer(self)
+        self._timer.setInterval(DEAL_FRAME_MS)
+        self._timer.timeout.connect(self._advance)
+        self.setAntialiasing(True)
+        self.setOpaquePainting(False)
+        self.widthChanged.connect(self.update)
+        self.heightChanged.connect(self.update)
+        self.windowChanged.connect(self._on_window_changed)
+
+    # ---- 对外状态 ---------------------------------------------------------
+
+    @Property(bool, notify=runningChanged)
+    def running(self) -> bool:
+        return self._running
+
+    @Property(float, constant=True)
+    def durationMs(self) -> float:
+        return self._duration
+
+    @Property(float, constant=True)
+    def elapsedMs(self) -> float:
+        return self._elapsed
+
+    @Property(int, constant=True)
+    def cardCount(self) -> int:
+        return len(self._items)
+
+    @Property("QVariantList", constant=True)
+    def cards(self) -> list:
+        return list(self._records)
+
+    # ---- 启动 / 收尾 ------------------------------------------------------
+
+    @Slot("QVariantList", float, float)
+    def start(self, records, deck_x: float, deck_y: float) -> None:
+        self._begin(records, deck_x, deck_y, DIRECTION_DEAL)
+
+    @Slot("QVariantList", float, float, float, float)
+    def startReturn(
+        self, records, deck_x: float, deck_y: float, deck_width: float, deck_height: float
+    ) -> None:
+        self._begin(
+            records, deck_x, deck_y, DIRECTION_RETURN,
+            deck_extent=(float(deck_width), float(deck_height)),
+        )
+
+    def _begin(
+        self, records, deck_x: float, deck_y: float, direction: str, *,
+        deck_extent: tuple[float, float] | None = None,
+    ) -> None:
+        self._reset()
+        records = list(records or [])
+        if not records:
+            self.finished.emit()
+            return
+        ratio = _screen_ratio()
+        self._ratio = ratio
+        items: list[CardDealItem] = []
+        kept: list[dict] = []
+        for index, record in enumerate(records):
+            record = dict(record)
+            target = QRectF(
+                float(record.get("x", 0.0)),
+                float(record.get("y", 0.0)),
+                float(record.get("width", 0.0)),
+                float(record.get("height", 0.0)),
+            )
+            if target.width() < 1.0 or target.height() < 1.0:
+                continue
+            asset = _record_asset(
+                record,
+                max(1, int(round(target.width()))),
+                max(1, int(round(target.height()))),
+                ratio,
+            )
+            items.append(CardDealItem(asset=asset, target_rect=target, index=index))
+            kept.append(record)
+        if not items:
+            self.finished.emit()
+            return
+        self._items = items
+        self._records = kept
+        self._revealed = [False] * len(items)
+        self._deck = QPointF(float(deck_x), float(deck_y))
+        self._deck_extent = deck_extent
+        self._direction = direction
+        self._elapsed = 0.0
+        self._duration = self._scene().duration_ms()
+        self._clock.start()
+        self._timer.start()
+        self._set_running(True)
+        self.update()
+
+    @Slot()
+    def finishNow(self) -> None:
+        """立即落到终态：发牌方向把每张牌交回页面。"""
+        if not self._items:
+            return
+        self._elapsed = self._duration
+        if self._direction != DIRECTION_RETURN:
+            self._reveal_all()
+        self._stop()
+        self.update()
+        self.finished.emit()
+
+    @Slot()
+    def cancel(self) -> None:
+        """中断：停表并清空，不发 ``finished``（调用方自己决定下一步）。"""
+        self._reset()
+        self.update()
+
+    def _reset(self) -> None:
+        self._timer.stop()
+        self._items = []
+        self._records = []
+        self._revealed = []
+        self._deck_extent = None
+        self._direction = DIRECTION_DEAL
+        self._elapsed = 0.0
+        self._duration = 0.0
+        self._set_running(False)
+
+    def _stop(self) -> None:
+        self._timer.stop()
+        self._set_running(False)
+
+    def _set_running(self, running: bool) -> None:
+        running = bool(running)
+        if running != self._running:
+            self._running = running
+            self.runningChanged.emit()
+
+    def _advance(self) -> None:
+        if not self._items or not self._timer.isActive():
+            return
+        total = self._duration
+        self._elapsed = float(min(total, self._clock.elapsed()))
+        if self._direction != DIRECTION_RETURN:
+            for index in range(len(self._items)):
+                if not self._revealed[index] and self.flipProgress(index) >= 1.0:
+                    self._revealed[index] = True
+                    self.cardRevealed.emit(int(self._items[index].index))
+        self.update()
+        if self._elapsed >= total:
+            self._stop()
+            if self._direction != DIRECTION_RETURN:
+                self._reveal_all()
+            self.update()
+            self.finished.emit()
+
+    def _reveal_all(self) -> None:
+        for index in range(len(self._items)):
+            if self._revealed[index]:
+                continue
+            self._revealed[index] = True
+            self.cardRevealed.emit(int(self._items[index].index))
+
+    # ---- 时间查询（测试与截图工具用） -------------------------------------
+
+    def _scene(self) -> DealScene:
+        return DealScene(
+            self._items,
+            deck=self._deck,
+            elapsed=self._elapsed,
+            direction=self._direction,
+            revealed=self._revealed,
+            deck_extent=self._deck_extent,
+            device_pixel_ratio=self._ratio,
+            bounds=QRectF(self.contentsBoundingRect()),
+        )
+
+    @Slot(int, result=float)
+    def flipProgress(self, index: int) -> float:
+        return self._scene().flip_progress(index)
+
+    @Slot(int, result="QVariantMap")
+    def targetRect(self, index: int) -> dict:
+        rect = self._scene()._target_rect(index)
+        return {"x": rect.x(), "y": rect.y(), "width": rect.width(), "height": rect.height()}
+
+    @Slot(float)
+    def freeze(self, elapsed_ms: float) -> None:
+        """把画面停在某一刻（截图与关键帧对照用）；不改变运行中的牌状态。"""
+        self._timer.stop()
+        self._elapsed = max(0.0, min(self._duration, float(elapsed_ms)))
+        self.update()
+
+    # ---- 绘制 -------------------------------------------------------------
+
+    def _on_window_changed(self) -> None:
+        ratio = _screen_ratio()
+        if ratio != self._ratio:
+            self._ratio = ratio
+            self.update()
+
+    def paint(self, painter: QPainter) -> None:
+        if not self._items:
+            return
+        self._scene().paint(painter)
+
+
+def _record_picture_path(record: dict):
+    picture = record.get("picture")
+    if isinstance(picture, QUrl):
+        local = picture.toLocalFile()
+    elif picture:
+        local = QUrl(str(picture)).toLocalFile()
+    else:
+        local = ""
+    return Path(local) if local else None
+
+
+def _record_asset(record: dict, width: int, height: int, ratio: float) -> CardAsset:
+    """一张卡片事实 → 与真实卡片同源的动画资产（正面 + 绿色牌背）。"""
+    code = str(record.get("code") or record.get("label") or "")
+    data = InstrumentCardData(
+        heading=code,
+        code=code,
+        model=str(record.get("model") or ""),
+        role=str(record.get("role") or ""),
+        address=str(record.get("address") or ""),
+        status=str(record.get("status") or ""),
+        checked=bool(record.get("selected", False)),
+        checkable=bool(record.get("selectable", True)),
+        picture_path=_record_picture_path(record),
+    )
+    return render_card_asset(
+        data, width=width, height=height, device_pixel_ratio=ratio
+    )
+
+
+class PowerCardMorphPainted(QQuickPaintedItem):
+    """电源排布 → 电源配置的卡片展开：与 Widgets 的 ``PowerCardMorphOverlay`` 同一份画法。
+
+    ``cards`` 每项带 ``from`` / ``to``（覆盖层坐标）、``label`` 与 ``device``（与
+    QML 卡片同一份通道事实）。起点是排布页里那张 170×80 的电源格位，终点是电源
+    配置页里 440×186 的通道卡片；绘制由 :func:`paint_power_card_morph` 完成——
+    前半段淡出格位、同时把真实卡面按同一矩形拉开，后半段画布底色淡出。页面上不会
+    再出现一块与真实卡片无关的白底占位。
+
+    真正的卡面在 ``cards`` 变化时用 :func:`presentation.qt.power_card.render_power_card`
+    渲染一次；``progress`` 只负责插值，绘制期间不建位图、不读窗口。
+    """
+
+    progressChanged = Signal()
+    cardsChanged = Signal()
+
+    def __init__(self, parent=None) -> None:  # noqa: ANN001 - QML 构造
+        super().__init__(parent)
+        self._progress = 0.0
+        self._cards: list[dict] = []
+        self._items: list[PowerCardMorphItem] = []
+        self._ratio = 1.0
+        self.setAntialiasing(True)
+        self.setOpaquePainting(False)
+        self.widthChanged.connect(self.update)
+        self.heightChanged.connect(self.update)
+        self.windowChanged.connect(self._on_window_changed)
+
+    @Property(float, notify=progressChanged)
+    def progress(self) -> float:
+        return self._progress
+
+    @progress.setter
+    def progress(self, value: float) -> None:
+        value = max(0.0, min(1.0, float(value)))
+        if value != self._progress:
+            self._progress = value
+            self.progressChanged.emit()
+            self.update()
+
+    @Property("QVariantList", notify=cardsChanged)
+    def cards(self) -> list:
+        return list(self._cards)
+
+    @cards.setter
+    def cards(self, value) -> None:
+        self._cards = [_as_mapping(item) for item in (value or [])]
+        self._ratio = _screen_ratio()
+        self._items = self._build_items(self._cards, self._ratio)
+        self.cardsChanged.emit()
+        self.update()
+
+    def _on_window_changed(self) -> None:
+        ratio = _screen_ratio()
+        if ratio != self._ratio:
+            self._ratio = ratio
+            self._items = self._build_items(self._cards, ratio)
+            self.update()
+
+    @staticmethod
+    def _build_items(cards: list[dict], ratio: float) -> list[PowerCardMorphItem]:
+        items: list[PowerCardMorphItem] = []
+        for record in cards:
+            start = _rect_from(record.get("from"))
+            target = _rect_from(record.get("to"))
+            if start.isEmpty() or target.isEmpty():
+                continue
+            data = _power_card_data(record)
+            items.append(
+                PowerCardMorphItem(
+                    supply_id=str(record.get("supply") or ""),
+                    code=str(record.get("label") or record.get("supply") or ""),
+                    start=start,
+                    target=target,
+                    pixmap=render_power_card(data, device_pixel_ratio=ratio),
+                )
+            )
+        return items
+
+    def paint(self, painter: QPainter) -> None:
+        if not self._items:
+            return
+        paint_power_card_morph(
+            painter, self._items, self._progress, QRectF(self.contentsBoundingRect())
+        )
+
+
+def _as_mapping(value) -> dict:
+    """QML 的 JS 对象 / QVariantMap 统一成普通 dict。"""
+    if value is None:
+        return {}
+    if hasattr(value, "toVariant"):
+        value = value.toVariant()
+    if isinstance(value, dict):
+        return dict(value)
+    try:
+        return {str(key): value[key] for key in value.keys()}
+    except AttributeError:
+        return {}
+
+
+def _rect_from(value) -> QRectF:
+    """QML ``Qt.rect`` / ``QRectF`` / 映射统一成 QRectF。"""
+    if isinstance(value, QRectF):
+        return QRectF(value)
+    if hasattr(value, "toVariant"):
+        value = value.toVariant()
+    if isinstance(value, dict):
+        return QRectF(
+            float(value.get("x", 0.0)),
+            float(value.get("y", 0.0)),
+            float(value.get("width", 0.0)),
+            float(value.get("height", 0.0)),
+        )
+    try:
+        return QRectF(
+            float(value.x()), float(value.y()),
+            float(value.width()), float(value.height()),
+        )
+    except (AttributeError, TypeError, ValueError):
+        return QRectF()
+
+
+def _number(value, fallback: float = 0.0) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if not (number == number) or number in (float("inf"), float("-inf")):
+        return fallback
+    return max(0.0, number)
+
+
+def _power_card_data(record: dict) -> PowerSupplyCardData:
+    """QML 的卡片事实 → 与真实卡片同源的通道数据（卡面用于展开动画）。"""
+    device = _as_mapping(record.get("device"))
+    channels = _as_mapping(device.get("channels"))
+    built: list[PowerChannelData] = []
+    for name in ("CH1", "CH2"):
+        channel = _as_mapping(channels.get(name))
+        mode = str(channel.get("mode") or "off")
+        if mode not in ("off", "dut", "driver"):
+            mode = "off"
+        orders = channel.get("orders") or []
+        try:
+            order = int(channel.get("order", -1))
+        except (TypeError, ValueError):
+            order = -1
+        order = max(-1, min(order, len(orders) - 1)) if orders else -1
+        built.append(
+            PowerChannelData(
+                channel=name,
+                enabled=mode != "off",
+                mode=mode,
+                voltage_set=_number(channel.get("voltage")),
+                current_set=_number(channel.get("current")),
+                voltage_protection_enabled=bool(channel.get("voltageProtection", False)),
+                current_protection_enabled=bool(channel.get("currentProtection", False)),
+                efficiency_calibration_enabled=bool(channel.get("calibration", False)),
+                power_order=(order + 1) if order >= 0 else None,
+                power_order_count=len(orders),
+                power_delay_s=min(_number(channel.get("power_on_delay"), 2.0), 60.0),
+            )
+        )
+    return PowerSupplyCardData(
+        code=str(record.get("label") or record.get("supply") or ""),
+        channels=tuple(built),
+    )
+
+
 def register_card_types() -> None:
     """把卡片、投影、“查找设备”卡面与等待牌堆注册给 QML；已注册过时什么也不做。"""
     global _card_registered
@@ -602,4 +1056,6 @@ def register_card_types() -> None:
     qmlRegisterType(CardShadowPainted, CARD_URI, 1, 0, "CardShadowPainted")
     qmlRegisterType(ScanCardPainted, CARD_URI, 1, 0, "ScanCardPainted")
     qmlRegisterType(WaitDeckPainted, CARD_URI, 1, 0, "WaitDeckPainted")
+    qmlRegisterType(CardDealPainted, CARD_URI, 1, 0, "CardDealPainted")
+    qmlRegisterType(PowerCardMorphPainted, CARD_URI, 1, 0, "PowerCardMorphPainted")
     _card_registered = True

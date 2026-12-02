@@ -31,6 +31,13 @@ Item {
     //: 显示哪张真实卡片。返回时反过来先翻回背面、再飞回牌堆。
     property bool dealRunning: false
     property bool returnAnimation: false
+    //: 发牌真正开始前的“等版面”状态：正常路径下委托随模型重置同步就位，发牌在结果
+    //: 落位的同一轮事件里就接管；只有委托还没建好时 ``scheduleDeal`` 才会等一两次
+    //: ``Qt.callLater``。这段等待也按“发牌中”处理——真实卡片、状态行与动作行先藏
+    //: 起来，否则结果落位后的第一帧会先画出完整结果画面，下一次事件循环才被发牌
+    //: 覆盖（首次进入时卡片委托与位图要现建，这一帧很长，看上去就是“发完牌的画面
+    //: 闪一下又回到发牌”）。
+    property bool dealPending: false
     property var dealVisibleCards: []
     property bool _hadResults: false
     property int _dealGeneration: 0
@@ -134,13 +141,19 @@ Item {
         : root.statusTop + (root.statusHeight > 0
                             ? root.statusHeight + root.innerSpacing : 0)
 
-    function cardRect(key, destination) {
+    function cardItem(key) {
         for (let i = 0; i < cardRepeater.count; ++i) {
             const item = cardRepeater.itemAt(i);
             if (item && item.objectName === "discovered_" + key)
-                return item.mapToItem(destination,
-                                      Qt.rect(0, 0, item.width, item.height));
+                return item;
         }
+        return null;
+    }
+    function cardRect(key, destination) {
+        const item = root.cardItem(key);
+        if (item)
+            return item.mapToItem(destination,
+                                  Qt.rect(0, 0, item.width, item.height));
         return Qt.rect(root.width / 2 - root.cardWidth / 2,
                        root.resultsTop + root.cardTop, root.cardWidth, root.cardHeight);
     }
@@ -167,10 +180,28 @@ Item {
         return scanStage.mapToItem(dealLayer, scanStage.width / 2,
                                    scanStage.height / 2);
     }
+    //: 卡片委托是否已经按最终版面就位：模型重置时 Repeater 会同步建好委托并算好
+    //: 每张卡的矩形，``dealCards`` 里的每个 key 都能在这里找到对应的委托。
+    function dealLayoutReady() {
+        const cards = root.form.dealCards ?? [];
+        if (cards.length === 0)
+            return false;
+        for (let i = 0; i < cards.length; ++i) {
+            if (root.cardItem(cards[i].key) === null)
+                return false;
+        }
+        return true;
+    }
     function scheduleDeal() {
         if (!root.motionEnabled)
             return;
         const generation = ++root._dealGeneration;
+        //: 委托就位时（正常路径：``_rows`` 与 ``dealCards`` 同一次模型重置）这一轮
+        //: 就接管发牌，结果落位的同一帧里覆盖层已经在画牌堆，真实卡片不会露出。
+        if (root.dealLayoutReady()) {
+            root.beginDeal();
+            return;
+        }
         Qt.callLater(function() {
             if (generation !== root._dealGeneration || !root.motionEnabled)
                 return;
@@ -185,13 +216,18 @@ Item {
         });
     }
     function beginDeal() {
-        if (!root.motionEnabled || root.dealRunning || root.returnAnimation)
+        if (!root.motionEnabled || root.dealRunning || root.returnAnimation) {
+            root.dealPending = false;
             return;
+        }
         const records = root.dealRecords();
-        if (records.length === 0)
+        if (records.length === 0) {
+            root.dealPending = false;
             return;
+        }
         const centre = root.stageCentre();
         root.dealVisibleCards = [];
+        root.dealPending = false;
         root.dealRunning = true;
         dealLayer.start(records, centre.x, centre.y);
     }
@@ -199,15 +235,22 @@ Item {
         const hasResults = root.form.state.hasResults && !root.form.state.scanning;
         if (hasResults && !root._hadResults) {
             root._hadResults = true;
+            //: 同一轮事件里先把真实卡片藏起来：即使发牌要等委托就位（``dealPending``），
+            //: 结果落位后的第一帧也不会闪出完整结果画面。
+            if (root.motionEnabled && (root.form.dealCards ?? []).length > 0) {
+                root.dealVisibleCards = [];
+                root.dealPending = true;
+            }
             root.scheduleDeal();
         } else if (!root.form.state.hasResults) {
             root._hadResults = false;
+            root.dealPending = false;
         }
     }
     function cardOpacity(index) {
         if (!root.form.state.hasResults || root.form.state.scanning)
             return 0;
-        if (root.dealRunning)
+        if (root.dealPending || root.dealRunning)
             return root.dealVisibleCards[index] ? 1 : 0;
         return 1;
     }
@@ -240,6 +283,7 @@ Item {
             dealLayer.cancel();
         }
         root.dealVisibleCards = [];
+        root.dealPending = false;
         root.returnAnimation = false;
     }
     onMotionEnabledChanged: {
@@ -468,6 +512,7 @@ Item {
                         selectable: cardWrapper.selectable
                         cardEnabled: root.form.state.editable
                             && !root.form.state.scanning && !root.dealRunning
+                            && !root.dealPending
                         onActivated: root.form.select(cardWrapper.key,
                                                       !cardWrapper.selected)
                     }
@@ -546,6 +591,7 @@ Item {
             y: root.statusTop
             height: root.statusHeight
             visible: root.statusHeight > 0 && !root.dealRunning
+                && !root.dealPending
             text: root.form.state.scanning
                 ? (root.form.state.status.length > 0 ? root.form.state.status
                    : qsTr("正在查找设备 …"))
@@ -569,8 +615,8 @@ Item {
             width: resultsBox.width - 2 * root.innerMargin
             height: root.actionRowHeight
             //: Widgets 在发牌/翻牌期间把动作行与状态行一起藏起来，翻完最后一张才出现。
-            opacity: root.dealRunning ? 0 : 1
-            enabled: !root.dealRunning
+            opacity: root.dealRunning || root.dealPending ? 0 : 1
+            enabled: !root.dealRunning && !root.dealPending
 
             ActionPill {
                 id: selectAllPill

@@ -55,6 +55,13 @@ class NumericTextField(QLineEdit):
     def decimals(self) -> int:
         return self._decimals
 
+    def setMaximum(self, maximum) -> None:
+        """更新可输入上限，不改写当前值；超限的已填值交由表单校验提示。"""
+        self._maximum = float(maximum)
+        self.setValidator(
+            QDoubleValidator(self._minimum, self._maximum, self._decimals, self)
+        )
+
     def value(self) -> float:
         return self._value
 

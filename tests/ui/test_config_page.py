@@ -300,12 +300,25 @@ class ConfigurationPageTests(unittest.TestCase):
         page = self.make_page()
         page.max_input_power.setValue(3.0)
         row = page.power_scan_plan_rows[0]
-        row.set_values(-38.0, 1.0, 10.0)
+        row.set_values(-38.0, 1.0, 3.0)
 
-        self.assertIn("受 DUT 最大输入 3 dBm 限制", row.preview.text())
-        self.assertIn("止于 3 dBm", row.preview.text())
+        self.assertEqual(row.stop_power.maximum(), 3.0)
         self.assertIn("42 个目标点", page.power_scan_summary.text())
-        self.assertIn("受 DUT 最大输入 3 dBm 截断", page.power_scan_summary.text())
+
+    def test_power_plan_input_maximum_tracks_dut_max_input_power(self):
+        page = self.make_page()
+        row = page.power_scan_plan_rows[0]
+
+        page.max_input_power.setValue(30.0)
+        self.assertEqual(row.stop_power.maximum(), 30.0)
+        row.stop_power.setText("30")
+        self.assertTrue(row.stop_power.has_valid_number())
+        self.assertEqual(row.stop_power.value(), 30.0)
+
+        page.max_input_power.setValue(25.0)
+        self.assertEqual(row.stop_power.maximum(), 25.0)
+        row.stop_power.setText("30")
+        self.assertFalse(row.stop_power.has_valid_number())
 
     def test_power_scan_summary_counts_the_merged_grid_once(self):
         page = self.make_page()

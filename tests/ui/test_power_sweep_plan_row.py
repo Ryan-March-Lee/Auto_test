@@ -66,6 +66,14 @@ class PowerSweepPlanRowTests(unittest.TestCase):
             (row.step.minimum(), row.step.maximum()), POWER_STEP_RANGE_DB
         )
 
+    def test_dut_input_power_plan_accepts_30_dbm(self):
+        row = self.make_row()
+
+        row.stop_power.setText("30")
+
+        self.assertTrue(row.stop_power.has_valid_number())
+        self.assertEqual(row.stop_power.value(), 30.0)
+
     def test_value_changes_emit_one_notification(self):
         row = self.make_row()
         changes = []

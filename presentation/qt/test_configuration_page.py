@@ -576,6 +576,7 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
             number=len(self.power_scan_plan_rows) + 1,
             parent=self.power_scan_plan_container,
         )
+        self._update_power_scan_input_limits_for_row(row)
         row.remove_requested.connect(self.remove_power_scan_plan)
         row.values_changed.connect(self._refresh_power_scan_previews)
         for field in (row.start_power, row.step, row.stop_power):
@@ -640,6 +641,19 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         self.power_scan_summary.setToolTip(summary_tooltip)
         if self.power_scan_summary.property("tone") != summary_tone:
             set_tone(self.power_scan_summary, summary_tone)
+
+    def _update_power_scan_input_limits(self, maximum: float | None = None) -> None:
+        """扫描计划的DUT输入功率字段上限始终跟随DUT最大输入功率。"""
+        limit = self.max_input_power.value() if maximum is None else float(maximum)
+        for row in self.power_scan_plan_rows:
+            self._update_power_scan_input_limits_for_row(row, limit)
+
+    def _update_power_scan_input_limits_for_row(
+        self, row: PowerSweepPlanRow, maximum: float | None = None
+    ) -> None:
+        limit = self.max_input_power.value() if maximum is None else float(maximum)
+        row.start_power.setMaximum(limit)
+        row.stop_power.setMaximum(limit)
 
     #: 单行兼容读数：仍指向第一段计划，供尚未迁移到行列表的调用方与测试使用。
     @property
@@ -780,6 +794,7 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         self.add_power_scan_plan_btn.clicked.connect(self.add_power_scan_plan)
         self.rebuild_power_scan_plan_btn.clicked.connect(self.rebuild_power_scan_plans)
         self.max_input_power.valueChanged.connect(self._refresh_power_scan_previews)
+        self.max_input_power.valueChanged.connect(self._update_power_scan_input_limits)
         for widget in (self.freq_start, self.freq_stop, self.freq_step):
             widget.valueChanged.connect(self._on_frequency_changed)
         self.freq_extra.textChanged.connect(self._on_frequency_changed)

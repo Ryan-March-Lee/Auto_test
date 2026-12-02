@@ -77,6 +77,7 @@ class TestEditSession(QObject):
     def apply_power_scan_plans(self, source):
         values, error = power_scan_plan_values(source)
         self.power_scan_plan_rows = [ScanRow(value) for value in values]
+        self._update_power_scan_input_limits()
         self.power_scan_import_error = error
         return error
 
@@ -259,7 +260,17 @@ class TestEditSession(QObject):
             if key.startswith("freq_"):
                 self.frequency_import_error = None
             field.setText(text)
+            if key == "max_input_power":
+                self._update_power_scan_input_limits()
             self._edited()
+
+    def _update_power_scan_input_limits(self):
+        maximum = self.max_input_power.number()
+        if maximum is None:
+            return
+        for row in self.power_scan_plan_rows:
+            row.start_power.setMaximum(maximum)
+            row.stop_power.setMaximum(maximum)
 
     @Slot(str, int)
     def choose(self, key, index):
@@ -274,7 +285,12 @@ class TestEditSession(QObject):
             return
         if action == "add":
             _, step, stop = self.power_scan_plan_rows[-1].values()
-            self.power_scan_plan_rows.append(ScanRow((stop, step, stop)))
+            row = ScanRow((stop, step, stop))
+            maximum = self.max_input_power.number()
+            if maximum is not None:
+                row.start_power.setMaximum(maximum)
+                row.stop_power.setMaximum(maximum)
+            self.power_scan_plan_rows.append(row)
         elif action == "remove" and self.scanCount > 1 and 0 <= index < self.scanCount:
             self.power_scan_plan_rows.pop(index)
         elif action == "rebuild":

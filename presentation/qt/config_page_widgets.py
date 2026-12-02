@@ -18,7 +18,7 @@ _NUMBER_FIELD_MAXIMUM_WIDTH = 140
 #:
 #: 功率计划行与配置页原有的单计划控件共用这一份取值，范围只改一处；控件只提供输入
 #: 体验（钳制与显示精度），DUT 上限等业务上限仍由上层校验。
-POWER_RANGE_DBM = (-50.0, 20.0)
+POWER_RANGE_DBM = (-50.0, 50.0)
 POWER_STEP_RANGE_DB = (0.1, 5.0)
 
 

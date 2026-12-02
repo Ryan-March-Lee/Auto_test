@@ -693,6 +693,38 @@ class DriverMappingRunStageTests(unittest.TestCase):
         self.assertEqual(self._stage_result_files(), [])
         self.assertFalse((layout.run_directory / DRIVER_MAPPING_INPUT_PATH).exists())
 
+    def test_search_failure_saves_probe_diagnostics_without_formal_result(self):
+        layout = self._create_run()
+        self._complete_cable_loss()
+
+        class FlatOutputInstrument(_Instrument):
+            signal_gen = object()
+
+            def measure_power_with_average(self):
+                self.measured += 1
+                return -50.0
+
+        use_case = DriverPowerMappingUseCase(
+            self._request(instrument=FlatOutputInstrument()), sleep_fn=lambda _: None
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "无有效进展"):
+            use_case.measure_all_frequencies()
+
+        diagnostics_path = (
+            layout.run_directory / "results/driver_mapping_diagnostics.json"
+        )
+        self.assertTrue(diagnostics_path.is_file())
+        diagnostics = json.loads(diagnostics_path.read_text(encoding="utf-8"))
+        self.assertEqual(diagnostics["frequency_ghz"], 1.0)
+        self.assertEqual(diagnostics["target_dbm"], -20.0)
+        self.assertGreaterEqual(len(diagnostics["probes"]), 2)
+        self.assertEqual(diagnostics["probes"][0]["analyzer_raw_dbm"], -50.0)
+        self.assertEqual(diagnostics["cleanup"]["rf_output"], "performed")
+        self.assertEqual(diagnostics["cleanup"]["resources"], "performed")
+        self.assertEqual(self._stage_result_files(), [])
+        self.assertFalse((layout.run_directory / DRIVER_MAPPING_INPUT_PATH).exists())
+
     def test_cancelled_token_marks_stage_cancelled_without_result_file(self):
         layout = self._create_run()
         self._complete_cable_loss()

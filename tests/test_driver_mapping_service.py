@@ -16,13 +16,16 @@ import unittest
 from unittest.mock import patch
 
 from app.cancellation import CancellationToken, MeasurementCancelled
+from app.events import RealtimeDataEvent
 from application.measurements.services import (
     DRIVER_MAPPING_HIT_TOLERANCE_DB,
     DRIVER_MAPPING_SOURCE_MAX_DBM,
     DRIVER_MAPPING_SOURCE_MIN_DBM,
     DriverMappingError,
     DriverPowerMappingService,
+    _DriverMappingProbe,
 )
+from domain.measurement.values import Frequency, PowerDbm
 from tests.fakes import safety_cleanup_for
 
 
@@ -124,6 +127,7 @@ def _service(
     instrument=None,
     token=None,
     loss_data=None,
+    event_sink=None,
     **instrument_kwargs,
 ):
     instrument = instrument or _FakeInstrument(response, **instrument_kwargs)
@@ -133,6 +137,7 @@ def _service(
         loss_data or _loss_data(),
         run_id="run-driver-mapping-service",
         safety_cleanup=safety_cleanup_for(instrument),
+        event_sink=event_sink,
         cancellation_token=token,
         sleep_fn=lambda _seconds: None,
         settle_delay_s=0.0,
@@ -346,6 +351,37 @@ class DriverMappingMultiPlanTests(unittest.TestCase):
 
 
 class DriverMappingConvergenceTests(unittest.TestCase):
+    def test_realtime_probe_event_contains_raw_analyzer_reading(self):
+        class RecordingSink:
+            def __init__(self):
+                self.events = []
+
+            def publish(self, event):
+                self.events.append(event)
+
+        sink = RecordingSink()
+        service = _service(lambda source: source + 1.0, event_sink=sink)
+
+        with self.assertLogs(
+            "pa_auto_test.application.measurements.services", level="INFO"
+        ) as log_records:
+            service.run()
+
+        realtime = next(
+            event for event in sink.events if isinstance(event, RealtimeDataEvent)
+        )
+        self.assertEqual(realtime.data["probe_index"], 1)
+        self.assertEqual(realtime.data["target_dbm"], -20.0)
+        self.assertAlmostEqual(realtime.data["analyzer_raw_power_dbm"], -40.0)
+        self.assertAlmostEqual(realtime.data["gain_db"], 1.0)
+        self.assertTrue(
+            any(
+                "source_set_dbm=-31.000000" in line
+                and "analyzer_raw_dbm=-40.000000" in line
+                for line in log_records.output
+            )
+        )
+
     def test_linear_gain_converges_and_keeps_the_start_probe(self):
         result = _service(lambda source: source + 1.0).run()
 
@@ -427,6 +463,41 @@ class DriverMappingConvergenceTests(unittest.TestCase):
 
 
 class DriverMappingFailureTests(unittest.TestCase):
+    def test_repeated_unbracketed_candidates_advance_to_new_bounded_source_power(self):
+        service = _service(lambda source: source + 10.0)
+        probes = [
+            _DriverMappingProbe(PowerDbm(source), PowerDbm(-50.0), PowerDbm(-30.0))
+            for source in (-30.0, -20.0, -25.0, -15.0)
+        ]
+
+        next_source = service._next_source(
+            Frequency.from_ghz(1.0), -20.0, probes
+        )
+
+        self.assertAlmostEqual(next_source, -5.0)
+        self.assertLessEqual(next_source, service.source_power_max_dbm)
+        self.assertFalse(service._is_measured(probes, next_source))
+
+    def test_repeated_bisection_candidates_fall_back_to_unmeasured_bracket_gap(self):
+        service = _service(lambda source: source + 10.0)
+        probes = [
+            _DriverMappingProbe(PowerDbm(source), PowerDbm(-50.0), PowerDbm(output))
+            for source, output in (
+                (-40.0, -21.0),  # nearest measured output below target
+                (-35.0, -35.0),  # first quarter already measured
+                (-30.0, -35.0),  # midpoint already measured
+                (-25.0, -35.0),  # third quarter already measured
+                (-20.0, -19.0),  # nearest measured output above target
+            )
+        ]
+
+        next_source = service._next_source(
+            Frequency.from_ghz(1.0), -20.0, probes
+        )
+
+        self.assertAlmostEqual(next_source, -37.5)
+        self.assertFalse(service._is_measured(probes, next_source))
+
     def test_unreachable_target_below_source_range_fails_without_result(self):
         instrument = _FakeInstrument(lambda _source: 0.0)
         service = _service(
@@ -439,6 +510,13 @@ class DriverMappingFailureTests(unittest.TestCase):
             service.run()
 
         self.assertIn("无有效进展", str(caught.exception))
+        diagnostic = service.diagnostic_failure_payload()
+        self.assertIsNotNone(diagnostic)
+        self.assertEqual(diagnostic["frequency_ghz"], 1.0)
+        self.assertEqual(diagnostic["target_dbm"], -100.0)
+        self.assertEqual(len(diagnostic["probes"]), len(instrument.measurements))
+        self.assertIn("analyzer_raw_dbm", diagnostic["probes"][0])
+        self.assertTrue(diagnostic["candidate_source_powers_dbm"])
         self.assertEqual(instrument.measurements[0][1], DRIVER_MAPPING_SOURCE_MIN_DBM)
         self.assertEqual(service.partial_payload(), {"raw_points": {}})
         self.assertEqual(instrument.rf_off_calls, 1)

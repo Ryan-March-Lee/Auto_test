@@ -35,7 +35,7 @@ from application.run_stages import StageInputUnavailable, StageResultNotRecorded
 from domain.run.models import STAGE_DRIVER_MAPPING
 
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("pa_auto_test." + __name__)
 
 
 class DriverPowerMappingUseCase:
@@ -250,11 +250,41 @@ class DriverPowerMappingUseCase:
         if not self._stage_open:
             return
         self._stage_open = False
+        self._save_failure_diagnostics(error)
         self._try_record(
             lambda: self.stage_recorder.fail(
                 STAGE_DRIVER_MAPPING, str(error) or error.__class__.__name__
             )
         )
+
+    def _save_failure_diagnostics(self, error: Exception) -> None:
+        payload = self._service.diagnostic_failure_payload()
+        if payload is None:
+            return
+        payload["stage_error"] = str(error) or error.__class__.__name__
+        cleanup = self._service.last_cleanup_record
+        if cleanup is not None:
+            payload["cleanup"] = {
+                "rf_output": cleanup.rf_output.value,
+                "power_supplies": cleanup.power_supplies.value,
+                "resources": cleanup.resources.value,
+                "errors": list(cleanup.errors),
+            }
+        try:
+            reference = self.stage_recorder.save_partial(
+                STAGE_DRIVER_MAPPING,
+                payload,
+                result_path="results/driver_mapping_diagnostics.json",
+                description="驱动映射失败诊断快照（不作为正式测量结果）",
+            )
+        except Exception:
+            logger.exception("保存驱动映射失败诊断快照失败")
+        else:
+            logger.error(
+                "驱动映射失败诊断快照已保存 run_id=%s path=%s",
+                self.run_id,
+                reference.path,
+            )
 
     def _record_cancel(self, reason: str) -> None:
         if not self._stage_open:

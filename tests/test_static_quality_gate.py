@@ -98,6 +98,8 @@ BROAD_CATCH_BASELINE = {
     ),
     "application/measurements/driver_mapping.py": (
         "DriverPowerMappingUseCase.measure_all_frequencies#1",
+        # 搜索失败后尽力保留探测轨迹；持久化异常不得掩盖原始测量失败。
+        "DriverPowerMappingUseCase._save_failure_diagnostics#1",
         "DriverPowerMappingUseCase._try_record#1",
         "DriverPowerMappingUseCase._save#1",
     ),

@@ -25,6 +25,7 @@ stay decoupled and UI code only translates events.
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from collections.abc import Mapping as MappingABC
@@ -85,6 +86,8 @@ from instrument.ports import (
 )
 
 
+logger = logging.getLogger("pa_auto_test." + __name__)
+
 # 三个阶段共用的单音扫描跨度；测量端口以 MHz 接收。
 DEFAULT_MEASUREMENT_SPAN_MHZ = 0.3
 
@@ -130,6 +133,7 @@ class _DriverMappingProbe:
     """
 
     source_power: PowerDbm
+    raw_power: PowerDbm
     output_power: PowerDbm
     used: bool = False
 
@@ -669,6 +673,7 @@ class DriverPowerMappingService(_Service):
         self.target_powers = self._target_powers(config)
         # 每个完整频点的原始映射点；停止时只保存已经完整扫完的频点。
         self._mapping: dict[str, list[dict[str, float]]] = {}
+        self._diagnostic_failure: dict[str, Any] | None = None
 
     @staticmethod
     def _target_powers(config: Mapping[str, Any]) -> tuple[PowerDbm, ...]:
@@ -696,6 +701,12 @@ class DriverPowerMappingService(_Service):
                 for key, points in self._mapping.items()
             }
         }
+
+    def diagnostic_failure_payload(self) -> dict[str, Any] | None:
+        """返回最近一次驱动映射搜索失败的现场快照。"""
+        if self._diagnostic_failure is None:
+            return None
+        return dict(self._diagnostic_failure)
 
     @classmethod
     def required_capabilities(cls, config: Mapping[str, Any]) -> tuple[str, ...]:
@@ -772,6 +783,7 @@ class DriverPowerMappingService(_Service):
                 frequency,
                 self._initial_source_power(),
                 probes,
+                target_dbm=self.target_powers[0].dbm,
                 frequency_index=frequency_index,
                 frequency_count=frequency_count,
                 completed_targets=0,
@@ -836,6 +848,7 @@ class DriverPowerMappingService(_Service):
         source_power: float,
         probes: list[_DriverMappingProbe],
         *,
+        target_dbm: float,
         frequency_index: int,
         frequency_count: int,
         completed_targets: int,
@@ -851,8 +864,22 @@ class DriverPowerMappingService(_Service):
             self.loss_table,
             self.attenuator_value,
         )
-        probe = _DriverMappingProbe(source, output)
+        probe = _DriverMappingProbe(source, PowerDbm(raw), output)
         probes.append(probe)
+        gain = output.dbm - source.dbm
+        logger.info(
+            "驱动映射探测 run_id=%s frequency_ghz=%.6g target_dbm=%.6f "
+            "probe_index=%d source_set_dbm=%.6f analyzer_raw_dbm=%.6f "
+            "driver_output_dbm=%.6f gain_db=%.6f",
+            self.run_id,
+            frequency.ghz,
+            target_dbm,
+            len(probes),
+            source.dbm,
+            raw,
+            output.dbm,
+            gain,
+        )
         sweep_data = {
             "input_power_sg": [point.source_power.dbm for point in probes],
             "output_power_driver": [point.output_power.dbm for point in probes],
@@ -867,6 +894,10 @@ class DriverPowerMappingService(_Service):
                 measurement=self.measurement_type,
                 data={
                     "frequency": frequency.ghz,
+                    "target_dbm": target_dbm,
+                    "probe_index": len(probes),
+                    "analyzer_raw_power_dbm": raw,
+                    "gain_db": gain,
                     "sweep_data": sweep_data,
                     "current_point": {
                         "input_power": source.dbm,
@@ -906,6 +937,7 @@ class DriverPowerMappingService(_Service):
                 frequency,
                 source,
                 probes,
+                target_dbm=target_dbm,
                 frequency_index=frequency_index,
                 frequency_count=frequency_count,
                 completed_targets=completed_targets,
@@ -921,12 +953,25 @@ class DriverPowerMappingService(_Service):
             )
         else:
             interval = "目标仍未被实测输出包围"
-        raise DriverMappingError(
+        reason = (
             f"驱动映射 {frequency.key} GHz 在 "
             f"{DRIVER_MAPPING_MAX_ATTEMPTS_PER_TARGET} 次测量内未为 "
             f"{target_dbm} dBm 目标找到 ±{DRIVER_MAPPING_HIT_TOLERANCE_DB} dB "
             f"命中点（{interval}）"
         )
+        self._diagnostic_failure = self._build_diagnostic_failure(
+            frequency, target_dbm, probes, [], reason
+        )
+        logger.error(
+            "驱动映射搜索达到测量上限 run_id=%s frequency_ghz=%.6g "
+            "target_dbm=%.6f probe_count=%d error=%s",
+            self.run_id,
+            frequency.ghz,
+            target_dbm,
+            len(probes),
+            reason,
+        )
+        raise DriverMappingError(reason)
 
     def _next_source(
         self,
@@ -972,9 +1017,136 @@ class DriverPowerMappingService(_Service):
             )
             if not self._is_measured(probes, bounded):
                 return bounded
-        raise DriverMappingError(
-            self._no_progress_reason(frequency, target_dbm, candidates)
+        # 测量噪声可能使“最接近目标”的上下点不变。此时中点和两个四分点
+        # 即使都已测过，整个合法区间仍可能有未测功率；不能把候选重用误报成
+        # “无有效进展”。在当前 bracket 的源功率跨度内，优先补测最大的未测间隔。
+        if lower is not None and upper is not None:
+            fallback = self._widest_unmeasured_bracket_gap(lower, upper, probes)
+            if fallback is not None:
+                logger.warning(
+                    "驱动映射搜索候选点已测过，回退到未测区间 run_id=%s "
+                    "frequency_ghz=%.6g target_dbm=%.6f fallback_source_dbm=%.6f "
+                    "bracket_source_dbm=[%.6f, %.6f] probe_count=%d",
+                    self.run_id,
+                    frequency.ghz,
+                    target_dbm,
+                    fallback,
+                    min(lower.source_power.dbm, upper.source_power.dbm),
+                    max(lower.source_power.dbm, upper.source_power.dbm),
+                    len(probes),
+                )
+                return fallback
+        else:
+            # 尚未形成输出 bracket 时，若局部模型连续给出已测过的源功率，
+            # 从已测轨迹沿目标方向的前沿最多推进一个最大步长。仍受硬下限、
+            # 驱放最大输入和源功率上限约束；到达边界才报告真正无进展。
+            frontier = (
+                max(point.source_power.dbm for point in probes)
+                if direction > 0
+                else min(point.source_power.dbm for point in probes)
+            )
+            boundary = (
+                self.source_power_max_dbm
+                if direction > 0
+                else DRIVER_MAPPING_SOURCE_MIN_DBM
+            )
+            available = abs(boundary - frontier)
+            if available > _DRIVER_MAPPING_SOURCE_EPSILON_DB:
+                fallback = frontier + direction * min(
+                    available, DRIVER_MAPPING_MAX_STEP_DB
+                )
+                if not self._is_measured(probes, fallback):
+                    logger.warning(
+                        "驱动映射搜索候选点已测过，沿目标方向推进 run_id=%s "
+                        "frequency_ghz=%.6g target_dbm=%.6f fallback_source_dbm=%.6f "
+                        "probe_count=%d",
+                        self.run_id,
+                        frequency.ghz,
+                        target_dbm,
+                        fallback,
+                        len(probes),
+                    )
+                    return fallback
+        reason = self._no_progress_reason(frequency, target_dbm, candidates)
+        self._diagnostic_failure = self._build_diagnostic_failure(
+            frequency, target_dbm, probes, candidates, reason
         )
+        logger.error(
+            "驱动映射搜索无进展 run_id=%s frequency_ghz=%.6g target_dbm=%.6f "
+            "candidates_dbm=%s probe_count=%d error=%s",
+            self.run_id,
+            frequency.ghz,
+            target_dbm,
+            candidates,
+            len(probes),
+            reason,
+        )
+        raise DriverMappingError(reason)
+
+    @staticmethod
+    def _widest_unmeasured_bracket_gap(
+        lower: _DriverMappingProbe,
+        upper: _DriverMappingProbe,
+        probes: list[_DriverMappingProbe],
+    ) -> float | None:
+        """返回目标输出 bracket 内最大的未测源功率间隔中点。"""
+        left = min(lower.source_power.dbm, upper.source_power.dbm)
+        right = max(lower.source_power.dbm, upper.source_power.dbm)
+        points = sorted(
+            {
+                left,
+                right,
+                *(
+                    point.source_power.dbm
+                    for point in probes
+                    if left < point.source_power.dbm < right
+                ),
+            }
+        )
+        widest_midpoint: float | None = None
+        widest_gap = _DRIVER_MAPPING_SOURCE_EPSILON_DB
+        for start, stop in zip(points, points[1:]):
+            gap = stop - start
+            if gap <= widest_gap:
+                continue
+            midpoint = (start + stop) / 2.0
+            if DriverPowerMappingService._is_measured(probes, midpoint):
+                continue
+            widest_gap = gap
+            widest_midpoint = midpoint
+        return widest_midpoint
+
+    def _build_diagnostic_failure(
+        self,
+        frequency: Frequency,
+        target_dbm: float,
+        probes: list[_DriverMappingProbe],
+        candidates: list[float],
+        reason: str,
+    ) -> dict[str, Any]:
+        return {
+            "measurement_type": self.measurement_type,
+            "run_id": self.run_id,
+            "frequency_ghz": frequency.ghz,
+            "target_dbm": target_dbm,
+            "source_power_min_dbm": DRIVER_MAPPING_SOURCE_MIN_DBM,
+            "source_power_max_dbm": self.source_power_max_dbm,
+            "driver_gain_estimate_db": self.gain_estimate.db,
+            "attenuator_db": self.attenuator_value.db,
+            "candidate_source_powers_dbm": list(candidates),
+            "probes": [
+                {
+                    "probe_index": index,
+                    "source_set_dbm": point.source_power.dbm,
+                    "analyzer_raw_dbm": point.raw_power.dbm,
+                    "driver_output_dbm": point.output_power.dbm,
+                    "gain_db": point.output_power.dbm - point.source_power.dbm,
+                    "used": point.used,
+                }
+                for index, point in enumerate(probes, start=1)
+            ],
+            "error": reason,
+        }
 
     def _no_progress_reason(
         self, frequency: Frequency, target_dbm: float, candidates: list[float]

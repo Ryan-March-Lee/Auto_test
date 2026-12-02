@@ -58,6 +58,7 @@ from .assembly_plan import hardware_assembly_plan
 from .drivers import ScpiPowerSupplyDriver, SignalGeneratorDriver, ScpiSpectrumAnalyzerDriver
 from .measurement_adapter import PortMeasurementAdapter
 from .power_control import PowerGroupPlan
+from .power_protection import PowerProtectionSetup
 from .power_recovery import POWER_SUPPLY_MODEL, PowerSupplyRecovery
 from .session import ManagedInstrumentSession
 from .spectrum_bandwidth import (
@@ -482,6 +483,7 @@ def _create_hardware_measurement_port(hardware_config_path: str, *, recorder=Non
             qualified_power_channels=True,
             emergency_channels=plan.emergency_channels,
             power_channel_labels=plan.channel_labels,
+            prepare_power_group=PowerProtectionSetup(configured_supplies, plan),
         )
     except Exception:  # 装配失败必须释放已打开的 VISA 资源后原样抛出
         for resource in reversed(resources):

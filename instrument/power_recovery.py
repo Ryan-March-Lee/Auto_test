@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import ipaddress
-import math
-import re
 import time
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
@@ -19,6 +17,7 @@ from infrastructure.logging.app_logging import get_logger
 from .assembly_plan import HardwareAssemblyPlan, SupplyPlan
 from .drivers import ScpiPowerSupplyDriver
 from .power_control import PowerChannelStep
+from .power_protection import ProtectionSettings, output_state, read_number, require_near, verify_protection
 from .transport import VisaScpiTransport
 from .transport.scpi_transport import ScpiTransportError
 
@@ -30,8 +29,6 @@ _TCP_PROBE_TIMEOUT_S = 0.25
 _OPEN_TIMEOUT_S = 0.8
 _QUERY_TIMEOUT_S = 0.6
 _RECOVERY_BUDGET_S = 12.0
-_SCPI_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?")
-_ProtectionSettings = tuple[bool | None, float | None, bool | None, float | None]
 
 
 class _RecoveryBudget:
@@ -305,7 +302,7 @@ def _verify_channel(
     transport: VisaScpiTransport,
     step: PowerChannelStep,
     channel: str,
-    protection: _ProtectionSettings,
+    protection: ProtectionSettings,
 ) -> None:
     def query(command: str) -> str:
         return budget.query(transport, command)
@@ -313,71 +310,22 @@ def _verify_channel(
     token = step.channel
     voltage, limit = step.voltage_v, step.current_a
     assert voltage is not None and limit is not None  # _active_steps 已核对冻结值。
-    output = _output_state(query(f"OUTP? {channel}"), f"{token} 输出状态")
+    output = output_state(query(f"OUTP? {channel}"), f"{token} 输出状态")
     if not output:
         raise DeviceCapabilityError(f"{token} 偏置输出已关闭")
     ovp_enabled, ovp_threshold, ocp_enabled, ocp_threshold = protection
-    _verify_protection(query, token, channel, "OVP", ovp_enabled, ovp_threshold)
-    _verify_protection(query, token, channel, "OCP", ocp_enabled, ocp_threshold)
+    verify_protection(query, token, channel, "OVP", ovp_enabled, ovp_threshold)
+    verify_protection(query, token, channel, "OCP", ocp_enabled, ocp_threshold)
 
     number = channel.removeprefix("CH")
-    voltage_setting = _read_number(query(f":SOURce{number}:VOLTage?"), f"{token} 电压设定")
-    current_setting = _read_number(query(f":SOURce{number}:CURRent?"), f"{token} 限流设定")
-    measured_voltage = _read_number(query(f":MEASure:VOLTage? {channel}"), f"{token} 实测电压")
-    measured_current = _read_number(query(f":MEASure:CURRent? {channel}"), f"{token} 实测电流")
+    voltage_setting = read_number(query(f":SOURce{number}:VOLTage?"), f"{token} 电压设定")
+    current_setting = read_number(query(f":SOURce{number}:CURRent?"), f"{token} 限流设定")
+    measured_voltage = read_number(query(f":MEASure:VOLTage? {channel}"), f"{token} 实测电压")
+    measured_current = read_number(query(f":MEASure:CURRent? {channel}"), f"{token} 实测电流")
 
     # 设定值容差覆盖 DP832A 的数字分辨率；实测留出其回读精度余量。
-    _require_near(token, "电压设定", voltage_setting, voltage, 0.001)
-    _require_near(token, "限流设定", current_setting, limit, 0.001)
-    _require_near(token, "实测电压", measured_voltage, voltage, 0.02 + 0.0005 * voltage)
+    require_near(token, "电压设定", voltage_setting, voltage, 0.001)
+    require_near(token, "限流设定", current_setting, limit, 0.001)
+    require_near(token, "实测电压", measured_voltage, voltage, 0.02 + 0.0005 * voltage)
     if measured_current > limit + 0.01:
         raise DeviceCapabilityError(f"{token} 实测电流 {measured_current:g} A 超出冻结限流 {limit:g} A")
-
-
-def _verify_protection(
-    query: Callable[[str], str],
-    token: str,
-    channel: str,
-    protection: str,
-    expected_enabled: bool | None,
-    expected_threshold: float | None,
-) -> None:
-    alarm = query(f":OUTP:{protection}:QUES? {channel}").upper()
-    if alarm == "YES":
-        raise DeviceCapabilityError(f"{token} {protection} 保护已触发")
-    if alarm != "NO":
-        raise ProtocolError(f"{token} {protection} 告警状态无法识别：{alarm!r}")
-    enabled = _output_state(query(f":OUTP:{protection}? {channel}"), f"{token} {protection} 启用状态")
-    if expected_enabled is None:
-        raise DeviceCapabilityError(f"{token} 冻结配置未明确 {protection} 启用状态")
-    if enabled != expected_enabled:
-        raise DeviceCapabilityError(f"{token} {protection} 启用状态与冻结配置不一致")
-    if not enabled:
-        # 已明确配置且回读为 OFF 时，阈值不会生效；告警已独立核验为 NO。
-        return
-    if expected_threshold is None or expected_threshold <= 0:
-        raise DeviceCapabilityError(f"{token} 冻结配置缺少有效的 {protection} 阈值")
-    threshold = _read_number(query(f":OUTP:{protection}:VAL? {channel}"), f"{token} {protection} 阈值")
-    _require_near(token, f"{protection} 阈值", threshold, expected_threshold, 0.001)
-
-
-def _output_state(response: str, label: str) -> bool:
-    if response.upper() in {"1", "ON"}:
-        return True
-    if response.upper() in {"0", "OFF"}:
-        return False
-    raise ProtocolError(f"{label} 无法识别：{response!r}")
-
-
-def _read_number(response: str, label: str) -> float:
-    if not _SCPI_NUMBER.fullmatch(response):
-        raise ProtocolError(f"{label} 无法解析：{response!r}")
-    value = float(response)
-    if not math.isfinite(value) or value < 0:
-        raise ProtocolError(f"{label} 返回无效值：{response!r}")
-    return value
-
-
-def _require_near(token: str, label: str, actual: float, expected: float, tolerance: float) -> None:
-    if abs(actual - expected) > tolerance:
-        raise DeviceCapabilityError(f"{token} {label} {actual:g} 偏离冻结值 {expected:g}（容差 {tolerance:g}）")

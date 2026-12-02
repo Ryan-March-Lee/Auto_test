@@ -357,8 +357,16 @@ def _base_hardware_config():
                 "PS1": {
                     "address": "PS", "enabled": True,
                     "channels": {
-                        "CH1": {"role": "gate", "voltage": {"value": 2.8}, "current": {"value": 0.1}},
-                        "CH2": {"role": "drain", "voltage": {"value": 28.0}, "current": {"value": 2.0}},
+                        "CH1": {
+                            "role": "gate",
+                            "voltage": {"value": 2.8, "protection": 0.0, "protection_enabled": False},
+                            "current": {"value": 0.1, "protection": 0.0, "protection_enabled": False},
+                        },
+                        "CH2": {
+                            "role": "drain",
+                            "voltage": {"value": 28.0, "protection": 0.0, "protection_enabled": False},
+                            "current": {"value": 2.0, "protection": 0.0, "protection_enabled": False},
+                        },
                     },
                 }
             },
@@ -407,6 +415,10 @@ class _FakeResource:
         if command == "*IDN?" and self.address.startswith("PS"):
             return "RIGOL TECHNOLOGIES,DP832A,TEST,1.0"
         if command.startswith("OUTP?") and self.address.startswith("PS"):
+            return "OFF"
+        if command.startswith((":OUTP:OVP:QUES? ", ":OUTP:OCP:QUES? ")):
+            return "NO"
+        if command.startswith((":OUTP:OVP? ", ":OUTP:OCP? ")):
             return "OFF"
         if command == ":MEASure:VOLTage? CH1":
             return "2.8"

@@ -50,6 +50,7 @@ class PortMeasurementAdapter:
         power_channel_labels: Mapping[str, str] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         cancellation_check: Callable[[], None] | None = None,
+        prepare_power_group: Callable[[tuple[str, ...], Callable[[], None] | None], None] | None = None,
     ):
         self.session = session
         self.signal_gen = session.signal_generator
@@ -59,6 +60,7 @@ class PortMeasurementAdapter:
         self.qualified_power_channels = bool(qualified_power_channels)
         self.sleep_fn = sleep_fn
         self.cancellation_check = cancellation_check
+        self._prepare_power_group = prepare_power_group
         # token -> 日志写法：只用于日志，``emergency_channels`` / ``_last_emergency_power_off``
         # 仍保存路由 token，安全记录必须能被程序再对一次。
         self.power_channel_labels = {
@@ -296,6 +298,8 @@ class PortMeasurementAdapter:
         if plan.is_empty:
             return
         self._require_power_plan_ready()
+        if self._prepare_power_group is not None:
+            self._prepare_power_group(plan.tokens, self.cancellation_check)
         # 先登记整组计划：上电中途失败或取消时，后续清理仍会重试所有可能已有输出的
         # 通道；控制器内部的 best-effort 回滚只是第一道清理，不是最后一道。会话
         # 同步登记同样的通道，这样 close()/end_stage() 不依赖适配器内部状态。

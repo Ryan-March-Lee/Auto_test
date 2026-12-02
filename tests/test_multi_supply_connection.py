@@ -29,7 +29,7 @@ from unittest.mock import patch
 
 from pyvisa import constants, errors
 
-from application.errors import CleanupError, DeviceCapabilityError, DeviceConnectionError
+from application.errors import CleanupError, DeviceCapabilityError, DeviceConnectionError, ProtocolError
 from instrument.assembly_plan import hardware_assembly_plan
 from instrument.measurement_adapter import PortMeasurementAdapter
 from instrument.measurement_factory import (
@@ -62,6 +62,9 @@ def _supply(
         gate: {"role": "gate", "voltage": {"value": 2.8}, "current": {"value": 0.1}},
         drain: {"role": "drain", "voltage": {"value": 28.0}, "current": {"value": 2.0}},
     }
+    for channel in channels.values():
+        for kind in ("voltage", "current"):
+            channel[kind].update(protection=0.0, protection_enabled=False)
     item = {"address": address, "enabled": enabled, "channels": channels}
     if label is not None:
         item["label"] = label
@@ -124,10 +127,16 @@ class _FakeResource:
         # 频谱仪的带宽持续状态：装配时下发一次，之后一直继承（与真机一致）。
         self.bandwidth = BandwidthState()
         self._outputs = outputs
+        self.output_overrides = {}
+        self.protection_settings = {}
+        self.protection_readback_overrides = {}
         self._identity = identity or (SPECTRUM_IDENTITY if address == SPECTRUM else "RIGOL TECHNOLOGIES,DP832A,TEST,1.0")
 
     def write(self, command):
         self.commands.append(("write", command))
+        header, _, value = command.partition(" ")
+        if header.startswith(":SOURce") and ":PROTection" in header:
+            self.protection_settings[header] = value
         if command.startswith("FREQ:CENT "):
             self.center_frequency_hz = float(command.split(" ", 1)[1])
         self.bandwidth.write(command)
@@ -140,7 +149,18 @@ class _FakeResource:
         if command == "*IDN?":
             return self._identity
         if command.startswith("OUTP?"):
-            return self._outputs
+            return self.output_overrides.get(command.split()[1], self._outputs)
+        if command in self.protection_readback_overrides:
+            return self.protection_readback_overrides[command]
+        for kind, source in (("OVP", "VOLTage"), ("OCP", "CURRent")):
+            if command.startswith(f":OUTP:{kind}"):
+                field, channel = command.split()
+                header = f":SOURce{channel[-1]}:{source}:PROTection"
+                return {
+                    f":OUTP:{kind}:QUES?": "NO",
+                    f":OUTP:{kind}?": self.protection_settings.get(f"{header}:STATe", "ON"),
+                    f":OUTP:{kind}:VAL?": self.protection_settings.get(header, "0.01"),
+                }[field]
         if command.startswith(":MEASure:VOLTage?"):
             return "2.8"
         if command.startswith(":MEASure:CURRent?"):
@@ -414,6 +434,79 @@ class MultiSupplyConnectionTests(unittest.TestCase):
             self.assertIn(("write", ":OUTPut CH1,OFF"), resource.commands)
             self.assertIn(("write", ":OUTPut CH2,OFF"), resource.commands)
             self.assertTrue(resource.closed)
+
+    def test_protections_are_written_and_read_back_before_any_output_in_each_group(self):
+        config = _two_supply_config()
+        ch1 = config["instruments"]["power_supplies"]["DP8B1519"]["channels"]["CH1"]
+        ch1["voltage"].update(protection=3.08, protection_enabled=False)
+        ch1["current"].update(protection=0.11, protection_enabled=True)
+        manager = _FakeResourceManager()
+        with _ConfigFile(config) as path, _PatchedManager(manager):
+            port = create_measurement_port(path, mode="hardware")
+            self.addCleanup(port.close_all)
+            port.setup_driver_amplifier_power()
+            port.power_on_driver()
+            port.setup_dut_power()
+            port.power_on_sequence()
+
+        dut = manager.resource(SUPPLY_A).commands
+        first_on = dut.index(("write", ":OUTPut CH1,ON"))
+        self.assertEqual(dut.count(("query", "OUTP? CH1")), 2)  # 连接检查 + 上电前检查
+        self.assertLess(dut.index(("write", ":SOURce1:VOLTage:PROTection:STATe OFF")),
+                        dut.index(("write", ":SOURce1:VOLTage:PROTection 3.08")))
+        self.assertLess(dut.index(("write", ":SOURce1:CURRent:PROTection 0.11")),
+                        dut.index(("write", ":SOURce1:CURRent:PROTection:STATe ON")))
+        for command in (":OUTP:OVP:VAL? CH1", ":OUTP:OCP:VAL? CH1", ":OUTP:OVP? CH2", ":OUTP:OCP? CH2"):
+            self.assertLess(dut.index(("query", command)), first_on)
+        self.assertNotIn(("write", ":SOURce2:VOLTage:PROTection 0"), dut)
+        self.assertNotIn(("query", ":OUTP:OVP:VAL? CH2"), dut)
+        driver = manager.resource(SUPPLY_B).commands
+        self.assertLess(driver.index(("query", ":OUTP:OCP? CH2")), driver.index(("write", ":OUTPut CH1,ON")))
+
+    def test_protection_readback_failure_blocks_the_entire_group(self):
+        for command, response, error, message in (
+            (":OUTP:OVP? CH2", "ON", DeviceCapabilityError, "期望 OFF，回读 ON"),
+            (":OUTP:OVP:VAL? CH2", "30", DeviceCapabilityError, "OVP 阈值 30 偏离冻结值 30.8"),
+            (":OUTP:OCP? CH2", "unknown", ProtocolError, "OCP 启用状态 无法识别"),
+            (":OUTP:OCP:QUES? CH2", "YES", DeviceCapabilityError, "OCP 保护已触发"),
+        ):
+            with self.subTest(command=command):
+                config = _two_supply_config()
+                ch2 = config["instruments"]["power_supplies"]["DP8B1519"]["channels"]["CH2"]
+                ch2["voltage"]["protection"] = 30.8
+                manager = _FakeResourceManager()
+                with _ConfigFile(config) as path, _PatchedManager(manager):
+                    port = create_measurement_port(path, mode="hardware")
+                    dut = manager.resource(SUPPLY_A)
+                    dut.protection_readback_overrides[command] = response
+                    with self.assertRaisesRegex(error, f"DP8B1519/CH2 .*{message}"):
+                        port.power_on_sequence()
+                    self.assertEqual(port.close_all(), [])
+                self.assertFalse(any(command.startswith(":OUTPut ") for _, command in dut.commands))
+
+    def test_live_output_or_incomplete_protection_config_prevents_any_protection_write(self):
+        for failure, message in (
+            ("output", "输出未关闭"),
+            ("enabled", "冻结配置未明确 OVP 启用状态"),
+            ("threshold", "冻结配置缺少有效的 OVP 阈值"),
+        ):
+            with self.subTest(failure=failure):
+                config = _two_supply_config()
+                voltage = config["instruments"]["power_supplies"]["DP8B1519"]["channels"]["CH2"]["voltage"]
+                if failure == "enabled":
+                    del voltage["protection_enabled"]
+                if failure == "threshold":
+                    voltage["protection_enabled"] = True  # 零阈值不能用于已开启的保护
+                manager = _FakeResourceManager()
+                with _ConfigFile(config) as path, _PatchedManager(manager):
+                    port = create_measurement_port(path, mode="hardware")
+                    dut = manager.resource(SUPPLY_A)
+                    if failure == "output":
+                        dut.output_overrides["CH2"] = "1"
+                    with self.assertRaisesRegex(DeviceCapabilityError, f"DP8B1519/CH2 .*{message}"):
+                        port.power_on_sequence()
+                    self.assertEqual(port.close_all(), [])
+                self.assertFalse(any(kind == "write" for kind, _ in dut.commands))
 
     def test_two_stages_reuse_the_same_visa_resources(self):
         """成功阶段结算后端口保留：跨阶段不重新打开资源或配置带宽。"""

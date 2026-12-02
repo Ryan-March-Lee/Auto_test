@@ -2,6 +2,7 @@
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
+import ParityCard 1.0
 
 // 仪器排布页：与 Widgets 入口 ``rack_overview_page`` 共用同一套设计坐标与时长。
 //
@@ -23,6 +24,10 @@ Rectangle {
     property bool restoreOnly: false
     //: 本次显示是否播放从发现页飞入的入场；由窗口按切页方向给出。
     property bool entryMotion: true
+    property bool externalFlight: false
+    property real flightProgress: 0
+    property bool returning: false
+    signal backRequested()
     color: theme.canvas
 
     //: 页面版心与 Widgets 的列布局一致：居中的 1180 宽内容列 + 左右 24、上 12、下 16、
@@ -63,16 +68,20 @@ Rectangle {
     //: 去电源配置页时除电源卡片外的淡出进度（Widgets 的 260ms OutCubic）。
     property real finishProgress: 0
     property bool leavingNext: false
-    readonly property bool introRunning: intro.running
+    readonly property bool introRunning: intro.running || (externalFlight && entryMotion)
     readonly property bool showTiles: root.introProgress >= 0.999
-        && !root.introRunning
+        && !root.introRunning && !root.returning
     readonly property real middleShift:
-        (1 - root.introProgress) * root.theme.rackGroupSlide
+        (root.returning ? root.flightProgress : 1 - root.introProgress)
+        * root.theme.rackGroupSlide
     readonly property real chromeOpacity: 1 - root.finishProgress
+    readonly property rect boardRect: Qt.rect(boardLeft, boardTop, boardWidth, boardHeight)
     //: 拖动的电源：拖到哪儿就跟到哪儿，松手时落进格位或退回托盘。
     property string dragging: ""
     property real dragX: 0
     property real dragY: 0
+    readonly property int dropTarget: root.dragging.length > 0
+        ? root.targetAt(Qt.point(root.dragX, root.dragY)) : -2
 
     //: 设计坐标 → 页面静止坐标（不含入场上滑）。Widgets 的过渡读的是卡片静止位置，
     //: 所以这里按画布公式直接算，再映射到目标 item。
@@ -113,23 +122,21 @@ Rectangle {
                                 destination);
     }
 
-    function dropSupply(supply, design) {
+    function targetAt(design) {
         const tileW = root.theme.rackTileWidth;
         const tileH = root.theme.rackTileHeight;
         for (let i = 0; i < root.theme.rackSlotCount; ++i) {
             const rect = root.slotRect(i);
             if (design.x >= rect.x && design.x <= rect.x + tileW
-                    && design.y >= rect.y && design.y <= rect.y + tileH) {
-                root.form.place(supply, i);
-                return;
-            }
+                    && design.y >= rect.y && design.y <= rect.y + tileH)
+                return i;
         }
         const bandTop = root.theme.rackTrayTop - 4;
         if (design.x >= 8 && design.x <= root.theme.rackDesignWidth - 8
                 && design.y >= bandTop
-                && design.y <= bandTop + (root.theme.rackGridTop - bandTop)) {
-            root.form.place(supply, -1);
-        }
+                && design.y <= root.theme.rackGridTop - 8)
+            return -1;
+        return -2;
     }
 
     function slotRect(index) {
@@ -161,21 +168,6 @@ Rectangle {
         return positions;
     }
 
-    //: 电源在画布上的设计坐标：格位优先，其次托盘；两处都没有时为空。
-    function tileRect(supply) {
-        const index = root.form.state.slots.indexOf(supply);
-        if (index >= 0) {
-            const rect = root.slotRect(index);
-            return { x: rect.x, y: rect.y };
-        }
-        const layout = root.trayLayout();
-        for (let i = 0; i < layout.length; ++i) {
-            if (layout[i].supply === supply)
-                return { x: layout[i].x, y: layout[i].y };
-        }
-        return null;
-    }
-
     function finishIntro() {
         intro.stop();
         root.introPlayed = true;
@@ -203,7 +195,8 @@ Rectangle {
         headerFade.stop();
         root.introProgress = 0;
         root.headerProgress = 0;
-        intro.start();
+        if (!root.externalFlight)
+            intro.start();
     }
     function requestEntryMotion() {
         root.introPlayed = false;
@@ -241,8 +234,14 @@ Rectangle {
         finishFade.restart();
     }
 
+    function completeFlight() {
+        root.introProgress = 1;
+        if (!root.returning)
+            root.startHeaderFade();
+    }
+
     // ---- 电源卡片：托盘与格位共用同一张卡面（白底、1px 边、等宽设备码） ----------
-    component SupplyTile: Rectangle {
+    component SupplyTile: Item {
         id: tile
         required property string supply
         property int slotIndex: -1
@@ -251,63 +250,61 @@ Rectangle {
         objectName: (slotIndex < 0 ? "tray_" : "slot_") + supply
         width: root.theme.rackTileWidth
         height: root.theme.rackTileHeight
-        radius: root.theme.radiusCard
-        color: tile.highlighted ? root.theme.primary_soft : root.theme.surface
-        border.width: 1
-        border.color: tile.highlighted ? root.theme.primary : root.theme.border
         z: tile.dragging ? 4 : 1
         //: 只读快照里卡片整块不可用（Widgets 的 ``setEnabled(False)``），
         //: 集成用例据此检查 ``slot_<设备码>`` 的可用状态。
-        enabled: root.form.state.editable && root.showTiles && !root.leavingNext
+        enabled: root.form.state.editable !== false && root.showTiles && !root.leavingNext
+        activeFocusOnTab: enabled && visible && !tile.dragging
+        Accessible.role: Accessible.Button
+        Accessible.name: supply
+        Accessible.onPressAction: tile.activate()
+        Keys.onSpacePressed: tile.activate()
+        Keys.onReturnPressed: tile.activate()
+        function activate() {
+            if (!tile.enabled)
+                return;
+            if (tile.slotIndex >= 0 && root.form.state.selected.length > 0
+                    && root.form.state.selected !== tile.supply)
+                root.form.placeSelected(tile.slotIndex);
+            else
+                root.form.select(tile.supply);
+        }
 
-        Text {
+        RackMarkPainted {
             anchors.fill: parent
-            anchors.leftMargin: 10
-            anchors.rightMargin: 10
-            text: tile.supply
-            color: root.theme.text
-            font.family: root.theme.font_mono
-            font.pointSize: root.theme.fontCode
-            font.bold: true
-            horizontalAlignment: Text.AlignHCenter
-            verticalAlignment: Text.AlignVCenter
-            elide: Text.ElideRight
+            anchors.margins: -2
+            mark: ({kind: "tile", label: tile.supply,
+                    highlighted: tile.highlighted || tile.activeFocus})
         }
         MouseArea {
             anchors.fill: parent
-            enabled: root.form.state.editable
-            cursorShape: Qt.PointingHandCursor
-            property var design: null
+            cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+            property point origin
             onPressed: mouse => {
-                design = tile.mapToItem(sceneContent, mouse.x, mouse.y);
-                tile.dragging = true;
-                root.dragging = tile.supply;
-                root.dragX = design.x;
-                root.dragY = design.y;
+                origin = Qt.point(mouse.x, mouse.y);
             }
             onPositionChanged: mouse => {
-                if (!root.dragging) return;
-                design = tile.mapToItem(sceneContent, mouse.x, mouse.y);
+                if (!pressed || (!root.dragging && root.sceneScale
+                        * (Math.abs(mouse.x - origin.x) + Math.abs(mouse.y - origin.y))
+                        < root.form.dragDistance))
+                    return;
+                const design = tile.mapToItem(sceneContent, mouse.x, mouse.y);
                 root.dragX = design.x;
                 root.dragY = design.y;
+                root.dragging = tile.supply;
             }
             onReleased: mouse => {
-                tile.dragging = false;
+                if (!root.dragging) {
+                    if (containsMouse)
+                        tile.activate();
+                    return;
+                }
+                const target = root.targetAt(tile.mapToItem(sceneContent, mouse.x, mouse.y));
                 root.dragging = "";
-                root.dropSupply(tile.supply,
-                    tile.mapToItem(sceneContent, mouse.x, mouse.y));
+                if (target >= -1)
+                    root.form.place(tile.supply, target);
             }
-            onCanceled: {
-                tile.dragging = false;
-                root.dragging = "";
-            }
-            onClicked: {
-                if (tile.slotIndex >= 0 && root.form.state.selected.length > 0
-                        && root.form.state.selected !== tile.supply)
-                    root.form.placeSelected(tile.slotIndex);
-                else
-                    root.form.select(tile.supply);
-            }
+            onCanceled: root.dragging = ""
         }
     }
 
@@ -323,7 +320,7 @@ Rectangle {
         color: root.theme.text
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
-        opacity: root.headerProgress * (1 - root.finishProgress)
+        opacity: root.returning ? 0 : root.headerProgress * root.chromeOpacity
     }
 
     // ---- 画布：设计坐标先等比缩放，再居中到画布格子里 -------------------------
@@ -347,19 +344,21 @@ Rectangle {
             transformOrigin: Item.TopLeft
 
             // ---- 托盘：一条淡色带 + 虚线框（Widgets 的 ``_tray_band``） ----------
-            Rectangle {
+            Item {
                 id: tray
                 objectName: "rackTray"
                 x: 8
                 y: root.theme.rackTrayTop - 4 + root.middleShift
                 width: root.theme.rackDesignWidth - 16
-                height: root.theme.rackGridTop - root.theme.rackTrayTop
-                radius: root.theme.radiusCard
-                color: "transparent"
-                border.width: root.dragging.length > 0 ? 2 : 0
-                border.color: root.theme.primary
+                height: root.theme.rackGridTop - root.theme.rackTrayTop - 4
                 opacity: root.chromeOpacity
                 enabled: root.showTiles && !root.leavingNext
+                RackMarkPainted {
+                    anchors.fill: parent
+                    anchors.margins: -2
+                    visible: root.dropTarget === -1
+                    mark: ({kind: "tray"})
+                }
             }
 
             // ---- 3×3 格位：虚线圆角框（Widgets 的 ``_paint_empty_slot``） --------
@@ -378,49 +377,24 @@ Rectangle {
                     width: root.theme.rackTileWidth
                     height: root.theme.rackTileHeight
                     opacity: root.chromeOpacity
-                    enabled: root.showTiles && !root.leavingNext
+                    enabled: root.showTiles && !root.leavingNext && root.form.state.editable !== false
+                    activeFocusOnTab: enabled && slotItem.supply.length === 0
+                    Accessible.role: Accessible.Button
+                    Accessible.name: qsTr("架位 %1").arg(slotItem.index + 1)
+                    Accessible.onPressAction: if (enabled) root.form.placeSelected(slotItem.index)
+                    Keys.onSpacePressed: root.form.placeSelected(slotItem.index)
+                    Keys.onReturnPressed: root.form.placeSelected(slotItem.index)
 
-                    Canvas {
-                        id: slotCanvas
+                    RackMarkPainted {
                         anchors.fill: parent
-                        onPaint: {
-                            const ctx = getContext("2d");
-                            ctx.reset();
-                            if (slotItem.supply.length > 0)
-                                return;
-                            if (root.form.state.selected.length > 0) {
-                                ctx.fillStyle = root.theme.primary_soft;
-                                ctx.strokeStyle = root.theme.primary;
-                            } else {
-                                ctx.strokeStyle = root.theme.text;
-                            }
-                            ctx.lineWidth = 2;
-                            if (root.form.state.selected.length === 0)
-                                ctx.setLineDash([5, 4]);
-                            ctx.beginPath();
-                            ctx.roundedRect(1, 1, width - 2, height - 2,
-                                            root.theme.radiusCard,
-                                            root.theme.radiusCard);
-                            if (root.form.state.selected.length > 0)
-                                ctx.fill();
-                            ctx.stroke();
-                        }
-                        Connections {
-                            target: root.form
-                            function onChanged() { slotCanvas.requestPaint(); }
-                        }
-                    }
-                    //: 空位上的“架位 N”字样：与 Widgets 的格位提示同一位置。
-                    Text {
-                        anchors.centerIn: parent
-                        visible: false
-                        text: qsTr("架位 ") + (slotItem.index + 1)
-                        color: root.theme.text
-                        font.pointSize: root.theme.fontBody
+                        anchors.margins: -2
+                        visible: slotItem.supply.length === 0 || !root.showTiles
+                        mark: ({kind: "slot", highlighted: root.dropTarget === slotItem.index
+                                || (root.dropTarget === -2 && (slotItem.activeFocus
+                                || root.form.state.selected.length > 0))})
                     }
                     MouseArea {
                         anchors.fill: parent
-                        enabled: root.form.state.editable
                         cursorShape: Qt.PointingHandCursor
                         onClicked: root.form.placeSelected(slotItem.index)
                     }
@@ -460,22 +434,22 @@ Rectangle {
             }
             //: 拖动中的卡片跟着指针走：Widgets 用 0.9 的缩放预览。
             SupplyTile {
-                readonly property var tile: root.tileRect(root.dragging)
                 supply: root.dragging
                 visible: root.dragging.length > 0
+                enabled: false
+                objectName: "rackDragPreview"
                 x: root.dragX
                     - root.theme.rackTileWidth / 2
                 y: root.dragY
                     - root.theme.rackTileHeight / 2
-                width: root.theme.rackTileWidth * 0.9
-                height: root.theme.rackTileHeight * 0.9
-                opacity: 0.9
+                scale: 0.9
                 z: 6
             }
 
             // ---- 向下箭头（Widgets 的 ``_paint_arrow``） -------------------------
             Canvas {
                 id: arrow
+                objectName: "rackArrow"
                 x: (root.theme.rackDesignWidth - root.theme.rackArrowWidth) / 2
                 y: root.theme.rackArrowTop + root.middleShift
                 width: root.theme.rackArrowWidth
@@ -624,6 +598,7 @@ Rectangle {
                 address: root.form.state.sourceAddress
                 picture: root.form.state.signalPicture
                 selected: true
+                selectable: true
                 cardEnabled: false
             }
             InstrumentCard {
@@ -643,6 +618,7 @@ Rectangle {
                 address: root.form.state.analyzerAddress
                 picture: root.form.state.spectrumPicture
                 selected: true
+                selectable: true
                 cardEnabled: false
             }
         }
@@ -675,22 +651,20 @@ Rectangle {
             objectName: "rackBack"
             theme: root.theme
             text: qsTr("上一步")
-            enabled: !root.leavingNext
-            onClicked: root.form.request("back")
+            enabled: !root.leavingNext && !root.returning
+            onClicked: {
+                if (root.externalFlight)
+                    root.backRequested();
+                else
+                    root.form.request("back");
+            }
         }
         Item { Layout.fillWidth: true }
-        Label {
-            objectName: "rackProgress"
-            text: root.form.state.placed + " / " + root.form.state.total
-                + qsTr(" 台电源已排布")
-            color: root.theme.text_secondary
-            font.pointSize: root.theme.fontSmall
-        }
         MeasurementButton {
             objectName: "rackEmptyTray"
             theme: root.theme
             text: qsTr("退回托盘")
-            visible: root.form.state.editable
+            visible: enabled
             enabled: !root.leavingNext && !root.introRunning && root.showTiles
                 && root.form.state.selected.length > 0
                 && root.form.state.slots.indexOf(root.form.state.selected) >= 0
@@ -700,6 +674,8 @@ Rectangle {
             objectName: "rackNext"
             theme: root.theme
             text: qsTr("下一步")
+            Accessible.description: qsTr("%1 / %2 台电源已排布")
+                .arg(root.form.state.placed).arg(root.form.state.total)
             enabled: !root.leavingNext && !root.introRunning && root.showTiles
                 && (!root.form.state.editable || root.form.state.ready)
             highlighted: true
@@ -731,6 +707,7 @@ Rectangle {
     //: 去电源配置页：先淡出除电源卡片外的全部内容，再切页播放卡片展开。
     NumberAnimation {
         id: finishFade
+        objectName: "rackFinishClock"
         target: root
         property: "finishProgress"
         from: 0
@@ -747,16 +724,18 @@ Rectangle {
             if (root.introRunning) {
                 intro.stop();
                 root.introProgress = 1;
-                root.headerProgress = 1;
             }
             headerFade.stop();
             finishFade.stop();
+            root.headerProgress = 1;
+            root.dragging = "";
             root.leavingNext = false;
             root.finishProgress = 0;
         }
     }
     onMotionEnabledChanged: {
         if (!root.motionEnabled) {
+            const advance = root.leavingNext;
             intro.stop();
             headerFade.stop();
             finishFade.stop();
@@ -765,7 +744,13 @@ Rectangle {
             root.introProgress = 1;
             root.headerProgress = 1;
             root.finishProgress = 0;
+            if (advance)
+                root.form.request("next");
         }
     }
     Component.onCompleted: root.startIntroIfNeeded()
+    onFlightProgressChanged: {
+        if (root.entryMotion && root.externalFlight)
+            root.introProgress = root.flightProgress;
+    }
 }

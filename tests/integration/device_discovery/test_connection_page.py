@@ -629,11 +629,18 @@ class InstrumentSetupPageNextWriteTests(InstrumentSetupPageTestCase):
         panel = self._scan()
         panel.set_card_checked("SMW200A（105462）", True)
         requested = []
+        messages = []
+        scan_status = panel.status_label.text()
+        page.discovery_message.connect(messages.append)
         self.connection.next_requested.connect(lambda: requested.append(True))
 
         self.connection.next_btn.click()
 
         self.assertEqual(requested, [True], "写入成功后要进入下一页")
+        self.assertTrue(any("已应用发现设备" in message for message in messages))
+        self.connection.resume()
+        self.assertEqual(panel.status_label.text(), scan_status)
+        self.assertEqual(panel.status_label.isVisible(), bool(scan_status))
         self.assertEqual(set(page.device_bindings), {"signal_generator"})
         self.assertEqual(
             page.build_config()["instruments"]["signal_generator"]["address"],

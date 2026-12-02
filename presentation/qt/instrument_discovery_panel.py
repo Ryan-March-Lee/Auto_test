@@ -495,6 +495,7 @@ class InstrumentDiscoveryPanel(QWidget):
         self.scanner_factory = scanner_factory
         self.worker: DiscoveryWorker | None = None
         self.devices: list[Any] = []
+        self._scan_result_status = ""
         self.last_mode: str = SCAN_MODE_SIMULATED
         self._rows: list[dict[str, Any]] = []
         # 读不出身份的地址按“访客”编号（1、2、…），同一台设备两次刷新拿到同一个号。
@@ -711,6 +712,7 @@ class InstrumentDiscoveryPanel(QWidget):
         只负责释放线程，不能把旧结果补回页面。
         """
         self.devices = []
+        self._scan_result_status = ""
         # 还没换进结果区的结论属于下一次查找：清空后不能再被动画结束事件补上。
         self._pending_outcome = None
         self._invalidate_scan()
@@ -1480,10 +1482,11 @@ class InstrumentDiscoveryPanel(QWidget):
         devices = order_devices_for_cards(result.devices)
         self.devices = devices
         self.last_mode = getattr(result, "mode", self.current_mode())
+        self._scan_result_status = self._results_message(result, devices)
         if not devices:
             # 空结果不发牌：跳过动画并直接回到查找画面，用户可以改网段再试。
             self._fill_cards(devices)
-            message = self._results_message(result, devices)
+            message = self._scan_result_status
             self._set_status(message)
             self.deal_animation.skip(reason="no-cards")
             self._set_phase(DiscoveryPhase.IDLE, outcome="completed-empty")
@@ -1492,7 +1495,7 @@ class InstrumentDiscoveryPanel(QWidget):
         if self.quick_view:
             self._set_phase(DiscoveryPhase.DEALING, outcome="completed")
             self._fill_cards(devices)
-            self._set_status(self._results_message(result, devices))
+            self._set_status(self._scan_result_status)
             self._set_phase(DiscoveryPhase.INTERACTIVE, outcome="completed")
             summary = f"设备扫描完成: 发现 {len(devices)} 台设备"
             details = self.status_label.text()
@@ -1502,7 +1505,7 @@ class InstrumentDiscoveryPanel(QWidget):
         # 卡片因此在可见的卡片区里完成布局，落点冻结之后不会因为刚显示出来而重排。
         self._set_phase(DiscoveryPhase.DEALING, outcome="completed")
         self._fill_cards(devices)
-        self.status_label.setText(self._results_message(result, devices))
+        self.status_label.setText(self._scan_result_status)
         self._sync_results_height()
         details = self.status_label.text()
         summary = f"设备扫描完成: 发现 {len(devices)} 台设备"
@@ -2388,6 +2391,10 @@ class InstrumentDiscoveryPanel(QWidget):
         """显示一次绑定写入的结果（由配置会话回写，避免面板自己猜结果）。"""
         if not self._closed:
             self._set_status(message)
+
+    def restore_scan_result_status(self) -> None:
+        """Restore scan feedback after a successful selection advances the wizard."""
+        self._set_status(self._scan_result_status)
 
 
 __all__ = [

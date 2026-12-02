@@ -71,6 +71,7 @@ class _PanelStub:
         self._interactive = bool(interactive)
         self._selectable = bool(selectable)
         self.messages = []
+        self.scan_status_restored = False
 
     def box_state(self):
         return BOX_STATE_RESULTS
@@ -89,6 +90,9 @@ class _PanelStub:
 
     def show_message(self, message):
         self.messages.append(message)
+
+    def restore_scan_result_status(self):
+        self.scan_status_restored = True
 
     def shutdown(self):
         return True
@@ -177,6 +181,7 @@ class InstrumentSetupPagePortTests(unittest.TestCase):
         self.assertIsInstance(port.requests[0], ApplyDeviceSelectionRequest)
         self.assertEqual(port.requests[0].devices[0].role, "signal_generator")
         self.assertEqual(requested, [True])
+        self.assertTrue(page.discovery_panel.scan_status_restored)
 
     def test_next_stays_when_the_port_rejects_the_selection(self):
         rejected = DeviceBindingResult(

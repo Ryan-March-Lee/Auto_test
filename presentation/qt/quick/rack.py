@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Property, Signal, Slot, QUrl
+from PySide6.QtGui import QGuiApplication
 
 from ..device_cards import instrument_picture_path
 
@@ -11,6 +12,10 @@ class RackBinding(QObject):
     trayChanged = Signal()
     entryPendingChanged = Signal()
     entryRequested = Signal()
+
+    @Property(int, constant=True)
+    def dragDistance(self):
+        return QGuiApplication.styleHints().startDragDistance()
 
     def __init__(self, page, parent):
         super().__init__(parent)
@@ -51,6 +56,7 @@ class RackBinding(QObject):
         }
         return {
             "selected": self._selected,
+            "editable": True,
             "slots": [occupants.get(i, "") for i in range(9)],
             "ready": page.all_supplies_placed(),
             "source": next((entry.code for entry in entries if entry.role_key == "signal_generator"), ""),

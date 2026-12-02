@@ -127,7 +127,7 @@ def _prepare_fixture(root: Path, *, no_driver: bool = False) -> None:
 
 
 def _child_source(frontend: str, fixture: Path, page: str, output: Path,
-                  measurement_parity: bool = False) -> str:
+                  measurement_parity: bool = False, rack_parity: bool = False) -> str:
     return f'''\
 import json
 import os
@@ -323,9 +323,9 @@ def capture(name):
             raise RuntimeError(f"History fixture unexpectedly has a loaded result: {{page_state}}")
     return metadata
 
-def run_discovery():
+def run_discovery(driver_enabled=True):
     if frontend == "widgets":
-        window._enter_test_mode(True)
+        window._enter_test_mode(driver_enabled)
         panel = window.connection_page.discovery_panel
         panel.request_scan()
         worker = panel.worker
@@ -340,7 +340,7 @@ def run_discovery():
         if len([card for card in panel.cards() if card.is_checked()]) != 4:
             raise RuntimeError(f"No selectable fixture devices: {{panel.status_label.text()}}")
     else:
-        wizard.start_session(True)
+        wizard.start_session(driver_enabled)
         wizard.discovery.request("scan")
         worker = wizard.discovery.worker
         if worker is None or not worker.wait(5000):
@@ -471,6 +471,12 @@ else:
         raise RuntimeError(f"Wrong QML page for {{page_name}}: {{wizard.page}}")
 
 record = capture(page_name)
+if {rack_parity!r}:
+    from tools.capture_rack_parity import capture_rack_states
+    record["rackParity"] = capture_rack_states(
+        frontend, window, None if frontend == "widgets" else wizard, output, pump,
+        run_discovery, continue_from_discovery,
+    )
 if {measurement_parity!r}:
     from tools.capture_measurement_parity import capture_measurement_states
     record["measurementParity"] = capture_measurement_states(
@@ -496,7 +502,7 @@ pump(5)
 
 
 def _run_capture(frontend: str, page: str, fixture: Path, output: Path,
-                 measurement_parity: bool = False) -> dict:
+                 measurement_parity: bool = False, rack_parity: bool = False) -> dict:
     environment = dict(os.environ)
     environment["QT_QUICK_BACKEND"] = "software"
     environment["PYTHONIOENCODING"] = "utf-8"
@@ -510,7 +516,7 @@ def _run_capture(frontend: str, page: str, fixture: Path, output: Path,
         with TemporaryDirectory(prefix="qml-parity-child-") as temporary:
             script_path = Path(temporary) / f"{frontend}_{page}.py"
             script_path.write_text(
-                _child_source(frontend, fixture, page, output, measurement_parity), encoding="utf-8",
+                _child_source(frontend, fixture, page, output, measurement_parity, rack_parity), encoding="utf-8",
             )
             completed = subprocess.run(
                 [str(INTERPRETER), str(script_path)],
@@ -547,8 +553,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--page", choices=PAGES, action="append")
     parser.add_argument("--measurement-parity", action="store_true",
                         help="Also capture geometry, live data, and transitions for one measurement page")
+    parser.add_argument("--rack-parity", action="store_true", help="Capture rack states and synchronized flight frames")
     parser.add_argument("--no-driver", action="store_true", help="Use the direct-drive amplifier fixture")
     args = parser.parse_args(argv)
+    if args.rack_parity and args.page != ["rack"]:
+        parser.error("--rack-parity requires --page rack")
     if args.measurement_parity and (not args.page or len(args.page) != 1 or args.page[0] not in (
             "cable_loss", "driver_mapping", "amplifier")):
         parser.error("--measurement-parity requires exactly one measurement --page")
@@ -579,7 +588,7 @@ def main(argv: list[str] | None = None) -> int:
                     _prepare_fixture(fixture, no_driver=args.no_driver)
                     print(f"Capturing {page}/{frontend} ...", flush=True)
                     records[f"{page}.{frontend}"] = _run_capture(
-                        frontend, page, fixture, output, args.measurement_parity,
+                        frontend, page, fixture, output, args.measurement_parity, args.rack_parity,
                     )
             widgets, qml = (records[f"{page}.{frontend}"] for frontend in ("widgets", "qml"))
             conditions = ("width", "height", "devicePixelRatio", "logicalDpi", "clientSize",
@@ -595,6 +604,12 @@ def main(argv: list[str] | None = None) -> int:
                 comparison = compare_measurement_states(widgets, qml)
                 (output / "geometry.json").write_text(
                     json.dumps(comparison, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+                )
+            if args.rack_parity:
+                from tools.capture_rack_parity import compare_rack_states
+                comparison = compare_rack_states(widgets, qml)
+                (output / "geometry.json").write_text(
+                    json.dumps(comparison, indent=2) + "\n", encoding="utf-8",
                 )
     except Exception:
         shutil.rmtree(output, ignore_errors=True)
@@ -662,6 +677,20 @@ def main(argv: list[str] | None = None) -> int:
         "next_page": "welcome",
         "baseline_status": "phase_0_baseline_only; no page is marked visually equivalent",
     }
+    if args.rack_parity:
+        common["source_files"]["rack"].extend([
+            "presentation/qt/quick/ConfigurationWindow.qml",
+            "presentation/qt/quick/WizardCardTransition.qml",
+            "presentation/qt/quick/card_paint_types.py",
+            "presentation/qt/quick/configuration_window.py",
+            "presentation/qt/quick/rack.py",
+            "tools/capture_rack_parity.py",
+        ])
+        common["animations"] = "Static states use disabled motion. Flights are frozen at matching OutCubic progress; end frames show the settled page after skipping the remaining motion."
+        common["not_compared"]["rack"] = ["Interactive drag preview pixels"]
+        common["observed_differences"]["rack"] = ["QML retains the motion toggle when enabled; minor outline and antialiasing differences remain."]
+        common["baseline_status"] = "phase_1_rack_evidence; see the page acceptance record"
+        common.pop("next_page")
     source_digests = {}
     for paths in common["source_files"].values():
         for relative in paths:
@@ -783,6 +812,8 @@ def main(argv: list[str] | None = None) -> int:
             "- `sha256.json` records every PNG produced by this run.",
             "",
         ]
+    if args.rack_parity:
+        lines = ["# QML / Widgets rack parity", "", "See `geometry.json` and `baseline.json` for measured geometry, states and frame times.", ""]
     (output / "README.md").write_text("\n".join(lines), encoding="utf-8")
     hashes = {}
     for path in sorted(output.glob("*.png")):

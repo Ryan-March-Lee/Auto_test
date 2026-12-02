@@ -21,14 +21,23 @@ Rectangle {
     property bool cardIntroActive: false
     //: 从排布页切进来时，覆盖层马上接管卡片；页面第一帧就不要先闪出标题与卡片墙。
     property bool expectCardIntro: false
+    property bool resetScrollOnEntry: false
     readonly property bool introReady: root.introProgress >= 1 - 1e-6
 
+    function resetScroll() {
+        const flickable = scroller.contentItem as Flickable;
+        if (flickable) {
+            flickable.cancelFlick();
+            flickable.contentY = flickable.originY;
+        }
+    }
     function beginCardIntro() {
         if (!root.motionEnabled) {
             root.cardIntroActive = false;
             root.introProgress = 1;
             return;
         }
+        root.resetScroll();
         introFade.stop();
         root.cardIntroActive = true;
         root.introProgress = 0;
@@ -49,8 +58,11 @@ Rectangle {
             introFade.stop();
             root.cardIntroActive = false;
             root.introProgress = 1;
-        } else if (root.expectCardIntro && root.motionEnabled) {
-            root.beginCardIntro();
+        } else {
+            if (root.expectCardIntro && root.motionEnabled)
+                root.beginCardIntro();
+            else if (root.resetScrollOnEntry)
+                root.resetScroll();
         }
     }
     onMotionEnabledChanged: {
@@ -167,9 +179,11 @@ Rectangle {
         }
         ScrollView {
             id: scroller
+            objectName: "powerScrollView"
             Layout.fillWidth: true
             Layout.fillHeight: true
             contentWidth: availableWidth
+            contentHeight: cardWall.height
             clip: true
             ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 

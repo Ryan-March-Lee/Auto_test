@@ -1,0 +1,1981 @@
+{
+  "baseline_commit": "734335e25fc9005f22efe985e86d976c9c4356b1",
+  "no_driver": false,
+  "capture_tool": "tools/capture_qml_widget_baseline.py",
+  "window_client_size_logical_px": [
+    1280,
+    820
+  ],
+  "fixture": "Each capture gets a fresh temporary data root. The tracked config.mock.json and mock_data/ supply the bundled Mock run. The editable draft and simulated registry are derived from config.mock.json with two supplies.",
+  "data_state": "Discovery page: four selectable devices selected and one unknown. Rack page: DP8B1519 in slot 0 and DP8B0885 in slot 1. Power page: both supplies and both channels OFF. Test configuration page: driver mode enabled; the preceding flow sets DP8B1519 CH2 to DUT before entering the page. Measurement pages: bundled Mock connected, idle, no measurement results. History page: no loaded result.",
+  "hardware": "The scanner is explicitly built in SCAN_MODE_SIMULATED using demo_idn_responses from the temporary fixture registry. No TCP scan, VISA resource, or real instrument connection is used.",
+  "production_assembly": "Same window factories and application types as launcher.py --widgets and --quick-preview, called directly for fixture injection. MainWindow uses its default hybrid composition.",
+  "capture": "Fresh process per capture. Full 1280x820 logical client area via QWidget.grab or QQuickWindow.grabWindow; Qt Quick software rendering on both sides, native Windows platform.",
+  "animations": "Static states use disabled motion. Flights are frozen at matching OutCubic progress; end frames show the settled page after skipping the remaining motion.",
+  "source_files": {
+    "welcome": [
+      "presentation/qt/welcome_page.py",
+      "presentation/qt/quick/welcome.py",
+      "presentation/qt/quick/Welcome.qml"
+    ],
+    "discovery": [
+      "presentation/qt/instrument_setup_page.py",
+      "presentation/qt/instrument_discovery_panel.py",
+      "presentation/qt/quick/discovery_session.py",
+      "presentation/qt/quick/DeviceDiscovery.qml"
+    ],
+    "rack": [
+      "presentation/qt/rack_overview_page.py",
+      "presentation/qt/quick/rack_session.py",
+      "presentation/qt/quick/RackOverview.qml",
+      "presentation/qt/quick/ConfigurationWindow.qml",
+      "presentation/qt/quick/WizardCardTransition.qml",
+      "presentation/qt/quick/card_paint_types.py",
+      "presentation/qt/quick/configuration_window.py",
+      "presentation/qt/quick/rack.py",
+      "tools/capture_rack_parity.py"
+    ],
+    "power": [
+      "presentation/qt/power_configuration_page.py",
+      "presentation/qt/power_card_wall.py",
+      "presentation/qt/quick/power_edit_session.py",
+      "presentation/qt/quick/PowerConfigurationForm.qml"
+    ],
+    "test_configuration": [
+      "presentation/qt/test_configuration_page.py",
+      "presentation/qt/quick/test_edit_session.py",
+      "presentation/qt/quick/TestConfigurationPage.qml",
+      "presentation/qt/quick/TestConfigurationForm.qml"
+    ],
+    "cable_loss": [
+      "presentation/qt/cable_loss_page.py",
+      "presentation/qt/quick/measurement_session.py",
+      "presentation/qt/quick/MeasurementWorkspace.qml"
+    ],
+    "driver_mapping": [
+      "presentation/qt/driver_mapping_page.py",
+      "presentation/qt/quick/measurement_session.py",
+      "presentation/qt/quick/MeasurementWorkspace.qml"
+    ],
+    "amplifier": [
+      "presentation/qt/amplifier_page.py",
+      "presentation/qt/quick/measurement_session.py",
+      "presentation/qt/quick/MeasurementWorkspace.qml"
+    ],
+    "history": [
+      "presentation/qt/visualization_page.py",
+      "presentation/qt/quick/history_session.py",
+      "presentation/qt/quick/HistoryWorkspace.qml",
+      "presentation/qt/quick/MeasurementWorkspace.qml"
+    ]
+  },
+  "tests": {
+    "welcome": [
+      "tests/ui/test_quick_host.py",
+      "tests/integration/test_main_window_flow.py"
+    ],
+    "discovery": [
+      "tests/ui/test_quick_discovery_layout.py",
+      "tests/integration/device_discovery/test_discovery_phase.py",
+      "tests/integration/device_discovery/test_panel_presentation.py"
+    ],
+    "rack": [
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_independent_configuration_wizard.py"
+    ],
+    "power": [
+      "tests/ui/test_quick_power_card.py",
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_independent_configuration_wizard.py"
+    ],
+    "test_configuration": [
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_independent_configuration_wizard.py"
+    ],
+    "cable_loss": [
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_simulated_run_lifecycle.py"
+    ],
+    "driver_mapping": [
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_simulated_run_lifecycle.py"
+    ],
+    "amplifier": [
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_simulated_run_lifecycle.py"
+    ],
+    "history": [
+      "tests/integration/test_run_history_service.py",
+      "tests/integration/test_visualization_export.py"
+    ]
+  },
+  "major_interactions": {
+    "welcome": [
+      "Select test mode",
+      "Load a saved configuration"
+    ],
+    "discovery": [
+      "Edit subnet/mode",
+      "Simulated scan",
+      "Select discovered devices",
+      "Apply selection or return"
+    ],
+    "rack": [
+      "Place/move power cards in nine slots",
+      "Back/continue"
+    ],
+    "power": [
+      "Set channel role",
+      "Set voltage/current/protection and order",
+      "Back/continue"
+    ],
+    "test_configuration": [
+      "Edit frequencies, power plans, DUT/driver parameters",
+      "Save, return, simulate final action"
+    ],
+    "cable_loss": [
+      "Configure wiring",
+      "Start/stop/load",
+      "Navigate to another stage"
+    ],
+    "driver_mapping": [
+      "Configure wiring",
+      "Start/stop/load",
+      "Navigate to another stage"
+    ],
+    "amplifier": [
+      "Configure wiring",
+      "Start/stop/load",
+      "Navigate to another stage"
+    ],
+    "history": [
+      "Open/filter/load history",
+      "Browse frequencies",
+      "Open report/export"
+    ]
+  },
+  "not_compared": {
+    "welcome": [
+      "Button hover fill/foreground animation",
+      "Link/button focus and pressed states"
+    ],
+    "discovery": [
+      "Wait-stack and dealing animation frames",
+      "Scan failure/cancel, empty result, partial selection",
+      "Tooltips/focus"
+    ],
+    "rack": [
+      "Interactive drag preview pixels"
+    ],
+    "power": [
+      "Card morph and intro animation frames",
+      "Edited numeric values, invalid, disabled and read-only states",
+      "Different layouts with other supply counts"
+    ],
+    "test_configuration": [
+      "Validation/read-only/finalizing/error states",
+      "Long-form scrolling, edited data"
+    ],
+    "cable_loss": [
+      "Active/waiting/error/completed states",
+      "Stage results, calibration source and graph data",
+      "Connection dialogs"
+    ],
+    "driver_mapping": [
+      "Active/waiting/error/completed states",
+      "Calibration source and graph data",
+      "Connection dialogs"
+    ],
+    "amplifier": [
+      "Active/waiting/error/completed states",
+      "Calibration sources and graph data",
+      "Connection dialogs"
+    ],
+    "history": [
+      "Non-empty history and plotted data",
+      "Picker/load error/export/report dialogs"
+    ]
+  },
+  "screenshots": {
+    "rack.widgets": {
+      "file": "rack-widgets.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "rack",
+      "motionEnabled": false,
+      "pageState": {
+        "slots": {
+          "DP8B1519": 0,
+          "DP8B0885": 1
+        }
+      },
+      "rackParity": {
+        "states": {
+          "tray": {
+            "file": "rack-tray-widgets.png",
+            "slots": {},
+            "nextEnabled": false,
+            "rectangles": {
+              "title": [
+                566.0,
+                12.0,
+                148.0,
+                47.0
+              ],
+              "back": [
+                74.0,
+                772.0,
+                69.0,
+                32.0
+              ],
+              "next": [
+                1137.0,
+                772.0,
+                69.0,
+                32.0
+              ],
+              "actions": [
+                74.0,
+                772.0,
+                1132.0,
+                32.0
+              ],
+              "viewport": [
+                74.0,
+                69.0,
+                1132.0,
+                693.0
+              ],
+              "tray": [
+                82.08571428571429,
+                120.37142857142861,
+                1115.8285714285714,
+                103.09285714285714
+              ],
+              "signal": [
+                98.25714285714285,
+                488.2714285714286,
+                192.03571428571428,
+                254.7
+              ],
+              "spectrum": [
+                989.7071428571428,
+                488.2714285714286,
+                192.03571428571428,
+                254.7
+              ],
+              "slot0": [
+                360.03214285714284,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot1": [
+                554.0892857142858,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot2": [
+                748.1464285714286,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot3": [
+                360.03214285714284,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot4": [
+                554.0892857142858,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot5": [
+                748.1464285714286,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot6": [
+                360.03214285714284,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot7": [
+                554.0892857142858,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot8": [
+                748.1464285714286,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "driver": [
+                464.13571428571424,
+                572.1607142857142,
+                88.94285714285714,
+                86.92142857142856
+              ],
+              "dut": [
+                726.9214285714286,
+                572.1607142857142,
+                88.94285714285714,
+                86.92142857142856
+              ],
+              "arrow": [
+                622.8178571428572,
+                514.55,
+                34.364285714285714,
+                40.42857142857143
+              ],
+              "DP8B1519": [
+                457.06071428571425,
+                124.41428571428574,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "DP8B0885": [
+                651.1178571428571,
+                124.41428571428574,
+                171.82142857142856,
+                80.85714285714286
+              ]
+            }
+          },
+          "partial": {
+            "file": "rack-partial-widgets.png",
+            "slots": {
+              "DP8B1519": 4
+            },
+            "nextEnabled": false,
+            "rectangles": {
+              "title": [
+                566.0,
+                12.0,
+                148.0,
+                47.0
+              ],
+              "back": [
+                74.0,
+                772.0,
+                69.0,
+                32.0
+              ],
+              "next": [
+                1137.0,
+                772.0,
+                69.0,
+                32.0
+              ],
+              "actions": [
+                74.0,
+                772.0,
+                1132.0,
+                32.0
+              ],
+              "viewport": [
+                74.0,
+                69.0,
+                1132.0,
+                693.0
+              ],
+              "tray": [
+                82.08571428571429,
+                120.37142857142861,
+                1115.8285714285714,
+                103.09285714285714
+              ],
+              "signal": [
+                98.25714285714285,
+                488.2714285714286,
+                192.03571428571428,
+                254.7
+              ],
+              "spectrum": [
+                989.7071428571428,
+                488.2714285714286,
+                192.03571428571428,
+                254.7
+              ],
+              "slot0": [
+                360.03214285714284,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot1": [
+                554.0892857142858,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot2": [
+                748.1464285714286,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot3": [
+                360.03214285714284,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot4": [
+                554.0892857142858,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot5": [
+                748.1464285714286,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot6": [
+                360.03214285714284,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot7": [
+                554.0892857142858,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot8": [
+                748.1464285714286,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "driver": [
+                464.13571428571424,
+                572.1607142857142,
+                88.94285714285714,
+                86.92142857142856
+              ],
+              "dut": [
+                726.9214285714286,
+                572.1607142857142,
+                88.94285714285714,
+                86.92142857142856
+              ],
+              "arrow": [
+                622.8178571428572,
+                514.55,
+                34.364285714285714,
+                40.42857142857143
+              ],
+              "DP8B1519": [
+                554.0892857142858,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "DP8B0885": [
+                554.0892857142858,
+                124.41428571428574,
+                171.82142857142856,
+                80.85714285714286
+              ]
+            }
+          },
+          "placed": {
+            "file": "rack-placed-widgets.png",
+            "slots": {
+              "DP8B1519": 0,
+              "DP8B0885": 1
+            },
+            "nextEnabled": true,
+            "rectangles": {
+              "title": [
+                566.0,
+                12.0,
+                148.0,
+                47.0
+              ],
+              "back": [
+                74.0,
+                772.0,
+                69.0,
+                32.0
+              ],
+              "next": [
+                1137.0,
+                772.0,
+                69.0,
+                32.0
+              ],
+              "actions": [
+                74.0,
+                772.0,
+                1132.0,
+                32.0
+              ],
+              "viewport": [
+                74.0,
+                69.0,
+                1132.0,
+                693.0
+              ],
+              "tray": [
+                82.08571428571429,
+                120.37142857142861,
+                1115.8285714285714,
+                103.09285714285714
+              ],
+              "signal": [
+                98.25714285714285,
+                488.2714285714286,
+                192.03571428571428,
+                254.7
+              ],
+              "spectrum": [
+                989.7071428571428,
+                488.2714285714286,
+                192.03571428571428,
+                254.7
+              ],
+              "slot0": [
+                360.03214285714284,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot1": [
+                554.0892857142858,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot2": [
+                748.1464285714286,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot3": [
+                360.03214285714284,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot4": [
+                554.0892857142858,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot5": [
+                748.1464285714286,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot6": [
+                360.03214285714284,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot7": [
+                554.0892857142858,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot8": [
+                748.1464285714286,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "driver": [
+                464.13571428571424,
+                572.1607142857142,
+                88.94285714285714,
+                86.92142857142856
+              ],
+              "dut": [
+                726.9214285714286,
+                572.1607142857142,
+                88.94285714285714,
+                86.92142857142856
+              ],
+              "arrow": [
+                622.8178571428572,
+                514.55,
+                34.364285714285714,
+                40.42857142857143
+              ],
+              "DP8B1519": [
+                360.03214285714284,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "DP8B0885": [
+                554.0892857142858,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ]
+            }
+          },
+          "direct-drive": {
+            "file": "rack-direct-drive-widgets.png",
+            "slots": {
+              "DP8B1519": 0,
+              "DP8B0885": 1
+            },
+            "nextEnabled": true,
+            "rectangles": {
+              "title": [
+                566.0,
+                12.0,
+                148.0,
+                47.0
+              ],
+              "back": [
+                74.0,
+                772.0,
+                69.0,
+                32.0
+              ],
+              "next": [
+                1137.0,
+                772.0,
+                69.0,
+                32.0
+              ],
+              "actions": [
+                74.0,
+                772.0,
+                1132.0,
+                32.0
+              ],
+              "viewport": [
+                74.0,
+                69.0,
+                1132.0,
+                693.0
+              ],
+              "tray": [
+                82.08571428571429,
+                120.37142857142861,
+                1115.8285714285714,
+                103.09285714285714
+              ],
+              "signal": [
+                98.25714285714285,
+                488.2714285714286,
+                192.03571428571428,
+                254.7
+              ],
+              "spectrum": [
+                989.7071428571428,
+                488.2714285714286,
+                192.03571428571428,
+                254.7
+              ],
+              "slot0": [
+                360.03214285714284,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot1": [
+                554.0892857142858,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot2": [
+                748.1464285714286,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot3": [
+                360.03214285714284,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot4": [
+                554.0892857142858,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot5": [
+                748.1464285714286,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot6": [
+                360.03214285714284,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot7": [
+                554.0892857142858,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot8": [
+                748.1464285714286,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "dut": [
+                595.5285714285714,
+                572.1607142857142,
+                88.94285714285714,
+                86.92142857142856
+              ],
+              "arrow": [
+                622.8178571428572,
+                514.55,
+                34.364285714285714,
+                40.42857142857143
+              ],
+              "DP8B1519": [
+                360.03214285714284,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "DP8B0885": [
+                554.0892857142858,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ]
+            }
+          },
+          "mock-snapshot": {
+            "file": "rack-mock-snapshot-widgets.png",
+            "slots": {
+              "DP8B1519": 0,
+              "DP8B0950": 1,
+              "DP8B0885": 2
+            },
+            "nextEnabled": true,
+            "rectangles": {
+              "title": [
+                566.0,
+                12.0,
+                148.0,
+                47.0
+              ],
+              "back": [
+                74.0,
+                772.0,
+                69.0,
+                32.0
+              ],
+              "next": [
+                1137.0,
+                772.0,
+                69.0,
+                32.0
+              ],
+              "actions": [
+                74.0,
+                772.0,
+                1132.0,
+                32.0
+              ],
+              "viewport": [
+                74.0,
+                69.0,
+                1132.0,
+                693.0
+              ],
+              "tray": [
+                82.08571428571429,
+                120.37142857142861,
+                1115.8285714285714,
+                103.09285714285714
+              ],
+              "signal": [
+                98.25714285714285,
+                488.2714285714286,
+                192.03571428571428,
+                254.7
+              ],
+              "spectrum": [
+                989.7071428571428,
+                488.2714285714286,
+                192.03571428571428,
+                254.7
+              ],
+              "slot0": [
+                360.03214285714284,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot1": [
+                554.0892857142858,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot2": [
+                748.1464285714286,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot3": [
+                360.03214285714284,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot4": [
+                554.0892857142858,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot5": [
+                748.1464285714286,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot6": [
+                360.03214285714284,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot7": [
+                554.0892857142858,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot8": [
+                748.1464285714286,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "driver": [
+                464.13571428571424,
+                572.1607142857142,
+                88.94285714285714,
+                86.92142857142856
+              ],
+              "dut": [
+                726.9214285714286,
+                572.1607142857142,
+                88.94285714285714,
+                86.92142857142856
+              ],
+              "arrow": [
+                622.8178571428572,
+                514.55,
+                34.364285714285714,
+                40.42857142857143
+              ],
+              "DP8B1519": [
+                360.03214285714284,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "DP8B0950": [
+                554.0892857142858,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "DP8B0885": [
+                748.1464285714286,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ]
+            }
+          }
+        },
+        "frames": {
+          "return-000": {
+            "file": "rack-return-000-widgets.png",
+            "elapsedMs": 0,
+            "progress": 0.0
+          },
+          "return-160": {
+            "file": "rack-return-160-widgets.png",
+            "elapsedMs": 160,
+            "progress": 0.5409212827988338
+          },
+          "return-350": {
+            "file": "rack-return-350-widgets.png",
+            "elapsedMs": 350,
+            "progress": 0.875
+          },
+          "return-600": {
+            "file": "rack-return-600-widgets.png",
+            "elapsedMs": 600,
+            "progress": 0.9970845481049563
+          },
+          "return-end": {
+            "file": "rack-return-end-widgets.png",
+            "elapsedMs": 700,
+            "progress": 1
+          },
+          "entry-000": {
+            "file": "rack-entry-000-widgets.png",
+            "elapsedMs": 0,
+            "progress": 0.0
+          },
+          "entry-160": {
+            "file": "rack-entry-160-widgets.png",
+            "elapsedMs": 160,
+            "progress": 0.5409212827988338
+          },
+          "entry-350": {
+            "file": "rack-entry-350-widgets.png",
+            "elapsedMs": 350,
+            "progress": 0.875
+          },
+          "entry-600": {
+            "file": "rack-entry-600-widgets.png",
+            "elapsedMs": 600,
+            "progress": 0.9970845481049563
+          },
+          "entry-end": {
+            "file": "rack-entry-end-widgets.png",
+            "elapsedMs": 700,
+            "progress": 1
+          },
+          "next-000": {
+            "file": "rack-next-000-widgets.png",
+            "elapsedMs": 0,
+            "progress": 0.0
+          },
+          "next-100": {
+            "file": "rack-next-100-widgets.png",
+            "elapsedMs": 100,
+            "progress": 0.7669549385525717
+          },
+          "next-200": {
+            "file": "rack-next-200-widgets.png",
+            "elapsedMs": 200,
+            "progress": 0.9877105143377333
+          },
+          "next-end": {
+            "file": "rack-next-end-widgets.png",
+            "elapsedMs": 260,
+            "progress": 1
+          }
+        },
+        "flightDurationMs": 700
+      }
+    },
+    "rack.qml": {
+      "file": "rack-qml.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "rack",
+      "motionEnabled": false,
+      "pageState": {
+        "slots": {
+          "DP8B1519": 0,
+          "DP8B0885": 1
+        }
+      },
+      "rackParity": {
+        "states": {
+          "tray": {
+            "file": "rack-tray-qml.png",
+            "slots": {},
+            "nextEnabled": false,
+            "rectangles": {
+              "title": [
+                566.0,
+                12.0,
+                148.0,
+                47.0
+              ],
+              "back": [
+                74.0,
+                772.0,
+                69.0,
+                32.0
+              ],
+              "next": [
+                1137.0,
+                772.0,
+                69.0,
+                32.0
+              ],
+              "actions": [
+                74.0,
+                772.0,
+                1132.0,
+                32.0
+              ],
+              "viewport": [
+                74.0,
+                69.0,
+                1132.0,
+                693.0
+              ],
+              "signal": [
+                98.25714285714285,
+                488.2714285714286,
+                192.03571428571428,
+                254.7
+              ],
+              "spectrum": [
+                989.7071428571428,
+                488.2714285714286,
+                192.03571428571428,
+                254.7
+              ],
+              "arrow": [
+                622.8178571428572,
+                514.55,
+                34.364285714285714,
+                40.42857142857143
+              ],
+              "dut": [
+                726.9214285714286,
+                572.1607142857142,
+                88.94285714285714,
+                86.92142857142856
+              ],
+              "tray": [
+                82.08571428571429,
+                120.37142857142861,
+                1115.8285714285714,
+                103.09285714285714
+              ],
+              "driver": [
+                464.13571428571424,
+                572.1607142857142,
+                88.94285714285714,
+                86.92142857142856
+              ],
+              "slot0": [
+                360.03214285714284,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot1": [
+                554.0892857142858,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot2": [
+                748.1464285714286,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot3": [
+                360.03214285714284,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot4": [
+                554.0892857142858,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot5": [
+                748.1464285714286,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot6": [
+                360.03214285714284,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot7": [
+                554.0892857142858,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot8": [
+                748.1464285714286,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "DP8B1519": [
+                457.06071428571425,
+                124.41428571428574,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "DP8B0885": [
+                651.1178571428571,
+                124.41428571428574,
+                171.82142857142856,
+                80.85714285714286
+              ]
+            }
+          },
+          "partial": {
+            "file": "rack-partial-qml.png",
+            "slots": {
+              "DP8B1519": 4
+            },
+            "nextEnabled": false,
+            "rectangles": {
+              "title": [
+                566.0,
+                12.0,
+                148.0,
+                47.0
+              ],
+              "back": [
+                74.0,
+                772.0,
+                69.0,
+                32.0
+              ],
+              "next": [
+                1137.0,
+                772.0,
+                69.0,
+                32.0
+              ],
+              "actions": [
+                74.0,
+                772.0,
+                1132.0,
+                32.0
+              ],
+              "viewport": [
+                74.0,
+                69.0,
+                1132.0,
+                693.0
+              ],
+              "signal": [
+                98.25714285714285,
+                488.2714285714286,
+                192.03571428571428,
+                254.7
+              ],
+              "spectrum": [
+                989.7071428571428,
+                488.2714285714286,
+                192.03571428571428,
+                254.7
+              ],
+              "arrow": [
+                622.8178571428572,
+                514.55,
+                34.364285714285714,
+                40.42857142857143
+              ],
+              "dut": [
+                726.9214285714286,
+                572.1607142857142,
+                88.94285714285714,
+                86.92142857142856
+              ],
+              "tray": [
+                82.08571428571429,
+                120.37142857142861,
+                1115.8285714285714,
+                103.09285714285714
+              ],
+              "driver": [
+                464.13571428571424,
+                572.1607142857142,
+                88.94285714285714,
+                86.92142857142856
+              ],
+              "slot0": [
+                360.03214285714284,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot1": [
+                554.0892857142858,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot2": [
+                748.1464285714286,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot3": [
+                360.03214285714284,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot4": [
+                554.0892857142858,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot5": [
+                748.1464285714286,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot6": [
+                360.03214285714284,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot7": [
+                554.0892857142858,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot8": [
+                748.1464285714286,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "DP8B1519": [
+                554.0892857142858,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "DP8B0885": [
+                554.0892857142858,
+                124.41428571428574,
+                171.82142857142856,
+                80.85714285714286
+              ]
+            }
+          },
+          "placed": {
+            "file": "rack-placed-qml.png",
+            "slots": {
+              "DP8B1519": 0,
+              "DP8B0885": 1
+            },
+            "nextEnabled": true,
+            "rectangles": {
+              "title": [
+                566.0,
+                12.0,
+                148.0,
+                47.0
+              ],
+              "back": [
+                74.0,
+                772.0,
+                69.0,
+                32.0
+              ],
+              "next": [
+                1137.0,
+                772.0,
+                69.0,
+                32.0
+              ],
+              "actions": [
+                74.0,
+                772.0,
+                1132.0,
+                32.0
+              ],
+              "viewport": [
+                74.0,
+                69.0,
+                1132.0,
+                693.0
+              ],
+              "signal": [
+                98.25714285714285,
+                488.2714285714286,
+                192.03571428571428,
+                254.7
+              ],
+              "spectrum": [
+                989.7071428571428,
+                488.2714285714286,
+                192.03571428571428,
+                254.7
+              ],
+              "arrow": [
+                622.8178571428572,
+                514.55,
+                34.364285714285714,
+                40.42857142857143
+              ],
+              "dut": [
+                726.9214285714286,
+                572.1607142857142,
+                88.94285714285714,
+                86.92142857142856
+              ],
+              "tray": [
+                82.08571428571429,
+                120.37142857142861,
+                1115.8285714285714,
+                103.09285714285714
+              ],
+              "driver": [
+                464.13571428571424,
+                572.1607142857142,
+                88.94285714285714,
+                86.92142857142856
+              ],
+              "slot0": [
+                360.03214285714284,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot1": [
+                554.0892857142858,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot2": [
+                748.1464285714286,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot3": [
+                360.03214285714284,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot4": [
+                554.0892857142858,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot5": [
+                748.1464285714286,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot6": [
+                360.03214285714284,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot7": [
+                554.0892857142858,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot8": [
+                748.1464285714286,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "DP8B1519": [
+                360.03214285714284,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "DP8B0885": [
+                554.0892857142858,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ]
+            }
+          },
+          "direct-drive": {
+            "file": "rack-direct-drive-qml.png",
+            "slots": {
+              "DP8B1519": 0,
+              "DP8B0885": 1
+            },
+            "nextEnabled": true,
+            "rectangles": {
+              "title": [
+                566.0,
+                12.0,
+                148.0,
+                47.0
+              ],
+              "back": [
+                74.0,
+                772.0,
+                69.0,
+                32.0
+              ],
+              "next": [
+                1137.0,
+                772.0,
+                69.0,
+                32.0
+              ],
+              "actions": [
+                74.0,
+                772.0,
+                1132.0,
+                32.0
+              ],
+              "viewport": [
+                74.0,
+                69.0,
+                1132.0,
+                693.0
+              ],
+              "signal": [
+                98.25714285714285,
+                488.2714285714286,
+                192.03571428571428,
+                254.7
+              ],
+              "spectrum": [
+                989.7071428571428,
+                488.2714285714286,
+                192.03571428571428,
+                254.7
+              ],
+              "arrow": [
+                622.8178571428572,
+                514.55,
+                34.364285714285714,
+                40.42857142857143
+              ],
+              "dut": [
+                595.5285714285714,
+                572.1607142857142,
+                88.94285714285714,
+                86.92142857142856
+              ],
+              "tray": [
+                82.08571428571429,
+                120.37142857142861,
+                1115.8285714285714,
+                103.09285714285714
+              ],
+              "slot0": [
+                360.03214285714284,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot1": [
+                554.0892857142858,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot2": [
+                748.1464285714286,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot3": [
+                360.03214285714284,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot4": [
+                554.0892857142858,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot5": [
+                748.1464285714286,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot6": [
+                360.03214285714284,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot7": [
+                554.0892857142858,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot8": [
+                748.1464285714286,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "DP8B1519": [
+                360.03214285714284,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "DP8B0885": [
+                554.0892857142858,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ]
+            }
+          },
+          "mock-snapshot": {
+            "file": "rack-mock-snapshot-qml.png",
+            "slots": {
+              "DP8B1519": 0,
+              "DP8B0950": 1,
+              "DP8B0885": 2
+            },
+            "nextEnabled": true,
+            "rectangles": {
+              "title": [
+                566.0,
+                12.0,
+                148.0,
+                47.0
+              ],
+              "back": [
+                74.0,
+                772.0,
+                69.0,
+                32.0
+              ],
+              "next": [
+                1137.0,
+                772.0,
+                69.0,
+                32.0
+              ],
+              "actions": [
+                74.0,
+                772.0,
+                1132.0,
+                32.0
+              ],
+              "viewport": [
+                74.0,
+                69.0,
+                1132.0,
+                693.0
+              ],
+              "signal": [
+                98.25714285714285,
+                488.2714285714286,
+                192.03571428571428,
+                254.7
+              ],
+              "spectrum": [
+                989.7071428571428,
+                488.2714285714286,
+                192.03571428571428,
+                254.7
+              ],
+              "arrow": [
+                622.8178571428572,
+                514.55,
+                34.364285714285714,
+                40.42857142857143
+              ],
+              "dut": [
+                726.9214285714286,
+                572.1607142857142,
+                88.94285714285714,
+                86.92142857142856
+              ],
+              "tray": [
+                82.08571428571429,
+                120.37142857142861,
+                1115.8285714285714,
+                103.09285714285714
+              ],
+              "driver": [
+                464.13571428571424,
+                572.1607142857142,
+                88.94285714285714,
+                86.92142857142856
+              ],
+              "slot0": [
+                360.03214285714284,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot1": [
+                554.0892857142858,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot2": [
+                748.1464285714286,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot3": [
+                360.03214285714284,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot4": [
+                554.0892857142858,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot5": [
+                748.1464285714286,
+                324.53571428571433,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot6": [
+                360.03214285714284,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot7": [
+                554.0892857142858,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "slot8": [
+                748.1464285714286,
+                417.5214285714286,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "DP8B1519": [
+                360.03214285714284,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "DP8B0950": [
+                554.0892857142858,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ],
+              "DP8B0885": [
+                748.1464285714286,
+                231.55000000000004,
+                171.82142857142856,
+                80.85714285714286
+              ]
+            }
+          }
+        },
+        "frames": {
+          "return-000": {
+            "file": "rack-return-000-qml.png",
+            "elapsedMs": 0,
+            "progress": 0.0
+          },
+          "return-160": {
+            "file": "rack-return-160-qml.png",
+            "elapsedMs": 160,
+            "progress": 0.5409212827988338
+          },
+          "return-350": {
+            "file": "rack-return-350-qml.png",
+            "elapsedMs": 350,
+            "progress": 0.875
+          },
+          "return-600": {
+            "file": "rack-return-600-qml.png",
+            "elapsedMs": 600,
+            "progress": 0.9970845481049563
+          },
+          "return-end": {
+            "file": "rack-return-end-qml.png",
+            "elapsedMs": 700,
+            "progress": 1
+          },
+          "entry-000": {
+            "file": "rack-entry-000-qml.png",
+            "elapsedMs": 0,
+            "progress": 0.0
+          },
+          "entry-160": {
+            "file": "rack-entry-160-qml.png",
+            "elapsedMs": 160,
+            "progress": 0.5409212827988338
+          },
+          "entry-350": {
+            "file": "rack-entry-350-qml.png",
+            "elapsedMs": 350,
+            "progress": 0.875
+          },
+          "entry-600": {
+            "file": "rack-entry-600-qml.png",
+            "elapsedMs": 600,
+            "progress": 0.9970845481049563
+          },
+          "entry-end": {
+            "file": "rack-entry-end-qml.png",
+            "elapsedMs": 700,
+            "progress": 1
+          },
+          "next-000": {
+            "file": "rack-next-000-qml.png",
+            "elapsedMs": 0,
+            "progress": 0.0
+          },
+          "next-100": {
+            "file": "rack-next-100-qml.png",
+            "elapsedMs": 100,
+            "progress": 0.7669549385525717
+          },
+          "next-200": {
+            "file": "rack-next-200-qml.png",
+            "elapsedMs": 200,
+            "progress": 0.9877105143377333
+          },
+          "next-end": {
+            "file": "rack-next-end-qml.png",
+            "elapsedMs": 260,
+            "progress": 1
+          }
+        },
+        "flightDurationMs": 700
+      }
+    }
+  },
+  "observed_differences": {
+    "rack": [
+      "QML retains the motion toggle when enabled; minor outline and antialiasing differences remain."
+    ]
+  },
+  "baseline_status": "phase_1_rack_evidence; see the page acceptance record",
+  "capture_generated_at_utc": "2026-12-02T16:36:28.736036+00:00",
+  "working_tree_status": [
+    " M presentation/qt/quick/ConfigurationWindow.qml",
+    " M presentation/qt/quick/ParityCard/paritycard.qmltypes",
+    " M presentation/qt/quick/RackOverview.qml",
+    " M presentation/qt/quick/WizardCardTransition.qml",
+    " M presentation/qt/quick/card_paint_types.py",
+    " M presentation/qt/quick/configuration_window.py",
+    " M presentation/qt/quick/discovery_session.py",
+    " M presentation/qt/quick/rack.py",
+    " M presentation/qt/quick/rack_session.py",
+    " M presentation/qt/rack_overview_page.py",
+    " M tests/integration/test_independent_configuration_wizard.py",
+    " M tools/capture_qml_widget_baseline.py",
+    "?? docs/qml-widget-baseline/phase-1-rack/",
+    "?? tools/capture_rack_parity.py"
+  ],
+  "source_digests_sha256": {
+    "presentation/qt/welcome_page.py": "8afcf053ba642f852b787ef275ac0ae4ebcbc473bdc69ab8f18972a73a85517b",
+    "presentation/qt/quick/welcome.py": "fa300b98258bb5c6beda5840a61fcd66ab04df75c86be20ff9141bc7fee1bd3c",
+    "presentation/qt/quick/Welcome.qml": "bc4e87994537f99143cd56fb84a92cbd45f207b7f17763f1753428dc235135b6",
+    "presentation/qt/instrument_setup_page.py": "ff3b5667f7f7ccadac3c4ab886323012627a4f44b9ed0fdce4b9f11fa553f608",
+    "presentation/qt/instrument_discovery_panel.py": "c961e282acdc3e0f265103000f194e9ba95d9066817623c55703e2f1bf55cccb",
+    "presentation/qt/quick/discovery_session.py": "5f05fc5f08a8dffef4edc162fe2d2d5e662e92d0a3aa3d804311868f25266a9c",
+    "presentation/qt/quick/DeviceDiscovery.qml": "f43210ba42915469970c90c79a70ae7267d2f45310588624b0a2f4e9dc3d6886",
+    "presentation/qt/rack_overview_page.py": "2308ec6268869ceed641b876699be58913888e2a0fe37574a5d2e94a274a9c3b",
+    "presentation/qt/quick/rack_session.py": "88ed748faa0dd7de8a508d17934594010796570b77cbec21561f419c6f0fb8ec",
+    "presentation/qt/quick/RackOverview.qml": "242c3775aeaec0a802e23a9f337ee0cdf95ff30cfa11ab98552bea33144a7332",
+    "presentation/qt/quick/ConfigurationWindow.qml": "fd2873f005821b9a80f778ab6245f66a9549b3a5ba1539c26f23b89e7b8eb979",
+    "presentation/qt/quick/WizardCardTransition.qml": "e3ee79cd82d0923166a3056d1d2eebadc50368d686bf92a62b534548ea33c7df",
+    "presentation/qt/quick/card_paint_types.py": "0e0e9c2033e7433d502a3a390a43375e9feade8fba59b7a426cd9cb9c8c17b96",
+    "presentation/qt/quick/configuration_window.py": "4bd18c5d9a183e342fb1b9be30ddea09928a4dfa1fc383cdd936631685ca8b9d",
+    "presentation/qt/quick/rack.py": "2cf59c170a441d7f8a12b476317bfd7429fe9f96d4b175628aaca10ae1e99617",
+    "tools/capture_rack_parity.py": "27cc44b4f6345c95b15e8ee77b8e93f1150bbac3ee2de8c027e17c495dcfa16f",
+    "presentation/qt/power_configuration_page.py": "d27e82b8df1e8f839c1823fe8e6a81069438380ada3382efce19d0e9f2fa5ec2",
+    "presentation/qt/power_card_wall.py": "c0a1d32d0fbe0cbe3e5f9ed1e54dc69d38a2b6d249ffa301c40c926ef9f79edb",
+    "presentation/qt/quick/power_edit_session.py": "f0318e39fac9b6296b3b7f80068a0af46394d0cf76d8c92577882a2a0e0899b3",
+    "presentation/qt/quick/PowerConfigurationForm.qml": "5926b06a11f5c4660dc5a1504b6d861c20b53b36dbf02d91b9a854e370def6e8",
+    "presentation/qt/test_configuration_page.py": "1c5432c8abf572a7f9bf3c18399ade2c13b07644f44b18d6d0e3de8f8080980b",
+    "presentation/qt/quick/test_edit_session.py": "1ea5c97c33b08fe843f8fb43cfcbcca48fcca18de6ead30e279cbca3496f33f9",
+    "presentation/qt/quick/TestConfigurationPage.qml": "cef4959246779caf4d3b8eb78438009b6d422a4c9a1ba34ecec7d49660615f53",
+    "presentation/qt/quick/TestConfigurationForm.qml": "b31a0d26ea9569a05d4487d0f6c7c0ec79d6149ecd59c77d5a3c660a542c7797",
+    "presentation/qt/cable_loss_page.py": "52f695efcd1570b0b6b67930e6b91915c1e1962f374db4c9be01475949f32fa4",
+    "presentation/qt/quick/measurement_session.py": "716e288f726edd6bc80a40d4b544370596cc9ccf037d30a9d5c7e184e32a18db",
+    "presentation/qt/quick/MeasurementWorkspace.qml": "ffd96f36682151b4d80ea8e0830ad594f5c3f4828c1a8ac6b29a55270b6f4521",
+    "presentation/qt/driver_mapping_page.py": "1e8e8909ce6e8ee95034ebd77a06f4dc5cc433b8e7d48c890d572bd38bebb8b1",
+    "presentation/qt/amplifier_page.py": "20f64d34572f2290edc1e507e12452f6244846bc724271b80265d2255dfb1957",
+    "presentation/qt/visualization_page.py": "44e5fc51ac50323e53c5b148e9eb8f74deb0fa6ee36be8295e03a57eee571f66",
+    "presentation/qt/quick/history_session.py": "f3d85effd812c41df194b9e3fc84d797246e26343999bb42c5184bf0872131fa",
+    "presentation/qt/quick/HistoryWorkspace.qml": "986b09b1bef2f4e76ad8100bdaebb2d2e2ec9112974dfd2979e494f30b733ff9",
+    "tests/ui/test_quick_host.py": "f93e0b87482ccefbb72373368a55a39cd42589932b3041f62eaf96e5233dbf55",
+    "tests/integration/test_main_window_flow.py": "d925dd529e4b7afe7d9f64e60ddc2951f08773c86749dab59404173c2f5f0392",
+    "tests/ui/test_quick_discovery_layout.py": "15fefc29ef84f8372fb6e75b3e45faf2d99a9ecfdee31efc0c7276e1f1504bbd",
+    "tests/integration/device_discovery/test_discovery_phase.py": "205be56d057444cad2326054bd089642c7cb436714b9c0f133910f89ad53b350",
+    "tests/integration/device_discovery/test_panel_presentation.py": "8ee8ff0dfe7a3094c7cf0b710e1f25ae0632f3d3bfe3cd6a7c967df8c0622c25",
+    "tests/integration/test_independent_configuration_wizard.py": "afd5a2a30e5b9758d5074cadfd226c514a8613f214f3dbab91b8b2df9799d58a",
+    "tests/ui/test_quick_power_card.py": "14f883bc43af37cc7fe86249e6bd31b614cb4d07a1202f85c0d4c3313f8f1f4d",
+    "tests/integration/test_simulated_run_lifecycle.py": "ee41824181175fef464d4537150e12c98f495cdde1a94adca8ae7c7330593cb3",
+    "tests/integration/test_run_history_service.py": "63e071afe1f2ff3bec54ff5d6a0b772dcb634b6a647e63fabc03efec72ac175b",
+    "tests/integration/test_visualization_export.py": "6bba18cf963de1cdf7a3af4b7b7fcd627fbcdd0c731f8ff29b43229cc227f704",
+    "tools/capture_qml_widget_baseline.py": "3077e708129d1c0a9d8fed2668ede1bc1a11b735665574d592d27ed476c1c43f"
+  },
+  "fixture_digests_sha256": {
+    "config.mock.json": "bd2d3ce569fe2fa7fd086c905427b6b3e624f974752fc16b37f3e47b793d5c75",
+    "mock_data/README.md": "4701c325979af382adacc0db3c74b76be6e6f6b8c15f642999fcfae6a90b8280",
+    "mock_data/amplifier/20261117T070237Z_7b3d9f21.json": "225ec66c7234f9510792e9905702383c530426a74ca98ed0fa669f8f7a237307",
+    "mock_data/amplifier/readings.json": "eb24b3c53ead8e66209879a713ed399a2c93e4917dbf3ed57ccd7a8e7b947c01",
+    "mock_data/amplifier/scenario.json": "ba9a0dd9546e64811bc93b45c08e5c9c1fbde9548208f30bc89f6b9178d1bdc4",
+    "mock_data/cable_loss/20261117T060245Z_9b2e7d10.json": "fc78135d90f2e7e0401d524b6856d07cb62b8f5238623c8f6184643472a307af",
+    "mock_data/cable_loss/readings.json": "a21c920b4bea7c71cfe1132a967b93fee159e556335d6555319cf7ecda510892",
+    "mock_data/cable_loss/scenario.json": "5500374fc8c741965de03ce109d6c49af65e7dee582041e3ca69f76752c829b6",
+    "mock_data/driver_mapping/20261117T060600Z_5c1d9e42.json": "e3e8ab3af822582bd5be9942ff7dd76f5fa0df1c76624d1995e5a13f37ceeb80",
+    "mock_data/driver_mapping/readings.json": "72228e051b88b1a9d3030a0e8c79a42ec1e5255f157d1a4acfffd6205fef2908",
+    "mock_data/driver_mapping/scenario.json": "07f35114a8cf5495ad95a4182e6c5451af70c4648ad24ce92314daddd71bcfb2"
+  },
+  "capture_conditions": {
+    "window_client_size_logical_px": [
+      1280,
+      820
+    ],
+    "screen_geometry": [
+      0,
+      0,
+      1920,
+      1080
+    ],
+    "available_geometry": [
+      0,
+      0,
+      1920,
+      1032
+    ],
+    "window_geometry": [
+      201,
+      41,
+      1280,
+      820
+    ],
+    "logical_dpi": 96.0,
+    "device_pixel_ratio": 1.0,
+    "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+    "resolved_font": "Microsoft YaHei UI",
+    "qt": "6.11.2",
+    "platform": "windows",
+    "qt_quick_backend": "software",
+    "motion_enabled": false
+  },
+  "capture_verification": {
+    "page_count": 1,
+    "paired_screenshot_count": 2,
+    "all_page_states_equal": true,
+    "all_capture_conditions_equal": true,
+    "all_frontends_use_static_motion": true
+  }
+}

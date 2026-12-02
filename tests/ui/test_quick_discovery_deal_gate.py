@@ -90,7 +90,8 @@ class DealFormStub(DeviceListModel):
 
     @Slot(str)
     def request(self, action):
-        pass
+        if action == "clear":
+            self.clear_results()
 
     @Slot()
     def waitCycleFinished(self):
@@ -202,6 +203,35 @@ class DiscoveryDealGateTests(unittest.TestCase):
         self.assertEqual(root.cardOpacity(0), 0)
         self.wait_for_deal(root)
         self.assertEqual(quick_control(self.host, "discovered_k1").opacity(), 1)
+
+    def test_return_keeps_scan_chrome_hidden_until_the_cards_finish(self):
+        root = self.mount()
+        self.form.land_results()
+        self.wait_for_deal(root)
+        title = quick_control(self.host, "discoveryTitle")
+        controls = [quick_control(self.host, name) for name in (
+            "discoveryTitle", "scanSubnetInput", "discoveryScanHint",
+            "discoveryWelcome", "discoveryScanStage",
+        )]
+        self.assertFalse(title.isVisible())
+        self.assertTrue(wait_for_quick(lambda: title.opacity() == 1))
+
+        root.requestClear()
+        layer = quick_control(self.host, "discoveryDeal")
+        self.assertTrue(root.property("returnAnimation"))
+        for control in controls:
+            self.assertFalse(control.isVisible(), control.objectName())
+        self.assertTrue(wait_for_quick(lambda: layer.property("running")))
+        layer.freeze(0)
+        self.assertEqual(layer.property("cardCount"), 2)
+        for control in controls:
+            self.assertFalse(control.isVisible(), control.objectName())
+
+        layer.finishNow()
+        self.assertFalse(root.property("returnAnimation"))
+        for control in controls:
+            self.assertTrue(control.isVisible(), control.objectName())
+        self.assertEqual(title.opacity(), 1)
 
 
 if __name__ == "__main__":

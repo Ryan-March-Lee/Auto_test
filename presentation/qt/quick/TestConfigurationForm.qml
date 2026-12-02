@@ -86,13 +86,16 @@ Rectangle {
 
         ScrollView {
             id: scroller
+            objectName: "testConfigurationScrollView"
             Layout.fillHeight: true
             Layout.fillWidth: true
             clip: true
             contentWidth: availableWidth
+            contentHeight: formContent.implicitHeight
             ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 
             ColumnLayout {
+                id: formContent
                 width: root.columnWidth
                 x: root.contentInset
                 spacing: 12

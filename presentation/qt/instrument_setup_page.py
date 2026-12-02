@@ -505,6 +505,7 @@ class InstrumentSetupPage(QWidget):
         request = ApplyDeviceSelectionRequest.from_assignments(assignments)
         if not self.binding_port.apply_selection(request).ok:
             return
+        panel.restore_scan_result_status()
         self.next_requested.emit()
 
     # ---- 进入页面 ---------------------------------------------------------

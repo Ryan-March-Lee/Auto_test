@@ -237,6 +237,38 @@ def _rounded(rect: QRectF, radius: float = CARD_RADIUS) -> QPainterPath:
     return path
 
 
+def paint_rack_tile(painter: QPainter, rect: QRectF, text: str, font: QFont,
+                    *, highlighted: bool = False) -> None:
+    painter.save()
+    painter.fillPath(_rounded(rect), _PRIMARY_SOFT if highlighted else _SURFACE)
+    painter.setBrush(Qt.NoBrush)
+    painter.setPen(QPen(_PRIMARY if highlighted else _BORDER, 1.0))
+    painter.drawPath(_rounded(rect, 0.5))
+    painter.setPen(_INK)
+    painter.setFont(font)
+    inner = rect.adjusted(_TILE_TEXT_INSET, 0.0, -_TILE_TEXT_INSET, 0.0)
+    painter.drawText(inner, int(Qt.AlignCenter), _elided(font, text, inner.width()))
+    painter.restore()
+
+
+def paint_rack_slot(painter: QPainter, rect: QRectF, *, highlighted: bool) -> None:
+    if highlighted:
+        painter.setBrush(_PRIMARY_SOFT)
+        painter.setPen(QPen(_PRIMARY, 2.0))
+    else:
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(_SLOT_PEN)
+    painter.drawRoundedRect(rect, CARD_RADIUS, CARD_RADIUS)
+
+
+def paint_rack_tray_target(painter: QPainter, rect: QRectF) -> None:
+    pen = QPen(_PRIMARY, 2.0, Qt.DashLine)
+    pen.setDashPattern([5.0, 4.0])
+    painter.setPen(pen)
+    painter.setBrush(Qt.NoBrush)
+    painter.drawRoundedRect(rect, CARD_RADIUS, CARD_RADIUS)
+
+
 def _lerp(start: float, end: float, t: float) -> float:
     return start + (end - start) * t
 
@@ -1006,7 +1038,7 @@ class _RackBoard(QWidget):
         painter.setOpacity(opacity)
         for index, rect in enumerate(self._slot_rects()):
             if self._occupant(index) is None:
-                self._paint_empty_slot(
+                paint_rack_slot(
                     painter, rect, highlighted=self._hover_target == index
                 )
         if self._hover_target == -1:
@@ -1150,83 +1182,15 @@ class _RackBoard(QWidget):
         收拢到收拢卡片高度时不会留下一截被裁开的仪器图。轮廓始终是卡片原本的 1px 细边，
         不另描深色粗边。
         """
-        rect = _lerp_rect(start, end, progress)
-        if rect.width() <= 0.0 or rect.height() <= 0.0:
-            return
-        ratio = float(entry.front.devicePixelRatio()) or 1.0
-        natural_width = entry.front.width() / ratio
-        natural_height = entry.front.height() / ratio
-        factor = rect.width() / natural_width if natural_width > 0.0 else 0.0
-        # 返回动画里 progress 是“已经回到卡片”的比例，位图淡出的方向要跟着反过来。
-        fade = _morph_image_fade(1.0 - progress if reverse else progress)
-
-        painter.save()
-        painter.setClipPath(_rounded(rect))
-        painter.fillPath(_rounded(rect), _SURFACE)
-        if natural_width > 0.0 and natural_height > 0.0 and fade > 0.0:
-            painter.setOpacity(painter.opacity() * fade)
-            draw = QRectF(rect.x(), rect.y(), rect.width(), natural_height * factor)
-            _draw_pixmap(painter, entry.front, draw)
-        painter.restore()
-
-        # 位图自己带 1px 边；淡出时由这一道同样的 1px 边接上，轮廓粗细始终不变。
-        painter.save()
-        painter.setBrush(Qt.NoBrush)
-        painter.setOpacity(painter.opacity() * (1.0 - fade))
-        painter.setPen(QPen(_BORDER, 1.0))
-        painter.drawPath(_rounded(rect, 0.5))
-        painter.restore()
-
-        self._paint_morph_code(
-            painter,
-            entry,
-            rect,
-            factor,
-            progress,
-            tile_font=tile_font or card_code_font(),
-            reverse=reverse,
-        )
-
-    def _paint_morph_code(
-        self,
-        painter: QPainter,
-        entry: RackCardEntry,
-        rect: QRectF,
-        factor: float,
-        progress: float,
-        *,
-        tile_font: QFont,
-        reverse: bool,
-    ) -> None:
-        """设备码：在卡片上的位置与收拢卡片中心之间平滑过渡，字号同步过渡。"""
-        row = entry.code_row
-        if row is None or not entry.code or factor <= 0.0:
-            return
-        font = _morph_code_font(
-            tile_font,
-            card_code_font(),
-            self._transform()[0],
-            progress,
-            reverse=reverse,
-        )
-        text_rect = _morph_code_rect(rect, row, factor, progress, reverse=reverse)
-        painter.save()
-        painter.setFont(font)
-        painter.setPen(_INK)
-        painter.drawText(
-            text_rect,
-            int(Qt.AlignCenter),
-            _elided(font, entry.code, max(1.0, text_rect.width())),
-        )
-        painter.restore()
+        self.paint_power_morph(painter, entry, start, end, progress,
+                               self._transform()[0], tile_font or card_code_font(),
+                               reverse=reverse)
 
     def _paint_middle(self, painter: QPainter, offset: QPointF) -> None:
         painter.save()
         painter.translate(offset)
         for index, rect in enumerate(self._slot_rects()):
-            self._paint_empty_slot(
-                painter, rect, highlighted=self._hover_target == index
-            )
+            paint_rack_slot(painter, rect, highlighted=self._hover_target == index)
         self._paint_arrow(painter)
         self._paint_chain(painter)
         painter.restore()
@@ -1255,52 +1219,89 @@ class _RackBoard(QWidget):
                     rect = _lerp_rect(start, target, progress)
             _draw_pixmap(painter, entry.front, rect)
 
-    def _paint_tile(
-        self,
-        painter: QPainter,
-        rect: QRectF,
-        text: str,
-        font: QFont,
-    ) -> None:
-        """托盘/格位里的电源卡片：与完整卡片一样的 1px 细边，不描深色粗边。
-
-        缩小动画的终点画法与这里完全一致（底色、1px 边、设备码字号与留白），
-        所以动画交回静止画面时不会再跳一下。
-        """
-        painter.save()
-        painter.fillPath(_rounded(rect), _SURFACE)
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(_BORDER, 1.0))
-        painter.drawPath(_rounded(rect, 0.5))
-        painter.setPen(_INK)
-        painter.setFont(font)
-        inner = rect.adjusted(_TILE_TEXT_INSET, 0.0, -_TILE_TEXT_INSET, 0.0)
-        painter.drawText(
-            inner,
-            int(Qt.AlignCenter),
-            _elided(font, text, inner.width()),
-        )
-        painter.restore()
-
-    def _paint_empty_slot(
-        self, painter: QPainter, rect: QRectF, *, highlighted: bool
-    ) -> None:
-        if highlighted:
-            painter.setBrush(_PRIMARY_SOFT)
-            painter.setPen(QPen(_PRIMARY, 2.0))
-            painter.drawRoundedRect(rect, CARD_RADIUS, CARD_RADIUS)
-            return
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(_SLOT_PEN)
-        painter.drawRoundedRect(rect, CARD_RADIUS, CARD_RADIUS)
+    @staticmethod
+    def _paint_tile(painter: QPainter, rect: QRectF, text: str, font: QFont) -> None:
+        paint_rack_tile(painter, rect, text, font)
 
     def _paint_tray_highlight(self, painter: QPainter) -> None:
-        band = self._tray_band()
-        pen = QPen(_PRIMARY, 2.0, Qt.DashLine)
-        pen.setDashPattern([5.0, 4.0])
-        painter.setPen(pen)
+        paint_rack_tray_target(painter, self._tray_band())
+
+    @staticmethod
+    def paint_power_morph(
+        painter: QPainter, entry: RackCardEntry, start: QRectF, end: QRectF,
+        progress: float, scale: float, tile_font: QFont, *, reverse: bool = False,
+    ) -> None:
+        rect = _lerp_rect(start, end, progress)
+        if rect.width() <= 0.0 or rect.height() <= 0.0:
+            return
+        ratio = float(entry.front.devicePixelRatio()) or 1.0
+        natural_width = entry.front.width() / ratio
+        natural_height = entry.front.height() / ratio
+        factor = rect.width() / natural_width if natural_width > 0.0 else 0.0
+        # 返回动画里 progress 是“已经回到卡片”的比例，位图淡出的方向要跟着反过来。
+        fade = _morph_image_fade(1.0 - progress if reverse else progress)
+
+        painter.save()
+        painter.setClipPath(_rounded(rect))
+        painter.fillPath(_rounded(rect), _SURFACE)
+        if natural_width > 0.0 and natural_height > 0.0 and fade > 0.0:
+            painter.setOpacity(painter.opacity() * fade)
+            draw = QRectF(rect.x(), rect.y(), rect.width(), natural_height * factor)
+            _draw_pixmap(painter, entry.front, draw)
+        painter.restore()
+
+        # 位图自己带 1px 边；淡出时由这一道同样的 1px 边接上，轮廓粗细始终不变。
+        painter.save()
         painter.setBrush(Qt.NoBrush)
-        painter.drawRoundedRect(band, CARD_RADIUS, CARD_RADIUS)
+        painter.setOpacity(painter.opacity() * (1.0 - fade))
+        painter.setPen(QPen(_BORDER, 1.0))
+        painter.drawPath(_rounded(rect, 0.5))
+        painter.restore()
+
+        _RackBoard._paint_morph_code(
+            painter,
+            entry,
+            rect,
+            factor,
+            progress,
+            scale=scale,
+            tile_font=tile_font,
+            reverse=reverse,
+        )
+
+    @staticmethod
+    def _paint_morph_code(
+        painter: QPainter,
+        entry: RackCardEntry,
+        rect: QRectF,
+        factor: float,
+        progress: float,
+        *,
+        scale: float,
+        tile_font: QFont,
+        reverse: bool,
+    ) -> None:
+        """设备码：在卡片上的位置与收拢卡片中心之间平滑过渡，字号同步过渡。"""
+        row = entry.code_row
+        if row is None or not entry.code or factor <= 0.0:
+            return
+        font = _morph_code_font(
+            tile_font,
+            card_code_font(),
+            scale,
+            progress,
+            reverse=reverse,
+        )
+        text_rect = _morph_code_rect(rect, row, factor, progress, reverse=reverse)
+        painter.save()
+        painter.setFont(font)
+        painter.setPen(_INK)
+        painter.drawText(
+            text_rect,
+            int(Qt.AlignCenter),
+            _elided(font, entry.code, max(1.0, text_rect.width())),
+        )
+        painter.restore()
 
     def _paint_arrow(self, painter: QPainter) -> None:
         x = _CENTER_X

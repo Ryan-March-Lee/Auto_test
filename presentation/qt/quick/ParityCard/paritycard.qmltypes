@@ -57,4 +57,16 @@ Module {
         Property { name: "progress"; type: "double" }
         Property { name: "cards"; type: "QVariantList" }
     }
+    Component {
+        name: "RackMarkPainted"
+        exports: ["ParityCard/RackMarkPainted 1.0"]
+        prototype: "QQuickItem"
+        Property { name: "mark"; type: "QVariantMap" }
+    }
+    Component {
+        name: "RackCardFlightPainted"
+        exports: ["ParityCard/RackCardFlightPainted 1.0"]
+        prototype: "PowerCardMorphPainted"
+        Property { name: "scene"; type: "QVariantMap" }
+    }
 }

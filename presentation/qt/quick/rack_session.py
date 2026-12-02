@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Property, Signal, Slot, QRectF, QUrl
-from PySide6.QtGui import QImage
+from PySide6.QtGui import QGuiApplication, QImage
 
 from ..config_form_bindings import effective_device_bindings, power_supply_bindings
 from ..config_projection import projected_driver_mode
@@ -14,6 +14,10 @@ from ..rack_layout import SLOT_COUNT, move_rack_supply, valid_rack_slots
 class RackSession(QObject):
     changed = Signal()
     trayChanged = Signal()
+
+    @Property(int, constant=True)
+    def dragDistance(self):
+        return QGuiApplication.styleHints().startDragDistance()
 
     #: ``cable.png`` 的不透明内容包围盒（懒加载缓存，见 :meth:`cable_geometry`）。
     _CABLE_SOURCE: tuple[int, int, int, int] | None = None
@@ -27,6 +31,7 @@ class RackSession(QObject):
         self._selected = ""
         self._tray = []
         self._driver = False
+        self._display_addresses = {}
 
     @staticmethod
     def project(config, slots=None, *, supply_ids=None):
@@ -36,11 +41,19 @@ class RackSession(QObject):
 
     def apply_projection(self, projection):
         self._bindings, self._supplies, self._slots, self._driver = projection
+        self._display_addresses = {}
         self._selected = ""
         self._sync()
 
     def load(self, config, slots=None):
         self.apply_projection(self.project(config, slots))
+
+    def set_discovered_addresses(self, cards):
+        self._display_addresses = {
+            card["role"]: (card["label"], card["address"])
+            for card in cards if card["role"] != "power_supply"
+        }
+        self.changed.emit()
 
     def slots(self):
         return dict(self._slots)
@@ -75,10 +88,10 @@ class RackSession(QObject):
             "spectrumPicture": self._picture("spectrum_analyzer"),
             "sourceModel": self._field("signal_generator", "model"),
             "sourceRole": "信号发生器",
-            "sourceAddress": self._field("signal_generator", "visa_address"),
+            "sourceAddress": self._display_address("signal_generator"),
             "analyzerModel": self._field("spectrum_analyzer", "model"),
             "analyzerRole": "频谱分析仪",
-            "analyzerAddress": self._field("spectrum_analyzer", "visa_address"),
+            "analyzerAddress": self._display_address("spectrum_analyzer"),
             "cablePicture": self._cable_url(),
             #: ``cable.png`` 按不透明内容裁出来的矩形（Widgets 贴图用的就是这一块）。
             "cableSource": {
@@ -94,6 +107,12 @@ class RackSession(QObject):
     def _field(self, role, key):
         binding = self._bindings.get(role, {})
         return str(binding.get(key) or "")
+
+    def _display_address(self, role):
+        label, address = self._display_addresses.get(role, (None, ""))
+        return address if label == self._label(role) else (
+            self._field(role, "visa_address") or self._field(role, "last_ip")
+        )
 
     def _picture(self, role):
         binding = self._bindings.get(role, {})

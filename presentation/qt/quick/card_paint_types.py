@@ -35,6 +35,7 @@ from PySide6.QtCore import (
     Property,
     QElapsedTimer,
     QPointF,
+    QRect,
     QRectF,
     QSize,
     Qt,
@@ -55,13 +56,17 @@ from ..card_deal_animation import (
     CardDealItem,
     DealScene,
 )
-from ..device_cards import CARD_HEIGHT, CARD_WIDTH, InstrumentCardData
+from ..device_cards import CARD_HEIGHT, CARD_WIDTH, InstrumentCardData, card_row_plan
 from ..power_card import (
     PowerChannelData,
     PowerSupplyCardData,
     render_power_card,
 )
 from ..power_card_morph import PowerCardMorphItem, paint_power_card_morph
+from ..rack_overview_page import (
+    RackCardEntry, _RackBoard, _draw_pixmap, _lerp_rect,
+    paint_rack_slot, paint_rack_tile, paint_rack_tray_target,
+)
 from ..scan_card import (
     CARD_TEXT,
     WAIT_CYCLE_MS,
@@ -78,7 +83,7 @@ from ..scan_card import (
     paint_scan_card,
     wait_poses_at,
 )
-from ..theme import CARD_RADIUS, TOKENS
+from ..theme import CARD_RADIUS, TOKENS, card_code_font
 
 #: 投影绘制项比卡片四边各宽多少：投影要露在卡片外面，卡片本体压在它上面。
 CARD_SHADOW_MARGIN = 8.0
@@ -964,6 +969,109 @@ class PowerCardMorphPainted(QQuickPaintedItem):
         )
 
 
+class RackMarkPainted(QQuickPaintedItem):
+    """Rack tiles and drop targets use the Widgets outlines and type metrics."""
+
+    changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._mark = {}
+        self.setAntialiasing(True)
+
+    @Property("QVariantMap", notify=changed)
+    def mark(self):
+        return self._mark
+
+    @mark.setter
+    def mark(self, value):
+        self._mark = _as_mapping(value)
+        self.changed.emit()
+        self.update()
+
+    def paint(self, painter):
+        rect = self.contentsBoundingRect().adjusted(2, 2, -2, -2)
+        highlighted = bool(self._mark.get("highlighted"))
+        kind = self._mark.get("kind")
+        if kind == "tile":
+            paint_rack_tile(painter, rect, self._mark.get("label", ""),
+                            card_code_font(), highlighted=highlighted)
+        elif kind == "slot":
+            paint_rack_slot(painter, rect, highlighted=highlighted)
+        elif kind == "tray":
+            paint_rack_tray_target(painter, rect)
+
+
+class RackCardFlightPainted(PowerCardMorphPainted):
+    """Render discovery cards once, then use the rack's card flight painter."""
+
+    sceneChanged = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._scene = {}
+
+    @Property("QVariantMap", notify=sceneChanged)
+    def scene(self):
+        return self._scene
+
+    @scene.setter
+    def scene(self, value):
+        self._scene = _as_mapping(value)
+        self.sceneChanged.emit()
+        self.update()
+
+    @staticmethod
+    def _build_items(cards, ratio):
+        items = []
+        for card in cards:
+            start = _rect_from(card.get("from"))
+            end = _rect_from(card.get("to"))
+            if start.isEmpty() or end.isEmpty():
+                continue
+            power = card.get("role") == "power_supply"
+            discovery = _rect_from(card.get("discoveryRect"))
+            width = max(1, round(discovery.width())) if power else CARD_WIDTH
+            height = max(1, round(discovery.height())) if power else CARD_HEIGHT
+            code = str(card.get("label", ""))
+            data = InstrumentCardData(
+                heading=code, code=code, role=str(card.get("roleLabel", "")),
+                model=str(card.get("model", "")), address=str(card.get("address", "")),
+                status=str(card.get("status", "")), picture_path=_record_picture_path(card),
+                checked=True, checkable=bool(card.get("selectable")),
+            )
+            front = render_card_front(data, width=width, height=height,
+                                      device_pixel_ratio=ratio, include_code=not power)
+            row = card_row_plan(data, width, height).code if power else None
+            entry = RackCardEntry(str(card.get("role", "")), code, front, QRect(), code_row=row)
+            items.append((entry, start, end))
+        return items
+
+    def paint(self, painter):
+        scale = float(self._scene.get("scale") or 1.0)
+        reverse = bool(self._scene.get("reverse"))
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.scale(scale, scale)
+        font = card_code_font()
+        for entry, start, end in self._items:
+            start = QRectF(start.topLeft() / scale, start.size() / scale)
+            end = QRectF(end.topLeft() / scale, end.size() / scale)
+            rect = _lerp_rect(start, end, self._progress)
+            if entry.role_key != "power_supply":
+                _draw_pixmap(painter, entry.front, rect)
+            elif reverse and self._progress < 0.01:
+                fade = self._progress / 0.01
+                painter.setOpacity(1.0 - fade)
+                paint_rack_tile(painter, rect, entry.code, font)
+                painter.setOpacity(fade)
+                _RackBoard.paint_power_morph(painter, entry, start, end, self._progress,
+                                             scale, font, reverse=True)
+                painter.setOpacity(1.0)
+            else:
+                _RackBoard.paint_power_morph(painter, entry, start, end, self._progress,
+                                             scale, font, reverse=reverse)
+
+
 def _as_mapping(value) -> dict:
     """QML 的 JS 对象 / QVariantMap 统一成普通 dict。"""
     if value is None:
@@ -1058,4 +1166,6 @@ def register_card_types() -> None:
     qmlRegisterType(WaitDeckPainted, CARD_URI, 1, 0, "WaitDeckPainted")
     qmlRegisterType(CardDealPainted, CARD_URI, 1, 0, "CardDealPainted")
     qmlRegisterType(PowerCardMorphPainted, CARD_URI, 1, 0, "PowerCardMorphPainted")
+    qmlRegisterType(RackMarkPainted, CARD_URI, 1, 0, "RackMarkPainted")
+    qmlRegisterType(RackCardFlightPainted, CARD_URI, 1, 0, "RackCardFlightPainted")
     _card_registered = True

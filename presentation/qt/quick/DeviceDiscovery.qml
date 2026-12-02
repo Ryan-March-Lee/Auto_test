@@ -31,6 +31,8 @@ Item {
     //: 显示哪张真实卡片。返回时反过来先翻回背面、再飞回牌堆。
     property bool dealRunning: false
     property bool returnAnimation: false
+    readonly property bool scanControlsVisible: !root.form.state.hasResults
+        && !root.returnAnimation
     //: 发牌真正开始前的“等版面”状态：正常路径下委托随模型重置同步就位，发牌在结果
     //: 落位的同一轮事件里就接管；只有委托还没建好时 ``scheduleDeal`` 才会等一两次
     //: ``Qt.callLater``。这段等待也按“发牌中”处理——真实卡片、状态行与动作行先藏
@@ -144,11 +146,10 @@ Item {
     //: ``status_label`` 紧跟 ``centre_area`` 的位置一致。牌堆比卡片高，上下各溢出一截。
     readonly property int statusTop: root.cardTop + root.cardHeight
         + (root.form.state.scanning ? root.deckOverhang : 0) + root.innerSpacing
-    readonly property int actionsTop: root.form.state.hasResults
-        ? root.innerMargin + root.visibleCardsHeight + root.innerSpacing
-          + (root.statusHeight > 0 ? root.statusHeight + root.innerSpacing : 0)
-        : root.statusTop + (root.statusHeight > 0
-                            ? root.statusHeight + root.innerSpacing : 0)
+    readonly property int resultStatusTop: root.innerMargin + root.visibleCardsHeight
+        + root.innerSpacing
+    readonly property int actionsTop: (root.form.state.hasResults ? root.resultStatusTop
+        : root.statusTop) + (root.statusHeight > 0 ? root.statusHeight + root.innerSpacing : 0)
 
     function cardItem(key) {
         for (let i = 0; i < cardRepeater.count; ++i) {
@@ -253,6 +254,10 @@ Item {
             }
             root.scheduleDeal();
         } else if (!root.form.state.hasResults) {
+            if (root._hadResults) {
+                resultsSurface.cancelFlick();
+                resultsSurface.contentY = resultsSurface.originY;
+            }
             root._hadResults = false;
             root.dealPending = false;
         }
@@ -275,10 +280,11 @@ Item {
         }
         const records = root.dealRecords();
         root._dealGeneration += 1;
+        // 清空结果会切回查找版面，必须先隐藏页头，避免标题透过收牌时的卡缝。
+        root.returnAnimation = records.length > 0;
         root.form.request("clear");
-        if (records.length === 0)
+        if (!root.returnAnimation)
             return;
-        root.returnAnimation = true;
         Qt.callLater(function() {
             if (!root.returnAnimation)
                 return;
@@ -288,7 +294,7 @@ Item {
         });
     }
     function finishDeal() {
-        if (root.dealRunning) {
+        if (root.dealRunning || root.returnAnimation) {
             root.dealRunning = false;
             dealLayer.cancel();
         }
@@ -305,6 +311,8 @@ Item {
     }
     onVisibleChanged: {
         if (!visible) {
+            resultsSurface.cancelFlick();
+            resultsSurface.returnToBounds();
             root.finishDeal();
             if (root.form.finishPendingScan !== undefined)
                 root.form.finishPendingScan();
@@ -319,11 +327,12 @@ Item {
     // ---- 页头：有结果时整块让位 ------------------------------------------------
     Label {
         id: titleLabel
+        objectName: "discoveryTitle"
         x: root.bandX
         y: root.headerTop
         width: root.bandWidth
         height: root.titleHeight
-        visible: !root.form.state.hasResults
+        visible: root.scanControlsVisible
         text: qsTr("仪表配置")
         //: 页面标题字号来自 ``font_page_title``（28pt），与 Widgets 的
         //: ``QLabel[role="pageTitle"]`` 同值；字体族显式给出，避免 QML 默认字体不同。
@@ -334,7 +343,7 @@ Item {
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
         //: 查找中只淡出文字、保留高度：按钮与等待牌堆因此不会上下跳。
-        opacity: root.form.state.scanning || root.returnAnimation ? 0 : 1
+        opacity: root.form.state.scanning ? 0 : 1
         Behavior on opacity {
             enabled: root.motionEnabled
             NumberAnimation { duration: root.theme.motionDataMs }
@@ -347,8 +356,8 @@ Item {
         y: root.scanRowTop
         height: root.scanRowHeight
         spacing: 8
-        visible: !root.form.state.hasResults
-        opacity: root.form.state.scanning || root.returnAnimation ? 0 : 1
+        visible: root.scanControlsVisible
+        opacity: root.form.state.scanning ? 0 : 1
 
         Label {
             anchors.verticalCenter: parent.verticalCenter
@@ -410,10 +419,11 @@ Item {
 
     Label {
         id: hintLabel
+        objectName: "discoveryScanHint"
         x: root.bandX
         y: root.hintTop
         width: root.bandWidth
-        visible: !root.form.state.hasResults
+        visible: root.scanControlsVisible
         text: root.form.state.hint
         wrapMode: Text.Wrap
         horizontalAlignment: Text.AlignHCenter
@@ -422,7 +432,7 @@ Item {
         //: QSS ``QLabel[role="note"]`` 是正文 9.5pt（不是 8.5 的小字）。
         font.pointSize: root.theme.fontBody
         textFormat: Text.PlainText
-        opacity: root.form.state.scanning || root.returnAnimation ? 0 : 1
+        opacity: root.form.state.scanning ? 0 : 1
     }
 
     //: “返回欢迎页”是页头最下面的一行蓝色下划线小字（Widgets 的 link 变体）。
@@ -434,11 +444,11 @@ Item {
         x: Math.round((parent.width - width) / 2)
         y: root.linkTop
         text: qsTr("返回欢迎页")
-        visible: !root.form.state.hasResults
+        visible: root.scanControlsVisible
         color: hover.containsMouse ? root.theme.primary_pressed : root.theme.primary
         font.pointSize: root.theme.fontSmall
         font.underline: true
-        opacity: root.form.state.scanning || root.returnAnimation ? 0 : 1
+        opacity: root.form.state.scanning ? 0 : 1
         MouseArea {
             id: hover
             anchors.fill: parent
@@ -538,8 +548,7 @@ Item {
             y: root.cardTop
             width: root.cardWidth
             height: root.cardHeight
-            visible: !root.form.state.hasResults
-            opacity: root.returnAnimation ? 0 : 1
+            visible: root.scanControlsVisible
 
             ScanPromptCard {
                 //: 与 Widgets 一致：未查找时按钮是“查找设备”（discoveryScan），
@@ -598,10 +607,10 @@ Item {
             objectName: "discoveryStatus"
             x: root.innerMargin
             width: resultsBox.width - 2 * root.innerMargin
-            y: root.statusTop
+            y: root.form.state.hasResults ? root.resultStatusTop : root.statusTop
             height: root.statusHeight
             visible: root.statusHeight > 0 && !root.dealRunning
-                && !root.dealPending
+                && !root.dealPending && !root.returnAnimation
             text: root.form.state.scanning
                 ? (root.form.state.status.length > 0 ? root.form.state.status
                    : qsTr("正在查找设备 …"))

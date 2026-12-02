@@ -106,6 +106,9 @@ class ConfigurationWizard(QObject):
         if page != self._page:
             self.pageLeaving.emit(self._page, page)
             self._page = page
+            # The retained form's navigation actions depend on the current page.
+            if page == "test":
+                self.test.changed.emit()
             self.pageChanged.emit()
 
     @Property(bool, notify=motionChanged)
@@ -270,6 +273,7 @@ class ConfigurationWizard(QObject):
         self.show_page("welcome")
 
     def apply_discovery(self, devices, *, simulated):
+        """Apply the selection and advance, returning only an error for the scan page."""
         reason = self.write_block_reason()
         if reason:
             return reason
@@ -281,8 +285,9 @@ class ConfigurationWizard(QObject):
         self.test.device_selection_finished.emit(outcome.result, "已应用设备")
         self.editor.refresh()
         self.rack.load(self.coordinator.config, self.rack.slots() if self._rack_confirmed else None)
+        self.rack.set_discovered_addresses(self.discovery.selectedCards)
         self.show_page("rack")
-        return "已应用设备"
+        return ""
 
     def accept_rack(self):
         if self.write_block_reason():

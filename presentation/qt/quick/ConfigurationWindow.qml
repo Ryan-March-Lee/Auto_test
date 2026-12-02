@@ -31,12 +31,50 @@ ApplicationWindow {
 
     property var pendingCards: []
     property int transitionGeneration: 0
-    property string transitionSource: ""
     property string transitionKind: ""
     property var transitionTarget: null
     property string priorPage: "welcome"
     property bool pendingPowerMorph: false
     property bool rackEntryMotion: false
+    property bool rackReturning: false
+    // Keep visited forms alive within this session, as the Widgets page stack does.
+    property bool discoveryVisited: false
+    property bool powerVisited: false
+    property bool testVisited: false
+
+    function returnFromRack() {
+        if (rackReturning)
+            return;
+        if (!wizard.motionEnabled || !rackForm.state.editable
+                || discoveryForm.selectedCards.length === 0) {
+            rackForm.request("back");
+            return;
+        }
+        root.settlePendingTransition();
+        cardTransition.finish();
+        rackReturning = true;
+        const source = rackView.item;
+        const target = discoveryView.item;
+        if (!source || !target) {
+            rackReturning = false;
+            rackForm.request("back");
+            return;
+        }
+        transitionKind = "rackReturn";
+        cardTransition.play(discoveryForm.selectedCards.map(card => {
+            const from = root.cardRect("rack", source, card);
+            const to = root.cardRect("discovery", target, card);
+            return root.flightRecord(card, from, to, to);
+        }), {duration: tokens.rackTransitionMs, reverse: true, rackScale: source.sceneScale});
+    }
+
+    function flightRecord(card, from, to, discoveryRect) {
+        return { label: card.label, role: card.role, roleLabel: card.roleLabel ?? "",
+            model: card.model ?? "", address: card.address ?? "", status: card.status ?? "",
+            selectable: card.selectable ?? false, picture: card.picture ?? "",
+            supply: card.supply ?? "", device: card.device ?? ({}),
+            from: from, to: to, discoveryRect: discoveryRect };
+    }
 
     function pageItem(page: string): var {
         if (page === "discovery") return discoveryView.item;
@@ -54,6 +92,11 @@ ApplicationWindow {
     }
 
     function captureCards(previous: string, next: string) {
+        // A page change requested outside the flight must win over its pending Back.
+        if (rackReturning) {
+            rackReturning = false;
+            transitionKind = "";
+        }
         cardTransition.finish();
         ++transitionGeneration;
         pendingCards = [];
@@ -61,26 +104,22 @@ ApplicationWindow {
         transitionTarget = null;
         pendingPowerMorph = false;
         rackEntryMotion = false;
-        const rackDiscovery = previous === "discovery" && next === "rack"
-                           || previous === "rack" && next === "discovery";
+        const rackDiscovery = previous === "discovery" && next === "rack";
         const rackPower = previous === "rack" && next === "power";
         if (!wizard.motionEnabled || (!rackDiscovery && !rackPower))
             return;
         const source = pageItem(previous);
         if (!source)
             return;
-        transitionKind = rackDiscovery
-            ? (previous === "rack" ? "rackReturn" : "rack")
-            : "power";
+        transitionKind = rackDiscovery ? "rack" : "power";
         pendingPowerMorph = transitionKind === "power";
-        rackEntryMotion = transitionKind === "rack";
         const cards = rackDiscovery ? discoveryForm.selectedCards
             : rackForm.state.slots.filter(Boolean).map(supply => ({
                 label: supply, role: "power_supply", supply: supply,
                 device: root.powerForm.devices[supply] ?? ({})
             }));
-        transitionSource = previous;
         pendingCards = cards.map(card => ({card: card, from: cardRect(previous, source, card)}));
+        rackEntryMotion = rackDiscovery && pendingCards.length > 0;
     }
 
     function finishPageChange() {
@@ -89,34 +128,41 @@ ApplicationWindow {
         const generation = transitionGeneration;
         const kind = root.transitionKind;
         Qt.callLater(function() {
-            if (generation !== root.transitionGeneration || !root.wizard.motionEnabled)
+            if (generation !== root.transitionGeneration)
                 return;
             const next = root.wizard.page;
             const target = root.pageItem(next);
+            const cards = root.pendingCards;
+            root.pendingCards = [];
+            root.pendingPowerMorph = false;
             if (target) {
                 if (kind === "power" && typeof target.beginCardIntro === "function")
                     target.beginCardIntro();
                 root.transitionTarget = target;
-                cardTransition.play(root.pendingCards.map(entry => ({
-                    label: entry.card.label,
-                    role: entry.card.role,
-                    picture: entry.card.picture ?? "",
-                    supply: entry.card.supply ?? "",
-                    device: entry.card.device ?? ({}),
-                    from: entry.from,
-                    to: root.cardRect(next, target, entry.card)
-                })), {
+                cardTransition.play(cards.map(entry => root.flightRecord(
+                    entry.card, entry.from, root.cardRect(next, target, entry.card), entry.from)), {
                     duration: kind === "power"
                         ? root.tokens.powerCardMorphMs : root.tokens.rackTransitionMs,
                     easingType: kind === "power"
                         ? Easing.InOutCubic : Easing.OutCubic,
-                    backdrop: kind === "power",
-                    powerMorph: kind === "power"
+                    powerMorph: kind === "power",
+                    rackScale: kind === "rack" ? target.sceneScale : 1
                 });
+            } else {
+                root.completeTransition();
             }
-            root.pendingCards = [];
-            root.pendingPowerMorph = false;
         });
+    }
+
+    function settlePendingTransition() {
+        // A disabled animation can arrive before the queued overlay has started.
+        if (root.pendingCards.length === 0)
+            return;
+        ++root.transitionGeneration;
+        root.pendingCards = [];
+        root.pendingPowerMorph = false;
+        root.transitionTarget = root.pageItem(root.wizard.page);
+        root.completeTransition();
     }
 
     function completeTransition() {
@@ -125,6 +171,12 @@ ApplicationWindow {
         const kind = root.transitionKind;
         root.transitionTarget = null;
         root.transitionKind = "";
+        if (kind === "rackReturn" && root.rackReturning) {
+            root.rackForm.request("back");
+            root.rackReturning = false;
+        }
+        if (kind === "rack" && target)
+            target.completeFlight();
         if (kind === "power" && target
                 && typeof target.completeCardIntro === "function")
             target.completeCardIntro();
@@ -134,15 +186,27 @@ ApplicationWindow {
         target: root.wizard
         ignoreUnknownSignals: true
         function onPageLeaving(previous, next) {
+            if (next === "welcome") {
+                root.discoveryVisited = false;
+                root.powerVisited = false;
+                root.testVisited = false;
+            } else {
+                if (previous === "discovery") root.discoveryVisited = true;
+                if (previous === "power") root.powerVisited = true;
+                if (previous === "test") root.testVisited = true;
+            }
             root.priorPage = previous;
             root.captureCards(previous, next);
         }
         function onPageChanged() { root.finishPageChange(); }
+        function onMotionChanged() {
+            if (!root.wizard.motionEnabled)
+                root.settlePendingTransition();
+        }
     }
     WizardCardTransition {
         id: cardTransition
         anchors.fill: parent
-        tokens: root.tokens
         motionEnabled: root.wizard.motionEnabled
         onFinished: root.completeTransition()
     }
@@ -157,7 +221,8 @@ ApplicationWindow {
     Loader {
         id: discoveryView
         anchors.fill: parent
-        active: root.wizard.page === "discovery"
+        active: root.wizard.page === "discovery" || root.discoveryVisited || root.rackReturning
+        visible: root.wizard.page === "discovery"
         sourceComponent: DeviceDiscovery {
             form: root.discoveryForm
             theme: root.tokens
@@ -174,22 +239,29 @@ ApplicationWindow {
             motionEnabled: root.wizard.motionEnabled
             restoreOnly: root.priorPage === "power"
             entryMotion: root.rackEntryMotion
+            externalFlight: true
+            flightProgress: cardTransition.progress
+            returning: root.rackReturning
+            onBackRequested: root.returnFromRack()
         }
     }
     Loader {
         id: powerView
         anchors.fill: parent
-        active: root.wizard.page === "power"
+        active: root.wizard.page === "power" || root.powerVisited
+        visible: root.wizard.page === "power"
         sourceComponent: PowerConfigurationForm {
             form: root.powerForm
             theme: root.tokens
             motionEnabled: root.wizard.motionEnabled
             expectCardIntro: root.pendingPowerMorph
+            resetScrollOnEntry: root.priorPage === "rack"
         }
     }
     Loader {
         anchors.fill: parent
-        active: root.wizard.page === "test"
+        active: root.wizard.page === "test" || root.testVisited
+        visible: root.wizard.page === "test"
         sourceComponent: TestConfigurationPage {
             form: root.testForm
             theme: root.tokens
@@ -223,6 +295,7 @@ ApplicationWindow {
         theme: root.tokens
         //: 欢迎页保持整页背景；工作台另有顶栏。只在后续向导页面显示悬浮开关。
         visible: root.wizard.page !== "welcome" && root.wizard.page !== "test"
+            && (root.wizard.page !== "rack" || root.wizard.motionEnabled)
             && (root.workspaceForm === null || !root.workspaceForm.active)
         text: root.wizard.motionEnabled ? "关闭动效" : "开启动效"
         onClicked: root.wizard.motionEnabled = !root.wizard.motionEnabled

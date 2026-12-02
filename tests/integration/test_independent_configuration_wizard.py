@@ -114,6 +114,8 @@ class IndependentWizardTests(unittest.TestCase):
             # 排布页先淡出除电源卡片外的内容（260ms），再切到电源页播放卡片展开。
             self.wait_for_page("power")
             self.app.processEvents()
+        if name == "rackBack":
+            self.wait_for_page("discovery" if not self.wizard.write_block_reason() else "welcome")
 
     def wait_for_page(self, page, timeout=3):
         deadline = monotonic() + timeout
@@ -342,9 +344,11 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertTrue(wait_for_quick(lambda: deal.property("running"), 1500))
         self.assertEqual(deal._scene().deck, deck_centre, "收牌落点偏离等待牌堆中心")
         self.assertEqual(self.wizard.discovery.rowCount(), 0)
-        self.assertEqual(quick_control(self.window, "discoveryScanStage").opacity(), 0)
+        self.assertFalse(quick_control(self.window, "discoveryScanStage").isVisible())
+        self.assertFalse(quick_control(self.window, "discoveryTitle").isVisible())
         self.assertTrue(wait_for_quick(lambda: not deal.property("running"), 2500))
-        self.assertEqual(quick_control(self.window, "discoveryScanStage").opacity(), 1)
+        self.assertTrue(quick_control(self.window, "discoveryScanStage").isVisible())
+        self.assertTrue(quick_control(self.window, "discoveryTitle").isVisible())
 
     def test_return_invalidates_queued_scan_results(self):
         release = threading.Event()
@@ -384,6 +388,9 @@ class IndependentWizardTests(unittest.TestCase):
                 self.fail("排布页电源卡一直不可用")
             self.app.processEvents()
             sleep(0.01)
+        self.assertTrue(wait_for_quick(
+            lambda: quick_control(self.window, "rackTitle").opacity() == 1,
+        ))
 
         def center(name):
             item = quick_control(self.window, name)
@@ -403,6 +410,18 @@ class IndependentWizardTests(unittest.TestCase):
         self.click("tray_DP8B0885")
         self.click("rackSlot6")
         self.assertEqual(self.wizard.rack.slots(), {"DP8B1519": 4, "DP8B0885": 6})
+        self.click("slot_DP8B1519")
+        self.click("slot_DP8B0885")
+        self.assertEqual(self.wizard.rack.slots(), {"DP8B1519": 6, "DP8B0885": 4})
+        self.click("slot_DP8B1519")
+        self.click("rackEmptyTray")
+        self.assertEqual(self.wizard.rack.slots(), {"DP8B0885": 4})
+        self.assertFalse(quick_control(self.window, "rackNext").isEnabled())
+        quick_control(self.window, "tray_DP8B1519").forceActiveFocus()
+        QTest.keyClick(self.window, Qt.Key.Key_Space)
+        quick_control(self.window, "rackSlot6").forceActiveFocus()
+        QTest.keyClick(self.window, Qt.Key.Key_Return)
+        self.assertEqual(self.wizard.rack.slots(), {"DP8B1519": 6, "DP8B0885": 4})
         self.click("rackBack")
         self.click("discoveryApply")
         self.assertEqual(self.wizard.rack.slots(), {})
@@ -482,10 +501,15 @@ class IndependentWizardTests(unittest.TestCase):
         QTest.qWait(100)
         self.assertGreater(transition.property("progress"), 0)
         self.assertLess(transition.property("progress"), 1)
-        self.click("rackBack")
-        self.assertEqual(self.wizard.page, "discovery")
+        click_quick_control(self.window, "rackBack")
+        self.assertEqual(self.wizard.page, "rack")
         self.assertTrue(transition.property("running"))
+        self.assertTrue(transition.property("reverse"))
+        rack = quick_control(self.window, "rackOverviewRoot")
+        self.assertTrue(wait_for_quick(lambda: rack.property("middleShift") > 0))
+        self.assertEqual(quick_control(self.window, "rackTitle").opacity(), 0)
         self.click("wizardMotion")
+        self.assertEqual(self.wizard.page, "discovery")
         self.assertFalse(transition.property("running"))
         self.click("discoveryApply")
         self.assertEqual(self.wizard.page, "rack")
@@ -1916,12 +1940,21 @@ class IndependentWizardTests(unittest.TestCase):
                 ends = {role: rect(name) for role, name in target_names.items()}
                 self.assertTrue(transition.property("running"))
                 self.assertEqual(animation_rects(), {role: (origins[role], ends[role]) for role in origins})
-                self.click("rackBack")
-                self.assertEqual(self.wizard.page, "discovery")
-                QTest.qWait(50)
-                self.assertTrue(wait_for_quick(lambda: transition.property("running")))
+                click_quick_control(self.window, "rackBack")
+                self.assertEqual(self.wizard.page, "rack")
+                self.assertTrue(transition.property("running"))
                 returned = {card["role"]: rect("discovered_" + card["key"]) for card in cards}
                 self.assertEqual(animation_rects(), {role: (ends[role], returned[role]) for role in origins})
+                self.wait_for_page("discovery")
+                self.assertFalse(transition.property("running"))
+                self.assertEqual(wizard.discovery.selectedCards, cards)
+                self.assertEqual(wizard.discovery.state["status"], "")
+                self.assertFalse(quick_control(self.window, "discoveryStatus").isVisible())
+                self.assertFalse(quick_control(self.window, "discoveryDeal").property("running"))
+                self.assertEqual(
+                    {card["role"]: rect("discovered_" + card["key"]) for card in cards},
+                    returned,
+                )
         self.click("wizardMotion")
         self.assertFalse(transition.property("running"))
 
@@ -1952,3 +1985,90 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertEqual(self.wizard.page, "power")
         self.assertFalse(transition.property("running"))
         self.assertEqual(self.wizard.power.rack_slots(), {"DP8B1519": 0})
+
+    def test_return_preserves_discovery_scroll_and_bindings_without_redealing(self):
+        wizard = self.wizard
+        self.window.resize(760, 500)
+        wizard.motionEnabled = False
+        registry = migrated_registry()
+        registry.upsert(InstrumentIdentity.from_idn(SMW_IDN), role="signal_generator")
+        registry.upsert(InstrumentIdentity.from_idn(CEYEAR_IDN), role="spectrum_analyzer")
+        wizard.discovery.scanner_factory = lambda _mode: build_scanner(
+            registry=registry, mode=SCAN_MODE_SIMULATED, timeout_s=0.02,
+            responses={
+                ("192.168.1.102", 5555): DP832A_IDN,
+                ("192.168.1.201", 5025): SMW_IDN,
+                ("192.168.1.202", 5025): CEYEAR_IDN,
+                ("192.168.1.150", 5025): "Keysight Technologies,N9020A,MY51234567,A.18.21",
+                ("192.168.1.151", 5025): "Keysight Technologies,N9020A,MY51234568,A.18.21",
+            },
+        )
+        self.click("welcomeWithoutDriver")
+        self.scan_devices()
+        self.click("discoverySelectAll")
+        devices = quick_control(self.window, "discoveryDevices")
+        self.assertGreater(devices.property("contentHeight"), devices.height())
+        devices.setProperty("contentY", 100)
+        self.app.processEvents()
+        original_scroll = devices.property("contentY")
+        self.assertGreater(original_scroll, 0)
+        transition = quick_control(self.window, "wizardCardTransition")
+        cards = wizard.discovery.selectedCards
+        self.assertTrue(cards)
+
+        def discovery_rect(card):
+            item = quick_control(self.window, "discovered_" + card["key"])
+            return item.mapRectToItem(transition, QRectF(0, 0, item.width(), item.height()))
+
+        original = {card["key"]: discovery_rect(card) for card in cards}
+        wizard.motionEnabled = True
+        self.click("discoveryApply")
+        click_quick_control(self.window, "rackBack")
+        self.assertTrue(transition.property("running"))
+        self.assertEqual(
+            [record["to"] for record in transition.property("cards").toVariant()],
+            list(original.values()),
+        )
+        # Resize interrupts the flight, but the pending Back still completes once.
+        self.window.resize(770, 500)
+        self.wait_for_page("discovery")
+        self.assertFalse(transition.property("running"))
+        self.assertEqual(devices.property("contentY"), original_scroll)
+        self.assertEqual(wizard.discovery.selectedCards, cards)
+        self.assertFalse(quick_control(self.window, "discoveryDeal").property("running"))
+
+    def test_back_to_power_and_test_preserves_scroll_and_edits(self):
+        wizard = self.wizard
+        self.window.resize(760, 400)
+        wizard.motionEnabled = False
+        self.click("welcomeWithoutDriver")
+        self.scan_devices()
+        self.click("discoverySelectAll")
+        self.click("discoveryApply")
+        self.assertEqual(wizard.page, "rack")
+        wizard.rack.place("DP8B1519", 0)
+        wizard.rack.place("DP8B0885", 6)
+        self.click("rackNext")
+        power_scroll = quick_control(self.window, "powerScrollView").property("contentItem")
+        self.assertGreater(power_scroll.property("contentHeight"), power_scroll.height() + 30)
+        power_scroll.setProperty("contentY", 30)
+        wizard.power.role("DP8B1519", "CH1", "dut")
+        wizard.power.edit("DP8B1519", "CH1", "voltage", "12.5")
+        self.click("powerNext")
+        test_scroll = quick_control(self.window, "testConfigurationScrollView").property("contentItem")
+        self.assertGreater(test_scroll.property("contentHeight"), test_scroll.height() + 80)
+        test_scroll.setProperty("contentY", 80)
+
+        self.click("configurationBack")
+        self.assertEqual(power_scroll.property("contentY"), 30)
+        self.assertEqual(wizard.power.devices["DP8B1519"]["channels"]["CH1"]["voltage"], "12.5")
+        self.click("powerNext")
+        self.assertEqual(test_scroll.property("contentY"), 80)
+
+        self.click("configurationBack")
+        self.click("powerBack")
+        self.assertEqual(wizard.rack.slots(), {"DP8B1519": 0, "DP8B0885": 6})
+        self.assertEqual(quick_control(self.window, "rackTitle").opacity(), 1)
+        self.assertFalse(quick_control(self.window, "wizardCardTransition").property("running"))
+        self.click("rackNext")
+        self.assertEqual(power_scroll.property("contentY"), power_scroll.property("originY"))

@@ -25,6 +25,7 @@ class DiscoverySession(DeviceListModel):
         self._subnet = DEMO_SUBNET
         self._mode = 0
         self._status = ""
+        self._selection_error = ""
         self._devices = {}
         self._selected = set()
         self._simulated = True
@@ -42,7 +43,7 @@ class DiscoverySession(DeviceListModel):
             "hint": ("模拟数据仅用于离线演示：结果不会写入设备表，也不能用于真实测量。"
                      if self._mode == 0
                      else "将向网段内每个地址发送一条 *IDN? 只读查询；不会改变仪器状态。"),
-            "status": self._status, "scanning": self._visible_scan,
+            "status": self._selection_error or self._status, "scanning": self._visible_scan,
             "editable": not self.wizard.write_block_reason(),
             "ready": self.worker is None, "selectable": bool(applicable),
             "allSelected": bool(applicable) and self._selected == applicable,
@@ -52,16 +53,21 @@ class DiscoverySession(DeviceListModel):
     @Property("QVariantList", notify=DeviceListModel.changed)
     def selectedCards(self):
         cards = []
-        for key, label, *_ in self._rows:
+        for key, label, description, address, status, _, picture, selectable, _ in self._rows:
             if key in self._selected:
                 device = self._devices[key]
-                picture = next(row[6] for row in self._rows if row[0] == key)
+                model, _, role_label_text = description.partition(" · ")
                 cards.append({
                     "key": key,
                     "label": label,
                     "role": device.role,
                     "supply": device.supply_id or "",
                     "picture": picture,
+                    "model": model,
+                    "roleLabel": role_label_text,
+                    "address": address,
+                    "status": status,
+                    "selectable": selectable,
                 })
         return cards
 
@@ -80,6 +86,7 @@ class DiscoverySession(DeviceListModel):
         self._devices.clear()
         self._selected.clear()
         self._status = ""
+        self._selection_error = ""
         self._pending_result = None
         self._wait_cycle_seen = False
         self._scan_started = 0.0
@@ -133,6 +140,7 @@ class DiscoverySession(DeviceListModel):
             self._selected.add(key)
         else:
             self._selected.discard(key)
+        self._selection_error = ""
         self._refresh()
 
     @Slot(str)
@@ -147,10 +155,11 @@ class DiscoverySession(DeviceListModel):
             self.clear()
         elif action == "all" and not self.wizard.write_block_reason():
             self._selected = self._applicable_keys()
+            self._selection_error = ""
             self._refresh()
         elif action == "apply" and self._selected:
             devices = [device for key, device in self._devices.items() if key in self._selected]
-            self._status = self.wizard.apply_discovery(devices, simulated=self._simulated)
+            self._selection_error = self.wizard.apply_discovery(devices, simulated=self._simulated)
             self.changed.emit()
         elif action == "welcome":
             self.wizard.returnToWelcome()

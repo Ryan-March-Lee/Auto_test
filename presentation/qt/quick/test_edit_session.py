@@ -60,6 +60,7 @@ class TestEditSession(QObject):
 
     def apply_config(self, config):
         self.config = self.form_adapter().apply_configuration(config)
+        self._update_power_scan_input_limits()
         self.device_bindings = effective_device_bindings(config)
         self._error = ""
         self.mark_clean()

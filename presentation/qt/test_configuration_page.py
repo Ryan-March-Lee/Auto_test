@@ -642,11 +642,12 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         if self.power_scan_summary.property("tone") != summary_tone:
             set_tone(self.power_scan_summary, summary_tone)
 
-    def _update_power_scan_input_limits(self, maximum: float | None = None) -> None:
-        """扫描计划的DUT输入功率字段上限始终跟随DUT最大输入功率。"""
-        limit = self.max_input_power.value() if maximum is None else float(maximum)
+    def _update_power_scan_input_limits(self, maximum: float) -> None:
+        """同步全部扫描行的上限和读数后，再刷新一次预览。"""
         for row in self.power_scan_plan_rows:
-            self._update_power_scan_input_limits_for_row(row, limit)
+            with QSignalBlocker(row):
+                self._update_power_scan_input_limits_for_row(row, maximum)
+        self._refresh_power_scan_previews()
 
     def _update_power_scan_input_limits_for_row(
         self, row: PowerSweepPlanRow, maximum: float | None = None
@@ -793,7 +794,6 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         self.previous_step_btn.clicked.connect(self.power_step_requested.emit)
         self.add_power_scan_plan_btn.clicked.connect(self.add_power_scan_plan)
         self.rebuild_power_scan_plan_btn.clicked.connect(self.rebuild_power_scan_plans)
-        self.max_input_power.valueChanged.connect(self._refresh_power_scan_previews)
         self.max_input_power.valueChanged.connect(self._update_power_scan_input_limits)
         for widget in (self.freq_start, self.freq_stop, self.freq_step):
             widget.valueChanged.connect(self._on_frequency_changed)

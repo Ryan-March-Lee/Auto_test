@@ -35,7 +35,7 @@ class NumberField(TextField):
 
     def setMaximum(self, maximum):
         self.maximum = float(maximum)
-        return None
+        self.setText(self.text())
 
     def setText(self, text):
         super().setText(text)

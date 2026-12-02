@@ -56,11 +56,10 @@ class NumericTextField(QLineEdit):
         return self._decimals
 
     def setMaximum(self, maximum) -> None:
-        """更新可输入上限，不改写当前值；超限的已填值交由表单校验提示。"""
+        """保留输入文本，并让因上限提高而合法的文本立即生效。"""
         self._maximum = float(maximum)
-        self.setValidator(
-            QDoubleValidator(self._minimum, self._maximum, self._decimals, self)
-        )
+        self.validator().setTop(self._maximum)
+        self._on_text_changed(self.text())
 
     def value(self) -> float:
         return self._value
@@ -114,8 +113,8 @@ class NumericTextField(QLineEdit):
         # 输入过程中的空文本、负号、小数点等中间态不改变已提交的数值。
         if (
             number is None
-            or number < self._minimum
-            or number > self._maximum
+            or not self._minimum <= number <= self._maximum
+            or not self.hasAcceptableInput()
         ):
             return
         number = round(number, self._decimals)

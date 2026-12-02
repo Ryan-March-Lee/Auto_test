@@ -96,6 +96,15 @@ class AssemblyPlanIsPureTests(unittest.TestCase):
         self.assertNotIn("open_resource", source)
         self.assertNotIn("list_resources", source)
 
+    def test_drain_shutdown_reuses_channel_delay_and_falls_back_to_group_delay(self):
+        config = _config()
+        config["dut_config"] = {"drain_channel": {"supply_id": "DP8B1519", "channel": "CH2"}}
+        config["power_supply_assignment"]["dut_amplifier"]["power_plan"]["inter_channel_delay_s"] = 3.0
+        config["instruments"]["power_supplies"]["DP8B1519"]["channels"]["CH2"]["power_on_delay_s"] = 2.0
+        policy = hardware_assembly_plan(config).drain_shutdown_policy
+        self.assertIsNone(policy.safe_voltage_v)
+        self.assertEqual(policy.delays_s, {"DP8B1519/CH1": 3.0, "DP8B1519/CH2": 2.0})
+
     def test_plan_carries_ordered_power_plans_and_log_texts(self):
         plan = hardware_assembly_plan(_config())
 

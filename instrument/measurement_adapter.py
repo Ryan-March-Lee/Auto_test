@@ -272,7 +272,7 @@ class PortMeasurementAdapter:
         self._configure_plan(self.driver_power_plan)
 
     def setup_dut_power(self) -> None:
-        self._require_power_plan_ready("dut")
+        self._require_power_plan_ready()
         self._configure_plan(self.dut_power_plan)
 
     def _configure_plan(self, plan: PowerGroupPlan) -> None:
@@ -288,16 +288,14 @@ class PortMeasurementAdapter:
     def power_on_sequence(self) -> None:
         self._power_group_on("dut", self.dut_power_plan)
 
-    def _require_power_plan_ready(self, group: str) -> None:
+    def _require_power_plan_ready(self) -> None:
         if isinstance(self.session, ManagedInstrumentSession):
             self.session.require_power_shutdown_allowed()
-            if group == "dut" and self.session.shutdown_policy is not None:
-                self.session.shutdown_policy.require_threshold()
 
     def _power_group_on(self, group: str, plan: PowerGroupPlan) -> None:
         if plan.is_empty:
             return
-        self._require_power_plan_ready(group)
+        self._require_power_plan_ready()
         # 先登记整组计划：上电中途失败或取消时，后续清理仍会重试所有可能已有输出的
         # 通道；控制器内部的 best-effort 回滚只是第一道清理，不是最后一道。会话
         # 同步登记同样的通道，这样 close()/end_stage() 不依赖适配器内部状态。

@@ -13,12 +13,11 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Iterable, Mapping
 
 from application.errors import (
     CleanupError,
-    DeviceCapabilityError,
     FailureRecord,
     MeasurementError,
     cause_of,
@@ -51,23 +50,19 @@ class PowerOffInterlock(CleanupError):
 
 @dataclass(frozen=True)
 class DrainShutdownPolicy:
-    """以配置中的 DUT 物理通道和台架阈值核验掉电。"""
+    """确认漏极输出关闭，再按 DUT 通道间隔下电；可选核验残压。"""
 
     drains: tuple[str, ...]
     protected_channels: frozenset[str]
-    safe_voltage_v: float | None
-
-    def require_threshold(self) -> float:
-        if self.safe_voltage_v is None:
-            raise DeviceCapabilityError(
-                "缺少已验证的漏极安全电压阈值 other_parameters.drain_safe_voltage_v"
-            )
-        return self.safe_voltage_v
+    safe_voltage_v: float | None = None
+    delays_s: Mapping[str, float] = field(default_factory=dict)
 
     def require_safe(self, supply, drain: str, *, timeout_s: float) -> None:
-        limit = self.require_threshold()
         if supply.read_output_enabled(drain, timeout_s=timeout_s) is not False:
             raise PowerOffInterlock(f"{drain} 输出未确认关闭")
+        limit = self.safe_voltage_v
+        if limit is None:
+            return
         voltage = supply.read_voltage_v(drain, timeout_s=timeout_s)
         if not math.isfinite(voltage) or not 0 <= voltage < limit:
             raise PowerOffInterlock(f"{drain} 实测 {voltage:g} V，尚未低于 {limit:g} V")
@@ -287,8 +282,6 @@ class PowerController:
         已尝试的通道一起逆序关断；关断失败的通道保留在 :attr:`remaining_channels`。
         """
         self._power_attempted = True
-        if self.shutdown_policy is not None and set(self.channels).intersection(self.shutdown_policy.drains):
-            self.shutdown_policy.require_threshold()
         powered: list[str] = []
         for index, channel in enumerate(self.channels):
             self._cancellation_guard(check_cancelled, timeout_s)
@@ -381,11 +374,24 @@ class PowerController:
         failures: list[FailureRecord] = []
         policy = self.shutdown_policy
         drain_failures: list[FailureRecord] = []
-        for channel in self._shutdown_order(channels):
+        settled_drains: set[str] = set()
+        ordered = self._shutdown_order(channels)
+        dut_channels = frozenset() if policy is None else policy.protected_channels.union(policy.drains)
+        pending_dut = sum(token in dut_channels for token in ordered)
+        for channel in ordered:
+            if channel in dut_channels:
+                pending_dut -= 1
             try:
                 if policy is not None and channel in policy.protected_channels:
                     if drain_failures:
                         raise PowerOffInterlock("漏极关断尚未确认，保留偏置", drain_failures)
+                    for drain in policy.drains:
+                        if drain not in settled_drains:
+                            # 此轮未处理的漏极，也必须从确认 OFF 后开始计时。
+                            if delay := policy.delays_s.get(drain, 0.0):
+                                policy.require_safe(self.power_supply, drain, timeout_s=timeout_s)
+                                self.sleep_fn(delay)
+                            settled_drains.add(drain)
                     for drain in policy.drains:
                         policy.require_safe(self.power_supply, drain, timeout_s=timeout_s)
                 if policy is not None and channel in policy.drains:
@@ -397,6 +403,11 @@ class PowerController:
                     )
                 else:
                     self.power_supply.set_output_enabled(channel, False, timeout_s=timeout_s)
+                if policy is not None and channel in dut_channels and pending_dut:
+                    if delay := policy.delays_s.get(channel, 0.0):
+                        self.sleep_fn(delay)
+                    if channel in policy.drains:
+                        settled_drains.add(channel)
             except Exception as error:
                 logger.error(
                     "关闭电源通道失败 %s: %s", self.channel_display(channel), error

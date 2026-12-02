@@ -16,6 +16,7 @@ from tests.test_amplifier_use_case import _Instrument, _request
 
 DRAIN = "drain/CH2"
 BIAS = "gate/CH1"
+BIAS_2 = "gate/CH2"
 
 
 class _PowerSupply:
@@ -26,6 +27,8 @@ class _PowerSupply:
         self.apply_on_failure = False
         self.failed_off_write = False
         self.drain_voltage = 0.0
+        self.voltage_reads = 0
+        self.stuck_output = False
 
     def connect(self, **kwargs):
         pass
@@ -40,7 +43,8 @@ class _PowerSupply:
             if self.apply_on_failure:
                 self.states[channel] = enabled
             raise PowerCommunicationError(DRAIN, TimeoutError("断线"))
-        self.states[channel] = enabled
+        if channel != DRAIN or not self.stuck_output:
+            self.states[channel] = enabled
 
     def read_output_enabled(self, channel, **kwargs):
         if channel == DRAIN and self.disconnected and self.failed_off_write:
@@ -48,22 +52,23 @@ class _PowerSupply:
         return self.states[channel]
 
     def read_voltage_v(self, channel, **kwargs):
+        self.voltage_reads += 1
         return self.drain_voltage
 
 
 class InterlockTests(unittest.TestCase):
-    def make_port(self, supply, *, threshold=0.5):
-        policy = DrainShutdownPolicy((DRAIN,), frozenset({BIAS}), threshold)
+    def make_port(self, supply, *, threshold=0.5, channels=(BIAS, DRAIN), delays=None, sleeper=lambda _: None):
+        policy = DrainShutdownPolicy((DRAIN,), frozenset(channels) - {DRAIN}, threshold, delays or {})
         session = ManagedInstrumentSession(
             SimulatedSignalGenerator(), SimulatedSpectrumAnalyzer(), supply,
-            shutdown_policy=policy, halt_power_off_on_failure=True, sleep_fn=lambda _: None,
+            shutdown_policy=policy, halt_power_off_on_failure=True, sleep_fn=sleeper,
         )
         session.validate()
         session.connect()
         session.prepare()
-        session.mark_powered(channels=(BIAS, DRAIN))
+        session.mark_powered(channels=channels)
         return PortMeasurementAdapter(
-            session, dut_power_plan=PowerGroupPlan.from_channels((BIAS, DRAIN))
+            session, dut_power_plan=PowerGroupPlan.from_channels(channels), sleep_fn=sleeper,
         )
 
     def test_failed_drain_off_blocks_bias_in_emergency_and_in_later_close(self):
@@ -71,7 +76,7 @@ class InterlockTests(unittest.TestCase):
             with self.subTest(applied=applied):
                 supply = _PowerSupply()
                 supply.apply_on_failure = applied
-                port = self.make_port(supply)
+                port = self.make_port(supply, threshold=None)
                 self.assertTrue(port.emergency_power_off_all())
                 self.assertTrue(port.close_all(close_rf=True))
                 expected = [(DRAIN, False)]
@@ -101,14 +106,45 @@ class InterlockTests(unittest.TestCase):
         self.assertTrue(port.session.signal_generator.connected)
         self.assertEqual(supply.attempts, [])
 
-    def test_missing_threshold_blocks_dut_setup_and_power_on(self):
+    def test_no_threshold_allows_dut_and_waits_between_shutdown_actions(self):
         supply = _PowerSupply()
+        supply.disconnected = False
+        waits = []
+        port = self.make_port(
+            supply, threshold=None, channels=(BIAS, BIAS_2, DRAIN),
+            delays={DRAIN: 2, BIAS_2: 3, BIAS: 4},
+            sleeper=lambda seconds: waits.append((seconds, supply.attempts[-1])),
+        )
+        port.setup_dut_power()
+        port.power_on_sequence()
+        self.assertEqual(supply.attempts, [(BIAS, True), (BIAS_2, True), (DRAIN, True)])
+        port.power_off_sequence()
+        self.assertEqual(supply.attempts[-3:], [(DRAIN, False), (BIAS_2, False), (BIAS, False)])
+        self.assertEqual(waits, [(2, (DRAIN, False)), (3, (BIAS_2, False))])
+        self.assertEqual(supply.voltage_reads, 0)
+
+    def test_no_threshold_still_requires_off_readback(self):
+        supply = _PowerSupply()
+        supply.disconnected = False
+        supply.stuck_output = True
         port = self.make_port(supply, threshold=None)
-        with self.assertRaisesRegex(DeviceCapabilityError, "drain_safe_voltage_v"):
-            port.setup_dut_power()
-        with self.assertRaisesRegex(DeviceCapabilityError, "drain_safe_voltage_v"):
-            port.power_on_sequence()
-        self.assertEqual(supply.attempts, [])
+        self.assertTrue(port.close_all(close_rf=True))
+        self.assertEqual(supply.attempts, [(DRAIN, False)])
+        self.assertTrue(supply.states[BIAS])
+
+    def test_loss_of_readback_during_delay_blocks_bias_shutdown(self):
+        supply = _PowerSupply()
+        supply.disconnected = False
+
+        def drop_link(seconds):
+            self.assertEqual(seconds, 2)
+            supply.disconnected = True
+            supply.failed_off_write = True
+
+        port = self.make_port(supply, threshold=None, delays={DRAIN: 2}, sleeper=drop_link)
+        self.assertTrue(port.close_all(close_rf=True))
+        self.assertEqual(supply.attempts, [(DRAIN, False)])
+        self.assertTrue(supply.states[BIAS])
 
 
 class _InterruptedSweep(_Instrument):

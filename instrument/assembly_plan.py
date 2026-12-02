@@ -233,8 +233,13 @@ def _drain_shutdown_policy(config, routing, resolution) -> DrainShutdownPolicy |
         or not 0 < voltage < math.inf
     ):
         raise ValueError("other_parameters.drain_safe_voltage_v 必须是经验证的有限正电压值")
+    dut_plan = routing.dut_power_plan
+    delays = {
+        step.channel: dut_plan.inter_channel_delay_s if step.power_on_delay_s is None else step.power_on_delay_s
+        for step in dut_plan.channels
+    }
     return DrainShutdownPolicy(
-        tuple(drains), frozenset(routing.dut_power_plan.tokens).difference(drains), voltage
+        tuple(drains), frozenset(dut_plan.tokens).difference(drains), voltage, _readonly(delays),
     )
 
 

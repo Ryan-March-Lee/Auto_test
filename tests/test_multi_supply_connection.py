@@ -174,7 +174,8 @@ class _FakeResource:
         if command.startswith("OUTP?"):
             return self.output_overrides.get(command.split()[1], self._outputs)
         if command in self.protection_readback_overrides:
-            return self.protection_readback_overrides[command]
+            response = self.protection_readback_overrides[command]
+            return response() if callable(response) else response
         for kind, source in (("OVP", "VOLTage"), ("OCP", "CURRent")):
             if command.startswith(f":OUTP:{kind}"):
                 field, channel = command.split()
@@ -545,7 +546,16 @@ class MultiSupplyConnectionTests(unittest.TestCase):
 
         dut = manager.resource(SUPPLY_A).commands
         first_on = dut.index(("write", ":OUTPut CH1,ON"))
-        self.assertEqual(dut.count(("query", "OUTP? CH1")), 2)  # 连接检查 + 上电前检查
+        self.assertEqual(dut.count(("query", "OUTP? CH1")), 3)  # 连接 + 两次写入前
+        before, after_setpoints, before_protection, after_protection = [
+            index for index, operation in enumerate(dut) if operation == ("query", ":OUTP:OVP:QUES? CH2")
+        ]
+        self.assertLess(before, dut.index(("write", ":SOURce1:VOLTage 2.8")))
+        self.assertLess(dut.index(("write", ":SOURce2:CURRent 2")), after_setpoints)
+        self.assertLess(after_setpoints, before_protection)
+        self.assertLess(before_protection, dut.index(("write", ":SOURce1:VOLTage:PROTection 3.08")))
+        self.assertLess(dut.index(("write", ":SOURce2:CURRent:PROTection:STATe OFF")), after_protection)
+        self.assertLess(after_protection, first_on)
         self.assertLess(dut.index(("write", ":SOURce1:VOLTage:PROTection:STATe OFF")),
                         dut.index(("write", ":SOURce1:VOLTage:PROTection 3.08")))
         self.assertLess(dut.index(("write", ":SOURce1:CURRent:PROTection 0.11")),
@@ -562,7 +572,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
             (":OUTP:OVP? CH2", "ON", DeviceCapabilityError, "期望 OFF，回读 ON"),
             (":OUTP:OVP:VAL? CH2", "30", DeviceCapabilityError, "OVP 阈值 30 偏离冻结值 30.8"),
             (":OUTP:OCP? CH2", "unknown", ProtocolError, "OCP 启用状态 无法识别"),
-            (":OUTP:OCP:QUES? CH2", "YES", DeviceCapabilityError, "OCP 保护已触发"),
+            (":OUTP:OCP:QUES? CH2", "YES", DeviceCapabilityError, "写入保护配置前检测到 OCP 告警"),
         ):
             with self.subTest(command=command):
                 config = _two_supply_config()
@@ -577,6 +587,106 @@ class MultiSupplyConnectionTests(unittest.TestCase):
                         port.power_on_sequence()
                     self.assertEqual(port.close_all(), [])
                 self.assertFalse(any(command.startswith(":OUTPut ") for _, command in dut.commands))
+
+    def test_ovp_alarm_reports_the_write_phase_and_blocks_the_entire_group(self):
+        clear = ("write", ":OUTP:OVP:CLEAR CH2")
+        setpoint = ("write", ":SOURce2:VOLTage 28")
+        protection = ("write", ":SOURce2:VOLTage:PROTection 30.8")
+        for has_history, trigger, phase, expected_threshold in (
+            (False, setpoint, "写入电压/限流后", "32"),
+            (False, protection, "写入保护配置后", "30.8"),
+            (True, setpoint, "写入电压/限流后", "32"),
+        ):
+            with self.subTest(has_history=has_history, phase=phase):
+                config = _two_supply_config()
+                ch2 = config["instruments"]["power_supplies"]["DP8B1519"]["channels"]["CH2"]
+                ch2["voltage"].update(protection=30.8, protection_enabled=True)
+                manager = _FakeResourceManager()
+                with _ConfigFile(config) as path, _PatchedManager(manager):
+                    port = create_measurement_port(path, mode="hardware")
+                    self.addCleanup(port.close_all)
+                    dut = manager.resource(SUPPLY_A)
+                    dut.protection_readback_overrides.update({
+                        ":OUTP:OVP:QUES? CH2": lambda: (
+                            "YES" if trigger in dut.commands or (has_history and clear not in dut.commands) else "NO"
+                        ),
+                        ":SOURce2:VOLTage?": lambda: "28" if setpoint in dut.commands else "16",
+                        ":OUTP:OVP:VAL? CH2": lambda: "30.8" if protection in dut.commands else "32",
+                    })
+                    with self.assertRaisesRegex(DeviceCapabilityError, f"DP8B1519/CH2 {phase}检测到 OVP 告警，未上电") as error:
+                        port.setup_dut_power()
+                        port.power_on_sequence()
+                    self.assertEqual(port.close_all(), [])
+                self.assertIn("电压设定 28 V", str(error.exception))
+                self.assertIn(f"OVP 阈值 {expected_threshold} V", str(error.exception))
+                writes = [command for kind, command in dut.commands if kind == "write"]
+                self.assertFalse(any(command.startswith(":OUTPut ") for command in writes))
+                self.assertEqual([command for command in writes if "CLEAR" in command.upper()],
+                                 [clear[1]] if has_history else [])
+                if trigger == setpoint:
+                    self.assertIn(setpoint[1], writes)
+                    self.assertFalse(any(":PROTection" in command for command in writes))
+                else:
+                    self.assertIn(protection[1], writes)
+
+    def test_safe_old_protection_alarm_is_cleared_once_before_setting_or_power_on(self):
+        for kind, source, setting, threshold in (("OVP", "VOLTage", "16", "17.6"), ("OCP", "CURRent", "1", "1.1")):
+            with self.subTest(protection=kind):
+                clear = ("write", f":OUTP:{kind}:CLEAR CH2")
+                alarm = ("query", f":OUTP:{kind}:QUES? CH2")
+                manager = _FakeResourceManager()
+                with _ConfigFile(_two_supply_config()) as path, _PatchedManager(manager):
+                    port = create_measurement_port(path, mode="hardware")
+                    self.addCleanup(port.close_all)
+                    dut = manager.resource(SUPPLY_A)
+                    dut.protection_readback_overrides.update({
+                        alarm[1]: lambda: "NO" if clear in dut.commands else "YES",
+                        f":SOURce2:{source}?": setting,
+                        f":OUTP:{kind}:VAL? CH2": threshold,
+                        f":MEASure:{source}? CH2": "0",
+                    })
+                    port.setup_dut_power()
+                    port.power_on_sequence()
+                    self.assertEqual(port.close_all(), [])
+                commands = dut.commands
+                cleared_at = commands.index(clear)
+                first_setpoint = commands.index(("write", ":SOURce1:VOLTage 2.8"))
+                self.assertIn(("query", f":MEASure:{source}? CH2"), commands[:cleared_at])
+                self.assertEqual(commands[cleared_at + 1:cleared_at + 3], [("query", "OUTP? CH2"), alarm])
+                self.assertLess(cleared_at, first_setpoint)
+                self.assertIn(("write", ":OUTPut CH2,ON"), commands[first_setpoint:])
+                self.assertEqual([op for op in commands if op[0] == "write" and "CLEAR" in op[1].upper()], [clear])
+
+    def test_old_alarm_stops_if_values_or_clear_readback_are_not_safe(self):
+        clear = ("write", ":OUTP:OVP:CLEAR CH2")
+        for setting, measured, output_after, message, expected_writes in (
+            ("17.6", "0", "OFF", "未低于 OVP 阈值", []),
+            ("16", "20", "OFF", "未低于 OVP 阈值", []),
+            ("16", "invalid", "OFF", "实测值 无法解析", []),
+            ("16", "0", "OFF", "清除历史标记后仍检测到 OVP 告警", [clear]),
+            ("16", "0", "ON", "清除 OVP 告警后输出未关闭", [clear]),
+        ):
+            with self.subTest(setting=setting, measured=measured, output_after=output_after):
+                manager = _FakeResourceManager()
+                with _ConfigFile(_two_supply_config()) as path, _PatchedManager(manager):
+                    port = create_measurement_port(path, mode="hardware")
+                    self.addCleanup(port.close_all)
+                    dut = manager.resource(SUPPLY_A)
+                    original_query = dut.query
+                    dut.query = lambda command: (
+                        output_after if command == "OUTP? CH2" and clear in dut.commands else original_query(command)
+                    )
+                    dut.protection_readback_overrides.update({
+                        ":OUTP:OVP:QUES? CH2": "YES",
+                        ":SOURce2:VOLTage?": setting,
+                        ":MEASure:VOLTage? CH2": measured,
+                        ":OUTP:OVP:VAL? CH2": "17.6",
+                    })
+                    error = ProtocolError if measured == "invalid" else DeviceCapabilityError
+                    with self.assertRaisesRegex(error, f"DP8B1519/CH2 .*{message}"):
+                        port.setup_dut_power()
+                    self.assertEqual(port.close_all(), [])
+                self.assertEqual([op for op in dut.commands if op[0] == "write"], expected_writes)
 
     def test_live_output_or_incomplete_protection_config_prevents_any_protection_write(self):
         for failure, message in (

@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
 from application.errors import DeviceCapabilityError, ProtocolError
+from infrastructure.logging.app_logging import get_logger
 
 if TYPE_CHECKING:
     from .assembly_plan import HardwareAssemblyPlan
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
 
 _SCPI_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?")
 ProtectionSettings = tuple[bool | None, float | None, bool | None, float | None]
+logger = get_logger(__name__)
 
 
 class PowerProtectionSetup:
@@ -25,21 +27,58 @@ class PowerProtectionSetup:
             for channel, settings in supply.protections.items()
         }
 
-    def __call__(self, tokens: tuple[str, ...], check_cancelled: Callable[[], None] | None) -> None:
-        def check() -> None:
-            if check_cancelled is not None:
-                check_cancelled()
-
+    def check_before_writes(
+        self, tokens: tuple[str, ...], check_cancelled: Callable[[], None] | None, *,
+        phase: str, clear_history: bool = False,
+    ) -> None:
         # 先检查整组；后面的通道失败时，不允许先开启前面的通道。
         for token in tokens:
-            check()
             driver, channel, settings = self._channels[token]
-            if output_state(driver.transport.query(f"OUTP? {channel}").strip(), f"{token} 输出状态"):
-                raise DeviceCapabilityError(f"{token} 输出未关闭，禁止写入保护配置和上电")
+            query = _checked_query(driver, check_cancelled)
+            if output_state(query(f"OUTP? {channel}"), f"{token} 输出状态"):
+                raise DeviceCapabilityError(f"{token} 输出未关闭，禁止写入电源参数和上电")
             for kind, enabled, threshold in _settings(settings):
                 _require_configured(token, kind, enabled, threshold)
                 if threshold is None:
                     raise DeviceCapabilityError(f"{token} 冻结配置缺少有效的 {kind} 阈值")
+        if clear_history:
+            self._clear_history(tokens, check_cancelled, phase=phase)
+        else:
+            self.check_alarms(tokens, check_cancelled, phase=phase)
+
+    def _clear_history(
+        self, tokens: tuple[str, ...], check_cancelled: Callable[[], None] | None, *, phase: str
+    ) -> None:
+        alarms = []
+        for token in tokens:
+            driver, channel, settings = self._channels[token]
+            query = _checked_query(driver, check_cancelled)
+            for kind, _, _ in _settings(settings):
+                if _alarm_present(query, token, channel, kind, phase=phase):
+                    alarms.append((token, kind))
+
+        for token, kind in alarms:
+            driver, channel, _ = self._channels[token]
+            _clear_alarm_label(driver, token, channel, kind, check_cancelled)
+
+        if alarms:
+            self.check_alarms(tokens, check_cancelled, phase="清除历史标记后复查时")
+
+    def check_alarms(
+        self, tokens: tuple[str, ...], check_cancelled: Callable[[], None] | None, *, phase: str
+    ) -> None:
+        for token in tokens:
+            driver, channel, settings = self._channels[token]
+            query = _checked_query(driver, check_cancelled)
+            for kind, _, _ in _settings(settings):
+                _require_alarm_clear(query, token, channel, kind, phase=phase)
+
+    def __call__(self, tokens: tuple[str, ...], check_cancelled: Callable[[], None] | None) -> None:
+        self.check_before_writes(tokens, check_cancelled, phase="写入保护配置前")
+
+        def check() -> None:
+            if check_cancelled is not None:
+                check_cancelled()
 
         for token in tokens:
             driver, channel, settings = self._channels[token]
@@ -61,13 +100,23 @@ class PowerProtectionSetup:
 
         for token in tokens:
             driver, channel, settings = self._channels[token]
-
-            def query(command: str) -> str:
-                check()
-                return driver.transport.query(command).strip()
-
+            query = _checked_query(driver, check_cancelled)
             for kind, enabled, threshold in _settings(settings):
-                verify_protection(query, token, channel, kind, enabled, threshold, verify_inactive_threshold=True)
+                verify_protection(
+                    query, token, channel, kind, enabled, threshold,
+                    verify_inactive_threshold=True, alarm_phase="写入保护配置后",
+                )
+
+
+def _checked_query(
+    driver: ScpiPowerSupplyDriver, check_cancelled: Callable[[], None] | None
+) -> Callable[[str], str]:
+    def query(command: str) -> str:
+        if check_cancelled is not None:
+            check_cancelled()
+        return driver.transport.query(command).strip()
+
+    return query
 
 
 def _settings(settings: ProtectionSettings):
@@ -82,6 +131,68 @@ def _require_configured(token: str, protection: str, enabled: bool | None, thres
         raise DeviceCapabilityError(f"{token} 冻结配置缺少有效的 {protection} 阈值")
 
 
+def _alarm_present(
+    query: Callable[[str], str], token: str, channel: str, protection: str, *, phase: str | None
+) -> bool:
+    alarm = query(f":OUTP:{protection}:QUES? {channel}").upper()
+    if alarm not in {"YES", "NO"}:
+        context = f"（{phase}）" if phase is not None else ""
+        raise ProtocolError(f"{token} {protection} 告警状态无法识别{context}：{alarm!r}")
+    return alarm == "YES"
+
+
+def _clear_alarm_label(
+    driver: ScpiPowerSupplyDriver, token: str, channel: str, protection: str,
+    check_cancelled: Callable[[], None] | None,
+) -> None:
+    query = _checked_query(driver, check_cancelled)
+    source, label, unit = _protection_quantity(protection)
+    threshold = read_number(query(f":OUTP:{protection}:VAL? {channel}"), f"{token} {protection} 阈值")
+    setting = read_number(query(f":SOURce{channel.removeprefix('CH')}:{source}?"), f"{token} {label}")
+    measured = read_number(query(f":MEASure:{source}? {channel}"), f"{token} 实测值")
+    if max(setting, measured) >= threshold:
+        raise DeviceCapabilityError(
+            f"{token} {label} {setting:g} {unit} 或实测值 {measured:g} {unit} 未低于 "
+            f"{protection} 阈值 {threshold:g} {unit}，禁止清除告警和上电"
+        )
+    if output_state(query(f"OUTP? {channel}"), f"{token} 输出状态"):
+        raise DeviceCapabilityError(f"{token} 输出未关闭，禁止清除 {protection} 告警和上电")
+    if check_cancelled is not None:
+        check_cancelled()
+    # DP800 的 OUTPut 形式只清标记；SOURce 形式会同时开启输出。
+    driver.transport.write(f":OUTP:{protection}:CLEAR {channel}")
+    if output_state(query(f"OUTP? {channel}"), f"{token} 输出状态"):
+        raise DeviceCapabilityError(f"{token} 清除 {protection} 告警后输出未关闭，已停止测量")
+    _require_alarm_clear(query, token, channel, protection, phase="清除历史标记后仍")
+    logger.info("%s 已清除上电前的 %s 告警标记，输出仍关闭", token, protection)
+
+
+def _protection_quantity(protection: str) -> tuple[str, str, str]:
+    return ("VOLTage", "电压设定", "V") if protection == "OVP" else ("CURRent", "限流设定", "A")
+
+
+def _require_alarm_clear(
+    query: Callable[[str], str], token: str, channel: str, protection: str, *, phase: str | None = None
+) -> None:
+    if _alarm_present(query, token, channel, protection, phase=phase):
+        if phase is None:  # 掉线恢复保持原有联锁和错误信息。
+            raise DeviceCapabilityError(f"{token} {protection} 保护已触发")
+        source, label, unit = _protection_quantity(protection)
+        number = channel.removeprefix("CH")
+        details = []
+        for command, field in (
+            (f":SOURce{number}:{source}?", label),
+            (f":OUTP:{protection}:VAL? {channel}", f"{protection} 阈值"),
+        ):
+            try:
+                value = read_number(query(command), f"{token} {field}")
+            except ProtocolError:
+                details.append(f"{field}回读失败")
+            else:
+                details.append(f"{field} {value:g} {unit}")
+        raise DeviceCapabilityError(f"{token} {phase}检测到 {protection} 告警，未上电（{'；'.join(details)}）")
+
+
 def verify_protection(
     query: Callable[[str], str],
     token: str,
@@ -91,12 +202,9 @@ def verify_protection(
     expected_threshold: float | None,
     *,
     verify_inactive_threshold: bool = False,
+    alarm_phase: str | None = None,
 ) -> None:
-    alarm = query(f":OUTP:{protection}:QUES? {channel}").upper()
-    if alarm == "YES":
-        raise DeviceCapabilityError(f"{token} {protection} 保护已触发")
-    if alarm != "NO":
-        raise ProtocolError(f"{token} {protection} 告警状态无法识别：{alarm!r}")
+    _require_alarm_clear(query, token, channel, protection, phase=alarm_phase)
     enabled = output_state(query(f":OUTP:{protection}? {channel}"), f"{token} {protection} 启用状态")
     if expected_enabled is not None and enabled != expected_enabled:
         raise DeviceCapabilityError(

@@ -8,6 +8,7 @@ from application.errors import FailureRecord, SpectrumAnalyzerCommunicationError
 from infrastructure.logging.app_logging import get_logger
 
 from .power_control import PowerControlError, PowerController, PowerGroupPlan, PowerOffInterlock
+from .power_protection import PowerProtectionSetup
 from .safety import InstrumentSafetyError
 from .session import ManagedInstrumentSession
 from .transport.scpi_transport import ScpiTransportError
@@ -52,7 +53,7 @@ class PortMeasurementAdapter:
         power_channel_labels: Mapping[str, str] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         cancellation_check: Callable[[], None] | None = None,
-        prepare_power_group: Callable[[tuple[str, ...], Callable[[], None] | None], None] | None = None,
+        prepare_power_group: PowerProtectionSetup | None = None,
         reconnect_spectrum: Callable[[Callable[[], None]], None] | None = None,
     ):
         self.session = session
@@ -300,11 +301,18 @@ class PortMeasurementAdapter:
         self._configure_plan(self.dut_power_plan)
 
     def _configure_plan(self, plan: PowerGroupPlan) -> None:
+        protection = self._prepare_power_group
+        if protection is not None:
+            protection.check_before_writes(
+                plan.tokens, self.cancellation_check, phase="写入电压/限流前", clear_history=True,
+            )
         for step in plan.channels:
             if step.voltage_v is not None:
                 self.power_supply.set_voltage_v(step.channel, step.voltage_v)
             if step.current_a is not None:
                 self.power_supply.set_current_limit_a(step.channel, step.current_a)
+        if protection is not None:
+            protection.check_alarms(plan.tokens, self.cancellation_check, phase="写入电压/限流后")
 
     def power_on_driver(self) -> None:
         self._power_group_on("driver", self.driver_power_plan)

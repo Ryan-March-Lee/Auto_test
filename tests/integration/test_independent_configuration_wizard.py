@@ -14,6 +14,7 @@ from time import monotonic, sleep
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+import weakref
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
@@ -2154,3 +2155,40 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertFalse(quick_control(self.window, "wizardCardTransition").property("running"))
         self.click("rackNext")
         self.assertEqual(power_scroll.property("contentY"), power_scroll.property("originY"))
+
+    def test_rebuilding_the_window_repeatedly_leaves_no_reference_cycle_to_the_root(self):
+        """反复装、拆窗口不得把已销毁的 QML 根窗口留在引用环里。
+
+        旧实现让 ``workspace.window`` 强引用根窗口，QML 一侧又反过来引用工作台，
+        两者构成只能由循环 GC 回收的环。同进程再装窗口时，回收恰好落在 QML 装配
+        中途，Qt 仍在使用已销毁的包装对象，进程以原生中止退出（本模块默认的第 5
+        轮装配即可复现）。工作台改为弱引用后环断开，已销毁窗口的包装对象立即释放。
+        """
+        for round_index in range(6):
+            with self.subTest(round=round_index):
+                temporary = TemporaryDirectory()
+                self.addCleanup(temporary.cleanup)
+                paths = PathService(Path(temporary.name))
+                shutil.copy2(Path(__file__).resolve().parents[2] / "config.mock.json",
+                             paths.project_root)
+                paths.config_file.write_text(json.dumps(_fully_valid_gui_config()), encoding="utf-8")
+                engine, window, wizard = build_configuration_window(
+                    paths=paths, scanner_factory=two_supply_factory,
+                )
+                window.show()
+                self.app.processEvents()
+                self.assertTrue(window.isVisible())
+                self.assertIs(wizard.workspace.window, window)
+                wrapper = weakref.ref(window)
+                window.close()
+                if wizard.closeConfirmationOpen:
+                    wizard.confirmClose(True)
+                self.app.processEvents()
+                self.assertFalse(window.isVisible(), wizard.message)
+                engine.deleteLater()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                # 引擎删除后根窗口在 C++ 侧已销毁，工作台不得再交回一个失效的包装对象。
+                self.assertIsNone(wizard.workspace.window)
+                del engine, window, wizard
+                # 断开引用环以后，包装对象由引用计数立即释放，不会被拖到下一轮装配中途。
+                self.assertIsNone(wrapper())

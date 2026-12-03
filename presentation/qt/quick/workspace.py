@@ -1,7 +1,9 @@
 """Persistent workbench state for the independent QML window."""
 
 import math
+import weakref
 
+import shiboken6
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
 from application.run_stages import stage_start_block_reason
@@ -46,7 +48,7 @@ class Workspace(QObject):
     def __init__(self, wizard):
         super().__init__(wizard)
         self.wizard = wizard
-        self.window = None
+        self._window = None
         self.coordinator = wizard.coordinator
         self.controller = self.coordinator.controller
         self._stages = {stage.key: stage for stage in MEASUREMENT_STAGES}
@@ -97,6 +99,26 @@ class Workspace(QObject):
         wizard.pageChanged.connect(self._sync_page)
         wizard.sessionReset.connect(self.reset)
         wizard.test.runStatusChanged.connect(self._session_changed)
+
+    @property
+    def window(self):
+        """当前独立窗口；只留弱引用，避免与 QML 根窗口互相持有形成引用环。
+
+        QML 根窗口是 :class:`QQmlApplicationEngine` 的 ``rootObject``，引擎删除后
+        它在 C++ 侧已经销毁。工作台若还握着这个 Python 包装对象的强引用，两者就
+        构成只能由循环 GC 回收的环：下一次装配窗体的过程中被 GC 回收时，Qt 仍在
+        使用已销毁的包装对象，表现为访问冲突或 ``Cannot create window: no screens
+        available`` 后进程中止。这里只保存弱引用，窗口随引擎一并释放。
+        """
+        target = self._window
+        if target is None:
+            return None
+        window = target()
+        return window if window is not None and shiboken6.isValid(window) else None
+
+    @window.setter
+    def window(self, value):
+        self._window = None if value is None else weakref.ref(value)
 
     rail = Property(QObject, lambda self: self._rail, constant=True)
     progress = Property(QObject, lambda self: self._progress, constant=True)

@@ -301,6 +301,19 @@ class WorkspaceBinding:
         associated = cleaned is not None and cleaned == self._identity_run_id
         self._sync_run_state(cleaned if associated else None)
 
+    def restore_stage_statuses(self, statuses: Mapping[str, Any]) -> None:
+        """按当前运行 manifest 刷新阶段条，不依赖 controller 是否刚发过事件。"""
+        changes = self._run_state.restore_statuses(statuses)
+        for key, state in changes.items():
+            self._workspace.set_stage_state(key, state)
+
+    def refresh_controls(self) -> None:
+        """按页面当前控制器状态重算按钮；用于外部阶段导入后的即时反馈。"""
+        for page in self._pages.values():
+            refresh = getattr(page, "_refresh_controls", None)
+            if callable(refresh):
+                refresh()
+
     def reset_identity(self) -> None:
         """回到未选择状态：清运行边界，并让徽标、驱动页与阶段条一起复位。"""
         self.start_session(None)

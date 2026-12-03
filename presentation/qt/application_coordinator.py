@@ -49,6 +49,8 @@ from application.run_service import (
     RunNotResumable,
     discard_unstarted_run,
 )
+from application.run_stages import stage_start_block_reason
+from domain.run.models import TERMINAL_RUN_STATUSES
 from domain.run.models import normalize_artifact_path
 
 from .composition import (
@@ -537,6 +539,45 @@ class ApplicationCoordinator:
         if self._simulated_run is not None:
             return self._simulated_run.results
         return self.gui_data_service.results
+
+    def adopt_external_stage_result(
+        self,
+        stage: str,
+        path: str,
+        *,
+        digest: Any,
+        consumer: str,
+    ) -> bool | None:
+        """在当前已提交运行中采用显式选择的阶段结果；未连接时仅作只读预览。"""
+        if self.prepared_run is None:
+            return None
+        manifest = self.prepared_run.run_repository.load_manifest(
+            self.prepared_run.run_id
+        )
+        # 已结束运行仍可浏览/预览结果，但不能在终态 manifest 中新增阶段记录。
+        if manifest.status in TERMINAL_RUN_STATUSES:
+            return None
+        from app.gui_runtime import adopt_external_stage_result
+
+        return adopt_external_stage_result(
+            self.prepared_run,
+            stage,
+            path,
+            digest=digest,
+            consumer=consumer,
+            paths=self.current_result_paths(),
+        )
+
+    def measurement_stage_start_reason(self, stage: str) -> str | None:
+        """当前运行是否允许启动指定阶段；未绑定运行时不额外阻断。"""
+        run = self.prepared_run
+        if run is None:
+            return None
+        try:
+            manifest = run.run_repository.load_manifest(run.run_id)
+            return stage_start_block_reason(manifest, stage)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            return f"无法确认测量阶段状态：{error}"
 
     def measurement_session_ready(self) -> bool:
         """最终动作是否已交出可进入测量区的一致会话。

@@ -406,6 +406,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         self.cable_loss_page = self.pages["cable_loss"]
         self.driver_mapping_page = self.pages["driver_mapping"]
         self.amplifier_page = self.pages["amplifier"]
+        self._bind_stage_start_guards()
         # 驱动映射页只属于有驱放测试；欢迎页选择模式后再决定是否显示。
         self._driver_mapping_tab_index = self.tab_widget.indexOf(self.driver_mapping_page)
         self.cable_loss_page.load_result_requested.connect(self._load_cable_loss_result)
@@ -604,6 +605,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         self.workspace_binding.bind_run_identity(
             self.coordinator.current_run_id(), self.coordinator.amplifier_driver_mode()
         )
+        self.refresh_run_stage_statuses()
         # 先让工作区可见，再切页：页面在 on_activated 里看到的是可见的宿主。
         self.view_stack.setCurrentWidget(self.workspace_page)
         self._hand_over_to_first_stage()
@@ -632,7 +634,23 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
     def _on_measurement_controller_thread_finished(self):
         """测量线程结束后释放端口；端口所有权在协调器。"""
         self.coordinator.release_port_after_measurement()
+        self.refresh_run_stage_statuses()
         self._sync_finalize_entry()
+
+    def refresh_run_stage_statuses(self) -> None:
+        """按当前运行 manifest 刷新阶段状态，并同步阻止已完成阶段重测。"""
+        prepared = self.coordinator.prepared_run
+        if prepared is None or not self.coordinator.measurement_session_ready():
+            return
+        try:
+            manifest = prepared.run_repository.load_manifest(prepared.run_id)
+        except (OSError, ValueError) as error:
+            self.add_log_message(f"刷新运行阶段状态失败: {error}")
+            return
+        self.workspace_binding.restore_stage_statuses(
+            {key: record.status for key, record in manifest.stages.items()}
+        )
+        self.workspace_binding.refresh_controls()
 
     def _backfill_simulated_calibration(self, reference):
         """仿真运行阶段完成后回填下游页面校准来源；正式运行不做任何事。"""

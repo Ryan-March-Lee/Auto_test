@@ -24,6 +24,7 @@ from unittest.mock import patch
 
 from app.cancellation import CancellationToken, MeasurementCancelled
 from app.gui_runtime import (
+    adopt_external_stage_result,
     create_amplifier_measurement,
     create_cable_loss_measurement,
     prepare_configuration,
@@ -40,6 +41,7 @@ from application.dto import (
     DriverPowerMappingMeasurementResult,
     generate_measurement_id,
 )
+from application.dto.measurement_requests import StageResultDigest
 from application.inputs import ResultInputReader
 from application.measurements import AmplifierCalibrationError, AmplifierMeasurementUseCase
 from application.measurements.amplifier_test import AMPLIFIER_SPLIT_SCHEMA_VERSION
@@ -532,7 +534,78 @@ class AmplifierRunStageTests(unittest.TestCase):
         manifest = self.repository.load_manifest(RUN_ID)
         self.assertEqual(manifest.stage(STAGE_DRIVER_MAPPING).status, StageStatus.COMPLETED)
         self.assertEqual(manifest.stage(STAGE_AMPLIFIER).status, StageStatus.COMPLETED)
-        self.assertEqual(manifest.status, RunStatus.COMPLETED)
+
+    def test_imported_stage_results_complete_run_after_amplifier(self):
+        """两个外部上游结果先登记引用；主功放完成后整个运行应收敛为 completed。"""
+        config_path = self.base / "config.json"
+        config_path.write_text(
+            json.dumps(_fully_valid_gui_config(driver_enabled=True)), encoding="utf-8"
+        )
+        prepared = prepare_configuration(
+            str(config_path), run_id=RUN_ID, run_repository=self.repository
+        )
+        cable_reference = self._save_stage_cable_loss()
+        mapping_reference = self._save_stage_driver_mapping()
+
+        self.assertTrue(
+            adopt_external_stage_result(
+                prepared,
+                MeasurementStage.CABLE_LOSS,
+                cable_reference.path,
+                digest=StageResultDigest(
+                    sha256=cable_reference.sha256,
+                    size_bytes=cable_reference.size_bytes,
+                ),
+                consumer="amplifier",
+                paths=self.paths,
+            )
+        )
+        self.assertTrue(
+            adopt_external_stage_result(
+                prepared,
+                MeasurementStage.DRIVER_MAPPING,
+                mapping_reference.path,
+                digest=StageResultDigest(
+                    sha256=mapping_reference.sha256,
+                    size_bytes=mapping_reference.size_bytes,
+                ),
+                consumer="amplifier",
+                paths=self.paths,
+            )
+        )
+        imported_manifest = self.repository.load_manifest(RUN_ID)
+        self.assertEqual(
+            imported_manifest.stage(STAGE_CABLE_LOSS).status,
+            StageStatus.COMPLETED,
+        )
+        self.assertEqual(
+            imported_manifest.stage(STAGE_DRIVER_MAPPING).status,
+            StageStatus.COMPLETED,
+        )
+        self.assertEqual(imported_manifest.status, RunStatus.RUNNING)
+
+        amplifier_case = create_amplifier_measurement(
+            prepared_run=prepared,
+            result_repository=self.result_repository,
+            paths=self.paths,
+            cable_loss_path=cable_reference.path,
+            driver_mapping_path=mapping_reference.path,
+            cable_loss_digest=StageResultDigest(
+                sha256=cable_reference.sha256, size_bytes=cable_reference.size_bytes
+            ),
+            driver_mapping_digest=StageResultDigest(
+                sha256=mapping_reference.sha256, size_bytes=mapping_reference.size_bytes
+            ),
+            measurement_port=_Instrument(),
+            sleep_fn=lambda _: None,
+        )
+        amplifier_case.measure_all_frequencies()
+
+        completed = self.repository.load_manifest(RUN_ID)
+        self.assertEqual(completed.status, RunStatus.COMPLETED)
+        self.assertEqual(completed.stage(STAGE_CABLE_LOSS).status, StageStatus.COMPLETED)
+        self.assertEqual(completed.stage(STAGE_DRIVER_MAPPING).status, StageStatus.COMPLETED)
+        self.assertEqual(completed.stage(STAGE_AMPLIFIER).status, StageStatus.COMPLETED)
 
     def test_driver_mode_initial_source_setting_respects_max_input_power(self):
         self._create_run()

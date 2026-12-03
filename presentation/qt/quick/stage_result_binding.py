@@ -10,6 +10,15 @@ from PySide6.QtGui import QGuiApplication
 
 
 class StageResultSelectionBinding:
+    def _bind_stage_start_guards(self):
+        """把当前运行的 manifest 门禁接入 Widgets 页面启动 Facade。"""
+        for page in (self.cable_loss_page, self.driver_mapping_page, self.amplifier_page):
+            setter = getattr(
+                getattr(page, "_start_facade", None), "set_stage_start_reason_provider", None
+            )
+            if callable(setter):
+                setter(self.coordinator.measurement_stage_start_reason)
+
     def _load_cable_loss_result(self):
         _open_result_picker(self,
             "选择线损测量结果", "cable_loss_results_dir",

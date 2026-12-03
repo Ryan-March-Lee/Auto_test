@@ -227,10 +227,19 @@ class Workspace(QObject):
         if self.coordinator.measurement_session_ready() and run is not None:
             try:
                 manifest = run.run_repository.load_manifest(run.run_id)
+                changes = self._run_state.restore_statuses(
+                    {key: record.status for key, record in manifest.stages.items()}
+                )
+                for key, state in changes.items():
+                    self._rail.set_state(key, state)
                 blocks = {key: stage_start_block_reason(manifest, key) for key in self._sessions}
             except (OSError, ValueError) as error:
                 blocks = dict.fromkeys(self._sessions, f"无法确认测量阶段状态：{error}")
         self._start_blocks = blocks
+
+    def refresh_run_stage_statuses(self):
+        """导入结果后立即同步阶段条、开始门禁与控制按钮。"""
+        self._session_changed()
 
     def reset(self, run_id=None):
         self._pending_result = None

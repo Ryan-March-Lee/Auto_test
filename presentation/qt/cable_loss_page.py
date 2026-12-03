@@ -356,7 +356,12 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         status = getattr(state, "status", MeasurementStatus.IDLE) if own else MeasurementStatus.IDLE
         availability = self.controls.availability(state)
         self.quick_controls.adapter.publish(
-            start=idle and controller is not None and availability.is_enabled(MeasurementAction.START),
+            start=(
+                idle
+                and controller is not None
+                and availability.is_enabled(MeasurementAction.START)
+                and not self._start_facade.stage_start_reason(MeasurementKind.CABLE_LOSS)
+            ),
             stop=(not self._closed and availability.is_enabled(MeasurementAction.STOP)
                   and status is not MeasurementStatus.STOPPING),
             load=idle,

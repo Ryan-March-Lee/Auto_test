@@ -605,6 +605,10 @@ class ExplicitStageInputPreflightTests(unittest.TestCase):
             run_id="run-source",
             sha256=digest.sha256,
             size_bytes=digest.size_bytes,
+            cable_losses={
+                "1.0": {"cable1": 0.0, "cable2": 0.0, "cable3": 0.0, "cable4": 0.0},
+                "2.4": {"cable1": 0.0, "cable2": 0.0, "cable3": 0.0, "cable4": 0.0},
+            },
         )
 
     def _loaded_driver_mapping(self, digest):
@@ -629,7 +633,11 @@ class ExplicitStageInputPreflightTests(unittest.TestCase):
 
     def test_driver_mapping_factory_uses_the_explicit_cable_loss_path(self):
         cable = Path("selected") / "cable_loss" / "20260101T000000Z_abcd.json"
-        loss_data = {"cable_losses": {"2.4": {"cable2": 1.0}}}
+        loss_data = {
+            "cable_losses": {
+                "2.4": {"cable1": 0.0, "cable2": 1.0, "cable3": 0.0, "cable4": 0.0}
+            }
+        }
         digest = StageResultDigest(sha256="a" * 64, size_bytes=321)
         reader = _RecordingInputReader(cable_loss=loss_data)
         loaded = self._loaded_cable_loss(digest)
@@ -673,14 +681,18 @@ class ExplicitStageInputPreflightTests(unittest.TestCase):
         self.assertIsNone(request.driver_mapping_path)
         self.assertEqual(request.run_id, "run-assembly-test")
 
-    def test_calibration_sources_are_recorded_before_connecting_instruments(self):
-        """来源登记先于连接仪器：登记失败不会打开端口或产生 RF 动作。"""
+    def test_stage_adoption_and_calibration_sources_precede_instrument_connection(self):
+        """阶段与来源审计都在连接仪器前登记。"""
         order = []
         loaded = self._loaded_cable_loss()
 
         class _Recorder:
             def record_calibration_inputs(self, sources, *, now=None):
                 order.append(("record", tuple(sources)))
+
+            def adopt_external_stage_result(self, stage, reference, *, note, now=None):
+                order.append(("adopt", stage))
+                return True
 
         def connect(_prepared):
             order.append(("connect", None))
@@ -700,7 +712,9 @@ class ExplicitStageInputPreflightTests(unittest.TestCase):
                 cable_loss_path="test_results/cable_loss/20260101T000000Z_abcd.json",
             )
 
-        self.assertEqual([step for step, _payload in order], ["record", "connect"])
+        self.assertEqual(
+            [step for step, _payload in order], ["adopt", "record", "connect"]
+        )
         [recorded] = [payload for step, payload in order if step == "record"]
         self.assertEqual(recorded[0].stage, MeasurementStage.CABLE_LOSS.value)
 
@@ -903,9 +917,13 @@ class ExplicitStageInputPreflightTests(unittest.TestCase):
         # 测量没有成立，不留下“已消费线损”的来源记录。
         self.assertEqual(self.recorder.calibration_sources, [])
 
-    def test_driver_mapping_preflight_uses_the_explicit_loss_without_stage_registration(self):
+    def test_driver_mapping_preflight_adopts_the_explicit_loss_stage(self):
         explicit = Path("test_results") / "cable_loss" / "20260101T000000Z_abcd.json"
-        loss_data = {"cable_losses": {"2.4": {"cable2": 1.0}}}
+        loss_data = {
+            "cable_losses": {
+                "2.4": {"cable1": 0.0, "cable2": 1.0, "cable3": 0.0, "cable4": 0.0}
+            }
+        }
         reader = _RecordingInputReader(cable_loss=loss_data)
         loaded = self._loaded_cable_loss()
         with patch(
@@ -932,6 +950,10 @@ class ExplicitStageInputPreflightTests(unittest.TestCase):
         self.assertEqual(reader.results, [("cable_loss", loaded.result)])
         [(source,)] = self.recorder.calibration_sources
         self.assertEqual(source.measurement_type.value, "driver_power_mapping")
+        self.assertEqual(len(self.recorder.stage_references), 1)
+        self.assertEqual(
+            self.recorder.stage_references[0][0], MeasurementStage.CABLE_LOSS.value
+        )
 
     def test_driver_mapping_preflight_requires_an_explicit_loss(self):
         """步骤 17：省略显式线损时直接失败，不读取运行目录的固定输入。"""

@@ -147,6 +147,35 @@ class WorkspaceRunState:
             changes[key] = StageState.PENDING
         return MappingProxyType(changes)
 
+    def restore_statuses(self, statuses: Mapping[str, Any]) -> Mapping[str, StageState]:
+        """从已校验的运行 manifest 恢复阶段显示状态。"""
+        if not isinstance(statuses, Mapping):
+            raise TypeError("statuses 必须是阶段到状态的映射")
+        conversion = {
+            "pending": StageState.PENDING,
+            "running": StageState.ACTIVE,
+            "completed": StageState.COMPLETED,
+            "skipped": StageState.COMPLETED,
+            "failed": StageState.FAILED,
+            "cancelled": StageState.STOPPED,
+        }
+        changes: dict[str, StageState] = {}
+        for key in self._keys:
+            if key not in statuses:
+                continue
+            raw = statuses[key]
+            raw = getattr(raw, "status", raw)
+            value = getattr(raw, "value", raw)
+            try:
+                target = conversion[value]
+            except (KeyError, TypeError):
+                raise ValueError(f"未知阶段状态: {value!r}") from None
+            if self._states[key] is target:
+                continue
+            self._states[key] = target
+            changes[key] = target
+        return MappingProxyType(changes)
+
     def observe(self, state: ControllerState) -> Mapping[str, StageState]:
         """折叠一次 controller 状态快照，返回需要写入阶段条的阶段变化。
 

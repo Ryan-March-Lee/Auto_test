@@ -142,6 +142,7 @@ class RecordingStageRecorder:
         result_path: str | None = None,
         extra_files: Any = None,
         description: str | None = None,
+        note: str | None = None,
         now: Any = None,
     ) -> Any:
         """记录“运行时结果已写入阶段目录、运行目录只登记引用”的调用。"""
@@ -155,6 +156,14 @@ class RecordingStageRecorder:
             )
         )
         return SimpleNamespace(path=path)
+
+    def adopt_external_stage_result(
+        self, stage: str, reference: Any, *, note: str, now: Any = None
+    ) -> bool:
+        self.complete_with_stage_result(
+            stage, reference, description="外部阶段结果", note=note, now=now
+        )
+        return True
 
     def fail(self, stage: str, error: str, *, now: Any = None) -> None:
         self.failed.append((stage, error))

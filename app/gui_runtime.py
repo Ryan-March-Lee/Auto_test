@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from application.configuration_service import load_for_run
 from application.archival_service import ResultArchivalService
 from application.errors import ConfigurationError
 from application.ports.config_repository import ConfigurationRepository
 from domain.configuration.rules import simulated_binding_issues
+from domain.measurement.values import CableLossTable, Frequency
 from infrastructure.logging.app_logging import get_logger
 from .run_context import (
     PreparedRun,
@@ -294,6 +295,72 @@ def _load_explicit_stage_result(
     )
 
 
+def adopt_external_stage_result(
+    prepared_run: PreparedRun,
+    stage: MeasurementStage | str,
+    path: Path | str,
+    *,
+    digest: StageResultDigest | None,
+    consumer: str,
+    paths: PathService | None = None,
+) -> bool:
+    """校验外部结果与当前运行配置兼容后，登记为该阶段的完成结果。"""
+    prepared_run = require_run_contract(prepared_run)
+    _ensure_run_snapshots_are_intact(prepared_run)
+    target = MeasurementStage(stage)
+    stage_path = coerce_input_path(path, "stage_result_path")
+    checked_digest = coerce_stage_digest(
+        digest,
+        stage_path,
+        field_name="stage_result_digest",
+        path_name="stage_result_path",
+    )
+    service = paths or DEFAULT_PATHS
+    loaded = _load_explicit_stage_result(
+        stage_path,
+        target,
+        service,
+        digest=checked_digest,
+        label="线损" if target is MeasurementStage.CABLE_LOSS else "驱动映射",
+    )
+    reader = _input_reader_for(
+        FileMeasurementResultRepository(paths=service)
+    )
+    if target is MeasurementStage.CABLE_LOSS:
+        loss_data = reader.read_cable_loss_result(loaded.result)
+        _validate_imported_cable_loss(
+            loss_data,
+            frequencies=_test_frequencies(prepared_run),
+            consumer="cable_loss",
+            driver_enabled=_driver_mode_enabled(prepared_run),
+        )
+        _validate_imported_cable_loss(
+            loss_data,
+            frequencies=_test_frequencies(prepared_run),
+            consumer=consumer,
+            driver_enabled=_driver_mode_enabled(prepared_run),
+        )
+    elif target is MeasurementStage.DRIVER_MAPPING:
+        if consumer != "amplifier" or not _driver_mode_enabled(prepared_run):
+            raise StageInputUnavailable(
+                "驱动映射结果只能用于当前运行启用驱动模式的主功放阶段"
+            )
+        inputs = AmplifierMeasurementInputs.from_run_configuration(
+            prepared_run.configuration
+        )
+        mapping = reader.read_driver_mapping_result(loaded.result)
+        require_driver_target_grid(inputs, mapping)
+    return _stage_recorder(prepared_run, service).adopt_external_stage_result(
+        target,
+        loaded.reference,
+        note=(
+            "采用外部导入的线损结果"
+            if target is MeasurementStage.CABLE_LOSS
+            else "采用外部导入的驱动映射结果"
+        ),
+    )
+
+
 def _preflight_driver_mapping_inputs(
     prepared_run: PreparedRun,
     input_reader: Any,
@@ -301,6 +368,7 @@ def _preflight_driver_mapping_inputs(
     *,
     cable_loss_path: Path | None,
     cable_loss_digest: StageResultDigest | None = None,
+    before_adoption: Callable[[], None] | None = None,
 ) -> Mapping[str, Any] | None:
     """在连接仪器前确定驱动映射实际消费的线损输入。
 
@@ -324,10 +392,30 @@ def _preflight_driver_mapping_inputs(
         digest=cable_loss_digest,
         label="线损",
     )
+    loss_data = input_reader.read_cable_loss_result(loaded.result)
+    _validate_imported_cable_loss(
+        loss_data,
+        frequencies=_test_frequencies(prepared_run),
+        consumer="cable_loss",
+        driver_enabled=_driver_mode_enabled(prepared_run),
+    )
+    _validate_imported_cable_loss(
+        loss_data,
+        frequencies=_test_frequencies(prepared_run),
+        consumer="driver_mapping",
+        driver_enabled=_driver_mode_enabled(prepared_run),
+    )
+    if before_adoption is not None:
+        before_adoption()
+    _stage_recorder(prepared_run, paths).adopt_external_stage_result(
+        MeasurementStage.CABLE_LOSS,
+        loaded.reference,
+        note="采用外部导入的线损结果",
+    )
     _record_calibration_sources(
         prepared_run, paths, MeasurementType.DRIVER_POWER_MAPPING, loaded
     )
-    return input_reader.read_cable_loss_result(loaded.result)
+    return loss_data
 
 
 def _test_frequencies(prepared_run: PreparedRun) -> tuple[Any, ...]:
@@ -345,6 +433,8 @@ def _preflight_amplifier_inputs(
     driver_mapping_path: Path | None = None,
     cable_loss_digest: StageResultDigest | None = None,
     driver_mapping_digest: StageResultDigest | None = None,
+    amplifier_inputs: AmplifierMeasurementInputs | None = None,
+    before_adoption: Callable[[], None] | None = None,
 ) -> AmplifierCalibrationInputs:
     """在连接仪器前读取并校验主功放的校准输入。
 
@@ -398,8 +488,42 @@ def _preflight_amplifier_inputs(
         frequencies=_test_frequencies(prepared_run),
         driver_enabled=driver_enabled,
     )
-    # 只登记通过结构校验、真正会被本次测量消费的输入：驱动模式关闭时遗留的映射
-    # 路径既不会被加载，也不会出现在来源记录里。
+    _validate_imported_cable_loss(
+        loss_data,
+        frequencies=_test_frequencies(prepared_run),
+        consumer="cable_loss",
+        driver_enabled=driver_enabled,
+    )
+    _validate_imported_cable_loss(
+        loss_data,
+        frequencies=_test_frequencies(prepared_run),
+        consumer="amplifier",
+        driver_enabled=driver_enabled,
+    )
+    effective_inputs = amplifier_inputs
+    if effective_inputs is None:
+        effective_inputs = AmplifierMeasurementInputs.from_run_configuration(
+            prepared_run.configuration
+        )
+    # 外部映射必须与冻结配置目标网格逐点一致；在登记阶段完成前拒绝不兼容结果。
+    require_driver_target_grid(effective_inputs, driver_mapping)
+    if before_adoption is not None:
+        before_adoption()
+    recorder = _stage_recorder(prepared_run, paths)
+    recorder.adopt_external_stage_result(
+        MeasurementStage.CABLE_LOSS,
+        loaded_loss.reference,
+        note="采用外部导入的线损结果",
+    )
+    if driver_enabled:
+        if len(loaded_inputs) != 2:
+            raise StageInputUnavailable("驱动模式下缺少已校验的驱动映射结果")
+        recorder.adopt_external_stage_result(
+            MeasurementStage.DRIVER_MAPPING,
+            loaded_inputs[1].reference,
+            note="采用外部导入的驱动映射结果",
+        )
+    # 只有阶段采用成功后才写入“本次消费来源”；登记失败不会留下未采用的审计输入。
     _record_calibration_sources(
         prepared_run, paths, MeasurementType.AMPLIFIER, *loaded_inputs
     )
@@ -407,6 +531,33 @@ def _preflight_amplifier_inputs(
         loss_data=loss_data,
         driver_mapping=driver_mapping,
     )
+
+
+def _validate_imported_cable_loss(
+    loss_data: Mapping[str, Any],
+    *,
+    frequencies: tuple[Any, ...],
+    consumer: str,
+    driver_enabled: bool,
+) -> None:
+    """在导入时确认线损结果覆盖使用方所需频点与物理路径。"""
+    raw = loss_data.get("cable_losses")
+    table = CableLossTable.from_mapping(raw, source="外部线损结果")
+    for value in frequencies:
+        frequency = value if isinstance(value, Frequency) else Frequency.from_ghz(value)
+        profile = table.profile_at(frequency)
+        if consumer == "driver_mapping":
+            profile.require_driver_output_path()
+        elif consumer == "amplifier":
+            profile.require_dut_output_path()
+            if not driver_enabled:
+                profile.require_dut_input_path()
+        elif consumer == "cable_loss":
+            # 线损阶段必须覆盖运行配置频点；具体线缆路径按实际消费用途校验。
+            # 比如驱动映射只依赖 cable2，不应因为文档省略其它线缆字段被误拒。
+            continue
+        else:
+            raise ValueError(f"未知的线损结果使用阶段: {consumer!r}")
 
 
 def _ensure_domain_snapshot_is_intact(run_repository: Any, run_id: str) -> None:
@@ -629,8 +780,8 @@ def create_driver_mapping_measurement(
             paths,
             cable_loss_path=cable_loss_path,
             cable_loss_digest=cable_loss_digest,
+            before_adoption=lambda: _ensure_run_snapshots_are_intact(prepared_run),
         )
-        _ensure_run_snapshots_are_intact(prepared_run)
         if owned_port:
             callbacks["measurement_port"] = connect_instruments(prepared_run)
         callbacks["owns_measurement_port"] = owned_port
@@ -716,17 +867,13 @@ def create_amplifier_measurement(
             driver_mapping_path=driver_mapping_path,
             cable_loss_digest=cable_loss_digest,
             driver_mapping_digest=driver_mapping_digest,
+            amplifier_inputs=None,
+            before_adoption=lambda: _ensure_run_snapshots_are_intact(prepared_run),
         )
-        _ensure_run_snapshots_are_intact(prepared_run)
-        # 正式输入模型在应用边界构造（技术债步骤 8）：非法配置在打开任何仪器之前
-        # 收敛为 AmplifierInputError；用例与服务只消费这一个类型化对象。
+        # 预检已按相同冻结配置验证目标网格，现构造正式 DTO 供测量用例消费。
         inputs = AmplifierMeasurementInputs.from_run_configuration(
             prepared_run.configuration
         )
-        # 驱动模式的目标表必须与配置生成的目标 DUT 点逐点一致（4.4）；在这里校验
-        # 可以把“缺点/重复点/旧单计划目标表”挡在连接仪器之前，而不是等用例或扫描
-        # 中途才发现。未启用驱动模式时该校验直接返回空网格。
-        require_driver_target_grid(inputs, calibration_inputs.driver_mapping)
         if owned_port:
             callbacks["measurement_port"] = connect_instruments(prepared_run)
         callbacks["owns_measurement_port"] = owned_port

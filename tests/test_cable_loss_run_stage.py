@@ -668,6 +668,61 @@ class CableLossRunStageTests(unittest.TestCase):
         self.assertIsNone(manifest.stage("cable_loss").result)
         self.assertFalse((layout.run_directory / CABLE_LOSS_INPUT_PATH).exists())
 
+    def test_adopt_external_stage_result_registers_reference_and_preserves_measurement(self):
+        external_result = self._request(OTHER_RUN_ID)
+        measured_case = CableLossUseCase(external_result, sleep_fn=lambda _: None)
+        measured_case.measure_all_frequencies()
+        external_result_dto = measured_case.continue_to_step2()
+        loaded = self.stage_repository.load(
+            MeasurementStage.CABLE_LOSS,
+            self._stage_result_path(external_result_dto.measurement_id),
+        )
+
+        # 第一个运行通过外部引用完成，不复制正式结果到运行目录。
+        imported_run_id = RUN_ID
+        imported_layout = self._create_run(imported_run_id)
+        imported_recorder = RunStageRecorder(
+            self.repository, imported_run_id, stage_results=self.stage_repository
+        )
+        self.assertTrue(
+            imported_recorder.adopt_external_stage_result(
+                "cable_loss", loaded.reference, note="采用外部导入的线损结果"
+            )
+        )
+        imported_manifest = self.repository.load_manifest(imported_run_id)
+        imported_stage = imported_manifest.stage("cable_loss")
+        pointer = self.repository.read_run_json(imported_run_id, imported_stage.result)
+        self.assertEqual(imported_stage.status, StageStatus.COMPLETED)
+        self.assertEqual(imported_stage.note, "采用外部导入的线损结果")
+        self.assertEqual(pointer["measurement_id"], external_result_dto.measurement_id)
+        self.assertNotIn("cable_losses", pointer)
+        self.assertTrue(loaded.path.is_file())
+        self.assertFalse((imported_layout.run_directory / loaded.path.name).exists())
+
+        # 已实测完成的阶段保持原结果，不因后续选择另一份文件而被覆盖。
+        measured_run_id = "20261112T010203Z_c3d4e5f6"
+        measured_case = CableLossUseCase(
+            self._request(measured_run_id), sleep_fn=lambda _: None
+        )
+        measured_case.measure_all_frequencies()
+        measured_result = measured_case.continue_to_step2()
+        self.assertFalse(
+            RunStageRecorder(
+                self.repository, measured_run_id, stage_results=self.stage_repository
+            ).adopt_external_stage_result(
+                "cable_loss", loaded.reference, note="采用外部导入的线损结果"
+            )
+        )
+        measured_manifest = self.repository.load_manifest(measured_run_id)
+        measured_pointer = self.repository.read_run_json(
+            measured_run_id, measured_manifest.stage("cable_loss").result
+        )
+        self.assertEqual(
+            measured_manifest.stage("cable_loss").status,
+            StageStatus.COMPLETED,
+        )
+        self.assertEqual(measured_pointer["measurement_id"], measured_result.measurement_id)
+
     def test_result_query_adapter_browses_the_stage_directory(self):
         """步骤 19：浏览直接扫描阶段目录，运行引用不再重复列出。"""
         request = self._request()

@@ -57,6 +57,9 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         self._presenter = MeasurementControlPresenter(kind, (MeasurementAction.START, MeasurementAction.STOP))
         coordinator = workspace.coordinator
         self._start_facade = MeasurementStartFacade(config_path_provider=coordinator.measurement_config_path)
+        self._start_facade.set_stage_start_reason_provider(
+            coordinator.measurement_stage_start_reason
+        )
         self._log_callback = workspace.wizard.add_log_message
         self._error_callback = lambda message: workspace.wizard.report_warning("测量", message)
         self._setup_archival(kind, location_provider=coordinator.archival_location,

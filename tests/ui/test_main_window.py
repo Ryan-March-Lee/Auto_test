@@ -748,6 +748,8 @@ class CableLossResultFileSelectionTests(unittest.TestCase):
             result_id="stage::cable_loss::20261111T010203Z_a1b2c3d4",
             filename="20261111T010203Z_a1b2c3d4.json",
             result=object(),
+            sha256="a" * 64,
+            size_bytes=128,
         )
         results = Mock()
         results.load_stage_result.return_value = loaded

@@ -260,6 +260,7 @@ class RunStageRecorder:
         result_path: str | None = None,
         extra_files: Mapping[str, Any] | None = None,
         description: str | None = None,
+        note: str | None = None,
         now: datetime | None = None,
     ) -> FileReference:
         """写入阶段结果并登记为 ``completed``，返回主结果文件引用。
@@ -311,7 +312,7 @@ class RunStageRecorder:
                 )
             manifest = self.repository.load_manifest(self.run_id)
             manifest = manifest.transition_stage(
-                stage, StageStatus.COMPLETED, result=reference.path, now=now
+                stage, StageStatus.COMPLETED, result=reference.path, note=note, now=now
             )
             self.repository.update_manifest(self.run_id, manifest, now=now)
         except Exception:
@@ -329,6 +330,7 @@ class RunStageRecorder:
         result_path: str | None = None,
         extra_files: Mapping[str, Any] | None = None,
         description: str | None = None,
+        note: str | None = None,
         now: datetime | None = None,
     ) -> FileReference:
         """阶段结果已写入独立阶段目录时，只在运行目录登记引用。
@@ -361,14 +363,64 @@ class RunStageRecorder:
         document = _stage_result_reference_document(
             reference, run_id=self.run_id, now=now
         )
-        return self.complete(
-            stage,
-            document,
-            result_path=path,
-            extra_files=extra_files,
-            description=description,
+        options: dict[str, Any] = {
+            "result_path": path,
+            "extra_files": extra_files,
+            "description": description,
+            "now": now,
+        }
+        if note is not None:
+            options["note"] = note
+        return self.complete(stage, document, **options)
+
+    def adopt_external_stage_result(
+        self,
+        stage: str,
+        reference: StageResultReference,
+        *,
+        note: str,
+        now: datetime | None = None,
+    ) -> bool:
+        """把已校验的外部阶段结果登记为当前运行的阶段完成结果。
+
+        结果正文仍保存在阶段结果仓库中，运行目录只登记受摘要保护的引用。只有
+        ``pending`` 阶段可以通过导入完成；当前运行中已经实测完成的阶段保持原结果，
+        不会被另一个外部文件覆盖。失败、停止、跳过或运行终态都不允许借导入绕过
+        生命周期限制。
+
+        返回 ``True`` 表示本次新完成了阶段，``False`` 表示该阶段此前已完成。
+        """
+        target_stage = coerce_measurement_stage(stage)
+        if not isinstance(reference, StageResultReference):
+            raise ValueError("阶段结果引用必须是 StageResultReference")
+        if reference.stage is not target_stage:
+            raise ValueError(
+                f"阶段结果引用与阶段不符：{target_stage.value} 收到 {reference.stage.value} 的结果"
+            )
+        self._verify_stage_result_reference(reference)
+        manifest = self.repository.load_manifest(self.run_id)
+        if manifest.status in TERMINAL_RUN_STATUSES:
+            raise ValueError(
+                f"运行 {self.run_id} 已处于终态 {manifest.status.value}，不能导入阶段结果"
+            )
+        record = manifest.stage(target_stage.value)
+        if record.status is StageStatus.COMPLETED:
+            # 已完成的阶段不因一次新的页面选择而重写其正式运行引用。页面仍可
+            # 展示新选择并作为下游测量的显式输入；本阶段记录保留原结果事实。
+            return False
+        if record.status is not StageStatus.PENDING:
+            raise ValueError(
+                f"阶段 {target_stage.value} 当前状态为 {record.status.value}，"
+                "不能通过导入结果完成"
+            )
+        self.complete_with_stage_result(
+            target_stage.value,
+            reference,
+            description="当前运行采用的外部阶段结果引用",
+            note=note,
             now=now,
         )
+        return True
 
     # -- 运行契约：本次消费的校准输入来源 -------------------------------
 

@@ -15,6 +15,7 @@ from typing import Any, Callable
 from PySide6.QtWidgets import QFileDialog, QWidget
 
 from application.ports.gui_data_service import LoadedResultDto
+from application.dto.measurement_requests import StageResultDigest
 from application.ports.stage_result_repository import MeasurementStage
 from infrastructure.logging.app_logging import get_logger
 
@@ -101,6 +102,7 @@ def _choose_and_show(
     label: str,
     directory: Any,
     show: Callable[..., Any],
+    consumer: str,
     selected_path: str | None = None,
 ) -> None:
     """选文件、按显式路径加载，再把来源信息与文件事实交回页面。
@@ -123,6 +125,19 @@ def _choose_and_show(
         logger.warning("阶段结果 %s 缺少文件摘要，不能作为测量输入", loaded.filename)
         window.add_log_message(f"加载{label}失败: 结果缺少文件摘要")
         return
+    try:
+        _adopt_selected_result(
+            window,
+            stage,
+            path,
+            sha256=sha256,
+            size_bytes=size_bytes,
+            consumer=consumer,
+        )
+    except (OSError, RuntimeError, TypeError, ValueError) as error:
+        logger.warning("登记%s阶段导入失败: %s", label, error)
+        window.add_log_message(f"导入{label}失败: {error}")
+        return
     show(
         path=path,
         filename=loaded.filename,
@@ -130,6 +145,40 @@ def _choose_and_show(
         sha256=sha256,
         size_bytes=size_bytes,
     )
+
+
+def _adopt_selected_result(
+    window: Any,
+    stage: MeasurementStage,
+    path: str,
+    *,
+    sha256: str,
+    size_bytes: int,
+    consumer: str,
+) -> None:
+    """只有已提交的活动运行才把选择记为阶段完成；无运行时仍可只读选作输入。"""
+    digest = StageResultDigest(sha256=sha256, size_bytes=size_bytes)
+    coordinator = getattr(window, "coordinator", None)
+    adopt = getattr(coordinator, "adopt_external_stage_result", None)
+    if not callable(adopt):
+        return
+    adopted = adopt(
+        stage.value,
+        path,
+        digest=digest,
+        consumer=consumer,
+    )
+    if adopted is None:
+        return
+    refresh = getattr(window, "refresh_run_stage_statuses", None)
+    if not callable(refresh):
+        refresh = getattr(getattr(window, "workspace", None), "refresh_run_stage_statuses", None)
+    if callable(refresh):
+        refresh()
+    if adopted:
+        log = getattr(window, "add_log_message", None)
+        if callable(log):
+            log(f"已将外部{stage.value}结果登记为当前运行的已完成阶段")
 
 
 def load_cable_loss_result(window: Any, selected_path: str | None = None) -> None:
@@ -149,7 +198,20 @@ def load_cable_loss_result(window: Any, selected_path: str | None = None) -> Non
     )
     if selected is None:
         return
-    _path, loaded = selected
+    path, loaded = selected
+    try:
+        _adopt_selected_result(
+            window,
+            MeasurementStage.CABLE_LOSS,
+            path,
+            sha256=loaded.sha256,
+            size_bytes=loaded.size_bytes,
+            consumer="cable_loss",
+        )
+    except (OSError, RuntimeError, TypeError, ValueError) as error:
+        logger.warning("登记线损阶段导入失败: %s", error)
+        window.add_log_message(f"导入线损阶段失败: {error}")
+        return
     window.cable_loss_page.show_loaded_result(
         MeasurementResultReference(
             result_id=loaded.result_id,
@@ -169,6 +231,7 @@ def load_driver_mapping_cable_loss(window: Any, selected_path: str | None = None
         label="驱动映射使用的线损测量结果",
         directory=_result_paths(window).cable_loss_results_dir,
         show=window.driver_mapping_page.show_loaded_cable_loss,
+        consumer="driver_mapping",
         selected_path=selected_path,
     )
 
@@ -181,6 +244,7 @@ def load_amplifier_cable_loss(window: Any, selected_path: str | None = None) -> 
         label="主功放使用的线损测量结果",
         directory=_result_paths(window).cable_loss_results_dir,
         show=window.amplifier_page.show_loaded_cable_loss,
+        consumer="amplifier",
         selected_path=selected_path,
     )
 
@@ -193,6 +257,7 @@ def load_amplifier_driver_mapping(window: Any, selected_path: str | None = None)
         label="主功放使用的驱动映射结果",
         directory=_result_paths(window).driver_mapping_results_dir,
         show=window.amplifier_page.show_loaded_driver_mapping,
+        consumer="amplifier",
         selected_path=selected_path,
     )
 

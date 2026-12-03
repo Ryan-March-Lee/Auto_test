@@ -212,7 +212,11 @@ class DriverMappingPage(
             state = getattr(self.controller, "state", None)
         availability = self.controls.availability(state)
         self.quick_controls.adapter.publish(
-            start=not self._closed and availability.is_enabled(MeasurementAction.START),
+            start=(
+                not self._closed
+                and availability.is_enabled(MeasurementAction.START)
+                and not self._start_facade.stage_start_reason(MeasurementKind.DRIVER_MAPPING)
+            ),
             stop=not self._closed and availability.is_enabled(MeasurementAction.STOP),
             load=not self._closed and not state_is_active(state),
             status=getattr(state, "status", MeasurementStatus.IDLE),

@@ -25,7 +25,8 @@ from PySide6.QtTest import QTest
 from application.run_stages import RunStageRecorder
 from application.dto import (
     AmplifierFrequencyResult, AmplifierMeasurementResult, CableLossMeasurementResult,
-    CableLossRow, DriverMappingRawPoint, DriverPowerMappingMeasurementResult,
+    CableLossRow, DriverMappingRawPoint, DriverMappingTargetPoint,
+    DriverPowerMappingMeasurementResult, generate_measurement_id,
 )
 from application.ports.gui_data_service import LoadedResultDto, ResultFileDto
 from application.dto.run_history import ResultReportLocation, ResultReportState
@@ -1622,6 +1623,87 @@ class IndependentWizardTests(unittest.TestCase):
         finally:
             controller._state = ControllerState()
 
+    def test_imported_calibrations_complete_quick_run_manifest(self):
+        """Quick 文件选择器把外部结果登记到当前运行，并刷新阶段和启动门禁。"""
+        from application.ports.stage_result_repository import MeasurementStage
+        from domain.run.models import STAGE_CABLE_LOSS, STAGE_DRIVER_MAPPING
+        from infrastructure.persistence.stage_result_repository import (
+            FileStageResultRepository,
+        )
+
+        coordinator = self.open_saved_test_configuration(
+            _fully_valid_gui_config(driver_enabled=True)
+        )
+        coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
+            run, connect_factory=lambda _run: _ConnectedPort(), sleep_fn=lambda _seconds: None,
+        )
+        self.click("configurationFinalize")
+        self.assertTrue(
+            wait_for_quick(lambda: self.wizard.page == "cable_loss", timeout_ms=5000),
+            (self.wizard.message, self.wizard.test.state["error"]),
+        )
+        prepared = coordinator.prepared_run
+        results = FileStageResultRepository(paths=coordinator.paths)
+        cable_result = CableLossMeasurementResult(
+            run_id="quick-source",
+            measurement_id=generate_measurement_id(),
+            points=(CableLossRow(
+                frequency_ghz="2.4",
+                cable_losses={
+                    "cable1": 0.1, "cable2": 0.2, "cable3": 0.3, "cable4": 0.4,
+                },
+            ),),
+        )
+        cable_reference = results.save(MeasurementStage.CABLE_LOSS, cable_result)
+        raw_points = tuple(
+            DriverMappingRawPoint(
+                frequency_ghz="2.4",
+                source_power_dbm=float(power),
+                driver_output_power_dbm=float(power),
+            )
+            for power in range(-10, 1)
+        )
+        mapping_result = DriverPowerMappingMeasurementResult(
+            run_id="quick-source",
+            measurement_id=generate_measurement_id(),
+            raw_points=raw_points,
+            target_points=tuple(
+                DriverMappingTargetPoint(
+                    frequency_ghz="2.4",
+                    target_input_power_dbm=float(power),
+                    source_power_dbm=float(power),
+                    driver_output_power_dbm=float(power),
+                )
+                for power in range(-10, 1)
+            ),
+        )
+        mapping_reference = results.save(
+            MeasurementStage.DRIVER_MAPPING, mapping_result
+        )
+        workspace = self.wizard.workspace
+        workspace.navigate("amplifier")
+
+        workspace.choose_result("amplifier_cable_loss")
+        self.pick_measurement_file(cable_reference.path)
+        workspace.choose_result("amplifier_driver_mapping")
+        self.pick_measurement_file(mapping_reference.path)
+
+        manifest = prepared.run_repository.load_manifest(prepared.run_id)
+        self.assertEqual(manifest.stage(STAGE_CABLE_LOSS).status, StageStatus.COMPLETED)
+        self.assertEqual(manifest.stage(STAGE_DRIVER_MAPPING).status, StageStatus.COMPLETED)
+        self.assertEqual(workspace.rail.item(STAGE_CABLE_LOSS).stateName, "completed")
+        self.assertEqual(workspace.rail.item(STAGE_DRIVER_MAPPING).stateName, "completed")
+        amplifier_start = self.visible_control("startCableLoss")
+        self.assertTrue(amplifier_start.isEnabled())
+        for stage in (STAGE_CABLE_LOSS, STAGE_DRIVER_MAPPING):
+            record = manifest.stage(stage)
+            self.assertEqual(record.status, StageStatus.COMPLETED)
+            pointer = prepared.run_repository.read_run_json(prepared.run_id, record.result)
+            self.assertEqual(pointer["measurement_id"], (
+                cable_result.measurement_id if stage == STAGE_CABLE_LOSS
+                else mapping_result.measurement_id
+            ))
+
     def test_amplifier_failure_flushes_pending_measurement_points(self):
         controller = self.enter_mock_measurement()
         workspace = self.wizard.workspace
@@ -1828,7 +1910,7 @@ class IndependentWizardTests(unittest.TestCase):
         class Port(_ConnectedPort):
             def close_all(self, *, close_rf=False):
                 super().close_all(close_rf=close_rf)
-                return [RuntimeError("close unconfirmed")] if self.close_calls == 1 else []
+                return [RuntimeError("close unconfirmed")] if self.close_calls <= 2 else []
 
         port = Port()
         coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
@@ -1854,7 +1936,7 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertTrue(run.run_directory.is_dir())
         self.assertTrue(self.wizard.test.state["finalize"])
         self.assertFalse(self.wizard.test.state["editable"])
-        self.assertEqual(port.close_calls, 2)
+        self.assertEqual(port.close_calls, 3)
         reconnected = _ConnectedPort()
         coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
             run, connect_factory=lambda _run: reconnected, sleep_fn=lambda _seconds: None,

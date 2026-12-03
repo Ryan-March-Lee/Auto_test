@@ -248,6 +248,19 @@ class MeasurementStartFacade:
         if not callable(config_path_provider):
             raise TypeError("config_path_provider 必须可调用")
         self._config_path_provider = config_path_provider
+        self._stage_start_reason_provider: Callable[[str], str | None] | None = None
+
+    def set_stage_start_reason_provider(
+        self, provider: Callable[[str], str | None] | None
+    ) -> None:
+        """注入当前运行的阶段开始门禁；门禁仍由应用运行 manifest 判定。"""
+        if provider is not None and not callable(provider):
+            raise TypeError("阶段启动门禁必须可调用或为 None")
+        self._stage_start_reason_provider = provider
+
+    def stage_start_reason(self, kind: MeasurementKind) -> str | None:
+        provider = self._stage_start_reason_provider
+        return provider(kind.value) if provider is not None else None
 
     def prepare(
         self,
@@ -302,6 +315,14 @@ class MeasurementStartFacade:
                 message=(
                     f"正式{START_LABELS[request.kind]}必须先连接仪器"
                 ),
+            )
+        reason = self.stage_start_reason(request.kind)
+        if reason:
+            return self._decision(
+                StartMeasurementStatus.INVALID_RUN,
+                request=request,
+                controller=controller,
+                message=reason,
             )
         return request
 

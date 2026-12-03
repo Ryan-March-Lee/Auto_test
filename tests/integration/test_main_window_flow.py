@@ -2683,6 +2683,110 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
             driver_reference.path.name, page.load_data_btn.toolTip()
         )
 
+    def test_imported_calibrations_complete_current_run_manifest(self):
+        """当前运行导入的两种上游结果各自登记一次，阶段条和按钮同步完成态。"""
+        from application.dto import (
+            CableLossMeasurementResult,
+            CableLossRow,
+            DriverPowerMappingMeasurementResult,
+            DriverMappingRawPoint,
+            DriverMappingTargetPoint,
+            generate_measurement_id,
+        )
+        from application.ports.stage_result_repository import MeasurementStage
+        from domain.run.models import STAGE_CABLE_LOSS, STAGE_DRIVER_MAPPING
+        from infrastructure.persistence.stage_result_repository import (
+            FileStageResultRepository,
+        )
+        from presentation.qt.measurement_stage import StageState
+
+        self._silence_dialogs()
+        self.config_path.write_text(
+            json.dumps(_fully_valid_gui_config(driver_enabled=True)),
+            encoding="utf-8",
+        )
+        window = self._window()
+        window._enter_test_mode(True)
+        prepared = self._prepare_and_commit(window)
+        stage_results = FileStageResultRepository(paths=self.paths)
+        cable_result = CableLossMeasurementResult(
+            run_id="source-run",
+            measurement_id=generate_measurement_id(),
+            points=(
+                CableLossRow(
+                    frequency_ghz="2.4",
+                    cable_losses={
+                        "cable1": 0.1,
+                        "cable2": 0.2,
+                        "cable3": 0.3,
+                        "cable4": 0.4,
+                    },
+                ),
+            ),
+        )
+        cable_reference = stage_results.save(
+            MeasurementStage.CABLE_LOSS, cable_result
+        )
+        mapping_result = DriverPowerMappingMeasurementResult(
+            run_id="source-run",
+            measurement_id=generate_measurement_id(),
+            raw_points=tuple(
+                DriverMappingRawPoint(
+                    frequency_ghz="2.4",
+                    source_power_dbm=float(power),
+                    driver_output_power_dbm=float(power),
+                )
+                for power in range(-10, 1)
+            ),
+            target_points=tuple(
+                DriverMappingTargetPoint(
+                    frequency_ghz="2.4",
+                    target_input_power_dbm=float(power),
+                    source_power_dbm=float(power),
+                    driver_output_power_dbm=float(power),
+                )
+                for power in range(-10, 1)
+            ),
+        )
+        mapping_reference = stage_results.save(
+            MeasurementStage.DRIVER_MAPPING, mapping_result
+        )
+
+        with patch(
+            "presentation.qt.stage_result_selection.QFileDialog.getOpenFileName",
+            side_effect=[
+                (str(cable_reference.path), "JSON 文件 (*.json)"),
+                (str(mapping_reference.path), "JSON 文件 (*.json)"),
+            ],
+        ):
+            window._load_amplifier_cable_loss()
+            window._load_amplifier_driver_mapping()
+
+        manifest = prepared.run_repository.load_manifest(prepared.run_id)
+        self.assertEqual(
+            manifest.stage(STAGE_CABLE_LOSS).status.value, "completed"
+        )
+        self.assertEqual(
+            manifest.stage(STAGE_DRIVER_MAPPING).status.value, "completed"
+        )
+        for stage in (STAGE_CABLE_LOSS, STAGE_DRIVER_MAPPING):
+            record = manifest.stage(stage)
+            pointer = prepared.run_repository.read_run_json(
+                prepared.run_id, record.result
+            )
+            self.assertEqual(pointer["schema"], "pa_auto_test.stage_result_reference")
+        self.assertEqual(
+            window.measurement_workspace.rail.state_for("cable_loss"),
+            StageState.COMPLETED,
+        )
+        self.assertEqual(
+            window.measurement_workspace.rail.state_for("driver_mapping"),
+            StageState.COMPLETED,
+        )
+        self.assertTrue(
+            window.amplifier_page.quick_controls.action_button("startMeasurement").isEnabled()
+        )
+
     def test_amplifier_start_without_chosen_inputs_never_starts(self):
         self._silence_dialogs()
         window = self._window()

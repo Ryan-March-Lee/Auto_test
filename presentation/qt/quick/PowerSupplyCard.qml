@@ -349,6 +349,9 @@ Item {
                 readonly property real calibrationValue: channel.calibrationProgress
                 readonly property color accent: channel.isLeft
                     ? card.theme.warning : card.theme.primary
+                //: ``mixColor`` 按分量混合，两个端点必须是 ``color`` 值；写字面串
+                //: ``"#FFFFFF"`` 时取不到分量，``Qt.rgba`` 会得到透明黑。
+                readonly property color pureWhite: Qt.rgba(1, 1, 1, 1)
                 readonly property color idleFill: channel.active
                     ? card.theme.surface : card.theme.surface_alt
                 readonly property color activeFill: channel.active
@@ -365,16 +368,14 @@ Item {
                     (calibration.hovered && channel.active)
                     ? accent : card.theme.border_strong
                 readonly property color activeBorder:
-                    channel.mixColor(accent, "#FFFFFF", 0.28)
+                    channel.mixColor(accent, calibration.pureWhite, 0.28)
                 readonly property color fill:
                     calibration.down && calibrationValue < 0.5
                     ? hoverFill : idleFill
                 readonly property color fillTop: channel.mixColor(
-                    fill, channel.mixColor(activeFill, "#FFFFFF", 0.12),
-                    calibrationValue)
+                    fill, Qt.lighter(activeFill, 1.12), calibrationValue)
                 readonly property color fillBottom: channel.mixColor(
-                    fill, channel.mixColor(activeFill, "#000000", 0.12),
-                    calibrationValue)
+                    fill, Qt.darker(activeFill, 1.12), calibrationValue)
                 readonly property color borderColor: channel.mixColor(
                     idleBorder, activeBorder, calibrationValue)
                 readonly property color textColor: channel.mixColor(

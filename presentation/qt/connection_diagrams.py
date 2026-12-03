@@ -52,6 +52,7 @@ def configure_diagram_style() -> None:
 DIAGRAM_TITLES = {
     "cable_loss_path1": '线损测量 - 路径1连接图',
     "cable_loss_path2": '线损测量 - 路径2连接图',
+    "cable_loss_path2_no_driver": '线损测量 - 路径2连接图（无驱放）',
     "driver_mapping": '驱动功放映射连接图',
     "amplifier_test": '主功放测试连接图',
     "amplifier_test_no_driver": '主功放测试连接图（无驱动模式）',
@@ -70,6 +71,13 @@ DIAGRAM_DEVICES = {
         '线缆③': (3.4, 2),
         '线缆④': (4.6, 2),
         '线缆②': (6, 2),
+        '频谱仪': (7.4, 2),
+    },
+    "cable_loss_path2_no_driver": {
+        '信号源': (1, 2),
+        '线缆①': (2.6, 2),
+        '线缆④': (4.2, 2),
+        '线缆②': (5.8, 2),
         '频谱仪': (7.4, 2),
     },
     "driver_mapping": {
@@ -108,6 +116,7 @@ DIAGRAM_DEVICES = {
 DIAGRAM_VIEWS = {
     "cable_loss_path1": (12, (0.1, 7.9), (1.25, 2.75)),
     "cable_loss_path2": (13, (0.1, 8.3), (1.25, 2.75)),
+    "cable_loss_path2_no_driver": (13, (0.1, 8.3), (1.25, 2.75)),
     "driver_mapping": (14, (0.1, 9.9), (1.25, 2.75)),
     "amplifier_test": (16, (0.1, 13.5), (1.25, 2.75)),
     "amplifier_test_no_driver": (14, (0.1, 11.9), (1.25, 2.75)),
@@ -391,14 +400,16 @@ class ConnectionDiagram:
         return _render_diagram("cable_loss_path1")
 
     @staticmethod
-    def create_cable_loss_path2():
+    def create_cable_loss_path2(*, driver_enabled=True):
         """创建线损测量路径2的连接图"""
-        return _render_diagram("cable_loss_path2")
+        key = "cable_loss_path2" if driver_enabled else "cable_loss_path2_no_driver"
+        return _render_diagram(key)
 
     @staticmethod
-    def create_cable_loss_combined():
+    def create_cable_loss_combined(*, driver_enabled=True):
         """创建线损测量路径1与路径2的组合连接图"""
-        return _render_combined_diagrams(("cable_loss_path1", "cable_loss_path2"))
+        path2 = "cable_loss_path2" if driver_enabled else "cable_loss_path2_no_driver"
+        return _render_combined_diagrams(("cable_loss_path1", path2))
 
     @staticmethod
     def create_driver_mapping():

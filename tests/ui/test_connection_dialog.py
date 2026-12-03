@@ -59,12 +59,19 @@ class BuildDiagramTests(unittest.TestCase):
         self.assertTrue(figure.axes)
 
     def test_combined_cable_loss_diagram_stacks_both_paths(self):
-        figure, reason = build_diagram("cable_loss_paths")
+        for diagram_type, cables in (
+            ("cable_loss_paths", ["线缆①", "线缆③", "线缆④", "线缆②"]),
+            ("cable_loss_paths_no_driver", ["线缆①", "线缆④", "线缆②"]),
+        ):
+            with self.subTest(diagram_type=diagram_type):
+                figure, reason = build_diagram(diagram_type)
 
-        self.assertIsNone(reason)
-        self.assertEqual(len(figure.axes), 2)
-        self.assertIn("路径1", figure.axes[0].get_title())
-        self.assertIn("路径2", figure.axes[1].get_title())
+                self.assertIsNone(reason)
+                self.assertEqual(len(figure.axes), 2)
+                self.assertIn("路径1", figure.axes[0].get_title())
+                self.assertIn("路径2", figure.axes[1].get_title())
+                labels = [text.get_text() for text in figure.axes[1].texts]
+                self.assertEqual([label for label in labels if label.startswith("线缆")], cables)
 
 
 class ConnectionDialogTests(unittest.TestCase):
@@ -103,14 +110,16 @@ class ConnectionDialogTests(unittest.TestCase):
         self.assertIn("图数据非法", dialog.unavailable_reason)
 
     def test_combined_diagram_is_a_view_only_window(self):
-        dialog = ConnectionDialog("cable_loss_paths")
-        self.addCleanup(dialog.deleteLater)
+        for diagram_type in ("cable_loss_paths", "cable_loss_paths_no_driver"):
+            with self.subTest(diagram_type=diagram_type):
+                dialog = ConnectionDialog(diagram_type)
+                self.addCleanup(dialog.deleteLater)
 
-        self.assertTrue(dialog.view_only)
-        self.assertEqual(dialog.windowTitle(), "线损测量连接图")
-        self.assertEqual(dialog.close_btn.text(), "关闭")
-        self.assertFalse(hasattr(dialog, "ok_btn"))
-        self.assertFalse(hasattr(dialog, "cancel_btn"))
+                self.assertTrue(dialog.view_only)
+                self.assertEqual(dialog.windowTitle(), "线损测量连接图")
+                self.assertEqual(dialog.close_btn.text(), "关闭")
+                self.assertFalse(hasattr(dialog, "ok_btn"))
+                self.assertFalse(hasattr(dialog, "cancel_btn"))
 
 
 if __name__ == "__main__":

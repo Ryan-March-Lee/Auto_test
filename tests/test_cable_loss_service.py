@@ -161,6 +161,27 @@ class CableLossServiceTimingTests(unittest.TestCase):
 
 
 class CableLossServiceTests(unittest.TestCase):
+    def test_path2_realtime_and_final_results_use_the_configured_topology(self):
+        for driver_enabled in (True, False):
+            with self.subTest(driver_enabled=driver_enabled):
+                events = _Events()
+                instrument = _RecordingInstrument(readings=(-2.0, -3.0))
+                service = CableLossService(
+                    {"test_frequencies": [1.0], "driver_enabled": driver_enabled},
+                    instrument,
+                    run_id="run-cable-loss",
+                    safety_cleanup=safety_cleanup_for(instrument),
+                    event_sink=events,
+                    sleep_fn=lambda _: None,
+                )
+                result = service.run()
+                path1 = {"cable1": 1.0, "cable2": 1.0, "total_path1": 2.0}
+                extra = {"cable3": 0.5, "cable4": 0.5} if driver_enabled else {"cable4": 1.0}
+                path2 = {**path1, **extra, "total_path2": 3.0}
+                realtime = [event for event in events.events if isinstance(event, RealtimeDataEvent)]
+                self.assertEqual([event.data["cable_losses"] for event in realtime], [path1, path2])
+                self.assertEqual(result["cable_losses"], {"1.0": path2})
+
     def test_attenuator_configuration_is_not_required(self):
         instrument = _Instrument()
         service = CableLossService(

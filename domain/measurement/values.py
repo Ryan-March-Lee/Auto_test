@@ -376,8 +376,8 @@ class Percent:
 class CableLossProfile:
     """单个频点的线损拓扑。
 
-    线①/线②相等、线③/线④相等，由 :func:`domain.measurement.calculations.calculate_cable_losses`
-    分摊；这里只表达拓扑本身。字段缺省表示输入文档没有给出该段，访问路径需要它时
+    测量分摊规则由 :func:`domain.measurement.calculations.calculate_cable_losses` 定义；
+    这里只表达拓扑本身。字段缺省表示没有该段线损，访问路径需要它时
     抛出 :class:`MeasurementValueError`，而不是静默按 0 处理。
     """
 

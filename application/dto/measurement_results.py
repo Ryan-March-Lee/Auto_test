@@ -580,7 +580,7 @@ class MeasurementResult:
 
 @dataclass(frozen=True, kw_only=True)
 class CableLossMeasurementResult(MeasurementResult):
-    """线损测量结果：每个频点的四段线缆损耗。
+    """线损测量结果：每个频点实际测量的各段线缆损耗。
 
     ``attenuator_value`` 仅用于读取旧版结果文档，新测量结果不再写入该字段。
     """

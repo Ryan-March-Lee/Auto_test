@@ -37,7 +37,7 @@ from presentation.qt.cable_loss_page import CableLossPage
 from presentation.qt.measurement_stage import MEASUREMENT_STAGES
 from presentation.qt.measurement_state import MeasurementStatus
 from presentation.qt.quick.host import QuickHost
-from tests.support.quick_controls import click_quick_control
+from tests.support.quick_controls import click_quick_control, quick_control
 from tests.support.quick_stage_rail import click_stage, stage_button
 from tests.ui.test_gui_import import gui_dependencies_available
 
@@ -548,6 +548,7 @@ class SimulatedRunLifecycleTests(unittest.TestCase):
         self.assertIs(window.tab_widget.currentWidget(), page)
         page.stage_summary_changed.emit(old_publication)
         self.assertEqual(rail.summary_for("cable_loss"), "")
+        self.assertEqual(stage_button(rail, "cable_loss").property("displayState"), "pending")
 
         with patch(
             "presentation.qt.stage_result_selection.QFileDialog.getOpenFileName",
@@ -555,12 +556,8 @@ class SimulatedRunLifecycleTests(unittest.TestCase):
         ):
             window._load_cable_loss_result()
         self.assertEqual(rail.summary_for("cable_loss"), "11 频点")
-        self.assertEqual(stage_button(rail, "cable_loss").property("displayState"), "pending")
-
-        self._complete_cable_wiring(window)
-        self._wait_for_status(window, MeasurementStatus.COMPLETED)
-        self.assertEqual(rail.summary_for("cable_loss"), "11 频点")
         self.assertEqual(stage_button(rail, "cable_loss").property("displayState"), "completed")
+        self.assertFalse(quick_control(page.quick_controls, "startCableLoss").isEnabled())
 
 
 def _tree_snapshot(root: Path) -> dict[str, tuple]:

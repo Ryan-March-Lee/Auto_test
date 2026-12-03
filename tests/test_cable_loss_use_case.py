@@ -93,8 +93,13 @@ def _request(
     recorder=None,
     stage_repository=None,
     frequencies=(1.0,),
+    driver_enabled=True,
 ):
-    configuration = {"test_frequencies": list(frequencies), "attenuator": {"type": "10dB"}}
+    configuration = {
+        "test_frequencies": list(frequencies),
+        "attenuator": {"type": "10dB"},
+        "driver_enabled": driver_enabled,
+    }
     return CableLossMeasurementRequest(
         configuration=configuration,
         context=SimpleNamespace(run_id="run-cable"),
@@ -402,6 +407,7 @@ class CableLossUseCaseTests(unittest.TestCase):
                 value = super().measure_power_with_average()
                 if self.measured == 3:  # path1 两个频点 + path2 第一个频点
                     token.request_stop(reason="用户停止")
+                    return value - 1.0
                 return value
 
         instrument = _StoppingInstrument()
@@ -412,6 +418,7 @@ class CableLossUseCaseTests(unittest.TestCase):
                 token=token,
                 recorder=recorder,
                 frequencies=(1.0, 2.0),
+                driver_enabled=False,
             ),
             sleep_fn=lambda _: None,
         )
@@ -427,6 +434,10 @@ class CableLossUseCaseTests(unittest.TestCase):
         self.assertEqual(payload["status"], "cancelled")
         self.assertEqual(payload["termination"]["intent"], "stop")
         self.assertEqual(set(payload["cable_losses"]), {"1.0"})
+        self.assertEqual(payload["cable_losses"]["1.0"], {
+            "cable1": 5.0, "cable2": 5.0, "cable4": 1.0,
+            "total_path1": 10.0, "total_path2": 11.0,
+        })
         self.assertEqual(use_case.last_partial_result.status.value, "cancelled")
         self.assertEqual(len(use_case.last_partial_result.points), 1)
         self.assertIn(

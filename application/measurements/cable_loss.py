@@ -350,4 +350,5 @@ def _service_config(configuration: Any) -> Mapping[str, Any]:
     plan = configuration.test_plan
     return {
         "test_frequencies": list(plan.frequencies),
+        "driver_enabled": plan.driver_enabled,
     }

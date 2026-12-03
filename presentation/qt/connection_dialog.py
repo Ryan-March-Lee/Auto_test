@@ -23,7 +23,13 @@ _DIALOG_WIDTH = 920
 #: 图形下方的按钮行、边距与图注占用的高度（px）。
 _DIALOG_CHROME_HEIGHT = 78
 #: 一次显示多张图、只用于查看的连接图类型：不承担现场接线确认。
-VIEW_ONLY_DIAGRAM_TYPES = frozenset({"cable_loss_paths"})
+VIEW_ONLY_DIAGRAM_TYPES = frozenset({"cable_loss_paths", "cable_loss_paths_no_driver"})
+
+
+def cable_loss_path2_diagram_type(driver_enabled: bool, *, view_only: bool = False) -> str:
+    """Choose the path 2 confirmation or the corresponding two-path preview."""
+    name = "cable_loss_paths" if view_only else "cable_loss_path2"
+    return name if driver_enabled else f"{name}_no_driver"
 
 
 def _dialog_size(figure: Figure) -> tuple[int, int]:
@@ -39,7 +45,9 @@ def _diagram_factories(connection_diagram: Any) -> dict[str, Callable[[], Figure
     return {
         "cable_loss_path1": connection_diagram.create_cable_loss_path1,
         "cable_loss_path2": connection_diagram.create_cable_loss_path2,
+        "cable_loss_path2_no_driver": lambda: connection_diagram.create_cable_loss_path2(driver_enabled=False),
         "cable_loss_paths": connection_diagram.create_cable_loss_combined,
+        "cable_loss_paths_no_driver": lambda: connection_diagram.create_cable_loss_combined(driver_enabled=False),
         "driver_mapping": connection_diagram.create_driver_mapping,
         "amplifier_test": connection_diagram.create_amplifier_test,
         "amplifier_test_no_driver": connection_diagram.create_amplifier_test_no_driver,

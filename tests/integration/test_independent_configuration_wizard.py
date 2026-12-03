@@ -1193,10 +1193,16 @@ class IndependentWizardTests(unittest.TestCase):
             workspace = wizard.workspace
             workspace.navigate("driver_mapping")
             self.assertEqual(workspace.stage, "cable_loss")
-            self.click("startCableLoss")
-            self.wait_for_wiring("路径 1")
-            self.click("acceptWiring")
-            self.wait_for_wiring("路径 2")
+            with patch.object(workspace.wiring, "open", wraps=workspace.wiring.open) as open_wiring:
+                self.click("viewCableDiagram")
+                self.assertFalse(self.wait_for_wiring("连接图").confirmation)
+                self.assertEqual(open_wiring.call_args.args[0], "cable_loss_paths_no_driver")
+                self.click("rejectWiring")
+                self.click("startCableLoss")
+                self.wait_for_wiring("路径 1")
+                self.click("acceptWiring")
+                self.wait_for_wiring("路径 2")
+                self.assertEqual(open_wiring.call_args.args[0], "cable_loss_path2_no_driver")
             self.click("rejectWiring")
             self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=5000))
             self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
@@ -1213,6 +1219,12 @@ class IndependentWizardTests(unittest.TestCase):
             run = coordinator.prepared_run
             self.assertNotEqual(run.run_id, previous_run.run_id)
             cable = self.run_cable_loss(controller)
+            cable_archive = Path(cable.result_reference["archive_path"])
+            saved_losses = json.loads(cable_archive.read_text(encoding="utf-8"))["cable_losses"]
+            self.assertTrue(saved_losses)
+            for profile in saved_losses.values():
+                self.assertNotIn("cable3", profile)
+                self.assertAlmostEqual(profile["cable4"], profile["total_path2"] - profile["total_path1"])
             workspace.navigate("amplifier")
             self.assertEqual(workspace.stage, "amplifier")
             amplifier = workspace.amplifier_page
@@ -1232,7 +1244,7 @@ class IndependentWizardTests(unittest.TestCase):
             archive = Path(completed.result_reference["archive_path"])
             self.assertTrue(archive.is_file())
             self.assertEqual({row["filename"] for row in view.rows},
-                             {archive.name, Path(cable.result_reference["archive_path"]).name})
+                             {archive.name, cable_archive.name})
             view.select(next(i for i, row in enumerate(view.rows) if row["filename"] == archive.name))
             view.loadSelected()
             self.assertEqual(view.history.loaded.result.measurement_id, completed.measurement_id)
@@ -1727,7 +1739,7 @@ class IndependentWizardTests(unittest.TestCase):
         finally:
             controller._state = ControllerState()
 
-    def test_load_cable_result_preserves_selection_on_cancel_and_clears_source_at_start(self):
+    def test_load_cable_result_preserves_selection_on_cancel_and_blocks_restart(self):
         with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: None):
             controller = self.enter_mock_measurement()
             result = self.run_cable_loss(controller)
@@ -1744,7 +1756,8 @@ class IndependentWizardTests(unittest.TestCase):
             previous_run = self.wizard.coordinator.current_run_id()
             self.wizard.returnToWelcome()
             controller = self.enter_mock_measurement()
-            self.assertNotEqual(self.wizard.coordinator.current_run_id(), previous_run)
+            run = self.wizard.coordinator.prepared_run
+            self.assertNotEqual(run.run_id, previous_run)
             self.assertEqual(quick_control(self.window, "cableMeasurementStatus").property("text"), "等待测量")
             session = self.wizard.workspace.session
             with patch.object(self.wizard.workspace.picker, "open"):
@@ -1755,13 +1768,14 @@ class IndependentWizardTests(unittest.TestCase):
                 self.click("loadCableLoss")
                 self.pick_measurement_file()
                 self.assertEqual(session.result, projected)
-            self.click("startCableLoss")
-            self.wait_for_wiring("路径 1")
-            self.click("acceptWiring")
-            self.assertEqual(session.result["source"], "")
-            self.wait_for_wiring("路径 2")
-            self.click("rejectWiring")
-            self.assertTrue(wait_for_quick(lambda: not controller.is_busy))
+            manifest = run.run_repository.load_manifest(run.run_id)
+            self.assertIs(manifest.stages["cable_loss"].status, StageStatus.COMPLETED)
+            self.assertFalse(quick_control(self.window, "startCableLoss").isEnabled())
+            with patch.object(controller, "start_cable_loss", wraps=controller.start_cable_loss) as start:
+                session.controls.request("start")
+                start.assert_not_called()
+            self.assertFalse(workspace.wiring.dialogOpen)
+            self.assertEqual(session.result, projected)
 
     def test_inline_launch_events_keep_terminal_archival_status_and_rejected_results(self):
         controller = self.enter_mock_measurement()

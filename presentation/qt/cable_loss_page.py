@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from .cable_loss_monitor import CableLossMonitor, CableLossStats
 from .cable_loss_projection import CABLE_LABELS, CableLossProjection, cable_loss_rows
+from .connection_dialog import cable_loss_path2_diagram_type
 from .measurement_console import (
     MeasurementRunConsole,
     archive_check,
@@ -81,6 +82,7 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         run_provider: Callable[[], Any],
         connection_dialog_factory: Callable[[str, QWidget], Any],
         plot_widget_factory: Callable[[QWidget], QWidget],
+        driver_mode_provider: Callable[[], bool] | None = None,
         log_callback: Callable[[str], Any] | None = None,
         error_callback: Callable[[str], Any] | None = None,
         archival_location_provider: Callable[[str, str | None], str | None] | None = None,
@@ -90,6 +92,7 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         PageControllerBindingMixin.__init__(self)
         QWidget.__init__(self)
         self._run_provider = run_provider
+        self._driver_mode_provider = driver_mode_provider or (lambda: True)
         self._plot_widget_factory = plot_widget_factory
         self._start_facade = MeasurementStartFacade(
             config_path_provider=config_path_provider,
@@ -214,7 +217,7 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         elif action == "load" and self.quick_controls.adapter.canLoad:
             self.load_result_requested.emit()
         elif action == "diagram":
-            self._show_diagram("cable_loss_paths")
+            self._show_diagram(cable_loss_path2_diagram_type(self._driver_mode_provider(), view_only=True))
 
     def _request_start(self) -> StartMeasurementRequest:
         return StartMeasurementRequest.from_session(MeasurementKind.CABLE_LOSS, self._run_provider())
@@ -252,7 +255,8 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         if self._pending_wiring is not None:
             return
         self._flush_plot()
-        self._open_wiring(_PendingWiring(controller, self._current_run_id(), worker=worker), "cable_loss_path2")
+        pending = _PendingWiring(controller, self._current_run_id(), worker=worker)
+        self._open_wiring(pending, cable_loss_path2_diagram_type(self._driver_mode_provider()))
 
     @staticmethod
     def _waiting_for_path2(controller: Any) -> bool:

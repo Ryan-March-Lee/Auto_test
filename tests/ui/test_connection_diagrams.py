@@ -20,6 +20,7 @@ from presentation.qt.connection_diagrams import ConnectionDiagram
 EXPECTED_CHAINS = {
     "cable_loss_path1": ["信号源", "线缆①", "线缆②", "频谱仪"],
     "cable_loss_path2": ["信号源", "线缆①", "线缆③", "线缆④", "线缆②", "频谱仪"],
+    "cable_loss_path2_no_driver": ["信号源", "线缆①", "线缆④", "线缆②", "频谱仪"],
     "driver_mapping": ["信号源", "线缆①", "驱动功放", "线缆③", "衰减器", "线缆②", "频谱仪"],
     "amplifier_test": [
         "信号源", "线缆①", "驱动功放", "线缆③", "主功放", "线缆④", "衰减器",

@@ -52,58 +52,39 @@ def _sequence(values: Any, expected: type, label: str) -> tuple[Any, ...]:
     return items
 
 
-def calculate_cable_losses(path1_loss: Decibels,
-                           path2_loss: Decibels) -> CableLossProfile:
-    """根据不含衰减器的路径1、路径2测量损耗计算各线缆分摊损耗。
+def calculate_cable_losses(
+    path1_loss: Decibels,
+    path2_loss: Decibels,
+    *,
+    driver_enabled: bool = True,
+) -> CableLossProfile:
+    """根据两条不含衰减器的路径计算各线缆损耗。
 
-    公式（路径中不包含衰减器）::
-
-        cable12_loss = path1_loss / 2
-        cable34_loss = (path2_loss - path1_loss) / 2
-
-    线①和线②假设相等，线③和线④假设相等；所有输入输出都是 dB 值对象。
-
-    Args:
-        path1_loss: 路径1总损耗（线①+线②）。
-        path2_loss: 路径2总损耗（线①+线③+线④+线②）。
-
-    Returns:
-        线损拓扑 :class:`CableLossProfile`（含 ``cable1`` 至 ``cable4`` 与两条路径总损耗）。
+    路径 1 为线①+线②，两线均分总损耗。有驱放时路径 2 多出线③和线④，两线
+    均分路径差值；无驱放时路径 2 只多出线④，差值全部归线④，结果不含线③。
     """
-    path1_db = _require(path1_loss, Decibels, "path1_loss").db
+    path1 = calculate_path1_cable_losses(path1_loss)
     path2_db = _require(path2_loss, Decibels, "path2_loss").db
-    cable12_loss = path1_db / 2
-    cable34_loss = (path2_db - path1_db) / 2
+    extra_loss = path2_db - path1_loss.db
+    cable4_loss = Decibels(extra_loss / 2 if driver_enabled else extra_loss)
 
     return CableLossProfile(
-        cable1=Decibels(cable12_loss),
-        cable2=Decibels(cable12_loss),
-        cable3=Decibels(cable34_loss),
-        cable4=Decibels(cable34_loss),
+        cable1=path1.cable1,
+        cable2=path1.cable2,
+        cable3=cable4_loss if driver_enabled else None,
+        cable4=cable4_loss,
         total_path1=path1_loss,
         total_path2=path2_loss,
     )
 
 
 def calculate_path1_cable_losses(path1_loss: Decibels) -> CableLossProfile:
-    """路径1 单独测量时的线损分摊：只有线①/线②，线③/线④保持缺失。
-
-    复用 :func:`calculate_cable_losses` 的分摊公式（``cable12 = path1_loss / 2``），
-    但丢弃以 path1 顶替 path2 产生的
-    ``cable3``/``cable4``/``total_path2`` 占位值：路径2 尚未测量，缺项就缺项，
-    不得伪装成 0 发布给实时曲线。
-
-    Returns:
-        只含 ``cable1``/``cable2``/``total_path1`` 的 :class:`CableLossProfile`。
-    """
-    full = calculate_cable_losses(
-        _require(path1_loss, Decibels, "path1_loss"),
-        _require(path1_loss, Decibels, "path1_loss"),
-    )
+    """平分路径 1 的损耗，只返回线①、线②与路径 1 总损耗。"""
+    cable12_loss = Decibels(_require(path1_loss, Decibels, "path1_loss").db / 2)
     return CableLossProfile(
-        cable1=full.cable1,
-        cable2=full.cable2,
-        total_path1=full.total_path1,
+        cable1=cable12_loss,
+        cable2=cable12_loss,
+        total_path1=path1_loss,
     )
 
 

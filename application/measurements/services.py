@@ -74,6 +74,7 @@ from domain.measurement.calculations import (
     compensate_driver_output_power,
 )
 from domain.measurement.values import (
+    CableLossProfile,
     CableLossTable,
     Decibels,
     Frequency,
@@ -493,6 +494,8 @@ class CableLossService(_Service):
     def __init__(self, config: Mapping[str, Any], instrument: MeasurementInstrumentPort, **kwargs: Any):
         kwargs.setdefault("settle_delay_s", self.default_settle_delay_s)
         super().__init__(_mapping_config(config), instrument, **kwargs)
+        # 旧的直接调用只传频点，保留原四线算法。
+        self._driver_enabled = self.config.get("driver_enabled", True)
         self._path1_losses: dict[float, float] = {}
         self._path2_losses: dict[float, float] = {}
 
@@ -516,6 +519,13 @@ class CableLossService(_Service):
         """Return the path-1 measurements collected so far."""
         return dict(self._path1_losses)
 
+    def _completed_profile(self, frequency: Frequency) -> CableLossProfile:
+        return calculate_cable_losses(
+            Decibels(self._path1_losses[frequency.ghz]),
+            Decibels(self._path2_losses[frequency.ghz]),
+            driver_enabled=self._driver_enabled,
+        )
+
     def partial_payload(self) -> dict[str, Any]:
         """停止时返回已经完整测完两条路径的频点。
 
@@ -527,10 +537,7 @@ class CableLossService(_Service):
         )
         losses = CableLossTable(
             {
-                frequency: calculate_cable_losses(
-                    Decibels(self._path1_losses[frequency.ghz]),
-                    Decibels(self._path2_losses[frequency.ghz]),
-                )
+                frequency: self._completed_profile(frequency)
                 for frequency in frequencies
                 if frequency.ghz in self._path1_losses
                 and frequency.ghz in self._path2_losses
@@ -557,8 +564,7 @@ class CableLossService(_Service):
                 for index, frequency in enumerate(frequencies):
                     path1[frequency.ghz] = self.measure_path_loss(frequency.ghz)
                     self._path1_losses = dict(path1)
-                    # 路径1 只测得线①/线②；线③/线④要等路径2 才能分摊，这里
-                    # 不发占位 0，缺项让页面显示“等待数据”。
+                    # 路径 1 只测得线①/线②，路径 2 的线缆不发占位 0。
                     profile = calculate_path1_cable_losses(
                         Decibels(path1[frequency.ghz]),
                     )
@@ -586,10 +592,7 @@ class CableLossService(_Service):
             for index, frequency in enumerate(frequencies):
                 path2[frequency.ghz] = self.measure_path_loss(frequency.ghz)
                 self._path2_losses = dict(path2)
-                profile = calculate_cable_losses(
-                    Decibels(path1[frequency.ghz]),
-                    Decibels(path2[frequency.ghz]),
-                )
+                profile = self._completed_profile(frequency)
                 _publish(
                     self.event_sink,
                     RealtimeDataEvent(
@@ -605,15 +608,7 @@ class CableLossService(_Service):
                     ),
                 )
                 self._progress(0.5 + (index + 1) / (2 * len(frequencies)), "path2")
-            losses = CableLossTable(
-                {
-                    frequency: calculate_cable_losses(
-                        Decibels(path1[frequency.ghz]),
-                        Decibels(path2[frequency.ghz]),
-                    )
-                    for frequency in frequencies
-                }
-            )
+            losses = CableLossTable({frequency: self._completed_profile(frequency) for frequency in frequencies})
             result = {"cable_losses": losses.to_document()}
             self._save(result)
             self._progress(1.0, "complete")

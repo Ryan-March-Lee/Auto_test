@@ -121,6 +121,7 @@ class CableLossPageTests(unittest.TestCase):
         self.dialog_results = [QDialog.Accepted]
         self.dialog_types = []
         self.wiring_dialogs = []
+        self.driver_enabled = True
 
         def dialog_factory(diagram_type, _parent):
             self.dialog_types.append(diagram_type)
@@ -142,6 +143,7 @@ class CableLossPageTests(unittest.TestCase):
         self.page = CableLossPage(
             config_path_provider=lambda: "config.json",
             run_provider=lambda: self.run,
+            driver_mode_provider=lambda: self.driver_enabled,
             connection_dialog_factory=dialog_factory,
             wiring_dialog_factory=wiring_dialog_factory,
             plot_widget_factory=lambda parent: Plot(parent),
@@ -506,6 +508,20 @@ class CableLossPageTests(unittest.TestCase):
         self.app.processEvents()
         click_quick_control(self.page.quick_controls, "viewCableDiagram")
         self.assertEqual(self.dialog_types, ["cable_loss_paths"])
+
+    def test_no_driver_uses_three_cables_for_preview_and_path2_confirmation(self):
+        self.driver_enabled = False
+        self.page.show()
+        self.app.processEvents()
+        click_quick_control(self.page.quick_controls, "viewCableDiagram")
+
+        self.controller.current_worker = object()
+        self.controller.state = type(
+            "State", (), {"kind": MeasurementKind.CABLE_LOSS, "status": MeasurementStatus.WAITING_FOR_CONTINUE}
+        )()
+        self.controller.signals.step_pause.emit("请重新接线")
+
+        self.assertEqual(self.dialog_types, ["cable_loss_paths_no_driver", "cable_loss_path2_no_driver"])
 
     def test_stage_summary_starts_at_not_started_without_a_fake_zero(self):
         summary = self.page.stage_summary()

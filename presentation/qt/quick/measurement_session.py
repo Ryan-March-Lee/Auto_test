@@ -12,6 +12,7 @@ from domain.measurement.values import Frequency
 
 from ..archival_page import ArchivalPageMixin
 from ..cable_loss_projection import CABLE_LABELS, CableLossProjection, cable_loss_rows
+from ..connection_dialog import cable_loss_path2_diagram_type
 from ..history_view_model import result_plot_series
 from ..load_data_dialog import LoadTarget, load_tooltip, selection_source_text
 from ..measurement_console import (
@@ -335,7 +336,11 @@ class CableLossSession(MeasurementSession):
         self._connect_signal(controller.signals.result, self._receive_result)
 
     def diagram(self, *, view_only=False):
-        return "cable_loss_paths" if view_only else super().diagram()
+        if view_only:
+            return cable_loss_path2_diagram_type(
+                self.workspace.coordinator.amplifier_driver_mode(), view_only=True,
+            )
+        return super().diagram()
 
     def start_confirmation_title(self):
         return "确认线损路径 1 接线"
@@ -371,7 +376,8 @@ class CableLossSession(MeasurementSession):
             return
         self.workspace.wiring.invalidate()
         if not self.workspace.wiring.open(
-            "cable_loss_path2", "确认线损路径 2 接线",
+            cable_loss_path2_diagram_type(self.workspace.coordinator.amplifier_driver_mode()),
+            "确认线损路径 2 接线",
             lambda accepted: self._confirm_path2(worker, run_id, accepted),
         ):
             self.stop()

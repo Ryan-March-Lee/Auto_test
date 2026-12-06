@@ -111,6 +111,20 @@ class ConflictGateTests(RegistryFileTestCase):
                     InstrumentRegistry.load(self.path)
                 self.assertIn("supply_id", str(raised.exception))
 
+    def test_load_does_not_eagerly_generate_missing_power_supply_label(self):
+        self.write(
+            _document([
+                _entry(
+                    "INVALID CODE",
+                    role=POWER_SUPPLY_ROLE,
+                    label=None,
+                )
+            ])
+        )
+        registry = InstrumentRegistry.load(self.path)
+        with self.assertRaises(InstrumentRegistryError):
+            registry.save()
+
     def test_newer_schema_version_is_rejected_instead_of_downgraded(self):
         self.write(_document([], schema_version=SCHEMA_VERSION + 1))
 

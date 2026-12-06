@@ -485,7 +485,10 @@ class RegistryPersistenceTests(unittest.TestCase):
         registry = InstrumentRegistry.load(self.path)
         registry.upsert(InstrumentIdentity.from_idn(SMW_IDN))
         registry.save()
-        leftovers = [item.name for item in self.path.parent.iterdir() if item.name != self.path.name]
+        leftovers = [
+            item.name for item in self.path.parent.iterdir()
+            if item.name not in {self.path.name, f".{self.path.name}.save.lock"}
+        ]
         self.assertEqual(leftovers, [])
 
 

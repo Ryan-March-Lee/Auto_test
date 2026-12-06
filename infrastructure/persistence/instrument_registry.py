@@ -60,9 +60,9 @@
   保存时统一写 ``null``。
 - 缩写码冲突阻止保存并报出冲突的两台设备，绝不覆盖、也不静默改名；电源无法从完整设备码
   派生缩写码时同样阻止保存并指出是哪台设备。
-- 写入使用 :func:`write_json_atomic`（临时文件 + 原子替换），中断不会留下半截文件；
-  迁移、校验、``schema_version`` 与 ``updated_at`` 的更新都在内存副本上完成，写盘成功后才
-  提交回对象，因此失败时内存文档与原文件都保持迁移前的样子。
+- 写入使用 :func:`write_json_atomic`（临时文件 + 原子替换），普通进程失败不会留下半截文件；
+   设备表专用锁覆盖“重读 → 按设备合并 → 条件提交”，不借用运行锁。不同设备修改合并，
+   同一设备冲突显式拒绝；迁移、校验、提交成功后才更新实例文档和基线。断电耐久性另行验收。
 - 本模块不发起网络探测，只负责读写设备表；扫描逻辑属于发现模块。
 """
 
@@ -91,6 +91,10 @@ from domain.instruments.models import (
 )
 from infrastructure.filesystem.atomic_json import read_json, write_json_atomic
 from infrastructure.filesystem.paths import DEFAULT_PATHS, PathLike
+from infrastructure.persistence.instrument_registry_lock import (
+    InstrumentRegistryLockError,
+    registry_save_lock,
+)
 
 SCHEMA_VERSION = 4
 DEFAULT_REGISTRY_FILENAME = "instruments.json"
@@ -104,6 +108,43 @@ _VALID_STATUSES = {status.value for status in DeviceStatus}
 
 class InstrumentRegistryError(ValueError):
     """设备表内容不合法（字段缺失、重复完整设备码、缩写码冲突等）。"""
+
+
+class InstrumentRegistryConflictError(InstrumentRegistryError):
+    """两个保存者的设备修改不能合并，不能按旧快照静默覆盖。"""
+
+    def __init__(self, path: Path, device_key: str, *, baseline: Any, current: Any) -> None:
+        self.path = path
+        self.device_key = device_key
+        self.baseline = copy.deepcopy(baseline)
+        self.current = copy.deepcopy(current)
+        super().__init__(
+            f"设备表 {path} 中设备 {device_key!r} 同时被修改；"
+            "请重读设备表后按设备合并，不能以旧快照覆盖"
+        )
+
+
+class InstrumentRegistryLabelConflictError(InstrumentRegistryConflictError):
+    """不同设备的全局唯一标签在合并后冲突，不能自动改名或部分提交。"""
+
+    def __init__(
+        self,
+        path: Path,
+        device_key: str,
+        other_device_key: str,
+        label: str,
+        *,
+        baseline: Any,
+        current: Any,
+    ) -> None:
+        self.other_device_key = other_device_key
+        self.label = label
+        super().__init__(path, device_key, baseline=baseline, current=current)
+        self.args = (
+            f"设备表 {path} 中设备 {device_key!r} 与 {other_device_key!r} "
+            f"的标签 {label!r} 冲突；标签同时作为 supply_id，保存时不会自动改名，"
+            "请重读设备表并由操作员明确处理",
+        )
 
 
 def utc_now_iso() -> str:
@@ -403,6 +444,30 @@ def _validate_document(document: Mapping[str, Any]) -> None:
         seen_keys[device_key] = index
 
 
+def _raise_for_label_conflicts(path: Path, document: Mapping[str, Any]) -> None:
+    """将合并产生的全局标签冲突转换为显式条件冲突，并保留双方设备身份。"""
+    seen: dict[str, tuple[str, Mapping[str, Any]]] = {}
+    for entry in document.get("instruments", []):
+        if not isinstance(entry, dict):
+            continue
+        label = _validate_label(entry.get("label"), "instruments")
+        if label is None:
+            continue
+        device_key = _entry_device_key(entry)
+        previous = seen.get(label)
+        if previous is not None and previous[0] != device_key:
+            other_device_key, other_entry = previous
+            raise InstrumentRegistryLabelConflictError(
+                path,
+                device_key,
+                other_device_key,
+                str(entry["label"]),
+                baseline=other_entry,
+                current=entry,
+            )
+        seen[label] = (device_key, entry)
+
+
 class InstrumentRegistry:
     """设备表门面：加载、校验、查询、写入。"""
 
@@ -410,7 +475,9 @@ class InstrumentRegistry:
         self.path = Path(path) if path is not None else default_registry_path()
         source = copy.deepcopy(document) if document is not None else _empty_document()
         self._document = source
+        self._baseline_file_existed = self.path.exists()
         self._validate()
+        self._baseline = copy.deepcopy(source)
 
     # ---------- 加载与保存 ----------
 
@@ -426,20 +493,100 @@ class InstrumentRegistry:
         return cls(path=target, document=payload)
 
     def save(self) -> Path:
-        """迁移为当前 schema 后写入设备表。
+        """在设备表专用锁内重读、按设备合并并条件提交。
 
-        顺序固定为“副本上迁移 → 副本上校验 → 补版本与时间戳 → 原子写入 → 提交回对象”：
-        迁移与校验都作用于内存副本，只有写盘成功才替换 :attr:`_document`。因此缩写码冲突、
-        完整设备码无法派生缩写码、结构不合法或磁盘写入失败时，内存文档与原文件都保持迁移前
-        的样子，原子写入再保证磁盘上不会出现半截文件。
+        迁移、校验与生成标签在内存副本上完成；进入提交区后重新读取磁盘最新文档，
+        只合入相对加载基线发生变化的设备。不同实例修改不同设备时双方变化都保留；
+        同一设备相对基线均发生变化且结果不同则明确报
+        :class:`InstrumentRegistryConflictError`。未修改的设备保留磁盘最新值。
+
+        只有原子替换成功才更新实例文档和基线。校验、读取、冲突或写盘失败时，内存
+        文档与磁盘文件均保持原样。锁文件与运行锁分离；绕过本入口的直写不在协议内。
         """
         migrated = _canonical_document(self._document)
         migrated["schema_version"] = SCHEMA_VERSION
-        migrated["updated_at"] = utc_now_iso()
         _validate_document(migrated)
-        path = write_json_atomic(self.path, migrated)
-        self._document = migrated
-        return path
+
+        with registry_save_lock(self.path) as target:
+            latest_exists = target.exists()
+            if self._baseline_file_existed and not latest_exists:
+                raise InstrumentRegistryConflictError(
+                    target,
+                    "<registry>",
+                    baseline=self._baseline,
+                    current=None,
+                )
+            if latest_exists:
+                payload = read_json(target)
+                if not isinstance(payload, dict):
+                    raise InstrumentRegistryError(f"设备表根节点必须是对象: {target}")
+                latest = _canonical_document(payload)
+                _validate_document(latest)
+            else:
+                latest = _empty_document()
+
+            # 比较基线与保存目标使用同一规范化规则，避免 role 空值或补标签被误判为业务修改。
+            # 规范化仍在 save 内执行，不能给只读 load 增加新的失败条件。
+            baseline = _canonical_document(self._baseline)
+            _validate_document(baseline)
+            baseline_entries = {
+                _entry_device_key(entry): entry
+                for entry in baseline.get("instruments", [])
+                if isinstance(entry, dict)
+            } if self._baseline_file_existed else {}
+            latest_entries = {
+                _entry_device_key(entry): entry
+                for entry in latest.get("instruments", [])
+                if isinstance(entry, dict)
+            }
+            merged_entries: list[dict[str, Any]] = []
+            merged_keys: set[str] = set()
+            for entry in migrated["instruments"]:
+                device_key = _entry_device_key(entry)
+                baseline_entry = baseline_entries.get(device_key)
+                latest_entry = latest_entries.get(device_key)
+                if baseline_entry is None:
+                    if latest_entry is not None and latest_entry != entry:
+                        raise InstrumentRegistryConflictError(
+                            target, device_key, baseline=None, current=latest_entry
+                        )
+                    merged_entry = latest_entry if latest_entry is not None else entry
+                elif entry == baseline_entry:
+                    # 本实例未修改该设备：绝不能用旧副本覆盖其它实例的更新。
+                    if latest_entry is None:
+                        raise InstrumentRegistryConflictError(
+                            target, device_key, baseline=baseline_entry, current=None
+                        )
+                    merged_entry = latest_entry
+                elif latest_entry == baseline_entry or latest_entry == entry:
+                    # 只有一方修改，或双方已收敛到相同值，才允许条件提交。
+                    merged_entry = entry
+                else:
+                    raise InstrumentRegistryConflictError(
+                        target, device_key, baseline=baseline_entry, current=latest_entry
+                    )
+                merged_entries.append(copy.deepcopy(merged_entry))
+                merged_keys.add(device_key)
+
+            # 当前 API 没有删除设备入口；防御性保留磁盘新增而本实例未见的设备。
+            # 相同设备已在本地分支收敛，绝不能再次追加，否则唯一性校验会失败。
+            for device_key, entry in latest_entries.items():
+                if device_key not in merged_keys:
+                    merged_entries.append(copy.deepcopy(entry))
+                    merged_keys.add(device_key)
+
+            committed = copy.deepcopy(latest)
+            committed["schema_version"] = SCHEMA_VERSION
+            committed["updated_at"] = utc_now_iso()
+            committed["instruments"] = merged_entries
+            _raise_for_label_conflicts(target, committed)
+            _validate_document(committed)
+            path = write_json_atomic(target, committed)
+            self.path = path
+            self._document = committed
+            self._baseline = copy.deepcopy(committed)
+            self._baseline_file_existed = True
+            return path
 
     def reload(self) -> None:
         if self.path.exists():
@@ -450,6 +597,8 @@ class InstrumentRegistry:
         else:
             self._document = _empty_document()
         self._validate()
+        self._baseline = copy.deepcopy(self._document)
+        self._baseline_file_existed = self.path.exists()
 
     @property
     def schema_version(self) -> int:
@@ -700,7 +849,10 @@ class InstrumentRegistry:
 __all__ = [
     "DEFAULT_REGISTRY_FILENAME",
     "InstrumentRegistry",
+    "InstrumentRegistryConflictError",
     "InstrumentRegistryError",
+    "InstrumentRegistryLabelConflictError",
+    "InstrumentRegistryLockError",
     "MAX_KNOWN_IPS",
     "SCHEMA_VERSION",
     "default_registry_path",

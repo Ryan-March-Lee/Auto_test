@@ -165,10 +165,19 @@ class RecordingStageRecorder:
         )
         return True
 
-    def fail(self, stage: str, error: str, *, now: Any = None) -> None:
+    def fail(
+        self, stage: str, error: str, *, cleanup: Any = None, now: Any = None
+    ) -> None:
         self.failed.append((stage, error))
 
-    def cancel(self, stage: str, reason: str | None = None, *, now: Any = None) -> None:
+    def cancel(
+        self,
+        stage: str,
+        reason: str | None = None,
+        *,
+        cleanup: Any = None,
+        now: Any = None,
+    ) -> None:
         self.cancelled.append((stage, reason))
 
     def save_partial(

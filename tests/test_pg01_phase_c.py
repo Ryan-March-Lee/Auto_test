@@ -300,7 +300,10 @@ class PhaseCResultRecoveryTests(unittest.TestCase):
         self.recorder.stage_results = _StageResults(self.reference, raw)
 
     def _failed_registration(self):
-        with patch.object(self.runs, "write_run_json", side_effect=OSError("disk full")):
+        with patch(
+            "infrastructure.persistence.run_repository.save_run_manifest",
+            side_effect=OSError("disk full"),
+        ):
             with self.assertRaises(OSError):
                 self.recorder.complete_with_stage_result(STAGE_CABLE_LOSS, self.reference)
         error = StageResultNotRecorded(

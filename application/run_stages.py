@@ -33,6 +33,7 @@ import logging
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
+from uuid import uuid4
 
 from application.dto.calibration_inputs import CalibrationInputSource
 from application.dto.measurement_results import (
@@ -48,6 +49,16 @@ from application.ports.stage_result_repository import (
     StageResultReference,
     StageResultRepository,
     coerce_measurement_stage,
+)
+from application.ports.terminal_accounting import (
+    CleanupFacts,
+    ManualTerminalAccountingRequired,
+    PendingTerminalRecord,
+    TerminalAccountingError,
+    TerminalAccountingOutcome,
+    TerminalAccountingPort,
+    TerminalRecoveryConflict,
+    TerminalTarget,
 )
 from domain.run.models import (
     SHA256_PATTERN,
@@ -153,8 +164,10 @@ class RunStageRecorder:
 
     ``run_id`` 决定结果文件归属的运行，调用方不能通过路径参数切换到其他运行。
     ``stage_results`` 是阶段结果仓库（可选）：登记阶段结果引用时给出阶段目录事实，
-    解析指针文档时用它重新加载并校验权威结果。实际测量链路由组装层注入，旧运行
-    目录兼容用例可以省略。
+    解析指针文档时用它重新加载并校验权威结果。``accounting`` 是失败/取消终态
+    待记账端口（可选）：缺失时保留旧兼容提交语义，并通过
+    ``last_accounting_outcome`` 显式标记人工核查；注入后登记失败则抛结构化异常。
+    实际测量链路由组装层注入，旧运行目录兼容用例可以省略前两者。
     """
 
     def __init__(
@@ -163,12 +176,17 @@ class RunStageRecorder:
         run_id: str,
         *,
         stage_results: StageResultRepository | None = None,
+        accounting: TerminalAccountingPort | None = None,
     ) -> None:
         if not isinstance(run_id, str) or not run_id.strip():
             raise ValueError("run_id 不能为空")
+        if accounting is not None and not isinstance(accounting, TerminalAccountingPort):
+            raise TypeError("accounting 必须实现 TerminalAccountingPort（含 get_terminal）")
         self.repository = repository
         self.run_id = run_id
         self.stage_results = stage_results
+        self.accounting = accounting
+        self.last_accounting_outcome: TerminalAccountingOutcome | None = None
 
     # -- 状态读取 ---------------------------------------------------------
 
@@ -293,26 +311,21 @@ class RunStageRecorder:
         ``{相对路径: 载荷}``，会依次原子写入并登记到 manifest。任一文件提交失败时
         回滚本次已写入的全部文件，不留下“看起来完整”的伪完成结果。
         """
-        manifest = self.repository.load_manifest(self.run_id)
-        record = manifest.stage(stage)
-        if record.status in TERMINAL_STAGE_STATUSES:
-            raise ValueError(
-                f"阶段 {stage} 已处于终态 {record.status.value}，不允许重新写入结果"
-            )
         path = result_path if result_path is not None else default_stage_result_path(stage)
         if path is None:
             raise ValueError(_MISSING_RESULT_PATH.format(stage=stage))
-        if record.status is StageStatus.PENDING:
-            def begin(manifest: RunManifest) -> RunManifest:
-                if manifest.stage(stage).status is not StageStatus.PENDING:
-                    raise ValueError(f"阶段 {stage} 已变更，不能重复启动")
-                manifest = self._mark_run_running(manifest, now=now)
-                return manifest.transition_stage(stage, StageStatus.RUNNING, now=now)
-
-            self.repository.mutate_manifest(
-                self.run_id, begin, operation=f"begin:{stage}", now=now
+        commit_files = getattr(self.repository, "commit_stage_files", None)
+        if callable(commit_files):
+            documents = {path: payload, **(extra_files or {})}
+            return commit_files(
+                self.run_id,
+                stage,
+                documents,
+                result_path=path,
+                description=description,
+                note=note,
+                now=now,
             )
-
         written: list[str] = []
         try:
             relative = self.repository.write_run_json(self.run_id, path, payload)
@@ -883,74 +896,473 @@ class RunStageRecorder:
             self.run_id, complete, operation="complete_run", now=now
         )
 
-    def fail(self, stage: str, error: str, *, now: datetime | None = None) -> RunManifest:
+    def fail(
+        self,
+        stage: str,
+        error: str,
+        *,
+        cleanup: CleanupFacts | None = None,
+        now: datetime | None = None,
+    ) -> RunManifest:
         """把阶段标记为 ``failed``，并把运行级状态同步收敛为 ``failed``。
 
-        阶段失败后本次运行不可能再作为完整运行使用，因此运行级状态也一并置为
-        ``failed``（``created`` / ``running`` 允许转换；已终态的运行保持不变），
-        避免 manifest 在阶段失败后仍长期显示为 ``running``。已进入终态的阶段不受
-        影响。
+        终态意图先发布到恢复端口，再提交 manifest。注入端口后登记失败会抛出结构化的
+        :class:`TerminalAccountingError`；未注入端口时保留旧兼容提交，并通过
+        ``last_accounting_outcome`` 标记恢复事实未持久化、需人工核查。
         """
-        manifest = self.repository.load_manifest(self.run_id)
-        record = manifest.stage(stage)
-        if record.status in TERMINAL_STAGE_STATUSES:
-            return manifest
-        if record.status is StageStatus.PENDING:
-            def begin(manifest: RunManifest) -> RunManifest:
-                if manifest.stage(stage).status is not StageStatus.PENDING:
-                    raise ValueError(f"阶段 {stage} 已变更，不能重复登记失败")
-                manifest = self._mark_run_running(manifest, now=now)
-                return manifest.transition_stage(stage, StageStatus.RUNNING, now=now)
-
-            self.repository.mutate_manifest(
-                self.run_id, begin, operation=f"fail-begin:{stage}", now=now
-            )
-        def fail(current: RunManifest) -> RunManifest:
-            if current.stage(stage).status in TERMINAL_STAGE_STATUSES:
-                return current
-            return self._set_run_terminal(
-                current.transition_stage(
-                    stage, StageStatus.FAILED, error=str(error) or "阶段失败", now=now
-                ),
-                RunStatus.FAILED,
-                now=now,
-            )
-
-        failed = self.repository.mutate_manifest(
-            self.run_id, fail, operation=f"fail:{stage}", now=now
+        reason = str(error) or "阶段失败"
+        return self._record_terminal(
+            stage,
+            TerminalTarget.FAILED,
+            reason,
+            cleanup=cleanup,
+            now=now,
         )
-        if failed.stage(stage).status is StageStatus.FAILED:
-            self._discard_stage_result(stage)
-            return self.repository.load_manifest(self.run_id)
-        return failed
 
-    def cancel(self, stage: str, reason: str | None = None, *, now: datetime | None = None) -> RunManifest:
-        """把未完成的阶段标记为 ``cancelled`` 并清理未提交结果，运行级同步为 ``cancelled``。
+    def cancel(
+        self,
+        stage: str,
+        reason: str | None = None,
+        *,
+        cleanup: CleanupFacts | None = None,
+        now: datetime | None = None,
+    ) -> RunManifest:
+        """把未完成的阶段标记为 ``cancelled`` 并清理未提交结果。
 
-        ``pending`` 阶段直接取消，``running`` 阶段取消并记录原因，均不会保留
-        阶段结果文件。被取消的运行不能再被标记为完成；已进入终态的阶段不受影响。
+        取消原因与清理事实分别保存；取消不代表硬件已安全清理。未注入记账端口时
+        保留旧兼容提交并标记人工核查；注入后意图发布或 manifest 提交失败会显式暴露。
         """
-        manifest = self.repository.load_manifest(self.run_id)
-        record = manifest.stage(stage)
-        if record.status in TERMINAL_STAGE_STATUSES:
-            return manifest
         note = reason if reason is not None else "阶段已取消"
-        def cancel(current: RunManifest) -> RunManifest:
-            if current.stage(stage).status in TERMINAL_STAGE_STATUSES:
-                return current
-            return self._set_run_terminal(
-                current.transition_stage(stage, StageStatus.CANCELLED, note=note, now=now),
-                RunStatus.CANCELLED,
+        return self._record_terminal(
+            stage,
+            TerminalTarget.CANCELLED,
+            note,
+            cleanup=cleanup,
+            now=now,
+        )
+
+    def _record_terminal(
+        self,
+        stage: str,
+        target: TerminalTarget,
+        reason: str,
+        *,
+        cleanup: CleanupFacts | None,
+        now: datetime | None,
+    ) -> RunManifest:
+        self.repository.load_manifest(self.run_id).stage(stage)
+
+        operation_id = str(uuid4())
+        pending = PendingTerminalRecord(
+            operation_id=operation_id,
+            run_id=self.run_id,
+            stage=stage,
+            target_status=target,
+            reason=reason,
+            registration_error=None,
+            cleanup=cleanup or CleanupFacts.unknown(),
+            created_at=utc_now_iso(now),
+        )
+        accounting = self.accounting
+        self.last_accounting_outcome = None
+        if accounting is None:
+            self.last_accounting_outcome = TerminalAccountingOutcome(
+                operation_id=operation_id,
+                manual_review=True,
+                error=RuntimeError("未注入终态记账端口，恢复事实未持久化"),
+                commit_state="not_recorded",
+                compatibility=True,
+            )
+        else:
+            try:
+                pending = self._validate_accounting_record(
+                    accounting.record_terminal_intent(pending),
+                    expected=pending,
+                )
+            except Exception as error:
+                raise ManualTerminalAccountingRequired(
+                    run_id=self.run_id,
+                    stage=stage,
+                    target_status=target,
+                    reason=reason,
+                    operation_id=operation_id,
+                    registration_error=error,
+                    manual_review=True,
+                ) from error
+
+        try:
+            if target is TerminalTarget.FAILED:
+                def begin(current: RunManifest) -> RunManifest:
+                    self._require_terminal_target(current, stage, target, pending)
+                    current_record = current.stage(stage)
+                    if current_record.status in TERMINAL_STAGE_STATUSES:
+                        return current
+                    if current_record.status is StageStatus.RUNNING:
+                        return current
+                    if current_record.status is not StageStatus.PENDING:
+                        raise ValueError(f"阶段 {stage} 已变更，不能重复登记失败")
+                    current = self._mark_run_running(current, now=now)
+                    return current.transition_stage(stage, StageStatus.RUNNING, now=now)
+
+                self.repository.mutate_manifest(
+                    self.run_id, begin, operation=f"fail-begin:{stage}", now=now
+                )
+
+            target_stage = StageStatus(target.value)
+            target_run = RunStatus(target.value)
+
+            def finish(current: RunManifest) -> RunManifest:
+                self._require_terminal_target(current, stage, target, pending)
+                current_record = current.stage(stage)
+                if current_record.status in TERMINAL_STAGE_STATUSES:
+                    return current
+                if target is TerminalTarget.FAILED:
+                    return self._set_run_terminal(
+                        current.transition_stage(
+                            stage,
+                            target_stage,
+                            error=reason,
+                            now=now,
+                        ),
+                        target_run,
+                        now=now,
+                    )
+                return self._set_run_terminal(
+                    current.transition_stage(
+                        stage,
+                        target_stage,
+                        note=reason,
+                        now=now,
+                    ),
+                    target_run,
+                    now=now,
+                )
+
+            operation_name = "fail" if target is TerminalTarget.FAILED else "cancel"
+            committed = self.repository.mutate_manifest(
+                self.run_id,
+                finish,
+                operation=f"{operation_name}:{stage}",
                 now=now,
             )
+        except TerminalRecoveryConflict as error:
+            self.last_accounting_outcome = TerminalAccountingOutcome(
+                operation_id=operation_id,
+                manual_review=True,
+                pending_recovery=pending,
+                error=error,
+                commit_state="not_committed",
+                compatibility=accounting is None,
+            )
+            raise
+        except Exception as error:
+            if accounting is None:
+                self.last_accounting_outcome = TerminalAccountingOutcome(
+                    operation_id=operation_id,
+                    manual_review=True,
+                    error=error,
+                    commit_state=getattr(error, "commit_state", "unknown"),
+                    compatibility=True,
+                )
+                raise
+            failed_pending = pending.with_registration_error(error)
+            try:
+                failed_pending = self._validate_accounting_record(
+                    accounting.record_terminal_intent(failed_pending),
+                    expected=failed_pending,
+                )
+            except Exception as recovery_error:
+                raise ManualTerminalAccountingRequired(
+                    run_id=self.run_id,
+                    stage=stage,
+                    target_status=target,
+                    reason=reason,
+                    operation_id=operation_id,
+                    registration_error=error,
+                    pending_recovery=pending,
+                    manual_review=True,
+                ) from recovery_error
+            raise TerminalAccountingError(
+                run_id=self.run_id,
+                stage=stage,
+                target_status=target,
+                reason=reason,
+                operation_id=operation_id,
+                registration_error=error,
+                pending_recovery=failed_pending,
+            ) from error
 
-        cancelled = self.repository.mutate_manifest(
-            self.run_id, cancel, operation=f"cancel:{stage}", now=now
+        committed = self.repository.load_manifest(self.run_id)
+        try:
+            self._require_terminal_target(committed, stage, target, pending, committed=True)
+        except TerminalRecoveryConflict as error:
+            self.last_accounting_outcome = TerminalAccountingOutcome(
+                operation_id=operation_id,
+                manual_review=True,
+                pending_recovery=pending if accounting is not None else None,
+                error=error,
+                commit_state="unknown",
+                compatibility=accounting is None,
+            )
+            raise
+        self._discard_stage_result(stage)
+        committed = self.repository.load_manifest(self.run_id)
+        if accounting is None:
+            self.last_accounting_outcome = TerminalAccountingOutcome(
+                operation_id=operation_id,
+                manual_review=True,
+                error=RuntimeError("未注入终态记账端口，恢复事实未持久化"),
+                commit_state="committed",
+                compatibility=True,
+            )
+            return committed
+        try:
+            self._validate_accounting_record(
+                accounting.retry_terminal(pending), expected=pending
+            )
+        except TerminalRecoveryConflict as error:
+            self.last_accounting_outcome = TerminalAccountingOutcome(
+                operation_id=operation_id,
+                manual_review=True,
+                pending_recovery=pending,
+                error=error,
+                commit_state="committed",
+            )
+            raise
+        except Exception as error:
+            # 目标终态已经提交；失败的是恢复事实的收敛，必须保留 pending 并人工核查。
+            raise TerminalAccountingError(
+                run_id=self.run_id,
+                stage=stage,
+                target_status=target,
+                reason=reason,
+                operation_id=operation_id,
+                registration_error=error,
+                pending_recovery=pending,
+                manual_review=True,
+                commit_state="committed",
+            ) from error
+        self.last_accounting_outcome = TerminalAccountingOutcome(
+            operation_id=operation_id,
+            manual_review=False,
+            commit_state="committed",
         )
-        if cancelled.stage(stage).status is StageStatus.CANCELLED:
-            self._discard_stage_result(stage)
-            return self.repository.load_manifest(self.run_id)
-        return cancelled
+        return committed
+
+    def list_pending_terminal(
+        self, *, stage: str | None = None
+    ) -> tuple[PendingTerminalRecord, ...]:
+        """列出当前运行尚未收敛的失败/取消待记账记录。"""
+        if self.accounting is None:
+            raise ManualTerminalAccountingRequired(
+                run_id=self.run_id,
+                stage=stage or "",
+                target_status=TerminalTarget.FAILED,
+                reason="查询待记账记录",
+                operation_id=None,
+                registration_error=RuntimeError("未注入终态记账端口"),
+                manual_review=True,
+            )
+        return self.accounting.list_pending(run_id=self.run_id, stage=stage)
+
+    def retry_terminal(
+        self,
+        pending: PendingTerminalRecord | str,
+        *,
+        now: datetime | None = None,
+    ) -> RunManifest:
+        """只重放待记账记录中的目标终态，不调用测量或清理。
+
+        已提交同一目标终态时幂等返回；对立终态、已完成/跳过阶段或不同运行身份
+        均拒绝覆盖。恢复记录收敛失败时保留 pending 并显式要求人工核查。
+        """
+        if isinstance(pending, str):
+            matches = [
+                item
+                for item in self.list_pending_terminal()
+                if item.operation_id == pending
+            ]
+            if not matches:
+                matches = [self.accounting.get_terminal(self.run_id, pending)]
+            if not matches:
+                raise ValueError(f"当前运行没有待记账操作: {pending}")
+            pending = matches[0]
+        if not isinstance(pending, PendingTerminalRecord):
+            raise TypeError("retry_terminal 只接受 PendingTerminalRecord 或 operation_id")
+        if pending.run_id != self.run_id:
+            raise TerminalRecoveryConflict(
+                f"待记账运行不匹配: 记录属于 {pending.run_id}，当前为 {self.run_id}",
+                pending_recovery=pending,
+            )
+        if self.accounting is None:
+            raise ManualTerminalAccountingRequired(
+                run_id=self.run_id,
+                stage=pending.stage,
+                target_status=pending.target_status,
+                reason=pending.reason,
+                operation_id=pending.operation_id,
+                registration_error=RuntimeError("未注入终态记账端口"),
+                pending_recovery=pending,
+                manual_review=True,
+            )
+
+        target_stage = StageStatus(pending.target_status.value)
+        target_run = RunStatus(pending.target_status.value)
+        stored = self.accounting.get_terminal(self.run_id, pending.operation_id)
+        if not self._same_pending_identity(stored, pending):
+            raise TerminalRecoveryConflict(
+                "待记账记录与持久化操作身份不一致，拒绝重放",
+                pending_recovery=pending,
+            )
+        pending = stored
+        manifest = self.repository.load_manifest(self.run_id)
+        self._require_terminal_target(manifest, pending.stage, pending.target_status, pending)
+
+        if manifest.stage(pending.stage).status is target_stage and manifest.status is target_run:
+            try:
+                self._validate_accounting_record(
+                    self.accounting.retry_terminal(pending), expected=pending
+                )
+            except Exception as error:
+                raise TerminalAccountingError(
+                    run_id=self.run_id,
+                    stage=pending.stage,
+                    target_status=pending.target_status,
+                    reason=pending.reason,
+                    operation_id=pending.operation_id,
+                    registration_error=error,
+                    pending_recovery=pending,
+                    manual_review=True,
+                    commit_state="committed",
+                ) from error
+            return manifest
+
+        def recover(current: RunManifest) -> RunManifest:
+            self._require_terminal_target(current, pending.stage, pending.target_status, pending)
+            current_record = current.stage(pending.stage)
+            if current_record.status is not target_stage:
+                if (
+                    pending.target_status is TerminalTarget.FAILED
+                    and current_record.status is StageStatus.PENDING
+                ):
+                    current = current.transition_stage(
+                        pending.stage, StageStatus.RUNNING, now=now
+                    )
+                if pending.target_status is TerminalTarget.FAILED:
+                    current = current.transition_stage(
+                        pending.stage,
+                        target_stage,
+                        error=pending.reason,
+                        now=now,
+                    )
+                else:
+                    current = current.transition_stage(
+                        pending.stage,
+                        target_stage,
+                        note=pending.reason,
+                        now=now,
+                    )
+            if current.status is not target_run:
+                current = self._set_run_terminal(current, target_run, now=now)
+            return current
+
+        try:
+            committed = self.repository.mutate_manifest(
+                self.run_id,
+                recover,
+                operation=f"retry-terminal:{pending.operation_id}:{pending.stage}",
+                now=now,
+            )
+            committed = self.repository.load_manifest(self.run_id)
+            self._require_terminal_target(
+                committed, pending.stage, pending.target_status, pending, committed=True
+            )
+        except TerminalRecoveryConflict:
+            raise
+        except Exception as error:
+            raise TerminalAccountingError(
+                run_id=self.run_id,
+                stage=pending.stage,
+                target_status=pending.target_status,
+                reason=pending.reason,
+                operation_id=pending.operation_id,
+                registration_error=error,
+                pending_recovery=pending,
+            ) from error
+        try:
+            self._validate_accounting_record(
+                self.accounting.retry_terminal(pending), expected=pending
+            )
+        except Exception as error:
+            raise TerminalAccountingError(
+                run_id=self.run_id,
+                stage=pending.stage,
+                target_status=pending.target_status,
+                reason=pending.reason,
+                operation_id=pending.operation_id,
+                registration_error=error,
+                pending_recovery=pending,
+                manual_review=True,
+                commit_state="committed",
+            ) from error
+        return committed
+
+    def _validate_accounting_record(
+        self,
+        record: PendingTerminalRecord,
+        *,
+        expected: PendingTerminalRecord,
+    ) -> PendingTerminalRecord:
+        if not isinstance(record, PendingTerminalRecord) or (
+            record.to_dict() != expected.to_dict()
+        ):
+            raise ValueError("终态记账端口返回了操作身份或事实不一致的记录")
+        return record
+
+    @staticmethod
+    def _same_pending_identity(
+        stored: PendingTerminalRecord, expected: PendingTerminalRecord
+    ) -> bool:
+        if not isinstance(stored, PendingTerminalRecord):
+            return False
+        stored_fact = stored.to_dict()
+        expected_fact = expected.to_dict()
+        # registration_error 是提交失败后的附注，可从无到有；其余意图身份不可变。
+        stored_fact.pop("registration_error")
+        expected_fact.pop("registration_error")
+        return stored_fact == expected_fact
+
+    def _require_terminal_target(
+        self,
+        manifest: RunManifest,
+        stage: str,
+        target: TerminalTarget,
+        pending: PendingTerminalRecord,
+        *,
+        committed: bool = False,
+    ) -> None:
+        """阶段与运行必须同时符合目标；任何对立终态都拒绝收敛。"""
+        target_stage = StageStatus(target.value)
+        target_run = RunStatus(target.value)
+        record = manifest.stage(stage)
+        if committed and (record.status is not target_stage or manifest.status is not target_run):
+            raise TerminalRecoveryConflict(
+                f"提交后阶段/运行状态为 {record.status.value}/{manifest.status.value}，"
+                f"未收敛到 {target.value}，保留待记账记录",
+                pending_recovery=pending,
+            )
+        if record.status in TERMINAL_STAGE_STATUSES and record.status is not target_stage:
+            raise TerminalRecoveryConflict(
+                f"阶段 {stage} 已处于对立终态 {record.status.value}，"
+                f"拒绝收敛 {target.value}",
+                pending_recovery=pending,
+            )
+        if manifest.status in TERMINAL_RUN_STATUSES and manifest.status is not target_run:
+            raise TerminalRecoveryConflict(
+                f"运行 {self.run_id} 已处于对立终态 {manifest.status.value}，"
+                f"拒绝收敛 {target.value}",
+                pending_recovery=pending,
+            )
 
     # -- 内部工具 ---------------------------------------------------------
 
@@ -964,7 +1376,7 @@ class RunStageRecorder:
         self, manifest: RunManifest, target: RunStatus, *, now: datetime | None
     ) -> RunManifest:
         """阶段失败/取消时把活跃运行同步收敛到对应终态；已终态运行保持不变。"""
-        if manifest.status in (RunStatus.CREATED, RunStatus.RUNNING):
+        if manifest.status in (RunStatus.CREATED, RunStatus.RUNNING, RunStatus.INTERRUPTED):
             return manifest.with_status(target, now=now)
         return manifest
 

@@ -23,6 +23,7 @@ from instrument.measurement_factory import create_measurement_port
 from instrument.flow.cleanup import SafetyCleanupAdapter
 from infrastructure.persistence.result_repository import FileMeasurementResultRepository
 from infrastructure.persistence.stage_result_repository import FileStageResultRepository
+from infrastructure.persistence.terminal_accounting import FileTerminalAccounting
 from infrastructure.persistence.stage_artifact_repository import (
     FileStageArtifactRepository,
 )
@@ -243,10 +244,16 @@ def _stage_recorder(
     解析引用时必须再次加载并校验权威结果（步骤 7）。
     """
     service = paths if paths is not None else DEFAULT_PATHS
+    repository = prepared_run.run_repository
+    runs_root = getattr(repository, "root", None)
+    accounting = (
+        FileTerminalAccounting(runs_root) if runs_root is not None else None
+    )
     return RunStageRecorder(
-        prepared_run.run_repository,
+        repository,
         prepared_run.context.run_id,
         stage_results=FileStageResultRepository(paths=service),
+        accounting=accounting,
     )
 
 

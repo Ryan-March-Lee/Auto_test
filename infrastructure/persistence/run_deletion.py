@@ -39,6 +39,8 @@ class FileRunDeletion:
         layout = self.runs.layout(run_id)
         directory = layout.run_directory
         if not directory.exists():
+            # 仓储区分真正不存在与已认领但续清未完成，不能提前伪装幂等成功。
+            self.runs.discard_run(run_id)
             return
         if not directory.is_dir():
             raise NotADirectoryError(f"运行路径不是目录，拒绝删除: {directory}")

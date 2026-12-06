@@ -26,6 +26,7 @@ from application.dto import (
 from application.measurements import CableLossUseCase
 from application.ports.gui_data_service import RESULT_SOURCE_STAGE
 from application.ports.stage_result_repository import MeasurementStage, StageResultReference
+from application.ports.terminal_accounting import TerminalRecoveryConflict
 from application.run_stages import (
     STAGE_RESULT_REFERENCE_SCHEMA,
     RunStageRecorder,
@@ -152,6 +153,13 @@ class _FailingCommitRepository:
         return self.repository.mutate_manifest(
             run_id, mutation, operation=operation, now=now, **kwargs
         )
+
+    def commit_stage_files(self, run_id, stage, files, **kwargs):
+        with patch(
+            "infrastructure.persistence.run_repository.save_run_manifest",
+            side_effect=OSError("manifest commit failed"),
+        ):
+            return self.repository.commit_stage_files(run_id, stage, files, **kwargs)
 
     def update_manifest(self, run_id, manifest, *, now=None, **kwargs):
         return self.repository.update_manifest(run_id, manifest, now=now, **kwargs)
@@ -368,8 +376,10 @@ class CableLossRunStageTests(unittest.TestCase):
         use_case.measure_all_frequencies()
         use_case.continue_to_step2()
 
-        recorder.fail("cable_loss", "迟到的失败")
-        recorder.cancel("cable_loss", "迟到的取消")
+        with self.assertRaises(TerminalRecoveryConflict):
+            recorder.fail("cable_loss", "迟到的失败")
+        with self.assertRaises(TerminalRecoveryConflict):
+            recorder.cancel("cable_loss", "迟到的取消")
 
         manifest = self.repository.load_manifest(RUN_ID)
         stage = manifest.stage("cable_loss")

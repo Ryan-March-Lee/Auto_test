@@ -38,6 +38,13 @@ from application.inputs.explicit_stage_input import (
 from application.ports.measurement_session import CleanupRecord
 from application.ports.stage_artifacts import StageArtifactReference
 from application.ports.stage_result_repository import MeasurementStage
+from application.ports.terminal_accounting import (
+    CleanupFacts,
+    TerminalAccountingError,
+    TerminalTarget,
+    as_terminal_accounting_error,
+    attach_terminal_accounting_error,
+)
 from application.run_stages import StageInputUnavailable, StageResultNotRecorded
 from domain.measurement.values import (
     CableLossTable,
@@ -208,7 +215,10 @@ class AmplifierMeasurementUseCase:
             finally:
                 # 停止必须是确定的终态：部分结果保存（含意外异常）不得让阶段
                 # 停留在 running，也不得改动“本次已停止”的语义。
-                self._record_cancel(getattr(error, "reason", None) or "测量已取消")
+                self._record_cancel(
+                    getattr(error, "reason", None) or "测量已取消",
+                    primary=error,
+                )
             raise
         except Exception as error:  # 任何测量失败都要登记阶段失败后原样上抛
             self._record_failure(error)
@@ -388,23 +398,88 @@ class AmplifierMeasurementUseCase:
         details = str(error) or error.__class__.__name__
         if notes := getattr(error, "__notes__", ()):
             details = "\n".join((details, *notes))
-        self._try_record(
-            lambda: self.stage_recorder.fail(STAGE_AMPLIFIER, details)
+        accounting_error = self._try_record(
+            lambda: self.stage_recorder.fail(
+                STAGE_AMPLIFIER,
+                details,
+                cleanup=self._cleanup_facts(),
+            ),
+            run_id=self.run_id,
+            stage=STAGE_AMPLIFIER,
+            target=TerminalTarget.FAILED,
+            reason=details,
         )
+        if accounting_error is not None:
+            attach_terminal_accounting_error(error, accounting_error)
 
-    def _record_cancel(self, reason: str) -> None:
+    def _record_cancel(
+        self, reason: str, *, primary: BaseException | None = None
+    ) -> None:
         if not self._stage_open:
             return
         self._stage_open = False
-        self._try_record(lambda: self.stage_recorder.cancel(STAGE_AMPLIFIER, reason))
+        accounting_error = self._try_record(
+            lambda: self.stage_recorder.cancel(
+                STAGE_AMPLIFIER,
+                reason,
+                cleanup=self._cleanup_facts(),
+            ),
+            run_id=self.run_id,
+            stage=STAGE_AMPLIFIER,
+            target=TerminalTarget.CANCELLED,
+            reason=reason,
+        )
+        if accounting_error is None:
+            return
+        if primary is not None:
+            attach_terminal_accounting_error(primary, accounting_error)
+            return
+        if accounting_error.compatibility:
+            logger.error("主功放取消终态已提交，但恢复事实未持久化，需要人工核查")
+            return
+        raise accounting_error
 
-    @staticmethod
-    def _try_record(action: Callable[[], Any]) -> None:
-        """阶段状态写入失败不应掩盖原始测量结果或异常。"""
+    def _cleanup_facts(self) -> CleanupFacts:
+        return CleanupFacts.from_record(self.last_cleanup_record)
+
+    def _try_record(
+        self,
+        action: Callable[[], Any],
+        *,
+        run_id: str,
+        stage: str,
+        target: TerminalTarget,
+        reason: str,
+    ) -> TerminalAccountingError | None:
+        """登记失败返回结构化事实；调用方负责保留主异常或明确上抛。"""
         try:
             action()
-        except Exception:
+        except Exception as error:
             logger.exception("主功放阶段状态记录失败")
+            return as_terminal_accounting_error(
+                error,
+                run_id=run_id,
+                stage=stage,
+                target_status=target,
+                reason=reason,
+            )
+        outcome = getattr(self.stage_recorder, "last_accounting_outcome", None)
+        if outcome is not None and outcome.manual_review:
+            logger.error("主功放终态已提交，但恢复事实未持久化，需要人工核查")
+            return TerminalAccountingError(
+                run_id=run_id,
+                stage=stage,
+                target_status=target,
+                reason=reason,
+                operation_id=outcome.operation_id,
+                registration_error=outcome.error
+                or RuntimeError("恢复事实未持久化"),
+                pending_recovery=outcome.pending_recovery,
+                manual_review=True,
+                commit_state=outcome.commit_state,
+                compatibility=outcome.compatibility,
+            )
+        return None
 
     # -- 运行契约：结果持久化 ----------------------------------------------
 

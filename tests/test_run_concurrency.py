@@ -39,6 +39,11 @@ class _BarrierRepository(RunRepository):
         self.barrier = barrier
         self.operations = operations
 
+    def commit_stage_files(self, run_id, stage, files, **kwargs):
+        if f"complete:{stage}" in self.operations:
+            self.barrier.wait(timeout=5)
+        return super().commit_stage_files(run_id, stage, files, **kwargs)
+
     def mutate_manifest(self, run_id, mutation, *, operation, **kwargs):
         if operation in self.operations:
             self.barrier.wait(timeout=5)

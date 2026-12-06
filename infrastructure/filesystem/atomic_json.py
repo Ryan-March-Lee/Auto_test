@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
 import os
@@ -128,10 +129,36 @@ def _atomic_file(destination: Path, *, mode: str, encoding=None, newline=None):
             _discard_temporary_file(temporary_path)
 
 
+def publish_file_no_replace(staging: PathLike, destination: PathLike) -> None:
+    """原子发布文件；目标即使由并发外部写入者创建也不得被覆盖。
+
+    NTFS 使用 ``MoveFileExW`` 的无覆盖标志；其它本地文件系统使用硬链接发布。
+    失败时源暂存文件保留，由调用方按操作记录清理。
+    """
+    source = Path(staging)
+    target = Path(destination)
+    if os.name == "nt":
+        move_file_ex = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+        move_file_ex.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_ulong]
+        move_file_ex.restype = ctypes.c_int
+        flags = 0  # Without MOVEFILE_REPLACE_EXISTING, an existing target fails.
+        if not move_file_ex(str(source), str(target), flags):
+            error = ctypes.get_last_error()
+            if error in (80, 183):  # ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS
+                raise FileExistsError(f"发布目标已存在，拒绝覆盖: {target}") from OSError(error, str(error))
+            raise OSError(error, f"MoveFileExW({source}, {target})")
+        return
+    try:
+        os.link(source, target)
+    except FileExistsError:
+        raise FileExistsError(f"发布目标已存在，拒绝覆盖: {target}")
+    source.unlink()
+
+
 def read_json(path: PathLike) -> Any:
     """读取 JSON 文件内容。"""
     with Path(path).open("r", encoding="utf-8") as handle:
         return json.load(handle)
 
 
-__all__ = ["PathLike", "open_binary_atomic", "read_json", "write_json_atomic"]
+__all__ = ["PathLike", "open_binary_atomic", "publish_file_no_replace", "read_json", "write_json_atomic"]

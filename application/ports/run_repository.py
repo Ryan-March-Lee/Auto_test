@@ -159,6 +159,22 @@ class RunRepositoryPort(Protocol):
         提交前显式拒绝状态冲突，不允许基于旧快照覆盖最新状态。
         """
 
+    def commit_stage_files(
+        self,
+        run_id: str,
+        stage: str,
+        files: Mapping[str, Any],
+        *,
+        result_path: str,
+        description: str | None = None,
+        note: str | None = None,
+        now: datetime | None = None,
+    ) -> FileReference:
+        """按操作身份暂存全部阶段文件，齐备后统一发布引用并完成阶段。
+
+        不覆盖已存在或已登记路径；失败补偿只移除本次发布且尚未登记的文件。
+        """
+
     def recover_stage_result(
         self,
         run_id: str,

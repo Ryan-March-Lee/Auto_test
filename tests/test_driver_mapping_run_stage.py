@@ -200,6 +200,13 @@ class _FailingCommitRepository:
     def __getattr__(self, name):
         return getattr(self.repository, name)
 
+    def commit_stage_files(self, run_id, stage, files, **kwargs):
+        with patch(
+            "infrastructure.persistence.run_repository.save_run_manifest",
+            side_effect=OSError("manifest commit failed"),
+        ):
+            return self.repository.commit_stage_files(run_id, stage, files, **kwargs)
+
     def mutate_manifest(self, run_id, mutation, *, operation, now=None, **kwargs):
         if operation.startswith("complete:"):
             raise OSError("manifest commit failed")

@@ -109,6 +109,15 @@ BROAD_CATCH_BASELINE = {
     ),
     "application/run_stages.py": (
         "RunStageRecorder.complete#1",
+        # 终态记账是恢复边界：任何端口/提交异常都必须转换为带原始原因和
+        # pending_recovery/manual_review 的结构化事实，不能覆盖测量主异常。
+        "RunStageRecorder._record_terminal#1",
+        "RunStageRecorder._record_terminal#2",
+        "RunStageRecorder._record_terminal#3",
+        "RunStageRecorder._record_terminal#4",
+        "RunStageRecorder.retry_terminal#1",
+        "RunStageRecorder.retry_terminal#2",
+        "RunStageRecorder.retry_terminal#3",
         "RunStageRecorder._discard_quietly#1",
     ),
     "infrastructure/filesystem/atomic_json.py": (

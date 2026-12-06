@@ -65,6 +65,7 @@ ATOMIC_WRITE_IMPORTERS = {
         "用户命名配置快照（独立于 config.json 的配置文件与元数据）"
     ),
     "infrastructure/persistence/instrument_registry.py": "设备表 instruments.json",
+    "infrastructure/persistence/operation_log.py": "运行根外不可变操作事件（删除、撤销、阶段发布与终态记账）",
     "infrastructure/persistence/run_directory.py": "运行 manifest",
     "infrastructure/persistence/run_repository.py": "运行目录快照与阶段结果",
     "infrastructure/persistence/stage_result_repository.py": (
@@ -169,12 +170,12 @@ JSON_WRITE_SITES = {
         "运行阶段结果 JSON",
         CATEGORY_OTHER_JSON,
     ),
-    ("infrastructure/persistence/run_repository.py", "RunRepository.discard_run"): (
-        "运行根外的删除认领控制记录，不是用户配置或运行 manifest",
+    ("infrastructure/persistence/run_repository.py", "RunRepository.commit_stage_files"): (
+        "阶段文件独占暂存 JSON；统一发布前不破坏旧引用",
         CATEGORY_OTHER_JSON,
     ),
-    ("infrastructure/persistence/run_repository.py", "RunRepository.discard_file"): (
-        "运行根外的单文件撤销认领控制记录，不是用户配置或运行 manifest",
+    ("infrastructure/persistence/operation_log.py", "append_event"): (
+        "运行根外不可变操作事件，不是用户配置或运行 manifest",
         CATEGORY_OTHER_JSON,
     ),
     (

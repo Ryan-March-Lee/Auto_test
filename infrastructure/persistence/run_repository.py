@@ -28,6 +28,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -70,9 +71,10 @@ from domain.run.models import (
     utc_now_iso,
     validate_run_id,
 )
-from infrastructure.filesystem.atomic_json import read_json, write_json_atomic
+from infrastructure.filesystem.atomic_json import publish_file_no_replace, read_json, write_json_atomic
 from infrastructure.filesystem.paths import PathService
 from infrastructure.persistence.json_encoder import NumpyJSONEncoder
+from infrastructure.persistence.operation_log import append_event, iter_operations, new_operation_id
 from infrastructure.persistence.run_directory import (
     RunDirectoryLayout,
     default_runs_root,
@@ -313,6 +315,161 @@ class RunRepository:
         finally:
             _MUTATION_STATE.depth = depth
 
+    def commit_stage_files(
+        self,
+        run_id: str,
+        stage: str,
+        files: Mapping[str, Any],
+        *,
+        result_path: str,
+        description: str | None = None,
+        note: str | None = None,
+        now: datetime | None = None,
+    ) -> FileReference:
+        """按 operation_id 暂存全部阶段文件，齐备后在同一个提交区发布并完成阶段。
+
+        目标必须尚不存在且未登记；本协议不提供覆盖入口。任何发布/登记失败都清理本次
+        新文件，旧引用不受影响；manifest 替换结果不可确认时保留文件并要求人工核查。
+        """
+        self._ensure_not_in_mutation(run_id)
+        layout = self._require_existing_run(run_id)
+        if not files:
+            raise ValueError("阶段文件不能为空")
+        normalized: dict[str, Any] = {}
+        for path, payload in files.items():
+            relative = normalize_relative_path(path, field_name="阶段文件路径")
+            if relative in normalized:
+                raise ValueError(f"阶段文件路径重复: {relative}")
+            normalized[relative] = payload
+        result_path = normalize_relative_path(result_path, field_name="阶段结果路径")
+        if result_path not in normalized:
+            raise ValueError("主结果必须包含在阶段文件集合中")
+        staged: dict[str, Path] = {}
+        references: dict[str, FileReference] = {}
+        published: list[str] = []
+        operation_id = new_operation_id()
+        identity = run_lock_identity(self.root, run_id)
+        committed = False
+        try:
+            for relative, payload in normalized.items():
+                self._classify(relative)
+                target = self._resolve_reference_path(layout, relative)
+                staging = target.parent / f".{target.name}.{operation_id}.tmp"
+                write_json_atomic(staging, payload, encoder=NumpyJSONEncoder)
+                staged[relative] = staging
+                digest, size = file_sha256_and_size(staging)
+                references[relative] = FileReference(
+                    path=relative, sha256=digest, size_bytes=size,
+                    created_at=utc_now_iso(now), stage=stage, description=description,
+                )
+            with self._coordinator.hold(
+                self.root, run_id, operation=f"complete:{stage}", manifest_path=layout.manifest_path
+            ):
+                self._assert_not_deleted(run_id)
+                baseline = load_run_manifest(layout.manifest_path)
+                disk_baseline = baseline
+                record = baseline.stage(stage)
+                if record.status in TERMINAL_STAGE_STATUSES:
+                    raise ValueError(
+                        f"阶段 {stage} 已处于终态 {record.status.value}，不允许重新写入结果"
+                    )
+                if record.status is StageStatus.PENDING:
+                    if baseline.status in (RunStatus.CREATED, RunStatus.INTERRUPTED):
+                        baseline = baseline.with_status(RunStatus.RUNNING, now=now)
+                    baseline = baseline.transition_stage(stage, StageStatus.RUNNING, now=now)
+                registered_paths = {item.path for item in (*baseline.inputs, *baseline.outputs)}
+                for relative in normalized:
+                    target = self._resolve_reference_path(layout, relative)
+                    if target.exists() or relative in registered_paths:
+                        raise FileExistsError(f"阶段结果已存在，不允许覆盖: {relative}")
+                append_event(
+                    identity, operation_id, "stage_files_intent", run_id=run_id,
+                    details={
+                        "protocol": "pg01-stage-files-v1", "stage": stage,
+                        "files": [
+                            {"path": item.path, "sha256": item.sha256, "size_bytes": item.size_bytes}
+                            for item in references.values()
+                        ],
+                        "result_path": result_path,
+                    },
+                )
+                try:
+                    for relative, staging in staged.items():
+                        publish_file_no_replace(
+                            staging, self._resolve_reference_path(layout, relative)
+                        )
+                        published.append(relative)
+                    inputs = list(baseline.inputs)
+                    outputs = list(baseline.outputs)
+                    for relative, reference in references.items():
+                        if self._classify(relative) == "input":
+                            inputs.append(reference)
+                        else:
+                            outputs.append(reference)
+                    updated = replace(baseline, inputs=tuple(inputs), outputs=tuple(outputs))
+                    updated = updated.transition_stage(
+                        stage, StageStatus.COMPLETED, result=result_path, note=note, now=now
+                    )
+                    self._validate_mutation_invariants(baseline, updated)
+                    try:
+                        save_run_manifest(layout.manifest_path, updated)
+                    except OSError as error:
+                        # 在同一锁内复核替换结果：未替换则回滚，已替换则收敛为
+                        # committed，只有观察到第三种文档才保留为 unknown。
+                        try:
+                            after = load_run_manifest(layout.manifest_path)
+                        except (OSError, ValueError, TypeError) as verify_error:
+                            raise RunRepositoryLockError(
+                                f"运行 {run_id} 阶段 {stage} 的 manifest 提交结果不确定，"
+                                f"保留已发布文件供按摘要恢复: {verify_error}",
+                                run_id=run_id, operation=f"complete:{stage}",
+                                commit_state="unknown",
+                            ) from verify_error
+                        if after == updated:
+                            committed = True
+                        elif after != disk_baseline:
+                            raise RunRepositoryLockError(
+                                f"运行 {run_id} 阶段 {stage} 的 manifest 提交结果不确定，"
+                                f"保留已发布文件供按摘要恢复: {error}",
+                                run_id=run_id, operation=f"complete:{stage}",
+                                commit_state="unknown",
+                            ) from error
+                        raise
+                    committed = True
+                except (OSError, ValueError, TypeError):
+                    if not committed:
+                        try:
+                            for relative in reversed(published):
+                                target = self._resolve_reference_path(layout, relative)
+                                reference = references[relative]
+                                digest, size = file_sha256_and_size(target)
+                                if digest != reference.sha256 or size != reference.size_bytes:
+                                    raise ValueError(f"回滚目标摘要变化，保留现场: {relative}")
+                                target.unlink()
+                        except (OSError, ValueError) as error:
+                            raise RunRepositoryLockError(
+                                f"运行 {run_id} 阶段 {stage} 回滚失败，需按摘要恢复: {error}",
+                                run_id=run_id, operation=f"complete:{stage}",
+                                commit_state="unknown",
+                            ) from error
+                    raise
+                append_event(
+                    identity, operation_id, "stage_files_result", run_id=run_id,
+                    details={"state": "committed", "stage": stage},
+                )
+            return references[result_path]
+        except (OSError, ValueError, TypeError) as error:
+            if committed:
+                raise RunRepositoryLockError(
+                    f"运行 {run_id} 阶段 {stage} 已提交，但操作结果记录失败，需按摘要核查: {error}",
+                    run_id=run_id, operation=f"complete:{stage}", commit_state="committed",
+                ) from error
+            raise
+        finally:
+            for staging in staged.values():
+                with suppress(OSError):
+                    staging.unlink(missing_ok=True)
+
     def register_file(
         self,
         run_id: str,
@@ -399,6 +556,10 @@ class RunRepository:
         normalized = normalize_relative_path(relative_path, field_name="运行文件路径")
         category = self._classify(normalized)
         target = self._resolve_reference_path(layout, normalized)
+        if not target.exists() and self._has_interrupted_file_discard(run_id, normalized):
+            self.recover_interrupted_deletions()
+            if not target.exists():
+                raise FileNotFoundError(f"登记文件不存在，拒绝留下失效引用: {normalized}")
         with self._coordinator.hold(
             self.root, run_id, operation="discard_file", manifest_path=layout.manifest_path
         ):
@@ -408,6 +569,8 @@ class RunRepository:
             reference = next((item for item in references if item.path == normalized), None)
             if only_unregistered and reference is not None:
                 return normalized
+            expected_digest = None
+            expected_size = None
             if reference is not None and target.is_file():
                 digest, size = file_sha256_and_size(target)
                 if (
@@ -419,18 +582,20 @@ class RunRepository:
                 if reference is None:
                     return normalized
                 raise FileNotFoundError(f"登记文件不存在，拒绝留下失效引用: {normalized}")
-            if not target.is_file():
+            if not target.is_file() or target.is_symlink():
                 raise ValueError(f"拒绝撤销非普通文件: {normalized}")
-            quarantine = self._quarantine_path("discards", run_id)
-            claim = quarantine.with_suffix(".json")
-            write_json_atomic(
-                claim,
-                {
-                    "protocol": "pg01-file-discard-v1",
-                    "root": str(run_lock_identity(self.root, run_id).root),
-                    "run_id": run_id,
+            expected_digest, expected_size = file_sha256_and_size(target)
+            operation_id = new_operation_id()
+            quarantine = self._quarantine_path("discards", run_id, operation_id)
+            identity = run_lock_identity(self.root, run_id)
+            append_event(
+                identity, operation_id, "file_discard_intent", run_id=run_id,
+                details={
+                    "protocol": "pg01-file-discard-v2",
                     "relative_path": normalized,
                     "quarantine": str(quarantine),
+                    "expected_sha256": expected_digest,
+                    "expected_size_bytes": expected_size,
                 },
             )
             target.replace(quarantine)
@@ -444,12 +609,32 @@ class RunRepository:
                     self._validate_mutation_invariants(baseline, updated)
                     save_run_manifest(layout.manifest_path, updated)
             except (OSError, ValueError, TypeError):
-                if not target.exists():
-                    quarantine.replace(target)
-                claim.unlink(missing_ok=True)
+                try:
+                    if not target.exists():
+                        quarantine.replace(target)
+                except OSError as restore_error:
+                    append_event(
+                        identity, operation_id, "file_discard_recovery_result",
+                        run_id=run_id, details={"state": "unknown"},
+                    )
+                    raise RunRepositoryLockError(
+                        f"运行 {run_id} 文件 {normalized} 已隔离但恢复失败，需人工核查",
+                        run_id=run_id, operation="discard_file", commit_state="unknown",
+                    ) from restore_error
+                append_event(
+                    identity, operation_id, "file_discard_result", run_id=run_id,
+                    details={"state": "restored", "relative_path": normalized},
+                )
                 raise
-            quarantine.unlink(missing_ok=True)
-            claim.unlink(missing_ok=True)
+            try:
+                quarantine.unlink(missing_ok=True)
+            except OSError:
+                # 文件已删除且引用已撤销；隔离项遗留由显式恢复清理。
+                pass
+            append_event(
+                identity, operation_id, "file_discard_result", run_id=run_id,
+                details={"state": "committed", "relative_path": normalized},
+            )
         return normalized
 
     def discard_run(
@@ -465,16 +650,19 @@ class RunRepository:
         layout = self.layout(run_id)
         target = layout.run_directory
         identity = run_lock_identity(self.root, run_id)
-        claim_path = identity.control_directory / "deletions" / f"{identity.digest}.json"
+        operation_id = new_operation_id()
         with self._coordinator.hold(
             self.root, run_id, operation="discard_run", manifest_path=layout.manifest_path
         ):
-            if target.is_symlink():
-                raise ValueError(f"运行目录是符号链接，拒绝撤销: {run_id}")
+            if (
+                target.is_symlink()
+                or (target.exists() and os.path.normcase(str(target.resolve())) != os.path.normcase(str(target)))
+            ):
+                raise ValueError(f"运行目录是符号链接或联接，拒绝撤销: {run_id}")
             if not target.exists():
-                if claim_path.exists():
+                if self._has_pending_run_deletion(identity, run_id):
                     raise RunRepositoryLockError(
-                        f"运行 {run_id} 存在未完成的删除认领，需先恢复或人工处理: {claim_path}",
+                        f"运行 {run_id} 存在未完成的删除认领，需先恢复或人工处理",
                         run_id=run_id,
                         operation="discard_run",
                         commit_state="unknown",
@@ -493,33 +681,57 @@ class RunRepository:
                         operation="discard_run",
                         manifest_summary=manifest_summary(layout.manifest_path),
                     )
-            quarantine = self._quarantine_path("runs", run_id)
-            claim_path.parent.mkdir(parents=True, exist_ok=True)
-            write_json_atomic(
-                claim_path,
-                {
-                    "protocol": "pg01-run-deletion-v1",
-                    "root": str(identity.root),
-                    "run_id": run_id,
+            if latest.status is RunStatus.RUNNING:
+                raise ValueError(f"运行 {run_id} 正在进行中，不能删除")
+            quarantine = self._quarantine_path("runs", run_id, operation_id)
+            append_event(
+                identity, operation_id, "run_delete_intent", run_id=run_id,
+                details={
+                    "protocol": "pg01-run-deletion-v2",
                     "quarantine": str(quarantine),
-                    "claimed_at": utc_now_iso(),
+                    "target": str(target),
+                    "manifest_sha256": hashlib.sha256(
+                        layout.manifest_path.read_bytes()
+                    ).hexdigest(),
                 },
             )
             try:
                 target.replace(quarantine)
             except (OSError, ValueError, TypeError):
-                claim_path.unlink(missing_ok=True)
+                append_event(
+                    identity, operation_id, "run_delete_result", run_id=run_id,
+                    details={"state": "aborted"},
+                )
                 raise
             try:
                 shutil.rmtree(quarantine)
-            except (OSError, ValueError, TypeError):
+            except (OSError, ValueError, TypeError) as error:
+                try:
+                    append_event(
+                        identity, operation_id, "run_delete_result", run_id=run_id,
+                        details={"state": "cleanup_failed", "error": str(error)},
+                    )
+                except OSError as record_error:
+                    raise RunRepositoryLockError(
+                        f"运行 {run_id} 已认领并隔离，且失败事实记录失败；保留 {quarantine} 供人工核查",
+                        run_id=run_id, operation="discard_run", commit_state="unknown",
+                    ) from record_error
                 raise RunRepositoryLockError(
-                    f"运行 {run_id} 已认领并隔离，但清理失败；保留 {quarantine} 供重试: {claim_path}",
+                    f"运行 {run_id} 已认领并隔离，但清理失败；保留 {quarantine} 供重试",
                     run_id=run_id,
                     operation="discard_run",
                     commit_state="committed",
                 )
-            claim_path.unlink(missing_ok=True)
+            try:
+                append_event(
+                    identity, operation_id, "run_delete_result", run_id=run_id,
+                    details={"state": "committed"},
+                )
+            except OSError as error:
+                raise RunRepositoryLockError(
+                    f"运行 {run_id} 已删除，但结果事件记录失败，需人工核查",
+                    run_id=run_id, operation="discard_run", commit_state="committed",
+                ) from error
         return layout.run_id
 
     def publish_artifact(
@@ -976,41 +1188,293 @@ class RunRepository:
         return layout, manifest
 
     def recover_interrupted_deletions(self) -> tuple[str, ...]:
-        """显式续清本运行根遗留的删除/文件撤销认领，不按旧 run_id 删除新运行。"""
+        """显式续清已认领隔离项；重放复核身份与摘要，不触碰后来登记的文件。"""
         identity = run_lock_identity(self.root, "recovery")
         recovered: list[str] = []
-        claim_paths = (
-            *(identity.control_directory / "deletions").glob("*.json"),
-            *(identity.control_directory / "discards").glob("*.json"),
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for _path, record in iter_operations(identity):
+            if record.get("event") not in {
+                "run_delete_intent", "run_delete_result", "run_delete_recovery_result",
+                "file_discard_intent", "file_discard_result", "file_discard_recovery_result",
+                "stage_files_intent", "stage_files_result", "stage_files_recovery_result",
+            }:
+                continue
+            if record.get("root") != str(identity.root):
+                raise ValueError("操作记录根目录不匹配，需人工核查")
+            operation_id = record.get("operation_id")
+            if not isinstance(operation_id, str):
+                raise ValueError("操作记录缺少 operation_id，需人工核查")
+            grouped.setdefault(operation_id, []).append(record)
+        for operation_id, records in sorted(grouped.items()):
+            intents = [item for item in records if item.get("event", "").endswith("_intent")]
+            if len(intents) != 1 or len({item["run_id"] for item in records}) != 1:
+                raise ValueError(f"操作 {operation_id} 事实冲突，需人工核查")
+            event = intents[0]["event"]
+            results = [
+                item for item in records
+                if item.get("event") == event.removesuffix("_intent") + "_result"
+            ]
+            recoveries = [item for item in records if item.get("event", "").endswith("_recovery_result")]
+            if len(results) > 1 or len(recoveries) > 1:
+                raise ValueError(f"操作 {operation_id} 事实冲突，需人工核查")
+            if any(item.get("details", {}).get("state") == "unknown" for item in recoveries):
+                raise ValueError(f"操作 {operation_id} 已标记人工核查，拒绝自动恢复")
+            if recoveries and all(
+                item.get("details", {}).get("state") in {"committed", "restored", "aborted"}
+                for item in recoveries
+            ):
+                continue
+            intent = intents[0]
+            run_id = intent["run_id"]
+            layout = self.layout(run_id)
+            with self._coordinator.hold(
+                self.root, run_id, operation="recover-deletion",
+                manifest_path=layout.manifest_path,
+            ):
+                changed = self._replay_operation(
+                    identity, operation_id, intent, results, layout
+                )
+            if changed:
+                recovered.append(operation_id)
+        # 旧版认领仍可读取；只处理隔离位置，不按旧 run_id 删除目录。
+        for category in ("deletions", "discards"):
+            for claim_path in sorted((identity.control_directory / category).glob("*.json")):
+                self._recover_legacy_claim(identity, claim_path)
+                recovered.append(claim_path.stem)
+        return tuple(recovered)
+
+    def _replay_operation(
+        self,
+        identity,
+        operation_id: str,
+        intent: dict[str, Any],
+        results: list[dict[str, Any]],
+        layout: RunDirectoryLayout,
+    ) -> bool:
+        event = intent["event"]
+        facts = intent.get("details", {})
+        expected_protocol = {
+            "run_delete_intent": "pg01-run-deletion-v2",
+            "file_discard_intent": "pg01-file-discard-v2",
+            "stage_files_intent": "pg01-stage-files-v1",
+        }[event]
+        if facts.get("protocol") != expected_protocol:
+            raise ValueError(f"操作 {operation_id} 协议不匹配，需人工核查")
+        if event == "stage_files_intent":
+            changed = False
+            latest = load_run_manifest(layout.manifest_path)
+            record = latest.stage(facts["stage"])
+            files = facts.get("files")
+            if not isinstance(files, list) or not files:
+                raise ValueError(f"操作 {operation_id} 文件事实无效，需人工核查")
+            expected = {item["path"]: item for item in files}
+            if len(expected) != len(files) or (
+                record.status is StageStatus.COMPLETED
+                and record.result != facts.get("result_path")
+            ):
+                raise ValueError(f"操作 {operation_id} 文件身份冲突，需人工核查")
+            actual = {
+                item.path: item for item in (*latest.inputs, *latest.outputs)
+                if item.path in expected
+            }
+            if record.status is StageStatus.COMPLETED:
+                if set(actual) != set(expected) or any(
+                    actual[path].sha256 != item["sha256"]
+                    or actual[path].size_bytes != item["size_bytes"]
+                    for path, item in expected.items()
+                ):
+                    raise ValueError(f"操作 {operation_id} 与已完成阶段不一致，需人工核查")
+                for path, item in expected.items():
+                    target = self._resolve_reference_path(layout, path)
+                    digest, size = file_sha256_and_size(target)
+                    if digest != item["sha256"] or size != item["size_bytes"]:
+                        raise ValueError(f"操作 {operation_id} 已完成文件摘要变化，需人工核查")
+                if results and results[0]["details"].get("state") == "committed":
+                    return False
+            else:
+                for item in files:
+                    target = self._resolve_reference_path(layout, item["path"])
+                    if item["path"] in actual:
+                        raise ValueError(f"操作 {operation_id} 文件已被其它操作登记，需人工核查")
+                    if target.exists():
+                        digest, size = file_sha256_and_size(target)
+                        if digest != item["sha256"] or size != item["size_bytes"]:
+                            raise ValueError(f"操作 {operation_id} 发布文件摘要变化，需人工核查")
+                        target.unlink()
+                        changed = True
+            append_event(
+                identity, operation_id, "stage_files_recovery_result", run_id=layout.run_id,
+                details={"state": "committed" if record.status is StageStatus.COMPLETED else "restored"},
+            )
+            return True
+        state = results[0]["details"].get("state") if results else None
+        category = "runs" if event == "run_delete_intent" else "discards"
+        run_identity = run_lock_identity(self.root, layout.run_id)
+        expected_quarantine = (
+            identity.control_directory / category / f"{run_identity.digest}-{operation_id}"
         )
-        for claim_path in sorted(claim_paths):
-            claim = read_json(claim_path)
-            if Path(claim.get("root", "")) != identity.root:
-                raise ValueError(f"运行认领根目录不匹配: {claim_path}")
-            quarantine = Path(claim["quarantine"])
-            if claim.get("protocol") == "pg01-run-deletion-v1":
-                if quarantine.parent != identity.control_directory / "runs":
-                    raise ValueError(f"删除隔离路径越界: {quarantine}")
+        quarantine = Path(facts.get("quarantine", ""))
+        if quarantine != expected_quarantine:
+            raise ValueError(f"操作 {operation_id} 隔离路径越界，需人工核查")
+        _ensure_quarantine_safe(quarantine)
+        target = (
+            layout.run_directory if event == "run_delete_intent"
+            else self._resolve_reference_path(layout, facts.get("relative_path", ""))
+        )
+        if target.is_symlink() or (target.exists() and os.path.normcase(str(target.resolve())) != os.path.normcase(str(target))):
+            raise ValueError(f"操作 {operation_id} 原位置是链接或联接，需人工核查")
+        if state == "committed":
+            if event == "run_delete_intent":
                 if quarantine.exists():
                     shutil.rmtree(quarantine)
-            elif claim.get("protocol") == "pg01-file-discard-v1":
-                if quarantine.parent != identity.control_directory / "discards":
-                    raise ValueError(f"文件撤销隔离路径越界: {quarantine}")
-                run_id = claim["run_id"]
-                layout = self.layout(run_id)
-                if not layout.run_directory.exists():
-                    if quarantine.exists():
-                        quarantine.unlink()
-                    claim_path.unlink(missing_ok=True)
-                    recovered.append(claim_path.stem)
-                    continue
-                with self._coordinator.hold(
-                    self.root, run_id, operation="recover-discard",
+                    return True
+                return False
+            if not quarantine.exists():
+                return False
+            self._verify_quarantined_file(operation_id, quarantine, facts)
+            quarantine.unlink()
+            return True
+        if state == "restored":
+            if target.is_file() and not quarantine.exists():
+                return False
+            raise ValueError(f"操作 {operation_id} 恢复事实不完整，需人工核查")
+        if state == "aborted":
+            if not quarantine.exists():
+                return False
+            raise ValueError(f"操作 {operation_id} 中止后仍有隔离项，需人工核查")
+        if state not in (None, "cleanup_failed"):
+            raise ValueError(f"操作 {operation_id} 结果状态无效，需人工核查")
+
+        if event == "run_delete_intent":
+            if target.exists() and quarantine.exists():
+                raise ValueError(f"操作 {operation_id} 原目录与隔离目录同时存在，需人工核查")
+            if target.exists():
+                digest = hashlib.sha256(layout.manifest_path.read_bytes()).hexdigest()
+                if digest != facts.get("manifest_sha256"):
+                    raise ValueError(f"操作 {operation_id} 中止后 manifest 已变化，需人工核查")
+                recovered_state = "aborted"
+            elif quarantine.exists():
+                shutil.rmtree(quarantine)
+                append_event(
+                    identity, operation_id, "run_delete_recovery_result", run_id=layout.run_id,
+                    details={"state": "committed"},
+                )
+                return True
+            else:
+                return self._record_unknown_recovery(
+                    identity, operation_id, layout.run_id,
+                    "run_delete_recovery_result",
+                )
+        else:
+            if target.exists() and quarantine.exists():
+                # 中断后原位置出现后来文件：核验隔离副本后只清理副本，保护后来文件。
+                self._verify_quarantined_file(operation_id, quarantine, facts)
+                quarantine.unlink()
+                append_event(
+                    identity, operation_id, "file_discard_recovery_result", run_id=layout.run_id,
+                    details={"state": "committed"},
+                )
+                return True
+            if target.exists():
+                recovered_state = "restored"
+            elif not layout.run_directory.exists():
+                if quarantine.exists():
+                    quarantine.unlink()
+                    append_event(
+                        identity, operation_id, "file_discard_recovery_result", run_id=layout.run_id,
+                        details={"state": "committed"},
+                    )
+                    return True
+                return self._record_unknown_recovery(
+                    identity, operation_id, layout.run_id,
+                    "file_discard_recovery_result",
+                )
+            elif quarantine.exists():
+                self._verify_quarantined_file(operation_id, quarantine, facts)
+                latest = load_run_manifest(layout.manifest_path)
+                reference = next(
+                    (item for item in (*latest.inputs, *latest.outputs) if item.path == facts["relative_path"]),
+                    None,
+                )
+                if reference is not None:
+                    if reference.sha256 != facts.get("expected_sha256") or reference.size_bytes != facts.get("expected_size_bytes"):
+                        raise ValueError(f"操作 {operation_id} 与当前登记不一致，需人工核查")
+                    quarantine.replace(target)
+                    recovered_state = "restored"
+                else:
+                    quarantine.unlink()
+                    append_event(
+                        identity, operation_id, "file_discard_recovery_result", run_id=layout.run_id,
+                        details={"state": "committed"},
+                    )
+                    return True
+            else:
+                latest = load_run_manifest(layout.manifest_path)
+                reference = next(
+                    (item for item in (*latest.inputs, *latest.outputs) if item.path == facts["relative_path"]),
+                    None,
+                )
+                if reference is not None:
+                    return self._record_unknown_recovery(
+                        identity, operation_id, layout.run_id,
+                        "file_discard_recovery_result",
+                    )
+                recovered_state = "committed"
+        append_event(
+            identity, operation_id,
+            "run_delete_recovery_result" if event == "run_delete_intent" else "file_discard_recovery_result",
+            run_id=layout.run_id, details={"state": recovered_state},
+        )
+        return True
+
+    @staticmethod
+    def _verify_quarantined_file(operation_id: str, quarantine: Path, facts: Mapping[str, Any]) -> None:
+        if not quarantine.is_file():
+            raise ValueError(f"操作 {operation_id} 隔离项不是普通文件，需人工核查")
+        digest, size = file_sha256_and_size(quarantine)
+        if digest != facts.get("expected_sha256") or size != facts.get("expected_size_bytes"):
+            raise ValueError(f"操作 {operation_id} 隔离文件摘要变化，需人工核查")
+
+    def _record_unknown_recovery(
+        self, identity, operation_id: str, run_id: str, event: str
+    ) -> bool:
+        append_event(identity, operation_id, event, run_id=run_id, details={"state": "unknown"})
+        raise ValueError(f"操作 {operation_id} 证据不足，已标记人工核查")
+
+    @staticmethod
+    def _recover_legacy_claim(identity, claim_path: Path) -> None:
+        claim = read_json(claim_path)
+        if Path(claim.get("root", "")) != identity.root:
+            raise ValueError(f"运行认领根目录不匹配: {claim_path}")
+        quarantine = Path(claim["quarantine"])
+        _ensure_quarantine_safe(quarantine)
+        protocol = claim.get("protocol")
+        expected_parent = (
+            identity.control_directory / "runs"
+            if protocol == "pg01-run-deletion-v1"
+            else identity.control_directory / "discards"
+        )
+        if quarantine.parent != expected_parent or quarantine.parent.is_symlink():
+            raise ValueError(f"删除隔离路径越界: {quarantine}")
+        if protocol == "pg01-run-deletion-v1":
+            if quarantine.parent != identity.control_directory / "runs":
+                raise ValueError(f"删除隔离路径越界: {quarantine}")
+            if quarantine.exists():
+                shutil.rmtree(quarantine)
+        elif protocol == "pg01-file-discard-v1":
+            if quarantine.parent != identity.control_directory / "discards":
+                raise ValueError(f"文件撤销隔离路径越界: {quarantine}")
+            run_id = claim["run_id"]
+            layout = RunRepository(identity.root).layout(run_id)
+            if not layout.run_directory.exists():
+                quarantine.unlink(missing_ok=True)
+            else:
+                repository = RunRepository(identity.root)
+                with repository._coordinator.hold(
+                    identity.root, run_id, operation="recover-discard",
                     manifest_path=layout.manifest_path,
                 ):
-                    target = self._resolve_reference_path(
-                        layout, claim["relative_path"]
-                    )
+                    target = repository._resolve_reference_path(layout, claim["relative_path"])
                     latest = load_run_manifest(layout.manifest_path)
                     registered = any(
                         item.path == claim["relative_path"]
@@ -1020,17 +1484,58 @@ class RunRepository:
                         quarantine.replace(target)
                     elif quarantine.exists():
                         quarantine.unlink()
-            else:
-                raise ValueError(f"未知运行认领协议: {claim_path}")
-            claim_path.unlink(missing_ok=True)
-            recovered.append(claim_path.stem)
-        return tuple(recovered)
+        else:
+            raise ValueError(f"未知运行认领协议: {claim_path}")
+        claim_path.unlink(missing_ok=True)
+
+    def _has_interrupted_file_discard(self, run_id: str, relative_path: str) -> bool:
+        identity = run_lock_identity(self.root, run_id)
+        for _path, record in iter_operations(identity):
+            if (
+                record.get("run_id") == run_id
+                and record.get("event") == "file_discard_intent"
+                and record.get("details", {}).get("relative_path") == relative_path
+                and Path(record.get("details", {}).get("quarantine", "")).exists()
+            ):
+                return True
+        return False
+
+    def _has_pending_run_deletion(self, identity, run_id: str) -> bool:
+        legacy = identity.control_directory / "deletions" / f"{identity.digest}.json"
+        if legacy.exists():
+            return True
+        records = [record for _path, record in iter_operations(identity)]
+        for record in records:
+            if record.get("run_id") != run_id or record.get("event") != "run_delete_intent":
+                continue
+            operation_id = record.get("operation_id")
+            results = [
+                item for item in records
+                if item.get("operation_id") == operation_id
+                and item.get("event") in {"run_delete_result", "run_delete_recovery_result"}
+            ]
+            quarantine = Path(record.get("details", {}).get("quarantine", ""))
+            if any(
+                item.get("details", {}).get("state") == "unknown" for item in results
+            ) or quarantine.exists() or not any(
+                item.get("details", {}).get("state") in {"committed", "aborted"} for item in results
+            ):
+                return True
+        return False
 
     def _deletion_claim_path(self, run_id: str) -> Path:
         identity = run_lock_identity(self.root, run_id)
         return identity.control_directory / "deletions" / f"{identity.digest}.json"
 
     def _assert_not_deleted(self, run_id: str) -> None:
+        identity = run_lock_identity(self.root, run_id)
+        if self._has_pending_run_deletion(identity, run_id):
+            raise RunRepositoryLockError(
+                f"运行 {run_id} 已认领删除，拒绝新的写入",
+                run_id=run_id,
+                operation="write",
+                commit_state="not_committed",
+            )
         claim = self._deletion_claim_path(run_id)
         if claim.exists():
             raise RunRepositoryLockError(
@@ -1040,11 +1545,17 @@ class RunRepository:
                 commit_state="not_committed",
             )
 
-    def _quarantine_path(self, category: str, run_id: str) -> Path:
+    def _quarantine_path(self, category: str, run_id: str, operation_id: str | None = None) -> Path:
         identity = run_lock_identity(self.root, run_id)
         directory = identity.control_directory / category
+        if directory.is_symlink() or (
+            directory.exists()
+            and os.path.normcase(str(directory.resolve())) != os.path.normcase(str(directory))
+        ):
+            raise ValueError(f"隔离目录是链接或越界位置: {directory}")
         directory.mkdir(parents=True, exist_ok=True)
-        return directory / f"{identity.digest}-{uuid.uuid4().hex}"
+        suffix = operation_id or uuid.uuid4().hex
+        return directory / f"{identity.digest}-{suffix}"
 
     def _ensure_not_in_mutation(self, run_id: str) -> None:
         if getattr(_MUTATION_STATE, "depth", 0) > 0:
@@ -1158,6 +1669,13 @@ class RunRepository:
         raise ValueError(
             f"只能登记 {INPUTS_DIRNAME}/ 或 {RESULTS_DIRNAME}/ 下的文件: {relative_path}"
         )
+
+
+def _ensure_quarantine_safe(quarantine: Path) -> None:
+    if quarantine.is_symlink():
+        raise ValueError(f"隔离项不得是符号链接: {quarantine}")
+    if quarantine.exists() and os.path.normcase(str(quarantine.resolve())) != os.path.normcase(str(quarantine)):
+        raise ValueError(f"隔离项不得解析到其它位置: {quarantine}")
 
 
 __all__ = ["PathLike", "RunRepository"]

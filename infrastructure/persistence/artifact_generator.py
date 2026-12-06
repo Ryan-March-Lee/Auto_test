@@ -34,6 +34,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from uuid import uuid4
@@ -292,7 +293,18 @@ class ReportArtifactGenerator(_RegisteredResultGenerator):
         target = self._target_path(layout, request.target_path)
         result = self._amplifier_result(request)
         data_file = self._csv_sibling_name(request)
-        plot_paths, plot_failures = self._render_plots(result, target.parent)
+        staging = target.name.endswith(".tmp")
+        plot_dir = target.parent / f"{target.name}.plots" if staging else target.parent
+        plot_paths, plot_failures = self._render_plots(result, plot_dir)
+        if staging:
+            try:
+                if request.legacy_plot_names:
+                    plot_paths = self._link_legacy_plots(plot_paths, target.parent)
+                else:
+                    plot_paths = self._isolate_staged_plots(plot_paths, target.parent)
+            finally:
+                # 目录对本次任务独占；成功时已清空，失败时清除未发布的图表。
+                shutil.rmtree(plot_dir, ignore_errors=True)
         for failure in plot_failures:
             logger.warning(
                 "自动报告图表生成失败 run=%s detail=%s",
@@ -313,6 +325,52 @@ class ReportArtifactGenerator(_RegisteredResultGenerator):
             error_label="报告写入失败",
         )
         return self._generated(request, target)
+
+    @staticmethod
+    def _isolate_staged_plots(
+        plots: Mapping[str, Path], output_dir: Path
+    ) -> dict[str, Path]:
+        """按图表内容寻址，复用同名同内容文件且拒绝覆盖不同内容。
+
+        报告 HTML 因此可由相同结果确定性重建，历史修复仍能核验旧报告摘要；迟到
+        任务若产生不同图表，只能得到不同文件名，不会改写已发布报告引用的 sidecar。
+        """
+        isolated: dict[str, Path] = {}
+        for name, path in plots.items():
+            digest, _ = file_sha256_and_size(path)
+            destination = output_dir / f"{path.stem}.{digest}{path.suffix}"
+            try:
+                os.link(path, destination)
+            except FileExistsError:
+                existing_digest, _ = file_sha256_and_size(destination)
+                if existing_digest != digest:
+                    raise ArtifactGenerationError(
+                        f"报告图表内容寻址冲突，拒绝覆盖: {destination.name}"
+                    )
+                path.unlink()
+            isolated[name] = destination
+        return isolated
+
+    @staticmethod
+    def _link_legacy_plots(
+        plots: Mapping[str, Path], output_dir: Path
+    ) -> dict[str, Path]:
+        """按旧固定名称补齐图表；已有同名但不同内容时拒绝覆盖已发布报告。"""
+        linked: dict[str, Path] = {}
+        for name, path in plots.items():
+            destination = output_dir / path.name
+            try:
+                os.link(path, destination)
+            except FileExistsError:
+                staged_digest, _ = file_sha256_and_size(path)
+                existing_digest, _ = file_sha256_and_size(destination)
+                if existing_digest != staged_digest:
+                    raise ArtifactGenerationError(
+                        f"旧报告图表已被替换，拒绝覆盖: {destination.name}"
+                    )
+                path.unlink()
+            linked[name] = destination
+        return linked
 
     def _render_plots(
         self, result: AmplifierMeasurementResult, output_dir: Path

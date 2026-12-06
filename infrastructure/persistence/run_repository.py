@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import threading
 import uuid
@@ -380,12 +381,18 @@ class RunRepository:
                 staging.unlink(missing_ok=True)
         return normalized
 
-    def discard_file(self, run_id: str, relative_path: str) -> str:
+    def discard_file(
+        self,
+        run_id: str,
+        relative_path: str,
+        *,
+        only_unregistered: bool = False,
+    ) -> str:
         """删除运行目录内的文件并撤销 manifest 登记。
 
-        这是 :meth:`write_run_json` / :meth:`register_file` 的补偿操作：阶段提交
-        失败或阶段被取消时，用它清除未提交的结果，避免 manifest 或文件系统里留下
-        看起来完整的阶段结果。文件不存在、未登记时按无操作处理。
+        ``only_unregistered=True`` 用于并发补登记的失败补偿：在运行锁内重新检查，
+        只要路径当前已有登记就保留文件，绝不删除其它恢复操作已复用或正在使用的文件。
+        其它调用保持默认的撤销语义。
         """
         self._ensure_not_in_mutation(run_id)
         layout = self._require_existing_run(run_id)
@@ -399,6 +406,8 @@ class RunRepository:
             baseline = load_run_manifest(layout.manifest_path)
             references = baseline.inputs if category == "input" else baseline.outputs
             reference = next((item for item in references if item.path == normalized), None)
+            if only_unregistered and reference is not None:
+                return normalized
             if reference is not None and target.is_file():
                 digest, size = file_sha256_and_size(target)
                 if (
@@ -512,6 +521,198 @@ class RunRepository:
                 )
             claim_path.unlink(missing_ok=True)
         return layout.run_id
+
+    def publish_artifact(
+        self,
+        run_id: str,
+        record: ArtifactRecord,
+        staged_path: str,
+        *,
+        expected: ArtifactRecord,
+        source: FileReference,
+        operation: str,
+        now: datetime | None = None,
+    ) -> RunManifest:
+        """在运行锁内复核操作身份，原子发布暂存产物并提交 completed 记录。"""
+        self._ensure_not_in_mutation(run_id)
+        if not isinstance(record, ArtifactRecord) or not isinstance(expected, ArtifactRecord):
+            raise TypeError("产物发布必须提供 ArtifactRecord")
+        if not isinstance(source, FileReference):
+            raise TypeError("产物发布必须提供生成前实际读取的来源文件引用")
+        if record.status is not ArtifactStatus.COMPLETED:
+            raise ValueError("只能发布 completed 产物")
+        if (record.kind, record.source_result) != (expected.kind, expected.source_result):
+            raise ValueError("产物发布的操作身份与生成前记录不一致")
+        if not isinstance(operation, str) or not operation.strip():
+            raise ValueError("operation 必须是非空字符串")
+        layout = self._require_existing_run(run_id)
+        staged = self._resolve_artifact_path(layout, staged_path)
+        final = self._resolve_artifact_path(layout, str(record.path))
+        if staged == final or not staged.name.endswith(".tmp"):
+            raise ValueError("产物暂存路径必须是 artifacts/ 下独立的 .tmp 文件")
+        if (file_sha256_and_size(staged) != (record.sha256, record.size_bytes)):
+            raise ValueError("产物暂存文件与待登记摘要/大小不一致")
+        staged_stat = staged.stat()
+
+        with self._coordinator.hold(
+            self.root, run_id, operation=operation, timeout=None,
+            manifest_path=layout.manifest_path,
+        ):
+            self._assert_not_deleted(run_id)
+            self._require_existing_run(run_id)
+            latest = load_run_manifest(layout.manifest_path)
+            registered_source = next(
+                (
+                    item for item in (*latest.inputs, *latest.outputs)
+                    if item.path == source.path
+                ),
+                None,
+            )
+            if registered_source != source:
+                raise RunManifestConflictError(
+                    f"运行 {run_id} 操作 {operation} 的来源文件引用已改变，拒绝发布产物",
+                    run_id=run_id, operation=operation,
+                    manifest_summary=manifest_summary(layout.manifest_path),
+                )
+            try:
+                # 引用未变不代表正文未变；发布前按登记摘要重新核验实际来源。
+                self.verify_file(run_id, source)
+            except (OSError, ValueError) as error:
+                raise RunManifestConflictError(
+                    f"运行 {run_id} 操作 {operation} 的来源文件内容已改变，拒绝发布产物: {error}",
+                    run_id=run_id, operation=operation,
+                    manifest_summary=manifest_summary(layout.manifest_path),
+                ) from error
+            sources = [
+                name for name, item in latest.stages.items()
+                if item.status is StageStatus.COMPLETED and item.result == record.source_result
+            ]
+            if len(sources) != 1:
+                raise RunManifestConflictError(
+                    f"运行 {run_id} 操作 {operation} 的来源阶段状态已改变，拒绝发布产物",
+                    run_id=run_id, operation=operation,
+                    manifest_summary=manifest_summary(layout.manifest_path),
+                )
+            current = latest.find_artifact(record.kind, source_result=record.source_result)
+            if current == record and expected.status is not ArtifactStatus.COMPLETED:
+                self.verify_artifact(run_id, record)
+                return latest
+            if current != expected:
+                raise RunManifestConflictError(
+                    f"运行 {run_id} 操作 {operation} 的产物操作身份已过期，拒绝覆盖",
+                    run_id=run_id, operation=operation,
+                    manifest_summary=manifest_summary(layout.manifest_path),
+                )
+            if expected.status is ArtifactStatus.COMPLETED and expected != record:
+                raise RunManifestConflictError(
+                    f"运行 {run_id} 操作 {operation} 试图改变已完成产物",
+                    run_id=run_id, operation=operation,
+                    manifest_summary=manifest_summary(layout.manifest_path),
+                )
+            current_stat = staged.stat()
+            if (
+                current_stat.st_size != staged_stat.st_size
+                or current_stat.st_mtime_ns != staged_stat.st_mtime_ns
+                or current_stat.st_ino != staged_stat.st_ino
+            ):
+                raise ValueError("产物暂存文件在发布前被改变")
+            # 所有纯内存状态/不变量校验必须先于文件替换；校验失败不得留下正式路径副作用。
+            target = latest.with_artifact(record, now=now)
+            target = replace(target, updated_at=utc_now_iso(now))
+            self._validate_mutation_invariants(latest, target)
+            os.replace(staged, final)
+            try:
+                save_run_manifest(layout.manifest_path, target)
+            except OSError as error:
+                raise RunRepositoryLockError(
+                    f"运行 {run_id} 操作 {operation} 的产物已发布到 {record.path}，"
+                    f"但 manifest 提交失败，需按摘要核查: {error}",
+                    run_id=run_id, operation=operation,
+                    manifest_summary=manifest_summary(layout.manifest_path),
+                    commit_state="unknown",
+                ) from error
+            return target
+
+    def recover_stage_result(
+        self,
+        run_id: str,
+        stage: str,
+        result_path: str,
+        *,
+        required_paths: tuple[str, ...],
+        failure: str,
+        now: datetime | None = None,
+    ) -> RunManifest:
+        """只补正式结果记账；失败终态必须与原始记账错误完全匹配才可恢复。"""
+        self._ensure_not_in_mutation(run_id)
+        if not isinstance(failure, str) or not failure.strip():
+            raise ValueError("补登记必须提供原始记账失败文本")
+        layout = self._require_existing_run(run_id)
+        with self._coordinator.hold(
+            self.root, run_id, operation=f"recover-result:{stage}",
+            timeout=None, manifest_path=layout.manifest_path,
+        ):
+            self._assert_not_deleted(run_id)
+            self._require_existing_run(run_id)
+            latest = load_run_manifest(layout.manifest_path)
+            record = latest.stage(stage)
+            registered = {item.path for item in (*latest.inputs, *latest.outputs)}
+            if any(path not in registered for path in (result_path, *required_paths)):
+                raise ValueError(f"阶段 {stage} 的补登记文件尚未全部登记")
+            if record.status is StageStatus.COMPLETED:
+                if record.result != result_path:
+                    raise RunManifestConflictError(
+                        f"运行 {run_id} 阶段 {stage} 已登记不同结果，拒绝补登记",
+                        run_id=run_id, operation=f"recover-result:{stage}",
+                        manifest_summary=manifest_summary(layout.manifest_path),
+                    )
+                return latest
+            if record.status in TERMINAL_STAGE_STATUSES:
+                if not (
+                    record.status is StageStatus.FAILED
+                    and record.error == failure
+                    and latest.status is RunStatus.FAILED
+                ):
+                    raise ValueError(
+                        f"阶段 {stage} 的终态不是本次记账失败，拒绝恢复"
+                    )
+            if latest.status in TERMINAL_RUN_STATUSES and not (
+                latest.status is RunStatus.FAILED
+                and record.status is StageStatus.FAILED
+                and record.error == failure
+            ):
+                raise ValueError(f"运行 {run_id} 已处于终态，拒绝补登记")
+
+            def recover(current: RunManifest) -> RunManifest:
+                if current.stage(stage).status is StageStatus.PENDING:
+                    current = current.with_status(RunStatus.RUNNING, now=now)
+                    current = current.transition_stage(stage, StageStatus.RUNNING, now=now)
+                return current.transition_stage(
+                    stage, StageStatus.COMPLETED, result=result_path, now=now
+                )
+
+            if record.status is StageStatus.FAILED:
+                recovered = recover(
+                    replace(
+                        latest,
+                        status=RunStatus.RUNNING,
+                        error=None,
+                        stages={
+                            **latest.stages,
+                            stage: replace(record, status=StageStatus.RUNNING, error=None),
+                        },
+                    )
+                )
+                self._validate_mutation_invariants(
+                    latest, recovered, recovered_stage=stage
+                )
+                target = replace(recovered, updated_at=utc_now_iso(now))
+            else:
+                target = recover(latest)
+                target = replace(target, updated_at=utc_now_iso(now))
+                self._validate_mutation_invariants(latest, target)
+            save_run_manifest(layout.manifest_path, target)
+            return target
 
     def read_config(self, run_id: str, *, verify: bool = True) -> Any:
         """读取运行目录中的配置快照 ``config.json``。
@@ -855,7 +1056,12 @@ class RunRepository:
             )
 
     @staticmethod
-    def _validate_mutation_invariants(before: RunManifest, after: RunManifest) -> None:
+    def _validate_mutation_invariants(
+        before: RunManifest,
+        after: RunManifest,
+        *,
+        recovered_stage: str | None = None,
+    ) -> None:
         if (
             after.run_id != before.run_id
             or after.created_at != before.created_at
@@ -863,8 +1069,15 @@ class RunRepository:
             or after.config != before.config
         ):
             raise ValueError("mutation 不得改变运行身份、创建时间、schema_version 或配置快照")
+        recovering_run = (
+            recovered_stage is not None
+            and before.status is RunStatus.FAILED
+            and after.status is RunStatus.RUNNING
+        )
         if before.status is not after.status:
             allowed = RUN_STATUS_TRANSITIONS.get(before.status, frozenset())
+            if recovering_run:
+                allowed = frozenset({RunStatus.RUNNING})
             if after.status not in allowed:
                 raise ValueError(
                     f"运行 {before.run_id} 状态不允许从 {before.status.value} "
@@ -895,6 +1108,12 @@ class RunRepository:
                     raise ValueError(f"运行 {before.run_id} 阶段 {name} 的开始时间不得改写")
                 continue
             allowed = STAGE_STATUS_TRANSITIONS.get(previous.status, frozenset())
+            if (
+                recovered_stage == name
+                and previous.status is StageStatus.FAILED
+                and current.status is StageStatus.COMPLETED
+            ):
+                allowed = frozenset({StageStatus.COMPLETED})
             if current.status not in allowed:
                 raise ValueError(
                     f"运行 {before.run_id} 阶段 {name} 状态不允许从 "

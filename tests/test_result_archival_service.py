@@ -101,6 +101,27 @@ class InMemoryRunRepository:
         self.manifest = manifest
         return manifest
 
+    def layout(self, run_id):
+        return type("Layout", (), {"run_directory": Path(self.manifest.run_id)})()
+
+    def publish_artifact(self, run_id, record, staged_path, *, expected, source, operation, now=None):
+        if self.fail_update is not None:
+            raise self.fail_update
+        if run_id != self.manifest.run_id:
+            raise ValueError("run_id 不一致")
+        current = self.manifest.find_artifact(record.kind, source_result=record.source_result)
+        if current == record:
+            return self.manifest
+        if current != expected:
+            raise RunRepositoryLockError(
+                "artifact operation expired", run_id=run_id, operation=operation,
+                commit_state="not_committed",
+            )
+        return self.mutate_manifest(
+            run_id, lambda manifest: manifest.with_artifact(record, now=now),
+            operation=operation, now=now,
+        )
+
     def update_manifest(self, run_id, manifest, *, now=None):
         if self.fail_update is not None:
             raise self.fail_update
@@ -543,9 +564,10 @@ class AmplifierArchiveTests(unittest.TestCase):
         self.assertEqual(outcome.report.status, ArtifactStatus.COMPLETED)
         self.assertEqual(outcome.report.path, REPORT_PATH)
         self.assertEqual(outcome.archive_status, ArchivalStatus.COMPLETED)
-        self.assertEqual(
-            [call.target_path for call in generator.calls], [CSV_PATH, REPORT_PATH]
-        )
+        for call, final in zip(generator.calls, (CSV_PATH, REPORT_PATH)):
+            self.assertTrue(call.target_path.startswith(f"artifacts/.{Path(final).name}."))
+            self.assertTrue(call.target_path.endswith(".tmp"))
+            self.assertNotEqual(call.target_path, final)
         self.assertEqual(
             [call.kind for call in generator.calls],
             [ArtifactKind.CSV, ArtifactKind.REPORT],
@@ -675,7 +697,7 @@ class AmplifierArchiveTests(unittest.TestCase):
         outcome = service.archive(ArchivalRequest(RUN_ID, STAGE_AMPLIFIER), now=NOW)
 
         self.assertEqual(outcome.csv.status, ArtifactStatus.FAILED)
-        self.assertIn(CSV_PATH, outcome.csv.reason)
+        self.assertIn(generator.calls[0].target_path, outcome.csv.reason)
         self.assertIn("artifacts/amplifier_copy.csv", outcome.csv.reason)
         self.assertEqual(outcome.report.status, ArtifactStatus.COMPLETED)
         self.assertEqual(outcome.archive_status, ArchivalStatus.PARTIAL)

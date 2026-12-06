@@ -26,7 +26,7 @@ from application.measurements.timing import (
 from application.ports.measurement_session import CleanupRecord, SafetyCleanupError
 from application.ports.stage_result_repository import MeasurementStage
 from application.run_stages import StageResultNotRecorded
-from domain.run.models import STAGE_CABLE_LOSS
+from domain.run.models import STAGE_CABLE_LOSS, default_stage_result_path
 
 
 logger = logging.getLogger(__name__)
@@ -325,6 +325,10 @@ class CableLossUseCase:
                 STAGE_CABLE_LOSS,
                 stage_reference,
                 str(error) or error.__class__.__name__,
+                run_id=self.run_id,
+                result_path=default_stage_result_path(STAGE_CABLE_LOSS),
+                operation="complete_stage",
+                cause=error,
             ) from error
         self.last_archival_outcome = archive_completed_stage(
             self.archival_service,

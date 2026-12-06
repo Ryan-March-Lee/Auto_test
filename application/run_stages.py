@@ -40,7 +40,7 @@ from application.dto.measurement_results import (
     validate_measurement_id,
 )
 from application.errors import ConfigurationError
-from application.ports.run_repository import RunRepositoryPort
+from application.ports.run_repository import RunRepositoryError, RunRepositoryPort
 from application.ports.stage_result_repository import (
     LoadedStageResult,
     MeasurementStage,
@@ -110,13 +110,31 @@ class StageResultNotRecorded(ConfigurationError, RuntimeError):
         stage: str,
         reference: StageResultReference,
         reason: str,
+        *,
+        run_id: str | None = None,
+        result_path: str | None = None,
+        extra_files: Mapping[str, Any] | None = None,
+        operation: str = "complete_stage",
+        cause: BaseException | None = None,
     ) -> None:
         self.stage = coerce_measurement_stage(stage)
         self.reference = reference
         self.reason = reason
+        self.run_id = run_id
+        self.result_path = result_path
+        self.extra_files = dict(extra_files or {})
+        self.operation = operation
+        self.cause = cause
+        if getattr(cause, "commit_state", None) is not None:
+            self.commit_state = cause.commit_state
+        elif isinstance(cause, OSError):
+            self.commit_state = "unknown"
+        else:
+            self.commit_state = "not_committed" if cause is not None else "unknown"
         super().__init__(
             f"阶段 {self.stage.value} 的正式结果已保存到 {reference.path}，"
-            f"但运行引用登记失败: {reason}"
+            f"measurement_id={reference.measurement_id} sha256={reference.sha256} "
+            f"size_bytes={reference.size_bytes}，但运行引用登记失败: {reason}"
         )
 
 
@@ -394,6 +412,194 @@ class RunStageRecorder:
         if note is not None:
             options["note"] = note
         return self.complete(stage, document, **options)
+
+    def retry_stage_result(
+        self,
+        error: StageResultNotRecorded,
+        *,
+        now: datetime | None = None,
+    ) -> FileReference:
+        """只补回正式结果的运行记账，不重新测量、不保存权威结果正文。
+
+        重试复用异常中的 run、阶段、measurement_id、路径和摘要。已经登记且内容一致
+        的引用/拆分文件保持原样；只有尚未登记的文件才写入并登记。阶段已完成时再次
+        调用只复核原登记；同阶段登记了不同结果、对立终态或权威结果被替换均明确拒绝。
+        主功放若异常操作为 ``complete_run``，阶段已登记，调用方随后只需调用
+        :meth:`complete_run` 补运行终态，无需重复任何文件写入。
+        """
+        if not isinstance(error, StageResultNotRecorded):
+            raise TypeError("补登记只接受 StageResultNotRecorded")
+        if error.run_id is not None and error.run_id != self.run_id:
+            raise ValueError(
+                f"补登记运行不匹配: 异常属于 {error.run_id}，当前为 {self.run_id}"
+            )
+        stage = error.stage.value
+        path = error.result_path or default_stage_result_path(stage)
+        if path is None:
+            raise ValueError(_MISSING_RESULT_PATH.format(stage=stage))
+        self._verify_stage_result_reference(error.reference)
+        document = _stage_result_reference_document(
+            error.reference, run_id=self.run_id, now=now
+        )
+        manifest = self.repository.load_manifest(self.run_id)
+        record = manifest.stage(stage)
+        if (
+            manifest.status in TERMINAL_RUN_STATUSES
+            and manifest.status is not RunStatus.COMPLETED
+            and not (
+                manifest.status is RunStatus.FAILED
+                and record.status is StageStatus.FAILED
+                and record.error == str(error)
+            )
+        ):
+            raise ValueError(
+                f"运行 {self.run_id} 已处于终态 {manifest.status.value}，不能补登记阶段结果"
+            )
+        if record.status is StageStatus.COMPLETED:
+            if record.result != path:
+                raise ValueError(
+                    f"阶段 {stage} 已登记不同结果 {record.result!r}，拒绝补登记 {path!r}"
+                )
+            return self._reuse_registered_result(
+                manifest, stage, path, error.reference
+            )
+        if record.status in TERMINAL_STAGE_STATUSES and not (
+            record.status is StageStatus.FAILED and record.error == str(error)
+        ):
+            raise ValueError(
+                f"阶段 {stage} 已处于终态 {record.status.value}，不能补登记正式结果"
+            )
+
+        written: list[str] = []
+        try:
+            reference = self._replay_result_file(
+                manifest, stage, path, document, written, now=now
+            )
+            for extra_path, payload in error.extra_files.items():
+                self._replay_result_file(
+                    self.repository.load_manifest(self.run_id),
+                    stage,
+                    extra_path,
+                    payload,
+                    written,
+                    now=now,
+                )
+            recover = getattr(self.repository, "recover_stage_result", None)
+            if callable(recover):
+                recover(
+                    self.run_id,
+                    stage,
+                    path,
+                    required_paths=tuple(error.extra_files),
+                    failure=str(error),
+                    now=now,
+                )
+            else:
+                self.repository.mutate_manifest(
+                    self.run_id,
+                    self._finish_replayed_stage(stage, path, error.extra_files, now=now),
+                    operation=f"retry-result:{stage}",
+                    now=now,
+                )
+        except (OSError, TypeError, ValueError, RunRepositoryError):
+            for written_path in written:
+                # 并发恢复可能已复用并登记这些文件；补偿只清理仍未登记的内容。
+                self._discard_quietly(written_path, only_unregistered=True)
+            raise
+        return reference
+
+    def _reuse_registered_result(
+        self,
+        manifest: RunManifest,
+        stage: str,
+        path: str,
+        source: StageResultReference,
+    ) -> FileReference:
+        """已完成阶段的重复恢复只核验原结果，不写任何文件。"""
+        reference = next(
+            (item for item in (*manifest.inputs, *manifest.outputs) if item.path == path),
+            None,
+        )
+        if reference is None:
+            raise ValueError(f"阶段 {stage} 已完成但结果未登记: {path}")
+        verified = self.repository.verify_file(self.run_id, reference)
+        stored = self.repository.read_run_json(self.run_id, path)
+        registered = read_stage_result_reference(stored)
+        if (
+            registered is None
+            or registered != source
+            or stored.get("run_id") != self.run_id
+        ):
+            raise ValueError(f"阶段 {stage} 已登记不同的正式结果，拒绝补登记: {path}")
+        self._resolve_stage_result_reference(stage, path, verified)
+        return reference
+
+    def _replay_result_file(
+        self,
+        manifest: RunManifest,
+        stage: str,
+        path: str,
+        payload: Any,
+        written: list[str],
+        *,
+        now: datetime | None,
+    ) -> FileReference:
+        """复用已登记且内容一致的引用文件，否则只写尚未登记的文件。"""
+        existing = next(
+            (item for item in (*manifest.inputs, *manifest.outputs) if item.path == path),
+            None,
+        )
+        if existing is not None:
+            self.repository.verify_file(self.run_id, existing)
+            stored = self.repository.read_run_json(self.run_id, path)
+            if isinstance(payload, Mapping):
+                registered = read_stage_result_reference(stored)
+                if registered is not None or payload.get("schema") == STAGE_RESULT_REFERENCE_SCHEMA:
+                    expected = read_stage_result_reference(payload)
+                    if (
+                        registered != expected
+                        or registered is None
+                        or stored.get("run_id") != self.run_id
+                    ):
+                        raise ValueError(f"已登记的阶段引用与待补登记结果不一致: {path}")
+                elif any(stored.get(key) != value for key, value in payload.items()):
+                    raise ValueError(f"已登记文件与待补登记内容不一致: {path}")
+            elif stored != payload:
+                raise ValueError(f"已登记文件与待补登记内容不一致: {path}")
+            return existing
+        relative = self.repository.write_run_json(self.run_id, path, payload)
+        written.append(relative)
+        return self.repository.register_file(
+            self.run_id, relative, stage=stage, now=now
+        )
+
+    def _finish_replayed_stage(
+        self,
+        stage: str,
+        path: str,
+        extra_files: Mapping[str, Any],
+        now: datetime | None,
+    ):
+        def finish(current: RunManifest) -> RunManifest:
+            record = current.stage(stage)
+            if record.status is StageStatus.COMPLETED:
+                if record.result != path:
+                    raise ValueError(f"阶段 {stage} 已登记不同结果，拒绝补登记")
+                return current
+            if record.status in TERMINAL_STAGE_STATUSES:
+                raise ValueError(f"阶段 {stage} 已处于终态，不能补登记")
+            if record.status is StageStatus.PENDING:
+                current = self._mark_run_running(current, now=now)
+                current = current.transition_stage(stage, StageStatus.RUNNING, now=now)
+            required = (path, *extra_files)
+            registered = {item.path for item in (*current.inputs, *current.outputs)}
+            if any(item not in registered for item in required):
+                raise ValueError(f"阶段 {stage} 的补登记文件尚未全部登记")
+            return current.transition_stage(
+                stage, StageStatus.COMPLETED, result=path, now=now
+            )
+
+        return finish
 
     def adopt_external_stage_result(
         self,
@@ -769,10 +975,17 @@ class RunStageRecorder:
             return
         self._discard_quietly(path)
 
-    def _discard_quietly(self, relative_path: str) -> None:
+    def _discard_quietly(
+        self, relative_path: str, *, only_unregistered: bool = False
+    ) -> None:
         """尽力删除运行目录内的文件，删除失败只记录日志，不掩盖原始异常。"""
         try:
-            self.repository.discard_file(self.run_id, relative_path)
+            if only_unregistered:
+                self.repository.discard_file(
+                    self.run_id, relative_path, only_unregistered=True
+                )
+            else:
+                self.repository.discard_file(self.run_id, relative_path)
         except Exception:
             logger.exception("清理未提交的运行结果失败: %s", relative_path)
 

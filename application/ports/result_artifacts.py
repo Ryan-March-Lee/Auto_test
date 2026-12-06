@@ -64,6 +64,8 @@ class ArtifactGenerationRequest:
     kind: ArtifactKind
     source_result: str
     target_path: str
+    # 历史报告曾引用固定图表名；仅补生成旧报告时用于确定性重建，新归档保持内容寻址。
+    legacy_plot_names: bool = False
 
     def __post_init__(self) -> None:
         validate_run_id(self.run_id)

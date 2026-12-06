@@ -37,6 +37,7 @@ from domain.run.models import (
     STAGE_CABLE_LOSS,
     STAGE_DRIVER_MAPPING,
     ArtifactKind,
+    ArtifactRecord,
     ArtifactStatus,
 )
 from infrastructure.persistence import artifact_generator
@@ -300,6 +301,69 @@ class ReportArtifactGeneratorTests(RunDirectoryFixture):
         self.assertIn('src="amplifier_p_in_vs_p_out.png"', html)
         self.assertIn('src="amplifier_p_out_vs_gain.png"', html)
         self.assertNotIn(str(self.run_directory), html)
+
+    def test_staged_report_uses_exclusive_plot_names(self):
+        self._complete_cable_loss()
+        self._complete_amplifier()
+
+        self._service().archive(ArchivalRequest(RUN_ID, STAGE_AMPLIFIER), now=NOW)
+
+        html = self._report_file().read_text(encoding="utf-8")
+        self.assertNotIn('src="amplifier_p_in_vs_p_out.png"', html)
+        self.assertRegex(html, r'src="amplifier_p_in_vs_p_out\.[^"]+\.png"')
+        for name in ("amplifier_p_in_vs_p_out", "amplifier_p_out_vs_gain"):
+            self.assertFalse((self.run_directory / "artifacts" / f"{name}.png").exists())
+
+    def test_repairing_report_preserves_already_published_plot_contents(self):
+        import re
+
+        self._complete_cable_loss()
+        self._complete_amplifier()
+        self._service().archive(ArchivalRequest(RUN_ID, STAGE_AMPLIFIER), now=NOW)
+        html = self._report_file().read_text(encoding="utf-8")
+        plot_name = re.search(r'src="(amplifier_p_in_vs_p_out\.[^"]+\.png)"', html).group(1)
+        published_plot = self.run_directory / "artifacts" / plot_name
+        published_stat = published_plot.stat()
+        self._report_file().unlink()
+
+        outcome = self._service().repair_artifacts(RUN_ID, now=NOW)
+
+        self.assertIn(ArtifactKind.REPORT, outcome.repaired)
+        repaired_html = self._report_file().read_text(encoding="utf-8")
+        self.assertIn(f'src="{plot_name}"', repaired_html)
+        self.assertEqual(published_plot.read_bytes(), b"fake-plot")
+        self.assertEqual(published_plot.stat().st_mtime_ns, published_stat.st_mtime_ns)
+        self.assertFalse((self.run_directory / "artifacts" / "amplifier_p_in_vs_p_out.png").exists())
+
+    def test_repairing_legacy_fixed_plot_report_remains_deterministic(self):
+        self._complete_cable_loss()
+        self._complete_amplifier()
+        generated = ReportArtifactGenerator(self.repository).generate(
+            _report_request(target_path=REPORT_PATH)
+        )
+        record = ArtifactRecord(
+            kind=ArtifactKind.REPORT, status=ArtifactStatus.COMPLETED,
+            source_result=AMPLIFIER_RESULT_PATH, path=generated.path,
+            sha256=generated.sha256, size_bytes=generated.size_bytes,
+        )
+        self.repository.mutate_manifest(
+            RUN_ID, lambda manifest: manifest.with_artifact(record, now=NOW),
+            operation="test-legacy-report", now=NOW,
+        )
+        self._report_file().unlink()
+        for plot in self.run_directory.glob("artifacts/amplifier_*.png"):
+            plot.unlink()
+
+        outcome = self._service().repair_artifacts(RUN_ID, now=NOW)
+
+        self.assertIn(ArtifactKind.REPORT, outcome.repaired)
+        self.assertIn(
+            'src="amplifier_p_in_vs_p_out.png"',
+            self._report_file().read_text(encoding="utf-8"),
+        )
+        self.assertEqual(
+            hashlib.sha256(self._report_file().read_bytes()).hexdigest(), record.sha256
+        )
 
     def test_plot_failure_falls_back_to_a_chartless_report(self):
         """单张图表失败不放弃报告：报告仍生成，并在备注里说明失败原因。"""

@@ -159,6 +159,23 @@ class RunRepositoryPort(Protocol):
         提交前显式拒绝状态冲突，不允许基于旧快照覆盖最新状态。
         """
 
+    def recover_stage_result(
+        self,
+        run_id: str,
+        stage: str,
+        result_path: str,
+        *,
+        required_paths: tuple[str, ...],
+        failure: str,
+        now: datetime | None = None,
+    ) -> RunManifest:
+        """补登记已保存的正式结果；仅允许恢复由同一次记账失败标记的终态。
+
+        阶段/运行仍为活跃状态时按普通完成转换；若已因 ``failure`` 的完整错误文本
+        进入 ``failed``，在全部引用已登记的前提下恢复阶段并让运行回到 ``running``。
+        任何其它失败/取消终态、不同结果或不同失败原因均拒绝覆盖。
+        """
+
     def read_config(self, run_id: str, *, verify: bool = True) -> Any:
         """按 manifest 登记的校验值读取运行配置快照。"""
 
@@ -191,11 +208,18 @@ class RunRepositoryPort(Protocol):
     ) -> FileReference:
         """登记运行目录内已完成的文件并同步更新 manifest。"""
 
-    def discard_file(self, run_id: str, relative_path: str) -> str:
+    def discard_file(
+        self,
+        run_id: str,
+        relative_path: str,
+        *,
+        only_unregistered: bool = False,
+    ) -> str:
         """删除运行目录内的文件并撤销 manifest 登记。
 
-        用于阶段失败/取消或提交失败时清理未提交的结果文件。文件或登记不存在时
-        按无操作处理并返回规范化后的相对路径。
+        ``only_unregistered=True`` 用于并发补登记的失败补偿：在运行锁内重新检查，
+        只要路径当前已有登记就保留文件，绝不删除其它恢复操作已复用或正在使用的文件。
+        其它调用保持默认的撤销语义。文件或登记不存在时按无操作处理。
         """
 
     def discard_run(
@@ -209,6 +233,26 @@ class RunRepositoryPort(Protocol):
         运行目录不存在时按幂等无操作处理；``run_id`` 不合法（例如包含路径穿越
         片段）或目标路径不是目录（普通文件、符号链接）时拒绝执行并抛出异常，
         避免误删运行根目录之外或非本仓储创建的内容。
+        """
+
+    def publish_artifact(
+        self,
+        run_id: str,
+        record: ArtifactRecord,
+        staged_path: str,
+        *,
+        expected: ArtifactRecord,
+        source: FileReference,
+        operation: str,
+        now: datetime | None = None,
+    ) -> RunManifest:
+        """在运行锁内复核产物操作身份，发布独占暂存文件并提交产物记录。
+
+        ``record`` 是待登记的 completed 产物，``expected`` 是生成前实际读取的产物
+        记录。提交时重新检查来源阶段仍完成且结果路径一致；同键记录已提交且摘要一致
+        时幂等返回，不一致或状态已改变则拒绝覆盖。暂存文件必须位于 ``artifacts/``。
+        文件先原子发布、manifest 后提交；manifest 提交失败时保留已发布文件并抛出
+        ``commit_state='unknown'``，供下次按摘要重新核验，不伪装成完整成功。
         """
 
     def verify_file(self, run_id: str, reference: FileReference) -> Path:

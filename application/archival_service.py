@@ -23,8 +23,8 @@
 - 复用已完成产物前用 ``RunRepositoryPort.verify_artifact()`` 复核文件仍存在且与
   manifest 登记值一致： ``completed`` 是终态，不能因为文件丢失就原地改判，只能拒绝
   本次归档并交由显式重新生成入口处理。
-- 同一运行的归档在本进程内串行执行：manifest 是“读-改-写”，并发归档会互相覆盖
-  产物记录。
+- 同一运行的产物生成可并行；每次使用独占暂存路径，发布与登记由仓储运行锁短临界区
+  串行化，迟到任务不能覆盖已完成产物。
 - 产物生成失败只把该产物登记为 ``failed`` 并保留正式结果；manifest 写回失败直接
   抛出，不静默成成功。
 - 端口返回值必须与请求的受控目标路径一致：生成到别的路径同样算该产物失败，避免
@@ -45,8 +45,7 @@
 from __future__ import annotations
 
 import logging
-import os
-import threading
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -89,11 +88,8 @@ from domain.run.models import (
 # 部分。这里不导入 infrastructure，保持应用层依赖边界。
 logger = logging.getLogger("pa_auto_test." + __name__)
 
-# 归档按运行串行化：manifest 是“读 manifest -> 改产物记录 -> 写回”的多步过程，两个
-# 线程同时归档同一运行会互相覆盖产物记录。锁只保证**本进程内**不并发，跨进程并发不在
-# 本服务范围内（一个运行目录只由一个实例负责，同一 run_id 的重复触发由本锁合并）。
-_LOCKS_GUARD = threading.Lock()
-_RUN_LOCKS: dict[str, threading.RLock] = {}
+# 归档生成不持有进程内运行锁：CSV/报告在通用 manifest 锁外生成，只有暂存产物
+# 的发布与登记由运行仓储在短临界区内协调。跨进程与多实例均使用同一运行锁协议。
 
 # 归档只汇总这两类交付产物；顺序固定，便于 manifest 与页面展示稳定。
 _DELIVERABLES = (ArtifactKind.CSV, ArtifactKind.REPORT)
@@ -117,7 +113,7 @@ class ResultArchivalService:
         generator: ResultArtifactGeneratorPort | None = None,
     ) -> None:
         # verify_artifact 是必需能力：复用已完成产物前必须确认文件仍与登记一致。
-        for name in ("load_manifest", "mutate_manifest", "verify_artifact"):
+        for name in ("load_manifest", "mutate_manifest", "verify_artifact", "publish_artifact"):
             if not callable(getattr(runs, name, None)):
                 raise TypeError(f"归档服务需要运行仓储提供 {name}()")
         if generator is not None and not callable(getattr(generator, "generate", None)):
@@ -142,15 +138,14 @@ class ResultArchivalService:
         保持 ``failed``，已完成与不适用的产物保持原状，重复调用不会产生第二份正式
         结果，也不会改写已经登记的产物状态。
 
-        同一运行的归档过程在本进程内串行执行：manifest 的“读-改-写”不是原子的，
-        并发调用会互相覆盖产物记录。
+        产物生成不持有通用运行锁；两个实例可以并行生成不同产物。每次生成使用独占
+        暂存路径，仓储在短发布临界区内复核来源、产物状态和操作身份后原子发布。
         """
         if not isinstance(request, ArchivalRequest):
             raise ArchivalRequestError("归档入口只接受 ArchivalRequest")
         if not isinstance(retry_failed, bool):
             raise ArchivalRequestError("retry_failed 必须是布尔值")
-        with _run_lock(request.run_id):
-            return self._archive_locked(request, retry_failed=retry_failed, now=now)
+        return self._archive_locked(request, retry_failed=retry_failed, now=now)
 
     def _archive_locked(
         self,
@@ -159,7 +154,7 @@ class ResultArchivalService:
         retry_failed: bool,
         now: datetime | None,
     ) -> ArchivalOutcome:
-        """在已持有该运行归档锁的前提下执行一次归档。"""
+        """执行一次归档；仅 manifest 状态提交由仓储短锁保护。"""
         manifest = self._load(request.run_id)
         test_status = _derive_test_status(manifest, request.stage)
         formal_result = self._formal_result(manifest, request, test_status)
@@ -223,13 +218,12 @@ class ResultArchivalService:
         """
         if not isinstance(run_id, str) or not run_id.strip():
             raise ArchivalRequestError("补生成必须指定运行标识")
-        with _run_lock(run_id):
-            return self._repair_artifacts_locked(run_id, now=now)
+        return self._repair_artifacts_locked(run_id, now=now)
 
     def _repair_artifacts_locked(
         self, run_id: str, *, now: datetime | None
     ) -> ArtifactRepairOutcome:
-        """在已持有该运行归档锁的前提下执行一次补生成。"""
+        """执行一次补生成；文件发布与 manifest 提交共用运行仓储协调。"""
         manifest = self._load(run_id)
         test_status = _derive_test_status(manifest, STAGE_AMPLIFIER)
         if test_status is not ArchivalTestStatus.COMPLETED:
@@ -264,6 +258,9 @@ class ResultArchivalService:
                         record,
                         stage=STAGE_AMPLIFIER,
                         source_result=formal_result,
+                        source=_registered_reference(
+                            manifest, formal_result, stage=STAGE_AMPLIFIER
+                        ),
                         run_id=run_id,
                     )
                     if failure is None:
@@ -291,17 +288,21 @@ class ResultArchivalService:
                 record,
                 stage=STAGE_AMPLIFIER,
                 source_result=formal_result,
+                source=_registered_reference(
+                    manifest, formal_result, stage=STAGE_AMPLIFIER
+                ),
                 run_id=run_id,
-                now=now,
-            )
-            manifest = self._commit(
-                manifest.run_id,
-                lambda current: current.with_artifact(updated, now=now),
                 now=now,
             )
             if updated.status is ArtifactStatus.COMPLETED:
                 repaired.append(kind)
+                manifest = self.runs.load_manifest(run_id)
             else:
+                manifest = self._commit(
+                    manifest.run_id,
+                    lambda current: current.with_artifact(updated, now=now),
+                    now=now,
+                )
                 failures.append(
                     ArtifactRepairFailure(
                         kind, updated.error or "产物生成失败"
@@ -320,6 +321,7 @@ class ResultArchivalService:
         *,
         stage: str,
         source_result: str,
+        source: FileReference,
         run_id: str,
     ) -> ArtifactRepairFailure | None:
         """按 manifest 登记的校验值原样重建一个 completed 产物。
@@ -363,11 +365,38 @@ class ResultArchivalService:
                 generated.sha256 != record.sha256
                 or generated.size_bytes != record.size_bytes
             ):
-                raise ArtifactGenerationError(
-                    "重新生成的内容与 manifest 登记不一致"
-                    "（应用版本或运行环境已变化），未覆盖原路径"
-                )
-            os.replace(temp_abs, final_abs)
+                if record.kind is ArtifactKind.REPORT and not request.legacy_plot_names:
+                    # 阶段 C 之前的报告引用固定图表名；先按新布局重建，摘要不符再按
+                    # 旧布局确定性重试。仍不一致则说明内容/环境已变化，不覆盖旧记录。
+                    generated = self.generator.generate(
+                        replace(request, legacy_plot_names=True)
+                    )
+                    if not isinstance(generated, GeneratedArtifact):
+                        raise ArtifactGenerationError(
+                            "产物生成端口必须返回 GeneratedArtifact，实际: "
+                            f"{type(generated).__name__}"
+                        )
+                    if generated.path != request.target_path:
+                        raise ArtifactGenerationError(
+                            "产物生成端口返回的路径与请求的受控暂存目标不一致: "
+                            f"期望 {request.target_path}，实际 {generated.path}"
+                        )
+                if (
+                    generated.sha256 != record.sha256
+                    or generated.size_bytes != record.size_bytes
+                ):
+                    raise ArtifactGenerationError(
+                        "重新生成的内容与 manifest 登记不一致"
+                        "（应用版本或运行环境已变化），未覆盖原路径"
+                    )
+            self.runs.publish_artifact(
+                run_id,
+                record,
+                request.target_path,
+                expected=record,
+                source=source,
+                operation=f"repair:{record.kind.value}:{uuid4().hex}",
+            )
             try:
                 self.runs.verify_artifact(run_id, record)
             except (OSError, ValueError) as error:
@@ -623,14 +652,18 @@ class ResultArchivalService:
                 record,
                 stage=stage,
                 source_result=source_result,
+                source=_registered_reference(manifest, source_result, stage=stage),
                 run_id=manifest.run_id,
                 now=now,
             )
-            manifest = self._commit(
-                manifest.run_id,
-                lambda current: current.with_artifact(updated, now=now),
-                now=now,
-            )
+            if updated.status is ArtifactStatus.COMPLETED:
+                manifest = self.runs.load_manifest(manifest.run_id)
+            else:
+                manifest = self._commit(
+                    manifest.run_id,
+                    lambda current: current.with_artifact(updated, now=now),
+                    now=now,
+                )
         return manifest
 
     def _generate_one(
@@ -639,6 +672,7 @@ class ResultArchivalService:
         *,
         stage: str,
         source_result: str,
+        source: FileReference,
         run_id: str,
         now: datetime | None,
     ) -> ArtifactRecord:
@@ -653,35 +687,41 @@ class ResultArchivalService:
         降级成日志等于把它伪装成一次可恢复的生成失败。
         """
         target_path = default_artifact_path(stage, record.kind)
+        target = Path(target_path)
+        staged_path = f"{target.parent.as_posix()}/.{target.name}.{uuid4().hex}.tmp"
         request = ArtifactGenerationRequest(
             run_id=run_id,
             stage=stage,
             kind=record.kind,
             source_result=source_result,
-            target_path=target_path,
+            target_path=staged_path,
         )
+        temp_abs = self._artifact_absolute_path(run_id, staged_path)
+        final_abs = self._artifact_absolute_path(run_id, target_path)
         try:
+            if final_abs.exists() and not final_abs.is_file():
+                label = "CSV " if record.kind is ArtifactKind.CSV else "报告"
+                raise ArtifactGenerationError(f"{label}写入失败: 目标不是普通文件 {target_path}")
             generated = self.generator.generate(request)
             if not isinstance(generated, GeneratedArtifact):
                 raise ArtifactGenerationError(
                     "产物生成端口必须返回 GeneratedArtifact，实际: "
                     f"{type(generated).__name__}"
                 )
-            if generated.path != target_path:
-                # 受控路径是归档契约的一部分：写到别处就既不能保证重试覆盖同一份
-                # 文件，也无法让 manifest 里的路径与生成请求对应。
+            if generated.path != staged_path:
                 raise ArtifactGenerationError(
-                    "产物生成端口返回的路径与请求的受控目标不一致: "
-                    f"期望 {target_path}，实际 {generated.path}"
+                    "产物生成端口返回的路径与请求的受控暂存目标不一致: "
+                    f"期望 {staged_path}，实际 {generated.path}"
                 )
-            return record.transition_to(
+            updated = record.transition_to(
                 ArtifactStatus.COMPLETED,
-                path=generated.path,
+                path=target_path,
                 sha256=generated.sha256,
                 size_bytes=generated.size_bytes,
                 now=now,
             )
         except (ArtifactGenerationError, OSError, ValueError) as error:
+            _remove_quietly(temp_abs)
             reason = _failure_text(error)
             logger.warning(
                 "自动归档产物生成失败: run=%s kind=%s stage=%s error=%s",
@@ -693,6 +733,28 @@ class ResultArchivalService:
             return record.transition_to(
                 ArtifactStatus.FAILED, error=reason, now=now
             )
+
+        # 生成已结束，正式路径只能在仓储运行锁内发布；迟到任务不能覆盖 completed。
+        try:
+            self.runs.publish_artifact(
+                run_id,
+                updated,
+                staged_path,
+                expected=record,
+                source=source,
+                operation=f"archive:{record.kind.value}:{uuid4().hex}",
+                now=now,
+            )
+        except OSError as error:
+            reason = _failure_text(error)
+            logger.warning(
+                "自动归档产物发布失败: run=%s kind=%s stage=%s error=%s",
+                run_id, record.kind.value, stage, reason,
+            )
+            return record.transition_to(ArtifactStatus.FAILED, error=reason, now=now)
+        finally:
+            _remove_quietly(temp_abs)
+        return updated
 
     def _commit(
         self, run_id: str, mutation, *, now: datetime | None
@@ -738,16 +800,6 @@ def archive_completed_stage(
 
 
 # -- 纯函数工具 -----------------------------------------------------------
-
-
-def _run_lock(run_id: str) -> threading.RLock:
-    """取得某个运行的进程内可重入归档锁。"""
-    with _LOCKS_GUARD:
-        lock = _RUN_LOCKS.get(run_id)
-        if lock is None:
-            lock = threading.RLock()
-            _RUN_LOCKS[run_id] = lock
-        return lock
 
 
 def _declared_kinds(

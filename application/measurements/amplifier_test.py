@@ -437,6 +437,7 @@ class AmplifierMeasurementUseCase:
         reference = self.stage_result_repository.save(
             MeasurementStage.AMPLIFIER, result
         )
+        operation = "complete_stage"
         try:
             self.stage_recorder.complete_with_stage_result(
                 STAGE_AMPLIFIER,
@@ -446,6 +447,7 @@ class AmplifierMeasurementUseCase:
             )
             self._stage_open = False
             # 运行级完成是权威提交的一部分：更新失败必须向调用方暴露。
+            operation = "complete_run"
             self.stage_recorder.complete_run()
         except Exception as error:
             # 阶段目录文件已提交，是正式结果的权威副本：不能因为运行记账失败就删除
@@ -454,6 +456,11 @@ class AmplifierMeasurementUseCase:
                 STAGE_AMPLIFIER,
                 reference,
                 str(error) or error.__class__.__name__,
+                run_id=self.run_id,
+                result_path=AMPLIFIER_RESULT_PATH,
+                extra_files=_split_result_files(payload),
+                operation=operation,
+                cause=error,
             ) from error
         self._generate_stage_artifacts(result)
         return result.with_saved_result(archive_path=str(reference.path))

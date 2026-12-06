@@ -28,22 +28,41 @@
 
 from __future__ import annotations
 
+import json
 import shutil
+import threading
+import uuid
+from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping, Union
 
+from application.ports.run_repository import (
+    ManifestMutation,
+    RecursiveManifestMutationError,
+    RunManifestBaselineError,
+    RunManifestConflictError,
+    RunRepositoryLockError,
+)
+
 from domain.run.models import (
     ARTIFACT_PATH_PREFIX,
+    ARTIFACT_STATUS_TRANSITIONS,
     CONFIG_FILENAME,
     INPUTS_DIRNAME,
     MANIFEST_FILENAME,
     RESULTS_DIRNAME,
+    RUN_STATUS_TRANSITIONS,
+    STAGE_STATUS_TRANSITIONS,
+    TERMINAL_STAGE_STATUSES,
+    TERMINAL_RUN_STATUSES,
     ArtifactRecord,
     ArtifactStatus,
     FileReference,
     RunManifest,
+    RunStatus,
+    StageStatus,
     default_manifest,
     generate_run_id,
     normalize_relative_path,
@@ -61,10 +80,16 @@ from infrastructure.persistence.run_directory import (
     load_run_manifest,
     save_run_manifest,
 )
+from infrastructure.persistence.run_coordinator import (
+    RunCoordinator,
+    manifest_summary,
+    run_lock_identity,
+)
 from infrastructure.runtime.runtime_contract import software_version_tag
 
 
 PathLike = Union[str, Path]
+_MUTATION_STATE = threading.local()
 
 
 def _upsert(
@@ -86,11 +111,18 @@ class RunRepository:
 
     _MAX_ID_ATTEMPTS = 8
 
-    def __init__(self, root: PathLike | None = None, *, paths: PathService | None = None):
+    def __init__(
+        self,
+        root: PathLike | None = None,
+        *,
+        paths: PathService | None = None,
+        coordinator: RunCoordinator | None = None,
+    ):
         if root is not None:
             self.root = Path(root).expanduser()
         else:
             self.root = default_runs_root(paths=paths)
+        self._coordinator = coordinator if coordinator is not None else RunCoordinator()
 
     def layout(self, run_id: str) -> RunDirectoryLayout:
         """返回指定运行在运行根目录下的布局。"""
@@ -121,10 +153,11 @@ class RunRepository:
         显式指定的 ``run_id`` 若已存在则抛出 ``FileExistsError``，绝不覆盖。
         返回 ``(布局, 初始 manifest)``，调用方持有它作为后续阶段的运行上下文。
         """
+        self._ensure_not_in_mutation(run_id or "<new-run>")
         if not isinstance(config, Mapping):
             raise ValueError("config 必须是配置映射，用于写入运行目录的 config.json")
         if run_id is not None:
-            return self._create_run(
+            return self._create_run_coordinated(
                 config,
                 run_id=run_id,
                 software_version=software_version,
@@ -135,7 +168,7 @@ class RunRepository:
         last_error: FileExistsError | None = None
         for _ in range(self._MAX_ID_ATTEMPTS):
             try:
-                return self._create_run(
+                return self._create_run_coordinated(
                     config,
                     run_id=generate_run_id(now=now),
                     software_version=software_version,
@@ -152,23 +185,132 @@ class RunRepository:
         return load_run_manifest(self._require_existing_run(run_id).manifest_path)
 
     def update_manifest(
-        self, run_id: str, manifest: RunManifest, *, now: datetime | None = None
+        self,
+        run_id: str,
+        manifest: RunManifest,
+        *,
+        now: datetime | None = None,
+        baseline: RunManifest | None = None,
+        operation: str = "update_manifest",
+        timeout: float | None = None,
     ) -> RunManifest:
-        """原子写回 manifest，并要求 ``run_id`` 与目标运行目录一致。
+        """携带实际读取基线，在运行级协调区内比较并原子写回 manifest。
 
-        manifest 的完整性与阶段状态规则由 :class:`RunManifest` 保证；
-        本方法只负责运行存在性、目录一致性和原子落盘，不会隐式创建运行目录。
+        旧整文档入口在迁移期继续可用，但不能基于旧快照静默覆盖最新提交。``baseline``
+        必须显式提供实际读取的文档；省略时只允许与磁盘最新值相同的幂等写。
         """
+        self._ensure_not_in_mutation(run_id)
         if not isinstance(manifest, RunManifest):
             raise TypeError("manifest 必须是 RunManifest")
-        layout = self._require_existing_run(run_id)
+        if baseline is not None and not isinstance(baseline, RunManifest):
+            raise TypeError("baseline 必须是 RunManifest")
+        if not isinstance(operation, str) or not operation.strip():
+            raise ValueError("operation 必须是非空字符串")
+        layout = self.layout(run_id)
         if manifest.run_id != layout.run_id:
             raise ValueError(
                 f"manifest.run_id ({manifest.run_id}) 与目标运行目录 ({layout.run_id}) 不一致"
             )
-        target = manifest if now is None else replace(manifest, updated_at=utc_now_iso(now))
-        save_run_manifest(layout.manifest_path, target)
-        return target
+        if baseline is not None and baseline.run_id != layout.run_id:
+            raise ValueError("baseline.run_id 与目标运行目录不一致")
+        self._require_existing_run(run_id)
+
+        with self._coordinator.hold(
+            self.root,
+            run_id,
+            operation=operation,
+            timeout=timeout,
+            manifest_path=layout.manifest_path,
+        ):
+            self._assert_not_deleted(run_id)
+            self._require_existing_run(run_id)
+            latest = load_run_manifest(layout.manifest_path)
+            expected = baseline
+            if expected is None:
+                if manifest != latest:
+                    summary = manifest_summary(layout.manifest_path)
+                    raise RunManifestBaselineError(
+                        f"运行 {run_id} 操作 {operation} 缺少显式实际读取基线，"
+                        f"拒绝覆盖最新文档；最终 manifest 摘要: {summary}",
+                        run_id=run_id,
+                        operation=operation,
+                        manifest_summary=summary,
+                        commit_state="not_committed",
+                    )
+            elif expected != latest:
+                summary = manifest_summary(layout.manifest_path)
+                raise RunManifestConflictError(
+                    f"运行 {run_id} 操作 {operation} 的 manifest 基线已过期，"
+                    f"拒绝覆盖最新提交；最终 manifest 摘要: {summary}",
+                    run_id=run_id,
+                    operation=operation,
+                    manifest_summary=summary,
+                )
+            if manifest != latest:
+                self._validate_mutation_invariants(latest, manifest)
+            target = manifest if now is None else replace(manifest, updated_at=utc_now_iso(now))
+            save_run_manifest(layout.manifest_path, target)
+            return target
+
+    def mutate_manifest(
+        self,
+        run_id: str,
+        mutation: ManifestMutation,
+        *,
+        operation: str,
+        expected_status: RunStatus | None = None,
+        now: datetime | None = None,
+        timeout: float | None = None,
+    ) -> RunManifest:
+        """在协调区内重读最新 manifest，执行纯内存变更、校验并原子提交。"""
+        self._ensure_not_in_mutation(run_id)
+        if not callable(mutation):
+            raise TypeError("mutation 必须是可调用对象")
+        if not isinstance(operation, str) or not operation.strip():
+            raise ValueError("operation 必须是非空字符串")
+        if expected_status is not None and not isinstance(expected_status, RunStatus):
+            expected_status = RunStatus(expected_status)
+        layout = self.layout(run_id)
+        self._require_existing_run(run_id)
+        depth = getattr(_MUTATION_STATE, "depth", 0)
+        _MUTATION_STATE.depth = depth + 1
+        try:
+            with self._coordinator.hold(
+                self.root,
+                run_id,
+                operation=operation,
+                timeout=timeout,
+                manifest_path=layout.manifest_path,
+            ):
+                self._assert_not_deleted(run_id)
+                self._require_existing_run(run_id)
+                latest = self.load_manifest(run_id)
+                if expected_status is not None and latest.status is not expected_status:
+                    summary = manifest_summary(layout.manifest_path)
+                    raise RunManifestConflictError(
+                        f"运行 {run_id} 操作 {operation} 期望状态 {expected_status.value}，"
+                        f"实际为 {latest.status.value}；最终 manifest 摘要: {summary}",
+                        run_id=run_id,
+                        operation=operation,
+                        manifest_summary=summary,
+                    )
+                mutated = mutation(latest)
+                if not isinstance(mutated, RunManifest):
+                    raise TypeError("mutation 必须返回 RunManifest")
+                if mutated.run_id != layout.run_id:
+                    raise ValueError("mutation 不得改变 manifest.run_id")
+                if (
+                    mutated.created_at != latest.created_at
+                    or mutated.schema_version != latest.schema_version
+                    or mutated.config != latest.config
+                ):
+                    raise ValueError("mutation 不得改变运行身份、schema_version 或配置快照")
+                self._validate_mutation_invariants(latest, mutated)
+                target = replace(mutated, updated_at=utc_now_iso(now))
+                save_run_manifest(layout.manifest_path, target)
+                return target
+        finally:
+            _MUTATION_STATE.depth = depth
 
     def register_file(
         self,
@@ -186,6 +328,7 @@ class RunRepository:
         ``results/`` 记为输出。登记的引用包含相对路径、SHA-256、字节数和登记时间，
         重复登记同一路径会覆盖旧引用。
         """
+        self._ensure_not_in_mutation(run_id)
         layout = self._require_existing_run(run_id)
         reference = file_reference(
             self._resolve_member_path(layout, path),
@@ -194,12 +337,13 @@ class RunRepository:
             description=description,
             created_at=utc_now_iso(now),
         )
-        manifest = load_run_manifest(layout.manifest_path)
-        if self._classify(reference.path) == "input":
-            updated = replace(manifest, inputs=_upsert(manifest.inputs, reference))
-        else:
-            updated = replace(manifest, outputs=_upsert(manifest.outputs, reference))
-        self.update_manifest(run_id, updated, now=now)
+
+        def apply(manifest: RunManifest) -> RunManifest:
+            if self._classify(reference.path) == "input":
+                return replace(manifest, inputs=_upsert(manifest.inputs, reference))
+            return replace(manifest, outputs=_upsert(manifest.outputs, reference))
+
+        self.mutate_manifest(run_id, apply, operation="register_file", now=now)
         return reference
 
     def write_run_json(
@@ -215,14 +359,25 @@ class RunRepository:
         提交或拆分文件写入静默覆盖已有运行结果。仅显式的重跑/覆盖流程才允许传入
         ``overwrite=True``。
         """
+        self._ensure_not_in_mutation(run_id)
         layout = self._require_existing_run(run_id)
         normalized = normalize_relative_path(relative_path, field_name="运行文件路径")
         self._classify(normalized)
         target = self._resolve_reference_path(layout, normalized)
-        if not overwrite and target.exists():
-            raise FileExistsError(f"运行文件已存在，不允许覆盖: {normalized}")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        write_json_atomic(target, payload, encoder=NumpyJSONEncoder)
+        staging = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
+        try:
+            write_json_atomic(staging, payload, encoder=NumpyJSONEncoder)
+            with self._coordinator.hold(
+                self.root, run_id, operation="write_run_json", manifest_path=layout.manifest_path
+            ):
+                self._assert_not_deleted(run_id)
+                self._require_existing_run(run_id)
+                if not overwrite and target.exists():
+                    raise FileExistsError(f"运行文件已存在，不允许覆盖: {normalized}")
+                staging.replace(target)
+        finally:
+            with suppress(OSError):
+                staging.unlink(missing_ok=True)
         return normalized
 
     def discard_file(self, run_id: str, relative_path: str) -> str:
@@ -232,42 +387,130 @@ class RunRepository:
         失败或阶段被取消时，用它清除未提交的结果，避免 manifest 或文件系统里留下
         看起来完整的阶段结果。文件不存在、未登记时按无操作处理。
         """
+        self._ensure_not_in_mutation(run_id)
         layout = self._require_existing_run(run_id)
         normalized = normalize_relative_path(relative_path, field_name="运行文件路径")
         category = self._classify(normalized)
         target = self._resolve_reference_path(layout, normalized)
-        target.unlink(missing_ok=True)
-
-        manifest = load_run_manifest(layout.manifest_path)
-        references = manifest.inputs if category == "input" else manifest.outputs
-        remaining = tuple(item for item in references if item.path != normalized)
-        if len(remaining) != len(references):
-            if category == "input":
-                manifest = replace(manifest, inputs=remaining)
-            else:
-                manifest = replace(manifest, outputs=remaining)
-            self.update_manifest(run_id, manifest)
+        with self._coordinator.hold(
+            self.root, run_id, operation="discard_file", manifest_path=layout.manifest_path
+        ):
+            self._assert_not_deleted(run_id)
+            baseline = load_run_manifest(layout.manifest_path)
+            references = baseline.inputs if category == "input" else baseline.outputs
+            reference = next((item for item in references if item.path == normalized), None)
+            if reference is not None and target.is_file():
+                digest, size = file_sha256_and_size(target)
+                if (
+                    reference.sha256 is not None and digest != reference.sha256
+                    or reference.size_bytes is not None and size != reference.size_bytes
+                ):
+                    raise ValueError(f"拒绝撤销与 manifest 登记不一致的文件: {normalized}")
+            if not target.exists():
+                if reference is None:
+                    return normalized
+                raise FileNotFoundError(f"登记文件不存在，拒绝留下失效引用: {normalized}")
+            if not target.is_file():
+                raise ValueError(f"拒绝撤销非普通文件: {normalized}")
+            quarantine = self._quarantine_path("discards", run_id)
+            claim = quarantine.with_suffix(".json")
+            write_json_atomic(
+                claim,
+                {
+                    "protocol": "pg01-file-discard-v1",
+                    "root": str(run_lock_identity(self.root, run_id).root),
+                    "run_id": run_id,
+                    "relative_path": normalized,
+                    "quarantine": str(quarantine),
+                },
+            )
+            target.replace(quarantine)
+            try:
+                if reference is not None:
+                    remaining = tuple(item for item in references if item.path != normalized)
+                    if category == "input":
+                        updated = replace(baseline, inputs=remaining)
+                    else:
+                        updated = replace(baseline, outputs=remaining)
+                    self._validate_mutation_invariants(baseline, updated)
+                    save_run_manifest(layout.manifest_path, updated)
+            except (OSError, ValueError, TypeError):
+                if not target.exists():
+                    quarantine.replace(target)
+                claim.unlink(missing_ok=True)
+                raise
+            quarantine.unlink(missing_ok=True)
+            claim.unlink(missing_ok=True)
         return normalized
 
-    def discard_run(self, run_id: str) -> str:
-        """撤销整个运行目录，用于创建失败后的补偿清理。
+    def discard_run(
+        self, run_id: str, *, expected_manifest: RunManifest | None = None
+    ) -> str:
+        """在运行级协调区内复核基线、认领并隔离撤销整个运行目录。
 
-        这是 :meth:`create_run` 的逆操作：只删除 ``run_id`` 对应的运行目录，
-        不触碰其他运行的目录、manifest 和结果文件，也不影响全局配置。
-        运行目录不存在时按幂等无操作处理；``run_id`` 不合法（例如包含路径
-        穿越片段）时在删除前直接抛出 ``ValueError``，不会触及运行根目录之外的路径。
-        目标路径不是目录（普通文件或符号链接）时同样拒绝执行，避免误删
-        非运行数据或顺着链接删除运行根目录之外的内容。
+        ``expected_manifest`` 是调用方实际读取并用于业务判断的基线；提供时必须与
+        磁盘最新文档一致。删除认领先落盘到运行根之外，随后把目录改名到同卷隔离目录。
+        清理失败时保留认领和隔离目录，供显式恢复/人工处理，绝不按旧 run_id 误删新运行。
         """
+        self._ensure_not_in_mutation(run_id)
         layout = self.layout(run_id)
         target = layout.run_directory
-        if target.is_symlink():
-            # 符号链接不是本仓储创建的运行目录，拒绝删除，防止误删链接目标。
-            raise ValueError(f"运行目录是符号链接，拒绝撤销: {run_id}")
-        if target.exists():
+        identity = run_lock_identity(self.root, run_id)
+        claim_path = identity.control_directory / "deletions" / f"{identity.digest}.json"
+        with self._coordinator.hold(
+            self.root, run_id, operation="discard_run", manifest_path=layout.manifest_path
+        ):
+            if target.is_symlink():
+                raise ValueError(f"运行目录是符号链接，拒绝撤销: {run_id}")
+            if not target.exists():
+                if claim_path.exists():
+                    raise RunRepositoryLockError(
+                        f"运行 {run_id} 存在未完成的删除认领，需先恢复或人工处理: {claim_path}",
+                        run_id=run_id,
+                        operation="discard_run",
+                        commit_state="unknown",
+                    )
+                return layout.run_id
             if not target.is_dir():
                 raise NotADirectoryError(f"运行路径不是目录，拒绝撤销: {target}")
-            shutil.rmtree(target)
+            latest = load_run_manifest(layout.manifest_path)
+            if expected_manifest is not None:
+                if not isinstance(expected_manifest, RunManifest):
+                    raise TypeError("expected_manifest 必须是 RunManifest")
+                if expected_manifest != latest:
+                    raise RunManifestConflictError(
+                        f"运行 {run_id} 删除基线已过期，拒绝撤销",
+                        run_id=run_id,
+                        operation="discard_run",
+                        manifest_summary=manifest_summary(layout.manifest_path),
+                    )
+            quarantine = self._quarantine_path("runs", run_id)
+            claim_path.parent.mkdir(parents=True, exist_ok=True)
+            write_json_atomic(
+                claim_path,
+                {
+                    "protocol": "pg01-run-deletion-v1",
+                    "root": str(identity.root),
+                    "run_id": run_id,
+                    "quarantine": str(quarantine),
+                    "claimed_at": utc_now_iso(),
+                },
+            )
+            try:
+                target.replace(quarantine)
+            except (OSError, ValueError, TypeError):
+                claim_path.unlink(missing_ok=True)
+                raise
+            try:
+                shutil.rmtree(quarantine)
+            except (OSError, ValueError, TypeError):
+                raise RunRepositoryLockError(
+                    f"运行 {run_id} 已认领并隔离，但清理失败；保留 {quarantine} 供重试: {claim_path}",
+                    run_id=run_id,
+                    operation="discard_run",
+                    commit_state="committed",
+                )
+            claim_path.unlink(missing_ok=True)
         return layout.run_id
 
     def read_config(self, run_id: str, *, verify: bool = True) -> Any:
@@ -468,6 +711,30 @@ class RunRepository:
             )
         return layout.run_directory / Path(*resolved_relative.split("/"))
 
+    def _create_run_coordinated(
+        self,
+        config: Mapping[str, Any],
+        *,
+        run_id: str,
+        software_version: str | None,
+        notes: str | None,
+        product_name: str | None,
+        now: datetime | None,
+    ) -> tuple[RunDirectoryLayout, RunManifest]:
+        layout = self.layout(run_id)
+        with self._coordinator.hold(
+            self.root, run_id, operation="create_run", manifest_path=layout.manifest_path
+        ):
+            self._assert_not_deleted(run_id)
+            return self._create_run(
+                config,
+                run_id=run_id,
+                software_version=software_version,
+                notes=notes,
+                product_name=product_name,
+                now=now,
+            )
+
     def _create_run(
         self,
         config: Mapping[str, Any],
@@ -506,6 +773,162 @@ class RunRepository:
             shutil.rmtree(layout.run_directory, ignore_errors=True)
             raise
         return layout, manifest
+
+    def recover_interrupted_deletions(self) -> tuple[str, ...]:
+        """显式续清本运行根遗留的删除/文件撤销认领，不按旧 run_id 删除新运行。"""
+        identity = run_lock_identity(self.root, "recovery")
+        recovered: list[str] = []
+        claim_paths = (
+            *(identity.control_directory / "deletions").glob("*.json"),
+            *(identity.control_directory / "discards").glob("*.json"),
+        )
+        for claim_path in sorted(claim_paths):
+            claim = read_json(claim_path)
+            if Path(claim.get("root", "")) != identity.root:
+                raise ValueError(f"运行认领根目录不匹配: {claim_path}")
+            quarantine = Path(claim["quarantine"])
+            if claim.get("protocol") == "pg01-run-deletion-v1":
+                if quarantine.parent != identity.control_directory / "runs":
+                    raise ValueError(f"删除隔离路径越界: {quarantine}")
+                if quarantine.exists():
+                    shutil.rmtree(quarantine)
+            elif claim.get("protocol") == "pg01-file-discard-v1":
+                if quarantine.parent != identity.control_directory / "discards":
+                    raise ValueError(f"文件撤销隔离路径越界: {quarantine}")
+                run_id = claim["run_id"]
+                layout = self.layout(run_id)
+                if not layout.run_directory.exists():
+                    if quarantine.exists():
+                        quarantine.unlink()
+                    claim_path.unlink(missing_ok=True)
+                    recovered.append(claim_path.stem)
+                    continue
+                with self._coordinator.hold(
+                    self.root, run_id, operation="recover-discard",
+                    manifest_path=layout.manifest_path,
+                ):
+                    target = self._resolve_reference_path(
+                        layout, claim["relative_path"]
+                    )
+                    latest = load_run_manifest(layout.manifest_path)
+                    registered = any(
+                        item.path == claim["relative_path"]
+                        for item in (*latest.inputs, *latest.outputs)
+                    )
+                    if registered and quarantine.exists() and not target.exists():
+                        quarantine.replace(target)
+                    elif quarantine.exists():
+                        quarantine.unlink()
+            else:
+                raise ValueError(f"未知运行认领协议: {claim_path}")
+            claim_path.unlink(missing_ok=True)
+            recovered.append(claim_path.stem)
+        return tuple(recovered)
+
+    def _deletion_claim_path(self, run_id: str) -> Path:
+        identity = run_lock_identity(self.root, run_id)
+        return identity.control_directory / "deletions" / f"{identity.digest}.json"
+
+    def _assert_not_deleted(self, run_id: str) -> None:
+        claim = self._deletion_claim_path(run_id)
+        if claim.exists():
+            raise RunRepositoryLockError(
+                f"运行 {run_id} 已认领删除，拒绝新的写入: {claim}",
+                run_id=run_id,
+                operation="write",
+                commit_state="not_committed",
+            )
+
+    def _quarantine_path(self, category: str, run_id: str) -> Path:
+        identity = run_lock_identity(self.root, run_id)
+        directory = identity.control_directory / category
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory / f"{identity.digest}-{uuid.uuid4().hex}"
+
+    def _ensure_not_in_mutation(self, run_id: str) -> None:
+        if getattr(_MUTATION_STATE, "depth", 0) > 0:
+            raise RecursiveManifestMutationError(
+                f"运行 {run_id} 的 mutation 回调不得递归调用任意仓储写入口",
+                run_id=run_id,
+                operation="mutate_manifest",
+                commit_state="not_committed",
+            )
+
+    @staticmethod
+    def _validate_mutation_invariants(before: RunManifest, after: RunManifest) -> None:
+        if (
+            after.run_id != before.run_id
+            or after.created_at != before.created_at
+            or after.schema_version != before.schema_version
+            or after.config != before.config
+        ):
+            raise ValueError("mutation 不得改变运行身份、创建时间、schema_version 或配置快照")
+        if before.status is not after.status:
+            allowed = RUN_STATUS_TRANSITIONS.get(before.status, frozenset())
+            if after.status not in allowed:
+                raise ValueError(
+                    f"运行 {before.run_id} 状态不允许从 {before.status.value} "
+                    f"转换到 {after.status.value}"
+                )
+        elif before.status in TERMINAL_RUN_STATUSES and after.error != before.error:
+            raise ValueError("mutation 不得改写运行终态错误")
+        if after.status is RunStatus.COMPLETED:
+            unfinished = [
+                name
+                for name, record in after.stages.items()
+                if record.status not in (StageStatus.COMPLETED, StageStatus.SKIPPED)
+            ]
+            if unfinished:
+                raise ValueError(
+                    f"运行 {before.run_id} 已完成但仍存在未完成阶段: {', '.join(unfinished)}"
+                )
+        if set(before.stages) != set(after.stages):
+            raise ValueError("mutation 不得增加或删除 manifest 阶段")
+        for name, previous in before.stages.items():
+            current = after.stages[name]
+            if previous.status is current.status:
+                if previous.status in TERMINAL_STAGE_STATUSES and current != previous:
+                    raise ValueError(
+                        f"运行 {before.run_id} 阶段 {name} 的终态记录不得改写"
+                    )
+                if previous.started_at is not None and current.started_at != previous.started_at:
+                    raise ValueError(f"运行 {before.run_id} 阶段 {name} 的开始时间不得改写")
+                continue
+            allowed = STAGE_STATUS_TRANSITIONS.get(previous.status, frozenset())
+            if current.status not in allowed:
+                raise ValueError(
+                    f"运行 {before.run_id} 阶段 {name} 状态不允许从 "
+                    f"{previous.status.value} 转换到 {current.status.value}"
+                )
+            if previous.started_at is not None and current.started_at != previous.started_at:
+                raise ValueError(f"运行 {before.run_id} 阶段 {name} 的开始时间不得改写")
+            if current.status in TERMINAL_STAGE_STATUSES and current.ended_at is None:
+                raise ValueError(f"运行 {before.run_id} 阶段 {name} 进入终态时必须登记结束时间")
+
+        previous_artifacts = {
+            (record.kind, record.source_result): record for record in before.artifacts
+        }
+        current_artifacts = {
+            (record.kind, record.source_result): record for record in after.artifacts
+        }
+        if not set(previous_artifacts).issubset(current_artifacts):
+            raise ValueError("mutation 不得删除已登记的产物记录")
+        for key, previous in previous_artifacts.items():
+            current = current_artifacts[key]
+            if previous.status is current.status:
+                if current != previous:
+                    raise ValueError(
+                        f"运行 {before.run_id} 产物 {key[0].value} 同状态记录不得改写"
+                    )
+                continue
+            allowed = ARTIFACT_STATUS_TRANSITIONS.get(previous.status, frozenset())
+            if current.status not in allowed:
+                raise ValueError(
+                    f"运行 {before.run_id} 产物 {key[0].value} 状态不允许从 "
+                    f"{previous.status.value} 转换到 {current.status.value}"
+                )
+            if previous.created_at is not None and current.created_at != previous.created_at:
+                raise ValueError(f"运行 {before.run_id} 产物 {key[0].value} 的创建时间不得改写")
 
     @staticmethod
     def _classify(relative_path: str) -> str:

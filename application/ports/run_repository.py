@@ -11,9 +11,85 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol
 
-from domain.run.models import ArtifactRecord, FileReference, RunManifest
+from domain.run.models import ArtifactRecord, FileReference, RunManifest, RunStatus
+
+
+ManifestMutation = Callable[[RunManifest], RunManifest]
+
+
+class RunRepositoryError(RuntimeError):
+    """运行仓储提交失败的基类；保留历史 ``RuntimeError`` 捕获方式。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        run_id: str | None = None,
+        operation: str | None = None,
+        manifest_summary: Mapping[str, Any] | None = None,
+        commit_state: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.run_id = run_id
+        self.operation = operation
+        self.manifest_summary = dict(manifest_summary or {})
+        self.commit_state = commit_state
+
+
+class RunRepositoryBusyError(RunRepositoryError, TimeoutError):
+    """运行级协调在限定时间内未能取得，属于可诊断的繁忙/冲突。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        run_id: str,
+        operation: str,
+        timeout_seconds: float,
+        manifest_summary: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            run_id=run_id,
+            operation=operation,
+            manifest_summary=manifest_summary,
+            commit_state="not_committed",
+        )
+        self.timeout_seconds = timeout_seconds
+
+
+class RunRepositoryLockError(RunRepositoryError):
+    """运行级协调不可用或释放失败；不会静默退化为无锁。"""
+
+
+class RunManifestConflictError(RunRepositoryError):
+    """调用方基于的 manifest 基线已过期，不能覆盖最新提交。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        run_id: str,
+        operation: str,
+        manifest_summary: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            run_id=run_id,
+            operation=operation,
+            manifest_summary=manifest_summary,
+            commit_state="not_committed",
+        )
+
+
+class RunManifestBaselineError(RunRepositoryError):
+    """旧整文档写入口没有实际读取基线，不能安全地与 mutation 写者混跑。"""
+
+
+class RecursiveManifestMutationError(RunRepositoryError):
+    """mutation 回调不得递归调用仓储写入口。"""
 
 
 class RunLayout(Protocol):
@@ -51,9 +127,37 @@ class RunRepositoryPort(Protocol):
         """读取并校验指定运行的 manifest。"""
 
     def update_manifest(
-        self, run_id: str, manifest: RunManifest, *, now: datetime | None = None
+        self,
+        run_id: str,
+        manifest: RunManifest,
+        *,
+        now: datetime | None = None,
+        baseline: RunManifest | None = None,
+        operation: str = "update_manifest",
+        timeout: float | None = None,
     ) -> RunManifest:
-        """原子写回 manifest；不隐式创建运行目录。"""
+        """携带实际读取基线原子写回 manifest；不隐式创建运行目录。
+
+        ``baseline`` 必须显式提供调用方实际读取的文档。省略时只允许与磁盘最新值
+        完全相同的幂等写；不再使用线程缓存猜测快照来源。
+        """
+
+    def mutate_manifest(
+        self,
+        run_id: str,
+        mutation: ManifestMutation,
+        *,
+        operation: str,
+        expected_status: RunStatus | None = None,
+        now: datetime | None = None,
+        timeout: float | None = None,
+    ) -> RunManifest:
+        """在运行级协调区内重读、校验、执行纯内存 mutation 并原子提交。
+
+        ``mutation`` 只接收最新 manifest，必须返回同运行的 ``RunManifest``；
+        回调内禁止慢 I/O、硬件访问和递归仓储写入。``expected_status`` 用于在
+        提交前显式拒绝状态冲突，不允许基于旧快照覆盖最新状态。
+        """
 
     def read_config(self, run_id: str, *, verify: bool = True) -> Any:
         """按 manifest 登记的校验值读取运行配置快照。"""
@@ -94,10 +198,14 @@ class RunRepositoryPort(Protocol):
         按无操作处理并返回规范化后的相对路径。
         """
 
-    def discard_run(self, run_id: str) -> str:
+    def discard_run(
+        self, run_id: str, *, expected_manifest: RunManifest | None = None
+    ) -> str:
         """撤销整个运行目录，用于创建失败后的补偿清理。
 
         只删除 ``run_id`` 对应的运行目录，不触碰其他运行、全局配置或兼容结果。
+        ``expected_manifest`` 是调用方业务复核所用的实际基线；仓储在锁内重读并比较，
+        过期即拒绝删除。删除先认领再隔离，清理失败保留可恢复控制记录。
         运行目录不存在时按幂等无操作处理；``run_id`` 不合法（例如包含路径穿越
         片段）或目标路径不是目录（普通文件、符号链接）时拒绝执行并抛出异常，
         避免误删运行根目录之外或非本仓储创建的内容。
@@ -125,4 +233,14 @@ class RunRepositoryPort(Protocol):
         """列出运行根目录下的运行标识。"""
 
 
-__all__ = ["RunLayout", "RunRepositoryPort"]
+__all__ = [
+    "ManifestMutation",
+    "RecursiveManifestMutationError",
+    "RunLayout",
+    "RunManifestBaselineError",
+    "RunManifestConflictError",
+    "RunRepositoryBusyError",
+    "RunRepositoryError",
+    "RunRepositoryLockError",
+    "RunRepositoryPort",
+]

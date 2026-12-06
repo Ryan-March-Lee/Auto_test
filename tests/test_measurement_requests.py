@@ -84,7 +84,7 @@ class _VerifiedContractRepository:
     """组合层测试用的最小运行契约仓储替身：校验能力完整，返回固定快照内容。
 
     运行契约仓储必须具备 ``read_config`` / ``read_run_json`` / ``load_manifest`` /
-    ``verify_file``，否则组合层会拒绝继续；归档服务还要求 ``update_manifest`` 与
+    ``verify_file``，否则组合层会拒绝继续；归档服务还要求 ``mutate_manifest`` 与
     ``verify_artifact`` 可调用。这里只用于验证组合层在快照可用时能正常组装，因此直接
     返回已校验的内容而不触碰磁盘。
     """
@@ -104,7 +104,7 @@ class _VerifiedContractRepository:
     def load_manifest(self, run_id):
         raise AssertionError("该替身不通过 manifest 读取硬件快照")
 
-    def update_manifest(self, run_id, manifest, *, now=None):
+    def mutate_manifest(self, run_id, mutation, *, operation, now=None):
         raise AssertionError("该替身不写回 manifest；本测试只验证组装")
 
     def verify_file(self, run_id, reference):

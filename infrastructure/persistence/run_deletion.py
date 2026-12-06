@@ -54,16 +54,15 @@ class FileRunDeletion:
         ):
             raise ValueError(f"运行目录是符号链接或越出运行根目录，拒绝删除: {run_id}")
         manifest = self._manifest_or_none(run_id)
-        if manifest is not None and manifest.status is RunStatus.RUNNING:
+        if manifest is None:
+            raise ValueError(f"运行 {run_id} 的 manifest 缺失或损坏，拒绝删除")
+        if manifest.status is RunStatus.RUNNING:
             raise ValueError(f"运行 {run_id} 正在进行中，不能删除")
-        self.runs.discard_run(run_id)
+        self.runs.discard_run(run_id, expected_manifest=manifest)
 
     def _manifest_or_none(self, run_id: str) -> RunManifest | None:
-        """读取 manifest 做删除前复核；缺失或损坏的运行目录仍允许删除。"""
-        try:
-            return self.runs.load_manifest(run_id)
-        except (OSError, ValueError):
-            return None
+        """读取 manifest 做删除前复核；任何读取失败都拒绝删除。"""
+        return self.runs.load_manifest(run_id)
 
 
 __all__ = ["FileRunDeletion"]

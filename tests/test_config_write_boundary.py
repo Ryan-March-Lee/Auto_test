@@ -169,6 +169,14 @@ JSON_WRITE_SITES = {
         "运行阶段结果 JSON",
         CATEGORY_OTHER_JSON,
     ),
+    ("infrastructure/persistence/run_repository.py", "RunRepository.discard_run"): (
+        "运行根外的删除认领控制记录，不是用户配置或运行 manifest",
+        CATEGORY_OTHER_JSON,
+    ),
+    ("infrastructure/persistence/run_repository.py", "RunRepository.discard_file"): (
+        "运行根外的单文件撤销认领控制记录，不是用户配置或运行 manifest",
+        CATEGORY_OTHER_JSON,
+    ),
     (
         "infrastructure/persistence/stage_result_repository.py",
         "FileStageResultRepository._write_new_json",

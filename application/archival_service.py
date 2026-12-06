@@ -65,7 +65,7 @@ from application.ports.result_artifacts import (
     GeneratedArtifact,
     ResultArtifactGeneratorPort,
 )
-from application.ports.run_repository import RunRepositoryPort
+from application.ports.run_repository import RunRepositoryError, RunRepositoryPort
 from domain.run.models import (
     AMPLIFIER_RESULT_PATH,
     STAGE_AMPLIFIER,
@@ -117,7 +117,7 @@ class ResultArchivalService:
         generator: ResultArtifactGeneratorPort | None = None,
     ) -> None:
         # verify_artifact 是必需能力：复用已完成产物前必须确认文件仍与登记一致。
-        for name in ("load_manifest", "update_manifest", "verify_artifact"):
+        for name in ("load_manifest", "mutate_manifest", "verify_artifact"):
             if not callable(getattr(runs, name, None)):
                 raise TypeError(f"归档服务需要运行仓储提供 {name}()")
         if generator is not None and not callable(getattr(generator, "generate", None)):
@@ -280,7 +280,8 @@ class ResultArchivalService:
                 continue
             if record.status is ArtifactStatus.FAILED:
                 manifest = self._commit(
-                    manifest.retry_artifact(
+                    run_id,
+                    lambda current: current.retry_artifact(
                         kind, source_result=formal_result, now=now
                     ),
                     now=now,
@@ -294,7 +295,9 @@ class ResultArchivalService:
                 now=now,
             )
             manifest = self._commit(
-                manifest.with_artifact(updated, now=now), now=now
+                manifest.run_id,
+                lambda current: current.with_artifact(updated, now=now),
+                now=now,
             )
             if updated.status is ArtifactStatus.COMPLETED:
                 repaired.append(kind)
@@ -522,7 +525,8 @@ class ResultArchivalService:
                     )
                     continue
                 manifest = self._commit(
-                    manifest.retry_artifact(
+                    manifest.run_id,
+                    lambda current: current.retry_artifact(
                         kind, source_result=source_result, now=now
                     ),
                     now=now,
@@ -530,7 +534,8 @@ class ResultArchivalService:
                 continue
             if existing is None:
                 manifest = self._commit(
-                    manifest.with_artifact(
+                    manifest.run_id,
+                    lambda current: current.with_artifact(
                         ArtifactRecord(
                             kind=kind,
                             status=ArtifactStatus.PENDING,
@@ -570,7 +575,8 @@ class ResultArchivalService:
         """登记“该阶段没有交付产物”，并拒绝把已生成/已失败的产物改判为不适用。"""
         if existing is None:
             return self._commit(
-                manifest.with_artifact(
+                manifest.run_id,
+                lambda current: current.with_artifact(
                     ArtifactRecord(
                         kind=kind,
                         status=ArtifactStatus.NOT_APPLICABLE,
@@ -585,7 +591,8 @@ class ResultArchivalService:
             return manifest
         if existing.status is ArtifactStatus.PENDING:
             return self._commit(
-                manifest.with_artifact(
+                manifest.run_id,
+                lambda current: current.with_artifact(
                     existing.transition_to(ArtifactStatus.NOT_APPLICABLE, now=now),
                     now=now,
                 ),
@@ -620,7 +627,9 @@ class ResultArchivalService:
                 now=now,
             )
             manifest = self._commit(
-                manifest.with_artifact(updated, now=now), now=now
+                manifest.run_id,
+                lambda current: current.with_artifact(updated, now=now),
+                now=now,
             )
         return manifest
 
@@ -685,9 +694,13 @@ class ResultArchivalService:
                 ArtifactStatus.FAILED, error=reason, now=now
             )
 
-    def _commit(self, manifest: RunManifest, *, now: datetime | None) -> RunManifest:
-        """原子写回 manifest；写失败直接抛出，不把归档错误吞成成功。"""
-        return self.runs.update_manifest(manifest.run_id, manifest, now=now)
+    def _commit(
+        self, run_id: str, mutation, *, now: datetime | None
+    ) -> RunManifest:
+        """在最新 manifest 上执行纯内存变更并原子提交。"""
+        return self.runs.mutate_manifest(
+            run_id, mutation, operation="archive", now=now
+        )
 
 
 # -- 阶段完成边界的调用入口 -------------------------------------------------
@@ -713,8 +726,8 @@ def archive_completed_stage(
         return None
     try:
         return service.archive(ArchivalRequest(run_id=run_id, stage=stage))
-    except (OSError, ValueError) as error:
-        # ArchivalRequestError 是 ValueError 子类，manifest 写回失败是 OSError。
+    except (OSError, ValueError, RunRepositoryError) as error:
+        # 仓储冲突/忙/锁失败与既有可预期写失败一样，不得改变已完成测量的结论。
         logger.error(
             "阶段完成后的自动归档失败: run=%s stage=%s error=%s",
             run_id,

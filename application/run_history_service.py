@@ -55,6 +55,7 @@ from application.ports.gui_data_service import (
     RunLocationPort,
 )
 from application.ports.result_artifacts import ArtifactGenerationError
+from application.ports.run_repository import RunRepositoryError
 from application.ports.stage_result_repository import measurement_stage_for_type
 from domain.run.models import ArtifactKind, RunStatus
 
@@ -108,7 +109,7 @@ class RunHistoryService:
         """返回历史运行摘要；读取失败按请求错误上报，不返回半份列表。"""
         try:
             summaries = self.statuses.list_run_summaries()
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RunRepositoryError) as error:
             raise RunHistoryRequestError(f"无法读取历史运行列表: {error}") from error
         return tuple(summaries)
 
@@ -133,7 +134,7 @@ class RunHistoryService:
                 ArchivalRequest(run_id=summary.run_id, stage=stage),
                 retry_failed=True,
             )
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RunRepositoryError) as error:
             # ArchivalRequestError 是 ValueError；manifest 写回失败是 OSError。这里只把
             # 可预期的归档失败转成历史请求错误，正式结果与 manifest 保持原样。
             raise RunHistoryRequestError(
@@ -156,7 +157,7 @@ class RunHistoryService:
             raise RunHistoryRequestError("归档服务不支持补生成交付产物")
         try:
             return repair(summary.run_id)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RunRepositoryError) as error:
             raise RunHistoryRequestError(
                 f"运行 {summary.run_id} 的交付产物补生成失败: {error}"
             ) from error
@@ -190,7 +191,7 @@ class RunHistoryService:
                 continue
             try:
                 self.deletions.delete_run(run_id)
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError, RunRepositoryError) as error:
                 logger.warning("删除历史运行 %s 失败: %s", run_id, error)
                 failures.append(
                     RunDeletionFailure(run_id, f"删除运行目录失败: {error}")
@@ -223,7 +224,7 @@ class RunHistoryService:
             target = self.locations.artifact_location(
                 summary.run_id, kind, source_result=source_result
             )
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RunRepositoryError) as error:
             raise RunHistoryRequestError(
                 f"运行 {summary.run_id} 的{kind.value}产物位置不可用: {error}"
             ) from error
@@ -255,7 +256,7 @@ class RunHistoryService:
             )
         try:
             rows = self.results.list_results()
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RunRepositoryError) as error:
             raise RunHistoryRequestError(f"无法读取历史结果列表: {error}") from error
         row = next((item for item in rows if item.result_id == result_id), None)
         if row is None:
@@ -270,7 +271,7 @@ class RunHistoryService:
             )
         try:
             loaded = self.results.load(result_id)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RunRepositoryError) as error:
             return ResultReportLocation(
                 result_id,
                 ResultReportState.UNAVAILABLE,
@@ -316,7 +317,7 @@ class RunHistoryService:
                 ArtifactKind.REPORT,
                 source_result=row.source_result,
             )
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RunRepositoryError) as error:
             return ResultReportLocation(
                 result_id,
                 ResultReportState.UNAVAILABLE,

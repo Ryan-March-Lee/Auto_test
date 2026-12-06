@@ -20,12 +20,17 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-from application.archival_service import ArchivalRequestError, ResultArchivalService
+from application.archival_service import (
+    ArchivalRequestError,
+    ResultArchivalService,
+    archive_completed_stage,
+)
 from application.dto.archival import (
     ArchivalRequest,
     ArchivalStatus,
     ArchivalTestStatus,
 )
+from application.ports.run_repository import RunRepositoryLockError
 from application.ports.result_artifacts import (
     ArtifactGenerationError,
     ArtifactGenerationRequest,
@@ -85,6 +90,16 @@ class InMemoryRunRepository:
         if run_id != self.manifest.run_id:
             raise FileNotFoundError(f"运行不存在: {run_id}")
         return self.manifest
+
+    def mutate_manifest(self, run_id, mutation, *, operation, now=None, **kwargs):
+        if self.fail_update is not None:
+            raise self.fail_update
+        if run_id != self.manifest.run_id:
+            raise ValueError("run_id 不一致")
+        manifest = mutation(self.manifest)
+        self.updates.append(manifest)
+        self.manifest = manifest
+        return manifest
 
     def update_manifest(self, run_id, manifest, *, now=None):
         if self.fail_update is not None:
@@ -337,6 +352,16 @@ class ArchiveRequestRejectionTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             ResultArchivalService(runs=self.repository, generator=object())
 
+    def test_archive_boundary_maps_repository_lock_failure_without_changing_measurement(self):
+        repository = InMemoryRunRepository(_amplifier_manifest())
+        repository.fail_update = RunRepositoryLockError(
+            "lock unavailable", run_id=RUN_ID, operation="archive", commit_state="unknown"
+        )
+        service = ResultArchivalService(runs=repository)
+        self.assertIsNone(
+            archive_completed_stage(service, run_id=RUN_ID, stage=STAGE_AMPLIFIER)
+        )
+
     def test_service_requires_artifact_verification_capability(self):
         """复用已完成产物前要复核文件，因此仓储缺少 verify_artifact() 时直接拒绝。"""
 
@@ -344,8 +369,8 @@ class ArchiveRequestRejectionTests(unittest.TestCase):
             def load_manifest(self, run_id):  # pragma: no cover - 构造阶段即失败
                 raise AssertionError
 
-            def update_manifest(self, run_id, manifest, *, now=None):
-                raise AssertionError  # pragma: no cover - 构造阶段即失败
+            def mutate_manifest(self, run_id, mutation, *, operation, now=None):
+                raise AssertionError
 
         with self.assertRaisesRegex(TypeError, "verify_artifact"):
             ResultArchivalService(runs=_ManifestOnlyRepository())

@@ -209,16 +209,16 @@ class ManifestWriteTests(unittest.TestCase):
             repository = RunRepository(Path(directory))
             layout, _ = repository.create_run(CONFIG, run_id=RUN_ID, now=CREATED_AT)
             before = layout.manifest_path.read_text(encoding="utf-8")
-            running = repository.load_manifest(RUN_ID).with_status(
-                RunStatus.RUNNING, now=STARTED_AT
-            )
+            running = repository.load_manifest(RUN_ID)
+            baseline = running
+            running = running.with_status(RunStatus.RUNNING, now=STARTED_AT)
 
             with patch(
                 "infrastructure.filesystem.atomic_json.os.replace",
                 side_effect=OSError("替换失败"),
             ):
                 with self.assertRaises(OSError):
-                    repository.update_manifest(RUN_ID, running)
+                    repository.update_manifest(RUN_ID, running, baseline=baseline)
 
             self.assertEqual(layout.manifest_path.read_text(encoding="utf-8"), before)
             self.assertEqual(list(layout.run_directory.glob(".*.tmp")), [])
@@ -252,19 +252,21 @@ class ManifestWriteTests(unittest.TestCase):
                 RUN_ID, cable_loss_file, stage=STAGE_CABLE_LOSS, now=STARTED_AT
             )
 
+            baseline = repository.load_manifest(RUN_ID)
             running = (
-                repository.load_manifest(RUN_ID)
+                baseline
                 .with_status(RunStatus.RUNNING, now=STARTED_AT)
                 .transition_stage(STAGE_CABLE_LOSS, StageStatus.RUNNING, now=STARTED_AT)
             )
-            repository.update_manifest(RUN_ID, running, now=STARTED_AT)
-            completed = repository.load_manifest(RUN_ID).transition_stage(
+            repository.update_manifest(RUN_ID, running, baseline=baseline, now=STARTED_AT)
+            baseline = repository.load_manifest(RUN_ID)
+            completed = baseline.transition_stage(
                 STAGE_CABLE_LOSS,
                 StageStatus.COMPLETED,
                 now=FINISHED_AT,
                 result=CABLE_LOSS_INPUT_PATH,
             )
-            repository.update_manifest(RUN_ID, completed, now=FINISHED_AT)
+            repository.update_manifest(RUN_ID, completed, baseline=baseline, now=FINISHED_AT)
 
             loaded = repository.load_manifest(RUN_ID)
             self.assertEqual(loaded.status, RunStatus.RUNNING)

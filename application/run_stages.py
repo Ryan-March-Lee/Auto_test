@@ -241,16 +241,18 @@ class RunStageRecorder:
         已进入终态的阶段不能被重新开始；运行本身进入 ``completed`` / ``failed`` /
         ``cancelled`` 终态后也不允许再开始新阶段，避免终态运行被跑出新结果。
         """
-        manifest = self.repository.load_manifest(self.run_id)
-        reason = stage_start_block_reason(manifest, stage)
-        if reason:
-            raise ValueError(reason)
-        record = manifest.stage(stage)
-        if record.status is StageStatus.RUNNING:
-            return manifest
-        manifest = self._mark_run_running(manifest, now=now)
-        manifest = manifest.transition_stage(stage, StageStatus.RUNNING, now=now)
-        return self.repository.update_manifest(self.run_id, manifest, now=now)
+        def start(manifest: RunManifest) -> RunManifest:
+            reason = stage_start_block_reason(manifest, stage)
+            if reason:
+                raise ValueError(reason)
+            if manifest.stage(stage).status is StageStatus.RUNNING:
+                return manifest
+            manifest = self._mark_run_running(manifest, now=now)
+            return manifest.transition_stage(stage, StageStatus.RUNNING, now=now)
+
+        return self.repository.mutate_manifest(
+            self.run_id, start, operation=f"start:{stage}", now=now
+        )
 
     def complete(
         self,
@@ -283,9 +285,15 @@ class RunStageRecorder:
         if path is None:
             raise ValueError(_MISSING_RESULT_PATH.format(stage=stage))
         if record.status is StageStatus.PENDING:
-            manifest = self._mark_run_running(manifest, now=now)
-            manifest = manifest.transition_stage(stage, StageStatus.RUNNING, now=now)
-            self.repository.update_manifest(self.run_id, manifest, now=now)
+            def begin(manifest: RunManifest) -> RunManifest:
+                if manifest.stage(stage).status is not StageStatus.PENDING:
+                    raise ValueError(f"阶段 {stage} 已变更，不能重复启动")
+                manifest = self._mark_run_running(manifest, now=now)
+                return manifest.transition_stage(stage, StageStatus.RUNNING, now=now)
+
+            self.repository.mutate_manifest(
+                self.run_id, begin, operation=f"begin:{stage}", now=now
+            )
 
         written: list[str] = []
         try:
@@ -310,11 +318,25 @@ class RunStageRecorder:
                     description=description,
                     now=now,
                 )
-            manifest = self.repository.load_manifest(self.run_id)
-            manifest = manifest.transition_stage(
-                stage, StageStatus.COMPLETED, result=reference.path, note=note, now=now
+            def finish(current: RunManifest) -> RunManifest:
+                record = current.stage(stage)
+                if record.status in TERMINAL_STAGE_STATUSES:
+                    raise ValueError(f"阶段 {stage} 已处于终态，不能重复完成")
+                if record.status is not StageStatus.RUNNING:
+                    raise ValueError(f"阶段 {stage} 尚未启动，不能完成")
+                registered = (*current.inputs, *current.outputs)
+                if any(
+                    not any(item.path == path for item in registered)
+                    for path in written
+                ):
+                    raise ValueError(f"阶段 {stage} 的结果文件尚未全部登记")
+                return current.transition_stage(
+                    stage, StageStatus.COMPLETED, result=reference.path, note=note, now=now
+                )
+
+            self.repository.mutate_manifest(
+                self.run_id, finish, operation=f"complete:{stage}", now=now
             )
-            self.repository.update_manifest(self.run_id, manifest, now=now)
         except Exception:
             # 提交失败必须回滚本次写入，避免留下“看起来完整”的阶段结果。
             for written_path in written:
@@ -607,16 +629,19 @@ class RunStageRecorder:
         ``failed`` / ``cancelled`` 等状态不能被静默改成“已跳过”，否则会把未完成或
         已失败的阶段伪装成正常跳过；调用方应改用对应的完成/失败/取消路径。
         """
-        manifest = self.repository.load_manifest(self.run_id)
-        record = manifest.stage(stage)
-        if record.status is StageStatus.SKIPPED:
-            return manifest
-        if record.status is not StageStatus.PENDING:
-            raise ValueError(
-                f"阶段 {stage} 当前状态为 {record.status.value}，不能标记为 skipped"
-            )
-        manifest = manifest.transition_stage(stage, StageStatus.SKIPPED, note=note, now=now)
-        return self.repository.update_manifest(self.run_id, manifest, now=now)
+        def skip(manifest: RunManifest) -> RunManifest:
+            record = manifest.stage(stage)
+            if record.status is StageStatus.SKIPPED:
+                return manifest
+            if record.status is not StageStatus.PENDING:
+                raise ValueError(
+                    f"阶段 {stage} 当前状态为 {record.status.value}，不能标记为 skipped"
+                )
+            return manifest.transition_stage(stage, StageStatus.SKIPPED, note=note, now=now)
+
+        return self.repository.mutate_manifest(
+            self.run_id, skip, operation=f"skip:{stage}", now=now
+        )
 
     def complete_run(self, *, now: datetime | None = None) -> RunManifest:
         """把运行级状态收敛为 ``completed``。
@@ -631,23 +656,26 @@ class RunStageRecorder:
         - ``failed`` / ``cancelled`` 运行不允许被静默改成完成，交由运行状态转换
           规则拒绝。
         """
-        manifest = self.repository.load_manifest(self.run_id)
-        if manifest.status is RunStatus.COMPLETED:
-            return manifest
-        unfinished = [
-            name
-            for name, record in manifest.stages.items()
-            if record.status not in (StageStatus.COMPLETED, StageStatus.SKIPPED)
-        ]
-        if unfinished:
-            raise ValueError(
-                f"运行 {self.run_id} 仍有未完成的阶段，不能标记为 completed: "
-                + ", ".join(f"{name}={manifest.stage(name).status.value}" for name in unfinished)
-            )
-        if manifest.status in (RunStatus.CREATED, RunStatus.INTERRUPTED):
-            manifest = manifest.with_status(RunStatus.RUNNING, now=now)
-        manifest = manifest.with_status(RunStatus.COMPLETED, now=now)
-        return self.repository.update_manifest(self.run_id, manifest, now=now)
+        def complete(manifest: RunManifest) -> RunManifest:
+            if manifest.status is RunStatus.COMPLETED:
+                return manifest
+            unfinished = [
+                name
+                for name, record in manifest.stages.items()
+                if record.status not in (StageStatus.COMPLETED, StageStatus.SKIPPED)
+            ]
+            if unfinished:
+                raise ValueError(
+                    f"运行 {self.run_id} 仍有未完成的阶段，不能标记为 completed: "
+                    + ", ".join(f"{name}={manifest.stage(name).status.value}" for name in unfinished)
+                )
+            if manifest.status in (RunStatus.CREATED, RunStatus.INTERRUPTED):
+                manifest = manifest.with_status(RunStatus.RUNNING, now=now)
+            return manifest.with_status(RunStatus.COMPLETED, now=now)
+
+        return self.repository.mutate_manifest(
+            self.run_id, complete, operation="complete_run", now=now
+        )
 
     def fail(self, stage: str, error: str, *, now: datetime | None = None) -> RunManifest:
         """把阶段标记为 ``failed``，并把运行级状态同步收敛为 ``failed``。
@@ -662,17 +690,33 @@ class RunStageRecorder:
         if record.status in TERMINAL_STAGE_STATUSES:
             return manifest
         if record.status is StageStatus.PENDING:
-            # 失败也要保持运行级状态一致：出现非 pending 阶段即视为运行已开始。
-            manifest = self._mark_run_running(manifest, now=now)
-            manifest = manifest.transition_stage(stage, StageStatus.RUNNING, now=now)
-            self.repository.update_manifest(self.run_id, manifest, now=now)
-        self._discard_stage_result(stage)
-        manifest = self.repository.load_manifest(self.run_id)
-        manifest = manifest.transition_stage(
-            stage, StageStatus.FAILED, error=str(error) or "阶段失败", now=now
+            def begin(manifest: RunManifest) -> RunManifest:
+                if manifest.stage(stage).status is not StageStatus.PENDING:
+                    raise ValueError(f"阶段 {stage} 已变更，不能重复登记失败")
+                manifest = self._mark_run_running(manifest, now=now)
+                return manifest.transition_stage(stage, StageStatus.RUNNING, now=now)
+
+            self.repository.mutate_manifest(
+                self.run_id, begin, operation=f"fail-begin:{stage}", now=now
+            )
+        def fail(current: RunManifest) -> RunManifest:
+            if current.stage(stage).status in TERMINAL_STAGE_STATUSES:
+                return current
+            return self._set_run_terminal(
+                current.transition_stage(
+                    stage, StageStatus.FAILED, error=str(error) or "阶段失败", now=now
+                ),
+                RunStatus.FAILED,
+                now=now,
+            )
+
+        failed = self.repository.mutate_manifest(
+            self.run_id, fail, operation=f"fail:{stage}", now=now
         )
-        manifest = self._set_run_terminal(manifest, RunStatus.FAILED, now=now)
-        return self.repository.update_manifest(self.run_id, manifest, now=now)
+        if failed.stage(stage).status is StageStatus.FAILED:
+            self._discard_stage_result(stage)
+            return self.repository.load_manifest(self.run_id)
+        return failed
 
     def cancel(self, stage: str, reason: str | None = None, *, now: datetime | None = None) -> RunManifest:
         """把未完成的阶段标记为 ``cancelled`` 并清理未提交结果，运行级同步为 ``cancelled``。
@@ -685,11 +729,22 @@ class RunStageRecorder:
         if record.status in TERMINAL_STAGE_STATUSES:
             return manifest
         note = reason if reason is not None else "阶段已取消"
-        self._discard_stage_result(stage)
-        manifest = self.repository.load_manifest(self.run_id)
-        manifest = manifest.transition_stage(stage, StageStatus.CANCELLED, note=note, now=now)
-        manifest = self._set_run_terminal(manifest, RunStatus.CANCELLED, now=now)
-        return self.repository.update_manifest(self.run_id, manifest, now=now)
+        def cancel(current: RunManifest) -> RunManifest:
+            if current.stage(stage).status in TERMINAL_STAGE_STATUSES:
+                return current
+            return self._set_run_terminal(
+                current.transition_stage(stage, StageStatus.CANCELLED, note=note, now=now),
+                RunStatus.CANCELLED,
+                now=now,
+            )
+
+        cancelled = self.repository.mutate_manifest(
+            self.run_id, cancel, operation=f"cancel:{stage}", now=now
+        )
+        if cancelled.stage(stage).status is StageStatus.CANCELLED:
+            self._discard_stage_result(stage)
+            return self.repository.load_manifest(self.run_id)
+        return cancelled
 
     # -- 内部工具 ---------------------------------------------------------
 

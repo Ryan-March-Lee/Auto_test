@@ -860,10 +860,9 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         prepared = window.coordinator.prepare_pending_run()
         self.assertIsNotNone(prepared)
         repository = RunRepository(paths=self.paths)
-        manifest = repository.load_manifest(prepared.run_id).with_status(
-            RunStatus.RUNNING
-        )
-        repository.update_manifest(prepared.run_id, manifest)
+        baseline = repository.load_manifest(prepared.run_id)
+        manifest = baseline.with_status(RunStatus.RUNNING)
+        repository.update_manifest(prepared.run_id, manifest, baseline=baseline)
 
         self.assertFalse(window.coordinator.abandon_pending_run())
 

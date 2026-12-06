@@ -146,10 +146,15 @@ class _FailingCommitRepository:
     def __getattr__(self, name):
         return getattr(self.repository, name)
 
-    def update_manifest(self, run_id, manifest, *, now=None):
-        if manifest.stage("cable_loss").status is StageStatus.COMPLETED:
+    def mutate_manifest(self, run_id, mutation, *, operation, now=None, **kwargs):
+        if operation.startswith("complete:"):
             raise OSError("manifest commit failed")
-        return self.repository.update_manifest(run_id, manifest, now=now)
+        return self.repository.mutate_manifest(
+            run_id, mutation, operation=operation, now=now, **kwargs
+        )
+
+    def update_manifest(self, run_id, manifest, *, now=None, **kwargs):
+        return self.repository.update_manifest(run_id, manifest, now=now, **kwargs)
 
 
 class _UnwritableResultRepository:

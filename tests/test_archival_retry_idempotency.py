@@ -53,6 +53,7 @@ from domain.run.models import (
 )
 from infrastructure.logging.app_logging import reset_logging, setup_logging
 from infrastructure.persistence import artifact_generator as artifact_generator_module
+from infrastructure.persistence.run_directory import save_run_manifest
 from infrastructure.persistence.run_repository import RunRepository
 
 
@@ -242,7 +243,7 @@ class ExistingFormalResultTests(RunDirectoryFixture):
             now=CREATED_AT,
         )
         manifest = manifest.with_status(RunStatus.RUNNING, now=CREATED_AT)
-        self.runs.update_manifest(RUN_ID, manifest, now=CREATED_AT)
+        save_run_manifest(self.layout.manifest_path, manifest)
         self.runs.write_run_json(RUN_ID, AMPLIFIER_RESULT_PATH, {"run_id": RUN_ID})
         before = self._result_file().read_bytes()
 

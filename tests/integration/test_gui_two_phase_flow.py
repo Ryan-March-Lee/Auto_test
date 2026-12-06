@@ -409,7 +409,9 @@ class RunContractReopenTests(unittest.TestCase):
         self._create_run()
         manifest = self.repository.load_manifest(RUN_ID)
         self.repository.update_manifest(
-            RUN_ID, manifest.with_status(RunStatus.FAILED, error="硬件异常")
+            RUN_ID,
+            manifest.with_status(RunStatus.FAILED, error="硬件异常"),
+            baseline=manifest,
         )
 
         with self.assertRaises(RunNotResumable):
@@ -460,7 +462,7 @@ class RunContractReopenTests(unittest.TestCase):
     def test_deregistered_hardware_snapshot_cannot_be_used_for_connection(self):
         created, _config_path = self._create_run()
         manifest = self.repository.load_manifest(RUN_ID)
-        self.repository.update_manifest(RUN_ID, replace(manifest, inputs=()))
+        self.repository.update_manifest(RUN_ID, replace(manifest, inputs=()), baseline=manifest)
 
         # 文件仍在磁盘上，但 manifest 不再登记它：仍然必须拒绝连接。
         self.assertTrue(

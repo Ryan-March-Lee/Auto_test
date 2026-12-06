@@ -386,7 +386,7 @@ def discard_unstarted_run(
         return layout.run_id
     manifest = run_repository.load_manifest(run_id)
     _ensure_run_unstarted(manifest)
-    discarded = run_repository.discard_run(run_id)
+    discarded = run_repository.discard_run(run_id, expected_manifest=manifest)
     logger.info("已撤销未开始的运行 %s", run_id)
     return discarded
 

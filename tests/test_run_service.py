@@ -544,7 +544,7 @@ class CreateRunSnapshotTests(unittest.TestCase):
 
     def test_hardware_config_manifest_failure_discards_run(self):
         class _FailingManifestRepository(RunRepository):
-            def update_manifest(self, run_id, manifest, **kwargs):
+            def mutate_manifest(self, run_id, mutation, *, operation, **kwargs):
                 raise OSError("manifest write failed")
 
         repository = _FailingManifestRepository(self.root / "runs")
@@ -733,8 +733,9 @@ class RunSnapshotIsolationTests(unittest.TestCase):
 
     def test_offline_inspection_rejects_running_run_without_mutation(self):
         self._create(RUN_ID, start_power=-10.0, address="sim::sg-a")
-        manifest = self.repository.load_manifest(RUN_ID).with_status(RunStatus.RUNNING)
-        self.repository.update_manifest(RUN_ID, manifest)
+        baseline = self.repository.load_manifest(RUN_ID)
+        manifest = baseline.with_status(RunStatus.RUNNING)
+        self.repository.update_manifest(RUN_ID, manifest, baseline=baseline)
         before = (self.repository.root / RUN_ID / "manifest.json").read_bytes()
         result = inspect_run(self.repository, RUN_ID)
         self.assertFalse(result.resumable)
@@ -934,19 +935,42 @@ class DiscardUnstartedRunTests(unittest.TestCase):
         )
 
     def _mark_run_status(self, run_id: str, status: RunStatus) -> None:
-        manifest = self.repository.load_manifest(run_id).with_status(status)
-        self.repository.update_manifest(run_id, manifest)
+        baseline = self.repository.load_manifest(run_id)
+        manifest = baseline.with_status(status)
+        self.repository.update_manifest(run_id, manifest, baseline=baseline)
 
     def _mark_stage(self, run_id: str, status: StageStatus) -> None:
         manifest = self.repository.load_manifest(run_id)
+        baseline = manifest
         name = next(iter(manifest.stages))
         record = manifest.stage(name).transition_to(StageStatus.RUNNING)
         if status is StageStatus.COMPLETED:
             record = record.transition_to(
                 StageStatus.COMPLETED, result=default_stage_result_path(name)
             )
-        manifest = manifest.with_stage(record)
-        self.repository.update_manifest(run_id, manifest)
+        if status is StageStatus.RUNNING:
+            self.repository.mutate_manifest(
+                run_id,
+                lambda current: current.with_stage(record),
+                operation="fixture-stage",
+            )
+        else:
+            self.repository.mutate_manifest(
+                run_id,
+                lambda current: current.with_stage(
+                    current.stage(name).transition_to(StageStatus.RUNNING)
+                ),
+                operation="fixture-start",
+            )
+            self.repository.mutate_manifest(
+                run_id,
+                lambda current: current.with_stage(
+                    current.stage(name).transition_to(
+                        StageStatus.COMPLETED, result=default_stage_result_path(name)
+                    )
+                ),
+                operation="fixture-complete",
+            )
 
     def test_created_and_unstarted_run_is_discarded(self):
         snapshot = self._create()

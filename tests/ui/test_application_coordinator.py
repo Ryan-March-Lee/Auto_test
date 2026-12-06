@@ -162,7 +162,9 @@ class _RunRepository:
             raise FileNotFoundError(f"运行不存在: {run_id}")
         return manifest
 
-    def discard_run(self, run_id):
+    def discard_run(self, run_id, *, expected_manifest=None):
+        if expected_manifest is not None and expected_manifest != self.load_manifest(run_id):
+            raise ValueError("删除基线已过期")
         self.discarded.append(run_id)
         directory = self.root / run_id
         if directory.is_dir():

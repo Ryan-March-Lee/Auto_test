@@ -34,6 +34,8 @@ class CleanupStepStatus(str, Enum):
     PERFORMED = "performed"
     SKIPPED = "skipped"
     FAILED = "failed"
+    UNKNOWN = "unknown"
+    """无法从清理结果判定该步骤的状态；绝不代表已安全跳过。"""
 
 
 @dataclass(frozen=True)

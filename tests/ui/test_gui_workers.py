@@ -349,6 +349,20 @@ class GuiWorkerTests(unittest.TestCase):
         self.assertEqual(errors, ["应用用例构造失败: request assembly failed"])
         self.assertIsNone(worker.service)
 
+    def test_measurement_construction_failure_retains_unreleased_port(self):
+        port = object()
+        primary = RuntimeError("assembly failed")
+        primary.unreleased_port = port
+        cases = (CableLossWorker, DriverMappingWorker, AmplifierWorker)
+        for worker_type in cases:
+            with self.subTest(worker=worker_type.__name__):
+                worker = worker_type(
+                    prepared_run=self._contract_run(),
+                    measurement_factory=lambda *_args, **_kwargs: (_ for _ in ()).throw(primary),
+                )
+                worker.run()
+                self.assertIs(worker.unreleased_port, port)
+
     def test_measurement_construction_failure_does_not_close_injected_port(self):
         class _Port:
             def __init__(self):

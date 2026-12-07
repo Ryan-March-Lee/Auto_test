@@ -363,10 +363,20 @@ class PortMeasurementAdapter:
             return []
         errors = []
         if close_rf:
-            try:
-                self.session.set_rf_enabled(False, timeout_s=timeout_s)
-            except Exception as error:
-                errors.append(error)
+            # A previous resource-close attempt may have failed after RF was
+            # confirmed off. Let the managed session decide whether another OFF
+            # write is still required; legacy injected sessions keep the old
+            # explicit-shutdown behavior.
+            requires_rf_shutdown = (
+                self.session.requires_rf_shutdown_on_close()
+                if isinstance(self.session, ManagedInstrumentSession)
+                else True
+            )
+            if requires_rf_shutdown:
+                try:
+                    self.session.set_rf_enabled(False, timeout_s=timeout_s)
+                except Exception as error:
+                    errors.append(error)
         # 会话按全局上电顺序的逆序关闭所有“可能已上电”的通道（先 DUT、后驱放，
         # 组内再逆序）；不在这里重复遍历电源组，避免一次 close_all 里对同一通道
         # 发起两轮关断。会话关闭失败时保留通道记录，下一次 close_all 会重试。

@@ -14,6 +14,7 @@ import copy
 import itertools
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -194,6 +195,84 @@ def _coordinator(*, page=None, controller=None, service=None, **overrides):
 
 
 class PortCleanupContractTests(unittest.TestCase):
+    def test_measurement_worker_cleanup_failure_is_adopted_for_manual_retry(self):
+        port = _FlakyPort()
+        self.assertTrue(port.close_all(close_rf=True))
+        worker = SimpleNamespace(unreleased_port=port)
+        controller = MagicMock()
+        controller.current_worker = worker
+        coordinator = _coordinator(controller=controller)
+
+        coordinator._on_measurement_worker_error("应用用例构造失败")
+
+        self.assertIsNone(worker.unreleased_port)
+        self.assertTrue(coordinator.has_unreleased_ports())
+        self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+        self.assertTrue(coordinator.retry_unreleased_ports())
+        self.assertFalse(coordinator.has_unreleased_ports())
+        self.assertEqual(port.attempts, 2)
+
+    def test_real_worker_signal_chain_adopts_port_before_controller_cleanup(self):
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication
+
+        from presentation.qt.measurement_controller import MeasurementController
+        from presentation.qt.measurement_controller_contract import MeasurementCommand
+        from presentation.qt.workers import AmplifierWorker
+        from tests.contract_doubles import contract_run
+        from tests.support.qt_cleanup import flush_deferred_deletes
+
+        app = QApplication.instance() or QApplication([])
+        port = _FlakyPort()
+
+        def fail_construction(**_kwargs):
+            primary = RuntimeError("application construction failed")
+            primary.unreleased_port = port
+            raise primary
+
+        worker = AmplifierWorker(
+            prepared_run=contract_run(),
+            measurement_factory=fail_construction,
+        )
+        controller = MeasurementController(
+            {MeasurementKind.AMPLIFIER: lambda *_args, **_kwargs: worker},
+            lambda: "config.json",
+            measurement_port=port,
+        )
+        coordinator = _coordinator(controller=controller)
+        adoption_observed = []
+        controller.signals.thread_finished.connect(
+            lambda: adoption_observed.append(coordinator.has_unreleased_ports())
+        )
+        try:
+            self.assertTrue(
+                controller.start_amplifier(
+                    MeasurementCommand("config.json", contract_run())
+                )
+            )
+            deadline = time.monotonic() + 5.0
+            while controller.is_busy or not coordinator.has_unreleased_ports():
+                if time.monotonic() >= deadline:
+                    break
+                QTest.qWait(10)
+
+            self.assertFalse(controller.is_busy)
+            self.assertIsNone(controller.current_worker)
+            self.assertEqual(adoption_observed, [True])
+            self.assertEqual(coordinator.unreleased_port_count(), 1)
+            self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+            self.assertFalse(coordinator.retry_unreleased_ports())
+            self.assertTrue(coordinator.retry_unreleased_ports())
+            self.assertFalse(coordinator.has_unreleased_ports())
+            self.assertEqual(port.attempts, 2)
+        finally:
+            controller.shutdown(5000)
+            app.processEvents()
+            flush_deferred_deletes()
+
     def test_close_returns_structured_errors_for_unknown_close_result(self):
         class _Port:
             def close_all(self, *, close_rf=False):

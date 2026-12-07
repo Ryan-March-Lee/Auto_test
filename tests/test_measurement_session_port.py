@@ -114,6 +114,28 @@ class CleanupRecordTests(unittest.TestCase):
             [{"action": "power_supplies", "message": "power"}],
         )
 
+    def test_unknown_steps_are_serialized_without_claiming_safe_skip(self):
+        record = CleanupRecord(
+            rf_output=CleanupStepStatus.UNKNOWN,
+            power_supplies=CleanupStepStatus.UNKNOWN,
+            resources=CleanupStepStatus.UNKNOWN,
+            errors=("close result unavailable",),
+        )
+
+        self.assertFalse(record.succeeded)
+        self.assertEqual(
+            record.to_dict()["rf_output"],
+            "unknown",
+        )
+        self.assertEqual(
+            record.to_dict()["power_supplies"],
+            "unknown",
+        )
+        self.assertEqual(
+            record.to_dict()["resources"],
+            "unknown",
+        )
+
     def test_cleanup_error_carries_the_record_and_keeps_the_message_prefix(self):
         record = CleanupRecord(
             rf_output=CleanupStepStatus.PERFORMED,

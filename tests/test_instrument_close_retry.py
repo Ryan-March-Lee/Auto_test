@@ -6,6 +6,7 @@ from instrument.drivers import (
     SignalGeneratorDriver,
 )
 from instrument.ports import InstrumentState
+from instrument.measurement_adapter import PortMeasurementAdapter
 from instrument.session import ManagedInstrumentSession
 from instrument.transport import VisaScpiTransport
 
@@ -62,6 +63,31 @@ class InstrumentCloseRetryTests(unittest.TestCase):
         self.assertTrue(all(driver.closed for driver in drivers))
         self.assertEqual(session._attempted, [])
         self.assertEqual(session._connected, [])
+
+    def test_adapter_retry_reaches_failed_resource_without_stale_rf_error(self):
+        resources = [_Resource(fail_close=True), _Resource(), _Resource()]
+        drivers = [
+            SignalGeneratorDriver(VisaScpiTransport(resources[0])),
+            ScpiSpectrumAnalyzerDriver(VisaScpiTransport(resources[1])),
+            ScpiPowerSupplyDriver(VisaScpiTransport(resources[2])),
+        ]
+        session = ManagedInstrumentSession(*drivers)
+        adapter = PortMeasurementAdapter(session)
+        session.validate()
+        session.connect()
+        session.prepare(frequency_hz=1e9, bandwidth_hz=1e6)
+
+        self.assertTrue(session.requires_rf_shutdown_on_close())
+        self.assertTrue(adapter.close_all(close_rf=True))
+        self.assertEqual([resource.close_calls for resource in resources], [1, 1, 1])
+        self.assertFalse(session.requires_rf_shutdown_on_close())
+
+        resources[0].fail_close = False
+        self.assertFalse(session.requires_rf_shutdown_on_close())
+        self.assertEqual(adapter.close_all(close_rf=True), [])
+        self.assertEqual(adapter.close_all(close_rf=True), [])
+        self.assertEqual([resource.close_calls for resource in resources], [2, 1, 1])
+        self.assertIs(session.state, InstrumentState.CLEANED)
 
     def test_unknown_rf_state_with_disconnected_source_is_not_released(self):
         class UnknownSource:

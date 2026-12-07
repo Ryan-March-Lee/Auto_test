@@ -325,6 +325,19 @@ class ManagedInstrumentSession:
             raise ValueError(f"ordinary stop is invalid from {self.state.value}")
         self.close(emergency=emergency, timeout_s=timeout_s)
 
+    def requires_rf_shutdown_on_close(self) -> bool:
+        """Whether close must still confirm RF off through a live connection."""
+        if not self.can_disable_rf or self.signal_generator not in self._attempted:
+            return False
+        rf_state = getattr(self.signal_generator, "rf_enabled", None)
+        transport = getattr(self.signal_generator, "transport", None)
+        can_write = getattr(self.signal_generator, "connected", True) and not getattr(
+            transport, "_close_attempted", False
+        )
+        # A connected source gets an explicit OFF write for close_rf=True. Once
+        # RF is confirmed off and the transport is unusable, only release remains.
+        return can_write or rf_state is not False
+
     def close(self, *, emergency=False, timeout_s: float = 30.0) -> None:
         if self.state is InstrumentState.CLEANED:
             return
@@ -356,8 +369,7 @@ class ManagedInstrumentSession:
             return errors
 
         rf_off = None
-        if self.can_disable_rf and self.signal_generator in self._attempted:
-            rf_state = getattr(self.signal_generator, "rf_enabled", None)
+        if self.requires_rf_shutdown_on_close():
             transport = getattr(self.signal_generator, "transport", None)
             can_write = getattr(self.signal_generator, "connected", True) and not getattr(
                 transport, "_close_attempted", False
@@ -365,13 +377,12 @@ class ManagedInstrumentSession:
             # 连接仍可用时始终执行一次显式 RF 关闭（兼容 close_rf=True 的端口
             # 契约，并让故障注入/状态复核生效）；只有已确认 RF 关闭且连接不再
             # 可用时才能跳过。未知状态绝不能在断开连接后被当作安全。
-            if can_write or rf_state is not False:
-                def _confirm_rf_off() -> None:
-                    if not can_write:
-                        raise RuntimeError("信号源 RF 状态未知且连接已不可用，无法确认关闭")
-                    self.set_rf_enabled(False, timeout_s=timeout_s)
+            def _confirm_rf_off() -> None:
+                if not can_write:
+                    raise RuntimeError("信号源 RF 状态未知且连接已不可用，无法确认关闭")
+                self.set_rf_enabled(False, timeout_s=timeout_s)
 
-                rf_off = _confirm_rf_off
+            rf_off = _confirm_rf_off
         try:
             shutdown_instruments(
                 rf_off=rf_off,

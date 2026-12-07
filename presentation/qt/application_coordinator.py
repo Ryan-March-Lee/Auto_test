@@ -312,6 +312,15 @@ class ApplicationCoordinator:
         self.controller.signals.stage_start_failed.connect(
             self._on_stage_start_failed
         )
+        # Measurement construction may open a port and then fail. Its worker keeps
+        # an unconfirmed-close reference; adopt it before the controller drops the
+        # worker so the existing manual-cleanup/retry path remains the sole owner.
+        error_signal = getattr(self.controller.signals, "error", None)
+        if error_signal is not None:
+            error_signal.connect(self._on_measurement_worker_error)
+        thread_finished_signal = getattr(self.controller.signals, "thread_finished", None)
+        if thread_finished_signal is not None:
+            thread_finished_signal.connect(self._on_measurement_worker_thread_finished)
         self.realtime_buffer = RealtimeMeasurementBuffer()
         self._log = log
         self._warn = warn
@@ -1645,16 +1654,28 @@ class ApplicationCoordinator:
             "清理完成前不能开始测量或重新连接",
         )
 
+    def _on_measurement_worker_error(self, reason: str) -> None:
+        if self._adopt_worker_unreleased_port():
+            self._require_manual_cleanup(reason)
+
+    def _on_measurement_worker_thread_finished(self) -> None:
+        if self._adopt_worker_unreleased_port():
+            self._require_manual_cleanup("测量线程结束但仪器端口仍未确认关闭")
+
     def _adopt_worker_unreleased_port(self) -> bool:
-        """收管连接 worker 自行关闭未确认的端口；返回是否收管了新端口。"""
-        worker = self.instrument_worker
-        port = getattr(worker, "unreleased_port", None)
-        if port is None:
-            return False
-        self._remember_unreleased_port(port)
-        worker.unreleased_port = None
-        self._log("连接线程未能确认关闭仪器端口；已登记为未决清理")
-        return True
+        """收管 worker 自行关闭未确认的端口；返回是否收管了新端口。"""
+        adopted = False
+        workers = (self.instrument_worker, getattr(self.controller, "current_worker", None))
+        for worker in workers:
+            port = vars(worker).get("unreleased_port") if worker is not None else None
+            if port is None:
+                continue
+            self._remember_unreleased_port(port)
+            worker.unreleased_port = None
+            adopted = True
+        if adopted:
+            self._log("工作线程未能确认关闭仪器端口；已登记为未决清理")
+        return adopted
 
     def has_pending_run(self) -> bool:
         """是否存在尚未提交的待提交运行。"""

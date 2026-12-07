@@ -19,13 +19,18 @@ from application.dto import (
     AmplifierMeasurementRequest,
 )
 from application.dto.measurement_requests import StageResultDigest
-from application.errors import ConfigurationError
+from application.errors import ConfigurationError, FailureRecord
 from application.inputs import ResultInputReader
 from application.measurements import (
     AmplifierMeasurementUseCase,
     CableLossUseCase,
 )
 from application.ports.stage_result_repository import MeasurementStage
+from application.ports.measurement_session import (
+    CleanupRecord,
+    CleanupStepStatus,
+    SafetyCleanupError,
+)
 from application.run_service import RunNotResumable
 from application.run_stages import StageInputUnavailable
 from domain.configuration.models import RunConfiguration, RunResourceMapping, TestPlan
@@ -281,6 +286,115 @@ class GuiRuntimeAssemblyTests(unittest.TestCase):
                 ):
                     with self.assertRaisesRegex(OSError, "use case construction failed"):
                         factory(prepared_run=_prepared_run())
+                self.assertEqual(port.close_calls, [True])
+
+    def test_construction_cleanup_failures_keep_primary_and_port_for_retry(self):
+        cases = (
+            (create_cable_loss_measurement, "CableLossUseCase"),
+            (create_driver_mapping_measurement, "DriverPowerMappingUseCase"),
+            (create_amplifier_measurement, "AmplifierMeasurementUseCase"),
+        )
+        for factory, use_case_name in cases:
+            for mode in ("returned", "raised"):
+                with self.subTest(factory=factory.__name__, mode=mode):
+                    close_error = RuntimeError(f"{mode} close failure")
+                    port = Mock()
+                    if mode == "returned":
+                        port.close_all.return_value = [close_error]
+                    else:
+                        port.close_all.side_effect = close_error
+                    primary = OSError("use case construction failed")
+                    with patch("app.gui_runtime.connect_instruments", return_value=port), patch(
+                        f"app.gui_runtime.{use_case_name}", side_effect=primary
+                    ):
+                        with self.assertRaises(OSError) as caught:
+                            factory(prepared_run=_prepared_run())
+                    self.assertIs(caught.exception, primary)
+                    self.assertIsInstance(primary.cleanup_error, SafetyCleanupError)
+                    self.assertIs(primary.cleanup_error.record, primary.cleanup_record)
+                    self.assertFalse(primary.cleanup_record.succeeded)
+                    self.assertEqual(
+                        (
+                            primary.cleanup_record.rf_output,
+                            primary.cleanup_record.power_supplies,
+                            primary.cleanup_record.resources,
+                        ),
+                        (CleanupStepStatus.UNKNOWN,) * 3,
+                    )
+                    self.assertIs(primary.unreleased_port, port)
+                    port.close_all.assert_called_once_with(close_rf=True)
+
+    def test_construction_compensation_preserves_structured_cleanup_record(self):
+        cases = (
+            (create_cable_loss_measurement, "CableLossUseCase"),
+            (create_driver_mapping_measurement, "DriverPowerMappingUseCase"),
+            (create_amplifier_measurement, "AmplifierMeasurementUseCase"),
+        )
+        for factory, use_case_name in cases:
+            for mode in ("returned", "raised"):
+                with self.subTest(factory=factory.__name__, mode=mode):
+                    record = CleanupRecord(
+                        rf_output=CleanupStepStatus.PERFORMED,
+                        power_supplies=CleanupStepStatus.FAILED,
+                        resources=CleanupStepStatus.PERFORMED,
+                        failures=(
+                            FailureRecord("power_supplies", RuntimeError("power still on")),
+                        ),
+                    )
+                    port = Mock()
+                    if mode == "returned":
+                        port.close_all.return_value = record
+                    else:
+                        port.close_all.side_effect = SafetyCleanupError(record)
+                    primary = OSError("use case construction failed")
+                    with patch("app.gui_runtime.connect_instruments", return_value=port), patch(
+                        f"app.gui_runtime.{use_case_name}", side_effect=primary
+                    ):
+                        with self.assertRaises(OSError) as caught:
+                            factory(prepared_run=_prepared_run())
+                    self.assertIs(caught.exception, primary)
+                    self.assertIs(primary.cleanup_record, record)
+                    self.assertIs(primary.cleanup_error.record, record)
+                    self.assertEqual(primary.cleanup_record.rf_output, CleanupStepStatus.PERFORMED)
+                    self.assertEqual(primary.cleanup_record.power_supplies, CleanupStepStatus.FAILED)
+                    self.assertEqual(primary.cleanup_record.resources, CleanupStepStatus.PERFORMED)
+                    self.assertIs(primary.unreleased_port, port)
+
+    def test_successful_structured_compensation_does_not_retain_port(self):
+        record = CleanupRecord(
+            rf_output=CleanupStepStatus.PERFORMED,
+            power_supplies=CleanupStepStatus.PERFORMED,
+            resources=CleanupStepStatus.PERFORMED,
+        )
+        port = Mock()
+        port.close_all.return_value = record
+        primary = OSError("use case construction failed")
+        with patch("app.gui_runtime.connect_instruments", return_value=port), patch(
+            "app.gui_runtime.CableLossUseCase", side_effect=primary
+        ):
+            with self.assertRaises(OSError) as caught:
+                create_cable_loss_measurement(prepared_run=_prepared_run())
+        self.assertIs(caught.exception, primary)
+        self.assertFalse(hasattr(primary, "unreleased_port"))
+        port.close_all.assert_called_once_with(close_rf=True)
+
+    def test_successful_construction_compensation_does_not_retain_port(self):
+        cases = (
+            (create_cable_loss_measurement, "CableLossUseCase"),
+            (create_driver_mapping_measurement, "DriverPowerMappingUseCase"),
+            (create_amplifier_measurement, "AmplifierMeasurementUseCase"),
+        )
+        for factory, use_case_name in cases:
+            with self.subTest(factory=factory.__name__):
+                port = _Port()
+                primary = OSError("use case construction failed")
+                with patch("app.gui_runtime.connect_instruments", return_value=port), patch(
+                    f"app.gui_runtime.{use_case_name}", side_effect=primary
+                ):
+                    with self.assertRaises(OSError) as caught:
+                        factory(prepared_run=_prepared_run())
+                self.assertIs(caught.exception, primary)
+                self.assertFalse(hasattr(primary, "unreleased_port"))
                 self.assertEqual(port.close_calls, [True])
 
     def test_default_factory_does_not_close_injected_port_on_construction_failure(self):

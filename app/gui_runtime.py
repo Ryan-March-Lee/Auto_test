@@ -8,8 +8,14 @@ from typing import Any, Callable
 
 from application.configuration_service import load_for_run
 from application.archival_service import ResultArchivalService
-from application.errors import ConfigurationError
+from application.errors import ConfigurationError, FailureRecord
 from application.ports.config_repository import ConfigurationRepository
+from application.ports.measurement_session import (
+    CleanupRecord,
+    CleanupStepStatus,
+    SafetyCleanupError,
+)
+from application.measurements.cleanup import attach_secondary_error
 from domain.configuration.rules import simulated_binding_issues
 from domain.measurement.values import CableLossTable, Frequency
 from infrastructure.logging.app_logging import get_logger
@@ -120,18 +126,79 @@ def connect_instruments(prepared_run: PreparedRun, *, recorder: Any = None) -> A
     )
 
 
-def _close_owned_measurement_port(port: Any) -> None:
-    """Best-effort cleanup when composition fails after opening instruments."""
+def _measurement_port_close_errors(
+    port: Any,
+) -> tuple[tuple[BaseException, ...], CleanupRecord | None]:
+    """Normalize close results while preserving structured cleanup evidence."""
+    close = getattr(port, "close_all", None)
     try:
-        close = getattr(port, "close_all", None)
-        if close is not None:
+        result = (
             close(close_rf=True)
-            return
-        shutdown = getattr(port, "safe_shutdown", None)
-        if shutdown is not None:
-            shutdown()
-    except Exception:
-        logger.exception("测量对象构造失败后的仪器清理也失败")
+            if close is not None
+            else getattr(port, "safe_shutdown")()
+        )
+    except SafetyCleanupError as error:
+        return (error,), error.record
+    if result is None:
+        return (), None
+    if isinstance(result, BaseException):
+        return (result,), None
+    if isinstance(result, CleanupRecord):
+        if result.succeeded:
+            return (), result
+        return (SafetyCleanupError(result),), result
+    try:
+        items = tuple(result)
+    except TypeError:
+        return (RuntimeError(f"端口关闭返回了无法判定的结果: {result!r}"),), None
+    errors = tuple(
+        item if isinstance(item, BaseException) else RuntimeError(str(item))
+        for item in items
+        if item is not None
+    )
+    return errors, None
+
+
+def _close_owned_measurement_port(
+    port: Any, *, primary: BaseException
+) -> tuple[BaseException, ...]:
+    """Compensate construction failure without replacing its primary exception.
+
+    A failed close remains owned by the caller: the original exception carries the
+    port reference so the worker/coordinator can adopt it into the existing manual
+    cleanup registry instead of dropping the only remaining reference.
+    """
+    try:
+        errors, record = _measurement_port_close_errors(port)
+    except Exception as error:
+        errors, record = (error,), None
+    if not errors:
+        return ()
+    if record is None:
+        # Legacy close_all() results do not identify which safety steps ran. Keep
+        # those steps unknown instead of claiming they were safely skipped.
+        record = CleanupRecord(
+            rf_output=CleanupStepStatus.UNKNOWN,
+            power_supplies=CleanupStepStatus.UNKNOWN,
+            resources=CleanupStepStatus.UNKNOWN,
+            failures=tuple(
+                FailureRecord("resources", error) for error in errors
+            ),
+        )
+    cleanup_error = SafetyCleanupError(record)
+    attach_secondary_error(
+        primary,
+        "cleanup_error",
+        "测量对象构造失败后的仪器清理失败",
+        cleanup_error,
+    )
+    primary.cleanup_record = record  # type: ignore[attr-defined]
+    primary.unreleased_port = port  # type: ignore[attr-defined]
+    logger.error(
+        "测量对象构造失败后的仪器清理也失败: %s",
+        "；".join(str(error) or type(error).__name__ for error in errors),
+    )
+    return errors
 
 
 def prepare_configuration(
@@ -734,9 +801,9 @@ def create_cable_loss_measurement(*, prepared_run: PreparedRun, **callbacks: Any
         callbacks.setdefault("event_sink", _CallbackEventSink(callbacks))
         request = CableLossMeasurementRequest(**_request_kwargs(prepared_run, callbacks))
         return CableLossUseCase(request, sleep_fn=callbacks.get("sleep_fn"))
-    except Exception:
+    except Exception as error:
         if owned_port and callbacks.get("measurement_port") is not None:
-            _close_owned_measurement_port(callbacks["measurement_port"])
+            _close_owned_measurement_port(callbacks["measurement_port"], primary=error)
         raise
 
 
@@ -806,11 +873,11 @@ def create_driver_mapping_measurement(
             loss_data=loss_data,
         )
         return DriverPowerMappingUseCase(request, sleep_fn=callbacks.get("sleep_fn"))
-    except Exception:
+    except Exception as error:
         if owned_port:
             port = callbacks.get("measurement_port")
             if port is not None:
-                _close_owned_measurement_port(port)
+                _close_owned_measurement_port(port, primary=error)
         raise
 
 
@@ -901,7 +968,7 @@ def create_amplifier_measurement(
             calibration_inputs=calibration_inputs,
         )
         return AmplifierMeasurementUseCase(request, sleep_fn=callbacks.get("sleep_fn"))
-    except Exception:
+    except Exception as error:
         if owned_port and callbacks.get("measurement_port") is not None:
-            _close_owned_measurement_port(callbacks["measurement_port"])
+            _close_owned_measurement_port(callbacks["measurement_port"], primary=error)
         raise

@@ -56,6 +56,9 @@ class BaseWorker(QThread):
         self._service = None
         self._stop_requested = False
         self._termination_reason: str | None = None
+        # Construction compensation can fail after opening a port. Keep that
+        # reference alive until the coordinator adopts it for manual cleanup.
+        self.unreleased_port = None
 
     @property
     def service(self):
@@ -114,6 +117,9 @@ class BaseWorker(QThread):
         self.signals.error.emit(f"{label}: {error}")
 
     def _construction_failed(self, error: Exception) -> None:
+        port = getattr(error, "unreleased_port", None)
+        if port is not None:
+            self.unreleased_port = port
         self.signals.error.emit(f"应用用例构造失败: {error}")
 
     @staticmethod

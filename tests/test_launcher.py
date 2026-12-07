@@ -137,6 +137,46 @@ class LauncherTests(unittest.TestCase):
                     self.assertEqual(launcher.main(arguments), launcher.EXIT_SUCCESS)
             command.assert_called_once_with(*positional, **expected)
 
+    def test_artifact_repair_commands_dispatch_before_gui_checks(self):
+        cases = (
+            (["--repair-artifacts", "run-a", "--runs-root", "archive/runs"],
+             {"retry_failed": False, "runs_root": "archive/runs"}),
+            (["--repair-artifacts", "run-a", "--retry-failed"],
+             {"retry_failed": True, "runs_root": None}),
+        )
+        for arguments, expected in cases:
+            with patch.object(
+                launcher, "repair_artifacts", return_value=launcher.EXIT_SUCCESS
+            ) as command, patch.object(
+                launcher, "check_environment", side_effect=AssertionError("不应检查 GUI 环境")
+            ), patch.object(
+                launcher, "setup_logging", side_effect=AssertionError("不应初始化日志")
+            ), patch.object(
+                launcher, "recover_pending", side_effect=AssertionError("不得进入删除恢复")
+            ):
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(launcher.main(arguments), launcher.EXIT_SUCCESS)
+            command.assert_called_once_with("run-a", **expected)
+
+    def test_empty_artifact_repair_run_id_is_dispatched_for_validation(self):
+        with patch.object(
+            launcher, "repair_artifacts", return_value=launcher.EXIT_RUN_INVALID
+        ) as command, patch.object(
+            launcher, "check_environment", side_effect=AssertionError("不得启动 GUI")
+        ):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    launcher.main(["--repair-artifacts", ""]), launcher.EXIT_RUN_INVALID
+                )
+        command.assert_called_once_with("", retry_failed=False, runs_root=None)
+
+    def test_retry_failed_requires_repair_artifacts(self):
+        error = io.StringIO()
+        with redirect_stderr(error):
+            self.assertEqual(launcher.main(["--retry-failed"]), 2)
+        self.assertIn("--retry-failed", error.getvalue())
+        self.assertIn("--repair-artifacts", error.getvalue())
+
     def test_operation_id_requires_retry_terminal(self):
         error = io.StringIO()
         with redirect_stderr(error):
@@ -157,6 +197,8 @@ class LauncherTests(unittest.TestCase):
                 launcher, "list_pending_recovery", side_effect=AssertionError("只读命令不得发现待恢复项")
             ), patch.object(
                 launcher, "retry_terminal", side_effect=AssertionError("只读命令不得重放终态")
+            ), patch.object(
+                launcher, "repair_artifacts", side_effect=AssertionError("只读命令不得修复产物")
             ):
                 with redirect_stdout(io.StringIO()):
                     self.assertEqual(launcher.main(arguments), launcher.EXIT_SUCCESS)

@@ -166,32 +166,37 @@ class ArtifactRepairOutcome:
     """一次交付产物补生成的结构化结果。
 
     补生成只修复**已登记产物**：``completed`` 文件缺失时按原样重建，``failed``
-    产物显式重试一次。它不创建新的产物记录，也不改写 ``completed`` 记录；因此
-    manifest 的 ``completed`` 终态约束保持不变。``repaired`` 是本次实际恢复的产物，
-    ``failures`` 是仍未能恢复的产物，``skipped`` 是无需处理或不适用的产物。
+    产物在显式允许重试时重试一次。它不创建新的产物记录，也不改写 ``completed``
+    记录；因此 manifest 的 ``completed`` 终态约束保持不变。``repaired`` 是本次实际
+    恢复的产物，``unchanged`` 是复核后确认完整的产物，``failures`` 是仍未能恢复的
+    产物，``skipped`` 是无需处理、不适用或本次未获重试许可的产物。调用方可据此区分
+    幂等无操作与没有已登记产物。
     """
 
     run_id: str
     repaired: tuple[ArtifactKind, ...] = ()
     failures: tuple[ArtifactRepairFailure, ...] = ()
     skipped: tuple[ArtifactKind, ...] = ()
+    unchanged: tuple[ArtifactKind, ...] = ()
 
     def __post_init__(self) -> None:
         validate_run_id(self.run_id)
         repaired = _artifact_kinds(self.repaired, "repaired")
         skipped = _artifact_kinds(self.skipped, "skipped")
+        unchanged = _artifact_kinds(self.unchanged, "unchanged")
         failures = tuple(self.failures)
         if not all(isinstance(item, ArtifactRepairFailure) for item in failures):
             raise ValueError("failures 中的每项必须是 ArtifactRepairFailure")
         failure_kinds = tuple(item.kind for item in failures)
         if len(set(failure_kinds)) != len(failure_kinds):
             raise ValueError("同一产物类型只能记录一次补生成失败")
-        recorded = (*repaired, *skipped, *failure_kinds)
+        recorded = (*repaired, *unchanged, *skipped, *failure_kinds)
         if len(set(recorded)) != len(recorded):
             raise ValueError("同一产物类型不能同时出现在补生成结果的不同列表中")
         object.__setattr__(self, "repaired", repaired)
         object.__setattr__(self, "failures", failures)
         object.__setattr__(self, "skipped", skipped)
+        object.__setattr__(self, "unchanged", unchanged)
 
     @property
     def changed(self) -> bool:

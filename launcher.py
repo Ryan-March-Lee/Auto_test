@@ -288,6 +288,68 @@ def retry_terminal(run_id: str, *, operation_id: str | None = None, runs_root=No
     return EXIT_SUCCESS
 
 
+def _artifact_repair_service(*, runs_root=None):
+    """装配历史产物修复用例；只依赖运行目录，不创建测量或硬件端口。"""
+    from application.archival_service import ResultArchivalService
+    from application.run_history_service import RunHistoryService
+    from infrastructure.persistence.artifact_generator import ArchiveArtifactGenerator
+    from infrastructure.persistence.run_history_repository import FileRunHistoryRepository
+    from infrastructure.persistence.run_repository import RunRepository
+
+    runs = RunRepository(root=runs_root) if runs_root is not None else RunRepository()
+    return RunHistoryService(
+        statuses=FileRunHistoryRepository(runs=runs),
+        archival=ResultArchivalService(
+            runs=runs,
+            generator=ArchiveArtifactGenerator(runs),
+        ),
+    )
+
+
+def repair_artifacts(
+    run_id: str, *, retry_failed: bool = False, runs_root=None
+) -> int:
+    """补生成历史运行已登记的交付产物，不重跑测量或改写测量结论。"""
+    from application.ports.run_repository import RunRepositoryError
+    from application.run_history_service import (
+        RunHistoryArgumentError,
+        RunHistoryNotFoundError,
+    )
+
+    try:
+        outcome = _artifact_repair_service(runs_root=runs_root).repair_artifacts(
+            run_id, retry_failed=retry_failed
+        )
+    except RunHistoryNotFoundError as error:
+        print(f"运行不存在或未登记: {error}", file=sys.stderr)
+        return EXIT_RUN_NOT_FOUND
+    except RunHistoryArgumentError as error:
+        print(f"归档产物修复参数无效: {error}", file=sys.stderr)
+        return EXIT_RUN_INVALID
+    except (OSError, ValueError, TypeError, KeyError, RunRepositoryError) as error:
+        print(f"归档产物修复失败，需人工核查: {error}", file=sys.stderr)
+        return EXIT_RUN_INTEGRITY_ERROR
+
+    for kind in outcome.repaired:
+        print(f"已修复产物: {kind.value}")
+    if outcome.has_failures:
+        for failure in outcome.failures:
+            print(
+                f"产物 {failure.kind.value} 修复失败: {failure.reason}",
+                file=sys.stderr,
+            )
+        print("部分产物未修复，需人工核查。", file=sys.stderr)
+        return EXIT_RUN_INTEGRITY_ERROR
+    if not outcome.changed:
+        if outcome.unchanged:
+            print(f"运行 {run_id} 的交付产物均已完整，无需修复。")
+            return EXIT_SUCCESS
+        print("没有可修复的已登记交付产物。", file=sys.stderr)
+        return EXIT_RUN_INVALID
+    print(f"运行 {run_id} 的归档产物修复完成。")
+    return EXIT_SUCCESS
+
+
 def print_header() -> None:
     """打印标题。"""
     print("=" * 60)
@@ -528,6 +590,8 @@ def show_help() -> None:
         (interpreter_command("launcher.py", "--pending-terminal", "RUN_ID"), "只读列出运行未收敛的待记账终态"),
         (interpreter_command("launcher.py", "--retry-terminal", "RUN_ID"), "按待记账控制记录重放终态，不调用测量或清理"),
         (interpreter_command("launcher.py", "--retry-terminal", "RUN_ID", "--operation-id", "ID"), "只重放指定终态操作"),
+        (interpreter_command("launcher.py", "--repair-artifacts", "RUN_ID"), "按 manifest 登记摘要补生成缺失的归档产物"),
+        (interpreter_command("launcher.py", "--repair-artifacts", "RUN_ID", "--retry-failed"), "补生成缺失产物并显式重试失败产物，不调用测量"),
         (interpreter_command("launcher.py", "--run-id", "RUN_ID"), "离线查看运行 manifest 和结果文件"),
         (interpreter_command("launcher.py", "--verify-run", "RUN_ID"), "校验运行文件与配置快照"),
         (interpreter_command("launcher.py", "--resume-run", "RUN_ID"), "离线执行恢复前置检查，不启动测量"),
@@ -577,6 +641,12 @@ def build_argument_parser() -> argparse.ArgumentParser:
     command_group.add_argument(
         "--retry-terminal", metavar="RUN_ID", help="按待记账控制记录重放终态，不调用测量或清理"
     )
+    command_group.add_argument(
+        "--repair-artifacts", metavar="RUN_ID", help="补生成历史运行已登记的缺失归档产物，不调用测量"
+    )
+    parser.add_argument(
+        "--retry-failed", action="store_true", help="与 --repair-artifacts 连用，显式重试失败产物一次"
+    )
     parser.add_argument(
         "--operation-id", metavar="ID", help="与 --retry-terminal 连用，指定唯一目标操作"
     )
@@ -602,6 +672,10 @@ def main(argv: object = None) -> int:
     if parsed.operation_id and not parsed.retry_terminal:
         parser.print_usage(sys.stderr)
         print("--operation-id 必须与 --retry-terminal 连用", file=sys.stderr)
+        return 2
+    if parsed.retry_failed and parsed.repair_artifacts is None:
+        parser.print_usage(sys.stderr)
+        print("--retry-failed 必须与 --repair-artifacts 连用", file=sys.stderr)
         return 2
     silent_mode = parsed.silent
     try:
@@ -642,6 +716,12 @@ def main(argv: object = None) -> int:
             return retry_terminal(
                 parsed.retry_terminal,
                 operation_id=parsed.operation_id,
+                runs_root=parsed.runs_root,
+            )
+        if parsed.repair_artifacts is not None:
+            return repair_artifacts(
+                parsed.repair_artifacts,
+                retry_failed=parsed.retry_failed,
                 runs_root=parsed.runs_root,
             )
         if not silent_mode:

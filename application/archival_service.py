@@ -199,7 +199,11 @@ class ResultArchivalService:
         )
 
     def repair_artifacts(
-        self, run_id: str, *, now: datetime | None = None
+        self,
+        run_id: str,
+        *,
+        retry_failed: bool = True,
+        now: datetime | None = None,
     ) -> ArtifactRepairOutcome:
         """按原样补生成已登记的交付产物，写回原运行目录。
 
@@ -209,8 +213,9 @@ class ResultArchivalService:
         - ``completed`` 产物文件被删除或替换：按 manifest 登记的 ``sha256`` / 大小
           重新生成到临时受控路径，复核一致后才原子替换原文件，**不改写** ``completed``
           记录；
-        - ``failed`` 产物：显式重试一次，成功后登记为 ``completed``；仍失败则保留
-          最新失败原因。
+        - ``failed`` 产物：``retry_failed=True`` 时显式重试一次，成功后登记为
+          ``completed``；仍失败则保留最新失败原因。默认值为 ``True``，保持既有显式
+          修复入口语义；只修复缺失文件的调用方可传 ``False`` 跳过失败产物。
 
         ``pending`` 产物按生成端口能力补生成，``not_applicable`` 与无需处理的产物
         进入 ``skipped``。只有完整成功的主功放运行才允许补生成交付产物；其它运行
@@ -218,10 +223,14 @@ class ResultArchivalService:
         """
         if not isinstance(run_id, str) or not run_id.strip():
             raise ArchivalRequestError("补生成必须指定运行标识")
-        return self._repair_artifacts_locked(run_id, now=now)
+        if not isinstance(retry_failed, bool):
+            raise ArchivalRequestError("retry_failed 必须是布尔值")
+        return self._repair_artifacts_locked(
+            run_id, retry_failed=retry_failed, now=now
+        )
 
     def _repair_artifacts_locked(
-        self, run_id: str, *, now: datetime | None
+        self, run_id: str, *, retry_failed: bool, now: datetime | None
     ) -> ArtifactRepairOutcome:
         """执行一次补生成；文件发布与 manifest 提交共用运行仓储协调。"""
         manifest = self._load(run_id)
@@ -241,6 +250,7 @@ class ResultArchivalService:
         repaired: list[ArtifactKind] = []
         failures: list[ArtifactRepairFailure] = []
         skipped: list[ArtifactKind] = []
+        unchanged: list[ArtifactKind] = []
         for kind in _DELIVERABLES:
             record = manifest.find_artifact(kind, source_result=formal_result)
             if record is None:
@@ -248,6 +258,9 @@ class ResultArchivalService:
                 skipped.append(kind)
                 continue
             if record.status is ArtifactStatus.NOT_APPLICABLE:
+                skipped.append(kind)
+                continue
+            if record.status is ArtifactStatus.FAILED and not retry_failed:
                 skipped.append(kind)
                 continue
             if record.status is ArtifactStatus.COMPLETED:
@@ -268,7 +281,7 @@ class ResultArchivalService:
                     else:
                         failures.append(failure)
                 else:
-                    skipped.append(kind)
+                    unchanged.append(kind)
                 continue
             if self.generator is None or kind not in self.supported_kinds:
                 failures.append(
@@ -313,6 +326,7 @@ class ResultArchivalService:
             repaired=tuple(repaired),
             failures=tuple(failures),
             skipped=tuple(skipped),
+            unchanged=tuple(unchanged),
         )
 
     def _repair_completed_artifact(
@@ -406,8 +420,6 @@ class ResultArchivalService:
                     f"补生成后的产物复核失败: {error}"
                 ) from error
         except (ArtifactGenerationError, OSError, ValueError) as error:
-            if temp_abs is not None:
-                _remove_quietly(temp_abs)
             reason = _failure_text(error)
             logger.warning(
                 "交付产物补生成失败: run=%s kind=%s error=%s",
@@ -416,6 +428,10 @@ class ResultArchivalService:
                 reason,
             )
             return ArtifactRepairFailure(record.kind, reason)
+        finally:
+            # 仓储冲突/锁错误向上传播时同样必须清理暂存文件；成功发布后该路径已不存在。
+            if temp_abs is not None:
+                _remove_quietly(temp_abs)
         return None
 
     def _artifact_absolute_path(self, run_id: str, relative_path: str) -> Path:

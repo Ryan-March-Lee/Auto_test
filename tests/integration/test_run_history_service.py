@@ -42,7 +42,12 @@ from application.ports.gui_data_service import (
 )
 from application.ports.result_artifacts import ArtifactGenerationError
 from application.ports.stage_result_repository import MeasurementStage
-from application.run_history_service import RunHistoryRequestError, RunHistoryService
+from application.run_history_service import (
+    RunHistoryArgumentError,
+    RunHistoryNotFoundError,
+    RunHistoryRequestError,
+    RunHistoryService,
+)
 from application.run_stages import RunStageRecorder
 from domain.run.models import (
     AMPLIFIER_RESULT_PATH,
@@ -380,7 +385,7 @@ class RunHistoryServiceTests(unittest.TestCase):
             def archive(self, request, *, retry_failed=False, now=None):
                 raise AssertionError("补生成用例不应走归档入口")
 
-            def repair_artifacts(self, run_id):
+            def repair_artifacts(self, run_id, *, retry_failed=True):
                 self.calls.append(run_id)
                 return ArtifactRepairOutcome(
                     run_id=run_id, repaired=(ArtifactKind.CSV,)
@@ -395,6 +400,28 @@ class RunHistoryServiceTests(unittest.TestCase):
 
         self.assertEqual(outcome.repaired, (ArtifactKind.CSV,))
         self.assertEqual(archival.calls, [RUN_ID])
+
+    def test_repair_artifacts_forwards_explicit_failed_retry_choice(self):
+        class RepairArchival:
+            def __init__(self):
+                self.choices = []
+
+            def archive(self, request, *, retry_failed=False, now=None):
+                raise AssertionError("补生成用例不应走归档入口")
+
+            def repair_artifacts(self, run_id, *, retry_failed=True):
+                self.choices.append(retry_failed)
+                return ArtifactRepairOutcome(run_id=run_id)
+
+        archival = RepairArchival()
+        service = RunHistoryService(
+            statuses=StaticStatusPort([_summary()]), archival=archival
+        )
+
+        service.repair_artifacts(RUN_ID, retry_failed=False)
+        service.repair_artifacts(RUN_ID, retry_failed=True)
+
+        self.assertEqual(archival.choices, [False, True])
 
     def test_repair_artifacts_rejects_unknown_or_invalid_runs(self):
         service = RunHistoryService(
@@ -412,14 +439,26 @@ class RunHistoryServiceTests(unittest.TestCase):
             ),
             archival=SimpleNamespace(
                 archive=lambda *args, **kwargs: None,
-                repair_artifacts=lambda run_id: ArtifactRepairOutcome(run_id=run_id),
+                repair_artifacts=lambda run_id, *, retry_failed=True: ArtifactRepairOutcome(
+                    run_id=run_id
+                ),
             ),
         )
 
-        with self.assertRaisesRegex(RunHistoryRequestError, "不在历史列表中"):
+        with self.assertRaisesRegex(RunHistoryNotFoundError, "不在历史列表中"):
             service.repair_artifacts("20260101T000000Z_ffffffff")
         with self.assertRaisesRegex(RunHistoryRequestError, "不可用"):
             service.repair_artifacts(OTHER_RUN_ID)
+
+    def test_repair_artifacts_classifies_invalid_arguments(self):
+        service = RunHistoryService(statuses=StaticStatusPort([_summary()]))
+
+        for run_id in ("", " ", None):
+            with self.subTest(run_id=run_id):
+                with self.assertRaises(RunHistoryArgumentError):
+                    service.repair_artifacts(run_id)
+        with self.assertRaises(RunHistoryArgumentError):
+            service.repair_artifacts(RUN_ID, retry_failed=1)
 
     def test_repair_artifacts_requires_the_archival_capability(self):
         service = RunHistoryService(statuses=StaticStatusPort([_summary()]))
@@ -432,7 +471,7 @@ class RunHistoryServiceTests(unittest.TestCase):
             def archive(self, request, *, retry_failed=False, now=None):
                 raise AssertionError("补生成用例不应走归档入口")
 
-            def repair_artifacts(self, run_id):
+            def repair_artifacts(self, run_id, *, retry_failed=True):
                 raise ValueError("manifest 写回失败")
 
         service = RunHistoryService(

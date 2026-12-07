@@ -735,6 +735,16 @@ class ArtifactRepairContractTests(unittest.TestCase):
         self.assertEqual(outcome.repaired, (ArtifactKind.CSV,))
         self.assertEqual(outcome.failures[0].kind, ArtifactKind.REPORT)
 
+    def test_unchanged_distinguishes_verified_files_from_noop(self):
+        outcome = ArtifactRepairOutcome(
+            run_id=RUN_ID, unchanged=(ArtifactKind.CSV, ArtifactKind.REPORT)
+        )
+
+        self.assertFalse(outcome.changed)
+        self.assertEqual(
+            outcome.unchanged, (ArtifactKind.CSV, ArtifactKind.REPORT)
+        )
+
     def test_same_kind_cannot_be_in_two_result_lists(self):
         with self.assertRaises(ValueError):
             ArtifactRepairOutcome(
@@ -747,6 +757,12 @@ class ArtifactRepairContractTests(unittest.TestCase):
                 run_id=RUN_ID,
                 repaired=(ArtifactKind.CSV,),
                 failures=(ArtifactRepairFailure(ArtifactKind.CSV, "写入失败"),),
+            )
+        with self.assertRaises(ValueError):
+            ArtifactRepairOutcome(
+                run_id=RUN_ID,
+                unchanged=(ArtifactKind.CSV,),
+                skipped=(ArtifactKind.CSV,),
             )
 
     def test_only_deliverables_and_non_empty_reasons_are_accepted(self):

@@ -218,12 +218,14 @@ class RunHistoryServicePort(Protocol):
         ``application.run_history_service.RunHistoryRequestError``。
         """
 
-    def repair_artifacts(self, run_id: str) -> ArtifactRepairOutcome:
+    def repair_artifacts(
+        self, run_id: str, *, retry_failed: bool = True
+    ) -> ArtifactRepairOutcome:
         """自动补生成运行中缺失或失败的交付产物，写回原运行目录。
 
-        文件缺失的 ``completed`` 产物按 manifest 登记的校验值原样重建；``failed``
-        产物显式重试一次。只接受历史列表中的 ``run_id``，运行不可用或归档契约失败时
-        抛出 ``RunHistoryRequestError``。
+        文件缺失的 ``completed`` 产物按 manifest 登记的校验值原样重建；``retry_failed``
+        为真时显式重试一次 ``failed`` 产物。只接受历史列表中的 ``run_id``，运行不可用
+        或归档契约失败时抛出 ``RunHistoryRequestError``。
         """
         ...
 

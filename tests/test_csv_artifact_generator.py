@@ -672,6 +672,28 @@ class ArtifactRepairTests(RunDirectoryFixture):
         )
         self.repository.verify_artifact_files(RUN_ID)
 
+    def test_repair_can_skip_failed_artifacts_without_resetting_them(self):
+        self._complete_cable_loss()
+        self._complete_amplifier()
+        self._archive(_FailOnceGenerator(ArchiveArtifactGenerator(
+            self.repository, report_plot_renderer=_fake_report_plots
+        )))
+        before = self.repository.load_manifest(RUN_ID).find_artifact(
+            ArtifactKind.CSV, source_result=AMPLIFIER_RESULT_PATH
+        )
+
+        outcome = self._archive_service().repair_artifacts(
+            RUN_ID, retry_failed=False, now=NOW
+        )
+
+        self.assertIn(ArtifactKind.CSV, outcome.skipped)
+        self.assertIn(ArtifactKind.REPORT, outcome.unchanged)
+        self.assertEqual(outcome.repaired, ())
+        after = self.repository.load_manifest(RUN_ID).find_artifact(
+            ArtifactKind.CSV, source_result=AMPLIFIER_RESULT_PATH
+        )
+        self.assertEqual(after, before)
+
     def test_repair_does_not_overwrite_when_regenerated_content_differs(self):
         self._complete_cable_loss()
         self._complete_amplifier()

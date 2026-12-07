@@ -66,6 +66,14 @@ class RunHistoryRequestError(ValueError):
     """历史运行请求无法执行：运行不可用、不在历史列表中，或没有可重新生成的产物。"""
 
 
+class RunHistoryArgumentError(RunHistoryRequestError):
+    """历史请求的调用参数无效。"""
+
+
+class RunHistoryNotFoundError(RunHistoryRequestError):
+    """请求的运行不在历史列表中。"""
+
+
 class RunHistoryService:
     """历史运行查询、交付产物补生成与用户删除的用例入口。"""
 
@@ -141,14 +149,21 @@ class RunHistoryService:
                 f"运行 {summary.run_id} 的产物重新生成失败: {error}"
             ) from error
 
-    def repair_artifacts(self, run_id: str) -> ArtifactRepairOutcome:
+    def repair_artifacts(
+        self, run_id: str, *, retry_failed: bool = True
+    ) -> ArtifactRepairOutcome:
         """自动补生成已登记运行中缺失或失败的交付产物。
 
         与 :meth:`regenerate_failed_artifacts` 不同，本入口同时处理“文件被误删”：
         ``completed`` 记录的文件缺失时按 manifest 登记的校验值原样重建，不重跑测量，
         也不改写 ``completed`` 记录。运行必须先出现在历史列表中；运行不可用、没有
         归档服务或归档契约失败时抛出 :class:`RunHistoryRequestError`。
+        ``retry_failed=False`` 时只修复缺失的 ``completed`` 文件，跳过失败产物；
+        默认值保持既有显式修复入口语义。参数无效与运行未登记分别抛出
+        :class:`RunHistoryArgumentError` 与 :class:`RunHistoryNotFoundError`。
         """
+        if not isinstance(retry_failed, bool):
+            raise RunHistoryArgumentError("retry_failed 必须是布尔值")
         summary = self._require_run(run_id)
         if self.archival is None:
             raise RunHistoryRequestError("未装配归档服务，无法补生成交付产物")
@@ -156,7 +171,7 @@ class RunHistoryService:
         if not callable(repair):
             raise RunHistoryRequestError("归档服务不支持补生成交付产物")
         try:
-            return repair(summary.run_id)
+            return repair(summary.run_id, retry_failed=retry_failed)
         except (OSError, ValueError, RunRepositoryError) as error:
             raise RunHistoryRequestError(
                 f"运行 {summary.run_id} 的交付产物补生成失败: {error}"
@@ -381,7 +396,7 @@ class RunHistoryService:
     def _require_run(self, run_id: str) -> RunHistorySummary:
         """确认 ``run_id`` 是历史列表中可用的一次运行。"""
         if not isinstance(run_id, str) or not run_id.strip():
-            raise RunHistoryRequestError("重新生成必须指定运行标识")
+            raise RunHistoryArgumentError("修复或重新生成必须指定运行标识")
         for summary in self.list_runs():
             if summary.run_id != run_id:
                 continue
@@ -390,7 +405,7 @@ class RunHistoryService:
                     f"运行 {run_id} 不可用，不能重新生成产物: {summary.problem}"
                 )
             return summary
-        raise RunHistoryRequestError(f"运行不在历史列表中: {run_id}")
+        raise RunHistoryNotFoundError(f"运行不在历史列表中: {run_id}")
 
 
 def _unique_run_ids(value: Any) -> tuple[str, ...]:
@@ -414,4 +429,9 @@ def _unique_run_ids(value: Any) -> tuple[str, ...]:
     return tuple(unique)
 
 
-__all__ = ["RunHistoryRequestError", "RunHistoryService"]
+__all__ = [
+    "RunHistoryArgumentError",
+    "RunHistoryNotFoundError",
+    "RunHistoryRequestError",
+    "RunHistoryService",
+]

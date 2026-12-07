@@ -471,6 +471,7 @@ class AmplifierMeasurementUseCase:
             if primary is not None
             else self.last_cleanup_record,
             fallback_error=self._service.last_cleanup_error,
+            additional_failures=self._service.recovered_cleanup_failures,
         )
 
     def _try_record(

@@ -1,12 +1,14 @@
 import unittest
 
 from app.cancellation import CancellationMode, MeasurementCancelled
-from application.errors import MeasurementError
+from application.errors import FailureRecord, MeasurementError
 from application.measurements.cleanup import (
     attach_secondary_error,
     cleanup_facts,
+    extend_cleanup_failures,
     finish_action,
     finish_cleanup,
+    finish_local_action,
 )
 from application.ports.measurement_session import (
     CleanupRecord,
@@ -103,6 +105,82 @@ class MeasurementCleanupTests(unittest.TestCase):
         facts = cleanup_facts(primary, _record())
         self.assertEqual(facts.state.value, "failed")
         self.assertIn("rf off", facts.errors)
+
+    def test_local_structured_failure_survives_successful_outer_record(self):
+        record = _record(failed=True)
+        primary = MeasurementError("measurement failed")
+        finish_action(
+            lambda: (_ for _ in ()).throw(SafetyCleanupError(record)), primary=primary
+        )
+        facts = cleanup_facts(primary, _record())
+        self.assertEqual(facts.state.value, "failed")
+        self.assertEqual(len(facts.errors), 1)
+        self.assertIn("close failed", facts.errors[0])
+
+    def test_cleanup_facts_deduplicates_unhashable_exceptions_by_identity(self):
+        class UnhashableError(Exception):
+            __hash__ = None
+
+            def __eq__(self, other):
+                return isinstance(other, UnhashableError)
+
+        primary = MeasurementError("measurement failed")
+        error = UnhashableError("rf off")
+        extend_cleanup_failures(primary, (("RF", error),))
+        extend_cleanup_failures(primary, (("duplicate", error),))
+        facts = cleanup_facts(
+            primary,
+            _record(),
+            additional_failures=(("additional duplicate", error),),
+        )
+        self.assertEqual(facts.state.value, "failed")
+        self.assertEqual(facts.errors.count("rf off"), 1)
+        self.assertEqual(primary.cleanup_failures, (("RF", error),))
+        self.assertEqual(
+            [note for note in primary.__notes__ if "rf off" in note],
+            ["RF失败: rf off"],
+        )
+
+    def test_equal_but_distinct_cleanup_exceptions_are_not_merged(self):
+        class EqualError(Exception):
+            __hash__ = None
+
+            def __eq__(self, other):
+                return isinstance(other, EqualError)
+
+        first = EqualError("same")
+        second = EqualError("same")
+        primary = MeasurementError("measurement failed")
+        extend_cleanup_failures(primary, (("first", first), ("second", second)))
+        record = CleanupRecord(
+            CleanupStepStatus.PERFORMED,
+            CleanupStepStatus.PERFORMED,
+            CleanupStepStatus.PERFORMED,
+            failures=(FailureRecord("recorded", first),),
+        )
+        facts = cleanup_facts(primary, record)
+        self.assertEqual(facts.state.value, "failed")
+        self.assertEqual(facts.errors, ("same", "same"))
+        evidence = facts.evidence["failures"]
+        self.assertEqual(len(evidence), 2)
+        self.assertEqual(evidence[0]["action"], "second")
+        self.assertEqual(evidence[1]["action"], "recorded")
+
+    def test_finish_action_emits_one_action_qualified_note(self):
+        primary = MeasurementError("measurement failed")
+        error = RuntimeError("rf off")
+        finish_action(lambda: (_ for _ in ()).throw(error), primary=primary, label="RF 关闭")
+        self.assertEqual(primary.__notes__, ["RF 关闭失败: rf off"])
+
+    def test_finish_local_action_reraises_observed_cancellation_after_success(self):
+        cancellation = MeasurementCancelled(CancellationMode.STOP, "用户停止")
+
+        def check():
+            raise cancellation
+
+        with self.assertRaises(MeasurementCancelled) as raised:
+            finish_local_action(lambda: None, check_cancelled=check)
+        self.assertIs(raised.exception, cancellation)
 
     def test_secondary_failure_is_attached_without_replacing_primary(self):
         primary = MeasurementCancelled(CancellationMode.STOP, "用户停止")

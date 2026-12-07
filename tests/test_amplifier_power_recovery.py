@@ -267,6 +267,73 @@ class SpectrumSweepRecoveryTests(unittest.TestCase):
             [("spectrum_analyzer", phase) for phase in ("reconnecting", "verifying", "recovered")],
         )
 
+    def test_local_rf_cleanup_failure_survives_successful_recovery(self):
+        class RfCleanupFault(_InterruptedSpectrum):
+            rf_off_attempts = 0
+
+            def rf_output_off(self):
+                super().rf_output_off()
+                self.rf_off_attempts += 1
+                if self.rf_off_attempts == 1:
+                    raise RuntimeError("local rf close failed")
+
+        instrument = RfCleanupFault()
+        use_case = AmplifierMeasurementUseCase(_request(instrument), sleep_fn=lambda _: None)
+        use_case.measure_all_frequencies()
+        facts = use_case._cleanup_facts()
+        self.assertEqual(facts.state.value, "failed")
+        self.assertIn("local rf close failed", facts.errors)
+        self.assertEqual(instrument.rf_off_attempts, 3)
+
+    def test_local_rf_cleanup_failure_is_transferred_to_final_recovery_error(self):
+        class RfCleanupFault(_InterruptedSpectrum):
+            rf_off_attempts = 0
+
+            def rf_output_off(self):
+                super().rf_output_off()
+                self.rf_off_attempts += 1
+                if self.rf_off_attempts == 1:
+                    raise RuntimeError("local rf close failed")
+
+        instrument = RfCleanupFault()
+        instrument.reopen_error = DeviceConnectionError("reopen failed")
+        use_case = AmplifierMeasurementUseCase(_request(instrument), sleep_fn=lambda _: None)
+        with self.assertRaises(MeasurementError) as raised:
+            use_case.measure_all_frequencies()
+        self.assertIn("local rf close failed", use_case._cleanup_facts(raised.exception).errors)
+        self.assertTrue(
+            any("local rf close failed" in note for note in raised.exception.__notes__)
+        )
+
+    def test_recovery_cleanup_transfer_covers_non_runtime_recovery_exceptions(self):
+        class RecoveryFault(Exception):
+            pass
+
+        class RfCleanupFault(_InterruptedSpectrum):
+            rf_off_attempts = 0
+
+            def rf_output_off(self):
+                super().rf_output_off()
+                self.rf_off_attempts += 1
+                if self.rf_off_attempts == 1:
+                    raise RuntimeError("local rf close failed")
+
+        instrument = RfCleanupFault()
+        recovery_error = RecoveryFault("recovery failed")
+        instrument.rf_confirm_error = recovery_error
+        use_case = AmplifierMeasurementUseCase(_request(instrument), sleep_fn=lambda _: None)
+        with self.assertRaises(RecoveryFault) as raised:
+            use_case.measure_all_frequencies()
+        self.assertIs(raised.exception, recovery_error)
+        self.assertEqual(
+            [(action, str(error)) for action, error in raised.exception.cleanup_failures],
+            [("扫频后的 RF 关闭", "local rf close failed")],
+        )
+        self.assertIn(
+            "local rf close failed",
+            use_case._cleanup_facts(raised.exception).errors,
+        )
+
     def test_power_drop_detected_during_spectrum_recovery_must_also_be_recovered(self):
         instrument = _InterruptedSpectrum()
         instrument.bias_error = PowerCommunicationError(DRAIN, ConnectionResetError("断线"))
@@ -361,6 +428,28 @@ class SweepRecoveryTests(unittest.TestCase):
             [event.phase for event in sink.events if isinstance(event, RecoveryProgressEvent)],
             ["reconnecting", "failed"],
         )
+
+    def test_second_shutdown_failure_is_kept_in_cleanup_facts(self):
+        class ShutdownFault(_InterruptedSweep):
+            off_attempts = 0
+
+            def power_off_sequence(self):
+                self.actions.append("power_off")
+                self.off_attempts += 1
+                if self.off_attempts == 1:
+                    raise CleanupError("第一次关断失败", [PowerCommunicationError(DRAIN, TimeoutError("断线"))])
+                raise CleanupError("第二次关断失败")
+
+        instrument = ShutdownFault()
+        instrument.failed = True
+        use_case = AmplifierMeasurementUseCase(_request(instrument), sleep_fn=lambda _: None)
+        with self.assertRaises(Exception) as raised:
+            use_case.measure_all_frequencies()
+        facts = use_case._cleanup_facts(raised.exception)
+        self.assertEqual(facts.state.value, "failed")
+        self.assertTrue(any("第一次关断失败" in error for error in facts.errors))
+        self.assertTrue(any("第二次关断失败" in error for error in facts.errors))
+        self.assertIn(("drain", False), instrument.actions)
 
     def test_disconnect_during_shutdown_recovers_only_to_finish_shutdown(self):
         class ShutdownFault(_InterruptedSweep):

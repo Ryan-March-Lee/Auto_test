@@ -163,11 +163,11 @@ class CableLossUseCase:
         try:
             self._begin_stage()
             payload = self._service.run(path2_confirmed=False)
+            self._waiting_for_path2 = payload.get("status") == "waiting"
             result = CableLossMeasurementResult.from_service_payload(
                 payload,
                 run_id=self.run_id,
             )
-            self._waiting_for_path2 = result.status.value == "waiting_for_continue"
             self.last_result = result
             if self._waiting_for_path2 and self._step_pause_callback:
                 self._step_pause_callback("请连接路径2")
@@ -187,6 +187,13 @@ class CableLossUseCase:
                 )
             raise
         except Exception as error:
+            if self._waiting_for_path2:
+                # waiting 是服务有意保留资源的边界；后续 DTO/回调失败仍须由
+                # 用例补做清理，不能留下已打开但未登记的所有权。
+                try:
+                    finish_cleanup(self._service.cleanup, primary=error)
+                finally:
+                    self._waiting_for_path2 = False
             self._record_failure(error)
             self._terminal = True
             raise

@@ -37,7 +37,7 @@ from app.cancellation import CancellationToken, MeasurementCancelled
 from app.events import CheckpointEvent, EventSink, MessageEvent, ProgressEvent, RealtimeDataEvent
 from app.events import RecoveryProgressEvent, StoppedEvent
 from application.errors import (
-    CleanupError, MeasurementError, PowerCommunicationError, ProtocolError,
+    CleanupError, FailureRecord, MeasurementError, PowerCommunicationError, ProtocolError,
     SpectrumAnalyzerCommunicationError,
 )
 from application.ports.measurement_session import (
@@ -56,7 +56,12 @@ from application.dto.amplifier_inputs import (
     target_input_power_grid,
 )
 from application.dto.measurement_results import DriverMappingInput
-from application.measurements.cleanup import finish_action, finish_cleanup
+from application.measurements.cleanup import (
+    extend_cleanup_failures,
+    finish_action,
+    finish_cleanup,
+    finish_local_action,
+)
 from application.measurements.driver_target_grid import require_driver_target_grid
 from application.measurements.timing import (
     DEFAULT_AMPLIFIER_SETTLE_DELAY_S,
@@ -524,7 +529,12 @@ class CableLossService(_Service):
             raw = self.inst_ctrl.measure_power_with_average()
             return _cable_loss_from_reading(raw, frequency)
         finally:
-            finish_action(self.inst_ctrl.rf_output_off, primary=sys.exception())
+            # 最后一次读数期间到达的停止请求也必须先于局部清理失败成为主异常。
+            finish_local_action(
+                self.inst_ctrl.rf_output_off,
+                check_cancelled=self._check_cancelled,
+                defer_successful_cancellation=True,
+            )
 
     @property
     def path1_losses(self) -> dict[float, float]:
@@ -595,8 +605,9 @@ class CableLossService(_Service):
                     )
                     self._progress((index + 1) / (2 * len(frequencies)), "path1")
             if not path2_confirmed:
-                waiting_for_path2 = True
+                self._check_cancelled()
                 _publish(self.event_sink, CheckpointEvent(self.run_id, checkpoint="path2", prompt="请连接路径2"))
+                waiting_for_path2 = True
                 return {"path1_losses": path1, "path2_losses": path2, "status": "waiting"}
             # 路径2的确认由GUI在第一次运行返回waiting后完成。
             # 继续运行时不能再次发布检查点，否则GUI会把同一个确认事件
@@ -620,6 +631,7 @@ class CableLossService(_Service):
                     ),
                 )
                 self._progress(0.5 + (index + 1) / (2 * len(frequencies)), "path2")
+            self._check_cancelled()
             losses = CableLossTable({frequency: self._completed_profile(frequency) for frequency in frequencies})
             result = {"cable_losses": losses.to_document()}
             self._save(result)
@@ -844,7 +856,11 @@ class DriverPowerMappingService(_Service):
                 for probe in probes
             ], target_rows
         finally:
-            finish_action(self.inst_ctrl.rf_output_off, primary=sys.exception())
+            finish_local_action(
+                self.inst_ctrl.rf_output_off,
+                check_cancelled=self._check_cancelled,
+                defer_successful_cancellation=True,
+            )
 
     def _initial_source_power(self) -> float:
         """最低目标输入 - 预估增益 - 安全余量，并收敛到硬件可设范围。"""
@@ -1315,6 +1331,7 @@ class AmplifierMeasurementService(_Service):
         # 完整频点的结果；停止时只保存已经完整扫完的频点。
         self._results: dict[str, Any] = {}
         self._sweep_recoveries = 0
+        self.recovered_cleanup_failures: tuple[tuple[str, BaseException | str], ...] = ()
         self._power_recovery = instrument if isinstance(instrument, PowerRecoveryPort) else None
         self._spectrum_recovery = instrument if isinstance(instrument, SpectrumRecoveryPort) else None
 
@@ -1523,10 +1540,11 @@ class AmplifierMeasurementService(_Service):
                 if last_progress < boundary:
                     self._progress(boundary, "scan")
         finally:
-            finish_action(
+            finish_local_action(
                 self.inst_ctrl.rf_output_off,
-                primary=sys.exception(),
+                check_cancelled=self._check_cancelled,
                 label="扫频后的 RF 关闭",
+                defer_successful_cancellation=True,
             )
         result = calculate_compression_result(
             [Decibels(value) for value in data["gain"]],
@@ -1628,13 +1646,45 @@ class AmplifierMeasurementService(_Service):
                     frequency.ghz, frequency_index=frequency_index, frequency_count=frequency_count,
                 )
             except PowerCommunicationError as error:
+                self._remember_recovery_cleanup(error)
                 if self._power_recovery is None:
                     raise
-                self._recover_sweep_power(error, frequency)
+                try:
+                    self._recover_sweep_power(error, frequency)
+                finally:
+                    recovery_error = sys.exception()
+                    if recovery_error is not None:
+                        extend_cleanup_failures(
+                            recovery_error, getattr(error, "cleanup_failures", ())
+                        )
             except SpectrumAnalyzerCommunicationError as error:
+                self._remember_recovery_cleanup(error)
                 if self._spectrum_recovery is None or self._power_recovery is None:
                     raise
-                self._recover_sweep_spectrum(error, frequency)
+                try:
+                    self._recover_sweep_spectrum(error, frequency)
+                finally:
+                    recovery_error = sys.exception()
+                    if recovery_error is not None:
+                        extend_cleanup_failures(
+                            recovery_error, getattr(error, "cleanup_failures", ())
+                        )
+
+    def _remember_recovery_cleanup(self, error: BaseException) -> None:
+        failures = tuple(getattr(error, "cleanup_failures", ()))
+        additions: list[tuple[str, BaseException | str]] = []
+        for action, failure in failures:
+            known = tuple(item[1] for item in self.recovered_cleanup_failures + tuple(additions))
+            if not any(failure is error for error in known):
+                additions.append((action, failure))
+        self.recovered_cleanup_failures += tuple(additions)
+        for action, failure in additions:
+            logger.error(
+                "主功放恢复前的局部清理失败 run_id=%s action=%s error=%s",
+                self.run_id,
+                action,
+                failure,
+            )
 
     def _power_off_with_recovery(self, power_off: Callable[[], None]) -> None:
         port = self._power_recovery
@@ -1646,12 +1696,23 @@ class AmplifierMeasurementService(_Service):
                 raise
             try:
                 self._recover_supply(fault, verify_bias=False)
-                power_off()
             except (ProtocolError, OSError, RuntimeError, ValueError) as recovery_error:
                 message = f"安全下电未完成，偏置状态待人工确认: {recovery_error}"
                 port.hold_power_shutdown(message, supply_id=fault.supply_id)
                 self._recovery_event(fault.supply_id, "failed", message)
                 raise error from recovery_error
+            try:
+                power_off()
+            except (ProtocolError, OSError, RuntimeError, ValueError) as retry_error:
+                message = f"安全下电重试失败，偏置状态待人工确认: {retry_error}"
+                port.hold_power_shutdown(message, supply_id=fault.supply_id)
+                self._recovery_event(fault.supply_id, "failed", message)
+                error.failures = tuple(getattr(error, "failures", ())) or (
+                    FailureRecord("安全下电", error),
+                )
+                error.failures += (FailureRecord("安全下电重试", retry_error),)
+                error.args = (f"{error}；安全下电重试失败: {retry_error}",)
+                raise error from retry_error
             self._recovery_event(fault.supply_id, "recovered", "通信已恢复，安全下电已完成")
 
     @staticmethod

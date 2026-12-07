@@ -11,9 +11,9 @@ RF -> 电源 -> 连接 的顺序做尽力清理，并汇总所有失败，语义
 
 from __future__ import annotations
 
-from typing import Any, Callable, List
+from typing import Any, Callable
 
-from application.errors import FailureRecord, cause_of
+from application.errors import cause_of
 from application.ports.measurement_session import (
     CleanupRecord,
     CleanupStepStatus,
@@ -35,46 +35,51 @@ def cleanup_measurement(
     safety_flow: SafetyShutdownFlow | None = None,
     close_resource: bool = True,
 ) -> None:
-    """按 RF -> 电源 -> 连接顺序尽力清理，并汇总所有失败。"""
-    if safety_flow is not None:
-        safety_flow.run(close_resource=close_resource)
-        return
+    """兼容入口：把旧 controller 协议适配到唯一的安全清理内核。"""
+    injected_flow = safety_flow is not None
+    if not injected_flow:
+        logger.info("测量安全清理开始")
+    control = instrument_control
 
-    failures: List[FailureRecord] = []
-    logger.info("测量安全清理开始")
+    def rf_off() -> None:
+        # 能力探测也必须发生在内核的动作边界内，才能聚合描述符/缺属性错误；
+        # 没有信号源时保持原有的跳过语义。
+        if getattr(control, "signal_gen", None) is None:
+            return
+        control.rf_output_off()
 
-    rf_safe = getattr(instrument_control, "signal_gen", None) is None
-    if not rf_safe:
-        try:
-            instrument_control.rf_output_off()
-            rf_safe = True
-        except Exception as error:  # 清理动作必须聚合任意设备错误后继续
-            failures.append(FailureRecord("rf_output", error))
-            logger.exception("RF 关闭失败: %s", error)
+    def close(*, close_rf: bool) -> list[BaseException] | None:
+        # RF 关闭已由内核先行确认；旧端口只负责释放连接。
+        del close_rf
+        return control.close_all(close_rf=False)
 
-    if power_cleanup is not None:
-        try:
-            power_cleanup()
-        except Exception as error:  # 清理动作必须聚合任意设备错误后继续
-            failures.append(FailureRecord("power_supplies", error))
-            logger.exception("电源清理失败: %s", error)
-
-    # RF 未确认关闭时保留连接，与 SafetyShutdownFlow 一致：现场可以重试关闭 RF，
-    # 而不是在一个无法确认输出状态的会话上做进一步动作。
-    if close_resource and rf_safe:
-        try:
-            close_errors = instrument_control.close_all(close_rf=False) or ()
-        except Exception as error:  # 连接释放失败同样进入聚合记录
-            failures.append(FailureRecord("resources", error))
-            logger.exception("仪器连接清理失败: %s", error)
-        else:
-            failures.extend(
-                FailureRecord("resources", error) for error in close_errors
-            )
-
-    if failures:
-        raise InstrumentSafetyError("测量安全清理存在失败", failures) from cause_of(failures)
-    logger.info("测量安全清理完成")
+    flow = safety_flow
+    if flow is None:
+        flow = SafetyShutdownFlow(
+            rf_off=rf_off,
+            power_off=power_cleanup,
+            close=close if close_resource else None,
+        )
+    failure: SafetyShutdownError | None = None
+    try:
+        flow.run(close_resource=close_resource)
+    except SafetyShutdownError as error:
+        failure = error
+    if failure is not None:
+        for item in failure.failures:
+            error = item.error
+            if isinstance(error, BaseException) and error.__traceback__ is not None:
+                logger.error(
+                    "测量安全清理失败 %s", item.describe(),
+                    exc_info=(type(error), error, error.__traceback__),
+                )
+            else:
+                logger.error("测量安全清理失败 %s", item.describe())
+        raise InstrumentSafetyError(
+            "测量安全清理存在失败", failure.failures
+        ) from cause_of(failure.failures)
+    if not injected_flow:
+        logger.info("测量安全清理完成")
 
 
 class SafetyCleanupAdapter:
@@ -108,6 +113,10 @@ class SafetyCleanupAdapter:
 
         def rf_off() -> None:
             try:
+                # 能力探测属于 RF 清理动作的一部分；读取失败必须进入内核聚合，
+                # 不能绕过失败记录并中断后续电源清理。
+                if getattr(control, "signal_gen", None) is None:
+                    return
                 control.rf_output_off()
             except Exception:
                 statuses["rf_output"] = CleanupStepStatus.FAILED
@@ -138,9 +147,8 @@ class SafetyCleanupAdapter:
             )
             return errors
 
-        has_rf = getattr(control, "signal_gen", None) is not None
         flow = SafetyShutdownFlow(
-            rf_off=rf_off if has_rf else None,
+            rf_off=rf_off,
             power_off=power_off if power_cleanup is not None else None,
             close=close if release_resources else None,
         )

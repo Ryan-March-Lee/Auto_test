@@ -15,7 +15,7 @@ r"""门禁：异常分类的语义、归类与核心路径的异常收窄。
 """
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from application.errors import (
     AutoTestError,
@@ -221,6 +221,50 @@ class FailureAggregationTests(unittest.TestCase):
             [str(item) for item in raised.exception.errors],
             ["rf", "power", "close", "close-2"],
         )
+
+    def test_shutdown_delegates_and_preserves_kernel_failure_records(self):
+        original = RuntimeError("rf")
+        failure = FailureRecord("rf_output", original)
+        flow = Mock()
+        flow.run.side_effect = SafetyShutdownError("内核失败", [failure])
+        rf_off = Mock()
+        with patch(
+            "instrument.flow.safety_shutdown_flow.SafetyShutdownFlow",
+            return_value=flow,
+        ):
+            with self.assertRaises(InstrumentSafetyError) as raised:
+                shutdown_instruments(rf_off=rf_off)
+
+        flow.run.assert_called_once_with()
+        rf_off.assert_not_called()
+        self.assertIs(raised.exception.failures[0], failure)
+        self.assertIs(raised.exception.__cause__, original)
+
+    def test_cleanup_measurement_delegates_to_the_same_kernel(self):
+        class _Controller:
+            signal_gen = object()
+
+            def rf_output_off(self):  # pragma: no cover - 内核被替换，不应直接调用
+                raise AssertionError("兼容入口不得自行编排 RF 动作")
+
+            def close_all(self, *, close_rf):  # pragma: no cover - 同上
+                raise AssertionError("兼容入口不得自行编排资源释放")
+
+        flow = Mock()
+        with patch("instrument.flow.cleanup.SafetyShutdownFlow", return_value=flow):
+            cleanup_measurement(_Controller())
+        flow.run.assert_called_once_with(close_resource=True)
+
+    def test_injected_cleanup_flow_preserves_failure_record_identity(self):
+        original = RuntimeError("rf")
+        failure = FailureRecord("rf_output", original)
+        flow = Mock()
+        flow.run.side_effect = SafetyShutdownError("内核失败", [failure])
+        with self.assertRaises(InstrumentSafetyError) as raised:
+            cleanup_measurement(object(), safety_flow=flow)
+        flow.run.assert_called_once_with(close_resource=True)
+        self.assertIs(raised.exception.failures[0], failure)
+        self.assertIs(raised.exception.__cause__, original)
 
     def test_legacy_cleanup_measurement_raises_the_classified_aggregate(self):
         class _Controller:

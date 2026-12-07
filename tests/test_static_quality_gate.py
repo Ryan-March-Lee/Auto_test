@@ -161,9 +161,6 @@ BROAD_CATCH_BASELINE = {
         "ActionBase._emit#1",
     ),
     "instrument/flow/cleanup.py": (
-        "cleanup_measurement#1",
-        "cleanup_measurement#2",
-        "cleanup_measurement#3",
         "SafetyCleanupAdapter.cleanup.rf_off#1",
         "SafetyCleanupAdapter.cleanup.power_off#1",
         "SafetyCleanupAdapter.cleanup.close#1",
@@ -178,11 +175,6 @@ BROAD_CATCH_BASELINE = {
         "PowerController.power_on#1",
         "PowerController._cancellation_guard#1",
         "PowerController._shutdown#1",
-    ),
-    "instrument/safety.py": (
-        "shutdown_instruments#1",
-        "shutdown_instruments#2",
-        "shutdown_instruments#3",
     ),
     "instrument/session.py": (
         "ManagedInstrumentSession.connect#1",

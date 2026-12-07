@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import logging
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -17,10 +19,26 @@ from application.run_stages import RunStageRecorder
 from infrastructure.persistence.operation_log import append_event, iter_operations
 from infrastructure.persistence.run_coordinator import run_lock_identity
 from infrastructure.persistence.run_repository import RunRepository
+from tests.support.process_crash import assert_crashes
 
 
 RUN_ID = "20261022T153000Z_a1b2c3d4"
 NOW = datetime(2026, 10, 22, 15, 30, tzinfo=timezone.utc)
+
+
+def _crash_after_file_discard_intent(root: str) -> None:
+    from unittest.mock import patch
+
+    runs = RunRepository(root)
+    layout, _ = runs.create_run({"demo": True}, run_id=RUN_ID, now=NOW)
+    target = layout.results_dir / "result.json"
+    target.write_text('{"ok": true}', encoding="utf-8")
+    runs.register_file(RUN_ID, target)
+    with patch(
+        "infrastructure.persistence.run_repository.save_run_manifest",
+        side_effect=lambda *_args: os._exit(7),
+    ):
+        runs.discard_file(RUN_ID, "results/result.json")
 
 
 class PendingRecoveryEntryTests(unittest.TestCase):
@@ -41,6 +59,55 @@ class PendingRecoveryEntryTests(unittest.TestCase):
         ):
             with self.assertRaises(KeyboardInterrupt):
                 self.runs.discard_file(RUN_ID, "results/result.json")
+
+    def test_exception_interrupt_after_discard_intent_recovers_with_fresh_repository(self):
+        self._interrupt_file_discard()
+        target = self.root / RUN_ID / "results" / "result.json"
+        self.assertFalse(target.exists())
+
+        restarted = RunRepository(self.root)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(
+                launcher.list_pending_recovery(runs_root=self.root), launcher.EXIT_SUCCESS
+            )
+            self.assertEqual(
+                launcher.recover_pending(runs_root=self.root), launcher.EXIT_SUCCESS
+            )
+            self.assertEqual(
+                launcher.recover_pending(runs_root=self.root), launcher.EXIT_SUCCESS
+            )
+
+        self.assertIn("待恢复已认领隔离项: 1", output.getvalue())
+        self.assertIn("file_discard_intent", output.getvalue())
+        self.assertIn("没有需要续清", output.getvalue())
+        self.assertTrue(target.is_file())
+        manifest = restarted.load_manifest(RUN_ID)
+        reference = next(item for item in manifest.outputs if item.path == "results/result.json")
+        self.assertEqual(reference.sha256, hashlib.sha256(target.read_bytes()).hexdigest())
+
+    def test_process_crash_after_discard_intent_recovers_with_fresh_repository(self):
+        assert_crashes(self, _crash_after_file_discard_intent, str(self.root))
+        target = self.root / RUN_ID / "results" / "result.json"
+        self.assertFalse(target.exists())
+
+        restarted = RunRepository(self.root)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(
+                launcher.recover_pending(runs_root=self.root), launcher.EXIT_SUCCESS
+            )
+            self.assertEqual(
+                launcher.recover_pending(runs_root=self.root), launcher.EXIT_SUCCESS
+            )
+        self.assertIn("已续清 operation_id:", output.getvalue())
+        self.assertIn("没有需要续清", output.getvalue())
+        self.assertTrue(target.is_file())
+        reference = next(
+            item for item in restarted.load_manifest(RUN_ID).outputs
+            if item.path == "results/result.json"
+        )
+        self.assertEqual(reference.sha256, hashlib.sha256(target.read_bytes()).hexdigest())
 
     def test_cli_lists_and_recovers_all_three_claimed_operation_types_idempotently(self):
         self._interrupt_file_discard()

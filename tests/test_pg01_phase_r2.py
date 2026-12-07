@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import shutil
 import tempfile
 import unittest
@@ -25,10 +26,23 @@ from infrastructure.persistence.operation_log import iter_operations
 from infrastructure.persistence.run_coordinator import run_lock_identity
 from infrastructure.persistence.run_repository import RunRepository
 from infrastructure.persistence.terminal_accounting import FileTerminalAccounting
+from tests.support.process_crash import assert_crashes
 
 
 RUN_ID = "20261207T010203Z_abcdef12"
 NOW = datetime(2026, 12, 7, 1, 2, 3, tzinfo=timezone.utc)
+
+
+def _crash_after_terminal_intent(root: str) -> None:
+    from unittest.mock import patch
+
+    runs = RunRepository(root)
+    recorder = RunStageRecorder(runs, RUN_ID, accounting=FileTerminalAccounting(root))
+    recorder.start("cable_loss", now=NOW)
+    with patch.object(
+        RunRepository, "mutate_manifest", side_effect=lambda *_args, **_kwargs: os._exit(7)
+    ):
+        recorder.fail("cable_loss", "measurement failed", now=NOW)
 
 
 class PendingTerminalEntryTests(unittest.TestCase):
@@ -142,6 +156,70 @@ class PendingTerminalEntryTests(unittest.TestCase):
                 launcher.EXIT_SUCCESS,
             )
         self.assertIn("没有待记账", output.getvalue())
+
+    def test_exception_interrupt_after_terminal_intent_recovers_with_fresh_repository(self):
+        self._recorder().start("cable_loss", now=NOW)
+        with patch.object(
+            RunRepository,
+            "mutate_manifest",
+            side_effect=KeyboardInterrupt("process crashed after terminal intent"),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                self._recorder().fail("cable_loss", "measurement failed", now=NOW)
+
+        restarted = RunRepository(self.root)
+        restarted_accounting = FileTerminalAccounting(self.root)
+        [pending] = restarted_accounting.list_pending(run_id=RUN_ID)
+        self.assertIs(restarted.load_manifest(RUN_ID).stage("cable_loss").status, StageStatus.RUNNING)
+
+        for _ in range(2):
+            with self.subTest(retry=_), redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    launcher.retry_terminal(
+                        RUN_ID, operation_id=pending.operation_id, runs_root=self.root
+                    ),
+                    launcher.EXIT_SUCCESS,
+                )
+
+        manifest = restarted.load_manifest(RUN_ID)
+        self.assertIs(manifest.stage("cable_loss").status, StageStatus.FAILED)
+        self.assertEqual(manifest.stage("cable_loss").error, "measurement failed")
+        self.assertEqual(restarted_accounting.list_pending(run_id=RUN_ID), ())
+        results = [
+            event
+            for _path, event in iter_operations(run_lock_identity(self.root, RUN_ID))
+            if event["event"] == "terminal_accounting_result"
+            and event["operation_id"] == UUID(pending.operation_id).hex
+        ]
+        self.assertEqual(len(results), 1)
+
+    def test_process_crash_after_terminal_intent_recovers_with_fresh_repository(self):
+        assert_crashes(self, _crash_after_terminal_intent, str(self.root))
+        restarted = RunRepository(self.root)
+        restarted_accounting = FileTerminalAccounting(self.root)
+        [pending] = restarted_accounting.list_pending(run_id=RUN_ID)
+        self.assertIs(restarted.load_manifest(RUN_ID).stage("cable_loss").status, StageStatus.RUNNING)
+
+        for _ in range(2):
+            with self.subTest(retry=_), redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    launcher.retry_terminal(
+                        RUN_ID, operation_id=pending.operation_id, runs_root=self.root
+                    ),
+                    launcher.EXIT_SUCCESS,
+                )
+
+        manifest = restarted.load_manifest(RUN_ID)
+        self.assertIs(manifest.stage("cable_loss").status, StageStatus.FAILED)
+        self.assertEqual(manifest.stage("cable_loss").error, "measurement failed")
+        self.assertEqual(restarted_accounting.list_pending(run_id=RUN_ID), ())
+        results = [
+            event
+            for _path, event in iter_operations(run_lock_identity(self.root, RUN_ID))
+            if event["event"] == "terminal_accounting_result"
+            and event["operation_id"] == UUID(pending.operation_id).hex
+        ]
+        self.assertEqual(len(results), 1)
 
     def test_cli_retry_uses_pending_facts_and_never_assembles_hardware(self):
         pending = self._interrupt_terminal(target=TerminalTarget.CANCELLED)

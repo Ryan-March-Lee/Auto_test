@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
+import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -27,6 +29,7 @@ from domain.run.models import (
 )
 from infrastructure.persistence.artifact_generator import ArchiveArtifactGenerator
 from infrastructure.persistence.run_repository import RunRepository
+from tests.support.process_crash import assert_crashes
 
 
 RUN_ID = "20261207T010203Z_abcdef12"
@@ -79,6 +82,53 @@ class _FailOnceCsvGenerator:
             if self.csv_attempts == 1:
                 raise ArtifactGenerationError("CSV 首次故意失败")
         return self.inner.generate(request)
+
+
+def _crash_during_completed_artifact_repair(root: str) -> None:
+    runs = RunRepository(root)
+    runs.create_run({}, run_id=RUN_ID, now=CREATED_AT)
+    generator = ArchiveArtifactGenerator(runs, report_plot_renderer=_fake_report_plots)
+    recorder = RunStageRecorder(runs, RUN_ID)
+    recorder.start(STAGE_CABLE_LOSS, now=CREATED_AT)
+    recorder.complete(
+        STAGE_CABLE_LOSS,
+        {
+            "run_id": RUN_ID,
+            "cable_losses": {
+                "1.0": {
+                    "cable1": 0.5,
+                    "cable2": 0.5,
+                    "cable3": 0.0,
+                    "cable4": 0.0,
+                }
+            },
+        },
+        now=CREATED_AT,
+    )
+    recorder.skip(STAGE_DRIVER_MAPPING, now=CREATED_AT)
+    recorder.start(STAGE_AMPLIFIER, now=CREATED_AT)
+    recorder.complete(
+        STAGE_AMPLIFIER, _amplifier_payload(),
+        result_path=AMPLIFIER_RESULT_PATH, now=CREATED_AT,
+    )
+    recorder.complete_run(now=CREATED_AT)
+    ResultArchivalService(runs=runs, generator=generator).archive(
+        ArchivalRequest(RUN_ID, STAGE_AMPLIFIER), now=CREATED_AT
+    )
+    (runs.layout(RUN_ID).run_directory / CSV_PATH).unlink()
+
+    class CrashAfterGenerate:
+        supported_kinds = generator.supported_kinds
+
+        def generate(self, request):
+            generator.generate(request)
+            os._exit(7)
+
+    with patch(
+        "infrastructure.persistence.artifact_generator.ArchiveArtifactGenerator",
+        return_value=CrashAfterGenerate(),
+    ):
+        launcher.repair_artifacts(RUN_ID, runs_root=root)
 
 
 class ArtifactRepairEntryTests(unittest.TestCase):
@@ -183,6 +233,96 @@ class ArtifactRepairEntryTests(unittest.TestCase):
         self.assertEqual(code, launcher.EXIT_SUCCESS, error)
         self.assertIn("无需修复", output)
         self.assertEqual(csv_file.read_bytes(), original)
+
+    def test_exception_interrupt_during_repair_recovers_with_fresh_repository(self):
+        self._complete_amplifier()
+        csv_file = self.root / RUN_ID / CSV_PATH
+        original = csv_file.read_bytes()
+        record = self.runs.load_manifest(RUN_ID).find_artifact(
+            ArtifactKind.CSV, source_result=AMPLIFIER_RESULT_PATH
+        )
+        csv_file.unlink()
+
+        inner_generator = self.generator
+
+        class InterruptAfterGenerate:
+            supported_kinds = inner_generator.supported_kinds
+
+            def generate(self, request):
+                inner_generator.generate(request)
+                raise KeyboardInterrupt("process crashed after staging repaired artifact")
+
+        with self.assertRaises(KeyboardInterrupt):
+            self._call(generator=InterruptAfterGenerate())
+
+        restarted = RunRepository(self.root)
+        self.assertFalse(csv_file.exists())
+        self.assertEqual(
+            restarted.load_manifest(RUN_ID).find_artifact(
+                ArtifactKind.CSV, source_result=AMPLIFIER_RESULT_PATH
+            ),
+            record,
+        )
+        self.assertEqual(list((self.root / RUN_ID / "artifacts").glob("*.tmp")), [])
+
+        code, output, error = self._call()
+
+        self.assertEqual(code, launcher.EXIT_SUCCESS, error)
+        self.assertIn("已修复产物: csv", output)
+        self.assertEqual(csv_file.read_bytes(), original)
+        self.assertEqual(
+            restarted.load_manifest(RUN_ID).find_artifact(
+                ArtifactKind.CSV, source_result=AMPLIFIER_RESULT_PATH
+            ),
+            record,
+        )
+        restarted.verify_artifact_files(RUN_ID)
+
+    def test_process_crash_during_repair_recovers_artifact_without_deleting_stale_staging(self):
+        # 子进程自行建立运行；父进程只负责崩溃后的重试与状态断言。
+        shutil.rmtree(self.root / RUN_ID)
+
+        assert_crashes(self, _crash_during_completed_artifact_repair, str(self.root))
+
+        csv_file = self.root / RUN_ID / CSV_PATH
+        self.runs = RunRepository(self.root)
+        self.generator = ArchiveArtifactGenerator(
+            self.runs, report_plot_renderer=_fake_report_plots
+        )
+        record = self.runs.load_manifest(RUN_ID).find_artifact(
+            ArtifactKind.CSV, source_result=AMPLIFIER_RESULT_PATH
+        )
+        restarted = RunRepository(self.root)
+        self.assertFalse(csv_file.exists())
+        stale = list((self.root / RUN_ID / "artifacts").glob("amplifier.csv.repair-*.tmp"))
+        self.assertEqual(len(stale), 1)
+        original = stale[0].read_bytes()
+        stale_bytes = original
+        self.assertEqual(
+            restarted.load_manifest(RUN_ID).find_artifact(
+                ArtifactKind.CSV, source_result=AMPLIFIER_RESULT_PATH
+            ),
+            record,
+        )
+
+        code, output, error = self._call()
+
+        self.assertEqual(code, launcher.EXIT_SUCCESS, error)
+        self.assertIn("已修复产物: csv", output)
+        self.assertEqual(csv_file.read_bytes(), original)
+        # R-4 不新增清理机制：硬崩溃遗留的旧暂存文件独立存在，不被本次恢复冒充成果。
+        self.assertEqual(stale[0].read_bytes(), stale_bytes)
+        self.assertEqual(
+            set((self.root / RUN_ID / "artifacts").glob("amplifier.csv.repair-*.tmp")),
+            set(stale),
+        )
+        self.assertEqual(
+            restarted.load_manifest(RUN_ID).find_artifact(
+                ArtifactKind.CSV, source_result=AMPLIFIER_RESULT_PATH
+            ),
+            record,
+        )
+        restarted.verify_artifact_files(RUN_ID)
 
     def test_empty_run_id_returns_invalid_without_creating_files(self):
         code, _output, error = self._call("")

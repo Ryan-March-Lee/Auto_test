@@ -40,6 +40,56 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("阶段 cable_loss: failed", output.getvalue())
         self.assertIn("错误: 仪器超时", output.getvalue())
 
+    def test_bad_manifest_fails_closed_for_list_inspect_and_pending_recovery(self):
+        from infrastructure.persistence.operation_log import iter_operations
+        from infrastructure.persistence.run_coordinator import run_lock_identity
+        from infrastructure.persistence.run_repository import RunRepository
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "runs"
+            runs = RunRepository(root)
+            run_id = "20261207T010203Z_abcdef12"
+            layout, _ = runs.create_run({}, run_id=run_id)
+            target = layout.results_dir / "result.json"
+            target.write_text('{"ok": true}', encoding="utf-8")
+            runs.register_file(run_id, target)
+            with patch(
+                "infrastructure.persistence.run_repository.save_run_manifest",
+                side_effect=KeyboardInterrupt("process crashed"),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    runs.discard_file(run_id, "results/result.json")
+            identity = run_lock_identity(root, "recovery")
+            _path, record = next(iter_operations(identity))
+            operation_id = record["operation_id"]
+            quarantine = Path(record["details"]["quarantine"])
+            layout.manifest_path.write_text("{bad", encoding="utf-8")
+            corrupt_manifest = layout.manifest_path.read_bytes()
+
+            output = io.StringIO()
+            error = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(error):
+                code = launcher.main(["--list-runs", "--runs-root", str(root)])
+            self.assertEqual(code, launcher.EXIT_SUCCESS, error.getvalue())
+            self.assertIn(f"{run_id}\t无效:", output.getvalue())
+            self.assertNotIn(f"{run_id}\tcreated", output.getvalue())
+
+            error = io.StringIO()
+            with redirect_stderr(error):
+                code = launcher.main(["--run-id", run_id, "--runs-root", str(root)])
+            self.assertEqual(code, launcher.EXIT_RUN_INVALID)
+            self.assertIn("运行无效", error.getvalue())
+
+            error = io.StringIO()
+            with redirect_stderr(error):
+                code = launcher.main(["--recover-pending", "--runs-root", str(root)])
+            self.assertEqual(code, launcher.EXIT_RUN_INTEGRITY_ERROR)
+            self.assertIn(operation_id, error.getvalue())
+            self.assertIn("人工核查", error.getvalue())
+            self.assertTrue(quarantine.is_file())
+            self.assertFalse(target.exists())
+            self.assertEqual(layout.manifest_path.read_bytes(), corrupt_manifest)
+
     def test_resume_run_does_not_allow_completed_run(self):
         from domain.run.models import RunManifest, RunStatus, StageRecord
 

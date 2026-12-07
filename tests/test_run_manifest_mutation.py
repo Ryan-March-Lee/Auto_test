@@ -1,4 +1,4 @@
-"""PG-01 B-1/B-3：可重复交错、mutation 提交内核与旧写入口兼容性。"""
+"""可重复交错、manifest mutation 提交内核与旧写入口兼容性。"""
 
 from __future__ import annotations
 

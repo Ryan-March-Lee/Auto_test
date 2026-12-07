@@ -1,4 +1,4 @@
-"""PG-01 E-2：文件内容 flush 与进程崩溃证据，不将其冒充断电证据。"""
+"""文件内容 flush 与进程崩溃证据，不将其冒充断电证据。"""
 
 from __future__ import annotations
 

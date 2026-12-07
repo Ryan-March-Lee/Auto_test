@@ -380,7 +380,7 @@ class ResultArchivalService:
                 or generated.size_bytes != record.size_bytes
             ):
                 if record.kind is ArtifactKind.REPORT and not request.legacy_plot_names:
-                    # 阶段 C 之前的报告引用固定图表名；先按新布局重建，摘要不符再按
+                    # 早期报告引用固定图表名；先按新布局重建，摘要不符再按
                     # 旧布局确定性重试。仍不一致则说明内容/环境已变化，不覆盖旧记录。
                     generated = self.generator.generate(
                         replace(request, legacy_plot_names=True)

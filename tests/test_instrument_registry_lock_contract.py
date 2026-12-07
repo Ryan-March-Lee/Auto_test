@@ -1,4 +1,4 @@
-"""PG-01 阶段 E：设备注册表条件更新与保存锁契约。"""
+"""设备注册表条件更新与保存锁契约。"""
 
 from __future__ import annotations
 
@@ -288,7 +288,7 @@ class RegistryConditionalSaveTests(unittest.TestCase):
         self.assertEqual(active_registry_lock_count(), 0)
 
 
-@unittest.skipUnless(os.name == "nt", "E-1 进程锁只承诺 Windows")
+@unittest.skipUnless(os.name == "nt", "设备表保存锁只承诺 Windows")
 class RegistryProcessLockTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

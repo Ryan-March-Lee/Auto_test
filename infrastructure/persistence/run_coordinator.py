@@ -1,4 +1,4 @@
-"""PG-01 运行级协调器：同进程线程互斥与 Windows 本地 NTFS 区域锁。
+"""运行级协调器：同进程线程互斥与 Windows 本地 NTFS 区域锁。
 
 协调身份固定为 ``["pg01-run-v1", normcase(resolve(expanduser(runs_root))), normcase(run_id)]`` 的 SHA-256（Windows）。
 正式与仿真根目录下的同名运行因此互不干扰；相对路径、``..``、大小写和符号链接
@@ -78,7 +78,7 @@ def _normalized_root(root: PathLike) -> Path:
 
 
 def run_lock_identity(root: PathLike, run_id: str) -> RunLockIdentity:
-    """按 A-3 固定编码生成运行锁身份；不创建任何目录或文件。"""
+    """按固定编码生成运行锁身份；不创建任何目录或文件。"""
     validate_run_id(run_id)
     normalized_root = _normalized_root(root)
     # NTFS 目录名不区分大小写；run_id 别名必须进入同一锁域。

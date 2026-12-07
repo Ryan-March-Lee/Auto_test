@@ -1,4 +1,4 @@
-"""PG-01 R-3：历史归档产物修复的生产入口。"""
+"""历史归档产物修复的生产入口。"""
 
 from __future__ import annotations
 

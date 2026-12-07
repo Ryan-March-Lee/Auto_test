@@ -1,4 +1,4 @@
-"""PG-01 R-1：启动续清与待恢复发现的生产入口。"""
+"""启动续清与待恢复发现的生产入口。"""
 
 from __future__ import annotations
 

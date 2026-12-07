@@ -7,7 +7,9 @@
 - 复现命令（仓库根，输出目录须为新目录）：
 
 ```powershell
-$python = 'D:\Anaconda\envs\Auto_test\python.exe'
+$line = Select-String -LiteralPath .env -Pattern '^AUTO_TEST_PYTHON=' | Select-Object -First 1
+$python = ($line.Line -split '=', 2)[1].Trim().Trim('"').Trim("'")
+if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Configured Python interpreter not found' }
 $output = "test_results/parity/$(git rev-parse HEAD)-discovery"
 & $python tools/capture_qml_widget_baseline.py --page discovery --output "$output/static"
 & $python tools/capture_discovery_interaction.py --output "$output/interaction"
@@ -96,14 +98,14 @@ $output = "test_results/parity/$(git rev-parse HEAD)-discovery"
 ## 验证
 
 ```powershell
-& "D:\Anaconda\envs\Auto_test\python.exe" tools/run_tests.py --layer ui
-& "D:\Anaconda\envs\Auto_test\python.exe" tools/run_tests.py --layer integration
-& "D:\Anaconda\envs\Auto_test\python.exe" tools/run_tests.py
+& $python tools/run_tests.py --layer ui
+& $python tools/run_tests.py --layer integration
+& $python tools/run_tests.py
 ```
 
 - `--layer ui`：1,358 项通过（含新增 `tests/ui/test_quick_wait_deck.py`），仓库门禁（架构依赖、呈现边界、异常分类、静态质量、QML 发布门禁、运行时依赖契约、控件清理）全部通过。
 - `--layer integration`：全部模块通过（每个 `tests/integration` 模块独立进程）。
-- 全量离线套件 `tools/run_tests.py`：编译检查、依赖锁校验、仓库门禁、`tests/ui` 与全部 `tests/integration` 模块通过。记录期间出现的 `test_rebinding_power_supplies_keeps_unsaved_power_edits`（`KeyError: 'DP8B1519'`）与本页无关，来自上游 `6b7213a`“应用设备选择时整批替换电源集合”与两条仍按旧行为断言的用例；这些断言已改写为新规则（见“剩余差异”）。
+- 全量离线套件 `tools/run_tests.py`：编译检查、依赖锁校验、仓库门禁、`tests/ui` 与全部 `tests/integration` 模块通过。记录期间出现的 `test_rebinding_power_supplies_keeps_unsaved_power_edits`（`KeyError: 'DP8B1519'`）与本页无关，来自上游 `6b7213a`“应用设备选择时整批替换电源集合”与两条仍按旧行为断言的用例；这些断言已改写为新规则（见“剩余差异”）。2026-12-07 复跑为 4,740 项通过、10 项跳过。
 - 锁定 `qmllint --max-warnings 0`（全部 `presentation/qt/quick/**/*.qml`）通过；QML 发布隔离加载门禁随 `--layer ui` 一起通过。
 - `launcher.py --check` 与 `launcher.py --validate-config` 均通过（配置校验只报告既有的模拟绑定警告）。
 

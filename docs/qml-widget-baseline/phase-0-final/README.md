@@ -44,5 +44,7 @@
 ## 复现
 
 ```powershell
-& 'D:\Anaconda\envs\Auto_test\python.exe' tools/capture_qml_widget_baseline.py --output test_results/parity/c87e8d1d601d80b198833d90db42882d979248c5/recheck
+$line = Select-String -LiteralPath .env -Pattern '^AUTO_TEST_PYTHON=' | Select-Object -First 1
+$python = ($line.Line -split '=', 2)[1].Trim().Trim('"').Trim("'")
+& $python tools/capture_qml_widget_baseline.py --output test_results/parity/c87e8d1d601d80b198833d90db42882d979248c5/recheck
 ```

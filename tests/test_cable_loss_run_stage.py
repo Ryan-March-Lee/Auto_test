@@ -349,6 +349,8 @@ class CableLossRunStageTests(unittest.TestCase):
         use_case.measure_all_frequencies()
 
         use_case.stop_measurement()
+        with self.assertRaises(MeasurementCancelled):
+            use_case.finish_pending_stop()
 
         manifest = self.repository.load_manifest(RUN_ID)
         self.assertEqual(manifest.stage("cable_loss").status, StageStatus.CANCELLED)

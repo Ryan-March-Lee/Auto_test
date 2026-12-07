@@ -19,6 +19,11 @@ class _CableService:
         self.last_result = {"cable_losses": {"2.4": {"cable1": 1.0}}}
         self.continue_called = threading.Event()
         self.stop_called = threading.Event()
+        self.finish_thread = None
+
+    def finish_pending_stop(self):
+        self.finish_thread = threading.get_ident()
+        raise RuntimeError("unexpected direct finish")
 
     def set_step_pause_callback(self, callback):
         self.step_pause_callback = callback
@@ -136,15 +141,21 @@ class GuiWorkerTests(unittest.TestCase):
             sleep_fn=lambda _: None,
         )
 
+        stopped = []
+        worker.signals.stopped.connect(stopped.append)
         with patch("app.gui_runtime.prepare_configuration", return_value=prepared), \
                 patch("app.gui_runtime.create_cable_loss_measurement", return_value=service):
             worker.start()
             self.assertTrue(path1_done.wait(1))
             worker.stop()
             worker.wait(1000)
+            QCoreApplication.processEvents()
 
         self.assertTrue(service.stop_called.is_set())
         self.assertFalse(worker.isRunning())
+        self.assertIsNotNone(service.finish_thread)
+        self.assertNotEqual(service.finish_thread, threading.get_ident())
+        self.assertEqual(stopped, ["用户停止"])
 
     def test_missing_prepared_run_prevents_measurement_service_creation(self):
         worker = CableLossWorker(prepared_run=None, sleep_fn=lambda _: None)

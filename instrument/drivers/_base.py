@@ -18,20 +18,22 @@ class ScpiDriverBase:
         self.transport = transport
         self.connected = False
         self.closed = False
+        self._close_attempted = False
 
     def connect(self, *, timeout_s: float = 10.0) -> None:
+        if self.closed or self._close_attempted:
+            raise RuntimeError("driver 已关闭或关闭未确认")
         self._set_timeout(timeout_s)
-        if self.closed:
-            raise RuntimeError("driver 已关闭")
         self.connected = True
 
     def close(self, *, timeout_s: float = 5.0) -> None:
         if self.closed:
             return
         self._set_timeout(timeout_s)
-        self.closed = True
+        self._close_attempted = True
         self.connected = False
         self.transport.close()
+        self.closed = True
 
     def _set_timeout(self, timeout_s: float) -> None:
         try:

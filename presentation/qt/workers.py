@@ -255,13 +255,11 @@ class CableLossWorker(BaseWorker):
             self._service.measure_all_frequencies()
             self._waiting_for_continue = True
             if self._stop_requested:
-                self._emit_stopped(self.stop_reason)
-                return
+                self._service.finish_pending_stop()
             self._continue_event.wait()
             self._waiting_for_continue = False
             if self._stop_requested:
-                self._emit_stopped(self.stop_reason)
-                return
+                self._service.finish_pending_stop()
             self._service.continue_to_step2()
             result = getattr(self._service, "last_result", None)
             if result is None:

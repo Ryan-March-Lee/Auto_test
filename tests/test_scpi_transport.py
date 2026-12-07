@@ -75,15 +75,31 @@ class MockScpiTransportTests(unittest.TestCase):
         self.assertTrue(transport.closed)
         self.assertEqual(transport.close_count, 1)
 
-    def test_failed_close_is_terminal_and_is_not_retried(self):
+    def test_failed_close_remains_retryable_but_rejects_operations(self):
         transport = MockScpiTransport(fail_on_close=True)
         with self.assertRaises(ScpiTransportError):
             transport.close()
+        self.assertFalse(transport.closed)
         with self.assertRaises(ScpiTransportError):
             transport.write("AFTER CLOSE")
+        with self.assertRaises(ScpiTransportError):
+            transport.query("AFTER CLOSE")
+        transport.fail_on_close = None
+        transport.close()
         transport.close()
         self.assertTrue(transport.closed)
-        self.assertEqual(transport.close_count, 1)
+        self.assertEqual(transport.close_count, 2)
+
+    def test_mock_close_retry_allows_timeout_but_confirmed_close_does_not(self):
+        transport = MockScpiTransport(fail_on_close=True)
+        with self.assertRaises(ScpiTransportError):
+            transport.close()
+        transport.set_timeout_s(1.0)
+        transport.fail_on_close = None
+        transport.close()
+        with self.assertRaises(ScpiTransportError):
+            transport.set_timeout_s(2.0)
+        self.assertEqual(transport.timeout_s, 1.0)
 
     def test_mock_does_not_construct_resource_manager(self):
         with patch("pyvisa.ResourceManager", side_effect=AssertionError("VISA")):
@@ -169,22 +185,42 @@ class VisaScpiTransportTests(unittest.TestCase):
         self.assertIsNotNone(raised.exception.original_error)
         self.assertNotIn("-1073807298", str(raised.exception))
 
-    def test_failed_close_is_terminal_and_is_not_retried(self):
+    def test_close_retries_until_confirmed_then_becomes_idempotent(self):
+        for failures in (1, 2):
+            with self.subTest(consecutive_failures=failures):
+                resource = self.Resource()
+                close_calls = []
+
+                def close():
+                    close_calls.append(1)
+                    if len(close_calls) <= failures:
+                        raise RuntimeError("close failed")
+
+                resource.close = close
+                transport = VisaScpiTransport(resource)
+                for _ in range(failures):
+                    with self.assertRaises(ScpiTransportError) as raised:
+                        transport.close()
+                    self.assertEqual(raised.exception.operation, "close")
+                    self.assertFalse(transport.closed)
+                    self.assertEqual(transport.close_count, len(close_calls))
+                transport.close()
+                transport.close()
+                self.assertTrue(transport.closed)
+                self.assertEqual(transport.close_count, failures + 1)
+                self.assertEqual(len(close_calls), failures + 1)
+
+    def test_operations_after_failed_close_are_rejected_without_touching_resource(self):
         resource = self.Resource()
-        close_calls = []
-
-        def close():
-            close_calls.append(1)
-            raise RuntimeError("close failed")
-
-        resource.close = close
+        resource.close = lambda: (_ for _ in ()).throw(RuntimeError("close failed"))
         transport = VisaScpiTransport(resource)
         with self.assertRaises(ScpiTransportError):
             transport.close()
-        transport.close()
-        self.assertTrue(transport.closed)
-        self.assertEqual(transport.close_count, 1)
-        self.assertEqual(len(close_calls), 1)
+        with self.assertRaises(ScpiTransportError):
+            transport.write("AFTER CLOSE")
+        with self.assertRaises(ScpiTransportError):
+            transport.query("AFTER CLOSE")
+        self.assertEqual(resource.calls, [])
 
     def test_operations_after_close_are_rejected(self):
         resource = self.Resource()
@@ -194,6 +230,30 @@ class VisaScpiTransportTests(unittest.TestCase):
             transport.write("AFTER CLOSE")
         with self.assertRaises(ScpiTransportError):
             transport.query("AFTER CLOSE")
+
+    def test_closed_transport_rejects_timeout_configuration_without_touching_resource(self):
+        class Resource(self.Resource):
+            def __init__(self):
+                self.timeout_writes = 0
+                self.calls = []
+                self.response = "OK"
+
+            @property
+            def timeout(self):
+                return self._timeout
+
+            @timeout.setter
+            def timeout(self, value):
+                self.timeout_writes += 1
+                self._timeout = value
+
+        resource = Resource()
+        transport = VisaScpiTransport(resource)
+        transport.close()
+        writes = resource.timeout_writes
+        with self.assertRaises(ScpiTransportError):
+            transport.set_timeout_s(1.0)
+        self.assertEqual(resource.timeout_writes, writes)
 
     def test_timeout_configuration_failure_is_translated(self):
         class ResourceWithReadOnlyTimeout(self.Resource):

@@ -5,7 +5,11 @@ from types import SimpleNamespace
 from app.cancellation import CancellationToken, MeasurementCancelled
 from application.dto import CableLossMeasurementRequest, validate_generated_measurement_id
 from application.measurements import CableLossUseCase
-from application.ports.measurement_session import SafetyCleanupError
+from application.ports.measurement_session import (
+    CleanupRecord,
+    CleanupStepStatus,
+    SafetyCleanupError,
+)
 from application.ports.stage_result_repository import (
     MeasurementStage,
     StageResultReference,
@@ -14,7 +18,7 @@ from app.events import CheckpointEvent
 from application.run_stages import StageResultNotRecorded
 from domain.run.models import STAGE_CABLE_LOSS
 from tests.contract_doubles import RecordingStageRecorder
-from tests.fakes import safety_cleanup_for
+from tests.fakes import RecordingSafetyCleanup, safety_cleanup_for
 
 
 class _Instrument:
@@ -94,6 +98,7 @@ def _request(
     stage_repository=None,
     frequencies=(1.0,),
     driver_enabled=True,
+    safety_cleanup=None,
 ):
     configuration = {
         "test_frequencies": list(frequencies),
@@ -106,7 +111,7 @@ def _request(
         run_directory=Path("run-directory"),
         measurement_port=instrument,
         stage_recorder=recorder or RecordingStageRecorder("run-cable"),
-        safety_cleanup=safety_cleanup_for(instrument),
+        safety_cleanup=safety_cleanup or safety_cleanup_for(instrument),
         event_sink=events,
         cancellation_token=token,
         result_repository=repository or _Repository(),
@@ -191,10 +196,14 @@ class CableLossUseCaseTests(unittest.TestCase):
         use_case.measure_all_frequencies()
 
         use_case.stop_measurement()
+        self.assertEqual(instrument.close_calls, 0)
+        with self.assertRaises(MeasurementCancelled):
+            use_case.finish_pending_stop()
 
         self.assertEqual(instrument.measured, 1)
         self.assertEqual(instrument.close_calls, 1)
         use_case.stop_measurement()
+        use_case.finish_pending_stop()
         self.assertEqual(instrument.close_calls, 1)
 
     def test_step_pause_callback_is_called_once(self):
@@ -213,13 +222,15 @@ class CableLossUseCaseTests(unittest.TestCase):
         use_case.measure_all_frequencies()
 
         use_case.stop_measurement()
+        with self.assertRaises(MeasurementCancelled):
+            use_case.finish_pending_stop()
 
         record = use_case.last_cleanup_record
         self.assertIsNotNone(record)
         self.assertTrue(record.succeeded)
         self.assertEqual(instrument.close_calls, 1)
 
-    def test_stop_cleanup_failure_is_an_explicit_terminal_error(self):
+    def test_stop_cleanup_failure_remains_cancellation_with_failed_cleanup(self):
         class _CloseFailingInstrument(_Instrument):
             def close_all(self, close_rf=False):
                 self.close_calls += 1
@@ -229,13 +240,17 @@ class CableLossUseCaseTests(unittest.TestCase):
         use_case = CableLossUseCase(_request(instrument), sleep_fn=lambda _: None)
         use_case.measure_all_frequencies()
 
-        with self.assertRaisesRegex(SafetyCleanupError, "测量安全清理存在失败"):
-            use_case.stop_measurement()
+        with self.assertRaises(MeasurementCancelled) as raised:
+            use_case.finish_pending_stop()
+        self.assertIs(raised.exception.cleanup_error.record, use_case.last_cleanup_record)
 
         record = use_case.last_cleanup_record
         self.assertIsNotNone(record)
         self.assertFalse(record.succeeded)
         self.assertIn("close", record.errors)
+        stage, facts = use_case.stage_recorder.cancelled_cleanup[0]
+        self.assertEqual(stage, STAGE_CABLE_LOSS)
+        self.assertEqual(facts.state.value, "failed")
 
     def test_repeated_start_and_continue_are_rejected(self):
         use_case = CableLossUseCase(_request(_Instrument()), sleep_fn=lambda _: None)
@@ -445,6 +460,82 @@ class CableLossUseCaseTests(unittest.TestCase):
             recorder.cancelled,
         )
 
+    def test_cleanup_and_partial_save_failures_are_separate_from_cancelled_terminal(self):
+        token = CancellationToken()
+        record = CleanupRecord(
+            CleanupStepStatus.PERFORMED,
+            CleanupStepStatus.PERFORMED,
+            CleanupStepStatus.FAILED,
+            errors=("close failed",),
+        )
+        cleanup = SafetyCleanupError(record)
+
+        class _FailingPartialRecorder(RecordingStageRecorder):
+            def save_partial(self, *args, **kwargs):
+                raise RuntimeError("partial registry down")
+
+        class _StoppingInstrument(_Instrument):
+            def measure_power_with_average(self):
+                value = super().measure_power_with_average()
+                if self.measured == 3:
+                    token.request_stop(reason="用户停止")
+                return value
+
+        recorder = _FailingPartialRecorder("run-cable")
+        use_case = CableLossUseCase(
+            _request(
+                _StoppingInstrument(),
+                token=token,
+                recorder=recorder,
+                frequencies=(1.0, 2.0),
+                safety_cleanup=RecordingSafetyCleanup(error=cleanup),
+            ),
+            sleep_fn=lambda _: None,
+        )
+        use_case.measure_all_frequencies()
+        with self.assertRaises(MeasurementCancelled) as raised:
+            use_case.continue_to_step2()
+
+        self.assertEqual(raised.exception.reason, "用户停止")
+        self.assertIs(raised.exception.cleanup_error, cleanup)
+        self.assertIsInstance(raised.exception.partial_result_error, RuntimeError)
+        stage, facts = recorder.cancelled_cleanup[0]
+        self.assertEqual(stage, STAGE_CABLE_LOSS)
+        self.assertEqual(facts.state.value, "failed")
+        self.assertEqual(facts.errors, record.errors)
+
+    def test_unknown_cleanup_failure_is_recorded_as_failed_not_unknown(self):
+        token = CancellationToken()
+        token.request_stop(reason="用户停止")
+        use_case = CableLossUseCase(
+            _request(
+                _Instrument(),
+                token=token,
+                safety_cleanup=RecordingSafetyCleanup(error=RuntimeError("cleanup bug")),
+            ),
+            sleep_fn=lambda _: None,
+        )
+        with self.assertRaises(MeasurementCancelled):
+            use_case.measure_all_frequencies()
+        _stage, facts = use_case.stage_recorder.cancelled_cleanup[0]
+        self.assertEqual(facts.state.value, "failed")
+        self.assertIn("cleanup bug", facts.errors)
+
+    def test_unknown_cleanup_failure_without_primary_is_persisted_as_failed(self):
+        use_case = CableLossUseCase(
+            _request(
+                _Instrument(),
+                safety_cleanup=RecordingSafetyCleanup(error=RuntimeError("cleanup bug")),
+            ),
+            sleep_fn=lambda _: None,
+        )
+        use_case.measure_all_frequencies()
+        with self.assertRaisesRegex(RuntimeError, "cleanup bug"):
+            use_case.continue_to_step2()
+        _stage, facts = use_case.stage_recorder.failed_cleanup[0]
+        self.assertEqual(facts.state.value, "failed")
+        self.assertIn("cleanup bug", facts.errors)
+
     def test_unexpected_partial_save_failure_still_cancels_the_stage(self):
         """部分结果保存抛出意外异常时，停止语义与终态都不改变。"""
         token = CancellationToken()
@@ -472,10 +563,13 @@ class CableLossUseCaseTests(unittest.TestCase):
         )
         use_case.measure_all_frequencies()
 
-        with self.assertRaisesRegex(RuntimeError, "partial registry down"):
+        with self.assertRaises(MeasurementCancelled) as raised:
             use_case.continue_to_step2()
 
-        self.assertIn((STAGE_CABLE_LOSS, "用户停止"), recorder.cancelled)
+        self.assertEqual(raised.exception.reason, "用户停止")
+        self.assertIsInstance(raised.exception.partial_result_error, RuntimeError)
+        self.assertTrue(any(stage == STAGE_CABLE_LOSS and "部分结果保存失败" in reason for stage, reason in recorder.cancelled))
+        self.assertIsNotNone(recorder.cancelled_cleanup[0][1])
         self.assertIsNone(use_case.last_partial_result)
         # 停止后的用例已经结束，不能继续。
         with self.assertRaisesRegex(RuntimeError, "已经结束"):

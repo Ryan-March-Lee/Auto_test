@@ -56,6 +56,7 @@ from application.dto.amplifier_inputs import (
     target_input_power_grid,
 )
 from application.dto.measurement_results import DriverMappingInput
+from application.measurements.cleanup import finish_action, finish_cleanup
 from application.measurements.driver_target_grid import require_driver_target_grid
 from application.measurements.timing import (
     DEFAULT_AMPLIFIER_SETTLE_DELAY_S,
@@ -418,6 +419,7 @@ class _Service:
         self.sleep_fn = _require_sleep_fn(sleep_fn)
         self.owns_measurement_port = owns_measurement_port
         self.last_cleanup_record: CleanupRecord | None = None
+        self.last_cleanup_error: BaseException | None = None
 
     @classmethod
     def required_capabilities(cls, config: Any) -> tuple[str, ...]:
@@ -456,6 +458,8 @@ class _Service:
 
     def _cleanup(self, power_cleanup: Callable[[], None] | None = None) -> CleanupRecord:
         """执行安全清理并保存结构化记录；失败记录同样保留在服务上。"""
+        self.last_cleanup_record = None
+        self.last_cleanup_error = None
         try:
             record = self.session.cleanup(
                 power_cleanup=power_cleanup,
@@ -463,7 +467,15 @@ class _Service:
             )
         except SafetyCleanupError as error:
             self.last_cleanup_record = error.record
+            self.last_cleanup_error = error
             raise
+        except Exception as error:
+            self.last_cleanup_error = error
+            raise
+        if not isinstance(record, CleanupRecord):
+            error = TypeError("安全清理端口必须返回 CleanupRecord")
+            self.last_cleanup_error = error
+            raise error
         self.last_cleanup_record = record
         return record
 
@@ -512,7 +524,7 @@ class CableLossService(_Service):
             raw = self.inst_ctrl.measure_power_with_average()
             return _cable_loss_from_reading(raw, frequency)
         finally:
-            self.inst_ctrl.rf_output_off()
+            finish_action(self.inst_ctrl.rf_output_off, primary=sys.exception())
 
     @property
     def path1_losses(self) -> dict[float, float]:
@@ -615,7 +627,7 @@ class CableLossService(_Service):
             return result
         finally:
             if not waiting_for_path2:
-                self._cleanup()
+                finish_cleanup(self._cleanup, primary=sys.exception())
 
 
 class DriverPowerMappingService(_Service):
@@ -752,7 +764,10 @@ class DriverPowerMappingService(_Service):
             self._save(result)
             return result
         finally:
-            self._cleanup(power_cleanup=self.inst_ctrl.power_off_driver)
+            finish_cleanup(
+                lambda: self._cleanup(power_cleanup=self.inst_ctrl.power_off_driver),
+                primary=sys.exception(),
+            )
 
     # -- 单频点扫描 --------------------------------------------------------
 
@@ -829,7 +844,7 @@ class DriverPowerMappingService(_Service):
                 for probe in probes
             ], target_rows
         finally:
-            self.inst_ctrl.rf_output_off()
+            finish_action(self.inst_ctrl.rf_output_off, primary=sys.exception())
 
     def _initial_source_power(self) -> float:
         """最低目标输入 - 预估增益 - 安全余量，并收敛到硬件可设范围。"""
@@ -1508,7 +1523,11 @@ class AmplifierMeasurementService(_Service):
                 if last_progress < boundary:
                     self._progress(boundary, "scan")
         finally:
-            self._finish_action(self.inst_ctrl.rf_output_off, "扫频后的 RF 关闭")
+            finish_action(
+                self.inst_ctrl.rf_output_off,
+                primary=sys.exception(),
+                label="扫频后的 RF 关闭",
+            )
         result = calculate_compression_result(
             [Decibels(value) for value in data["gain"]],
             [PowerDbm(value) for value in data["input_power_dut"]],
@@ -1665,26 +1684,27 @@ class AmplifierMeasurementService(_Service):
             result = {"results": results, "configuration_snapshot": self.configuration_snapshot}
         finally:
             self._finish_action(
-                lambda: self._cleanup_amplifier(self.inst_ctrl.power_off_sequence), "主功放安全清理"
+                lambda: self._cleanup_amplifier(self.inst_ctrl.power_off_sequence),
+                "主功放安全清理",
             )
         self._check_cancelled()
         self._save(result)
         return result
 
-    def _cleanup_amplifier(self, power_off: Callable[[], None]) -> None:
-        super()._cleanup(lambda: self._power_off_with_recovery(power_off))
+    def _cleanup_amplifier(self, power_off: Callable[[], None]) -> CleanupRecord:
+        return super()._cleanup(lambda: self._power_off_with_recovery(power_off))
 
-    def _finish_action(self, action: Callable[[], None], description: str) -> None:
+    def _finish_action(
+        self, action: Callable[[], CleanupRecord], description: str
+    ) -> None:
         primary = sys.exception()
         if primary is not None and not isinstance(primary, MeasurementCancelled):
             logger.error("主功放测量异常 run_id=%s", self.run_id, exc_info=primary)
         try:
-            action()
-        except (CleanupError, ProtocolError, OSError, RuntimeError, ValueError) as error:
-            if primary is None:
-                raise
+            finish_cleanup(action, primary=primary)
+        except Exception:
             logger.exception("%s失败 run_id=%s", description, self.run_id)
-            primary.add_note(f"{description}失败: {error}")
+            raise
 
 
 __all__ = [

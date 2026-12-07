@@ -111,7 +111,7 @@ class SignalGeneratorDriver(ScpiDriverBase):
                     command="OUTP:STAT OFF",
                     original_error=exc,
                 ) from exc
-        self.closed = True
+        self._close_attempted = True
         self.connected = False
         try:
             self.transport.close()
@@ -121,6 +121,7 @@ class SignalGeneratorDriver(ScpiDriverBase):
                 operation="close",
                 original_error=exc,
             ) from exc
+        self.closed = True
 
     @staticmethod
     def _format_number(value: float) -> str:

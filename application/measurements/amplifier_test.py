@@ -23,6 +23,7 @@ from application.dto import (
     generate_measurement_id,
 )
 from application.errors import ConfigurationError
+from application.measurements.cleanup import attach_secondary_error, cleanup_facts
 from application.measurements.driver_target_grid import require_driver_target_grid
 from application.measurements.services import AmplifierMeasurementService
 from application.measurements.timing import (
@@ -168,6 +169,7 @@ class AmplifierMeasurementUseCase:
         self.measurement_results: dict[str, Any] = {}
         self.last_result: MeasurementResult | None = None
         self.last_partial_result: MeasurementResult | None = None
+        self.last_partial_error: BaseException | None = None
         self._partial_saved = False
 
     @property
@@ -211,12 +213,14 @@ class AmplifierMeasurementUseCase:
             return result
         except MeasurementCancelled as error:
             try:
-                self._save_partial(error.reason)
+                self._save_partial(error.reason, primary=error)
             finally:
                 # 停止必须是确定的终态：部分结果保存（含意外异常）不得让阶段
                 # 停留在 running，也不得改动“本次已停止”的语义。
                 self._record_cancel(
-                    getattr(error, "reason", None) or "测量已取消",
+                    self._cancellation_reason(
+                        getattr(error, "reason", None) or "测量已取消", error
+                    ),
                     primary=error,
                 )
             raise
@@ -224,12 +228,10 @@ class AmplifierMeasurementUseCase:
             self._record_failure(error)
             raise
 
-    def _save_partial(self, reason: str) -> None:
-        """保存停止前已经完整扫完的频点。
-
-        可预期的持久化失败（I/O、数据契约）只记录日志，停止照常成立；其余异常原样
-        上抛，由调用点的 ``finally`` 保证阶段已经落到 ``cancelled``。
-        """
+    def _save_partial(
+        self, reason: str, *, primary: BaseException | None = None
+    ) -> None:
+        """保存停止前已经完整扫完的频点，失败不覆盖取消主异常。"""
         if self._partial_saved or not self._stage_open:
             return
         try:
@@ -252,8 +254,31 @@ class AmplifierMeasurementUseCase:
                 archive_path=str(Path(self.run_directory) / reference.path)
             )
             self._partial_saved = True
-        except (OSError, TypeError, ValueError):
+        except (OSError, TypeError, ValueError) as error:
             logger.exception("保存主功放部分结果失败")
+            self._attach_partial_error(primary, error)
+        except Exception as error:
+            logger.exception("保存主功放部分结果出现意外异常")
+            self._attach_partial_error(primary, error)
+            if primary is None:
+                raise
+
+    def _attach_partial_error(
+        self, primary: BaseException | None, error: BaseException
+    ) -> None:
+        self.last_partial_error = error
+        if primary is not None:
+            attach_secondary_error(
+                primary, "partial_result_error", "部分结果保存失败", error
+            )
+
+    @staticmethod
+    def _cancellation_reason(reason: str, primary: BaseException) -> str:
+        error = getattr(primary, "partial_result_error", None)
+        if error is None:
+            return reason
+        detail = str(error) or type(error).__name__
+        return f"{reason}\n部分结果保存失败: {type(error).__name__}: {detail}"
 
     # -- 运行契约：校准输入 ------------------------------------------------
 
@@ -402,7 +427,7 @@ class AmplifierMeasurementUseCase:
             lambda: self.stage_recorder.fail(
                 STAGE_AMPLIFIER,
                 details,
-                cleanup=self._cleanup_facts(),
+                cleanup=self._cleanup_facts(error),
             ),
             run_id=self.run_id,
             stage=STAGE_AMPLIFIER,
@@ -422,7 +447,7 @@ class AmplifierMeasurementUseCase:
             lambda: self.stage_recorder.cancel(
                 STAGE_AMPLIFIER,
                 reason,
-                cleanup=self._cleanup_facts(),
+                cleanup=self._cleanup_facts(primary),
             ),
             run_id=self.run_id,
             stage=STAGE_AMPLIFIER,
@@ -439,8 +464,14 @@ class AmplifierMeasurementUseCase:
             return
         raise accounting_error
 
-    def _cleanup_facts(self) -> CleanupFacts:
-        return CleanupFacts.from_record(self.last_cleanup_record)
+    def _cleanup_facts(self, primary: BaseException | None = None) -> CleanupFacts:
+        return cleanup_facts(
+            primary,
+            getattr(primary, "cleanup_record", self.last_cleanup_record)
+            if primary is not None
+            else self.last_cleanup_record,
+            fallback_error=self._service.last_cleanup_error,
+        )
 
     def _try_record(
         self,

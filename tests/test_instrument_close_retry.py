@@ -1,0 +1,99 @@
+import unittest
+
+from instrument.drivers import (
+    ScpiPowerSupplyDriver,
+    ScpiSpectrumAnalyzerDriver,
+    SignalGeneratorDriver,
+)
+from instrument.ports import InstrumentState
+from instrument.session import ManagedInstrumentSession
+from instrument.transport import VisaScpiTransport
+
+
+class _Resource:
+    def __init__(self, *, fail_close=False):
+        self.timeout = None
+        self.close_calls = 0
+        self.fail_close = fail_close
+
+    def write(self, _command):
+        pass
+
+    def query(self, _command):
+        return "OK"
+
+    def close(self):
+        self.close_calls += 1
+        if self.fail_close:
+            raise RuntimeError("VISA close failed")
+
+
+class InstrumentCloseRetryTests(unittest.TestCase):
+    def test_session_retry_reaches_visa_and_does_not_reclose_successful_devices(self):
+        resources = [_Resource(fail_close=True), _Resource(), _Resource()]
+        drivers = [
+            SignalGeneratorDriver(VisaScpiTransport(resources[0])),
+            ScpiSpectrumAnalyzerDriver(VisaScpiTransport(resources[1])),
+            ScpiPowerSupplyDriver(VisaScpiTransport(resources[2])),
+        ]
+        session = ManagedInstrumentSession(*drivers)
+        session.validate()
+        session.connect()
+        session.prepare(frequency_hz=1e9, bandwidth_hz=1e6)
+
+        with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+            session.close()
+
+        self.assertEqual(session.state, InstrumentState.STOPPING)
+        self.assertEqual([resource.close_calls for resource in resources], [1, 1, 1])
+        self.assertIn(drivers[0], session._attempted)
+        self.assertIn(drivers[0], session._connected)
+        self.assertNotIn(drivers[1], session._attempted)
+        self.assertNotIn(drivers[2], session._attempted)
+        self.assertFalse(drivers[0].closed)
+        self.assertFalse(drivers[0].connected)
+
+        resources[0].fail_close = False
+        session.close()
+        session.close()
+
+        self.assertEqual(session.state, InstrumentState.CLEANED)
+        self.assertEqual([resource.close_calls for resource in resources], [2, 1, 1])
+        self.assertTrue(all(driver.closed for driver in drivers))
+        self.assertEqual(session._attempted, [])
+        self.assertEqual(session._connected, [])
+
+    def test_unknown_rf_state_with_disconnected_source_is_not_released(self):
+        class UnknownSource:
+            connected = False
+            closed = False
+            transport = None
+
+            def connect(self, *, timeout_s):
+                pass
+
+            def close(self, *, timeout_s):
+                raise AssertionError("RF 未确认时不得释放")
+
+        class PassiveDevice:
+            connected = False
+            closed = False
+
+            def connect(self, *, timeout_s):
+                pass
+
+            def close(self, *, timeout_s):
+                self.closed = True
+
+        source = UnknownSource()
+        session = ManagedInstrumentSession(source, PassiveDevice(), PassiveDevice())
+        session.validate()
+        session.connect()
+        with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+            session.close()
+        self.assertIn(source, session._attempted)
+        self.assertEqual(session.state, InstrumentState.STOPPING)
+
+
+if __name__ == "__main__":
+    unittest.main()

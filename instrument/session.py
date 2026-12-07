@@ -355,10 +355,26 @@ class ManagedInstrumentSession:
                         self._attempted.remove(device)
             return errors
 
+        rf_off = None
+        if self.can_disable_rf and self.signal_generator in self._attempted:
+            rf_state = getattr(self.signal_generator, "rf_enabled", None)
+            transport = getattr(self.signal_generator, "transport", None)
+            can_write = getattr(self.signal_generator, "connected", True) and not getattr(
+                transport, "_close_attempted", False
+            )
+            # 连接仍可用时始终执行一次显式 RF 关闭（兼容 close_rf=True 的端口
+            # 契约，并让故障注入/状态复核生效）；只有已确认 RF 关闭且连接不再
+            # 可用时才能跳过。未知状态绝不能在断开连接后被当作安全。
+            if can_write or rf_state is not False:
+                def _confirm_rf_off() -> None:
+                    if not can_write:
+                        raise RuntimeError("信号源 RF 状态未知且连接已不可用，无法确认关闭")
+                    self.set_rf_enabled(False, timeout_s=timeout_s)
+
+                rf_off = _confirm_rf_off
         try:
             shutdown_instruments(
-                rf_off=(lambda: self.set_rf_enabled(False, timeout_s=timeout_s))
-                if self.can_disable_rf else None,
+                rf_off=rf_off,
                 power_off=lambda: self.power_off(timeout_s=timeout_s)
                 if self.can_disable_power else None,
                 close=close_owned,

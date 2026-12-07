@@ -53,8 +53,8 @@ class MockScpiTransport:
 
     The mock never imports or constructs a VISA ResourceManager.  Timeout rules
     are command based so tests can exercise timeout handling without sleeping.
-    ``close`` is terminal and attempts the underlying close operation at most
-    once, including when the configured close operation fails.
+    ``close`` is terminal only after success; a configured close failure can be
+    cleared to exercise retries, while ordinary operations remain rejected.
     """
 
     def __init__(
@@ -82,6 +82,7 @@ class MockScpiTransport:
         self.operations: list[tuple[str, str]] = []
         self.closed = False
         self.close_count = 0
+        self._close_attempted = False
 
     def write(self, command: str) -> None:
         command = _validate_command(command)
@@ -118,7 +119,7 @@ class MockScpiTransport:
     def close(self) -> None:
         if self.closed:
             return
-        self.closed = True
+        self._close_attempted = True
         self.close_count += 1
         if self.fail_on_close:
             raise ScpiTransportError(
@@ -126,16 +127,19 @@ class MockScpiTransport:
                 operation="close",
                 original_error=self.fail_on_close if isinstance(self.fail_on_close, Exception) else None,
             )
+        self.closed = True
 
     def set_timeout_s(self, timeout_s: float) -> None:
         timeout_s = float(timeout_s)
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("timeout_s 必须是有限正数")
+        if self.closed:
+            raise ScpiTransportError("SCPI transport 已关闭", operation="transport")
         self.timeout_s = timeout_s
 
     def _ensure_open(self) -> None:
-        if self.closed:
-            raise ScpiTransportError("SCPI transport 已关闭", operation="transport")
+        if self.closed or self._close_attempted:
+            raise ScpiTransportError("SCPI transport 已关闭或关闭未确认", operation="transport")
 
     def _raise_if_timeout(self, rule: FailureRule, command: str, operation: str) -> None:
         if _matches_failure_rule(rule, command):

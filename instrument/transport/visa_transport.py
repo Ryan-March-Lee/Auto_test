@@ -19,9 +19,10 @@ class VisaScpiTransport:
     """Translate a VISA resource into the small :class:`ScpiTransport` API.
 
     Resource ownership stays here: the caller supplies the resource and this
-    adapter closes it exactly once.  Closing is terminal even if the underlying
-    resource reports an error.  It deliberately does not create a VISA
-    ResourceManager, which keeps driver and unit tests hardware-independent.
+    adapter closes it once per confirmed release.  A failed close remains
+    retryable, while ordinary operations are rejected until that retry succeeds.
+    It deliberately does not create a VISA ResourceManager, which keeps driver
+    and unit tests hardware-independent.
     """
 
     def __init__(self, resource: Any, *, timeout_s: float = 5.0, recorder: Any = None) -> None:
@@ -32,6 +33,7 @@ class VisaScpiTransport:
         self.timeout_s = float(timeout_s)
         self.closed = False
         self.close_count = 0
+        self._close_attempted = False
         try:
             self.resource.timeout = _timeout_ms(self.timeout_s)
         except Exception as exc:
@@ -55,7 +57,9 @@ class VisaScpiTransport:
         timeout_s = float(timeout_s)
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("timeout_s 必须是有限正数")
-        self._ensure_open()
+        if self.closed:
+            raise ScpiTransportError("SCPI transport 已关闭", operation="transport")
+        # 关闭重试仍需要设置超时；这不是普通读写，不把未确认关闭误当作可用连接。
         try:
             self.resource.timeout = _timeout_ms(timeout_s)
         except Exception as exc:
@@ -86,16 +90,17 @@ class VisaScpiTransport:
     def close(self) -> None:
         if self.closed:
             return
-        self.closed = True
+        self._close_attempted = True
         self.close_count += 1
         try:
             self.resource.close()
         except Exception as exc:
             raise _translate_error(exc, "close", "close") from exc
+        self.closed = True
 
     def _ensure_open(self) -> None:
-        if self.closed:
-            raise ScpiTransportError("SCPI transport 已关闭", operation="transport")
+        if self.closed or self._close_attempted:
+            raise ScpiTransportError("SCPI transport 已关闭或关闭未确认", operation="transport")
 
 
 def is_visa_transfer_failure(error: ScpiTransportError) -> bool:

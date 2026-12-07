@@ -1,0 +1,120 @@
+import unittest
+
+from app.cancellation import CancellationMode, MeasurementCancelled
+from application.errors import MeasurementError
+from application.measurements.cleanup import (
+    attach_secondary_error,
+    cleanup_facts,
+    finish_action,
+    finish_cleanup,
+)
+from application.ports.measurement_session import (
+    CleanupRecord,
+    CleanupStepStatus,
+    SafetyCleanupError,
+)
+
+
+def _record(*, failed=False):
+    return CleanupRecord(
+        CleanupStepStatus.FAILED if failed else CleanupStepStatus.PERFORMED,
+        CleanupStepStatus.PERFORMED,
+        CleanupStepStatus.FAILED if failed else CleanupStepStatus.PERFORMED,
+        errors=("close failed",) if failed else (),
+    )
+
+
+class MeasurementCleanupTests(unittest.TestCase):
+    def test_cleanup_result_matrix_preserves_primary_identity_and_separate_facts(self):
+        for primary in (
+            None,
+            MeasurementCancelled(CancellationMode.STOP, "用户停止"),
+            MeasurementError("measurement failed"),
+        ):
+            for failed in (False, True):
+                with self.subTest(primary=type(primary).__name__, cleanup_failed=failed):
+                    record = _record(failed=failed)
+                    cleanup_error = SafetyCleanupError(record)
+                    calls = []
+
+                    def cleanup():
+                        calls.append(1)
+                        if failed:
+                            raise cleanup_error
+                        return record
+
+                    if primary is None and failed:
+                        with self.assertRaises(SafetyCleanupError) as raised:
+                            finish_cleanup(cleanup)
+                        self.assertIs(raised.exception, cleanup_error)
+                    else:
+                        result = finish_cleanup(cleanup, primary=primary)
+                        self.assertIs(result, record)
+                    self.assertEqual(calls, [1])
+                    if primary is None:
+                        continue
+                    if failed:
+                        self.assertIs(primary.cleanup_error, cleanup_error)
+                        self.assertIs(primary.cleanup_record, record)
+                        self.assertTrue(any("清理失败" in note for note in primary.__notes__))
+                    else:
+                        self.assertFalse(hasattr(primary, "cleanup_error"))
+                        self.assertIsNone(getattr(primary, "cleanup_record", None))
+                    if isinstance(primary, MeasurementCancelled):
+                        self.assertEqual(primary.reason, "用户停止")
+
+    def test_unexpected_cleanup_failure_is_not_silently_ignored(self):
+        unexpected = RuntimeError("unexpected cleanup")
+        primary = MeasurementCancelled(CancellationMode.STOP, "用户停止")
+
+        def cleanup():
+            raise unexpected
+
+        with self.assertRaises(RuntimeError) as raised:
+            finish_cleanup(cleanup)
+        self.assertIs(raised.exception, unexpected)
+        finish_cleanup(cleanup, primary=primary)
+        self.assertIs(primary.cleanup_error, unexpected)
+        self.assertIsNone(primary.cleanup_record)
+
+    def test_returned_failure_record_is_not_treated_as_success(self):
+        record = _record(failed=True)
+        primary = MeasurementError("measurement failed")
+        result = finish_cleanup(lambda: record, primary=primary)
+        self.assertIs(result, record)
+        self.assertIs(primary.cleanup_record, record)
+        self.assertIsInstance(primary.cleanup_error, SafetyCleanupError)
+        with self.assertRaises(SafetyCleanupError):
+            finish_cleanup(lambda: record)
+
+    def test_unknown_cleanup_failure_is_persisted_as_failed_fact(self):
+        primary = MeasurementError("measurement failed")
+        error = RuntimeError("unexpected cleanup")
+        finish_cleanup(lambda: (_ for _ in ()).throw(error), primary=primary)
+        facts = cleanup_facts(primary, None)
+        self.assertEqual(facts.state.value, "failed")
+        self.assertIn("unexpected cleanup", facts.errors)
+
+    def test_local_cleanup_failure_survives_successful_outer_cleanup(self):
+        primary = MeasurementError("measurement failed")
+        finish_action(
+            lambda: (_ for _ in ()).throw(RuntimeError("rf off")), primary=primary
+        )
+        facts = cleanup_facts(primary, _record())
+        self.assertEqual(facts.state.value, "failed")
+        self.assertIn("rf off", facts.errors)
+
+    def test_secondary_failure_is_attached_without_replacing_primary(self):
+        primary = MeasurementCancelled(CancellationMode.STOP, "用户停止")
+        secondary = RuntimeError("partial registry down")
+        attached = attach_secondary_error(
+            primary, "partial_result_error", "部分结果保存失败", secondary
+        )
+        self.assertIs(attached, primary)
+        self.assertIs(primary.partial_result_error, secondary)
+        self.assertTrue(any("partial registry down" in note for note in primary.__notes__))
+        self.assertEqual(primary.reason, "用户停止")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1118,7 +1118,9 @@ class IndependentWizardTests(unittest.TestCase):
             release.set()
             self.wait_for_wiring("路径 2")
             self.click("rejectWiring")
-            self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=5000))
+            # 停止收尾现在全部在 worker 内执行，包含持久化安全路径复核；慢盘上
+            # 不能再用 GUI 同步收尾的 5 秒预算，等待的是真实终态而非固定睡眠。
+            self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=15000))
             self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
             session = workspace.cable_loss_page
             self.assertTrue(session.result["frequencies"])
@@ -1204,7 +1206,9 @@ class IndependentWizardTests(unittest.TestCase):
                 self.wait_for_wiring("路径 2")
                 self.assertEqual(open_wiring.call_args.args[0], "cable_loss_path2_no_driver")
             self.click("rejectWiring")
-            self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=5000))
+            # 停止收尾现在全部在 worker 内执行，包含持久化安全路径复核；慢盘上
+            # 不能再用 GUI 同步收尾的 5 秒预算，等待的是真实终态而非固定睡眠。
+            self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=15000))
             self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
             self.assertIs(run.run_repository.load_manifest(run.run_id).stages["cable_loss"].status,
                           StageStatus.CANCELLED)

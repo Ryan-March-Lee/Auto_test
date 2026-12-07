@@ -234,14 +234,15 @@ class CableLossServiceTests(unittest.TestCase):
 class _CleanupObservableInstrument:
     """记录清理动作，并可在测量或关闭连接时注入失败。"""
 
-    def __init__(self, *, close_error=None):
+    def __init__(self, *, close_error=None, measurement_error=None):
         self.signal_gen = object()
         self.rf_off_calls = 0
         self.close_calls = 0
         self.close_error = close_error
+        self.measurement_error = measurement_error or ValueError("measurement failed")
 
     def set_frequency(self, frequency):
-        raise ValueError("measurement failed")
+        raise self.measurement_error
 
     def set_power(self, power):
         pass
@@ -284,16 +285,19 @@ class _NormalInstrument(_Instrument):
 
     signal_gen = object()
 
-    def __init__(self):
+    def __init__(self, *, close_error=None):
         super().__init__()
         self.rf_off_calls = 0
         self.close_calls = 0
+        self.close_error = close_error
 
     def rf_output_off(self):
         self.rf_off_calls += 1
 
     def close_all(self, close_rf=False):
         self.close_calls += 1
+        if self.close_error is not None:
+            raise self.close_error
         return []
 
 
@@ -305,13 +309,31 @@ class CableLossServiceCleanupFailureTests(unittest.TestCase):
         self.assertEqual(instrument.rf_off_calls, 1)
         self.assertEqual(instrument.close_calls, 1)
 
-    def test_cleanup_failure_surfaces_and_keeps_measurement_error_as_context(self):
-        instrument = _CleanupObservableInstrument(close_error=RuntimeError("close"))
-        with self.assertRaisesRegex(RuntimeError, "测量安全清理存在失败") as raised:
-            _make_service(instrument).run()
-        # 清理失败是安全关键错误，必须优先抛出；原始测量异常保留在上下文中。
-        self.assertIsInstance(raised.exception.__context__, ValueError)
+    def test_cleanup_failure_is_attached_without_replacing_measurement_error(self):
+        primary = ValueError("measurement failed")
+        instrument = _CleanupObservableInstrument(
+            close_error=RuntimeError("close"), measurement_error=primary
+        )
+        service = _make_service(instrument)
+        with self.assertRaises(ValueError) as raised:
+            service.run()
+        self.assertIs(raised.exception, primary)
+        self.assertIs(primary.cleanup_record, service.last_cleanup_record)
+        self.assertFalse(primary.cleanup_record.succeeded)
+        self.assertIsInstance(primary.cleanup_error, RuntimeError)
+        self.assertTrue(any("清理失败" in note for note in primary.__notes__))
         self.assertEqual(instrument.close_calls, 1)
+
+    def test_cleanup_failure_is_attached_without_replacing_cancellation(self):
+        instrument = _NormalInstrument(close_error=RuntimeError("close"))
+        token = CancellationToken()
+        token.request_stop(reason="用户停止")
+        service = _make_service(instrument, cancellation_token=token)
+        with self.assertRaises(MeasurementCancelled) as raised:
+            service.run()
+        self.assertEqual(raised.exception.reason, "用户停止")
+        self.assertIs(raised.exception.cleanup_record, service.last_cleanup_record)
+        self.assertFalse(raised.exception.cleanup_record.succeeded)
 
     def test_borrowed_port_is_not_closed_when_measurement_fails(self):
         instrument = _CleanupObservableInstrument()
@@ -351,14 +373,54 @@ class CableLossServiceCleanupRecordTests(unittest.TestCase):
         instrument = _CleanupObservableInstrument(close_error=RuntimeError("close"))
         service = _make_service(instrument)
 
-        with self.assertRaisesRegex(RuntimeError, "测量安全清理存在失败"):
+        with self.assertRaisesRegex(ValueError, "measurement failed") as raised:
             service.run()
+        self.assertIs(raised.exception.cleanup_record, service.last_cleanup_record)
 
         record = service.last_cleanup_record
         self.assertIsNotNone(record)
         self.assertFalse(record.succeeded)
         self.assertEqual(record.resources, CleanupStepStatus.FAILED)
         self.assertIn("close", record.errors)
+
+    def test_unknown_cleanup_failure_does_not_reuse_previous_success_record(self):
+        cleanup = RecordingSafetyCleanup()
+        service = _make_service(_NormalInstrument(), safety_cleanup=cleanup)
+        service.run()
+        previous = service.last_cleanup_record
+        self.assertTrue(previous.succeeded)
+        cleanup.error = RuntimeError("unexpected cleanup")
+        with self.assertRaises(RuntimeError):
+            service.run()
+        self.assertIsNone(service.last_cleanup_record)
+        self.assertIs(service.last_cleanup_error, cleanup.error)
+
+    def test_invalid_cleanup_return_is_unknown_failure_not_a_fake_record(self):
+        class InvalidCleanup(RecordingSafetyCleanup):
+            def cleanup(self, *, power_cleanup=None, release_resources=True):
+                return {"succeeded": True}
+
+        service = _make_service(_NormalInstrument(), safety_cleanup=InvalidCleanup())
+        with self.assertRaisesRegex(TypeError, "CleanupRecord"):
+            service.run()
+        self.assertIsNone(service.last_cleanup_record)
+        self.assertIsInstance(service.last_cleanup_error, TypeError)
+
+    def test_local_rf_failure_does_not_replace_measurement_error(self):
+        class Instrument(_NormalInstrument):
+            def set_frequency(self, frequency):
+                raise ValueError("measurement failed")
+
+            def rf_output_off(self):
+                raise RuntimeError("rf off failed")
+
+        instrument = Instrument()
+        service = _make_service(instrument)
+        with self.assertRaisesRegex(ValueError, "measurement failed") as raised:
+            service.run()
+        self.assertIsInstance(raised.exception.cleanup_error, RuntimeError)
+        self.assertTrue(any("rf off failed" in note for note in raised.exception.__notes__))
+        self.assertFalse(service.last_cleanup_record.succeeded)
 
     def test_stopped_run_still_produces_a_cleanup_record(self):
         instrument = _NormalInstrument()

@@ -730,10 +730,12 @@ class AmplifierMeasurementUseCaseTests(unittest.TestCase):
         )
         use_case = AmplifierMeasurementUseCase(request, sleep_fn=lambda _: None)
 
-        with self.assertRaisesRegex(RuntimeError, "partial registry down"):
+        with self.assertRaises(MeasurementCancelled) as raised:
             use_case.measure_all_frequencies()
+        self.assertIsInstance(raised.exception.partial_result_error, RuntimeError)
+        self.assertTrue(any("部分结果保存失败" in reason for _stage, reason in use_case.stage_recorder.cancelled))
 
-        self.assertIn((STAGE_AMPLIFIER, "用户停止"), recorder.cancelled)
+        self.assertTrue(recorder.cancelled[0][1].startswith("用户停止\n部分结果保存失败"))
         self.assertEqual(recorder.failed, [])
         self.assertIsNone(use_case.last_partial_result)
 

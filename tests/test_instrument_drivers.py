@@ -713,6 +713,32 @@ class InstrumentDriverTests(unittest.TestCase):
         driver.close()
         self.assertTrue(transport.closed)
 
+    def test_transport_close_failure_is_retryable_for_base_and_signal_generator_drivers(self):
+        for driver_type in (ScpiPowerSupplyDriver, SignalGeneratorDriver):
+            with self.subTest(driver=driver_type.__name__):
+                transport = MockScpiTransport(fail_on_close=RuntimeError("close failed"))
+                driver = driver_type(transport)
+                driver.connect()
+                for _ in range(2):
+                    with self.assertRaises(ScpiTransportError):
+                        driver.close()
+                    self.assertFalse(driver.closed)
+                    self.assertFalse(driver.connected)
+                    self.assertFalse(transport.closed)
+                    with self.assertRaises(RuntimeError):
+                        driver._require_connected()
+                transport.fail_on_close = None
+                driver.close()
+                driver.close()
+                self.assertTrue(driver.closed)
+                self.assertFalse(driver.connected)
+                self.assertTrue(transport.closed)
+                self.assertEqual(transport.close_count, 3)
+                with patch.object(transport, "set_timeout_s") as set_timeout:
+                    with self.assertRaises(RuntimeError):
+                        driver.connect()
+                    set_timeout.assert_not_called()
+
     def test_operation_timeout_is_applied_to_transport(self):
         transport = MockScpiTransport()
         driver = SignalGeneratorDriver(transport)

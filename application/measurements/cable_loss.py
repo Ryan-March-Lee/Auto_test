@@ -173,18 +173,7 @@ class CableLossUseCase:
                 self._step_pause_callback("请连接路径2")
             return result
         except MeasurementCancelled as error:
-            try:
-                self._save_partial(error.reason, primary=error)
-            finally:
-                # 停止必须是确定的终态：部分结果保存（含意外异常）不得让阶段
-                # 停留在 running，也不得改动“本次已停止”的语义。
-                self._terminal = True
-                self._record_cancel(
-                    self._cancellation_reason(
-                        getattr(error, "reason", None) or "测量已取消", error
-                    ),
-                    primary=error,
-                )
+            self._finish_cancelled(error)
             raise
         except Exception as error:
             if self._waiting_for_path2:
@@ -219,18 +208,7 @@ class CableLossUseCase:
             self._terminal = True
             return result
         except MeasurementCancelled as error:
-            try:
-                self._save_partial(error.reason, primary=error)
-            finally:
-                # 停止必须是确定的终态：部分结果保存（含意外异常）不得让阶段
-                # 停留在 running，也不得改动“本次已停止”的语义。
-                self._terminal = True
-                self._record_cancel(
-                    self._cancellation_reason(
-                        getattr(error, "reason", None) or "测量已取消", error
-                    ),
-                    primary=error,
-                )
+            self._finish_cancelled(error)
             raise
         except Exception as error:
             self._record_failure(error)
@@ -258,13 +236,26 @@ class CableLossUseCase:
         )
         try:
             finish_cleanup(self._service.cleanup, primary=primary)
+        finally:
+            # 路径 1、路径 2 与等待点共用同一取消收尾：清理后保存部分结果，
+            # 再登记 cancelled；保存或记账失败均不能改写取消主异常。
+            self._finish_cancelled(primary)
+        raise primary
+
+    def _finish_cancelled(self, primary: MeasurementCancelled) -> None:
+        """在同一 worker 收尾边界完成部分结果保存与 cancelled 记账。"""
+        try:
             self._save_partial(primary.reason, primary=primary)
         finally:
+            # 停止必须是确定的终态：部分结果保存（含意外异常）不得让阶段
+            # 停留在 running，也不得改动“本次已停止”的语义。
+            self._terminal = True
             self._record_cancel(
-                self._cancellation_reason(primary.reason, primary),
+                self._cancellation_reason(
+                    getattr(primary, "reason", None) or "测量已取消", primary
+                ),
                 primary=primary,
             )
-        raise primary
 
     def _save_partial(
         self, reason: str, *, primary: BaseException | None = None

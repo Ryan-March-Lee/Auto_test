@@ -437,8 +437,12 @@ class _Service:
     def _wait_or_cancel(self, seconds: float) -> None:
         """等待稳定，并在返回到采样前再次检查停止请求。"""
         self._check_cancelled()
-        if self.sleep_fn is not _SYSTEM_SLEEP:
-            # 仿真倍率与测试时钟以整次等待为单位，不按真实时间重复调用。
+        cancellable_wait = getattr(self.sleep_fn, "wait_cancellable", None)
+        if isinstance(self.cancellation_token, CancellationToken) and callable(cancellable_wait):
+            # 仿真/倍率等待保留自己的时钟，同时把休眠交给令牌的 Event，停止立即可唤醒。
+            cancellable_wait(seconds, self.cancellation_token)
+        elif self.sleep_fn is not _SYSTEM_SLEEP:
+            # 兼容旧的一参数测试时钟：它必须及时返回，不能自己无限阻塞。
             self.sleep_fn(seconds)
         elif isinstance(self.cancellation_token, CancellationToken):
             self.cancellation_token.wait(seconds)

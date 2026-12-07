@@ -262,6 +262,23 @@ ApplicationWindow {{
         self.app.processEvents()
         self.assertFalse(window.isVisible())
 
+    def test_false_qml_shutdown_keeps_window_open_for_a_retry(self):
+        outcomes = iter((False, True))
+        window, binding, _engine = self._window(lambda: next(outcomes))
+        failures = []
+        binding.closeFailed.connect(failures.append)
+
+        self.assertFalse(window.close())
+        self.app.processEvents()
+        self.assertTrue(window.isVisible())
+        self.assertFalse(binding.consumePermission())
+        self.assertEqual(failures, [])
+
+        self.assertFalse(window.close())
+        self.app.processEvents()
+        self.assertFalse(window.isVisible())
+        self.assertFalse(binding.consumePermission())
+
     def test_second_close_consumes_permission_without_an_extra_cleanup(self):
         shutdown = Mock(return_value=True)
         window, _binding, _engine = self._window(shutdown)

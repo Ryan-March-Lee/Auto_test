@@ -35,10 +35,20 @@ class CloseActions:
 class WindowShutdown:
     """Run one ordered shutdown at a time, allowing retry after a failure."""
 
-    def __init__(self, coordinator, controller, actions: CloseActions) -> None:
+    def __init__(
+        self,
+        coordinator,
+        controller,
+        actions: CloseActions,
+        *,
+        measurement_timeout_ms: int = 5000,
+    ) -> None:
+        if isinstance(measurement_timeout_ms, bool) or not isinstance(measurement_timeout_ms, int) or measurement_timeout_ms < 0:
+            raise ValueError("measurement_timeout_ms 必须是非负整数")
         self._coordinator = coordinator
         self._controller = controller
         self._actions = actions
+        self._measurement_timeout_ms = measurement_timeout_ms
         self._running = False
         self._step = "检查运行状态"
 
@@ -78,7 +88,7 @@ class WindowShutdown:
         self._step = "作废接线确认"
         actions.invalidate_wiring()
         self._step = "停止测量线程"
-        if controller.is_busy and not controller.shutdown(timeout_ms=5000):
+        if controller.is_busy and not controller.shutdown(timeout_ms=self._measurement_timeout_ms):
             return "测量线程未能在关闭期限内停止；窗口保持打开"
         self._step = "停止仪器连接线程"
         if not coordinator.stop_instrument_worker(5000):

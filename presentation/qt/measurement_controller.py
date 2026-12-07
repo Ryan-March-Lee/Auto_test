@@ -6,7 +6,7 @@ from dataclasses import replace
 from typing import Any, Callable
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QCoreApplication, QEventLoop, QObject, Signal
 from application.lifecycle import MeasurementRuntimeCoordinator, StopIntent
 
 from .measurement_controller_contract import (
@@ -129,6 +129,9 @@ class MeasurementController:
     def _start(self, kind: MeasurementKind, command: MeasurementCommand) -> bool:
         if not isinstance(command, MeasurementCommand):
             raise TypeError("command 必须是 MeasurementCommand")
+        if self._shutdown_waiting:
+            self.signals.rejected.emit("测量正在关闭，不能开始新的测量")
+            return False
         if self.is_busy:
             self.signals.rejected.emit("已有测量正在运行")
             return False
@@ -335,37 +338,48 @@ class MeasurementController:
 
         关闭窗口时不能无限期阻塞 Qt GUI 线程。若 worker 未在期限内退出，
         保留 worker 引用并返回 ``False``，由窗口拒绝关闭，等待后续重试。
-        controller 不负责关闭外部注入的 measurement port。
+        线程退出后只消费 worker 的真实终态信号；若没有任何终态信号，则登记失败，
+        不能把停止请求本身当作成功停止。controller 不负责关闭外部注入的 measurement port。
         """
         if not isinstance(timeout_ms, int) or timeout_ms < 0:
             raise ValueError("timeout_ms 必须是非负整数")
+        if self._shutdown_waiting:
+            return False
         worker = self._worker
         if worker is None:
             return not self._state.is_active
-        if self._state.is_active and not self._request_stop():
-            return False
-        if self._worker is not worker:
-            return not self.is_busy
-        wait = getattr(worker, "wait", None)
-        if not callable(wait):
-            return False
+        self._shutdown_waiting = True
         try:
-            self._shutdown_waiting = True
+            if self._state.is_active and not self._request_stop():
+                return False
+            if self._worker is not worker:
+                return not self.is_busy
+            wait = getattr(worker, "wait", None)
+            if not callable(wait):
+                return False
             completed = wait(timeout_ms)
+            if not completed:
+                self.signals.error.emit("测量线程未能在关闭期限内停止")
+                return False
+
+            # worker 的 stopped/error/finished 信号与 QThread.finished 一样采用 queued
+            # 连接。等待线程退出后只消费必要的 Qt 事件，排除用户输入，避免关窗期间重入。
+            if self._worker_lifecycle.thread_signal is not None:
+                QCoreApplication.processEvents(
+                    QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents
+                )
+            # 终态兜底必须能执行；等待期间的线程结束回调仍被上面的标志抑制。
+            self._shutdown_waiting = False
+            if self._worker is worker:
+                if self._state.is_active:
+                    # 线程确实已退出，但没有报告任何业务终态：这是失败，而不是成功停止。
+                    self._on_thread_finished()
+                else:
+                    self._cleanup_worker()
+                    self.signals.thread_finished.emit()
+            return not self.is_busy
         finally:
             self._shutdown_waiting = False
-        if not completed:
-            self.signals.error.emit("测量线程未能在关闭期限内停止")
-            return False
-
-        view = self._state.view_state
-        if view is not None and self._state.status is MeasurementStatus.STOPPING:
-            reason = view.stop_reason or "用户停止"
-            self._set_state(view.kind, view.stop(reason))
-            self.signals.stopped.emit(reason)
-        self._cleanup_worker()
-        self.signals.thread_finished.emit()
-        return True
 
     def continue_cable_loss_stage2(self) -> bool:
         if self._state.kind is not MeasurementKind.CABLE_LOSS or self._state.status is not MeasurementStatus.WAITING_FOR_CONTINUE or self._worker is None:

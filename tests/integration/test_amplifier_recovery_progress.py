@@ -3,7 +3,7 @@
 import os
 import unittest
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 from tempfile import TemporaryDirectory
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -11,7 +11,6 @@ os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
 from PySide6.QtWidgets import QApplication, QWidget
 
-from app.cancellation import CancellationMode, MeasurementCancelled
 from app.events import RecoveryProgressEvent
 from app.gui_runtime import _CallbackEventSink
 from infrastructure.filesystem.paths import PathService
@@ -30,17 +29,17 @@ from tests.support.quick_stage_rail import wait_for_quick
 class _RecoveryService:
     def __init__(self, callbacks):
         self.sink = _CallbackEventSink(callbacks)
+        self.cancellation_token = callbacks["cancellation_token"]
         self.events = Queue()
 
     def measure_all_frequencies(self):
         while True:
-            event = self.events.get(timeout=10)
-            if event is None:
-                raise MeasurementCancelled(CancellationMode.STOP, "用户停止")
+            self.cancellation_token.raise_if_cancelled()
+            try:
+                event = self.events.get(timeout=0.05)
+            except Empty:
+                continue
             self.sink.publish(event)
-
-    def stop_measurement(self):
-        self.events.put(None)
 
 
 class AmplifierRecoveryProgressTests(unittest.TestCase):

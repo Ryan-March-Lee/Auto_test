@@ -74,6 +74,35 @@ class _AmplifierService:
         self.measure_called.set()
 
 
+class _CancellableService:
+    """消费共享令牌，模拟用例在安全边界清理并传播取消。"""
+
+    def __init__(self):
+        self.last_result = None
+        self.last_partial_result = None
+        self.token = None
+        self.measure_calls = 0
+        self.cleanup_calls = 0
+        self.cleanup_thread = None
+
+    def set_step_pause_callback(self, _callback):
+        pass
+
+    def measure_all_frequencies(self):
+        self.measure_calls += 1
+        try:
+            self.token.raise_if_cancelled()
+            raise AssertionError("cancelled service must not start a measurement scan")
+        finally:
+            self.cleanup_calls += 1
+            self.cleanup_thread = threading.get_ident()
+
+    def finish_pending_stop(self):
+        self.cleanup_calls += 1
+        self.cleanup_thread = threading.get_ident()
+        self.token.raise_if_cancelled()
+
+
 class _StopDuringValidation:
     """在 worker 校验运行契约时触发停止请求的替身运行契约。
 
@@ -151,7 +180,7 @@ class GuiWorkerTests(unittest.TestCase):
             worker.wait(1000)
             QCoreApplication.processEvents()
 
-        self.assertTrue(service.stop_called.is_set())
+        self.assertFalse(service.stop_called.is_set())
         self.assertFalse(worker.isRunning())
         self.assertIsNotNone(service.finish_thread)
         self.assertNotEqual(service.finish_thread, threading.get_ident())
@@ -227,8 +256,8 @@ class GuiWorkerTests(unittest.TestCase):
         self.assertEqual(stopped, ["用户停止"])
         self.assertIsNone(worker.service)
 
-    def test_cable_loss_stop_after_assembly_emits_stopped(self):
-        service = _CableService(threading.Event())
+    def test_cable_loss_stop_after_assembly_enters_cancellation_path(self):
+        service = _CancellableService()
         stopped = []
         worker = CableLossWorker(
             prepared_run=self._contract_run(),
@@ -236,14 +265,16 @@ class GuiWorkerTests(unittest.TestCase):
         )
         worker.signals.stopped.connect(stopped.append)
 
-        def create_and_stop(*_args, **_kwargs):
+        def create_and_stop(*_args, **kwargs):
+            service.token = kwargs["cancellation_token"]
             worker.stop()
             return service
 
         worker.measurement_factory = create_and_stop
         worker.run()
 
-        self.assertTrue(service.stop_called.is_set())
+        self.assertEqual(service.measure_calls, 1)
+        self.assertEqual(service.cleanup_calls, 1)
         self.assertEqual(stopped, ["用户停止"])
         self.assertIsNone(worker.measurement_port)
 
@@ -363,6 +394,55 @@ class GuiWorkerTests(unittest.TestCase):
                 worker.run()
                 self.assertIs(worker.unreleased_port, port)
 
+    def test_construction_cancellation_without_unreleased_port_emits_stopped(self):
+        for worker_type in (CableLossWorker, DriverMappingWorker, AmplifierWorker):
+            with self.subTest(worker=worker_type.__name__):
+                def cancel_during_construction(*_args, **_kwargs):
+                    worker.cancellation_token.request_stop(reason="构造期间停止")
+                    worker.cancellation_token.raise_if_cancelled()
+
+                worker = worker_type(
+                    prepared_run=self._contract_run(),
+                    measurement_factory=cancel_during_construction,
+                )
+                errors = []
+                stopped = []
+                worker.signals.error.connect(errors.append)
+                worker.signals.stopped.connect(stopped.append)
+
+                worker.run()
+
+                self.assertEqual(errors, [])
+                self.assertEqual(stopped, ["构造期间停止"])
+
+    def test_construction_failure_after_stop_keeps_unreleased_port_visible(self):
+        for worker_type in (CableLossWorker, DriverMappingWorker, AmplifierWorker):
+            with self.subTest(worker=worker_type.__name__):
+                port = object()
+                primary = RuntimeError("assembly failed after stop")
+                primary.unreleased_port = port
+                errors = []
+                stopped = []
+
+                def fail_after_stop(*_args, **_kwargs):
+                    worker.stop()
+                    raise primary
+
+                worker = worker_type(
+                    prepared_run=self._contract_run(),
+                    measurement_factory=fail_after_stop,
+                )
+                worker.signals.error.connect(errors.append)
+                worker.signals.stopped.connect(stopped.append)
+                worker.run()
+
+                self.assertEqual(
+                    errors,
+                    [f"应用用例构造失败: {primary}"],
+                )
+                self.assertEqual(stopped, [])
+                self.assertIs(worker.unreleased_port, port)
+
     def test_measurement_construction_failure_does_not_close_injected_port(self):
         class _Port:
             def __init__(self):
@@ -386,6 +466,143 @@ class GuiWorkerTests(unittest.TestCase):
         self.assertEqual(errors, ["应用用例构造失败: assembly failed"])
         self.assertEqual(port.close_calls, [])
         self.assertIsNone(worker.measurement_port)
+
+    def test_running_cancellation_with_unreleased_port_is_an_error_for_all_workers(self):
+        for worker_type in (CableLossWorker, DriverMappingWorker, AmplifierWorker):
+            with self.subTest(worker=worker_type.__name__):
+                port = object()
+                worker = worker_type(prepared_run=self._contract_run())
+
+                class UnconfirmedService:
+                    last_partial_result = None
+                    cleanup_calls = 0
+
+                    def set_step_pause_callback(self, _callback):
+                        pass
+
+                    def measure_all_frequencies(self):
+                        self.cleanup_calls += 1
+                        worker.cancellation_token.request_stop(reason="用户停止")
+                        try:
+                            worker.cancellation_token.raise_if_cancelled()
+                        except Exception as error:
+                            error.unreleased_port = port
+                            raise
+
+                service = UnconfirmedService()
+                worker.measurement_factory = lambda *_args, **_kwargs: service
+                errors = []
+                stopped = []
+                worker.signals.error.connect(errors.append)
+                worker.signals.stopped.connect(stopped.append)
+
+                worker.run()
+
+                self.assertEqual(service.cleanup_calls, 1)
+                self.assertIs(worker.unreleased_port, port)
+                self.assertEqual(stopped, [])
+                self.assertEqual(len(errors), 1)
+                self.assertIn("用户停止", errors[0])
+
+    def test_stop_before_run_only_sets_shared_cancellation_token(self):
+        for worker_type in (CableLossWorker, DriverMappingWorker, AmplifierWorker):
+            with self.subTest(worker=worker_type.__name__):
+                worker = worker_type(prepared_run=self._contract_run())
+                service = Mock()
+                worker._service = service
+
+                worker.stop()
+
+                self.assertTrue(worker.cancellation_token.is_cancelled)
+                self.assertEqual(worker.cancellation_token.reason, "用户停止")
+                service.stop_measurement.assert_not_called()
+
+    def test_measurement_workers_share_token_and_stop_wakes_service_wait(self):
+        class _BlockingService:
+            def __init__(self):
+                self.last_result = None
+                self.entered = threading.Event()
+                self.stop_called = threading.Event()
+                self.cleanup_thread = None
+
+            def stop_measurement(self):
+                self.cleanup_thread = threading.get_ident()
+                self.stop_called.set()
+
+            def set_step_pause_callback(self, _callback):
+                pass
+
+            def measure_all_frequencies(self):
+                self.entered.set()
+                self.token.wait(5)
+
+        for worker_type in (CableLossWorker, DriverMappingWorker, AmplifierWorker):
+            with self.subTest(worker=worker_type.__name__):
+                service = _BlockingService()
+                factory_tokens = []
+                stopped = []
+
+                def factory(*_args, **kwargs):
+                    token = kwargs["cancellation_token"]
+                    factory_tokens.append(token)
+                    service.token = token
+                    return service
+
+                worker = worker_type(
+                    prepared_run=self._contract_run(),
+                    sleep_fn=lambda _: None,
+                    measurement_factory=factory,
+                )
+                worker.signals.stopped.connect(stopped.append)
+                worker.start()
+                try:
+                    self.assertTrue(service.entered.wait(1))
+                    self.assertEqual(factory_tokens, [worker.cancellation_token])
+
+                    started = time.monotonic()
+                    worker.stop()
+                    self.assertLess(time.monotonic() - started, 0.5)
+                    self.assertFalse(service.stop_called.is_set())
+                    self.assertTrue(worker.wait(1000))
+                finally:
+                    worker.stop()
+                    worker.wait(1000)
+
+                QCoreApplication.processEvents()
+                self.assertFalse(worker.isRunning())
+                self.assertFalse(service.stop_called.is_set())
+                self.assertEqual(stopped, ["用户停止"])
+
+    def test_cable_loss_stop_wakes_checkpoint_without_synchronous_service_call(self):
+        path1_done = threading.Event()
+        service = _CableService(path1_done)
+        worker = CableLossWorker(
+            prepared_run=self._contract_run(),
+            sleep_fn=lambda _: None,
+            measurement_factory=lambda *_args, **_kwargs: service,
+        )
+        stopped = []
+        worker.signals.stopped.connect(stopped.append)
+        worker.start()
+        try:
+            self.assertTrue(path1_done.wait(1))
+            deadline = time.monotonic() + 1
+            while not worker._waiting_for_continue and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(worker._waiting_for_continue)
+
+            worker.stop()
+
+            self.assertFalse(service.stop_called.is_set())
+            self.assertTrue(worker.wait(1000))
+        finally:
+            worker.stop()
+            worker.wait(1000)
+
+        QCoreApplication.processEvents()
+        self.assertFalse(worker.isRunning())
+        self.assertNotEqual(service.finish_thread, threading.get_ident())
+        self.assertEqual(stopped, ["用户停止"])
 
     def test_driver_mapping_stop_before_run_skips_measurement(self):
         worker = DriverMappingWorker(prepared_run=None, sleep_fn=lambda _: None)
@@ -417,16 +634,17 @@ class GuiWorkerTests(unittest.TestCase):
         self.assertEqual(stopped, ["用户停止"])
         self.assertIsNone(worker.service)
 
-    def test_driver_mapping_stop_after_assembly_cancels_service_without_scan(self):
+    def test_driver_mapping_stop_after_assembly_enters_cancellation_path(self):
         worker = DriverMappingWorker(
             prepared_run=self._contract_run(),
             sleep_fn=lambda _: None,
         )
-        service = _DriverMappingService()
+        service = _CancellableService()
         stopped = []
         worker.signals.stopped.connect(stopped.append)
 
-        def create_and_stop(*_args, **_kwargs):
+        def create_and_stop(*_args, **kwargs):
+            service.token = kwargs["cancellation_token"]
             worker.stop()
             return service
 
@@ -435,8 +653,8 @@ class GuiWorkerTests(unittest.TestCase):
         ):
             worker.run()
 
-        self.assertTrue(service.stop_called.is_set())
-        self.assertFalse(service.measure_called.is_set())
+        self.assertEqual(service.measure_calls, 1)
+        self.assertEqual(service.cleanup_calls, 1)
         self.assertEqual(stopped, ["用户停止"])
 
     def test_amplifier_stop_before_run_skips_measurement(self):
@@ -467,16 +685,17 @@ class GuiWorkerTests(unittest.TestCase):
         factory.assert_not_called()
         self.assertEqual(stopped, ["用户停止"])
 
-    def test_amplifier_stop_after_assembly_cancels_service_without_scan(self):
+    def test_amplifier_stop_after_assembly_enters_cancellation_path(self):
         worker = AmplifierWorker(
             prepared_run=self._contract_run(),
             sleep_fn=lambda _: None,
         )
-        service = _AmplifierService()
+        service = _CancellableService()
         stopped = []
         worker.signals.stopped.connect(stopped.append)
 
-        def create_and_stop(*_args, **_kwargs):
+        def create_and_stop(*_args, **kwargs):
+            service.token = kwargs["cancellation_token"]
             worker.stop()
             return service
 
@@ -485,12 +704,12 @@ class GuiWorkerTests(unittest.TestCase):
         ):
             worker.run()
 
-        self.assertTrue(service.stop_called.is_set())
-        self.assertFalse(service.measure_called.is_set())
+        self.assertEqual(service.measure_calls, 1)
+        self.assertEqual(service.cleanup_calls, 1)
         self.assertEqual(stopped, ["用户停止"])
 
     def test_stopped_worker_emits_the_saved_partial_result_before_stopped(self):
-        service = _AmplifierService()
+        service = _CancellableService()
         service.last_partial_result = {"status": "cancelled", "results": {"1.0": {}}}
         worker = AmplifierWorker(
             prepared_run=self._contract_run(),
@@ -502,7 +721,8 @@ class GuiWorkerTests(unittest.TestCase):
             lambda reason: events.append(("stopped", reason))
         )
 
-        def create_and_stop(*_args, **_kwargs):
+        def create_and_stop(*_args, **kwargs):
+            service.token = kwargs["cancellation_token"]
             worker.stop()
             return service
 
@@ -526,31 +746,33 @@ class GuiWorkerTests(unittest.TestCase):
             def __init__(self):
                 self.last_result = None
 
-            def stop_measurement(self):
+            def set_step_pause_callback(self, _callback):
                 pass
 
             def measure_all_frequencies(self):
                 worker.stop()
                 raise RuntimeError("partial registry down")
 
-        service = _StoppingThenFailing()
-        worker = DriverMappingWorker(
-            prepared_run=self._contract_run(),
-            sleep_fn=lambda _: None,
-            measurement_factory=lambda *_args, **_kwargs: service,
-        )
-        events = []
-        messages = []
-        worker.signals.error.connect(lambda text: events.append(("error", text)))
-        worker.signals.stopped.connect(
-            lambda reason: events.append(("stopped", reason))
-        )
-        worker.signals.message.connect(messages.append)
+        for worker_type in (CableLossWorker, DriverMappingWorker, AmplifierWorker):
+            with self.subTest(worker=worker_type.__name__):
+                service = _StoppingThenFailing()
+                worker = worker_type(
+                    prepared_run=self._contract_run(),
+                    sleep_fn=lambda _: None,
+                    measurement_factory=lambda *_args, **_kwargs: service,
+                )
+                events = []
+                messages = []
+                worker.signals.error.connect(lambda text: events.append(("error", text)))
+                worker.signals.stopped.connect(
+                    lambda reason: events.append(("stopped", reason))
+                )
+                worker.signals.message.connect(messages.append)
 
-        worker.run()
+                worker.run()
 
-        self.assertEqual(events, [("stopped", "用户停止")])
-        self.assertTrue(any("partial registry down" in text for text in messages))
+                self.assertEqual(events, [("stopped", "用户停止")])
+                self.assertTrue(any("partial registry down" in text for text in messages))
 
     def test_instrument_worker_closes_port_if_handoff_fails(self):
         class _Port:

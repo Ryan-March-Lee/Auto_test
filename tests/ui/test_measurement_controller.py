@@ -1,10 +1,11 @@
 import os
+import time
 import unittest
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 
-from PySide6.QtCore import QThread
+from PySide6.QtCore import QThread, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 from shiboken6 import isValid
@@ -218,7 +219,7 @@ class MeasurementControllerTests(unittest.TestCase):
         worker.signals.finished.emit()
         self.assertEqual(events, [("stopped", "用户停止")])
 
-    def test_shutdown_stops_worker_with_timeout_and_cleans_reference(self):
+    def test_shutdown_worker_exit_without_terminal_is_a_failure(self):
         command = MeasurementCommand("config.json", _PREPARED_RUN)
         self.assertTrue(self.controller.start_amplifier(command))
         worker = self.workers[-1]
@@ -226,7 +227,37 @@ class MeasurementControllerTests(unittest.TestCase):
         self.assertTrue(self.controller.shutdown(timeout_ms=25))
         self.assertEqual(worker.stop_calls, 1)
         self.assertIsNone(self.controller.current_worker)
-        self.assertEqual(self.controller.state.status, MeasurementStatus.CANCELLED)
+        self.assertEqual(self.controller.state.status, MeasurementStatus.FAILED)
+        self.assertEqual(
+            self.errors,
+            ["worker 线程结束但未报告终态"],
+        )
+
+    def test_shutdown_uses_worker_stopped_signal_as_terminal(self):
+        class StoppingWorker(Worker):
+            def wait(self, timeout=None):
+                self.signals.stopped.emit("用户停止")
+                return True
+
+        worker = StoppingWorker()
+        controller = MeasurementController(
+            {MeasurementKind.AMPLIFIER: lambda *_args, **_kwargs: worker},
+            lambda: "config.json",
+        )
+        errors = []
+        stopped = []
+        controller.signals.error.connect(errors.append)
+        controller.signals.stopped.connect(stopped.append)
+
+        self.assertTrue(
+            controller.start_amplifier(MeasurementCommand("config.json", _PREPARED_RUN))
+        )
+        self.assertTrue(controller.shutdown(timeout_ms=25))
+        self.assertEqual(worker.stop_calls, 1)
+        self.assertIsNone(controller.current_worker)
+        self.assertEqual(controller.state.status, MeasurementStatus.CANCELLED)
+        self.assertEqual(stopped, ["用户停止"])
+        self.assertEqual(errors, [])
 
     def test_shutdown_timeout_keeps_worker_for_retry(self):
         command = MeasurementCommand("config.json", _PREPARED_RUN)
@@ -465,6 +496,49 @@ class QtMeasurementThreadTests(unittest.TestCase):
     def setUpClass(cls):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_shutdown_processes_queued_real_thread_terminal(self):
+        class DelayedStoppedWorker(BaseWorker):
+            def run(self):
+                time.sleep(0.05)
+                self.signals.stopped.emit("用户停止")
+
+        worker = DelayedStoppedWorker()
+        controller = MeasurementController(
+            {MeasurementKind.AMPLIFIER: lambda *_args, **_kwargs: worker},
+            lambda: "config.json",
+        )
+        errors = []
+        stopped = []
+        rejected = []
+        reentrant = []
+        controller.signals.error.connect(errors.append)
+        controller.signals.stopped.connect(stopped.append)
+        controller.signals.rejected.connect(rejected.append)
+
+        def try_reenter():
+            reentrant.append(controller.start_amplifier(MeasurementCommand("config.json", _PREPARED_RUN)))
+            reentrant.append(controller.shutdown(0))
+
+        try:
+            self.assertTrue(
+                controller.start_amplifier(
+                    MeasurementCommand("config.json", _PREPARED_RUN)
+                )
+            )
+            QTimer.singleShot(0, try_reenter)
+            self.assertTrue(controller.shutdown(1000))
+            self.assertEqual(reentrant, [False, False])
+            self.assertEqual(rejected, ["测量正在关闭，不能开始新的测量"])
+            self.assertIsNone(controller.current_worker)
+            self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
+            self.assertEqual(stopped, ["用户停止"])
+            self.assertEqual(errors, [])
+        finally:
+            worker.stop()
+            worker.wait(1000)
+            self.app.processEvents()
+            flush_deferred_deletes()
 
     def test_business_completion_waits_for_real_qthread_to_exit(self):
         allow_exit = Event()

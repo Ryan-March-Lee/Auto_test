@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -55,14 +56,35 @@ def operation_directory(identity: RunLockIdentity, operation_id: str) -> Path:
     return identity.control_directory / "operations" / canonical
 
 
+_VERIFIED_ANCESTORS: set[str] = set()
+_VERIFIED_ANCESTORS_GUARD = threading.Lock()
+
+
+def _path_key(path: Path) -> str:
+    return os.path.normcase(str(path))
+
+
 def _ensure_safe_directory(path: Path) -> None:
-    """拒绝通过链接/联接借用控制目录；只创建本协议自己的普通目录。"""
+    """拒绝通过链接/联接借用控制目录；只创建本协议自己的普通目录。
+
+    父目录的安全事实验证一次即可；每次仍复核目标目录本身的符号链接和最终解析
+    位置，防止目录被替换后借用缓存。慢盘上不必为每条事件重复解析整棵父目录。
+    """
     path.mkdir(parents=True, exist_ok=True)
-    for candidate in (path, *path.parents):
+    if path.is_symlink():
+        raise ValueError(f"控制目录不得是符号链接: {path}")
+    if path.exists() and _path_key(path.resolve()) != _path_key(path):
+        raise ValueError(f"控制目录不得解析到其它位置: {path}")
+    with _VERIFIED_ANCESTORS_GUARD:
+        missing = [candidate for candidate in path.parents if _path_key(candidate) not in _VERIFIED_ANCESTORS]
+    for candidate in missing:
         if candidate.is_symlink():
             raise ValueError(f"控制目录不得是符号链接: {candidate}")
-        if candidate.exists() and os.path.normcase(str(candidate.resolve())) != os.path.normcase(str(candidate)):
+        if candidate.exists() and _path_key(candidate.resolve()) != _path_key(candidate):
             raise ValueError(f"控制目录不得解析到其它位置: {candidate}")
+    if missing:
+        with _VERIFIED_ANCESTORS_GUARD:
+            _VERIFIED_ANCESTORS.update(_path_key(candidate) for candidate in missing)
 
 
 def append_event(

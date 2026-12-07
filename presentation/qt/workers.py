@@ -9,7 +9,7 @@ import time
 
 from PySide6.QtCore import QThread, QObject, Signal
 
-from app.cancellation import MeasurementCancelled
+from app.cancellation import CancellationToken, MeasurementCancelled
 from infrastructure.logging.app_logging import get_logger
 from .run_contract import require_prepared_run
 
@@ -54,8 +54,8 @@ class BaseWorker(QThread):
         super().__init__()
         self.signals = WorkerSignals()
         self._service = None
-        self._stop_requested = False
-        self._termination_reason: str | None = None
+        # 唯一跨线程停止意图：stop() 只设置令牌，不调用服务或执行清理。
+        self._cancellation_token = CancellationToken()
         # Construction compensation can fail after opening a port. Keep that
         # reference alive until the coordinator adopts it for manual cleanup.
         self.unreleased_port = None
@@ -65,25 +65,20 @@ class BaseWorker(QThread):
         return self._service
 
     @property
-    def stop_reason(self) -> str:
-        return self._termination_reason or "用户停止"
+    def cancellation_token(self) -> CancellationToken:
+        return self._cancellation_token
 
-    def _request_termination(self, reason: str) -> bool:
-        if self._stop_requested:
-            return False
-        self._termination_reason = reason
-        self._stop_requested = True
-        return True
+    @property
+    def stop_reason(self) -> str:
+        return self._cancellation_token.reason or "用户停止"
+
+    @property
+    def _stop_requested(self) -> bool:
+        return self._cancellation_token.is_cancelled
 
     def stop(self) -> None:
-        if not self._request_termination("用户停止"):
-            return
-        if self._service is not None:
-            self._service.stop_measurement()
-
-    def _stop_service(self) -> None:
-        if self._service is not None:
-            self._service.stop_measurement()
+        """请求取消并唤醒等待；清理与终态由 worker 线程收尾负责。"""
+        self._cancellation_token.request_stop(reason="用户停止")
 
     def _emit_stopped(self, reason: str) -> None:
         """先交出停止前保存的部分结果（如果有），再报告停止。"""
@@ -104,7 +99,18 @@ class BaseWorker(QThread):
         if outcome is not None:
             self.signals.archival.emit(outcome)
 
+    def _retain_unreleased_port(self, error: BaseException) -> bool:
+        """保留未确认端口所有权；任何终态都不能绕过协调器的人工清理登记。"""
+        port = getattr(error, "unreleased_port", None)
+        if port is None:
+            return False
+        self.unreleased_port = port
+        return True
+
     def _failed(self, label: str, error: Exception) -> None:
+        if self._retain_unreleased_port(error):
+            self.signals.error.emit(f"{label}: {error}")
+            return
         if isinstance(error, MeasurementCancelled):
             self._emit_stopped(error.reason)
             return
@@ -117,9 +123,12 @@ class BaseWorker(QThread):
         self.signals.error.emit(f"{label}: {error}")
 
     def _construction_failed(self, error: Exception) -> None:
-        port = getattr(error, "unreleased_port", None)
-        if port is not None:
-            self.unreleased_port = port
+        unconfirmed = self._retain_unreleased_port(error)
+        if isinstance(error, MeasurementCancelled) and not unconfirmed:
+            # 构造边界主动传播取消且没有未确认端口时，它与运行中取消具有同一
+            # 业务终态；若仍持有未释放端口，则必须走 error 让协调器收管。
+            self._emit_stopped(error.reason)
+            return
         self.signals.error.emit(f"应用用例构造失败: {error}")
 
     @staticmethod
@@ -249,23 +258,22 @@ class CableLossWorker(BaseWorker):
                 self._service = create_measurement(prepared_run=prepared,
                     progress_callback=self.signals.progress.emit, message_callback=self.signals.message.emit,
                     data_callback=self.signals.data_update.emit, sleep_fn=self.sleep_fn,
-                    measurement_port=self.measurement_port)
+                    measurement_port=self.measurement_port,
+                    cancellation_token=self._cancellation_token)
             except Exception as error:
                 self._construction_failed(error)
                 return
-            if self._stop_requested:
-                self._stop_service()
-                self._emit_stopped(self.stop_reason)
-                return
+            # 停止可能发生在装配期间。即使令牌已设置，也必须进入用例的取消路径，
+            # 让 worker 线程完成清理、部分结果保存和 cancelled 记账后再发 stopped。
             self._service.set_step_pause_callback(self.signals.step_pause.emit)
             self._service.measure_all_frequencies()
             self._waiting_for_continue = True
-            if self._stop_requested:
-                self._service.finish_pending_stop()
+            # 继续与停止共用同一个唤醒点，但分支互斥：停止只走用例的取消
+            # 收尾（清理、部分结果、cancelled 记账），绝不启动路径 2。
             self._continue_event.wait()
-            self._waiting_for_continue = False
             if self._stop_requested:
                 self._service.finish_pending_stop()
+            self._waiting_for_continue = False
             self._service.continue_to_step2()
             result = getattr(self._service, "last_result", None)
             if result is None:
@@ -335,14 +343,13 @@ class DriverMappingWorker(BaseWorker):
                     cable_loss_digest=self.cable_loss_digest,
                     progress_callback=self.signals.progress.emit, message_callback=self.signals.message.emit,
                     data_callback=self.signals.data_update.emit, sleep_fn=self.sleep_fn,
-                    measurement_port=self.measurement_port)
+                    measurement_port=self.measurement_port,
+                    cancellation_token=self._cancellation_token)
             except Exception as error:
                 self._construction_failed(error)
                 return
-            if self._stop_requested:
-                self._stop_service()
-                self._emit_stopped(self.stop_reason)
-                return
+            # 装配期间收到的停止意图仍由用例在安全边界收尾；这里不能绕过清理
+            # 直接发布 stopped。真实用例会消费取消令牌并抛出 MeasurementCancelled。
             self._service.measure_all_frequencies()
             result = getattr(self._service, "last_result", None)
             if result is None:
@@ -405,14 +412,13 @@ class AmplifierWorker(BaseWorker):
                     progress_callback=self.signals.progress.emit, message_callback=self.signals.message.emit,
                     recovery_progress_callback=self.signals.recovery_progress.emit,
                     data_callback=self.signals.data_update.emit, sleep_fn=self.sleep_fn,
-                    measurement_port=self.measurement_port)
+                    measurement_port=self.measurement_port,
+                    cancellation_token=self._cancellation_token)
             except Exception as error:
                 self._construction_failed(error)
                 return
-            if self._stop_requested:
-                self._stop_service()
-                self._emit_stopped(self.stop_reason)
-                return
+            # 装配期间收到的停止意图仍由用例在安全边界收尾；这里不能绕过清理
+            # 直接发布 stopped。真实用例会消费取消令牌并抛出 MeasurementCancelled。
             self._service.measure_all_frequencies()
             result = getattr(self._service, "last_result", None)
             if result is None:

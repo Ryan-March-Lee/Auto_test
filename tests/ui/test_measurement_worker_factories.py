@@ -165,6 +165,37 @@ class SimulatedDispatchFactoryTests(unittest.TestCase):
             worker.sleep_fn(10)
         sleeper.assert_called_once_with(0.2)
 
+    def test_simulation_wait_is_woken_by_the_shared_cancellation_token(self):
+        from threading import Event, Thread
+
+        port = self._Port()
+        factories, _context = self._factories(port)
+        worker = factories[MeasurementKind.CABLE_LOSS](
+            MeasurementCommand("config.json", _prepared_run())
+        )
+        token = worker.cancellation_token
+        entered = Event()
+        outcome = []
+
+        def wait():
+            entered.set()
+            try:
+                worker.sleep_fn.wait_cancellable(10, token)
+            except Exception as error:
+                outcome.append(getattr(error, "reason", str(error)))
+
+        thread = Thread(target=wait)
+        thread.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            token.request_stop(reason="仿真停止")
+            thread.join(1)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(outcome, ["仿真停止"])
+        finally:
+            token.request_stop()
+            thread.join(1)
+
     def test_activation_failure_happens_before_a_worker_is_returned(self):
         factories, _context = self._factories(self._Port(fail=True))
         with self.assertRaisesRegex(ValueError, "激活失败"):

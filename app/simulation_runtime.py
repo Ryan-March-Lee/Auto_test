@@ -264,25 +264,38 @@ def build_simulation_port(
     return SimulationRunPort(readings)
 
 
-def simulation_sleep_fn(time_scale: float) -> Callable[[float], None]:
-    """返回按 ``time_scale`` 缩短休眠时长的 ``sleep_fn``。
+class _SimulationSleep:
+    """保留普通一参数调用，同时向测量服务提供可取消的倍率等待。"""
 
-    只缩放休眠时长，不改变事件顺序、进度分母或结果计算；``time_scale <= 1`` 时
-    保留真实时序（手动验收）。
-    """
-    scale = _require_time_scale(time_scale)
+    def __init__(self, scale: float) -> None:
+        self._scale = scale
 
-    def sleep(seconds: float) -> None:
+    def _delay(self, seconds: float) -> float:
         try:
-            delay = float(seconds) / scale
+            delay = float(seconds) / self._scale
         except (TypeError, ValueError) as error:
             raise ValueError(
                 f"sleep_fn 只接受数字时长，收到 {seconds!r}"
             ) from error
+        return delay
+
+    def __call__(self, seconds: float) -> None:
+        delay = self._delay(seconds)
         if delay > 0:
             time.sleep(delay)
 
-    return sleep
+    def wait_cancellable(self, seconds: float, token) -> None:
+        token.wait(self._delay(seconds))
+
+
+def simulation_sleep_fn(time_scale: float) -> Callable[[float], None]:
+    """返回按 ``time_scale`` 缩短休眠时长的 ``sleep_fn``。
+
+    只缩放休眠时长，不改变事件顺序、进度分母或结果计算。调用对象额外实现
+    ``wait_cancellable(seconds, token)``，让测量服务用同一令牌中断仿真等待；
+    ``time_scale <= 1`` 时保留真实时序（手动验收）。
+    """
+    return _SimulationSleep(_require_time_scale(time_scale))
 
 
 # -- 配置与读数 -------------------------------------------------------------

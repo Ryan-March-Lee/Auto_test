@@ -112,6 +112,72 @@ def list_runs(*, runs_root=None) -> int:
     return EXIT_SUCCESS
 
 
+def _pending_recovery_operations(identity) -> list[dict]:
+    """只读汇总未收敛的已认领隔离项；结构冲突拒绝解释为成功。"""
+    from infrastructure.persistence.run_recovery import (
+        legacy_recovery_claims,
+        pending_recovery_operations,
+    )
+
+    return pending_recovery_operations(identity) + legacy_recovery_claims(identity)
+
+
+def list_pending_recovery(*, runs_root=None) -> int:
+    """只读列出待续清认领，不创建锁文件、事件或修改隔离目录。"""
+    from application.ports.run_repository import RunRepositoryError
+    from infrastructure.persistence.run_coordinator import run_lock_identity
+    from infrastructure.persistence.run_repository import RunRepository
+
+    repository = RunRepository(root=runs_root) if runs_root is not None else RunRepository()
+    try:
+        identity = run_lock_identity(repository.root, "recovery")
+        pending = _pending_recovery_operations(identity)
+    except (OSError, ValueError, TypeError, KeyError, RunRepositoryError) as error:
+        print(f"待恢复项无法完整发现，需人工核查: {error}", file=sys.stderr)
+        return EXIT_RUN_INTEGRITY_ERROR
+    if not pending:
+        print("没有待恢复的已认领隔离项。")
+        return EXIT_SUCCESS
+    print(f"待恢复已认领隔离项: {len(pending)}")
+    for item in pending:
+        print(
+            f"{item['operation_id']}\t{item['event']}\t{item['run_id']}\t{item['state']}\t"
+            + ";".join(item["locations"])
+        )
+    return EXIT_SUCCESS
+
+
+def recover_pending(*, runs_root=None) -> int:
+    """显式续清既有认领；不创建新认领，也不按 run_id 删除运行目录。"""
+    from application.ports.run_repository import RunRepositoryError
+    from infrastructure.persistence.run_coordinator import run_lock_identity
+    from infrastructure.persistence.run_recovery import RecoveryOperationError
+    from infrastructure.persistence.run_repository import RunRepository
+
+    repository = RunRepository(root=runs_root) if runs_root is not None else RunRepository()
+    operation_ids: tuple[str, ...] = ()
+    try:
+        identity = run_lock_identity(repository.root, "recovery")
+        # 先完成全量只读预检，避免已知坏记录被部分恢复掩盖。
+        pending = _pending_recovery_operations(identity)
+        operation_ids = tuple(item["operation_id"] for item in pending)
+        recovered_operation_ids = repository.recover_interrupted_deletions()
+    except (OSError, ValueError, TypeError, KeyError, RunRepositoryError) as error:
+        if isinstance(error, RecoveryOperationError):
+            operation_ids = (error.operation_id,)
+        print(
+            f"待恢复项续清失败，operation_id={', '.join(operation_ids) or '无法发现'}；"
+            f"需人工核查: {error}",
+            file=sys.stderr,
+        )
+        return EXIT_RUN_INTEGRITY_ERROR
+    if recovered_operation_ids:
+        print("已续清 operation_id: " + ", ".join(recovered_operation_ids))
+    else:
+        print("没有需要续清的已认领隔离项。")
+    return EXIT_SUCCESS
+
+
 def print_header() -> None:
     """打印标题。"""
     print("=" * 60)
@@ -347,6 +413,8 @@ def show_help() -> None:
         (verification_commands()["static_quality"], "静态质量门禁（异常写法、输出、旧入口导入）"),
         (verification_commands()["config_validation"], "只读校验 config.json，不连接仪器"),
         (interpreter_command("launcher.py", "--list-runs"), "列出运行目录及状态"),
+        (interpreter_command("launcher.py", "--list-pending-recovery"), "只读列出待续清的已认领隔离项"),
+        (interpreter_command("launcher.py", "--recover-pending"), "显式续清已认领隔离项，需人工核查时失败"),
         (interpreter_command("launcher.py", "--run-id", "RUN_ID"), "离线查看运行 manifest 和结果文件"),
         (interpreter_command("launcher.py", "--verify-run", "RUN_ID"), "校验运行文件与配置快照"),
         (interpreter_command("launcher.py", "--resume-run", "RUN_ID"), "离线执行恢复前置检查，不启动测量"),
@@ -384,6 +452,12 @@ def build_argument_parser() -> argparse.ArgumentParser:
     command_group.add_argument("--resume-run", metavar="RUN_ID", help="按 run_id 执行离线恢复前置检查，不启动测量")
     command_group.add_argument("--verify-run", metavar="RUN_ID", help="校验运行文件与配置快照")
     command_group.add_argument("--list-runs", action="store_true", help="列出运行及状态")
+    command_group.add_argument(
+        "--list-pending-recovery", action="store_true", help="只读列出待续清的已认领隔离项"
+    )
+    command_group.add_argument(
+        "--recover-pending", action="store_true", help="显式续清已认领隔离项，不发起新删除"
+    )
     command_group.add_argument(
         "--quick-preview", action="store_true", help="显式试用独立 Qt Quick 窗口"
     )
@@ -432,6 +506,10 @@ def main(argv: object = None) -> int:
             return inspect_run(parsed.verify_run, verify=True, runs_root=parsed.runs_root)
         if parsed.list_runs:
             return list_runs(runs_root=parsed.runs_root)
+        if parsed.list_pending_recovery:
+            return list_pending_recovery(runs_root=parsed.runs_root)
+        if parsed.recover_pending:
+            return recover_pending(runs_root=parsed.runs_root)
         if not silent_mode:
             print_header()
         if not check_environment(silent_mode):

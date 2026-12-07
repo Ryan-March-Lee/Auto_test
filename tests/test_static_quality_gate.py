@@ -257,6 +257,10 @@ BROAD_CATCH_BASELINE = {
         "main#1",
         "main#2",
     ),
+    # GUI 启动恢复是尽力边界：失败必须带上下文记录且不阻断配置编辑器启动。
+    "presentation/qt/composition.py": (
+        "build_gui_data_service#1",
+    ),
 }
 
 

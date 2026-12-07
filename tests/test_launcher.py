@@ -99,6 +99,39 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(code, launcher.EXIT_SUCCESS)
         inspect.assert_called_once_with("run-a", verify=True, runs_root="archive/runs")
 
+    def test_recovery_commands_dispatch_before_gui_checks(self):
+        for option, function in (
+            ("--list-pending-recovery", "list_pending_recovery"),
+            ("--recover-pending", "recover_pending"),
+        ):
+            with patch.object(launcher, function, return_value=launcher.EXIT_SUCCESS) as command, patch.object(
+                launcher, "check_environment", side_effect=AssertionError("不应检查 GUI 环境")
+            ), patch.object(
+                launcher, "setup_logging", side_effect=AssertionError("不应初始化日志")
+            ):
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(
+                        launcher.main([option, "--runs-root", "archive/runs"]),
+                        launcher.EXIT_SUCCESS,
+                    )
+            command.assert_called_once_with(runs_root="archive/runs")
+
+    def test_read_only_run_commands_never_enter_recovery(self):
+        commands = (
+            (["--list-runs"], "list_runs", {}),
+            (["--run-id", "run"], "inspect_run", {"run_id": "run", "runs_root": None}),
+            (["--verify-run", "run"], "inspect_run", {"run_id": "run", "verify": True, "runs_root": None}),
+            (["--resume-run", "run"], "inspect_run", {"run_id": "run", "resume": True, "runs_root": None}),
+        )
+        for arguments, function, expected in commands:
+            with patch.object(launcher, function, return_value=launcher.EXIT_SUCCESS), patch.object(
+                launcher, "recover_pending", side_effect=AssertionError("只读命令不得续清")
+            ), patch.object(
+                launcher, "list_pending_recovery", side_effect=AssertionError("只读命令不得发现待恢复项")
+            ):
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(launcher.main(arguments), launcher.EXIT_SUCCESS)
+
     def test_help_returns_success(self):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(launcher.main(["--help"]), launcher.EXIT_SUCCESS)

@@ -75,6 +75,12 @@ from infrastructure.filesystem.atomic_json import publish_file_no_replace, read_
 from infrastructure.filesystem.paths import PathService
 from infrastructure.persistence.json_encoder import NumpyJSONEncoder
 from infrastructure.persistence.operation_log import append_event, iter_operations, new_operation_id
+from infrastructure.persistence.run_recovery import (
+    RecoveryOperationError,
+    grouped_recovery_operations,
+    legacy_recovery_claims,
+    pending_recovery_operations,
+)
 from infrastructure.persistence.run_directory import (
     RunDirectoryLayout,
     default_runs_root,
@@ -1191,59 +1197,56 @@ class RunRepository:
         """显式续清已认领隔离项；重放复核身份与摘要，不触碰后来登记的文件。"""
         identity = run_lock_identity(self.root, "recovery")
         recovered: list[str] = []
-        grouped: dict[str, list[dict[str, Any]]] = {}
-        for _path, record in iter_operations(identity):
-            if record.get("event") not in {
-                "run_delete_intent", "run_delete_result", "run_delete_recovery_result",
-                "file_discard_intent", "file_discard_result", "file_discard_recovery_result",
-                "stage_files_intent", "stage_files_result", "stage_files_recovery_result",
-            }:
+        operations = grouped_recovery_operations(identity)
+        pending_ids = {
+            item["operation_id"]
+            for item in pending_recovery_operations(identity, operations=operations)
+        }
+        for operation_id, operation in operations.items():
+            # 已收敛的历史操作只校验事件结构，不读取可能已删除的运行 manifest。
+            if operation_id not in pending_ids:
                 continue
-            if record.get("root") != str(identity.root):
-                raise ValueError("操作记录根目录不匹配，需人工核查")
-            operation_id = record.get("operation_id")
-            if not isinstance(operation_id, str):
-                raise ValueError("操作记录缺少 operation_id，需人工核查")
-            grouped.setdefault(operation_id, []).append(record)
-        for operation_id, records in sorted(grouped.items()):
-            intents = [item for item in records if item.get("event", "").endswith("_intent")]
-            if len(intents) != 1 or len({item["run_id"] for item in records}) != 1:
-                raise ValueError(f"操作 {operation_id} 事实冲突，需人工核查")
-            event = intents[0]["event"]
-            results = [
-                item for item in records
-                if item.get("event") == event.removesuffix("_intent") + "_result"
-            ]
-            recoveries = [item for item in records if item.get("event", "").endswith("_recovery_result")]
-            if len(results) > 1 or len(recoveries) > 1:
-                raise ValueError(f"操作 {operation_id} 事实冲突，需人工核查")
-            if any(item.get("details", {}).get("state") == "unknown" for item in recoveries):
-                raise ValueError(f"操作 {operation_id} 已标记人工核查，拒绝自动恢复")
-            if recoveries and all(
-                item.get("details", {}).get("state") in {"committed", "restored", "aborted"}
-                for item in recoveries
-            ):
-                continue
-            intent = intents[0]
-            run_id = intent["run_id"]
-            layout = self.layout(run_id)
-            with self._coordinator.hold(
-                self.root, run_id, operation="recover-deletion",
-                manifest_path=layout.manifest_path,
-            ):
+            try:
                 changed = self._replay_operation(
-                    identity, operation_id, intent, results, layout
+                    identity, operation_id, operation["intent"],
+                    [operation["result"]] if operation["result"] else [], self.layout(operation["intent"]["run_id"]),
                 )
+            except ValueError as error:
+                if isinstance(error, RecoveryOperationError):
+                    raise
+                raise RecoveryOperationError(operation_id, f"续清失败，需人工核查: {error}") from error
             if changed:
                 recovered.append(operation_id)
         # 旧版认领仍可读取；只处理隔离位置，不按旧 run_id 删除目录。
-        for category in ("deletions", "discards"):
-            for claim_path in sorted((identity.control_directory / category).glob("*.json")):
-                self._recover_legacy_claim(identity, claim_path)
-                recovered.append(claim_path.stem)
+        for claim in legacy_recovery_claims(identity):
+            try:
+                self._recover_legacy_claim(identity, claim)
+            except ValueError as error:
+                if isinstance(error, RecoveryOperationError):
+                    raise
+                raise RecoveryOperationError(
+                    claim["operation_id"], f"续清失败，需人工核查: {error}"
+                ) from error
+            recovered.append(claim["operation_id"])
         return tuple(recovered)
 
     def _replay_operation(
+        self,
+        identity,
+        operation_id: str,
+        intent: dict[str, Any],
+        results: list[dict[str, Any]],
+        layout: RunDirectoryLayout,
+    ) -> bool:
+        with self._coordinator.hold(
+            self.root, layout.run_id, operation="recover-deletion",
+            manifest_path=layout.manifest_path,
+        ):
+            return self._replay_operation_locked(
+                identity, operation_id, intent, results, layout
+            )
+
+    def _replay_operation_locked(
         self,
         identity,
         operation_id: str,
@@ -1442,28 +1445,14 @@ class RunRepository:
         raise ValueError(f"操作 {operation_id} 证据不足，已标记人工核查")
 
     @staticmethod
-    def _recover_legacy_claim(identity, claim_path: Path) -> None:
-        claim = read_json(claim_path)
-        if Path(claim.get("root", "")) != identity.root:
-            raise ValueError(f"运行认领根目录不匹配: {claim_path}")
-        quarantine = Path(claim["quarantine"])
-        _ensure_quarantine_safe(quarantine)
-        protocol = claim.get("protocol")
-        expected_parent = (
-            identity.control_directory / "runs"
-            if protocol == "pg01-run-deletion-v1"
-            else identity.control_directory / "discards"
-        )
-        if quarantine.parent != expected_parent or quarantine.parent.is_symlink():
-            raise ValueError(f"删除隔离路径越界: {quarantine}")
+    def _recover_legacy_claim(identity, claim: dict[str, Any]) -> None:
+        claim_path = claim["claim_path"]
+        quarantine = claim["quarantine"]
+        protocol = claim["event"]
         if protocol == "pg01-run-deletion-v1":
-            if quarantine.parent != identity.control_directory / "runs":
-                raise ValueError(f"删除隔离路径越界: {quarantine}")
             if quarantine.exists():
                 shutil.rmtree(quarantine)
         elif protocol == "pg01-file-discard-v1":
-            if quarantine.parent != identity.control_directory / "discards":
-                raise ValueError(f"文件撤销隔离路径越界: {quarantine}")
             run_id = claim["run_id"]
             layout = RunRepository(identity.root).layout(run_id)
             if not layout.run_directory.exists():
@@ -1484,8 +1473,6 @@ class RunRepository:
                         quarantine.replace(target)
                     elif quarantine.exists():
                         quarantine.unlink()
-        else:
-            raise ValueError(f"未知运行认领协议: {claim_path}")
         claim_path.unlink(missing_ok=True)
 
     def _has_interrupted_file_discard(self, run_id: str, relative_path: str) -> bool:

@@ -35,11 +35,29 @@ from infrastructure.persistence.instrument_registry import InstrumentRegistry
 from infrastructure.persistence.run_deletion import FileRunDeletion
 from infrastructure.persistence.run_directory import default_runs_root
 from infrastructure.persistence.run_history_repository import FileRunHistoryRepository
+from infrastructure.persistence.run_coordinator import run_lock_identity
+from infrastructure.persistence.run_recovery import (
+    RecoveryOperationError,
+    grouped_recovery_operations,
+    legacy_recovery_claims,
+)
 from infrastructure.persistence.run_repository import RunRepository
 from infrastructure.persistence.stage_artifact_repository import (
     FileStageArtifactRepository,
 )
 from infrastructure.persistence.stage_result_repository import FileStageResultRepository
+from infrastructure.logging.app_logging import get_logger
+
+
+_LOG = get_logger(__name__)
+
+
+def _claimed_recovery_operation_ids(root: Path) -> tuple[str, ...]:
+    identity = run_lock_identity(root, "recovery")
+    return tuple(sorted(
+        set(grouped_recovery_operations(identity))
+        | {claim["operation_id"] for claim in legacy_recovery_claims(identity)}
+    ))
 
 
 def default_paths() -> PathService:
@@ -87,6 +105,31 @@ def build_gui_data_service(
     # 历史查看/导出只注入运行目录历史：旧全局兼容副本已退役，正式测量结果仓储
     # 不进入 GUI 数据服务，从依赖关系上保证历史数据不会成为新运行的输入。
     runs = RunRepository(root=runs_root, paths=paths)
+    # 只续清上次进程已认领的隔离项。任何失败都保留现场并降级为启动日志，
+    # 不阻止 GUI 打开配置编辑器；损坏/未知记录由操作日志要求人工核查。
+    try:
+        recovered_operation_ids = runs.recover_interrupted_deletions()
+        if recovered_operation_ids:
+            _LOG.info(
+                "启动续清已认领隔离项: operation_id=%s",
+                ", ".join(recovered_operation_ids),
+            )
+    except Exception as recovery_error:
+        failed_operation_id = (
+            recovery_error.operation_id
+            if isinstance(recovery_error, RecoveryOperationError) else None
+        )
+        try:
+            operation_ids = _claimed_recovery_operation_ids(runs.root)
+        except (OSError, ValueError, TypeError, KeyError) as discovery_error:
+            operation_ids = ()
+            _LOG.warning("启动恢复失败后认领发现也失败，需人工核查: %s", discovery_error)
+        if failed_operation_id:
+            operation_ids = (failed_operation_id,)
+        _LOG.exception(
+            "启动续清已认领隔离项失败，operation_id=%s；保留现场并需人工核查: %s",
+            ", ".join(operation_ids) or "无法发现", recovery_error,
+        )
     run_history = FileRunHistoryRepository(runs=runs)
     query = ResultQueryAdapter(
         paths,

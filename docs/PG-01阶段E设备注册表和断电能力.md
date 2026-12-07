@@ -82,7 +82,7 @@
 
 ### 2.2 实际能力探针
 
-探针：`docs/experiments/pg_01_e2_durability_probe.py`。使用 `.env` 指定的 Python 3.11.18 / Auto_test，在临时目录运行，不接触现场设备表或运行数据。
+探针：`docs/experiments/pg_01_e2_durability_probe.py`。使用 `.env` 指定的 Python 3.11.18 / Auto_test，在临时目录运行，不接触现场设备表或运行数据。R-5 已再次运行通过；临时目录随执行环境变化，以下保留 2026-12-06 阶段 E 收尾样本，不把单次目录 flush 成功外推为断电保证。
 
 ```text
 platform: win32
@@ -117,11 +117,13 @@ power_loss_test: not run: requires dedicated hardware and authorization
 
 审查修复后的 E-1/E-2 定向回归（阶段 E、原子耐久性契约、保存事务和既有注册表测试）：71 项通过，覆盖同设备线程/跨进程新建、迁移并发、标签冲突、父目录创建和文件描述符失败释放。
 
-完整门禁与发布检查已通过：
+完整门禁与发布检查已通过（2026-12-06 阶段 E 收尾历史快照，不代表当前测试总数）：
 
 - `tools/run_tests.py`：根目录 2744 项通过（10 项环境跳过）；单元/仿真门禁通过；UI 1377 项通过；全部隔离接线模块通过。
 - `launcher.py --check`：通过，Python 3.11.18 / Auto_test 与依赖锁一致。
 - `launcher.py --validate-config`：通过；仅有现有设备绑定来自模拟扫描的警告。
+
+当前全局验证结果见[主计划](PG-01运行数据一致性与持久化事务分阶段重构计划.md)第 0 节；阶段数字保留为历史证据，不随后续阶段改写。
 
 ## 4. 残余风险
 

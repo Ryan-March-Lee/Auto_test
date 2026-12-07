@@ -1288,6 +1288,7 @@ class RunStageRecorder:
                 operation_id=pending.operation_id,
                 registration_error=error,
                 pending_recovery=pending,
+                commit_state=getattr(error, "commit_state", None) or "not_committed",
             ) from error
         try:
             self._validate_accounting_record(

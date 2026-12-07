@@ -178,6 +178,116 @@ def recover_pending(*, runs_root=None) -> int:
     return EXIT_SUCCESS
 
 
+def _terminal_recorder(run_id: str, *, runs_root=None) -> "RunStageRecorder":
+    """装配纯记账恢复器；与 GUI 一样注入 FileTerminalAccounting，不创建测量端口。"""
+    from application.run_stages import RunStageRecorder
+    from infrastructure.persistence.run_repository import RunRepository
+    from infrastructure.persistence.terminal_accounting import FileTerminalAccounting
+
+    repository = RunRepository(root=runs_root) if runs_root is not None else RunRepository()
+    return RunStageRecorder(
+        repository,
+        run_id,
+        accounting=FileTerminalAccounting(repository.root),
+    )
+
+
+def list_pending_terminal(run_id: str, *, runs_root=None) -> int:
+    """只读列出指定运行尚未收敛的失败/取消待记账记录。"""
+    from application.ports.run_repository import RunRepositoryError
+    from application.ports.terminal_accounting import (
+        TerminalAccountingError,
+        TerminalRecoveryConflict,
+    )
+
+    try:
+        recorder = _terminal_recorder(run_id, runs_root=runs_root)
+        pending = recorder.list_pending_terminal()
+        try:
+            recorder.manifest()
+        except FileNotFoundError:
+            if not pending:
+                print(f"运行不存在: {run_id}", file=sys.stderr)
+                return EXIT_RUN_NOT_FOUND
+            print(
+                f"运行 {run_id} 的目录缺失，但仍有 {len(pending)} 条待记账记录；需人工核查。",
+                file=sys.stderr,
+            )
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        RunRepositoryError,
+        TerminalAccountingError,
+        TerminalRecoveryConflict,
+    ) as error:
+        print(f"待记账记录无法完整发现，需人工核查: {error}", file=sys.stderr)
+        return EXIT_RUN_INTEGRITY_ERROR
+    if not pending:
+        print(f"运行 {run_id} 没有待记账终态。")
+        return EXIT_SUCCESS
+    print(f"运行 {run_id} 待记账终态: {len(pending)}")
+    for record in pending:
+        registration_error = (
+            "无"
+            if record.registration_error is None
+            else f"{record.registration_error.error_type}: {record.registration_error.message}"
+        )
+        print(
+            f"operation_id={record.operation_id}\tstage={record.stage}\t"
+            f"target={record.target_status.value}\treason={record.reason}\t"
+            f"cleanup={record.cleanup.state.value}\tcreated_at={record.created_at}\t"
+            f"registration_error={registration_error}"
+        )
+    return EXIT_SUCCESS
+
+
+def retry_terminal(run_id: str, *, operation_id: str | None = None, runs_root=None) -> int:
+    """只重放既有控制记录中的目标终态，不调用测量或硬件清理。"""
+    from application.ports.run_repository import RunRepositoryError
+    from application.ports.terminal_accounting import (
+        TerminalAccountingError,
+        TerminalRecoveryConflict,
+    )
+
+    try:
+        recorder = _terminal_recorder(run_id, runs_root=runs_root)
+        if operation_id is None:
+            pending = recorder.list_pending_terminal()
+            if not pending:
+                raise ValueError(f"运行 {run_id} 没有可重放的待记账终态")
+            if len(pending) > 1:
+                raise ValueError("存在多条待记账终态，必须用 --operation-id 明确目标")
+            operation_id = pending[0].operation_id
+        manifest = recorder.retry_terminal(operation_id)
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        RunRepositoryError,
+        TerminalAccountingError,
+        TerminalRecoveryConflict,
+    ) as error:
+        pending = getattr(error, "pending_recovery", None)
+        identity = getattr(pending, "operation_id", None) or operation_id or "无法定位"
+        commit_state = getattr(error, "commit_state", None)
+        if commit_state == "committed":
+            headline = "终态已提交但记账未持久化"
+        elif commit_state == "unknown":
+            headline = "终态提交结果不确定，记账未持久化"
+        else:
+            headline = "待记账终态重放失败"
+        print(
+            f"{headline}，operation_id={identity}；需人工核查: {error}",
+            file=sys.stderr,
+        )
+        return EXIT_RUN_INTEGRITY_ERROR
+    print(f"已重放 operation_id={operation_id}；运行 {run_id} 已收敛为 {manifest.status.value}。")
+    return EXIT_SUCCESS
+
+
 def print_header() -> None:
     """打印标题。"""
     print("=" * 60)
@@ -415,6 +525,9 @@ def show_help() -> None:
         (interpreter_command("launcher.py", "--list-runs"), "列出运行目录及状态"),
         (interpreter_command("launcher.py", "--list-pending-recovery"), "只读列出待续清的已认领隔离项"),
         (interpreter_command("launcher.py", "--recover-pending"), "显式续清已认领隔离项，需人工核查时失败"),
+        (interpreter_command("launcher.py", "--pending-terminal", "RUN_ID"), "只读列出运行未收敛的待记账终态"),
+        (interpreter_command("launcher.py", "--retry-terminal", "RUN_ID"), "按待记账控制记录重放终态，不调用测量或清理"),
+        (interpreter_command("launcher.py", "--retry-terminal", "RUN_ID", "--operation-id", "ID"), "只重放指定终态操作"),
         (interpreter_command("launcher.py", "--run-id", "RUN_ID"), "离线查看运行 manifest 和结果文件"),
         (interpreter_command("launcher.py", "--verify-run", "RUN_ID"), "校验运行文件与配置快照"),
         (interpreter_command("launcher.py", "--resume-run", "RUN_ID"), "离线执行恢复前置检查，不启动测量"),
@@ -459,6 +572,15 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "--recover-pending", action="store_true", help="显式续清已认领隔离项，不发起新删除"
     )
     command_group.add_argument(
+        "--pending-terminal", metavar="RUN_ID", help="只读列出运行未收敛的待记账终态"
+    )
+    command_group.add_argument(
+        "--retry-terminal", metavar="RUN_ID", help="按待记账控制记录重放终态，不调用测量或清理"
+    )
+    parser.add_argument(
+        "--operation-id", metavar="ID", help="与 --retry-terminal 连用，指定唯一目标操作"
+    )
+    command_group.add_argument(
         "--quick-preview", action="store_true", help="显式试用独立 Qt Quick 窗口"
     )
     command_group.add_argument(
@@ -477,6 +599,10 @@ def main(argv: object = None) -> int:
         parsed = parser.parse_args(arguments)
     except SystemExit as error:
         return int(error.code)
+    if parsed.operation_id and not parsed.retry_terminal:
+        parser.print_usage(sys.stderr)
+        print("--operation-id 必须与 --retry-terminal 连用", file=sys.stderr)
+        return 2
     silent_mode = parsed.silent
     try:
         for stream in (sys.stdout, sys.stderr):
@@ -510,6 +636,14 @@ def main(argv: object = None) -> int:
             return list_pending_recovery(runs_root=parsed.runs_root)
         if parsed.recover_pending:
             return recover_pending(runs_root=parsed.runs_root)
+        if parsed.pending_terminal:
+            return list_pending_terminal(parsed.pending_terminal, runs_root=parsed.runs_root)
+        if parsed.retry_terminal:
+            return retry_terminal(
+                parsed.retry_terminal,
+                operation_id=parsed.operation_id,
+                runs_root=parsed.runs_root,
+            )
         if not silent_mode:
             print_header()
         if not check_environment(silent_mode):

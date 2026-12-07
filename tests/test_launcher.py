@@ -116,6 +116,33 @@ class LauncherTests(unittest.TestCase):
                     )
             command.assert_called_once_with(runs_root="archive/runs")
 
+    def test_terminal_accounting_commands_dispatch_before_gui_checks(self):
+        cases = (
+            (["--pending-terminal", "run-a", "--runs-root", "archive/runs"],
+             "list_pending_terminal", ("run-a",), {"runs_root": "archive/runs"}),
+            (["--retry-terminal", "run-a", "--runs-root", "archive/runs"],
+             "retry_terminal", ("run-a",), {"operation_id": None, "runs_root": "archive/runs"}),
+            (["--retry-terminal", "run-a", "--operation-id", "op-1"],
+             "retry_terminal", ("run-a",), {"operation_id": "op-1", "runs_root": None}),
+        )
+        for arguments, function, positional, expected in cases:
+            with patch.object(launcher, function, return_value=launcher.EXIT_SUCCESS) as command, patch.object(
+                launcher, "check_environment", side_effect=AssertionError("不应检查 GUI 环境")
+            ), patch.object(
+                launcher, "setup_logging", side_effect=AssertionError("不应初始化日志")
+            ), patch.object(
+                launcher, "recover_pending", side_effect=AssertionError("不得进入删除恢复")
+            ):
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(launcher.main(arguments), launcher.EXIT_SUCCESS)
+            command.assert_called_once_with(*positional, **expected)
+
+    def test_operation_id_requires_retry_terminal(self):
+        error = io.StringIO()
+        with redirect_stderr(error):
+            self.assertEqual(launcher.main(["--pending-terminal", "run-a", "--operation-id", "op-1"]), 2)
+        self.assertIn("--operation-id", error.getvalue())
+
     def test_read_only_run_commands_never_enter_recovery(self):
         commands = (
             (["--list-runs"], "list_runs", {}),
@@ -128,6 +155,8 @@ class LauncherTests(unittest.TestCase):
                 launcher, "recover_pending", side_effect=AssertionError("只读命令不得续清")
             ), patch.object(
                 launcher, "list_pending_recovery", side_effect=AssertionError("只读命令不得发现待恢复项")
+            ), patch.object(
+                launcher, "retry_terminal", side_effect=AssertionError("只读命令不得重放终态")
             ):
                 with redirect_stdout(io.StringIO()):
                     self.assertEqual(launcher.main(arguments), launcher.EXIT_SUCCESS)

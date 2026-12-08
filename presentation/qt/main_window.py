@@ -486,6 +486,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         tab.finalize_run_requested.connect(self._finalize_run)
         tab.cancel_connection_requested.connect(self._connection_binding.cancel)
         tab.retry_cleanup_requested.connect(self._connection_binding.retry_cleanup)
+        tab.recover_connection_requested.connect(self._connection_binding.recover_instrument_connection)
         tab.power_step_requested.connect(self._return_to_power_configuration)
         tab.validation_failed.connect(
             lambda message: self.add_log_message(f"配置校验失败: {message}")
@@ -572,10 +573,9 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
     def _sync_finalize_entry(self):
         page = getattr(self, "test_config_page", None)
         if page is not None:
-            page.set_reconnect_required(
-                self.coordinator.can_reconnect_current_run()
-            )
+            page.set_reconnect_required(self.coordinator.can_reconnect_current_run())
             page.set_cleanup_required(self.coordinator.state is RunFlowState.MANUAL_CLEANUP_REQUIRED)
+            page.set_connection_recovering(self.coordinator.instrument_recovery_in_progress() is True)
         # 执行上下文切换后页头身份可能变化；配置保存/加载本身不创建执行上下文。
         binding = getattr(self, "workspace_binding", None)
         if binding is not None:

@@ -90,3 +90,11 @@ class ConnectionWorkerBinding(QObject):
             if not self._coordinator.retry_unreleased_ports():
                 self._warn("仪器清理未完成", self._coordinator.run_status_text())
             self._window._restore_test_config_page()
+
+    @Slot()
+    def recover_instrument_connection(self) -> None:
+        if self._coordinator.state is RunFlowState.MANUAL_CLEANUP_REQUIRED:
+            if self._coordinator.start_instrument_recovery():
+                worker = self._coordinator.instrument_recovery_worker
+                worker.signals.finished.connect(self._window._restore_test_config_page)
+            self._window._restore_test_config_page()

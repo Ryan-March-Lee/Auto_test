@@ -225,6 +225,60 @@ class InstrumentWorker(BaseWorker):
             self._failed("仪器连接失败", error)
 
 
+class InstrumentRecoveryWorker(BaseWorker):
+    """重建当前运行的仪器会话，并在同一线程内完成安全清理。
+
+    该 worker 不提交端口，也不恢复测量；只有新会话的 RF、电源与资源清理全部确认
+    成功后才报告结果。失败时保留新端口引用，交由协调器并入未决清理清单。
+    """
+
+    def __init__(self, prepared_run, *, connect_factory=None):
+        super().__init__()
+        self.prepared_run = prepared_run
+        self.connect_factory = connect_factory
+        self.succeeded = False
+        self.error_message = ""
+
+    def _close_connected_port(self, controller) -> None:
+        close = getattr(controller, "close_all", None)
+        if close is None:
+            self.unreleased_port = controller
+            raise RuntimeError("仪器端口没有安全清理入口，无法确认恢复后的安全状态")
+        rf_off = getattr(controller, "rf_output_off", None)
+        confirm_rf_off = getattr(controller, "confirm_rf_off", None)
+        try:
+            if callable(rf_off) and callable(confirm_rf_off):
+                rf_off()
+                confirm_rf_off()
+                errors = _close_errors(close(close_rf=False))
+            else:
+                errors = _close_errors(close(close_rf=True))
+        except Exception as error:
+            self.unreleased_port = controller
+            raise RuntimeError(f"仪器已恢复连接，但安全清理失败: {error}") from error
+        if errors:
+            self.unreleased_port = controller
+            detail = "；".join(str(error) or type(error).__name__ for error in errors)
+            raise RuntimeError(f"仪器已恢复连接，但安全清理未确认: {detail}")
+
+    def run(self) -> None:
+        controller = None
+        try:
+            prepared = require_prepared_run(self.prepared_run, "仪器恢复连接")
+            if self._stop_requested:
+                self._emit_stopped(self.stop_reason)
+                return
+            connect_instruments = self.connect_factory or self._default_factory("connect_instruments")
+            controller = connect_instruments(prepared)
+            self._close_connected_port(controller)
+            self.succeeded = True
+            self.signals.result.emit(True)
+            self.signals.finished.emit()
+        except Exception as error:
+            self.error_message = str(error) or type(error).__name__
+            self._failed("恢复仪器连接失败", error)
+
+
 class CableLossWorker(BaseWorker):
     """装配并驱动线损测量用例；运行契约是唯一输入。"""
 

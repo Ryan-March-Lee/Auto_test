@@ -129,6 +129,7 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
     finalize_run_requested = Signal()
     cancel_connection_requested = Signal()
     retry_cleanup_requested = Signal()
+    recover_connection_requested = Signal()
     #: 底部“上一步”：回上一级电源配置页；切页由主窗口完成，参数原地保留。
     power_step_requested = Signal()
     validation_failed = Signal(str)
@@ -154,6 +155,7 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         self._finalizing = False
         self._connection_cancelling = False
         self._cleanup_required = False
+        self._connection_recovering = False
         # 端口丢失时最终按钮改为“重新连接仪器”：不保存配置、不创建新运行。
         self._reconnect_required = False
         self._projecting = False
@@ -970,6 +972,10 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
 
     def set_cleanup_required(self, active: bool) -> None:
         self._cleanup_required = active
+        self.form_projected.emit()
+
+    def set_connection_recovering(self, active: bool) -> None:
+        self._connection_recovering = bool(active)
         self.form_projected.emit()
 
     def show_power_validation_error(self, message: str) -> None:

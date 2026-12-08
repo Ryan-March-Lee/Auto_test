@@ -222,6 +222,7 @@ BROAD_CATCH_BASELINE = {
         "ApplicationCoordinator.load_prepared_run#1",
         "ApplicationCoordinator.apply_run_configuration#1",
         "ApplicationCoordinator._start_connection_worker#1",
+        "ApplicationCoordinator.start_instrument_recovery#1",
     ),
     "presentation/qt/measurement_controller.py": (
         "MeasurementController._start#1",
@@ -248,6 +249,8 @@ BROAD_CATCH_BASELINE = {
     "presentation/qt/workers.py": (
         "InstrumentWorker._close_own_port#1",
         "InstrumentWorker.run#1",
+        "InstrumentRecoveryWorker._close_connected_port#1",
+        "InstrumentRecoveryWorker.run#1",
         "CableLossWorker.run#1",
         "CableLossWorker.run#2",
         "DriverMappingWorker._run_measurement#1",

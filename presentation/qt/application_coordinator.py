@@ -68,7 +68,7 @@ from .measurement_worker_factories import build_measurement_worker_factories
 from .realtime_buffer import RealtimeMeasurementBuffer
 from .simulated_run import SimulatedRunContext
 from .worker_lifecycle import WorkerLifecycleCoordinator
-from .workers import InstrumentWorker
+from .workers import InstrumentRecoveryWorker, InstrumentWorker
 
 _MEASUREMENT_KINDS = frozenset(
     {
@@ -291,6 +291,7 @@ class ApplicationCoordinator:
         configuration_snapshots: ConfigurationSnapshotRepository | None = None,
         controller: MeasurementController | None = None,
         instrument_worker_factory: Callable[[Any], Any] = InstrumentWorker,
+        instrument_recovery_worker_factory: Callable[[Any], Any] = InstrumentRecoveryWorker,
         configuration_template: Callable[[], Mapping[str, Any]] | None = None,
         mock_paths: Any | None = None,
     ) -> None:
@@ -329,6 +330,7 @@ class ApplicationCoordinator:
         self._warn = warn
         self._error = error
         self._instrument_worker_factory = instrument_worker_factory
+        self._instrument_recovery_worker_factory = instrument_recovery_worker_factory
         # 首次启动的模板读取器由组合根注入：协调器不 import 基础设施，也不自己
         # 打开 JSON 文件。装配根没有注入数据服务时（正常 GUI 进程），模板读取器
         # 与数据服务一起由同一个 composition 入口创建。
@@ -356,6 +358,9 @@ class ApplicationCoordinator:
         self._connection_thread_lifecycle: WorkerLifecycleCoordinator | None = None
         self._connection_cleanup: Callable[[], None] | None = None
         self._connection_shutdown_waiting = False
+        self._recovery_worker: Any | None = None
+        self._recovery_error = ""
+        self._recovery_succeeded = False
         self.last_save_error: Exception | None = None
         self.last_load_error: Exception | None = None
         self.last_configuration_snapshot: ConfigurationSnapshot | None = None
@@ -1672,9 +1677,10 @@ class ApplicationCoordinator:
     def _adopt_worker_unreleased_port(self) -> bool:
         """收管 worker 自行关闭未确认的端口；返回是否收管了新端口。"""
         connection_adopted = self._adopt_worker_port(self.instrument_worker)
+        recovery_adopted = self._adopt_worker_port(self._recovery_worker)
         measurement_worker = getattr(self.controller, "current_worker", None)
         measurement_adopted = self._adopt_worker_port(measurement_worker)
-        return connection_adopted or measurement_adopted
+        return connection_adopted or recovery_adopted or measurement_adopted
 
     def has_pending_run(self) -> bool:
         """是否存在尚未提交的待提交运行。"""
@@ -1850,8 +1856,10 @@ class ApplicationCoordinator:
             apply_config_to_pages([self.test_config_page, self.power_page], draft, log=self._log)
 
     def run_status_text(self) -> str:
+        if self.instrument_recovery_in_progress():
+            return "当前执行: 正在恢复仪器连接并清理…"
         if self._state is RunFlowState.MANUAL_CLEANUP_REQUIRED:
-            return "当前执行: 仪器清理未完成，请在现场确认后重试清理"
+            return "当前执行: 仪器清理未完成；通信正常可重试清理，掉线可恢复连接并清理"
         if self._simulated_run is not None:
             suffix = (
                 "（端口已释放，需重连仿真运行）"
@@ -2204,6 +2212,108 @@ class ApplicationCoordinator:
     def unreleased_port_count(self) -> int:
         return len(self._unreleased_ports)
 
+    @property
+    def instrument_recovery_worker(self) -> Any | None:
+        """当前恢复 worker；窗口只用于同步结束后的控件状态。"""
+        return self._recovery_worker
+
+    def instrument_recovery_in_progress(self) -> bool:
+        """是否正在执行用户触发的“恢复连接并清理”。"""
+        return self._recovery_worker is not None
+
+    def start_instrument_recovery(self) -> bool:
+        """按当前运行的冻结快照重建会话，并在新会话上完成安全清理。
+
+        这是与“重试清理”显式分开的恢复入口：旧 VISA 会话失效后，继续向旧端口发送
+        关闭命令没有意义。新会话确认安全之前不清除旧未决引用，也不提交端口或恢复
+        测量；成功后才解除阻断并保留当前运行。
+        """
+        if self._state is not RunFlowState.MANUAL_CLEANUP_REQUIRED or not self._unreleased_ports:
+            self._log("当前没有需要恢复连接的未决仪器清理")
+            return False
+        if self._refuse_while_measuring("恢复仪器连接失败"):
+            return False
+        if self.instrument_worker is not None or self.instrument_worker_running():
+            self._warn("恢复仪器连接失败", "仪器线程仍在运行或尚未收尾；请等待当前操作结束后重试")
+            return False
+        run = self.prepared_run or self._pending_run
+        if run is None:
+            self._warn("恢复仪器连接失败", "当前没有可恢复的执行会话，无法确定仪器身份")
+            return False
+        worker = None
+        try:
+            worker = self._instrument_recovery_worker_factory(run)
+            if worker is None:
+                raise RuntimeError("恢复 worker 未创建")
+            self._recovery_worker = worker
+            self._recovery_error = ""
+            self._recovery_succeeded = False
+            worker.signals.result.connect(self._on_instrument_recovery_result)
+            worker.signals.error.connect(self._on_instrument_recovery_error)
+            worker.signals.stopped.connect(self._on_instrument_recovery_stopped)
+            worker.signals.finished.connect(self._on_instrument_recovery_finished)
+            worker.signals.message.connect(self._log)
+            worker.start()
+        except Exception as error:
+            self._recovery_worker = None
+            self._recovery_error = str(error) or type(error).__name__
+            self._warn("恢复仪器连接失败", self._recovery_error)
+            return False
+        self._log("开始恢复仪器连接；仅重建会话并清理，不恢复测量")
+        self.run_status_changed(self.run_status_text())
+        return True
+
+    def _on_instrument_recovery_result(self, succeeded: object) -> None:
+        if self._recovery_worker is not None:
+            self._recovery_succeeded = succeeded is True
+            self._recovery_error = "" if self._recovery_succeeded else "仪器恢复结果无法判定"
+
+    def _on_instrument_recovery_error(self, message: str) -> None:
+        if self._recovery_worker is not None:
+            self._recovery_succeeded = False
+            self._recovery_error = message
+
+    def _on_instrument_recovery_stopped(self, reason: str) -> None:
+        if self._recovery_worker is not None:
+            self._recovery_succeeded = False
+            self._recovery_error = f"恢复连接已取消: {reason}"
+
+    def _on_instrument_recovery_finished(self) -> None:
+        worker = self._recovery_worker
+        if worker is None:
+            return
+        failed_port = getattr(worker, "unreleased_port", None)
+        if failed_port is not None:
+            self._remember_unreleased_port(failed_port)
+            worker.unreleased_port = None
+        self._recovery_worker = None
+        if not self._recovery_succeeded and not self._recovery_error:
+            self._recovery_error = "仪器恢复线程未返回明确的安全清理结果"
+        if self._recovery_error:
+            self._set_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
+            self._log("恢复仪器连接后仍未完成清理: " + self._recovery_error)
+            self._warn("恢复仪器连接失败", self._recovery_error)
+            self.run_status_changed(self.run_status_text())
+            return
+        # 新会话已经确认实际仪器安全；旧失效会话再尽力释放 transport，不因旧引用
+        # 关闭失败重新把已经确认安全的设备判为未知。
+        for port in tuple(self._unreleased_ports):
+            errors = close_instrument_port(port)
+            if errors:
+                self._log("恢复后释放旧仪器会话未确认: " + describe_cleanup_errors(errors))
+        self._unreleased_ports.clear()
+        if not self.abandon_pending_run():
+            self._set_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
+            self.run_status_changed(self.run_status_text())
+            return
+        self._set_state(
+            RunFlowState.RECONNECT_REQUIRED
+            if self.prepared_run is not None
+            else RunFlowState.CONFIGURING
+        )
+        self._log("仪器连接已恢复并完成安全清理；当前运行保留，未恢复测量")
+        self.run_status_changed(self.run_status_text())
+
     def retry_unreleased_ports(self) -> bool:
         """重试未决端口清理；返回是否已全部清理完成。"""
         if self.instrument_worker_running():
@@ -2235,17 +2345,17 @@ class ApplicationCoordinator:
         return not remaining
 
     def instrument_worker_running(self) -> bool:
-        worker = self.instrument_worker
-        return bool(worker is not None and worker.isRunning())
+        workers = (self.instrument_worker, self._recovery_worker)
+        return any(worker is not None and worker.isRunning() for worker in workers)
 
     def has_instrument_worker(self) -> bool:
-        """是否仍持有连接 worker 引用（运行中，或已跑完但尚未收尾）。
+        """是否仍持有连接或恢复 worker 引用（运行中，或已跑完但尚未收尾）。
 
         只判断“是否在运行”会漏掉一种状态：线程已经结束、引用还没清除，它可能带着
         未确认关闭的端口。窗口关闭必须先经停并收管这类 worker，不能因为
         :meth:`instrument_worker_running` 为 ``False`` 就跳过收尾。
         """
-        return self.instrument_worker is not None
+        return self.instrument_worker is not None or self._recovery_worker is not None
 
     def _on_connection_thread_finished(self) -> None:
         """只由真正的 QThread.finished 触发正常收尾。"""
@@ -2305,15 +2415,35 @@ class ApplicationCoordinator:
         代表用户不再接受本次连接，因此不能先消费排队的 result 再提交运行。
         """
         worker = self.instrument_worker
-        if worker is None:
+        if worker is None and self._recovery_worker is None:
             return True
         self._connection_shutdown_waiting = True
         try:
-            worker.stop()
-            if not worker.wait(timeout_ms):
-                self._log("仪器连接线程未能在关闭期限内停止")
-                return False
-            return self._cleanup_connection_worker(worker, report_unreported=True, thread_exited=True)
+            if worker is not None:
+                worker.stop()
+                if not worker.wait(timeout_ms):
+                    self._log("仪器连接线程未能在关闭期限内停止")
+                    return False
+                if not self._cleanup_connection_worker(
+                    worker, report_unreported=True, thread_exited=True
+                ):
+                    return False
+            recovery = self._recovery_worker
+            if recovery is not None:
+                recovery.stop()
+                if not recovery.wait(timeout_ms):
+                    self._log("仪器恢复线程未能在关闭期限内停止")
+                    return False
+                self._adopt_worker_port(recovery)
+                self._recovery_error = (
+                    getattr(recovery, "error_message", "") or self._recovery_error
+                )
+                if getattr(recovery, "succeeded", False) and not self._recovery_error:
+                    self._recovery_succeeded = True
+                    self._on_instrument_recovery_finished()
+                else:
+                    self._recovery_worker = None
+            return True
         finally:
             self._connection_shutdown_waiting = False
 

@@ -46,7 +46,7 @@ from presentation.qt.measurement_state import MeasurementKind, MeasurementStatus
 from presentation.qt.realtime_plot import compression_target_bands
 from presentation.qt.test_mode import apply_test_mode
 from presentation.qt.quick.configuration_window import build_configuration_window
-from presentation.qt.workers import InstrumentWorker
+from presentation.qt.workers import InstrumentRecoveryWorker, InstrumentWorker
 from tests.integration.device_discovery.support import (
     CEYEAR_IDN, DP832A_IDN, SMW_IDN, migrated_registry, two_supply_factory,
 )
@@ -1971,6 +1971,48 @@ class IndependentWizardTests(unittest.TestCase):
         # 这里只加载了配置快照，没有已提交运行；关窗放弃本次连接后应撤销新建目录。
         self.assertFalse(pending.exists())
         self.assertIsNone(coordinator.instrument_ctrl)
+
+    def test_recover_connection_and_cleanup_uses_frozen_run_without_resuming_measurement(self):
+        coordinator = self.open_saved_test_configuration()
+
+        class OfflinePort(_ConnectedPort):
+            def close_all(self, *, close_rf=False):
+                super().close_all(close_rf=close_rf)
+                return [RuntimeError("signal source offline")] if self.close_calls <= 2 else []
+
+        offline_port = OfflinePort()
+        coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
+            run, connect_factory=lambda _run: offline_port, sleep_fn=lambda _seconds: None,
+        )
+        click_quick_control(self.window, "configurationFinalize")
+        self.assertTrue(coordinator.instrument_worker.wait(5000))
+        self.app.processEvents()
+        run = coordinator.prepared_run
+        self.assertIsNotNone(run)
+        self.assertFalse(self.window.close())
+        self.app.processEvents()
+        self.wizard.confirmClose(True)
+        self.app.processEvents()
+        self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+
+        recovered_port = _ConnectedPort()
+        coordinator._instrument_recovery_worker_factory = lambda frozen_run: InstrumentRecoveryWorker(
+            frozen_run, connect_factory=lambda actual_run: recovered_port,
+        )
+        self.click("configurationRecoverConnection")
+        deadline = monotonic() + 5
+        while coordinator.instrument_recovery_in_progress() and monotonic() < deadline:
+            self.app.processEvents()
+            sleep(0.01)
+
+        self.assertFalse(coordinator.instrument_recovery_in_progress(), self.wizard.message)
+        self.assertIs(coordinator.state, RunFlowState.RECONNECT_REQUIRED)
+        self.assertIs(coordinator.prepared_run, run)
+        self.assertIsNone(coordinator.instrument_ctrl)
+        self.assertFalse(coordinator.has_unreleased_ports())
+        self.assertEqual(recovered_port.close_calls, 1)
+        self.assertFalse(coordinator.controller.is_busy)
+        self.assertEqual(self.wizard.page, "test")
 
     def test_close_failure_after_connection_commit_keeps_forms_frozen(self):
         coordinator = self.open_saved_test_configuration()

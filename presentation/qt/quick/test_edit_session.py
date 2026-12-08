@@ -223,6 +223,7 @@ class TestEditSession(QObject):
         coordinator = self.wizard.coordinator
         # The coordinator is the source of connection/cleanup state.
         cleanup = coordinator.state is RunFlowState.MANUAL_CLEANUP_REQUIRED
+        recovering = coordinator.instrument_recovery_in_progress()
         reconnect = coordinator.can_reconnect_current_run()
         cancelling = self._finalizing and coordinator.connection_cancelling
         return {
@@ -232,10 +233,10 @@ class TestEditSession(QObject):
             "back": not self._finalizing and not cleanup,
             "returnToMeasurement": self.wizard.can_return_to_measurement(),
             "finalize": self.can_finalize(),
-            "cleanupRequired": cleanup,
+            "cleanupRequired": cleanup, "recovering": recovering,
             "finalizeText": "重新连接仪器" if reconnect else "进入仿真运行" if self.simulation_reason else "连接仪器",
             "finalizeTip": "", "status": "正在取消连接…" if cancelling else self.view_model.run_status,
-            "connecting": self._finalizing, "cancelling": cancelling, "error": self._error,
+            "connecting": self._finalizing or recovering, "cancelling": cancelling, "error": self._error,
             "compression": self.compression_combo.index, "attenuator": self.attenuator_combo.index,
         }
 
@@ -306,9 +307,12 @@ class TestEditSession(QObject):
             return
         if action == "cancel" and self._finalizing:
             self.wizard.connection.cancel()
-        elif action == "retryCleanup" and self.state["cleanupRequired"] and not self._finalizing:
+        elif action == "retryCleanup" and self.state["cleanupRequired"] and not self.state["connecting"]:
             self.wizard.report_message("")
             self.wizard.connection.retry_cleanup()
+        elif action == "recoverConnection" and self.state["cleanupRequired"] and not self.state["connecting"]:
+            self.wizard.report_message("")
+            self.wizard.connection.recover_instrument_connection()
         elif action == "back" and self.state["back"]:
             self.wizard.show_page("power")
         elif action == "returnToMeasurement":

@@ -132,14 +132,15 @@ class TestFormBinding(QObject):
             "readOnly": page.read_only_notice.text(),
             "simulation": page.simulation_notice.text() if page._simulation_mode else "",
             "editable": self._editable(),
-            "back": not page._finalizing,
+            "back": not page._finalizing and not page._connection_recovering,
             "finalize": page.finalize_run_btn.isEnabledTo(page) and not page._cleanup_required,
             "cleanupRequired": page._cleanup_required,
             "finalizeText": page.finalize_run_btn.text(),
             "finalizeTip": page.finalize_run_btn.toolTip(),
             "status": "正在取消连接…" if page._connection_cancelling else
-                      "正在连接仪器…" if page._finalizing else page.view_model.run_status,
-            "connecting": page._finalizing,
+                      "正在连接仪器…" if page._finalizing else
+                      "正在恢复仪器连接并清理…" if page._connection_recovering else page.view_model.run_status,
+            "connecting": page._finalizing or page._connection_recovering,
             "cancelling": page._connection_cancelling,
             "error": self._error,
             "compression": page.compression_combo.currentIndex(),
@@ -224,8 +225,10 @@ class TestFormBinding(QObject):
             return
         if page._finalizing:
             return
-        if action == "retryCleanup" and page._cleanup_required:
+        if action == "retryCleanup" and page._cleanup_required and not page._connection_recovering:
             page.retry_cleanup_requested.emit()
+        elif action == "recoverConnection" and page._cleanup_required and not page._connection_recovering:
+            page.recover_connection_requested.emit()
         elif action == "back":
             page.power_step_requested.emit()
         elif action == "save":

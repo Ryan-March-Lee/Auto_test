@@ -486,11 +486,25 @@ Rectangle {
                     onClicked: root.form.request("returnToMeasurement")
                 }
                 MeasurementButton {
+                    objectName: "configurationRecoverConnection"
+                    theme: root.theme
+                    text: qsTr("恢复连接并清理")
+                    highlighted: true
+                    visible: root.form.state.cleanupRequired
+                    enabled: !root.form.state.connecting
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("使用当前运行的冻结配置重新连接仪器，确认 RF 与电源安全关闭；不会恢复测量")
+                    onClicked: root.form.request("recoverConnection")
+                }
+                MeasurementButton {
                     objectName: "configurationRetryCleanup"
                     theme: root.theme
                     text: qsTr("重试清理")
-                    highlighted: true
-                    visible: root.form.state.cleanupRequired && !root.form.state.connecting
+                    ghost: true
+                    visible: root.form.state.cleanupRequired
+                    enabled: !root.form.state.connecting
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("仪器通信仍正常时，重新执行安全清理")
                     onClicked: root.form.request("retryCleanup")
                 }
                 MeasurementButton {

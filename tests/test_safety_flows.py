@@ -1,5 +1,4 @@
 import unittest
-from unittest.mock import patch
 
 from application.errors import ErrorCategory
 from application.ports.measurement_session import (
@@ -17,7 +16,6 @@ from instrument.flow import (
     SafetyCleanupAdapter,
     SafetyShutdownError,
     SafetyShutdownFlow,
-    cleanup_measurement,
 )
 from instrument.simulation import (
     CommandRecorder,
@@ -102,151 +100,6 @@ class SafetyFlowTests(unittest.TestCase):
         )
         flow.run(close_resource=False)
         self.assertEqual(events, ["rf_off", "power_off"])
-
-    def test_cleanup_measurement_passes_borrowed_resource_boundary_to_flow(self):
-        events = []
-        flow = SafetyShutdownFlow(
-            rf_off=lambda: events.append("rf_off"),
-            power_off=lambda: events.append("power_off"),
-            close=lambda **_flags: events.append("close") or [],
-        )
-        cleanup_measurement(object(), safety_flow=flow, close_resource=False)
-        self.assertEqual(events, ["rf_off", "power_off"])
-
-    def test_cleanup_measurement_closes_legacy_controller_after_power_failure(self):
-        events = []
-
-        class _Controller:
-            signal_gen = object()
-
-            def rf_output_off(self):
-                events.append("rf_off")
-
-            def close_all(self, *, close_rf):
-                events.append(("close", close_rf))
-                return []
-
-        def power_cleanup():
-            events.append("power_off")
-            raise RuntimeError("power")
-
-        with self.assertRaisesRegex(RuntimeError, "测量安全清理存在失败"):
-            cleanup_measurement(_Controller(), power_cleanup=power_cleanup)
-        self.assertEqual(events, ["rf_off", "power_off", ("close", False)])
-
-    def test_cleanup_measurement_aggregates_missing_rf_method_and_still_powers_off(self):
-        events = []
-
-        class _Controller:
-            signal_gen = object()
-
-            def close_all(self, *, close_rf):
-                events.append(("close", close_rf))
-                return []
-
-        with self.assertRaises(InstrumentSafetyError) as raised:
-            cleanup_measurement(
-                _Controller(), power_cleanup=lambda: events.append("power_off")
-            )
-        self.assertEqual(raised.exception.actions, ("rf_output",))
-        self.assertIsInstance(raised.exception.errors[0], AttributeError)
-        self.assertEqual(events, ["power_off"])
-
-    def test_cleanup_measurement_aggregates_signal_generator_probe_failure(self):
-        events = []
-        probe_error = RuntimeError("signal generator probe failed")
-
-        class _Controller:
-            @property
-            def signal_gen(self):
-                raise probe_error
-
-            def close_all(self, *, close_rf):  # pragma: no cover - RF 未确认时保留连接
-                events.append(("close", close_rf))
-                return []
-
-        with self.assertRaises(InstrumentSafetyError) as raised:
-            cleanup_measurement(
-                _Controller(), power_cleanup=lambda: events.append("power_off")
-            )
-
-        self.assertEqual(raised.exception.actions, ("rf_output",))
-        self.assertIs(raised.exception.__cause__, probe_error)
-        self.assertEqual(events, ["power_off"])
-
-    def test_cleanup_measurement_logs_each_failure_with_its_traceback(self):
-        rf_error = RuntimeError("rf")
-        power_error = RuntimeError("power")
-
-        class _Controller:
-            signal_gen = object()
-
-            def rf_output_off(self):
-                raise rf_error
-
-            def close_all(self, *, close_rf):  # pragma: no cover - RF 失败后保留连接
-                raise AssertionError("RF 未确认关闭时不得释放连接")
-
-        def power_off():
-            raise power_error
-
-        with patch("instrument.flow.cleanup.logger") as logger:
-            with self.assertRaises(InstrumentSafetyError):
-                cleanup_measurement(_Controller(), power_cleanup=power_off)
-
-        self.assertEqual(logger.error.call_count, 2)
-        logged = [call.kwargs["exc_info"][1] for call in logger.error.call_args_list]
-        self.assertEqual(logged, [rf_error, power_error])
-
-    def test_cleanup_measurement_injected_flow_uses_compatibility_error_boundary(self):
-        original = RuntimeError("rf")
-        flow = SafetyShutdownFlow(
-            rf_off=lambda: (_ for _ in ()).throw(original)
-        )
-        with self.assertRaises(InstrumentSafetyError) as raised:
-            cleanup_measurement(object(), safety_flow=flow)
-        self.assertEqual(raised.exception.actions, ("rf_output",))
-        self.assertIs(raised.exception.__cause__, original)
-
-    def test_cleanup_measurement_skips_rf_when_signal_generator_is_absent(self):
-        events = []
-
-        class _Controller:
-            def close_all(self, *, close_rf):
-                events.append(("close", close_rf))
-                return []
-
-        cleanup_measurement(_Controller())
-        self.assertEqual(events, [("close", False)])
-
-    def test_cleanup_measurement_skips_rf_when_signal_generator_is_none(self):
-        events = []
-
-        class _Controller:
-            signal_gen = None
-
-            def close_all(self, *, close_rf):
-                events.append(("close", close_rf))
-                return []
-
-        cleanup_measurement(_Controller())
-        self.assertEqual(events, [("close", False)])
-
-    def test_cleanup_measurement_can_leave_borrowed_controller_open(self):
-        events = []
-
-        class _Controller:
-            signal_gen = object()
-
-            def rf_output_off(self):
-                events.append("rf_off")
-
-            def close_all(self, *, close_rf):  # pragma: no cover - must not be called
-                events.append("close")
-                return []
-
-        cleanup_measurement(_Controller(), close_resource=False)
-        self.assertEqual(events, ["rf_off"])
 
     def test_shutdown_still_closes_legacy_connections_after_power_failure(self):
         events = []
@@ -655,12 +508,11 @@ class CleanupAggregationTests(unittest.TestCase):
 
 
 class _CleanupEntryHarness:
-    """用同一组动作替身运行四个公开清理入口。"""
+    """用同一组动作替身运行三个公开清理入口。"""
 
     error_types = {
         "shutdown": InstrumentSafetyError,
         "flow": SafetyShutdownError,
-        "cleanup": InstrumentSafetyError,
         "adapter": SafetyCleanupError,
     }
 
@@ -703,21 +555,6 @@ class _CleanupEntryHarness:
                     rf_off=self.rf_off, power_off=self.power_off, close=close
                 )
             self._flow.run(close_resource=release_resource)
-        elif entry == "cleanup":
-            class _Controller:
-                signal_gen = object()
-
-                def rf_output_off(inner_self):
-                    harness.rf_off()
-
-                def close_all(inner_self, *, close_rf):
-                    return harness.close()
-
-            harness = self
-            cleanup_measurement(
-                _Controller(), power_cleanup=self.power_off,
-                close_resource=release_resource,
-            )
         elif entry == "adapter":
             class _Controller:
                 signal_gen = object()
@@ -737,9 +574,9 @@ class _CleanupEntryHarness:
 
 
 class CleanupEntryEquivalenceTests(unittest.TestCase):
-    """C1：四个入口共享设备层行为矩阵，所有权由调用参数显式表达。"""
+    """三个入口共享设备层行为矩阵，所有权由调用参数显式表达。"""
 
-    entries = ("shutdown", "flow", "cleanup", "adapter")
+    entries = ("shutdown", "flow", "adapter")
 
     def invoke(self, harness, entry, *, release_resource=True):
         try:

@@ -157,7 +157,7 @@ class MeasurementRequest:
     power_range: tuple[float | None, float | None, float | None] = (None, None, None)
     safety_options: Mapping[str, Any] = field(default_factory=dict)
     event_sink: EventSink | None = None
-    # PG-02 F2：独立清理意图/结果端口；省略时不改变既有清理行为。
+    # 独立清理意图/结果端口；省略时不改变既有清理行为。
     cleanup_events: "CleanupEventPort | None" = None
     cancellation_token: CancellationToken | None = None
     result_repository: MeasurementResultRepository | None = None

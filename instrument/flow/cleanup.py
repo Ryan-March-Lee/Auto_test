@@ -1,11 +1,9 @@
-"""测量流程的统一安全清理包装与清理端口适配器。
+"""测量流程的清理端口适配器。
 
-本模块属于设备安全动作层：它把任意测量仪器控制器按
-RF -> 电源 -> 连接 的顺序做尽力清理，并汇总所有失败，语义与
-:class:`SafetyShutdownFlow` 保持一致。
-
-:class:`SafetyCleanupAdapter` 把该设备安全流程接到 application 的安全清理
-端口（``application.ports.measurement_session.SafetyCleanupPort``）：application
+本模块属于设备安全动作层：:class:`SafetyCleanupAdapter` 把
+:class:`SafetyShutdownFlow` 接到 application 的安全清理端口
+（``application.ports.measurement_session.SafetyCleanupPort``），按
+RF -> 电源 -> 连接 的顺序做尽力清理，并生成结构化失败记录。application
 只保存协议引用，不导入本模块的具体实现。
 """
 
@@ -22,70 +20,15 @@ from application.ports.measurement_session import (
 from infrastructure.logging.app_logging import get_logger
 
 from .safety_shutdown_flow import SafetyShutdownError, SafetyShutdownFlow
-from ..safety import InstrumentSafetyError
 
 
 logger = get_logger(__name__)
 
 
-def cleanup_measurement(
-    instrument_control: Any,
-    *,
-    power_cleanup: Callable[[], None] | None = None,
-    safety_flow: SafetyShutdownFlow | None = None,
-    close_resource: bool = True,
-) -> None:
-    """兼容入口：把旧 controller 协议适配到唯一的安全清理内核。"""
-    injected_flow = safety_flow is not None
-    if not injected_flow:
-        logger.info("测量安全清理开始")
-    control = instrument_control
-
-    def rf_off() -> None:
-        # 能力探测也必须发生在内核的动作边界内，才能聚合描述符/缺属性错误；
-        # 没有信号源时保持原有的跳过语义。
-        if getattr(control, "signal_gen", None) is None:
-            return
-        control.rf_output_off()
-
-    def close(*, close_rf: bool) -> list[BaseException] | None:
-        # RF 关闭已由内核先行确认；旧端口只负责释放连接。
-        del close_rf
-        return control.close_all(close_rf=False)
-
-    flow = safety_flow
-    if flow is None:
-        flow = SafetyShutdownFlow(
-            rf_off=rf_off,
-            power_off=power_cleanup,
-            close=close if close_resource else None,
-        )
-    failure: SafetyShutdownError | None = None
-    try:
-        flow.run(close_resource=close_resource)
-    except SafetyShutdownError as error:
-        failure = error
-    if failure is not None:
-        for item in failure.failures:
-            error = item.error
-            if isinstance(error, BaseException) and error.__traceback__ is not None:
-                logger.error(
-                    "测量安全清理失败 %s", item.describe(),
-                    exc_info=(type(error), error, error.__traceback__),
-                )
-            else:
-                logger.error("测量安全清理失败 %s", item.describe())
-        raise InstrumentSafetyError(
-            "测量安全清理存在失败", failure.failures
-        ) from cause_of(failure.failures)
-    if not injected_flow:
-        logger.info("测量安全清理完成")
-
-
 class SafetyCleanupAdapter:
     """用 ``SafetyShutdownFlow`` 实现 application 的安全清理端口。
 
-    动作顺序与 :func:`cleanup_measurement` 一致：RF -> 电源 -> 连接。
+    动作顺序与 :class:`SafetyShutdownFlow` 一致：RF -> 电源 -> 连接。
     资源释放策略与 ``SafetyShutdownFlow`` 完全一致：RF 关闭失败时连
     ``close_all`` 都不调用，保留全部连接以便现场重试关闭 RF；电源或连接
     释放失败时仍释放连接（异常状态的 VISA 会话不可再被后续安全动作依赖），
@@ -176,4 +119,4 @@ class SafetyCleanupAdapter:
         )
 
 
-__all__ = ["SafetyCleanupAdapter", "cleanup_measurement"]
+__all__ = ["SafetyCleanupAdapter"]

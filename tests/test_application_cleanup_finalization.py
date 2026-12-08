@@ -1,4 +1,4 @@
-"""PG-02 阶段 D：三阶段共享的异常优先级与清理事实矩阵。"""
+"""三阶段共享的异常优先级与清理事实矩阵。"""
 
 import unittest
 from dataclasses import replace

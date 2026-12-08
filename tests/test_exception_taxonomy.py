@@ -46,7 +46,6 @@ from application.run_stages import StageInputUnavailable, StageResultNotRecorded
 from instrument.drivers.spectrum_analyzer import SpectrumAnalyzerMeasurementError
 from infrastructure.filesystem.paths import MockDataPathError
 from instrument.flow import SafetyShutdownError
-from instrument.flow.cleanup import cleanup_measurement
 from instrument.ports import InstrumentCapabilityError
 from instrument.power_control import PowerControlError, PowerOnControlError
 from instrument.session import InstrumentSessionError, ManagedInstrumentSession
@@ -239,48 +238,6 @@ class FailureAggregationTests(unittest.TestCase):
         rf_off.assert_not_called()
         self.assertIs(raised.exception.failures[0], failure)
         self.assertIs(raised.exception.__cause__, original)
-
-    def test_cleanup_measurement_delegates_to_the_same_kernel(self):
-        class _Controller:
-            signal_gen = object()
-
-            def rf_output_off(self):  # pragma: no cover - 内核被替换，不应直接调用
-                raise AssertionError("兼容入口不得自行编排 RF 动作")
-
-            def close_all(self, *, close_rf):  # pragma: no cover - 同上
-                raise AssertionError("兼容入口不得自行编排资源释放")
-
-        flow = Mock()
-        with patch("instrument.flow.cleanup.SafetyShutdownFlow", return_value=flow):
-            cleanup_measurement(_Controller())
-        flow.run.assert_called_once_with(close_resource=True)
-
-    def test_injected_cleanup_flow_preserves_failure_record_identity(self):
-        original = RuntimeError("rf")
-        failure = FailureRecord("rf_output", original)
-        flow = Mock()
-        flow.run.side_effect = SafetyShutdownError("内核失败", [failure])
-        with self.assertRaises(InstrumentSafetyError) as raised:
-            cleanup_measurement(object(), safety_flow=flow)
-        flow.run.assert_called_once_with(close_resource=True)
-        self.assertIs(raised.exception.failures[0], failure)
-        self.assertIs(raised.exception.__cause__, original)
-
-    def test_legacy_cleanup_measurement_raises_the_classified_aggregate(self):
-        class _Controller:
-            signal_gen = object()
-
-            def rf_output_off(self):
-                raise RuntimeError("rf")
-
-            def close_all(self, *, close_rf):  # pragma: no cover - RF 失败后必须保留连接
-                raise AssertionError("RF 未确认关闭时不得释放连接")
-
-        with self.assertRaises(InstrumentSafetyError) as raised:
-            cleanup_measurement(_Controller())
-        self.assertEqual(raised.exception.actions, ("rf_output",))
-        self.assertIn("测量安全清理存在失败", str(raised.exception))
-
 
 class LegacyAggregateCompatibilityTests(unittest.TestCase):
     """分类前的聚合异常以 ``(message, errors)`` 构造，旧调用方必须继续可用。"""

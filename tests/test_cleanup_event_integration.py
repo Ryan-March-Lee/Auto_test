@@ -1,4 +1,4 @@
-"""PG-02 F2：三阶段清理事件与主异常、终态清理事实的端到端契约。"""
+"""三阶段清理事件与主异常、终态清理事实的端到端契约。"""
 
 import unittest
 from datetime import datetime, timezone

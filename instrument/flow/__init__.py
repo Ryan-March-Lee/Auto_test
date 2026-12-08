@@ -5,11 +5,10 @@ driver 或测试 double，因此不会把安全策略绑定到 VISA 实现。
 """
 
 from .safety_shutdown_flow import SafetyShutdownFlow, SafetyShutdownError
-from .cleanup import SafetyCleanupAdapter, cleanup_measurement
+from .cleanup import SafetyCleanupAdapter
 
 __all__ = [
     "SafetyCleanupAdapter",
     "SafetyShutdownFlow",
     "SafetyShutdownError",
-    "cleanup_measurement",
 ]

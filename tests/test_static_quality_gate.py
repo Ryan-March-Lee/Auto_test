@@ -94,14 +94,14 @@ BROAD_CATCH_BASELINE = {
     "application/measurements/cable_loss.py": (
         "CableLossUseCase.measure_all_frequencies#1",
         "CableLossUseCase.continue_to_step2#1",
-        # PG-02 A2：意外保存失败必须附加到取消主异常，不能静默或覆盖取消。
+        # 意外保存失败必须附加到取消主异常，不能静默或覆盖取消。
         "CableLossUseCase._save_partial#1",
         "CableLossUseCase._try_record#1",
         "CableLossUseCase._save#1",
     ),
     "application/measurements/cleanup.py": (
-        # PG-02 A2：未知清理异常保留主异常并附加诊断；无主异常时原样抛出。
-        # PG-02 D2：局部安全动作附加到主异常，无主异常时原样抛出。
+        # 未知清理异常保留主异常并附加诊断；无主异常时原样抛出。
+        # 局部安全动作附加到主异常，无主异常时原样抛出。
         "finish_action#1",
         "finish_cleanup#1",
     ),

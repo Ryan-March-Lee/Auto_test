@@ -9,21 +9,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QThread
 from PySide6.QtWidgets import QApplication
-from PySide6.QtTest import QSignalSpy
 
 from presentation.qt.background_task import BackgroundTaskRunner
+from tests.support.background_task_controls import pump_until
 from tests.support.qt_cleanup import flush_deferred_deletes
-
-
-def _pump_until(predicate, timeout_ms=3000):
-    app = QApplication.instance()
-    from PySide6.QtCore import QElapsedTimer
-    timer = QElapsedTimer()
-    timer.start()
-    while not predicate() and timer.elapsed() < timeout_ms:
-        app.processEvents()
-        threading.Event().wait(1)
-    return predicate()
 
 
 class BackgroundTaskTests(unittest.TestCase):
@@ -48,10 +37,10 @@ class BackgroundTaskTests(unittest.TestCase):
         self.assertTrue(started.wait(1000))
         from PySide6.QtCore import QTimer
         QTimer.singleShot(0, lambda: ticks.append(True))
-        self.assertTrue(_pump_until(lambda: bool(ticks)))
+        self.assertTrue(pump_until(lambda: bool(ticks)))
         self.assertFalse(results)
         release.set()
-        self.assertTrue(_pump_until(lambda: not runner.busy))
+        self.assertTrue(pump_until(lambda: not runner.busy))
         self.assertEqual(len(results), 1)
         self.assertIsNot(results[0], QThread.currentThread())
 
@@ -61,10 +50,10 @@ class BackgroundTaskTests(unittest.TestCase):
         errors = []
         values = []
         self.assertIsNotNone(runner.submit(lambda: 7, values.append))
-        self.assertTrue(_pump_until(lambda: not runner.busy))
+        self.assertTrue(pump_until(lambda: not runner.busy))
         self.assertEqual(values, [7])
         self.assertIsNotNone(runner.submit(lambda: (_ for _ in ()).throw(ValueError("坏")), values.append, errors.append))
-        self.assertTrue(_pump_until(lambda: not runner.busy))
+        self.assertTrue(pump_until(lambda: not runner.busy))
         self.assertEqual(len(errors), 1)
         self.assertIsInstance(errors[0], ValueError)
 
@@ -84,7 +73,7 @@ class BackgroundTaskTests(unittest.TestCase):
         self.assertTrue(started.wait(1000))
         self.assertIsNone(runner.submit(lambda: called.append(True), called.append))
         release.set()
-        self.assertTrue(_pump_until(lambda: not runner.busy))
+        self.assertTrue(pump_until(lambda: not runner.busy))
         self.assertEqual(called, ["first"])
 
     def test_cancel_discards_result_and_runner_can_be_reused(self):
@@ -103,10 +92,10 @@ class BackgroundTaskTests(unittest.TestCase):
         self.assertTrue(started.wait(1000))
         runner.cancel()
         release.set()
-        self.assertTrue(_pump_until(lambda: not runner.busy))
+        self.assertTrue(pump_until(lambda: not runner.busy))
         self.assertEqual(called, [])
         runner.submit(lambda: "new", called.append)
-        self.assertTrue(_pump_until(lambda: not runner.busy))
+        self.assertTrue(pump_until(lambda: not runner.busy))
         self.assertEqual(called, ["new"])
 
     def test_shutdown_timeout_retains_reference_and_retry_succeeds(self):
@@ -123,7 +112,7 @@ class BackgroundTaskTests(unittest.TestCase):
         self.assertFalse(runner.shutdown(1))
         self.assertIs(runner._thread, thread)
         release.set()
-        self.assertTrue(_pump_until(lambda: not runner.busy or runner.shutdown(1000)))
+        self.assertTrue(pump_until(lambda: not runner.busy or runner.shutdown(1000)))
 
     def test_start_failure_clears_references_and_releases_busy_ui(self):
         runner = BackgroundTaskRunner()
@@ -155,7 +144,7 @@ class BackgroundTaskTests(unittest.TestCase):
         self.assertFalse(runner.shutdown(1))
         self.assertIs(runner._thread, thread)
         release.set()
-        self.assertTrue(_pump_until(lambda: not thread.isRunning()))
+        self.assertTrue(pump_until(lambda: not thread.isRunning()))
         self.app.processEvents()
         self.assertEqual(delivered, [])
         self.assertTrue(runner.shutdown(1000))
@@ -169,14 +158,14 @@ class BackgroundTaskTests(unittest.TestCase):
             raise RuntimeError("callback failed")
 
         runner.submit(lambda: None, lambda _value: None, on_finished=finished)
-        self.assertTrue(_pump_until(lambda: not runner.busy))
+        self.assertTrue(pump_until(lambda: not runner.busy))
         self.assertIsNone(runner._thread)
         self.assertEqual(runner._callbacks, {})
 
     def test_shutdown_deletes_finished_thread_after_deferred_delete(self):
         runner = BackgroundTaskRunner()
         runner.submit(lambda: None, lambda _value: None)
-        self.assertTrue(_pump_until(lambda: not runner.busy))
+        self.assertTrue(pump_until(lambda: not runner.busy))
         flush_deferred_deletes()
         self.assertIsNone(runner._thread)
 

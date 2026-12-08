@@ -84,7 +84,11 @@ class IndependentWizardTests(unittest.TestCase):
             self.app.processEvents()
             self.assertFalse(window.isVisible(), self.wizard.message)
         if not self.engine.destroyed:
-            destroy_qml_window(window, self.engine)
+            destruction = destroy_qml_window(window, self.engine, close=False)
+            self.window = None
+            self.engine = None
+            self.wizard = None
+            destruction.assert_released()
 
     def visible_control(self, name):
         deadline = monotonic() + 5
@@ -2273,6 +2277,7 @@ class IndependentWizardTests(unittest.TestCase):
         中途，Qt 仍在使用已销毁的包装对象，进程以原生中止退出（本模块默认的第 5
         轮装配即可复现）。工作台改为弱引用后环断开，已销毁窗口的包装对象立即释放。
         """
+        reports = []
         for round_index in range(6):
             with self.subTest(round=round_index):
                 temporary = TemporaryDirectory()
@@ -2293,10 +2298,12 @@ class IndependentWizardTests(unittest.TestCase):
                     wizard.confirmClose(True)
                 self.app.processEvents()
                 self.assertFalse(window.isVisible(), wizard.message)
-                wrapper, engine_wrapper = destroy_qml_window(window, engine)
+                destruction = destroy_qml_window(window, engine, close=False)
                 # 引擎删除后根窗口在 C++ 侧已销毁，工作台不得再交回一个失效的包装对象。
                 self.assertIsNone(wizard.workspace.window)
                 del engine, window, wizard
                 # 公开销毁 + DeferredDelete 后，包装对象由引用计数立即释放。
-                self.assertIsNone(wrapper())
-                self.assertIsNone(engine_wrapper())
+                destruction.assert_released()
+                reports.append(f"第 {round_index + 1} 轮：{destruction.report()}")
+        self.assertEqual(len(reports), 6)
+        print("QML 多轮装拆销毁证据\n" + "\n".join(reports))

@@ -13,9 +13,10 @@ from shiboken6 import isValid
 from presentation.qt.measurement_controller import MeasurementController
 from presentation.qt.measurement_controller_contract import MeasurementCommand
 from presentation.qt.measurement_state import MeasurementKind, MeasurementStatus
-from presentation.qt.workers import BaseWorker
+from presentation.qt.workers import BaseWorker, InstrumentWorker
 
 from tests.contract_doubles import contract_run
+from tests.support.background_task_controls import pump_until, wait_for_thread_exit
 from tests.support.qt_cleanup import flush_deferred_deletes
 
 
@@ -81,6 +82,12 @@ class Worker:
 
 
 class MeasurementControllerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        if not isinstance(cls.app, QApplication):
+            raise RuntimeError("UI tests require an existing QApplication")
+
     def setUp(self):
         self.workers = []
         self.factory_calls = []
@@ -496,6 +503,52 @@ class QtMeasurementThreadTests(unittest.TestCase):
     def setUpClass(cls):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_real_worker_keeps_signals_owned_until_thread_exit(self):
+        class ControlledInstrumentWorker(InstrumentWorker):
+            def __init__(self, prepared_run):
+                super().__init__(prepared_run)
+                self.allowed_to_finish = Event()
+
+            def run(self):
+                # Do not open hardware: this test only exercises Qt ownership and
+                # the controller's real QThread.finished cleanup path.
+                self.allowed_to_finish.wait()
+
+        worker = ControlledInstrumentWorker(_PREPARED_RUN)
+        signals = worker.signals
+        self.assertIs(signals.parent(), worker)
+        controller = MeasurementController(
+            {MeasurementKind.AMPLIFIER: lambda *_args, **_kwargs: worker},
+            lambda: "config.json",
+        )
+        try:
+            self.assertTrue(
+                controller.start_amplifier(
+                    MeasurementCommand("config.json", _PREPARED_RUN)
+                )
+            )
+            self.assertTrue(pump_until(lambda: worker.isRunning()))
+            self.assertIs(controller.current_worker, worker)
+            self.assertTrue(isValid(signals))
+            self.assertFalse(controller.shutdown(0))
+            self.assertIs(controller.current_worker, worker)
+            self.assertTrue(isValid(signals))
+
+            worker.allowed_to_finish.set()
+            self.assertTrue(controller.shutdown(3000))
+            self.assertIsNone(controller.current_worker)
+            flush_deferred_deletes()
+            self.assertFalse(isValid(worker))
+            self.assertFalse(isValid(signals))
+        finally:
+            worker.allowed_to_finish.set()
+            if isValid(worker):
+                worker.stop()
+            if isValid(worker):
+                self.assertTrue(wait_for_thread_exit(worker, timeout_ms=3000))
+            self.app.processEvents()
+            flush_deferred_deletes()
 
     def test_shutdown_processes_queued_real_thread_terminal(self):
         class DelayedStoppedWorker(BaseWorker):

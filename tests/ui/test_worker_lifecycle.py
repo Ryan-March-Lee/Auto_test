@@ -7,7 +7,14 @@ from PySide6.QtWidgets import QApplication
 from shiboken6 import isValid
 
 from presentation.qt.worker_lifecycle import WorkerLifecycleCoordinator
-from presentation.qt.workers import BaseWorker
+from presentation.qt.workers import (
+    AmplifierWorker,
+    BaseWorker,
+    CableLossWorker,
+    DriverMappingWorker,
+    InstrumentWorker,
+)
+from tests.contract_doubles import contract_run
 from tests.support.qt_cleanup import flush_deferred_deletes
 
 
@@ -37,16 +44,43 @@ class _Worker:
 
 
 class WorkerLifecycleCoordinatorTests(unittest.TestCase):
-    def test_worker_owns_signals_and_deletion_invalidates_them(self):
-        app = QApplication.instance() or QApplication([])
-        worker = BaseWorker()
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        if not isinstance(cls.app, QApplication):
+            raise RuntimeError("UI tests require an existing QApplication")
+
+    def _assert_worker_owns_signals_until_deleted(self, worker):
+        self.addCleanup(self._delete_worker, worker)
         signals = worker.signals
         self.assertIs(signals.parent(), worker)
-        self.assertEqual(signals.thread(), app.thread())
-        self.assertEqual(worker.thread(), app.thread())
+        self.assertEqual(signals.thread(), self.app.thread())
+        self.assertEqual(worker.thread(), self.app.thread())
         worker.deleteLater()
         flush_deferred_deletes()
+        self.assertFalse(isValid(worker))
         self.assertFalse(isValid(signals))
+
+    @staticmethod
+    def _delete_worker(worker):
+        if isValid(worker):
+            worker.deleteLater()
+            flush_deferred_deletes()
+
+    def test_worker_owns_signals_and_deletion_invalidates_them(self):
+        self._assert_worker_owns_signals_until_deleted(BaseWorker())
+
+    def test_every_measurement_worker_inherits_signals_ownership(self):
+        prepared_run = contract_run()
+        workers = (
+            InstrumentWorker(prepared_run),
+            CableLossWorker(prepared_run=prepared_run),
+            DriverMappingWorker(prepared_run=prepared_run),
+            AmplifierWorker(prepared_run=prepared_run),
+        )
+        for worker in workers:
+            with self.subTest(worker=type(worker).__name__):
+                self._assert_worker_owns_signals_until_deleted(worker)
 
     def test_binds_optional_worker_signals_and_thread_finished(self):
         events = []

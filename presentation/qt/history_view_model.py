@@ -389,16 +389,30 @@ class HistoryViewModel:
         """当前历史列表（只读）。"""
         return self._rows
 
-    def reload(self) -> tuple[HistoryRow, ...]:
-        """重新读取历史列表；选中项已不存在时清空，不保留陈旧选择。"""
-        if self.query is None:
+    def list_rows(
+        self, query: ResultQueryPort | None = None
+    ) -> tuple[HistoryRow, ...]:
+        """读取并转换列表，不修改任何 GUI 状态；可由后台 worker 调用。"""
+        source = self.query if query is None else query
+        if source is None:
             raise RuntimeError("未配置历史结果查询，无法读取结果列表")
-        self._rows = tuple(
-            HistoryRow.from_dto(row) for row in self.query.list_results()
-        )
-        if self._selected_index is not None and not self.row_at(self._selected_index):
-            self._selected_index = None
+        return tuple(HistoryRow.from_dto(row) for row in source.list_results())
+
+    def apply_rows(
+        self,
+        rows: Iterable[HistoryRow],
+        *,
+        selected_index: int | None = None,
+    ) -> tuple[HistoryRow, ...]:
+        """GUI 线程应用不可变行；未指定选择时保留仍存在的原选择。"""
+        self._rows = tuple(rows)
+        index = self._selected_index if selected_index is None else selected_index
+        self._selected_index = index if self.row_at(index) is not None else None
         return self._rows
+
+    def reload(self) -> tuple[HistoryRow, ...]:
+        """同步兼容入口：先读取，再应用列表与选择清理。"""
+        return self.apply_rows(self.list_rows())
 
     def reset_results(self) -> None:
         """丢弃当前结果列表与选中行（历史查询失败后的状态对齐）。
@@ -542,10 +556,17 @@ class HistoryViewModel:
 
     # -- 加载 ---------------------------------------------------------------
 
-    def show(self, loaded: LoadedResultDto) -> LoadedHistoryResult:
-        """登记一条已加载的正式结果，并切回第一个频率。"""
+    def show(
+        self, loaded: LoadedResultDto, *, expected_result_id: str | None = None
+    ) -> LoadedHistoryResult:
+        """登记一条已加载的正式结果，并切回第一个频率。
+
+        异步调用方传入冻结的 ``expected_result_id``，身份不符的 DTO 不得落地。
+        """
         if not isinstance(loaded, LoadedResultDto):
             raise TypeError("历史加载必须返回 LoadedResultDto")
+        if expected_result_id is not None and loaded.result_id != expected_result_id:
+            raise ValueError("历史加载返回了其他结果的数据")
         series, frequencies = result_plot_series(loaded.result)
         if not frequencies:
             raise ValueError("未找到有效的频率数据")
@@ -566,7 +587,7 @@ class HistoryViewModel:
             raise ValueError("请先在历史列表中选择一条结果")
         if self.query is None:
             raise RuntimeError("未配置历史结果查询，无法加载结果")
-        return self.show(self.query.load(row.result_id))
+        return self.show(self.query.load(row.result_id), expected_result_id=row.result_id)
 
     def clear(self) -> None:
         """清空已加载结果，回到“未加载数据”状态。"""

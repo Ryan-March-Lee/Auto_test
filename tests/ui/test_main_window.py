@@ -174,13 +174,18 @@ class MainWindowCloseEventTests(unittest.TestCase):
         with self.assertLogs("presentation.qt.window_close", level="ERROR"):
             MainWindow.closeEvent(window, event)
         event.accept.assert_not_called()
+        # 新契约：先确认所有页面都能关闭，再禁用窗口并断开信号。因此断开失败
+        # 时页面已经完成第一次 close，但信号连接仍保留给关闭重试。
         self.assertTrue(window._page_signals_connected)
+        window.centralWidget().setEnabled.assert_called_once_with(False)
         for page in pages.values():
-            page.close.assert_not_called()
+            page.close.assert_called_once_with()
 
         MainWindow.closeEvent(window, event)
         event.accept.assert_called_once_with()
         self.assertFalse(window._page_signals_connected)
+        for page in pages.values():
+            self.assertEqual(page.close.call_count, 2)
 
     def test_close_event_cancelled_confirmation_changes_nothing(self):
         MainWindow, window, event, pages, _tab = self._window(
@@ -396,6 +401,7 @@ class MainWindowCloseEventTests(unittest.TestCase):
         event.accept.assert_called_once_with()
 
     def test_real_close_event_keeps_window_visible_when_page_cleanup_raises(self):
+        from types import MethodType
         from PySide6.QtWidgets import QApplication, QMainWindow, QWidget
         from tests.support.qt_cleanup import destroy_widgets
 
@@ -415,11 +421,16 @@ class MainWindowCloseEventTests(unittest.TestCase):
         window.cable_loss_page = owner.cable_loss_page
         window.connection_page = owner.connection_page
         window.pages = pages
+        window.tab_widget = owner.tab_widget
+        window._on_page_changed = owner._on_page_changed
+        window._page_signals_connected = True
         window.add_log_message = owner.add_log_message
         window._confirm_exit = owner._confirm_exit
         window._cancel_finalization_for_close = owner._cancel_finalization_for_close
         window._restore_test_config_page = owner._restore_test_config_page
-        window._disconnect_page_signals = owner._disconnect_page_signals
+        window._disconnect_page_signals = MethodType(
+            MainWindow._disconnect_page_signals, window
+        )
         window._shutdown_window = window._build_window_shutdown()
         self.addCleanup(destroy_widgets, window)
         pages["first"].close.side_effect = [RuntimeError("page cleanup failed"), None, None]
@@ -430,10 +441,42 @@ class MainWindowCloseEventTests(unittest.TestCase):
             self.assertFalse(window.close())
         self.assertIn("Traceback", logs.output[0])
         self.assertTrue(window.isVisible())
-        self.assertFalse(window.centralWidget().isEnabled())
+        # 页面 close 失败时尚未进入禁用/断信号阶段，窗口必须保持可用以便重试。
+        self.assertTrue(window.centralWidget().isEnabled())
+        self.assertTrue(window._page_signals_connected)
         self.assertIn("page cleanup failed", window.statusBar().currentMessage())
         self.assertTrue(window.close())
         self.assertFalse(window.isVisible())
+        self.assertFalse(window.centralWidget().isEnabled())
+        self.assertFalse(window._page_signals_connected)
+
+class MainWindowPageReleaseRetryTests(unittest.TestCase):
+    def test_refused_page_close_keeps_window_enabled_and_signals_connected(self):
+        from types import MethodType, SimpleNamespace
+        from unittest.mock import Mock
+
+        from presentation.qt.main_window import MainWindow
+
+        central = Mock()
+        page = Mock()
+        page.close.side_effect = [False, True]
+        window = SimpleNamespace(
+            centralWidget=Mock(return_value=central),
+            pages={"visualization": page},
+            _page_signals_connected=True,
+        )
+        window._disconnect_page_signals = Mock(side_effect=lambda: setattr(window, "_page_signals_connected", False))
+        release = MethodType(MainWindow._release_pages_for_close, window)
+
+        with self.assertRaisesRegex(RuntimeError, "拒绝关闭"):
+            release()
+        central.setEnabled.assert_not_called()
+        window._disconnect_page_signals.assert_not_called()
+
+        release()
+        central.setEnabled.assert_called_once_with(False)
+        window._disconnect_page_signals.assert_called_once_with()
+
 
 class StatusPanelPlacementTests(unittest.TestCase):
     """唯一的进度与日志面板跟着当前测量页走：测量页挂进左栏，浏览/配置页收起。"""

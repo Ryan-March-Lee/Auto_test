@@ -13,6 +13,30 @@ from ..window_geometry import fit_window_to_screen
 CONFIGURATION_WINDOW = Path(__file__).resolve().with_name("ConfigurationWindow.qml")
 
 
+class ApplicationWindowEngine(QQmlApplicationEngine):
+    """独立 QML 引擎宿主；业务安全停机由调用方先完成。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._destroyed = False
+
+    @property
+    def destroyed(self):
+        return self._destroyed
+
+    def destroy(self) -> None:
+        """公开、幂等的销毁入口；实际 C++ 释放发生在 DeferredDelete。"""
+        if self._destroyed:
+            return
+        self._destroyed = True
+        self.deleteLater()
+
+    def load(self, url):
+        if self._destroyed:
+            raise RuntimeError("QML 引擎已销毁，不能再次加载组件")
+        return super().load(url)
+
+
 def apply_base_font() -> None:
     """把 Widgets 的 ``base_font()`` 装到当前应用，QML 的默认文字度量才会与之一致。
 
@@ -44,26 +68,31 @@ def load_application_window(initial_properties: dict, *, source=CONFIGURATION_WI
     register_mode_button_type()
     register_card_types()
     register_action_type()
-    engine = QQmlApplicationEngine()
-    for plot in plots:
-        plot.register_provider(engine)
-    diagnostics = []
-
-    def capture(errors):
-        diagnostics.extend(error.toString() for error in errors)
-
-    engine.warnings.connect(capture)
+    engine = ApplicationWindowEngine()
     try:
-        engine.setInitialProperties(initial_properties)
-        url = QUrl.fromLocalFile(str(Path(source).resolve()))
-        engine.load(url)
-        roots = engine.rootObjects()
-        if len(roots) != 1 or not isinstance(roots[0], QQuickWindow):
-            detail = "\n".join(diagnostics) or "expected one ApplicationWindow"
-            raise RuntimeError(f"Unable to load {url.toLocalFile()}:\n{detail}")
-    finally:
-        engine.warnings.disconnect(capture)
-    window = roots[0]
-    if fit_to_screen:
-        fit_window_to_screen(window)
-    return engine, window
+        for plot in plots:
+            plot.register_provider(engine)
+        diagnostics = []
+
+        def capture(errors):
+            diagnostics.extend(error.toString() for error in errors)
+
+        engine.warnings.connect(capture)
+        try:
+            engine.setInitialProperties(initial_properties)
+            url = QUrl.fromLocalFile(str(Path(source).resolve()))
+            engine.load(url)
+            roots = engine.rootObjects()
+            if len(roots) != 1 or not isinstance(roots[0], QQuickWindow):
+                detail = "\n".join(diagnostics) or "expected one ApplicationWindow"
+                raise RuntimeError(f"Unable to load {url.toLocalFile()}:\n{detail}")
+        finally:
+            engine.warnings.disconnect(capture)
+        window = roots[0]
+        if fit_to_screen:
+            fit_window_to_screen(window)
+        return engine, window
+    except (OSError, ValueError, RuntimeError, TypeError):
+        # 加载失败时调用方拿不到 engine，必须由装配入口收尾。
+        engine.deleteLater()
+        raise

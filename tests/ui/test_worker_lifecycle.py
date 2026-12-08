@@ -1,6 +1,14 @@
+import os
 import unittest
 
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication
+from shiboken6 import isValid
+
 from presentation.qt.worker_lifecycle import WorkerLifecycleCoordinator
+from presentation.qt.workers import BaseWorker
+from tests.support.qt_cleanup import flush_deferred_deletes
 
 
 class _Signal:
@@ -29,6 +37,17 @@ class _Worker:
 
 
 class WorkerLifecycleCoordinatorTests(unittest.TestCase):
+    def test_worker_owns_signals_and_deletion_invalidates_them(self):
+        app = QApplication.instance() or QApplication([])
+        worker = BaseWorker()
+        signals = worker.signals
+        self.assertIs(signals.parent(), worker)
+        self.assertEqual(signals.thread(), app.thread())
+        self.assertEqual(worker.thread(), app.thread())
+        worker.deleteLater()
+        flush_deferred_deletes()
+        self.assertFalse(isValid(signals))
+
     def test_binds_optional_worker_signals_and_thread_finished(self):
         events = []
         coordinator = WorkerLifecycleCoordinator(

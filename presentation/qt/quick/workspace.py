@@ -193,8 +193,9 @@ class Workspace(QObject):
 
     def release_sessions(self):
         self._pending_result = None
-        self._history.cancel()
         self._history.invalidate_export()
+        if not self._history.close():
+            raise RuntimeError("历史任务仍在运行，无法关闭窗口，请稍后重试")
         for session in self._sessions.values():
             session.close()
 

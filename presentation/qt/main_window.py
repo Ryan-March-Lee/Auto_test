@@ -582,7 +582,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
             binding.sync_run_identity(self.coordinator.current_run_id())
 
     def _bind_instrument_worker_signals(self, worker):
-        self._connection_binding.bind(worker)
+        return self._connection_binding.bind(worker)
 
     def on_instrument_controller_ready(self, controller):
         """连接结果：由协调器原子提交新端口与待提交运行。"""
@@ -702,12 +702,14 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         return WindowShutdown(self.coordinator, self.measurement_controller, actions)
 
     def _release_pages_for_close(self) -> None:
-        # Once teardown starts, some pages may already be unusable after a failure.
-        self.centralWidget().setEnabled(False)
-        self._disconnect_page_signals()
+        # A page can refuse close while its bounded background task is still
+        # running.  Keep the window usable for the retry: only disable/disconnect
+        # after every page has confirmed that teardown is safe.
         for page in self.pages.values():
             if page.close() is False:
                 raise RuntimeError(f"{type(page).__name__} 拒绝关闭")
+        self.centralWidget().setEnabled(False)
+        self._disconnect_page_signals()
 
     def _report_close_failure(self, message: str) -> None:
         self.statusBar().showMessage(message)

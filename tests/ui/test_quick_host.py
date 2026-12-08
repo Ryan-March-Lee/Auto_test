@@ -1,16 +1,19 @@
+import gc
 import os
 import tempfile
 import unittest
+import weakref
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QObject  # noqa: E402
+from shiboken6 import isValid  # noqa: E402
 from PySide6.QtQuickWidgets import QQuickWidget  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from presentation.qt.quick.host import QuickHost  # noqa: E402
-from tests.support.qt_cleanup import destroy_widgets  # noqa: E402
+from tests.support.qt_cleanup import destroy_widgets, flush_deferred_deletes  # noqa: E402
 
 
 class QuickHostTests(unittest.TestCase):
@@ -36,6 +39,29 @@ class QuickHostTests(unittest.TestCase):
         root = self.host.rootObject()
         self.assertEqual(root.objectName(), "probe")
         self.assertIs(root.property("adapter"), adapter)
+
+    def test_destroy_is_idempotent_releases_root_and_rejects_reload(self):
+        adapter = QObject(self.host)
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "Probe.qml"
+            source.write_text(
+                'import QtQuick\nItem { required property QtObject adapter; objectName: "probe" }\n',
+                encoding="utf-8",
+            )
+            self.host.load_component(source, {"adapter": adapter})
+        root = self.host.rootObject()
+        root_ref = weakref.ref(root)
+        self.host.destroy()
+        self.host.destroy()
+        self.assertTrue(self.host.destroyed)
+        with self.assertRaisesRegex(RuntimeError, "已销毁"):
+            self.host.load_component("Probe.qml", {})
+        flush_deferred_deletes()
+        self.assertFalse(isValid(self.host))
+        self.assertFalse(isValid(root))
+        del root
+        gc.collect()
+        self.assertIsNone(root_ref())
 
     def test_reports_a_missing_resource(self):
         with self.assertLogs("presentation.qt.quick.host", level="ERROR") as log:

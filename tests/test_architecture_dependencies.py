@@ -416,18 +416,38 @@ class ProductionDependencyTests(unittest.TestCase):
         source = MAIN_WINDOW_SOURCE.read_text(encoding="utf-8-sig")
         binding_source = MAIN_WINDOW_SOURCE.with_name("connection_worker_binding.py").read_text(encoding="utf-8")
         self.assertIn("self._connection_binding.bind(worker)", source)
-        self.assertIn(
-            "worker.signals.error.connect(self._on_connection_error)",
-            binding_source,
+        self.assertIn("WorkerLifecycleCoordinator(", binding_source)
+        self.assertNotIn("self.sender()", binding_source)
+        self.assertNotIn("_is_current_connection_signal", binding_source)
+        # 五类业务信号全部经过绑定身份过滤，message 不再绕过 lifecycle。
+        for name in ("result", "finished", "stopped", "error", "message"):
+            self.assertIn(f'"{name}": self._on_connection_', binding_source)
+        self.assertNotIn("worker.signals.", binding_source)
+        coordinator_source = MAIN_WINDOW_SOURCE.with_name("application_coordinator.py").read_text(encoding="utf-8")
+        self.assertIn("WorkerLifecycleCoordinator(\n                {}, self._on_connection_thread_finished", coordinator_source)
+        self.assertIn("self._connection_thread_lifecycle.bind(worker)", coordinator_source)
+        cleanup_source = next(
+            ast.get_source_segment(coordinator_source, node)
+            for node in ast.walk(ast.parse(coordinator_source))
+            if isinstance(node, ast.FunctionDef) and node.name == "_cleanup_connection_worker"
         )
-        self.assertIn(
-            "worker.signals.stopped.connect(self._on_connection_stopped)",
-            binding_source,
+        ordered_steps = (
+            "self._adopt_worker_port(worker)",
+            "take_port(worker)",
+            "cleanup()",
+            "lifecycle.disconnect()",
+            "self.instrument_worker = None",
+            "worker.deleteLater()",
         )
-        for callback in ("_on_connection_error", "_on_connection_stopped"):
-            method = next(node for node in ast.walk(ast.parse(binding_source))
-                          if isinstance(node, ast.FunctionDef) and node.name == callback)
-            self.assertIn("self._is_current_connection_signal()", ast.get_source_segment(binding_source, method))
+        positions = [cleanup_source.index(step) for step in ordered_steps]
+        self.assertEqual(positions, sorted(positions))
+        stop_source = next(
+            ast.get_source_segment(coordinator_source, node)
+            for node in ast.walk(ast.parse(coordinator_source))
+            if isinstance(node, ast.FunctionDef) and node.name == "stop_instrument_worker"
+        )
+        self.assertNotIn("processEvents", stop_source, "主动停止不得先提交已排队的连接结果")
+        self.assertIn("_cleanup_connection_worker", stop_source)
         self.assertIn(
             "error_callback=lambda message: self.on_measurement_error(message)",
             source,
@@ -847,6 +867,23 @@ class ProductionDependencyTests(unittest.TestCase):
             },
         )
 
+    def test_integration_tests_do_not_import_private_doubles_from_other_tests(self):
+        """共享替身只能来自 tests/support，不能依赖另一接线模块的私有实现。"""
+        violations = []
+        for path in (ROOT / "tests" / "integration").rglob("test_*.py"):
+            for node in ast.walk(_tree(path)):
+                if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
+                    "tests.integration.test_"
+                ):
+                    violations.append(f"{path.relative_to(ROOT)}:{node.lineno}: {node.module}")
+                elif isinstance(node, ast.Import):
+                    violations.extend(
+                        f"{path.relative_to(ROOT)}:{node.lineno}: {alias.name}"
+                        for alias in node.names
+                        if alias.name.startswith("tests.integration.test_")
+                    )
+        self.assertEqual(violations, [], "请将共享替身移到 tests/support：\n" + "\n".join(violations))
+
     def test_history_pages_use_the_read_only_view_model(self):
         """步骤 11：历史列表/选中/已加载状态只在只读视图模型里。"""
         view_model_source = (
@@ -883,7 +920,11 @@ class ProductionDependencyTests(unittest.TestCase):
         )
         self.assertIn("ExportRequest(", source)
         self.assertIn("ExportFormat", source)
-        self.assertIn("self.export_service.execute(", source)
+        self.assertIn("self._runner.submit(", source)
+        self.assertIn("service.execute(request)", source)
+        self.assertIn("request = ExportRequest(", source)
+        self.assertIn("self.export_service is not service", source)
+        self.assertIn("self.history.loaded is not loaded", source)
         self.assertIn("ResultExportServicePort", source)
         self.assertIn("_success_message", source)
         for direct_port_call in (
@@ -907,7 +948,11 @@ class ProductionDependencyTests(unittest.TestCase):
         )
         self.assertIn("ExportRequest(", source)
         self.assertIn("ExportFormat.REPORT", source)
-        self.assertIn("self.export_service.execute(", source)
+        self.assertIn("self._runner.submit(", source)
+        self.assertIn("service.execute(request)", source)
+        self.assertIn("request = ExportRequest(", source)
+        self.assertIn("self.export_service is not service", source)
+        self.assertIn("self.history.loaded is not loaded", source)
         self.assertIn("ResultExportServicePort", source)
         self.assertIn("loaded.result_id", source)
         # “最新结果”与页面级报告服务都是步骤 8 删除的重复入口，不得重新引入。

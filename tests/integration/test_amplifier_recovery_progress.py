@@ -4,6 +4,7 @@ import os
 import unittest
 from pathlib import Path
 from queue import Empty, Queue
+from unittest.mock import patch
 from tempfile import TemporaryDirectory
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -17,11 +18,11 @@ from infrastructure.filesystem.paths import PathService
 from presentation.qt.amplifier_page import AmplifierPage
 from presentation.qt.measurement_controller import MeasurementController
 from presentation.qt.measurement_controller_contract import MeasurementCommand
-from presentation.qt.measurement_state import MeasurementKind, MeasurementStatus
+from presentation.qt.measurement_state import MeasurementKind, MeasurementStatus, MeasurementViewState
 from presentation.qt.quick.configuration_window import build_configuration_window
 from presentation.qt.workers import AmplifierWorker
 from tests.contract_doubles import contract_run
-from tests.support.qt_cleanup import destroy_widgets, flush_deferred_deletes
+from tests.support.qt_cleanup import destroy_qml_window, destroy_widgets, flush_deferred_deletes
 from tests.support.quick_controls import click_quick_control, quick_control
 from tests.support.quick_stage_rail import wait_for_quick
 
@@ -79,8 +80,8 @@ class AmplifierRecoveryProgressTests(unittest.TestCase):
 
         publish("reconnecting", run_id="expired-run")
         reconnecting = publish("reconnecting")
-        self.assertTrue(wait_for_quick(lambda: recovery._window is not None))
-        window = recovery._window
+        self.assertTrue(wait_for_quick(lambda: recovery.window is not None))
+        window = recovery.window
         self.assertTrue(window.isVisible())
         self.assertIs(window.transientParent(), parent)
         self.assertEqual(self.received, [reconnecting])
@@ -92,14 +93,14 @@ class AmplifierRecoveryProgressTests(unittest.TestCase):
 
         publish("scanning", done=3, total=5)
         self.assertTrue(wait_for_quick(lambda: recovery.done == 3))
-        self.assertIs(recovery._window, window)
+        self.assertIs(recovery.window, window)
         progress = quick_control(window, "recoveryProgress")
         self.assertEqual(progress.property("value"), 3)
         self.assertEqual(progress.property("to"), 5)
 
         publish("verifying", done=1, total=2)
         self.assertTrue(wait_for_quick(lambda: recovery.message == "verifying"))
-        self.assertIs(recovery._window, window)
+        self.assertIs(recovery.window, window)
 
         publish("recovered")
         self.assertTrue(wait_for_quick(lambda: not window.isVisible()))
@@ -120,6 +121,14 @@ class AmplifierRecoveryProgressTests(unittest.TestCase):
         self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
         self.assertFalse(window.isVisible())
         self.assertEqual(self.errors, [])
+
+        # Widgets 与 Quick 页面关闭都进入恢复窗的不可逆终态。
+        recovery.close()
+        recovery.close()
+        self.assertTrue(recovery.closed)
+        recovery.receive(reconnecting, controller.state)
+        recovery.sync_state(controller.state)
+        self.assertIsNone(recovery.window)
 
     def test_widget_amplifier_page(self):
         controller = MeasurementController({MeasurementKind.AMPLIFIER: self._worker},
@@ -145,18 +154,63 @@ class AmplifierRecoveryProgressTests(unittest.TestCase):
     def test_quick_amplifier_session(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
+        controller = MeasurementController(
+            {MeasurementKind.AMPLIFIER: self._worker}, lambda: "config.json"
+        )
         engine, window, wizard = build_configuration_window(
             paths=PathService(Path(temporary.name)), scanner_factory=lambda: None,
+            controller=controller,
         )
 
         def cleanup():
+            window = wizard.workspace.window
             wizard.workspace.release_sessions()
-            engine.deleteLater()
-            flush_deferred_deletes()
+            if window is not None and not engine.destroyed:
+                destroy_qml_window(window, engine)
+            else:
+                engine.destroy()
+                flush_deferred_deletes()
 
         self.addCleanup(cleanup)
         window.show()
-        controller = wizard.workspace.controller
-        controller._config_path_provider = lambda: "config.json"
-        controller._worker_factories[MeasurementKind.AMPLIFIER] = self._worker
         self._exercise_recovery(controller, wizard.workspace.amplifier_page, window)
+
+    def test_quick_close_failure_retry_keeps_recovery_engine_until_success(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        engine, window, wizard = build_configuration_window(
+            paths=PathService(Path(temporary.name)), scanner_factory=lambda: None,
+        )
+        self.addCleanup(self._destroy_quick_window, window, engine, wizard)
+        window.show()
+        recovery = wizard.workspace.amplifier_page._recovery
+        running = MeasurementViewState(MeasurementKind.AMPLIFIER, MeasurementStatus.RUNNING)
+        recovery.receive(RecoveryProgressEvent(
+            "run-1", phase="reconnecting", device_kind="power_supply", supply_id="PS1",
+            message="reconnecting", done=0, total=0,
+        ), running)
+        recovery_window = recovery.window
+        recovery_engine = recovery.engine
+        self.assertIsNotNone(recovery_window)
+
+        with patch.object(wizard, "shutdown", side_effect=[False, True]):
+            self.assertFalse(wizard._request_close())
+            self.assertIs(recovery.window, recovery_window)
+            self.assertIs(recovery.engine, recovery_engine)
+            self.assertTrue(recovery_window.isVisible())
+            self.assertFalse(recovery.closed)
+            self.assertTrue(wizard._request_close())
+            wizard.workspace.release_sessions()
+
+        self.assertTrue(recovery.closed)
+        self.assertIsNone(recovery.window)
+        self.assertIs(wizard.workspace.window, window)
+
+    @staticmethod
+    def _destroy_quick_window(window, engine, wizard):
+        wizard.workspace.release_sessions()
+        if window is not None and not engine.destroyed:
+            destroy_qml_window(window, engine)
+        else:
+            engine.destroy()
+            flush_deferred_deletes()

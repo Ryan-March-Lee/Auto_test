@@ -37,12 +37,13 @@ class WorkerLifecycleCoordinator:
         self.disconnect()
         binding = self._binding = object()
         queued = isinstance(worker, QThread)
+        signals = getattr(worker, "signals", None)
         for name, slot in self._handlers.items():
-            signal = getattr(worker.signals, name, None)
+            signal = getattr(signals, name, None)
             if signal is not None:
                 self._connect(signal, slot, binding, queued)
         signal = getattr(worker, "finished", None)
-        worker_signal = getattr(worker.signals, "finished", None)
+        worker_signal = getattr(signals, "finished", None)
         if signal is not None and signal is not worker_signal:
             self._connect(signal, self._thread_finished, binding, queued)
             self._thread_signal = signal

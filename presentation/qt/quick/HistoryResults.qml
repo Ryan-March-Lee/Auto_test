@@ -51,6 +51,7 @@ ColumnLayout {
                 objectName: "historyRow" + rowDelegate.index
                 Layout.fillWidth: true
                 Layout.preferredHeight: 56
+                enabled: !root.adapter.busy
                 highlighted: rowDelegate.index === root.adapter.selectedIndex
                 onClicked: root.adapter.select(rowDelegate.index)
                 onDoubleClicked: {
@@ -115,6 +116,7 @@ ColumnLayout {
             objectName: "historyRefresh"
             theme: root.theme
             text: qsTr("刷新")
+            enabled: !root.adapter.busy
             onClicked: root.adapter.refresh()
         }
         MeasurementButton {
@@ -128,7 +130,7 @@ ColumnLayout {
             theme: root.theme
             text: qsTr("加载选中结果")
             highlighted: true
-            enabled: root.adapter.hasSelection
+            enabled: root.adapter.hasSelection && !root.adapter.busy
             onClicked: root.adapter.loadSelected()
         }
     }

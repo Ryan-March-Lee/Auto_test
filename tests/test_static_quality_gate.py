@@ -238,7 +238,6 @@ BROAD_CATCH_BASELINE = {
     ),
     "presentation/qt/visualization_page.py": (
         "VisualizationPage.load_test_data#1",
-        "VisualizationPage.export#1",
     ),
     # Qt 的关闭事件不能传播清理异常：记录原始异常并拒绝关闭；提示失败也不能放行。
     "presentation/qt/window_close.py": (

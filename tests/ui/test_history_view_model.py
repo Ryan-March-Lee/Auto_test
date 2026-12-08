@@ -158,6 +158,35 @@ class HistoryViewModelTests(unittest.TestCase):
         self.assertIsNone(view_model.selected)
         self.assertIsNone(view_model.selected_index)
 
+    def test_list_rows_does_not_mutate_state_until_apply_rows(self):
+        view_model, query = self._view_model([_row("a.json")])
+        view_model.reload()
+        view_model.select(0)
+        query._rows = [_row("b.json")]
+
+        rows = view_model.list_rows()
+
+        self.assertEqual([row.filename for row in rows], ["b.json"])
+        self.assertEqual(view_model.selected.filename, "a.json")
+        applied = view_model.apply_rows(rows)
+        self.assertIs(applied, view_model.rows)
+        self.assertEqual(view_model.selected.filename, "b.json")
+
+    def test_apply_rows_can_restore_a_valid_explicit_selection(self):
+        view_model, _query = self._view_model([_row("a.json"), _row("b.json")])
+
+        view_model.apply_rows(view_model.list_rows(), selected_index=1)
+
+        self.assertEqual(view_model.selected.filename, "b.json")
+
+    def test_show_rejects_a_result_with_a_different_frozen_identity(self):
+        view_model, _query = self._view_model()
+        loaded = LoadedResultDto("run::r::b.json", "b.json", _amplifier_result())
+
+        with self.assertRaises(ValueError):
+            view_model.show(loaded, expected_result_id="run::r::a.json")
+        self.assertIsNone(view_model.loaded)
+
     def test_invalid_selection_clears_the_current_one(self):
         view_model, _query = self._view_model()
         view_model.reload()

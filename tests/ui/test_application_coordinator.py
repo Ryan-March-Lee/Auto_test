@@ -517,6 +517,41 @@ def _prepared_run(repository=None):
     )
 
 
+class ConnectionWorkerStartFailureTests(unittest.TestCase):
+    def test_binding_failure_clears_worker_and_thread_lifecycle(self):
+        worker = _RecordingWorker(_prepared_run())
+        coordinator = _coordinator(instrument_worker_factory=lambda _run: worker)
+        coordinator._set_state(RunFlowState.FINALIZING)
+
+        def fail_bind(_worker):
+            raise RuntimeError("bind failed")
+
+        self.assertFalse(coordinator._start_connection_worker(_prepared_run(), fail_bind))
+        self.assertIsNone(coordinator.instrument_worker)
+        self.assertIsNone(coordinator._connection_cleanup)
+        self.assertIsNone(coordinator._connection_thread_lifecycle)
+        self.assertFalse(worker.started)
+        self.assertTrue(any("bind failed" in message for _title, message in coordinator.warnings))
+
+    def test_start_failure_clears_worker_and_thread_lifecycle(self):
+        worker = _RecordingWorker(_prepared_run())
+
+        def fail_start():
+            raise RuntimeError("start failed")
+
+        worker.start = fail_start
+        cleanups = []
+        coordinator = _coordinator(instrument_worker_factory=lambda _run: worker)
+        coordinator._set_state(RunFlowState.FINALIZING)
+        self.assertFalse(coordinator._start_connection_worker(
+            _prepared_run(), lambda _worker: lambda: cleanups.append("cleanup")
+        ))
+        self.assertIsNone(coordinator.instrument_worker)
+        self.assertIsNone(coordinator._connection_cleanup)
+        self.assertIsNone(coordinator._connection_thread_lifecycle)
+        self.assertEqual(cleanups, ["cleanup"])
+
+
 class FinalizationTransactionTests(unittest.TestCase):
     """最终化事务：保存、释放、冻结、提交与失败补偿是同一套可验证步骤。"""
 

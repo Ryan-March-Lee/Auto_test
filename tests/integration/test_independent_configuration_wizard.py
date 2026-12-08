@@ -50,8 +50,9 @@ from presentation.qt.workers import InstrumentWorker
 from tests.integration.device_discovery.support import (
     CEYEAR_IDN, DP832A_IDN, SMW_IDN, migrated_registry, two_supply_factory,
 )
-from tests.integration.test_gui_two_phase_flow import _fully_valid_gui_config
-from tests.integration.test_main_window_flow import _ConnectedPort
+from tests.support.gui_contract_doubles import fully_valid_gui_config as _fully_valid_gui_config
+from tests.support.gui_contract_doubles import ConnectedPort as _ConnectedPort
+from tests.support.qt_cleanup import destroy_qml_window
 from tests.support.quick_controls import click_quick_control, quick_control
 from tests.support.quick_stage_rail import wait_for_quick
 
@@ -75,14 +76,15 @@ class IndependentWizardTests(unittest.TestCase):
         self.app.processEvents()
 
     def destroy_window(self):
-        if self.window.isVisible():
-            self.window.close()
+        window = self.wizard.workspace.window
+        if window is not None and window.isVisible():
+            window.close()
             if self.wizard.closeConfirmationOpen:
                 self.wizard.confirmClose(True)
             self.app.processEvents()
-            self.assertFalse(self.window.isVisible(), self.wizard.message)
-        self.engine.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            self.assertFalse(window.isVisible(), self.wizard.message)
+        if not self.engine.destroyed:
+            destroy_qml_window(window, self.engine)
 
     def visible_control(self, name):
         deadline = monotonic() + 5
@@ -118,6 +120,15 @@ class IndependentWizardTests(unittest.TestCase):
             self.app.processEvents()
         if name == "rackBack":
             self.wait_for_page("discovery" if not self.wizard.write_block_reason() else "welcome")
+
+    def wait_for_history(self, view):
+        """等待真实历史线程及其后续报告定位任务结束。"""
+        for _ in range(2):
+            self.assertTrue(wait_for_quick(lambda: not view.busy, 15000),
+                            (view.errorText, view.history.loaded, view._generation,
+                             view._runner._generation, view._runner._thread,
+                             None if view._runner._thread is None else view._runner._thread.isRunning()))
+            self.app.processEvents()
 
     def wait_for_page(self, page, timeout=3):
         deadline = monotonic() + timeout
@@ -823,6 +834,7 @@ class IndependentWizardTests(unittest.TestCase):
                             ResultFileDto("formal-only", "formal-only.json", "功放", datetime(2026, 10, 1)),
                         ]):
                             view.openPicker()
+                            self.wait_for_history(view)
                             self.assertEqual([row["filename"] for row in view.rows], ["formal-only.json"])
                             view.cancel()
                 wizard.returnToWelcome()
@@ -857,22 +869,28 @@ class IndependentWizardTests(unittest.TestCase):
             load=lambda key: LoadedResultDto(key, key + ".json", result) if key != "broken" else self.missing_history(),
         )
         self.click("historyChoose")
+        self.wait_for_history(view)
         self.assertEqual([row["group"] for row in view.rows], ["功放", "", "线损"])
         self.assertEqual([row["filename"] for row in view.rows], ["current.json", "older.json", "broken.json"])
         self.click("historyRow1")
         self.click("historyLoad")
+        self.wait_for_history(view)
         self.assertEqual(view.history.loaded.result_id, "older")
         self.assertEqual(self.visible_control("historyLoadedName").property("text"), "older.json")
         self.click("historyChoose")
+        self.wait_for_history(view)
         self.click("historyRow2")
         self.click("historyLoad")
+        self.wait_for_history(view)
         self.assertIn("读取失败", self.visible_control("historyPickerError").property("text"))
         workspace.navigate("cable_loss")
         self.assertEqual(workspace.stage, "visualization")
         self.click("historyCancel")
         self.click("historyChoose")
+        self.wait_for_history(view)
         view.history.query.list_results = lambda: [object()]
         view.refresh()
+        self.wait_for_history(view)
         self.assertFalse(view.hasSelection)
         self.assertEqual(view.rows, [])
         self.assertIn("读取历史结果失败", view.errorText)
@@ -880,8 +898,10 @@ class IndependentWizardTests(unittest.TestCase):
         workspace.navigate("cable_loss")
         self.assertEqual(workspace.stage, "cable_loss")
         workspace.navigate("visualization")
+        self.wait_for_history(view)
         view.history.query.list_results = lambda: rows
         self.click("historyChoose")
+        self.wait_for_history(view)
         self.assertEqual(len(view.rows), 3)
         self.click("historyCancel")
         self.assertEqual(view.history.loaded.result_id, "older")
@@ -902,8 +922,10 @@ class IndependentWizardTests(unittest.TestCase):
             load=lambda key: LoadedResultDto(key, key + ".json", result),
         )
         view.openPicker()
+        self.wait_for_history(view)
         view.select(0)
         view.loadSelected()
+        self.wait_for_history(view)
 
     def test_history_opens_only_loaded_report_and_rechecks_missing_file(self):
         self.enter_mock_measurement()
@@ -919,18 +941,23 @@ class IndependentWizardTests(unittest.TestCase):
               patch("presentation.qt.quick.history_session.QDesktopServices.openUrl", return_value=True) as open_url):
             self.load_sample_history(view, ("loaded", "other"))
             view.openPicker()
+            self.wait_for_history(view)
             view.select(1)
             view.cancel()
             self.click("historyOpenReport")
+            self.wait_for_history(view)
             locate.return_value = missing
             self.click("historyOpenReport")
+            self.wait_for_history(view)
             self.assertEqual([call.args for call in locate.call_args_list], [("loaded",)] * 3)
             open_url.assert_called_once_with(QUrl.fromLocalFile(str(path)))
             self.assertEqual(self.visible_control("historyFeedback").property("text"), "归档报告文件缺失")
+            self.assertFalse(view.reportAvailable, (view.reportHint, view.busy))
             self.assertFalse(self.visible_control("historyOpenReport").isEnabled())
             locate.return_value = available
             workspace.navigate("cable_loss")
             workspace.navigate("visualization")
+            self.wait_for_history(view)
             self.assertTrue(self.visible_control("historyOpenReport").isEnabled())
 
     def test_history_exports_use_local_dialog_destination_and_loaded_identity(self):
@@ -956,7 +983,7 @@ class IndependentWizardTests(unittest.TestCase):
         target = base / "loaded.json"
         self.assertEqual(dialog.property("selectedFile").toLocalFile(), target.as_posix())
         self.assertTrue(QMetaObject.invokeMethod(dialog, "accept"))
-        self.app.processEvents()
+        self.wait_for_history(view)
         exports.export_json.assert_called_once_with("loaded", target.as_posix())
         with patch(documents, return_value=str(base)):
             view.requestExport("csv")
@@ -970,6 +997,7 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertTrue(QMetaObject.invokeMethod(dialog, "reject"))
         self.app.processEvents()
         view.requestExport("report")
+        self.wait_for_history(view)
         exports.export_report.assert_called_once_with("loaded")
         self.assertIn("测试报告.html", view.feedback)
         with patch(documents, return_value=str(base)):
@@ -985,7 +1013,7 @@ class IndependentWizardTests(unittest.TestCase):
                       if dialog.property("revision") == view.exportRevision)
         self.assertEqual(dialog.property("selectedFile").toLocalFile(), target.as_posix())
         self.assertTrue(QMetaObject.invokeMethod(dialog, "accept"))
-        self.app.processEvents()
+        self.wait_for_history(view)
         view.acceptExport(revision, QUrl.fromLocalFile(str(base / "second.csv")))
         exports.export_csv.assert_called_once_with("loaded", target.as_posix())
         view.requestExport("pdf")
@@ -1031,8 +1059,10 @@ class IndependentWizardTests(unittest.TestCase):
                     load=lambda key: LoadedResultDto(key, f"{key}.json", sample),
                 )
                 view.openPicker()
+                self.wait_for_history(view)
                 view.select(0)
                 view.loadSelected()
+                self.wait_for_history(view)
                 self.assertEqual(view.loadedName, f"{name}.json", view.errorText)
                 self.click("historySaveAs")
                 self.assertTrue(self.visible_control("historyExportJson").isEnabled())
@@ -1079,13 +1109,17 @@ class IndependentWizardTests(unittest.TestCase):
                     workspace.navigate("cable_loss")
                     workspace.navigate("visualization")
                     self.assertEqual(self.visible_control("historyFrequency").property("text"), "3.5 GHz (2/2)")
+        self.wait_for_history(view)
         view.openPicker()
+        self.wait_for_history(view)
         view.select(0)
         def load_corrupt(_key):
             AmplifierFrequencyResult(frequency_ghz="2.4", sweep_data={"gain": [float("nan")]})
         view.history.query.load = load_corrupt
         view.loadSelected()
-        self.assertIn("加载历史结果失败", view.errorText)
+        self.wait_for_history(view)
+        self.assertIn("加载历史结果失败", view.errorText,
+                      (view.busy, view.history.loaded, view._generation, view._runner._generation))
         self.assertEqual(view.frequencyText, "3.5 GHz (2/2)")
         view.cancel()
 
@@ -1215,6 +1249,7 @@ class IndependentWizardTests(unittest.TestCase):
             workspace.navigate("visualization")
             view = workspace.history
             view.openPicker()
+            self.wait_for_history(view)
             self.assertEqual(view.rows, [])
             view.cancel()
             wizard.returnToWelcome()
@@ -1244,13 +1279,16 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertIsNone(manifest.stages["driver_mapping"].result)
             self.assertIs(manifest.stages["amplifier"].status, StageStatus.COMPLETED)
             workspace.navigate("visualization")
+            self.wait_for_history(view)
             view.openPicker()
+            self.wait_for_history(view)
             archive = Path(completed.result_reference["archive_path"])
             self.assertTrue(archive.is_file())
             self.assertEqual({row["filename"] for row in view.rows},
                              {archive.name, cable_archive.name})
             view.select(next(i for i, row in enumerate(view.rows) if row["filename"] == archive.name))
             view.loadSelected()
+            self.wait_for_history(view)
             self.assertEqual(view.history.loaded.result.measurement_id, completed.measurement_id)
             self.assertEqual(coordinator.gui_data_service.results.list_results(), [])
             wizard.returnToWelcome()
@@ -1536,11 +1574,13 @@ class IndependentWizardTests(unittest.TestCase):
             workspace.navigate("visualization")
             view = workspace.history
             view.openPicker()
+            self.wait_for_history(view)
             archive = Path(completed.result_reference["archive_path"])
             self.assertEqual({row["filename"] for row in view.rows}, {Path(result.result_reference["archive_path"]).name
                              for result in (cable, mapping, completed)})
             view.select(next(i for i, row in enumerate(view.rows) if row["filename"] == archive.name))
             view.loadSelected()
+            self.wait_for_history(view)
             self.assertEqual(view.history.loaded.result.measurement_id, completed.measurement_id)
             self.visible_control("plotFrame")
             view.plot.flush_pending()
@@ -1562,15 +1602,21 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertAlmostEqual(float(rows[0]["gain"]), completed.report_rows()[0]["gain"])
             with patch("presentation.qt.quick.history_session.QDesktopServices.openUrl", return_value=True) as open_url:
                 view.openReport()
+                self.wait_for_history(view)
                 open_url.assert_called_once_with(QUrl.fromLocalFile(str(report_path)))
             # Exercise the real export service against archived simulation data.
             export_dir = coordinator.paths.project_root / "export"
             export_dir.mkdir()
             for suffix in ("json", "csv"):
                 target = export_dir / f"仿真结果.{suffix}"
-                with patch.object(view, "exportRequested"):
+                with (patch.object(view, "exportRequested"),
+                      patch.object(view._exports, "execute", wraps=view._exports.execute) as execute_export):
                     view.requestExport(suffix)
-                view.acceptExport(view.exportRevision, QUrl.fromLocalFile(str(target)))
+                    view.acceptExport(view.exportRevision, QUrl.fromLocalFile(str(target)))
+                    self.assertTrue(wait_for_quick(lambda: not view.busy and target.is_file(), 60000),
+                                    (suffix, view.feedback, view.exportRevision, view.actionsEnabled,
+                                     view.busy, execute_export.call_args_list,
+                                     None if view._runner._thread is None else view._runner._thread.isRunning()))
                 self.assertTrue(target.is_file(), view.feedback)
                 if suffix == "json":
                     self.assertEqual(target.read_bytes(), archive.read_bytes())
@@ -1580,6 +1626,7 @@ class IndependentWizardTests(unittest.TestCase):
             with patch.object(view, "exportRequested"):
                 view.requestExport("json")
             view.acceptExport(view.exportRevision, QUrl.fromLocalFile(str(formal_target)))
+            self.wait_for_history(view)
             self.assertIn("受保护", view.feedback)
             self.assertEqual(formal_target.read_bytes(), b"formal archive")
             self.assertFalse(controller.is_busy)
@@ -1890,7 +1937,8 @@ class IndependentWizardTests(unittest.TestCase):
         class Port(_ConnectedPort):
             def close_all(self, *, close_rf=False):
                 super().close_all(close_rf=close_rf)
-                return [RuntimeError("close unconfirmed")] if self.close_calls == 1 else []
+                # 关窗入口先自动重试一次；让两次都失败，才能验证失败后窗口保持可见。
+                return [RuntimeError("close unconfirmed")] if self.close_calls <= 2 else []
 
         port = Port()
         coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
@@ -1910,7 +1958,7 @@ class IndependentWizardTests(unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(self.window.isVisible())
         self.assertEqual(self.wizard.page, "test")
-        self.assertEqual(port.close_calls, 1)
+        self.assertEqual(port.close_calls, 2)
         self.assertTrue(pending.is_dir())
         self.assertTrue(coordinator.has_unreleased_ports())
 
@@ -1918,8 +1966,9 @@ class IndependentWizardTests(unittest.TestCase):
         self.wizard.confirmClose(True)
         self.app.processEvents()
         self.assertFalse(self.window.isVisible())
-        self.assertEqual(port.close_calls, 2)
+        self.assertEqual(port.close_calls, 3)
         self.assertEqual(len(invalidations), 2)
+        # 这里只加载了配置快照，没有已提交运行；关窗放弃本次连接后应撤销新建目录。
         self.assertFalse(pending.exists())
         self.assertIsNone(coordinator.instrument_ctrl)
 
@@ -2197,16 +2246,15 @@ class IndependentWizardTests(unittest.TestCase):
                 self.app.processEvents()
                 self.assertTrue(window.isVisible())
                 self.assertIs(wizard.workspace.window, window)
-                wrapper = weakref.ref(window)
                 window.close()
                 if wizard.closeConfirmationOpen:
                     wizard.confirmClose(True)
                 self.app.processEvents()
                 self.assertFalse(window.isVisible(), wizard.message)
-                engine.deleteLater()
-                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                wrapper, engine_wrapper = destroy_qml_window(window, engine)
                 # 引擎删除后根窗口在 C++ 侧已销毁，工作台不得再交回一个失效的包装对象。
                 self.assertIsNone(wizard.workspace.window)
                 del engine, window, wizard
-                # 断开引用环以后，包装对象由引用计数立即释放，不会被拖到下一轮装配中途。
+                # 公开销毁 + DeferredDelete 后，包装对象由引用计数立即释放。
                 self.assertIsNone(wrapper())
+                self.assertIsNone(engine_wrapper())

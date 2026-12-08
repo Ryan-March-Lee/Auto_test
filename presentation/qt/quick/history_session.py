@@ -6,8 +6,9 @@ from PySide6.QtCore import QObject, Property, QStandardPaths, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 
 from application.dto import CableLossMeasurementResult
-from application.dto.export_requests import ExportFormat, ExportRequest
+from application.dto.export_requests import ExportFormat, ExportOutcome, ExportRequest
 from application.dto.run_history import ResultReportLocation, ResultReportState
+from ..background_task import BackgroundTaskRunner
 from ..history_view_model import HistoryViewModel
 from ..realtime_plot import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS, compression_target_bands
 from .plot import QuickPlot
@@ -31,6 +32,9 @@ class HistorySession(QObject):
         self._log = log
         self._reports = reports
         self._exports = exports
+        self._runner = BackgroundTaskRunner(self)
+        self._generation = 0
+        self._closed = False
         self._pending_export = None
         self._export_revision = 0
         self._report_available = False
@@ -54,25 +58,32 @@ class HistorySession(QObject):
     empty = Property(bool, lambda self: not self._rows, notify=rowsChanged)
     emptyText = Property(str, lambda self: "尚无历史结果：测量完成归档后结果会出现在这里。", constant=True)
     errorText = Property(str, lambda self: self._error, notify=selectionChanged)
+    busy = Property(bool, lambda self: self._runner.busy, notify=actionsChanged)
     loadedName = Property(str, lambda self: self.history.loaded.filename if self.history.loaded else "", notify=changed)
     plot = Property(QObject, lambda self: self._plot, constant=True)
     feedback = Property(str, lambda self: self._feedback, notify=feedbackChanged)
     exportRevision = Property(int, lambda self: self._pending_export[0] if self._pending_export else 0,
                               notify=exportChanged)
     actionsEnabled = Property(bool, lambda self: self._can_open() and not self.pickerOpen
-                              and not self.exportRevision, notify=actionsChanged)
+                              and not self.exportRevision and not self.busy and not self._closed,
+                              notify=actionsChanged)
     reportAvailable = Property(bool, lambda self: self._report_available, notify=changed)
     reportHint = Property(str, lambda self: self._report_hint, notify=changed)
     supportsDetailedExport = Property(bool, lambda self: self._supports_export(ExportFormat.CSV), notify=changed)
 
+    @property
+    def _service_identity(self):
+        return (self.history.query, self._reports, self._exports)
+
     def use_services(self, services):
-        if self.history.query is services.results:
+        identity = (services.results, services.run_history, services.export_requests)
+        current = self._service_identity
+        if all(new is old for new, old in zip(identity, current)):
             return
         self.cancel()
         self.invalidate_export()
         self.history = HistoryViewModel(services.results)
-        self._reports = services.run_history
-        self._exports = services.export_requests
+        self._reports, self._exports = services.run_history, services.export_requests
         self._reset_picker_rows()
         self._set_feedback("")
         self._plot.adapter.set_frequency_navigation((), -1, False)
@@ -80,6 +91,7 @@ class HistorySession(QObject):
         self.frequencyChanged.emit()
         self.rowsChanged.emit()
         self.selectionChanged.emit()
+        self.changed.emit()
         self.refresh_report()
 
     @Property(str, notify=frequencyChanged)
@@ -88,6 +100,42 @@ class HistorySession(QObject):
         if frequency is None:
             return ""
         return f"{frequency:g} GHz ({self.history.frequency_index + 1}/{self.history.frequency_count})"
+
+    def _invalidate_task(self):
+        self._runner.cancel()
+        self._generation += 1
+        self.busyChanged.emit()
+        self.actionsChanged.emit()
+
+    busyChanged = Signal()
+
+    def _submit(self, work, success, error=None, finished=None):
+        if self._closed:
+            return None
+        session_generation = self._generation
+        generation = self._runner.submit(
+            work,
+            lambda value: self._if_current(session_generation, success, value),
+            None if error is None else lambda exc: self._if_current(session_generation, error, exc),
+            lambda: self._task_finished(session_generation, finished),
+        )
+        if generation is None:
+            return None
+        self.busyChanged.emit()
+        self.actionsChanged.emit()
+        return generation
+
+    def _if_current(self, generation, callback, value):
+        if generation == self._generation and not self._closed:
+            callback(value)
+
+    def _task_finished(self, generation, callback):
+        # cancel 后仍须解除 busy；业务回调已由 generation 过滤。
+        if generation + 1 == self._generation or generation == self._generation:
+            if callback is not None:
+                callback()
+            self.busyChanged.emit()
+            self.actionsChanged.emit()
 
     @Slot()
     def openPicker(self):
@@ -107,30 +155,48 @@ class HistorySession(QObject):
 
     @Slot()
     def refresh(self):
-        if not self._picker_open:
+        if not self._picker_open or self._runner.busy or self._closed:
             return
         self._reset_picker_rows()
-        try:
-            rows = self.history.reload()
-        except (OSError, ValueError, RuntimeError, TypeError) as error:
-            self._selection_error(f"读取历史结果失败：{error}")
-        else:
-            groups = {}
-            for index, row in enumerate(rows):
-                groups.setdefault(row.file_type, []).append((index, row))
-            for kind, group in groups.items():
-                for offset, (index, row) in enumerate(group):
-                    self._indices.append(index)
-                    self._rows.append({
-                        "filename": row.filename, "kind": row.file_type, "source": row.source_label,
-                        "modified": row.modified_text, "group": kind if offset == 0 else "",
-                    })
+        query = self.history.query
+        generation = self._generation
+        self.rowsChanged.emit()
+        self.selectionChanged.emit()
+        self._submit(
+            lambda: self.history.list_rows(query),
+            lambda rows: self._apply_rows(generation, query, rows),
+            lambda error: self._apply_rows_error(generation, query, error),
+        )
+
+    def _apply_rows(self, generation, query, rows):
+        if generation != self._generation or query is not self.history.query:
+            return
+        self.history.apply_rows(rows)
+        groups = {}
+        for index, row in enumerate(rows):
+            groups.setdefault(row.file_type, []).append((index, row))
+        self._indices = []
+        self._rows = []
+        for kind, group in groups.items():
+            for offset, (index, row) in enumerate(group):
+                self._indices.append(index)
+                self._rows.append({
+                    "filename": row.filename, "kind": row.file_type, "source": row.source_label,
+                    "modified": row.modified_text, "group": kind if offset == 0 else "",
+                })
+        self._selection = -1
         self.rowsChanged.emit()
         self.selectionChanged.emit()
 
+    def _apply_rows_error(self, generation, query, error):
+        if generation != self._generation or query is not self.history.query:
+            return
+        self.history.reset_results()
+        self._selection_error(f"读取历史结果失败：{error}")
+
     @Slot(int)
     def select(self, index):
-        if not self._picker_open or not 0 <= index < len(self._indices):
+        if not self._picker_open or self.busy or not 0 <= index < len(self._indices):
             return
         self._selection = index
         self._error = ""
@@ -139,24 +205,50 @@ class HistorySession(QObject):
 
     @Slot()
     def loadSelected(self):
-        if not self._picker_open or not self.hasSelection:
+        if not self._picker_open or not self.hasSelection or self.busy or self._closed:
+            return
+        query = self.history.query
+        row = self.history.selected
+        if query is None or row is None:
+            return
+        generation = self._generation
+        self._submit(
+            lambda: query.load(row.result_id),
+            lambda dto: self._apply_loaded(generation, query, row.result_id, dto),
+            lambda error: self._if_current(
+                generation, lambda exc: self._selection_error(f"加载历史结果失败：{exc}"), error
+            ),
+            self._refresh_report_after_task,
+        )
+
+    def _apply_loaded(self, generation, query, result_id, dto):
+        if generation != self._generation or query is not self.history.query:
             return
         try:
-            result = self.history.load_selected()
+            view = self.history.show(dto, expected_result_id=result_id)
         except (OSError, ValueError, RuntimeError, TypeError) as error:
             self._selection_error(f"加载历史结果失败：{error}")
             return
-        self.cancel()
+        self._picker_open = False
+        self._selection = -1
+        self.history.select(None)
         self._set_feedback("")
-        if isinstance(result.result, CableLossMeasurementResult):
+        if isinstance(view.result, CableLossMeasurementResult):
             panels = CABLE_LOSS_PANELS
         else:
-            panels = ALL_PANELS if result.result.is_amplifier else DRIVER_MAPPING_PANELS
+            panels = ALL_PANELS if view.result.is_amplifier else DRIVER_MAPPING_PANELS
         self._plot.set_panels(panels)
         self._plot.clear_plots()
         self._update_frequency()
-        self.refresh_report()
-        self._log(f"已加载{result.label}数据：{result.filename}（结果 {result.result_id}）")
+        self.pickerChanged.emit()
+        self.selectionChanged.emit()
+        self.changed.emit()
+        self._log(f"已加载{view.label}数据：{view.filename}（结果 {view.result_id}）")
+
+    def _refresh_report_after_task(self):
+        if self.history.loaded is not None and not self._closed:
+            # runner 已在调用 finished 回调前清空当前任务引用。
+            self.refresh_report()
 
     def _set_feedback(self, text):
         self._feedback = text
@@ -166,38 +258,85 @@ class HistorySession(QObject):
 
     def refresh_report(self):
         loaded = self.history.loaded
-        location = None
-        if loaded is None:
-            hint = "请先加载历史结果"
-        elif not loaded.result.is_amplifier:
-            hint = "只有功放测试结果有归档报告"
-        else:
-            try:
-                report = self._reports.report_for_result(loaded.result_id)
-                if not isinstance(report, ResultReportLocation) or report.result_id != loaded.result_id:
-                    raise ValueError("报告定位未返回当前结果的位置")
-            except (OSError, ValueError, RuntimeError, TypeError) as error:
-                hint = f"无法定位测试报告：{error}"
-            else:
-                if report.state is ResultReportState.AVAILABLE:
-                    location = report.location
-                hint = "打开归档报告" if location else report.reason or "当前结果没有可打开的最终报告"
+        reports = self._reports
+        generation = self._generation
+        if loaded is None or self._closed:
+            self._set_report(None, "请先加载历史结果")
+            return None
+        if not loaded.result.is_amplifier:
+            self._set_report(None, "只有功放测试结果有归档报告")
+            return None
+        self._set_report(None, "正在定位测试报告…")
+        self._submit(
+            lambda: reports.report_for_result(loaded.result_id),
+            lambda report: self._apply_report(generation, loaded, reports, report),
+            lambda error: self._apply_report_error(generation, loaded, reports, error),
+        )
+        return None
+
+    def _apply_report(self, generation, loaded, reports, report):
+        if (generation != self._generation or self._service_identity[1] is not reports
+                or self.history.loaded is not loaded):
+            return
+        if not isinstance(report, ResultReportLocation) or report.result_id != loaded.result_id:
+            self._set_report(None, "无法定位测试报告：报告定位未返回当前结果的位置")
+            return
+        location = report.location if report.state is ResultReportState.AVAILABLE else None
+        hint = "打开归档报告" if location else report.reason or "当前结果没有可打开的最终报告"
+        self._set_report(location, hint)
+
+    def _apply_report_error(self, generation, loaded, reports, error):
+        if (generation != self._generation or self._service_identity[1] is not reports
+                or self.history.loaded is not loaded):
+            return
+        self._set_report(None, f"无法定位测试报告：{error}")
+
+    def _set_report(self, location, hint):
         self._report_available = location is not None
         self._report_hint = hint
         self.changed.emit()
-        return location
 
     @Slot()
     def openReport(self):
-        if self.history.loaded is None or not self.actionsEnabled:
+        loaded = self.history.loaded
+        if loaded is None or not self.actionsEnabled:
             return
-        location = self.refresh_report()
-        if location is None:
-            self._set_feedback(self._report_hint)
-        elif not QDesktopServices.openUrl(QUrl.fromLocalFile(location)):
-            self._set_feedback(f"系统无法打开测试报告：{location}")
+        reports = self._reports
+        generation = self._generation
+        if not loaded.result.is_amplifier:
+            self._set_feedback("只有功放测试结果有归档报告")
+            return
+        self._submit(
+            lambda: reports.report_for_result(loaded.result_id),
+            lambda report: self._open_report(generation, loaded, reports, report),
+            lambda error: self._if_current(
+                generation, lambda exc: self._open_report_failed(exc), error
+            ),
+        )
+
+    def _open_report_failed(self, error):
+        message = f"无法定位测试报告：{error}"
+        self._set_report(None, message)
+        self._set_feedback(message)
+
+    def _open_report(self, generation, loaded, reports, report):
+        if (generation != self._generation or self._service_identity[1] is not reports
+                or self.history.loaded is not loaded):
+            return
+        if not isinstance(report, ResultReportLocation) or report.result_id != loaded.result_id:
+            message = "无法定位测试报告：报告定位未返回当前结果的位置"
+            self._set_report(None, message)
+            self._set_feedback(message)
+            return
+        if report.state is not ResultReportState.AVAILABLE or not report.location:
+            message = report.reason or "当前结果没有可打开的最终报告"
+            self._set_report(None, message)
+            self._set_feedback(message)
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(report.location)):
+            self._set_feedback(f"系统无法打开测试报告：{report.location}")
         else:
-            self._set_feedback(f"已请求系统打开测试报告：{location}")
+            self._set_feedback(f"已请求系统打开测试报告：{report.location}")
 
     def _supports_export(self, export_format):
         loaded = self.history.loaded
@@ -265,12 +404,32 @@ class HistorySession(QObject):
             self.actionsChanged.emit()
 
     def _export(self, result_id, export_format, target=None):
-        try:
-            outcome = self._exports.execute(ExportRequest(result_id, export_format, target))
-        except (OSError, ValueError, RuntimeError, TypeError) as error:
-            self._set_feedback(f"另存失败：{error}")
+        exports = self._exports
+        loaded = self.history.loaded
+        generation = self._generation
+        request = ExportRequest(result_id, export_format, target)
+        self._submit(
+            lambda: exports.execute(request),
+            lambda outcome: self._export_succeeded(generation, exports, loaded, request, outcome),
+            lambda error: self._export_failed(generation, exports, loaded, request, error),
+        )
+
+    def _export_current(self, generation, exports, loaded, request):
+        return (generation == self._generation and self._service_identity[2] is exports
+                and self.history.loaded is loaded)
+
+    def _export_succeeded(self, generation, exports, loaded, request, outcome):
+        if not self._export_current(generation, exports, loaded, request):
+            return
+        if (not isinstance(outcome, ExportOutcome) or outcome.result_id != request.result_id
+                or outcome.format is not request.format):
+            self._set_feedback("另存失败：导出服务返回了其他结果或格式")
             return
         self._set_feedback(f"{outcome.format.label} 已另存：{outcome.artifact_path}")
+
+    def _export_failed(self, generation, exports, loaded, request, error):
+        if self._export_current(generation, exports, loaded, request):
+            self._set_feedback(f"另存失败：{error}")
 
     def _update_frequency(self):
         loaded = self.history.loaded
@@ -305,6 +464,7 @@ class HistorySession(QObject):
 
     @Slot()
     def cancel(self):
+        self._invalidate_task()
         if self._picker_open:
             self._picker_open = False
             self._selection = -1
@@ -312,3 +472,11 @@ class HistorySession(QObject):
             self.selectionChanged.emit()
             self.pickerChanged.emit()
             self.actionsChanged.emit()
+
+    @Slot()
+    def close(self):
+        """关窗入口：有界停机，失败保留任务引用供下一次重试。"""
+        if not self._runner.shutdown():
+            return False
+        self._closed = True
+        return True

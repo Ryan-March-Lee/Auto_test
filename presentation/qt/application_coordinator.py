@@ -24,6 +24,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Protocol, runtime_checkable
 
+from PySide6.QtCore import QObject
+
 from app.gui_runtime import load_prepared_run, prepare_configuration
 from app.simulation_runtime import discard_simulated_run, prepare_simulated_run
 from application.configuration_authoring import (
@@ -65,6 +67,7 @@ from .measurement_state import MeasurementKind, MeasurementStatus
 from .measurement_worker_factories import build_measurement_worker_factories
 from .realtime_buffer import RealtimeMeasurementBuffer
 from .simulated_run import SimulatedRunContext
+from .worker_lifecycle import WorkerLifecycleCoordinator
 from .workers import InstrumentWorker
 
 _MEASUREMENT_KINDS = frozenset(
@@ -349,6 +352,10 @@ class ApplicationCoordinator:
         self.background_run: Any = None
         self.instrument_ctrl: Any = None
         self.instrument_worker: Any = None
+        # 业务五类信号由窗口 binding 管理；这里只监听真正的 QThread.finished。
+        self._connection_thread_lifecycle: WorkerLifecycleCoordinator | None = None
+        self._connection_cleanup: Callable[[], None] | None = None
+        self._connection_shutdown_waiting = False
         self.last_save_error: Exception | None = None
         self.last_load_error: Exception | None = None
         self.last_configuration_snapshot: ConfigurationSnapshot | None = None
@@ -1116,7 +1123,7 @@ class ApplicationCoordinator:
     # ---- 最终化事务 ----
 
     def finalize_configuration(
-        self, bind_signals: Callable[[Any], None] | None = None
+        self, bind_signals: Callable[[Any], Callable[[], None]] | None = None
     ) -> bool:
         """最终化事务入口：保存 → 释放旧端口 → 冻结待提交运行 → 启动连接检查。
 
@@ -1533,7 +1540,7 @@ class ApplicationCoordinator:
             and not self._saved_configuration_pending
         )
 
-    def _start_reconnect(self, bind_signals: Callable[[Any], None] | None) -> bool:
+    def _start_reconnect(self, bind_signals: Callable[[Any], Callable[[], None]] | None) -> bool:
         """重连已有运行：不保存配置、不创建新运行，只提交新端口。"""
         if self._simulated_run is not None:
             # 仿真运行没有真实仪器可连接：重连只重建端口。
@@ -1664,18 +1671,10 @@ class ApplicationCoordinator:
 
     def _adopt_worker_unreleased_port(self) -> bool:
         """收管 worker 自行关闭未确认的端口；返回是否收管了新端口。"""
-        adopted = False
-        workers = (self.instrument_worker, getattr(self.controller, "current_worker", None))
-        for worker in workers:
-            port = vars(worker).get("unreleased_port") if worker is not None else None
-            if port is None:
-                continue
-            self._remember_unreleased_port(port)
-            worker.unreleased_port = None
-            adopted = True
-        if adopted:
-            self._log("工作线程未能确认关闭仪器端口；已登记为未决清理")
-        return adopted
+        connection_adopted = self._adopt_worker_port(self.instrument_worker)
+        measurement_worker = getattr(self.controller, "current_worker", None)
+        measurement_adopted = self._adopt_worker_port(measurement_worker)
+        return connection_adopted or measurement_adopted
 
     def has_pending_run(self) -> bool:
         """是否存在尚未提交的待提交运行。"""
@@ -1944,7 +1943,7 @@ class ApplicationCoordinator:
         return checker() is True
 
     def connect_instruments(
-        self, bind_signals: Callable[[Any], None] | None = None
+        self, bind_signals: Callable[[Any], Callable[[], None]] | None = None
     ) -> bool:
         """重新连接当前已提交运行的快捷入口；返回是否已启动。
 
@@ -1994,7 +1993,7 @@ class ApplicationCoordinator:
     def _start_connection_worker(
         self,
         run: Any,
-        bind_signals: Callable[[Any], None] | None = None,
+        bind_signals: Callable[[Any], Callable[[], None]] | None = None,
     ) -> bool:
         """事务步骤：按指定运行启动连接 worker；不提交运行或端口。
 
@@ -2039,13 +2038,24 @@ class ApplicationCoordinator:
             self._log(f"无法连接仪器: {failure}")
             self._warn("仪器连接失败", str(failure))
             return False
+        worker = None
         try:
             worker = self._instrument_worker_factory(run)
-            if bind_signals is not None:
-                bind_signals(worker)
+            # 先保存身份，绑定失败时才能按同一入口清理；真线程结束与五类业务
+            # 信号分开管理，不能拿业务 signals.finished 代替 QThread.finished。
             self.instrument_worker = worker
+            self._connection_thread_lifecycle = WorkerLifecycleCoordinator(
+                {}, self._on_connection_thread_finished
+            )
+            self._connection_thread_lifecycle.bind(worker)
+            cleanup = bind_signals(worker) if bind_signals is not None else None
+            if cleanup is not None and not callable(cleanup):
+                raise TypeError("连接信号绑定入口必须返回 cleanup 可调用对象")
+            self._connection_cleanup = cleanup
             worker.start()
         except Exception as failure:  # noqa: BLE001 - worker 无法启动必须回到界面并补偿事务
+            if worker is not None:
+                self._cleanup_connection_worker(worker)
             self.instrument_worker = None
             self._log(f"无法启动仪器连接: {failure}")
             self._warn("仪器连接失败", f"无法启动仪器连接: {failure}")
@@ -2237,27 +2247,75 @@ class ApplicationCoordinator:
         """
         return self.instrument_worker is not None
 
-    def stop_instrument_worker(self, timeout_ms: int = 5000) -> bool:
-        """请求停止连接 worker 并在期限内等待；成功停止后清除引用。
+    def _on_connection_thread_finished(self) -> None:
+        """只由真正的 QThread.finished 触发正常收尾。"""
+        if self._connection_shutdown_waiting:
+            return
+        worker = self.instrument_worker
+        if worker is not None:
+            self._cleanup_connection_worker(worker, report_unreported=True, thread_exited=True)
 
-        线程停止后、清除引用前先收管它未能确认关闭的端口：连接 worker 在停止/异常
-        路径自行关闭端口失败时会保留 ``unreleased_port``，窗口关闭流程必须先把它
-        登记为未决清理，不能因为引用被清掉而误判为“已清理”。
+    def _cleanup_connection_worker(self, worker, *, report_unreported: bool = False, thread_exited: bool = False) -> bool:
+        """线程确认退出后的唯一收尾入口；端口所有权先于 Qt 对象所有权。
+
+        顺序固定为：收管 unreleased port → 取走并关闭未提交 handoff → unbind →
+        清引用/cleanup → deleteLater。未报告业务终态的 FINALIZING 事务按失败处理；
+        已提交或已补偿状态只做资源清理。返回 ``False`` 时线程仍未退出，调用方必须
+        保留 binding 与 worker 引用供重试。
+        """
+        if worker is not self.instrument_worker:
+            return True
+        if not thread_exited and worker.isRunning():
+            return False
+        self._adopt_worker_port(worker)
+        take_port = getattr(type(worker), "take_handoff_port", None)
+        port = take_port(worker) if take_port is not None else None
+        if port is not None:
+            # 已提交端口由 instrument_ctrl 持有，不在 worker 中，绝不会误关。
+            self._close_and_record(port)
+        if report_unreported and self._state is RunFlowState.FINALIZING:
+            self._abort_finalization("连接线程结束但未报告终态")
+        cleanup, self._connection_cleanup = self._connection_cleanup, None
+        lifecycle, self._connection_thread_lifecycle = self._connection_thread_lifecycle, None
+        try:
+            if cleanup is not None:
+                cleanup()
+        finally:
+            if lifecycle is not None:
+                lifecycle.disconnect()
+            self.instrument_worker = None
+            if isinstance(worker, QObject):
+                worker.deleteLater()
+        return True
+
+    def _adopt_worker_port(self, worker) -> bool:
+        """只收管指定 worker 的未确认端口，避免旧 worker 误取新 worker 的资源。"""
+        port = vars(worker).get("unreleased_port") if worker is not None else None
+        if port is None:
+            return False
+        self._remember_unreleased_port(port)
+        worker.unreleased_port = None
+        self._log("工作线程未能确认关闭仪器端口；已登记为未决清理")
+        return True
+
+    def stop_instrument_worker(self, timeout_ms: int = 5000) -> bool:
+        """有界停止；超时保留绑定，成功后丢弃迟到业务回调再收尾。
+
+        正常结束由 ``QThread.finished`` 按 GUI 队列顺序交付结果；主动停止/关窗
+        代表用户不再接受本次连接，因此不能先消费排队的 result 再提交运行。
         """
         worker = self.instrument_worker
         if worker is None:
             return True
-        worker.stop()
-        if not worker.wait(timeout_ms):
-            self._log("仪器连接线程未能在关闭期限内停止")
-            return False
-        self._adopt_worker_unreleased_port()
-        take_port = getattr(type(worker), "take_handoff_port", None)
-        port = take_port(worker) if take_port is not None else None
-        if port is not None:
-            self._close_and_record(port)
-        self.instrument_worker = None
-        return True
+        self._connection_shutdown_waiting = True
+        try:
+            worker.stop()
+            if not worker.wait(timeout_ms):
+                self._log("仪器连接线程未能在关闭期限内停止")
+                return False
+            return self._cleanup_connection_worker(worker, report_unreported=True, thread_exited=True)
+        finally:
+            self._connection_shutdown_waiting = False
 
     # ---- 实时数据上下文 ----
 

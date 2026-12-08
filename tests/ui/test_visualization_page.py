@@ -10,6 +10,7 @@
 """
 
 import os
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -26,10 +27,23 @@ from application.dto import (
 from application.dto.export_requests import ExportFormat, ExportOutcome
 from application.dto.run_history import ResultReportLocation, ResultReportState
 from application.ports.gui_data_service import LoadedResultDto
+from PySide6.QtCore import QElapsedTimer
 from PySide6.QtWidgets import QDialog, QFrame
 from presentation.qt.history_view_model import HistoryViewModel
 from presentation.qt.realtime_plot import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS
 from presentation.qt.visualization_page import VisualizationPage
+from tests.support.qt_cleanup import destroy_widgets
+
+
+def _wait_until(predicate, timeout_ms=3000):
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance()
+    timer = QElapsedTimer()
+    timer.start()
+    while not predicate() and timer.elapsed() < timeout_ms:
+        app.processEvents()
+        threading.Event().wait(1)
+    return predicate()
 
 
 RUN_ID = "20261028T010203Z_abcdef12"
@@ -110,6 +124,21 @@ class _RecordingReportLocation:
         return self.report
 
 
+class _BlockingExport(_RecordingExport):
+    def __init__(self):
+        super().__init__(outcome=ExportOutcome(
+            RESULT_ID, ExportFormat.REPORT, "amplifier_measurement.json", "report.html"))
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.worker_threads = []
+
+    def execute(self, request):
+        self.worker_threads.append(threading.current_thread())
+        self.started.set()
+        self.release.wait(3000)
+        return super().execute(request)
+
+
 class VisualizationPageTests(unittest.TestCase):
     def setUp(self):
         from PySide6.QtWidgets import QApplication
@@ -125,13 +154,15 @@ class VisualizationPageTests(unittest.TestCase):
     def _page(
         self, *, chooser=None, export_service=None, run_history_service=None
     ) -> VisualizationPage:
-        return VisualizationPage(
+        page = VisualizationPage(
             history=HistoryViewModel(_FakeQuery()),
             chooser=chooser,
             export_service=export_service,
             run_history_service=run_history_service,
             log_callback=self.logs.append,
         )
+        self.addCleanup(destroy_widgets, page)
+        return page
 
     def _page_with_loaded_result(
         self, export_service, *, run_history_service=None
@@ -142,6 +173,7 @@ class VisualizationPageTests(unittest.TestCase):
             run_history_service=run_history_service,
         )
         self.assertTrue(page.load_test_data())
+        self.assertTrue(_wait_until(lambda: not page._runner.busy))
         return page
 
     # -- 布局：与三个测量页共用“控制面 + 结果面” -----------------------------
@@ -275,7 +307,8 @@ class VisualizationPageTests(unittest.TestCase):
         )
         page = self._page_with_loaded_result(export)
 
-        self.assertTrue(page.export(ExportFormat.REPORT))
+        self.assertFalse(page.export(ExportFormat.REPORT))
+        self.assertTrue(_wait_until(lambda: not page._runner.busy))
 
         request = export.requests[0]
         self.assertEqual(request.result_id, RESULT_ID)
@@ -299,7 +332,8 @@ class VisualizationPageTests(unittest.TestCase):
             "presentation.qt.visualization_page.QFileDialog.getSaveFileName",
             return_value=("copy.json", "JSON files (*.json)"),
         ) as dialog:
-            self.assertTrue(page.export(ExportFormat.JSON))
+            self.assertFalse(page.export(ExportFormat.JSON))
+            self.assertTrue(_wait_until(lambda: not page._runner.busy))
 
         self.assertEqual(dialog.call_args.args[2], "amplifier_measurement.json")
         self.assertEqual(export.requests[0].target, "copy.json")
@@ -320,7 +354,8 @@ class VisualizationPageTests(unittest.TestCase):
             "presentation.qt.visualization_page.QFileDialog.getSaveFileName",
             return_value=("copy.csv", "CSV files (*.csv)"),
         ) as dialog:
-            self.assertTrue(page.export(ExportFormat.CSV))
+            self.assertFalse(page.export(ExportFormat.CSV))
+            self.assertTrue(_wait_until(lambda: not page._runner.busy))
 
         self.assertEqual(dialog.call_args.args[2], "amplifier_measurement.csv")
         self.assertEqual(export.requests[0].target, "copy.csv")
@@ -371,6 +406,7 @@ class VisualizationPageTests(unittest.TestCase):
         self.assertTrue(page.load_test_data())
 
         self.assertFalse(page.export(ExportFormat.REPORT))
+        self.assertTrue(_wait_until(lambda: not page._runner.busy))
 
         self.assertEqual(page.loaded_result_id, RESULT_ID)
         self.warning_dialog.assert_called_once()
@@ -389,6 +425,7 @@ class VisualizationPageTests(unittest.TestCase):
         page = self._page_with_loaded_result(export)
 
         self.assertFalse(page.export(ExportFormat.REPORT))
+        self.assertTrue(_wait_until(lambda: not page._runner.busy))
 
         self.information_dialog.assert_not_called()
         self.warning_dialog.assert_called_once()
@@ -447,7 +484,8 @@ class VisualizationPageTests(unittest.TestCase):
             "presentation.qt.visualization_page.QDesktopServices.openUrl",
             return_value=True,
         ) as open_url:
-            self.assertTrue(page.open_test_report())
+            self.assertFalse(page.open_test_report())
+            self.assertTrue(_wait_until(lambda: not page._runner.busy))
 
         self.assertEqual(
             open_url.call_args.args[0].toLocalFile(),
@@ -466,6 +504,7 @@ class VisualizationPageTests(unittest.TestCase):
         )
 
         self.assertFalse(page.open_test_report())
+        self.assertTrue(_wait_until(lambda: not page._runner.busy))
         self.warning_dialog.assert_called_once()
         self.assertIn("另存为", self.warning_dialog.call_args.args[2])
         self.assertFalse(page.open_report_button.isEnabled())
@@ -486,6 +525,37 @@ class VisualizationPageTests(unittest.TestCase):
         self.warning_dialog.assert_called_once()
         self.assertIn("未装配历史运行服务", self.warning_dialog.call_args.args[2])
 
+    def test_background_export_keeps_gui_responsive_and_close_timeout_is_retryable(self):
+        from PySide6.QtCore import QThread, QTimer
+        export = _BlockingExport()
+        page = self._page_with_loaded_result(export)
+        ticks = []
+        page.export(ExportFormat.REPORT)
+        self.assertTrue(export.started.wait(1000))
+        QTimer.singleShot(0, lambda: ticks.append(True))
+        self.assertTrue(_wait_until(lambda: bool(ticks)))
+        self.assertIsNot(export.worker_threads[0], QThread.currentThread())
+        self.information_dialog.assert_not_called()
+
+        self.assertFalse(page.close())
+        self.assertFalse(page._closed)
+        export.release.set()
+        self.assertTrue(_wait_until(lambda: not page._runner._thread.isRunning()))
+        self.assertTrue(page.close())
+        self.assertTrue(page._closed)
+        self.information_dialog.assert_not_called()
+
+    def test_export_success_from_replaced_result_is_not_reported(self):
+        export = _BlockingExport()
+        page = self._page_with_loaded_result(export)
+        page.export(ExportFormat.REPORT)
+        self.assertTrue(export.started.wait(1000))
+        page.chooser = lambda: _amplifier_dto("run::new::result.json")
+        self.assertTrue(page.load_test_data())
+        export.release.set()
+        self.assertTrue(_wait_until(lambda: not page._runner.busy))
+        self.information_dialog.assert_not_called()
+
     def test_page_activation_refreshes_report_availability(self):
         service = _RecordingReportLocation(
             ResultReportLocation(
@@ -503,6 +573,7 @@ class VisualizationPageTests(unittest.TestCase):
             location="reports/amplifier_report.html",
         )
         page.on_activated()
+        self.assertTrue(_wait_until(lambda: not page._runner.busy))
 
         self.assertTrue(page.open_report_button.isEnabled())
 

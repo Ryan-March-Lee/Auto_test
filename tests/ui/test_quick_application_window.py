@@ -4,18 +4,21 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+import weakref
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, Property
+from PySide6.QtCore import QObject, Property, QUrl
 from PySide6.QtWidgets import QApplication
 
-from presentation.qt.quick.application_window import load_application_window
+from presentation.qt.quick.application_window import ApplicationWindowEngine, load_application_window
 from presentation.qt.quick.configuration_window import WIZARD_THEME
 from presentation.qt.quick.welcome import WelcomeBinding
 from presentation.qt.window_close import WindowCloseBinding
 from presentation.qt.window_geometry import WINDOW_SIZE_HINT
+from tests.support.qt_cleanup import destroy_qml_window, flush_deferred_deletes
 
 
 class QuickApplicationWindowTests(unittest.TestCase):
@@ -48,8 +51,7 @@ class QuickApplicationWindowTests(unittest.TestCase):
                 })
             finally:
                 os.chdir(previous)
-        engine.deleteLater()
-        self.addCleanup(QCoreApplication.sendPostedEvents, None, QEvent.Type.DeferredDelete)
+        self.addCleanup(engine.destroy)
         self.assertEqual(window.objectName(), "configurationWindow")
         self.assertFalse(window.isVisible())
         screen = window.screen().availableGeometry()
@@ -58,6 +60,46 @@ class QuickApplicationWindowTests(unittest.TestCase):
         self.assertLessEqual(geometry.width(), min(WINDOW_SIZE_HINT.width(), int(screen.width() * .92)))
         self.assertLessEqual(geometry.height(), min(WINDOW_SIZE_HINT.height(), int(screen.height() * .92)))
         self.assertLessEqual((screen.center() - geometry.center()).manhattanLength(), 2)
+
+    def test_public_destroy_is_idempotent_and_releases_root(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "Probe.qml"
+            source.write_text('import QtQuick\nWindow { objectName: "probe" }\n', encoding="utf-8")
+            engine, window = load_application_window({}, source=source, fit_to_screen=False)
+        root_ref, engine_ref = destroy_qml_window(window, engine)
+        del window, engine
+        self.assertIsNone(root_ref())
+        self.assertIsNone(engine_ref())
+
+    def test_invalid_root_cleans_up_the_unreturned_engine(self):
+        engines = []
+
+        def build_engine():
+            engine = ApplicationWindowEngine()
+            engines.append(weakref.ref(engine))
+            return engine
+
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "NotAWindow.qml"
+            source.write_text('import QtQuick\nItem {}\n', encoding="utf-8")
+            with patch("presentation.qt.quick.application_window.ApplicationWindowEngine",
+                       side_effect=build_engine):
+                with self.assertRaisesRegex(RuntimeError, "expected one ApplicationWindow"):
+                    load_application_window({}, source=source, fit_to_screen=False)
+        flush_deferred_deletes()
+        self.assertEqual(len(engines), 1)
+        self.assertIsNone(engines[0]())
+
+    def test_destroyed_engine_rejects_loading(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "Probe.qml"
+            source.write_text('import QtQuick\nWindow {}\n', encoding="utf-8")
+            engine, _window = load_application_window({}, source=source, fit_to_screen=False)
+            engine.destroy()
+            engine.destroy()
+            with self.assertRaisesRegex(RuntimeError, "已销毁"):
+                engine.load(QUrl.fromLocalFile(str(source)))
+            flush_deferred_deletes()
 
     def test_missing_qml_type_includes_source_file_and_line(self):
         with TemporaryDirectory() as outside:

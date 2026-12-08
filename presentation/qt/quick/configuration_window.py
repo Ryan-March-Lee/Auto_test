@@ -418,15 +418,17 @@ class ConfigurationWizard(QObject):
         self.dismissSnapshotPicker()
         self.dismissSnapshotName()
         self.workspace.release_sessions()
+        # release_sessions 的历史任务停机失败会抛错，由 WindowShutdown 报告并拒绝关闭。
+        # 此处不再继续拆 wizard 的其他资源，调用方可在任务退出后重试。
 
 
-def build_configuration_window(*, paths=None, config_path=None, scanner_factory=None):
+def build_configuration_window(*, paths=None, config_path=None, scanner_factory=None, controller=None):
     paths = paths or default_paths()
     def warn(title, message):
         wizard.report_warning(title, message)
 
     coordinator = ApplicationCoordinator(
-        paths=paths, config_path=config_path,
+        paths=paths, config_path=config_path, controller=controller,
         log=lambda message: wizard.add_log_message(message), warn=warn,
         error=lambda message: warn("错误", message),
         configuration_snapshots=build_configuration_snapshot_repository(paths),

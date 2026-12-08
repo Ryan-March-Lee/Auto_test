@@ -38,7 +38,11 @@ from presentation.qt.measurement_state import (
     MeasurementViewState,
 )
 from presentation.qt.theme import MOTION_COMPLETE_MS
-from tests.integration.test_gui_two_phase_flow import _fully_valid_gui_config
+from tests.support.gui_contract_doubles import (
+    ConnectedPort as _ConnectedPort,
+    RecordingConnectionWorker as _RecordingConnectionWorker,
+    fully_valid_gui_config as _fully_valid_gui_config,
+)
 from tests.support.quick_controls import click_quick_control, quick_control
 from tests.support.quick_stage_rail import (
     click_stage,
@@ -115,47 +119,6 @@ def _loaded_amplifier_result() -> LoadedResultDto:
             ),
         ),
     )
-
-
-class _RecordingConnectionWorker:
-    """连接 worker 替身：只记录启动，不打开任何设备。"""
-
-    def __init__(self, run):
-        self.run = run
-        self.started = False
-        self.stopped = False
-        self.unreleased_port = None
-        self.signals = SimpleNamespace(
-            finished=MagicMock(),
-            result=MagicMock(),
-            stopped=MagicMock(),
-            error=MagicMock(),
-            message=MagicMock(),
-            progress=MagicMock(),
-        )
-
-    def start(self):
-        self.started = True
-
-    def isRunning(self):
-        return False
-
-    def stop(self):
-        self.stopped = True
-
-    def wait(self, timeout_ms=None):
-        return True
-
-
-class _ConnectedPort:
-    """可正常关闭的测量端口替身。"""
-
-    def __init__(self):
-        self.close_calls = 0
-
-    def close_all(self, *, close_rf=False):
-        self.close_calls += 1
-        return []
 
 
 class _UnconfirmedClosePort:
@@ -2185,6 +2148,9 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         page.chooser = _loaded_amplifier_result
 
         self.assertTrue(page.load_test_data())
+        self.assertTrue(wait_for_quick(
+            lambda: len(service.result_ids) == 1 and not page.busy, 5000
+        ), "首次报告定位未在有界时间内完成")
         self.assertFalse(page.open_report_button.isEnabled())
         self.assertEqual(service.result_ids, [RESULT_ID])
 
@@ -2199,6 +2165,9 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         window.tab_widget.setCurrentWidget(page)
 
         self.assertIs(window.tab_widget.currentWidget(), page)
+        self.assertTrue(wait_for_quick(
+            lambda: len(service.result_ids) == 2 and not page.busy, 5000
+        ), "重新激活后的报告定位未在有界时间内完成")
         self.assertTrue(page.open_report_button.isEnabled())
         self.assertEqual(service.result_ids, [RESULT_ID, RESULT_ID])
 

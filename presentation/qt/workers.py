@@ -52,7 +52,9 @@ class BaseWorker(QThread):
 
     def __init__(self) -> None:
         super().__init__()
-        self.signals = WorkerSignals()
+        # signals 与 worker 同线程创建，C++ 所有权归 worker；Qt queued
+        # connection 负责把业务事件投递到 GUI，不能把 signals move 到工作线程。
+        self.signals = WorkerSignals(self)
         self._service = None
         # 唯一跨线程停止意图：stop() 只设置令牌，不调用服务或执行清理。
         self._cancellation_token = CancellationToken()

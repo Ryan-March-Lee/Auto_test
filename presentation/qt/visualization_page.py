@@ -47,6 +47,7 @@ from application.ports.gui_data_service import (
 )
 from .quick.history_results import QuickHistoryResultsDialog
 HistoryResultDialog = QuickHistoryResultsDialog
+from .background_task import BackgroundTaskRunner
 from .history_view_model import (
     HistoryViewModel,
     result_kind,
@@ -164,9 +165,17 @@ class VisualizationPage(QWidget):
         self.run_history_service = run_history_service
         self.log_callback = log_callback or (lambda _message: None)
         self._report_available = False
+        self._runner = BackgroundTaskRunner(self)
+        self._generation = 0
+        self._closed = False
         self._build_ui()
 
     # -- 只读视图（窗口与聊天上下文只通过这里读取） -------------------------
+
+    @property
+    def busy(self) -> bool:
+        """是否仍有历史报告或导出任务等待 GUI 收尾。"""
+        return self._runner.busy
 
     @property
     def loaded_result(self) -> MeasurementResult | None:
@@ -284,30 +293,74 @@ class VisualizationPage(QWidget):
             ),
         )
 
+    def _invalidate_tasks(self) -> None:
+        self._runner.cancel()
+        self._generation += 1
+        if self._runner.busy:
+            self.save_as_button.setEnabled(False)
+
+    def _task_finished(self) -> None:
+        if not self._closed:
+            self.save_as_button.setEnabled(self.history.loaded is not None and not self._runner.busy)
+
     def _refresh_report_button_state(self):
         loaded = self.history.loaded
-        if loaded is None or self.run_history_service is None:
-            self._report_available = False
+        service = self.run_history_service
+        self._report_available = False
+        if loaded is None or service is None:
+            self._refresh_report_button()
             return False
-        try:
-            report = self.run_history_service.report_for_result(loaded.result_id)
-        except (OSError, ValueError, RuntimeError):
-            self._report_available = False
+        generation = self._generation
+        self.open_report_button.setEnabled(False)
+        self._runner.submit(
+            lambda: service.report_for_result(loaded.result_id),
+            lambda report: self._report_result(generation, loaded, service, report, None),
+            lambda error: self._report_result(generation, loaded, service, None, error),
+            self._task_finished,
+        )
+        return False
+
+    def _report_result(self, generation, loaded, service, report, error):
+        if (not self._is_current_task(generation, loaded, service)):
+            return
+        self._apply_report_state(report, error)
+
+    def _is_current_task(self, generation, loaded, service=None):
+        if self._closed or generation != self._generation or self.history.loaded is not loaded:
             return False
-        self._report_available = report.state is ResultReportState.AVAILABLE and bool(report.location)
-        return self._report_available
+        return service is None or self.run_history_service is service
+
+    def _apply_report_state(self, report, error=None):
+        self._report_available = False
+        self.open_report_button.setEnabled(False)
+        if error is not None:
+            self.open_report_button.setToolTip(f"无法定位测试报告: {error}")
+        elif (not isinstance(report, ResultReportLocation)
+                or self.history.loaded is None
+                or report.result_id != self.history.loaded.result_id):
+            self.open_report_button.setToolTip("无法定位测试报告: 报告定位未返回当前结果的位置")
+        elif report.state is ResultReportState.AVAILABLE and report.location:
+            self._report_available = True
+            self.open_report_button.setEnabled(True)
+            self.open_report_button.setToolTip(_REPORT_HINT_READY)
+        else:
+            self.open_report_button.setToolTip(report.reason or _REPORT_HINT_NO_REPORT)
+        self._publish_quick_actions()
 
     def on_activated(self):
         """页面可见时重新校验报告可用性：报告可能在后台补生成或由外部工具更新。"""
-        self._refresh_report_button()
-        self._publish_quick_actions()
+        if not self._closed:
+            self._refresh_report_button()
+            self._publish_quick_actions()
 
     def _log(self, message: str):
         self.log_callback(message)
 
     def _refresh_report_button(self) -> ResultReportLocation | None:
-        """按当前已加载结果刷新“打开测试报告”：页面只消费应用层状态。"""
+        """后台定位当前结果的报告；GUI 只应用匹配身份的状态。"""
         loaded = self.history.loaded
+        if self._closed:
+            return None
         self.open_report_button.setEnabled(False)
         if loaded is None:
             self._report_available = False
@@ -319,26 +372,21 @@ class VisualizationPage(QWidget):
             self.open_report_button.setToolTip(_REPORT_HINT_NO_SERVICE)
             self._publish_quick_actions()
             return None
-        try:
-            report = self.run_history_service.report_for_result(loaded.result_id)
-        except (OSError, ValueError, RuntimeError) as error:
-            self._report_available = False
-            self.open_report_button.setToolTip(f"无法定位测试报告: {error}")
-            self._publish_quick_actions()
+        if self._runner.busy:
             return None
-        if report.state is ResultReportState.AVAILABLE and report.location:
-            self._report_available = True
-            self.open_report_button.setEnabled(True)
-            self.open_report_button.setToolTip(_REPORT_HINT_READY)
-        else:
-            self._report_available = False
-            self.open_report_button.setToolTip(
-                report.reason or _REPORT_HINT_NO_REPORT
-            )
-        self._publish_quick_actions()
-        return report
+        service = self.run_history_service
+        generation = self._generation
+        self.open_report_button.setToolTip("正在定位测试报告…")
+        self._runner.submit(
+            lambda: service.report_for_result(loaded.result_id),
+            lambda report: self._report_result(generation, loaded, service, report, None),
+            lambda error: self._report_result(generation, loaded, service, None, error),
+            self._task_finished,
+        )
+        return None
 
     def _set_empty_state(self, message: str):
+        self._invalidate_tasks()
         self.history.clear()
         # 绘图控件拥有背景缓存与艺术家，直接清空 axes 会让缓存与数据脱节；
         # 这里统一走控件入口：清数据、目标带与视窗，回到“等待数据”。
@@ -356,10 +404,13 @@ class VisualizationPage(QWidget):
 
     def load_test_data(self):
         """通过历史结果对话框选择并加载一条历史结果。"""
+        if self._closed:
+            return False
         try:
             loaded = self._choose_result()
             if loaded is None:
                 return False
+            self._invalidate_tasks()
             view = self.history.show(loaded)
             self._sync_plot_panels(view)
             self.data_plot_widget.clear_plots()
@@ -413,27 +464,50 @@ class VisualizationPage(QWidget):
         if self.run_history_service is None:
             QMessageBox.warning(self, "打开测试报告", _REPORT_HINT_NO_SERVICE)
             return False
-        try:
-            report = self.run_history_service.report_for_result(loaded.result_id)
-        except (OSError, ValueError, RuntimeError) as error:
-            self._log(f"无法定位测试报告: {error}")
-            QMessageBox.warning(self, "无法打开", f"无法定位测试报告: {error}")
-            self._refresh_report_button()
+        if self._closed or self._runner.busy:
             return False
+        service = self.run_history_service
+        generation = self._generation
+        self._runner.submit(
+            lambda: service.report_for_result(loaded.result_id),
+            lambda report: self._open_report_result(generation, loaded, service, report),
+            lambda error: self._open_report_error(generation, loaded, service, error),
+            self._task_finished,
+        )
+        return False
+
+    def _open_report_result(self, generation, loaded, service, report):
+        if not self._is_current_task(generation, loaded, service):
+            return
+        if (not isinstance(report, ResultReportLocation)
+                or report.result_id != loaded.result_id):
+            self._log("无法定位测试报告: 报告定位未返回当前结果的位置")
+            QMessageBox.warning(self, "无法打开", "报告定位未返回当前结果的位置")
+            return
         if report.state is not ResultReportState.AVAILABLE or not report.location:
             message = report.reason or _REPORT_HINT_NO_REPORT
             self._log(f"无法打开测试报告: {message}")
+            self._apply_report_state(report)
             QMessageBox.warning(self, "无法打开", message)
-            self._refresh_report_button()
-            return False
+            return
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(report.location)):
             self._log(f"系统无法打开测试报告: {report.location}")
             QMessageBox.warning(
                 self, "无法打开", f"系统无法打开测试报告: {report.location}"
             )
-            return False
+            return
+        self._apply_report_state(report)
         self._log(f"已打开测试报告: {report.location}")
-        return True
+
+    def _open_report_error(self, generation, loaded, service, error):
+        if not self._is_current_task(generation, loaded, service):
+            return
+        self._log(f"无法定位测试报告: {error}")
+        self._report_available = False
+        self.open_report_button.setEnabled(False)
+        self.open_report_button.setToolTip(f"无法定位测试报告: {error}")
+        self._publish_quick_actions()
+        QMessageBox.warning(self, "无法打开", f"无法定位测试报告: {error}")
 
     def update_frequency_display(self):
         frequency = self.history.current_frequency
@@ -522,6 +596,10 @@ class VisualizationPage(QWidget):
         if self.export_service is None:
             QMessageBox.warning(self, "另存为", "未配置导出服务")
             return False
+        if self._closed or self._runner.busy:
+            return False
+        service = self.export_service
+        generation = self._generation
         target = None
         if export_format.needs_target:
             target, _ = QFileDialog.getSaveFileName(
@@ -532,26 +610,58 @@ class VisualizationPage(QWidget):
             )
             if not target:
                 return False
+        if (self._closed or generation != self._generation or self.history.loaded is not loaded
+                or self.export_service is not service or self._runner.busy):
+            return False
+        request = ExportRequest(
+            result_id=loaded.result_id,
+            format=export_format,
+            target=target,
+        )
+        self.save_as_button.setEnabled(False)
+        self._runner.submit(
+            lambda: service.execute(request),
+            lambda outcome: self._export_succeeded(generation, loaded, service, request, outcome),
+            lambda error: self._export_failed(generation, loaded, service, request, error),
+            self._task_finished,
+        )
+        return False
+
+    def _export_current(self, generation, loaded, service, request):
+        return (not self._closed and generation == self._generation
+                and self.history.loaded is loaded and self.export_service is service)
+
+    def _export_succeeded(self, generation, loaded, service, request, outcome):
+        if not self._export_current(generation, loaded, service, request):
+            return
         try:
-            outcome = self.export_service.execute(
-                ExportRequest(
-                    result_id=loaded.result_id,
-                    format=export_format,
-                    target=target,
-                )
-            )
-            if outcome.format is not export_format:
+            if outcome.format is not request.format:
                 raise TypeError(
                     f"导出服务返回了 {outcome.format.label} 结果，"
-                    f"请求的是 {export_format.label}"
+                    f"请求的是 {request.format.label}"
                 )
+            if outcome.result_id != request.result_id:
+                raise TypeError("导出服务返回了其他结果的数据")
             message = self._success_message(outcome)
-        except Exception as error:  # noqa: BLE001 - 另存失败必须让用户看到原因
-            self._log(f"{_save_action_text(export_format)}失败: {error}")
+        except (TypeError, ValueError, AttributeError) as error:
+            # 只兜住结构化导出结果的契约违例，不吞掉其他编程错误。
+            self._log(f"{_save_action_text(request.format)}失败: {error}")
             QMessageBox.warning(self, "另存为失败", str(error))
-            return False
+            return
         self._log(message)
         QMessageBox.information(self, "另存为成功", message)
+
+    def _export_failed(self, generation, loaded, service, request, error):
+        if not self._export_current(generation, loaded, service, request):
+            return
+        self._log(f"{_save_action_text(request.format)}失败: {error}")
+        QMessageBox.warning(self, "另存为失败", str(error))
+
+    def close(self) -> bool:
+        """公开关窗入口：有界等待历史任务，超时保留引用供重试。"""
+        if not self._runner.shutdown():
+            return False
+        self._closed = True
         return True
 
     @staticmethod

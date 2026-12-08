@@ -24,7 +24,20 @@ class QuickHost(QQuickWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setResizeMode(QQuickWidget.ResizeMode.SizeRootObjectToView)
+        self._destroyed = False
         self.statusChanged.connect(self._report_load_error)
+
+    @property
+    def destroyed(self):
+        return self._destroyed
+
+    def destroy(self) -> None:
+        """卸载组件并安排销毁宿主；重复调用不会触碰已销毁的 C++ 对象。"""
+        if self._destroyed:
+            return
+        self._destroyed = True
+        self.setSource(QUrl())
+        self.deleteLater()
 
     def load_component(self, source: str | Path, initial_properties: dict) -> None:
         """加载组件；调用方没给 ``theme`` 时注入统一主题。
@@ -35,6 +48,8 @@ class QuickHost(QQuickWidget):
         欢迎页的 ``ModeButtonPainted`` 来自 ``ParityButton`` 模块，必须在引擎里先注册，
         因此加载任何组件之前都走一次 :func:`register_mode_button_type`。
         """
+        if self._destroyed:
+            raise RuntimeError("QuickHost 已销毁，不能再次加载组件")
         from .qml_types import (
             register_action_type,
             register_card_types,

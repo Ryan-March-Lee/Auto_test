@@ -23,8 +23,11 @@ from presentation.qt.main_window import MainWindow, build_application
 from presentation.qt.quick.host import QuickHost
 from presentation.qt.workers import InstrumentWorker
 from tests.integration.device_discovery.support import two_supply_factory
-from tests.integration.test_gui_two_phase_flow import _fully_valid_gui_config
-from tests.integration.test_main_window_flow import _ConnectedPort, _RecordingConnectionWorker
+from tests.support.gui_contract_doubles import (
+    ConnectedPort as _ConnectedPort,
+    RecordingConnectionWorker as _RecordingConnectionWorker,
+    fully_valid_gui_config as _fully_valid_gui_config,
+)
 from tests.support.qt_cleanup import destroy_widgets
 from tests.support.quick_controls import click_quick_control, quick_control
 

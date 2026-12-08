@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+import threading
 import unittest
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -71,6 +72,19 @@ def _driver_result() -> DriverPowerMappingMeasurementResult:
             DriverMappingRawPoint(frequency_ghz="4.8", source_power_dbm=-10.0, driver_output_power_dbm=1.0),
         ),
     )
+
+
+def _wait_for_task(page, timeout_ms=5000):
+    from PySide6.QtCore import QElapsedTimer
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance()
+    timer = QElapsedTimer()
+    timer.start()
+    while page._runner.busy and timer.elapsed() < timeout_ms:
+        app.processEvents()
+        threading.Event().wait(1)
+    if page._runner.busy:
+        raise AssertionError("历史后台任务未在有界时间内完成")
 
 
 def _destroy_page(page) -> None:
@@ -393,6 +407,7 @@ class VisualizationPageRequestTests(unittest.TestCase):
         )
         if load:
             self.assertTrue(page.load_test_data())
+        self.addCleanup(_destroy_page, page)
         return page
 
     def test_json_export_writes_the_loaded_history_result(self):
@@ -403,7 +418,8 @@ class VisualizationPageRequestTests(unittest.TestCase):
             "presentation.qt.visualization_page.QFileDialog.getSaveFileName",
             return_value=(str(target), "JSON files (*.json)"),
         ):
-            self.assertTrue(page.export(ExportFormat.JSON))
+            self.assertFalse(page.export(ExportFormat.JSON))
+            _wait_for_task(page)
 
         self.assertTrue(target.is_file())
         self.information_dialog.assert_called_once()
@@ -419,6 +435,7 @@ class VisualizationPageRequestTests(unittest.TestCase):
             return_value=(str(target), "CSV files (*.csv)"),
         ):
             self.assertFalse(page.export(ExportFormat.CSV))
+            _wait_for_task(page)
 
         self.assertFalse(target.is_file())
         self.warning_dialog.assert_called_once()
@@ -426,7 +443,8 @@ class VisualizationPageRequestTests(unittest.TestCase):
     def test_report_export_shows_the_generated_location(self):
         page = self._page()
 
-        self.assertTrue(page.export(ExportFormat.REPORT))
+        self.assertFalse(page.export(ExportFormat.REPORT))
+        _wait_for_task(page)
 
         message = self.information_dialog.call_args.args[2]
         self.assertIn("test_report.html", message)
@@ -436,6 +454,7 @@ class VisualizationPageRequestTests(unittest.TestCase):
         page = self._page(kind="driver")
 
         self.assertFalse(page.export(ExportFormat.REPORT))
+        _wait_for_task(page)
 
         self.warning_dialog.assert_called_once()
         self.information_dialog.assert_not_called()
@@ -525,7 +544,8 @@ class StageDirectoryVisualizationTests(unittest.TestCase):
             "presentation.qt.visualization_page.QFileDialog.getSaveFileName",
             return_value=(str(target), "JSON files (*.json)"),
         ):
-            self.assertTrue(page.export(ExportFormat.JSON))
+            self.assertFalse(page.export(ExportFormat.JSON))
+            _wait_for_task(page)
 
         self.assertEqual(target.read_bytes(), query.read_bytes(row.result_id))
 

@@ -24,6 +24,7 @@ from .amplifier_inputs import AmplifierMeasurementInputs
 
 if TYPE_CHECKING:  # pragma: no cover - 仅用于类型标注，避免运行时循环导入
     from application.archival_service import ResultArchivalService
+    from application.ports.cleanup_events import CleanupEventPort
     from application.ports.stage_artifacts import StageArtifactRepository
     from application.ports.stage_result_repository import StageResultRepository
     from application.run_stages import RunStageRecorder
@@ -156,6 +157,8 @@ class MeasurementRequest:
     power_range: tuple[float | None, float | None, float | None] = (None, None, None)
     safety_options: Mapping[str, Any] = field(default_factory=dict)
     event_sink: EventSink | None = None
+    # PG-02 F2：独立清理意图/结果端口；省略时不改变既有清理行为。
+    cleanup_events: "CleanupEventPort | None" = None
     cancellation_token: CancellationToken | None = None
     result_repository: MeasurementResultRepository | None = None
     input_reader: ResultInputReader | None = None

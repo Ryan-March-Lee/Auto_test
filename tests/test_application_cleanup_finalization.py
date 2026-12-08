@@ -28,7 +28,12 @@ from tests.test_driver_mapping_service import _config, _loss_data
 
 
 class _FailingPartialRecorder(RecordingStageRecorder):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.save_calls = []
+
     def save_partial(self, *args, **kwargs):
+        self.save_calls.append((args, kwargs))
         raise RuntimeError("partial save failed")
 
 
@@ -286,6 +291,62 @@ class ApplicationCleanupFinalizationTests(unittest.TestCase):
                     service.run()
                 self.assertIs(raised.exception.record, record)
                 self.assertIs(service.last_cleanup_record, record)
+
+    def test_measurement_and_diagnostic_save_failures_keep_primary_and_cleanup_facts(self):
+        from application.measurements import DriverPowerMappingUseCase
+        from application.measurements.services import DriverMappingError
+        from tests.test_driver_mapping_use_case import _request as mapping_request
+
+        class UnreachableTarget(_FailingCleanupInstrument):
+            def measure_power_with_average(self):
+                return 0.0
+
+        instrument = UnreachableTarget()
+        recorder = _FailingPartialRecorder("run-driver-mapping")
+        cleanup_record = _failed_record()
+        request = mapping_request(
+            instrument,
+            recorder=recorder,
+            frequencies=(1.0,),
+            loss_data={"cable_losses": {"1.0": {"cable2": 0.0}}},
+        )
+        request = replace(
+            request,
+            configuration={
+                **request.configuration,
+                "signal_source": {
+                    "power_scan_plans": [
+                        {"start_power": -100, "step": 1, "stop_power": -100}
+                    ]
+                },
+            },
+            safety_cleanup=RecordingSafetyCleanup(record=cleanup_record),
+        )
+        use_case = DriverPowerMappingUseCase(request, sleep_fn=lambda _: None)
+
+        # 普通测量失败不写“取消部分结果”，但驱动映射仍尝试保存失败诊断快照；
+        # 诊断写盘失败必须可追溯，且不能替换测量主异常或阶段 failed 记账。
+        with self.assertLogs("pa_auto_test.application.measurements.driver_mapping", level="ERROR") as logs:
+            with self.assertRaises(DriverMappingError) as raised:
+                use_case.measure_all_frequencies()
+
+        self.assertTrue(any("partial save failed" in message for message in logs.output))
+        primary = raised.exception
+        self.assertIn("下界", str(primary))
+        self.assertFalse(hasattr(primary, "partial_result_error"))
+        self.assertEqual(len(recorder.save_calls), 1)
+        self.assertEqual(
+            recorder.save_calls[0][1]["result_path"],
+            "results/driver_mapping_diagnostics.json",
+        )
+        self.assertEqual(recorder.cancelled, [])
+        self.assertEqual(len(recorder.failed), 1)
+        self.assertIn("下界", recorder.failed[0][1])
+        facts = recorder.failed_cleanup[0][1]
+        self.assertEqual(facts.state.value, "failed")
+        self.assertTrue(any("resource close failed" in error for error in facts.errors))
+        self.assertIs(use_case.last_cleanup_record, cleanup_record)
+        self.assertIsNone(use_case.last_partial_result)
 
     def test_cable_waiting_boundary_failures_still_close_owned_port(self):
         from unittest.mock import patch

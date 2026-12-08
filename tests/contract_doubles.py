@@ -110,6 +110,8 @@ class RecordingStageRecorder:
         self.failed_cleanup: list[tuple[str, Any]] = []
         self.cancelled: list[tuple[str, str | None]] = []
         self.cancelled_cleanup: list[tuple[str, Any]] = []
+        self.failed_operation_ids: list[str | None] = []
+        self.cancelled_operation_ids: list[str | None] = []
         self.skipped: list[tuple[str, str | None]] = []
         self.partials: list[tuple[str, Any, str]] = []
         self.stage_references: list[tuple[str, Any]] = []
@@ -168,10 +170,17 @@ class RecordingStageRecorder:
         return True
 
     def fail(
-        self, stage: str, error: str, *, cleanup: Any = None, now: Any = None
+        self,
+        stage: str,
+        error: str,
+        *,
+        cleanup: Any = None,
+        now: Any = None,
+        operation_id: str | None = None,
     ) -> None:
         self.failed.append((stage, error))
         self.failed_cleanup.append((stage, cleanup))
+        self.failed_operation_ids.append(operation_id)
 
     def cancel(
         self,
@@ -180,9 +189,11 @@ class RecordingStageRecorder:
         *,
         cleanup: Any = None,
         now: Any = None,
+        operation_id: str | None = None,
     ) -> None:
         self.cancelled.append((stage, reason))
         self.cancelled_cleanup.append((stage, cleanup))
+        self.cancelled_operation_ids.append(operation_id)
 
     def save_partial(
         self,

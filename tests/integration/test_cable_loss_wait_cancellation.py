@@ -1,5 +1,7 @@
 """线损路径 2 等待点的真实线程取消收尾契约。"""
 
+import json
+import tempfile
 import threading
 import time
 import unittest
@@ -90,9 +92,32 @@ class _BlockingRecorder(RecordingStageRecorder):
             raise RuntimeError("测试未释放部分结果保存边界")
         return super().save_partial(stage, payload, **kwargs)
 
-    def cancel(self, stage, reason=None, *, cleanup=None, now=None):
+    def cancel(self, stage, reason=None, *, cleanup=None, now=None, operation_id=None):
         self.cancel_threads.append(threading.get_ident())
-        return super().cancel(stage, reason, cleanup=cleanup, now=now)
+        return super().cancel(
+            stage, reason, cleanup=cleanup, now=now, operation_id=operation_id
+        )
+
+
+class _DiskWritingRecorder(_BlockingRecorder):
+    """在 worker 内执行真实文件写入，验证线程归属不止于替身调用边界。"""
+
+    def __init__(self, directory):
+        super().__init__()
+        self.directory = directory
+        self.write_threads = []
+
+    def save_partial(self, stage, payload, **kwargs):
+        self.save_threads.append(threading.get_ident())
+        self.save_entered.set()
+        if not self.save_release.wait(5):
+            raise RuntimeError("测试未释放部分结果保存边界")
+        path = self.directory / (kwargs.get("result_path") or f"results/{stage}_partial.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.write_threads.append(threading.get_ident())
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        self.partials.append((stage, payload, str(path)))
+        return SimpleNamespace(path=str(path))
 
 
 class _StageRepository:
@@ -236,7 +261,9 @@ class CableLossWaitCancellationTests(unittest.TestCase):
         gui_thread = threading.get_ident()
         instrument = _Instrument(block_measurement_at=4)
         cleanup = _BlockingCleanup()
-        recorder = _BlockingRecorder()
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        recorder = _DiskWritingRecorder(Path(temporary_directory.name))
         factory, use_cases = _use_case_factory(
             instrument, cleanup, recorder, frequencies=(1.0, 2.0)
         )
@@ -287,9 +314,14 @@ class CableLossWaitCancellationTests(unittest.TestCase):
         self.assertEqual(len(recorder.cancelled), 1)
         self.assertEqual(len(recorder.cancelled_cleanup), 1)
         self.assertEqual(cleanup.threads, recorder.save_threads)
+        self.assertEqual(recorder.save_threads, recorder.write_threads)
         self.assertEqual(recorder.save_threads, recorder.cancel_threads)
         self.assertNotEqual(recorder.save_threads[0], gui_thread)
+        self.assertNotEqual(recorder.write_threads[0], gui_thread)
         self.assertNotEqual(recorder.cancel_threads[0], gui_thread)
+        saved_path = Path(recorder.partials[0][2])
+        self.assertTrue(saved_path.is_file())
+        self.assertEqual(json.loads(saved_path.read_text(encoding="utf-8"))["status"], "cancelled")
         self.assertTrue(instrument.threads)
         self.assertTrue(all(thread != gui_thread for thread in instrument.threads))
         self.assertEqual(recorder.cancelled_cleanup[0][1].state.value, "succeeded")

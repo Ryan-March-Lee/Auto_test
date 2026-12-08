@@ -30,6 +30,7 @@ from instrument.flow.cleanup import SafetyCleanupAdapter
 from infrastructure.persistence.result_repository import FileMeasurementResultRepository
 from infrastructure.persistence.stage_result_repository import FileStageResultRepository
 from infrastructure.persistence.terminal_accounting import FileTerminalAccounting
+from infrastructure.persistence.cleanup_events import FileCleanupEvents
 from infrastructure.persistence.stage_artifact_repository import (
     FileStageArtifactRepository,
 )
@@ -746,6 +747,8 @@ def _request_kwargs(
         # 安全清理通过 application 端口注入：application 不导入具体设备 flow。
         "safety_cleanup": callbacks.get("safety_cleanup") or SafetyCleanupAdapter(port),
         "event_sink": callbacks.get("event_sink"),
+        "cleanup_events": callbacks.get("cleanup_events")
+        or FileCleanupEvents(Path(prepared_run.run_directory).parent),
         "cancellation_token": callbacks.get("cancellation_token"),
         "result_repository": repository,
         # 所有运行只接受显式输入路径；无路径兼容读取已在步骤 B3 删除。

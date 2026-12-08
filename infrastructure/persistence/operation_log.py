@@ -26,6 +26,7 @@ _EVENT_NAMES = frozenset({
     "file_discard_intent", "file_discard_result", "file_discard_recovery_result",
     "stage_files_intent", "stage_files_result", "stage_files_recovery_result",
     "terminal_accounting_intent", "terminal_accounting_result",
+    "cleanup_intent", "cleanup_result",
 })
 _RESULT_STATES = {
     "run_delete_result": frozenset({"committed", "cleanup_failed", "aborted"}),

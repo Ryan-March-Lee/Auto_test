@@ -903,10 +903,12 @@ class RunStageRecorder:
         *,
         cleanup: CleanupFacts | None = None,
         now: datetime | None = None,
+        operation_id: str | None = None,
     ) -> RunManifest:
         """把阶段标记为 ``failed``，并把运行级状态同步收敛为 ``failed``。
 
-        终态意图先发布到恢复端口，再提交 manifest。注入端口后登记失败会抛出结构化的
+        终态意图先发布到恢复端口，再提交 manifest。``operation_id`` 可关联同一次
+        清理事件；省略时保持原有独立身份。注入端口后登记失败会抛出结构化的
         :class:`TerminalAccountingError`；未注入端口时保留旧兼容提交，并通过
         ``last_accounting_outcome`` 标记恢复事实未持久化、需人工核查。
         """
@@ -917,6 +919,7 @@ class RunStageRecorder:
             reason,
             cleanup=cleanup,
             now=now,
+            operation_id=operation_id,
         )
 
     def cancel(
@@ -926,11 +929,13 @@ class RunStageRecorder:
         *,
         cleanup: CleanupFacts | None = None,
         now: datetime | None = None,
+        operation_id: str | None = None,
     ) -> RunManifest:
         """把未完成的阶段标记为 ``cancelled`` 并清理未提交结果。
 
-        取消原因与清理事实分别保存；取消不代表硬件已安全清理。未注入记账端口时
-        保留旧兼容提交并标记人工核查；注入后意图发布或 manifest 提交失败会显式暴露。
+        取消原因与清理事实分别保存；取消不代表硬件已安全清理。``operation_id``
+        可关联同一次清理事件；省略时保持原有独立身份。未注入记账端口时保留旧兼容
+        提交并标记人工核查；注入后意图发布或 manifest 提交失败会显式暴露。
         """
         note = reason if reason is not None else "阶段已取消"
         return self._record_terminal(
@@ -939,6 +944,7 @@ class RunStageRecorder:
             note,
             cleanup=cleanup,
             now=now,
+            operation_id=operation_id,
         )
 
     def _record_terminal(
@@ -949,10 +955,11 @@ class RunStageRecorder:
         *,
         cleanup: CleanupFacts | None,
         now: datetime | None,
+        operation_id: str | None,
     ) -> RunManifest:
         self.repository.load_manifest(self.run_id).stage(stage)
 
-        operation_id = str(uuid4())
+        operation_id = operation_id or str(uuid4())
         pending = PendingTerminalRecord(
             operation_id=operation_id,
             run_id=self.run_id,

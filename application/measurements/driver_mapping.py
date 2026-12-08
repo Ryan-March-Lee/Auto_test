@@ -115,6 +115,7 @@ class DriverPowerMappingUseCase:
             sleep_fn=self.sleep_fn,
             settle_delay_s=settle_delay_s,
             owns_measurement_port=self.owns_measurement_port,
+            cleanup_events=request.cleanup_events,
         )
         self.last_result: MeasurementResult | None = None
         self.last_partial_result: MeasurementResult | None = None
@@ -292,6 +293,7 @@ class DriverPowerMappingUseCase:
                 STAGE_DRIVER_MAPPING,
                 reason,
                 cleanup=self._cleanup_facts(error),
+                operation_id=self._service.cleanup_operation_id,
             ),
             run_id=self.run_id,
             stage=STAGE_DRIVER_MAPPING,
@@ -341,6 +343,7 @@ class DriverPowerMappingUseCase:
                 STAGE_DRIVER_MAPPING,
                 reason,
                 cleanup=self._cleanup_facts(primary),
+                operation_id=self._service.cleanup_operation_id,
             ),
             run_id=self.run_id,
             stage=STAGE_DRIVER_MAPPING,

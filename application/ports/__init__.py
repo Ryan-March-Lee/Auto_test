@@ -5,6 +5,13 @@ from .config_repository import (
     RunMappingRepository,
     TestPlanRepository,
 )
+from .cleanup_events import (
+    CLEANUP_EVENT_VERSION,
+    CleanupEvent,
+    CleanupEventKind,
+    CleanupEventPort,
+    CleanupLifecycle,
+)
 from .configuration_snapshots import (
     ConfigurationSaveOutcome,
     ConfigurationSnapshot,
@@ -68,6 +75,11 @@ from .types import PathLike
 __all__ = [
     "ArtifactGenerationError",
     "ArtifactGenerationRequest",
+    "CLEANUP_EVENT_VERSION",
+    "CleanupEvent",
+    "CleanupEventKind",
+    "CleanupEventPort",
+    "CleanupLifecycle",
     "CleanupRecord",
     "CleanupStepStatus",
     "ConfigurationLoadResult",

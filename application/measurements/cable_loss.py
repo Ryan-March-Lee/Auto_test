@@ -21,7 +21,7 @@ from application.dto import (
 from application.measurements.cleanup import (
     attach_secondary_error,
     cleanup_facts,
-    finish_cleanup,
+    finish_cleanup_with_events,
 )
 from application.measurements.services import CableLossService
 from application.measurements.timing import (
@@ -114,6 +114,7 @@ class CableLossUseCase:
             sleep_fn=self.sleep_fn,
             settle_delay_s=settle_delay_s,
             owns_measurement_port=self.owns_measurement_port,
+            cleanup_events=request.cleanup_events,
         )
         self._waiting_for_path2 = False
         self._started = False
@@ -180,7 +181,14 @@ class CableLossUseCase:
                 # waiting 是服务有意保留资源的边界；后续 DTO/回调失败仍须由
                 # 用例补做清理，不能留下已打开但未登记的所有权。
                 try:
-                    finish_cleanup(self._service.cleanup, primary=error)
+                    finish_cleanup_with_events(
+                        self._service.cleanup,
+                        events=self.request.cleanup_events,
+                        run_id=self.run_id,
+                        stage=STAGE_CABLE_LOSS,
+                        reason="cable_waiting_boundary_cleanup",
+                        operation_id=self._service.cleanup_operation_id,
+                    )
                 finally:
                     self._waiting_for_path2 = False
             self._record_failure(error)
@@ -235,7 +243,15 @@ class CableLossUseCase:
             self._token.reason or "用户停止",
         )
         try:
-            finish_cleanup(self._service.cleanup, primary=primary)
+            finish_cleanup_with_events(
+                self._service.cleanup,
+                events=self.request.cleanup_events,
+                run_id=self.run_id,
+                stage=STAGE_CABLE_LOSS,
+                reason="cable_wait_stop_cleanup",
+                primary=primary,
+                operation_id=self._service.cleanup_operation_id,
+            )
         finally:
             # 路径 1、路径 2 与等待点共用同一取消收尾：清理后保存部分结果，
             # 再登记 cancelled；保存或记账失败均不能改写取消主异常。
@@ -336,6 +352,7 @@ class CableLossUseCase:
                 STAGE_CABLE_LOSS,
                 reason,
                 cleanup=self._cleanup_facts(error),
+                operation_id=self._service.cleanup_operation_id,
             ),
             run_id=self.run_id,
             stage=STAGE_CABLE_LOSS,
@@ -356,6 +373,7 @@ class CableLossUseCase:
                 STAGE_CABLE_LOSS,
                 reason,
                 cleanup=self._cleanup_facts(primary),
+                operation_id=self._service.cleanup_operation_id,
             ),
             run_id=self.run_id,
             stage=STAGE_CABLE_LOSS,

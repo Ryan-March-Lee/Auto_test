@@ -165,6 +165,7 @@ class AmplifierMeasurementUseCase:
             settle_delay_s=settle_delay_s,
             owns_measurement_port=self.owns_measurement_port,
             configuration_snapshot=request.configuration_snapshot,
+            cleanup_events=request.cleanup_events,
         )
         self.measurement_results: dict[str, Any] = {}
         self.last_result: MeasurementResult | None = None
@@ -428,6 +429,7 @@ class AmplifierMeasurementUseCase:
                 STAGE_AMPLIFIER,
                 details,
                 cleanup=self._cleanup_facts(error),
+                operation_id=self._service.cleanup_operation_id,
             ),
             run_id=self.run_id,
             stage=STAGE_AMPLIFIER,
@@ -448,6 +450,7 @@ class AmplifierMeasurementUseCase:
                 STAGE_AMPLIFIER,
                 reason,
                 cleanup=self._cleanup_facts(primary),
+                operation_id=self._service.cleanup_operation_id,
             ),
             run_id=self.run_id,
             stage=STAGE_AMPLIFIER,

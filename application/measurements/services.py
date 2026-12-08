@@ -32,6 +32,7 @@ import time
 from collections.abc import Mapping as MappingABC
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol
+from uuid import uuid4
 
 from app.cancellation import CancellationToken, MeasurementCancelled
 from app.events import CheckpointEvent, EventSink, MessageEvent, ProgressEvent, RealtimeDataEvent
@@ -40,6 +41,7 @@ from application.errors import (
     CleanupError, FailureRecord, MeasurementError, PowerCommunicationError, ProtocolError,
     SpectrumAnalyzerCommunicationError,
 )
+from application.ports.cleanup_events import CleanupEventPort
 from application.ports.measurement_session import (
     CleanupRecord,
     MeasurementSessionBinding,
@@ -59,7 +61,7 @@ from application.dto.measurement_results import DriverMappingInput
 from application.measurements.cleanup import (
     extend_cleanup_failures,
     finish_action,
-    finish_cleanup,
+    finish_cleanup_with_events,
     finish_local_action,
 )
 from application.measurements.driver_target_grid import require_driver_target_grid
@@ -393,7 +395,8 @@ class _Service:
                  result_repository: ResultRepository | Callable[[Any], Any] | None = None,
                  sleep_fn: Callable[[float], None] | None = None,
                  settle_delay_s: float,
-                 owns_measurement_port: bool = True):
+                 owns_measurement_port: bool = True,
+                 cleanup_events: CleanupEventPort | None = None):
         if not isinstance(run_id, str) or not run_id.strip():
             raise ValueError("测量服务必须提供有效运行 ID")
         if isinstance(settle_delay_s, bool) or not isinstance(settle_delay_s, (int, float)):
@@ -418,6 +421,10 @@ class _Service:
             instrument=self.inst_ctrl, safety_cleanup=safety_cleanup
         )
         self.event_sink = _require_event_sink(event_sink)
+        self.cleanup_events = cleanup_events
+        # 一次阶段执行的最终清理与取消/失败终态共享身份；正常完成只保留清理事件。
+        # 线损路径 2 等待期间继续复用同一服务，因此身份不能按每次 run() 调用重新生成。
+        self.cleanup_operation_id = uuid4().hex
         self.cancellation_token = cancellation_token or CancellationToken()
         self.result_repository = result_repository
         self._save_result = _require_result_saver(result_repository)
@@ -643,7 +650,14 @@ class CableLossService(_Service):
             return result
         finally:
             if not waiting_for_path2:
-                finish_cleanup(self._cleanup, primary=sys.exception())
+                finish_cleanup_with_events(
+                    self._cleanup,
+                    events=self.cleanup_events,
+                    run_id=self.run_id,
+                    stage=self.measurement_type,
+                    operation_id=self.cleanup_operation_id,
+                    reason="cable_cleanup",
+                )
 
 
 class DriverPowerMappingService(_Service):
@@ -780,9 +794,13 @@ class DriverPowerMappingService(_Service):
             self._save(result)
             return result
         finally:
-            finish_cleanup(
+            finish_cleanup_with_events(
                 lambda: self._cleanup(power_cleanup=self.inst_ctrl.power_off_driver),
-                primary=sys.exception(),
+                events=self.cleanup_events,
+                run_id=self.run_id,
+                stage="driver_mapping",
+                operation_id=self.cleanup_operation_id,
+                reason="driver_mapping_cleanup",
             )
 
     # -- 单频点扫描 --------------------------------------------------------
@@ -1766,7 +1784,16 @@ class AmplifierMeasurementService(_Service):
         if primary is not None and not isinstance(primary, MeasurementCancelled):
             logger.error("主功放测量异常 run_id=%s", self.run_id, exc_info=primary)
         try:
-            finish_cleanup(action, primary=primary)
+            finish_cleanup_with_events(
+                action,
+                events=self.cleanup_events,
+                run_id=self.run_id,
+                stage="amplifier",
+                operation_id=self.cleanup_operation_id,
+                reason="amplifier_cleanup",
+                additional_failures=self.recovered_cleanup_failures,
+                primary=primary,
+            )
         except Exception:
             logger.exception("%s失败 run_id=%s", description, self.run_id)
             raise

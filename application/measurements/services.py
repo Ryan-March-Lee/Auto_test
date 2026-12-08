@@ -38,8 +38,8 @@ from app.cancellation import CancellationToken, MeasurementCancelled
 from app.events import CheckpointEvent, EventSink, MessageEvent, ProgressEvent, RealtimeDataEvent
 from app.events import RecoveryProgressEvent, StoppedEvent
 from application.errors import (
-    CleanupError, FailureRecord, MeasurementError, PowerCommunicationError, ProtocolError,
-    SpectrumAnalyzerCommunicationError,
+    CleanupError, DeviceCapabilityError, FailureRecord, MeasurementError, PowerCommunicationError,
+    ProtocolError, SpectrumAnalyzerCommunicationError,
 )
 from application.ports.cleanup_events import CleanupEventPort
 from application.ports.measurement_session import (
@@ -1316,8 +1316,9 @@ class AmplifierMeasurementService(_Service):
 
     measurement_type = "amplifier_measurement"
     default_settle_delay_s = DEFAULT_AMPLIFIER_SETTLE_DELAY_S
-    # 对整次测量限次，避免坏链路反复恢复又失联而长时间保持偏置。
-    max_sweep_recoveries = 3
+    # 通信恢复由用户停止请求终止；退避避免故障期间高速扫描和占用 VISA 后端。
+    _RECONNECT_RETRY_DELAYS_S = (1.0, 2.0, 4.0, 8.0)
+    _RECONNECT_MAX_RETRY_DELAY_S = 10.0
 
     def __init__(self, inputs: AmplifierMeasurementInputs, instrument: MeasurementInstrumentPort,
                  loss_data: Mapping[str, Any],
@@ -1352,7 +1353,6 @@ class AmplifierMeasurementService(_Service):
         self.configuration_snapshot = dict(configuration_snapshot or {})
         # 完整频点的结果；停止时只保存已经完整扫完的频点。
         self._results: dict[str, Any] = {}
-        self._sweep_recoveries = 0
         self.recovered_cleanup_failures: tuple[tuple[str, BaseException | str], ...] = ()
         self._power_recovery = instrument if isinstance(instrument, PowerRecoveryPort) else None
         self._spectrum_recovery = instrument if isinstance(instrument, SpectrumRecoveryPort) else None
@@ -1582,10 +1582,12 @@ class AmplifierMeasurementService(_Service):
                 "small_signal_gain": result.small_signal_gain.db, "sweep_data": data,
                 "compression_achieved": result.compression_achieved}
 
-    def _recovery_event(self, supply_id, phase, message, done=0, total=0, *, device_kind="power_supply") -> None:
+    def _recovery_event(
+        self, supply_id, phase, message, done=0, total=0, *, device_kind="power_supply", attempt=0,
+    ) -> None:
         _publish(self.event_sink, RecoveryProgressEvent(
             self.run_id, phase=phase, supply_id=supply_id, message=message,
-            done=done, total=total, device_kind=device_kind,
+            done=done, total=total, device_kind=device_kind, attempt=attempt,
         ))
 
     def _recover_supply(self, error, *, verify_bias: bool) -> None:
@@ -1605,60 +1607,96 @@ class AmplifierMeasurementService(_Service):
             verify_bias=verify_bias,
         )
 
-    def _claim_sweep_recovery(self) -> None:
-        if self._sweep_recoveries >= self.max_sweep_recoveries:
-            raise MeasurementError("已达到本次测量的自动恢复上限")
-        self._sweep_recoveries += 1
+    def _reconnect_retry_delay(self, attempt: int) -> float:
+        if attempt > len(self._RECONNECT_RETRY_DELAYS_S):
+            return self._RECONNECT_MAX_RETRY_DELAY_S
+        return self._RECONNECT_RETRY_DELAYS_S[attempt - 1]
+
+    def _wait_for_reconnect_retry(self, attempt: int, recovery_error: Exception, *, supply_id: str,
+                                  device_kind: str, label: str) -> None:
+        delay = self._reconnect_retry_delay(attempt)
+        message = f"第 {attempt} 次重连失败：{recovery_error}；{delay:g} 秒后重试"
+        logger.warning("主功放 %s重连失败 run_id=%s attempt=%s: %s", label, self.run_id, attempt, recovery_error)
+        self._recovery_event(
+            supply_id, "reconnecting", message, done=attempt, device_kind=device_kind, attempt=attempt,
+        )
+        try:
+            self._wait_or_cancel(delay)
+        except MeasurementCancelled:
+            self._recovery_event(
+                supply_id, "stopping", "已请求停止，正在安全下电", device_kind=device_kind, attempt=attempt,
+            )
+            raise
 
     def _recover_sweep_power(self, error: PowerCommunicationError, frequency: Frequency) -> None:
         port = self._power_recovery
         assert port is not None
-        try:
-            self._check_cancelled()
-            self._claim_sweep_recovery()
-            self._recover_supply(error, verify_bias=True)
-            self._check_cancelled()
-        except MeasurementCancelled:
-            self._recovery_event(error.supply_id, "stopping", "已请求停止，正在安全下电")
-            raise
-        except (ProtocolError, OSError, RuntimeError, ValueError) as recovery_error:
-            message = f"电源 {error.supply_id} 恢复失败，偏置状态待人工确认: {recovery_error}"
-            port.hold_power_shutdown(message, supply_id=error.supply_id)
-            self._recovery_event(error.supply_id, "failed", message)
-            raise MeasurementError(message) from error
+        attempt = 0
+        while True:
+            try:
+                self._check_cancelled()
+                self._recover_supply(error, verify_bias=True)
+                self._check_cancelled()
+            except MeasurementCancelled:
+                self._recovery_event(error.supply_id, "stopping", "已请求停止，正在安全下电")
+                raise
+            except DeviceCapabilityError as recovery_error:
+                # 身份、配置或保护能力不满足时不自动续测，也不在状态未知时关偏置。
+                message = f"电源 {error.supply_id} 恢复失败，偏置状态待人工确认: {recovery_error}"
+                port.hold_power_shutdown(message, supply_id=error.supply_id)
+                self._recovery_event(error.supply_id, "failed", message)
+                raise MeasurementError(message) from error
+            except (ProtocolError, OSError, RuntimeError, ValueError) as recovery_error:
+                attempt += 1
+                self._wait_for_reconnect_retry(
+                    attempt, recovery_error, supply_id=error.supply_id,
+                    device_kind="power_supply", label="电源",
+                )
+            else:
+                break
         self._recovery_event(error.supply_id, "recovered", f"供电核验通过，重扫 {frequency.key} GHz")
 
     def _recover_sweep_spectrum(self, error: SpectrumAnalyzerCommunicationError, frequency: Frequency) -> None:
         spectrum, power = self._spectrum_recovery, self._power_recovery
         assert spectrum is not None and power is not None
 
-        def report(phase: str, message: str) -> None:
-            self._recovery_event("", phase, message, device_kind="spectrum_analyzer")
+        def report(phase: str, message: str, *, attempt: int = 0) -> None:
+            self._recovery_event(
+                "", phase, message, device_kind="spectrum_analyzer", attempt=attempt,
+            )
 
         logger.warning("主功放频谱仪通信故障 run_id=%s: %s", self.run_id, error, exc_info=error)
-        try:
-            self._check_cancelled()
-            self._claim_sweep_recovery()
-            report("reconnecting", "正在确认射频已关闭，再重连原地址")
-            self.inst_ctrl.rf_output_off()
-            power.confirm_rf_off()
-            spectrum.recover_spectrum_analyzer(check_cancelled=self._check_cancelled)
-            report("verifying", "频谱仪已重连，正在核验活动偏置通道")
-            spectrum.verify_active_bias(check_cancelled=self._check_cancelled)
-            self._check_cancelled()
-        except PowerCommunicationError as power_error:
-            # 频谱仪链路先报错时，直流掉线可能直到这次核验才被发现。
-            # 电源恢复会重新核验全部活动通道，不能直接使用故障点的读数。
-            self._recover_sweep_power(power_error, frequency)
-        except MeasurementCancelled:
-            report("stopping", "已请求停止，正在安全下电")
-            raise
-        except (ProtocolError, OSError, RuntimeError, ValueError) as recovery_error:
-            message = f"频谱仪故障后未能恢复测量：{recovery_error}（原始故障：{error}）"
-            report("failed", message)
-            raise MeasurementError(message) from recovery_error
-        else:
-            report("recovered", f"频谱仪和供电核验通过，重扫 {frequency.key} GHz")
+        attempt = 0
+        while True:
+            try:
+                self._check_cancelled()
+                report("reconnecting", "正在确认射频已关闭，再重连原地址", attempt=attempt + 1)
+                self.inst_ctrl.rf_output_off()
+                power.confirm_rf_off()
+                spectrum.recover_spectrum_analyzer(check_cancelled=self._check_cancelled)
+                report("verifying", "频谱仪已重连，正在核验活动偏置通道", attempt=attempt + 1)
+                spectrum.verify_active_bias(check_cancelled=self._check_cancelled)
+                self._check_cancelled()
+            except PowerCommunicationError as power_error:
+                # 频谱仪链路先报错时，直流掉线可能直到这次核验才被发现。
+                # 电源恢复会重新核验全部活动通道，不能直接使用故障点的读数。
+                self._recover_sweep_power(power_error, frequency)
+                break
+            except MeasurementCancelled:
+                report("stopping", "已请求停止，正在安全下电", attempt=attempt + 1)
+                raise
+            except DeviceCapabilityError as recovery_error:
+                message = f"频谱仪故障后未能恢复测量：{recovery_error}（原始故障：{error}）"
+                report("failed", message, attempt=attempt + 1)
+                raise MeasurementError(message) from recovery_error
+            except (ProtocolError, OSError, RuntimeError, ValueError) as recovery_error:
+                attempt += 1
+                self._wait_for_reconnect_retry(
+                    attempt, recovery_error, supply_id="", device_kind="spectrum_analyzer", label="频谱仪",
+                )
+            else:
+                break
+        report("recovered", f"频谱仪和供电核验通过，重扫 {frequency.key} GHz")
 
     def _sweep_with_recovery(self, frequency, *, frequency_index, frequency_count):
         while True:

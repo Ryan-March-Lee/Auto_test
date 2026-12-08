@@ -41,6 +41,15 @@ Window {
             wrapMode: Text.Wrap
         }
         Label {
+            objectName: "recoveryAttempt"
+            Layout.fillWidth: true
+            visible: root.recovery.attempt > 0
+            text: qsTr("已尝试重连：%1 次").arg(root.recovery.attempt)
+            textFormat: Text.PlainText
+            color: root.theme.text
+            wrapMode: Text.Wrap
+        }
+        Label {
             objectName: "recoveryMessage"
             Layout.fillWidth: true
             visible: text.length > 0
@@ -66,9 +75,17 @@ Window {
             objectName: "stopRecoveryMeasurement"
             Layout.alignment: Qt.AlignRight
             theme: root.theme
-            text: root.recovery.stopping ? qsTr("正在停止…") : qsTr("停止测量")
+            text: root.recovery.stopping ? qsTr("正在停止…") : qsTr("停止重连")
             enabled: !root.recovery.stopping
             onClicked: root.recovery.stop()
+        }
+        Label {
+            Layout.fillWidth: true
+            visible: !root.recovery.stopping
+            text: qsTr("点击“停止重连”将结束本次测量，并执行安全下电。")
+            textFormat: Text.PlainText
+            color: root.theme.text
+            wrapMode: Text.Wrap
         }
     }
 }

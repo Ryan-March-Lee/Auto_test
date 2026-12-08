@@ -53,6 +53,7 @@ class RecoveryProgressAdapter(QObject):
     message = Property(str, lambda self: self._value("message", ""), notify=changed)
     total = Property(int, lambda self: self._value("total", 0), notify=changed)
     done = Property(int, lambda self: self._value("done", 0), notify=changed)
+    attempt = Property(int, lambda self: self._value("attempt", 0), notify=changed)
     stopping = Property(bool, lambda self: self._value("stopping", False), notify=changed)
 
     @Slot()
@@ -125,6 +126,10 @@ class RecoveryProgressWindow(QObject):
     done = Property(int, lambda self: max(0, min(self.total, self._event.done)) if self._event else 0,
                     notify=changed)
     stopping = Property(bool, lambda self: self._stopping, notify=changed)
+
+    @Property(int, notify=changed)
+    def attempt(self):
+        return max(0, getattr(self._event, "attempt", 0)) if self._event else 0
 
     def receive(self, event: RecoveryProgressEvent, state) -> None:
         if self._closed or state.kind is not MeasurementKind.AMPLIFIER:

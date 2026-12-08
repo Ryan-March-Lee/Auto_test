@@ -157,6 +157,9 @@ class _InterruptedSweep(_Instrument):
         self.rf = False
         self.stop = stop
         self.failed = False
+        self.recovery_attempts = 0
+        self.recovery_failures = 0
+        self.recovery_error = DeviceConnectionError("电源暂不可达")
 
     def rf_output_on(self):
         self.rf = True
@@ -178,7 +181,10 @@ class _InterruptedSweep(_Instrument):
     def recover_power_supply(self, supply_id, *, report, check_cancelled, verify_bias):
         assert not self.rf
         self.actions.append((supply_id, verify_bias))
+        self.recovery_attempts += 1
         report("scanning", "测试扫描", 1, 2)
+        if self.recovery_attempts <= self.recovery_failures:
+            raise self.recovery_error
         if self.stop is not None:
             self.stop.request_stop()
         check_cancelled()
@@ -206,6 +212,7 @@ class _InterruptedSpectrum(_InterruptedSweep):
         self.spectrum_attempts = 0
         self.bias_error = None
         self.reopen_error = None
+        self.reopen_failures = None
         self.rf_confirm_error = None
         self.fail_every_sweep = False
         self.disconnect_before_rf = False
@@ -234,7 +241,9 @@ class _InterruptedSpectrum(_InterruptedSweep):
         assert self.actions[-1] == "confirm_rf_off" and not self.rf
         self.spectrum_attempts += 1
         self.actions.append("recover_spectrum")
-        if self.reopen_error:
+        if self.reopen_error and (
+            self.reopen_failures is None or self.spectrum_attempts <= self.reopen_failures
+        ):
             raise self.reopen_error
         if self.stop:
             self.stop.request_stop()
@@ -249,10 +258,10 @@ class _InterruptedSpectrum(_InterruptedSweep):
 
 
 class SpectrumSweepRecoveryTests(unittest.TestCase):
-    def run_sweep(self, instrument, *, token=None):
+    def run_sweep(self, instrument, *, token=None, sleep_fn=lambda _: None):
         self.sink = _Sink()
         request = replace(_request(instrument, token=token), event_sink=self.sink)
-        return AmplifierMeasurementUseCase(request, sleep_fn=lambda _: None).measure_all_frequencies()
+        return AmplifierMeasurementUseCase(request, sleep_fn=sleep_fn).measure_all_frequencies()
 
     def test_spectrum_reconnect_and_verify_bias_before_retry_without_power_cycling(self):
         instrument = _InterruptedSpectrum()
@@ -285,7 +294,7 @@ class SpectrumSweepRecoveryTests(unittest.TestCase):
         self.assertIn("local rf close failed", facts.errors)
         self.assertEqual(instrument.rf_off_attempts, 3)
 
-    def test_local_rf_cleanup_failure_is_transferred_to_final_recovery_error(self):
+    def test_local_rf_cleanup_failure_survives_transient_reconnect_failure(self):
         class RfCleanupFault(_InterruptedSpectrum):
             rf_off_attempts = 0
 
@@ -297,26 +306,31 @@ class SpectrumSweepRecoveryTests(unittest.TestCase):
 
         instrument = RfCleanupFault()
         instrument.reopen_error = DeviceConnectionError("reopen failed")
+        instrument.reopen_failures = 1
         use_case = AmplifierMeasurementUseCase(_request(instrument), sleep_fn=lambda _: None)
-        with self.assertRaises(MeasurementError) as raised:
-            use_case.measure_all_frequencies()
-        self.assertIn("local rf close failed", use_case._cleanup_facts(raised.exception).errors)
-        self.assertTrue(
-            any("local rf close failed" in note for note in raised.exception.__notes__)
-        )
+        use_case.measure_all_frequencies()
+        self.assertIn("local rf close failed", use_case._cleanup_facts().errors)
+        self.assertEqual(instrument.spectrum_attempts, 2)
 
     def test_recovery_cleanup_transfer_covers_non_runtime_recovery_exceptions(self):
-        class RecoveryFault(Exception):
+        class RecoveryFault(BaseException):
             pass
 
         class RfCleanupFault(_InterruptedSpectrum):
             rf_off_attempts = 0
+            confirm_attempts = 0
 
             def rf_output_off(self):
                 super().rf_output_off()
                 self.rf_off_attempts += 1
                 if self.rf_off_attempts == 1:
                     raise RuntimeError("local rf close failed")
+
+            def confirm_rf_off(self):
+                self.confirm_attempts += 1
+                if self.confirm_attempts == 1:
+                    raise recovery_error
+                super().confirm_rf_off()
 
         instrument = RfCleanupFault()
         recovery_error = RecoveryFault("recovery failed")
@@ -351,10 +365,19 @@ class SpectrumSweepRecoveryTests(unittest.TestCase):
             ("bias_error", DeviceCapabilityError("保护状态不符"), 1),
         ):
             with self.subTest(field=field):
+                token = CancellationToken()
                 instrument = _InterruptedSpectrum()
                 setattr(instrument, field, error)
-                with self.assertRaisesRegex(MeasurementError, str(error)):
-                    self.run_sweep(instrument)
+                expected = MeasurementError if isinstance(error, DeviceCapabilityError) else MeasurementCancelled
+                def stop_on_retry(_):
+                    if any(
+                        isinstance(event, RecoveryProgressEvent) and event.attempt > 0
+                        for event in self.sink.events
+                    ):
+                        token.request_stop()
+
+                with self.assertRaises(expected):
+                    self.run_sweep(instrument, token=token, sleep_fn=stop_on_retry)
                 self.assertEqual(instrument.actions.count("rf_on"), 1)
                 self.assertEqual(instrument.actions.count("power_off"), 1)
                 self.assertEqual(instrument.spectrum_attempts, attempts)
@@ -369,12 +392,59 @@ class SpectrumSweepRecoveryTests(unittest.TestCase):
         self.assertEqual(instrument.actions.count("rf_on"), 1)
         self.assertEqual(instrument.actions.count("power_off"), 1)
 
-    def test_repeated_failures_respect_sweep_recovery_limit(self):
+    def test_repeated_reconnect_failures_continue_until_user_stops(self):
+        token = CancellationToken()
+        instrument = _InterruptedSpectrum()
+        instrument.reopen_error = DeviceConnectionError("设备暂不可达")
+        waits = []
+
+        def stop_after_five_failures(seconds):
+            waits.append(seconds)
+            failures = sum(
+                isinstance(event, RecoveryProgressEvent) and event.message.startswith("第 ")
+                for event in self.sink.events
+            )
+            if len(waits) > 20:
+                raise AssertionError("重连未在预期次数停止")
+            if failures == 5:
+                token.request_stop()
+
+        with self.assertRaises(MeasurementCancelled):
+            self.run_sweep(instrument, token=token, sleep_fn=stop_after_five_failures)
+        self.assertEqual(instrument.spectrum_attempts, 5)
+        retry_waits = [delay for delay in waits[2:] if delay in (1, 2, 4, 8, 10)]
+        self.assertEqual(retry_waits, [1, 2, 4, 8, 10])
+        self.assertEqual(instrument.actions.count("rf_on"), 1)
+        self.assertEqual(instrument.actions.count("power_off"), 1)
+        self.assertFalse(any(
+            isinstance(event, RecoveryProgressEvent) and event.phase == "failed"
+            for event in self.sink.events
+        ))
+
+    def test_spectrum_reconnect_succeeds_after_more_than_three_failures(self):
+        instrument = _InterruptedSpectrum()
+        instrument.reopen_error = DeviceConnectionError("设备暂不可达")
+        instrument.reopen_failures = 5
+        self.run_sweep(instrument)
+        self.assertEqual(instrument.spectrum_attempts, 6)
+        self.assertEqual(instrument.actions.count("rf_on"), 2)
+
+    def test_repeated_successful_recoveries_have_no_three_cycle_limit(self):
         instrument = _InterruptedSpectrum()
         instrument.fail_every_sweep = True
-        with self.assertRaisesRegex(MeasurementError, "自动恢复上限"):
-            self.run_sweep(instrument)
-        self.assertEqual(instrument.spectrum_attempts, 3)
+        token = CancellationToken()
+
+        def stop_after_five_recoveries(_):
+            recoveries = sum(
+                isinstance(event, RecoveryProgressEvent) and event.phase == "recovered"
+                for event in self.sink.events
+            )
+            if recoveries >= 6:
+                token.request_stop()
+
+        with self.assertRaises(MeasurementCancelled):
+            self.run_sweep(instrument, token=token, sleep_fn=stop_after_five_recoveries)
+        self.assertEqual(instrument.spectrum_attempts, 6)
 
     def test_spectrum_transfer_failure_during_frequency_setup_is_recovered(self):
         instrument = _InterruptedSpectrum()
@@ -404,6 +474,52 @@ class SweepRecoveryTests(unittest.TestCase):
         use_case = AmplifierMeasurementUseCase(_request(instrument, token=token), sleep_fn=lambda _: None)
         with self.assertRaises(MeasurementCancelled):
             use_case.measure_all_frequencies()
+        self.assertEqual(instrument.actions.count("rf_on"), 1)
+        self.assertEqual(instrument.actions.count("power_off"), 1)
+
+    def test_power_reconnect_succeeds_after_more_than_three_failures(self):
+        instrument = _InterruptedSweep()
+        instrument.recovery_failures = 5
+        sink = _Sink()
+        waits = []
+        request = replace(_request(instrument), event_sink=sink)
+        use_case = AmplifierMeasurementUseCase(request, sleep_fn=waits.append)
+        use_case.measure_all_frequencies()
+        self.assertEqual(instrument.recovery_attempts, 6)
+        retry_waits = [delay for delay in waits[2:] if delay in (1, 2, 4, 8, 10)]
+        self.assertEqual(retry_waits, [1, 2, 4, 8, 10])
+        self.assertEqual(instrument.actions.count("rf_on"), 2)
+        self.assertEqual(instrument.actions.count("power_off"), 1)
+        failures = [
+            event for event in sink.events
+            if isinstance(event, RecoveryProgressEvent) and event.attempt > 0
+        ]
+        self.assertEqual([event.attempt for event in failures], [1, 2, 3, 4, 5])
+        self.assertTrue(all(event.phase == "reconnecting" for event in failures))
+
+    def test_power_reconnect_waits_until_user_stops(self):
+        token = CancellationToken()
+        instrument = _InterruptedSweep()
+        instrument.recovery_failures = 100
+        waits = []
+
+        def stop_after_six_failures(seconds):
+            waits.append(seconds)
+            failures = sum(
+                isinstance(event, RecoveryProgressEvent) and event.message.startswith("第 ")
+                for event in sink.events
+            )
+            if failures == 6:
+                token.request_stop()
+
+        sink = _Sink()
+        request = replace(_request(instrument, token=token), event_sink=sink)
+        use_case = AmplifierMeasurementUseCase(request, sleep_fn=stop_after_six_failures)
+        with self.assertRaises(MeasurementCancelled):
+            use_case.measure_all_frequencies()
+        self.assertEqual(instrument.recovery_attempts, 6)
+        retry_waits = [delay for delay in waits[2:] if delay in (1, 2, 4, 8, 10)]
+        self.assertEqual(retry_waits, [1, 2, 4, 8, 10, 10])
         self.assertEqual(instrument.actions.count("rf_on"), 1)
         self.assertEqual(instrument.actions.count("power_off"), 1)
 

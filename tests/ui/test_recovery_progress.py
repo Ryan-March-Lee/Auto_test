@@ -41,10 +41,10 @@ class RecoveryProgressWindowTests(unittest.TestCase):
         )
 
     @staticmethod
-    def event(phase="reconnecting", *, run_id="run-1", done=0, total=0):
+    def event(phase="reconnecting", *, run_id="run-1", done=0, total=0, attempt=0):
         return SimpleNamespace(
             run_id=run_id, phase=phase, device_kind="power_supply", supply_id="PS1",
-            message=phase, done=done, total=total,
+            message=phase, done=done, total=total, attempt=attempt,
         )
 
     @staticmethod
@@ -85,6 +85,18 @@ class RecoveryProgressWindowTests(unittest.TestCase):
         self.assertIsNone(recovery.window)
         self.assertEqual(self.stops, [])
         self.assertFalse(window.isVisible() if shiboken6.isValid(window) else False)
+
+    def test_retry_attempt_is_visible_and_cleared_with_recovery(self):
+        recovery = self.recovery()
+        recovery.receive(self.event(attempt=3), self.running())
+        window = recovery.window
+        adapter = window.property("recovery")
+        self.assertEqual(recovery.attempt, 3)
+        self.assertEqual(adapter.attempt, 3)
+        recovery.receive(self.event("recovered"), self.running())
+        self.assertEqual(recovery.attempt, 0)
+        self.assertEqual(adapter.attempt, 0)
+        recovery.close()
 
     def test_close_before_first_window_and_stop_after_close_are_noops(self):
         recovery = self.recovery()

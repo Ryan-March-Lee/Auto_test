@@ -71,10 +71,10 @@ class AmplifierRecoveryProgressTests(unittest.TestCase):
         events = self.services.get(timeout=5).events
         recovery = owner._recovery
 
-        def publish(phase, *, run_id=self.run.run_id, done=0, total=0, device_kind="power_supply"):
+        def publish(phase, *, run_id=self.run.run_id, done=0, total=0, device_kind="power_supply", attempt=0):
             event = RecoveryProgressEvent(run_id, phase=phase, device_kind=device_kind,
                                           supply_id="PS1" if device_kind == "power_supply" else "",
-                                          message=phase, done=done, total=total)
+                                          message=phase, done=done, total=total, attempt=attempt)
             events.put(event)
             return event
 
@@ -87,9 +87,12 @@ class AmplifierRecoveryProgressTests(unittest.TestCase):
         self.assertEqual(self.received, [reconnecting])
         self.assertTrue(quick_control(window, "recoveryProgress").property("indeterminate"))
 
-        publish("reconnecting", device_kind="spectrum_analyzer")
+        publish("reconnecting", device_kind="spectrum_analyzer", attempt=4)
         self.assertTrue(wait_for_quick(lambda: recovery.phaseText == "正在重新连接频谱仪"))
         self.assertEqual(recovery.supply, "")
+        self.assertEqual(recovery.attempt, 4)
+        self.assertEqual(quick_control(window, "recoveryAttempt").property("text"), "已尝试重连：4 次")
+        self.assertEqual(quick_control(window, "stopRecoveryMeasurement").property("text"), "停止重连")
 
         publish("scanning", done=3, total=5)
         self.assertTrue(wait_for_quick(lambda: recovery.done == 3))

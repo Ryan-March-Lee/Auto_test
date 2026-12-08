@@ -33,6 +33,7 @@ class RecoveryProgressEvent(MeasurementEvent):
     done: int = 0
     total: int = 0
     device_kind: str = "power_supply"
+    attempt: int = 0
 
 
 @dataclass(frozen=True)

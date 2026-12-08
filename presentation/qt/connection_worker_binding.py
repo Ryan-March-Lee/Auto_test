@@ -17,6 +17,7 @@ class ConnectionWorkerBinding(QObject):
         self._warn = warn or (lambda title, message: QMessageBox.warning(window, title, message))
         self._worker = None
         self._lifecycle: WorkerLifecycleCoordinator | None = None
+        self._recovery_lifecycle: WorkerLifecycleCoordinator | None = None
 
     def bind(self, worker) -> Callable[[], None]:
         """绑定五类业务信号并返回幂等解绑入口。
@@ -53,6 +54,25 @@ class ConnectionWorkerBinding(QObject):
         self._worker = None
         if lifecycle is not None:
             lifecycle.disconnect()
+        self._unbind_recovery()
+
+    def _bind_recovery(self, worker) -> None:
+        """让恢复 worker 的完成回调也经过绑定身份过滤，避免直连业务信号。"""
+        self._unbind_recovery()
+        lifecycle = WorkerLifecycleCoordinator(
+            {"finished": self._on_recovery_finished}, lambda: None
+        )
+        self._recovery_lifecycle = lifecycle
+        lifecycle.bind(worker)
+
+    def _unbind_recovery(self) -> None:
+        lifecycle, self._recovery_lifecycle = self._recovery_lifecycle, None
+        if lifecycle is not None:
+            lifecycle.disconnect()
+
+    def _on_recovery_finished(self) -> None:
+        self._unbind_recovery()
+        self._window._restore_test_config_page()
 
     @Slot(object)
     def _on_connection_result(self, controller):
@@ -96,5 +116,6 @@ class ConnectionWorkerBinding(QObject):
         if self._coordinator.state is RunFlowState.MANUAL_CLEANUP_REQUIRED:
             if self._coordinator.start_instrument_recovery():
                 worker = self._coordinator.instrument_recovery_worker
-                worker.signals.finished.connect(self._window._restore_test_config_page)
+                if worker is not None:
+                    self._bind_recovery(worker)
             self._window._restore_test_config_page()

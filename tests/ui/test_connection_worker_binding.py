@@ -7,6 +7,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication
 
+from presentation.qt.application_coordinator import RunFlowState
 from presentation.qt.connection_worker_binding import ConnectionWorkerBinding
 from presentation.qt.workers import WorkerSignals
 from tests.support.qt_cleanup import flush_deferred_deletes
@@ -32,6 +33,9 @@ class _Window(QObject):
 
     def add_log_message(self, message):
         self.events.append(("message", message))
+
+    def _restore_test_config_page(self):
+        self.events.append(("restore",))
 
 
 class _Worker(QObject):
@@ -102,6 +106,23 @@ class ConnectionWorkerBindingTests(unittest.TestCase):
         cleanup()
         self._emit_all(new)
         self.assertEqual(len(self.window.events), 5)
+
+    def test_recovery_finished_uses_lifecycle_and_restores_page_once(self):
+        worker = _Worker()
+        coordinator = self.window.coordinator
+        coordinator.state = RunFlowState.MANUAL_CLEANUP_REQUIRED
+        coordinator.instrument_recovery_worker = worker
+        coordinator.start_instrument_recovery = lambda: True
+
+        self.binding.recover_instrument_connection()
+        self.assertEqual(self.window.events, [("restore",)])
+
+        worker.signals.finished.emit()
+        self.assertEqual(self.window.events, [("restore",), ("restore",)])
+
+        # 完成回调消费后必须解绑，迟到重复 finished 不再触发窗口动作。
+        worker.signals.finished.emit()
+        self.assertEqual(self.window.events, [("restore",), ("restore",)])
 
 
 if __name__ == "__main__":

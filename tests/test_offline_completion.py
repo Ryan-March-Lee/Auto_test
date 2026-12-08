@@ -107,7 +107,10 @@ class OfflineCompletionTests(unittest.TestCase):
             for node in ast.walk(ast.parse(coordinator_source))
             if isinstance(node, ast.ImportFrom)
         }
-        self.assertEqual(coordinator_imports["workers"], {"InstrumentWorker"})
+        self.assertEqual(
+            coordinator_imports["workers"],
+            {"InstrumentWorker", "InstrumentRecoveryWorker"},
+        )
 
     def test_dut_limit_truncates_targets_and_no_driver_scan_never_exceeds_it(self):
         """步骤 4.3：无驱动分支直接消费 DTO 的目标网格，越限点在建网格时就被截掉。

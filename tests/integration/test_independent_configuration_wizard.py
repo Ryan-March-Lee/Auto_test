@@ -22,6 +22,7 @@ os.environ.setdefault("QT_QUICK_BACKEND", "software")
 from PySide6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, QPoint, QPointF, QRectF, Qt, QUrl
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
+from shiboken6 import isValid
 
 from application.run_stages import RunStageRecorder
 from application.dto import (
@@ -52,7 +53,7 @@ from tests.integration.device_discovery.support import (
 )
 from tests.support.gui_contract_doubles import fully_valid_gui_config as _fully_valid_gui_config
 from tests.support.gui_contract_doubles import ConnectedPort as _ConnectedPort
-from tests.support.qt_cleanup import destroy_qml_window
+from tests.support.qt_cleanup import destroy_qml_window, flush_deferred_deletes
 from tests.support.quick_controls import click_quick_control, quick_control
 from tests.support.quick_stage_rail import wait_for_quick
 
@@ -2069,16 +2070,93 @@ class IndependentWizardTests(unittest.TestCase):
             run, connect_factory=lambda _run: port, sleep_fn=lambda _seconds: None,
         )
         click_quick_control(self.window, "configurationFinalize")
-        self.assertTrue(coordinator.instrument_worker.wait(5000))
+        worker = coordinator.instrument_worker
+        self.assertIsNotNone(worker)
+        signals = worker.signals
+        self.assertTrue(worker.wait(5000))
         self.assertFalse(self.window.close())
         self.app.processEvents()
+        flush_deferred_deletes()
         self.assertEqual(self.wizard.page, "test")
         self.assertFalse(self.wizard.test.state["editable"])
+        # 结果已在确认关窗期间提交，但必须延迟工作台绑定，不能被取消误丢。
+        self.assertIs(coordinator.prepared_run, worker.prepared_run)
+        self.assertTrue(self.wizard._handoff_deferred)
+        self.assertIsNone(coordinator.instrument_worker)
+        self.assertFalse(isValid(signals))
         self.click("cancelWizardClose")
         self.assertEqual(self.wizard.page, "cable_loss")
         self.assertIs(coordinator.instrument_ctrl, port)
+        self.assertFalse(self.wizard._handoff_deferred)
         self.assertEqual(port.close_calls, 0)
         self.assertFalse(coordinator.controller.is_busy)
+
+    def test_connection_arriving_during_close_confirmation_survives_cancel(self):
+        coordinator = self.open_saved_test_configuration()
+        port = _ConnectedPort()
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def connect(_run):
+            started.set()
+            if not release.wait(5):
+                raise RuntimeError("test release timed out")
+            return port
+
+        coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
+            run, connect_factory=connect, sleep_fn=lambda _seconds: None,
+        )
+        click_quick_control(self.window, "configurationFinalize")
+        worker = coordinator.instrument_worker
+        self.assertIsNotNone(worker)
+        try:
+            self.assertTrue(started.wait(5000))
+            # 不先处理排队事件：连接仍在阻塞，关窗只应打开确认层。
+            self.assertFalse(self.wizard.close_binding.requestClose())
+            self.assertTrue(self.wizard.closeConfirmationOpen)
+            release.set()
+            self.assertTrue(worker.wait(5000))
+            self.app.processEvents()
+            self.assertTrue(self.wizard._handoff_deferred)
+            self.assertEqual(self.wizard.page, "test")
+            self.assertIs(coordinator.prepared_run, worker.prepared_run)
+            self.assertIsNone(coordinator.instrument_worker)
+            self.assertEqual(port.close_calls, 0)
+            self.click("cancelWizardClose")
+            self.assertEqual(self.wizard.page, "cable_loss")
+            self.assertIs(coordinator.instrument_ctrl, port)
+            self.assertFalse(self.wizard._handoff_deferred)
+            self.assertEqual(port.close_calls, 0)
+            self.assertFalse(coordinator.controller.is_busy)
+        finally:
+            release.set()
+            if isValid(worker):
+                self.assertTrue(worker.wait(5000))
+
+    def test_confirm_close_discards_queued_connection_before_window_actions(self):
+        coordinator = self.open_saved_test_configuration()
+        port = _ConnectedPort()
+        coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
+            run, connect_factory=lambda _run: port, sleep_fn=lambda _seconds: None,
+        )
+        click_quick_control(self.window, "configurationFinalize")
+        worker = coordinator.instrument_worker
+        self.assertIsNotNone(worker)
+        pending = worker.prepared_run.run_directory
+        self.assertTrue(worker.wait(5000))
+        # 直接走公开关窗协议，避免 window.close() 内部先消费排队的业务结果。
+        self.assertFalse(self.wizard.close_binding.requestClose())
+        self.assertTrue(self.wizard.closeConfirmationOpen)
+        self.wizard.confirmClose(True)
+        self.app.processEvents()
+        self.assertFalse(self.window.isVisible(), self.wizard.message)
+        self.assertEqual(self.wizard.page, "test")
+        self.assertIsNone(coordinator.prepared_run)
+        self.assertIsNone(coordinator.instrument_ctrl)
+        self.assertIsNone(coordinator.instrument_worker)
+        self.assertFalse(coordinator.has_unreleased_ports())
+        self.assertEqual(port.close_calls, 1)
+        self.assertFalse(pending.exists())
 
     def test_rack_transition_uses_selected_instrument_identities_and_rectangles(self):
         wizard = self.wizard

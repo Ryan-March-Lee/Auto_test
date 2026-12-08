@@ -426,6 +426,8 @@ class ProductionDependencyTests(unittest.TestCase):
         coordinator_source = MAIN_WINDOW_SOURCE.with_name("application_coordinator.py").read_text(encoding="utf-8")
         self.assertIn("WorkerLifecycleCoordinator(\n                {}, self._on_connection_thread_finished", coordinator_source)
         self.assertIn("self._connection_thread_lifecycle.bind(worker)", coordinator_source)
+        self.assertIn("cleaned = self._run_cleanup_safely(", coordinator_source)
+        self.assertIn("if self._connection_cleanup_pending:", coordinator_source)
         cleanup_source = next(
             ast.get_source_segment(coordinator_source, node)
             for node in ast.walk(ast.parse(coordinator_source))
@@ -441,6 +443,13 @@ class ProductionDependencyTests(unittest.TestCase):
         )
         positions = [cleanup_source.index(step) for step in ordered_steps]
         self.assertEqual(positions, sorted(positions))
+        self.assertLess(
+            cleanup_source.index("cleanup()"),
+            cleanup_source.index("self._connection_cleanup = None"),
+            "业务 cleanup 失败时必须保留 worker 与 cleanup 供重试",
+        )
+        self.assertIn("finally:", cleanup_source)
+        self.assertIn("lifecycle.disconnect()", cleanup_source)
         stop_source = next(
             ast.get_source_segment(coordinator_source, node)
             for node in ast.walk(ast.parse(coordinator_source))

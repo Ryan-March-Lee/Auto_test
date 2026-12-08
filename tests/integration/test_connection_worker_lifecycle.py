@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QEventLoop, QObject, QTimer, Signal
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 from shiboken6 import isValid
@@ -132,6 +132,19 @@ class ConnectionWorkerLifecycleTests(unittest.TestCase):
         return [event[1] for event in self.events
                 if isinstance(event, tuple) and event[0] == "log"]
 
+    def assert_worker_destroyed(self, worker):
+        """C++ 销毁不等于 Python 包装对象释放；后者在删除测试强引用后验证。"""
+        signals = worker.signals
+        self.assertFalse(isValid(worker))
+        self.assertFalse(isValid(signals))
+
+    def assert_worker_released(self):
+        """确认测试夹具与用例局部变量删除后，Python 包装对象也已释放。"""
+        self.workers.clear()
+        gc.collect()
+        self.assertIsNone(self.worker_ref())
+        self.assertIsNone(self.signals_ref())
+
     def test_normal_success_waits_for_real_thread_and_releases_worker_and_signals(self):
         worker = self._start(connect_factory=lambda _run: _Port(self.events), sleep_fn=lambda _: None)
         self.assertTrue(worker.wait(5000))
@@ -145,16 +158,11 @@ class ConnectionWorkerLifecycleTests(unittest.TestCase):
         self.assertEqual(self.events.count("finished"), 1)
         self.assertIs(self.coordinator.state, RunFlowState.CONNECTED)
         self.assertEqual(self.controller.measurement_port.close_calls, 0)
-        signals = worker.signals
-        flush_deferred_deletes()
-        self.assertFalse(isValid(signals))
-        worker_ref = weakref.ref(worker)
-        signals_ref = weakref.ref(signals)
-        self.workers.clear()
-        del worker, signals
-        gc.collect()
-        self.assertIsNone(worker_ref())
-        self.assertIsNone(signals_ref())
+        self.worker_ref = weakref.ref(worker)
+        self.signals_ref = weakref.ref(worker.signals)
+        self.assert_worker_destroyed(worker)
+        del worker
+        self.assert_worker_released()
 
     def test_cleanup_discards_already_queued_business_signals(self):
         port = _Port(self.events)
@@ -171,6 +179,11 @@ class ConnectionWorkerLifecycleTests(unittest.TestCase):
         self.assertNotIn("result", self.events)
         self.assertNotIn("finished", self.events)
         self.assertEqual(port.close_calls, 1)
+        self.worker_ref = weakref.ref(worker)
+        self.signals_ref = weakref.ref(worker.signals)
+        self.assert_worker_destroyed(worker)
+        del worker
+        self.assert_worker_released()
 
     def test_stop_discards_queued_result_message_and_finished_before_cleanup(self):
         port = _Port(self.events)
@@ -187,6 +200,11 @@ class ConnectionWorkerLifecycleTests(unittest.TestCase):
         self.assertIs(self.coordinator.state, RunFlowState.RECONNECT_REQUIRED)
         self.assertEqual(port.close_calls, 1)
         self.assertIsNone(self.coordinator.instrument_worker)
+        self.worker_ref = weakref.ref(worker)
+        self.signals_ref = weakref.ref(worker.signals)
+        self.assert_worker_destroyed(worker)
+        del worker
+        self.assert_worker_released()
 
     def test_stop_discards_queued_error_and_message_before_cleanup(self):
         box = {}
@@ -213,6 +231,7 @@ class ConnectionWorkerLifecycleTests(unittest.TestCase):
         self.assertEqual(self._logs(), [])
         self.assertIs(self.coordinator.state, RunFlowState.RECONNECT_REQUIRED)
         self.assertIsNone(self.coordinator.instrument_worker)
+        self.assert_worker_destroyed(worker)
 
     def test_stop_timeout_keeps_binding_and_retry_releases_worker(self):
         started, release = Event(), Event()
@@ -238,13 +257,100 @@ class ConnectionWorkerLifecycleTests(unittest.TestCase):
         self.assertTrue(worker.wait(5000))
         self.assertTrue(self.coordinator.stop_instrument_worker(5000))
         self.app.processEvents()
+        flush_deferred_deletes()
         self.assertNotIn("stopped", self.events)
         self.assertEqual(port.close_calls, 1)
         self.assertIs(self.coordinator.state, RunFlowState.RECONNECT_REQUIRED)
         self.assertIsNone(self.coordinator.instrument_worker)
-        signals = worker.signals
+        self.assert_worker_destroyed(worker)
+
+    def test_failed_start_cleanup_retries_without_delivering_late_callbacks(self):
+        cleanup_calls = []
+
+        def fail_start():
+            raise RuntimeError("start failed")
+
+        def flaky_cleanup():
+            cleanup_calls.append("cleanup")
+            if len(cleanup_calls) == 1:
+                raise OSError("cleanup failed")
+
+        def factory(run):
+            worker = InstrumentWorker(run)
+            worker.start = fail_start
+            self.workers.append(worker)
+            return worker
+
+        def bind(worker):
+            unbind = self.binding.bind(worker)
+
+            def cleanup():
+                # 模拟真实 binding 已解绑后，外围资源清理才失败的路径。
+                unbind()
+                flaky_cleanup()
+
+            return cleanup
+
+        self.coordinator._instrument_worker_factory = factory
+        self.assertFalse(self.coordinator._start_connection_worker(self.run, bind))
+        worker = self.coordinator.instrument_worker
+        self.assertIsNotNone(worker)
+        self.assertIs(self.coordinator.state, RunFlowState.FINALIZING)
+
+        # 生命周期已失效，即使绑定 cleanup 未完成也不能再投递业务回调。
+        worker.signals.result.emit(object())
+        worker.signals.finished.emit()
+        worker.signals.error.emit("late error")
+        worker.signals.message.emit("late message")
+        self.app.processEvents()
+        self.assertNotIn("result", self.events)
+        self.assertNotIn("finished", self.events)
+        self.assertNotIn("error", self.events)
+        self.assertEqual(self._logs(), [])
+
+        self.assertTrue(self.coordinator.stop_instrument_worker(5000))
+        self.assertIsNone(self.coordinator.instrument_worker)
+        self.assertEqual(cleanup_calls, ["cleanup", "cleanup"])
         flush_deferred_deletes()
-        self.assertFalse(isValid(signals))
+        self.assert_worker_destroyed(worker)
+        self.worker_ref = weakref.ref(worker)
+        self.signals_ref = weakref.ref(worker.signals)
+        del worker
+        self.assert_worker_released()
+
+    def test_blocked_connection_keeps_gui_event_loop_responsive(self):
+        started, release = Event(), Event()
+        port = _Port(self.events)
+        heartbeats = []
+
+        def connect(_run):
+            started.set()
+            if not release.wait(5000):
+                raise RuntimeError("test release timed out")
+            return port
+
+        self._start(connect_factory=connect, sleep_fn=lambda _: None)
+        try:
+            self.assertTrue(started.wait(5000))
+            self.assertTrue(self.coordinator.instrument_worker.isRunning())
+            timer = QTimer()
+            timer.setInterval(0)
+            timer.timeout.connect(lambda: heartbeats.append(True))
+            loop = QEventLoop()
+            timer.timeout.connect(loop.quit)
+            self.addCleanup(timer.stop)
+            timer.start()
+            loop.exec()
+            self.assertEqual(heartbeats, [True])
+            self.assertIs(self.coordinator.state, RunFlowState.FINALIZING)
+        finally:
+            release.set()
+        self.assertTrue(self.coordinator.instrument_worker.wait(5000))
+        self.app.processEvents()
+        flush_deferred_deletes()
+        self.assertIs(self.coordinator.instrument_ctrl, port)
+        self.assertIs(self.coordinator.state, RunFlowState.CONNECTED)
+        self.assertEqual(port.close_calls, 0)
 
 
 if __name__ == "__main__":

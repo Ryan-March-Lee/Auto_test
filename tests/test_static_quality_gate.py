@@ -216,7 +216,7 @@ BROAD_CATCH_BASELINE = {
         # 时必须整体回滚（关端口、撤销运行、恢复配置），因此这里聚合所有异常。
         "ApplicationCoordinator._commit_simulated_run#1",
         # 回滚/人工清理已经确定结果，刷新状态文案失败不能再改写事务结论。
-        "ApplicationCoordinator._refresh_run_status_safely#1",
+        "ApplicationCoordinator._run_cleanup_safely#1",
         "ApplicationCoordinator._freeze_pending_run#1",
         "ApplicationCoordinator._compensate_pending_run#1",
         "ApplicationCoordinator.load_prepared_run#1",

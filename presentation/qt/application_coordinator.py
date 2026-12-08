@@ -357,6 +357,7 @@ class ApplicationCoordinator:
         # 业务五类信号由窗口 binding 管理；这里只监听真正的 QThread.finished。
         self._connection_thread_lifecycle: WorkerLifecycleCoordinator | None = None
         self._connection_cleanup: Callable[[], None] | None = None
+        self._connection_cleanup_pending = False
         self._connection_shutdown_waiting = False
         self._recovery_worker: Any | None = None
         self._recovery_error = ""
@@ -1145,6 +1146,12 @@ class ApplicationCoordinator:
         if self._state is RunFlowState.FINALIZING:
             self._log("最终动作正在进行，忽略重复提交")
             return False
+        if self._connection_cleanup_pending:
+            self._warn(
+                "无法完成配置",
+                "上一次连接 worker 尚未完成清理；请重试关闭窗口后再连接",
+            )
+            return False
         if self.has_unreleased_ports() or self._state is RunFlowState.MANUAL_CLEANUP_REQUIRED:
             self._set_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
             self._warn(
@@ -1347,10 +1354,19 @@ class ApplicationCoordinator:
 
     def _refresh_run_status_safely(self) -> None:
         """尽力刷新运行状态文案；页面回调失败不能改变已经完成的事务结果。"""
+        self._run_cleanup_safely(
+            lambda: self.run_status_changed(self.run_status_text()),
+            "刷新运行状态文案失败；界面将在下次同步时恢复",
+        )
+
+    def _run_cleanup_safely(self, cleanup: Callable[[], object], failure_message: str) -> bool:
+        """记录清理/展示失败；调用方据此保留资源，不能改写已确定的事务结果。"""
         try:
-            self.run_status_changed(self.run_status_text())
-        except Exception:  # noqa: BLE001 - 页面展示失败只记录，回滚结果已经确定
-            self._log("刷新运行状态文案失败；界面将在下次同步时恢复")
+            cleanup()
+        except Exception as failure:  # noqa: BLE001 - 表现层清理失败只记录并允许重试
+            self._log(f"{failure_message}: {failure}")
+            return False
+        return True
 
     def _enter_manual_cleanup(self, reason: str) -> None:
         """进入人工清理：直接提交状态字段，不依赖可能已经失败的页面回调。"""
@@ -2009,6 +2025,23 @@ class ApplicationCoordinator:
         ``prepared_run``）。这里只做前置校验和 worker 启动；成功提交、失败补偿由
         :meth:`commit_finalization` / :meth:`_abort_finalization` 负责。
         """
+        if self._connection_cleanup_pending:
+            self._warn(
+                "仪器连接失败",
+                "上一次连接 worker 尚未完成清理；请重试关闭窗口后再连接",
+            )
+            return False
+        if self.instrument_worker is not None:
+            # 线程可能已结束但 GUI 尚未消费 QThread.finished；启动新连接前先按原
+            # 顺序收尾，不能用新 worker 覆盖仍持有端口的旧引用。
+            cleaned = self._run_cleanup_safely(
+                lambda: self._cleanup_connection_worker(self.instrument_worker),
+                "启动新连接前的旧 worker 清理异常",
+            )
+            if not cleaned:
+                self._connection_cleanup_pending = True
+                self._warn("仪器连接失败", "旧连接 worker 清理未完成，已保留资源供重试")
+                return False
         if self.has_unreleased_ports() or self._state is RunFlowState.MANUAL_CLEANUP_REQUIRED:
             self._set_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
             self._warn(
@@ -2063,8 +2096,15 @@ class ApplicationCoordinator:
             worker.start()
         except Exception as failure:  # noqa: BLE001 - worker 无法启动必须回到界面并补偿事务
             if worker is not None:
-                self._cleanup_connection_worker(worker)
-            self.instrument_worker = None
+                cleaned = self._run_cleanup_safely(
+                    lambda: self._cleanup_connection_worker(worker),
+                    "启动失败后的连接清理异常",
+                )
+                # 线程结束绑定已失效；失败时保留 worker 与业务 cleanup，由停止/
+                # 关窗入口重试，不能用异常中断最终化事务补偿。
+                if not cleaned:
+                    self._connection_cleanup_pending = True
+                    self._log("启动失败后连接资源未完成清理，保留 worker 供停止重试")
             self._log(f"无法启动仪器连接: {failure}")
             self._warn("仪器连接失败", f"无法启动仪器连接: {failure}")
             return False
@@ -2371,7 +2411,8 @@ class ApplicationCoordinator:
         顺序固定为：收管 unreleased port → 取走并关闭未提交 handoff → unbind →
         清引用/cleanup → deleteLater。未报告业务终态的 FINALIZING 事务按失败处理；
         已提交或已补偿状态只做资源清理。返回 ``False`` 时线程仍未退出，调用方必须
-        保留 binding 与 worker 引用供重试。
+        保留 binding 与 worker 引用供重试。cleanup 抛错时同样保留 worker 与 cleanup，
+        但生命周期绑定已经失效，后续停止/关窗入口可以安全重试。
         """
         if worker is not self.instrument_worker:
             return True
@@ -2385,17 +2426,24 @@ class ApplicationCoordinator:
             self._close_and_record(port)
         if report_unreported and self._state is RunFlowState.FINALIZING:
             self._abort_finalization("连接线程结束但未报告终态")
-        cleanup, self._connection_cleanup = self._connection_cleanup, None
-        lifecycle, self._connection_thread_lifecycle = self._connection_thread_lifecycle, None
+        cleanup = self._connection_cleanup
+        lifecycle = self._connection_thread_lifecycle
+        cleaned = False
         try:
             if cleanup is not None:
                 cleanup()
+            cleaned = True
         finally:
             if lifecycle is not None:
                 lifecycle.disconnect()
-            self.instrument_worker = None
-            if isinstance(worker, QObject):
-                worker.deleteLater()
+            if not cleaned:
+                self._connection_cleanup_pending = True
+        self._connection_cleanup_pending = False
+        self._connection_cleanup = None
+        self._connection_thread_lifecycle = None
+        self.instrument_worker = None
+        if isinstance(worker, QObject):
+            worker.deleteLater()
         return True
 
     def _adopt_worker_port(self, worker) -> bool:

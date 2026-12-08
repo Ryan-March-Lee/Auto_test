@@ -505,6 +505,12 @@ class _RecordingWorker:
     def isRunning(self):
         return False
 
+    def stop(self):
+        pass
+
+    def wait(self, _timeout_ms):
+        return True
+
 
 def _prepared_run(repository=None):
     repository = repository or _RunRepository()
@@ -550,6 +556,120 @@ class ConnectionWorkerStartFailureTests(unittest.TestCase):
         self.assertIsNone(coordinator._connection_cleanup)
         self.assertIsNone(coordinator._connection_thread_lifecycle)
         self.assertEqual(cleanups, ["cleanup"])
+
+    def test_invalid_binding_cleanup_is_rejected_before_start(self):
+        worker = _RecordingWorker(_prepared_run())
+        coordinator = _coordinator(instrument_worker_factory=lambda _run: worker)
+        coordinator._set_state(RunFlowState.FINALIZING)
+
+        self.assertFalse(coordinator._start_connection_worker(
+            _prepared_run(), lambda _worker: object()
+        ))
+
+        self.assertFalse(worker.started)
+        self.assertIsNone(coordinator.instrument_worker)
+        self.assertIsNone(coordinator._connection_cleanup)
+        self.assertIsNone(coordinator._connection_thread_lifecycle)
+        self.assertTrue(any("cleanup" in message for _title, message in coordinator.warnings))
+
+    def test_thread_binding_failure_uses_the_same_worker_cleanup(self):
+        worker = _RecordingWorker(_prepared_run())
+        coordinator = _coordinator(instrument_worker_factory=lambda _run: worker)
+        coordinator._set_state(RunFlowState.FINALIZING)
+
+        with patch(
+            "presentation.qt.application_coordinator.WorkerLifecycleCoordinator.bind",
+            side_effect=RuntimeError("thread bind failed"),
+        ):
+            self.assertFalse(coordinator._start_connection_worker(_prepared_run()))
+
+        self.assertFalse(worker.started)
+        self.assertIsNone(coordinator.instrument_worker)
+        self.assertIsNone(coordinator._connection_cleanup)
+        self.assertIsNone(coordinator._connection_thread_lifecycle)
+
+    def test_reconnect_entries_keep_the_committed_run_after_start_failure(self):
+        for entry in ("connect_instruments", "_start_reconnect"):
+            with self.subTest(entry=entry):
+                run = _prepared_run()
+                worker = _RecordingWorker(run)
+
+                def fail_start():
+                    raise RuntimeError("start failed")
+
+                worker.start = fail_start
+                coordinator = _coordinator(instrument_worker_factory=lambda _run: worker)
+                coordinator.prepared_run = run
+                coordinator._set_state(RunFlowState.RECONNECT_REQUIRED)
+
+                started = getattr(coordinator, entry)(lambda _worker: lambda: None)
+
+                self.assertFalse(started)
+                self.assertIs(coordinator.prepared_run, run)
+                self.assertIsNone(coordinator._pending_run)
+                self.assertIsNone(coordinator.instrument_worker)
+                self.assertIsNone(coordinator._connection_cleanup)
+                self.assertIsNone(coordinator._connection_thread_lifecycle)
+                self.assertFalse(coordinator._reconnecting)
+                self.assertEqual(coordinator.state, RunFlowState.RECONNECT_REQUIRED)
+
+    def test_cleanup_failure_keeps_resources_for_retry_without_masking_start_failure(self):
+        for error_type in (RuntimeError, OSError):
+            with self.subTest(cleanup_error=error_type.__name__):
+                worker = _RecordingWorker(_prepared_run())
+                cleanup_calls = []
+
+                def fail_start():
+                    raise RuntimeError("start failed")
+
+                def flaky_cleanup():
+                    cleanup_calls.append("cleanup")
+                    if len(cleanup_calls) == 1:
+                        raise error_type("cleanup failed")
+
+                worker.start = fail_start
+                coordinator = _coordinator(instrument_worker_factory=lambda _run: worker)
+                coordinator._set_state(RunFlowState.FINALIZING)
+
+                self.assertFalse(coordinator._start_connection_worker(
+                    _prepared_run(), lambda _worker: flaky_cleanup
+                ))
+
+                self.assertIs(coordinator.instrument_worker, worker)
+                self.assertTrue(coordinator._connection_cleanup_pending)
+                self.assertIsNotNone(coordinator._connection_cleanup)
+                self.assertIsNotNone(coordinator._connection_thread_lifecycle)
+                self.assertIsNone(coordinator._connection_thread_lifecycle.thread_signal)
+                self.assertTrue(any("start failed" in message for _title, message in coordinator.warnings))
+                self.assertTrue(any("cleanup failed" in message for message in coordinator.messages))
+
+                # 失败资源未被新连接覆盖；停止入口重试成功后才允许释放。
+                self.assertFalse(coordinator._start_connection_worker(_prepared_run()))
+                self.assertIs(coordinator.instrument_worker, worker)
+                self.assertTrue(coordinator.stop_instrument_worker(5000))
+                self.assertEqual(cleanup_calls, ["cleanup", "cleanup"])
+                self.assertIsNone(coordinator.instrument_worker)
+                self.assertFalse(coordinator._connection_cleanup_pending)
+                self.assertIsNone(coordinator._connection_cleanup)
+                self.assertIsNone(coordinator._connection_thread_lifecycle)
+
+    def test_new_connection_cleans_a_finished_worker_before_replacing_it(self):
+        old_worker = _RecordingWorker(_prepared_run())
+        new_worker = _RecordingWorker(_prepared_run())
+        cleanups = []
+        workers = iter((new_worker,))
+        coordinator = _coordinator(instrument_worker_factory=lambda _run: next(workers))
+        coordinator.instrument_worker = old_worker
+        coordinator._connection_cleanup = lambda: cleanups.append("old cleanup")
+
+        self.assertTrue(coordinator._start_connection_worker(
+            _prepared_run(), lambda _worker: lambda: cleanups.append("new cleanup")
+        ))
+
+        self.assertEqual(cleanups, ["old cleanup"])
+        self.assertIs(coordinator.instrument_worker, new_worker)
+        self.assertTrue(new_worker.started)
+        self.assertFalse(coordinator._connection_cleanup_pending)
 
 
 class FinalizationTransactionTests(unittest.TestCase):
@@ -633,6 +753,68 @@ class FinalizationTransactionTests(unittest.TestCase):
         self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
         self.assertTrue(coordinator.has_unreleased_ports())
         self.assertIsNone(coordinator._pending_run)
+
+    def test_connection_start_failure_compensates_pending_run_without_committing(self):
+        coordinator = self._finalization_coordinator()
+        repository = _RunRepository()
+        prepared = _prepared_run(repository)
+        coordinator.save_configuration = MagicMock(return_value=True)
+
+        def fail_bind(_worker):
+            raise RuntimeError("bind failed")
+
+        with patch(
+            "presentation.qt.application_coordinator.prepare_configuration",
+            return_value=prepared,
+        ):
+            self.assertFalse(coordinator.finalize_configuration(fail_bind))
+
+        self.assertIsNone(coordinator.prepared_run)
+        self.assertIsNone(coordinator._pending_run)
+        self.assertIsNone(coordinator.instrument_worker)
+        self.assertIsNone(coordinator._connection_cleanup)
+        self.assertIsNone(coordinator._connection_thread_lifecycle)
+        self.assertEqual(repository.discarded, [RUN_ID])
+        self.assertEqual(coordinator.state, RunFlowState.CONFIGURING)
+
+    def test_cleanup_failure_still_compensates_pending_run_and_can_finish_cleanup(self):
+        coordinator = self._finalization_coordinator()
+        repository = _RunRepository()
+        prepared = _prepared_run(repository)
+        cleanup_calls = []
+
+        def fail_start():
+            raise RuntimeError("start failed")
+
+        def flaky_cleanup():
+            cleanup_calls.append("cleanup")
+            if len(cleanup_calls) == 1:
+                raise OSError("cleanup failed")
+
+        worker = _RecordingWorker(prepared)
+        worker.start = fail_start
+        coordinator._instrument_worker_factory = lambda _run: worker
+        coordinator.save_configuration = MagicMock(return_value=True)
+
+        with patch(
+            "presentation.qt.application_coordinator.prepare_configuration",
+            return_value=prepared,
+        ):
+            self.assertFalse(coordinator.finalize_configuration(lambda _worker: flaky_cleanup))
+
+        self.assertIsNone(coordinator.prepared_run)
+        self.assertIsNone(coordinator._pending_run)
+        self.assertEqual(repository.discarded, [RUN_ID])
+        self.assertEqual(coordinator.state, RunFlowState.CONFIGURING)
+        self.assertIs(coordinator.instrument_worker, worker)
+        with patch(
+            "presentation.qt.application_coordinator.prepare_configuration"
+        ) as create:
+            self.assertFalse(coordinator.finalize_configuration())
+        create.assert_not_called()
+        self.assertTrue(coordinator.stop_instrument_worker(5000))
+        self.assertIsNone(coordinator.instrument_worker)
+        self.assertEqual(cleanup_calls, ["cleanup", "cleanup"])
 
     def test_freeze_failure_after_release_requires_reconnect(self):
         coordinator = self._finalization_coordinator()

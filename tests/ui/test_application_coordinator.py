@@ -372,6 +372,36 @@ class PortCleanupContractTests(unittest.TestCase):
             any("未决仪器清理仍失败" in message for message in coordinator.messages)
         )
 
+    def test_retry_held_power_shutdown_precedes_close_and_failure_keeps_the_port(self):
+        class _HeldPort:
+            def __init__(self):
+                self.calls = []
+                self.fail_recovery = True
+
+            def retry_held_power_shutdown(self):
+                self.calls.append("retry_held")
+                if self.fail_recovery:
+                    raise RuntimeError("供电保持联锁未解除")
+
+            def close_all(self, *, close_rf=False):
+                self.calls.append(("close_all", close_rf))
+                return []
+
+        coordinator = _coordinator()
+        port = _HeldPort()
+        coordinator._remember_unreleased_port(port)
+        coordinator._set_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
+
+        self.assertFalse(coordinator.retry_unreleased_ports())
+        self.assertEqual(port.calls, ["retry_held"])
+        self.assertTrue(coordinator.has_unreleased_ports())
+        self.assertTrue(any("供电保持联锁未解除" in message for message in coordinator.messages))
+
+        port.fail_recovery = False
+        self.assertTrue(coordinator.retry_unreleased_ports())
+        self.assertEqual(port.calls, ["retry_held", "retry_held", ("close_all", True)])
+        self.assertFalse(coordinator.has_unreleased_ports())
+
     def test_stop_instrument_worker_clears_reference_only_after_stop(self):
         coordinator = _coordinator()
         worker = MagicMock()
@@ -866,8 +896,89 @@ class FinalizationTransactionTests(unittest.TestCase):
         self.assertIs(coordinator.prepared_run, prepared)
         self.assertIsNone(coordinator._pending_run)
         self.assertIs(coordinator.instrument_ctrl, port)
+        self.assertIs(coordinator.background_run, prepared)
+        self.assertFalse(coordinator._pending_run_created_here)
         self.assertIs(coordinator.state, RunFlowState.CONNECTED)
         controller.set_measurement_port.assert_called_once_with(port)
+
+    def test_late_commit_closes_the_port_and_keeps_failed_cleanup_for_retry(self):
+        coordinator = self._finalization_coordinator()
+        current_run = _prepared_run()
+        current_port = _OkPort()
+        coordinator._set_state(RunFlowState.FINALIZING)
+        coordinator._stage_pending_run(current_run, created_here=False)
+        self.assertTrue(coordinator.commit_finalization(current_port))
+        late_port = _FailingPort("RF 未确认关闭")
+
+        self.assertFalse(coordinator.commit_finalization(late_port))
+
+        self.assertIs(coordinator.prepared_run, current_run)
+        self.assertIs(coordinator.instrument_ctrl, current_port)
+        self.assertEqual(current_port.close_calls, 0)
+        self.assertEqual(late_port.close_calls, 1)
+        self.assertTrue(coordinator.has_unreleased_ports())
+        self.assertEqual(coordinator.unreleased_port_count(), 1)
+        self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+        self.assertTrue(any("迟到端口清理失败" in message for message in coordinator.messages))
+
+        late_port.errors = []
+        self.assertTrue(coordinator.retry_unreleased_ports())
+        self.assertFalse(coordinator.has_unreleased_ports())
+        self.assertIs(coordinator.state, RunFlowState.RECONNECT_REQUIRED)
+
+    def test_cancelled_connection_never_commits_a_successful_late_port(self):
+        coordinator = self._finalization_coordinator()
+        previous_run = _prepared_run()
+        repository = _RunRepository()
+        pending = _prepared_run(repository)
+        port = _OkPort()
+        coordinator.prepared_run = previous_run
+        coordinator.background_run = pending
+        coordinator._stage_pending_run(pending, created_here=True)
+        coordinator._set_state(RunFlowState.FINALIZING)
+        coordinator.connection_cancelling = True
+
+        self.assertFalse(coordinator.commit_finalization(port))
+
+        self.assertEqual(port.close_calls, 1)
+        self.assertIs(coordinator.prepared_run, previous_run)
+        self.assertIsNone(coordinator.instrument_ctrl)
+        self.assertIsNone(coordinator._pending_run)
+        self.assertFalse(coordinator._pending_run_created_here)
+        self.assertFalse(coordinator.connection_cancelling)
+        self.assertEqual(repository.discarded, [RUN_ID])
+        self.assertFalse(coordinator.has_unreleased_ports())
+        self.assertIs(coordinator.state, RunFlowState.RECONNECT_REQUIRED)
+
+    def test_pending_run_is_compensated_only_after_unreleased_port_retry_succeeds(self):
+        coordinator = self._finalization_coordinator()
+        repository = _RunRepository()
+        pending = _prepared_run(repository)
+        port = _FlakyPort()
+        self.assertTrue(port.close_all(close_rf=True))
+        worker = SimpleNamespace(unreleased_port=port, isRunning=lambda: False)
+        coordinator.instrument_worker = worker
+        coordinator.background_run = pending
+        coordinator._stage_pending_run(pending, created_here=True)
+        coordinator._set_state(RunFlowState.FINALIZING)
+
+        self.assertFalse(coordinator.fail_finalization("仪器连接失败"))
+
+        self.assertIs(coordinator._pending_run, pending)
+        self.assertTrue(coordinator._pending_run_created_here)
+        self.assertEqual(repository.discarded, [])
+        self.assertIsNone(worker.unreleased_port)
+        self.assertTrue(coordinator.has_unreleased_ports())
+        self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+
+        self.assertTrue(coordinator.retry_unreleased_ports())
+
+        self.assertEqual(repository.discarded, [RUN_ID])
+        self.assertIsNone(coordinator._pending_run)
+        self.assertFalse(coordinator._pending_run_created_here)
+        self.assertIsNone(coordinator.background_run)
+        self.assertFalse(coordinator.has_unreleased_ports())
+        self.assertIs(coordinator.state, RunFlowState.CONFIGURING)
 
     def test_failed_connection_discards_the_unstarted_pending_run(self):
         coordinator = self._finalization_coordinator()
@@ -1068,6 +1179,7 @@ class FinalizationTransactionTests(unittest.TestCase):
 
         self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
         self.assertIs(coordinator._pending_run, pending)
+        self.assertTrue(coordinator._pending_run_created_here)
         with patch(
             "presentation.qt.application_coordinator.prepare_configuration"
         ) as create:

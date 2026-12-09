@@ -19,6 +19,11 @@ from tests.support.run_flow_contract import (
     retired_run_flow_sites,
     signal_connections,
 )
+from tests.support.architecture_imports import (
+    LAYER_DEPENDENCY_IMPORT_BASELINE,
+    baseline_differences,
+    current_dependency_baseline,
+)
 from tests.test_architecture_dependencies import _worker_construction_violations
 
 
@@ -452,6 +457,18 @@ def _imported_page_modules(tree):
 
 class PresentationBoundaryTests(unittest.TestCase):
     """presentation 层与 Qt 模块的静态边界门禁。"""
+
+    def test_presentation_app_dependency_baseline_is_exact(self):
+        """PG-04 P0-1：表现层现有 app 导入只减不增，含相对/函数内导入。"""
+        actual = {"presentation -> app": current_dependency_baseline()["presentation -> app"]}
+        declared = {"presentation -> app": LAYER_DEPENDENCY_IMPORT_BASELINE["presentation -> app"]}
+        added, removed = baseline_differences(actual, declared)
+        self.assertEqual(added, [], "presentation 不得新增 app 依赖: " + "; ".join(added))
+        self.assertEqual(
+            removed,
+            [],
+            "删除表现层 app 依赖后必须同步收缩 P0-1 基线: " + "; ".join(removed),
+        )
 
     def test_new_qt_modules_do_not_import_legacy_gui(self):
         violations = []

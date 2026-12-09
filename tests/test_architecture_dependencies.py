@@ -3,6 +3,20 @@ from importlib.util import resolve_name
 import unittest
 from functools import lru_cache
 from pathlib import Path
+from unittest.mock import patch
+
+from tests.support.architecture_imports import (
+    FORBIDDEN_LAYER_DEPENDENCIES,
+    LAYER_DEPENDENCY_IMPORT_BASELINE,
+    baseline_differences,
+    current_dependency_baseline,
+    current_dependency_sites,
+    current_dynamic_import_violations,
+    dependency_import_sites,
+    dynamic_import_violations_in_tree,
+    dependency_imports_in_tree,
+    format_dependency_location_report,
+)
 
 
 ROOT = Path(__file__).parents[1]
@@ -83,7 +97,6 @@ MEASUREMENT_WORKERS = {
     "DriverMappingWorker",
     "AmplifierWorker",
 }
-
 
 @lru_cache(maxsize=None)
 def _tree(path):
@@ -319,6 +332,142 @@ def _package_root_import_violations(packages, forbidden_roots):
                     if module.split(".")[0] in forbidden_roots:
                         violations.append(f"{source_path.relative_to(ROOT)} imports {module}")
     return violations
+
+
+class LayerDependencyBaselineTests(unittest.TestCase):
+    """PG-04 P0-1：四类反向依赖按精确身份冻结，只减不增。"""
+
+    def test_layer_dependency_import_baseline_is_exact(self):
+        actual = current_dependency_baseline()
+        added, removed = baseline_differences(actual, LAYER_DEPENDENCY_IMPORT_BASELINE)
+        self.assertEqual(
+            added,
+            [],
+            "不得新增跨层依赖；请经 application 端口注入，不要扩充基线: "
+            + "; ".join(added),
+        )
+        self.assertEqual(
+            removed,
+            [],
+            "删除存量依赖后必须同步收缩 P0-1 基线: " + "; ".join(removed),
+        )
+
+    def test_scanner_covers_all_static_import_forms_and_type_checking(self):
+        path = ROOT / "application" / "nested" / "deeper" / "baseline_example.py"
+        source = (
+            "import app.cancellation as cancellation\n"
+            "from app import events\n"
+            "from app.gui_runtime import load_prepared_run as load\n"
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    from instrument.ports import MeasurementInstrumentPort\n"
+            "def nested():\n"
+            "    from . import local\n"
+            "    from ....app import invalid_beyond_top_level\n"
+        )
+        self.assertEqual(
+            dependency_imports_in_tree(ast.parse(source), path, frozenset({"app", "instrument"})),
+            {
+                "app.cancellation": {"<module>"},
+                "app.events": {"<module>"},
+                "app.gui_runtime": {"load_prepared_run"},
+                "instrument.ports": {"MeasurementInstrumentPort"},
+            },
+        )
+
+    def test_scanner_covers_literal_dynamic_imports_and_aliases(self):
+        path = ROOT / "application" / "baseline_example.py"
+        source = (
+            "import importlib as loader\n"
+            "from importlib import import_module as load\n"
+            "loader.import_module('app.events')\n"
+            "load('instrument.ports')\n"
+            "__import__('app.cancellation')\n"
+            "loader.import_module(module_name)\n"
+        )
+        self.assertEqual(
+            dependency_imports_in_tree(
+                ast.parse(source), path, frozenset({"app", "instrument"})
+            ),
+            {
+                "app.events": {"<module>"},
+                "instrument.ports": {"<module>"},
+                "app.cancellation": {"<module>"},
+            },
+        )
+
+    def test_dynamic_import_sites_keep_aliases_and_line_numbers(self):
+        path = ROOT / "application" / "baseline_example.py"
+        tree = ast.parse(
+            "import importlib as loader\n"
+            "loader.import_module('app.events')\n"
+            "__import__('app.cancellation')\n"
+        )
+        with patch("tests.support.architecture_imports._tree", return_value=tree):
+            self.assertEqual(
+                dependency_import_sites(path, frozenset({"app"})),
+                [
+                    (2, "app.events", "<module>"),
+                    (3, "app.cancellation", "<module>"),
+                ],
+            )
+
+    def test_nonliteral_dynamic_imports_are_rejected(self):
+        self.assertEqual(current_dynamic_import_violations(), [])
+        path = ROOT / "application" / "baseline_example.py"
+        source = (
+            "import importlib\n"
+            "importlib.import_module('app.' + module_name)\n"
+        )
+        tree = ast.parse(source)
+        self.assertEqual(
+            dependency_imports_in_tree(tree, path, frozenset({"app"})), {}
+        )
+        self.assertEqual(
+            dynamic_import_violations_in_tree(tree, path),
+            [(2, "importlib.import_module('app.' + module_name)")],
+        )
+
+    def test_location_report_covers_every_baseline_identity(self):
+        sites = current_dependency_sites()
+        report = format_dependency_location_report(sites)
+        for direction, entries in sites.items():
+            reconstructed = {}
+            self.assertIn(f"## {direction}", report)
+            for file, line, module, name in entries:
+                self.assertGreater(line, 0)
+                self.assertIn(f"| `{file}` | {line} | `{module}` | `{name}` |", report)
+                reconstructed.setdefault(file, {}).setdefault(module, set()).add(name)
+            self.assertEqual(reconstructed, LAYER_DEPENDENCY_IMPORT_BASELINE[direction])
+
+    def test_scanner_reports_precise_sites_without_changing_baseline_identity(self):
+        path = ROOT / "application" / "dto" / "measurement_requests.py"
+        sites = dependency_import_sites(
+            path, FORBIDDEN_LAYER_DEPENDENCIES["application -> app"][1]
+        )
+        self.assertTrue(all(line > 0 for line, _module, _name in sites))
+        self.assertEqual(
+            {(module, name) for _line, module, name in sites},
+            {
+                ("app.cancellation", "CancellationToken"),
+                ("app.events", "EventSink"),
+            },
+        )
+
+    def test_baseline_rejects_additions_and_requires_synchronous_removal(self):
+        declared = {"application -> app": {"application/example.py": {"app.events": {"EventSink"}}}}
+        unchanged = {"application -> app": {"application/example.py": {"app.events": {"EventSink"}}}}
+        reduced = {"application -> app": {}}
+        added = {"application -> app": {
+            "application/example.py": {"app.events": {"EventSink", "MessageEvent"}},
+        }}
+        self.assertEqual(baseline_differences(unchanged, declared), ([], []))
+        self.assertEqual(baseline_differences(reduced, declared), ([], [
+            "application -> app: application/example.py no longer imports app.events: ['EventSink']",
+        ]))
+        self.assertEqual(baseline_differences(added, declared), ([
+            "application -> app: application/example.py imports app.events: ['MessageEvent']",
+        ], []))
 
 
 class ProductionDependencyTests(unittest.TestCase):

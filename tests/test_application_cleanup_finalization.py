@@ -262,6 +262,13 @@ class ApplicationCleanupFinalizationTests(unittest.TestCase):
                                     getattr(raised.exception, "cleanup_record", None),
                                     service.last_cleanup_record,
                                 )
+                                self.assertIs(service.last_cleanup_record, record)
+                                self.assertFalse(service.last_cleanup_record.succeeded)
+                                # 端口返回失败记录而非抛异常时，服务保留记录本身。
+                                self.assertIsNone(service.last_cleanup_error)
+                            else:
+                                self.assertTrue(service.last_cleanup_record.succeeded)
+                                self.assertIsNone(service.last_cleanup_error)
                             facts = cleanup_facts(
                                 raised.exception,
                                 service.last_cleanup_record,

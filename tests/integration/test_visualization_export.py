@@ -238,7 +238,13 @@ class RunHistoryOnlyTests(unittest.TestCase):
                 },
             )
 
-            rows = adapter.list_results()
+            with patch.object(
+                adapter.run_history, "load", wraps=adapter.run_history.load
+            ) as load:
+                rows = adapter.list_results()
+            load.assert_called_once_with(
+                self.RUN_ID, "results/amplifier_measurement.json"
+            )
             split_id = f"run::{self.RUN_ID}::results/amplifier_measurement_1.0.json"
             with self.assertRaises(ValueError):
                 adapter.load(split_id)

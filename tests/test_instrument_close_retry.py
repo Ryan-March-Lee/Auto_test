@@ -12,19 +12,26 @@ from instrument.transport import VisaScpiTransport
 
 
 class _Resource:
-    def __init__(self, *, fail_close=False):
+    def __init__(self, *, fail_close=False, name="resource", events=None):
         self.timeout = None
         self.close_calls = 0
         self.fail_close = fail_close
+        self.name = name
+        self.events = events
 
-    def write(self, _command):
-        pass
+    def write(self, command):
+        if self.events is not None:
+            self.events.append((self.name, "write", command))
 
-    def query(self, _command):
+    def query(self, command):
+        if self.events is not None:
+            self.events.append((self.name, "query", command))
         return "OK"
 
     def close(self):
         self.close_calls += 1
+        if self.events is not None:
+            self.events.append((self.name, "close"))
         if self.fail_close:
             raise RuntimeError("VISA close failed")
 
@@ -88,6 +95,66 @@ class InstrumentCloseRetryTests(unittest.TestCase):
         self.assertEqual(adapter.close_all(close_rf=True), [])
         self.assertEqual([resource.close_calls for resource in resources], [2, 1, 1])
         self.assertIs(session.state, InstrumentState.CLEANED)
+
+    def test_adapter_close_orders_rf_power_then_resources_and_retries_only_failed_close(self):
+        events = []
+        resources = [
+            _Resource(name="signal", events=events, fail_close=True),
+            _Resource(name="spectrum", events=events),
+            _Resource(name="power", events=events),
+        ]
+        drivers = [
+            SignalGeneratorDriver(VisaScpiTransport(resources[0])),
+            ScpiSpectrumAnalyzerDriver(VisaScpiTransport(resources[1])),
+            ScpiPowerSupplyDriver(VisaScpiTransport(resources[2])),
+        ]
+        session = ManagedInstrumentSession(*drivers, power_channels=("CH1", "CH2"))
+        adapter = PortMeasurementAdapter(session)
+        session.validate()
+        session.connect()
+        session.prepare(frequency_hz=1e9, bandwidth_hz=1e6)
+        session.set_rf_enabled(True)
+        session.mark_powered(channels=("CH1", "CH2"))
+        events.clear()
+
+        errors = adapter.close_all(close_rf=True)
+
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(session.state, InstrumentState.STOPPING)
+        self.assertEqual(events[0], ("signal", "write", "OUTP:STAT OFF"))
+        power_off = [
+            index for index, event in enumerate(events)
+            if event == ("power", "write", ":OUTPut CH2,OFF")
+            or event == ("power", "write", ":OUTPut CH1,OFF")
+        ]
+        resource_close = [
+            index for index, event in enumerate(events) if event[1] == "close"
+        ]
+        self.assertEqual(len(power_off), 2)
+        self.assertEqual(
+            {events[index] for index in power_off},
+            {("power", "write", ":OUTPut CH1,OFF"),
+             ("power", "write", ":OUTPut CH2,OFF")},
+        )
+        self.assertLess(events.index(("signal", "write", "OUTP:STAT OFF")), min(power_off))
+        self.assertLess(max(power_off), min(resource_close))
+        self.assertEqual(
+            [events[index] for index in resource_close],
+            [("spectrum", "close"), ("power", "close"), ("signal", "close")],
+        )
+        write_count = sum(event[1] == "write" for event in events)
+
+        resources[0].fail_close = False
+        self.assertEqual(adapter.close_all(close_rf=True), [])
+        self.assertEqual(events[-1], ("signal", "close"))
+        self.assertEqual(
+            sum(event[1] == "write" for event in events),
+            write_count,
+            "重试不得重复 RF 或电源命令",
+        )
+        self.assertEqual(len(events), write_count + 4, "重试只补做失败的资源关闭")
+        self.assertIs(session.state, InstrumentState.CLEANED)
+        self.assertEqual([resource.close_calls for resource in resources], [2, 1, 1])
 
     def test_unknown_rf_state_with_disconnected_source_is_not_released(self):
         class UnknownSource:

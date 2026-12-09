@@ -47,6 +47,7 @@ from application.ports.gui_data_service import (
     ResultFileDto,
 )
 from application.ports.run_history import (
+    RESULT_TYPE_AMPLIFIER,
     RunHistoryRepository,
     result_type_for_result,
 )
@@ -344,6 +345,15 @@ class ResultQueryAdapter:
             for entry in entries:
                 expected = measurement_type_for_result_type(entry.result_type)
                 if expected is None:
+                    continue
+                name = Path(entry.result_id).name
+                if (
+                    entry.result_type == RESULT_TYPE_AMPLIFIER
+                    and name.startswith(f"{RESULT_TYPE_AMPLIFIER}_")
+                ):
+                    # 主功放逐频拆分明细采用固定 schema，不是正式测量结果。历史列表
+                    # 无需先完整读取、校验路径与摘要再丢弃它们；正式结果读取入口仍
+                    # 会拒绝这些文件，兼容分支这里只优化列表，不改变仓储的校验契约。
                     continue
                 result_id = _encode_run_result_id(run.run_id, entry.result_id)
                 try:

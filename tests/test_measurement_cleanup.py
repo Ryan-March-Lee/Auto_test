@@ -182,6 +182,67 @@ class MeasurementCleanupTests(unittest.TestCase):
             finish_local_action(lambda: None, check_cancelled=check)
         self.assertIs(raised.exception, cancellation)
 
+    def test_cancellation_during_failed_local_cleanup_keeps_its_identity(self):
+        cancellation = MeasurementCancelled(CancellationMode.STOP, "用户停止")
+        cleanup_error = RuntimeError("rf off failed")
+
+        def fail_cleanup():
+            raise cleanup_error
+
+        checks = 0
+
+        def check_cancelled():
+            nonlocal checks
+            checks += 1
+            if checks == 2:
+                raise cancellation
+
+        with self.assertRaises(MeasurementCancelled) as raised:
+            finish_local_action(
+                fail_cleanup,
+                check_cancelled=check_cancelled,
+                label="RF 关闭",
+            )
+
+        self.assertIs(raised.exception, cancellation)
+        self.assertIs(raised.exception.__cause__, cleanup_error)
+        self.assertIs(raised.exception.cleanup_error, cleanup_error)
+        self.assertEqual(
+            raised.exception.cleanup_failures,
+            (("RF 关闭", cleanup_error),),
+        )
+        facts = cleanup_facts(raised.exception, None)
+        self.assertEqual(facts.state.value, "failed")
+        self.assertEqual(facts.errors, ("rf off failed",))
+
+    def test_cleanup_record_failures_alone_are_failed_and_keep_action_evidence(self):
+        rf_error = RuntimeError("rf off failed")
+        resource_error = RuntimeError("close failed")
+        record = CleanupRecord(
+            CleanupStepStatus.PERFORMED,
+            CleanupStepStatus.PERFORMED,
+            CleanupStepStatus.PERFORMED,
+            failures=(
+                FailureRecord("rf_output", rf_error),
+                FailureRecord("resources", resource_error),
+            ),
+        )
+
+        self.assertFalse(record.succeeded)
+        self.assertEqual(record.errors, ("rf off failed", "close failed"))
+        self.assertEqual(
+            record.to_dict()["failures"],
+            [
+                {"action": "rf_output", "message": "rf off failed"},
+                {"action": "resources", "message": "close failed"},
+            ],
+        )
+        with self.assertRaises(SafetyCleanupError) as raised:
+            finish_cleanup(lambda: record)
+        self.assertIs(raised.exception.record, record)
+        self.assertIn("rf_output: rf off failed", str(raised.exception))
+        self.assertIn("resources: close failed", str(raised.exception))
+
     def test_secondary_failure_is_attached_without_replacing_primary(self):
         primary = MeasurementCancelled(CancellationMode.STOP, "用户停止")
         secondary = RuntimeError("partial registry down")

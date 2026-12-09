@@ -26,6 +26,7 @@ from instrument.ports import (
     SIGNAL_MEASUREMENT_CAPABILITIES,
     InstrumentCapabilityError,
     MeasurementInstrumentPort,
+    require_measurement_capabilities,
 )
 from instrument.safety import InstrumentSafetyError
 from tests.contract_doubles import amplifier_inputs
@@ -156,6 +157,60 @@ def _inst_ctrl_capability(node):
 
 
 class MeasurementInstrumentPortTests(unittest.TestCase):
+    def test_capability_sets_are_a_literal_public_contract(self):
+        signal = (
+            "set_frequency",
+            "set_power",
+            "set_center_frequency",
+            "set_span",
+            "rf_output_on",
+            "rf_output_off",
+            "measure_power_with_average",
+        )
+        driver = (
+            "setup_driver_amplifier_power",
+            "power_on_driver",
+            "power_off_driver",
+        )
+        dut = (
+            "setup_dut_power",
+            "power_on_sequence",
+            "power_off_sequence",
+            "read_voltage",
+            "read_current",
+        )
+
+        self.assertEqual(SIGNAL_MEASUREMENT_CAPABILITIES, signal)
+        self.assertEqual(DRIVER_POWER_CAPABILITIES, driver)
+        self.assertEqual(DUT_POWER_CAPABILITIES, dut)
+        self.assertEqual(CableLossService.required_capabilities(CABLE_LOSS_CONFIG), signal)
+        self.assertEqual(
+            DriverPowerMappingService.required_capabilities(DRIVER_MAPPING_CONFIG),
+            signal + driver,
+        )
+        self.assertEqual(
+            AmplifierMeasurementService.required_capabilities(AMPLIFIER_CONFIG),
+            signal + dut,
+        )
+        self.assertEqual(
+            AmplifierMeasurementService.required_capabilities(
+                replace(AMPLIFIER_CONFIG, driver_enabled=True)
+            ),
+            signal + dut + driver,
+        )
+
+    def test_capability_validation_returns_the_same_instrument(self):
+        instrument = _FullInstrument()
+
+        validated = require_measurement_capabilities(
+            instrument,
+            requirement="contract-test",
+            capabilities=SIGNAL_MEASUREMENT_CAPABILITIES,
+        )
+
+        self.assertIs(validated, instrument)
+        self.assertEqual(instrument.operations, [])
+
     def test_protocol_covers_every_capability_the_services_call(self):
         tree = ast.parse(SERVICES_SOURCE.read_text(encoding="utf-8-sig"))
         used = {
@@ -351,6 +406,24 @@ class ServiceCapabilityValidationTests(unittest.TestCase):
 
                     self.assertEqual(raised.exception.missing, (capability,))
                     self.assertEqual(instrument.operations, [], "能力校验不得触达硬件")
+
+    def test_services_reject_none_and_non_callable_capabilities_at_construction(self):
+        for service_type, config, capabilities in SERVICE_CASES:
+            for invalid in (None, object()):
+                with self.subTest(service=service_type.__name__, invalid=type(invalid).__name__):
+                    instrument = _FullInstrument()
+                    setattr(instrument, capabilities[0], invalid)
+
+                    with self.assertRaises(InstrumentCapabilityError) as raised:
+                        _build(service_type, instrument, config)
+
+                    self.assertEqual(raised.exception.missing, (capabilities[0],))
+                    self.assertEqual(instrument.operations, [], "能力校验不得触达硬件")
+
+            with self.subTest(service=service_type.__name__, instrument=None):
+                with self.assertRaises(InstrumentCapabilityError) as raised:
+                    _build(service_type, None, config)
+                self.assertEqual(raised.exception.missing, capabilities)
 
     def test_amplifier_requires_driver_power_only_in_driver_mode(self):
         hidden = _MissingCapabilities(_FullInstrument(), *DRIVER_POWER_CAPABILITIES)

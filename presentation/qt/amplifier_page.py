@@ -116,6 +116,7 @@ class AmplifierPage(
         self._recovery = RecoveryProgressWindow(
             self, parent_window=lambda: self.window().windowHandle(),
             request_stop=self.stop_measurement,
+            run_id_provider=lambda: self.controller.active_run_id if self.controller else None,
         )
         self.root = self.build_ui()
 

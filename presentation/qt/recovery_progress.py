@@ -66,10 +66,13 @@ class RecoveryProgressAdapter(QObject):
 class RecoveryProgressWindow(QObject):
     changed = Signal()
 
-    def __init__(self, owner, *, parent_window, request_stop):
+    def __init__(self, owner, *, parent_window, request_stop, run_id_provider):
         super().__init__(owner)
+        if not callable(run_id_provider):
+            raise TypeError("run_id_provider 必须可调用")
         self._parent_window = parent_window
         self._request_stop = request_stop
+        self._run_id_provider = run_id_provider
         self._engine = None
         self._window = None
         self._event = None
@@ -136,6 +139,11 @@ class RecoveryProgressWindow(QObject):
             return
         status = state.status
         if status not in (MeasurementStatus.RUNNING, MeasurementStatus.STOPPING):
+            return
+        # controller 负责 worker 绑定身份过滤；恢复窗再校验当前活动 run，
+        # 防止已排队的旧事件（包括 recovered）改写新运行的快照。
+        active_run_id = self._run_id_provider()
+        if active_run_id is None or event.run_id != active_run_id:
             return
         if event.phase == "recovered":
             self.clear()
@@ -205,6 +213,7 @@ class RecoveryProgressWindow(QObject):
         self._stopping = False
         self.changed.emit()
         if self._adapter is not None:
+            self._adapter.accept(None)
             self._adapter.changed.emit()
 
     def close(self) -> None:

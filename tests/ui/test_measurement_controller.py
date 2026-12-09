@@ -462,6 +462,7 @@ class MeasurementControllerTests(unittest.TestCase):
         controller.signals.recovery_progress.connect(recoveries.append)
         command = MeasurementCommand("config.json", _PREPARED_RUN)
         self.assertTrue(controller.start_amplifier(command))
+        self.assertEqual(controller.active_run_id, command.prepared_run.run_id)
         worker = self.workers[-1]
         stale_exit, = worker.finished.slots
         stale_error, = worker.signals.error.slots
@@ -472,6 +473,7 @@ class MeasurementControllerTests(unittest.TestCase):
         worker.signals.recovery_progress.emit(event)
 
         self.assertEqual(controller.state.status, MeasurementStatus.COMPLETED)
+        self.assertIsNone(controller.active_run_id)
         self.assertTrue(controller.is_busy)
         self.assertFalse(controller.start_amplifier(command))
         with self.assertRaises(RuntimeError):

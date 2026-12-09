@@ -33,11 +33,12 @@ class RecoveryProgressWindowTests(unittest.TestCase):
         self.owner.deleteLater()
         flush_deferred_deletes()
 
-    def recovery(self, *, parent_window=None):
+    def recovery(self, *, parent_window=None, run_id_provider=None):
         return RecoveryProgressWindow(
             self.owner,
             parent_window=parent_window if parent_window is not None else lambda: self.parent.windowHandle(),
             request_stop=lambda: self.stops.append(True),
+            run_id_provider=run_id_provider if run_id_provider is not None else lambda: "run-1",
         )
 
     @staticmethod
@@ -64,9 +65,9 @@ class RecoveryProgressWindowTests(unittest.TestCase):
         recovery.clear()
         self.assertFalse(window.isVisible())
         self.assertEqual((recovery.phaseText, recovery.done, recovery.total), ("", 0, 0))
-        recovery.receive(self.event("scanning", run_id="run-2", done=2, total=3), self.running())
+        recovery.receive(self.event("scanning", run_id="run-1", done=2, total=3), self.running())
         self.assertIs(recovery.window, window)
-        self.assertEqual(adapter.run_id, "run-2")
+        self.assertEqual(adapter.run_id, "run-1")
 
         changes = []
         recovery.changed.connect(lambda: changes.append(True))
@@ -85,6 +86,38 @@ class RecoveryProgressWindowTests(unittest.TestCase):
         self.assertIsNone(recovery.window)
         self.assertEqual(self.stops, [])
         self.assertFalse(window.isVisible() if shiboken6.isValid(window) else False)
+
+    def test_stale_events_cannot_replace_clear_or_recreate_the_current_snapshot(self):
+        active_run_id = ["run-1"]
+        recovery = self.recovery(run_id_provider=lambda: active_run_id[0])
+        recovery.receive(self.event("scanning", run_id="run-1"), self.running())
+        window = recovery.window
+        adapter = window.property("recovery")
+
+        recovery.receive(self.event("verifying", run_id="old-run", done=4, total=5), self.running())
+        self.assertEqual((recovery.phaseText, recovery.done, adapter.run_id), ("正在搜索电源地址", 0, "run-1"))
+
+        recovery.receive(self.event("recovered", run_id="old-run"), self.running())
+        self.assertTrue(window.isVisible())
+        self.assertIsNotNone(recovery._event)
+
+        recovery.receive(self.event("recovered", run_id="run-1"), self.running())
+        self.assertFalse(window.isVisible())
+        self.assertIsNone(recovery._event)
+        self.assertIsNone(adapter.run_id)
+
+        recovery.receive(self.event("failed", run_id="run-1"), self.running())
+        active_run_id[0] = "run-2"
+        recovery.receive(self.event("reconnecting", run_id="old-run"), self.running())
+        recovery.receive(self.event("recovered", run_id="old-run"), self.running())
+        self.assertTrue(window.isVisible())
+        self.assertEqual(recovery.phaseText, "电源恢复失败")
+
+        active_run_id[0] = None
+        recovery.receive(self.event("recovered", run_id="run-1"), self.running())
+        self.assertTrue(window.isVisible())
+        self.assertEqual(recovery.phaseText, "电源恢复失败")
+        recovery.close()
 
     def test_retry_attempt_is_visible_and_cleared_with_recovery(self):
         recovery = self.recovery()
@@ -144,10 +177,11 @@ class RecoveryProgressWindowTests(unittest.TestCase):
     def test_six_rounds_release_root_engine_adapter_and_recovery(self):
         for round_index in range(6):
             with self.subTest(round=round_index):
+                baseline = tuple(self.app.topLevelWidgets())
                 owner = QObject()
                 recovery = RecoveryProgressWindow(
                     owner, parent_window=lambda: self.parent.windowHandle(),
-                    request_stop=lambda: None,
+                    request_stop=lambda: None, run_id_provider=lambda: "run-1",
                 )
                 recovery.receive(self.event(), self.running())
                 window = recovery.window
@@ -161,11 +195,16 @@ class RecoveryProgressWindowTests(unittest.TestCase):
                 recovery.close()
                 owner.deleteLater()
                 flush_deferred_deletes()
+                self.assertTrue(wait_for_quick(lambda: not shiboken6.isValid(window)))
                 del recovery, window, adapter, owner
                 self.assertTrue(wait_for_quick(lambda: root_ref() is None))
                 self.assertIsNone(engine_ref())
                 self.assertIsNone(adapter_ref())
                 self.assertIsNone(recovery_ref())
+                remaining = tuple(self.app.topLevelWidgets())
+                self.assertEqual(
+                    [candidate for candidate in remaining if candidate not in baseline], []
+                )
 
 
 if __name__ == "__main__":

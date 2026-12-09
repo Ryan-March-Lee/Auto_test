@@ -10,7 +10,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
-from PySide6.QtCore import QObject, Property, QUrl
+from PySide6.QtCore import QObject, Property, QUrl, SignalInstance
 from PySide6.QtWidgets import QApplication
 
 from presentation.qt.quick.application_window import ApplicationWindowEngine, load_application_window
@@ -97,6 +97,8 @@ class QuickApplicationWindowTests(unittest.TestCase):
             engine, _window = load_application_window({}, source=source, fit_to_screen=False)
             engine.destroy()
             engine.destroy()
+            self.assertTrue(engine.is_destroyed)
+            self.assertIsInstance(engine.destroyed, SignalInstance)
             with self.assertRaisesRegex(RuntimeError, "已销毁"):
                 engine.load(QUrl.fromLocalFile(str(source)))
             flush_deferred_deletes()
@@ -118,11 +120,15 @@ from PySide6.QtCore import QTimer
 from PySide6.QtGui import QGuiApplication
 from presentation.qt.quick import configuration_window
 
+from shiboken6 import isValid
+
 names = []
+assembled_refs = []
 build = configuration_window.build_configuration_window
 
 def build_and_schedule_close():
     assembled = build()
+    assembled_refs.extend(assembled[:2])
     QTimer.singleShot(0, close_preview)
     return assembled
 
@@ -140,6 +146,11 @@ with patch.object(configuration_window, 'build_configuration_window', side_effec
     assert configuration_window.run_application([]) == 0, names
     assemble.assert_called_once_with()
 assert names == ['configurationWindow'], names
+assert len(assembled_refs) == 2
+engine, root = assembled_refs
+assert engine.is_destroyed
+assert not isValid(engine)
+assert not isValid(root)
 """
         completed = subprocess.run(
             [sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[2],

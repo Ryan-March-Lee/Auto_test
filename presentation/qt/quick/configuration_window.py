@@ -2,7 +2,7 @@
 
 import logging
 
-from PySide6.QtCore import QObject, Property, Signal, Slot
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, Property, Signal, Slot
 from PySide6.QtGui import QGuiApplication
 from application.configuration_view_model import ConfigurationViewModel
 
@@ -455,8 +455,13 @@ def run_application(argv):
     app.setApplicationName("PA自动测试系统")
     app.setApplicationVersion("1.0")
     app.setOrganizationName("PA Test Lab")
-    # Keep the engine and the injected adapters alive for the whole event loop.
-    engine, window, wizard = build_configuration_window()
-    window.show()
-    fit_window_to_screen(window)
-    return app.exec()
+    # 引擎和注入的适配器必须存活整个事件循环。正常关窗先由 WindowShutdown
+    # 完成业务安全停机；这里只收尾宿主所有权，不能替代业务清理。
+    engine, window, _wizard = build_configuration_window()
+    try:
+        window.show()
+        fit_window_to_screen(window)
+        return app.exec()
+    finally:
+        engine.destroy()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)

@@ -7,7 +7,7 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QObject  # noqa: E402
+from PySide6.QtCore import QObject, SignalInstance  # noqa: E402
 from shiboken6 import isValid  # noqa: E402
 from PySide6.QtQuickWidgets import QQuickWidget  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
@@ -53,7 +53,8 @@ class QuickHostTests(unittest.TestCase):
         root_ref = weakref.ref(root)
         self.host.destroy()
         self.host.destroy()
-        self.assertTrue(self.host.destroyed)
+        self.assertTrue(self.host.is_destroyed)
+        self.assertIsInstance(self.host.destroyed, SignalInstance)
         with self.assertRaisesRegex(RuntimeError, "已销毁"):
             self.host.load_component("Probe.qml", {})
         flush_deferred_deletes()

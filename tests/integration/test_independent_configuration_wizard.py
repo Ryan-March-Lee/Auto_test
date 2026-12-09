@@ -84,11 +84,12 @@ class IndependentWizardTests(unittest.TestCase):
                 self.wizard.confirmClose(True)
             self.app.processEvents()
             self.assertFalse(window.isVisible(), self.wizard.message)
-        if not self.engine.destroyed:
+        if not self.engine.is_destroyed:
             destruction = destroy_qml_window(window, self.engine, close=False)
             self.window = None
             self.engine = None
             self.wizard = None
+            del window
             destruction.assert_released()
 
     def visible_control(self, name):
@@ -667,8 +668,12 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertEqual(coordinator.configuration_snapshots.load(second.configuration_path)["test_frequencies"], [3.0])
         wizard.test.edit("freq_start", "4")
         wizard.test.edit("freq_stop", "4")
-        with patch.object(coordinator.configuration_snapshots, "save", side_effect=OSError("offline")):
+        save_error = OSError("offline")
+        with patch.object(coordinator.configuration_snapshots, "save", side_effect=save_error):
             save("Draft")
+        # 已消费的异常 traceback 会持有 QML 控件查找帧及根窗口；清理测试夹具引用，
+        # 让后续销毁断言只检测真正的宿主泄漏。
+        save_error.__traceback__ = None
         self.assertIn("当前工作配置已保存，但命名配置快照未保存", wizard.message)
         self.assertEqual(json.loads(coordinator.paths.config_file.read_text(encoding="utf-8"))["test_frequencies"], [4.0])
         self.assertFalse(wizard.editor.is_dirty())
@@ -2358,6 +2363,7 @@ class IndependentWizardTests(unittest.TestCase):
         reports = []
         for round_index in range(6):
             with self.subTest(round=round_index):
+                baseline = tuple(self.app.topLevelWindows())
                 temporary = TemporaryDirectory()
                 self.addCleanup(temporary.cleanup)
                 paths = PathService(Path(temporary.name))
@@ -2377,6 +2383,9 @@ class IndependentWizardTests(unittest.TestCase):
                 self.app.processEvents()
                 self.assertFalse(window.isVisible(), wizard.message)
                 destruction = destroy_qml_window(window, engine, close=False)
+                self.assertEqual(
+                    [candidate for candidate in self.app.topLevelWindows() if candidate not in baseline], []
+                )
                 # 引擎删除后根窗口在 C++ 侧已销毁，工作台不得再交回一个失效的包装对象。
                 self.assertIsNone(wizard.workspace.window)
                 del engine, window, wizard

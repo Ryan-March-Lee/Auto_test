@@ -28,7 +28,8 @@ class QuickHost(QQuickWidget):
         self.statusChanged.connect(self._report_load_error)
 
     @property
-    def destroyed(self):
+    def is_destroyed(self):
+        """请求销毁状态；不覆盖 QObject.destroyed 原生信号。"""
         return self._destroyed
 
     def destroy(self) -> None:

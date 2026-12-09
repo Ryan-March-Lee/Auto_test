@@ -32,7 +32,7 @@ class HistoryWindowShutdownTests(unittest.TestCase):
 
         def cleanup():
             wizard.workspace.release_sessions()
-            if not engine.destroyed:
+            if not engine.is_destroyed:
                 destroy_qml_window(window, engine)
             else:
                 flush_deferred_deletes()

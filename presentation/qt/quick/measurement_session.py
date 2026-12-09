@@ -732,6 +732,7 @@ class AmplifierSession(CalibratedSession):
         super().__init__(workspace, MeasurementKind.AMPLIFIER, "amplifier_test", "主功放测量", ALL_PANELS)
         self._recovery = RecoveryProgressWindow(
             self, parent_window=lambda: workspace.window, request_stop=self.stop,
+            run_id_provider=lambda: workspace.controller.active_run_id,
         )
 
     def _connect_controller_signals(self, controller):

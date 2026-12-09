@@ -102,6 +102,11 @@ class MeasurementController:
         return self._state
 
     @property
+    def active_run_id(self) -> str | None:
+        """当前活动测量身份；终态或启动失败后不提供旧 run 身份。"""
+        return self._active_run_id if self._state.is_active else None
+
+    @property
     def current_worker(self) -> Any:
         """当前活动 worker；仅供生命周期诊断，不转移 worker 所有权。"""
         return self._worker

@@ -127,13 +127,19 @@ class IndependentWizardTests(unittest.TestCase):
         if name == "rackBack":
             self.wait_for_page("discovery" if not self.wizard.write_block_reason() else "welcome")
 
-    def wait_for_history(self, view):
+    def wait_for_history(self, view, *, timeout_ms=15000):
         """等待真实历史线程及其后续报告定位任务结束。"""
         for _ in range(2):
-            self.assertTrue(wait_for_quick(lambda: not view.busy, 15000),
-                            (view.errorText, view.history.loaded, view._generation,
-                             view._runner._generation, view._runner._thread,
-                             None if view._runner._thread is None else view._runner._thread.isRunning()))
+            completed = wait_for_quick(lambda: not view.busy, timeout_ms)
+            if not completed:
+                loaded = view.history.loaded
+                thread = view._runner._thread
+                diagnostics = (
+                    view.errorText, None if loaded is None else loaded.result_id,
+                    view._generation, view._runner._generation, thread,
+                    None if thread is None or not isValid(thread) else thread.isRunning(),
+                )
+                self.fail(f"历史任务未在有界时间内结束：{diagnostics}")
             self.app.processEvents()
 
     def wait_for_page(self, page, timeout=3):
@@ -977,15 +983,16 @@ class IndependentWizardTests(unittest.TestCase):
 
             started = threading.Event()
             release = threading.Event()
+            self.addCleanup(release.set)
 
             def delayed_report(result_id):
                 started.set()
-                release.wait(3000)
+                release.wait(3.0)
                 return available
 
             locate.side_effect = delayed_report
             view.openReport()
-            self.assertTrue(started.wait(1000))
+            self.assertTrue(started.wait(1.0))
             workspace.navigate("cable_loss")
             release.set()
             self.wait_for_history(view)
@@ -1605,13 +1612,17 @@ class IndependentWizardTests(unittest.TestCase):
             workspace.navigate("visualization")
             view = workspace.history
             view.openPicker()
-            self.wait_for_history(view)
+            # 此用例会列出、加载并报告定位刚完成的三阶段真实归档；兼容列表逐项
+            # 读取完整 JSON、校验 manifest 和 SHA-256。Windows 离屏回归实测这些
+            # 步骤可超过 15 秒，faulthandler 确认线程仍在 JSON 读取而非死锁。
+            # 只为该重型归档管线的等待放宽到 60 秒，不跳过或弱化结果断言。
+            self.wait_for_history(view, timeout_ms=60000)
             archive = Path(completed.result_reference["archive_path"])
             self.assertEqual({row["filename"] for row in view.rows}, {Path(result.result_reference["archive_path"]).name
                              for result in (cable, mapping, completed)})
             view.select(next(i for i, row in enumerate(view.rows) if row["filename"] == archive.name))
             view.loadSelected()
-            self.wait_for_history(view)
+            self.wait_for_history(view, timeout_ms=60000)
             self.assertEqual(view.history.loaded.result.measurement_id, completed.measurement_id)
             self.visible_control("plotFrame")
             view.plot.flush_pending()
@@ -1633,7 +1644,7 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertAlmostEqual(float(rows[0]["gain"]), completed.report_rows()[0]["gain"])
             with patch("presentation.qt.quick.history_session.QDesktopServices.openUrl", return_value=True) as open_url:
                 view.openReport()
-                self.wait_for_history(view)
+                self.wait_for_history(view, timeout_ms=60000)
                 open_url.assert_called_once_with(QUrl.fromLocalFile(str(report_path)))
             # Exercise the real export service against archived simulation data.
             export_dir = coordinator.paths.project_root / "export"
@@ -1665,7 +1676,7 @@ class IndependentWizardTests(unittest.TestCase):
             with patch.object(view, "exportRequested"):
                 view.requestExport("json")
             view.acceptExport(view.exportRevision, QUrl.fromLocalFile(str(formal_target)))
-            self.wait_for_history(view)
+            self.wait_for_history(view, timeout_ms=60000)
             self.assertTrue(wait_for_quick(lambda: "受保护" in view.feedback, 15000),
                             (view.feedback, view.busy))
             self.assertIn("受保护", view.feedback)

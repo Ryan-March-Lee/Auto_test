@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QElapsedTimer, QTimer, QUrl
+from PySide6.QtCore import QTimer, QUrl
 from PySide6.QtWidgets import QApplication
 
 from application.dto import AmplifierFrequencyResult, AmplifierMeasurementResult
@@ -18,6 +18,7 @@ from application.dto.export_requests import ExportFormat, ExportOutcome
 from application.dto.run_history import ResultReportLocation, ResultReportState
 from application.ports.gui_data_service import LoadedResultDto, ResultFileDto
 from presentation.qt.quick.history_session import HistorySession
+from tests.support.background_task_controls import pump_until
 
 RESULT_ID = "run::quick::results/amplifier.json"
 
@@ -29,13 +30,7 @@ def _loaded(result_id=RESULT_ID):
 
 
 def _wait_until(predicate, timeout_ms=3000):
-    app = QApplication.instance()
-    timer = QElapsedTimer()
-    timer.start()
-    while not predicate() and timer.elapsed() < timeout_ms:
-        app.processEvents()
-        threading.Event().wait(1)
-    return predicate()
+    return pump_until(predicate, timeout_ms=timeout_ms)
 
 
 class _Query:
@@ -53,13 +48,13 @@ class _Query:
     def list_results(self):
         self.list_calls += 1
         self.list_started.set()
-        self.list_release.wait(3000)
+        self.list_release.wait(3.0)
         return list(self.rows)
 
     def load(self, result_id):
         self.load_ids.append(result_id)
         self.load_started.set()
-        self.load_release.wait(3000)
+        self.load_release.wait(3.0)
         return _loaded("wrong" if self.mismatch else result_id)
 
 
@@ -76,7 +71,7 @@ class _Reports:
         self.result_ids.append(result_id)
         self.started.set()
         if self.block:
-            self.release.wait(3000)
+            self.release.wait(3.0)
         return self.report
 
 
@@ -91,7 +86,7 @@ class _Exports:
         self.requests.append(request)
         self.started.set()
         if self.block:
-            self.release.wait(3000)
+            self.release.wait(3.0)
         return ExportOutcome(request.result_id, request.format, "amplifier.json", "out.html")
 
 
@@ -134,7 +129,7 @@ class QuickHistorySessionTests(unittest.TestCase):
         self.assertEqual(self.session.selectedIndex, 0, (self.session.rows, self.session.errorText,
                                                         self.session._generation, self.query.list_calls))
         self.session.loadSelected()
-        self.assertTrue(self.query.load_started.wait(1000), (self.session.rows, self.session.errorText))
+        self.assertTrue(self.query.load_started.wait(1.0), (self.session.rows, self.session.errorText))
         self.assertTrue(_wait_until(lambda: self.session.history.loaded is not None
                                      and self.session.reportAvailable and not self.session.busy), self.logs)
 
@@ -142,7 +137,7 @@ class QuickHistorySessionTests(unittest.TestCase):
         self.query.list_release.clear()
         self.query.load_release.clear()
         self.session.openPicker()
-        self.assertTrue(self.query.list_started.wait(1000))
+        self.assertTrue(self.query.list_started.wait(1.0))
         self.session.refresh()
         self.assertEqual(self.query.list_calls, 1)
         ticks = []
@@ -152,7 +147,7 @@ class QuickHistorySessionTests(unittest.TestCase):
         self.assertTrue(_wait_until(lambda: not self.session.busy))
         self.session.select(0)
         self.session.loadSelected()
-        self.assertTrue(self.query.load_started.wait(1000))
+        self.assertTrue(self.query.load_started.wait(1.0))
         self.session.loadSelected()
         self.assertEqual(self.query.load_ids, [RESULT_ID])
         self.query.load_release.set()
@@ -178,7 +173,7 @@ class QuickHistorySessionTests(unittest.TestCase):
         self.reports.release.clear()
         with patch("presentation.qt.quick.history_session.QDesktopServices.openUrl") as open_url:
             self.session.refresh_report()
-            self.assertTrue(self.reports.started.wait(1000))
+            self.assertTrue(self.reports.started.wait(1.0))
             self.assertEqual(self.session.reportHint, "正在定位测试报告…")
             ticks = []
             QTimer.singleShot(0, lambda: ticks.append(True))
@@ -197,7 +192,7 @@ class QuickHistorySessionTests(unittest.TestCase):
         self.reports.started.clear()
         with patch("presentation.qt.quick.history_session.QDesktopServices.openUrl", return_value=True) as open_url:
             self.session.openReport()
-            self.assertTrue(self.reports.started.wait(1000))
+            self.assertTrue(self.reports.started.wait(1.0))
             self.session.openReport()
             self.assertEqual(self.reports.result_ids, [RESULT_ID, RESULT_ID])
             current = self.session.history.show(_loaded("run::new::results/amplifier.json"))
@@ -213,7 +208,7 @@ class QuickHistorySessionTests(unittest.TestCase):
         self.reports.release.clear()
         with patch("presentation.qt.quick.history_session.QDesktopServices.openUrl", return_value=True) as open_url:
             self.session.openReport()
-            self.assertTrue(self.reports.started.wait(1000))
+            self.assertTrue(self.reports.started.wait(1.0))
             exports = _Exports()
             self.session.use_services(self._services(exports=exports))
             self.assertIs(self.session._exports, exports)
@@ -228,7 +223,7 @@ class QuickHistorySessionTests(unittest.TestCase):
         self.reports.block = True
         self.reports.started.clear()
         self.session.refresh_report()
-        self.assertTrue(self.reports.started.wait(1000))
+        self.assertTrue(self.reports.started.wait(1.0))
 
         # 离开再返回页面会在旧任务仍 busy 时请求新的状态刷新。
         self.session.cancel()
@@ -247,7 +242,7 @@ class QuickHistorySessionTests(unittest.TestCase):
         self.exports.block = True
         self.exports.started.clear()
         self.session.requestExport("report")
-        self.assertTrue(self.exports.started.wait(1000))
+        self.assertTrue(self.exports.started.wait(1.0))
         self.session.cancel()
         self.session.refresh_report()
         self.session.refresh_report()
@@ -260,7 +255,7 @@ class QuickHistorySessionTests(unittest.TestCase):
         self.exports.block = True
         self.exports.started.clear()
         self.session.requestExport("report")
-        self.assertTrue(self.exports.started.wait(1000))
+        self.assertTrue(self.exports.started.wait(1.0))
         self.session.cancel()
         self.session.refresh_report()
         self.assertTrue(self.session.close())
@@ -272,7 +267,7 @@ class QuickHistorySessionTests(unittest.TestCase):
     def test_repeated_cancellation_still_notifies_when_worker_finishes(self):
         self.query.list_release.clear()
         self.session.openPicker()
-        self.assertTrue(self.query.list_started.wait(1000))
+        self.assertTrue(self.query.list_started.wait(1.0))
         busy_notifications = []
         action_notifications = []
         self.session.busyChanged.connect(lambda: busy_notifications.append(self.session.busy))
@@ -295,7 +290,7 @@ class QuickHistorySessionTests(unittest.TestCase):
     def test_old_list_result_is_dropped_after_service_switch(self):
         self.query.list_release.clear()
         self.session.openPicker()
-        self.assertTrue(self.query.list_started.wait(1000))
+        self.assertTrue(self.query.list_started.wait(1.0))
         replacement = _Query()
         replacement.rows = [ResultFileDto(
             "run::replacement::results/amplifier.json", "replacement.json", "功放测试",
@@ -320,7 +315,7 @@ class QuickHistorySessionTests(unittest.TestCase):
         self.assertTrue(_wait_until(lambda: not self.session.busy))
         self.session.select(0)
         self.session.loadSelected()
-        self.assertTrue(self.query.load_started.wait(1000))
+        self.assertTrue(self.query.load_started.wait(1.0))
 
         self.session.cancel()
         self.query.load_release.set()
@@ -354,7 +349,7 @@ class QuickHistorySessionTests(unittest.TestCase):
         self.reports.release.clear()
         with patch("presentation.qt.quick.history_session.QDesktopServices.openUrl", return_value=True) as open_url:
             self.session.openReport()
-            self.assertTrue(self.reports.started.wait(1000))
+            self.assertTrue(self.reports.started.wait(1.0))
             new_reports = _Reports()
             self.session.use_services(self._services(reports=new_reports))
             self.assertIs(self.session._reports, new_reports)
@@ -368,7 +363,7 @@ class QuickHistorySessionTests(unittest.TestCase):
         self.exports.block = True
         self.exports.release.clear()
         self.session.requestExport("report")
-        self.assertTrue(self.exports.started.wait(1000))
+        self.assertTrue(self.exports.started.wait(1.0))
         new_exports = _Exports()
         self.session.use_services(self._services(exports=new_exports))
         self.assertIs(self.session._exports, new_exports)
@@ -387,12 +382,12 @@ class QuickHistorySessionTests(unittest.TestCase):
                 if fail:
                     def fail_export(request):
                         self.exports.started.set()
-                        self.exports.release.wait(3000)
+                        self.exports.release.wait(3.0)
                         raise OSError("disk full")
                     self.exports.execute = fail_export
                 self.session._set_feedback("当前结果提示")
                 self.session.requestExport("report")
-                self.assertTrue(self.exports.started.wait(1000))
+                self.assertTrue(self.exports.started.wait(1.0))
                 current = self.session.history.show(_loaded("run::new::results/amplifier.json"))
                 self.exports.release.set()
                 self.assertTrue(_wait_until(lambda: not self.session.busy))
@@ -428,7 +423,7 @@ class QuickHistorySessionTests(unittest.TestCase):
         self.exports.block = True
         self.exports.release.clear()
         self.session.requestExport("report")
-        self.assertTrue(self.exports.started.wait(1000))
+        self.assertTrue(self.exports.started.wait(1.0))
         request = self.exports.requests[0]
         self.assertEqual((request.result_id, request.format, request.target),
                          (RESULT_ID, ExportFormat.REPORT, None))

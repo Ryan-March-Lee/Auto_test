@@ -160,11 +160,9 @@ def _destroy_window(window) -> None:
     恰好落在 ``processEvents`` 里，Qt 正在遍历控件时销毁整棵窗口/页面树，就是一次
     ``0xC0000005``。在用例边界回收，Qt 不在调用栈上，销毁顺序是安全的。
     """
-    from PySide6.QtCore import QCoreApplication, QEvent
+    from tests.support.qt_cleanup import destroy_widgets
 
-    window.close()
-    window.deleteLater()
-    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    destroy_widgets(window)
     gc.collect()
 
 
@@ -217,6 +215,20 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         window = MainWindow(paths=self.paths, quick_configuration_wizard=False)
         self.addCleanup(_destroy_window, window)
         return window
+
+    def _release_test_ports(self, coordinator):
+        """用例结束后的模拟现场确认：只修改测试端口，不绕过生产清理入口。"""
+        for port in tuple(coordinator._unreleased_ports):
+            port.close_all = lambda *, close_rf=False: []
+        if coordinator.has_unreleased_ports():
+            self.assertTrue(coordinator.retry_unreleased_ports())
+
+    def _release_started_pending_run(self, coordinator, prepared):
+        """模拟人工确认已开始运行保留；仅释放测试中的待提交引用。"""
+        self.assertTrue(prepared.run_directory.is_dir())
+        coordinator._pending_run = None
+        coordinator._pending_run_created_here = False
+        coordinator._set_state(RunFlowState.CONFIGURING)
 
     def _scan_and_select(self, window):
         """在仪表配置页完成一次确定性的模拟查找，并勾选一台设备。
@@ -822,6 +834,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
 
         prepared = window.coordinator.prepare_pending_run()
         self.assertIsNotNone(prepared)
+        self.addCleanup(self._release_started_pending_run, window.coordinator, prepared)
         repository = RunRepository(paths=self.paths)
         baseline = repository.load_manifest(prepared.run_id)
         manifest = baseline.with_status(RunStatus.RUNNING)
@@ -841,6 +854,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         window._enter_test_mode(False)
         self._finalize_with_fake_worker(window)
         window.coordinator.instrument_worker.unreleased_port = _UnconfirmedClosePort()
+        self.addCleanup(self._release_test_ports, window.coordinator)
 
         window.on_instrument_stopped("用户取消")
 
@@ -2390,6 +2404,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertTrue(
             window.coordinator.commit_finalization(_UnconfirmedClosePort())
         )
+        self.addCleanup(self._release_test_ports, window.coordinator)
         window.on_instrument_connected()
         window._return_to_connection_page(keep_results=True)
         self.assertIs(window.view_stack.currentWidget(), window.connection_page)
@@ -3090,6 +3105,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
 
         port = _FailingPort()
         window.coordinator.instrument_ctrl = port
+        self.addCleanup(self._release_test_ports, window.coordinator)
 
         prepared = window.coordinator.prepare_pending_run()
 

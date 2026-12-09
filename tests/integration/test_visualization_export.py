@@ -1,7 +1,6 @@
 import json
 import os
 import tempfile
-import threading
 import unittest
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -75,26 +74,17 @@ def _driver_result() -> DriverPowerMappingMeasurementResult:
 
 
 def _wait_for_task(page, timeout_ms=5000):
-    from PySide6.QtCore import QElapsedTimer
-    from PySide6.QtWidgets import QApplication
-    app = QApplication.instance()
-    timer = QElapsedTimer()
-    timer.start()
-    while page._runner.busy and timer.elapsed() < timeout_ms:
-        app.processEvents()
-        threading.Event().wait(1)
-    if page._runner.busy:
+    from tests.support.background_task_controls import pump_until
+
+    if not pump_until(lambda: not page._runner.busy, timeout_ms=timeout_ms):
         raise AssertionError("历史后台任务未在有界时间内完成")
 
 
 def _destroy_page(page) -> None:
     """离屏用例结束后销毁顶层控件，避免 Qt 对象在后续用例里累积。"""
-    from PySide6.QtCore import QCoreApplication, QEvent
+    from tests.support.qt_cleanup import destroy_widgets
 
-    if not page.close():
-        raise AssertionError("可视化页拒绝关闭；请先等待后台任务完成")
-    page.deleteLater()
-    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    destroy_widgets(page)
 
 
 class VisualizationDataBoundaryTests(unittest.TestCase):

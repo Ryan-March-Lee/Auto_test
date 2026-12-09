@@ -25,7 +25,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject
+from PySide6.QtCore import QObject
 from PySide6.QtWidgets import QDialog
 
 from infrastructure.filesystem.paths import MockDataPathService, PathService
@@ -70,9 +70,9 @@ def _shared_application():
 
 
 def _destroy_window(window) -> None:
-    window.close()
-    window.deleteLater()
-    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    from tests.support.qt_cleanup import destroy_widgets
+
+    destroy_widgets(window)
     gc.collect()
 
 

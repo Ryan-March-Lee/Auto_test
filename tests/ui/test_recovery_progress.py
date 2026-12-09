@@ -9,6 +9,7 @@ os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
 import shiboken6
 from PySide6.QtCore import QObject
+from PySide6.QtQuick import QQuickWindow
 from PySide6.QtWidgets import QApplication, QWidget
 
 from presentation.qt.measurement_state import MeasurementKind, MeasurementStatus, MeasurementViewState
@@ -177,7 +178,9 @@ class RecoveryProgressWindowTests(unittest.TestCase):
     def test_six_rounds_release_root_engine_adapter_and_recovery(self):
         for round_index in range(6):
             with self.subTest(round=round_index):
-                baseline = tuple(self.app.topLevelWidgets())
+                # QQuickWindow 不在 topLevelWidgets() 中；必须使用 QGuiApplication 的
+                # 顶层窗口集合，才能发现另一个残留的 Quick 窗口。
+                baseline = tuple(self.app.topLevelWindows())
                 owner = QObject()
                 recovery = RecoveryProgressWindow(
                     owner, parent_window=lambda: self.parent.windowHandle(),
@@ -186,6 +189,7 @@ class RecoveryProgressWindowTests(unittest.TestCase):
                 recovery.receive(self.event(), self.running())
                 window = recovery.window
                 self.assertIsNotNone(window)
+                self.assertIn(window, tuple(self.app.topLevelWindows()))
                 adapter = window.property("recovery")
                 root_ref = weakref.ref(window)
                 engine_ref = weakref.ref(recovery.engine)
@@ -201,10 +205,25 @@ class RecoveryProgressWindowTests(unittest.TestCase):
                 self.assertIsNone(engine_ref())
                 self.assertIsNone(adapter_ref())
                 self.assertIsNone(recovery_ref())
-                remaining = tuple(self.app.topLevelWidgets())
+                remaining = tuple(self.app.topLevelWindows())
                 self.assertEqual(
                     [candidate for candidate in remaining if candidate not in baseline], []
                 )
+
+    def test_roundtrip_assertion_detects_an_additional_quick_window(self):
+        baseline = tuple(self.app.topLevelWindows())
+        leaked = QQuickWindow()
+        leaked.show()
+        try:
+            self.assertEqual(
+                [candidate for candidate in self.app.topLevelWindows()
+                 if candidate not in baseline],
+                [leaked],
+            )
+        finally:
+            leaked.close()
+            leaked.deleteLater()
+            flush_deferred_deletes()
 
 
 if __name__ == "__main__":

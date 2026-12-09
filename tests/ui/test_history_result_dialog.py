@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QElapsedTimer, QEvent
+from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QDialog
 from shiboken6 import isValid
 
@@ -16,19 +16,12 @@ from application.dto import AmplifierFrequencyResult, AmplifierMeasurementResult
 from application.ports.gui_data_service import LoadedResultDto, ResultFileDto
 from presentation.qt.history_result_dialog import HistoryResultDialog
 from presentation.qt.history_view_model import HistoryViewModel
-from tests.support.background_task_controls import GuiHeartbeat
+from tests.support.background_task_controls import GuiHeartbeat, pump_until
 from tests.support.qt_cleanup import destroy_widgets
 
 
 def _wait_until(predicate, timeout_ms=3000):
-    from PySide6.QtWidgets import QApplication
-    app = QApplication.instance()
-    timer = QElapsedTimer()
-    timer.start()
-    while not predicate() and timer.elapsed() < timeout_ms:
-        app.processEvents()
-        threading.Event().wait(1)
-    return predicate()
+    return pump_until(predicate, timeout_ms=timeout_ms)
 
 
 RUN_ID = "20261028T010203Z_abcdef12"
@@ -95,7 +88,7 @@ class _BlockingQuery(_Query):
         self.load_calls += 1
         self.started.set()
         try:
-            self.release.wait(3000)
+            self.release.wait(3.0)
             return super().load(result_id)
         finally:
             self.finished.set()
@@ -113,7 +106,7 @@ class _BlockingListQuery(_Query):
         self.list_calls += 1
         self.started.set()
         try:
-            self.release.wait(3000)
+            self.release.wait(3.0)
             return list(self.rows)
         finally:
             self.finished.set()
@@ -147,17 +140,52 @@ class HistoryResultDialogTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
         self.logs: list[str] = []
 
+    def _cleanup_dialog(self, dialog, query):
+        release = getattr(query, "release", None)
+        if release is not None:
+            release.set()
+        if not _wait_until(lambda: not dialog._runner.busy):
+            raise AssertionError("历史对话框测试任务未在有界时间内退出")
+        if not dialog.done(QDialog.Rejected):
+            raise AssertionError("历史对话框拒绝关闭；不得强制销毁")
+        destroy_widgets(dialog)
+        self.assertFalse(isValid(dialog))
+
     def _dialog(self, query) -> HistoryResultDialog:
         dialog = HistoryResultDialog(
             HistoryViewModel(query), log_callback=self.logs.append
         )
-        release = getattr(query, "release", None)
-        if release is not None:
-            self.addCleanup(release.set)
-        self.addCleanup(dialog._runner.shutdown)
-        self.addCleanup(destroy_widgets, dialog)
+        self.addCleanup(self._cleanup_dialog, dialog, query)
         self.assertTrue(_wait_until(lambda: not dialog._runner.busy), self.logs)
         return dialog
+
+    def test_cleanup_releases_blocked_worker_before_closing(self):
+        query = _BlockingQuery()
+        dialog = HistoryResultDialog(HistoryViewModel(query), log_callback=self.logs.append)
+        self.addCleanup(self._cleanup_dialog, dialog, query)
+        self.assertTrue(_wait_until(lambda: not dialog._runner.busy), self.logs)
+        dialog.table.setCurrentCell(0, 0)
+        dialog.accept()
+        self.assertTrue(query.started.wait(1.0), self.logs)
+        # 模拟用例在 release.set() 之前失败：清理必须先放行线程再公开关闭。
+        self._cleanup_dialog(dialog, query)
+        self.assertTrue(query.release.is_set())
+        self.assertFalse(dialog._runner.busy)
+        self.assertFalse(isValid(dialog))
+
+    def test_cleanup_preserves_dialog_when_public_close_is_refused(self):
+        query = _Query([_result_file()])
+        dialog = HistoryResultDialog(HistoryViewModel(query), log_callback=self.logs.append)
+        self.addCleanup(self._cleanup_dialog, dialog, query)
+        self.assertTrue(_wait_until(lambda: not dialog._runner.busy), self.logs)
+        with patch.object(dialog, "_shutdown", side_effect=[False, True]):
+            with self.assertRaisesRegex(AssertionError, "拒绝关闭"):
+                self._cleanup_dialog(dialog, query)
+            self.assertTrue(isValid(dialog), "拒绝关闭后必须保留窗口供重试")
+            self.assertFalse(dialog._closed)
+            self._cleanup_dialog(dialog, query)
+            self.assertTrue(dialog._closed)
+            self.assertFalse(isValid(dialog))
 
     def test_lists_results_with_type_source_and_modified_time(self):
         dialog = self._dialog(_Query([_result_file()]))
@@ -245,7 +273,7 @@ class HistoryResultDialogTests(unittest.TestCase):
         dialog = self._dialog(query)
         dialog.table.setCurrentCell(0, 0)
         dialog.accept()
-        self.assertTrue(query.started.wait(1000))
+        self.assertTrue(query.started.wait(1.0))
 
         dialog.reject()
         self.assertFalse(dialog._closed)
@@ -290,10 +318,8 @@ class HistoryResultDialogTests(unittest.TestCase):
     def test_slow_list_keeps_gui_responsive_and_submits_once(self):
         query = _BlockingListQuery()
         dialog = HistoryResultDialog(HistoryViewModel(query), log_callback=self.logs.append)
-        self.addCleanup(query.release.set)
-        self.addCleanup(dialog._runner.shutdown)
-        self.addCleanup(destroy_widgets, dialog)
-        self.assertTrue(query.started.wait(1000), self.logs)
+        self.addCleanup(self._cleanup_dialog, dialog, query)
+        self.assertTrue(query.started.wait(1.0), self.logs)
 
         self.assertTrue(dialog._busy)
         self.assertFalse(dialog.refresh_button.isEnabled())
@@ -316,7 +342,7 @@ class HistoryResultDialogTests(unittest.TestCase):
         dialog = self._dialog(query)
         dialog.table.setCurrentCell(0, 0)
         dialog.load_button.click()
-        self.assertTrue(query.started.wait(1000), self.logs)
+        self.assertTrue(query.started.wait(1.0), self.logs)
 
         self.assertFalse(dialog.refresh_button.isEnabled())
         self.assertFalse(dialog.table.isEnabled())
@@ -362,12 +388,12 @@ class HistoryResultDialogTests(unittest.TestCase):
         dialog = self._dialog(query)
         dialog.table.setCurrentCell(0, 0)
         dialog.accept()
-        self.assertTrue(query.started.wait(1000), self.logs)
+        self.assertTrue(query.started.wait(1.0), self.logs)
 
         self.assertFalse(dialog.done(QDialog.Rejected))
         self.assertFalse(dialog._closed)
         query.release.set()
-        self.assertTrue(query.finished.wait(1000), self.logs)
+        self.assertTrue(query.finished.wait(1.0), self.logs)
         self.app.processEvents()
         self.assertNotEqual(dialog.result(), QDialog.Accepted)
         self.assertIsNone(dialog.loaded_result)
@@ -379,15 +405,13 @@ class HistoryResultDialogTests(unittest.TestCase):
     def test_close_timeout_during_list_keeps_dialog_retryable(self):
         query = _BlockingListQuery()
         dialog = HistoryResultDialog(HistoryViewModel(query), log_callback=self.logs.append)
-        self.addCleanup(query.release.set)
-        self.addCleanup(dialog._runner.shutdown)
-        self.addCleanup(destroy_widgets, dialog)
-        self.assertTrue(query.started.wait(1000), self.logs)
+        self.addCleanup(self._cleanup_dialog, dialog, query)
+        self.assertTrue(query.started.wait(1.0), self.logs)
 
         self.assertFalse(dialog.close())
         self.assertFalse(dialog._closed)
         query.release.set()
-        self.assertTrue(query.finished.wait(1000), self.logs)
+        self.assertTrue(query.finished.wait(1.0), self.logs)
         self.app.processEvents()
         self.assertEqual(dialog.table.rowCount(), 0)
 
@@ -398,15 +422,16 @@ class HistoryResultDialogTests(unittest.TestCase):
     def test_destroyed_dialog_receives_no_late_load_callbacks(self):
         query = _BlockingQuery()
         dialog = HistoryResultDialog(HistoryViewModel(query), log_callback=self.logs.append)
+        self.addCleanup(self._cleanup_dialog, dialog, query)
         try:
             self.assertTrue(_wait_until(lambda: not dialog._runner.busy), self.logs)
             dialog.table.setCurrentCell(0, 0)
             dialog.accept()
-            self.assertTrue(query.started.wait(1000), self.logs)
+            self.assertTrue(query.started.wait(1.0), self.logs)
 
             # 让 worker 退出但不处理排队的成功回调，再关闭并销毁对话框。
             query.release.set()
-            self.assertTrue(query.finished.wait(1000), self.logs)
+            self.assertTrue(query.finished.wait(1.0), self.logs)
             dialog.reject()
             self.assertEqual(dialog.result(), QDialog.Rejected)
             destroy_widgets(dialog)

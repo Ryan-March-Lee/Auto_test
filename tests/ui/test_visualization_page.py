@@ -27,7 +27,6 @@ from application.dto import (
 from application.dto.export_requests import ExportFormat, ExportOutcome
 from application.dto.run_history import ResultReportLocation, ResultReportState
 from application.ports.gui_data_service import LoadedResultDto
-from PySide6.QtCore import QElapsedTimer
 from PySide6.QtWidgets import QDialog, QFrame
 from presentation.qt.history_view_model import HistoryViewModel
 from presentation.qt.realtime_plot import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS
@@ -41,14 +40,7 @@ from tests.support.qt_cleanup import destroy_widgets, flush_deferred_deletes
 
 
 def _wait_until(predicate, timeout_ms=3000):
-    from PySide6.QtWidgets import QApplication
-    app = QApplication.instance()
-    timer = QElapsedTimer()
-    timer.start()
-    while not predicate() and timer.elapsed() < timeout_ms:
-        app.processEvents()
-        threading.Event().wait(1)
-    return predicate()
+    return pump_until(predicate, timeout_ms=timeout_ms)
 
 
 RUN_ID = "20261028T010203Z_abcdef12"
@@ -705,7 +697,7 @@ class VisualizationPageTests(unittest.TestCase):
         page = self._page_with_loaded_result(export)
         ticks = []
         page.export(ExportFormat.REPORT)
-        self.assertTrue(export.controls.started.wait(1000))
+        self.assertTrue(export.controls.started.wait(1.0))
         QTimer.singleShot(0, lambda: ticks.append(True))
         self.assertTrue(_wait_until(lambda: bool(ticks)))
         self.assertIsNot(export.worker_threads[0], QThread.currentThread())
@@ -723,7 +715,7 @@ class VisualizationPageTests(unittest.TestCase):
         export = _BlockingExport()
         page = self._page_with_loaded_result(export)
         page.export(ExportFormat.REPORT)
-        self.assertTrue(export.controls.started.wait(1000))
+        self.assertTrue(export.controls.started.wait(1.0))
         page.chooser = lambda: _amplifier_dto("run::new::result.json")
         self.assertTrue(page.load_test_data())
         export.controls.unblock()

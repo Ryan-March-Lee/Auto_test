@@ -8,7 +8,7 @@ from datetime import datetime
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
-from PySide6.QtCore import QElapsedTimer, QMetaObject, QObject, QTimer
+from PySide6.QtCore import QMetaObject, QObject, QTimer
 from PySide6.QtQuickWidgets import QQuickWidget
 from PySide6.QtWidgets import QApplication, QDialog
 from shiboken6 import isValid
@@ -17,17 +17,12 @@ from application.dto import AmplifierFrequencyResult, AmplifierMeasurementResult
 from application.ports.gui_data_service import LoadedResultDto, ResultFileDto
 from presentation.qt.history_view_model import HistoryViewModel
 from presentation.qt.quick.history_results import QuickHistoryResultsDialog
+from tests.support.background_task_controls import pump_until
 from tests.support.qt_cleanup import destroy_widgets
 
 
 def _wait_until(predicate, timeout_ms=3000):
-    app = QApplication.instance()
-    timer = QElapsedTimer()
-    timer.start()
-    while not predicate() and timer.elapsed() < timeout_ms:
-        app.processEvents()
-        threading.Event().wait(1)
-    return predicate()
+    return pump_until(predicate, timeout_ms=timeout_ms)
 
 
 RESULT_ID = "run::quick-history::results/amplifier_measurement.json"
@@ -91,7 +86,7 @@ class _BlockingListQuery(_Query):
         self.list_calls += 1
         self.started.set()
         try:
-            self.release.wait(3000)
+            self.release.wait(3.0)
             return list(self.rows)
         finally:
             self.finished.set()
@@ -109,7 +104,7 @@ class _BlockingLoadQuery(_Query):
         self.loaded_ids.append(result_id)
         self.started.set()
         try:
-            self.release.wait(3000)
+            self.release.wait(3.0)
             return self._load_result()
         finally:
             self.finished.set()
@@ -133,15 +128,22 @@ class QuickHistoryResultsDialogTests(unittest.TestCase):
     def setUp(self):
         self.logs: list[str] = []
 
+    def _cleanup_dialog(self, dialog, query):
+        release = getattr(query, "release", None)
+        if release is not None:
+            release.set()
+        if not _wait_until(lambda: not dialog._runner.busy):
+            raise AssertionError("Quick 历史对话框测试任务未在有界时间内退出")
+        if not dialog.done(QDialog.Rejected):
+            raise AssertionError("Quick 历史对话框拒绝关闭；不得强制销毁")
+        destroy_widgets(dialog)
+        self.assertFalse(isValid(dialog))
+
     def _track_dialog(self, query):
         dialog = QuickHistoryResultsDialog(
             HistoryViewModel(query), log_callback=self.logs.append
         )
-        self.addCleanup(destroy_widgets, dialog)
-        self.addCleanup(dialog._runner.shutdown)
-        release = getattr(query, "release", None)
-        if release is not None:
-            self.addCleanup(release.set)
+        self.addCleanup(self._cleanup_dialog, dialog, query)
         return dialog
 
     def _dialog(self, query):
@@ -187,7 +189,7 @@ class QuickHistoryResultsDialogTests(unittest.TestCase):
     def test_slow_list_keeps_gui_responsive_and_disables_conflicting_actions(self):
         query = _BlockingListQuery()
         dialog = self._track_dialog(query)
-        self.assertTrue(query.started.wait(1000), self.logs)
+        self.assertTrue(query.started.wait(1.0), self.logs)
 
         refresh_button = self._button(dialog, "historyRefresh")
         load_button = self._button(dialog, "historyLoad")
@@ -218,7 +220,7 @@ class QuickHistoryResultsDialogTests(unittest.TestCase):
         self.assertTrue(load_button.property("enabled"))
 
         self.assertTrue(QMetaObject.invokeMethod(load_button, "click"))
-        self.assertTrue(query.started.wait(1000), self.logs)
+        self.assertTrue(query.started.wait(1.0), self.logs)
         self.assertTrue(dialog.adapter.busy)
         self.assertFalse(load_button.property("enabled"))
         self._assert_gui_responsive()
@@ -278,13 +280,13 @@ class QuickHistoryResultsDialogTests(unittest.TestCase):
         dialog = self._dialog(query)
         dialog.adapter.select(0)
         dialog._load_selected()
-        self.assertTrue(query.started.wait(1000), self.logs)
+        self.assertTrue(query.started.wait(1.0), self.logs)
 
         dialog.reject()
         self.assertFalse(dialog._closed)
         self.assertTrue(dialog._runner.busy)
         query.release.set()
-        self.assertTrue(query.finished.wait(1000), self.logs)
+        self.assertTrue(query.finished.wait(1.0), self.logs)
         self.app.processEvents()
         self.assertNotEqual(dialog.result(), QDialog.Accepted)
         self.assertIsNone(dialog.loaded_result)
@@ -298,13 +300,13 @@ class QuickHistoryResultsDialogTests(unittest.TestCase):
         dialog = self._dialog(query)
         dialog.adapter.select(0)
         dialog._load_selected()
-        self.assertTrue(query.started.wait(1000), self.logs)
+        self.assertTrue(query.started.wait(1.0), self.logs)
 
         self.assertFalse(dialog.done(QDialog.Rejected))
         self.assertFalse(dialog._closed)
         self.assertTrue(dialog._runner.busy)
         query.release.set()
-        self.assertTrue(query.finished.wait(1000), self.logs)
+        self.assertTrue(query.finished.wait(1.0), self.logs)
         self.app.processEvents()
         self.assertNotEqual(dialog.result(), QDialog.Accepted)
         self.assertIsNone(dialog.loaded_result)
@@ -318,13 +320,13 @@ class QuickHistoryResultsDialogTests(unittest.TestCase):
         dialog = self._dialog(query)
         dialog.adapter.select(0)
         dialog._load_selected()
-        self.assertTrue(query.started.wait(1000), self.logs)
+        self.assertTrue(query.started.wait(1.0), self.logs)
 
         self.assertFalse(dialog.close())
         self.assertFalse(dialog._closed)
         self.assertTrue(dialog._runner.busy)
         query.release.set()
-        self.assertTrue(query.finished.wait(1000), self.logs)
+        self.assertTrue(query.finished.wait(1.0), self.logs)
         self.app.processEvents()
         self.assertNotEqual(dialog.result(), QDialog.Accepted)
         self.assertIsNone(dialog.loaded_result)
@@ -338,17 +340,18 @@ class QuickHistoryResultsDialogTests(unittest.TestCase):
         dialog = QuickHistoryResultsDialog(
             HistoryViewModel(query), log_callback=self.logs.append
         )
+        self.addCleanup(self._cleanup_dialog, dialog, query)
         notifications = []
         try:
             self.assertTrue(_wait_until(lambda: not dialog._runner.busy), self.logs)
             dialog.adapter.select(0)
             dialog.adapter.changed.connect(lambda: notifications.append(True))
             dialog._load_selected()
-            self.assertTrue(query.started.wait(1000), self.logs)
+            self.assertTrue(query.started.wait(1.0), self.logs)
 
             # Release the worker but do not process its queued success before close.
             query.release.set()
-            self.assertTrue(query.finished.wait(1000), self.logs)
+            self.assertTrue(query.finished.wait(1.0), self.logs)
             dialog.reject()
             self.assertEqual(dialog.result(), QDialog.Rejected)
             self.assertIsNone(dialog.loaded_result)

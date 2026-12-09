@@ -1,4 +1,5 @@
 import ast
+from importlib.util import resolve_name
 import unittest
 from functools import lru_cache
 from pathlib import Path
@@ -114,6 +115,54 @@ def _called_name(node):
     if isinstance(node, ast.Attribute):
         return node.attr
     return None
+
+
+def _dotted_name(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        prefix = _dotted_name(node.value)
+        return f"{prefix}.{node.attr}" if prefix else node.attr
+    return ""
+
+
+def _method_source(path, name):
+    return next(
+        node for node in ast.walk(_tree(path))
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
+    )
+
+
+def _call_positions(method, names):
+    positions = []
+    for name in names:
+        positions.append(next(
+            node.lineno for node in ast.walk(method)
+            if isinstance(node, ast.Call) and _dotted_name(node.func) == name
+        ))
+    return positions
+
+
+def _private_double_imports(path, tree):
+    """按当前包解析导入，覆盖绝对、相对及嵌套子包的测试模块导入。"""
+    package = ".".join(path.relative_to(ROOT).with_suffix("").parts[:-1])
+    violations = []
+    for node in ast.walk(tree):
+        candidates = []
+        if isinstance(node, ast.Import):
+            candidates.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            module = resolve_name("." * node.level + (node.module or ""), package)
+            candidates.append(module)
+            candidates.extend(f"{module}.{alias.name}" for alias in node.names)
+        for candidate in candidates:
+            parts = candidate.split(".")
+            if "integration" not in parts:
+                continue
+            integration_index = parts.index("integration")
+            if any(part.startswith("test_") for part in parts[integration_index + 1:]):
+                violations.append(f"{path.relative_to(ROOT)}:{node.lineno}: {candidate}")
+    return violations
 
 
 def _worker_aliases(tree):
@@ -420,43 +469,69 @@ class ProductionDependencyTests(unittest.TestCase):
         self.assertNotIn("self.sender()", binding_source)
         self.assertNotIn("_is_current_connection_signal", binding_source)
         # 五类业务信号全部经过绑定身份过滤，message 不再绕过 lifecycle。
+        binding_handlers = next(
+            node.args[0] for node in ast.walk(_tree(MAIN_WINDOW_SOURCE.with_name("connection_worker_binding.py")))
+            if isinstance(node, ast.Call) and _dotted_name(node.func) == "WorkerLifecycleCoordinator"
+            and node.args and isinstance(node.args[0], ast.Dict)
+        )
+        handlers = {
+            key.value: _dotted_name(value) for key, value in zip(binding_handlers.keys, binding_handlers.values)
+        }
         for name in ("result", "finished", "stopped", "error", "message"):
-            self.assertIn(f'"{name}": self._on_connection_', binding_source)
+            self.assertTrue(handlers.get(name, "").startswith("self._on_connection_"))
         self.assertNotIn("worker.signals.", binding_source)
-        coordinator_source = MAIN_WINDOW_SOURCE.with_name("application_coordinator.py").read_text(encoding="utf-8")
-        self.assertIn("WorkerLifecycleCoordinator(\n                {}, self._on_connection_thread_finished", coordinator_source)
-        self.assertIn("self._connection_thread_lifecycle.bind(worker)", coordinator_source)
-        self.assertIn("cleaned = self._run_cleanup_safely(", coordinator_source)
-        self.assertIn("if self._connection_cleanup_pending:", coordinator_source)
-        cleanup_source = next(
-            ast.get_source_segment(coordinator_source, node)
-            for node in ast.walk(ast.parse(coordinator_source))
-            if isinstance(node, ast.FunctionDef) and node.name == "_cleanup_connection_worker"
+        coordinator_path = MAIN_WINDOW_SOURCE.with_name("application_coordinator.py")
+        coordinator_tree = _tree(coordinator_path)
+        lifecycle_calls = [
+            node for node in ast.walk(coordinator_tree)
+            if isinstance(node, ast.Call) and _dotted_name(node.func) == "WorkerLifecycleCoordinator"
+        ]
+        self.assertTrue(any(
+            len(node.args) > 1 and _dotted_name(node.args[1]) == "self._on_connection_thread_finished"
+            for node in lifecycle_calls
+        ))
+        self.assertIn("self._connection_thread_lifecycle.bind", {
+            _dotted_name(node.func) for node in ast.walk(coordinator_tree) if isinstance(node, ast.Call)
+        })
+        self.assertIn("self._run_cleanup_safely", {
+            _dotted_name(node.func) for node in ast.walk(coordinator_tree) if isinstance(node, ast.Call)
+        })
+        cleanup = _method_source(coordinator_path, "_cleanup_connection_worker")
+        # 只约束真实调用顺序，不锁定参数排版、局部变量名或无关文本位置。
+        ordered = _call_positions(cleanup, (
+            "self._adopt_worker_port", "take_port", "self._close_and_record",
+            "cleanup", "lifecycle.disconnect", "worker.deleteLater",
+        ))
+        self.assertEqual(ordered, sorted(ordered), "端口必须先于 Qt binding 和对象收尾")
+        cleanup_call_line = next(
+            node.lineno for node in ast.walk(cleanup)
+            if isinstance(node, ast.Call) and _dotted_name(node.func) == "cleanup"
         )
-        ordered_steps = (
-            "self._adopt_worker_port(worker)",
-            "take_port(worker)",
-            "cleanup()",
-            "lifecycle.disconnect()",
-            "self.instrument_worker = None",
-            "worker.deleteLater()",
+        cleanup_assignment_line = next(
+            node.lineno for node in ast.walk(cleanup)
+            if isinstance(node, ast.Assign) and any(
+                _dotted_name(target) == "self._connection_cleanup" for target in node.targets
+            )
         )
-        positions = [cleanup_source.index(step) for step in ordered_steps]
-        self.assertEqual(positions, sorted(positions))
         self.assertLess(
-            cleanup_source.index("cleanup()"),
-            cleanup_source.index("self._connection_cleanup = None"),
+            cleanup_call_line, cleanup_assignment_line,
             "业务 cleanup 失败时必须保留 worker 与 cleanup 供重试",
         )
-        self.assertIn("finally:", cleanup_source)
-        self.assertIn("lifecycle.disconnect()", cleanup_source)
-        stop_source = next(
-            ast.get_source_segment(coordinator_source, node)
-            for node in ast.walk(ast.parse(coordinator_source))
-            if isinstance(node, ast.FunctionDef) and node.name == "stop_instrument_worker"
-        )
-        self.assertNotIn("processEvents", stop_source, "主动停止不得先提交已排队的连接结果")
-        self.assertIn("_cleanup_connection_worker", stop_source)
+        self.assertTrue(any(
+            isinstance(node, ast.Try) and any(
+                _dotted_name(call.func) == "lifecycle.disconnect"
+                for statement in node.finalbody for call in ast.walk(statement)
+                if isinstance(call, ast.Call)
+            )
+            for node in ast.walk(cleanup)
+        ), "解绑必须位于 finally，cleanup 失败也不能留下活动 binding")
+        stop = _method_source(coordinator_path, "stop_instrument_worker")
+        self.assertNotIn("processEvents", {
+            _dotted_name(node.func) for node in ast.walk(stop) if isinstance(node, ast.Call)
+        }, "主动停止不得先提交已排队的连接结果")
+        self.assertIn("self._cleanup_connection_worker", {
+            _dotted_name(node.func) for node in ast.walk(stop) if isinstance(node, ast.Call)
+        })
         self.assertIn(
             "error_callback=lambda message: self.on_measurement_error(message)",
             source,
@@ -880,18 +955,49 @@ class ProductionDependencyTests(unittest.TestCase):
         """共享替身只能来自 tests/support，不能依赖另一接线模块的私有实现。"""
         violations = []
         for path in (ROOT / "tests" / "integration").rglob("test_*.py"):
-            for node in ast.walk(_tree(path)):
-                if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
-                    "tests.integration.test_"
-                ):
-                    violations.append(f"{path.relative_to(ROOT)}:{node.lineno}: {node.module}")
-                elif isinstance(node, ast.Import):
-                    violations.extend(
-                        f"{path.relative_to(ROOT)}:{node.lineno}: {alias.name}"
-                        for alias in node.names
-                        if alias.name.startswith("tests.integration.test_")
-                    )
+            violations.extend(_private_double_imports(path, _tree(path)))
         self.assertEqual(violations, [], "请将共享替身移到 tests/support：\n" + "\n".join(violations))
+
+    def test_cleanup_order_gate_uses_calls_not_source_formatting(self):
+        ordered = ast.parse(
+            "def cleanup(self):\n"
+            "    self.adopt()\n"
+            "    take_port(worker)\n"
+            "    cleanup()\n"
+        ).body[0]
+        reordered = ast.parse(
+            "def cleanup(self):\n"
+            "    cleanup()\n"
+            "    self.adopt ( )\n"
+            "    take_port( worker )\n"
+        ).body[0]
+        names = ("self.adopt", "take_port", "cleanup")
+        self.assertEqual(_call_positions(ordered, names), sorted(_call_positions(ordered, names)))
+        positions = _call_positions(reordered, names)
+        self.assertNotEqual(positions, sorted(positions))
+
+    def test_private_double_import_gate_resolves_all_import_forms(self):
+        path = ROOT / "tests" / "integration" / "device_discovery" / "test_gate.py"
+        forbidden = (
+            "from tests.integration.test_other import Double",
+            "import tests.integration.test_other",
+            "from .test_other import Double",
+            "from tests.integration import test_other",
+            "from . import test_other",
+            "from tests.integration.device_discovery import test_binding",
+            "from . import test_binding",
+        )
+        allowed = (
+            "from tests.support.gui_contract_doubles import Double",
+            "from ..support import Double",
+            "from tests.ui.test_gui_import import gui_dependencies_available",
+        )
+        for source in forbidden:
+            with self.subTest(source=source):
+                self.assertTrue(_private_double_imports(path, ast.parse(source)))
+        for source in allowed:
+            with self.subTest(source=source):
+                self.assertEqual(_private_double_imports(path, ast.parse(source)), [])
 
     def test_history_pages_use_the_read_only_view_model(self):
         """步骤 11：历史列表/选中/已加载状态只在只读视图模型里。"""

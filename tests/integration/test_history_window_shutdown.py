@@ -134,6 +134,10 @@ class WidgetsHistoryWindowShutdownTests(unittest.TestCase):
             if page._runner.busy:
                 self.assertTrue(page.close())
             destroy_widgets(window)
+            self.assertFalse(
+                isValid(window),
+                "Widgets 主窗口关闭后 C++ 对象仍有效；close() 不能作为销毁证明",
+            )
 
         self.addCleanup(cleanup)
         window.show()

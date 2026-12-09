@@ -15,6 +15,7 @@ os.environ.setdefault("QT_QUICK_BACKEND", "software")
 from PySide6.QtCore import QPoint, QPointF, Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QMessageBox
+from shiboken6 import isValid
 
 from infrastructure.filesystem.paths import PathService
 from presentation.qt.application_coordinator import RunFlowState
@@ -48,9 +49,17 @@ class QuickWizardTests(unittest.TestCase):
             patcher = patch.object(QMessageBox, method)
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.addCleanup(destroy_widgets, self.window)
+        self.addCleanup(self.destroy_window)
         self.window.show()
         self.app.processEvents()
+
+    def destroy_window(self):
+        window = self.window
+        destroy_widgets(window)
+        self.assertFalse(
+            isValid(window),
+            "Quick 配置主窗口关闭后 C++ 对象仍有效；close() 不能作为销毁证明",
+        )
 
     def host(self, page):
         host = page.findChild(QuickHost)

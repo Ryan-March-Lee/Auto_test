@@ -185,8 +185,12 @@ class HistoryResultDialog(QDialog):
         if dto.result_id != result_id:
             self._load_failed(generation, query, ValueError("历史加载返回了其他结果的数据"))
             return
+        # 接受对话框与取消/关窗共用有界收尾；不能绕过 done() 直接调用
+        # QDialog.accept()，否则加载成功后会留下未 shutdown 的 runner。
+        # done() 会同步发出 accepted，必须先让槽读到 DTO；超时则不得误交付。
         self.loaded_result = dto
-        super().accept()
+        if not self.done(QDialog.Accepted):
+            self.loaded_result = None
 
     def _load_failed(self, generation, query, error):
         if generation != self._generation or query is not self.history.query:
@@ -197,12 +201,14 @@ class HistoryResultDialog(QDialog):
     # -- 内部工具 -----------------------------------------------------------
 
     def _submit(self, generation, work, success, error):
-        self._runner.submit(
+        submitted = self._runner.submit(
             work,
             lambda value: self._current(generation, success, value),
             lambda exc: self._current(generation, error, exc),
             self._task_finished,
         )
+        if submitted is None:
+            self._set_busy(False)
 
     def _current(self, generation, callback, value):
         if generation == self._generation and not self._closed:
@@ -230,23 +236,26 @@ class HistoryResultDialog(QDialog):
         self._generation += 1
         return self._runner.shutdown()
 
-    def reject(self):
+    def done(self, result):
+        """有界收尾后结束对话框；超时保留窗口与任务供重试。"""
         if self._closed:
-            return
+            return True
         if not self._shutdown():
             self.log_callback("历史任务仍在运行，请稍后重试关闭")
-            return
+            return False
         self._closed = True
-        super().reject()
+        self._set_busy(False)
+        super().done(result)
+        return True
+
+    def reject(self):
+        self.done(QDialog.Rejected)
 
     def closeEvent(self, event):
-        if not self._closed:
-            if not self._shutdown():
-                self.log_callback("历史任务仍在运行，请稍后重试关闭")
-                event.ignore()
-                return
-            self._closed = True
-        super().closeEvent(event)
+        if self._closed or self.done(QDialog.Rejected):
+            event.accept()
+        else:
+            event.ignore()
 
 
 def _row_texts(row: HistoryRow) -> tuple[str, ...]:

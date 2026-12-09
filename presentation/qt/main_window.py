@@ -702,10 +702,11 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         return WindowShutdown(self.coordinator, self.measurement_controller, actions)
 
     def _release_pages_for_close(self) -> None:
-        # A page can refuse close while its bounded background task is still
-        # running.  Keep the window usable for the retry: only disable/disconnect
-        # after every page has confirmed that teardown is safe.
-        for page in self.pages.values():
+        # Visualization alone has asynchronous teardown: release it first so a
+        # timeout leaves every measurement page connected and usable for retry.
+        pages = sorted(self.pages.values(),
+                       key=lambda page: not isinstance(page, VisualizationPage))
+        for page in pages:
             if page.close() is False:
                 raise RuntimeError(f"{type(page).__name__} 拒绝关闭")
         self.centralWidget().setEnabled(False)

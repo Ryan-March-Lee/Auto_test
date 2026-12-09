@@ -91,9 +91,19 @@ ColumnLayout {
     }
     Label {
         Layout.fillWidth: true
-        visible: root.adapter.empty && !pickerError.visible
+        visible: root.adapter.empty && !root.adapter.busy && !pickerError.visible
         text: root.adapter.emptyText
         color: root.theme.text_muted
+        font.pointSize: root.theme.fontBody
+        wrapMode: Text.Wrap
+    }
+    Label {
+        objectName: "historyBusy"
+        Layout.fillWidth: true
+        visible: root.adapter.busy
+        text: qsTr("正在处理历史结果，请稍候…")
+        textFormat: Text.PlainText
+        color: root.theme.text_secondary
         font.pointSize: root.theme.fontBody
         wrapMode: Text.Wrap
     }

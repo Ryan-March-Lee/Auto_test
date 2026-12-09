@@ -6,7 +6,7 @@
 
 import ast
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from application.dto import (
@@ -15,6 +15,7 @@ from application.dto import (
     DriverMappingRawPoint,
     DriverPowerMappingMeasurementResult,
 )
+from application.dto.run_history import RunArchiveState, RunHistorySummary
 from application.ports.gui_data_service import (
     RESULT_SOURCE_RUN,
     RESULT_SOURCE_STAGE,
@@ -25,9 +26,11 @@ from presentation.qt.history_view_model import (
     HistoryRow,
     HistoryViewModel,
     LoadedHistoryResult,
+    RunHistoryRow,
     result_kind,
     result_plot_series,
 )
+from domain.run.models import RunStatus
 
 ROOT = Path(__file__).resolve().parents[2]
 VIEW_MODEL_SOURCE = ROOT / "presentation" / "qt" / "history_view_model.py"
@@ -69,6 +72,25 @@ def _row(name: str, *, run_id: str | None = RUN_ID) -> ResultFileDto:
         modified_at=datetime(2026, 10, 27, 1, 2, 3),
         run_id=run_id,
     )
+
+
+def _run_summary(run_id: str) -> RunHistorySummary:
+    return RunHistorySummary(
+        run_id=run_id,
+        created_at=datetime(2026, 10, 27, 1, 2, 3, tzinfo=timezone.utc),
+        state=RunArchiveState.USABLE,
+        run_status=RunStatus.COMPLETED,
+    )
+
+
+class _FakeRunSource:
+    def __init__(self, rows):
+        self._rows = list(rows)
+        self.list_calls = 0
+
+    def list_runs(self):
+        self.list_calls += 1
+        return tuple(self._rows)
 
 
 class _FakeQuery:
@@ -179,13 +201,26 @@ class HistoryViewModelTests(unittest.TestCase):
 
         self.assertEqual(view_model.selected.filename, "b.json")
 
+    def test_apply_rows_clears_an_invalid_explicit_selection(self):
+        view_model, _query = self._view_model([_row("a.json")])
+        view_model.apply_rows(view_model.list_rows(), selected_index=0)
+
+        view_model.apply_rows((), selected_index=0)
+
+        self.assertIsNone(view_model.selected)
+
     def test_show_rejects_a_result_with_a_different_frozen_identity(self):
         view_model, _query = self._view_model()
+        previous = view_model.show(
+            LoadedResultDto("run::r::a.json", "a.json", _amplifier_result())
+        )
+        view_model.select_frequency(1)
         loaded = LoadedResultDto("run::r::b.json", "b.json", _amplifier_result())
 
         with self.assertRaises(ValueError):
             view_model.show(loaded, expected_result_id="run::r::a.json")
-        self.assertIsNone(view_model.loaded)
+        self.assertIs(view_model.loaded, previous)
+        self.assertEqual(view_model.frequency_index, 1)
 
     def test_invalid_selection_clears_the_current_one(self):
         view_model, _query = self._view_model()
@@ -280,6 +315,24 @@ class HistoryViewModelTests(unittest.TestCase):
         self.assertEqual(query.loaded_ids, [_row("a.json").result_id])
         self.assertEqual(loaded.label, "驱动映射")
 
+    def test_load_selected_rejects_a_query_result_with_a_different_identity(self):
+        row = _row("a.json")
+        view_model, query = self._view_model(
+            [row],
+            results={
+                row.result_id: LoadedResultDto(
+                    "run::r::b.json", "b.json", _amplifier_result()
+                )
+            },
+        )
+        view_model.reload()
+        view_model.select(0)
+
+        with self.assertRaises(ValueError):
+            view_model.load_selected()
+        self.assertEqual(query.loaded_ids, [row.result_id])
+        self.assertIsNone(view_model.loaded)
+
     def test_loaded_result_keeps_the_history_identifier(self):
         """步骤 8：已加载结果必须带历史标识，动作不再靠“最新结果”找回来源。"""
         view_model, _query = self._view_model()
@@ -344,6 +397,48 @@ class HistoryViewModelTests(unittest.TestCase):
     def test_plot_series_rejects_documents(self):
         with self.assertRaises(ValueError):
             result_plot_series({"results": {}})
+
+    def test_run_rows_are_read_without_mutating_state_until_applied(self):
+        source = _FakeRunSource([_run_summary(RUN_ID)])
+        view_model = HistoryViewModel(runs=source)
+        view_model.reload_runs()
+        view_model.select_runs((0,))
+        source._rows = [_run_summary("20261028T010203Z_abcdef12")]
+
+        rows = view_model.list_run_rows()
+
+        self.assertEqual([row.run_id for row in rows], ["20261028T010203Z_abcdef12"])
+        self.assertEqual([row.run_id for row in view_model.run_rows], [RUN_ID])
+        self.assertEqual(view_model.selected_run.run_id, RUN_ID)
+        applied = view_model.apply_run_rows(iter(rows))
+        self.assertIs(applied, view_model.run_rows)
+        self.assertIsNone(view_model.selected_run)
+
+    def test_run_selection_follows_identity_when_rows_are_reordered(self):
+        second_run = "20261028T010203Z_abcdef12"
+        source = _FakeRunSource([_run_summary(RUN_ID), _run_summary(second_run)])
+        view_model = HistoryViewModel(runs=source)
+        view_model.reload_runs()
+        view_model.select_runs((1,))
+        source._rows.reverse()
+
+        rows = view_model.apply_run_rows(view_model.list_run_rows())
+
+        self.assertEqual([row.run_id for row in rows], [second_run, RUN_ID])
+        self.assertEqual(view_model.selected_run_indices, (0,))
+        self.assertEqual(view_model.selected_run_index, 0)
+        self.assertEqual(view_model.selected_run.run_id, second_run)
+
+    def test_reload_runs_keeps_the_synchronous_read_apply_behavior(self):
+        source = _FakeRunSource([_run_summary(RUN_ID)])
+        view_model = HistoryViewModel(runs=source)
+
+        rows = view_model.reload_runs()
+
+        self.assertEqual(source.list_calls, 1)
+        self.assertIs(rows, view_model.run_rows)
+        self.assertIsInstance(rows[0], RunHistoryRow)
+        self.assertEqual(rows[0].status_text, "已完成")
 
 
 class HistoryViewModelBoundaryTests(unittest.TestCase):

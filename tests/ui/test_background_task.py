@@ -57,6 +57,33 @@ class BackgroundTaskTests(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIsInstance(errors[0], ValueError)
 
+    def test_all_ordinary_exceptions_are_delivered_and_runner_can_be_reused(self):
+        runner = BackgroundTaskRunner()
+        self.addCleanup(runner.shutdown)
+
+        class ServiceFailure(Exception):
+            pass
+
+        for failure in (KeyError("missing"), ServiceFailure("service failed")):
+            with self.subTest(error=type(failure).__name__):
+                errors = []
+                values = []
+                runner.submit(
+                    lambda error=failure: (_ for _ in ()).throw(error),
+                    values.append,
+                    errors.append,
+                )
+                self.assertTrue(pump_until(lambda: not runner.busy))
+                self.assertEqual(values, [])
+                self.assertEqual(errors, [failure])
+                self.assertIsNone(runner._thread)
+                self.assertEqual(runner._callbacks, {})
+
+        values = []
+        runner.submit(lambda: "recovered", values.append)
+        self.assertTrue(pump_until(lambda: not runner.busy))
+        self.assertEqual(values, ["recovered"])
+
     def test_busy_rejects_second_submission(self):
         runner = BackgroundTaskRunner()
         self.addCleanup(runner.shutdown)

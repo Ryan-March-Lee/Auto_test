@@ -23,8 +23,9 @@ class _TaskThread(QThread):
     def run(self) -> None:
         try:
             result = self._work()
-        except (OSError, ValueError, RuntimeError, TypeError) as error:
-            # 与历史端口契约一致；其他编程错误不包装成用户提示。
+        except Exception as error:  # noqa: BLE001 - 后台任务边界须交付所有普通异常
+            # 线程是隔离边界：端口或转换器的普通失败必须交给 GUI 错误回调，
+            # 不能从 QThread.run() 逸出而丢失失败原因。BaseException 仍原样传播。
             self.failed.emit(error)
         else:
             self.succeeded.emit(result)

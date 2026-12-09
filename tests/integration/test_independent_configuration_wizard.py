@@ -936,6 +936,8 @@ class IndependentWizardTests(unittest.TestCase):
         view.select(0)
         view.loadSelected()
         self.wait_for_history(view)
+        self.assertEqual(view.history.loaded.result_id, result_ids[0],
+                         (view.errorText, view.reportHint, view._generation, view.busy))
 
     def test_history_opens_only_loaded_report_and_rechecks_missing_file(self):
         self.enter_mock_measurement()
@@ -947,7 +949,8 @@ class IndependentWizardTests(unittest.TestCase):
         path = Path(self.wizard.coordinator.paths.project_root) / "历史 报告.html"
         available = ResultReportLocation("loaded", ResultReportState.AVAILABLE, str(path))
         missing = ResultReportLocation("loaded", ResultReportState.MISSING, reason="归档报告文件缺失")
-        with (patch.object(view._reports, "report_for_result", return_value=available) as locate,
+        reports = view._reports
+        with (patch.object(reports, "report_for_result", return_value=available) as locate,
               patch("presentation.qt.quick.history_session.QDesktopServices.openUrl", return_value=True) as open_url):
             self.load_sample_history(view, ("loaded", "other"))
             view.openPicker()
@@ -959,7 +962,9 @@ class IndependentWizardTests(unittest.TestCase):
             locate.return_value = missing
             self.click("historyOpenReport")
             self.wait_for_history(view)
-            self.assertEqual([call.args for call in locate.call_args_list], [("loaded",)] * 3)
+            self.assertIs(view._reports, reports, (view.reportHint, view._generation, view.busy))
+            self.assertEqual([call.args for call in locate.call_args_list], [("loaded",)] * 3,
+                             (view.reportHint, view._generation, view.busy))
             open_url.assert_called_once_with(QUrl.fromLocalFile(str(path)))
             self.assertEqual(self.visible_control("historyFeedback").property("text"), "归档报告文件缺失")
             self.assertFalse(view.reportAvailable, (view.reportHint, view.busy))
@@ -969,6 +974,22 @@ class IndependentWizardTests(unittest.TestCase):
             workspace.navigate("visualization")
             self.wait_for_history(view)
             self.assertTrue(self.visible_control("historyOpenReport").isEnabled())
+
+            started = threading.Event()
+            release = threading.Event()
+
+            def delayed_report(result_id):
+                started.set()
+                release.wait(3000)
+                return available
+
+            locate.side_effect = delayed_report
+            view.openReport()
+            self.assertTrue(started.wait(1000))
+            workspace.navigate("cable_loss")
+            release.set()
+            self.wait_for_history(view)
+            open_url.assert_called_once_with(QUrl.fromLocalFile(str(path)))
 
     def test_history_exports_use_local_dialog_destination_and_loaded_identity(self):
         self.enter_mock_measurement()
@@ -1630,6 +1651,14 @@ class IndependentWizardTests(unittest.TestCase):
                 self.assertTrue(target.is_file(), view.feedback)
                 if suffix == "json":
                     self.assertEqual(target.read_bytes(), archive.read_bytes())
+                else:
+                    with target.open(encoding="utf-8-sig", newline="") as handle:
+                        exported_rows = list(csv.DictReader(handle))
+                    expected_rows = completed.report_rows()
+                    self.assertEqual(len(exported_rows), len(expected_rows))
+                    for exported, expected in zip(exported_rows, expected_rows):
+                        for column, value in expected.items():
+                            self.assertAlmostEqual(float(exported[column]), float(value))
             formal_target = coordinator.paths.amplifier_results_dir / "other.json"
             formal_target.parent.mkdir(parents=True, exist_ok=True)
             formal_target.write_bytes(b"formal archive")
@@ -1637,6 +1666,8 @@ class IndependentWizardTests(unittest.TestCase):
                 view.requestExport("json")
             view.acceptExport(view.exportRevision, QUrl.fromLocalFile(str(formal_target)))
             self.wait_for_history(view)
+            self.assertTrue(wait_for_quick(lambda: "受保护" in view.feedback, 15000),
+                            (view.feedback, view.busy))
             self.assertIn("受保护", view.feedback)
             self.assertEqual(formal_target.read_bytes(), b"formal archive")
             self.assertFalse(controller.is_busy)

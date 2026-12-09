@@ -451,6 +451,39 @@ class MainWindowCloseEventTests(unittest.TestCase):
         self.assertFalse(window._page_signals_connected)
 
 class MainWindowPageReleaseRetryTests(unittest.TestCase):
+    def test_visualization_timeout_does_not_disconnect_measurement_pages(self):
+        from types import MethodType, SimpleNamespace
+        from unittest.mock import Mock
+
+        from presentation.qt.main_window import MainWindow
+        from presentation.qt.visualization_page import VisualizationPage
+
+        central = Mock()
+        measurement = Mock()
+        visualization = Mock(spec=VisualizationPage)
+        visualization.close.side_effect = [False, True]
+        window = SimpleNamespace(
+            centralWidget=Mock(return_value=central),
+            pages={"cable_loss": measurement, "visualization": visualization},
+            _page_signals_connected=True,
+        )
+        window._disconnect_page_signals = Mock(
+            side_effect=lambda: setattr(window, "_page_signals_connected", False)
+        )
+        release = MethodType(MainWindow._release_pages_for_close, window)
+
+        with self.assertRaisesRegex(RuntimeError, "拒绝关闭"):
+            release()
+        measurement.close.assert_not_called()
+        central.setEnabled.assert_not_called()
+        window._disconnect_page_signals.assert_not_called()
+
+        release()
+        measurement.close.assert_called_once_with()
+        visualization.close.assert_called_with()
+        central.setEnabled.assert_called_once_with(False)
+        window._disconnect_page_signals.assert_called_once_with()
+
     def test_refused_page_close_keeps_window_enabled_and_signals_connected(self):
         from types import MethodType, SimpleNamespace
         from unittest.mock import Mock

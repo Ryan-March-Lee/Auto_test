@@ -32,7 +32,12 @@ from PySide6.QtWidgets import QDialog, QFrame
 from presentation.qt.history_view_model import HistoryViewModel
 from presentation.qt.realtime_plot import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS
 from presentation.qt.visualization_page import VisualizationPage
-from tests.support.qt_cleanup import destroy_widgets
+from tests.support.background_task_controls import (
+    BlockingTaskControls,
+    GuiHeartbeat,
+    pump_until,
+)
+from tests.support.qt_cleanup import destroy_widgets, flush_deferred_deletes
 
 
 def _wait_until(predicate, timeout_ms=3000):
@@ -128,15 +133,25 @@ class _BlockingExport(_RecordingExport):
     def __init__(self):
         super().__init__(outcome=ExportOutcome(
             RESULT_ID, ExportFormat.REPORT, "amplifier_measurement.json", "report.html"))
-        self.started = threading.Event()
-        self.release = threading.Event()
+        self.controls = BlockingTaskControls()
         self.worker_threads = []
 
     def execute(self, request):
         self.worker_threads.append(threading.current_thread())
-        self.started.set()
-        self.release.wait(3000)
+        self.controls()
         return super().execute(request)
+
+
+class _BlockingReportLocation(_RecordingReportLocation):
+    def __init__(self, report):
+        super().__init__(report)
+        self.controls = BlockingTaskControls()
+        self.worker_threads = []
+
+    def report_for_result(self, result_id):
+        self.worker_threads.append(threading.current_thread())
+        self.controls()
+        return super().report_for_result(result_id)
 
 
 class VisualizationPageTests(unittest.TestCase):
@@ -493,6 +508,165 @@ class VisualizationPageTests(unittest.TestCase):
         )
         self.assertTrue(any("已打开测试报告" in line for line in self.logs))
 
+    @patch("presentation.qt.visualization_page.QDesktopServices.openUrl", return_value=True)
+    def test_all_report_chains_run_in_background_and_reject_duplicate_clicks(self, open_url):
+        from PySide6.QtCore import QThread
+
+        report = ResultReportLocation(
+            RESULT_ID,
+            ResultReportState.AVAILABLE,
+            location="reports/amplifier_report.html",
+        )
+        service = _BlockingReportLocation(report)
+        service.controls.unblock()
+        page = self._page(chooser=lambda: _amplifier_dto(), run_history_service=service)
+
+        # 加载后刷新、页面激活、点击打开三条链都走真实 QThread。
+        for action in (page.load_test_data, page.on_activated, page.open_test_report):
+            with self.subTest(action=action.__name__):
+                service.controls = BlockingTaskControls()
+                action()
+                self.assertTrue(service.controls.wait_started(1000))
+                self.assertIsNot(service.worker_threads[-1], QThread.currentThread())
+                self.assertFalse(page.open_report_button.isEnabled())
+                self.assertFalse(page.save_as_button.isEnabled())
+                with GuiHeartbeat() as heartbeat:
+                    previous = heartbeat.ticks
+                    self.assertTrue(heartbeat.wait_for_tick(previous, timeout_ms=1000))
+                before = len(service.result_ids)
+                self.assertFalse(page.open_test_report())
+                self.assertFalse(page.on_activated())
+                self.assertEqual(len(service.result_ids), before)
+                page.on_activated()
+                service.controls.unblock()
+                self.assertTrue(pump_until(lambda: not page._runner.busy))
+
+        self.assertEqual(service.result_ids, [RESULT_ID] * 6)
+        open_url.assert_called_once()
+
+    def test_open_report_from_replaced_result_never_opens_the_old_location(self):
+        report = ResultReportLocation(
+            RESULT_ID,
+            ResultReportState.AVAILABLE,
+            location="reports/old-report.html",
+        )
+        new_result_id = "run::new::result.json"
+        new_report = ResultReportLocation(
+            new_result_id,
+            ResultReportState.AVAILABLE,
+            location="reports/new-report.html",
+        )
+        reports = {RESULT_ID: report, new_result_id: new_report}
+
+        class PerResultReports(_BlockingReportLocation):
+            def report_for_result(self, result_id):
+                self.controls()
+                self.result_ids.append(result_id)
+                return reports[result_id]
+
+        service = PerResultReports(report)
+        service.controls.unblock()
+        page = self._page_with_loaded_result(None, run_history_service=service)
+        service.controls = BlockingTaskControls()
+
+        with patch(
+            "presentation.qt.visualization_page.QDesktopServices.openUrl",
+            return_value=True,
+        ) as open_url:
+            self.assertFalse(page.open_test_report())
+            self.assertTrue(service.controls.wait_started(1000))
+            page.chooser = lambda: _amplifier_dto(new_result_id)
+            self.assertTrue(page.load_test_data())
+            # 新结果的后台刷新被旧任务占用；释放旧任务后不得打开旧报告，
+            # 但必须补做一次仅针对新结果的状态刷新。
+            service.controls.unblock()
+            self.assertTrue(pump_until(lambda: not page._runner.busy))
+            self.assertTrue(pump_until(
+                lambda: not page._report_refresh_pending
+            ))
+
+        open_url.assert_not_called()
+        self.warning_dialog.assert_not_called()
+        self.assertEqual(service.result_ids, [RESULT_ID, RESULT_ID, new_result_id])
+        self.assertTrue(page.open_report_button.isEnabled())
+        self.assertEqual(page.open_report_button.toolTip(), "打开这次运行归档的最终报告")
+
+    def test_pending_report_refresh_waits_for_export_then_stops_on_close(self):
+        report = ResultReportLocation(
+            RESULT_ID,
+            ResultReportState.AVAILABLE,
+            location="reports/amplifier_report.html",
+        )
+        service = _BlockingReportLocation(report)
+        service.controls.unblock()
+        export = _RecordingExport(outcome=ExportOutcome(
+            RESULT_ID, ExportFormat.REPORT, "amplifier.json", "report.html"
+        ))
+        page = self._page_with_loaded_result(export, run_history_service=service)
+        self.assertEqual(service.result_ids, [RESULT_ID])
+        export.execute = lambda request: (
+            export.controls(),
+            export.outcome,
+        )[1]
+        export.controls = BlockingTaskControls()
+        page.export(ExportFormat.REPORT)
+        self.assertTrue(export.controls.wait_started(1000))
+
+        page.on_activated()
+        page.on_activated()
+        self.assertEqual(service.result_ids, [RESULT_ID])
+        export.controls.unblock()
+        self.assertTrue(pump_until(lambda: not page._runner.busy))
+        self.assertEqual(service.result_ids, [RESULT_ID, RESULT_ID])
+
+        export.controls = BlockingTaskControls()
+        page.export(ExportFormat.REPORT)
+        self.assertTrue(export.controls.wait_started(1000))
+        page.on_activated()
+        self.assertFalse(page.close())
+        self.assertFalse(page._closed)
+        thread = page._runner._thread
+        export.controls.unblock()
+        self.assertTrue(pump_until(lambda: not thread.isRunning()))
+        self.assertTrue(page.close())
+        self.assertTrue(page._closed)
+        self.assertTrue(pump_until(lambda: not page._runner.busy))
+        self.assertEqual(service.result_ids, [RESULT_ID, RESULT_ID])
+
+    def test_report_close_timeout_is_retryable_and_drops_late_callbacks(self):
+        service = _BlockingReportLocation(ResultReportLocation(
+            RESULT_ID,
+            ResultReportState.AVAILABLE,
+            location="reports/amplifier_report.html",
+        ))
+        service.controls.unblock()
+        page = self._page_with_loaded_result(None, run_history_service=service)
+        service.controls = BlockingTaskControls()
+        page.open_test_report()
+        self.assertTrue(service.controls.wait_started(1000))
+
+        self.assertFalse(page.close())
+        self.assertFalse(page._closed)
+        service.controls.unblock()
+        self.assertTrue(pump_until(lambda: not page._runner._thread.isRunning()))
+        with patch(
+            "presentation.qt.visualization_page.QDesktopServices.openUrl"
+        ) as open_url:
+            self.assertTrue(page.close())
+            self.assertTrue(page._closed)
+            self.app.processEvents()
+        open_url.assert_not_called()
+        self.warning_dialog.assert_not_called()
+
+    def test_closed_page_is_actually_destroyed(self):
+        from shiboken6 import isValid
+
+        page = self._page()
+        self.assertTrue(page.close())
+        page.deleteLater()
+        flush_deferred_deletes()
+        self.assertFalse(isValid(page))
+
     def test_open_report_warns_and_disables_when_the_report_is_missing(self):
         report = ResultReportLocation(
             RESULT_ID,
@@ -531,7 +705,7 @@ class VisualizationPageTests(unittest.TestCase):
         page = self._page_with_loaded_result(export)
         ticks = []
         page.export(ExportFormat.REPORT)
-        self.assertTrue(export.started.wait(1000))
+        self.assertTrue(export.controls.started.wait(1000))
         QTimer.singleShot(0, lambda: ticks.append(True))
         self.assertTrue(_wait_until(lambda: bool(ticks)))
         self.assertIsNot(export.worker_threads[0], QThread.currentThread())
@@ -539,7 +713,7 @@ class VisualizationPageTests(unittest.TestCase):
 
         self.assertFalse(page.close())
         self.assertFalse(page._closed)
-        export.release.set()
+        export.controls.unblock()
         self.assertTrue(_wait_until(lambda: not page._runner._thread.isRunning()))
         self.assertTrue(page.close())
         self.assertTrue(page._closed)
@@ -549,10 +723,10 @@ class VisualizationPageTests(unittest.TestCase):
         export = _BlockingExport()
         page = self._page_with_loaded_result(export)
         page.export(ExportFormat.REPORT)
-        self.assertTrue(export.started.wait(1000))
+        self.assertTrue(export.controls.started.wait(1000))
         page.chooser = lambda: _amplifier_dto("run::new::result.json")
         self.assertTrue(page.load_test_data())
-        export.release.set()
+        export.controls.unblock()
         self.assertTrue(_wait_until(lambda: not page._runner.busy))
         self.information_dialog.assert_not_called()
 

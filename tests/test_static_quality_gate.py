@@ -68,6 +68,10 @@ ROOT_MODULES = ("launcher.py", "release_manifest.py")
 #   - 尽力记录：失败进入日志/阶段状态/事件，不改变原始返回值或异常。
 # hardware/、format_convert/ 与 tools/ 不属于正式测量链路。
 BROAD_CATCH_BASELINE = {
+    # 后台线程是 GUI 的隔离边界：普通异常原样交给错误回调，BaseException 不捕获。
+    "presentation/qt/background_task.py": (
+        "_TaskThread.run#1",
+    ),
     # 边界翻译 / 尽力记录（装配与运行记录）
     "app/gui_runtime.py": (
         "_close_owned_measurement_port#1",

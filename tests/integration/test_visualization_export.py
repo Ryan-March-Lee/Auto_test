@@ -91,7 +91,8 @@ def _destroy_page(page) -> None:
     """离屏用例结束后销毁顶层控件，避免 Qt 对象在后续用例里累积。"""
     from PySide6.QtCore import QCoreApplication, QEvent
 
-    page.close()
+    if not page.close():
+        raise AssertionError("可视化页拒绝关闭；请先等待后台任务完成")
     page.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 

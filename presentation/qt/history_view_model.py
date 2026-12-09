@@ -451,19 +451,23 @@ class HistoryViewModel:
         """当前历史运行列表（只读）。"""
         return self._run_rows
 
-    def reload_runs(self) -> tuple[RunHistoryRow, ...]:
-        """重新读取历史运行摘要；选中运行已不存在时清空选择。
+    def list_run_rows(
+        self, runs: RunSummarySource | None = None
+    ) -> tuple[RunHistoryRow, ...]:
+        """读取并转换运行摘要，不修改任何 GUI 状态；可由后台 worker 调用。"""
+        source = self.run_source if runs is None else runs
+        if source is None:
+            raise RuntimeError("未配置历史运行摘要来源，无法读取运行列表")
+        return tuple(RunHistoryRow.from_summary(summary) for summary in source.list_runs())
+
+    def apply_run_rows(self, rows: Iterable[RunHistoryRow]) -> tuple[RunHistoryRow, ...]:
+        """GUI 线程应用不可变运行行，并按运行标识保留仍存在的选择。
 
         选择按**运行标识**而不是旧行号保留：刷新期间运行可能被删除或重新排序，
         按索引保留会把选择悄悄挪到另一条运行上。
         """
-        if self.run_source is None:
-            raise RuntimeError("未配置历史运行摘要来源，无法读取运行列表")
         selected_ids = {row.run_id for row in self.selected_runs}
-        self._run_rows = tuple(
-            RunHistoryRow.from_summary(summary)
-            for summary in self.run_source.list_runs()
-        )
+        self._run_rows = tuple(rows)
         self._selected_run_indices = tuple(
             index
             for index, row in enumerate(self._run_rows)
@@ -473,6 +477,10 @@ class HistoryViewModel:
             self._selected_run_indices[0] if self._selected_run_indices else None
         )
         return self._run_rows
+
+    def reload_runs(self) -> tuple[RunHistoryRow, ...]:
+        """同步兼容入口：先读取运行摘要，再应用列表与按标识清理后的选择。"""
+        return self.apply_run_rows(self.list_run_rows())
 
     def reset_runs(self) -> None:
         """丢弃当前运行摘要与选中运行（运行摘要读取失败后的状态对齐）。

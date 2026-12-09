@@ -10,11 +10,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QElapsedTimer, QEvent
 from PySide6.QtWidgets import QDialog
+from shiboken6 import isValid
 
 from application.dto import AmplifierFrequencyResult, AmplifierMeasurementResult
 from application.ports.gui_data_service import LoadedResultDto, ResultFileDto
 from presentation.qt.history_result_dialog import HistoryResultDialog
 from presentation.qt.history_view_model import HistoryViewModel
+from tests.support.background_task_controls import GuiHeartbeat
 from tests.support.qt_cleanup import destroy_widgets
 
 
@@ -86,11 +88,47 @@ class _BlockingQuery(_Query):
         super().__init__([_result_file()])
         self.started = threading.Event()
         self.release = threading.Event()
+        self.finished = threading.Event()
+        self.load_calls = 0
 
     def load(self, result_id):
+        self.load_calls += 1
         self.started.set()
-        self.release.wait(3000)
-        return super().load(result_id)
+        try:
+            self.release.wait(3000)
+            return super().load(result_id)
+        finally:
+            self.finished.set()
+
+
+class _BlockingListQuery(_Query):
+    def __init__(self):
+        super().__init__([_result_file()])
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.finished = threading.Event()
+        self.list_calls = 0
+
+    def list_results(self):
+        self.list_calls += 1
+        self.started.set()
+        try:
+            self.release.wait(3000)
+            return list(self.rows)
+        finally:
+            self.finished.set()
+
+
+class _WrongIdentityQuery(_Query):
+    def load(self, result_id):
+        super().load(result_id)
+        return LoadedResultDto("run::other::result.json", "other.json", _loaded_dto().result)
+
+
+class _WrongTypeQuery(_Query):
+    def load(self, result_id):
+        super().load(result_id)
+        return {"result_id": result_id}
 
 
 class HistoryResultDialogTests(unittest.TestCase):
@@ -113,9 +151,12 @@ class HistoryResultDialogTests(unittest.TestCase):
         dialog = HistoryResultDialog(
             HistoryViewModel(query), log_callback=self.logs.append
         )
+        release = getattr(query, "release", None)
+        if release is not None:
+            self.addCleanup(release.set)
         self.addCleanup(dialog._runner.shutdown)
         self.addCleanup(destroy_widgets, dialog)
-        self.assertTrue(_wait_until(lambda: not dialog._runner.busy))
+        self.assertTrue(_wait_until(lambda: not dialog._runner.busy), self.logs)
         return dialog
 
     def test_lists_results_with_type_source_and_modified_time(self):
@@ -156,6 +197,23 @@ class HistoryResultDialogTests(unittest.TestCase):
         self.assertEqual(dialog.result(), QDialog.Accepted)
         self.assertIsNotNone(dialog.loaded_result)
         self.assertEqual(dialog.loaded_result.result_id, RESULT_ID)
+        self.assertEqual(query.loaded_ids, [RESULT_ID])
+
+    def test_accepted_signal_observes_the_loaded_result(self):
+        query = _Query([_result_file()])
+        dialog = self._dialog(query)
+        dialog.table.setCurrentCell(0, 0)
+        observed = []
+        dialog.accepted.connect(
+            lambda: observed.append(dialog.loaded_result)
+        )
+
+        dialog.accept()
+        self.assertTrue(_wait_until(lambda: dialog.result() == QDialog.Accepted))
+
+        self.assertEqual(len(observed), 1)
+        self.assertIs(observed[0], dialog.loaded_result)
+        self.assertEqual(observed[0].result_id, RESULT_ID)
         self.assertEqual(query.loaded_ids, [RESULT_ID])
 
     def test_accept_without_a_selection_warns_and_stays_open(self):
@@ -228,6 +286,144 @@ class HistoryResultDialogTests(unittest.TestCase):
 
         self.assertEqual(dialog.table.rowCount(), 2)
         self.assertEqual(dialog.table.item(1, 0).text(), "second.json")
+
+    def test_slow_list_keeps_gui_responsive_and_submits_once(self):
+        query = _BlockingListQuery()
+        dialog = HistoryResultDialog(HistoryViewModel(query), log_callback=self.logs.append)
+        self.addCleanup(query.release.set)
+        self.addCleanup(dialog._runner.shutdown)
+        self.addCleanup(destroy_widgets, dialog)
+        self.assertTrue(query.started.wait(1000), self.logs)
+
+        self.assertTrue(dialog._busy)
+        self.assertFalse(dialog.refresh_button.isEnabled())
+        self.assertFalse(dialog.table.isEnabled())
+        self.assertFalse(dialog.load_button.isEnabled())
+        with GuiHeartbeat() as heartbeat:
+            previous = heartbeat.ticks
+            self.assertTrue(heartbeat.wait_for_tick(previous), self.logs)
+        dialog.refresh()
+        self.assertEqual(query.list_calls, 1)
+
+        query.release.set()
+        self.assertTrue(_wait_until(lambda: not dialog._runner.busy), self.logs)
+        self.assertEqual(dialog.table.rowCount(), 1)
+        self.assertTrue(dialog.refresh_button.isEnabled())
+        self.assertTrue(dialog.table.isEnabled())
+
+    def test_slow_load_disables_actions_and_duplicate_clicks_submit_once(self):
+        query = _BlockingQuery()
+        dialog = self._dialog(query)
+        dialog.table.setCurrentCell(0, 0)
+        dialog.load_button.click()
+        self.assertTrue(query.started.wait(1000), self.logs)
+
+        self.assertFalse(dialog.refresh_button.isEnabled())
+        self.assertFalse(dialog.table.isEnabled())
+        self.assertFalse(dialog.load_button.isEnabled())
+        with GuiHeartbeat() as heartbeat:
+            previous = heartbeat.ticks
+            self.assertTrue(heartbeat.wait_for_tick(previous), self.logs)
+        dialog.accept()
+        dialog.refresh()
+        dialog.load_button.click()
+        self.assertEqual(query.load_calls, 1)
+
+        query.release.set()
+        self.assertTrue(_wait_until(lambda: dialog.result() == QDialog.Accepted), self.logs)
+        self.assertEqual(query.loaded_ids, [RESULT_ID])
+        self.assertEqual(dialog.loaded_result.result_id, RESULT_ID)
+        self.assertFalse(dialog._runner.busy)
+        self.assertTrue(dialog._runner._shutdown)
+
+    def test_mismatched_loaded_identity_keeps_dialog_open(self):
+        dialog = self._dialog(_WrongIdentityQuery([_result_file()]))
+        dialog.table.setCurrentCell(0, 0)
+        dialog.accept()
+        self.assertTrue(_wait_until(lambda: not dialog._runner.busy), self.logs)
+
+        self.assertNotEqual(dialog.result(), QDialog.Accepted)
+        self.assertIsNone(dialog.loaded_result)
+        self.assertIn("其他结果", self.warning_dialog.call_args.args[2])
+        self.assertTrue(dialog.load_button.isEnabled())
+
+    def test_non_dto_load_result_keeps_dialog_open(self):
+        dialog = self._dialog(_WrongTypeQuery([_result_file()]))
+        dialog.table.setCurrentCell(0, 0)
+        dialog.accept()
+        self.assertTrue(_wait_until(lambda: not dialog._runner.busy), self.logs)
+
+        self.assertNotEqual(dialog.result(), QDialog.Accepted)
+        self.assertIsNone(dialog.loaded_result)
+        self.assertIn("LoadedResultDto", self.warning_dialog.call_args.args[2])
+
+    def test_done_timeout_keeps_dialog_retryable_and_drops_late_load(self):
+        query = _BlockingQuery()
+        dialog = self._dialog(query)
+        dialog.table.setCurrentCell(0, 0)
+        dialog.accept()
+        self.assertTrue(query.started.wait(1000), self.logs)
+
+        self.assertFalse(dialog.done(QDialog.Rejected))
+        self.assertFalse(dialog._closed)
+        query.release.set()
+        self.assertTrue(query.finished.wait(1000), self.logs)
+        self.app.processEvents()
+        self.assertNotEqual(dialog.result(), QDialog.Accepted)
+        self.assertIsNone(dialog.loaded_result)
+
+        self.assertTrue(dialog.done(QDialog.Rejected))
+        self.assertEqual(dialog.result(), QDialog.Rejected)
+        self.assertTrue(dialog._closed)
+
+    def test_close_timeout_during_list_keeps_dialog_retryable(self):
+        query = _BlockingListQuery()
+        dialog = HistoryResultDialog(HistoryViewModel(query), log_callback=self.logs.append)
+        self.addCleanup(query.release.set)
+        self.addCleanup(dialog._runner.shutdown)
+        self.addCleanup(destroy_widgets, dialog)
+        self.assertTrue(query.started.wait(1000), self.logs)
+
+        self.assertFalse(dialog.close())
+        self.assertFalse(dialog._closed)
+        query.release.set()
+        self.assertTrue(query.finished.wait(1000), self.logs)
+        self.app.processEvents()
+        self.assertEqual(dialog.table.rowCount(), 0)
+
+        self.assertTrue(dialog.close())
+        self.assertEqual(dialog.result(), QDialog.Rejected)
+        self.assertEqual(dialog.table.rowCount(), 0)
+
+    def test_destroyed_dialog_receives_no_late_load_callbacks(self):
+        query = _BlockingQuery()
+        dialog = HistoryResultDialog(HistoryViewModel(query), log_callback=self.logs.append)
+        try:
+            self.assertTrue(_wait_until(lambda: not dialog._runner.busy), self.logs)
+            dialog.table.setCurrentCell(0, 0)
+            dialog.accept()
+            self.assertTrue(query.started.wait(1000), self.logs)
+
+            # 让 worker 退出但不处理排队的成功回调，再关闭并销毁对话框。
+            query.release.set()
+            self.assertTrue(query.finished.wait(1000), self.logs)
+            dialog.reject()
+            self.assertEqual(dialog.result(), QDialog.Rejected)
+            destroy_widgets(dialog)
+            self.assertFalse(isValid(dialog))
+            count = len(self.logs)
+            self.app.processEvents()
+            self.assertIsNone(dialog.loaded_result)
+            self.assertEqual(len(self.logs), count)
+            # C++ 控件必须已销毁；PySide 包装对象可由信号关系继续持有，
+            # 不作为控件泄漏判断依据。
+            self.assertFalse(isValid(dialog))
+        finally:
+            query.release.set()
+            if dialog is not None:
+                if dialog._runner.busy:
+                    dialog._runner.shutdown()
+                destroy_widgets(dialog)
 
 
 if __name__ == "__main__":

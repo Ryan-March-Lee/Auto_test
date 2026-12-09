@@ -4,12 +4,13 @@ import os
 import threading
 import unittest
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QElapsedTimer, QTimer
+from PySide6.QtCore import QElapsedTimer, QTimer, QUrl
 from PySide6.QtWidgets import QApplication
 
 from application.dto import AmplifierFrequencyResult, AmplifierMeasurementResult
@@ -66,11 +67,13 @@ class _Reports:
     def __init__(self):
         self.report = ResultReportLocation(RESULT_ID, ResultReportState.AVAILABLE,
                                            location="reports/report.html")
+        self.result_ids = []
         self.started = threading.Event()
         self.release = threading.Event()
         self.block = False
 
     def report_for_result(self, result_id):
+        self.result_ids.append(result_id)
         self.started.set()
         if self.block:
             self.release.wait(3000)
@@ -90,6 +93,11 @@ class _Exports:
         if self.block:
             self.release.wait(3000)
         return ExportOutcome(request.result_id, request.format, "amplifier.json", "out.html")
+
+
+class _EqualButDistinctExports(_Exports):
+    def __eq__(self, other):
+        return True
 
 
 class _EqualButDistinctQuery(_Query):
@@ -128,7 +136,7 @@ class QuickHistorySessionTests(unittest.TestCase):
         self.session.loadSelected()
         self.assertTrue(self.query.load_started.wait(1000), (self.session.rows, self.session.errorText))
         self.assertTrue(_wait_until(lambda: self.session.history.loaded is not None
-                                     and not self.session.busy), self.logs)
+                                     and self.session.reportAvailable and not self.session.busy), self.logs)
 
     def test_slow_list_and_load_do_not_block_gui_and_reject_duplicate_clicks(self):
         self.query.list_release.clear()
@@ -159,6 +167,167 @@ class QuickHistorySessionTests(unittest.TestCase):
         query.load_release.set()
         self.session.use_services(self._services(results=query))
         self.assertIs(self.session.history.query, query)
+
+        exports = _EqualButDistinctExports()
+        self.session.use_services(self._services(exports=exports))
+        self.assertIs(self.session._exports, exports)
+
+    def test_slow_report_refresh_keeps_gui_responsive_without_opening_url(self):
+        self.session.history.show(_loaded())
+        self.reports.block = True
+        self.reports.release.clear()
+        with patch("presentation.qt.quick.history_session.QDesktopServices.openUrl") as open_url:
+            self.session.refresh_report()
+            self.assertTrue(self.reports.started.wait(1000))
+            self.assertEqual(self.session.reportHint, "正在定位测试报告…")
+            ticks = []
+            QTimer.singleShot(0, lambda: ticks.append(True))
+            self.assertTrue(_wait_until(lambda: bool(ticks)))
+            self.reports.release.set()
+            self.assertTrue(_wait_until(lambda: not self.session.busy))
+        self.assertEqual(self.reports.result_ids, [RESULT_ID])
+        self.assertTrue(self.session.reportAvailable)
+        self.assertEqual(self.session.reportHint, "打开归档报告")
+        open_url.assert_not_called()
+
+    def test_report_for_previous_loaded_result_does_not_open_after_loaded_identity_changes(self):
+        self._load()
+        self.reports.block = True
+        self.reports.release.clear()
+        self.reports.started.clear()
+        with patch("presentation.qt.quick.history_session.QDesktopServices.openUrl", return_value=True) as open_url:
+            self.session.openReport()
+            self.assertTrue(self.reports.started.wait(1000))
+            self.session.openReport()
+            self.assertEqual(self.reports.result_ids, [RESULT_ID, RESULT_ID])
+            current = self.session.history.show(_loaded("run::new::results/amplifier.json"))
+            self.reports.release.set()
+            self.assertTrue(_wait_until(lambda: not self.session.busy))
+        self.assertIs(self.session.history.loaded, current)
+        open_url.assert_not_called()
+        self.assertNotIn("已请求系统打开", self.session.feedback)
+
+    def test_export_only_service_change_invalidates_an_inflight_report(self):
+        self._load()
+        self.reports.block = True
+        self.reports.release.clear()
+        with patch("presentation.qt.quick.history_session.QDesktopServices.openUrl", return_value=True) as open_url:
+            self.session.openReport()
+            self.assertTrue(self.reports.started.wait(1000))
+            exports = _Exports()
+            self.session.use_services(self._services(exports=exports))
+            self.assertIs(self.session._exports, exports)
+            self.assertIs(self.session._reports, self.reports)
+            self.assertIs(self.session.history.query, self.query)
+            self.reports.release.set()
+            self.assertTrue(_wait_until(lambda: not self.session.busy))
+        open_url.assert_not_called()
+
+    def test_report_refresh_requested_while_cancelled_task_is_busy_runs_after_finish(self):
+        previous = self.session.history.show(_loaded())
+        self.reports.block = True
+        self.reports.started.clear()
+        self.session.refresh_report()
+        self.assertTrue(self.reports.started.wait(1000))
+
+        # 离开再返回页面会在旧任务仍 busy 时请求新的状态刷新。
+        self.session.cancel()
+        self.session.refresh_report()
+        self.assertEqual(self.reports.result_ids, [RESULT_ID])
+        self.reports.release.set()
+        self.assertTrue(_wait_until(
+            lambda: not self.session.busy and self.session.reportAvailable
+        ))
+        self.assertEqual(self.reports.result_ids, [RESULT_ID, RESULT_ID])
+        self.assertIs(self.session.history.loaded, previous)
+        self.assertEqual(self.session.reportHint, "打开归档报告")
+
+    def test_pending_report_refresh_is_coalesced_and_closed_session_never_resubmits(self):
+        self._load()
+        self.exports.block = True
+        self.exports.started.clear()
+        self.session.requestExport("report")
+        self.assertTrue(self.exports.started.wait(1000))
+        self.session.cancel()
+        self.session.refresh_report()
+        self.session.refresh_report()
+        self.exports.release.set()
+        self.assertTrue(_wait_until(
+            lambda: not self.session.busy and self.session.reportAvailable
+        ))
+        self.assertEqual(self.reports.result_ids, [RESULT_ID, RESULT_ID])
+
+        self.exports.block = True
+        self.exports.started.clear()
+        self.session.requestExport("report")
+        self.assertTrue(self.exports.started.wait(1000))
+        self.session.cancel()
+        self.session.refresh_report()
+        self.assertTrue(self.session.close())
+        self.exports.release.set()
+        self.assertTrue(_wait_until(lambda: not self.session.busy))
+        self.assertEqual(self.reports.result_ids, [RESULT_ID, RESULT_ID])
+        self.assertTrue(self.session._closed)
+
+    def test_repeated_cancellation_still_notifies_when_worker_finishes(self):
+        self.query.list_release.clear()
+        self.session.openPicker()
+        self.assertTrue(self.query.list_started.wait(1000))
+        busy_notifications = []
+        action_notifications = []
+        self.session.busyChanged.connect(lambda: busy_notifications.append(self.session.busy))
+        self.session.actionsChanged.connect(lambda: action_notifications.append(self.session.actionsEnabled))
+
+        self.session.cancel()
+        self.session.cancel()
+        busy_count = len(busy_notifications)
+        action_count = len(action_notifications)
+        self.query.list_release.set()
+
+        self.assertTrue(_wait_until(lambda: not self.session.busy))
+        self.assertEqual(len(busy_notifications), busy_count + 1)
+        self.assertEqual(len(action_notifications), action_count + 1)
+        self.assertIs(busy_notifications[-1], False)
+        self.assertIs(action_notifications[-1], True)
+        self.assertEqual(self.session.rows, [])
+        self.assertIsNone(self.session.history.selected)
+
+    def test_old_list_result_is_dropped_after_service_switch(self):
+        self.query.list_release.clear()
+        self.session.openPicker()
+        self.assertTrue(self.query.list_started.wait(1000))
+        replacement = _Query()
+        replacement.rows = [ResultFileDto(
+            "run::replacement::results/amplifier.json", "replacement.json", "功放测试",
+            datetime(2026, 12, 9), run_id="replacement")]
+        replacement.list_release.set()
+        replacement.load_release.set()
+
+        self.session.use_services(self._services(results=replacement))
+        self.query.list_release.set()
+        self.assertTrue(_wait_until(lambda: not self.session.busy))
+
+        self.assertIs(self.session.history.query, replacement)
+        self.assertEqual(self.session.rows, [])
+        self.session.openPicker()
+        self.assertTrue(_wait_until(lambda: not self.session.busy))
+        self.assertEqual([row["filename"] for row in self.session.rows], ["replacement.json"])
+
+    def test_cancelled_load_does_not_refresh_the_previous_result_report(self):
+        previous = self.session.history.show(_loaded())
+        self.query.load_release.clear()
+        self.session.openPicker()
+        self.assertTrue(_wait_until(lambda: not self.session.busy))
+        self.session.select(0)
+        self.session.loadSelected()
+        self.assertTrue(self.query.load_started.wait(1000))
+
+        self.session.cancel()
+        self.query.load_release.set()
+        self.assertTrue(_wait_until(lambda: not self.session.busy))
+
+        self.assertFalse(self.reports.started.is_set())
+        self.assertIs(self.session.history.loaded, previous)
 
     def test_loaded_result_identity_is_checked_before_plot_state_is_applied(self):
         self.query.mismatch = True
@@ -206,6 +375,53 @@ class QuickHistorySessionTests(unittest.TestCase):
         self.exports.release.set()
         self.assertTrue(_wait_until(lambda: not self.session.busy))
         self.assertNotIn("已另存", self.session.feedback)
+
+    def test_export_success_and_failure_feedback_are_dropped_after_loaded_identity_changes(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                self._load()
+                self.exports.started.clear()
+                self.logs.clear()
+                self.exports.block = True
+                self.exports.release.clear()
+                if fail:
+                    def fail_export(request):
+                        self.exports.started.set()
+                        self.exports.release.wait(3000)
+                        raise OSError("disk full")
+                    self.exports.execute = fail_export
+                self.session._set_feedback("当前结果提示")
+                self.session.requestExport("report")
+                self.assertTrue(self.exports.started.wait(1000))
+                current = self.session.history.show(_loaded("run::new::results/amplifier.json"))
+                self.exports.release.set()
+                self.assertTrue(_wait_until(lambda: not self.session.busy))
+                self.assertIs(self.session.history.loaded, current)
+                self.assertEqual(self.session.feedback, "当前结果提示")
+                self.assertEqual(self.logs, ["当前结果提示"])
+                self.exports = _Exports()
+                self.session.use_services(self._services(exports=self.exports))
+                self.exports.block = False
+                self.exports.release.set()
+
+    def test_export_outcome_must_match_the_frozen_request(self):
+        self._load()
+        self.exports.execute = lambda request: ExportOutcome("other", request.format, "amplifier.json", "out.html")
+        self.session.requestExport("report")
+        self.assertTrue(_wait_until(lambda: not self.session.busy))
+        self.assertIn("其他结果或格式", self.session.feedback)
+        self.assertNotIn("已另存", self.session.feedback)
+
+    def test_export_dialog_accept_rejects_loaded_identity_changed_while_picker_was_open(self):
+        self._load()
+        with patch("presentation.qt.quick.history_session.QStandardPaths.writableLocation",
+                   return_value=str(Path.home())):
+            self.session.requestExport("csv")
+        revision = self.session.exportRevision
+        self.session.history.show(_loaded("run::new::results/amplifier.json"))
+        self.session.acceptExport(revision, QUrl.fromLocalFile(str(Path.home() / "stale.csv")))
+        self.assertEqual(self.exports.requests, [])
+        self.assertIsNone(self.session._pending_export)
 
     def test_export_freezes_request_and_close_timeout_can_be_retried(self):
         self._load()

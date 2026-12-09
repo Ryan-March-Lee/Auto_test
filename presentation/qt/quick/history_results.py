@@ -34,46 +34,59 @@ class QuickHistoryResultsDialog(QDialog):
     def refresh(self):
         if self._closed or self._runner.busy:
             return
-        query = self.history.query
+        history = self.history
+        query = history.query
         self._generation += 1
         generation = self._generation
-        self.history.reset_results()
+        history.reset_results()
         self.adapter.set_rows([])
+        self.adapter.set_error("")
         self._submit(
-            lambda: self.history.list_rows(query),
-            lambda rows: self._refresh_succeeded(generation, query, rows),
-            lambda error: self._refresh_failed(generation, query, error),
+            lambda: history.list_rows(query),
+            lambda rows: self._refresh_succeeded(generation, history, query, rows),
+            lambda error: self._refresh_failed(generation, history, query, error),
         )
 
     def _submit(self, work, success, error):
-        if self._closed:
-            return
+        if self._closed or self._runner.busy:
+            return None
         self.adapter.set_busy(True)
         generation = self._runner.submit(
             work,
             lambda value: self._current(generation, success, value),
             lambda exc: self._current(generation, error, exc),
-            lambda: self.adapter.set_busy(False),
+            self._task_finished,
         )
+        if generation is None:
+            self.adapter.set_busy(False)
+        return generation
 
     def _current(self, generation, callback, value):
         if not self._closed and generation == self._generation:
             callback(value)
 
-    def _refresh_succeeded(self, generation, query, rows):
-        if generation != self._generation or query is not self.history.query:
+    def _task_finished(self):
+        if not self._closed:
+            self.adapter.set_busy(False)
+
+    def _is_current(self, generation, history, query):
+        return (not self._closed and generation == self._generation
+                and history is self.history and query is history.query)
+
+    def _refresh_succeeded(self, generation, history, query, rows):
+        if not self._is_current(generation, history, query):
             return
-        self.history.apply_rows(rows)
+        history.apply_rows(rows)
         self.adapter.set_rows([
             {"filename": row.filename, "kind": row.file_type,
              "source": row.source_label, "modified": row.modified_text}
             for row in rows
         ])
 
-    def _refresh_failed(self, generation, query, error):
-        if generation != self._generation or query is not self.history.query:
+    def _refresh_failed(self, generation, history, query, error):
+        if not self._is_current(generation, history, query):
             return
-        self.history.reset_results()
+        history.reset_results()
         self.adapter.set_rows([])
         self.adapter.set_error(f"读取历史结果失败，请刷新重试: {error}")
         self.log_callback(f"读取历史结果失败: {error}")
@@ -82,33 +95,37 @@ class QuickHistoryResultsDialog(QDialog):
         if self._closed or self._runner.busy:
             return
         # Selection is mirrored into the canonical view model by the adapter.
-        row = self.history.selected
-        if row is None or self.history.query is None:
+        history = self.history
+        row = history.selected
+        if row is None or history.query is None:
             return
-        query = self.history.query
+        query = history.query
         result_id = row.result_id
         self._generation += 1
         generation = self._generation
+        self.adapter.set_error("")
         self._submit(
             lambda: query.load(result_id),
-            lambda dto: self._load_succeeded(generation, query, result_id, dto),
-            lambda error: self._load_failed(generation, query, error),
+            lambda dto: self._load_succeeded(generation, history, query, result_id, dto),
+            lambda error: self._load_failed(generation, history, query, error),
         )
 
-    def _load_succeeded(self, generation, query, result_id, dto):
-        if generation != self._generation or query is not self.history.query:
+    def _load_succeeded(self, generation, history, query, result_id, dto):
+        if not self._is_current(generation, history, query):
             return
         if not isinstance(dto, LoadedResultDto):
-            self._load_failed(generation, query, TypeError("历史加载必须返回 LoadedResultDto"))
+            self._load_failed(generation, history, query, TypeError("历史加载必须返回 LoadedResultDto"))
             return
         if dto.result_id != result_id:
-            self._load_failed(generation, query, ValueError("历史加载返回了其他结果的数据"))
+            self._load_failed(generation, history, query, ValueError("历史加载返回了其他结果的数据"))
             return
+        # accepted 槽必须能读到结果；有界 shutdown 失败时清回并保持窗口。
         self.loaded_result = dto
-        super().accept()
+        if not self.done(QDialog.Accepted):
+            self.loaded_result = None
 
-    def _load_failed(self, generation, query, error):
-        if generation != self._generation or query is not self.history.query:
+    def _load_failed(self, generation, history, query, error):
+        if not self._is_current(generation, history, query):
             return
         self.log_callback(f"加载历史结果失败: {error}")
         self.adapter.set_error(f"加载历史结果失败: {error}")
@@ -118,23 +135,25 @@ class QuickHistoryResultsDialog(QDialog):
         self._generation += 1
         return self._runner.shutdown()
 
-    def reject(self):
+    def done(self, result):
+        """有界收尾后关闭；超时保留窗口、runner 和回调接收对象供重试。"""
         if self._closed:
-            return
+            return True
         if not self._shutdown():
             self.log_callback("历史任务仍在运行，请稍后重试关闭")
-            return
+            return False
         self._closed = True
-        super().reject()
+        super().done(result)
+        return True
+
+    def reject(self):
+        self.done(QDialog.Rejected)
 
     def closeEvent(self, event):
-        if not self._closed:
-            if not self._shutdown():
-                self.log_callback("历史任务仍在运行，请稍后重试关闭")
-                event.ignore()
-                return
-            self._closed = True
-        super().closeEvent(event)
+        if self._closed or self.done(QDialog.Rejected):
+            event.accept()
+        else:
+            event.ignore()
 
 
 class _HistoryAdapter(QObject):

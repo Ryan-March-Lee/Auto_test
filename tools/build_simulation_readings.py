@@ -1,6 +1,6 @@
 r"""从 Mock 场景与打包正式结果反算原始读数，生成 ``mock_data/<stage>/readings.json``。
 
-仿真运行只替换 :class:`instrument.ports.MeasurementInstrumentPort` 的读数方法，所以
+仿真运行只替换 :class:`application.ports.measurement_instrument.MeasurementInstrumentPort` 的读数方法，所以
 这里生成的是**频谱仪会返回的原始 dBm**，不是补偿后的结果：
 
 ```text

@@ -17,14 +17,14 @@ from pathlib import Path
 
 from application.dto.measurement_results import MeasurementType
 from application.dto.simulation_readings import SimulationReadings
-from application.ports.measurement_session import CleanupStepStatus
-from instrument.flow.cleanup import SafetyCleanupAdapter
-from instrument.ports import (
+from application.ports.measurement_instrument import (
     DRIVER_POWER_CAPABILITIES,
     DUT_POWER_CAPABILITIES,
     SIGNAL_MEASUREMENT_CAPABILITIES,
     require_measurement_capabilities,
 )
+from application.ports.measurement_session import CleanupStepStatus
+from instrument.flow.cleanup import SafetyCleanupAdapter
 from instrument.simulation_port import (
     SimulationPortError,
     SimulationPortStateError,

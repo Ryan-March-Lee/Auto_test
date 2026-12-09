@@ -298,7 +298,7 @@ DEVICE_OBJECT_TOKENS = frozenset({"device", "driver", "dut", "instrument", "sess
 # 新增条目等于新增一处“按名字访问设备”，必须在评审中说明理由；集合必须与代码严格相等。
 DYNAMIC_ROUTING_BOUNDARIES = frozenset(
     {
-        ("instrument/ports.py", "require_measurement_capabilities"),
+        ("application/ports/measurement_instrument.py", "require_measurement_capabilities"),
     }
 )
 
@@ -824,7 +824,7 @@ class DynamicDeviceRoutingTests(unittest.TestCase):
         """按名字访问设备的豁免只能是登记过的能力检查函数。"""
         self.assertEqual(
             DYNAMIC_ROUTING_BOUNDARIES,
-            frozenset({("instrument/ports.py", "require_measurement_capabilities")}),
+            frozenset({("application/ports/measurement_instrument.py", "require_measurement_capabilities")}),
         )
 
 

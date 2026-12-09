@@ -20,7 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app.cancellation import CancellationToken, MeasurementCancelled
+from application.ports.cancellation import CancellationToken, MeasurementCancelled
 from app.gui_runtime import (
     create_cable_loss_measurement,
     create_driver_mapping_measurement,

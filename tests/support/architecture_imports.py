@@ -20,49 +20,8 @@ WHOLE_MODULE_IMPORT = "<module>"
 # 身份不含行号，格式调整不会失效；只允许删除，不允许新增或改名顶替。
 # 后续 A/B/C 步骤迁移一类依赖时同步收缩；G2 删除基线并启用完整包级矩阵。
 LAYER_DEPENDENCY_IMPORT_BASELINE = {
-    "application -> app": {
-        "application/dto/measurement_requests.py": {
-            "app.cancellation": {"CancellationToken"},
-            "app.events": {"EventSink"},
-        },
-        "application/measurements/amplifier_test.py": {
-            "app.cancellation": {"CancellationToken", "MeasurementCancelled"},
-        },
-        "application/measurements/cable_loss.py": {
-            "app.cancellation": {
-                "CancellationMode", "CancellationToken", "MeasurementCancelled",
-            },
-        },
-        "application/measurements/cleanup.py": {
-            "app.cancellation": {"MeasurementCancelled"},
-        },
-        "application/measurements/driver_mapping.py": {
-            "app.cancellation": {"CancellationToken", "MeasurementCancelled"},
-        },
-        "application/measurements/services.py": {
-            "app.cancellation": {"CancellationToken", "MeasurementCancelled"},
-            "app.events": {
-                "CheckpointEvent", "EventSink", "MessageEvent", "ProgressEvent",
-                "RealtimeDataEvent", "RecoveryProgressEvent", "StoppedEvent",
-            },
-        },
-    },
-    "application -> instrument": {
-        "application/dto/measurement_requests.py": {
-            "instrument.ports": {"MeasurementInstrumentPort"},
-        },
-        "application/measurements/services.py": {
-            "instrument.ports": {
-                "DRIVER_POWER_CAPABILITIES", "DUT_POWER_CAPABILITIES",
-                "MeasurementInstrumentPort", "PowerRecoveryPort",
-                "SIGNAL_MEASUREMENT_CAPABILITIES", "SpectrumRecoveryPort",
-                "require_measurement_capabilities",
-            },
-        },
-        "application/ports/measurement_session.py": {
-            "instrument.ports": {"MeasurementInstrumentPort"},
-        },
-    },
+    "application -> app": {},
+    "application -> instrument": {},
     "instrument -> infrastructure": {
         "instrument/flow/cleanup.py": {
             "infrastructure.logging.app_logging": {"get_logger"},
@@ -105,16 +64,12 @@ LAYER_DEPENDENCY_IMPORT_BASELINE = {
             "app.gui_runtime": {"<module>"},
             "app.simulation_runtime": {"simulation_sleep_fn"},
         },
-        "presentation/qt/recovery_progress.py": {
-            "app.events": {"RecoveryProgressEvent"},
-        },
         "presentation/qt/simulated_run.py": {
             "app.simulation_runtime": {
                 "SimulatedRunAssembly", "build_simulation_port",
             },
         },
         "presentation/qt/workers.py": {
-            "app.cancellation": {"CancellationToken", "MeasurementCancelled"},
             "app.gui_runtime": {"<module>"},
         },
     },

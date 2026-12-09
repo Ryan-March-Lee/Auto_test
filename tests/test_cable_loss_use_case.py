@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from app.cancellation import CancellationToken, MeasurementCancelled
+from application.ports.cancellation import CancellationToken, MeasurementCancelled
 from application.dto import CableLossMeasurementRequest, validate_generated_measurement_id
 from application.measurements import CableLossUseCase
 from application.ports.measurement_session import (
@@ -14,7 +14,7 @@ from application.ports.stage_result_repository import (
     MeasurementStage,
     StageResultReference,
 )
-from app.events import CheckpointEvent
+from application.dto.measurement_events import CheckpointEvent
 from application.run_stages import StageResultNotRecorded
 from domain.run.models import STAGE_CABLE_LOSS
 from tests.contract_doubles import RecordingStageRecorder

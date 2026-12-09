@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import domain.measurement.calculations as measurement_calculations
-from app.cancellation import CancellationToken, MeasurementCancelled
+from application.ports.cancellation import CancellationToken, MeasurementCancelled
 from application.archival_service import ArchivalOutcome, archive_completed_stage
 from application.dto import (
     AmplifierMeasurementInputs,

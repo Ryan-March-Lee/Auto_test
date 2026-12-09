@@ -10,12 +10,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Callable, Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, runtime_checkable
 
 from application.errors import CleanupError, FailureRecord
-
-if TYPE_CHECKING:  # 避免 application.ports -> instrument 的运行时导入环
-    from instrument.ports import MeasurementInstrumentPort
+from application.ports.measurement_instrument import MeasurementInstrumentPort
 
 
 __all__ = [

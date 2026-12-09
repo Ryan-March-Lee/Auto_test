@@ -1,5 +1,5 @@
 import unittest
-from app.cancellation import CancellationToken
+from application.ports.cancellation import CancellationToken
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch

@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from app.events import StoppedEvent
+from application.dto.measurement_events import StoppedEvent
 from application.dto import AmplifierFrequencyResult, AmplifierMeasurementResult
 from application.measurements.services import AmplifierMeasurementService
 from application.dto import measurement_result_from_document

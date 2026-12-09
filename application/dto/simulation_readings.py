@@ -1,7 +1,7 @@
 """仿真运行原始读数包的纯 Python 契约：``mock_data/<stage>/readings.json``。
 
 本模块定义仿真运行唯一的读数来源形状。仿真运行只替换
-:class:`instrument.ports.MeasurementInstrumentPort` 的读数方法，因此这里描述的是
+:class:`application.ports.measurement_instrument.MeasurementInstrumentPort` 的读数方法，因此这里描述的是
 “仪器会返回什么原始值”，不是界面事件、不是补偿后的结果，也不是运行记录：
 
 - 线损保存**有序测量序列**，顺序与 ``CableLossService.run()`` 完全一致

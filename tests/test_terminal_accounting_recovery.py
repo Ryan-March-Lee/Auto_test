@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
-from app.cancellation import CancellationToken, MeasurementCancelled
+from application.ports.cancellation import CancellationToken, MeasurementCancelled
 from application.dto import CableLossMeasurementRequest
 from application.measurements.cable_loss import CableLossUseCase
 from application.ports.terminal_accounting import (

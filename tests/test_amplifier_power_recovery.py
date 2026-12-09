@@ -3,8 +3,8 @@
 import unittest
 from dataclasses import replace
 
-from app.cancellation import CancellationToken, MeasurementCancelled
-from app.events import RealtimeDataEvent, RecoveryProgressEvent
+from application.ports.cancellation import CancellationToken, MeasurementCancelled
+from application.dto.measurement_events import RealtimeDataEvent, RecoveryProgressEvent
 from application.errors import (
     CleanupError, DeviceCapabilityError, DeviceConnectionError, MeasurementError,
     PowerCommunicationError, SpectrumAnalyzerCommunicationError,

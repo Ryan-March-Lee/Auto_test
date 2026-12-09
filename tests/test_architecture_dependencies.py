@@ -428,6 +428,18 @@ class LayerDependencyBaselineTests(unittest.TestCase):
             [(2, "importlib.import_module('app.' + module_name)")],
         )
 
+    def test_checked_in_location_report_matches_current_scan(self):
+        report = format_dependency_location_report(current_dependency_sites())
+        checked_in = (ROOT / "docs" / "PG-04 P0依赖违规位置清单.md").read_text(
+            encoding="utf-8-sig"
+        )
+        first_section = "## application -> app"
+        self.assertEqual(
+            checked_in[checked_in.index(first_section):].strip(),
+            report[report.index(first_section):].strip(),
+            "依赖迁移后必须同步更新仓库内位置清单",
+        )
+
     def test_location_report_covers_every_baseline_identity(self):
         sites = current_dependency_sites()
         report = format_dependency_location_report(sites)
@@ -446,13 +458,7 @@ class LayerDependencyBaselineTests(unittest.TestCase):
             path, FORBIDDEN_LAYER_DEPENDENCIES["application -> app"][1]
         )
         self.assertTrue(all(line > 0 for line, _module, _name in sites))
-        self.assertEqual(
-            {(module, name) for _line, module, name in sites},
-            {
-                ("app.cancellation", "CancellationToken"),
-                ("app.events", "EventSink"),
-            },
-        )
+        self.assertEqual(sites, [])
 
     def test_baseline_rejects_additions_and_requires_synchronous_removal(self):
         declared = {"application -> app": {"application/example.py": {"app.events": {"EventSink"}}}}

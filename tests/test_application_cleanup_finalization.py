@@ -3,7 +3,7 @@
 import unittest
 from dataclasses import replace
 
-from app.cancellation import CancellationToken, MeasurementCancelled
+from application.ports.cancellation import CancellationToken, MeasurementCancelled
 from application.errors import MeasurementError
 from application.measurements.cleanup import cleanup_facts
 from application.measurements.services import (

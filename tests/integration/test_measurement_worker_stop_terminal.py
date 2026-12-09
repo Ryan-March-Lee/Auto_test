@@ -6,7 +6,7 @@ import unittest
 
 from PySide6.QtCore import QCoreApplication
 
-from app.cancellation import MeasurementCancelled
+from application.ports.cancellation import MeasurementCancelled
 from presentation.qt.measurement_controller import MeasurementController
 from presentation.qt.measurement_controller_contract import MeasurementCommand
 from presentation.qt.measurement_state import MeasurementKind, MeasurementStatus

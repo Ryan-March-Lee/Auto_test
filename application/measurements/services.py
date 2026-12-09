@@ -3,12 +3,12 @@
 These services hold the measurement orchestration that historically lived in a
 root-level module. That root module has been retired in refactor step 16, so
 these symbols are only importable here. Their device dependency is the explicit
-:class:`instrument.ports.MeasurementInstrumentPort` protocol; the VISA adapters
+:class:`application.ports.measurement_instrument.MeasurementInstrumentPort` protocol; the VISA adapters
 stay decoupled and UI code only translates events.
 
 设备能力边界：三个服务在构造阶段按各自实际使用的方法校验
 ``MeasurementInstrumentPort`` 能力（信号通路、驱动电源、DUT 电源），能力不足时
-立刻抛 :class:`instrument.ports.InstrumentCapabilityError`，不接受未声明的动态
+立刻抛 :class:`application.ports.measurement_instrument.InstrumentCapabilityError`，不接受未声明的动态
 设备对象，也不会在测量途中才发现缺失方法。
 
 安全清理边界：服务只保存注入的测量会话协议
@@ -34,9 +34,16 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol
 from uuid import uuid4
 
-from app.cancellation import CancellationToken, MeasurementCancelled
-from app.events import CheckpointEvent, EventSink, MessageEvent, ProgressEvent, RealtimeDataEvent
-from app.events import RecoveryProgressEvent, StoppedEvent
+from application.dto.measurement_events import (
+    CheckpointEvent,
+    MessageEvent,
+    ProgressEvent,
+    RealtimeDataEvent,
+    RecoveryProgressEvent,
+    StoppedEvent,
+)
+from application.ports.cancellation import CancellationToken, MeasurementCancelled
+from application.ports.measurement_events import EventSink
 from application.errors import (
     CleanupError, DeviceCapabilityError, FailureRecord, MeasurementError, PowerCommunicationError,
     ProtocolError, SpectrumAnalyzerCommunicationError,
@@ -90,7 +97,7 @@ from domain.measurement.values import (
     PowerDbm,
     PowerWatt,
 )
-from instrument.ports import (
+from application.ports.measurement_instrument import (
     DRIVER_POWER_CAPABILITIES,
     DUT_POWER_CAPABILITIES,
     SIGNAL_MEASUREMENT_CAPABILITIES,
@@ -369,7 +376,7 @@ class _Service:
     ``run_id`` 是必需的运行标识：技术债步骤 4 已删除旧入口的默认运行 ID 兜底，
     测量事件与结果登记都必须携带真实运行 ID，不再有隐式兜底。
 
-    设备依赖是显式的 :class:`instrument.ports.MeasurementInstrumentPort`：构造
+    设备依赖是显式的 :class:`application.ports.measurement_instrument.MeasurementInstrumentPort`：构造
     阶段按 ``required_capabilities`` 校验能力，缺失时抛
     ``InstrumentCapabilityError``；服务不再通过 ``getattr`` 猜测缺失的可选属性。
 

@@ -1,83 +1,34 @@
-"""不依赖 Qt 的测量事件协议。"""
+"""测量事件契约的迁移期兼容入口。
 
-from __future__ import annotations
+定义已分别下沉到 :mod:`application.dto.measurement_events` 和
+:mod:`application.ports.measurement_events`；本模块只再导出同一组对象，
+供尚未迁移的调用方过渡使用。G1 阶段确认无消费者后删除。
+"""
 
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Any, Mapping, Protocol, TypeAlias
-
-
-def _now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-@dataclass(frozen=True)
-class MeasurementEvent:
-    run_id: str
-    timestamp: datetime = field(default_factory=_now)
-
-
-@dataclass(frozen=True)
-class ProgressEvent(MeasurementEvent):
-    fraction: float = 0.0
-    stage: str = ""
-
-
-@dataclass(frozen=True, kw_only=True)
-class RecoveryProgressEvent(MeasurementEvent):
-    """仪器恢复的阶段进度，独立于测量进度及测量终态。"""
-
-    phase: str
-    supply_id: str
-    message: str
-    done: int = 0
-    total: int = 0
-    device_kind: str = "power_supply"
-    attempt: int = 0
-
-
-@dataclass(frozen=True)
-class MessageEvent(MeasurementEvent):
-    message: str = ""
-    level: str = "info"
-
-
-@dataclass(frozen=True)
-class RealtimeDataEvent(MeasurementEvent):
-    measurement: str = ""
-    data: Mapping[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class CheckpointEvent(MeasurementEvent):
-    checkpoint: str = ""
-    prompt: str = ""
-    required: bool = True
-
-
-@dataclass(frozen=True)
-class CompletedEvent(MeasurementEvent):
-    result_id: str = ""
-
-
-@dataclass(frozen=True)
-class StoppedEvent(MeasurementEvent):
-    reason: str = ""
-    emergency: bool = False
-
-
-@dataclass(frozen=True)
-class FailedEvent(MeasurementEvent):
-    error_type: str = ""
-    message: str = ""
-
-
-MeasurementEventType: TypeAlias = (
-    ProgressEvent | RecoveryProgressEvent | MessageEvent | RealtimeDataEvent | CheckpointEvent |
-    CompletedEvent | StoppedEvent | FailedEvent
+from application.dto.measurement_events import (
+    CheckpointEvent,
+    CompletedEvent,
+    FailedEvent,
+    MeasurementEvent,
+    MeasurementEventType,
+    MessageEvent,
+    ProgressEvent,
+    RealtimeDataEvent,
+    RecoveryProgressEvent,
+    StoppedEvent,
 )
+from application.ports.measurement_events import EventSink
 
-
-class EventSink(Protocol):
-    def publish(self, event: MeasurementEventType) -> None:
-        """接收事件；实现不得要求 Qt。"""
+__all__ = [
+    "MeasurementEvent",
+    "MeasurementEventType",
+    "ProgressEvent",
+    "RecoveryProgressEvent",
+    "MessageEvent",
+    "RealtimeDataEvent",
+    "CheckpointEvent",
+    "CompletedEvent",
+    "StoppedEvent",
+    "FailedEvent",
+    "EventSink",
+]

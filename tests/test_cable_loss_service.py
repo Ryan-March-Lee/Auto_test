@@ -1,6 +1,6 @@
 import unittest
 
-from app.cancellation import CancellationToken, MeasurementCancelled
+from application.ports.cancellation import CancellationToken, MeasurementCancelled
 from application.errors import MeasurementError
 from application.measurements.services import (
     CABLE_LOSS_GAIN_TOLERANCE_DB,
@@ -9,7 +9,7 @@ from application.measurements.services import (
     _cable_loss_from_reading,
 )
 from application.ports.measurement_session import CleanupStepStatus
-from app.events import CheckpointEvent, RealtimeDataEvent
+from application.dto.measurement_events import CheckpointEvent, RealtimeDataEvent
 from tests.fakes import RecordingSafetyCleanup, safety_cleanup_for
 
 

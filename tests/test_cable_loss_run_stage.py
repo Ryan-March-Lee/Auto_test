@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from app.cancellation import CancellationToken, MeasurementCancelled
+from application.ports.cancellation import CancellationToken, MeasurementCancelled
 from app.gui_runtime import create_cable_loss_measurement, prepare_configuration
 from application.dto import (
     CableLossMeasurementRequest,

@@ -15,8 +15,8 @@ import math
 import unittest
 from unittest.mock import patch
 
-from app.cancellation import CancellationToken, MeasurementCancelled
-from app.events import RealtimeDataEvent
+from application.ports.cancellation import CancellationToken, MeasurementCancelled
+from application.dto.measurement_events import RealtimeDataEvent
 from application.measurements.services import (
     DRIVER_MAPPING_HIT_TOLERANCE_DB,
     DRIVER_MAPPING_SOURCE_MAX_DBM,

@@ -1,6 +1,6 @@
 import unittest
 
-from app.events import CompletedEvent, ProgressEvent
+from application.dto.measurement_events import CompletedEvent, ProgressEvent
 from application.dto import (
     AmplifierFrequencyResult,
     AmplifierMeasurementResult,

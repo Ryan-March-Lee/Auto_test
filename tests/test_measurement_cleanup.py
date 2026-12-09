@@ -1,6 +1,6 @@
 import unittest
 
-from app.cancellation import CancellationMode, MeasurementCancelled
+from application.ports.cancellation import CancellationMode, MeasurementCancelled
 from application.errors import FailureRecord, MeasurementError
 from application.measurements.cleanup import (
     attach_secondary_error,

@@ -3,7 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app.cancellation import CancellationToken, MeasurementCancelled
+from application.ports.cancellation import CancellationToken, MeasurementCancelled
 from application.dto import (
     DriverPowerMappingRequest,
     validate_generated_measurement_id,
@@ -16,7 +16,7 @@ from application.ports.stage_result_repository import (
     StageResultReference,
 )
 from application.run_stages import StageInputUnavailable, StageResultNotRecorded
-from app.events import RealtimeDataEvent
+from application.dto.measurement_events import RealtimeDataEvent
 from domain.run.models import STAGE_CABLE_LOSS, STAGE_DRIVER_MAPPING
 from tests.contract_doubles import (
     MappingInputReader,

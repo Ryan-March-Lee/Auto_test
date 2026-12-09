@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QUICK_BACKEND", "software")
 import shiboken6
 from PySide6.QtWidgets import QApplication, QWidget
 
-from app.events import RecoveryProgressEvent
+from application.dto.measurement_events import RecoveryProgressEvent
 from app.gui_runtime import _CallbackEventSink
 from infrastructure.filesystem.paths import PathService
 from presentation.qt.amplifier_page import AmplifierPage

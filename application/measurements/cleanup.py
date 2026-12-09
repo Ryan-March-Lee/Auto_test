@@ -14,7 +14,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from app.cancellation import MeasurementCancelled
+from application.ports.cancellation import MeasurementCancelled
 from application.errors import FailureRecord
 from application.ports.cleanup_events import (
     CleanupEvent,

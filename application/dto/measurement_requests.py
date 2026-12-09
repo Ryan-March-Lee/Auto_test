@@ -11,13 +11,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Mapping
 
-from app.cancellation import CancellationToken
-from app.events import EventSink
+from application.ports.cancellation import CancellationToken
+from application.ports.measurement_events import EventSink
 from domain.models import RunContext
 from domain.configuration.models import RunConfiguration
 from domain.run.models import SHA256_PATTERN
 from application.ports.result_repository import MeasurementResultRepository
 from application.ports.result_input_reader import ResultInputReader
+from application.ports.measurement_instrument import MeasurementInstrumentPort
 from application.ports.measurement_session import SafetyCleanupPort
 from .measurement_results import DriverMappingInput, MeasurementType, freeze
 from .amplifier_inputs import AmplifierMeasurementInputs
@@ -28,7 +29,6 @@ if TYPE_CHECKING:  # pragma: no cover - 仅用于类型标注，避免运行时�
     from application.ports.stage_artifacts import StageArtifactRepository
     from application.ports.stage_result_repository import StageResultRepository
     from application.run_stages import RunStageRecorder
-    from instrument.ports import MeasurementInstrumentPort
 
 
 def coerce_input_path(value: Any, field_name: str) -> Path | None:
@@ -122,7 +122,7 @@ def coerce_stage_digest(
 class MeasurementRequest:
     """Common, fully assembled input for one measurement execution.
 
-    ``measurement_port`` 只是 :class:`instrument.ports.MeasurementInstrumentPort`
+    ``measurement_port`` 只是 :class:`application.ports.measurement_instrument.MeasurementInstrumentPort`
     的类型契约；运行时能力校验由测量服务在构造阶段完成，请求 DTO 不导入具体
     设备实现，也不把类型标注当作运行时保证。
 

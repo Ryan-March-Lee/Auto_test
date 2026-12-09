@@ -27,7 +27,7 @@ from collections.abc import Mapping
 from operator import attrgetter
 from pathlib import Path
 
-from app.cancellation import CancellationToken, MeasurementCancelled
+from application.ports.cancellation import CancellationToken, MeasurementCancelled
 from app.gui_runtime import (
     create_amplifier_measurement,
     create_cable_loss_measurement,

@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
-from app.cancellation import CancellationMode, CancellationToken, MeasurementCancelled
+from application.ports.cancellation import CancellationMode, CancellationToken, MeasurementCancelled
 from application.archival_service import ArchivalOutcome, archive_completed_stage
 from application.dto import (
     CableLossMeasurementRequest,

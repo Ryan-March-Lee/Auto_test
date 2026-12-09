@@ -2,7 +2,7 @@
 
 本文件把两件事固定为回归契约：
 
-1. :class:`instrument.ports.MeasurementInstrumentPort` 覆盖三个正式测量服务实际
+1. :class:`application.ports.measurement_instrument.MeasurementInstrumentPort` 覆盖三个正式测量服务实际
    调用的全部设备方法，能力集合按服务显式声明；
 2. 服务构造阶段校验能力、运行 ID 和可选注入依赖，不再用 ``getattr`` 在测量
    途中猜测缺失属性，也不接受未声明的动态设备对象。
@@ -20,12 +20,14 @@ from application.measurements.services import (
     CableLossService,
     DriverPowerMappingService,
 )
-from instrument.ports import (
+from application.ports.measurement_instrument import (
     DRIVER_POWER_CAPABILITIES,
     DUT_POWER_CAPABILITIES,
     SIGNAL_MEASUREMENT_CAPABILITIES,
     InstrumentCapabilityError,
     MeasurementInstrumentPort,
+    PowerRecoveryPort,
+    SpectrumRecoveryPort,
     require_measurement_capabilities,
 )
 from instrument.safety import InstrumentSafetyError
@@ -157,6 +159,77 @@ def _inst_ctrl_capability(node):
 
 
 class MeasurementInstrumentPortTests(unittest.TestCase):
+    def test_migrated_contracts_have_a_single_application_definition(self):
+        import instrument.ports as legacy_ports
+
+        migrated = {
+            "DRIVER_POWER_CAPABILITIES": DRIVER_POWER_CAPABILITIES,
+            "DUT_POWER_CAPABILITIES": DUT_POWER_CAPABILITIES,
+            "SIGNAL_MEASUREMENT_CAPABILITIES": SIGNAL_MEASUREMENT_CAPABILITIES,
+            "InstrumentCapabilityError": InstrumentCapabilityError,
+            "MeasurementInstrumentPort": MeasurementInstrumentPort,
+            "PowerRecoveryPort": PowerRecoveryPort,
+            "SpectrumRecoveryPort": SpectrumRecoveryPort,
+            "require_measurement_capabilities": require_measurement_capabilities,
+        }
+        for name, contract in migrated.items():
+            with self.subTest(contract=name):
+                self.assertIs(getattr(legacy_ports, name), contract)
+        for contract in (
+            InstrumentCapabilityError,
+            MeasurementInstrumentPort,
+            PowerRecoveryPort,
+            SpectrumRecoveryPort,
+            require_measurement_capabilities,
+        ):
+            with self.subTest(owner=contract.__name__):
+                self.assertEqual(
+                    contract.__module__,
+                    "application.ports.measurement_instrument",
+                )
+
+    def test_device_side_contracts_stay_in_instrument(self):
+        from instrument.ports import (
+            InstrumentSession,
+            InstrumentState,
+            PowerSupplyPort,
+            SignalGeneratorPort,
+            SpectrumAnalyzerPort,
+        )
+
+        for contract in (
+            InstrumentSession,
+            InstrumentState,
+            PowerSupplyPort,
+            SignalGeneratorPort,
+            SpectrumAnalyzerPort,
+        ):
+            with self.subTest(contract=contract.__name__):
+                self.assertEqual(contract.__module__, "instrument.ports")
+
+    def test_recovery_ports_remain_runtime_checkable(self):
+        class _PowerRecovery:
+            def confirm_rf_off(self):
+                pass
+
+            def recover_power_supply(self, supply_id, *, report, check_cancelled, verify_bias):
+                pass
+
+            def hold_power_shutdown(self, reason, *, supply_id):
+                pass
+
+        class _SpectrumRecovery:
+            def recover_spectrum_analyzer(self, *, check_cancelled):
+                pass
+
+            def verify_active_bias(self, *, check_cancelled):
+                pass
+
+        self.assertIsInstance(_PowerRecovery(), PowerRecoveryPort)
+        self.assertIsInstance(_SpectrumRecovery(), SpectrumRecoveryPort)
+        self.assertNotIsInstance(object(), PowerRecoveryPort)
+        self.assertNotIsInstance(object(), SpectrumRecoveryPort)
+
     def test_capability_sets_are_a_literal_public_contract(self):
         signal = (
             "set_frequency",

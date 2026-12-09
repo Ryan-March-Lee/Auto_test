@@ -6,7 +6,7 @@ from pathlib import Path
 import shiboken6
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
-from app.events import RecoveryProgressEvent
+from application.dto.measurement_events import RecoveryProgressEvent
 
 from .measurement_state import MeasurementKind, MeasurementStatus
 from .quick.application_window import load_application_window

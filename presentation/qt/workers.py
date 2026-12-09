@@ -9,7 +9,7 @@ import time
 
 from PySide6.QtCore import QThread, QObject, Signal
 
-from app.cancellation import CancellationToken, MeasurementCancelled
+from application.ports.cancellation import CancellationToken, MeasurementCancelled
 from infrastructure.logging.app_logging import get_logger
 from .run_contract import require_prepared_run
 

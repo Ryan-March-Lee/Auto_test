@@ -36,6 +36,7 @@ from application.dto.simulation_readings import SimulationReadingsError
 from application.measurements import AmplifierCalibrationError
 from application.measurements.services import DriverMappingError
 from application.mock_configuration_matcher import MockConfigurationError
+from application.ports.measurement_instrument import InstrumentCapabilityError
 from application.ports.measurement_session import (
     CleanupRecord,
     CleanupStepStatus,
@@ -46,7 +47,6 @@ from application.run_stages import StageInputUnavailable, StageResultNotRecorded
 from instrument.drivers.spectrum_analyzer import SpectrumAnalyzerMeasurementError
 from infrastructure.filesystem.paths import MockDataPathError
 from instrument.flow import SafetyShutdownError
-from instrument.ports import InstrumentCapabilityError
 from instrument.power_control import PowerControlError, PowerOnControlError
 from instrument.session import InstrumentSessionError, ManagedInstrumentSession
 from instrument.simulation_port import SimulationPortError, SimulationPortStateError

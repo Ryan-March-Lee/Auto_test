@@ -1,4 +1,5 @@
 """Ports used by application use cases."""
+from .cancellation import CancellationMode, CancellationToken, MeasurementCancelled
 from .config_repository import (
     ConfigurationLoadResult,
     ConfigurationRepository,
@@ -18,6 +19,17 @@ from .configuration_snapshots import (
     ConfigurationSnapshotRepository,
 )
 from .device_binding import DeviceBindingPort
+from .measurement_events import EventSink
+from .measurement_instrument import (
+    DRIVER_POWER_CAPABILITIES,
+    DUT_POWER_CAPABILITIES,
+    SIGNAL_MEASUREMENT_CAPABILITIES,
+    InstrumentCapabilityError,
+    MeasurementInstrumentPort,
+    PowerRecoveryPort,
+    SpectrumRecoveryPort,
+    require_measurement_capabilities,
+)
 from .measurement_session import (
     CleanupRecord,
     CleanupStepStatus,
@@ -76,6 +88,8 @@ __all__ = [
     "ArtifactGenerationError",
     "ArtifactGenerationRequest",
     "CLEANUP_EVENT_VERSION",
+    "CancellationMode",
+    "CancellationToken",
     "CleanupEvent",
     "CleanupEventKind",
     "CleanupEventPort",
@@ -88,14 +102,21 @@ __all__ = [
     "ConfigurationSnapshot",
     "ConfigurationSnapshotRepository",
     "DeviceBindingPort",
+    "DRIVER_POWER_CAPABILITIES",
+    "DUT_POWER_CAPABILITIES",
+    "EventSink",
     "GeneratedArtifact",
+    "InstrumentCapabilityError",
     "LoadedStageResult",
     "ManifestMutation",
+    "MeasurementCancelled",
+    "MeasurementInstrumentPort",
     "MeasurementResultRepository",
     "MeasurementSessionBinding",
     "MeasurementSessionPort",
     "MeasurementStage",
     "PathLike",
+    "PowerRecoveryPort",
     "ResultArtifactGeneratorPort",
     "ResultInputReader",
     "RecursiveManifestMutationError",
@@ -113,7 +134,9 @@ __all__ = [
     "RunStageResultEntry",
     "SafetyCleanupError",
     "SafetyCleanupPort",
+    "SIGNAL_MEASUREMENT_CAPABILITIES",
     "SavedMeasurementResult",
+    "SpectrumRecoveryPort",
     "StageArtifactReference",
     "StageArtifactRepository",
     "StageResultEntry",
@@ -125,6 +148,7 @@ __all__ = [
     "measurement_stage_for_type",
     "measurement_type_for_stage",
     "require_stage_result",
+    "require_measurement_capabilities",
     "require_stage_result_path",
     "stage_artifact_filename",
     "validate_stage_artifact_filename",

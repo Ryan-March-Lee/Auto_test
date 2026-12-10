@@ -16,6 +16,12 @@ class _Signal:
     def connect(self, callback):
         self.callbacks.append(callback)
 
+    def disconnect(self, callback=None):
+        if callback is None:
+            self.callbacks.clear()
+        else:
+            self.callbacks = [item for item in self.callbacks if item is not callback]
+
     def emit(self, *args):
         for callback in tuple(self.callbacks):
             callback(*args)
@@ -27,6 +33,7 @@ class _RecoveryWorker:
             result=_Signal(), error=_Signal(), stopped=_Signal(),
             finished=_Signal(), message=_Signal(),
         )
+        self.finished = _Signal()
         self.unreleased_port = None
         self.succeeded = False
         self.error_message = ""
@@ -51,6 +58,7 @@ class _RecoveryWorker:
             self.succeeded = True
             self.signals.result.emit(True)
         self.signals.finished.emit()
+        self.finished.emit()
 
     def isRunning(self):
         return self.started and not self.succeeded and not self.error_message
@@ -149,7 +157,7 @@ class InstrumentRecoveryCoordinatorTests(unittest.TestCase):
         stale.close_all.return_value = []
         worker = _RecoveryWorker()
         coordinator = self._coordinator(worker)
-        coordinator._unreleased_ports = [stale]
+        coordinator._instrument_ports.remember_unreleased_port(stale, run=coordinator.prepared_run)
         run = coordinator.prepared_run
 
         self.assertTrue(coordinator.start_instrument_recovery())
@@ -168,12 +176,15 @@ class InstrumentRecoveryCoordinatorTests(unittest.TestCase):
         new_port = Mock()
         worker = _RecoveryWorker(port=new_port, close_errors=(RuntimeError("offline"),))
         coordinator = self._coordinator(worker)
-        coordinator._unreleased_ports = [stale]
+        coordinator._instrument_ports.remember_unreleased_port(stale, run=coordinator.prepared_run)
         warnings = []
         coordinator._warn = lambda title, message: warnings.append((title, message))
+        restored = []
+        coordinator.add_instrument_recovery_settled_observer(lambda: restored.append(True))
 
         self.assertTrue(coordinator.start_instrument_recovery())
 
+        self.assertEqual(restored, [True])
         self.assertEqual(coordinator.unreleased_port_count(), 2)
         self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
         self.assertFalse(coordinator.instrument_recovery_in_progress())
@@ -183,19 +194,91 @@ class InstrumentRecoveryCoordinatorTests(unittest.TestCase):
         worker = _RecoveryWorker()
         worker.finish_immediately = False
         coordinator = self._coordinator(worker)
-        coordinator._unreleased_ports = [Mock()]
+        coordinator._instrument_ports.remember_unreleased_port(Mock(), run=coordinator.prepared_run)
         self.assertTrue(coordinator.start_instrument_recovery())
 
         worker.signals.finished.emit()
+        worker.finished.emit()
 
         self.assertEqual(coordinator.unreleased_port_count(), 1)
         self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+
+    def test_recovery_cannot_use_unknown_port_source(self):
+        worker = _RecoveryWorker()
+        worker.finish_immediately = False
+        coordinator = self._coordinator(worker)
+        coordinator._unreleased_ports = [Mock()]
+        self.assertFalse(coordinator.start_instrument_recovery())
+        self.assertFalse(worker.started)
+
+    def test_recovery_uses_the_port_run_instead_of_the_committed_run(self):
+        selected = []
+        worker = _RecoveryWorker()
+        worker.finish_immediately = False
+        coordinator = self._coordinator(worker)
+        other = object()
+        coordinator._instrument_ports.remember_unreleased_port(Mock(), run=other)
+        coordinator._instrument_recovery_worker_factory = lambda run: selected.append(run) or worker
+        self.assertTrue(coordinator.start_instrument_recovery())
+        self.assertEqual(selected, [other])
+        self.assertIsNot(selected[0], coordinator.prepared_run)
+
+    def test_successful_recovery_preserves_ports_from_another_run(self):
+        worker = _RecoveryWorker()
+        worker.finish_immediately = False
+        coordinator = self._coordinator(worker)
+        current = coordinator.prepared_run
+        stale = Mock()
+        stale.close_all.return_value = []
+        coordinator._instrument_ports.remember_unreleased_port(stale, run=current)
+
+        self.assertTrue(coordinator.start_instrument_recovery())
+        other = Mock()
+        other.close_all.return_value = [OSError("still unconfirmed")]
+        coordinator._instrument_ports.remember_unreleased_port(other, run=object())
+        worker.succeeded = True
+        worker.signals.result.emit(True)
+        worker.signals.finished.emit()
+        worker.finished.emit()
+
+        self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+        self.assertEqual(coordinator.unreleased_port_count(), 1)
+        self.assertIs(coordinator._unreleased_ports[0], other)
+
+    def test_stopped_failed_recovery_notifies_window_but_does_not_apply_result(self):
+        worker = _RecoveryWorker()
+        worker.finish_immediately = False
+        coordinator = self._coordinator(worker)
+        coordinator._instrument_ports.remember_unreleased_port(Mock(), run=coordinator.prepared_run)
+        restored = []
+        coordinator.add_instrument_recovery_settled_observer(lambda: restored.append(True))
+        self.assertTrue(coordinator.start_instrument_recovery())
+        worker.error_message = "recovery cancelled"
+
+        self.assertTrue(coordinator.stop_instrument_worker(100))
+        self.assertEqual(restored, [True])
+        self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+        self.assertFalse(coordinator.instrument_recovery_in_progress())
+
+    def test_stop_timeout_does_not_notify_recovery_settled(self):
+        worker = _RecoveryWorker()
+        worker.finish_immediately = False
+        coordinator = self._coordinator(worker)
+        coordinator._instrument_ports.remember_unreleased_port(Mock(), run=coordinator.prepared_run)
+        restored = []
+        coordinator.add_instrument_recovery_settled_observer(lambda: restored.append(True))
+        worker.wait = lambda _timeout: False
+        self.assertTrue(coordinator.start_instrument_recovery())
+
+        self.assertFalse(coordinator.stop_instrument_worker(0))
+        self.assertEqual(restored, [])
+        self.assertTrue(coordinator.instrument_recovery_in_progress())
 
     def test_duplicate_recovery_request_is_rejected_while_worker_runs(self):
         worker = _RecoveryWorker()
         worker.finish_immediately = False
         coordinator = self._coordinator(worker)
-        coordinator._unreleased_ports = [Mock()]
+        coordinator._instrument_ports.remember_unreleased_port(Mock(), run=coordinator.prepared_run)
 
         self.assertTrue(coordinator.start_instrument_recovery())
         self.assertFalse(coordinator.start_instrument_recovery())

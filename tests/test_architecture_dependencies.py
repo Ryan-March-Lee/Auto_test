@@ -797,9 +797,11 @@ class ProductionDependencyTests(unittest.TestCase):
             self.assertTrue(handlers.get(name, "").startswith("self._on_connection_"))
         self.assertNotIn("worker.signals.", binding_source)
         coordinator_path = MAIN_WINDOW_SOURCE.with_name("application_coordinator.py")
+        manager_path = coordinator_path.with_name("instrument_worker_manager.py")
         coordinator_tree = _tree(coordinator_path)
+        manager_tree = _tree(manager_path)
         lifecycle_calls = [
-            node for node in ast.walk(coordinator_tree)
+            node for node in ast.walk(manager_tree)
             if isinstance(node, ast.Call) and _dotted_name(node.func) == "WorkerLifecycleCoordinator"
         ]
         self.assertTrue(any(
@@ -807,15 +809,15 @@ class ProductionDependencyTests(unittest.TestCase):
             for node in lifecycle_calls
         ))
         self.assertIn("self._connection_thread_lifecycle.bind", {
+            _dotted_name(node.func) for node in ast.walk(manager_tree) if isinstance(node, ast.Call)
+        })
+        self.assertIn("self._instrument_workers.start_connection", {
             _dotted_name(node.func) for node in ast.walk(coordinator_tree) if isinstance(node, ast.Call)
         })
-        self.assertIn("self._run_cleanup_safely", {
-            _dotted_name(node.func) for node in ast.walk(coordinator_tree) if isinstance(node, ast.Call)
-        })
-        cleanup = _method_source(coordinator_path, "_cleanup_connection_worker")
+        cleanup = _method_source(manager_path, "cleanup_connection")
         # 只约束真实调用顺序，不锁定参数排版、局部变量名或无关文本位置。
         ordered = _call_positions(cleanup, (
-            "self._adopt_worker_port", "take_port", "self._close_and_record",
+            "self.adopt_worker_port", "take_port", "self._close_handoff_port",
             "cleanup", "lifecycle.disconnect", "worker.deleteLater",
         ))
         self.assertEqual(ordered, sorted(ordered), "端口必须先于 Qt binding 和对象收尾")
@@ -841,13 +843,30 @@ class ProductionDependencyTests(unittest.TestCase):
             )
             for node in ast.walk(cleanup)
         ), "解绑必须位于 finally，cleanup 失败也不能留下活动 binding")
-        stop = _method_source(coordinator_path, "stop_instrument_worker")
+        stop = _method_source(manager_path, "stop")
         self.assertNotIn("processEvents", {
             _dotted_name(node.func) for node in ast.walk(stop) if isinstance(node, ast.Call)
         }, "主动停止不得先提交已排队的连接结果")
-        self.assertIn("self._cleanup_connection_worker", {
+        self.assertIn("self.cleanup_connection", {
             _dotted_name(node.func) for node in ast.walk(stop) if isinstance(node, ast.Call)
         })
+        recovery = _method_source(manager_path, "start_recovery")
+        recovery_calls = {
+            _dotted_name(node.func) for node in ast.walk(recovery) if isinstance(node, ast.Call)
+        }
+        self.assertIn("WorkerLifecycleCoordinator", recovery_calls)
+        self.assertIn("self._on_recovery_business_finished", {
+            _dotted_name(node) for node in ast.walk(recovery) if isinstance(node, ast.Attribute)
+        })
+        self.assertIn("self._on_recovery_thread_finished", {
+            _dotted_name(node) for node in ast.walk(recovery) if isinstance(node, ast.Attribute)
+        })
+        self.assertFalse(any(
+            isinstance(node, ast.Assign)
+            and any(_dotted_name(target) == "self._connection_shutdown_requested" for target in node.targets)
+            and isinstance(node.value, ast.Constant) and node.value.value is False
+            for node in ast.walk(stop)
+        ), "停止超时后不得在 stop 内恢复连接结果投递")
         self.assertIn(
             "error_callback=lambda message: self.on_measurement_error(message)",
             source,
@@ -1240,13 +1259,13 @@ class ProductionDependencyTests(unittest.TestCase):
         )
 
     def test_configuration_and_run_state_have_one_owner_each(self):
-        """D3/D4：配置与持久化状态归编辑控制器；运行契约与端口仍归协调器。"""
+        """D3/D4：配置与持久化状态归编辑控制器；运行契约仍归协调器。"""
         coordinator = _class_node(_tree(COORDINATOR_SOURCE), "ApplicationCoordinator")
         editing = _class_node(
             _tree(ROOT / "presentation" / "qt" / "configuration_editing.py"),
             "ConfigurationEditingController",
         )
-        coordinator_owned = {"prepared_run", "instrument_ctrl", "instrument_worker"}
+        coordinator_owned = {"prepared_run"}
         persistence_owned = {
             "config",
             "configuration_snapshots",
@@ -1256,7 +1275,7 @@ class ProductionDependencyTests(unittest.TestCase):
         }
         self.assertTrue(
             coordinator_owned <= _self_attr_writes(coordinator),
-            "ApplicationCoordinator 必须继续持有运行契约与端口: "
+            "ApplicationCoordinator 必须继续通过状态门面持有运行契约: "
             + ", ".join(sorted(coordinator_owned - _self_attr_writes(coordinator))),
         )
         self.assertTrue(
@@ -1362,6 +1381,163 @@ class ProductionDependencyTests(unittest.TestCase):
                 f"纯运行状态对象不得依赖 {module}",
             )
 
+    def test_instrument_ports_have_one_manager_owner(self):
+        """D6：协调器只转发端口门面，当前引用与未决清单由管理器唯一持有。"""
+        coordinator = _class_node(_tree(COORDINATOR_SOURCE), "ApplicationCoordinator")
+        manager_source = ROOT / "presentation" / "qt" / "instrument_port_lifecycle.py"
+        manager = _class_node(_tree(manager_source), "InstrumentPortManager")
+        port_fields = {"_instrument_ctrl", "_unreleased_ports"}
+        self.assertTrue(
+            port_fields <= _self_attr_writes(manager),
+            "仪器端口管理器必须唯一持有当前端口与未决清理清单",
+        )
+        business_methods = ast.ClassDef(
+            name="ApplicationCoordinatorPortBusinessMethods",
+            bases=[],
+            keywords=[],
+            body=[
+                node
+                for node in coordinator.body
+                if not isinstance(node, ast.FunctionDef)
+                or not any(
+                    isinstance(decorator, ast.Name) and decorator.id == "property"
+                    or isinstance(decorator, ast.Attribute)
+                    and decorator.attr in {"getter", "setter", "deleter"}
+                    for decorator in node.decorator_list
+                )
+            ],
+            decorator_list=[],
+        )
+        self.assertEqual(
+            _self_attr_writes(business_methods) & port_fields,
+            set(),
+            "协调器不得复制仪器端口管理器拥有的字段",
+        )
+        self.assertIn("_instrument_ports", _self_attr_writes(business_methods))
+        properties: dict[str, list[ast.FunctionDef]] = {}
+        for node in coordinator.body:
+            if isinstance(node, ast.FunctionDef):
+                properties.setdefault(node.name, []).append(node)
+        for name in ("instrument_ctrl", "_unreleased_ports"):
+            self.assertIn(name, properties, f"协调器必须保留 {name} 兼容门面")
+            self.assertTrue(
+                any(
+                    isinstance(decorator, ast.Name) and decorator.id == "property"
+                    for definition in properties[name]
+                    for decorator in definition.decorator_list
+                ),
+                f"协调器 {name} 必须通过属性转发，不能复制端口状态",
+            )
+        for module, _alias, _name in _imported_modules(_tree(manager_source)):
+            self.assertFalse(
+                _module_has_forbidden_root(
+                    module, {"PySide6", "qt", "application", "domain", "instrument", "app"}
+                ),
+                f"端口管理器不得依赖 {module}",
+            )
+
+    def test_instrument_workers_have_one_manager_owner(self):
+        """D7：线程、binding 与清理状态归管理器；协调器只保留兼容门面和事务回调。"""
+        coordinator = _class_node(_tree(COORDINATOR_SOURCE), "ApplicationCoordinator")
+        manager_source = ROOT / "presentation" / "qt" / "instrument_worker_manager.py"
+        manager = _class_node(_tree(manager_source), "InstrumentWorkerManager")
+        worker_fields = {
+            "_connection_worker",
+            "_connection_thread_lifecycle",
+            "_connection_cleanup",
+            "_connection_cleanup_pending",
+            "_connection_shutdown_requested",
+            "_recovery_worker",
+            "_recovery_lifecycle",
+            "_recovery_error",
+            "_recovery_succeeded",
+        }
+        self.assertTrue(
+            worker_fields <= _self_attr_writes(manager),
+            "worker 管理器必须唯一持有线程、binding 与清理状态: "
+            + ", ".join(sorted(worker_fields - _self_attr_writes(manager))),
+        )
+        business_methods = ast.ClassDef(
+            name="ApplicationCoordinatorWorkerBusinessMethods",
+            bases=[],
+            keywords=[],
+            body=[
+                node
+                for node in coordinator.body
+                if not isinstance(node, ast.FunctionDef)
+                or not any(
+                    isinstance(decorator, ast.Name) and decorator.id == "property"
+                    or isinstance(decorator, ast.Attribute)
+                    and decorator.attr in {"getter", "setter", "deleter"}
+                    for decorator in node.decorator_list
+                )
+            ],
+            decorator_list=[],
+        )
+        coordinator_writes = _self_attr_writes(business_methods)
+        self.assertEqual(
+            coordinator_writes & worker_fields,
+            set(),
+            "协调器不得复制 worker 管理器拥有的字段",
+        )
+        self.assertIn("_instrument_workers", coordinator_writes)
+        properties: dict[str, list[ast.FunctionDef]] = {}
+        for node in coordinator.body:
+            if isinstance(node, ast.FunctionDef):
+                properties.setdefault(node.name, []).append(node)
+        for name in (
+            "instrument_worker",
+            "_instrument_worker_factory",
+            "_instrument_recovery_worker_factory",
+            "_connection_thread_lifecycle",
+            "_connection_cleanup",
+            "_connection_cleanup_pending",
+            "instrument_recovery_worker",
+        ):
+            self.assertIn(name, properties, f"协调器必须保留 {name} 兼容门面")
+            self.assertTrue(
+                any(
+                    isinstance(decorator, ast.Name) and decorator.id == "property"
+                    for definition in properties[name]
+                    for decorator in definition.decorator_list
+                ),
+                f"协调器 {name} 必须通过属性转发，不能复制 worker 状态",
+            )
+        manager_modules = set(dependency_imports_in_tree(
+            _tree(manager_source),
+            manager_source,
+            frozenset({
+                "presentation.qt.run_flow_state",
+                "presentation.qt.run_session_state",
+                "presentation.qt.application_coordinator",
+            }),
+        ))
+        self.assertEqual(manager_modules, set(), "worker 管理器不得依赖运行状态或协调器")
+
+    def test_finalization_depends_on_narrow_configuration_and_preparation_ports(self):
+        source = ROOT / "presentation" / "qt" / "run_finalization.py"
+        transaction = _class_node(_tree(source), "RunFinalizationTransaction")
+        writes = _self_attr_writes(transaction)
+        self.assertTrue({"_configuration", "_run_preparation"} <= writes)
+        host_attributes = {
+            _dotted_name(node)
+            for node in ast.walk(transaction)
+            if isinstance(node, ast.Attribute)
+        }
+        for forbidden in (
+            "self._host.config",
+            "self._host._factories",
+            "self._host.test_config_page",
+            "self._host.configuration_editor",
+            "self._host.save_configuration",
+            "self._host._discard_pending_run",
+        ):
+            self.assertNotIn(forbidden, host_attributes)
+        modules = set(dependency_imports_in_tree(
+            _tree(source), source, frozenset({"PySide6", "app", "instrument", "infrastructure"})
+        ))
+        self.assertEqual(modules, set(), "最终化事务不得创建 Qt、硬件或仓储对象")
+
     def test_main_window_cannot_create_runs_without_the_coordinator(self):
         tree = _tree(MAIN_WINDOW_SOURCE)
         modules = {module for module, _alias, _name in _imported_modules(tree)}
@@ -1395,14 +1571,22 @@ class ProductionDependencyTests(unittest.TestCase):
             "仪器连接 worker 的构造属于协调器，主窗口只连接信号",
         )
         coordinator_tree = _tree(COORDINATOR_SOURCE)
-        # C4：worker 类型和连接工厂都由 app 组合根注入；协调器只调用工厂。
-        calls = {
+        manager_tree = _tree(ROOT / "presentation" / "qt" / "instrument_worker_manager.py")
+        # C4/D7：worker 类型和连接工厂由 app 组合根注入，管理器创建线程；协调器只委托。
+        coordinator_calls = {
             _called_name(node.func)
             for node in ast.walk(coordinator_tree)
             if isinstance(node, ast.Call)
         }
-        self.assertIn("_instrument_worker_factory", calls)
-        self.assertIn("_instrument_recovery_worker_factory", calls)
+        self.assertIn("start_connection", coordinator_calls)
+        self.assertIn("start_recovery", coordinator_calls)
+        manager_calls = {
+            _called_name(node.func)
+            for node in ast.walk(manager_tree)
+            if isinstance(node, ast.Call)
+        }
+        self.assertIn("_connection_worker_factory", manager_calls)
+        self.assertIn("_recovery_worker_factory", manager_calls)
 
     def test_integration_tests_do_not_import_private_doubles_from_other_tests(self):
         """共享替身只能来自 tests/support，不能依赖另一接线模块的私有实现。"""

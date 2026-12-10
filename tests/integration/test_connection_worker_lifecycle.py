@@ -17,7 +17,7 @@ from shiboken6 import isValid
 from presentation.qt.application_coordinator import ApplicationCoordinator
 from presentation.qt.run_flow_state import RunFlowState
 from presentation.qt.connection_worker_binding import ConnectionWorkerBinding
-from presentation.qt.workers import InstrumentWorker
+from presentation.qt.workers import InstrumentRecoveryWorker, InstrumentWorker
 from tests.contract_doubles import contract_run
 from tests.support.qt_cleanup import flush_deferred_deletes
 from tests.support.qt_runtime_factories import coordinator_factory_kwargs
@@ -254,7 +254,7 @@ class ConnectionWorkerLifecycleTests(unittest.TestCase):
         worker.signals.message.emit("late while bound")
         QTest.qWait(10)
         try:
-            self.assertEqual(sum(event.endswith("late while bound") for event in self._logs()), 1, self.events)
+            self.assertFalse(any(event.endswith("late while bound") for event in self._logs()), self.events)
         finally:
             release.set()
         self.assertTrue(worker.wait(5000))
@@ -266,6 +266,189 @@ class ConnectionWorkerLifecycleTests(unittest.TestCase):
         self.assertIs(self.coordinator.state, RunFlowState.RECONNECT_REQUIRED)
         self.assertIsNone(self.coordinator.instrument_worker)
         self.assert_worker_destroyed(worker)
+
+    def test_stop_timeout_discards_queued_result_after_real_thread_exit(self):
+        ready, release = Event(), Event()
+        port = _Port(self.events)
+
+        class PauseAfterResult(InstrumentWorker):
+            def run(self):
+                super().run()
+                ready.set()
+                release.wait(5)
+
+        def factory(run):
+            worker = PauseAfterResult(
+                run, connect_factory=lambda _run: port, sleep_fn=lambda _: None
+            )
+            self.workers.append(worker)
+            return worker
+
+        self.coordinator._instrument_worker_factory = factory
+        self.assertTrue(self.coordinator._start_connection_worker(self.run, self.window_bind))
+        worker = self.workers[-1]
+        try:
+            self.assertTrue(ready.wait(5))
+            self.assertFalse(self.coordinator.stop_instrument_worker(0))
+            release.set()
+            self.assertTrue(worker.wait(5000))
+            self.app.processEvents()
+            self.assertNotIn("result", self.events)
+            self.assertIs(self.coordinator.state, RunFlowState.FINALIZING)
+            self.assertEqual(port.close_calls, 0)
+            self.assertTrue(self.coordinator.stop_instrument_worker(5000))
+            self.app.processEvents()
+            self.assertIs(self.coordinator.state, RunFlowState.RECONNECT_REQUIRED)
+            self.assertEqual(port.close_calls, 1)
+        finally:
+            release.set()
+
+    def test_cancel_while_connecting_settles_pending_once_after_thread_exit(self):
+        started, release = Event(), Event()
+        port = _Port(self.events)
+        self.coordinator.prepared_run = None
+        self.coordinator._reconnecting = False
+        self.coordinator._stage_pending_run(self.run, created_here=False)
+        settled = []
+        self.coordinator.add_finalization_settled_observer(lambda: settled.append(True))
+
+        def connect(_run):
+            started.set()
+            release.wait(5)
+            return port
+
+        worker = self._start(connect_factory=connect, sleep_fn=lambda _: None)
+        try:
+            self.assertTrue(started.wait(5))
+            self.assertTrue(self.coordinator.request_connection_cancel())
+            self.app.processEvents()
+            self.assertTrue(self.coordinator.has_pending_run())
+            self.assertEqual(settled, [])
+        finally:
+            release.set()
+        self.assertTrue(worker.wait(5000))
+        self.app.processEvents()
+        self.assertEqual(port.close_calls, 1)
+        self.assertIsNone(self.coordinator.instrument_worker)
+        self.assertFalse(self.coordinator.has_pending_run())
+        self.assertFalse(self.coordinator.connection_cancelling)
+        self.assertIs(self.coordinator.state, RunFlowState.CONFIGURING)
+        self.assertEqual(settled, [True])
+
+    def test_unreported_connection_exit_compensates_once_and_notifies_window(self):
+        restored = []
+        self.coordinator.add_finalization_settled_observer(lambda: restored.append(True))
+
+        class SilentWorker(InstrumentWorker):
+            def run(self):
+                self.emit_message("silent failure")
+
+        def factory(run):
+            worker = SilentWorker(run, connect_factory=lambda _run: None)
+            self.workers.append(worker)
+            return worker
+
+        self.coordinator._instrument_worker_factory = factory
+        self.assertTrue(self.coordinator._start_connection_worker(self.run, self.window_bind))
+        worker = self.workers[-1]
+        self.assertTrue(worker.wait(5000))
+        self.app.processEvents()
+        flush_deferred_deletes()
+
+        self.assertEqual(restored, [True])
+        self.assertIs(self.coordinator.state, RunFlowState.RECONNECT_REQUIRED)
+        self.assertIsNone(self.coordinator.instrument_worker)
+
+    def test_recovery_failure_finishes_on_real_thread_without_business_finished(self):
+        stale = _Port(self.events)
+        self.coordinator._instrument_ports.remember_unreleased_port(stale, run=self.run)
+        self.coordinator._state = RunFlowState.MANUAL_CLEANUP_REQUIRED
+
+        def fail_connect(_run):
+            raise OSError("offline")
+
+        self.coordinator._instrument_recovery_worker_factory = lambda run: InstrumentRecoveryWorker(
+            run, connect_factory=fail_connect
+        )
+        self.assertTrue(self.coordinator.start_instrument_recovery())
+        worker = self.coordinator.instrument_recovery_worker
+        self.workers.append(worker)
+        self.assertTrue(worker.wait(5000))
+        self.app.processEvents()
+        flush_deferred_deletes()
+
+        self.assertIsNone(self.coordinator.instrument_recovery_worker)
+        self.assertFalse(self.coordinator.instrument_recovery_in_progress())
+        self.assertIs(self.coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+        self.assert_worker_destroyed(worker)
+
+    def test_recovery_success_waits_for_real_thread_exit_before_reconnect(self):
+        ready, release = Event(), Event()
+        recovered = _Port(self.events)
+        stale = _Port(self.events)
+        self.coordinator._instrument_ports.remember_unreleased_port(stale, run=self.run)
+        self.coordinator._state = RunFlowState.MANUAL_CLEANUP_REQUIRED
+
+        class PauseAfterSuccess(InstrumentRecoveryWorker):
+            def run(self):
+                super().run()
+                ready.set()
+                release.wait(5)
+
+        self.coordinator._instrument_recovery_worker_factory = lambda run: PauseAfterSuccess(
+            run, connect_factory=lambda _run: recovered
+        )
+        self.assertTrue(self.coordinator.start_instrument_recovery())
+        worker = self.coordinator.instrument_recovery_worker
+        self.workers.append(worker)
+        try:
+            self.assertTrue(ready.wait(5))
+            self.app.processEvents()
+            self.assertIs(self.coordinator.instrument_recovery_worker, worker)
+            self.assertTrue(self.coordinator.instrument_recovery_in_progress())
+            self.assertIs(self.coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+            release.set()
+            self.assertTrue(worker.wait(5000))
+            self.app.processEvents()
+            self.assertIsNone(self.coordinator.instrument_recovery_worker)
+            self.assertIs(self.coordinator.state, RunFlowState.RECONNECT_REQUIRED)
+        finally:
+            release.set()
+
+    def test_stopped_recovery_failure_notifies_once_after_real_thread_exit(self):
+        started, release = Event(), Event()
+        stale = _Port(self.events)
+        self.coordinator._instrument_ports.remember_unreleased_port(stale, run=self.run)
+        self.coordinator._state = RunFlowState.MANUAL_CLEANUP_REQUIRED
+        settled = []
+        self.coordinator.add_instrument_recovery_settled_observer(lambda: settled.append(True))
+
+        def connect(_run):
+            started.set()
+            release.wait(5)
+            raise OSError("recovery stopped")
+
+        self.coordinator._instrument_recovery_worker_factory = lambda run: InstrumentRecoveryWorker(
+            run, connect_factory=connect
+        )
+        self.assertTrue(self.coordinator.start_instrument_recovery())
+        worker = self.coordinator.instrument_recovery_worker
+        self.workers.append(worker)
+        try:
+            self.assertTrue(started.wait(5))
+            self.assertFalse(self.coordinator.stop_instrument_worker(0))
+            self.assertEqual(settled, [])
+            release.set()
+            self.assertTrue(worker.wait(5000))
+            self.assertTrue(self.coordinator.stop_instrument_worker(5000))
+            self.assertEqual(settled, [True])
+            self.assertIsNone(self.coordinator.instrument_recovery_worker)
+            self.assertIs(self.coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+            self.app.processEvents()
+            flush_deferred_deletes()
+            self.assert_worker_destroyed(worker)
+        finally:
+            release.set()
 
     def test_failed_start_cleanup_retries_without_delivering_late_callbacks(self):
         cleanup_calls = []

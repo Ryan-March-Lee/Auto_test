@@ -16,7 +16,9 @@ from tests.support.qt_cleanup import flush_deferred_deletes
 class _Window(QObject):
     def __init__(self):
         super().__init__()
-        self.coordinator = SimpleNamespace(instrument_worker=None)
+        self.coordinator = SimpleNamespace(
+            instrument_worker=None, accepts_connection_worker_events=lambda: True
+        )
         self.events = []
 
     def on_instrument_controller_ready(self, port):
@@ -107,7 +109,7 @@ class ConnectionWorkerBindingTests(unittest.TestCase):
         self._emit_all(new)
         self.assertEqual(len(self.window.events), 5)
 
-    def test_recovery_finished_uses_lifecycle_and_restores_page_once(self):
+    def test_recovery_request_leaves_thread_finished_to_the_manager(self):
         worker = _Worker()
         coordinator = self.window.coordinator
         coordinator.state = RunFlowState.MANUAL_CLEANUP_REQUIRED
@@ -118,11 +120,7 @@ class ConnectionWorkerBindingTests(unittest.TestCase):
         self.assertEqual(self.window.events, [("restore",)])
 
         worker.signals.finished.emit()
-        self.assertEqual(self.window.events, [("restore",), ("restore",)])
-
-        # 完成回调消费后必须解绑，迟到重复 finished 不再触发窗口动作。
-        worker.signals.finished.emit()
-        self.assertEqual(self.window.events, [("restore",), ("restore",)])
+        self.assertEqual(self.window.events, [("restore",)])
 
 
 if __name__ == "__main__":

@@ -1,14 +1,185 @@
-"""仪器端口清理与阶段结算的无状态纯工具。
+"""仪器端口所有权、未决清理与阶段结算。
 
-本模块只解释端口操作的结果：关闭失败、阶段是否可安全复用以及错误如何描述。
-它不持有端口引用，不维护未决清单，也不决定运行状态；端口所有权和相应状态转换
-仍由 :class:`presentation.qt.application_coordinator.ApplicationCoordinator` 负责。
+:class:`InstrumentPortManager` 唯一持有当前仪器端口和清理失败后的未决清单，按对象
+身份去重，并在失败时保留引用供重试。管理器只返回清理事实，不决定运行状态、pending
+补偿或 worker 生命周期；这些事务编排仍由协调器负责。同模块的无状态工具可独立解释
+单次关闭、阶段结算与错误描述结果。
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
+
+
+class InstrumentPortManager:
+    """当前端口与未决清理清单的唯一所有者；只报告事实，不编排运行事务。"""
+
+    def __init__(self, *, log: Callable[[str], Any]) -> None:
+        if not callable(log):
+            raise TypeError("仪器端口管理器必须显式注入日志回调")
+        self._log = log
+        self._instrument_ctrl: Any = None
+        self._unreleased_ports: list[Any] = []
+        # 端口与创建它的冻结运行身份成对保存；恢复不能验证另一套设备。
+        self._port_runs: list[tuple[Any, Any]] = []
+
+    @property
+    def current_port(self) -> Any:
+        return self._instrument_ctrl
+
+    @current_port.setter
+    def current_port(self, port: Any) -> None:
+        """迁移期兼容直接赋值；生产交接使用 :meth:`install_port`。"""
+        if self._instrument_ctrl is not None and self._instrument_ctrl is not port:
+            self._forget_port_run(self._instrument_ctrl)
+        self._instrument_ctrl = port
+        if port is not None:
+            self._bind_port_run(port, None)
+
+    def install_port(self, port: Any, *, run: Any = None) -> bool:
+        """接管端口及其运行来源；已有当前端口时拒绝覆盖。"""
+        if port is None or self._instrument_ctrl is not None:
+            return False
+        self._instrument_ctrl = port
+        self._bind_port_run(port, run)
+        return True
+
+    def _bind_port_run(self, port: Any, run: Any) -> None:
+        for index, (existing, _run) in enumerate(self._port_runs):
+            if existing is port:
+                if run is not None:
+                    self._port_runs[index] = (port, run)
+                return
+        self._port_runs.append((port, run))
+
+    def port_run(self, port: Any) -> Any:
+        """返回端口对应的冻结运行身份；未知来源返回 None。"""
+        for existing, run in self._port_runs:
+            if existing is port:
+                return run
+        return None
+
+    def recovery_run_candidate(self) -> tuple[Any, bool]:
+        """返回未决端口共同对应的运行；来源未知或混杂时拒绝恢复。"""
+        runs = [self.port_run(port) for port in self._unreleased_ports]
+        if not runs or any(run is None for run in runs):
+            return None, False
+        first = runs[0]
+        return first, all(run is first for run in runs)
+
+    def take_current_port(self) -> Any:
+        """取走当前端口引用；调用方在关闭结果确认前必须继续持有它。"""
+        port = self._instrument_ctrl
+        self._instrument_ctrl = None
+        return port
+
+    def settle_current_port(self) -> bool | None:
+        """返回阶段是否可复用；``None`` 表示调用方必须完整关闭当前端口。
+
+        管理器不解除测量 controller 的引用，也不决定关闭后的运行状态，只保留当前
+        端口供协调器按原有顺序解除引用并执行完整关闭。
+        """
+        port = self._instrument_ctrl
+        if port is None:
+            return True
+        errors = settle_instrument_stage(port)
+        if errors is None:
+            self._log("仪器端口没有阶段结算入口；按完整关闭处理，下一阶段需要重新连接")
+            return None
+        if errors:
+            self._log("阶段结束安全清理失败: " + describe_cleanup_errors(errors))
+            return None
+        self._log("阶段完成，仪器端口已确认安全并保留供下一阶段复用")
+        return True
+
+    def close_port(
+        self, port: Any, *, failure_message: str = "仪器清理失败", run: Any = None
+    ) -> bool:
+        """关闭端口；失败时按对象身份及其运行来源登记。"""
+        errors = close_instrument_port(port)
+        if not errors:
+            self.forget_unreleased_port(port)
+            return True
+        self._log(f"{failure_message}: {describe_cleanup_errors(errors)}")
+        self.remember_unreleased_port(port, run=run)
+        return False
+
+    def remember_unreleased_port(self, port: Any, *, run: Any = None) -> None:
+        """按对象身份收管未确认关闭的端口，并保留其冻结运行来源。"""
+        if port is None:
+            return
+        self._bind_port_run(port, run)
+        if not any(existing is port for existing in self._unreleased_ports):
+            self._unreleased_ports.append(port)
+
+    def forget_unreleased_port(self, port: Any) -> None:
+        """移除同一对象身份的未决记录。"""
+        self._unreleased_ports = [
+            existing for existing in self._unreleased_ports if existing is not port
+        ]
+        self._forget_port_run(port)
+
+    def _forget_port_run(self, port: Any) -> None:
+        self._port_runs = [item for item in self._port_runs if item[0] is not port]
+
+    @property
+    def unreleased_ports(self) -> tuple[Any, ...]:
+        """未决清单快照；外部不能绕过管理器增删引用。"""
+        return tuple(self._unreleased_ports)
+
+    def replace_unreleased_ports(self, ports: Iterable[Any]) -> None:
+        """迁移期兼容整体赋值；保留仍存在端口的已知来源并按身份去重。"""
+        retained = tuple(ports)
+        self._unreleased_ports = []
+        self._port_runs = [item for item in self._port_runs if any(item[0] is port for port in retained)]
+        for port in retained:
+            self.remember_unreleased_port(port)
+
+    def has_unreleased_ports(self) -> bool:
+        return bool(self._unreleased_ports)
+
+    def unreleased_port_count(self) -> int:
+        return len(self._unreleased_ports)
+
+    def retry_unreleased_ports(self) -> bool:
+        """重试未决清理；只返回是否全部完成，不修改运行或 pending 状态。"""
+        remaining = []
+        for port in tuple(self._unreleased_ports):
+            retry = getattr(port, "retry_held_power_shutdown", None)
+            try:
+                if retry is not None:
+                    retry()
+                errors = close_instrument_port(port)
+            except (RuntimeError, OSError, ValueError) as error:
+                errors = (error,)
+            if errors:
+                remaining.append(port)
+                self._log("未决仪器清理仍失败: " + describe_cleanup_errors(errors))
+            else:
+                self._forget_port_run(port)
+        self._unreleased_ports = remaining
+        return not remaining
+
+    def release_stale_ports_after_recovery(self, recovered_run: Any) -> bool:
+        """只清除本次恢复验证过的同一运行端口；未知或其他运行继续阻断。
+
+        同一冻结运行的新会话已确认安全后，旧 transport 的释放失败不再重新判为
+        未知；但它绝不能替另一份运行或来源不明的端口作安全证明。
+        """
+        if recovered_run is None:
+            return False
+        remaining = []
+        for port in tuple(self._unreleased_ports):
+            if self.port_run(port) is not recovered_run:
+                remaining.append(port)
+                continue
+            errors = close_instrument_port(port)
+            if errors:
+                self._log("恢复后释放旧仪器会话未确认: " + describe_cleanup_errors(errors))
+            self._forget_port_run(port)
+        self._unreleased_ports = remaining
+        return not remaining
 
 
 def close_instrument_port(port: Any) -> tuple[BaseException, ...]:
@@ -85,6 +256,7 @@ def describe_cleanup_errors(errors: Iterable[BaseException]) -> str:
 
 
 __all__ = [
+    "InstrumentPortManager",
     "close_instrument_port",
     "describe_cleanup_errors",
     "settle_instrument_stage",

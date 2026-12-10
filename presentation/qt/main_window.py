@@ -89,6 +89,8 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
             warn=lambda title, message: QMessageBox.warning(self, title, message),
             error=self.on_measurement_error,
         )
+        self.coordinator.add_finalization_settled_observer(self._restore_test_config_page)
+        self.coordinator.add_instrument_recovery_settled_observer(self._restore_test_config_page)
         self._connection_binding = ConnectionWorkerBinding(self)
         self.measurement_controller.signals.thread_finished.connect(
             self._on_measurement_controller_thread_finished

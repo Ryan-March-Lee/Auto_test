@@ -51,6 +51,21 @@ COORDINATOR_FINALIZATION_ENTRY_NAMES = (
     "_settle_port_after_stage",
 )
 
+#: D8：正式运行最终化事务内部节点。协调器仅保留兼容门面，事务模块持有编排。
+FINALIZATION_TRANSACTION_ENTRY_NAMES = (
+    "finalize_configuration",
+    "prepare_pending_run",
+    "commit_finalization",
+    "fail_finalization",
+    "cancel_finalization",
+    "reconnect_current_run",
+    "abandon_pending_run",
+    "has_pending_run",
+    "_abort_finalization",
+    "_compensate_pending_run",
+    "_discard_pending_run",
+)
+
 #: 窗口里负责把页面意图接到协调器事务、并在连接结束事件上提交/补偿的槽。
 WINDOW_FINALIZATION_ENTRY_NAMES = (
     "_finalize_run",

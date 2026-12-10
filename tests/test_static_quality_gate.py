@@ -30,6 +30,7 @@ from pathlib import Path
 
 from tests.support.run_flow_contract import (
     COORDINATOR_FINALIZATION_ENTRY_NAMES,
+    FINALIZATION_TRANSACTION_ENTRY_NAMES,
     SINGLE_FINALIZATION_ENTRY_NAMES,
     WINDOW_FINALIZATION_ENTRY_NAMES,
     call_sites,
@@ -227,11 +228,17 @@ BROAD_CATCH_BASELINE = {
         "ApplicationCoordinator._commit_simulated_run#1",
         # 回滚/人工清理已经确定结果，刷新状态文案失败不能再改写事务结论。
         "ApplicationCoordinator._run_cleanup_safely#1",
-        "ApplicationCoordinator._freeze_pending_run#1",
-        "ApplicationCoordinator._compensate_pending_run#1",
         "ApplicationCoordinator.load_prepared_run#1",
-        "ApplicationCoordinator._start_connection_worker#1",
-        "ApplicationCoordinator.start_instrument_recovery#1",
+    ),
+    "presentation/qt/run_finalization.py": (
+        "RunFinalizationTransaction._freeze_pending_run#1",
+        "RunFinalizationTransaction._compensate_pending_run#1",
+    ),
+    "presentation/qt/instrument_worker_manager.py": (
+        "InstrumentWorkerManager.prepare_connection#1",
+        "InstrumentWorkerManager.start_connection#1",
+        "InstrumentWorkerManager.start_connection#2",
+        "InstrumentWorkerManager.start_recovery#1",
     ),
     "presentation/qt/measurement_controller.py": (
         "MeasurementController._start#1",
@@ -534,6 +541,19 @@ FINALIZATION_COMPENSATION_CHAIN = {
     },
     "presentation/qt/application_coordinator.py": {
         "definitions": COORDINATOR_FINALIZATION_ENTRY_NAMES,
+        "calls": (
+            ("finalize_configuration", "finalize_configuration"),
+            ("commit_finalization", "commit_finalization"),
+            ("fail_finalization", "fail_finalization"),
+            ("cancel_finalization", "cancel_finalization"),
+            ("_compensate_pending_run", "_compensate_pending_run"),
+            ("release_port_after_measurement", "_settle_port_after_stage"),
+            ("release_port_after_measurement", "_close_port_after_stage"),
+            ("_settle_port_after_stage", "settle_current_port"),
+        ),
+    },
+    "presentation/qt/run_finalization.py": {
+        "definitions": FINALIZATION_TRANSACTION_ENTRY_NAMES,
         "imports": (("application.run_service", "discard_unstarted_run"),),
         "calls": (
             ("finalize_configuration", "prepare_pending_run"),
@@ -541,18 +561,32 @@ FINALIZATION_COMPENSATION_CHAIN = {
             ("prepare_pending_run", "_save_configuration_for_finalize"),
             ("prepare_pending_run", "_release_previous_port_for_finalize"),
             ("prepare_pending_run", "_freeze_pending_run"),
+            ("_freeze_pending_run", "prepare"),
+            ("reconnect_current_run", "_start_connection_worker"),
             ("commit_finalization", "accept_instrument_controller"),
+            ("_abort_finalization", "has_unadopted_ports"),
             ("_abort_finalization", "_compensate_pending_run"),
             ("_compensate_pending_run", "_discard_pending_run"),
             ("_discard_pending_run", "discard_unstarted_run"),
-            ("release_port_after_measurement", "_settle_port_after_stage"),
-            ("release_port_after_measurement", "_close_port_after_stage"),
-            ("_settle_port_after_stage", "settle_instrument_stage"),
         ),
     },
     "presentation/qt/instrument_port_lifecycle.py": {
-        "definitions": ("settle_instrument_stage",),
-        "calls": (("settle_instrument_stage", "end_stage"),),
+        "definitions": ("settle_instrument_stage", "settle_current_port"),
+        "calls": (
+            ("settle_current_port", "settle_instrument_stage"),
+            ("settle_instrument_stage", "end_stage"),
+        ),
+    },
+    "presentation/qt/instrument_worker_manager.py": {
+        "definitions": ("start_connection", "cleanup_connection", "start_recovery", "stop"),
+        "calls": (
+            ("cleanup_connection", "adopt_worker_port"),
+            ("cleanup_connection", "_close_handoff_port"),
+            ("cleanup_connection", "cleanup"),
+            ("cleanup_connection", "disconnect"),
+            ("cleanup_connection", "deleteLater"),
+            ("stop", "cleanup_connection"),
+        ),
     },
     "presentation/qt/main_window.py": {
         "definitions": WINDOW_FINALIZATION_ENTRY_NAMES,
@@ -876,25 +910,54 @@ class RunFlowEntryGateTests(unittest.TestCase):
 
     def test_only_window_assemblies_open_the_finalization_transaction(self):
         """两种装配互斥，均须经同一个协调器的待提交运行与端口事务。"""
-        expected = {
+        window_callers = {
             "presentation/qt/main_window.py",
             "presentation/qt/quick/configuration_window.py",
         }
+        internal_callers = {
+            "presentation/qt/application_coordinator.py",
+            "presentation/qt/run_finalization.py",
+        }
         entry_names = set(SINGLE_FINALIZATION_ENTRY_NAMES)
-        callers: dict[str, set[str]] = {}
+        callers: dict[str, set[tuple[str, str]]] = {}
+
+        def dotted(node):
+            if isinstance(node, ast.Name):
+                return node.id
+            if isinstance(node, ast.Attribute):
+                prefix = dotted(node.value)
+                return f"{prefix}.{node.attr}" if prefix else node.attr
+            return ""
+
         for path in _production_sources():
-            for name, _lineno in call_sites(_tree(path), entry_names):
-                callers.setdefault(name, set()).add(_relative(path))
+            for node in ast.walk(_tree(path)):
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                    continue
+                if node.func.attr in entry_names:
+                    callers.setdefault(node.func.attr, set()).add(
+                        (_relative(path), dotted(node.func.value))
+                    )
         problems = []
         for name in SINGLE_FINALIZATION_ENTRY_NAMES:
             actual = callers.get(name, set())
-            if actual == expected:
-                continue
-            problems.append(f"{name} 的调用文件为 {sorted(actual)}")
+            for window in window_callers:
+                if (window, "self.coordinator") not in actual:
+                    problems.append(f"{name} 缺少 {window} 的 self.coordinator 委托")
+            for caller, receiver in actual:
+                allowed = (
+                    caller in window_callers and receiver == "self.coordinator"
+                    or caller == "presentation/qt/quick/configuration_window.py"
+                    and name == "cancel_finalization" and receiver == "coordinator"
+                    or caller == "presentation/qt/application_coordinator.py"
+                    and receiver == "self._finalization"
+                    or caller == "presentation/qt/run_finalization.py" and receiver == "self"
+                )
+                if not allowed:
+                    problems.append(f"{name} 存在越界调用 {caller}: {receiver}")
         self.assertEqual(
             problems,
             [],
-            "最终化/提交/失败补偿只能由登记的窗口装配转发到协调器: "
+            "最终化/提交/失败补偿只能由登记的窗口装配经协调器门面进入事务: "
             + "; ".join(problems),
         )
 

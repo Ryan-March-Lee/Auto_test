@@ -21,6 +21,7 @@ from application.dto.simulated_run import SimulatedRunAssembly
 from application.errors import ConfigurationError
 from application.simulation_run import SimulationMarker, SimulationReadingsDigest
 from presentation.qt import application_coordinator as coordinator_module
+from presentation.qt import instrument_port_lifecycle
 from presentation.qt.application_coordinator import ApplicationCoordinator
 from presentation.qt.run_flow_state import RunFlowState
 from presentation.qt.simulated_run import SimulatedRunContext
@@ -415,7 +416,7 @@ class SimulatedRunCommitRollbackTests(unittest.TestCase):
         ), patch.object(
             coordinator._factories.simulation_discard, "discard", return_value=_discard_outcome()
         ), patch.object(
-            coordinator_module, "close_instrument_port",
+            instrument_port_lifecycle, "close_instrument_port",
             return_value=(RuntimeError("RF 未确认关闭"),),
         ):
             matcher.return_value.match.return_value = SimpleNamespace(snapshot_name="Mock")

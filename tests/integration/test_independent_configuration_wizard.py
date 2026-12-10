@@ -599,7 +599,7 @@ class IndependentWizardTests(unittest.TestCase):
                 self.assertFalse(wizard.test.state["editable"])
                 if snapshot is mock:
                     coordinator._mock_paths = MockDataPathService(Path(__file__).resolve().parents[2])
-                    with patch.object(coordinator, "_instrument_worker_factory") as real_worker:
+                    with patch.object(coordinator._instrument_workers, "_connection_worker_factory") as real_worker:
                         self.click("configurationFinalize")
                         real_worker.assert_not_called()
                     self.assertEqual(wizard.page, "cable_loss", wizard.message)
@@ -1260,7 +1260,7 @@ class IndependentWizardTests(unittest.TestCase):
         wizard.returnToWelcome()
         with (patch("presentation.qt.measurement_worker_factories.simulation_sleep_fn", return_value=lambda _seconds: None),
               patch("infrastructure.persistence.stage_artifact_repository._default_report_plots", return_value=({}, ())),
-              patch.object(coordinator, "_instrument_worker_factory", side_effect=AssertionError("仿真不得连接仪器"))):
+              patch.object(coordinator._instrument_workers, "_connection_worker_factory", side_effect=AssertionError("仿真不得连接仪器"))):
             controller = self.enter_mock_measurement(bundled_data=False)
             run = coordinator.prepared_run
             self.assertTrue(run.run_directory.is_relative_to(coordinator.paths.simulation_runs_root))
@@ -2068,6 +2068,48 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertEqual(recovered_port.close_calls, 1)
         self.assertFalse(coordinator.controller.is_busy)
         self.assertEqual(self.wizard.page, "test")
+
+    def test_failed_recovery_restores_quick_controls_without_business_finished(self):
+        coordinator = self.open_saved_test_configuration()
+
+        class OfflinePort(_ConnectedPort):
+            fail_close = True
+            def close_all(self, *, close_rf=False):
+                super().close_all(close_rf=close_rf)
+                return [RuntimeError("signal source offline")] if self.fail_close else []
+
+        offline_port = OfflinePort()
+        coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
+            run, connect_factory=lambda _run: offline_port, sleep_fn=lambda _seconds: None,
+        )
+        click_quick_control(self.window, "configurationFinalize")
+        self.assertTrue(coordinator.instrument_worker.wait(5000))
+        self.app.processEvents()
+        self.assertFalse(self.window.close())
+        self.app.processEvents()
+        self.wizard.confirmClose(True)
+        self.app.processEvents()
+        self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+
+        def fail_connect(_run):
+            raise OSError("recovery offline")
+
+        coordinator._instrument_recovery_worker_factory = lambda run: InstrumentRecoveryWorker(
+            run, connect_factory=fail_connect,
+        )
+        self.click("configurationRecoverConnection")
+        deadline = monotonic() + 5
+        while coordinator.instrument_recovery_in_progress() and monotonic() < deadline:
+            self.app.processEvents()
+            sleep(0.01)
+
+        self.assertFalse(coordinator.instrument_recovery_in_progress())
+        self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+        self.assertFalse(self.wizard.test.state["recovering"])
+        self.assertTrue(quick_control(self.window, "configurationRetryCleanup").property("enabled"))
+        offline_port.fail_close = False
+        self.click("configurationRetryCleanup")
+        self.assertFalse(coordinator.has_unreleased_ports())
 
     def test_close_failure_after_connection_commit_keeps_forms_frozen(self):
         coordinator = self.open_saved_test_configuration()

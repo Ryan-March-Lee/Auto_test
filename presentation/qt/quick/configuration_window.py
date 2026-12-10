@@ -452,6 +452,8 @@ def build_configuration_window(*, paths=None, config_path=None, scanner_factory=
         scanner_factory or build_device_scanner_factory(paths),
         simulation_history_service_factory=build_simulation_history_service_factory(paths),
     )
+    coordinator.add_finalization_settled_observer(wizard._restore_test_config_page)
+    coordinator.add_instrument_recovery_settled_observer(wizard._restore_test_config_page)
     engine, window = load_application_window({
         "wizard": wizard, "welcomeForm": wizard.welcome, "tokens": WIZARD_THEME,
         "discoveryForm": wizard.discovery,

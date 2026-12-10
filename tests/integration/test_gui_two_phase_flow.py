@@ -601,7 +601,7 @@ class ApplicationCoordinatorRunLifecycleTests(unittest.TestCase):
         coordinator.test_config_page = page
         coordinator.config = {}
         coordinator.update_configuration_from_ui = MagicMock()
-        coordinator.save_configuration = MagicMock(return_value=True)
+        coordinator._configuration_editing.save_configuration = MagicMock(return_value=True)
 
         prepared = _resolvable_contract_run()
         with patch(
@@ -617,7 +617,7 @@ class ApplicationCoordinatorRunLifecycleTests(unittest.TestCase):
         self.assertIs(coordinator.state, RunFlowState.FINALIZING)
         self.assertIs(coordinator.instrument_worker.run, prepared)
         self.assertTrue(coordinator.instrument_worker.started)
-        coordinator.save_configuration.assert_called_once_with()
+        coordinator._configuration_editing.save_configuration.assert_called_once_with()
         create.assert_called_once()
         args, kwargs = create.call_args
         self.assertEqual(args, (str(coordinator.config_path),))
@@ -647,7 +647,7 @@ class ApplicationCoordinatorRunLifecycleTests(unittest.TestCase):
         coordinator = self._coordinator()
         coordinator.test_config_page = page
         coordinator.update_configuration_from_ui = MagicMock()
-        coordinator.save_configuration = MagicMock(return_value=True)
+        coordinator._configuration_editing.save_configuration = MagicMock(return_value=True)
 
         prepared = _resolvable_contract_run()
         with patch(
@@ -666,7 +666,7 @@ class ApplicationCoordinatorRunLifecycleTests(unittest.TestCase):
         coordinator.config = {}
         coordinator.instrument_ctrl = port
         coordinator.update_configuration_from_ui = MagicMock()
-        coordinator.save_configuration = MagicMock(return_value=True)
+        coordinator._configuration_editing.save_configuration = MagicMock(return_value=True)
 
         prepared = _resolvable_contract_run()
         with patch(
@@ -694,8 +694,8 @@ class ApplicationCoordinatorRunLifecycleTests(unittest.TestCase):
         coordinator.instrument_ctrl = port
         coordinator.prepared_run = previous_run
         coordinator.update_configuration_from_ui = MagicMock()
-        coordinator.save_configuration = MagicMock(return_value=False)
-        coordinator.last_save_error = RuntimeError("配置保存失败：磁盘已满")
+        coordinator._configuration_editing.save_configuration = MagicMock(return_value=False)
+        coordinator._configuration_editing.last_save_error = RuntimeError("配置保存失败：磁盘已满")
 
         with patch(
             "app.gui_runtime.prepare_configuration"
@@ -722,7 +722,7 @@ class ApplicationCoordinatorRunLifecycleTests(unittest.TestCase):
         coordinator.instrument_ctrl = port
         coordinator.prepared_run = previous_run
         coordinator.update_configuration_from_ui = MagicMock()
-        coordinator.save_configuration = MagicMock(return_value=True)
+        coordinator._configuration_editing.save_configuration = MagicMock(return_value=True)
 
         with patch(
             "app.gui_runtime.prepare_configuration",

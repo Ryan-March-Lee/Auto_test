@@ -8,6 +8,7 @@ from typing import get_origin, get_type_hints
 
 from tests.support.run_flow_contract import (
     COORDINATOR_FINALIZATION_ENTRY_NAMES,
+    FINALIZATION_TRANSACTION_ENTRY_NAMES,
     FINALIZATION_WINDOW_CALLS,
     FINALIZATION_WINDOW_CONNECTIONS,
     WINDOW_FINALIZATION_ENTRY_NAMES,
@@ -189,6 +190,7 @@ FINALIZATION_ENTRY_BASELINE = {
         "attach_discovery_panel",
     ),
     "application_coordinator.py": COORDINATOR_FINALIZATION_ENTRY_NAMES,
+    "run_finalization.py": FINALIZATION_TRANSACTION_ENTRY_NAMES,
 }
 
 

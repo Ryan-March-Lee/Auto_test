@@ -8,10 +8,12 @@ from unittest.mock import Mock
 from application.ports.stage_result_adoption import ExternalStageResultAdoptionPort
 from domain.run.models import RunStatus, default_manifest
 from presentation.qt.application_coordinator import ApplicationCoordinator
+from presentation.qt.run_session_state import RunSessionState
 
 
 def _coordinator(*, status=RunStatus.CREATED, prepared=True):
     coordinator = ApplicationCoordinator.__new__(ApplicationCoordinator)
+    coordinator._run_session = RunSessionState()
     repository = Mock()
     repository.load_manifest.return_value = default_manifest("run-1", status=status)
     coordinator.prepared_run = (

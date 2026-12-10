@@ -32,7 +32,7 @@ from infrastructure.filesystem.paths import MockDataPathService, PathService
 from infrastructure.persistence.configuration_snapshot_repository import (
     FileConfigurationSnapshotRepository,
 )
-from presentation.qt.application_coordinator import RunFlowState
+from presentation.qt.run_flow_state import RunFlowState
 from presentation.qt.cable_loss_page import CableLossPage
 from presentation.qt.measurement_stage import MEASUREMENT_STAGES
 from presentation.qt.measurement_state import MeasurementStatus

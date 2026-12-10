@@ -49,7 +49,6 @@ COORDINATOR_FINALIZATION_ENTRY_NAMES = (
     "_discard_pending_run",
     "release_port_after_measurement",
     "_settle_port_after_stage",
-    "settle_instrument_stage",
 )
 
 #: 窗口里负责把页面意图接到协调器事务、并在连接结束事件上提交/补偿的槽。

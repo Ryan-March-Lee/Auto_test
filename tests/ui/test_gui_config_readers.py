@@ -1,4 +1,4 @@
-"""配置读取、组装与保存：控件读取归 ConfigFormState，保存归运行协调器。"""
+"""配置读取、组装与保存：控件读取归 ConfigFormState，持久化归配置编辑控制器。"""
 
 import json
 import unittest
@@ -585,7 +585,7 @@ class CoordinatorConfigBuildTests(unittest.TestCase):
 
 
 class CoordinatorConfigSaveTests(unittest.TestCase):
-    """步骤6-7: 配置保存只由协调器写入正式配置文件。"""
+    """步骤6-7: 配置保存只由编辑控制器写入正式配置文件。"""
 
     def setUp(self):
         self.service = MagicMock()

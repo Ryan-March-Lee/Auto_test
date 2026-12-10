@@ -5,7 +5,7 @@ import math
 
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
-from ..application_coordinator import RunFlowState
+from ..run_flow_state import RunFlowState
 from ..config_form_adapter import ConfigurationFormAdapter
 from ..config_form_bindings import effective_device_bindings, power_supply_binding_problems
 from ..config_page_widgets import POWER_RANGE_DBM, POWER_STEP_RANGE_DB

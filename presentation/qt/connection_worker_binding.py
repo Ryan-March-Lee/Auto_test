@@ -5,7 +5,7 @@ from collections.abc import Callable
 from PySide6.QtCore import QObject, Slot
 from PySide6.QtWidgets import QMessageBox
 
-from .application_coordinator import RunFlowState
+from .run_flow_state import RunFlowState
 from .worker_lifecycle import WorkerLifecycleCoordinator
 
 

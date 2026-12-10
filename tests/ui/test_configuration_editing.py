@@ -1,0 +1,519 @@
+"""PG-04 D3/D4：配置读取、共享草稿与持久化控制器的独立契约。"""
+
+import ast
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+from presentation.qt.config_projection import ConfigBackfillError
+from presentation.qt.configuration_editing import (
+    ConfigurationEditingController,
+    PowerConfigurationPagePort,
+    TestConfigurationPagePort,
+)
+
+
+class _Signals:
+    def connect(self, *_args, **_kwargs):
+        return None
+
+
+class _Page:
+    device_selection_finished = _Signals()
+    validation_failed = _Signals()
+    form_changed = _Signals()
+    fragment_changed = _Signals()
+    input_changed = _Signals()
+    configuration_loaded = _Signals()
+
+    def __init__(self, *, valid=True, apply_error=None):
+        self.config = {}
+        self.valid = valid
+        self.apply_error = apply_error
+        self.bases = []
+        self.applied = []
+        self.read_only = []
+        self.simulation = []
+        self.build_calls = 0
+        self.validate_calls = 0
+        self.dirty = False
+
+    def build_config(self, base=None):
+        self.build_calls += 1
+        self.bases.append(base)
+        return {**dict(base or {}), self.name: self.value}
+
+    def apply_config(self, config):
+        self.applied.append(config)
+        if self.apply_error is not None:
+            raise self.apply_error
+        self.config = dict(config)
+
+    def capture_edit_state(self):
+        return dict(self.config)
+
+    def restore_edit_state(self, config):
+        self.config = dict(config)
+
+    def validate(self):
+        self.validate_calls += 1
+        return self.valid
+
+    def set_run_status(self, _text):
+        return None
+
+    def driver_mode_requested(self):
+        return False
+
+    def set_read_only(self, reason):
+        self.read_only.append(reason)
+
+    def set_simulation_mode(self, enabled, reason):
+        self.simulation.append((enabled, reason))
+
+    def is_dirty(self):
+        return self.dirty
+
+    def mark_clean(self):
+        self.dirty = False
+
+
+def _saveable_config():
+    return {
+        "schema_version": "1.1",
+        "test_frequencies": [2.4],
+        "signal_source": {
+            "power_scan_plans": [
+                {"start_power": -10.0, "step": 1.0, "stop_power": 0.0}
+            ]
+        },
+        "compression_point": {"type": "5dB"},
+        "driver_mode": {"enabled": False},
+        "attenuator": {"type": "30dB"},
+        "dut_config": {"max_input_power": 30.0},
+    }
+
+
+def _controller(
+    *,
+    repository=None,
+    provider=None,
+    snapshots=None,
+    read_only=None,
+    simulation=False,
+    changed=None,
+    persisted=None,
+    loaded=None,
+    template=None,
+):
+    return ConfigurationEditingController(
+        repository if repository is not None else MagicMock(),
+        configuration_provider=provider,
+        configuration_template=template,
+        configuration_snapshots=snapshots,
+        configuration_author=lambda config: {**config, "schema_version": "1.2"},
+        read_only_reason=read_only or (lambda: None),
+        simulation_active=lambda: simulation,
+        log=lambda _message: None,
+        warn=lambda _title, _message: None,
+        configuration_changed=changed,
+        configuration_persisted=persisted,
+        configuration_loaded=loaded,
+    )
+
+
+class ConfigurationEditingControllerTests(unittest.TestCase):
+    def test_page_protocols_have_exactly_the_declared_capabilities(self):
+        def public_methods(protocol):
+            return {
+                name
+                for name, value in vars(protocol).items()
+                if not name.startswith("_") and callable(value)
+            }
+
+        self.assertEqual(
+            public_methods(TestConfigurationPagePort),
+            {"validate", "build_config", "apply_config", "set_run_status", "driver_mode_requested"},
+        )
+        self.assertEqual(
+            public_methods(PowerConfigurationPagePort),
+            {"validate", "build_config", "apply_config"},
+        )
+
+    def test_both_pages_share_the_controller_draft_identity(self):
+        controller = _controller()
+        page = _Page()
+        page.name, page.value = "test", 1
+        power = _Page()
+        power.name, power.value = "power", 2
+        controller.bind_test_config_page(page)
+        controller.bind_power_page(power)
+        draft = {"kept": True}
+
+        controller.config = draft
+        updated = controller.update_configuration_from_ui()
+
+        self.assertIs(controller.config, updated)
+        self.assertIs(page.config, updated)
+        self.assertIs(power.config, updated)
+        self.assertIs(page.bases[-1], draft)
+        self.assertIs(power.bases[-1]["test"], 1)
+        self.assertEqual(updated, {"kept": True, "test": 1, "power": 2})
+
+    def test_validation_merges_before_checking_both_pages(self):
+        controller = _controller()
+        page = _Page(valid=False)
+        page.name, page.value = "test", 1
+        power = _Page()
+        power.name, power.value = "power", 2
+        controller.bind_test_config_page(page)
+        controller.bind_power_page(power)
+
+        self.assertFalse(controller.validate_configuration())
+
+        self.assertEqual(page.validate_calls, 1)
+        self.assertEqual(power.validate_calls, 0)
+        self.assertIs(page.config, controller.config)
+        self.assertEqual(controller.config["power"], 2)
+
+    def test_read_only_and_simulation_queries_never_read_page_values(self):
+        controller = _controller(read_only=lambda: "1.0 只读", simulation=True)
+        page = _Page()
+        controller.bind_test_config_page(page)
+        draft = {"schema_version": "1.0"}
+        controller.config = draft
+
+        self.assertIs(controller.update_configuration_from_ui(), draft)
+        self.assertEqual(page.build_calls, 0)
+        reason = controller.sync_page_read_only(controller.simulation_read_only_reason())
+        self.assertEqual(reason, "1.0 只读")
+        self.assertEqual(page.read_only, ["1.0 只读"])
+        self.assertEqual(page.simulation[0][0], True)
+
+    def test_mock_session_alone_keeps_the_loaded_document_unchanged(self):
+        controller = _controller(simulation=True)
+        page = _Page()
+        controller.bind_test_config_page(page)
+        draft = {"mock": True}
+        controller.config = draft
+
+        self.assertIs(controller.update_configuration_from_ui(), draft)
+        self.assertEqual(page.build_calls, 0)
+
+    def test_load_uses_repository_and_seeds_only_when_missing(self):
+        repository = MagicMock()
+        repository.load.return_value = {"current": True}
+        controller = _controller(repository=repository)
+
+        loaded = controller.load_configuration()
+
+        self.assertEqual(loaded, {"current": True})
+        self.assertIs(loaded, controller.config)
+        repository.save.assert_not_called()
+
+        repository.load.side_effect = FileNotFoundError("missing")
+        template = {"template": True}
+        seeded = _controller(repository=repository, template=lambda: template)
+        self.assertEqual(seeded.load_configuration(), template)
+        self.assertTrue(seeded.seeded_configuration_from_template)
+        repository.save.assert_called_once_with(template)
+
+    def test_configuration_port_is_resolved_lazily(self):
+        repository = MagicMock()
+        repository.load.return_value = {"current": True}
+        source = MagicMock(return_value=repository)
+        controller = _controller(provider=source)
+        source.assert_not_called()
+
+        self.assertEqual(controller.load_configuration(), {"current": True})
+        source.assert_called_once_with()
+
+    def test_configuration_provider_failure_uses_the_normal_load_warning(self):
+        warnings = []
+        controller = ConfigurationEditingController(
+            configuration_provider=MagicMock(side_effect=RuntimeError("unavailable")),
+            read_only_reason=lambda: None,
+            simulation_active=lambda: False,
+            log=lambda _message: None,
+            warn=lambda title, message: warnings.append((title, message)),
+        )
+
+        self.assertEqual(controller.load_configuration(), {})
+        self.assertEqual(warnings, [("配置加载", "无法加载配置文件: unavailable")])
+
+    def test_configuration_provider_missing_error_never_seeds_from_template(self):
+        """提供器自身缺文件属于装配失败，不是配置仓储缺少当前配置。"""
+        template = MagicMock(return_value={"template": True})
+        warnings = []
+        controller = ConfigurationEditingController(
+            configuration_provider=MagicMock(side_effect=FileNotFoundError("port missing")),
+            configuration_template=template,
+            read_only_reason=lambda: None,
+            simulation_active=lambda: False,
+            log=lambda _message: None,
+            warn=lambda title, message: warnings.append((title, message)),
+        )
+        controller.config = {"stale": True}
+        controller.seeded_configuration_from_template = True
+
+        self.assertEqual(controller.load_configuration(), {})
+
+        self.assertEqual(warnings, [("配置加载", "无法加载配置文件: port missing")])
+        self.assertFalse(controller.seeded_configuration_from_template)
+        template.assert_not_called()
+
+    def test_load_failure_clears_stale_draft_without_using_template(self):
+        repository = MagicMock()
+        repository.load.side_effect = OSError("broken")
+        template = MagicMock(return_value={"template": True})
+        warnings = []
+        controller = ConfigurationEditingController(
+            repository,
+            configuration_template=template,
+            read_only_reason=lambda: None,
+            simulation_active=lambda: False,
+            log=lambda _message: None,
+            warn=lambda title, message: warnings.append((title, message)),
+        )
+        controller.config = {"stale": True}
+
+        self.assertEqual(controller.load_configuration(), {})
+        self.assertEqual(warnings, [("配置加载", "无法加载配置文件: broken")])
+        template.assert_not_called()
+        repository.save.assert_not_called()
+
+    def test_backfill_is_atomic_and_keeps_previous_draft_on_failure(self):
+        controller = _controller()
+        page = _Page()
+        page.config = {"old": True}
+        power = _Page(apply_error=ConfigBackfillError("power failed"))
+        power.config = {"old": True}
+        controller.bind_test_config_page(page)
+        controller.bind_power_page(power)
+        controller.config = {"old": True}
+
+        with self.assertRaises(ConfigBackfillError):
+            controller.apply_draft({"new": True})
+
+        self.assertEqual(page.config, {"old": True})
+        self.assertEqual(power.config, {"old": True})
+        self.assertEqual(controller.config, {"old": True})
+
+    def test_committing_a_draft_keeps_both_pages_on_the_same_object(self):
+        controller = _controller()
+        page = _Page()
+        power = _Page()
+        controller.bind_test_config_page(page)
+        controller.bind_power_page(power)
+        draft = {"new": True}
+
+        controller.commit_draft(draft)
+
+        self.assertIs(controller.config, draft)
+        self.assertIs(page.config, draft)
+        self.assertIs(power.config, draft)
+
+    def test_run_backfill_uses_an_isolated_deep_copy(self):
+        controller = _controller()
+        page = _Page()
+        controller.bind_test_config_page(page)
+        frozen = {"nested": {"values": [1.0]}}
+
+        self.assertTrue(controller.apply_run_configuration(SimpleNamespace(hardware_config=frozen)))
+        controller.config["nested"]["values"].append(2.0)
+
+        self.assertEqual(frozen, {"nested": {"values": [1.0]}})
+
+    def test_save_configuration_authors_the_document_and_notifies_the_session(self):
+        repository = MagicMock()
+        persisted = MagicMock()
+        controller = _controller(repository=repository, persisted=persisted)
+        controller.config = _saveable_config()
+
+        self.assertTrue(controller.save_configuration())
+
+        repository.save.assert_called_once_with(controller.config)
+        persisted.assert_called_once_with()
+        self.assertIsNone(controller.last_save_error)
+        self.assertEqual(controller.config["schema_version"], "1.2")
+
+    def test_save_failure_keeps_the_original_error_and_does_not_notify_the_session(self):
+        repository = MagicMock()
+        failure = OSError("磁盘已满")
+        repository.save.side_effect = failure
+        persisted = MagicMock()
+        controller = _controller(repository=repository, persisted=persisted)
+        controller.config = _saveable_config()
+
+        self.assertFalse(controller.save_configuration())
+
+        self.assertIs(controller.last_save_error, failure)
+        persisted.assert_not_called()
+
+    def test_mock_read_only_blocks_direct_and_named_saves_before_persistence(self):
+        repository = MagicMock()
+        snapshots = MagicMock()
+        persisted = MagicMock()
+        controller = _controller(
+            repository=repository,
+            snapshots=snapshots,
+            simulation=True,
+            persisted=persisted,
+        )
+        controller.config = _saveable_config()
+        page = _Page()
+        controller.bind_test_config_page(page)
+
+        self.assertFalse(controller.save_configuration())
+        named = controller.save_named_configuration("Mock 副本")
+
+        self.assertFalse(named.configuration_saved)
+        self.assertIsNone(named.snapshot)
+        repository.save.assert_not_called()
+        snapshots.save.assert_not_called()
+        persisted.assert_not_called()
+        self.assertIn("Mock 仿真配置", str(controller.last_save_error))
+
+    def test_named_snapshot_success_keeps_the_snapshot_and_partial_success_semantics(self):
+        repository = MagicMock()
+        snapshots = MagicMock()
+        snapshot = SimpleNamespace(display_name="功放测试")
+        snapshots.save.return_value = snapshot
+        controller = _controller(repository=repository, snapshots=snapshots)
+        controller.config = _saveable_config()
+        page = _Page()
+        page.name, page.value = "test", 1
+        controller.bind_test_config_page(page)
+
+        saved = controller.save_named_configuration(
+            "功放测试", rack_slots={"DP8B1519": 4}
+        )
+
+        self.assertTrue(saved.configuration_saved)
+        self.assertIs(saved.snapshot, snapshot)
+        self.assertIs(controller.last_configuration_snapshot, snapshot)
+        snapshots.save.assert_called_once_with(
+            "功放测试", controller.config, rack_slots={"DP8B1519": 4}
+        )
+
+        snapshots.save.side_effect = OSError("磁盘已满")
+        partial = controller.save_named_configuration("功放测试")
+
+        self.assertTrue(partial.configuration_saved)
+        self.assertIsNone(partial.snapshot)
+        self.assertIn("当前工作配置已保存", str(partial.error))
+        self.assertIsNone(controller.last_configuration_snapshot)
+        self.assertIs(controller.last_save_error, partial.error)
+
+    def test_named_snapshot_does_not_write_when_the_current_configuration_fails(self):
+        repository = MagicMock()
+        repository.save.side_effect = OSError("磁盘已满")
+        snapshots = MagicMock()
+        controller = _controller(repository=repository, snapshots=snapshots)
+        controller.config = _saveable_config()
+        page = _Page()
+        page.name, page.value = "test", 1
+        controller.bind_test_config_page(page)
+
+        saved = controller.save_named_configuration("功放测试")
+
+        self.assertFalse(saved.configuration_saved)
+        self.assertIsNone(saved.snapshot)
+        self.assertIs(saved.error, controller.last_save_error)
+        snapshots.save.assert_not_called()
+
+    def test_named_snapshot_load_uses_an_isolated_draft_and_notifies_the_session(self):
+        document = _saveable_config()
+        document["nested"] = {"values": [1.0]}
+        snapshots = MagicMock()
+        snapshots.load.return_value = document
+        loaded = MagicMock()
+        persisted = MagicMock()
+        changed = MagicMock()
+        controller = _controller(
+            snapshots=snapshots,
+            loaded=loaded,
+            persisted=persisted,
+            changed=changed,
+        )
+        page = _Page()
+        controller.bind_test_config_page(page)
+        controller.config = {"old": True}
+
+        def prepare(draft):
+            draft["projected"] = True
+
+        self.assertTrue(
+            controller.load_named_configuration(
+                "configurations/功放测试/功放测试.json",
+                mock_name="mock",
+                prepare_projection=prepare,
+            )
+        )
+
+        self.assertIsNot(controller.config, document)
+        self.assertIsNot(controller.config["nested"], document["nested"])
+        self.assertTrue(controller.config["projected"])
+        self.assertIs(page.config, controller.config)
+        loaded.assert_called_once_with("mock")
+        persisted.assert_called_once_with()
+        changed.assert_called_once_with()
+        self.assertIsNone(controller.last_load_error)
+
+    def test_named_snapshot_load_failure_keeps_the_previous_draft(self):
+        snapshots = MagicMock()
+        snapshots.load.side_effect = ValueError("坏文件")
+        loaded = MagicMock()
+        persisted = MagicMock()
+        controller = _controller(
+            snapshots=snapshots, loaded=loaded, persisted=persisted
+        )
+        original = {"old": True}
+        controller.config = original
+        controller.bind_test_config_page(_Page())
+
+        self.assertFalse(
+            controller.load_named_configuration("configurations/x/x.json")
+        )
+
+        self.assertIs(controller.config, original)
+        self.assertIsInstance(controller.last_load_error, ValueError)
+        loaded.assert_not_called()
+        persisted.assert_not_called()
+
+    def test_dirty_and_input_errors_delegate_to_shared_editor(self):
+        controller = _controller()
+        editor = MagicMock()
+        editor.is_dirty.return_value = True
+        editor.input_errors.return_value = {"frequency": "bad"}
+        controller.configuration_editor = editor
+
+        self.assertTrue(controller.is_dirty())
+        self.assertEqual(controller.input_errors(), {"frequency": "bad"})
+
+    def test_configuration_change_notification_is_explicit(self):
+        changed = MagicMock()
+        controller = _controller(changed=changed)
+        controller.apply_draft({"new": True})
+        changed.assert_not_called()
+
+        controller.notify_configuration_changed()
+
+        changed.assert_called_once_with()
+
+    def test_controller_has_no_run_port_or_worker_dependency(self):
+        path = Path(__file__).parents[2] / "presentation" / "qt" / "configuration_editing.py"
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+        modules = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                modules.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                modules.add(node.module)
+        forbidden = ("application_coordinator", "instrument", "workers", "run_session", "simulated_run")
+        self.assertFalse([module for module in modules if module.startswith(forbidden)])
+
+
+if __name__ == "__main__":
+    unittest.main()

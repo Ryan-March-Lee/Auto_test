@@ -25,12 +25,10 @@ from domain.run.models import RunStatus, default_manifest
 from presentation.qt.application_coordinator import (
     ApplicationCoordinator,
     TestConfigurationPagePort,
-    RunFlowState,
-    close_instrument_port,
-    describe_cleanup_errors,
 )
 from presentation.qt.config_projection import ConfigBackfillError
 from presentation.qt.measurement_state import MeasurementKind, MeasurementStatus
+from presentation.qt.run_flow_state import RunFlowState
 from tests.support.runtime_factories import coordinator_factory_kwargs
 
 RUN_ID = "20261027T101500Z_c0ffee01"
@@ -274,29 +272,6 @@ class PortCleanupContractTests(unittest.TestCase):
             controller.shutdown(5000)
             app.processEvents()
             flush_deferred_deletes()
-
-    def test_close_returns_structured_errors_for_unknown_close_result(self):
-        class _Port:
-            def close_all(self, *, close_rf=False):
-                return object()
-
-        errors = close_instrument_port(_Port())
-        self.assertEqual(len(errors), 1)
-        self.assertIn("无法判定", str(errors[0]))
-
-    def test_close_captures_raised_exceptions_as_errors(self):
-        class _Port:
-            def close_all(self, *, close_rf=False):
-                raise RuntimeError("连接已损坏")
-
-        errors = close_instrument_port(_Port())
-        self.assertEqual(len(errors), 1)
-        self.assertEqual(str(errors[0]), "连接已损坏")
-
-    def test_describe_cleanup_errors_lists_every_failure(self):
-        text = describe_cleanup_errors([RuntimeError("RF 失败"), ValueError("电源失败")])
-        self.assertIn("RuntimeError: RF 失败", text)
-        self.assertIn("ValueError: 电源失败", text)
 
     def test_release_success_clears_the_port(self):
         coordinator = _coordinator()
@@ -1804,10 +1779,10 @@ class ConfigurationPagePortTests(unittest.TestCase):
         power = _Page(valid=False)
         coordinator = _coordinator(page=page)
         coordinator.bind_power_page(power)
-        coordinator.update_configuration_from_ui = MagicMock()
+        coordinator._configuration_editing.update_configuration_from_ui = MagicMock()
 
         self.assertFalse(coordinator.validate_configuration())
-        coordinator.update_configuration_from_ui.assert_called_once_with()
+        coordinator._configuration_editing.update_configuration_from_ui.assert_called_once_with()
 
     def test_run_configuration_backfill_rolls_back_both_pages_on_failure(self):
         page = _Page()

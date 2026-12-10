@@ -14,7 +14,8 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 from shiboken6 import isValid
 
-from presentation.qt.application_coordinator import ApplicationCoordinator, RunFlowState
+from presentation.qt.application_coordinator import ApplicationCoordinator
+from presentation.qt.run_flow_state import RunFlowState
 from presentation.qt.connection_worker_binding import ConnectionWorkerBinding
 from presentation.qt.workers import InstrumentWorker
 from tests.contract_doubles import contract_run

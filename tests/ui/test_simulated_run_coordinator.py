@@ -21,7 +21,8 @@ from application.dto.simulated_run import SimulatedRunAssembly
 from application.errors import ConfigurationError
 from application.simulation_run import SimulationMarker, SimulationReadingsDigest
 from presentation.qt import application_coordinator as coordinator_module
-from presentation.qt.application_coordinator import ApplicationCoordinator, RunFlowState
+from presentation.qt.application_coordinator import ApplicationCoordinator
+from presentation.qt.run_flow_state import RunFlowState
 from presentation.qt.simulated_run import SimulatedRunContext
 from tests.support.runtime_factories import coordinator_factory_kwargs
 

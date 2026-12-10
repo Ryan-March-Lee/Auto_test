@@ -27,7 +27,7 @@ from infrastructure.persistence.configuration_snapshot_repository import (
     FileConfigurationSnapshotRepository,
 )
 from infrastructure.persistence.run_repository import RunRepository
-from presentation.qt.application_coordinator import RunFlowState
+from presentation.qt.run_flow_state import RunFlowState
 from presentation.qt.measurement_console import CheckState
 from presentation.qt.measurement_controller_contract import ControllerState
 from presentation.qt.measurement_stage import StageState

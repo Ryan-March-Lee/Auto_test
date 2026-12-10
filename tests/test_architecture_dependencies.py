@@ -1138,10 +1138,43 @@ class ProductionDependencyTests(unittest.TestCase):
             "MainWindow 不得直接调用 app.gui_runtime 测量组装函数: " + ", ".join(sorted(calls)),
         )
 
-    def test_run_coordinator_talks_to_the_test_config_page_through_a_narrow_port(self):
-        """步骤 10：协调器不读控件，只依赖配置页的五个窄接口。"""
-        source = COORDINATOR_SOURCE.read_text(encoding="utf-8-sig")
-        tree = _tree(COORDINATOR_SOURCE)
+    def test_configuration_editing_talks_to_the_test_config_page_through_a_narrow_port(self):
+        """D3：编辑控制器不读控件，只依赖配置页的五个窄接口。"""
+        editing_source = ROOT / "presentation" / "qt" / "configuration_editing.py"
+        source = editing_source.read_text(encoding="utf-8-sig")
+        tree = _tree(editing_source)
+        coordinator_source = COORDINATOR_SOURCE.read_text(encoding="utf-8-sig")
+        for widget in (
+            "driver_power_source_combo",
+            "freq_start",
+            "freq_stop",
+            "freq_step",
+            "freq_extra",
+            "sg_address",
+            "power_config_widgets",
+            "power_assignment_widgets",
+            "widget_host",
+        ):
+            self.assertNotIn(
+                widget,
+                source,
+                f"配置编辑控制器不得引用控件 {widget}；配置页应通过窄端口交互",
+            )
+            self.assertNotIn(widget, coordinator_source, "协调器不得重新接管控件读取")
+
+        # 协议只有一个定义；协调器仅再导入同一对象以保留既有公共 API。
+        coordinator_tree = _tree(COORDINATOR_SOURCE)
+        self.assertTrue(
+            any(
+                isinstance(node, ast.ImportFrom)
+                and node.level == 1
+                and node.module == "configuration_editing"
+                and {"TestConfigurationPagePort", "PowerConfigurationPagePort"}
+                <= {alias.name for alias in node.names}
+                for node in ast.walk(coordinator_tree)
+            ),
+            "协调器必须从编辑控制器导入配置页端口，而不是保留第二套协议",
+        )
         for widget in (
             "driver_power_source_combo",
             "freq_start",
@@ -1206,22 +1239,128 @@ class ProductionDependencyTests(unittest.TestCase):
             "MainWindow 新增测量业务状态写入: " + ", ".join(sorted(added_writes)),
         )
 
-    def test_run_coordinator_owns_configuration_run_contract_and_instrument_port(self):
-        """步骤 10：配置、运行契约和端口只有协调器一个所有者。"""
+    def test_configuration_and_run_state_have_one_owner_each(self):
+        """D3/D4：配置与持久化状态归编辑控制器；运行契约与端口仍归协调器。"""
         coordinator = _class_node(_tree(COORDINATOR_SOURCE), "ApplicationCoordinator")
-        owned = {"config", "prepared_run", "instrument_ctrl", "instrument_worker"}
-        self.assertTrue(
-            owned <= _self_attr_writes(coordinator),
-            "ApplicationCoordinator 必须持有配置、运行契约和端口: "
-            + ", ".join(sorted(owned - _self_attr_writes(coordinator))),
+        editing = _class_node(
+            _tree(ROOT / "presentation" / "qt" / "configuration_editing.py"),
+            "ConfigurationEditingController",
         )
+        coordinator_owned = {"prepared_run", "instrument_ctrl", "instrument_worker"}
+        persistence_owned = {
+            "config",
+            "configuration_snapshots",
+            "last_save_error",
+            "last_load_error",
+            "last_configuration_snapshot",
+        }
+        self.assertTrue(
+            coordinator_owned <= _self_attr_writes(coordinator),
+            "ApplicationCoordinator 必须继续持有运行契约与端口: "
+            + ", ".join(sorted(coordinator_owned - _self_attr_writes(coordinator))),
+        )
+        self.assertTrue(
+            persistence_owned <= _self_attr_writes(editing),
+            "编辑控制器必须唯一持有配置草稿、持久化端口与错误状态: "
+            + ", ".join(sorted(persistence_owned - _self_attr_writes(editing))),
+        )
+        properties: dict[str, list[ast.FunctionDef]] = {}
+        for node in coordinator.body:
+            if isinstance(node, ast.FunctionDef):
+                properties.setdefault(node.name, []).append(node)
+        for name in (
+            "config",
+            "test_config_page",
+            "power_page",
+            "configuration_editor",
+            "configuration_snapshots",
+            "last_save_error",
+            "last_load_error",
+            "last_configuration_snapshot",
+        ):
+            self.assertIn(name, properties, f"协调器必须保留 {name} 门面属性")
+            self.assertTrue(
+                any(
+                    isinstance(decorator, ast.Name) and decorator.id == "property"
+                    for definition in properties[name]
+                    for decorator in definition.decorator_list
+                ),
+                f"协调器 {name} 必须通过属性转发，不能复制编辑状态",
+            )
         window_writes = _self_attr_writes(_main_window_class(_tree(MAIN_WINDOW_SOURCE)))
         self.assertEqual(
-            window_writes & owned,
+            window_writes & (coordinator_owned | persistence_owned),
             set(),
-            "MainWindow 不得重新持有配置/运行/端口状态: "
-            + ", ".join(sorted(window_writes & owned)),
+            "MainWindow 不得重新持有配置/持久化/运行/端口状态: "
+            + ", ".join(sorted(window_writes & (coordinator_owned | persistence_owned))),
         )
+
+    def test_run_session_identity_has_one_state_owner(self):
+        """D5：pending 与所有权集中登记；协调器只保留转发和事务编排。"""
+        coordinator = _class_node(_tree(COORDINATOR_SOURCE), "ApplicationCoordinator")
+        state_source = ROOT / "presentation" / "qt" / "run_session_state.py"
+        state = _class_node(_tree(state_source), "RunSessionState")
+        state_fields = {
+            node.target.id
+            for node in state.body
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+        }
+        identity_fields = {
+            "_prepared_run",
+            "_background_run",
+            "_pending_run",
+            "_pending_run_created_here",
+            "_saved_configuration_pending",
+            "_reconnecting",
+            "_connection_cancelling",
+        }
+        self.assertTrue(
+            identity_fields <= state_fields,
+            "运行会话状态对象必须集中持有身份、所有权与最终化标志",
+        )
+        # 兼容属性本身会转发同名私有字段；只检查实际业务方法，排除 property/setter。
+        business_methods = ast.ClassDef(
+            name="ApplicationCoordinatorBusinessMethods",
+            bases=[],
+            keywords=[],
+            body=[
+                node
+                for node in coordinator.body
+                if not isinstance(node, ast.FunctionDef)
+                or not any(
+                    isinstance(decorator, ast.Name) and decorator.id == "property"
+                    or isinstance(decorator, ast.Attribute)
+                    and decorator.attr in {"getter", "setter", "deleter"}
+                    for decorator in node.decorator_list
+                )
+            ],
+            decorator_list=[],
+        )
+        coordinator_writes = _self_attr_writes(business_methods)
+        self.assertEqual(
+            coordinator_writes & identity_fields,
+            set(),
+            "协调器不得在状态对象之外复制运行会话字段",
+        )
+        self.assertIn("_run_session", coordinator_writes)
+        self.assertTrue(
+            {
+                "register_pending",
+                "commit_pending",
+                "clear_pending",
+                "restore_identity",
+                "clear_identity",
+            }
+            <= {node.name for node in state.body if isinstance(node, ast.FunctionDef)},
+            "状态对象必须提供成对登记、提交、补偿与身份清除操作",
+        )
+        for module, _alias, _name in _imported_modules(_tree(state_source)):
+            self.assertFalse(
+                _module_has_forbidden_root(
+                    module, {"PySide6", "qt", "application", "domain", "instrument", "app"}
+                ),
+                f"纯运行状态对象不得依赖 {module}",
+            )
 
     def test_main_window_cannot_create_runs_without_the_coordinator(self):
         tree = _tree(MAIN_WINDOW_SOURCE)

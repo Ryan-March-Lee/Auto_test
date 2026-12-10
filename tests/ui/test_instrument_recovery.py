@@ -2,7 +2,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from presentation.qt.application_coordinator import ApplicationCoordinator, RunFlowState
+from presentation.qt.application_coordinator import ApplicationCoordinator
+from presentation.qt.run_flow_state import RunFlowState
 from presentation.qt.workers import InstrumentRecoveryWorker
 from tests.contract_doubles import contract_run
 from tests.support.runtime_factories import coordinator_factory_kwargs

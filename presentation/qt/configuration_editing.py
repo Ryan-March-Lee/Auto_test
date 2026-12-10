@@ -1,0 +1,472 @@
+"""两个配置页的读取、共享草稿、校验、持久化与只读同步控制器。
+
+本模块只拥有呈现层配置状态：当前配置文档、两个页面窄端口、共享
+:class:`ConfigurationEditor`、保存/加载错误以及最近一次命名快照。它可以读取注入的
+配置端口、在配置缺失时请求模板，合并/校验/回填两页片段，并保存正式配置或命名快照；
+不访问运行、仪器端口或 worker。保存成功或命名快照加载成功后，只通过显式会话回调
+通知 :class:`ApplicationCoordinator` 重新判断旧运行上下文是否仍可复用。
+
+两个页面始终共享同一份 ``config`` 草稿对象。版本只读结论来自 application 的
+authoring 服务；Mock/仿真只读原因由协调器查询后传入，控制器不感知运行状态。
+"""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import Any, Callable, Mapping, Protocol, runtime_checkable
+
+from application.dto.configuration_snapshots import validate_configuration_name
+from application.errors import ConfigurationError
+from application.ports.configuration_snapshots import (
+    ConfigurationSaveOutcome,
+    ConfigurationSnapshot,
+    ConfigurationSnapshotRepository,
+)
+
+from .config_projection import ConfigBackfillError
+from .configuration_editor import ConfigurationEditor, apply_config_to_pages
+
+MOCK_SIMULATION_READ_ONLY_REASON = (
+    "Mock 仿真配置：参数固定只读，不能保存配置或连接真实仪器；"
+    "点击“连接仪器”进入仿真运行"
+)
+
+_TEST_CONFIG_PAGE_MEMBERS = (
+    "validate",
+    "build_config",
+    "apply_config",
+    "set_run_status",
+    "driver_mode_requested",
+)
+
+_POWER_PAGE_MEMBERS = (
+    "validate",
+    "build_config",
+    "apply_config",
+)
+
+
+@runtime_checkable
+class TestConfigurationPagePort(Protocol):
+    """配置页必须向编辑控制器提供的窄接口。"""
+
+    def validate(self) -> bool:
+        """校验当前表单；返回是否可以通过。"""
+
+    def build_config(self, base: Any = None) -> dict[str, Any]:
+        """按当前控件值组装配置，``base`` 为组装基线。"""
+
+    def apply_config(self, config: dict[str, Any]) -> None:
+        """把冻结配置回填到控件；失败时抛出 ``ConfigBackfillError``。"""
+
+    def set_run_status(self, text: str) -> None:
+        """显示当前运行状态文本。"""
+
+    def driver_mode_requested(self) -> bool:
+        """返回用户当前选择的驱动功放模式。"""
+
+
+@runtime_checkable
+class PowerConfigurationPagePort(Protocol):
+    """独立电源页向编辑控制器提供的窄接口。"""
+
+    def validate(self) -> bool:
+        """校验电源片段；返回是否可以通过。"""
+
+    def build_config(self, base: Any = None) -> dict[str, Any]:
+        """把电源片段合并进 ``base`` 编辑文档并返回。"""
+
+    def apply_config(self, config: dict[str, Any]) -> None:
+        """把编辑文档里的电源字段回填到控件；失败时抛出 ``ConfigBackfillError``。"""
+
+
+class ConfigurationEditingController:
+    """配置读取、草稿编辑与持久化的唯一所有者；运行状态仍归协调器。"""
+
+    def __init__(
+        self,
+        configuration: Any | None = None,
+        *,
+        configuration_provider: Callable[[], Any] | None = None,
+        configuration_template: Callable[[], Mapping[str, Any]] | None = None,
+        configuration_snapshots: ConfigurationSnapshotRepository | None = None,
+        configuration_author: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        read_only_reason: Callable[[], str | None],
+        simulation_active: Callable[[], bool],
+        log: Callable[[str], Any],
+        warn: Callable[[str, str], Any],
+        configuration_changed: Callable[[], Any] | None = None,
+        configuration_persisted: Callable[[], Any] | None = None,
+        configuration_loaded: Callable[[str | None], Any] | None = None,
+    ) -> None:
+        if configuration is None and configuration_provider is None:
+            raise TypeError("配置编辑控制器必须显式注入配置端口或其提供器")
+        if configuration_provider is not None and not callable(configuration_provider):
+            raise TypeError("配置端口提供器必须可调用")
+        if not callable(read_only_reason) or not callable(simulation_active):
+            raise TypeError("配置编辑控制器必须显式注入只读结论与仿真状态查询")
+        if configuration_author is not None and not callable(configuration_author):
+            raise TypeError("配置文档编写器必须可调用")
+        if configuration_persisted is not None and not callable(configuration_persisted):
+            raise TypeError("配置持久化会话回调必须可调用")
+        if configuration_loaded is not None and not callable(configuration_loaded):
+            raise TypeError("配置加载会话回调必须可调用")
+        self._configuration = configuration
+        self._configuration_provider = configuration_provider
+        self._configuration_template = configuration_template
+        self.configuration_snapshots = configuration_snapshots
+        self._configuration_author = configuration_author
+        self._read_only_reason = read_only_reason
+        self._simulation_active = simulation_active
+        self._log = log
+        self._warn = warn
+        self._configuration_changed = configuration_changed
+        self._configuration_persisted = configuration_persisted
+        self._configuration_loaded = configuration_loaded
+        self.seeded_configuration_from_template = False
+        self.test_config_page: TestConfigurationPagePort | None = None
+        self.power_page: PowerConfigurationPagePort | None = None
+        self.configuration_editor: ConfigurationEditor | None = None
+        self.config: dict[str, Any] = {}
+        self.last_save_error: Exception | None = None
+        self.last_load_error: Exception | None = None
+        self.last_configuration_snapshot: ConfigurationSnapshot | None = None
+
+    def notify_configuration_changed(self) -> None:
+        """草稿提交后通知会话门面刷新依赖配置的展示。"""
+        if self._configuration_changed is not None:
+            self._configuration_changed()
+
+    def _notify_configuration_persisted(self) -> None:
+        """通知会话接口：旧运行上下文可能已与当前配置语义不一致。"""
+        if self._configuration_persisted is not None:
+            self._configuration_persisted()
+
+    def bind_test_config_page(self, page: Any) -> None:
+        """登记配置页；页面只需实现 :class:`TestConfigurationPagePort` 的能力。"""
+        missing = [
+            name for name in _TEST_CONFIG_PAGE_MEMBERS if not callable(getattr(page, name, None))
+        ]
+        if missing:
+            raise TypeError("配置页缺少协调器所需能力: " + ", ".join(missing))
+        self.test_config_page = page
+
+    def bind_power_page(self, page: Any) -> None:
+        """登记独立电源页；片段仍合并进同一份编辑草稿。"""
+        missing = [
+            name for name in _POWER_PAGE_MEMBERS if not callable(getattr(page, name, None))
+        ]
+        if missing:
+            raise TypeError("电源配置页缺少协调器所需能力: " + ", ".join(missing))
+        self.power_page = page
+
+    def _require_test_config_page(self) -> TestConfigurationPagePort:
+        page = self.test_config_page
+        if page is None:
+            raise RuntimeError("未登记配置页，无法读写界面配置")
+        return page
+
+    def _configuration_port(self) -> Any:
+        """延迟解析配置端口；会话类测试无需装配与本次读取无关的仓储。"""
+        if self._configuration_provider is not None:
+            return self._configuration_provider()
+        return self._configuration
+
+    def load_configuration(self) -> dict[str, Any]:
+        """读取当前配置；仅配置缺失时用模板生成，其它失败不拿模板掩盖。"""
+        try:
+            configuration = self._configuration_port()
+        except Exception as failure:  # noqa: BLE001 - 提供器装配失败不是配置文件缺失
+            self._warn("配置加载", f"无法加载配置文件: {failure}")
+            self.config = {}
+            self.seeded_configuration_from_template = False
+        else:
+            self._load_configuration_port(configuration)
+        self.sync_page_read_only(self.simulation_read_only_reason())
+        return self.config
+
+    def _load_configuration_port(self, configuration: Any) -> None:
+        """读取已解析的配置端口；仅 ``load()`` 的缺文件异常触发模板回退。"""
+        try:
+            self.config = dict(configuration.load())
+        except FileNotFoundError:
+            self.config = self._seed_configuration_from_template(configuration)
+        except Exception as failure:  # noqa: BLE001 - 读取失败必须让用户看到，而不是带着旧配置运行
+            self._warn("配置加载", f"无法加载配置文件: {failure}")
+            self.config = {}
+            self.seeded_configuration_from_template = False
+        else:
+            self.seeded_configuration_from_template = False
+
+    def _seed_configuration_from_template(self, configuration: Any) -> dict[str, Any]:
+        """从只读模板生成本机当前配置；失败时告警并返回空草稿。"""
+        self.seeded_configuration_from_template = False
+        loader = self._configuration_template
+        if loader is None:
+            self._warn("配置加载", "当前配置不存在，且未装配默认配置模板")
+            return {}
+        try:
+            template = dict(loader())
+            if not template:
+                raise ValueError("默认配置模板为空")
+            configuration.save(template)
+        except (OSError, ValueError, TypeError) as failure:
+            self._warn("配置加载", f"当前配置不存在，且未能从默认模板生成: {failure}")
+            return {}
+        self.seeded_configuration_from_template = True
+        return template
+
+    def editing_read_only_reason(self) -> str | None:
+        """当前编辑文档为何只读；版本规则只由 authoring 服务判定。"""
+        return self._read_only_reason()
+
+    def simulation_read_only_reason(self) -> str | None:
+        """协调器查询到的 Mock/仿真只读原因；控制器不读取运行状态。"""
+        return MOCK_SIMULATION_READ_ONLY_REASON if self._simulation_active() else None
+
+    def sync_page_read_only(self, simulation_reason: str | None = None) -> str | None:
+        """同步版本只读与 Mock 只读；返回版本门禁原因。"""
+        reason = self.editing_read_only_reason()
+        if self.configuration_editor is not None:
+            self.configuration_editor.set_read_only(reason, simulation_reason=simulation_reason)
+            return reason
+        page = self.test_config_page
+        if page is not None:
+            setter = getattr(page, "set_read_only", None)
+            if callable(setter):
+                setter(reason)
+            simulation_setter = getattr(page, "set_simulation_mode", None)
+            if callable(simulation_setter):
+                simulation_setter(simulation_reason is not None, simulation_reason)
+        power = self.power_page
+        if power is not None:
+            setter = getattr(power, "set_read_only", None)
+            if callable(setter):
+                setter(reason or simulation_reason)
+        return reason
+
+    def build_configuration_from_ui(self) -> dict[str, Any]:
+        """按“测试配置页 → 电源页”的固定顺序合并同一份草稿。"""
+        if self.configuration_editor is not None:
+            return self.configuration_editor.build_config(self.config)
+        page = self._require_test_config_page()
+        config = page.build_config(self.config)
+        power = self.power_page
+        if power is not None:
+            config = power.build_config(config)
+        return config
+
+    def validate_configuration(self) -> bool:
+        """先合并并回推当前读数，再逐页校验各自负责的字段。"""
+        page = self.test_config_page
+        if page is None:
+            return False
+        self.update_configuration_from_ui()
+        if not page.validate():
+            return False
+        power = self.power_page
+        if power is not None and not power.validate():
+            return False
+        return True
+
+    def update_configuration_from_ui(self) -> dict[str, Any]:
+        """用页面读数替换草稿；版本只读或 Mock 会话保持原文档不变。"""
+        if self.editing_read_only_reason() is not None or self._simulation_active():
+            return self.config
+        self.config = self.build_configuration_from_ui()
+        self.push_config_to_pages()
+        return self.config
+
+    def push_config_to_pages(self) -> None:
+        """让两页持有与控制器相同的配置对象，避免出现两份草稿。"""
+        for page in (self.test_config_page, self.power_page):
+            if page is not None:
+                page.config = self.config
+
+    def apply_draft(self, draft: dict[str, Any]) -> None:
+        """原子回填一份已准备的草稿；任一回填失败时两页一起回滚。"""
+        if self.configuration_editor is not None:
+            self.configuration_editor.apply_config(draft)
+        else:
+            apply_config_to_pages([self.test_config_page, self.power_page], draft, log=self._log)
+
+    def commit_draft(self, draft: dict[str, Any]) -> None:
+        """回填成功后提交为两页共享的草稿对象。"""
+        self.apply_draft(draft)
+        self.config = draft
+        self.push_config_to_pages()
+
+    def apply_run_configuration(self, prepared: Any) -> bool:
+        """深拷贝运行冻结快照并回填，保证后续编辑不污染运行契约。"""
+        if self.test_config_page is None:
+            return False
+        config = getattr(prepared, "hardware_config", None)
+        if not isinstance(config, dict):
+            self._log("运行缺少可展示的硬件配置快照；配置页未回填")
+            return False
+        applier = getattr(self.test_config_page, "apply_config", None)
+        if applier is None:
+            self._log("配置页不支持回填冻结配置；配置页未回填")
+            return False
+        try:
+            draft = copy.deepcopy(config)
+            self.commit_draft(draft)
+        except ConfigBackfillError as failure:
+            self._log(f"冻结配置同步到配置页失败: {failure}")
+            return False
+        except Exception as failure:  # noqa: BLE001 - 展示失败不阻断运行契约，但必须可见
+            self._log(f"冻结配置同步到配置页出现未预期错误: {failure}")
+            return False
+        self.sync_page_read_only(self.simulation_read_only_reason())
+        return True
+
+    def save_configuration(self) -> bool:
+        """把当前配置写为正式配置；失败时保留 :attr:`last_save_error`。
+
+        先在应用边界生成正式文档，校验失败就不会写盘；再经配置端口交给仓储原子写入。
+        版本门禁先于字段改写执行，因此 1.0 只读文档不会在这里被迁移或写盘。Mock/仿真
+        配置同样拒绝保存。本方法只持久化配置，不创建或切换运行；成功后仅通过会话回调
+        通知协调器重新判断旧运行上下文是否可复用。
+        """
+        if self._simulation_active():
+            self.last_save_error = ConfigurationError(MOCK_SIMULATION_READ_ONLY_REASON)
+            return False
+        try:
+            if self._configuration_author is None:
+                raise RuntimeError("配置文档编写器未装配")
+            self.config = self._configuration_author(self.config)
+            self.push_config_to_pages()
+            self._configuration_port().save(self.config)
+        except Exception as failure:  # noqa: BLE001 - 界面需要原始原因，写入失败不得静默
+            self.last_save_error = failure
+            return False
+        self.last_save_error = None
+        self.sync_page_read_only(self.simulation_read_only_reason())
+        self._notify_configuration_persisted()
+        return True
+
+    def save_named_configuration(
+        self,
+        display_name: str,
+        *,
+        rack_slots: Mapping[str, int] | None = None,
+    ) -> ConfigurationSaveOutcome:
+        """保存用户命名的可复用配置快照，不创建执行上下文。
+
+        命名快照是可继续编辑的配置草稿：保存前合并两页当前读数，只要求测试配置页
+        字段校验通过，不要求电源上电计划已经达到可运行状态。当前工作配置与命名快照
+        是两次持久化；前者成功、后者失败时返回部分成功结果，保留“当前配置已保存，
+        快照未保存”的事实。
+        """
+        self.last_configuration_snapshot = None
+        if self._simulation_active():
+            failure = RuntimeError(MOCK_SIMULATION_READ_ONLY_REASON)
+            self.last_save_error = failure
+            return ConfigurationSaveOutcome(False, None, failure)
+        try:
+            validate_configuration_name(display_name)
+        except (TypeError, ValueError) as failure:
+            self.last_save_error = failure
+            return ConfigurationSaveOutcome(False, None, failure)
+        if self.configuration_snapshots is None:
+            failure = RuntimeError("配置快照仓储未装配")
+            self.last_save_error = failure
+            return ConfigurationSaveOutcome(False, None, failure)
+        errors = self.input_errors()
+        if errors:
+            failure = ValueError("；".join(errors.values()))
+            self.last_save_error = failure
+            return ConfigurationSaveOutcome(False, None, failure)
+        self.update_configuration_from_ui()
+        page = self.test_config_page
+        if page is None or not page.validate():
+            failure = ValueError("配置校验未通过，未保存当前配置或命名快照")
+            self.last_save_error = failure
+            return ConfigurationSaveOutcome(False, None, failure)
+        if not self.save_configuration():
+            return ConfigurationSaveOutcome(False, None, self.last_save_error)
+        try:
+            if rack_slots:
+                snapshot = self.configuration_snapshots.save(
+                    display_name, self.config, rack_slots=rack_slots
+                )
+            else:
+                snapshot = self.configuration_snapshots.save(display_name, self.config)
+        except (OSError, ValueError) as failure:
+            # 当前配置已经写成功：结果必须保留“部分成功”的事实。
+            self.last_configuration_snapshot = None
+            self.last_save_error = RuntimeError(
+                f"当前工作配置已保存，但命名配置快照未保存: {failure}"
+            )
+            return ConfigurationSaveOutcome(True, None, self.last_save_error)
+        self.last_configuration_snapshot = snapshot
+        self.last_save_error = None
+        return ConfigurationSaveOutcome(True, snapshot, None)
+
+    def load_named_configuration(
+        self,
+        path: str | Path,
+        *,
+        mock_name: str | None = None,
+        prepare_projection: Callable[[dict[str, Any]], None] | None = None,
+    ) -> bool:
+        """加载用户明确选择的配置快照，只更新编辑草稿，不创建执行上下文。
+
+        会话兼容性门禁由协调器在调用前完成；本方法只拥有仓储读取、深拷贝、投影、
+        原子回填、错误状态与成功通知。``mock_name`` 是协调器已识别的 Mock 身份，
+        仅通过加载回调交还会话层，控制器不据此访问运行状态。
+        """
+        self.last_load_error = None
+        if self.configuration_snapshots is None:
+            self.last_load_error = RuntimeError("配置快照仓储未装配")
+            self._warn("加载配置失败", "配置快照仓储未装配")
+            return False
+        try:
+            document = self.configuration_snapshots.load(path)
+            if not isinstance(document, dict):
+                raise ValueError("配置快照根节点必须是对象")
+            if self.test_config_page is None:
+                raise RuntimeError("未登记配置页，无法回填配置")
+            draft = copy.deepcopy(document)
+            if prepare_projection is not None:
+                prepare_projection(draft)
+            self.commit_draft(draft)
+        except (OSError, ValueError, RuntimeError) as failure:
+            self.last_load_error = failure
+            self._log(f"加载配置失败: {failure}")
+            self._warn("加载配置失败", str(failure))
+            return False
+
+        self.last_configuration_snapshot = None
+        self.last_save_error = None
+        if self._configuration_loaded is not None:
+            self._configuration_loaded(mock_name)
+        self.sync_page_read_only(self.simulation_read_only_reason())
+        self._notify_configuration_persisted()
+        self.notify_configuration_changed()
+        self._log(f"已加载配置快照: {Path(path).name}")
+        return True
+
+    def is_dirty(self) -> bool:
+        """两页共享草稿是否有尚未冻结为运行的修改。"""
+        if self.configuration_editor is not None:
+            return self.configuration_editor.is_dirty()
+        checker = getattr(self.test_config_page, "is_dirty", None)
+        if not callable(checker):
+            return False
+        return checker() is True
+
+    def input_errors(self) -> dict[str, str]:
+        """汇总两页输入错误；没有共享编辑器时返回空映射。"""
+        if self.configuration_editor is None:
+            return {}
+        return self.configuration_editor.input_errors()
+
+
+__all__ = [
+    "ConfigurationEditingController",
+    "MOCK_SIMULATION_READ_ONLY_REASON",
+    "PowerConfigurationPagePort",
+    "TestConfigurationPagePort",
+]

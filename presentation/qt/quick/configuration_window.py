@@ -12,13 +12,14 @@ from app.qt_composition import (
     default_paths,
 )
 
-from ..application_coordinator import ApplicationCoordinator, RunFlowState
+from ..application_coordinator import ApplicationCoordinator
 from ..connection_worker_binding import ConnectionWorkerBinding
 from ..config_form_bindings import effective_device_bindings
 from ..config_projection import default_power_config
 from ..configuration_editor import ConfigurationEditor
 from ..configuration_session import apply_discovered_devices
 from ..rack_layout import configured_power_supply_ids, normalize_rack_slots
+from ..run_flow_state import RunFlowState
 from ..test_mode import apply_test_mode
 from ..window_geometry import fit_window_to_screen
 from ..window_close import CloseActions, WindowCloseBinding, WindowShutdown

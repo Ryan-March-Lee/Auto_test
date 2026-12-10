@@ -210,12 +210,18 @@ BROAD_CATCH_BASELINE = {
         "VisaScpiTransport.close#1",
     ),
     # 表现层：错误必须经由状态、对话框或日志呈现给用户
-    "presentation/qt/application_coordinator.py": (
+    "presentation/qt/instrument_port_lifecycle.py": (
         "close_instrument_port#1",
         "close_instrument_port#2",
         "settle_instrument_stage#1",
-        "ApplicationCoordinator.load_configuration#1",
-        "ApplicationCoordinator.save_configuration#1",
+    ),
+    "presentation/qt/configuration_editing.py": (
+        "ConfigurationEditingController.load_configuration#1",
+        "ConfigurationEditingController._load_configuration_port#1",
+        "ConfigurationEditingController.apply_run_configuration#1",
+        "ConfigurationEditingController.save_configuration#1",
+    ),
+    "presentation/qt/application_coordinator.py": (
         # 仿真运行提交是“端口接管 + 运行身份发布”的事务：页面回调在这一段之后失败
         # 时必须整体回滚（关端口、撤销运行、恢复配置），因此这里聚合所有异常。
         "ApplicationCoordinator._commit_simulated_run#1",
@@ -224,7 +230,6 @@ BROAD_CATCH_BASELINE = {
         "ApplicationCoordinator._freeze_pending_run#1",
         "ApplicationCoordinator._compensate_pending_run#1",
         "ApplicationCoordinator.load_prepared_run#1",
-        "ApplicationCoordinator.apply_run_configuration#1",
         "ApplicationCoordinator._start_connection_worker#1",
         "ApplicationCoordinator.start_instrument_recovery#1",
     ),
@@ -543,8 +548,11 @@ FINALIZATION_COMPENSATION_CHAIN = {
             ("release_port_after_measurement", "_settle_port_after_stage"),
             ("release_port_after_measurement", "_close_port_after_stage"),
             ("_settle_port_after_stage", "settle_instrument_stage"),
-            ("settle_instrument_stage", "end_stage"),
         ),
+    },
+    "presentation/qt/instrument_port_lifecycle.py": {
+        "definitions": ("settle_instrument_stage",),
+        "calls": (("settle_instrument_stage", "end_stage"),),
     },
     "presentation/qt/main_window.py": {
         "definitions": WINDOW_FINALIZATION_ENTRY_NAMES,

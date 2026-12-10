@@ -12,7 +12,8 @@
 回填也复用同一入口。
 
 编辑器通过页面的读写接口，把测试配置和电源片段同步到同一个 ConfigurationViewModel。
-配置校验、保存与运行冻结仍由 ApplicationCoordinator 执行。
+配置读取、校验、共享草稿与持久化由 ConfigurationEditingController 执行；运行冻结仍由
+ApplicationCoordinator 执行。
 """
 
 from __future__ import annotations

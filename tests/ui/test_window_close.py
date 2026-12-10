@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class SharedWindowCloseTests(unittest.TestCase):
     def _shutdown(self):
-        from presentation.qt.application_coordinator import RunFlowState
+        from presentation.qt.run_flow_state import RunFlowState
         from presentation.qt.window_close import CloseActions, WindowShutdown
 
         trace = Mock()
@@ -84,7 +84,7 @@ class WindowShutdownUnreleasedPortTests(unittest.TestCase):
     """关窗必须重试未决清理，否则只剩“检查”时窗口永久拒绝关闭。"""
 
     def _shutdown(self, *, unreleased: bool, retry: bool, extra: dict | None = None):
-        from presentation.qt.application_coordinator import RunFlowState
+        from presentation.qt.run_flow_state import RunFlowState
         from presentation.qt.window_close import CloseActions, WindowShutdown
 
         trace = Mock()

@@ -12,7 +12,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QCoreApplication
 
 from application.ports.cancellation import CancellationMode, MeasurementCancelled
-from presentation.qt.application_coordinator import ApplicationCoordinator, RunFlowState
+from presentation.qt.application_coordinator import ApplicationCoordinator
+from presentation.qt.run_flow_state import RunFlowState
 from presentation.qt.measurement_controller import MeasurementController
 from presentation.qt.measurement_controller_contract import MeasurementCommand
 from presentation.qt.measurement_state import MeasurementKind, MeasurementStatus

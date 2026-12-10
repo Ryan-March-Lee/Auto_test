@@ -1,34 +1,30 @@
-"""GUI 运行协调器：持有配置状态、运行契约、仪器连接和测量 controller。
+"""GUI 运行协调器：编排配置持久化、运行契约、仪器连接和测量 controller。
 
-主窗口只负责窗口生命周期、页面注册和信号连接；配置读写、命名配置快照、执行上下文
-冻结、仪器连接以及端口清理都在这里完成。配置保存与执行上下文创建是两件事：保存只写
-配置，执行上下文只在“连接仪器”时创建。
+主窗口只负责窗口生命周期、页面注册和信号连接。配置读取、模板回退、双页草稿合并、
+校验、回填与持久化由 :class:`ConfigurationEditingController` 负责；本协调器保留会话
+兼容性门禁、执行上下文冻结、仪器连接与端口清理。配置保存与执行上下文创建是两件事：
+保存只写配置，执行上下文只在“连接仪器”时创建。
 
-协调器是 **Qt 表现层** 组件，但不接触任何具体控件：它只通过
+协调器是 **Qt 表现层** 组件，但不接触任何具体控件：编辑控制器通过
 :class:`TestConfigurationPagePort` 与 :class:`PowerConfigurationPagePort` 两个窄接口
-（校验、组装、回填、运行状态、驱动模式）与两个配置页交互，并通过注入的日志/告警/
-错误回调与窗口交互。这样它既不需要知道控件名字，也可以用纯 Python 替身单独测试。
-两页的片段在本层合并成唯一编辑草稿：测试配置页先写，独立电源页只覆盖自己负责的电源字段。
+与配置页交互，协调器通过注入的日志/告警/错误回调与窗口交互。两页的片段在本层合并成
+唯一编辑草稿：测试配置页先写，独立电源页只覆盖自己负责的电源字段。
 
-归属：presentation controller。它持有呈现层配置状态并
-编排 application 用例（配置保存、运行创建/加载、仪器端口生命周期），不读控件、不定义业务规则；
+归属：presentation controller。它委托配置编辑控制器，并编排 application 用例
+（运行创建/加载、仪器端口生命周期），不读控件、不定义业务规则；
 规则来源仍是 :mod:`application.run_service` 与 :mod:`domain.configuration.rules`；
 正式配置文档由 :class:`application.configuration_authoring.ConfigurationAuthoringService`
-生成（GUI 重构步骤 4），协调器只负责调用与保存。
+生成（GUI 重构步骤 4），编辑控制器负责调用与保存。
 """
 
 from __future__ import annotations
 
 import copy
-from enum import Enum
 from pathlib import Path
 from typing import (
     Any,
     Callable,
-    Iterable,
     Mapping,
-    Protocol,
-    runtime_checkable,
 )
 
 from PySide6.QtCore import QObject
@@ -38,7 +34,6 @@ from application.configuration_authoring import (
     ConfigurationEditingDocument,
 )
 from application.gui_data_service import GuiDataService
-from application.dto.configuration_snapshots import validate_configuration_name
 from application.dto.measurement_results import MeasurementType
 from application.dto.prepared_run import PreparedRun
 from application.errors import ConfigurationError
@@ -63,11 +58,23 @@ from domain.run.models import TERMINAL_RUN_STATUSES
 from domain.run.models import normalize_artifact_path
 
 from .coordinator_factories import CoordinatorFactories
-from .config_projection import ConfigBackfillError
-from .configuration_editor import ConfigurationEditor, apply_config_to_pages
+from .configuration_editor import ConfigurationEditor
+from .configuration_editing import (
+    MOCK_SIMULATION_READ_ONLY_REASON,
+    ConfigurationEditingController,
+    PowerConfigurationPagePort,
+    TestConfigurationPagePort,
+)
+from .instrument_port_lifecycle import (
+    close_instrument_port,
+    describe_cleanup_errors,
+    settle_instrument_stage,
+)
 from .measurement_controller import MeasurementController
 from .measurement_state import MeasurementKind, MeasurementStatus
 from .realtime_buffer import RealtimeMeasurementBuffer
+from .run_flow_state import RunFlowState
+from .run_session_state import RunSessionState
 from .simulated_run import SimulatedRunContext
 from .worker_lifecycle import WorkerLifecycleCoordinator
 
@@ -85,163 +92,6 @@ _MOCK_MEASUREMENT_TYPES = (
     MeasurementType.DRIVER_POWER_MAPPING,
     MeasurementType.AMPLIFIER,
 )
-
-#: Mock 配置在加载后到会话结束前保持只读；文案只说展示事实，不做业务判断。
-MOCK_SIMULATION_READ_ONLY_REASON = (
-    "Mock 仿真配置：参数固定只读，不能保存配置或连接真实仪器；"
-    "点击“连接仪器”进入仿真运行"
-)
-
-_TEST_CONFIG_PAGE_MEMBERS = (
-    "validate",
-    "build_config",
-    "apply_config",
-    "set_run_status",
-    "driver_mode_requested",
-)
-
-_POWER_PAGE_MEMBERS = (
-    "validate",
-    "build_config",
-    "apply_config",
-)
-
-
-class RunFlowState(str, Enum):
-    """运行流程状态；只由协调器写入，页面只渲染状态文案。
-
-    ``FINALIZING`` 覆盖“待提交运行已冻结、正在做只读连接检查”的完整窗口。连接
-    失败时不会退化成“运行已提交但没有端口”：协调器要么把 ``_pending_run`` 与
-    新端口一起提交为 ``CONNECTED``，要么补偿 ``_pending_run`` 并回到
-    ``RECONNECT_REQUIRED``/``CONFIGURING``；补偿或清理失败则停在
-    ``MANUAL_CLEANUP_REQUIRED``，阻止新的最终动作与测量。
-
-    旧 UI 回放的独立模拟状态已删除：仿真运行与正式运行共用 ``CONNECTED``，
-    由协调器持有的仿真上下文决定端口读数来源。
-    """
-
-    DEVICE_SELECTION = "device_selection"
-    CONFIGURING = "configuring"
-    FINALIZING = "finalizing"
-    CONNECTED = "connected"
-    RECONNECT_REQUIRED = "reconnect_required"
-    MANUAL_CLEANUP_REQUIRED = "manual_cleanup_required"
-
-
-@runtime_checkable
-class TestConfigurationPagePort(Protocol):
-    """配置页必须向协调器提供的窄接口。
-
-    协调器只依赖这五个能力，不读取任何控件；页面内部如何布局、控件叫什么名字与
-    协调器无关。
-    """
-
-    def validate(self) -> bool:
-        """校验当前表单；返回是否可以通过。"""
-
-    def build_config(self, base: Any = None) -> dict[str, Any]:
-        """按当前控件值组装配置，``base`` 为组装基线。"""
-
-    def apply_config(self, config: dict[str, Any]) -> None:
-        """把冻结配置回填到控件；失败时抛出 ``ConfigBackfillError``。"""
-
-    def set_run_status(self, text: str) -> None:
-        """显示当前运行状态文本。"""
-
-    def driver_mode_requested(self) -> bool:
-        """返回用户当前选择的驱动功放模式。"""
-
-
-@runtime_checkable
-class PowerConfigurationPagePort(Protocol):
-    """独立电源页向协调器提供的窄接口。
-
-    页面只提交/接收电源片段；整份编辑文档仍由协调器合并并保存，页面不持有
-    另一页的实例，也不拥有自己的保存文件。
-    """
-
-    def validate(self) -> bool:
-        """校验电源片段；返回是否可以通过。"""
-
-    def build_config(self, base: Any = None) -> dict[str, Any]:
-        """把电源片段合并进 ``base`` 编辑文档并返回。"""
-
-    def apply_config(self, config: dict[str, Any]) -> None:
-        """把编辑文档里的电源字段回填到控件；失败时抛出 ``ConfigBackfillError``。"""
-
-
-def close_instrument_port(port: Any) -> tuple[BaseException, ...]:
-    """关闭仪器端口并返回**未能完成的清理错误**。
-
-    空元组表示已确认释放。设备适配器的 ``close_all()`` 会返回逐项错误而不是保证
-    抛出，因此只判断异常会把“RF 未确认关闭 / 电源仍在输出”当成成功，这里必须
-    把返回值一并收敛成错误元组；调用方据此决定是否保留端口引用以便重试。
-    """
-    if port is None:
-        return ()
-    close_all = getattr(port, "close_all", None)
-    if close_all is not None:
-        try:
-            return _cleanup_errors(close_all(close_rf=True))
-        except Exception as failure:  # noqa: BLE001 - 清理异常必须进入记录，不能让界面崩溃
-            return (failure,)
-    safe_shutdown = getattr(port, "safe_shutdown", None)
-    if safe_shutdown is not None:
-        try:
-            return _cleanup_errors(safe_shutdown())
-        except Exception as failure:  # noqa: BLE001 - 同上
-            return (failure,)
-    # 没有关闭入口：没有已知资源需要释放，但也如实返回“无需释放”。
-    return ()
-
-
-def settle_instrument_stage(port: Any) -> tuple[BaseException, ...] | None:
-    """把成功结束的阶段端口带回可复用状态。
-
-    返回空元组表示已确认可以复用；非空元组表示阶段结算失败；``None`` 表示端口
-    没有阶段结算入口——无法确认输出已经关闭，调用方必须按完整关闭处理，绝不能把
-    “没有报错”当成可以复用。
-    """
-    if port is None:
-        return ()
-    end_stage = getattr(port, "end_stage", None)
-    if not callable(end_stage):
-        return None
-    try:
-        end_stage()
-    except Exception as failure:  # noqa: BLE001 - 结算失败必须进入关闭流程，不能从 Qt 槽抛出
-        return (failure,)
-    return ()
-
-
-def _cleanup_errors(result: Any) -> tuple[BaseException, ...]:
-    """把 ``close_all()`` 的返回值收敛成错误元组（``None`` 视为无错误）。"""
-    if result is None:
-        return ()
-    if isinstance(result, BaseException):
-        return (result,)
-    try:
-        items = tuple(result)
-    except TypeError:
-        return (RuntimeError(f"端口关闭返回了无法判定的结果: {result!r}"),)
-    errors: list[BaseException] = []
-    for item in items:
-        if item is None:
-            continue
-        errors.append(item if isinstance(item, BaseException) else RuntimeError(str(item)))
-    return tuple(errors)
-
-
-def describe_cleanup_errors(errors: Iterable[BaseException]) -> str:
-    """把清理错误列表写成一行可读文本，供日志与界面提示使用。"""
-    parts = []
-    for error in errors:
-        detail = str(error)
-        parts.append(
-            f"{type(error).__name__}: {detail}" if detail else type(error).__name__
-        )
-    return "；".join(parts)
-
 
 def _configuration_semantics(config: Any) -> Any:
     """返回配置文档的语义快照，供“保存后是否复用运行上下文”比较。
@@ -273,7 +123,7 @@ def _configurations_equivalent(left: Any, right: Any) -> bool:
 
 
 class ApplicationCoordinator:
-    """呈现层运行协调器：单一持有配置、运行契约和仪器端口。
+    """呈现层运行协调器：持有编辑控制器、运行契约和仪器端口。
 
     ``log`` / ``warn`` / ``error`` 是窗口提供的用户可见反馈通道，必须显式注入：
     协调器的失败路径不允许静默，缺少反馈通道时在构造阶段就失败，而不是在运行
@@ -313,8 +163,6 @@ class ApplicationCoordinator:
         self.paths = paths
         self.config_path = Path(config_path or self.paths.config_file)
         self.gui_data_service: GuiDataService = gui_data_service
-        # 命名配置快照是独立持久化能力；组合根注入，协调器不直接依赖文件系统实现。
-        self.configuration_snapshots = configuration_snapshots
         self._stage_result_adoption_factory = stage_result_adoption_factory
         self._simulated_run: SimulatedRunContext | None = None
         self.controller: MeasurementController = controller or MeasurementController(
@@ -342,22 +190,27 @@ class ApplicationCoordinator:
         self._error = error
         self._instrument_worker_factory = instrument_worker_factory
         self._instrument_recovery_worker_factory = instrument_recovery_worker_factory
-        # 首次启动的模板读取器由组合根注入：协调器不 import 基础设施，也不自己
-        # 打开 JSON 文件；缺少模板读取器时保留原有的“无模板可用”行为。
-        self._configuration_template = configuration_template
         # Mock 场景与正式结果的只读路径服务只由组合根注入；协调器只按测量类型
         # 取路径，不 import 基础设施，也不把“是否装配数据服务”当作路径开关。
         self._mock_paths = mock_paths
-        # 本次加载是否从模板生成了当前配置；窗口在界面装配完成后据此提示用户。
-        self.seeded_configuration_from_template = False
-        self.test_config_page: TestConfigurationPagePort | None = None
-        self.power_page: PowerConfigurationPagePort | None = None
-        self.configuration_editor: ConfigurationEditor | None = None
-        self.config: dict[str, Any] = {}
-        self.prepared_run: Any = None
-        # 上一次连接成功后保留、可被下一次相同配置连接复用的执行上下文。它已有
-        # 配置/硬件快照，但当前不一定持有端口；保存配置本身不会创建它。
-        self.background_run: Any = None
+        # 读取、模板回退、草稿合并、校验、持久化与错误状态归配置编辑控制器；运行仍归协调器。
+        self._configuration_editing = ConfigurationEditingController(
+            configuration_provider=lambda: self.gui_data_service.configuration,
+            configuration_template=configuration_template,
+            configuration_snapshots=configuration_snapshots,
+            configuration_author=self._author_configuration_document,
+            read_only_reason=lambda: ConfigurationAuthoringService().save_block_reason(
+                ConfigurationEditingDocument.from_mapping(self.config)
+            ),
+            simulation_active=self.is_mock_mode,
+            log=log,
+            warn=warn,
+            configuration_changed=lambda: self.run_status_changed(self.run_status_text()),
+            configuration_persisted=self._on_configuration_persisted,
+            configuration_loaded=self._on_named_configuration_loaded,
+        )
+        # 运行身份、pending 所有权和最终化标志集中持有；端口与 worker 仍归协调器。
+        self._run_session = RunSessionState()
         self.instrument_ctrl: Any = None
         self.instrument_worker: Any = None
         # 业务五类信号由窗口 binding 管理；这里只监听真正的 QThread.finished。
@@ -368,26 +221,78 @@ class ApplicationCoordinator:
         self._recovery_worker: Any | None = None
         self._recovery_error = ""
         self._recovery_succeeded = False
-        self.last_save_error: Exception | None = None
-        self.last_load_error: Exception | None = None
-        self.last_configuration_snapshot: ConfigurationSnapshot | None = None
         # ``_mock_snapshot_name`` 是加载快照时的 Mock 身份入口；名称只是入口，
         # 仿真态由「Mock 身份 + 已提交的仿真上下文」两个事实共同表达，不做字符串
         # 相等判断。
         self._mock_snapshot_name: str | None = None
-        # 最终化事务：待提交运行在连接成功前不写进 prepared_run，也不交给测量页。
-        self._pending_run: Any = None
-        # 待提交运行是否由本次连接事务新建。复用了上一次连接留下的语义一致上下文时
-        # 为 ``False``：连接失败只能清掉待提交引用，不能撤销那份仍在使用的运行目录。
-        self._pending_run_created_here = False
-        # 最近一次保存/加载的配置与当前执行会话语义是否不同。为 ``True`` 时最终入口
-        # 必须按当前配置重新冻结上下文，不能静默重连旧会话。
-        self._saved_configuration_pending = False
-        self._reconnecting = False
-        self.connection_cancelling = False
         self._state = RunFlowState.DEVICE_SELECTION
         # 清理失败的端口进入未决清单：绝不因为一次失败就丢掉引用，现场可重试。
         self._unreleased_ports: list[Any] = []
+
+    # ---- 运行会话状态兼容门面 ----
+
+    @property
+    def prepared_run(self) -> Any:
+        return self._run_session.prepared_run
+
+    @prepared_run.setter
+    def prepared_run(self, run: Any) -> None:
+        self._run_session.prepared_run = run
+
+    @property
+    def background_run(self) -> Any:
+        """上一次连接成功后保留、可供相同配置复用的执行上下文。"""
+        return self._run_session.background_run
+
+    @background_run.setter
+    def background_run(self, run: Any) -> None:
+        self._run_session.background_run = run
+
+    @property
+    def _pending_run(self) -> Any:
+        return self._run_session.pending_run
+
+    @_pending_run.setter
+    def _pending_run(self, run: Any) -> None:
+        # 迁移期兼容旧调用方；新代码必须用 register_pending 成对登记所有权。
+        if run is None:
+            self._run_session.clear_pending()
+        else:
+            self._run_session.register_pending(
+                run, created_here=self._run_session.pending_run_created_here
+            )
+
+    @property
+    def _pending_run_created_here(self) -> bool:
+        return self._run_session.pending_run_created_here
+
+    @_pending_run_created_here.setter
+    def _pending_run_created_here(self, created_here: bool) -> None:
+        self._run_session.set_pending_created_here(created_here)
+
+    @property
+    def _saved_configuration_pending(self) -> bool:
+        return self._run_session.saved_configuration_pending
+
+    @_saved_configuration_pending.setter
+    def _saved_configuration_pending(self, pending: bool) -> None:
+        self._run_session.saved_configuration_pending = pending
+
+    @property
+    def _reconnecting(self) -> bool:
+        return self._run_session.reconnecting
+
+    @_reconnecting.setter
+    def _reconnecting(self, active: bool) -> None:
+        self._run_session.reconnecting = active
+
+    @property
+    def connection_cancelling(self) -> bool:
+        return self._run_session.connection_cancelling
+
+    @connection_cancelling.setter
+    def connection_cancelling(self, cancelling: bool) -> None:
+        self._run_session.connection_cancelling = cancelling
 
     # ---- 运行流程状态 ----
 
@@ -434,91 +339,97 @@ class ApplicationCoordinator:
         self._warn(title, message)
         return True
 
-    # ---- 配置页适配 ----
+    # ---- 配置页适配与编辑状态 ----
+
+    @property
+    def test_config_page(self) -> TestConfigurationPagePort | None:
+        return self._configuration_editing.test_config_page
+
+    @test_config_page.setter
+    def test_config_page(self, page: TestConfigurationPagePort | None) -> None:
+        self._configuration_editing.test_config_page = page
+
+    @property
+    def power_page(self) -> PowerConfigurationPagePort | None:
+        return self._configuration_editing.power_page
+
+    @power_page.setter
+    def power_page(self, page: PowerConfigurationPagePort | None) -> None:
+        self._configuration_editing.power_page = page
+
+    @property
+    def configuration_editor(self) -> ConfigurationEditor | None:
+        return self._configuration_editing.configuration_editor
+
+    @configuration_editor.setter
+    def configuration_editor(self, editor: ConfigurationEditor | None) -> None:
+        self._configuration_editing.configuration_editor = editor
+
+    @property
+    def config(self) -> dict[str, Any]:
+        return self._configuration_editing.config
+
+    @config.setter
+    def config(self, config: dict[str, Any]) -> None:
+        self._configuration_editing.config = config
+
+    @property
+    def seeded_configuration_from_template(self) -> bool:
+        return self._configuration_editing.seeded_configuration_from_template
+
+    @property
+    def configuration_snapshots(self) -> ConfigurationSnapshotRepository | None:
+        """命名快照仓储门面；持久化状态仍由编辑控制器唯一持有。"""
+        return self._configuration_editing.configuration_snapshots
+
+    @configuration_snapshots.setter
+    def configuration_snapshots(
+        self, repository: ConfigurationSnapshotRepository | None
+    ) -> None:
+        self._configuration_editing.configuration_snapshots = repository
+
+    @property
+    def last_save_error(self) -> Exception | None:
+        return self._configuration_editing.last_save_error
+
+    @last_save_error.setter
+    def last_save_error(self, failure: Exception | None) -> None:
+        self._configuration_editing.last_save_error = failure
+
+    @property
+    def last_load_error(self) -> Exception | None:
+        return self._configuration_editing.last_load_error
+
+    @last_load_error.setter
+    def last_load_error(self, failure: Exception | None) -> None:
+        self._configuration_editing.last_load_error = failure
+
+    @property
+    def last_configuration_snapshot(self) -> ConfigurationSnapshot | None:
+        return self._configuration_editing.last_configuration_snapshot
+
+    @last_configuration_snapshot.setter
+    def last_configuration_snapshot(
+        self, snapshot: ConfigurationSnapshot | None
+    ) -> None:
+        self._configuration_editing.last_configuration_snapshot = snapshot
 
     def bind_test_config_page(self, page: Any) -> None:
         """登记配置页；页面只需实现 :class:`TestConfigurationPagePort` 的五个能力。"""
-        missing = [
-            name for name in _TEST_CONFIG_PAGE_MEMBERS if not callable(getattr(page, name, None))
-        ]
-        if missing:
-            raise TypeError("配置页缺少协调器所需能力: " + ", ".join(missing))
-        self.test_config_page = page
+        self._configuration_editing.bind_test_config_page(page)
         self.run_status_changed(self.run_status_text())
 
     def bind_power_page(self, page: Any) -> None:
-        """登记独立电源页；片段由协调器合并进唯一的编辑草稿。"""
-        missing = [
-            name for name in _POWER_PAGE_MEMBERS if not callable(getattr(page, name, None))
-        ]
-        if missing:
-            raise TypeError("电源配置页缺少协调器所需能力: " + ", ".join(missing))
-        self.power_page = page
-
-    def _require_test_config_page(self) -> TestConfigurationPagePort:
-        page = self.test_config_page
-        if page is None:
-            raise RuntimeError("未登记配置页，无法读写界面配置")
-        return page
-
-    # ---- 配置状态 ----
+        """登记独立电源页；片段由编辑控制器合并进唯一的编辑草稿。"""
+        self._configuration_editing.bind_power_page(page)
 
     def load_configuration(self) -> dict[str, Any]:
-        """通过 GUI 数据服务读取正式配置；当前配置缺失时用入库模板生成。
-
-        首次启动/新克隆没有 ``config.json`` 时，用组合根注入的模板读取器取一份完整
-        默认配置，并经配置端口的唯一保存入口写成当前配置。模板不是“每层默认值”：
-        一旦生成，后续只读写当前配置，模板保持只读。
-
-        其它读取失败（损坏、无权限）仍按原行为告警并保持空配置，不拿模板掩盖真实
-        错误。
-        """
-        try:
-            self.config = dict(self.gui_data_service.configuration.load())
-        except FileNotFoundError:
-            self.config = self._seed_configuration_from_template()
-        except Exception as failure:  # noqa: BLE001 - 读取失败必须让用户看到，而不是带着旧配置运行
-            self._warn("配置加载", f"无法加载配置文件: {failure}")
-            self.config = {}
-            self.seeded_configuration_from_template = False
-        else:
-            self.seeded_configuration_from_template = False
-        self._sync_page_read_only()
-        return self.config
-
-    def _seed_configuration_from_template(self) -> dict[str, Any]:
-        """当前配置不存在时，从入库模板生成一份本机当前配置。
-
-        生成仍走 ``gui_data_service.configuration.save``（配置仓储的唯一写入口）；
-        模板只读，后续保存只改写当前配置。失败不在启动阶段抛异常：界面按“没有配置”
-        启动，并把原始原因提示给用户。
-        """
-        self.seeded_configuration_from_template = False
-        loader = self._configuration_template
-        if loader is None:
-            self._warn("配置加载", "当前配置不存在，且未装配默认配置模板")
-            return {}
-        try:
-            template = dict(loader())
-            if not template:
-                raise ValueError("默认配置模板为空")
-            self.gui_data_service.configuration.save(template)
-        except (OSError, ValueError, TypeError) as failure:
-            self._warn("配置加载", f"当前配置不存在，且未能从默认模板生成: {failure}")
-            return {}
-        self.seeded_configuration_from_template = True
-        return template
+        """通过编辑控制器读取正式配置；缺失时按原行为从模板生成。"""
+        return self._configuration_editing.load_configuration()
 
     def editing_read_only_reason(self) -> str | None:
-        """当前编辑文档为何只读；可编辑时返回 ``None``。
-
-        版本门禁归 application 的 authoring 服务（1.0 只读）；窗口与两个
-        配置页只消费这个结论，不各自识别 ``schema_version`` 或复制迁移规则。
-        """
-        service = ConfigurationAuthoringService()
-        return service.save_block_reason(
-            ConfigurationEditingDocument.from_mapping(self.config)
-        )
+        """当前编辑文档为何只读；可编辑时返回 ``None``。"""
+        return self._configuration_editing.editing_read_only_reason()
 
     # ---- Mock 仿真配置状态 ----
 
@@ -666,135 +577,51 @@ class ApplicationCoordinator:
         return self.resolve_measurement_run()
 
     def _sync_page_read_only(self) -> str | None:
-        """把只读结论同步到两页；返回版本门禁原因（可编辑时为 ``None``）。
-
-        版本只读与 Mock 只读是两种事实：版本只读由 authoring 版本门禁给出，会同时
-        禁用最终入口；Mock 只读只锁定参数与保存，保留“连接仪器”作为进入仿真运行
-        的确认动作。电源页没有最终入口，两种原因合并显示。
-        """
-        reason = self.editing_read_only_reason()
-        mock_reason = self.simulation_read_only_reason()
-        if self.configuration_editor is not None:
-            self.configuration_editor.set_read_only(reason, simulation_reason=mock_reason)
-            return reason
-        page = self.test_config_page
-        if page is not None:
-            setter = getattr(page, "set_read_only", None)
-            if callable(setter):
-                setter(reason)
-            simulation_setter = getattr(page, "set_simulation_mode", None)
-            if callable(simulation_setter):
-                simulation_setter(mock_reason is not None, mock_reason)
-        power = self.power_page
-        if power is not None:
-            setter = getattr(power, "set_read_only", None)
-            if callable(setter):
-                setter(reason or mock_reason)
-        return reason
+        """把版本与 Mock 只读结论同步到两页；返回版本门禁原因。"""
+        return self._configuration_editing.sync_page_read_only(
+            self.simulation_read_only_reason()
+        )
 
     def build_configuration_from_ui(self) -> dict[str, Any]:
-        """合并两页的片段：测试配置页先写，电源页只覆盖自己负责的字段。
-
-        顺序固定为“测试配置页 → 电源页”：测试配置页拥有测试参数与设备连接，
-        电源页只把 ``instruments.power_supplies``、``power_supply_assignment`` 与
-        ``dut_config.drain_channel`` 合并进来，因此两页尚未保存的编辑都不会被对方
-        整段覆盖。
-        """
-        if self.configuration_editor is not None:
-            return self.configuration_editor.build_config(self.config)
-        page = self._require_test_config_page()
-        config = page.build_config(self.config)
-        power = self.power_page
-        if power is not None:
-            config = power.build_config(config)
-        return config
+        """按“测试配置页 → 电源页”的固定顺序合并同一份草稿。"""
+        return self._configuration_editing.build_configuration_from_ui()
 
     def validate_configuration(self) -> bool:
-        """统一校验两页；最终动作只在这里放行。
-
-        先把两页当前读数合成唯一草稿（并回推两页），再让各页校验自己负责的字段：
-        测试配置页看测试参数、绑定与非电源部分的正式校验，电源页只看电源字段的问题。
-        两页结果合起来仍是完整正式校验，因此最终动作不会放行一份有问题的配置；同时
-        各自的问题只出现在自己的页面上，不会互相误报。
-        """
-        page = self.test_config_page
-        if page is None:
-            return False
-        self.update_configuration_from_ui()
-        if not page.validate():
-            return False
-        power = self.power_page
-        if power is not None and not power.validate():
-            return False
-        return True
+        """统一校验两页；最终动作只在这里放行。"""
+        return self._configuration_editing.validate_configuration()
 
     def update_configuration_from_ui(self) -> dict[str, Any]:
-        """用当前控件值替换协调器持有的配置副本。
-
-        只读文档（例如 1.0）不接受页面读数：控件已被禁用，任何合并都只会把待迁移的
-        旧文档就地改写。此时保持文档原样，保存与最终动作由版本门禁拒绝。
-        """
-        if self.editing_read_only_reason() is not None or self.is_mock_mode():
-            # Mock 配置与版本只读一样不接受页面读数：控件已锁定，合并只会把加载的
-            # 配置文档改写成控件默认值。
-            return self.config
-        self.config = self.build_configuration_from_ui()
-        self._push_config_to_page()
-        return self.config
+        """用页面读数替换共享草稿；版本只读或 Mock 会话保持原文档。"""
+        return self._configuration_editing.update_configuration_from_ui()
 
     def _push_config_to_page(self) -> None:
-        """让两页持有与协调器相同的配置副本。
+        """让两页持有与协调器相同的配置对象。"""
+        self._configuration_editing.push_config_to_pages()
 
-        ``config`` 不在两个页面协议的能力清单里（它会让 ``runtime_checkable`` 协议
-        退化为数据协议），但页面组装与保存都以它作为基线，因此协调器写完配置后仍要
-        同步这一份副本。两页共享同一份编辑草稿，页面之间不互相持有实例。
-        """
-        for page in (self.test_config_page, self.power_page):
-            if page is not None:
-                page.config = self.config
+    def _author_configuration_document(self, config: dict[str, Any]) -> dict[str, Any]:
+        """把编辑草稿交给 application authoring 服务；控制器不导入配置业务实现。"""
+        return ConfigurationAuthoringService().author_document(
+            ConfigurationEditingDocument.from_mapping(config)
+        )
 
-    def save_configuration(self) -> bool:
-        """把当前配置写为正式配置；失败时保留 :attr:`last_save_error`。
-
-        这是一次完整的“编写 + 保存”：先在应用边界用
-        :class:`application.configuration_authoring.ConfigurationAuthoringService`
-        生成正式文档（校验失败就不会写盘），再经 ``ConfigurationPort.save`` 交给配置
-        仓储的原子写入。界面不接触文件、序列化格式或临时文件，运行快照也不走这里。
-
-        版本门禁在 ``author_document`` 内先于任何字段改写执行，因此只读文档（1.0）
-        即使绕过被禁用的界面按钮调用这里，也不会被迁移或写盘；配合
-        :meth:`update_configuration_from_ui` 的只读保护，保存路径不会先把旧文档
-        就地改写。
-
-        这是纯配置保存：写盘成功后不会创建或切换后台执行上下文，也不会连接仪器。
-        执行上下文只在用户点击“连接仪器”并进入最终化事务时冻结。这样配置快照可以
-        在没有硬件、没有端口的情况下独立复用。Mock 仿真配置只读，连这一入口也拒绝，
-        避免绕过被禁用的保存按钮改写 ``config.json``。
-        """
-        if self.is_mock_mode():
-            failure = ConfigurationError(MOCK_SIMULATION_READ_ONLY_REASON)
-            self.last_save_error = failure
-            return False
-        try:
-            self.config = ConfigurationAuthoringService().author_document(
-                ConfigurationEditingDocument.from_mapping(self.config)
-            )
-            self._push_config_to_page()
-            self.gui_data_service.configuration.save(self.config)
-        except Exception as failure:  # noqa: BLE001 - 界面需要原始原因，写入失败不得静默
-            self.last_save_error = failure
-            return False
-        self.last_save_error = None
-        self._sync_page_read_only()
-        # 保存不创建后台上下文；已有连接会话只在配置语义变化时禁止快捷重连，最终化
-        # 会按当前配置创建新的执行上下文。
-        self._saved_configuration_pending = (
+    def _on_configuration_persisted(self) -> None:
+        """配置持久化后的会话接口：只重新判断旧运行上下文能否复用。"""
+        self._run_session.saved_configuration_pending = (
             self.prepared_run is not None
             and not _configurations_equivalent(
                 getattr(self.prepared_run, "hardware_config", None), self.config
             )
         )
-        return True
+
+    def _on_named_configuration_loaded(self, mock_name: str | None) -> None:
+        """命名快照加载后的会话接口：更新 Mock 身份，不创建运行。"""
+        self._mock_snapshot_name = mock_name
+        if mock_name is not None:
+            self._set_state(RunFlowState.CONFIGURING)
+
+    def save_configuration(self) -> bool:
+        """委托编辑控制器保存正式配置；不创建或切换执行上下文。"""
+        return self._configuration_editing.save_configuration()
 
     def save_named_configuration(
         self,
@@ -802,79 +629,20 @@ class ApplicationCoordinator:
         *,
         rack_slots: Mapping[str, int] | None = None,
     ) -> ConfigurationSaveOutcome:
-        """保存用户命名的可复用配置快照，不创建执行上下文。
-
-        ``rack_slots`` 是仪器排布页当前的九宫格格位，只随快照元数据保存，供下次
-        加载时恢复界面；它不写进正式配置文档，也不参与运行校验。
-
-        命名快照是**可继续编辑的配置草稿**，不是一次可运行会话：保存前必须把两页
-        当前读数合并进同一份文档（电源页的未保存修改也要落盘），但不要求电源上电
-        计划已经达到可运行状态；完整运行校验仍由“连接仪器”执行。测试配置页的字段
-        校验在保存按钮处已经执行，这里再守一次，避免绕过页面直接调用时写入非法文档。
-
-        当前工作配置与命名快照是两次持久化，前者成功、后者失败时返回部分成功结果，
-        让界面明确告诉用户“当前配置已保存，快照未保存”，而不是把两份文件混成一句
-        “保存失败”。
-        """
-        self.last_configuration_snapshot = None
-        if self.is_mock_mode():
-            failure = RuntimeError(MOCK_SIMULATION_READ_ONLY_REASON)
-            self.last_save_error = failure
-            return ConfigurationSaveOutcome(False, None, failure)
-        try:
-            validate_configuration_name(display_name)
-        except (TypeError, ValueError) as failure:
-            self.last_save_error = failure
-            return ConfigurationSaveOutcome(False, None, failure)
-        if self.configuration_snapshots is None:
-            failure = RuntimeError("配置快照仓储未装配")
-            self.last_save_error = failure
-            return ConfigurationSaveOutcome(False, None, failure)
-        if self.configuration_editor is not None:
-            errors = self.configuration_editor.input_errors()
-            if errors:
-                failure = ValueError("；".join(errors.values()))
-                self.last_save_error = failure
-                return ConfigurationSaveOutcome(False, None, failure)
-        # 先同步两页读数，再只做配置页字段校验；电源页的“是否可运行”留给连接事务。
-        self.update_configuration_from_ui()
-        page = self.test_config_page
-        if page is None or not page.validate():
-            failure = ValueError("配置校验未通过，未保存当前配置或命名快照")
-            self.last_save_error = failure
-            return ConfigurationSaveOutcome(False, None, failure)
-        if not self.save_configuration():
-            return ConfigurationSaveOutcome(False, None, self.last_save_error)
-        try:
-            if rack_slots:
-                snapshot = self.configuration_snapshots.save(
-                    display_name, self.config, rack_slots=rack_slots
-                )
-            else:
-                snapshot = self.configuration_snapshots.save(display_name, self.config)
-        except (OSError, ValueError) as failure:
-            # 根配置已经在上一行写成功：这份结果必须保留“部分成功”的事实。
-            self.last_configuration_snapshot = None
-            self.last_save_error = RuntimeError(
-                f"当前工作配置已保存，但命名配置快照未保存: {failure}"
-            )
-            return ConfigurationSaveOutcome(True, None, self.last_save_error)
-        self.last_configuration_snapshot = snapshot
-        self.last_save_error = None
-        return ConfigurationSaveOutcome(True, snapshot, None)
+        """委托编辑控制器保存命名快照，保留部分成功语义。"""
+        return self._configuration_editing.save_named_configuration(
+            display_name, rack_slots=rack_slots
+        )
 
     def load_named_configuration(
         self, path: str | Path, *, display_name: str | None = None,
         prepare_projection: Callable[[dict[str, Any]], None] | None = None,
     ) -> bool:
-        """加载用户明确选择的配置快照，只更新编辑草稿，不创建执行上下文。
+        """在会话兼容性门禁通过后，委托编辑控制器加载命名快照。
 
-        ``display_name`` 是快照库里的显示名称：Mock 识别只在这里发生一次，名称只是
-        候选入口，真正的配置匹配与场景检查在“连接仪器”时完成。省略名称时按普通
-        配置处理，避免把调用方没声明的配置误当成仿真配置。Mock 配置与执行会话
-        严格互斥：只有当前没有运行、端口或待提交运行时才允许加载。
-
-        ``prepare_projection`` 在回填和提交前计算额外的界面投影，不得修改草稿或界面。
+        ``display_name`` 只用于识别 Mock 候选身份；真正的配置匹配与场景检查仍在
+        “连接仪器”时完成。Mock 配置与执行会话严格互斥，测量期间也禁止替换草稿。
+        仓储读取、深拷贝、投影、原子回填与错误状态均由编辑控制器负责。
         """
         self.last_load_error = None
         mock_name = (
@@ -899,50 +667,17 @@ class ApplicationCoordinator:
         if self._refuse_while_measuring("加载配置失败"):
             self.last_load_error = RuntimeError("测量正在运行，不能加载配置")
             return False
-        if self.configuration_snapshots is None:
-            self.last_load_error = RuntimeError("配置快照仓储未装配")
-            self._warn("加载配置失败", "配置快照仓储未装配")
-            return False
-        try:
-            document = self.configuration_snapshots.load(path)
-            if not isinstance(document, dict):
-                raise ValueError("配置快照根节点必须是对象")
-            page = self.test_config_page
-            if page is None:
-                raise RuntimeError("未登记配置页，无法回填配置")
-            draft = copy.deepcopy(document)
-            if prepare_projection is not None:
-                prepare_projection(draft)
-            self._apply_configuration_to_pages(draft)
-        except (OSError, ValueError, RuntimeError) as failure:
-            self.last_load_error = failure
-            self._log(f"加载配置失败: {failure}")
-            self._warn("加载配置失败", str(failure))
-            return False
-
-        self.config = draft
-        self.last_configuration_snapshot = None
-        self.last_save_error = None
-        # 每次成功加载都重设模拟身份：普通快照会清掉上一份 Mock 的候选与只读状态，
-        # 仿真运行也绝不跨配置保留。
-        self._mock_snapshot_name = mock_name
-        if mock_name is not None:
-            self._set_state(RunFlowState.CONFIGURING)
-        self._sync_page_read_only()
-        self._saved_configuration_pending = (
-            self.prepared_run is not None
-            and not _configurations_equivalent(
-                getattr(self.prepared_run, "hardware_config", None), self.config
-            )
+        loaded = self._configuration_editing.load_named_configuration(
+            path,
+            mock_name=mock_name,
+            prepare_projection=prepare_projection,
         )
-        self.run_status_changed(self.run_status_text())
-        self._log(f"已加载配置快照: {Path(path).name}")
-        if self._mock_snapshot_name is not None:
+        if loaded and self._mock_snapshot_name is not None:
             self._log(
                 "已加载 Mock 仿真配置；点击“连接仪器”进入仿真运行，"
                 "只在仿真数据根创建运行，不会打开 VISA 或改写正式结果目录"
             )
-        return True
+        return loaded
 
     # ---- 运行契约 ----
 
@@ -1127,11 +862,7 @@ class ApplicationCoordinator:
         运行，因此清除引用不会让“已保存但尚未提交”的运行失去所有者。模拟身份
         与正式运行一起清除，保证返回欢迎页后不会把 Mock 只读状态带进下一份配置。
         """
-        self.prepared_run = None
-        self.background_run = None
-        self._pending_run_created_here = False
-        self._reconnecting = False
-        self._saved_configuration_pending = False
+        self._run_session.clear_identity()
         self._simulated_run = None
         self._mock_snapshot_name = None
 
@@ -1290,11 +1021,14 @@ class ApplicationCoordinator:
                 self._enter_manual_cleanup("仿真端口交接失败且清理未完成")
             return False
         try:
-            self.prepared_run = assembly.prepared_run
-            self.background_run = assembly.prepared_run
-            self._pending_run = None
-            self._pending_run_created_here = False
-            self._saved_configuration_pending = False
+            if self.has_pending_run():
+                self._run_session.commit_pending()
+            else:
+                self.prepared_run = assembly.prepared_run
+                self.background_run = assembly.prepared_run
+            self._run_session.saved_configuration_pending = False
+            self._run_session.finish_reconnect()
+            self.connection_cancelling = False
             self._simulated_run = context
             self.config = candidate
             self._push_config_to_page()
@@ -1314,11 +1048,7 @@ class ApplicationCoordinator:
     def _capture_simulated_commit_state(self) -> dict[str, Any]:
         """记录提交前的会话身份、配置与页面副本，供发布失败时原样恢复。"""
         return {
-            "prepared_run": self.prepared_run,
-            "background_run": self.background_run,
-            "pending_run": self._pending_run,
-            "pending_run_created_here": self._pending_run_created_here,
-            "saved_configuration_pending": self._saved_configuration_pending,
+            **self._run_session.capture_identity(),
             "simulated_run": self._simulated_run,
             "config": self.config,
             "state": self._state,
@@ -1337,11 +1067,7 @@ class ApplicationCoordinator:
         回调：状态字段直接恢复到提交前，运行状态文案只做一次尽力刷新。页面配置副本
         必须恢复，否则失败后界面会继续持有一份从未提交的仿真配置。
         """
-        self.prepared_run = snapshot["prepared_run"]
-        self.background_run = snapshot["background_run"]
-        self._pending_run = snapshot["pending_run"]
-        self._pending_run_created_here = snapshot["pending_run_created_here"]
-        self._saved_configuration_pending = snapshot["saved_configuration_pending"]
+        self._run_session.restore_identity(snapshot)
         self._simulated_run = snapshot["simulated_run"]
         self.config = snapshot["config"]
         for page, page_config in snapshot["page_configs"]:
@@ -1411,7 +1137,7 @@ class ApplicationCoordinator:
                 self._set_state(RunFlowState.RECONNECT_REQUIRED)
             return False
         self._simulated_run = rebuilt
-        self._reconnecting = False
+        self._run_session.finish_reconnect()
         self._set_state(RunFlowState.CONNECTED)
         self.run_status_changed(self.run_status_text())
         self._log(
@@ -1517,8 +1243,7 @@ class ApplicationCoordinator:
         只能清掉待提交引用，不能撤销那份仍在使用的运行目录。所有权是补偿判据的一部分，
         因此引用与标志必须同时写入，任何调用方都不能只设置其中一个。
         """
-        self._pending_run = run
-        self._pending_run_created_here = created_here
+        self._run_session.register_pending(run, created_here=created_here)
 
     def _freeze_pending_run(self):
         """步骤：把当前配置冻结为执行上下文；失败不切换当前运行。
@@ -1581,11 +1306,11 @@ class ApplicationCoordinator:
         if run is None:
             self._warn("重新连接失败", "没有可重新连接的运行")
             return False
-        self._reconnecting = True
+        self._run_session.reconnecting = True
         self._set_state(RunFlowState.FINALIZING)
         self._log(f"重新连接运行 {getattr(run, 'run_id', run)} 的仪器")
         if not self._start_connection_worker(run, bind_signals):
-            self._reconnecting = False
+            self._run_session.finish_reconnect()
             if self._state is RunFlowState.FINALIZING:
                 self._set_state(RunFlowState.RECONNECT_REQUIRED)
             return False
@@ -1619,17 +1344,13 @@ class ApplicationCoordinator:
             return False
         if not self._reconnecting:
             # 原子提交：端口已经就绪，此时才把待提交运行交给测量页。
-            self.prepared_run = target
-            self._pending_run = None
-            # 已提交的运行同时就是最新的后台上下文：下一次保存未变化时直接复用它。
-            self.background_run = target
+            self._run_session.commit_pending()
         elif self.background_run is None:
             # 重连不覆盖更新的后台上下文：端口丢失后用户可能已经保存了另一份配置，
             # 静默把它换回旧运行会让最近一次保存失去对应的运行目录。
             self.background_run = target
-        self._pending_run_created_here = False
-        self._saved_configuration_pending = False
-        self._reconnecting = False
+        self._run_session.saved_configuration_pending = False
+        self._run_session.finish_reconnect()
         self._set_state(RunFlowState.CONNECTED)
         self._log(
             f"已提交运行 {getattr(target, 'run_id', target)} 与仪器端口"
@@ -1665,7 +1386,7 @@ class ApplicationCoordinator:
         if self.instrument_ctrl is not None:
             self.release_instrument_port()
         self.connection_cancelling = False
-        reconnecting, self._reconnecting = self._reconnecting, False
+        reconnecting = self._run_session.finish_reconnect()
         if self.has_unreleased_ports():
             self._require_manual_cleanup(reason)
             return False
@@ -1748,16 +1469,14 @@ class ApplicationCoordinator:
         if pending is None:
             return True
         if pending is self.prepared_run:
-            self._pending_run = None
-            self._pending_run_created_here = False
+            self._run_session.clear_pending(expected=pending)
             self._log(
                 f"运行 {getattr(pending, 'run_id', pending)} 已是当前运行，"
                 "连接未完成时不撤销其目录"
             )
             return True
         if not self._pending_run_created_here:
-            self._pending_run = None
-            self._pending_run_created_here = False
+            self._run_session.clear_pending(expected=pending)
             self._log(
                 f"运行 {getattr(pending, 'run_id', pending)} 属于已完成的配置保存，"
                 "连接未完成时保留其运行目录"
@@ -1768,10 +1487,7 @@ class ApplicationCoordinator:
         except Exception as failure:  # noqa: BLE001 - 补偿失败必须阻断后续事务
             self._log(f"撤销待提交运行失败: {failure}")
             return False
-        self._pending_run = None
-        self._pending_run_created_here = False
-        if self.background_run is pending:
-            self.background_run = None
+        self._run_session.clear_pending(expected=pending, clear_background=True)
         self._log(
             f"待提交运行 {getattr(pending, 'run_id', pending)} 未提交，已放弃"
         )
@@ -1838,7 +1554,7 @@ class ApplicationCoordinator:
         # 重新打开的执行上下文同时成为最新的后台候选：随后连接未变化配置时复用同一会话。
         self.background_run = prepared
         # 打开的是运行目录里的冻结快照，与内存草稿不存在“已保存但未建上下文”的差异。
-        self._saved_configuration_pending = False
+        self._run_session.saved_configuration_pending = False
         # 打开的执行会话还没有端口：用户需要走“重新连接仪器”。
         self._set_state(RunFlowState.RECONNECT_REQUIRED)
         self._log(
@@ -1847,40 +1563,8 @@ class ApplicationCoordinator:
         return prepared
 
     def apply_run_configuration(self, prepared: Any) -> bool:
-        """把已冻结运行配置同步到配置页；返回是否回填成功。"""
-        page = self.test_config_page
-        config = getattr(prepared, "hardware_config", None)
-        if page is None:
-            return False
-        if not isinstance(config, dict):
-            self._log("运行缺少可展示的硬件配置快照；配置页未回填")
-            return False
-        applier = getattr(page, "apply_config", None)
-        if applier is None:
-            self._log("配置页不支持回填冻结配置；配置页未回填")
-            return False
-        try:
-            # 两页共享一份草稿：任一页回填失败时一起回滚，不留下半新半旧的界面。
-            # 草稿与运行快照必须隔离：加载后的界面编辑不能就地改写 ``hardware_config``，
-            # 否则“配置语义是否变化”会被污染，复用判断会把改动当成未变化。
-            draft = copy.deepcopy(config)
-            self._apply_configuration_to_pages(draft)
-        except ConfigBackfillError as failure:
-            self._log(f"冻结配置同步到配置页失败: {failure}")
-            return False
-        except Exception as failure:  # noqa: BLE001 - 展示失败不阻断运行契约，但必须可见
-            self._log(f"冻结配置同步到配置页出现未预期错误: {failure}")
-            return False
-        self.config = draft
-        # 历史运行快照也可能是 1.0：回填后同样进入只读，不允许把旧快照当编辑稿保存。
-        self._sync_page_read_only()
-        return True
-
-    def _apply_configuration_to_pages(self, draft: dict[str, Any]) -> None:
-        if self.configuration_editor is not None:
-            self.configuration_editor.apply_config(draft)
-        else:
-            apply_config_to_pages([self.test_config_page, self.power_page], draft, log=self._log)
+        """把已冻结运行配置深拷贝并同步到配置页；返回是否回填成功。"""
+        return self._configuration_editing.apply_run_configuration(prepared)
 
     def run_status_text(self) -> str:
         if self.instrument_recovery_in_progress():
@@ -1970,12 +1654,7 @@ class ApplicationCoordinator:
         在日志里说出来，不能静默。``is_dirty()`` 只是控件值与基线的比较，不吞异常：
         它抛错说明配置页状态已坏，应当在连接前暴露，而不是被这条提示掩盖。
         """
-        if self.configuration_editor is not None:
-            return self.configuration_editor.is_dirty()
-        checker = getattr(self.test_config_page, "is_dirty", None)
-        if not callable(checker):
-            return False
-        return checker() is True
+        return self._configuration_editing.is_dirty()
 
     def connect_instruments(
         self, bind_signals: Callable[[Any], Callable[[], None]] | None = None
@@ -2016,10 +1695,10 @@ class ApplicationCoordinator:
         if self._state is RunFlowState.FINALIZING:
             self._log("最终动作正在进行，忽略重复连接")
             return False
-        self._reconnecting = True
+        self._run_session.reconnecting = True
         self._set_state(RunFlowState.FINALIZING)
         if not self._start_connection_worker(run, bind_signals):
-            self._reconnecting = False
+            self._run_session.finish_reconnect()
             if self._state is RunFlowState.FINALIZING:
                 self._set_state(RunFlowState.RECONNECT_REQUIRED)
             return False
@@ -2522,8 +2201,4 @@ __all__ = [
     "ApplicationCoordinator",
     "MOCK_SIMULATION_READ_ONLY_REASON",
     "TestConfigurationPagePort",
-    "RunFlowState",
-    "close_instrument_port",
-    "describe_cleanup_errors",
-    "settle_instrument_stage",
 ]

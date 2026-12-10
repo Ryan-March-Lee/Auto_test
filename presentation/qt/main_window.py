@@ -22,7 +22,7 @@ from app.qt_composition import (
     default_paths,
 )
 from infrastructure.logging.app_logging import setup_logging
-from presentation.qt.application_coordinator import ApplicationCoordinator, RunFlowState
+from presentation.qt.application_coordinator import ApplicationCoordinator
 from presentation.qt.configuration_editor import ConfigurationEditor
 from presentation.qt.configuration_snapshot_actions import ConfigurationSnapshotActions
 from presentation.qt.test_configuration_page import TestConfigurationPage
@@ -32,6 +32,7 @@ from presentation.qt.connection_worker_binding import ConnectionWorkerBinding
 from presentation.qt.instrument_setup_page import InstrumentSetupPage
 from presentation.qt.power_configuration_page import PowerConfigurationPage
 from presentation.qt.rack_overview_page import RackOverviewPage
+from presentation.qt.run_flow_state import RunFlowState
 from presentation.qt.history_view_model import HistoryViewModel
 from presentation.qt.measurement_stage import MEASUREMENT_STAGES
 from presentation.qt.measurement_workspace import MeasurementWorkspace, mode_text

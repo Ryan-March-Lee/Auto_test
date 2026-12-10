@@ -84,7 +84,7 @@ class MainWindowCloseEventTests(unittest.TestCase):
                 pending_run=False, pending_discard_ok=True, measurement_draining=False):
         from PySide6.QtWidgets import QMessageBox
 
-        from presentation.qt.application_coordinator import RunFlowState
+        from presentation.qt.run_flow_state import RunFlowState
         from presentation.qt.main_window import MainWindow
 
         controller = Mock()
@@ -321,7 +321,7 @@ class MainWindowCloseEventTests(unittest.TestCase):
 
     def test_close_event_cancels_the_finalization_before_discarding(self):
         MainWindow, window, event, _pages, _tab = self._window()
-        from presentation.qt.application_coordinator import RunFlowState
+        from presentation.qt.run_flow_state import RunFlowState
 
         window.coordinator.state = RunFlowState.FINALIZING
         pending = {"value": True}
@@ -380,7 +380,7 @@ class MainWindowCloseEventTests(unittest.TestCase):
     def test_close_event_does_not_cancel_a_finalization_that_finished_meanwhile(self):
         """确认框期间连接已经成功：已提交的运行不能被退出流程当成待撤销事务。"""
         MainWindow, window, event, _pages, _tab = self._window()
-        from presentation.qt.application_coordinator import RunFlowState
+        from presentation.qt.run_flow_state import RunFlowState
 
         window.coordinator.state = RunFlowState.FINALIZING
         window.coordinator.has_pending_run.return_value = False

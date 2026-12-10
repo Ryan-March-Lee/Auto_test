@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import QObject, Signal, Slot
 
-from .application_coordinator import RunFlowState
+from .run_flow_state import RunFlowState
 
 
 _LOG = logging.getLogger(__name__)

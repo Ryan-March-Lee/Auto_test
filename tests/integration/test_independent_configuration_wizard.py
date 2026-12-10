@@ -38,7 +38,7 @@ from infrastructure.discovery.instrument_discovery import SCAN_MODE_NETWORK, SCA
 from infrastructure.filesystem.line_endings import canonical_file_sha256
 from infrastructure.filesystem.paths import MockDataPathService, PathService
 from domain.run.models import StageStatus
-from presentation.qt.application_coordinator import RunFlowState
+from presentation.qt.run_flow_state import RunFlowState
 from presentation.qt.config_projection import DEFAULT_POWER_ON_DELAY_S
 from presentation.qt.config_projection import ConfigBackfillError
 from presentation.qt.history_view_model import result_plot_series

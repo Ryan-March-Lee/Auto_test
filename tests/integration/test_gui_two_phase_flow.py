@@ -52,7 +52,7 @@ from tests.support.gui_contract_doubles import fully_valid_gui_config as _fully_
 from presentation.qt.measurement_controller import MeasurementController
 from presentation.qt.measurement_controller_contract import MeasurementCommand
 from presentation.qt.measurement_state import MeasurementKind, MeasurementStatus
-from presentation.qt.application_coordinator import RunFlowState
+from presentation.qt.run_flow_state import RunFlowState
 from presentation.qt.workers import AmplifierWorker, CableLossWorker, DriverMappingWorker
 
 from tests.contract_doubles import contract_run

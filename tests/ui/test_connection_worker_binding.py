@@ -7,7 +7,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication
 
-from presentation.qt.application_coordinator import RunFlowState
+from presentation.qt.run_flow_state import RunFlowState
 from presentation.qt.connection_worker_binding import ConnectionWorkerBinding
 from presentation.qt.workers import WorkerSignals
 from tests.support.qt_cleanup import flush_deferred_deletes

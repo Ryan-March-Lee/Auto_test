@@ -18,7 +18,7 @@ from PySide6.QtWidgets import QMessageBox
 from shiboken6 import isValid
 
 from infrastructure.filesystem.paths import PathService
-from presentation.qt.application_coordinator import RunFlowState
+from presentation.qt.run_flow_state import RunFlowState
 from presentation.qt.config_projection import ConfigBackfillError
 from presentation.qt.main_window import MainWindow, build_application
 from presentation.qt.quick.host import QuickHost

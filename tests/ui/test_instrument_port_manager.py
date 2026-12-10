@@ -149,6 +149,23 @@ class InstrumentPortManagerTests(unittest.TestCase):
         self.assertEqual(manager.unreleased_ports, (other,))
         self.assertTrue(any("恢复后释放旧仪器会话未确认" in message for message in messages))
 
+    def test_conflicting_run_sources_are_treated_as_unknown(self):
+        messages = []
+        manager = InstrumentPortManager(log=messages.append)
+        run, other = object(), object()
+        port = _Port()
+        manager.remember_unreleased_port(port, run=run)
+        manager.remember_unreleased_port(port, run=other)
+
+        self.assertEqual(manager.recovery_run_candidate(), (None, False))
+        self.assertIsNone(manager.port_run(port))
+        self.assertTrue(any("来源不明" in message for message in messages))
+
+        # 清理成功后冲突标记随引用一起移除，同一对象可在下一次连接重新登记。
+        manager.close_port(port)
+        manager.remember_unreleased_port(port, run=other)
+        self.assertEqual(manager.recovery_run_candidate(), (other, True))
+
     def test_recovery_refuses_unknown_or_mixed_port_sources(self):
         manager = InstrumentPortManager(log=lambda _message: None)
         run = object()

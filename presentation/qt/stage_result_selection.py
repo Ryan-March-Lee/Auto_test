@@ -60,21 +60,29 @@ def choose_stage_result(
     return path, loaded
 
 
+def _measurement_session(window: Any) -> Any:
+    """优先使用稳定门面；仅测试替身可回退到旧查询入口。"""
+    coordinator = getattr(window, "coordinator", None)
+    if coordinator is None:
+        return window
+    if hasattr(coordinator, "measurement_session"):
+        return coordinator.measurement_session
+    return coordinator
+
+
 def _result_paths(window: Any) -> Any:
     """当前作用域的结果目录：仿真运行返回仿真路径，正式运行返回真实路径。"""
-    coordinator = getattr(window, "coordinator", None)
-    provider = getattr(coordinator, "current_result_paths", None)
-    if callable(provider):
-        return provider()
+    session = _measurement_session(window)
+    if hasattr(session, "current_result_paths"):
+        return session.current_result_paths()
     return window.paths
 
 
 def _result_query(window: Any) -> Any:
     """当前作用域的阶段结果查询；不按模式回退到全局真实结果查询。"""
-    coordinator = getattr(window, "coordinator", None)
-    provider = getattr(coordinator, "current_result_query", None)
-    if callable(provider):
-        return provider()
+    session = _measurement_session(window)
+    if hasattr(session, "current_result_query"):
+        return session.current_result_query()
     return window.gui_data_service.results
 
 
@@ -158,11 +166,9 @@ def _adopt_selected_result(
 ) -> None:
     """只有已提交的活动运行才把选择记为阶段完成；无运行时仍可只读选作输入。"""
     digest = StageResultDigest(sha256=sha256, size_bytes=size_bytes)
-    coordinator = getattr(window, "coordinator", None)
-    adopt = getattr(coordinator, "adopt_external_stage_result", None)
-    if not callable(adopt):
+    if not hasattr(window, "coordinator"):
         return
-    adopted = adopt(
+    adopted = _measurement_session(window).adopt_external_stage_result(
         stage.value,
         path,
         digest=digest,
@@ -306,8 +312,9 @@ def backfill_simulated_calibration(window: Any, reference: Any) -> None:
     同一份文件时才替换；保留时在日志中说明原因。回填失败只记录日志，不阻断已经完成
     的测量，也不改写页面的现有选择。
     """
-    coordinator = getattr(window, "coordinator", None)
-    if coordinator is None or not coordinator.is_simulated_run_active():
+    if not hasattr(window, "coordinator"):
+        return
+    if not _measurement_session(window).is_simulated_run_active():
         return
     kind = getattr(reference, "kind", None)
     targets = _SIMULATION_BACKFILL_TARGETS.get(kind)

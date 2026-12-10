@@ -765,6 +765,7 @@ class ConfigurationSnapshotActionTests(unittest.TestCase):
 
     def setUp(self):
         self.coordinator = MagicMock()
+        self.coordinator.measurement_session = self.coordinator
         self.coordinator.last_save_error = None
         self.coordinator.last_load_error = None
         self.messages = []
@@ -903,6 +904,7 @@ class MainWindowConfigurationModeTests(unittest.TestCase):
 
         window = MainWindow.__new__(MainWindow)
         window.coordinator = MagicMock()
+        window.coordinator.measurement_session = window.coordinator
         window.coordinator.prepared_run = None
         window.coordinator.amplifier_driver_mode.return_value = True
         window.workspace_binding = MagicMock()

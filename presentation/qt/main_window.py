@@ -124,7 +124,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
 
     @property
     def prepared_run(self):
-        return self.coordinator.prepared_run
+        return self.coordinator.measurement_session.prepared_run
 
     @property
     def loaded_data(self):
@@ -351,7 +351,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         binding = getattr(self, "workspace_binding", None)
         mode = binding.driver_mode() if binding is not None else None
         if mode is None or self.measurement_controller.state.is_active:
-            return self.coordinator.amplifier_driver_mode()
+            return self.coordinator.measurement_session.amplifier_driver_mode()
         return mode
 
     def _return_to_welcome(self) -> None:
@@ -375,15 +375,15 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         """
         context = PageContext(
             controller=self.measurement_controller,
-            config_path_provider=self.coordinator.measurement_config_path,
-            run_provider=self.coordinator.resolve_measurement_session,
+            config_path_provider=self.coordinator.measurement_session.measurement_config_path,
+            run_provider=self.coordinator.measurement_session.resolve_measurement_session,
             driver_mode_provider=self._current_driver_mode,
             connection_dialog_factory=lambda kind, parent: ConnectionDialog(kind, parent),
             plot_widget_factory=lambda parent: QuickPlotWidget(parent, show_nav_buttons=True),
             log_callback=self.add_log_message,
             error_callback=lambda message: self.on_measurement_error(message),
-            archival_location_provider=self.coordinator.archival_location,
-            archival_run_id_provider=self.coordinator.current_run_id,
+            archival_location_provider=self.coordinator.measurement_session.archival_location,
+            archival_run_id_provider=self.coordinator.measurement_session.current_run_id,
             driver_realtime_data_callback=self.coordinator.store_realtime_data,
             amplifier_realtime_data_callback=self.coordinator.store_realtime_data,
             clear_realtime_callback=self.clear_real_time_data,
@@ -559,7 +559,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         )
         if not started:
             self._restore_test_config_page()
-        elif self.coordinator.is_simulated_run_active():
+        elif self.coordinator.measurement_session.is_simulated_run_active():
             self.on_instrument_connected()
 
     def _restore_test_config_page(self):
@@ -578,7 +578,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         # 执行上下文切换后页头身份可能变化；配置保存/加载本身不创建执行上下文。
         binding = getattr(self, "workspace_binding", None)
         if binding is not None:
-            binding.sync_run_identity(self.coordinator.current_run_id())
+            binding.sync_run_identity(self.coordinator.measurement_session.current_run_id())
 
     def _bind_instrument_worker_signals(self, worker):
         return self._connection_binding.bind(worker)
@@ -594,15 +594,15 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         正式连接与仿真运行共用这一条交接路径，但都不自动开始测量；最终入口只把
         运行身份交给工作区，不打开任何端口。
         """
-        if not self.coordinator.measurement_session_ready():
+        if not self.coordinator.measurement_session.measurement_session_ready():
             self._restore_test_config_page()
             self.add_log_message("仪器连接结束但最终动作未提交；配置页保留，可重试")
             return
-        self.add_log_message(self.coordinator.measurement_entry_message())
+        self.add_log_message(self.coordinator.measurement_session.measurement_entry_message())
         self._restore_test_config_page()
         # 提交成功后本次运行才成为当前运行：控制台从这一刻读到运行时间，徽标显示测试模式。
         self.workspace_binding.bind_run_identity(
-            self.coordinator.current_run_id(), self.coordinator.amplifier_driver_mode()
+            self.coordinator.measurement_session.current_run_id(), self.coordinator.measurement_session.amplifier_driver_mode()
         )
         self.refresh_run_stage_statuses()
         # 先让工作区可见，再切页：页面在 on_activated 里看到的是可见的宿主。
@@ -632,23 +632,21 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
 
     def _on_measurement_controller_thread_finished(self):
         """测量线程结束后释放端口；端口所有权在协调器。"""
-        self.coordinator.release_port_after_measurement()
+        self.coordinator.measurement_session.release_port_after_measurement()
         self.refresh_run_stage_statuses()
         self._sync_finalize_entry()
 
     def refresh_run_stage_statuses(self) -> None:
         """按当前运行 manifest 刷新阶段状态，并同步阻止已完成阶段重测。"""
-        prepared = self.coordinator.prepared_run
-        if prepared is None or not self.coordinator.measurement_session_ready():
+        prepared = self.coordinator.measurement_session.prepared_run
+        if prepared is None or not self.coordinator.measurement_session.measurement_session_ready():
             return
         try:
-            manifest = prepared.run_repository.load_manifest(prepared.run_id)
+            statuses = self.coordinator.measurement_session.load_stage_statuses()
         except (OSError, ValueError) as error:
             self.add_log_message(f"刷新运行阶段状态失败: {error}")
             return
-        self.workspace_binding.restore_stage_statuses(
-            {key: record.status for key, record in manifest.stages.items()}
-        )
+        self.workspace_binding.restore_stage_statuses(statuses)
         self.workspace_binding.refresh_controls()
 
     def _backfill_simulated_calibration(self, reference):

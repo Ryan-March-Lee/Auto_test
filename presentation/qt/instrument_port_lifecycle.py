@@ -23,6 +23,8 @@ class InstrumentPortManager:
         self._unreleased_ports: list[Any] = []
         # 端口与创建它的冻结运行身份成对保存；恢复不能验证另一套设备。
         self._port_runs: list[tuple[Any, Any]] = []
+        # 同一对象被登记为不同运行的来源时，身份不可判定；恢复必须拒绝它。
+        self._conflicting_ports: list[Any] = []
 
     @property
     def current_port(self) -> Any:
@@ -46,15 +48,29 @@ class InstrumentPortManager:
         return True
 
     def _bind_port_run(self, port: Any, run: Any) -> None:
-        for index, (existing, _run) in enumerate(self._port_runs):
-            if existing is port:
-                if run is not None:
-                    self._port_runs[index] = (port, run)
-                return
+        if any(existing is port for existing in self._conflicting_ports):
+            return
+        for index, (existing, bound_run) in enumerate(self._port_runs):
+            if existing is not port:
+                continue
+            if run is not None and bound_run is not None and bound_run is not run:
+                # 同一个端口对象不可能同时由两次运行创建：来源冲突按“不明”处理。
+                # 绝不能按最后一次调用者覆盖，否则恢复会替另一份运行作安全证明。
+                self._conflicting_ports.append(port)
+                self._port_runs[index] = (port, None)
+                self._log(
+                    "同一端口对象出现不同冻结运行来源；按来源不明处理，"
+                    "请人工确认设备身份"
+                )
+            elif run is not None and bound_run is None:
+                self._port_runs[index] = (port, run)
+            return
         self._port_runs.append((port, run))
 
     def port_run(self, port: Any) -> Any:
-        """返回端口对应的冻结运行身份；未知来源返回 None。"""
+        """返回端口对应的冻结运行身份；未知或来源冲突时返回 None。"""
+        if any(existing is port for existing in self._conflicting_ports):
+            return None
         for existing, run in self._port_runs:
             if existing is port:
                 return run
@@ -122,6 +138,9 @@ class InstrumentPortManager:
 
     def _forget_port_run(self, port: Any) -> None:
         self._port_runs = [item for item in self._port_runs if item[0] is not port]
+        self._conflicting_ports = [
+            existing for existing in self._conflicting_ports if existing is not port
+        ]
 
     @property
     def unreleased_ports(self) -> tuple[Any, ...]:
@@ -133,6 +152,11 @@ class InstrumentPortManager:
         retained = tuple(ports)
         self._unreleased_ports = []
         self._port_runs = [item for item in self._port_runs if any(item[0] is port for port in retained)]
+        self._conflicting_ports = [
+            existing
+            for existing in self._conflicting_ports
+            if any(existing is port for port in retained)
+        ]
         for port in retained:
             self.remember_unreleased_port(port)
 

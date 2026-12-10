@@ -98,7 +98,7 @@ class ConnectionWorkerBinding(QObject):
     def retry_cleanup(self) -> None:
         if self._coordinator.state is RunFlowState.MANUAL_CLEANUP_REQUIRED:
             if not self._coordinator.retry_unreleased_ports():
-                self._warn("仪器清理未完成", self._coordinator.run_status_text())
+                self._warn("仪器清理未完成", self._coordinator.measurement_session.run_status_text())
             self._window._restore_test_config_page()
 
     @Slot()

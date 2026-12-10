@@ -117,7 +117,7 @@ class ConnectionWorkerLifecycleTests(unittest.TestCase):
             return worker
 
         self.coordinator._instrument_worker_factory = factory
-        self.assertTrue(self.coordinator._start_connection_worker(
+        self.assertTrue(self.coordinator._finalization._start_connection_worker(
             self.run, self.window_bind
         ))
         return self.workers[-1]
@@ -223,7 +223,7 @@ class ConnectionWorkerLifecycleTests(unittest.TestCase):
             return worker
 
         self.coordinator._instrument_worker_factory = factory
-        self.assertTrue(self.coordinator._start_connection_worker(self.run, self.window_bind))
+        self.assertTrue(self.coordinator._finalization._start_connection_worker(self.run, self.window_bind))
         worker = box["worker"]
         self.assertTrue(worker.wait(5000))
         self.assertTrue(self.coordinator.stop_instrument_worker(5000))
@@ -285,7 +285,7 @@ class ConnectionWorkerLifecycleTests(unittest.TestCase):
             return worker
 
         self.coordinator._instrument_worker_factory = factory
-        self.assertTrue(self.coordinator._start_connection_worker(self.run, self.window_bind))
+        self.assertTrue(self.coordinator._finalization._start_connection_worker(self.run, self.window_bind))
         worker = self.workers[-1]
         try:
             self.assertTrue(ready.wait(5))
@@ -349,7 +349,7 @@ class ConnectionWorkerLifecycleTests(unittest.TestCase):
             return worker
 
         self.coordinator._instrument_worker_factory = factory
-        self.assertTrue(self.coordinator._start_connection_worker(self.run, self.window_bind))
+        self.assertTrue(self.coordinator._finalization._start_connection_worker(self.run, self.window_bind))
         worker = self.workers[-1]
         self.assertTrue(worker.wait(5000))
         self.app.processEvents()
@@ -478,7 +478,7 @@ class ConnectionWorkerLifecycleTests(unittest.TestCase):
             return cleanup
 
         self.coordinator._instrument_worker_factory = factory
-        self.assertFalse(self.coordinator._start_connection_worker(self.run, bind))
+        self.assertFalse(self.coordinator._finalization._start_connection_worker(self.run, bind))
         worker = self.coordinator.instrument_worker
         self.assertIsNotNone(worker)
         self.assertIs(self.coordinator.state, RunFlowState.FINALIZING)

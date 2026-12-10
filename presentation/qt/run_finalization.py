@@ -4,18 +4,24 @@
 端口。保存、释放旧端口、冻结、连接、提交与补偿共享单一提交点和单一补偿入口；
 重连不保存配置、不创建运行，复用运行失败只清引用并保留运行目录。
 
-配置编辑与运行准备分别作为显式依赖注入；宿主只提供页面反馈、会话守卫与 worker
-启动能力。协调器保留稳定 API 作为兼容门面，仿真会话仍由独立模块处理。
+配置编辑与运行准备分别作为显式依赖注入；宿主只提供页面反馈与会话守卫，连接
+worker 的校验和启动也由本事务持有。协调器保留稳定 API 作为兼容门面，仿真会话仍由
+独立模块处理。
 """
 
 from __future__ import annotations
 
 import copy
-from typing import Any, Callable, Protocol
+from pathlib import Path
+from typing import Any, Callable, Mapping, Protocol
 
+from application.configuration_authoring import (
+    ConfigurationAuthoringService,
+    ConfigurationEditingDocument,
+)
 from application.dto.prepared_run import PreparedRun
 from application.ports.run_preparation import RunPreparationPort
-from application.run_service import RunNotDiscardable, discard_unstarted_run
+from application.run_service import RunNotDiscardable, RunNotResumable, discard_unstarted_run
 
 from .configuration_editing import ConfigurationEditingController
 from .instrument_port_lifecycle import InstrumentPortManager
@@ -24,8 +30,29 @@ from .run_flow_state import RunFlowState
 from .run_session_state import RunSessionState
 
 
+def _configuration_semantics(config: Any) -> Any:
+    """返回配置文档的语义快照，供运行上下文复用比较。"""
+    if not isinstance(config, Mapping):
+        return None
+    try:
+        return ConfigurationAuthoringService().author_document(
+            ConfigurationEditingDocument.from_mapping(config)
+        )
+    except (TypeError, ValueError):
+        # 无法按当前 schema 编写时语义不可判定；不影响已经成功的配置保存。
+        return None
+
+
+def _configurations_equivalent(left: Any, right: Any) -> bool:
+    """两份配置是否语义相同；任一方无法编写时返回 ``False``。"""
+    left_semantics = _configuration_semantics(left)
+    if left_semantics is None:
+        return False
+    return left_semantics == _configuration_semantics(right)
+
+
 class FinalizationHost(Protocol):
-    """协调器提供的页面反馈、会话守卫与 worker 启动能力。"""
+    """协调器提供的页面反馈与会话守卫。"""
 
     _state: RunFlowState
     _log: Callable[[str], Any]
@@ -36,6 +63,7 @@ class FinalizationHost(Protocol):
 
     def _set_state(self, state: RunFlowState) -> None: ...
     def _refuse_while_measuring(self, title: str) -> bool: ...
+    def is_mock_mode(self) -> bool: ...
     def _measurement_is_active(self) -> bool: ...
     def instrument_worker_running(self) -> bool: ...
     def has_instrument_worker(self) -> bool: ...
@@ -47,8 +75,6 @@ class FinalizationHost(Protocol):
     def _enter_simulated_run(self) -> bool: ...
     def _forget_session_run_identity(self) -> None: ...
     def _sync_page_read_only(self) -> str | None: ...
-    def _start_connection_worker(self, run: Any, bind_signals: Callable[[Any], Callable[[], None]] | None = None) -> bool: ...
-    def _reusable_run_context(self) -> Any: ...
     def accept_instrument_controller(self, port: Any, *, run: Any = None) -> bool: ...
     def _adopt_worker_unreleased_port(self) -> bool: ...
     def run_status_text(self) -> str: ...
@@ -70,7 +96,7 @@ class RunFinalizationTransaction:
     ) -> None:
         if configuration is None:
             raise TypeError("最终化事务必须显式注入配置编辑控制器")
-        if not callable(getattr(run_preparation, "prepare", None)):
+        if not all(callable(getattr(run_preparation, method, None)) for method in ("prepare", "load")):
             raise TypeError("最终化事务必须显式注入 RunPreparationPort")
         self._host = host
         self._session = session
@@ -78,6 +104,147 @@ class RunFinalizationTransaction:
         self._workers = workers
         self._configuration = configuration
         self._run_preparation = run_preparation
+
+    # ---- 状态发布与展示反馈边界 ----
+
+    def _publish_state(
+        self, state: RunFlowState, failure_label: str = "运行状态展示失败"
+    ) -> None:
+        """发布事务状态；页面刷新失败时仍把状态字段提交为事实。
+
+        ``ApplicationCoordinator._set_state`` 先写状态字段再通知页面，因此页面回调
+        失败时字段已经一致。自定义宿主可能先抛异常，这里再写一次字段并记录原因：
+        运行身份、端口与补偿结论不能由展示层撤销。
+        """
+        try:
+            self._host._set_state(state)
+        except (AttributeError, RuntimeError, TypeError) as failure:
+            self._host._state = state
+            self._host._log(f"{failure_label}: {failure}")
+
+    def _publish_safely(
+        self, action: Callable[[], Any], failure_label: str
+    ) -> bool:
+        """提交后的展示动作失败只记录，不改变已经完成的事务结论。"""
+        try:
+            action()
+        except (AttributeError, RuntimeError, TypeError) as failure:
+            self._host._log(f"{failure_label}: {failure}")
+            return False
+        return True
+
+    def on_configuration_persisted(self) -> None:
+        """配置保存后仅更新旧运行上下文可能失效的标志，不创建或切换运行。"""
+        run = self._session.prepared_run
+        self._session.saved_configuration_pending = (
+            run is not None
+            and not _configurations_equivalent(
+                getattr(run, "hardware_config", None), self._configuration.config
+            )
+        )
+
+    def load_prepared_run(self, run_id: str) -> PreparedRun | None:
+        """配置阶段：重新打开已有执行会话，不依赖 GUI 内存中的配置。"""
+        if self._host.is_mock_mode():
+            message = (
+                "当前仍有 Mock 仿真配置或仿真运行；请先返回欢迎页结束会话，再重新打开正式运行"
+            )
+            self._host._log(message)
+            self._host._warn("重新打开执行会话失败", message)
+            return None
+        if self._host._refuse_while_measuring("重新打开执行会话失败"):
+            return None
+        try:
+            prepared = self._run_preparation.load(
+                run_id, config_path=Path(self._host.config_path)
+            )
+        except Exception as failure:  # noqa: BLE001 - 加载失败必须留在界面，当前运行不变
+            self._host._log(f"重新打开执行会话失败: {failure}")
+            self._host._warn("重新打开执行会话失败", str(failure))
+            return None
+        # 两阶段提交：配置页回填成功前不切换当前运行、不释放旧端口、不更新状态。
+        # 回填后仍可能因旧端口无法释放而失败，因此先记录编辑状态，失败时把页面
+        # 恢复到调用前，避免界面展示一份从未生效的运行配置。
+        try:
+            editing_snapshot = self._configuration.capture_editing_state()
+        except (AttributeError, RuntimeError, TypeError) as failure:
+            self._host._log(
+                f"重新打开执行会话 {prepared.run_id} 失败: "
+                f"提交前编辑状态不可记录；当前会话保持不变: {failure}"
+            )
+            self._host._warn(
+                "重新打开执行会话失败",
+                "提交前编辑状态不可记录，运行未切换；请稍后重试",
+            )
+            return None
+        if not self._configuration.apply_run_configuration(prepared):
+            self._host._log(
+                f"重新打开执行会话 {prepared.run_id} 失败: 配置页回填失败；"
+                "当前会话保持不变"
+            )
+            self._host._warn(
+                "重新打开执行会话失败",
+                "配置页回填失败，运行未切换；请检查运行快照后重试",
+            )
+            return None
+        if not self._host.release_instrument_for_new_run():
+            self._configuration.restore_editing_state(editing_snapshot)
+            self._host._log(
+                f"重新打开执行会话 {prepared.run_id} 未生效: "
+                "上一次连接的仪器未能安全释放；当前会话与配置页已保持不变"
+            )
+            self._host._warn(
+                "重新打开执行会话未生效",
+                "上一次连接的仪器未能完成安全清理；请在现场确认仪器已断开后重试",
+            )
+            return None
+        self._session.prepared_run = prepared
+        # 重新打开的执行上下文同时成为最新的后台候选：随后连接未变化配置时复用同一会话。
+        self._session.background_run = prepared
+        # 打开的是运行目录里的冻结快照，与内存草稿不存在“已保存但未建上下文”的差异。
+        self._session.saved_configuration_pending = False
+        # 打开的执行会话还没有端口：用户需要走“重新连接仪器”。
+        self._publish_state(RunFlowState.RECONNECT_REQUIRED)
+        self._host._log(
+            f"已重新打开执行会话 {prepared.run_id}，运行目录: {prepared.run_directory}"
+        )
+        return prepared
+
+    def connect_instruments(
+        self, bind_signals: Callable[[Any], Callable[[], None]] | None = None
+    ) -> bool:
+        """重新连接当前已提交运行；不保存配置、不创建新运行。"""
+        if self._host._refuse_while_measuring("仪器连接失败"):
+            return False
+        if self._host._simulated_run is not None:
+            message = (
+                "当前为仿真运行；不会连接真实仪器。"
+                "端口释放后请点击“连接仪器”重建仿真端口，不会创建新运行"
+            )
+            self._host._log(message)
+            self._host._warn("仪器连接失败", message)
+            return False
+        if self._host.is_mock_mode():
+            message = "当前为 Mock 仿真配置；不会连接真实仪器"
+            self._host._log(message)
+            self._host._warn("仪器连接失败", message)
+            return False
+        run = self._session.prepared_run
+        if run is None:
+            self._host._log(
+                "无法连接仪器: 尚未创建执行会话；请先在“测试配置”页点击“连接仪器”"
+            )
+            self._host._warn(
+                "仪器连接失败", "尚未创建执行会话：请先在“测试配置”页点击“连接仪器”"
+            )
+            return False
+        if self._ports.current_port is not None:
+            self._host._log("当前已有连接的仪器端口；请先完成或取消当前连接流程再重新连接")
+            return False
+        if self._host._state is RunFlowState.FINALIZING:
+            self._host._log("最终动作正在进行，忽略重复连接")
+            return False
+        return self.reconnect_current_run(bind_signals)
 
     def abandon_current_session(self) -> bool:
         """显式放弃当前窗口中的运行会话；返回是否已安全放弃。
@@ -98,7 +265,7 @@ class RunFinalizationTransaction:
             self._refuse_session_abandon(blocker)
             return False
         if not self._host.release_instrument_port() or self._host.has_unreleased_ports():
-            self._host._set_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
+            self._publish_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
             self._host._log(
                 "返回欢迎页未生效：当前仪器端口未能确认安全释放；"
                 "当前运行保持不变，端口已进入未决清理清单"
@@ -110,10 +277,14 @@ class RunFinalizationTransaction:
             return False
         self._host._forget_session_run_identity()
         self._host._sync_page_read_only()
-        self._host._set_state(RunFlowState.DEVICE_SELECTION)
+        self._publish_state(RunFlowState.DEVICE_SELECTION)
         # 状态可能本来就是 DEVICE_SELECTION：_set_state 会提前返回，运行状态文案
-        # 必须在这里显式刷新，否则界面仍显示已清除的运行。
-        self._host.run_status_changed(self._host.run_status_text())
+        # 必须在这里显式刷新，否则界面仍显示已清除的运行。展示失败只记录：会话身份
+        # 已经清除，不能因为一次文案刷新把“已放弃”改写成失败。
+        self._publish_safely(
+            lambda: self._host.run_status_changed(self._host.run_status_text()),
+            "已放弃运行会话，但状态文案刷新失败",
+        )
         self._host._log("已放弃当前运行会话；运行目录与历史数据保持不变")
         return True
 
@@ -145,7 +316,7 @@ class RunFinalizationTransaction:
             self._host._state is not RunFlowState.FINALIZING
             and self._host.has_unreleased_ports()
         ):
-            self._host._set_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
+            self._publish_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
 
     def finalize_configuration(
         self, bind_signals: Callable[[Any], Callable[[], None]] | None = None
@@ -172,7 +343,7 @@ class RunFinalizationTransaction:
             )
             return False
         if self._host.has_unreleased_ports() or self._host._state is RunFlowState.MANUAL_CLEANUP_REQUIRED:
-            self._host._set_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
+            self._publish_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
             self._host._warn(
                 "无法完成配置",
                 "存在未完成的仪器清理；请在现场确认仪器已断开并重试清理后再提交",
@@ -187,7 +358,7 @@ class RunFinalizationTransaction:
         pending = self.prepare_pending_run()
         if pending is None:
             return False
-        if not self._host._start_connection_worker(pending, bind_signals):
+        if not self._start_connection_worker(pending, bind_signals):
             if self._host._state is RunFlowState.FINALIZING:
                 self._abort_finalization("连接检查未能启动")
             return False
@@ -205,7 +376,7 @@ class RunFinalizationTransaction:
             self._host._log("已存在未提交的待提交运行；请先完成或取消当前最终动作")
             return None
         if self._host.has_unreleased_ports() or self._host._state is RunFlowState.MANUAL_CLEANUP_REQUIRED:
-            self._host._set_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
+            self._publish_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
             self._host._warn(
                 "无法完成配置",
                 "存在未完成的仪器清理；请在现场确认仪器已断开并重试清理后再提交",
@@ -223,7 +394,7 @@ class RunFinalizationTransaction:
         if pending is None:
             return None
         self._stage_pending_run(pending, created_here=created)
-        self._host._set_state(RunFlowState.FINALIZING)
+        self._publish_state(RunFlowState.FINALIZING)
         self._host._log(
             f"已冻结待提交运行 {pending.run_id}，运行目录: {pending.run_directory}"
         )
@@ -249,7 +420,7 @@ class RunFinalizationTransaction:
         """步骤：释放上一次连接的端口；失败进入未决清理并阻断本次事务。"""
         if self._host.release_instrument_for_new_run():
             return True
-        self._host._set_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
+        self._publish_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
         self._host._log(
             "上一次连接的仪器未能安全释放；当前运行保持不变，"
             "端口已进入未决清理清单"
@@ -269,6 +440,89 @@ class RunFinalizationTransaction:
         """
         self._session.register_pending(run, created_here=created_here)
 
+    def _reusable_run_context(self) -> Any | None:
+        """返回语义一致且运行契约仍可用的后台上下文；没有时返回 ``None``。
+
+        只比较配置语义不够：运行目录或冻结硬件快照可能已被删除、篡改。复用前必须
+        经过应用层的快照校验（``hardware_connection_path()``），否则要到下一次连接
+        才发现快照不可用，甚至让补偿面对一个无法证明可用的运行。
+        """
+        for run in (self._session.background_run, self._session.prepared_run):
+            if run is None:
+                continue
+            frozen = getattr(run, "hardware_config", None)
+            if not _configurations_equivalent(frozen, self._configuration.config):
+                continue
+            if self._run_context_is_usable(run):
+                return run
+        return None
+
+    def _run_context_is_usable(self, run: Any) -> bool:
+        """运行契约是否仍可解析；不可用时只记录原因，不抛出。"""
+        resolver = getattr(run, "hardware_connection_path", None)
+        if not callable(resolver):
+            self._host._log(
+                f"运行 {getattr(run, 'run_id', run)} 没有硬件快照解析入口；"
+                "不将其视为可复用的后台上下文"
+            )
+            return False
+        try:
+            resolver()
+        except (RunNotResumable, OSError, ValueError) as failure:
+            self._host._log(
+                f"运行 {getattr(run, 'run_id', run)} 的冻结快照不可用；"
+                f"不将其视为可复用的后台上下文: {failure}"
+            )
+            return False
+        return True
+
+    def _start_connection_worker(
+        self,
+        run: Any,
+        bind_signals: Callable[[Any], Callable[[], None]] | None = None,
+    ) -> bool:
+        """事务步骤：按指定运行启动连接 worker；不提交运行或端口。"""
+        if not self._workers.prepare_connection():
+            return False
+        if self._ports.has_unreleased_ports() or self._host._state is RunFlowState.MANUAL_CLEANUP_REQUIRED:
+            self._publish_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
+            self._host._warn(
+                "仪器连接失败",
+                "存在未完成的仪器清理；请在现场确认仪器已断开并重试清理后再连接",
+            )
+            return False
+        if run is None:
+            self._host._log(
+                "无法连接仪器: 尚未创建执行会话；请先在“测试配置”页点击“连接仪器”"
+            )
+            self._host._warn(
+                "仪器连接失败", "尚未创建执行会话：请先在“测试配置”页点击“连接仪器”"
+            )
+            return False
+        self._host._log(
+            f"使用已冻结的运行配置连接仪器: {getattr(run, 'run_id', run)}"
+        )
+        if self._configuration.is_dirty():
+            self._host._log(
+                "注意：测试配置页存在尚未连接使用的修改；本次连接仍使用执行会话 "
+                f"{getattr(run, 'run_id', run)} 的冻结快照，"
+                "若要应用修改请重新点击“连接仪器”"
+            )
+        try:
+            # 只做前置校验：拿不到可用快照就在启动 worker 前失败；端口本身由
+            # connect_instruments() 装配，并按同一份快照再校验一次（幂等）。
+            resolver = getattr(run, "hardware_connection_path", None)
+            if resolver is None:
+                raise RunNotResumable(
+                    "当前执行会话契约不可用，不能连接仪器；请重新连接仪器"
+                )
+            str(resolver())
+        except RunNotResumable as failure:
+            self._host._log(f"无法连接仪器: {failure}")
+            self._host._warn("仪器连接失败", str(failure))
+            return False
+        return self._workers.start_connection(run, bind_signals)
+
     def _freeze_pending_run(self):
         """步骤：把当前配置冻结为执行上下文；失败不切换当前运行。
 
@@ -278,7 +532,7 @@ class RunFinalizationTransaction:
         （例如上一次连接成功后保留的上下文），直接复用它，绝不为同一份配置再写第二个
         运行目录；``False`` 让补偿路径知道这份上下文不需要随连接失败删除。
         """
-        reusable = self._host._reusable_run_context()
+        reusable = self._reusable_run_context()
         if reusable is not None:
             self._session.background_run = reusable
             self._host._log(
@@ -298,7 +552,7 @@ class RunFinalizationTransaction:
             self._host._warn("最终化失败", str(failure))
             # 旧端口已在冻结前释放；旧运行若还在，只能通过重新连接继续。
             if self._session.prepared_run is not None:
-                self._host._set_state(RunFlowState.RECONNECT_REQUIRED)
+                self._publish_state(RunFlowState.RECONNECT_REQUIRED)
             return None, False
         self._session.background_run = pending
         return pending, True
@@ -337,12 +591,12 @@ class RunFinalizationTransaction:
             self._host._warn("重新连接失败", "没有可重新连接的运行")
             return False
         self._session.reconnecting = True
-        self._host._set_state(RunFlowState.FINALIZING)
+        self._publish_state(RunFlowState.FINALIZING)
         self._host._log(f"重新连接运行 {getattr(run, 'run_id', run)} 的仪器")
-        if not self._host._start_connection_worker(run, bind_signals):
+        if not self._start_connection_worker(run, bind_signals):
             self._session.finish_reconnect()
             if self._host._state is RunFlowState.FINALIZING:
-                self._host._set_state(RunFlowState.RECONNECT_REQUIRED)
+                self._publish_state(RunFlowState.RECONNECT_REQUIRED)
             return False
         return True
 
@@ -364,7 +618,7 @@ class RunFinalizationTransaction:
             if not self._ports.close_port(
                 controller, failure_message="迟到端口清理失败"
             ):
-                self._host._set_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
+                self._publish_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
             return False
         target = self._session.prepared_run if self._session.reconnecting else self._session.pending_run
         if target is None:
@@ -383,9 +637,14 @@ class RunFinalizationTransaction:
             self._session.background_run = target
         self._session.saved_configuration_pending = False
         self._session.finish_reconnect()
-        self._host._set_state(RunFlowState.CONNECTED)
-        self._host._log(
-            f"已提交运行 {getattr(target, 'run_id', target)} 与仪器端口"
+        self._publish_state(RunFlowState.CONNECTED)
+        # 提交点是本事务的终点：此后页面反馈/日志失败只记录，不能再把已发布的
+        # 运行身份与端口改写成“未提交”。
+        self._publish_safely(
+            lambda: self._host._log(
+                f"已提交运行 {getattr(target, 'run_id', target)} 与仪器端口"
+            ),
+            "已提交运行与仪器端口，但提交日志写入失败",
         )
         return True
 
@@ -414,6 +673,12 @@ class RunFinalizationTransaction:
                 self._require_manual_cleanup(reason)
             self._host._log(f"忽略迟到的连接结束事件: {reason}")
             return False
+        if self._host.instrument_worker_running():
+            # 线程仍可能正在打开或使用本次连接的端口：此时撤销待提交运行会留下
+            # “目录已删、连接仍在进行”的半提交状态。真实线程退出后的收尾会再次
+            # 进入本唯一补偿入口。
+            self._host._log("连接 worker 仍在运行；暂缓待提交运行补偿")
+            return False
         if self._workers.has_unadopted_ports():
             # 业务 error/stopped 可能先于真实线程退出排队；待提交目录必须等端口
             # 收管后再补偿，QThread.finished 会再次进入唯一补偿入口。
@@ -434,15 +699,15 @@ class RunFinalizationTransaction:
             self._host._log(f"最终动作未完成且需要人工清理: {reason}")
             return False
         if self._session.prepared_run is not None:
-            self._host._set_state(RunFlowState.RECONNECT_REQUIRED)
+            self._publish_state(RunFlowState.RECONNECT_REQUIRED)
         else:
-            self._host._set_state(RunFlowState.CONFIGURING)
+            self._publish_state(RunFlowState.CONFIGURING)
         self._host._log(f"最终动作未提交: {reason}")
         return True
 
     def _require_manual_cleanup(self, reason: str) -> None:
         """进入人工清理状态：阻断后续事务并把原因交给用户。"""
-        self._host._set_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
+        self._publish_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
         self._host._log(f"需要人工清理仪器端口: {reason}")
         self._host._warn(
             "仪器清理未完成",

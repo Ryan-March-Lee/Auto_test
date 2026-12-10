@@ -171,10 +171,10 @@ class ConfigurationSnapshotActions:
         页的“上一步”仍然可用，电源配置页也能继续回排布页。仪表配置页仍要求重新
         查找设备后才能继续；已保存的设备绑定不会冒充本次扫描结果。
         """
-        driver_enabled = self.coordinator.amplifier_driver_mode()
+        driver_enabled = self.coordinator.measurement_session.amplifier_driver_mode()
         self.workspace_binding.start_session(driver_enabled)
         # Mock 快照在加载后就是仿真配置：徽标立刻显示仿真状态，不等到“连接仪器”。
-        self.workspace_binding.set_simulation_mode(self.coordinator.is_mock_mode())
+        self.workspace_binding.set_simulation_mode(self.coordinator.measurement_session.is_mock_mode())
         self.coordinator.begin_configuration()
         supply_ids = configured_power_supply_ids(self.coordinator.config)
         layout = normalize_rack_slots(rack_slots, supply_ids)
@@ -204,7 +204,7 @@ class ConfigurationSnapshotActions:
         entries = rack_page.entries_from_configuration(self.coordinator.config)
         rack_page.enter(
             entries,
-            driver_enabled=self.coordinator.amplifier_driver_mode(),
+            driver_enabled=self.coordinator.measurement_session.amplifier_driver_mode(),
             animate=False,
         )
         rack_page.set_slot_assignments(layout)
@@ -252,14 +252,14 @@ class ConfigurationSnapshotActions:
         驱动映射标签页与阶段条必须一起更新；已经提交会话时不能改写它的冻结模式。
         """
         self._mark_configuration_clean()
-        if self.coordinator.prepared_run is not None:
+        if self.coordinator.measurement_session.prepared_run is not None:
             self.add_log_message(
                 "已加载配置快照；当前执行会话仍使用已冻结的模式与硬件快照"
             )
             return
         binding = getattr(self, "workspace_binding", None)
         if binding is not None:
-            binding.set_session_mode(self.coordinator.amplifier_driver_mode())
+            binding.set_session_mode(self.coordinator.measurement_session.amplifier_driver_mode())
 
     def _mark_configuration_clean(self) -> None:
         editor = getattr(self, "configuration_editor", None)

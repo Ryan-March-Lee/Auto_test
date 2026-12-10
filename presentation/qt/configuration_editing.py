@@ -4,7 +4,7 @@
 :class:`ConfigurationEditor`、保存/加载错误以及最近一次命名快照。它可以读取注入的
 配置端口、在配置缺失时请求模板，合并/校验/回填两页片段，并保存正式配置或命名快照；
 不访问运行、仪器端口或 worker。保存成功或命名快照加载成功后，只通过显式会话回调
-通知 :class:`ApplicationCoordinator` 重新判断旧运行上下文是否仍可复用。
+通知会话层重新判断旧运行上下文是否仍可复用，并发布命名快照的 Mock 身份。
 
 两个页面始终共享同一份 ``config`` 草稿对象。版本只读结论来自 application 的
 authoring 服务；Mock/仿真只读原因由协调器查询后传入，控制器不感知运行状态。
@@ -142,6 +142,20 @@ class ConfigurationEditingController:
         """通知会话接口：旧运行上下文可能已与当前配置语义不一致。"""
         if self._configuration_persisted is not None:
             self._configuration_persisted()
+
+    def _notify_safely(self, failure_label: str, action: Callable[[], Any]) -> bool:
+        """持久化成功后的会话通知与展示同步失败只记录。
+
+        ``save_configuration`` / ``load_named_configuration`` 的返回值只表达文件
+        事实；页面回调失败不能让调用方以为“没有保存/加载”，否则界面会重复写入或
+        丢弃已经生效的 Mock 身份。
+        """
+        try:
+            action()
+        except (AttributeError, RuntimeError, TypeError) as failure:
+            self._log(f"{failure_label}: {failure}")
+            return False
+        return True
 
     def bind_test_config_page(self, page: Any) -> None:
         """登记配置页；页面只需实现 :class:`TestConfigurationPagePort` 的能力。"""
@@ -284,6 +298,36 @@ class ConfigurationEditingController:
             if page is not None:
                 page.config = self.config
 
+    def author_current_draft(self) -> dict[str, Any]:
+        """按当前 schema 规范化共享草稿；供会话装配使用，不读写页面。"""
+        if self._configuration_author is None:
+            raise RuntimeError("配置文档编写器未装配")
+        return self._configuration_author(self.config)
+
+    def capture_editing_state(self) -> dict[str, Any]:
+        """记录共享草稿与页面持有的配置对象，供会话事务发布失败时恢复。
+
+        这里只保存引用，不解释配置，也不触达控件；页面能力仍归配置编辑控制器。
+        """
+        return {
+            "config": self.config,
+            "page_configs": tuple(
+                (page, getattr(page, "config", None))
+                for page in (self.test_config_page, self.power_page)
+            ),
+        }
+
+    def restore_editing_state(self, snapshot: Mapping[str, Any]) -> None:
+        """直接恢复提交前的配置对象；页面恢复失败只记录，不覆盖事务结论。"""
+        self.config = snapshot["config"]
+        for page, page_config in snapshot["page_configs"]:
+            if page is None:
+                continue
+            try:
+                page.config = page_config
+            except (AttributeError, RuntimeError, TypeError, ValueError) as failure:
+                self._log(f"恢复页面配置副本失败: {failure}")
+
     def apply_draft(self, draft: dict[str, Any]) -> None:
         """原子回填一份已准备的草稿；任一回填失败时两页一起回滚。"""
         if self.configuration_editor is not None:
@@ -342,8 +386,14 @@ class ConfigurationEditingController:
             self.last_save_error = failure
             return False
         self.last_save_error = None
-        self.sync_page_read_only(self.simulation_read_only_reason())
-        self._notify_configuration_persisted()
+        # 写盘已经成功：会话失效标记必须先更新，展示同步失败只记录。
+        self._notify_safely(
+            "配置已保存，但会话失效通知失败", self._notify_configuration_persisted
+        )
+        self._notify_safely(
+            "配置已保存，但只读状态同步失败",
+            lambda: self.sync_page_read_only(self.simulation_read_only_reason()),
+        )
         return True
 
     def save_named_configuration(
@@ -413,8 +463,8 @@ class ConfigurationEditingController:
     ) -> bool:
         """加载用户明确选择的配置快照，只更新编辑草稿，不创建执行上下文。
 
-        会话兼容性门禁由协调器在调用前完成；本方法只拥有仓储读取、深拷贝、投影、
-        原子回填、错误状态与成功通知。``mock_name`` 是协调器已识别的 Mock 身份，
+        会话兼容性门禁由仿真会话在调用前完成；本方法只拥有仓储读取、深拷贝、投影、
+        原子回填、错误状态与成功通知。``mock_name`` 是仿真会话已识别的 Mock 身份，
         仅通过加载回调交还会话层，控制器不据此访问运行状态。
         """
         self.last_load_error = None
@@ -440,11 +490,23 @@ class ConfigurationEditingController:
 
         self.last_configuration_snapshot = None
         self.last_save_error = None
+        # 草稿与页面已经回填：后续身份通知与展示刷新失败只记录，不能把“已加载”
+        # 改写成失败后让调用方重试一次写盘/回填。
         if self._configuration_loaded is not None:
-            self._configuration_loaded(mock_name)
-        self.sync_page_read_only(self.simulation_read_only_reason())
-        self._notify_configuration_persisted()
-        self.notify_configuration_changed()
+            self._notify_safely(
+                "配置已加载，但 Mock 身份通知失败",
+                lambda: self._configuration_loaded(mock_name),
+            )
+        self._notify_safely(
+            "配置已加载，但只读状态同步失败",
+            lambda: self.sync_page_read_only(self.simulation_read_only_reason()),
+        )
+        self._notify_safely(
+            "配置已加载，但会话失效通知失败", self._notify_configuration_persisted
+        )
+        self._notify_safely(
+            "配置已加载，但界面变更通知失败", self.notify_configuration_changed
+        )
         self._log(f"已加载配置快照: {Path(path).name}")
         return True
 

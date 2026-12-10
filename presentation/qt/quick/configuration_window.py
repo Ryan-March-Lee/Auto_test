@@ -171,7 +171,7 @@ class ConfigurationWizard(QObject):
     def run_edit_block_reason(self):
         if self.coordinator.state is RunFlowState.MANUAL_CLEANUP_REQUIRED:
             return "请先完成仪器清理。"
-        if self.coordinator.prepared_run is not None or self.coordinator.is_simulated_run_active():
+        if self.coordinator.measurement_session.prepared_run is not None or self.coordinator.measurement_session.is_simulated_run_active():
             return _FROZEN_RUN_REASON
         if self.coordinator.state is RunFlowState.FINALIZING:
             return "正在连接仪器。"
@@ -323,7 +323,7 @@ class ConfigurationWizard(QObject):
         self.editor.set_finalizing(True)
         if not self.coordinator.finalize_configuration(self.connection.bind):
             self._restore_test_config_page()
-        elif self.coordinator.is_simulated_run_active():
+        elif self.coordinator.measurement_session.is_simulated_run_active():
             self.on_instrument_connected()
 
     def _restore_test_config_page(self):
@@ -339,10 +339,10 @@ class ConfigurationWizard(QObject):
             self._handoff_deferred = True
             return
         if (not self._shutdown_active and not self._shutdown_complete
-                and self.coordinator.measurement_session_ready() and self._page == "test"):
+                and self.coordinator.measurement_session.measurement_session_ready() and self._page == "test"):
             self.report_message("")
             self.workspace.bind_run()
-            self.add_log_message(self.coordinator.measurement_entry_message())
+            self.add_log_message(self.coordinator.measurement_session.measurement_entry_message())
             self.show_page("cable_loss")
 
     def _show_cleanup_page(self):
@@ -361,13 +361,13 @@ class ConfigurationWizard(QObject):
     @Slot()
     def returnToConfiguration(self):
         if self.workspace.active and not self.coordinator.controller.is_busy and not self.workspace.dialog_blocked():
-            self._measurement_return = (self.coordinator.current_run_id(), self.workspace.stage)
+            self._measurement_return = (self.coordinator.measurement_session.current_run_id(), self.workspace.stage)
             self.show_page("test")
 
     def can_return_to_measurement(self):
         return (self._page == "test" and self._measurement_return is not None
-                and self._measurement_return[0] == self.coordinator.current_run_id()
-                and self.coordinator.measurement_session_ready())
+                and self._measurement_return[0] == self.coordinator.measurement_session.current_run_id()
+                and self.coordinator.measurement_session.measurement_session_ready())
 
     def return_to_measurement(self):
         if self.can_return_to_measurement() and not self.workspace.dialog_blocked():
@@ -400,7 +400,7 @@ class ConfigurationWizard(QObject):
         try:
             if self._shutdown_failed and coordinator.has_unreleased_ports():
                 if not coordinator.retry_unreleased_ports():
-                    self.report_warning("仪器清理未完成", coordinator.run_status_text())
+                    self.report_warning("仪器清理未完成", coordinator.measurement_session.run_status_text())
                     return False
             self._shutdown_complete = self.shutdown()
             self._shutdown_failed = not self._shutdown_complete

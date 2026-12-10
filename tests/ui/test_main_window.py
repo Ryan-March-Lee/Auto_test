@@ -655,8 +655,8 @@ class MainWindowAssemblyBoundaryTests(unittest.TestCase):
     def test_main_window_uses_the_coordinator_for_gui_state(self):
         for literal in (
             "ApplicationCoordinator(",
-            "run_provider=self.coordinator.resolve_measurement_session",
-            "config_path_provider=self.coordinator.measurement_config_path",
+            "run_provider=self.coordinator.measurement_session.resolve_measurement_session",
+            "config_path_provider=self.coordinator.measurement_session.measurement_config_path",
             "driver_mode_provider=self._current_driver_mode",
         ):
             self.assertIn(literal, self.source)
@@ -694,7 +694,9 @@ class CurrentDriverModeTests(unittest.TestCase):
                 state=SimpleNamespace(is_active=measurement_active)
             ),
             coordinator=SimpleNamespace(
-                amplifier_driver_mode=Mock(return_value=coordinator_mode)
+                measurement_session=SimpleNamespace(
+                    amplifier_driver_mode=Mock(return_value=coordinator_mode)
+                )
             ),
         )
         if assembled:
@@ -707,7 +709,7 @@ class CurrentDriverModeTests(unittest.TestCase):
         MainWindow, window = self._window(False, coordinator_mode=True)
 
         self.assertFalse(MainWindow._current_driver_mode(window))
-        window.coordinator.amplifier_driver_mode.assert_not_called()
+        window.coordinator.measurement_session.amplifier_driver_mode.assert_not_called()
 
     def test_running_measurement_keeps_the_frozen_run_mode(self):
         MainWindow, window = self._window(
@@ -720,7 +722,7 @@ class CurrentDriverModeTests(unittest.TestCase):
         MainWindow, window = self._window(None, coordinator_mode=False)
 
         self.assertFalse(MainWindow._current_driver_mode(window))
-        window.coordinator.amplifier_driver_mode.assert_called_once_with()
+        window.coordinator.measurement_session.amplifier_driver_mode.assert_called_once_with()
 
     def test_window_without_the_binding_yet_falls_back_to_the_coordinator(self):
         MainWindow, window = self._window(

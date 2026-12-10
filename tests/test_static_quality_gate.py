@@ -31,6 +31,7 @@ from pathlib import Path
 from tests.support.run_flow_contract import (
     COORDINATOR_FINALIZATION_ENTRY_NAMES,
     FINALIZATION_TRANSACTION_ENTRY_NAMES,
+    MEASUREMENT_SESSION_ENTRY_NAMES,
     SINGLE_FINALIZATION_ENTRY_NAMES,
     WINDOW_FINALIZATION_ENTRY_NAMES,
     call_sites,
@@ -223,14 +224,14 @@ BROAD_CATCH_BASELINE = {
         "ConfigurationEditingController.save_configuration#1",
     ),
     "presentation/qt/application_coordinator.py": (
-        # 仿真运行提交是“端口接管 + 运行身份发布”的事务：页面回调在这一段之后失败
-        # 时必须整体回滚（关端口、撤销运行、恢复配置），因此这里聚合所有异常。
-        "ApplicationCoordinator._commit_simulated_run#1",
-        # 回滚/人工清理已经确定结果，刷新状态文案失败不能再改写事务结论。
         "ApplicationCoordinator._run_cleanup_safely#1",
-        "ApplicationCoordinator.load_prepared_run#1",
+    ),
+    "presentation/qt/simulation_session.py": (
+        # 端口接管后的发布是单一事务：页面回调失败必须整体回滚。
+        "SimulationSession.commit#1",
     ),
     "presentation/qt/run_finalization.py": (
+        "RunFinalizationTransaction.load_prepared_run#1",
         "RunFinalizationTransaction._freeze_pending_run#1",
         "RunFinalizationTransaction._compensate_pending_run#1",
     ),
@@ -547,9 +548,14 @@ FINALIZATION_COMPENSATION_CHAIN = {
             ("fail_finalization", "fail_finalization"),
             ("cancel_finalization", "cancel_finalization"),
             ("_compensate_pending_run", "_compensate_pending_run"),
-            ("release_port_after_measurement", "_settle_port_after_stage"),
-            ("release_port_after_measurement", "_close_port_after_stage"),
-            ("_settle_port_after_stage", "settle_current_port"),
+        ),
+    },
+    "presentation/qt/measurement_session.py": {
+        "definitions": MEASUREMENT_SESSION_ENTRY_NAMES,
+        "calls": (
+            ("release_port_after_measurement", "settle_current_port"),
+            ("release_port_after_measurement", "release_instrument_port"),
+            ("release_port_after_measurement", "_set_state"),
         ),
     },
     "presentation/qt/run_finalization.py": {

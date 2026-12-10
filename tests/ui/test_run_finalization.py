@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from presentation.qt.instrument_port_lifecycle import InstrumentPortManager
 from presentation.qt.instrument_worker_manager import InstrumentWorkerManager
@@ -53,6 +54,7 @@ class RunFinalizationTransactionTests(unittest.TestCase):
             config_path="config.json",
             _set_state=self._set_state,
             _refuse_while_measuring=MagicMock(return_value=False),
+            is_mock_mode=MagicMock(return_value=False),
             _measurement_is_active=MagicMock(return_value=False),
             instrument_worker_running=self.workers.running,
             has_instrument_worker=self.workers.has_worker,
@@ -62,8 +64,6 @@ class RunFinalizationTransactionTests(unittest.TestCase):
             has_unreleased_ports=self.ports.has_unreleased_ports,
             _forget_session_run_identity=MagicMock(),
             _sync_page_read_only=MagicMock(return_value=None),
-            _start_connection_worker=MagicMock(return_value=True),
-            _reusable_run_context=MagicMock(return_value=None),
             accept_instrument_controller=self._accept_port,
             _adopt_worker_unreleased_port=MagicMock(return_value=False),
             run_status_text=MagicMock(return_value="status"),
@@ -101,6 +101,98 @@ class RunFinalizationTransactionTests(unittest.TestCase):
                 run_preparation=object(),
             )
 
+    def test_configuration_persistence_marks_only_changed_run_context_invalid(self) -> None:
+        run = SimpleNamespace(hardware_config={"source": "frozen"})
+        self.session.prepared_run = run
+        with patch(
+            "presentation.qt.run_finalization._configurations_equivalent",
+            return_value=False,
+        ):
+            self.transaction.on_configuration_persisted()
+        self.assertTrue(self.session.saved_configuration_pending)
+
+        with patch(
+            "presentation.qt.run_finalization._configurations_equivalent",
+            return_value=True,
+        ):
+            self.transaction.on_configuration_persisted()
+        self.assertFalse(self.session.saved_configuration_pending)
+
+        self.session.prepared_run = None
+        self.transaction.on_configuration_persisted()
+        self.assertFalse(self.session.saved_configuration_pending)
+
+    def test_load_prepared_run_commits_identity_only_after_backfill_and_release(self) -> None:
+        old_run = object()
+        prepared = SimpleNamespace(run_id="loaded", run_directory=Path("runs/loaded"))
+        self.session.prepared_run = old_run
+        self.session.saved_configuration_pending = True
+        self.run_preparation.load.return_value = prepared
+        observed = []
+
+        def release():
+            observed.append((self.session.prepared_run, self.session.background_run))
+            return True
+
+        self.host.release_instrument_for_new_run.side_effect = release
+
+        self.assertIs(self.transaction.load_prepared_run("loaded"), prepared)
+
+        self.assertEqual(observed, [(old_run, None)])
+        self.run_preparation.load.assert_called_once_with(
+            "loaded", config_path=Path("config.json")
+        )
+        self.configuration.apply_run_configuration.assert_called_once_with(prepared)
+        self.assertIs(self.session.prepared_run, prepared)
+        self.assertIs(self.session.background_run, prepared)
+        self.assertFalse(self.session.saved_configuration_pending)
+        self.assertIs(self.host._state, RunFlowState.RECONNECT_REQUIRED)
+
+    def test_load_release_failure_restores_the_editing_state(self) -> None:
+        old_run = object()
+        prepared = SimpleNamespace(run_id="loaded", run_directory=Path("runs/loaded"))
+        snapshot = {"config": {"old": True}, "page_configs": ()}
+        self.session.prepared_run = old_run
+        self.run_preparation.load.return_value = prepared
+        self.configuration.capture_editing_state.return_value = snapshot
+        self.host.release_instrument_for_new_run.return_value = False
+
+        self.assertIsNone(self.transaction.load_prepared_run("loaded"))
+
+        self.configuration.restore_editing_state.assert_called_once_with(snapshot)
+        self.assertIs(self.session.prepared_run, old_run)
+        self.assertIs(self.host._state, RunFlowState.CONFIGURING)
+
+    def test_load_backfill_failure_keeps_identity_and_does_not_release_port(self) -> None:
+        old_run = object()
+        prepared = SimpleNamespace(run_id="loaded", run_directory=Path("runs/loaded"))
+        self.session.prepared_run = old_run
+        self.run_preparation.load.return_value = prepared
+        self.configuration.apply_run_configuration.return_value = False
+
+        self.assertIsNone(self.transaction.load_prepared_run("loaded"))
+
+        self.assertIs(self.session.prepared_run, old_run)
+        self.host.release_instrument_for_new_run.assert_not_called()
+        self.assertIs(self.host._state, RunFlowState.CONFIGURING)
+
+    def test_reusable_context_skips_an_unusable_background_snapshot(self) -> None:
+        background = SimpleNamespace(
+            run_id="background",
+            hardware_config={"source": "background"},
+            hardware_connection_path=MagicMock(side_effect=OSError("missing")),
+        )
+        prepared = SimpleNamespace(
+            run_id="prepared",
+            hardware_config={"source": "prepared"},
+            hardware_connection_path=MagicMock(return_value=Path("frozen.json")),
+        )
+        self.session.background_run = background
+        self.session.prepared_run = prepared
+
+        with patch("presentation.qt.run_finalization._configurations_equivalent", return_value=True):
+            self.assertIs(self.transaction._reusable_run_context(), prepared)
+
     def test_commit_publishes_pending_identity_only_after_port_handoff(self) -> None:
         self.old_run = object()
         pending = object()
@@ -116,6 +208,47 @@ class RunFinalizationTransactionTests(unittest.TestCase):
         self.assertIsNone(self.session.pending_run)
         self.assertIs(self.ports.current_port, port)
         self.assertIs(self.host._state, RunFlowState.CONNECTED)
+
+    def test_commit_keeps_the_session_when_the_state_page_raises(self) -> None:
+        self.old_run = object()
+        pending = object()
+        self.session.prepared_run = self.old_run
+        self.session.register_pending(pending, created_here=True)
+        self.host._state = RunFlowState.FINALIZING
+
+        def raise_after_assignment(state: RunFlowState) -> None:
+            self.host._state = state
+            raise RuntimeError("状态栏不可用")
+
+        self.host._set_state = raise_after_assignment
+        port = _Port()
+
+        self.assertTrue(self.transaction.commit_finalization(port))
+
+        self.assertIs(self.session.prepared_run, pending)
+        self.assertIs(self.host._state, RunFlowState.CONNECTED)
+        self.assertIs(self.ports.current_port, port)
+
+    def test_abort_waits_while_the_connection_worker_still_runs(self) -> None:
+        pending = SimpleNamespace(run_id="pending", run_repository=object())
+        self.session.register_pending(pending, created_here=True)
+        self.host._state = RunFlowState.FINALIZING
+        worker = SimpleNamespace(
+            isRunning=lambda: True, _handoff_port=None, unreleased_port=None
+        )
+        self.workers.connection_worker = worker
+
+        self.assertFalse(self.transaction.fail_finalization("connection failed"))
+
+        self.assertIs(self.session.pending_run, pending)
+        self.transaction._discard_pending_run.assert_not_called()
+        self.assertIs(self.host._state, RunFlowState.FINALIZING)
+
+        self.workers.connection_worker = None
+        self.assertTrue(self.transaction.fail_finalization("connection failed"))
+        self.transaction._discard_pending_run.assert_called_once_with(pending)
+        self.assertIsNone(self.session.pending_run)
+        self.assertIs(self.host._state, RunFlowState.CONFIGURING)
 
     def test_compensation_failure_keeps_pending_identity_and_blocks_session(self) -> None:
         pending = SimpleNamespace(run_id="pending", run_repository=object())
@@ -146,11 +279,12 @@ class RunFinalizationTransactionTests(unittest.TestCase):
         self.session.prepared_run = run
         self.host._state = RunFlowState.RECONNECT_REQUIRED
 
-        self.assertTrue(self.transaction.finalize_configuration())
+        with patch.object(self.transaction, "_start_connection_worker", return_value=True) as start:
+            self.assertTrue(self.transaction.finalize_configuration())
 
         self.configuration.save_configuration.assert_not_called()
         self.run_preparation.prepare.assert_not_called()
-        self.host._start_connection_worker.assert_called_once_with(run, None)
+        start.assert_called_once_with(run, None)
         self.assertTrue(self.session.reconnecting)
         self.assertIs(self.session.prepared_run, run)
 

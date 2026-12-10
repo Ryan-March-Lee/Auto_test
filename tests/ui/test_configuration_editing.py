@@ -4,7 +4,7 @@ import ast
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 
 from presentation.qt.config_projection import ConfigBackfillError
 from presentation.qt.configuration_editing import (
@@ -337,6 +337,44 @@ class ConfigurationEditingControllerTests(unittest.TestCase):
         persisted.assert_called_once_with()
         self.assertIsNone(controller.last_save_error)
         self.assertEqual(controller.config["schema_version"], "1.2")
+
+    def test_save_reports_the_write_as_success_when_page_sync_fails(self):
+        repository = MagicMock()
+        persisted = MagicMock()
+
+        def broken_page_query():
+            raise RuntimeError("页面不可用")
+
+        controller = _controller(
+            repository=repository, persisted=persisted, read_only=broken_page_query
+        )
+        controller.config = _saveable_config()
+
+        self.assertTrue(controller.save_configuration())
+
+        repository.save.assert_called_once()
+        persisted.assert_called_once_with()
+        self.assertIsNone(controller.last_save_error)
+
+    def test_named_load_notifies_identity_when_page_refresh_fails(self):
+        snapshots = MagicMock()
+        snapshots.load.return_value = _saveable_config()
+        loaded = MagicMock()
+        persisted = MagicMock()
+        controller = _controller(
+            snapshots=snapshots, loaded=loaded, persisted=persisted
+        )
+        page = _Page()
+        page.set_read_only = Mock(side_effect=RuntimeError("页面不可用"))
+        controller.bind_test_config_page(page)
+
+        self.assertTrue(
+            controller.load_named_configuration(Path("snapshot.json"), mock_name="Mock")
+        )
+
+        loaded.assert_called_once_with("Mock")
+        persisted.assert_called_once_with()
+        self.assertIsNone(controller.last_load_error)
 
     def test_save_failure_keeps_the_original_error_and_does_not_notify_the_session(self):
         repository = MagicMock()

@@ -6,7 +6,6 @@ import weakref
 import shiboken6
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
-from application.run_stages import stage_start_block_reason
 from ..measurement_state import MeasurementStatus
 from ..measurement_stage import MEASUREMENT_STAGES
 from ..measurement_workspace import mode_text
@@ -154,9 +153,9 @@ class Workspace(QObject):
         if self.dialog_blocked() or self.controller.is_busy:
             return
         title, directory_name, loader = _RESULT_PICKERS[target]
-        self._pending_result = (self.coordinator.current_run_id(), self._stage, loader)
+        self._pending_result = (self.coordinator.measurement_session.current_run_id(), self._stage, loader)
         self._history.actionsChanged.emit()
-        directory = getattr(self.coordinator.current_result_paths(), directory_name)
+        directory = getattr(self.coordinator.measurement_session.current_result_paths(), directory_name)
         self._picker.open(title, directory)
 
     def open_calibration_choices(self):
@@ -178,7 +177,7 @@ class Workspace(QObject):
         if pending is None or self.closing or self.wizard.closeConfirmationOpen or self.controller.is_busy:
             return
         run_id, stage, loader = pending
-        if (self.coordinator.current_run_id(), self._stage) == (run_id, stage):
+        if (self.coordinator.measurement_session.current_run_id(), self._stage) == (run_id, stage):
             loader(self, path)
 
     def _result_cancelled(self):
@@ -214,12 +213,12 @@ class Workspace(QObject):
         return self.wizard.motionEnabled and not self.controller.is_busy
 
     def bind_run(self):
-        run_id = self.coordinator.current_run_id()
+        run_id = self.coordinator.measurement_session.current_run_id()
         if run_id != self._run_state.run_id():
             self.reset(run_id)
-        driver_enabled = self.coordinator.amplifier_driver_mode()
+        driver_enabled = self.coordinator.measurement_session.amplifier_driver_mode()
         self._rail.set_stage_enabled("driver_mapping", driver_enabled)
-        self._badge.set_text(mode_text(driver_enabled, simulation=self.coordinator.is_simulated_run_active()))
+        self._badge.set_text(mode_text(driver_enabled, simulation=self.coordinator.measurement_session.is_simulated_run_active()))
         self._session_changed()
 
     def set_session_mode(self, driver_enabled):
@@ -232,7 +231,7 @@ class Workspace(QObject):
         enabled = True if driver_enabled else False
         self._rail.set_stage_enabled("driver_mapping", enabled)
         self._badge.set_text(mode_text(
-            enabled, simulation=self.coordinator.is_simulated_run_active()))
+            enabled, simulation=self.coordinator.measurement_session.is_simulated_run_active()))
         self.changed.emit()
 
     def stage_status(self, kind):
@@ -244,17 +243,17 @@ class Workspace(QObject):
         return self._start_blocks.get(kind.value)
 
     def _refresh_start_blocks(self):
-        run = self.coordinator.prepared_run
+        facade = self.coordinator.measurement_session
+        run = facade.prepared_run
         blocks = {}
-        if self.coordinator.measurement_session_ready() and run is not None:
+        if facade.measurement_session_ready() and run is not None:
             try:
-                manifest = run.run_repository.load_manifest(run.run_id)
-                changes = self._run_state.restore_statuses(
-                    {key: record.status for key, record in manifest.stages.items()}
-                )
+                # 一次 manifest 读取同时给出各阶段状态与开始门禁：不为每个阶段重复读文件。
+                report = facade.stage_report(self._sessions)
+                changes = self._run_state.restore_statuses(dict(report.statuses))
                 for key, state in changes.items():
                     self._rail.set_state(key, state)
-                blocks = {key: stage_start_block_reason(manifest, key) for key in self._sessions}
+                blocks = dict(report.block_reasons)
             except (OSError, ValueError) as error:
                 blocks = dict.fromkeys(self._sessions, f"无法确认测量阶段状态：{error}")
         self._start_blocks = blocks
@@ -267,7 +266,7 @@ class Workspace(QObject):
         self._pending_result = None
         self._history.cancel()
         self._history.invalidate_export()
-        if self.coordinator.is_simulated_run_active():
+        if self.coordinator.measurement_session.is_simulated_run_active():
             if self._simulation_history_services is None:
                 factory = self.wizard.simulation_history_service_factory
                 if not callable(factory):
@@ -308,7 +307,7 @@ class Workspace(QObject):
 
     def _thread_finished(self):
         if not self.closing:
-            self.coordinator.release_port_after_measurement()
+            self.coordinator.measurement_session.release_port_after_measurement()
             self._session_changed()
         else:
             self.refresh_controls()

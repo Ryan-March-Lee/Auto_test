@@ -17,7 +17,7 @@ class StageResultSelectionBinding:
                 getattr(page, "_start_facade", None), "set_stage_start_reason_provider", None
             )
             if callable(setter):
-                setter(self.coordinator.measurement_stage_start_reason)
+                setter(self.coordinator.measurement_session.measurement_stage_start_reason)
 
     def _load_cable_loss_result(self):
         _open_result_picker(self,
@@ -51,7 +51,7 @@ def _open_result_picker(window, title, directory_name, loader):
     if coordinator is None or picker is None or QGuiApplication.platformName() == "offscreen":
         loader()
         return
-    directory = getattr(coordinator.current_result_paths(), directory_name)
+    directory = getattr(coordinator.measurement_session.current_result_paths(), directory_name)
     window._pending_stage_result_loader = loader
     picker.open(title, directory)
 

@@ -455,7 +455,7 @@ class RunSwitchRequiresCleanReleaseTests(unittest.TestCase):
 
         prepared = SimpleNamespace(run_id=RUN_ID, run_directory=Path("runs") / RUN_ID)
         with patch.object(
-            coordinator._factories.run_preparation, "prepare",
+            coordinator._finalization._run_preparation, "prepare",
             return_value=prepared,
         ) as create:
             result = coordinator.prepare_pending_run()
@@ -486,7 +486,7 @@ class RunSwitchRequiresCleanReleaseTests(unittest.TestCase):
             hardware_config={"test_frequencies": [2.4]},
         )
         with patch.object(
-            coordinator._factories.run_preparation, "load",
+            coordinator._finalization._run_preparation, "load",
             return_value=prepared,
         ):
             result = coordinator.load_prepared_run(RUN_ID)
@@ -539,7 +539,7 @@ class ConnectionWorkerStartFailureTests(unittest.TestCase):
         def fail_bind(_worker):
             raise RuntimeError("bind failed")
 
-        self.assertFalse(coordinator._start_connection_worker(_prepared_run(), fail_bind))
+        self.assertFalse(coordinator._finalization._start_connection_worker(_prepared_run(), fail_bind))
         self.assertIsNone(coordinator.instrument_worker)
         self.assertIsNone(coordinator._connection_cleanup)
         self.assertIsNone(coordinator._connection_thread_lifecycle)
@@ -556,7 +556,7 @@ class ConnectionWorkerStartFailureTests(unittest.TestCase):
         cleanups = []
         coordinator = _coordinator(instrument_worker_factory=lambda _run: worker)
         coordinator._set_state(RunFlowState.FINALIZING)
-        self.assertFalse(coordinator._start_connection_worker(
+        self.assertFalse(coordinator._finalization._start_connection_worker(
             _prepared_run(), lambda _worker: lambda: cleanups.append("cleanup")
         ))
         self.assertIsNone(coordinator.instrument_worker)
@@ -569,7 +569,7 @@ class ConnectionWorkerStartFailureTests(unittest.TestCase):
         coordinator = _coordinator(instrument_worker_factory=lambda _run: worker)
         coordinator._set_state(RunFlowState.FINALIZING)
 
-        self.assertFalse(coordinator._start_connection_worker(
+        self.assertFalse(coordinator._finalization._start_connection_worker(
             _prepared_run(), lambda _worker: object()
         ))
 
@@ -588,7 +588,7 @@ class ConnectionWorkerStartFailureTests(unittest.TestCase):
             "presentation.qt.instrument_worker_manager.WorkerLifecycleCoordinator.bind",
             side_effect=RuntimeError("thread bind failed"),
         ):
-            self.assertFalse(coordinator._start_connection_worker(_prepared_run()))
+            self.assertFalse(coordinator._finalization._start_connection_worker(_prepared_run()))
 
         self.assertFalse(worker.started)
         self.assertIsNone(coordinator.instrument_worker)
@@ -609,7 +609,8 @@ class ConnectionWorkerStartFailureTests(unittest.TestCase):
                 coordinator.prepared_run = run
                 coordinator._set_state(RunFlowState.RECONNECT_REQUIRED)
 
-                started = getattr(coordinator, entry)(lambda _worker: lambda: None)
+                owner = coordinator if entry == "connect_instruments" else coordinator._finalization
+                started = getattr(owner, entry)(lambda _worker: lambda: None)
 
                 self.assertFalse(started)
                 self.assertIs(coordinator.prepared_run, run)
@@ -638,7 +639,7 @@ class ConnectionWorkerStartFailureTests(unittest.TestCase):
                 coordinator = _coordinator(instrument_worker_factory=lambda _run: worker)
                 coordinator._set_state(RunFlowState.FINALIZING)
 
-                self.assertFalse(coordinator._start_connection_worker(
+                self.assertFalse(coordinator._finalization._start_connection_worker(
                     _prepared_run(), lambda _worker: flaky_cleanup
                 ))
 
@@ -651,7 +652,7 @@ class ConnectionWorkerStartFailureTests(unittest.TestCase):
                 self.assertTrue(any("cleanup failed" in message for message in coordinator.messages))
 
                 # 失败资源未被新连接覆盖；停止入口重试成功后才允许释放。
-                self.assertFalse(coordinator._start_connection_worker(_prepared_run()))
+                self.assertFalse(coordinator._finalization._start_connection_worker(_prepared_run()))
                 self.assertIs(coordinator.instrument_worker, worker)
                 self.assertTrue(coordinator.stop_instrument_worker(5000))
                 self.assertEqual(cleanup_calls, ["cleanup", "cleanup"])
@@ -669,7 +670,7 @@ class ConnectionWorkerStartFailureTests(unittest.TestCase):
         coordinator.instrument_worker = old_worker
         coordinator._connection_cleanup = lambda: cleanups.append("old cleanup")
 
-        self.assertTrue(coordinator._start_connection_worker(
+        self.assertTrue(coordinator._finalization._start_connection_worker(
             _prepared_run(), lambda _worker: lambda: cleanups.append("new cleanup")
         ))
 
@@ -696,7 +697,7 @@ class FinalizationTransactionTests(unittest.TestCase):
         prepared = _prepared_run()
 
         with patch.object(
-            coordinator._factories.run_preparation, "prepare",
+            coordinator._finalization._run_preparation, "prepare",
             return_value=prepared,
         ) as create:
             self.assertTrue(coordinator.finalize_configuration())
@@ -715,7 +716,7 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator._configuration_editing.save_configuration = MagicMock(return_value=True)
 
         with patch.object(
-            coordinator._factories.run_preparation, "prepare"
+            coordinator._finalization._run_preparation, "prepare"
         ) as create:
             self.assertFalse(coordinator.finalize_configuration())
 
@@ -734,7 +735,7 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator._configuration_editing.last_save_error = RuntimeError("磁盘已满")
 
         with patch.object(
-            coordinator._factories.run_preparation, "prepare"
+            coordinator._finalization._run_preparation, "prepare"
         ) as create:
             self.assertFalse(coordinator.finalize_configuration())
 
@@ -751,7 +752,7 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator._configuration_editing.save_configuration = MagicMock(return_value=True)
 
         with patch.object(
-            coordinator._factories.run_preparation, "prepare"
+            coordinator._finalization._run_preparation, "prepare"
         ) as create:
             self.assertFalse(coordinator.finalize_configuration())
 
@@ -770,7 +771,7 @@ class FinalizationTransactionTests(unittest.TestCase):
             raise RuntimeError("bind failed")
 
         with patch.object(
-            coordinator._factories.run_preparation, "prepare",
+            coordinator._finalization._run_preparation, "prepare",
             return_value=prepared,
         ):
             self.assertFalse(coordinator.finalize_configuration(fail_bind))
@@ -803,7 +804,7 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator._configuration_editing.save_configuration = MagicMock(return_value=True)
 
         with patch.object(
-            coordinator._factories.run_preparation, "prepare",
+            coordinator._finalization._run_preparation, "prepare",
             return_value=prepared,
         ):
             self.assertFalse(coordinator.finalize_configuration(lambda _worker: flaky_cleanup))
@@ -814,7 +815,7 @@ class FinalizationTransactionTests(unittest.TestCase):
         self.assertEqual(coordinator.state, RunFlowState.CONFIGURING)
         self.assertIs(coordinator.instrument_worker, worker)
         with patch.object(
-            coordinator._factories.run_preparation, "prepare"
+            coordinator._finalization._run_preparation, "prepare"
         ) as create:
             self.assertFalse(coordinator.finalize_configuration())
         create.assert_not_called()
@@ -831,7 +832,7 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator._configuration_editing.save_configuration = MagicMock(return_value=True)
 
         with patch.object(
-            coordinator._factories.run_preparation, "prepare",
+            coordinator._finalization._run_preparation, "prepare",
             side_effect=RuntimeError("运行目录写入失败"),
         ):
             self.assertFalse(coordinator.finalize_configuration())
@@ -848,7 +849,7 @@ class FinalizationTransactionTests(unittest.TestCase):
         self.assertTrue(coordinator.has_unreleased_ports())
 
         with patch.object(
-            coordinator._factories.run_preparation, "prepare"
+            coordinator._finalization._run_preparation, "prepare"
         ) as create:
             self.assertFalse(coordinator.finalize_configuration())
 
@@ -861,7 +862,7 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator._configuration_editing.save_configuration = MagicMock(return_value=True)
         prepared = _prepared_run()
         with patch.object(
-            coordinator._factories.run_preparation, "prepare",
+            coordinator._finalization._run_preparation, "prepare",
             return_value=prepared,
         ):
             coordinator.prepare_pending_run()
@@ -961,7 +962,7 @@ class FinalizationTransactionTests(unittest.TestCase):
         repository = _RunRepository()
         coordinator._configuration_editing.save_configuration = MagicMock(return_value=True)
         with patch.object(
-            coordinator._factories.run_preparation, "prepare",
+            coordinator._finalization._run_preparation, "prepare",
             return_value=_prepared_run(repository),
         ):
             coordinator.prepare_pending_run()
@@ -1054,7 +1055,7 @@ class FinalizationTransactionTests(unittest.TestCase):
         self.assertIsNotNone(coordinator._pending_run)
         self.assertTrue(coordinator.has_pending_run())
         with patch.object(
-            coordinator._factories.run_preparation, "prepare"
+            coordinator._finalization._run_preparation, "prepare"
         ) as create:
             self.assertFalse(coordinator.finalize_configuration())
         create.assert_not_called()
@@ -1123,7 +1124,7 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator.prepared_run = previous_run
         coordinator._configuration_editing.save_configuration = MagicMock(return_value=True)
         with patch.object(
-            coordinator._factories.run_preparation, "prepare",
+            coordinator._finalization._run_preparation, "prepare",
             return_value=_prepared_run(),
         ):
             coordinator.prepare_pending_run()
@@ -1142,7 +1143,7 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator.prepared_run = _prepared_run()
         coordinator._configuration_editing.save_configuration = MagicMock(return_value=True)
         with patch.object(
-            coordinator._factories.run_preparation, "prepare",
+            coordinator._finalization._run_preparation, "prepare",
             return_value=_prepared_run(),
         ):
             coordinator.prepare_pending_run()
@@ -1157,7 +1158,7 @@ class FinalizationTransactionTests(unittest.TestCase):
         self.assertIs(coordinator._pending_run, pending)
         self.assertTrue(coordinator._pending_run_created_here)
         with patch.object(
-            coordinator._factories.run_preparation, "prepare"
+            coordinator._finalization._run_preparation, "prepare"
         ) as create:
             self.assertFalse(coordinator.finalize_configuration())
         create.assert_not_called()
@@ -1168,7 +1169,7 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator.prepared_run = previous_run
         coordinator._configuration_editing.save_configuration = MagicMock(return_value=True)
         with patch.object(
-            coordinator._factories.run_preparation, "prepare",
+            coordinator._finalization._run_preparation, "prepare",
             return_value=_prepared_run(),
         ):
             coordinator.prepare_pending_run()
@@ -1215,7 +1216,7 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator._set_state(RunFlowState.RECONNECT_REQUIRED)
 
         with patch.object(
-            coordinator._factories.run_preparation, "prepare"
+            coordinator._finalization._run_preparation, "prepare"
         ) as create:
             self.assertTrue(coordinator.finalize_configuration())
 
@@ -1233,7 +1234,7 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator._configuration_editing.save_configuration = MagicMock(return_value=True)
 
         with patch.object(
-            coordinator._factories.run_preparation, "prepare"
+            coordinator._finalization._run_preparation, "prepare"
         ) as create:
             self.assertFalse(coordinator.finalize_configuration())
 
@@ -1267,13 +1268,16 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator.prepared_run = _prepared_run()
         coordinator._configuration_editing.save_configuration = MagicMock(return_value=True)
         with patch.object(
-            coordinator._factories.run_preparation, "prepare",
+            coordinator._finalization._run_preparation, "prepare",
             return_value=_prepared_run(),
         ):
             coordinator.prepare_pending_run()
         port = _FailingPort("RF 未确认关闭")
-        # 连接 worker 在停止/异常路径自行关闭端口失败时保留的引用。
-        coordinator.instrument_worker = SimpleNamespace(unreleased_port=port)
+        # 连接 worker 在停止/异常路径自行关闭端口失败时保留的引用；线程已经退出，
+        # 因此补偿可以立即进入端口收管。
+        coordinator.instrument_worker = SimpleNamespace(
+            unreleased_port=port, isRunning=lambda: False
+        )
 
         coordinator.fail_finalization("仪器连接失败")
 
@@ -1282,7 +1286,7 @@ class FinalizationTransactionTests(unittest.TestCase):
         self.assertIsNone(coordinator.instrument_worker.unreleased_port)
         self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
         with patch.object(
-            coordinator._factories.run_preparation, "prepare"
+            coordinator._finalization._run_preparation, "prepare"
         ) as create:
             self.assertFalse(coordinator.finalize_configuration())
         create.assert_not_called()
@@ -1316,7 +1320,7 @@ class SessionAbandonTests(unittest.TestCase):
         coordinator._configuration_editing.save_configuration = MagicMock(return_value=True)
 
         with patch.object(
-            coordinator._factories.run_preparation, "prepare"
+            coordinator._finalization._run_preparation, "prepare"
         ) as create:
             self.assertTrue(coordinator.abandon_current_session())
 
@@ -1494,7 +1498,7 @@ class ConfigurationSnapshotCoordinatorTests(unittest.TestCase):
         coordinator = self._snapshot_coordinator()
 
         with patch.object(
-            coordinator._factories.run_preparation, "prepare"
+            coordinator._finalization._run_preparation, "prepare"
         ) as create:
             self.assertTrue(coordinator.save_configuration())
 
@@ -1516,7 +1520,7 @@ class ConfigurationSnapshotCoordinatorTests(unittest.TestCase):
         coordinator.configuration_snapshots.save.return_value = snapshot
 
         with patch.object(
-            coordinator._factories.run_preparation, "prepare"
+            coordinator._finalization._run_preparation, "prepare"
         ) as create:
             saved = coordinator.save_named_configuration("功放测试")
 
@@ -1593,7 +1597,7 @@ class ConfigurationSnapshotCoordinatorTests(unittest.TestCase):
         coordinator.release_instrument_for_new_run = MagicMock(return_value=True)
 
         with patch.object(
-            coordinator._factories.run_preparation, "prepare"
+            coordinator._finalization._run_preparation, "prepare"
         ) as create:
             pending = coordinator.prepare_pending_run()
 
@@ -1616,7 +1620,7 @@ class ConfigurationSnapshotCoordinatorTests(unittest.TestCase):
         newer = _prepared_run()
 
         with patch.object(
-            coordinator._factories.run_preparation, "prepare",
+            coordinator._finalization._run_preparation, "prepare",
             return_value=newer,
         ) as create:
             pending = coordinator.prepare_pending_run()
@@ -1632,7 +1636,7 @@ class ConfigurationSnapshotCoordinatorTests(unittest.TestCase):
         coordinator.configuration_snapshots.load.return_value = document
 
         with patch.object(
-            coordinator._factories.run_preparation, "prepare"
+            coordinator._finalization._run_preparation, "prepare"
         ) as create:
             self.assertTrue(
                 coordinator.load_named_configuration(

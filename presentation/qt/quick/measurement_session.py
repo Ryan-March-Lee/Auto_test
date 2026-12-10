@@ -57,14 +57,14 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         self._controls.action_requested.connect(self._act)
         self._presenter = MeasurementControlPresenter(kind, (MeasurementAction.START, MeasurementAction.STOP))
         coordinator = workspace.coordinator
-        self._start_facade = MeasurementStartFacade(config_path_provider=coordinator.measurement_config_path)
+        self._start_facade = MeasurementStartFacade(config_path_provider=coordinator.measurement_session.measurement_config_path)
         self._start_facade.set_stage_start_reason_provider(
-            coordinator.measurement_stage_start_reason
+            coordinator.measurement_session.measurement_stage_start_reason
         )
         self._log_callback = workspace.wizard.add_log_message
         self._error_callback = lambda message: workspace.wizard.report_warning("测量", message)
-        self._setup_archival(kind, location_provider=coordinator.archival_location,
-                             run_id_provider=coordinator.current_run_id)
+        self._setup_archival(kind, location_provider=coordinator.measurement_session.archival_location,
+                             run_id_provider=coordinator.measurement_session.current_run_id)
 
     controls = Property(QObject, lambda self: self._controls, constant=True)
     title = Property(str, lambda self: self._title, constant=True)
@@ -106,15 +106,15 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
     @Property("QVariantMap", notify=consoleChanged)
     def console(self):
         coordinator = self.workspace.coordinator
-        run_id = coordinator.current_run_id()
+        run_id = coordinator.measurement_session.current_run_id()
         directory = self._archival_directory(run_id)
         archive_configured = self._archival_location_provider is not None
-        ready = coordinator.measurement_session_ready()
+        ready = coordinator.measurement_session.measurement_session_ready()
         checks = (
             ConsoleCheck(
                 "执行会话",
                 CheckState.READY if ready else CheckState.WAITING,
-                run_session_check(run_id).detail if ready else coordinator.run_status_text(),
+                run_session_check(run_id).detail if ready else coordinator.measurement_session.run_status_text(),
             ),
             *self.input_checks(), wiring_check(),
             archive_check(directory, configured=archive_configured),
@@ -154,7 +154,7 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
 
     def _request(self):
         return StartMeasurementRequest.from_session(
-            self.kind, self.workspace.coordinator.resolve_measurement_session(),
+            self.kind, self.workspace.coordinator.measurement_session.resolve_measurement_session(),
         )
 
     def start_block_reason(self):
@@ -172,8 +172,8 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         return None
 
     def start(self):
-        if not self.workspace.coordinator.measurement_session_ready():
-            self._error_callback(self.workspace.coordinator.run_status_text())
+        if not self.workspace.coordinator.measurement_session.measurement_session_ready():
+            self._error_callback(self.workspace.coordinator.measurement_session.run_status_text())
             return
         requested = self._preflight_start()
         if requested is None:
@@ -191,7 +191,7 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         self._submitting = True
         try:
             if (not accepted or self._closed or self.workspace.stage != self.key
-                    or not self.workspace.coordinator.measurement_session_ready()):
+                    or not self.workspace.coordinator.measurement_session.measurement_session_ready()):
                 return
             current = self._preflight_start()
             if current is None or current.prepared_run is not original.prepared_run or current != original:
@@ -251,7 +251,7 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         available = self._presenter.availability(state)
         idle = controller is not None and not controller.is_busy and not self._start_pending and not self._submitting
         self._controls.publish(
-            start=idle and self.workspace.coordinator.measurement_session_ready()
+            start=idle and self.workspace.coordinator.measurement_session.measurement_session_ready()
             and not self._closed and not self.workspace.stage_start_reason(self.kind)
             and available.is_enabled(MeasurementAction.START),
             stop=not self._closed and own and available.is_enabled(MeasurementAction.STOP)
@@ -338,7 +338,7 @@ class CableLossSession(MeasurementSession):
     def diagram(self, *, view_only=False):
         if view_only:
             return cable_loss_path2_diagram_type(
-                self.workspace.coordinator.amplifier_driver_mode(), view_only=True,
+                self.workspace.coordinator.measurement_session.amplifier_driver_mode(), view_only=True,
             )
         return super().diagram()
 
@@ -376,7 +376,7 @@ class CableLossSession(MeasurementSession):
             return
         self.workspace.wiring.invalidate()
         if not self.workspace.wiring.open(
-            cable_loss_path2_diagram_type(self.workspace.coordinator.amplifier_driver_mode()),
+            cable_loss_path2_diagram_type(self.workspace.coordinator.measurement_session.amplifier_driver_mode()),
             "确认线损路径 2 接线",
             lambda accepted: self._confirm_path2(worker, run_id, accepted),
         ):
@@ -662,7 +662,7 @@ class CalibratedSession(MeasurementSession):
         cable = self.cable_loss_selection
         mapping = self.driver_mapping_selection if self.requires_driver_mapping() else None
         return StartMeasurementRequest.from_session(
-            self.kind, self.workspace.coordinator.resolve_measurement_session(),
+            self.kind, self.workspace.coordinator.measurement_session.resolve_measurement_session(),
             cable_loss_path=cable.path if cable else None,
             cable_loss_digest=cable.digest if cable else None,
             driver_mapping_path=mapping.path if mapping else None,
@@ -759,7 +759,7 @@ class AmplifierSession(CalibratedSession):
         super().close()
 
     def requires_driver_mapping(self):
-        return self.workspace.coordinator.amplifier_driver_mode()
+        return self.workspace.coordinator.measurement_session.amplifier_driver_mode()
 
     def input_checks(self):
         mapping = (input_check("驱动映射结果", self.driver_mapping_selection is not None)

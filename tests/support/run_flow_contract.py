@@ -47,12 +47,25 @@ COORDINATOR_FINALIZATION_ENTRY_NAMES = (
     "_abort_finalization",
     "_compensate_pending_run",
     "_discard_pending_run",
-    "release_port_after_measurement",
-    "_settle_port_after_stage",
 )
 
-#: D8：正式运行最终化事务内部节点。协调器仅保留兼容门面，事务模块持有编排。
+#: D10：测量门面中的阶段结算节点；协调器仅转发，不再包含清理分支。
+MEASUREMENT_SESSION_ENTRY_NAMES = (
+    "release_port_after_measurement",
+    "resolve_measurement_session",
+    "adopt_external_stage_result",
+    "archival_location",
+    # 阶段条刷新的一次读取入口：状态与开始门禁来自同一份 manifest。
+    "stage_report",
+)
+
+#: D8/D10：正式运行最终化事务内部节点。协调器仅保留公开兼容门面，事务模块持有编排。
 FINALIZATION_TRANSACTION_ENTRY_NAMES = (
+    "load_prepared_run",
+    "connect_instruments",
+    "_start_connection_worker",
+    "_reusable_run_context",
+    "_run_context_is_usable",
     "finalize_configuration",
     "prepare_pending_run",
     "commit_finalization",

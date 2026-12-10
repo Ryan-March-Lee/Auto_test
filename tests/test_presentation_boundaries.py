@@ -11,6 +11,7 @@ from tests.support.run_flow_contract import (
     FINALIZATION_TRANSACTION_ENTRY_NAMES,
     FINALIZATION_WINDOW_CALLS,
     FINALIZATION_WINDOW_CONNECTIONS,
+    MEASUREMENT_SESSION_ENTRY_NAMES,
     WINDOW_FINALIZATION_ENTRY_NAMES,
     called_names,
     declared_identifier_names,
@@ -86,6 +87,12 @@ WHOLE_MODULE_IMPORT = "<module>"
 # - 确需新增时必须说明为什么规则不能留在 application/domain，并同步更新本文件的长期规则用例。
 CONFIGURATION_BUSINESS_IMPORT_BASELINE = {
     "application_coordinator.py": {
+        "application.configuration_authoring": {
+            "ConfigurationAuthoringService",
+            "ConfigurationEditingDocument",
+        },
+    },
+    "run_finalization.py": {
         "application.configuration_authoring": {
             "ConfigurationAuthoringService",
             "ConfigurationEditingDocument",
@@ -191,6 +198,7 @@ FINALIZATION_ENTRY_BASELINE = {
     ),
     "application_coordinator.py": COORDINATOR_FINALIZATION_ENTRY_NAMES,
     "run_finalization.py": FINALIZATION_TRANSACTION_ENTRY_NAMES,
+    "measurement_session.py": MEASUREMENT_SESSION_ENTRY_NAMES,
 }
 
 

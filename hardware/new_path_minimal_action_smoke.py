@@ -11,6 +11,7 @@ from typing import Any, Mapping
 
 from hardware.read_only_smoke import SmokeExecutionError, resolve_report_path, write_report
 from infrastructure.config.json_io import load_config_file
+from infrastructure.discovery.recovery_scanner import create_recovery_scanner
 from instrument.measurement_factory import create_measurement_port
 
 
@@ -145,7 +146,8 @@ def run_new_path_minimal_action(
         # 受控真机 smoke 没有运行目录（见清单第 5 节的例外），因此显式使用本地
         # 冒烟配置装配硬件，而不是走需要运行契约的生产装配入口。
         port = create_measurement_port(
-            str(application_config_path), mode="hardware", recorder=record
+            app_config, mode="hardware", recorder=record,
+            recovery_scanner_factory=create_recovery_scanner,
         )
         power_drivers = _power_drivers(port)
         # 装配器已在任何带宽写入前核对频谱仪身份，复用该次应答。

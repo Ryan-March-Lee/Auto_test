@@ -23,7 +23,8 @@ from application.errors import (
     cause_of,
 )
 from domain.configuration.models import MAX_INTER_CHANNEL_DELAY_S
-from infrastructure.logging.app_logging import get_logger
+
+from ._logging import get_logger
 
 logger = get_logger(__name__)
 

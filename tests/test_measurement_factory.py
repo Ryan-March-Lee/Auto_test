@@ -1,8 +1,7 @@
 import unittest
-import json
-import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from types import MappingProxyType
+from unittest.mock import Mock, patch
 
 from pyvisa import constants, errors
 
@@ -20,6 +19,10 @@ from instrument.power_control import PowerGroupPlan
 from instrument.ports import PowerSupplyPort
 from instrument.simulation import SimulatedSignalGenerator, SimulatedSpectrumAnalyzer, SimulatedPowerSupply
 from tests.support.spectrum_bandwidth import BANDWIDTH_OPERATIONS, SPECTRUM_IDENTITY, BandwidthState
+
+
+def _unused_recovery_scanner_factory():
+    raise AssertionError("非恢复测试不应创建扫描器")
 
 
 def _plan(*routes, delay=0.0):
@@ -57,8 +60,113 @@ class MeasurementFactoryTests(unittest.TestCase):
             create_measurement_port(mode="unknown")
 
     def test_hardware_mode_requires_explicit_configuration(self):
-        with self.assertRaisesRegex(ValueError, "config_path"):
-            create_measurement_port(mode="hardware")
+        with self.assertRaisesRegex(ValueError, "hardware_config"):
+            create_measurement_port(mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
+
+    def test_hardware_mode_loads_legacy_path_before_validating_and_creating_manager(self):
+        path = "legacy/config.json"
+        events = []
+        manager = _FakeResourceManager()
+
+        def load_config(received_path):
+            events.append(("loader", received_path))
+            return _hardware_config()
+
+        def create_manager():
+            events.append(("resource_manager",))
+            return manager
+
+        with patch(
+            "instrument.measurement_factory.pyvisa.ResourceManager",
+            side_effect=create_manager,
+        ):
+            port = create_measurement_port(
+                path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory, config_loader=load_config
+            )
+
+        self.assertEqual(events, [("loader", path), ("resource_manager",)])
+        self.assertEqual(manager.opened_addresses, ["SG", "SA", "PS"])
+        self.assertEqual(port.close_all(close_rf=True), [])
+
+    def test_hardware_mode_accepts_legacy_path_keyword_and_path_object(self):
+        path = Path("legacy/config.json")
+        loader = Mock(return_value=_hardware_config())
+        manager = _FakeResourceManager()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(
+                hardware_config_path=path,
+                mode="hardware",
+                config_loader=loader,
+                recovery_scanner_factory=_unused_recovery_scanner_factory,
+            )
+        loader.assert_called_once_with(path)
+        self.assertEqual(port.close_all(close_rf=True), [])
+
+    def test_hardware_mode_rejects_legacy_path_without_explicit_loader(self):
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager") as manager_factory:
+            with self.assertRaisesRegex(ValueError, "config_loader|config_path|配置路径"):
+                create_measurement_port("legacy/config.json", mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
+        manager_factory.assert_not_called()
+
+    def test_hardware_mode_rejects_loaded_invalid_mapping_before_creating_manager(self):
+        loader = Mock(return_value={})
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager") as manager_factory:
+            with self.assertRaises(ValueError):
+                create_measurement_port(
+                    "legacy/config.json", mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory, config_loader=loader
+                )
+        loader.assert_called_once_with("legacy/config.json")
+        manager_factory.assert_not_called()
+
+    def test_hardware_mode_rejects_conflicting_configuration_arguments(self):
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager") as manager_factory:
+            with self.assertRaisesRegex(ValueError, "不能同时提供"):
+                create_measurement_port(
+                    _hardware_config(),
+                    hardware_config_path="legacy/config.json",
+                    mode="hardware",
+                    recovery_scanner_factory=_unused_recovery_scanner_factory,
+                )
+        manager_factory.assert_not_called()
+
+    def test_hardware_mode_rejects_invalid_mapping_before_creating_manager(self):
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager") as manager_factory:
+            with self.assertRaises(ValueError):
+                create_measurement_port({}, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
+        manager_factory.assert_not_called()
+
+    def test_hardware_mode_requires_recovery_scanner_before_opening_resources(self):
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager") as manager_factory:
+            with self.assertRaisesRegex(ValueError, "recovery_scanner_factory"):
+                create_measurement_port(_hardware_config(), mode="hardware")
+        manager_factory.assert_not_called()
+
+    def test_hardware_mode_rejects_noncallable_recovery_scanner_before_opening_resources(self):
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager") as manager_factory:
+            with self.assertRaisesRegex(ValueError, "recovery_scanner_factory"):
+                create_measurement_port(
+                    _hardware_config(), mode="hardware", recovery_scanner_factory=object()
+                )
+        manager_factory.assert_not_called()
+
+    def test_hardware_mode_injects_recovery_scanner_factory(self):
+        manager = _FakeResourceManager()
+        factory = Mock()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(
+                _hardware_config(), mode="hardware", recovery_scanner_factory=factory
+            )
+        self.assertIs(port.session.power_supply._recovery.scanner_factory, factory)
+        factory.assert_not_called()
+        port.close_all(close_rf=True)
+
+    def test_hardware_mode_accepts_an_immutable_mapping(self):
+        config = MappingProxyType(_hardware_config())
+        manager = _FakeResourceManager()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
+        self.assertEqual(manager.opened_addresses, ["SG", "SA", "PS"])
+        self.assertEqual(port.close_all(close_rf=True), [])
 
     def test_visa_manager_waits_for_session_cleanup_and_retries(self):
         manager = _CloseRecorder()
@@ -98,92 +206,88 @@ class MeasurementFactoryTests(unittest.TestCase):
                 dut=(("PS1", "CH1"), ("PS1", "CH2"))
             ),
         }
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.json"
-            path.write_text(json.dumps(config), encoding="utf-8")
-            manager = _FakeResourceManager()
-            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
-                port = create_measurement_port(str(path), mode="hardware")
-            self.assertEqual(manager.opened_addresses, ["SG", "SA", "PS"])
-            # 装配完成即下发默认带宽并回读确认：三个阶段沿用同一台频谱仪，设一次即可。
-            spectrum = manager.resources[1]
-            self.assertEqual(
-                spectrum.commands,
-                [("query", "*IDN?"), *BANDWIDTH_OPERATIONS],
-            )
-            port.set_frequency(2.3)
-            port.set_span(10)
-            port.measure_power_with_average()
-            errors = port.close_all(close_rf=True)
-            self.assertEqual(errors, [])
-            self.assertTrue(manager.closed)
+        manager = _FakeResourceManager()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
+        self.assertEqual(manager.opened_addresses, ["SG", "SA", "PS"])
+        # 装配完成即下发默认带宽并回读确认：三个阶段沿用同一台频谱仪，设一次即可。
+        spectrum = manager.resources[1]
+        self.assertEqual(
+            spectrum.commands,
+            [("query", "*IDN?"), *BANDWIDTH_OPERATIONS],
+        )
+        port.set_frequency(2.3)
+        port.set_span(10)
+        port.measure_power_with_average()
+        errors = port.close_all(close_rf=True)
+        self.assertEqual(errors, [])
+        self.assertTrue(manager.closed)
         self.assertTrue(all(resource.closed for resource in manager.resources))
 
     def test_hardware_mode_uses_configured_supply_and_channel_only(self):
         config = _base_hardware_config()
         config["power_supply_assignment"] = _assignment(dut=(("PS1", "CH1"), ("PS1", "CH2")))
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.json"
-            path.write_text(json.dumps(config), encoding="utf-8")
-            manager = _FakeResourceManager()
-            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
-                port = create_measurement_port(str(path), mode="hardware")
-            self.assertEqual(manager.opened_addresses, ["SG", "SA", "PS"])
-            port.set_voltage("PS1", "CH1", 2.8)
-            port.power_on_sequence()
-            resource = manager.resources[2]
-            self.assertIn(("write", ":SOURce1:VOLTage 2.8"), resource.commands)
-            self.assertIn(("write", ":OUTPut CH1,ON"), resource.commands)
-            self.assertEqual(port.close_all(close_rf=True), [])
-            self.assertTrue(all(resource.closed for resource in manager.resources))
+        manager = _FakeResourceManager()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
+        self.assertEqual(manager.opened_addresses, ["SG", "SA", "PS"])
+        port.set_voltage("PS1", "CH1", 2.8)
+        port.power_on_sequence()
+        resource = manager.resources[2]
+        self.assertIn(("write", ":SOURce1:VOLTage 2.8"), resource.commands)
+        self.assertIn(("write", ":OUTPut CH1,ON"), resource.commands)
+        self.assertEqual(port.close_all(close_rf=True), [])
+        self.assertTrue(all(resource.closed for resource in manager.resources))
 
     def test_spectrum_io_error_reopens_only_analyzer_and_restores_bandwidth(self):
-        with tempfile.TemporaryDirectory() as directory:
-            manager = _FakeResourceManager()
-            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
-                port = create_measurement_port(_hardware_config_path(directory))
-            self.addCleanup(port.close_all, close_rf=True)
-            port.set_frequency(2.3)
-            port.set_span(0.3)
-            old = manager.resources[1]
-            original_query = old.query
-            with patch.object(old, "query", side_effect=lambda cmd: "garbled" if cmd == "INIT:CONT?" else original_query(cmd)):
-                with self.assertRaisesRegex(SpectrumAnalyzerMeasurementError, "无效开关状态"):
-                    port.measure_power_with_average()
-            visa_error = errors.VisaIOError(constants.StatusCode.error_io)
-            with patch.object(old, "query", side_effect=visa_error):
-                with self.assertRaisesRegex(SpectrumAnalyzerCommunicationError, r"频谱仪.*INIT:CONT\?") as captured:
-                    port.measure_power_with_average()
-            self.assertIs(captured.exception.__cause__.original_error, visa_error)
-            self.assertEqual(manager.opened_addresses, ["SG", "SA", "PS"])
+        manager = _FakeResourceManager()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(
+            _hardware_config(), recovery_scanner_factory=_unused_recovery_scanner_factory
+        )
+        self.addCleanup(port.close_all, close_rf=True)
+        port.set_frequency(2.3)
+        port.set_span(0.3)
+        old = manager.resources[1]
+        original_query = old.query
+        with patch.object(old, "query", side_effect=lambda cmd: "garbled" if cmd == "INIT:CONT?" else original_query(cmd)):
+            with self.assertRaisesRegex(SpectrumAnalyzerMeasurementError, "无效开关状态"):
+                port.measure_power_with_average()
+        visa_error = errors.VisaIOError(constants.StatusCode.error_io)
+        with patch.object(old, "query", side_effect=visa_error):
+            with self.assertRaisesRegex(SpectrumAnalyzerCommunicationError, r"频谱仪.*INIT:CONT\?") as captured:
+                port.measure_power_with_average()
+        self.assertIs(captured.exception.__cause__.original_error, visa_error)
+        self.assertEqual(manager.opened_addresses, ["SG", "SA", "PS"])
 
-            port.recover_spectrum_analyzer(check_cancelled=lambda: None)
-            replacement = manager.resources[-1]
-            self.assertEqual(manager.opened_addresses, ["SG", "SA", "PS", "SA"])
-            self.assertIs(port.session.spectrum_analyzer.transport.resource, replacement)
-            self.assertTrue(old.closed)
-            self.assertEqual(replacement.commands, [("query", "*IDN?"), *BANDWIDTH_OPERATIONS])
-            port.set_frequency(2.3)
-            port.set_span(0.3)
-            self.assertEqual(port.measure_power_with_average(), -30.0)
-            self.assertEqual(port.close_all(close_rf=True), [])
-            self.assertTrue(all(resource.closed for resource in manager.resources))
+        port.recover_spectrum_analyzer(check_cancelled=lambda: None)
+        replacement = manager.resources[-1]
+        self.assertEqual(manager.opened_addresses, ["SG", "SA", "PS", "SA"])
+        self.assertIs(port.session.spectrum_analyzer.transport.resource, replacement)
+        self.assertTrue(old.closed)
+        self.assertEqual(replacement.commands, [("query", "*IDN?"), *BANDWIDTH_OPERATIONS])
+        port.set_frequency(2.3)
+        port.set_span(0.3)
+        self.assertEqual(port.measure_power_with_average(), -30.0)
+        self.assertEqual(port.close_all(close_rf=True), [])
+        self.assertTrue(all(resource.closed for resource in manager.resources))
 
     def test_spectrum_recovery_rejects_a_different_serial_before_writing(self):
-        with tempfile.TemporaryDirectory() as directory:
-            manager = _FakeResourceManager()
-            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
-                port = create_measurement_port(_hardware_config_path(directory))
-            self.addCleanup(port.close_all, close_rf=True)
-            candidate = _FakeResource("SA")
-            with patch.object(manager, "open_resource", return_value=candidate):
-                with patch.object(candidate, "query", return_value=SPECTRUM_IDENTITY.replace(",TEST,", ",OTHER,")) as query:
-                    with self.assertRaisesRegex(DeviceCapabilityError, "不同设备身份"):
-                        port.recover_spectrum_analyzer(check_cancelled=lambda: None)
-            query.assert_called_once_with("*IDN?")
-            self.assertEqual(candidate.commands, [])
-            self.assertTrue(candidate.closed)
-            self.assertFalse(manager.resources[1].closed)
+        manager = _FakeResourceManager()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(
+            _hardware_config(), recovery_scanner_factory=_unused_recovery_scanner_factory
+        )
+        self.addCleanup(port.close_all, close_rf=True)
+        candidate = _FakeResource("SA")
+        with patch.object(manager, "open_resource", return_value=candidate):
+            with patch.object(candidate, "query", return_value=SPECTRUM_IDENTITY.replace(",TEST,", ",OTHER,")) as query:
+                with self.assertRaisesRegex(DeviceCapabilityError, "不同设备身份"):
+                    port.recover_spectrum_analyzer(check_cancelled=lambda: None)
+        query.assert_called_once_with("*IDN?")
+        self.assertEqual(candidate.commands, [])
+        self.assertTrue(candidate.closed)
+        self.assertFalse(manager.resources[1].closed)
 
     def test_hardware_mode_rejects_missing_power_plan(self):
         config = _base_hardware_config()
@@ -191,46 +295,34 @@ class MeasurementFactoryTests(unittest.TestCase):
             "address": "PS2", "enabled": True, "channels": {}
         }
         config["power_supply_assignment"] = _assignment()
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.json"
-            path.write_text(json.dumps(config), encoding="utf-8")
-            manager = _DiscoveryResourceManager()
-            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
-                with self.assertRaisesRegex(ValueError, "必须显式配置电源上电计划"):
-                    create_measurement_port(str(path), mode="hardware")
+        manager = _DiscoveryResourceManager()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            with self.assertRaisesRegex(ValueError, "必须显式配置电源上电计划"):
+                create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
 
     def test_hardware_mode_rejects_unenabled_assigned_supply(self):
         config = _base_hardware_config()
         config["instruments"]["power_supplies"]["PS1"]["enabled"] = False
         config["power_supply_assignment"] = _assignment(dut=(("PS1", "CH1"), ("PS1", "CH2")))
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.json"
-            path.write_text(json.dumps(config), encoding="utf-8")
-            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=_FakeResourceManager()):
-                with self.assertRaisesRegex(ValueError, "未启用"):
-                    create_measurement_port(str(path), mode="hardware")
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=_FakeResourceManager()):
+            with self.assertRaisesRegex(ValueError, "未启用"):
+                create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
 
     def test_hardware_mode_accepts_a_single_channel_assignment(self):
         config = _base_hardware_config()
         config["power_supply_assignment"] = _assignment(dut=(("PS1", "CH1"),))
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.json"
-            path.write_text(json.dumps(config), encoding="utf-8")
-            manager = _FakeResourceManager()
-            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
-                port = create_measurement_port(str(path), mode="hardware")
-            self.assertEqual(port.dut_power_plan.tokens, ("PS1/CH1",))
-            self.assertEqual(port.close_all(close_rf=True), [])
+        manager = _FakeResourceManager()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
+        self.assertEqual(port.dut_power_plan.tokens, ("PS1/CH1",))
+        self.assertEqual(port.close_all(close_rf=True), [])
 
     def test_hardware_mode_rejects_unknown_assigned_channel(self):
         config = _base_hardware_config()
         config["power_supply_assignment"] = _assignment(dut=(("PS1", "CH9"),))
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.json"
-            path.write_text(json.dumps(config), encoding="utf-8")
-            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=_FakeResourceManager()):
-                with self.assertRaisesRegex(ValueError, "不存在的通道"):
-                    create_measurement_port(str(path), mode="hardware")
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=_FakeResourceManager()):
+            with self.assertRaisesRegex(ValueError, "不存在的通道"):
+                create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
 
     def test_hardware_mode_rejects_duplicate_instrument_addresses_before_opening(self):
         config = _base_hardware_config()
@@ -246,12 +338,9 @@ class MeasurementFactoryTests(unittest.TestCase):
             dut=(("PS1", "CH1"), ("PS2", "CH2"))
         )
         manager = _FakeResourceManager()
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.json"
-            path.write_text(json.dumps(config), encoding="utf-8")
-            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
-                with self.assertRaisesRegex(ValueError, "地址重复"):
-                    create_measurement_port(str(path), mode="hardware")
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            with self.assertRaisesRegex(ValueError, "地址重复"):
+                create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
         self.assertEqual(manager.opened_addresses, [])
 
     def test_hardware_mode_ignores_channel_roles_when_building_the_plan(self):
@@ -260,13 +349,10 @@ class MeasurementFactoryTests(unittest.TestCase):
         config["instruments"]["power_supplies"]["PS1"]["channels"]["CH2"]["role"] = "gate"
         config["power_supply_assignment"] = _assignment(dut=(("PS1", "CH1"), ("PS1", "CH2")))
         manager = _FakeResourceManager()
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.json"
-            path.write_text(json.dumps(config), encoding="utf-8")
-            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
-                port = create_measurement_port(str(path), mode="hardware")
-            self.assertEqual(port.dut_power_plan.tokens, ("PS1/CH1", "PS1/CH2"))
-            self.assertEqual(port.close_all(close_rf=True), [])
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
+        self.assertEqual(port.dut_power_plan.tokens, ("PS1/CH1", "PS1/CH2"))
+        self.assertEqual(port.close_all(close_rf=True), [])
 
     def test_hardware_mode_uses_the_power_plan_sequence(self):
         config = _base_hardware_config()
@@ -274,26 +360,20 @@ class MeasurementFactoryTests(unittest.TestCase):
             dut=(("PS1", "CH2"), ("PS1", "CH1")), dut_delay=2.0
         )
         manager = _FakeResourceManager()
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.json"
-            path.write_text(json.dumps(config), encoding="utf-8")
-            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
-                port = create_measurement_port(str(path), mode="hardware")
-            self.assertEqual(port.dut_power_plan.tokens, ("PS1/CH2", "PS1/CH1"))
-            self.assertEqual(port.dut_power_plan.inter_channel_delay_s, 2.0)
-            self.assertEqual(port.close_all(close_rf=True), [])
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
+        self.assertEqual(port.dut_power_plan.tokens, ("PS1/CH2", "PS1/CH1"))
+        self.assertEqual(port.dut_power_plan.inter_channel_delay_s, 2.0)
+        self.assertEqual(port.close_all(close_rf=True), [])
 
     def test_hardware_mode_rejects_identical_signal_and_spectrum_address_before_opening(self):
         config = _base_hardware_config()
         config["instruments"]["spectrum_analyzer"]["address"] = "SG"
         config["power_supply_assignment"] = _assignment(dut=(("PS1", "CH1"), ("PS1", "CH2")))
         manager = _FakeResourceManager()
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.json"
-            path.write_text(json.dumps(config), encoding="utf-8")
-            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
-                with self.assertRaisesRegex(ValueError, "信号源与频谱仪的 VISA 地址重复"):
-                    create_measurement_port(str(path), mode="hardware")
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            with self.assertRaisesRegex(ValueError, "信号源与频谱仪的 VISA 地址重复"):
+                create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
         self.assertEqual(manager.opened_addresses, [])
 
     def test_hardware_mode_rejects_dut_and_driver_channel_overlap_before_opening(self):
@@ -303,56 +383,47 @@ class MeasurementFactoryTests(unittest.TestCase):
             driver=(("PS1", "CH1"), ("PS1", "CH2")),
         )
         manager = _FakeResourceManager()
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.json"
-            path.write_text(json.dumps(config), encoding="utf-8")
-            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
-                with self.assertRaisesRegex(ValueError, "占用了同一个电源通道"):
-                    create_measurement_port(str(path), mode="hardware")
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            with self.assertRaisesRegex(ValueError, "占用了同一个电源通道"):
+                create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
         self.assertEqual(manager.opened_addresses, [])
 
     def test_hardware_mode_routes_explicit_supply_channel_tokens(self):
         config = _base_hardware_config()
         config["power_supply_assignment"] = _assignment(dut=(("PS1", "CH1"), ("PS1", "CH2")))
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.json"
-            path.write_text(json.dumps(config), encoding="utf-8")
-            manager = _FakeResourceManager()
-            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
-                port = create_measurement_port(str(path), mode="hardware")
+        manager = _FakeResourceManager()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
 
-            port.set_voltage("PS1", "CH1", 2.8)
-            self.assertIsInstance(port.power_supply, PowerSupplyPort)
-            self.assertEqual(port.read_voltage("PS1", "CH1"), 2.8)
-            self.assertEqual(port.read_current("PS1", "CH2"), 1.0)
-            with self.assertRaisesRegex(ValueError, "未配置的生产电源通道"):
-                port.set_voltage("PS9", "CH1", 2.8)
+        port.set_voltage("PS1", "CH1", 2.8)
+        self.assertIsInstance(port.power_supply, PowerSupplyPort)
+        self.assertEqual(port.read_voltage("PS1", "CH1"), 2.8)
+        self.assertEqual(port.read_current("PS1", "CH2"), 1.0)
+        with self.assertRaisesRegex(ValueError, "未配置的生产电源通道"):
+            port.set_voltage("PS9", "CH1", 2.8)
 
-            resource = manager.resources[2]
-            self.assertIn(("write", ":SOURce1:VOLTage 2.8"), resource.commands)
-            self.assertIn(("query", ":MEASure:VOLTage? CH1"), resource.commands)
-            self.assertIn(("query", ":MEASure:CURRent? CH2"), resource.commands)
-            self.assertEqual(port.close_all(close_rf=True), [])
+        resource = manager.resources[2]
+        self.assertIn(("write", ":SOURce1:VOLTage 2.8"), resource.commands)
+        self.assertIn(("query", ":MEASure:VOLTage? CH1"), resource.commands)
+        self.assertIn(("query", ":MEASure:CURRent? CH2"), resource.commands)
+        self.assertEqual(port.close_all(close_rf=True), [])
 
     def test_hardware_mode_emergency_power_off_uses_configured_channels(self):
         config = _base_hardware_config()
         config["power_supply_assignment"] = _assignment(dut=(("PS1", "CH1"), ("PS1", "CH2")))
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.json"
-            path.write_text(json.dumps(config), encoding="utf-8")
-            manager = _FakeResourceManager()
-            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
-                port = create_measurement_port(str(path), mode="hardware")
+        manager = _FakeResourceManager()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
 
-            self.assertEqual(port.emergency_power_off_all(), [])
-            self.assertEqual(
-                port._last_emergency_power_off_succeeded,
-                [(0, "PS1/CH2"), (0, "PS1/CH1")],
-            )
-            commands = manager.resources[2].commands
-            self.assertIn(("write", ":OUTPut CH2,OFF"), commands)
-            self.assertIn(("write", ":OUTPut CH1,OFF"), commands)
-            self.assertEqual(port.close_all(close_rf=True), [])
+        self.assertEqual(port.emergency_power_off_all(), [])
+        self.assertEqual(
+            port._last_emergency_power_off_succeeded,
+            [(0, "PS1/CH2"), (0, "PS1/CH1")],
+        )
+        commands = manager.resources[2].commands
+        self.assertIn(("write", ":OUTPut CH2,OFF"), commands)
+        self.assertIn(("write", ":OUTPut CH1,OFF"), commands)
+        self.assertEqual(port.close_all(close_rf=True), [])
 
     def test_emergency_power_off_order_is_the_reverse_of_the_power_plan(self):
         """通道在配置里的书写顺序不影响急停顺序：按上电计划逆序。"""
@@ -362,19 +433,16 @@ class MeasurementFactoryTests(unittest.TestCase):
             "CH1": {"role": "gate", "voltage": {"value": 2.8}, "current": {"value": 0.1}},
         }
         config["power_supply_assignment"] = _assignment(dut=(("PS1", "CH1"), ("PS1", "CH2")))
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.json"
-            path.write_text(json.dumps(config), encoding="utf-8")
-            manager = _FakeResourceManager()
-            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
-                port = create_measurement_port(str(path), mode="hardware")
+        manager = _FakeResourceManager()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
 
-            self.assertEqual(port.emergency_power_off_all(), [])
-            self.assertEqual(
-                port._last_emergency_power_off_succeeded,
-                [(0, "PS1/CH2"), (0, "PS1/CH1")],
-            )
-            self.assertEqual(port.close_all(close_rf=True), [])
+        self.assertEqual(port.emergency_power_off_all(), [])
+        self.assertEqual(
+            port._last_emergency_power_off_succeeded,
+            [(0, "PS1/CH2"), (0, "PS1/CH1")],
+        )
+        self.assertEqual(port.close_all(close_rf=True), [])
 
     def test_emergency_power_off_only_switches_assigned_channels(self):
         """急停覆盖全部已分配角色通道，未分配的通道不属于本次装配。"""
@@ -383,19 +451,16 @@ class MeasurementFactoryTests(unittest.TestCase):
             "voltage": {"value": 0.0}, "current": {"value": 0.0}
         }
         config["power_supply_assignment"] = _assignment(dut=(("PS1", "CH1"), ("PS1", "CH2")))
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.json"
-            path.write_text(json.dumps(config), encoding="utf-8")
-            manager = _FakeResourceManager()
-            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
-                port = create_measurement_port(str(path), mode="hardware")
+        manager = _FakeResourceManager()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
 
-            self.assertEqual(port.emergency_power_off_all(), [])
-            self.assertEqual(
-                [channel for _index, channel in port._last_emergency_power_off_succeeded],
-                ["PS1/CH2", "PS1/CH1"],
-            )
-            self.assertEqual(port.close_all(close_rf=True), [])
+        self.assertEqual(port.emergency_power_off_all(), [])
+        self.assertEqual(
+            [channel for _index, channel in port._last_emergency_power_off_succeeded],
+            ["PS1/CH2", "PS1/CH1"],
+        )
+        self.assertEqual(port.close_all(close_rf=True), [])
 
 
 def _base_hardware_config():
@@ -581,12 +646,10 @@ class _WrongModelResource(_FakeResource):
         return super().query(command)
 
 
-def _hardware_config_path(directory):
+def _hardware_config():
     config = _base_hardware_config()
     config["power_supply_assignment"] = _assignment(dut=(("PS1", "CH1"), ("PS1", "CH2")))
-    path = Path(directory) / "config.json"
-    path.write_text(json.dumps(config), encoding="utf-8")
-    return str(path)
+    return config
 
 
 class ConnectionErrorClassificationTests(unittest.TestCase):
@@ -601,14 +664,11 @@ class ConnectionErrorClassificationTests(unittest.TestCase):
             raise errors.VisaIOError(constants.StatusCode.error_resource_not_found)
 
         manager.open_resource = fail_open
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.json"
-            path.write_text(json.dumps(config), encoding="utf-8")
-            with patch(
-                "instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager
-            ):
-                with self.assertRaises(DeviceConnectionError) as raised:
-                    create_measurement_port(str(path), mode="hardware")
+        with patch(
+            "instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager
+        ):
+            with self.assertRaises(DeviceConnectionError) as raised:
+                create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
 
         self.assertIs(raised.exception.category, ErrorCategory.CONNECTION)
         self.assertIsInstance(raised.exception.__cause__, errors.VisaIOError)
@@ -616,14 +676,13 @@ class ConnectionErrorClassificationTests(unittest.TestCase):
 
     def test_missing_visa_backend_is_reported_as_device_connection_error(self):
         """ResourceManager 自身创建失败也属于连接分类，不再是裸 pyvisa 异常。"""
-        with tempfile.TemporaryDirectory() as directory:
-            path = _hardware_config_path(directory)
-            with patch(
-                "instrument.measurement_factory.pyvisa.ResourceManager",
-                side_effect=OSError("VISA library not found"),
-            ):
-                with self.assertRaises(DeviceConnectionError) as raised:
-                    create_measurement_port(path, mode="hardware")
+        config = _hardware_config()
+        with patch(
+            "instrument.measurement_factory.pyvisa.ResourceManager",
+            side_effect=OSError("VISA library not found"),
+        ):
+            with self.assertRaises(DeviceConnectionError) as raised:
+                create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
 
         self.assertIs(raised.exception.category, ErrorCategory.CONNECTION)
         self.assertIsInstance(raised.exception.__cause__, OSError)
@@ -631,13 +690,12 @@ class ConnectionErrorClassificationTests(unittest.TestCase):
     def test_identity_query_failure_is_reported_as_protocol_error(self):
         """已打开的仪器查询失败属于命令层失败，不伪装成连不上。"""
         manager = _IdentityFailingManager()
-        with tempfile.TemporaryDirectory() as directory:
-            path = _hardware_config_path(directory)
-            with patch(
-                "instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager
-            ):
-                with self.assertRaises(ProtocolError) as raised:
-                    create_measurement_port(path, mode="hardware")
+        config = _hardware_config()
+        with patch(
+            "instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager
+        ):
+            with self.assertRaises(ProtocolError) as raised:
+                create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
 
         self.assertIs(raised.exception.category, ErrorCategory.PROTOCOL)
         self.assertIsInstance(raised.exception.__cause__, errors.VisaIOError)
@@ -646,13 +704,12 @@ class ConnectionErrorClassificationTests(unittest.TestCase):
 
     def test_wrong_power_supply_model_is_reported_as_capability_error(self):
         manager = _WrongModelManager("PS")
-        with tempfile.TemporaryDirectory() as directory:
-            path = _hardware_config_path(directory)
-            with patch(
-                "instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager
-            ):
-                with self.assertRaises(DeviceCapabilityError) as raised:
-                    create_measurement_port(path, mode="hardware")
+        config = _hardware_config()
+        with patch(
+            "instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager
+        ):
+            with self.assertRaises(DeviceCapabilityError) as raised:
+                create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
 
         self.assertIs(raised.exception.category, ErrorCategory.CAPABILITY)
         self.assertIn("DP832A", str(raised.exception))
@@ -660,11 +717,10 @@ class ConnectionErrorClassificationTests(unittest.TestCase):
 
     def test_wrong_spectrum_model_is_rejected_before_any_bandwidth_write(self):
         manager = _WrongModelManager("SA")
-        with tempfile.TemporaryDirectory() as directory:
-            path = _hardware_config_path(directory)
-            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
-                with self.assertRaises(DeviceCapabilityError):
-                    create_measurement_port(path, mode="hardware")
+        config = _hardware_config()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            with self.assertRaises(DeviceCapabilityError):
+                create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
         self.assertEqual(manager.resources[1].commands, [("query", "*IDN?")])
         self.assertEqual(manager.opened_addresses, ["SG", "SA"])
         self.assertTrue(all(resource.closed for resource in manager.resources))
@@ -685,14 +741,13 @@ class ConnectionErrorClassificationTests(unittest.TestCase):
                 resource.close = close
             raise failure
 
-        with tempfile.TemporaryDirectory() as directory:
-            path = _hardware_config_path(directory)
-            with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager), patch(
-                "instrument.measurement_factory.apply_spectrum_analyzer_bandwidth",
-                side_effect=fail_setup,
-            ):
-                with self.assertRaises(RuntimeError) as raised:
-                    create_measurement_port(path, mode="hardware")
+        config = _hardware_config()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager), patch(
+            "instrument.measurement_factory.apply_spectrum_analyzer_bandwidth",
+            side_effect=fail_setup,
+        ):
+            with self.assertRaises(RuntimeError) as raised:
+                create_measurement_port(config, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
         self.assertIs(raised.exception, failure)
         self.assertEqual(close_order, ["PS", "SA", "SG"])
         self.assertFalse(any(kind == "write" for res in manager.resources for kind, _ in res.commands))

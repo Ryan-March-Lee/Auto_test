@@ -1,8 +1,9 @@
-"""使用离线 VISA 资源和模拟 TCP 探测验证定向重连。"""
+"""使用离线 VISA 资源和注入假扫描器验证定向重连。"""
 
+import ipaddress
 import unittest
 from dataclasses import replace
-from unittest.mock import patch
+from unittest.mock import Mock
 
 from pyvisa import constants, errors
 
@@ -12,12 +13,13 @@ from application.errors import (
     PowerCommunicationError,
     ProtocolError,
 )
-from infrastructure.discovery.instrument_discovery import InstrumentScanner, SimulatedIdnProbe
+from domain.instruments.models import InstrumentIdentity
 from instrument.assembly_plan import HardwareAssemblyPlan, SignalPlan, SpectrumPlan, SupplyPlan
 from instrument.drivers import ScpiPowerSupplyDriver, SignalGeneratorDriver
 from instrument.measurement_factory import _ConfiguredPowerSupply
 from instrument.power_control import PowerChannelStep, PowerGroupPlan
 from instrument.power_recovery import PowerSupplyRecovery
+from instrument.recovery_scanning import RecoveryScanDevice, RecoveryScanResult
 from instrument.transport import MockScpiTransport, VisaScpiTransport
 from instrument.transport.scpi_transport import ScpiTransportError, ScpiTransportTimeoutError
 
@@ -89,6 +91,30 @@ def _active_responses(channel, voltage, current):
     }
 
 
+class _FakeRecoveryScanner:
+    """按 /24 生成地址并报告进度，不进行真实网络探测。"""
+
+    def __init__(self, responses):
+        self.responses = responses
+        self.networks = []
+        self.progress_events = []
+
+    def scan(self, subnet, *, progress):
+        self.networks.append(subnet)
+        total = len(list(ipaddress.IPv4Network(subnet).hosts())) * 2
+        progress(0, total)
+        self.progress_events.append((0, total))
+        devices = []
+        for host in ipaddress.IPv4Network(subnet).hosts():
+            ip = str(host)
+            if ip in self.responses:
+                identity = InstrumentIdentity.from_idn(self.responses[ip])
+                devices.append(RecoveryScanDevice(ip, _address(ip), identity))
+        progress(total, total)
+        self.progress_events.append((total, total))
+        return RecoveryScanResult(tuple(devices))
+
+
 class TestDirectedRecovery(unittest.TestCase):
     def setUp(self):
         self.events = []
@@ -117,7 +143,9 @@ class TestDirectedRecovery(unittest.TestCase):
             channel_labels={},
             emergency_channels=(),
         )
-        self.recovery = PowerSupplyRecovery(self.manager, plan)
+        self.recovery = PowerSupplyRecovery(
+            self.manager, plan, scanner_factory=Mock(side_effect=AssertionError("不应创建扫描器"))
+        )
         self.power = _ConfiguredPowerSupply(
             {
                 DRAIN: ScpiPowerSupplyDriver(VisaScpiTransport(self.old)),
@@ -140,15 +168,15 @@ class TestDirectedRecovery(unittest.TestCase):
         )
 
     def _scanner(self, responses):
-        probe = SimulatedIdnProbe(responses)
-        scanner = InstrumentScanner(probe=probe, max_workers=8)
-        return probe, patch("instrument.power_recovery.InstrumentScanner", return_value=scanner)
+        scanner = _FakeRecoveryScanner(responses)
+        factory = Mock(return_value=scanner)
+        self.recovery.scanner_factory = factory
+        return scanner, factory
 
     def test_original_address_keeps_output_on_and_verifies_all_active_channels(self):
         gate_transport = self.power.supplies[GATE].transport
-        with patch("instrument.power_recovery.InstrumentScanner") as scanner:
-            self.assertIsNone(self._recover())
-        scanner.assert_not_called()
+        self.assertIsNone(self._recover())
+        self.recovery.scanner_factory.assert_not_called()
         self.assertEqual(self.manager.opens, [(_address(OLD_IP), 800)])
         self.assertEqual(self.old.close_count, 1)
         self.assertIs(self.power.supplies[GATE].transport, gate_transport)
@@ -160,18 +188,27 @@ class TestDirectedRecovery(unittest.TestCase):
         self.assertEqual(self.candidate.close_count, 1)
         self.assertEqual(self.gate.close_count, 1)
 
-    def test_address_change_uses_tcp_only_for_discovery_and_real_visa_to_adopt(self):
+    def test_address_change_uses_injected_scan_and_real_visa_to_adopt(self):
         self.manager.resources = {_address(NEW_IP): self.candidate}
-        probe, scanner = self._scanner({(NEW_IP, 5555): _idn(DRAIN_SERIAL)})
-        with scanner:
-            self._recover(verify_bias=False)
+        scanner, factory = self._scanner({NEW_IP: _idn(DRAIN_SERIAL)})
+        self._recover(verify_bias=False)
         self.assertEqual([address for address, _ in self.manager.opens], [_address(OLD_IP), _address(NEW_IP)])
-        self.assertEqual(len(probe.queried), 254 * 2)
-        self.assertTrue(all(ip.startswith("192.168.7.") for ip, _ in probe.queried))
+        self.assertEqual(scanner.networks, ["192.168.7.0/24"])
+        self.assertEqual(scanner.progress_events, [(0, 508), (508, 508)])
+        self.assertEqual(factory.call_count, 1)
         self.assertEqual(self.recovery.addresses[DRAIN], _address(NEW_IP))
         self.assertEqual(self.candidate.queries, [("*IDN?", 600)])
         self.assertEqual(self.gate.queries, [])
         self.assertIn("scanning", [phase for phase, _, _ in self.events])
+
+    def test_scan_visits_each_distinct_frozen_subnet(self):
+        self.recovery.other_addresses = (_address("192.168.8.2"), _address("192.168.8.3"))
+        self.recovery.plans[DRAIN] = replace(self.recovery.plans[DRAIN], address=_address("192.168.8.30"))
+        self.manager.resources = {_address("192.168.8.30"): self.candidate}
+        scanner, factory = self._scanner({"192.168.8.30": _idn(DRAIN_SERIAL)})
+        self._recover(verify_bias=False)
+        self.assertEqual(scanner.networks, ["192.168.7.0/24", "192.168.8.0/24"])
+        self.assertEqual(factory.call_count, 2)
 
     def test_dp821a_can_recover_at_new_ip_with_bias_verification(self):
         identity = _idn(DRAIN_SERIAL).replace("DP832A", "DP821A")
@@ -179,25 +216,24 @@ class TestDirectedRecovery(unittest.TestCase):
         self.candidate.responses["*IDN?"] = identity
         self.candidate.responses[":MEASure:VOLTage? CH1"] = "20.060"
         self.manager.resources = {_address(NEW_IP): self.candidate}
-        _, scanner = self._scanner({(NEW_IP, 5555): identity})
-        with scanner:
-            self._recover()
+        self._scanner({NEW_IP: identity})
+        self._recover()
         self.assertEqual(self.recovery.addresses[DRAIN], _address(NEW_IP))
         self.assertIn((":MEASure:VOLTage? CH1", 600), self.candidate.queries)
         self.assertEqual(self.old.close_count, 1)
 
     def test_dp821a_reconnect_rejects_dp832a_even_with_same_serial(self):
         self.power.supplies[DRAIN].model = "DP821A"
-        _, scanner = self._scanner({})
-        with scanner, self.assertRaisesRegex(DeviceConnectionError, "期望 RIGOL DP821A"):
+        self._scanner({})
+        with self.assertRaisesRegex(DeviceConnectionError, "期望 RIGOL DP821A"):
             self._recover(verify_bias=False)
         self.assertIs(self.power.supplies[DRAIN].transport.resource, self.old)
 
     def test_scan_cannot_authorize_an_incorrect_visa_identity(self):
         self.manager.resources = {_address(NEW_IP): self.candidate}
         self.candidate.responses["*IDN?"] = _idn(GATE_SERIAL)
-        _, scanner = self._scanner({(NEW_IP, 5555): _idn(DRAIN_SERIAL)})
-        with scanner, self.assertRaises(DeviceConnectionError):
+        self._scanner({NEW_IP: _idn(DRAIN_SERIAL)})
+        with self.assertRaises(DeviceConnectionError):
             self._recover(verify_bias=False)
         self.assertEqual(self.candidate.close_count, 1)
         self.assertEqual(self.old.close_count, 0)
@@ -210,20 +246,42 @@ class TestDirectedRecovery(unittest.TestCase):
         ):
             with self.subTest(identity=identity):
                 self.candidate.responses["*IDN?"] = identity
-                _, scanner = self._scanner({})
-                with scanner, self.assertRaisesRegex(DeviceConnectionError, "身份不匹配"):
+                self._scanner({})
+                with self.assertRaisesRegex(DeviceConnectionError, "身份不匹配"):
                     self._recover(verify_bias=False)
         self.assertEqual(self.old.close_count, 0)
 
     def test_scan_rejects_same_serial_at_multiple_addresses(self):
         self.manager.resources = {}
-        _, scanner = self._scanner({
-            (NEW_IP, 5555): _idn(DRAIN_SERIAL),
-            ("192.168.7.31", 5555): _idn(DRAIN_SERIAL),
+        self._scanner({
+            NEW_IP: _idn(DRAIN_SERIAL),
+            "192.168.7.31": _idn(DRAIN_SERIAL),
         })
-        with scanner, self.assertRaisesRegex(DeviceCapabilityError, "多个 IP"):
+        with self.assertRaisesRegex(DeviceCapabilityError, "多个 IP"):
             self._recover(verify_bias=False)
         self.assertEqual([address for address, _ in self.manager.opens], [_address(OLD_IP)])
+
+    def test_scan_excludes_in_use_signal_spectrum_and_other_supply_addresses(self):
+        self.manager.resources = {}
+        scanner, _ = self._scanner({
+            NEW_IP: _idn(DRAIN_SERIAL),
+            "192.168.7.26": _idn(DRAIN_SERIAL),
+            "192.168.7.2": _idn(DRAIN_SERIAL),
+            "192.168.7.3": _idn(DRAIN_SERIAL),
+        })
+        with self.assertRaisesRegex(DeviceConnectionError, "无法恢复"):
+            self._recover(verify_bias=False)
+        self.assertEqual(self.recovery.addresses[DRAIN], _address(OLD_IP))
+
+    def test_scan_failure_preserves_original_route(self):
+        self.manager.resources = {}
+        scanner = Mock()
+        scanner.scan.side_effect = OSError("扫描不可用")
+        self.recovery.scanner_factory = Mock(return_value=scanner)
+        with self.assertRaisesRegex(OSError, "扫描不可用"):
+            self._recover(verify_bias=False)
+        self.assertEqual(self.old.close_count, 0)
+        self.assertEqual(self.recovery.addresses[DRAIN], _address(OLD_IP))
 
     def test_missing_active_channel_list_fails_before_open(self):
         with self.assertRaisesRegex(DeviceCapabilityError, "明确提供"):
@@ -293,24 +351,23 @@ class TestDirectedRecovery(unittest.TestCase):
             if self.candidate.queries:
                 raise _Cancelled()
 
-        with patch("instrument.power_recovery.InstrumentScanner") as scanner:
-            with self.assertRaises(_Cancelled):
-                self._recover(verify_bias=False, check_cancelled=check_cancelled)
-        scanner.assert_not_called()
+        with self.assertRaises(_Cancelled):
+            self._recover(verify_bias=False, check_cancelled=check_cancelled)
+        self.recovery.scanner_factory.assert_not_called()
         self.assertEqual(self.candidate.close_count, 1)
         self.assertEqual(self.old.close_count, 0)
 
     def test_stop_during_scan_never_opens_candidate_visa(self):
         self.manager.resources = {_address(NEW_IP): self.candidate}
-        probe, scanner = self._scanner({(NEW_IP, 5555): _idn(DRAIN_SERIAL)})
+        scanner, _ = self._scanner({NEW_IP: _idn(DRAIN_SERIAL)})
 
         def check_cancelled():
             if ("scanning", 0, 508) in self.events:
                 raise _Cancelled()
 
-        with scanner, self.assertRaises(_Cancelled):
+        with self.assertRaises(_Cancelled):
             self._recover(check_cancelled=check_cancelled)
-        self.assertEqual(probe.queried, [])
+        self.assertEqual(scanner.networks, ["192.168.7.0/24"])
         self.assertEqual([address for address, _ in self.manager.opens], [_address(OLD_IP)])
 
 

@@ -76,6 +76,9 @@ class RedactingFormatter(logging.Formatter):
 
 def _ensure_null_handler(logger: logging.Logger) -> None:
     """在正式日志初始化前静默丢弃记录，避免触发 logging.lastResort。"""
+    # 隔离是 logger 树的不变量，不能依赖初始化顺序；宿主 root handler 可能没有
+    # 项目的脱敏 formatter，因此首次取得 logger 时就禁止向 root 传播。
+    logger.propagate = False
     if getattr(logger, _NULL_HANDLER_ATTRIBUTE, False):
         return
     logger.addHandler(logging.NullHandler())

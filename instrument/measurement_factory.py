@@ -28,16 +28,18 @@ opened so far are released in reverse order, then the ResourceManager, and the
 original assembly error is the one that reaches the caller — a failed cleanup is
 only logged.
 
-硬件模式的配置权威是**当前运行目录内冻结的硬件配置快照**：生产调用只经
-:func:`app.gui_runtime.connect_instruments` 从运行契约解析并通过 manifest 校验后传入
-``hardware_config_path``。本模块**不做来源校验**：它只是接受一个配置路径的工厂，
-`instrument` 层纯装配单测与受控真机冒烟可以显式传入配置路径；“只能用运行快照”这条约束由
-生产组合根与门禁保证，不由本模块保证。
+硬件模式的配置权威是**当前运行目录内冻结的硬件配置快照**：生产组合根
+:func:`app.gui_runtime.connect_instruments` 负责 manifest 校验、文件读取并注入配置
+Mapping。本模块不读取文件，也不感知配置来源；它只校验传入的装配事实，并在任何 VISA
+资源打开前完成计划校验。字符串路径加显式 ``config_loader`` 的入口仅为迁移期包装，
+兼容清理阶段 G1 删除；instrument 自身不导入 infrastructure。
 """
 
 from __future__ import annotations
 
-from typing import Any, Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from pathlib import Path
+from typing import Any
 
 import pyvisa
 
@@ -52,14 +54,15 @@ from application.errors import (
     cause_of,
 )
 from domain.instruments.labels import IDENTITY_MISMATCHED, supply_identity_verdict
-from infrastructure.logging.app_logging import get_logger
 
+from ._logging import get_logger
 from .assembly_plan import hardware_assembly_plan
 from .drivers import ScpiPowerSupplyDriver, SignalGeneratorDriver, ScpiSpectrumAnalyzerDriver
 from .measurement_adapter import PortMeasurementAdapter
 from .power_control import PowerGroupPlan
 from .power_protection import PowerProtectionSetup
 from .power_recovery import PowerSupplyRecovery
+from .recovery_scanning import RecoveryScannerFactory
 from .power_supply_models import power_output_check_channels
 from .session import ManagedInstrumentSession
 from .spectrum_bandwidth import (
@@ -89,21 +92,26 @@ logger = get_logger(__name__)
 
 
 def create_measurement_port(
-    hardware_config_path: str | None = None,
+    hardware_config: str | Path | Mapping[str, Any] | None = None,
     *,
+    hardware_config_path: str | Path | None = None,
     mode: str = "hardware",
+    config_loader: Callable[[str | Path], Mapping[str, Any]] | None = None,
+    recovery_scanner_factory: RecoveryScannerFactory | None = None,
     dut_power_plan: PowerGroupPlan | None = None,
     driver_power_plan: PowerGroupPlan | None = None,
     recorder: Any = None,
 ):
     """Create a service port for hardware or offline simulation mode.
 
-    ``hardware_config_path`` 是硬件装配配置的路径：**生产调用**传入的是运行目录内冻结的
-    硬件配置快照（``runs/<run_id>/inputs/hardware_config.json``），由唯一装配入口
-    :func:`app.gui_runtime.connect_instruments` 从当前运行契约解析并校验后给出；
-    `instrument` 层纯装配单测与受控真机冒烟可以直接传入配置文件路径（清单第 3.0 节第 2 条
-    与第 5 节）。本模块不做来源校验，来源约束由组合根与门禁保证。仿真模式不打开任何 VISA
-    资源，因此不需要该路径。
+    ``hardware_config`` 是硬件装配配置 Mapping。**生产调用**由组合根
+    :func:`app.gui_runtime.connect_instruments` 校验运行快照后读取并注入；instrument
+    只消费配置事实，不读取文件。仿真模式不打开任何 VISA 资源，因此不需要配置。
+
+    迁移期兼容包装：旧关键字 ``hardware_config_path`` 仍可用，但必须显式提供
+    ``config_loader``，由调用方负责配置 I/O。字符串或 :class:`~pathlib.Path` 位置参数
+    也走同一包装；没有加载器时直接失败，绝不隐式导入 infrastructure 或回退到默认
+    配置文件。新旧配置参数同时提供时拒绝歧义；该包装登记在 G1 删除。
 
     仿真模式的上电计划由调用方显式传入；没有计划就是“没有受管电源输出”，不会
     自行猜一组 gate/drain 通道。硬件模式从装配计划的 ``dut_power_plan`` /
@@ -113,13 +121,28 @@ def create_measurement_port(
     returned session.  Validation of addresses, channels and power plans happens
     before any VISA resource is opened (see :mod:`instrument.assembly_plan`).
     """
+    if hardware_config is not None and hardware_config_path is not None:
+        raise ValueError("hardware_config 与 hardware_config_path 不能同时提供")
+    if hardware_config_path is not None:
+        hardware_config = hardware_config_path
     if mode == "hardware":
-        if hardware_config_path is None:
+        if isinstance(hardware_config, (str, Path)):
+            if not callable(config_loader):
+                raise ValueError(
+                    "hardware 模式的配置路径只能由迁移期包装使用，且必须显式提供 "
+                    "config_loader；生产调用请注入已校验的硬件配置 Mapping"
+                )
+            hardware_config = config_loader(hardware_config)
+        if not isinstance(hardware_config, Mapping):
             raise ValueError(
-                "hardware 模式必须提供运行快照的硬件配置路径（hardware_config_path）；"
+                "hardware 模式必须提供硬件配置 Mapping（hardware_config）；"
                 "请先完成配置并点击“连接仪器”"
             )
-        return _create_hardware_measurement_port(hardware_config_path, recorder=recorder)
+        return _create_hardware_measurement_port(
+            hardware_config,
+            recorder=recorder,
+            scanner_factory=recovery_scanner_factory,
+        )
     if mode != "simulation":
         raise ValueError(f"不支持的测量端口模式: {mode}")
 
@@ -368,13 +391,17 @@ def _query(resource: Any, command: str, label: str) -> str:
         raise ProtocolError(f"{label} 查询失败 ({command}): {error}") from error
 
 
-def _create_hardware_measurement_port(hardware_config_path: str, *, recorder=None):
-    from infrastructure.config.json_io import load_config_file
-
-    config = load_config_file(hardware_config_path)
+def _create_hardware_measurement_port(
+    config: Mapping[str, Any],
+    *,
+    scanner_factory: RecoveryScannerFactory | None,
+    recorder=None,
+):
     # 装配校验（地址、角色、通道）必须在创建任何 VISA 资源之前完成；计划是只读的，
-    # 下面只按计划取事实，不再回读配置。
+    # 下面只按计划取事实，不再回读配置。配置 I/O 已由 app 组合根完成。
     plan = hardware_assembly_plan(config)
+    if not callable(scanner_factory):
+        raise ValueError("hardware 模式必须显式注入可调用的 recovery_scanner_factory")
     manager = _open_resource_manager()
     resources = []
     try:
@@ -451,7 +478,9 @@ def _create_hardware_measurement_port(hardware_config_path: str, *, recorder=Non
         power = _ConfiguredPowerSupply(
             configured_supplies,
             supply_labels=plan.supply_labels,
-            recovery=PowerSupplyRecovery(manager, plan, recorder=recorder),
+            recovery=PowerSupplyRecovery(
+                manager, plan, scanner_factory=scanner_factory, recorder=recorder,
+            ),
         )
         session = _VisaSession(
             manager,

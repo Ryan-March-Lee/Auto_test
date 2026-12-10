@@ -22,34 +22,7 @@ WHOLE_MODULE_IMPORT = "<module>"
 LAYER_DEPENDENCY_IMPORT_BASELINE = {
     "application -> app": {},
     "application -> instrument": {},
-    "instrument -> infrastructure": {
-        "instrument/flow/cleanup.py": {
-            "infrastructure.logging.app_logging": {"get_logger"},
-        },
-        "instrument/measurement_adapter.py": {
-            "infrastructure.logging.app_logging": {"get_logger"},
-        },
-        "instrument/measurement_factory.py": {
-            "infrastructure.config.json_io": {"load_config_file"},
-            "infrastructure.logging.app_logging": {"get_logger"},
-        },
-        "instrument/power_control.py": {
-            "infrastructure.logging.app_logging": {"get_logger"},
-        },
-        "instrument/power_protection.py": {
-            "infrastructure.logging.app_logging": {"get_logger"},
-        },
-        "instrument/power_recovery.py": {
-            "infrastructure.discovery.instrument_discovery": {"InstrumentScanner"},
-            "infrastructure.logging.app_logging": {"get_logger"},
-        },
-        "instrument/simulation_port.py": {
-            "infrastructure.logging.app_logging": {"get_logger"},
-        },
-        "instrument/spectrum_recovery.py": {
-            "infrastructure.logging.app_logging": {"get_logger"},
-        },
-    },
+    "instrument -> infrastructure": {},
     "presentation -> app": {
         "presentation/qt/application_coordinator.py": {
             "app.gui_runtime": {

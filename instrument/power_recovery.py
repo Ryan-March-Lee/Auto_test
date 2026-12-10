@@ -11,11 +11,10 @@ from pyvisa.errors import Error as VisaError
 
 from application.errors import DeviceCapabilityError, DeviceConnectionError, PowerCommunicationError, ProtocolError
 from domain.instruments.models import InstrumentIdentity, normalize_full_code
-from infrastructure.discovery.instrument_discovery import InstrumentScanner
-from infrastructure.logging.app_logging import get_logger
-
+from ._logging import get_logger
 from .assembly_plan import HardwareAssemblyPlan, SupplyPlan
 from .drivers import ScpiPowerSupplyDriver
+from .recovery_scanning import RecoveryScannerFactory
 from .power_control import PowerChannelStep
 from .power_protection import ProtectionSettings, output_state, read_number, require_near, verify_protection
 from .power_supply_models import DP821A, DP821A_CHANNELS, is_supported_power_identity, parse_power_identity
@@ -25,7 +24,6 @@ from .transport.visa_transport import is_visa_transfer_failure
 
 logger = get_logger(__name__)
 
-_TCP_PROBE_TIMEOUT_S = 0.25
 _OPEN_TIMEOUT_S = 0.8
 _QUERY_TIMEOUT_S = 0.6
 _RECOVERY_BUDGET_S = 12.0
@@ -59,8 +57,16 @@ class _RecoveryBudget:
 class PowerSupplyRecovery:
     """依赖冻结装配计划，不读取或写入可变配置与设备表。"""
 
-    def __init__(self, manager: Any, plan: HardwareAssemblyPlan, *, recorder: Any = None):
+    def __init__(
+        self,
+        manager: Any,
+        plan: HardwareAssemblyPlan,
+        *,
+        scanner_factory: RecoveryScannerFactory,
+        recorder: Any = None,
+    ):
         self.manager = manager
+        self.scanner_factory = scanner_factory
         self.recorder = recorder
         self.plans = {supply.supply_id: supply for supply in plan.supplies}
         self.addresses = {supply.supply_id: supply.address for supply in plan.supplies}
@@ -208,14 +214,14 @@ class PowerSupplyRecovery:
         candidates = set()
         for network in networks:
             budget.remaining()
-            scanner = InstrumentScanner(timeout_s=_TCP_PROBE_TIMEOUT_S, max_workers=64)
+            scanner = self.scanner_factory()
 
             def progress(done: int, total: int) -> None:
                 budget.remaining()
                 report("scanning", f"正在 {network} 查找 {plan.label}", done, total)
                 budget.remaining()
 
-            result = scanner.scan(str(network), progress=progress, resolve_duplicates=False)
+            result = scanner.scan(str(network), progress=progress)
             budget.remaining()
             matching = {
                 device.ip: device.visa_address

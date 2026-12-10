@@ -21,10 +21,7 @@
 ```
 """
 
-import json
-import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 from pyvisa import constants, errors
@@ -47,6 +44,10 @@ SUPPLY_A = "TCPIP0::192.168.1.102::inst0::INSTR"
 SUPPLY_B = "TCPIP0::192.168.1.103::inst0::INSTR"
 SUPPLY_C = "TCPIP0::192.168.1.104::inst0::INSTR"
 DP821A_IDN = "RIGOL TECHNOLOGIES,DP821A,DP8E214900358,00.01.16"
+
+
+def _unused_recovery_scanner_factory():
+    raise AssertionError("非恢复测试不应创建扫描器")
 
 
 def _supply(
@@ -283,18 +284,15 @@ class _PatchedManager:
 
 
 class _ConfigFile:
+    """保留原调用方的上下文形式，直接交付内存配置而不写临时文件。"""
+
     def __init__(self, config):
         self.config = config
-        self._directory = None
 
     def __enter__(self):
-        self._directory = tempfile.TemporaryDirectory()
-        path = Path(self._directory.name) / "config.json"
-        path.write_text(json.dumps(self.config), encoding="utf-8")
-        return str(path)
+        return self.config
 
     def __exit__(self, *exc):
-        self._directory.cleanup()
         return False
 
 
@@ -302,7 +300,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
     def test_dp821a_and_dp832a_can_power_different_groups(self):
         manager = _mixed_supply_manager()
         with _ConfigFile(_mixed_supply_config()) as path, _PatchedManager(manager):
-            port = create_measurement_port(path, mode="hardware")
+            port = create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
             self.assertEqual(port.dut_power_plan.tokens, ("DP8E0358/CH2", "DP8E0358/CH1"))
             port.setup_dut_power()
             port.setup_driver_amplifier_power()
@@ -334,7 +332,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
                 manager = _mixed_supply_manager()
                 with _ConfigFile(config) as path, _PatchedManager(manager):
                     with self.assertRaisesRegex(DeviceCapabilityError, message):
-                        create_measurement_port(path, mode="hardware")
+                        create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
                 self.assertFalse(any(kind == "write" for kind, _ in manager.resource(SUPPLY_A).commands))
                 self.assertTrue(manager.closed)
 
@@ -352,7 +350,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
         manager = _FakeResourceManager(resource_factory=resource)
         with _ConfigFile(config) as path, _PatchedManager(manager):
             with self.assertRaisesRegex(DeviceCapabilityError, "初始输出未关闭.*DP8E0358/CH2"):
-                create_measurement_port(path, mode="hardware")
+                create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
         self.assertEqual(manager.resource(SUPPLY_A).commands, [
             ("query", "*IDN?"), ("query", "OUTP? CH1"), ("query", "OUTP? CH2"),
         ])
@@ -367,14 +365,14 @@ class MultiSupplyConnectionTests(unittest.TestCase):
                 manager = _mixed_supply_manager(identity)
                 with _ConfigFile(_mixed_supply_config()) as path, _PatchedManager(manager):
                     with self.assertRaisesRegex(DeviceCapabilityError, message):
-                        create_measurement_port(path, mode="hardware")
+                        create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
                 self.assertEqual(manager.resource(SUPPLY_A).commands, [("query", "*IDN?")])
 
     def test_two_supplies_are_connected_and_checked_individually(self):
         config = _two_supply_config()
         manager = _FakeResourceManager(outputs={SUPPLY_B: "0"})
         with _ConfigFile(config) as path, _PatchedManager(manager):
-            port = create_measurement_port(path, mode="hardware")
+            port = create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
 
         # 连接的电源是“被分配引用的那两台”，按 supply_id 排序。
         self.assertEqual(manager.opened_addresses, [SIGNAL, SPECTRUM, SUPPLY_B, SUPPLY_A])
@@ -408,7 +406,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
         )
         with _ConfigFile(_two_supply_config()) as path, _PatchedManager(manager):
             with self.assertRaises(DeviceCapabilityError) as raised:
-                create_measurement_port(path, mode="hardware")
+                create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
 
         self.assertIn("DP8B0950", str(raised.exception))
         self.assertTrue(all(resource.closed for resource in manager.resources))
@@ -419,7 +417,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
         manager = _FakeResourceManager(outputs={SUPPLY_B: 1})
         with _ConfigFile(_two_supply_config()) as path, _PatchedManager(manager):
             with self.assertRaisesRegex(DeviceCapabilityError, "初始输出未关闭"):
-                create_measurement_port(path, mode="hardware")
+                create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
 
         self.assertTrue(all(resource.closed for resource in manager.resources))
         self.assertTrue(manager.closed)
@@ -429,7 +427,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
         manager = _FakeResourceManager(fail_open={SUPPLY_A})
         with _ConfigFile(_two_supply_config()) as path, _PatchedManager(manager):
             with self.assertRaises(DeviceConnectionError):
-                create_measurement_port(path, mode="hardware")
+                create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
 
         # 先打开并检查过的 DP8B0950 必须释放；信号源/频谱仪同样是本函数打开的。
         self.assertEqual(manager.opened_addresses, [SIGNAL, SPECTRUM, SUPPLY_B])
@@ -455,7 +453,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
                 side_effect=failing_session_factory,
             ):
                 with self.assertRaisesRegex(RuntimeError, "prepare failed"):
-                    create_measurement_port(path, mode="hardware")
+                    create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
 
         self.assertTrue(manager.resource(SUPPLY_A).closed)
         self.assertEqual(manager.opened_addresses, [SIGNAL, SPECTRUM, SUPPLY_B, SUPPLY_A])
@@ -468,7 +466,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
     def test_emergency_shutdown_covers_both_supplies_in_reverse_global_order(self):
         manager = _FakeResourceManager()
         with _ConfigFile(_two_supply_config()) as path, _PatchedManager(manager):
-            port = create_measurement_port(path, mode="hardware")
+            port = create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
             self.assertEqual(port.emergency_power_off_all(), [])
             self.assertEqual(port.close_all(close_rf=True), [])
 
@@ -487,7 +485,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
     def test_emergency_shutdown_only_touches_declared_channels(self):
         manager = _FakeResourceManager()
         with _ConfigFile(_two_supply_config()) as path, _PatchedManager(manager):
-            port = create_measurement_port(path, mode="hardware")
+            port = create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
             # 第三台电源已启用、有地址，但没有被任何分配引用：不连接、不关闭。
             self.assertEqual(port.emergency_power_off_all(), [])
             self.assertEqual(port.close_all(close_rf=True), [])
@@ -500,7 +498,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
         """上电、读取与测量分别落在各自电源的通道上，不串到另一台设备。"""
         manager = _FakeResourceManager()
         with _ConfigFile(_two_supply_config()) as path, _PatchedManager(manager):
-            port = create_measurement_port(path, mode="hardware")
+            port = create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
             port.setup_driver_amplifier_power()
             port.setup_dut_power()
             port.power_on_driver()
@@ -537,7 +535,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
         ch1["current"].update(protection=0.11, protection_enabled=True)
         manager = _FakeResourceManager()
         with _ConfigFile(config) as path, _PatchedManager(manager):
-            port = create_measurement_port(path, mode="hardware")
+            port = create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
             self.addCleanup(port.close_all)
             port.setup_driver_amplifier_power()
             port.power_on_driver()
@@ -580,7 +578,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
                 ch2["voltage"]["protection"] = 30.8
                 manager = _FakeResourceManager()
                 with _ConfigFile(config) as path, _PatchedManager(manager):
-                    port = create_measurement_port(path, mode="hardware")
+                    port = create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
                     dut = manager.resource(SUPPLY_A)
                     dut.protection_readback_overrides[command] = response
                     with self.assertRaisesRegex(error, f"DP8B1519/CH2 .*{message}"):
@@ -603,7 +601,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
                 ch2["voltage"].update(protection=30.8, protection_enabled=True)
                 manager = _FakeResourceManager()
                 with _ConfigFile(config) as path, _PatchedManager(manager):
-                    port = create_measurement_port(path, mode="hardware")
+                    port = create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
                     self.addCleanup(port.close_all)
                     dut = manager.resource(SUPPLY_A)
                     dut.protection_readback_overrides.update({
@@ -636,7 +634,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
                 alarm = ("query", f":OUTP:{kind}:QUES? CH2")
                 manager = _FakeResourceManager()
                 with _ConfigFile(_two_supply_config()) as path, _PatchedManager(manager):
-                    port = create_measurement_port(path, mode="hardware")
+                    port = create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
                     self.addCleanup(port.close_all)
                     dut = manager.resource(SUPPLY_A)
                     dut.protection_readback_overrides.update({
@@ -669,7 +667,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
             with self.subTest(setting=setting, measured=measured, output_after=output_after):
                 manager = _FakeResourceManager()
                 with _ConfigFile(_two_supply_config()) as path, _PatchedManager(manager):
-                    port = create_measurement_port(path, mode="hardware")
+                    port = create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
                     self.addCleanup(port.close_all)
                     dut = manager.resource(SUPPLY_A)
                     original_query = dut.query
@@ -703,7 +701,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
                     voltage["protection_enabled"] = True  # 零阈值不能用于已开启的保护
                 manager = _FakeResourceManager()
                 with _ConfigFile(config) as path, _PatchedManager(manager):
-                    port = create_measurement_port(path, mode="hardware")
+                    port = create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
                     dut = manager.resource(SUPPLY_A)
                     if failure == "output":
                         dut.output_overrides["CH2"] = "1"
@@ -716,7 +714,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
         """成功阶段结算后端口保留：跨阶段不重新打开资源或配置带宽。"""
         manager = _FakeResourceManager()
         with _ConfigFile(_two_supply_config()) as path, _PatchedManager(manager):
-            port = create_measurement_port(path, mode="hardware")
+            port = create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
             opened = list(manager.opened_addresses)
             spectrum = manager.resource(SPECTRUM)
             self.assertEqual(spectrum.commands, [("query", "*IDN?"), *BANDWIDTH_OPERATIONS])
@@ -762,7 +760,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
         """安全前提：整台电源的输出都必须已关闭，未分配的通道也不例外。"""
         manager = _FakeResourceManager()
         with _ConfigFile(_two_supply_config()) as path, _PatchedManager(manager):
-            create_measurement_port(path, mode="hardware")
+            create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
 
         # DP8B0950 的通道全部被分配，检查的就是这些通道。
         self.assertEqual(
@@ -779,7 +777,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
         manager = _FakeResourceManager(outputs={SUPPLY_B: "ON"})
         with _ConfigFile(config) as path, _PatchedManager(manager):
             with self.assertRaises(DeviceCapabilityError) as raised:
-                create_measurement_port(path, mode="hardware")
+                create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
         self.assertIn("现场 B 电源/CH1", str(raised.exception))
         self.assertIn("现场 B 电源/CH2", str(raised.exception))
 
@@ -788,7 +786,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
         manager = _FakeResourceManager()
         try:
             with _ConfigFile(_two_supply_config()) as path, _PatchedManager(manager):
-                port = create_measurement_port(path, mode="hardware")
+                port = create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
                 self.assertEqual(port.emergency_power_off_all(), [])
                 self.assertEqual(port.close_all(close_rf=True), [])
         finally:
@@ -826,7 +824,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
         )
         try:
             with _ConfigFile(config) as path, _PatchedManager(manager):
-                create_measurement_port(path, mode="hardware")
+                create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
         finally:
             capture.close()
 
@@ -864,7 +862,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
         capture = _LogCapture(app_logging.get_logger("instrument.measurement_factory"))
         try:
             with _ConfigFile(config) as path, _PatchedManager(manager):
-                create_measurement_port(path, mode="hardware")
+                create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
         finally:
             capture.close()
 
@@ -884,7 +882,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
         )
         try:
             with _ConfigFile(config) as path, _PatchedManager(manager):
-                port = create_measurement_port(path, mode="hardware")
+                port = create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
                 port.power_on_sequence()
                 self.assertEqual(port.emergency_power_off_all(), [])
                 self.assertEqual(port.close_all(close_rf=True), [])
@@ -909,7 +907,7 @@ class MultiSupplyConnectionTests(unittest.TestCase):
         capture = _LogCapture(app_logging.get_logger("instrument.measurement_factory"))
         try:
             with _ConfigFile(config) as path, _PatchedManager(manager):
-                port = create_measurement_port(path, mode="hardware")
+                port = create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
                 self.assertEqual(
                     port.dut_power_plan.tokens,
                     ("DP8B1519/CH1", "DP8B1519/CH2"),
@@ -979,7 +977,7 @@ class AssignmentReferenceTests(unittest.TestCase):
         )
         with _ConfigFile(config) as path, _PatchedManager(manager):
             with self.assertRaisesRegex(ValueError, "不存在的电源"):
-                create_measurement_port(path, mode="hardware")
+                create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
         self.assertEqual(manager.opened_addresses, [])
 
     def test_ambiguous_supply_id_alias_fails_instead_of_picking_one(self):
@@ -1065,7 +1063,7 @@ class ConfiguredPowerSupplyRoutingTests(unittest.TestCase):
     def test_port_adapter_is_the_formal_hardware_port(self):
         manager = _FakeResourceManager()
         with _ConfigFile(_two_supply_config()) as path, _PatchedManager(manager):
-            port = create_measurement_port(path, mode="hardware")
+            port = create_measurement_port(path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
             self.assertIsInstance(port, PortMeasurementAdapter)
             self.assertEqual(port.close_all(close_rf=True), [])
 

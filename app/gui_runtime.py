@@ -18,6 +18,7 @@ from application.ports.measurement_session import (
 from application.measurements.cleanup import attach_secondary_error
 from domain.configuration.rules import simulated_binding_issues
 from domain.measurement.values import CableLossTable, Frequency
+from infrastructure.discovery.recovery_scanner import create_recovery_scanner
 from infrastructure.logging.app_logging import get_logger
 from .run_context import (
     PreparedRun,
@@ -107,15 +108,15 @@ class _CallbackEventSink:
 def connect_instruments(prepared_run: PreparedRun, *, recorder: Any = None) -> Any:
     """Create the configured hardware port from the run's frozen hardware snapshot.
 
-    ``prepared_run`` 是**唯一**的硬件装配输入：硬件配置路径在这里经
-    :func:`_hardware_config_path` → :meth:`PreparedRun.hardware_connection_path` 解析，
-    并在打开任何 VISA 资源前按 manifest 校验 SHA-256/大小，因此“连的是本次运行的
-    仪器”可以被证明。
+    ``prepared_run`` 是**唯一**的硬件装配输入：运行标识与仓储契约在这里确认后，
+    :func:`application.run_service.load_hardware_config` 按 manifest 登记读取并校验
+    SHA-256/大小，且校验与解析消费同一次读取的字节，因此“连的是本次运行的仪器”
+    可以被证明，校验后文件被替换也不会改变实际装配内容。
 
     路径**不接受**任何形式的覆盖：函数没有配置路径参数，调用方无法把任意路径塞进
     硬件装配（D12/D17）。测量工厂同样不解析、也不转发路径，它们只把运行对象交给这个
-    入口，因此一次装配里 ``hardware_connection_path()`` 恰好被调用一次，不存在为同一份
-    快照做两遍 manifest 校验的写法。
+    入口，因此一次装配中运行契约只确认一次；实际装配只读取一次快照内容，不把守卫
+    返回的路径重新打开，也不为同一份快照重复执行 manifest 校验。
 
     没有运行契约的运行对象在这里明确失败（:class:`RunNotResumable`）：连接仪器只
     接受运行目录内冻结的硬件配置，不存在“用调用方配置路径装配”的旁路。
@@ -127,8 +128,16 @@ def connect_instruments(prepared_run: PreparedRun, *, recorder: Any = None) -> A
     reject_simulated_prepared_run(
         prepared_run, default_simulation_root=DEFAULT_PATHS.simulation_root
     )
+    prepared_run = require_run_contract(prepared_run)
+    # 保留运行契约对快照路径、登记与可用性的既有守卫；实际消费仍由仓储对同一次
+    # 读取的字节做完整性校验，不能把这里返回的路径重新打开作为装配输入。
+    prepared_run.hardware_connection_path()
+    hardware_config = load_hardware_config(prepared_run.run_repository, prepared_run.run_id)
     return create_measurement_port(
-        _hardware_config_path(prepared_run), mode="hardware", recorder=recorder
+        hardware_config,
+        mode="hardware",
+        recorder=recorder,
+        recovery_scanner_factory=create_recovery_scanner,
     )
 
 

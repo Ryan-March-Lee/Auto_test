@@ -5,8 +5,8 @@ from __future__ import annotations
 from typing import Callable, Iterable, Mapping
 
 from application.errors import FailureRecord, SpectrumAnalyzerCommunicationError
-from infrastructure.logging.app_logging import get_logger
 
+from ._logging import get_logger
 from .power_control import PowerControlError, PowerController, PowerGroupPlan, PowerOffInterlock
 from .power_protection import PowerProtectionSetup
 from .safety import InstrumentSafetyError

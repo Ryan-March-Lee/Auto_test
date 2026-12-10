@@ -8,7 +8,8 @@ from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
 from application.errors import DeviceCapabilityError, ProtocolError
-from infrastructure.logging.app_logging import get_logger
+
+from ._logging import get_logger
 
 if TYPE_CHECKING:
     from .assembly_plan import HardwareAssemblyPlan

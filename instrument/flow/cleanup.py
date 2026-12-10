@@ -17,8 +17,8 @@ from application.ports.measurement_session import (
     CleanupStepStatus,
     SafetyCleanupError,
 )
-from infrastructure.logging.app_logging import get_logger
 
+from .._logging import get_logger
 from .safety_shutdown_flow import SafetyShutdownError, SafetyShutdownFlow
 
 

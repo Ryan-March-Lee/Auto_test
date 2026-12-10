@@ -1,6 +1,6 @@
 """仿真运行端口：用冻结读数包回答测量服务的读数请求。
 
-仿真运行只替换 :class:`instrument.ports.MeasurementInstrumentPort` 的读数方法，
+仿真运行只替换 :class:`application.ports.measurement_instrument.MeasurementInstrumentPort` 的读数方法，
 因此本模块提供的是“仪器本来会返回什么”，不是界面事件，也不是补偿后的结果：
 
 - 控制方法（``set_*``、``rf_output_*``、``setup_*``、``power_on/off_*``）只记录
@@ -49,7 +49,8 @@ from application.dto.simulation_readings import (
 )
 from application.errors import ConfigurationError
 from domain.measurement.values import Frequency
-from infrastructure.logging.app_logging import get_logger
+
+from ._logging import get_logger
 
 
 logger = get_logger(__name__)

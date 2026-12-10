@@ -431,6 +431,32 @@ class VerifyFileTests(unittest.TestCase):
             {"hardware": {"sg": "tampered"}},
         )
 
+    def test_read_run_json_parses_the_same_bytes_it_verified(self):
+        target = self.layout.inputs_dir / "hardware_config.json"
+        self.repository.write_run_json(
+            RUN_ID, "inputs/hardware_config.json", {"hardware": {"sg": "sim::sg"}}
+        )
+        self.repository.register_file(RUN_ID, "inputs/hardware_config.json")
+        original_read_bytes = Path.read_bytes
+        reads = []
+
+        def read_then_replace(path):
+            payload = original_read_bytes(path)
+            if path == target:
+                reads.append(payload)
+                path.write_text('{"hardware": {"sg": "tampered"}}', encoding="utf-8")
+            return payload
+
+        with patch.object(Path, "read_bytes", read_then_replace):
+            result = self.repository.read_run_json(RUN_ID, "inputs/hardware_config.json")
+
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(result, {"hardware": {"sg": "sim::sg"}})
+        self.assertEqual(
+            json.loads(target.read_text(encoding="utf-8")),
+            {"hardware": {"sg": "tampered"}},
+        )
+
     def test_read_run_json_rejects_paths_outside_the_run(self):
         with self.assertRaises(ValueError):
             self.repository.read_run_json(RUN_ID, "../outside.json")

@@ -34,6 +34,8 @@ from application.ports.measurement_session import (
 from application.run_service import RunNotResumable
 from application.run_stages import StageInputUnavailable
 from domain.configuration.models import RunConfiguration, RunResourceMapping, TestPlan
+from domain.run.models import HARDWARE_CONFIG_INPUT_PATH
+from infrastructure.discovery.recovery_scanner import create_recovery_scanner
 from infrastructure.filesystem.paths import DEFAULT_PATHS
 from infrastructure.persistence.run_repository import RunRepository
 from application.configuration_authoring import author_official_configuration
@@ -591,12 +593,11 @@ class GuiRuntimeAssemblyTests(unittest.TestCase):
                     port_factory.assert_not_called()
 
     def test_measurement_factories_open_the_port_at_the_snapshot_they_put_in_the_request(self):
-        """端口按“已解析”的路径打开：连接入口不再二次解析（D12）。
+        """端口消费运行仓储校验并返回的同一份硬件快照（D12）。
 
         这里放行真实的 :func:`app.gui_runtime.connect_instruments`，只把最底层的
         ``create_measurement_port`` 换成替身，因此断言的是生产路径的实际行为：
-        ``hardware_connection_path()`` 每次装配只被调用一次，端口与测量请求拿到的是
-        同一个值。
+        硬件快照通过统一仓储入口读取一次，端口与测量请求使用同一份内容。
         """
         snapshot = Path("runs") / "run-contract" / "inputs" / "hardware_config.json"
         cases = (
@@ -605,13 +606,12 @@ class GuiRuntimeAssemblyTests(unittest.TestCase):
             (create_amplifier_measurement, "AmplifierMeasurementUseCase"),
         )
         for factory, use_case_name in cases:
+            hardware_config = {"instruments": {"signal_generator": {"address": "SG"}}}
             with self.subTest(factory=factory.__name__):
-                resolutions = []
-
-                def resolver(self=None):
-                    resolutions.append(snapshot)
-                    return snapshot
-
+                repository = Mock()
+                repository.root = Path("runs")
+                repository.load_manifest.return_value = SimpleNamespace(inputs=())
+                repository.read_run_json.return_value = hardware_config
                 prepared = type(
                     "ContractRun",
                     (),
@@ -620,8 +620,8 @@ class GuiRuntimeAssemblyTests(unittest.TestCase):
                         "context": SimpleNamespace(run_id="run-contract"),
                         "configuration": _run_configuration(),
                         "run_directory": Path("runs") / "run-contract",
-                        "run_repository": object(),
-                        "hardware_connection_path": resolver,
+                        "run_repository": repository,
+                        "hardware_connection_path": lambda self=None: snapshot,
                     },
                 )()
                 port = _Port()
@@ -634,21 +634,22 @@ class GuiRuntimeAssemblyTests(unittest.TestCase):
                 ):
                     factory(prepared_run=prepared)
 
-                self.assertEqual(
-                    len(resolutions), 1, "一次装配只解析一次硬件配置路径"
+                repository.read_run_json.assert_called_once_with(
+                    "run-contract", HARDWARE_CONFIG_INPUT_PATH
                 )
-                self.assertEqual(Path(port_factory.call_args.args[0]), snapshot)
+                self.assertEqual(port_factory.call_args.args[0], hardware_config)
                 self.assertEqual(port_factory.call_args.kwargs["mode"], "hardware")
+                self.assertIs(
+                    port_factory.call_args.kwargs["recovery_scanner_factory"],
+                    create_recovery_scanner,
+                )
 
-    def test_connect_instruments_resolves_the_snapshot_and_accepts_no_path(self):
-        """连接入口自己解析一次，且不接受任何配置路径覆盖（步骤 6，D17）。"""
-        snapshot = Path("runs") / "run-contract" / "inputs" / "hardware_config.json"
-        resolutions = []
-
-        def resolver(self=None):
-            resolutions.append(snapshot)
-            return snapshot
-
+    def test_connect_instruments_reads_the_registered_snapshot_and_accepts_no_path(self):
+        """连接入口通过运行仓储读取一次快照，且不接受任何配置路径覆盖。"""
+        repository = Mock()
+        repository.load_manifest.return_value = SimpleNamespace(inputs=())
+        hardware_config = {"instruments": {"signal_generator": {"address": "SG"}}}
+        repository.read_run_json.return_value = hardware_config
         prepared = type(
             "ContractRun",
             (),
@@ -656,23 +657,58 @@ class GuiRuntimeAssemblyTests(unittest.TestCase):
                 "run_id": "run-contract",
                 "context": SimpleNamespace(run_id="run-contract"),
                 "run_directory": Path("runs") / "run-contract",
-                "run_repository": object(),
-                "hardware_connection_path": resolver,
+                "run_repository": repository,
+                "hardware_connection_path": lambda self=None: Path("unused.json"),
             },
         )()
         port = _Port()
-        with patch("app.gui_runtime.create_measurement_port", return_value=port) as factory:
+        with patch(
+            "app.gui_runtime.create_measurement_port", return_value=port
+        ) as factory:
             self.assertIs(connect_instruments(prepared), port)
 
-        self.assertEqual(len(resolutions), 1, "连接入口只解析一次运行快照")
-        self.assertEqual(Path(factory.call_args.args[0]), snapshot)
+        repository.read_run_json.assert_called_once_with(
+            "run-contract", HARDWARE_CONFIG_INPUT_PATH
+        )
+        self.assertIs(factory.call_args.args[0], hardware_config)
         self.assertEqual(factory.call_args.kwargs["mode"], "hardware")
+        self.assertIs(
+            factory.call_args.kwargs["recovery_scanner_factory"],
+            create_recovery_scanner,
+        )
 
         # 没有“调用方已解析好的路径”这种入口：想连硬件只能交运行对象。
         for keyword in ("resolved_config_path", "config_path", "hardware_config_path"):
             with self.subTest(keyword=keyword):
                 with self.assertRaises(TypeError):
-                    connect_instruments(prepared, **{keyword: str(snapshot)})
+                    connect_instruments(prepared, **{keyword: str(SNAPSHOT)})
+
+    def test_connect_instruments_load_failure_does_not_create_port(self):
+        repository = Mock()
+        repository.load_manifest.return_value = SimpleNamespace(inputs=())
+        failure = ValueError("冻结硬件配置无法读取")
+        repository.read_run_json.side_effect = failure
+        prepared = type(
+            "ContractRun",
+            (),
+            {
+                "run_id": "run-contract",
+                "context": SimpleNamespace(run_id="run-contract"),
+                "configuration": _run_configuration(),
+                "run_directory": Path("runs") / "run-contract",
+                "run_repository": repository,
+                "hardware_connection_path": lambda self=None: SNAPSHOT,
+            },
+        )()
+        with patch("app.gui_runtime.create_measurement_port") as factory:
+            with self.assertRaises(RunNotResumable) as raised:
+                connect_instruments(prepared)
+
+        self.assertIs(raised.exception.__cause__, failure)
+        repository.read_run_json.assert_called_once_with(
+            "run-contract", HARDWARE_CONFIG_INPUT_PATH
+        )
+        factory.assert_not_called()
 
     def test_connect_instruments_rejects_an_object_without_contract(self):
         """没有运行契约的对象连一次解析都到不了（不存在回退到配置文件的出口）。"""

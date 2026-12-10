@@ -968,7 +968,17 @@ class RunRepository:
             )
             if reference is None:
                 raise ValueError(f"manifest 未登记运行文件: {normalized}")
-            self.verify_file(run_id, reference)
+            target = self._resolve_reference_path(layout, normalized)
+            if not target.is_file():
+                raise FileNotFoundError(f"登记文件不存在或不是普通文件: {normalized}")
+            # 校验与解析必须消费同一次读取的字节；先校验路径再重新打开文件会留下
+            # 快照被替换的窗口，使实际装配内容与 manifest 证明的内容不一致。
+            payload = target.read_bytes()
+            if reference.sha256 is not None and hashlib.sha256(payload).hexdigest() != reference.sha256:
+                raise ValueError(f"文件 SHA-256 与 manifest 不一致: {normalized}")
+            if reference.size_bytes is not None and len(payload) != reference.size_bytes:
+                raise ValueError(f"文件大小与 manifest 不一致: {normalized}")
+            return json.loads(payload.decode("utf-8"))
         target = self._resolve_reference_path(layout, normalized)
         return read_json(target)
 

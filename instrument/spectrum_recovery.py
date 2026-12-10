@@ -6,8 +6,8 @@ from pyvisa.errors import Error as VisaError
 
 from application.errors import DeviceCapabilityError, DeviceConnectionError, ProtocolError
 from domain.instruments.models import InstrumentIdentity
-from infrastructure.logging.app_logging import get_logger
 
+from ._logging import get_logger
 from .drivers import ScpiSpectrumAnalyzerDriver
 from .spectrum_bandwidth import apply_spectrum_analyzer_bandwidth, require_supported_spectrum_analyzer
 from .transport import VisaScpiTransport

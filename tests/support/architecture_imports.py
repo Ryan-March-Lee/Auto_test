@@ -17,34 +17,33 @@ FORBIDDEN_LAYER_DEPENDENCIES = {
 WHOLE_MODULE_IMPORT = "<module>"
 
 # PG-04 P0-1 临时基线：方向 -> 文件 -> 模块 -> 导入名称。
-# 身份不含行号，格式调整不会失效；只允许删除，不允许新增或改名顶替。
-# 后续 A/B/C 步骤迁移一类依赖时同步收缩；G2 删除基线并启用完整包级矩阵。
+# 身份不含行号，格式调整不会失效；业务依赖只减不增，不允许改名顶替。
+# C-R1 将合法启动组合根导入移出基线，由独立白名单约束；G2 删除基线。
 LAYER_DEPENDENCY_IMPORT_BASELINE = {
     "application -> app": {},
     "application -> instrument": {},
     "instrument -> infrastructure": {},
-    "presentation -> app": {
-        "presentation/qt/application_coordinator.py": {
-            "app.gui_runtime": {
-                "adopt_external_stage_result", "load_prepared_run",
-                "prepare_configuration",
-            },
-            "app.simulation_runtime": {
-                "discard_simulated_run", "prepare_simulated_run",
-            },
-        },
-        "presentation/qt/measurement_worker_factories.py": {
-            "app.gui_runtime": {"<module>"},
-            "app.simulation_runtime": {"simulation_sleep_fn"},
-        },
-        "presentation/qt/simulated_run.py": {
-            "app.simulation_runtime": {
-                "SimulatedRunAssembly", "build_simulation_port",
-            },
-        },
-        "presentation/qt/workers.py": {
-            "app.gui_runtime": {"<module>"},
-        },
+    "presentation -> app": {},
+}
+
+# 启动入口例外不是违规基线：只允许这两个精确文件从唯一组合根模块导入
+# 列出的符号。整包/模块导入、通配符、额外符号、其他 app 模块和动态导入
+# 均不在此白名单内；判定仍复用覆盖 TYPE_CHECKING、相对和嵌套导入的扫描器。
+PRESENTATION_STARTUP_APP_IMPORTS = {
+    "presentation/qt/main_window.py": {
+        "app.qt_composition": frozenset({
+            "build_coordinator_kwargs",
+            "build_device_scanner_factory",
+            "default_paths",
+        }),
+    },
+    "presentation/qt/quick/configuration_window.py": {
+        "app.qt_composition": frozenset({
+            "build_coordinator_kwargs",
+            "build_device_scanner_factory",
+            "build_simulation_history_service_factory",
+            "default_paths",
+        }),
     },
 }
 
@@ -152,7 +151,30 @@ def dependency_imports_in_tree(
     return found
 
 
-def dependency_import_sites(source_path, forbidden_roots):
+def _unallowlisted_startup_app_imports(imports, source_path):
+    """移除精确启动白名单符号，保留其余 app 导入供存量扫描和门禁报告。"""
+    relative = source_path.relative_to(ROOT).as_posix()
+    allowed = PRESENTATION_STARTUP_APP_IMPORTS.get(relative, {})
+    remaining = {}
+    for module, names in imports.items():
+        rejected = names - allowed.get(module, set())
+        if rejected:
+            remaining[module] = rejected
+    return remaining
+
+
+def presentation_startup_app_import_violations(tree, source_path):
+    """返回启动入口白名单不允许的 ``(目标模块, 导入名称)``。"""
+    imports = dependency_imports_in_tree(tree, source_path, frozenset({"app"}))
+    remaining = _unallowlisted_startup_app_imports(imports, source_path)
+    return sorted(
+        (module, name)
+        for module, names in remaining.items()
+        for name in names
+    )
+
+
+def dependency_import_sites(source_path, forbidden_roots, *, startup_allowlist=False):
     """返回 ``(行号, 目标模块, 导入名称)``，用于输出精确存量位置。"""
     tree = _tree(source_path)
     sites = []
@@ -169,6 +191,8 @@ def dependency_import_sites(source_path, forbidden_roots):
             forbidden_roots,
             dynamic_calls=dynamic_calls,
         )
+        if startup_allowlist:
+            imports = _unallowlisted_startup_app_imports(imports, source_path)
         for module, names in imports.items():
             sites.extend((node.lineno, module, name) for name in sorted(names))
     return sorted(sites)
@@ -182,7 +206,11 @@ def current_dependency_sites():
         for path in sorted((ROOT / package).rglob("*.py")):
             entries.extend(
                 (path.relative_to(ROOT).as_posix(), line, module, name)
-                for line, module, name in dependency_import_sites(path, forbidden_roots)
+                for line, module, name in dependency_import_sites(
+                    path,
+                    forbidden_roots,
+                    startup_allowlist=direction == "presentation -> app",
+                )
             )
         sites[direction] = entries
     return sites
@@ -212,12 +240,17 @@ def current_dynamic_import_violations():
 
 
 def current_dependency_baseline():
-    """扫描四类禁止方向，返回 ``方向 -> 文件 -> 模块 -> 名称集合``。"""
+    """扫描四类禁止方向，返回 ``方向 -> 文件 -> 模块 -> 名称集合``。
+
+    合法 Qt 启动组合根导入由独立白名单约束，不计作 P0 违规存量。
+    """
     baseline = {}
     for direction, (package, forbidden_roots) in FORBIDDEN_LAYER_DEPENDENCIES.items():
         files = {}
         for path in sorted((ROOT / package).rglob("*.py")):
             imports = dependency_imports_in_tree(_tree(path), path, forbidden_roots)
+            if direction == "presentation -> app":
+                imports = _unallowlisted_startup_app_imports(imports, path)
             if imports:
                 files[path.relative_to(ROOT).as_posix()] = imports
         baseline[direction] = files
@@ -233,6 +266,8 @@ def format_dependency_location_report(sites=None):
         "",
         "> 由 `tests/support/architecture_imports.py` 的扫描结果生成。行号会随代码移动变化；",
         "> 门禁身份按“文件 → 模块 → 名称”比较，不使用本清单作为白名单。",
+        "> 两个 Qt 启动入口的合法组合根导入由 `PRESENTATION_STARTUP_APP_IMPORTS`",
+        "> 独立精确约束，不作为 P0 违规存量列入本清单。",
         "",
     ]
     for direction, entries in sites.items():

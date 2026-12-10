@@ -40,8 +40,7 @@ HARDWARE_ROOTS = {
     "scpi",
     "hardware",
 }
-# 表现层只允许装配根连接基础设施；日志是各层共用的横切工具，不参与业务耦合。
-COMPOSITION_ROOT = "composition.py"
+# 表现层不装配基础设施；日志是各层共用的横切工具，不参与业务耦合。
 CROSS_CUTTING_INFRASTRUCTURE = "infrastructure.logging"
 # UI 测试只覆盖表现层与 DTO/端口，装配真实后端的场景属于 tests/integration。
 BACKEND_IMPLEMENTATION_ROOTS = HARDWARE_ROOTS | {"app", "infrastructure"}
@@ -458,6 +457,9 @@ def _imported_page_modules(tree):
 class PresentationBoundaryTests(unittest.TestCase):
     """presentation 层与 Qt 模块的静态边界门禁。"""
 
+    def test_legacy_qt_composition_module_is_deleted(self):
+        self.assertFalse((QT_ROOT / "composition.py").exists())
+
     def test_presentation_app_dependency_baseline_is_exact(self):
         """PG-04 P0-1：表现层现有 app 导入只减不增，含相对/函数内导入。"""
         actual = {"presentation -> app": current_dependency_baseline()["presentation -> app"]}
@@ -549,11 +551,10 @@ class PresentationBoundaryTests(unittest.TestCase):
         )
 
 
-    def test_presentation_reaches_infrastructure_only_through_the_composition_root(self):
-        """表现层不装配基础设施：路径、存储与扫描器都由 composition/app 注入。
+    def test_presentation_reaches_infrastructure_only_through_application_ports(self):
+        """表现层不装配基础设施：路径、存储与扫描器都由 app 组合根注入。
 
-        例外只有两处：``composition.py`` 是 Qt 进程的装配根，负责把应用服务与
-        基础设施实现接在一起；``infrastructure.logging`` 是各层共用的日志工具。
+        ``infrastructure.logging`` 是各层共用的日志工具，不属于业务装配。
         """
         violations = []
         for path in QT_ROOT.rglob("*.py"):
@@ -563,7 +564,7 @@ class PresentationBoundaryTests(unittest.TestCase):
                 for module in modules
                 if module.split(".")[0] == "infrastructure"
             }
-            if not infrastructure or path.name == COMPOSITION_ROOT:
+            if not infrastructure:
                 continue
             unexpected = {
                 module
@@ -578,7 +579,7 @@ class PresentationBoundaryTests(unittest.TestCase):
         self.assertEqual(
             violations,
             [],
-            "表现层只能通过 composition.py 或 application 端口触碰基础设施: "
+            "表现层只能通过 application 端口触碰基础设施: "
             + ", ".join(violations),
         )
 

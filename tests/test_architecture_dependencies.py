@@ -8,6 +8,7 @@ from unittest.mock import patch
 from tests.support.architecture_imports import (
     FORBIDDEN_LAYER_DEPENDENCIES,
     LAYER_DEPENDENCY_IMPORT_BASELINE,
+    PRESENTATION_STARTUP_APP_IMPORTS,
     baseline_differences,
     current_dependency_baseline,
     current_dependency_sites,
@@ -16,6 +17,7 @@ from tests.support.architecture_imports import (
     dynamic_import_violations_in_tree,
     dependency_imports_in_tree,
     format_dependency_location_report,
+    presentation_startup_app_import_violations,
 )
 
 
@@ -351,6 +353,165 @@ class LayerDependencyBaselineTests(unittest.TestCase):
             [],
             "删除存量依赖后必须同步收缩 P0-1 基线: " + "; ".join(removed),
         )
+
+    def test_presentation_startup_imports_are_limited_to_declared_symbols(self):
+        """启动白名单与生产导入同步，presentation 违规基线保持为空。"""
+        actual = {}
+        for path in sorted((ROOT / "presentation").rglob("*.py")):
+            tree = _tree(path)
+            self.assertEqual(
+                presentation_startup_app_import_violations(tree, path),
+                [],
+                str(path.relative_to(ROOT)),
+            )
+            relative = path.relative_to(ROOT).as_posix()
+            if relative in PRESENTATION_STARTUP_APP_IMPORTS:
+                actual[relative] = dependency_imports_in_tree(
+                    tree, path, frozenset({"app"})
+                )
+        self.assertEqual(actual, PRESENTATION_STARTUP_APP_IMPORTS)
+        self.assertEqual(current_dependency_baseline()["presentation -> app"], {})
+
+    def test_presentation_startup_allowlist_rejects_same_name_in_other_file(self):
+        path = ROOT / "presentation" / "qt" / "nested" / "main_window.py"
+        tree = ast.parse("from app.qt_composition import default_paths\n")
+        self.assertEqual(
+            presentation_startup_app_import_violations(tree, path),
+            [("app.qt_composition", "default_paths")],
+        )
+
+    def test_presentation_startup_allowlist_rejects_expanded_import_forms(self):
+        path = ROOT / "presentation" / "qt" / "main_window.py"
+        cases = {
+            "extra symbol": (
+                "from app.qt_composition import default_paths, "
+                "create_prepared_run\n"
+            ),
+            "wildcard": "from app.qt_composition import *\n",
+            "module import": "import app.qt_composition\n",
+            "other app module": "from app.gui_runtime import default_paths\n",
+            "dynamic importlib": (
+                "import importlib\nimportlib.import_module('app.qt_composition')\n"
+            ),
+            "dynamic alias": (
+                "from importlib import import_module as load\n"
+                "load('app.qt_composition')\n"
+            ),
+            "dynamic builtin": "__import__('app.qt_composition')\n",
+        }
+        expected = {
+            "extra symbol": [
+                ("app.qt_composition", "create_prepared_run"),
+            ],
+            "wildcard": [("app.qt_composition", "*")],
+            "module import": [("app.qt_composition", "<module>")],
+            "other app module": [("app.gui_runtime", "default_paths")],
+            "dynamic importlib": [("app.qt_composition", "<module>")],
+            "dynamic alias": [("app.qt_composition", "<module>")],
+            "dynamic builtin": [("app.qt_composition", "<module>")],
+        }
+        for label, source in cases.items():
+            with self.subTest(case=label):
+                self.assertEqual(
+                    presentation_startup_app_import_violations(ast.parse(source), path),
+                    expected[label],
+                )
+
+    def test_presentation_startup_allowlist_accepts_exact_type_checking_and_nested(self):
+        path = ROOT / "presentation" / "qt" / "main_window.py"
+        tree = ast.parse(
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    from app.qt_composition import default_paths\n"
+            "def configure():\n"
+            "    from app.qt_composition import build_coordinator_kwargs\n"
+        )
+        self.assertEqual(presentation_startup_app_import_violations(tree, path), [])
+
+    def test_startup_allowlist_does_not_weaken_relative_import_scanning(self):
+        path = ROOT / "presentation" / "qt" / "quick" / "configuration_window.py"
+        tree = ast.parse(
+            "from . import local\n"
+            "from ....app import invalid_beyond_top_level\n"
+        )
+        self.assertEqual(
+            dependency_imports_in_tree(tree, path, frozenset({"app"})),
+            {},
+        )
+        self.assertEqual(presentation_startup_app_import_violations(tree, path), [])
+
+    def test_c4_business_presentation_modules_have_no_app_factories(self):
+        """C4：协调器与 worker 只消费注入工厂，不反向导入 app。"""
+        for relative in (
+            "presentation/qt/application_coordinator.py",
+            "presentation/qt/measurement_worker_factories.py",
+            "presentation/qt/workers.py",
+        ):
+            tree = _tree(ROOT / relative)
+            self.assertEqual(
+                dependency_imports_in_tree(
+                    tree, ROOT / relative, frozenset({"app"})
+                ),
+                {},
+                relative,
+            )
+            self.assertEqual(dynamic_import_violations_in_tree(tree, ROOT / relative), [])
+        workers_source = (ROOT / "presentation/qt/workers.py").read_text(
+            encoding="utf-8-sig"
+        )
+        self.assertNotIn("_default_factory", workers_source)
+
+    def test_prepared_run_contract_does_not_depend_on_app(self):
+        """C1：application/presentation 只能从 application 导入运行数据契约。"""
+        offenders = []
+        for package in ("application", "presentation"):
+            for path in (ROOT / package).rglob("*.py"):
+                for module, _alias, _name in _imported_modules(_tree(path)):
+                    if module == "app.run_context" or module.startswith("app.run_context."):
+                        offenders.append(str(path.relative_to(ROOT)))
+        self.assertEqual(offenders, [])
+
+    def test_simulation_contracts_stay_in_application(self):
+        """C2：仿真 DTO/端口与快放时序不依赖 app 或基础设施实现。"""
+        contract_paths = (
+            ROOT / "application" / "dto" / "simulated_run.py",
+            ROOT / "application" / "ports" / "simulation.py",
+            ROOT / "application" / "measurements" / "timing.py",
+            ROOT / "presentation" / "qt" / "simulated_run.py",
+        )
+        offenders = []
+        for path in contract_paths:
+            for module, _alias, _name in _imported_modules(_tree(path)):
+                if module.split(".")[0] in {"app", "infrastructure"}:
+                    offenders.append(f"{path.relative_to(ROOT)} imports {module}")
+        self.assertEqual(offenders, [])
+        worker_factory = ROOT / "presentation" / "qt" / "measurement_worker_factories.py"
+        self.assertNotIn(
+            "app.simulation_runtime",
+            {module for module, _alias, _name in _imported_modules(_tree(worker_factory))},
+            "worker 快放时序必须消费 application 实现，不能导入 app 仿真装配",
+        )
+
+    def test_external_stage_adoption_stays_in_application(self):
+        """C3：采用逻辑与窄端口归 application，协调器不得函数内导入 app。"""
+        contract_paths = (
+            ROOT / "application" / "run_stage_adoption.py",
+            ROOT / "application" / "ports" / "stage_result_adoption.py",
+        )
+        for path in contract_paths:
+            for module, _alias, _name in _imported_modules(_tree(path)):
+                self.assertNotIn(
+                    module.split(".")[0],
+                    {"app", "infrastructure"},
+                    f"{path.relative_to(ROOT)} imports {module}",
+                )
+        coordinator = ROOT / "presentation" / "qt" / "application_coordinator.py"
+        app_imports = {
+            (module, name)
+            for module, _alias, name in _imported_modules(_tree(coordinator))
+            if module.split(".")[0] == "app"
+        }
+        self.assertNotIn(("app.gui_runtime", "adopt_external_stage_result"), app_imports)
 
     def test_scanner_covers_all_static_import_forms_and_type_checking(self):
         path = ROOT / "application" / "nested" / "deeper" / "baseline_example.py"
@@ -828,7 +989,7 @@ class ProductionDependencyTests(unittest.TestCase):
         self.assertNotIn("FileMeasurementResultRepository", source)
 
     def test_gui_composition_does_not_inject_measurement_result_repository(self):
-        source_path = ROOT / "presentation" / "qt" / "composition.py"
+        source_path = ROOT / "app" / "qt_composition.py"
         source = source_path.read_text(encoding="utf-8-sig")
         modules = {module for module, _alias, _name in _imported_modules(_tree(source_path))}
         self.assertNotIn("infrastructure.persistence.result_repository", modules)
@@ -841,7 +1002,7 @@ class ProductionDependencyTests(unittest.TestCase):
         modules = {module for module, _alias, _name in _imported_modules(_tree(source_path))}
         self.assertIn("application.ports.run_history", modules)
         self.assertNotIn("infrastructure.persistence.run_repository", modules)
-        composition = (ROOT / "presentation" / "qt" / "composition.py").read_text(
+        composition = (ROOT / "app" / "qt_composition.py").read_text(
             encoding="utf-8-sig"
         )
         self.assertIn("FileRunHistoryRepository", composition)
@@ -1074,7 +1235,7 @@ class ProductionDependencyTests(unittest.TestCase):
                 for node in ast.walk(_tree(source_path))
                 if isinstance(node, ast.Call)
             }
-            expected = {"prepare_configuration", "load_prepared_run"}
+            expected = {"prepare", "load"}
             if source_path is COORDINATOR_SOURCE:
                 self.assertTrue(
                     expected <= calls,
@@ -1095,16 +1256,14 @@ class ProductionDependencyTests(unittest.TestCase):
             "仪器连接 worker 的构造属于协调器，主窗口只连接信号",
         )
         coordinator_tree = _tree(COORDINATOR_SOURCE)
-        self.assertIn(
-            "InstrumentWorker",
-            {
-                alias.asname or alias.name
-                for node in ast.walk(coordinator_tree)
-                if isinstance(node, ast.ImportFrom)
-                and (node.module or "").split(".")[-1] == "workers"
-                for alias in node.names
-            },
-        )
+        # C4：worker 类型和连接工厂都由 app 组合根注入；协调器只调用工厂。
+        calls = {
+            _called_name(node.func)
+            for node in ast.walk(coordinator_tree)
+            if isinstance(node, ast.Call)
+        }
+        self.assertIn("_instrument_worker_factory", calls)
+        self.assertIn("_instrument_recovery_worker_factory", calls)
 
     def test_integration_tests_do_not_import_private_doubles_from_other_tests(self):
         """共享替身只能来自 tests/support，不能依赖另一接线模块的私有实现。"""
@@ -1258,7 +1417,7 @@ class ProductionDependencyTests(unittest.TestCase):
             ),
             "门面不得重新提供独立的报告端口",
         )
-        composition = (ROOT / "presentation" / "qt" / "composition.py").read_text(
+        composition = (ROOT / "app" / "qt_composition.py").read_text(
             encoding="utf-8-sig"
         )
         self.assertNotIn("ReportAdapter", composition)

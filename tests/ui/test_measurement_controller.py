@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from PySide6.QtCore import QThread, QTimer
 from PySide6.QtTest import QTest
@@ -509,7 +510,7 @@ class QtMeasurementThreadTests(unittest.TestCase):
     def test_real_worker_keeps_signals_owned_until_thread_exit(self):
         class ControlledInstrumentWorker(InstrumentWorker):
             def __init__(self, prepared_run):
-                super().__init__(prepared_run)
+                super().__init__(prepared_run, connect_factory=Mock())
                 self.allowed_to_finish = Event()
 
             def run(self):

@@ -16,14 +16,13 @@ from PySide6.QtWidgets import (
     QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from infrastructure.logging.app_logging import setup_logging
-from presentation.qt.application_coordinator import ApplicationCoordinator, RunFlowState
-from presentation.qt.composition import (
-    build_configuration_snapshot_repository,
+from app.qt_composition import (
+    build_coordinator_kwargs,
     build_device_scanner_factory,
-    build_mock_data_paths,
     default_paths,
 )
+from infrastructure.logging.app_logging import setup_logging
+from presentation.qt.application_coordinator import ApplicationCoordinator, RunFlowState
 from presentation.qt.configuration_editor import ConfigurationEditor
 from presentation.qt.configuration_snapshot_actions import ConfigurationSnapshotActions
 from presentation.qt.test_configuration_page import TestConfigurationPage
@@ -84,13 +83,10 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         # 初始几何按屏幕可用区域计算（居中、避开任务栏）；包体尺寸见 window_geometry。
         fit_window_to_screen(self)
         self.coordinator = ApplicationCoordinator(
+            **build_coordinator_kwargs(self.paths, config_path=config_path),
             log=self.add_log_message,
             warn=lambda title, message: QMessageBox.warning(self, title, message),
             error=self.on_measurement_error,
-            paths=self.paths,
-            config_path=config_path,
-            configuration_snapshots=build_configuration_snapshot_repository(self.paths),
-            mock_paths=build_mock_data_paths(self.paths),
         )
         self._connection_binding = ConnectionWorkerBinding(self)
         self.measurement_controller.signals.thread_finished.connect(

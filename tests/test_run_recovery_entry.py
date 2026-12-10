@@ -456,7 +456,7 @@ class PendingRecoveryEntryTests(unittest.TestCase):
 
 class StartupRecoveryTests(unittest.TestCase):
     def test_gui_composition_recovers_claimed_items_on_start(self):
-        from presentation.qt.composition import build_gui_data_service
+        from app.qt_composition import build_gui_data_service
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "runs"
@@ -469,22 +469,22 @@ class StartupRecoveryTests(unittest.TestCase):
                 with self.assertRaises(Exception):
                     runs.discard_run(RUN_ID)
             with patch(
-                "presentation.qt.composition.RunRepository", return_value=runs
-            ) as repository_type, self.assertLogs("pa_auto_test.presentation.qt.composition", level="INFO") as logs:
+                "app.qt_composition.RunRepository", return_value=runs
+            ) as repository_type, self.assertLogs("pa_auto_test.app.qt_composition", level="INFO") as logs:
                 build_gui_data_service(runs_root=root)
             repository_type.assert_called_once()
             self.assertFalse(layout.run_directory.exists())
             self.assertTrue(any("启动续清" in item and "operation_id=" in item for item in logs.output))
 
     def test_recovery_failure_does_not_block_gui_and_requires_manual_review(self):
-        from presentation.qt.composition import build_gui_data_service
+        from app.qt_composition import build_gui_data_service
 
         with tempfile.TemporaryDirectory() as directory:
-            with patch("presentation.qt.composition.RunRepository") as repository_type:
+            with patch("app.qt_composition.RunRepository") as repository_type:
                 repository_type.return_value.recover_interrupted_deletions.side_effect = OSError(
                     "disk busy"
                 )
-                with self.assertLogs("pa_auto_test.presentation.qt.composition", level="ERROR") as logs:
+                with self.assertLogs("pa_auto_test.app.qt_composition", level="ERROR") as logs:
                     service = build_gui_data_service(runs_root=Path(directory) / "runs")
             self.assertIsNotNone(service)
             self.assertIn("disk busy", "\n".join(logs.output))
@@ -492,7 +492,7 @@ class StartupRecoveryTests(unittest.TestCase):
             self.assertIn("人工核查", "\n".join(logs.output))
 
     def test_legacy_claim_failure_logs_its_operation_id(self):
-        from presentation.qt.composition import build_gui_data_service
+        from app.qt_composition import build_gui_data_service
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "runs"
@@ -511,7 +511,7 @@ class StartupRecoveryTests(unittest.TestCase):
             with patch(
                 "infrastructure.persistence.run_repository.shutil.rmtree",
                 side_effect=OSError("busy"),
-            ), self.assertLogs("pa_auto_test.presentation.qt.composition", level="ERROR") as logs:
+            ), self.assertLogs("pa_auto_test.app.qt_composition", level="ERROR") as logs:
                 service = build_gui_data_service(runs_root=root)
             self.assertIsNotNone(service)
             self.assertIn("operation_id=legacy", "\n".join(logs.output))
@@ -521,13 +521,13 @@ class StartupRecoveryTests(unittest.TestCase):
 
     def test_recovery_failure_is_written_to_application_log_file(self):
         from infrastructure.logging import app_logging
-        from presentation.qt.composition import build_gui_data_service
+        from app.qt_composition import build_gui_data_service
 
         with tempfile.TemporaryDirectory() as directory:
             app_logging.reset_logging()
             try:
                 log_path = app_logging.setup_logging(Path(directory) / "logs")
-                with patch("presentation.qt.composition.RunRepository") as repository_type:
+                with patch("app.qt_composition.RunRepository") as repository_type:
                     repository_type.return_value.recover_interrupted_deletions.side_effect = OSError(
                         "disk busy"
                     )
@@ -540,4 +540,4 @@ class StartupRecoveryTests(unittest.TestCase):
         self.assertIn("disk busy", content)
         self.assertIn("operation_id=", content)
         self.assertIn("人工核查", content)
-        self.assertIn("pa_auto_test.presentation.qt.composition", content)
+        self.assertIn("pa_auto_test.app.qt_composition", content)

@@ -102,9 +102,12 @@ class InstrumentSetupPage(QWidget):
         self,
         binding_port: DeviceBindingPort,
         parent: Any = None,
-        scanner_factory: Callable[[str], Any] | None = None,
+        *,
+        scanner_factory: Callable[[str], Any],
     ) -> None:
         super().__init__(parent)
+        if not callable(scanner_factory):
+            raise TypeError("仪器设置页必须显式注入扫描器工厂")
         self.setObjectName("instrumentSetupPage")
         self.binding_port = binding_port
         self._scanner_factory = scanner_factory
@@ -162,7 +165,7 @@ class InstrumentSetupPage(QWidget):
         if panel_host_layout is None:
             raise RuntimeError("instrument_setup_page.ui 的 discoveryPanelHost 缺少布局")
         self.discovery_panel = InstrumentDiscoveryPanel(
-            scanner_factory=self._scanner_factory or self._default_scanner_factory(),
+            scanner_factory=self._scanner_factory,
             default_subnet=self._default_scan_subnet(self.binding_port.view_state()),
             parent=host,
         )
@@ -557,13 +560,6 @@ class InstrumentSetupPage(QWidget):
             if subnet:
                 return subnet
         return None
-
-    @staticmethod
-    def _default_scanner_factory() -> Callable[[str], Any]:
-        """未注入扫描器时退回装配根的默认实现（离线演示模式为模拟数据）。"""
-        from .composition import build_device_scanner_factory
-
-        return build_device_scanner_factory()
 
     # ---- 生命周期 ---------------------------------------------------------
 

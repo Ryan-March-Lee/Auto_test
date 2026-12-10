@@ -7,7 +7,6 @@ import shiboken6
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
 from application.run_stages import stage_start_block_reason
-from ..composition import build_gui_data_service
 from ..measurement_state import MeasurementStatus
 from ..measurement_stage import MEASUREMENT_STAGES
 from ..measurement_workspace import mode_text
@@ -270,11 +269,10 @@ class Workspace(QObject):
         self._history.invalidate_export()
         if self.coordinator.is_simulated_run_active():
             if self._simulation_history_services is None:
-                paths = self.coordinator.paths
-                self._simulation_history_services = build_gui_data_service(
-                    paths.simulation_paths, runs_root=paths.simulation_runs_root,
-                    formal_export_paths=paths,
-                )
+                factory = self.wizard.simulation_history_service_factory
+                if not callable(factory):
+                    raise RuntimeError("Quick 工作台必须显式注入仿真历史服务工厂")
+                self._simulation_history_services = factory()
             self._history.use_services(self._simulation_history_services)
         else:
             self._history.use_services(self.coordinator.gui_data_service)

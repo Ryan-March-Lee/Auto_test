@@ -24,7 +24,7 @@ from app.simulation_runtime import (
     SimulationDiscardOutcome,
     discard_simulated_run,
     prepare_simulated_run,
-    simulation_sleep_fn,
+    simulation_sleep_fn as legacy_simulation_sleep_fn,
 )
 from application.configuration_authoring import (
     ConfigurationAuthoringService,
@@ -32,7 +32,12 @@ from application.configuration_authoring import (
 )
 from application.dto.measurement_results import MeasurementType
 from application.dto.simulation_readings import SimulationReadingsError
+from application.dto.simulated_run import (
+    SimulatedRunAssembly,
+    SimulationDiscardOutcome as ApplicationDiscardOutcome,
+)
 from application.inputs.mock_scenario import load_mock_scenario
+from application.measurements.timing import simulation_sleep_fn
 from application.mock_configuration_matcher import MockConfigurationMatcher
 from application.simulation_run import SIMULATION_MARKER_PATH, read_simulation_marker
 from infrastructure.filesystem.paths import DEFAULT_MOCK_DATA_PATHS, DEFAULT_PATHS, PathService
@@ -156,6 +161,34 @@ class SimulationRuntimeSnapshotTests(unittest.TestCase):
                 ignored_top_levels=PARITY_EVIDENCE_TOP_LEVELS,
             )
             self.assertNotEqual(after_business_write, before_business_write)
+
+class SimulationContractTests(SimulationRuntimeTestCase):
+    def test_app_reexports_the_same_application_contracts(self):
+        import app.simulation_runtime as runtime
+
+        self.assertIs(runtime.SimulatedRunAssembly, SimulatedRunAssembly)
+        self.assertIs(runtime.SimulationDiscardOutcome, ApplicationDiscardOutcome)
+        self.assertIs(legacy_simulation_sleep_fn, simulation_sleep_fn)
+
+    def test_assembly_freezes_readings_and_rejects_stage_mismatch(self):
+        assembly = self._prepare()
+        self.assertIsInstance(assembly, SimulatedRunAssembly)
+        with self.assertRaises(TypeError):
+            assembly.readings[MeasurementType.CABLE_LOSS] = object()
+        readings = dict(assembly.readings)
+        readings[MeasurementType.AMPLIFIER] = readings[MeasurementType.CABLE_LOSS]
+        with self.assertRaisesRegex(ValueError, "阶段"):
+            SimulatedRunAssembly(
+                prepared_run=assembly.prepared_run,
+                readings=readings,
+                paths=assembly.paths,
+                run_repository=assembly.run_repository,
+                results=assembly.results,
+                marker=assembly.marker,
+                config_draft=assembly.config_draft,
+                time_scale=assembly.time_scale,
+            )
+
 
 class PrepareSimulatedRunTests(SimulationRuntimeTestCase):
     def test_prepare_creates_a_real_run_marker_and_frozen_readings(self):
@@ -344,7 +377,7 @@ class SimulationSleepTests(unittest.TestCase):
     def test_default_scale_shortens_sleep_without_changing_order(self):
         self.assertEqual(DEFAULT_SIMULATION_TIME_SCALE, 50)
         sleep = simulation_sleep_fn(DEFAULT_SIMULATION_TIME_SCALE)
-        with patch("app.simulation_runtime.time.sleep") as sleeper:
+        with patch("application.measurements.timing.time.sleep") as sleeper:
             sleep(10)
             sleep(1)
         self.assertEqual(
@@ -353,7 +386,7 @@ class SimulationSleepTests(unittest.TestCase):
 
     def test_non_positive_delay_does_not_sleep(self):
         sleep = simulation_sleep_fn(50)
-        with patch("app.simulation_runtime.time.sleep") as sleeper:
+        with patch("application.measurements.timing.time.sleep") as sleeper:
             sleep(0)
             sleep(-3)
         sleeper.assert_not_called()

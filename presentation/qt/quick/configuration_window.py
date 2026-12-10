@@ -5,11 +5,15 @@ import logging
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, Property, Signal, Slot
 from PySide6.QtGui import QGuiApplication
 from application.configuration_view_model import ConfigurationViewModel
+from app.qt_composition import (
+    build_coordinator_kwargs,
+    build_device_scanner_factory,
+    build_simulation_history_service_factory,
+    default_paths,
+)
 
 from ..application_coordinator import ApplicationCoordinator, RunFlowState
 from ..connection_worker_binding import ConnectionWorkerBinding
-from ..composition import (build_configuration_snapshot_repository, build_device_scanner_factory,
-                           build_mock_data_paths, default_paths)
 from ..config_form_bindings import effective_device_bindings
 from ..config_projection import default_power_config
 from ..configuration_editor import ConfigurationEditor
@@ -44,9 +48,18 @@ class ConfigurationWizard(QObject):
     closeConfirmationChanged = Signal()
     wiringInvalidated = Signal()
 
-    def __init__(self, coordinator, scanner_factory):
+    def __init__(
+        self,
+        coordinator,
+        scanner_factory,
+        *,
+        simulation_history_service_factory,
+    ):
         super().__init__()
+        if not callable(simulation_history_service_factory):
+            raise TypeError("Quick 配置窗口必须显式注入仿真历史服务工厂")
         self.coordinator = coordinator
+        self.simulation_history_service_factory = simulation_history_service_factory
         self.welcome = WelcomeBinding(None, self)
         self.welcome.modeSelected.connect(self.start_session)
         self.welcome.loadRequested.connect(self.open_snapshot_picker)
@@ -428,13 +441,16 @@ def build_configuration_window(*, paths=None, config_path=None, scanner_factory=
         wizard.report_warning(title, message)
 
     coordinator = ApplicationCoordinator(
-        paths=paths, config_path=config_path, controller=controller,
+        **build_coordinator_kwargs(paths, config_path=config_path),
+        controller=controller,
         log=lambda message: wizard.add_log_message(message), warn=warn,
         error=lambda message: warn("错误", message),
-        configuration_snapshots=build_configuration_snapshot_repository(paths),
-        mock_paths=build_mock_data_paths(paths),
     )
-    wizard = ConfigurationWizard(coordinator, scanner_factory or build_device_scanner_factory(paths))
+    wizard = ConfigurationWizard(
+        coordinator,
+        scanner_factory or build_device_scanner_factory(paths),
+        simulation_history_service_factory=build_simulation_history_service_factory(paths),
+    )
     engine, window = load_application_window({
         "wizard": wizard, "welcomeForm": wizard.welcome, "tokens": WIZARD_THEME,
         "discoveryForm": wizard.discovery,

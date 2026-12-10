@@ -2,7 +2,7 @@
 
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QCoreApplication
 
@@ -33,6 +33,14 @@ def _prepared_run():
     )()
 
 
+def _measurement_factories():
+    return {
+        "create_cable_loss_measurement": Mock(name="create_cable_loss_measurement"),
+        "create_driver_mapping_measurement": Mock(name="create_driver_mapping_measurement"),
+        "create_amplifier_measurement": Mock(name="create_amplifier_measurement"),
+    }
+
+
 class WorkerFactoryCommandTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -48,7 +56,7 @@ class WorkerFactoryCommandTests(unittest.TestCase):
             cable_loss_digest=digest,
         )
 
-        worker = build_measurement_worker_factories()[MeasurementKind.DRIVER_MAPPING](
+        worker = build_measurement_worker_factories(measurement_factories=_measurement_factories())[MeasurementKind.DRIVER_MAPPING](
             command
         )
 
@@ -70,7 +78,7 @@ class WorkerFactoryCommandTests(unittest.TestCase):
             driver_mapping_digest=mapping_digest,
         )
 
-        worker = build_measurement_worker_factories()[MeasurementKind.AMPLIFIER](
+        worker = build_measurement_worker_factories(measurement_factories=_measurement_factories())[MeasurementKind.AMPLIFIER](
             command
         )
 
@@ -81,7 +89,7 @@ class WorkerFactoryCommandTests(unittest.TestCase):
 
     def test_commands_without_selections_keep_the_run_reference_fallback(self):
         command = MeasurementCommand("config.json", _prepared_run())
-        factories = build_measurement_worker_factories()
+        factories = build_measurement_worker_factories(measurement_factories=_measurement_factories())
 
         mapping_worker = factories[MeasurementKind.DRIVER_MAPPING](command)
         amplifier_worker = factories[MeasurementKind.AMPLIFIER](command)
@@ -127,8 +135,10 @@ class SimulatedDispatchFactoryTests(unittest.TestCase):
 
     def _factories(self, port):
         context = self._Context(port)
+        self.measurements = _measurement_factories()
         return build_measurement_worker_factories(
-            simulated_context_provider=lambda: context
+            measurement_factories=self.measurements,
+            simulated_context_provider=lambda: context,
         ), context
 
     def test_each_kind_activates_its_measurement_type_and_injects_simulation_paths(self):
@@ -151,8 +161,9 @@ class SimulatedDispatchFactoryTests(unittest.TestCase):
                 self.assertIs(
                     worker.measurement_factory.keywords["paths"], context.paths
                 )
-                self.assertEqual(
-                    worker.measurement_factory.func.__name__, "_create_measurement"
+                self.assertIn(
+                    worker.measurement_factory.func,
+                    self.measurements.values(),
                 )
 
     def test_time_scale_only_shortens_sleeps(self):
@@ -204,13 +215,17 @@ class SimulatedDispatchFactoryTests(unittest.TestCase):
             )
 
     def test_formal_factories_are_unchanged_without_a_simulated_context(self):
+        measurements = _measurement_factories()
         factories = build_measurement_worker_factories(
-            simulated_context_provider=lambda: None
+            measurement_factories=measurements,
+            simulated_context_provider=lambda: None,
         )
         worker = factories[MeasurementKind.CABLE_LOSS](
             MeasurementCommand("config.json", _prepared_run())
         )
-        self.assertIsNone(worker.measurement_factory)
+        self.assertIs(
+            worker.measurement_factory, measurements["create_cable_loss_measurement"]
+        )
         self.assertIsNone(worker.sleep_fn)
 
 

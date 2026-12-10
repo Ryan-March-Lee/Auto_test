@@ -127,7 +127,7 @@ class SimulatedRunLifecycleTests(unittest.TestCase):
         self.sleep_scales = []
         self.point_delay = 0
         patcher = patch(
-            "app.simulation_runtime.simulation_sleep_fn",
+            "presentation.qt.measurement_worker_factories.simulation_sleep_fn",
             side_effect=self._fake_sleep_fn,
         )
         patcher.start()

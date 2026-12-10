@@ -50,7 +50,7 @@ class MeasurementCommand:
     配置解析、worker 创建、端口所有权和结果保存不属于页面命令职责。
 
     ``prepared_run`` 是配置阶段创建（或按 run_id 重新打开）的运行契约
-    :class:`app.run_context.PreparedRun`；测量页面只携带它，不能携带运行期间可变
+    :class:`application.dto.prepared_run.PreparedRun`；测量页面只携带它，不能携带运行期间可变
     的 GUI 配置状态。它是必填且必须在构造期就满足契约：判据只有一份
     （:func:`presentation.qt.run_contract.is_valid_prepared_run` → 承载四项要求的
     ``has_run_contract``），缺少运行对象或运行对象不满足契约的命令都在构造期被拒绝，

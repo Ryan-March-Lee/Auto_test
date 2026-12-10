@@ -69,7 +69,10 @@ class MeasurementShutdownRetryTests(unittest.TestCase):
         cls.qt_app = QCoreApplication.instance() or QCoreApplication([])
 
     def _coordinator(self, controller):
+        from tests.support.qt_runtime_factories import coordinator_factory_kwargs
+
         return ApplicationCoordinator(
+            **coordinator_factory_kwargs(),
             controller=controller,
             gui_data_service=Mock(),
             config_path="config.json",

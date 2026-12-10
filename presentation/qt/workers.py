@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from datetime import datetime
 from threading import Event
 import time
@@ -133,13 +132,6 @@ class BaseWorker(QThread):
             return
         self.signals.error.emit(f"应用用例构造失败: {error}")
 
-    @staticmethod
-    def _default_factory(name: str) -> Callable:
-        from app import gui_runtime
-
-        return getattr(gui_runtime, name)
-
-
 class InstrumentWorker(BaseWorker):
     """按运行契约连接仪器；没有运行对象时不得打开任何设备。
 
@@ -154,9 +146,11 @@ class InstrumentWorker(BaseWorker):
         *,
         sleep_fn=None,
         measurement_port=None,
-        connect_factory=None,
+        connect_factory,
     ):
         super().__init__()
+        if not callable(connect_factory):
+            raise TypeError("InstrumentWorker 必须显式注入 connect_factory")
         self.prepared_run = prepared_run
         self.sleep_fn = sleep_fn or time.sleep
         self.measurement_port = measurement_port
@@ -198,7 +192,7 @@ class InstrumentWorker(BaseWorker):
             self.signals.progress.emit(25)
             # 缺少运行契约时明确失败：连接仪器必须绑定本次运行，绝不使用全局配置。
             prepared = require_prepared_run(self.prepared_run, "仪器连接")
-            connect_instruments = self.connect_factory or self._default_factory("connect_instruments")
+            connect_instruments = self.connect_factory
             if self._stop_requested:
                 self._emit_stopped(self.stop_reason)
                 return
@@ -232,8 +226,10 @@ class InstrumentRecoveryWorker(BaseWorker):
     成功后才报告结果。失败时保留新端口引用，交由协调器并入未决清理清单。
     """
 
-    def __init__(self, prepared_run, *, connect_factory=None):
+    def __init__(self, prepared_run, *, connect_factory):
         super().__init__()
+        if not callable(connect_factory):
+            raise TypeError("InstrumentRecoveryWorker 必须显式注入 connect_factory")
         self.prepared_run = prepared_run
         self.connect_factory = connect_factory
         self.succeeded = False
@@ -268,7 +264,7 @@ class InstrumentRecoveryWorker(BaseWorker):
             if self._stop_requested:
                 self._emit_stopped(self.stop_reason)
                 return
-            connect_instruments = self.connect_factory or self._default_factory("connect_instruments")
+            connect_instruments = self.connect_factory
             controller = connect_instruments(prepared)
             self._close_connected_port(controller)
             self.succeeded = True
@@ -288,9 +284,11 @@ class CableLossWorker(BaseWorker):
         prepared_run,
         sleep_fn=None,
         measurement_port=None,
-        measurement_factory=None,
+        measurement_factory,
     ):
         super().__init__()
+        if not callable(measurement_factory):
+            raise TypeError("测量 worker 必须显式注入 measurement_factory")
         self.sleep_fn = sleep_fn
         self.measurement_port = measurement_port
         self.measurement_factory = measurement_factory
@@ -303,7 +301,7 @@ class CableLossWorker(BaseWorker):
         try:
             self.emit_message("开始线损测量...")
             try:
-                create_measurement = self.measurement_factory or self._default_factory("create_cable_loss_measurement")
+                create_measurement = self.measurement_factory
                 # 缺少运行契约时明确失败，绝不在 worker 内隐式创建执行上下文。
                 prepared = require_prepared_run(self.prepared_run, "线损测量")
                 # 校验通过后、装配测量用例前再次检查停止意图：应用组装层可能连接仪器，
@@ -366,9 +364,11 @@ class DriverMappingWorker(BaseWorker):
         cable_loss_digest=None,
         sleep_fn=None,
         measurement_port=None,
-        measurement_factory=None,
+        measurement_factory,
     ):
         super().__init__()
+        if not callable(measurement_factory):
+            raise TypeError("测量 worker 必须显式注入 measurement_factory")
         self.sleep_fn = sleep_fn
         self.measurement_port = measurement_port
         self.measurement_factory = measurement_factory
@@ -379,16 +379,16 @@ class DriverMappingWorker(BaseWorker):
         self.cable_loss_digest = cable_loss_digest
 
     def run(self) -> None:
-        self._run_measurement("开始驱动功放映射测量...", "create_driver_mapping_measurement", "驱动映射测量")
+        self._run_measurement("开始驱动功放映射测量...", "驱动映射测量")
 
-    def _run_measurement(self, start_message, factory_name, label):
+    def _run_measurement(self, start_message, label):
         try:
             self.emit_message(start_message)
             if self._stop_requested:
                 self._emit_stopped(self.stop_reason)
                 return
             try:
-                create_measurement = self.measurement_factory or self._default_factory(factory_name)
+                create_measurement = self.measurement_factory
                 # 缺少运行契约时明确失败，绝不在 worker 内隐式创建执行上下文。
                 prepared = require_prepared_run(self.prepared_run, "驱动映射测量")
                 if self._stop_requested:
@@ -433,9 +433,11 @@ class AmplifierWorker(BaseWorker):
         driver_mapping_digest=None,
         sleep_fn=None,
         measurement_port=None,
-        measurement_factory=None,
+        measurement_factory,
     ):
         super().__init__()
+        if not callable(measurement_factory):
+            raise TypeError("测量 worker 必须显式注入 measurement_factory")
         self.sleep_fn = sleep_fn
         self.measurement_port = measurement_port
         self.measurement_factory = measurement_factory
@@ -454,7 +456,7 @@ class AmplifierWorker(BaseWorker):
                 self._emit_stopped(self.stop_reason)
                 return
             try:
-                create_measurement = self.measurement_factory or self._default_factory("create_amplifier_measurement")
+                create_measurement = self.measurement_factory
                 # 缺少运行契约时明确失败，绝不在 worker 内隐式创建执行上下文。
                 prepared = require_prepared_run(self.prepared_run, "主功放测量")
                 if self._stop_requested:

@@ -19,6 +19,7 @@ from presentation.qt.connection_worker_binding import ConnectionWorkerBinding
 from presentation.qt.workers import InstrumentWorker
 from tests.contract_doubles import contract_run
 from tests.support.qt_cleanup import flush_deferred_deletes
+from tests.support.qt_runtime_factories import coordinator_factory_kwargs
 
 
 class _Port:
@@ -87,7 +88,8 @@ class ConnectionWorkerLifecycleTests(unittest.TestCase):
             error=self.events.append,
             gui_data_service=SimpleNamespace(),
             controller=self.controller,
-            instrument_worker_factory=InstrumentWorker,
+            config_path="config.json",
+            **coordinator_factory_kwargs(instrument_worker_factory=InstrumentWorker),
         )
         self.coordinator.prepared_run = self.run
         self.coordinator._reconnecting = True
@@ -276,7 +278,7 @@ class ConnectionWorkerLifecycleTests(unittest.TestCase):
                 raise OSError("cleanup failed")
 
         def factory(run):
-            worker = InstrumentWorker(run)
+            worker = InstrumentWorker(run, connect_factory=lambda _run: None)
             worker.start = fail_start
             self.workers.append(worker)
             return worker

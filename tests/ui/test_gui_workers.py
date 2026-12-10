@@ -144,20 +144,22 @@ class GuiWorkerTests(unittest.TestCase):
         path1_done = threading.Event()
         service = _CableService(path1_done)
         prepared = self._contract_run()
-        worker = CableLossWorker(prepared_run=prepared, sleep_fn=lambda _: None)
-        with patch("app.gui_runtime.prepare_configuration", return_value=prepared), \
-                patch("app.gui_runtime.create_cable_loss_measurement", return_value=service) as factory:
-            worker.start()
-            self.assertTrue(path1_done.wait(1))
-            deadline = time.monotonic() + 1
-            while not worker._waiting_for_continue and time.monotonic() < deadline:
-                time.sleep(0.01)
-            self.assertTrue(worker.isRunning())
-            worker.continue_stage2_measurement()
-            self.assertTrue(service.continue_called.wait(1))
-            worker.wait(1000)
+        worker = CableLossWorker(
+            prepared_run=prepared,
+            sleep_fn=lambda _: None,
+            measurement_factory=Mock(return_value=service),
+        )
+        worker.start()
+        self.assertTrue(path1_done.wait(1))
+        deadline = time.monotonic() + 1
+        while not worker._waiting_for_continue and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(worker.isRunning())
+        worker.continue_stage2_measurement()
+        self.assertTrue(service.continue_called.wait(1))
+        worker.wait(1000)
 
-        self.assertIs(factory.call_args.kwargs["prepared_run"], prepared)
+        self.assertIs(worker.measurement_factory.call_args.kwargs["prepared_run"], prepared)
         self.assertTrue(service.continue_called.is_set())
         self.assertFalse(worker.isRunning())
 
@@ -168,17 +170,16 @@ class GuiWorkerTests(unittest.TestCase):
         worker = CableLossWorker(
             prepared_run=prepared,
             sleep_fn=lambda _: None,
+            measurement_factory=Mock(return_value=service),
         )
 
         stopped = []
         worker.signals.stopped.connect(stopped.append)
-        with patch("app.gui_runtime.prepare_configuration", return_value=prepared), \
-                patch("app.gui_runtime.create_cable_loss_measurement", return_value=service):
-            worker.start()
-            self.assertTrue(path1_done.wait(1))
-            worker.stop()
-            worker.wait(1000)
-            QCoreApplication.processEvents()
+        worker.start()
+        self.assertTrue(path1_done.wait(1))
+        worker.stop()
+        worker.wait(1000)
+        QCoreApplication.processEvents()
 
         self.assertFalse(service.stop_called.is_set())
         self.assertFalse(worker.isRunning())
@@ -187,16 +188,13 @@ class GuiWorkerTests(unittest.TestCase):
         self.assertEqual(stopped, ["用户停止"])
 
     def test_missing_prepared_run_prevents_measurement_service_creation(self):
-        worker = CableLossWorker(prepared_run=None, sleep_fn=lambda _: None)
+        worker = CableLossWorker(prepared_run=None, sleep_fn=lambda _: None, measurement_factory=Mock())
         errors = []
         worker.signals.error.connect(errors.append)
 
-        with patch("app.gui_runtime.prepare_configuration") as prepare, patch(
-            "app.gui_runtime.create_cable_loss_measurement"
-        ) as factory:
-            worker.run()
+        factory = worker.measurement_factory
+        worker.run()
 
-        prepare.assert_not_called()
         factory.assert_not_called()
         self.assertIsNone(worker.service)
         self.assertEqual(
@@ -211,13 +209,10 @@ class GuiWorkerTests(unittest.TestCase):
         ):
             with self.subTest(worker=worker_type.__name__):
                 errors = []
-                worker = worker_type(prepared_run=None)
+                worker = worker_type(prepared_run=None, measurement_factory=Mock())
                 worker.signals.error.connect(errors.append)
-                with patch("app.gui_runtime.prepare_configuration") as prepare, patch(
-                    f"app.gui_runtime.{factory_name}"
-                ) as factory:
-                    worker.run()
-                prepare.assert_not_called()
+                factory = worker.measurement_factory
+                worker.run()
                 factory.assert_not_called()
                 self.assertEqual(len(errors), 1)
                 self.assertIn("必须携带有效执行会话契约（PreparedRun）", errors[0])
@@ -231,10 +226,10 @@ class GuiWorkerTests(unittest.TestCase):
         ):
             with self.subTest(worker=worker_type.__name__):
                 errors = []
-                worker = worker_type(prepared_run=object(), sleep_fn=lambda _: None)
+                worker = worker_type(prepared_run=object(), sleep_fn=lambda _: None, measurement_factory=Mock())
                 worker.signals.error.connect(errors.append)
-                with patch(f"app.gui_runtime.{factory_name}") as factory:
-                    worker.run()
+                factory = worker.measurement_factory
+                worker.run()
                 factory.assert_not_called()
                 self.assertIsNone(worker.service)
                 self.assertEqual(
@@ -244,13 +239,13 @@ class GuiWorkerTests(unittest.TestCase):
 
     def test_cable_loss_stop_during_run_contract_validation_skips_measurement(self):
         """运行契约校验期间收到停止请求时，不得继续创建测量服务（无硬件动作）。"""
-        worker = CableLossWorker(prepared_run=None, sleep_fn=lambda _: None)
+        worker = CableLossWorker(prepared_run=None, sleep_fn=lambda _: None, measurement_factory=Mock())
         stopped = []
         worker.signals.stopped.connect(stopped.append)
         worker.prepared_run = _StopDuringValidation(worker)
 
-        with patch("app.gui_runtime.create_cable_loss_measurement") as factory:
-            worker.run()
+        factory = worker.measurement_factory
+        worker.run()
 
         factory.assert_not_called()
         self.assertEqual(stopped, ["用户停止"])
@@ -262,6 +257,7 @@ class GuiWorkerTests(unittest.TestCase):
         worker = CableLossWorker(
             prepared_run=self._contract_run(),
             sleep_fn=lambda _: None,
+            measurement_factory=Mock(),
         )
         worker.signals.stopped.connect(stopped.append)
 
@@ -471,7 +467,7 @@ class GuiWorkerTests(unittest.TestCase):
         for worker_type in (CableLossWorker, DriverMappingWorker, AmplifierWorker):
             with self.subTest(worker=worker_type.__name__):
                 port = object()
-                worker = worker_type(prepared_run=self._contract_run())
+                worker = worker_type(prepared_run=self._contract_run(), measurement_factory=Mock())
 
                 class UnconfirmedService:
                     last_partial_result = None
@@ -507,7 +503,7 @@ class GuiWorkerTests(unittest.TestCase):
     def test_stop_before_run_only_sets_shared_cancellation_token(self):
         for worker_type in (CableLossWorker, DriverMappingWorker, AmplifierWorker):
             with self.subTest(worker=worker_type.__name__):
-                worker = worker_type(prepared_run=self._contract_run())
+                worker = worker_type(prepared_run=self._contract_run(), measurement_factory=Mock())
                 service = Mock()
                 worker._service = service
 
@@ -605,29 +601,26 @@ class GuiWorkerTests(unittest.TestCase):
         self.assertEqual(stopped, ["用户停止"])
 
     def test_driver_mapping_stop_before_run_skips_measurement(self):
-        worker = DriverMappingWorker(prepared_run=None, sleep_fn=lambda _: None)
+        worker = DriverMappingWorker(prepared_run=None, sleep_fn=lambda _: None, measurement_factory=Mock())
         stopped = []
         worker.signals.stopped.connect(stopped.append)
         worker.stop()
 
-        with patch("app.gui_runtime.prepare_configuration") as prepare, patch(
-            "app.gui_runtime.create_driver_mapping_measurement"
-        ) as factory:
-            worker.run()
+        factory = worker.measurement_factory
+        worker.run()
 
-        prepare.assert_not_called()
         factory.assert_not_called()
         self.assertEqual(stopped, ["用户停止"])
         self.assertIsNone(worker.service)
 
     def test_driver_mapping_stop_during_run_contract_validation_skips_measurement(self):
         """运行契约校验期间收到停止请求时，不得继续创建测量服务。"""
-        worker = DriverMappingWorker(prepared_run=None, sleep_fn=lambda _: None)
+        worker = DriverMappingWorker(prepared_run=None, sleep_fn=lambda _: None, measurement_factory=Mock())
         stopped = []
         worker.signals.stopped.connect(stopped.append)
         worker.prepared_run = _StopDuringValidation(worker)
 
-        with patch("app.gui_runtime.create_driver_mapping_measurement") as factory:
+        with patch.object(worker, "measurement_factory") as factory:
             worker.run()
 
         factory.assert_not_called()
@@ -638,6 +631,7 @@ class GuiWorkerTests(unittest.TestCase):
         worker = DriverMappingWorker(
             prepared_run=self._contract_run(),
             sleep_fn=lambda _: None,
+            measurement_factory=Mock(),
         )
         service = _CancellableService()
         stopped = []
@@ -648,8 +642,8 @@ class GuiWorkerTests(unittest.TestCase):
             worker.stop()
             return service
 
-        with patch(
-            "app.gui_runtime.create_driver_mapping_measurement", side_effect=create_and_stop
+        with patch.object(
+            worker, "measurement_factory", side_effect=create_and_stop
         ):
             worker.run()
 
@@ -658,28 +652,25 @@ class GuiWorkerTests(unittest.TestCase):
         self.assertEqual(stopped, ["用户停止"])
 
     def test_amplifier_stop_before_run_skips_measurement(self):
-        worker = AmplifierWorker(prepared_run=None, sleep_fn=lambda _: None)
+        worker = AmplifierWorker(prepared_run=None, sleep_fn=lambda _: None, measurement_factory=Mock())
         stopped = []
         worker.signals.stopped.connect(stopped.append)
         worker.stop()
 
-        with patch("app.gui_runtime.prepare_configuration") as prepare, patch(
-            "app.gui_runtime.create_amplifier_measurement"
-        ) as factory:
-            worker.run()
+        factory = worker.measurement_factory
+        worker.run()
 
-        prepare.assert_not_called()
         factory.assert_not_called()
         self.assertEqual(stopped, ["用户停止"])
 
     def test_amplifier_stop_during_run_contract_validation_skips_assembly(self):
         """运行契约校验期间收到停止请求时，不得继续装配测量用例。"""
-        worker = AmplifierWorker(prepared_run=None, sleep_fn=lambda _: None)
+        worker = AmplifierWorker(prepared_run=None, sleep_fn=lambda _: None, measurement_factory=Mock())
         stopped = []
         worker.signals.stopped.connect(stopped.append)
         worker.prepared_run = _StopDuringValidation(worker)
 
-        with patch("app.gui_runtime.create_amplifier_measurement") as factory:
+        with patch.object(worker, "measurement_factory") as factory:
             worker.run()
 
         factory.assert_not_called()
@@ -689,6 +680,7 @@ class GuiWorkerTests(unittest.TestCase):
         worker = AmplifierWorker(
             prepared_run=self._contract_run(),
             sleep_fn=lambda _: None,
+            measurement_factory=Mock(),
         )
         service = _CancellableService()
         stopped = []
@@ -699,8 +691,8 @@ class GuiWorkerTests(unittest.TestCase):
             worker.stop()
             return service
 
-        with patch(
-            "app.gui_runtime.create_amplifier_measurement", side_effect=create_and_stop
+        with patch.object(
+            worker, "measurement_factory", side_effect=create_and_stop
         ):
             worker.run()
 
@@ -714,6 +706,7 @@ class GuiWorkerTests(unittest.TestCase):
         worker = AmplifierWorker(
             prepared_run=self._contract_run(),
             sleep_fn=lambda _: None,
+            measurement_factory=Mock(),
         )
         events = []
         worker.signals.result.connect(lambda value: events.append(("result", value)))
@@ -726,8 +719,8 @@ class GuiWorkerTests(unittest.TestCase):
             worker.stop()
             return service
 
-        with patch(
-            "app.gui_runtime.create_amplifier_measurement", side_effect=create_and_stop
+        with patch.object(
+            worker, "measurement_factory", side_effect=create_and_stop
         ):
             worker.run()
 
@@ -786,18 +779,19 @@ class GuiWorkerTests(unittest.TestCase):
         worker = InstrumentWorker(
             self._contract_run(),
             sleep_fn=lambda _seconds: (_ for _ in ()).throw(OSError("handoff failed")),
+            connect_factory=Mock(),
         )
-        with patch("app.gui_runtime.connect_instruments", return_value=port):
+        with patch.object(worker, "connect_factory", return_value=port):
             worker.run()
         self.assertEqual(port.close_calls, [True])
         self.assertIsNone(worker.measurement_port)
 
     def test_instrument_worker_without_a_run_never_connects(self):
         """连接仪器必须绑定运行契约：没有运行对象时不打开任何设备。"""
-        worker = InstrumentWorker(None, sleep_fn=lambda _seconds: None)
+        worker = InstrumentWorker(None, sleep_fn=lambda _seconds: None, connect_factory=Mock())
         errors = []
         worker.signals.error.connect(errors.append)
-        with patch("app.gui_runtime.connect_instruments") as connect:
+        with patch.object(worker, "connect_factory") as connect:
             worker.run()
         connect.assert_not_called()
         self.assertIsNone(worker.measurement_port)
@@ -805,10 +799,10 @@ class GuiWorkerTests(unittest.TestCase):
 
     def test_instrument_worker_rejects_the_legacy_positional_config_path(self):
         """旧调用形态（位置上传配置路径）不得冒充运行契约：必须明确失败。"""
-        worker = InstrumentWorker("config.json", sleep_fn=lambda _seconds: None)
+        worker = InstrumentWorker("config.json", sleep_fn=lambda _seconds: None, connect_factory=Mock())
         errors = []
         worker.signals.error.connect(errors.append)
-        with patch("app.gui_runtime.connect_instruments") as connect:
+        with patch.object(worker, "connect_factory") as connect:
             worker.run()
         connect.assert_not_called()
         self.assertIsNone(worker.measurement_port)
@@ -859,10 +853,14 @@ class GuiWorkerTests(unittest.TestCase):
                 self.close_calls.append(close_rf)
 
         port = _Port()
-        worker = InstrumentWorker(self._contract_run(), sleep_fn=lambda _seconds: worker.stop())
+        worker = InstrumentWorker(
+            self._contract_run(),
+            sleep_fn=lambda _seconds: worker.stop(),
+            connect_factory=Mock(),
+        )
         stopped = []
         worker.signals.stopped.connect(stopped.append)
-        with patch("app.gui_runtime.connect_instruments", return_value=port):
+        with patch.object(worker, "connect_factory", return_value=port):
             worker.run()
         self.assertEqual(port.close_calls, [True])
         self.assertIsNone(worker.measurement_port)
@@ -880,7 +878,7 @@ class GuiWorkerTests(unittest.TestCase):
 
         port = _Port()
         worker = InstrumentWorker(
-            self._contract_run(), sleep_fn=lambda _seconds: None
+            self._contract_run(), sleep_fn=lambda _seconds: None, connect_factory=Mock()
         )
         stopped = []
         messages = []
@@ -891,7 +889,7 @@ class GuiWorkerTests(unittest.TestCase):
             worker.stop()
             return port
 
-        with patch("app.gui_runtime.connect_instruments", side_effect=connect):
+        with patch.object(worker, "connect_factory", side_effect=connect):
             worker.run()
 
         # 关闭未确认时不能丢引用：协调器必须能看到它并转入人工清理。
@@ -913,10 +911,11 @@ class GuiWorkerTests(unittest.TestCase):
         worker = InstrumentWorker(
             self._contract_run(),
             sleep_fn=lambda _seconds: (_ for _ in ()).throw(OSError("handoff failed")),
+            connect_factory=Mock(),
         )
         errors = []
         worker.signals.error.connect(errors.append)
-        with patch("app.gui_runtime.connect_instruments", return_value=port):
+        with patch.object(worker, "connect_factory", return_value=port):
             worker.run()
 
         self.assertIs(worker.unreleased_port, port)

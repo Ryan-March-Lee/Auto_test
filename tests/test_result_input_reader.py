@@ -14,7 +14,11 @@ from application.dto import (
     generate_measurement_id,
 )
 from application.inputs import ResultInputReader
-from application.ports.result_input_reader import ResultInputReader as ResultInputReaderPort
+from application.inputs.result_input_reader import LoadedResultInputReader
+from application.ports.result_input_reader import (
+    LoadedMeasurementResultReader,
+    ResultInputReader as ResultInputReaderPort,
+)
 from application.ports.stage_result_repository import MeasurementStage
 from infrastructure.filesystem.paths import PathService
 from infrastructure.persistence.result_repository import FileMeasurementResultRepository
@@ -80,6 +84,22 @@ def _cable_loss_document():
 
 
 class ResultInputReaderTests(unittest.TestCase):
+    def test_loaded_result_validation_uses_a_pure_narrow_reader(self):
+        reader = LoadedResultInputReader()
+        self.assertIsInstance(reader, LoadedMeasurementResultReader)
+        self.assertNotIsInstance(reader, ResultInputReaderPort)
+        self.assertFalse(hasattr(reader, "read_cable_loss"))
+        self.assertFalse(hasattr(reader, "read_driver_mapping"))
+        self.assertEqual(
+            reader.read_cable_loss_result(_cable_loss_result())["run_id"], "run-1"
+        )
+
+    def test_full_reader_requires_a_repository_at_construction(self):
+        with self.assertRaisesRegex(TypeError, "repository"):
+            ResultInputReader()
+        with self.assertRaisesRegex(TypeError, "必须注入测量结果仓储"):
+            ResultInputReader(None)
+
     def test_application_input_package_exports_only_the_formal_reader(self):
         import application.inputs as inputs
 

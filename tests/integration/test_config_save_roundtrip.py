@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 from infrastructure.config.json_config_repository import ConfigurationRepository
 from infrastructure.filesystem.paths import PathService
 from infrastructure.gui_data_service import JsonConfigurationAdapter
-from presentation.qt.composition import build_configuration_template_loader
+from app.qt_composition import build_configuration_template_loader
 from tests.ui.test_gui_config_readers import _coordinator
 
 
@@ -232,8 +232,9 @@ class StartupConfigurationSeedTests(unittest.TestCase):
             )
 
     def test_the_composed_coordinator_builds_the_seed_loader_itself(self):
-        """真实装配路径不显式传模板读取器：由协调器在组合根上取同一份模板。"""
+        """真实装配路径由 app 组合根注入模板读取器，协调器不再自行装配。"""
 
+        from app.qt_composition import build_coordinator_kwargs
         from presentation.qt.application_coordinator import ApplicationCoordinator
 
         template = {"schema_version": "1.2", "source": "composed"}
@@ -248,10 +249,10 @@ class StartupConfigurationSeedTests(unittest.TestCase):
                 return_value=None,
             ):
                 coordinator = ApplicationCoordinator(
+                    **build_coordinator_kwargs(paths),
                     log=lambda _message: None,
                     warn=lambda _title, _message: None,
                     error=lambda _message: None,
-                    paths=paths,
                     controller=MagicMock(),
                 )
 

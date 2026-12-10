@@ -31,6 +31,7 @@ from presentation.qt.application_coordinator import (
 )
 from presentation.qt.config_projection import ConfigBackfillError
 from presentation.qt.measurement_state import MeasurementKind, MeasurementStatus
+from tests.support.runtime_factories import coordinator_factory_kwargs
 
 RUN_ID = "20261027T101500Z_c0ffee01"
 
@@ -177,6 +178,7 @@ def _coordinator(*, page=None, controller=None, service=None, **overrides):
     messages = overrides.pop("messages", [])
     warnings = overrides.pop("warnings", [])
     errors = overrides.pop("errors", [])
+    runtime = coordinator_factory_kwargs(**overrides)
     coordinator = ApplicationCoordinator(
         log=messages.append,
         warn=lambda title, message: warnings.append((title, message)),
@@ -184,7 +186,7 @@ def _coordinator(*, page=None, controller=None, service=None, **overrides):
         gui_data_service=service or MagicMock(),
         controller=controller or MagicMock(),
         config_path=Path("config.json"),
-        **overrides,
+        **runtime,
     )
     if page is not None:
         coordinator.bind_test_config_page(page)
@@ -477,8 +479,8 @@ class RunSwitchRequiresCleanReleaseTests(unittest.TestCase):
         coordinator.update_configuration_from_ui = MagicMock()
 
         prepared = SimpleNamespace(run_id=RUN_ID, run_directory=Path("runs") / RUN_ID)
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration",
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare",
             return_value=prepared,
         ) as create:
             result = coordinator.prepare_pending_run()
@@ -508,8 +510,8 @@ class RunSwitchRequiresCleanReleaseTests(unittest.TestCase):
             run_directory=Path("runs") / RUN_ID,
             hardware_config={"test_frequencies": [2.4]},
         )
-        with patch(
-            "presentation.qt.application_coordinator.load_prepared_run",
+        with patch.object(
+            coordinator._factories.run_preparation, "load",
             return_value=prepared,
         ):
             result = coordinator.load_prepared_run(RUN_ID)
@@ -719,8 +721,8 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator.save_configuration = MagicMock(return_value=True)
         prepared = _prepared_run()
 
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration",
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare",
             return_value=prepared,
         ) as create:
             self.assertTrue(coordinator.finalize_configuration())
@@ -738,8 +740,8 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator = self._finalization_coordinator(page=page)
         coordinator.save_configuration = MagicMock(return_value=True)
 
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration"
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare"
         ) as create:
             self.assertFalse(coordinator.finalize_configuration())
 
@@ -757,8 +759,8 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator.save_configuration = MagicMock(return_value=False)
         coordinator.last_save_error = RuntimeError("磁盘已满")
 
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration"
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare"
         ) as create:
             self.assertFalse(coordinator.finalize_configuration())
 
@@ -774,8 +776,8 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator.instrument_ctrl = _FailingPort("RF 未确认关闭")
         coordinator.save_configuration = MagicMock(return_value=True)
 
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration"
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare"
         ) as create:
             self.assertFalse(coordinator.finalize_configuration())
 
@@ -793,8 +795,8 @@ class FinalizationTransactionTests(unittest.TestCase):
         def fail_bind(_worker):
             raise RuntimeError("bind failed")
 
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration",
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare",
             return_value=prepared,
         ):
             self.assertFalse(coordinator.finalize_configuration(fail_bind))
@@ -826,8 +828,8 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator._instrument_worker_factory = lambda _run: worker
         coordinator.save_configuration = MagicMock(return_value=True)
 
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration",
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare",
             return_value=prepared,
         ):
             self.assertFalse(coordinator.finalize_configuration(lambda _worker: flaky_cleanup))
@@ -837,8 +839,8 @@ class FinalizationTransactionTests(unittest.TestCase):
         self.assertEqual(repository.discarded, [RUN_ID])
         self.assertEqual(coordinator.state, RunFlowState.CONFIGURING)
         self.assertIs(coordinator.instrument_worker, worker)
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration"
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare"
         ) as create:
             self.assertFalse(coordinator.finalize_configuration())
         create.assert_not_called()
@@ -854,8 +856,8 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator.instrument_ctrl = port
         coordinator.save_configuration = MagicMock(return_value=True)
 
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration",
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare",
             side_effect=RuntimeError("运行目录写入失败"),
         ):
             self.assertFalse(coordinator.finalize_configuration())
@@ -871,8 +873,8 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator.release_instrument_port()
         self.assertTrue(coordinator.has_unreleased_ports())
 
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration"
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare"
         ) as create:
             self.assertFalse(coordinator.finalize_configuration())
 
@@ -884,8 +886,8 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator = self._finalization_coordinator(controller=controller)
         coordinator.save_configuration = MagicMock(return_value=True)
         prepared = _prepared_run()
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration",
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare",
             return_value=prepared,
         ):
             coordinator.prepare_pending_run()
@@ -984,8 +986,8 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator = self._finalization_coordinator()
         repository = _RunRepository()
         coordinator.save_configuration = MagicMock(return_value=True)
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration",
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare",
             return_value=_prepared_run(repository),
         ):
             coordinator.prepare_pending_run()
@@ -1077,8 +1079,8 @@ class FinalizationTransactionTests(unittest.TestCase):
         self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
         self.assertIsNotNone(coordinator._pending_run)
         self.assertTrue(coordinator.has_pending_run())
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration"
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare"
         ) as create:
             self.assertFalse(coordinator.finalize_configuration())
         create.assert_not_called()
@@ -1146,8 +1148,8 @@ class FinalizationTransactionTests(unittest.TestCase):
         previous_run = _prepared_run()
         coordinator.prepared_run = previous_run
         coordinator.save_configuration = MagicMock(return_value=True)
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration",
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare",
             return_value=_prepared_run(),
         ):
             coordinator.prepare_pending_run()
@@ -1165,8 +1167,8 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator = self._finalization_coordinator()
         coordinator.prepared_run = _prepared_run()
         coordinator.save_configuration = MagicMock(return_value=True)
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration",
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare",
             return_value=_prepared_run(),
         ):
             coordinator.prepare_pending_run()
@@ -1180,8 +1182,8 @@ class FinalizationTransactionTests(unittest.TestCase):
         self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
         self.assertIs(coordinator._pending_run, pending)
         self.assertTrue(coordinator._pending_run_created_here)
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration"
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare"
         ) as create:
             self.assertFalse(coordinator.finalize_configuration())
         create.assert_not_called()
@@ -1191,8 +1193,8 @@ class FinalizationTransactionTests(unittest.TestCase):
         previous_run = _prepared_run()
         coordinator.prepared_run = previous_run
         coordinator.save_configuration = MagicMock(return_value=True)
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration",
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare",
             return_value=_prepared_run(),
         ):
             coordinator.prepare_pending_run()
@@ -1238,8 +1240,8 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator.save_configuration = MagicMock(return_value=True)
         coordinator._set_state(RunFlowState.RECONNECT_REQUIRED)
 
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration"
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare"
         ) as create:
             self.assertTrue(coordinator.finalize_configuration())
 
@@ -1256,8 +1258,8 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator.instrument_ctrl = port
         coordinator.save_configuration = MagicMock(return_value=True)
 
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration"
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare"
         ) as create:
             self.assertFalse(coordinator.finalize_configuration())
 
@@ -1290,8 +1292,8 @@ class FinalizationTransactionTests(unittest.TestCase):
         coordinator = self._finalization_coordinator()
         coordinator.prepared_run = _prepared_run()
         coordinator.save_configuration = MagicMock(return_value=True)
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration",
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare",
             return_value=_prepared_run(),
         ):
             coordinator.prepare_pending_run()
@@ -1305,8 +1307,8 @@ class FinalizationTransactionTests(unittest.TestCase):
         self.assertEqual(coordinator.unreleased_port_count(), 1)
         self.assertIsNone(coordinator.instrument_worker.unreleased_port)
         self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration"
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare"
         ) as create:
             self.assertFalse(coordinator.finalize_configuration())
         create.assert_not_called()
@@ -1339,8 +1341,8 @@ class SessionAbandonTests(unittest.TestCase):
         coordinator.background_run = run
         coordinator.save_configuration = MagicMock(return_value=True)
 
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration"
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare"
         ) as create:
             self.assertTrue(coordinator.abandon_current_session())
 
@@ -1517,8 +1519,8 @@ class ConfigurationSnapshotCoordinatorTests(unittest.TestCase):
     def test_save_configuration_does_not_create_an_execution_context(self):
         coordinator = self._snapshot_coordinator()
 
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration"
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare"
         ) as create:
             self.assertTrue(coordinator.save_configuration())
 
@@ -1539,8 +1541,8 @@ class ConfigurationSnapshotCoordinatorTests(unittest.TestCase):
         )
         coordinator.configuration_snapshots.save.return_value = snapshot
 
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration"
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare"
         ) as create:
             saved = coordinator.save_named_configuration("功放测试")
 
@@ -1616,8 +1618,8 @@ class ConfigurationSnapshotCoordinatorTests(unittest.TestCase):
         coordinator.save_configuration = MagicMock(return_value=True)
         coordinator.release_instrument_for_new_run = MagicMock(return_value=True)
 
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration"
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare"
         ) as create:
             pending = coordinator.prepare_pending_run()
 
@@ -1639,8 +1641,8 @@ class ConfigurationSnapshotCoordinatorTests(unittest.TestCase):
         coordinator.release_instrument_for_new_run = MagicMock(return_value=True)
         newer = _prepared_run()
 
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration",
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare",
             return_value=newer,
         ) as create:
             pending = coordinator.prepare_pending_run()
@@ -1655,8 +1657,8 @@ class ConfigurationSnapshotCoordinatorTests(unittest.TestCase):
         document["note"] = "现场配置"
         coordinator.configuration_snapshots.load.return_value = document
 
-        with patch(
-            "presentation.qt.application_coordinator.prepare_configuration"
+        with patch.object(
+            coordinator._factories.run_preparation, "prepare"
         ) as create:
             self.assertTrue(
                 coordinator.load_named_configuration(
@@ -1944,6 +1946,7 @@ class FeedbackCallbackTests(unittest.TestCase):
                     "error": lambda _message: None,
                     "gui_data_service": MagicMock(),
                     "controller": MagicMock(),
+                    **coordinator_factory_kwargs(),
                 }
                 kwargs.pop(missing)
                 with self.assertRaises(TypeError):
@@ -1957,6 +1960,7 @@ class FeedbackCallbackTests(unittest.TestCase):
                 error=lambda _message: None,
                 gui_data_service=MagicMock(),
                 controller=MagicMock(),
+                **coordinator_factory_kwargs(),
             )
 
 

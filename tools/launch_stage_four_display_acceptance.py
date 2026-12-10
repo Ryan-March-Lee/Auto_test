@@ -41,7 +41,7 @@ def prepare_display_data(paths):
 def build_display_window(paths, *, quick: bool):
     """Build the selected hybrid window with the same display-only restrictions."""
     from application.ports.device_discovery import SCAN_MODE_SIMULATED
-    from presentation.qt.composition import build_device_scanner_factory
+    from app.qt_composition import build_device_scanner_factory
     from presentation.qt.main_window import MainWindow
 
     simulated_factory = build_device_scanner_factory(paths)

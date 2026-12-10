@@ -17,7 +17,10 @@ from application.dto import (
     MeasurementType,
     measurement_result_from_document,
 )
-from application.ports.result_input_reader import ResultInputReader as ResultInputReaderPort
+from application.ports.result_input_reader import (
+    LoadedMeasurementResultReader,
+    ResultInputReader as ResultInputReaderPort,
+)
 from application.ports.result_repository import MeasurementResultRepository, PathLike
 from domain.measurement.values import CableLossTable
 
@@ -28,28 +31,29 @@ _MISSING_PATH_MESSAGE = (
 )
 
 
-class ResultInputReader(ResultInputReaderPort):
-    """Resolve and load calibration inputs from explicitly provided paths.
+class LoadedResultInputReader(LoadedMeasurementResultReader):
+    """Validate already-loaded results without constructing or using a repository."""
 
-    The reader never discovers a result by modification time or scans a stage
-    directory: every call requires an explicit path. Attribution/verification of
-    that path is the caller's responsibility; stage-directory callers make sure
-    the path came from the stage result repository.
+    def read_cable_loss_result(self, result: MeasurementResult) -> Mapping[str, Any]:
+        """校验**已经加载**的正式线损结果，不再触碰文件系统。"""
+        return self._cable_loss_input(self._result_document(result, "线损"))
 
-    正式阶段结果一律先经 :func:`measurement_result_from_document` 校验，类型与
-    调用入口不符时明确失败。步骤 7 之前写入运行目录、没有 ``measurement_type``
-    的旧线损载荷仍按只读兼容处理，直到迁移/清理步骤退役；它不是新的正式输入格式。
-    """
-
-    def __init__(self, repository: MeasurementResultRepository):
-        self.repository = repository
+    def read_driver_mapping_result(
+        self, result: MeasurementResult
+    ) -> DriverMappingInput:
+        """把已经加载的正式驱动映射结果收敛为目标网格输入，不再读取文件。"""
+        return self._driver_mapping_input(self._result_document(result, "驱动映射"))
 
     @staticmethod
-    def _explicit_path(path: PathLike | None) -> Path:
-        """Resolve the caller-provided path; ``None`` is rejected, not defaulted."""
-        if path is None:
-            raise ValueError(_MISSING_PATH_MESSAGE)
-        return Path(path).expanduser().resolve()
+    def _result_document(
+        result: MeasurementResult, label: str
+    ) -> Mapping[str, Any]:
+        if not isinstance(result, MeasurementResult):
+            raise ValueError(
+                f"{label}输入必须已经加载为正式测量结果，"
+                f"收到 {type(result).__name__}"
+            )
+        return result.to_dict()
 
     @staticmethod
     def _cable_loss_input(document: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -93,6 +97,31 @@ class ResultInputReader(ResultInputReaderPort):
             raise ValueError("驱动映射输入必须是 driver_power_mapping 结果")
         return DriverMappingInput.from_result(result)
 
+
+class ResultInputReader(LoadedResultInputReader, ResultInputReaderPort):
+    """Resolve explicit paths and validate already-loaded calibration results.
+
+    The reader never discovers a result by modification time or scans a stage
+    directory: every path-based call requires an explicit path. Attribution and
+    verification of that path are the caller's responsibility.
+
+    正式阶段结果一律先经 :func:`measurement_result_from_document` 校验，类型与
+    调用入口不符时明确失败。步骤 7 之前写入运行目录、没有 ``measurement_type``
+    的旧线损载荷仍按只读兼容处理，直到迁移/清理步骤退役；它不是新的正式输入格式。
+    """
+
+    def __init__(self, repository: MeasurementResultRepository) -> None:
+        if repository is None:
+            raise TypeError("显式路径读取必须注入测量结果仓储")
+        self.repository = repository
+
+    @staticmethod
+    def _explicit_path(path: PathLike | None) -> Path:
+        """Resolve the caller-provided path; ``None`` is rejected, not defaulted."""
+        if path is None:
+            raise ValueError(_MISSING_PATH_MESSAGE)
+        return Path(path).expanduser().resolve()
+
     def read_cable_loss(self, path: PathLike | None) -> Mapping[str, Any]:
         return self._cable_loss_input(
             self.repository.load(self._explicit_path(path))
@@ -103,33 +132,5 @@ class ResultInputReader(ResultInputReaderPort):
             self.repository.load(self._explicit_path(path))
         )
 
-    def read_cable_loss_result(self, result: MeasurementResult) -> Mapping[str, Any]:
-        """校验**已经加载**的正式线损结果，不再触碰文件系统。
 
-        组装层按显式路径经阶段结果仓库加载并核对摘要后，用本入口把同一份已解析结果
-        转成交付给用例的线损文档。这样校验对象与消费对象来自同一次读取，文件在两次
-        读取之间被替换也不会造成来源漂移。
-        """
-        return self._cable_loss_input(self._result_document(result, "线损"))
-
-    def read_driver_mapping_result(
-        self, result: MeasurementResult
-    ) -> DriverMappingInput:
-        """把已经加载的正式驱动映射结果收敛为目标网格输入，不再读取文件。"""
-        return self._driver_mapping_input(
-            self._result_document(result, "驱动映射")
-        )
-
-    @staticmethod
-    def _result_document(
-        result: MeasurementResult, label: str
-    ) -> Mapping[str, Any]:
-        if not isinstance(result, MeasurementResult):
-            raise ValueError(
-                f"{label}输入必须已经加载为正式测量结果，"
-                f"收到 {type(result).__name__}"
-            )
-        return result.to_dict()
-
-
-__all__ = ["ResultInputReader"]
+__all__ = ["LoadedResultInputReader", "ResultInputReader"]

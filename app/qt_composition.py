@@ -1,11 +1,34 @@
-"""Composition root for the Qt presentation process."""
+"""Application composition root for the Qt process.
 
+Only startup entries may import this module. Presentation receives the resulting
+narrow factories and services and never falls back to importing app or
+infrastructure implementations.
+"""
+
+from __future__ import annotations
+
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from app.gui_runtime import (
+    GuiRunPreparation,
+    connect_instruments,
+    create_amplifier_measurement,
+    create_cable_loss_measurement,
+    create_driver_mapping_measurement,
+    build_external_stage_result_adoption as build_stage_result_adoption,
+)
+from app.simulation_runtime import (
+    DEFAULT_SIMULATION_TIME_SCALE,
+    build_simulation_port,
+    discard_simulated_run,
+    prepare_simulated_run,
+)
 from application.archival_service import ResultArchivalService
 from application.gui_data_service import GuiDataService
 from application.run_history_service import RunHistoryService
+from application.run_stage_adoption import ExternalStageResultAdoption
 from infrastructure.config.config_templates import (
     load_config_template,
     selected_config_template,
@@ -27,6 +50,7 @@ from infrastructure.gui_data_service import (
     ResultExportAdapter,
     ResultQueryAdapter,
 )
+from infrastructure.logging.app_logging import get_logger
 from infrastructure.persistence.artifact_generator import ArchiveArtifactGenerator
 from infrastructure.persistence.configuration_snapshot_repository import (
     FileConfigurationSnapshotRepository,
@@ -46,7 +70,8 @@ from infrastructure.persistence.stage_artifact_repository import (
     FileStageArtifactRepository,
 )
 from infrastructure.persistence.stage_result_repository import FileStageResultRepository
-from infrastructure.logging.app_logging import get_logger
+from presentation.qt.coordinator_factories import CoordinatorFactories
+from presentation.qt.measurement_worker_factories import build_measurement_worker_factories
 
 
 _LOG = get_logger(__name__)
@@ -61,10 +86,7 @@ def _claimed_recovery_operation_ids(root: Path) -> tuple[str, ...]:
 
 
 def default_paths() -> PathService:
-    """Qt 进程的默认路径服务。
-
-    表现层其它模块只透传这个对象，不 import 基础设施；路径规则变化只影响本模块。
-    """
+    """Return the default path service for the Qt process."""
     return DEFAULT_PATHS
 
 
@@ -87,7 +109,7 @@ def build_configuration_template_loader(
     模板文件名由 ``AUTO_TEST_CONFIG_TEMPLATE`` 选择（默认 ``config.default.json``，
     离线演示可显式指向 ``config.mock.json``）；读取只在启动加载与
     ``launcher --validate-config`` 的回退路径发生，协调器负责经配置端口的唯一保存
-    入口生成当前配置。表现层其它模块因此仍不需要 import 基础设施。
+    入口生成当前配置。
     """
     root = (paths or DEFAULT_PATHS).project_root
 
@@ -170,12 +192,16 @@ def build_gui_data_service(
     )
 
 
-def build_mock_data_paths(paths: PathService | None = None) -> MockDataPathService:
-    """装配 Mock 场景与正式结果的只读路径服务。
+def build_stage_result_adoption_factory() -> Callable[[PathService], ExternalStageResultAdoption]:
+    """按每次采用的当前结果作用域创建端口，保留仿真目录隔离。"""
+    def build(paths: PathService) -> ExternalStageResultAdoption:
+        return build_stage_result_adoption(paths)
 
-    表现层只按正式测量类型要路径；``mock_data`` 目录边界、Windows 保留设备名与
-    链接越界校验仍只在基础设施的路径服务里实现。
-    """
+    return build
+
+
+def build_mock_data_paths(paths: PathService | None = None) -> MockDataPathService:
+    """装配 Mock 场景与正式结果的只读路径服务。"""
     return MockDataPathService((paths or DEFAULT_PATHS).project_root)
 
 
@@ -205,3 +231,150 @@ def build_device_scanner_factory(
         return build_scanner(registry=registry, mode=mode, responses=responses)
 
     return factory
+
+
+class GuiSimulationLifecycle:
+    """Adapter pair matching the application simulation lifecycle ports."""
+
+    def __init__(self, *, time_scale: float = DEFAULT_SIMULATION_TIME_SCALE) -> None:
+        self._time_scale = time_scale
+
+    def prepare(self, candidate, match, *, mock_paths, paths, now=None):
+        return prepare_simulated_run(
+            candidate,
+            match,
+            mock_paths=mock_paths,
+            paths=paths,
+            time_scale=self._time_scale,
+            now=now,
+        )
+
+    def discard(self, assembly):
+        return discard_simulated_run(assembly)
+
+
+def build_runtime_factories(
+    paths: PathService | None = None,
+    *,
+    simulation_time_scale: float = DEFAULT_SIMULATION_TIME_SCALE,
+) -> CoordinatorFactories:
+    """Create all application-side factories required by the Qt coordinator."""
+    simulation = GuiSimulationLifecycle(time_scale=simulation_time_scale)
+    service = paths or DEFAULT_PATHS
+    # 正式测量与窗口历史共用同一数据根；仿真 worker 会按当前上下文覆盖 paths。
+    measurements = {
+        "create_cable_loss_measurement": partial(
+            create_cable_loss_measurement, paths=service
+        ),
+        "create_driver_mapping_measurement": partial(
+            create_driver_mapping_measurement, paths=service
+        ),
+        "create_amplifier_measurement": partial(
+            create_amplifier_measurement, paths=service
+        ),
+    }
+    return CoordinatorFactories(
+        run_preparation=GuiRunPreparation(paths=service),
+        simulation_preparation=simulation,
+        simulation_discard=simulation,
+        simulation_port=build_simulation_port,
+        measurement_workers=partial(
+            build_measurement_worker_factories,
+            measurement_factories=measurements,
+        ),
+    )
+
+
+def build_coordinator_factory_kwargs(
+    paths: PathService | None = None,
+    *,
+    instrument_worker_type=None,
+    instrument_recovery_worker_type=None,
+) -> dict[str, Any]:
+    """Return the complete explicit factory kwargs for a Qt coordinator."""
+    factories = build_runtime_factories(paths)
+    instrument, recovery = build_instrument_worker_factories(
+        connect_instruments,
+        instrument_worker_type=instrument_worker_type,
+        instrument_recovery_worker_type=instrument_recovery_worker_type,
+    )
+    return {
+        "factories": factories,
+        "instrument_worker_factory": instrument,
+        "instrument_recovery_worker_factory": recovery,
+    }
+
+
+def build_instrument_worker_factories(
+    connect_factory,
+    *,
+    instrument_worker_type=None,
+    instrument_recovery_worker_type=None,
+) -> tuple[Any, Any]:
+    """Bind hardware connection to the two connection worker constructors."""
+    from presentation.qt.workers import InstrumentRecoveryWorker, InstrumentWorker
+
+    return (
+        partial(
+            instrument_worker_type or InstrumentWorker, connect_factory=connect_factory
+        ),
+        partial(
+            instrument_recovery_worker_type or InstrumentRecoveryWorker,
+            connect_factory=connect_factory,
+        ),
+    )
+
+
+def build_coordinator_kwargs(
+    paths: PathService | None = None,
+    *,
+    config_path: Path | None = None,
+) -> dict[str, Any]:
+    """Assemble every explicit dependency consumed by a Qt startup entry.
+
+    Construction follows the former window-entry order: runtime factories,
+    snapshots, stage-result adoption, mock paths, GUI data service, then the
+    deferred template loader. The coordinator still creates its controller.
+    """
+    paths = paths or default_paths()
+    kwargs = build_coordinator_factory_kwargs(paths)
+    kwargs.update({
+        "paths": paths,
+        "config_path": config_path,
+        "configuration_snapshots": build_configuration_snapshot_repository(paths),
+        "stage_result_adoption_factory": build_stage_result_adoption_factory(),
+        "mock_paths": build_mock_data_paths(paths),
+        "gui_data_service": build_gui_data_service(paths, config_path=config_path),
+        "configuration_template": build_configuration_template_loader(paths),
+    })
+    return kwargs
+
+
+def build_simulation_history_service_factory(paths: PathService) -> Callable[[], GuiDataService]:
+    """Bind the isolated history service used after entering a simulated run."""
+    def build() -> GuiDataService:
+        return build_gui_data_service(
+            paths.simulation_paths,
+            runs_root=paths.simulation_runs_root,
+            formal_export_paths=paths,
+        )
+
+    return build
+
+
+__all__ = [
+    "GuiSimulationLifecycle",
+    "build_coordinator_factory_kwargs",
+    "build_coordinator_kwargs",
+    "build_configuration_snapshot_repository",
+    "build_configuration_template_loader",
+    "build_device_scanner_factory",
+    "build_gui_data_service",
+    "build_instrument_worker_factories",
+    "build_mock_data_paths",
+    "build_runtime_factories",
+    "build_simulation_history_service_factory",
+    "build_stage_result_adoption",
+    "build_stage_result_adoption_factory",
+    "default_paths",
+]

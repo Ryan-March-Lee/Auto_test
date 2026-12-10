@@ -1,6 +1,10 @@
 import importlib.util
 import unittest
+from pathlib import Path
+from typing import get_type_hints
 from unittest.mock import MagicMock, patch
+
+from tests.support.runtime_factories import coordinator_factory_kwargs
 
 
 def gui_dependencies_available():
@@ -17,6 +21,8 @@ def _coordinator(controller=None):
         error=lambda _message: None,
         gui_data_service=MagicMock(),
         controller=controller or MagicMock(),
+        config_path=Path("config.json"),
+        **coordinator_factory_kwargs(),
     )
 
 
@@ -28,6 +34,15 @@ class GuiImportSmokeTests(unittest.TestCase):
             import presentation.qt.application_coordinator  # noqa: F401
 
             resource_manager.assert_not_called()
+
+    def test_coordinator_public_type_hints_resolve(self):
+        from application.dto.prepared_run import PreparedRun
+        from presentation.qt.application_coordinator import ApplicationCoordinator
+
+        self.assertEqual(
+            get_type_hints(ApplicationCoordinator.load_prepared_run)["return"],
+            PreparedRun | None,
+        )
 
     def test_gui_composition_closes_handed_off_port(self):
         from presentation.qt.application_coordinator import close_instrument_port

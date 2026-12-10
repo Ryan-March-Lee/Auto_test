@@ -17,11 +17,11 @@ from application.ports.measurement_session import (
 )
 from application.measurements.cleanup import attach_secondary_error
 from domain.configuration.rules import simulated_binding_issues
-from domain.measurement.values import CableLossTable, Frequency
 from infrastructure.discovery.recovery_scanner import create_recovery_scanner
 from infrastructure.logging.app_logging import get_logger
+from application.dto.prepared_run import PreparedRun
+from application.ports.run_preparation import RunPreparationPort
 from .run_context import (
-    PreparedRun,
     create_prepared_run,
     environment_version,
     load_prepared_run,
@@ -37,6 +37,7 @@ from infrastructure.persistence.stage_artifact_repository import (
 )
 from infrastructure.persistence.artifact_generator import ArchiveArtifactGenerator
 from application.inputs import ResultInputReader
+from application.inputs.result_input_reader import LoadedResultInputReader
 from application.inputs.explicit_stage_input import (
     calibration_input_source,
     load_selected_stage_result,
@@ -55,13 +56,17 @@ from application.ports.stage_result_repository import (
 )
 from application.run_service import (
     RunNotResumable,
-    ensure_run_repository_supports_run_contract,
+    ensure_run_snapshots_are_intact as _ensure_run_snapshots_are_intact,
     has_run_contract,
     load_hardware_config,
-    load_run_configuration,
+)
+from application.run_stage_adoption import (
+    ExternalStageResultAdoption,
+    driver_mode_enabled as _driver_mode_enabled,
+    test_frequencies as _test_frequencies,
+    validate_imported_cable_loss as _validate_imported_cable_loss,
 )
 from application.simulation_run import reject_simulated_prepared_run
-from domain.configuration.models import require_current_schema_version
 from application.dto.measurement_events import (
     MessageEvent,
     ProgressEvent,
@@ -262,6 +267,44 @@ def prepare_configuration(
     )
 
 
+class GuiRunPreparation:
+    """Composition adapter for :class:`RunPreparationPort`.
+
+    Presentation consumes only the two run-preparation operations. Path services and
+    default repository construction stay here at the app composition boundary; the Qt
+    composition root injects this adapter instead of importing these functions directly.
+    """
+
+    def __init__(self, *, paths: PathService | None = None) -> None:
+        self._paths = paths
+
+    def prepare(
+        self,
+        config_path: str,
+        *,
+        hardware_config: Mapping[str, Any],
+        run_id: str | None = None,
+    ) -> PreparedRun:
+        return prepare_configuration(
+            config_path,
+            run_id=run_id,
+            paths=self._paths,
+            hardware_config=hardware_config,
+        )
+
+    def load(
+        self,
+        run_id: str,
+        *,
+        config_path: Path | None = None,
+    ) -> PreparedRun:
+        return load_prepared_run(
+            run_id,
+            config_path=config_path,
+            paths=self._paths,
+        )
+
+
 def _load_hardware_config(config_path: str) -> dict[str, Any]:
     """读取硬件装配所需的原始配置，用于冻结进运行目录。"""
     from infrastructure.config.json_io import load_config_file
@@ -356,12 +399,6 @@ def _record_calibration_sources(
     _stage_recorder(prepared_run, paths).record_calibration_inputs(sources)
 
 
-def _driver_mode_enabled(prepared_run: PreparedRun) -> bool:
-    """判断当前运行配置是否启用驱动模式，用于决定是否需要驱动映射输入。"""
-    plan = getattr(prepared_run.configuration, "test_plan", None)
-    return bool(getattr(plan, "driver_enabled", False))
-
-
 def _load_explicit_stage_result(
     path: Path,
     stage: MeasurementStage,
@@ -384,6 +421,38 @@ def _load_explicit_stage_result(
     )
 
 
+def build_external_stage_result_adoption(
+    paths: PathService | None = None,
+) -> ExternalStageResultAdoption:
+    """构建外部阶段结果采用用例，集中装配当前结果作用域的依赖。"""
+    service = paths or DEFAULT_PATHS
+    return ExternalStageResultAdoption(
+        stage_results=FileStageResultRepository(paths=service),
+        input_reader=LoadedResultInputReader(),
+        recorder_factory=lambda prepared_run: _stage_recorder(prepared_run, service),
+    )
+
+
+class GuiExternalStageResultAdoption(ExternalStageResultAdoption):
+    """Composition wrapper retained for historical app-level callers."""
+
+    def __init__(self, *, paths: PathService | None = None) -> None:
+        self._adoption = build_external_stage_result_adoption(paths)
+
+    def adopt(
+        self,
+        prepared_run: PreparedRun,
+        stage: MeasurementStage | str,
+        path: Path | str,
+        *,
+        digest: StageResultDigest | None,
+        consumer: str,
+    ) -> bool:
+        return self._adoption.adopt(
+            prepared_run, stage, path, digest=digest, consumer=consumer
+        )
+
+
 def adopt_external_stage_result(
     prepared_run: PreparedRun,
     stage: MeasurementStage | str,
@@ -393,60 +462,9 @@ def adopt_external_stage_result(
     consumer: str,
     paths: PathService | None = None,
 ) -> bool:
-    """校验外部结果与当前运行配置兼容后，登记为该阶段的完成结果。"""
-    prepared_run = require_run_contract(prepared_run)
-    _ensure_run_snapshots_are_intact(prepared_run)
-    target = MeasurementStage(stage)
-    stage_path = coerce_input_path(path, "stage_result_path")
-    checked_digest = coerce_stage_digest(
-        digest,
-        stage_path,
-        field_name="stage_result_digest",
-        path_name="stage_result_path",
-    )
-    service = paths or DEFAULT_PATHS
-    loaded = _load_explicit_stage_result(
-        stage_path,
-        target,
-        service,
-        digest=checked_digest,
-        label="线损" if target is MeasurementStage.CABLE_LOSS else "驱动映射",
-    )
-    reader = _input_reader_for(
-        FileMeasurementResultRepository(paths=service)
-    )
-    if target is MeasurementStage.CABLE_LOSS:
-        loss_data = reader.read_cable_loss_result(loaded.result)
-        _validate_imported_cable_loss(
-            loss_data,
-            frequencies=_test_frequencies(prepared_run),
-            consumer="cable_loss",
-            driver_enabled=_driver_mode_enabled(prepared_run),
-        )
-        _validate_imported_cable_loss(
-            loss_data,
-            frequencies=_test_frequencies(prepared_run),
-            consumer=consumer,
-            driver_enabled=_driver_mode_enabled(prepared_run),
-        )
-    elif target is MeasurementStage.DRIVER_MAPPING:
-        if consumer != "amplifier" or not _driver_mode_enabled(prepared_run):
-            raise StageInputUnavailable(
-                "驱动映射结果只能用于当前运行启用驱动模式的主功放阶段"
-            )
-        inputs = AmplifierMeasurementInputs.from_run_configuration(
-            prepared_run.configuration
-        )
-        mapping = reader.read_driver_mapping_result(loaded.result)
-        require_driver_target_grid(inputs, mapping)
-    return _stage_recorder(prepared_run, service).adopt_external_stage_result(
-        target,
-        loaded.reference,
-        note=(
-            "采用外部导入的线损结果"
-            if target is MeasurementStage.CABLE_LOSS
-            else "采用外部导入的驱动映射结果"
-        ),
+    """兼容包装：业务采用逻辑由 application 用例拥有，这里只组合仓储。"""
+    return build_external_stage_result_adoption(paths).adopt(
+        prepared_run, stage, path, digest=digest, consumer=consumer
     )
 
 
@@ -505,12 +523,6 @@ def _preflight_driver_mapping_inputs(
         prepared_run, paths, MeasurementType.DRIVER_POWER_MAPPING, loaded
     )
     return loss_data
-
-
-def _test_frequencies(prepared_run: PreparedRun) -> tuple[Any, ...]:
-    """从已冻结运行配置中读取测试频率，供运行前输入结构校验使用。"""
-    plan = getattr(prepared_run.configuration, "test_plan", None)
-    return tuple(getattr(plan, "frequencies", ()) or ())
 
 
 def _preflight_amplifier_inputs(
@@ -620,98 +632,6 @@ def _preflight_amplifier_inputs(
         loss_data=loss_data,
         driver_mapping=driver_mapping,
     )
-
-
-def _validate_imported_cable_loss(
-    loss_data: Mapping[str, Any],
-    *,
-    frequencies: tuple[Any, ...],
-    consumer: str,
-    driver_enabled: bool,
-) -> None:
-    """在导入时确认线损结果覆盖使用方所需频点与物理路径。"""
-    raw = loss_data.get("cable_losses")
-    table = CableLossTable.from_mapping(raw, source="外部线损结果")
-    for value in frequencies:
-        frequency = value if isinstance(value, Frequency) else Frequency.from_ghz(value)
-        profile = table.profile_at(frequency)
-        if consumer == "driver_mapping":
-            profile.require_driver_output_path()
-        elif consumer == "amplifier":
-            profile.require_dut_output_path()
-            if not driver_enabled:
-                profile.require_dut_input_path()
-        elif consumer == "cable_loss":
-            # 线损阶段必须覆盖运行配置频点；具体线缆路径按实际消费用途校验。
-            # 比如驱动映射只依赖 cable2，不应因为文档省略其它线缆字段被误拒。
-            continue
-        else:
-            raise ValueError(f"未知的线损结果使用阶段: {consumer!r}")
-
-
-def _ensure_domain_snapshot_is_intact(run_repository: Any, run_id: str) -> None:
-    """按**领域运行配置**规则校验运行目录内的 ``config.json``。
-
-    这是领域配置快照的唯一校验入口：``read_config`` 先按 manifest 登记的 SHA-256
-    和大小确认文件未被替换，:func:`load_run_configuration` 再把内容重建为领域运行
-    配置并执行完整运行校验。快照被篡改、``schema_version`` 不受支持或配置语义无效
-    时，都在连接仪器前失败。
-    """
-    try:
-        loaded = load_run_configuration(run_repository, run_id)
-    except RunNotResumable:
-        raise
-    except Exception as error:  # noqa: BLE001 - 统一转成前置校验失败
-        raise RunNotResumable(
-            f"无法读取运行 {run_id} 的配置快照，拒绝连接仪器: {error}"
-        ) from error
-    if not loaded.valid:
-        details = "; ".join(
-            f"{issue.path}: {issue.message}" for issue in loaded.validation.errors
-        )
-        raise RunNotResumable(
-            f"运行 {run_id} 的配置快照校验失败，拒绝连接仪器；"
-            f"请重新保存配置并连接仪器: {details}"
-        )
-    # 规则 16：1.0 历史快照可查看已保存结果，但不能继续运行/连接仪器。
-    version_issues = require_current_schema_version(loaded.configuration)
-    if version_issues:
-        details = "; ".join(
-            f"{issue.path}: {issue.message}" for issue in version_issues
-        )
-        raise RunNotResumable(
-            f"运行 {run_id} 使用旧版配置，不能继续测量；请重新保存配置并连接仪器: {details}"
-        )
-
-
-def _ensure_hardware_snapshot_is_intact(run_repository: Any, run_id: str) -> None:
-    """按**硬件装配快照**规则校验运行目录内的 ``inputs/hardware_config.json``。
-
-    统一委托 :func:`application.run_service.load_hardware_config`：manifest 登记的
-    SHA-256 和大小一致性校验与 JSON 对象校验都在那里完成。硬件配置格式与领域运行
-    配置格式彼此独立，**不**互相套用 schema；两份快照的从属关系由它们同处一个带
-    ``run_id`` 的 manifest 保证，因此硬件快照可以合法地拥有与 ``config.json``
-    完全不同的字段集合并独立演化。
-    """
-    load_hardware_config(run_repository, run_id)
-
-
-def _ensure_run_snapshots_are_intact(prepared_run: PreparedRun) -> None:
-    """连接仪器前，按各自职责分别校验运行契约的两份冻结快照。
-
-    - ``config.json`` 走领域运行配置校验（领域 schema + 完整运行校验）；
-    - ``inputs/hardware_config.json`` 只做 JSON 对象校验和 manifest SHA-256/大小
-      校验。
-
-    两种快照拥有独立、清晰的校验边界，任何一方被替换或损坏都在连接仪器前失败。
-    调用方已按运行契约校验过运行对象，因此运行仓储必然存在：仓储必须提供完整的
-    校验能力，缺少任一能力都明确失败，绝不静默跳过后继续连接仪器。
-    """
-    run_repository = prepared_run.run_repository
-    ensure_run_repository_supports_run_contract(run_repository)
-    run_id = prepared_run.context.run_id
-    _ensure_domain_snapshot_is_intact(run_repository, run_id)
-    _ensure_hardware_snapshot_is_intact(run_repository, run_id)
 
 
 def _input_reader_for(repository: Any) -> Any:

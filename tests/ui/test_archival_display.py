@@ -3,7 +3,6 @@
 import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -603,8 +602,7 @@ class WorkerArchivalForwardingTests(unittest.TestCase):
         )
         received = []
         worker.signals.archival.connect(received.append)
-        with patch(f"app.gui_runtime.{factory_name}"):
-            worker.run()
+        worker.run()
         return received
 
     def test_worker_publishes_the_archival_outcome(self):

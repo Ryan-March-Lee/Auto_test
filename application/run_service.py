@@ -460,8 +460,8 @@ def has_run_contract(value: Any) -> bool:
     运行契约”，调用方必须明确失败，绝不退回全局可变配置。
 
     判据只读取属性、不要求具体类型，因此对真实
-    :class:`app.run_context.PreparedRun` 与测试契约替身给出同一个答案；
-    :attr:`app.run_context.PreparedRun.has_run_contract` 与
+    :class:`application.dto.prepared_run.PreparedRun` 与测试契约替身给出同一个答案；
+    :attr:`application.dto.prepared_run.PreparedRun.has_run_contract` 与
     :func:`presentation.qt.run_contract.is_valid_prepared_run` 都委托到这里，
     不允许再出现第二套判据。
 
@@ -574,6 +574,49 @@ def find_run_hardware_config(
         ) from error
 
 
+def ensure_domain_snapshot_is_intact(run_repository: Any, run_id: str) -> None:
+    """校验领域配置快照的 manifest 完整性、schema 与完整运行语义。"""
+    try:
+        loaded = load_run_configuration(run_repository, run_id)
+    except RunNotResumable:
+        raise
+    except Exception as error:  # noqa: BLE001 - 统一转成前置校验失败
+        raise RunNotResumable(
+            f"无法读取运行 {run_id} 的配置快照，拒绝连接仪器: {error}"
+        ) from error
+    if not loaded.valid:
+        details = "; ".join(
+            f"{issue.path}: {issue.message}" for issue in loaded.validation.errors
+        )
+        raise RunNotResumable(
+            f"运行 {run_id} 的配置快照校验失败，拒绝连接仪器；"
+            f"请重新保存配置并连接仪器: {details}"
+        )
+    # 规则 16：1.0 历史快照可查看已保存结果，但不能继续运行/连接仪器。
+    version_issues = require_current_schema_version(loaded.configuration)
+    if version_issues:
+        details = "; ".join(
+            f"{issue.path}: {issue.message}" for issue in version_issues
+        )
+        raise RunNotResumable(
+            f"运行 {run_id} 使用旧版配置，不能继续测量；请重新保存配置并连接仪器: {details}"
+        )
+
+
+def ensure_hardware_snapshot_is_intact(run_repository: Any, run_id: str) -> None:
+    """按硬件装配快照规则校验 manifest 登记、SHA-256/大小与 JSON 对象。"""
+    load_hardware_config(run_repository, run_id)
+
+
+def ensure_run_snapshots_are_intact(prepared_run: Any) -> None:
+    """校验运行契约的领域配置与硬件装配两份冻结快照，绝不退到全局配置。"""
+    run_repository = prepared_run.run_repository
+    ensure_run_repository_supports_run_contract(run_repository)
+    run_id = prepared_run.context.run_id
+    ensure_domain_snapshot_is_intact(run_repository, run_id)
+    ensure_hardware_snapshot_is_intact(run_repository, run_id)
+
+
 __all__ = [
     "RUN_CONFIG_SNAPSHOT_SCHEMA_VERSION",
     "REQUIRED_RUN_REPOSITORY_METHODS",
@@ -588,6 +631,9 @@ __all__ = [
     "discard_unstarted_run",
     "ensure_run_repository_supports_run_contract",
     "ensure_run_resumable",
+    "ensure_domain_snapshot_is_intact",
+    "ensure_hardware_snapshot_is_intact",
+    "ensure_run_snapshots_are_intact",
     "find_run_hardware_config",
     "has_run_contract",
     "inspect_run",

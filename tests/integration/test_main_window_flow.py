@@ -275,7 +275,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         )
         window.coordinator._instrument_worker_factory = _RecordingConnectionWorker
         with patch(
-            "presentation.qt.application_coordinator.prepare_configuration",
+            "app.gui_runtime.prepare_configuration",
             return_value=prepared,
         ):
             window._finalize_run()

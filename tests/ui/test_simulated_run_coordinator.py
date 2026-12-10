@@ -14,14 +14,16 @@ import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from application.dto.measurement_results import MeasurementType
+from application.dto.simulated_run import SimulatedRunAssembly
 from application.errors import ConfigurationError
 from application.simulation_run import SimulationMarker, SimulationReadingsDigest
 from presentation.qt import application_coordinator as coordinator_module
 from presentation.qt.application_coordinator import ApplicationCoordinator, RunFlowState
 from presentation.qt.simulated_run import SimulatedRunContext
+from tests.support.runtime_factories import coordinator_factory_kwargs
 
 PROJECT_ROOT = Path(__file__).parents[2]
 MOCK_CONFIG_PATH = PROJECT_ROOT / "config.mock.json"
@@ -212,6 +214,7 @@ def _coordinator(*, page=None):
         controller=controller,
         config_path=Path("config.json"),
         mock_paths=_MockPaths(),
+        **coordinator_factory_kwargs(),
     )
     coordinator.bind_test_config_page(page)
     coordinator._mock_snapshot_name = "Mock"
@@ -227,7 +230,7 @@ def _enter(coordinator, *, context=None, assembly=None):
     assembly = assembly or _assembly(context)
     match = SimpleNamespace(snapshot_name="Mock")
     with patch.object(
-        coordinator_module, "prepare_simulated_run", return_value=assembly
+        coordinator._factories.simulation_preparation, "prepare", return_value=assembly
     ) as prepare, patch.object(
         coordinator_module, "load_mock_scenario", return_value=object()
     ), patch.object(
@@ -238,6 +241,46 @@ def _enter(coordinator, *, context=None, assembly=None):
         matcher.return_value.match.return_value = match
         entered = coordinator._enter_simulated_run()
     return entered, prepare, context
+
+
+class SimulatedRunContextTests(unittest.TestCase):
+    def test_from_assembly_uses_the_injected_port_factory(self):
+        context = _context()
+        assembly = MagicMock(spec=SimulatedRunAssembly)
+        for name in (
+            "prepared_run", "readings", "paths", "results", "marker", "time_scale"
+        ):
+            setattr(assembly, name, getattr(context, name))
+        factory = MagicMock(return_value=context.port)
+
+        built = SimulatedRunContext.from_assembly(assembly, port_factory=factory)
+
+        factory.assert_called_once_with(context.readings)
+        self.assertIs(built.port, context.port)
+        self.assertIs(built.port_factory, factory)
+        rebuilt = built.with_new_port()
+        self.assertEqual(factory.call_count, 2)
+        self.assertIs(rebuilt.prepared_run, context.prepared_run)
+        self.assertIs(rebuilt.readings, context.readings)
+
+    def test_from_assembly_rejects_non_dto(self):
+        with self.assertRaises(TypeError):
+            SimulatedRunContext.from_assembly(object(), port_factory=lambda _: object())
+
+    def test_invalid_context_is_rejected_before_creating_a_port(self):
+        context = _context()
+        assembly = MagicMock(spec=SimulatedRunAssembly)
+        for name in (
+            "prepared_run", "readings", "paths", "results", "marker", "time_scale"
+        ):
+            setattr(assembly, name, getattr(context, name))
+        assembly.marker = object()
+        factory = Mock()
+
+        with self.assertRaises(ConfigurationError):
+            SimulatedRunContext.from_assembly(assembly, port_factory=factory)
+
+        factory.assert_not_called()
 
 
 class SimulatedRunEntryTests(unittest.TestCase):
@@ -263,8 +306,8 @@ class SimulatedRunEntryTests(unittest.TestCase):
         coordinator = _coordinator()
         before = coordinator.state
         with patch.object(
-            coordinator_module,
-            "prepare_simulated_run",
+            coordinator._factories.simulation_preparation,
+            "prepare",
             side_effect=ConfigurationError("读数损坏"),
         ), patch.object(
             coordinator_module, "load_mock_scenario", return_value=object()
@@ -286,7 +329,7 @@ class SimulatedRunEntryTests(unittest.TestCase):
     def test_second_entry_is_refused_without_creating_another_run(self):
         coordinator = _coordinator()
         self.assertTrue(_enter(coordinator)[0])
-        with patch.object(coordinator_module, "prepare_simulated_run") as prepare:
+        with patch.object(coordinator._factories.simulation_preparation, "prepare") as prepare:
             self.assertFalse(coordinator._enter_simulated_run())
         prepare.assert_not_called()
 
@@ -300,7 +343,7 @@ class SimulatedRunCommitRollbackTests(unittest.TestCase):
         context = _context()
         assembly = _assembly(context)
         with patch.object(
-            coordinator_module, "prepare_simulated_run", return_value=assembly
+            coordinator._factories.simulation_preparation, "prepare", return_value=assembly
         ), patch.object(
             coordinator_module, "load_mock_scenario", return_value=object()
         ), patch.object(
@@ -308,7 +351,7 @@ class SimulatedRunCommitRollbackTests(unittest.TestCase):
         ) as matcher, patch.object(
             SimulatedRunContext, "from_assembly", return_value=context
         ), patch.object(
-            coordinator_module, "discard_simulated_run", return_value=discard
+            coordinator._factories.simulation_discard, "discard", return_value=discard
         ) as discard_mock:
             matcher.return_value.match.return_value = SimpleNamespace(
                 snapshot_name="Mock"
@@ -354,6 +397,35 @@ class SimulatedRunCommitRollbackTests(unittest.TestCase):
         self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
         self.assertEqual(context.port.close_calls, 1)
 
+    def test_publish_failure_with_unclosed_port_retains_it_for_retry(self):
+        page = _RaisingPage("read_only")
+        coordinator = _coordinator(page=page)
+        page.armed = True
+        context = _context()
+        assembly = _assembly(context)
+        with patch.object(
+            coordinator._factories.simulation_preparation, "prepare", return_value=assembly
+        ), patch.object(
+            coordinator_module, "load_mock_scenario", return_value=object()
+        ), patch.object(
+            coordinator_module, "MockConfigurationMatcher"
+        ) as matcher, patch.object(
+            SimulatedRunContext, "from_assembly", return_value=context
+        ), patch.object(
+            coordinator._factories.simulation_discard, "discard", return_value=_discard_outcome()
+        ), patch.object(
+            coordinator_module, "close_instrument_port",
+            return_value=(RuntimeError("RF 未确认关闭"),),
+        ):
+            matcher.return_value.match.return_value = SimpleNamespace(snapshot_name="Mock")
+            entered = coordinator._enter_simulated_run()
+
+        self.assertFalse(entered)
+        self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+        self.assertIsNone(coordinator.instrument_ctrl)
+        self.assertEqual(coordinator.unreleased_port_count(), 1)
+        self.assertIs(coordinator._unreleased_ports[0], context.port)
+
     def test_status_callback_failure_does_not_escape_the_rollback(self):
         page = _RaisingPage("status")
         coordinator, context, entered, _discard = self._enter_with_failing_page(
@@ -366,12 +438,66 @@ class SimulatedRunCommitRollbackTests(unittest.TestCase):
         self.assertIs(coordinator.state, RunFlowState.DEVICE_SELECTION)
         self.assertEqual(context.port.close_calls, 1)
 
-    def test_port_handoff_failure_with_residue_requires_manual_cleanup(self):
+    def test_snapshot_failure_discards_without_creating_a_port(self):
         coordinator = _coordinator()
         context = _context()
         assembly = _assembly(context)
         with patch.object(
-            coordinator_module, "prepare_simulated_run", return_value=assembly
+            coordinator._factories.simulation_preparation, "prepare", return_value=assembly
+        ), patch.object(
+            coordinator_module, "load_mock_scenario", return_value=object()
+        ), patch.object(
+            coordinator_module, "MockConfigurationMatcher"
+        ) as matcher, patch.object(
+            coordinator, "_capture_simulated_commit_state",
+            side_effect=RuntimeError("提交前状态不可记录"),
+        ), patch.object(
+            coordinator._factories.simulation_discard, "discard", return_value=_discard_outcome()
+        ) as discard, patch.object(
+            coordinator._factories.simulation_port, "simulation_port", create=True
+        ) as port_factory, patch.object(SimulatedRunContext, "from_assembly") as build:
+            matcher.return_value.match.return_value = SimpleNamespace(snapshot_name="Mock")
+            entered = coordinator._enter_simulated_run()
+
+        self.assertFalse(entered)
+        build.assert_not_called()
+        port_factory.assert_not_called()
+        discard.assert_called_once_with(assembly)
+        self.assertIsNone(coordinator.instrument_ctrl)
+        self.assertIs(coordinator.state, RunFlowState.DEVICE_SELECTION)
+        self.assertEqual(context.port.close_calls, 0)
+
+    def test_snapshot_failure_with_discard_residue_requires_manual_cleanup(self):
+        coordinator = _coordinator()
+        context = _context()
+        assembly = _assembly(context)
+        with patch.object(
+            coordinator._factories.simulation_preparation, "prepare", return_value=assembly
+        ), patch.object(
+            coordinator_module, "load_mock_scenario", return_value=object()
+        ), patch.object(
+            coordinator_module, "MockConfigurationMatcher"
+        ) as matcher, patch.object(
+            coordinator, "_capture_simulated_commit_state", side_effect=RuntimeError("快照失败"),
+        ), patch.object(
+            coordinator._factories.simulation_discard, "discard",
+            return_value=_discard_outcome(ok=False, run_removed=False),
+        ), patch.object(coordinator._factories.simulation_port, "simulation_port", create=True) as port_factory:
+            matcher.return_value.match.return_value = SimpleNamespace(snapshot_name="Mock")
+            entered = coordinator._enter_simulated_run()
+
+        self.assertFalse(entered)
+        port_factory.assert_not_called()
+        self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+
+    def test_port_handoff_failure_closes_the_unowned_port_before_discard(self):
+        coordinator = _coordinator()
+        context = _context()
+        assembly = _assembly(context)
+        calls = []
+        context.port.close_all = Mock(side_effect=lambda **kwargs: calls.append("close"))
+        with patch.object(
+            coordinator._factories.simulation_preparation, "prepare", return_value=assembly
         ), patch.object(
             coordinator_module, "load_mock_scenario", return_value=object()
         ), patch.object(
@@ -379,7 +505,33 @@ class SimulatedRunCommitRollbackTests(unittest.TestCase):
         ) as matcher, patch.object(
             SimulatedRunContext, "from_assembly", return_value=context
         ), patch.object(
-            coordinator_module, "discard_simulated_run",
+            coordinator.controller, "set_measurement_port", side_effect=RuntimeError("交接失败")
+        ), patch.object(
+            coordinator._factories.simulation_discard, "discard",
+            side_effect=lambda value: calls.append("discard") or _discard_outcome(),
+        ):
+            matcher.return_value.match.return_value = SimpleNamespace(snapshot_name="Mock")
+            entered = coordinator._enter_simulated_run()
+
+        self.assertFalse(entered)
+        self.assertEqual(calls, ["close", "discard"])
+        self.assertIsNone(coordinator.instrument_ctrl)
+        self.assertIs(coordinator.state, RunFlowState.DEVICE_SELECTION)
+
+    def test_port_handoff_failure_with_residue_requires_manual_cleanup(self):
+        coordinator = _coordinator()
+        context = _context()
+        assembly = _assembly(context)
+        with patch.object(
+            coordinator._factories.simulation_preparation, "prepare", return_value=assembly
+        ), patch.object(
+            coordinator_module, "load_mock_scenario", return_value=object()
+        ), patch.object(
+            coordinator_module, "MockConfigurationMatcher"
+        ) as matcher, patch.object(
+            SimulatedRunContext, "from_assembly", return_value=context
+        ), patch.object(
+            coordinator._factories.simulation_discard, "discard",
             return_value=_discard_outcome(ok=False, run_removed=False),
         ), patch.object(
             coordinator, "accept_instrument_controller", return_value=False
@@ -404,7 +556,7 @@ class SimulatedRunReconnectTests(unittest.TestCase):
         self.assertTrue(coordinator.release_instrument_port())
         coordinator._set_state(RunFlowState.RECONNECT_REQUIRED)
 
-        with patch.object(coordinator_module, "prepare_simulated_run") as prepare_again:
+        with patch.object(coordinator._factories.simulation_preparation, "prepare") as prepare_again:
             self.assertTrue(coordinator.finalize_configuration())
 
         prepare_again.assert_not_called()

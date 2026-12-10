@@ -19,14 +19,8 @@ if TYPE_CHECKING:  # pragma: no cover - 仅类型标注，避免 dto/ports 运�
 
 
 @runtime_checkable
-class ResultInputReader(Protocol):
-    """Read calibration inputs from an explicit, already-verified path."""
-
-    def read_cable_loss(self, path: PathLike) -> Mapping[str, Any]:
-        """Load cable-loss data from the explicitly provided path."""
-
-    def read_driver_mapping(self, path: PathLike) -> "DriverMappingInput":
-        """Load the validated two-layer driver-mapping input from the path."""
+class LoadedMeasurementResultReader(Protocol):
+    """Validate already-loaded formal results without filesystem access."""
 
     def read_cable_loss_result(self, result: "MeasurementResult") -> Mapping[str, Any]:
         """Validate an already-loaded formal cable-loss result without re-reading."""
@@ -37,4 +31,15 @@ class ResultInputReader(Protocol):
         """Turn an already-loaded formal driver-mapping result into its target input."""
 
 
-__all__ = ["ResultInputReader"]
+@runtime_checkable
+class ResultInputReader(LoadedMeasurementResultReader, Protocol):
+    """Read calibration inputs from an explicit, already-verified path."""
+
+    def read_cable_loss(self, path: PathLike) -> Mapping[str, Any]:
+        """Load cable-loss data from the explicitly provided path."""
+
+    def read_driver_mapping(self, path: PathLike) -> "DriverMappingInput":
+        """Load the validated two-layer driver-mapping input from the path."""
+
+
+__all__ = ["LoadedMeasurementResultReader", "ResultInputReader"]

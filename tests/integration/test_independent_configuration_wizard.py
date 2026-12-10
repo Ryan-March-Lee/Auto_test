@@ -1164,7 +1164,7 @@ class IndependentWizardTests(unittest.TestCase):
     def test_switching_stages_during_measurement_preserves_worker_and_subscriptions(self):
         release = threading.Event()
         self.addCleanup(release.set)
-        with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: release.wait(15)):
+        with patch("presentation.qt.measurement_worker_factories.simulation_sleep_fn", return_value=lambda _seconds: release.wait(15)):
             controller = self.enter_mock_measurement(motion=True)
             workspace = self.wizard.workspace
             self.click("startCableLoss")
@@ -1258,7 +1258,7 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertIsNotNone(snapshot, (wizard.message, wizard.test.state["error"]))
         self.install_no_driver_readings(root, coordinator.config)
         wizard.returnToWelcome()
-        with (patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: None),
+        with (patch("presentation.qt.measurement_worker_factories.simulation_sleep_fn", return_value=lambda _seconds: None),
               patch("infrastructure.persistence.stage_artifact_repository._default_report_plots", return_value=({}, ())),
               patch.object(coordinator, "_instrument_worker_factory", side_effect=AssertionError("仿真不得连接仪器"))):
             controller = self.enter_mock_measurement(bundled_data=False)
@@ -1278,9 +1278,12 @@ class IndependentWizardTests(unittest.TestCase):
                 self.wait_for_wiring("路径 2")
                 self.assertEqual(open_wiring.call_args.args[0], "cable_loss_path2_no_driver")
             self.click("rejectWiring")
-            # 停止收尾现在全部在 worker 内执行，包含持久化安全路径复核；慢盘上
-            # 不能再用 GUI 同步收尾的 5 秒预算，等待的是真实终态而非固定睡眠。
-            self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=15000))
+            # 停止收尾全部在 worker 内执行，包含持久化安全路径复核与终态记账；
+            # 慢盘上不能沿用 GUI 同步收尾预算，等待真实终态而非固定睡眠。
+            self.assertTrue(
+                wait_for_quick(lambda: not controller.is_busy, timeout_ms=30000),
+                (controller.state.status, wizard.message, workspace.status.messages_list[-5:]),
+            )
             self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
             self.assertIs(run.run_repository.load_manifest(run.run_id).stages["cable_loss"].status,
                           StageStatus.CANCELLED)
@@ -1343,7 +1346,7 @@ class IndependentWizardTests(unittest.TestCase):
         return wiring
 
     def test_cable_wiring_cancel_and_close_during_path2_ignore_late_confirmation(self):
-        with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: None):
+        with patch("presentation.qt.measurement_worker_factories.simulation_sleep_fn", return_value=lambda _seconds: None):
             controller = self.enter_mock_measurement()
             self.click("viewCableDiagram")
             self.assertFalse(self.wait_for_wiring("连接图").confirmation)
@@ -1377,7 +1380,7 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
 
     def test_path2_arriving_during_close_confirmation_cannot_cover_exit(self):
-        with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: None):
+        with patch("presentation.qt.measurement_worker_factories.simulation_sleep_fn", return_value=lambda _seconds: None):
             controller = self.enter_mock_measurement()
             self.click("startCableLoss")
             wiring = self.wait_for_wiring("路径 1")
@@ -1393,7 +1396,7 @@ class IndependentWizardTests(unittest.TestCase):
             self.finish_measurement(controller)
 
     def test_exit_can_be_confirmed_while_new_path2_request_is_deferred(self):
-        with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: None):
+        with patch("presentation.qt.measurement_worker_factories.simulation_sleep_fn", return_value=lambda _seconds: None):
             controller = self.enter_mock_measurement()
             self.click("startCableLoss")
             wiring = self.wait_for_wiring("路径 1")
@@ -1420,7 +1423,7 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertTrue(wait_for_quick(lambda: not self.window.isVisible()))
 
     def test_cable_results_flush_to_four_curves_and_match_archived_simulation(self):
-        with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: None):
+        with patch("presentation.qt.measurement_worker_factories.simulation_sleep_fn", return_value=lambda _seconds: None):
             controller = self.enter_mock_measurement()
             self.click("startCableLoss")
             self.wait_for_wiring("路径 1")
@@ -1507,7 +1510,7 @@ class IndependentWizardTests(unittest.TestCase):
         self.app.processEvents()
 
     def test_driver_and_amplifier_use_archived_calibrations_and_project_results(self):
-        with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: None):
+        with patch("presentation.qt.measurement_worker_factories.simulation_sleep_fn", return_value=lambda _seconds: None):
             controller = self.enter_mock_measurement()
             workspace = self.wizard.workspace
             workspace.navigate("driver_mapping")
@@ -1843,7 +1846,7 @@ class IndependentWizardTests(unittest.TestCase):
             controller._state = ControllerState()
 
     def test_load_cable_result_preserves_selection_on_cancel_and_blocks_restart(self):
-        with patch("app.simulation_runtime.simulation_sleep_fn", return_value=lambda _seconds: None):
+        with patch("presentation.qt.measurement_worker_factories.simulation_sleep_fn", return_value=lambda _seconds: None):
             controller = self.enter_mock_measurement()
             result = self.run_cable_loss(controller)
             workspace = self.wizard.workspace

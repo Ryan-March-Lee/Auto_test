@@ -1,5 +1,6 @@
 import os
 import unittest
+from unittest.mock import Mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -73,10 +74,10 @@ class WorkerLifecycleCoordinatorTests(unittest.TestCase):
     def test_every_measurement_worker_inherits_signals_ownership(self):
         prepared_run = contract_run()
         workers = (
-            InstrumentWorker(prepared_run),
-            CableLossWorker(prepared_run=prepared_run),
-            DriverMappingWorker(prepared_run=prepared_run),
-            AmplifierWorker(prepared_run=prepared_run),
+            InstrumentWorker(prepared_run, connect_factory=Mock()),
+            CableLossWorker(prepared_run=prepared_run, measurement_factory=Mock()),
+            DriverMappingWorker(prepared_run=prepared_run, measurement_factory=Mock()),
+            AmplifierWorker(prepared_run=prepared_run, measurement_factory=Mock()),
         )
         for worker in workers:
             with self.subTest(worker=type(worker).__name__):

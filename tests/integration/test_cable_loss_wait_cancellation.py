@@ -163,7 +163,7 @@ class CableLossWaitCancellationTests(unittest.TestCase):
         cls.qt_app = QCoreApplication.instance() or QCoreApplication([])
 
     def test_stop_during_simulation_settle_wakes_worker_without_reading(self):
-        from app.simulation_runtime import simulation_sleep_fn
+        from application.measurements.timing import simulation_sleep_fn
 
         instrument = _Instrument()
         cleanup = _BlockingCleanup()

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from app.gui_runtime import (
+    GuiRunPreparation,
     _preflight_amplifier_inputs,
     _preflight_driver_mapping_inputs,
     connect_instruments,
@@ -25,6 +26,8 @@ from application.measurements import (
     AmplifierMeasurementUseCase,
     CableLossUseCase,
 )
+from application.dto.prepared_run import PreparedRun
+from application.ports.run_preparation import RunPreparationPort
 from application.ports.stage_result_repository import MeasurementStage
 from application.ports.measurement_session import (
     CleanupRecord,
@@ -43,6 +46,32 @@ from tests.contract_doubles import RecordingStageRecorder, loaded_stage_result
 
 
 
+
+
+class GuiRunPreparationTests(unittest.TestCase):
+    def test_adapter_satisfies_the_narrow_port_and_forwards_only_run_inputs(self):
+        paths = Mock()
+        adapter = GuiRunPreparation(paths=paths)
+        self.assertIsInstance(adapter, RunPreparationPort)
+        hardware = {"instruments": {}}
+        with patch("app.gui_runtime.prepare_configuration", return_value=Mock(spec=PreparedRun)) as prepare:
+            prepared = adapter.prepare("config.json", hardware_config=hardware, run_id="run-1")
+            self.assertIs(prepared, prepare.return_value)
+            prepare.assert_called_once_with(
+                "config.json", run_id="run-1", paths=paths, hardware_config=hardware
+            )
+        config_path = Path("source.json")
+        with patch("app.gui_runtime.load_prepared_run", return_value=Mock(spec=PreparedRun)) as load:
+            reopened = adapter.load("run-1", config_path=config_path)
+            self.assertIs(reopened, load.return_value)
+            load.assert_called_once_with("run-1", config_path=config_path, paths=paths)
+
+    def test_adapter_defaults_to_composition_owned_path_service(self):
+        adapter = GuiRunPreparation()
+        hardware = {"instruments": {}}
+        with patch("app.gui_runtime.prepare_configuration", return_value=Mock(spec=PreparedRun)) as prepare:
+            adapter.prepare("config.json", hardware_config=hardware)
+            self.assertIsNone(prepare.call_args.kwargs["paths"])
 
 
 FULLY_VALID_CONFIG = author_official_configuration({

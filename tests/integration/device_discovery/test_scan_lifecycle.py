@@ -452,7 +452,7 @@ class DiscoveryEnabledOfflineDefaultsTests(unittest.TestCase):
         self.addCleanup(network_probe.stop)
 
     def test_composition_factory_simulates_by_default_mode(self):
-        from presentation.qt.composition import build_device_scanner_factory
+        from app.qt_composition import build_device_scanner_factory
 
         scanner = build_device_scanner_factory(self.paths)(SCAN_MODE_SIMULATED)
         result = scanner.scan("192.168.1.200/30")
@@ -462,7 +462,7 @@ class DiscoveryEnabledOfflineDefaultsTests(unittest.TestCase):
 
     def test_default_factory_lists_every_registered_instrument_plus_one_unknown(self):
         """离线演示展示设备表里登记的全部仪器，并保留一台未登记设备。"""
-        from presentation.qt.composition import build_device_scanner_factory
+        from app.qt_composition import build_device_scanner_factory
 
         registered = InstrumentRegistry.load(self.paths.instruments_file)
         scanner = build_device_scanner_factory(self.paths)(SCAN_MODE_SIMULATED)

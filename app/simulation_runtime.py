@@ -19,23 +19,28 @@
 
 from __future__ import annotations
 
-import math
-import time
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any
 from uuid import uuid4
 
-from app.run_context import PreparedRun, create_prepared_run, environment_version
+from application.dto.prepared_run import PreparedRun
+from app.run_context import create_prepared_run, environment_version
 from application.dto.measurement_results import MeasurementType
 from application.dto.simulation_readings import SimulationReadings, SimulationReadingsError
+from application.dto.simulated_run import (
+    SimulatedRunAssembly,
+    SimulationDiscardOutcome,
+)
 from application.errors import ConfigurationError
 from application.inputs.simulation_readings import (
     LoadedSimulationReadings,
     load_simulation_readings,
+)
+from application.measurements.timing import (
+    require_simulation_time_scale,
+    simulation_sleep_fn,
 )
 from application.ports.gui_data_service import ResultQueryPort
 from application.ports.run_repository import RunRepositoryPort
@@ -82,49 +87,6 @@ SIMULATION_MEASUREMENT_TYPES = (
 )
 
 
-@dataclass(frozen=True)
-class SimulatedRunAssembly:
-    """一次成功的仿真运行装配结果；创建后不再被调用方改写。"""
-
-    prepared_run: PreparedRun
-    readings: Mapping[MeasurementType, SimulationReadings]
-    paths: PathService
-    run_repository: RunRepositoryPort
-    results: ResultQueryPort
-    marker: SimulationMarker
-    config_draft: Path
-    time_scale: float
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.prepared_run, PreparedRun):
-            raise TypeError(
-                "仿真运行装配必须携带 PreparedRun，"
-                f"收到 {type(self.prepared_run).__name__}"
-            )
-        if not isinstance(self.readings, Mapping):
-            raise TypeError("仿真运行装配的读数必须是按阶段索引的映射")
-        frozen: dict[MeasurementType, SimulationReadings] = {}
-        for key, value in self.readings.items():
-            measurement_type = (
-                key if isinstance(key, MeasurementType) else MeasurementType(key)
-            )
-            if not isinstance(value, SimulationReadings):
-                raise TypeError(
-                    f"阶段 {measurement_type.value} 的读数必须是 SimulationReadings"
-                )
-            if value.measurement_type is not measurement_type:
-                raise ValueError(
-                    "仿真运行装配把 "
-                    f"{value.measurement_type.value} 读数登记在 "
-                    f"{measurement_type.value} 阶段"
-                )
-            frozen[measurement_type] = value
-        object.__setattr__(self, "readings", MappingProxyType(frozen))
-        object.__setattr__(self, "paths", PathService(self.paths.root))
-        object.__setattr__(self, "config_draft", Path(self.config_draft))
-        object.__setattr__(self, "time_scale", _require_time_scale(self.time_scale))
-
-
 def prepare_simulated_run(
     candidate: Mapping[str, Any],
     match: Any,
@@ -150,7 +112,7 @@ def prepare_simulated_run(
             "prepare_simulated_run 的 paths 必须是 PathService，"
             f"收到 {type(paths).__name__}"
         )
-    scale = _require_time_scale(time_scale)
+    scale = require_simulation_time_scale(time_scale)
     loaded = _load_candidate_configuration(candidate)
     frequencies = _test_frequencies(loaded.configuration)
     readings = _load_readings(
@@ -198,41 +160,6 @@ def prepare_simulated_run(
         raise
 
 
-@dataclass(frozen=True)
-class SimulationDiscardOutcome:
-    """一次未提交仿真运行的补偿结果。
-
-    补偿是两条独立删除（运行目录、输入草稿），任一失败都让结果不可判定为“已清理”：
-    调用方必须据此进入人工清理，而不是只看到一条日志就继续下一次事务。``errors``
-    保留原始异常，供界面/诊断说明残留原因。
-    """
-
-    run_id: str
-    run_removed: bool
-    draft_removed: bool
-    errors: tuple[BaseException, ...] = ()
-
-    @property
-    def ok(self) -> bool:
-        """运行目录与输入草稿是否都已确认删除。"""
-        return self.run_removed and self.draft_removed
-
-    def describe(self) -> str:
-        """把清理结果与残留原因收敛成一段可展示文本。"""
-        if self.ok:
-            return f"仿真运行 {self.run_id} 已撤销"
-        residual = []
-        if not self.run_removed:
-            residual.append("运行目录")
-        if not self.draft_removed:
-            residual.append("输入草稿")
-        reasons = "；".join(str(error) for error in self.errors) or "未知原因"
-        return (
-            f"仿真运行 {self.run_id} 撤销未完成"
-            f"（残留: {'、'.join(residual)}）: {reasons}"
-        )
-
-
 def discard_simulated_run(
     assembly: SimulatedRunAssembly,
 ) -> SimulationDiscardOutcome:
@@ -262,40 +189,6 @@ def build_simulation_port(
 ) -> SimulationRunPort:
     """按冻结读数构造运行级端口；不读文件、不打开 VISA。"""
     return SimulationRunPort(readings)
-
-
-class _SimulationSleep:
-    """保留普通一参数调用，同时向测量服务提供可取消的倍率等待。"""
-
-    def __init__(self, scale: float) -> None:
-        self._scale = scale
-
-    def _delay(self, seconds: float) -> float:
-        try:
-            delay = float(seconds) / self._scale
-        except (TypeError, ValueError) as error:
-            raise ValueError(
-                f"sleep_fn 只接受数字时长，收到 {seconds!r}"
-            ) from error
-        return delay
-
-    def __call__(self, seconds: float) -> None:
-        delay = self._delay(seconds)
-        if delay > 0:
-            time.sleep(delay)
-
-    def wait_cancellable(self, seconds: float, token) -> None:
-        token.wait(self._delay(seconds))
-
-
-def simulation_sleep_fn(time_scale: float) -> Callable[[float], None]:
-    """返回按 ``time_scale`` 缩短休眠时长的 ``sleep_fn``。
-
-    只缩放休眠时长，不改变事件顺序、进度分母或结果计算。调用对象额外实现
-    ``wait_cancellable(seconds, token)``，让测量服务用同一令牌中断仿真等待；
-    ``time_scale <= 1`` 时保留真实时序（手动验收）。
-    """
-    return _SimulationSleep(_require_time_scale(time_scale))
 
 
 # -- 配置与读数 -------------------------------------------------------------
@@ -557,17 +450,6 @@ def _discard_draft(path: Path) -> BaseException | None:
         logger.warning("无法删除仿真输入草稿 %s: %s", path, error)
         return error
     return None
-
-
-def _require_time_scale(value: Any) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(
-            f"time_scale 必须是数字，收到 {type(value).__name__}"
-        )
-    number = float(value)
-    if not math.isfinite(number) or number <= 0:
-        raise ValueError(f"time_scale 必须是有限正数，收到 {value!r}")
-    return number
 
 
 __all__ = [

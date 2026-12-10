@@ -96,7 +96,7 @@ class OfflineCompletionTests(unittest.TestCase):
             for node in ast.walk(ast.parse(gui_source))
             if isinstance(node, ast.ImportFrom)
         }
-        # 步骤 10：主窗口不再导入任何 worker；仪器连接 worker 归运行协调器。
+        # 步骤 10 / PG-04 C4：窗口与协调器都不导入 worker；构造由 app 组合根注入。
         self.assertNotIn("presentation.qt.workers", imported_modules)
 
         coordinator_source = (
@@ -107,8 +107,22 @@ class OfflineCompletionTests(unittest.TestCase):
             for node in ast.walk(ast.parse(coordinator_source))
             if isinstance(node, ast.ImportFrom)
         }
+        self.assertNotIn("workers", coordinator_imports)
         self.assertEqual(
-            coordinator_imports["workers"],
+            coordinator_imports["coordinator_factories"],
+            {"CoordinatorFactories"},
+        )
+        composition_source = (
+            project_root / "app" / "qt_composition.py"
+        ).read_text(encoding="utf-8-sig")
+        composition_tree = ast.parse(composition_source)
+        composition_imports = {
+            node.module: {alias.name for alias in node.names}
+            for node in ast.walk(composition_tree)
+            if isinstance(node, ast.ImportFrom)
+        }
+        self.assertEqual(
+            composition_imports["presentation.qt.workers"],
             {"InstrumentWorker", "InstrumentRecoveryWorker"},
         )
 

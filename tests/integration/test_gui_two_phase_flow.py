@@ -547,6 +547,9 @@ class ApplicationCoordinatorRunLifecycleTests(unittest.TestCase):
             "controller": MagicMock(),
             "config_path": Path("global-config.json"),
         }
+        from tests.support.qt_runtime_factories import coordinator_factory_kwargs
+
+        kwargs.update(coordinator_factory_kwargs())
         kwargs.update(overrides)
         return ApplicationCoordinator(**kwargs)
 
@@ -602,7 +605,7 @@ class ApplicationCoordinatorRunLifecycleTests(unittest.TestCase):
 
         prepared = _resolvable_contract_run()
         with patch(
-            "presentation.qt.application_coordinator.prepare_configuration",
+            "app.gui_runtime.prepare_configuration",
             return_value=prepared,
         ) as create:
             started = coordinator.finalize_configuration()
@@ -629,7 +632,7 @@ class ApplicationCoordinatorRunLifecycleTests(unittest.TestCase):
         coordinator.test_config_page = page
 
         with patch(
-            "presentation.qt.application_coordinator.prepare_configuration"
+            "app.gui_runtime.prepare_configuration"
         ) as create:
             self.assertFalse(coordinator.finalize_configuration())
 
@@ -648,7 +651,7 @@ class ApplicationCoordinatorRunLifecycleTests(unittest.TestCase):
 
         prepared = _resolvable_contract_run()
         with patch(
-            "presentation.qt.application_coordinator.prepare_configuration",
+            "app.gui_runtime.prepare_configuration",
             return_value=prepared,
         ):
             self.assertIs(coordinator.prepare_pending_run(), prepared)
@@ -667,7 +670,7 @@ class ApplicationCoordinatorRunLifecycleTests(unittest.TestCase):
 
         prepared = _resolvable_contract_run()
         with patch(
-            "presentation.qt.application_coordinator.prepare_configuration",
+            "app.gui_runtime.prepare_configuration",
             return_value=prepared,
         ):
             result = coordinator.prepare_pending_run()
@@ -695,7 +698,7 @@ class ApplicationCoordinatorRunLifecycleTests(unittest.TestCase):
         coordinator.last_save_error = RuntimeError("配置保存失败：磁盘已满")
 
         with patch(
-            "presentation.qt.application_coordinator.prepare_configuration"
+            "app.gui_runtime.prepare_configuration"
         ) as create:
             result = coordinator.finalize_configuration()
 
@@ -722,7 +725,7 @@ class ApplicationCoordinatorRunLifecycleTests(unittest.TestCase):
         coordinator.save_configuration = MagicMock(return_value=True)
 
         with patch(
-            "presentation.qt.application_coordinator.prepare_configuration",
+            "app.gui_runtime.prepare_configuration",
             side_effect=RuntimeError("创建运行失败：磁盘已满"),
         ):
             result = coordinator.finalize_configuration()
@@ -789,13 +792,13 @@ class ApplicationCoordinatorRunLifecycleTests(unittest.TestCase):
             with self.subTest(case=label):
                 log = MagicMock()
                 warn = MagicMock()
-                coordinator = self._coordinator(log=log, warn=warn)
+                worker = MagicMock()
+                coordinator = self._coordinator(
+                    log=log, warn=warn, instrument_worker_factory=worker
+                )
                 coordinator.prepared_run = _broken_contract_run(value)
 
-                with patch(
-                    "presentation.qt.application_coordinator.InstrumentWorker"
-                ) as worker:
-                    started = coordinator.connect_instruments()
+                started = coordinator.connect_instruments()
 
                 # 不得构造 InstrumentWorker，也不得留下工作线程引用。
                 self.assertFalse(started)
@@ -883,7 +886,7 @@ class ApplicationCoordinatorRunLifecycleTests(unittest.TestCase):
              "hardware_config": {"test_frequencies": [2.4]}},
         )()
         with patch(
-            "presentation.qt.application_coordinator.load_prepared_run",
+            "app.gui_runtime.load_prepared_run",
             return_value=prepared,
         ):
             result = coordinator.load_prepared_run(RUN_ID)
@@ -917,7 +920,7 @@ class ApplicationCoordinatorRunLifecycleTests(unittest.TestCase):
              "hardware_config": {"test_frequencies": [2.4]}},
         )()
         with patch(
-            "presentation.qt.application_coordinator.load_prepared_run",
+            "app.gui_runtime.load_prepared_run",
             return_value=prepared,
         ):
             result = coordinator.load_prepared_run(RUN_ID)

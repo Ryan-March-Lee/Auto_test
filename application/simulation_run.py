@@ -1,6 +1,6 @@
 """仿真运行标记：唯一判据，供运行装配、连接守卫与加载守卫共用。
 
-仿真运行与正式运行共用 :class:`app.run_context.PreparedRun`、阶段记录与归档，
+仿真运行与正式运行共用 :class:`application.dto.prepared_run.PreparedRun`、阶段记录与归档，
 唯一区别是端口读数来自冻结的 ``readings.json``。因此“这次运行是仿真运行”不能靠
 进程内布尔值或目录名猜测，必须能从运行目录本身证明：
 

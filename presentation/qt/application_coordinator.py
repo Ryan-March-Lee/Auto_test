@@ -22,12 +22,17 @@ from __future__ import annotations
 import copy
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Protocol, runtime_checkable
+from typing import (
+    Any,
+    Callable,
+    Iterable,
+    Mapping,
+    Protocol,
+    runtime_checkable,
+)
 
 from PySide6.QtCore import QObject
 
-from app.gui_runtime import load_prepared_run, prepare_configuration
-from app.simulation_runtime import discard_simulated_run, prepare_simulated_run
 from application.configuration_authoring import (
     ConfigurationAuthoringService,
     ConfigurationEditingDocument,
@@ -35,6 +40,7 @@ from application.configuration_authoring import (
 from application.gui_data_service import GuiDataService
 from application.dto.configuration_snapshots import validate_configuration_name
 from application.dto.measurement_results import MeasurementType
+from application.dto.prepared_run import PreparedRun
 from application.errors import ConfigurationError
 from application.inputs.mock_scenario import load_mock_scenario
 from application.mock_configuration_matcher import (
@@ -46,6 +52,7 @@ from application.ports.configuration_snapshots import (
     ConfigurationSnapshot,
     ConfigurationSnapshotRepository,
 )
+from application.ports.stage_result_adoption import ExternalStageResultAdoptionPort
 from application.run_service import (
     RunNotDiscardable,
     RunNotResumable,
@@ -55,20 +62,14 @@ from application.run_stages import stage_start_block_reason
 from domain.run.models import TERMINAL_RUN_STATUSES
 from domain.run.models import normalize_artifact_path
 
-from .composition import (
-    build_configuration_template_loader,
-    build_gui_data_service,
-    default_paths,
-)
+from .coordinator_factories import CoordinatorFactories
 from .config_projection import ConfigBackfillError
 from .configuration_editor import ConfigurationEditor, apply_config_to_pages
 from .measurement_controller import MeasurementController
 from .measurement_state import MeasurementKind, MeasurementStatus
-from .measurement_worker_factories import build_measurement_worker_factories
 from .realtime_buffer import RealtimeMeasurementBuffer
 from .simulated_run import SimulatedRunContext
 from .worker_lifecycle import WorkerLifecycleCoordinator
-from .workers import InstrumentRecoveryWorker, InstrumentWorker
 
 _MEASUREMENT_KINDS = frozenset(
     {
@@ -285,29 +286,39 @@ class ApplicationCoordinator:
         log: Callable[[str], Any],
         warn: Callable[[str, str], Any],
         error: Callable[[str], Any],
+        factories: CoordinatorFactories,
+        instrument_worker_factory: Callable[[Any], Any],
+        instrument_recovery_worker_factory: Callable[[Any], Any],
         paths: Any | None = None,
         config_path: Any = None,
-        gui_data_service: GuiDataService | None = None,
+        gui_data_service: GuiDataService,
         configuration_snapshots: ConfigurationSnapshotRepository | None = None,
+        stage_result_adoption_factory: Callable[[Any], ExternalStageResultAdoptionPort] | None = None,
         controller: MeasurementController | None = None,
-        instrument_worker_factory: Callable[[Any], Any] = InstrumentWorker,
-        instrument_recovery_worker_factory: Callable[[Any], Any] = InstrumentRecoveryWorker,
         configuration_template: Callable[[], Mapping[str, Any]] | None = None,
         mock_paths: Any | None = None,
     ) -> None:
         for name, callback in (("log", log), ("warn", warn), ("error", error)):
             if not callable(callback):
                 raise TypeError(f"{name} 必须是可调用对象")
-        self.paths = paths or default_paths()
+        if not isinstance(factories, CoordinatorFactories):
+            raise TypeError("协调器必须显式注入 CoordinatorFactories")
+        if not callable(instrument_worker_factory) or not callable(instrument_recovery_worker_factory):
+            raise TypeError("连接与恢复 worker 工厂必须显式注入")
+        if gui_data_service is None:
+            raise TypeError("协调器必须显式注入 GUI 数据服务")
+        if config_path is None and paths is None:
+            raise TypeError("协调器必须显式注入配置路径或路径服务")
+        self._factories = factories
+        self.paths = paths
         self.config_path = Path(config_path or self.paths.config_file)
-        self.gui_data_service: GuiDataService = gui_data_service or build_gui_data_service(
-            self.paths, config_path=self.config_path
-        )
+        self.gui_data_service: GuiDataService = gui_data_service
         # 命名配置快照是独立持久化能力；组合根注入，协调器不直接依赖文件系统实现。
         self.configuration_snapshots = configuration_snapshots
+        self._stage_result_adoption_factory = stage_result_adoption_factory
         self._simulated_run: SimulatedRunContext | None = None
         self.controller: MeasurementController = controller or MeasurementController(
-            build_measurement_worker_factories(
+            factories.measurement_workers(
                 simulated_context_provider=self.current_simulated_run
             ),
             self.measurement_config_path,
@@ -332,13 +343,8 @@ class ApplicationCoordinator:
         self._instrument_worker_factory = instrument_worker_factory
         self._instrument_recovery_worker_factory = instrument_recovery_worker_factory
         # 首次启动的模板读取器由组合根注入：协调器不 import 基础设施，也不自己
-        # 打开 JSON 文件。装配根没有注入数据服务时（正常 GUI 进程），模板读取器
-        # 与数据服务一起由同一个 composition 入口创建。
+        # 打开 JSON 文件；缺少模板读取器时保留原有的“无模板可用”行为。
         self._configuration_template = configuration_template
-        if self._configuration_template is None and gui_data_service is None:
-            self._configuration_template = build_configuration_template_loader(
-                self.paths
-            )
         # Mock 场景与正式结果的只读路径服务只由组合根注入；协调器只按测量类型
         # 取路径，不 import 基础设施，也不把“是否装配数据服务”当作路径开关。
         self._mock_paths = mock_paths
@@ -579,15 +585,18 @@ class ApplicationCoordinator:
         # 已结束运行仍可浏览/预览结果，但不能在终态 manifest 中新增阶段记录。
         if manifest.status in TERMINAL_RUN_STATUSES:
             return None
-        from app.gui_runtime import adopt_external_stage_result
-
-        return adopt_external_stage_result(
+        factory = self._stage_result_adoption_factory
+        if factory is None:
+            raise RuntimeError("未注入外部阶段结果采用端口，不能修改运行阶段记录")
+        # 结果目录随当前会话作用域变化（正式 / 仿真）；每次采用都按同一作用域装配端口，
+        # 不能把启动时的真实结果目录固化进协调器。
+        adopter = factory(self.current_result_paths())
+        return adopter.adopt(
             self.prepared_run,
             stage,
             path,
             digest=digest,
             consumer=consumer,
-            paths=self.current_result_paths(),
         )
 
     def measurement_stage_start_reason(self, stage: str) -> str | None:
@@ -1229,7 +1238,7 @@ class ApplicationCoordinator:
             match = MockConfigurationMatcher(scenarios).match(
                 snapshot_name, candidate
             )
-            assembly = prepare_simulated_run(
+            assembly = self._factories.simulation_preparation.prepare(
                 candidate,
                 match,
                 mock_paths=self._mock_paths,
@@ -1255,14 +1264,7 @@ class ApplicationCoordinator:
         if assembly is None or candidate is None:
             self._log("仿真运行装配结果缺失；未提交")
             return False
-        try:
-            context = SimulatedRunContext.from_assembly(assembly)
-        except (ConfigurationError, OSError, RuntimeError, TypeError, ValueError) as failure:
-            if not self._discard_simulated_assembly(assembly):
-                self._enter_manual_cleanup("仿真运行上下文不可用且清理未完成")
-            self._log(f"构建仿真运行上下文失败: {failure}")
-            self._warn("无法进入仿真运行", f"仿真端口不可用: {failure}")
-            return False
+        # 快照必须先于端口创建：状态不可记录时还没有资源需要接管或关闭。
         try:
             snapshot = self._capture_simulated_commit_state()
         except (AttributeError, RuntimeError, TypeError, ValueError) as failure:
@@ -1270,6 +1272,16 @@ class ApplicationCoordinator:
                 self._enter_manual_cleanup("仿真运行提交前快照失败且清理未完成")
             self._log(f"记录仿真运行提交前状态失败: {failure}")
             self._warn("无法进入仿真运行", f"提交前状态不可记录: {failure}")
+            return False
+        try:
+            context = SimulatedRunContext.from_assembly(
+                assembly, port_factory=self._factories.simulation_port
+            )
+        except (ConfigurationError, OSError, RuntimeError, TypeError, ValueError) as failure:
+            if not self._discard_simulated_assembly(assembly):
+                self._enter_manual_cleanup("仿真运行上下文不可用且清理未完成")
+            self._log(f"构建仿真运行上下文失败: {failure}")
+            self._warn("无法进入仿真运行", f"仿真端口不可用: {failure}")
             return False
         if not self.accept_instrument_controller(context.port):
             discarded = self._discard_simulated_assembly(assembly)
@@ -1414,7 +1426,7 @@ class ApplicationCoordinator:
         “本次只是没进入”。补偿异常只记录，不覆盖最初的装配/提交失败。
         """
         try:
-            outcome = discard_simulated_run(assembly)
+            outcome = self._factories.simulation_discard.discard(assembly)
         except (ConfigurationError, OSError, RuntimeError, TypeError, ValueError) as failure:
             self._log(f"撤销仿真运行失败: {failure}")
             self._warn(
@@ -1526,9 +1538,8 @@ class ApplicationCoordinator:
             )
             return reusable, False
         try:
-            pending = prepare_configuration(
+            pending: PreparedRun = self._factories.run_preparation.prepare(
                 str(self.config_path),
-                paths=self.paths,
                 # 运行上下文必须是冻结快照：保存后界面继续编辑时不共享同一份嵌套字典。
                 hardware_config=copy.deepcopy(self.config),
             )
@@ -1783,7 +1794,7 @@ class ApplicationCoordinator:
             )
         discard_unstarted_run(run_repository, run_id)
 
-    def load_prepared_run(self, run_id: str):
+    def load_prepared_run(self, run_id: str) -> PreparedRun | None:
         """配置阶段：重新打开已有执行会话，不依赖 GUI 内存中的配置。"""
         if self._simulated_run is not None:
             message = (
@@ -1795,8 +1806,8 @@ class ApplicationCoordinator:
         if self._refuse_while_measuring("重新打开执行会话失败"):
             return None
         try:
-            prepared = load_prepared_run(
-                run_id, config_path=Path(self.config_path), paths=self.paths
+            prepared = self._factories.run_preparation.load(
+                run_id, config_path=Path(self.config_path)
             )
         except Exception as failure:  # noqa: BLE001 - 加载失败必须留在界面，当前运行不变
             self._log(f"重新打开执行会话失败: {failure}")

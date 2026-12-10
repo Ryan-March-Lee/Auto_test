@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 from application.ports.configuration_snapshots import ConfigurationSaveOutcome
 from presentation.qt.application_coordinator import ApplicationCoordinator
 from presentation.qt.config_form_state import ConfigFormState
+from tests.support.runtime_factories import coordinator_factory_kwargs
 
 
 class FakeTextWidget:
@@ -120,6 +121,7 @@ def _coordinator(*, config=None, service=None, widgets=None, log=None, warn=None
         controller=MagicMock(),
         config_path=Path("config.json"),
         configuration_template=configuration_template,
+        **coordinator_factory_kwargs(),
     )
     if config is not None:
         coordinator.config = config

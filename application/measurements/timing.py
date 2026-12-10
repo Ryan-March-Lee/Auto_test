@@ -13,7 +13,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import math
+import time
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from domain.configuration.models import (
@@ -35,6 +37,8 @@ __all__ = [
     "SETTLE_DELAY_KEY",
     "settle_delay_from_config",
     "settle_delay_seconds",
+    "simulation_sleep_fn",
+    "require_simulation_time_scale",
 ]
 
 #: 线损是无源链路、源功率固定 0 dBm，只需要信号源与频谱仪轨迹稳定。
@@ -92,3 +96,50 @@ def _check(value: Any, *, stage: str, source: str) -> float:
         return validate_settle_delay_seconds(value)
     except ValueError as error:
         raise ValueError(f"{stage} 的稳定时间（{source}）{error}") from error
+
+
+class _SimulationSleep:
+    """保留普通一参数调用，同时向测量服务提供可取消的倍率等待。"""
+
+    def __init__(self, scale: float) -> None:
+        self._scale = scale
+
+    def _delay(self, seconds: float) -> float:
+        try:
+            delay = float(seconds) / self._scale
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                f"sleep_fn 只接受数字时长，收到 {seconds!r}"
+            ) from error
+        return delay
+
+    def __call__(self, seconds: float) -> None:
+        delay = self._delay(seconds)
+        if delay > 0:
+            time.sleep(delay)
+
+    def wait_cancellable(self, seconds: float, token) -> None:
+        token.wait(self._delay(seconds))
+
+
+def require_simulation_time_scale(value: Any) -> float:
+    """校验仿真快放倍率；布尔值、非有限数和非正数均拒绝。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(
+            f"time_scale 必须是数字，收到 {type(value).__name__}"
+        )
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise ValueError(f"time_scale 必须是有限正数，收到 {value!r}")
+    return number
+
+
+def simulation_sleep_fn(time_scale: float) -> Callable[[float], None]:
+    """返回按 ``time_scale`` 缩短休眠时长的 ``sleep_fn``。
+
+    只缩放休眠时长，不改变事件顺序、进度分母或结果计算。调用对象额外实现
+    ``wait_cancellable(seconds, token)``，让测量服务用同一令牌中断仿真等待；
+    ``time_scale == 1`` 时保留真实时序（手动验收），合法的 ``0 < scale < 1``
+    会按比例放慢等待。
+    """
+    return _SimulationSleep(require_simulation_time_scale(time_scale))

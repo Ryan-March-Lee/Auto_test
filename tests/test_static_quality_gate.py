@@ -75,7 +75,6 @@ BROAD_CATCH_BASELINE = {
     # 边界翻译 / 尽力记录（装配与运行记录）
     "app/gui_runtime.py": (
         "_close_owned_measurement_port#1",
-        "_ensure_domain_snapshot_is_intact#1",
         "create_cable_loss_measurement#1",
         "create_driver_mapping_measurement#1",
         "create_amplifier_measurement#1",
@@ -125,6 +124,7 @@ BROAD_CATCH_BASELINE = {
     "application/run_service.py": (
         "create_run_snapshot#1",
         "_discard_created_run#1",
+        "ensure_domain_snapshot_is_intact#1",
     ),
     "application/run_stages.py": (
         "RunStageRecorder.complete#1",
@@ -271,7 +271,7 @@ BROAD_CATCH_BASELINE = {
         "main#2",
     ),
     # GUI 启动恢复是尽力边界：失败必须带上下文记录且不阻断配置编辑器启动。
-    "presentation/qt/composition.py": (
+    "app/qt_composition.py": (
         "build_gui_data_service#1",
     ),
 }

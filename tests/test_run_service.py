@@ -8,8 +8,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+from app.run_context import PreparedRun as LegacyPreparedRun
 from app.run_context import create_prepared_run, load_prepared_run
 from application.dto.amplifier_inputs import DrainChannel, PowerPlan, SupplyChannel
+from application.dto.prepared_run import PreparedRun
 from application.ports.config_repository import ConfigurationLoadResult
 from application.run_service import (
     RunNotDiscardable,
@@ -1068,6 +1070,27 @@ class DiscardUnstartedRunTests(unittest.TestCase):
 
 
 class CreatePreparedRunTests(unittest.TestCase):
+    def test_prepared_run_has_one_definition_and_legacy_reexport(self):
+        from dataclasses import FrozenInstanceError
+
+        self.assertIs(LegacyPreparedRun, PreparedRun)
+        with tempfile.TemporaryDirectory() as directory:
+            repository = RunRepository(Path(directory) / "runs")
+            prepared = create_prepared_run(
+                _loaded(_valid_configuration()),
+                run_id=RUN_ID,
+                run_repository=repository,
+                hardware_config=_gui_config(),
+            )
+            self.assertIs(type(prepared), PreparedRun)
+            self.assertEqual(prepared.frozen_config_path, prepared.run_directory / "config.json")
+            self.assertEqual(
+                prepared.hardware_connection_path(),
+                prepared.run_directory / HARDWARE_CONFIG_INPUT_PATH,
+            )
+            with self.assertRaises(FrozenInstanceError):
+                prepared.run_id = "changed"  # type: ignore[misc]
+
     def test_create_prepared_run_carries_the_new_run_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             repository = RunRepository(Path(directory) / "runs")

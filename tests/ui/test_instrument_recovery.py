@@ -5,6 +5,7 @@ from unittest.mock import Mock
 from presentation.qt.application_coordinator import ApplicationCoordinator, RunFlowState
 from presentation.qt.workers import InstrumentRecoveryWorker
 from tests.contract_doubles import contract_run
+from tests.support.runtime_factories import coordinator_factory_kwargs
 
 
 class _Signal:
@@ -134,7 +135,9 @@ class InstrumentRecoveryCoordinatorTests(unittest.TestCase):
             log=lambda _message: None,
             warn=lambda _title, _message: None,
             error=lambda _message: None,
-            instrument_recovery_worker_factory=lambda _run: worker,
+            **coordinator_factory_kwargs(
+                instrument_recovery_worker_factory=lambda _run: worker,
+            ),
         )
         coordinator.prepared_run = object()
         coordinator._state = RunFlowState.MANUAL_CLEANUP_REQUIRED

@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any, Callable
 
 from PySide6.QtCore import QSignalBlocker, Qt
@@ -26,22 +25,12 @@ from PySide6.QtWidgets import (
 
 from application.ports.configuration_snapshots import ConfigurationSnapshot
 
+from .snapshot_display import format_saved_at
 from .theme import set_button_variant
 
 _COLUMNS = ("配置名称", "保存时间")
 
 __all__ = ["ConfigurationSnapshotDialog"]
-
-
-def _format_saved_at(value: str) -> str:
-    """把快照元数据里的 UTC ISO 时间显示成本地时间；解析失败时保留原文。"""
-    try:
-        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        return str(value)
-    if moment.tzinfo is None:
-        return moment.strftime("%Y-%m-%d %H:%M:%S")
-    return moment.astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _set_cell(table: QTableWidget, row: int, column: int, text: Any) -> None:
@@ -150,7 +139,7 @@ class ConfigurationSnapshotDialog(QDialog):
                 saved_at = (
                     "项目内置模板"
                     if snapshot.is_template
-                    else _format_saved_at(snapshot.saved_at)
+                    else format_saved_at(snapshot.saved_at)
                 )
                 _set_cell(self.table, index, 1, saved_at)
         self.empty_hint.setText(

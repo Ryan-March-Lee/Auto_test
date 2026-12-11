@@ -8,7 +8,6 @@ from PySide6.QtCore import QObject, Property, Signal, Slot
 
 from ..measurement_state import MeasurementStatus
 from ..measurement_stage import MEASUREMENT_STAGES
-from ..measurement_workspace import mode_text
 from ..stage_result_selection import (
     backfill_simulated_calibration,
     load_amplifier_cable_loss,
@@ -16,7 +15,7 @@ from ..stage_result_selection import (
     load_cable_loss_result,
     load_driver_mapping_cable_loss,
 )
-from ..workspace_state import WorkspaceRunState
+from ..workspace_state import WorkspaceRunState, mode_text
 from .history_session import HistorySession
 from .measurement_session import AmplifierSession, CableLossSession, DriverMappingSession
 from .stage_result_picker import PickerAdapter

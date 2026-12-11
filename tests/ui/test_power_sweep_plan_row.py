@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication, QLabel
 
-from presentation.qt.config_page_widgets import POWER_RANGE_DBM, POWER_STEP_RANGE_DB
+from presentation.qt.configuration_fields import POWER_RANGE_DBM, POWER_STEP_RANGE_DB
 from presentation.qt.power_sweep_plan_row import PowerSweepPlanRow
 
 

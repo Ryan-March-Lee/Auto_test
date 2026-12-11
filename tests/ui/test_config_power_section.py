@@ -18,7 +18,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
-from presentation.qt import config_power_section as section
+from presentation.qt import power_form_state as state
 from presentation.qt.config_power_section import PowerFormSection
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -27,6 +27,7 @@ POWER_PAGE_SOURCE = (
     PROJECT_ROOT / "presentation" / "qt" / "power_configuration_page.py"
 )
 SECTION_SOURCE = PROJECT_ROOT / "presentation" / "qt" / "config_power_section.py"
+STATE_SOURCE = PROJECT_ROOT / "presentation" / "qt" / "power_form_state.py"
 CARD_SOURCE = PROJECT_ROOT / "presentation" / "qt" / "power_card.py"
 WALL_SOURCE = PROJECT_ROOT / "presentation" / "qt" / "power_card_wall.py"
 
@@ -95,7 +96,7 @@ class PowerSectionInputContractTests(unittest.TestCase):
     """页面交给构建模块的输入是显式声明的类型，不是随手拼的字典。"""
 
     def test_the_page_inputs_are_declared_types(self):
-        tree = ast.parse(SECTION_SOURCE.read_text(encoding="utf-8"))
+        tree = ast.parse(STATE_SOURCE.read_text(encoding="utf-8"))
         annotated = _annotated_parameters(tree)
         exports = _declared_exports(tree)
 
@@ -110,7 +111,7 @@ class PowerSectionInputContractTests(unittest.TestCase):
                     f"{parameter} 应标注为 {alias}：输入结构是模块契约的一部分",
                 )
                 self.assertIn(alias, exports, f"{alias} 应在 __all__ 内")
-                self.assertTrue(hasattr(section, alias), f"{alias} 应可在运行时取到")
+                self.assertTrue(hasattr(state, alias), f"{alias} 应可在运行时取到")
 
     def test_the_page_side_producers_use_the_same_types(self):
         """独立电源页读出的页面状态也按同一份类型声明，契约两端对齐。"""
@@ -233,6 +234,17 @@ class PowerSectionOwnershipTests(unittest.TestCase):
             "spin_value",
         ):
             self.assertNotIn(removed, names, f"{removed} 已随「电源详细配置」删除")
+
+    def test_section_module_only_keeps_the_widget_container(self):
+        """计划状态已迁出，本模块只剩把共享状态挂进控件树的 QWidget 容器。"""
+        tree = ast.parse(SECTION_SOURCE.read_text(encoding="utf-8"))
+        self.assertEqual(_defined_names(SECTION_SOURCE), {"PowerFormSection"})
+        self.assertEqual(_declared_exports(tree), {"PowerFormSection"})
+        self.assertTrue(
+            {"PowerPlanState", "PowerFormState", "_PowerFormState"}
+            <= _defined_names(STATE_SOURCE),
+            "计划与漏极状态应由 power_form_state 提供",
+        )
 
     def test_channel_inputs_live_on_the_card(self):
         card_names = _defined_names(CARD_SOURCE)

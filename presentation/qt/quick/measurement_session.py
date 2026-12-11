@@ -12,10 +12,10 @@ from domain.measurement.values import Frequency
 
 from ..archival_page import ArchivalPageMixin
 from ..cable_loss_projection import CABLE_LABELS, CableLossProjection, cable_loss_rows
-from ..connection_dialog import cable_loss_path2_diagram_type
+from ..connection_diagram_model import cable_loss_path2_diagram_type
 from ..history_view_model import result_plot_series
-from ..load_data_dialog import LoadTarget, load_tooltip, selection_source_text
-from ..measurement_console import (
+from ..load_target_model import LoadTarget, load_tooltip, selection_source_text
+from ..measurement_console_model import (
     CheckState,
     ConsoleCheck,
     archive_check,

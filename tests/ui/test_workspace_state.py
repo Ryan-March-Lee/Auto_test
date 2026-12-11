@@ -1,8 +1,9 @@
-"""阶段运行状态模型的契约。
+"""阶段运行状态与模式文案模型的契约。
 
-这里不构造 Qt 控件：``WorkspaceRunState`` 是纯 Python，只把
-``ControllerState`` 的 ``kind`` / ``status`` 折叠成阶段条的 ``StageState``。真实窗口
-的信号接线在 ``tests/integration/test_main_window_flow.py``。
+这里不构造 Qt 控件：``WorkspaceRunState`` 与 ``mode_text`` 都是纯 Python，
+``WorkspaceRunState`` 只把 ``ControllerState`` 的 ``kind`` / ``status`` 折叠成阶段条的
+``StageState``，``mode_text`` 只把驱放模式与仿真事实折成共用文案。真实窗口的信号接线
+在 ``tests/integration/test_main_window_flow.py``。
 
 锁定的行为：
 
@@ -10,7 +11,8 @@
 - ``PREPARING`` / ``RUNNING`` / ``WAITING_FOR_CONTINUE`` / ``STOPPING`` 都显示进行中；
 - 完成、失败、取消/急停分别落到完成、失败、已停止；
 - 终态在 run 重置前保持不变，只有同一阶段重新开始才回到进行中；
-- 换 run（或回到欢迎页）时全部回到未开始，并记录新的 run 标识。
+- 换 run（或回到欢迎页）时全部回到未开始，并记录新的 run 标识；
+- 模式文案对未选模式、两种驱放和仿真各有唯一结果，非 bool 输入被拒绝。
 """
 
 import unittest
@@ -27,7 +29,7 @@ from presentation.qt.measurement_state import (
     MeasurementStatus,
     MeasurementViewState,
 )
-from presentation.qt.workspace_state import WorkspaceRunState
+from presentation.qt.workspace_state import WorkspaceRunState, mode_text
 
 
 def _view_state(kind, status):
@@ -313,6 +315,27 @@ class WorkspaceRunStateTests(unittest.TestCase):
             ),
             {"amplifier": StageState.ACTIVE},
         )
+
+
+class ModeTextTests(unittest.TestCase):
+    """驱动模式文案只有一份来源：状态簇与徽标不再各写一套字面量。"""
+
+    def test_driver_mode_maps_to_the_shared_text(self):
+        self.assertEqual(mode_text(True), "有驱放测试")
+        self.assertEqual(mode_text(False), "无驱放测试")
+
+    def test_unselected_mode_is_explicit(self):
+        self.assertEqual(mode_text(None), "未选择测试模式")
+
+    def test_simulation_mode_has_its_own_label(self):
+        self.assertEqual(mode_text(True, simulation=True), "仿真运行")
+        self.assertEqual(mode_text(None, simulation=True), "仿真运行")
+
+    def test_non_boolean_driver_mode_is_rejected(self):
+        for value in (1, "有驱放", object()):
+            with self.subTest(value=value):
+                with self.assertRaises(TypeError):
+                    mode_text(value)
 
 
 class SimpleState:

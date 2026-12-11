@@ -9,7 +9,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, QObject
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QWidget
 
 from presentation.qt.amplifier_page import AmplifierPage
-from presentation.qt.measurement_console import CheckState
+from presentation.qt.measurement_console_model import CheckState
 from presentation.qt.measurement_controller_contract import MeasurementCommand
 from presentation.qt.measurement_controls import MeasurementAction
 from presentation.qt.measurement_state import MeasurementKind, MeasurementStatus

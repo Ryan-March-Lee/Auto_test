@@ -9,9 +9,10 @@ from application.dto.amplifier_inputs import MAX_INTER_CHANNEL_DELAY_S
 
 from ..config_form_adapter import ConfigurationFormAdapter
 from ..config_form_bindings import bound_power_supply_entries, effective_device_bindings
-from ..config_power_section import POWER_SUPPLY_CHANNELS, PowerFormState
+from ..config_power_assignments import POWER_SUPPLY_CHANNELS
 from ..config_projection import ConfigBackfillError, projected_driver_mode
-from ..power_card import VALUE_LIMITS
+from ..power_card_model import VALUE_LIMITS
+from ..power_form_state import PowerFormState
 from ..rack_layout import normalize_rack_slots
 from .edit_fields import CheckField, NumberField
 

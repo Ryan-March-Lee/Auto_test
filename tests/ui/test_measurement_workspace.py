@@ -25,10 +25,7 @@ from presentation.qt.measurement_stage import (  # noqa: E402
     StageDescriptor,
     StageState,
 )
-from presentation.qt.measurement_workspace import (  # noqa: E402
-    MeasurementWorkspace,
-    mode_text,
-)
+from presentation.qt.measurement_workspace import MeasurementWorkspace  # noqa: E402
 from presentation.qt.motion import RevealDirection, SlideFadeEffect  # noqa: E402
 from presentation.qt.quick.stage_rail import QuickStageRail  # noqa: E402
 from presentation.qt.stage_summary import (  # noqa: E402
@@ -338,26 +335,6 @@ class RightStatusAreaTests(_WorkspaceTestCase):
             layout.indexOf(hint), layout.indexOf(self.workspace.configuration_btn)
         )
         self.assertTrue(badge.isVisible())
-
-
-
-
-
-
-class ModeTextTests(unittest.TestCase):
-    """驱动模式文案只有一份来源：页头与徽标不再各写一套字面量。"""
-
-    def test_driver_mode_maps_to_the_shared_text(self):
-        self.assertEqual(mode_text(True), "有驱放测试")
-        self.assertEqual(mode_text(False), "无驱放测试")
-
-    def test_unselected_mode_is_explicit(self):
-        self.assertEqual(mode_text(None), "未选择测试模式")
-
-    def test_simulation_mode_has_its_own_label(self):
-        self.assertEqual(mode_text(True, simulation=True), "仿真运行")
-        self.assertEqual(mode_text(None, simulation=True), "仿真运行")
-
 
 
 class StageStateDelegationTests(_WorkspaceTestCase):

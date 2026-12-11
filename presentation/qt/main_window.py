@@ -35,7 +35,7 @@ from presentation.qt.rack_overview_page import RackOverviewPage
 from presentation.qt.run_flow_state import RunFlowState
 from presentation.qt.history_view_model import HistoryViewModel
 from presentation.qt.measurement_stage import MEASUREMENT_STAGES
-from presentation.qt.measurement_workspace import MeasurementWorkspace, mode_text
+from presentation.qt.measurement_workspace import MeasurementWorkspace
 from presentation.qt.pages import PageContext, build_pages
 from presentation.qt.quick.plot import QuickPlotWidget
 from presentation.qt.quick.stage_result_picker import StageResultPicker
@@ -54,6 +54,7 @@ from presentation.qt.welcome_page import WelcomePage, apply_test_mode
 from presentation.qt.window_geometry import fit_window_to_screen
 from presentation.qt.window_close import CloseActions, WindowShutdown
 from presentation.qt.workspace_binding import WorkspaceBinding
+from presentation.qt.workspace_state import mode_text
 
 # 全局样式表来自统一主题层：颜色、字号与控件外观只在 presentation.qt.theme 定义一次。
 APPLICATION_STYLE = build_stylesheet()

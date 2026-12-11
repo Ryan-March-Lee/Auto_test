@@ -24,11 +24,11 @@ from .measurement_start_facade import (
 from application.dto import DriverPowerMappingMeasurementResult
 from application.dto.measurement_requests import StageResultDigest
 from .archival_page import ArchivalPageMixin
-from .load_data_dialog import LoadTarget, load_tooltip, selection_source_text
-from .measurement_console import (
+from .load_target_model import LoadTarget, load_tooltip, selection_source_text
+from .measurement_console import MeasurementRunConsole
+from .measurement_console_model import (
     CheckState,
     ConsoleCheck,
-    MeasurementRunConsole,
     archive_check,
     input_check,
     run_session_check,

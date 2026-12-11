@@ -4,7 +4,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from PySide6.QtCore import QObject, Property, Slot
 from PySide6.QtWidgets import QDialog, QVBoxLayout
 
-from ..connection_dialog import build_diagram
+from ..connection_diagram_model import build_diagram, dialog_size
 from ..theme import TOKENS
 from .host import QuickHost
 from .plot import FrameProvider, agg_image
@@ -43,8 +43,9 @@ class WiringConfirmation(QDialog):
             raise RuntimeError("无法加载接线确认界面")
         layout = QVBoxLayout(self)
         layout.addWidget(host)
-        ratio = figure.get_figheight() / figure.get_figwidth()
-        self.resize(920, max(280, min(640, round(920 * ratio) + 78)))
+        # 混合入口的确认窗一直按宽高比四舍五入；公共尺寸函数保留该策略，避免抽取
+        # 顺带改掉窗口高度。
+        self.resize(*dialog_size(figure, round_to_nearest=True))
 
     def done(self, result):
         if result != QDialog.Accepted or self._adapter.image_ready:

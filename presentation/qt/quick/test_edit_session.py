@@ -8,14 +8,19 @@ from PySide6.QtCore import QObject, Property, Signal, Slot
 from ..run_flow_state import RunFlowState
 from ..config_form_adapter import ConfigurationFormAdapter
 from ..config_form_bindings import effective_device_bindings, power_supply_binding_problems
-from ..config_page_widgets import POWER_RANGE_DBM, POWER_STEP_RANGE_DB
+from ..configuration_fields import (
+    POWER_RANGE_DBM,
+    POWER_STEP_RANGE_DB,
+    SCAN_FIELDS,
+    TEST_FIELDS,
+    form_field_labels,
+)
 from ..config_projection import (
     ATTENUATOR_TYPES, COMPRESSION_TYPES, POWER_SCAN_FIELDS, power_scan_plan_values,
 )
 from ..frequency_scan_preview import preview_frequency_scan
 from ..frequency_sweep import FrequencySweepError, parse_extra_frequencies
 from ..power_scan_preview import preview_power_scan_plans
-from .configuration_form import TEST_FIELDS, SCAN_FIELDS
 from .edit_fields import NumberField, Selection, TextField
 
 
@@ -195,6 +200,11 @@ class TestEditSession(QObject):
     @Property("QVariantMap", constant=True)
     def choices(self):
         return {"compression": list(COMPRESSION_TYPES), "attenuator": list(ATTENUATOR_TYPES)}
+
+    @Property("QVariantMap", constant=True)
+    def labels(self):
+        """可见字段标签：与混合入口表单同源于 configuration_fields。"""
+        return form_field_labels()
 
     @Property("QVariantMap", notify=changed)
     def previews(self):

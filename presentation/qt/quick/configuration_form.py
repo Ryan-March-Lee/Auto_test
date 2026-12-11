@@ -5,25 +5,12 @@ import math
 from PySide6.QtCore import QObject, Property, Qt, Signal, Slot
 
 from ..config_form_state import driver_gain_value, driver_max_input_power_value
+from ..configuration_fields import SCAN_FIELDS, TEST_FIELDS, form_field_labels
 from ..frequency_sweep import FrequencySweepError, parse_extra_frequencies
 from ..input_controls import NumericTextField
 from .host import QuickHost
 from .theme import quick_theme
 
-TEST_FIELDS = (
-    ("freq_start", "起始频率 (GHz)"),
-    ("freq_step", "步长 (GHz)"),
-    ("freq_stop", "终止频率 (GHz)"),
-    ("freq_extra", "增补 (GHz)"),
-    ("max_input_power", "DUT 最大输入功率 (dBm)"),
-    ("driver_gain", "驱动功放预估增益 (dB)"),
-    ("driver_max_input_power", "驱放最大输入功率 (dBm)"),
-)
-SCAN_FIELDS = (
-    ("start_power", "起始功率 (dBm)"),
-    ("step", "步长 (dB)"),
-    ("stop_power", "终止功率 (dBm)"),
-)
 WIZARD_THEME = quick_theme()
 
 
@@ -154,6 +141,11 @@ class TestFormBinding(QObject):
             for key, combo in (("compression", self._page.compression_combo),
                                ("attenuator", self._page.attenuator_combo))
         }
+
+    @Property("QVariantMap", constant=True)
+    def labels(self):
+        """可见字段标签：与 Widgets 表单、独立会话同源于 configuration_fields。"""
+        return form_field_labels()
 
     @Property("QVariantMap", notify=changed)
     def invalid(self):

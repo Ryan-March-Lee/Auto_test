@@ -2,7 +2,7 @@
 
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
-from ..connection_dialog import _dialog_size
+from ..connection_diagram_model import dialog_size
 from .plot import FrameProvider
 from .wiring_confirmation import render_wiring
 
@@ -48,7 +48,7 @@ class Wiring(QObject):
         self._revision += 1
         self._ready = False
         self._title = title
-        self._preferred_height = _dialog_size(figure)[1]
+        self._preferred_height = dialog_size(figure)[1]
         self._reason = reason or ""
         self._confirm = confirm
         self._open = True

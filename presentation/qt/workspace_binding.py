@@ -38,9 +38,9 @@ import math
 from typing import TYPE_CHECKING, Any, Mapping
 
 from .measurement_controller_contract import ControllerState
-from .measurement_workspace import MeasurementWorkspace, mode_text
+from .measurement_workspace import MeasurementWorkspace
 from .stage_summary import StageSummary, StageSummaryPublication
-from .workspace_state import WorkspaceRunState
+from .workspace_state import WorkspaceRunState, mode_text
 
 if TYPE_CHECKING:  # pragma: no cover - 只给类型检查器看，运行时不导入 Qt
     from PySide6.QtWidgets import QTabWidget

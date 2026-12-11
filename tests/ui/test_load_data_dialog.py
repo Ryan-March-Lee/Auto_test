@@ -1,4 +1,8 @@
-"""主功放页“加载数据”选择对话框：列出两类校准输入与当前来源。"""
+"""主功放页“加载数据”选择对话框：列出两类校准输入与当前来源。
+
+来源文案与 tooltip 属于 :mod:`presentation.qt.load_target_model`，其纯函数用例在
+``test_load_target_model``；这里只验证对话框宿主。
+"""
 
 import os
 import unittest
@@ -9,13 +13,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication, QDialog
 
-from presentation.qt.load_data_dialog import (
-    LoadDataDialog,
-    LoadTarget,
-    choose_load_target,
-    load_tooltip,
-    selection_source_text,
-)
+from presentation.qt.load_data_dialog import LoadDataDialog, choose_load_target
+from presentation.qt.load_target_model import LoadTarget
 
 
 def _application():
@@ -27,35 +26,6 @@ def _destroy_widget(widget):
     widget.close()
     widget.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-
-
-class SelectionTextTests(unittest.TestCase):
-    def test_selection_becomes_filename_and_measurement_time(self):
-        selection = type(
-            "Selection",
-            (),
-            {"filename": "result.json", "created_at": "2026-11-11T01:02:03+00:00"},
-        )()
-
-        self.assertEqual(
-            selection_source_text(selection),
-            "result.json\n测量时间：2026-11-11T01:02:03+00:00",
-        )
-
-    def test_missing_selection_has_no_source_text(self):
-        self.assertIsNone(selection_source_text(None))
-
-    def test_tooltip_lists_each_target_and_unselected_ones(self):
-        text = load_tooltip(
-            (
-                LoadTarget("cable_loss", "线损数据", "loss.json\n测量时间：2026-11-11"),
-                LoadTarget("driver_mapping", "驱放数据"),
-            )
-        )
-
-        self.assertIn("加载数据", text)
-        self.assertIn("线损数据：loss.json", text)
-        self.assertIn("驱放数据：未选择", text)
 
 
 class LoadDataDialogTests(unittest.TestCase):

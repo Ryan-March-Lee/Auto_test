@@ -1,4 +1,7 @@
-"""测量工作台的阶段运行状态模型。
+"""测量工作台的阶段运行状态与模式文案模型。
+
+``WorkspaceRunState`` 记录阶段条要画的状态，``mode_text`` 把驱动模式与仿真事实折成
+状态簇与徽标共用的唯一文案；两者都只是纯展示事实，不读取配置、不连接仪器。
 
 阶段条自己只保存“画什么”，运行状态由本模型按当前 run 记录：controller 的每一次
 :class:`~presentation.qt.measurement_controller_contract.ControllerState` 只折叠成一个
@@ -35,7 +38,7 @@ from .measurement_stage import (
     stage_for_kind,
 )
 
-__all__ = ["WorkspaceRunState"]
+__all__ = ["WorkspaceRunState", "mode_text"]
 
 
 #: controller 生命周期到阶段条状态的唯一映射；``IDLE`` 不属于任何一个具体阶段，
@@ -59,6 +62,30 @@ _TERMINAL_STATES = frozenset(
 )
 
 _NO_CHANGES: Mapping[str, StageState] = MappingProxyType({})
+
+#: 驱动模式文案：状态簇与测试模式徽标共用同一份来源，避免三处字面量各自漂移。
+_MODE_TEXT_DRIVER = "有驱放测试"
+_MODE_TEXT_NO_DRIVER = "无驱放测试"
+_MODE_TEXT_UNSET = "未选择测试模式"
+#: 仿真运行文案：独立于驱动模式，明确“不会连接真实仪器”。
+_MODE_TEXT_SIMULATION = "仿真运行"
+
+
+def mode_text(driver_enabled: bool | None, *, simulation: bool = False) -> str:
+    """把驱动模式折成状态簇与徽标共用的唯一文案。
+
+    ``None`` 表示还没有选择测试模式（欢迎页或刚返回欢迎页）；``True`` / ``False``
+    分别表示有驱放测试与无驱放测试。``simulation=True`` 表示当前是仿真运行，
+    徽标优先显示“仿真运行”，避免把仿真状态误读成真实仪器连接。这是纯展示
+    格式，不读取配置，也不决定页面状态。
+    """
+    if driver_enabled is not None and not isinstance(driver_enabled, bool):
+        raise TypeError("驱动模式必须是 bool 或 None")
+    if simulation:
+        return _MODE_TEXT_SIMULATION
+    if driver_enabled is None:
+        return _MODE_TEXT_UNSET
+    return _MODE_TEXT_DRIVER if driver_enabled else _MODE_TEXT_NO_DRIVER
 
 
 def _normalize_run_id(run_id: str | None) -> str | None:

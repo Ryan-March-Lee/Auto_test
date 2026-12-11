@@ -111,6 +111,7 @@ from .config_page_widgets import (
     combo_box,
     number_field,
 )
+from .configuration_fields import TEST_FIELD_LABELS
 from .frequency_scan_preview import preview_frequency_scan
 from .instrument_discovery_panel import role_label
 from .pages import PageControllerBindingMixin
@@ -342,13 +343,15 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
             self.fontMetrics().horizontalAdvance(PLAN_NUMBER_LABEL_SAMPLE) + 8
         )
         frequency_row.addWidget(self.frequency_plan_number)
-        for label, widget in (
-            ("起始频率 (GHz)", self.freq_start),
-            ("步长 (GHz)", self.freq_step),
-            ("终止频率 (GHz)", self.freq_stop),
-            ("增补 (GHz)", self.freq_extra),
+        # 标签文案来自共享字段模块：QML 表单与本页读同一份可见措辞。
+        form_labels = dict(TEST_FIELD_LABELS)
+        for key, widget in (
+            ("freq_start", self.freq_start),
+            ("freq_step", self.freq_step),
+            ("freq_stop", self.freq_stop),
+            ("freq_extra", self.freq_extra),
         ):
-            field_label = QLabel(label)
+            field_label = QLabel(form_labels[key])
             field_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             frequency_row.addWidget(field_label)
             frequency_row.addWidget(widget)
@@ -368,7 +371,7 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         parameter_rows = (
             ("压缩点", self.compression_combo),
             ("衰减器", self.attenuator_combo),
-            ("DUT最大输入功率 (dBm)", self.max_input_power),
+            (form_labels["max_input_power"], self.max_input_power),
         )
         for offset, (label, widget) in enumerate(parameter_rows):
             row, column = divmod(offset, 2)
@@ -437,12 +440,14 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         form.setColumnMinimumWidth(0, 118)
         form.setColumnStretch(1, 1)
 
-        self.driver_gain_label = QLabel("驱动功放预估增益 (dB)")
+        self.driver_gain_label = QLabel(dict(TEST_FIELD_LABELS)["driver_gain"])
         self.driver_gain_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         form.addWidget(self.driver_gain_label, 0, 0)
         form.addWidget(self.driver_gain, 0, 1, Qt.AlignLeft)
 
-        self.driver_max_input_power_label = QLabel("驱放最大输入功率 (dBm)")
+        self.driver_max_input_power_label = QLabel(
+            dict(TEST_FIELD_LABELS)["driver_max_input_power"]
+        )
         self.driver_max_input_power_label.setAlignment(
             Qt.AlignLeft | Qt.AlignVCenter
         )

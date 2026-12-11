@@ -4,8 +4,9 @@
 标签。它不读取配置文件、不判断 DUT 上限，也不生成目标功率点；计划是否连续、预览
 是否合法以及“至少保留一行”的删除规则都由父编辑器决定。
 
-输入范围沿用配置页现有功率控件（:data:`POWER_RANGE_DBM` / :data:`POWER_STEP_RANGE_DB`，
-与旧单计划控件共用同一份常量）。控件只提供输入体验，业务合法性仍由上层校验。
+输入范围与配置页、独立编辑会话共用 :mod:`presentation.qt.configuration_fields` 的
+:data:`POWER_RANGE_DBM` / :data:`POWER_STEP_RANGE_DB`。控件只提供输入体验，业务合法性
+仍由上层校验。
 """
 
 from __future__ import annotations
@@ -13,7 +14,8 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
-from .config_page_widgets import POWER_RANGE_DBM, POWER_STEP_RANGE_DB, number_field
+from .config_page_widgets import number_field
+from .configuration_fields import POWER_RANGE_DBM, POWER_STEP_RANGE_DB, SCAN_FIELD_LABELS
 from .theme import set_button_variant, set_tone
 
 __all__ = ["PLAN_NUMBER_LABEL_SAMPLE", "PowerSweepPlanRow"]
@@ -79,12 +81,14 @@ class PowerSweepPlanRow(QWidget):
         fields = QHBoxLayout()
         fields.setSpacing(6)
         fields.addWidget(self.number_label)
-        for label_text, widget in (
-            ("起始功率 (dBm)", self.start_power),
-            ("步长 (dB)", self.step),
-            ("终止功率 (dBm)", self.stop_power),
+        # 标签与配置页、QML 表单共用同一份可见措辞（见 configuration_fields）。
+        labels = dict(SCAN_FIELD_LABELS)
+        for key, widget in (
+            ("start_power", self.start_power),
+            ("step", self.step),
+            ("stop_power", self.stop_power),
         ):
-            label = QLabel(label_text)
+            label = QLabel(labels[key])
             label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             fields.addWidget(label)
             fields.addWidget(widget)

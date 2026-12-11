@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QLabel, QWidget
 
 from application.dto import DriverMappingRawPoint, DriverPowerMappingMeasurementResult
 from presentation.qt.driver_mapping_page import DriverMappingPage
-from presentation.qt.measurement_console import CheckState
+from presentation.qt.measurement_console_model import CheckState
 from presentation.qt.measurement_controller_contract import MeasurementCommand
 from presentation.qt.measurement_controls import MeasurementAction
 from presentation.qt.measurement_state import (

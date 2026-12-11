@@ -127,7 +127,7 @@ Rectangle {
                                 width: parent.width
                                 spacing: 6
                                 PlanNumber { text: qsTr("计划 1") }
-                                RowLabel { text: qsTr("起始频率 (GHz)") }
+                                RowLabel { text: root.form.labels.freq_start }
                                 InlineField {
                                     fieldKey: "freq_start"
                                     labelVisible: false
@@ -137,7 +137,7 @@ Rectangle {
                                     onEdited: value => root.form.edit("freq_start", value)
                                 }
                                 Item { width: 6; height: 1 }
-                                RowLabel { text: qsTr("步长 (GHz)") }
+                                RowLabel { text: root.form.labels.freq_step }
                                 InlineField {
                                     fieldKey: "freq_step"
                                     labelVisible: false
@@ -147,7 +147,7 @@ Rectangle {
                                     onEdited: value => root.form.edit("freq_step", value)
                                 }
                                 Item { width: 6; height: 1 }
-                                RowLabel { text: qsTr("终止频率 (GHz)") }
+                                RowLabel { text: root.form.labels.freq_stop }
                                 InlineField {
                                     fieldKey: "freq_stop"
                                     labelVisible: false
@@ -157,7 +157,7 @@ Rectangle {
                                     onEdited: value => root.form.edit("freq_stop", value)
                                 }
                                 Item { width: 6; height: 1 }
-                                RowLabel { text: qsTr("增补 (GHz)") }
+                                RowLabel { text: root.form.labels.freq_extra }
                                 InlineField {
                                     fieldKey: "freq_extra"
                                     labelVisible: false
@@ -227,7 +227,7 @@ Rectangle {
                                         width: parent.width
                                         spacing: 6
                                         PlanNumber { text: qsTr("计划 ") + (plan.index + 1) }
-                                        RowLabel { text: qsTr("起始功率 (dBm)") }
+                                        RowLabel { text: root.form.labels.start_power }
                                         InlineField {
                                             fieldKey: "scan_" + plan.index + "_start_power"
                                             labelVisible: false
@@ -237,7 +237,7 @@ Rectangle {
                                             onEdited: value => root.form.edit("scan_" + plan.index + "_start_power", value)
                                         }
                                         Item { width: 6; height: 1 }
-                                        RowLabel { text: qsTr("步长 (dB)") }
+                                        RowLabel { text: root.form.labels.step }
                                         InlineField {
                                             fieldKey: "scan_" + plan.index + "_step"
                                             labelVisible: false
@@ -247,7 +247,7 @@ Rectangle {
                                             onEdited: value => root.form.edit("scan_" + plan.index + "_step", value)
                                         }
                                         Item { width: 6; height: 1 }
-                                        RowLabel { text: qsTr("终止功率 (dBm)") }
+                                        RowLabel { text: root.form.labels.stop_power }
                                         InlineField {
                                             fieldKey: "scan_" + plan.index + "_stop_power"
                                             labelVisible: false
@@ -316,7 +316,7 @@ Rectangle {
                                 onActivated: index => root.form.choose("attenuator", index)
                             }
                             RowLabel {
-                                text: qsTr("DUT最大输入功率 (dBm)")
+                                text: root.form.labels.max_input_power
                                 Layout.preferredWidth: 145
                             }
                             InlineField {
@@ -355,7 +355,7 @@ Rectangle {
                                 spacing: 8
                                 Row {
                                     spacing: 6
-                                    RowLabel { text: qsTr("驱动功放预估增益 (dB)") }
+                                    RowLabel { text: root.form.labels.driver_gain }
                                     InlineField {
                                         fieldKey: "driver_gain"
                                         labelVisible: false
@@ -367,7 +367,7 @@ Rectangle {
                                 }
                                 Row {
                                     spacing: 6
-                                    RowLabel { text: qsTr("驱放最大输入功率 (dBm)") }
+                                    RowLabel { text: root.form.labels.driver_max_input_power }
                                     InlineField {
                                         fieldKey: "driver_max_input_power"
                                         labelVisible: false

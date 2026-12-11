@@ -3,7 +3,7 @@
 from PySide6.QtCore import QObject, Property, Qt, Signal, Slot
 from PySide6.QtWidgets import QDialog, QVBoxLayout
 
-from ..configuration_snapshot_dialog import _format_saved_at
+from ..snapshot_display import format_saved_at
 from ..theme import TOKENS
 from .host import QuickHost
 
@@ -38,7 +38,7 @@ class SnapshotList(QObject):
     def entries(self):
         return [
             {"key": key, "name": snapshot.display_name,
-             "savedAt": "项目内置模板" if snapshot.is_template else _format_saved_at(snapshot.saved_at)}
+             "savedAt": "项目内置模板" if snapshot.is_template else format_saved_at(snapshot.saved_at)}
             for key, snapshot in self._snapshots.items()
         ]
 

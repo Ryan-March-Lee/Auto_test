@@ -24,9 +24,9 @@ from PySide6.QtWidgets import (
 
 from .cable_loss_monitor import CableLossMonitor, CableLossStats
 from .cable_loss_projection import CABLE_LABELS, CableLossProjection, cable_loss_rows
-from .connection_dialog import cable_loss_path2_diagram_type
-from .measurement_console import (
-    MeasurementRunConsole,
+from .connection_diagram_model import cable_loss_path2_diagram_type
+from .measurement_console import MeasurementRunConsole
+from .measurement_console_model import (
     archive_check,
     run_session_check,
     wiring_check,

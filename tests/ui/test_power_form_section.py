@@ -14,10 +14,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 
 from presentation.qt.config_form_state import ConfigFormState
-from presentation.qt.config_power_section import (
-    POWER_SUPPLY_CHANNELS,
-    PowerFormSection,
-)
+from presentation.qt.config_power_assignments import POWER_SUPPLY_CHANNELS
+from presentation.qt.config_power_section import PowerFormSection
 
 SUPPLIES = ("DP8B1519", "DP8B0885", "DP8B0950")
 

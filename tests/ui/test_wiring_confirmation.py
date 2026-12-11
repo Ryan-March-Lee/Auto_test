@@ -9,8 +9,9 @@ from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
+from presentation.qt.connection_diagram_model import dialog_size
 from presentation.qt.quick.host import QuickHost
-from presentation.qt.quick.wiring_confirmation import WiringConfirmation
+from presentation.qt.quick.wiring_confirmation import WiringConfirmation, render_wiring
 from tests.support.qt_cleanup import destroy_widgets
 from tests.support.quick_controls import click_quick_control, quick_control
 
@@ -61,3 +62,26 @@ class WiringConfirmationTests(unittest.TestCase):
                     button.forceActiveFocus()
                     QTest.keyClick(host, Qt.Key.Key_Return)
                 self.assertEqual(results, [dialog.DialogCode.Accepted])
+
+    def test_confirmation_window_keeps_the_mixed_host_baseline_size(self):
+        """混合入口一直按宽高比四舍五入；路径 1 必须保持抽取前的 920×286。"""
+        for path in (1, 2):
+            with self.subTest(path=path):
+                dialog, _host = self._open(path)
+                figure, _frame, reason = render_wiring(f"cable_loss_path{path}")
+                self.assertIsNone(reason)
+                self.assertEqual(
+                    (dialog.width(), dialog.height()),
+                    dialog_size(figure, round_to_nearest=True),
+                )
+                if path == 1:
+                    self.assertEqual(
+                        dialog.height(),
+                        286,
+                        "线损路径 1 确认窗的高度必须与抽取前的混合入口一致",
+                    )
+                    self.assertEqual(
+                        dialog_size(figure)[1],
+                        285,
+                        "截断策略比既有确认窗少 1 px：round_to_nearest 正是为此保留",
+                    )

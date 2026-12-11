@@ -111,6 +111,7 @@ from application.dto.amplifier_inputs import (
 )
 
 from .input_controls import KeyboardOnlyDoubleSpinBox, WheelSafeComboBox
+from .power_card_model import VALUE_DECIMALS, VALUE_LIMITS
 from .theme import (
     ASSETS_DIR,
     TOKENS,
@@ -210,13 +211,6 @@ _BOX_WIDTH = _CELL_WIDTH - _LABEL_WIDTH - _LABEL_GAP
 _VALUE_TEXTS = ("VS", "IS")
 #: 两个工作值的字段名，顺序与 :data:`_VALUE_TEXTS` 一致。
 VALUE_KINDS = ("voltage", "current")
-#: 卡面数值框的显示上下界：只约束输入框能填到哪里，正式校验的合法范围在 domain。
-VALUE_LIMITS = {
-    "voltage": (0.0, 50.0),
-    "current": (0.0, 10.0),
-}
-#: 数值框保留的小数位，与配置里保护阈值的显示精度一致。
-VALUE_DECIMALS = 2
 #: 第二行是保护勾选框，顺序也是卡面上的左右顺序：左电压、右电流。
 PROTECTION_KINDS = ("voltage", "current")
 #: 四个勾选框的卡面文字统一写「10%保护」：电压/电流的区分交给左右位置（分别压在

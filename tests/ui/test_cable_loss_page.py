@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QWidget
 
 from application.dto import CableLossMeasurementResult, CableLossRow
 from presentation.qt.cable_loss_page import CableLossPage
-from presentation.qt.measurement_console import CheckState
+from presentation.qt.measurement_console_model import CheckState
 from presentation.qt.measurement_controller_contract import MeasurementCommand
 from presentation.qt.measurement_controls import MeasurementAction
 from presentation.qt.measurement_state import (

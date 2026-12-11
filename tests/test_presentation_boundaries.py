@@ -49,8 +49,13 @@ BACKEND_IMPLEMENTATION_ROOTS = HARDWARE_ROOTS | {"app", "infrastructure"}
 # 避免每个步骤各写一套 AST 扫描。
 QT_FREE_PRESENTATION_MODULES = (
     "pages.py",
+    "configuration_fields.py",
+    "load_target_model.py",
     "measurement_state.py",
+    "measurement_console_model.py",
     "measurement_stage.py",
+    "power_card_model.py",
+    "snapshot_display.py",
     "stage_summary.py",
     "workspace_state.py",
 )

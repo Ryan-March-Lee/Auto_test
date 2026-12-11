@@ -61,7 +61,7 @@ from ..device_cards import (
     CARD_WIDTH,
 )
 from .. import photon_card
-from ..power_card import (
+from ..power_card_model import (
     POWER_CARD_HEIGHT,
     POWER_CARD_RADIUS,
     POWER_CARD_WIDTH,
@@ -150,7 +150,7 @@ POWER_INTRO_FADE_MS = 180
 #: 左右仪器卡片的外边距：与 ``rack_overview_page._CARD_MARGIN`` 同值。
 RACK_CARD_MARGIN = 24.0
 
-#: 电源通道卡片：与 ``power_card.POWER_CARD_*`` 同值；间距与 ``power_card_wall._CARD_GAP``
+#: 电源通道卡片：与 ``power_card_model.POWER_CARD_*`` 同值；间距与 ``power_card_wall._CARD_GAP``
 #: 同值，卡片墙按三列排布。
 POWER_CARD_GAP = 22.0
 POWER_CARD_COLUMNS = 3

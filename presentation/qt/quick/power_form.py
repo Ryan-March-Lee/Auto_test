@@ -5,7 +5,7 @@ import math
 from PySide6.QtCore import QObject, Property, Signal, Slot
 from PySide6.QtGui import QValidator
 
-from ..power_card import CHANNEL_NAMES
+from ..power_card_model import CHANNEL_NAMES
 
 
 class PowerFormBinding(QObject):

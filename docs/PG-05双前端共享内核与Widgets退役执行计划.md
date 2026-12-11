@@ -100,7 +100,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### B1 迁出电源卡数据与常量
 
-- [ ] 完成。预计半天。依赖 A5。
+- [x] 完成。预计半天。依赖 A5。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/power_card.py`、`presentation/qt/power_card_model.py`、`presentation/qt/quick/power_form.py`、`presentation/qt/quick/power_edit_session.py`、`presentation/qt/quick/theme.py`、`presentation/qt/quick/card_paint_types.py`；新增 `tests/ui/test_power_card_model.py` 直接用例。`quick/power_edit_session.py` 若经复核无需改动可保持不变。
 - **执行策略**为将 `PowerChannelData`、`PowerSupplyCardData`、`CHANNEL_NAMES`、`CHANNEL_MODES`、`CHANNEL_MODE_LABELS`、`VALUE_KINDS`、`PROTECTION_KINDS`、`POWER_CARD_WIDTH`、`POWER_CARD_HEIGHT`、`POWER_CARD_RADIUS` 迁到 `power_card_model.py`，一次性迁移上述已知消费者；`POWER_CARD_SIZE` 是 `QSize` 实例，继续留在 `power_card.py`，避免破坏 `power_card_model.py` 的 Qt-free 门禁。`power_card.py` 保留 `PowerSupplyCard` 及其子控件，以及明确留给 B2 的布局与绘制代码。A5 已迁的 `VALUE_LIMITS`/`VALUE_DECIMALS` 不重复迁移。

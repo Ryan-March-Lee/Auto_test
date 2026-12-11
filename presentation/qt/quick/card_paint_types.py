@@ -57,11 +57,8 @@ from ..card_deal_animation import (
     DealScene,
 )
 from ..device_cards import CARD_HEIGHT, CARD_WIDTH, InstrumentCardData, card_row_plan
-from ..power_card import (
-    PowerChannelData,
-    PowerSupplyCardData,
-    render_power_card,
-)
+from ..power_card import render_power_card
+from ..power_card_model import PowerChannelData, PowerSupplyCardData
 from ..power_card_morph import PowerCardMorphItem, paint_power_card_morph
 from ..rack_overview_page import (
     RackCardEntry, _RackBoard, _draw_pixmap, _lerp_rect,

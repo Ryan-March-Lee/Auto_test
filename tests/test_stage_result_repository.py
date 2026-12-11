@@ -192,6 +192,25 @@ class StageResultSaveTests(unittest.TestCase):
 
         self.assertFalse(self.paths.cable_loss_results_dir.exists())
 
+    def test_control_lifecycle_status_is_rejected_before_writing(self):
+        """等待/运行等控制状态只存在于内存，不能写出读取端拒绝的阶段结果。"""
+        for status in (
+            MeasurementStatus.WAITING_FOR_CONTINUE,
+            MeasurementStatus.RUNNING,
+        ):
+            with self.subTest(status=status.value):
+                waiting = cable_loss_result(status=status)
+                with self.assertRaisesRegex(StageResultError, "completed"):
+                    self.repository.save(MeasurementStage.CABLE_LOSS, waiting)
+                self.assertFalse(
+                    self.paths.cable_loss_results_dir.exists(),
+                    "被拒绝的结果不能在阶段目录留下文件",
+                )
+                self.assertEqual(
+                    self.repository.list_results(MeasurementStage.CABLE_LOSS),
+                    (),
+                )
+
     def test_unknown_stage_is_rejected_without_writing(self):
         with self.assertRaises(StageResultError):
             self.repository.save("runs", cable_loss_result())

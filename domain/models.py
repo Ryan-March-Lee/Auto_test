@@ -11,8 +11,6 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
-from enum import Enum
 from types import MappingProxyType
 from typing import Any, Mapping
 from uuid import uuid4
@@ -20,10 +18,6 @@ from uuid import uuid4
 
 SCHEMA_VERSION = "1.0"
 METHOD_VERSION = "1.0"
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -239,101 +233,3 @@ def _legacy_power_supply(supplies: Mapping[str, Mapping[str, str]]) -> dict[str,
         for key in ("model", "visa_address")
         if isinstance(record.get(key), str)
     }
-
-
-class MeasurementState(str, Enum):
-    CREATED = "created"
-    VALIDATED = "validated"
-    CONNECTED = "connected"
-    PREPARED = "prepared"
-    POWERED = "powered"
-    MEASURING = "measuring"
-    STOPPING = "stopping"
-    COMPLETED = "completed"
-    FAILED = "failed"
-    CLEANED = "cleaned"
-
-
-@dataclass
-class MeasurementSession:
-    """一次运行的生命周期记录，不负责执行硬件动作。"""
-
-    run_id: str
-    state: MeasurementState = MeasurementState.CREATED
-    started_at: datetime | None = None
-    ended_at: datetime | None = None
-    stop_reason: str | None = None
-    error: str | None = None
-    events: list[str] = field(default_factory=list)
-    schema_version: str = SCHEMA_VERSION
-
-    def _require(self, *allowed: MeasurementState) -> None:
-        if self.state not in allowed:
-            names = ", ".join(item.value for item in allowed)
-            raise ValueError(f"状态 {self.state.value} 不允许此操作，需要: {names}")
-
-    def validate(self) -> None:
-        self._require(MeasurementState.CREATED)
-        self.state = MeasurementState.VALIDATED
-
-    def connect(self) -> None:
-        self._require(MeasurementState.VALIDATED)
-        self.state = MeasurementState.CONNECTED
-
-    def prepare(self) -> None:
-        self._require(MeasurementState.CONNECTED)
-        self.state = MeasurementState.PREPARED
-
-    def power_on(self) -> None:
-        self._require(MeasurementState.PREPARED)
-        self.state = MeasurementState.POWERED
-
-    def start(self) -> None:
-        self._require(MeasurementState.POWERED, MeasurementState.PREPARED)
-        if self.started_at is None:
-            self.started_at = _utc_now()
-        self.state = MeasurementState.MEASURING
-
-    def stop(self, reason: str, *, emergency: bool = False) -> None:
-        self._require(
-            MeasurementState.PREPARED,
-            MeasurementState.POWERED,
-            MeasurementState.MEASURING,
-        )
-        self.state = MeasurementState.STOPPING
-        self.stop_reason = ("emergency: " if emergency else "") + reason
-
-    def complete(self) -> None:
-        self._require(MeasurementState.MEASURING)
-        self.state = MeasurementState.COMPLETED
-        self.ended_at = _utc_now()
-
-    def fail(self, error: BaseException | str) -> None:
-        if self.state is MeasurementState.CLEANED:
-            raise ValueError("已清理的会话不能标记失败")
-        self.state = MeasurementState.FAILED
-        self.error = str(error)
-        self.ended_at = _utc_now()
-
-    def clean(self) -> None:
-        self._require(
-            MeasurementState.STOPPING,
-            MeasurementState.COMPLETED,
-            MeasurementState.FAILED,
-            MeasurementState.CREATED,
-            MeasurementState.VALIDATED,
-            MeasurementState.CONNECTED,
-            MeasurementState.PREPARED,
-            MeasurementState.POWERED,
-            MeasurementState.MEASURING,
-        )
-        self.state = MeasurementState.CLEANED
-        if self.ended_at is None:
-            self.ended_at = _utc_now()
-
-    def to_dict(self) -> dict[str, Any]:
-        value = asdict(self)
-        value["state"] = self.state.value
-        value["started_at"] = self.started_at.isoformat() if self.started_at else None
-        value["ended_at"] = self.ended_at.isoformat() if self.ended_at else None
-        return value

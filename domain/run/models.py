@@ -4,9 +4,15 @@
 
 - 不读写文件、不创建目录、不连接仪器，也不导入 Qt 或基础设施。
 - manifest 内的所有文件路径统一使用相对运行目录的 POSIX 路径，便于整体搬迁。
-- 阶段状态和运行状态的合法转换在此集中定义，供后续运行仓储与阶段服务复用。
+- 阶段状态和运行状态的合法转换在此集中定义，供运行仓储与阶段服务复用。
 
-本次只建立契约，不改变既有测量流程。
+状态模型边界（PG-04 F2）：``RunStatus`` / ``StageStatus`` 是唯一的**持久化运行与
+阶段状态**，只描述写进 manifest 的运行级和阶段级事实，合法转换由本模块的转换表
+约束。它们不承担实时测量控制：单次测量的准备、运行、等待继续和停止过程由
+``application.lifecycle.measurement_lifecycle.MeasurementLifecycle`` 拥有，且不写入
+manifest；也不承担物理资源生命周期：仪器连接、上电、测量与清理的安全顺序由
+``instrument.ports.InstrumentState`` 拥有。三者语义不同，禁止合并成一个枚举，也
+不允许互相导入对方状态层。
 """
 
 from __future__ import annotations
@@ -204,7 +210,12 @@ def default_artifact_path(stage_name: str, kind: ArtifactKind | str) -> str:
 
 
 class RunStatus(str, Enum):
-    """运行级状态。"""
+    """运行级状态：持久化到 manifest 的整次运行事实。
+
+    只表示运行目录的生命周期（创建、运行、完成、失败、取消、被中断），是历史、
+    归档和导出页读取的唯一运行状态。它不描述测量控制过程（``MeasurementLifecycle``）
+    或仪器物理资源（``InstrumentState``），也不保存实时界面状态。
+    """
 
     CREATED = "created"
     RUNNING = "running"
@@ -215,7 +226,11 @@ class RunStatus(str, Enum):
 
 
 class StageStatus(str, Enum):
-    """阶段状态。"""
+    """阶段状态：持久化到 manifest 的单个阶段事实。
+
+    ``skipped`` / ``cancelled`` 等阶段级结论只在这里成立；测量控制中的等待继续和
+    停止意图不属于阶段状态，物理资源的上电和清理也不属于阶段状态。
+    """
 
     PENDING = "pending"
     RUNNING = "running"
@@ -329,7 +344,18 @@ RUN_STATUS_TRANSITIONS: Mapping[RunStatus, frozenset[RunStatus]] = MappingProxyT
 
 
 def coerce_status(value: Any, enum_type: type[Enum], *, field_name: str):
-    """把字符串或枚举值转成目标状态枚举，非法值直接拒绝。"""
+    """把字符串或枚举值转成目标状态枚举，非法值直接拒绝。
+
+    字符串按既有序列化契约转换；枚举则必须是 ``enum_type`` 本身。不同状态域可能
+    共享同一个文本值（例如 ``RunStatus.RUNNING`` 与 ``MeasurementStatus.RUNNING``），
+    若把别的状态枚举当作字符串接受，运行/阶段状态会悄悄吸收控制或资源状态
+    （PG-04 F2 禁止跨层状态依赖），因此这里先按身份拒绝跨枚举输入。
+    """
+    if isinstance(value, Enum) and not isinstance(value, enum_type):
+        raise ValueError(
+            f"{field_name} 必须是 {enum_type.__name__}，"
+            f"不接受其它状态枚举 {type(value).__name__}.{value.name}"
+        )
     if isinstance(value, enum_type):
         return value
     if isinstance(value, str):

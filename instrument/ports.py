@@ -6,6 +6,13 @@
 :mod:`application.ports.measurement_instrument`；本模块只短期再导出同一组
 对象，迁移期入口在 PG-04 G1 删除。
 
+状态模型边界（PG-04 F2）：``InstrumentState`` 是**物理资源与安全清理状态**的唯一
+所有者，只描述一次仪器会话从创建到清理的资源事实，不写入 manifest，也不用于页面
+的测量状态展示。持久化的运行与阶段事实由 ``domain.run.models`` 的 ``RunStatus`` /
+``StageStatus`` 拥有，单次测量的控制生命周期由
+``application.lifecycle.MeasurementLifecycle`` 拥有。三者语义不同，禁止合并成一个
+枚举。
+
 低层设备端口只描述业务所需的能力。所有数值单位写在方法名或参数注释中：
 频率为 Hz，功率为 dBm，电压为 V，电流为 A，超时为秒。
 适配器必须在前置条件不满足、超时或设备拒绝命令时抛出异常；端口不
@@ -47,6 +54,15 @@ __all__ = [
 
 
 class InstrumentState(str, Enum):
+    """单个仪器会话的物理资源状态与安全清理顺序。
+
+    只描述一台仪器集合从创建到清理的资源事实（``created`` → ``validated`` →
+    ``connected`` → ``prepared`` → ``powered`` / ``measuring`` → ``stopping`` →
+    ``cleaned``）。它不描述持久化运行或阶段（``RunStatus`` / ``StageStatus``），
+    也不描述一次测量的控制生命周期（``MeasurementLifecycle``）；关闭顺序由
+    ``InstrumentSession`` 协议约束。
+    """
+
     CREATED = "created"
     VALIDATED = "validated"
     CONNECTED = "connected"

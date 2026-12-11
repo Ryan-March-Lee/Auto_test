@@ -9,7 +9,9 @@
 
 结果不继承 ``Mapping``，也不保存服务层的原始载荷。``to_dict()`` 是唯一的结果
 文档形状，``measurement_result_from_document()`` 是唯一读取入口：文档必须同时带
-``measurement_type``、``status`` 和非空 ``run_id``，且只允许正式字段名。新结果还带
+``measurement_type``、``status`` 和非空 ``run_id``，且只允许正式字段名。``status`` 在
+内存里也承载测量控制快照（例如等待继续），但只有终态才会被写进阶段结果目录；阶段
+结果仓库在写入前要求 ``completed``，与读取端保持对称。新结果还带
 ``measurement_id`` 作为结果自身身份（``run_id`` 只表示来源运行）；旧结果没有该字段
 时仍可读取，``measurement_id`` 为 ``None``，再次序列化时同样省略该字段。字段缺失是
 “旧结果”的唯一表示：显式写 ``null`` 视为写坏的文档并直接报错，避免兼容路径被当成
@@ -84,7 +86,18 @@ class MeasurementType(str, Enum):
 
 
 class MeasurementStatus(str, Enum):
-    """统一的测量生命周期状态。"""
+    """一次测量的状态词汇，同时跨越内存控制过程与正式结果契约。
+
+    - 瞬时成员（``IDLE`` / ``PREPARING`` / ``RUNNING`` / ``WAITING_FOR_CONTINUE`` /
+      ``STOPPING``）只存在于内存中的测量控制过程，由
+      :class:`application.lifecycle.MeasurementLifecycle` 推进，不写入运行目录；
+    - 终态成员（``COMPLETED`` / ``FAILED`` / ``CANCELLED`` / ``EMERGENCY_STOPPED``）
+      才可能出现在正式结果文档中；阶段目录结果只接受 ``COMPLETED``。
+
+    这不是持久化的运行/阶段状态（``domain.run.models.RunStatus`` / ``StageStatus``），
+    也不是仪器物理资源状态（``instrument.ports.InstrumentState``）。``EMERGENCY_STOPPED``
+    只用于读取历史结果，当前运行不再产生。
+    """
 
     IDLE = "idle"
     PREPARING = "preparing"

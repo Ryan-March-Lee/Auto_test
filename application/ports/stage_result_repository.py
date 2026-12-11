@@ -162,7 +162,9 @@ def require_stage_result(
     - 阶段存在；
     - 结果是三个具体正式结果之一（共享基类、映射或原始文档都拒绝）；
     - 结果类型与阶段一一对应（例如 ``amplifier`` 结果不能写进 ``cable_loss``）；
-    - 新结果带 ``measurement_id`` 和非空 ``created_at``。
+    - 新结果带 ``measurement_id`` 和非空 ``created_at``；
+    - 结果状态是 ``completed``：阶段目录只保存正式完成结果，``waiting_for_continue``
+      等控制过程状态只存在于内存，不能写出读取端必然拒绝的文件。
 
     任一条件不满足都抛出 :class:`StageResultError`，端口实现不得把错误类型的结果
     写入阶段目录。
@@ -187,6 +189,10 @@ def require_stage_result(
         raise StageResultError(
             f"阶段 {target.value} 的新结果缺少身份或保存时间: {error}"
         ) from error
+    if formal.status is not MeasurementStatus.COMPLETED:
+        raise StageResultError(
+            f"阶段 {target.value} 只接受 completed 状态: 收到 {formal.status.value}"
+        )
     return formal
 
 

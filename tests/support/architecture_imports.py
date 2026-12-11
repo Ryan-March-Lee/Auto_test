@@ -61,7 +61,16 @@ def _module_path(module):
 
 
 def _forbidden_module(module, forbidden_roots):
-    return module.split(".")[0] in forbidden_roots
+    """判断模块是否命中禁止依赖的包根或精确点分前缀。
+
+    ``forbidden_roots`` 既可以只写包根（``"app"``），也可以登记精确的模块前缀
+    （``"domain.run"``）；两者都按“相等或点分边界前缀”匹配，避免把
+    ``domain.runtime`` 误判成 ``domain.run`` 的子模块。
+    """
+    return any(
+        module == root or module.startswith(root + ".")
+        for root in forbidden_roots
+    )
 
 
 def _dynamic_import_calls(tree):

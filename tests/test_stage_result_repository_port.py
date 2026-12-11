@@ -164,6 +164,19 @@ class RequireStageResultTests(unittest.TestCase):
                 cable_loss_result(created_at=None),
             )
 
+    def test_rejects_control_lifecycle_status_even_with_identity(self):
+        """控制过程状态与阶段读取契约对称：只接受 completed。"""
+        for status in (
+            MeasurementStatus.WAITING_FOR_CONTINUE,
+            MeasurementStatus.RUNNING,
+        ):
+            with self.subTest(status=status.value):
+                with self.assertRaisesRegex(StageResultError, "completed"):
+                    require_stage_result(
+                        MeasurementStage.CABLE_LOSS,
+                        cable_loss_result(status=status),
+                    )
+
     def test_rejects_unknown_stage_before_accepting_result(self):
         with self.assertRaises(StageResultError):
             require_stage_result("runs", cable_loss_result())

@@ -11,8 +11,6 @@ from application.dto import (
     MeasurementResult,
 )
 from domain.models import (
-    MeasurementSession,
-    MeasurementState,
     RunContext,
     TestPlan,
 )
@@ -100,37 +98,6 @@ class Stage1ProtocolTests(unittest.TestCase):
         completed = CompletedEvent(run_id="run-1", result_id="result-1")
         self.assertEqual(progress.run_id, completed.run_id)
         self.assertIsInstance(progress, ProgressEvent)
-
-    def test_measurement_session_records_terminal_state(self):
-        session = MeasurementSession(run_id="run-1")
-        session.validate()
-        session.connect()
-        session.prepare()
-        session.power_on()
-        session.start()
-        session.stop("用户停止")
-        self.assertEqual(session.state, MeasurementState.STOPPING)
-        session.clean()
-        self.assertEqual(session.state, MeasurementState.CLEANED)
-
-    def test_measurement_session_rejects_invalid_transitions(self):
-        session = MeasurementSession(run_id="run-1")
-        with self.assertRaises(ValueError):
-            session.complete()
-        session.validate()
-        with self.assertRaises(ValueError):
-            session.start()
-
-    def test_measurement_session_completes_then_cleans(self):
-        session = MeasurementSession(run_id="run-1")
-        session.validate()
-        session.connect()
-        session.prepare()
-        session.start()
-        session.complete()
-        self.assertEqual(session.state, MeasurementState.COMPLETED)
-        session.clean()
-        self.assertEqual(session.state, MeasurementState.CLEANED)
 
     def test_instrument_session_is_a_structural_protocol(self):
         self.assertIsInstance(MinimalInstrumentSession(), InstrumentSession)

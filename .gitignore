@@ -44,5 +44,5 @@ hardware/smoke_config.local.json
 hardware/smoke_result*.json
 hardware/smoke_*_result.local.json
 
-# Private prompt system (local-only, never commit)
-/prompt/
+# Private agent config and prompt system (local-only, never commit)
+/.opencode/

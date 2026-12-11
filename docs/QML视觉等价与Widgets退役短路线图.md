@@ -4,7 +4,7 @@
 
 以当前 `launcher.py --widgets` 打开的混合窗口为参照。先让 `launcher.py --quick-preview` 打开的独立窗口复现相同画面和操作，再把独立窗口设为默认入口，最后分批退役旧视图。
 
-当前独立 QML 窗口可通过 `launcher.py --quick-preview` 启动；默认入口仍是混合 Widgets/QML 窗口。QML 已有独立向导、测量工作台、历史结果和业务流程接线，但视觉等价尚未完成。现有 `tools/qml_widget_parity.py` 只覆盖欢迎页与仪表发现页，能截图和量取部分几何，尚不自动判定像素差异。
+**现状复核（2026-12-11）**：独立 QML 窗口可通过 `launcher.py --quick-preview` 启动；无参数默认仍进入混合 Widgets/QML 窗口，`--widgets` 显式选择该回退入口。QML 已有独立向导、测量工作台、历史结果和业务流程接线，但整体视觉等价、默认入口切换与 Widgets 退役尚未完成。逐页基线与验收记录显示欢迎、仪表发现、仪器排布已通过单页门槛；三个测量页主体几何已对齐，但接线浮层/中间帧未签收；电源配置、测试配置、历史结果未完成单页验收。发现页发牌、收牌和翻牌新增关键帧待归档。阶段 0 已归档九个页面的成对截图；`tools/capture_qml_widget_baseline.py` 可采集九页静态基线并提供架位和测量专用对照，较小的 `tools/qml_widget_parity.py` 仅覆盖欢迎页与发现页，两者都不自动判定像素差异。当前 QML 仍从同时承载 Widgets 页面/控件的模块导入共享实现，双端复用同一组缓冲/投影类但各自编排刷新、清空与校准选择；详细证据见文末「现状复核记录（2026-12-11）」。
 
 原则：
 
@@ -159,3 +159,26 @@
 - [仪器排布页对照记录](qml-widget-baseline/phase-1-rack/README.md)：已归档 40 张双端整页截图，覆盖未排布、部分排布、全部排布、无驱放、加载 Mock 快照，以及入场、返回和去电源配置前的淡出。五种静态状态各量取 21–23 个关键矩形，最大差均为 0 逻辑像素。
 - 已对齐侧卡地址、格位/电源卡绘制和静止操作区；发现页与排布页之间改用真实卡面，返回时九宫格与链路同步向下滑。点选/键盘、只读保护及开启时可关闭动效的入口继续保留；抗锯齿等剩余差异见单页记录。
 - 排布页视觉与定向回归已验证。原先阻断全量离线的电源重绑定断言已按新规则改写（`af5b9f5`），2026-12-07 复跑全量离线 4,740 项通过、10 项跳过，`launcher.py --check` 与 `--validate-config` 通过。阶段 1 保持进行中，下一单页为电源配置页；默认入口与 Widgets 回退不变。
+
+## 现状复核记录（2026-12-11）
+
+**共享实现依赖**
+
+- `presentation/qt/quick/discovery_session.py`、`quick/discovery.py` 仍从 `instrument_discovery_panel.py` 导入 `DiscoveryWorker`、状态/枚举和卡片辅助逻辑。
+- `presentation/qt/quick/power_form.py`、`quick/power_edit_session.py`、`quick/card_paint_types.py`、`quick/theme.py` 仍从 `power_card.py` 导入数据模型、常量和绘制函数。
+- `presentation/qt/quick/measurement_session.py` 从 `measurement_console.py` 导入检查与文案纯函数，而该模块同时定义 `MeasurementRunConsole` 控件。
+- `quick/card_paint_types.py` 还从 `rack_overview_page.py`、`scan_card.py`、`card_deal_animation.py` 导入绘制辅助；`quick/mode_button_item.py` 从 `welcome_page.py` 导入按钮绘制。部分导入名是私有符号（如 `_RackBoard`、`_draw_pixmap`、`_render_wait_sprites`、`_POINT_SIZE`），说明 QML 依赖 Widgets 内部实现，而非稳定共享接口。
+- 上述模块把共享模型/绘制与 Widgets 控件或页面放在同一文件。删除 Widgets 视图前必须先迁出共享部分；目前只有 `card_assets.py` 等少数模块接近纯共享实现，尚未形成独立可复用内核。
+
+**会话状态**
+
+- Quick `measurement_session.py` 与 Widgets `cable_loss_page.py` 各自管理启动待确认/提交和启动事件暂存。
+- Widgets 驱动映射/功放页与 Quick 校准会话分别保存校准结果选择。
+- 双端复用 `RealtimeMeasurementBuffer`、`CableLossProjection` 等同一组实现，但各自持有实例并独立编排刷新、清空与归档收尾，尚未共享页面会话状态机。
+
+**基线与工具**
+
+- 阶段 0 已归档九个页面的成对截图；`tools/capture_qml_widget_baseline.py` 可采集九页静态基线，并提供架位和测量专用对照模式。
+- `tools/qml_widget_parity.py` 仅提供欢迎页与发现页快捷采集。
+- 两个工具只采集截图、几何与状态条件，不自动判定像素差异；阶段 0 基线或局部单页通过均不替代阶段 1 尚未签收的门槛。
+- 逐页签收状态与执行顺序见[技术债调研报告 PG-05](技术债调研报告.md) 和[分阶段重构计划](Qt Widgets 到 QML 分阶段重构计划.md)。

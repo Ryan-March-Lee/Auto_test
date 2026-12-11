@@ -1,6 +1,6 @@
 # Qt Widgets 到 QML 分阶段重构计划
 
-审查基线：2026-12-07，提交 `0731ced`。审查结论：**计划未完成**。独立 QML 路径的装配与业务接线已经交付，默认入口仍是原混合窗口，Widgets 视图尚未退役。
+审查基线：2026-12-07，提交 `0731ced`。审查结论：**计划未完成**。独立 QML 路径的装配与业务接线已经交付，默认入口仍是原混合窗口，Widgets 视图尚未退役。2026-12-11 复核：PG-04 架构边界专项已关闭，但不代表 PG-05 视觉验收、共享 UI 内核抽取或 Widgets 退役已完成；当前代码证据及总体结论见[技术债调研报告 PG-05](技术债调研报告.md)。
 
 本文件只保留未完成部分。已完成的装配、接线与现场步骤收敛为下表；逐页对照口径、单页门槛和退役条件以[QML 视觉等价与 Widgets 退役短路线图](QML视觉等价与Widgets退役短路线图.md)为准，本文件负责执行顺序与当前缺口。现场真机验收由用户另行安排，不作为本仓展示路径的门槛。
 
@@ -11,24 +11,28 @@
 | B1–B12 独立窗口与配置向导 | `--quick-preview` 由 `QQmlApplicationEngine` 装配配置向导；欢迎、设备发现与绑定、架位编辑、测试配置、电源配置、快照载入、命名保存、连接交接、生产窗口退出及两组动效全部接通 |
 | C1–C10 工作台与测量页 | 候选入口的 `QTabWidget` 换成 QML 容器，图表帧脱离 `QuickPlotWidget`，线损／驱动映射／功放的启动、接线、停止、结果、阶段结果载入与共用运行控制台接通 |
 | D1–D8 历史结果与试用入口 | 历史选择、曲线与频点、归档报告、另存、`--quick-preview` 入口，以及旧快照与两种驱放模式的完整仿真回归 |
-| E1／E3／E4／E6 | 发布门禁（锁定 `qmllint --max-warnings 0`、清单边界、仓库外资源加载、缺件诊断）、当前工作站显示与原生文件对话框、四图刷新预算、独立候选的 Mock 全流程 |
+| E1／E3／E4／E6 | 发布门禁（锁定 `qmllint --max-warnings 0`、清单边界、仓库外资源加载、缺件诊断）、当前工作站显示与原生文件对话框、四图刷新预算、阶段 D/E 交付的独立候选 Mock 全流程（早于本次复核，不替代 H1） |
 | F1 默认入口回退 | 提交 `7636b83` 撤回默认入口切换：无参数与 `--widgets` 启动原混合窗口，`--quick-preview` 启动独立 QML 窗口 |
 
-证据入口：[独立窗口加载测试](../tests/ui/test_quick_application_window.py)、[独立窗口集成测试](../tests/integration/test_independent_configuration_wizard.py)、[逐页视觉基线](qml-widget-baseline/)。本轮基线验证：全量离线 `tools/run_tests.py` 4,740 项通过、10 项跳过；`launcher.py --check` 与 `launcher.py --validate-config` 通过（配置校验仅报告既有模拟绑定警告）。
+证据入口：[独立窗口加载测试](../tests/ui/test_quick_application_window.py)、[独立窗口集成测试](../tests/integration/test_independent_configuration_wizard.py)、[逐页视觉基线](qml-widget-baseline/)。2026-12-07 基线验证：全量离线 `tools/run_tests.py` 4,740 项通过、10 项跳过；`launcher.py --check` 与 `launcher.py --validate-config` 通过（配置校验仅报告既有模拟绑定警告）。该计数是当时快照，不是 H2 所需的当前全量门槛。
 
 已完成的旧条目（A 组现场验收、E2/E5 的断网与响应对照、F2/F3）已从本文件删除；需要追溯时见[阶段四现场验收记录](阶段四现场验收记录.md)与各页基线记录。
 
 ## 当前缺口
 
+- **PG-05.1 共享 UI 内核尚未抽取为独立模块。** Quick 发现与电源适配仍从 `instrument_discovery_panel.py`、`power_card.py`、`rack_overview_page.py` 导入共享实现，测量会话仍从 `measurement_console.py` 导入检查/文案纯函数；双端启动/结果/校准会话的编排也仍有重复。先完成共享实现拆分和依赖迁移，再推进删除 Widgets 视图。
 - **阶段 1 单页验收未收口。** 欢迎页、仪表发现页、仪器排布页已通过单页门槛；三个测量页主体几何达标（最大差 1 逻辑像素），但接线浮层与中间帧未签收。电源配置页、测试配置页、历史结果页尚未验收。
 - **测量页浮层仍不一致。** 接线图在 QML 是带遮罩的工作台浮层，Widgets 是原生模态对话框；读数与切页的中间帧存在渲染时序差。
 - **发现页动效证据未归档。** 发牌、收牌与翻牌的关键帧仍散在本地临时目录，尚未进入 `docs/qml-widget-baseline/phase-1-discovery/`。
 - **默认入口未切换。** `--quick-preview` 仍是显式试用语义，观察期与 Widgets 退役尚未开始。
+- **对照工具不负责自动判定验收。** `tools/capture_qml_widget_baseline.py` 已可采集九页静态成对基线，并提供架位和测量专用对照模式；`tools/qml_widget_parity.py` 只是欢迎页与发现页的快捷入口。两个工具只采集截图、几何与状态条件，不自动判定像素差异；阶段 1 仍须对照逐页门槛形成签收记录。
 - **非阻塞已知缺陷：原生另存对话框。** 在桌面探针中取消 Windows 原生另存后再关闭窗口，曾复现 `0xC0000005`（未写入导出目标，测量结果已归档）；需在 H3 之前于当前工作站复测退出 teardown，确认不再崩溃。另存入口见 [`HistoryWorkspace.qml`](../presentation/qt/quick/HistoryWorkspace.qml)。
 
 ## 剩余执行步骤
 
 每个步骤独立提交、可单独复核；门槛未满足时不勾选，Widgets 页面继续作为基准与回退路径。
+
+2026-12-11 进度核对：G1～G5、H1～H3、I1～I5 均保持未完成；先前已交付的独立窗口、向导/工作台/历史业务接线和 Mock 集成回归属于基础能力，不替代 G 组逐页验收，也不替代 H1 指定的两种驱放模式全流程复跑及 H2 切换门槛核对。默认启动行为、Widgets 回退和 `--quick-preview` 试用入口保持原状。
 
 ### G. 阶段 1 视觉等价收口
 

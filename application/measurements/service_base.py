@@ -57,11 +57,6 @@ class ResultRepository(Protocol):
         """Persist a service result and return the repository-specific value."""
 
 
-class NullEventSink:
-    def publish(self, event: Any) -> None:
-        pass
-
-
 def _publish(sink: EventSink | None, event: Any) -> None:
     if sink is not None:
         sink.publish(event)

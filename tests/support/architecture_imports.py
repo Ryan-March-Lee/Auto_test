@@ -1,4 +1,4 @@
-"""生产包跨层导入的共享 AST 扫描、完整方向矩阵与位置报告。"""
+"""生产包跨层导入的共享 AST 扫描与完整方向矩阵。"""
 
 import ast
 from importlib.util import resolve_name
@@ -281,8 +281,8 @@ def dynamic_import_targets(tree, source_path):
     ]
 
 
-def dependency_import_sites(source_path, forbidden_roots, *, startup_allowlist=False):
-    """返回 ``(行号, 目标模块, 导入名称)``，用于输出精确存量位置。"""
+def dependency_import_sites(source_path, forbidden_roots):
+    """返回 ``(行号, 目标模块, 导入名称)``，用于定位精确导入点。"""
     tree = _tree(source_path)
     sites = []
     dynamic_calls = _dynamic_import_calls(tree)
@@ -298,29 +298,9 @@ def dependency_import_sites(source_path, forbidden_roots, *, startup_allowlist=F
             forbidden_roots,
             dynamic_calls=dynamic_calls,
         )
-        if startup_allowlist:
-            imports = _unallowlisted_startup_app_imports(imports, source_path)
         for module, names in imports.items():
             sites.extend((node.lineno, module, name) for name in sorted(names))
     return sorted(sites)
-
-
-def current_dependency_sites():
-    """返回 ``方向 -> [(文件, 行号, 模块, 名称)]`` 的完整位置清单。"""
-    sites = {}
-    for direction, (package, forbidden_roots) in FORBIDDEN_LAYER_DEPENDENCIES.items():
-        entries = []
-        for path in sorted((ROOT / package).rglob("*.py")):
-            entries.extend(
-                (path.relative_to(ROOT).as_posix(), line, module, name)
-                for line, module, name in dependency_import_sites(
-                    path,
-                    forbidden_roots,
-                    startup_allowlist=direction == "presentation -> app",
-                )
-            )
-        sites[direction] = entries
-    return sites
 
 
 def dynamic_import_violations_in_tree(tree, source_path):
@@ -363,31 +343,3 @@ def current_dependency_violations():
                 files[path.relative_to(ROOT).as_posix()] = imports
         violations[direction] = files
     return violations
-
-
-def format_dependency_location_report(sites=None):
-    """生成 Markdown 位置报告；行号仅用于审查，不参与门禁身份。"""
-    if sites is None:
-        sites = current_dependency_sites()
-    lines = [
-        "# PG-04 P0 依赖违规位置清单",
-        "",
-        "> 由 `tests/support/architecture_imports.py` 的扫描结果生成。行号会随代码移动变化；",
-        "> 门禁按“文件 → 模块 → 名称”精确判定，不使用本清单作为白名单。",
-        "> G2 已删除 P0 临时违规基线并启用完整包级矩阵：任何新增跨层导入都直接失败。",
-        "> 两个 Qt 启动入口的合法组合根导入由 `PRESENTATION_STARTUP_APP_IMPORTS`",
-        "> 独立精确约束，不计作违规。",
-        "",
-    ]
-    for direction, entries in sites.items():
-        lines.extend([f"## {direction}", ""])
-        if not entries:
-            lines.extend(["无。", ""])
-            continue
-        lines.extend(["| 文件 | 行号 | 模块 | 名称 |", "| --- | ---: | --- | --- |"])
-        lines.extend(
-            f"| `{file}` | {line} | `{module}` | `{name}` |"
-            for file, line, module, name in entries
-        )
-        lines.append("")
-    return "\n".join(lines)

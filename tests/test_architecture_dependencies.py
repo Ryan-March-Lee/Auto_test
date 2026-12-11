@@ -11,13 +11,11 @@ from tests.support.architecture_imports import (
     FORBIDDEN_LAYER_DEPENDENCIES,
     PRESENTATION_STARTUP_APP_IMPORTS,
     UNRESOLVED_DYNAMIC_IMPORT,
-    current_dependency_sites,
     current_dependency_violations,
     current_dynamic_import_violations,
     dependency_import_sites,
     dynamic_import_violations_in_tree,
     dependency_imports_in_tree,
-    format_dependency_location_report,
     presentation_startup_app_import_violations,
 )
 
@@ -700,34 +698,6 @@ class LayerDependencyMatrixTests(unittest.TestCase):
             dynamic_import_violations_in_tree(tree, path),
             [(2, "importlib.import_module('app.' + module_name)")],
         )
-
-    def test_checked_in_location_report_matches_current_scan(self):
-        report = format_dependency_location_report(current_dependency_sites())
-        checked_in = (ROOT / "docs" / "PG-04 P0依赖违规位置清单.md").read_text(
-            encoding="utf-8-sig"
-        )
-        first_section = "## application -> app"
-        self.assertEqual(
-            checked_in[checked_in.index(first_section):].strip(),
-            report[report.index(first_section):].strip(),
-            "依赖迁移后必须同步更新仓库内位置清单",
-        )
-
-    def test_location_report_covers_every_scanned_site(self):
-        sites = current_dependency_sites()
-        report = format_dependency_location_report(sites)
-        for direction, entries in sites.items():
-            reconstructed = {}
-            self.assertIn(f"## {direction}", report)
-            for file, line, module, name in entries:
-                self.assertGreater(line, 0)
-                self.assertIn(f"| `{file}` | {line} | `{module}` | `{name}` |", report)
-                reconstructed.setdefault(file, {}).setdefault(module, set()).add(name)
-            self.assertEqual(
-                reconstructed,
-                current_dependency_violations()[direction],
-                "位置清单必须与完整包级矩阵一致",
-            )
 
     def test_scanner_reports_precise_sites_without_a_writable_baseline(self):
         path = ROOT / "application" / "dto" / "measurement_requests.py"

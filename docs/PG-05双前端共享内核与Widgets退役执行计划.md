@@ -2,7 +2,7 @@
 
 编制日期为 2026-12-11。当前状态为执行中，未勾选的复选框均表示后续工作。
 
-2026-12-11 按 `prompt/重构计划编写提示词.md` 重写：每个步骤补齐「变更类别、修改范围、执行策略、技术决定、审查判据、失败模式」六项字段，新增阶段出口、审查批次表、串并行通道表、退役台账与计划自检；原计划的步骤、验收条件、执行约定与阶段依赖全部保留，未删除既有信息。
+2026-12-11 按 `.opencode/prompt/重构计划编写提示词.md` 重写：每个步骤补齐「变更类别、修改范围、执行策略、技术决定、审查判据、失败模式」六项字段，新增阶段出口、审查批次表、串并行通道表、退役台账与计划自检；原计划的步骤、验收条件、执行约定与阶段依赖全部保留，未删除既有信息。
 
 2026-12-11 此前执行前审查修订保留：补充 D0 独立路径早期门禁、D2d/D2e/D2f/D3b 混合模块拆分、A～D 纯抽取不变性验收、E1 三层边界，并修正 `measurement_session` 落点与职责口径。
 
@@ -37,7 +37,7 @@
 - 同一调用链允许联动多个文件。拆分过程中优先直接迁移已知调用方；确有存量兼容需求时允许短期再导出，但必须在**该步骤内**登记调用方清单与移除步骤编号，并在收口步骤中清零。
 - 每步开始前复核当前源码与调用方。文中的代码符号来自当前源码，新增模块与测试文件名是预定落点；若已有等价模块，直接复用并在交付记录中注明，不新建。
 - 每步的审查判据在本步提交前执行完毕，不推迟到批次或阶段末。批次审查只复核跨步骤集成、遗漏迁移、重复实现、兼容层清理与阶段出口证据。
-- 计划文档只承载计划与修订。每次执行的事实、证据、偏差写入 `docs/PG-05双前端共享内核与Widgets退役执行计划-执行记录.md`（按本地私有提示词 `prompt/执行记录模板.md` 新建，只追加；`prompt/` 不入库）。计划步骤的勾选以执行记录中的「判定：通过」为依据。
+- 计划文档只承载计划与修订。每次执行的事实、证据、偏差写入 `docs/PG-05双前端共享内核与Widgets退役执行计划-执行记录.md`（按本地私有提示词 `.opencode/prompt/执行记录模板.md` 新建，只追加；`.opencode/prompt/` 不入库）。计划步骤的勾选以执行记录中的「判定：通过 / 非阻断」为依据。
 
 ### 共享模块的落点
 
@@ -101,14 +101,14 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 - [ ] 完成。预计半天。依赖 A5。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/power_card.py`、`presentation/qt/power_card_model.py`、`presentation/qt/quick/power_form.py`、`presentation/qt/quick/power_edit_session.py`、`presentation/qt/quick/theme.py`；新增 `tests/ui/test_power_card_model.py` 直接用例。
-- **执行策略**为将 `PowerChannelData`、`PowerSupplyCardData`、通道角色、范围、`CHANNEL_NAMES`、卡片尺寸迁到 `power_card_model.py`，一次性迁移上述消费者；`power_card.py` 只保留 `PowerSupplyCard` 及其子控件。A5 已迁的 `VALUE_LIMITS`/`VALUE_DECIMALS` 不重复迁移。
+- **执行策略**为将 `PowerChannelData`、`PowerSupplyCardData`、通道角色、范围、`CHANNEL_NAMES`、卡片尺寸迁到 `power_card_model.py`，一次性迁移上述消费者；`power_card.py` 只保留 `PowerSupplyCard` 及其子控件；布局与绘制代码留到 B2 迁移，本步不迁。A5 已迁的 `VALUE_LIMITS`/`VALUE_DECIMALS` 不重复迁移。
 - **技术决定**为保留数据构造与更新校验、序列化语义、既有两通道呈现约定；模型模块只使用 QtCore/QtGui，不导入 QWidget；不保留纯搬移的再导出，确需兼容时按执行约定登记并在 H9b 清零。
 - **审查判据**为以下任一条不成立即判本步失败。
   - 命令判定：`& $python -m unittest tests.ui.test_power_card_model -v` 输出 `OK`；`& $python tools/run_tests.py --layer ui` 输出 `OK`。
-  - 比对判定：运行 AST 等价比对，迁移的定义全部 `equal`；`tests/ui/test_power_card_model.py` 在子进程中导入模型后断言 `sys.modules` 不含 `PySide6.QtWidgets`、`presentation.qt.power_card`。
-  - 清单核对：`git grep -n "from .*power_card import" -- presentation tests` 的输出逐行登记到执行记录 B1；每行要么已指向 `power_card_model`，要么在再导出清单中并标注移除步骤。
+  - 比对判定：运行 AST 等价比对，迁移的定义全部 `equal`；`ast_compare.py` 头部逐项列出“旧定义名 → 新定义名”的映射（同名优先），审查者读取脚本并复跑；`tests/ui/test_power_card_model.py` 在子进程中导入模型后断言 `sys.modules` 不含 `PySide6.QtWidgets`、`presentation.qt.power_card`。
+  - 清单核对：`git grep -n "from .*power_card import" -- presentation tests` 的输出逐行写入 `test_results/pg05/B1/imports.txt`；父会话在审查回传后把该清单登记到执行记录 B1；每行要么已指向 `power_card_model`，要么在再导出清单中并标注移除步骤。
 - **失败模式**为：把更新校验改写成新实现，导致错误文案或边界变化；`quick/theme.py` 仍从 `power_card.py` 导入，子进程闭包断言失败。
-- **证据落点**为执行记录 B1 行、`test_results/pg05/B1/ast.txt`、`test_results/pg05/B1/ui.log`。
+- **证据落点**为执行记录 B1 行、`test_results/pg05/B1/ast.txt`、`test_results/pg05/B1/ui.log`、`test_results/pg05/B1/imports.txt`。
 
 ### B2 迁出电源卡布局与绘制
 
@@ -1176,10 +1176,10 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ## 阶段完成判定与执行记录
 
-一个步骤完成的判定为：六项字段对应的判据全部通过、子代理审查回传「通过 / 非阻断」、执行记录按模板写入、工作树无未预期改动、以单步提交落盘，随后勾选该步骤。阻断未解除、需裁决或上下文接近上限时按执行提示词停止，不勾选。
+一个步骤完成的判定为：六项字段对应的判据全部通过、子代理审查回传「通过 / 非阻断」、执行记录按模板写入、工作树无未预期改动、将本步勾选并入同一步提交（代码 + 执行记录 + 计划勾选），提交后工作树干净。阻断未解除、需裁决或上下文接近上限时按执行提示词停止，不勾选。
 
 一个阶段完成的判定为：该阶段全部步骤已勾选，且阶段出口判据全部通过。阶段复选框在所属步骤全部完成后勾选；阶段收口审查通过后再勾选阶段复选框。
 
-执行记录文件为 `docs/PG-05双前端共享内核与Widgets退役执行计划-执行记录.md`，按本地私有提示词 `prompt/执行记录模板.md` 新建并只追加（`prompt/` 不入库）。每个步骤记录至少包含：基线提交、实际修改文件、命令与结果、反证、未授权决定、判定、证据位置、剩余差异；偏差写入偏差台账，步骤拆分或落点调整记录原因及后继步骤，原有验收条件不得删除。计划文档只保留计划与修订，不承载执行日志与偏差台账。
+执行记录文件为 `docs/PG-05双前端共享内核与Widgets退役执行计划-执行记录.md`，按本地私有提示词 `.opencode/prompt/执行记录模板.md` 新建并只追加（`.opencode/prompt/` 不入库）。每个步骤记录至少包含：基线提交、实际修改文件、命令与结果、反证、未授权决定、判定、证据位置、剩余差异；偏差写入偏差台账，步骤拆分或落点调整记录原因及后继步骤，原有验收条件不得删除。计划文档只保留计划与修订，不承载执行日志与偏差台账。
 
 阶段完成后的文档同步：按各阶段出口证据更新[技术债调研报告 PG-05](技术债调研报告.md#pg-05-双前端共享内核与-widgets-退役)、[短路线图](QML视觉等价与Widgets退役短路线图.md)与[Qt Widgets 到 QML 分阶段重构计划](Qt%20Widgets%20到%20QML%20分阶段重构计划.md)中的对应工作项状态；本计划只修订计划本身。

@@ -390,7 +390,7 @@ class InstrumentSetupPageStaticLayoutTests(unittest.TestCase):
         “查找设备”按钮被引导间距压到结果卡片下沿之下：结果卡片在页面顶部出现，
         两者不重叠，过渡动画才有干净的起点与终点。
         """
-        from presentation.qt.device_cards import CARD_HEIGHT
+        from presentation.qt.instrument_card_model import CARD_HEIGHT
 
         page = self.make_page()
         page.resize(1200, 900)

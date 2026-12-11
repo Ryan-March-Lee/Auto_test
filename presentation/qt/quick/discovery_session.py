@@ -4,7 +4,7 @@ from PySide6.QtCore import Property, QUrl, Slot
 
 from time import monotonic
 
-from ..device_cards import device_code, instrument_picture_path
+from ..instrument_card_model import device_code, instrument_picture_path
 from ..instrument_discovery_panel import (
     DEMO_SUBNET, SCAN_MODE_CHOICES, SCAN_MODE_SIMULATED, DiscoveryWorker,
     card_model, card_status_text, device_applicable, order_devices_for_cards, role_label,

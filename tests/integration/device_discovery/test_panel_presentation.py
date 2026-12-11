@@ -13,10 +13,10 @@ from PySide6.QtTest import QTest
 from tests.support.qt_cleanup import destroy_widgets
 
 from infrastructure.discovery.instrument_discovery import SCAN_MODE_SIMULATED, build_scanner
-from presentation.qt.device_cards import (
+from presentation.qt.device_cards import InstrumentCard
+from presentation.qt.instrument_card_model import (
     CARD_HEIGHT,
     CARD_WIDTH,
-    InstrumentCard,
     InstrumentCardData,
     instrument_picture_path,
 )
@@ -339,7 +339,7 @@ class ResultsBoxStateTests(DiscoveryPanelTestCase):
 
     def test_clicking_scan_does_not_make_the_card_drop_down(self):
         """等待动画的牌堆从按钮原来的位置开始转，点下去卡片不能先往下掉一截。"""
-        from presentation.qt.device_cards import CARD_HEIGHT, CARD_WIDTH
+        from presentation.qt.instrument_card_model import CARD_HEIGHT, CARD_WIDTH
 
         panel = self.make_panel()
         button = panel.scan_btn.mapTo(panel, panel.scan_btn.rect().topLeft())
@@ -829,7 +829,7 @@ class ResultsBoxStateTests(DiscoveryPanelTestCase):
 
     def test_available_height_caps_the_box_but_keeps_one_card_row(self):
         """页面给出的矮窗口高度把结果区压下来，但不会再压到一行卡片以下。"""
-        from presentation.qt.device_cards import CARD_HEIGHT
+        from presentation.qt.instrument_card_model import CARD_HEIGHT
 
         panel = self.make_panel()
         two_rows = panel.results_box.height()

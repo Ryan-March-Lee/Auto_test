@@ -9,7 +9,7 @@ import unittest
 
 from domain.instruments.models import DeviceStatus, InstrumentIdentity
 from infrastructure.discovery.instrument_discovery import DiscoveredDevice
-from presentation.qt.device_cards import device_code, instrument_picture_path
+from presentation.qt.instrument_card_model import device_code, instrument_picture_path
 from presentation.qt.instrument_discovery_panel import (
     binding_device_key,
     card_heading,

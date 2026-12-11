@@ -101,7 +101,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .device_cards import CARD_HEIGHT, CARD_WIDTH
+from .instrument_card_model import CARD_HEIGHT, CARD_WIDTH
 from .photon_card import (
     ACCENT,
     ACCENT_BLUE,

@@ -24,10 +24,9 @@ from PySide6.QtCore import QRect, Qt  # noqa: E402
 from PySide6.QtGui import QColor, QImage, QPainter  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from presentation.qt.device_cards import (  # noqa: E402
-    InstrumentCard,
+from presentation.qt.device_cards import InstrumentCard, InstrumentImage  # noqa: E402
+from presentation.qt.instrument_card_model import (  # noqa: E402
     InstrumentCardData,
-    InstrumentImage,
     _content_rect,
     instrument_picture_path,
 )

@@ -3,27 +3,27 @@
 发牌动画原来用 ``InstrumentCard.grab()`` 取正面：卡片必须先挂进布局、显示出来、
 完成一次重排，动画才能拿到画面，于是动画时间轴反过来依赖页面状态。这里把“卡片长
 什么样”从控件里拆出来：:class:`CardAsset` 只装几张位图与卡片几何，动画开始前由
-:func:`render_card_asset` 按 :class:`~presentation.qt.device_cards.InstrumentCardData`
+:func:`render_card_asset` 按 :class:`~presentation.qt.instrument_card_model.InstrumentCardData`
 一次渲染好，之后每帧只贴图，不再读控件，也不再重绘文字。
 
 正面与真实卡片共用同一份内容、同一套行位置与同一份字体：
 
 - 文字与图片来自 ``InstrumentCardData``，型号·角色仍由 ``data.caption()`` 拼一次；
-- 每一行的位置由 :func:`~presentation.qt.device_cards.card_row_plan` 一次算定，真实
+- 每一行的位置由 :func:`~presentation.qt.instrument_card_model.card_row_plan` 一次算定，真实
   卡片用同一份行计划钉住行高、资产用同一份行计划画字；行位置因此不是“照着截图猜出来
   的”，也不会因为标签自己的折行结果而错开；
 - 字体取自 :mod:`presentation.qt.theme` 的 ``card_*_font()``：这些函数读样式表里同一个
   字号令牌，所以资产上的字与真实卡片上的字同名、同号、同字重；
 - 图片按“仪器主体包围盒等比放进图片区”的规则，与 ``InstrumentImage`` 共用
-  :func:`~presentation.qt.device_cards.picture_target_rect` 与
-  :func:`~presentation.qt.device_cards.instrument_picture`；
+  :func:`~presentation.qt.instrument_card_model.picture_target_rect` 与
+  :func:`~presentation.qt.instrument_card_model.instrument_picture`；
 - 选中、不可应用与空字段的颜色/留白与卡片样式表一致：未选中的可勾选卡片是灰底、
   型号·角色灰字、仪器图去色变淡；选中后换成白底黑字与彩色原图，两种状态的描边都是
   1px；不可应用的整块沿用未选中的灰底灰字，但不参与选中，图片保持原样。
 
 它**不是**控件：没有父控件、没有信号，也不吃鼠标或键盘。位图按逻辑尺寸
-（:data:`~presentation.qt.device_cards.CARD_WIDTH` ×
-:data:`~presentation.qt.device_cards.CARD_HEIGHT`）渲染，再按传入的屏幕像素比生成
+（:data:`~presentation.qt.instrument_card_model.CARD_WIDTH` ×
+:data:`~presentation.qt.instrument_card_model.CARD_HEIGHT`）渲染，再按传入的屏幕像素比生成
 物理像素；因此高 DPI 下只是更清晰，文字与图片的逻辑位置不变。
 :data:`CARD_ASSET_SHADOW_MARGIN` 是动画画投影时要在卡片外面预留的边距（位图本身
 只含卡片，不含投影）。
@@ -33,7 +33,7 @@
 线程里开始，天然满足这个条件；如果之后要在后台预渲染，先改成 ``QImage`` 再转
 ``QPixmap``，不要把这里的位图直接拿到工作线程。
 
-尺寸参数只接受正整数（见 :func:`~presentation.qt.device_cards.card_size`）：宽高写错
+尺寸参数只接受正整数（见 :func:`~presentation.qt.instrument_card_model.card_size`）：宽高写错
 时直接报错，而不是画出一张尺寸与资产元数据对不上的图。屏幕像素比拿不到或不是正数时
 按 1.0 处理——那只是清晰度下降，不影响版面。
 
@@ -64,7 +64,7 @@ from PySide6.QtGui import (
     QPixmap,
 )
 
-from .device_cards import (
+from .instrument_card_model import (
     CARD_HEIGHT,
     CARD_PICTURE_MARGIN,
     CARD_PICTURE_MUTED_OPACITY,
@@ -314,7 +314,7 @@ def render_card_front(
     """按一份卡片数据画出完整正面：不需要控件，也不调用 ``QWidget.grab()``。
 
     ``width`` / ``height`` 只接受正整数；行位置由
-    :func:`~presentation.qt.device_cards.card_row_plan` 给出，与真实卡片同源。必须在
+    :func:`~presentation.qt.instrument_card_model.card_row_plan` 给出，与真实卡片同源。必须在
     GUI 线程、``QApplication`` 之后调用（``QPixmap`` 的运行约束）。
 
     ``include_code=False`` 用于“排布页”的电源卡：卡片缩小时设备码由页面单独绘制，

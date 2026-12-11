@@ -76,6 +76,33 @@
   - `power_card.py` 仍从 `power_card_model` 再导出 B1 的模型符号（D-003，H9b 清零）。
 - 证据位置：本行、`test_results/pg05/B2/ast.txt`、`ast_compare.py`、`render-hashes.txt`、`render_hashes.py`、`ui.log`、`unittest.log`、`imports.txt`、`reproof.txt`、`reproof.py`、`integration.log`、`split_module.py`；审查复跑 `test_results/pg05/B2/review_{notes.txt,unittest.log,ui.log,ast.txt,imports.txt,render-after.txt,render_before.py,before-repro.log}`。
 
+### B3 · 迁出仪器卡片模型、图片与几何
+
+- 基线 commit：`55b8114`（HEAD，审查范围为 HEAD → 工作树 diff；开始前工作树干净）。
+- 实际修改文件：
+  - 新增 `presentation/qt/instrument_card_model.py`：按原源码行段迁入卡片尺寸/内容常量、图片目录与角色/型号解析、`device_code`、主体边界与去色、`InstrumentPicture`/`_PictureCache`/`instrument_picture`、图片落点与全部行几何、`InstrumentCardData`、`CardRowPlan`、`card_row_plan`；41 项迁出定义 AST 全部等价，不导入 QWidget。
+  - `presentation/qt/device_cards.py`：仅保留 `InstrumentImage`、`InstrumentCard`、`_ElidedLabel` 及控件适配导入；3 项保留定义 AST 全部等价；`__all__` 收敛为三个公开控件/数据符号。
+  - `presentation/qt/card_assets.py`：模型符号改从共享模型导入，同步文档引用；绘制函数体未改，导入闭包不再到达 QWidget。
+  - `presentation/qt/quick/card_paint_types.py`、`quick/theme.py`、`quick/discovery_session.py`、`quick/rack.py`、`quick/rack_session.py`：模型/图片/几何符号直接改从 `instrument_card_model` 导入，Quick 对 `device_cards` 导入清零。
+  - `presentation/qt/instrument_discovery_panel.py`、`rack_overview_page.py`、`scan_card.py`：直接消费者机械拆分控件与模型导入，同步两处文档引用。
+  - 新增 `tests/ui/test_instrument_card_model.py`：18 个直接用例，覆盖数据只读与 caption、设备码回退、图片角色/型号解析、主体边界、去色 alpha/DPR、GUI 线程缓存身份、尺寸契约、固定行几何、窄卡片不重叠、状态行高度、QtWidgets 导入闭包与 Quick 零导入门禁。
+  - `tests/ui/test_device_cards.py`、`test_card_assets.py`、`test_quick_card_rows.py`、`test_quick_instrument_card.py`、`test_quick_theme.py`、`test_rack_overview_page.py`、`test_scan_card.py`、`test_connection_page_port.py`、`tests/test_asset_budget.py`、`tests/integration/device_discovery/test_identity_resolution.py`、`test_panel_presentation.py`：仅机械调整模型/控件导入来源或同步注释，断言、容差、用例数未变。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_instrument_card_model tests.ui.test_device_cards tests.ui.test_card_assets -v` → 退出码 0，`Ran 37 tests ... OK`；`& $python tools/run_tests.py --layer ui` → 退出码 0，编译检查、依赖核对与仓库门禁全过，`Ran 1765 tests ... OK`。补充 `& $python tools/run_tests.py --layer integration` → 退出码 0，门禁、1765 项 UI 与 28 个接线模块全部 OK。
+  - 比对判定：`& $python test_results/pg05/B3/ast_compare.py` → 退出码 0，`moved=41 stayed=3 failures=0`；固定 DPR 渲染与几何 before/after 文件逐行一致，31 条 QImage SHA-256 全部相同，20 组卡片/发现排布几何矩形差为 0，`pixel-identical=True`、`geometry_zero_diff=True`。
+  - 清单核对：子进程导入 `instrument_card_model` 与 `card_assets` 后 `sys.modules` 均不含 `PySide6.QtWidgets`；`git grep -nE 'from .*device_cards import|import .*device_cards' -- presentation/qt/quick` 退出码 1、0 行。
+- 反证：
+  - `reproof.py` 18 项全 `ok`：5 个共享符号在控件与模型中是同一对象；`CardRowPlan`、`device_code`、`instrument_picture_path`、`card_inner_rect`、`card_size`、`card_status_height`、`_content_rect`、`_PictureCache` 旧绑定不可达；无第二份模型实现。
+  - 控件模块仅剩自身实现所需的同名对象导入；其余生产/测试消费者均直接迁移到模型模块，不保留模型再导出清单。
+- 未授权决定：无。独立审查确认没有新增参数、默认值、异常分支或兼容分支影响后续步骤。
+- 计划澄清/范围偏差：
+  - 解释器：本地提示词模板的 `CONDA_PYTHON` 与仓库契约的 `AUTO_TEST_PYTHON` 键名不同；按仓库唯一来源读取 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18，符合 3.11.x 与依赖锁门禁。
+  - 范围偏差：4 个生产文件与 11 个测试文件为直接消费者机械导入/注释调整，已登记 D-009；无语义、断言、容差或用例数变化。范围内文件均有实际修改。
+- 判定：通过
+- 阻断解除条件：—
+- 剩余差异：无本步阻断或剩余行为差异。B3 不新增兼容再导出债；B1/B2 既有文档与 H9b 台账项仍按原记录处理。
+- 证据位置：本行、`test_results/pg05/B3/ast.txt`、`ast_compare.py`、`render-hashes.txt`、`render-hashes-before.txt`、`render-hashes-after.txt`、`render_hashes.py`、`ui.log`、`unittest.log`、`integration.log`、`reproof.txt`、`reproof.py`、`split_module.py`；审查复跑 `test_results/pg05/B3/review_{notes.txt,unittest.log,ui.log,ast.log,reproof.log,integration.log}`。
+
 ## 偏差台账
 
 | 编号 | 步骤 | 现象 | 类别 | 严重度 | 阻断 | 处置 | 影响后续步骤 | 证据 |
@@ -88,6 +115,7 @@
 | D-006 | B2 | `presentation/qt/quick/theme.py:401` 注释仍写“与 `power_card` 的布局常量逐项同值”，同文件其余已改指 | 文档 | 低 | 否 | 登记，H 阶段同步 | H | `presentation/qt/quick/theme.py:401` |
 | D-007 | B2 | `quick/PowerSupplyCard.qml:18` 同类注释漂移，D-004 仅登记了 `PowerConfigurationForm.qml:85` | 文档 | 低 | 否 | 登记，D-004 扩项，H 阶段同步 | H | `presentation/qt/quick/PowerSupplyCard.qml:18` |
 | D-008 | B2 | 工作树多出未跟踪 `tools/demo_video_compose.py`（执行提示词只登记了 `demo_video_capture.py`） | 范围观察 | 低 | 否 | 登记：演示视频剪辑工具，与 B2 无交集，未判越界 | 无 | `tools/demo_video_compose.py` 首行 docstring |
+| D-009 | B3 | 直接消费者机械接入调整涉及范围外 4 个生产文件与 11 个测试文件：`instrument_discovery_panel.py`、`rack_overview_page.py`、`scan_card.py`、`quick/rack_session.py`，以及设备发现接线、资产预算和 UI 测试若干 | 范围偏差 | 低 | 否 | 接受：仅拆分模型/控件导入或同步注释，无语义、断言、容差或用例数变化；独立审查通过 | 无 | `test_results/pg05/B3/review_notes.txt`、`reproof.txt` |
 
 ## 待核实
 

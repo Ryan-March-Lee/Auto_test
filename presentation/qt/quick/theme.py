@@ -47,7 +47,7 @@ from ..card_deal_animation import (
     RETURN_FLY_MS,
     RETURN_FLY_STAGGER_MS,
 )
-from ..device_cards import (
+from ..instrument_card_model import (
     CARD_ADDRESS_HEIGHT,
     CARD_BORDER_WIDTH,
     CARD_CODE_HEIGHT,
@@ -190,7 +190,7 @@ POWER_SETTING_ROW_HEIGHT = 30.0
 POWER_SETTING_BOX_HEIGHT = 28.0
 POWER_INDICATOR_SIZE = 14.0
 
-#: 卡片行高：``device_cards.card_caption_height()`` / ``_status_line_height()`` 的字体
+#: 卡片行高：``instrument_card_model.card_caption_height()`` / ``_status_line_height()`` 的字体
 #: 度量结果。两者都要 QGuiApplication 才能算，因此模块导入阶段不能调用——这里登记
 #: 同值常量，由 ``tests/ui/test_quick_card_rows.py`` 在应用就绪后与 Widgets 逐项比对。
 CARD_CAPTION_HEIGHT = 14

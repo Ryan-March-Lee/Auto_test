@@ -2,7 +2,7 @@
 
 import unittest
 
-from presentation.qt import device_cards, rack_overview_page, scan_card
+from presentation.qt import instrument_card_model, rack_overview_page, scan_card
 from presentation.qt import welcome_page, action_button, card_deal_animation
 from presentation.qt import power_card, power_card_wall
 from presentation.qt.quick import theme as quick_theme_module
@@ -30,21 +30,21 @@ class QuickThemeTests(unittest.TestCase):
 
     def test_card_geometry_matches_device_cards(self):
         theme = self.theme()
-        self.assertEqual(theme["cardWidth"], device_cards.CARD_WIDTH)
-        self.assertEqual(theme["cardHeight"], device_cards.CARD_HEIGHT)
-        self.assertEqual(theme["cardMinWidth"], device_cards.CARD_MIN_WIDTH)
-        self.assertEqual(theme["cardBorderWidth"], device_cards.CARD_BORDER_WIDTH)
-        self.assertEqual(theme["cardCodeHeight"], device_cards.CARD_CODE_HEIGHT)
-        self.assertEqual(theme["cardPictureHeight"], device_cards.CARD_PICTURE_HEIGHT)
-        self.assertEqual(theme["cardPictureMargin"], device_cards.CARD_PICTURE_MARGIN)
+        self.assertEqual(theme["cardWidth"], instrument_card_model.CARD_WIDTH)
+        self.assertEqual(theme["cardHeight"], instrument_card_model.CARD_HEIGHT)
+        self.assertEqual(theme["cardMinWidth"], instrument_card_model.CARD_MIN_WIDTH)
+        self.assertEqual(theme["cardBorderWidth"], instrument_card_model.CARD_BORDER_WIDTH)
+        self.assertEqual(theme["cardCodeHeight"], instrument_card_model.CARD_CODE_HEIGHT)
+        self.assertEqual(theme["cardPictureHeight"], instrument_card_model.CARD_PICTURE_HEIGHT)
+        self.assertEqual(theme["cardPictureMargin"], instrument_card_model.CARD_PICTURE_MARGIN)
         self.assertEqual(theme["cardPictureMutedOpacity"],
-                         device_cards.CARD_PICTURE_MUTED_OPACITY)
+                         instrument_card_model.CARD_PICTURE_MUTED_OPACITY)
         self.assertEqual(
             (theme["cardContentMarginLeft"], theme["cardContentMarginTop"],
              theme["cardContentMarginRight"], theme["cardContentMarginBottom"]),
-            device_cards.CARD_CONTENT_MARGINS,
+            instrument_card_model.CARD_CONTENT_MARGINS,
         )
-        self.assertEqual(theme["cardContentSpacing"], device_cards.CARD_CONTENT_SPACING)
+        self.assertEqual(theme["cardContentSpacing"], instrument_card_model.CARD_CONTENT_SPACING)
 
     def test_scan_card_geometry_and_motion_match_scan_card_module(self):
         theme = self.theme()

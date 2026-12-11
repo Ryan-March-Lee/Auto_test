@@ -128,7 +128,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### B3 迁出仪器卡片模型、图片与几何
 
-- [ ] 完成。预计一天。
+- [x] 完成。预计一天。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/device_cards.py`、`presentation/qt/card_assets.py`、新增 `presentation/qt/instrument_card_model.py`、`presentation/qt/quick/discovery_session.py`、`presentation/qt/quick/rack.py`、`presentation/qt/quick/card_paint_types.py`、`presentation/qt/quick/theme.py`；新增 `tests/ui/test_instrument_card_model.py`。
 - **执行策略**为将 `InstrumentCardData`、`CardRowPlan`、行计划函数、`device_code`、图片缓存与几何函数迁到 `instrument_card_model.py`，迁移卡片与资产消费者；Widgets 的 `InstrumentImage`、`InstrumentCard`、`_ElidedLabel` 留在 `device_cards.py`。

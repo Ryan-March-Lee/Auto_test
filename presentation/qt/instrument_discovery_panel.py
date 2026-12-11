@@ -78,7 +78,7 @@
 “查找设备”不是普通按钮而是一张自绘的深色卡片（:mod:`presentation.qt.scan_card`）：卡片
 正中是渐变标题，内部有光带与粒子自己在动；鼠标进来时卡面上的字淡到看不见（0.6s，见那个
 模块的说明）。卡片外面只有一层投影，没有霓虹柔光。那张按钮的大小由仪器卡片决定
-（:data:`presentation.qt.device_cards.CARD_WIDTH` × :data:`CARD_HEIGHT`），因此与结果区里的
+（:data:`presentation.qt.instrument_card_model.CARD_WIDTH` × :data:`CARD_HEIGHT`），因此与结果区里的
 仪器卡片一样大；版面里的占位、可点区域与悬停范围都只有卡片。它只负责外观与动效，点击
 行为仍由本面板的 :meth:`InstrumentDiscoveryPanel.request_scan` 接手。
 """
@@ -127,12 +127,12 @@ from .card_deal_animation import (
     CardDealItem,
 )
 from .config_form_bindings import binding_device_key  # noqa: F401
-from .device_cards import (
+from .device_cards import InstrumentCard
+from .instrument_card_model import (
     CARD_HEIGHT,
     CARD_MIN_WIDTH,
     CARD_WIDTH,
     _MAX_COLUMNS,
-    InstrumentCard,
     InstrumentCardData,
     device_code,
     instrument_picture_path,

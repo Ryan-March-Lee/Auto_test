@@ -13,7 +13,7 @@ from pathlib import Path
 from PySide6.QtGui import QImage, QImageReader
 
 from presentation.qt.connection_diagrams import CABLE_PICTURE_FILE, PICTURE_FILES
-from presentation.qt.device_cards import instrument_picture_path
+from presentation.qt.instrument_card_model import instrument_picture_path
 from presentation.qt.theme import WELCOME_BACKGROUND_FILE
 from presentation.qt.ui_loader import UI_DIRECTORY
 from release_manifest import RELEASE_FILES, build_manifest

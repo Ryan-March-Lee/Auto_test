@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QUICK_BACKEND", "software")
 from PySide6.QtQuickWidgets import QQuickWidget
 from PySide6.QtWidgets import QApplication
 
-from presentation.qt.device_cards import (
+from presentation.qt.instrument_card_model import (
     CARD_CODE_HEIGHT,
     CARD_CONTENT_MARGINS,
     CARD_CONTENT_SPACING,

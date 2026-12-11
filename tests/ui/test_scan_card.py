@@ -316,7 +316,7 @@ def _card_point(stack, pose, x_local: float, y_local: float) -> tuple[float, flo
 
 def _card_extent(pose) -> tuple[float, float]:
     """一张卡转了一个角度之后，轴对齐包围盒从舞台中心伸出去多远。"""
-    from presentation.qt.device_cards import CARD_HEIGHT, CARD_WIDTH
+    from presentation.qt.instrument_card_model import CARD_HEIGHT, CARD_WIDTH
 
     radians = math.radians(pose.angle)
     half_width = (

@@ -4,8 +4,8 @@ QML 是声明式语言，不能直接调用 Widgets 的 ``paintEvent``；要让�
 就把整块绘制做成 ``QQuickPaintedItem``，它内部调用 Widgets 已在用的绘制函数：
 
 - :class:`CardFrontPainted` 调用 :func:`presentation.qt.card_assets.render_card_front`，
-  卡片内容来自同一份 :class:`~presentation.qt.device_cards.InstrumentCardData`，行位置
-  由 :func:`~presentation.qt.device_cards.card_row_plan` 算定，仪器图按主体包围盒等比
+  卡片内容来自同一份 :class:`~presentation.qt.instrument_card_model.InstrumentCardData`，行位置
+  由 :func:`~presentation.qt.instrument_card_model.card_row_plan` 算定，仪器图按主体包围盒等比
   放入图片区、未选中时去色变淡——因此与真实卡片的版面逐项同源；
 - :class:`CardShadowPainted` 画卡片外面那一圈投影（卡片本体压在它上面）；
 - :class:`ScanCardPainted` 调用 :func:`presentation.qt.scan_card.paint_scan_card`，与
@@ -56,7 +56,7 @@ from ..card_deal_animation import (
     CardDealItem,
     DealScene,
 )
-from ..device_cards import CARD_HEIGHT, CARD_WIDTH, InstrumentCardData, card_row_plan
+from ..instrument_card_model import CARD_HEIGHT, CARD_WIDTH, InstrumentCardData, card_row_plan
 from ..power_card_model import PowerChannelData, PowerSupplyCardData
 from ..power_card_morph import PowerCardMorphItem, paint_power_card_morph
 from ..power_card_paint import render_power_card

@@ -70,7 +70,7 @@ from .config_form_bindings import (
     effective_device_bindings,
     power_supply_bindings,
 )
-from .device_cards import (
+from .instrument_card_model import (
     CARD_HEIGHT,
     CARD_WIDTH,
     InstrumentCardData,
@@ -1791,7 +1791,7 @@ class RackOverviewPage(QWidget):
 
         卡片正面用与真实卡片同源的 :func:`render_card_front` 按**选中态**渲染（白底、
         黑字、彩色原图）。电源卡按卡片**当前尺寸**出图：结果区会把卡片收窄到
-        :data:`~presentation.qt.device_cards.CARD_MIN_WIDTH`，如果仍按理想宽度出图，
+        :data:`~presentation.qt.instrument_card_model.CARD_MIN_WIDTH`，如果仍按理想宽度出图，
         动画第一帧的字会先变小一次。起始矩形取卡片当前的全局位置，因此第一帧与结果区
         里的卡片一致。两侧的仪器卡仍按设计尺寸出图，它们在页面里按固定宽高摆放，不能
         被横向拉伸。

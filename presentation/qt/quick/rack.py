@@ -5,7 +5,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Property, Signal, Slot, QUrl
 from PySide6.QtGui import QGuiApplication
 
-from ..device_cards import instrument_picture_path
+from ..instrument_card_model import instrument_picture_path
 
 class RackBinding(QObject):
     changed = Signal()

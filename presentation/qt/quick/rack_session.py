@@ -7,7 +7,7 @@ from PySide6.QtGui import QGuiApplication, QImage
 
 from ..config_form_bindings import effective_device_bindings, power_supply_bindings
 from ..config_projection import projected_driver_mode
-from ..device_cards import instrument_picture_path
+from ..instrument_card_model import instrument_picture_path
 from ..rack_layout import SLOT_COUNT, move_rack_supply, valid_rack_slots
 
 

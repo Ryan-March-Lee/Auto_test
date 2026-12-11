@@ -24,14 +24,14 @@ from presentation.qt.card_assets import (  # noqa: E402
     render_card_back,
     render_card_front,
 )
-from presentation.qt.device_cards import (  # noqa: E402
+from presentation.qt.device_cards import InstrumentCard  # noqa: E402
+from presentation.qt.instrument_card_model import (  # noqa: E402
     CARD_BORDER_WIDTH,
     CARD_CONTENT_SPACING,
     CARD_HEIGHT,
     CARD_MIN_WIDTH,
     CARD_PICTURE_HEIGHT,
     CARD_WIDTH,
-    InstrumentCard,
     InstrumentCardData,
     card_address_rect,
     card_border_width,

@@ -11,7 +11,7 @@ RF 关闭、取消和等待回调工作：
 
 - 不打开/关闭 VISA 资源，不实现仪器侧重连动作，也不直接持有设备端口；
 - 不拥有扫描点和测量结果，硬件动作仍由
-  :class:`application.measurements.services.AmplifierMeasurementService` 执行；
+  :class:`application.measurements.amplifier_service.AmplifierMeasurementService` 执行；
 - ``DeviceCapabilityError`` 不进入自动重试：身份、配置或保护能力不满足时保留人工
   确认入口，不能把未知偏置状态当成可继续测量；
 - 恢复前已被消费的异常上的清理失败事实必须保留并转移给最终主异常。

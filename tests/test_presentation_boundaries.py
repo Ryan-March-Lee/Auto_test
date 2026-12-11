@@ -22,9 +22,7 @@ from tests.support.run_flow_contract import (
     signal_connections,
 )
 from tests.support.architecture_imports import (
-    LAYER_DEPENDENCY_IMPORT_BASELINE,
-    baseline_differences,
-    current_dependency_baseline,
+    current_dependency_violations,
 )
 from tests.test_architecture_dependencies import _worker_construction_violations
 
@@ -470,16 +468,18 @@ class PresentationBoundaryTests(unittest.TestCase):
     def test_legacy_qt_composition_module_is_deleted(self):
         self.assertFalse((QT_ROOT / "composition.py").exists())
 
-    def test_presentation_app_dependency_baseline_is_exact(self):
-        """PG-04 P0-1：表现层现有 app 导入只减不增，含相对/函数内导入。"""
-        actual = {"presentation -> app": current_dependency_baseline()["presentation -> app"]}
-        declared = {"presentation -> app": LAYER_DEPENDENCY_IMPORT_BASELINE["presentation -> app"]}
-        added, removed = baseline_differences(actual, declared)
-        self.assertEqual(added, [], "presentation 不得新增 app 依赖: " + "; ".join(added))
+    def test_presentation_app_dependency_matrix_is_clean(self):
+        """PG-04 G2：表现层没有未登记的组合根 app 导入（含相对/函数内导入）。"""
+        violations = current_dependency_violations()["presentation -> app"]
         self.assertEqual(
-            removed,
-            [],
-            "删除表现层 app 依赖后必须同步收缩 P0-1 基线: " + "; ".join(removed),
+            violations,
+            {},
+            "presentation 不得依赖 app（仅两个启动入口白名单除外）: "
+            + "; ".join(
+                f"{file} imports {module}: {sorted(names)}"
+                for file, modules in violations.items()
+                for module, names in modules.items()
+            ),
         )
 
     def test_new_qt_modules_do_not_import_legacy_gui(self):

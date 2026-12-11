@@ -18,7 +18,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from app.run_context import PreparedRun, load_prepared_run
+from application.dto.prepared_run import PreparedRun
+from app.run_context import load_prepared_run
 from app.gui_runtime import (
     create_amplifier_measurement,
     create_cable_loss_measurement,
@@ -66,7 +67,7 @@ def _broken_contract_run(hardware_config_path=None):
 
     绑定 :class:`PreparedRun` 的真实方法，保证替身与生产对象的判定规则一致。
     """
-    from app.run_context import PreparedRun
+    from application.dto.prepared_run import PreparedRun
 
     return type(
         "BrokenContractRun",

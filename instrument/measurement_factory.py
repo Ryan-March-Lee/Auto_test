@@ -31,14 +31,12 @@ only logged.
 硬件模式的配置权威是**当前运行目录内冻结的硬件配置快照**：生产组合根
 :func:`app.gui_runtime.connect_instruments` 负责 manifest 校验、文件读取并注入配置
 Mapping。本模块不读取文件，也不感知配置来源；它只校验传入的装配事实，并在任何 VISA
-资源打开前完成计划校验。字符串路径加显式 ``config_loader`` 的入口仅为迁移期包装，
-兼容清理阶段 G1 删除；instrument 自身不导入 infrastructure。
+资源打开前完成计划校验。instrument 自身不导入 infrastructure。
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
-from pathlib import Path
 from typing import Any
 
 import pyvisa
@@ -92,11 +90,9 @@ logger = get_logger(__name__)
 
 
 def create_measurement_port(
-    hardware_config: str | Path | Mapping[str, Any] | None = None,
+    hardware_config: Mapping[str, Any] | None = None,
     *,
-    hardware_config_path: str | Path | None = None,
     mode: str = "hardware",
-    config_loader: Callable[[str | Path], Mapping[str, Any]] | None = None,
     recovery_scanner_factory: RecoveryScannerFactory | None = None,
     dut_power_plan: PowerGroupPlan | None = None,
     driver_power_plan: PowerGroupPlan | None = None,
@@ -108,11 +104,6 @@ def create_measurement_port(
     :func:`app.gui_runtime.connect_instruments` 校验运行快照后读取并注入；instrument
     只消费配置事实，不读取文件。仿真模式不打开任何 VISA 资源，因此不需要配置。
 
-    迁移期兼容包装：旧关键字 ``hardware_config_path`` 仍可用，但必须显式提供
-    ``config_loader``，由调用方负责配置 I/O。字符串或 :class:`~pathlib.Path` 位置参数
-    也走同一包装；没有加载器时直接失败，绝不隐式导入 infrastructure 或回退到默认
-    配置文件。新旧配置参数同时提供时拒绝歧义；该包装登记在 G1 删除。
-
     仿真模式的上电计划由调用方显式传入；没有计划就是“没有受管电源输出”，不会
     自行猜一组 gate/drain 通道。硬件模式从装配计划的 ``dut_power_plan`` /
     ``driver_power_plan`` 取冻结顺序。
@@ -121,18 +112,7 @@ def create_measurement_port(
     returned session.  Validation of addresses, channels and power plans happens
     before any VISA resource is opened (see :mod:`instrument.assembly_plan`).
     """
-    if hardware_config is not None and hardware_config_path is not None:
-        raise ValueError("hardware_config 与 hardware_config_path 不能同时提供")
-    if hardware_config_path is not None:
-        hardware_config = hardware_config_path
     if mode == "hardware":
-        if isinstance(hardware_config, (str, Path)):
-            if not callable(config_loader):
-                raise ValueError(
-                    "hardware 模式的配置路径只能由迁移期包装使用，且必须显式提供 "
-                    "config_loader；生产调用请注入已校验的硬件配置 Mapping"
-                )
-            hardware_config = config_loader(hardware_config)
         if not isinstance(hardware_config, Mapping):
             raise ValueError(
                 "hardware 模式必须提供硬件配置 Mapping（hardware_config）；"

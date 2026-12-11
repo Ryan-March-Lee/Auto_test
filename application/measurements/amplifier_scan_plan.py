@@ -10,7 +10,7 @@
 - 不读取配置或运行文件，不接触仪器，不发布事件，也不写诊断；
 - 不排序、不过滤、不自行补点；目标点顺序来自已校验的目标表或共享点位生成器；
 - 只把值对象与正式 DTO 当作输入输出边界，硬件动作、取消边界和清理仍由
-  :class:`application.measurements.services.AmplifierMeasurementService` 负责。
+  :class:`application.measurements.amplifier_service.AmplifierMeasurementService` 负责。
 
 信号源可设范围在这里定义唯一一份：驱动映射搜索的起点/终点约束和无驱动模式的
 “目标 DUT 输入 + 线①”预检共用同一组常量，不各写一份。epsilon 只吸收浮点误差：

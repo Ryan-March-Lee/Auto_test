@@ -17,10 +17,12 @@ from unittest.mock import patch
 
 from application.ports.cancellation import CancellationToken, MeasurementCancelled
 from application.dto.measurement_events import RealtimeDataEvent
-from application.measurements.services import (
+from application.measurements.driver_mapping_search import (
     DRIVER_MAPPING_HIT_TOLERANCE_DB,
     DRIVER_MAPPING_SOURCE_MAX_DBM,
     DRIVER_MAPPING_SOURCE_MIN_DBM,
+)
+from application.measurements.driver_mapping_service import (
     DriverMappingError,
     DriverPowerMappingService,
 )
@@ -361,7 +363,7 @@ class DriverMappingConvergenceTests(unittest.TestCase):
         service = _service(lambda source: source + 1.0, event_sink=sink)
 
         with self.assertLogs(
-            "pa_auto_test.application.measurements.services", level="INFO"
+            "pa_auto_test.application.measurements.driver_mapping_service", level="INFO"
         ) as log_records:
             service.run()
 
@@ -507,7 +509,7 @@ class DriverMappingFailureTests(unittest.TestCase):
         service = _service(lambda source: source + 0.5, instrument=instrument)
 
         with patch(
-            "application.measurements.services.DRIVER_MAPPING_MAX_ATTEMPTS_PER_TARGET",
+            "application.measurements.driver_mapping_service.DRIVER_MAPPING_MAX_ATTEMPTS_PER_TARGET",
             1,
         ):
             with self.assertRaisesRegex(DriverMappingError, "1 次测量内"):

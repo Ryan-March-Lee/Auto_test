@@ -3,7 +3,7 @@
 import unittest
 
 from application.errors import FailureRecord
-from application.measurements.services import CableLossService
+from application.measurements.cable_loss_service import CableLossService
 from application.ports.measurement_session import (
     CleanupRecord,
     CleanupStepStatus,

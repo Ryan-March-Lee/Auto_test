@@ -2,7 +2,7 @@ import unittest
 
 from application.ports.cancellation import CancellationToken, MeasurementCancelled
 from application.errors import MeasurementError
-from application.measurements.services import (
+from application.measurements.cable_loss_service import (
     CABLE_LOSS_GAIN_TOLERANCE_DB,
     CABLE_LOSS_MAX_LOSS_DB,
     CableLossService,

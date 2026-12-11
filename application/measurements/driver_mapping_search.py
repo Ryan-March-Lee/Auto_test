@@ -3,7 +3,7 @@
 本模块只回答“下一个源功率测哪里”和“哪条实测读数可以独立满足目标”：输入是已经
 测得的探测轨迹与目标输出，输出是候选源功率或明确的搜索终态。它不打开仪器、不
 发布事件、不写诊断快照，也不记录日志——硬件动作、取消检查点和失败现场仍由
-:class:`application.measurements.services.DriverPowerMappingService` 负责。
+:class:`application.measurements.driver_mapping_service.DriverPowerMappingService` 负责。
 
 保持不变的搜索语义：
 

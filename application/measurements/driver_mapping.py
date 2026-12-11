@@ -19,7 +19,7 @@ from application.dto import (
     generate_measurement_id,
 )
 from application.measurements.cleanup import attach_secondary_error, cleanup_facts
-from application.measurements.services import DriverPowerMappingService
+from application.measurements.driver_mapping_service import DriverPowerMappingService
 from application.measurements.timing import (
     DEFAULT_DRIVER_MAPPING_SETTLE_DELAY_S,
     settle_delay_from_config,

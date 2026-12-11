@@ -1,10 +1,9 @@
-"""设备侧仪器端口与测量契约的兼容再导出。
+"""设备侧仪器端口契约。
 
 ``InstrumentState``、低层信号源/频谱仪/电源端口和 ``InstrumentSession`` 是
-设备基础设施契约，继续由 instrument 拥有。测量服务消费的端口、恢复端口、
-能力常量与能力校验已下沉到
-:mod:`application.ports.measurement_instrument`；本模块只短期再导出同一组
-对象，迁移期入口在 PG-04 G1 删除。
+设备基础设施契约，由 instrument 拥有。测量服务消费的端口、恢复端口、能力常量与
+能力校验属于 application，只在
+:mod:`application.ports.measurement_instrument` 定义一份，本模块不再再导出。
 
 状态模型边界（PG-04 F2）：``InstrumentState`` 是**物理资源与安全清理状态**的唯一
 所有者，只描述一次仪器会话从创建到清理的资源事实，不写入 manifest，也不用于页面
@@ -24,32 +23,13 @@ from __future__ import annotations
 from enum import Enum
 from typing import Iterable, Protocol, runtime_checkable
 
-from application.ports.measurement_instrument import (
-    DRIVER_POWER_CAPABILITIES,
-    DUT_POWER_CAPABILITIES,
-    SIGNAL_MEASUREMENT_CAPABILITIES,
-    InstrumentCapabilityError,
-    MeasurementInstrumentPort,
-    PowerRecoveryPort,
-    SpectrumRecoveryPort,
-    require_measurement_capabilities,
-)
-
 
 __all__ = [
-    "DRIVER_POWER_CAPABILITIES",
-    "DUT_POWER_CAPABILITIES",
-    "SIGNAL_MEASUREMENT_CAPABILITIES",
-    "InstrumentCapabilityError",
     "InstrumentSession",
     "InstrumentState",
-    "MeasurementInstrumentPort",
-    "PowerRecoveryPort",
     "PowerSupplyPort",
     "SignalGeneratorPort",
     "SpectrumAnalyzerPort",
-    "SpectrumRecoveryPort",
-    "require_measurement_capabilities",
 ]
 
 

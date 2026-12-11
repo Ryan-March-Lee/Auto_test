@@ -1,4 +1,4 @@
-"""生产包跨层导入的共享 AST 扫描、精确基线与位置报告。"""
+"""生产包跨层导入的共享 AST 扫描、完整方向矩阵与位置报告。"""
 
 import ast
 from importlib.util import resolve_name
@@ -7,7 +7,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# 方向 -> (生产包, 禁止依赖的包根)。基线只允许收缩，不允许新增。
+# 方向 -> (生产包, 禁止依赖的包根)。方向矩阵不允许任何存量违规：
+# G2 已删除 P0-1 临时基线，任何新增导入都直接失败。
 FORBIDDEN_LAYER_DEPENDENCIES = {
     "application -> app": ("application", frozenset({"app"})),
     "application -> instrument": ("application", frozenset({"instrument"})),
@@ -15,16 +16,8 @@ FORBIDDEN_LAYER_DEPENDENCIES = {
     "presentation -> app": ("presentation", frozenset({"app"})),
 }
 WHOLE_MODULE_IMPORT = "<module>"
-
-# PG-04 P0-1 临时基线：方向 -> 文件 -> 模块 -> 导入名称。
-# 身份不含行号，格式调整不会失效；业务依赖只减不增，不允许改名顶替。
-# C-R1 将合法启动组合根导入移出基线，由独立白名单约束；G2 删除基线。
-LAYER_DEPENDENCY_IMPORT_BASELINE = {
-    "application -> app": {},
-    "application -> instrument": {},
-    "instrument -> infrastructure": {},
-    "presentation -> app": {},
-}
+# 目标模块无法静态确定的动态导入：启动入口白名单与包级矩阵都必须失败。
+UNRESOLVED_DYNAMIC_IMPORT = "<dynamic>"
 
 # 启动入口例外不是违规基线：只允许这两个精确文件从唯一组合根模块导入
 # 列出的符号。整包/模块导入、通配符、额外符号、其他 app 模块和动态导入
@@ -74,40 +67,122 @@ def _forbidden_module(module, forbidden_roots):
 
 
 def _dynamic_import_calls(tree):
-    """返回 import_module/__import__ 调用，包括通过 importlib 别名调用的形式。"""
-    names = {"__import__"}
+    """返回 ``{调用节点: 调用类别}``，包括 importlib/builtins 的别名形式。
+
+    类别为 ``import_module`` 或 ``builtin``。只按调用名识别，与 Python 的
+    ``__import__`` 和 ``importlib.import_module`` 参数语义分别解析。
+    """
+    functions = {"__import__": "builtin"}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "importlib":
-                    names.add(f"{alias.asname or 'importlib'}.import_module")
+                    functions[
+                        f"{alias.asname or 'importlib'}.import_module"
+                    ] = "import_module"
                 elif alias.name == "importlib.import_module":
-                    names.add(alias.asname or "importlib.import_module")
-        elif isinstance(node, ast.ImportFrom) and node.module == "importlib":
-            names.update(
-                alias.asname or alias.name
-                for alias in node.names
-                if alias.name == "import_module"
-            )
-    return [
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and ast.unparse(node.func) in names
-    ]
+                    functions[
+                        alias.asname or "importlib.import_module"
+                    ] = "import_module"
+                elif alias.name == "builtins":
+                    functions[
+                        f"{alias.asname or 'builtins'}.__import__"
+                    ] = "builtin"
+                elif alias.name == "builtins.__import__":
+                    functions[
+                        alias.asname or "builtins.__import__"
+                    ] = "builtin"
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "importlib":
+                for alias in node.names:
+                    if alias.name == "import_module":
+                        functions[alias.asname or alias.name] = "import_module"
+            elif node.module == "builtins":
+                for alias in node.names:
+                    if alias.name == "__import__":
+                        functions[alias.asname or alias.name] = "builtin"
+    return {
+        node: functions[ast.unparse(node.func)]
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) in functions
+    }
 
 
-def _dynamic_import_argument(node, package):
-    """解析动态导入的模块名；非字面量或非法相对导入返回 None。"""
-    if not node.args:
+def _literal_string(node):
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _argument(node, index, keyword):
+    """按位置或关键字取参数；两者都缺失时返回 None。"""
+    if index < len(node.args):
+        return node.args[index]
+    for item in node.keywords:
+        if item.arg == keyword:
+            return item.value
+    return None
+
+
+def _resolve_relative(name, package):
+    try:
+        return resolve_name(name, package)
+    except (ImportError, ValueError):
         return None
-    argument = node.args[0]
-    if not isinstance(argument, ast.Constant) or not isinstance(argument.value, str):
+
+
+def _dynamic_import_argument(node, package, kind):
+    """解析动态导入的目标模块；非字面量或非法相对导入返回 None。
+
+    ``importlib.import_module`` 的相对名字由 ``package`` 参数决定；``__import__``
+    的相对名字由 ``level`` 与调用方 ``__package__`` 决定。两者都不再按源文件所在
+    包“猜”目标，避免把 ``package="app"`` 解析成包内同名模块而漏报。
+    """
+    name = _literal_string(node.args[0]) if node.args else None
+    if name is None:
         return None
-    if argument.value.startswith("."):
-        try:
-            return resolve_name(argument.value, package)
-        except ImportError:
+    if kind == "import_module":
+        if not name.startswith("."):
+            return name
+        package_node = _argument(node, 1, "package")
+        package_value = (
+            package if package_node is None else _literal_string(package_node)
+        )
+        if package_value is None:
             return None
-    return argument.value
+        return _resolve_relative(name, package_value)
+
+    # __import__(name, globals=None, locals=None, fromlist=(), level=0)
+    level_node = _argument(node, 4, "level")
+    if level_node is None:
+        level = 0
+    elif (
+        isinstance(level_node, ast.Constant)
+        and isinstance(level_node.value, int)
+        and not isinstance(level_node.value, bool)
+    ):
+        level = level_node.value
+    else:
+        return None
+    if not level:
+        # level=0 时前导点是非法名字，不是相对导入。
+        return None if name.startswith(".") else name
+    if name.startswith("."):
+        return None
+    globals_node = _argument(node, 1, "globals")
+    if globals_node is None:
+        package_value = package
+    elif isinstance(globals_node, ast.Dict):
+        package_value = None
+        for key, value in zip(globals_node.keys, globals_node.values):
+            if _literal_string(key) == "__package__":
+                package_value = _literal_string(value)
+                break
+    else:
+        package_value = None
+    if package_value is None:
+        return None
+    return _resolve_relative("." * level + name, package_value)
 
 
 def dependency_imports_in_tree(
@@ -154,7 +229,9 @@ def dependency_imports_in_tree(
             # 常规 ``from app.gui_runtime import X``；星号导入同样按名称记录。
             record(module, module_names)
         elif isinstance(node, ast.Call) and node in dynamic_calls:
-            module = _dynamic_import_argument(node, package)
+            module = _dynamic_import_argument(
+                node, package, dynamic_calls[node]
+            )
             if module:
                 record(module)
     return found
@@ -173,14 +250,35 @@ def _unallowlisted_startup_app_imports(imports, source_path):
 
 
 def presentation_startup_app_import_violations(tree, source_path):
-    """返回启动入口白名单不允许的 ``(目标模块, 导入名称)``。"""
+    """返回启动入口白名单不允许的 ``(目标模块, 导入名称)``。
+
+    目标模块无法静态确定的动态导入记为 ``(UNRESOLVED_DYNAMIC_IMPORT, 行号: 表达式)``，
+    启动入口不能借它绕过“只允许精确具名导入”的约束。
+    """
     imports = dependency_imports_in_tree(tree, source_path, frozenset({"app"}))
     remaining = _unallowlisted_startup_app_imports(imports, source_path)
-    return sorted(
+    violations = sorted(
         (module, name)
         for module, names in remaining.items()
         for name in names
     )
+    package = ".".join(source_path.relative_to(ROOT).with_suffix("").parts[:-1])
+    violations.extend(
+        (UNRESOLVED_DYNAMIC_IMPORT, f"{node.lineno}: {ast.unparse(node)}")
+        for node, kind in _dynamic_import_calls(tree).items()
+        if _dynamic_import_argument(node, package, kind) is None
+    )
+    return violations
+
+
+def dynamic_import_targets(tree, source_path):
+    """返回可静态确定的动态导入目标模块名，供旧模块登记表检查。"""
+    package = ".".join(source_path.relative_to(ROOT).with_suffix("").parts[:-1])
+    return [
+        module
+        for node, kind in _dynamic_import_calls(tree).items()
+        if (module := _dynamic_import_argument(node, package, kind)) is not None
+    ]
 
 
 def dependency_import_sites(source_path, forbidden_roots, *, startup_allowlist=False):
@@ -230,8 +328,8 @@ def dynamic_import_violations_in_tree(tree, source_path):
     package = ".".join(source_path.relative_to(ROOT).with_suffix("").parts[:-1])
     return [
         (node.lineno, ast.unparse(node))
-        for node in _dynamic_import_calls(tree)
-        if _dynamic_import_argument(node, package) is None
+        for node, kind in _dynamic_import_calls(tree).items()
+        if _dynamic_import_argument(node, package, kind) is None
     ]
 
 
@@ -248,12 +346,13 @@ def current_dynamic_import_violations():
     return violations
 
 
-def current_dependency_baseline():
+def current_dependency_violations():
     """扫描四类禁止方向，返回 ``方向 -> 文件 -> 模块 -> 名称集合``。
 
-    合法 Qt 启动组合根导入由独立白名单约束，不计作 P0 违规存量。
+    G2 的完整包级矩阵：结果必须为每个方向都空的字典。合法 Qt 启动组合根
+    导入由独立白名单约束，不计作违规。
     """
-    baseline = {}
+    violations = {}
     for direction, (package, forbidden_roots) in FORBIDDEN_LAYER_DEPENDENCIES.items():
         files = {}
         for path in sorted((ROOT / package).rglob("*.py")):
@@ -262,21 +361,22 @@ def current_dependency_baseline():
                 imports = _unallowlisted_startup_app_imports(imports, path)
             if imports:
                 files[path.relative_to(ROOT).as_posix()] = imports
-        baseline[direction] = files
-    return baseline
+        violations[direction] = files
+    return violations
 
 
 def format_dependency_location_report(sites=None):
-    """生成 Markdown 位置报告；行号仅用于审查，不参与基线身份。"""
+    """生成 Markdown 位置报告；行号仅用于审查，不参与门禁身份。"""
     if sites is None:
         sites = current_dependency_sites()
     lines = [
         "# PG-04 P0 依赖违规位置清单",
         "",
         "> 由 `tests/support/architecture_imports.py` 的扫描结果生成。行号会随代码移动变化；",
-        "> 门禁身份按“文件 → 模块 → 名称”比较，不使用本清单作为白名单。",
+        "> 门禁按“文件 → 模块 → 名称”精确判定，不使用本清单作为白名单。",
+        "> G2 已删除 P0 临时违规基线并启用完整包级矩阵：任何新增跨层导入都直接失败。",
         "> 两个 Qt 启动入口的合法组合根导入由 `PRESENTATION_STARTUP_APP_IMPORTS`",
-        "> 独立精确约束，不作为 P0 违规存量列入本清单。",
+        "> 独立精确约束，不计作违规。",
         "",
     ]
     for direction, entries in sites.items():
@@ -291,27 +391,3 @@ def format_dependency_location_report(sites=None):
         )
         lines.append("")
     return "\n".join(lines)
-
-
-def baseline_differences(actual, declared):
-    """返回新增与过期条目；行号变化不影响基线身份。"""
-    added = []
-    removed = []
-    for direction in sorted(set(actual) | set(declared)):
-        actual_files = actual.get(direction, {})
-        declared_files = declared.get(direction, {})
-        for file in sorted(set(actual_files) | set(declared_files)):
-            actual_modules = actual_files.get(file, {})
-            declared_modules = declared_files.get(file, {})
-            for module in sorted(set(actual_modules) | set(declared_modules)):
-                actual_names = actual_modules.get(module, set())
-                declared_names = declared_modules.get(module, set())
-                new_names = sorted(actual_names - declared_names)
-                stale_names = sorted(declared_names - actual_names)
-                if new_names:
-                    added.append(f"{direction}: {file} imports {module}: {new_names}")
-                if stale_names:
-                    removed.append(
-                        f"{direction}: {file} no longer imports {module}: {stale_names}"
-                    )
-    return added, removed

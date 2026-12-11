@@ -8,7 +8,7 @@ import unittest
 from dataclasses import replace
 
 from application.dto import AmplifierInputError, DriverMappingTargetPoint
-from application.measurements import services
+from application.measurements import driver_mapping_search
 from application.measurements.amplifier_scan_plan import (
     SIGNAL_SOURCE_POWER_MAX_DBM,
     SIGNAL_SOURCE_POWER_MIN_DBM,
@@ -369,11 +369,23 @@ class ScanPlanContractTests(unittest.TestCase):
         self.assertEqual((target.dbm, source.dbm, driver_output), (-3.0, -1.0, None))
         self.assertEqual(point, (PowerDbm(-3.0), PowerDbm(-1.0), None))
 
-    def test_service_range_constants_come_from_the_single_definition(self):
-        self.assertIs(services.SIGNAL_SOURCE_POWER_MIN_DBM, SIGNAL_SOURCE_POWER_MIN_DBM)
-        self.assertIs(services.SIGNAL_SOURCE_POWER_MAX_DBM, SIGNAL_SOURCE_POWER_MAX_DBM)
-        self.assertIs(services.DRIVER_MAPPING_SOURCE_MIN_DBM, SIGNAL_SOURCE_POWER_MIN_DBM)
-        self.assertIs(services.DRIVER_MAPPING_SOURCE_MAX_DBM, SIGNAL_SOURCE_POWER_MAX_DBM)
+    def test_search_range_constants_come_from_the_single_definition(self):
+        self.assertIs(
+            driver_mapping_search.SIGNAL_SOURCE_POWER_MIN_DBM,
+            SIGNAL_SOURCE_POWER_MIN_DBM,
+        )
+        self.assertIs(
+            driver_mapping_search.SIGNAL_SOURCE_POWER_MAX_DBM,
+            SIGNAL_SOURCE_POWER_MAX_DBM,
+        )
+        self.assertIs(
+            driver_mapping_search.DRIVER_MAPPING_SOURCE_MIN_DBM,
+            SIGNAL_SOURCE_POWER_MIN_DBM,
+        )
+        self.assertIs(
+            driver_mapping_search.DRIVER_MAPPING_SOURCE_MAX_DBM,
+            SIGNAL_SOURCE_POWER_MAX_DBM,
+        )
 
     def test_non_input_object_is_rejected(self):
         with self.assertRaises(TypeError):

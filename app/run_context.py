@@ -1,10 +1,8 @@
 """Application composition for preparing a run before hardware access.
 
-运行数据契约 :class:`application.dto.prepared_run.PreparedRun` 已归 application；
+运行数据契约 :class:`application.dto.prepared_run.PreparedRun` 归 application；
 这里只保留创建与重开运行的装配函数。业务判据仍来自
 ``application.run_service`` 与 ``domain.configuration.rules``，不在此新增规则。
-
-``PreparedRun`` 的再导出仅用于迁移兼容，登记在 PG-04 G1 删除。
 """
 
 from __future__ import annotations
@@ -13,7 +11,7 @@ import platform
 from pathlib import Path
 from typing import Any, Mapping
 
-from application.dto.prepared_run import PreparedRun
+from application.dto.prepared_run import PreparedRun as _PreparedRun
 from application.ports.config_repository import ConfigurationLoadResult
 from application.ports.run_repository import RunRepositoryPort
 from application.simulation_run import reject_simulated_run
@@ -33,7 +31,6 @@ from infrastructure.persistence.run_repository import RunRepository
 
 
 __all__ = [
-    "PreparedRun",
     "create_prepared_run",
     "environment_version",
     "load_prepared_run",
@@ -50,7 +47,7 @@ def create_prepared_run(
     paths: PathService | None = None,
     run_repository: RunRepositoryPort | None = None,
     hardware_config: Mapping[str, Any],
-) -> PreparedRun:
+) -> _PreparedRun:
     """Create an immutable run snapshot (``runs/<run_id>/``).
 
     This is the step-3 "创建运行" entry point: the configuration is validated as
@@ -81,7 +78,7 @@ def create_prepared_run(
         run_id=snapshot.run_id,
         software_version=software_version,
     )
-    return PreparedRun(
+    return _PreparedRun(
         loaded.configuration,
         context,
         Path(snapshot.run_directory),
@@ -118,7 +115,7 @@ def load_prepared_run(
     config_path: Path | None = None,
     paths: PathService | None = None,
     run_repository: RunRepositoryPort | None = None,
-) -> PreparedRun:
+) -> _PreparedRun:
     """Reconstruct a :class:`PreparedRun` from an existing ``runs/<run_id>/`` run.
 
     This is the step-7 "reopen by run_id" entry point.  It refuses to reopen a
@@ -151,7 +148,7 @@ def load_prepared_run(
         software_version=environment_version(),
     )
     layout = repository.layout(run_id)
-    return PreparedRun(
+    return _PreparedRun(
         configuration,
         context,
         Path(layout.run_directory),

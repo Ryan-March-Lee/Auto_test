@@ -2,7 +2,7 @@ import unittest
 
 from instrument.measurement_adapter import PortMeasurementAdapter
 from instrument.session import ManagedInstrumentSession
-from application.measurements.services import DriverPowerMappingService
+from application.measurements.driver_mapping_service import DriverPowerMappingService
 from instrument.flow.cleanup import SafetyCleanupAdapter
 from instrument.power_control import PowerChannelStep, PowerGroupPlan
 from instrument.simulation import (

@@ -1,17 +1,18 @@
 import ast
 from importlib.util import resolve_name
+import tempfile
 import unittest
 from functools import lru_cache
 from pathlib import Path
 from unittest.mock import patch
 
+from tests.support import architecture_imports
 from tests.support.architecture_imports import (
     FORBIDDEN_LAYER_DEPENDENCIES,
-    LAYER_DEPENDENCY_IMPORT_BASELINE,
     PRESENTATION_STARTUP_APP_IMPORTS,
-    baseline_differences,
-    current_dependency_baseline,
+    UNRESOLVED_DYNAMIC_IMPORT,
     current_dependency_sites,
+    current_dependency_violations,
     current_dynamic_import_violations,
     dependency_import_sites,
     dynamic_import_violations_in_tree,
@@ -336,26 +337,109 @@ def _package_root_import_violations(packages, forbidden_roots):
     return violations
 
 
-class LayerDependencyBaselineTests(unittest.TestCase):
-    """PG-04 P0-1：四类反向依赖按精确身份冻结，只减不增。"""
+class LayerDependencyMatrixTests(unittest.TestCase):
+    """PG-04 G2：完整包级矩阵，任何跨层依赖都直接失败，不保留临时基线。"""
 
-    def test_layer_dependency_import_baseline_is_exact(self):
-        actual = current_dependency_baseline()
-        added, removed = baseline_differences(actual, LAYER_DEPENDENCY_IMPORT_BASELINE)
+    def test_package_matrix_has_no_violation_in_any_forbidden_direction(self):
+        actual = current_dependency_violations()
         self.assertEqual(
-            added,
-            [],
-            "不得新增跨层依赖；请经 application 端口注入，不要扩充基线: "
-            + "; ".join(added),
+            set(actual),
+            set(FORBIDDEN_LAYER_DEPENDENCIES),
+            "包级矩阵必须覆盖全部禁止方向",
+        )
+        for direction, violations in actual.items():
+            with self.subTest(direction=direction):
+                self.assertEqual(
+                    violations,
+                    {},
+                    "禁止方向出现跨层依赖；请经 application 端口注入，而不是扩充基线: "
+                    + "; ".join(
+                        f"{file} imports {module}: {sorted(names)}"
+                        for file, modules in violations.items()
+                        for module, names in modules.items()
+                    ),
+                )
+
+    def test_forbidden_direction_counterexample_is_detected(self):
+        """写入一条 application -> app 导入时，包级判定必须失败。"""
+        path = ROOT / "application" / "counterexample.py"
+        tree = ast.parse("from app.events import MessageEvent\n")
+        detected = dependency_imports_in_tree(
+            tree, path, FORBIDDEN_LAYER_DEPENDENCIES["application -> app"][1]
+        )
+        self.assertEqual(detected, {"app.events": {"MessageEvent"}})
+
+    def test_relative_forms_stay_inside_the_package_and_cannot_bypass_the_allowlist(self):
+        """相对导入按所在包解析；动态相对导入不能借 ``package`` 参数跨包。
+
+        静态相对导入只落到同一个顶层包；``import_module`` 的相对名字由显式
+        ``package`` 决定，因此把它写成动态导入也不能绕过启动白名单。
+        """
+        path = ROOT / "presentation" / "qt" / "quick" / "configuration_window.py"
+        tree = ast.parse(
+            "from ..pages import PageContext\n"
+            "from .measurements import local\n"
         )
         self.assertEqual(
-            removed,
-            [],
-            "删除存量依赖后必须同步收缩 P0-1 基线: " + "; ".join(removed),
+            dependency_imports_in_tree(tree, path, frozenset({"app"})), {}
         )
+        # 同一份导入若写成绝对路径就会命中，说明不是目录或文件豁免。
+        absolute = ast.parse("from app.qt_composition import default_paths\n")
+        self.assertEqual(
+            dependency_imports_in_tree(absolute, path, frozenset({"app"})),
+            {"app.qt_composition": {"default_paths"}},
+        )
+        self.assertEqual(
+            presentation_startup_app_import_violations(absolute, path), []
+        )
+        dynamic = ast.parse(
+            "from importlib import import_module\n"
+            "import_module('.qt_composition', package='app')\n"
+        )
+        self.assertEqual(
+            presentation_startup_app_import_violations(dynamic, path),
+            [("app.qt_composition", "<module>")],
+            "动态相对导入不能借 package 参数绕过白名单",
+        )
+
+    def test_package_matrix_reports_each_offending_file(self):
+        """矩阵不只返回四个方向：每个方向的违规文件都必须被点名。"""
+        cases = {
+            "application -> app": (
+                "application/dto/app_offender.py",
+                "from app.gui_runtime import connect_instruments\n",
+                {"app.gui_runtime": {"connect_instruments"}},
+            ),
+            "application -> instrument": (
+                "application/dto/instrument_offender.py",
+                "from instrument.ports import InstrumentSession\n",
+                {"instrument.ports": {"InstrumentSession"}},
+            ),
+            "instrument -> infrastructure": (
+                "instrument/infrastructure_offender.py",
+                "from infrastructure.logging.app_logging import get_logger\n",
+                {"infrastructure.logging.app_logging": {"get_logger"}},
+            ),
+            "presentation -> app": (
+                "presentation/qt/app_offender.py",
+                "from app.gui_runtime import connect_instruments\n",
+                {"app.gui_runtime": {"connect_instruments"}},
+            ),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative, source, _expected in cases.values():
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(source, encoding="utf-8")
+            with patch.object(architecture_imports, "ROOT", root):
+                violations = architecture_imports.current_dependency_violations()
+        for direction, (relative, _source, expected) in cases.items():
+            with self.subTest(direction=direction):
+                self.assertEqual(violations[direction], {relative: expected})
 
     def test_presentation_startup_imports_are_limited_to_declared_symbols(self):
-        """启动白名单与生产导入同步，presentation 违规基线保持为空。"""
+        """启动白名单与生产导入同步，presentation 违规矩阵保持为空。"""
         actual = {}
         for path in sorted((ROOT / "presentation").rglob("*.py")):
             tree = _tree(path)
@@ -370,7 +454,7 @@ class LayerDependencyBaselineTests(unittest.TestCase):
                     tree, path, frozenset({"app"})
                 )
         self.assertEqual(actual, PRESENTATION_STARTUP_APP_IMPORTS)
-        self.assertEqual(current_dependency_baseline()["presentation -> app"], {})
+        self.assertEqual(current_dependency_violations()["presentation -> app"], {})
 
     def test_presentation_startup_allowlist_rejects_same_name_in_other_file(self):
         path = ROOT / "presentation" / "qt" / "nested" / "main_window.py"
@@ -398,6 +482,21 @@ class LayerDependencyBaselineTests(unittest.TestCase):
                 "load('app.qt_composition')\n"
             ),
             "dynamic builtin": "__import__('app.qt_composition')\n",
+            "dynamic relative package": (
+                "from importlib import import_module\n"
+                "import_module('.qt_composition', package='app')\n"
+            ),
+            "dynamic builtins alias": (
+                "import builtins as builtins_alias\n"
+                "builtins_alias.__import__('app.qt_composition')\n"
+            ),
+            "dynamic builtin relative level": (
+                "__import__('qt_composition', {'__package__': 'app'}, level=1)\n"
+            ),
+            "dynamic unresolvable package": (
+                "from importlib import import_module\n"
+                "import_module('.qt_composition', package=destination)\n"
+            ),
         }
         expected = {
             "extra symbol": [
@@ -409,6 +508,15 @@ class LayerDependencyBaselineTests(unittest.TestCase):
             "dynamic importlib": [("app.qt_composition", "<module>")],
             "dynamic alias": [("app.qt_composition", "<module>")],
             "dynamic builtin": [("app.qt_composition", "<module>")],
+            "dynamic relative package": [("app.qt_composition", "<module>")],
+            "dynamic builtins alias": [("app.qt_composition", "<module>")],
+            "dynamic builtin relative level": [("app.qt_composition", "<module>")],
+            "dynamic unresolvable package": [
+                (
+                    UNRESOLVED_DYNAMIC_IMPORT,
+                    "2: import_module('.qt_composition', package=destination)",
+                )
+            ],
         }
         for label, source in cases.items():
             with self.subTest(case=label):
@@ -521,7 +629,7 @@ class LayerDependencyBaselineTests(unittest.TestCase):
         path = ROOT / "application" / "nested" / "deeper" / "baseline_example.py"
         source = (
             "import app.cancellation as cancellation\n"
-            "from app import events\n"
+            "from app import run_context\n"
             "from app.gui_runtime import load_prepared_run as load\n"
             "from typing import TYPE_CHECKING\n"
             "if TYPE_CHECKING:\n"
@@ -534,7 +642,7 @@ class LayerDependencyBaselineTests(unittest.TestCase):
             dependency_imports_in_tree(ast.parse(source), path, frozenset({"app", "instrument"})),
             {
                 "app.cancellation": {"<module>"},
-                "app.events": {"<module>"},
+                "app.run_context": {"<module>"},
                 "app.gui_runtime": {"load_prepared_run"},
                 "instrument.ports": {"MeasurementInstrumentPort"},
             },
@@ -605,7 +713,7 @@ class LayerDependencyBaselineTests(unittest.TestCase):
             "依赖迁移后必须同步更新仓库内位置清单",
         )
 
-    def test_location_report_covers_every_baseline_identity(self):
+    def test_location_report_covers_every_scanned_site(self):
         sites = current_dependency_sites()
         report = format_dependency_location_report(sites)
         for direction, entries in sites.items():
@@ -615,9 +723,13 @@ class LayerDependencyBaselineTests(unittest.TestCase):
                 self.assertGreater(line, 0)
                 self.assertIn(f"| `{file}` | {line} | `{module}` | `{name}` |", report)
                 reconstructed.setdefault(file, {}).setdefault(module, set()).add(name)
-            self.assertEqual(reconstructed, LAYER_DEPENDENCY_IMPORT_BASELINE[direction])
+            self.assertEqual(
+                reconstructed,
+                current_dependency_violations()[direction],
+                "位置清单必须与完整包级矩阵一致",
+            )
 
-    def test_scanner_reports_precise_sites_without_changing_baseline_identity(self):
+    def test_scanner_reports_precise_sites_without_a_writable_baseline(self):
         path = ROOT / "application" / "dto" / "measurement_requests.py"
         sites = dependency_import_sites(
             path, FORBIDDEN_LAYER_DEPENDENCIES["application -> app"][1]
@@ -625,20 +737,21 @@ class LayerDependencyBaselineTests(unittest.TestCase):
         self.assertTrue(all(line > 0 for line, _module, _name in sites))
         self.assertEqual(sites, [])
 
-    def test_baseline_rejects_additions_and_requires_synchronous_removal(self):
-        declared = {"application -> app": {"application/example.py": {"app.events": {"EventSink"}}}}
-        unchanged = {"application -> app": {"application/example.py": {"app.events": {"EventSink"}}}}
-        reduced = {"application -> app": {}}
-        added = {"application -> app": {
-            "application/example.py": {"app.events": {"EventSink", "MessageEvent"}},
-        }}
-        self.assertEqual(baseline_differences(unchanged, declared), ([], []))
-        self.assertEqual(baseline_differences(reduced, declared), ([], [
-            "application -> app: application/example.py no longer imports app.events: ['EventSink']",
-        ]))
-        self.assertEqual(baseline_differences(added, declared), ([
-            "application -> app: application/example.py imports app.events: ['MessageEvent']",
-        ], []))
+    def test_matrix_fails_on_a_new_direction_violation(self):
+        """新增违规不能靠“与空矩阵等价”通过；矩阵扫描本身必须报告它。"""
+        direction = "application -> app"
+        path = ROOT / "application" / "dto" / "measurement_requests.py"
+        self.assertEqual(current_dependency_violations()[direction], {})
+        detected = dependency_imports_in_tree(
+            ast.parse("from app.events import MessageEvent\n"),
+            path,
+            FORBIDDEN_LAYER_DEPENDENCIES[direction][1],
+        )
+        self.assertEqual(
+            detected,
+            {"app.events": {"MessageEvent"}},
+            "矩阵必须拒绝新增 application -> app 依赖",
+        )
 
 
 class ProductionDependencyTests(unittest.TestCase):

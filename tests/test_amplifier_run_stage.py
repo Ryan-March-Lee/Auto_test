@@ -24,7 +24,7 @@ from unittest.mock import patch
 
 from application.ports.cancellation import CancellationToken, MeasurementCancelled
 from app.gui_runtime import (
-    adopt_external_stage_result,
+    build_external_stage_result_adoption,
     create_amplifier_measurement,
     create_cable_loss_measurement,
     prepare_configuration,
@@ -564,8 +564,9 @@ class AmplifierRunStageTests(unittest.TestCase):
         cable_reference = self._save_stage_cable_loss()
         mapping_reference = self._save_stage_driver_mapping()
 
+        adoption = build_external_stage_result_adoption(self.paths)
         self.assertTrue(
-            adopt_external_stage_result(
+            adoption.adopt(
                 prepared,
                 MeasurementStage.CABLE_LOSS,
                 cable_reference.path,
@@ -574,11 +575,10 @@ class AmplifierRunStageTests(unittest.TestCase):
                     size_bytes=cable_reference.size_bytes,
                 ),
                 consumer="amplifier",
-                paths=self.paths,
             )
         )
         self.assertTrue(
-            adopt_external_stage_result(
+            adoption.adopt(
                 prepared,
                 MeasurementStage.DRIVER_MAPPING,
                 mapping_reference.path,
@@ -587,7 +587,6 @@ class AmplifierRunStageTests(unittest.TestCase):
                     size_bytes=mapping_reference.size_bytes,
                 ),
                 consumer="amplifier",
-                paths=self.paths,
             )
         )
         imported_manifest = self.repository.load_manifest(RUN_ID)

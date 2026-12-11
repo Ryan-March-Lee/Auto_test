@@ -435,41 +435,6 @@ def build_external_stage_result_adoption(
     )
 
 
-class GuiExternalStageResultAdoption(ExternalStageResultAdoption):
-    """Composition wrapper retained for historical app-level callers."""
-
-    def __init__(self, *, paths: PathService | None = None) -> None:
-        self._adoption = build_external_stage_result_adoption(paths)
-
-    def adopt(
-        self,
-        prepared_run: PreparedRun,
-        stage: MeasurementStage | str,
-        path: Path | str,
-        *,
-        digest: StageResultDigest | None,
-        consumer: str,
-    ) -> bool:
-        return self._adoption.adopt(
-            prepared_run, stage, path, digest=digest, consumer=consumer
-        )
-
-
-def adopt_external_stage_result(
-    prepared_run: PreparedRun,
-    stage: MeasurementStage | str,
-    path: Path | str,
-    *,
-    digest: StageResultDigest | None,
-    consumer: str,
-    paths: PathService | None = None,
-) -> bool:
-    """兼容包装：业务采用逻辑由 application 用例拥有，这里只组合仓储。"""
-    return build_external_stage_result_adoption(paths).adopt(
-        prepared_run, stage, path, digest=digest, consumer=consumer
-    )
-
-
 def _preflight_driver_mapping_inputs(
     prepared_run: PreparedRun,
     input_reader: Any,

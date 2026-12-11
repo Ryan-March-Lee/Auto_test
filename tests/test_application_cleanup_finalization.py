@@ -7,9 +7,9 @@ from unittest.mock import patch
 from application.ports.cancellation import CancellationToken, MeasurementCancelled
 from application.errors import MeasurementError
 from application.measurements.cleanup import cleanup_facts
-from application.measurements.services import (
-    AmplifierMeasurementService,
-    CableLossService,
+from application.measurements.amplifier_service import AmplifierMeasurementService
+from application.measurements.cable_loss_service import CableLossService
+from application.measurements.driver_mapping_service import (
     DriverPowerMappingService,
 )
 from application.ports.measurement_session import (
@@ -193,7 +193,7 @@ class ApplicationCleanupFinalizationTests(unittest.TestCase):
                 self.assertEqual(facts.errors.count("rf off failed"), 1)
 
     def test_cable_stop_after_last_path2_read_prevents_completed_result(self):
-        from application.measurements.services import CableLossService
+        from application.measurements.cable_loss_service import CableLossService
 
         token = CancellationToken()
         saved = []
@@ -302,7 +302,7 @@ class ApplicationCleanupFinalizationTests(unittest.TestCase):
 
     def test_measurement_and_diagnostic_save_failures_keep_primary_and_cleanup_facts(self):
         from application.measurements import DriverPowerMappingUseCase
-        from application.measurements.services import DriverMappingError
+        from application.measurements.driver_mapping_service import DriverMappingError
         from tests.test_driver_mapping_use_case import _request as mapping_request
 
         class UnreachableTarget(_FailingCleanupInstrument):
@@ -359,7 +359,7 @@ class ApplicationCleanupFinalizationTests(unittest.TestCase):
     def test_diagnostic_payload_failure_still_marks_stage_failed(self):
         """诊断快照取副本失败只能记录，不能跳过阶段 failed 记账。"""
         from application.measurements import DriverPowerMappingUseCase
-        from application.measurements.services import DriverMappingError
+        from application.measurements.driver_mapping_service import DriverMappingError
         from tests.test_driver_mapping_use_case import _request as mapping_request
 
         class UnreachableTarget(_FailingCleanupInstrument):

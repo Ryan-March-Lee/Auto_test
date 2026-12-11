@@ -203,7 +203,7 @@ def _bare_run():
 
 def _contract_run_stub(*, hardware_config_path, run_repository=None):
     """运行契约替身：把 :class:`PreparedRun` 的方法作为类属性绑定，行为与生产一致。"""
-    from app.run_context import PreparedRun
+    from application.dto.prepared_run import PreparedRun
 
     return type(
         "ContractRunStub",

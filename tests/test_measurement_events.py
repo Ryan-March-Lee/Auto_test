@@ -6,7 +6,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import get_args, get_type_hints
 
-import app.events as legacy_events
 from application.dto import measurement_events
 from application.ports import measurement_events as measurement_event_ports
 
@@ -24,12 +23,6 @@ _EVENT_NAMES = (
 
 
 class MeasurementEventContractTests(unittest.TestCase):
-    def test_legacy_entry_reexports_the_same_event_objects(self):
-        for name in ("MeasurementEvent", "MeasurementEventType", *_EVENT_NAMES):
-            with self.subTest(name=name):
-                self.assertIs(getattr(legacy_events, name), getattr(measurement_events, name))
-        self.assertIs(legacy_events.EventSink, measurement_event_ports.EventSink)
-
     def test_event_fields_and_defaults_are_unchanged(self):
         timestamp = datetime(2026, 12, 9, tzinfo=timezone.utc)
         cases = (

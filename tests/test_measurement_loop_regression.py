@@ -1,7 +1,7 @@
 """同步测量循环的硬件动作和保护行为回归测试。
 
 历史入口 ``amplifier_measurement`` 的扫描逻辑已委托给正式实现
-:class:`application.measurements.services.AmplifierMeasurementService`，因此这里
+:class:`application.measurements.amplifier_service.AmplifierMeasurementService`，因此这里
 直接针对正式实现验证硬件动作顺序与 DUT 输入保护。
 """
 
@@ -14,7 +14,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from application.dto import AmplifierInputError, DrainChannel
-from application.measurements.services import AmplifierMeasurementService
+from application.measurements.amplifier_service import AmplifierMeasurementService
 from domain.measurement.values import Frequency
 from tests.contract_doubles import amplifier_inputs
 from tests.fakes import safety_cleanup_for

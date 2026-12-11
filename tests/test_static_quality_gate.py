@@ -28,6 +28,7 @@ import re
 import unittest
 from pathlib import Path
 
+from tests.support.architecture_imports import dynamic_import_targets
 from tests.support.run_flow_contract import (
     COORDINATOR_FINALIZATION_ENTRY_NAMES,
     FINALIZATION_TRANSACTION_ENTRY_NAMES,
@@ -127,7 +128,7 @@ BROAD_CATCH_BASELINE = {
         # 未知清理异常记录到服务事实后原样抛出；总清理保留主异常。
         "_Service._cleanup#1",
     ),
-    "application/measurements/services.py": (
+    "application/measurements/amplifier_service.py": (
         "AmplifierMeasurementService._finish_action#1",
     ),
     "application/run_service.py": (
@@ -466,14 +467,32 @@ def _module_exists(module):
     return ROOT.joinpath(*parts, "__init__.py").is_file()
 
 
-def _absolute_import_names(tree):
-    """返回全部绝对导入的模块名（不按包根筛选），用于旧模块登记表检查。"""
+def _absolute_import_names(tree, path=None):
+    """返回全部导入的模块名，用于旧模块登记表检查。
+
+    覆盖 ``from 包 import 子模块``、相对导入和字面量动态导入，避免退役模块换个
+    import 形状就绕过登记表；``path`` 用于解析相对导入和动态导入的包上下文。
+    """
     names = []
+    package_parts = [] if path is None else list(path.relative_to(ROOT).parent.parts)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
-            names.append(node.module)
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if node.level:
+                if path is None:
+                    continue
+                base = package_parts[: len(package_parts) - (node.level - 1)]
+                module = ".".join([*base, module]) if module else ".".join(base)
+            if module:
+                names.append(module)
+            names.extend(
+                f"{module}.{alias.name}" if module else alias.name
+                for alias in node.names
+            )
+    if path is not None:
+        names.extend(dynamic_import_targets(tree, path))
     return names
 
 
@@ -522,6 +541,7 @@ RETIRED_MODULE_NAMES = frozenset(
         "measurement_calculations",
         "measurement_lifecycle",
         "measurement_services",
+        "application.measurements.services",
         "app_logging",
         "project_paths",
         "legacy_config_conversion",
@@ -832,11 +852,45 @@ class ProductionPrintTests(unittest.TestCase):
 class LegacyImportTests(unittest.TestCase):
     """旧入口已删除：生产代码不得再导入它们，也不得导入不存在的模块路径。"""
 
+    def test_retired_measurement_services_module_stays_deleted(self):
+        """G1 已删除 services.py 兼容层，不得重新引入再导出空壳。"""
+        self.assertFalse(
+            (ROOT / "application" / "measurements" / "services.py").exists(),
+            "application.measurements.services 已退役；服务实现必须在各自的 "
+            "cable_loss_service / driver_mapping_service / amplifier_service 模块",
+        )
+
+    def test_retired_module_imports_are_detected_in_every_static_form(self):
+        """退役模块换成 from-package/相对/动态写法也必须被登记表拦下。"""
+        path = ROOT / "application" / "measurements" / "probe.py"
+        cases = {
+            "absolute module": "import application.measurements.services\n",
+            "from package submodule": (
+                "from application.measurements import services\n"
+            ),
+            "relative submodule": "from . import services\n",
+            "dynamic literal": (
+                "from importlib import import_module\n"
+                "import_module('application.measurements.services')\n"
+            ),
+        }
+        for label, source in cases.items():
+            with self.subTest(form=label):
+                self.assertEqual(
+                    _retired_imports(
+                        _absolute_import_names(ast.parse(source), path),
+                        RETIRED_MODULE_NAMES,
+                    ),
+                    ["application.measurements.services"],
+                )
+
     def test_production_code_imports_no_retired_modules(self):
         retired = _retired_module_names()
         offenders = []
         for path in _production_sources():
-            for module in _retired_imports(_absolute_import_names(_tree(path)), retired):
+            for module in _retired_imports(
+                _absolute_import_names(_tree(path), path), retired
+            ):
                 offenders.append(f"{_relative(path)} imports {module}")
         self.assertEqual(
             offenders,

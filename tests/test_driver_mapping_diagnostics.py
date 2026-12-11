@@ -15,7 +15,7 @@ from application.measurements.driver_mapping_diagnostics import (
     copy_failure_snapshot,
 )
 from application.measurements.driver_mapping_search import DriverMappingProbe
-from application.measurements.services import DriverMappingError
+from application.measurements.driver_mapping_service import DriverMappingError
 from domain.measurement.values import PowerDbm
 
 # 迁移前后一致的字段集合与顺序：追加的 ``stage_error`` / ``cleanup`` 由落盘方补上。
@@ -214,7 +214,7 @@ class ServiceSnapshotOwnershipTests(unittest.TestCase):
 
         service = _service(lambda source: source + 0.5)
         with patch(
-            "application.measurements.services.DRIVER_MAPPING_MAX_ATTEMPTS_PER_TARGET",
+            "application.measurements.driver_mapping_service.DRIVER_MAPPING_MAX_ATTEMPTS_PER_TARGET",
             1,
         ):
             with self.assertRaisesRegex(DriverMappingError, "1 次测量内"):

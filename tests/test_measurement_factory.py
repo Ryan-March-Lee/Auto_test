@@ -63,71 +63,33 @@ class MeasurementFactoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "hardware_config"):
             create_measurement_port(mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
 
-    def test_hardware_mode_loads_legacy_path_before_validating_and_creating_manager(self):
-        path = "legacy/config.json"
-        events = []
-        manager = _FakeResourceManager()
+    def test_hardware_mode_rejects_string_and_path_before_creating_manager(self):
+        """G1 已删除路径加载包装：字符串/Path 不能触发资源管理器或配置 I/O。"""
+        for value in ("legacy/config.json", Path("legacy/config.json")):
+            with self.subTest(value=value), patch(
+                "instrument.measurement_factory.pyvisa.ResourceManager"
+            ) as manager_factory:
+                with self.assertRaisesRegex(ValueError, "hardware_config"):
+                    create_measurement_port(
+                        value,
+                        mode="hardware",
+                        recovery_scanner_factory=_unused_recovery_scanner_factory,
+                    )
+                manager_factory.assert_not_called()
 
-        def load_config(received_path):
-            events.append(("loader", received_path))
-            return _hardware_config()
-
-        def create_manager():
-            events.append(("resource_manager",))
-            return manager
-
-        with patch(
-            "instrument.measurement_factory.pyvisa.ResourceManager",
-            side_effect=create_manager,
-        ):
-            port = create_measurement_port(
-                path, mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory, config_loader=load_config
-            )
-
-        self.assertEqual(events, [("loader", path), ("resource_manager",)])
-        self.assertEqual(manager.opened_addresses, ["SG", "SA", "PS"])
-        self.assertEqual(port.close_all(close_rf=True), [])
-
-    def test_hardware_mode_accepts_legacy_path_keyword_and_path_object(self):
-        path = Path("legacy/config.json")
-        loader = Mock(return_value=_hardware_config())
-        manager = _FakeResourceManager()
-        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
-            port = create_measurement_port(
-                hardware_config_path=path,
-                mode="hardware",
-                config_loader=loader,
-                recovery_scanner_factory=_unused_recovery_scanner_factory,
-            )
-        loader.assert_called_once_with(path)
-        self.assertEqual(port.close_all(close_rf=True), [])
-
-    def test_hardware_mode_rejects_legacy_path_without_explicit_loader(self):
-        with patch("instrument.measurement_factory.pyvisa.ResourceManager") as manager_factory:
-            with self.assertRaisesRegex(ValueError, "config_loader|config_path|配置路径"):
-                create_measurement_port("legacy/config.json", mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory)
-        manager_factory.assert_not_called()
-
-    def test_hardware_mode_rejects_loaded_invalid_mapping_before_creating_manager(self):
-        loader = Mock(return_value={})
-        with patch("instrument.measurement_factory.pyvisa.ResourceManager") as manager_factory:
-            with self.assertRaises(ValueError):
-                create_measurement_port(
-                    "legacy/config.json", mode="hardware", recovery_scanner_factory=_unused_recovery_scanner_factory, config_loader=loader
-                )
-        loader.assert_called_once_with("legacy/config.json")
-        manager_factory.assert_not_called()
-
-    def test_hardware_mode_rejects_conflicting_configuration_arguments(self):
-        with patch("instrument.measurement_factory.pyvisa.ResourceManager") as manager_factory:
-            with self.assertRaisesRegex(ValueError, "不能同时提供"):
-                create_measurement_port(
-                    _hardware_config(),
-                    hardware_config_path="legacy/config.json",
-                    mode="hardware",
-                    recovery_scanner_factory=_unused_recovery_scanner_factory,
-                )
-        manager_factory.assert_not_called()
+    def test_hardware_mode_rejects_removed_configuration_keywords(self):
+        """旧关键字不能再作为隐式配置入口；未知关键字在调用边界失败。"""
+        for keyword in ("hardware_config_path", "config_loader"):
+            with self.subTest(keyword=keyword), patch(
+                "instrument.measurement_factory.pyvisa.ResourceManager"
+            ) as manager_factory:
+                with self.assertRaises(TypeError):
+                    create_measurement_port(
+                        mode="hardware",
+                        recovery_scanner_factory=_unused_recovery_scanner_factory,
+                        **{keyword: object()},
+                    )
+                manager_factory.assert_not_called()
 
     def test_hardware_mode_rejects_invalid_mapping_before_creating_manager(self):
         with patch("instrument.measurement_factory.pyvisa.ResourceManager") as manager_factory:

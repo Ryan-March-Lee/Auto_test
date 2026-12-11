@@ -4,7 +4,7 @@ from pathlib import Path
 
 from application.dto.measurement_events import StoppedEvent
 from application.dto import AmplifierFrequencyResult, AmplifierMeasurementResult
-from application.measurements.services import AmplifierMeasurementService
+from application.measurements.amplifier_service import AmplifierMeasurementService
 from application.dto import measurement_result_from_document
 from infrastructure.persistence.json_result_repository import load_json_result
 from infrastructure.persistence.json_result_repository import save_measurement_model

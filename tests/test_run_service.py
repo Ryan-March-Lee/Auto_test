@@ -8,10 +8,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
-from app.run_context import PreparedRun as LegacyPreparedRun
+from application.dto.prepared_run import PreparedRun
 from app.run_context import create_prepared_run, load_prepared_run
 from application.dto.amplifier_inputs import DrainChannel, PowerPlan, SupplyChannel
-from application.dto.prepared_run import PreparedRun
 from application.ports.config_repository import ConfigurationLoadResult
 from application.run_service import (
     RunNotDiscardable,
@@ -1070,10 +1069,18 @@ class DiscardUnstartedRunTests(unittest.TestCase):
 
 
 class CreatePreparedRunTests(unittest.TestCase):
-    def test_prepared_run_has_one_definition_and_legacy_reexport(self):
+    def test_run_context_is_assembly_only_and_does_not_reexport_the_dto(self):
+        """G1：``PreparedRun`` 只由 application DTO 定义；app 只保留装配函数。"""
+        import app.run_context as run_context
+
+        self.assertNotIn("PreparedRun", run_context.__all__)
+        self.assertFalse(hasattr(run_context, "PreparedRun"))
+        for name in ("create_prepared_run", "load_prepared_run"):
+            self.assertIn(name, run_context.__all__)
+
+    def test_prepared_run_has_one_definition(self):
         from dataclasses import FrozenInstanceError
 
-        self.assertIs(LegacyPreparedRun, PreparedRun)
         with tempfile.TemporaryDirectory() as directory:
             repository = RunRepository(Path(directory) / "runs")
             prepared = create_prepared_run(

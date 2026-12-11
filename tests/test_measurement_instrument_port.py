@@ -9,17 +9,16 @@
 """
 
 import ast
+import tempfile
 import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
 
 from application.dto.measurement_requests import MeasurementRequest
-from application.measurements.services import (
-    AmplifierMeasurementService,
-    CableLossService,
-    DriverPowerMappingService,
-)
+from application.measurements.amplifier_service import AmplifierMeasurementService
+from application.measurements.cable_loss_service import CableLossService
+from application.measurements.driver_mapping_service import DriverPowerMappingService
 from application.ports.measurement_instrument import (
     DRIVER_POWER_CAPABILITIES,
     DUT_POWER_CAPABILITIES,
@@ -37,22 +36,36 @@ from tests.fakes import RecordingSafetyCleanup
 SERVICE_DIRECTORY = (
     Path(__file__).resolve().parents[1] / "application" / "measurements"
 )
+SERVICE_BASE_CLASS_NAMES = frozenset({"_Service", "ServiceBase"})
 
 
-def _service_module_paths():
-    """测量服务模块族：基类、服务入口与各独立服务模块。
+def _service_module_paths(directory=SERVICE_DIRECTORY):
+    """测量服务模块族：显式基类/恢复编排、``*_service`` 以及 ``_Service`` 子类。
 
-    E5 把基类与线损服务从 ``services.py`` 拆出；门禁必须跟着服务模块族扫描，
-    否则新模块里的 ``self.inst_ctrl`` 调用会绕过能力集合断言。
+    门禁必须跟着服务模块族扫描，否则新服务模块里的 ``self.inst_ctrl`` 调用会绕过
+    能力集合断言。G1 拆分出独立服务模块后，扫描范围按命名与类继承递归发现，
+    不再依赖某个固定文件名，也不会漏掉子包里的服务模块。
     """
-    return tuple(
-        sorted(
-            path
-            for path in SERVICE_DIRECTORY.glob("*.py")
-            if path.stem in {"services", "service_base", "amplifier_recovery"}
-            or path.stem.endswith("_service")
+    paths = []
+    for path in sorted(directory.rglob("*.py")):
+        if path.name == "__init__.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+        inherits_service_base = any(
+            isinstance(node, ast.ClassDef)
+            and any(
+                ast.unparse(base).split(".")[-1] in SERVICE_BASE_CLASS_NAMES
+                for base in node.bases
+            )
+            for node in ast.walk(tree)
         )
-    )
+        if (
+            path.stem in {"service_base", "amplifier_recovery"}
+            or path.stem.endswith("_service")
+            or inherits_service_base
+        ):
+            paths.append(path)
+    return tuple(paths)
 
 
 def _service_trees():
@@ -182,23 +195,72 @@ def _inst_ctrl_capability(node):
     return None
 
 
+def _declared_service_capabilities():
+    """每个正式服务声明的设备能力集合。
+
+    ``AmplifierMeasurementService`` 在驱动模式下才要求驱动电源能力，静态扫描无法
+    知道构造参数，因此按“驱动模式允许的超集”检查；模式收窄仍由构造期
+    ``required_capabilities`` 校验负责。
+    """
+    declared = {
+        service_type.__name__: capabilities
+        for service_type, _config, capabilities in SERVICE_CASES
+    }
+    declared[AmplifierMeasurementService.__name__] = (
+        SIGNAL_MEASUREMENT_CAPABILITIES
+        + DUT_POWER_CAPABILITIES
+        + DRIVER_POWER_CAPABILITIES
+    )
+    return declared
+
+
+def _service_capability_offenders(paths, trees):
+    """返回服务类调用了自身未声明设备能力的位置。
+
+    每个服务类单独判定，不把三个服务的调用合并成一个全局集合；否则线损服务调用
+    驱动电源能力会被“别的服务也调用过”掩盖。未登记能力集合的服务类直接失败，
+    防止新服务绕过声明。
+    """
+    declared = _declared_service_capabilities()
+    offenders = []
+    for path, tree in zip(paths, trees):
+        for node in ast.walk(tree):
+            if (
+                not isinstance(node, ast.ClassDef)
+                or not node.name.endswith("Service")
+                or node.name in SERVICE_BASE_CLASS_NAMES
+            ):
+                continue
+            if node.name not in declared:
+                offenders.append(f"{path.name}:{node.name} 未登记设备能力集合")
+                continue
+            for child in ast.walk(node):
+                capability = _inst_ctrl_capability(child)
+                if capability is not None and capability not in declared[node.name]:
+                    offenders.append(f"{path.name}:{node.name} 调用了 {capability}")
+    return offenders
+
+
 class MeasurementInstrumentPortTests(unittest.TestCase):
-    def test_migrated_contracts_have_a_single_application_definition(self):
+    def test_migrated_contracts_are_not_reexported_from_instrument(self):
         import instrument.ports as legacy_ports
 
-        migrated = {
-            "DRIVER_POWER_CAPABILITIES": DRIVER_POWER_CAPABILITIES,
-            "DUT_POWER_CAPABILITIES": DUT_POWER_CAPABILITIES,
-            "SIGNAL_MEASUREMENT_CAPABILITIES": SIGNAL_MEASUREMENT_CAPABILITIES,
-            "InstrumentCapabilityError": InstrumentCapabilityError,
-            "MeasurementInstrumentPort": MeasurementInstrumentPort,
-            "PowerRecoveryPort": PowerRecoveryPort,
-            "SpectrumRecoveryPort": SpectrumRecoveryPort,
-            "require_measurement_capabilities": require_measurement_capabilities,
-        }
-        for name, contract in migrated.items():
+        migrated = (
+            "DRIVER_POWER_CAPABILITIES",
+            "DUT_POWER_CAPABILITIES",
+            "SIGNAL_MEASUREMENT_CAPABILITIES",
+            "InstrumentCapabilityError",
+            "MeasurementInstrumentPort",
+            "PowerRecoveryPort",
+            "SpectrumRecoveryPort",
+            "require_measurement_capabilities",
+        )
+        for name in migrated:
             with self.subTest(contract=name):
-                self.assertIs(getattr(legacy_ports, name), contract)
+                self.assertFalse(
+                    hasattr(legacy_ports, name),
+                    f"instrument.ports 不应再导出 {name}",
+                )
         for contract in (
             InstrumentCapabilityError,
             MeasurementInstrumentPort,
@@ -684,14 +746,81 @@ class ExplicitDependencyInjectionTests(unittest.TestCase):
         """新增服务类不能落到门禁扫描范围之外。"""
         discovered = {
             path.name
-            for path in SERVICE_DIRECTORY.glob("*.py")
-            for node in ast.parse(
-                path.read_text(encoding="utf-8-sig"), filename=str(path)
-            ).body
+            for path in SERVICE_DIRECTORY.rglob("*.py")
+            if path.name != "__init__.py"
+            for node in ast.walk(
+                ast.parse(
+                    path.read_text(encoding="utf-8-sig"), filename=str(path)
+                )
+            )
             if isinstance(node, ast.ClassDef) and node.name.endswith("Service")
         }
         scanned = {path.name for path in _service_module_paths()}
         self.assertEqual(discovered - scanned, set(), "存在未被扫描的服务模块")
+
+    def test_service_scan_recurses_into_subpackages(self):
+        """服务模块若放进子包，仍必须被能力门禁扫描到。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "session").mkdir()
+            (root / "session" / "hidden_service.py").write_text(
+                "class HiddenService(_Service):\n    pass\n", encoding="utf-8"
+            )
+            scanned = {
+                path.relative_to(root).as_posix()
+                for path in _service_module_paths(root)
+            }
+        self.assertIn("session/hidden_service.py", scanned)
+
+    def test_each_service_only_uses_its_declared_device_capabilities(self):
+        """能力检查按服务分别判定，不能用其他服务的能力扩充自己的集合。"""
+        offenders = _service_capability_offenders(
+            _service_module_paths(), _service_trees()
+        )
+        self.assertEqual(
+            offenders, [], "服务调用了未声明的设备能力: " + "; ".join(offenders)
+        )
+
+    def test_capability_scope_is_per_service_not_a_global_union(self):
+        """线损服务调用驱动电源能力必须被拦下，即使别的服务声明了它。"""
+        source = (
+            "class CableLossService:\n"
+            "    def run(self):\n"
+            "        self.inst_ctrl.power_on_driver()\n"
+        )
+        offenders = _service_capability_offenders(
+            (Path("cable_loss_service.py"),), (ast.parse(source),)
+        )
+        self.assertEqual(
+            offenders,
+            ["cable_loss_service.py:CableLossService 调用了 power_on_driver"],
+        )
+
+    def test_split_service_modules_remain_in_the_capability_scan_family(self):
+        """G1 拆分出的独立服务模块必须继续被能力检查扫描，不能因改名绕过。"""
+        scanned = {path.name for path in _service_module_paths()}
+        self.assertTrue(
+            {
+                "service_base.py",
+                "cable_loss_service.py",
+                "driver_mapping_service.py",
+                "amplifier_service.py",
+                "amplifier_recovery.py",
+            }
+            <= scanned,
+            "服务能力扫描范围缺少: " + ", ".join(
+                sorted(
+                    {
+                        "service_base.py",
+                        "cable_loss_service.py",
+                        "driver_mapping_service.py",
+                        "amplifier_service.py",
+                        "amplifier_recovery.py",
+                    }
+                    - scanned
+                )
+            ),
+        )
 
 
 if __name__ == "__main__":

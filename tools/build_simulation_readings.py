@@ -61,7 +61,7 @@ from application.dto.simulation_readings import (  # noqa: E402
 from application.errors import ConfigurationError  # noqa: E402
 from application.inputs.mock_result import load_mock_result  # noqa: E402
 from application.inputs.mock_scenario import load_mock_scenario  # noqa: E402
-from application.measurements.services import DriverPowerMappingService  # noqa: E402
+from application.measurements.driver_mapping_service import DriverPowerMappingService  # noqa: E402
 from application.ports.stage_result_repository import (  # noqa: E402
     measurement_type_for_stage,
 )

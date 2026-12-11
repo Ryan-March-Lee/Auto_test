@@ -30,18 +30,15 @@ from app.run_context import create_prepared_run, environment_version
 from application.dto.measurement_results import MeasurementType
 from application.dto.simulation_readings import SimulationReadings, SimulationReadingsError
 from application.dto.simulated_run import (
-    SimulatedRunAssembly,
-    SimulationDiscardOutcome,
+    SimulatedRunAssembly as _SimulatedRunAssembly,
+    SimulationDiscardOutcome as _SimulationDiscardOutcome,
 )
 from application.errors import ConfigurationError
 from application.inputs.simulation_readings import (
     LoadedSimulationReadings,
     load_simulation_readings,
 )
-from application.measurements.timing import (
-    require_simulation_time_scale,
-    simulation_sleep_fn,
-)
+from application.measurements.timing import require_simulation_time_scale
 from application.ports.gui_data_service import ResultQueryPort
 from application.ports.run_repository import RunRepositoryPort
 from application.run_service import discard_unstarted_run
@@ -95,7 +92,7 @@ def prepare_simulated_run(
     paths: PathService = DEFAULT_PATHS,
     time_scale: float = DEFAULT_SIMULATION_TIME_SCALE,
     now: datetime | None = None,
-) -> SimulatedRunAssembly:
+) -> _SimulatedRunAssembly:
     """装配一次仿真运行；成功返回不可变结果，失败不留半成品运行。
 
     ``candidate`` 是协调器已规范化的编辑文档；``match`` 是已加载的 Mock 场景匹配
@@ -142,7 +139,7 @@ def prepare_simulated_run(
             time_scale=scale,
             now=now,
         )
-        return SimulatedRunAssembly(
+        return _SimulatedRunAssembly(
             prepared_run=prepared,
             readings={stage: item.readings for stage, item in readings.items()},
             paths=paths.simulation_paths,
@@ -161,8 +158,8 @@ def prepare_simulated_run(
 
 
 def discard_simulated_run(
-    assembly: SimulatedRunAssembly,
-) -> SimulationDiscardOutcome:
+    assembly: _SimulatedRunAssembly,
+) -> _SimulationDiscardOutcome:
     """撤销一次已装配但尚未提交的仿真运行（提交失败补偿入口）。
 
     与装配内部的事务补偿共用同一组删除步骤，但这里返回结构化结果：运行目录与草稿
@@ -176,7 +173,7 @@ def discard_simulated_run(
     errors = tuple(
         error for error in (run_error, draft_error) if error is not None
     )
-    return SimulationDiscardOutcome(
+    return _SimulationDiscardOutcome(
         run_id=assembly.prepared_run.run_id,
         run_removed=run_error is None,
         draft_removed=draft_error is None,
@@ -455,10 +452,7 @@ def _discard_draft(path: Path) -> BaseException | None:
 __all__ = [
     "DEFAULT_SIMULATION_TIME_SCALE",
     "SIMULATION_MEASUREMENT_TYPES",
-    "SimulatedRunAssembly",
-    "SimulationDiscardOutcome",
     "build_simulation_port",
     "discard_simulated_run",
     "prepare_simulated_run",
-    "simulation_sleep_fn",
 ]

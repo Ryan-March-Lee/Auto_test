@@ -21,10 +21,8 @@ from unittest.mock import patch
 
 from app.simulation_runtime import (
     DEFAULT_SIMULATION_TIME_SCALE,
-    SimulationDiscardOutcome,
     discard_simulated_run,
     prepare_simulated_run,
-    simulation_sleep_fn as legacy_simulation_sleep_fn,
 )
 from application.configuration_authoring import (
     ConfigurationAuthoringService,
@@ -163,12 +161,21 @@ class SimulationRuntimeSnapshotTests(unittest.TestCase):
             self.assertNotEqual(after_business_write, before_business_write)
 
 class SimulationContractTests(SimulationRuntimeTestCase):
-    def test_app_reexports_the_same_application_contracts(self):
+    def test_app_module_keeps_only_its_own_composition_contracts(self):
         import app.simulation_runtime as runtime
 
-        self.assertIs(runtime.SimulatedRunAssembly, SimulatedRunAssembly)
-        self.assertIs(runtime.SimulationDiscardOutcome, ApplicationDiscardOutcome)
-        self.assertIs(legacy_simulation_sleep_fn, simulation_sleep_fn)
+        for name in (
+            "SimulatedRunAssembly",
+            "SimulationDiscardOutcome",
+            "simulation_sleep_fn",
+        ):
+            with self.subTest(name=name):
+                self.assertNotIn(name, runtime.__all__)
+                self.assertNotIn(
+                    name,
+                    runtime.__dict__,
+                    f"app.simulation_runtime 不应再导出 {name}",
+                )
 
     def test_assembly_freezes_readings_and_rejects_stage_mismatch(self):
         assembly = self._prepare()
@@ -324,7 +331,7 @@ class DiscardSimulatedRunTests(SimulationRuntimeTestCase):
 
         outcome = discard_simulated_run(assembly)
 
-        self.assertIsInstance(outcome, SimulationDiscardOutcome)
+        self.assertIsInstance(outcome, ApplicationDiscardOutcome)
         self.assertTrue(outcome.ok, outcome.describe())
         self.assertTrue(outcome.run_removed)
         self.assertTrue(outcome.draft_removed)

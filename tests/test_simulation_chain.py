@@ -39,7 +39,7 @@ from application.dto.measurement_results import MeasurementType
 from application.dto.simulation_readings import SimulationReadings
 from application.inputs.mock_result import load_mock_result
 from application.inputs.mock_scenario import load_mock_scenario
-from application.measurements.services import DRIVER_MAPPING_HIT_TOLERANCE_DB
+from application.measurements.driver_mapping_search import DRIVER_MAPPING_HIT_TOLERANCE_DB
 from application.ports.stage_result_repository import MeasurementStage
 from application.run_stages import RunStageRecorder
 from domain.measurement.calculations import (

@@ -25,7 +25,7 @@ from application.dto import (
 from application.errors import ConfigurationError
 from application.measurements.cleanup import attach_secondary_error, cleanup_facts
 from application.measurements.driver_target_grid import require_driver_target_grid
-from application.measurements.services import AmplifierMeasurementService
+from application.measurements.amplifier_service import AmplifierMeasurementService
 from application.measurements.timing import (
     DEFAULT_AMPLIFIER_SETTLE_DELAY_S,
     settle_delay_from_config,

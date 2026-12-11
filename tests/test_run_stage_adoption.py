@@ -5,11 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from app.gui_runtime import (
-    GuiExternalStageResultAdoption,
-    adopt_external_stage_result,
-    build_external_stage_result_adoption,
-)
+from app.gui_runtime import build_external_stage_result_adoption
 from application.dto.measurement_requests import StageResultDigest
 from application.dto.prepared_run import PreparedRun
 from application.inputs.result_input_reader import LoadedResultInputReader
@@ -189,6 +185,17 @@ class ExternalStageResultAdoptionTests(unittest.TestCase):
 
 
 class CompositionContractTests(unittest.TestCase):
+    def test_gui_runtime_no_longer_exposes_the_adoption_wrappers(self):
+        """G1 已删除 app 级采用包装，业务采用只能经 application 用例。"""
+        import app.gui_runtime as gui_runtime
+
+        for name in (
+            "GuiExternalStageResultAdoption",
+            "adopt_external_stage_result",
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(hasattr(gui_runtime, name))
+
     def test_use_case_satisfies_narrow_port(self):
         use_case = ExternalStageResultAdoption(
             stage_results=Mock(),
@@ -205,55 +212,6 @@ class CompositionContractTests(unittest.TestCase):
             qt_composition.build_stage_result_adoption,
             build_external_stage_result_adoption,
         )
-
-    def test_compatibility_wrappers_delegate_to_the_shared_builder(self):
-        prepared = _prepared_run()
-        adoption = Mock(spec=ExternalStageResultAdoption)
-        adoption.adopt.return_value = True
-        with patch(
-            "app.gui_runtime.build_external_stage_result_adoption",
-            return_value=adoption,
-        ) as build:
-            wrapper = GuiExternalStageResultAdoption(paths=Mock())
-            self.assertTrue(
-                wrapper.adopt(
-                    prepared, "cable_loss", PATH, digest=DIGEST, consumer="amplifier"
-                )
-            )
-            self.assertTrue(
-                adopt_external_stage_result(
-                    prepared,
-                    "cable_loss",
-                    PATH,
-                    digest=DIGEST,
-                    consumer="amplifier",
-                    paths=Mock(),
-                )
-            )
-        self.assertEqual(build.call_count, 2)
-        self.assertEqual(adoption.adopt.call_count, 2)
-        adoption.adopt.assert_called_with(
-            prepared, "cable_loss", PATH, digest=DIGEST, consumer="amplifier"
-        )
-
-    def test_app_wrapper_only_composes_repositories_and_delegates(self):
-        prepared = _prepared_run()
-        with patch(
-            "app.gui_runtime.ExternalStageResultAdoption.adopt", return_value=True
-        ) as adopt:
-            self.assertTrue(
-                adopt_external_stage_result(
-                    prepared,
-                    "cable_loss",
-                    PATH,
-                    digest=DIGEST,
-                    consumer="amplifier",
-                )
-            )
-        adopt.assert_called_once_with(
-            prepared, "cable_loss", PATH, digest=DIGEST, consumer="amplifier"
-        )
-        self.assertIsInstance(GuiExternalStageResultAdoption(), ExternalStageResultAdoption)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,6 @@
 
 import unittest
 
-from app import cancellation as legacy_cancellation
 from application.ports.cancellation import (
     CancellationMode,
     CancellationToken,
@@ -11,11 +10,6 @@ from application.ports.cancellation import (
 
 
 class CancellationTokenTests(unittest.TestCase):
-    def test_legacy_entry_reexports_the_same_contract_objects(self):
-        self.assertIs(legacy_cancellation.CancellationMode, CancellationMode)
-        self.assertIs(legacy_cancellation.CancellationToken, CancellationToken)
-        self.assertIs(legacy_cancellation.MeasurementCancelled, MeasurementCancelled)
-
     def test_token_starts_active_and_raises_only_after_request(self):
         token = CancellationToken()
 

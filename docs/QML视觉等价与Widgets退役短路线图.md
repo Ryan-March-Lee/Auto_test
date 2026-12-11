@@ -166,7 +166,7 @@
 
 - `presentation/qt/quick/discovery_session.py`、`quick/discovery.py` 仍从 `instrument_discovery_panel.py` 导入 `DiscoveryWorker`、状态/枚举和卡片辅助逻辑。
 - `presentation/qt/quick/power_form.py`、`quick/power_edit_session.py`、`quick/card_paint_types.py`、`quick/theme.py` 仍从 `power_card.py` 导入数据模型、常量和绘制函数。
-- `presentation/qt/quick/measurement_session.py` 从 `measurement_console.py` 导入检查与文案纯函数，而该模块同时定义 `MeasurementRunConsole` 控件。
+- 阶段 A 已把测量控制台检查/文案、结果来源与快照时间、接线图构建/尺寸、测试配置字段/范围、电源计划状态和工作台模式文案迁到不依赖页面宿主的共享模块；剩余跨视图依赖见[技术债调研报告 PG-05](技术债调研报告.md#pg-05-双前端共享内核与-widgets-退役)。
 - `quick/card_paint_types.py` 还从 `rack_overview_page.py`、`scan_card.py`、`card_deal_animation.py` 导入绘制辅助；`quick/mode_button_item.py` 从 `welcome_page.py` 导入按钮绘制。部分导入名是私有符号（如 `_RackBoard`、`_draw_pixmap`、`_render_wait_sprites`、`_POINT_SIZE`），说明 QML 依赖 Widgets 内部实现，而非稳定共享接口。
 - 上述模块把共享模型/绘制与 Widgets 控件或页面放在同一文件。删除 Widgets 视图前必须先迁出共享部分；目前只有 `card_assets.py` 等少数模块接近纯共享实现，尚未形成独立可复用内核。
 

@@ -36,6 +36,8 @@
 - 若预计超过一天有效工作量，按「模型与接口 → 迁移一个消费者 → 删除旧实现」继续拆成带原编号后缀的子步骤，各子步骤同样满足上述定义。
 - 同一调用链允许联动多个文件。拆分过程中优先直接迁移已知调用方；确有存量兼容需求时允许短期再导出，但必须在**该步骤内**登记调用方清单与移除步骤编号，并在收口步骤中清零。
 - 每步开始前复核当前源码与调用方。文中的代码符号来自当前源码，新增模块与测试文件名是预定落点；若已有等价模块，直接复用并在交付记录中注明，不新建。
+- 「修改范围」是默认允许修改的集合与预期热点，不是必须逐文件产生 diff 的清单。范围内文件经复核无需改动时保持不变；直接消费者为接入本步产物所需的机械导入路径调整，可记录为范围偏差后纳入本步，但不得夹带无关修复或语义变化。
+- 长期计划允许出现轻微文本冲突。执行者应按「保持本步不变量、最小范围、行为不变、门禁不降低、不新增长期兼容债」的保守原则解释并继续，把冲突与选择写入执行记录的「计划澄清/范围偏差」。只有改变步骤不变量、公开契约、依赖顺序、测试范围/容差、兼容策略或不可逆行为时，才升级为需人工裁决。
 - 每步的审查判据在本步提交前执行完毕，不推迟到批次或阶段末。批次审查只复核跨步骤集成、遗漏迁移、重复实现、兼容层清理与阶段出口证据。
 - 计划文档只承载计划与修订。每次执行的事实、证据、偏差写入 `docs/PG-05双前端共享内核与Widgets退役执行计划-执行记录.md`（按本地私有提示词 `.opencode/prompt/执行记录模板.md` 新建，只追加；`.opencode/prompt/` 不入库）。计划步骤的勾选以执行记录中的「判定：通过 / 非阻断」为依据。
 
@@ -100,14 +102,14 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 - [ ] 完成。预计半天。依赖 A5。
 - **变更类别**为纯搬移 / 重命名。
-- **修改范围**为 `presentation/qt/power_card.py`、`presentation/qt/power_card_model.py`、`presentation/qt/quick/power_form.py`、`presentation/qt/quick/power_edit_session.py`、`presentation/qt/quick/theme.py`；新增 `tests/ui/test_power_card_model.py` 直接用例。
-- **执行策略**为将 `PowerChannelData`、`PowerSupplyCardData`、通道角色、范围、`CHANNEL_NAMES`、卡片尺寸迁到 `power_card_model.py`，一次性迁移上述消费者；`power_card.py` 只保留 `PowerSupplyCard` 及其子控件；布局与绘制代码留到 B2 迁移，本步不迁。A5 已迁的 `VALUE_LIMITS`/`VALUE_DECIMALS` 不重复迁移。
-- **技术决定**为保留数据构造与更新校验、序列化语义、既有两通道呈现约定；模型模块只使用 QtCore/QtGui，不导入 QWidget；不保留纯搬移的再导出，确需兼容时按执行约定登记并在 H9b 清零。
+- **修改范围**为 `presentation/qt/power_card.py`、`presentation/qt/power_card_model.py`、`presentation/qt/quick/power_form.py`、`presentation/qt/quick/power_edit_session.py`、`presentation/qt/quick/theme.py`、`presentation/qt/quick/card_paint_types.py`；新增 `tests/ui/test_power_card_model.py` 直接用例。`quick/power_edit_session.py` 若经复核无需改动可保持不变。
+- **执行策略**为将 `PowerChannelData`、`PowerSupplyCardData`、`CHANNEL_NAMES`、`CHANNEL_MODES`、`CHANNEL_MODE_LABELS`、`VALUE_KINDS`、`PROTECTION_KINDS`、`POWER_CARD_WIDTH`、`POWER_CARD_HEIGHT`、`POWER_CARD_RADIUS` 迁到 `power_card_model.py`，一次性迁移上述已知消费者；`POWER_CARD_SIZE` 是 `QSize` 实例，继续留在 `power_card.py`，避免破坏 `power_card_model.py` 的 Qt-free 门禁。`power_card.py` 保留 `PowerSupplyCard` 及其子控件，以及明确留给 B2 的布局与绘制代码。A5 已迁的 `VALUE_LIMITS`/`VALUE_DECIMALS` 不重复迁移。
+- **技术决定**为保留数据构造与更新校验、序列化语义、既有两通道呈现约定；`power_card_model.py` 保持纯 Python、不导入 Qt，因为仓库已将其登记为 Qt-free 表现层模块。Quick 消费者直接导入 `power_card_model`；仅为 Widgets/测试兼容保留的再导出必须登记调用方与 H9b 移除步骤，不得让 Quick 继续经 `power_card.py` 再导出。
 - **审查判据**为以下任一条不成立即判本步失败。
   - 命令判定：`& $python -m unittest tests.ui.test_power_card_model -v` 输出 `OK`；`& $python tools/run_tests.py --layer ui` 输出 `OK`。
-  - 比对判定：运行 AST 等价比对，迁移的定义全部 `equal`；`ast_compare.py` 头部逐项列出“旧定义名 → 新定义名”的映射（同名优先），审查者读取脚本并复跑；`tests/ui/test_power_card_model.py` 在子进程中导入模型后断言 `sys.modules` 不含 `PySide6.QtWidgets`、`presentation.qt.power_card`。
-  - 清单核对：`git grep -n "from .*power_card import" -- presentation tests` 的输出逐行写入 `test_results/pg05/B1/imports.txt`；父会话在审查回传后把该清单登记到执行记录 B1；每行要么已指向 `power_card_model`，要么在再导出清单中并标注移除步骤。
-- **失败模式**为：把更新校验改写成新实现，导致错误文案或边界变化；`quick/theme.py` 仍从 `power_card.py` 导入，子进程闭包断言失败。
+  - 比对判定：执行 `& $python test_results/pg05/B1/ast_compare.py`，退出码为 0 且迁移的定义全部 `equal`；`ast_compare.py` 头部逐项列出“旧定义名 → 新定义名”的映射（同名优先），审查者读取脚本并复跑；`tests/ui/test_power_card_model.py` 在子进程中导入模型后断言 `sys.modules` 不含 `PySide6.QtWidgets`、`presentation.qt.power_card`。
+  - 清单核对：`git grep -n "from .*power_card import" -- presentation tests` 的输出逐行写入 `test_results/pg05/B1/imports.txt`；父会话在审查回传后把该清单登记到执行记录 B1；`quick/*` 的消费者必须直接指向 `power_card_model`，Widgets/测试的兼容引用必须出现在再导出清单中并标注 H9b 移除步骤。
+- **失败模式**为：把更新校验改写成新实现，导致错误文案或边界变化；`quick/theme.py` 或 `quick/card_paint_types.py` 仍从 `power_card.py` 导入；把 `POWER_CARD_SIZE` 连 `QSize` 一起迁入模型，触发 Qt-free 门禁失败。
 - **证据落点**为执行记录 B1 行、`test_results/pg05/B1/ast.txt`、`test_results/pg05/B1/ui.log`、`test_results/pg05/B1/imports.txt`。
 
 ### B2 迁出电源卡布局与绘制
@@ -1173,6 +1175,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
    - F 各页的关键矩形数量与容差以短路线图及实际采集为准。
    - G3 原生访问冲突在当前工作站可复现性；未复现时按环境差异记录，不以「不稳定」结案。
    - H12 `--widgets` 的最终语义按 H1 结果与用户确认核对。
+8. **范围与判据自洽**：B1 的已知 Quick 消费者均已纳入范围；Qt-free 模块的迁移清单不含 `QSize` 实例；AST 复跑脚本给出完整命令；范围偏差与计划澄清有保守处理出口，不要求每个范围文件都必须改动。
 
 ## 阶段完成判定与执行记录
 
@@ -1180,6 +1183,6 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 一个阶段完成的判定为：该阶段全部步骤已勾选，且阶段出口判据全部通过。阶段复选框在所属步骤全部完成后勾选；阶段收口审查通过后再勾选阶段复选框。
 
-执行记录文件为 `docs/PG-05双前端共享内核与Widgets退役执行计划-执行记录.md`，按本地私有提示词 `.opencode/prompt/执行记录模板.md` 新建并只追加（`.opencode/prompt/` 不入库）。每个步骤记录至少包含：基线提交、实际修改文件、命令与结果、反证、未授权决定、判定、证据位置、剩余差异；偏差写入偏差台账，步骤拆分或落点调整记录原因及后继步骤，原有验收条件不得删除。计划文档只保留计划与修订，不承载执行日志与偏差台账。
+执行记录文件为 `docs/PG-05双前端共享内核与Widgets退役执行计划-执行记录.md`，按本地私有提示词 `.opencode/prompt/执行记录模板.md` 新建并只追加（`.opencode/prompt/` 不入库）。每个步骤记录至少包含：基线提交、实际修改文件、命令与结果、反证、未授权决定、计划澄清/范围偏差、判定、证据位置、剩余差异；偏差写入偏差台账，步骤拆分或落点调整记录原因及后继步骤，原有验收条件不得删除。计划文档只保留计划与修订，不承载执行日志与偏差台账。
 
 阶段完成后的文档同步：按各阶段出口证据更新[技术债调研报告 PG-05](技术债调研报告.md#pg-05-双前端共享内核与-widgets-退役)、[短路线图](QML视觉等价与Widgets退役短路线图.md)与[Qt Widgets 到 QML 分阶段重构计划](Qt%20Widgets%20到%20QML%20分阶段重构计划.md)中的对应工作项状态；本计划只修订计划本身。

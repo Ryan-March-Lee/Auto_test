@@ -27,6 +27,8 @@ from presentation.qt.power_card import (  # noqa: E402
     PowerChannelData,
     PowerSupplyCard,
     PowerSupplyCardData,
+)
+from presentation.qt.power_card_paint import (  # noqa: E402
     power_card_layout,
     render_power_card,
 )

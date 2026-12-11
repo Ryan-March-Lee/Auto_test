@@ -114,7 +114,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### B2 迁出电源卡布局与绘制
 
-- [ ] 完成。预计一天。依赖 B1。
+- [x] 完成。预计一天。依赖 B1。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/power_card.py`、新增 `presentation/qt/power_card_paint.py`、`presentation/qt/quick/card_paint_types.py`、`presentation/qt/quick/theme.py`、`presentation/qt/power_card_morph.py`；新增 `tests/ui/test_power_card_paint.py`，保留 `tests/ui/test_power_card.py`。
 - **执行策略**为将布局值对象、`power_card_layout()`、`render_power_card()` 及所需绘制函数迁到 `power_card_paint.py`，Widgets 与 Quick 同时改用公共绘制；`power_card.py` 只保留 QWidget 控件与输入适配。

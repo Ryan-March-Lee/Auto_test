@@ -18,7 +18,8 @@ from PySide6.QtGui import QImage
 from PySide6.QtQuickWidgets import QQuickWidget
 from PySide6.QtWidgets import QApplication
 
-from presentation.qt.power_card import POWER_CARD_WIDTH, power_card_layout
+from presentation.qt.power_card import POWER_CARD_WIDTH
+from presentation.qt.power_card_paint import power_card_layout
 from presentation.qt.quick.host import QuickHost
 from presentation.qt.quick.theme import quick_theme
 from tests.support.qt_cleanup import destroy_widgets

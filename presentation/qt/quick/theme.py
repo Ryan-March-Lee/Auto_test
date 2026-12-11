@@ -12,14 +12,14 @@
   磅值，与样式表里写的 ``28pt`` 是同一个数；
 - 圆角（``radiusCard`` / ``radiusSoft`` / ``radiusControl``）：取 ``CARD_RADIUS`` 等常量；
 - 版面尺寸（``cardWidth`` / ``cardHeight`` / ``rackTileWidth`` / ``powerCardWidth`` …）：
-  与 ``device_cards``、``rack_overview_page``、``power_card`` 的常量同值，
+  与 ``device_cards``、``rack_overview_page``、``power_card_paint`` 的常量同值，
   卡片、格位、九宫格因此与 Widgets 同尺寸；
 - 动效时长（``motionStageMs`` / ``motionBreathMs`` / ``motionDealFlyMs`` …）：取
   ``theme`` 的 ``MOTION_*`` 常量与各动效模块的时长，两个入口共用同一条时间轴。
 
 ``presentation.qt.device_cards``、``scan_card``、``welcome_page``、``action_button``
-的可复用常量在这里直接引用；``rack_overview_page`` 与 ``power_card`` 的尺寸是页面私有的
-（``_DESIGN_WIDTH`` 之类），因此在本模块里以同名值登记，并由
+的可复用常量在这里直接引用；``rack_overview_page`` 与 ``power_card_paint`` 的尺寸是
+界面私有的（``_DESIGN_WIDTH`` 之类），因此在本模块里以同名值登记，并由
 ``tests/ui/test_quick_theme.py`` 与 Widgets 侧逐项比对，任何一侧改动都会让比对失败。
 
 组件只读 ``theme.<名字>``，不再写第二套数字，也不再做 ``parseFloat`` 字符串换算。
@@ -154,7 +154,7 @@ RACK_CARD_MARGIN = 24.0
 #: 同值，卡片墙按三列排布。
 POWER_CARD_GAP = 22.0
 POWER_CARD_COLUMNS = 3
-#: 电源卡片内部的半张卡布局（``power_card`` 的页面私有常量，在这里以同名值登记，
+#: 电源卡片内部的半张卡布局（``power_card_paint`` 的卡面几何，在这里以同名值登记，
 #: 由 ``tests/ui/test_quick_power_card.py`` 与 Widgets 侧逐项比对）：
 #: 通道色块内缩 5、中央白缝 10、色块圆角 10，内容左右内边距 14。
 POWER_PANEL_INSET = 5.0
@@ -176,7 +176,7 @@ POWER_CALIBRATION_RADIUS = 11.0
 POWER_TITLE_WIDTH = 148.0
 POWER_TITLE_HEIGHT = 46.0
 POWER_TITLE_TOP = 8.0
-#: 工作值 / 保护 / 顺序三行的位置与行高（与 ``power_card._GRID_TOP`` 等常量同值）。
+#: 工作值 / 保护 / 顺序三行的位置与行高（与 ``power_card_paint._GRID_TOP`` 等常量同值）。
 POWER_GRID_TOP = 72.0
 POWER_ROW_HEIGHT = 34.0
 POWER_BOX_HEIGHT = 30.0

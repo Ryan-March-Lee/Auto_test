@@ -13,8 +13,8 @@ from presentation.qt.power_card import (
     POWER_CARD_HEIGHT,
     POWER_CARD_WIDTH,
     PowerSupplyCardData,
-    power_card_layout,
 )
+from presentation.qt.power_card_paint import power_card_layout
 from presentation.qt.power_card_wall import PowerCardWall, power_card_data
 
 

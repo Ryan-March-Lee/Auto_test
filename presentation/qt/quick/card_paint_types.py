@@ -57,9 +57,9 @@ from ..card_deal_animation import (
     DealScene,
 )
 from ..device_cards import CARD_HEIGHT, CARD_WIDTH, InstrumentCardData, card_row_plan
-from ..power_card import render_power_card
 from ..power_card_model import PowerChannelData, PowerSupplyCardData
 from ..power_card_morph import PowerCardMorphItem, paint_power_card_morph
+from ..power_card_paint import render_power_card
 from ..rack_overview_page import (
     RackCardEntry, _RackBoard, _draw_pixmap, _lerp_rect,
     paint_rack_slot, paint_rack_tile, paint_rack_tray_target,
@@ -888,8 +888,9 @@ class PowerCardMorphPainted(QQuickPaintedItem):
     前半段淡出格位、同时把真实卡面按同一矩形拉开，后半段画布底色淡出。页面上不会
     再出现一块与真实卡片无关的白底占位。
 
-    真正的卡面在 ``cards`` 变化时用 :func:`presentation.qt.power_card.render_power_card`
-    渲染一次；``progress`` 只负责插值，绘制期间不建位图、不读窗口。
+    真正的卡面在 ``cards`` 变化时用
+    :func:`presentation.qt.power_card_paint.render_power_card` 渲染一次；``progress``
+    只负责插值，绘制期间不建位图、不读窗口。
     """
 
     progressChanged = Signal()

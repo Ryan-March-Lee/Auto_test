@@ -23,9 +23,7 @@ from application.measurements.services import (
     DRIVER_MAPPING_SOURCE_MIN_DBM,
     DriverMappingError,
     DriverPowerMappingService,
-    _DriverMappingProbe,
 )
-from domain.measurement.values import Frequency, PowerDbm
 from tests.fakes import safety_cleanup_for
 
 
@@ -463,41 +461,6 @@ class DriverMappingConvergenceTests(unittest.TestCase):
 
 
 class DriverMappingFailureTests(unittest.TestCase):
-    def test_repeated_unbracketed_candidates_advance_to_new_bounded_source_power(self):
-        service = _service(lambda source: source + 10.0)
-        probes = [
-            _DriverMappingProbe(PowerDbm(source), PowerDbm(-50.0), PowerDbm(-30.0))
-            for source in (-30.0, -20.0, -25.0, -15.0)
-        ]
-
-        next_source = service._next_source(
-            Frequency.from_ghz(1.0), -20.0, probes
-        )
-
-        self.assertAlmostEqual(next_source, -5.0)
-        self.assertLessEqual(next_source, service.source_power_max_dbm)
-        self.assertFalse(service._is_measured(probes, next_source))
-
-    def test_repeated_bisection_candidates_fall_back_to_unmeasured_bracket_gap(self):
-        service = _service(lambda source: source + 10.0)
-        probes = [
-            _DriverMappingProbe(PowerDbm(source), PowerDbm(-50.0), PowerDbm(output))
-            for source, output in (
-                (-40.0, -21.0),  # nearest measured output below target
-                (-35.0, -35.0),  # first quarter already measured
-                (-30.0, -35.0),  # midpoint already measured
-                (-25.0, -35.0),  # third quarter already measured
-                (-20.0, -19.0),  # nearest measured output above target
-            )
-        ]
-
-        next_source = service._next_source(
-            Frequency.from_ghz(1.0), -20.0, probes
-        )
-
-        self.assertAlmostEqual(next_source, -37.5)
-        self.assertFalse(service._is_measured(probes, next_source))
-
     def test_unreachable_target_below_source_range_fails_without_result(self):
         instrument = _FakeInstrument(lambda _source: 0.0)
         service = _service(
@@ -725,6 +688,117 @@ class DriverMappingCancellationTests(unittest.TestCase):
 
         self.assertEqual(instrument.rf_off_calls, 1)
         self.assertEqual(instrument.driver_off_calls, 1)
+
+
+class DriverMappingTrajectoryRegressionTests(unittest.TestCase):
+    """E1：搜索算法迁到纯模块后，源功率轨迹必须与迁移前逐点一致。"""
+
+    def _trajectory(self, response, config, loss=None):
+        instrument = _FakeInstrument(response)
+        service = _service(
+            response,
+            config=config,
+            instrument=instrument,
+            loss_data=loss,
+        )
+        failed = False
+        try:
+            service.run()
+        except DriverMappingError:
+            failed = True
+        sources = [
+            round(source, 9) for _freq, source, _out in instrument.measurements
+        ]
+        # 轨迹相同不代表终态相同：成功路径必须提交完整映射，失败路径必须明确
+        # 抛出搜索/测量终态，不能用“都测了这些源功率”掩盖结果变化。
+        return sources, failed
+
+    def test_measured_source_power_trajectories_match_the_pre_extraction_baseline(self):
+        scenarios = (
+            ("linear_single", lambda source: source + 10.0, _config(), None),
+            (
+                "linear_grid_three",
+                lambda source: source + 1.0,
+                _config(start=-20.0, stop=-18.0, step=1.0, max_input=-18.0),
+                None,
+            ),
+            (
+                "linear_multi_segment",
+                lambda source: source + 10.0,
+                _config(
+                    plans=[(-30, 2, -24), (-24, 2, -16)], max_input=100.0
+                ),
+                None,
+            ),
+            (
+                "compressed",
+                lambda source: source + 10.0
+                - max(0.0, source + 15.0) * 0.4,
+                _config(start=-24.0, stop=-16.0, step=2.0),
+                None,
+            ),
+            (
+                "unreachable_low",
+                lambda _source: 0.0,
+                _config(start=-100.0, gain=1.0),
+                None,
+            ),
+            (
+                "unreachable_high",
+                lambda _source: 0.0,
+                _config(start=10.0, stop=10.0, gain=0.0),
+                None,
+            ),
+            (
+                "non_monotonic",
+                lambda source: 10.0 * math.sin((source + 20.0) / 7.0) - 10.0,
+                _config(start=-40.0, stop=-20.0, step=5.0),
+                None,
+            ),
+            (
+                "multi_frequency",
+                lambda source: source + 10.0,
+                _config(start=-20.0, stop=-20.0, frequencies=(1.0, 2.0)),
+                _loss_data(frequencies=("1.0", "2.0")),
+            ),
+        )
+        expected = {
+            "linear_single": [-31.0, -30.0],
+            "linear_grid_three": [-31.0, -21.0, -20.0, -19.0],
+            "linear_multi_segment": [
+                -41.0, -40.0, -38.0, -36.0, -34.0, -32.0, -30.0, -28.0, -26.0
+            ],
+            "compressed": [-35.0, -34.0, -32.0, -30.0, -28.0, -26.0],
+            "unreachable_low": [-100.0],
+            "unreachable_high": [0.0, 10.0, 20.0],
+            "non_monotonic": [
+                -51.0, -61.0, -71.0, -81.0, -76.0, -86.0, -91.0, -100.0
+            ],
+            "multi_frequency": [-31.0, -30.0, -31.0, -30.0],
+        }
+        expected_failure = {
+            "linear_single": False,
+            "linear_grid_three": False,
+            "linear_multi_segment": False,
+            "compressed": False,
+            "unreachable_low": True,
+            "unreachable_high": True,
+            "non_monotonic": True,
+            "multi_frequency": False,
+        }
+        for name, response, config, loss in scenarios:
+            with self.subTest(scenario=name):
+                sources, failed = self._trajectory(response, config, loss)
+                self.assertEqual(
+                    sources,
+                    expected[name],
+                    f"{name} 的源功率轨迹在搜索算法迁移后发生变化",
+                )
+                self.assertEqual(
+                    failed,
+                    expected_failure[name],
+                    f"{name} 的失败/成功终态在搜索算法迁移后发生变化",
+                )
 
 
 if __name__ == "__main__":

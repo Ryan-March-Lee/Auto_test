@@ -144,9 +144,32 @@ class AutoTestError(Exception):
         message: str = "",
         failures: Iterable[FailureKind] = (),
     ) -> None:
+        self._message = message
         self.failures = normalize_failures(failures)
         self.errors = tuple(record.error for record in self.failures)
         super().__init__(_format_failure_message(message, self.failures))
+
+    def add_failure(
+        self,
+        action: str,
+        error: BaseException | str,
+        *,
+        summary: str | None = None,
+    ) -> None:
+        """追加一条结构化失败，并同步 ``failures`` / ``errors`` / 消息。
+
+        恢复、清理补偿等路径会在异常已经构造后继续发现失败；直接把新记录写进
+        ``failures`` 会让 ``errors`` 和持久化使用的一行消息落后于真实事实。
+        ``summary`` 用于保留既有的人读文案（例如“安全下电重试失败: …”），不改变
+        结构化动作名。
+        """
+        record = normalize_failures((FailureRecord(action, error),))[0]
+        self.failures = self.failures + (record,)
+        self.errors = tuple(item.error for item in self.failures)
+        rendered = _format_failure_message(self._message, self.failures)
+        if summary:
+            rendered = f"{rendered}；{summary}"
+        self.args = (rendered,)
 
     @property
     def actions(self) -> tuple[str, ...]:

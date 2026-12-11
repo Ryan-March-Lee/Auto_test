@@ -225,7 +225,7 @@ class TestDirectedRecovery(unittest.TestCase):
     def test_dp821a_reconnect_rejects_dp832a_even_with_same_serial(self):
         self.power.supplies[DRAIN].model = "DP821A"
         self._scanner({})
-        with self.assertRaisesRegex(DeviceConnectionError, "期望 RIGOL DP821A"):
+        with self.assertRaisesRegex(DeviceCapabilityError, "期望 RIGOL DP821A"):
             self._recover(verify_bias=False)
         self.assertIs(self.power.supplies[DRAIN].transport.resource, self.old)
 
@@ -233,7 +233,7 @@ class TestDirectedRecovery(unittest.TestCase):
         self.manager.resources = {_address(NEW_IP): self.candidate}
         self.candidate.responses["*IDN?"] = _idn(GATE_SERIAL)
         self._scanner({NEW_IP: _idn(DRAIN_SERIAL)})
-        with self.assertRaises(DeviceConnectionError):
+        with self.assertRaises(DeviceCapabilityError):
             self._recover(verify_bias=False)
         self.assertEqual(self.candidate.close_count, 1)
         self.assertEqual(self.old.close_count, 0)
@@ -247,7 +247,7 @@ class TestDirectedRecovery(unittest.TestCase):
             with self.subTest(identity=identity):
                 self.candidate.responses["*IDN?"] = identity
                 self._scanner({})
-                with self.assertRaisesRegex(DeviceConnectionError, "身份不匹配"):
+                with self.assertRaisesRegex(DeviceCapabilityError, "身份不匹配"):
                     self._recover(verify_bias=False)
         self.assertEqual(self.old.close_count, 0)
 

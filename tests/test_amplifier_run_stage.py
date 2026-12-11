@@ -812,6 +812,66 @@ class AmplifierRunStageTests(unittest.TestCase):
         )
         self.assertFalse((self._run_directory() / AMPLIFIER_RESULT_PATH).exists())
 
+    def test_no_driver_second_frequency_range_failure_precedes_all_device_actions(self):
+        """多频点运行必须一次预检全部频点，不能先上电扫完第一个频点。"""
+
+        class _RecordingInstrument(_Instrument):
+            def __init__(self):
+                super().__init__()
+                self.operations = []
+
+            def setup_dut_power(self):
+                self.operations.append("setup_dut_power")
+
+            def power_on_sequence(self):
+                self.operations.append("power_on_sequence")
+
+            def set_power(self, power):
+                self.operations.append(("set_power", power))
+                super().set_power(power)
+
+            def set_frequency(self, frequency):
+                self.operations.append(("set_frequency", frequency))
+
+            def set_center_frequency(self, frequency):
+                self.operations.append(("set_center_frequency", frequency))
+
+            def set_span(self, span):
+                self.operations.append(("set_span", span))
+
+        inputs = replace(
+            amplifier_inputs(
+                power_scan_plans=((16.0, 2.0, 18.0), (18.0, 1.0, 19.0)),
+                attenuator_db=0.0,
+                max_input_power_dbm=100.0,
+            ),
+            frequencies=(Frequency.from_ghz(1.0), Frequency.from_ghz(2.0)),
+        )
+        self._create_run()
+        self._complete_cable_loss(
+            cable_losses={
+                "1.0": {"cable1": 0.0, "cable2": 0.0, "cable3": 0.0, "cable4": 0.0},
+                "2.0": {"cable1": 2.0, "cable2": 0.0, "cable3": 0.0, "cable4": 0.0},
+            }
+        )
+        instrument = _RecordingInstrument()
+
+        with self.assertRaisesRegex(AmplifierInputError, r"19 dBm.*21 dBm"):
+            AmplifierMeasurementUseCase(
+                self._request(instrument=instrument, driver_enabled=False, inputs=inputs),
+                sleep_fn=lambda _: None,
+            ).measure_all_frequencies()
+
+        self.assertEqual(instrument.operations, [])
+        self.assertEqual(instrument.rf_on_calls, 0)
+        self.assertEqual(instrument.measured, 0)
+        self.assertEqual(instrument.powers, [])
+        self.assertEqual(
+            self.repository.load_manifest(RUN_ID).stage(STAGE_AMPLIFIER).status,
+            StageStatus.FAILED,
+        )
+        self.assertFalse((self._run_directory() / AMPLIFIER_RESULT_PATH).exists())
+
     def test_no_driver_multi_plan_stops_at_the_compression_target(self):
         """步骤 5.3：达到压缩目标后停止，不会把后面的计划点扫完。"""
 

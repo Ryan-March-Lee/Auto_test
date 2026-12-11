@@ -23,7 +23,7 @@ from application.measurements.cleanup import (
     cleanup_facts,
     finish_cleanup_with_events,
 )
-from application.measurements.services import CableLossService
+from application.measurements.cable_loss_service import CableLossService
 from application.measurements.timing import (
     DEFAULT_CABLE_LOSS_SETTLE_DELAY_S,
     settle_delay_from_config,

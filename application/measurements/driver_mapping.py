@@ -304,19 +304,25 @@ class DriverPowerMappingUseCase:
             attach_terminal_accounting_error(error, accounting_error)
 
     def _save_failure_diagnostics(self, error: Exception) -> None:
-        payload = self._service.diagnostic_failure_payload()
-        if payload is None:
-            return
-        payload["stage_error"] = str(error) or error.__class__.__name__
-        cleanup = self._service.last_cleanup_record
-        if cleanup is not None:
-            payload["cleanup"] = {
-                "rf_output": cleanup.rf_output.value,
-                "power_supplies": cleanup.power_supplies.value,
-                "resources": cleanup.resources.value,
-                "errors": list(cleanup.errors),
-            }
+        """把服务的失败现场补上阶段与清理事实后写入运行目录。
+
+        快照文档本身由 :mod:`application.measurements.driver_mapping_diagnostics` 构造，
+        服务只发防御性副本，因此这里追加的 ``stage_error`` / ``cleanup`` 不会回写服务
+        保存的现场。诊断快照不是正式结果：它走 ``save_partial``，不进入阶段结果仓储。
+        """
         try:
+            payload = self._service.diagnostic_failure_payload()
+            if payload is None:
+                return
+            payload["stage_error"] = str(error) or error.__class__.__name__
+            cleanup = self._service.last_cleanup_record
+            if cleanup is not None:
+                payload["cleanup"] = {
+                    "rf_output": cleanup.rf_output.value,
+                    "power_supplies": cleanup.power_supplies.value,
+                    "resources": cleanup.resources.value,
+                    "errors": list(cleanup.errors),
+                }
             reference = self.stage_recorder.save_partial(
                 STAGE_DRIVER_MAPPING,
                 payload,
@@ -324,6 +330,8 @@ class DriverPowerMappingUseCase:
                 description="驱动映射失败诊断快照（不作为正式测量结果）",
             )
         except Exception:
+            # 取副本、补写字段或落盘都属于失败现场记录；任何一步失败都只能记录，
+            # 不能跳过随后的阶段 failed 记账或替换测量主异常。
             logger.exception("保存驱动映射失败诊断快照失败")
         else:
             logger.error(

@@ -96,6 +96,11 @@ BROAD_CATCH_BASELINE = {
         "AmplifierMeasurementUseCase._save_stage_result#1",
         "AmplifierMeasurementUseCase._generate_stage_artifacts#1",
     ),
+    "application/measurements/amplifier_recovery.py": (
+        # 恢复进度观察者（页面/日志回调）可能抛出任意异常；只记录，不能让通知
+        # 失败替换测量、取消或清理主异常。
+        "AmplifierRecoveryCoordinator._event#1",
+    ),
     "application/measurements/cable_loss.py": (
         "CableLossUseCase.measure_all_frequencies#1",
         "CableLossUseCase.continue_to_step2#1",
@@ -118,9 +123,11 @@ BROAD_CATCH_BASELINE = {
         "DriverPowerMappingUseCase._try_record#1",
         "DriverPowerMappingUseCase._save#1",
     ),
-    "application/measurements/services.py": (
+    "application/measurements/service_base.py": (
         # 未知清理异常记录到服务事实后原样抛出；总清理保留主异常。
         "_Service._cleanup#1",
+    ),
+    "application/measurements/services.py": (
         "AmplifierMeasurementService._finish_action#1",
     ),
     "application/run_service.py": (

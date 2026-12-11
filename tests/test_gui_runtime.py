@@ -17,6 +17,7 @@ from app.gui_runtime import (
 )
 from application.dto import (
     AmplifierCalibrationInputs,
+    AmplifierInputError,
     AmplifierMeasurementRequest,
 )
 from application.dto.measurement_requests import StageResultDigest
@@ -968,6 +969,38 @@ class ExplicitStageInputPreflightTests(unittest.TestCase):
         self.assertEqual(reader.results, [("cable_loss", loaded.result)])
         [(source,)] = self.recorder.calibration_sources
         self.assertEqual(source.stage, MeasurementStage.CABLE_LOSS.value)
+
+    def test_amplifier_preflight_rejects_out_of_range_source_power(self):
+        """组合入口在登记阶段/连接仪器前拒绝整次运行的越界源功率。"""
+        explicit = Path("test_results") / "cable_loss" / "20260101T000000Z_abcd.json"
+        reader = _RecordingInputReader(
+            cable_loss={
+                "cable_losses": {
+                    "2.4": {
+                        "cable1": 35.0,
+                        "cable2": 0.5,
+                        "cable3": 0.0,
+                        "cable4": 0.5,
+                    }
+                }
+            }
+        )
+        loaded = self._loaded_cable_loss()
+        with patch(
+            "app.gui_runtime._load_explicit_stage_result",
+            return_value=loaded,
+        ):
+            with self.assertRaisesRegex(AmplifierInputError, "超出可设范围"):
+                _preflight_amplifier_inputs(
+                    _prepared_run(),
+                    reader,
+                    None,
+                    cable_loss_path=explicit,
+                    cable_loss_digest=self.DIGEST,
+                )
+
+        self.assertEqual(self.recorder.stage_references, [])
+        self.assertEqual(self.recorder.calibration_sources, [])
 
     def test_amplifier_preflight_reads_explicit_mapping_only_in_driver_mode(self):
         cable = Path("test_results") / "cable_loss" / "20260101T000000Z_abcd.json"

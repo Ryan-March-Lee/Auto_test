@@ -49,7 +49,9 @@ from application.measurements import (
     DriverPowerMappingUseCase,
     validate_amplifier_calibration_inputs,
 )
+from application.measurements.amplifier_scan_plan import plan_amplifier_run_points
 from application.measurements.driver_target_grid import require_driver_target_grid
+from domain.measurement.values import CableLossTable
 from application.ports.stage_result_repository import (
     LoadedStageResult,
     MeasurementStage,
@@ -607,7 +609,16 @@ def _preflight_amplifier_inputs(
             prepared_run.configuration
         )
     # 外部映射必须与冻结配置目标网格逐点一致；在登记阶段完成前拒绝不兼容结果。
-    require_driver_target_grid(effective_inputs, driver_mapping)
+    driver_targets = require_driver_target_grid(effective_inputs, driver_mapping)
+    # 整次运行的扫描点在连接仪器前一次算完：任一频点的目标表缺项或源功率越界都
+    # 直接失败，不把“第一个频点已上电扫描”的半成品留给运行目录。
+    plan_amplifier_run_points(
+        effective_inputs,
+        loss_table=CableLossTable.from_mapping(
+            loss_data["cable_losses"], source="线损输入"
+        ),
+        driver_targets=driver_targets,
+    )
     if before_adoption is not None:
         before_adoption()
     recorder = _stage_recorder(prepared_run, paths)

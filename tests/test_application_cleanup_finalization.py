@@ -2,6 +2,7 @@
 
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
 from application.ports.cancellation import CancellationToken, MeasurementCancelled
 from application.errors import MeasurementError
@@ -354,6 +355,50 @@ class ApplicationCleanupFinalizationTests(unittest.TestCase):
         self.assertTrue(any("resource close failed" in error for error in facts.errors))
         self.assertIs(use_case.last_cleanup_record, cleanup_record)
         self.assertIsNone(use_case.last_partial_result)
+
+    def test_diagnostic_payload_failure_still_marks_stage_failed(self):
+        """诊断快照取副本失败只能记录，不能跳过阶段 failed 记账。"""
+        from application.measurements import DriverPowerMappingUseCase
+        from application.measurements.services import DriverMappingError
+        from tests.test_driver_mapping_use_case import _request as mapping_request
+
+        class UnreachableTarget(_FailingCleanupInstrument):
+            def measure_power_with_average(self):
+                return 0.0
+
+        instrument = UnreachableTarget()
+        recorder = RecordingStageRecorder("run-driver-mapping")
+        base_request = mapping_request(
+            instrument,
+            recorder=recorder,
+            frequencies=(1.0,),
+            loss_data={"cable_losses": {"1.0": {"cable2": 0.0}}},
+        )
+        request = replace(
+            base_request,
+            configuration={
+                **base_request.configuration,
+                "signal_source": {
+                    "power_scan_plans": [
+                        {"start_power": -100, "step": 1, "stop_power": -100}
+                    ]
+                },
+            },
+        )
+        use_case = DriverPowerMappingUseCase(request, sleep_fn=lambda _: None)
+
+        with patch.object(
+            use_case._service,
+            "diagnostic_failure_payload",
+            side_effect=RuntimeError("diagnostic copy failed"),
+        ):
+            with self.assertRaises(DriverMappingError) as raised:
+                use_case.measure_all_frequencies()
+
+        self.assertIn("下界", str(raised.exception))
+        self.assertEqual(recorder.partials, [])
+        self.assertEqual(len(recorder.failed), 1)
+        self.assertIn("下界", recorder.failed[0][1])
 
     def test_cable_waiting_boundary_failures_still_close_owned_port(self):
         from unittest.mock import patch

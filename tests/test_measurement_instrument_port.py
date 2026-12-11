@@ -34,9 +34,33 @@ from instrument.safety import InstrumentSafetyError
 from tests.contract_doubles import amplifier_inputs
 from tests.fakes import RecordingSafetyCleanup
 
-SERVICES_SOURCE = (
-    Path(__file__).resolve().parents[1] / "application" / "measurements" / "services.py"
+SERVICE_DIRECTORY = (
+    Path(__file__).resolve().parents[1] / "application" / "measurements"
 )
+
+
+def _service_module_paths():
+    """测量服务模块族：基类、服务入口与各独立服务模块。
+
+    E5 把基类与线损服务从 ``services.py`` 拆出；门禁必须跟着服务模块族扫描，
+    否则新模块里的 ``self.inst_ctrl`` 调用会绕过能力集合断言。
+    """
+    return tuple(
+        sorted(
+            path
+            for path in SERVICE_DIRECTORY.glob("*.py")
+            if path.stem in {"services", "service_base", "amplifier_recovery"}
+            or path.stem.endswith("_service")
+        )
+    )
+
+
+def _service_trees():
+    return [
+        ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+        for path in _service_module_paths()
+    ]
+
 
 CABLE_LOSS_CONFIG = {"test_frequencies": [1.0], "attenuator": {"type": "0dB"}}
 DRIVER_MAPPING_CONFIG = {
@@ -285,9 +309,9 @@ class MeasurementInstrumentPortTests(unittest.TestCase):
         self.assertEqual(instrument.operations, [])
 
     def test_protocol_covers_every_capability_the_services_call(self):
-        tree = ast.parse(SERVICES_SOURCE.read_text(encoding="utf-8-sig"))
         used = {
             capability
+            for tree in _service_trees()
             for node in ast.walk(tree)
             if (capability := _inst_ctrl_capability(node)) is not None
         }
@@ -304,7 +328,6 @@ class MeasurementInstrumentPortTests(unittest.TestCase):
         self.assertEqual(declared - protocol, set(), "MeasurementInstrumentPort 缺少设备方法")
 
     def test_power_cleanup_uses_only_declared_capabilities(self):
-        tree = ast.parse(SERVICES_SOURCE.read_text(encoding="utf-8-sig"))
         declared_by_service = {
             "DriverPowerMappingService": (
                 SIGNAL_MEASUREMENT_CAPABILITIES + DRIVER_POWER_CAPABILITIES
@@ -314,24 +337,25 @@ class MeasurementInstrumentPortTests(unittest.TestCase):
             ),
         }
         checked = 0
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.ClassDef) or node.name not in declared_by_service:
-                continue
-            for call in ast.walk(node):
-                if not isinstance(call, ast.Call):
+        for tree in _service_trees():
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.ClassDef) or node.name not in declared_by_service:
                     continue
-                # 主功放在同一个设备关断能力外加重连策略，驱动映射直接传入。
-                targets = [keyword.value for keyword in call.keywords if keyword.arg == "power_cleanup"]
-                if isinstance(call.func, ast.Attribute) and call.func.attr == "_cleanup_amplifier":
-                    targets.extend(call.args)
-                for target in targets:
-                    capability = _inst_ctrl_capability(target)
-                    self.assertIsNotNone(
-                        capability,
-                        f"{node.name} 的 power_cleanup 必须来自已声明的设备能力",
-                    )
-                    self.assertIn(capability, declared_by_service[node.name])
-                    checked += 1
+                for call in ast.walk(node):
+                    if not isinstance(call, ast.Call):
+                        continue
+                    # 主功放在同一个设备关断能力外加重连策略，驱动映射直接传入。
+                    targets = [keyword.value for keyword in call.keywords if keyword.arg == "power_cleanup"]
+                    if isinstance(call.func, ast.Attribute) and call.func.attr == "_cleanup_amplifier":
+                        targets.extend(call.args)
+                    for target in targets:
+                        capability = _inst_ctrl_capability(target)
+                        self.assertIsNotNone(
+                            capability,
+                            f"{node.name} 的 power_cleanup 必须来自已声明的设备能力",
+                        )
+                        self.assertIn(capability, declared_by_service[node.name])
+                        checked += 1
 
         self.assertEqual(checked, 2, "应校验两个服务的电源清理能力")
 
@@ -605,9 +629,9 @@ class ExplicitDependencyInjectionTests(unittest.TestCase):
         self.assertIs(service.sleep_fn, time.sleep)
 
     def test_service_source_has_no_getattr_self_fallback(self):
-        tree = ast.parse(SERVICES_SOURCE.read_text(encoding="utf-8-sig"))
         offenders = [
-            node.lineno
+            (path.name, node.lineno)
+            for path, tree in zip(_service_module_paths(), _service_trees())
             for node in ast.walk(tree)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
@@ -618,6 +642,56 @@ class ExplicitDependencyInjectionTests(unittest.TestCase):
         ]
 
         self.assertEqual(offenders, [], f"服务仍存在 getattr(self, ...) 后备: {offenders}")
+
+    def test_recovery_orchestrator_receives_rf_shutdown_instead_of_the_device_port(self):
+        """恢复编排只通过注入回调关闭 RF，不能自己持有仪器端口并绕过能力门禁。"""
+        from application.measurements.amplifier_recovery import AmplifierRecoveryCoordinator
+
+        class _Instrument:
+            def rf_output_off(self):
+                raise AssertionError("构造期不应触碰仪器")
+
+        coordinator = AmplifierRecoveryCoordinator(
+            _Instrument(),
+            run_id="run-recovery-gate",
+            event_sink=None,
+            check_cancelled=lambda: None,
+            wait_or_cancel=lambda _seconds: None,
+            rf_output_off=lambda: None,
+        )
+        self.assertFalse(hasattr(coordinator, "instrument"))
+
+    def test_instrument_capability_calls_only_live_in_the_scanned_family(self):
+        """任何模块直接调用 ``self.inst_ctrl`` 都必须落进门禁扫描范围。"""
+        scanned = {path.resolve() for path in _service_module_paths()}
+        offenders = []
+        for path in SERVICE_DIRECTORY.glob("*.py"):
+            if path.resolve() in scanned:
+                continue
+            tree = ast.parse(
+                path.read_text(encoding="utf-8-sig"), filename=str(path)
+            )
+            offenders.extend(
+                (path.name, node.lineno)
+                for node in ast.walk(tree)
+                if _inst_ctrl_capability(node) is not None
+            )
+        self.assertEqual(
+            offenders, [], f"存在绕过服务能力门禁的模块: {offenders}"
+        )
+
+    def test_service_module_family_covers_every_service_implementation(self):
+        """新增服务类不能落到门禁扫描范围之外。"""
+        discovered = {
+            path.name
+            for path in SERVICE_DIRECTORY.glob("*.py")
+            for node in ast.parse(
+                path.read_text(encoding="utf-8-sig"), filename=str(path)
+            ).body
+            if isinstance(node, ast.ClassDef) and node.name.endswith("Service")
+        }
+        scanned = {path.name for path in _service_module_paths()}
+        self.assertEqual(discovered - scanned, set(), "存在未被扫描的服务模块")
 
 
 if __name__ == "__main__":

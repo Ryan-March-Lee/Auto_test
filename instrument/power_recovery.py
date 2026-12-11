@@ -158,7 +158,11 @@ class PowerSupplyRecovery:
             report("reconnecting", f"正在连接 {plan.label} 原 VISA 地址（第 {round_no} 轮）")
             try:
                 return current, self._open_checked(plan, current, full_code, model, budget)
-            except (DeviceConnectionError, DeviceCapabilityError, ProtocolError) as error:
+            except DeviceCapabilityError:
+                # 原址设备身份/保护能力不符是确定性失败；继续换地址重试只会把
+                # 它覆盖成连接错误，最终变成无限退避。
+                raise
+            except (DeviceConnectionError, ProtocolError) as error:
                 last_error = error
                 logger.info("生产电源 %s 原址 %s 未能重连：%s", plan.label, current, error)
             if round_no != 1:
@@ -168,9 +172,15 @@ class PowerSupplyRecovery:
                 report("reconnecting", f"正在验证 {plan.label} 的新 VISA 地址 {scanned}")
                 try:
                     return scanned, self._open_checked(plan, scanned, full_code, model, budget)
-                except (DeviceConnectionError, DeviceCapabilityError, ProtocolError) as error:
+                except DeviceCapabilityError:
+                    raise
+                except (DeviceConnectionError, ProtocolError) as error:
                     last_error = error
                     logger.info("生产电源 %s 候选地址 %s 未能通过 VISA 核对：%s", plan.label, scanned, error)
+        if isinstance(last_error, DeviceCapabilityError):
+            # 身份、配置或保护能力不满足时，重试不会改变结果；把确定性失败交给
+            # 上层人工确认入口，而不是包装成可无限重试的连接错误。
+            raise last_error
         raise DeviceConnectionError(f"{plan.label} 无法恢复 VISA 连接：{last_error}") from last_error
 
     def _open_checked(

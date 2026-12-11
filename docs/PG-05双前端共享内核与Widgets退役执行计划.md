@@ -2,6 +2,8 @@
 
 编制日期为 2026-12-11。当前状态为待执行，所有复选框均表示后续工作。
 
+2026-12-11 执行前审查修订：补充 D0 独立路径早期门禁、D2d/D2e/D2f/D3b 混合模块拆分、A～D 纯抽取不变性验收、E1 三层边界，并修正 `measurement_session` 落点与职责口径。
+
 本计划依据技术债调研与当前代码静态核对编制。步骤耗时为单人有效工作量估算，含定向验证，通常为半天至一天。实际视觉差异、原生对话框退出行为和完整运行行为仍需执行验证。
 
 依据文档如下。
@@ -38,8 +40,8 @@
 - 公共实现继续放在 `presentation/qt/`，按职责创建小模块，文中给出的新文件名为预定落点。若已有等价模块，直接复用并在交付记录中注明。
 - 共享模型、状态与绘制模块可以按需使用 QtCore、QtGui。它们的依赖闭包须脱离 QWidget、QuickHost 和页面装配。
 - QObject 适配器保留在 `presentation/qt/quick/`，QWidget 宿主与适配器分文件。用 QPainter、QPixmap 绘制的既有实现继续遵循 GUI 线程及 GUI 应用生命周期约束。
-- 测量启动继续使用 `MeasurementStartFacade`，控制状态继续使用 `MeasurementControlPresenter`。运行上下文继续由根目录的 `measurement_session.py` 管理。
-- 页面会话以 `measurement_page_session.py` 等明确名称承载，公开接口采用窄参数、状态快照与事件。页面持有会话实例，两端在各自窗口中实例化同一实现。
+- 测量启动继续使用 `MeasurementStartFacade`，控制状态继续使用 `MeasurementControlPresenter`。运行上下文查询继续由 `presentation/qt/measurement_session.py` 提供；该门面不拥有运行、端口或 worker，运行事实以 controller 状态为准。
+- 页面会话以 `measurement_page_session.py` 等明确名称承载，公开接口采用窄参数、状态快照与事件。页面持有会话实例，两端在各自窗口中实例化同一实现。Quick 的 QML 属性由 `quick/` 适配器暴露，共享会话不直接承载 QML 协议。
 - 配置业务校验及测量规则沿用 application/domain 服务，页面消费现有 DTO、端口与 ViewModel。共享页面会话负责用户交互编排。
 
 ### 验证范围
@@ -50,6 +52,13 @@
 - QML 修改还须通过锁定环境的 `qmllint --max-warnings 0` 与 QML 发布加载门禁。入口切换和最终交付运行全量离线套件及 `launcher.py --check`、`launcher.py --validate-config`。
 - 所有项目命令先读取根 `.env` 的 `AUTO_TEST_PYTHON`，验证该路径存在且解释器为 Python 3.11.x。Qt 测试沿用仓库清理协议，接线模块由 runner 分进程执行。
 - 视觉采集使用同条件生产入口。证据遵循现有归档策略，记录源提交、工作树状态、环境、哈希与复现方法。
+
+### 纯抽取步骤的不变性与门禁
+
+- 阶段 A～D 为纯抽取，不得借拆分改变业务规则、静态画面或交互顺序。每个步骤开始前记录受影响页面或绘制函数的基线（截图、关键帧、固定 DPR 渲染图），完成后比对；纯抽取步骤要求差异为零，仅字体与抗锯齿边缘可单独记录。
+- 迁出的模型、状态与绘制函数增加直接单元测试，覆盖纯函数入口和关键几何/帧计算。现有页面 UI 测试与后续 F 阶段视觉签收不能替代这些直接测试。
+- 每个 D 步骤完成后都要运行 D0 门禁。新增从独立路径指向 QWidget、QQuickWidget、QuickHost 或页面装配的导入边必须失败；允许函数内惰性导入时，该函数不得被独立路径调用，并在 D0 建立时登记调用条件。
+- 短期再导出只用于 Widgets/测试兼容，必须登记调用方与移除步骤；D7 收口前清零，不能以再导出把混合模块继续留在独立闭包中。
 
 ## 阶段 A 公共文案、字段与配置状态
 
@@ -66,18 +75,18 @@
 ### A2 迁出结果来源与快照时间格式化
 
 - [ ] 完成。
-- **修改范围**为 `load_data_dialog.py`、`configuration_snapshot_dialog.py`、`quick/snapshot.py` 和测量会话。
-- **执行策略**为将 `LoadTarget`、来源文案与 tooltip 放入 `load_target_model.py`，快照时间格式放入 `snapshot_display.py`，迁移所有消费者。
+- **修改范围**为 `load_data_dialog.py`、`configuration_snapshot_dialog.py`、`quick/snapshot.py`、`quick/measurement_session.py` 和测量页。
+- **执行策略**为将 `LoadTarget`、来源文案与 tooltip 放入 `load_target_model.py`，快照时间格式公开为 `format_saved_at()` 并放入 `snapshot_display.py`，迁移所有消费者。
 - **技术决定**为公共函数维持现有空值、未知时间和旧快照格式处理，QDialog 继续负责弹窗交互。
-- **验收**为双端加载提示、取消选择及快照列表相关测试通过。
+- **验收**为双端加载提示、取消选择及快照列表相关测试通过；`quick/snapshot.py` 不再为时间格式化导入 `configuration_snapshot_dialog`。
 
 ### A3 迁出接线图构建与尺寸计算
 
 - [ ] 完成。
-- **修改范围**为 `connection_dialog.py`、`quick/wiring.py`、`quick/wiring_confirmation.py` 和测量页。
-- **执行策略**为将图类型选择、`build_diagram()` 和尺寸函数放入 `connection_diagram_model.py`，迁移所有绘制调用。
-- **技术决定**为沿用 `connection_diagrams.py` 和现有图片资源，尺寸函数成为公共接口，保留缺图诊断与驱放模式选择。
-- **验收**为查看图和接线确认均可加载，图像缺失及无驱放路径用例通过。
+- **修改范围**为 `connection_dialog.py`、`quick/wiring.py`、`quick/wiring_confirmation.py`、`quick/measurement_session.py` 和测量页。
+- **执行策略**为将图类型选择、`build_diagram()` 和 `_dialog_size()` 放入 `connection_diagram_model.py`，并将 `_dialog_size()` 公开为 `dialog_size()`；迁移所有绘制调用。
+- **技术决定**为沿用 `connection_diagrams.py` 和现有图片资源，尺寸函数成为公共接口，保留缺图诊断与驱放模式选择；Widgets 的 `ConnectionDialog` 宿主继续留在原模块。
+- **验收**为查看图和接线确认均可加载，图像缺失及无驱放路径用例通过；Quick 测量会话不再导入 `connection_dialog`。
 
 ### A4 迁出测试配置字段描述与范围
 
@@ -85,15 +94,15 @@
 - **修改范围**为 `quick/configuration_form.py`、`quick/test_edit_session.py`、`config_page_widgets.py` 及其消费者。
 - **执行策略**为将 `TEST_FIELDS`、`SCAN_FIELDS`、功率范围和步长范围放入 `configuration_fields.py`，独立编辑会话改为直接导入。
 - **技术决定**为字段描述和输入范围同源，Widgets 字段与 Quick 的 `NumberField` 保留各自输入适配，通过现有表单服务提交配置。
-- **验收**为字段文本、边界数值、多段扫描及非法输入测试通过，独立编辑会话导入链解除 `NumericTextField` 和表单宿主依赖。
+- **验收**为字段文本、边界数值、多段扫描及非法输入测试通过；断言 `quick/test_edit_session` 的导入链不再包含 `config_page_widgets`、`input_controls` 或 `quick/configuration_form`。若保留兼容再导出，在 D0 建立时登记调用方与移除步骤，D7 前删除。
 
 ### A5 分离电源表单状态与 QWidget 容器
 
 - [ ] 完成。
 - **修改范围**为 `config_power_section.py`、`quick/power_edit_session.py` 和电源配置页。
-- **执行策略**为将 `PowerPlanState`、`PowerFormState` 及其状态辅助迁到 `power_form_state.py`，原文件保留 `PowerFormSection` 适配。
+- **执行策略**为将 `PowerPlanState`、`PowerFormState`、`_PowerFormState` 及其 `PowerSupplySources` / `PowerSupplyChoices` 等状态辅助迁到 `power_form_state.py`，原文件保留 `PowerFormSection` 适配。
 - **技术决定**为沿用 `config_power_assignments.py` 的通道定义，保留整批绑定替换、未解析路由、顺序、间隔及多漏极状态语义。
-- **验收**为计划回填、设备重绑、未提交编辑和电源表单状态用例通过，真实重绑接线运行 integration。
+- **验收**为计划回填、设备重绑、未提交编辑和电源表单状态用例通过，真实重绑接线运行 integration；断言 `quick/power_edit_session` 的导入链不再包含 `config_power_section` 或 `power_card`。若保留兼容再导出，在 D0 建立时登记调用方与移除步骤，D7 前删除。
 
 ### A6 迁出工作台模式文案
 
@@ -105,7 +114,7 @@
 
 ## 阶段 B 卡片模型、绘制与动画内核
 
-各步预计半天至一天。B1→B2，B3→B4，B5→B6→B7，B8→B9。A 阶段完成后进入本阶段。
+各步预计半天至一天。B1→B2，B3→B4，B8→B9。B5→B6→B7 中 B5 到 B6 主要是 `quick/card_paint_types.py` 的合并顺序，不是语义依赖；单人执行时保持此顺序，多人并行时约定该文件的合并顺序。A 阶段完成后进入本阶段。
 
 ### B1 迁出电源卡数据与常量
 
@@ -209,7 +218,15 @@
 
 ## 阶段 D 独立 QML 与混合宿主分离
 
-依赖 A～C。各步预计半天至一天。
+依赖 A～C。D0 在 D1 前执行；D1、D2a～D2f、D3、D3b、D4、D5、D6 完成后由 D7 收口。各步预计半天至一天。
+
+### D0 建立独立路径基线门禁
+
+- [ ] 完成。
+- **修改范围**为 `tests/test_presentation_boundaries.py`、测试支持及独立窗口依赖探针。
+- **执行策略**为复用现有 AST 导入解析，先登记当前独立 QML 根仍到达的混合控件边作为显式基线；门禁同时检查模块级导入闭包和独立进程 `sys.modules`。函数内惰性导入只在独立路径实际调用时判定，并登记调用条件。每完成一个 D 步骤删除对应基线。
+- **技术决定**为基线只减不增；禁止新增指向 QWidget、QQuickWidget、QuickHost 和页面注册/工厂的模块级边。动态装配与 QML 注册由独立进程实际加载验证，静态扫描不作为唯一依据。
+- **验收**为门禁可复现当前基线、能捕获新增违规边，且 D1、D2a～D2f、D3、D3b、D4～D6 每步完成后对应基线递减。
 
 ### D1 分离阶段条适配器
 
@@ -243,6 +260,30 @@
 - **技术决定**为保留选择完成、取消和文件列表协议，运行身份复核继续由结果交接逻辑执行。
 - **验收**为选择完成、取消、迟到选择和换运行用例通过，独立工作台无需加载选择器宿主。
 
+### D2d 分离状态行适配器
+
+- [ ] 完成。
+- **修改范围**为 `quick/status_line.py`、`presentation/qt/status_panel.py`、`quick/workspace.py` 与状态行消费者。
+- **执行策略**为迁出 `StatusAdapter` 到 `quick/status_line_adapter.py`，`StatusPanel`、`StatusSlot` 等 QWidget 宿主留在各自原模块并显式引用适配器；迁移独立窗口与 Widgets 装配。
+- **技术决定**为保留状态文本、历史 tooltip、消息上限和 QML 属性协议，适配器不依赖 QFrame 或 QuickHost。
+- **验收**为状态文本、tooltip、消息列表、清空和尺寸相关测试通过，独立工作台导入状态行适配器时无需加载 `QFrame` 或 QuickHost。
+
+### D2e 分离测量控制适配器
+
+- [ ] 完成。
+- **修改范围**为 `quick/measurement_controls.py`、`quick/measurement_session.py` 与 Widgets 测量页。
+- **执行策略**为迁出 `ControlAdapter`、状态文案映射到 `quick/measurement_controls_adapter.py`，`QuickMeasurementControls`、`_QuickActionProxy` 留在原模块；Quick 会话改为直接导入适配器。
+- **技术决定**为保留 `MeasurementControlPresenter` 的快照规则、按钮可用性与确认文案，宿主只负责加载 QML 与转发动作。
+- **验收**为启动/停止/加载/接线按钮状态、控件文案和动作转发测试通过，独立工作台无需加载测量控制 QWidget 宿主。
+
+### D2f 分离配置快照适配器
+
+- [ ] 完成。
+- **修改范围**为 `quick/snapshot.py`、`quick/configuration_window.py` 与 Widgets 快照动作。
+- **执行策略**为迁出 `SnapshotList`、`SnapshotName` 到 `quick/snapshot_adapters.py`，保留 `_SnapshotDialog`、`SnapshotPicker`、`request_name()` 作为 Widgets 宿主；A2 的 `format_saved_at()` 继续由适配器消费。
+- **技术决定**为保留快照列表、刷新、选择、命名和取消协议，独立窗口只使用纯适配器。
+- **验收**为快照列表、刷新、选择取消、命名提交及配置往返测试通过，独立工作台不再加载 `_SnapshotDialog`。
+
 ### D3 分离接线图渲染与对话框宿主
 
 - [ ] 完成。
@@ -250,6 +291,14 @@
 - **执行策略**为将 `render_wiring()` 放入 `quick/wiring_render.py`，复用 A3 的图构建，独立 `Wiring` 改为直接消费。
 - **技术决定**为渲染输出沿用 Agg 图像与错误结果，QDialog 和遮罩浮层各自消费同一渲染结果。
 - **验收**为图像就绪后确认、旧 revision 拒绝、缺图和取消用例通过。
+
+### D3b 分离线损统计模型与监控控件
+
+- [ ] 完成。
+- **修改范围**为 `cable_loss_monitor.py`、`cable_loss_projection.py`、新增 `cable_loss_stats.py` 及线损页消费者。
+- **执行策略**为将 `CableLossStats` 与统计格式化等纯计算迁到 `cable_loss_stats.py`，`CableLossProjection` 改为直接导入统计模型，`CableLossMonitor` 与 `_CableStatCell` 留在原文件。
+- **技术决定**为保持统计口径、空值处理和显示格式不变，监控控件只消费统计快照，不再被投影模块反向依赖。
+- **验收**为线损统计、来源清理、实时与正式结果合并且相关 UI 用例通过，`cable_loss_projection.py` 的依赖闭包脱离 QWidget。
 
 ### D4 分离 PlotFigure 与 QtAgg 控件
 
@@ -275,25 +324,25 @@
 - **技术决定**为保留绑定、断连、关闭和迟到信号过滤协议，使共享绑定无需导入页面注册与工厂。
 - **验收**为 controller 重绑、页面关闭及旧信号测试通过，独立生产路径解除页面注册表依赖。
 
-### D7 建立共享内核与生产导入闭包门禁
+### D7 收口共享内核与生产导入闭包门禁
 
 - [ ] 完成。
 - **修改范围**为 `tests/test_presentation_boundaries.py`、测试支持及独立窗口依赖探针。
-- **执行策略**为复用现有 AST 导入解析，检查迁出模块及独立 QML 根的依赖闭包，覆盖相对导入、函数内导入、已知动态装配，并用独立进程实际装配验证。
-- **技术决定**为约束共享模块依赖和实际到达的宿主实现，显式 QWidget 宿主的依赖只限其自身装配路径。QML 注册类型文件随实际接口变化同步更新。
-- **验收**为独立生产路径消除混合控件模块和私有实现依赖，门禁能捕获重新引入的违规边，完整 integration 与发布加载门禁通过。
+- **执行策略**为在 D0 基线上删除所有已知违规边，检查迁出模块及独立 QML 根的模块级依赖闭包，覆盖相对导入、已登记的函数内惰性导入、已知动态装配；用独立进程实际装配并检查 `sys.modules`。
+- **技术决定**为约束共享模块依赖和实际到达的宿主实现，显式 QWidget 宿主的依赖只限其自身装配路径。函数内惰性导入只有在独立路径实际调用时才计入闭包，其余登记调用条件。QML 注册类型文件随实际接口变化同步更新。
+- **验收**为 D0 基线清零，独立生产路径的模块级与运行时闭包均不再到达 QWidget、QQuickWidget、QuickHost 或页面注册/工厂，门禁能捕获重新引入的违规边，完整 integration 与发布加载门禁通过。
 
 ## 阶段 E 双端测量页面会话收敛
 
-依赖 D7。各步预计半天至一天，E1→E2→E3→E4 后逐页迁移。采用现有页面测试和独立窗口集成测试作为行为基线，对共享规则补齐有针对性的回归场景。
+依赖 D7。各步预计半天至一天，E1→E2→E3→E4 后逐页迁移。采用现有页面测试和独立窗口集成测试作为行为基线，对共享规则补齐有针对性的回归场景。E3、E4、E9、E10 工作量较大，执行时可直接按“共享规则”与“单端接入”拆成子步骤。
 
 ### E1 定义页面会话状态与行为对照
 
 - [ ] 完成。
-- **修改范围**为新增 `measurement_page_session.py`、现有测量页面与测试 fixture。
-- **执行策略**为明确空闲、待确认、提交中、运行、待路径 2、停止及关闭状态，列出双端事件输入和可观察输出，先提供最小状态对象。
-- **技术决定**为复用现有 `MeasurementKind`、`MeasurementStatus`、`StartMeasurementRequest`，根目录 `MeasurementSession` 继续持有运行上下文。控制器状态作为运行事实来源。
-- **验收**为同场景对照覆盖启动拒绝、确认失效、同步首点、终态、模式切换和结果清理，状态对象无需页面实例。
+- **修改范围**为新增 `measurement_page_session.py`、新增 `quick/measurement_session_adapter.py`、现有测量页面与测试 fixture。
+- **执行策略**为明确空闲、待确认、提交中、运行、待路径 2、停止及关闭状态，列出双端事件输入和可观察输出，先提供最小状态对象；同时确定三层边界：共享会话负责状态/事件，Quick 适配器负责 QML 属性，Widgets 与 Quick 视图只保留表格、读数、图表和弹窗绑定。
+- **技术决定**为复用现有 `MeasurementViewState`、`MeasurementKind`、`MeasurementStatus`、`StartMeasurementRequest` 及其生命周期转换，不另建平行的状态枚举。`presentation/qt/measurement_session.py` 继续作为运行上下文查询门面；该门面不拥有运行、端口或 worker，运行事实以 controller 状态为准。共享会话不直接暴露 QML 协议，`ArchivalPageMixin` 的纯状态部分可复用，提示条等 QWidget 装配留在视图侧。
+- **验收**为同场景对照覆盖启动拒绝、确认失效、同步首点、终态、模式切换和结果清理，状态对象无需页面实例；三层边界有明确接口与测试，Quick 适配器可用同一事件序列和 Widgets 适配器比较启动提交、停止次数、结果快照与归档事实。若共享会话必须了解页面专属 UI 才能成立，记录后改为“共享核心 + 每页策略”，不得强行合并成单一全知对象。
 
 ### E2 统一校准选择及启动输入快照
 
@@ -416,7 +465,7 @@
 ### F5 收口测量公共接线浮层
 
 - [ ] 完成。
-- **修改范围**为 `MeasurementDialogs.qml`、`WiringConfirmation.qml`、`quick/wiring.py`。
+- **修改范围**为 `MeasurementDialogs.qml`、`WiringConfirmation.qml`、`quick/wiring.py`、`quick/wiring_render.py`。
 - **执行策略**为对照原生对话框的可见信息、确认/取消、键盘焦点和背景操作限制，逐项修正遮罩浮层。
 - **技术决定**为沿用独立 QML 浮层承载，窗口级模态语义通过输入阻断、焦点及退出确认优先级实现，原生外框差异在验收中明确记录。
 - **验收**为查看与确认语义一致，焦点恢复、Esc、图未就绪和退出冲突用例通过，公共浮层证据补入测量页记录。
@@ -491,11 +540,11 @@
 
 ### G6 实际使用观察与问题收口
 
-- [ ] 完成。实际观察时长随使用覆盖确定，问题整理预计半天。
+- [ ] 完成。观察期不少于 1～2 周，问题整理预计半天。
 - **修改范围**为观察记录与实际复现的问题。
-- **执行策略**为记录默认入口的配置、测量、历史、原生对话框和关闭使用情况，阻断问题修复后复验，必要时按 G4 记录恢复默认入口。
-- **技术决定**为观察结束依据实际使用覆盖和问题关闭情况，记录版本、覆盖场景、剩余问题与进入退役的结论。
-- **验收**为观察记录完整且无未解决阻断项，Widgets 回退用途结束的决定可追溯。
+- **执行策略**为记录默认入口的配置、测量、历史、原生对话框和关闭使用情况，阻断问题修复后复验，必要时按 G4 记录恢复默认入口。观察期至少覆盖 10 次完整 Mock 路径或等价的真实使用覆盖；真实仪器使用仅作人工观察，遵守硬件冒烟门禁，不纳入自动化测试。
+- **技术决定**为观察结束依据实际使用覆盖和问题关闭情况，记录版本、覆盖场景、运行次数、剩余问题与进入退役的结论；阻断级问题为零，非阻断问题有明确处置计划。
+- **验收**为观察记录完整且无未解决阻断项，观察时长/运行次数达到上述最低门槛，Widgets 回退用途结束的决定可追溯。
 
 ## 阶段 H Widgets 分批退役
 
@@ -503,7 +552,7 @@
 
 每批预计半天至一天。每批执行生产装配、动态工厂、测试和资源引用搜索，先将行为覆盖迁到共享内核或 QML 入口，再删除无调用方代码。使用内部测试工厂迁移既有覆盖时，在该批交付记录登记其用途，H11 完成删除。
 
-每批结束验证对应 QML 页面与完整 Mock 路径。纯视图删除使用 UI 范围，真实装配及完整路径使用 integration，入口、发布或跨层改动使用全量离线范围。
+每批结束验证对应 QML 页面与完整 Mock 路径。纯视图删除使用 UI 范围，真实装配及完整路径使用 integration，入口、发布或跨层改动使用全量离线范围。测量三页、配置向导页可按页面族合并完整路径验证：族内每批仍跑对应 UI/integration，族末跑一次完整路径；最后一批与发布前不得省略全量验证。
 
 ### H1 结束 Widgets 回退并拆开退役测试入口
 
@@ -513,10 +562,10 @@
 - **技术决定**为先解除生产回退对所有旧页面的整体依赖，随后才允许删页。证据保留基准版本，旧版窗口可按归档提交复现。
 - **验收**为默认及显式 QML 入口通过，旧参数行为明确，发布门禁转向 QML 生产入口，配套工具与测试可执行。
 
-### H2 退役失去调用方的阶段条、进度与状态宿主
+### H2 退役失去调用方的阶段条、进度、状态与对话框宿主
 
 - [ ] 完成。
-- **修改范围**为 `QuickStageRail`、进度及徽标 QWidget 宿主、旧状态视图。
+- **修改范围**为 `QuickStageRail`、进度、徽标、状态行、测量控制及快照对话框的 QWidget 宿主、旧状态视图。
 - **执行策略**为逐个核对引用，先删除已经无调用方的宿主，仍被后续测试装配使用的组件登记到其最后一个页面退役步骤。
 - **技术决定**为保留 D 阶段适配器与 QML 组件，组件是否删除以实际调用链为依据。
 - **验收**为独立工作台阶段、进度和状态行为通过，残留宿主均有明确的最后调用方和删除步骤。
@@ -605,7 +654,7 @@
 
 - [ ] 完成。
 - **修改范围**为 `main_window.py`、`pages.py` 中的 Widgets 注册、`QuickHost`、旧工作台和剩余宿主。
-- **执行策略**为确认 D6 的公共绑定迁移已完成，删除旧窗口和注册工厂，逐项清理 H2 登记的最后引用及退役期间的内部测试工厂。
+- **执行策略**为确认 D6 的公共绑定迁移已完成，删除旧窗口和注册工厂，逐项清理 H2 登记的最后引用、D2d～D2f 拆出的状态行/测量控制/快照宿主及退役期间的内部测试工厂。
 - **技术决定**为现有控制器绑定的断连、弱引用和关闭协议延续到新落点，Agg 图表、适配器、资源注册及报表继续由 QML 装配使用。
 - **验收**为旧装配与 QuickHost 生产和测试引用清零，历史基准采集工具按归档版本复现或更新为当前 QML 采集，完整路径和发布门禁通过。
 
@@ -613,12 +662,12 @@
 
 - [ ] 完成。
 - **修改范围**为架构门禁、发布清单、启动帮助、资源声明和三份 PG-05 相关文档。
-- **执行策略**为核对页面登记、`PageContext` 和旧入口基线，删除随退役失效的登记并保留替代行为覆盖。核对 `release_manifest.py` 的目录式发布范围和实际产物，清除确无消费者的资源。
+- **执行策略**为核对页面登记、`PageContext` 和旧入口基线，删除随退役失效的登记并保留替代行为覆盖。核对 `release_manifest.py` 的目录式发布范围和实际产物，清除确无消费者的资源。明确 `--widgets` 的最终语义：永久删除并保留错误提示，或仅保留隐藏的内部测试参数；同步帮助文字、启动测试和文档。
 - **技术决定**为以实际调用和打包结果决定清理范围，旧配置、运行目录、历史结果、报告及导出格式继续经过兼容用例验证。
-- **验收**为全量离线、QML 发布隔离加载、两模式完整 Mock 路径、`launcher.py --check` 和 `--validate-config` 通过，技术债报告及原 G/H/I 状态依据证据更新。
+- **验收**为全量离线、QML 发布隔离加载、两模式完整 Mock 路径、`launcher.py --check` 和 `--validate-config` 通过，`--widgets` 最终行为与帮助一致，技术债报告及原 G/H/I 状态依据证据更新。
 
 ## 阶段出口与执行记录
 
-阶段 A～D 完成后，共享实现与独立生产路径的导入闭包通过门禁。阶段 E 完成后，两端由同一页面会话规则驱动。阶段 F 完成后，各生产页面均有逐页签收证据。阶段 G 完成后，默认入口及观察结论具备可追溯记录。阶段 H 完成后，Widgets 视图、混合宿主与旧装配退役，兼容性和生产路径通过最终验收。
+阶段 A～D 完成后，共享实现与独立生产路径的模块级/运行时导入闭包通过门禁，D0 基线清零，不再到达 QWidget、QQuickWidget、QuickHost 或页面注册/工厂。阶段 E 完成后，两端由同一页面会话规则驱动。阶段 F 完成后，各生产页面均有逐页签收证据。阶段 G 完成后，默认入口及观察结论具备可追溯记录。阶段 H 完成后，Widgets 视图、混合宿主与旧装配退役，兼容性和生产路径通过最终验收。
 
 执行者在每个已完成步骤下追加实际交付记录，至少包括提交或工作树基线、实际文件、命令与结果、证据位置、剩余问题。步骤拆分或调整落点时记录原因及后继步骤，继续保留原有验收条件。

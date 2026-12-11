@@ -1,6 +1,6 @@
 # PG-05 双前端共享内核与 Widgets 退役执行计划
 
-编制日期为 2026-12-11。当前状态为执行中（A1～A6 已完成），未勾选的复选框均表示后续工作。
+编制日期为 2026-12-11。当前状态为执行中，未勾选的复选框均表示后续工作。
 
 2026-12-11 执行前审查修订：补充 D0 独立路径早期门禁、D2d/D2e/D2f/D3b 混合模块拆分、A～D 纯抽取不变性验收、E1 三层边界，并修正 `measurement_session` 落点与职责口径。
 
@@ -16,7 +16,6 @@
 
 ## Steps
 
-- [x] 阶段 A，迁出公共文案、字段和配置状态。
 - [ ] 阶段 B，拆分卡片模型、绘制和动画内核。
 - [ ] 阶段 C，拆分发现 worker 与发现流程。
 - [ ] 阶段 D，解除独立 QML 对混合宿主的依赖。
@@ -59,106 +58,6 @@
 - 迁出的模型、状态与绘制函数增加直接单元测试，覆盖纯函数入口和关键几何/帧计算。现有页面 UI 测试与后续 F 阶段视觉签收不能替代这些直接测试。
 - 每个 D 步骤完成后都要运行 D0 门禁。新增从独立路径指向 QWidget、QQuickWidget、QuickHost 或页面装配的导入边必须失败；允许函数内惰性导入时，该函数不得被独立路径调用，并在 D0 建立时登记调用条件。
 - 短期再导出只用于 Widgets/测试兼容，必须登记调用方与移除步骤；D7 收口前清零，不能以再导出把混合模块继续留在独立闭包中。
-
-## 阶段 A 公共文案、字段与配置状态
-
-阶段目标是先解除体积小、行为明确的跨视图依赖。A1～A6 按编号执行，每步预计半天。
-
-### A1 迁出测量控制台检查模型
-
-- [x] 完成。
-- **修改范围**为 `measurement_console.py`、`quick/measurement_session.py` 和相关 Widgets 页面。
-- **执行策略**为将 `CheckState`、`ConsoleCheck`、运行时间文案及 `input_check`、`wiring_check`、`archive_check` 等迁到 `measurement_console_model.py`，一次迁完直接消费者。
-- **技术决定**为检查状态和文案保留单一实现，`MeasurementRunConsole` 消费同一检查结果。
-- **验收**为两端检查状态及时间格式保持兼容，控制台与三个测量页 UI 用例通过。
-- **交付记录（2026-12-11）**：工作树基线为 `main` 未提交改动。
-  - 实际文件：新增 `presentation/qt/measurement_console_model.py`；`measurement_console.py` 仅保留 `MeasurementRunConsole`，不再导出模型符号；`presentation/qt/quick/measurement_session.py`、`cable_loss_page.py`、`driver_mapping_page.py`、`amplifier_page.py` 改为直接导入模型；`tests/ui/test_measurement_console_model.py` 新增纯函数直接用例，`test_measurement_console.py` 保留控件用例，三个测量页与 `tests/integration/test_main_window_flow.py` 的 `CheckState` 导入同步迁移。
-  - 命令与结果：`tools/run_tests.py --layer ui`（Python 3.11.18）通过，`Ran 1641 tests ... OK`；含 `test_presentation_boundaries`、编译检查与依赖锁检查。
-  - 证据位置：`tests/ui/test_measurement_console_model.py`、`tests/ui/test_measurement_console.py`、`tests/ui/test_cable_loss_page.py`、`tests/ui/test_driver_mapping_page.py`、`tests/ui/test_amplifier_page.py`。
-  - 剩余差异：无兼容再导出；Quick 不再导入同时承载 `MeasurementRunConsole` 的旧模块。Widgets 宿主仍留在 `measurement_console.py`，按 H2 退役。
-
-### A2 迁出结果来源与快照时间格式化
-
-- [x] 完成。
-- **修改范围**为 `load_data_dialog.py`、`configuration_snapshot_dialog.py`、`quick/snapshot.py`、`quick/measurement_session.py` 和测量页。
-- **执行策略**为将 `LoadTarget`、来源文案与 tooltip 放入 `load_target_model.py`，快照时间格式公开为 `format_saved_at()` 并放入 `snapshot_display.py`，迁移所有消费者。
-- **技术决定**为公共函数维持现有空值、未知时间和旧快照格式处理，QDialog 继续负责弹窗交互。
-- **验收**为双端加载提示、取消选择及快照列表相关测试通过；`quick/snapshot.py` 不再为时间格式化导入 `configuration_snapshot_dialog`。
-- **交付记录（2026-12-11）**：工作树基线为 `main` 未提交改动（含 A1）。
-  - 实际文件：新增 `presentation/qt/load_target_model.py`（`LoadTarget`、`selection_source_text`、`load_tooltip`）与 `presentation/qt/snapshot_display.py`（`format_saved_at`）；`load_data_dialog.py` 只保留 `LoadDataDialog` 与 `choose_load_target` 宿主，`__all__` 不再导出模型符号；`configuration_snapshot_dialog.py` 删除私有 `_format_saved_at` 并改用 `format_saved_at()`；`quick/snapshot.py` 直接导入 `snapshot_display`；`amplifier_page.py`、`driver_mapping_page.py`、`quick/measurement_session.py` 改为直接导入 `load_target_model`；新增 `tests/ui/test_load_target_model.py`、`tests/ui/test_snapshot_display.py` 的纯函数直接用例，`tests/ui/test_load_data_dialog.py` 只保留对话框用例。
-  - 命令与结果：`tools/run_tests.py --layer ui`（Python 3.11.18）通过，`Ran 1660 tests ... OK`；含编译检查、依赖锁检查、`test_presentation_boundaries` 等仓库门禁。
-  - 证据位置：`tests/ui/test_load_target_model.py`、`tests/ui/test_snapshot_display.py`（含 `quick/snapshot.py` 不再导入快照对话框的断言）、`tests/ui/test_load_data_dialog.py`、`tests/ui/test_configuration_snapshot_dialog.py`、`tests/ui/test_amplifier_page.py`、`tests/ui/test_driver_mapping_page.py`。
-  - 剩余差异：无兼容再导出；文案与时间格式逐字保持原样（纯迁移，无绘制、布局或交互变化，未另存截图基线）；`load_data_dialog.py` 仍导入 `LoadTarget` 供对话框校验但不再对外导出；`quick/snapshot.py` 仍保留 `_SnapshotDialog`、`SnapshotPicker`、`request_name` 三个 QWidget/QML 宿主，按 D2f 迁出 `SnapshotList`、`SnapshotName` 后退役。
-
-### A3 迁出接线图构建与尺寸计算
-
-- [x] 完成。
-- **修改范围**为 `connection_dialog.py`、`quick/wiring.py`、`quick/wiring_confirmation.py`、`quick/measurement_session.py` 和测量页。
-- **执行策略**为将图类型选择、`build_diagram()` 和 `_dialog_size()` 放入 `connection_diagram_model.py`，并将 `_dialog_size()` 公开为 `dialog_size()`；迁移所有绘制调用。
-- **技术决定**为沿用 `connection_diagrams.py` 和现有图片资源，尺寸函数成为公共接口，保留缺图诊断与驱放模式选择；Widgets 的 `ConnectionDialog` 宿主继续留在原模块。
-- **验收**为查看图和接线确认均可加载，图像缺失及无驱放路径用例通过；Quick 测量会话不再导入 `connection_dialog`。
-- **交付记录（2026-12-11）**：工作树基线为 `main` 未提交改动（含 A1、A2）。
-  - 实际文件：新增 `presentation/qt/connection_diagram_model.py`（`VIEW_ONLY_DIAGRAM_TYPES`、`cable_loss_path2_diagram_type()`、`build_diagram()` 与公开的 `dialog_size()`，函数体与常量沿用原实现）；`connection_dialog.py` 只保留 `ConnectionDialog` 宿主，从模型导入构建与尺寸，`__all__` 不再导出 `build_diagram`；`quick/wiring.py` 改用 `dialog_size(figure)`，`quick/wiring_confirmation.py`、`quick/measurement_session.py`、`cable_loss_page.py` 的 `build_diagram`/`cable_loss_path2_diagram_type` 导入改指模型；`quick/wiring_confirmation.py` 删除内联宽高比计算，统一调用公共尺寸函数（按原实现保留四舍五入）；新增 `tests/ui/test_connection_diagram_model.py` 覆盖图类型选择、构建失败、尺寸归整/钳制与零宽度保护，`tests/ui/test_connection_dialog.py` 只保留对话框用例并断言尺寸来自公共实现。
-  - 命令与结果：`tools/run_tests.py --layer ui`（Python 3.11.18）通过，`Ran 1669 tests ... OK`；含编译检查、依赖锁检查与 `test_presentation_boundaries` 等仓库门禁。
-  - 证据位置：`tests/ui/test_connection_diagram_model.py`、`tests/ui/test_connection_dialog.py`、`tests/ui/test_wiring_confirmation.py`、`tests/ui/test_cable_loss_page.py`。
-  - 剩余差异：无兼容再导出；`quick/measurement_session.py` 不再导入 `connection_dialog`。Quick 的 `WiringConfirmation` 宿主仍留在本模块（含 `QuickHost`），按 D3 迁出 `render_wiring()`。公共 `dialog_size()` 保留两种取整策略：混合入口确认窗沿用原来的 `round()`，原生对话框与 QML 浮层沿用 `int()` 截断，详见下方审查修正。
-- **审查修正（2026-12-11）**：审查发现抽取把混合入口的确认窗高度按截断策略计算，线损路径 1 由抽取前的 920×286 变成 920×285。修正为 `dialog_size(figure, *, round_to_nearest=False)`，`quick/wiring_confirmation.py` 显式传 `round_to_nearest=True`，路径 1 恢复 920×286、路径 2 维持 920×280。诊断日志类别保持 `pa_auto_test.presentation.qt.connection_dialog`（抽取只换实现落点，不改现场排障用的日志类别）。新增回归：`tests/ui/test_wiring_confirmation.py::test_confirmation_window_keeps_the_mixed_host_baseline_size` 断言确认窗尺寸等于公共函数结果并锁基线 286/280，且记录截断策略的 285；`tests/ui/test_connection_diagram_model.py` 覆盖两种取整策略与日志类别；`tests/ui/test_connection_dialog.py` 的尺寸用例改用 `destroy_widgets` 销毁顶层控件。
-
-### A4 迁出测试配置字段描述与范围
-
-- [x] 完成。
-- **修改范围**为 `quick/configuration_form.py`、`quick/test_edit_session.py`、`config_page_widgets.py` 及其消费者。
-- **执行策略**为将 `TEST_FIELDS`、`SCAN_FIELDS`、功率范围和步长范围放入 `configuration_fields.py`，独立编辑会话改为直接导入。
-- **技术决定**为字段描述和输入范围同源，Widgets 字段与 Quick 的 `NumberField` 保留各自输入适配，通过现有表单服务提交配置。
-- **验收**为字段文本、边界数值、多段扫描及非法输入测试通过；断言 `quick/test_edit_session` 的导入链不再包含 `config_page_widgets`、`input_controls` 或 `quick/configuration_form`。若保留兼容再导出，在 D0 建立时登记调用方与移除步骤，D7 前删除。
-- **交付记录（2026-12-11）**：工作树基线为 `main` 未提交改动（含 A1～A3）。
-  - 实际文件：新增 `presentation/qt/configuration_fields.py`（`TEST_FIELDS`、`SCAN_FIELDS`、`POWER_RANGE_DBM`、`POWER_STEP_RANGE_DB`，不依赖 Qt）；`quick/configuration_form.py` 删除本地标签定义，改为从共享模块导入自身校验所需的 `TEST_FIELDS`/`SCAN_FIELDS`；`quick/test_edit_session.py` 改为直接导入共享模块，不再导入 `config_page_widgets` 或 `quick/configuration_form`；`config_page_widgets.py` 移除两个范围常量及对应 `__all__` 条目，保留 `number_field` 等控件工厂；`power_sweep_plan_row.py` 的范围改指共享模块，`number_field` 仍取自 `config_page_widgets`；`tests/ui/test_power_sweep_plan_row.py` 导入同步；新增 `tests/ui/test_configuration_fields.py` 覆盖字段文案与顺序、范围边界、越界拒绝，并用 `presentation.qt` 导入闭包断言独立编辑会话不再到达三个 Widgets/表单模块。
-  - 命令与结果：`tools/run_tests.py --layer ui`（Python 3.11.18）通过，`Ran 1678 tests ... OK`；含编译检查、依赖锁检查与 `test_presentation_boundaries` 等仓库门禁。
-  - 证据位置：`tests/ui/test_configuration_fields.py`、`tests/ui/test_power_sweep_plan_row.py`、`tests/ui/test_quick_power_scan_edit.py`（多段计划与非法上限沿用现有用例）。
-  - 剩余差异：无兼容再导出；Widgets 的 `NumericTextField` 与 Quick 的 `NumberField` 继续各自适配共享范围。字段文字现有两套措辞（报错称呼与表单可见标签），二者都只在 `configuration_fields.py` 定义一次，Widgets 页面与 QML 表单读取同一份可见标签。
-- **审查修正（2026-12-11）**：审查发现本次只把字段文字迁给了 Quick 的报错文案，Widgets 测试配置页、功率计划行与 `TestConfigurationForm.qml` 的可见标签仍是各自抄写的字面量，共享模块并未成为“字段描述同源”的实际来源。修正为在 `configuration_fields.py` 增加 `TEST_FIELD_LABELS` / `SCAN_FIELD_LABELS`（与 `TEST_FIELDS` / `SCAN_FIELDS` 同键同序，保留既有“DUT最大输入功率 (dBm)”无空格写法）与 `form_field_labels()`；Widgets 测试页、`power_sweep_plan_row.py` 改为读取可见标签，`TestFormBinding` 与 `TestEditSession` 暴露 `labels` 属性，`TestConfigurationForm.qml` 的十处标签改读 `root.form.labels.*`，静态文字逐字不变。回归：`tests/ui/test_configuration_fields.py` 增加可见标签取值、两套措辞仅一处差异、标签字面量只存在于共享模块、QML 绑定暴露 `labels` 的断言；导入门禁改用 `tests/support/presentation_imports.py` 解析，并覆盖 `from presentation.qt import 子模块` 这类合法写法的解析回归。
-
-### A5 分离电源表单状态与 QWidget 容器
-
-- [x] 完成。
-- **修改范围**为 `config_power_section.py`、`quick/power_edit_session.py` 和电源配置页。
-- **执行策略**为将 `PowerPlanState`、`PowerFormState`、`_PowerFormState` 及其 `PowerSupplySources` / `PowerSupplyChoices` 等状态辅助迁到 `power_form_state.py`，原文件保留 `PowerFormSection` 适配。
-- **技术决定**为沿用 `config_power_assignments.py` 的通道定义，保留整批绑定替换、未解析路由、顺序、间隔及多漏极状态语义。
-- **验收**为计划回填、设备重绑、未提交编辑和电源表单状态用例通过，真实重绑接线运行 integration；断言 `quick/power_edit_session` 的导入链不再包含 `config_power_section` 或 `power_card`。若保留兼容再导出，在 D0 建立时登记调用方与移除步骤，D7 前删除。
-- **交付记录（2026-12-11）**：工作树基线为 `main` 未提交改动（含 A1～A4）。
-  - 实际文件：新增 `presentation/qt/power_form_state.py`（`PowerPlanState`、`_PowerFormState`、`PowerFormState`、`PowerSupplyEntry`、`PowerSupplySources`、`PowerSupplyChoices` 及路由/漏极辅助，不依赖 QWidget）；`config_power_section.py` 只保留 `PowerFormSection` QWidget 容器并从共享模块导入状态基类，`__all__` 不再导出计划或输入类型；新增 `presentation/qt/power_card_model.py` 承接 `VALUE_LIMITS`、`VALUE_DECIMALS`（B1 预定落点），`power_card.py` 改为从该模块导入；`quick/power_edit_session.py` 直接导入 `power_form_state` 与 `config_power_assignments`；`power_configuration_page.py` 的 `PowerSupplySources` / `PowerSupplyChoices` 改指引共享模块；新增 `tests/ui/test_power_form_state.py` 覆盖计划回填、成员/顺序、驱动组失活、设备重绑保留未提交编辑、多漏极与导入闭包，`tests/ui/test_power_form_section.py`、`tests/ui/test_config_power_section.py` 的导入和边界断言同步迁移。
-  - 命令与结果：`tools/run_tests.py --layer integration`（Python 3.11.18）通过；仓库门禁 `Ran 175 tests ... OK`、`tests/ui` `Ran 1691 tests ... OK`，integration 各模块（含 `test_quick_configuration_wizard` 的通道计划/漏极共享草稿与 `test_main_window_flow` 的真实重绑接线）全部 `OK`。
-  - 证据位置：`tests/ui/test_power_form_state.py`、`tests/ui/test_power_form_section.py`、`tests/ui/test_config_power_section.py`、`tests/ui/test_power_configuration_page.py`、`tests/integration/test_quick_configuration_wizard.py`、`tests/integration/test_main_window_flow.py`。
-  - 剩余差异：无兼容再导出；`quick/power_edit_session` 的模块级导入闭包不再到达 `config_power_section` 或 `power_card`。本次为状态层迁移，无绘制、布局或交互变化，未另存截图基线。为避免连锁改动，A5 先按 B1 预定落点把通道数值范围常量移到 `power_card_model.py`，B1 继续迁出其余卡片数据、角色与尺寸；`PowerFormSection` 作为 Widgets 宿主随电源配置页在 H9b 退役；`quick/power_form.py` 仍从 `power_card` 取 `CHANNEL_NAMES`，按 B1/B2 收口。
-- **审查修正（2026-12-11）**：交付记录原把 `PowerFormSection` 的退役归到 H2，但 `power_configuration_page.py` 仍创建该容器，退役落点应为 H9b（电源 Widgets 页面），已按计划台账更正。导入门禁与 A4 共用 `tests/support/presentation_imports.py`，删除本步骤内的重复 AST 闭包实现。
-
-### A6 迁出工作台模式文案
-
-- [x] 完成。
-- **修改范围**为 `measurement_workspace.py`、`quick/workspace.py`、`workspace_binding.py` 及文案消费者。
-- **执行策略**为将 `mode_text()` 放入现有 `workspace_state.py`，迁移导入并检查所有旧调用。
-- **技术决定**为模式文案依赖明确的驱放和仿真事实，现有 `WorkspaceRunState` 继续承担运行显示状态。
-- **验收**为未选模式、两种驱放模式及仿真标记一致，工作台 UI 用例通过。
-- **交付记录（2026-12-11）**：工作树基线为 `main` 未提交改动（含 A1～A5）。
-  - 实际文件：`presentation/qt/workspace_state.py` 承接 `mode_text()`、四个模式字面量及 `__all__` 条目，模块仍为纯 Python（不导入 Qt、不导入页面注册表）；`presentation/qt/measurement_workspace.py` 只保留外壳适配，删除文案常量与函数，`__all__` 不再导出 `mode_text`；`main_window.py`、`workspace_binding.py`、`quick/workspace.py` 改为直接导入 `workspace_state.mode_text`，三处旧调用同步迁移；`tests/ui/test_workspace_state.py` 承接模式文案直接用例并新增非 bool 输入的 `TypeError` 用例，`tests/ui/test_measurement_workspace.py` 删除 `ModeTextTests` 与旧导入。
-  - 命令与结果：`tools/run_tests.py --layer ui`（Python 3.11.18）通过，`Ran 1692 tests ... OK`；含编译检查、依赖锁检查与 `test_presentation_boundaries`（`workspace_state.py` 仍在纯 Python 模块清单中）。
-  - 证据位置：`tests/ui/test_workspace_state.py`、`tests/ui/test_measurement_workspace.py`、`tests/ui/test_workspace_binding.py`、`tests/ui/test_status_realtime.py`（模式徽标主题角色用例）。
-  - 剩余差异：无兼容再导出，源码内已无指向 `measurement_workspace.mode_text` 的调用；文案、分支顺序与异常行为逐字保持原样（纯迁移，无绘制、布局或交互变化，未另存截图基线）。`workspace_binding.py` 与 `quick/workspace.py` 仍各自读取驱放与仿真事实后调用同一函数，按 D2b 迁出 `BadgeAdapter` 时复核。
-
-### 阶段 A 出口记录（2026-12-11）
-
-- **迁移体等价**：按 `git show 8142b46` 取出迁移前的 6 个模块，与迁移后的新模块逐定义比较 AST 结构（去掉文档字符串，重命名按公开接口映射），27 个类/函数全部一致，差异为零。
-- **几何比对**（同一 Python 3.11.18、离屏 Qt、同一生产装配，抽取前/当前）：
-
-| 宿主 | 线损路径 1 | 线损路径 2 | 驱动映射图 | 功放图 | 组合查看图 |
-| --- | --- | --- | --- | --- | --- |
-| 原生 `ConnectionDialog` | 920×285 / 920×285 | 920×280 / 920×280 | 920×280 / 920×280 | 920×280 / 920×280 | 920×501 / 920×501 |
-| 混合入口 `WiringConfirmation` | 920×286 / 920×286 | 920×280 / 920×280 | — | — | — |
-
-  加载数据对话框与配置快照对话框的尺寸逻辑未参与本次抽取，宽度与尺寸来源保持原状。
-- **导入闭包**：`configuration_fields.py`、`load_target_model.py`、`snapshot_display.py`、`power_card_model.py` 登记为无 Qt 表现层模块；新进程导入共享模型、构造 `PowerFormState`、构图并导入两个独立编辑会话后，`QtWidgets`/`QtQuickWidgets`/QtAgg 与 Widgets 宿主均未进入 `sys.modules`。独立生产入口的其余存量依赖按 D0 建立基线、D7 收口，本阶段不扩大范围。
-- **命令与结果**：`tools/run_tests.py --layer integration`（Python 3.11.18）通过；仓库门禁 175 项、`tests/ui` 1,710 项、27 个接线模块 501 项全部 `OK`，含锁定 `qmllint --max-warnings 0` 与 QML 发布隔离加载门禁。补入 QML 标签守卫后 `tools/run_tests.py --layer ui` 复跑通过（`Ran 1711 tests ... OK`）。证据文件：`tests/support/presentation_imports.py`、`tests/ui/test_presentation_imports.py`、`tests/ui/test_configuration_fields.py`、`tests/ui/test_wiring_confirmation.py`。
-- **记录的偏差**：本次抽取直接发生在未提交工作树上，抽取前未留存像素截图/关键帧。阶段证据改为迁移体 AST 等价、同条件几何比对与 UI/integration 用例；逐页视觉签收仍按 F1～F8 执行，本阶段不以此替代签收。
 
 ## 阶段 B 卡片模型、绘制与动画内核
 

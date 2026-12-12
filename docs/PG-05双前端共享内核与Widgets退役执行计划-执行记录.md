@@ -782,6 +782,45 @@
   - `quick/wiring_confirmation.py` 仍是 Widgets 宿主（`QDialog`/`QuickHost`），由 `cable_loss_page` 使用，随 H3/H11 退役。
 - 证据位置：本行、`test_results/pg05/D3/record.md`（命令原文与退出码）、`ast.txt`、`ast_compare.py`、`hashes-before.txt`、`hashes-after.txt`、`render_hashes.py`、`gate-before.log`、`gate.log`、`baseline-after.log`、`baseline-after.json`、`reproof.txt`、`reproof.py`、`imports.txt`、`imports.py`、`unittest-before.log`、`unittest.log`、`integration.log`；审查复跑 `review-unittest.log`、`review-ast.log`、`review-integration.log`、`review-hashes.txt`。长期基线在 `tests/support/independent_path_probe.py`。
 
+### D3b · 分离线损统计模型与监控控件
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`edfad8888b787c00a7e17d6d631bf4e47c3244d6`（HEAD；审查范围为该提交到工作树；开始前 `git status --porcelain=v1 -uall` 为空，执行与审查期间 HEAD 未变）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级；Qt 用例离屏。
+- 实际修改文件：
+  - 新增 `presentation/qt/cable_loss_stats.py`：原文迁入 `CableLossStats`、`_format_value`、`_PLACEHOLDER`、`_STAT_ROWS`；只导入 `math`、`Iterable`、`dataclass`、`fmean`，不导入 Qt 或任何 `presentation` 模块。
+  - `presentation/qt/cable_loss_monitor.py`：删除上述四项定义及 `math`/`Iterable`/`dataclass`/`fmean` 导入，改从 `.cable_loss_stats` 导入；`__all__` 由 `["CableLossMonitor", "CableLossStats"]` 收紧为 `["CableLossMonitor"]`；`CableLossMonitor`、`_CableStatCell` 与全部布局/绘制代码逐字未改。
+  - `presentation/qt/cable_loss_projection.py`：`CableLossStats` 改从 `.cable_loss_stats` 导入（唯一改动）。
+  - `presentation/qt/cable_loss_page.py`：`CableLossMonitor` 仍从 `.cable_loss_monitor`，`CableLossStats` 改从 `.cable_loss_stats` 导入（机械接入）。
+  - `tests/support/independent_path_probe.py`：删除 D0 基线中 D3b 的 4 条静态行（`cable_loss_monitor -> PySide6.QtWidgets`、`-> readout_surface`、`cable_loss_projection -> cable_loss_monitor`、`readout_surface -> PySide6.QtWidgets`）与 2 条运行时行（`cable_loss_monitor`、`readout_surface`）；范围外，D0 澄清授权（D-088）。
+  - `tests/ui/test_cable_loss_monitor.py`：`CableLossStats` 改从新模块导入；新增 2 项子进程闭包用例（统计模块自身 Qt-free；投影闭包不达 `cable_loss_monitor`/`QtWidgets`/`readout_surface`）；既有统计、监控与主题断言未改，共 52 项。
+  - `tests/ui/test_cable_loss_page.py`：复核无 `CableLossStats` 直接引用，按计划「范围内无需改动时保持不变」不改。
+- 判据与结果：
+  - 命令判定：通过——改动前 `& $python -m unittest tests.ui.test_cable_loss_monitor tests.ui.test_cable_loss_page -v` 为 `Ran 50 tests ... OK`（`unittest-before.log`）；改动后 `Ran 52 tests ... OK`（退出码 0，`unittest.log`）。`& $python tools/run_tests.py --layer ui` 退出码 0，耗时 66.5 s；编译检查、依赖锁与 7 项仓库门禁通过，`Ran 1890 tests ... OK`（`ui.log`）。
+  - 比对判定：`test_results/pg05/D3b/ast_compare.py` 退出码 0，`moved=4 stayed=2 revised=2 failures=0`；四个迁出定义与 `CableLossMonitor`/`_CableStatCell` 的新旧 SHA-256 逐项相同，旧侧 7 个顶层定义全部分类（4 moved、2 stayed、`__all__` 显式修订），函数/方法内部导入 0。统计行为基线 `stats-before.txt`/`stats-after.txt` 各 45 行，`stats_diff.py` 只归一化首行入口模块名后 `diff=0 failures=0`：覆盖 `from_values` 空/单值/多值/负零、`_format_value` 的 `None`/`-0.0`/舍入边界、四类拒绝文案及投影 `store`/`stats`/`summary`/`series`；页面的来源清理、实时与正式结果合并且用例在 52 项中未改并通过。
+  - 清单核对：独立路径门禁 5 项 `OK`（`gate-before.log`、`gate.log`，含注入负例）；删行前 `gate-stale.log` 逐条报出待删的 4 静态 + 2 运行时行；D0 静态 23→19（module 22→18，lazy 1 不变）、运行时 12→10（`baseline-before.json`/`baseline-after.json`，`shape_errors=[]`）；投影子进程闭包 `forbidden=[]` 且 `CableLossStats.__module__` 为 `presentation.qt.cable_loss_stats`（`reproof.txt`）。
+  - 命令原文、退出码与耗时见步骤证据 `test_results/pg05/D3b/record.md`。
+- 反证：
+  - 单一实现：`CableLossStats`、`_format_value`、`_STAT_ROWS`、`_PLACEHOLDER` 在新模块各 1 处、监控宿主 0 处；监控命名空间中的统计类与格式函数为同一导入绑定（`reproof.txt`）；审查者另用监控模块作为统计入口重跑行为脚本，45 行与 `stats-after.txt` 完全一致（`review-stats-from-monitor.txt`）。
+  - 旧路径不可达：监控模块零统计定义与零 `fmean`/`max`/`min` 统计构造；静态与运行时闭包均不再加载 `cable_loss_monitor`/`readout_surface`；投影只改导入一行。
+  - 空值与格式：`-0.0` 仍显示 `0.000`、`None` 仍显示 `—`、三位小数与四类拒绝文案逐行一致，可区分「迁移中改变舍入或空值」的实现。
+  - 基线对称：门禁双向（新增边与失效行都失败），`gate-stale.log` 与删行后 `gate.log` 分别给出负例与正例，可区分「提前删行」与「代码未改」。
+- 未授权决定：
+  1. 监控模块 `__all__` 收紧为 `["CableLossMonitor"]`，统计类仍以导入绑定在该模块命名空间可达（自身 API 需要），但不再作为对外再导出；全仓无外部消费者，后续 H3 删除宿主时消失（D-089）。
+- 计划澄清/范围偏差：
+  - D-088（范围偏差，closed）：`tests/support/independent_path_probe.py` 删除 D3b 的 4 静态 + 2 运行时基线行；D0 澄清预先授权“每个 D 步骤完成后删除对应基线行”。
+  - D-089（未授权决定，open，H3）：`__all__` 收紧与隐式可达；调用方=无外部调用方（仅监控模块内部使用），移除步骤=H3，验收为 H3 删除 `CableLossMonitor`/`cable_loss_monitor` 后 `git grep` 无 `from .*cable_loss_monitor import CableLossStats` 且该绑定消失。
+  - D-090（文档，fixed）：证据脚本 `stats_behavior.py` 初版把 `cable1` 等字段名写成字面量，触发 `test_cable_field_names_are_confined_to_the_value_objects` 仓库门禁；改为 `f"cable{index}"` 生成后 `--layer ui` 通过，证据内容哈希不变。
+- 判定：非阻断（独立审查判定：通过实现、契约与门禁；唯一修正为 D-089 责任步骤由 H9b 改为 H3，已在落盘时更正，无代码返工）。
+- 跨步债务：新增 open 1 条（D-089，责任 H3）；本步负责的 open 清零 0/0。
+- 阻断解除条件：—
+- 剩余差异：
+  - D-089 仍 `open`（H3 退役时清零）。
+  - D-060、D-063 仍 `open`，责任在 D7；本步不处置。
+  - `cable_loss_monitor.py` 仍是 Widgets 宿主（`QFrame`/`QLabel` 与 `readout_surface`），随 H3 退役。
+  - 盲区：若将来在投影内联重写数值恰好相同的统计，固定样本无法区分；本步投影 diff 仅一行导入且对象身份一致，当前无风险。
+- 证据位置：本行、`test_results/pg05/D3b/record.md`（命令原文与退出码）、`ast.txt`、`ast_compare.py`、`stats-before.txt`、`stats-after.txt`、`stats_behavior.py`、`stats_diff.py`、`stats-diff.txt`、`reproof.txt`、`reproof.py`、`gate-before.log`、`gate-stale.log`、`gate.log`、`baseline-before.json`、`baseline-after.json`、`baseline_dump.py`、`unittest-before.log`、`unittest.log`、`ui.log`、`imports.txt`、`snapshot.txt`、`review-package.md`、`review-diff.txt`；审查复跑 `review-unittest.log`、`review-ast.log`、`review-stats-diff.log`、`review-reproof.log`、`review-independent-path.log`、`review-ui.log`、`review-stats-from-monitor.txt`。长期基线在 `tests/support/independent_path_probe.py`。
+
 ## 偏差台账
 
 | 编号 | 步骤 | 现象 | 类别 | 严重度 | 阻断 | 状态 | 处置/理由 | 影响后续步骤 | 证据 |
@@ -871,6 +910,9 @@
 | D-085 | D3 | `ast_compare.py` 初版把模块级 `logger` 当未分类，已修 | 文档 | 低 | 否 | fixed | 复跑 `failures=0`；`logger` 列入 stayed 且 `equal`；10/10 分类，函数内导入 0 | 无 | `review-ast.log`、`ast.txt` |
 | D-086 | D3 | 执行记录缺 D3 行、计划 D3 未勾选、D-081～D-085 未落主台账 | 文档 | 低 | 否 | fixed | 已修：本行与计划第 401 行已补齐，D-081～D-085 已入台账 | 无 | 本文件 D3 行、计划第 401 行 |
 | D-087 | D3 | 新增用例硬编码基线帧尺寸 1200×270 / 1300×277 与窗口 920×286 / 920×280 | 未授权决定 | 低 | 否 | closed | 均为基线实值，仅收紧断言，不改变行为或容差 | 无 | `tests/ui/test_wiring_confirmation.py`、`hashes-before.txt` |
+| D-088 | D3b | `tests/support/independent_path_probe.py` 删除 D3b 的 4 条静态 + 2 条运行时基线行（范围外） | 范围偏差 | 低 | 否 | closed | 接受：D0 澄清授权各步删对应基线行；静态 23→19、运行时 12→10，只减不增，门禁 5 项 OK | 无 | `tests/support/independent_path_probe.py`、`test_results/pg05/D3b/baseline-after.json`、`gate.log` |
+| D-089 | D3b | `cable_loss_monitor.__all__` 由 `["CableLossMonitor", "CableLossStats"]` 收紧为 `["CableLossMonitor"]`；统计类仅以导入绑定在监控命名空间可达 | 未授权决定 | 低 | 否 | open | 再导出登记：调用方=无外部调用方（仅监控模块内部使用），移除步骤=H3；验收为 H3 删除 `CableLossMonitor`/`cable_loss_monitor` 后 `git grep` 无 `from .*cable_loss_monitor import CableLossStats` 且该绑定消失 | H3 | `test_results/pg05/D3b/ast.txt`、`reproof.txt`、`imports.txt`、审查回传 |
+| D-090 | D3b | 证据脚本 `stats_behavior.py` 初版把 `cable1` 等字段名写成字面量，触发 `test_cable_field_names_are_confined_to_the_value_objects` 仓库门禁 | 文档 | 低 | 否 | fixed | 已修：改为 `f"cable{index}"` 生成后 `--layer ui` 1890 项通过，行为基线 45 行与审查复跑一致 | 无 | `test_results/pg05/D3b/ui.log`、`stats-before.txt`、`stats-after.txt`、`review-ui.log` |
 
 
 约定：

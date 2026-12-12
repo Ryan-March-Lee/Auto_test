@@ -206,24 +206,6 @@ def scan(root: Path = ROOT, entries: tuple[str, ...] = ENTRY_MODULES) -> tuple[l
 # 说明“这条边带进了什么”。只减不增：新增边失败；边消失后必须删除对应行。
 BASELINE_ROWS: tuple[BaselineRow, ...] = (
     BaselineRow(
-        "presentation.qt.cable_loss_monitor",
-        "PySide6.QtWidgets",
-        "D3b",
-        symbols=('QFrame', 'QGridLayout', 'QHBoxLayout', 'QLabel', 'QSizePolicy', 'QVBoxLayout', 'QWidget'),
-    ),
-    BaselineRow(
-        "presentation.qt.cable_loss_monitor",
-        "presentation.qt.readout_surface",
-        "D3b",
-        symbols=('paint_readout_surface',),
-    ),
-    BaselineRow(
-        "presentation.qt.cable_loss_projection",
-        "presentation.qt.cable_loss_monitor",
-        "D3b",
-        symbols=('CableLossStats',),
-    ),
-    BaselineRow(
         "presentation.qt.connection_worker_binding",
         "PySide6.QtWidgets",
         "D7",
@@ -308,12 +290,6 @@ BASELINE_ROWS: tuple[BaselineRow, ...] = (
         symbols=('backfill_simulated_calibration', 'load_amplifier_cable_loss', 'load_amplifier_driver_mapping', 'load_cable_loss_result', 'load_driver_mapping_cable_loss'),
     ),
     BaselineRow(
-        "presentation.qt.readout_surface",
-        "PySide6.QtWidgets",
-        "D3b",
-        symbols=('QWidget',),
-    ),
-    BaselineRow(
         "presentation.qt.realtime_plot",
         "PySide6.QtWidgets",
         "D4",
@@ -352,13 +328,11 @@ BASELINE_ROWS: tuple[BaselineRow, ...] = (
 RUNTIME_BASELINE: tuple[RuntimeRow, ...] = (
     RuntimeRow("PySide6.QtQuickWidgets", "D5"),
     RuntimeRow("PySide6.QtWidgets", "D7"),
-    RuntimeRow("presentation.qt.cable_loss_monitor", "D3b"),
     RuntimeRow("presentation.qt.connection_worker_binding", "D7"),
     RuntimeRow("presentation.qt.frequency_filmstrip", "D4"),
     RuntimeRow("presentation.qt.pages", "D6"),
     RuntimeRow("presentation.qt.quick.host", "D5"),
     RuntimeRow("presentation.qt.quick.plot", "D5"),
-    RuntimeRow("presentation.qt.readout_surface", "D3b"),
     RuntimeRow("presentation.qt.realtime_plot", "D4"),
     RuntimeRow("presentation.qt.scan_card", "D7"),
     RuntimeRow("presentation.qt.stage_result_selection", "D7"),

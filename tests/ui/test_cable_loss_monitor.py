@@ -1,17 +1,70 @@
 """线损监控台：四等分结构、统计写入、占位态与主题选择器。"""
 
 import os
+import subprocess
+import sys
+import textwrap
 import unittest
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication
 
-from presentation.qt.cable_loss_monitor import CableLossMonitor, CableLossStats
+from presentation.qt.cable_loss_monitor import CableLossMonitor
+from presentation.qt.cable_loss_stats import CableLossStats
 from presentation.qt.theme import build_stylesheet
 
 CABLE_LABELS = ("线缆1", "线缆2", "线缆3", "线缆4")
+
+ROOT = Path(__file__).resolve().parents[2]
+
+# 子进程探针：只导入统计模型，回传被连带加载的禁止模块名。
+_IMPORT_PROBE = textwrap.dedent(
+    """
+    import sys
+
+    sys.path.insert(0, sys.argv[1])
+    import presentation.qt.cable_loss_stats  # noqa: F401
+
+    forbidden = [
+        name
+        for name in (
+            "PySide6.QtWidgets",
+            "presentation.qt.cable_loss_monitor",
+            "presentation.qt.cable_loss_projection",
+            "presentation.qt.cable_loss_page",
+        )
+        if name in sys.modules
+    ]
+    qt_binding = sorted(name for name in sys.modules if name.startswith("PySide6"))
+    print(";".join(forbidden))
+    print("|".join(qt_binding))
+    """
+)
+
+# 子进程探针：导入共享投影，确认闭包不再经监控控件到达 Qt Widgets。
+_PROJECTION_PROBE = textwrap.dedent(
+    """
+    import sys
+
+    sys.path.insert(0, sys.argv[1])
+    import presentation.qt.cable_loss_projection as projection  # noqa: F401
+
+    forbidden = [
+        name
+        for name in (
+            "PySide6.QtWidgets",
+            "presentation.qt.cable_loss_monitor",
+            "presentation.qt.readout_surface",
+        )
+        if name in sys.modules
+    ]
+    print(";".join(forbidden))
+    print(projection.CableLossStats.__module__)
+    """
+)
 
 
 def _destroy(widget):
@@ -178,6 +231,58 @@ class CableLossMonitorThemeTests(unittest.TestCase):
         ):
             with self.subTest(selector=selector):
                 self.assertIn(selector, stylesheet)
+
+
+class CableLossStatsImportTests(unittest.TestCase):
+    """统计模型是 Qt-free 共享模块：导入它不得连带加载 Qt 或监控控件模块。"""
+
+    def test_stats_import_does_not_load_qt_or_widgets_modules(self):
+        completed = subprocess.run(
+            [sys.executable, "-c", _IMPORT_PROBE, str(ROOT)],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            f"子进程导入失败：{completed.stderr.strip()}",
+        )
+        forbidden, qt_binding = completed.stdout.splitlines()[:2]
+        self.assertEqual(
+            forbidden,
+            "",
+            "导入 cable_loss_stats 连带加载了禁止模块: " + forbidden,
+        )
+        self.assertEqual(
+            qt_binding,
+            "",
+            "统计模型必须是纯 Python，不得导入任何 PySide6 模块: " + qt_binding,
+        )
+
+    def test_projection_closure_does_not_reach_monitor_or_qt_widgets(self):
+        completed = subprocess.run(
+            [sys.executable, "-c", _PROJECTION_PROBE, str(ROOT)],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            f"子进程导入失败：{completed.stderr.strip()}",
+        )
+        forbidden, stats_module = completed.stdout.splitlines()[:2]
+        self.assertEqual(
+            forbidden,
+            "",
+            "cable_loss_projection 闭包仍到达宿主: " + forbidden,
+        )
+        self.assertEqual(stats_module, "presentation.qt.cable_loss_stats")
 
 
 if __name__ == "__main__":

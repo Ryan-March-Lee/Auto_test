@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from application.dto import CableLossMeasurementResult
 from domain.measurement.values import Frequency
 
-from .cable_loss_monitor import CableLossStats
+from .cable_loss_stats import CableLossStats
 from .measurement_state import CableLossPageResultState
 from .realtime_buffer import normalize_frequency
 

@@ -412,7 +412,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D3b 分离线损统计模型与监控控件
 
-- [ ] 完成。预计一天。依赖 D0。
+- [x] 完成。预计一天。依赖 D0。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/cable_loss_monitor.py`、新增 `presentation/qt/cable_loss_stats.py`、`presentation/qt/cable_loss_projection.py`、`presentation/qt/cable_loss_page.py`、`tests/ui/test_cable_loss_monitor.py`、`tests/ui/test_cable_loss_page.py`。
 - **执行策略**为将 `CableLossStats` 与统计格式化等纯计算迁到 `cable_loss_stats.py`，`CableLossProjection` 改为直接导入统计模型；`CableLossMonitor` 与 `_CableStatCell` 留在原文件。

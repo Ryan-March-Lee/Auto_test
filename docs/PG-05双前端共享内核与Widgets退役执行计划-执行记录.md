@@ -438,9 +438,37 @@
 - 阻断解除条件：—
 - 剩余差异：
   - Quick 仍保留 `_pending_result`/`_wait_cycle_seen` 与 `WAIT_CYCLE_MS/1000`（D-048，C3 清零并对齐“结论前周期不算数”）。
+  - 更正（C3，指向 D-048）：上述 Quick 旧等待/落位规则已在 C3 清零；`discovery_session.py` 改由 `DiscoveryFlow` 持有阶段、挂起结论与等待周期，双端对照见 `test_results/pg05/C3/dual-end.txt`。原句保留作历史记录。
   - 面板仍以导入绑定暴露 `DiscoveryPhase` 供既有消费者（流程消费者，非第二套规则）；`WAIT_FOR_FULL_CYCLE` 不再从面板可达。
   - C1 的 D-046（面板再导出 worker/模型符号）仍按 F/H 处理，本步未扩大范围。
 - 证据位置：本行、`test_results/pg05/C2/flow-cases.txt`、`flow_cases.py`、`flow-cases-rerun.log`、`integration.log`、`ast.txt`、`ast_compare.py`、`cases-before.txt`、`cases-after.txt`、`cases-diff.txt`、`cases.py`、`inspection.txt`、`grep_refs.py`、`grep-rerun.log`、`reproof.txt`、`reproof.py`、`reproof-rerun.txt`、`unittest.log`、`unittest-target.log`；审查产物 `review-{unittest,integration}.log`、`review-ast.txt`、`review-reproof.txt`、`review-cases-compare.txt`、`review-inspection.txt`、`review-flow/flow-cases.txt`。
+
+### C3 · Quick 接入同一发现流程
+
+- 步骤类别：实现替换（对外契约不变）。
+- 基线 commit：`671ff823ef37c8bf97e2b070e4202633aa2a9b07`（HEAD；审查范围为该提交到工作树）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`（runner 依赖锁检查通过），未安装或升级；Qt 用例按仓库惯例离屏，集成层每模块独立进程。
+- 实际修改文件：
+  - `presentation/qt/quick/discovery_session.py`：发现流程改由 `DiscoveryFlow` 持有；删除 `_visible_scan`、`_pending_result`、`_wait_cycle_seen`、`_scan_started` 与 `WAIT_CYCLE_MS/1000`；`begin_scan` / `hold` / `wait_cycle_completed` / `finish_wait` / `take_outcome` / `reset` 替换本地等待与落位规则；`scanning` 改由 `flow.is_waiting` 回答；新增只读 `phase()` 与 `dealFinished()` 事件槽；停止扫描走与面板 `cancel_scan` 相同的丢弃路径；结果落位进入 `DEALING`，QML 翻牌完成推进 `INTERACTIVE`（动效关闭直接 `INTERACTIVE`）。
+  - `presentation/qt/quick/DeviceDiscovery.qml`：`CardDealPainted.onFinished` 与 `finishDeal()` 回调 `form.dealFinished()`；版式、委托、等待牌堆时间轴未改。
+  - `tests/integration/test_independent_configuration_wizard.py`：既有“一轮后发牌”用例增加 `RESULT_PENDING → DEALING → INTERACTIVE` 阶段断言；新增“等待中停止扫描丢弃挂起结论、迟到周期不补发”用例（模块 53 → 54 个用例）。
+  - 范围内 `presentation/qt/quick/discovery.py`、`presentation/qt/quick/ScanPromptCard.qml`、`tests/ui/test_quick_discovery_deal_gate.py`、`tests/ui/test_quick_discovery_layout.py` 经复核无需改动。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_quick_discovery_deal_gate tests.ui.test_quick_discovery_layout -v` → 退出码 0，`Ran 7 tests ... OK`（`unittest-target.log`）。
+  - 命令判定：`& $python -m unittest tests.integration.test_independent_configuration_wizard -v` → 退出码 0，`Ran 54 tests ... OK`（`integration-unit.log`；审查复跑 153.9s）。
+  - 分层门禁：`& $python tools/run_tests.py --layer integration` → 退出码 0，编译、依赖锁与仓库门禁通过，`tests/ui` 与 27 个接线模块逐模块 `OK`（`integration.log`；4 个门禁/UI 头 + 18 顶层 + 9 `device_discovery` 接线模块）。
+  - 比对判定：`& $python test_results/pg05/C3/dual_end.py` → 退出码 0，同一事件序列下双端 `after-scan` / `after-cycle` / `after-deal` / `after-clear` / `after-cancel` / `after-cancel-cycle` 的 phase/waiting/cards/pending 逐项一致，`failures=0`（`dual-end.txt`）；基线工作树（`git worktree add --detach <dir> 671ff823`，运行同一脚本）得 `failures=3`：after-cycle Quick 无 `DEALING`、after-cancel 仍挂起、after-cancel-cycle 重新落位（`dual-end-before.txt`）。
+  - 清单核对：`git grep -n "DiscoveryPhase" -- presentation/qt/quick` 只有导入、只读 `phase()`、`dealFinished` 幂等守卫与 5 处 `set_phase` 事件，无本地阶段分类或等待时长判断；`_pending_result`/`_wait_cycle_seen`/`_scan_started`/`_visible_scan` 在 Quick 命中 0；`from .*instrument_discovery` 在 `quick` 命中 0（`inspection.txt`）。
+- 反证：`reproof.py` 6/6 `ok`：面板/Quick/流程使用同一 `DiscoveryPhase` 对象；Quick 无旧字段与旧等待规则；`class DiscoveryPhase` 全仓仅 `discovery_flow.py` 一处；Quick 发现模块不消费 `WAIT_CYCLE_MS`；挂起结论只由 `DiscoveryFlow._pending` 保存。失败模式复核：①扫描代次与当前 worker 双重过滤未删——`_current()` 仍同时检查 `worker is self.worker` 与 `token == self._generation`，相关 UI/集成用例通过；②QML 通知时序——结果落位的一次 `changed` 仍在同一轮触发委托与发牌，`test_results_hand_over_to_the_deal_in_the_same_turn` 与 `test_fallback_pending...` 通过。
+- 未授权决定：D-054、D-055。
+- 计划澄清/范围偏差：D-053（文档缺项，已 fixed）；D-056、D-057（文档计数/措辞更正，已 fixed）。
+- 判定：非阻断（首轮审查阻断项仅为记录落盘，已修复；第二轮复审的两处记录事实也已更正；代码与判据未返工）。
+- 跨步债务：新增 open 0 条；本步负责的 open 清零 1/1（D-048 已 fixed）。
+- 阻断解除条件：—
+- 剩余差异：
+  - Quick 仍有一处 `phase is DEALING` 幂等守卫（D-055，closed，不构成第二套阶段规则）。
+  - 与本步无关的 D-046、D-011 等仍按原责任步骤处理。
+- 证据位置：本行、`test_results/pg05/C3/dual-end.txt`、`dual-end-before.txt`、`dual_end.py`、`integration.log`、`unittest-target.log`、`integration-unit.log`、`reproof.txt`、`reproof.py`、`inspection.txt`；审查产物 `review-unittest-ui.log`、`review-unittest-integration.log`、`review-dual-end.txt`、`review-layer-integration.log`、`review-inspection.txt`。
 
 
 ## 偏差台账
@@ -494,9 +522,14 @@
 | D-045 | C1 | 面板新增只读入口 `is_waiting()`，quick 改用它判断 scanning | 未授权决定 | 低 | 否 | closed | 归属已定：`DiscoveryFlow.is_waiting` 唯一持有阶段集合，面板只读委托，QML 布尔值不变 | 无 | `test_results/pg05/C2/review-reproof.txt`、`review-inspection.txt` |
 | D-046 | C1 | 面板保留 `DiscoveryWorker` 等迁出名的导入再导出与 `__all__`（Widgets 消费者仍经面板取用） | 未授权决定 | 低 | 否 | open | 登记：F/H 逐项迁移清零 | F、H | `test_results/pg05/C1/reproof.txt`、审查回传 |
 | D-047 | C1 | `quick/discovery_session.py` 的 `DEMO_SUBNET`/`SCAN_MODE_SIMULATED` 改指 `application.ports.device_discovery` | 范围偏差 | 低 | 否 | closed | 接受：同一对象，无兼容分支 | 无 | `presentation/qt/quick/discovery_session.py:6` |
-| D-048 | C2 | Quick 仍保留 `_pending_result`/`_wait_cycle_seen`/`WAIT_CYCLE_MS/1000`，发现流程尚非双端唯一实现 | 未授权决定 | 低 | 否 | open | 接受：C2 范围不含 Quick；C3 接入同一流程并清零（并对齐“结论前周期不算数”语义） | C3 | `test_results/pg05/C2/review-reproof.txt`、`review-inspection.txt` |
+| D-048 | C2 | Quick 仍保留 `_pending_result`/`_wait_cycle_seen`/`WAIT_CYCLE_MS/1000`，发现流程尚非双端唯一实现 | 未授权决定 | 低 | 否 | fixed | 已修：C3 用 `DiscoveryFlow` 替换 Quick 本地等待/落位规则，旧字段与 `WAIT_CYCLE_MS/1000` 在 Quick 清零；双端对照 6/6 一致，基线同脚本 3 处差异（C3 消掉） | 无 | `test_results/pg05/C3/reproof.txt`、`dual-end.txt`、`dual-end-before.txt`、`inspection.txt` |
 | D-049 | C2 | 审查时无 C2 步骤行、计划未勾选；“既有 22 例”实为 15+2；HEAD 较基线多 1 个 docs 记录提交；证据目录 `inspect.py` 遮蔽标准库致 `reproof.py`/`flow_cases.py` 常规复跑失败（`-P` 可复现） | 文档 | 低 | 否 | fixed | 已修：本文件已写入 C2 行并勾选；计数更正为既有 15 + 新增 2；`d699159` 仅改执行记录；`inspect.py` 改名 `grep_refs.py` 后常规复跑通过 | 无 | `test_results/pg05/C2/grep-rerun.log`、`reproof-rerun.txt`、`review-unittest.log` |
 | D-052 | C2 | 流程“扫描已满一轮即落位”兜底改变 Widgets 长扫描（≥2140ms）观察，不再等下一轮牌堆复原 | 计划冲突 | 低 | 否 | closed | 接受：技术决定要求流程统一消费 `WAIT_CYCLE_MS`，新增契约用例覆盖，既有 245 例逐行不变 | C3（同一流程已保证语义沿用） | `flow-cases.txt`、`test_discovery_phase.py` 新增用例 |
+| D-053 | C3 | 首轮审查时执行记录无 C3 步骤行（计划证据落点首项）、计划 C3 未勾选、D-048 仍 open、C2 行仍称 Quick 保留旧规则 | 文档 | 低 | 是 | fixed | 已修：补写本文件 C3 行、勾选计划第 267 行、D-048 置 fixed 并附证据、C2 剩余差异追加“更正（C3）” | 无 | 本文件 C3 行、计划第 267 行 |
+| D-054 | C3 | `_start_scan` 线程启动失败分支新增 `flow.reset("scan-start-failed")` | 未授权决定 | 低 | 否 | closed | 接受：镜像面板失败路径，防止停在 `SCANNING`；与基线一致：捕获后写状态、不重抛 | 无 | `presentation/qt/quick/discovery_session.py:207-212`、`reproof.txt` |
+| D-055 | C3 | `dealFinished` 保留 `phase is DEALING` 幂等守卫（Quick 唯一残留的本地阶段读取） | 未授权决定 | 低 | 否 | closed | 接受：只决定是否派发“翻牌完成”事件，转移仍由 `DiscoveryFlow.set_phase` 裁决，不构成第二套阶段规则 | 无 | `presentation/qt/quick/discovery_session.py:248-252`、`inspection.txt` |
+| D-056 | C3 | C3 行「28 个接线模块」与实测 27 不符（4 个门禁/UI 头 + 18 顶层 + 9 `device_discovery`）；B/C 历史行同误 | 文档 | 低 | 否 | fixed | 已修：C3 计数改 27；历史行保留原文不改写判定 | 无 | `review-layer-integration.log` 头计数、`git ls-files tests/integration` |
+| D-057 | C3 | D-054 理由「异常仍向外传播」不实：启动失败分支捕获后不重抛，与基线一致 | 文档 | 低 | 否 | fixed | 已修：D-054 理由改为“与基线一致：捕获后写状态、不重抛” | 无 | `presentation/qt/quick/discovery_session.py:206-212`、基线同文件 |
 
 
 约定：

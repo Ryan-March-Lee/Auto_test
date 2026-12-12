@@ -264,7 +264,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### C3 Quick 接入同一发现流程
 
-- [ ] 完成。预计一天。依赖 C2。
+- [x] 完成。预计一天。依赖 C2。
 - **变更类别**为实现替换（对外契约不变）。
 - **修改范围**为 `presentation/qt/quick/discovery.py`、`presentation/qt/quick/discovery_session.py`、`presentation/qt/quick/DeviceDiscovery.qml`、`presentation/qt/quick/ScanPromptCard.qml`；`tests/ui/test_quick_discovery_deal_gate.py`、`tests/ui/test_quick_discovery_layout.py`、`tests/integration/test_independent_configuration_wizard.py`。
 - **执行策略**为用 C2 流程替换 Quick 重复的等待与结果落位规则，保留列表模型和 QML 通知适配；Quick 不再维护第二套阶段判断。

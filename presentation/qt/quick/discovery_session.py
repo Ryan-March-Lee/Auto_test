@@ -1,11 +1,14 @@
-"""Independent device-discovery state and queued scan delivery."""
+"""Independent device-discovery state and queued scan delivery.
+
+流程位置见 ``discovery_flow``：阶段、转移表、挂起结论与“等待牌堆完整一轮”的规则都在
+那份共享流程里；本模块只把扫描线程、QML 事件与结果投影接进去，不再维护第二套等待判断。
+"""
 
 from PySide6.QtCore import Property, QUrl, Slot
 
-from time import monotonic
-
 from application.ports.device_discovery import DEMO_SUBNET, SCAN_MODE_SIMULATED
 
+from ..discovery_flow import DiscoveryFlow, DiscoveryPhase
 from ..discovery_model import (
     SCAN_MODE_CHOICES,
     card_model,
@@ -17,7 +20,6 @@ from ..discovery_model import (
 )
 from ..discovery_worker import DiscoveryWorker
 from ..instrument_card_model import device_code, instrument_picture_path
-from ..scan_card_scene import WAIT_CYCLE_MS
 from .discovery import DeviceListModel
 
 
@@ -28,7 +30,6 @@ class DiscoverySession(DeviceListModel):
         self.scanner_factory = scanner_factory
         self.worker = None
         self._generation = 0
-        self._visible_scan = False
         self._subnet = DEMO_SUBNET
         self._mode = 0
         self._status = ""
@@ -36,12 +37,15 @@ class DiscoverySession(DeviceListModel):
         self._devices = {}
         self._selected = set()
         self._simulated = True
-        #: 扫描结论先挂在这里，等等待牌堆至少完整走完一轮再换进结果区：与 Widgets 的
-        #: ``WAIT_FOR_FULL_CYCLE`` 同一条产品规则，发牌不会从半开的扇形里突然开始。
-        self._pending_result = None
-        self._wait_cycle_seen = False
-        self._scan_started = 0.0
         self._scan_mode = SCAN_MODE_SIMULATED
+        #: 与 Widgets 面板同一份发现流程：阶段、挂起结论与等待牌堆周期都由
+        #: :class:`~presentation.qt.discovery_flow.DiscoveryFlow` 决定。QML 的动效开关
+        #: 在每次判定时读取，切换动效后无需重建流程。
+        self._flow = DiscoveryFlow(motion_enabled=lambda: self.wizard.motionEnabled)
+
+    def phase(self) -> DiscoveryPhase:
+        """发现页的流程状态；测试按它复现一次查找（阶段规则只来自共享流程）。"""
+        return self._flow.phase
 
     def discovery_state(self):
         applicable = self._applicable_keys()
@@ -50,7 +54,7 @@ class DiscoverySession(DeviceListModel):
             "hint": ("模拟数据仅用于离线演示：结果不会写入设备表，也不能用于真实测量。"
                      if self._mode == 0
                      else "将向网段内每个地址发送一条 *IDN? 只读查询；不会改变仪器状态。"),
-            "status": self._selection_error or self._status, "scanning": self._visible_scan,
+            "status": self._selection_error or self._status, "scanning": self._flow.is_waiting,
             "editable": not self.wizard.write_block_reason(),
             "ready": self.worker is None, "selectable": bool(applicable),
             "allSelected": bool(applicable) and self._selected == applicable,
@@ -89,15 +93,14 @@ class DiscoverySession(DeviceListModel):
 
     def clear(self):
         self._generation += 1
-        self._visible_scan = False
         self._devices.clear()
         self._selected.clear()
         self._status = ""
         self._selection_error = ""
-        self._pending_result = None
-        self._wait_cycle_seen = False
-        self._scan_started = 0.0
         self.cancel()
+        # 挂起结论与等待周期都属于本次查找：先让流程回到 IDLE，再刷新模型；这样
+        # ``changed`` 到达 QML 时 ``scanning`` 已经是 false，牌堆不会停在等待态。
+        self._flow.reset(outcome="results-cleared")
         self.replace_rows([])
 
     def cancel(self):
@@ -154,10 +157,10 @@ class DiscoverySession(DeviceListModel):
     def request(self, action):
         if self.wizard.page != "discovery":
             return
-        if action == "scan" and self.worker is None:
+        if action == "scan" and self.worker is None and self._flow.can_scan:
             self._start_scan()
         elif action == "stop":
-            self.cancel()
+            self._cancel_scan()
         elif action == "clear":
             self.clear()
         elif action == "all" and not self.wizard.write_block_reason():
@@ -171,6 +174,18 @@ class DiscoverySession(DeviceListModel):
         elif action == "welcome":
             self.wizard.returnToWelcome()
 
+    def _cancel_scan(self):
+        """取消本次查找：丢弃挂起结论并回到 IDLE，迟到的扫描信号按代次作废。
+
+        与 Widgets 的 ``cancel_scan`` 同一条路径：流程还允许取消时，清空本次结果
+        （代次递增、协作停止线程、流程 ``reset``）再写取消说明；等待牌堆已经收拢、
+        结果还没落位时也在这里一并丢弃，不会随后又发牌。
+        """
+        if not self._flow.can_cancel:
+            return
+        self.clear()
+        self._set_outcome("扫描已取消")
+
     def _start_scan(self):
         self.clear()
         mode = SCAN_MODE_CHOICES[self._mode][0]
@@ -182,11 +197,8 @@ class DiscoverySession(DeviceListModel):
         worker.cancelled.connect(self._cancelled)
         worker.finished.connect(self._finished)
         self.worker = worker
-        self._visible_scan = True
         self._scan_mode = mode
-        self._scan_started = monotonic()
-        self._pending_result = None
-        self._wait_cycle_seen = False
+        self._flow.begin_scan()
         #: 扫描期间状态行写的是“正在查找设备 … 192.168.1.0/24”，与 Widgets 的
         #: ``LOADING_TEXT`` 加上本次网段一模一样：两端在等待牌堆下面看到的是同一句话。
         self._status = f"正在查找设备 … {self._subnet.strip()}"
@@ -196,6 +208,7 @@ class DiscoverySession(DeviceListModel):
         except (RuntimeError, OSError):
             self.worker = None
             worker.deleteLater()
+            self._flow.reset(outcome="scan-start-failed")
             self._set_outcome("无法启动扫描线程，请重试")
 
     def _current(self):
@@ -214,36 +227,46 @@ class DiscoverySession(DeviceListModel):
         if not self._current():
             return
         if self.worker.cancel_event.is_set():
-            self._pending_result = None
+            self._flow.reset(outcome="scan-cancelled")
             self._set_outcome("扫描已取消")
             return
-        # 先挂起结论：等待牌堆至少完整走完一轮再换进结果区（与 Widgets 同一条规则）。
-        self._pending_result = result
-        self._maybe_finish_scan()
+        # 结论交给共享流程挂起：等待牌堆至少完整走完一轮再换进结果区，与 Widgets 同一条规则。
+        self._hold("completed", result)
 
     @Slot()
     def waitCycleFinished(self):
         """等待牌堆一整轮走完（牌堆复原）：这时才允许把挂起的结论换进页面。"""
-        self._wait_cycle_seen = True
-        self._maybe_finish_scan()
+        if self._flow.wait_cycle_completed():
+            self._consume()
 
     @Slot()
     def finishPendingScan(self):
         """动效关闭或页面离开：不再等牌堆周期，结论立即落位。"""
-        self._wait_cycle_seen = True
-        self._maybe_finish_scan()
+        if self._flow.finish_wait():
+            self._consume()
 
-    def _maybe_finish_scan(self):
-        result = self._pending_result
-        if result is None:
+    @Slot()
+    def dealFinished(self):
+        """QML 的发牌覆盖层翻完最后一张：流程这时才进入可交互。"""
+        if self._flow.phase is DiscoveryPhase.DEALING:
+            self._flow.set_phase(DiscoveryPhase.INTERACTIVE, outcome="deal-finished")
+
+    def _hold(self, kind, payload):
+        """把扫描结论交给流程挂起；流程按统一策略返回现在是否允许直接落位。"""
+        if self._flow.hold(kind, payload):
+            self._consume()
+
+    def _consume(self):
+        """消费一次挂起结论：成功结果进发牌 / 空结果，失败与取消回 ``IDLE``。"""
+        pending = self._flow.take_outcome()
+        if pending is None:
             return
-        elapsed = monotonic() - self._scan_started
-        # 动效关闭时与 ``quick_view`` 一样不等周期；扫描本身已经超过一轮也直接落位。
-        if (self.wizard.motionEnabled and not self._wait_cycle_seen
-                and elapsed < WAIT_CYCLE_MS / 1000.0):
+        kind, payload = pending
+        if kind == "completed":
+            self._apply_result(payload)
             return
-        self._pending_result = None
-        self._apply_result(result)
+        self._flow.set_phase(DiscoveryPhase.IDLE, outcome=kind)
+        self._set_outcome(payload if kind == "failed" else "扫描已取消")
 
     def _apply_result(self, result):
         self._simulated = getattr(result, "mode", self._scan_mode) == SCAN_MODE_SIMULATED
@@ -255,34 +278,39 @@ class DiscoverySession(DeviceListModel):
         messages = [*result.failures, *getattr(result, "notices", ())]
         if not self._devices:
             messages.insert(0, "未发现设备，可调整网段或扫描方式后重新查找")
+            self._flow.set_phase(DiscoveryPhase.IDLE, outcome="completed-empty")
+            self._set_outcome("；".join(messages))
+            return
+        # 与面板的 ``quick_view`` 路径一致：结果一落位就进入 DEALING；QML 的发牌
+        # 覆盖层播完后由 :meth:`dealFinished` 推进到 INTERACTIVE。动效关闭时没有
+        # 发牌画面，直接进入可交互。
+        self._flow.set_phase(DiscoveryPhase.DEALING, outcome="completed")
+        if not self.wizard.motionEnabled:
+            self._flow.set_phase(DiscoveryPhase.INTERACTIVE, outcome="completed")
         self._set_outcome("；".join(messages))
 
     @Slot(str)
     def _failed(self, message):
         if self._current():
-            self._pending_result = None
-            self._set_outcome(message)
+            self._hold("failed", message)
 
     @Slot()
     def _cancelled(self):
         if self._current():
-            self._pending_result = None
-            self._set_outcome("扫描已取消")
+            self._hold("cancelled", None)
 
     @Slot()
     def _finished(self):
         worker = self.sender()
         if worker is self.worker:
             self.worker = None
-            # 结论还在等牌堆走完一轮时，牌堆必须继续转；落位那一步会把扫描状态收回。
-            if self._pending_result is None:
-                self._visible_scan = False
+            # 结论还在等牌堆走完一轮时，``is_waiting`` 仍为真、牌堆继续转；落位那一步
+            # 会把扫描状态收回。
             self.changed.emit()
         worker.deleteLater()
 
     def _set_outcome(self, message):
         self._status = message
-        self._visible_scan = False
         self._refresh()
 
     def _refresh(self):

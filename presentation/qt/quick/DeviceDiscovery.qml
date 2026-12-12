@@ -301,6 +301,9 @@ Item {
         root.dealVisibleCards = [];
         root.dealPending = false;
         root.returnAnimation = false;
+        //: 发牌被取消/收起后流程也要离开 DEALING：否则 Quick 会停在“卡片还不能点”。
+        if (root.form.dealFinished !== undefined)
+            root.form.dealFinished();
     }
     onMotionEnabledChanged: {
         if (!root.motionEnabled) {
@@ -706,6 +709,10 @@ Item {
             root.dealRunning = false;
             root.dealVisibleCards = [];
             root.returnAnimation = false;
+            //: 与 Widgets 的 ``CardDealAnimation.finished`` 对应：翻完最后一张，流程才
+            //: 进入可交互（收牌结束时流程已经在 IDLE，这里是一步空操作）。
+            if (root.form.dealFinished !== undefined)
+                root.form.dealFinished();
         }
     }
     //: 从排布页返回时结果还在：这是已有画面，不再重播一次发牌。

@@ -39,6 +39,7 @@ from infrastructure.filesystem.line_endings import canonical_file_sha256
 from infrastructure.filesystem.paths import MockDataPathService, PathService
 from domain.run.models import StageStatus
 from presentation.qt.run_flow_state import RunFlowState
+from presentation.qt.discovery_flow import DiscoveryPhase
 from presentation.qt.config_projection import DEFAULT_POWER_ON_DELAY_S
 from presentation.qt.config_projection import ConfigBackfillError
 from presentation.qt.history_view_model import result_plot_series
@@ -339,6 +340,7 @@ class IndependentWizardTests(unittest.TestCase):
         deal = quick_control(self.window, "discoveryDeal")
         # 扫描线程已经结束，但牌堆还没复原：结论挂起，卡片与动作都还没进页面。
         self.assertTrue(self.wizard.discovery.state["scanning"])
+        self.assertIs(self.wizard.discovery.phase(), DiscoveryPhase.RESULT_PENDING)
         self.assertEqual(self.wizard.discovery.rowCount(), 0)
         self.assertFalse(deal.property("running"))
         deck = quick_control(self.window, "discoveryWaitDeck")
@@ -348,6 +350,7 @@ class IndependentWizardTests(unittest.TestCase):
             wait_for_quick(lambda: deal.property("running"), 4000),
             "牌堆走完一轮后没有开始发牌",
         )
+        self.assertIs(self.wizard.discovery.phase(), DiscoveryPhase.DEALING)
         self.assertEqual(deal._scene().deck, deck_centre, "发牌起点偏离等待牌堆中心")
         self.assertEqual(deal.property("cardCount"), 2)
         for index, card in enumerate(self.wizard.discovery.dealCards):
@@ -362,6 +365,7 @@ class IndependentWizardTests(unittest.TestCase):
             wait_for_quick(lambda: not deal.property("running"), 3000),
             "发牌动画没有在预期时间内结束",
         )
+        self.assertIs(self.wizard.discovery.phase(), DiscoveryPhase.INTERACTIVE)
         key = self.wizard.discovery.dealCards[0]["key"]
         self.assertEqual(quick_control(self.window, "discovered_" + key).opacity(), 1)
         # 返回：先翻回背面再飞回牌堆；收牌期间“查找设备”卡面先藏着。
@@ -374,6 +378,30 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertTrue(wait_for_quick(lambda: not deal.property("running"), 2500))
         self.assertTrue(quick_control(self.window, "discoveryScanStage").isVisible())
         self.assertTrue(quick_control(self.window, "discoveryTitle").isVisible())
+
+    def test_stopping_while_the_result_is_pending_discards_it(self):
+        """等待牌堆还没走完就按“停止扫描”：挂起结论作废，之后不会自己发牌。"""
+        self.wizard.discovery.scanner_factory = two_supply_factory
+        self.window.resize(1280, 820)
+        self.click("welcomeWithoutDriver")
+        self.click("discoveryScan")
+        self.assertTrue(self.wizard.discovery.worker.wait(5000))
+        self.app.processEvents()
+        self.assertIs(self.wizard.discovery.phase(), DiscoveryPhase.RESULT_PENDING)
+
+        self.click("discoveryScan")
+        self.app.processEvents()
+        self.assertFalse(self.wizard.discovery.state["scanning"])
+        self.assertIs(self.wizard.discovery.phase(), DiscoveryPhase.IDLE)
+        self.assertEqual(self.wizard.discovery.rowCount(), 0)
+        self.assertEqual(self.wizard.discovery.dealCards, [])
+        self.assertIn("扫描已取消", self.wizard.discovery.state["status"])
+        # 迟到的“这一轮走完了”不能把已丢弃的结论补回来。
+        self.wizard.discovery.waitCycleFinished()
+        self.app.processEvents()
+        self.assertIs(self.wizard.discovery.phase(), DiscoveryPhase.IDLE)
+        self.assertEqual(self.wizard.discovery.rowCount(), 0)
+        self.assertFalse(quick_control(self.window, "discoveryDeal").property("running"))
 
     def test_return_invalidates_queued_scan_results(self):
         release = threading.Event()

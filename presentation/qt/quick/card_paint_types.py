@@ -58,7 +58,7 @@ from ..card_deal_scene import (
 )
 from ..instrument_card_model import CARD_HEIGHT, CARD_WIDTH, InstrumentCardData, card_row_plan
 from ..power_card_model import PowerChannelData, PowerSupplyCardData
-from ..power_card_morph import PowerCardMorphItem, paint_power_card_morph
+from ..power_card_morph_scene import PowerCardMorphItem, paint_power_card_morph
 from ..power_card_paint import render_power_card
 from ..rack_paint import (
     RackCardEntry, draw_pixmap, lerp_rect,

@@ -222,6 +222,37 @@
   - `tests/ui/test_rack_overview_page.py` 从宿主导入 `RackCardEntry`（D-024，H9a 删除页面时一并清理）。
 - 证据位置：本行、`test_results/pg05/B6/ast.txt`、`ast_compare.py`、`keyframes/{before,after}.txt`、`keyframes/{before,after}/`、`keyframes/{before,after}-geometry.txt`、`keyframes/README.txt`、`compare_frames.py`、`compare.txt`、`ui.log`、`unittest.log`、`integration.log`、`imports.txt`、`quick-imports.txt`、`reproof.txt`、`reproof.py`、`render_hashes.py`、`split_module.py`、`run_evidence.py`、`baseline/rack_overview_page.py`；审查复跑 `review-{unittest,ui,ast,compare,reproof}.log`、`review-frames-hash.log`、`review-baseline-render.log`、`review-baseline-diff.log`、`review-baseline-diff.py`、`review-ast-fix.log`。
 
+### B7 · 分离电源展开绘制与覆盖层
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`5c1d4b1435932d4fdfd2207dd7e970dedd2881b8`（HEAD；审查范围为该提交到工作树）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级；无头抓帧用 `QT_QPA_PLATFORM=offscreen`。
+- 实际修改文件：
+  - 新增 `presentation/qt/power_card_morph_scene.py`：按基线行段迁入 `_CANVAS`/`_SURFACE`/`_BORDER`/`_INK`/`_TEXT_INSET`、`PowerCardMorphItem`、`_rounded`/`_elided`/`_tile_opacity`/`_backdrop_opacity`/`_paint_tile`、`paint_power_card_morph`；只导入 QtCore/QtGui、`theme` 与 `rack_paint`，不导入 QWidget、不导入覆盖层宿主。按 D-019 不再自带 `_lerp_rect`/`_draw_pixmap`，改从 `rack_paint` 导入公开别名，`_lerp` 重复副本删除。
+  - `presentation/qt/power_card_morph.py`：只保留 `_MORPH_MS` 与 `PowerCardMorphOverlay` 宿主适配；从场景模块导入 `PowerCardMorphItem`/`paint_power_card_morph`，`paintEvent` 继续调用同一公共绘制；`__all__` 收敛为 `["PowerCardMorphOverlay"]`；模块文档改为“展开画法在场景模块，本模块只做宿主适配”。
+  - `presentation/qt/power_configuration_page.py`：`PowerCardMorphItem` 改从 `power_card_morph_scene` 导入，`PowerCardMorphOverlay` 仍从宿主显式导入。
+  - `presentation/qt/quick/card_paint_types.py`：`PowerCardMorphItem`/`paint_power_card_morph` 改从 `..power_card_morph_scene` 导入。
+  - 新增 `tests/ui/test_power_card_morph_scene.py`：11 个直接用例（子进程导入闭包、公开面、冻结数据类、与 `rack_paint` 的同一辅助对象、覆盖层/Quick 同一实现、格位/画布淡出与矩形插值、空条目与确定性绘制、终态等于卡片墙）。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_power_card_morph_scene -v` → 退出码 0，`Ran 11 tests ... OK`；`& $python tools/run_tests.py --layer ui` → 退出码 0，编译检查、依赖锁与仓库门禁全过，`Ran 1819 tests ... OK`；`& $python -m unittest tests.integration.test_quick_configuration_wizard -v` → 退出码 0，`Ran 14 tests ... OK`；补充 `& $python tools/run_tests.py --layer integration` → 退出码 0，28 个接线模块 `OK`。
+  - 比对判定（AST）：`& $python test_results/pg05/B7/ast_compare.py` → 退出码 0，`moved=12 stayed=2 unified=2 deleted_duplicates=1 failures=0`，25 行 `equal`；旧侧 18 个顶层名（含 `__all__`）全部分类，`PowerCardMorphOverlay` 9 个成员逐一 `equal`；`_lerp_rect`/`_draw_pixmap` 与 `rack_paint` 私有实现逐节点等价比对通过。审查者读取映射表与比较逻辑并独立复跑，结果一致。
+  - 比对判定（关键帧）：`render_hashes.py` 记录 9 个进度帧加 `hidden` 终态；`compare_frames.py` → `frames=10 geometry_lines=27 png=10 text_equal=True png_diff=0`。`before` 由同一脚本在基线提交的只读 worktree（仓库外）产出，审查者另以只读基线独立重放，47 行逐行相同。Widgets 返回路径为静态，无逆向帧；隐藏终态由 `hidden` 帧与既有 `finish_now` 语义覆盖。
+  - 清单核对：`git grep -n "from .*power_card_morph import" -- presentation` 仅剩 `power_configuration_page.py` 取 `PowerCardMorphOverlay`；`power_card_morph_scene` 的消费者为覆盖层、电源页与 Quick；`git grep -nE "_lerp_rect|_draw_pixmap" -- presentation/qt/quick` 为 0 行。
+- 反证：`reproof.py` 10/10 `ok`：覆盖层与 Quick 拿到的是场景的同一对象；场景 `_lerp_rect`/`_draw_pixmap` 与 `rack_paint` 是同一对象；宿主零绘制定义、零 `PowerCardMorphItem` 定义；全仓 `_lerp`/`_lerp_rect`/`_draw_pixmap` 各仅 `rack_paint.py` 一份定义；场景子进程闭包 `PySide6.QtWidgets=[]`，宿主与电源页均 `False`。失败模式复核：①场景与覆盖层无循环——场景零宿主导入，覆盖层单向导入场景；②终态帧与卡片墙逐像素一致，`finish_now` 只发一次 `finished` 的既有语义未改。
+- 未授权决定：
+  1. 宿主 `__all__` 收敛为 `["PowerCardMorphOverlay"]`；`PowerCardMorphItem`/`paint_power_card_morph` 仍作为覆盖层自身导入绑定可达，不对外导出（审查接受，D-026）。影响后续：H9b 退役覆盖层时一并清理绑定。
+  2. 按 D-019 删除 `_lerp` 重复副本并让 `_lerp_rect`/`_draw_pixmap` 引用 `rack_paint` 的公共别名（审查接受）。影响后续：无。
+- 计划澄清/范围偏差：
+  - 无范围偏差：声明 5 个文件 = 实际 5 个文件，`git status` 无越界。
+  - D-019 在 B6 已登记“B7 统一/引用”，本步按最小实现处理并清零；`paint_power_card_morph` 函数体逐节点不变，别名让内部调用名保持原样。
+  - 计划文本“复用 B2 卡面渲染”在既有实现中体现为条目携带 `render_power_card` 生成的位图；本步未新增卡面渲染路径，绘制仍只消费位图。
+  - 证据脚本 `render_hashes.py`/`ast_compare.py` 绑定本步基线与本步文件，属步骤内证据（与 B5/B6 同性质）；无新增长期视觉基线。
+- 判定：非阻断
+- 阻断解除条件：—
+- 剩余差异：
+  - 宿主仍保留 `PowerCardMorphItem`/`paint_power_card_morph` 导入绑定供覆盖层使用（非对外导出；H9b 退役覆盖层时一并清理）。
+- 证据位置：本行、`test_results/pg05/B7/ast.txt`、`ast_compare.py`、`baseline/power_card_morph.py`、`keyframes/{before,after}.txt`、`keyframes/{before,after}/`、`compare_frames.py`、`compare.txt`、`ui.log`、`unittest.log`、`integration.log`、`integration-quick.log`、`imports.txt`、`reproof.txt`、`reproof.py`、`render_hashes.py`；审查复跑 `review-{unittest-scene,ui,integration,ast,reproof}.log`、`review-baseline-repro.py`/`.txt`、`review-after-repro.log`/`.txt`、`review-{before,after}-frames/`。
+
 ## 偏差台账
 
 | 编号 | 步骤 | 现象 | 类别 | 严重度 | 阻断 | 处置 | 影响后续步骤 | 证据 |
@@ -244,12 +275,14 @@
 | D-016 | B6 | 范围外 `tests/ui/test_quick_theme.py` 两个 rack parity 用例机械改指 `rack_paint` 并同步改名 | 范围偏差（已声明 #1） | 低 | 否 | 接受：15→15 用例，断言/取值/用例数不变 | 无 | 该文件、review-unittest.log |
 | D-017 | B6 | 新增公开别名 `lerp_rect`/`draw_pixmap`；宿主 `__all__` 收敛为 `RackOverviewPage`，`RackCardEntry` 仍以导入名在宿主可达（自身使用） | 未授权决定（已声明 #2） | 低 | 否 | 接受：别名与私有实现 `is` 同一对象，宿主零第二份定义 | 无 | `rack_paint.py:427-439`、`reproof.txt` |
 | D-018 | B6 | `quick/theme.py` 注释与宿主 docstring 的 `_paint_morph_code` 引用改指 `rack_paint`（数值未改） | 文档（已声明 #3/#4） | 低 | 否 | 接受：仅文档指向，theme parity 取值与用例未变 | 无 | `theme.py`、`rack_overview_page.py` |
-| D-019 | B6 | `power_card_morph.py` 自带 `_lerp_rect`/`_draw_pixmap` 并行链（B6 前既有，未合并） | 既有事实（#5） | 低 | 否 | 登记：B7 处理，不在本步扩大 | B7 | `reproof.txt` |
+| D-019 | B6 | `power_card_morph.py` 自带 `_lerp_rect`/`_draw_pixmap` 并行链（B6 前既有，未合并） | 既有事实（#5） | 低 | 否 | 登记：B7 处理，不在本步扩大 → B7 已清零：`_lerp` 重复副本删除，`_lerp_rect`/`_draw_pixmap` 改引 `rack_paint` 公共别名 | 无 | `reproof.txt`、B7 行、`test_results/pg05/B7/ast.txt` |
 | D-020 | B6 | 额外纯搬移 `_amplifier_font`/`_amplifier_text_rect`/`_cable_source`/`_cable_asset`/`_CABLE_ASSET` 及几何常量入 `rack_paint`（策略仅点名 tile/slot/tray、矩形插值、morph 链） | 未授权决定（纯搬移） | 低 | 否 | 接受：AST 等价、宿主同名导入同一对象、14 帧一致 | B7（引用面） | `ast.txt`、`reproof.txt` |
 | D-021 | B6 | `RackOverview.qml:12/556/686`、`CableSpan.qml:4` 注释仍写常量来自 `rack_overview_page`（实际 `rack_paint`） | 文档（审查登记） | 低 | 否 | 登记：F/H 同步注释 | F、H | 上述行号 |
 | D-022 | B6 | `ast_compare.py` 归一化与计数口径已修正 | 证据方法 | 低 | 否 | 已结：装饰器按原样比较、计数由清单打印（48/15），复跑 failures=0 | 无 | `ast_compare.py`、`ast.txt`、`review-ast-fix.log` |
 | D-023 | B6 | 审查时执行记录尚无 B6 行（计划证据落点首项） | 证据缺项 | 低 | 否 | 已修：本文件已写入 B6 步骤记录 | 无 | 本文件 B6 行 |
 | D-024 | B6 | `tests/ui/test_rack_overview_page.py:41` 仍从宿主导入 `RackCardEntry`（宿主自身使用的导入名可达，非再导出） | 残留消费点 | 低 | 否 | 登记：H9a 删除页面/测试时一并清理，不改测试 | H9a | `imports.txt`、`tests/ui/test_rack_overview_page.py:41` |
+| D-025 | B7 | 审查时执行记录尚无 B7 步骤行（计划证据落点首项；D-019 关闭行也待写） | 证据缺项 | 低 | 否 | 已修：本文件已写入 B7 行并关闭 D-019 | 无 | 本文件 B7 行、审查回传 |
+| D-026 | B7 | 宿主 `__all__` 收敛为 `["PowerCardMorphOverlay"]`；`PowerCardMorphItem`/`paint_power_card_morph` 仅作为覆盖层自身导入绑定可达 | 未授权决定 | 低 | 否 | 接受：场景是唯一实现，旧绑定非对外导出、无 star-import 消费者 | H9b | B7 行、`test_results/pg05/B7/ast.txt`、`reproof.txt` |
 
 ## 待核实
 

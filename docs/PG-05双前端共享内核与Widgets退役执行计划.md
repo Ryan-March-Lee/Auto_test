@@ -186,7 +186,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### B7 分离电源展开绘制与覆盖层
 
-- [ ] 完成。预计一天。依赖 B2、B6。
+- [x] 完成。预计一天。依赖 B2、B6。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/power_card_morph.py`、新增 `presentation/qt/power_card_morph_scene.py`、`presentation/qt/power_configuration_page.py`、`presentation/qt/quick/card_paint_types.py`；新增 `tests/ui/test_power_card_morph_scene.py`。
 - **执行策略**为将 `PowerCardMorphItem` 和 `paint_power_card_morph()` 迁到 `power_card_morph_scene.py`，保留 `PowerCardMorphOverlay` QWidget 覆盖层对公共绘制的适配；Widgets 页面继续显式引用覆盖层。

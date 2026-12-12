@@ -84,7 +84,8 @@ from .config_projection import (
 )
 from .pages import PageControllerBindingMixin
 from .power_card import CHANNEL_NAMES, DEFAULT_POWER_ON_DELAY_S
-from .power_card_morph import PowerCardMorphItem, PowerCardMorphOverlay
+from .power_card_morph import PowerCardMorphOverlay
+from .power_card_morph_scene import PowerCardMorphItem
 from .power_card_wall import PowerCardWall, power_card_data
 from .power_form_state import PowerSupplyChoices, PowerSupplySources
 from .theme import PAGE_CONTENT_MAX_WIDTH, set_button_variant

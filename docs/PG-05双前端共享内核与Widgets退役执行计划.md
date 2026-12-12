@@ -314,7 +314,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D2a 分离进度适配器
 
-- [ ] 完成。预计半天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
+- [x] 完成。预计半天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/quick/workspace_progress.py`、新增 `presentation/qt/quick/workspace_progress_adapter.py`、`presentation/qt/quick/workspace.py`、`tests/ui/test_measurement_workspace.py`。
 - **执行策略**为迁出 `ProgressAdapter` 到 `quick/workspace_progress_adapter.py`，迁移独立窗口与宿主导入；`MeasurementProgressHairline` QWidget 宿主留在原模块。

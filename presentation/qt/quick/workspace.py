@@ -21,7 +21,7 @@ from .measurement_session import AmplifierSession, CableLossSession, DriverMappi
 from .stage_result_picker import PickerAdapter
 from .stage_rail_adapter import StageRailAdapter, stage_rail_theme
 from .status_line import StatusAdapter
-from .workspace_progress import ProgressAdapter
+from .workspace_progress_adapter import ProgressAdapter
 from .workspace_status import BadgeAdapter
 from .wiring import Wiring
 

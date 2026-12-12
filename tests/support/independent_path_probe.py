@@ -387,12 +387,6 @@ BASELINE_ROWS: tuple[BaselineRow, ...] = (
     ),
     BaselineRow(
         "presentation.qt.quick.workspace",
-        "presentation.qt.quick.workspace_progress",
-        "D2a",
-        symbols=('ProgressAdapter',),
-    ),
-    BaselineRow(
-        "presentation.qt.quick.workspace",
         "presentation.qt.quick.workspace_status",
         "D2b",
         symbols=('BadgeAdapter',),
@@ -402,18 +396,6 @@ BASELINE_ROWS: tuple[BaselineRow, ...] = (
         "presentation.qt.stage_result_selection",
         "D7",
         symbols=('backfill_simulated_calibration', 'load_amplifier_cable_loss', 'load_amplifier_driver_mapping', 'load_cable_loss_result', 'load_driver_mapping_cable_loss'),
-    ),
-    BaselineRow(
-        "presentation.qt.quick.workspace_progress",
-        "PySide6.QtWidgets",
-        "D2a",
-        symbols=('QWidget',),
-    ),
-    BaselineRow(
-        "presentation.qt.quick.workspace_progress",
-        "presentation.qt.quick.host",
-        "D2a",
-        symbols=('QuickHost',),
     ),
     BaselineRow(
         "presentation.qt.quick.workspace_status",
@@ -477,7 +459,6 @@ RUNTIME_BASELINE: tuple[RuntimeRow, ...] = (
     RuntimeRow("presentation.qt.quick.stage_result_picker", "D2c"),
     RuntimeRow("presentation.qt.quick.status_line", "D2d"),
     RuntimeRow("presentation.qt.quick.wiring_confirmation", "D3"),
-    RuntimeRow("presentation.qt.quick.workspace_progress", "D2a"),
     RuntimeRow("presentation.qt.quick.workspace_status", "D2b"),
     RuntimeRow("presentation.qt.readout_surface", "D3b"),
     RuntimeRow("presentation.qt.realtime_plot", "D4"),

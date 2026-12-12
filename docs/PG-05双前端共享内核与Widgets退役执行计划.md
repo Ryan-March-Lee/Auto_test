@@ -172,7 +172,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### B6 迁出排布格位与卡片变形绘制
 
-- [ ] 完成。预计一天。依赖 B5 的 `quick/card_paint_types.py` 合并顺序。
+- [x] 完成。预计一天。依赖 B5 的 `quick/card_paint_types.py` 合并顺序。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/rack_overview_page.py`、新增 `presentation/qt/rack_paint.py`、`presentation/qt/quick/card_paint_types.py`、`presentation/qt/quick/theme.py`；新增 `tests/ui/test_rack_paint.py`，保留 `tests/ui/test_rack_overview_page.py`、`tests/ui/test_quick_card_rows.py`。
 - **执行策略**为迁出 `RackCardEntry`、tile/slot/tray 绘制、矩形插值及完整 `paint_power_morph()` 调用链到 `rack_paint.py`；`rack_overview_page.py` 只保留 `_RackBoard` 与 `RackOverviewPage` 的交互宿主。

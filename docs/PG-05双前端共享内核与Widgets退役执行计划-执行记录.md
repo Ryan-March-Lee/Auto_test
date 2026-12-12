@@ -183,6 +183,45 @@
   - 清单核对 grep 仍命中 B6 的 `_draw_pixmap` 与 B8 的 `_POINT_SIZE`，非本步范围（D-012）。
 - 证据位置：本行、`test_results/pg05/B5/ast.txt`、`ast_compare.py`、`keyframes/{before,after}.txt`、`keyframes/{before,after}/`、`keyframes/README.txt`、`ui.log`、`unittest.log`、`integration.log`、`imports.txt`、`quick-imports.txt`、`import-diff.txt`、`import_diff.py`、`reproof.txt`、`reproof.py`、`render_hashes.py`、`split_module.py`；审查复跑 `test_results/pg05/B5/review-{unittest.txt,ui.log,ast.txt,reproof.txt,baseline-render.txt,render.txt}` 与 `review_probe.py`。长期视觉基线：`docs/qml-widget-baseline/phase-1-discovery/`。
 
+### B6 · 迁出排布格位与卡片变形绘制
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`d9f25e7`（HEAD；审查范围为该提交到工作树）。开始前 `git status --porcelain -uall` 为空，执行与审查期间 HEAD 未变。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级；无头抓帧用 `QT_QPA_PLATFORM=offscreen`。
+- 实际修改文件：
+  - 新增 `presentation/qt/rack_paint.py`：把基线宿主的设计坐标段整段搬出（48 个常量：画布/托盘/九宫格/箭头/两侧卡片/功放三角/链路端点、配色、morph/格位文字/拖拽缩放、`_SLOT_PEN` 与其 dash 设置），以及 `_amplifier_font`、`_amplifier_text_rect`、`_elided`、`_rounded`、`paint_rack_tile`、`paint_rack_slot`、`paint_rack_tray_target`、`_lerp`、`_morph_image_fade`、`_morph_code_font`、`_morph_code_rect`、`_lerp_rect`、`_draw_pixmap`、`_cable_source`/`_cable_asset`、`RackCardEntry`；`_RackBoard.paint_power_morph` / `_RackBoard._paint_morph_code` 转成模块函数 `paint_power_morph` / `_paint_morph_code`。只导入 QtCore/QtGui、`instrument_card_model` 的卡片尺寸与 `theme`，不导入 QWidget、不导入宿主。新增公开别名 `lerp_rect`/`draw_pixmap`（与私有实现同一对象）。
+  - `presentation/qt/rack_overview_page.py`：只保留 `_RackBoard` 与 `RackOverviewPage` 交互宿主；从 `rack_paint` 导入迁出的常量/函数与 `RackCardEntry`（宿主自身使用的导入绑定，非再导出）；删除迁出定义；`__all__` 收敛为 `RackOverviewPage`；`_paint_power_morph` 保留为薄适配并改调模块函数；`entries_from_cards` 的 docstring 引用改指 `rack_paint.paint_power_morph`。
+  - `presentation/qt/quick/card_paint_types.py`：`RackCardEntry`、`paint_rack_tile/slot/tray_target`、`paint_power_morph`、`lerp_rect`、`draw_pixmap` 改从 `..rack_paint` 导入；`RackCardFlightPainted.paint()` 三处调用同步改用公开名，Quick 不再导入宿主或宿主私有符号。
+  - `presentation/qt/quick/theme.py`：仅把注释里的常量来源由 `rack_overview_page` 改为 `rack_paint`；“同值登记 + `tests/ui/test_quick_theme.py` 逐项比对”的既有模式与数值未变。
+  - `tests/ui/test_quick_theme.py`：两个 rack parity 用例的参照模块由 `rack_overview_page` 改为 `rack_paint`，用例名同步（断言、取值与用例数不变）。
+  - 新增 `tests/ui/test_rack_paint.py`：16 个直接用例（子进程导入闭包无 QtWidgets/无宿主、公开名同一对象与 `__all__`、`RackCardEntry` 冻结、Quick 绘制项取场景公开名且无 `_RackBoard`、格位/链路几何不变量、矩形与设备码字号/位置插值端点、码表淡出区间、tile/slot/tray 与 morph 的确定性绘制）。
+  - `tests/ui/test_rack_overview_page.py`、`tests/ui/test_quick_card_rows.py`：经复核无需改动，按计划保留。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_rack_paint tests.ui.test_rack_overview_page tests.ui.test_quick_card_rows -v` → 退出码 0，`Ran 34 tests ... OK`（16+15+3）；`& $python tools/run_tests.py --layer ui` → 退出码 0，编译检查、依赖锁与仓库门禁全过，`Ran 1808 tests ... OK`；补充 `& $python tools/run_tests.py --layer integration` → 退出码 0，28 个接线模块 `OK`。
+  - 比对判定：`& $python test_results/pg05/B6/ast_compare.py` → 退出码 0，`moved=66 (constants=48 functions=15 classes=1 methods=2) stayed=4 failures=0`；67 行 `equal`，旧顶层定义 100% 分类；规范化只去掉顶层 import/docstring/位置，仅两个迁移静态方法去 `@staticmethod`，其余装饰器（含 `@dataclass(frozen=True)`）原样比较，两处类限定调用各改写 1 次。
+  - 比对判定（关键帧）：`& $python test_results/pg05/B6/render_hashes.py` 在改动前后各抓 14 帧（tray/partial/placed 静置、finish 淡出 50%、入场 0/20/50/80/95%、返回 100/50/10/0%、无驱放链路，均为真实 `render_card_front` 卡面）；`compare_frames.py` → `frames=14 diff=0 geometry_lines=23 equal=True`，格位几何矩形差为零。
+  - 清单核对：`git grep -n "from .*rack_overview_page import" -- presentation/qt/quick` 退出码 1、0 行；`git grep -nE "_RackBoard|_draw_pixmap|_lerp_rect" -- presentation/qt/quick` 同样 0 行（`quick-imports.txt`）；`_RackBoard` 在 Quick 与全仓均无独立导入路径（仅宿主定义与 H9a 退役清单）。
+- 反证：`reproof.py` 64 项全 `ok`：34 个迁移常量/函数在宿主与 `rack_paint` 是 `is` 同一对象；`_RackBoard.paint_power_morph`/`_paint_morph_code` 类属性 absent；`card_paint_types` 无 `_RackBoard`/`_draw_pixmap`/`_lerp_rect` 且三个入口与场景同一对象；12 个绘制/插值名在 `presentation` 下各只有一处定义（`_lerp_rect`/`_draw_pixmap` 另有 `power_card_morph` 的既有并行链，D-019）；宿主零绘制函数定义。审查者另以 `git show d9f25e7` 字节快照独立重画 14 帧，摘要与 `before.txt` 逐行一致并逐像素解码核对相同。失败模式复核：①tile/slot/tray/morph 全部在 `rack_paint`，Quick 零宿主导入；②设备码字体插值与矩形端点 AST equal，14 帧像素一致。
+- 未授权决定：
+  1. 新增公开别名 `lerp_rect`/`draw_pixmap`，宿主 `__all__` 收敛为 `RackOverviewPage`，`RackCardEntry` 仍以导入名在宿主可达（自身使用，非再导出）（D-017）。影响后续：H9b 引用清理不得把该导入名当再导出债。
+  2. 额外纯搬移 `_amplifier_font`/`_amplifier_text_rect`/`_cable_source`/`_cable_asset`/`_CABLE_ASSET` 及上述几何常量入 `rack_paint`（计划策略只点名 tile/slot/tray、矩形插值与 morph 链）（D-020）。影响后续：B7 引用面。
+  3. 宿主 `_paint_power_morph` 保留为薄适配方法（既有测试对其打桩），仅改调用目标为模块函数。影响后续：无，属宿主编排，不是第二份绘制。
+  4. 宿主 docstring 与 `quick/theme.py` 注释改指 `rack_paint`（D-018）。影响后续：无。
+- 计划澄清/范围偏差：
+  - 范围偏差：范围外 `tests/ui/test_quick_theme.py` 为直接消费者的机械改指（D-016）；断言、取值与用例数不变。
+  - 既有事实登记：`power_card_morph.py` 自带 `_lerp_rect`/`_draw_pixmap`，B6 之前即存在，本步未合并（D-019，B7）。
+  - 文档漂移：`quick/RackOverview.qml`、`CableSpan.qml` 注释仍写常量来自 `rack_overview_page`（D-021，F/H 同步）。
+  - 证据方法更正：`ast_compare.py` 首版对全部迁移节点忽略装饰器、头部计数写错；审查登记 D-022 后收窄为只对两个静态方法去 `@staticmethod`、计数改由清单打印（48/15），复审确认可结。
+  - 执行记录缺项：审查时本文件尚无 B6 行（D-023）；本次已写入。
+  - 测试引用观察：`tests/ui/test_rack_overview_page.py` 仍从宿主导入 `RackCardEntry`（宿主自身使用的导入名可达），未改（D-024，H9a）。
+- 判定：非阻断
+- 阻断解除条件：—
+- 剩余差异：
+  - `quick/RackOverview.qml:12/556/686`、`quick/CableSpan.qml:4` 注释仍指向 `rack_overview_page` 的常量/绘制名（D-021，F/H 同步）。
+  - `power_card_morph.py` 与 `rack_paint.py` 各有一份 `_lerp_rect`/`_draw_pixmap`（既有并行链，D-019，B7 统一/引用）。
+  - `tests/ui/test_rack_overview_page.py` 从宿主导入 `RackCardEntry`（D-024，H9a 删除页面时一并清理）。
+- 证据位置：本行、`test_results/pg05/B6/ast.txt`、`ast_compare.py`、`keyframes/{before,after}.txt`、`keyframes/{before,after}/`、`keyframes/{before,after}-geometry.txt`、`keyframes/README.txt`、`compare_frames.py`、`compare.txt`、`ui.log`、`unittest.log`、`integration.log`、`imports.txt`、`quick-imports.txt`、`reproof.txt`、`reproof.py`、`render_hashes.py`、`split_module.py`、`run_evidence.py`、`baseline/rack_overview_page.py`；审查复跑 `review-{unittest,ui,ast,compare,reproof}.log`、`review-frames-hash.log`、`review-baseline-render.log`、`review-baseline-diff.log`、`review-baseline-diff.py`、`review-ast-fix.log`。
+
 ## 偏差台账
 
 | 编号 | 步骤 | 现象 | 类别 | 严重度 | 阻断 | 处置 | 影响后续步骤 | 证据 |
@@ -202,6 +241,15 @@
 | D-013 | B5 | 宿主类 docstring 仍引用已迁出的 `_render_wait_sprite`/`_render_card_back` 等私有名（为保类体 AST 一致未改）；`quick/ScanPromptCard.qml`、`quick/DeviceDiscovery.qml` 注释仍写 `scan_card.paint_scan_card`/`wait_poses_at` | 文档 | 低 | 否 | 登记：F/H 阶段同步注释与引用 | F、H | `presentation/qt/scan_card.py`、`presentation/qt/quick/ScanPromptCard.qml`、`presentation/qt/quick/DeviceDiscovery.qml` |
 | D-014 | B5 | 审查回传时执行记录尚无 B5 行，与本步声明的证据落点不符 | 证据缺项 | 低 | 否 | 已修：本文件已写入 B5 步骤记录 | 无 | `test_results/pg05/B5/`、本文件 B5 行 |
 | D-015 | B5 | 直接消费者机械导入调整涉及范围外 3 个文件：`instrument_discovery_panel.py`、`tests/ui/test_quick_theme.py`、`tests/ui/test_connection_page_port.py` | 范围偏差 | 低 | 否 | 接受：仅改指导入来源，无语义、断言、容差或用例数变化；独立审查通过 | 无 | `test_results/pg05/B5/imports.txt`、`review-ast.txt` |
+| D-016 | B6 | 范围外 `tests/ui/test_quick_theme.py` 两个 rack parity 用例机械改指 `rack_paint` 并同步改名 | 范围偏差（已声明 #1） | 低 | 否 | 接受：15→15 用例，断言/取值/用例数不变 | 无 | 该文件、review-unittest.log |
+| D-017 | B6 | 新增公开别名 `lerp_rect`/`draw_pixmap`；宿主 `__all__` 收敛为 `RackOverviewPage`，`RackCardEntry` 仍以导入名在宿主可达（自身使用） | 未授权决定（已声明 #2） | 低 | 否 | 接受：别名与私有实现 `is` 同一对象，宿主零第二份定义 | 无 | `rack_paint.py:427-439`、`reproof.txt` |
+| D-018 | B6 | `quick/theme.py` 注释与宿主 docstring 的 `_paint_morph_code` 引用改指 `rack_paint`（数值未改） | 文档（已声明 #3/#4） | 低 | 否 | 接受：仅文档指向，theme parity 取值与用例未变 | 无 | `theme.py`、`rack_overview_page.py` |
+| D-019 | B6 | `power_card_morph.py` 自带 `_lerp_rect`/`_draw_pixmap` 并行链（B6 前既有，未合并） | 既有事实（#5） | 低 | 否 | 登记：B7 处理，不在本步扩大 | B7 | `reproof.txt` |
+| D-020 | B6 | 额外纯搬移 `_amplifier_font`/`_amplifier_text_rect`/`_cable_source`/`_cable_asset`/`_CABLE_ASSET` 及几何常量入 `rack_paint`（策略仅点名 tile/slot/tray、矩形插值、morph 链） | 未授权决定（纯搬移） | 低 | 否 | 接受：AST 等价、宿主同名导入同一对象、14 帧一致 | B7（引用面） | `ast.txt`、`reproof.txt` |
+| D-021 | B6 | `RackOverview.qml:12/556/686`、`CableSpan.qml:4` 注释仍写常量来自 `rack_overview_page`（实际 `rack_paint`） | 文档（审查登记） | 低 | 否 | 登记：F/H 同步注释 | F、H | 上述行号 |
+| D-022 | B6 | `ast_compare.py` 归一化与计数口径已修正 | 证据方法 | 低 | 否 | 已结：装饰器按原样比较、计数由清单打印（48/15），复跑 failures=0 | 无 | `ast_compare.py`、`ast.txt`、`review-ast-fix.log` |
+| D-023 | B6 | 审查时执行记录尚无 B6 行（计划证据落点首项） | 证据缺项 | 低 | 否 | 已修：本文件已写入 B6 步骤记录 | 无 | 本文件 B6 行 |
+| D-024 | B6 | `tests/ui/test_rack_overview_page.py:41` 仍从宿主导入 `RackCardEntry`（宿主自身使用的导入名可达，非再导出） | 残留消费点 | 低 | 否 | 登记：H9a 删除页面/测试时一并清理，不改测试 | H9a | `imports.txt`、`tests/ui/test_rack_overview_page.py:41` |
 
 ## 待核实
 

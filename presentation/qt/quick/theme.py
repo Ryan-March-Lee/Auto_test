@@ -12,13 +12,13 @@
   磅值，与样式表里写的 ``28pt`` 是同一个数；
 - 圆角（``radiusCard`` / ``radiusSoft`` / ``radiusControl``）：取 ``CARD_RADIUS`` 等常量；
 - 版面尺寸（``cardWidth`` / ``cardHeight`` / ``rackTileWidth`` / ``powerCardWidth`` …）：
-  与 ``device_cards``、``rack_overview_page``、``power_card_paint`` 的常量同值，
+  与 ``device_cards``、``rack_paint``、``power_card_paint`` 的常量同值，
   卡片、格位、九宫格因此与 Widgets 同尺寸；
 - 动效时长（``motionStageMs`` / ``motionBreathMs`` / ``motionDealFlyMs`` …）：取
   ``theme`` 的 ``MOTION_*`` 常量与各动效模块的时长，两个入口共用同一条时间轴。
 
 ``presentation.qt.device_cards``、``scan_card``、``scan_card_scene``、``welcome_page``、
-``action_button`` 的可复用常量在这里直接引用；``rack_overview_page`` 与
+``action_button`` 的可复用常量在这里直接引用；``rack_paint`` 与
 ``power_card_paint`` 的尺寸是界面私有的（``_DESIGN_WIDTH`` 之类），因此在本模块里以同名值
 登记，并由 ``tests/ui/test_quick_theme.py`` 与 Widgets 侧逐项比对，任何一侧改动都会让比对失败。
 
@@ -125,10 +125,10 @@ from ..welcome_page import (
 __all__ = ["quick_theme", "point_size", "DERIVED_KEY_SUFFIXES"]
 
 # ---- 与 Widgets 侧逐项同源的版面常量 ---------------------------------
-#: 仪器排布页的设计画布：与 ``rack_overview_page._DESIGN_WIDTH`` / ``_DESIGN_HEIGHT`` 同值。
+#: 仪器排布页的设计画布：与 ``rack_paint._DESIGN_WIDTH`` / ``_DESIGN_HEIGHT`` 同值。
 RACK_DESIGN_WIDTH = 1120.0
 RACK_DESIGN_HEIGHT = 664.0
-#: 托盘 / 架位卡片：与 ``rack_overview_page._TILE_*`` 同值。
+#: 托盘 / 架位卡片：与 ``rack_paint._TILE_*`` 同值。
 RACK_TILE_WIDTH = 170.0
 RACK_TILE_HEIGHT = 80.0
 RACK_TILE_GAP = 22.0
@@ -139,17 +139,17 @@ RACK_SLOT_COUNT = 9
 RACK_SLOT_VERTICAL_GAP = 12.0
 RACK_TRAY_TOP = 44.0
 RACK_GRID_TOP = 44.0 + 80.0 + 26.0
-#: 入场时整组上滑的起点与两段时长：``rack_overview_page._TRANSITION_MS`` / ``_FINISH_MS``。
+#: 入场时整组上滑的起点与两段时长：``rack_paint._TRANSITION_MS`` / ``_FINISH_MS``。
 RACK_GROUP_SLIDE = 664.0 - (44.0 + 80.0 + 26.0) + 24.0
 RACK_TRANSITION_MS = 700
 RACK_FINISH_MS = 260
-#: 排布页入场结束后标题行的淡入时长（``rack_overview_page._HEADER_FADE_IN_MS``）。
+#: 排布页入场结束后标题行的淡入时长（``rack_paint._HEADER_FADE_IN_MS``）。
 RACK_HEADER_FADE_IN_MS = 160
 #: 电源页卡片展开与标题/导航淡入（``power_card_morph._MORPH_MS`` /
 #: ``power_configuration_page._INTRO_FADE_MS``）。
 POWER_CARD_MORPH_MS = 520
 POWER_INTRO_FADE_MS = 180
-#: 左右仪器卡片的外边距：与 ``rack_overview_page._CARD_MARGIN`` 同值。
+#: 左右仪器卡片的外边距：与 ``rack_paint._CARD_MARGIN`` 同值。
 RACK_CARD_MARGIN = 24.0
 
 #: 电源通道卡片：与 ``power_card_model.POWER_CARD_*`` 同值；间距与 ``power_card_wall._CARD_GAP``

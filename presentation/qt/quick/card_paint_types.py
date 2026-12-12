@@ -60,9 +60,9 @@ from ..instrument_card_model import CARD_HEIGHT, CARD_WIDTH, InstrumentCardData,
 from ..power_card_model import PowerChannelData, PowerSupplyCardData
 from ..power_card_morph import PowerCardMorphItem, paint_power_card_morph
 from ..power_card_paint import render_power_card
-from ..rack_overview_page import (
-    RackCardEntry, _RackBoard, _draw_pixmap, _lerp_rect,
-    paint_rack_slot, paint_rack_tile, paint_rack_tray_target,
+from ..rack_paint import (
+    RackCardEntry, draw_pixmap, lerp_rect,
+    paint_power_morph, paint_rack_slot, paint_rack_tile, paint_rack_tray_target,
 )
 from ..scan_card_scene import (
     CARD_TEXT,
@@ -1055,20 +1055,20 @@ class RackCardFlightPainted(PowerCardMorphPainted):
         for entry, start, end in self._items:
             start = QRectF(start.topLeft() / scale, start.size() / scale)
             end = QRectF(end.topLeft() / scale, end.size() / scale)
-            rect = _lerp_rect(start, end, self._progress)
+            rect = lerp_rect(start, end, self._progress)
             if entry.role_key != "power_supply":
-                _draw_pixmap(painter, entry.front, rect)
+                draw_pixmap(painter, entry.front, rect)
             elif reverse and self._progress < 0.01:
                 fade = self._progress / 0.01
                 painter.setOpacity(1.0 - fade)
                 paint_rack_tile(painter, rect, entry.code, font)
                 painter.setOpacity(fade)
-                _RackBoard.paint_power_morph(painter, entry, start, end, self._progress,
-                                             scale, font, reverse=True)
+                paint_power_morph(painter, entry, start, end, self._progress,
+                                  scale, font, reverse=True)
                 painter.setOpacity(1.0)
             else:
-                _RackBoard.paint_power_morph(painter, entry, start, end, self._progress,
-                                             scale, font, reverse=reverse)
+                paint_power_morph(painter, entry, start, end, self._progress,
+                                  scale, font, reverse=reverse)
 
 
 def _as_mapping(value) -> dict:

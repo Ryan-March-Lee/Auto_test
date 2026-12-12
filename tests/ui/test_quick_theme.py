@@ -2,7 +2,7 @@
 
 import unittest
 
-from presentation.qt import instrument_card_model, rack_overview_page, scan_card, scan_card_scene
+from presentation.qt import instrument_card_model, rack_paint, scan_card, scan_card_scene
 from presentation.qt import welcome_page, action_button, card_deal_scene
 from presentation.qt import power_card, power_card_wall
 from presentation.qt.quick import theme as quick_theme_module
@@ -122,59 +122,59 @@ class QuickThemeTests(unittest.TestCase):
         self.assertEqual(theme["motionReturnFlyMs"],
                          card_deal_scene.RETURN_FLY_MS)
 
-    def test_rack_geometry_matches_rack_overview_page(self):
+    def test_rack_geometry_matches_rack_paint(self):
         theme = self.theme()
         self.assertAlmostEqual(theme["rackDesignWidth"],
-                               rack_overview_page._DESIGN_WIDTH)
+                               rack_paint._DESIGN_WIDTH)
         self.assertAlmostEqual(theme["rackDesignHeight"],
-                               rack_overview_page._DESIGN_HEIGHT)
+                               rack_paint._DESIGN_HEIGHT)
         self.assertAlmostEqual(theme["rackTileWidth"],
-                               rack_overview_page._TILE_WIDTH)
+                               rack_paint._TILE_WIDTH)
         self.assertAlmostEqual(theme["rackTileHeight"],
-                               rack_overview_page._TILE_HEIGHT)
+                               rack_paint._TILE_HEIGHT)
         self.assertAlmostEqual(theme["rackTileGap"],
-                               rack_overview_page._TILE_GAP)
+                               rack_paint._TILE_GAP)
         self.assertAlmostEqual(theme["rackTrayTop"],
-                               rack_overview_page._TRAY_TOP)
+                               rack_paint._TRAY_TOP)
         self.assertAlmostEqual(theme["rackGridTop"],
-                               rack_overview_page._GRID_TOP)
+                               rack_paint._GRID_TOP)
         self.assertAlmostEqual(theme["rackGroupSlide"],
-                               rack_overview_page._GROUP_SLIDE)
+                               rack_paint._GROUP_SLIDE)
         self.assertAlmostEqual(theme["rackCardMargin"],
-                               rack_overview_page._CARD_MARGIN)
+                               rack_paint._CARD_MARGIN)
         self.assertEqual(theme["rackTransitionMs"],
-                         rack_overview_page._TRANSITION_MS)
+                         rack_paint._TRANSITION_MS)
         self.assertEqual(theme["rackFinishMs"],
-                         rack_overview_page._FINISH_MS)
+                         rack_paint._FINISH_MS)
         self.assertEqual(theme["rackSlotColumns"],
-                         rack_overview_page._SLOT_COLUMNS)
-        self.assertEqual(theme["rackSlotRows"], rack_overview_page._SLOT_ROWS)
-        self.assertEqual(theme["rackSlotCount"], rack_overview_page._SLOT_COUNT)
+                         rack_paint._SLOT_COLUMNS)
+        self.assertEqual(theme["rackSlotRows"], rack_paint._SLOT_ROWS)
+        self.assertEqual(theme["rackSlotCount"], rack_paint._SLOT_COUNT)
         self.assertAlmostEqual(theme["rackSlotVerticalGap"],
-                               rack_overview_page._SLOT_V_GAP)
+                               rack_paint._SLOT_V_GAP)
 
-    def test_rack_scene_coordinates_match_rack_overview_page(self):
+    def test_rack_scene_coordinates_match_rack_paint(self):
         theme = self.theme()
         self.assertAlmostEqual(theme["rackGridLeft"],
-                               rack_overview_page._GRID_LEFT)
+                               rack_paint._GRID_LEFT)
         self.assertAlmostEqual(theme["rackCardTop"],
-                               rack_overview_page._CARD_TOP)
+                               rack_paint._CARD_TOP)
         self.assertAlmostEqual(theme["rackChainY"],
-                               rack_overview_page._CHAIN_Y)
+                               rack_paint._CHAIN_Y)
         self.assertAlmostEqual(theme["rackChainLeft"],
-                               rack_overview_page._CHAIN_LEFT)
+                               rack_paint._CHAIN_LEFT)
         self.assertAlmostEqual(theme["rackChainRight"],
-                               rack_overview_page._CHAIN_RIGHT)
+                               rack_paint._CHAIN_RIGHT)
         self.assertAlmostEqual(theme["rackAmplifierWidth"],
-                               rack_overview_page._AMP_WIDTH)
+                               rack_paint._AMP_WIDTH)
         self.assertAlmostEqual(theme["rackAmplifierHeight"],
-                               rack_overview_page._AMP_HEIGHT)
+                               rack_paint._AMP_HEIGHT)
         self.assertAlmostEqual(theme["rackArrowWidth"],
-                               rack_overview_page._ARROW_WIDTH)
+                               rack_paint._ARROW_WIDTH)
         self.assertAlmostEqual(theme["rackArrowHeight"],
-                               rack_overview_page._ARROW_HEIGHT)
+                               rack_paint._ARROW_HEIGHT)
         self.assertAlmostEqual(theme["rackArrowTop"],
-                               rack_overview_page._ARROW_TOP)
+                               rack_paint._ARROW_TOP)
 
     def test_power_card_geometry_matches_power_card_modules(self):
         theme = self.theme()
@@ -206,14 +206,14 @@ class QuickThemeTests(unittest.TestCase):
     def test_motion_card_intro_matches_the_rack_transition(self):
         theme = self.theme()
         self.assertEqual(theme["motionCardIntroMs"],
-                         rack_overview_page._TRANSITION_MS)
+                         rack_paint._TRANSITION_MS)
 
     def test_configuration_motion_matches_the_page_implementations(self):
         from presentation.qt import power_card_morph, power_configuration_page
 
         theme = self.theme()
         self.assertEqual(theme["rackHeaderFadeInMs"],
-                         rack_overview_page._HEADER_FADE_IN_MS)
+                         rack_paint._HEADER_FADE_IN_MS)
         self.assertEqual(theme["powerCardMorphMs"],
                          power_card_morph._MORPH_MS)
         self.assertEqual(theme["powerIntroFadeMs"],

@@ -20,7 +20,7 @@ from .history_session import HistorySession
 from .measurement_session import AmplifierSession, CableLossSession, DriverMappingSession
 from .stage_result_picker_adapter import PickerAdapter
 from .stage_rail_adapter import StageRailAdapter, stage_rail_theme
-from .status_line import StatusAdapter
+from .status_line_adapter import StatusAdapter
 from .workspace_progress_adapter import ProgressAdapter
 from .workspace_status_adapter import BadgeAdapter
 from .wiring import Wiring

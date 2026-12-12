@@ -633,6 +633,42 @@
   - `StageResultPicker` 宿主仍以装配导入绑定可再取 `PickerAdapter`，非对外导出承诺，随 H11 退役自然清零。
 - 证据位置：本行、`test_results/pg05/D2c/record.md`（命令原文与退出码）、`ast.txt`、`ast_compare.py`、`case-diff.txt`、`compare_cases.py`、`gate.log`、`gate-before.log`、`closure.txt`、`adapter_closure.py`、`reproof.txt`、`reproof.py`、`imports.txt`、`baseline-after.json`、`integration.log`、`integration-before.log`、`unittest-before.log`、`unittest-after.log`、`ui.log`；审查复跑 `test_results/pg05/D2c/review-*`；长期基线在 `tests/support/independent_path_probe.py`。
 
+### D2d · 分离状态行适配器
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`64886a172bc35c4bf2ea10bf4fb1cd6c48adb883`（HEAD；审查范围为该提交到工作树；开始前工作树干净，执行与审查期间 HEAD 未变）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级；Qt 用例离屏。
+- 实际修改文件：
+  - 新增 `presentation/qt/quick/status_line_adapter.py`：原文迁入 `StatusAdapter` 及 `html.escape`、`QObject`/`Property`/`Signal`、`TOKENS` 导入；不导入 `QFrame`/`QuickHost`，运行时不加载 `QtWidgets`。
+  - `presentation/qt/quick/status_line.py`：只保留 `StatusPanel` QWidget 宿主与 `_StatusProxy`，`StatusAdapter` 改从适配器导入；删除迁出定义及随之无用的 `html`/`QObject`/`Property`/`Signal`/`TOKENS` 导入；模块文档改为分工说明。
+  - `presentation/qt/quick/workspace.py`：机械改指 `from .status_line_adapter import StatusAdapter`。
+  - `tests/support/independent_path_probe.py`：删除 D0 基线中状态行相关 3 条静态行与 1 条运行时行（范围外，D0 澄清授权，见 D-071）。
+  - `presentation/qt/status_panel.py`、`presentation/qt/main_window.py`、`tests/ui/test_status_realtime.py`、`tests/ui/test_main_window.py`：在修改范围内但复核无需改动，未产生 diff（`StatusPanel` 经 `QuickStatusPanel` 间接使用同一适配器，Widgets 装配与测试断言不变）。
+- 判据与结果：
+  - 命令判定：通过——计划指定目标两模块 69 项 `OK`，改动前同为 69 项；`tools/run_tests.py --layer ui` 退出码 0，编译检查、依赖锁与仓库门禁全过，`Ran 1884 tests ... OK`。
+  - 比对判定：AST 等价 `moved=1 stayed=2 added=0 failures=0`，3 项全部 `equal`，旧侧 3 个顶层定义 100% 分类、三侧均无函数内导入被忽略；迁移前后 verbose 输出 `diff=0`（84/84 行，仅归一化运行耗时）。
+  - 清单核对：独立路径门禁 5 项 `OK`；D0 基线状态行相关 3 条静态行与 1 条运行时行已删除（静态 35→32 / 运行时 16→15）；`quick/workspace.py:23` 直接导入适配器；适配器子进程闭包 `direct_forbidden=[]`、`runtime_forbidden=[]`。
+  - 命令原文、退出码与耗时见步骤证据。
+- 反证：
+  - 单一实现：`StatusAdapter` 在 `presentation/` 只有 1 处定义且在适配器；宿主 `status_line.py` 与 `workspace` 的导入绑定与适配器同一对象（`reproof.txt`）。
+  - 旧路径不可达：`quick.status_line` 不在独立进程 `sys.modules`，也不在模块级闭包；宿主零迁出定义（`closure.txt`、`ast.txt`）。
+  - 状态不分叉：两个适配器实例分别持有 `_text`/`messages_list`/`_history`，一侧清空不影响另一侧；tooltip 转义仍为 `html.escape` + `<br>`（`reproof.txt`）。
+  - 无宿主依赖：适配器直接导入与运行时闭包均无 `QFrame`/`QuickHost`/`QtWidgets`，也没有 `quick.status_line`。
+- 未授权决定：无。宿主 docstring 改写为分工说明、迁移后无用导入移除属搬移附带；无新增分支、默认值、参数或测试调整。
+- 计划澄清/范围偏差：
+  - 计划澄清 #1：`status_panel.py` 的 `StatusPanel` 继承 `quick/status_line.py` 的 QWidget 宿主、经 `QuickStatusPanel` 使用同一适配器，故未直接导入适配器；符合“宿主留在各自原模块并显式引用适配器”（适配器引用在 `quick/status_line.py`）。
+  - 计划澄清 #2：`status_panel.py` 中 `_single_line`/`_tooltip`/`_TOOLTIP_HISTORY`/`_MAX_MESSAGES` 为基线即存在的未引用代码，本步未扩大范围处理。
+  - 计划澄清 #3：`quick/status_line.py` 宿主仍导入 `QuickHost`，但独立路径不再到达该宿主；D0 对应基线行随边消失删除，门禁取证。
+  - 范围偏差：`tests/support/independent_path_probe.py` 删基线行（D-071），D0 计划澄清预先授权。
+- 判定：非阻断
+- 跨步债务：新增 open 0 条；本步负责的 open 清零 0/0。
+- 阻断解除条件：—
+- 剩余差异：
+  - D-060、D-063 仍 `open`，责任在 D7；本步不处置。
+  - `presentation/qt/status_panel.py`、`main_window.py` 与两个测试文件在修改范围内但复核无需改动，未产生 diff。
+  - `quick.status_line` 宿主仍以导入绑定可再取 `StatusAdapter`，非对外导出承诺，随 Widgets 宿主退役自然清零。
+- 证据位置：本行、`test_results/pg05/D2d/record.md`（命令原文与退出码）、`ast.txt`、`ast_compare.py`、`case-diff.txt`、`compare_cases.py`、`gate.log`、`closure.txt`、`adapter_closure.py`、`reproof.txt`、`reproof.py`、`imports.txt`、`baseline-after.log`、`baseline-after.json`、`ui.log`；审查复跑 `test_results/pg05/D2d/review-*`；长期基线在 `tests/support/independent_path_probe.py`。
+
 ## 偏差台账
 
 | 编号 | 步骤 | 现象 | 类别 | 严重度 | 阻断 | 状态 | 处置/理由 | 影响后续步骤 | 证据 |
@@ -705,6 +741,7 @@
 | D-068 | D2a | 计划证据落点 `test_results/pg05/D2a/integration.log` 未生成（初为 integration-before/after.log）；D2a 台账行与步骤证据待落盘 | 文档 | 低 | 否 | fixed | 已修：改动后判据日志落为 `integration.log`（UTF-8），`compare_cases.py` 改读该文件并复跑 `total_diff=0`；本文件写入 D2a 行、计划第 317 行已勾选 | 无 | `test_results/pg05/D2a/integration.log`、`case-diff.txt`、本文件 D2a 行、计划第 317 行 |
 | D-069 | D2b | `tests/support/independent_path_probe.py` 删 2 条静态 + 1 条运行时徽标基线行（范围外） | 范围偏差 | 低 | 否 | closed | 接受：D0 澄清授权各步删对应基线行；静态 39→37、运行时 18→17，只减不增，门禁 5 例 OK | 无 | `tests/support/independent_path_probe.py`、`test_results/pg05/D2b/gate.log`、`review-layer-ui.log` |
 | D-070 | D2c | `tests/support/independent_path_probe.py` 删 2 条静态 + 1 条运行时选择器基线行（范围外） | 范围偏差 | 低 | 否 | closed | 接受：D0 澄清授权各步删对应基线行；静态 37→35、运行时 17→16，只减不增，门禁 5 例 OK | 无 | `tests/support/independent_path_probe.py`、`test_results/pg05/D2c/gate.log`、`review-gate.log` |
+| D-071 | D2d | `tests/support/independent_path_probe.py` 删 3 条静态 + 1 条运行时 `status_line` 基线行（范围外） | 范围偏差 | 低 | 否 | closed | 接受：D0 澄清授权各步删对应基线行；静态 35→32、运行时 16→15，只减不增，门禁 5 例 OK | 无 | `tests/support/independent_path_probe.py`、`test_results/pg05/D2d/gate.log`、`review-closure.log` |
 
 
 约定：

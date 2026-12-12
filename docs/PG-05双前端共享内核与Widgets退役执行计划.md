@@ -356,7 +356,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D2d 分离状态行适配器
 
-- [ ] 完成。预计一天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
+- [x] 完成。预计一天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/quick/status_line.py`、新增 `presentation/qt/quick/status_line_adapter.py`、`presentation/qt/status_panel.py`、`presentation/qt/quick/workspace.py`、`presentation/qt/main_window.py`、`tests/ui/test_status_realtime.py`、`tests/ui/test_main_window.py`。
 - **执行策略**为迁出 `StatusAdapter` 到 `quick/status_line_adapter.py`，`StatusPanel`、`StatusSlot`、`_StatusProxy` 等 QWidget 宿主留在各自原模块并显式引用适配器；迁移独立窗口与 Widgets 装配。

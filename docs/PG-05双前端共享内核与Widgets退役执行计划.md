@@ -342,7 +342,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D2c 分离结果选择适配器
 
-- [ ] 完成。预计半天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
+- [x] 完成。预计半天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/quick/stage_result_picker.py`、新增 `presentation/qt/quick/stage_result_picker_adapter.py`、`presentation/qt/quick/workspace.py`、`presentation/qt/main_window.py`、`tests/integration/test_stage_result_file_selection.py`。
 - **执行策略**为迁出 `PickerAdapter` 到 `quick/stage_result_picker_adapter.py`，Widgets 宿主显式引用该适配器；`StageResultPicker` QWidget 宿主留在原模块。

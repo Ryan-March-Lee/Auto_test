@@ -18,7 +18,7 @@ from ..stage_result_selection import (
 from ..workspace_state import WorkspaceRunState, mode_text
 from .history_session import HistorySession
 from .measurement_session import AmplifierSession, CableLossSession, DriverMappingSession
-from .stage_result_picker import PickerAdapter
+from .stage_result_picker_adapter import PickerAdapter
 from .stage_rail_adapter import StageRailAdapter, stage_rail_theme
 from .status_line import StatusAdapter
 from .workspace_progress_adapter import ProgressAdapter

@@ -602,6 +602,37 @@
 
 
 
+### D2c · 分离结果选择适配器
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`84255f0c4ae82b6a886df7afeeb0222c02e80c0c`（HEAD；审查范围为该提交到工作树；开始前工作树干净，执行与审查期间 HEAD 未变）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级；Qt 用例离屏。
+- 实际修改文件：
+  - 新增 `presentation/qt/quick/stage_result_picker_adapter.py`：原文迁入 `PickerAdapter` 及 `QObject`/`QUrl`/`Signal`/`Slot` 导入；不导入 `QuickHost`/`QWidget`。
+  - `presentation/qt/quick/stage_result_picker.py`：只保留 `StageResultPicker` QWidget 宿主与装配导入（`PickerAdapter` 改从适配器导入），删除迁出定义及随之无用的 `QObject`/`Slot` 导入；模块文档改为分工说明。
+  - `presentation/qt/quick/workspace.py`：机械改指 `from .stage_result_picker_adapter import PickerAdapter`。
+  - `tests/support/independent_path_probe.py`：删除 D0 基线中选择器相关 2 条静态行与 1 条运行时行（范围外，D0 澄清授权，见 D-070）。
+  - `presentation/qt/main_window.py`、`tests/integration/test_stage_result_file_selection.py`：在修改范围内但复核无需改动，未产生 diff。
+- 判据与结果：
+  - 命令判定：通过——计划指定 `tests.integration.test_stage_result_file_selection` 4 项 `OK`，改动前同为 4 项；选择协议接线 `tests.integration.test_independent_configuration_wizard` 54 项 `OK`，改动前同为 54 项；用例断言未改。
+  - 比对判定：AST 等价 `moved=1 stayed=1 added=0 failures=0`，2 项全部 `equal`，旧侧 2 个顶层定义 100% 分类、三侧均无函数内导入被忽略；迁移前后 verbose 输出 `unittest diff=0`（158/158 行）、`integration diff=0`（8/8 行），唯一每次运行生成的瞬时运行 id 归一化为 `<run-id>`，断言文本未改。
+  - 清单核对：独立路径门禁 5 项 `OK`；D0 基线选择器相关 2 条静态行与 1 条运行时行已删除（当前 35 静态 / 16 运行时）；`quick/workspace.py:21` 直接导入适配器。
+  - 命令原文、退出码与耗时见步骤证据。
+- 反证：
+  - 单一实现：`PickerAdapter` 在 `presentation/` 只有 1 处定义且在适配器；宿主与工作台同名绑定与适配器同一类对象，`workspace` 直接取适配器对象（`reproof.txt`）。
+  - 旧路径不可达：`quick.stage_result_picker` 不在独立进程 `sys.modules`，也不在模块级闭包；宿主零迁出定义（`closure.txt`、`ast.txt`）。
+  - 协议与状态：迁移后 `open`/`selectedFile`/`cancel` 与三个信号发射值同基线；调用后适配器实例无新增属性，不持有文件列表或路径副本；迟到选择的运行身份复核仍在 `workspace.py:179` 且本步无改动（`reproof.txt`）。
+  - 适配器直接导入只有 `PySide6.QtCore`，无 `QtWidgets`/`QtQuickWidgets`/`quick.host`（`direct_forbidden=[]`、`runtime_loaded_hosts=[]`、`transitive_QtWidgets=False`）。
+- 未授权决定：无。
+- 计划澄清/范围偏差：D-070（基线行删除，closed）；`main_window.py` 与 `tests/integration/test_stage_result_file_selection.py` 复核无需改动。
+- 判定：非阻断
+- 跨步债务：新增 open 0 条；本步负责的 open 清零 0/0。
+- 阻断解除条件：—
+- 剩余差异：
+  - D-060、D-063 仍 `open`，责任在 D7；本步不处置。
+  - `StageResultPicker` 宿主仍以装配导入绑定可再取 `PickerAdapter`，非对外导出承诺，随 H11 退役自然清零。
+- 证据位置：本行、`test_results/pg05/D2c/record.md`（命令原文与退出码）、`ast.txt`、`ast_compare.py`、`case-diff.txt`、`compare_cases.py`、`gate.log`、`gate-before.log`、`closure.txt`、`adapter_closure.py`、`reproof.txt`、`reproof.py`、`imports.txt`、`baseline-after.json`、`integration.log`、`integration-before.log`、`unittest-before.log`、`unittest-after.log`、`ui.log`；审查复跑 `test_results/pg05/D2c/review-*`；长期基线在 `tests/support/independent_path_probe.py`。
+
 ## 偏差台账
 
 | 编号 | 步骤 | 现象 | 类别 | 严重度 | 阻断 | 状态 | 处置/理由 | 影响后续步骤 | 证据 |
@@ -673,6 +704,7 @@
 | D-067 | D2a | `tests/support/independent_path_probe.py` 删 3 静态+1 运行时进度基线行（范围外） | 范围偏差 | 低 | 否 | closed | 接受：D0 澄清授权各步删对应基线行；静态 45→39、运行时 20→18，只减不增，门禁 5 例 OK | 无 | `tests/support/independent_path_probe.py`、`test_results/pg05/D2a/gate.log`、`reviewer-gate.log` |
 | D-068 | D2a | 计划证据落点 `test_results/pg05/D2a/integration.log` 未生成（初为 integration-before/after.log）；D2a 台账行与步骤证据待落盘 | 文档 | 低 | 否 | fixed | 已修：改动后判据日志落为 `integration.log`（UTF-8），`compare_cases.py` 改读该文件并复跑 `total_diff=0`；本文件写入 D2a 行、计划第 317 行已勾选 | 无 | `test_results/pg05/D2a/integration.log`、`case-diff.txt`、本文件 D2a 行、计划第 317 行 |
 | D-069 | D2b | `tests/support/independent_path_probe.py` 删 2 条静态 + 1 条运行时徽标基线行（范围外） | 范围偏差 | 低 | 否 | closed | 接受：D0 澄清授权各步删对应基线行；静态 39→37、运行时 18→17，只减不增，门禁 5 例 OK | 无 | `tests/support/independent_path_probe.py`、`test_results/pg05/D2b/gate.log`、`review-layer-ui.log` |
+| D-070 | D2c | `tests/support/independent_path_probe.py` 删 2 条静态 + 1 条运行时选择器基线行（范围外） | 范围偏差 | 低 | 否 | closed | 接受：D0 澄清授权各步删对应基线行；静态 37→35、运行时 17→16，只减不增，门禁 5 例 OK | 无 | `tests/support/independent_path_probe.py`、`test_results/pg05/D2c/gate.log`、`review-gate.log` |
 
 
 约定：

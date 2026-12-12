@@ -1,8 +1,9 @@
-"""Qt Quick file chooser for explicit measurement-stage result selection."""
+"""Qt Quick file chooser host for explicit measurement-stage result selection."""
 
-from PySide6.QtCore import QObject, QUrl, Signal, Slot
+from PySide6.QtCore import QUrl, Signal
 
 from .host import QuickHost
+from .stage_result_picker_adapter import PickerAdapter
 
 
 class StageResultPicker(QuickHost):
@@ -20,20 +21,3 @@ class StageResultPicker(QuickHost):
         root = self.rootObject()
         if root is not None:
             root.open(title, QUrl.fromLocalFile(str(directory)))
-
-
-class PickerAdapter(QObject):
-    selected = Signal(str)
-    selection_cancelled = Signal()
-    requested = Signal(str, QUrl)
-
-    def open(self, title, directory):
-        self.requested.emit(title, QUrl.fromLocalFile(str(directory)))
-
-    @Slot(QUrl)
-    def selectedFile(self, url):
-        self.selected.emit(url.toLocalFile())
-
-    @Slot()
-    def cancel(self):
-        self.selection_cancelled.emit()

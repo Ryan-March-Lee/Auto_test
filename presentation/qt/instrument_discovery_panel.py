@@ -119,11 +119,11 @@ from .animation_lifecycle import (
 )
 from .animation_overlay import AnimationOverlay, widget_rect_in
 from .card_assets import CardAsset, render_card_asset
-from .card_deal_animation import (
+from .card_deal_animation import CardDealAnimation
+from .card_deal_scene import (
     DEAL_FRONT_SOURCE_ASSET,
     DEAL_FRONT_SOURCE_SCREENSHOT,
     DIRECTION_RETURN,
-    CardDealAnimation,
     CardDealItem,
 )
 from .config_form_bindings import binding_device_key  # noqa: F401

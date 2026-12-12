@@ -33,7 +33,7 @@ from ..action_button import PILL_HEIGHT as _ACTION_PILL_HEIGHT
 from ..action_button import PILL_PADDING_X as _ACTION_PILL_PADDING_X
 from ..action_button import FILL_DURATION as _ACTION_FILL_DURATION
 from ..action_button import _POINT_SIZE as _ACTION_POINT_SIZE
-from ..card_deal_animation import (
+from ..card_deal_scene import (
     DEAL_ARC_LIFT,
     DEAL_FLY_MS,
     DEAL_SETTLE_MS,

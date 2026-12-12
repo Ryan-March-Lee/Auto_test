@@ -121,10 +121,8 @@ class CardDealFrameTests(unittest.TestCase):
         clip_rect: QRectF | None = None,
     ):
         """一块底板加一组纯色 item；``start`` 之后立刻停表，按给定时刻取帧。"""
-        from presentation.qt.card_deal_animation import (
-            CardDealAnimation,
-            CardDealItem,
-        )
+        from presentation.qt.card_deal_animation import CardDealAnimation
+        from presentation.qt.card_deal_scene import CardDealItem
 
         host = QWidget()
         host.resize(*host_size)

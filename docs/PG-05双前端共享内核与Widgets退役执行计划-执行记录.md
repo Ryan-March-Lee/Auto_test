@@ -103,6 +103,39 @@
 - 剩余差异：无本步阻断或剩余行为差异。B3 不新增兼容再导出债；B1/B2 既有文档与 H9b 台账项仍按原记录处理。
 - 证据位置：本行、`test_results/pg05/B3/ast.txt`、`ast_compare.py`、`render-hashes.txt`、`render-hashes-before.txt`、`render-hashes-after.txt`、`render_hashes.py`、`ui.log`、`unittest.log`、`integration.log`、`reproof.txt`、`reproof.py`、`split_module.py`；审查复跑 `test_results/pg05/B3/review_{notes.txt,unittest.log,ui.log,ast.log,reproof.log,integration.log}`。
 
+### B4 · 迁出发牌与收牌场景
+
+- 基线 commit：`bdfded1`（HEAD，审查范围为 HEAD → 工作树 diff；开始前工作树干净）。
+- 实际修改文件：
+  - 新增 `presentation/qt/card_deal_scene.py`：按原源码行段逐行切出时间轴常量（发牌/翻牌/收牌两段时长与间隔、帧间隔、弧线、起手缩放/角度、牌堆层数、阶段名、方向、正面前来源）、`_BACK_PARTICLE_PHASE_STEP`、投影常量、`CardDealItem`、`_ease_out_cubic`、`_render_shadow`、`_card_silhouette` 与 `DealScene`（608 行，未改一行被迁代码）；33 项迁出定义 AST 全部等价；只导入 QtCore/QtGui、`card_assets`、`photon_card`，不导入 QWidget，也不导入宿主模块。
+  - `presentation/qt/card_deal_animation.py`：只保留 `CardDealAnimation` QWidget 宿主（734 行，类体未改一行）；从 `card_deal_scene` 导入场景所需的 9 名（`CardDealItem`、`DealScene`、`DEAL_FRAME_MS`、`DEAL_PHASE_IDLE/FINISHED`、`DIRECTION_DEAL/RETURN`、`DEAL_FRONT_SOURCE_ASSET/SCREENSHOT`）；`__all__` 收敛为 `["CardDealAnimation"]`；模块文档补一句指向场景模块，其余宿主行为与说明未改。
+  - `presentation/qt/quick/card_paint_types.py`：`DEAL_FRAME_MS`、两个方向、`CardDealItem`、`DealScene` 改从 `..card_deal_scene` 导入；第 626 行文档引用同步。
+  - `presentation/qt/quick/theme.py`：12 个动效时长/弧线/缩放常量改从 `..card_deal_scene` 导入（数值与 `quick_theme` 输出未变）。
+  - `presentation/qt/instrument_discovery_panel.py`：`CardDealAnimation` 仍来自宿主，`CardDealItem`、`DIRECTION_RETURN`、两个正面前来源改从 `card_deal_scene` 导入（机械拆分，无语义变化）。
+  - 新增 `tests/ui/test_card_deal_scene.py`：14 个直接用例（场景模块 Qt-free 与“不导入宿主”的子进程门禁、发牌/收牌时长与阶段、绝对进度公式、进度不累计、`CardDealItem` 冻结、牌堆层数上限、裁剪外不画、已翻开的牌交回页面、空场景、确定性绘制与翻后正面、粒子相位错开与周期）。
+  - `tests/ui/test_card_deal_animation.py`、`tests/ui/test_card_deal_frames.py`：`CardDealItem` 与时间常量改从 `card_deal_scene` 导入，`CardDealAnimation` 仍来自宿主；断言、容差与用例数未变。
+  - `tests/ui/test_quick_theme.py`：parity 基准改读 `card_deal_scene`，用例名同步为 `test_card_deal_motion_matches_card_deal_scene`；断言与用例数未变。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_card_deal_scene tests.ui.test_card_deal_animation tests.ui.test_card_deal_frames -v` → 退出码 0，`Ran 20 tests ... OK`（场景 14、宿主 5、帧 1）；`& $python tools/run_tests.py --layer ui` → 退出码 0，编译检查、依赖锁核对与仓库门禁全部通过，`Ran 1779 tests ... OK`。
+  - 比对判定：`& $python test_results/pg05/B4/ast_compare.py` → 退出码 0，`moved=33 stayed=1 failures=0`，34 项全部 `equal`（旧/新 SHA-256 逐项相同）。`render_hashes.py` 记录发牌起点/中间/落定/翻牌中间/终点与收牌翻回、飞回中间/终点共 12 帧；`before.txt` 在改动前树上产出、`after.txt` 在改动后树上产出，逐行相同，12 张 PNG 字节相同。关闭动效：`finish()` 后 `phase=finished`、`elapsed=duration=1070`、`coloured_pixels=0`、`paint_frames` 6→6（未再多画一帧），即立即到达终态且无中间帧。
+  - 清单核对：`git grep -n "from .*card_deal_animation import" -- presentation/qt/quick` 退出码 1、0 行（`quick-imports.txt` 只剩 `..card_deal_scene` 导入与一处文档引用）；`imports.txt` 逐行列出仓库内剩余 6 处宿主导入（面板 1、测试 5，全部为 `CardDealAnimation`）。
+- 反证：
+  - `reproof.py` 38 项全 `ok`：9 个宿主仍需要的名字与场景模块是同一对象；24 个已迁常量/私有函数在宿主中 `hasattr` 为否（旧绑定不可达）；`git`/文件扫描只命中场景模块的 3 个定义与赋值（无第二份实现）；`quick` 对宿主导入为 0；子进程导入场景后 `sys.modules` 无 `PySide6.QtWidgets`、无宿主模块；AST 复跑 `failures=0`；关键帧 before/after 相同。
+  - 失败模式复核：①位姿仍按绝对 `elapsed` 计算（进度函数 AST 等价，`test_progress_does_not_accumulate_between_frames` 通过），打断/反向终态在 `CardDealAnimation` AST 等价下未变；②场景模块只导入 QtCore/QtGui 与两个共享模块，不含 `QWidget`、`QTimer`/宿主计时器。
+- 未授权决定：
+  1. `test_quick_theme.py` 的 parity 基准与用例名改指 `card_deal_scene`（D-010）。影响后续：theme 与场景常量的同源比对对象改为场景模块。
+  2. `card_deal_animation.__all__` 只保留 `CardDealAnimation`，被迁常量不再定义；宿主因自身使用而直接导入的 9 名仍以同名属性可达（同一对象、未入 `__all__`，属正常导入命名空间，不是兼容再导出）。影响后续：H9b 引用清理不得把这 9 个直接导入名当作再导出债；其余 24 个迁移名在宿主零绑定。
+  3. 证据脚本 `render_hashes.py` 从宿主命名空间取 `CardDealItem`（仅证据用，便于同一脚本在迁移前后运行）。影响后续：无，不得当作兼容接口。
+  4. 新增 14 条场景直接用例。影响后续：无。
+- 计划澄清/范围偏差：
+  - 计划澄清（审查要求补充）：先前“被迁常量不再从宿主可达”只对 24 个迁移名成立；`CardDealItem`、`DealScene`、`DEAL_FRAME_MS`、`DEAL_PHASE_IDLE/FINISHED`、`DIRECTION_DEAL/RETURN`、`DEAL_FRONT_SOURCE_ASSET/SCREENSHOT` 共 9 名因宿主直接导入而以同名属性可达（同一对象、未导出），已按此更正措辞，未降低门禁。
+  - 范围偏差：4 个范围外文件为直接消费者机械接入调整（D-010）；均无语义、断言、容差或用例数变化。范围内文件均有实际修改。
+  - 台账笔误：审查回传的 D-010 行把“严重度/阻断”两列写成“是/是”，与判定“非阻断”冲突；按判定更正为“低/否”，其余文字原文保留。
+- 判定：非阻断
+- 阻断解除条件：—
+- 剩余差异：证据脚本结尾的 `frames=11` 是计数笔误（实际 12 帧，含 `close-immediate`），不影响任何哈希或判据；脚本位于已忽略的 `test_results/pg05/B4/`，未改到生产代码。除此之外无本步剩余行为差异。
+- 证据位置：本行、`test_results/pg05/B4/ast.txt`、`ast_compare.py`、`keyframes/{before,after}.txt`、`keyframes/{before,after}/`、`ui.log`、`unittest.log`、`imports.txt`、`quick-imports.txt`、`reproof.txt`、`reproof.py`、`render_hashes.py`、`split_module.py`；审查复跑 `test_results/pg05/B4/review_{unittest,ui,ast_compare,render_after,reproof}.log`。
+
 ## 偏差台账
 
 | 编号 | 步骤 | 现象 | 类别 | 严重度 | 阻断 | 处置 | 影响后续步骤 | 证据 |
@@ -116,6 +149,7 @@
 | D-007 | B2 | `quick/PowerSupplyCard.qml:18` 同类注释漂移，D-004 仅登记了 `PowerConfigurationForm.qml:85` | 文档 | 低 | 否 | 登记，D-004 扩项，H 阶段同步 | H | `presentation/qt/quick/PowerSupplyCard.qml:18` |
 | D-008 | B2 | 工作树多出未跟踪 `tools/demo_video_compose.py`（执行提示词只登记了 `demo_video_capture.py`） | 范围观察 | 低 | 否 | 登记：演示视频剪辑工具，与 B2 无交集，未判越界 | 无 | `tools/demo_video_compose.py` 首行 docstring |
 | D-009 | B3 | 直接消费者机械接入调整涉及范围外 4 个生产文件与 11 个测试文件：`instrument_discovery_panel.py`、`rack_overview_page.py`、`scan_card.py`、`quick/rack_session.py`，以及设备发现接线、资产预算和 UI 测试若干 | 范围偏差 | 低 | 否 | 接受：仅拆分模型/控件导入或同步注释，无语义、断言、容差或用例数变化；独立审查通过 | 无 | `test_results/pg05/B3/review_notes.txt`、`reproof.txt` |
+| D-010 | B4 | 直接消费者机械接入调整：范围外 `presentation/qt/instrument_discovery_panel.py`、`tests/ui/test_card_deal_{animation,frames}.py`、`tests/ui/test_quick_theme.py`（用例名同步） | 范围偏差 | 低 | 否 | 接受：仅拆分/改指导入或同步用例名，断言、容差与用例数不变；独立审查通过 | 否 | `test_results/pg05/B4/review_unittest.log`、`review_ui.log`、`reproof.txt` |
 
 ## 待核实
 

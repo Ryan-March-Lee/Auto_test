@@ -142,7 +142,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### B4 迁出发牌与收牌场景
 
-- [ ] 完成。预计一天。依赖 B3。
+- [x] 完成。预计一天。依赖 B3。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/card_deal_animation.py`、新增 `presentation/qt/card_deal_scene.py`、`presentation/qt/quick/card_paint_types.py`、`presentation/qt/quick/theme.py`；新增 `tests/ui/test_card_deal_scene.py`，保留 `tests/ui/test_card_deal_animation.py`、`tests/ui/test_card_deal_frames.py`。
 - **执行策略**为将 `CardDealItem`、`DealScene` 和发牌、翻牌、收牌时间轴迁到 `card_deal_scene.py`，两个宿主共用场景；`card_deal_animation.py` 只保留 `CardDealAnimation` QWidget 宿主。

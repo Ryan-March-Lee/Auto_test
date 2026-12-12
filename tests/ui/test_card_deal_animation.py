@@ -78,10 +78,8 @@ class CardDealAnimationTests(unittest.TestCase):
         deck: QPointF | None = None,
     ):
         """一块透明底板 + 一组只读 item；计时器先停住，按给定时刻取进度。"""
-        from presentation.qt.card_deal_animation import (
-            CardDealAnimation,
-            CardDealItem,
-        )
+        from presentation.qt.card_deal_animation import CardDealAnimation
+        from presentation.qt.card_deal_scene import CardDealItem
 
         host = QWidget()
         host.resize(*host_size)
@@ -109,7 +107,7 @@ class CardDealAnimationTests(unittest.TestCase):
 
 
     def test_phases_are_named_dealing_settling_flipping(self):
-        from presentation.qt.card_deal_animation import (
+        from presentation.qt.card_deal_scene import (
             DEAL_FLY_MS,
             DEAL_SETTLE_MS,
             DEAL_STAGGER_MS,
@@ -168,10 +166,8 @@ class CardDealAnimationTests(unittest.TestCase):
 
     def test_start_refuses_to_replace_a_running_deal(self):
         """上一次还在播时不能再开一次：先 cancel/finish，否则页面收不到恢复信号。"""
-        from presentation.qt.card_deal_animation import (
-            CardDealAnimation,
-            CardDealItem,
-        )
+        from presentation.qt.card_deal_animation import CardDealAnimation
+        from presentation.qt.card_deal_scene import CardDealItem
 
         host = QWidget()
         host.resize(300, 300)
@@ -200,7 +196,8 @@ class CardDealAnimationTests(unittest.TestCase):
 
     def test_start_rejects_duplicate_indices(self):
         """``index`` 不能重复：否则翻开的牌会与页面上的卡片对不上。"""
-        from presentation.qt.card_deal_animation import CardDealAnimation, CardDealItem
+        from presentation.qt.card_deal_animation import CardDealAnimation
+        from presentation.qt.card_deal_scene import CardDealItem
 
         host = QWidget()
         host.resize(300, 300)

@@ -49,7 +49,7 @@ from PySide6.QtQml import qmlRegisterType
 from PySide6.QtQuick import QQuickPaintedItem
 
 from ..card_assets import CardAsset, render_card_asset, render_card_front
-from ..card_deal_animation import (
+from ..card_deal_scene import (
     DEAL_FRAME_MS,
     DIRECTION_DEAL,
     DIRECTION_RETURN,
@@ -623,7 +623,7 @@ class CardDealPainted(QQuickPaintedItem):
     """QML 里的发牌 / 收牌画面：与 Widgets 的 ``CardDealAnimation`` 同一份绘制。
 
     QML 侧只递两样东西：卡片事实（与卡片委托同源）和它们在覆盖层里的落点；牌背、
-    正面、弧线、翻面与粒子都交给 :class:`presentation.qt.card_deal_animation.DealScene`
+    正面、弧线、翻面与粒子都交给 :class:`presentation.qt.card_deal_scene.DealScene`
     画。时间轴由这个绘制项自己推进（16ms），翻到哪一张就发 ``cardRevealed(index)``，
     让 QML 把对应的真实卡片恢复显示；整段播完发 ``finished()``。
 

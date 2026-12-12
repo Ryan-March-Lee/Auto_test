@@ -3,7 +3,7 @@
 import unittest
 
 from presentation.qt import instrument_card_model, rack_overview_page, scan_card
-from presentation.qt import welcome_page, action_button, card_deal_animation
+from presentation.qt import welcome_page, action_button, card_deal_scene
 from presentation.qt import power_card, power_card_wall
 from presentation.qt.quick import theme as quick_theme_module
 from presentation.qt.quick.theme import DERIVED_KEY_SUFFIXES, quick_theme
@@ -110,17 +110,17 @@ class QuickThemeTests(unittest.TestCase):
         self.assertEqual(theme["motionActionFillMs"], action_button.FILL_DURATION)
         self.assertEqual(theme["motionActionLiftMs"], action_button.LIFT_DURATION)
 
-    def test_card_deal_motion_matches_card_deal_animation(self):
+    def test_card_deal_motion_matches_card_deal_scene(self):
         theme = self.theme()
         self.assertEqual(theme["motionDealFlyMs"],
-                         card_deal_animation.DEAL_FLY_MS)
+                         card_deal_scene.DEAL_FLY_MS)
         self.assertEqual(theme["motionDealStaggerMs"],
-                         card_deal_animation.DEAL_STAGGER_MS)
-        self.assertEqual(theme["motionFlipMs"], card_deal_animation.FLIP_MS)
+                         card_deal_scene.DEAL_STAGGER_MS)
+        self.assertEqual(theme["motionFlipMs"], card_deal_scene.FLIP_MS)
         self.assertEqual(theme["motionFlipStaggerMs"],
-                         card_deal_animation.FLIP_STAGGER_MS)
+                         card_deal_scene.FLIP_STAGGER_MS)
         self.assertEqual(theme["motionReturnFlyMs"],
-                         card_deal_animation.RETURN_FLY_MS)
+                         card_deal_scene.RETURN_FLY_MS)
 
     def test_rack_geometry_matches_rack_overview_page(self):
         theme = self.theme()

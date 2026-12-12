@@ -293,6 +293,47 @@
   - D-012 的 B8 部分（欢迎绘制定义迁出）已履行；`_POINT_SIZE` 残余归 B9（D-030）。
 - 证据位置：本行、`test_results/pg05/B8/ast.txt`、`ast_compare.py`、`baseline/welcome_page.py`、`keyframes/{before,after,before-run2}.txt`、`keyframes/{before,after}/`、`keyframes/compare.txt`、`keyframes/README.txt`、`render_hashes.py`、`compare_frames.py`、`ui.log`、`unittest.log`、`unittest-required.log`、`integration.log`、`imports.txt`、`quick-closure.txt`、`reproof.txt`、`reproof.py`、`split_welcome_page.py`；审查复跑 `review-{ast,unittest,ui,reproof}.txt/.log`、`review_baseline_render.py`/`review-baseline-render.txt`、`b5-criterion-grep.txt`。
 
+### B9 · 迁出动作按钮公共参数
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`8b85623c26de65f3717edbd6bb51968811c68a9b`（HEAD；审查范围为该提交到工作树）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级；无头绘制用 `QT_QPA_PLATFORM=offscreen`。
+- 实际修改文件：
+  - 新增 `presentation/qt/action_button_style.py`：从基线 `action_button.py` 按原行段迁入 11 个几何/动效常量（`PILL_HEIGHT` … `LIFT_DURATION`、`POINT_SIZE`）与 3 个辅助（`activation_curve`、`mix`、`with_alpha`）；只导入 `PySide6.QtCore`（`QEasingCurve`/`QPointF`）与 `PySide6.QtGui.QColor`，不导入 QtWidgets、不导入 `action_button`、不导入 `theme`；新增公开面 `__all__`（14 项）。
+  - `presentation/qt/action_button.py`：删除全部迁出常量与辅助，改为从 `action_button_style` 导入；4 处调用名同步（`_POINT_SIZE`→`POINT_SIZE`、`_activation_curve()`→`activation_curve()`、`_mix`→`mix`、`_with_alpha`→`with_alpha`）；`__all__` 与两个类的成员逐语句未变；顶层只剩 `AnimatedActionButton`、`OutlineActionButton`。
+  - `presentation/qt/quick/action_pill_item.py`：常量与辅助改从 `..action_button_style` 导入并改用公开名；docstring 补一句数值来源。
+  - `presentation/qt/quick/theme.py`：删去 6 条 `_ACTION_*` 私有别名导入，改为模块式 `from .. import action_button_style`，6 个主题键按属性取值（数值与键名未变）；模块 docstring 改指 `action_button_style`。
+  - 新增 `tests/ui/test_action_button_style.py`：10 个直接用例（子进程导入闭包无 QtWidgets/无宿主、宿主与 Quick 导入同一对象、公开面无私有名、主题 6 键同源、`mix` 通道混合与裁剪、`with_alpha` 透明度裁剪且不改入参、缓动曲线为参考 ease-out、按钮 `sizeHint` 仍按共用常量、QML 绘制项同一字号）。
+  - `tests/ui/test_action_button.py`、`tests/ui/test_quick_theme.py`：仅把常量/模块导入目标由 `action_button` 改为 `action_button_style`，断言、容差与用例数不变。
+  - `tests/ui/test_quick_action_pill.py`：经复核无需改动，保持原样。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_action_button_style tests.ui.test_action_button tests.ui.test_quick_action_pill -v` → 退出码 0，`Ran 15 tests ... OK`；`& $python tools/run_tests.py --layer ui` → 退出码 0，编译检查、依赖锁与仓库门禁全过，`Ran 1838 tests ... OK`（59.7s）；补充 `& $python tools/run_tests.py --layer integration` → 退出码 0，接线模块全部 `OK`。
+  - 比对判定（AST）：`& $python test_results/pg05/B9/ast_compare.py` → 退出码 0，`baseline=8b85623 moved=14 (constants=11 functions=3) stayed=2`，17 项 `equal`（含 2 个类的成员 23/13 项），`failures=0`；基线 17 个顶层名全部归类；规范化只忽略顶层 import、docstring 与位置，另把新侧 `POINT_SIZE`/`activation_curve`/`mix`/`with_alpha` 还原成旧名比较；审查者读取映射并独立复跑，`baseline/action_button.py` 与 `git show 8b85623:` 逐字节一致。
+  - 比对判定（渲染）：`render_hashes.py` 抓 10 种状态（普通可用/禁用、描边可用/禁用、悬停、半程填充+悬停、按下、焦点）× DPR 1/2 = 20 帧；改动前 `hashes/before.txt` 与 `hashes/before-run2.txt` 逐行相同（确定性）；`compare_frames.py` → `frames_before=20 frames_after=20 diff_lines=0 equal=True`；另以 `render_hashes.py --baseline` 从基线文件重放生成 `before-baseline.txt`，与 `before.txt` 逐行一致，证明执行前产物确为基线实现。
+  - 清单核对：`git grep -n "from .*action_button import" -- presentation/qt/quick` → 退出码 1、0 行（`quick-imports.txt`）；`git grep -nE "\b_POINT_SIZE\b|\b_mix\b|\b_with_alpha\b|\b_activation_curve\b" -- presentation/qt/quick` → 0 行；其余消费者见 `imports.txt`（Widgets 页面只取两个按钮类，测试分别取类或样式模块）。
+- 反证：`reproof.py` 17/17 `ok`：动作按钮 11 常量只在 `action_button_style.py` 顶层定义，宿主顶层无常量赋值，Quick 绘制面孔零定义；`action_button`/`action_pill_item` 与样式模块的 11 个令牌、`mix`/`with_alpha`/`activation_curve` 为同一对象且 `__module__` 为样式模块；样式模块子进程闭包 `PySide6.QtWidgets=[]`、`action_button=False`；`quick/theme` 闭包无 `action_button`；`mix` 28 组、`with_alpha` 35 组输入与基线逐值一致（含钳制与透明通道），缓动 7 个进度点一致，两个按钮 4 个文案的 `sizeHint` 与基线相同。失败模式复核：①私有辅助改名后混合结果不变（逐值比对 + 20 帧哈希零差异）；②`action_button.py` 不再进入 Quick 导入（grep 与闭包双证）。
+- 未授权决定：
+  1. 样式模块新增 `__all__`（14 项公开面），私有名不再存在；AST 脚本把它声明为唯一允许的新侧顶层定义。审查接受。影响后续：无。
+  2. `quick/theme.py` 用模块式导入而非逐名导入：欢迎按钮与动作按钮各有同名 `PILL_HEIGHT`/`FILL_DURATION`，逐名导入会与 `welcome_paint` 冲突，而计划又要求去掉 `_ACTION_*` 别名；模块属性取值同时满足两者。审查接受。影响后续：无。
+  3. 计划文本「宿主只保留两类」按严格解释执行，`_activation_curve` 一并迁出并公开为 `activation_curve`；缓动曲线逐点与基线一致。审查接受。影响后续：无。
+  4. 新测试用 `sys.executable` 起子进程做闭包探针（与 B5～B8 既有用例同法）。审查接受。影响后续：无。
+- 计划澄清/范围偏差：
+  - 计划澄清 #1：技术决定「`action_button.py` 只保留 `AnimatedActionButton`、`OutlineActionButton`」与执行策略「动效常量与共用辅助」并读，`_activation_curve`（缓动辅助）亦迁出并公开；宿主不再有模块级函数。
+  - 计划澄清 #2：改名清单 `_POINT_SIZE`→`POINT_SIZE`、`_mix`→`mix`、`_with_alpha`→`with_alpha`、`_activation_curve`→`activation_curve`；函数体/取值逐语句未变（AST 还原名后全等）。
+  - 范围偏差 #3：`tests/ui/test_quick_theme.py` 不在「修改范围」也未列入保留清单，仅把动作令牌比对目标改指 `action_button_style`（1 行导入 + 6 行断言），断言/容差/用例数不变；审查判为非阻断（D-036）。
+  - 范围偏差 #4：保留测试 `tests/ui/test_action_button.py` 的 3 处常量导入改指 `action_button_style`（D-037）。
+  - 文档 #5：`quick/action_pill_item.py`、`quick/theme.py` 的 docstring 同步指向样式模块；QML 注释（`ActionPill.qml:5`、`DeviceDiscovery.qml:23`）未改，登记 D-041。
+  - 证据方法 #6：PowerShell `*>` 重定向先落 UTF-16，日志统一转为 UTF-8（内容未改）；`hashes/before.txt` 同样转码，另由 `render_hashes.py --baseline` 的基线重放证明取值。审查指出 `reproof.txt` 中文标签因二次解码乱码、`integration.log` 仍 UTF-16（D-043），已以 `--out` 直写 UTF-8 重新生成 reproof、并把 integration.log 转 UTF-8。
+  - 观察 #7：`welcome_paint.py` 自带同名 `PILL_HEIGHT`/`FILL_DURATION`/`_with_alpha`（B8 欢迎按钮令牌，与动作按钮不同源），本步未扩大范围（D-040）；`quick/theme.py` 的 `PySide6.QtWidgets` 闭包在本步后仍非空，逐模块复核来源为既有 `scan_card` 宿主，D-028 原文「来自 action_button」归属有误，已在 D-039 更正。
+- 判定：非阻断
+- 阻断解除条件：—
+- 剩余差异：
+  - 宿主仍以导入绑定形式隐式可达 11 个常量与 3 个辅助（外部零消费者；测试已改指样式模块），随 H9b/H11 退役清零（D-034）。
+  - `quick/theme.py` 的 `PySide6.QtWidgets` 闭包仍经 `scan_card` 宿主带入（既有，属 F/H 注释与宿主退役范围），动作按钮来源已清零（D-039）。
+  - `welcome_paint` 的同名欢迎按钮令牌不合并（D-040）；QML 注释仍写 `action_button`（D-041）。
+  - D-012/D-030 的 `_POINT_SIZE` 残余已在本步清零（D-044）。
+- 证据位置：本行、`test_results/pg05/B9/ast.txt`、`ast_compare.py`、`baseline/action_button.py`、`hashes/{before,before-run2,before-baseline,after,compare}.txt`、`render_hashes.py`、`compare_frames.py`、`ui.log`、`unittest.log`、`integration.log`、`imports.txt`、`quick-imports.txt`、`residue.txt`、`reproof.txt`、`reproof.py`；审查复跑 `review-{unittest,ui}.log`、`review-ast.txt`、`review-hashes-{baseline,after}.txt`。
+
 ## 偏差台账
 
 | 编号 | 步骤 | 现象 | 类别 | 严重度 | 阻断 | 处置 | 影响后续步骤 | 证据 |
@@ -330,6 +371,17 @@
 | D-031 | B8 | `welcome_page` 以模块级导入绑定形式隐式再导出全部 38 个迁出符号（外部零消费者，与 `welcome_paint` 同一对象） | 未授权决定 | 低 | 否 | 登记：随 H7 删除 `welcome_page.py`（台账行 1145）自然清零；若 H7 保留宿主则按 H11 收口 | H7（或 H11） | 本文件 B8 行、`reproof.txt` |
 | D-032 | B8 | 范围外 `tests/ui/test_quick_theme.py` 欢迎令牌比对机械改指 `welcome_paint`（22 行） | 范围偏差 | 低 | 否 | 接受：断言、容差、用例数不变，审查判为非阻断 | 无 | 该文件、`review-unittest.log` |
 | D-033 | B8 | `presentation/qt/quick/Welcome.qml:43` 注释仍写 `welcome_page.paint_mode_button`（实际 `welcome_paint`） | 文档 | 低 | 否 | 已修：注释改指共享绘制模块，无行为变化 | 无 | `Welcome.qml:43`、`imports.txt` |
+| D-034 | B9 | 宿主 `action_button` 仍以导入绑定形式隐式可达 11 个常量与 3 个辅助（外部零消费者；测试已改指样式模块） | 未授权决定 | 低 | 否 | 登记：随 H9b/H11 退役宿主自然清零 | H9b、H11 | 本文件 B9 行、`reproof.txt`、`imports.txt` |
+| D-035 | B9 | 按「宿主只保留两类」严格解释，`_activation_curve` 一并迁出并公开为 `activation_curve` | 计划澄清 | 低 | 否 | 接受：AST 等价、缓动 7 点一致 | 无 | `ast.txt`、`reproof.txt` |
+| D-036 | B9 | 范围外 `tests/ui/test_quick_theme.py` 动作令牌比对改指 `action_button_style`（1 行导入 + 6 行断言） | 范围偏差 | 低 | 否 | 接受：断言/容差/用例数不变，审查判非阻断 | 无 | 该文件、`review-unittest.log` |
+| D-037 | B9 | 保留测试 `tests/ui/test_action_button.py` 3 处常量导入改指 `action_button_style` | 范围偏差 | 低 | 否 | 接受：仅导入目标，断言与用例数不变 | 无 | 该文件、`review-unittest.log` |
+| D-038 | B9 | `quick/theme.py` 改用模块式导入 `from .. import action_button_style`（去 `_ACTION_*` 别名，且与 `welcome_paint` 同名令牌冲突） | 未授权决定 | 低 | 否 | 接受：6 键取值同源、无别名 | 无 | `theme.py`、`review-ast.txt` |
+| D-039 | B9 | D-028/B8 记录称 `quick/theme` 的 QtWidgets 闭包来自 `action_button`；实测唯一来源为 `scan_card` 宿主，B9 后仍非空 | 计划澄清（更正） | 低 | 否 | 更正：动作按钮来源已在 B9 清零，残余 `scan_card` 归 F/H 注释与退役范围 | F、H | `reproof.txt`、审查逐模块闭包复核 |
+| D-040 | B9 | `welcome_paint` 自带同名 `PILL_HEIGHT`/`FILL_DURATION`/`_with_alpha`（欢迎按钮令牌，与动作按钮不同源） | 计划澄清 | 低 | 否 | 登记：不合并，避免改变欢迎按钮外观；B8 已独立成形 | 无 | `reproof.txt`、`ast.txt` |
+| D-041 | B9 | `presentation/qt/quick/ActionPill.qml:5`、`DeviceDiscovery.qml:23` 注释仍写动作按钮来自 `action_button` | 文档 | 低 | 否 | 登记：F/H 同步注释 | F、H | 上述行号 |
+| D-042 | B9 | 审查时执行记录尚无 B9 行、计划 B9 未勾选（计划证据落点首项） | 证据缺项 | 低 | 否 | 已修：本文件已写入 B9 步骤记录，计划已勾选（同 D-014/D-023/D-025/D-029 惯例） | 无 | 本文件 B9 行、计划 B9 复选框 |
+| D-043 | B9 | PowerShell `*>` 产出 UTF-16 日志，`reproof.txt` 中文标签二次解码乱码，`integration.log` 仍 UTF-16 | 证据质量 | 低 | 否 | 已修：reproof 以 `--out` 直写 UTF-8 重生成；integration.log 转 UTF-8；判定行 ASCII 不受影响，审查已独立复跑 | 无 | `reproof.txt`、`integration.log`、`review-*.log` |
+| D-044 | B9（D-012/D-030 续） | 动作按钮 `_POINT_SIZE` 私有名残余 | 计划澄清 | 低 | 否 | 已清零：`quick/theme.py` 与 `action_pill_item.py` 改取 `action_button_style.POINT_SIZE`；Quick 侧私有名 grep 为 0 | 无 | `reproof.txt`、`quick-imports.txt` |
 
 ## 待核实
 

@@ -18,7 +18,7 @@
   ``theme`` 的 ``MOTION_*`` 常量与各动效模块的时长，两个入口共用同一条时间轴。
 
 ``presentation.qt.device_cards``、``scan_card``、``scan_card_scene``、``welcome_paint``、
-``action_button`` 的可复用常量在这里直接引用；``rack_paint`` 与
+``action_button_style`` 的可复用常量在这里直接引用；``rack_paint`` 与
 ``power_card_paint`` 的尺寸是界面私有的（``_DESIGN_WIDTH`` 之类），因此在本模块里以同名值
 登记，并由 ``tests/ui/test_quick_theme.py`` 与 Widgets 侧逐项比对，任何一侧改动都会让比对失败。
 
@@ -27,12 +27,7 @@
 
 from __future__ import annotations
 
-from ..action_button import GLOW_MARGIN as _ACTION_GLOW_MARGIN
-from ..action_button import LIFT_DURATION as _ACTION_LIFT_DURATION
-from ..action_button import PILL_HEIGHT as _ACTION_PILL_HEIGHT
-from ..action_button import PILL_PADDING_X as _ACTION_PILL_PADDING_X
-from ..action_button import FILL_DURATION as _ACTION_FILL_DURATION
-from ..action_button import _POINT_SIZE as _ACTION_POINT_SIZE
+from .. import action_button_style
 from ..card_deal_scene import (
     DEAL_ARC_LIFT,
     DEAL_FLY_MS,
@@ -472,10 +467,10 @@ def quick_theme() -> dict:
         "welcomeShadowLayers": SHADOW_LAYERS,
         "welcomeShadowAlpha": SHADOW_ALPHA,
         # ---- 页面主操作胶囊按钮（发现页动作行） -----------------------------
-        "actionPillHeight": _ACTION_PILL_HEIGHT,
-        "actionPillPaddingX": _ACTION_PILL_PADDING_X,
-        "actionGlowMargin": _ACTION_GLOW_MARGIN,
-        "actionPointSize": _ACTION_POINT_SIZE,
-        "motionActionFillMs": _ACTION_FILL_DURATION,
-        "motionActionLiftMs": _ACTION_LIFT_DURATION,
+        "actionPillHeight": action_button_style.PILL_HEIGHT,
+        "actionPillPaddingX": action_button_style.PILL_PADDING_X,
+        "actionGlowMargin": action_button_style.GLOW_MARGIN,
+        "actionPointSize": action_button_style.POINT_SIZE,
+        "motionActionFillMs": action_button_style.FILL_DURATION,
+        "motionActionLiftMs": action_button_style.LIFT_DURATION,
     }

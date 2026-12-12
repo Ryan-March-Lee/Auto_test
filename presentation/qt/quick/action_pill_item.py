@@ -11,7 +11,8 @@ QML 侧原先用 ``Rectangle`` 拼这套外观，但 ``Rectangle`` 的 ``clip`` 
 属性只有状态（文字、可用、填充进度、上浮、按下、焦点、是否描边层级），画法与 Widgets
 逐项相同，两个入口因此逐像素一致。
 
-组件仍然只读主题令牌里的颜色，尺寸公式也与 ``action_button.sizeHint`` 同一条。
+组件仍然只读主题令牌里的颜色，尺寸公式也与 ``action_button.sizeHint`` 同一条；几何、
+时长与颜色辅助统一取自 :mod:`presentation.qt.action_button_style`。
 """
 
 from __future__ import annotations
@@ -21,18 +22,18 @@ from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, 
 from PySide6.QtQml import qmlRegisterType
 from PySide6.QtQuick import QQuickPaintedItem
 
-from ..action_button import (
+from ..action_button_style import (
     GLOW_MARGIN,
     LIFT_OFFSET,
     OUTLINE_WIDTH,
     PILL_HEIGHT,
     PILL_PADDING_X,
+    POINT_SIZE,
     PRESS_SCALE,
     RING_WIDTH_ACTIVE,
     RING_WIDTH_IDLE,
-    _POINT_SIZE,
-    _mix,
-    _with_alpha,
+    mix,
+    with_alpha,
 )
 from ..theme import FONT_FAMILIES, TOKENS
 
@@ -57,7 +58,7 @@ class ActionPillPainted(QQuickPaintedItem):
         self._outline = False
         self._font = QFont()
         self._font.setFamilies(list(FONT_FAMILIES))
-        self._font.setPointSizeF(_POINT_SIZE)
+        self._font.setPointSizeF(POINT_SIZE)
         self._font.setWeight(QFont.DemiBold)
         self.setAntialiasing(True)
         self.setOpaquePainting(False)
@@ -199,9 +200,9 @@ class ActionPillPainted(QQuickPaintedItem):
             width = RING_WIDTH_IDLE + (
                 RING_WIDTH_ACTIVE - RING_WIDTH_IDLE
             ) * self._fill
-            color = _mix(
-                _with_alpha(QColor(TOKENS["primary"]), 0.22),
-                _with_alpha(QColor(TOKENS["primary"]), 0.42),
+            color = mix(
+                with_alpha(QColor(TOKENS["primary"]), 0.22),
+                with_alpha(QColor(TOKENS["primary"]), 0.42),
                 self._fill,
             )
         else:

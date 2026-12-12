@@ -214,7 +214,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### B9 迁出动作按钮公共参数
 
-- [ ] 完成。预计半天。依赖 B8 的 `quick/theme.py` 合并顺序。
+- [x] 完成。预计半天。依赖 B8 的 `quick/theme.py` 合并顺序。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/action_button.py`、新增 `presentation/qt/action_button_style.py`、`presentation/qt/quick/action_pill_item.py`、`presentation/qt/quick/theme.py`；新增 `tests/ui/test_action_button_style.py`，保留 `tests/ui/test_action_button.py`、`tests/ui/test_quick_action_pill.py`。
 - **执行策略**为将几何、动效常量与共用颜色辅助（`_POINT_SIZE`、`_mix`、`_with_alpha` 等）放入 `action_button_style.py`，迁移跨模块私有名导入，公共辅助改为公开命名；按钮事件留在各自视图。

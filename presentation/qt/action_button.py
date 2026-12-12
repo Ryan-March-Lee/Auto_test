@@ -27,7 +27,6 @@ from __future__ import annotations
 from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
-    QPointF,
     QRectF,
     QSize,
     Qt,
@@ -44,51 +43,23 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QPushButton, QSizePolicy, QWidget
 
+from .action_button_style import (
+    FILL_DURATION,
+    GLOW_MARGIN,
+    LIFT_DURATION,
+    LIFT_OFFSET,
+    OUTLINE_WIDTH,
+    PILL_HEIGHT,
+    PILL_PADDING_X,
+    POINT_SIZE,
+    PRESS_SCALE,
+    RING_WIDTH_ACTIVE,
+    RING_WIDTH_IDLE,
+    activation_curve,
+    mix,
+    with_alpha,
+)
 from .theme import FONT_FAMILIES, TOKENS
-
-#: 胶囊本体与文字间距；控件四边另留 :data:`GLOW_MARGIN` 画光晕、上浮投影与按下缩放。
-PILL_HEIGHT = 30.0
-PILL_PADDING_X = 22.0
-
-#: 光晕最宽 5px，上浮 2px，按下缩放留一点余量：四边各留 8px 才不会被控件边界裁掉。
-GLOW_MARGIN = 8.0
-LIFT_OFFSET = 2.0
-PRESS_SCALE = 0.95
-
-#: 参考按钮的 2px 细边与 5px 光晕；可用状态在两者之间随填充进度过渡。
-RING_WIDTH_IDLE = 2.0
-RING_WIDTH_ACTIVE = 5.0
-
-#: 描边按钮（“全选”）的边框宽度：与主按钮静止时的外圈同宽，并排时轮廓一样粗。
-OUTLINE_WIDTH = 2.0
-
-#: 填充动画 0.8s，上浮 0.18s；参考按钮的 ``transition`` 是 0.6s / 0.8s，上浮是额外
-#: 要求的轻量反馈，不跟着走满 0.6s。
-FILL_DURATION = 800
-LIFT_DURATION = 180
-
-#: 按钮文字：主题正文略大半号、半粗，作为整页唯一的推进动作。
-_POINT_SIZE = 10.0
-
-
-def _activation_curve() -> QEasingCurve:
-    """参考按钮的 ``cubic-bezier(0.23, 1, 0.320, 1)``：起步快、收尾缓。"""
-    curve = QEasingCurve(QEasingCurve.Type.BezierSpline)
-    curve.addCubicBezierSegment(
-        QPointF(0.23, 1.0), QPointF(0.32, 1.0), QPointF(1.0, 1.0)
-    )
-    return curve
-
-
-def _mix(start: QColor, end: QColor, progress: float) -> QColor:
-    """两色之间按进度取值；透明通道一起过渡。"""
-    progress = max(0.0, min(1.0, progress))
-    return QColor(
-        round(start.red() + (end.red() - start.red()) * progress),
-        round(start.green() + (end.green() - start.green()) * progress),
-        round(start.blue() + (end.blue() - start.blue()) * progress),
-        round(start.alpha() + (end.alpha() - start.alpha()) * progress),
-    )
 
 
 class AnimatedActionButton(QPushButton):
@@ -106,7 +77,7 @@ class AnimatedActionButton(QPushButton):
 
         self._font = QFont()
         self._font.setFamilies(list(FONT_FAMILIES))
-        self._font.setPointSizeF(_POINT_SIZE)
+        self._font.setPointSizeF(POINT_SIZE)
         self._font.setWeight(QFont.DemiBold)
 
         #: 激活进度（圆形填充与外圈光晕）与上浮进度。
@@ -116,7 +87,7 @@ class AnimatedActionButton(QPushButton):
         self._focus_visible = False
 
         self._fill_animation = QVariantAnimation(self)
-        self._fill_animation.setEasingCurve(_activation_curve())
+        self._fill_animation.setEasingCurve(activation_curve())
         self._fill_animation.valueChanged.connect(self._set_fill)
 
         self._lift_animation = QVariantAnimation(self)
@@ -290,9 +261,9 @@ class AnimatedActionButton(QPushButton):
             width = RING_WIDTH_IDLE + (
                 RING_WIDTH_ACTIVE - RING_WIDTH_IDLE
             ) * self._fill
-            color = _mix(
-                _with_alpha(QColor(TOKENS["primary"]), 0.22),
-                _with_alpha(QColor(TOKENS["primary"]), 0.42),
+            color = mix(
+                with_alpha(QColor(TOKENS["primary"]), 0.22),
+                with_alpha(QColor(TOKENS["primary"]), 0.42),
                 self._fill,
             )
         else:
@@ -399,7 +370,7 @@ class OutlineActionButton(QPushButton):
 
         self._font = QFont()
         self._font.setFamilies(list(FONT_FAMILIES))
-        self._font.setPointSizeF(_POINT_SIZE)
+        self._font.setPointSizeF(POINT_SIZE)
         self._font.setWeight(QFont.DemiBold)
 
         #: 焦点框只在键盘走到这里时画。
@@ -516,13 +487,6 @@ class OutlineActionButton(QPushButton):
         painter.setPen(QPen(QColor(TOKENS["primary"]), 2.0))
         painter.setBrush(Qt.NoBrush)
         painter.drawRoundedRect(focus, focus.height() / 2.0, focus.height() / 2.0)
-
-
-def _with_alpha(color: QColor, ratio: float) -> QColor:
-    """同一颜色换个透明度：外圈光晕由主色派生。"""
-    faded = QColor(color)
-    faded.setAlpha(round(255 * max(0.0, min(1.0, ratio))))
-    return faded
 
 
 __all__ = ["AnimatedActionButton", "OutlineActionButton"]

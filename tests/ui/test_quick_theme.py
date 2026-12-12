@@ -3,7 +3,7 @@
 import unittest
 
 from presentation.qt import instrument_card_model, rack_paint, scan_card, scan_card_scene
-from presentation.qt import welcome_paint, action_button, card_deal_scene
+from presentation.qt import welcome_paint, action_button_style, card_deal_scene
 from presentation.qt import power_card, power_card_wall
 from presentation.qt.quick import theme as quick_theme_module
 from presentation.qt.quick.theme import DERIVED_KEY_SUFFIXES, quick_theme
@@ -100,15 +100,18 @@ class QuickThemeTests(unittest.TestCase):
 
     def test_action_button_geometry_matches_action_button_module(self):
         theme = self.theme()
-        self.assertAlmostEqual(theme["actionPillHeight"], action_button.PILL_HEIGHT)
+        self.assertAlmostEqual(theme["actionPillHeight"],
+                               action_button_style.PILL_HEIGHT)
         self.assertAlmostEqual(theme["actionPillPaddingX"],
-                               action_button.PILL_PADDING_X)
+                               action_button_style.PILL_PADDING_X)
         self.assertAlmostEqual(theme["actionGlowMargin"],
-                               action_button.GLOW_MARGIN)
+                               action_button_style.GLOW_MARGIN)
         self.assertAlmostEqual(theme["actionPointSize"],
-                               action_button._POINT_SIZE)
-        self.assertEqual(theme["motionActionFillMs"], action_button.FILL_DURATION)
-        self.assertEqual(theme["motionActionLiftMs"], action_button.LIFT_DURATION)
+                               action_button_style.POINT_SIZE)
+        self.assertEqual(theme["motionActionFillMs"],
+                         action_button_style.FILL_DURATION)
+        self.assertEqual(theme["motionActionLiftMs"],
+                         action_button_style.LIFT_DURATION)
 
     def test_card_deal_motion_matches_card_deal_scene(self):
         theme = self.theme()

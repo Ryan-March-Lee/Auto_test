@@ -45,7 +45,7 @@ def _leave(button):
 
 def _pill_pixel(button, x_ratio: float, y_ratio: float) -> QColor:
     """胶囊表面上某点的颜色；比例相对胶囊本体，跳过文字所在的中间区域。"""
-    from presentation.qt.action_button import GLOW_MARGIN, PILL_HEIGHT
+    from presentation.qt.action_button_style import GLOW_MARGIN, PILL_HEIGHT
 
     image = button.grab().toImage()
     scale = image.width() / button.width()
@@ -68,7 +68,7 @@ def _outline_button(*, enabled: bool):
 
 def _top_border_pixel(button) -> QColor:
     """胶囊上边框正中那一点的颜色；避开圆角与中间的文字。"""
-    from presentation.qt.action_button import GLOW_MARGIN, OUTLINE_WIDTH
+    from presentation.qt.action_button_style import GLOW_MARGIN, OUTLINE_WIDTH
 
     image = button.grab().toImage()
     scale_x = image.width() / button.width()

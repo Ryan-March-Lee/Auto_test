@@ -33,7 +33,7 @@ from ..realtime_page import format_latest_number
 from ..realtime_plot import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS, compression_target_bands
 from ..recovery_progress import RecoveryProgressWindow
 from ..stage_summary import frequency_headline
-from .measurement_controls import ControlAdapter
+from .measurement_controls_adapter import ControlAdapter
 from .plot import QuickPlot
 
 

@@ -669,6 +669,40 @@
   - `quick.status_line` 宿主仍以导入绑定可再取 `StatusAdapter`，非对外导出承诺，随 Widgets 宿主退役自然清零。
 - 证据位置：本行、`test_results/pg05/D2d/record.md`（命令原文与退出码）、`ast.txt`、`ast_compare.py`、`case-diff.txt`、`compare_cases.py`、`gate.log`、`closure.txt`、`adapter_closure.py`、`reproof.txt`、`reproof.py`、`imports.txt`、`baseline-after.log`、`baseline-after.json`、`ui.log`；审查复跑 `test_results/pg05/D2d/review-*`；长期基线在 `tests/support/independent_path_probe.py`。
 
+### D2e · 分离测量控制适配器
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`247741fbca9b47dcb9d7c808926b6abd8fbdccfc`（HEAD；审查范围为该提交到工作树；开始前工作树干净，执行与审查期间 HEAD 未变）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级；Qt 用例离屏。
+- 实际修改文件：
+  - 新增 `presentation/qt/quick/measurement_controls_adapter.py`：原文迁入 `_STATUS_TEXT`、`ControlAdapter` 及 `QObject`/`Property`/`Signal`/`Slot`、`MeasurementStatus` 导入；不导入 `QuickHost`，运行时不加载 `QtWidgets`。
+  - `presentation/qt/quick/measurement_controls.py`：只保留 `QuickMeasurementControls` 宿主与 `_QuickActionProxy`，`ControlAdapter` 改从适配器导入；删除迁出定义及随之无用的 `QObject`/`Property`/`Signal`/`Slot`/`MeasurementStatus` 导入；模块文档改为分工说明。
+  - `presentation/qt/quick/measurement_session.py`：机械改指 `from .measurement_controls_adapter import ControlAdapter`。
+  - `tests/support/independent_path_probe.py`：删除 D0 基线中测量控制相关 2 条静态行与 1 条运行时行（范围外，D0 澄清授权，见 D-072）。
+  - `presentation/qt/cable_loss_page.py`、`presentation/qt/driver_mapping_page.py`、`presentation/qt/amplifier_page.py`、`tests/ui/test_measurement_controls.py`：在修改范围内但复核无需改动，未产生 diff（三页经宿主 `.adapter` 消费同一适配器，直接导入会成未使用导入；改测试会改变断言面）。
+- 判据与结果：
+  - 命令判定：通过——计划指定四模块 131 项 `OK`，改动前同为 131 项；`tools/run_tests.py --layer ui` 退出码 0，编译检查、依赖锁与仓库门禁全过，`Ran 1884 tests ... OK`。
+  - 比对判定：AST 等价 `moved=2 stayed=2 added=0 failures=0`，4 项全部 `equal`，旧侧 4 个顶层定义 100% 分类、三侧均无函数内导入被忽略；迁移前后 verbose 输出 `diff=0`（143/143 行，仅归一化运行耗时）。
+  - 清单核对：独立路径门禁 5 项 `OK`；D0 测量控制相关 2 条静态行与 1 条运行时行已删除（静态 32→30 / 运行时 15→14）；`quick/measurement_session.py:36` 直接导入适配器；适配器子进程闭包 `direct_forbidden=[]`、`runtime_forbidden=[]`。三页直接导入项按计划冲突解释（D-073）。
+  - 命令原文、退出码与耗时见步骤证据。
+- 反证：
+  - 单一实现：`ControlAdapter` 与 `_STATUS_TEXT` 在 `presentation/` 各只有 1 处定义且在适配器；宿主与 `measurement_session` 的导入绑定与适配器同一对象（`reproof.txt`）。
+  - 旧路径不可达：`quick.measurement_controls` 不在独立进程 `sys.modules`，也不在模块级闭包；适配器闭包不含 `quick.host`/`QtWidgets`（`closure.txt`、`reproof.txt`）。
+  - 实例不分叉：两个适配器实例各持 `_state`，一侧 `publish` 不改另一侧；按钮可用性、状态文案与确认文案与迁移前一致。
+- 未授权决定：无。宿主 docstring 改写为分工说明、迁移后无用导入移除属搬移附带；无新增分支、默认值、参数或测试调整。
+- 计划澄清/范围偏差：
+  - 计划冲突 #1：清单核对原文「三个 Widgets 页直接导入适配器」与源码不符；三页只 `from .quick.measurement_controls import QuickMeasurementControls` 并经 `self.quick_controls.adapter` 使用同一适配器，全仓 `ControlAdapter` 仅宿主与 `measurement_session` 引用。按保守原则只迁出并改指 `measurement_session`（D-073，审查接受）。
+  - 范围偏差 #2：`tests/support/independent_path_probe.py` 删基线行（D-072），D0 计划澄清预先授权。
+  - 文档 #3：审查发现 `reproof.py` 的闭包适配器项初版未计入 `failures`，已修并复跑 `failures=0`（D-075）。
+- 判定：非阻断
+- 跨步债务：新增 open 0 条；本步负责的 open 清零 0/0。
+- 阻断解除条件：—
+- 剩余差异：
+  - D-060、D-063 仍 `open`，责任在 D7；本步不处置。
+  - `presentation/qt/cable_loss_page.py`、`driver_mapping_page.py`、`amplifier_page.py` 与 `tests/ui/test_measurement_controls.py` 在修改范围内但复核无需改动，未产生 diff。
+  - 宿主 `measurement_controls.py` 仍以导入绑定可再取 `ControlAdapter`，非对外导出承诺，随 Widgets 宿主退役自然清零。
+- 证据位置：本行、`test_results/pg05/D2e/record.md`（命令原文与退出码）、`ast.txt`、`ast_compare.py`、`case-diff.txt`、`compare_cases.py`、`gate.log`、`closure.txt`、`adapter_closure.py`、`reproof.txt`、`reproof.py`、`imports.txt`、`baseline-after.log`、`baseline-after.json`、`ui.log`；审查复跑 `test_results/pg05/D2e/reviewer-*`；长期基线在 `tests/support/independent_path_probe.py`。
+
 ## 偏差台账
 
 | 编号 | 步骤 | 现象 | 类别 | 严重度 | 阻断 | 状态 | 处置/理由 | 影响后续步骤 | 证据 |
@@ -742,6 +776,10 @@
 | D-069 | D2b | `tests/support/independent_path_probe.py` 删 2 条静态 + 1 条运行时徽标基线行（范围外） | 范围偏差 | 低 | 否 | closed | 接受：D0 澄清授权各步删对应基线行；静态 39→37、运行时 18→17，只减不增，门禁 5 例 OK | 无 | `tests/support/independent_path_probe.py`、`test_results/pg05/D2b/gate.log`、`review-layer-ui.log` |
 | D-070 | D2c | `tests/support/independent_path_probe.py` 删 2 条静态 + 1 条运行时选择器基线行（范围外） | 范围偏差 | 低 | 否 | closed | 接受：D0 澄清授权各步删对应基线行；静态 37→35、运行时 17→16，只减不增，门禁 5 例 OK | 无 | `tests/support/independent_path_probe.py`、`test_results/pg05/D2c/gate.log`、`review-gate.log` |
 | D-071 | D2d | `tests/support/independent_path_probe.py` 删 3 条静态 + 1 条运行时 `status_line` 基线行（范围外） | 范围偏差 | 低 | 否 | closed | 接受：D0 澄清授权各步删对应基线行；静态 35→32、运行时 16→15，只减不增，门禁 5 例 OK | 无 | `tests/support/independent_path_probe.py`、`test_results/pg05/D2d/gate.log`、`review-closure.log` |
+| D-072 | D2e | `tests/support/independent_path_probe.py` 删 2 条静态 + 1 条运行时测量控制基线行（范围外） | 范围偏差 | 低 | 否 | closed | 接受：D0 澄清授权各步删对应基线行；静态 32→30、运行时 15→14，只减不增，门禁 5 例 OK | 无 | `tests/support/independent_path_probe.py`、`baseline-after.log`、`reviewer-gate.log` |
+| D-073 | D2e | 清单核对「三个 Widgets 页直接导入适配器」与源码不符：三页经宿主 `.adapter` 消费同一实例 | 计划冲突 | 低 | 否 | closed | 接受：保持不变量与最小范围，仅 `measurement_session` 直接导入；计划文本应修订为「三页经宿主消费」 | 无 | `cable_loss_page.py:362`、`driver_mapping_page.py:214`、`amplifier_page.py:211`、`imports.txt` |
+| D-074 | D2e | 审查时主台账无 D2e 行、计划第 373 行未勾选、证据落点首项缺失 | 文档 | 低 | 否 | fixed | 已修：本文件写入 D2e 行、计划第 373 行已勾选 | 无 | 本文件 D2e 行、计划第 373 行 |
+| D-075 | D2e | `reproof.py` 的 `independent_closure_has_adapter` 结果初版未计入 `failures` | 文档 | 低 | 否 | fixed | 已修：缺口计入 `failures` 后复跑 `failures=0`；审查独立复跑结论不变 | 无 | `reproof.py`、`reproof.txt`、`reviewer-ast.txt` |
 
 
 约定：

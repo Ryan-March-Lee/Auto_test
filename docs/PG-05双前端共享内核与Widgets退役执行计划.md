@@ -370,7 +370,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D2e 分离测量控制适配器
 
-- [ ] 完成。预计一天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
+- [x] 完成。预计一天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/quick/measurement_controls.py`、新增 `presentation/qt/quick/measurement_controls_adapter.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/cable_loss_page.py`、`presentation/qt/driver_mapping_page.py`、`presentation/qt/amplifier_page.py`、`tests/ui/test_measurement_controls.py`。
 - **执行策略**为迁出 `ControlAdapter`、状态文案映射到 `quick/measurement_controls_adapter.py`，`QuickMeasurementControls`、`_QuickActionProxy` 留在原模块；Quick 会话与三个 Widgets 测量页改为直接导入适配器。

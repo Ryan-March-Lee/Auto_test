@@ -266,22 +266,10 @@ BASELINE_ROWS: tuple[BaselineRow, ...] = (
         symbols=('QQuickWidget',),
     ),
     BaselineRow(
-        "presentation.qt.quick.measurement_controls",
-        "presentation.qt.quick.host",
-        "D2e",
-        symbols=('QuickHost',),
-    ),
-    BaselineRow(
         "presentation.qt.quick.measurement_session",
         "presentation.qt.pages",
         "D6",
         symbols=('PageControllerBindingMixin',),
-    ),
-    BaselineRow(
-        "presentation.qt.quick.measurement_session",
-        "presentation.qt.quick.measurement_controls",
-        "D2e",
-        symbols=('ControlAdapter',),
     ),
     BaselineRow(
         "presentation.qt.quick.measurement_session",
@@ -411,7 +399,6 @@ RUNTIME_BASELINE: tuple[RuntimeRow, ...] = (
     RuntimeRow("presentation.qt.frequency_filmstrip", "D4"),
     RuntimeRow("presentation.qt.pages", "D6"),
     RuntimeRow("presentation.qt.quick.host", "D5"),
-    RuntimeRow("presentation.qt.quick.measurement_controls", "D2e"),
     RuntimeRow("presentation.qt.quick.plot", "D5"),
     RuntimeRow("presentation.qt.quick.snapshot", "D2f"),
     RuntimeRow("presentation.qt.quick.wiring_confirmation", "D3"),

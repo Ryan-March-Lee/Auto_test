@@ -51,11 +51,11 @@ class QuickSnapshotImportTests(unittest.TestCase):
     def test_quick_snapshot_does_not_import_the_widgets_dialog_for_formatting(self):
         targets = import_targets(
             ast.parse(
-                (ROOT / "presentation" / "qt" / "quick" / "snapshot.py").read_text(
+                (ROOT / "presentation" / "qt" / "quick" / "snapshot_adapters.py").read_text(
                     encoding="utf-8-sig"
                 )
             ),
-            "presentation.qt.quick.snapshot",
+            "presentation.qt.quick.snapshot_adapters",
         )
 
         self.assertIn("presentation.qt.snapshot_display", targets)

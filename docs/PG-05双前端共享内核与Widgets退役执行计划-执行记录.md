@@ -703,6 +703,42 @@
   - 宿主 `measurement_controls.py` 仍以导入绑定可再取 `ControlAdapter`，非对外导出承诺，随 Widgets 宿主退役自然清零。
 - 证据位置：本行、`test_results/pg05/D2e/record.md`（命令原文与退出码）、`ast.txt`、`ast_compare.py`、`case-diff.txt`、`compare_cases.py`、`gate.log`、`closure.txt`、`adapter_closure.py`、`reproof.txt`、`reproof.py`、`imports.txt`、`baseline-after.log`、`baseline-after.json`、`ui.log`；审查复跑 `test_results/pg05/D2e/reviewer-*`；长期基线在 `tests/support/independent_path_probe.py`。
 
+### D2f · 分离配置快照适配器
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`1ee258e5d7d62d3207e0479de444299013251cbf`（HEAD；审查范围为该提交到工作树；开始前工作树干净，执行与审查期间 HEAD 未变）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级；Qt 用例离屏。
+- 实际修改文件：
+  - 新增 `presentation/qt/quick/snapshot_adapters.py`：原文迁入 `SnapshotList`、`SnapshotName` 及 `QObject`/`Property`/`Signal`/`Slot`、`..snapshot_display.format_saved_at` 导入；不导入 `QDialog`/`QWidget`/`QuickHost`/`TOKENS`。
+  - `presentation/qt/quick/snapshot.py`：只保留 `_SnapshotDialog`、`SnapshotPicker`、`request_name` 与装配导入（`SnapshotList`/`SnapshotName` 改从适配器导入）；删除迁出定义及随之无用的 `QObject`/`Property`/`Signal`/`Slot`/`format_saved_at` 导入；模块 docstring 改为分工说明。
+  - `presentation/qt/quick/configuration_window.py`：机械改指 `from .snapshot_adapters import SnapshotList, SnapshotName`。
+  - `tests/support/independent_path_probe.py`：删除 D0 基线中 D2f 的 3 条静态行（`configuration_window -> quick.snapshot`、`quick.snapshot -> PySide6.QtWidgets`、`quick.snapshot -> quick.host`）与 1 条运行时行（范围外，D0 澄清授权，见 D-076）。
+  - `tests/ui/test_snapshot_display.py`：`QuickSnapshotImportTests` 的被测文件/模块名机械改指 `snapshot_adapters`（范围外，见 D-077）。
+  - `presentation/qt/configuration_snapshot_actions.py`、`tests/ui/test_configuration_snapshot_dialog.py`、`tests/ui/test_quick_restyle_forms.py`：在修改范围内但复核无需改动，未产生 diff。
+- 判据与结果：
+  - 命令判定：通过——计划指定 UI 两模块 6 项 `OK`（`test_quick_restyle_forms` 含 0 用例，D-080），改动前同为 6 项；`tools/run_tests.py --layer integration` 退出码 0，编译检查、依赖锁、仓库门禁与 28 个接线模块全部 `OK`，UI 1884 项 `OK`（审查实测约 426 s）。
+  - 比对判定：AST 等价 `moved=2 stayed=3 added=0 failures=0`，5 项全部 `equal`，旧侧 5 个顶层定义 100% 分类、三侧均无函数内导入被忽略；迁移前后 verbose 输出 `diff=0`（UI 18/18 行、快照往返接线 35/35 行，仅归一化运行耗时与 PowerShell stderr 包装噪声）。
+  - 清单核对：独立路径门禁 5 项 `OK`；D0 快照相关 3 条静态行与 1 条运行时行已删除（静态 30→27 / 运行时 14→13）；独立静态闭包含 `snapshot_adapters`、不含 `quick/snapshot`；子进程导入适配器后 `QtWidgets`/`QtQuickWidgets`/`quick.host` 未加载且无 `_SnapshotDialog`。
+  - 命令原文、退出码与耗时见步骤证据。
+- 反证：
+  - 单一实现：`SnapshotList`/`SnapshotName` 在 `presentation/` 各只有 1 处定义且在适配器；宿主、`configuration_window` 的导入绑定与适配器同一对象，无第二份实现（`reproof.txt`）。
+  - 旧路径不可达：`quick.snapshot` 不在独立路径静态闭包，导入适配器的子进程 `sys.modules` 中亦无该宿主；宿主零迁出定义（独立闭包与运行时由 `reproof.py` 复跑）。
+  - 格式不分叉：适配器 `format_saved_at` 与 A2 的 `presentation.qt.snapshot_display.format_saved_at` 为同一对象，`format_saved_at` 全仓仅一处定义；列表时间显示与内置模板文案同基线。
+  - 协议与状态：适配器实例各自持有快照字典与消息，`refresh` 代次键、空态、选择、取消、迟到键与命名提交行为与迁移前一致（`reproof.txt`）。
+- 未授权决定：D-078（宿主导入绑定可达，非对外导出）。
+- 计划澄清/范围偏差：
+  - 范围偏差：`tests/support/independent_path_probe.py` 删 D2f 基线行（D-076，D0 澄清预先授权）；`tests/ui/test_snapshot_display.py` 机械改指适配器（D-077，断言语义与用例数不变）。
+  - 计划冲突：计划判据点名的 `tests/ui/test_quick_restyle_forms` 只含表单桩类、unittest 计 0 用例；实际快照行为覆盖由 `test_quick_configuration_wizard` 14 项与 reproof 行为项承担，文件未改、基线一致（D-080）。
+  - 其余范围内的三个文件复核无需改动，未产生 diff。
+- 判定：非阻断
+- 跨步债务：新增 open 0 条；本步负责的 open 清零 0/0（D-079 本步 fixed）。
+- 阻断解除条件：—
+- 剩余差异：
+  - 宿主 `quick/snapshot.py` 仍以导入绑定可再取 `SnapshotList`/`SnapshotName`（D-078，非对外导出，H11 删宿主即消失）。
+  - D-060、D-063 仍 `open`，责任在 D7；本步不处置。
+  - `test_results/pg05/D2f/record.md` 审查时缺失，落盘时已补写（D-079）。
+- 证据位置：本行、`test_results/pg05/D2f/record.md`（命令原文与退出码）、`ast.txt`、`ast_compare.py`、`case-diff-ui.txt`、`case-diff-integration.txt`、`compare_cases.py`、`gate-before.log`、`gate.log`、`baseline-after.log`、`reproof.txt`、`reproof.py`、`unittest-before.log`、`unittest.log`、`integration-snapshot-before.log`、`integration-snapshot.log`、`integration.log`、`snapshot-display.log`；长期基线在 `tests/support/independent_path_probe.py`。
+
 ## 偏差台账
 
 | 编号 | 步骤 | 现象 | 类别 | 严重度 | 阻断 | 状态 | 处置/理由 | 影响后续步骤 | 证据 |
@@ -780,6 +816,11 @@
 | D-073 | D2e | 清单核对「三个 Widgets 页直接导入适配器」与源码不符：三页经宿主 `.adapter` 消费同一实例 | 计划冲突 | 低 | 否 | closed | 接受：保持不变量与最小范围，仅 `measurement_session` 直接导入；计划文本应修订为「三页经宿主消费」 | 无 | `cable_loss_page.py:362`、`driver_mapping_page.py:214`、`amplifier_page.py:211`、`imports.txt` |
 | D-074 | D2e | 审查时主台账无 D2e 行、计划第 373 行未勾选、证据落点首项缺失 | 文档 | 低 | 否 | fixed | 已修：本文件写入 D2e 行、计划第 373 行已勾选 | 无 | 本文件 D2e 行、计划第 373 行 |
 | D-075 | D2e | `reproof.py` 的 `independent_closure_has_adapter` 结果初版未计入 `failures` | 文档 | 低 | 否 | fixed | 已修：缺口计入 `failures` 后复跑 `failures=0`；审查独立复跑结论不变 | 无 | `reproof.py`、`reproof.txt`、`reviewer-ast.txt` |
+| D-076 | D2f | `tests/support/independent_path_probe.py` 删除 D0 基线 3 条快照静态行 + 1 条运行时行（范围外） | 范围偏差 | 低 | 否 | closed | 理由：D0 计划澄清预先授权每步删除对应基线行；静态 30→27、运行时 14→13，门禁 5 项 OK | 无 | `tests/support/independent_path_probe.py`、`test_results/pg05/D2f/gate.log`、`baseline-after.log` |
+| D-077 | D2f | `tests/ui/test_snapshot_display.py` `QuickSnapshotImportTests` 被测文件/模块名改指 `snapshot_adapters`（范围外） | 范围偏差 | 低 | 否 | closed | 理由：A2 格式消费者随搬移改指，`assertIn/assertNotIn` 语义与用例数不变，7 项 OK | 无 | `tests/ui/test_snapshot_display.py`、`test_results/pg05/D2f/snapshot-display.log` |
+| D-078 | D2f | 宿主 `quick/snapshot.py` 经导入绑定仍可取 `SnapshotList`/`SnapshotName` | 未授权决定 | 低 | 否 | closed | 理由：`SnapshotPicker`/`request_name` 自身使用、同一对象、无 `__all__` 导出、外部零消费者；H11 删宿主即消失，无需后续动作 | 无 | `test_results/pg05/D2f/reproof.txt`（`host_same_*`/`single_definition`）、全仓 grep |
+| D-079 | D2f | 审查时证据目录缺 `record.md`，基线/运行时/命令原文与退出码仅散落日志 | 文档 | 低 | 否 | fixed | 已修：落盘补写 `test_results/pg05/D2f/record.md`，含基线与运行时、不变量落地、命令与退出码、证据清单 | 无 | `test_results/pg05/D2f/record.md` |
+| D-080 | D2f | 判据点名的 `tests/ui/test_quick_restyle_forms` 只含表单桩类，unittest 计 0 用例；实际执行仅快照对话框 6 项 | 计划冲突 | 低 | 否 | closed | 理由：文件与基线 `1ee258e` 内容一致、本步未改；快照列表/刷新/选择/命名/配置往返由 `tests/integration/test_quick_configuration_wizard` 14 项与 reproof 行为项覆盖，门禁未降 | 无 | `test_results/pg05/D2f/unittest.log`、`integration-snapshot.log`、`reproof.txt` |
 
 
 约定：

@@ -384,7 +384,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D2f 分离配置快照适配器
 
-- [ ] 完成。预计一天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
+- [x] 完成。预计一天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/quick/snapshot.py`、新增 `presentation/qt/quick/snapshot_adapters.py`、`presentation/qt/quick/configuration_window.py`、`presentation/qt/configuration_snapshot_actions.py`、`tests/ui/test_configuration_snapshot_dialog.py`、`tests/ui/test_quick_restyle_forms.py`。
 - **执行策略**为迁出 `SnapshotList`、`SnapshotName` 到 `quick/snapshot_adapters.py`，保留 `_SnapshotDialog`、`SnapshotPicker`、`request_name()` 作为 Widgets 宿主；A2 的 `format_saved_at()` 继续由适配器消费。

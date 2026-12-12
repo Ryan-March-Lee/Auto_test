@@ -27,7 +27,7 @@ from .application_window import load_application_window
 from .discovery_session import DiscoverySession
 from .power_edit_session import PowerEditSession
 from .rack_session import RackSession
-from .snapshot import SnapshotList, SnapshotName
+from .snapshot_adapters import SnapshotList, SnapshotName
 from .test_edit_session import TestEditSession
 from .theme import quick_theme
 from .welcome import WelcomeBinding

@@ -22,7 +22,7 @@ from .stage_result_picker import PickerAdapter
 from .stage_rail_adapter import StageRailAdapter, stage_rail_theme
 from .status_line import StatusAdapter
 from .workspace_progress_adapter import ProgressAdapter
-from .workspace_status import BadgeAdapter
+from .workspace_status_adapter import BadgeAdapter
 from .wiring import Wiring
 
 

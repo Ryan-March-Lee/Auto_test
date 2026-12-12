@@ -387,21 +387,9 @@ BASELINE_ROWS: tuple[BaselineRow, ...] = (
     ),
     BaselineRow(
         "presentation.qt.quick.workspace",
-        "presentation.qt.quick.workspace_status",
-        "D2b",
-        symbols=('BadgeAdapter',),
-    ),
-    BaselineRow(
-        "presentation.qt.quick.workspace",
         "presentation.qt.stage_result_selection",
         "D7",
         symbols=('backfill_simulated_calibration', 'load_amplifier_cable_loss', 'load_amplifier_driver_mapping', 'load_cable_loss_result', 'load_driver_mapping_cable_loss'),
-    ),
-    BaselineRow(
-        "presentation.qt.quick.workspace_status",
-        "presentation.qt.quick.host",
-        "D2b",
-        symbols=('QuickHost',),
     ),
     BaselineRow(
         "presentation.qt.readout_surface",
@@ -459,7 +447,6 @@ RUNTIME_BASELINE: tuple[RuntimeRow, ...] = (
     RuntimeRow("presentation.qt.quick.stage_result_picker", "D2c"),
     RuntimeRow("presentation.qt.quick.status_line", "D2d"),
     RuntimeRow("presentation.qt.quick.wiring_confirmation", "D3"),
-    RuntimeRow("presentation.qt.quick.workspace_status", "D2b"),
     RuntimeRow("presentation.qt.readout_surface", "D3b"),
     RuntimeRow("presentation.qt.realtime_plot", "D4"),
     RuntimeRow("presentation.qt.scan_card", "D7"),

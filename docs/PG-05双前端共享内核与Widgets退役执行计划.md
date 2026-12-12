@@ -328,7 +328,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D2b 分离模式徽标适配器
 
-- [ ] 完成。预计半天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
+- [x] 完成。预计半天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/quick/workspace_status.py`、新增 `presentation/qt/quick/workspace_status_adapter.py`、`presentation/qt/quick/workspace.py`、`tests/ui/test_status_realtime.py`。
 - **执行策略**为迁出 `BadgeAdapter` 到 `quick/workspace_status_adapter.py`，迁移两端引用；`WorkspaceStatusBadge` QWidget 宿主留在原模块。

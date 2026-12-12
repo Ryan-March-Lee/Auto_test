@@ -569,6 +569,37 @@
   - D-060、D-063 仍 `open`，责任在 D7；本步不处置。
 - 证据位置：本行、`test_results/pg05/D2a/record.md`（命令原文与退出码）、`ast.txt`、`ast_compare.py`、`case-diff.txt`、`compare_cases.py`、`gate.log`、`gate-before.log`、`closure.txt`、`adapter_closure.py`、`reproof.txt`、`reproof.py`、`imports.txt`、`baseline-after.json`、`integration.log`、`integration-before.log`、`unittest-before.log`、`unittest-after.log`、`ui.log`；审查复跑 `test_results/pg05/D2a/reviewer-*`；长期基线在 `tests/support/independent_path_probe.py`。
 
+### D2b · 分离模式徽标适配器
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`6b2cd6c06d40a769da380910defe1188d0190ceb`（HEAD；审查范围为该提交到工作树；开始前工作树干净，执行与审查期间 HEAD 未变）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级；Qt 用例离屏。
+- 实际修改文件：
+  - 新增 `presentation/qt/quick/workspace_status_adapter.py`：迁入 `BadgeAdapter` 及其 `QObject`/`Property`/`Signal` 与 `TOKENS` 导入；不导入 `QuickHost`/`QWidget`，不调用也不重写 `mode_text()`。
+  - `presentation/qt/quick/workspace_status.py`：只保留 `WorkspaceStatusBadge` QWidget 宿主与装配导入（`BadgeAdapter` 改从适配器导入），删除迁出定义及随之无用的 `QObject`/`Property`/`Signal` 导入；模块文档改为分工说明。
+  - `presentation/qt/quick/workspace.py`：机械改指 `from .workspace_status_adapter import BadgeAdapter`。
+  - `tests/support/independent_path_probe.py`：删除 D0 基线中徽标相关 2 条静态行与 1 条运行时行（范围外，D0 澄清授权，见 D-069）。
+  - `tests/ui/test_status_realtime.py`：经复核无需改动，按计划允许保持不变。
+- 判据与结果：
+  - 命令判定：通过——`tests.ui.test_status_realtime` 15 项 `OK`（判据指定命令）；补充 UI 徽标/驱放/模式用例 70 项 `OK`，改动前基线同为 70 项；仿真运行接线 9 项 `OK`，改动前同为 9 项；用例断言未改。
+  - 比对判定：AST 等价 `moved=1 stayed=1 added=0 failures=0`，2 项全部 `equal`，旧侧 2 个顶层定义 100% 分类、三侧均无函数内导入被忽略；迁移前后 verbose 输出 `unittest diff=0`、`integration diff=0`。
+  - 清单核对：独立路径门禁 5 项 `OK`；D0 基线徽标相关 2 条静态行与 1 条运行时行已删除（当前 37 静态 / 17 运行时）；`quick/workspace.py:25` 直接导入适配器。
+  - 命令原文、退出码与耗时见步骤证据。
+- 反证：
+  - 单一实现：`BadgeAdapter` 在 `presentation/` 只有 1 处定义且在适配器；宿主与工作台同名绑定与适配器同一对象，`workspace` 直接取适配器对象（`reproof.txt`）。
+  - 旧路径不可达：`quick.workspace_status` 不在独立进程 `sys.modules`，也不在模块级闭包；宿主零迁出定义（`closure.txt`、`ast.txt`）。
+  - 文案不分叉：`mode_text` 仍只有 `workspace_state.py:74` 一份，适配器无模式字面量；两实例文案 `[无驱放测试, 有驱放测试]` 互不覆盖且等于 `mode_text()` 输出（`reproof.txt`）。
+  - 适配器直接导入无 `QtWidgets`/`QtQuickWidgets`/`quick.host`（`direct_forbidden=[]`），运行时不加载宿主模块。
+- 未授权决定：无。宿主保留构造所需的 `BadgeAdapter` 导入绑定属装配（非对外再导出承诺）；两个模块 docstring 改写为分工说明。
+- 计划澄清/范围偏差：D-069（基线行删除，closed）。
+- 判定：非阻断
+- 跨步债务：新增 open 0 条；本步负责的 open 清零 0/0。
+- 阻断解除条件：—
+- 剩余差异：
+  - D-060、D-063 仍 `open`，责任在 D7；本步不处置。
+  - `tests/ui/test_status_realtime.py` 在修改范围内但复核无需改动，未产生 diff。
+- 证据位置：本行、`test_results/pg05/D2b/record.md`（命令原文与退出码）、`ast.txt`、`ast_compare.py`、`case-diff.txt`、`compare_cases.py`、`gate.log`、`gate-before.log`、`closure.txt`、`adapter_closure.py`、`reproof.txt`、`reproof.py`、`imports.txt`、`baseline-after.json`、`integration.log`、`integration-before.log`、`unittest-before.log`、`unittest-after.log`、`unittest-required.log`、`ui.log`；审查复跑 `test_results/pg05/D2b/review-*`；长期基线在 `tests/support/independent_path_probe.py`。
+
 
 
 ## 偏差台账
@@ -641,6 +672,7 @@
 | D-066 | D1 | 宿主 `stage_rail.py` 新增 `__all__ = ["QuickStageRail"]`，计划技术决定未点名 | 未授权决定 | 低 | 否 | closed | 接受：仅收窄 star 导出、无星号消费者、无第二实现，AST 校验其值 | 无 | `test_results/pg05/D1/ast.txt`、`reproof.txt` |
 | D-067 | D2a | `tests/support/independent_path_probe.py` 删 3 静态+1 运行时进度基线行（范围外） | 范围偏差 | 低 | 否 | closed | 接受：D0 澄清授权各步删对应基线行；静态 45→39、运行时 20→18，只减不增，门禁 5 例 OK | 无 | `tests/support/independent_path_probe.py`、`test_results/pg05/D2a/gate.log`、`reviewer-gate.log` |
 | D-068 | D2a | 计划证据落点 `test_results/pg05/D2a/integration.log` 未生成（初为 integration-before/after.log）；D2a 台账行与步骤证据待落盘 | 文档 | 低 | 否 | fixed | 已修：改动后判据日志落为 `integration.log`（UTF-8），`compare_cases.py` 改读该文件并复跑 `total_diff=0`；本文件写入 D2a 行、计划第 317 行已勾选 | 无 | `test_results/pg05/D2a/integration.log`、`case-diff.txt`、本文件 D2a 行、计划第 317 行 |
+| D-069 | D2b | `tests/support/independent_path_probe.py` 删 2 条静态 + 1 条运行时徽标基线行（范围外） | 范围偏差 | 低 | 否 | closed | 接受：D0 澄清授权各步删对应基线行；静态 39→37、运行时 18→17，只减不增，门禁 5 例 OK | 无 | `tests/support/independent_path_probe.py`、`test_results/pg05/D2b/gate.log`、`review-layer-ui.log` |
 
 
 约定：

@@ -158,7 +158,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### B5 迁出扫描卡面与等待时间轴
 
-- [ ] 完成。预计一天。依赖 B4 的 `quick/card_paint_types.py` 合并顺序。
+- [x] 完成。预计一天。依赖 B4 的 `quick/card_paint_types.py` 合并顺序。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/scan_card.py`、新增 `presentation/qt/scan_card_scene.py`、`presentation/qt/quick/card_paint_types.py`、`presentation/qt/quick/theme.py`、`presentation/qt/quick/discovery_session.py`；新增 `tests/ui/test_scan_card_scene.py`，保留 `tests/ui/test_scan_card.py`、`tests/ui/test_quick_wait_deck.py`。
 - **执行策略**为将等待周期、位姿、卡面、halo 与 sprite 绘制迁到 `scan_card_scene.py`，公开实际被跨模块消费的函数；`scan_card.py` 只保留 `ScanPromptCard`、`ScanWaitStack`、`_CardBackdrop` 等宿主。

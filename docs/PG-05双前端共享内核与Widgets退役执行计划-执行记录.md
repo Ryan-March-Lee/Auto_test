@@ -136,6 +136,53 @@
 - 剩余差异：证据脚本结尾的 `frames=11` 是计数笔误（实际 12 帧，含 `close-immediate`），不影响任何哈希或判据；脚本位于已忽略的 `test_results/pg05/B4/`，未改到生产代码。除此之外无本步剩余行为差异。
 - 证据位置：本行、`test_results/pg05/B4/ast.txt`、`ast_compare.py`、`keyframes/{before,after}.txt`、`keyframes/{before,after}/`、`ui.log`、`unittest.log`、`imports.txt`、`quick-imports.txt`、`reproof.txt`、`reproof.py`、`render_hashes.py`、`split_module.py`；审查复跑 `test_results/pg05/B4/review_{unittest,ui,ast_compare,render_after,reproof}.log`。
 
+### B5 · 迁出扫描卡面与等待时间轴
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`0437e52`（HEAD；审查范围为该提交到工作树）。本步开始时 HEAD 为 `e26f0d3`，执行期间另一会话提交了 docs-only `0437e52`（仅修订计划的审查预算与 AST 规则），代码未变；AST 比对基线固定为 `e26f0d3`（不可变代码基线）。开始前工作树干净。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级。
+- 实际修改文件：
+  - 新增 `presentation/qt/scan_card_scene.py`：按原源码行段逐行迁入 photon 短名别名、`CARD_EDGE_WIDTH`、全部 `WAIT_*`/`_WAIT_*`、卡面文案与配色、环境动效常量、`_ease_in_out_cubic`、`_CardPose`、`wait_open_amounts_at`、`wait_poses_at`、字体/文字路径/标题 halo、`paint_scan_card` 与全部绘制辅助、`paint_card_back`、`_render_card_back`/`_render_card_shadow`/`_render_wait_sprite`/`_render_wait_sprites`；只导入 QtCore/QtGui、`photon_card`、`theme`，不导入 QWidget、也不导入宿主。新增 8 个公开别名（`CardPose`、`CYBER_PERIOD_MS`、`SHADOW_LAYERS`、`WAIT_SPRITE_PAD`、`paint_card_particles`、`render_card_face`、`render_title_halo`、`render_wait_sprites`），均指向已迁出的私有实现（同一对象）。
+  - `presentation/qt/scan_card.py`：只保留 `_CardBackdrop`、`ScanPromptCard`、`ScanWaitStack` 及宿主自有 token（`SCAN_CARD_HEADROOM`、`BACKDROP_MARGIN_*`、`HOVER_*`、`_FRAME_MS`、`_DISABLED_OPACITY`、`_hover_curve`）；宿主以 `as` 别名从场景导入类体需要的公开名，三个类体 AST 逐字节不变；`_BLACK`/`_PARTICLE_PERIOD_MS` 改为从 `photon_card` 同名导入；`__all__` 收敛为宿主与宿主自有常量，删除迁出名的再导出。
+  - `presentation/qt/quick/card_paint_types.py`：改从 `..scan_card_scene` 导入公开名（`paint_scan_card`、`wait_poses_at`、`render_wait_sprites`、`render_card_face`、`render_title_halo`、`WAIT_SPRITE_PAD`、`SHADOW_LAYERS`、`paint_card_particles` 等），`PARTICLE_PERIOD_MS` 直接取自 `..photon_card`；Quick 不再导入任何 `scan_card` 私有名；文档引用同步到场景模块。
+  - `presentation/qt/quick/theme.py`：`CARD_EDGE_WIDTH` 与全部 WAIT 常量改指 `..scan_card_scene`；`BACKDROP_MARGIN_*`、`HOVER_DURATION`、`SCAN_CARD_HEADROOM` 仍取自宿主；文档引用补 `scan_card_scene`。
+  - `presentation/qt/quick/discovery_session.py`：`WAIT_CYCLE_MS` 改指 `..scan_card_scene`。
+  - `presentation/qt/instrument_discovery_panel.py`、`tests/ui/test_quick_theme.py`、`tests/ui/test_connection_page_port.py`：直接消费者机械导入调整（`WAIT_STACK_HEIGHT`、`CARD_EDGE_WIDTH`、WAIT 常量改指场景模块），无语义、断言、容差或用例数变化（D-015）。
+  - `tests/ui/test_quick_wait_deck.py`：`scan_card` 改指 `scan_card_scene`，用例名与断言不变。
+  - 新增 `tests/ui/test_scan_card_scene.py`：12 个直接用例（子进程导入闭包、公开别名同一对象、等待周期/摊开/对称/捻牌/取模、卡面与 halo 确定性、卡面相位、牌堆 sprite 数量与留白、牌背确定性）。
+  - `tests/ui/test_scan_card.py`：经复核无需改动。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_scan_card_scene tests.ui.test_scan_card tests.ui.test_quick_wait_deck -v` → 退出码 0，`Ran 22 tests ... OK`；`& $python tools/run_tests.py --layer ui` → 退出码 0，编译检查、依赖锁与仓库门禁全过，`Ran 1792 tests ... OK`；补充 `& $python tools/run_tests.py --layer integration` → 退出码 0，28 个接线模块 `OK`。
+  - 比对判定：`& $python test_results/pg05/B5/ast_compare.py` → 退出码 0，`moved=71 stayed=11 replaced_imports=2 aliases=8 failures=0`，82 行 `equal`、0 `diff`；旧侧 85 个顶层名恰好 71+11+2+1（`__all__`）全部分类；规范化只剔除顶层 import 与模块 docstring，函数内导入未忽略。审查者独立复跑与 `ast.txt` 逐行一致，并以基线模块重放渲染。
+  - 比对判定（关键帧）：`render_hashes.py` 记录扫描卡面 5 帧与等待牌堆 10 帧（含 `finish_cycle` 收拢终态），15/15 尺寸与 SHA-256 在 `keyframes/before.txt` 与 `after.txt` 逐行相同；`before` 在 `e26f0d3` 临时 worktree 内以同一脚本产出，审查者另以基线模块独立重放 15/15 相同。
+  - 清单核对：`git grep -nE "_render_wait_sprites|_POINT_SIZE|_draw_pixmap" -- presentation/qt/quick` 共 6 行：`_render_wait_sprites` 0 行；`_POINT_SIZE` 属 B8 目标、`_draw_pixmap` 属 B6 目标（`rack_overview_page` 导入），均已登记（D-012）。
+- 反证：
+  - 单一实现：`reproof.py` 18 个宿主别名与场景目标 `is` 同对象，`host_redefinitions=0`，`WAIT_CYCLE_MS =` 全仓仅 `scan_card_scene.py:141` 一处；`_render_wait_sprites` 等 7 个私有名在 Quick 均为 absent。
+  - 旧路径不可达（宿主定义）：71 个迁出名在 `scan_card.py` 顶层零定义，仅类体需要的名字以导入绑定存在；`_BLACK`/`_PARTICLE_PERIOD_MS` 为 `photon_card` 同名对象。
+  - 导入闭包：子进程导入 `scan_card_scene` 后 `sys.modules` 不含 `PySide6.QtWidgets`，也不含 `presentation.qt.scan_card`。
+  - 失败模式复核：①`WAIT_CYCLE_MS` 未分叉——定义唯一，宿主/theme/card_paint_types/discovery_session 读同一对象；②Quick 未导入私有名。
+- 未授权决定：
+  1. 场景新增 8 个公开别名作为跨模块消费面（审查接受）。影响后续：B6/B7 直接消费这些公开名，不再经宿主。
+  2. 宿主以 `as` 别名导入场景公开名以冻结类体 AST（审查接受）。影响后续：无。
+  3. 宿主类 docstring 仍引用已迁出的 `_render_wait_sprite`/`_render_card_back` 等私有名（为保持类体 AST 一致未改），属文档漂移（D-013，F/H 同步）。
+  4. 新增直接测试以确定性/几何断言为主（审查接受）。影响后续：无。
+- 计划澄清/范围偏差：
+  - 计划澄清 #1：3 个直接消费者为机械导入调整，断言、容差与用例数不变（D-015）。
+  - 计划澄清 #2：`scan_card.__all__` 收敛并删除迁出名的再导出；全仓 Python 消费者已改指场景，但 `tools/manual_acceptance.py:665/808/863` 与 `tools/capture_discovery_interaction.py:30` 仍经宿主导入绑定取 `WAIT_CYCLE_MS`/`_PARTICLE_PERIOD_MS`（当前同一对象、可用），审查要求补登记到 D7（D-011）。
+  - 计划澄清 #3：宿主类体 AST 冻结，接受。
+  - 计划澄清 #4：`_BLACK`/`_PARTICLE_PERIOD_MS` 改由 `photon_card` 同名导入，AST 脚本显式分类为 `replaced_imports`，接受。
+  - 证据方法说明：首次 `before` 抓帧未停控件计时器，2 帧受漂移影响；随后固定脚本（停 `_frame_timer` 与 hover 动画、钉住相位）在基线 worktree 重跑 before、当前树重跑 after，15/15 相同。修正的是证据可复现性，未改判据或容差。
+  - QML 注释漂移：`quick/ScanPromptCard.qml`、`quick/DeviceDiscovery.qml` 仍写 `scan_card.paint_scan_card`/`wait_poses_at`，登记 D-013，F/H 同步。
+  - 长期证据位置：`ast_compare.py`/`render_hashes.py` 绑定本步基线与本步文件，属步骤内证据（与 B1～B4 同性质）；长期视觉基线仍在版本化的 `docs/qml-widget-baseline/phase-1-discovery/`。
+  - 清单核对模式中的 `_POINT_SIZE`/`_draw_pixmap` 为前序步骤遗留（D-012），非本步新增。
+- 判定：非阻断
+- 阻断解除条件：—
+- 剩余差异：
+  - `tools/manual_acceptance.py`、`tools/capture_discovery_interaction.py` 仍从宿主取 `WAIT_CYCLE_MS`/`_PARTICLE_PERIOD_MS`（同一对象，D-011，D7 收口）。
+  - 宿主类 docstring 与两处 QML 注释仍指向已迁出符号（D-013，F/H 同步）。
+  - 清单核对 grep 仍命中 B6 的 `_draw_pixmap` 与 B8 的 `_POINT_SIZE`，非本步范围（D-012）。
+- 证据位置：本行、`test_results/pg05/B5/ast.txt`、`ast_compare.py`、`keyframes/{before,after}.txt`、`keyframes/{before,after}/`、`keyframes/README.txt`、`ui.log`、`unittest.log`、`integration.log`、`imports.txt`、`quick-imports.txt`、`import-diff.txt`、`import_diff.py`、`reproof.txt`、`reproof.py`、`render_hashes.py`、`split_module.py`；审查复跑 `test_results/pg05/B5/review-{unittest.txt,ui.log,ast.txt,reproof.txt,baseline-render.txt,render.txt}` 与 `review_probe.py`。长期视觉基线：`docs/qml-widget-baseline/phase-1-discovery/`。
+
 ## 偏差台账
 
 | 编号 | 步骤 | 现象 | 类别 | 严重度 | 阻断 | 处置 | 影响后续步骤 | 证据 |
@@ -150,6 +197,11 @@
 | D-008 | B2 | 工作树多出未跟踪 `tools/demo_video_compose.py`（执行提示词只登记了 `demo_video_capture.py`） | 范围观察 | 低 | 否 | 登记：演示视频剪辑工具，与 B2 无交集，未判越界 | 无 | `tools/demo_video_compose.py` 首行 docstring |
 | D-009 | B3 | 直接消费者机械接入调整涉及范围外 4 个生产文件与 11 个测试文件：`instrument_discovery_panel.py`、`rack_overview_page.py`、`scan_card.py`、`quick/rack_session.py`，以及设备发现接线、资产预算和 UI 测试若干 | 范围偏差 | 低 | 否 | 接受：仅拆分模型/控件导入或同步注释，无语义、断言、容差或用例数变化；独立审查通过 | 无 | `test_results/pg05/B3/review_notes.txt`、`reproof.txt` |
 | D-010 | B4 | 直接消费者机械接入调整：范围外 `presentation/qt/instrument_discovery_panel.py`、`tests/ui/test_card_deal_{animation,frames}.py`、`tests/ui/test_quick_theme.py`（用例名同步） | 范围偏差 | 低 | 否 | 接受：仅拆分/改指导入或同步用例名，断言、容差与用例数不变；独立审查通过 | 否 | `test_results/pg05/B4/review_unittest.log`、`review_ui.log`、`reproof.txt` |
+| D-011 | B5 | `tools/manual_acceptance.py:665/808/863` 与 `tools/capture_discovery_interaction.py:30` 仍经 `scan_card` 导入绑定取 `WAIT_CYCLE_MS`/`_PARTICLE_PERIOD_MS`（当前同一对象、可用） | 残留消费点 | 低 | 否 | 登记：D7 收口时逐项改指 `scan_card_scene`/`photon_card` | D7 | `test_results/pg05/B5/imports.txt`、审查回传 |
+| D-012 | B5 | 清单核对 grep 仍命中前序步骤遗留的 `_POINT_SIZE`（B8）与 `_draw_pixmap`（B6）；`_render_wait_sprites` 命中 0 | 计划澄清 | 低 | 否 | 登记：由 B6/B8 各自迁出，不在本步扩大范围 | B6、B8 | `test_results/pg05/B5/quick-imports.txt`、审查回传 |
+| D-013 | B5 | 宿主类 docstring 仍引用已迁出的 `_render_wait_sprite`/`_render_card_back` 等私有名（为保类体 AST 一致未改）；`quick/ScanPromptCard.qml`、`quick/DeviceDiscovery.qml` 注释仍写 `scan_card.paint_scan_card`/`wait_poses_at` | 文档 | 低 | 否 | 登记：F/H 阶段同步注释与引用 | F、H | `presentation/qt/scan_card.py`、`presentation/qt/quick/ScanPromptCard.qml`、`presentation/qt/quick/DeviceDiscovery.qml` |
+| D-014 | B5 | 审查回传时执行记录尚无 B5 行，与本步声明的证据落点不符 | 证据缺项 | 低 | 否 | 已修：本文件已写入 B5 步骤记录 | 无 | `test_results/pg05/B5/`、本文件 B5 行 |
+| D-015 | B5 | 直接消费者机械导入调整涉及范围外 3 个文件：`instrument_discovery_panel.py`、`tests/ui/test_quick_theme.py`、`tests/ui/test_connection_page_port.py` | 范围偏差 | 低 | 否 | 接受：仅改指导入来源，无语义、断言、容差或用例数变化；独立审查通过 | 无 | `test_results/pg05/B5/imports.txt`、`review-ast.txt` |
 
 ## 待核实
 

@@ -17,10 +17,10 @@
 - 动效时长（``motionStageMs`` / ``motionBreathMs`` / ``motionDealFlyMs`` …）：取
   ``theme`` 的 ``MOTION_*`` 常量与各动效模块的时长，两个入口共用同一条时间轴。
 
-``presentation.qt.device_cards``、``scan_card``、``welcome_page``、``action_button``
-的可复用常量在这里直接引用；``rack_overview_page`` 与 ``power_card_paint`` 的尺寸是
-界面私有的（``_DESIGN_WIDTH`` 之类），因此在本模块里以同名值登记，并由
-``tests/ui/test_quick_theme.py`` 与 Widgets 侧逐项比对，任何一侧改动都会让比对失败。
+``presentation.qt.device_cards``、``scan_card``、``scan_card_scene``、``welcome_page``、
+``action_button`` 的可复用常量在这里直接引用；``rack_overview_page`` 与
+``power_card_paint`` 的尺寸是界面私有的（``_DESIGN_WIDTH`` 之类），因此在本模块里以同名值
+登记，并由 ``tests/ui/test_quick_theme.py`` 与 Widgets 侧逐项比对，任何一侧改动都会让比对失败。
 
 组件只读 ``theme.<名字>``，不再写第二套数字，也不再做 ``parseFloat`` 字符串换算。
 """
@@ -69,9 +69,12 @@ from ..power_card_model import (
 from ..scan_card import (
     BACKDROP_MARGIN_X,
     BACKDROP_MARGIN_Y,
-    CARD_EDGE_WIDTH,
     HOVER_DURATION,
     SCAN_CARD_HEADROOM,
+)
+from ..scan_card_scene import (
+    CARD_EDGE_WIDTH,
+    WAIT_CYCLE_MS,
     WAIT_FAN_MS,
     WAIT_FAN_PIVOT,
     WAIT_FAN_STAGGER_MS,
@@ -84,7 +87,6 @@ from ..scan_card import (
     WAIT_STACK_CARDS,
     WAIT_STACK_HEIGHT,
     WAIT_STACK_WIDTH,
-    WAIT_CYCLE_MS,
 )
 from ..theme import (
     CARD_RADIUS,

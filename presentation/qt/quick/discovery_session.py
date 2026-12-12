@@ -10,7 +10,7 @@ from ..instrument_discovery_panel import (
     card_model, card_status_text, device_applicable, order_devices_for_cards, role_label,
     subnet_from_address,
 )
-from ..scan_card import WAIT_CYCLE_MS
+from ..scan_card_scene import WAIT_CYCLE_MS
 from .discovery import DeviceListModel
 
 

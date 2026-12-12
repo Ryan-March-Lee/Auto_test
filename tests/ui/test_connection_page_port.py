@@ -417,7 +417,7 @@ class InstrumentSetupPageStaticLayoutTests(unittest.TestCase):
         ).y()
         # 等待动画的舞台比卡片高，上沿要伸到按钮上方；按钮至少得下沉这段溢出，
         # 舞台才不会越出结果区上沿（卡片上方的投影留白另算）。
-        from presentation.qt.scan_card import WAIT_STACK_HEIGHT
+        from presentation.qt.scan_card_scene import WAIT_STACK_HEIGHT
 
         stage_overhang = max(0, (WAIT_STACK_HEIGHT - CARD_HEIGHT) // 2)
         self.assertGreater(

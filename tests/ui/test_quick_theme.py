@@ -2,7 +2,7 @@
 
 import unittest
 
-from presentation.qt import instrument_card_model, rack_overview_page, scan_card
+from presentation.qt import instrument_card_model, rack_overview_page, scan_card, scan_card_scene
 from presentation.qt import welcome_page, action_button, card_deal_scene
 from presentation.qt import power_card, power_card_wall
 from presentation.qt.quick import theme as quick_theme_module
@@ -49,15 +49,15 @@ class QuickThemeTests(unittest.TestCase):
     def test_scan_card_geometry_and_motion_match_scan_card_module(self):
         theme = self.theme()
         self.assertEqual(theme["scanCardHeadroom"], scan_card.SCAN_CARD_HEADROOM)
-        self.assertEqual(theme["scanCardEdgeWidth"], scan_card.CARD_EDGE_WIDTH)
-        self.assertEqual(theme["waitStackWidth"], scan_card.WAIT_STACK_WIDTH)
-        self.assertEqual(theme["waitStackHeight"], scan_card.WAIT_STACK_HEIGHT)
-        self.assertEqual(theme["waitStackCards"], scan_card.WAIT_STACK_CARDS)
-        self.assertEqual(theme["waitFanStepDeg"], scan_card.WAIT_FAN_STEP_DEG)
-        self.assertEqual(theme["waitFanPivot"], scan_card.WAIT_FAN_PIVOT)
-        self.assertEqual(theme["motionWaitFanMs"], scan_card.WAIT_FAN_MS)
-        self.assertEqual(theme["motionWaitHoldMs"], scan_card.WAIT_HOLD_MS)
-        self.assertEqual(theme["motionWaitPauseMs"], scan_card.WAIT_PAUSE_MS)
+        self.assertEqual(theme["scanCardEdgeWidth"], scan_card_scene.CARD_EDGE_WIDTH)
+        self.assertEqual(theme["waitStackWidth"], scan_card_scene.WAIT_STACK_WIDTH)
+        self.assertEqual(theme["waitStackHeight"], scan_card_scene.WAIT_STACK_HEIGHT)
+        self.assertEqual(theme["waitStackCards"], scan_card_scene.WAIT_STACK_CARDS)
+        self.assertEqual(theme["waitFanStepDeg"], scan_card_scene.WAIT_FAN_STEP_DEG)
+        self.assertEqual(theme["waitFanPivot"], scan_card_scene.WAIT_FAN_PIVOT)
+        self.assertEqual(theme["motionWaitFanMs"], scan_card_scene.WAIT_FAN_MS)
+        self.assertEqual(theme["motionWaitHoldMs"], scan_card_scene.WAIT_HOLD_MS)
+        self.assertEqual(theme["motionWaitPauseMs"], scan_card_scene.WAIT_PAUSE_MS)
         self.assertEqual(theme["motionScanHoverMs"], scan_card.HOVER_DURATION)
 
     def test_welcome_geometry_and_motion_match_welcome_page(self):

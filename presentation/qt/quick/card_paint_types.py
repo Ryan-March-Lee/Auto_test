@@ -8,10 +8,10 @@ QML 是声明式语言，不能直接调用 Widgets 的 ``paintEvent``；要让�
   由 :func:`~presentation.qt.instrument_card_model.card_row_plan` 算定，仪器图按主体包围盒等比
   放入图片区、未选中时去色变淡——因此与真实卡片的版面逐项同源；
 - :class:`CardShadowPainted` 画卡片外面那一圈投影（卡片本体压在它上面）；
-- :class:`ScanCardPainted` 调用 :func:`presentation.qt.scan_card.paint_scan_card`，与
+- :class:`ScanCardPainted` 调用 :func:`presentation.qt.scan_card_scene.paint_scan_card`，与
   Widgets 的 ``ScanPromptCard`` 共用同一份卡面 / 光带 / 扫描线 / 粒子 / 两行字 / 高光；
-- :class:`WaitDeckPainted` 调用 ``scan_card`` 的整叠牌预渲染图与
-  :func:`presentation.qt.scan_card.wait_poses_at`，摊开、停顿、捻牌、叠回的角度与位置
+- :class:`WaitDeckPainted` 调用 ``scan_card_scene`` 的整叠牌预渲染图与
+  :func:`presentation.qt.scan_card_scene.wait_poses_at`，摊开、停顿、捻牌、叠回的角度与位置
   与 Widgets 的 ``ScanWaitStack`` 由同一条纯函数决定。
 
 **渲染必须在绘制之外完成，绘制路径也不读窗口。** 在 ``paint()`` 里调 ``self.window()``
@@ -64,22 +64,22 @@ from ..rack_overview_page import (
     RackCardEntry, _RackBoard, _draw_pixmap, _lerp_rect,
     paint_rack_slot, paint_rack_tile, paint_rack_tray_target,
 )
-from ..scan_card import (
+from ..scan_card_scene import (
     CARD_TEXT,
     WAIT_CYCLE_MS,
+    WAIT_SPRITE_PAD,
     WAIT_STACK_CARDS,
     WAIT_STACK_HEIGHT,
     WAIT_STACK_WIDTH,
-    _PARTICLE_PERIOD_MS,
-    _SHADOW_LAYERS,
-    _WAIT_SPRITE_PAD,
-    _paint_card_particles,
-    _render_card_face,
-    _render_title_halo,
-    _render_wait_sprites,
+    SHADOW_LAYERS,
+    paint_card_particles,
     paint_scan_card,
+    render_card_face,
+    render_title_halo,
+    render_wait_sprites,
     wait_poses_at,
 )
+from ..photon_card import PARTICLE_PERIOD_MS
 from ..theme import CARD_RADIUS, TOKENS, card_code_font
 
 #: 投影绘制项比卡片四边各宽多少：投影要露在卡片外面，卡片本体压在它上面。
@@ -408,7 +408,7 @@ class CardShadowPainted(QQuickPaintedItem):
         silhouette.addRoundedRect(card, self._radius, self._radius)
         painter.save()
         painter.setBrush(Qt.NoBrush)
-        for step in range(_SHADOW_LAYERS):
+        for step in range(SHADOW_LAYERS):
             width = 2.0 + step * 3.0
             painter.setPen(QPen(QColor(0, 0, 0, 26 - step * 5), width))
             painter.drawPath(silhouette)
@@ -494,8 +494,8 @@ class ScanCardPainted(QQuickPaintedItem):
         key = (width, height, round(self._ratio, 3))
         if key == self._render_key and self._face is not None and self._halo is not None:
             return
-        self._face = _render_card_face(width, height, self._ratio)
-        self._halo = _render_title_halo(CARD_TEXT, self._ratio)
+        self._face = render_card_face(width, height, self._ratio)
+        self._halo = render_title_halo(CARD_TEXT, self._ratio)
         self._render_key = key
         self.update()
 
@@ -523,10 +523,11 @@ class WaitDeckPainted(QQuickPaintedItem):
     """扫描期间的等待牌堆：7 张卡摊成扇形、捻过一遍再叠回。
 
     ``elapsedMs`` 是这一轮动画已经走到哪一刻（0..``WAIT_CYCLE_MS``）。每张卡的位置、
-    角度由 :func:`presentation.qt.scan_card.wait_poses_at` 给出——与 Widgets 的
+    角度由 :func:`presentation.qt.scan_card_scene.wait_poses_at` 给出——与 Widgets 的
     ``ScanWaitStack`` 读同一条纯函数，因此两边在任何时刻都摊在同一个角度上。
 
-    整张牌的投影、暗缝、卡面、压暗与亮边都由 :func:`scan_card._render_wait_sprites` 预渲染
+    整张牌的投影、暗缝、卡面、压暗与亮边都由
+    :func:`presentation.qt.scan_card_scene.render_wait_sprites` 预渲染
     成位图（Widgets 侧同一份），这里每帧只旋转着贴；最上面那张再画一层粒子。
     """
 
@@ -573,7 +574,7 @@ class WaitDeckPainted(QQuickPaintedItem):
         """这一叠的预渲染图（第 0 张在最上面）：尺寸或像素比变化时才重建。"""
         key = (CARD_WIDTH, CARD_HEIGHT, round(self._ratio, 3))
         if self._sprites_key != key or not self._sprites:
-            self._sprites = _render_wait_sprites(*key)
+            self._sprites = render_wait_sprites(*key)
             self._sprites_key = key
         return self._sprites
 
@@ -588,7 +589,7 @@ class WaitDeckPainted(QQuickPaintedItem):
         centre = QPointF(self.width() / 2.0, self.height() / 2.0)
         half_width = float(CARD_WIDTH) / 2.0
         half_height = float(CARD_HEIGHT) / 2.0
-        pad = float(_WAIT_SPRITE_PAD)
+        pad = float(WAIT_SPRITE_PAD)
         poses = wait_poses_at(self._elapsed)
         # 卡片按 0（最上面）到 6（最底下）叠放：与下面那张姿态完全相同时被严丝合缝地
         # 盖住，画了也看不见。反过来从底下往上画，只画看得见的。
@@ -615,7 +616,7 @@ class WaitDeckPainted(QQuickPaintedItem):
         silhouette = QPainterPath()
         silhouette.addRoundedRect(card, CARD_RADIUS, CARD_RADIUS)
         painter.setClipPath(silhouette)
-        _paint_card_particles(painter, card, (self._elapsed / _PARTICLE_PERIOD_MS) % 1.0)
+        paint_card_particles(painter, card, (self._elapsed / PARTICLE_PERIOD_MS) % 1.0)
         painter.restore()
 
 

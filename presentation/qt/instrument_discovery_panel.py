@@ -140,10 +140,10 @@ from .instrument_card_model import (
 from .input_controls import WheelSafeComboBox
 from .scan_card import (
     SCAN_CARD_HEADROOM,
-    WAIT_STACK_HEIGHT,
     ScanPromptCard,
     ScanWaitStack,
 )
+from .scan_card_scene import WAIT_STACK_HEIGHT
 from .theme import set_button_variant, set_tone
 
 # 角色标签是“本次测试语义”，与设备身份（完整设备码）分开：设备可以换 IP，角色不会变。

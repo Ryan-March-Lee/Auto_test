@@ -320,18 +320,6 @@ BASELINE_ROWS: tuple[BaselineRow, ...] = (
         symbols=('QuickHost',),
     ),
     BaselineRow(
-        "presentation.qt.quick.stage_rail",
-        "PySide6.QtWidgets",
-        "D1",
-        symbols=('QSizePolicy', 'QWidget'),
-    ),
-    BaselineRow(
-        "presentation.qt.quick.stage_rail",
-        "presentation.qt.quick.host",
-        "D1",
-        symbols=('QuickHost',),
-    ),
-    BaselineRow(
         "presentation.qt.quick.stage_result_picker",
         "presentation.qt.quick.host",
         "D2c",
@@ -384,12 +372,6 @@ BASELINE_ROWS: tuple[BaselineRow, ...] = (
         "presentation.qt.quick.plot",
         "D3",
         symbols=('FrameProvider', 'agg_image'),
-    ),
-    BaselineRow(
-        "presentation.qt.quick.workspace",
-        "presentation.qt.quick.stage_rail",
-        "D1",
-        symbols=('StageRailAdapter', 'stage_rail_theme'),
     ),
     BaselineRow(
         "presentation.qt.quick.workspace",
@@ -492,7 +474,6 @@ RUNTIME_BASELINE: tuple[RuntimeRow, ...] = (
     RuntimeRow("presentation.qt.quick.measurement_controls", "D2e"),
     RuntimeRow("presentation.qt.quick.plot", "D5"),
     RuntimeRow("presentation.qt.quick.snapshot", "D2f"),
-    RuntimeRow("presentation.qt.quick.stage_rail", "D1"),
     RuntimeRow("presentation.qt.quick.stage_result_picker", "D2c"),
     RuntimeRow("presentation.qt.quick.status_line", "D2d"),
     RuntimeRow("presentation.qt.quick.wiring_confirmation", "D3"),

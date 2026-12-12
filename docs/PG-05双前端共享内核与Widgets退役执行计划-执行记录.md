@@ -505,6 +505,41 @@
   - D-061 已核关闭：闭包外页面工厂惰性边不在独立路径调用，D6 后 `pages` 离开闭包，运行时实测未加载。
 - 证据位置：本行、`test_results/pg05/D0/record.md`、`test_results/pg05/D0/baseline.json`、`gate.log`、`ui.log`、`negative.log`、`boundaries.log`；版本化基线在 `tests/support/independent_path_probe.py`；审查复跑 `test_results/pg05/D0/review_*`。
 
+### D1 · 分离阶段条适配器
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`21787abed5fbd87355fc9b58f283ffcae0b145b4`（HEAD；审查范围为该提交到工作树；开始前工作树干净，执行与审查期间 HEAD 未变）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级；Qt 用例离屏。
+- 实际修改文件：
+  - 新增 `presentation/qt/quick/stage_rail_adapter.py`：迁入 `StageItem`、`StageRailAdapter`、`stage_rail_theme()`；只导入 QtCore/QtGui、`measurement_stage`、`theme`、`quick.theme`，不导入 `QuickHost`/`QWidget`。
+  - `presentation/qt/quick/stage_rail.py`：只保留 `QuickStageRail` QWidget 宿主与装配导入；`__all__` 收敛为 `["QuickStageRail"]`；删除迁出定义及随之无用的 `QObject`/`Property`/`Slot`/`QFont`/字体与 `quick_theme` 导入。
+  - `presentation/qt/quick/workspace.py`：机械改指 `from .stage_rail_adapter import StageRailAdapter, stage_rail_theme`。
+  - `tests/ui/test_quick_stage_rail.py`：机械拆分导入（`QuickStageRail` 仍来自宿主，`stage_rail_theme` 改指适配器）。
+  - `tests/support/independent_path_probe.py`：删除 D0 基线中 `stage_rail` 相关 3 条静态行与 1 条运行时行（范围外，D0 澄清授权，见 D-065）。
+  - `tests/ui/test_measurement_workspace.py`：经复核无需改动，按计划允许保持不变。
+- 判据与结果：
+  - 命令判定：通过——目标两模块 29 项 `OK`，改动前基线同为 29 项；阶段选择、禁用、状态摘要与动态布局用例断言未改。
+  - 比对判定：AST 等价 `moved=3 stayed=1 added=1 failures=0`，4 项全部 `equal`，旧侧 4 个顶层定义 100% 分类、三侧均无函数内导入被忽略；迁移前后 verbose 输出逐行一致（`diff=0`）。
+  - 清单核对：独立路径门禁 5 项 `OK`；D0 基线 `stage_rail` 相关 3 条静态行与 1 条运行时行已删除（当前 42 静态 / 19 运行时）；`imports.txt` 显示宿主只剩 `QuickStageRail` 的 2 处消费者。
+  - 命令原文、退出码与耗时见步骤证据。
+- 反证：
+  - 单一实现：3 个迁出符号在 `presentation/` 各只有 1 处定义且都在适配器；宿主 `StageItem` 无绑定，`StageRailAdapter`/`stage_rail_theme` 与适配器同一对象，`workspace` 直接取适配器对象（`reproof.txt`）。
+  - 旧路径不可达：`quick.stage_rail` 不在独立进程 `sys.modules`（`runtime_loaded_hosts=[]`），静态闭包亦不再含该模块；宿主零迁出定义（`closure.txt`、`ast.txt`）。
+  - 适配器直接导入无 `QtWidgets`/`QtQuickWidgets`/`quick.host`（`direct_forbidden=[]`）；`PySide6.QtWidgets` 仅经既有 `quick.theme -> scan_card`（D7 行）间接到达，本步未新增。
+- 未授权决定：D-066。
+- 计划澄清/范围偏差：
+  - 范围偏差：`tests/support/independent_path_probe.py` 删基线行（D-065），D0 计划澄清预先授权。
+  - 计划澄清：适配器运行时闭包仍经 `quick.theme -> scan_card` 间接到 `PySide6.QtWidgets`；该边属 D0 基线 D7 行，本步未新增，适配器直接导入已清洁，门禁按模块级/直接绑定口径通过，未放宽。
+  - 范围内文件 `tests/ui/test_measurement_workspace.py` 复核无需改动，未产生 diff。
+- 判定：非阻断
+- 跨步债务：新增 open 0 条；本步负责的 open 清零 0/0。
+- 阻断解除条件：—
+- 剩余差异：
+  - 适配器到 `PySide6.QtWidgets` 的间接闭包（`quick.theme -> scan_card`）仍按 D0 基线留待 D7 清零（D-060/D-063 责任在 D7），本步不处置。
+  - 宿主仍以装配导入绑定可再取 `StageRailAdapter`/`stage_rail_theme`，非对外导出（`__all__` 已收窄，D-066）。
+- 证据位置：本行、`test_results/pg05/D1/record.md`（命令原文与退出码）、`ast.txt`、`ast_compare.py`、`case-diff.txt`、`compare_cases.py`、`gate.log`、`gate-before.log`、`closure.txt`、`adapter_closure.py`、`reproof.txt`、`reproof.py`、`imports.txt`、`baseline-after.json`、`ui.log`、`unittest-before.log`、`unittest-after.log`；审查复跑 `test_results/pg05/D1/review-*.log`；长期基线在 `tests/support/independent_path_probe.py`。
+
+
 
 ## 偏差台账
 
@@ -571,6 +606,9 @@
 | D-061 | D0 | 惰性检测只覆盖目标已在模块级闭包的边；`pages -> cable_loss_page/driver_mapping_page/amplifier_page`、`archival_page -> archival_banner` 4 条闭包外惰性宿主边未登记 | 未授权决定 | 低 | 否 | closed | 接受：计划规定惰性导入只在独立路径实际调用时判定；独立路径不调用这些页面工厂，D6 后 `pages` 离开闭包，运行时实测未加载这些宿主 | 无 | `test_results/pg05/D0/review_lazy_host_gap.log`、`baseline.json` |
 | D-062 | D0 | 静态入口只取 `quick/configuration_window.py`；`quick/application_window.py` 仅由模块级闭包间接覆盖 | 未授权决定 | 低 | 否 | closed | 接受：`configuration_window` 是独立 QML 窗口唯一装配入口，`application_window` 是它直接导入的加载器，闭包覆盖其自身与全部导入 | 无 | `tests/support/independent_path_probe.py` `ENTRY_MODULES`、`scan()` |
 | D-063 | D0 | 运行时探针用 stub `Navigation`、`workspaceForm: None`，未调用生产 `build_configuration_window`；真实初始化/导航触发的惰性导入不在其覆盖内 | 未授权决定 | 低 | 否 | open | 责任 D7：其判据要求独立进程实际装配并用 `sys.modules` 验收，D7 修改范围含 `independent_path_probe.py`，届时升级探针并更新运行时基线 | D7 | `tests/support/independent_path_probe.py` `RUNTIME_SCRIPT`、`review_runtime_probe.log` |
+| D-064 | D1 | 审查时主台账无 D1 步骤行（计划证据落点首项）、计划第 303 行未勾选；已声明的范围偏差/未授权决定未落账 | 文档 | 低 | 否 | fixed | 已修：本文件写入 D1 行并勾选计划第 303 行，偏差登记 D-065/D-066 | 无 | 本文件 D1 行、计划第 303 行 |
+| D-065 | D1 | `tests/support/independent_path_probe.py` 删除 3 条静态 + 1 条运行时 `stage_rail` 基线行（范围外） | 范围偏差 | 低 | 否 | closed | 接受：D0 澄清授权各步删对应基线行；门禁 5 例 OK，基线只减不增 | 无 | `tests/support/independent_path_probe.py`、`test_results/pg05/D1/gate.log`、`review-gate.log` |
+| D-066 | D1 | 宿主 `stage_rail.py` 新增 `__all__ = ["QuickStageRail"]`，计划技术决定未点名 | 未授权决定 | 低 | 否 | closed | 接受：仅收窄 star 导出、无星号消费者、无第二实现，AST 校验其值 | 无 | `test_results/pg05/D1/ast.txt`、`reproof.txt` |
 
 
 约定：

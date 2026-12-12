@@ -11,7 +11,8 @@ from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QPushButton, QWidget  # noqa: E402
 
 from presentation.qt.measurement_stage import MEASUREMENT_STAGES, StageState  # noqa: E402
-from presentation.qt.quick.stage_rail import QuickStageRail, stage_rail_theme  # noqa: E402
+from presentation.qt.quick.stage_rail import QuickStageRail  # noqa: E402
+from presentation.qt.quick.stage_rail_adapter import stage_rail_theme  # noqa: E402
 from presentation.qt.theme import MOTION_STAGE_MS, TOKENS  # noqa: E402
 from tests.support.qt_cleanup import destroy_widgets  # noqa: E402
 from tests.support.quick_stage_rail import (  # noqa: E402

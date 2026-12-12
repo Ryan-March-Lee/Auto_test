@@ -300,7 +300,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D1 分离阶段条适配器
 
-- [ ] 完成。预计半天。依赖 D0。
+- [x] 完成。预计半天。依赖 D0。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/quick/stage_rail.py`、新增 `presentation/qt/quick/stage_rail_adapter.py`、`presentation/qt/quick/workspace.py`、`tests/ui/test_quick_stage_rail.py`、`tests/ui/test_measurement_workspace.py`。
 - **执行策略**为将 `StageItem`、`StageRailAdapter`、`stage_rail_theme()` 放入 `quick/stage_rail_adapter.py`，原模块只保留 `QuickStageRail` QWidget 宿主；迁移独立窗口与宿主导入。

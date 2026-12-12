@@ -402,6 +402,46 @@
   - 阶段枚举、`WAIT_FOR_FULL_CYCLE` 与面板版式常量仍留在面板：C2 迁出阶段规则，C3 接入 Quick。
 - 证据位置：本行、`test_results/pg05/C1/ast.txt`、`ast_compare.py`、`baseline/instrument_discovery_panel.py`、`split.py`、`reproof.txt`、`reproof.py`、`cases.py`、`cases-before.txt`、`cases-after.txt`、`cases-diff.txt`、`unittest.log`、`integration.log`、`run_log.py`；审查复跑 `review-unittest.log`、`review-integration.log`。
 
+### C2 · 抽出发现流程状态并接入 Widgets
+
+- 步骤类别：新契约（共享 API / 状态机）。
+- 基线 commit：`06b05c80c4014dd7143923976db4b69891a135fc`（代码基线；审查范围为该提交到工作树）。执行期间另一会话提交 `d699159c32635a728bec35506c3eeb6bb7644c72`（仅迁移本执行记录台账格式，代码未变，见 D-049）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`（runner 依赖锁检查通过），未安装或升级；Qt 用例按仓库惯例离屏，集成层每个模块独立进程。
+- 实际修改文件：
+  - 新增 `presentation/qt/discovery_flow.py`：接收 `DiscoveryPhase`、`PHASE_TRANSITIONS`、`WAIT_FOR_FULL_CYCLE`，并以 `DiscoveryFlow` 承担事件、挂起结论与落位策略；`WAIT_CYCLE_MS` 只在这里消费；不导入 QtWidgets 或任一宿主；公开面为 `__all__` 四项。
+  - `presentation/qt/instrument_discovery_panel.py`：删除阶段枚举、转移表与策略常量；改为 `self._flow` 持有状态，`_set_phase` 委托流程，`_on_flow_change` 负责渲染/日志/信号；挂起结论改为只读属性 `_pending_outcome`（委托 `self._flow.pending`）；`begin_scan` / `hold` / `wait_cycle_completed` / `reset` / `close` 替换原状态维护；`__all__` 删除 `WAIT_FOR_FULL_CYCLE`。
+  - `tests/integration/device_discovery/test_discovery_phase.py`：patch 目标改指 `discovery_flow.WAIT_FOR_FULL_CYCLE`；新增“挂起结论归属流程”与“扫描已满一轮直接落位”两个用例；既有 15 例断言/容差未改。
+  - 新增 `tests/ui/test_discovery_flow.py`：13 个直接用例（子进程导入闭包无 QtWidgets/无面板/无 Quick、枚举与转移表单一、成功/失败/取消/空结果事件序列、策略与动效关闭立即落位、扫描已满一轮落位、结论前周期不算数、`take_outcome` 单次、`reset` 丢弃迟到周期、允许操作、未定义转移与 CLOSED 终态、同阶段重入）。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_discovery_flow tests.integration.device_discovery.test_discovery_phase -v` → 退出码 0，`Ran 30 tests ... OK`（流程 13、面板既有 15 + 新增 2，`unittest.log`）。
+  - 命令判定：`& $python tools/run_tests.py --layer integration` → 退出码 0，编译检查、依赖锁与全部门禁通过，`tests/ui` 1879 例与 28 个接线模块全部 `OK`（`integration.log`；审查复跑实测 642s，未缩小范围）。
+  - 比对判定（AST）：`& $python test_results/pg05/C2/ast_compare.py` → 退出码 0，基线 `git show 06b05c8:` 读取，`DiscoveryPhase`、`_PHASE_TRANSITIONS → PHASE_TRANSITIONS`、`WAIT_FOR_FULL_CYCLE`、留在面板的 `_PHASE_BOX_STATES` 4/4 `equal`，`definitions=4 failures=0 unclassified=0`（`ast.txt`；审查独立复跑 `review-ast.txt`）。
+  - 比对判定（行为基线）：`cases.py` 逐模块（独立进程）采集 11 个发现相关模块；改动前 `cases-before.txt` 245 例、改动后 `cases-after.txt` 247 例，既有 245 例逐行相同，差异只有新增 `test_a_scan_that_outlived_one_cycle_lands_without_another_wait` 与 `test_the_pending_outcome_is_owned_by_the_shared_flow`（`cases-diff.txt`、`review-cases-compare.txt`）。
+  - 比对判定（事件序列）：`flow_cases.py` 输出 24 个事件（短扫描、策略关闭、动效关闭、长扫描、结论前周期、失败/取消、清空+迟到周期、关闭、未定义转移），阶段/挂起/允许操作逐行核对（`flow-cases.txt`；审查独立复跑与文件逐字节相同）。
+  - 清单核对：`git grep --untracked -nE "DiscoveryPhase|WAIT_FOR_FULL_CYCLE" -- presentation/qt` 只命中 `discovery_flow.py`（定义与文档）与面板/Quick 的消费者绑定及既有文档引用；面板无 `_PHASE_TRANSITIONS`、无 `WAIT_FOR_FULL_CYCLE`；`presentation/qt/quick` 无 `DiscoveryPhase`（`inspection.txt`、`grep-rerun.log`）。
+- 反证：`reproof.py` 11/11 `ok`：面板与流程的 `DiscoveryPhase` 同一对象；`class DiscoveryPhase`、转移表、策略、挂起结论各只有一处；面板无挂起副本；Widgets 侧不再消费 `WAIT_CYCLE_MS`；Quick 独立规则与字段仍在（C3，D-048）。`flow_cases.py` 复跑与证据文件一致。失败模式复核：①动效关闭/隐藏未派发完成事件——未发生：`motion_enabled=False` 时 `hold` 立即落位，`reset`/`close` 收口等待态（`flow-cases.txt`）；②挂起结果双份——未发生：仅 `flow.pending` 一份，`take_outcome` 单次取走，清空后迟到周期不落位（`flow-cases.txt`、`test_discovery_flow.py`）。
+- 未授权决定：
+  1. `motion_enabled`/`wait_for_full_cycle` 接受布尔或回调，面板用 `lambda: not self.quick_view`（审查接受）。影响后续：C3 传 `wizard.motionEnabled`。
+  2. `can_land()` 保留 `elapsed >= WAIT_CYCLE_MS/1000` 兜底（沿用 Quick 既有规则）；结论到达前的周期不记在下一份结论上（D-052，审查接受）。影响后续：C3 沿用同一语义。
+  3. `finish_wait()` 本步无生产消费者，为 C3 的“页面离开/动效关闭”事件预留（审查接受）。影响后续：C3。
+  4. 面板保留只读属性 `_pending_outcome` 供既有测试/诊断；无 setter、无第二份存储（审查接受）。影响后续：无。
+  5. 面板 `__all__` 删除 `WAIT_FOR_FULL_CYCLE`，全仓无消费者（审查接受，D-049 计数更正）。影响后续：无。
+  6. 新增 2 个接线用例用 `panel._flow._scan_started_at` 制造长扫描（仅测试，审查接受）。影响后续：无。
+- 计划澄清/范围偏差：
+  - 计划澄清 #1：`_PHASE_BOX_STATES` 留在面板——阶段→版面状态映射属渲染，不是转移规则；AST 等价（审查接受）。
+  - 计划澄清 #2：流程图保留 `WAIT_CYCLE_MS` 的 elapsed 兜底，统一后 Widgets 长扫描由“等下一轮”变为“已满一轮即落位”（D-052，审查接受）。
+  - 计划澄清 #3：Quick 仍保留独立挂起/等待判断，C2 修改范围不含 Quick，C3 接入同一流程并清零（D-048，审查接受）。
+  - 范围偏差 #4：`tests/integration/device_discovery/test_discovery_phase.py` 属声明范围；实际为既有 15 例 + 新增 2 例（先前“22 例”计数更正，D-049）。
+  - 文档 #5：证据脚本 `inspect.py` 与标准库同名会遮蔽 `inspect`，已改名 `grep_refs.py` 并复跑；`d699159` 为仅改执行记录的 docs 提交（D-049）。
+- 判定：非阻断
+- 跨步债务：新增 open 1 条（D-048）；本步负责的 open 清零 1/1（D-045 已 closed）。
+- 阻断解除条件：—
+- 剩余差异：
+  - Quick 仍保留 `_pending_result`/`_wait_cycle_seen` 与 `WAIT_CYCLE_MS/1000`（D-048，C3 清零并对齐“结论前周期不算数”）。
+  - 面板仍以导入绑定暴露 `DiscoveryPhase` 供既有消费者（流程消费者，非第二套规则）；`WAIT_FOR_FULL_CYCLE` 不再从面板可达。
+  - C1 的 D-046（面板再导出 worker/模型符号）仍按 F/H 处理，本步未扩大范围。
+- 证据位置：本行、`test_results/pg05/C2/flow-cases.txt`、`flow_cases.py`、`flow-cases-rerun.log`、`integration.log`、`ast.txt`、`ast_compare.py`、`cases-before.txt`、`cases-after.txt`、`cases-diff.txt`、`cases.py`、`inspection.txt`、`grep_refs.py`、`grep-rerun.log`、`reproof.txt`、`reproof.py`、`reproof-rerun.txt`、`unittest.log`、`unittest-target.log`；审查产物 `review-{unittest,integration}.log`、`review-ast.txt`、`review-reproof.txt`、`review-cases-compare.txt`、`review-inspection.txt`、`review-flow/flow-cases.txt`。
+
 
 ## 偏差台账
 
@@ -451,9 +491,12 @@
 | D-042 | B9 | 审查时执行记录尚无 B9 行、计划 B9 未勾选（计划证据落点首项） | 文档 | 低 | 否 | fixed | 已修：本文件已写入 B9 步骤记录，计划已勾选（同 D-014/D-023/D-025/D-029 惯例） | 无 | 本文件 B9 行、计划 B9 复选框 |
 | D-043 | B9 | PowerShell `*>` 产出 UTF-16 日志，`reproof.txt` 中文标签二次解码乱码，`integration.log` 仍 UTF-16 | 文档 | 低 | 否 | fixed | 已修：reproof 以 `--out` 直写 UTF-8 重生成；integration.log 转 UTF-8；判定行 ASCII 不受影响，审查已独立复跑 | 无 | `reproof.txt`、`integration.log`、`review-*.log` |
 | D-044 | B9（D-012/D-030 续） | 动作按钮 `_POINT_SIZE` 私有名残余 | 计划冲突 | 低 | 否 | fixed | 已清零：`quick/theme.py` 与 `action_pill_item.py` 改取 `action_button_style.POINT_SIZE`；Quick 侧私有名 grep 为 0 | 无 | `reproof.txt`、`quick-imports.txt` |
-| D-045 | C1 | 面板新增只读入口 `is_waiting()`，quick 改用它判断 scanning | 未授权决定 | 低 | 否 | open | 接受：同一阶段集合、QML 布尔值不变；C2 迁出阶段规则时定归属 | C2 | `test_results/pg05/C1/review-unittest.log`、`review-integration.log` |
+| D-045 | C1 | 面板新增只读入口 `is_waiting()`，quick 改用它判断 scanning | 未授权决定 | 低 | 否 | closed | 归属已定：`DiscoveryFlow.is_waiting` 唯一持有阶段集合，面板只读委托，QML 布尔值不变 | 无 | `test_results/pg05/C2/review-reproof.txt`、`review-inspection.txt` |
 | D-046 | C1 | 面板保留 `DiscoveryWorker` 等迁出名的导入再导出与 `__all__`（Widgets 消费者仍经面板取用） | 未授权决定 | 低 | 否 | open | 登记：F/H 逐项迁移清零 | F、H | `test_results/pg05/C1/reproof.txt`、审查回传 |
 | D-047 | C1 | `quick/discovery_session.py` 的 `DEMO_SUBNET`/`SCAN_MODE_SIMULATED` 改指 `application.ports.device_discovery` | 范围偏差 | 低 | 否 | closed | 接受：同一对象，无兼容分支 | 无 | `presentation/qt/quick/discovery_session.py:6` |
+| D-048 | C2 | Quick 仍保留 `_pending_result`/`_wait_cycle_seen`/`WAIT_CYCLE_MS/1000`，发现流程尚非双端唯一实现 | 未授权决定 | 低 | 否 | open | 接受：C2 范围不含 Quick；C3 接入同一流程并清零（并对齐“结论前周期不算数”语义） | C3 | `test_results/pg05/C2/review-reproof.txt`、`review-inspection.txt` |
+| D-049 | C2 | 审查时无 C2 步骤行、计划未勾选；“既有 22 例”实为 15+2；HEAD 较基线多 1 个 docs 记录提交；证据目录 `inspect.py` 遮蔽标准库致 `reproof.py`/`flow_cases.py` 常规复跑失败（`-P` 可复现） | 文档 | 低 | 否 | fixed | 已修：本文件已写入 C2 行并勾选；计数更正为既有 15 + 新增 2；`d699159` 仅改执行记录；`inspect.py` 改名 `grep_refs.py` 后常规复跑通过 | 无 | `test_results/pg05/C2/grep-rerun.log`、`reproof-rerun.txt`、`review-unittest.log` |
+| D-052 | C2 | 流程“扫描已满一轮即落位”兜底改变 Widgets 长扫描（≥2140ms）观察，不再等下一轮牌堆复原 | 计划冲突 | 低 | 否 | closed | 接受：技术决定要求流程统一消费 `WAIT_CYCLE_MS`，新增契约用例覆盖，既有 245 例逐行不变 | C3（同一流程已保证语义沿用） | `flow-cases.txt`、`test_discovery_phase.py` 新增用例 |
 
 
 约定：

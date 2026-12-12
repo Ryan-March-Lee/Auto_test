@@ -52,11 +52,13 @@
 坐标，滚动与页头收放都不会挪动已经开始的动画；页面尺寸、滚动或页面隐藏时页面按
 :class:`presentation.qt.animation_lifecycle.OverlayLifecycle` 的约定取消这一次发牌并恢复
 卡片。面板单独使用（没有页面）时退回挂在结果区上，动画自己被藏起来时同样收尾。
-**流程状态是显式的**（计划步骤 8）：页面只在 :meth:`InstrumentDiscoveryPanel._set_phase`
-推进 ``IDLE → SCANNING → RESULT_PENDING → DEALING → INTERACTIVE``（失败、取消与空结果
-回 ``IDLE``，关闭进 ``CLOSED``），可见性、状态行与卡片是否可点都由当前状态一次渲染。
+**流程状态是显式的**（计划步骤 8）：C2 起阶段、转移表与结果消费策略由
+:class:`~presentation.qt.discovery_flow.DiscoveryFlow` 持有，面板只把扫描与动画事件
+交给流程，再按 ``IDLE → SCANNING → RESULT_PENDING → DEALING → INTERACTIVE``（失败、
+取消与空结果回 ``IDLE``，关闭进 ``CLOSED``）一次渲染可见性、状态行与卡片是否可点。
 扫描结果不再各自调用 ``setVisible`` 驱动发牌；等待牌堆是扫描期间独立的 loading 动效，
-“结果要等牌堆完整收拢一轮”这一产品要求由 :data:`WAIT_FOR_FULL_CYCLE` 明确表达。
+“结果要等牌堆完整收拢一轮”由 :data:`~presentation.qt.discovery_flow.WAIT_FOR_FULL_CYCLE`
+与 ``WAIT_CYCLE_MS`` 在流程里统一判定。
 **结果区的高度由页面给出的可用高度决定**（宽裕时按两行卡片 + 按钮与状态行；窗口矮时
 由页面压到一行）：扫描状态与结果数量本身不改变它的大小，只有页面重新分配可用高度时
 才会伸缩，卡片超出时在结果区里滚动。卡片区本身只占实际行数（最多两行）那么高，
@@ -86,7 +88,6 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from enum import Enum
 from typing import Any, Callable, Sequence
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
@@ -123,6 +124,7 @@ from .card_deal_scene import (
 )
 from .config_form_bindings import binding_device_key  # noqa: F401
 from .device_cards import InstrumentCard
+from .discovery_flow import DiscoveryFlow, DiscoveryPhase
 from .discovery_model import (
     ROLE_LABELS,
     SCAN_MODE_CHOICES,
@@ -184,32 +186,9 @@ BOX_STATE_RESULTS = "results"
 BOX_STATES: tuple[str, ...] = (BOX_STATE_IDLE, BOX_STATE_BUSY, BOX_STATE_RESULTS)
 
 
-class DiscoveryPhase(str, Enum):
-    """发现页的流程状态（计划步骤 8）：页面自己只在一个地方决定“现在在哪一步”。
-
-    ``boxState`` 只描述结果区长什么样；它不能区分“扫描线程还在跑”和“结果已挂起、
-    等待牌堆收拢”，也不能区分“正在发牌”和“翻牌完成可交互”。这里把完整流程显式
-    写成枚举，转移只经过 :meth:`InstrumentDiscoveryPanel._set_phase`：
-
-    - ``IDLE``：还没查找，或本次结果为空 / 失败 / 已取消；
-    - ``SCANNING``：扫描线程正在执行，等待牌堆播放；
-    - ``RESULT_PENDING``：扫描已有结论，等这一轮等待动画收拢（显式策略
-      :data:`WAIT_FOR_FULL_CYCLE`）；
-    - ``DEALING``：发牌/翻牌覆盖层正在播放，真实卡片隐藏且不可点；
-    - ``INTERACTIVE``：翻牌完成，真实卡片可交互；
-    - ``CLOSED``：页面正在关闭，不再保证控件可用性。
-    """
-
-    IDLE = "idle"
-    SCANNING = "scanning"
-    RESULT_PENDING = "result-pending"
-    DEALING = "dealing"
-    INTERACTIVE = "interactive"
-    CLOSED = "closed"
-
-
 #: 流程状态 → 结果区外观状态。失败与取消不是持久状态，两者都落回 ``IDLE`` 布局，
-#: 只由状态行说明原因；``CLOSED`` 不改外观（页面正在关闭）。
+#: 只由状态行说明原因；``CLOSED`` 不改外观（页面正在关闭）。阶段与转移规则在
+#: :mod:`presentation.qt.discovery_flow`，这里只把阶段映射成面板的版面状态。
 _PHASE_BOX_STATES: dict[DiscoveryPhase, str] = {
     DiscoveryPhase.IDLE: BOX_STATE_IDLE,
     DiscoveryPhase.SCANNING: BOX_STATE_BUSY,
@@ -217,32 +196,6 @@ _PHASE_BOX_STATES: dict[DiscoveryPhase, str] = {
     DiscoveryPhase.DEALING: BOX_STATE_RESULTS,
     DiscoveryPhase.INTERACTIVE: BOX_STATE_RESULTS,
 }
-
-#: 允许的状态转移（计划步骤 8）：状态机自己拒绝没定义过的跳转，而不是悄悄停在两个
-#: 状态之间。``IDLE`` 可以从任何未关闭状态回来（清空结果、空结果、失败、取消），
-#: ``CLOSED`` 是终态，之后不再有转移。
-_PHASE_TRANSITIONS: dict[DiscoveryPhase, frozenset[DiscoveryPhase]] = {
-    DiscoveryPhase.IDLE: frozenset({DiscoveryPhase.SCANNING, DiscoveryPhase.CLOSED}),
-    DiscoveryPhase.SCANNING: frozenset(
-        {DiscoveryPhase.RESULT_PENDING, DiscoveryPhase.IDLE, DiscoveryPhase.CLOSED}
-    ),
-    DiscoveryPhase.RESULT_PENDING: frozenset(
-        {DiscoveryPhase.DEALING, DiscoveryPhase.IDLE, DiscoveryPhase.CLOSED}
-    ),
-    DiscoveryPhase.DEALING: frozenset(
-        {DiscoveryPhase.INTERACTIVE, DiscoveryPhase.IDLE, DiscoveryPhase.CLOSED}
-    ),
-    DiscoveryPhase.INTERACTIVE: frozenset(
-        {DiscoveryPhase.IDLE, DiscoveryPhase.SCANNING, DiscoveryPhase.CLOSED}
-    ),
-    DiscoveryPhase.CLOSED: frozenset(),
-}
-
-#: 结果消费策略（计划步骤 8）：等待牌堆是扫描期间独立的 loading 动效，不是发牌的一部分。
-#: 结果到达时不打断正在摊开 / 收拢的那一轮，牌堆复原（``cycle_finished``）之后才消费；
-#: 这是状态机里的显式策略，不散落在多个回调中。改成 ``False`` 时扫描结论一到就直接
-#: 进入发牌或空结果，不再等牌堆收拢（产品的“完整一轮”要求因此可以单独关闭）。
-WAIT_FOR_FULL_CYCLE = True
 
 #: 扫描期间写在状态行里的话：按钮收走后，这里说明正在读取设备与进度。
 LOADING_TEXT = "正在查找设备 …"
@@ -313,11 +266,12 @@ class InstrumentDiscoveryPanel(QWidget):
         self._visitor_numbers: dict[tuple[str, int], int] = {}
         self._closed = False
         self.quick_view = False
-        # 扫描已有结论、但等待动画还没播完一整轮时先挂在这里：结果必须等牌堆复原才
-        # 进入下一步。``("completed", 结果)`` / ``("failed", 说明)`` / ``("cancelled", None)``。
-        self._pending_outcome: tuple[str, Any] | None = None
-        #: 流程状态（计划步骤 8）：扫描 / 等待 / 发牌 / 可交互只经过 ``_set_phase``。
-        self._phase = DiscoveryPhase.IDLE
+        #: 流程状态（计划步骤 8/C2）：阶段、转移表与结果消费策略都在这里，面板只渲染。
+        #: ``quick_view`` 挂载后不再播放 Widgets 动画，因此流程不等待牌堆周期。
+        self._flow = DiscoveryFlow(
+            motion_enabled=lambda: not self.quick_view,
+            on_change=self._on_flow_change,
+        )
         #: 收牌动画期间卡面与页头文字是否暂时藏起来；动画结束/取消时一起恢复。
         self._return_presentation_hidden = False
         #: 当前这次查找的代次：清空、重扫与关闭都会递增，迟到结果据此作废。
@@ -468,11 +422,11 @@ class InstrumentDiscoveryPanel(QWidget):
         卡片当场回来），覆盖层只是把“收回去”的画面补完；发牌还没翻完时保持原来的
         立即清空，不播放半截收牌。
         """
-        if self.is_scanning() or self._pending_outcome is not None:
+        if self.is_scanning() or not self._flow.can_back:
             self._set_status("扫描正在进行，请等待完成")
             return
         if (
-            self._phase is DiscoveryPhase.INTERACTIVE
+            self._flow.phase is DiscoveryPhase.INTERACTIVE
             and self.cards()
             and not self._closed
         ):
@@ -507,10 +461,10 @@ class InstrumentDiscoveryPanel(QWidget):
         当前流程状态决定：发牌期间即使已经备好统计也先藏着，翻牌完成后再出现。
         页面关闭后不再改控件：这时用户已经看不到这一页，也没有下一次查找。
         """
-        if self._phase is DiscoveryPhase.CLOSED:
+        if self._flow.phase is DiscoveryPhase.CLOSED:
             return
         self.status_label.setText(text)
-        self.status_label.setVisible(self._status_visible(self._phase))
+        self.status_label.setVisible(self._status_visible(self._flow.phase))
         self._sync_results_height()
         self.presentation_changed.emit()
 
@@ -524,12 +478,11 @@ class InstrumentDiscoveryPanel(QWidget):
         """
         self.devices = []
         self._scan_result_status = ""
-        # 还没换进结果区的结论属于下一次查找：清空后不能再被动画结束事件补上。
-        self._pending_outcome = None
         self._invalidate_scan()
         self._clear_cards(reason="results-cleared")
         self._set_status("")
-        self._set_phase(DiscoveryPhase.IDLE, outcome="results-cleared")
+        # 还没换进结果区的结论属于下一次查找：流程清空后不能再被动画结束事件补上。
+        self._flow.reset(outcome="results-cleared")
 
     def _invalidate_scan(self) -> None:
         """让当前这次查找作废：代次递增，正在跑的线程协作停止。
@@ -967,11 +920,16 @@ class InstrumentDiscoveryPanel(QWidget):
 
     def phase(self) -> DiscoveryPhase:
         """发现页的流程状态；日志与测试按它复现一次查找。"""
-        return self._phase
+        return self._flow.phase
+
+    @property
+    def _pending_outcome(self) -> tuple[str, Any] | None:
+        """挂起结论的只读视图：结论只由流程保存一份，面板不另存副本。"""
+        return self._flow.pending
 
     def is_interactive(self) -> bool:
         """真实卡片是否已经可以交互（翻牌完成）。"""
-        return self._phase is DiscoveryPhase.INTERACTIVE
+        return self._flow.is_interactive
 
     def is_waiting(self) -> bool:
         """等待牌堆是否还在播放：扫描线程在跑，或结论已拿到、仍在等一轮收拢。
@@ -980,23 +938,19 @@ class InstrumentDiscoveryPanel(QWidget):
         同时覆盖 ``SCANNING`` 与 ``RESULT_PENDING``，与实际渲染用的
         “等待牌堆可见”是同一个集合。
         """
-        return self._phase in (DiscoveryPhase.SCANNING, DiscoveryPhase.RESULT_PENDING)
+        return self._flow.is_waiting
 
     def _set_phase(self, phase: DiscoveryPhase, *, outcome: str | None = None) -> None:
-        """进入下一个流程状态：唯一的转移入口，可见变化都交给 :meth:`_render_phase`。
+        """把阶段交给流程：转移规则只在 :mod:`~presentation.qt.discovery_flow` 里。"""
+        self._flow.set_phase(phase, outcome=outcome)
 
-        扫描完成、等待周期结束、发牌完成与返回不再是各自调用 ``setVisible`` 的独立
-        路径：它们只推进状态，页面长什么样由当前状态一次渲染。没定义过的跳转（含
-        ``CLOSED`` 之后的一切）直接报错，不会悄悄停在两个状态之间。
-        """
-        if not isinstance(phase, DiscoveryPhase):
-            raise ValueError(f"未知的发现页状态: {phase!r}")
-        previous = self._phase
-        if phase is not previous and phase not in _PHASE_TRANSITIONS[previous]:
-            raise ValueError(
-                f"发现页状态不能从 {previous.value} 进入 {phase.value}"
-            )
-        self._phase = phase
+    def _on_flow_change(
+        self,
+        previous: DiscoveryPhase,
+        phase: DiscoveryPhase,
+        outcome: str | None,
+    ) -> None:
+        """流程提交了一个阶段：重画结果区，阶段真的变了才写日志与发信号。"""
         self._render_phase()
         if previous is phase:
             return
@@ -1034,7 +988,7 @@ class InstrumentDiscoveryPanel(QWidget):
         说明；``DEALING`` 期间卡片区禁用，翻牌完成进入 ``INTERACTIVE`` 才可交互。
         结果区不画外框（无边框、无底色），状态切换只影响里面的内容，不改变外观底色。
         """
-        phase = self._phase
+        phase = self._flow.phase
         if phase is DiscoveryPhase.CLOSED:
             # 页面正在关闭：不再保证控件的可见性与可用性，只停止动画（由 shutdown 负责）。
             return
@@ -1167,21 +1121,15 @@ class InstrumentDiscoveryPanel(QWidget):
         只有 ``IDLE`` / ``INTERACTIVE`` 能开始新查找：已经在扫描、结果还没消费或正在
         发牌时，界面路径上都点不到这个按钮，程序调用也按同一张状态表拒绝。
         """
-        if self._phase is DiscoveryPhase.CLOSED:
+        if self._flow.phase is DiscoveryPhase.CLOSED:
             return
-        if self._phase is DiscoveryPhase.DEALING:
+        if self._flow.phase is DiscoveryPhase.DEALING:
             # 卡片与覆盖层都指着这份结果：等它翻完，或先“返回”再查。
             return
-        if (
-            self._phase is DiscoveryPhase.SCANNING
-            or self._phase is DiscoveryPhase.RESULT_PENDING
-            or self.is_scanning()
-            or self._pending_outcome is not None
-        ):
+        if not self._flow.can_scan or self.is_scanning():
             self._set_status("扫描正在进行，请等待完成")
             return
         subnet = self.subnet_edit.text().strip()
-        self._pending_outcome = None
         self.devices = []
         self._clear_cards(reason="new-scan")
         self._set_controls_enabled(False)
@@ -1200,7 +1148,7 @@ class InstrumentDiscoveryPanel(QWidget):
         worker.cancelled.connect(self._on_cancelled)
         worker.finished.connect(self._on_worker_finished)
         self.worker = worker
-        self._set_phase(DiscoveryPhase.SCANNING, outcome="scan-started")
+        self._flow.begin_scan()
         try:
             worker.start()
         except (RuntimeError, OSError):
@@ -1225,7 +1173,7 @@ class InstrumentDiscoveryPanel(QWidget):
         self.presentation_changed.emit()
 
     def cancel_scan(self) -> None:
-        if self._phase not in (DiscoveryPhase.SCANNING, DiscoveryPhase.RESULT_PENDING):
+        if not self._flow.can_cancel:
             return
         self.clear_results()
         self._show_cancelled()
@@ -1238,20 +1186,19 @@ class InstrumentDiscoveryPanel(QWidget):
     def _on_completed(self, result: Any) -> None:
         """扫描成功：先把结论挂起，再按显式策略决定什么时候消费它。
 
-        等待牌堆是扫描期间独立的 loading 动效。产品的“至少完整一轮”要求由
-        :data:`WAIT_FOR_FULL_CYCLE` 明确表达：为真时进入 ``RESULT_PENDING``，等牌堆
-        复原再换画面；为假时扫描结论一到就进入发牌或空结果，不再依赖牌堆周期。
-        已经作废的扫描（清空或关闭之后）迟到的结果不再更新页面。
+        等待牌堆是扫描期间独立的 loading 动效。产品的“至少完整一轮”要求由流程
+        :meth:`~presentation.qt.discovery_flow.DiscoveryFlow.can_land` 统一判定：
+        为真时进入 ``RESULT_PENDING``，等牌堆复原再换画面；策略关闭时扫描结论一到就
+        进入发牌或空结果，不再依赖牌堆周期。已经作废的扫描（清空或关闭之后）迟到的
+        结果不再更新页面。
         """
         if self._closed or self._is_stale_scan_signal():
             return
         self._hold_outcome("completed", result)
 
     def _hold_outcome(self, kind: str, payload: Any) -> None:
-        """把扫描结论挂到 ``RESULT_PENDING``，并应用结果消费策略。"""
-        self._pending_outcome = (kind, payload)
-        self._set_phase(DiscoveryPhase.RESULT_PENDING, outcome=kind)
-        if self.quick_view or not WAIT_FOR_FULL_CYCLE:
+        """把扫描结论交给流程挂起；流程按统一策略返回现在是否允许直接落位。"""
+        if self._flow.hold(kind, payload):
             self._consume_pending_outcome()
 
     def _on_wait_cycle_finished(self) -> None:
@@ -1262,16 +1209,16 @@ class InstrumentDiscoveryPanel(QWidget):
         """
         if self._closed:
             return
-        if self._phase is not DiscoveryPhase.RESULT_PENDING:
-            return
-        self._consume_pending_outcome()
+        if self._flow.wait_cycle_completed():
+            self._consume_pending_outcome()
 
     def _consume_pending_outcome(self) -> None:
         """消费一次挂起结论：成功结果进发牌 / 空结果，失败与取消回 ``IDLE`` 布局。"""
-        pending = self._pending_outcome
-        if pending is None or self._closed:
+        if self._closed:
             return
-        self._pending_outcome = None
+        pending = self._flow.take_outcome()
+        if pending is None:
+            return
         kind, payload = pending
         if kind == "completed":
             self._enter_results(payload)
@@ -1365,7 +1312,7 @@ class InstrumentDiscoveryPanel(QWidget):
             # 没有卡片就没有发牌：由动画层统一记一条 skip，日志里没有 start 时能分清
             # “没启动”，而不是“启动了但没画出来”。状态也回到可交互，不停在 DEALING。
             self.deal_animation.skip(reason="no-cards")
-            if self._phase is DiscoveryPhase.DEALING:
+            if self._flow.phase is DiscoveryPhase.DEALING:
                 self._set_phase(DiscoveryPhase.INTERACTIVE, outcome="deal-skipped")
             return
         # 卡片先按最终版面就位，再为每张卡渲染动画资产；随后用透明度效果把它们藏起来
@@ -1417,7 +1364,7 @@ class InstrumentDiscoveryPanel(QWidget):
                 # “卡片看得见却停在发牌中”的半状态。产品决定：结果立即可用，
                 # 但故障必须被看见（异常继续传播），不能静默降级。
                 self.log_message.emit("发牌动画未启动，结果已直接显示；请查看运行日志")
-                if self._phase is DiscoveryPhase.DEALING:
+                if self._flow.phase is DiscoveryPhase.DEALING:
                     self._set_phase(
                         DiscoveryPhase.INTERACTIVE, outcome="deal-start-failed"
                     )
@@ -1624,7 +1571,7 @@ class InstrumentDiscoveryPanel(QWidget):
         for card in self.cards():
             if card.graphicsEffect() is not None:
                 card.setGraphicsEffect(None)
-        if self._phase is DiscoveryPhase.DEALING:
+        if self._flow.phase is DiscoveryPhase.DEALING:
             self._set_phase(DiscoveryPhase.INTERACTIVE, outcome="deal-finished")
         else:
             # 迟到的收尾信号（结果已经被清空或换掉）：只重画当前状态，不倒退流程。
@@ -1732,10 +1679,9 @@ class InstrumentDiscoveryPanel(QWidget):
     def shutdown(self, timeout_ms: int = 3000) -> bool:
         """页面关闭时协作停止扫描；不强杀线程，失败时保留引用由调用方处理。"""
         self._closed = True
-        self._pending_outcome = None
         self._invalidate_scan()
         self._cancel_deal_reveal(reveal=False, reason=CANCEL_REASON_PAGE_SHUTDOWN)
-        self._set_phase(DiscoveryPhase.CLOSED, outcome=CANCEL_REASON_PAGE_SHUTDOWN)
+        self._flow.close(outcome=CANCEL_REASON_PAGE_SHUTDOWN)
         worker = self.worker
         if worker is None:
             return True
@@ -2228,7 +2174,6 @@ __all__ = [
     "LOADING_TEXT",
     "ROLE_LABELS",
     "SCAN_MODE_CHOICES",
-    "WAIT_FOR_FULL_CYCLE",
     "binding_device_key",
     "card_heading",
     "card_model",

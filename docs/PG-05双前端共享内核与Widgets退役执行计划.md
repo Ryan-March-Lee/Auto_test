@@ -250,7 +250,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### C2 抽出发现流程状态并接入 Widgets
 
-- [ ] 完成。预计一天。依赖 C1。
+- [x] 完成。预计一天。依赖 C1。
 - **变更类别**为新契约（共享 API / 状态机）。
 - **修改范围**为 `presentation/qt/instrument_discovery_panel.py`、新增 `presentation/qt/discovery_flow.py`、`tests/integration/device_discovery/test_discovery_phase.py`；新增 `tests/ui/test_discovery_flow.py`。
 - **执行策略**为迁出 `DiscoveryPhase`、转移规则、挂起结果及等待完整周期规则，先替换 Widgets 面板对应状态维护，形成发现流程的**最小定型形态**；本步完成该契约审查，后续 C3 只接入同一契约。

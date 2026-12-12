@@ -8,6 +8,7 @@
 
 import threading
 import unittest
+from time import monotonic
 from unittest import mock
 
 from infrastructure.discovery.instrument_discovery import (
@@ -16,7 +17,7 @@ from infrastructure.discovery.instrument_discovery import (
     build_scanner,
 )
 from infrastructure.discovery.simulated_network import demo_idn_responses
-from presentation.qt import instrument_discovery_panel as panel_module
+from presentation.qt import discovery_flow as flow_module
 from presentation.qt.animation_diagnostics import logger as animation_logger
 from presentation.qt.instrument_discovery_panel import (
     BOX_STATE_BUSY,
@@ -25,6 +26,7 @@ from presentation.qt.instrument_discovery_panel import (
     DiscoveryPhase,
     DiscoveryWorker,
 )
+from presentation.qt.scan_card_scene import WAIT_CYCLE_MS
 
 from .support import DiscoveryPanelTestCase, registry
 
@@ -210,7 +212,7 @@ class DiscoveryPhaseTests(DiscoveryPanelTestCase):
 
     def test_the_full_cycle_policy_is_explicit_and_can_be_disabled(self):
         """产品要求完整一轮时由 ``WAIT_FOR_FULL_CYCLE`` 表达；关掉后结果一到就发牌。"""
-        with mock.patch.object(panel_module, "WAIT_FOR_FULL_CYCLE", False):
+        with mock.patch.object(flow_module, "WAIT_FOR_FULL_CYCLE", False):
             panel = self.make_panel()
             panel.request_scan()
             self._finish_worker(panel)
@@ -369,7 +371,7 @@ class DiscoveryPhaseTests(DiscoveryPanelTestCase):
         def broken(_mode):
             raise InstrumentDiscoveryError("设备表损坏")
 
-        with mock.patch.object(panel_module, "WAIT_FOR_FULL_CYCLE", False):
+        with mock.patch.object(flow_module, "WAIT_FOR_FULL_CYCLE", False):
             failed = self.make_panel(broken)
             failed.request_scan()
             self._finish_worker(failed)
@@ -396,6 +398,28 @@ class DiscoveryPhaseTests(DiscoveryPanelTestCase):
         panel.request_scan()
         self.assertIs(panel.phase(), DiscoveryPhase.DEALING)
         self.assertTrue(panel.deal_animation.is_running())
+
+    def test_the_pending_outcome_is_owned_by_the_shared_flow(self):
+        """挂起结论只由流程保存一份：面板视图直接读流程，不另存副本。"""
+        panel = self.make_panel()
+        self.assertIsInstance(panel._flow, flow_module.DiscoveryFlow)
+        panel.request_scan()
+        self._finish_worker(panel)
+        self.assertIs(panel.phase(), DiscoveryPhase.RESULT_PENDING)
+        self.assertIs(panel._pending_outcome, panel._flow.pending)
+        self.assertEqual(panel._pending_outcome[0], "completed")
+
+    def test_a_scan_that_outlived_one_cycle_lands_without_another_wait(self):
+        """扫描本身已超过一轮：结论一到就落位，不再等下一轮牌堆复原。"""
+        panel = self.make_panel()
+        panel.request_scan()
+        panel._flow._scan_started_at = monotonic() - WAIT_CYCLE_MS / 1000.0 - 0.1
+        self._finish_worker(panel)
+        self.assertIs(panel.phase(), DiscoveryPhase.DEALING)
+
+        panel.deal_animation.finish()
+        self.app.processEvents()
+        self.assertIs(panel.phase(), DiscoveryPhase.INTERACTIVE)
 
 
 if __name__ == "__main__":

@@ -1,28 +1,13 @@
 """Non-blocking wiring confirmation with a native modal window and QML content."""
 
-from matplotlib.backends.backend_agg import FigureCanvasAgg
 from PySide6.QtCore import QObject, Property, Slot
 from PySide6.QtWidgets import QDialog, QVBoxLayout
 
-from ..connection_diagram_model import build_diagram, dialog_size
+from ..connection_diagram_model import dialog_size
 from ..theme import TOKENS
 from .host import QuickHost
-from .plot import FrameProvider, agg_image
-
-
-def render_wiring(diagram_type):
-    figure, reason = build_diagram(diagram_type)
-    frame = None
-    if reason is None:
-        try:
-            canvas = FigureCanvasAgg(figure)
-            canvas.draw()
-            frame = agg_image(canvas)
-            if frame.isNull():
-                reason = "连接图渲染失败：图像为空"
-        except (OSError, RuntimeError, TypeError, ValueError) as error:
-            reason = f"连接图渲染失败: {error}"
-    return figure, frame, reason
+from .plot import FrameProvider
+from .wiring_render import render_wiring
 
 
 class WiringConfirmation(QDialog):

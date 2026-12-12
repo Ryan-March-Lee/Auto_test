@@ -4,7 +4,7 @@ from PySide6.QtCore import QObject, Property, Signal, Slot
 
 from ..connection_diagram_model import dialog_size
 from .plot import FrameProvider
-from .wiring_confirmation import render_wiring
+from .wiring_render import render_wiring
 
 
 class Wiring(QObject):

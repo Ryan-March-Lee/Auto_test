@@ -398,7 +398,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D3 分离接线图渲染与对话框宿主
 
-- [ ] 完成。预计一天。依赖 D0、A3。
+- [x] 完成。预计一天。依赖 D0、A3。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/quick/wiring_confirmation.py`、新增 `presentation/qt/quick/wiring_render.py`、`presentation/qt/quick/wiring.py`、`tests/ui/test_wiring_confirmation.py`。
 - **执行策略**为将 `render_wiring()` 放入 `quick/wiring_render.py`，复用 A3 的 `connection_diagram_model.build_diagram()` 与 `dialog_size()`；独立 `Wiring` 改为直接消费渲染模块，`WiringConfirmation` QDialog 宿主保留。

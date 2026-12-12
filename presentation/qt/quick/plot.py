@@ -9,16 +9,10 @@ from PySide6.QtQuick import QQuickImageProvider
 
 from ..realtime_plot import PlotFigure
 from ..theme import TOKENS
+from .agg_frame import agg_image
 from .host import QuickHost
 
 logger = logging.getLogger(__name__)
-
-
-def agg_image(canvas: FigureCanvasAgg) -> QImage:
-    width, height = canvas.get_width_height()
-    return QImage(
-        canvas.buffer_rgba(), width, height, width * 4, QImage.Format.Format_RGBA8888
-    ).copy()
 
 
 class FrameProvider(QQuickImageProvider):

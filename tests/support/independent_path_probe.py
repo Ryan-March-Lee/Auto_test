@@ -302,30 +302,6 @@ BASELINE_ROWS: tuple[BaselineRow, ...] = (
         symbols=('FrameProvider',),
     ),
     BaselineRow(
-        "presentation.qt.quick.wiring",
-        "presentation.qt.quick.wiring_confirmation",
-        "D3",
-        symbols=('render_wiring',),
-    ),
-    BaselineRow(
-        "presentation.qt.quick.wiring_confirmation",
-        "PySide6.QtWidgets",
-        "D3",
-        symbols=('QDialog', 'QVBoxLayout'),
-    ),
-    BaselineRow(
-        "presentation.qt.quick.wiring_confirmation",
-        "presentation.qt.quick.host",
-        "D3",
-        symbols=('QuickHost',),
-    ),
-    BaselineRow(
-        "presentation.qt.quick.wiring_confirmation",
-        "presentation.qt.quick.plot",
-        "D3",
-        symbols=('FrameProvider', 'agg_image'),
-    ),
-    BaselineRow(
         "presentation.qt.quick.workspace",
         "presentation.qt.stage_result_selection",
         "D7",
@@ -382,7 +358,6 @@ RUNTIME_BASELINE: tuple[RuntimeRow, ...] = (
     RuntimeRow("presentation.qt.pages", "D6"),
     RuntimeRow("presentation.qt.quick.host", "D5"),
     RuntimeRow("presentation.qt.quick.plot", "D5"),
-    RuntimeRow("presentation.qt.quick.wiring_confirmation", "D3"),
     RuntimeRow("presentation.qt.readout_surface", "D3b"),
     RuntimeRow("presentation.qt.realtime_plot", "D4"),
     RuntimeRow("presentation.qt.scan_card", "D7"),

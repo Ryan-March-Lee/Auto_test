@@ -739,6 +739,49 @@
   - `test_results/pg05/D2f/record.md` 审查时缺失，落盘时已补写（D-079）。
 - 证据位置：本行、`test_results/pg05/D2f/record.md`（命令原文与退出码）、`ast.txt`、`ast_compare.py`、`case-diff-ui.txt`、`case-diff-integration.txt`、`compare_cases.py`、`gate-before.log`、`gate.log`、`baseline-after.log`、`reproof.txt`、`reproof.py`、`unittest-before.log`、`unittest.log`、`integration-snapshot-before.log`、`integration-snapshot.log`、`integration.log`、`snapshot-display.log`；长期基线在 `tests/support/independent_path_probe.py`。
 
+### D3 · 分离接线图渲染与对话框宿主
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`eff6bed5467197160758cd2e5d4fde613e71ab1e`（HEAD；审查范围为该提交到工作树；开始前工作树干净，执行与审查期间 HEAD 未变）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级；Qt 用例离屏。
+- 实际修改文件：
+  - 新增 `presentation/qt/quick/wiring_render.py`：原文迁入 `render_wiring()`；只导入 `FigureCanvasAgg`、`..connection_diagram_model.build_diagram`、`.agg_frame.agg_image`，不导入 `QDialog`/`QuickHost`/`wiring_confirmation`/`quick.plot`。
+  - 新增 `presentation/qt/quick/agg_frame.py`：从 `quick/plot.py` 原文迁入 `agg_image()`；只导入 `FigureCanvasAgg` 与 `PySide6.QtGui.QImage`。
+  - `presentation/qt/quick/wiring_confirmation.py`：删除 `render_wiring()`、`FigureCanvasAgg` 与 `agg_image` 导入；保留 `WiringConfirmation` QDialog 宿主与 `_WiringAdapter`，`render_wiring` 改从 `wiring_render` 导入，`FrameProvider` 仍来自 `plot`。
+  - `presentation/qt/quick/wiring.py`：`render_wiring` 改从 `.wiring_render` 导入；`dialog_size` 仍来自 A3 模型，`FrameProvider` 仍来自 `plot`（D5 迁移项）。
+  - `presentation/qt/quick/plot.py`：删除 `agg_image()` 定义，改为从 `.agg_frame` 导入同名对象；`FrameProvider`、`_PlotAdapter`、`_AggPlot`、`QuickPlotWidget`、`QuickPlot` 与 `logger` 保持不变（范围外机械接入，D-082）。
+  - `tests/support/independent_path_probe.py`：删除 D0 基线中 D3 的 4 条静态行（`wiring -> wiring_confirmation`、`wiring_confirmation -> PySide6.QtWidgets`、`-> quick.host`、`-> quick.plot`）与 1 条运行时行（范围外，D0 澄清授权，D-083）。
+  - `tests/ui/test_wiring_confirmation.py`：导入改指 `wiring_render`；缺图用例的 `agg_image` patch 目标改到 `wiring_render`；新增 4 项直接用例（渲染模块闭包、路径 1/2 帧尺寸与 A3 窗口尺寸、未知图类型、`agg_image` 单一实现），共 7 项。
+- 判据与结果：
+  - 命令判定：通过——改动前 `& $python -m unittest tests.ui.test_wiring_confirmation -v` 为 `Ran 3 tests ... OK`；改动后 `Ran 7 tests ... OK`（退出码 0）。`& $python tools/run_tests.py --layer integration` 退出码 0，耗时 456.7 s；编译检查、依赖锁、176 项仓库门禁、1888 项 UI、27 个接线模块全部 `OK`。
+  - 比对判定：`test_results/pg05/D3/ast_compare.py` 退出码 0，`moved=2 stayed=8 added=0 failures=0`；`render_wiring`、`agg_image` 与 8 项留存定义全部 `equal`，旧侧两文件的顶层定义 10/10 已分类，函数/方法内部导入 0。固定数据渲染哈希：路径 1 帧 1200×270、SHA-256 `3ebe…`，路径 2 帧 1300×277、SHA-256 `6054…`，迁移前后逐字节相同；窗口尺寸 `920×286` / `920×280`，与 A3 历史交付记录一致（D-084）。
+  - 清单核对：独立路径门禁 5 项 `OK`（含注入负例）；D0 静态行 27→23、运行时 13→12（D2f 记录为 27/13），`baseline-after.json` 不再有 `wiring_confirmation` 边；`wiring.py:7` 直接导入 `wiring_render`；旧 revision 拒绝由未改动的 `test_independent_configuration_wizard` 在 integration 复跑中覆盖。
+  - 命令原文、退出码与耗时见步骤证据 `test_results/pg05/D3/record.md`。
+- 反证：
+  - 单一实现：`def render_wiring` 与 `def agg_image` 全仓各 1 处；`wiring_render`、`wiring_confirmation`、`wiring` 的 `render_wiring` 是同一对象；`plot`、`wiring_render` 的 `agg_image` 与 `agg_frame` 是同一对象（`reproof.txt`）。
+  - 旧路径不可达：`wiring_confirmation.py` 零 `render_wiring` 定义，宿主只剩 `WiringConfirmation`/`_WiringAdapter`；旧模块已不在独立路径静态闭包与独立进程 `sys.modules` 中；`wiring_render` 闭包只含 `connection_diagram_model`、`agg_frame` 与自身，不含 `quick.host`/`wiring_confirmation`/`quick.plot`。
+  - 缺图与取消：patch `agg_image` 返回空图时 `reason=连接图渲染失败：图像为空`、确认按钮禁用；取消与就绪确认行为与迁移前一致。
+  - 无第二套缓存：渲染函数每次返回新 `(figure, frame, reason)`，QDialog 与 QML 浮层各自持有结果，`Wiring` 的 revision/ready 逻辑未改。
+- 未授权决定：
+  1. `agg_image()` 的落点从计划默认的 `quick/plot.py` 改为新增 `quick/agg_frame.py`，`quick/plot` 以同名绑定保留（D-081）。
+  2. 新增用例硬编码基线帧尺寸 1200×270 / 1300×277 与窗口 920×286 / 920×280，均为基线实值，只收紧断言（D-087）。
+- 计划澄清/范围偏差：
+  - D-081（范围偏差，open，D5）：D5 计划文本写 `quick/plot` 保留 `agg_image()`；按“同名无宿主绑定”解释，实现落在 `agg_frame`，`quick/plot.agg_image` 仍可用且与实现同对象；D5 前需修订计划文本。
+  - D-082（范围偏差，closed）：`quick/plot.py` 为迁出辅助的直接消费者，仅删除定义并改导入地址。
+  - D-083（范围偏差，closed）：`tests/support/independent_path_probe.py` 删 D3 基线行，D0 澄清预先授权。
+  - D-084（文档，closed）：A3 记录已从当前计划/执行记录移除，尺寸经 `ef3a52a` A3 表与独立复算核对。
+  - D-085（文档，fixed）：AST 脚本初版把模块级 `logger` 当未分类，已列入 stayed 并复跑 `failures=0`。
+  - D-086（文档，fixed）：审查时本行、计划勾选与 D-081～D-085 尚未落盘，落盘时补齐。
+- 判定：非阻断
+- 跨步债务：新增 open 1 条（D-081）；本步负责的 open 清零 0/0。
+- 阻断解除条件：—
+- 剩余差异：
+  - D-081 仍 `open`（D5 前修订计划文本）。
+  - D-060、D-063 仍 `open`，责任在 D7；本步不处置。
+  - `quick/wiring.py` 仍从 `quick.plot` 取 `FrameProvider`（D0 的 D5 行），D5 迁出绘图宿主时清零。
+  - `quick/wiring_confirmation.py` 仍是 Widgets 宿主（`QDialog`/`QuickHost`），由 `cable_loss_page` 使用，随 H3/H11 退役。
+- 证据位置：本行、`test_results/pg05/D3/record.md`（命令原文与退出码）、`ast.txt`、`ast_compare.py`、`hashes-before.txt`、`hashes-after.txt`、`render_hashes.py`、`gate-before.log`、`gate.log`、`baseline-after.log`、`baseline-after.json`、`reproof.txt`、`reproof.py`、`imports.txt`、`imports.py`、`unittest-before.log`、`unittest.log`、`integration.log`；审查复跑 `review-unittest.log`、`review-ast.log`、`review-integration.log`、`review-hashes.txt`。长期基线在 `tests/support/independent_path_probe.py`。
+
 ## 偏差台账
 
 | 编号 | 步骤 | 现象 | 类别 | 严重度 | 阻断 | 状态 | 处置/理由 | 影响后续步骤 | 证据 |
@@ -821,6 +864,13 @@
 | D-078 | D2f | 宿主 `quick/snapshot.py` 经导入绑定仍可取 `SnapshotList`/`SnapshotName` | 未授权决定 | 低 | 否 | closed | 理由：`SnapshotPicker`/`request_name` 自身使用、同一对象、无 `__all__` 导出、外部零消费者；H11 删宿主即消失，无需后续动作 | 无 | `test_results/pg05/D2f/reproof.txt`（`host_same_*`/`single_definition`）、全仓 grep |
 | D-079 | D2f | 审查时证据目录缺 `record.md`，基线/运行时/命令原文与退出码仅散落日志 | 文档 | 低 | 否 | fixed | 已修：落盘补写 `test_results/pg05/D2f/record.md`，含基线与运行时、不变量落地、命令与退出码、证据清单 | 无 | `test_results/pg05/D2f/record.md` |
 | D-080 | D2f | 判据点名的 `tests/ui/test_quick_restyle_forms` 只含表单桩类，unittest 计 0 用例；实际执行仅快照对话框 6 项 | 计划冲突 | 低 | 否 | closed | 理由：文件与基线 `1ee258e` 内容一致、本步未改；快照列表/刷新/选择/命名/配置往返由 `tests/integration/test_quick_configuration_wizard` 14 项与 reproof 行为项覆盖，门禁未降 | 无 | `test_results/pg05/D2f/unittest.log`、`integration-snapshot.log`、`reproof.txt` |
+| D-081 | D3 | `agg_image()` 由 `quick/plot.py` 迁至新增 `quick/agg_frame.py`；D5 计划文本仍写 `quick/plot` 保留 `agg_image()` | 范围偏差 | 低 | 否 | open | 接受：AST `equal`、三处同一对象、路径1/2 帧哈希不变、渲染闭包无 `QuickHost`；D5 前修订计划文本后可转 closed | D5 | `ast.txt`、`review-hashes.txt`、`reproof.txt` |
+| D-082 | D3 | 范围外 `quick/plot.py` 改为从 `agg_frame` 导入，其余定义未动 | 范围偏差 | 低 | 否 | closed | 仅导入地址机械接入；`FrameProvider` 等 5 项 stayed AST 全 `equal` | 无 | `ast.txt`、`git diff` |
+| D-083 | D3 | `tests/support/independent_path_probe.py` 删 D3 静态 4 行+运行时 1 行 | 范围偏差 | 低 | 否 | closed | D0 澄清授权；静态 27→23、运行时 13→12；门禁 5 项 OK | 无 | `baseline-after.log`、`gate.log` |
+| D-084 | D3 | 当前计划/执行记录已无 A3 记录，尺寸取自历史交付 | 文档 | 低 | 否 | closed | 已核 `ef3a52a` A3 表：混合入口 920×286 / 920×280，与独立复算一致 | 无 | `ef3a52a` A3 表、`review-hashes.txt` |
+| D-085 | D3 | `ast_compare.py` 初版把模块级 `logger` 当未分类，已修 | 文档 | 低 | 否 | fixed | 复跑 `failures=0`；`logger` 列入 stayed 且 `equal`；10/10 分类，函数内导入 0 | 无 | `review-ast.log`、`ast.txt` |
+| D-086 | D3 | 执行记录缺 D3 行、计划 D3 未勾选、D-081～D-085 未落主台账 | 文档 | 低 | 否 | fixed | 已修：本行与计划第 401 行已补齐，D-081～D-085 已入台账 | 无 | 本文件 D3 行、计划第 401 行 |
+| D-087 | D3 | 新增用例硬编码基线帧尺寸 1200×270 / 1300×277 与窗口 920×286 / 920×280 | 未授权决定 | 低 | 否 | closed | 均为基线实值，仅收紧断言，不改变行为或容差 | 无 | `tests/ui/test_wiring_confirmation.py`、`hashes-before.txt` |
 
 
 约定：

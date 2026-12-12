@@ -13,6 +13,7 @@ from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication
 
 from presentation.qt import welcome_page
+from presentation.qt import welcome_paint
 from presentation.qt.quick import mode_button_item
 
 
@@ -23,7 +24,7 @@ def _flush(item) -> None:
 
 
 class ModeButtonParityTests(unittest.TestCase):
-    """按钮尺寸、绘制与动效都来自 ``welcome_page``，两个入口因此同一份结果。"""
+    """按钮尺寸、绘制与动效都来自 ``welcome_paint``，两个入口因此同一份结果。"""
 
     @classmethod
     def setUpClass(cls):
@@ -35,7 +36,7 @@ class ModeButtonParityTests(unittest.TestCase):
                 button = welcome_page.ModeChoiceButton("无驱放测试")
                 button.set_scale(scale)
                 self.assertEqual(
-                    welcome_page.mode_button_size("无驱放测试", scale),
+                    welcome_paint.mode_button_size("无驱放测试", scale),
                     button.sizeHint(),
                     "QML 绘制项的尺寸必须与 Widgets 的 sizeHint 逐像素一致",
                 )
@@ -49,7 +50,7 @@ class ModeButtonParityTests(unittest.TestCase):
         item.layoutScale = 0.8
         self.assertEqual(
             QSize(round(item.implicitWidth()), round(item.implicitHeight())),
-            welcome_page.mode_button_size("有驱放测试", 0.8),
+            welcome_paint.mode_button_size("有驱放测试", 0.8),
         )
 
     def test_shared_paint_function_draws_the_resting_capsule(self):
@@ -57,7 +58,7 @@ class ModeButtonParityTests(unittest.TestCase):
         image.fill(QColor(0, 0, 0, 0))
         painter = QPainter(image)
         try:
-            welcome_page.paint_mode_button(
+            welcome_paint.paint_mode_button(
                 painter, QRectF(0, 0, 190, 80), "无驱放测试",
                 scale=1.0, sweep=0.0, foreground=0.0,
             )
@@ -73,7 +74,7 @@ class ModeButtonParityTests(unittest.TestCase):
         image.fill(QColor(0, 0, 0, 0))
         painter = QPainter(image)
         try:
-            welcome_page.paint_mode_button(
+            welcome_paint.paint_mode_button(
                 painter, QRectF(0, 0, 190, 80), "无驱放测试",
                 scale=1.0, sweep=1.0, foreground=1.0,
             )

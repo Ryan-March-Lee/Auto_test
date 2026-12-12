@@ -3,7 +3,7 @@
 import unittest
 
 from presentation.qt import instrument_card_model, rack_paint, scan_card, scan_card_scene
-from presentation.qt import welcome_page, action_button, card_deal_scene
+from presentation.qt import welcome_paint, action_button, card_deal_scene
 from presentation.qt import power_card, power_card_wall
 from presentation.qt.quick import theme as quick_theme_module
 from presentation.qt.quick.theme import DERIVED_KEY_SUFFIXES, quick_theme
@@ -60,43 +60,43 @@ class QuickThemeTests(unittest.TestCase):
         self.assertEqual(theme["motionWaitPauseMs"], scan_card_scene.WAIT_PAUSE_MS)
         self.assertEqual(theme["motionScanHoverMs"], scan_card.HOVER_DURATION)
 
-    def test_welcome_geometry_and_motion_match_welcome_page(self):
+    def test_welcome_geometry_and_motion_match_welcome_paint(self):
         theme = self.theme()
         self.assertEqual(theme["welcomeReferenceWidth"],
-                         welcome_page.REFERENCE_SIZE.width())
+                         welcome_paint.REFERENCE_SIZE.width())
         self.assertEqual(theme["welcomeReferenceHeight"],
-                         welcome_page.REFERENCE_SIZE.height())
-        self.assertAlmostEqual(theme["welcomeScaleMin"], welcome_page.SCALE_MIN)
-        self.assertAlmostEqual(theme["welcomeScaleMax"], welcome_page.SCALE_MAX)
+                         welcome_paint.REFERENCE_SIZE.height())
+        self.assertAlmostEqual(theme["welcomeScaleMin"], welcome_paint.SCALE_MIN)
+        self.assertAlmostEqual(theme["welcomeScaleMax"], welcome_paint.SCALE_MAX)
         self.assertAlmostEqual(theme["welcomeTitlePointSize"],
-                               welcome_page.TITLE_POINT_SIZE)
+                               welcome_paint.TITLE_POINT_SIZE)
         self.assertAlmostEqual(theme["welcomeSubtitlePointSize"],
-                               welcome_page.SUBTITLE_POINT_SIZE)
+                               welcome_paint.SUBTITLE_POINT_SIZE)
         self.assertAlmostEqual(theme["welcomeModePointSize"],
-                               welcome_page.MODE_BUTTON_POINT_SIZE)
+                               welcome_paint.MODE_BUTTON_POINT_SIZE)
         self.assertAlmostEqual(theme["welcomeLoadPointSize"],
-                               welcome_page.LOAD_LINK_POINT_SIZE)
-        self.assertAlmostEqual(theme["welcomePillHeight"], welcome_page.PILL_HEIGHT)
+                               welcome_paint.LOAD_LINK_POINT_SIZE)
+        self.assertAlmostEqual(theme["welcomePillHeight"], welcome_paint.PILL_HEIGHT)
         self.assertAlmostEqual(theme["welcomePillPaddingX"],
-                               welcome_page.PILL_PADDING_X)
+                               welcome_paint.PILL_PADDING_X)
         self.assertAlmostEqual(theme["welcomeContentGap"],
-                               welcome_page.CONTENT_GAP)
-        self.assertAlmostEqual(theme["welcomeArrowSize"], welcome_page.ARROW_SIZE)
+                               welcome_paint.CONTENT_GAP)
+        self.assertAlmostEqual(theme["welcomeArrowSize"], welcome_paint.ARROW_SIZE)
         self.assertAlmostEqual(theme["welcomeArrowGlyphHeight"],
-                               welcome_page.ARROW_GLYPH_HEIGHT)
+                               welcome_paint.ARROW_GLYPH_HEIGHT)
         self.assertAlmostEqual(theme["welcomeShadowMargin"],
-                               welcome_page.SHADOW_MARGIN)
+                               welcome_paint.SHADOW_MARGIN)
         self.assertAlmostEqual(theme["welcomeShadowOffset"],
-                               welcome_page.SHADOW_OFFSET)
+                               welcome_paint.SHADOW_OFFSET)
         self.assertAlmostEqual(theme["welcomeShadowSpread"],
-                               welcome_page.SHADOW_SPREAD)
+                               welcome_paint.SHADOW_SPREAD)
         self.assertEqual(theme["welcomeShadowLayers"],
-                         welcome_page.SHADOW_LAYERS)
+                         welcome_paint.SHADOW_LAYERS)
         self.assertEqual(theme["welcomeShadowAlpha"],
-                         welcome_page.SHADOW_ALPHA)
-        self.assertEqual(theme["motionWelcomeFillMs"], welcome_page.FILL_DURATION)
+                         welcome_paint.SHADOW_ALPHA)
+        self.assertEqual(theme["motionWelcomeFillMs"], welcome_paint.FILL_DURATION)
         self.assertEqual(theme["motionWelcomeForegroundMs"],
-                         welcome_page.FOREGROUND_DURATION)
+                         welcome_paint.FOREGROUND_DURATION)
 
     def test_action_button_geometry_matches_action_button_module(self):
         theme = self.theme()

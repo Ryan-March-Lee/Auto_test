@@ -200,7 +200,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### B8 迁出欢迎按钮绘制
 
-- [ ] 完成。预计半天。依赖 B4 的 `quick/theme.py` 合并顺序。
+- [x] 完成。预计半天。依赖 B4 的 `quick/theme.py` 合并顺序。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/welcome_page.py`、新增 `presentation/qt/welcome_paint.py`、`presentation/qt/quick/mode_button_item.py`、`presentation/qt/quick/theme.py`、`presentation/qt/quick/qml_types.py`；新增 `tests/ui/test_welcome_paint.py`，保留 `tests/ui/test_welcome_page.py`、`tests/ui/test_quick_mode_button.py`。
 - **执行策略**为将欢迎尺寸令牌、按钮几何、`mode_button_size()`、`mode_button_text_width()`、`paint_mode_button()` 迁到 `welcome_paint.py`，双端迁移调用；`welcome_page.py` 只保留 `ModeChoiceButton`、`WelcomePage` 与 `apply_test_mode` 再导出。

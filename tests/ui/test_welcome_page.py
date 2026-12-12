@@ -32,7 +32,7 @@ def _page():
 
 def _pixel(button, x_ratio: float, y_ratio: float) -> QColor:
     """按钮胶囊内某点的实际颜色；比例相对胶囊本体，跳过四周画阴影的留白。"""
-    from presentation.qt.welcome_page import SHADOW_MARGIN
+    from presentation.qt.welcome_paint import SHADOW_MARGIN
 
     image = button.grab().toImage()
     scale = image.width() / button.width()

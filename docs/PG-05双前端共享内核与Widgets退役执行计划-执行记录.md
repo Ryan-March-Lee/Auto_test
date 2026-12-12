@@ -253,6 +253,46 @@
   - 宿主仍保留 `PowerCardMorphItem`/`paint_power_card_morph` 导入绑定供覆盖层使用（非对外导出；H9b 退役覆盖层时一并清理）。
 - 证据位置：本行、`test_results/pg05/B7/ast.txt`、`ast_compare.py`、`baseline/power_card_morph.py`、`keyframes/{before,after}.txt`、`keyframes/{before,after}/`、`compare_frames.py`、`compare.txt`、`ui.log`、`unittest.log`、`integration.log`、`integration-quick.log`、`imports.txt`、`reproof.txt`、`reproof.py`、`render_hashes.py`；审查复跑 `review-{unittest-scene,ui,integration,ast,reproof}.log`、`review-baseline-repro.py`/`.txt`、`review-after-repro.log`/`.txt`、`review-{before,after}-frames/`。
 
+### B8 · 迁出欢迎按钮绘制
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`5840cfa3ccdc99a8b0078ca0b053edf09e5bc277`（HEAD；审查范围为该提交到工作树）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级；无头绘制用 `QT_QPA_PLATFORM=offscreen`。
+- 实际修改文件：
+  - 新增 `presentation/qt/welcome_paint.py`：从基线 `welcome_page.py` 按原行段迁入 28 个尺寸/颜色令牌（`REFERENCE_SIZE` … `_ARROW_GLYPH`）、10 个绘制函数（`_mode_button_shadow_paths` … `_arrow_glyph`，含 `mode_button_size`/`mode_button_text_width`/`paint_mode_button`）；只导入 QtCore/QtGui 与 `theme` 的 `FONT_FAMILIES`/`TOKENS`，不导入 QtWidgets、不导入 `welcome_page`；`_PILL_FACE.setAlpha(236)` 与其赋值同段保留。
+  - `presentation/qt/welcome_page.py`：删除迁出定义，改从 `welcome_paint` 导入（含宿主自用的私有辅助）；只保留 `ModeChoiceButton`、`WelcomePage`、`apply_test_mode` 再导出，以及页面背景绘制 `_welcome_background`/`_MASK_STOPS`；`__all__` 仍为 `["ModeChoiceButton", "WelcomePage"]`。
+  - `presentation/qt/quick/mode_button_item.py`：`mode_button_size`/`paint_mode_button` 改从 `..welcome_paint` 导入，docstring 同步指向共享绘制模块。
+  - `presentation/qt/quick/theme.py`：19 个欢迎令牌改从 `..welcome_paint` 导入（数值与键名未变），模块 docstring 同步。
+  - `presentation/qt/quick/qml_types.py`：注册说明同步为 `welcome_paint.paint_mode_button`（纯文档）。
+  - `presentation/qt/quick/Welcome.qml`：一处注释由 `welcome_page.paint_mode_button` 改为 `welcome_paint.paint_mode_button`（纯文档，审查登记 D-033）。
+  - `tests/ui/test_welcome_page.py`、`tests/ui/test_quick_mode_button.py`：`SHADOW_MARGIN`/`mode_button_size`/`paint_mode_button` 的导入来源改指 `welcome_paint`，断言、容差与用例数不变。
+  - `tests/ui/test_quick_theme.py`：欢迎令牌比对目标由 `welcome_page` 改为 `welcome_paint`，22 行取值断言与用例数不变。
+  - 新增 `tests/ui/test_welcome_paint.py`：9 个直接用例（子进程导入闭包无 QtWidgets/无欢迎页宿主、公开面与宿主导入同一对象、尺寸公式与 `sizeHint` 逐像素一致、字宽随缩放、静止白胶囊/扫满强调色、确定性哈希、画笔状态还原、`_PILL_FACE` 半透明底）。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_welcome_paint tests.ui.test_welcome_page tests.ui.test_quick_mode_button -v` → 退出码 0，`Ran 17 tests ... OK`；`& $python tools/run_tests.py --layer ui` → 退出码 0，编译检查、依赖锁与仓库门禁全过，`Ran 1828 tests ... OK`（59.5s）；补充 `& $python tools/run_tests.py --layer integration` → 退出码 0，28 个接线模块 `OK`。
+  - 比对判定（AST）：`& $python test_results/pg05/B8/ast_compare.py` → 退出码 0，`moved=38 (constants=28 functions=10) stayed=4 failures=0`，39 行 `equal`；基线 43 个顶层名全部归类，宿主/绘制模块顶层集合精确相等；规范化只忽略顶层 import、模块/函数/类 docstring 与位置，无方法转模块函数。审查者读取映射表并独立复跑，结果一致。
+  - 比对判定（关键帧/几何）：`render_hashes.py` 在改动前后各抓 13 个按钮帧（scale 0.6/1.0/1.3/1.5 × sweep/foreground、按下、焦点）与 4 个页面尺寸下的 34 行几何/字号/整页抓图；两次 before 复跑一致（确定性）；`compare_frames.py before.txt after.txt` → `frames_before=13 frames_after=13 geometry_before=34 geometry_after=34 diff_lines=0 equal=True`。审查者另以 `git show 5840cfa3:...` 的基线文件独立重放，13 帧+33 行几何与 after 全等（`review-baseline-render.txt`）。
+  - 清单核对：`git grep --untracked -n "from .*welcome_page import" -- presentation/qt/quick` → 1（0 行）；剩余消费者仅 `main_window.py`（`WelcomePage`/`apply_test_mode`，再导出登记 H11）、两个保留测试的 `ModeChoiceButton`/`WelcomePage` 与 `apply_test_mode`、`tools/qml_widget_parity.py`（`WelcomePage`），以及新增测试对 `ModeChoiceButton` 的几何比对。`quick/theme.py` 与 `quick/mode_button_item.py` 全部改指 `welcome_paint`。
+- 反证：`reproof.py` 16/16 `ok`：`welcome_page.paint_mode_button`/`mode_button_size` 与 `welcome_paint` 及 `mode_button_item` 为同一对象；`paint_mode_button.__module__` 为 `welcome_paint`；宿主顶层无任何迁出符号定义；`welcome_paint` 子进程闭包 `PySide6.QtWidgets=[]`、`welcome_page=False`；Quick 按钮绘制项闭包 `welcome_page=False`；`mode_button_size` 在 1.0/0.6 仍为 217x88/143x67；`_PILL_FACE.alpha()==236`。失败模式复核：①尺寸公式同名同值，QML 未取到不同尺寸（关键帧与几何零差异）；②`welcome_page` 不再被 Quick 导入（闭包证据），QWidget 只在宿主侧出现（`quick/theme.py` 的 QtWidgets 来自既有 `action_button` 导入，属 B9 目标，非欢迎页宿主）。
+- 未授权决定：
+  1. `welcome_paint.__all__` 只列公开令牌与三个绘制入口；私有辅助不计入（宿主按 B5/B6 惯例以私有名导入）。审查接受。影响后续：无。
+  2. `welcome_page` 除声明的 `apply_test_mode` 外，仍以模块级导入绑定形式隐式再导出全部 38 个迁出名（外部零消费者，`reproof` 证实与 `welcome_paint` 同一对象）。登记 D-031，随 H7 删除宿主自然清零（台账行 1145），若 H7 保留宿主则按 H11 收口。
+  3. `ModeChoiceButton._text_width`/`_sweep_circle` 为既有空壳委托（基线即无调用方），保留以满足成员集 AST 相等，非本步引入。审查接受。影响后续：无。
+  4. 页面背景绘制 `_welcome_background`/`_MASK_STOPS` 留在宿主（见计划澄清 #1）。审查接受。影响后续：无。
+- 计划澄清/范围偏差：
+  - 计划澄清 #1：`welcome_page.py` “只保留 `ModeChoiceButton`、`WelcomePage` 与 `apply_test_mode` 再导出”按保守原则解释为“迁出尺寸令牌 + 按钮几何 + 绘制”；页面背景属于宿主自有绘制，留在宿主，全库仅此一份，未新增第二套实现（与 B5～B7 宿主保留自有 token 一致）。
+  - 计划澄清 #2：`apply_test_mode` 维持基线形态（模块级导入再导出、未入 `__all__`），与计划文本及再导出登记（H11）一致；`welcome_page.__all__` 原本不含迁出符号，故未改。
+  - 范围偏差 #3：`tests/ui/test_quick_theme.py` 不在「修改范围」也未列入「保留」清单，但它是迁出令牌的直接消费者，仅把 22 行比对目标改指 `welcome_paint`（断言/容差/用例数不变）。审查判为非阻断（D-032）。
+  - 范围偏差 #4：`presentation/qt/quick/Welcome.qml` 仅修正一处注释指向（纯文档，D-033）。
+  - 证据方法 #5：`keyframes/README.txt` 初稿把 before 记作“基线提交渲染”，实为改动前工作树（宿主路径与基线同类）；已修正措辞，审查者的基线独立重放补强为证据（D-027）。`quick-closure.txt` 初稿三行无标签且与 `reproof` 口径混淆，已按模块分别重生成（D-028）。证据脚本绑定本步基线与本步文件，属步骤内证据（与 B5～B7 同性质）；长期视觉基线仍在版本化的 `docs/qml-widget-baseline/phase-1-welcome/`。
+- 判定：非阻断
+- 阻断解除条件：—
+- 剩余差异：
+  - `welcome_page` 以导入绑定隐式再导出 38 个迁出名（外部零消费者，D-031；随 H7 宿主退役清零）。
+  - `quick/theme.py` 的 `PySide6.QtWidgets` 闭包来自既有 `action_button` 常量导入，属 B9 范围，本步未改。
+  - D-012 的 B8 部分（欢迎绘制定义迁出）已履行；`_POINT_SIZE` 残余归 B9（D-030）。
+- 证据位置：本行、`test_results/pg05/B8/ast.txt`、`ast_compare.py`、`baseline/welcome_page.py`、`keyframes/{before,after,before-run2}.txt`、`keyframes/{before,after}/`、`keyframes/compare.txt`、`keyframes/README.txt`、`render_hashes.py`、`compare_frames.py`、`ui.log`、`unittest.log`、`unittest-required.log`、`integration.log`、`imports.txt`、`quick-closure.txt`、`reproof.txt`、`reproof.py`、`split_welcome_page.py`；审查复跑 `review-{ast,unittest,ui,reproof}.txt/.log`、`review_baseline_render.py`/`review-baseline-render.txt`、`b5-criterion-grep.txt`。
+
 ## 偏差台账
 
 | 编号 | 步骤 | 现象 | 类别 | 严重度 | 阻断 | 处置 | 影响后续步骤 | 证据 |
@@ -283,6 +323,13 @@
 | D-024 | B6 | `tests/ui/test_rack_overview_page.py:41` 仍从宿主导入 `RackCardEntry`（宿主自身使用的导入名可达，非再导出） | 残留消费点 | 低 | 否 | 登记：H9a 删除页面/测试时一并清理，不改测试 | H9a | `imports.txt`、`tests/ui/test_rack_overview_page.py:41` |
 | D-025 | B7 | 审查时执行记录尚无 B7 步骤行（计划证据落点首项；D-019 关闭行也待写） | 证据缺项 | 低 | 否 | 已修：本文件已写入 B7 行并关闭 D-019 | 无 | 本文件 B7 行、审查回传 |
 | D-026 | B7 | 宿主 `__all__` 收敛为 `["PowerCardMorphOverlay"]`；`PowerCardMorphItem`/`paint_power_card_morph` 仅作为覆盖层自身导入绑定可达 | 未授权决定 | 低 | 否 | 接受：场景是唯一实现，旧绑定非对外导出、无 star-import 消费者 | H9b | B7 行、`test_results/pg05/B7/ast.txt`、`reproof.txt` |
+| D-027 | B8 | `keyframes/README.txt` 初稿把 before 记作“基线提交渲染”，实为改动前工作树宿主路径 | 证据方法 | 低 | 否 | 已修：README 改为“改动前工作树（＝基线实现）”；审查者以基线文件独立重放，13 帧+33 行全等 | 无 | `keyframes/README.txt`、`review-baseline-render.txt` |
+| D-028 | B8 | `quick-closure.txt` 初稿三行无标签，把 Quick 按钮项与 `quick/theme.py` 两个闭包混在一起，与 `reproof` 口径不符 | 证据缺项 | 低 | 否 | 已修：按模块重生成（`mode_button_item`：welcome_page=False、QtWidgets=[]；`theme`：welcome_page=False、welcome_paint=True、QtWidgets 来自既有 `action_button`） | B9（theme 的 QtWidgets 闭包） | `quick-closure.txt`、`reproof.txt` |
+| D-029 | B8 | 审查时执行记录尚无 B8 行、计划 B8 未勾选 | 证据缺项 | 低 | 否 | 已修：本文件已写入 B8 步骤记录，计划已勾选（同 D-014/D-023/D-025 惯例） | 无 | 本文件 B8 行、计划 B8 复选框 |
+| D-030 | B8（D-012 续） | `_POINT_SIZE` 残余：`quick/theme.py` 现从 `welcome_paint` 消费 4 个 point-size 令牌；`action_pill_item.py`/`theme.py` 的 `_POINT_SIZE` 属动作按钮，未在本步扩大范围 | 计划澄清 | 低 | 否 | D-012 的 B8 部分已履行（欢迎绘制定义迁出），余项归 B9 关闭 | B9 | `b5-criterion-grep.txt` |
+| D-031 | B8 | `welcome_page` 以模块级导入绑定形式隐式再导出全部 38 个迁出符号（外部零消费者，与 `welcome_paint` 同一对象） | 未授权决定 | 低 | 否 | 登记：随 H7 删除 `welcome_page.py`（台账行 1145）自然清零；若 H7 保留宿主则按 H11 收口 | H7（或 H11） | 本文件 B8 行、`reproof.txt` |
+| D-032 | B8 | 范围外 `tests/ui/test_quick_theme.py` 欢迎令牌比对机械改指 `welcome_paint`（22 行） | 范围偏差 | 低 | 否 | 接受：断言、容差、用例数不变，审查判为非阻断 | 无 | 该文件、`review-unittest.log` |
+| D-033 | B8 | `presentation/qt/quick/Welcome.qml:43` 注释仍写 `welcome_page.paint_mode_button`（实际 `welcome_paint`） | 文档 | 低 | 否 | 已修：注释改指共享绘制模块，无行为变化 | 无 | `Welcome.qml:43`、`imports.txt` |
 
 ## 待核实
 

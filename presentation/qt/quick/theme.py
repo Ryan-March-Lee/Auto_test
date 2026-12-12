@@ -17,7 +17,7 @@
 - 动效时长（``motionStageMs`` / ``motionBreathMs`` / ``motionDealFlyMs`` …）：取
   ``theme`` 的 ``MOTION_*`` 常量与各动效模块的时长，两个入口共用同一条时间轴。
 
-``presentation.qt.device_cards``、``scan_card``、``scan_card_scene``、``welcome_page``、
+``presentation.qt.device_cards``、``scan_card``、``scan_card_scene``、``welcome_paint``、
 ``action_button`` 的可复用常量在这里直接引用；``rack_paint`` 与
 ``power_card_paint`` 的尺寸是界面私有的（``_DESIGN_WIDTH`` 之类），因此在本模块里以同名值
 登记，并由 ``tests/ui/test_quick_theme.py`` 与 Widgets 侧逐项比对，任何一侧改动都会让比对失败。
@@ -100,7 +100,7 @@ from ..theme import (
     SOFT_CARD_RADIUS,
     TOKENS,
 )
-from ..welcome_page import (
+from ..welcome_paint import (
     ARROW_GLYPH_HEIGHT,
     ARROW_SIZE,
     CONTENT_GAP,

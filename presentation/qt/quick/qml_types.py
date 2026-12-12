@@ -3,7 +3,7 @@
 QML 是声明式语言，无法直接调用 Widgets 的 ``paintEvent``；要让两个入口看到同一份按钮
 画面，就把整块绘制做成一个 ``QQuickPaintedItem``
 （``mode_button_item.ModeButtonPaintedItem``），它内部调用
-``welcome_page.paint_mode_button``。这里负责把它注册成 QML 类型，``QuickHost`` 与独立窗口
+``welcome_paint.paint_mode_button``。这里负责把它注册成 QML 类型，``QuickHost`` 与独立窗口
 的引擎在加载任何组件之前各调用一次。
 
 Qt 对同一 ``(模块, 版本, 名称)`` 的重复注册会返回失败码，因此这里用模块级标记记住

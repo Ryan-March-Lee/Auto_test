@@ -1,7 +1,7 @@
 """在 QML 里按 Widgets 的同一份绘制代码画欢迎页模式按钮。
 
 Widgets 的 ``welcome_page.ModeChoiceButton`` 是整块自绘的：投影、胶囊、扫入的圆形色块、
-白描边、文字与箭头都由 ``presentation.qt.welcome_page.paint_mode_button`` 依次画出，
+白描边、文字与箭头都由 ``presentation.qt.welcome_paint.paint_mode_button`` 依次画出，
 数值由 ``QVariantAnimation`` 推进。QML 原先用 ``Canvas`` 手工重画同一段画面，两套绘法
 各有自己的细节（例如按钮高度按字号走、Canvas 的取整与坐标不同），画面与动效就会慢慢
 分开。
@@ -17,13 +17,13 @@ from PySide6.QtCore import Property, QRectF
 from PySide6.QtGui import QPainter
 from PySide6.QtQuick import QQuickPaintedItem
 
-from ..welcome_page import mode_button_size, paint_mode_button
+from ..welcome_paint import mode_button_size, paint_mode_button
 
 __all__ = ["ModeButtonPaintedItem"]
 
 
 class ModeButtonPaintedItem(QQuickPaintedItem):
-    """一枚模式按钮的画面：尺寸、字宽与绘制全部取自 ``welcome_page``。
+    """一枚模式按钮的画面：尺寸、字宽与绘制全部取自 ``welcome_paint``。
 
     ``text`` 与 ``layoutScale`` 决定控件尺寸（与 Widgets 的 ``sizeHint`` 同一个函数）；
     ``sweep`` / ``foreground`` 是两条动效轴上的进度（0..1），由 QML 的动画推进后写进来；
@@ -125,7 +125,7 @@ class ModeButtonPaintedItem(QQuickPaintedItem):
     # ---- 绘制 ---------------------------------------------------------------
 
     def paint(self, painter: QPainter) -> None:
-        """整块交给 ``welcome_page.paint_mode_button``：与 Widgets 同一份绘制结果。"""
+        """整块交给 ``welcome_paint.paint_mode_button``：与 Widgets 同一份绘制结果。"""
         paint_mode_button(
             painter,
             QRectF(self.contentsBoundingRect()),

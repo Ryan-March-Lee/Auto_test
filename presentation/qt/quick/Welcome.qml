@@ -39,8 +39,8 @@ Rectangle {
         * layoutScale
 
     // ---- 模式按钮（胶囊 + 扫入色块 + 箭头旋转） -----------------------------
-    //: 画面整块交给 ``ModeButtonPainted``（``QQuickPaintedItem``），它内部调用 Widgets 的
-    //: ``welcome_page.paint_mode_button``：投影、胶囊、扫入色块、白描边、文字与箭头都由
+    //: 画面整块交给 ``ModeButtonPainted``（``QQuickPaintedItem``），它内部调用共享绘制的
+    //: ``welcome_paint.paint_mode_button``：投影、胶囊、扫入色块、白描边、文字与箭头都由
     //: 同一份绘制代码画出来，尺寸也取自 ``mode_button_size``。这里只把两条动效进度
     //: （``sweep`` / ``foreground``）按 Widgets 的时长与缓动推进。
     component ModeButton: MeasurementButton {

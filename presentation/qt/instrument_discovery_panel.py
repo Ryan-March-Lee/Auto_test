@@ -85,14 +85,11 @@
 
 from __future__ import annotations
 
-import ipaddress
-import re
-import threading
 from dataclasses import replace
 from enum import Enum
 from typing import Any, Callable, Sequence
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication, QFrame, QGraphicsOpacityEffect, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QScrollArea, QSizePolicy, QSpacerItem,
@@ -101,11 +98,9 @@ from PySide6.QtWidgets import (
 
 from application.ports.device_discovery import (
     DEMO_SUBNET,
-    SCAN_MODE_NETWORK,
     SCAN_MODE_SIMULATED,
-    DeviceDiscoveryError,
 )
-from domain.instruments.labels import instrument_display_label, supply_identity_text
+from domain.instruments.labels import supply_identity_text
 from domain.instruments.models import (
     POWER_SUPPLY_ROLE,
     canonical_role,
@@ -128,6 +123,20 @@ from .card_deal_scene import (
 )
 from .config_form_bindings import binding_device_key  # noqa: F401
 from .device_cards import InstrumentCard
+from .discovery_model import (
+    ROLE_LABELS,
+    SCAN_MODE_CHOICES,
+    card_display_order_key,
+    card_heading,
+    card_model,
+    card_status_text,
+    device_applicable,
+    device_heading,
+    order_devices_for_cards,
+    role_label,
+    subnet_from_address,
+)
+from .discovery_worker import DiscoveryWorker
 from .instrument_card_model import (
     CARD_HEIGHT,
     CARD_MIN_WIDTH,
@@ -146,25 +155,6 @@ from .scan_card import (
 from .scan_card_scene import WAIT_STACK_HEIGHT
 from .theme import set_button_variant, set_tone
 
-# 角色标签是“本次测试语义”，与设备身份（完整设备码）分开：设备可以换 IP，角色不会变。
-# 角色值来自设备表 ``instruments.json`` 的 ``role`` 字段，这里只负责显示。电源的类别是
-# ``power_supply``（多台共用，按缩写设备码区分），不再有 ``PS1``..``PS4`` 这类槽位编号。
-ROLE_LABELS: dict[str, str] = {
-    "signal_generator": "信号发生器",
-    "spectrum_analyzer": "频谱分析仪",
-    POWER_SUPPLY_ROLE: "电源",
-}
-SCAN_MODE_CHOICES: tuple[tuple[str, str], ...] = (
-    (SCAN_MODE_SIMULATED, "模拟设备（离线演示）"),
-    (SCAN_MODE_NETWORK, "真实网络扫描"),
-)
-# 卡片显示顺序（仪表配置页）：信号发生器固定在第一位，频谱仪固定在已登记仪器的最后，
-# 未登记与无法识别的设备始终排在全部卡片最后；其余已登记设备（电源等）落在中间。
-# 每一组内部保持扫描结果原有的顺序（稳定排序），所以多台电源按 IP 顺序排列。
-_CARD_ORDER_SIGNAL = 0
-_CARD_ORDER_OTHER_REGISTERED = 1
-_CARD_ORDER_SPECTRUM = 2
-_CARD_ORDER_NOT_REGISTERED = 3
 # 卡片网格的间距：列间留白由网格自己算，卡片本身不设外边距。
 _CARDS_SPACING = 10
 #: 排一列至少要的宽度：卡片可以收窄到 :data:`CARD_MIN_WIDTH`，但不能再窄。
@@ -262,123 +252,6 @@ LOADING_TEXT = "正在查找设备 …"
 #: 只用于对照排障“资产画面与真实卡片不一致”；不要接到配置或界面上，也不要让它
 #: 成为第二条长期实现路径（计划步骤 5：回退只用于排障）。
 _USE_SCREENSHOT_FRONTS = False
-_IP_PATTERN = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3})")
-
-
-def role_label(role: Any) -> str:
-    """返回角色的界面标签；未登记或未知角色返回空串。"""
-    return ROLE_LABELS.get(str(role or ""), "")
-
-
-def device_heading(device: Any) -> str:
-    """结果表里的一行设备描述。
-
-    每类设备都写“身份在前、类别在后”，具体格式由 ``domain.instruments.labels`` 提供，
-    界面不各自拼括号：
-
-    - 电源：``DP832A（DP8B1519，电源）``——型号在前，缩写设备码在括号里；
-    - 信号源 / 频谱仪：``SMW200A（5462，信号发生器）``——同样型号在前，缩写设备码用来区分
-      同型号的另一台；没有缩写码时退回型号；
-    - 未登记设备：``未知设备（型号）``。
-
-    卡片与下拉框都遵循“型号（缩写设备码）”；服务端匹配始终只用 ``device_key``。
-    """
-    role = canonical_role(getattr(device, "known_role", None))
-    heading = str(device.display_name)
-    role_text = role_label(role)
-    identity = getattr(device, "identity", None)
-    short_label = str(getattr(device, "label", "") or "").strip()
-    model = str(getattr(identity, "model", "") or "").strip()
-    if short_label and model:
-        return instrument_display_label(short_label, model, role_text)
-    if short_label:
-        return f"{short_label}（{role_text}）" if role_text else short_label
-    return f"{heading}（{role_text}）" if role_text else heading
-
-
-def device_applicable(device: Any) -> bool:
-    """这台设备能否被应用：身份可解析，且设备表登记了固定测试角色。"""
-    return bool(device.has_identity and canonical_role(device.known_role))
-
-
-def card_display_order_key(device: Any) -> int:
-    """卡片显示顺序的分组键：信号源第一，频谱仪在已登记仪器最后，未登记设备最后。
-
-    只有“已登记且登记了角色”的仪器才参与前三组的判定；未登记、无法识别以及已登记
-    但角色缺失的设备都不会被排到信号源或频谱仪的位置。频谱仪必须排在**所有**已登记
-    仪器之后，因此“已登记但既不是信号源也不是频谱仪”的设备（电源、没有角色的旧条目）
-    都归到中间一组。
-    """
-    if not getattr(device, "registered", False):
-        return _CARD_ORDER_NOT_REGISTERED
-    role = canonical_role(getattr(device, "known_role", None))
-    if role == "signal_generator":
-        return _CARD_ORDER_SIGNAL
-    if role == "spectrum_analyzer":
-        return _CARD_ORDER_SPECTRUM
-    return _CARD_ORDER_OTHER_REGISTERED
-
-
-def order_devices_for_cards(devices: Sequence[Any]) -> list[Any]:
-    """按仪表配置页的卡片顺序排列设备；同一组内保持传入顺序（稳定排序）。"""
-    return sorted(devices, key=card_display_order_key)
-
-
-def card_heading(device: Any, visitor_index: int = 0) -> str:
-    """卡片上的设备名：统一用“型号（缩写设备码）”；读不出身份时用兜底显示名。
-
-    电源与信号源/频谱仪采用同一种写法：型号在前，括号里的缩写设备码区分同型号的另一台
-    （电源的缩写码同时是 ``supply_id``）。没有缩写码时（旧设备表还没保存过）只显示型号；
-    “未知设备 (型号)”这类兜底文本原样显示。身份完全读不出来的地址改称 ``未识别设备 #n``
-    （``visitor_index`` 由面板分配）：它有卡片、有访客编号，但没有可写的身份。
-    """
-    if getattr(device, "is_unidentified", False):
-        return f"未识别设备 #{max(1, int(visitor_index or 0))}"
-    if not getattr(device, "registered", False):
-        return str(getattr(device, "display_name", "") or "").strip() or "未命名设备"
-    label = str(getattr(device, "label", "") or "").strip()
-    model = card_model(device)
-    identity = getattr(device, "identity", None)
-    full_code = str(getattr(identity, "full_code", "") or "").strip()
-    if label and model:
-        return instrument_display_label(label, model)
-    if model and full_code:
-        # 还没有缩写设备码（旧设备表未保存过）：卡片标题用型号 + 完整设备码，
-        # 既不凭空造一个短码，也让同型号的两台设备各自有唯一标题。
-        return f"{model}（{full_code}）"
-    if label:
-        return label
-    return str(getattr(device, "display_name", "") or "").strip() or "未命名设备"
-
-
-def card_model(device: Any) -> str:
-    """卡片上的型号；读不出身份时为空串（角色徽标单独显示状态）。"""
-    identity = getattr(device, "identity", None)
-    return str(getattr(identity, "model", "") or "").strip() if identity is not None else ""
-
-
-def card_status_text(device: Any) -> str:
-    """不能选中的卡片上的状态说明；可应用的设备返回空串。"""
-    if device.is_unidentified:
-        return "无法识别"
-    if not device.is_known:
-        return "未登记 · 不能应用"
-    if not device.has_role:
-        return "未分配角色 · 不能应用"
-    return ""
-
-
-def subnet_from_address(address: Any) -> str | None:
-    """从已有 VISA 地址推导 ``/24`` 网段，作为扫描框的初值。"""
-    if not isinstance(address, str):
-        return None
-    match = _IP_PATTERN.search(address)
-    if match is None:
-        return None
-    try:
-        return str(ipaddress.IPv4Network(f"{match.group(1)}/24", strict=False))
-    except ValueError:
-        return None
 
 
 class _CardRowsLayout(QVBoxLayout):
@@ -393,68 +266,6 @@ class _CardRowsLayout(QVBoxLayout):
         super().__init__(parent)
         self.setContentsMargins(2, 2, 2, 2)
         self.setSpacing(_CARDS_SPACING)
-
-
-class DiscoveryWorker(QThread):
-    """在后台线程执行一次扫描；只上报结果与失败，不触碰界面。
-
-    ``token`` 是这一次查找的代次（由面板递增）：结果迟到时面板按它判断“这份结论
-    是不是已经作废的扫描发来的”，从而不会把旧结果重新画回页面。
-    """
-
-    progress = Signal(int, int)
-    completed = Signal(object)
-    failed = Signal(str)
-    cancelled = Signal()
-
-    def __init__(
-        self,
-        scanner_factory: Callable[[str], Any],
-        subnet: str,
-        mode: str,
-        parent: Any = None,
-        *,
-        token: int = 0,
-    ) -> None:
-        super().__init__(parent)
-        self.scanner_factory = scanner_factory
-        self.subnet = subnet
-        self.mode = mode
-        self.token = int(token)
-        self.scanner: Any = None
-        # 取消标记在构造时创建并交给扫描器：即使取消发生在扫描开始之前也不会丢失。
-        self.cancel_event = threading.Event()
-
-    def run(self) -> None:
-        try:
-            scanner = self.scanner_factory(self.mode)
-        except (DeviceDiscoveryError, OSError, ValueError) as error:
-            self.failed.emit(f"无法开始扫描: {error}")
-            return
-        scanner.set_cancel_event(self.cancel_event)
-        if self.isInterruptionRequested():
-            self.cancel_event.set()
-        self.scanner = scanner
-        if self.cancel_event.is_set():
-            # 取消可能早于线程真正跑起来：只置事件不够，扫描器也要收到“别扫了”。
-            # 迟到的结果仍由面板按代次丢弃，这里只是让线程更快收尾。
-            scanner.request_cancel()
-        try:
-            result = scanner.scan(
-                self.subnet,
-                progress=lambda done, total: self.progress.emit(int(done), int(total)),
-            )
-        except DeviceDiscoveryError as error:
-            self.failed.emit(str(error))
-            return
-        except (OSError, ValueError, RuntimeError) as error:
-            # 扫描失败也必须回到界面：否则按钮一直停在“正在扫描”，用户无法重试。
-            self.failed.emit(f"扫描失败: {error}")
-            return
-        if self.cancel_event.is_set() or self.isInterruptionRequested():
-            self.cancelled.emit()
-            return
-        self.completed.emit(result)
 
 
 class InstrumentDiscoveryPanel(QWidget):
@@ -1161,6 +972,15 @@ class InstrumentDiscoveryPanel(QWidget):
     def is_interactive(self) -> bool:
         """真实卡片是否已经可以交互（翻牌完成）。"""
         return self._phase is DiscoveryPhase.INTERACTIVE
+
+    def is_waiting(self) -> bool:
+        """等待牌堆是否还在播放：扫描线程在跑，或结论已拿到、仍在等一轮收拢。
+
+        消费方（QML 发现绑定）只读这个事实，不再自己判断阶段：
+        同时覆盖 ``SCANNING`` 与 ``RESULT_PENDING``，与实际渲染用的
+        “等待牌堆可见”是同一个集合。
+        """
+        return self._phase in (DiscoveryPhase.SCANNING, DiscoveryPhase.RESULT_PENDING)
 
     def _set_phase(self, phase: DiscoveryPhase, *, outcome: str | None = None) -> None:
         """进入下一个流程状态：唯一的转移入口，可见变化都交给 :meth:`_render_phase`。

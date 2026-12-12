@@ -236,7 +236,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### C1 分离发现 worker 与结果投影
 
-- [ ] 完成。预计一天。依赖 B3、B5。
+- [x] 完成。预计一天。依赖 B3、B5。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/instrument_discovery_panel.py`、新增 `presentation/qt/discovery_worker.py`、新增 `presentation/qt/discovery_model.py`、`presentation/qt/quick/discovery.py`、`presentation/qt/quick/discovery_session.py`；新增 `tests/ui/test_discovery_worker.py`、`tests/ui/test_discovery_model.py`，保留 `tests/unit/test_instrument_discovery.py`。
 - **执行策略**为将 `DiscoveryWorker` 放入 `discovery_worker.py`，扫描模式、设备排序、标签、网段解析与卡片辅助放入 `discovery_model.py`，迁移双端消费者；`instrument_discovery_panel.py` 只保留 `InstrumentDiscoveryPanel` QWidget 面板。

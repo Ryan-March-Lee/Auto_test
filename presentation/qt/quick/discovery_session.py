@@ -4,12 +4,19 @@ from PySide6.QtCore import Property, QUrl, Slot
 
 from time import monotonic
 
-from ..instrument_card_model import device_code, instrument_picture_path
-from ..instrument_discovery_panel import (
-    DEMO_SUBNET, SCAN_MODE_CHOICES, SCAN_MODE_SIMULATED, DiscoveryWorker,
-    card_model, card_status_text, device_applicable, order_devices_for_cards, role_label,
+from application.ports.device_discovery import DEMO_SUBNET, SCAN_MODE_SIMULATED
+
+from ..discovery_model import (
+    SCAN_MODE_CHOICES,
+    card_model,
+    card_status_text,
+    device_applicable,
+    order_devices_for_cards,
+    role_label,
     subnet_from_address,
 )
+from ..discovery_worker import DiscoveryWorker
+from ..instrument_card_model import device_code, instrument_picture_path
 from ..scan_card_scene import WAIT_CYCLE_MS
 from .discovery import DeviceListModel
 

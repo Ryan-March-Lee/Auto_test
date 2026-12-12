@@ -334,6 +334,45 @@
   - D-012/D-030 的 `_POINT_SIZE` 残余已在本步清零（D-044）。
 - 证据位置：本行、`test_results/pg05/B9/ast.txt`、`ast_compare.py`、`baseline/action_button.py`、`hashes/{before,before-run2,before-baseline,after,compare}.txt`、`render_hashes.py`、`compare_frames.py`、`ui.log`、`unittest.log`、`integration.log`、`imports.txt`、`quick-imports.txt`、`residue.txt`、`reproof.txt`、`reproof.py`；审查复跑 `review-{unittest,ui}.log`、`review-ast.txt`、`review-hashes-{baseline,after}.txt`。
 
+### C1 · 分离发现 worker 与结果投影
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`c59031427a628b46ef2f6240853611f5b700a8ae`（HEAD；审查范围为该提交到工作树）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`（runner 的 `tools/export_dependency_lock.py --check` 通过），未安装或升级；Qt 用例按仓库惯例离屏，集成层每个模块独立进程。
+- 实际修改文件：
+  - 新增 `presentation/qt/discovery_model.py`：从基线 `instrument_discovery_panel.py` 按原行段迁入 `ROLE_LABELS`、`SCAN_MODE_CHOICES`、4 个 `_CARD_ORDER_*`、`_IP_PATTERN` 与 `role_label`/`device_heading`/`device_applicable`/`card_display_order_key`/`order_devices_for_cards`/`card_heading`/`card_model`/`card_status_text`/`subnet_from_address`（16 个顶层定义）；只导入标准库 `ipaddress`/`re`、`application.ports.device_discovery` 与 `domain.instruments.{labels,models}`，不导入 Qt、不导入面板宿主；新增公开面 `__all__`（11 项非私有名）。
+  - 新增 `presentation/qt/discovery_worker.py`：`DiscoveryWorker`（QThread）逐行迁入，只导入 `threading`、`PySide6.QtCore`（`QThread`/`Signal`）与 `DeviceDiscoveryError`；`__all__ = ["DiscoveryWorker"]`。
+  - `presentation/qt/instrument_discovery_panel.py`：删除上述 17 个定义（模型 16 + worker 1）并改为从两个新模块导入；同步移除 `ipaddress`/`re`/`threading`/`QThread`/`SCAN_MODE_NETWORK`/`DeviceDiscoveryError`/`instrument_display_label` 这些只为迁出代码存在的导入；面板版式常量、`DiscoveryPhase`/`_PHASE_*`/`WAIT_FOR_FULL_CYCLE`/`LOADING_TEXT`、动画调度与全部方法逐语句未变；新增只读入口 `is_waiting()`（`SCANNING`/`RESULT_PENDING` 同一集合）。
+  - `presentation/qt/quick/discovery.py`：`SCAN_MODE_CHOICES` 改从 `..discovery_model` 导入；`discovery_state()["scanning"]` 由 `panel.phase() in (SCANNING, RESULT_PENDING)` 改为 `panel.is_waiting()`，QML 收到同一布尔值。
+  - `presentation/qt/quick/discovery_session.py`：`DiscoveryWorker` 改从 `..discovery_worker`、卡片辅助/扫描模式/网段解析改从 `..discovery_model`、`DEMO_SUBNET`/`SCAN_MODE_SIMULATED` 改从 `application.ports.device_discovery` 导入；扫描代次、挂起结果与等待完整周期逻辑逐语句未变。
+  - 新增 `tests/ui/test_discovery_worker.py`：13 个直接用例（子进程闭包无 QtWidgets/无面板、面板再导出同一类、成功结果与 `token`/`subnet`/`mode` 保存、进度整数对、真实网络模式透传工厂、工厂 `DeviceDiscoveryError`/`OSError`/`ValueError` 的固定文案、扫描期 `DeviceDiscoveryError` 透传与 `OSError`/`ValueError`/`RuntimeError` 的“扫描失败: ”前缀、开始前取消（扫描器收到 `request_cancel`）、扫描中取消丢弃结果、中断请求取消、线程关闭可 `wait` 且可安全删除）。
+  - 新增 `tests/ui/test_discovery_model.py`：15 个直接用例（子进程闭包无 Qt/无面板、`__all__` 无私有名、面板与 Quick 导入同一对象、扫描模式顺序、角色标签与未登记值、卡片顺序（信号源第一/频谱仪在已登记仪器最后/未登记最后/组内稳定）、分组键、`device_heading`/`card_heading`/`card_model`/`card_status_text`/`device_applicable` 的既有格式、VISA 地址与坏值的网段推导）。
+  - `tests/unit/test_instrument_discovery.py`：经复核无需改动，保持原样。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_discovery_worker tests.ui.test_discovery_model tests.unit.test_instrument_discovery -v` → 退出码 0，`Ran 74 tests ... OK`（1.02s，`unittest.log`）；`& $python tools/run_tests.py --layer integration` → 退出码 0，编译检查、依赖锁与 7 个仓库门禁全过，`tests/ui` 与逐模块 integration 全部 `OK`（`integration.log`，实测 430s，高于 `AGENTS.md` 的 85s 参考值；未缩小范围、未跳过用例）。
+  - 比对判定（AST）：`& $python test_results/pg05/C1/ast_compare.py` → 退出码 0，`baseline=c590314 moved=17 (model=16 worker=1) stayed=18`，17 项搬移定义与 18 项保留定义全部 `equal`，`_CardRowsLayout` 1 成员、`InstrumentDiscoveryPanel` 114 成员逐一等价（唯一新增 `is_waiting`），`failures=0`；基线 35 个顶层名（含 `__all__`）全部分类（`ast.txt`，脚本用 `git show c590314:` 取基线写入 `baseline/instrument_discovery_panel.py`）。审查者读取映射表并独立复跑，结论一致。
+  - 比对判定（行为）：`cases.py` 以“每模块独立进程 + 自定义 `TestResult` 记录用例结果”采集 11 个发现相关模块的 245 个既有用例，改动前 `cases-before.txt` 与改动后 `cases-after.txt` 逐字节一致（`git diff --no-index` 退出码 0，`cases-diff.txt` 为空），覆盖扫描成功、失败、取消、旧代次结果与线程关闭。
+  - 清单核对：`git grep -n "from .*instrument_discovery_panel import" -- presentation/qt/quick` → 退出码 1、0 行；唯一命中为 `DeviceDiscovery.qml:104` 注释，指的是面板仍自有的列数与收窄规则，与实际一致（不登记偏差）。真实装配 `tests/integration/test_independent_configuration_wizard.py` 53 用例随 integration 层 `OK`。
+- 反证：`reproof.py` `failures=0`：17 个迁出定义在 `presentation/qt` 下各只有一个定义文件（模型 16 在 `discovery_model.py`、worker 在 `discovery_worker.py`），面板零定义、仅导入再导出；Quick 发现模块的子进程闭包 `panel=False`、`PySide6.QtWidgets=[]`，worker 模块闭包同样无 QtWidgets；代次过滤仍在消费者（面板 `_is_stale_scan_signal` 比 `sender.token`，quick 会话 `_current()` 比 `worker.token`），worker 只保存 `int(token)`。失败模式复核：①完成信号与对象释放顺序/线程退出——未发生（worker 类与面板相关成员 AST 全等；新 worker 用例覆盖成功/失败/取消后的 `finished`+`wait`，既有 `test_shutdown_during_scan...`、`test_close_during_scan_can_be_cancelled_then_releases_worker` 用例前后一致）；②迟到结果覆盖当前列表——未发生（token 过滤代码逐语句未变，`test_clearing_results_during_a_scan_discards_its_late_result`、`test_closed_ignores_late_scan_signals` 前后一致）。
+- 未授权决定：
+  1. 面板新增只读入口 `is_waiting()` 供 Quick 读“等待牌堆是否还在播放”，`quick/discovery.py` 改用它：C1 判据要求 quick 完全不从面板模块导入，而 `DiscoveryPhase` 按计划归 C2 迁出。取值集合与 `_render_phase` 的“等待牌堆可见”相同，QML 的 `scanning` 布尔值不变。影响后续：C2 迁出阶段规则时定该入口的归属（D-045）。
+  2. 面板保留 17 个迁出名的导入再导出与 `__all__`：Widgets 侧消费者（`instrument_setup_page`、`test_configuration_page`、`rack_overview_page`、`tests/integration/device_discovery/*`）不在本步修改范围，判据只要求 quick 不再导入面板。影响后续：F/H 逐项迁移清零（D-046）。
+  3. `quick/discovery_session.py` 的 `DEMO_SUBNET`/`SCAN_MODE_SIMULATED` 改指 `application.ports.device_discovery`（同一对象），是满足“quick 不导入面板”的机械接线（D-047）。
+  4. `card_display_order_key`（无下划线）列入 `discovery_model.__all__`：它是 `order_devices_for_cards` 的分组键，非私有名按 B9 惯例计入公开面。影响后续：无。
+  5. 新测试沿用 B5～B9 的 `sys.executable` 子进程闭包探针与 `tests.support.background_task_controls` 的有界等待。影响后续：无。
+- 计划澄清/范围偏差：
+  - 计划澄清 #1：执行策略「`instrument_discovery_panel.py` 只保留 `InstrumentDiscoveryPanel` QWidget 面板」与 C2「迁出 `DiscoveryPhase`、转移规则、挂起结果及等待完整周期规则」并读，按最小范围解释为：本步只迁出 worker 与结果投影；阶段枚举、`_PHASE_*`、`WAIT_FOR_FULL_CYCLE`、`LOADING_TEXT`、面板版式常量与 `_CardRowsLayout` 仍留在面板，C2 再迁出（D-045 的归属因此在 C2 落定）。
+  - 范围偏差 #2：`quick/discovery_session.py` 内把 `DEMO_SUBNET`/`SCAN_MODE_SIMULATED` 的导入来源改为 `application.ports.device_discovery`（同文件、同一对象、无语义变化；D-047）。
+  - 证据方法 #3：`integration.log`、`ast.txt`、`reproof.txt`、`cases-*.txt` 由 `run_log.py`/脚本直写 UTF-8，避免 PowerShell 重定向的 UTF-16/二次解码问题（D-043 的同类问题不再出现）。
+- 判定：非阻断
+- 阻断解除条件：—
+- 剩余差异：
+  - 面板仍以导入绑定形式再导出 17 个迁出符号（外部 Widgets 消费者仍经面板取用；与共享模块同一对象），随 F/H 逐项迁移清零（D-046）。
+  - `is_waiting()` 的最终归属（面板委托流程快照，还是由流程快照直接提供）留待 C2 决定（D-045）。
+  - 阶段枚举、`WAIT_FOR_FULL_CYCLE` 与面板版式常量仍留在面板：C2 迁出阶段规则，C3 接入 Quick。
+- 证据位置：本行、`test_results/pg05/C1/ast.txt`、`ast_compare.py`、`baseline/instrument_discovery_panel.py`、`split.py`、`reproof.txt`、`reproof.py`、`cases.py`、`cases-before.txt`、`cases-after.txt`、`cases-diff.txt`、`unittest.log`、`integration.log`、`run_log.py`；审查复跑 `review-unittest.log`、`review-integration.log`。
+
+
 ## 偏差台账
 
 | 编号 | 步骤 | 现象 | 类别 | 严重度 | 阻断 | 处置 | 影响后续步骤 | 证据 |
@@ -382,6 +421,9 @@
 | D-042 | B9 | 审查时执行记录尚无 B9 行、计划 B9 未勾选（计划证据落点首项） | 证据缺项 | 低 | 否 | 已修：本文件已写入 B9 步骤记录，计划已勾选（同 D-014/D-023/D-025/D-029 惯例） | 无 | 本文件 B9 行、计划 B9 复选框 |
 | D-043 | B9 | PowerShell `*>` 产出 UTF-16 日志，`reproof.txt` 中文标签二次解码乱码，`integration.log` 仍 UTF-16 | 证据质量 | 低 | 否 | 已修：reproof 以 `--out` 直写 UTF-8 重生成；integration.log 转 UTF-8；判定行 ASCII 不受影响，审查已独立复跑 | 无 | `reproof.txt`、`integration.log`、`review-*.log` |
 | D-044 | B9（D-012/D-030 续） | 动作按钮 `_POINT_SIZE` 私有名残余 | 计划澄清 | 低 | 否 | 已清零：`quick/theme.py` 与 `action_pill_item.py` 改取 `action_button_style.POINT_SIZE`；Quick 侧私有名 grep 为 0 | 无 | `reproof.txt`、`quick-imports.txt` |
+| D-045 | C1 | 面板新增只读入口 `is_waiting()`，quick 改用它判断 scanning | 未授权决定 | 低 | 否 | 接受：同一阶段集合、QML 布尔值不变；C2 迁出阶段规则时定归属 | C2 | `test_results/pg05/C1/review-unittest.log`、`review-integration.log` |
+| D-046 | C1 | 面板保留 `DiscoveryWorker` 等迁出名的导入再导出与 `__all__`（Widgets 消费者仍经面板取用） | 未授权决定 | 低 | 否 | 登记：F/H 逐项迁移清零 | F、H | `test_results/pg05/C1/reproof.txt`、审查回传 |
+| D-047 | C1 | `quick/discovery_session.py` 的 `DEMO_SUBNET`/`SCAN_MODE_SIMULATED` 改指 `application.ports.device_discovery` | 范围偏差 | 低 | 否 | 接受：同一对象，无兼容分支 | 无 | `presentation/qt/quick/discovery_session.py:6` |
 
 ## 待核实
 

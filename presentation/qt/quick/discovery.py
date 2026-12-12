@@ -2,7 +2,7 @@
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, Property, Qt, QUrl, Signal, Slot
 
-from ..instrument_discovery_panel import DiscoveryPhase, SCAN_MODE_CHOICES
+from ..discovery_model import SCAN_MODE_CHOICES
 
 
 class DeviceListModel(QAbstractListModel):
@@ -77,7 +77,9 @@ class DiscoveryBinding(DeviceListModel):
 
     def discovery_state(self):
         panel = self._panel
-        scanning = panel.phase() in (DiscoveryPhase.SCANNING, DiscoveryPhase.RESULT_PENDING)
+        # 等待牌堆是否还在播放（扫描中或结果挂起）由面板按自己的流程状态回答：
+        # Quick 不回读阶段枚举，也就不再把 Widgets 面板模块拉进独立路径的导入闭包。
+        scanning = panel.is_waiting()
         selectable = panel.is_interactive() and panel.has_selectable_devices()
         return {
             "subnet": panel.subnet_edit.text(), "mode": panel.mode_combo.currentIndex(),

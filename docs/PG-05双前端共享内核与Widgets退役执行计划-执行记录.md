@@ -471,6 +471,41 @@
 - 证据位置：本行、`test_results/pg05/C3/dual-end.txt`、`dual-end-before.txt`、`dual_end.py`、`integration.log`、`unittest-target.log`、`integration-unit.log`、`reproof.txt`、`reproof.py`、`inspection.txt`；审查产物 `review-unittest-ui.log`、`review-unittest-integration.log`、`review-dual-end.txt`、`review-layer-integration.log`、`review-inspection.txt`。
 
 
+### D0 · 建立独立路径基线门禁
+
+- 步骤类别：新契约（共享 API / 状态机）——门禁契约。
+- 基线 commit：`2906f88b2e528a333079b4833294c24e10f4b253`（HEAD；审查范围为该提交到工作树；开始前工作树干净）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级；Qt 用例离屏。
+- 实际修改文件：
+  - `tests/support/presentation_imports.py`：新增 `ImportBinding`、`module_import_bindings`、`module_level_closure`；`import_targets` 改为复用同一解析；`module_file` 增加可选 `root`（反证夹具用）。
+  - `tests/support/independent_path_probe.py`（新增）：独立路径入口、禁止目标分类、模块级/惰性边扫描、45 条静态基线、20 条运行时基线、独立进程装配探针与比对。
+  - `tests/ui/test_independent_path_dependencies.py`（新增）：静态门禁、基线行形状、惰性调用条件、运行时装配、注入反证 5 个用例。
+  - `tests/test_presentation_boundaries.py`：新增 `IndependentPathDependencyTests`，让每条分层命令也跑同一静态门禁。
+  - 声明的 4 个文件均有实际修改，无范围外文件。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_independent_path_dependencies -v` → 退出码 0，`Ran 5 tests ... OK`；`& $python tools/run_tests.py --layer ui` → 退出码 0，编译检查、依赖锁与仓库门禁全过，`Ran 1884 tests ... OK`（命令原文、耗时与审查复跑见步骤证据）。
+  - 反证判定：临时合成包注入 `quick.workspace -> PySide6.QtWidgets` 模块级边后门禁失败并输出 `presentation/qt/quick/workspace.py:2`；撤销后 `real_gate_failures=0`。审查者在真实 `presentation` 树副本上以真实基线复跑同结论。
+  - 清单核对：静态基线 45 行逐行含模块、边、种类、调用条件、符号与移除步骤，分布 D1 3 / D2a 3 / D2b 2 / D2c 2 / D2d 3 / D2e 2 / D2f 3 / D3 4 / D3b 4 / D4 6 / D5 6 / D6 1 / D7 6；运行时基线 20 行。
+- 反证：见上「反证判定」；本步建立新契约，旧路径不可达不适用。
+- 未授权决定：D-062、D-063。
+- 计划澄清/范围偏差：
+  - 计划澄清（版本化基线落点）：证据落点写 `test_results/pg05/D0/baseline.json`（已忽略），计划 §96 又要求长期基线有版本化位置；按保守原则把基线数据放进 `tests/support/independent_path_probe.py`（随代码入库），证据目录保留同内容副本。影响 D1～D7：各步删除基线行时改版本化常量。
+  - 计划澄清（禁止目标的可执行定义）：模块级边指向 Qt Widgets/QuickWidgets 绑定、`quick/host.py`、`pages.py`/`main_window.py`，或指向“直接导入上述绑定/QuickHost”的宿主模块；函数内导入记为 `lazy` 并登记调用条件，只由独立进程判定。未扩大计划口径，未放宽门禁。
+  - 计划澄清（静态入口）：只取 `quick/configuration_window.py`；`quick/application_window.py` 是它直接导入的加载器，模块级闭包自动覆盖其自身与全部导入。
+  - 计划澄清（运行时探针）：离屏 `QGuiApplication` + `load_application_window` 实际加载 QML 与注册类型，以 stub 表单避免触碰真实后端；生产 `build_configuration_window` 的初始化/导航惰性导入留 D7 实际装配验收（D-063）。
+  - 计划澄清（反证夹具）：反证在临时目录合成最小 `presentation/qt/quick` 包，不修改受版本控制文件；另留 `negative_probe.py` 打印失败信息。
+  - 计划澄清（导入解析复用）：`import_targets` 改为复用 `module_import_bindings`，既有 `tests/ui/test_presentation_imports.py` 全过，输出语义不变。
+  - 范围偏差：无。声明 4 个文件 = 实际 4 个文件。
+- 判定：非阻断（首轮审查仅记录项；D-059 已在本步修正并增量复核通过）。
+- 跨步债务：新增 open 2 条（D-060、D-063）；本步负责的 open 清零 0/0。
+- 阻断解除条件：—
+- 剩余差异：
+  - D7 清零前需先修订计划范围：`connection_worker_binding`、`scan_card`、`stage_result_selection`、`quick/theme.py` 的源模块不在 D7 修改范围（D-060）。
+  - 运行时探针的 stub 装配未覆盖生产初始化/导航触发的惰性导入，由 D7 实际装配判据覆盖（D-063）。
+  - D-061 已核关闭：闭包外页面工厂惰性边不在独立路径调用，D6 后 `pages` 离开闭包，运行时实测未加载。
+- 证据位置：本行、`test_results/pg05/D0/record.md`、`test_results/pg05/D0/baseline.json`、`gate.log`、`ui.log`、`negative.log`、`boundaries.log`；版本化基线在 `tests/support/independent_path_probe.py`；审查复跑 `test_results/pg05/D0/review_*`。
+
+
 ## 偏差台账
 
 | 编号 | 步骤 | 现象 | 类别 | 严重度 | 阻断 | 状态 | 处置/理由 | 影响后续步骤 | 证据 |
@@ -530,6 +565,12 @@
 | D-055 | C3 | `dealFinished` 保留 `phase is DEALING` 幂等守卫（Quick 唯一残留的本地阶段读取） | 未授权决定 | 低 | 否 | closed | 接受：只决定是否派发“翻牌完成”事件，转移仍由 `DiscoveryFlow.set_phase` 裁决，不构成第二套阶段规则 | 无 | `presentation/qt/quick/discovery_session.py:248-252`、`inspection.txt` |
 | D-056 | C3 | C3 行「28 个接线模块」与实测 27 不符（4 个门禁/UI 头 + 18 顶层 + 9 `device_discovery`）；B/C 历史行同误 | 文档 | 低 | 否 | fixed | 已修：C3 计数改 27；历史行保留原文不改写判定 | 无 | `review-layer-integration.log` 头计数、`git ls-files tests/integration` |
 | D-057 | C3 | D-054 理由「异常仍向外传播」不实：启动失败分支捕获后不重抛，与基线一致 | 文档 | 低 | 否 | fixed | 已修：D-054 理由改为“与基线一致：捕获后写状态、不重抛” | 无 | `presentation/qt/quick/discovery_session.py:206-212`、基线同文件 |
+| D-058 | D0 | 审查时执行记录无 D0 步骤行、计划 D0 未勾选（计划证据落点首项） | 文档 | 低 | 否 | fixed | 已修：本文件写入 D0 行，计划第 289 行已勾选 | 无 | 本文件 D0 行、计划第 289 行 |
+| D-059 | D0 | lazy 行 `pages -> quick.plot`（`_build_cable_loss_page`）移除步骤记 D6，但 D5 移动 `QuickPlotWidget`（修改范围含 `pages.py`），该边在 D5 即消失 | 文档 | 低 | 否 | fixed | 已修：`removal_step` 改为 D5，`baseline.json` 重生成，门禁 5 项 OK，审查增量复核通过 | D5 | `tests/support/independent_path_probe.py`、`test_results/pg05/D0/baseline.json`、`review_gate_unittest_r2.log` |
+| D-060 | D0 | D7 的 6 行中 `connection_worker_binding -> PySide6.QtWidgets`、`scan_card -> PySide6.QtWidgets`、`stage_result_selection -> PySide6.QtWidgets` 及 `quick.theme -> scan_card` 的源模块不在 D7 修改范围；清零需拆分这些模块或新增纯模块 | 计划冲突 | 中 | 否 | open | D7 前修订计划：把上述源模块/新纯模块纳入 D7 范围或调整归属步骤；不得以新增基线行替代 | D7 | 计划 473/478、`tests/support/independent_path_probe.py` 基线、`connection_worker_binding.py:6`、`quick/theme.py:64`、`workspace.py:11` |
+| D-061 | D0 | 惰性检测只覆盖目标已在模块级闭包的边；`pages -> cable_loss_page/driver_mapping_page/amplifier_page`、`archival_page -> archival_banner` 4 条闭包外惰性宿主边未登记 | 未授权决定 | 低 | 否 | closed | 接受：计划规定惰性导入只在独立路径实际调用时判定；独立路径不调用这些页面工厂，D6 后 `pages` 离开闭包，运行时实测未加载这些宿主 | 无 | `test_results/pg05/D0/review_lazy_host_gap.log`、`baseline.json` |
+| D-062 | D0 | 静态入口只取 `quick/configuration_window.py`；`quick/application_window.py` 仅由模块级闭包间接覆盖 | 未授权决定 | 低 | 否 | closed | 接受：`configuration_window` 是独立 QML 窗口唯一装配入口，`application_window` 是它直接导入的加载器，闭包覆盖其自身与全部导入 | 无 | `tests/support/independent_path_probe.py` `ENTRY_MODULES`、`scan()` |
+| D-063 | D0 | 运行时探针用 stub `Navigation`、`workspaceForm: None`，未调用生产 `build_configuration_window`；真实初始化/导航触发的惰性导入不在其覆盖内 | 未授权决定 | 低 | 否 | open | 责任 D7：其判据要求独立进程实际装配并用 `sys.modules` 验收，D7 修改范围含 `independent_path_probe.py`，届时升级探针并更新运行时基线 | D7 | `tests/support/independent_path_probe.py` `RUNTIME_SCRIPT`、`review_runtime_probe.log` |
 
 
 约定：

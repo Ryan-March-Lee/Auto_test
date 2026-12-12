@@ -286,7 +286,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D0 建立独立路径基线门禁
 
-- [ ] 完成。预计一天。
+- [x] 完成。预计一天。
 - **变更类别**为新契约（共享 API / 状态机）——门禁契约。
 - **修改范围**为 `tests/test_presentation_boundaries.py`、`tests/support/presentation_imports.py`、新增 `tests/support/independent_path_probe.py`、新增 `tests/ui/test_independent_path_dependencies.py`。
 - **执行策略**为复用现有 AST 导入解析，先登记当前独立 QML 根仍到达的混合控件边作为显式基线；门禁同时检查模块级导入闭包和独立进程 `sys.modules`。函数内惰性导入只在独立路径实际调用时判定，并登记调用条件。每个 D 步骤完成后删除对应基线行，形成**门禁契约的最小定型形态**并在本步完成审查。

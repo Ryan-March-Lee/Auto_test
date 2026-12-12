@@ -24,6 +24,7 @@ from tests.support.run_flow_contract import (
 from tests.support.architecture_imports import (
     current_dependency_violations,
 )
+from tests.support.independent_path_probe import gate_failures
 from tests.test_architecture_dependencies import _worker_construction_violations
 
 
@@ -617,6 +618,26 @@ class PresentationBoundaryTests(unittest.TestCase):
             [],
             "UI 测试不得导入后端实现（app/infrastructure/硬件）: "
             + ", ".join(violations),
+        )
+
+
+class IndependentPathDependencyTests(unittest.TestCase):
+    """PG-05 D0：独立 QML 路径不得新增 Widgets 宿主依赖。
+
+    门禁契约在 ``tests/support/independent_path_probe.py``；本类让每条分层命令都
+    先跑同一份静态基线，避免只在 ``--layer ui`` 时才守住独立路径。
+    运行时闭包（独立进程 ``sys.modules``）由
+    ``tests/ui/test_independent_path_dependencies.py`` 覆盖。
+    """
+
+    def test_independent_path_does_not_gain_host_dependencies(self):
+        failures = gate_failures()
+        self.assertEqual(
+            failures,
+            [],
+            "独立 QML 路径新增了指向 Widgets 宿主的模块级导入边（按文件与行号定位）；"
+            "删除依赖，或在 tests/support/independent_path_probe.py 的 BASELINE_ROWS "
+            "登记删除步骤: " + "\n".join(failures),
         )
 
 

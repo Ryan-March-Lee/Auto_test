@@ -3,10 +3,23 @@
 from collections.abc import Callable
 
 from PySide6.QtCore import QObject, Slot
-from PySide6.QtWidgets import QMessageBox
+
+from infrastructure.logging.app_logging import get_logger
 
 from .run_flow_state import RunFlowState
 from .worker_lifecycle import WorkerLifecycleCoordinator
+
+logger = get_logger(__name__)
+
+
+def _log_only_warning(title: str, message: str) -> None:
+    """没有注入告警通道时的兜底：写日志，不加载 Widgets 对话框。
+
+    Widgets 窗口在装配时显式注入 ``QMessageBox.warning``（见 ``main_window``）；QML 窗口
+    注入自己的浮层告警。这样本模块不直接依赖 QtWidgets，独立 QML 路径的导入闭包不会
+    因为事件投递绑定而带上宿主（D7 收口）。
+    """
+    logger.warning("%s: %s", title, message)
 
 
 class ConnectionWorkerBinding(QObject):
@@ -14,7 +27,7 @@ class ConnectionWorkerBinding(QObject):
         super().__init__(window)
         self._window = window
         self._coordinator = window.coordinator
-        self._warn = warn or (lambda title, message: QMessageBox.warning(window, title, message))
+        self._warn = warn or _log_only_warning
         self._worker = None
         self._lifecycle: WorkerLifecycleCoordinator | None = None
 

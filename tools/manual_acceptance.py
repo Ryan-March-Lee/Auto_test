@@ -662,7 +662,7 @@ class AcceptanceCase:
 def _scenario_deal(case: AcceptanceCase) -> None:
     """正常路径：等待 → 发牌 → 翻牌 → 可交互。"""
     from presentation.qt.instrument_discovery_panel import DiscoveryPhase
-    from presentation.qt.scan_card import WAIT_CYCLE_MS
+    from presentation.qt.scan_card_scene import WAIT_CYCLE_MS
 
     panel = case.panel
     layer = panel.deal_animation
@@ -805,7 +805,7 @@ def _scenario_deal(case: AcceptanceCase) -> None:
 def _scenario_failure(case: AcceptanceCase) -> None:
     """扫描失败：等完一轮 → 失败说明，不进入发牌。"""
     from presentation.qt.instrument_discovery_panel import DiscoveryPhase
-    from presentation.qt.scan_card import WAIT_CYCLE_MS
+    from presentation.qt.scan_card_scene import WAIT_CYCLE_MS
 
     panel = case.panel
 
@@ -860,7 +860,7 @@ def _scenario_failure(case: AcceptanceCase) -> None:
 def _scenario_empty(case: AcceptanceCase) -> None:
     """空结果：等完一轮 → 跳过发牌，显示“未发现设备”。"""
     from presentation.qt.instrument_discovery_panel import DiscoveryPhase
-    from presentation.qt.scan_card import WAIT_CYCLE_MS
+    from presentation.qt.scan_card_scene import WAIT_CYCLE_MS
 
     panel = case.panel
 

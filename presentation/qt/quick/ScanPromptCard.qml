@@ -12,7 +12,7 @@ import ParityCard 1.0
 //
 // 时间轴仍在 QML 里按 Widgets 的时长推进：扫描线 2000ms 一去一回、中间停 1000ms；粒子
 // 相位取 ``theme.photonParticlePeriodMs``（2000ms）；悬停时两行字淡到看不见（600ms，
-// ``theme.motionScanHoverMs`` 与 ``scan_card.HOVER_DURATION`` 同值）。
+// ``theme.motionScanHoverMs`` 与 ``scan_card_metrics.HOVER_DURATION`` 同值）。
 Item {
     id: card
     required property var theme

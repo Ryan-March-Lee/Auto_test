@@ -3,7 +3,7 @@
 Each frontend runs in its own process against a temporary Mock fixture, on the same
 1280x820 logical client area as the phase-0 baseline.  The waiting deck is frozen at the
 same elapsed millisecond on both sides: ``ScanWaitStack`` and the QML ``WaitDeckPainted``
-read one pure function (``scan_card.wait_poses_at``), so a frozen frame must match.
+read one pure function (``scan_card_scene.wait_poses_at``), so a frozen frame must match.
 
 Run from the repository root with the locked project interpreter::
 
@@ -27,7 +27,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from presentation.qt.scan_card import _PARTICLE_PERIOD_MS
+from presentation.qt.photon_card import PARTICLE_PERIOD_MS as _PARTICLE_PERIOD_MS
 from tools.capture_qml_widget_baseline import INTERPRETER, WINDOW_SIZE, _prepare_fixture
 
 #: Frozen deck positions (ms into the 2140 ms cycle): stacked, mid-fan, fully fanned, closing.

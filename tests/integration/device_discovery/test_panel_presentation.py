@@ -311,7 +311,7 @@ class ResultsBoxStateTests(DiscoveryPanelTestCase):
 
         # 水平在结果区正中；竖直方向给结果卡片让位：按钮整体落在“结果卡片”那一格
         # 的下方（页面还会在结果显示时把标题/扫描行让出来，页面级位置由连接页测试锁定）。
-        from presentation.qt.scan_card import SCAN_CARD_HEADROOM
+        from presentation.qt.scan_card_metrics import SCAN_CARD_HEADROOM
 
         centre = panel.scan_btn.mapTo(box, panel.scan_btn.rect().center())
         self.assertAlmostEqual(centre.x(), box.rect().center().x(), delta=2)
@@ -327,7 +327,7 @@ class ResultsBoxStateTests(DiscoveryPanelTestCase):
 
     def test_the_scan_card_keeps_room_above_it_for_its_decorations(self):
         """卡片上方要留出一圈：投影伸出卡片的那一段不能被结果区上沿裁成平的。"""
-        from presentation.qt.scan_card import SCAN_CARD_HEADROOM
+        from presentation.qt.scan_card_metrics import SCAN_CARD_HEADROOM
 
         panel = self.make_panel()
         top = panel.scan_btn.mapTo(panel.centre_area, panel.scan_btn.rect().topLeft()).y()

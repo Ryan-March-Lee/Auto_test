@@ -4,7 +4,7 @@
 应用层完成，主窗口只继承 :class:`ConfigurationSnapshotActions`。这样主窗口不会重新
 持有配置业务或文件路径判断，也保持在装配行数上限内。
 
-与 :mod:`presentation.qt.stage_result_selection` 同构：可预期失败（用户取消、名称
+与 :mod:`presentation.qt.stage_result_loading` 同构：可预期失败（用户取消、名称
 为空、快照不可读）只写日志并返回 ``False``，调用方保持当前草稿不变。
 """
 

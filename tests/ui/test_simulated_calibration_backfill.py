@@ -21,7 +21,7 @@ from presentation.qt.measurement_state import (
     MeasurementResultReference,
     StageResultSelection,
 )
-from presentation.qt.stage_result_selection import backfill_simulated_calibration
+from presentation.qt.stage_result_loading import backfill_simulated_calibration
 
 ARCHIVE_PATH = str(
     Path("temp") / "simulation_runs" / "test_results" / "cable_loss"

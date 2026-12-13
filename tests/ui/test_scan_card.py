@@ -25,7 +25,7 @@ def _application():
 
 def _blank_host() -> QWidget:
     """一块页面同色的底板：四边留给装饰层的宽度与 :func:`_scene` 里一样。"""
-    from presentation.qt.scan_card import BACKDROP_MARGIN_X, BACKDROP_MARGIN_Y
+    from presentation.qt.scan_card_metrics import BACKDROP_MARGIN_X, BACKDROP_MARGIN_Y
     from presentation.qt.theme import TOKENS
 
     host = QWidget()
@@ -46,11 +46,8 @@ def _scene():
     卡片背后那层装饰（投影）是卡片的**同级控件**，所以抓图要抓底板：它是底板的孩子，
     抓下来的画面里才连卡片外面那一圈投影一起有了。
     """
-    from presentation.qt.scan_card import (
-        BACKDROP_MARGIN_X,
-        BACKDROP_MARGIN_Y,
-        ScanPromptCard,
-    )
+    from presentation.qt.scan_card import ScanPromptCard
+    from presentation.qt.scan_card_metrics import BACKDROP_MARGIN_X, BACKDROP_MARGIN_Y
 
     margin_x = BACKDROP_MARGIN_X + 20
     margin_y = BACKDROP_MARGIN_Y + 20
@@ -165,7 +162,7 @@ def _subtitle_highlight_ink(host, image, card) -> int:
 
 def _backdrop_card_rect(card):
     """把覆盖层按一圈留白收回来的矩形：装饰层跟着卡片走时，它正好等于卡片的几何。"""
-    from presentation.qt.scan_card import BACKDROP_MARGIN_X, BACKDROP_MARGIN_Y
+    from presentation.qt.scan_card_metrics import BACKDROP_MARGIN_X, BACKDROP_MARGIN_Y
 
     return card._backdrop.geometry().adjusted(
         BACKDROP_MARGIN_X,

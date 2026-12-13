@@ -2,6 +2,8 @@
 
 编制日期为 2026-12-11。当前状态为执行中，未勾选的复选框均表示后续工作。
 
+2026-12-13 D7 执行前范围修订（落实执行记录 D-060）：D7「修改范围」补入 D0 基线 6 条违规边的源模块、其直接消费者与两个新增纯模块；仅扩大 D7 授权落点，不改步骤不变量、验收条件或依赖顺序。
+
 2026-12-12 审查修订：补充 AST 比对的定义映射完整性与内部导入处理规则；审查预算按语义定点、人工、机械批次复核、证据签收分别计数，H 批次由“定点”改登记为“机械复核”，自检与批次表统一为语义定点 8、人工 3、机械批次复核 5、证据签收 3。既有步骤、验收条件与阶段依赖不变。
 
 2026-12-11 按 `.opencode/prompt/重构计划编写提示词.md` 重写：每个步骤补齐「变更类别、修改范围、执行策略、技术决定、审查判据、失败模式」六项字段，新增阶段出口、审查批次表、串并行通道表、退役台账与计划自检；原计划的步骤、验收条件、执行约定与阶段依赖全部保留，未删除既有信息。
@@ -468,9 +470,9 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D7 收口共享内核与生产导入闭包门禁
 
-- [ ] 完成。预计一天。依赖 D1、D2a～D2f、D3、D3b、D4、D5、D6。
+- [x] 完成。预计一天。依赖 D1、D2a～D2f、D3、D3b、D4、D5、D6。
 - **变更类别**为纯删除 / 退役（删除基线中所有已知违规边）。
-- **修改范围**为 `tests/test_presentation_boundaries.py`、`tests/support/independent_path_probe.py`、`tests/ui/test_independent_path_dependencies.py`、D1～D6 中仍保留惰性导入或兼容再导出的模块文件。
+- **修改范围**为 `tests/test_presentation_boundaries.py`、`tests/support/independent_path_probe.py`、`tests/ui/test_independent_path_dependencies.py`、D1～D6 中仍保留惰性导入或兼容再导出的模块文件，以及 D0 基线 6 条违规边的源模块与其直接消费者：`presentation/qt/connection_worker_binding.py`、`presentation/qt/scan_card.py`、`presentation/qt/stage_result_selection.py`、`presentation/qt/quick/theme.py`、`presentation/qt/quick/workspace.py`、`presentation/qt/quick/stage_result_binding.py`、`presentation/qt/main_window.py`；新增纯模块 `presentation/qt/scan_card_metrics.py`、`presentation/qt/stage_result_loading.py`。
 - **执行策略**为在 D0 基线上删除所有已知违规边，检查迁出模块及独立 QML 根的模块级依赖闭包，覆盖相对导入、已登记的函数内惰性导入、已知动态装配；用独立进程实际装配并检查 `sys.modules`。
 - **技术决定**为约束共享模块依赖和实际到达的宿主实现，显式 QWidget 宿主的依赖只限其自身装配路径。函数内惰性导入只有在独立路径实际调用时才计入闭包，其余登记调用条件。QML 注册类型文件随实际接口变化同步更新。
 - **审查判据**为以下任一条不成立即判本步失败。

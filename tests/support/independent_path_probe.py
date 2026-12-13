@@ -1,17 +1,19 @@
-"""PG-05 D0：独立 QML 路径的宿主依赖门禁契约。
+"""PG-05 D0/D7：独立 QML 路径的宿主依赖门禁契约。
 
 门禁回答三个问题：
 
 1. **模块级导入闭包**：从独立 QML 根（``quick/configuration_window.py``）出发，
    只沿模块级导入能到达哪些 QWidget / QQuickWidget / QuickHost / 页面装配边；
-2. **惰性导入登记**：函数内导入不进入静态闭包，但必须登记调用条件；它是否真的
-   被独立路径触发，由第 3 条的独立进程判定；
-3. **运行时闭包**：在子进程里离屏装配独立窗口，检查 ``sys.modules`` 里实际加载
-   的宿主模块。
+2. **惰性导入登记**：函数内导入不进入静态闭包，但凡是能到达宿主的惰性导入都必须
+   登记调用条件与调用点（``LAZY_IMPORT_ROWS``）；它是否真的被独立路径触发，由第 3 条
+   的独立进程判定；
+3. **运行时闭包**：在子进程里用生产装配 ``build_configuration_window`` 离屏装配独立窗口、
+   走一遍配置页导航，检查 ``sys.modules`` 里实际加载的宿主模块。
 
-基线只减不增：新增边必须失败；已删除的边必须在同一步删除对应基线行。基线数据
-放在本模块的 ``BASELINE_ROWS`` / ``RUNTIME_BASELINE``（随代码入库），
-``test_results/pg05/D0/baseline.json`` 只是同内容的一次性证据副本。
+D7 收口后基线清零：``BASELINE_ROWS`` / ``RUNTIME_BASELINE`` 都是空列表，任何新增的
+模块级或运行时宿主依赖都会直接失败。基线只减不增的规则仍然保留：将来若确需登记，
+必须写清删除它的 D 步骤。基线数据放在本模块（随代码入库），
+``test_results/pg05/D*/baseline.json`` 只是同内容的一次性证据副本。
 """
 
 from __future__ import annotations
@@ -115,6 +117,20 @@ class RuntimeRow:
     removal_step: str
 
 
+@dataclass(frozen=True)
+class LazyImportRow:
+    """函数内导入的登记行：调用点、调用条件与宿主可到达性。"""
+
+    module: str
+    target: str
+    function: str
+    call_condition: str
+
+    @property
+    def key(self) -> tuple[str, str, str]:
+        return (self.module, self.target, self.function)
+
+
 # ---------------------------------------------------------------------------
 # 静态扫描
 # ---------------------------------------------------------------------------
@@ -139,6 +155,16 @@ def _direct_bindings(module: str, path: Path) -> list:
     ]
 
 
+def _closure(entries: tuple[str, ...], root: Path) -> set[str]:
+    closure: set[str] = set()
+    for entry in entries:
+        path = module_file(entry, root)
+        if path is None:
+            raise FileNotFoundError(f"独立路径入口不存在: {entry}")
+        closure |= module_level_closure(path, entry, root)
+    return closure
+
+
 def widget_host_modules(closure: set[str], root: Path = ROOT) -> set[str]:
     """闭包内直接导入 Widgets 绑定或 QuickHost 的模块，以及页面装配模块。"""
     hosts = {module for module in closure if module in PAGE_ASSEMBLY_MODULES}
@@ -154,6 +180,18 @@ def widget_host_modules(closure: set[str], root: Path = ROOT) -> set[str]:
     return hosts
 
 
+def host_capable_module(module: str, root: Path = ROOT) -> bool:
+    """该模块（或其模块级闭包）是否直接导入 Widgets/QuickHost，或是页面装配根。"""
+    if module in PAGE_ASSEMBLY_MODULES or module in QT_WIDGET_BINDINGS:
+        return True
+    if module == QUICK_HOST_MODULE:
+        return True
+    path = module_file(module, root)
+    if path is None:
+        return False
+    return bool(widget_host_modules(module_level_closure(path, module, root) | {module}, root))
+
+
 def is_forbidden_target(target: str, hosts: set[str]) -> bool:
     return (
         target in QT_WIDGET_BINDINGS
@@ -162,14 +200,12 @@ def is_forbidden_target(target: str, hosts: set[str]) -> bool:
     )
 
 
-def scan(root: Path = ROOT, entries: tuple[str, ...] = ENTRY_MODULES) -> tuple[list[ForbiddenEdge], list[ForbiddenEdge]]:
+def scan(
+    root: Path = ROOT,
+    entries: tuple[str, ...] = ENTRY_MODULES,
+) -> tuple[list[ForbiddenEdge], list[ForbiddenEdge]]:
     """返回 (模块级违规边, 函数内惰性违规边)，已按边键去重。"""
-    closure: set[str] = set()
-    for entry in entries:
-        path = module_file(entry, root)
-        if path is None:
-            raise FileNotFoundError(f"独立路径入口不存在: {entry}")
-        closure |= module_level_closure(path, entry, root)
+    closure = _closure(entries, root)
     hosts = widget_host_modules(closure, root)
 
     module_edges: dict[tuple, ForbiddenEdge] = {}
@@ -197,59 +233,75 @@ def scan(root: Path = ROOT, entries: tuple[str, ...] = ENTRY_MODULES) -> tuple[l
     )
 
 
+def lazy_host_imports(
+    root: Path = ROOT,
+    entries: tuple[str, ...] = ENTRY_MODULES,
+) -> list[ForbiddenEdge]:
+    """独立路径闭包里所有**能到达宿主**的函数内导入。
+
+    与 :func:`scan` 的区别：这里按“目标模块是否可能到达宿主”判定，而不只看它是否
+    已经在模块级闭包里。它给 ``LAZY_IMPORT_ROWS`` 提供逐行核对的实际情况：惰性导入
+    不进入静态闭包，但任何一条都可能在实际调用时把宿主拉进来，因此必须登记调用条件。
+    """
+    closure = _closure(entries, root)
+    hits: dict[tuple, ForbiddenEdge] = {}
+    for module in sorted(closure):
+        path = module_file(module, root)
+        if path is None:
+            continue
+        for binding in module_import_bindings(_tree(path), module):
+            if not binding.function_path:
+                continue
+            if not (
+                is_forbidden_target(binding.target, set())
+                or host_capable_module(binding.target, root)
+            ):
+                continue
+            edge = ForbiddenEdge(
+                module=module,
+                target=binding.target,
+                symbols=binding.symbols,
+                kind="lazy",
+                call_condition="->".join(binding.function_path),
+                path=_relative(path, root),
+                lineno=binding.lineno,
+            )
+            hits.setdefault(edge.key, edge)
+    return sorted(hits.values(), key=lambda edge: edge.key)
+
+
 # ---------------------------------------------------------------------------
 # 基线比对
 # ---------------------------------------------------------------------------
 
-# 每一行 = 一条当前允许存在、但必须由 ``removal_step`` 删除的违规边。
-# 行的键是 (kind, module, edge, call_condition)：行号与符号不参与键，符号只用于
-# 说明“这条边带进了什么”。只减不增：新增边失败；边消失后必须删除对应行。
-BASELINE_ROWS: tuple[BaselineRow, ...] = (
-    BaselineRow(
-        "presentation.qt.connection_worker_binding",
-        "PySide6.QtWidgets",
-        "D7",
-        symbols=('QMessageBox',),
-    ),
-    BaselineRow(
-        "presentation.qt.quick.configuration_window",
-        "presentation.qt.connection_worker_binding",
-        "D7",
-        symbols=('ConnectionWorkerBinding',),
-    ),
-    BaselineRow(
-        "presentation.qt.quick.theme",
-        "presentation.qt.scan_card",
-        "D7",
-        symbols=('BACKDROP_MARGIN_X', 'BACKDROP_MARGIN_Y', 'HOVER_DURATION', 'SCAN_CARD_HEADROOM'),
-    ),
-    BaselineRow(
-        "presentation.qt.quick.workspace",
-        "presentation.qt.stage_result_selection",
-        "D7",
-        symbols=('backfill_simulated_calibration', 'load_amplifier_cable_loss', 'load_amplifier_driver_mapping', 'load_cable_loss_result', 'load_driver_mapping_cable_loss'),
-    ),
-    BaselineRow(
-        "presentation.qt.scan_card",
-        "PySide6.QtWidgets",
-        "D7",
-        symbols=('QPushButton', 'QSizePolicy', 'QWidget'),
-    ),
-    BaselineRow(
-        "presentation.qt.stage_result_selection",
-        "PySide6.QtWidgets",
-        "D7",
-        symbols=('QFileDialog', 'QWidget'),
-    ),
-)
+# D7 收口：D0 登记的 6 条模块级违规边与 4 条运行时宿主行已全部删除。
+# 超出 2 条时按公共规则 §四 需裁决。
+# 只减不增：新增边直接失败；确需登记时必须写明删除它的 D 步骤。
+BASELINE_ROWS: tuple[BaselineRow, ...] = ()
 
 # 独立进程装配窗口后 ``sys.modules`` 里实际出现的宿主模块（含 Qt 绑定名）。
-# 与静态基线同一步骤删除：模块不再被独立路径加载时删掉该行。
-RUNTIME_BASELINE: tuple[RuntimeRow, ...] = (
-    RuntimeRow("PySide6.QtWidgets", "D7"),
-    RuntimeRow("presentation.qt.connection_worker_binding", "D7"),
-    RuntimeRow("presentation.qt.scan_card", "D7"),
-    RuntimeRow("presentation.qt.stage_result_selection", "D7"),
+# D7 收口后独立生产路径不再加载任何宿主；同样只减不增。
+RUNTIME_BASELINE: tuple[RuntimeRow, ...] = ()
+
+# 函数内惰性导入登记表：这些导入不进入模块级闭包，但目标模块能到达宿主。
+# ``call_condition`` 说明独立路径何时会真的触发它；QML 生产路径不得满足该条件。
+# 逐行核对方式：``lazy_import_failures()`` 依据 AST 检查导入确实位于 ``function`` 里，
+# 且闭包内没有未登记的其他惰性宿主导入。
+LAZY_IMPORT_ROWS: tuple[LazyImportRow, ...] = (
+    LazyImportRow(
+        "presentation.qt.archival_page",
+        "presentation.qt.archival_banner",
+        "_build_archival_banner",
+        "只在 Widgets 测量页（线损/驱动映射/功放）构造归档失败提示条时调用；"
+        "QML 会话只消费归档快照，不构建提示条，因此独立路径不触发",
+    ),
+    LazyImportRow(
+        "presentation.qt.stage_result_loading",
+        "presentation.qt.stage_result_selection",
+        "_select_result",
+        "只在调用方没有带路径、需要弹出 Widgets 原生 QFileDialog 时调用；"
+        "独立 QML 路径总带 QML 选择器给出的路径（取消时为空串），因此不触发",
+    ),
 )
 
 
@@ -300,6 +352,50 @@ def baseline_shape_errors(baseline: tuple[BaselineRow, ...] = BASELINE_ROWS) -> 
     return errors
 
 
+def lazy_registry_shape_errors(
+    registry: tuple[LazyImportRow, ...] = LAZY_IMPORT_ROWS,
+) -> list[str]:
+    """登记行必须能逐行核对：模块、目标、调用点函数与调用条件都非空且不重复。"""
+    errors: list[str] = []
+    seen: set[tuple[str, str, str]] = set()
+    for row in registry:
+        if not row.module or not row.target:
+            errors.append(f"惰性导入登记行缺少模块或目标: {row}")
+        if not row.function:
+            errors.append(f"惰性导入登记行缺少调用点函数: {row}")
+        if not row.call_condition:
+            errors.append(f"惰性导入登记行缺少调用条件: {row}")
+        if row.key in seen:
+            errors.append(f"惰性导入登记行重复: {row}")
+        seen.add(row.key)
+    return errors
+
+
+def lazy_import_failures(
+    actual: list[ForbiddenEdge] | None = None,
+    registry: tuple[LazyImportRow, ...] = LAZY_IMPORT_ROWS,
+) -> list[str]:
+    """逐行核对惰性导入登记：未登记的实际导入与失效的登记行都算失败。"""
+    if actual is None:
+        actual = lazy_host_imports()
+    actual_keys = {edge.key[1:] for edge in actual}
+    declared_keys = {row.key for row in registry}
+    failures = [
+        f"{edge.path}:{edge.lineno} 未登记的惰性宿主导入 {edge.module} -> {edge.target}"
+        f"（调用条件 {edge.call_condition}）；请在 LAZY_IMPORT_ROWS 登记调用条件，"
+        "或改写为不导入宿主的实现"
+        for edge in actual
+        if edge.key[1:] not in declared_keys
+    ]
+    failures.extend(
+        f"惰性导入登记行已失效：{row.module} -> {row.target}（{row.function}）；"
+        "源码里已经没有这条函数内导入，请删除该行或更新调用点"
+        for row in registry
+        if row.key not in actual_keys
+    )
+    return failures
+
+
 # ---------------------------------------------------------------------------
 # 独立进程运行时探针
 # ---------------------------------------------------------------------------
@@ -308,50 +404,50 @@ def baseline_shape_errors(baseline: tuple[BaselineRow, ...] = BASELINE_ROWS) -> 
 RUNTIME_SCRIPT = r'''
 import json
 import os
+import shutil
 import sys
+import tempfile
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
 sys.path.insert(0, sys.argv[1])
 
-from PySide6.QtCore import QEvent, QObject, Property, QCoreApplication
+from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtGui import QGuiApplication
 
 
 def main():
     app = QGuiApplication.instance() or QGuiApplication([])
 
-    from presentation.qt.quick.application_window import load_application_window
-    from presentation.qt.quick.configuration_window import WIZARD_THEME
-    from presentation.qt.quick.welcome import WelcomeBinding
-    from presentation.qt.window_close import WindowCloseBinding
+    from infrastructure.filesystem.paths import PathService
+    from presentation.qt.quick.configuration_window import build_configuration_window
+    from tests.support.gui_contract_doubles import fully_valid_gui_config
     from tests.support.independent_path_probe import classify_loaded_modules
 
-    class Navigation(QObject):
-        page = Property(str, lambda self: "welcome", constant=True)
-        motionEnabled = Property(bool, lambda self: False, constant=True)
-        message = Property(str, lambda self: "", constant=True)
-        snapshotPickerOpen = Property(bool, lambda self: False, constant=True)
-        snapshotNameOpen = Property(bool, lambda self: False, constant=True)
-        closeConfirmationOpen = Property(bool, lambda self: False, constant=True)
-        entries = Property("QVariantList", lambda self: [], constant=True)
-
-    nav = Navigation()
-    welcome = WelcomeBinding(None, nav)
-    close_binding = WindowCloseBinding(lambda: True, nav)
-    engine, window = load_application_window({
-        "wizard": nav, "welcomeForm": welcome, "tokens": WIZARD_THEME,
-        "discoveryForm": nav, "rackForm": nav, "testForm": nav, "powerForm": nav,
-        "snapshotForm": nav, "snapshotNameForm": nav,
-        "closeBinding": close_binding, "workspaceForm": None,
-    })
-    for _ in range(10):
-        app.processEvents()
-    if window is None:
-        raise RuntimeError("独立窗口未装配成功")
-    print(json.dumps(classify_loaded_modules(tuple(sys.modules)), ensure_ascii=False))
-    engine.destroy()
-    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    with tempfile.TemporaryDirectory() as temporary:
+        paths = PathService(Path(temporary))
+        shutil.copy2(Path(sys.argv[1]) / "config.mock.json", paths.project_root)
+        paths.config_file.write_text(
+            json.dumps(fully_valid_gui_config()), encoding="utf-8"
+        )
+        # 生产装配：真实 coordinator、真实 QML 窗口与全部页面形式（不是 stub 表单）。
+        # 扫描器工厂只为“用户点查找设备”预留；探针不触发设备发现。
+        engine, window, wizard = build_configuration_window(
+            paths=paths, scanner_factory=lambda *args, **kwargs: None
+        )
+        for _ in range(10):
+            app.processEvents()
+        # 配置页导航：与 QML 控件同一入口（pageLeaving/pageChanged 的惰性导入都在这里触发）。
+        for page in ("discovery", "rack", "test", "power", "welcome"):
+            wizard.show_page(page)
+            for _ in range(3):
+                app.processEvents()
+        if window is None:
+            raise RuntimeError("独立窗口未装配成功")
+        print(json.dumps(classify_loaded_modules(tuple(sys.modules)), ensure_ascii=False))
+        engine.destroy()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 main()
@@ -382,7 +478,7 @@ def classify_loaded_modules(names: tuple[str, ...]) -> dict[str, list[str]]:
 
 
 def runtime_forbidden_modules(timeout: int = 180) -> tuple[str, ...]:
-    """在独立子进程装配窗口，返回实际加载的宿主模块（含绑定名）。"""
+    """在独立子进程真实装配窗口，返回实际加载的宿主模块（含绑定名）。"""
     env = dict(os.environ)
     env.setdefault("QT_QPA_PLATFORM", "offscreen")
     env.setdefault("QT_QUICK_BACKEND", "software")
@@ -431,12 +527,18 @@ def runtime_failures(
 
 
 def baseline_document() -> dict[str, object]:
-    """``test_results/pg05/D0/baseline.json`` 的内容；与代码内基线同源。"""
+    """``test_results/pg05/D7/baseline.json`` 的内容；与代码内基线同源。"""
     return {
         "entry": list(ENTRY_MODULES),
         "watched": sorted(WATCHED_MODULES),
         "rows": [asdict(row) for row in BASELINE_ROWS],
         "runtime": [asdict(row) for row in RUNTIME_BASELINE],
+        "lazy": [asdict(row) for row in LAZY_IMPORT_ROWS],
+        "counts": {
+            "static": len(BASELINE_ROWS),
+            "runtime": len(RUNTIME_BASELINE),
+            "lazy": len(LAZY_IMPORT_ROWS),
+        },
     }
 
 
@@ -449,12 +551,17 @@ __all__ = [
     "WATCHED_MODULES",
     "BaselineRow",
     "ForbiddenEdge",
+    "LazyImportRow",
     "RuntimeRow",
     "baseline_document",
     "baseline_shape_errors",
     "classify_loaded_modules",
     "gate_failures",
+    "host_capable_module",
     "is_forbidden_target",
+    "lazy_host_imports",
+    "lazy_import_failures",
+    "lazy_registry_shape_errors",
     "runtime_failures",
     "runtime_forbidden_modules",
     "scan",

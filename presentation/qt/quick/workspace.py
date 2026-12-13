@@ -8,7 +8,7 @@ from PySide6.QtCore import QObject, Property, Signal, Slot
 
 from ..measurement_state import MeasurementStatus
 from ..measurement_stage import MEASUREMENT_STAGES
-from ..stage_result_selection import (
+from ..stage_result_loading import (
     backfill_simulated_calibration,
     load_amplifier_cable_loss,
     load_amplifier_driver_mapping,

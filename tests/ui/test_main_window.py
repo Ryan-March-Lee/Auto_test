@@ -764,12 +764,12 @@ class MainWindowMigrationResidueTests(unittest.TestCase):
         self.assertNotIn("driver_mode_changed", self.source)
 
     def test_stage_result_loading_declares_its_expected_failures(self):
-        path = ROOT / "presentation" / "qt" / "stage_result_selection.py"
+        path = ROOT / "presentation" / "qt" / "stage_result_loading.py"
         tree = ast.parse(path.read_text(encoding="utf-8-sig"))
         function = next(
             node
             for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and node.name == "choose_stage_result"
+            if isinstance(node, ast.FunctionDef) and node.name == "load_selected_result"
         )
         handlers = [
             ast.unparse(handler.type) if handler.type else None

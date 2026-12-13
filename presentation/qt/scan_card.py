@@ -11,7 +11,7 @@
 - 原 CSS 在卡片底下还有一张紫→蓝渐变底卡（``::before``），这里**不要**：卡片外面只有
   投影，悬停也不会从卡片背后转出一张色卡来。
 - 投影比卡片大一圈，伸出父控件上沿的那一段会被裁掉。结果区因此在卡片上方留了
-  :data:`SCAN_CARD_HEADROOM` 的一圈空白（见 ``instrument_discovery_panel``），让投影落得下。
+  :data:`presentation.qt.scan_card_metrics.SCAN_CARD_HEADROOM` 的一圈空白（见 ``instrument_discovery_panel``），让投影落得下。
 
 **按钮的形状大小就是卡片的形状大小**：控件固定为 :data:`CARD_WIDTH` × :data:`CARD_HEIGHT`、
 圆角取 :data:`presentation.qt.theme.CARD_RADIUS`，这两份都不是本模块自己定的，而是与仪器
@@ -111,15 +111,17 @@ from .scan_card_scene import (
 )
 from .theme import CARD_RADIUS
 
+from .scan_card_metrics import (
+    BACKDROP_MARGIN_X,
+    BACKDROP_MARGIN_Y,
+    HOVER_DURATION,
+)
+
 __all__ = [
     "ScanPromptCard",
     "ScanWaitStack",
     "CARD_HEIGHT",
     "CARD_WIDTH",
-    "SCAN_CARD_HEADROOM",
-    "BACKDROP_MARGIN_X",
-    "BACKDROP_MARGIN_Y",
-    "HOVER_DURATION",
     "HOVER_CURVE",
 ]
 
@@ -129,20 +131,14 @@ __all__ = [
 #: 一个值（:data:`presentation.qt.theme.CARD_RADIUS`）：按钮的形状、大小始终与仪器卡片
 #: 一致（右下角那张装饰层不算在内），改仪器卡片就等于改这张按钮。
 
-#: 卡片上方要留的一圈空白（结果区的上沿会把画到外面的像素裁掉）。投影伸出卡片约 7px，
-#: 必须整段落在这圈空白里；12px 让投影四边都落得下，结果区上沿不会把它裁成一条硬边。
-SCAN_CARD_HEADROOM = 12
-#: 卡片背后那张装饰层（:class:`_CardBackdrop`）比卡片四边各大多少：Qt 会把画到控件矩形外的
-#: 像素裁掉，而投影必须画在卡片外面。投影最外一层描边伸出去约 7px，留 8px 就够。这层不是
-#: 按钮的一部分：它不占版面、不吃鼠标，只跟着卡片的位置走。
-BACKDROP_MARGIN_X = 8
-BACKDROP_MARGIN_Y = 8
+#: 卡片上方要留的一圈空白、装饰层比卡片各大多少、悬停时长登记在
+#: :mod:`presentation.qt.scan_card_metrics`：Widgets 宿主与 QML 主题共用同一份数值，
+#: 独立路径不再经本模块导入它们（D7 收口）。
 
 # ---- 悬停动效 ----------------------------------------------------------------
 
 #: ``transition: all 0.6s cubic-bezier(0.175, 0.885, 0.32, 1.275)``。
 #: 两个方向都是整整 0.6s（中途折返也重走满），缓动冲过终点再弹回来。
-HOVER_DURATION = 600
 HOVER_CURVE = (0.175, 0.885, 0.32, 1.275)
 
 # ---- 时间轴 ------------------------------------------------------------------

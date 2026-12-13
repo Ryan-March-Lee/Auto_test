@@ -1,6 +1,6 @@
 """Window-side routing from the Qt Quick result picker to stage loaders."""
 
-from ..stage_result_selection import (
+from ..stage_result_loading import (
     load_amplifier_cable_loss,
     load_amplifier_driver_mapping,
     load_cable_loss_result,

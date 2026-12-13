@@ -150,10 +150,10 @@ from .instrument_card_model import (
 )
 from .input_controls import WheelSafeComboBox
 from .scan_card import (
-    SCAN_CARD_HEADROOM,
     ScanPromptCard,
     ScanWaitStack,
 )
+from .scan_card_metrics import SCAN_CARD_HEADROOM
 from .scan_card_scene import WAIT_STACK_HEIGHT
 from .theme import set_button_variant, set_tone
 
@@ -596,7 +596,7 @@ class InstrumentDiscoveryPanel(QWidget):
         centre.setContentsMargins(0, 0, 0, 0)
         centre.setSpacing(8)
         # 卡片上方留出投影的位置：卡片背后那层装饰是 card 的同级控件，会被这个容器的上沿
-        # 裁掉；这一圈空白的宽度由装饰的伸出版面决定（``scan_card.SCAN_CARD_HEADROOM``）。
+        # 裁掉；这一圈空白的宽度由装饰的伸出版面决定（``scan_card_metrics.SCAN_CARD_HEADROOM``）。
         # 紫→蓝底卡与霓虹柔光都已删除，这里只关系投影。
         # 再往后是引导高度：把“查找设备”与等待动画压到结果卡片下沿之下（按钮与卡片
         # 同高，二者在结果区里必须错开，过渡动画才不会叠在一起）；窗口矮时会被截断。

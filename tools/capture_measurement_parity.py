@@ -12,7 +12,7 @@ from presentation.qt.measurement_controller_contract import ControllerState
 from presentation.qt.measurement_state import (
     MeasurementKind, MeasurementResultReference, MeasurementStatus, MeasurementViewState,
 )
-from presentation.qt.stage_result_selection import (
+from presentation.qt.stage_result_loading import (
     load_amplifier_cable_loss, load_amplifier_driver_mapping, load_cable_loss_result,
     load_driver_mapping_cable_loss,
 )

@@ -937,6 +937,55 @@
   - 审查未在基线 worktree 重跑 75 例（依据 `unittest-before.log` mtime 早于全部改动 + AST 等价 + 迁移后逐例一致）；`launcher.py --check/--validate-config` 与 QML 发布门禁非 D6 判据，未运行。
 - 证据位置：本行、`test_results/pg05/D6/record.md`、`baseline/pages.py`、`ast_compare.py`、`ast.txt`、`run_unittest.py`、`unittest-before.log`、`unittest-plan.log`、`unittest.log`、`compare_cases.py`、`case-diff.txt`、`gate.log`、`run_runner.py`、`integration.log`、`imports.py`、`imports.txt`、`reproof.py`、`reproof.txt`、`review-package.md`、`review-r1.md`、`status.txt`、`diff.txt`、`diffstat.txt`、审查复跑 `review-{ast.txt,cases.txt,unittest-d6.log,unittest-3modules.log,integration.log,reproof.txt}`、`review-pages-export-probe.*`。长期基线在 `tests/support/independent_path_probe.py`。
 
+### D7 · 收口共享内核与生产导入闭包门禁
+
+- 步骤类别：纯删除 / 退役（删除基线中所有已知违规边）。
+- 基线 commit：`1bd1fda8e316dd091b507cb63e661e9829797dda`（HEAD；审查范围为该提交到工作树）；开始前 `git status --porcelain=v1 -uall` 为空。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18、PySide6 6.11.2；依赖按 `requirements.lock.txt`，未安装或升级；Qt 用例离屏。
+- 实际修改文件：
+  - 新增 `presentation/qt/scan_card_metrics.py`：`SCAN_CARD_HEADROOM=12`、`BACKDROP_MARGIN_X/Y=8`、`HOVER_DURATION=600` 从 `scan_card` 宿主迁入纯模块，只做数值登记。
+  - 新增 `presentation/qt/stage_result_loading.py`：阶段结果加载、来源登记与仿真回填逻辑整段迁入；`_select_result` 只在调用方没有路径时函数内惰性导入 `.stage_result_selection.choose_stage_result`。
+  - `presentation/qt/stage_result_selection.py`：只保留 `JSON_FILTER`、`QFileDialog` 宿主与 `choose_stage_result`（选择后委托 `load_selected_result`），删除其余 340 余行。
+  - `presentation/qt/scan_card.py`：宿主自用三项令牌改从纯模块导入，删除未使用的 `SCAN_CARD_HEADROOM` 绑定；`__all__` 收窄为两控件 + `CARD_HEIGHT/WIDTH` + `HOVER_CURVE`。
+  - `presentation/qt/quick/theme.py`、`presentation/qt/quick/workspace.py`、`presentation/qt/quick/stage_result_binding.py`、`presentation/qt/main_window.py`：机械改指导入（令牌 → `scan_card_metrics`；加载/回填 → `stage_result_loading`；`ConnectionWorkerBinding` 注入 QMessageBox 告警）。
+  - `presentation/qt/connection_worker_binding.py`：删除 `PySide6.QtWidgets` 顶层导入；无注入告警通道时改用结构日志兜底（D-108）。
+  - `presentation/qt/instrument_discovery_panel.py`、`presentation/qt/configuration_snapshot_actions.py`、`presentation/qt/load_data_dialog.py`、`presentation/qt/quick/ScanPromptCard.qml`：令牌/文档指向同步（机械接入，D-109）。
+  - `tools/manual_acceptance.py`、`tools/capture_discovery_interaction.py`：D-011 收口，`WAIT_CYCLE_MS`/粒子周期改指 `scan_card_scene`/`photon_card`；`tools/capture_measurement_parity.py` 加载导入改指 `stage_result_loading`。
+  - `tests/support/independent_path_probe.py`：`BASELINE_ROWS`/`RUNTIME_BASELINE` 清空；`RUNTIME_SCRIPT` 改为生产 `build_configuration_window` 装配 + 配置页导航；新增 `LazyImportRow`/`LAZY_IMPORT_ROWS`（2 行）与 `lazy_host_imports`/`lazy_import_failures`/`lazy_registry_shape_errors`；`baseline_document` 增加 `lazy` 与 `counts`。
+  - `tests/ui/test_independent_path_dependencies.py`：新增基线清零与惰性登记逐行核对用例（5→6 项）；原惰性边基线比对由登记表核对替代。
+  - `tests/ui/test_main_window.py`（AST 用例被测函数改指 `load_selected_result`）、`tests/ui/test_quick_theme.py`、`tests/ui/test_scan_card.py`、`tests/integration/device_discovery/test_panel_presentation.py`、`tests/ui/test_simulated_calibration_backfill.py`：机械导入改指（断言/用例数不变，D-109/D-111）。
+  - `docs/PG-05双前端共享内核与Widgets退役执行计划.md`：顶部 2026-12-13 D-060 范围修订说明 + D7 修改范围补入源模块/直接消费者/两个纯模块。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_independent_path_dependencies -v` → 退出码 0，`Ran 6 tests ... OK`（`gate.log`）；`& $python tools/run_tests.py --layer integration` → 退出码 0，门禁 + UI 1917 项 + 27 个接线模块全 OK（`integration.log`）；`& $python -m unittest tests.test_qml_release_gate -v` → 退出码 0，`Ran 3 tests ... OK`（`qml-release.log`）。
+  - 比对判定（基线清零）：`baseline_document()["counts"] = {static:0, runtime:0, lazy:2}`，`BASELINE_ROWS`/`RUNTIME_BASELINE` 为空（`baseline.json`）；`scan()` 的 `module_edges=[]`、`lazy_edges=[]`，入口闭包 93 模块、`widget_host_modules=[]`。
+  - 比对判定（运行时闭包）：生产 `build_configuration_window` 装配 + 导航后 `loaded_host_modules=[]`（`runtime.txt`，审查复跑 `review-runtime.txt`）。
+  - 反证判定：`InjectedEdgeNegativeTests` 注入 `quick.workspace -> PySide6.QtWidgets/quick.host` 后报出 `presentation/qt/quick/workspace.py:2`，撤销后 `failures=[]`；审查另验证空基线下“新增边 / 未登记惰性宿主导入 / 失效基线行”三类均失败（`review-probe.txt`、`review-stale-baseline.txt`）。
+  - 清单核对：惰性导入 2 行逐行核对（`lazy-imports.txt`）：`archival_page._build_archival_banner` 仅 Widgets 页构造提示条；`stage_result_loading._select_result` 仅无路径时触发，QML 路径总带路径（取消为空串）。QML 注册类型文件未改导出接口，发布隔离加载通过。
+  - 补充命令：`& $python tools/run_tests.py --layer ui` 退出码 0，`Ran 1917 tests ... OK`（`ui.log`）；`& $python tools/run_tests.py` 全量离线退出码 0（`full.log`，因改动 `tools/`）；`launcher.py --check` 与 `--validate-config` 退出码 0。全部日志由 `run_utf8.py` UTF-8 直写并记录 `exit=`（D-113）。
+  - 命令原文、退出码与耗时见步骤证据 `test_results/pg05/D7/record.md`。
+- 反证：
+  - 失败模式①“基线清零但运行时仍到宿主”：探针升级为生产装配（D-063），实测 `[]`；工作台页需活动运行的盲区登记，由静态闭包与 54/93 项接线覆盖。
+  - 失败模式②“QML 注册类型未同步”：`qml_types.py` 未改导出接口，`qmllint --max-warnings 0` 与发布隔离加载通过。
+  - 单一/行为等价：AST 摘要对 HEAD 的 `stage_result_selection.py` 做 16 项分类，纯搬移函数全 `equal`，三个选择入口仅调用点改写（`failures=0`，`evidence.log`）；旧 patch 目标因惰性导入在调用时解析仍有效；`tests.integration.test_main_window_flow` 93 项、`test_simulated_run_lifecycle` 9 项、`test_stage_result_file_selection` 4 项通过。
+  - 令牌同源：12/8/8/600 未变；`test_quick_theme` 改指纯模块后同源断言通过。
+- 未授权决定：D-108（默认告警兜底，closed）。
+- 计划澄清/范围偏差：
+  - D-060（计划冲突，fixed）：D7 前修订计划把 6 条违规边的源模块与两个纯模块纳入范围。
+  - D-011（未授权决定，fixed）：`tools` 两处改指，机械导入。
+  - D-109（范围偏差，closed）：范围外机械改指与注释，断言/用例数未变。
+  - D-112（计划澄清，closed）：`baseline.json` 的 `lazy` 是登记表，不是 D0 基线行。
+  - D-110/D-111/D-113（文档，fixed）：计数 27、测试残留导入清理、日志 UTF-8 + `exit=`。
+  - 计划声明内的 `tests/test_presentation_boundaries.py` 复核无需改动（只复用门禁），未产生 diff。
+- 判定：非阻断（首轮审查非阻断，修正项为记录与两处导入清理；增量复审维持非阻断，无代码返工）。
+- 跨步债务：新增 open 0 条；本步负责的 open 清零 3/3（D-011、D-060、D-063 均 fixed）。既有 D-046、D-021/D-013/D-041/D-004/D-006/D-007、D-034/D-026/D-031/D-089 等按原责任步骤处理。
+- 阻断解除条件：—
+- 剩余差异：
+  - 运行时探针不进入需活动运行的测量工作台页、扫描器工厂为占位：由静态闭包与 `test_independent_configuration_wizard`/`test_main_window_flow` 覆盖（接受）。
+  - 动态 `importlib` 导入无法静态发现，由运行时 `sys.modules` 兜底（接受）。
+  - `scan_card` 仍以导入绑定形式可达宿主自用三项令牌（`__all__` 已收窄、外部消费者已改指），随 H 阶段退役宿主自然清零。
+  - D-108 建议 H11 增加“生产构造必须传 warn”静态守卫（不强制）。
+- 证据位置：本行、`test_results/pg05/D7/record.md`、`baseline.json`、`gate.log`、`runtime.txt`、`lazy-imports.txt`、`imports.txt`、`evidence.py`/`evidence.log`、`ui.log`、`integration.log`、`full.log`、`qml-release.log`、`launcher-check.log`、`launcher-validate.log`、`unittest-scan-card-fix.log`、`run_utf8.py`、`diff.txt`、`status.txt`、`diffstat.txt`；审查 `review-*`；长期基线在 `tests/support/independent_path_probe.py`。
+
 ## 偏差台账
 
 | 编号 | 步骤 | 现象 | 类别 | 严重度 | 阻断 | 状态 | 处置/理由 | 影响后续步骤 | 证据 |
@@ -951,7 +1000,7 @@
 | D-008 | B2 | 工作树多出未跟踪 `tools/demo_video_compose.py`（执行提示词只登记了 `demo_video_capture.py`） | 文档 | 低 | 否 | closed | 登记：演示视频剪辑工具，与 B2 无交集，未判越界 | 无 | `tools/demo_video_compose.py` 首行 docstring |
 | D-009 | B3 | 直接消费者机械接入调整涉及范围外 4 个生产文件与 11 个测试文件：`instrument_discovery_panel.py`、`rack_overview_page.py`、`scan_card.py`、`quick/rack_session.py`，以及设备发现接线、资产预算和 UI 测试若干 | 范围偏差 | 低 | 否 | closed | 接受：仅拆分模型/控件导入或同步注释，无语义、断言、容差或用例数变化；独立审查通过 | 无 | `test_results/pg05/B3/review_notes.txt`、`reproof.txt` |
 | D-010 | B4 | 直接消费者机械接入调整：范围外 `presentation/qt/instrument_discovery_panel.py`、`tests/ui/test_card_deal_{animation,frames}.py`、`tests/ui/test_quick_theme.py`（用例名同步） | 范围偏差 | 低 | 否 | closed | 接受：仅拆分/改指导入或同步用例名，断言、容差与用例数不变；独立审查通过 | 无 | `test_results/pg05/B4/review_unittest.log`、`review_ui.log`、`reproof.txt` |
-| D-011 | B5 | `tools/manual_acceptance.py:665/808/863` 与 `tools/capture_discovery_interaction.py:30` 仍经 `scan_card` 导入绑定取 `WAIT_CYCLE_MS`/`_PARTICLE_PERIOD_MS`（当前同一对象、可用） | 未授权决定 | 低 | 否 | open | 登记：D7 收口时逐项改指 `scan_card_scene`/`photon_card` | D7 | `test_results/pg05/B5/imports.txt`、审查回传 |
+| D-011 | B5 | `tools/manual_acceptance.py:665/808/863` 与 `tools/capture_discovery_interaction.py:30` 仍经 `scan_card` 导入绑定取 `WAIT_CYCLE_MS`/`_PARTICLE_PERIOD_MS`（当前同一对象、可用） | 未授权决定 | 低 | 否 | fixed | 登记：D7 收口时逐项改指 `scan_card_scene`/`photon_card`。D7 已修：`manual_acceptance.py` 三处改指 `scan_card_scene.WAIT_CYCLE_MS`，`capture_discovery_interaction.py` 改指 `photon_card.PARTICLE_PERIOD_MS`；全仓 `tools` 无经宿主导入 | 无 | `test_results/pg05/D7/imports.txt`、`tools/manual_acceptance.py`、`tools/capture_discovery_interaction.py` |
 | D-012 | B5 | 清单核对 grep 仍命中前序步骤遗留的 `_POINT_SIZE`（B8）与 `_draw_pixmap`（B6）；`_render_wait_sprites` 命中 0 | 计划冲突 | 低 | 否 | fixed | 登记：由 B6/B8 各自迁出，不在本步扩大范围 | B6、B8 | `test_results/pg05/B5/quick-imports.txt`、审查回传 |
 | D-013 | B5 | 宿主类 docstring 仍引用已迁出的 `_render_wait_sprite`/`_render_card_back` 等私有名（为保类体 AST 一致未改）；`quick/ScanPromptCard.qml`、`quick/DeviceDiscovery.qml` 注释仍写 `scan_card.paint_scan_card`/`wait_poses_at` | 文档 | 低 | 否 | open | 登记：F/H 阶段同步注释与引用 | F、H | `presentation/qt/scan_card.py`、`presentation/qt/quick/ScanPromptCard.qml`、`presentation/qt/quick/DeviceDiscovery.qml` |
 | D-014 | B5 | 审查回传时执行记录尚无 B5 行，与本步声明的证据落点不符 | 文档 | 低 | 否 | fixed | 已修：本文件已写入 B5 步骤记录 | 无 | `test_results/pg05/B5/`、本文件 B5 行 |
@@ -998,10 +1047,10 @@
 | D-057 | C3 | D-054 理由「异常仍向外传播」不实：启动失败分支捕获后不重抛，与基线一致 | 文档 | 低 | 否 | fixed | 已修：D-054 理由改为“与基线一致：捕获后写状态、不重抛” | 无 | `presentation/qt/quick/discovery_session.py:206-212`、基线同文件 |
 | D-058 | D0 | 审查时执行记录无 D0 步骤行、计划 D0 未勾选（计划证据落点首项） | 文档 | 低 | 否 | fixed | 已修：本文件写入 D0 行，计划第 289 行已勾选 | 无 | 本文件 D0 行、计划第 289 行 |
 | D-059 | D0 | lazy 行 `pages -> quick.plot`（`_build_cable_loss_page`）移除步骤记 D6，但 D5 移动 `QuickPlotWidget`（修改范围含 `pages.py`），该边在 D5 即消失 | 文档 | 低 | 否 | fixed | 已修：`removal_step` 改为 D5，`baseline.json` 重生成，门禁 5 项 OK，审查增量复核通过 | D5 | `tests/support/independent_path_probe.py`、`test_results/pg05/D0/baseline.json`、`review_gate_unittest_r2.log` |
-| D-060 | D0 | D7 的 6 行中 `connection_worker_binding -> PySide6.QtWidgets`、`scan_card -> PySide6.QtWidgets`、`stage_result_selection -> PySide6.QtWidgets` 及 `quick.theme -> scan_card` 的源模块不在 D7 修改范围；清零需拆分这些模块或新增纯模块 | 计划冲突 | 中 | 否 | open | D7 前修订计划：把上述源模块/新纯模块纳入 D7 范围或调整归属步骤；不得以新增基线行替代 | D7 | 计划 473/478、`tests/support/independent_path_probe.py` 基线、`connection_worker_binding.py:6`、`quick/theme.py:64`、`workspace.py:11` |
+| D-060 | D0 | D7 的 6 行中 `connection_worker_binding -> PySide6.QtWidgets`、`scan_card -> PySide6.QtWidgets`、`stage_result_selection -> PySide6.QtWidgets` 及 `quick.theme -> scan_card` 的源模块不在 D7 修改范围；清零需拆分这些模块或新增纯模块 | 计划冲突 | 中 | 否 | fixed | D7 前修订计划：把上述源模块/新纯模块纳入 D7 范围。D7 已修：计划 §D7 修改范围补入 6 条违规边的源模块与两个新增纯模块（`scan_card_metrics`、`stage_result_loading`）；静态与运行时基线清零 | 无 | 计划 473/478 行、`test_results/pg05/D7/baseline.json`、`gate.log` |
 | D-061 | D0 | 惰性检测只覆盖目标已在模块级闭包的边；`pages -> cable_loss_page/driver_mapping_page/amplifier_page`、`archival_page -> archival_banner` 4 条闭包外惰性宿主边未登记 | 未授权决定 | 低 | 否 | closed | 接受：计划规定惰性导入只在独立路径实际调用时判定；独立路径不调用这些页面工厂，D6 后 `pages` 离开闭包，运行时实测未加载这些宿主 | 无 | `test_results/pg05/D0/review_lazy_host_gap.log`、`baseline.json` |
 | D-062 | D0 | 静态入口只取 `quick/configuration_window.py`；`quick/application_window.py` 仅由模块级闭包间接覆盖 | 未授权决定 | 低 | 否 | closed | 接受：`configuration_window` 是独立 QML 窗口唯一装配入口，`application_window` 是它直接导入的加载器，闭包覆盖其自身与全部导入 | 无 | `tests/support/independent_path_probe.py` `ENTRY_MODULES`、`scan()` |
-| D-063 | D0 | 运行时探针用 stub `Navigation`、`workspaceForm: None`，未调用生产 `build_configuration_window`；真实初始化/导航触发的惰性导入不在其覆盖内 | 未授权决定 | 低 | 否 | open | 责任 D7：其判据要求独立进程实际装配并用 `sys.modules` 验收，D7 修改范围含 `independent_path_probe.py`，届时升级探针并更新运行时基线 | D7 | `tests/support/independent_path_probe.py` `RUNTIME_SCRIPT`、`review_runtime_probe.log` |
+| D-063 | D0 | 运行时探针用 stub `Navigation`、`workspaceForm: None`，未调用生产 `build_configuration_window`；真实初始化/导航触发的惰性导入不在其覆盖内 | 未授权决定 | 低 | 否 | fixed | 责任 D7：其判据要求独立进程实际装配并用 `sys.modules` 验收，D7 修改范围含 `independent_path_probe.py`，届时升级探针并更新运行时基线。D7 已修：`RUNTIME_SCRIPT` 改为生产 `build_configuration_window` 装配（真实 coordinator/QML/全部页面形式，仅扫描器工厂占位）+ `welcome→discovery→rack→test→power→welcome` 导航，实测 `loaded_host_modules=[]`；运行时基线清空 | 无 | `test_results/pg05/D7/runtime.txt`、`review-runtime.txt`、`review-static.txt` |
 | D-064 | D1 | 审查时主台账无 D1 步骤行（计划证据落点首项）、计划第 303 行未勾选；已声明的范围偏差/未授权决定未落账 | 文档 | 低 | 否 | fixed | 已修：本文件写入 D1 行并勾选计划第 303 行，偏差登记 D-065/D-066 | 无 | 本文件 D1 行、计划第 303 行 |
 | D-065 | D1 | `tests/support/independent_path_probe.py` 删除 3 条静态 + 1 条运行时 `stage_rail` 基线行（范围外） | 范围偏差 | 低 | 否 | closed | 接受：D0 澄清授权各步删对应基线行；门禁 5 例 OK，基线只减不增 | 无 | `tests/support/independent_path_probe.py`、`test_results/pg05/D1/gate.log`、`review-gate.log` |
 | D-066 | D1 | 宿主 `stage_rail.py` 新增 `__all__ = ["QuickStageRail"]`，计划技术决定未点名 | 未授权决定 | 低 | 否 | closed | 接受：仅收窄 star 导出、无星号消费者、无第二实现，AST 校验其值 | 无 | `test_results/pg05/D1/ast.txt`、`reproof.txt` |
@@ -1046,6 +1095,12 @@
 | D-105 | D6 | `presentation/qt/power_configuration_page.py`、`test_configuration_page.py` 各 1 行导入改指 `controller_binding`（不在计划「修改范围」文件清单，但为直接消费者） | 范围偏差 | 低 | 否 | closed | 接受：计划「迁移全部消费者」与 §41 直接消费者机械接入授权；仅改导入地址，断言/用例数不变 | 无 | `diff.txt`、`imports.txt` |
 | D-106 | D6 | `pages.py` 仍保留 `PageControllerBindingMixin` 模块级导入绑定（`BasePage` 继承所需），`from presentation.qt.pages import PageControllerBindingMixin` 技术上仍可达；计划要求「不保留再导出」 | 未授权决定 | 低 | 否 | closed | 接受：按“不对外声明导出”解释——`__all__` 已移除、无生产消费者经 `pages` 取该名（`imports.txt` 逐行核对）；盲区：未来 Widgets 页改回 `from pages import` 不触发 D6 自动门禁；`BasePage` 退役时自然清零 | H11 | `imports.txt`、`reproof.txt`、`review-pages-export-probe.txt` |
 | D-107 | D6 | 审查指出“不再再导出”措辞过宽，且审查包把三模块 75/82 例数写在计划命令（2 模块）下；实际计划命令为 67 例 | 文档 | 低 | 否 | fixed | 已修：主台账 D6 行与 `record.md` 区分「计划命令 67 例」与「三模块 75/82 基线对照」，措辞改为「`__all__` 移除、导入绑定仍可达」并登记盲区 | 无 | `test_results/pg05/D6/record.md`、`unittest-plan.log`、`unittest-before.log`、`unittest.log` |
+| D-108 | D7 | `ConnectionWorkerBinding(warn=None)` 的默认告警由模态 `QMessageBox.warning` 改为结构日志兜底；计划技术决定未点名 | 未授权决定 | 低 | 否 | closed | 接受：全仓 4 个构造点已核对——`main_window` 与 `quick/configuration_window` 两处生产装配显式注入（QMessageBox / QML 浮层告警），两处测试构造不触发告警路径；`_warn` 只在 `retry_cleanup` 失败时使用。建议 H11/装配收尾补“生产构造必须传 warn”静态守卫 | H11（建议，不强制） | `presentation/qt/connection_worker_binding.py`、`presentation/qt/main_window.py:95`、`presentation/qt/quick/configuration_window.py:94`、审查回传 |
+| D-109 | D7 | 范围外机械接入：`instrument_discovery_panel.py` 令牌改指、`quick/ScanPromptCard.qml` 与两个界面 docstring、4 个测试导入改指、3 个 `tools` 改指、`tests/ui/test_main_window.py` AST 被测函数改指 | 范围偏差 | 低 | 否 | closed | 接受：逐项仅改导入/引用地址或注释，断言、容差、用例数未变；`--layer ui`/`integration`/全量均通过 | 无 | `test_results/pg05/D7/diff.txt`、`imports.txt`、`ui.log`、`integration.log` |
+| D-110 | D7 | 审查包/拟写记录写“28 个接线模块”，实际 27（30 个文件去掉 2 个 `__init__` 与 `support.py`），D-056 同类计数复发 | 文档 | 低 | 否 | fixed | 已修：主台账 D7 行、`record.md` 与审查包改为 27；审查日志逐模块列名核对 | 无 | `test_results/pg05/D7/integration.log`、`review-integration.log` |
+| D-111 | D7 | 审查发现 `tests/ui/test_scan_card.py:_scene` 仍从 `scan_card` 宿主取 `BACKDROP_MARGIN_X/Y`，且 `scan_card` 仍导入未使用的 `SCAN_CARD_HEADROOM`；审查包“外部消费者全部改指纯模块”不实 | 文档 | 低 | 否 | fixed | 已修：`_scene` 改从 `scan_card_metrics` 导入，宿主删除未使用绑定并把 docstring 引用改指纯模块；复跑 20 项 + 门禁 + `--layer ui`（1917 项）通过；增量复审确认仅 2 文件变化 | 无 | `test_results/pg05/D7/unittest-scan-card-fix.log`、`review-incremental-tokens.txt`、`review-incremental-tests.log` |
+| D-112 | D7 | `baseline.json` 的 `lazy: 2` 易与“保留的 D0 基线行”混淆 | 计划澄清 | 低 | 否 | closed | 接受：`lazy` 是 D7 新增的惰性导入登记表（清单核对项）；“基线清零”指 `BASELINE_ROWS`/`RUNTIME_BASELINE` 为空，已在审查包、`record.md` 与门禁用例说明中写明 | 无 | `test_results/pg05/D7/baseline.json`、`gate.log` |
+| D-113 | D7 | D7 日志原为 PowerShell UTF-16 重定向，中文乱码且未记录退出码（D-043 同类） | 文档 | 低 | 否 | fixed | 已修：新增 `run_utf8.py`，`gate/ui/integration/full/qml-release/launcher/evidence` 日志全部 UTF-8 直写、首行 `command:`、第二行 `exit=`；`unittest-scan-card-fix.log` 亦按同法重生成 | 无 | `test_results/pg05/D7/run_utf8.py`、`gate.log`、`ui.log`、`integration.log`、`full.log`、`qml-release.log` |
 
 
 约定：

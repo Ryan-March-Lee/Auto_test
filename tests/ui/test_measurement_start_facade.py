@@ -453,10 +453,14 @@ class MeasurementPagesUseTheFacadeTests(unittest.TestCase):
                     for node in ast.walk(start)
                     if isinstance(node, ast.Attribute)
                 }
-                if name == "cable_loss_page.py":
+                if name in ("cable_loss_page.py", "driver_mapping_page.py"):
                     self.assertIn("preflight", attributes)
+                    submit_name = (
+                        "_submit_wiring" if name == "cable_loss_page.py"
+                        else "_submit_start"
+                    )
                     submit = next(node for node in ast.walk(tree)
-                                  if isinstance(node, ast.FunctionDef) and node.name == "_submit_wiring")
+                                  if isinstance(node, ast.FunctionDef) and node.name == submit_name)
                     submitted = {node.attr for node in ast.walk(submit) if isinstance(node, ast.Attribute)}
                     self.assertTrue({"preflight", "prepare_confirmed", "launch"} <= submitted)
                 else:

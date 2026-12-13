@@ -562,7 +562,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E6 驱动映射页接入共享启动会话
 
-- [ ] 完成。预计一天。依赖 E5（启动协议）与 E2（校准快照）。
+- [x] 完成。预计一天。依赖 E5（启动协议）与 E2（校准快照）。
 - **变更类别**为实现替换（对外契约不变）。
 - **修改范围**为 `presentation/qt/driver_mapping_page.py`、`presentation/qt/quick/measurement_session.py`、`tests/ui/test_driver_mapping_page.py`、`tests/integration/test_main_window_flow.py`。
 - **执行策略**为迁移启动门禁、接线确认、提交和停止编排，删除已替代的页面状态分支；Quick `DriverMappingSession` 通过共享会话驱动。

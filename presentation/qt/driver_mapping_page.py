@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from PySide6.QtCore import Signal
@@ -30,6 +31,7 @@ from .measurement_console_model import (
     run_session_check,
     wiring_check,
 )
+from .measurement_page_session import MeasurementPageSession
 from .measurement_controls import (
     MeasurementAction,
     MeasurementControlPresenter,
@@ -61,6 +63,14 @@ from .theme import (
     set_button_variant,
 )
 from .quick.measurement_controls import QuickMeasurementControls
+
+
+@dataclass
+class _WiringConfirm:
+    """一次启动接线确认的会话令牌与对话框；返回结果只交回共享会话裁决。"""
+
+    token: Any
+    dialog: QDialog | None = None
 
 
 class DriverMappingPage(
@@ -99,6 +109,10 @@ class DriverMappingPage(
         )
         self._connection_dialog_factory = connection_dialog_factory
         self._plot_widget_factory = plot_widget_factory
+        # 启动确认、提交与停止编排由双端共享的页面会话唯一持有；页面只弹窗与绑定。
+        self._page_session = MeasurementPageSession(MeasurementKind.DRIVER_MAPPING)
+        self._wiring: _WiringConfirm | None = None
+        self._submitting = False
         self._realtime_data_callback = realtime_data_callback or (lambda _data: None)
         self._clear_realtime_callback = clear_realtime_callback or (lambda: None)
         self._log_callback = log_callback or (lambda _message: None)
@@ -206,27 +220,54 @@ class DriverMappingPage(
     def _refresh_controls(self, state=None):
         if state is None:
             state = getattr(self.controller, "state", None)
+        # 忙碌判据与共享会话一致：任何阶段的进行中测量都关闭“开始/加载”，
+        # 不能只在“本页没有活动测量”时放行。
+        active = bool(
+            getattr(self.controller, "is_busy", getattr(state, "is_active", False))
+        )
+        snapshot = self._page_session.snapshot()
+        idle = (
+            not active
+            and self._wiring is None
+            and not self._submitting
+            and not self._closed
+        )
         availability = self.controls.availability(state)
+        # 控制面文案取自共享快照：别的阶段运行时、以及本页终态之后都回到“等待测量”，
+        # 与独立 QML 会话的控制面语义相同（终态事实仍由阶段条/状态面板呈现）。
+        status = snapshot.status if snapshot.own_run else MeasurementStatus.IDLE
+        if status.is_terminal:
+            status = MeasurementStatus.IDLE
         self.quick_controls.adapter.publish(
             start=(
-                not self._closed
+                idle
+                and self.controller is not None
                 and availability.is_enabled(MeasurementAction.START)
                 and not self._start_facade.stage_start_reason(MeasurementKind.DRIVER_MAPPING)
             ),
-            stop=not self._closed and availability.is_enabled(MeasurementAction.STOP),
-            load=not self._closed and not state_is_active(state),
-            status=getattr(state, "status", MeasurementStatus.IDLE),
+            stop=(
+                not self._closed
+                and availability.is_enabled(MeasurementAction.STOP)
+                and status is not MeasurementStatus.STOPPING
+            ),
+            load=idle,
+            status=status,
+            confirming=snapshot.confirmation_pending,
         )
 
     def start_measurement(self) -> None:
-        # 线损是驱动映射的前置输入：没有用户显式选择时不去读取运行目录或最新结果，
-        # 直接在当前页面拦下，避免先弹接线确认再失败。页面只判断“是否选过”，文件
-        # 内容与兼容性仍由应用层在测量开始前校验。
-        #
-        # 其它页面测量运行时，本页“开始”按钮仍可能被点到；此时先把顺序让给
-        # facade 统一报告“已有测量正在运行”，不要用线损缺失掩盖更直接的原因。
-        # 忙碌判据来自 facade 的 is_busy，页面不复制“什么算活动测量”。
-        if self.controller is not None and not is_busy(self.controller):
+        """按下“开始”：共享会话裁决确认令牌、提交与事件暂存。
+
+        页面只保留两项页面专属判断：忙碌时先让 facade 报告更直接的原因；线损是
+        驱动映射的前置输入，没有显式选择时在页面拦下。启动输入快照在 preflight
+        前一次性冻结，接线确认的 QDialog 返回统一交给
+        :meth:`MeasurementPageSession.confirm_start`（身份、换运行与重新 preflight
+        都由共享会话执行）。
+        """
+        if self._closed or self._submitting or self._wiring is not None:
+            return
+        controller = self.controller
+        if controller is not None and not is_busy(controller):
             missing = self._calibration.prompt(
                 "驱动映射", requires_driver_mapping=False
             )
@@ -234,36 +275,127 @@ class DriverMappingPage(
                 self._error_callback(missing)
                 self._log_callback("未选择线损测量结果，驱动映射未启动")
                 return
-        # controller 只在 prepare 时读取一次：决策携带检查过的那个对象，接线对话框
-        # 的嵌套事件循环返回后不会重新读取 self.controller。启动输入快照也在这里
-        # 一次性冻结：页面不再分别读取路径与摘要。
         launch = self._calibration.launch_inputs(
             requires_driver_mapping=False
         )
-        decision = self._start_facade.prepare(
-            lambda: StartMeasurementRequest.from_session(
-                MeasurementKind.DRIVER_MAPPING,
-                self._run_provider(),
-                **launch.request_fields(),
-            ),
-            controller=self.controller,
-            confirm_connection=self._confirm_start_connection,
-        )
-        if not decision.ready:
-            decision.report(self._log_callback, self._error_callback)
-            return
-        self._log_callback("驱动映射现场接线已确认")
-        self.reset_realtime_data()
-        self._archival_try_start(
-            lambda: decision.launch(),
-            "驱动映射测试未能启动，未开始测量",
-        )
+        self._submitting = True
+        try:
+            checked = self._start_facade.preflight(
+                lambda: StartMeasurementRequest.from_session(
+                    MeasurementKind.DRIVER_MAPPING,
+                    self._run_provider(),
+                    **launch.request_fields(),
+                ),
+                controller=controller,
+            )
+            if not isinstance(checked, StartMeasurementRequest):
+                checked.report(self._log_callback, self._error_callback)
+                return
+            if not self._page_session.request_start(
+                controller=controller,
+                run_id=self._current_run_id(),
+                request=checked,
+            ):
+                return
+            self._open_wiring(self._page_session.confirmation_token)
+        finally:
+            self._submitting = False
+            self._refresh_controls()
 
-    def _confirm_start_connection(self) -> bool:
-        return self._connection_dialog_factory("driver_mapping", self).exec() == QDialog.Accepted
+    def _open_wiring(self, token: Any) -> None:
+        """打开启动接线确认；对话框返回只经 ``_finish_wiring`` 进入共享确认接口。"""
+        try:
+            dialog = self._connection_dialog_factory("driver_mapping", self)
+        except (OSError, RuntimeError, ValueError) as error:
+            self._page_session.cancel_confirmation()
+            self._error_callback(f"无法打开接线确认: {error}")
+            return
+        wiring = _WiringConfirm(token=token, dialog=dialog)
+        self._wiring = wiring
+        self._refresh_controls()
+        if self._wiring is not wiring:
+            dialog.deleteLater()
+            return
+        dialog.finished.connect(lambda result: self._finish_wiring(wiring, result))
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.open()
+
+    def invalidate_wiring(self) -> None:
+        """作废旧确认并关闭对话框；换 controller、窗口关闭或观测到活动测量时调用。"""
+        self._page_session.cancel_confirmation()
+        wiring, self._wiring = self._wiring, None
+        if wiring is not None and wiring.dialog is not None:
+            wiring.dialog.reject()
+        self._refresh_controls()
+
+    def bind_controller(self, controller: Any) -> None:
+        if controller is not self.controller:
+            self.invalidate_wiring()
+        super().bind_controller(controller)
+
+    def close(self) -> None:
+        self.invalidate_wiring()
+        self._page_session.close()
+        super().close()
+
+    def _finish_wiring(self, wiring: _WiringConfirm, result: int) -> None:
+        if self._wiring is not wiring:
+            return
+        self._wiring = None
+        self._submitting = True
+        try:
+            self._submit_start(wiring.token, result == QDialog.Accepted)
+        finally:
+            self._submitting = False
+            self._refresh_controls()
+
+    def _submit_start(self, token: Any, accepted: bool) -> None:
+        """把 QDialog 的返回交给共享会话；接受后才构命令并提交 controller。"""
+        def revalidate() -> StartMeasurementRequest | None:
+            controller = self.controller
+            if self._closed or controller is None:
+                return None
+            launch = self._calibration.launch_inputs(
+                requires_driver_mapping=False
+            )
+            checked = self._start_facade.preflight(
+                lambda: StartMeasurementRequest.from_session(
+                    MeasurementKind.DRIVER_MAPPING,
+                    self._run_provider(),
+                    **launch.request_fields(),
+                ),
+                controller=controller,
+            )
+            if isinstance(checked, StartMeasurementRequest):
+                return checked
+            checked.report(self._log_callback, self._error_callback)
+            return None
+
+        if not self._page_session.confirm_start(
+            accepted,
+            token=token,
+            controller=self.controller,
+            run_id=self._current_run_id(),
+            revalidate=revalidate,
+        ):
+            return
+        decision = self._start_facade.prepare_confirmed(
+            token.request, controller=token.controller
+        )
+        self._log_callback("驱动映射现场接线已确认")
+        started = self._page_session.commit_launch(
+            decision.launch,
+            replace_results=self.reset_realtime_data,
+            error_feedback=(self._on_error,),
+            before_replay=lambda launch: self._archival_try_start(
+                launch, "驱动映射测试未能启动，未开始测量"
+            ),
+        )
+        self._page_session.finish_submission(bool(started))
 
     def stop_measurement(self) -> None:
         if self.controller is not None:
+            self.invalidate_wiring()
             self.controller.stop()
 
     def show_connection_diagram(self) -> None:
@@ -324,6 +456,8 @@ class DriverMappingPage(
 
     def show_result(self, reference: Any) -> None:
         if getattr(reference, "kind", None) is not MeasurementKind.DRIVER_MAPPING:
+            return
+        if self._page_session.defer_launch_event(self.show_result, reference):
             return
         value = getattr(reference, "value", None)
         if isinstance(value, DriverMappingPageResultState):
@@ -473,7 +607,16 @@ class DriverMappingPage(
                 animate=False,
             )
 
+    def update_realtime(self, data: Any) -> None:
+        """实时数据入口：启动提交未返回时先暂存，由共享会话按原顺序重放一次。"""
+        if self._page_session.defer_launch_event(self.update_realtime, data):
+            return
+        super().update_realtime(data)
+
     def _on_state_changed(self, state: Any) -> None:
+        self._page_session.observe(state)
+        if self._wiring is not None and state_is_active(state):
+            self.invalidate_wiring()
         self.controls.apply(state)
         self._refresh_controls(state)
         readout = getattr(self, "readout", None)
@@ -484,6 +627,13 @@ class DriverMappingPage(
     def on_activated(self) -> None:
         """回到本页时刷新运行事实：运行可能已重新连接，线损选择也可能已变化。"""
         super().on_activated()
+        token = self._page_session.confirmation_token
+        if (
+            self._archival_run_id_provider is not None
+            and token is not None
+            and self._current_run_id() != token.run_id
+        ):
+            self.invalidate_wiring()
         self._sync_load_tooltip()
         self._refresh_console()
 
@@ -516,6 +666,8 @@ class DriverMappingPage(
         self.readout.set_animations_enabled(enabled)
 
     def _on_error(self, message: str) -> None:
+        if self._page_session.defer_launch_event(self._on_error, message):
+            return
         if not self._archival_is_for_this_page():
             return
         self._publish_idle_controls()
@@ -525,6 +677,8 @@ class DriverMappingPage(
         self._error_callback(message)
 
     def _on_stopped(self, reason: str) -> None:
+        if self._page_session.defer_launch_event(self._on_stopped, reason):
+            return
         if not self._archival_is_for_this_page():
             return
         self._publish_idle_controls()
@@ -533,6 +687,8 @@ class DriverMappingPage(
         self._archival_test_stopped(reason, self._partial_result_path())
 
     def _on_finished(self) -> None:
+        if self._page_session.defer_launch_event(self._on_finished):
+            return
         if not self._archival_is_for_this_page():
             return
         self._publish_idle_controls()
@@ -540,11 +696,22 @@ class DriverMappingPage(
             self.readout.set_active(False)
         self._archival_test_finished()
 
+    def _on_archival_progress(self, value: Any) -> None:
+        if self._page_session.defer_launch_event(self._on_archival_progress, value):
+            return
+        super()._on_archival_progress(value)
+
+    def show_archival(self, outcome: Any) -> None:
+        if self._page_session.defer_launch_event(self.show_archival, outcome):
+            return
+        super().show_archival(outcome)
+
     def _publish_idle_controls(self):
         self.controls.show_idle()
         self.quick_controls.adapter.publish(
             start=not self._closed, stop=False, load=not self._closed,
             status=MeasurementStatus.IDLE,
+            confirming=self._page_session.snapshot().confirmation_pending,
         )
 
     def _show_error(self, message: str) -> None:

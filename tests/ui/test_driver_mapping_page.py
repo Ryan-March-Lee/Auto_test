@@ -104,7 +104,8 @@ class DriverMappingPageTests(unittest.TestCase):
 
     def setUp(self):
         self.controller = Controller()
-        self.dialog = Dialog()
+        self.dialog_types = []
+        self.wiring_dialogs = []
         self.prepared = []
         self.dialogs = []
         self.logs = []
@@ -116,10 +117,19 @@ class DriverMappingPageTests(unittest.TestCase):
             "run_directory": "runs/run-driver",
             "hardware_connection_path": lambda self: None,
         })()
+
+        def wiring_dialog_factory(diagram_type, parent):
+            self.dialog_types.append(diagram_type)
+            self.dialogs.append(True)
+            dialog = QDialog(parent)
+            dialog.setModal(True)
+            self.wiring_dialogs.append(dialog)
+            return dialog
+
         self.page = DriverMappingPage(
             config_path_provider=lambda: "config.json",
             run_provider=lambda: self.prepared.append(True) or self.run,
-            connection_dialog_factory=lambda *_: self.dialogs.append(True) or self.dialog,
+            connection_dialog_factory=wiring_dialog_factory,
             plot_widget_factory=lambda parent: Plot(parent),
             realtime_data_callback=self.realtime.append,
             clear_realtime_callback=lambda: self.clears.append(True),
@@ -150,10 +160,19 @@ class DriverMappingPageTests(unittest.TestCase):
             size_bytes=128,
         )
 
+    def _accept_wiring(self):
+        self.wiring_dialogs[-1].accept()
+
+    def _reject_wiring(self):
+        self.wiring_dialogs[-1].reject()
+
     def test_start_forwards_explicit_command_after_preparation(self):
         self._select_cable_loss()
         self.page.start_measurement()
-        self.assertEqual(self.prepared, [True])
+        self._accept_wiring()
+        # preflight 与确认后的 revalidate 各读一次当前运行：确认令牌按“同一运行对象”
+        # 判定，重做检查才能发现确认期间换运行/换 controller。
+        self.assertEqual(self.prepared, [True, True])
         self.assertEqual(self.controller.calls[0][0], "start")
         self.assertIsInstance(self.controller.calls[0][1], MeasurementCommand)
         command = self.controller.calls[0][1]
@@ -226,10 +245,152 @@ class DriverMappingPageTests(unittest.TestCase):
         )()
         self.page.start_measurement()
         self.assertEqual(self.controller.calls, [])
-        self.dialog.result = QDialog.Rejected
         self.page._run_provider = lambda: self.run
         self.page.start_measurement()
+        self.assertEqual(len(self.wiring_dialogs), 1)
+        self._reject_wiring()
         self.assertEqual(self.controller.calls, [])
+        self.assertFalse(self.page._page_session.snapshot().confirmation_pending)
+
+    def test_the_wiring_dialog_return_goes_through_the_shared_session(self):
+        self._select_cable_loss()
+        self.page.start_measurement()
+        wiring = self.page._wiring
+        self.assertIsNotNone(wiring)
+        self.assertIs(wiring.token, self.page._page_session.confirmation_token)
+        adapter = self.page.quick_controls.adapter
+        self.assertFalse(adapter.canStart)
+        self.assertFalse(adapter.canStop)
+        self.assertFalse(adapter.canLoad)
+        self.assertEqual(adapter.statusText, "等待确认路径 1 接线")
+        self._reject_wiring()
+        self.assertIsNone(self.page._wiring)
+        self.assertEqual(self.controller.calls, [])
+
+    def test_accepted_start_counts_match_the_shared_session_and_controller(self):
+        self._select_cable_loss()
+        self.page.start_measurement()
+        self._accept_wiring()
+        snapshot = self.page._page_session.snapshot()
+        self.assertEqual((snapshot.start_confirmations, snapshot.start_commits), (1, 1))
+        self.assertEqual([call[0] for call in self.controller.calls], ["start"])
+
+    def test_a_late_confirmation_for_a_replaced_run_does_not_start(self):
+        self._select_cable_loss()
+        self.page.start_measurement()
+        wiring = self.page._wiring
+        # 同一个 run_id 换成新实例也算换运行：确认期间冻结的对象才是本次启动的运行。
+        self.run = type(self.run)()
+        self.page._finish_wiring(wiring, QDialog.Accepted)
+        self.assertEqual(self.controller.calls, [])
+        self.assertEqual(self.page._page_session.snapshot().start_commits, 0)
+
+    def test_rebinding_the_controller_voids_an_open_confirmation(self):
+        self._select_cable_loss()
+        self.page.start_measurement()
+        wiring = self.page._wiring
+        replacement = Controller()
+        self.page.bind_controller(replacement)
+        self.page._finish_wiring(wiring, QDialog.Accepted)
+        self.assertEqual(self.controller.calls, [])
+        self.assertEqual(replacement.calls, [])
+        self.assertIsNone(self.page._wiring)
+
+    def test_an_active_run_invalidates_the_open_confirmation(self):
+        self._select_cable_loss()
+        self.page.start_measurement()
+        state = type("State", (), {
+            "kind": MeasurementKind.CABLE_LOSS,
+            "status": MeasurementStatus.RUNNING,
+            "is_active": True,
+        })()
+        self.controller.state = state
+        self.controller.signals.state_changed.emit(state)
+        self.assertIsNone(self.page._wiring)
+        self.assertFalse(self.page._page_session.snapshot().confirmation_pending)
+        self.assertFalse(self.page.quick_controls.adapter.canStart)
+        self.assertEqual(self.controller.calls, [])
+
+    def test_closing_the_page_cancels_the_open_confirmation(self):
+        self._select_cable_loss()
+        self.page.start_measurement()
+        self.page.close()
+        self.assertIsNone(self.page._wiring)
+        self.assertTrue(self.page._page_session.closed)
+        self.assertFalse(self.page._page_session.snapshot().confirmation_pending)
+
+    def test_an_active_run_on_another_stage_shows_idle_text_and_blocks_start(self):
+        state = type("State", (), {
+            "kind": MeasurementKind.CABLE_LOSS,
+            "status": MeasurementStatus.RUNNING,
+            "is_active": True,
+        })()
+        self.controller.state = state
+        self.controller.signals.state_changed.emit(state)
+        adapter = self.page.quick_controls.adapter
+        self.assertFalse(adapter.canStart)
+        self.assertFalse(adapter.canStop)
+        self.assertFalse(adapter.canLoad)
+        self.assertEqual(adapter.statusText, "等待测量")
+
+    def test_a_terminal_run_returns_the_control_text_to_idle(self):
+        state = type("State", (), {
+            "kind": MeasurementKind.DRIVER_MAPPING,
+            "status": MeasurementStatus.COMPLETED,
+            "is_active": False,
+        })()
+        self.controller.state = state
+        self.controller.signals.state_changed.emit(state)
+        adapter = self.page.quick_controls.adapter
+        self.assertTrue(adapter.canStart)
+        self.assertFalse(adapter.canStop)
+        self.assertTrue(adapter.canLoad)
+        self.assertEqual(adapter.statusText, "等待测量")
+
+    def test_rejected_launch_keeps_the_previous_result_and_reports_the_error(self):
+        self._select_cable_loss()
+        self.page.update_realtime({
+            "frequency": "2.4",
+            "sweep_data": {"input_power_sg": [-10], "output_power_driver": [2]},
+        })
+
+        def launch(_command):
+            self.controller.signals.data_update.emit({
+                "frequency": "3.5",
+                "sweep_data": {"input_power_sg": [-9], "output_power_driver": [3]},
+            })
+            self.controller.signals.error.emit("启动被拒绝")
+            return False
+
+        self.controller.start_driver_mapping = launch
+        self.page.start_measurement()
+        self._accept_wiring()
+        self.assertEqual(self.page._frequency_list, ["2.4"])
+        self.assertEqual(self.clears, [])
+        self.assertEqual(self.errors, ["启动被拒绝"])
+        self.assertEqual(self.page._page_session.snapshot().start_commits, 0)
+
+    def test_a_synchronous_result_is_replayed_once_for_an_accepted_start(self):
+        self._select_cable_loss()
+        self.page.update_realtime({
+            "frequency": "2.4",
+            "sweep_data": {"input_power_sg": [-10], "output_power_driver": [2]},
+        })
+
+        def launch(_command):
+            self.controller.signals.data_update.emit({
+                "frequency": "3.5",
+                "sweep_data": {"input_power_sg": [-9], "output_power_driver": [3]},
+            })
+            self.controller.signals.finished.emit()
+            return True
+
+        self.controller.start_driver_mapping = launch
+        self.page.start_measurement()
+        self._accept_wiring()
+        self.assertEqual(self.page._frequency_list, ["3.5"])
+        self.assertEqual(self.clears, [True])
+        self.assertEqual(self.page._page_session.snapshot().start_commits, 1)
 
 
     def test_filmstrip_tracks_measured_frequencies_and_selects_on_click(self):

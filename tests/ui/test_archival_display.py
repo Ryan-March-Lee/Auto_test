@@ -524,10 +524,11 @@ class DriverMappingPageArchivalLogTests(unittest.TestCase):
     def setUp(self):
         self.controller = Controller()
         self.logs = []
+        self.run = _run()
         self.page = DriverMappingPage(
             config_path_provider=lambda: "config.json",
-            run_provider=lambda: _run(),
-            connection_dialog_factory=lambda *_: Dialog(),
+            run_provider=lambda: self.run,
+            connection_dialog_factory=lambda _kind, parent: QDialog(parent),
             plot_widget_factory=lambda parent: Plot(parent),
             log_callback=self.logs.append,
             error_callback=lambda _message: None,
@@ -544,6 +545,13 @@ class DriverMappingPageArchivalLogTests(unittest.TestCase):
             size_bytes=128,
         )
 
+    def _start_confirmed(self, accepted=True):
+        self.page.start_measurement()
+        self.page._finish_wiring(
+            self.page._wiring,
+            QDialog.Accepted if accepted else QDialog.Rejected,
+        )
+
     def test_success_and_failure_prompts_are_logged(self):
         self.controller.signals.archival.emit(
             _partial_outcome("driver_mapping", "inputs/driver_mapping.json")
@@ -558,14 +566,14 @@ class DriverMappingPageArchivalLogTests(unittest.TestCase):
     def test_start_rejected_by_controller_leaves_no_waiting_log(self):
         self.controller.start_result = False
 
-        self.page.start_measurement()
+        self._start_confirmed()
 
         self.assertIsNone(self.page._archival_summary)
         self.assertFalse(self.page._archival_pending)
         self.assertIn("驱动映射测试未能启动，未开始测量", self.logs)
 
     def test_progress_100_announces_saving_until_the_outcome_arrives(self):
-        self.page.start_measurement()
+        self._start_confirmed()
         self.controller.state = type(
             "State",
             (),

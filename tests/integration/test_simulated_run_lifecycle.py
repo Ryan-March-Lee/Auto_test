@@ -165,11 +165,12 @@ class SimulatedRunLifecycleTests(unittest.TestCase):
         self.addCleanup(_destroy_window, window)
         # Mock 场景/正式结果仍读仓库跟踪的数据包；仿真数据根由窗口的临时根派生。
         window.coordinator._mock_paths = MockDataPathService(PROJECT_ROOT)
-        for page in (
-            window.driver_mapping_page,
-            window.amplifier_page,
-        ):
-            page._connection_dialog_factory = lambda _kind, _parent: _Dialog()
+        # 驱动映射页的启动确认改为与独立 QML 相同的异步接线浮层：用真实 QDialog
+        # 承载返回信号；主功放页仍在 E7 之前走同步 exec 替身。
+        window.driver_mapping_page._connection_dialog_factory = (
+            lambda _kind, parent: QDialog(parent)
+        )
+        window.amplifier_page._connection_dialog_factory = lambda _kind, _parent: _Dialog()
         return window
 
     def _load_snapshot(self, window, snapshot):
@@ -438,6 +439,9 @@ class SimulatedRunLifecycleTests(unittest.TestCase):
         click_stage(rail, "driver_mapping")
         self.assertIs(window.tab_widget.currentWidget(), window.driver_mapping_page)
         window.driver_mapping_page.start_measurement()
+        wiring = window.driver_mapping_page._wiring
+        self.assertIsNotNone(wiring)
+        wiring.dialog.accept()
         self._wait_for_status(window, MeasurementStatus.COMPLETED)
         driver_page = window.driver_mapping_page
         self.assertEqual(driver_page.realtime_buffer.frequencies, EXPECTED_FREQUENCIES)

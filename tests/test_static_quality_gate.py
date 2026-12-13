@@ -254,7 +254,7 @@ BROAD_CATCH_BASELINE = {
         "MeasurementController._request_stop#1",
         "MeasurementController.continue_cable_loss_stage2#1",
     ),
-    "presentation/qt/pages.py": (
+    "presentation/qt/controller_binding.py": (
         "PageControllerBindingMixin.bind_controller#1",
         "PageControllerBindingMixin.close#1",
         "PageControllerBindingMixin._disconnect_controller_signals#1",

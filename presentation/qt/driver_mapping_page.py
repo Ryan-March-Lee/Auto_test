@@ -51,7 +51,7 @@ from .measurement_surface import (
     RESULT_SURFACE,
     build_surface,
 )
-from .pages import PageControllerBindingMixin
+from .controller_binding import PageControllerBindingMixin
 from .realtime_buffer import RealtimeMeasurementBuffer
 from .realtime_page import RealtimePageMixin, format_latest_number
 from .plot_figure import DRIVER_MAPPING_PANELS

@@ -41,7 +41,7 @@ from .measurement_start_facade import (
 )
 from .measurement_state import MeasurementKind, MeasurementStatus, StageResultSelection
 from .measurement_surface import CONTROL_SURFACE, RESULT_SURFACE, build_surface
-from .pages import PageControllerBindingMixin
+from .controller_binding import PageControllerBindingMixin
 from .realtime_buffer import RealtimeMeasurementBuffer
 from .realtime_page import RealtimePageMixin, format_latest_number
 from .recovery_progress import RecoveryProgressWindow

@@ -45,7 +45,7 @@ from .measurement_surface import (
     RESULT_SURFACE,
     build_surface,
 )
-from .pages import PageControllerBindingMixin
+from .controller_binding import PageControllerBindingMixin
 from .plot_figure import CABLE_LOSS_PANELS
 from .quick.measurement_controls import QuickMeasurementControls
 from .quick.wiring_confirmation import WiringConfirmation

@@ -454,7 +454,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D6 分离控制器绑定与页面注册表
 
-- [ ] 完成。预计一天。依赖 D0。
+- [x] 完成。预计一天。依赖 D0。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/pages.py`、新增 `presentation/qt/controller_binding.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/cable_loss_page.py`、`presentation/qt/driver_mapping_page.py`、`presentation/qt/amplifier_page.py`、`presentation/qt/visualization_page.py`、`tests/ui/test_main_window.py`、`tests/ui/test_measurement_session.py`。
 - **执行策略**为将 `PageControllerBindingMixin` 迁到 `controller_binding.py`，迁移全部消费者；页面注册表继续负责 Widgets 工厂。

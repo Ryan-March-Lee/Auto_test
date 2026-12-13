@@ -13,6 +13,7 @@ from domain.measurement.values import Frequency
 from ..archival_page import ArchivalPageMixin
 from ..cable_loss_projection import CABLE_LABELS, CableLossProjection, cable_loss_rows
 from ..connection_diagram_model import cable_loss_path2_diagram_type
+from ..controller_binding import PageControllerBindingMixin
 from ..history_view_model import result_plot_series
 from ..load_target_model import LoadTarget, load_tooltip, selection_source_text
 from ..measurement_console_model import (
@@ -27,7 +28,6 @@ from ..measurement_console_model import (
 from ..measurement_controls import MeasurementAction, MeasurementControlPresenter
 from ..measurement_start_facade import MeasurementStartFacade, StartMeasurementRequest
 from ..measurement_state import MeasurementKind, MeasurementStatus, StageResultSelection
-from ..pages import PageControllerBindingMixin
 from ..realtime_buffer import RealtimeMeasurementBuffer, normalize_frequency
 from ..realtime_page import format_latest_number
 from ..plot_figure import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS, compression_target_bands

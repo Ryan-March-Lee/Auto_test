@@ -218,12 +218,6 @@ BASELINE_ROWS: tuple[BaselineRow, ...] = (
         symbols=('ConnectionWorkerBinding',),
     ),
     BaselineRow(
-        "presentation.qt.quick.measurement_session",
-        "presentation.qt.pages",
-        "D6",
-        symbols=('PageControllerBindingMixin',),
-    ),
-    BaselineRow(
         "presentation.qt.quick.theme",
         "presentation.qt.scan_card",
         "D7",
@@ -254,7 +248,6 @@ BASELINE_ROWS: tuple[BaselineRow, ...] = (
 RUNTIME_BASELINE: tuple[RuntimeRow, ...] = (
     RuntimeRow("PySide6.QtWidgets", "D7"),
     RuntimeRow("presentation.qt.connection_worker_binding", "D7"),
-    RuntimeRow("presentation.qt.pages", "D6"),
     RuntimeRow("presentation.qt.scan_card", "D7"),
     RuntimeRow("presentation.qt.stage_result_selection", "D7"),
 )

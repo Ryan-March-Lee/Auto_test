@@ -82,7 +82,7 @@ from .config_projection import (
     ConfigBackfillError,
     default_power_config,
 )
-from .pages import PageControllerBindingMixin
+from .controller_binding import PageControllerBindingMixin
 from .power_card import CHANNEL_NAMES, DEFAULT_POWER_ON_DELAY_S
 from .power_card_morph import PowerCardMorphOverlay
 from .power_card_morph_scene import PowerCardMorphItem

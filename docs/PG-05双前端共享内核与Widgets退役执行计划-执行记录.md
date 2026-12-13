@@ -900,6 +900,43 @@
 
 
 
+### D6 · 分离控制器绑定与页面注册表
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`a1aa539b205d69f9a06a26c4a89a884147e2dfea`（HEAD，D5 提交；审查范围为该提交到工作树；开始前 `git status --porcelain=v1 -uall` 为空；执行与审查期间 HEAD 未变）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18、PySide6 6.11.2；依赖按 `requirements.lock.txt`，未安装或升级；Qt 用例离屏。
+- 实际修改文件：
+  - 新增 `presentation/qt/controller_binding.py`：`PageControllerBindingMixin` 类体（含 docstring 与方法体）从基线 `pages.py` 逐字迁入；仅新增模块 docstring 与 `__all__`；只导入 `__future__`/`typing`，不导入 `pages`、Qt、worker 或装配层。
+  - `presentation/qt/pages.py`：删除该类的类定义，改为 `from .controller_binding import PageControllerBindingMixin` 供 `BasePage` 继承；`__all__` 移除该名（不再对外声明导出，但模块导入绑定仍可达，D-106）；模块 docstring 说明归属。页面注册表仍只负责 Widgets 工厂与 `bind_controller` 调用。
+  - 消费者各 1 行改指新模块：`presentation/qt/amplifier_page.py`、`cable_loss_page.py`、`driver_mapping_page.py`、`quick/measurement_session.py`（`from ..controller_binding import`）；范围偏差 D-105：`power_configuration_page.py`、`test_configuration_page.py` 同为直接消费者、计划「迁移全部消费者」授权下各改 1 行导入。
+  - 新增 `tests/ui/test_controller_binding.py`：7 个直接用例（重绑断旧连接、关闭幂等禁再绑、None 拒绝、连接失败回滚、断开失败重试、`pages.__all__` 不含该名且 `BasePage` 同一对象、子进程导入闭包无 `pages`/Qt 宿主）。依据计划 §75「迁出的模型、状态与绘制函数增加直接单元测试」（D-104）。
+  - `tests/support/independent_path_probe.py`：删除 D0 基线中 D6 的 1 条静态行（`quick.measurement_session -> presentation.qt.pages`）与 1 条运行时行（`presentation.qt.pages`）；静态 7→6、运行时 5→4（D-102，D0 澄清预先授权）。
+  - `tests/test_static_quality_gate.py`：宽泛捕获白名单键 `presentation/qt/pages.py` → `presentation/qt/controller_binding.py`，3 个条目内容不变，随文件搬移的机械表项（D-103，D4 的 D-092 同类）。
+  - 计划「修改范围」内的 `visualization_page.py`、`tests/ui/test_main_window.py`、`tests/ui/test_measurement_session.py` 经复核无需改动：前者不消费该绑定，后两者作为本步判据与行为基线运行（计划 §41 允许范围内文件不产生 diff）。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_main_window tests.ui.test_measurement_session -v` → 退出码 0，`Ran 67 tests ... OK`（`unittest-plan.log`）；三模块（另含 `tests/ui/test_gui_pages` 8 项绑定契约用例）迁移前 `Ran 75 tests ... OK`（`unittest-before.log`）、迁移后含新增模块 `Ran 82 tests ... OK`（`unittest.log`）；`& $python tools/run_tests.py --layer integration` → 退出码 0，仓库门禁 `Ran 176 tests ... OK`、`tests/ui` `Ran 1916 tests ... OK`、24 个 integration 模块全 OK（`integration.log`）。
+  - 比对判定（AST）：`ast_compare.py` → 退出码 0，`moved=1 stayed=9 revised=1 failures=0 unclassified=0`；类摘要 `0e5666405838b3b7` 前后相同，9 个留存定义相同，`__all__` 显式修订（`6363ad3cb5af113c -> fdbf0fa9e700262d`），新侧无未映射定义（`ast.txt`）。
+  - 比对判定（行为）：`compare_cases.py` → 75 例逐项 `ok -> ok`，`added` 仅新增 7 例，`before_cases=75 after_cases=82 failures=0`（`case-diff.txt`）。
+  - 清单核对：`imports.txt` 列全仓引用面与定义唯一性（非测试源码仅 `controller_binding.py:16` 一处）；6 个消费者与 `pages.BasePage` 绑定同一对象；`pages.__all__` 不含该名；D0 门禁 `Ran 5 tests ... OK`（含运行时实际装配与注入负例，`gate.log`）、静态 6 行/运行时 4 行、D6 行 0。
+  - 命令原文、退出码与耗时见步骤证据 `test_results/pg05/D6/record.md`。
+- 反证：`reproof.py` `failures=0` 6 项：`controller_binding` 子进程闭包无 `pages`/`QtWidgets`/`QtQuickWidgets`/`quick.host` 且类 `__module__` 正确；6 消费者与 `BasePage` 同一对象、`bind_controller.__qualname__` 一致；`pages.__all__` 不含该名；定义全仓唯一；回放旧 D6 基线行被门禁判“失效”（证明删行是必需动作）；当前静态/运行时无 D6 行且 `gate_failures()/runtime_failures()` 为空。失败模式复核：①断连/迟到信号丢失——类体 AST 逐字相同 + 8 项既有绑定契约用例 + 7 项直接用例；②共享绑定仍导入页面注册表——子进程闭包与 D0 静态门禁双证为否；③提前删基线行——旧行回放被检出、删行后双向通过。审查者自选“某 Widgets 页改回 `from pages import ...`”：因 `pages` 保留导入绑定，同一性与 `__all__` 检查不能区分，当前依赖 diff/grep 核对，盲区登记 D-106（转 H11）。
+- 未授权决定：`pages` 保留 `PageControllerBindingMixin` 模块级导入绑定（`BasePage` 继承所需），仅从 `__all__` 移除（D-106，按“不对外声明导出”解释，`from pages import ...` 技术上仍可达）。
+- 计划澄清/范围偏差：
+  - D-102（范围偏差，closed）：`tests/support/independent_path_probe.py` 删除 D6 的 1 静态 + 1 运行时行；D0 澄清预先授权，机械接入。
+  - D-103（范围偏差，closed）：`tests/test_static_quality_gate.py` 宽泛捕获白名单键随文件搬移，条目与语义不变。
+  - D-104（范围偏差，closed）：新增 `tests/ui/test_controller_binding.py`，依计划 §75 直接测试要求（D4 新增 `tests/ui/test_plot_figure.py` 同类）。
+  - D-105（范围偏差，closed）：`power_configuration_page.py`、`test_configuration_page.py` 各 1 行导入改指，计划「迁移全部消费者」与 §41 直接消费者机械接入授权。
+  - D-106（未授权决定，closed）：`pages` 导入绑定仍可达，见上；H11 退役时自然清零。
+  - D-107（文档，fixed）：审查指出“不再再导出”措辞过宽、审查包把 75/82 三模块例数写在计划命令下；本记录改为「`__all__` 移除、绑定仍可达」并区分 67 例计划命令与 75/82 基线对照；证据 `record.md`。
+- 判定：非阻断（审查判定：实现、契约与门禁成立；仅需台账补项与记录措辞收窄，无代码返工）。
+- 跨步债务：新增 open 0 条（D-102～D-105 closed、D-106 closed、D-107 本步 fixed）；本步负责的 open 清零 0/0。D-060/D-063（D7）、D-089（H3）等既有 open 不处置。
+- 阻断解除条件：—
+- 剩余差异：
+  - `pages` 的导入绑定仍可达（`BasePage` 所需），`from presentation.qt.pages import PageControllerBindingMixin` 技术上仍成功；不再声明导出，H11 随 `BasePage`/页面退役清零（D-106）。
+  - 盲区：未来 Widgets 页面改回 `from pages import PageControllerBindingMixin` 不会触发 D6 的任何自动门禁（D0 门禁只覆盖独立 QML 路径 `quick/measurement_session`）；当前完整性由 `diff.txt`/`imports.txt` 逐行核对。
+  - 审查未在基线 worktree 重跑 75 例（依据 `unittest-before.log` mtime 早于全部改动 + AST 等价 + 迁移后逐例一致）；`launcher.py --check/--validate-config` 与 QML 发布门禁非 D6 判据，未运行。
+- 证据位置：本行、`test_results/pg05/D6/record.md`、`baseline/pages.py`、`ast_compare.py`、`ast.txt`、`run_unittest.py`、`unittest-before.log`、`unittest-plan.log`、`unittest.log`、`compare_cases.py`、`case-diff.txt`、`gate.log`、`run_runner.py`、`integration.log`、`imports.py`、`imports.txt`、`reproof.py`、`reproof.txt`、`review-package.md`、`review-r1.md`、`status.txt`、`diff.txt`、`diffstat.txt`、审查复跑 `review-{ast.txt,cases.txt,unittest-d6.log,unittest-3modules.log,integration.log,reproof.txt}`、`review-pages-export-probe.*`。长期基线在 `tests/support/independent_path_probe.py`。
+
 ## 偏差台账
 
 | 编号 | 步骤 | 现象 | 类别 | 严重度 | 阻断 | 状态 | 处置/理由 | 影响后续步骤 | 证据 |
@@ -1003,6 +1040,12 @@
 | D-099 | D5 | `tests/support/independent_path_probe.py` 删除 D0 基线中 D5 的 6 条静态 + 3 条运行时行 | 范围偏差 | 低 | 否 | closed | 接受：机械接入，D0 澄清预先授权“每步删对应基线行”；静态 13→7、运行时 8→5，门禁删行前后双向可区分 | 无 | `gate-before.log`、`gate-stale.log`、`gate.log`、`imports.txt` |
 | D-100 | D5 | `case-diff.txt` 初版为 `before_cases=0 after_cases=0`（基线日志重新生成后未重跑比对），与审查包“7 项逐项 ok→ok”不符 | 文档 | 低 | 否 | fixed | 已修：重跑 `compare_cases.py` 覆盖该文件，输出 7 条 `equal`、`added` 仅新增 1 项、`before_cases=7 after_cases=8 failures=0` | 无 | `test_results/pg05/D5/case-diff.txt`、`review-r2-cases.log` |
 | D-101 | D5 | 审查探针 `test_results/pg05/D5/review-probe.py:185` 以 `"cable1"` 字面量作 panels，触发仓库门禁 `test_cable_field_names_are_confined_to_the_value_objects`（`test_results/**.py` 在扫描面内，与 D-094 同类） | 文档 | 低 | 否 | fixed | 已修：改为 `f"cable{1}"` 生成键名后 `--layer integration` 退出码 0；后续证据脚本同样须生成线缆键名 | 无 | `review-probe.py`、`review-probe.log`、`integration.log` |
+| D-102 | D6 | `tests/support/independent_path_probe.py` 删除 D0 基线中 D6 的 1 条静态行（`quick.measurement_session -> presentation.qt.pages`）与 1 条运行时行（`presentation.qt.pages`） | 范围偏差 | 低 | 否 | closed | 接受：D0 澄清预先授权「每步删对应行」；机械接入，删行后门禁 5 项 OK、静态 7→6、运行时 5→4 | 无 | `test_results/pg05/D6/imports.txt`、`gate.log`、`reproof.txt` |
+| D-103 | D6 | `tests/test_static_quality_gate.py` 宽泛捕获白名单键 `presentation/qt/pages.py` 改为 `presentation/qt/controller_binding.py` | 范围偏差 | 低 | 否 | closed | 接受：随文件搬移的机械表项，3 个条目（`bind_controller#1`/`close#1`/`_disconnect_controller_signals#1`）内容与语义不变；`--layer integration` 门禁通过（D-092 同类） | 无 | `tests/test_static_quality_gate.py`、`integration.log` |
+| D-104 | D6 | 新增 `tests/ui/test_controller_binding.py`（7 个直接用例） | 范围偏差 | 低 | 否 | closed | 接受：计划 §75 要求迁出模型/状态增加直接单元测试；D4 新增 `tests/ui/test_plot_figure.py` 同类先例 | 无 | `tests/ui/test_controller_binding.py`、`case-diff.txt` |
+| D-105 | D6 | `presentation/qt/power_configuration_page.py`、`test_configuration_page.py` 各 1 行导入改指 `controller_binding`（不在计划「修改范围」文件清单，但为直接消费者） | 范围偏差 | 低 | 否 | closed | 接受：计划「迁移全部消费者」与 §41 直接消费者机械接入授权；仅改导入地址，断言/用例数不变 | 无 | `diff.txt`、`imports.txt` |
+| D-106 | D6 | `pages.py` 仍保留 `PageControllerBindingMixin` 模块级导入绑定（`BasePage` 继承所需），`from presentation.qt.pages import PageControllerBindingMixin` 技术上仍可达；计划要求「不保留再导出」 | 未授权决定 | 低 | 否 | closed | 接受：按“不对外声明导出”解释——`__all__` 已移除、无生产消费者经 `pages` 取该名（`imports.txt` 逐行核对）；盲区：未来 Widgets 页改回 `from pages import` 不触发 D6 自动门禁；`BasePage` 退役时自然清零 | H11 | `imports.txt`、`reproof.txt`、`review-pages-export-probe.txt` |
+| D-107 | D6 | 审查指出“不再再导出”措辞过宽，且审查包把三模块 75/82 例数写在计划命令（2 模块）下；实际计划命令为 67 例 | 文档 | 低 | 否 | fixed | 已修：主台账 D6 行与 `record.md` 区分「计划命令 67 例」与「三模块 75/82 基线对照」，措辞改为「`__all__` 移除、导入绑定仍可达」并登记盲区 | 无 | `test_results/pg05/D6/record.md`、`unittest-plan.log`、`unittest-before.log`、`unittest.log` |
 
 
 约定：

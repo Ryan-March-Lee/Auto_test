@@ -15,16 +15,18 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from application.dto.measurement_requests import StageResultDigest
 from .archival_page import ArchivalPageMixin
+from .calibration_selection import (
+    CABLE_LOSS_KEY,
+    DRIVER_MAPPING_KEY,
+    DRIVER_UNUSED_DETAIL,
+    CalibrationSelection,
+)
 from .load_data_dialog import choose_load_target
-from .load_target_model import LoadTarget, load_tooltip, selection_source_text
+from .load_target_model import LoadTarget
 from .measurement_console import MeasurementRunConsole
 from .measurement_console_model import (
-    CheckState,
-    ConsoleCheck,
     archive_check,
-    input_check,
     run_session_check,
     wiring_check,
 )
@@ -90,8 +92,7 @@ class AmplifierPage(
         self._run_provider = run_provider
         # 用户在本次会话里显式选择的校准输入；页面切换不清除，只有重新选择才替换。
         # 两个来源互不关联：可以来自不同日期、不同运行，兼容性由应用层校验。
-        self._cable_loss_selection: StageResultSelection | None = None
-        self._driver_mapping_selection: StageResultSelection | None = None
+        self._calibration = CalibrationSelection()
         self._start_facade = MeasurementStartFacade(
             config_path_provider=config_path_provider,
         )
@@ -230,21 +231,24 @@ class AmplifierPage(
         # 输入缺失掩盖更直接的原因；忙碌判据来自 facade 的 is_busy。
         if self.controller is not None and not is_busy(self.controller):
             self._sync_driver_input_availability()
-            missing = self._missing_input_message()
+            missing = self._calibration.prompt(
+                "主功放", requires_driver_mapping=bool(self._driver_mode_provider())
+            )
             if missing is not None:
                 self._error_callback(missing)
                 self._log_callback("未选择主功放必需的校准输入，主功放测试未启动")
                 return
         # controller 只在 prepare 时读取一次：决策携带检查过的那个对象，接线对话框
-        # 的嵌套事件循环返回后不会重新读取 self.controller。
+        # 的嵌套事件循环返回后不会重新读取 self.controller。启动输入快照同时冻结，
+        # 本次运行不会因为运行中改动选择而换输入。
+        launch = self._calibration.launch_inputs(
+            requires_driver_mapping=bool(self._driver_mode_provider())
+        )
         decision = self._start_facade.prepare(
             lambda: StartMeasurementRequest.from_session(
                 MeasurementKind.AMPLIFIER,
                 self._run_provider(),
-                cable_loss_path=self._selected_cable_loss_path(),
-                driver_mapping_path=self._selected_driver_mapping_path(),
-                cable_loss_digest=self._selected_cable_loss_digest(),
-                driver_mapping_digest=self._selected_driver_mapping_digest(),
+                **launch.request_fields(),
             ),
             controller=self.controller,
             confirm_connection=self._confirm_start_connection,
@@ -259,17 +263,6 @@ class AmplifierPage(
             lambda: decision.launch(),
             "主功放测试未能启动，未开始测量",
         )
-
-    def _missing_input_message(self) -> str | None:
-        """按当前驱动模式返回缺失的必需输入；齐备时返回 ``None``。"""
-        missing = []
-        if self._cable_loss_selection is None:
-            missing.append("线损测量结果")
-        if self._driver_mode_provider() and self._driver_mapping_selection is None:
-            missing.append("驱动映射测量结果")
-        if not missing:
-            return None
-        return "请先加载主功放使用的" + "和".join(missing)
 
     def on_activated(self) -> None:
         """配置可能在别的页面被修改：回到本页时重新同步加载数据入口。"""
@@ -304,22 +297,9 @@ class AmplifierPage(
         文件选择器，不弹只剩一个选项的对话框。驱动映射的旧选择保留，但不作为
         本模式的加载目标。
         """
-        targets = [
-            LoadTarget(
-                "cable_loss",
-                "线损数据",
-                selection_source_text(self._cable_loss_selection),
-            )
-        ]
-        if self._driver_mode_provider():
-            targets.append(
-                LoadTarget(
-                    "driver_mapping",
-                    "驱放数据",
-                    selection_source_text(self._driver_mapping_selection),
-                )
-            )
-        return tuple(targets)
+        return self._calibration.load_targets(
+            requires_driver_mapping=bool(self._driver_mode_provider())
+        )
 
     def _on_load_data_clicked(self) -> None:
         """唯一的加载入口：两类数据选择其一，只有一项时直接进入文件选择。"""
@@ -336,9 +316,9 @@ class AmplifierPage(
 
     def _request_stage_result(self, key: str) -> None:
         """把“想加载哪一类”的意图交给窗口；页面不打开文件选择器。"""
-        if key == "cable_loss":
+        if key == CABLE_LOSS_KEY:
             self.load_cable_loss_requested.emit()
-        elif key == "driver_mapping":
+        elif key == DRIVER_MAPPING_KEY:
             self.load_driver_mapping_requested.emit()
         else:
             raise ValueError(f"未知的加载数据类型: {key!r}")
@@ -347,7 +327,11 @@ class AmplifierPage(
         """把已选的两份来源写进“加载数据”的 tooltip：常驻文字不进左栏。"""
         button = getattr(self, "load_data_btn", None)
         if button is not None:
-            button.setToolTip(load_tooltip(self._load_targets()))
+            button.setToolTip(
+                self._calibration.load_tooltip(
+                    requires_driver_mapping=bool(self._driver_mode_provider())
+                )
+            )
 
     def show_loaded_cable_loss(
         self,
@@ -365,11 +349,13 @@ class AmplifierPage(
         ``size_bytes`` 是选择那一刻的文件事实，启动时由应用层复核文件没有被替换。
         日志只说“已选择”，不暗示正在运行（或下一次）测量已经消费了这份文件。
         """
-        self._cable_loss_selection = StageResultSelection(
+        self._calibration = self._calibration.record(
+            CABLE_LOSS_KEY,
             path=path,
             filename=filename,
             created_at=created_at,
-            digest=StageResultDigest(sha256=sha256, size_bytes=size_bytes),
+            sha256=sha256,
+            size_bytes=size_bytes,
         )
         self._sync_load_tooltip()
         self._refresh_console()
@@ -388,11 +374,13 @@ class AmplifierPage(
         size_bytes: int,
     ) -> None:
         """记录用户显式选择的驱动映射结果；与线损选择互不覆盖。"""
-        self._driver_mapping_selection = StageResultSelection(
+        self._calibration = self._calibration.record(
+            DRIVER_MAPPING_KEY,
             path=path,
             filename=filename,
             created_at=created_at,
-            digest=StageResultDigest(sha256=sha256, size_bytes=size_bytes),
+            sha256=sha256,
+            size_bytes=size_bytes,
         )
         self._sync_driver_input_availability()
         self._log_callback(
@@ -403,38 +391,12 @@ class AmplifierPage(
     @property
     def cable_loss_selection(self) -> StageResultSelection | None:
         """当前显式选择的线损结果；未选择时为 ``None``。"""
-        return self._cable_loss_selection
+        return self._calibration.cable_loss
 
     @property
     def driver_mapping_selection(self) -> StageResultSelection | None:
         """当前显式选择的驱动映射结果；未选择时为 ``None``。"""
-        return self._driver_mapping_selection
-
-    def _selected_cable_loss_path(self) -> str | None:
-        selection = self._cable_loss_selection
-        return None if selection is None else selection.path
-
-    def _selected_driver_mapping_path(self) -> str | None:
-        """只有驱动模式启用时才把驱动映射选择当成本次输入。
-
-        驱动关闭时页面上可能还留着旧选择；该模式下映射不参与测量，也不参与硬件前
-        校验，因此启动意图里保持 ``None``，避免把未使用的文件伪装成本次输入。
-        """
-        if not self._driver_mode_provider():
-            return None
-        selection = self._driver_mapping_selection
-        return None if selection is None else selection.path
-
-    def _selected_cable_loss_digest(self) -> StageResultDigest | None:
-        selection = self._cable_loss_selection
-        return None if selection is None else selection.digest
-
-    def _selected_driver_mapping_digest(self) -> StageResultDigest | None:
-        """与 ``_selected_driver_mapping_path`` 保持同一可见性规则。"""
-        if not self._driver_mode_provider():
-            return None
-        selection = self._driver_mapping_selection
-        return None if selection is None else selection.digest
+        return self._calibration.driver_mapping
 
     def _sync_driver_input_availability(self) -> None:
         """驱动关闭时“加载数据”里不再出现驱放一项，已选映射保留但不参与检查。"""
@@ -457,18 +419,11 @@ class AmplifierPage(
         )
         checks = [
             run_session_check(run_id),
-            input_check("线损结果", self._cable_loss_selection is not None),
+            *self._calibration.input_checks(
+                requires_driver_mapping=driver_mode,
+                driver_row_when_unused=DRIVER_UNUSED_DETAIL,
+            ),
         ]
-        if driver_mode:
-            checks.append(
-                input_check(
-                    "驱动映射结果", self._driver_mapping_selection is not None
-                )
-            )
-        else:
-            checks.append(
-                ConsoleCheck("驱动映射结果", CheckState.OPTIONAL, "无驱放模式不使用")
-            )
         checks.append(wiring_check())
         checks.append(archive_check(directory, configured=configured))
         console.set_checks(tuple(checks))

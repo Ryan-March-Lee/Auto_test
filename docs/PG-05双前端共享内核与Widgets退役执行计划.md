@@ -506,7 +506,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E2 统一校准选择及启动输入快照
 
-- [ ] 完成。预计一天。依赖 E1。
+- [x] 完成。预计一天。依赖 E1。
 - **变更类别**为新契约（共享 API / 状态机）——校准选择与启动输入快照在本步第一次定型并完成审查。
 - **修改范围**为新增 `presentation/qt/calibration_selection.py`、`presentation/qt/cable_loss_page.py`、`presentation/qt/driver_mapping_page.py`、`presentation/qt/amplifier_page.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/quick/measurement_session_adapter.py`；新增 `tests/ui/test_calibration_selection.py`。
 - **执行策略**为提取校准选择状态，集中生成路径、digest、必需输入提示与加载目标，双端改为读取该状态；先覆盖线损与驱动映射的启动输入，再覆盖功放。

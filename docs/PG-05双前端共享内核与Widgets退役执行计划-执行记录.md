@@ -1018,6 +1018,45 @@
   - `ControlAdapter.publish` 对 `status` 无类型守卫（E2/E4 可选强化）。
 - 证据位置：本行、`test_results/pg05/E1/record.md`、`unittest.log`、`unittest-fix.log`、`ui.log`、`contract-cases.txt`、`evidence.py`/`evidence.log`、`status.txt`、`diff.txt`、`review-package.md`；审查 `review-commands.txt`、`review-probe.log`、`review-ui.log`、`review-inc-unittest.log`、`review-inc-ui.log`、`review-inc-probe.log`。
 
+### E2 · 统一校准选择及启动输入快照
+
+- 步骤类别：新契约（共享 API / 状态机）——校准选择与启动输入快照在本步第一次定型并完成审查。
+- 基线 commit：`ed13c308e44b010e4eceb8e17c98c58143e16e0b`（HEAD；审查范围为该提交到工作树）；开始前 `git status --porcelain=v1 -uall` 为空。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18、PySide6 6.11.2；依赖按 `requirements.lock.txt`，未安装或升级；Qt 用例离屏（`QT_QPA_PLATFORM=offscreen`）。
+- 实际修改文件：
+  - 新增 `presentation/qt/calibration_selection.py`：`CalibrationSelection`（`cable_loss`/`driver_mapping` 两类不可变选择）、`LaunchInputSnapshot`（可直接映射 `StartMeasurementRequest` 字段）、稳定键/加载文案/输入文案常量；`record()` 是**启动选择摘要**的唯一构造点；`load_targets`/`load_tooltip`/`missing_inputs`/`prompt`/`input_checks`/`launch_inputs` 承载双端共享规则。纯 Python，不导入 Qt、页面或注册表。
+  - `presentation/qt/driver_mapping_page.py`：`_cable_loss_selection` 合并为 `_calibration`；启动前置提示、启动请求、tooltip、控制台检查改读共享状态；删除 `_selected_cable_loss_path/digest` 与页面内 `StageResultDigest(...)`；`cable_loss_selection` 属性委托共享状态。
+  - `presentation/qt/amplifier_page.py`：两类选择合并为 `_calibration`；删除 `_missing_input_message`、`_selected_*` 与页面内 digest 构造；驱动模式作为共享规则参数传入，无驱放保留映射选择但启动快照省略；加载目标/提示/检查/请求字段全部改读共享状态。
+  - `presentation/qt/quick/measurement_session.py`：`CalibratedSession` 持有 `_calibration` 与 `QuickCalibrationSelectionAdapter`；`cable_loss_selection`/`driver_mapping_selection` 改为只读属性（无生产/测试写入方，测试替身除外）；`start_block_reason`/`_request`/`load_tooltip_text`/检查/`show_loaded_*`/`reset` 全部委托共享规则与适配器；删除页面内 digest 构造。
+  - `presentation/qt/quick/measurement_session_adapter.py`：新增 `QuickCalibrationSelectionAdapter`，用 owner 与 `requires_driver_mapping` provider 把共享规则映射成 loadTip、启动提示、启动字段与检查；只读 provider，不缓存状态、不生成 digest。
+  - 新增 `tests/ui/test_calibration_selection.py`：30 项（Qt-free 子进程、公开面、选择读写/不可变替换、`record()` 单点 digest、加载目标/提示/检查、无驱放省略与有驱放包含、`StartMeasurementRequest` 字段映射、Quick 适配器透明性与不缓存、非法输入）。
+  - `tests/test_presentation_boundaries.py`：`QT_FREE_PRESENTATION_MODULES` 增加 `calibration_selection.py`（1 行机械注册）。
+  - 声明范围内的 `presentation/qt/cable_loss_page.py` 经复核无需改动：该页无校准输入、启动请求无校准字段、`sha256|digest` 命中 0。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_calibration_selection tests.ui.test_driver_mapping_page tests.ui.test_amplifier_page -v` → 退出码 0，`Ran 102 tests ... OK`（30 新增 + 72 既有，`unittest-after.txt`）；`& $python tools/run_tests.py --layer ui` → 退出码 0，编译/依赖锁/仓库门禁通过，`Ran 2002 tests ... OK`（`ui.log`，65.3s）。
+  - 补充命令：E1 适配器/会话 55 项 `OK`（`adapter-session.log`）；受影响接线模块 `test_independent_configuration_wizard` 54 项、`test_main_window_flow` 93 项、`test_simulated_run_lifecycle` 9 项全部 `OK`（`integration-*.log`）。
+  - 比对判定：改动前后两页 72 项 verbose 结果行逐行一致（`cases=72 identical`，`unittest-before.txt` / `unittest-after-pages.txt`），覆盖模式来回切换、选择取消、来源显示与 digest 传递；`selection-matrix.txt` 逐行给出两种驱动模式 × 三种选择状态的加载目标、提示、检查与启动字段；无驱放快照省略 mapping、有驱放包含。
+  - 清单核对：`git grep -n -E "sha256\|digest" --` 四个受检文件共 12 行，均为 `show_loaded_*` 参数/注释/`record()` 透传；`StageResultDigest` 在四个文件中命中 0（`digest-before.txt`、`digest-after.txt`）。启动选择摘要唯一构造点为 `record()`。
+  - 命令原文、退出码与耗时见步骤证据 `test_results/pg05/E2/record.md`。
+- 反证：
+  - `mutation.txt`：基线通过；无驱放仍包含 mapping、Quick 适配器缓存选择、提示丢 owner/缺失项名、`record()` 伪造 digest、加载目标总列 mapping 共 5 个错误实现均被对应用例判失败（L2）；`reproof.txt` 对单点实现与导入闭包 22 项断言 `failures=0`（L1）。
+  - 选择身份：`test_replacing_one_input_keeps_the_other_selection_object` 保持另一类选择对象不变；集成回填用例确认失败载入不替换已选对象。
+  - 双端同源：Widgets 页与 Quick 适配器均委托同一 `load_targets`/`prompt`/`input_checks`/`launch_inputs`；Quick 保留“主功放测量”owner 文案，Widgets 保留“主功放”，规则同一。
+- 未授权决定：D-119（共享校准选择公开面名称与形状本步定型）；D-120（`QuickCalibrationSelectionAdapter` 与 Quick 只读选择属性）。均审查接受并 closed。
+- 计划澄清/范围偏差：
+  - D-121（范围偏差，closed）：`tests/test_presentation_boundaries.py` 的 Qt-free 注册表增加 1 行，属公共规则 §三.3 机械接入，门禁未放宽。
+  - D-122（计划澄清，closed）：`cable_loss_page.py` 无校准输入保持不变（计划 §43）；`show_loaded_*` 保留 `sha256`/`size_bytes` 签名以不改 `stage_result_loading` 调用方，digest 构造点移入 `record()`；“唯一摘要构造点”仅指**受检四个页面/会话文件与启动选择摘要**——`stage_result_loading.py:183` 的 adoption 摘要为既有、另一用途、同一文件事实，不在 E2 启动输入面；提示 owner 由视图传入（Quick 保留既有“主功放测量”文案）。
+  - D-123（文档，fixed）：审查发现 `diff.txt` 为 PowerShell 转码乱码且与 `git diff` 不一致、变异 `launch_includes_mapping_without_driver` 名实不符；已用 Python 直写 UTF-8 `diff.txt`（621 行，与 `git diff` 逐字节一致）、改为真正 include-mapping 变异并新增 `adapter_caches_the_selection`，`mutation.txt` 重跑 5/5 被区分。
+- 判定：非阻断（首轮审查非阻断，阻断项 0；D-123 为证据/记录修正，已在落盘前完成，无代码返工；增量复核仅需核对证据修正）。
+- 跨步债务：新增 open 0 条；本步负责的 open 清零 0/0。继承 D-114（责任 E6，E7/E11 受影响）按原记录处理。
+- 阻断解除条件：—
+- 剩余差异：
+  - Quick 会话无独立单测：委托由适配器单测与 `test_independent_configuration_wizard` 覆盖（接受）。
+  - `stage_result_loading._adopt_selected_result` 的 adoption 摘要与选择摘要未被单独断言相等（同一 `sha256/size_bytes` 文件事实，既有用途；E2 启动输入面不含它）。
+  - 未跑全量 `--layer integration`：计划 E2 只要求 UI 命令；受影响的三个接线模块已单独跑通，E6/E7/E11 与阶段 E 出口按计划补强。
+  - `calibration_selection.record()` 的公开面（键/文案/检查）已定型；E6/E7/E11 不得再复制摘要或提示规则。
+- 证据位置：本行、`test_results/pg05/E2/record.md`、`review-package.md`、`status.txt`、`diff.txt`、`diffstat.txt`、`content-hashes.txt`、`unittest-before.txt`、`unittest-after.txt`、`unittest-after-pages.txt`、`ui.log`、`adapter-session.log`、`integration-wizard.log`、`integration-main-window.log`、`integration-simulated-lifecycle.log`、`digest-before.txt`、`digest-after.txt`、`selection-matrix.txt`、`mutation.txt`、`reproof.txt`、`reproof.py`、`selection_matrix.py`、`mutation_probe.py`、`run_utf8.py`；审查 `review-*.txt/log`。
+
 ## 偏差台账
 
 
@@ -1139,6 +1178,11 @@
 | D-116 | E1 | 相位/状态边界证据不足：停止请求即时投影 `STOPPING` 未被区分；`PagePhase` 与 `MeasurementStatus` 的 IDLE/RUNNING/STOPPING 同名同值可比较相等 | 文档 | 低 | 否 | fixed | 已修：新增 `test_stop_request_does_not_optimistically_project_stopping` 与 `test_phase_and_status_are_not_interchangeable`；审查 5 组变异均被区分（`review-inc-probe.log`） | 无 | `tests/ui/test_measurement_page_session.py`、`review-inc-probe.log`、`review-inc-unittest.log` |
 | D-117 | E1 | `tests/test_presentation_boundaries.py` 的 `QT_FREE_PRESENTATION_MODULES` 两条登记在 E1 修改范围外 | 范围偏差 | 低 | 否 | closed | 接受：注册表条目属机械接入（§三.3），门禁未放宽且 `--layer ui` 1972 项通过 | 无 | `tests/test_presentation_boundaries.py`、`test_results/pg05/E1/ui.log` |
 | D-118 | E1 | E1 修改范围内四个文件（`quick/measurement_session.py` 与三个测量页）未产生 diff；校准来源对照两侧为空 | 计划澄清 | 低 | 否 | closed | 接受：§执行约定允许范围内文件复核后保持不变，页面接入从 E2/E6/E7 开始；校准来源 E2 第一次定型，E1 显式登记为空而非伪装通过 | E2、E6、E7 | E1 行、`test_results/pg05/E1/record.md` |
+| D-119 | E2 | 共享校准选择的公开面（键/加载与输入文案、`CalibrationSelection`、`LaunchInputSnapshot`、`record()`/`prompt()`/`input_checks()`）名称与形状由本步定型，计划未逐项点名 | 未授权决定 | 低 | 否 | closed | 接受：E2 即该契约的最小定型形态；30 项直接用例覆盖选择读写、摘要单点生成、加载目标/提示/检查、快照省略/包含；独立审查确认无第二份实现 | E6、E7、E11 只接同一规则 | `tests/ui/test_calibration_selection.py`、`test_results/pg05/E2/reproof.txt`、`review-notes.txt` |
+| D-120 | E2 | `quick/measurement_session_adapter.py` 新增 `QuickCalibrationSelectionAdapter`；Quick 会话的 `cable_loss_selection`/`driver_mapping_selection` 由可写字段改为只读属性 | 未授权决定 | 低 | 否 | closed | 接受：计划点名该适配器文件但未点名类；适配器只读 provider、不缓存；“双端读取同一状态”直接实现只读属性，生产与测试无写入方（测试替身为自建页面）；缓存变异被 `test_adapter_follows_state_replacement_without_caching` 区分 | 无 | E2 行、`tests/ui/test_calibration_selection.py`、`test_results/pg05/E2/mutation.txt` |
+| D-121 | E2 | `tests/test_presentation_boundaries.py` 的 `QT_FREE_PRESENTATION_MODULES` 增加 `calibration_selection.py`（范围外 1 行） | 范围偏差 | 低 | 否 | closed | 接受：公共规则 §三.3 注册表机械接入；门禁未放宽，`--layer ui` 2002 项通过 | 无 | 该文件、`test_results/pg05/E2/ui.log` |
+| D-122 | E2 | 声明范围内 `cable_loss_page.py` 无 diff；`show_loaded_*` 保留 `sha256`/`size_bytes` 签名；`stage_result_loading.py:183` 另有 adoption 摘要；提示 owner 仍由视图传入 | 计划澄清 | 低 | 否 | closed | 接受：线损页无校准输入，按 §43 保持不变；签名保留以不改 `stage_result_loading` 调用方，digest 构造点移入 `record()`；“唯一摘要构造点”仅指受检四个页面/会话文件与**启动选择摘要**，adoption 摘要为既有、另一用途、同一文件事实、不在 E2 启动输入面；owner（“主功放”/“主功放测量”）属视图文案输入，规则同一 | E6、E7、E11（沿用同口径，不得复制摘要） | E2 行、`test_results/pg05/E2/digest-after.txt`、`review-digest-construction.txt`、`selection-matrix.txt` |
+| D-123 | E2 | 审查发现 `diff.txt` 为 PowerShell 转码乱码且与 `git diff` 不一致；`mutation_probe.py` 的 `launch_includes_mapping_without_driver` 名为包含 mapping、实为空快照 | 文档 | 低 | 否 | fixed | 已修：`diff.txt` 由 Python 直写 UTF-8（621 行，与 `git diff` 逐字节一致）；该变异改为真正的“无驱放仍包含 mapping”实现，并新增 `adapter_caches_the_selection`，`mutation.txt` 重跑 5/5 均被区分 | 无 | `test_results/pg05/E2/diff.txt`、`mutation.txt`、`mutation_probe.py`、`review-diff-compare.txt`、`review-extra-probes.txt` |
 
 
 约定：

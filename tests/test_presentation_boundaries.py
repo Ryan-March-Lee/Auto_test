@@ -51,6 +51,7 @@ BACKEND_IMPLEMENTATION_ROOTS = HARDWARE_ROOTS | {"app", "infrastructure"}
 QT_FREE_PRESENTATION_MODULES = (
     "pages.py",
     "configuration_fields.py",
+    "calibration_selection.py",
     "load_target_model.py",
     "measurement_state.py",
     "measurement_console_model.py",

@@ -7,33 +7,37 @@ from math import isfinite
 from PySide6.QtCore import QObject, Property, QTimer, Signal, Slot
 
 from application.dto import AmplifierMeasurementResult, DriverPowerMappingMeasurementResult
-from application.dto.measurement_requests import StageResultDigest
 from domain.measurement.values import Frequency
 
 from ..archival_page import ArchivalPageMixin
 from ..cable_loss_projection import CABLE_LABELS, CableLossProjection, cable_loss_rows
+from ..calibration_selection import (
+    CABLE_LOSS_KEY,
+    DRIVER_MAPPING_KEY,
+    DRIVER_UNUSED_DETAIL,
+    CalibrationSelection,
+)
 from ..connection_diagram_model import cable_loss_path2_diagram_type
 from ..controller_binding import PageControllerBindingMixin
 from ..history_view_model import result_plot_series
-from ..load_target_model import LoadTarget, load_tooltip, selection_source_text
 from ..measurement_console_model import (
     CheckState,
     ConsoleCheck,
     archive_check,
-    input_check,
     run_session_check,
     run_started_text,
     wiring_check,
 )
 from ..measurement_controls import MeasurementAction, MeasurementControlPresenter
 from ..measurement_start_facade import MeasurementStartFacade, StartMeasurementRequest
-from ..measurement_state import MeasurementKind, MeasurementStatus, StageResultSelection
+from ..measurement_state import MeasurementKind, MeasurementStatus
 from ..realtime_buffer import RealtimeMeasurementBuffer, normalize_frequency
 from ..realtime_page import format_latest_number
 from ..plot_figure import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS, compression_target_bands
 from ..recovery_progress import RecoveryProgressWindow
 from ..stage_summary import frequency_headline
 from .measurement_controls_adapter import ControlAdapter
+from .measurement_session_adapter import QuickCalibrationSelectionAdapter
 from .plot import QuickPlot
 
 
@@ -517,8 +521,12 @@ class CalibratedSession(MeasurementSession):
     frequencyBrowsed = Signal()
     def __init__(self, workspace, kind, diagram, title, panels):
         super().__init__(workspace, kind, diagram, title)
-        self.cable_loss_selection = None
-        self.driver_mapping_selection = None
+        self._calibration = CalibrationSelection()
+        self._calibration_adapter = QuickCalibrationSelectionAdapter(
+            owner=title,
+            selection=lambda: self._calibration,
+            requires_driver_mapping=self.requires_driver_mapping,
+        )
         self._buffer = RealtimeMeasurementBuffer()
         self._plot = QuickPlot(kind.value, self, panels)
         self._result = {"overview": [], "metrics": self.readout_metrics({}, ()), "frequencies": [], "current": 0.0,
@@ -648,38 +656,38 @@ class CalibratedSession(MeasurementSession):
         return False
 
     def input_checks(self):
-        return (input_check("线损结果", self.cable_loss_selection is not None),)
+        return self._calibration_adapter.input_checks()
 
     def start_block_reason(self):
-        missing = []
-        if self.cable_loss_selection is None:
-            missing.append("线损测量结果")
-        if self.requires_driver_mapping() and self.driver_mapping_selection is None:
-            missing.append("驱动映射测量结果")
-        return f"请先加载{self._title}使用的" + "和".join(missing) if missing else None
+        return self._calibration_adapter.start_block_reason()
 
     def _request(self):
-        cable = self.cable_loss_selection
-        mapping = self.driver_mapping_selection if self.requires_driver_mapping() else None
         return StartMeasurementRequest.from_session(
             self.kind, self.workspace.coordinator.measurement_session.resolve_measurement_session(),
-            cable_loss_path=cable.path if cable else None,
-            cable_loss_digest=cable.digest if cable else None,
-            driver_mapping_path=mapping.path if mapping else None,
-            driver_mapping_digest=mapping.digest if mapping else None,
+            **self._calibration_adapter.request_fields(),
         )
+
+    @property
+    def cable_loss_selection(self):
+        return self._calibration.cable_loss
+
+    @property
+    def driver_mapping_selection(self):
+        return self._calibration.driver_mapping
 
     def show_loaded_cable_loss(self, *, path, filename, created_at, sha256, size_bytes):
-        self.cable_loss_selection = StageResultSelection(
-            path, filename, created_at, StageResultDigest(sha256, size_bytes),
+        self._calibration = self._calibration.record(
+            CABLE_LOSS_KEY, path=path, filename=filename, created_at=created_at,
+            sha256=sha256, size_bytes=size_bytes,
         )
-        self._report_selection(self.cable_loss_selection)
+        self._report_selection(self._calibration.cable_loss)
 
     def show_loaded_driver_mapping(self, *, path, filename, created_at, sha256, size_bytes):
-        self.driver_mapping_selection = StageResultSelection(
-            path, filename, created_at, StageResultDigest(sha256, size_bytes),
+        self._calibration = self._calibration.record(
+            DRIVER_MAPPING_KEY, path=path, filename=filename, created_at=created_at,
+            sha256=sha256, size_bytes=size_bytes,
         )
-        self._report_selection(self.driver_mapping_selection)
+        self._report_selection(self._calibration.driver_mapping)
 
     def _report_selection(self, selection):
         self._log_callback(f"已选择{self._title}的校准输入：{selection.filename}（{selection.created_at}）")
@@ -687,15 +695,10 @@ class CalibratedSession(MeasurementSession):
         self.loadToolTipChanged.emit()
 
     def load_tooltip_text(self):
-        targets = [LoadTarget("cable_loss", "线损数据", selection_source_text(self.cable_loss_selection))]
-        if self.requires_driver_mapping():
-            targets.append(LoadTarget("driver_mapping", "驱放数据",
-                                      selection_source_text(self.driver_mapping_selection)))
-        return load_tooltip(targets)
+        return self._calibration_adapter.load_tooltip_text()
 
     def reset(self):
-        self.cable_loss_selection = None
-        self.driver_mapping_selection = None
+        self._calibration = CalibrationSelection()
         super().reset()
         self.consoleChanged.emit()
         self.loadToolTipChanged.emit()
@@ -762,10 +765,9 @@ class AmplifierSession(CalibratedSession):
         return self.workspace.coordinator.measurement_session.amplifier_driver_mode()
 
     def input_checks(self):
-        mapping = (input_check("驱动映射结果", self.driver_mapping_selection is not None)
-                   if self.requires_driver_mapping()
-                   else ConsoleCheck("驱动映射结果", CheckState.OPTIONAL, "无驱放模式不使用"))
-        return (*super().input_checks(), mapping)
+        return self._calibration_adapter.input_checks(
+            driver_row_when_unused=DRIVER_UNUSED_DETAIL
+        )
 
     def diagram(self, *, view_only=False):
         return "amplifier_test" if self.requires_driver_mapping() else "amplifier_test_no_driver"

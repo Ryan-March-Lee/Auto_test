@@ -22,15 +22,11 @@ from .measurement_start_facade import (
     is_busy,
 )
 from application.dto import DriverPowerMappingMeasurementResult
-from application.dto.measurement_requests import StageResultDigest
 from .archival_page import ArchivalPageMixin
-from .load_target_model import LoadTarget, load_tooltip, selection_source_text
+from .calibration_selection import CABLE_LOSS_KEY, CalibrationSelection
 from .measurement_console import MeasurementRunConsole
 from .measurement_console_model import (
-    CheckState,
-    ConsoleCheck,
     archive_check,
-    input_check,
     run_session_check,
     wiring_check,
 )
@@ -97,7 +93,7 @@ class DriverMappingPage(
         QWidget.__init__(self)
         self._run_provider = run_provider
         # 用户在本次会话里显式选择的线损结果；页面切换不清除，只有重新选择才替换。
-        self._cable_loss_selection: StageResultSelection | None = None
+        self._calibration = CalibrationSelection()
         self._start_facade = MeasurementStartFacade(
             config_path_provider=config_path_provider,
         )
@@ -230,22 +226,25 @@ class DriverMappingPage(
         # 其它页面测量运行时，本页“开始”按钮仍可能被点到；此时先把顺序让给
         # facade 统一报告“已有测量正在运行”，不要用线损缺失掩盖更直接的原因。
         # 忙碌判据来自 facade 的 is_busy，页面不复制“什么算活动测量”。
-        if (
-            self.controller is not None
-            and not is_busy(self.controller)
-            and self._cable_loss_selection is None
-        ):
-            self._error_callback("请先加载驱动映射使用的线损测量结果")
-            self._log_callback("未选择线损测量结果，驱动映射未启动")
-            return
+        if self.controller is not None and not is_busy(self.controller):
+            missing = self._calibration.prompt(
+                "驱动映射", requires_driver_mapping=False
+            )
+            if missing is not None:
+                self._error_callback(missing)
+                self._log_callback("未选择线损测量结果，驱动映射未启动")
+                return
         # controller 只在 prepare 时读取一次：决策携带检查过的那个对象，接线对话框
-        # 的嵌套事件循环返回后不会重新读取 self.controller。
+        # 的嵌套事件循环返回后不会重新读取 self.controller。启动输入快照也在这里
+        # 一次性冻结：页面不再分别读取路径与摘要。
+        launch = self._calibration.launch_inputs(
+            requires_driver_mapping=False
+        )
         decision = self._start_facade.prepare(
             lambda: StartMeasurementRequest.from_session(
                 MeasurementKind.DRIVER_MAPPING,
                 self._run_provider(),
-                cable_loss_path=self._selected_cable_loss_path(),
-                cable_loss_digest=self._selected_cable_loss_digest(),
+                **launch.request_fields(),
             ),
             controller=self.controller,
             confirm_connection=self._confirm_start_connection,
@@ -286,11 +285,13 @@ class DriverMappingPage(
         ``size_bytes`` 是选择那一刻的文件事实，启动时由应用层复核文件没有被替换。
         日志只说“已选择”，不暗示正在运行（或下一次）测量已经消费了这份文件。
         """
-        self._cable_loss_selection = StageResultSelection(
+        self._calibration = self._calibration.record(
+            CABLE_LOSS_KEY,
             path=path,
             filename=filename,
             created_at=created_at,
-            digest=StageResultDigest(sha256=sha256, size_bytes=size_bytes),
+            sha256=sha256,
+            size_bytes=size_bytes,
         )
         self._sync_load_tooltip()
         self._refresh_console()
@@ -302,29 +303,16 @@ class DriverMappingPage(
     @property
     def cable_loss_selection(self) -> StageResultSelection | None:
         """当前显式选择的线损结果；未选择时为 ``None``。"""
-        return self._cable_loss_selection
-
-    def _selected_cable_loss_path(self) -> str | None:
-        """启动时冻结的线损来源；页面没有选择时为 ``None``（由页面先行拦下）。"""
-        selection = self._cable_loss_selection
-        return None if selection is None else selection.path
-
-    def _selected_cable_loss_digest(self) -> StageResultDigest | None:
-        """启动时冻结的选择时文件事实；与路径一起进入启动请求。"""
-        selection = self._cable_loss_selection
-        return None if selection is None else selection.digest
+        return self._calibration.cable_loss
 
     def _sync_load_tooltip(self) -> None:
         """把已选的线损来源写进“加载数据”的 tooltip：控制面不再常驻来源文字。"""
         button = getattr(self, "load_data_btn", None)
         if button is None:
             return
-        target = LoadTarget(
-            "cable_loss",
-            "线损数据",
-            selection_source_text(self._cable_loss_selection),
+        button.setToolTip(
+            self._calibration.load_tooltip(requires_driver_mapping=False)
         )
-        button.setToolTip(load_tooltip((target,)))
 
     @property
     def _realtime_data(self):
@@ -515,7 +503,9 @@ class DriverMappingPage(
         console.set_checks(
             (
                 run_session_check(run_id),
-                input_check("线损结果", self._cable_loss_selection is not None),
+                *self._calibration.input_checks(
+                    requires_driver_mapping=False
+                ),
                 wiring_check(),
                 archive_check(directory, configured=configured),
             )

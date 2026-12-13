@@ -13,14 +13,82 @@ QML 窗口不能直接消费 Python 对象，因此由本适配器把同一快�
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
+from ..calibration_selection import CalibrationSelection
 from ..measurement_page_session import (
     MeasurementPageSession,
     PageControlState,
     action_allowed,
     control_state,
 )
+
+
+class QuickCalibrationSelectionAdapter:
+    """把共享校准选择规则映射成 Quick 会话要发布的载荷（PG-05 E2）。
+
+    选择状态由 Quick 会话持有的 :class:`CalibrationSelection` 唯一提供；本适配器
+    只读该状态，不保存第二份选择，也不生成 digest。驱动模式是 Quick 页面的专属
+    输入，由视图以 provider 传入，适配器只把它合成进同一组共享规则。
+    """
+
+    def __init__(
+        self,
+        *,
+        owner: str,
+        selection: Callable[[], CalibrationSelection],
+        requires_driver_mapping: Callable[[], bool],
+    ) -> None:
+        if not isinstance(owner, str):
+            raise TypeError("owner 必须是字符串")
+        if not owner.strip():
+            raise ValueError("owner 不能为空")
+        if not callable(selection) or not callable(requires_driver_mapping):
+            raise TypeError("selection/requires_driver_mapping 必须是可调用对象")
+        self._owner = owner.strip()
+        self._selection = selection
+        self._requires_driver_mapping = requires_driver_mapping
+
+    @property
+    def owner(self) -> str:
+        return self._owner
+
+    @property
+    def selection(self) -> CalibrationSelection:
+        """当前选择状态；由视图持有并替换，适配器不缓存。"""
+        value = self._selection()
+        if not isinstance(value, CalibrationSelection):
+            raise TypeError("selection provider 必须返回 CalibrationSelection")
+        return value
+
+    def _requires_driver(self) -> bool:
+        return bool(self._requires_driver_mapping())
+
+    def load_tooltip_text(self) -> str:
+        """``loadToolTip`` 的文本；与 Widgets 页共用同一口径。"""
+        return self.selection.load_tooltip(
+            requires_driver_mapping=self._requires_driver()
+        )
+
+    def start_block_reason(self) -> str | None:
+        """启动前必需输入提示；齐备时为 ``None``。"""
+        return self.selection.prompt(
+            self._owner, requires_driver_mapping=self._requires_driver()
+        )
+
+    def request_fields(self) -> dict[str, Any]:
+        """``StartMeasurementRequest.from_session`` 的校准输入关键字参数。"""
+        return self.selection.launch_inputs(
+            requires_driver_mapping=self._requires_driver()
+        ).request_fields()
+
+    def input_checks(self, *, driver_row_when_unused: str | None = None):
+        """控制台校准输入检查行；无驱放时映射行可省略或标为可选。"""
+        return self.selection.input_checks(
+            requires_driver_mapping=self._requires_driver(),
+            driver_row_when_unused=driver_row_when_unused,
+        )
 
 
 class QuickMeasurementSessionAdapter:
@@ -109,4 +177,7 @@ class QuickMeasurementSessionAdapter:
         )
 
 
-__all__ = ["QuickMeasurementSessionAdapter"]
+__all__ = [
+    "QuickCalibrationSelectionAdapter",
+    "QuickMeasurementSessionAdapter",
+]

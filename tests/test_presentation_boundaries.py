@@ -55,6 +55,8 @@ QT_FREE_PRESENTATION_MODULES = (
     "measurement_state.py",
     "measurement_console_model.py",
     "measurement_stage.py",
+    "measurement_page_session.py",
+    "quick/measurement_session_adapter.py",
     "power_card_model.py",
     "snapshot_display.py",
     "stage_summary.py",

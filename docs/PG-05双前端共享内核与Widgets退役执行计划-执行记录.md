@@ -986,7 +986,40 @@
   - D-108 建议 H11 增加“生产构造必须传 warn”静态守卫（不强制）。
 - 证据位置：本行、`test_results/pg05/D7/record.md`、`baseline.json`、`gate.log`、`runtime.txt`、`lazy-imports.txt`、`imports.txt`、`evidence.py`/`evidence.log`、`ui.log`、`integration.log`、`full.log`、`qml-release.log`、`launcher-check.log`、`launcher-validate.log`、`unittest-scan-card-fix.log`、`run_utf8.py`、`diff.txt`、`status.txt`、`diffstat.txt`；审查 `review-*`；长期基线在 `tests/support/independent_path_probe.py`。
 
+### E1 · 定义页面会话状态与行为对照
+
+- 步骤类别：新契约（共享 API / 状态机）。
+- 基线 commit：`1edd283d527115a7a652984e37205b0d4c0c0eb3`（HEAD；审查范围为该提交到工作树）；开始前 `git status --porcelain=v1 -uall` 为空。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级；Qt 用例离屏。
+- 实际修改文件：
+  - 新增 `presentation/qt/measurement_page_session.py`：`PagePhase`（7 值，`MeasurementStatus` 投影）、`PageSessionSnapshot`、`PageControlState`、`MeasurementPageSession`（10 个事件入口）、`control_state()`/`action_allowed()` 与 `SESSION_EVENT_INPUTS`/`SESSION_OBSERVABLE_OUTPUTS`/`SESSION_CONTROL_OUTPUTS`；纯 Python，不导入 Qt、页面宿主或页面注册表。
+  - 新增 `presentation/qt/quick/measurement_session_adapter.py`：`QuickMeasurementSessionAdapter.controls()` 返回 `ControlAdapter.publish` 载荷，`allows()` 复用同一门禁；不创建 QObject/QML 对象。
+  - 新增 `tests/ui/test_measurement_page_session.py`（38 项）与 `tests/ui/test_measurement_session_adapter.py`（17 项）：台账表、相位投影、确认/提交/停止/路径 2/关闭、控制面、动作门禁、类型边界、子进程导入探针、双端同事件序列对照与归档纯状态复用。
+  - `tests/test_presentation_boundaries.py`：`QT_FREE_PRESENTATION_MODULES` 增加两个新模块（+2 行，机械注册表接入）。
+  - 计划 E1 修改范围内的 `presentation/qt/quick/measurement_session.py`、`presentation/qt/cable_loss_page.py`、`presentation/qt/driver_mapping_page.py`、`presentation/qt/amplifier_page.py`：复核后无需改动（页面接入从 E2/E6/E7 开始，D-118）。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_measurement_page_session tests.ui.test_measurement_session_adapter -v` → 退出码 0，`Ran 55 tests ... OK`，skipped=0（`unittest.log`）；`& $python tools/run_tests.py --layer ui` → 退出码 0，编译/依赖核对/仓库门禁通过，`Ran 1972 tests ... OK`（`ui.log`，68.955s）。
+  - 比对判定：`DualEndParityTests` 用同一事件序列分别驱动两个独立会话（Widgets 直接投影 / Quick 适配器），逐步比较相位/按钮/状态/确认标志/事件接受结论，并比较启动提交数、停止次数、路径 2 提示数、结果快照；覆盖启动拒绝、确认失效、同步首点、停止→取消终态、门禁输入切换、结果清理、路径 2 与关闭。该对照只证**适配器透明性与双端投影同源**；`calibration_source` 两侧为空（E2 定型），归档对照为同一 `ArchivalProbe` 跑两遍（E11 真实双端），按 D-115 记录。
+  - 清单核对：`SESSION_*` 表与 dataclass 字段严格相等；两个新模块子进程导入后 `sys.modules` 不含任何 `PySide6`、三个页面或 `quick.measurement_session/workspace/host`；状态对象无需页面实例；`control_state`/`action_allowed` 各只有一处实现，适配器只委托。
+  - 命令原文、退出码与耗时见步骤证据 `test_results/pg05/E1/record.md`。
+- 反证：
+  - 乐观投影 STOPPING：变异后 `test_stop_request_does_not_optimistically_project_stopping` 失败（D-116，`review-inc-probe.log`）。
+  - 停止请求改写 controller 状态：变异后 4 项失败；相位/状态互换：移除任一构造守卫即失败（`test_phase_and_status_are_not_interchangeable`）。
+  - 确认失效：变异为“活动不清除待确认”后 2 项失败；结果快照来源：变异后 3 项失败；适配器复制门禁且结论不同：6 个 subTest 失败（等价复制仍不可区分，E11 盲区）。
+  - 同步首点：controller 先活动时相位保持 `submitting`，提交接受后才计数（`test_synchronous_first_point_runs_inside_submission_phase`）。
+- 未授权决定：`PagePhase` 值集合与优先级、`PAGE_ACTIONS`（含 `diagram` 恒允许）、`control_state` 的 `ready`/`stage_blocked`/`terminal_as_idle` 默认值与语义、`own_run` 派生规则属 E1 定型的新公开契约面；`observe` 的“活动即失效”为最小规则，完整令牌在 E3；每端门禁输入映射未对齐，登记 D-114。审查建议 `ControlAdapter.publish` 的 status 类型守卫在 E2/E4 可选强化（不新增 open）。
+- 计划澄清/范围偏差：D-115（计划冲突，fixed）、D-117（范围偏差，闭）、D-118（计划澄清，闭）。
+- 判定：非阻断（首轮审查非阻断，3 项建议；增量复审维持非阻断，D-115/D-116 关闭、D-114 保持 open，无代码返工）。
+- 跨步债务：新增 open 1 条（D-114，责任 E6；E7、E11 受影响）；本步负责的 open 清零 0/0。既有 D-003、D-089 等按原责任步骤处理。
+- 阻断解除条件：—
+- 剩余差异：
+  - 共享门禁 `start` 以 `phase is IDLE`（controller 全局活动）为前置；Widgets 驱动映射/功放页按本页 presenter，别页运行时仍可点开始并由 facade 报忙碌；`confirming` 对所有 kind 发布，Quick 现状只对线损发布（D-114）。
+  - 校准来源、驱动模式（E2）、真实双端归档事实与页面级规则（E11）。
+  - `ControlAdapter.publish` 对 `status` 无类型守卫（E2/E4 可选强化）。
+- 证据位置：本行、`test_results/pg05/E1/record.md`、`unittest.log`、`unittest-fix.log`、`ui.log`、`contract-cases.txt`、`evidence.py`/`evidence.log`、`status.txt`、`diff.txt`、`review-package.md`；审查 `review-commands.txt`、`review-probe.log`、`review-ui.log`、`review-inc-unittest.log`、`review-inc-ui.log`、`review-inc-probe.log`。
+
 ## 偏差台账
+
 
 | 编号 | 步骤 | 现象 | 类别 | 严重度 | 阻断 | 状态 | 处置/理由 | 影响后续步骤 | 证据 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -1101,6 +1134,11 @@
 | D-111 | D7 | 审查发现 `tests/ui/test_scan_card.py:_scene` 仍从 `scan_card` 宿主取 `BACKDROP_MARGIN_X/Y`，且 `scan_card` 仍导入未使用的 `SCAN_CARD_HEADROOM`；审查包“外部消费者全部改指纯模块”不实 | 文档 | 低 | 否 | fixed | 已修：`_scene` 改从 `scan_card_metrics` 导入，宿主删除未使用绑定并把 docstring 引用改指纯模块；复跑 20 项 + 门禁 + `--layer ui`（1917 项）通过；增量复审确认仅 2 文件变化 | 无 | `test_results/pg05/D7/unittest-scan-card-fix.log`、`review-incremental-tokens.txt`、`review-incremental-tests.log` |
 | D-112 | D7 | `baseline.json` 的 `lazy: 2` 易与“保留的 D0 基线行”混淆 | 计划澄清 | 低 | 否 | closed | 接受：`lazy` 是 D7 新增的惰性导入登记表（清单核对项）；“基线清零”指 `BASELINE_ROWS`/`RUNTIME_BASELINE` 为空，已在审查包、`record.md` 与门禁用例说明中写明 | 无 | `test_results/pg05/D7/baseline.json`、`gate.log` |
 | D-113 | D7 | D7 日志原为 PowerShell UTF-16 重定向，中文乱码且未记录退出码（D-043 同类） | 文档 | 低 | 否 | fixed | 已修：新增 `run_utf8.py`，`gate/ui/integration/full/qml-release/launcher/evidence` 日志全部 UTF-8 直写、首行 `command:`、第二行 `exit=`；`unittest-scan-card-fix.log` 亦按同法重生成 | 无 | `test_results/pg05/D7/run_utf8.py`、`gate.log`、`ui.log`、`integration.log`、`full.log`、`qml-release.log` |
+| D-114 | E1 | 共享 `control_state`/`confirming` 与各端页面现状的映射未对齐：`start` 以 `phase is IDLE`（全局活动）为前置，而 Widgets 驱动映射/功放页按本页 presenter（别页运行时仍可点开始并由 facade 报忙碌）；`confirming` 对所有 kind 发布，Quick 现状只对线损；`own_run`/`terminal_as_idle` 组合未文档化 | 未授权决定 | 低 | 否 | open | 保留：E1 只定型契约，不承诺页面等价。验收：E6/E7 双端对照新增“别页运行中开始可用性与反馈”“确认期文案”“终态状态文案”场景并逐项一致，决定写入记录 | E6（E7、E11） | E1 行、`test_results/pg05/E1/record.md`、`review-package.md` 更正段 |
+| D-115 | E1 | E1 比对判定与 E11 同文，含模式切换/校准来源/归档事实，但 E1 无模式/校准状态；门禁用例只切换 `ready`/`stage_blocked`，`calibration_source` 两端硬编码为空，归档对照为同一 `_ArchivalProbe` 跑两遍 | 计划冲突 | 低 | 否 | fixed | 已修：对照成立范围缩为“适配器透明性与双端投影同源”，用例改名 `test_gate_input_changes_both_projections_identically`，审查包追加更正；模式/校准由 E2、真实双端归档由 E11 定型 | E2、E11 | `test_results/pg05/E1/review-package.md` 更正段、`tests/ui/test_measurement_session_adapter.py`、`contract-cases.txt` |
+| D-116 | E1 | 相位/状态边界证据不足：停止请求即时投影 `STOPPING` 未被区分；`PagePhase` 与 `MeasurementStatus` 的 IDLE/RUNNING/STOPPING 同名同值可比较相等 | 文档 | 低 | 否 | fixed | 已修：新增 `test_stop_request_does_not_optimistically_project_stopping` 与 `test_phase_and_status_are_not_interchangeable`；审查 5 组变异均被区分（`review-inc-probe.log`） | 无 | `tests/ui/test_measurement_page_session.py`、`review-inc-probe.log`、`review-inc-unittest.log` |
+| D-117 | E1 | `tests/test_presentation_boundaries.py` 的 `QT_FREE_PRESENTATION_MODULES` 两条登记在 E1 修改范围外 | 范围偏差 | 低 | 否 | closed | 接受：注册表条目属机械接入（§三.3），门禁未放宽且 `--layer ui` 1972 项通过 | 无 | `tests/test_presentation_boundaries.py`、`test_results/pg05/E1/ui.log` |
+| D-118 | E1 | E1 修改范围内四个文件（`quick/measurement_session.py` 与三个测量页）未产生 diff；校准来源对照两侧为空 | 计划澄清 | 低 | 否 | closed | 接受：§执行约定允许范围内文件复核后保持不变，页面接入从 E2/E6/E7 开始；校准来源 E2 第一次定型，E1 显式登记为空而非伪装通过 | E2、E6、E7 | E1 行、`test_results/pg05/E1/record.md` |
 
 
 约定：

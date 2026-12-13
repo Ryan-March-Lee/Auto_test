@@ -492,7 +492,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E1 定义页面会话状态与行为对照
 
-- [ ] 完成。预计一天。依赖 D7。
+- [x] 完成。预计一天。依赖 D7。
 - **变更类别**为新契约（共享 API / 状态机）。
 - **修改范围**为新增 `presentation/qt/measurement_page_session.py`、新增 `presentation/qt/quick/measurement_session_adapter.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/cable_loss_page.py`、`presentation/qt/driver_mapping_page.py`、`presentation/qt/amplifier_page.py`；新增 `tests/ui/test_measurement_page_session.py`、`tests/ui/test_measurement_session_adapter.py`。
 - **执行策略**为明确空闲、待确认、提交中、运行、待路径 2、停止及关闭状态，列出双端事件输入和可观察输出，先提供**最小状态对象**并在本步完成契约审查；同时确定三层边界：共享会话负责状态/事件，Quick 适配器负责 QML 属性，Widgets 与 Quick 视图只保留表格、读数、图表和弹窗绑定。

@@ -1,0 +1,468 @@
+"""双端测量页面会话的状态契约（PG-05 E1）。
+
+本模块定义 Widgets 页面与独立 QML 页面共用的**页面会话状态**：待确认、提交中、
+运行、待路径 2、停止与关闭。测量的业务状态仍由
+:mod:`presentation.qt.measurement_state` 的 ``MeasurementStatus`` /
+``MeasurementViewState`` 与 controller 唯一拥有；本模块只把 controller 的只读快照
+投影成页面可消费的相位、可用性与计数，**不新建第二套测量状态机**。
+
+三层边界（E1 定型，E2 起逐页接入）：
+
+1. 共享会话（本模块）：状态、事件、可观察输出与动作门禁。纯 Python，不导入 Qt，
+   不持有页面、控件、worker、端口或 QML 协议，也不需要页面实例即可构造。
+2. Quick 适配器（``presentation/qt/quick/measurement_session_adapter.py``）：把同一
+   快照映射成 QML 控件属性载荷（``ControlAdapter.publish`` 的参数）。
+3. 视图（Widgets 三个测量页与 Quick ``measurement_session.py``）：只保留表格、读数、
+   图表与弹窗绑定。页面专属输入（会话是否就绪、阶段门禁、驱动模式）由视图作为参数
+   传入，共享会话不了解页面专属 UI。
+
+事件输入（双端同一组，``SESSION_EVENT_INPUTS`` 给出名称与入口）：
+
+- controller 状态快照：``observe``；
+- 页面按下“开始”：``request_start``；
+- 接线确认返回（接受/取消）：``confirm_start``；
+- 启动提交结果（controller 是否接受）：``finish_submission``；
+- 停止请求：``request_stop``；
+- 路径 2 提示打开：``prompt_path2``；
+- 路径 2 确认返回：``confirm_path2``；
+- 取消待确认 / 取消路径 2 提示：``cancel_confirmation`` / ``cancel_path2``；
+- 页面关闭：``close``。
+
+可观察输出（``SESSION_OBSERVABLE_OUTPUTS`` 与 ``SESSION_CONTROL_OUTPUTS``）：
+
+- 相位 ``PagePhase``（``MeasurementStatus`` 的投影，不是第二种测量状态）；
+- controller ``status``、是否属于本页 ``own_run``、是否活动 ``is_active``；
+- 待确认 ``confirmation_pending``、待路径 2 ``path2_pending``、关闭 ``closed``；
+- 结果快照 ``result``（直接取 controller ``view_state.result``，不读文件）；
+- 计数 ``start_commits`` / ``stop_requests`` / ``path2_prompts``（双端对照的事实）；
+- 控制面 ``PageControlState``（``start`` / ``stop`` / ``load`` / ``status`` /
+  ``confirming``）与动作门禁 ``action_allowed``。
+
+相位优先级固定为：关闭 → 停止中 → 待确认 → 提交中 → 待路径 2（仅线损） → 运行 →
+空闲。观测到活动测量时，待确认立即失效（沿用页面既有行为）；完整的确认令牌、运行
+身份与请求比对规则在 E3 第一次定型。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+from types import MappingProxyType
+from typing import Any, Mapping
+
+from .measurement_controls import state_is_active
+from .measurement_state import (
+    MeasurementKind,
+    MeasurementResultReference,
+    MeasurementStatus,
+)
+
+#: 双端一致的页面会话事件输入：事件名 → 会话入口。
+SESSION_EVENT_INPUTS: Mapping[str, str] = MappingProxyType(
+    {
+        "controller_state": "observe",
+        "start_requested": "request_start",
+        "confirmation_result": "confirm_start",
+        "submission_result": "finish_submission",
+        "stop_requested": "request_stop",
+        "path2_prompt": "prompt_path2",
+        "path2_confirmation": "confirm_path2",
+        "confirmation_cancelled": "cancel_confirmation",
+        "path2_cancelled": "cancel_path2",
+        "page_closed": "close",
+    }
+)
+
+#: ``PageSessionSnapshot`` 对外可观察的字段名。
+SESSION_OBSERVABLE_OUTPUTS = (
+    "kind",
+    "phase",
+    "status",
+    "own_run",
+    "is_active",
+    "confirmation_pending",
+    "path2_pending",
+    "closed",
+    "result",
+    "start_commits",
+    "stop_requests",
+    "path2_prompts",
+)
+
+#: ``PageControlState`` 对外可观察的字段名（QML 控制面与 Widgets 按钮共用）。
+SESSION_CONTROL_OUTPUTS = ("start", "stop", "load", "status", "confirming")
+
+#: 页面动作名；与 ``MeasurementAction`` 的 start/stop 同值，load/diagram 不属于测量动作。
+PAGE_ACTIONS = ("start", "stop", "load", "diagram")
+
+
+class PagePhase(str, Enum):
+    """页面会话相位。
+
+    这是 ``MeasurementStatus`` 与页面编排标志（待确认、提交中、关闭、路径 2）的
+    **投影**，用于双端对照与视图渲染；测量的权威状态始终是 controller 发布的
+    ``MeasurementStatus``，本枚举不参与状态转换，也不被写回 controller。
+    """
+
+    IDLE = "idle"
+    CONFIRMING = "confirming"
+    SUBMITTING = "submitting"
+    RUNNING = "running"
+    WAITING_PATH2 = "waiting_path2"
+    STOPPING = "stopping"
+    CLOSED = "closed"
+
+
+@dataclass(frozen=True)
+class PageSessionSnapshot:
+    """一次页面会话的不可变快照；双端对照与视图都只读这个结构。"""
+
+    kind: MeasurementKind
+    phase: PagePhase
+    status: MeasurementStatus
+    own_run: bool
+    is_active: bool
+    confirmation_pending: bool
+    path2_pending: bool
+    closed: bool
+    result: MeasurementResultReference | None
+    start_commits: int
+    stop_requests: int
+    path2_prompts: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kind, MeasurementKind):
+            raise TypeError("kind 必须是 MeasurementKind")
+        if not isinstance(self.phase, PagePhase):
+            raise TypeError("phase 必须是 PagePhase")
+        if not isinstance(self.status, MeasurementStatus):
+            raise TypeError("status 必须是 MeasurementStatus")
+        for name in ("own_run", "is_active", "confirmation_pending",
+                     "path2_pending", "closed"):
+            if not isinstance(getattr(self, name), bool):
+                raise TypeError(f"{name} 必须是 bool")
+        if self.result is not None and not isinstance(
+            self.result, MeasurementResultReference
+        ):
+            raise TypeError("result 必须是 MeasurementResultReference 或 None")
+        for name in ("start_commits", "stop_requests", "path2_prompts"):
+            value = getattr(self, name)
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise TypeError(f"{name} 必须是 int")
+            if value < 0:
+                raise ValueError(f"{name} 不能为负")
+
+
+@dataclass(frozen=True)
+class PageControlState:
+    """页面控制面的可用性结论；只描述按钮与状态文案来源，不改变测量业务。"""
+
+    start: bool
+    stop: bool
+    load: bool
+    status: MeasurementStatus
+    confirming: bool
+
+    def __post_init__(self) -> None:
+        for name in ("start", "stop", "load", "confirming"):
+            if not isinstance(getattr(self, name), bool):
+                raise TypeError(f"{name} 必须是 bool")
+        if not isinstance(self.status, MeasurementStatus):
+            raise TypeError("status 必须是 MeasurementStatus")
+
+
+class MeasurementPageSession:
+    """Widgets 页面与 Quick 适配器共用的页面会话状态对象。
+
+    会话不持有 controller、worker、端口或页面：controller 状态由视图用
+    :meth:`observe` 送入。事件方法返回布尔结论表示“这次事件是否被会话接受”，
+    视图据此决定是否继续打开弹窗、提交 controller 或停止运行。
+    """
+
+    def __init__(self, kind: MeasurementKind) -> None:
+        if not isinstance(kind, MeasurementKind):
+            raise TypeError("kind 必须是 MeasurementKind")
+        self._kind = kind
+        self._observed_kind: MeasurementKind | None = None
+        self._status = MeasurementStatus.IDLE
+        self._is_active = False
+        self._result: MeasurementResultReference | None = None
+        self._confirmation_pending = False
+        self._submitting = False
+        self._path2_pending = False
+        self._closed = False
+        self._start_commits = 0
+        self._stop_requests = 0
+        self._path2_prompts = 0
+
+    # ---- 只读事实 ----
+
+    @property
+    def kind(self) -> MeasurementKind:
+        return self._kind
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def snapshot(self) -> PageSessionSnapshot:
+        """返回当前会话快照；调用方不得据快照反推或改写 controller 状态。"""
+        return PageSessionSnapshot(
+            kind=self._kind,
+            phase=self._phase(),
+            status=self._status,
+            own_run=self._observed_kind is None or self._observed_kind is self._kind,
+            is_active=self._is_active,
+            confirmation_pending=self._confirmation_pending,
+            path2_pending=self._path2_pending,
+            closed=self._closed,
+            result=self._result,
+            start_commits=self._start_commits,
+            stop_requests=self._stop_requests,
+            path2_prompts=self._path2_prompts,
+        )
+
+    def _phase(self) -> PagePhase:
+        if self._closed:
+            return PagePhase.CLOSED
+        if self._status is MeasurementStatus.STOPPING:
+            return PagePhase.STOPPING
+        if self._confirmation_pending:
+            return PagePhase.CONFIRMING
+        if self._submitting:
+            return PagePhase.SUBMITTING
+        if self._kind is MeasurementKind.CABLE_LOSS and (
+            self._status is MeasurementStatus.WAITING_FOR_CONTINUE
+        ):
+            return PagePhase.WAITING_PATH2
+        if self._is_active:
+            return PagePhase.RUNNING
+        return PagePhase.IDLE
+
+    # ---- 事件输入 ----
+
+    def observe(self, state: Any) -> None:
+        """接收 controller 的只读状态快照。
+
+        状态与活动判据沿用 :func:`presentation.qt.measurement_controls.state_is_active`
+        ，避免页面各自推导“进行中”。观测到活动测量时，已失效的待确认与路径 2 提示
+        立即清除，但已提交的运行事实保持不变。
+        """
+        kind = getattr(state, "kind", None)
+        if kind is not None and not isinstance(kind, MeasurementKind):
+            raise TypeError("state.kind 必须是 MeasurementKind 或 None")
+        status = getattr(state, "status", MeasurementStatus.IDLE)
+        if not isinstance(status, MeasurementStatus):
+            raise TypeError("state.status 必须是 MeasurementStatus")
+        active = state_is_active(state)
+        self._observed_kind = kind
+        self._status = status
+        self._is_active = active
+        view = getattr(state, "view_state", None)
+        self._result = getattr(view, "result", None)
+        if active and self._confirmation_pending:
+            self._confirmation_pending = False
+        if self._path2_pending and status is not MeasurementStatus.WAITING_FOR_CONTINUE:
+            self._path2_pending = False
+
+    def request_start(self) -> bool:
+        """页面按下“开始”：只有空闲且没有待确认/提交时才进入待确认。"""
+        if (
+            self._closed
+            or self._confirmation_pending
+            or self._submitting
+            or self._is_active
+        ):
+            return False
+        self._confirmation_pending = True
+        return True
+
+    def cancel_confirmation(self) -> bool:
+        """接线确认被取消或页面主动作废；没有待确认时是幂等 no-op。"""
+        if not self._confirmation_pending:
+            return False
+        self._confirmation_pending = False
+        return True
+
+    def confirm_start(self, accepted: bool) -> bool:
+        """接线确认返回。
+
+        接受后进入提交中并返回 ``True``（调用方应提交 controller）；取消或会话已关闭
+        时清掉待确认并返回 ``False``，不留下“已确认”外观。
+        """
+        if not isinstance(accepted, bool):
+            raise TypeError("accepted 必须是 bool")
+        if not self._confirmation_pending:
+            return False
+        self._confirmation_pending = False
+        if self._closed or not accepted:
+            return False
+        self._submitting = True
+        return True
+
+    def finish_submission(self, accepted: bool) -> bool:
+        """启动提交结果；只有提交中才计数，controller 接受才累计启动提交次数。"""
+        if not isinstance(accepted, bool):
+            raise TypeError("accepted 必须是 bool")
+        if not self._submitting:
+            return False
+        self._submitting = False
+        if accepted:
+            self._start_commits += 1
+        return accepted
+
+    def request_stop(self) -> bool:
+        """停止请求：只在运行态且不在停止中也未在弹窗流程时被接受。"""
+        if (
+            self._closed
+            or self._status
+            not in {
+                MeasurementStatus.PREPARING,
+                MeasurementStatus.RUNNING,
+                MeasurementStatus.WAITING_FOR_CONTINUE,
+            }
+            or self._confirmation_pending
+            or self._submitting
+        ):
+            return False
+        self._path2_pending = False
+        self._stop_requests += 1
+        return True
+
+    def prompt_path2(self) -> bool:
+        """线损第二步的路径 2 提示：只在线损等待继续时打开一次。"""
+        if (
+            self._closed
+            or self._kind is not MeasurementKind.CABLE_LOSS
+            or self._status is not MeasurementStatus.WAITING_FOR_CONTINUE
+            or self._confirmation_pending
+            or self._submitting
+            or self._path2_pending
+        ):
+            return False
+        self._path2_pending = True
+        self._path2_prompts += 1
+        return True
+
+    def confirm_path2(self, accepted: bool) -> bool:
+        """路径 2 确认返回；状态已离开“等待继续”或会话关闭时确认失效。"""
+        if not isinstance(accepted, bool):
+            raise TypeError("accepted 必须是 bool")
+        if not self._path2_pending:
+            return False
+        self._path2_pending = False
+        return bool(
+            accepted
+            and not self._closed
+            and self._status is MeasurementStatus.WAITING_FOR_CONTINUE
+        )
+
+    def cancel_path2(self) -> bool:
+        """作废路径 2 提示（换运行、换 worker 或页面失焦时由视图调用）。"""
+        if not self._path2_pending:
+            return False
+        self._path2_pending = False
+        return True
+
+    def close(self) -> None:
+        """页面关闭：清掉弹窗流程并固定为 ``CLOSED`` 相位；关闭不可逆。"""
+        self._closed = True
+        self._confirmation_pending = False
+        self._submitting = False
+        self._path2_pending = False
+
+
+def control_state(
+    snapshot: PageSessionSnapshot,
+    *,
+    start_enabled: bool,
+    stop_enabled: bool,
+    ready: bool = True,
+    stage_blocked: bool = False,
+    terminal_as_idle: bool = False,
+) -> PageControlState:
+    """把会话快照与页面专属输入合成为按钮可用性。
+
+    ``start_enabled`` / ``stop_enabled`` 来自既有
+    :class:`presentation.qt.measurement_controls.MeasurementControlPresenter`（本模块
+    不重复“当前是不是本页活动测量”的判据）；``ready`` 与 ``stage_blocked`` 是页面
+    会话事实（连接就绪、阶段开始门禁）。Widgets 页与 Quick 页的按钮组合不同，因此
+    只写会话状态，不写控件。
+    """
+    for name, value in (
+        ("start_enabled", start_enabled),
+        ("stop_enabled", stop_enabled),
+        ("ready", ready),
+        ("stage_blocked", stage_blocked),
+        ("terminal_as_idle", terminal_as_idle),
+    ):
+        if not isinstance(value, bool):
+            raise TypeError(f"{name} 必须是 bool")
+    if not isinstance(snapshot, PageSessionSnapshot):
+        raise TypeError("snapshot 必须是 PageSessionSnapshot")
+    idle = snapshot.phase is PagePhase.IDLE
+    status = snapshot.status
+    if terminal_as_idle and status.is_terminal:
+        status = MeasurementStatus.IDLE
+    return PageControlState(
+        start=bool(
+            not snapshot.closed and idle and start_enabled and ready
+            and not stage_blocked
+        ),
+        stop=bool(
+            not snapshot.closed and stop_enabled
+            and snapshot.status is not MeasurementStatus.STOPPING
+        ),
+        load=bool(not snapshot.closed and idle),
+        status=status,
+        confirming=snapshot.phase is PagePhase.CONFIRMING,
+    )
+
+
+def action_allowed(
+    snapshot: PageSessionSnapshot,
+    control: PageControlState,
+    action: str,
+    *,
+    stage_matches: bool = True,
+    dialog_blocked: bool = False,
+) -> bool:
+    """动作门禁：双端按下开始/停止/加载/连接图时是否应当处理。
+
+    动作名固定为 ``PAGE_ACTIONS``；未知动作按契约错误拒绝。``stage_matches`` 与
+    ``dialog_blocked`` 是页面专属输入（当前工作台阶段、是否有模态弹窗），共享会话
+    只把它们合成为同一结论。
+    """
+    if not isinstance(snapshot, PageSessionSnapshot):
+        raise TypeError("snapshot 必须是 PageSessionSnapshot")
+    if not isinstance(control, PageControlState):
+        raise TypeError("control 必须是 PageControlState")
+    if not isinstance(action, str):
+        raise TypeError("action 必须是字符串")
+    if not isinstance(stage_matches, bool) or not isinstance(dialog_blocked, bool):
+        raise TypeError("stage_matches/dialog_blocked 必须是 bool")
+    if action not in PAGE_ACTIONS:
+        raise ValueError(f"未知的页面动作: {action!r}")
+    if snapshot.closed or not stage_matches or dialog_blocked:
+        return False
+    if action == "start":
+        return control.start
+    if action == "stop":
+        return control.stop
+    if action == "load":
+        return control.load
+    return True
+
+
+__all__ = [
+    "PAGE_ACTIONS",
+    "SESSION_CONTROL_OUTPUTS",
+    "SESSION_EVENT_INPUTS",
+    "SESSION_OBSERVABLE_OUTPUTS",
+    "MeasurementPageSession",
+    "PageControlState",
+    "PagePhase",
+    "PageSessionSnapshot",
+    "action_allowed",
+    "control_state",
+]

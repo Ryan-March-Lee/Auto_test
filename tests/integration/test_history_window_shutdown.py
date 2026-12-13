@@ -21,11 +21,259 @@ from application.dto.run_history import ResultReportLocation, ResultReportState
 from application.ports.gui_data_service import LoadedResultDto
 from infrastructure.filesystem.paths import PathService
 from presentation.qt.main_window import MainWindow
+from presentation.qt.measurement_controller_contract import ControllerState
+from presentation.qt.measurement_start_facade import StartMeasurementRequest
+from presentation.qt.measurement_state import MeasurementKind, MeasurementStatus, MeasurementViewState
 from presentation.qt.quick.configuration_window import build_configuration_window
 from tests.support.background_task_controls import BlockingTaskControls
 from tests.support.gui_contract_doubles import fully_valid_gui_config
 from tests.support.qt_cleanup import destroy_qml_window, destroy_widgets, flush_deferred_deletes
 from tests.support.quick_stage_rail import wait_for_quick
+
+
+class Path2HandoffTests(unittest.TestCase):
+    """相同的可控等待点进入两套真实窗口，仅替换测量线程及其命令。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _window(self, quick):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        paths = PathService(Path(temporary.name))
+        paths.config_file.write_text(json.dumps(fully_valid_gui_config()), encoding="utf-8")
+        if quick:
+            engine, window, wizard = build_configuration_window(paths=paths, scanner_factory=lambda: None)
+            page = wizard.workspace.cable_loss_page
+            self.addCleanup(destroy_qml_window, window, engine, close=False)
+            self.addCleanup(wizard.workspace.release_sessions)
+        else:
+            window = MainWindow(paths=paths)
+            wizard = None
+            page = window.cable_loss_page
+            self.addCleanup(destroy_widgets, window)
+        window.show()
+        self.app.processEvents()
+        controller = page.controller
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(controller, "_worker", object()))
+        stack.enter_context(patch.object(controller, "_active_run_id", "original"))
+        stack.enter_context(patch.object(controller, "_state", ControllerState()))
+        stack.enter_context(patch.object(page, "_archival_run_id_provider", lambda: "original"))
+        stack.enter_context(patch.object(controller, "continue_cable_loss_stage2", return_value=True))
+        stack.enter_context(patch.object(controller, "stop", return_value=True))
+        return window, wizard, page
+
+    @staticmethod
+    def _pause(page):
+        kind = MeasurementKind.CABLE_LOSS
+        page.controller._set_state(kind, MeasurementViewState(kind, MeasurementStatus.WAITING_FOR_CONTINUE))
+        page.controller.signals.step_pause.emit("请重新接线")
+
+    @staticmethod
+    def _visible(wizard, page):
+        if wizard:
+            return wizard.workspace.wiring.dialogOpen
+        pending = page._pending_wiring
+        return pending is not None and pending.dialog.isVisible()
+
+    def _answer(self, wizard, page):
+        self.assertTrue(self._visible(wizard, page))
+        if wizard:
+            wiring = wizard.workspace.wiring
+            revision = wiring.revision
+            wiring.imageReady(revision, True)
+            return lambda accepted: wiring.finish(revision, accepted)
+        pending = page._pending_wiring
+        pending.dialog._adapter.setImageReady(True)
+        return lambda accepted: pending.dialog.accept() if accepted else pending.dialog.reject()
+
+    def test_foreign_pause_and_unready_acceptance_cannot_advance(self):
+        for quick in (False, True):
+            with self.subTest(quick=quick):
+                window, wizard, page = self._window(quick)
+                controller = page.controller
+                controller._active_run_id = "other"
+                self._pause(page)
+                self.assertFalse(self._visible(wizard, page))
+                self.assertEqual(page._page_session.snapshot().path2_prompts, 0)
+                controller._active_run_id = "original"
+                self._pause(page)
+                if quick:
+                    wiring = wizard.workspace.wiring
+                    wiring.imageReady(wiring.revision, False)
+                    wiring.finish(wiring.revision, True)
+                else:
+                    dialog = page._pending_wiring.dialog
+                    dialog._adapter.setImageReady(False)
+                    dialog.accept()
+                controller.continue_cable_loss_stage2.assert_not_called()
+                controller.stop.assert_not_called()
+                self.assertTrue(page._page_session.snapshot().path2_pending)
+                self._answer(wizard, page)(True)
+                controller.continue_cable_loss_stage2.assert_called_once_with()
+
+    def test_path2_answers_are_owned_by_the_original_wait(self):
+        for quick in (False, True):
+            window, wizard, page = self._window(quick)
+            controller = page.controller
+            proceed = controller.continue_cable_loss_stage2
+            for case, expected in (
+                ("accept", (1, 0)), ("reject", (0, 1)), ("failed", (1, 1)),
+                ("worker", (0, 0)), ("run", (0, 1)), ("active_run", (0, 0)),
+                ("terminal", (0, 0)), ("failed_after_swap", (1, 0)),
+            ):
+                with self.subTest(quick=quick, case=case):
+                    proceed.reset_mock()
+                    controller.stop.reset_mock()
+                    controller._worker = object()
+                    controller._active_run_id = "original"
+                    page._archival_run_id_provider = lambda: "original"
+                    self._pause(page)
+                    answer = self._answer(wizard, page)
+                    prompts = page._page_session.snapshot().path2_prompts
+                    self._pause(page)
+                    self.assertTrue(page._page_session.snapshot().path2_pending)
+                    self.assertEqual(page._page_session.snapshot().path2_prompts, prompts)
+                    if case == "worker":
+                        controller._worker = object()
+                    elif case == "run":
+                        page._archival_run_id_provider = lambda: "changed"
+                    elif case == "active_run":
+                        controller._active_run_id = "changed"
+                    elif case == "terminal":
+                        controller._set_state(controller.state.kind, controller.state.view_state.stop("结束"))
+
+                    def attempt():
+                        if case == "failed_after_swap":
+                            controller._worker = object()
+                        return case not in ("failed", "failed_after_swap")
+
+                    proceed.side_effect = attempt
+                    answer(case != "reject")
+                    answer(True)
+                    self.assertEqual((proceed.call_count, controller.stop.call_count), expected)
+                    self.assertFalse(self._visible(wizard, page))
+                    self.assertFalse(page._page_session.snapshot().path2_pending)
+
+    def test_synchronous_pause_replays_once_only_for_an_accepted_unchanged_run(self):
+        for quick in (False, True):
+            window, wizard, page = self._window(quick)
+            controller = page.controller
+            for case in ("reject", "swap", "accept"):
+                with self.subTest(quick=quick, case=case), ExitStack() as stack:
+                    controller._worker = None
+                    controller._state = ControllerState()
+                    controller.signals.state_changed.emit(controller.state)
+                    request = StartMeasurementRequest(MeasurementKind.CABLE_LOSS)
+                    if quick:
+                        context = wizard.coordinator.measurement_session
+                        stack.enter_context(patch.object(context, "measurement_session_ready", return_value=True))
+                        stack.enter_context(patch.object(page, "_preflight_start", return_value=request))
+                        stack.enter_context(patch.object(page, "_revalidate_start", return_value=request))
+                    else:
+                        stack.enter_context(patch.object(page._start_facade, "preflight", return_value=request))
+                    during_launch = []
+
+                    def launch():
+                        controller._worker = object()
+                        self._pause(page)
+                        self._pause(page)
+                        during_launch.append(self._visible(wizard, page))
+                        if case == "swap":
+                            controller._worker = object()
+                        return case != "reject"
+
+                    stack.enter_context(patch.object(
+                        page._start_facade, "prepare_confirmed", return_value=SimpleNamespace(launch=launch),
+                    ))
+                    before = page._page_session.snapshot()
+                    if quick:
+                        page.start()
+                    else:
+                        page.start_measurement()
+                    self._answer(wizard, page)(True)
+                    self.assertEqual(during_launch, [False])
+                    after = page._page_session.snapshot()
+                    self.assertEqual(after.start_commits - before.start_commits, int(case != "reject"))
+                    self.assertEqual(after.path2_prompts - before.path2_prompts, int(case == "accept"))
+                    self.assertEqual(self._visible(wizard, page), case == "accept")
+                    if case == "accept":
+                        self._answer(wizard, page)(True)
+                        controller.continue_cable_loss_stage2.assert_called_once_with()
+                    controller.stop.assert_not_called()
+
+    def test_exit_has_priority_and_cancel_restores_only_the_same_wait(self):
+        for quick in (False, True):
+            window, wizard, page = self._window(quick)
+            for case in ("arrives", "open", "replaced"):
+                with self.subTest(quick=quick, case=case):
+                    controller = page.controller
+                    controller.continue_cable_loss_stage2.reset_mock()
+                    controller._worker = object()
+                    old = None
+                    if case == "open":
+                        self._pause(page)
+                        old = self._answer(wizard, page)
+                    visible = []
+
+                    def during_exit():
+                        if old:
+                            old(True)
+                        else:
+                            self._pause(page)
+                        visible.append(self._visible(wizard, page))
+                        if case == "replaced":
+                            controller._worker = object()
+                        return False
+
+                    if quick:
+                        self.assertFalse(window.close())
+                        self.assertTrue(wizard.closeConfirmationOpen)
+                        during_exit()
+                        wizard.confirmClose(False)
+                    else:
+                        with patch.object(window, "_confirm_exit", side_effect=during_exit):
+                            self.assertFalse(window.close())
+                    self.assertEqual(visible, [False])
+                    controller.continue_cable_loss_stage2.assert_not_called()
+                    controller.stop.assert_not_called()
+                    self.assertEqual(self._visible(wizard, page), case != "replaced")
+                    if case != "replaced":
+                        if old:
+                            old(True)
+                            controller.continue_cable_loss_stage2.assert_not_called()
+                        self._answer(wizard, page)(True)
+                        controller.continue_cable_loss_stage2.assert_called_once_with()
+                    self.assertFalse(page._page_session.snapshot().path2_pending)
+
+    def test_approved_exit_discards_the_prompt_and_failed_shutdown_allows_a_new_wait(self):
+        for quick in (False, True):
+            with self.subTest(quick=quick):
+                window, wizard, page = self._window(quick)
+                controller = page.controller
+                self._pause(page)
+                old = self._answer(wizard, page)
+                with patch.object(controller, "shutdown", return_value=False) as shutdown:
+                    if quick:
+                        self.assertFalse(window.close())
+                        wizard.confirmClose(True)
+                    else:
+                        with patch.object(window, "_confirm_exit", return_value=True):
+                            self.assertFalse(window.close())
+                    shutdown.assert_called_once_with(timeout_ms=5000)
+                self.assertFalse(self._visible(wizard, page))
+                self.assertFalse(page._page_session.snapshot().path2_pending)
+                self.assertTrue(window.isVisible())
+                controller._worker = object()
+                self._pause(page)
+                old(True)
+                controller.continue_cable_loss_stage2.assert_not_called()
+                controller.stop.assert_not_called()
+                self._answer(wizard, page)(False)
+                controller.stop.assert_called_once_with()
 
 
 class HistoryWindowShutdownTests(unittest.TestCase):

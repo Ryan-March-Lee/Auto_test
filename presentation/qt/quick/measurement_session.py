@@ -37,6 +37,7 @@ from ..realtime_page import format_latest_number
 from ..plot_figure import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS, compression_target_bands
 from ..recovery_progress import RecoveryProgressWindow
 from ..stage_summary import frequency_headline
+from ..window_close import Path2Handoff
 from .measurement_controls_adapter import ControlAdapter
 from .measurement_session_adapter import QuickCalibrationSelectionAdapter
 from .plot import QuickPlot
@@ -224,18 +225,22 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
                 token.request, controller=token.controller
             )
             self._log_callback(f"{self._title}现场接线已确认")
-            started = self._launch(decision)
-            self._page_session.finish_submission(bool(started))
+            self._launch(decision)
         finally:
             self._submitting = False
             self.refresh_controls()
 
     def _launch(self, decision):
+        started = self._commit(decision.launch)
+        self._page_session.finish_submission(bool(started))
+        return started
+
+    def _commit(self, launch):
         # Only an explicit False is a rejection; the archive wrapper publishes the
         # acceptance before synchronous terminal events are replayed, so archival
         # status and the accepted run's snapshot stay in order.
         return self._page_session.commit_launch(
-            decision.launch,
+            launch,
             replace_results=self.clear_results,
             error_feedback=(self._on_error,),
             before_replay=lambda run: self._archival_try_start(
@@ -329,8 +334,12 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
 class CableLossSession(MeasurementSession):
     def __init__(self, workspace):
         super().__init__(workspace, MeasurementKind.CABLE_LOSS, "cable_loss_path1", "线损测量")
-        self._path2_worker = None
-        self._path2_run_id = None
+        self._path2 = Path2Handoff(
+            self._page_session, controller=lambda: self.controller, run_id=self._current_run_id,
+            show=self._show_path2, dismiss=workspace.wiring.invalidate,
+            proceed=lambda: self.controller.continue_cable_loss_stage2(),
+        )
+        workspace.wizard.closeConfirmationChanged.connect(self._close_confirmation_changed)
         self._points = CableLossProjection()
         self._plot = QuickPlot(self.kind.value, self, CABLE_LOSS_PANELS)
         self._selected_frequency = None
@@ -362,60 +371,44 @@ class CableLossSession(MeasurementSession):
     def load(self):
         self.workspace.choose_result("cable_loss")
 
-    def _waiting(self, worker):
-        state = self.controller.state
-        return (worker is not None and self.controller.current_worker is worker
-                and state.kind is self.kind and state.status is MeasurementStatus.WAITING_FOR_CONTINUE)
+    def bind_controller(self, controller):
+        if controller is not self.controller:
+            self._path2.cancel(stop_waiting=True)
+        super().bind_controller(controller)
+
+    def _launch(self, decision):
+        return self._commit(lambda: self._path2.launch(decision.launch))
 
     def _on_step_pause(self, message):
-        if self._page_session.defer_launch_event(self._on_step_pause, message):
-            return
-        worker = self.controller.current_worker
-        if self._path2_worker is not None or not self._waiting(worker) or self.workspace.closing:
-            return
+        if not self.workspace.closing:
+            self._path2.pause(message, self._prepare_path2)
+
+    def _prepare_path2(self, message):
         self._log_callback(message)
         self.flush_results()
-        self._path2_worker = worker
-        self._path2_run_id = self._current_run_id()
-        self.resume_path2()
+
+    def _close_confirmation_changed(self):
+        if self.workspace.wizard.closeConfirmationOpen:
+            self._path2.suspend()
 
     def resume_path2(self):
-        worker = self._path2_worker
-        if (worker is None or not self._waiting(worker) or self.workspace.closing
-                or self.workspace.wizard.closeConfirmationOpen or self.workspace.wiring.confirmation):
-            return
-        run_id = self._path2_run_id
-        if self._current_run_id() != run_id:
-            self.stop()
-            return
+        self._path2.resume()
+
+    def _show_path2(self, answer):
         self.workspace.wiring.invalidate()
         if not self.workspace.wiring.open(
             cable_loss_path2_diagram_type(self.workspace.coordinator.measurement_session.amplifier_driver_mode()),
             "确认线损路径 2 接线",
-            lambda accepted: self._confirm_path2(worker, run_id, accepted),
+            answer,
         ):
-            self.stop()
-
-    def _confirm_path2(self, worker, run_id, accepted):
-        if self._path2_worker is not worker:
-            return
-        self._path2_worker = None
-        if not self._waiting(worker):
-            return
-        if accepted and self._current_run_id() == run_id:
-            if not self.controller.continue_cable_loss_stage2() and self._waiting(worker):
-                self.controller.stop()
-        else:
-            self.controller.stop()
+            answer(False)
 
     def _state_changed(self, state):
-        if self._path2_worker is not None and not self._waiting(self._path2_worker):
-            self.workspace.wiring.invalidate()
-            self._path2_worker = None
+        self._path2.check_wait()
         super()._state_changed(state)
 
     def invalidate_wiring(self):
-        self._path2_worker = None
+        self._path2.shutdown()
         super().invalidate_wiring()
 
     def stop(self):
@@ -470,6 +463,7 @@ class CableLossSession(MeasurementSession):
         self._publish_result()
 
     def close(self):
+        self._path2.cancel(stop_waiting=True)
         self._result_timer.stop()
         super().close()
 

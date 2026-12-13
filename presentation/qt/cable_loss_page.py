@@ -57,15 +57,14 @@ from .stage_summary import (
 )
 from .status_panel import StatusSlot
 from .theme import MEASUREMENT_LEFT_PANEL_WIDTH
+from .window_close import Path2Handoff
 
 logger = logging.getLogger(__name__)
 
 @dataclass
 class _PendingWiring:
-    controller: Any
-    run_id: str | None
     token: Any = None
-    worker: Any = None
+    answer: Callable[[bool], None] | None = None
     dialog: QDialog | None = None
 
 
@@ -102,6 +101,11 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         self._connection_dialog_factory = connection_dialog_factory
         self._wiring_dialog_factory = wiring_dialog_factory
         self._page_session = MeasurementPageSession(MeasurementKind.CABLE_LOSS)
+        self.path2 = Path2Handoff(
+            self._page_session, controller=lambda: self.controller, run_id=self._current_run_id,
+            show=self._show_path2, dismiss=self._dismiss_wiring,
+            proceed=lambda: self.controller.continue_cable_loss_stage2(),
+        )
         self._pending_wiring: _PendingWiring | None = None
         self._submitting = False
         self._log_callback = log_callback or (lambda _message: None)
@@ -238,9 +242,7 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
                     controller=controller, run_id=run_id, request=checked
                 ):
                     return
-                pending = _PendingWiring(
-                    controller, run_id, token=self._page_session.confirmation_token
-                )
+                pending = _PendingWiring(token=self._page_session.confirmation_token)
                 self._open_wiring(pending, "cable_loss_path1")
             else:
                 checked.report(self._log_callback, self._error_callback)
@@ -257,21 +259,15 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         self._connection_dialog_factory(diagram_type, self).exec()
 
     def _on_step_pause(self, message: str) -> None:
-        self._log_callback(message)
-        controller = self.controller
-        worker = getattr(controller, "current_worker", None)
-        if self._closed or worker is None or not self._waiting_for_path2(controller):
-            return
-        if self._pending_wiring is not None:
-            return
-        self._flush_plot()
-        pending = _PendingWiring(controller, self._current_run_id(), worker=worker)
-        self._open_wiring(pending, cable_loss_path2_diagram_type(self._driver_mode_provider()))
+        self.path2.pause(message, self._prepare_path2)
 
-    @staticmethod
-    def _waiting_for_path2(controller: Any) -> bool:
-        state = controller.state
-        return state.kind is MeasurementKind.CABLE_LOSS and state.status is MeasurementStatus.WAITING_FOR_CONTINUE
+    def _prepare_path2(self, message: str) -> None:
+        self._log_callback(message)
+        self._flush_plot()
+
+    def _show_path2(self, answer: Callable[[bool], None]) -> None:
+        diagram = cable_loss_path2_diagram_type(self._driver_mode_provider())
+        self._open_wiring(_PendingWiring(answer=answer), diagram)
 
     def _open_wiring(self, pending: _PendingWiring, diagram_type: str) -> None:
         self._pending_wiring = pending
@@ -283,26 +279,27 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
             self._error_callback(f"无法打开接线确认: {error}")
             return
         pending.dialog = dialog
+        if self._pending_wiring is not pending:
+            dialog.deleteLater()
+            return
         dialog.finished.connect(lambda result: self._finish_wiring(pending, result))
         dialog.finished.connect(dialog.deleteLater)
         dialog.open()
 
     def invalidate_wiring(self, *, stop_waiting: bool = True) -> None:
-        pending, self._pending_wiring = self._pending_wiring, None
         self._page_session.cancel_confirmation()
+        if stop_waiting:
+            self.path2.cancel(stop_waiting=True)
+        else:
+            self.path2.shutdown()
+        self._dismiss_wiring()
+
+    def _dismiss_wiring(self) -> None:
+        pending, self._pending_wiring = self._pending_wiring, None
         if pending is not None:
             if pending.dialog is not None:
                 pending.dialog.reject()
-            if stop_waiting and self._still_waiting(pending):
-                pending.controller.stop()
             self._refresh_controls()
-
-    def _still_waiting(self, pending: _PendingWiring) -> bool:
-        return (
-            pending.worker is not None
-            and getattr(pending.controller, "current_worker", None) is pending.worker
-            and self._waiting_for_path2(pending.controller)
-        )
 
     def _finish_wiring(self, pending: _PendingWiring, result: int) -> None:
         if self._pending_wiring is not pending:
@@ -344,29 +341,16 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
                 token.request, controller=token.controller
             )
             self._log_callback("线损路径1现场接线已确认")
-            started = self._archival_try_start(
+            self._archival_try_start(
                 lambda: self._page_session.commit_launch(
-                    decision.launch,
+                    lambda: self.path2.launch(decision.launch),
                     replace_results=self.clear_results,
                     error_feedback=(self._on_error,),
                 ),
                 "线损测量未能启动，未开始测量",
             )
-            self._page_session.finish_submission(bool(started))
             return
-        controller = pending.controller
-        if self._closed or self.controller is not controller:
-            return
-        if self._archival_run_id_provider is not None and self._current_run_id() != pending.run_id:
-            if self._still_waiting(pending):
-                controller.stop()
-            return
-        if not self._still_waiting(pending):
-            return
-        if accepted:
-            controller.continue_cable_loss_stage2()
-        else:
-            controller.stop()
+        pending.answer(accepted)
 
     def _refresh_controls(self) -> None:
         controller = self.controller
@@ -393,20 +377,20 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
 
     def _on_state_changed(self, state: Any) -> None:
         self._page_session.observe(state)
+        self.path2.check_wait()
         pending = self._pending_wiring
-        if pending is not None:
-            if pending.token is not None and state.is_active:
-                self.invalidate_wiring()
-            elif pending.worker is not None and not self._waiting_for_path2(self.controller):
-                self.invalidate_wiring()
+        if pending is not None and pending.token is not None and state.is_active:
+            self.invalidate_wiring()
         self._refresh_controls()
         self._refresh_console()
 
     def on_activated(self) -> None:
         """回到本页时刷新运行事实：运行可能已在配置页重新连接。"""
         super().on_activated()
-        if (self._archival_run_id_provider is not None and self._pending_wiring is not None
-                and self._current_run_id() != self._pending_wiring.run_id):
+        self.path2.check_wait()
+        token = self._page_session.confirmation_token
+        if (self._archival_run_id_provider is not None and token is not None
+                and self._current_run_id() != token.run_id):
             self.invalidate_wiring()
         self._refresh_console()
 

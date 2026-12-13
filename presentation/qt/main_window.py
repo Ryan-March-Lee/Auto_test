@@ -52,7 +52,7 @@ from presentation.qt.theme import apply_theme, build_stylesheet
 from presentation.qt.visualization_page import VisualizationPage
 from presentation.qt.welcome_page import WelcomePage, apply_test_mode
 from presentation.qt.window_geometry import fit_window_to_screen
-from presentation.qt.window_close import CloseActions, WindowShutdown
+from presentation.qt.window_close import CloseActions, WindowShutdown, confirm_with_wiring
 from presentation.qt.workspace_binding import WorkspaceBinding
 from presentation.qt.workspace_state import mode_text
 
@@ -691,7 +691,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
     def _build_window_shutdown(self) -> WindowShutdown:
         invalidate_wiring = self.cable_loss_page.invalidate_wiring
         actions = CloseActions(
-            confirm=lambda: self._confirm_exit(),
+            confirm=lambda: confirm_with_wiring(self._confirm_exit, self.cable_loss_page.path2),
             invalidate_wiring=lambda: invalidate_wiring(stop_waiting=False),
             compensate_finalization=self._cancel_finalization_for_close,
             restore_configuration=self._restore_test_config_page,

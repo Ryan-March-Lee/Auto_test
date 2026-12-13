@@ -1126,6 +1126,16 @@
   - `reproof.py` 的“队列只在共享模块”检查不覆盖两个视图文件，正式证据以 `git grep _launch_events` 为准。
 - 证据位置：本行、`test_results/pg05/E4/record.md`、`review-package.md`、`status.txt`、`diff.txt`、`diffstat.txt`、`content-hashes.txt`、`unittest.log`、`integration.log`、`wizard-before.log`、`wizard-after.log`、`wizard-compare.txt`、`staging_cases.py`、`before.json`、`after.json`、`staging-cases.txt`、`grep-plan-checklist.txt`、`grep-launch-events.txt`、`grep-defer-calls.txt`、`grep-commit-calls.txt`、`reproof.py`、`reproof.txt`、`mutation.py`、`mutation.txt`、`review/staging-after-review-fixed.json`、`review/staging-before-review-fixed.json`、`review/unittest-review.log`、`review/reproof-review.txt`、`review/mutation-review.txt`、`review/architecture-gate-review.log`。
 
+### E5 · 统一线损路径 2 与退出确认交接
+- 状态：非阻断
+- 交付：`feat: E5 统一线损路径 2 与退出确认交接`（同次提交，代码 + 本记录 + 计划勾选；SHA 按提交主题在 `git log` 定位，不预填）
+- 基线与受审版本：基线 `db178727e4e9b56149603909e66b148856528582`；受审 6 文件（`window_close.py`、`cable_loss_page.py`、`quick/measurement_session.py`、`main_window.py`、两个接线测试模块），无新增/删除/暂存，内容摘要 `test_results/pg05/E5/content-hashes.txt`（审查前后一致）
+- 判据及反证：命令判定（计划联合命令 10 tests `OK`）、接线层门禁（`--layer integration` 退出码 0、419.9 s、28 模块）通过；比对判定双端 5 用例 × 2 端一致（`path2-cases.txt`）；清单核对只剩接线窗宿主 `_pending_wiring`，路径 2 身份单一份（`checklist.txt`）。L2 反证：基线工作树 `db178727` + 当前测试文件 27 子用例失败（`red-full.txt`），修复后同命令 `OK`；8 个内存变异 7 个被区分，`no_answer_handoff` 为已知盲区（D-138）。视觉：两端路径 2 接线窗改动前后逐字节相同
+- 台账变化：新增 D-133（范围偏差·授权落点调整）、D-134、D-135（未授权决定）、D-136（计划冲突·fixed）、D-138、D-139（文档·fixed）；解决无；D-131（E4 closed）的 E5 验收完成——Widgets 路径 2 现走同一暂存/重放（`test_synchronous_pause_replays_once_only_for_an_accepted_unchanged_run`）
+- 剩余事项：无跨步 open
+- 验证缺口：真实硬件等待点与真实模态对话框自动化未运行（未授权/不适用）；`no_answer_handoff` 机制判别留盲区
+- 本步证据：`test_results/pg05/E5/record.md`、`unittest.log`、`review-unittest.log`、`review-ui.log`、`integration.log`、`path2-cases.txt`、`checklist.txt`、`red-full.txt`、`mutation.txt`、`before-*.png`、`final-*.png`；审查回传（非阻断）
+
 ## 偏差台账
 
 
@@ -1261,6 +1271,13 @@
 | D-130 | E4 | `tests/ui/test_cable_loss_page.py` 新增 2 个页面级用例；计划只点名 `tests/ui/test_measurement_page_session.py` 的暂存/重放用例 | 范围偏差 | 低 | 否 | closed | 接受：纯测试增量，用于判据要求的同步终态只重放一次与拒绝错误送达的双端页面证据；未改断言口径或缩减覆盖 | 无 | 该测试文件、`unittest.log` |
 | D-131 | E4 | Widgets `_on_step_pause`（线损路径 2）未纳入本步暂存集合，Quick 既有暂存保留；双端暂存集合因路径 2 归属而不完全对称 | 计划冲突 | 低 | 否 | closed | 接受：计划将线损路径 2 与退出确认交给 E5，E4 只收敛启动提交事件面；`grep-defer-calls.txt` 显示路径 2 仍走原同步路径，未新增第二套编排 | E5（验收：E5 双端路径 2 对照包含该事件的暂存/重放一致） | 代码 diff、`grep-defer-calls.txt`、E4 行 |
 | D-132 | E4 | 审查发现 Widgets 行为探针用显示名“线缆1”（`CABLE_LABELS[0]`）作实时键，而 `CableLossProjection.store` 只认 `cable1`..`cable4`，`accepted_first_point` 等场景 `points=0`，首点对照为空 | 文档 | 低 | 否 | fixed | 已修：脚本改用 `domain.measurement.values._CABLE_FIELDS[0]`（运行时 `cable1`，不在证据脚本复制字面量、不触发单位边界门禁）；基线 worktree 与工作树重跑，首点/完成场景 `points=1`、`cable1 [[3.5],[2.0]]`，拒绝场景保留旧点且 `clear=0`；审查复跑主/基线输出分别与 `after.json`/`before.json` 完全相等，`test_architecture_dependencies` 76 项 OK | 无 | `staging_cases.py`、`before.json`、`after.json`、`staging-cases.txt`、`review/staging-after-review-fixed.json`、`review/staging-before-review-fixed.json`、`review/architecture-gate-review.log` |
+| D-133 | E5 | `presentation/qt/main_window.py` 2 行接入不在计划修改范围（应判授权落点调整，不是机械接入）：导入 `confirm_with_wiring`，`confirm` 回调经其暂缓/恢复路径 2 | 范围偏差 | 低 | 否 | closed | 接受：退出确认的注册点在 `_build_window_shutdown`，语义决策全部在 `window_close.py`；计划执行策略已授权“窗口把退出确认交给会话”且落点仍在 `presentation/qt`；按 §三 形态判定记为授权落点调整 | 无 | `diff.txt`、E5 行 |
+| D-134 | E5 | 新增公开符号 `Path2Handoff`、`confirm_with_wiring`（`window_close.__all__`）与私有身份记录 `_WaitingRun`；`Path2Handoff.launch` 把 `finish_submission` 从启动前移到启动命令返回后 | 未授权决定 | 低 | 否 | closed | 保留：计划只点名“共享待继续状态、worker/run 身份和取消收尾”，符号形状由实现决定；结算时机是 E1“只在提交结束后接受路径 2”与 E4“启动返回后立即重放”的共同要求，双端同一实现 | E6、E7（沿用同一交接，不复制） | 本行、`diff.txt`、`path2-cases.txt` |
+| D-135 | E5 | Widgets `step_pause` 日志改为只在“所属运行且会话接受”之后输出；非所属运行或已失效暂停不再写入状态面板日志行（Quick 既有行为） | 未授权决定 | 低 | 否 | closed | 保留：会话只消费所属运行的路径 2 事件，双端对齐；可见面仅状态面板日志行，无测试或交互依赖（173 UI + 接线门禁通过） | 无 | `diff.txt`、`review-ui.log` |
+| D-136 | E5 | 计划联合命令要求两模块同进程，而 `test_cable_loss_wait_cancellation` 先创建 `QCoreApplication`，使后续窗口用例无法创建 `QWidget`（`QApplication` 必须首建） | 计划冲突 | 低 | 否 | fixed | 已修：该模块改用离屏 `QApplication` 作测试宿主（`QT_QPA_PLATFORM=offscreen`），断言与线程收尾未改；联合命令 `OK` | 无 | `diff.txt`、`unittest.log` |
+| D-138 | E5 | 首版变异执行器 `exec` 内存模块时未注册 `sys.modules`，`@dataclass` 在加载期抛错，8 个变异全部“非零退出”，`mutation.txt` 误记为 8/8 | 文档 | 低 | 否 | fixed | 已修：注册模块后重跑，7 个变异被真实断言区分（双端均失败）；`no_answer_handoff` 如实记为未区分——真实宿主 `Wiring.finish` 的 revision 守卫与 Widgets `_pending_wiring` 守卫先丢弃重复确认，代际检查为冗余防线；不再声称 8/8 | 无 | `mutant_runner.py`、`mutation.txt`、`mutation-*.txt`、`mutation.log` |
+| D-139 | E5 | 首版红色证据 `red.log` 只含 5 个新用例中的 2 个（`Ran 2 tests`），且未记录旧实现出处，不能作为“同一用例集”对照 | 文档 | 低 | 否 | fixed | 已修：基线工作树 `db178727` + 当前测试文件重跑联合命令，10 用例 27 子用例失败（path2 答案 16、退出优先级 4、同步暂停暂存 5、跨运行/未就绪 2），来源与生成方式写入步骤记录；临时工作树已移除 | 无 | `red-full.txt` |
+
 
 
 约定：

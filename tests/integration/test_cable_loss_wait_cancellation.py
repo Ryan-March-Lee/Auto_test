@@ -1,6 +1,7 @@
 """线损路径 2 等待点的真实线程取消收尾契约。"""
 
 import json
+import os
 import tempfile
 import threading
 import time
@@ -8,7 +9,9 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QCoreApplication
+from PySide6.QtWidgets import QApplication
 
 from application.dto import CableLossMeasurementRequest
 from application.measurements import CableLossUseCase
@@ -160,7 +163,8 @@ def _use_case_factory(instrument, cleanup, recorder, frequencies, *, sleep_fn=No
 class CableLossWaitCancellationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.qt_app = QCoreApplication.instance() or QCoreApplication([])
+        # 同一进程后续的关窗用例需要 QWidget，不能先创建纯 QCoreApplication。
+        cls.qt_app = QApplication.instance() or QApplication([])
 
     def test_stop_during_simulation_settle_wakes_worker_without_reading(self):
         from application.measurements.timing import simulation_sleep_fn

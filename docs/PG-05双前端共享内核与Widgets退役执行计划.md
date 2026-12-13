@@ -548,7 +548,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E5 统一线损路径 2 与退出确认交接
 
-- [ ] 完成。预计一天。依赖 E4。
+- [x] 完成。预计一天。依赖 E4。
 - **变更类别**为实现替换（对外契约不变）——路径 2 状态已在 E1 定型，本步只迁移线损消费者。
 - **修改范围**为 `presentation/qt/cable_loss_page.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/window_close.py`、`presentation/qt/quick/WindowCloseHandler.qml`、`tests/integration/test_cable_loss_wait_cancellation.py`、`tests/integration/test_history_window_shutdown.py`。
 - **执行策略**为共享待继续状态、worker/run 身份和取消收尾，窗口将退出确认、取消退出和关闭事件交给会话。

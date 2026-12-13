@@ -8,10 +8,148 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import QObject, Signal, Slot
 
+from .measurement_page_session import MeasurementPageSession
+from .measurement_state import MeasurementKind, MeasurementStatus
 from .run_flow_state import RunFlowState
 
 
 _LOG = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _WaitingRun:
+    controller: object
+    worker: object
+    run_id: str | None
+
+    def matches(self, controller) -> bool:
+        return (
+            controller is self.controller
+            and self.worker is not None
+            and controller.current_worker is self.worker
+            and controller.state.kind is MeasurementKind.CABLE_LOSS
+            and controller.state.status is MeasurementStatus.WAITING_FOR_CONTINUE
+            and getattr(controller, "active_run_id", self.run_id) == self.run_id
+        )
+
+
+class Path2Handoff:
+    """用页面会话登记一次暂停。退出确认期间只撤下视图，保留原等待身份。"""
+
+    def __init__(
+        self, session: MeasurementPageSession, *, controller: Callable, run_id: Callable[[], str | None],
+        show: Callable[[Callable[[bool], None]], None], dismiss: Callable[[], None], proceed: Callable[[], bool],
+    ) -> None:
+        self._session = session
+        self._controller = controller
+        self._run_id = run_id
+        self._show = show
+        self._dismiss = dismiss
+        self._proceed = proceed
+        self._wait: _WaitingRun | None = None
+        self._answer = None
+        self._suspended = False
+
+    def launch(self, launch: Callable[[], bool]) -> bool:
+        # E4 在启动返回后立即重放，E1 只在提交结束后接受路径 2。
+        started = launch()
+        self._session.finish_submission(started is not False)
+        return started
+
+    def pause(self, message: str, prepare: Callable[[str], None]) -> None:
+        controller = self._controller()
+        if controller is None or self._session.closed:
+            return
+        wait = _WaitingRun(controller, getattr(controller, "current_worker", None), self._run_id())
+        if not wait.matches(controller):
+            return
+        # 在入队时捕获身份，不能在启动返回后把旧暂停解释成新 worker 的请求。
+        if not self._session.defer_launch_event(self._receive, wait, message, prepare):
+            self._receive(wait, message, prepare)
+
+    def _receive(self, wait, message, prepare):
+        if self._session.closed or not wait.matches(self._controller()):
+            return
+        if self._run_id() != wait.run_id:
+            self._stop_if_waiting(wait)
+            return
+        self.check_wait()
+        if self._wait is not None:
+            return
+        self._session.observe(wait.controller.state)
+        if not self._session.prompt_path2():
+            return
+        self._wait = wait
+        prepare(message)
+        self._present()
+
+    def check_wait(self) -> None:
+        wait = self._wait
+        if wait is not None and (not wait.matches(self._controller()) or self._run_id() != wait.run_id):
+            self.cancel(stop_waiting=True)
+
+    def _present(self) -> None:
+        self.check_wait()
+        if self._wait is None or self._suspended or self._answer is not None:
+            return
+
+        def answer(accepted):
+            # 每次恢复都绑定新回调，旧弹窗即使属于同一 worker 也不能消费它。
+            if self._answer is not answer:
+                return
+            wait, self._wait = self._wait, None
+            self._answer = None
+            confirmed = self._session.confirm_path2(accepted)
+            if not wait.matches(self._controller()):
+                return
+            if confirmed and self._run_id() == wait.run_id and self._proceed():
+                return
+            self._stop_if_waiting(wait)
+
+        self._answer = answer
+        self._show(answer)
+
+    def _stop_if_waiting(self, wait: _WaitingRun) -> None:
+        if wait.matches(self._controller()):
+            self._session.request_stop()
+            wait.controller.stop()
+
+    def _withdraw(self) -> None:
+        if self._answer is not None:
+            self._answer = None
+            self._dismiss()
+
+    def suspend(self) -> None:
+        self._suspended = True
+        self._withdraw()
+
+    def resume(self) -> None:
+        self._suspended = False
+        self._present()
+
+    def cancel(self, *, stop_waiting: bool) -> None:
+        wait, self._wait = self._wait, None
+        self._session.cancel_path2()
+        self._withdraw()
+        if wait is not None and stop_waiting:
+            self._stop_if_waiting(wait)
+
+    def shutdown(self) -> None:
+        # 停止交给 controller.shutdown。若关窗失败，下一次等待仍可显示。
+        self.cancel(stop_waiting=False)
+        self._suspended = False
+
+
+def confirm_with_wiring(confirm: Callable[[], bool], handoff: Path2Handoff) -> bool:
+    """Widgets 的模态询问会嵌套处理 worker 信号。取消或询问失败都要恢复。"""
+    approved = False
+    handoff.suspend()
+    try:
+        approved = confirm()
+        return approved
+    finally:
+        if not approved:
+            handoff.resume()
 
 
 @dataclass(frozen=True)
@@ -192,4 +330,4 @@ class WindowCloseBinding(QObject):
             self.closePermitted.emit()
 
 
-__all__ = ["CloseActions", "WindowCloseBinding", "WindowShutdown"]
+__all__ = ["CloseActions", "Path2Handoff", "WindowCloseBinding", "WindowShutdown", "confirm_with_wiring"]

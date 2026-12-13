@@ -15,7 +15,7 @@ from application.dto import CableLossMeasurementResult, MeasurementStatus
 from application.dto.measurement_results import measurement_result_from_document
 from application.ports.gui_data_service import LoadedResultDto
 from presentation.qt.history_view_model import HistoryViewModel
-from presentation.qt.quick.plot import QuickPlotWidget
+from presentation.qt.quick.plot_widget import QuickPlotWidget
 from presentation.qt.plot_figure import (
     ALL_PANELS,
     CABLE_LOSS_PANELS,

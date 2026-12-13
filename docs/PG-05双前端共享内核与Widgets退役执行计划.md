@@ -440,10 +440,10 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D5 分离 QuickPlot 与 QuickPlotWidget
 
-- [ ] 完成。预计一天。依赖 D0、D4。
+- [x] 完成。预计一天。依赖 D0、D4。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/quick/plot.py`、新增 `presentation/qt/quick/plot_widget.py`、`presentation/qt/main_window.py`、`presentation/qt/pages.py`、`presentation/qt/visualization_page.py`、`tests/ui/test_quick_plot.py`。
-- **执行策略**为保留 `QuickPlot`、`_AggPlot`、`FrameProvider`、`agg_image()` 的无宿主实现，将 `QuickPlotWidget` 迁到 `quick/plot_widget.py`；混合窗口与页面注册显式导入新宿主文件。
+- **执行策略**为保留 `QuickPlot`、`_AggPlot`、`FrameProvider` 的无宿主实现（`agg_image()` 已在 D3 迁至 `quick/agg_frame.py`，`quick/plot.py` 只保留同名导入绑定，D-081），将 `QuickPlotWidget` 迁到 `quick/plot_widget.py`；混合窗口与页面注册显式导入新宿主文件。
 - **技术决定**为独立窗口保留 image provider 归属、绘制节流与退出时定时器收尾；`quick/plot.py` 不再导入 `QuickHost`；QML 图像源名称不变。
 - **审查判据**为以下任一条不成立即判本步失败。
   - 命令判定：`& $python -m unittest tests.ui.test_quick_plot -v` 输出 `OK`；`& $python tools/run_tests.py --layer integration` 输出 `OK`。

@@ -11,7 +11,8 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from presentation.qt.quick.application_window import load_application_window
-from presentation.qt.quick.plot import QuickPlot, QuickPlotWidget
+from presentation.qt.quick.plot import QuickPlot
+from presentation.qt.quick.plot_widget import QuickPlotWidget
 from presentation.qt.plot_figure import CABLE_LOSS_PANELS, PlotTargetBand
 from presentation.qt.realtime_plot import RealTimePlotWidget
 from tests.support.qt_cleanup import destroy_widgets
@@ -216,3 +217,16 @@ ApplicationWindow {{
                     self.assertEqual(line.get_visible(), baseline.get_visible())
                     self.assertEqual(list(line.get_xdata()), list(baseline.get_xdata()))
                     self.assertEqual(list(line.get_ydata()), list(baseline.get_ydata()))
+
+    def test_widget_owns_image_provider_and_throttle_timer(self):
+        chart = QuickPlotWidget(panels=CABLE_LOSS_PANELS)
+        self.addCleanup(destroy_widgets, chart)
+        chart.resize(820, 540)
+        chart.show()
+        self.assertEqual(QuickPlotWidget.__module__, "presentation.qt.quick.plot_widget")
+        self.assertIs(chart.engine().imageProvider("plot"), chart._provider)
+        self.assertIs(chart._timer.parent(), chart)
+        self.assertTrue(chart._timer.isSingleShot())
+        self.assertEqual(chart._timer.interval(), 100)
+        chart.hide()
+        self.assertFalse(chart._timer.isActive())

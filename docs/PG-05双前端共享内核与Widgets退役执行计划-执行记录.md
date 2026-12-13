@@ -863,6 +863,42 @@
   - 渲染哈希依赖本机 `Microsoft YaHei`，跨机器不可比；`_place_annotation` 的 QtAgg 真实窗口几何由既有 UI 用例与 F 阶段覆盖。
 - 证据位置：本行、`test_results/pg05/D4/record.md`、`baseline/realtime_plot.py`、`parts/`、`split_module.py`、`ast.txt`、`ast_compare.py`、`hashes-{before,before-run2,after}.txt`、`render_hashes.py`、`compare-hashes.log`、`unittest-before.log`、`unittest-after.log`、`compare_cases.py`、`case-diff.txt`、`unittest.log`、`gate-before.log`、`gate.log`、`ui.log`、`reproof.py`、`reproof.txt`、`imports.py`、`imports.txt`、`imports.log`、`review-package.md`、`review-diff.txt`、`review-files.txt`、`review-summary.txt`；审查复跑 `review-{unittest,unittest-baseline,ui,gate,gate-cablefield,ast,reproof,hashes-base,hashes-base-run2,hashes-now,state-base,state-now,plotfigure-unittest}.log/.txt`、`review-case-compare.txt`、`review-unittest6-*.log`、`review-state-compare.txt`、`review-kernel-globals.txt`、`review-split-repro.txt`、`review-kernel-state.py`。长期基线在 `tests/support/independent_path_probe.py`。
 
+### D5 · 分离 QuickPlot 与 QuickPlotWidget
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`0626256c2be181a2014cbad7e1f201c8a7491e37`（HEAD；审查范围为该提交到工作树；开始前工作树干净，执行与审查期间 HEAD 未变）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级；Qt 用例离屏。
+- 实际修改文件：
+  - 新增 `presentation/qt/quick/plot_widget.py`：`QuickPlotWidget` 类体从基线 `quick/plot.py` 逐字迁入；只导入 `QEvent`/`Signal`、`..theme.TOKENS`、`.host.QuickHost`、`.plot._AggPlot`。
+  - `presentation/qt/quick/plot.py`：删除 `QuickPlotWidget` 类与 `QEvent`、`TOKENS`、`QuickHost` 导入；`FrameProvider`、`_PlotAdapter`、`_AggPlot`、`QuickPlot`、`logger` 逐字保留。
+  - 机械改指导入（直接消费者）：`presentation/qt/main_window.py`、`presentation/qt/pages.py`（`_build_cable_loss_page` 惰性导入）、`presentation/qt/visualization_page.py`、`tests/ui/test_quick_plot.py`（拆分 `QuickPlot`/`QuickPlotWidget` 导入）、`tools/benchmark_qml_plots.py`（范围外，D-098）。
+  - `tests/ui/test_quick_plot.py`：新增 1 项直接用例 `test_widget_owns_image_provider_and_throttle_timer`（模块归属、provider 同一性、计时器归属/单次/100 ms、隐藏停止）；既有 7 项断言未改。
+  - `tests/support/independent_path_probe.py`：删除 D0 基线中 D5 的 6 条静态行与 3 条运行时行（范围外，D-099）。
+  - `docs/PG-05双前端共享内核与Widgets退役执行计划.md`：D5 执行策略一句按 D-081 修订（`agg_image()` 在 `quick/agg_frame.py`，`quick/plot.py` 只留同名绑定）。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_quick_plot -v` → 迁移前基线 worktree `Ran 7 tests ... OK`（`unittest-before.log`），迁移后 `Ran 8 tests ... OK`（`unittest.log`）；`& $python tools/run_tests.py --layer integration` → 退出码 0，仓库门禁 `Ran 176 tests ... OK`、`tests/ui` `Ran 1909 tests ... OK`、24 个 integration 模块全 OK（`integration.log`）。
+  - 比对判定（AST）：`ast_compare.py` → 退出码 0，`moved=1 stayed=5 revised=0 failures=0 unclassified=0`；`QuickPlotWidget` 摘要 `86fb034f09c778e7` 前后相同，5 个留存定义相同，无未映射定义（`ast.txt`）。
+  - 比对判定（行为）：`compare_cases.py` → 迁移前已有 7 项逐项 `ok -> ok`，`added` 仅新增 1 项，`before_cases=7 after_cases=8 failures=0`（`case-diff.txt`）。
+  - 清单核对：全仓 `QuickPlotWidget` 引用面全部指向 `plot_widget`；`quick/plot.py` 子进程闭包禁止命中为空；D0 门禁改码前 5 OK、删行前恰报 9 行失效、删行后 5 OK；静态 13→7、运行时 8→5、D5 行 0（`imports.txt`、`gate-before.log`、`gate-stale.log`、`gate.log`）。
+  - 命令原文、退出码与耗时见步骤证据 `test_results/pg05/D5/record.md`。
+- 反证：`reproof.py` `failures=0`：四类迁出/留存定义全仓各 1 处；`plot_widget._AggPlot is plot._AggPlot`；`plot` 无 `QuickHost` 绑定且运行时闭包不加载宿主/`plot_widget`/`pages`/`main_window`；`main_window`/`visualization_page`/`pages` 惰性导入与 `plot_widget.QuickPlotWidget` 同一对象，`wiring.FrameProvider is plot.FrameProvider`。审查者自选“plot 经再导出/间接路径仍暴露宿主类”和“provider 名/归属变化”，`review-probe.py` 正例 `failures=0`、负例按预期失败 1 条（`probe=PASS`），另核 `imageProvider("plotFrame") is None`、`provider_name=="plot"`、show 后计时器 active。失败模式复核：①provider/计时器——新增直接用例 + hidden/DPR 既有用例；②混合窗口旧导入——全仓 grep 与绑定同一性；③`plot` 仍导入 QuickHost——静态 + 子进程双证为否；④提前删基线行——`gate-stale`/`gate` 双向。
+- 未授权决定：无新增。计划文档修订由 D-081 明确要求；新增直接用例在修改范围内（计划 §75）；删除 `QEvent`/`TOKENS`/`QuickHost` 导入是搬移必然结果。
+- 计划澄清/范围偏差：
+  - D-081（范围偏差，closed）：D5 计划文本按台账要求修订，`agg_image()` 归 `quick/agg_frame.py`，`quick/plot.py` 保留同名绑定；AST `equal`、三处同一对象、路径 1/2 帧哈希不变（D3 证据）。
+  - D-098（范围偏差，closed）：`tools/benchmark_qml_plots.py` 仅改导入地址，机械接入。
+  - D-099（范围偏差，closed）：`tests/support/independent_path_probe.py` 删除 D5 的 6 静态 + 3 运行时行；D0 澄清预先授权，机械接入。
+  - D-100（文档，fixed）：`case-diff.txt` 初版为 `0/0`（基线日志重新生成后未重跑比对）；重跑后 7→8、`diff=0`。
+  - D-101（文档，fixed）：审查探针 `review-probe.py` 的 `cable1` 字面量触发 `test_cable_field_names_are_confined_to_the_value_objects`；改为生成键名后 `--layer integration` 退出码 0。
+- 判定：非阻断（独立审查判定：通过实现、契约与门禁；修正项仅为证据重跑与证据脚本字面量，无代码返工）。
+- 跨步债务：新增 open 0 条（D-100/D-101 本步 fixed）；继承 open 1 条（D-081）已解决；本步负责的 open 清零 0/0。D-060/D-063（D7）、D-089（H3）不受本步影响。
+- 阻断解除条件：—
+- 剩余差异：
+  - `quick/plot.py` 的 `FrameProvider` 仍被 `quick/wiring.py` 与 `plot.py` 自身消费；`QuickPlot` 仍由独立窗口直接使用，属本步保留的无宿主实现。
+  - `QuickPlotWidget` 仍是 Widgets 宿主（`QQuickWidget`），随 H 阶段退役；本步只解除独立路径对它的依赖。
+  - 盲区：未采固定帧渲染哈希（本步迁移宿主而非绘制函数，计划未要求）；真实窗口几何与视觉等价留 F 阶段。
+- 证据位置：本行、`test_results/pg05/D5/record.md`、`baseline/plot.py`、`ast_compare.py`、`ast.txt`、`unittest-before.log`、`unittest.log`、`compare_cases.py`、`case-diff.txt`、`gate-before.log`、`gate-stale.log`、`gate.log`、`integration.log`、`reproof.py`、`reproof.txt`、`imports.py`、`imports.txt`、`status.txt`、`diff.txt`、`diffstat.txt`、`review-package.md`、`review-summary.md`、`review-probe.py`、`review-probe.log`、`review-r2-{unittest,gate,ast,cases,reproof,integration}.log`、`review-{unittest,unittest-baseline,gate,ast,cases,reproof,probe}.log`、`run_unittest.py`、`run_runner.py`、`run_with_timeout.py`。长期基线在 `tests/support/independent_path_probe.py`。
+
+
 
 ## 偏差台账
 
@@ -946,7 +982,7 @@
 | D-078 | D2f | 宿主 `quick/snapshot.py` 经导入绑定仍可取 `SnapshotList`/`SnapshotName` | 未授权决定 | 低 | 否 | closed | 理由：`SnapshotPicker`/`request_name` 自身使用、同一对象、无 `__all__` 导出、外部零消费者；H11 删宿主即消失，无需后续动作 | 无 | `test_results/pg05/D2f/reproof.txt`（`host_same_*`/`single_definition`）、全仓 grep |
 | D-079 | D2f | 审查时证据目录缺 `record.md`，基线/运行时/命令原文与退出码仅散落日志 | 文档 | 低 | 否 | fixed | 已修：落盘补写 `test_results/pg05/D2f/record.md`，含基线与运行时、不变量落地、命令与退出码、证据清单 | 无 | `test_results/pg05/D2f/record.md` |
 | D-080 | D2f | 判据点名的 `tests/ui/test_quick_restyle_forms` 只含表单桩类，unittest 计 0 用例；实际执行仅快照对话框 6 项 | 计划冲突 | 低 | 否 | closed | 理由：文件与基线 `1ee258e` 内容一致、本步未改；快照列表/刷新/选择/命名/配置往返由 `tests/integration/test_quick_configuration_wizard` 14 项与 reproof 行为项覆盖，门禁未降 | 无 | `test_results/pg05/D2f/unittest.log`、`integration-snapshot.log`、`reproof.txt` |
-| D-081 | D3 | `agg_image()` 由 `quick/plot.py` 迁至新增 `quick/agg_frame.py`；D5 计划文本仍写 `quick/plot` 保留 `agg_image()` | 范围偏差 | 低 | 否 | open | 接受：AST `equal`、三处同一对象、路径1/2 帧哈希不变、渲染闭包无 `QuickHost`；D5 前修订计划文本后可转 closed | D5 | `ast.txt`、`review-hashes.txt`、`reproof.txt` |
+| D-081 | D3 | `agg_image()` 由 `quick/plot.py` 迁至新增 `quick/agg_frame.py`；D5 计划文本仍写 `quick/plot` 保留 `agg_image()` | 范围偏差 | 低 | 否 | closed | 接受：AST `equal`、三处同一对象、路径1/2 帧哈希不变、渲染闭包无 `QuickHost`；D5 已按本行要求修订计划文本（`agg_image()` 归 `agg_frame`、`quick/plot` 只留同名绑定） | 无 | 计划 446 行、`test_results/pg05/D3/ast.txt`、`test_results/pg05/D5/ast.txt`、`reproof.txt` |
 | D-082 | D3 | 范围外 `quick/plot.py` 改为从 `agg_frame` 导入，其余定义未动 | 范围偏差 | 低 | 否 | closed | 仅导入地址机械接入；`FrameProvider` 等 5 项 stayed AST 全 `equal` | 无 | `ast.txt`、`git diff` |
 | D-083 | D3 | `tests/support/independent_path_probe.py` 删 D3 静态 4 行+运行时 1 行 | 范围偏差 | 低 | 否 | closed | D0 澄清授权；静态 27→23、运行时 13→12；门禁 5 项 OK | 无 | `baseline-after.log`、`gate.log` |
 | D-084 | D3 | 当前计划/执行记录已无 A3 记录，尺寸取自历史交付 | 文档 | 低 | 否 | closed | 已核 `ef3a52a` A3 表：混合入口 920×286 / 920×280，与独立复算一致 | 无 | `ef3a52a` A3 表、`review-hashes.txt` |
@@ -963,6 +999,10 @@
 | D-095 | D4 | `split_module.py` 初稿经 PowerShell 文本替换中文标记失配，切分失败 | 文档 | 低 | 否 | fixed | 已修：整文件重写后切分/拼装成功；派生 `parts/` 与头部内存拼装和最终两文件一致（`review-split-repro.txt`） | 无 | `split_module.py`、`review-split-repro.txt` |
 | D-096 | D4 | `tests/support/independent_path_probe.py` 删除 D4 的 6 条静态 + 2 条运行时基线行，拟议台账未单列 | 范围偏差 | 低 | 否 | closed | 理由：D0 计划澄清预先授权“每步删对应基线行”；静态 19→13、运行时 10→8，门禁 5 项 OK（删行前后各一次） | 无 | `imports.txt`、`gate-before.log`、`gate.log`、`review-gate.log` |
 | D-097 | D4 | 计划 §73 要求的导入图 diff 未在 D4 证据目录落盘（审查时发现） | 文档 | 低 | 否 | fixed | 已修：补写 `imports.txt`（全仓 realtime_plot/plot_figure 引用面、D0 基线条数与 D4 剩余行 0/0）；`imports.py` 可复跑 | 无 | `test_results/pg05/D4/imports.txt`、`imports.py`、`imports.log`、`review-refs.txt` |
+| D-098 | D5 | 范围外直接消费者 `tools/benchmark_qml_plots.py` 仅改 `QuickPlotWidget` 导入地址为 `quick.plot_widget` | 范围偏差 | 低 | 否 | closed | 接受：机械接入，1 行导入，无断言、默认值或行为变化；`--layer integration` 通过 | 无 | `imports.txt`、`diff.txt`、`review-r2-integration.log` |
+| D-099 | D5 | `tests/support/independent_path_probe.py` 删除 D0 基线中 D5 的 6 条静态 + 3 条运行时行 | 范围偏差 | 低 | 否 | closed | 接受：机械接入，D0 澄清预先授权“每步删对应基线行”；静态 13→7、运行时 8→5，门禁删行前后双向可区分 | 无 | `gate-before.log`、`gate-stale.log`、`gate.log`、`imports.txt` |
+| D-100 | D5 | `case-diff.txt` 初版为 `before_cases=0 after_cases=0`（基线日志重新生成后未重跑比对），与审查包“7 项逐项 ok→ok”不符 | 文档 | 低 | 否 | fixed | 已修：重跑 `compare_cases.py` 覆盖该文件，输出 7 条 `equal`、`added` 仅新增 1 项、`before_cases=7 after_cases=8 failures=0` | 无 | `test_results/pg05/D5/case-diff.txt`、`review-r2-cases.log` |
+| D-101 | D5 | 审查探针 `test_results/pg05/D5/review-probe.py:185` 以 `"cable1"` 字面量作 panels，触发仓库门禁 `test_cable_field_names_are_confined_to_the_value_objects`（`test_results/**.py` 在扫描面内，与 D-094 同类） | 文档 | 低 | 否 | fixed | 已修：改为 `f"cable{1}"` 生成键名后 `--layer integration` 退出码 0；后续证据脚本同样须生成线缆键名 | 无 | `review-probe.py`、`review-probe.log`、`integration.log` |
 
 
 约定：

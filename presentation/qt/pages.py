@@ -177,7 +177,7 @@ class PageDefinition:
 
 def _build_cable_loss_page(context: PageContext) -> Any:
     from .cable_loss_page import CableLossPage
-    from .quick.plot import QuickPlotWidget
+    from .quick.plot_widget import QuickPlotWidget
 
     page = CableLossPage(
         config_path_provider=context.config_path_provider,

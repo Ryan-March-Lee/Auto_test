@@ -218,46 +218,16 @@ BASELINE_ROWS: tuple[BaselineRow, ...] = (
         symbols=('ConnectionWorkerBinding',),
     ),
     BaselineRow(
-        "presentation.qt.quick.history_session",
-        "presentation.qt.quick.plot",
-        "D5",
-        symbols=('QuickPlot',),
-    ),
-    BaselineRow(
-        "presentation.qt.quick.host",
-        "PySide6.QtQuickWidgets",
-        "D5",
-        symbols=('QQuickWidget',),
-    ),
-    BaselineRow(
         "presentation.qt.quick.measurement_session",
         "presentation.qt.pages",
         "D6",
         symbols=('PageControllerBindingMixin',),
     ),
     BaselineRow(
-        "presentation.qt.quick.measurement_session",
-        "presentation.qt.quick.plot",
-        "D5",
-        symbols=('QuickPlot',),
-    ),
-    BaselineRow(
-        "presentation.qt.quick.plot",
-        "presentation.qt.quick.host",
-        "D5",
-        symbols=('QuickHost',),
-    ),
-    BaselineRow(
         "presentation.qt.quick.theme",
         "presentation.qt.scan_card",
         "D7",
         symbols=('BACKDROP_MARGIN_X', 'BACKDROP_MARGIN_Y', 'HOVER_DURATION', 'SCAN_CARD_HEADROOM'),
-    ),
-    BaselineRow(
-        "presentation.qt.quick.wiring",
-        "presentation.qt.quick.plot",
-        "D5",
-        symbols=('FrameProvider',),
     ),
     BaselineRow(
         "presentation.qt.quick.workspace",
@@ -277,25 +247,14 @@ BASELINE_ROWS: tuple[BaselineRow, ...] = (
         "D7",
         symbols=('QFileDialog', 'QWidget'),
     ),
-    BaselineRow(
-        "presentation.qt.pages",
-        "presentation.qt.quick.plot",
-        "D5",
-        kind="lazy",
-        call_condition="_build_cable_loss_page",
-        symbols=('QuickPlotWidget',),
-    ),
 )
 
 # 独立进程装配窗口后 ``sys.modules`` 里实际出现的宿主模块（含 Qt 绑定名）。
 # 与静态基线同一步骤删除：模块不再被独立路径加载时删掉该行。
 RUNTIME_BASELINE: tuple[RuntimeRow, ...] = (
-    RuntimeRow("PySide6.QtQuickWidgets", "D5"),
     RuntimeRow("PySide6.QtWidgets", "D7"),
     RuntimeRow("presentation.qt.connection_worker_binding", "D7"),
     RuntimeRow("presentation.qt.pages", "D6"),
-    RuntimeRow("presentation.qt.quick.host", "D5"),
-    RuntimeRow("presentation.qt.quick.plot", "D5"),
     RuntimeRow("presentation.qt.scan_card", "D7"),
     RuntimeRow("presentation.qt.stage_result_selection", "D7"),
 )

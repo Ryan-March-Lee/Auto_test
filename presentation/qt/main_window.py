@@ -37,7 +37,7 @@ from presentation.qt.history_view_model import HistoryViewModel
 from presentation.qt.measurement_stage import MEASUREMENT_STAGES
 from presentation.qt.measurement_workspace import MeasurementWorkspace
 from presentation.qt.pages import PageContext, build_pages
-from presentation.qt.quick.plot import QuickPlotWidget
+from presentation.qt.quick.plot_widget import QuickPlotWidget
 from presentation.qt.quick.stage_result_picker import StageResultPicker
 from presentation.qt.quick.stage_result_binding import (
     StageResultSelectionBinding,

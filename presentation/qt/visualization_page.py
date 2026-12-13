@@ -67,7 +67,7 @@ from .plot_figure import (
     PlotTargetBand,
     compression_target_bands,
 )
-from .quick.plot import QuickPlotWidget
+from .quick.plot_widget import QuickPlotWidget
 from .quick.history_actions import QuickHistoryActions
 from .theme import MEASUREMENT_LEFT_PANEL_WIDTH
 

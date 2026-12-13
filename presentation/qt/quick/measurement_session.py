@@ -58,7 +58,6 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         self._page_session = MeasurementPageSession(kind)
         self._start_pending = False
         self._submitting = False
-        self._launch_events = None
         self._controls = ControlAdapter(self, {})
         self._controls.action_requested.connect(self._act)
         self._presenter = MeasurementControlPresenter(kind, (MeasurementAction.START, MeasurementAction.STOP))
@@ -232,36 +231,17 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
             self.refresh_controls()
 
     def _launch(self, decision):
-        # Publish acceptance before replaying events emitted inside worker.start().
-        self._launch_events = []
-
-        def start():
-            started = decision.launch()
-            if started:
-                self.clear_results()
-            else:
-                self._replay_launch_events(accepted=False)
-            return started
-
-        try:
-            started = self._archival_try_start(start, f"{self._title}未能启动")
-            if started:
-                self._replay_launch_events(accepted=True)
-            return started
-        finally:
-            self._launch_events = None
-
-    def _replay_launch_events(self, *, accepted):
-        events, self._launch_events = self._launch_events, None
-        for receive, args in events:
-            if accepted or receive == self._on_error:
-                receive(*args)
-
-    def _defer_launch_event(self, receive, *args):
-        if self._launch_events is None:
-            return False
-        self._launch_events.append((receive, args))
-        return True
+        # Only an explicit False is a rejection; the archive wrapper publishes the
+        # acceptance before synchronous terminal events are replayed, so archival
+        # status and the accepted run's snapshot stay in order.
+        return self._page_session.commit_launch(
+            decision.launch,
+            replace_results=self.clear_results,
+            error_feedback=(self._on_error,),
+            before_replay=lambda run: self._archival_try_start(
+                run, f"{self._title}未能启动"
+            ),
+        )
 
     def invalidate_wiring(self):
         self._start_pending = False
@@ -305,7 +285,7 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         self.controller.stop()
 
     def _on_error(self, message):
-        if self._defer_launch_event(self._on_error, message):
+        if self._page_session.defer_launch_event(self._on_error, message):
             return
         if self.controller.state.kind is self.kind:
             self.flush_results()
@@ -313,25 +293,25 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
             self._error_callback(message)
 
     def _on_stopped(self, reason):
-        if self._defer_launch_event(self._on_stopped, reason):
+        if self._page_session.defer_launch_event(self._on_stopped, reason):
             return
         if self.controller.state.kind is self.kind:
             self.flush_results()
             self._archival_test_stopped(reason, self._partial_result_path())
 
     def _on_finished(self):
-        if self._defer_launch_event(self._on_finished):
+        if self._page_session.defer_launch_event(self._on_finished):
             return
         if self.controller.state.kind is self.kind:
             self.flush_results()
             self._archival_test_finished()
 
     def _on_archival_progress(self, value):
-        if self.controller.state.kind is self.kind and not self._defer_launch_event(self._on_archival_progress, value):
+        if self.controller.state.kind is self.kind and not self._page_session.defer_launch_event(self._on_archival_progress, value):
             super()._on_archival_progress(value)
 
     def show_archival(self, outcome):
-        if getattr(outcome, "stage", None) == self.key and not self._defer_launch_event(self.show_archival, outcome):
+        if getattr(outcome, "stage", None) == self.key and not self._page_session.defer_launch_event(self.show_archival, outcome):
             super().show_archival(outcome)
 
     def flush_results(self):
@@ -388,7 +368,7 @@ class CableLossSession(MeasurementSession):
                 and state.kind is self.kind and state.status is MeasurementStatus.WAITING_FOR_CONTINUE)
 
     def _on_step_pause(self, message):
-        if self._defer_launch_event(self._on_step_pause, message):
+        if self._page_session.defer_launch_event(self._on_step_pause, message):
             return
         worker = self.controller.current_worker
         if self._path2_worker is not None or not self._waiting(worker) or self.workspace.closing:
@@ -444,7 +424,7 @@ class CableLossSession(MeasurementSession):
         super().stop()
 
     def _receive_point(self, data):
-        if self._defer_launch_event(self._receive_point, data):
+        if self._page_session.defer_launch_event(self._receive_point, data):
             return
         if self.controller.state.kind is self.kind and self._points.store(data):
             self._latest_frequency = normalize_frequency(data["frequency"])
@@ -454,7 +434,7 @@ class CableLossSession(MeasurementSession):
     def _receive_result(self, reference):
         if reference.kind is not self.kind:
             return
-        if self._defer_launch_event(self._receive_result, reference):
+        if self._page_session.defer_launch_event(self._receive_result, reference):
             return
         rows = cable_loss_rows(reference.value)
         if rows is None:
@@ -577,7 +557,7 @@ class CalibratedSession(MeasurementSession):
         self._connect_signal(controller.signals.result, self._receive_result)
 
     def _receive_point(self, data):
-        if self._defer_launch_event(self._receive_point, data):
+        if self._page_session.defer_launch_event(self._receive_point, data):
             return
         if isinstance(data, Mapping) and self.controller.state.kind is self.kind and self._buffer.store(data):
             self.workspace.coordinator.store_realtime_data(dict(data))
@@ -588,7 +568,7 @@ class CalibratedSession(MeasurementSession):
     def _receive_result(self, reference):
         if reference.kind is not self.kind:
             return
-        if self._defer_launch_event(self._receive_result, reference):
+        if self._page_session.defer_launch_event(self._receive_result, reference):
             return
         value = reference.value
         if not isinstance(value, self.result_type):
@@ -776,7 +756,7 @@ class AmplifierSession(CalibratedSession):
             self._connect_signal(recovery, self._on_recovery_progress)
 
     def _on_recovery_progress(self, event):
-        if not self._closed and not self._defer_launch_event(self._on_recovery_progress, event):
+        if not self._closed and not self._page_session.defer_launch_event(self._on_recovery_progress, event):
             self._recovery.receive(event, self.controller.state)
 
     def _state_changed(self, state):

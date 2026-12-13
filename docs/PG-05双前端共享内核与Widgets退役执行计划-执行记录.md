@@ -1092,6 +1092,40 @@
   - `ui.log` 生成于 D-127 修复前；修复所在模块已复跑 91 项并由增量复审接受。
 - 证据位置：本行、`test_results/pg05/E3/record.md`、`review-package.md`、`review-followup.md`、`status.txt`、`diff.txt`、`content-hashes.txt`、`confirmation-grep.txt`、`token-refs.txt`、`unittest.log`、`ui.log`、`integration.log`、`token_matrix.py`、`token-matrix.txt`、`mutation.py`、`mutation.txt`、`targeted-probe.txt`、`run_utf8.py`、`snapshot.py`、审查 `review-*`/`review-followup-*`。
 
+### E4 · 统一启动提交与同步事件暂存
+
+- 步骤类别：新契约（共享 API / 状态机）——提交与事件暂存协议在本步第一次定型并完成审查。
+- 基线 commit：`ac4f1ba287a9186451d31090b123103b89cf018b`（E3 提交，HEAD；审查范围为该提交到工作树）；开始前 `git status --porcelain=v1 -uall` 为空，执行与审查期间 HEAD 未变，五个受审文件 SHA-256 在审查前后一致。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18、PySide6 6.11.2；依赖按 `requirements.lock.txt`，未安装或升级；Qt 用例离屏（`QT_QPA_PLATFORM=offscreen`）。提示词系统 `C:\Users\dell\.config\opencode\prompt-system` HEAD `6cd66c6`，工作树干净。
+- 实际修改文件：
+  - `presentation/qt/measurement_page_session.py`：新增 `defer_launch_event(receive, *args)`（无进行中的提交返回 `False`，否则暂存并返回 `True`）、`commit_launch(launch, *, replace_results, error_feedback=(), before_replay=None)`（仅显式 `False` 算拒绝；接受时先 `replace_results()` 一次再按原顺序重放全部事件，拒绝时保留显示、只重放 `error_feedback` 处理器）与 `_replay_launch_events(*, accepted)`（先置空队列再逐条消费，重放期间不二次暂存；重入抛 `RuntimeError`，异常路径清空暂存）；可选 `before_replay(run)` 钩子把启动命令包进归档门面，使“已接受启动”的归档事实先于同步终态重放；模块 docstring 增补 E4 协议段。仍为纯 Python，不导入 Qt。
+  - `presentation/qt/quick/measurement_session.py`：`_launch(decision)` 改为共享 `commit_launch`（`replace_results=clear_results`、`error_feedback=(_on_error,)`、`before_replay=lambda run: _archival_try_start(run, …)`）；删除类内 `_launch_events`、`_replay_launch_events`、`_defer_launch_event`；11 处事件入口改调共享会话 `defer_launch_event`（机械替换，事件处理体未改）。
+  - `presentation/qt/cable_loss_page.py`：删除 `_launch_events` 字段与 `_launch_replacing_results`；`_submit_wiring` 启动分支改为在 `_archival_try_start` 内调共享 `commit_launch`；`update_realtime`/`show_result`/`_on_error`/`_on_stopped`/`_on_finished`/`_on_archival_progress`/`show_archival` 七个入口先调 `defer_launch_event`（`_on_archival_progress` 为对齐 Quick 既有事件集，Widgets 同步启动期 `_archival_pending=False` 时无可观察行为）；`_on_step_pause`（路径 2）保持同步路径，按计划归 E5。
+  - `tests/ui/test_measurement_page_session.py`：新增 `LaunchCommitTests` 12 项（无提交不暂存、接受后替换→按序重放、拒绝保留+只送错误反馈、仅显式 `False` 拒绝、只消费一次、重放期间不二次暂存、`before_replay` 顺序、拒绝错误先于归档收口、异常清空、不可重入、绑定方法相等匹配、参数类型校验）。
+  - `tests/ui/test_cable_loss_page.py`：新增 2 个页面级用例（接受时同步首点/完成只重放一次；拒绝时同步错误仍送达、旧结果与来源保留）。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_measurement_page_session tests.ui.test_cable_loss_page -v` → 退出码 0，`Ran 105 tests ... OK`（`unittest.log`；审查独立复跑 `review/unittest-review.log`）。
+  - 分层门禁：`& $python tools/run_tests.py --layer integration` → 退出码 0（432.4s，`PYTHONIOENCODING=utf-8`）：编译检查、依赖锁与仓库门禁通过，`tests/ui` 2031 项 OK，27 个接线模块逐模块 OK，`test_independent_configuration_wizard` 54 项 OK（`integration.log`；执行者运行，审查者核证复用）。
+  - 比对判定（Quick）：基线 worktree（`ac4f1ba`）与工作树以同一 verbose 命令运行 `tests.integration.test_independent_configuration_wizard`，54 个用例结果行逐行一致，全文只有耗时/路径/时间戳/运行目录差异（`wizard-before.log`、`wizard-after.log`、`wizard-compare.txt`）；`test_inline_launch_events_keep_terminal_archival_status_and_rejected_results` 单测覆盖 completed/stopped/failed/rejected 四个内联结果。Quick 覆盖来自该接线用例，不存在“Quick 无行为证据”的缺口。
+  - 比对判定（Widgets）：同一探针脚本 `staging_cases.py` 在基线 worktree 与工作树各跑 7 场景（`before.json`/`after.json`）；审查发现首版用显示名“线缆1”（`CABLE_LABELS[0]`）作实时键导致首点场景空对照，已改用 `domain.measurement.values._CABLE_FIELDS[0]`（`cable1`）重跑（D-132）：接受后 `points=1`、`cable1 [[3.5],[2.0]]`、`plot_clear_calls=1`，拒绝保留 `points=1`、`cable1 [[2.4],[1.0]]`、`plot_clear_calls=0`。7 场景中 5 个全字段一致；`accepted_error`、`accepted_stopped` 仅日志行序不同（其余字段与归档摘要全同，D-129）。审查者以同一脚本在主/基线 worktree 复跑，输出与 `after.json`/`before.json` 完全相等（`review/staging-after-review-fixed.json`、`staging-before-review-fixed.json`）。
+  - 清单核对：`git grep -n "_defer_launch_event\|_replay_launch_events\|_launch_replacing_results" -- presentation/qt` → `_defer_launch_event`/`_launch_replacing_results` 零命中；`_replay_launch_events` 仅 `measurement_page_session.py`（定义 1 + 调用 2）；`git grep -n "_launch_events" -- presentation tests` 仅共享模块（另有测试方法名含 `launch_events`，非字段）；两个视图各只调 `commit_launch`（`grep-plan-checklist.txt`、`grep-launch-events.txt`、`grep-defer-calls.txt`、`grep-commit-calls.txt`）。
+- 反证：
+  - L1（单一实现）：`reproof.py` 16/16 通过——三个协议名各只有一处定义且在共享模块；队列字段只在共享模块；旧名清零；双端只调共享 `commit_launch`；重放只由共享模块调用；共享模块子进程导入 `PySide6` 为零；线损页实例无自有队列（`reproof.txt`）。其中“队列归属”检查排除了两个视图文件，结论以 `git grep _launch_events` 为正式证据。
+  - L2（6 个错误实现）：`mutation.py` 基线 12 用例全过，6 个变异全部被区分——拒绝仍全量重放、丢弃错误反馈、先重放后替换、重放后不停止暂存、拒绝也替换结果、用真值判断拒绝（`mutation.txt`；审查复跑 `review/mutation-review.txt`）。
+  - 失败模式复核：①重放导致首点/终态重复——队列先消费再重放、`test_staged_events_are_replayed_once_only` 与 `never_stop_staging` 变异区分；Widgets 首点/完成场景 `points=1`、页面级同频点合并会掩盖重复，由会话精确顺序用例兜底。②拒绝清空或丢错误——拒绝不调用 `replace_results`，只重放错误反馈；页面用例与 `rejected_error`/`rejected_first_point` 探针确认旧结果、来源保留且错误送达。
+- 未授权决定：D-128（共享公开面 `commit_launch`/`defer_launch_event`/`_replay_launch_events` 与“仅显式 `False` 拒绝”的口径由本步定型；Quick 原为真值判断，生产 `MeasurementStartDecision.launch` 与 `_archival_try_start` 均以 `bool`/`is False` 判定）。
+- 计划澄清/范围偏差：D-129（计划冲突：Widgets 同步终态暂存后日志行序互换，测量状态/曲线/来源/归档摘要全同）、D-130（范围偏差：页面级 2 用例）、D-131（计划冲突：Widgets 路径 2 事件按计划归 E5）、D-132（文档，fixed：探针实时键修正）。
+- 判定：非阻断（首轮审查非阻断，阻断项 0；D-132 为证据缺陷，已按审查验收修复并增量复核「非阻断」；无代码返工）。
+- 跨步债务：新增 open 0 条；本步负责的 open 清零 0/0；继承 D-114（责任 E6，E7/E11 受影响）保持 open，按原记录处理。
+- 阻断解除条件：—
+- 剩余差异：
+  - `accepted_error`/`accepted_stopped` 的 Widgets 归档日志行序由“终态→清空旧结果”变为“清空→终态”（D-129，已接受；仅日志行序）。
+  - Widgets `_on_step_pause`（路径 2）未纳入本步暂存，与 Quick 既有暂存不完全对称；计划把路径 2 与退出确认交给 E5（D-131）。
+  - `accepted_archival_progress` 在 Widgets 同步启动期 `_archival_pending=False`，暂存后重放也被既有规则忽略，探针无法观察其行为（既有实现行为，非本步引入）。
+  - Quick 无会话独立单测，行为由 `test_independent_configuration_wizard` 与共享协议用例覆盖；`integration.log` 由执行者运行、审查者核证复用（未复跑）。
+  - `reproof.py` 的“队列只在共享模块”检查不覆盖两个视图文件，正式证据以 `git grep _launch_events` 为准。
+- 证据位置：本行、`test_results/pg05/E4/record.md`、`review-package.md`、`status.txt`、`diff.txt`、`diffstat.txt`、`content-hashes.txt`、`unittest.log`、`integration.log`、`wizard-before.log`、`wizard-after.log`、`wizard-compare.txt`、`staging_cases.py`、`before.json`、`after.json`、`staging-cases.txt`、`grep-plan-checklist.txt`、`grep-launch-events.txt`、`grep-defer-calls.txt`、`grep-commit-calls.txt`、`reproof.py`、`reproof.txt`、`mutation.py`、`mutation.txt`、`review/staging-after-review-fixed.json`、`review/staging-before-review-fixed.json`、`review/unittest-review.log`、`review/reproof-review.txt`、`review/mutation-review.txt`、`review/architecture-gate-review.log`。
+
 ## 偏差台账
 
 
@@ -1222,6 +1256,11 @@
 | D-125 | E3 | `request_start` 新增 `controller`/`run_id`/`request` 身份参数，`confirm_start` 新增 `token`/`controller`/`run_id`/`revalidate`；不带身份的纯状态调用保留（E1 状态机用例形态） | 未授权决定 | 低 | 否 | closed | 理由：计划授权本步定型确认令牌；两端生产视图均携带身份，纯状态路径只服务状态机用例（无身份比对的盲区已在 E3 剩余差异登记）；审查判为授权落点 | 无 | 本文件 E3 行、`test_results/pg05/E3/token-refs.txt`、`unittest.log` |
 | D-126 | E3 | 视图接入形状：Widgets `_PendingWiring.request`→`token`、`_on_state_changed` 增 `observe`、`confirming` 改读共享快照；Quick `_confirm_start(accepted)`、`_revalidate_start`、`close` 同步关闭会话；Quick `confirming` 去掉“仅线损”的 kind 限制 | 未授权决定 | 低 | 否 | closed | 理由：均在计划声明的视图文件内、为最小接入；视图旧身份比较清零（`token-refs.txt`）；`--layer ui`/`--layer integration` 通过；跨 kind 效应并入 D-114 按 E6/E7 复核 | D-114（E6、E7） | 本文件 E3 行、`token-refs.txt`、`ui.log`、`integration.log` |
 | D-127 | E3 | 审查发现新增必填字段后 `PhaseProjectionTests.test_phase_and_status_are_not_interchangeable` 退化：`assertRaises(TypeError)` 由“缺 `start_confirmations`”触发，不再验证 `phase` 类型互换 | 未授权决定（测试调整） | 低 | 否 | fixed | 已修：补 `start_confirmations=0`；定向构造探针证明字段齐全时错误为 `phase 必须是 PagePhase`、合法快照构造成功；修复后 91 项 OK，增量复审「通过」（审查回传的 F1 编号建议为 D-128，D-127 未占用，按顺序递增取 D-127） | 无 | `test_results/pg05/E3/targeted-probe.txt`、`unittest.log`、`review-followup-notes.txt`、`review-followup-probe.log` |
+| D-128 | E4 | 共享公开面 `commit_launch`/`defer_launch_event` 与 `_replay_launch_events` 的签名（`replace_results`/`error_feedback`/`before_replay`）及“仅显式 `False` 拒绝”口径由本步定型，计划未逐项点名 | 未授权决定 | 低 | 否 | closed | 接受：本步即该契约的最小定型形态；12 条直接用例与 6 个变异覆盖；生产 `MeasurementStartDecision.launch` 返回 `bool`，`_archival_try_start` 同以 `is False` 判定；审查判为授权落点 | E11 沿用同一接口 | E4 行、`test_results/pg05/E4/unittest.log`、`mutation.txt` |
+| D-129 | E4 | Widgets 暂存同步终态后，接受路径的归档日志行序由“终态归档行→已清空旧结果”变为“已清空旧结果→终态归档行”；点/曲线/来源/归档摘要/调用/可用性不变 | 计划冲突 | 低 | 否 | closed | 接受：按技术决定“启动被接受后替换旧结果、再按原顺序重放”的保守执行；`staging-cases.txt` 逐字段对照证明仅日志行序不同，测量状态与归档摘要全同；审查确认属计划内部口径冲突而非越界 | 无（E5 起沿用） | `staging-cases.txt`、`before.json`、`after.json`、`review/staging-after-review-fixed.json` |
+| D-130 | E4 | `tests/ui/test_cable_loss_page.py` 新增 2 个页面级用例；计划只点名 `tests/ui/test_measurement_page_session.py` 的暂存/重放用例 | 范围偏差 | 低 | 否 | closed | 接受：纯测试增量，用于判据要求的同步终态只重放一次与拒绝错误送达的双端页面证据；未改断言口径或缩减覆盖 | 无 | 该测试文件、`unittest.log` |
+| D-131 | E4 | Widgets `_on_step_pause`（线损路径 2）未纳入本步暂存集合，Quick 既有暂存保留；双端暂存集合因路径 2 归属而不完全对称 | 计划冲突 | 低 | 否 | closed | 接受：计划将线损路径 2 与退出确认交给 E5，E4 只收敛启动提交事件面；`grep-defer-calls.txt` 显示路径 2 仍走原同步路径，未新增第二套编排 | E5（验收：E5 双端路径 2 对照包含该事件的暂存/重放一致） | 代码 diff、`grep-defer-calls.txt`、E4 行 |
+| D-132 | E4 | 审查发现 Widgets 行为探针用显示名“线缆1”（`CABLE_LABELS[0]`）作实时键，而 `CableLossProjection.store` 只认 `cable1`..`cable4`，`accepted_first_point` 等场景 `points=0`，首点对照为空 | 文档 | 低 | 否 | fixed | 已修：脚本改用 `domain.measurement.values._CABLE_FIELDS[0]`（运行时 `cable1`，不在证据脚本复制字面量、不触发单位边界门禁）；基线 worktree 与工作树重跑，首点/完成场景 `points=1`、`cable1 [[3.5],[2.0]]`，拒绝场景保留旧点且 `clear=0`；审查复跑主/基线输出分别与 `after.json`/`before.json` 完全相等，`test_architecture_dependencies` 76 项 OK | 无 | `staging_cases.py`、`before.json`、`after.json`、`staging-cases.txt`、`review/staging-after-review-fixed.json`、`review/staging-before-review-fixed.json`、`review/architecture-gate-review.log` |
 
 
 约定：

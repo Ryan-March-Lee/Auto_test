@@ -286,6 +286,37 @@ class CableLossPageTests(unittest.TestCase):
         self.assertEqual(self.page.cable_loss_plot.latest_series()["cable1"], ([3.5], [2.0]))
         self.assertFalse(self.page.cable_loss_source_label.text())
 
+    def test_synchronous_terminal_events_replay_once_after_an_accepted_start(self):
+        self.page.update_realtime({"frequency": 2.4, "cable_losses": {"cable1": 1.0}})
+
+        def launch():
+            self.controller.signals.data_update.emit({"frequency": 3.5, "cable_losses": {"cable1": 2.0}})
+            self.controller.signals.finished.emit()
+            return True
+
+        self.controller.start_cable_loss = lambda _command: launch()
+        self.page.start_measurement()
+        self.wiring_dialogs[-1].accept()
+        self.assertEqual(self.page.point_count(), 1)
+        self.assertEqual(self.page.cable_loss_plot.latest_series()["cable1"], ([3.5], [2.0]))
+        self.assertEqual(self.errors, [])
+
+    def test_synchronous_error_during_a_rejected_start_reaches_the_error_channel(self):
+        self.page.update_realtime({"frequency": 2.4, "cable_losses": {"cable1": 1.0}})
+        self.page._set_source_filename("prior.json")
+
+        def launch():
+            self.controller.signals.error.emit("同步启动失败")
+            return False
+
+        self.controller.start_cable_loss = lambda _command: launch()
+        self.page.start_measurement()
+        self.wiring_dialogs[-1].accept()
+        self.assertEqual(self.errors, ["同步启动失败"])
+        self.assertEqual(self.page.cable_loss_plot.latest_series()["cable1"], ([2.4], [1.0]))
+        self.assertIn("prior.json", self.page.cable_loss_source_label.text())
+        self.assertNotIn("线损测量未能启动，未开始测量", self.logs)
+
     def test_realtime_and_structured_result_fill_the_same_frequency_point(self):
         """实时与结构化结果按频率合并：同一频点的四条线缆进入同一组曲线点。"""
         self.controller.signals.data_update.emit({

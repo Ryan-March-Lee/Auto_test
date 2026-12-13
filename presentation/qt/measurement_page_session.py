@@ -51,6 +51,19 @@
   并返回 ``False``，视图不得提交 controller。
 - 关闭页面、观测到活动测量、取消确认与再次 ``request_start`` 都会使旧令牌失效；
   令牌只在创建它的会话实例内有效，不跨会话复用。
+
+启动提交与事件暂存（E4 定型，``commit_launch`` / ``defer_launch_event``）：
+
+- controller 的启动调用可能**同步**发出首点、归档终态（完成/停止/失败）与归档事件，
+  此时页面还不知道启动是否被接受。视图在每个事件入口先调用
+  :meth:`MeasurementPageSession.defer_launch_event`；返回 ``True`` 表示事件已暂存，
+  本次不再处理。
+- :meth:`MeasurementPageSession.commit_launch` 执行启动命令并收敛暂存：只有明确
+  返回 ``False`` 才算拒绝。接受时先替换旧结果（``replace_results``），再按原顺序
+  重放全部事件；拒绝时保留已有显示，只重放 ``error_feedback`` 声明的错误反馈处理器。
+- 重放只消费一次，且重放期间事件按正常路径立即处理（不再二次暂存）；同一会话不可
+  重入启动提交。可选的 ``before_replay`` 钩子让页面把启动命令包进归档门面，先发布
+  “已接受启动”的归档事实，再重放同步终态，归档结果与结果快照因而同序。
 """
 
 from __future__ import annotations
@@ -242,6 +255,8 @@ class MeasurementPageSession:
         self._start_confirmations = 0
         self._stop_requests = 0
         self._path2_prompts = 0
+        self._launch_events: list[tuple[Any, tuple[Any, ...]]] | None = None
+        self._launch_error_feedback: tuple[Any, ...] = ()
 
     # ---- 只读事实 ----
 
@@ -454,6 +469,84 @@ class MeasurementPageSession:
         if accepted:
             self._start_commits += 1
         return accepted
+
+    # ---- 启动提交与事件暂存（E4）----
+
+    def defer_launch_event(self, receive: Any, *args: Any) -> bool:
+        """启动提交尚未返回时暂存一个事件；返回 ``True`` 表示本次已暂存。
+
+        视图在每个事件入口先调用它：``True`` 时直接返回，事件由
+        :meth:`commit_launch` 在启动结论确定后按原顺序重放；没有进行中的启动提交时
+        返回 ``False``，事件按正常路径立即处理。暂存不改变事件参数与处理器顺序。
+        """
+        if not callable(receive):
+            raise TypeError("receive 必须是可调用对象")
+        if self._launch_events is None:
+            return False
+        self._launch_events.append((receive, args))
+        return True
+
+    def _replay_launch_events(self, *, accepted: bool) -> int:
+        """消费暂存事件一次：接受时全部重放，拒绝时只重放错误反馈处理器。"""
+        events, self._launch_events = self._launch_events, None
+        feedback, self._launch_error_feedback = self._launch_error_feedback, ()
+        if not events:
+            return 0
+        replayed = 0
+        for receive, args in events:
+            if accepted or any(receive == handler for handler in feedback):
+                receive(*args)
+                replayed += 1
+        return replayed
+
+    def commit_launch(
+        self,
+        launch: Any,
+        *,
+        replace_results: Any,
+        error_feedback: tuple[Any, ...] = (),
+        before_replay: Any = None,
+    ) -> Any:
+        """执行一次启动提交并收敛事件暂存、结果替换与重放（E4 定型）。
+
+        ``launch`` 把启动命令交给 controller，只有明确返回 ``False`` 才算拒绝（生产
+        ``MeasurementStartDecision.launch`` 返回 ``bool``，与 ``_archival_try_start``
+        的判据一致）。``replace_results`` 在启动被接受后、重放前调用一次，替换旧结果；
+        拒绝时不调用，已有显示保持不变。``error_feedback`` 是拒绝时仍需送达的错误
+        反馈处理器（按相等比较，支持绑定方法）。
+
+        ``before_replay`` 可选：把它包住的启动命令交给页面的归档门面并返回接受结论，
+        使“已接受启动”的归档事实先于同步终态事件发布。省略时启动命令直接执行。
+        """
+        if not callable(launch):
+            raise TypeError("launch 必须是可调用对象")
+        if not callable(replace_results):
+            raise TypeError("replace_results 必须是可调用对象")
+        if not isinstance(error_feedback, tuple) or any(
+            not callable(handler) for handler in error_feedback
+        ):
+            raise TypeError("error_feedback 必须是可调用对象的元组")
+        if before_replay is not None and not callable(before_replay):
+            raise TypeError("before_replay 必须是可调用对象或 None")
+        if self._launch_events is not None:
+            raise RuntimeError("启动提交不可重入")
+        self._launch_events = []
+        self._launch_error_feedback = error_feedback
+        try:
+            def run() -> Any:
+                accepted = launch()
+                if accepted is not False:
+                    replace_results()
+                else:
+                    self._replay_launch_events(accepted=False)
+                return accepted
+
+            accepted = run() if before_replay is None else before_replay(run)
+            self._replay_launch_events(accepted=accepted is not False)
+            return accepted
+        finally:
+            self._launch_events = None
+            self._launch_error_feedback = ()
 
     def request_stop(self) -> bool:
         """停止请求：只在运行态且不在停止中也未在弹窗流程时被接受。"""

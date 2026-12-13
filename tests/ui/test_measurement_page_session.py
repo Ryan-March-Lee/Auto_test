@@ -650,6 +650,203 @@ class ResultSnapshotTests(unittest.TestCase):
         self.assertTrue(session.snapshot().own_run)
 
 
+class LaunchCommitTests(unittest.TestCase):
+    """E4 启动提交协议：暂存、接受后替换、拒绝保留、事件重放只一次。"""
+
+    def setUp(self):
+        self.session = MeasurementPageSession(MeasurementKind.CABLE_LOSS)
+        self.order: list[str] = []
+        self.errors: list[str] = []
+        self.results = ["旧结果"]
+
+    # 探针：记录事件被处理的顺序与参数，代替视图的接收端。
+    def _point(self, value):
+        self.order.append(f"point:{value}")
+
+    def _finish(self):
+        self.order.append("finished")
+
+    def _stopped(self, reason):
+        self.order.append(f"stopped:{reason}")
+
+    def _error(self, message):
+        self.errors.append(message)
+        self.order.append(f"error:{message}")
+
+    def _replace(self):
+        self.order.append("replace")
+        self.results[:] = []
+
+    def test_events_are_processed_directly_without_a_launch(self):
+        self.assertFalse(self.session.defer_launch_event(self._point, "now"))
+        self.assertEqual(self.order, [])
+
+    def test_accepted_launch_replaces_results_then_replays_every_event_in_order(self):
+        def launch():
+            self.session.defer_launch_event(self._point, "first")
+            self.session.defer_launch_event(self._finish)
+            return True
+
+        accepted = self.session.commit_launch(launch, replace_results=self._replace)
+        self.assertTrue(accepted)
+        self.assertEqual(self.order, ["replace", "point:first", "finished"])
+        self.assertEqual(self.results, [])
+        # 重放不二次暂存：提交之后的事件走正常路径。
+        self.assertFalse(self.session.defer_launch_event(self._point, "later"))
+
+    def test_rejected_launch_keeps_the_previous_result_and_only_replays_error_feedback(self):
+        def launch():
+            self.session.defer_launch_event(self._point, "dropped")
+            self.session.defer_launch_event(self._stopped, "用户停止")
+            self.session.defer_launch_event(self._error, "仪器拒绝启动")
+            return False
+
+        accepted = self.session.commit_launch(
+            launch, replace_results=self._replace, error_feedback=(self._error,)
+        )
+        self.assertFalse(accepted)
+        self.assertEqual(self.results, ["旧结果"])
+        self.assertEqual(self.order, ["error:仪器拒绝启动"])
+        self.assertEqual(self.errors, ["仪器拒绝启动"])
+
+    def test_only_an_explicit_false_is_a_rejection(self):
+        for value in (True, None, 1, "ok"):
+            with self.subTest(value=value):
+                self.order.clear()
+                self.session.commit_launch(
+                    lambda value=value: value, replace_results=self._replace
+                )
+                self.assertEqual(self.order, ["replace"])
+
+    def test_staged_events_are_replayed_once_only(self):
+        def launch():
+            self.session.defer_launch_event(self._point, "once")
+            return True
+
+        self.assertTrue(self.session.commit_launch(launch, replace_results=self._replace))
+        self.assertEqual(self.order, ["replace", "point:once"])
+        # 会话内部已消费暂存；再次提交不会重放上一条事件。
+        self.session.commit_launch(lambda: True, replace_results=self._replace)
+        self.assertEqual(self.order, ["replace", "point:once", "replace"])
+
+    def test_an_event_emitted_during_replay_is_not_staged_again(self):
+        def receive(value):
+            self.order.append(f"point:{value}")
+            # 重放期间暂存已关闭：嵌套事件按正常路径立即处理，不进入队列。
+            self.assertFalse(self.session.defer_launch_event(receive, f"{value}-nested"))
+
+        def launch():
+            self.session.defer_launch_event(receive, "outer")
+            return True
+
+        self.session.commit_launch(launch, replace_results=self._replace)
+        self.assertEqual(self.order, ["replace", "point:outer"])
+
+    def test_before_replay_publishes_acceptance_before_terminal_events(self):
+        def announce(run):
+            accepted = run()
+            self.order.append("accepted-archival")
+            return accepted
+
+        def launch():
+            self.session.defer_launch_event(self._finish)
+            return True
+
+        self.session.commit_launch(
+            launch, replace_results=self._replace, before_replay=announce
+        )
+        self.assertEqual(self.order, ["replace", "accepted-archival", "finished"])
+
+    def test_rejection_error_feedback_is_replayed_before_the_announcement_closes(self):
+        def announce(run):
+            accepted = run()
+            self.order.append("rejected-archival")
+            return accepted
+
+        def launch():
+            self.session.defer_launch_event(self._error, "启动被拒绝")
+            return False
+
+        self.session.commit_launch(
+            launch,
+            replace_results=self._replace,
+            error_feedback=(self._error,),
+            before_replay=announce,
+        )
+        self.assertEqual(self.order, ["error:启动被拒绝", "rejected-archival"])
+
+    def test_a_raising_launch_clears_staging_and_replays_nothing(self):
+        def launch():
+            self.session.defer_launch_event(self._point, "lost")
+            raise RuntimeError("controller 异常")
+
+        with self.assertRaises(RuntimeError):
+            self.session.commit_launch(launch, replace_results=self._replace)
+        self.assertEqual(self.order, [])
+        self.assertFalse(self.session.defer_launch_event(self._point, "after"))
+        # 暂存已清理：后续提交可正常接受并重放。
+        self.order.clear()
+
+        def second_launch():
+            self.session.defer_launch_event(self._point, "inner")
+            return True
+
+        self.session.commit_launch(second_launch, replace_results=self._replace)
+        self.assertEqual(self.order, ["replace", "point:inner"])
+
+    def test_launch_commit_is_not_reentrant(self):
+        def launch():
+            with self.assertRaises(RuntimeError):
+                self.session.commit_launch(lambda: True, replace_results=self._replace)
+            return True
+
+        self.assertTrue(self.session.commit_launch(launch, replace_results=self._replace))
+
+    def test_bound_method_error_feedback_matches_by_equality(self):
+        session = self.session
+
+        class View:
+            def __init__(self):
+                self.received = []
+
+            def on_error(self, message):
+                self.received.append(message)
+
+        view = View()
+
+        def launch():
+            # 每次属性访问都会生成新的绑定方法对象；协议按相等匹配而不是同一对象。
+            session.defer_launch_event(view.on_error, "迟到失败")
+            return False
+
+        session.commit_launch(
+            launch,
+            replace_results=lambda: None,
+            error_feedback=(view.on_error,),
+        )
+        self.assertEqual(view.received, ["迟到失败"])
+
+    def test_commit_rejects_bad_hooks(self):
+        with self.assertRaises(TypeError):
+            self.session.commit_launch("launch", replace_results=lambda: None)
+        with self.assertRaises(TypeError):
+            self.session.commit_launch(lambda: True, replace_results=None)
+        with self.assertRaises(TypeError):
+            self.session.commit_launch(
+                lambda: True, replace_results=lambda: None, error_feedback=[self._error]
+            )
+        with self.assertRaises(TypeError):
+            self.session.commit_launch(
+                lambda: True, replace_results=lambda: None, error_feedback=(None,)
+            )
+        with self.assertRaises(TypeError):
+            self.session.commit_launch(
+                lambda: True, replace_results=lambda: None, before_replay="announce"
+            )
+        with self.assertRaises(TypeError):
+            self.session.defer_launch_event("not callable")
+
+
 class ControlStateTests(unittest.TestCase):
     def _idle(self, kind=MeasurementKind.CABLE_LOSS):
         return MeasurementPageSession(kind)

@@ -534,7 +534,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E4 统一启动提交与同步事件暂存
 
-- [ ] 完成。预计一天。依赖 E3。
+- [x] 完成。预计一天。依赖 E3。
 - **变更类别**为新契约（共享 API / 状态机）——提交与事件暂存协议在本步第一次定型并完成审查。
 - **修改范围**为 `presentation/qt/measurement_page_session.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/cable_loss_page.py`；新增 `tests/ui/test_measurement_page_session.py` 中的暂存/重放用例。
 - **执行策略**为将提交、事件暂存、接受后清理及事件重放收敛成公共操作，先接入双端线损；视图不再自行排队启动事件。

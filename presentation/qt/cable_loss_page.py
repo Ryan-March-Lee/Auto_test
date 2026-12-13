@@ -104,7 +104,6 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         self._page_session = MeasurementPageSession(MeasurementKind.CABLE_LOSS)
         self._pending_wiring: _PendingWiring | None = None
         self._submitting = False
-        self._launch_events: list[tuple[Callable[[Any], Any], Any]] | None = None
         self._log_callback = log_callback or (lambda _message: None)
         self._error_callback = error_callback or self._show_error
         # 已显示的频点，按到达顺序保存；绘图用的横轴排序在取序列时再做。
@@ -346,7 +345,11 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
             )
             self._log_callback("线损路径1现场接线已确认")
             started = self._archival_try_start(
-                lambda: self._launch_replacing_results(decision.launch),
+                lambda: self._page_session.commit_launch(
+                    decision.launch,
+                    replace_results=self.clear_results,
+                    error_feedback=(self._on_error,),
+                ),
                 "线损测量未能启动，未开始测量",
             )
             self._page_session.finish_submission(bool(started))
@@ -364,20 +367,6 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
             controller.continue_cable_loss_stage2()
         else:
             controller.stop()
-
-    def _launch_replacing_results(self, launch: Callable[[], bool]) -> bool:
-        # A synchronous controller may publish data before it returns acceptance.
-        events: list[tuple[Callable[[Any], Any], Any]] = []
-        self._launch_events = events
-        try:
-            started = launch()
-        finally:
-            self._launch_events = None
-        if started is not False:
-            self.clear_results()
-            for receive, payload in events:
-                receive(payload)
-        return started
 
     def _refresh_controls(self) -> None:
         controller = self.controller
@@ -447,6 +436,8 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         )
 
     def _on_error(self, message: str) -> None:
+        if self._page_session.defer_launch_event(self._on_error, message):
+            return
         if not self._archival_is_for_this_page():
             return
         self._flush_plot()
@@ -455,6 +446,8 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         self._error_callback(message)
 
     def _on_stopped(self, reason: str) -> None:
+        if self._page_session.defer_launch_event(self._on_stopped, reason):
+            return
         if not self._archival_is_for_this_page():
             return
         self._flush_plot()
@@ -462,11 +455,23 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         self._archival_test_stopped(reason, self._partial_result_path())
 
     def _on_finished(self) -> None:
+        if self._page_session.defer_launch_event(self._on_finished):
+            return
         if not self._archival_is_for_this_page():
             return
         self._flush_plot()
         self._refresh_controls()
         self._archival_test_finished()
+
+    def _on_archival_progress(self, value: Any) -> None:
+        if self._page_session.defer_launch_event(self._on_archival_progress, value):
+            return
+        super()._on_archival_progress(value)
+
+    def show_archival(self, outcome: Any) -> None:
+        if self._page_session.defer_launch_event(self.show_archival, outcome):
+            return
+        super().show_archival(outcome)
 
     def clear_results(self) -> None:
         """清空已显示的结果：图表、总览带、来源行与摘要一起回到空态。"""
@@ -597,8 +602,7 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         批量载入结果期间只累积数据，由调用方在循环结束后统一刷新一次：逐点重绘
         四幅图在几十个频点上会白付几十次整图绘制的钱。
         """
-        if self._launch_events is not None:
-            self._launch_events.append((self.update_realtime, data))
+        if self._page_session.defer_launch_event(self.update_realtime, data):
             return
         if not self._suspend_stage_summary and not self._archival_is_for_this_page():
             return
@@ -611,8 +615,7 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
     def show_result(self, reference: Any) -> bool:
         if getattr(reference, "kind", None) is not MeasurementKind.CABLE_LOSS:
             return False
-        if self._launch_events is not None:
-            self._launch_events.append((self.show_result, reference))
+        if self._page_session.defer_launch_event(self.show_result, reference):
             return True
         rows = cable_loss_rows(getattr(reference, "value", None))
         if rows is None:

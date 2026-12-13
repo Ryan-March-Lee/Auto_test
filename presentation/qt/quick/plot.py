@@ -7,7 +7,7 @@ from PySide6.QtCore import QEvent, Property, QObject, QTimer, Signal, Slot
 from PySide6.QtGui import QImage
 from PySide6.QtQuick import QQuickImageProvider
 
-from ..realtime_plot import PlotFigure
+from ..plot_figure import PlotFigure
 from ..theme import TOKENS
 from .agg_frame import agg_image
 from .host import QuickHost

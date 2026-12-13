@@ -426,7 +426,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D4 分离 PlotFigure 与 QtAgg 控件
 
-- [ ] 完成。预计一天。依赖 D0、D3b。
+- [x] 完成。预计一天。依赖 D0、D3b。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/realtime_plot.py`、新增 `presentation/qt/plot_figure.py`、`presentation/qt/quick/plot.py`、`presentation/qt/quick/history_session.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/cable_loss_page.py`、`presentation/qt/driver_mapping_page.py`、`presentation/qt/visualization_page.py`、`tests/ui/test_realtime_plot.py`、`tests/ui/test_quick_plot.py`。
 - **执行策略**为将 `PlotFigure`、面板规格、目标带及公共数值绘制辅助迁到 `plot_figure.py`，原文件保留 `RealTimePlotWidget` 和 QtAgg canvas；迁移上述图表消费者。

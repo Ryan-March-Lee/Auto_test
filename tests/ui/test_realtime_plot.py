@@ -10,13 +10,13 @@ from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication
 from shiboken6 import isValid
 
-from presentation.qt.realtime_plot import (
+from presentation.qt.plot_figure import (
     ALL_PANELS,
     CABLE_LOSS_PANELS,
     DRIVER_MAPPING_PANELS,
     PlotTargetBand,
-    RealTimePlotWidget,
 )
+from presentation.qt.realtime_plot import RealTimePlotWidget
 from presentation.qt.realtime_buffer import RealtimeMeasurementBuffer
 from presentation.qt.realtime_page import RealtimePageMixin
 from presentation.qt.theme import TOKENS, build_stylesheet

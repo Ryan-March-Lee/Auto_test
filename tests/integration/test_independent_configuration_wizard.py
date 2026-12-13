@@ -45,7 +45,7 @@ from presentation.qt.config_projection import ConfigBackfillError
 from presentation.qt.history_view_model import result_plot_series
 from presentation.qt.measurement_controller_contract import ControllerState
 from presentation.qt.measurement_state import MeasurementKind, MeasurementStatus, MeasurementViewState
-from presentation.qt.realtime_plot import compression_target_bands
+from presentation.qt.plot_figure import compression_target_bands
 from presentation.qt.test_mode import apply_test_mode
 from presentation.qt.quick.configuration_window import build_configuration_window
 from presentation.qt.workers import InstrumentRecoveryWorker, InstrumentWorker

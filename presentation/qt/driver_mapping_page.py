@@ -54,7 +54,7 @@ from .measurement_surface import (
 from .pages import PageControllerBindingMixin
 from .realtime_buffer import RealtimeMeasurementBuffer
 from .realtime_page import RealtimePageMixin, format_latest_number
-from .realtime_plot import DRIVER_MAPPING_PANELS
+from .plot_figure import DRIVER_MAPPING_PANELS
 from .stage_summary import (
     StageSummary,
     frequency_headline,

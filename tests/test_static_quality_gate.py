@@ -259,7 +259,7 @@ BROAD_CATCH_BASELINE = {
         "PageControllerBindingMixin.close#1",
         "PageControllerBindingMixin._disconnect_controller_signals#1",
     ),
-    "presentation/qt/realtime_plot.py": (
+    "presentation/qt/plot_figure.py": (
         "PlotFigure.update_plot#1",
     ),
     "presentation/qt/visualization_page.py": (

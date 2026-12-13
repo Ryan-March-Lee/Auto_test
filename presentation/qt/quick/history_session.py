@@ -10,7 +10,7 @@ from application.dto.export_requests import ExportFormat, ExportOutcome, ExportR
 from application.dto.run_history import ResultReportLocation, ResultReportState
 from ..background_task import BackgroundTaskRunner
 from ..history_view_model import HistoryViewModel
-from ..realtime_plot import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS, compression_target_bands
+from ..plot_figure import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS, compression_target_bands
 from .plot import QuickPlot
 
 

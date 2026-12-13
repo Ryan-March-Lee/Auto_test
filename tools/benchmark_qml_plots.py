@@ -16,12 +16,12 @@ from application.dto.measurement_results import measurement_result_from_document
 from application.ports.gui_data_service import LoadedResultDto
 from presentation.qt.history_view_model import HistoryViewModel
 from presentation.qt.quick.plot import QuickPlotWidget
-from presentation.qt.realtime_plot import (
+from presentation.qt.plot_figure import (
     ALL_PANELS,
     CABLE_LOSS_PANELS,
     DRIVER_MAPPING_PANELS,
-    RealTimePlotWidget,
 )
+from presentation.qt.realtime_plot import RealTimePlotWidget
 from presentation.qt.visualization_page import VisualizationPage
 
 

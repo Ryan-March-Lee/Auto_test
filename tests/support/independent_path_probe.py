@@ -212,12 +212,6 @@ BASELINE_ROWS: tuple[BaselineRow, ...] = (
         symbols=('QMessageBox',),
     ),
     BaselineRow(
-        "presentation.qt.frequency_filmstrip",
-        "PySide6.QtWidgets",
-        "D4",
-        symbols=('QFrame', 'QHBoxLayout', 'QPushButton', 'QScrollArea', 'QSizePolicy', 'QWidget'),
-    ),
-    BaselineRow(
         "presentation.qt.quick.configuration_window",
         "presentation.qt.connection_worker_binding",
         "D7",
@@ -228,12 +222,6 @@ BASELINE_ROWS: tuple[BaselineRow, ...] = (
         "presentation.qt.quick.plot",
         "D5",
         symbols=('QuickPlot',),
-    ),
-    BaselineRow(
-        "presentation.qt.quick.history_session",
-        "presentation.qt.realtime_plot",
-        "D4",
-        symbols=('ALL_PANELS', 'CABLE_LOSS_PANELS', 'DRIVER_MAPPING_PANELS', 'compression_target_bands'),
     ),
     BaselineRow(
         "presentation.qt.quick.host",
@@ -254,22 +242,10 @@ BASELINE_ROWS: tuple[BaselineRow, ...] = (
         symbols=('QuickPlot',),
     ),
     BaselineRow(
-        "presentation.qt.quick.measurement_session",
-        "presentation.qt.realtime_plot",
-        "D4",
-        symbols=('ALL_PANELS', 'CABLE_LOSS_PANELS', 'DRIVER_MAPPING_PANELS', 'compression_target_bands'),
-    ),
-    BaselineRow(
         "presentation.qt.quick.plot",
         "presentation.qt.quick.host",
         "D5",
         symbols=('QuickHost',),
-    ),
-    BaselineRow(
-        "presentation.qt.quick.plot",
-        "presentation.qt.realtime_plot",
-        "D4",
-        symbols=('PlotFigure',),
     ),
     BaselineRow(
         "presentation.qt.quick.theme",
@@ -288,18 +264,6 @@ BASELINE_ROWS: tuple[BaselineRow, ...] = (
         "presentation.qt.stage_result_selection",
         "D7",
         symbols=('backfill_simulated_calibration', 'load_amplifier_cable_loss', 'load_amplifier_driver_mapping', 'load_cable_loss_result', 'load_driver_mapping_cable_loss'),
-    ),
-    BaselineRow(
-        "presentation.qt.realtime_plot",
-        "PySide6.QtWidgets",
-        "D4",
-        symbols=('QHBoxLayout', 'QLabel', 'QPushButton', 'QScrollArea', 'QVBoxLayout', 'QWidget'),
-    ),
-    BaselineRow(
-        "presentation.qt.realtime_plot",
-        "presentation.qt.frequency_filmstrip",
-        "D4",
-        symbols=('FrequencyFilmstrip',),
     ),
     BaselineRow(
         "presentation.qt.scan_card",
@@ -329,11 +293,9 @@ RUNTIME_BASELINE: tuple[RuntimeRow, ...] = (
     RuntimeRow("PySide6.QtQuickWidgets", "D5"),
     RuntimeRow("PySide6.QtWidgets", "D7"),
     RuntimeRow("presentation.qt.connection_worker_binding", "D7"),
-    RuntimeRow("presentation.qt.frequency_filmstrip", "D4"),
     RuntimeRow("presentation.qt.pages", "D6"),
     RuntimeRow("presentation.qt.quick.host", "D5"),
     RuntimeRow("presentation.qt.quick.plot", "D5"),
-    RuntimeRow("presentation.qt.realtime_plot", "D4"),
     RuntimeRow("presentation.qt.scan_card", "D7"),
     RuntimeRow("presentation.qt.stage_result_selection", "D7"),
 )

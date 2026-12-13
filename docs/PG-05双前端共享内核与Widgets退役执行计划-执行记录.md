@@ -821,6 +821,49 @@
   - 盲区：若将来在投影内联重写数值恰好相同的统计，固定样本无法区分；本步投影 diff 仅一行导入且对象身份一致，当前无风险。
 - 证据位置：本行、`test_results/pg05/D3b/record.md`（命令原文与退出码）、`ast.txt`、`ast_compare.py`、`stats-before.txt`、`stats-after.txt`、`stats_behavior.py`、`stats_diff.py`、`stats-diff.txt`、`reproof.txt`、`reproof.py`、`gate-before.log`、`gate-stale.log`、`gate.log`、`baseline-before.json`、`baseline-after.json`、`baseline_dump.py`、`unittest-before.log`、`unittest.log`、`ui.log`、`imports.txt`、`snapshot.txt`、`review-package.md`、`review-diff.txt`；审查复跑 `review-unittest.log`、`review-ast.log`、`review-stats-diff.log`、`review-reproof.log`、`review-independent-path.log`、`review-ui.log`、`review-stats-from-monitor.txt`。长期基线在 `tests/support/independent_path_probe.py`。
 
+### D4 · 分离 PlotFigure 与 QtAgg 控件
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`d13034b32d254d728e7a8f13dd358478cafdde49`（HEAD；审查范围为该提交到工作树；开始前工作树干净，执行与审查期间 HEAD 未变）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级；Qt 用例离屏；固定渲染哈希用 Agg，640×480、dpi 100、`Microsoft YaHei`（matplotlib 3.11.2）。
+- 实际修改文件：
+  - 新增 `presentation/qt/plot_figure.py`：从基线 `realtime_plot.py` 按原行段迁入 33 个顶层定义——视窗余量常量（`_VIEW_PAD_STEPS` 等 5 项）、中文字体/网格/坐标轴/标注常量（`_CJK_FONT`…`_ANNOTATION_SIDES` 9 项）、`_PanelSpec`、`_PLOT_PANELS`、两次 `_PANEL_SPECS`、`_CABLE_LOSS_PANELS`、`ALL_PANELS`/`DRIVER_MAPPING_PANELS`/`CABLE_LOSS_PANELS`、`_panel_keys`、`_PanelArtists`、`PlotTargetBand`、`compression_target_bands`、`_numeric_list`/`_indices`/`_pair`/`_padded_bounds`、`_align_annotation`、`PlotFigure`、`logger`；只导入标准库、`matplotlib.figure.Figure`、`matplotlib.text.Text`、`infrastructure.logging.app_logging.get_logger` 与 `.theme.TOKENS`，不导入 QtAgg、QWidget 或任何宿主；被迁代码逐字节未改。
+  - `presentation/qt/realtime_plot.py`：962 行删减，只保留 `_BACKGROUND_DEBOUNCE_MS`/`_BACKGROUND_SHOW_DEFER_MS`、QtAgg 画布 `_DeferredCanvas` 与 `RealTimePlotWidget`（三者 AST 逐字相同）；改为从 `plot_figure` 取 `PlotFigure` 供继承，`__all__` 收窄为 `["RealTimePlotWidget"]`，不再再导出内核符号。
+  - `presentation/qt/quick/plot.py`、`quick/history_session.py`、`quick/measurement_session.py`、`cable_loss_page.py`、`driver_mapping_page.py`、`visualization_page.py`：机械改指 `plot_figure`（`PlotFigure`、三组面板名、`PlotTargetBand`、`compression_target_bands`），无行为变化；页面/Quick 会话其余逻辑未动。
+  - `tests/ui/test_realtime_plot.py`、`tests/ui/test_quick_plot.py`：拆分导入（宿主 `RealTimePlotWidget` 仍来自 `realtime_plot`，面板名/`PlotTargetBand` 改指 `plot_figure`），断言、容差与用例数不变。
+  - 新增 `tests/ui/test_plot_figure.py`：18 个直接用例（内核闭包与无画布钩子、面板规格/校验/收窄重建、目标带校验与压缩换算、数值辅助与视窗余量、四图扫频、无输出功率回退测量点、非法 payload 不抛出、清空回待机、确定性渲染、标注跟随选中点、线损三位小数）。
+  - 范围外机械接入：`tests/ui/test_cable_loss_page.py`、`tests/ui/test_visualization_page.py`、`tests/integration/test_independent_configuration_wizard.py`、`tools/benchmark_qml_plots.py` 只改导入来源（D-091）；`tests/test_static_quality_gate.py` 宽泛捕获条目随文件搬移（D-092）；`tests/support/independent_path_probe.py` 删除 D4 的 6 条静态行与 2 条运行时行（D-096）。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_realtime_plot tests.ui.test_quick_plot -v` → 退出码 0，`Ran 41 tests ... OK`（`unittest.log`）；`& $python tools/run_tests.py --layer ui` → 退出码 0，编译检查、依赖锁与 7 项仓库门禁全过，`Ran 1908 tests ... OK`（65.50 s，`ui.log`）；`& $python -m unittest tests.ui.test_plot_figure -v` → 退出码 0，`Ran 18 tests ... OK`。
+  - 比对判定（AST）：`ast_compare.py` → 退出码 0，`moved=33 stayed=4 revised=1 failures=0 unclassified=0`；33 项迁出定义与 4 项留存定义（`_DeferredCanvas`、`RealTimePlotWidget`、两个背景常量）SHA-256 逐项相同，`__all__` 显式修订（旧 5 名 → 内核 6 名 / 宿主 1 名）；基线 38 个具名顶层定义全部分类，函数/方法内部导入未忽略（`ast.txt`；审查独立复跑 `review-ast.log`）。
+  - 比对判定（渲染/行为）：`render_hashes.py` 在基线 worktree（`presentation.qt.realtime_plot`）与当前树（`presentation.qt.plot_figure`）各渲染 6 帧（四图扫频、压缩目标带、隐藏动态层、线损四图、无输出功率、常数序列）；`hashes-before.txt`/`hashes-before-run2.txt`/`hashes-after.txt` 逐行相同、基线两次一致（`compare-hashes.log`）。6 个绘图/历史/可视化模块迁移前后 verbose 输出 `lines 179/179 diff=0 equal=True`（163 例，仅归一化耗时；`unittest-before.log`、`unittest-after.log`、`case-diff.txt`）。审查者另以 13 场景 82 行数值状态（xlim/ylim/轴标签/曲线/标注/目标带/收窄/重绘）双树逐行对照相同（`review-state-compare.txt`）。
+  - 清单核对：`& $python -m unittest tests.ui.test_independent_path_dependencies -v` → 退出码 0，`Ran 5 tests ... OK`（含注入负例）；删行前 `gate-before.log` 亦 5 项 OK；D0 静态 19→13（module 18→12、lazy 1 不变）、运行时 10→8，源码无 `"D4"` 基线行（`imports.txt`）；`imports.txt` 并列全仓 realtime_plot 与 plot_figure 引用面：`presentation` 已零 `realtime_plot` 导入，剩余 `RealTimePlotWidget` 消费者只在 3 个测试与 1 个工具。
+  - 命令原文、退出码与耗时见步骤证据 `test_results/pg05/D4/record.md`。
+- 反证：`reproof.py` 12/12 ok，`failures=0`：内核子进程闭包 `QtWidgets`/`QtAgg`/`realtime_plot`/`frequency_filmstrip`/`quick.host`/`pages` 全 False；22 个消费者绑定与内核同一对象；宿主 `PlotFigure` 同一对象且无内核再导出绑定；全仓 9 类迁出符号各只有 1 处定义且在 `plot_figure.py`；`quick.plot` 子进程不再加载 `realtime_plot`/`frequency_filmstrip`。审查者自选“函数体等价但模块级绑定残留”为最可能漏项，用 `symtable` 全局名解析得 `unresolved=0`（`review-kernel-globals.txt`）并以 82 行状态对照补强。失败模式复核：①内核仍导入 QtAgg——闭包与新增用例双证为否；②第二份规格/再导出——单定义扫描与 `hasattr` 为否；③数值随搬移变化——6 帧哈希与 82 行状态一致；④提前删基线行——删行前 `gate-before.log` 与删行后 `gate.log` 双向通过。
+- 未授权决定：
+  1. `realtime_plot.__all__` 收窄为 `["RealTimePlotWidget"]`，内核符号不再从宿主再导出；`PlotFigure` 仅作为宿主继承所需导入绑定可达（未导出、外部零消费者）。全仓消费者已改指 `plot_figure`（D-093）。影响后续：H 阶段退役宿主时一并消失。
+  2. 内核 `__all__` 新增 `PlotFigure`、`compression_target_bands` 两项（原宿主 `__all__` 未含此二者；消费面需要）。影响后续：无。
+  3. `logger = get_logger(__name__)` 随迁，使“绘图更新失败”日志通道名由 `presentation.qt.realtime_plot` 变为 `presentation.qt.plot_figure`；级别、消息与捕获语义未变（唯一可观测副作用）。
+- 计划澄清/范围偏差：
+  - D-091（范围偏差，closed）：4 个范围外直接消费者仅改导入地址，断言/容差/用例数不变。
+  - D-092（范围偏差，closed）：`BROAD_CATCH_BASELINE` 条目随文件搬移，宽泛捕获位置与语义未变。
+  - D-093（未授权决定，closed）：`__all__` 收窄与无再导出，见上。
+  - D-094（文档，fixed）：证据脚本 `render_hashes.py` 初版以 `"cable1"` 等字面量作 series 键，触发 `test_cable_field_names_are_confined_to_the_value_objects`（该门禁扫描根下非 `tests` 源，`test_results/**.py` 在扫描面内）；改为 `f"cable{index}"` 生成后 `--layer ui` 通过，帧哈希不变。
+  - D-095（文档，fixed）：`split_module.py` 初稿经 PowerShell 文本替换中文标记失配；整文件重写后切分/拼装可复现（`parts/` + 头部内存拼装与最终文件一致）。
+  - D-096（范围偏差，closed）：`tests/support/independent_path_probe.py` 删除 D4 的 6 条静态 + 2 条运行时基线行；D0 澄清预先授权“每步删对应行”。
+  - D-097（文档，fixed）：计划 §73 的导入图 diff 证据补落 `imports.txt`（引用面 + 基线条数与 D4 剩余行），审查时缺失、落盘时补写。
+  - 范围外新增 `tests/ui/test_plot_figure.py` 依计划 §75「迁出的模型、状态与绘制函数增加直接单元测试」；范围内 10 个文件均有实际修改。
+- 判定：非阻断（审查条件仅为补 D-096、补导入清单与记录说明；代码与门禁未返工）。
+- 跨步债务：新增 open 0 条（D-097 本步 fixed）；本步负责的 open 清零 0/0。D-060/D-063（D7）、D-081（D5）、D-089（H3）不受本步影响。
+- 阻断解除条件：—
+- 剩余差异：
+  - `quick/plot.py` 的 `FrameProvider`/`agg_image` 归属与 `QuickPlotWidget` 宿主分离属 D5（D-081 仍 open，D5 前修订计划文本）。
+  - Widgets 侧 `RealTimePlotWidget` 在生产装配中无导入方（生产绘图控件为 `QuickPlotWidget`），宿主保留至 H 阶段退役；本步不处置。
+  - 未运行 `--layer integration`：计划 D4 判据与 AGENTS 纯 UI 口径只要求 `--layer ui`。
+  - 渲染哈希依赖本机 `Microsoft YaHei`，跨机器不可比；`_place_annotation` 的 QtAgg 真实窗口几何由既有 UI 用例与 F 阶段覆盖。
+- 证据位置：本行、`test_results/pg05/D4/record.md`、`baseline/realtime_plot.py`、`parts/`、`split_module.py`、`ast.txt`、`ast_compare.py`、`hashes-{before,before-run2,after}.txt`、`render_hashes.py`、`compare-hashes.log`、`unittest-before.log`、`unittest-after.log`、`compare_cases.py`、`case-diff.txt`、`unittest.log`、`gate-before.log`、`gate.log`、`ui.log`、`reproof.py`、`reproof.txt`、`imports.py`、`imports.txt`、`imports.log`、`review-package.md`、`review-diff.txt`、`review-files.txt`、`review-summary.txt`；审查复跑 `review-{unittest,unittest-baseline,ui,gate,gate-cablefield,ast,reproof,hashes-base,hashes-base-run2,hashes-now,state-base,state-now,plotfigure-unittest}.log/.txt`、`review-case-compare.txt`、`review-unittest6-*.log`、`review-state-compare.txt`、`review-kernel-globals.txt`、`review-split-repro.txt`、`review-kernel-state.py`。长期基线在 `tests/support/independent_path_probe.py`。
+
+
 ## 偏差台账
 
 | 编号 | 步骤 | 现象 | 类别 | 严重度 | 阻断 | 状态 | 处置/理由 | 影响后续步骤 | 证据 |
@@ -913,6 +956,13 @@
 | D-088 | D3b | `tests/support/independent_path_probe.py` 删除 D3b 的 4 条静态 + 2 条运行时基线行（范围外） | 范围偏差 | 低 | 否 | closed | 接受：D0 澄清授权各步删对应基线行；静态 23→19、运行时 12→10，只减不增，门禁 5 项 OK | 无 | `tests/support/independent_path_probe.py`、`test_results/pg05/D3b/baseline-after.json`、`gate.log` |
 | D-089 | D3b | `cable_loss_monitor.__all__` 由 `["CableLossMonitor", "CableLossStats"]` 收紧为 `["CableLossMonitor"]`；统计类仅以导入绑定在监控命名空间可达 | 未授权决定 | 低 | 否 | open | 再导出登记：调用方=无外部调用方（仅监控模块内部使用），移除步骤=H3；验收为 H3 删除 `CableLossMonitor`/`cable_loss_monitor` 后 `git grep` 无 `from .*cable_loss_monitor import CableLossStats` 且该绑定消失 | H3 | `test_results/pg05/D3b/ast.txt`、`reproof.txt`、`imports.txt`、审查回传 |
 | D-090 | D3b | 证据脚本 `stats_behavior.py` 初版把 `cable1` 等字段名写成字面量，触发 `test_cable_field_names_are_confined_to_the_value_objects` 仓库门禁 | 文档 | 低 | 否 | fixed | 已修：改为 `f"cable{index}"` 生成后 `--layer ui` 1890 项通过，行为基线 45 行与审查复跑一致 | 无 | `test_results/pg05/D3b/ui.log`、`stats-before.txt`、`stats-after.txt`、`review-ui.log` |
+| D-091 | D4 | 范围外直接消费者机械改指导入：`tests/ui/test_cable_loss_page.py`、`tests/ui/test_visualization_page.py`、`tests/integration/test_independent_configuration_wizard.py`、`tools/benchmark_qml_plots.py` | 范围偏差 | 低 | 否 | closed | 理由：仅改导入来源，断言、容差与用例数不变；`--layer ui` 与定向用例通过 | 无 | `imports.txt`、`review-refs.txt`、`review-ui.log` |
+| D-092 | D4 | 宽泛捕获基线条目 `PlotFigure.update_plot#1` 由 `presentation/qt/realtime_plot.py` 移至 `presentation/qt/plot_figure.py`（声明表条目） | 范围偏差 | 低 | 否 | closed | 理由：文件路径随纯搬移同步，捕获位置与语义未变；`BROAD_CATCH_BASELINE` 与代码严格相等，`--layer ui` 通过 | 无 | `tests/test_static_quality_gate.py:262`、`review-ui.log` |
+| D-093 | D4 | `realtime_plot.__all__` 收窄为 `["RealTimePlotWidget"]`；内核符号不再经宿主再导出（`PlotFigure` 仅为宿主继承所需导入绑定，未导出）。内核 `__all__` 新增 `PlotFigure`、`compression_target_bands` | 未授权决定 | 低 | 否 | closed | 理由：全仓内核符号消费者已改指 `plot_figure`，`reproof` 证实无第二份实现、宿主无再导出绑定；绑定随 H 阶段退役宿主消失 | 无 | `reproof.txt`、`imports.txt`、`review-refs.txt`、`review-reproof.txt` |
+| D-094 | D4 | 证据脚本 `render_hashes.py` 初版以 `"cable1"` 等字面量作 series 键，触发 `test_cable_field_names_are_confined_to_the_value_objects`（该门禁扫描根下非 `tests` 源，`test_results/**.py` 在扫描面内） | 文档 | 低 | 否 | fixed | 已修：改为 `f"cable{index}"` 生成后 `--layer ui` 1908 项通过；基线两次 6 帧哈希不变。后续步骤证据脚本同样须生成线缆键名 | 无 | `test_results/pg05/D4/ui.log`、`hashes-before.txt`、`hashes-after.txt`、`review-gate-cablefield.log` |
+| D-095 | D4 | `split_module.py` 初稿经 PowerShell 文本替换中文标记失配，切分失败 | 文档 | 低 | 否 | fixed | 已修：整文件重写后切分/拼装成功；派生 `parts/` 与头部内存拼装和最终两文件一致（`review-split-repro.txt`） | 无 | `split_module.py`、`review-split-repro.txt` |
+| D-096 | D4 | `tests/support/independent_path_probe.py` 删除 D4 的 6 条静态 + 2 条运行时基线行，拟议台账未单列 | 范围偏差 | 低 | 否 | closed | 理由：D0 计划澄清预先授权“每步删对应基线行”；静态 19→13、运行时 10→8，门禁 5 项 OK（删行前后各一次） | 无 | `imports.txt`、`gate-before.log`、`gate.log`、`review-gate.log` |
+| D-097 | D4 | 计划 §73 要求的导入图 diff 未在 D4 证据目录落盘（审查时发现） | 文档 | 低 | 否 | fixed | 已修：补写 `imports.txt`（全仓 realtime_plot/plot_figure 引用面、D0 基线条数与 D4 剩余行 0/0）；`imports.py` 可复跑 | 无 | `test_results/pg05/D4/imports.txt`、`imports.py`、`imports.log`、`review-refs.txt` |
 
 
 约定：

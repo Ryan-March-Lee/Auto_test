@@ -12,7 +12,8 @@ from PySide6.QtWidgets import QApplication
 
 from presentation.qt.quick.application_window import load_application_window
 from presentation.qt.quick.plot import QuickPlot, QuickPlotWidget
-from presentation.qt.realtime_plot import CABLE_LOSS_PANELS, PlotTargetBand, RealTimePlotWidget
+from presentation.qt.plot_figure import CABLE_LOSS_PANELS, PlotTargetBand
+from presentation.qt.realtime_plot import RealTimePlotWidget
 from tests.support.qt_cleanup import destroy_widgets
 from tests.support.quick_controls import click_quick_control, quick_control
 from tests.support.quick_stage_rail import wait_for_quick

@@ -60,7 +60,7 @@ from .measurement_surface import (
     hairline,
     section_caption,
 )
-from .realtime_plot import (
+from .plot_figure import (
     ALL_PANELS,
     CABLE_LOSS_PANELS,
     DRIVER_MAPPING_PANELS,

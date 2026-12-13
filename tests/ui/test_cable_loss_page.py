@@ -24,7 +24,7 @@ from presentation.qt.measurement_state import (
     MeasurementResultReference,
     MeasurementStatus,
 )
-from presentation.qt.realtime_plot import CABLE_LOSS_PANELS
+from presentation.qt.plot_figure import CABLE_LOSS_PANELS
 from presentation.qt.stage_summary import NOT_STARTED
 from tests.support.quick_controls import click_quick_control, quick_control
 

@@ -1057,6 +1057,41 @@
   - `calibration_selection.record()` 的公开面（键/文案/检查）已定型；E6/E7/E11 不得再复制摘要或提示规则。
 - 证据位置：本行、`test_results/pg05/E2/record.md`、`review-package.md`、`status.txt`、`diff.txt`、`diffstat.txt`、`content-hashes.txt`、`unittest-before.txt`、`unittest-after.txt`、`unittest-after-pages.txt`、`ui.log`、`adapter-session.log`、`integration-wizard.log`、`integration-main-window.log`、`integration-simulated-lifecycle.log`、`digest-before.txt`、`digest-after.txt`、`selection-matrix.txt`、`mutation.txt`、`reproof.txt`、`reproof.py`、`selection_matrix.py`、`mutation_probe.py`、`run_utf8.py`；审查 `review-*.txt/log`。
 
+### E3 · 统一启动确认的有效性检查
+
+- 步骤类别：新契约（共享 API / 状态机）——确认令牌与失效规则在本步第一次定型并完成审查。
+- 基线 commit：`7bb00f100306c60851786479af6cb9195979fa4e`（E2 提交，HEAD；审查范围为该提交到工作树）；开始前 `git status --porcelain=v1 -uall` 为空。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18、PySide6 6.11.2；依赖按 `requirements.lock.txt`，未安装或升级；Qt 用例离屏。提示词系统 `C:\Users\dell\.config\opencode\prompt-system` HEAD `6cd66c6`，工作树干净。
+- 实际修改文件：
+  - `presentation/qt/measurement_page_session.py`：新增 `StartConfirmationToken`（session/controller/run_id/request，构造期校验）；`request_start` 可携带 controller/run_id/request 生成令牌（三者必须同时给出；省略时保留 E1 纯状态形态）；`confirm_start` 统一校验令牌属于本会话、仍是当前令牌、controller 与运行身份未变、`revalidate` 重做 preflight 的请求与令牌原始请求相同（`prepared_run` 同一对象且请求相等），任一项不成立即清待确认并返回 `False`；新增 `start_confirmations` 可观察计数与 `confirmation_token` 只读入口；`observe`/`cancel_confirmation`/`close`/再次 `request_start` 统一作废旧令牌；仍为纯 Python，不导入 Qt。
+  - `presentation/qt/quick/measurement_session.py`：会话持有 `MeasurementPageSession`；`start` 记录身份后才打开接线浮层，浮层打开失败即取消令牌；`_confirm_start(accepted)` 交回令牌并用令牌请求 `prepare_confirmed`，`_launch` 后 `finish_submission`；新增 `_revalidate_start`；`invalidate_wiring`/`_state_changed`/`close` 同步失效；`confirming` 改读共享快照。
+  - `presentation/qt/cable_loss_page.py`：`_PendingWiring.request` 由 `token` 取代；`start_measurement` 经 `request_start` 生成令牌并以 `_current_run_id()` 记录运行身份；`_submit_wiring` 启动分支把确认交回 `confirm_start`（内含重做 preflight 的 `revalidate` 闭包），仅在会话接受后 `prepare_confirmed` + `_archival_try_start` + `finish_submission`；删除页面内 `prepared_run`/请求比对；`invalidate_wiring`/`_on_state_changed`/`close` 同步失效；`confirming` 改读共享快照。
+  - `tests/ui/test_measurement_page_session.py`：新增 `StartConfirmationTokenTests` 15 项（令牌内容、正常确认与计数、重复确认、请求变化、preflight 失败、换 controller、换运行、关窗、观测活动、取消/拒绝、新请求取代旧令牌、跨会话令牌、缺令牌/revalidate、身份参数完整性、令牌构造校验）；D-127 修复补 `start_confirmations=0` 恢复类型边界用例原意图。
+  - 声明范围内的 `presentation/qt/cable_loss_projection.py` 复核无确认/校准逻辑，保持不变（按审查建议不为无 diff 的预列文件登记）。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_measurement_page_session tests.ui.test_cable_loss_page -v` → 退出码 0，`Ran 91 tests ... OK`（`unittest.log`，D-127 修复后重生成）。
+  - 比对判定（双端）：`& $python test_results/pg05/E3/token_matrix.py` → 退出码 0，`failures=0`；accept/double_confirm 双端 1 确认/1 提交/1 启动，late_confirm、controller_swap、eligibility_changed、closed、rejected 均 0/0/0；双端逐项一致且提交次数等于控制器实际启动调用数（`token-matrix.txt`）。
+  - 清单核对：`git grep -nE "confirmation|_confirm_start|_pending" -- presentation/qt` 逐行核对（`confirmation-grep.txt`；其余命中属运行终结、发现流程、绘图与 QML 接线浮层等既有 `_pending*`）；`token-refs.txt` 显示令牌实现只在 `measurement_page_session.py`，两视图只调用，`prepared_run is not`/`checked !=`/`current != original` 在两条视图命中 0（exit=1）。
+  - 分层门禁：`& $python tools/run_tests.py --layer ui` → 退出码 0，`Ran 2017 tests ... OK`（`ui.log`，生成于 D-127 修复前，业务文件内容未变）；`& $python tools/run_tests.py --layer integration` → 退出码 0，UI 2017 项 + 27 个接线模块全 `OK`（`integration.log`，D-127 修复后重生成）。
+  - 命令原文、退出码与耗时见步骤证据 `test_results/pg05/E3/record.md`。
+- 反证（L2）：
+  - `mutation.txt`：baseline 5 条用例全过；`naive`（有待确认就接受）被 5/5 用例区分；`request_ignored`（跳过请求比对）被请求变化与 preflight 失败两条用例区分；`identity_ignored`（身份取令牌旧值）被换 controller 与换运行两条用例区分。
+  - 审查者独立探针 `review-probe2`（8/8）补两条矩阵未覆盖的视图路径：弹窗期真实 `state_changed(is_active)` 后的迟到确认不启动；Quick `wiring.open` 返回 False 后不留陈旧令牌并可重试。
+  - 失败模式复核：①旧确认启动新请求——`late_confirm`（同 run_id 换运行实例）与请求比对用例拒绝；②确认后未重做 preflight——`eligibility_changed`（确认后 controller 忙）与 `test_failed_preflight_before_submission_does_not_start` 拒绝。
+- 未授权决定：D-124、D-125、D-126、D-127。
+- 计划澄清/范围偏差：无范围偏差；声明 4 个文件均有实际改动；D-127 由审查发现并本步修复。
+- 判定：非阻断（首轮非阻断，解除条件为 D-127；修复后增量复审「通过」，无其他行为返工）。
+- 跨步债务：新增 open 0 条；本步负责的 open 清零 0/0；继承 D-114（责任 E6，E7/E11 受影响）按原记录处理，处置栏补记 Quick 半幅对齐。
+- 阻断解除条件：—
+- 剩余差异：
+  - 驱动映射页与功放页仍走 `prepare(confirm_connection=...)` 的同步确认（计划 E6/E7 接入同一令牌）。
+  - Quick `DriverMappingSession` 的启动确认无本步专属证据，留 E6 复核。
+  - `Wiring._ready` 前置未验证（E5 范围）。
+  - 纯状态（无身份）`confirm_start` 路径保留给状态机用例，无身份比对；两端生产视图均携带身份（D-125 盲区）。
+  - launch 抛异常时会话停在 `_submitting`（生产 controller 吞异常返回 False，不可达；仅登记）。
+  - `ui.log` 生成于 D-127 修复前；修复所在模块已复跑 91 项并由增量复审接受。
+- 证据位置：本行、`test_results/pg05/E3/record.md`、`review-package.md`、`review-followup.md`、`status.txt`、`diff.txt`、`content-hashes.txt`、`confirmation-grep.txt`、`token-refs.txt`、`unittest.log`、`ui.log`、`integration.log`、`token_matrix.py`、`token-matrix.txt`、`mutation.py`、`mutation.txt`、`targeted-probe.txt`、`run_utf8.py`、`snapshot.py`、审查 `review-*`/`review-followup-*`。
+
 ## 偏差台账
 
 
@@ -1173,7 +1208,7 @@
 | D-111 | D7 | 审查发现 `tests/ui/test_scan_card.py:_scene` 仍从 `scan_card` 宿主取 `BACKDROP_MARGIN_X/Y`，且 `scan_card` 仍导入未使用的 `SCAN_CARD_HEADROOM`；审查包“外部消费者全部改指纯模块”不实 | 文档 | 低 | 否 | fixed | 已修：`_scene` 改从 `scan_card_metrics` 导入，宿主删除未使用绑定并把 docstring 引用改指纯模块；复跑 20 项 + 门禁 + `--layer ui`（1917 项）通过；增量复审确认仅 2 文件变化 | 无 | `test_results/pg05/D7/unittest-scan-card-fix.log`、`review-incremental-tokens.txt`、`review-incremental-tests.log` |
 | D-112 | D7 | `baseline.json` 的 `lazy: 2` 易与“保留的 D0 基线行”混淆 | 计划澄清 | 低 | 否 | closed | 接受：`lazy` 是 D7 新增的惰性导入登记表（清单核对项）；“基线清零”指 `BASELINE_ROWS`/`RUNTIME_BASELINE` 为空，已在审查包、`record.md` 与门禁用例说明中写明 | 无 | `test_results/pg05/D7/baseline.json`、`gate.log` |
 | D-113 | D7 | D7 日志原为 PowerShell UTF-16 重定向，中文乱码且未记录退出码（D-043 同类） | 文档 | 低 | 否 | fixed | 已修：新增 `run_utf8.py`，`gate/ui/integration/full/qml-release/launcher/evidence` 日志全部 UTF-8 直写、首行 `command:`、第二行 `exit=`；`unittest-scan-card-fix.log` 亦按同法重生成 | 无 | `test_results/pg05/D7/run_utf8.py`、`gate.log`、`ui.log`、`integration.log`、`full.log`、`qml-release.log` |
-| D-114 | E1 | 共享 `control_state`/`confirming` 与各端页面现状的映射未对齐：`start` 以 `phase is IDLE`（全局活动）为前置，而 Widgets 驱动映射/功放页按本页 presenter（别页运行时仍可点开始并由 facade 报忙碌）；`confirming` 对所有 kind 发布，Quick 现状只对线损；`own_run`/`terminal_as_idle` 组合未文档化 | 未授权决定 | 低 | 否 | open | 保留：E1 只定型契约，不承诺页面等价。验收：E6/E7 双端对照新增“别页运行中开始可用性与反馈”“确认期文案”“终态状态文案”场景并逐项一致，决定写入记录 | E6（E7、E11） | E1 行、`test_results/pg05/E1/record.md`、`review-package.md` 更正段 |
+| D-114 | E1 | 共享 `control_state`/`confirming` 与各端页面现状的映射未对齐：`start` 以 `phase is IDLE`（全局活动）为前置，而 Widgets 驱动映射/功放页按本页 presenter（别页运行时仍可点开始并由 facade 报忙碌）；`confirming` 对所有 kind 发布，Quick 现状只对线损；`own_run`/`terminal_as_idle` 组合未文档化 | 未授权决定 | 低 | 否 | open | 保留：E1 只定型契约，不承诺页面等价。验收：E6/E7 双端对照新增“别页运行中开始可用性与反馈”“确认期文案”“终态状态文案”场景并逐项一致，决定写入记录。E3 补充：Quick 的 `confirming` 已改读共享会话快照（跨 kind 半幅对齐），Widgets 半幅、别页运行反馈与确认期文案仍按 E6/E7 复核 | E6（E7、E11） | E1 行、`test_results/pg05/E1/record.md`、`review-package.md` 更正段、E3 行 |
 | D-115 | E1 | E1 比对判定与 E11 同文，含模式切换/校准来源/归档事实，但 E1 无模式/校准状态；门禁用例只切换 `ready`/`stage_blocked`，`calibration_source` 两端硬编码为空，归档对照为同一 `_ArchivalProbe` 跑两遍 | 计划冲突 | 低 | 否 | fixed | 已修：对照成立范围缩为“适配器透明性与双端投影同源”，用例改名 `test_gate_input_changes_both_projections_identically`，审查包追加更正；模式/校准由 E2、真实双端归档由 E11 定型 | E2、E11 | `test_results/pg05/E1/review-package.md` 更正段、`tests/ui/test_measurement_session_adapter.py`、`contract-cases.txt` |
 | D-116 | E1 | 相位/状态边界证据不足：停止请求即时投影 `STOPPING` 未被区分；`PagePhase` 与 `MeasurementStatus` 的 IDLE/RUNNING/STOPPING 同名同值可比较相等 | 文档 | 低 | 否 | fixed | 已修：新增 `test_stop_request_does_not_optimistically_project_stopping` 与 `test_phase_and_status_are_not_interchangeable`；审查 5 组变异均被区分（`review-inc-probe.log`） | 无 | `tests/ui/test_measurement_page_session.py`、`review-inc-probe.log`、`review-inc-unittest.log` |
 | D-117 | E1 | `tests/test_presentation_boundaries.py` 的 `QT_FREE_PRESENTATION_MODULES` 两条登记在 E1 修改范围外 | 范围偏差 | 低 | 否 | closed | 接受：注册表条目属机械接入（§三.3），门禁未放宽且 `--layer ui` 1972 项通过 | 无 | `tests/test_presentation_boundaries.py`、`test_results/pg05/E1/ui.log` |
@@ -1183,6 +1218,10 @@
 | D-121 | E2 | `tests/test_presentation_boundaries.py` 的 `QT_FREE_PRESENTATION_MODULES` 增加 `calibration_selection.py`（范围外 1 行） | 范围偏差 | 低 | 否 | closed | 接受：公共规则 §三.3 注册表机械接入；门禁未放宽，`--layer ui` 2002 项通过 | 无 | 该文件、`test_results/pg05/E2/ui.log` |
 | D-122 | E2 | 声明范围内 `cable_loss_page.py` 无 diff；`show_loaded_*` 保留 `sha256`/`size_bytes` 签名；`stage_result_loading.py:183` 另有 adoption 摘要；提示 owner 仍由视图传入 | 计划澄清 | 低 | 否 | closed | 接受：线损页无校准输入，按 §43 保持不变；签名保留以不改 `stage_result_loading` 调用方，digest 构造点移入 `record()`；“唯一摘要构造点”仅指受检四个页面/会话文件与**启动选择摘要**，adoption 摘要为既有、另一用途、同一文件事实、不在 E2 启动输入面；owner（“主功放”/“主功放测量”）属视图文案输入，规则同一 | E6、E7、E11（沿用同口径，不得复制摘要） | E2 行、`test_results/pg05/E2/digest-after.txt`、`review-digest-construction.txt`、`selection-matrix.txt` |
 | D-123 | E2 | 审查发现 `diff.txt` 为 PowerShell 转码乱码且与 `git diff` 不一致；`mutation_probe.py` 的 `launch_includes_mapping_without_driver` 名为包含 mapping、实为空快照 | 文档 | 低 | 否 | fixed | 已修：`diff.txt` 由 Python 直写 UTF-8（621 行，与 `git diff` 逐字节一致）；该变异改为真正的“无驱放仍包含 mapping”实现，并新增 `adapter_caches_the_selection`，`mutation.txt` 重跑 5/5 均被区分 | 无 | `test_results/pg05/E2/diff.txt`、`mutation.txt`、`mutation_probe.py`、`review-diff-compare.txt`、`review-extra-probes.txt` |
+| D-124 | E3 | `PageSessionSnapshot` 新增 `start_confirmations` 可观察计数（计划未点名可观察输出字段） | 未授权决定 | 低 | 否 | closed | 理由：E3 判据要求“双端确认次数与启动提交次数一致”，确认次数需可观察；与 `SESSION_OBSERVABLE_OUTPUTS`、数据类字段同表登记，15 项令牌用例与双端矩阵覆盖；审查判为授权落点 | E11（对照沿用同一计数） | 本文件 E3 行、`test_results/pg05/E3/token-matrix.txt`、`unittest.log` |
+| D-125 | E3 | `request_start` 新增 `controller`/`run_id`/`request` 身份参数，`confirm_start` 新增 `token`/`controller`/`run_id`/`revalidate`；不带身份的纯状态调用保留（E1 状态机用例形态） | 未授权决定 | 低 | 否 | closed | 理由：计划授权本步定型确认令牌；两端生产视图均携带身份，纯状态路径只服务状态机用例（无身份比对的盲区已在 E3 剩余差异登记）；审查判为授权落点 | 无 | 本文件 E3 行、`test_results/pg05/E3/token-refs.txt`、`unittest.log` |
+| D-126 | E3 | 视图接入形状：Widgets `_PendingWiring.request`→`token`、`_on_state_changed` 增 `observe`、`confirming` 改读共享快照；Quick `_confirm_start(accepted)`、`_revalidate_start`、`close` 同步关闭会话；Quick `confirming` 去掉“仅线损”的 kind 限制 | 未授权决定 | 低 | 否 | closed | 理由：均在计划声明的视图文件内、为最小接入；视图旧身份比较清零（`token-refs.txt`）；`--layer ui`/`--layer integration` 通过；跨 kind 效应并入 D-114 按 E6/E7 复核 | D-114（E6、E7） | 本文件 E3 行、`token-refs.txt`、`ui.log`、`integration.log` |
+| D-127 | E3 | 审查发现新增必填字段后 `PhaseProjectionTests.test_phase_and_status_are_not_interchangeable` 退化：`assertRaises(TypeError)` 由“缺 `start_confirmations`”触发，不再验证 `phase` 类型互换 | 未授权决定（测试调整） | 低 | 否 | fixed | 已修：补 `start_confirmations=0`；定向构造探针证明字段齐全时错误为 `phase 必须是 PagePhase`、合法快照构造成功；修复后 91 项 OK，增量复审「通过」（审查回传的 F1 编号建议为 D-128，D-127 未占用，按顺序递增取 D-127） | 无 | `test_results/pg05/E3/targeted-probe.txt`、`unittest.log`、`review-followup-notes.txt`、`review-followup-probe.log` |
 
 
 约定：

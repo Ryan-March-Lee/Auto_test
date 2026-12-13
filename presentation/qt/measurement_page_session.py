@@ -39,8 +39,18 @@
   ``confirming``）与动作门禁 ``action_allowed``。
 
 相位优先级固定为：关闭 → 停止中 → 待确认 → 提交中 → 待路径 2（仅线损） → 运行 →
-空闲。观测到活动测量时，待确认立即失效（沿用页面既有行为）；完整的确认令牌、运行
-身份与请求比对规则在 E3 第一次定型。
+空闲。观测到活动测量时，待确认立即失效（沿用页面既有行为）。
+
+启动确认令牌（E3 定型，``StartConfirmationToken``）：
+
+- ``request_start`` 可携带 controller、运行身份（``run_id``）与原始启动请求，会话
+  据此生成令牌；不带身份的调用仍只建“纯状态待确认”（E1 用例沿用的最小形态）。
+- ``confirm_start`` 收到异步确认结果时校验：令牌属于本会话、仍是当前令牌、
+  controller 与运行身份未变、``revalidate`` 重做 preflight 得到的请求与令牌记录的
+  原始请求相同（``prepared_run`` 同一对象且请求相等）。任一项不成立都清掉待确认
+  并返回 ``False``，视图不得提交 controller。
+- 关闭页面、观测到活动测量、取消确认与再次 ``request_start`` 都会使旧令牌失效；
+  令牌只在创建它的会话实例内有效，不跨会话复用。
 """
 
 from __future__ import annotations
@@ -85,6 +95,7 @@ SESSION_OBSERVABLE_OUTPUTS = (
     "closed",
     "result",
     "start_commits",
+    "start_confirmations",
     "stop_requests",
     "path2_prompts",
 )
@@ -127,6 +138,7 @@ class PageSessionSnapshot:
     closed: bool
     result: MeasurementResultReference | None
     start_commits: int
+    start_confirmations: int
     stop_requests: int
     path2_prompts: int
 
@@ -145,7 +157,8 @@ class PageSessionSnapshot:
             self.result, MeasurementResultReference
         ):
             raise TypeError("result 必须是 MeasurementResultReference 或 None")
-        for name in ("start_commits", "stop_requests", "path2_prompts"):
+        for name in ("start_commits", "start_confirmations", "stop_requests",
+                     "path2_prompts"):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool):
                 raise TypeError(f"{name} 必须是 int")
@@ -171,6 +184,39 @@ class PageControlState:
             raise TypeError("status 必须是 MeasurementStatus")
 
 
+#: 区分“调用方没有给出这个事实”与“给出的是 None”。
+_UNSET: Any = object()
+
+
+@dataclass(frozen=True)
+class StartConfirmationToken:
+    """一次启动接线确认的身份令牌（E3 定型）。
+
+    令牌记录确认返回时必须仍然成立的三项事实：发起确认时的 controller、当时的
+    运行身份（``run_id``）与原始启动请求。视图只负责弹窗并把令牌原样交回，**不**
+    自己比较这些字段；失效规则全部集中在
+    :meth:`MeasurementPageSession.confirm_start`，双端因此只有一份实现。
+
+    令牌绑定创建它的会话实例（``session``），``confirm_start`` 拒绝来自其它会话的
+    令牌；同一会话内，再次 ``request_start`` 会给新令牌，旧令牌随即失效。
+    """
+
+    session: "MeasurementPageSession"
+    controller: Any
+    run_id: str | None
+    request: Any
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.session, MeasurementPageSession):
+            raise TypeError("session 必须是 MeasurementPageSession")
+        if self.controller is None:
+            raise ValueError("controller 不能为空")
+        if self.run_id is not None and not isinstance(self.run_id, str):
+            raise TypeError("run_id 必须是字符串或 None")
+        if self.request is None:
+            raise ValueError("request 不能为空")
+
+
 class MeasurementPageSession:
     """Widgets 页面与 Quick 适配器共用的页面会话状态对象。
 
@@ -188,10 +234,12 @@ class MeasurementPageSession:
         self._is_active = False
         self._result: MeasurementResultReference | None = None
         self._confirmation_pending = False
+        self._confirmation_token: StartConfirmationToken | None = None
         self._submitting = False
         self._path2_pending = False
         self._closed = False
         self._start_commits = 0
+        self._start_confirmations = 0
         self._stop_requests = 0
         self._path2_prompts = 0
 
@@ -204,6 +252,11 @@ class MeasurementPageSession:
     @property
     def closed(self) -> bool:
         return self._closed
+
+    @property
+    def confirmation_token(self) -> StartConfirmationToken | None:
+        """当前待确认的令牌；没有待确认（或未携带身份）时为 ``None``。"""
+        return self._confirmation_token
 
     def snapshot(self) -> PageSessionSnapshot:
         """返回当前会话快照；调用方不得据快照反推或改写 controller 状态。"""
@@ -218,6 +271,7 @@ class MeasurementPageSession:
             closed=self._closed,
             result=self._result,
             start_commits=self._start_commits,
+            start_confirmations=self._start_confirmations,
             stop_requests=self._stop_requests,
             path2_prompts=self._path2_prompts,
         )
@@ -261,12 +315,28 @@ class MeasurementPageSession:
         view = getattr(state, "view_state", None)
         self._result = getattr(view, "result", None)
         if active and self._confirmation_pending:
-            self._confirmation_pending = False
+            self._clear_confirmation()
         if self._path2_pending and status is not MeasurementStatus.WAITING_FOR_CONTINUE:
             self._path2_pending = False
 
-    def request_start(self) -> bool:
-        """页面按下“开始”：只有空闲且没有待确认/提交时才进入待确认。"""
+    def _clear_confirmation(self) -> None:
+        """作废待确认与令牌；只有本模块的失效规则调用它。"""
+        self._confirmation_pending = False
+        self._confirmation_token = None
+
+    def request_start(
+        self,
+        *,
+        controller: Any = _UNSET,
+        run_id: Any = _UNSET,
+        request: Any = _UNSET,
+    ) -> bool:
+        """页面按下“开始”：只有空闲且没有待确认/提交时才进入待确认。
+
+        ``controller`` / ``run_id`` / ``request`` 必须同时给出，或全部省略。给出时
+        生成 :class:`StartConfirmationToken` 记录本次确认的身份；省略时只建立
+        “纯状态待确认”，供状态机用例使用（生产视图一律携带身份）。
+        """
         if (
             self._closed
             or self._confirmation_pending
@@ -274,6 +344,15 @@ class MeasurementPageSession:
             or self._is_active
         ):
             return False
+        provided = (controller, run_id, request)
+        if all(value is _UNSET for value in provided):
+            self._confirmation_token = None
+        else:
+            if any(value is _UNSET for value in provided):
+                raise TypeError("controller/run_id/request 必须同时给出或全部省略")
+            self._confirmation_token = StartConfirmationToken(
+                self, controller, run_id, request
+            )
         self._confirmation_pending = True
         return True
 
@@ -281,23 +360,88 @@ class MeasurementPageSession:
         """接线确认被取消或页面主动作废；没有待确认时是幂等 no-op。"""
         if not self._confirmation_pending:
             return False
-        self._confirmation_pending = False
+        self._clear_confirmation()
         return True
 
-    def confirm_start(self, accepted: bool) -> bool:
-        """接线确认返回。
+    @staticmethod
+    def _same_start_request(current: Any, original: Any) -> bool:
+        """确认令牌的请求比对：``prepared_run`` 必须是同一对象，请求本身相等。
 
-        接受后进入提交中并返回 ``True``（调用方应提交 controller）；取消或会话已关闭
-        时清掉待确认并返回 ``False``，不留下“已确认”外观。
+        请求是冻结的 ``StartMeasurementRequest``；``prepared_run`` 用身份比较，
+        因为“重新读取到同一个运行对象”才算同一场运行，等值的新对象不算。
+        """
+        if current is None or original is None:
+            return False
+        if current is original:
+            return True
+        if type(current) is not type(original):
+            return False
+        prepared = getattr(current, "prepared_run", _UNSET)
+        if prepared is not getattr(original, "prepared_run", _UNSET):
+            return False
+        return bool(current == original)
+
+    def confirm_start(
+        self,
+        accepted: bool,
+        *,
+        token: Any = _UNSET,
+        controller: Any = _UNSET,
+        run_id: Any = _UNSET,
+        revalidate: Any = None,
+    ) -> bool:
+        """接线确认返回；返回 ``True`` 时调用方应提交 controller。
+
+        确认令牌存在时，``token``、``controller``、``run_id`` 与可调用的
+        ``revalidate`` 都必须给出：controller/运行身份要与令牌一致，
+        ``revalidate`` 要重做一次 preflight 并返回当前请求（或 ``None`` 表示失败），
+        其请求必须与令牌记录的原始请求相同。取消、关闭、迟到、重复、换 controller、
+        换运行、请求变化与重做 preflight 失败都不会启动。
         """
         if not isinstance(accepted, bool):
             raise TypeError("accepted 必须是 bool")
+        current_token = self._confirmation_token
+        if current_token is None:
+            if token is not _UNSET:
+                return False
+        else:
+            if token is _UNSET:
+                return False
+            if not isinstance(token, StartConfirmationToken):
+                return False
+            if token.session is not self:
+                return False
+            if token is not current_token:
+                # 已被更新的一次 request_start 取代：本次返回迟到的确认，不碰当前待确认。
+                return False
+            if controller is _UNSET or controller is not current_token.controller:
+                self._clear_confirmation()
+                return False
+            if run_id is _UNSET or run_id != current_token.run_id:
+                self._clear_confirmation()
+                return False
+            if not callable(revalidate):
+                raise TypeError("携带确认令牌的确认必须给出可调用的 revalidate")
         if not self._confirmation_pending:
             return False
-        self._confirmation_pending = False
-        if self._closed or not accepted:
+        if not accepted:
+            self._clear_confirmation()
             return False
+        if self._closed:
+            self._clear_confirmation()
+            return False
+        if revalidate is not None:
+            if not callable(revalidate):
+                raise TypeError("revalidate 必须是可调用对象")
+            current = revalidate()
+            if current_token is not None and not self._same_start_request(
+                current, current_token.request
+            ):
+                self._clear_confirmation()
+                return False
+        self._clear_confirmation()
         self._submitting = True
+        self._start_confirmations += 1
         return True
 
     def finish_submission(self, accepted: bool) -> bool:
@@ -367,7 +511,7 @@ class MeasurementPageSession:
     def close(self) -> None:
         """页面关闭：清掉弹窗流程并固定为 ``CLOSED`` 相位；关闭不可逆。"""
         self._closed = True
-        self._confirmation_pending = False
+        self._clear_confirmation()
         self._submitting = False
         self._path2_pending = False
 
@@ -463,6 +607,7 @@ __all__ = [
     "PageControlState",
     "PagePhase",
     "PageSessionSnapshot",
+    "StartConfirmationToken",
     "action_allowed",
     "control_state",
 ]

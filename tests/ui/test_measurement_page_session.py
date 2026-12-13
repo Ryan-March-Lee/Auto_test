@@ -5,6 +5,11 @@
 Qt、不需要页面实例，也不另建第二套测量状态。Quick 适配器与双端对照见
 ``tests/ui/test_measurement_session_adapter.py``。
 
+E3 的启动确认令牌（``StartConfirmationToken``）用例在下文
+``StartConfirmationTokenTests``：令牌记录 controller、运行身份与原始请求；迟到、
+重复、换 controller、换运行、关窗、资格变化与重做 preflight 失败都不会启动，
+双端确认次数与启动提交次数逐项一致。
+
 ```powershell
 & $python -m unittest tests.ui.test_measurement_page_session -v
 ```
@@ -29,6 +34,7 @@ from presentation.qt.measurement_page_session import (
     PageControlState,
     PagePhase,
     PageSessionSnapshot,
+    StartConfirmationToken,
     action_allowed,
     control_state,
 )
@@ -173,6 +179,7 @@ class PhaseProjectionTests(unittest.TestCase):
                 closed=False,
                 result=None,
                 start_commits=0,
+                start_confirmations=0,
                 stop_requests=0,
                 path2_prompts=0,
             )
@@ -266,6 +273,269 @@ class ConfirmationTests(unittest.TestCase):
         self.assertFalse(session.snapshot().confirmation_pending)
         self.assertFalse(session.confirm_start(True))
         self.assertIs(session.snapshot().phase, PagePhase.RUNNING)
+
+
+class StartConfirmationTokenTests(unittest.TestCase):
+    """E3 确认令牌：controller、运行身份与原始请求的记录与失效规则。"""
+
+    class Run:
+        def __init__(self, run_id="run-1"):
+            self.run_id = run_id
+
+    @dataclasses.dataclass(frozen=True)
+    class Request:
+        prepared_run: object
+        marker: str = "ready"
+
+    def _request(self, run=None):
+        return StartConfirmationTokenTests.Request(run or self.Run())
+
+    def _pending(self, *, controller=None, run_id="run-1", request=None):
+        session = MeasurementPageSession(MeasurementKind.CABLE_LOSS)
+        controller = object() if controller is None else controller
+        request = self._request() if request is None else request
+        self.assertTrue(
+            session.request_start(controller=controller, run_id=run_id, request=request)
+        )
+        return session, controller, request
+
+    def test_token_records_controller_run_and_request(self):
+        session, controller, request = self._pending()
+        token = session.confirmation_token
+        self.assertIsInstance(token, StartConfirmationToken)
+        self.assertIs(token.session, session)
+        self.assertIs(token.controller, controller)
+        self.assertEqual(token.run_id, "run-1")
+        self.assertIs(token.request, request)
+        self.assertTrue(session.snapshot().confirmation_pending)
+
+    def test_matching_confirmation_enters_submission_and_counts_once(self):
+        session, controller, request = self._pending()
+        token = session.confirmation_token
+        self.assertTrue(
+            session.confirm_start(
+                True,
+                token=token,
+                controller=controller,
+                run_id="run-1",
+                revalidate=lambda: request,
+            )
+        )
+        self.assertIsNone(session.confirmation_token)
+        self.assertIs(session.snapshot().phase, PagePhase.SUBMITTING)
+        self.assertEqual(session.snapshot().start_confirmations, 1)
+        self.assertTrue(session.finish_submission(True))
+        snapshot = session.snapshot()
+        self.assertEqual((snapshot.start_confirmations, snapshot.start_commits), (1, 1))
+        self.assertIs(snapshot.phase, PagePhase.IDLE)
+
+    def test_repeated_confirmation_cannot_submit_twice(self):
+        session, controller, request = self._pending()
+        token = session.confirmation_token
+        self.assertTrue(
+            session.confirm_start(
+                True, token=token, controller=controller, run_id="run-1",
+                revalidate=lambda: request,
+            )
+        )
+        self.assertTrue(session.finish_submission(True))
+        self.assertFalse(
+            session.confirm_start(
+                True, token=token, controller=controller, run_id="run-1",
+                revalidate=lambda: request,
+            )
+        )
+        self.assertFalse(session.finish_submission(True))
+        snapshot = session.snapshot()
+        self.assertEqual((snapshot.start_confirmations, snapshot.start_commits), (1, 1))
+
+    def test_request_change_after_the_dialog_invalidates_the_token(self):
+        session, controller, request = self._pending()
+        token = session.confirmation_token
+        replacement = self._request(self.Run())
+        self.assertFalse(
+            session.confirm_start(
+                True, token=token, controller=controller, run_id="run-1",
+                revalidate=lambda: replacement,
+            )
+        )
+        self.assertIsNone(session.confirmation_token)
+        self.assertEqual(session.snapshot().start_confirmations, 0)
+        self.assertFalse(
+            session.confirm_start(
+                True, token=token, controller=controller, run_id="run-1",
+                revalidate=lambda: request,
+            )
+        )
+        self.assertFalse(session.finish_submission(True))
+
+    def test_failed_preflight_before_submission_does_not_start(self):
+        session, controller, request = self._pending()
+        token = session.confirmation_token
+        self.assertFalse(
+            session.confirm_start(
+                True, token=token, controller=controller, run_id="run-1",
+                revalidate=lambda: None,
+            )
+        )
+        self.assertEqual(session.snapshot().start_confirmations, 0)
+        self.assertFalse(session.finish_submission(True))
+
+    def test_controller_swap_invalidates_the_token(self):
+        session, controller, request = self._pending()
+        token = session.confirmation_token
+        replacement = object()
+        self.assertFalse(
+            session.confirm_start(
+                True, token=token, controller=replacement, run_id="run-1",
+                revalidate=lambda: request,
+            )
+        )
+        self.assertIsNone(session.confirmation_token)
+        self.assertEqual(session.snapshot().start_confirmations, 0)
+
+    def test_run_identity_change_invalidates_the_token(self):
+        session, controller, request = self._pending()
+        token = session.confirmation_token
+        self.assertFalse(
+            session.confirm_start(
+                True, token=token, controller=controller, run_id="run-2",
+                revalidate=lambda: request,
+            )
+        )
+        self.assertIsNone(session.confirmation_token)
+        self.assertEqual(session.snapshot().start_confirmations, 0)
+
+    def test_close_during_the_dialog_invalidates_the_token(self):
+        session, controller, request = self._pending()
+        token = session.confirmation_token
+        session.close()
+        self.assertIsNone(session.confirmation_token)
+        self.assertFalse(
+            session.confirm_start(
+                True, token=token, controller=controller, run_id="run-1",
+                revalidate=lambda: request,
+            )
+        )
+        self.assertEqual(session.snapshot().start_confirmations, 0)
+
+    def test_observed_activity_invalidates_the_token(self):
+        session, controller, request = self._pending()
+        token = session.confirmation_token
+        session.observe(_state(MeasurementKind.AMPLIFIER, MeasurementStatus.RUNNING))
+        self.assertIsNone(session.confirmation_token)
+        self.assertFalse(
+            session.confirm_start(
+                True, token=token, controller=controller, run_id="run-1",
+                revalidate=lambda: request,
+            )
+        )
+
+    def test_cancel_and_rejection_clear_the_token(self):
+        session, controller, request = self._pending()
+        self.assertTrue(session.cancel_confirmation())
+        self.assertIsNone(session.confirmation_token)
+        self.assertTrue(
+            session.request_start(controller=controller, run_id="run-1", request=request)
+        )
+        token = session.confirmation_token
+        self.assertFalse(
+            session.confirm_start(
+                False, token=token, controller=controller, run_id="run-1",
+                revalidate=lambda: request,
+            )
+        )
+        self.assertIsNone(session.confirmation_token)
+
+    def test_newer_request_supersedes_an_late_confirmation(self):
+        session, controller, request = self._pending()
+        stale = session.confirmation_token
+        self.assertTrue(session.cancel_confirmation())
+        replacement_controller = object()
+        replacement_request = self._request()
+        self.assertTrue(
+            session.request_start(
+                controller=replacement_controller,
+                run_id="run-1",
+                request=replacement_request,
+            )
+        )
+        current = session.confirmation_token
+        self.assertIsNot(current, stale)
+        self.assertFalse(
+            session.confirm_start(
+                True, token=stale, controller=controller, run_id="run-1",
+                revalidate=lambda: request,
+            )
+        )
+        self.assertIs(session.confirmation_token, current)
+        self.assertTrue(session.snapshot().confirmation_pending)
+        self.assertTrue(
+            session.confirm_start(
+                True, token=current, controller=replacement_controller,
+                run_id="run-1", revalidate=lambda: replacement_request,
+            )
+        )
+
+    def test_token_never_crosses_sessions(self):
+        session, controller, request = self._pending()
+        foreign = session.confirmation_token
+        other, other_controller, other_request = self._pending()
+        self.assertFalse(
+            other.confirm_start(
+                True, token=foreign, controller=other_controller, run_id="run-1",
+                revalidate=lambda: other_request,
+            )
+        )
+        self.assertTrue(other.snapshot().confirmation_pending)
+        self.assertTrue(
+            other.confirm_start(
+                True, token=other.confirmation_token, controller=other_controller,
+                run_id="run-1", revalidate=lambda: other_request,
+            )
+        )
+
+    def test_confirmation_must_carry_the_token_and_a_revalidate(self):
+        session, controller, request = self._pending()
+        self.assertFalse(
+            session.confirm_start(True, controller=controller, run_id="run-1")
+        )
+        self.assertTrue(session.snapshot().confirmation_pending)
+        with self.assertRaises(TypeError):
+            session.confirm_start(
+                True, token=session.confirmation_token,
+                controller=controller, run_id="run-1",
+            )
+        with self.assertRaises(TypeError):
+            session.confirm_start(
+                True, token=session.confirmation_token,
+                controller=controller, run_id="run-1", revalidate="yes",
+            )
+        self.assertTrue(
+            session.confirm_start(
+                True, token=session.confirmation_token,
+                controller=controller, run_id="run-1",
+                revalidate=lambda: request,
+            )
+        )
+
+    def test_request_start_requires_the_whole_identity(self):
+        session = MeasurementPageSession(MeasurementKind.CABLE_LOSS)
+        with self.assertRaises(TypeError):
+            session.request_start(controller=object())
+        with self.assertRaises(TypeError):
+            session.request_start(run_id="run-1", request=self._request())
+        self.assertFalse(session.snapshot().confirmation_pending)
+
+    def test_token_rejects_empty_controller_request_and_bad_run_id(self):
+        session = MeasurementPageSession(MeasurementKind.CABLE_LOSS)
+        with self.assertRaises(ValueError):
+            session.request_start(controller=None, run_id="run-1", request=self._request())
+        with self.assertRaises(ValueError):
+            session.request_start(controller=object(), run_id="run-1", request=None)
+        with self.assertRaises(TypeError):
+            session.request_start(controller=object(), run_id=7, request=self._request())
+        self.assertTrue(session.snapshot().own_run)
 
 
 class SubmissionAndStopTests(unittest.TestCase):

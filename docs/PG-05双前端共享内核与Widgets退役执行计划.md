@@ -520,7 +520,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E3 统一启动确认的有效性检查
 
-- [ ] 完成。预计一天。依赖 E2。
+- [x] 完成。预计一天。依赖 E2。
 - **变更类别**为新契约（共享 API / 状态机）——确认令牌与失效规则在本步第一次定型并完成审查。
 - **修改范围**为 `presentation/qt/measurement_page_session.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/cable_loss_page.py`、`presentation/qt/cable_loss_projection.py`；新增 `tests/ui/test_measurement_page_session.py` 中的确认令牌用例。
 - **执行策略**为引入共享确认令牌，记录 controller、运行身份与原始请求，确认返回后统一重做 preflight 并核对身份；视图只负责弹窗与返回确认结果。

@@ -32,6 +32,7 @@ from .measurement_console_model import (
     run_session_check,
     wiring_check,
 )
+from .measurement_page_session import MeasurementPageSession
 from .measurement_start_facade import MeasurementStartFacade, StartMeasurementRequest
 from application.dto import CableLossMeasurementResult
 from .archival_page import ArchivalPageMixin
@@ -63,7 +64,7 @@ logger = logging.getLogger(__name__)
 class _PendingWiring:
     controller: Any
     run_id: str | None
-    request: StartMeasurementRequest | None = None
+    token: Any = None
     worker: Any = None
     dialog: QDialog | None = None
 
@@ -100,6 +101,7 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         )
         self._connection_dialog_factory = connection_dialog_factory
         self._wiring_dialog_factory = wiring_dialog_factory
+        self._page_session = MeasurementPageSession(MeasurementKind.CABLE_LOSS)
         self._pending_wiring: _PendingWiring | None = None
         self._submitting = False
         self._launch_events: list[tuple[Callable[[Any], Any], Any]] | None = None
@@ -201,6 +203,7 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
 
     def close(self) -> None:
         self.invalidate_wiring()
+        self._page_session.close()
         super().close()
 
     def set_stage_summary_generation(self, generation: int) -> None:
@@ -231,7 +234,14 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         try:
             checked = self._start_facade.preflight(self._request_start, controller=controller)
             if isinstance(checked, StartMeasurementRequest):
-                pending = _PendingWiring(controller, checked.prepared_run.run_id, request=checked)
+                run_id = self._current_run_id()
+                if not self._page_session.request_start(
+                    controller=controller, run_id=run_id, request=checked
+                ):
+                    return
+                pending = _PendingWiring(
+                    controller, run_id, token=self._page_session.confirmation_token
+                )
                 self._open_wiring(pending, "cable_loss_path1")
             else:
                 checked.report(self._log_callback, self._error_callback)
@@ -280,6 +290,7 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
 
     def invalidate_wiring(self, *, stop_waiting: bool = True) -> None:
         pending, self._pending_wiring = self._pending_wiring, None
+        self._page_session.cancel_confirmation()
         if pending is not None:
             if pending.dialog is not None:
                 pending.dialog.reject()
@@ -306,6 +317,40 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
             self._refresh_controls()
 
     def _submit_wiring(self, pending: _PendingWiring, accepted: bool) -> None:
+        token = pending.token
+        if token is not None:
+            # 启动接线确认：身份、换运行/换 controller 与过期规则由共享会话裁决，
+            # 页面只按会话要求重做一次 preflight 并在接受后提交。
+            def revalidate() -> StartMeasurementRequest | None:
+                controller = self.controller
+                if self._closed or controller is None:
+                    return None
+                checked = self._start_facade.preflight(
+                    self._request_start, controller=controller
+                )
+                if isinstance(checked, StartMeasurementRequest):
+                    return checked
+                checked.report(self._log_callback, self._error_callback)
+                return None
+
+            if not self._page_session.confirm_start(
+                accepted,
+                token=token,
+                controller=self.controller,
+                run_id=self._current_run_id(),
+                revalidate=revalidate,
+            ):
+                return
+            decision = self._start_facade.prepare_confirmed(
+                token.request, controller=token.controller
+            )
+            self._log_callback("线损路径1现场接线已确认")
+            started = self._archival_try_start(
+                lambda: self._launch_replacing_results(decision.launch),
+                "线损测量未能启动，未开始测量",
+            )
+            self._page_session.finish_submission(bool(started))
+            return
         controller = pending.controller
         if self._closed or self.controller is not controller:
             return
@@ -313,26 +358,9 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
             if self._still_waiting(pending):
                 controller.stop()
             return
-        if pending.request is not None:
-            if not accepted:
-                return
-            checked = self._start_facade.preflight(self._request_start, controller=controller)
-            if not isinstance(checked, StartMeasurementRequest):
-                checked.report(self._log_callback, self._error_callback)
-                return
-            if (self._closed or self.controller is not controller
-                    or checked.prepared_run is not pending.request.prepared_run
-                    or checked != pending.request):
-                return
-            decision = self._start_facade.prepare_confirmed(pending.request, controller=controller)
-            self._log_callback("线损路径1现场接线已确认")
-            self._archival_try_start(
-                lambda: self._launch_replacing_results(decision.launch),
-                "线损测量未能启动，未开始测量",
-            )
-        elif not self._still_waiting(pending):
+        if not self._still_waiting(pending):
             return
-        elif accepted:
+        if accepted:
             controller.continue_cable_loss_stage2()
         else:
             controller.stop()
@@ -371,13 +399,14 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
                   and status is not MeasurementStatus.STOPPING),
             load=idle,
             status=status,
-            confirming=pending is not None and pending.request is not None,
+            confirming=self._page_session.snapshot().confirmation_pending,
         )
 
     def _on_state_changed(self, state: Any) -> None:
+        self._page_session.observe(state)
         pending = self._pending_wiring
         if pending is not None:
-            if pending.request is not None and state.is_active:
+            if pending.token is not None and state.is_active:
                 self.invalidate_wiring()
             elif pending.worker is not None and not self._waiting_for_path2(self.controller):
                 self.invalidate_wiring()

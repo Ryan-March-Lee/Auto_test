@@ -29,6 +29,7 @@ from ..measurement_console_model import (
     wiring_check,
 )
 from ..measurement_controls import MeasurementAction, MeasurementControlPresenter
+from ..measurement_page_session import MeasurementPageSession
 from ..measurement_start_facade import MeasurementStartFacade, StartMeasurementRequest
 from ..measurement_state import MeasurementKind, MeasurementStatus
 from ..realtime_buffer import RealtimeMeasurementBuffer, normalize_frequency
@@ -54,6 +55,7 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         self.kind = kind
         self._diagram = diagram
         self._title = title
+        self._page_session = MeasurementPageSession(kind)
         self._start_pending = False
         self._submitting = False
         self._launch_events = None
@@ -182,27 +184,49 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         requested = self._preflight_start()
         if requested is None:
             return
+        if not self._page_session.request_start(
+            controller=self.controller,
+            run_id=self._current_run_id(),
+            request=requested,
+        ):
+            return
         self._start_pending = self.workspace.wiring.open(
-            self.diagram(), self.start_confirmation_title(), lambda accepted: self._confirm_start(requested, accepted),
+            self.diagram(), self.start_confirmation_title(), self._confirm_start,
         )
+        if not self._start_pending:
+            self._page_session.cancel_confirmation()
         self.refresh_controls()
 
     def start_confirmation_title(self):
         return f"确认{self._title}接线"
 
-    def _confirm_start(self, original, accepted):
+    def _revalidate_start(self):
+        """接线确认返回后重做 preflight：页面资格、准备状态与启动门禁都重新核对。"""
+        if self._closed or self.workspace.stage != self.key:
+            return None
+        if not self.workspace.coordinator.measurement_session.measurement_session_ready():
+            return None
+        return self._preflight_start()
+
+    def _confirm_start(self, accepted):
         self._start_pending = False
         self._submitting = True
         try:
-            if (not accepted or self._closed or self.workspace.stage != self.key
-                    or not self.workspace.coordinator.measurement_session.measurement_session_ready()):
+            token = self._page_session.confirmation_token
+            if not self._page_session.confirm_start(
+                accepted,
+                token=token,
+                controller=self.controller,
+                run_id=self._current_run_id(),
+                revalidate=self._revalidate_start,
+            ):
                 return
-            current = self._preflight_start()
-            if current is None or current.prepared_run is not original.prepared_run or current != original:
-                return
-            decision = self._start_facade.prepare_confirmed(original, controller=self.controller)
+            decision = self._start_facade.prepare_confirmed(
+                token.request, controller=token.controller
+            )
             self._log_callback(f"{self._title}现场接线已确认")
-            self._launch(decision)
+            started = self._launch(decision)
+            self._page_session.finish_submission(bool(started))
         finally:
             self._submitting = False
             self.refresh_controls()
@@ -241,6 +265,7 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
 
     def invalidate_wiring(self):
         self._start_pending = False
+        self._page_session.cancel_confirmation()
         self.refresh_controls()
 
     def refresh_controls(self):
@@ -262,14 +287,19 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
             and status is not MeasurementStatus.STOPPING,
             load=idle and not self._closed,
             status=status,
-            confirming=self.kind is MeasurementKind.CABLE_LOSS and self._start_pending,
+            confirming=self._page_session.snapshot().confirmation_pending,
         )
 
     def _state_changed(self, state):
+        self._page_session.observe(state)
         if self._start_pending and state.is_active:
             self.workspace.wiring.invalidate()
             self.invalidate_wiring()
         self.refresh_controls()
+
+    def close(self):
+        self._page_session.close()
+        super().close()
 
     def stop(self):
         self.controller.stop()

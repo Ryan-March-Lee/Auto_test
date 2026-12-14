@@ -590,7 +590,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E8 统一线损结果状态与刷新时机
 
-- [ ] 完成。预计一天。依赖 E5。
+- [x] 完成。预计一天。依赖 E5。
 - **变更类别**为实现替换（对外契约不变）。
 - **修改范围**为 `presentation/qt/cable_loss_page.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/cable_loss_projection.py`、`tests/ui/test_cable_loss_page.py`。
 - **执行策略**为共享投影所有权、来源、最新/浏览频点以及清空、加载和 flush 操作，视图消费快照；线损页与 Quick `CableLossSession` 不再各自编排刷新。

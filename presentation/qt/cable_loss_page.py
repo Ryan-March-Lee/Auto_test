@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 
 from .cable_loss_monitor import CableLossMonitor
 from .cable_loss_stats import CableLossStats
-from .cable_loss_projection import CABLE_LABELS, CableLossProjection, cable_loss_rows
+from .cable_loss_projection import CABLE_LABELS, CableLossResults, cable_loss_rows
 from .connection_diagram_model import cable_loss_path2_diagram_type
 from .measurement_console import MeasurementRunConsole
 from .measurement_console_model import (
@@ -110,9 +110,8 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         self._submitting = False
         self._log_callback = log_callback or (lambda _message: None)
         self._error_callback = error_callback or self._show_error
-        # 已显示的频点，按到达顺序保存；绘图用的横轴排序在取序列时再做。
-        self._projection = CableLossProjection()
-        self._points = self._projection.points
+        # 已显示的频点由共享结果持有；本页只消费快照并负责绘制。
+        self._results = CableLossResults()
         self._setup_archival(
             MeasurementKind.CABLE_LOSS,
             location_provider=archival_location_provider,
@@ -459,11 +458,11 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
 
     def clear_results(self) -> None:
         """清空已显示的结果：图表、总览带、来源行与摘要一起回到空态。"""
-        self._points.clear()
+        self._results.clear()
         clear_plot = getattr(self.cable_loss_plot, "clear_plots", None)
         if clear_plot is not None:
             clear_plot()
-        self._set_source_filename(None)
+        self._refresh_source_label()
         self._clear_archival_summary()
         self._refresh_monitor()
         self._refresh_result_summary()
@@ -472,7 +471,7 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
 
     def point_count(self) -> int:
         """已显示的频点数（页面自己的数据，不读结果 DTO）。"""
-        return len(self._points)
+        return self._results.point_count
 
     def stage_summary(self) -> StageSummary:
         """从已显示的频点取阶段条摘要，不读取结果 DTO 或文件。
@@ -480,22 +479,23 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         频点数取页面保存的频点；没有数据时统一显示“未开始”。四条线缆的累计统计
         由结果面总览带承担，阶段摘要不再保存第二份。
         """
-        count = len(self._points)
+        count = self._results.point_count
         if count <= 0:
             return StageSummary.not_started()
         return StageSummary(frequency_headline(count))
 
     def _cable_stats(self) -> tuple[CableLossStats, ...]:
         """按线缆汇总已显示频点：单次遍历分桶，缺项不按 0 计入。"""
-        return self._projection.stats()
+        return self._results.stats()
 
-    def _refresh_monitor(self) -> None:
+    def _refresh_monitor(self, snapshot: Any | None = None) -> None:
         """把四条线缆的累计统计写进总览带；清空后四格一起回到“—”。"""
         monitor = getattr(self, "cable_loss_monitor", None)
         if monitor is not None:
-            monitor.set_stats(self._cable_stats())
+            stats = snapshot.stats if snapshot is not None else self._results.stats()
+            monitor.set_stats(stats)
 
-    def _refresh_result_summary(self) -> None:
+    def _refresh_result_summary(self, snapshot: Any | None = None) -> None:
         """结果面底部一句话：频点数与全局峰值出现在哪条线缆、哪个频点。
 
         Max / Min / Avg 已经由顶部总览带按线缆给出，这里不再重复每条线缆的范围，
@@ -504,25 +504,29 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         label = getattr(self, "cable_loss_summary_label", None)
         if label is None:
             return
-        if not self._points:
+        if snapshot is None:
+            snapshot = self._results.snapshot()
+        if not snapshot.point_count:
             label.clear()
             label.hide()
             return
-        label.setText(self._projection.summary())
+        label.setText(snapshot.summary)
         label.show()
 
-    def _refresh_plot(self) -> None:
+    def _refresh_plot(self, snapshot: Any | None = None) -> None:
         """把已显示的频点整理成每幅图一条“线损 vs 频率”曲线并交给绘图控件。"""
         update_snapshot = getattr(self.cable_loss_plot, "update_plot_snapshot", None)
         if update_snapshot is not None:
-            update_snapshot(self._plot_snapshot)
+            update_snapshot(lambda: self._plot_snapshot(snapshot))
             return
         update_plot = getattr(self.cable_loss_plot, "update_plot", None)
         if update_plot is not None:
-            update_plot(self._plot_snapshot())
+            update_plot(self._plot_snapshot(snapshot))
 
-    def _plot_snapshot(self) -> dict[str, Any]:
-        return {"series": self._plot_series()}
+    def _plot_snapshot(self, snapshot: Any | None = None) -> dict[str, Any]:
+        if snapshot is None:
+            snapshot = self._results.snapshot()
+        return {"series": snapshot.series}
 
     def _flush_plot(self) -> None:
         flush = getattr(self.cable_loss_plot, "flush_pending", None)
@@ -534,33 +538,40 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
 
     def _plot_series(self) -> dict[str, tuple[list[float], list[float]]]:
         """按线缆拆成 (频率, 线损) 序列；只包含该线缆已有数值的频点。"""
-        return self._projection.series()
+        return self._results.series()
 
     def _refresh_display(self) -> None:
         """一次刷新图表、总览带、摘要与阶段条：数据到达与批量载入共用这一条路径。"""
-        self._refresh_plot()
-        self._refresh_monitor()
-        self._refresh_result_summary()
+        snapshot = self._results.flush()
+        self._refresh_plot(snapshot)
+        self._refresh_monitor(snapshot)
+        self._refresh_result_summary(snapshot)
         self._refresh_stage_summary()
 
-    def _set_source_filename(self, filename: str | None) -> None:
-        """显示/隐藏已加载结果的来源文件名；清空时不给旧文件名留残影。"""
+    def _refresh_source_label(self) -> None:
+        """把共享结果的来源文本写进结果面来源行；无来源时隐藏。"""
         label = getattr(self, "cable_loss_source_label", None)
         if label is None:
             return
-        text = str(filename).strip() if filename is not None else ""
+        text = self._results.source_text
         if text:
-            label.setText(f"来源文件：{text}")
+            label.setText(text)
             label.show()
         else:
             label.clear()
             label.hide()
 
+    def _set_source_filename(self, filename: str | None) -> None:
+        """设置来源文件；来源事实由共享结果持有，本页只负责显示。"""
+        self._results.set_source(filename)
+        self._refresh_source_label()
+
     def show_loaded_result(self, reference: Any, *, filename: str | None = None) -> None:
         """显示由窗口/结果服务提供的结构化结果，不读取文件。
 
         ``filename`` 是用户通过文件选择器选中的来源文件；只在结果成功显示后保留，
-        失败时既不显示文件名，也不留下“已加载”的假象。
+        失败时既不显示文件名，也不留下“已加载”的假象。非法载荷由共享结果拒绝，
+        原显示保持不变。
         """
         value = getattr(reference, "value", None)
         if (
@@ -572,12 +583,17 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
             # is simply ignored as before.
             self.show_result(reference)
             return
-        self.clear_results()
-        if not self.show_result(reference):  # defensive if the display contract changes
+        rows = cable_loss_rows(value)
+        if rows is None:
+            self.show_result(reference)
             return
-        self._set_source_filename(filename)
+        self.clear_results()
+        if not self._results.load(rows, filename=filename):
+            return
+        self._refresh_display()
+        self._refresh_source_label()
         self._log_callback(
-            f"已加载线损测量结果，共 {len(self._points)} 个频点"
+            f"已加载线损测量结果，共 {self._results.point_count} 个频点"
         )
 
     def update_realtime(self, data: Any) -> None:
@@ -590,7 +606,7 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
             return
         if not self._suspend_stage_summary and not self._archival_is_for_this_page():
             return
-        if not self._projection.store(data):
+        if not self._results.store(data):
             return
         if self._suspend_stage_summary:
             return
@@ -605,13 +621,8 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         if rows is None:
             self._error_callback("线损测量结果不是正式结果模型，无法显示")
             return False
-        self._suspend_stage_summary = True
-        try:
-            for row in rows:
-                self.update_realtime(row)
-        finally:
-            self._suspend_stage_summary = False
-            self._refresh_display()
+        self._results.merge(rows)
+        self._refresh_display()
         return True
 
     def _show_error(self, message: str) -> None:

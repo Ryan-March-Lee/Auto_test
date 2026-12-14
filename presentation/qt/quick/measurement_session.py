@@ -10,7 +10,7 @@ from application.dto import AmplifierMeasurementResult, DriverPowerMappingMeasur
 from domain.measurement.values import Frequency
 
 from ..archival_page import ArchivalPageMixin
-from ..cable_loss_projection import CABLE_LABELS, CableLossProjection, cable_loss_rows
+from ..cable_loss_projection import CABLE_LABELS, CableLossResults, cable_loss_rows
 from ..calibration_selection import (
     CABLE_LOSS_KEY,
     DRIVER_MAPPING_KEY,
@@ -340,11 +340,9 @@ class CableLossSession(MeasurementSession):
             proceed=lambda: self.controller.continue_cable_loss_stage2(),
         )
         workspace.wizard.closeConfirmationChanged.connect(self._close_confirmation_changed)
-        self._points = CableLossProjection()
+        # 投影、来源与最新/浏览频点由共享结果持有；本会话只调度刷新与绘制。
+        self._results = CableLossResults()
         self._plot = QuickPlot(self.kind.value, self, CABLE_LOSS_PANELS)
-        self._selected_frequency = None
-        self._latest_frequency = None
-        self._source = ""
         self._result = {}
         self._result_timer = QTimer(self, singleShot=True, interval=QuickPlot.DRAW_INTERVAL_MS)
         self._result_timer.timeout.connect(self.flush_results)
@@ -419,8 +417,7 @@ class CableLossSession(MeasurementSession):
     def _receive_point(self, data):
         if self._page_session.defer_launch_event(self._receive_point, data):
             return
-        if self.controller.state.kind is self.kind and self._points.store(data):
-            self._latest_frequency = normalize_frequency(data["frequency"])
+        if self.controller.state.kind is self.kind and self._results.store(data):
             if not self._result_timer.isActive():
                 self._result_timer.start()
 
@@ -433,10 +430,7 @@ class CableLossSession(MeasurementSession):
         if rows is None:
             self._error_callback("线损测量结果不是正式结果模型，无法显示")
             return
-        for row in rows:
-            self._points.store(row)
-        if self._latest_frequency is None:
-            self._latest_frequency = max(self._points.points, default=None)
+        self._results.merge(rows)
         self.flush_results()
 
     def show_loaded_result(self, reference, *, filename):
@@ -444,21 +438,16 @@ class CableLossSession(MeasurementSession):
         if rows is None:
             self._error_callback("线损测量结果不是正式结果模型，无法显示")
             return
-        self.clear_results()
+        self._result_timer.stop()
+        self._results.load(rows, filename=filename)
+        self._plot.clear_plots()
         self._clear_archival_summary()
-        for row in rows:
-            self._points.store(row)
-        self._latest_frequency = max(self._points.points, default=None)
-        self._source = f"来源文件：{filename}"
         self.flush_results()
-        self._log_callback(f"已加载线损测量结果，共 {len(self._points.points)} 个频点")
+        self._log_callback(f"已加载线损测量结果，共 {self._results.point_count} 个频点")
 
     def clear_results(self):
         self._result_timer.stop()
-        self._points.points.clear()
-        self._selected_frequency = None
-        self._latest_frequency = None
-        self._source = ""
+        self._results.clear()
         self._plot.clear_plots()
         self._publish_result()
 
@@ -469,24 +458,24 @@ class CableLossSession(MeasurementSession):
 
     def flush_results(self):
         self._result_timer.stop()
-        self._publish_result()
-        if self._points.points:
-            self._plot.update_plot_snapshot(lambda: {"series": self._points.series()})
+        snapshot = self._results.flush()
+        self._publish_result(snapshot)
+        if snapshot.point_count:
+            self._plot.update_plot_snapshot(lambda: {"series": snapshot.series})
             self._plot.flush_pending()
 
-    def _publish_result(self):
-        points = self._points.points
-        frequencies = sorted(points)
-        frequency = self._selected_frequency if self._selected_frequency is not None else self._latest_frequency
-        current = points.get(frequency)
+    def _publish_result(self, snapshot=None):
+        if snapshot is None:
+            snapshot = self._results.snapshot()
+        current = snapshot.current
         self._result = {
-            "frequencies": frequencies,
-            "current": current.frequency if current else 0.0,
+            "frequencies": list(snapshot.frequencies),
+            "current": snapshot.current_frequency,
             "active": (self.workspace.controller.state.kind is self.kind
                        and self.workspace.controller.state.is_active),
-            "summary": self._points.summary(),
-            "source": self._source,
-            "columns": [], "rows": [], "browsing": self._selected_frequency is not None,
+            "summary": snapshot.summary,
+            "source": snapshot.source,
+            "columns": [], "rows": [], "browsing": snapshot.browsing,
             "metrics": [
                 {"label": label, "value": f"{current.losses[index]:.3f} dB"
                  if current and index in current.losses else "—"}
@@ -503,21 +492,20 @@ class CableLossSession(MeasurementSession):
                     "minimum": f"{stats.minimum:.3f}" if stats.minimum is not None else "—",
                     "average": f"{stats.average:.3f}" if stats.average is not None else "—",
                 }
-                for label, stats in zip(CABLE_LABELS, self._points.stats(), strict=True)
+                for label, stats in zip(CABLE_LABELS, snapshot.stats, strict=True)
             ],
         }
-        self.workspace.rail.set_summary(self.kind.value, frequency_headline(len(points)) if points else "")
+        self.workspace.rail.set_summary(self.kind.value, frequency_headline(snapshot.point_count) if snapshot.point_count else "")
         self.resultChanged.emit()
 
     @Slot(float)
     def selectFrequency(self, frequency):
-        if frequency in self._points.points:
-            self._selected_frequency = None if frequency == self._latest_frequency else frequency
+        if self._results.select(frequency):
             self._publish_result()
 
     @Slot()
     def followLatest(self):
-        self._selected_frequency = None
+        self._results.follow_latest()
         self._publish_result()
 
 

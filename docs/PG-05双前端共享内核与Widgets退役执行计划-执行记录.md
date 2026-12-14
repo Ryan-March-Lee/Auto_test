@@ -1156,6 +1156,16 @@
 - 验证缺口：真实硬件与真实屏幕模态对话框交互未运行（离屏测试替身，UI 交互不属本步判据）；终态后 worker 收尾窗口的按钮可用性未覆盖（D-147）；恢复窗过滤属未改动文件，证据来自真实窗口用例而非本步变异
 - 本步证据：`test_results/pg05/E7/record.md`、`status.txt`、`diff.txt`、`diffstat.txt`、`content-hashes.txt`、`unittest.log`、`integration.log`、`dual_end.py`、`dual-end.txt`、`recovery_cases.py`、`recovery-cases.txt`、`reproof.py`、`reproof.txt`、`mutation.py`、`mutation.txt`、`review-package.md`、`review/review-notes.md`、`review/*`；审查回传（非阻断）
 
+### E8 · 统一线损结果状态与刷新时机
+- 状态：通过
+- 交付：`feat: E8 统一线损结果状态与刷新时机`（同次提交，代码 + 本记录 + 计划勾选；SHA 按提交主题在 `git log` 定位，不预填）
+- 基线与受审版本：基线 `8ab877e4ae3078625e0f7c472e9563b222b24eb6`；受审 4 文件（`cable_loss_page.py`、`cable_loss_projection.py`、`quick/measurement_session.py`、`tests/ui/test_cable_loss_page.py`），无新增/删除/暂存；内容摘要 `test_results/pg05/E8/content-hashes.txt`（18 项，审查前后一致）
+- 判据及反证：命令判定 `tests.ui.test_cable_loss_page` 51 项 `OK`、`--layer ui` 2065 项 `OK`、`--layer integration` 退出码 0（门禁 176 + UI 2065 + 27 个接线模块），审查独立复跑目标用例、reproof、mutation 与双根矩阵，并复跑 4 个相关接线模块（3/4/9/93 项 OK）。比对判定：`projection_cases.py` 在基线 worktree 与工作树各跑 12 场景，除 `root=` 行 54 行逐行相等，覆盖同频合并、实时+正式合并、统计、来源载入/清理、非法载入保留、清空、完成/停止/错误终态 flush 点数、路径 2 接受/拒绝；Quick 浏览跟随序列执行前后一致。清单核对：`checklist.txt` 逐行核对，`CableLossProjection()` 仅共享模块一处，双端旧字段 grep 零命中。L2：`mutation.py` 基线 51/51，12 个错误实现全部被区分；L1：`reproof.py` 单一所有权与旧入口不可达 `failures=0`
+- 台账变化：新增 D-151、D-152、D-155、D-156、D-157（未授权决定·closed）、D-153（计划冲突·closed）、D-154（文档·fixed）；解决无；D-147（责任 E11）保持 open，与本步无交集
+- 剩余事项：D-147（open，E11）
+- 验证缺口：真实硬件等待点与真实屏幕模态对话框交互未运行（E8 判据不要求，UI/接线层以离屏替身覆盖）；Quick 100 ms 合并窗口由探针显式 `flush_results()` 模拟；Widgets 探针取共享 owner 序列，真实终态帧由 `test_simulated_run_lifecycle` 覆盖
+- 本步证据：`test_results/pg05/E8/record.md`、`review-package.md`、`status.txt`、`diff.txt`、`diffstat.txt`、`content-hashes.txt`、`unittest.log`、`ui.log`、`integration.log`、`checklist.txt`、`projection_cases.py`、`projection-cases-before.txt`、`projection-cases-after.txt`、`projection-diff.txt`、`reproof.py`、`reproof.txt`、`mutation.py`、`mutation.txt`、`review/`；审查回传（通过）
+
 ## 偏差台账
 
 
@@ -1308,6 +1318,13 @@
 | D-148 | E7 | 启动接线确认改为异步 `QDialog`（`open()` + `finished`）并新增 `invalidate_wiring`/`bind_controller` 换 controller 作废；旧“确认期间换 controller 仍提交事前检查过的 controller”用例替换为 E3 契约用例；`_open_wiring` 新增对话框构造异常路径（`OSError`/`RuntimeError`/`ValueError` → 清确认并报错），计划未点名该失败路径 | 未授权决定 | 低 | 否 | closed | 接受：与 E5 线损页、E6 驱动映射页同形；E3 令牌契约要求换 controller 使旧确认失效，替换后的用例断言更严格（两个 controller 都不启动）；异常路径由 `review/probe.txt` 的 `factory_failure.*` 4 项验证（清确认、报错、不启动） | E11 | E7 行、`tests/ui/test_amplifier_page.py`、`test_results/pg05/E7/review/probe.txt` |
 | D-149 | E7 | 双端缺输入提示称谓不同（Widgets“主功放” / Quick“主功放测量”）；`dual_end.py` 按日志类别与计数对照，不逐字比较视图称谓 | 文档 | 低 | 否 | closed | 接受：计划比对判据只要求两种驱动模式、恢复重试、关窗与迟到事件一致；忙碌反馈、确认期与终态文案逐项一致；称谓差异属既有视图文案，未改行为 | 无 | `dual-end.txt`、E7 行 |
 | D-150 | E7 | 范围外直接消费者测试机械适配：`test_archival_display.py` 功放归档用例改为异步接线确认后再观察；`test_measurement_start_facade.py` 把功放页并入 `preflight` + `_submit_start` 分支并删除已无页面使用的 `prepare` else 分支；`test_simulated_run_lifecycle.py` 功放接线替身改真实 `QDialog` 并在确认后等待完成、删除随附无用的 `_Dialog` | 范围偏差 | 低 | 否 | closed | 接受：审查逐行核对删除行，断言未删除、未跳过、未放宽；实际落点仍在 `tests/` 直接消费者；计划点名的 `test_amplifier_recovery_progress.py` 复核无 diff | 无 | `diff.txt`、`review/review-notes.md`、E7 行 |
+| D-151 | E8 | 共享 `CableLossResults`/`CableLossSnapshot` 的公开面（`store/merge/load/clear/select/follow_latest/snapshot/flush/pending` 与快照字段）由本步首次定型；计划只描述职责，未逐项点名 | 未授权决定 | 低 | 否 | closed | 接受：本步即该契约的最小定型形态；11 项直接用例、双端 12 场景矩阵与 12 个变异覆盖；`pending` 明确为证据用发布标记，生产路径不消费 | E11 沿用同一接口/快照 | `test_results/pg05/E8/reproof.txt`、`mutation.txt`、`projection-cases-after.txt` |
+| D-152 | E8 | 保留 `CableLossPage._set_source_filename` 作为视图私有委托（`set_source` + 标签刷新），供既有页面用例设置“旧来源”场景 | 未授权决定 | 低 | 否 | closed | 接受：不新增公开符号，来源事实仍唯一由共享所有者持有；页面用例与双端矩阵覆盖 | 无 | `tests/ui/test_cable_loss_page.py`、`cable_loss_page.py` |
+| D-153 | E8 | 计划清单 grep `flush_results\|clear_results\|_projection` 还命中 `CalibratedSession` 的驱动/功放同名刷新入口与模块名 `cable_loss_projection` | 计划冲突 | 低 | 否 | closed | 接受：按“线损投影所有权只有一处”解释，驱动/功放刷新属 E9/E10；`CableLossProjection()` 构造与线损字段仍只有共享模块一处 | E9、E10 | `test_results/pg05/E8/checklist.txt`、`reproof.txt` |
+| D-154 | E8 | 首轮 `--layer ui` 因证据脚本 `projection_cases.py` 使用线缆字段字面量触发 `test_cable_field_names_are_confined_to_the_value_objects`（D-094/D-101 同类） | 文档 | 低 | 否 | fixed | 已修：改为 `f"cable{index}"` 生成键名后重跑，`--layer ui` 2065 项 OK，双端矩阵输出不变 | 无 | `projection_cases.py`、`ui.log`、`projection-diff.txt` |
+| D-155 | E8 | Quick 绘图 thunk 现闭包 flush 时快照；发布后、绘制前到达的新点最多滞后约一个发布周期（约 100～200 ms） | 未授权决定 | 低 | 否 | closed | 接受：终态/路径 2 flush 后完整，图表与指标口径一致；`finished/stopped/error_flush` 与路径 2 矩阵、`test_simulated_run_lifecycle` 覆盖 | E11（对照以终态快照为准） | `quick/measurement_session.py:464`、`projection-cases-after.txt`、`integration.log` |
+| D-156 | E8 | Quick `show_loaded_result` 不再发一次中间空发布，最终态一致 | 未授权决定 | 低 | 否 | closed | 接受：`load` 先 materialize 再清空并一次性发布；`load`/`invalid_load` 双端矩阵与页面用例一致 | 无 | `projection-cases-after.txt`、`tests/ui/test_cable_loss_page.py` |
+| D-157 | E8 | `filename=None` 时来源文本由“来源文件：None”变为空 | 未授权决定 | 低 | 否 | closed | 接受：该入口无生产调用者；页面清空路径本就要求隐藏来源行，既有 `test_new_measurement_clears_the_selected_source_filename` 通过 | 无 | `cable_loss_projection.py:150-151`、`tests/ui/test_cable_loss_page.py` |
 
 
 

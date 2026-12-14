@@ -576,7 +576,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E7 功放页接入共享启动会话
 
-- [ ] 完成。预计一天。依赖 E6。
+- [x] 完成。预计一天。依赖 E6。
 - **变更类别**为实现替换（对外契约不变）。
 - **修改范围**为 `presentation/qt/amplifier_page.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/recovery_progress.py`、`presentation/qt/quick/RecoveryProgressWindow.qml`、`tests/ui/test_amplifier_page.py`、`tests/integration/test_amplifier_recovery_progress.py`。
 - **执行策略**为迁移模式检查、确认、提交和停止，恢复事件通过共享会话核对所属阶段及运行后交给现有恢复窗口。

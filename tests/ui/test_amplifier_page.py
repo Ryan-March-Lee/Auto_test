@@ -44,6 +44,7 @@ class Signals:
         for name in (
             "progress", "message", "data_update", "result", "finished",
             "stopped", "error", "rejected", "state_changed", "archival",
+            "recovery_progress",
         ):
             setattr(self, name, Signal())
 
@@ -103,12 +104,23 @@ class AmplifierPageTests(unittest.TestCase):
         self.logs = []
         self.errors = []
         self.dialogs = []
+        self.dialog_types = []
+        self.wiring_dialogs = []
         self.prepared = []
+
+        def wiring_dialog_factory(diagram_type, parent):
+            self.dialog_types.append(diagram_type)
+            self.dialogs.append(True)
+            dialog = QDialog(parent)
+            dialog.setModal(True)
+            self.wiring_dialogs.append(dialog)
+            return dialog
+
         self.page = AmplifierPage(
             config_path_provider=lambda: "config.json",
             run_provider=lambda: self.prepared.append(True) or self.run,
             driver_mode_provider=lambda: True,
-            connection_dialog_factory=lambda *_: self.dialogs.append(True) or Dialog(),
+            connection_dialog_factory=wiring_dialog_factory,
             plot_widget_factory=lambda parent: Plot(parent),
             log_callback=self.logs.append,
             error_callback=self.errors.append,
@@ -155,9 +167,16 @@ class AmplifierPageTests(unittest.TestCase):
         self._select_cable_loss()
         self._select_driver_mapping()
 
+    def _accept_wiring(self) -> None:
+        self.wiring_dialogs[-1].accept()
+
+    def _reject_wiring(self) -> None:
+        self.wiring_dialogs[-1].reject()
+
     def test_start_forwards_command_to_controller(self):
         self._select_both_inputs()
         self.page.start_measurement()
+        self._accept_wiring()
         command = self.controller.calls[0][1]
         self.assertIsInstance(command, MeasurementCommand)
         self.assertEqual(command.config_path, "config.json")
@@ -183,6 +202,7 @@ class AmplifierPageTests(unittest.TestCase):
         self.page._driver_mode_provider = lambda: False
 
         self.page.start_measurement()
+        self._accept_wiring()
 
         command = self.controller.calls[0][1]
         self.assertEqual(
@@ -205,24 +225,261 @@ class AmplifierPageTests(unittest.TestCase):
         self.page.start_measurement()
         self.assertEqual(self.controller.calls, [])
 
-    def test_start_submits_to_the_controller_checked_before_the_dialog(self):
+    def test_rebinding_the_controller_voids_an_open_confirmation(self):
         self._select_both_inputs()
         checked = self.controller
         replacement = Controller()
 
-        def factory(*_args):
-            # 模态接线对话框运行期间 controller 可能被重新绑定：启动必须继续
-            # 提交给完成前置检查的那一个，而不是事后重新读取的 controller。
-            self.page.bind_controller(replacement)
-            return Dialog()
-
-        self.page._connection_dialog_factory = factory
-
         self.page.start_measurement()
+        # 确认期间 controller 被重新绑定即作废本次确认，启动不能落到事前检查过的
+        # controller，也不能落到新的 controller。
+        self.page.bind_controller(replacement)
+        self._accept_wiring()
 
-        self.assertEqual(len(checked.calls), 1)
-        self.assertEqual(checked.calls[0][0], "start")
+        self.assertEqual(checked.calls, [])
         self.assertEqual(replacement.calls, [])
+        self.assertIsNone(self.page._wiring)
+        self.assertFalse(self.page._page_session.snapshot().confirmation_pending)
+
+    def test_the_wiring_dialog_return_goes_through_the_shared_session(self):
+        self._select_both_inputs()
+        self.page.start_measurement()
+        wiring = self.page._wiring
+        self.assertIsNotNone(wiring)
+        self.assertIs(wiring.token, self.page._page_session.confirmation_token)
+        adapter = self.page.quick_controls.adapter
+        self.assertFalse(adapter.canStart)
+        self.assertFalse(adapter.canStop)
+        self.assertFalse(adapter.canLoad)
+        self.assertEqual(adapter.statusText, "等待确认路径 1 接线")
+        self.assertEqual(self.prepared, [True])
+        self._reject_wiring()
+        self.assertIsNone(self.page._wiring)
+        self.assertEqual(self.controller.calls, [])
+
+    def test_accepted_start_counts_match_the_shared_session_and_controller(self):
+        self._select_both_inputs()
+        self.page.start_measurement()
+        self._accept_wiring()
+        snapshot = self.page._page_session.snapshot()
+        self.assertEqual((snapshot.start_confirmations, snapshot.start_commits), (1, 1))
+        self.assertEqual([call[0] for call in self.controller.calls], ["start"])
+        # preflight 与确认后的 revalidate 各读一次当前运行：令牌按“同一运行对象”判定。
+        self.assertEqual(self.prepared, [True, True])
+
+    def test_a_late_confirmation_for_a_replaced_run_does_not_start(self):
+        self._select_both_inputs()
+        self.page.start_measurement()
+        wiring = self.page._wiring
+        # 同一个 run_id 换成新实例也算换运行：确认期间冻结的对象才是本次启动的运行。
+        self.run = type(self.run)()
+        self.page._finish_wiring(wiring, QDialog.Accepted)
+        self.assertEqual(self.controller.calls, [])
+        self.assertEqual(self.page._page_session.snapshot().start_commits, 0)
+
+    def test_a_late_confirmation_for_a_changed_selection_does_not_start(self):
+        self._select_both_inputs()
+        self.page.start_measurement()
+        wiring = self.page._wiring
+        self._select_cable_loss("other.json", "2026-11-12T04:05:06+00:00")
+        self.page._finish_wiring(wiring, QDialog.Accepted)
+        self.assertEqual(self.controller.calls, [])
+        self.assertFalse(self.page._page_session.snapshot().confirmation_pending)
+
+    def test_an_active_run_invalidates_the_open_confirmation(self):
+        self._select_both_inputs()
+        self.page.start_measurement()
+        state = type("State", (), {
+            "kind": MeasurementKind.AMPLIFIER,
+            "status": MeasurementStatus.RUNNING,
+            "is_active": True,
+        })()
+        self.controller.state = state
+        self.controller.signals.state_changed.emit(state)
+        self.assertIsNone(self.page._wiring)
+        self.assertFalse(self.page._page_session.snapshot().confirmation_pending)
+        self.assertFalse(self.page.quick_controls.adapter.canStart)
+        self.assertEqual(self.controller.calls, [])
+
+    def test_closing_the_page_cancels_the_open_confirmation(self):
+        self._select_both_inputs()
+        self.page.start_measurement()
+        self.page.close()
+        self.assertIsNone(self.page._wiring)
+        self.assertTrue(self.page._page_session.closed)
+        self.assertFalse(self.page._page_session.snapshot().confirmation_pending)
+
+    def test_an_active_run_on_another_stage_shows_idle_text_and_blocks_start(self):
+        state = type("State", (), {
+            "kind": MeasurementKind.CABLE_LOSS,
+            "status": MeasurementStatus.RUNNING,
+            "is_active": True,
+        })()
+        self.controller.state = state
+        self.controller.signals.state_changed.emit(state)
+        adapter = self.page.quick_controls.adapter
+        self.assertFalse(adapter.canStart)
+        self.assertFalse(adapter.canStop)
+        self.assertFalse(adapter.canLoad)
+        self.assertEqual(adapter.statusText, "等待测量")
+
+    def test_a_terminal_run_returns_the_control_text_to_idle(self):
+        state = type("State", (), {
+            "kind": MeasurementKind.AMPLIFIER,
+            "status": MeasurementStatus.COMPLETED,
+            "is_active": False,
+        })()
+        self.controller.state = state
+        self.controller.signals.state_changed.emit(state)
+        adapter = self.page.quick_controls.adapter
+        self.assertTrue(adapter.canStart)
+        self.assertFalse(adapter.canStop)
+        self.assertTrue(adapter.canLoad)
+        self.assertEqual(adapter.statusText, "等待测量")
+
+    def test_rejected_launch_keeps_the_previous_result_and_reports_the_error(self):
+        self._select_both_inputs()
+        self.page.update_realtime({
+            "frequency": "2.4",
+            "sweep_data": {"input_power_dut": [-10.0], "output_power_dut": [2.0]},
+        })
+
+        def launch(_command):
+            self.controller.signals.data_update.emit({
+                "frequency": "3.5",
+                "sweep_data": {"input_power_dut": [-9.0], "output_power_dut": [3.0]},
+            })
+            self.controller.signals.error.emit("启动被拒绝")
+            return False
+
+        self.controller.start_amplifier = launch
+        self.page.start_measurement()
+        self._accept_wiring()
+        self.assertEqual(self.page.realtime_buffer.frequencies, [2.4])
+        self.assertEqual(self.errors, ["启动被拒绝"])
+        self.assertEqual(self.page._page_session.snapshot().start_commits, 0)
+
+    def test_a_synchronous_result_is_replayed_once_for_an_accepted_start(self):
+        self._select_both_inputs()
+        self.page.update_realtime({
+            "frequency": "2.4",
+            "sweep_data": {"input_power_dut": [-10.0], "output_power_dut": [2.0]},
+        })
+
+        def launch(_command):
+            self.controller.signals.data_update.emit({
+                "frequency": "3.5",
+                "sweep_data": {"input_power_dut": [-9.0], "output_power_dut": [3.0]},
+            })
+            self.controller.signals.finished.emit()
+            return True
+
+        self.controller.start_amplifier = launch
+        self.page.start_measurement()
+        self._accept_wiring()
+        self.assertEqual(self.page.realtime_buffer.frequencies, [3.5])
+        self.assertEqual(self.page._page_session.snapshot().start_commits, 1)
+
+    def test_a_recovery_event_arriving_during_launch_is_replayed_once(self):
+        self._select_both_inputs()
+        received = []
+
+        def receive(_self, event, state):
+            received.append((type(event).__name__, self.page._archival_pending))
+
+        self.page._recovery = type(
+            "Recovery",
+            (),
+            {
+                "clear": lambda self: None,
+                "sync_state": lambda self, state: None,
+                "close": lambda self: None,
+                "receive": receive,
+            },
+        )()
+        event = type(
+            "Progress",
+            (),
+            {
+                "run_id": "run-amplifier",
+                "phase": "reconnecting",
+                "device_kind": "power_supply",
+                "supply_id": "PS1",
+                "message": "reconnecting",
+                "done": 0,
+                "total": 0,
+                "attempt": 0,
+            },
+        )()
+
+        def launch(_command):
+            self.controller.signals.recovery_progress.emit(event)
+            return True
+
+        self.controller.start_amplifier = launch
+        self.page.start_measurement()
+        self._accept_wiring()
+        # 只有启动被接受、归档等待已发布之后才交付恢复事件；直接处理会让
+        # (_archival_pending) 为 False，从而区分“未暂存”的错误实现。
+        self.assertEqual(received, [("Progress", True)])
+
+    def test_driver_off_start_freezes_only_the_cable_loss_snapshot(self):
+        self._select_both_inputs()
+        self.page._driver_mode_provider = lambda: False
+        self.page.start_measurement()
+        wiring = self.page._wiring
+        # 无驱放：启动请求省略映射输入，但仍冻结选择那一刻的线损路径与摘要。
+        expected = self.page._calibration.launch_inputs(requires_driver_mapping=False)
+        request = wiring.token.request
+        self.assertEqual(request.cable_loss_path, Path(expected.cable_loss_path))
+        self.assertEqual(request.cable_loss_digest, expected.cable_loss_digest)
+        self.assertIsNone(request.driver_mapping_path)
+        self.assertIsNone(request.driver_mapping_digest)
+        self._accept_wiring()
+
+    def test_driver_on_start_snapshot_matches_the_e2_selection_snapshot(self):
+        self._select_both_inputs()
+        expected = self.page._calibration.launch_inputs(requires_driver_mapping=True)
+        before = list(self.controller.calls)
+        self.page.start_measurement()
+        wiring = self.page._wiring
+        request = wiring.token.request
+        self.assertEqual(
+            (
+                request.cable_loss_path,
+                request.driver_mapping_path,
+                request.cable_loss_digest,
+                request.driver_mapping_digest,
+            ),
+            (
+                Path(expected.cable_loss_path),
+                Path(expected.driver_mapping_path),
+                expected.cable_loss_digest,
+                expected.driver_mapping_digest,
+            ),
+        )
+        self._accept_wiring()
+        command = self.controller.calls[0][1]
+        self.assertEqual(
+            (
+                command.cable_loss_path,
+                command.driver_mapping_path,
+                command.cable_loss_digest,
+                command.driver_mapping_digest,
+            ),
+            (
+                Path(expected.cable_loss_path),
+                Path(expected.driver_mapping_path),
+                expected.cable_loss_digest,
+                expected.driver_mapping_digest,
+            ),
+        )
+        # 提交后再改选输入不会改写已经冻结的本次启动命令。
+        frozen = self.controller.calls[0][1]
+        self._select_cable_loss("other.json", "2026-11-12T04:05:06+00:00")
+        self.assertEqual(self.controller.calls, before + [("start", frozen)])
+        self.assertIs(self.controller.calls[0][1], frozen)
+        self.assertEqual(frozen.cable_loss_digest, expected.cable_loss_digest)
 
     def test_load_button_offers_both_inputs_and_emits_the_chosen_request(self):
         cable_requests = []
@@ -329,6 +586,7 @@ class AmplifierPageTests(unittest.TestCase):
     def test_data_shows_gain_efficiency_and_dc_power(self):
         self._select_both_inputs()
         self.page.start_measurement()
+        self._accept_wiring()
 
         self.controller.signals.data_update.emit(
             {
@@ -364,6 +622,7 @@ class AmplifierPageTests(unittest.TestCase):
         self._select_cable_loss()
         self.page._driver_mode_provider = lambda: False
         self.page.start_measurement()
+        self._accept_wiring()
         self.assertEqual(self.errors, [])
         self.assertEqual(self.controller.calls[0][0], "start")
 
@@ -391,6 +650,7 @@ class AmplifierPageTests(unittest.TestCase):
         self._select_cable_loss()
         self.page._driver_mode_provider = lambda: False
         self.page.start_measurement()
+        self._accept_wiring()
         self.assertEqual(len(self.controller.calls), 1)
 
         # 配置改成有驱放后，同一个页面在下一次开始时重新要求驱动映射。
@@ -408,6 +668,7 @@ class AmplifierPageTests(unittest.TestCase):
         self.page._driver_mode_provider = lambda: False
         self.page.on_activated()
         self.page.start_measurement()
+        self._accept_wiring()
 
         self.assertEqual(self.errors, [])
         self.assertEqual(self.controller.calls[0][0], "start")
@@ -429,6 +690,7 @@ class AmplifierPageTests(unittest.TestCase):
             ["cable_loss", "driver_mapping"],
         )
         self.page.start_measurement()
+        self._accept_wiring()
         self.assertEqual(self.errors, [])
         self.assertEqual(self.controller.calls[0][0], "start")
 

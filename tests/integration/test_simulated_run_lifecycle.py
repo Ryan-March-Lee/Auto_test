@@ -76,16 +76,6 @@ def _destroy_window(window) -> None:
     gc.collect()
 
 
-class _Dialog:
-    """固定返回值的接线确认替身；``exec()`` 立即返回，不进入嵌套事件循环。"""
-
-    def __init__(self, result=QDialog.Accepted):
-        self._result = result
-
-    def exec(self):
-        return self._result
-
-
 @unittest.skipUnless(gui_dependencies_available(), "当前环境缺少完整 GUI 依赖")
 class SimulatedRunLifecycleTests(unittest.TestCase):
     @classmethod
@@ -165,12 +155,14 @@ class SimulatedRunLifecycleTests(unittest.TestCase):
         self.addCleanup(_destroy_window, window)
         # Mock 场景/正式结果仍读仓库跟踪的数据包；仿真数据根由窗口的临时根派生。
         window.coordinator._mock_paths = MockDataPathService(PROJECT_ROOT)
-        # 驱动映射页的启动确认改为与独立 QML 相同的异步接线浮层：用真实 QDialog
-        # 承载返回信号；主功放页仍在 E7 之前走同步 exec 替身。
+        # 两个 Widgets 测量页的启动确认都与独立 QML 相同：用真实 QDialog 承载异步
+        # 接线返回，页面把结果交给共享启动会话。
         window.driver_mapping_page._connection_dialog_factory = (
             lambda _kind, parent: QDialog(parent)
         )
-        window.amplifier_page._connection_dialog_factory = lambda _kind, _parent: _Dialog()
+        window.amplifier_page._connection_dialog_factory = (
+            lambda _kind, parent: QDialog(parent)
+        )
         return window
 
     def _load_snapshot(self, window, snapshot):
@@ -461,6 +453,9 @@ class SimulatedRunLifecycleTests(unittest.TestCase):
         click_stage(rail, "amplifier")
         self.assertIs(window.tab_widget.currentWidget(), window.amplifier_page)
         window.amplifier_page.start_measurement()
+        amplifier_wiring = window.amplifier_page._wiring
+        self.assertIsNotNone(amplifier_wiring)
+        amplifier_wiring.dialog.accept()
         self._wait_for_status(window, MeasurementStatus.COMPLETED)
         amplifier_page = window.amplifier_page
         self.assertEqual(

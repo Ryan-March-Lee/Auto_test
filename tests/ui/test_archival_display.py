@@ -230,7 +230,7 @@ class AmplifierPageArchivalLogTests(unittest.TestCase):
             config_path_provider=lambda: "config.json",
             run_provider=lambda: self.run,
             driver_mode_provider=lambda: True,
-            connection_dialog_factory=lambda *_: Dialog(),
+            connection_dialog_factory=lambda _kind, parent: QDialog(parent),
             plot_widget_factory=lambda parent: Plot(parent),
             log_callback=self.logs.append,
             error_callback=lambda _message: None,
@@ -259,8 +259,12 @@ class AmplifierPageArchivalLogTests(unittest.TestCase):
         self.logs.clear()
         self.locations.clear()
 
-    def test_start_announces_automatic_archival(self):
+    def _start_confirmed(self):
         self.page.start_measurement()
+        self.page._wiring.dialog.accept()
+
+    def test_start_announces_automatic_archival(self):
+        self._start_confirmed()
 
         self.assertIn("测量结束后将自动归档结果", _log_text(self.logs))
         # 控制台会在开始前展示运行目录；开始测量本身不能解析任何交付产物路径。
@@ -270,7 +274,7 @@ class AmplifierPageArchivalLogTests(unittest.TestCase):
         )
 
     def test_progress_until_scan_end_promises_saving_and_generation(self):
-        self.page.start_measurement()
+        self._start_confirmed()
         self.controller.state = type(
             "State",
             (),
@@ -342,7 +346,7 @@ class AmplifierPageArchivalLogTests(unittest.TestCase):
         self.assertEqual(self.logs, [])
 
     def test_finished_without_outcome_reports_unknown_status(self):
-        self.page.start_measurement()
+        self._start_confirmed()
         self.logs.clear()
         self.controller.signals.finished.emit()
 
@@ -352,7 +356,7 @@ class AmplifierPageArchivalLogTests(unittest.TestCase):
         self.assertFalse(self.page._archival_pending)
 
     def test_error_and_stop_show_distinct_prompts(self):
-        self.page.start_measurement()
+        self._start_confirmed()
         self.controller.signals.error.emit("仪器无响应")
 
         self.assertIn("[归档错误]", _log_text(self.logs))
@@ -360,7 +364,7 @@ class AmplifierPageArchivalLogTests(unittest.TestCase):
         self.assertFalse(self.page._archival_pending)
 
         self.logs.clear()
-        self.page.start_measurement()
+        self._start_confirmed()
         self.controller.signals.stopped.emit("用户停止")
 
         self.assertIn("已停止", _log_text(self.logs))
@@ -375,7 +379,7 @@ class AmplifierPageArchivalLogTests(unittest.TestCase):
                 )
             )
         )
-        self.page.start_measurement()
+        self._start_confirmed()
         self.logs.clear()
 
         self.controller.signals.stopped.emit("用户停止")
@@ -384,7 +388,7 @@ class AmplifierPageArchivalLogTests(unittest.TestCase):
         self.assertIn(partial_path, _log_text(self.logs))
 
     def test_outcome_that_is_not_a_formal_dto_is_reported(self):
-        self.page.start_measurement()
+        self._start_confirmed()
         self.logs.clear()
         bogus = type("Outcome", (), {"stage": "amplifier"})()
         self.controller.signals.archival.emit(bogus)
@@ -395,7 +399,7 @@ class AmplifierPageArchivalLogTests(unittest.TestCase):
     def test_start_rejected_by_controller_leaves_no_waiting_log(self):
         self.controller.start_result = False
 
-        self.page.start_measurement()
+        self._start_confirmed()
 
         self.assertNotIn("自动归档", _log_text(self.logs))
         self.assertIsNone(self.page._archival_summary)
@@ -404,7 +408,7 @@ class AmplifierPageArchivalLogTests(unittest.TestCase):
     def test_start_failure_reported_by_controller_is_not_overwritten(self):
         self.controller.start_error = "用例构造失败: 缺少驱动映射输入"
 
-        self.page.start_measurement()
+        self._start_confirmed()
 
         # controller 先发出 error 再返回 False：拒绝启动的中性提示不能覆盖失败原因。
         self.assertIn("测试异常", _log_text(self.logs))
@@ -416,7 +420,7 @@ class AmplifierPageArchivalLogTests(unittest.TestCase):
         self.logs.clear()
         self.controller.start_result = False
 
-        self.page.start_measurement()
+        self._start_confirmed()
 
         # 上一次测量的归档结果仍然成立，不能被一次被拒绝的启动清零。
         self.assertIsNotNone(self.page._archival_summary)
@@ -424,7 +428,7 @@ class AmplifierPageArchivalLogTests(unittest.TestCase):
         self.assertFalse(self.page._archival_pending)
 
     def test_switching_run_clears_the_previous_summary(self):
-        self.page.start_measurement()
+        self._start_confirmed()
         self.controller.signals.archival.emit(_amplifier_outcome())
         self.logs.clear()
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from PySide6.QtCore import Signal
@@ -30,6 +31,7 @@ from .measurement_console_model import (
     run_session_check,
     wiring_check,
 )
+from .measurement_page_session import MeasurementPageSession
 from .measurement_controls import (
     MeasurementAction,
     MeasurementControlPresenter,
@@ -57,6 +59,14 @@ from .theme import (
     set_button_variant,
 )
 from .quick.measurement_controls import QuickMeasurementControls
+
+
+@dataclass
+class _WiringConfirm:
+    """一次启动接线确认的会话令牌与对话框；返回结果只交回共享会话裁决。"""
+
+    token: Any
+    dialog: QDialog | None = None
 
 
 class AmplifierPage(
@@ -96,6 +106,10 @@ class AmplifierPage(
         self._start_facade = MeasurementStartFacade(
             config_path_provider=config_path_provider,
         )
+        # 启动确认、提交与停止编排由双端共享的页面会话唯一持有；页面只弹窗与绑定。
+        self._page_session = MeasurementPageSession(MeasurementKind.AMPLIFIER)
+        self._wiring: _WiringConfirm | None = None
+        self._submitting = False
         self._driver_mode_provider = driver_mode_provider
         self._connection_dialog_factory = connection_dialog_factory
         self._plot_widget_factory = plot_widget_factory
@@ -208,19 +222,53 @@ class AmplifierPage(
     def _refresh_controls(self, state=None):
         if state is None:
             state = getattr(self.controller, "state", None)
+        # 忙碌判据与共享会话一致：任何阶段的进行中测量都关闭“开始/加载”，
+        # 不能只在“本页没有活动测量”时放行。
+        active = bool(
+            getattr(self.controller, "is_busy", getattr(state, "is_active", False))
+        )
+        snapshot = self._page_session.snapshot()
+        idle = (
+            not active
+            and self._wiring is None
+            and not self._submitting
+            and not self._closed
+        )
         availability = self.controls.availability(state)
+        # 控制面文案取自共享快照：别的阶段运行时、以及本页终态之后都回到“等待测量”，
+        # 与独立 QML 会话的控制面语义相同（终态事实仍由阶段条/状态面板呈现）。
+        status = snapshot.status if snapshot.own_run else MeasurementStatus.IDLE
+        if status.is_terminal:
+            status = MeasurementStatus.IDLE
         self.quick_controls.adapter.publish(
             start=(
-                not self._closed
+                idle
+                and self.controller is not None
                 and availability.is_enabled(MeasurementAction.START)
                 and not self._start_facade.stage_start_reason(MeasurementKind.AMPLIFIER)
             ),
-            stop=not self._closed and availability.is_enabled(MeasurementAction.STOP),
-            load=not self._closed and not state_is_active(state),
-            status=getattr(state, "status", MeasurementStatus.IDLE),
+            stop=(
+                not self._closed
+                and availability.is_enabled(MeasurementAction.STOP)
+                and status is not MeasurementStatus.STOPPING
+            ),
+            load=idle,
+            status=status,
+            confirming=snapshot.confirmation_pending,
         )
 
     def start_measurement(self) -> None:
+        """按下“开始”：共享会话裁决确认令牌、提交与事件暂存。
+
+        页面只保留两项页面专属判断：忙碌时先让 facade 报告更直接的原因；校准输入
+        （驱动模式）是主功放测量的前置条件，没有显式选择时在页面拦下。启动输入快照
+        在 preflight 前一次性冻结，接线确认的 QDialog 返回统一交给
+        :meth:`MeasurementPageSession.confirm_start`（身份、换运行与重新 preflight
+        都由共享会话执行）。
+        """
+        if self._closed or self._submitting or self._wiring is not None:
+            return
+        controller = self.controller
         # 校准输入是主功放测量的前置条件：驱动关闭只要求线损，驱动开启要求线损
         # 和驱动映射。这里在每次点击时按当前驱动模式重新判定，配置在页面外被修改
         # 后不会沿用上一次的结论；未选择时直接拦下，不打开接线确认、不提交
@@ -229,7 +277,7 @@ class AmplifierPage(
         #
         # 其它页面测量运行时先让 facade 统一报告“已有测量正在运行”，不要用
         # 输入缺失掩盖更直接的原因；忙碌判据来自 facade 的 is_busy。
-        if self.controller is not None and not is_busy(self.controller):
+        if controller is not None and not is_busy(controller):
             self._sync_driver_input_availability()
             missing = self._calibration.prompt(
                 "主功放", requires_driver_mapping=bool(self._driver_mode_provider())
@@ -238,57 +286,158 @@ class AmplifierPage(
                 self._error_callback(missing)
                 self._log_callback("未选择主功放必需的校准输入，主功放测试未启动")
                 return
-        # controller 只在 prepare 时读取一次：决策携带检查过的那个对象，接线对话框
-        # 的嵌套事件循环返回后不会重新读取 self.controller。启动输入快照同时冻结，
-        # 本次运行不会因为运行中改动选择而换输入。
+        # controller 只在 preflight 时读取一次：决策携带检查过的那个对象，接线确认
+        # 的异步返回后不会重新读取 self.controller。启动输入快照同时冻结，本次运行
+        # 不会因为运行中改动选择而换输入。
         launch = self._calibration.launch_inputs(
             requires_driver_mapping=bool(self._driver_mode_provider())
         )
-        decision = self._start_facade.prepare(
-            lambda: StartMeasurementRequest.from_session(
-                MeasurementKind.AMPLIFIER,
-                self._run_provider(),
-                **launch.request_fields(),
-            ),
-            controller=self.controller,
-            confirm_connection=self._confirm_start_connection,
-        )
-        if not decision.ready:
-            decision.report(self._log_callback, self._error_callback)
-            return
-        self._log_callback("主功放现场接线已确认")
-        self.reset_realtime_data()
-        # “等待归档”只在 controller 接受启动之后出现。
-        self._archival_try_start(
-            lambda: decision.launch(),
-            "主功放测试未能启动，未开始测量",
-        )
+        self._submitting = True
+        try:
+            checked = self._start_facade.preflight(
+                lambda: StartMeasurementRequest.from_session(
+                    MeasurementKind.AMPLIFIER,
+                    self._run_provider(),
+                    **launch.request_fields(),
+                ),
+                controller=controller,
+            )
+            if not isinstance(checked, StartMeasurementRequest):
+                checked.report(self._log_callback, self._error_callback)
+                return
+            if not self._page_session.request_start(
+                controller=controller,
+                run_id=self._current_run_id(),
+                request=checked,
+            ):
+                return
+            self._open_wiring(self._page_session.confirmation_token)
+        finally:
+            self._submitting = False
+            self._refresh_controls()
 
-    def on_activated(self) -> None:
-        """配置可能在别的页面被修改：回到本页时重新同步加载数据入口。"""
-        super().on_activated()
-        self._sync_driver_input_availability()
-
-    def close(self) -> None:
-        self._recovery.close()
-        super().close()
-
-    def _confirm_start_connection(self) -> bool:
-        """按驱动模式选择连接图，接受才算完成接线确认。"""
-        diagram = (
+    def _wiring_diagram_type(self) -> str:
+        """按驱动模式选择连接图；接线确认与查看连接图共用同一结论。"""
+        return (
             "amplifier_test"
             if self._driver_mode_provider()
             else "amplifier_test_no_driver"
         )
-        return self._connection_dialog_factory(diagram, self).exec() == QDialog.Accepted
+
+    def _open_wiring(self, token: Any) -> None:
+        """打开启动接线确认；对话框返回只经 ``_finish_wiring`` 进入共享确认接口。"""
+        try:
+            dialog = self._connection_dialog_factory(
+                self._wiring_diagram_type(), self
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            self._page_session.cancel_confirmation()
+            self._error_callback(f"无法打开接线确认: {error}")
+            return
+        wiring = _WiringConfirm(token=token, dialog=dialog)
+        self._wiring = wiring
+        self._refresh_controls()
+        if self._wiring is not wiring:
+            dialog.deleteLater()
+            return
+        dialog.finished.connect(lambda result: self._finish_wiring(wiring, result))
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.open()
+
+    def invalidate_wiring(self) -> None:
+        """作废旧确认并关闭对话框；换 controller、窗口关闭或观测到活动测量时调用。"""
+        self._page_session.cancel_confirmation()
+        wiring, self._wiring = self._wiring, None
+        if wiring is not None and wiring.dialog is not None:
+            wiring.dialog.reject()
+        self._refresh_controls()
+
+    def bind_controller(self, controller: Any) -> None:
+        if controller is not self.controller:
+            self.invalidate_wiring()
+        super().bind_controller(controller)
+
+    def _finish_wiring(self, wiring: _WiringConfirm, result: int) -> None:
+        if self._wiring is not wiring:
+            return
+        self._wiring = None
+        self._submitting = True
+        try:
+            self._submit_start(wiring.token, result == QDialog.Accepted)
+        finally:
+            self._submitting = False
+            self._refresh_controls()
+
+    def _submit_start(self, token: Any, accepted: bool) -> None:
+        """把 QDialog 的返回交给共享会话；接受后才构命令并提交 controller。"""
+
+        def revalidate() -> StartMeasurementRequest | None:
+            controller = self.controller
+            if self._closed or controller is None:
+                return None
+            launch = self._calibration.launch_inputs(
+                requires_driver_mapping=bool(self._driver_mode_provider())
+            )
+            checked = self._start_facade.preflight(
+                lambda: StartMeasurementRequest.from_session(
+                    MeasurementKind.AMPLIFIER,
+                    self._run_provider(),
+                    **launch.request_fields(),
+                ),
+                controller=controller,
+            )
+            if isinstance(checked, StartMeasurementRequest):
+                return checked
+            checked.report(self._log_callback, self._error_callback)
+            return None
+
+        if not self._page_session.confirm_start(
+            accepted,
+            token=token,
+            controller=self.controller,
+            run_id=self._current_run_id(),
+            revalidate=revalidate,
+        ):
+            return
+        decision = self._start_facade.prepare_confirmed(
+            token.request, controller=token.controller
+        )
+        self._log_callback("主功放现场接线已确认")
+        started = self._page_session.commit_launch(
+            decision.launch,
+            replace_results=self.reset_realtime_data,
+            error_feedback=(self._on_error,),
+            before_replay=lambda launch: self._archival_try_start(
+                launch, "主功放测试未能启动，未开始测量"
+            ),
+        )
+        self._page_session.finish_submission(bool(started))
+
+    def on_activated(self) -> None:
+        """配置可能在别的页面被修改：回到本页时重新同步加载数据入口。"""
+        super().on_activated()
+        token = self._page_session.confirmation_token
+        if (
+            self._archival_run_id_provider is not None
+            and token is not None
+            and self._current_run_id() != token.run_id
+        ):
+            self.invalidate_wiring()
+        self._sync_driver_input_availability()
+
+    def close(self) -> None:
+        self.invalidate_wiring()
+        self._page_session.close()
+        self._recovery.close()
+        super().close()
 
     def stop_measurement(self) -> None:
         if self.controller is not None:
+            self.invalidate_wiring()
             self.controller.stop()
 
     def show_connection_diagram(self) -> None:
-        diagram = "amplifier_test" if self._driver_mode_provider() else "amplifier_test_no_driver"
-        self._connection_dialog_factory(diagram, self).exec()
+        self._connection_dialog_factory(self._wiring_diagram_type(), self).exec()
 
     def _load_targets(self) -> tuple[LoadTarget, ...]:
         """当前驱动模式下可加载的校准数据。
@@ -440,6 +589,12 @@ class AmplifierPage(
         if update_plot is not None:
             update_plot(dict(data))
 
+    def update_realtime(self, data: Any) -> None:
+        """实时数据入口：启动提交未返回时先暂存，由共享会话按原顺序重放一次。"""
+        if self._page_session.defer_launch_event(self.update_realtime, data):
+            return
+        super().update_realtime(data)
+
     def _measurement_active(self) -> bool:
         controller = getattr(self, "controller", None)
         if controller is None:
@@ -505,6 +660,9 @@ class AmplifierPage(
             )
 
     def _on_state_changed(self, state: Any) -> None:
+        self._page_session.observe(state)
+        if self._wiring is not None and state_is_active(state):
+            self.invalidate_wiring()
         self._recovery.sync_state(state)
         self.controls.apply(state)
         self._refresh_controls(state)
@@ -514,14 +672,33 @@ class AmplifierPage(
         self._refresh_console()
 
     def _on_recovery_progress(self, event) -> None:
-        if not self._closed:
-            self._recovery.receive(event, self.controller.state)
+        # 恢复事件入口只有两处：共享会话先裁决启动暂存/所属阶段，恢复窗口再按当前
+        # 运行身份过滤并打开进度窗。
+        if self._closed:
+            return
+        if self._page_session.defer_launch_event(self._on_recovery_progress, event):
+            return
+        if self.controller is None:
+            return
+        self._recovery.receive(event, self.controller.state)
+
+    def _on_archival_progress(self, value: Any) -> None:
+        if self._page_session.defer_launch_event(self._on_archival_progress, value):
+            return
+        super()._on_archival_progress(value)
+
+    def show_archival(self, outcome: Any) -> None:
+        if self._page_session.defer_launch_event(self.show_archival, outcome):
+            return
+        super().show_archival(outcome)
 
     def set_animations_enabled(self, enabled: bool) -> None:
         """外壳关闭动效时，读数条的数值淡入与呼吸点一起落到静态外观。"""
         self.readout.set_animations_enabled(enabled)
 
     def _on_error(self, message: str) -> None:
+        if self._page_session.defer_launch_event(self._on_error, message):
+            return
         if not self._archival_is_for_this_page():
             return
         self._publish_idle_controls()
@@ -531,6 +708,8 @@ class AmplifierPage(
         self._error_callback(message)
 
     def _on_stopped(self, reason: str) -> None:
+        if self._page_session.defer_launch_event(self._on_stopped, reason):
+            return
         if not self._archival_is_for_this_page():
             return
         self._publish_idle_controls()
@@ -539,6 +718,8 @@ class AmplifierPage(
         self._archival_test_stopped(reason, self._partial_result_path())
 
     def _on_finished(self) -> None:
+        if self._page_session.defer_launch_event(self._on_finished):
+            return
         if not self._archival_is_for_this_page():
             return
         self._publish_idle_controls()
@@ -552,6 +733,7 @@ class AmplifierPage(
         self.quick_controls.adapter.publish(
             start=not self._closed, stop=False, load=not self._closed,
             status=MeasurementStatus.IDLE,
+            confirming=self._page_session.snapshot().confirmation_pending,
         )
 
     def _show_error(self, message: str) -> None:

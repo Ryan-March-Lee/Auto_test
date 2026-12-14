@@ -127,7 +127,8 @@ def _prepare_fixture(root: Path, *, no_driver: bool = False) -> None:
 
 
 def _child_source(frontend: str, fixture: Path, page: str, output: Path,
-                  measurement_parity: bool = False, rack_parity: bool = False) -> str:
+                  measurement_parity: bool = False, rack_parity: bool = False,
+                  power_parity: bool = False) -> str:
     return f'''\
 import json
 import os
@@ -482,6 +483,12 @@ if {measurement_parity!r}:
     record["measurementParity"] = capture_measurement_states(
         frontend, window, None if frontend == "widgets" else wizard, stage, output, pump,
     )
+if {power_parity!r}:
+    from tools.capture_power_parity import capture_power_states
+    record["powerParity"] = capture_power_states(
+        frontend, window, None if frontend == "widgets" else wizard, output, pump,
+        run_discovery, continue_from_discovery,
+    )
 print(json.dumps(record, ensure_ascii=True))
 if frontend == "widgets":
     if not window.close():
@@ -502,7 +509,8 @@ pump(5)
 
 
 def _run_capture(frontend: str, page: str, fixture: Path, output: Path,
-                 measurement_parity: bool = False, rack_parity: bool = False) -> dict:
+                 measurement_parity: bool = False, rack_parity: bool = False,
+                 power_parity: bool = False) -> dict:
     environment = dict(os.environ)
     environment["QT_QUICK_BACKEND"] = "software"
     environment["PYTHONIOENCODING"] = "utf-8"
@@ -516,7 +524,8 @@ def _run_capture(frontend: str, page: str, fixture: Path, output: Path,
         with TemporaryDirectory(prefix="qml-parity-child-") as temporary:
             script_path = Path(temporary) / f"{frontend}_{page}.py"
             script_path.write_text(
-                _child_source(frontend, fixture, page, output, measurement_parity, rack_parity), encoding="utf-8",
+                _child_source(frontend, fixture, page, output, measurement_parity,
+                              rack_parity, power_parity), encoding="utf-8",
             )
             completed = subprocess.run(
                 [str(INTERPRETER), str(script_path)],
@@ -554,10 +563,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--measurement-parity", action="store_true",
                         help="Also capture geometry, live data, and transitions for one measurement page")
     parser.add_argument("--rack-parity", action="store_true", help="Capture rack states and synchronized flight frames")
+    parser.add_argument("--power-parity", action="store_true",
+                        help="Capture power states, critical rectangles and card animation frames")
     parser.add_argument("--no-driver", action="store_true", help="Use the direct-drive amplifier fixture")
     args = parser.parse_args(argv)
     if args.rack_parity and args.page != ["rack"]:
         parser.error("--rack-parity requires --page rack")
+    if args.power_parity and args.page != ["power"]:
+        parser.error("--power-parity requires --page power")
     if args.measurement_parity and (not args.page or len(args.page) != 1 or args.page[0] not in (
             "cable_loss", "driver_mapping", "amplifier")):
         parser.error("--measurement-parity requires exactly one measurement --page")
@@ -588,7 +601,8 @@ def main(argv: list[str] | None = None) -> int:
                     _prepare_fixture(fixture, no_driver=args.no_driver)
                     print(f"Capturing {page}/{frontend} ...", flush=True)
                     records[f"{page}.{frontend}"] = _run_capture(
-                        frontend, page, fixture, output, args.measurement_parity, args.rack_parity,
+                        frontend, page, fixture, output, args.measurement_parity,
+                        args.rack_parity, args.power_parity,
                     )
             widgets, qml = (records[f"{page}.{frontend}"] for frontend in ("widgets", "qml"))
             conditions = ("width", "height", "devicePixelRatio", "logicalDpi", "clientSize",
@@ -610,6 +624,13 @@ def main(argv: list[str] | None = None) -> int:
                 comparison = compare_rack_states(widgets, qml)
                 (output / "geometry.json").write_text(
                     json.dumps(comparison, indent=2) + "\n", encoding="utf-8",
+                )
+            if args.power_parity:
+                from tools.capture_power_parity import compare_power_states
+                comparison = compare_power_states(widgets, qml)
+                (output / "geometry.json").write_text(
+                    json.dumps(comparison, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
                 )
     except Exception:
         shutil.rmtree(output, ignore_errors=True)
@@ -690,6 +711,38 @@ def main(argv: list[str] | None = None) -> int:
         common["not_compared"]["rack"] = ["Interactive drag preview pixels"]
         common["observed_differences"]["rack"] = ["QML retains the motion toggle when enabled; minor outline and antialiasing differences remain."]
         common["baseline_status"] = "phase_1_rack_evidence; see the page acceptance record"
+        common.pop("next_page")
+    if args.power_parity:
+        common["source_files"]["power"].extend([
+            "presentation/qt/power_card.py",
+            "presentation/qt/power_card_paint.py",
+            "presentation/qt/power_card_model.py",
+            "presentation/qt/power_card_morph.py",
+            "presentation/qt/power_card_morph_scene.py",
+            "presentation/qt/quick/PowerSupplyCard.qml",
+            "presentation/qt/quick/power_form.py",
+            "presentation/qt/quick/power_edit_session.py",
+            "presentation/qt/quick/card_paint_types.py",
+            "tools/capture_power_parity.py",
+        ])
+        common["tests"]["power"].extend([
+            "tests/ui/test_quick_power_calibration_fill.py",
+            "tests/integration/test_quick_configuration_wizard.py",
+        ])
+        common["animations"] = (
+            "Static states use disabled motion. Reel (700 ms OutExpo), Cal. (240 ms OutCubic) "
+            "and card expand (520 ms InOutCubic) frames are frozen at matching progress values; "
+            "the end frame shows the settled page after skipping the remaining motion."
+        )
+        common["not_compared"]["power"] = [
+            "Antialiasing and text-metric pixels on the card face",
+            "Edited numeric values, invalid input and disabled-channel states",
+            "Layouts with more than two supplies or a non-default rack layout",
+        ]
+        common["observed_differences"]["power"] = [
+            "QML keeps the production motion toggle at the top right; Widgets has no such control.",
+        ]
+        common["baseline_status"] = "phase_1_power_evidence; see the page acceptance record"
         common.pop("next_page")
     source_digests = {}
     for paths in common["source_files"].values():
@@ -814,6 +867,17 @@ def main(argv: list[str] | None = None) -> int:
         ]
     if args.rack_parity:
         lines = ["# QML / Widgets rack parity", "", "See `geometry.json` and `baseline.json` for measured geometry, states and frame times.", ""]
+    if args.power_parity:
+        lines = [
+            "# QML / Widgets power parity",
+            "",
+            f"- Base commit: `{current_commit}`.",
+            "- Production windows use isolated Mock fixtures and a fixed 1280×820 logical-pixel client area.",
+            "- `baseline.json` records capture conditions, source digests, and per-frontend states and frames.",
+            "- `geometry.json` records the four state rectangles (empty, bound, direct drive, read-only) and their per-coordinate logical-pixel deltas.",
+            "- `sha256.json` records every PNG produced by this run.",
+            "",
+        ]
     (output / "README.md").write_text("\n".join(lines), encoding="utf-8")
     hashes = {}
     for path in sorted(output.glob("*.png")):

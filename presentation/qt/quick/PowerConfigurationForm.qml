@@ -82,7 +82,7 @@ Rectangle {
         easing.type: Easing.OutCubic
     }
 
-    //: 与 power_card.py 的 POWER_CARD_WIDTH / POWER_CARD_HEIGHT、
+    //: 与 power_card_model.py 的 POWER_CARD_WIDTH / POWER_CARD_HEIGHT、
     //: power_card_wall._CARD_GAP / _SIDE_MARGIN / _SHADOW_PAD 一致。
     readonly property int cardWidth: root.theme.powerCardWidth
     readonly property int cardHeight: root.theme.powerCardHeight
@@ -162,20 +162,12 @@ Rectangle {
 
         Label {
             text: qsTr("电源配置")
+            objectName: "powerTitle"
             Layout.alignment: Qt.AlignHCenter
             font.pointSize: root.theme.fontPageTitle
             font.weight: Font.Bold
             color: root.theme.text
             opacity: root.introProgress
-        }
-        Label {
-            Layout.fillWidth: true
-            text: root.form.state.readOnly
-            visible: text.length > 0
-            wrapMode: Text.Wrap
-            color: root.theme.warning
-            font.pointSize: root.theme.fontSmall
-            textFormat: Text.PlainText
         }
         ScrollView {
             id: scroller
@@ -183,84 +175,105 @@ Rectangle {
             Layout.fillWidth: true
             Layout.fillHeight: true
             contentWidth: availableWidth
-            contentHeight: cardWall.height
+            contentHeight: scrollContent.height
             clip: true
             ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 
-            Item {
-                id: cardWall
-                //: 卡片展开期间覆盖层接管画面；真实卡片墙等覆盖层落位后再出现，
-                //: 与 Widgets 的 ``set_paint_enabled(False)`` 一致。
-                opacity: root.cardIntroActive ? 0 : 1
-                enabled: !root.cardIntroActive
-                //: 墙面铺满滚动区（右侧让出 4px，与 Widgets 的 ``inner.setContentsMargins(0,0,4,0)``
-                //: 一致）；缩放比例与卡片位置都按这条宽度算。
+            //: 只读提示在滚动内容里、卡片墙上方，与 Widgets 的 ``read_only_notice``
+            //: 同处（Widgets 把它放在 ``inner`` 布局内，卡片墙之前）。
+            Column {
+                id: scrollContent
                 width: root.wallWidth
-                x: 0
-                height: 2 * root.wallShadowPad
-                    + root.rows * (root.cardHeight * root.cardScale)
-                    + (root.rows - 1) * root.cardGap
+                spacing: 12
 
-                //: 每张卡片外圈那层柔和投影由卡片自己的两层轮廓画，不另设占位。
+                Label {
+                    objectName: "powerReadOnlyNotice"
+                    width: parent.width
+                    //: QLabel 的一行行高比本 Label 的隐式高度大 2 个逻辑像素（字体度量差）；
+                    //: 补上这 2px，只读态下卡片墙的布局像素才与 Widgets 一致。
+                    height: implicitHeight + 2
+                    //: 独立向导的会话给出原因原文，混合宿主给出已带前缀的文本；
+                    //: 视图统一成 Widgets 的「当前配置只读：<原因>」，两条入口显示一致。
+                    readonly property string readOnlyReason:
+                        root.form.state.readOnly.replace("当前配置只读：", "")
+                    text: readOnlyReason.length > 0
+                        ? qsTr("当前配置只读：") + readOnlyReason : ""
+                    visible: text.length > 0
+                    wrapMode: Text.Wrap
+                    color: root.theme.warning
+                    font.pointSize: root.theme.fontSmall
+                    textFormat: Text.PlainText
+                }
 
-                Repeater {
-                    id: supplyCards
-                    model: root.form.supplies
-                    delegate: Item {
-                        id: wrapper
-                        required property int index
-                        required property string modelData
-                        readonly property int slot: root._slotFor(modelData, index)
-                        readonly property int row:
-                            Math.floor(slot / root.cardColumns) - root.minRow
-                        readonly property int column:
-                            slot % root.cardColumns - root.minColumn
-                        readonly property var device: root.form.devices[modelData]
-                        width: root.cardWidth * root.cardScale
-                        height: root.cardHeight * root.cardScale
-                        x: (cardWall.width - root.columns * width
-                            - (root.columns - 1) * root.cardGap) / 2
-                            + column * (width + root.cardGap)
-                        y: root.wallShadowPad + row * (height + root.cardGap)
+                Item {
+                    id: cardWall
+                    //: 卡片展开期间覆盖层接管画面；真实卡片墙等覆盖层落位后再出现，
+                    //: 与 Widgets 的 ``set_paint_enabled(False)`` 一致。
+                    opacity: root.cardIntroActive ? 0 : 1
+                    enabled: !root.cardIntroActive
+                    //: 墙面铺满滚动区（右侧让出 4px，与 Widgets 的 ``inner.setContentsMargins(0,0,4,0)``
+                    //: 一致）；缩放比例与卡片位置都按这条宽度算。
+                    width: root.wallWidth
+                    x: 0
+                    height: 2 * root.wallShadowPad
+                        + root.rows * (root.cardHeight * root.cardScale)
+                        + (root.rows - 1) * root.cardGap
 
-                        //: 投影：与 Widgets 的 ``_paint_card_shadow`` 同一组三层轮廓
-                        //: （外扩 1.5 / 3 / 4.5，下移 1 / 2 / 3，透明度 0.05 / 0.04 / 0.03）。
-                        Repeater {
-                            model: [
-                                {grow: 1.5, drop: 1.0, alpha: 0.05},
-                                {grow: 3.0, drop: 2.0, alpha: 0.04},
-                                {grow: 4.5, drop: 3.0, alpha: 0.03}
-                            ]
-                            delegate: Rectangle {
-                                required property var modelData
-                                x: -modelData.grow * root.cardScale
-                                y: (-modelData.grow + modelData.drop) * root.cardScale
-                                width: wrapper.width + 2 * modelData.grow * root.cardScale
-                                height: wrapper.height + 2 * modelData.grow * root.cardScale
-                                radius: (root.theme.powerCardRadius + modelData.grow)
-                                    * root.cardScale
-                                color: "#0F172A"
-                                opacity: modelData.alpha
+                    //: 每张卡片外圈那层柔和投影由卡片自己的两层轮廓画，不另设占位。
+
+                    Repeater {
+                        id: supplyCards
+                        model: root.form.supplies
+                        delegate: Item {
+                            id: wrapper
+                            required property int index
+                            required property string modelData
+                            objectName: "powerCard_" + modelData
+                            readonly property int slot: root._slotFor(modelData, index)
+                            readonly property int row:
+                                Math.floor(slot / root.cardColumns) - root.minRow
+                            readonly property int column:
+                                slot % root.cardColumns - root.minColumn
+                            readonly property var device: root.form.devices[modelData]
+                            width: root.cardWidth * root.cardScale
+                            height: root.cardHeight * root.cardScale
+                            x: (cardWall.width - root.columns * width
+                                - (root.columns - 1) * root.cardGap) / 2
+                                + column * (width + root.cardGap)
+                            y: root.wallShadowPad + row * (height + root.cardGap)
+
+                            //: 投影：与 Widgets 的 ``_paint_card_shadow`` 同一组三层轮廓
+                            //: （外扩 1.5 / 3 / 4.5，下移 1 / 2 / 3，透明度 0.05 / 0.04 / 0.03）。
+                            Repeater {
+                                model: [
+                                    {grow: 1.5, drop: 1.0, alpha: 0.05},
+                                    {grow: 3.0, drop: 2.0, alpha: 0.04},
+                                    {grow: 4.5, drop: 3.0, alpha: 0.03}
+                                ]
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    x: -modelData.grow * root.cardScale
+                                    y: (-modelData.grow + modelData.drop) * root.cardScale
+                                    width: wrapper.width + 2 * modelData.grow * root.cardScale
+                                    height: wrapper.height + 2 * modelData.grow * root.cardScale
+                                    radius: (root.theme.powerCardRadius + modelData.grow)
+                                        * root.cardScale
+                                    color: "#0F172A"
+                                    opacity: modelData.alpha
+                                }
+                            }
+
+                            PowerSupplyCard {
+                                anchors.fill: parent
+                                theme: root.theme
+                                form: root.form
+                                supply: wrapper.modelData
+                                device: wrapper.device
+                                scaleFactor: root.cardScale
+                                motionEnabled: root.motionEnabled
                             }
                         }
-
-                        PowerSupplyCard {
-                            anchors.fill: parent
-                            theme: root.theme
-                            form: root.form
-                            supply: wrapper.modelData
-                            device: wrapper.device
-                            scaleFactor: root.cardScale
-                            motionEnabled: root.motionEnabled
-                        }
                     }
-                }
-                Label {
-                    anchors.centerIn: parent
-                    visible: root.form.supplies.length === 0
-                    text: qsTr("当前没有绑定电源。")
-                    color: root.theme.text_secondary
-                    font.pointSize: root.theme.fontBody
                 }
             }
         }
@@ -275,6 +288,7 @@ Rectangle {
         }
         RowLayout {
             Layout.fillWidth: true
+            objectName: "powerActions"
             spacing: 10
             opacity: root.introProgress
             MeasurementButton {

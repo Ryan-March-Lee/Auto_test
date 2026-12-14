@@ -658,7 +658,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### F1 电源配置页签收
 
-- [ ] 完成。预计一天。
+- [x] 完成。预计一天。
 - **变更类别**为视觉等价。
 - **修改范围**为 `presentation/qt/quick/PowerConfigurationForm.qml`、`presentation/qt/quick/PowerSupplyCard.qml`、`presentation/qt/quick/power_form.py`、`presentation/qt/quick/power_edit_session.py`、`presentation/qt/quick/card_paint_types.py`。
 - **执行策略**为先采集空态、绑定、无驱放和只读四态，按差异修正标题、卡片墙、计划区和动作区，再补角色滚筒、Cal. 与展开关键帧；证据登记到 `docs/qml-widget-baseline/phase-1-power/`。

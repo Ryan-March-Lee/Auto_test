@@ -15,7 +15,8 @@ import QtQuick.Controls.Basic
 // 顺序 / 间隔行（``theme.powerSettingTop``，控件 63×28）。
 //
 // 顶部正中是 148×46 的设备码铭牌，压住左右两半的分界线。所有尺寸都来自
-// ``theme.power*``（即 ``power_card`` 的布局常量），QML 里不写第二套数字。
+// ``theme.power*``（数值来源是 ``power_card_model`` 与 ``power_card_paint``
+// 的布局常量），QML 里不写第二套数字。
 Item {
     id: card
     required property var theme

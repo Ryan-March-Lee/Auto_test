@@ -47,6 +47,7 @@ class Signals:
         for name in (
             "progress", "message", "data_update", "result", "finished",
             "stopped", "error", "rejected", "state_changed", "archival",
+            "thread_finished",
         ):
             setattr(self, name, Signal())
 
@@ -55,9 +56,14 @@ class Controller:
     def __init__(self):
         self.signals = Signals()
         self.calls = []
+        self.worker = None
         self.state = type(
             "State", (), {"kind": None, "status": MeasurementStatus.IDLE, "is_active": False}
         )()
+
+    @property
+    def is_busy(self):
+        return self.state.is_active or self.worker is not None
 
     def start_driver_mapping(self, command):
         self.calls.append(("start", command))
@@ -685,9 +691,21 @@ class DriverMappingPageTests(unittest.TestCase):
         self.controller.signals.error.emit("测量失败")
         self.assertEqual(self.errors, ["测量失败"])
         self.controller.state = type(
-            "State", (), {"kind": MeasurementKind.DRIVER_MAPPING, "is_active": True}
+            "State", (), {
+                "kind": MeasurementKind.DRIVER_MAPPING, "is_active": False,
+                "status": MeasurementStatus.COMPLETED,
+            }
         )()
+        self.controller.worker = object()
+        self.controller.signals.state_changed.emit(self.controller.state)
         self.controller.signals.finished.emit()
+        # 收尾窗口内开始/停止仍关闭；thread_finished 后开始恢复。
+        self.assertFalse(self.page.driver_mapping_btn.isEnabled())
+        self.assertFalse(self.page.driver_stop_btn.isEnabled())
+        self.controller.worker = None
+        self.controller.signals.thread_finished.emit()
+        self.assertTrue(self.page.driver_mapping_btn.isEnabled())
+        self.assertFalse(self.page.driver_stop_btn.isEnabled())
         self.assertTrue(self.page.driver_mapping_btn.isEnabled())
         self.assertFalse(self.page.driver_stop_btn.isEnabled())
 

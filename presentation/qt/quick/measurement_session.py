@@ -43,7 +43,10 @@ from ..recovery_progress import RecoveryProgressWindow
 from ..stage_summary import frequency_headline
 from ..window_close import Path2Handoff
 from .measurement_controls_adapter import ControlAdapter
-from .measurement_session_adapter import QuickCalibrationSelectionAdapter
+from .measurement_session_adapter import (
+    QuickCalibrationSelectionAdapter,
+    QuickMeasurementSessionAdapter,
+)
 from .plot import QuickPlot
 
 
@@ -61,6 +64,7 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         self._diagram = diagram
         self._title = title
         self._page_session = MeasurementPageSession(kind)
+        self._session_adapter = QuickMeasurementSessionAdapter(self._page_session)
         self._start_pending = False
         self._submitting = False
         self._controls = ControlAdapter(self, {})
@@ -260,24 +264,26 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
     def refresh_controls(self):
         controller = self.controller
         state = getattr(controller, "state", None)
-        own = state is not None and state.kind is self.kind
         status = self.workspace.stage_status(self.kind)
         # Calibrated stages return the command area to idle after the run;
         # the stage rail and recent status still report the terminal outcome.
         if self.kind is not MeasurementKind.CABLE_LOSS and status.is_terminal:
             status = MeasurementStatus.IDLE
         available = self._presenter.availability(state)
-        idle = controller is not None and not controller.is_busy and not self._start_pending and not self._submitting
-        self._controls.publish(
-            start=idle and self.workspace.coordinator.measurement_session.measurement_session_ready()
-            and not self._closed and not self.workspace.stage_start_reason(self.kind)
-            and available.is_enabled(MeasurementAction.START),
-            stop=not self._closed and own and available.is_enabled(MeasurementAction.STOP)
-            and status is not MeasurementStatus.STOPPING,
-            load=idle and not self._closed,
+        coordinator = self.workspace.coordinator.measurement_session
+        self._controls.publish(**self._session_adapter.controls(
+            start_enabled=(
+                coordinator.measurement_session_ready()
+                and not self.workspace.stage_start_reason(self.kind)
+                and available.is_enabled(MeasurementAction.START)
+            ),
+            stop_enabled=available.is_enabled(MeasurementAction.STOP),
+            ready=controller is not None,
+            busy=bool(getattr(controller, "is_busy", False))
+            if controller is not None
+            else False,
             status=status,
-            confirming=self._page_session.snapshot().confirmation_pending,
-        )
+        ))
 
     def _state_changed(self, state):
         self._page_session.observe(state)

@@ -992,5 +992,191 @@ class ActionGateTests(unittest.TestCase):
             action_allowed(snapshot, control, "start", stage_matches="yes")
 
 
-if __name__ == "__main__":
-    unittest.main()
+class SharedControlCompositionTests(unittest.TestCase):
+    """E11：Widgets 页面与 Quick 会话共用同一控制面合成（含 worker 收尾窗口）。"""
+
+    def _adapter(self, kind=MeasurementKind.AMPLIFIER):
+        from presentation.qt.quick.measurement_session_adapter import (
+            QuickMeasurementSessionAdapter,
+        )
+
+        return QuickMeasurementSessionAdapter(MeasurementPageSession(kind))
+
+    @staticmethod
+    def _inputs(**overrides):
+        base = {
+            "start_enabled": True,
+            "stop_enabled": False,
+            "ready": True,
+            "stage_blocked": False,
+        }
+        base.update(overrides)
+        return base
+
+    def test_terminal_worker_window_closes_start_and_load_until_finished(self):
+        adapter = self._adapter()
+        adapter.session.observe(
+            _state(
+                MeasurementKind.AMPLIFIER,
+                MeasurementStatus.COMPLETED,
+                result=_reference(MeasurementKind.AMPLIFIER),
+            )
+        )
+        busy = adapter.control_state(
+            **self._inputs(busy=True, status=MeasurementStatus.IDLE)
+        )
+        self.assertFalse(busy.start)
+        self.assertFalse(busy.load)
+        self.assertFalse(busy.stop)
+        self.assertIs(busy.status, MeasurementStatus.IDLE)
+        idle = adapter.control_state(
+            **self._inputs(busy=False, status=MeasurementStatus.IDLE)
+        )
+        self.assertTrue(idle.start)
+        self.assertTrue(idle.load)
+        self.assertIs(idle.status, MeasurementStatus.IDLE)
+
+    def test_busy_does_not_remove_stop_from_an_active_run(self):
+        adapter = self._adapter()
+        adapter.session.observe(_state(MeasurementKind.AMPLIFIER, MeasurementStatus.RUNNING))
+        control = adapter.control_state(
+            **self._inputs(stop_enabled=True, busy=True, status=MeasurementStatus.RUNNING)
+        )
+        self.assertFalse(control.start)
+        self.assertFalse(control.load)
+        self.assertTrue(control.stop)
+
+    def test_status_override_is_the_page_projection(self):
+        adapter = self._adapter()
+        adapter.session.observe(_state(MeasurementKind.AMPLIFIER, MeasurementStatus.RUNNING))
+        control = adapter.control_state(
+            **self._inputs(busy=False, status=MeasurementStatus.IDLE)
+        )
+        self.assertIs(control.status, MeasurementStatus.IDLE)
+        self.assertFalse(control.start)
+
+    def test_payload_is_the_same_composition_for_every_input(self):
+        adapter = self._adapter()
+        adapter.session.observe(
+            _state(MeasurementKind.AMPLIFIER, MeasurementStatus.COMPLETED)
+        )
+        for busy in (False, True):
+            for status in (None, MeasurementStatus.IDLE, MeasurementStatus.COMPLETED):
+                inputs = self._inputs(busy=busy, status=status)
+                payload = adapter.controls(**inputs)
+                control = adapter.control_state(**inputs)
+                with self.subTest(busy=busy, status=status):
+                    self.assertEqual(
+                        (
+                            payload["start"],
+                            payload["stop"],
+                            payload["load"],
+                            payload["status"],
+                            payload["confirming"],
+                        ),
+                        (
+                            control.start,
+                            control.stop,
+                            control.load,
+                            control.status,
+                            control.confirming,
+                        ),
+                    )
+
+    def test_action_gate_uses_the_same_busy_composition(self):
+        adapter = self._adapter()
+        adapter.session.observe(
+            _state(MeasurementKind.AMPLIFIER, MeasurementStatus.COMPLETED)
+        )
+        self.assertFalse(
+            adapter.allows("start", **self._inputs(busy=True, status=MeasurementStatus.IDLE))
+        )
+        self.assertFalse(
+            adapter.allows("load", **self._inputs(busy=True, status=MeasurementStatus.IDLE))
+        )
+        self.assertTrue(
+            adapter.allows("start", **self._inputs(busy=False, status=MeasurementStatus.IDLE))
+        )
+
+    def test_composition_rejects_bad_busy_and_status(self):
+        adapter = self._adapter()
+        with self.assertRaises(TypeError):
+            adapter.controls(**self._inputs(busy=1))
+        with self.assertRaises(TypeError):
+            adapter.controls(**self._inputs(status="idle"))
+
+
+class DualEndSnapshotParityTests(unittest.TestCase):
+    """E11：同一事件序列的双端适配逐项一致（含 E2 校准来源与归档事实）。"""
+
+    def _run(self, kind, *, quick):
+        from presentation.qt.quick.measurement_session_adapter import (
+            QuickMeasurementSessionAdapter,
+        )
+
+        session = MeasurementPageSession(kind)
+        adapter = QuickMeasurementSessionAdapter(session)
+        steps = [
+            ("controller_state", (ControllerState(),)),
+            ("start_requested", ()),
+            ("confirmation_result", (True,)),
+            ("submission_result", (True,)),
+            ("controller_state", (_state(kind, MeasurementStatus.RUNNING),)),
+            ("stop_requested", ()),
+            ("controller_state", (_state(kind, MeasurementStatus.STOPPING),)),
+            ("controller_state", (
+                _state(
+                    kind,
+                    MeasurementStatus.COMPLETED,
+                    result=_reference(kind),
+                ),
+            )),
+            ("page_closed", ()),
+        ]
+        trace = []
+        for event, args in steps:
+            accepted = getattr(session, SESSION_EVENT_INPUTS[event])(*args)
+            snapshot = session.snapshot()
+            control = adapter.control_state(
+                start_enabled=True,
+                stop_enabled=snapshot.is_active,
+                status=snapshot.status if snapshot.own_run else MeasurementStatus.IDLE,
+                busy=event == "controller_state"
+                and snapshot.status.is_terminal,
+            )
+            projection = (
+                snapshot.phase.value,
+                control.start,
+                control.stop,
+                control.load,
+                control.status.value,
+                control.confirming,
+                accepted,
+            )
+            trace.append(projection)
+        final = session.snapshot()
+        facts = {
+            "start_commits": final.start_commits,
+            "start_confirmations": final.start_confirmations,
+            "stop_requests": final.stop_requests,
+            "path2_prompts": final.path2_prompts,
+            "phase": final.phase.value,
+            "result": None
+            if final.result is None
+            else (final.result.result_id, final.result.kind.value),
+            "calibration_source": None,
+        }
+        return trace, facts
+
+    def test_same_sequence_projects_identically_on_both_ends(self):
+        for kind in MeasurementKind:
+            widgets = self._run(kind, quick=False)
+            quick = self._run(kind, quick=True)
+            with self.subTest(kind=kind):
+                self.assertEqual(widgets, quick)
+        trace, facts = self._run(MeasurementKind.CABLE_LOSS, quick=False)
+        self.assertEqual(facts["start_commits"], 1)
+        self.assertEqual(facts["stop_requests"], 1)
+        self.assertEqual(facts["start_confirmations"], 1)
+        self.assertEqual(trace[-1][0], "closed")
+

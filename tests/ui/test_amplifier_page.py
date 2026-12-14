@@ -46,7 +46,7 @@ class Signals:
         for name in (
             "progress", "message", "data_update", "result", "finished",
             "stopped", "error", "rejected", "state_changed", "archival",
-            "recovery_progress",
+            "recovery_progress", "thread_finished",
         ):
             setattr(self, name, Signal())
 
@@ -55,7 +55,12 @@ class Controller:
     def __init__(self):
         self.signals = Signals()
         self.calls = []
+        self.worker = None
         self.state = type("State", (), {"kind": None, "status": MeasurementStatus.IDLE, "is_active": False})()
+
+    @property
+    def is_busy(self):
+        return self.state.is_active or self.worker is not None
 
     def start_amplifier(self, command):
         self.calls.append(("start", command))
@@ -905,7 +910,17 @@ class AmplifierPageTests(unittest.TestCase):
         self.assertFalse(self.page.amplifier_test_btn.isEnabled())
         self.page.stop_measurement()
         self.assertEqual(self.controller.calls, [("stop",)])
+        self.controller.state = type("State", (), {
+            "kind": MeasurementKind.AMPLIFIER, "is_active": False,
+            "status": MeasurementStatus.FAILED,
+        })()
+        self.controller.worker = object()
+        self.controller.signals.state_changed.emit(self.controller.state)
         self.controller.signals.error.emit("失败")
+        # 终态事件到达时 worker 还没收完线程：开始/加载保持关闭，直到 thread_finished。
+        self.assertFalse(self.page.amplifier_test_btn.isEnabled())
+        self.controller.worker = None
+        self.controller.signals.thread_finished.emit()
         self.assertTrue(self.page.amplifier_test_btn.isEnabled())
 
     def test_control_buttons_follow_the_shared_state_binding(self):
@@ -924,7 +939,18 @@ class AmplifierPageTests(unittest.TestCase):
         self.assertFalse(self.page.amplifier_test_btn.isEnabled())
         self.assertTrue(self.page.stop_btn.isEnabled())
 
+        self.controller.state = type("State", (), {
+            "kind": MeasurementKind.AMPLIFIER, "is_active": False,
+            "status": MeasurementStatus.COMPLETED,
+        })()
+        self.controller.worker = object()
+        self.controller.signals.state_changed.emit(self.controller.state)
         self.controller.signals.finished.emit()
+        # 收尾窗口内开始仍关闭；thread_finished 后恢复。
+        self.assertFalse(self.page.amplifier_test_btn.isEnabled())
+        self.assertFalse(self.page.stop_btn.isEnabled())
+        self.controller.worker = None
+        self.controller.signals.thread_finished.emit()
         self.assertTrue(self.page.amplifier_test_btn.isEnabled())
         self.assertFalse(self.page.stop_btn.isEnabled())
 

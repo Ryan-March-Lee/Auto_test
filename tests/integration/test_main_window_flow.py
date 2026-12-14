@@ -1765,6 +1765,42 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
             "停用显示仍由 enabled 派生，不是运行状态",
         )
 
+    def test_terminal_worker_window_keeps_start_and_load_closed_until_finished(self):
+        """D-147：终态后、worker 收尾前，开始/加载保持关闭；thread_finished 后恢复。"""
+        self._silence_dialogs()
+        window = self._window()
+        window._enter_test_mode(False)
+        controller = window.measurement_controller
+        self.addCleanup(setattr, controller, "_worker", None)
+        targets = (
+            (
+                MeasurementKind.AMPLIFIER,
+                window.amplifier_page,
+                window.amplifier_page.amplifier_test_btn,
+                window.amplifier_page.load_data_btn,
+            ),
+            (
+                MeasurementKind.DRIVER_MAPPING,
+                window.driver_mapping_page,
+                window.driver_mapping_page.driver_mapping_btn,
+                window.driver_mapping_page.load_data_btn,
+            ),
+        )
+        for kind, page, start_btn, load_btn in targets:
+            with self.subTest(kind=kind):
+                controller._worker = object()  # 终态已到，线程尚未收尾
+                controller._set_state(
+                    kind, _measurement_state(kind, MeasurementStatus.COMPLETED).view_state
+                )
+                self.app.processEvents()
+                self.assertFalse(start_btn.isEnabled())
+                self.assertFalse(load_btn.isEnabled())
+                controller._worker = None
+                controller.signals.thread_finished.emit()
+                self.app.processEvents()
+                self.assertTrue(start_btn.isEnabled())
+                self.assertTrue(load_btn.isEnabled())
+
     def test_stage_states_survive_page_switches(self):
         self._silence_dialogs()
         window = self._connected_window()

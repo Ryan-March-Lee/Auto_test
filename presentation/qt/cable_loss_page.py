@@ -49,6 +49,7 @@ from .measurement_surface import (
 from .controller_binding import PageControllerBindingMixin
 from .plot_figure import CABLE_LOSS_PANELS
 from .quick.measurement_controls import QuickMeasurementControls
+from .quick.measurement_session_adapter import QuickMeasurementSessionAdapter
 from .quick.wiring_confirmation import WiringConfirmation
 from .stage_summary import (
     StageSummary,
@@ -101,6 +102,8 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         self._connection_dialog_factory = connection_dialog_factory
         self._wiring_dialog_factory = wiring_dialog_factory
         self._page_session = MeasurementPageSession(MeasurementKind.CABLE_LOSS)
+        # 控制面由共享适配器合成；本页只提供 controller 忙碌与状态文案投影。
+        self._session_adapter = QuickMeasurementSessionAdapter(self._page_session)
         self.path2 = Path2Handoff(
             self._page_session, controller=lambda: self.controller, run_id=self._current_run_id,
             show=self._show_path2, dismiss=self._dismiss_wiring,
@@ -355,24 +358,26 @@ class CableLossPage(StageSummaryMixin, ArchivalPageMixin, PageControllerBindingM
         controller = self.controller
         state = getattr(controller, "state", None)
         own = self._archival_is_for_this_page()
-        active = bool(getattr(controller, "is_busy", getattr(state, "is_active", False)))
-        pending = self._pending_wiring
-        idle = not active and pending is None and not self._submitting and not self._closed
-        status = getattr(state, "status", MeasurementStatus.IDLE) if own else MeasurementStatus.IDLE
-        availability = self.controls.availability(state)
-        self.quick_controls.adapter.publish(
-            start=(
-                idle
-                and controller is not None
-                and availability.is_enabled(MeasurementAction.START)
-                and not self._start_facade.stage_start_reason(MeasurementKind.CABLE_LOSS)
-            ),
-            stop=(not self._closed and availability.is_enabled(MeasurementAction.STOP)
-                  and status is not MeasurementStatus.STOPPING),
-            load=idle,
-            status=status,
-            confirming=self._page_session.snapshot().confirmation_pending,
+        busy = bool(getattr(controller, "is_busy", getattr(state, "is_active", False)))
+        status = (
+            getattr(state, "status", MeasurementStatus.IDLE)
+            if own
+            else MeasurementStatus.IDLE
         )
+        availability = self.controls.availability(state)
+        self.quick_controls.adapter.publish(**self._session_adapter.controls(
+            start_enabled=(
+                controller is not None
+                and availability.is_enabled(MeasurementAction.START)
+            ),
+            stop_enabled=availability.is_enabled(MeasurementAction.STOP),
+            ready=controller is not None,
+            stage_blocked=bool(
+                self._start_facade.stage_start_reason(MeasurementKind.CABLE_LOSS)
+            ),
+            busy=busy,
+            status=status,
+        ))
 
     def _on_state_changed(self, state: Any) -> None:
         self._page_session.observe(state)

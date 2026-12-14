@@ -632,7 +632,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E11 双端页面会话一致性收口
 
-- [ ] 完成。预计一天。依赖 E6～E10。
+- [x] 完成。预计一天。依赖 E6～E10。
 - **变更类别**为实现替换（对外契约不变）。
 - **修改范围**为 `presentation/qt/cable_loss_page.py`、`presentation/qt/driver_mapping_page.py`、`presentation/qt/amplifier_page.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/quick/measurement_session_adapter.py`、`tests/ui/test_measurement_page_session.py`、`tests/integration/test_main_window_flow.py`。
 - **执行策略**为用同一事件序列分别驱动双端适配，比较启动提交、停止次数、结果快照、校准来源与归档事实，移除已无调用方的重复编排。

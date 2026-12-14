@@ -1,4 +1,10 @@
-"""实时测量数据的纯 Python 缓存和频点浏览状态。"""
+"""实时测量数据的缓存、频点浏览状态与压缩目标带。
+
+基线缓冲仍是纯 Python，不导入 Qt 控件；主功放结果通过
+:func:`presentation.qt.plot_figure.compression_target_bands` 复用绘图内核的目标带
+定义（该导入闭包会加载 matplotlib 与 Qt 图形栈）。本模块只被 presentation 层的
+页面与会话消费，没有无绘图生产入口依赖它。
+"""
 
 from __future__ import annotations
 

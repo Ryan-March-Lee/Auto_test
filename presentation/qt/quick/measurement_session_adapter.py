@@ -23,6 +23,7 @@ from ..measurement_page_session import (
     action_allowed,
     control_state,
 )
+from ..measurement_state import MeasurementStatus
 
 
 class QuickCalibrationSelectionAdapter:
@@ -92,7 +93,12 @@ class QuickCalibrationSelectionAdapter:
 
 
 class QuickMeasurementSessionAdapter:
-    """把共享会话快照适配成 Quick 控制面载荷的唯一入口。"""
+    """把共享会话快照适配成双端控制面载荷的唯一入口。
+
+    控制面的布尔结论仍由 :func:`control_state` 计算；``busy`` 与 ``status`` 是页面传入
+    的 controller 事实（线程仍在收尾、页面自己的状态文案投影），由本适配器在**同一处**
+    收窄"开始/加载"，使 Widgets 页面与 Quick 会话不再各写一份终态收尾窗口的合成。
+    """
 
     def __init__(self, session: MeasurementPageSession) -> None:
         if not isinstance(session, MeasurementPageSession):
@@ -111,15 +117,18 @@ class QuickMeasurementSessionAdapter:
         ready: bool = True,
         stage_blocked: bool = False,
         terminal_as_idle: bool = False,
+        busy: bool = False,
+        status: Any = None,
     ) -> dict[str, Any]:
         """返回 ``ControlAdapter.publish`` 的参数载荷（键与参数名逐项一致）。"""
-        control = control_state(
-            self._session.snapshot(),
+        control = self.control_state(
             start_enabled=start_enabled,
             stop_enabled=stop_enabled,
             ready=ready,
             stage_blocked=stage_blocked,
             terminal_as_idle=terminal_as_idle,
+            busy=busy,
+            status=status,
         )
         return {
             "start": control.start,
@@ -137,15 +146,35 @@ class QuickMeasurementSessionAdapter:
         ready: bool = True,
         stage_blocked: bool = False,
         terminal_as_idle: bool = False,
+        busy: bool = False,
+        status: Any = None,
     ) -> PageControlState:
-        """返回与 ``controls()`` 同源的完整控制面结论（Widgets 对照使用）。"""
-        return control_state(
+        """返回与 ``controls()`` 同源的完整控制面结论（Widgets 对照使用）。
+
+        ``busy`` 只关闭“开始/加载”：业务已到终态但 worker 尚未收完线程时，端口仍
+        不能交接；停止不受影响，它本来就只在活动测量时可用。``status`` 是页面自己的
+        状态文案投影（例如别页运行中显示“等待测量”），省略时取共享快照。
+        """
+        if not isinstance(busy, bool):
+            raise TypeError("busy 必须是 bool")
+        if status is not None and not isinstance(status, MeasurementStatus):
+            raise TypeError("status 必须是 MeasurementStatus 或 None")
+        control = control_state(
             self._session.snapshot(),
             start_enabled=start_enabled,
             stop_enabled=stop_enabled,
             ready=ready,
             stage_blocked=stage_blocked,
             terminal_as_idle=terminal_as_idle,
+        )
+        if not busy and status is None:
+            return control
+        return PageControlState(
+            start=control.start and not busy,
+            stop=control.stop,
+            load=control.load and not busy,
+            status=control.status if status is None else status,
+            confirming=control.confirming,
         )
 
     def allows(
@@ -157,6 +186,8 @@ class QuickMeasurementSessionAdapter:
         ready: bool = True,
         stage_blocked: bool = False,
         terminal_as_idle: bool = False,
+        busy: bool = False,
+        status: Any = None,
         stage_matches: bool = True,
         dialog_blocked: bool = False,
     ) -> bool:
@@ -167,6 +198,8 @@ class QuickMeasurementSessionAdapter:
             ready=ready,
             stage_blocked=stage_blocked,
             terminal_as_idle=terminal_as_idle,
+            busy=busy,
+            status=status,
         )
         return action_allowed(
             self._session.snapshot(),

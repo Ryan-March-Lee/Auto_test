@@ -59,6 +59,7 @@ from .theme import (
     set_button_variant,
 )
 from .quick.measurement_controls import QuickMeasurementControls
+from .quick.measurement_session_adapter import QuickMeasurementSessionAdapter
 
 
 @dataclass
@@ -108,6 +109,8 @@ class AmplifierPage(
         )
         # 启动确认、提交与停止编排由双端共享的页面会话唯一持有；页面只弹窗与绑定。
         self._page_session = MeasurementPageSession(MeasurementKind.AMPLIFIER)
+        # 控制面由共享适配器合成；本页只提供 controller 忙碌与状态文案投影。
+        self._session_adapter = QuickMeasurementSessionAdapter(self._page_session)
         self._wiring: _WiringConfirm | None = None
         self._submitting = False
         self._driver_mode_provider = driver_mode_provider
@@ -213,6 +216,8 @@ class AmplifierPage(
         self._connect_signal(signals.error, self._on_error)
         self._connect_signal(signals.stopped, self._on_stopped)
         self._connect_signal(signals.finished, self._on_finished)
+        if hasattr(signals, "thread_finished"):
+            self._connect_signal(signals.thread_finished, self._refresh_controls)
         self._refresh_controls()
 
     def _on_control_action(self, action):
@@ -224,40 +229,31 @@ class AmplifierPage(
     def _refresh_controls(self, state=None):
         if state is None:
             state = getattr(self.controller, "state", None)
-        # 忙碌判据与共享会话一致：任何阶段的进行中测量都关闭“开始/加载”，
-        # 不能只在“本页没有活动测量”时放行。
-        active = bool(
+        # 忙碌判据与共享会话一致：业务已到终态但 worker 尚未收完线程时，端口仍不能
+        # 交接，开始/加载必须继续关闭；共享适配器负责把这条事实合成为控制面。
+        busy = bool(
             getattr(self.controller, "is_busy", getattr(state, "is_active", False))
         )
         snapshot = self._page_session.snapshot()
-        idle = (
-            not active
-            and self._wiring is None
-            and not self._submitting
-            and not self._closed
-        )
         availability = self.controls.availability(state)
         # 控制面文案取自共享快照：别的阶段运行时、以及本页终态之后都回到“等待测量”，
         # 与独立 QML 会话的控制面语义相同（终态事实仍由阶段条/状态面板呈现）。
         status = snapshot.status if snapshot.own_run else MeasurementStatus.IDLE
         if status.is_terminal:
             status = MeasurementStatus.IDLE
-        self.quick_controls.adapter.publish(
-            start=(
-                idle
-                and self.controller is not None
+        self.quick_controls.adapter.publish(**self._session_adapter.controls(
+            start_enabled=(
+                self.controller is not None
                 and availability.is_enabled(MeasurementAction.START)
-                and not self._start_facade.stage_start_reason(MeasurementKind.AMPLIFIER)
             ),
-            stop=(
-                not self._closed
-                and availability.is_enabled(MeasurementAction.STOP)
-                and status is not MeasurementStatus.STOPPING
+            stop_enabled=availability.is_enabled(MeasurementAction.STOP),
+            ready=self.controller is not None,
+            stage_blocked=bool(
+                self._start_facade.stage_start_reason(MeasurementKind.AMPLIFIER)
             ),
-            load=idle,
+            busy=busy,
             status=status,
-            confirming=snapshot.confirmation_pending,
-        )
+        ))
 
     def start_measurement(self) -> None:
         """按下“开始”：共享会话裁决确认令牌、提交与事件暂存。
@@ -736,11 +732,9 @@ class AmplifierPage(
 
     def _publish_idle_controls(self):
         self.controls.show_idle()
-        self.quick_controls.adapter.publish(
-            start=not self._closed, stop=False, load=not self._closed,
-            status=MeasurementStatus.IDLE,
-            confirming=self._page_session.snapshot().confirmation_pending,
-        )
+        # 终态事件之后仍可能有 worker 收尾窗口：共享适配器按 controller.is_busy
+        # 关闭开始/加载，直到 thread_finished 刷新后才恢复。
+        self._refresh_controls()
 
     def _show_error(self, message: str) -> None:
         QMessageBox.critical(self, "错误", message)

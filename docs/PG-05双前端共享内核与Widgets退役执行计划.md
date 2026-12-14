@@ -672,7 +672,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### F2 测试配置页签收
 
-- [ ] 完成。预计一天。
+- [x] 完成。预计一天。
 - **变更类别**为视觉等价。
 - **修改范围**为 `presentation/qt/quick/TestConfigurationPage.qml`、`presentation/qt/quick/TestConfigurationForm.qml`、`presentation/qt/quick/test_edit_session.py`、`presentation/qt/quick/configuration_form.py`、`presentation/qt/configuration_fields.py`。
 - **执行策略**为覆盖默认、无驱放、多段扫描、非法输入、冻结只读，逐项处理布局和焦点、导航、提交差异；证据登记到 `docs/qml-widget-baseline/phase-1-test-configuration/`。

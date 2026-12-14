@@ -36,6 +36,8 @@ ColumnLayout {
         clip: true
         TestConfigurationForm {
             anchors.fill: parent
+            //: 与混合宿主一致：Widgets 页面根布局还留 4px 顶边距，独立窗口在这里补上。
+            anchors.topMargin: 4
             anchors.leftMargin: 16
             anchors.rightMargin: 12
             anchors.bottomMargin: 12

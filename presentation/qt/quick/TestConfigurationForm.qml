@@ -12,6 +12,7 @@ import QtQuick.Layouts
 // 底部动作栏固定在页面底部：左侧是保存提示，右侧依次是上一步 / 保存配置 / 最终动作。
 Rectangle {
     id: root
+    objectName: "testConfigurationForm"
     required property var form
     required property var theme
     color: theme.canvas
@@ -71,13 +72,19 @@ Rectangle {
         spacing: 10
 
         Note {
+            objectName: "testConfigurationReadOnlyNotice"
             Layout.leftMargin: root.columnInset
             Layout.rightMargin: root.columnInset
-            text: root.form.state.readOnly
+            //: 混合宿主已带“当前配置只读：”前缀，独立会话只给原因；统一成同一句可见文案。
+            readonly property string readOnlyReason:
+                root.form.state.readOnly.replace("当前配置只读：", "")
+            text: readOnlyReason.length > 0
+                ? qsTr("当前配置只读：") + readOnlyReason : ""
             visible: text.length > 0
             color: root.theme.warning
         }
         Note {
+            objectName: "testConfigurationSimulationNotice"
             Layout.leftMargin: root.columnInset
             Layout.rightMargin: root.columnInset
             text: root.form.state.simulation
@@ -101,6 +108,7 @@ Rectangle {
                 spacing: 12
 
                 WizardGroup {
+                    objectName: "testConfigurationDutGroup"
                     theme: root.theme
                     title: qsTr("DUT 参数")
                     Layout.fillWidth: true
@@ -112,7 +120,7 @@ Rectangle {
                         width: parent.width
                         spacing: 8
 
-                        SectionTitle { text: qsTr("DUT频率扫描计划") }
+                        SectionTitle { objectName: "frequencySweepTitle"; text: qsTr("DUT频率扫描计划") }
 
                         //: 行内字段横向排布（编号 + 标签 + 输入框），与 1280×820 下 Widgets
                         //: 的量测一致；窗口窄到放不下整行时按 ``Flow`` 折到下一行，而不是
@@ -126,7 +134,7 @@ Rectangle {
                                 id: frequencyRow
                                 width: parent.width
                                 spacing: 6
-                                PlanNumber { text: qsTr("计划 1") }
+                                PlanNumber { objectName: "frequencyPlanNumber"; text: qsTr("计划 1") }
                                 RowLabel { text: root.form.labels.freq_start }
                                 InlineField {
                                     fieldKey: "freq_start"
@@ -170,12 +178,14 @@ Rectangle {
                             }
                         }
                         Note {
+                            objectName: "frequencyPreview"
                             text: root.form.previews.frequency
                             ToolTip.visible: frequencyTip.hovered
                             ToolTip.text: root.form.previews.frequencyDetail
                             HoverHandler { id: frequencyTip }
                         }
                         Note {
+                            objectName: "frequencySummary"
                             text: root.form.previews.frequencySummary
                             color: root.form.previews.frequencyWarning ? root.theme.warning
                                 : root.theme.text_secondary
@@ -183,6 +193,7 @@ Rectangle {
 
                         Item {
                             id: powerHeader
+                            objectName: "scanHeader"
                             Layout.fillWidth: true
                             Layout.preferredHeight: 32
                             Text {
@@ -194,6 +205,7 @@ Rectangle {
                             }
                             MeasurementButton {
                                 id: rebuild
+                                objectName: "rebuildScanPlan"
                                 anchors.right: parent.right
                                 anchors.rightMargin: addButton.visible
                                     ? addButton.width + 8 : 0
@@ -226,7 +238,7 @@ Rectangle {
                                         id: planRow
                                         width: parent.width
                                         spacing: 6
-                                        PlanNumber { text: qsTr("计划 ") + (plan.index + 1) }
+                                        PlanNumber { objectName: "scanPlanNumber_" + plan.index; text: qsTr("计划 ") + (plan.index + 1) }
                                         RowLabel { text: root.form.labels.start_power }
                                         InlineField {
                                             fieldKey: "scan_" + plan.index + "_start_power"
@@ -257,6 +269,7 @@ Rectangle {
                                             onEdited: value => root.form.edit("scan_" + plan.index + "_stop_power", value)
                                         }
                                         MeasurementButton {
+                                            objectName: "scanDelete_" + plan.index
                                             theme: root.theme
                                             ghost: true
                                             text: qsTr("删除")
@@ -266,6 +279,7 @@ Rectangle {
                                     }
                                 }
                                 Note {
+                                    objectName: "scanPreview_" + plan.index
                                     text: root.form.previews.scan[plan.index] ?? ""
                                     color: root.form.previews.scanWarning[plan.index] ? root.theme.warning
                                         : root.theme.text_secondary
@@ -276,6 +290,7 @@ Rectangle {
                             }
                         }
                         Note {
+                            objectName: "scanSummary"
                             text: root.form.previews.scanSummary
                             color: root.form.previews.summaryWarning ? root.theme.warning
                                 : root.theme.text_secondary
@@ -285,6 +300,7 @@ Rectangle {
                         }
 
                         GridLayout {
+                            objectName: "dutGrid"
                             Layout.fillWidth: true
                             columns: 4
                             columnSpacing: 10
@@ -345,6 +361,7 @@ Rectangle {
                             ? driverCard.implicitHeight : 0
                         WizardGroup {
                             id: driverCard
+                            objectName: "testConfigurationDriverGroup"
                             width: parent.width
                             theme: root.theme
                             title: qsTr("驱放参数")
@@ -381,6 +398,7 @@ Rectangle {
                         }
                     }
                     WizardGroup {
+                        objectName: "testConfigurationInstrumentGroup"
                         theme: root.theme
                         Layout.preferredWidth: root.instrumentWidth
                         implicitHeight: 84
@@ -389,6 +407,7 @@ Rectangle {
                             width: parent.width
                             spacing: 8
                             Label {
+                                objectName: "runStatusLabel"
                                 Layout.fillWidth: true
                                 text: root.form.state.status
                                 color: root.theme.text_secondary
@@ -403,6 +422,7 @@ Rectangle {
         }
 
         Note {
+            objectName: "testConfigurationErrorNote"
             Layout.leftMargin: root.columnInset
             Layout.rightMargin: root.columnInset
             text: root.form.state.error
@@ -412,6 +432,7 @@ Rectangle {
 
         // ---- 底部动作栏（与 Widgets 的 build_action_bar 同序） --------------------
         Rectangle {
+            objectName: "configurationActionBar"
             Layout.fillWidth: true
             Layout.leftMargin: root.barInset
             Layout.rightMargin: root.barInset
@@ -442,6 +463,7 @@ Rectangle {
                 anchors.bottomMargin: 2
                 spacing: 10
                 Label {
+                    objectName: "configurationSaveHint"
                     Layout.fillWidth: true
                     Layout.alignment: Qt.AlignVCenter
                     text: qsTr("修改参数后请保存配置，运行时使用已保存并冻结的配置。")

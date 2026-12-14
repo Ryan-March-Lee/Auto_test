@@ -1,0 +1,3507 @@
+{
+  "baseline_commit": "636b8d06e5a93e8c1a6c347c84efde67158a648e",
+  "no_driver": false,
+  "capture_tool": "tools/capture_qml_widget_baseline.py",
+  "window_client_size_logical_px": [
+    1280,
+    820
+  ],
+  "fixture": "Each capture gets a fresh temporary data root. The tracked config.mock.json and mock_data/ supply the bundled Mock run. The editable draft and simulated registry are derived from config.mock.json with two supplies.",
+  "data_state": "Discovery page: four selectable devices selected and one unknown. Rack page: DP8B1519 in slot 0 and DP8B0885 in slot 1. Power page: both supplies and both channels OFF. Test configuration page: driver mode enabled; the preceding flow sets DP8B1519 CH2 to DUT before entering the page. Measurement pages: bundled Mock connected, idle, no measurement results. History page: no loaded result.",
+  "hardware": "The scanner is explicitly built in SCAN_MODE_SIMULATED using demo_idn_responses from the temporary fixture registry. No TCP scan, VISA resource, or real instrument connection is used.",
+  "production_assembly": "Same window factories and application types as launcher.py --widgets and --quick-preview, called directly for fixture injection. MainWindow uses its default hybrid composition.",
+  "capture": "Fresh process per capture. Full 1280x820 logical client area via QWidget.grab or QQuickWindow.grabWindow; Qt Quick software rendering on both sides, native Windows platform.",
+  "animations": "All five states are static; both frontends run with Widgets animations disabled and QML wizard motion disabled before display.",
+  "source_files": {
+    "welcome": [
+      "presentation/qt/welcome_page.py",
+      "presentation/qt/quick/welcome.py",
+      "presentation/qt/quick/Welcome.qml"
+    ],
+    "discovery": [
+      "presentation/qt/instrument_setup_page.py",
+      "presentation/qt/instrument_discovery_panel.py",
+      "presentation/qt/quick/discovery_session.py",
+      "presentation/qt/quick/DeviceDiscovery.qml"
+    ],
+    "rack": [
+      "presentation/qt/rack_overview_page.py",
+      "presentation/qt/quick/rack_session.py",
+      "presentation/qt/quick/RackOverview.qml"
+    ],
+    "power": [
+      "presentation/qt/power_configuration_page.py",
+      "presentation/qt/power_card_wall.py",
+      "presentation/qt/quick/power_edit_session.py",
+      "presentation/qt/quick/PowerConfigurationForm.qml"
+    ],
+    "test_configuration": [
+      "presentation/qt/test_configuration_page.py",
+      "presentation/qt/quick/test_edit_session.py",
+      "presentation/qt/quick/TestConfigurationPage.qml",
+      "presentation/qt/quick/TestConfigurationForm.qml",
+      "presentation/qt/configuration_fields.py",
+      "presentation/qt/quick/configuration_form.py",
+      "presentation/qt/config_form_adapter.py",
+      "presentation/qt/config_form_state.py",
+      "presentation/qt/quick/InlineField.qml",
+      "presentation/qt/quick/ConfigComboBox.qml",
+      "presentation/qt/quick/WizardGroup.qml",
+      "tools/capture_test_configuration_parity.py"
+    ],
+    "cable_loss": [
+      "presentation/qt/cable_loss_page.py",
+      "presentation/qt/quick/measurement_session.py",
+      "presentation/qt/quick/MeasurementWorkspace.qml"
+    ],
+    "driver_mapping": [
+      "presentation/qt/driver_mapping_page.py",
+      "presentation/qt/quick/measurement_session.py",
+      "presentation/qt/quick/MeasurementWorkspace.qml"
+    ],
+    "amplifier": [
+      "presentation/qt/amplifier_page.py",
+      "presentation/qt/quick/measurement_session.py",
+      "presentation/qt/quick/MeasurementWorkspace.qml"
+    ],
+    "history": [
+      "presentation/qt/visualization_page.py",
+      "presentation/qt/quick/history_session.py",
+      "presentation/qt/quick/HistoryWorkspace.qml",
+      "presentation/qt/quick/MeasurementWorkspace.qml"
+    ]
+  },
+  "tests": {
+    "welcome": [
+      "tests/ui/test_quick_host.py",
+      "tests/integration/test_main_window_flow.py"
+    ],
+    "discovery": [
+      "tests/ui/test_quick_discovery_layout.py",
+      "tests/integration/device_discovery/test_discovery_phase.py",
+      "tests/integration/device_discovery/test_panel_presentation.py"
+    ],
+    "rack": [
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_independent_configuration_wizard.py"
+    ],
+    "power": [
+      "tests/ui/test_quick_power_card.py",
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_independent_configuration_wizard.py"
+    ],
+    "test_configuration": [
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_independent_configuration_wizard.py",
+      "tests/ui/test_config_page.py",
+      "tests/ui/test_quick_power_scan_edit.py",
+      "tests/integration/test_config_save_roundtrip.py"
+    ],
+    "cable_loss": [
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_simulated_run_lifecycle.py"
+    ],
+    "driver_mapping": [
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_simulated_run_lifecycle.py"
+    ],
+    "amplifier": [
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_simulated_run_lifecycle.py"
+    ],
+    "history": [
+      "tests/integration/test_run_history_service.py",
+      "tests/integration/test_visualization_export.py"
+    ]
+  },
+  "major_interactions": {
+    "welcome": [
+      "Select test mode",
+      "Load a saved configuration"
+    ],
+    "discovery": [
+      "Edit subnet/mode",
+      "Simulated scan",
+      "Select discovered devices",
+      "Apply selection or return"
+    ],
+    "rack": [
+      "Place/move power cards in nine slots",
+      "Back/continue"
+    ],
+    "power": [
+      "Set channel role",
+      "Set voltage/current/protection and order",
+      "Back/continue"
+    ],
+    "test_configuration": [
+      "Edit frequencies, power plans, DUT/driver parameters",
+      "Save, return, simulate final action"
+    ],
+    "cable_loss": [
+      "Configure wiring",
+      "Start/stop/load",
+      "Navigate to another stage"
+    ],
+    "driver_mapping": [
+      "Configure wiring",
+      "Start/stop/load",
+      "Navigate to another stage"
+    ],
+    "amplifier": [
+      "Configure wiring",
+      "Start/stop/load",
+      "Navigate to another stage"
+    ],
+    "history": [
+      "Open/filter/load history",
+      "Browse frequencies",
+      "Open report/export"
+    ]
+  },
+  "not_compared": {
+    "welcome": [
+      "Button hover fill/foreground animation",
+      "Link/button focus and pressed states"
+    ],
+    "discovery": [
+      "Wait-stack and dealing animation frames",
+      "Scan failure/cancel, empty result, partial selection",
+      "Tooltips/focus"
+    ],
+    "rack": [
+      "Enter/exit/deal animation frames",
+      "Empty/partially filled rack",
+      "Interactive drag gesture"
+    ],
+    "power": [
+      "Card morph and intro animation frames",
+      "Edited numeric values, invalid, disabled and read-only states",
+      "Different layouts with other supply counts"
+    ],
+    "test_configuration": [
+      "Edited numeric values beyond the typed off-grid stop and the read-only freeze",
+      "Finalizing, connecting, cleanup-required and recovery states",
+      "Long-form scrolling and window widths other than 1280x820 / DPR 1"
+    ],
+    "cable_loss": [
+      "Active/waiting/error/completed states",
+      "Stage results, calibration source and graph data",
+      "Connection dialogs"
+    ],
+    "driver_mapping": [
+      "Active/waiting/error/completed states",
+      "Calibration source and graph data",
+      "Connection dialogs"
+    ],
+    "amplifier": [
+      "Active/waiting/error/completed states",
+      "Calibration sources and graph data",
+      "Connection dialogs"
+    ],
+    "history": [
+      "Non-empty history and plotted data",
+      "Picker/load error/export/report dialogs"
+    ]
+  },
+  "screenshots": {
+    "test_configuration.widgets": {
+      "file": "test_configuration-widgets.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "test_configuration",
+      "motionEnabled": false,
+      "pageState": {
+        "driver_mode": true,
+        "dut_channel": "dut"
+      },
+      "testConfigurationParity": {
+        "states": {
+          "default": {
+            "file": "test-configuration-default-widgets.png",
+            "facts": {
+              "previews": {
+                "frequencyPreview": "共 11 个频点：1，1.1，1.2，1.3，…，1.8，1.9，2 GHz",
+                "frequencySummary": "DUT 频率扫描：1 段，共 11 个频点（1 → 2 GHz）",
+                "scanSummary": "DUT 功率扫描：2 段，共 31 个目标点（-20 → 5 dBm）",
+                "scan_0_preview": "共 21 点：-20，-19，-18，-17，…，-2，-1，0 dBm",
+                "scan_1_preview": "共 11 点：0，0.5，1，1.5，…，4，4.5，5 dBm"
+              },
+              "frequencyWarning": false,
+              "scanWarning": [
+                false,
+                false
+              ],
+              "summaryWarning": false,
+              "formErrors": [],
+              "finalizeEnabled": true,
+              "finalizeVisible": true,
+              "saveEnabled": true,
+              "backEnabled": true,
+              "editable": true,
+              "driver": true,
+              "readOnly": false,
+              "readOnlyNotice": "",
+              "simulationNotice": "",
+              "scanCount": 2,
+              "runStatus": "当前执行: 未连接",
+              "compression": 2,
+              "attenuator": 1,
+              "fieldTexts": {
+                "freq_start": "1",
+                "freq_step": "0.1",
+                "freq_stop": "2",
+                "freq_extra": "",
+                "max_input_power": "6",
+                "driver_gain": "40.0",
+                "driver_max_input_power": "0.0",
+                "scan_0_start_power": "-20",
+                "scan_0_step": "1",
+                "scan_0_stop_power": "0",
+                "scan_1_start_power": "0",
+                "scan_1_step": "0.5",
+                "scan_1_stop_power": "5"
+              }
+            },
+            "rectangles": {
+              "topBar": [
+                0.0,
+                0.0,
+                1280.0,
+                52.0
+              ],
+              "form": [
+                16.0,
+                58.0,
+                1252.0,
+                750.0
+              ],
+              "scroll": [
+                16.0,
+                62.0,
+                1252.0,
+                691.0
+              ],
+              "dutGroup": [
+                52.0,
+                62.0,
+                1176.0,
+                443.0
+              ],
+              "frequencyTitle": [
+                76.0,
+                106.0,
+                115.0,
+                18.0
+              ],
+              "frequencyPlanNumber": [
+                76.0,
+                132.0,
+                70.0,
+                32.0
+              ],
+              "freq_start": [
+                248.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_step": [
+                476.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_stop": [
+                730.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_extra": [
+                958.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "frequencyPreview": [
+                76.0,
+                172.0,
+                1128.0,
+                17.0
+              ],
+              "frequencySummary": [
+                76.0,
+                197.0,
+                1128.0,
+                17.0
+              ],
+              "addScanPlan": [
+                1108.0,
+                222.0,
+                96.0,
+                32.0
+              ],
+              "scan_0_number": [
+                76.0,
+                262.0,
+                70.0,
+                32.0
+              ],
+              "scan_0_start_power": [
+                250.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_step": [
+                468.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_stop_power": [
+                724.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_delete": [
+                870.0,
+                262.0,
+                56.0,
+                32.0
+              ],
+              "scan_0_preview": [
+                76.0,
+                298.0,
+                1128.0,
+                17.0
+              ],
+              "scan_1_number": [
+                76.0,
+                323.0,
+                70.0,
+                32.0
+              ],
+              "scan_1_start_power": [
+                250.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_step": [
+                468.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_stop_power": [
+                724.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_delete": [
+                870.0,
+                323.0,
+                56.0,
+                32.0
+              ],
+              "scan_1_preview": [
+                76.0,
+                359.0,
+                1128.0,
+                17.0
+              ],
+              "scanSummary": [
+                76.0,
+                384.0,
+                1128.0,
+                17.0
+              ],
+              "compression": [
+                231.0,
+                409.0,
+                140.0,
+                32.0
+              ],
+              "attenuator": [
+                509.0,
+                409.0,
+                695.0,
+                32.0
+              ],
+              "maxInputPower": [
+                231.0,
+                449.0,
+                140.0,
+                32.0
+              ],
+              "driverGroup": [
+                52.0,
+                517.0,
+                698.0,
+                140.0
+              ],
+              "driverGain": [
+                214.0,
+                561.0,
+                140.0,
+                32.0
+              ],
+              "driverMaxInputPower": [
+                226.0,
+                601.0,
+                140.0,
+                32.0
+              ],
+              "instrumentGroup": [
+                762.0,
+                545.0,
+                466.0,
+                84.0
+              ],
+              "runStatus": [
+                786.0,
+                589.0,
+                418.0,
+                16.0
+              ],
+              "actionBar": [
+                52.0,
+                763.0,
+                1180.0,
+                45.0
+              ],
+              "saveHint": [
+                67.0,
+                783.0,
+                883.0,
+                14.0
+              ],
+              "back": [
+                960.0,
+                774.0,
+                69.0,
+                32.0
+              ],
+              "save": [
+                1039.0,
+                774.0,
+                82.0,
+                32.0
+              ],
+              "finalize": [
+                1131.0,
+                774.0,
+                82.0,
+                32.0
+              ]
+            },
+            "focusOrder": [
+              "freq_start",
+              "freq_step",
+              "freq_stop",
+              "freq_extra",
+              "addScanPlan",
+              "scan_0_start_power",
+              "scan_0_step",
+              "scan_0_stop_power",
+              "scan_0_delete",
+              "scan_1_start_power",
+              "scan_1_step",
+              "scan_1_stop_power",
+              "scan_1_delete",
+              "compression",
+              "attenuator",
+              "max_input_power",
+              "driver_gain",
+              "driver_max_input_power",
+              "back",
+              "save",
+              "finalize"
+            ]
+          },
+          "no-driver": {
+            "file": "test-configuration-no-driver-widgets.png",
+            "facts": {
+              "previews": {
+                "frequencyPreview": "共 11 个频点：1，1.1，1.2，1.3，…，1.8，1.9，2 GHz",
+                "frequencySummary": "DUT 频率扫描：1 段，共 11 个频点（1 → 2 GHz）",
+                "scanSummary": "DUT 功率扫描：2 段，共 31 个目标点（-20 → 5 dBm）",
+                "scan_0_preview": "共 21 点：-20，-19，-18，-17，…，-2，-1，0 dBm",
+                "scan_1_preview": "共 11 点：0，0.5，1，1.5，…，4，4.5，5 dBm"
+              },
+              "frequencyWarning": false,
+              "scanWarning": [
+                false,
+                false
+              ],
+              "summaryWarning": false,
+              "formErrors": [],
+              "finalizeEnabled": true,
+              "finalizeVisible": true,
+              "saveEnabled": true,
+              "backEnabled": true,
+              "editable": true,
+              "driver": false,
+              "readOnly": false,
+              "readOnlyNotice": "",
+              "simulationNotice": "",
+              "scanCount": 2,
+              "runStatus": "当前执行: 未连接",
+              "compression": 2,
+              "attenuator": 1,
+              "fieldTexts": {
+                "freq_start": "1",
+                "freq_step": "0.1",
+                "freq_stop": "2",
+                "freq_extra": "",
+                "max_input_power": "6",
+                "driver_gain": "40.0",
+                "driver_max_input_power": "0.0",
+                "scan_0_start_power": "-20",
+                "scan_0_step": "1",
+                "scan_0_stop_power": "0",
+                "scan_1_start_power": "0",
+                "scan_1_step": "0.5",
+                "scan_1_stop_power": "5"
+              }
+            },
+            "rectangles": {
+              "topBar": [
+                0.0,
+                0.0,
+                1280.0,
+                52.0
+              ],
+              "form": [
+                16.0,
+                58.0,
+                1252.0,
+                750.0
+              ],
+              "scroll": [
+                16.0,
+                62.0,
+                1252.0,
+                691.0
+              ],
+              "dutGroup": [
+                52.0,
+                62.0,
+                1176.0,
+                443.0
+              ],
+              "frequencyTitle": [
+                76.0,
+                106.0,
+                115.0,
+                18.0
+              ],
+              "frequencyPlanNumber": [
+                76.0,
+                132.0,
+                70.0,
+                32.0
+              ],
+              "freq_start": [
+                248.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_step": [
+                476.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_stop": [
+                730.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_extra": [
+                958.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "frequencyPreview": [
+                76.0,
+                172.0,
+                1128.0,
+                17.0
+              ],
+              "frequencySummary": [
+                76.0,
+                197.0,
+                1128.0,
+                17.0
+              ],
+              "addScanPlan": [
+                1108.0,
+                222.0,
+                96.0,
+                32.0
+              ],
+              "scan_0_number": [
+                76.0,
+                262.0,
+                70.0,
+                32.0
+              ],
+              "scan_0_start_power": [
+                250.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_step": [
+                468.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_stop_power": [
+                724.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_delete": [
+                870.0,
+                262.0,
+                56.0,
+                32.0
+              ],
+              "scan_0_preview": [
+                76.0,
+                298.0,
+                1128.0,
+                17.0
+              ],
+              "scan_1_number": [
+                76.0,
+                323.0,
+                70.0,
+                32.0
+              ],
+              "scan_1_start_power": [
+                250.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_step": [
+                468.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_stop_power": [
+                724.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_delete": [
+                870.0,
+                323.0,
+                56.0,
+                32.0
+              ],
+              "scan_1_preview": [
+                76.0,
+                359.0,
+                1128.0,
+                17.0
+              ],
+              "scanSummary": [
+                76.0,
+                384.0,
+                1128.0,
+                17.0
+              ],
+              "compression": [
+                231.0,
+                409.0,
+                140.0,
+                32.0
+              ],
+              "attenuator": [
+                509.0,
+                409.0,
+                695.0,
+                32.0
+              ],
+              "maxInputPower": [
+                231.0,
+                449.0,
+                140.0,
+                32.0
+              ],
+              "instrumentGroup": [
+                762.0,
+                517.0,
+                466.0,
+                84.0
+              ],
+              "runStatus": [
+                786.0,
+                561.0,
+                418.0,
+                16.0
+              ],
+              "actionBar": [
+                52.0,
+                763.0,
+                1180.0,
+                45.0
+              ],
+              "saveHint": [
+                67.0,
+                783.0,
+                883.0,
+                14.0
+              ],
+              "back": [
+                960.0,
+                774.0,
+                69.0,
+                32.0
+              ],
+              "save": [
+                1039.0,
+                774.0,
+                82.0,
+                32.0
+              ],
+              "finalize": [
+                1131.0,
+                774.0,
+                82.0,
+                32.0
+              ]
+            },
+            "focusOrder": [
+              "freq_start",
+              "freq_step",
+              "freq_stop",
+              "freq_extra",
+              "addScanPlan",
+              "scan_0_start_power",
+              "scan_0_step",
+              "scan_0_stop_power",
+              "scan_0_delete",
+              "scan_1_start_power",
+              "scan_1_step",
+              "scan_1_stop_power",
+              "scan_1_delete",
+              "compression",
+              "attenuator",
+              "max_input_power",
+              "back",
+              "save",
+              "finalize"
+            ]
+          },
+          "multi-segment": {
+            "file": "test-configuration-multi-segment-widgets.png",
+            "facts": {
+              "previews": {
+                "frequencyPreview": "共 11 个频点：1，1.1，1.2，1.3，…，1.8，1.9，2 GHz",
+                "frequencySummary": "DUT 频率扫描：1 段，共 11 个频点（1 → 2 GHz）",
+                "scanSummary": "DUT 功率扫描：3 段，共 31 个目标点（-20 → 5 dBm）",
+                "scan_0_preview": "共 21 点：-20，-19，-18，-17，…，-2，-1，0 dBm",
+                "scan_1_preview": "共 11 点：0，0.5，1，1.5，…，4，4.5，5 dBm",
+                "scan_2_preview": "共 1 点：5 dBm"
+              },
+              "frequencyWarning": false,
+              "scanWarning": [
+                false,
+                false,
+                false
+              ],
+              "summaryWarning": false,
+              "formErrors": [],
+              "finalizeEnabled": true,
+              "finalizeVisible": true,
+              "saveEnabled": true,
+              "backEnabled": true,
+              "editable": true,
+              "driver": true,
+              "readOnly": false,
+              "readOnlyNotice": "",
+              "simulationNotice": "",
+              "scanCount": 3,
+              "runStatus": "当前执行: 未连接",
+              "compression": 2,
+              "attenuator": 1,
+              "fieldTexts": {
+                "freq_start": "1",
+                "freq_step": "0.1",
+                "freq_stop": "2",
+                "freq_extra": "",
+                "max_input_power": "6",
+                "driver_gain": "40.0",
+                "driver_max_input_power": "0.0",
+                "scan_0_start_power": "-20",
+                "scan_0_step": "1",
+                "scan_0_stop_power": "0",
+                "scan_1_start_power": "0",
+                "scan_1_step": "0.5",
+                "scan_1_stop_power": "5",
+                "scan_2_start_power": "5",
+                "scan_2_step": "0.5",
+                "scan_2_stop_power": "5"
+              }
+            },
+            "rectangles": {
+              "topBar": [
+                0.0,
+                0.0,
+                1280.0,
+                52.0
+              ],
+              "form": [
+                16.0,
+                58.0,
+                1252.0,
+                750.0
+              ],
+              "scroll": [
+                16.0,
+                62.0,
+                1252.0,
+                691.0
+              ],
+              "dutGroup": [
+                52.0,
+                62.0,
+                1176.0,
+                504.0
+              ],
+              "frequencyTitle": [
+                76.0,
+                106.0,
+                115.0,
+                18.0
+              ],
+              "frequencyPlanNumber": [
+                76.0,
+                132.0,
+                70.0,
+                32.0
+              ],
+              "freq_start": [
+                248.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_step": [
+                476.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_stop": [
+                730.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_extra": [
+                958.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "frequencyPreview": [
+                76.0,
+                172.0,
+                1128.0,
+                17.0
+              ],
+              "frequencySummary": [
+                76.0,
+                197.0,
+                1128.0,
+                17.0
+              ],
+              "addScanPlan": [
+                1108.0,
+                222.0,
+                96.0,
+                32.0
+              ],
+              "scan_0_number": [
+                76.0,
+                262.0,
+                70.0,
+                32.0
+              ],
+              "scan_0_start_power": [
+                250.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_step": [
+                468.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_stop_power": [
+                724.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_delete": [
+                870.0,
+                262.0,
+                56.0,
+                32.0
+              ],
+              "scan_0_preview": [
+                76.0,
+                298.0,
+                1128.0,
+                17.0
+              ],
+              "scan_1_number": [
+                76.0,
+                323.0,
+                70.0,
+                32.0
+              ],
+              "scan_1_start_power": [
+                250.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_step": [
+                468.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_stop_power": [
+                724.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_delete": [
+                870.0,
+                323.0,
+                56.0,
+                32.0
+              ],
+              "scan_1_preview": [
+                76.0,
+                359.0,
+                1128.0,
+                17.0
+              ],
+              "scan_2_number": [
+                76.0,
+                384.0,
+                70.0,
+                32.0
+              ],
+              "scan_2_start_power": [
+                250.0,
+                384.0,
+                140.0,
+                32.0
+              ],
+              "scan_2_step": [
+                468.0,
+                384.0,
+                140.0,
+                32.0
+              ],
+              "scan_2_stop_power": [
+                724.0,
+                384.0,
+                140.0,
+                32.0
+              ],
+              "scan_2_delete": [
+                870.0,
+                384.0,
+                56.0,
+                32.0
+              ],
+              "scan_2_preview": [
+                76.0,
+                420.0,
+                1128.0,
+                17.0
+              ],
+              "scanSummary": [
+                76.0,
+                445.0,
+                1128.0,
+                17.0
+              ],
+              "compression": [
+                231.0,
+                470.0,
+                140.0,
+                32.0
+              ],
+              "attenuator": [
+                509.0,
+                470.0,
+                695.0,
+                32.0
+              ],
+              "maxInputPower": [
+                231.0,
+                510.0,
+                140.0,
+                32.0
+              ],
+              "driverGroup": [
+                52.0,
+                578.0,
+                698.0,
+                140.0
+              ],
+              "driverGain": [
+                214.0,
+                622.0,
+                140.0,
+                32.0
+              ],
+              "driverMaxInputPower": [
+                226.0,
+                662.0,
+                140.0,
+                32.0
+              ],
+              "instrumentGroup": [
+                762.0,
+                606.0,
+                466.0,
+                84.0
+              ],
+              "runStatus": [
+                786.0,
+                650.0,
+                418.0,
+                16.0
+              ],
+              "actionBar": [
+                52.0,
+                763.0,
+                1180.0,
+                45.0
+              ],
+              "saveHint": [
+                67.0,
+                783.0,
+                883.0,
+                14.0
+              ],
+              "back": [
+                960.0,
+                774.0,
+                69.0,
+                32.0
+              ],
+              "save": [
+                1039.0,
+                774.0,
+                82.0,
+                32.0
+              ],
+              "finalize": [
+                1131.0,
+                774.0,
+                82.0,
+                32.0
+              ]
+            },
+            "focusOrder": [
+              "freq_start",
+              "freq_step",
+              "freq_stop",
+              "freq_extra",
+              "addScanPlan",
+              "scan_0_start_power",
+              "scan_0_step",
+              "scan_0_stop_power",
+              "scan_0_delete",
+              "scan_1_start_power",
+              "scan_1_step",
+              "scan_1_stop_power",
+              "scan_1_delete",
+              "scan_2_start_power",
+              "scan_2_step",
+              "scan_2_stop_power",
+              "scan_2_delete",
+              "compression",
+              "attenuator",
+              "max_input_power",
+              "driver_gain",
+              "driver_max_input_power",
+              "back",
+              "save",
+              "finalize"
+            ]
+          },
+          "invalid": {
+            "file": "test-configuration-invalid-widgets.png",
+            "facts": {
+              "previews": {
+                "frequencyPreview": "结束频率必须落在步长上：结束频率 = 起始频率 + 整数 × 步长；不在网格上的频点请写入增补",
+                "frequencySummary": "DUT 频率扫描：1 段，1 个问题；结束频率必须落在步长上：结束频率 = 起始频率 + 整数 × 步长；不在网格上的频点请写入增补",
+                "scanSummary": "DUT 功率扫描：2 段，共 31 个目标点（-20 → 5 dBm）",
+                "scan_0_preview": "共 21 点：-20，-19，-18，-17，…，-2，-1，0 dBm",
+                "scan_1_preview": "共 11 点：0，0.5，1，1.5，…，4，4.5，5 dBm"
+              },
+              "frequencyWarning": true,
+              "scanWarning": [
+                false,
+                false
+              ],
+              "summaryWarning": false,
+              "formErrors": [
+                "结束频率必须落在步长上：结束频率 = 起始频率 + 整数 × 步长；不在网格上的频点请写入增补"
+              ],
+              "finalizeEnabled": true,
+              "finalizeVisible": true,
+              "saveEnabled": true,
+              "backEnabled": true,
+              "editable": true,
+              "driver": true,
+              "readOnly": false,
+              "readOnlyNotice": "",
+              "simulationNotice": "",
+              "scanCount": 2,
+              "runStatus": "当前执行: 未连接",
+              "compression": 2,
+              "attenuator": 1,
+              "fieldTexts": {
+                "freq_start": "1",
+                "freq_step": "0.1",
+                "freq_stop": "5.05",
+                "freq_extra": "",
+                "max_input_power": "6",
+                "driver_gain": "40.0",
+                "driver_max_input_power": "0.0",
+                "scan_0_start_power": "-20",
+                "scan_0_step": "1",
+                "scan_0_stop_power": "0",
+                "scan_1_start_power": "0",
+                "scan_1_step": "0.5",
+                "scan_1_stop_power": "5"
+              }
+            },
+            "rectangles": {
+              "topBar": [
+                0.0,
+                0.0,
+                1280.0,
+                52.0
+              ],
+              "form": [
+                16.0,
+                58.0,
+                1252.0,
+                750.0
+              ],
+              "scroll": [
+                16.0,
+                62.0,
+                1252.0,
+                691.0
+              ],
+              "dutGroup": [
+                52.0,
+                62.0,
+                1176.0,
+                443.0
+              ],
+              "frequencyTitle": [
+                76.0,
+                106.0,
+                115.0,
+                18.0
+              ],
+              "frequencyPlanNumber": [
+                76.0,
+                132.0,
+                70.0,
+                32.0
+              ],
+              "freq_start": [
+                248.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_step": [
+                476.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_stop": [
+                730.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_extra": [
+                958.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "frequencyPreview": [
+                76.0,
+                172.0,
+                1128.0,
+                17.0
+              ],
+              "frequencySummary": [
+                76.0,
+                197.0,
+                1128.0,
+                17.0
+              ],
+              "addScanPlan": [
+                1108.0,
+                222.0,
+                96.0,
+                32.0
+              ],
+              "scan_0_number": [
+                76.0,
+                262.0,
+                70.0,
+                32.0
+              ],
+              "scan_0_start_power": [
+                250.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_step": [
+                468.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_stop_power": [
+                724.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_delete": [
+                870.0,
+                262.0,
+                56.0,
+                32.0
+              ],
+              "scan_0_preview": [
+                76.0,
+                298.0,
+                1128.0,
+                17.0
+              ],
+              "scan_1_number": [
+                76.0,
+                323.0,
+                70.0,
+                32.0
+              ],
+              "scan_1_start_power": [
+                250.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_step": [
+                468.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_stop_power": [
+                724.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_delete": [
+                870.0,
+                323.0,
+                56.0,
+                32.0
+              ],
+              "scan_1_preview": [
+                76.0,
+                359.0,
+                1128.0,
+                17.0
+              ],
+              "scanSummary": [
+                76.0,
+                384.0,
+                1128.0,
+                17.0
+              ],
+              "compression": [
+                231.0,
+                409.0,
+                140.0,
+                32.0
+              ],
+              "attenuator": [
+                509.0,
+                409.0,
+                695.0,
+                32.0
+              ],
+              "maxInputPower": [
+                231.0,
+                449.0,
+                140.0,
+                32.0
+              ],
+              "driverGroup": [
+                52.0,
+                517.0,
+                698.0,
+                140.0
+              ],
+              "driverGain": [
+                214.0,
+                561.0,
+                140.0,
+                32.0
+              ],
+              "driverMaxInputPower": [
+                226.0,
+                601.0,
+                140.0,
+                32.0
+              ],
+              "instrumentGroup": [
+                762.0,
+                545.0,
+                466.0,
+                84.0
+              ],
+              "runStatus": [
+                786.0,
+                589.0,
+                418.0,
+                16.0
+              ],
+              "actionBar": [
+                52.0,
+                763.0,
+                1180.0,
+                45.0
+              ],
+              "saveHint": [
+                67.0,
+                783.0,
+                883.0,
+                14.0
+              ],
+              "back": [
+                960.0,
+                774.0,
+                69.0,
+                32.0
+              ],
+              "save": [
+                1039.0,
+                774.0,
+                82.0,
+                32.0
+              ],
+              "finalize": [
+                1131.0,
+                774.0,
+                82.0,
+                32.0
+              ]
+            },
+            "focusOrder": [
+              "freq_start",
+              "freq_step",
+              "freq_stop",
+              "freq_extra",
+              "addScanPlan",
+              "scan_0_start_power",
+              "scan_0_step",
+              "scan_0_stop_power",
+              "scan_0_delete",
+              "scan_1_start_power",
+              "scan_1_step",
+              "scan_1_stop_power",
+              "scan_1_delete",
+              "compression",
+              "attenuator",
+              "max_input_power",
+              "driver_gain",
+              "driver_max_input_power",
+              "back",
+              "save",
+              "finalize"
+            ]
+          },
+          "read-only": {
+            "file": "test-configuration-read-only-widgets.png",
+            "facts": {
+              "previews": {
+                "frequencyPreview": "共 11 个频点：1，1.1，1.2，1.3，…，1.8，1.9，2 GHz",
+                "frequencySummary": "DUT 频率扫描：1 段，共 11 个频点（1 → 2 GHz）",
+                "scanSummary": "DUT 功率扫描：2 段，共 31 个目标点（-20 → 5 dBm）",
+                "scan_0_preview": "共 21 点：-20，-19，-18，-17，…，-2，-1，0 dBm",
+                "scan_1_preview": "共 11 点：0，0.5，1，1.5，…，4，4.5，5 dBm"
+              },
+              "frequencyWarning": false,
+              "scanWarning": [
+                false,
+                false
+              ],
+              "summaryWarning": false,
+              "formErrors": [],
+              "finalizeEnabled": false,
+              "finalizeVisible": true,
+              "saveEnabled": false,
+              "backEnabled": true,
+              "editable": false,
+              "driver": true,
+              "readOnly": true,
+              "readOnlyNotice": "当前配置只读：当前配置来自 1.0 编辑文档，仅可查看，不能修改或保存",
+              "simulationNotice": "",
+              "scanCount": 2,
+              "runStatus": "当前执行: 未连接",
+              "compression": 2,
+              "attenuator": 1,
+              "fieldTexts": {
+                "freq_start": "1",
+                "freq_step": "0.1",
+                "freq_stop": "2",
+                "freq_extra": "",
+                "max_input_power": "6",
+                "driver_gain": "40.0",
+                "driver_max_input_power": "0.0",
+                "scan_0_start_power": "-20",
+                "scan_0_step": "1",
+                "scan_0_stop_power": "0",
+                "scan_1_start_power": "0",
+                "scan_1_step": "0.5",
+                "scan_1_stop_power": "5"
+              }
+            },
+            "rectangles": {
+              "topBar": [
+                0.0,
+                0.0,
+                1280.0,
+                52.0
+              ],
+              "form": [
+                16.0,
+                58.0,
+                1252.0,
+                750.0
+              ],
+              "scroll": [
+                16.0,
+                89.0,
+                1252.0,
+                664.0
+              ],
+              "dutGroup": [
+                52.0,
+                89.0,
+                1176.0,
+                443.0
+              ],
+              "frequencyTitle": [
+                76.0,
+                133.0,
+                115.0,
+                18.0
+              ],
+              "frequencyPlanNumber": [
+                76.0,
+                159.0,
+                70.0,
+                32.0
+              ],
+              "freq_start": [
+                248.0,
+                159.0,
+                140.0,
+                32.0
+              ],
+              "freq_step": [
+                476.0,
+                159.0,
+                140.0,
+                32.0
+              ],
+              "freq_stop": [
+                730.0,
+                159.0,
+                140.0,
+                32.0
+              ],
+              "freq_extra": [
+                958.0,
+                159.0,
+                140.0,
+                32.0
+              ],
+              "frequencyPreview": [
+                76.0,
+                199.0,
+                1128.0,
+                17.0
+              ],
+              "frequencySummary": [
+                76.0,
+                224.0,
+                1128.0,
+                17.0
+              ],
+              "addScanPlan": [
+                1108.0,
+                249.0,
+                96.0,
+                32.0
+              ],
+              "scan_0_number": [
+                76.0,
+                289.0,
+                70.0,
+                32.0
+              ],
+              "scan_0_start_power": [
+                250.0,
+                289.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_step": [
+                468.0,
+                289.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_stop_power": [
+                724.0,
+                289.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_delete": [
+                870.0,
+                289.0,
+                56.0,
+                32.0
+              ],
+              "scan_0_preview": [
+                76.0,
+                325.0,
+                1128.0,
+                17.0
+              ],
+              "scan_1_number": [
+                76.0,
+                350.0,
+                70.0,
+                32.0
+              ],
+              "scan_1_start_power": [
+                250.0,
+                350.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_step": [
+                468.0,
+                350.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_stop_power": [
+                724.0,
+                350.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_delete": [
+                870.0,
+                350.0,
+                56.0,
+                32.0
+              ],
+              "scan_1_preview": [
+                76.0,
+                386.0,
+                1128.0,
+                17.0
+              ],
+              "scanSummary": [
+                76.0,
+                411.0,
+                1128.0,
+                17.0
+              ],
+              "compression": [
+                231.0,
+                436.0,
+                140.0,
+                32.0
+              ],
+              "attenuator": [
+                509.0,
+                436.0,
+                695.0,
+                32.0
+              ],
+              "maxInputPower": [
+                231.0,
+                476.0,
+                140.0,
+                32.0
+              ],
+              "driverGroup": [
+                52.0,
+                544.0,
+                698.0,
+                140.0
+              ],
+              "driverGain": [
+                214.0,
+                588.0,
+                140.0,
+                32.0
+              ],
+              "driverMaxInputPower": [
+                226.0,
+                628.0,
+                140.0,
+                32.0
+              ],
+              "instrumentGroup": [
+                762.0,
+                572.0,
+                466.0,
+                84.0
+              ],
+              "runStatus": [
+                786.0,
+                616.0,
+                418.0,
+                16.0
+              ],
+              "readOnlyNotice": [
+                54.0,
+                62.0,
+                1176.0,
+                17.0
+              ],
+              "actionBar": [
+                52.0,
+                763.0,
+                1180.0,
+                45.0
+              ],
+              "saveHint": [
+                67.0,
+                783.0,
+                883.0,
+                14.0
+              ],
+              "back": [
+                960.0,
+                774.0,
+                69.0,
+                32.0
+              ],
+              "save": [
+                1039.0,
+                774.0,
+                82.0,
+                32.0
+              ],
+              "finalize": [
+                1131.0,
+                774.0,
+                82.0,
+                32.0
+              ]
+            },
+            "focusOrder": [
+              "back"
+            ]
+          }
+        }
+      }
+    },
+    "test_configuration.qml": {
+      "file": "test_configuration-qml.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "test_configuration",
+      "motionEnabled": false,
+      "pageState": {
+        "driver_mode": true,
+        "dut_channel": "dut"
+      },
+      "testConfigurationParity": {
+        "states": {
+          "default": {
+            "file": "test-configuration-default-qml.png",
+            "facts": {
+              "previews": {
+                "frequencyPreview": "共 11 个频点：1，1.1，1.2，1.3，…，1.8，1.9，2 GHz",
+                "frequencySummary": "DUT 频率扫描：1 段，共 11 个频点（1 → 2 GHz）",
+                "scanSummary": "DUT 功率扫描：2 段，共 31 个目标点（-20 → 5 dBm）",
+                "scan_0_preview": "共 21 点：-20，-19，-18，-17，…，-2，-1，0 dBm",
+                "scan_1_preview": "共 11 点：0，0.5，1，1.5，…，4，4.5，5 dBm"
+              },
+              "frequencyWarning": false,
+              "scanWarning": [
+                false,
+                false
+              ],
+              "summaryWarning": false,
+              "formErrors": [],
+              "finalizeEnabled": true,
+              "finalizeVisible": true,
+              "saveEnabled": true,
+              "backEnabled": true,
+              "editable": true,
+              "driver": true,
+              "readOnly": false,
+              "readOnlyNotice": "",
+              "simulationNotice": "",
+              "scanCount": 2,
+              "runStatus": "当前执行: 未连接",
+              "compression": 2,
+              "attenuator": 1,
+              "fieldTexts": {
+                "freq_start": "1",
+                "freq_step": "0.1",
+                "freq_stop": "2",
+                "freq_extra": "",
+                "max_input_power": "6",
+                "driver_gain": "40.0",
+                "driver_max_input_power": "0.0",
+                "scan_0_start_power": "-20",
+                "scan_0_step": "1",
+                "scan_0_stop_power": "0",
+                "scan_1_start_power": "0",
+                "scan_1_step": "0.5",
+                "scan_1_stop_power": "5"
+              }
+            },
+            "rectangles": {
+              "topBar": [
+                0.0,
+                0.0,
+                1280.0,
+                52.0
+              ],
+              "form": [
+                16.0,
+                58.0,
+                1252.0,
+                750.0
+              ],
+              "scroll": [
+                16.0,
+                62.0,
+                1252.0,
+                691.0
+              ],
+              "dutGroup": [
+                52.0,
+                62.0,
+                1176.0,
+                443.0
+              ],
+              "frequencyTitle": [
+                76.0,
+                106.0,
+                115.0,
+                18.0
+              ],
+              "frequencyPlanNumber": [
+                76.0,
+                132.0,
+                70.0,
+                32.0
+              ],
+              "freq_start": [
+                248.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_step": [
+                476.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_stop": [
+                730.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_extra": [
+                958.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "frequencyPreview": [
+                76.0,
+                172.0,
+                1128.0,
+                17.0
+              ],
+              "frequencySummary": [
+                76.0,
+                197.0,
+                1128.0,
+                17.0
+              ],
+              "addScanPlan": [
+                1108.0,
+                222.0,
+                96.0,
+                32.0
+              ],
+              "scan_0_number": [
+                76.0,
+                262.0,
+                70.0,
+                32.0
+              ],
+              "scan_0_start_power": [
+                250.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_step": [
+                468.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_stop_power": [
+                724.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_delete": [
+                870.0,
+                262.0,
+                56.0,
+                32.0
+              ],
+              "scan_0_preview": [
+                76.0,
+                298.0,
+                1128.0,
+                17.0
+              ],
+              "scan_1_number": [
+                76.0,
+                323.0,
+                70.0,
+                32.0
+              ],
+              "scan_1_start_power": [
+                250.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_step": [
+                468.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_stop_power": [
+                724.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_delete": [
+                870.0,
+                323.0,
+                56.0,
+                32.0
+              ],
+              "scan_1_preview": [
+                76.0,
+                359.0,
+                1128.0,
+                17.0
+              ],
+              "scanSummary": [
+                76.0,
+                384.0,
+                1128.0,
+                17.0
+              ],
+              "compression": [
+                231.0,
+                409.0,
+                140.0,
+                32.0
+              ],
+              "attenuator": [
+                509.0,
+                409.0,
+                695.0,
+                32.0
+              ],
+              "maxInputPower": [
+                231.0,
+                449.0,
+                140.0,
+                32.0
+              ],
+              "driverGroup": [
+                52.0,
+                517.0,
+                698.0,
+                140.0
+              ],
+              "driverGain": [
+                214.0,
+                561.0,
+                140.0,
+                32.0
+              ],
+              "driverMaxInputPower": [
+                226.0,
+                601.0,
+                140.0,
+                32.0
+              ],
+              "instrumentGroup": [
+                762.0,
+                545.0,
+                466.0,
+                84.0
+              ],
+              "runStatus": [
+                786.0,
+                589.0,
+                418.0,
+                16.0
+              ],
+              "actionBar": [
+                52.0,
+                763.0,
+                1180.0,
+                45.0
+              ],
+              "saveHint": [
+                67.0,
+                783.0,
+                883.0,
+                14.0
+              ],
+              "back": [
+                960.0,
+                774.0,
+                69.0,
+                32.0
+              ],
+              "save": [
+                1039.0,
+                774.0,
+                82.0,
+                32.0
+              ],
+              "finalize": [
+                1131.0,
+                774.0,
+                82.0,
+                32.0
+              ]
+            },
+            "focusOrder": [
+              "freq_start",
+              "freq_step",
+              "freq_stop",
+              "freq_extra",
+              "addScanPlan",
+              "scan_0_start_power",
+              "scan_0_step",
+              "scan_0_stop_power",
+              "scan_0_delete",
+              "scan_1_start_power",
+              "scan_1_step",
+              "scan_1_stop_power",
+              "scan_1_delete",
+              "compression",
+              "attenuator",
+              "max_input_power",
+              "driver_gain",
+              "driver_max_input_power",
+              "back",
+              "save",
+              "finalize"
+            ]
+          },
+          "no-driver": {
+            "file": "test-configuration-no-driver-qml.png",
+            "facts": {
+              "previews": {
+                "frequencyPreview": "共 11 个频点：1，1.1，1.2，1.3，…，1.8，1.9，2 GHz",
+                "frequencySummary": "DUT 频率扫描：1 段，共 11 个频点（1 → 2 GHz）",
+                "scanSummary": "DUT 功率扫描：2 段，共 31 个目标点（-20 → 5 dBm）",
+                "scan_0_preview": "共 21 点：-20，-19，-18，-17，…，-2，-1，0 dBm",
+                "scan_1_preview": "共 11 点：0，0.5，1，1.5，…，4，4.5，5 dBm"
+              },
+              "frequencyWarning": false,
+              "scanWarning": [
+                false,
+                false
+              ],
+              "summaryWarning": false,
+              "formErrors": [],
+              "finalizeEnabled": true,
+              "finalizeVisible": true,
+              "saveEnabled": true,
+              "backEnabled": true,
+              "editable": true,
+              "driver": false,
+              "readOnly": false,
+              "readOnlyNotice": "",
+              "simulationNotice": "",
+              "scanCount": 2,
+              "runStatus": "当前执行: 未连接",
+              "compression": 2,
+              "attenuator": 1,
+              "fieldTexts": {
+                "freq_start": "1",
+                "freq_step": "0.1",
+                "freq_stop": "2",
+                "freq_extra": "",
+                "max_input_power": "6",
+                "driver_gain": "40.0",
+                "driver_max_input_power": "0.0",
+                "scan_0_start_power": "-20",
+                "scan_0_step": "1",
+                "scan_0_stop_power": "0",
+                "scan_1_start_power": "0",
+                "scan_1_step": "0.5",
+                "scan_1_stop_power": "5"
+              }
+            },
+            "rectangles": {
+              "topBar": [
+                0.0,
+                0.0,
+                1280.0,
+                52.0
+              ],
+              "form": [
+                16.0,
+                58.0,
+                1252.0,
+                750.0
+              ],
+              "scroll": [
+                16.0,
+                62.0,
+                1252.0,
+                691.0
+              ],
+              "dutGroup": [
+                52.0,
+                62.0,
+                1176.0,
+                443.0
+              ],
+              "frequencyTitle": [
+                76.0,
+                106.0,
+                115.0,
+                18.0
+              ],
+              "frequencyPlanNumber": [
+                76.0,
+                132.0,
+                70.0,
+                32.0
+              ],
+              "freq_start": [
+                248.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_step": [
+                476.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_stop": [
+                730.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_extra": [
+                958.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "frequencyPreview": [
+                76.0,
+                172.0,
+                1128.0,
+                17.0
+              ],
+              "frequencySummary": [
+                76.0,
+                197.0,
+                1128.0,
+                17.0
+              ],
+              "addScanPlan": [
+                1108.0,
+                222.0,
+                96.0,
+                32.0
+              ],
+              "scan_0_number": [
+                76.0,
+                262.0,
+                70.0,
+                32.0
+              ],
+              "scan_0_start_power": [
+                250.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_step": [
+                468.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_stop_power": [
+                724.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_delete": [
+                870.0,
+                262.0,
+                56.0,
+                32.0
+              ],
+              "scan_0_preview": [
+                76.0,
+                298.0,
+                1128.0,
+                17.0
+              ],
+              "scan_1_number": [
+                76.0,
+                323.0,
+                70.0,
+                32.0
+              ],
+              "scan_1_start_power": [
+                250.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_step": [
+                468.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_stop_power": [
+                724.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_delete": [
+                870.0,
+                323.0,
+                56.0,
+                32.0
+              ],
+              "scan_1_preview": [
+                76.0,
+                359.0,
+                1128.0,
+                17.0
+              ],
+              "scanSummary": [
+                76.0,
+                384.0,
+                1128.0,
+                17.0
+              ],
+              "compression": [
+                231.0,
+                409.0,
+                140.0,
+                32.0
+              ],
+              "attenuator": [
+                509.0,
+                409.0,
+                695.0,
+                32.0
+              ],
+              "maxInputPower": [
+                231.0,
+                449.0,
+                140.0,
+                32.0
+              ],
+              "instrumentGroup": [
+                762.0,
+                517.0,
+                466.0,
+                84.0
+              ],
+              "runStatus": [
+                786.0,
+                561.0,
+                418.0,
+                16.0
+              ],
+              "actionBar": [
+                52.0,
+                763.0,
+                1180.0,
+                45.0
+              ],
+              "saveHint": [
+                67.0,
+                783.0,
+                883.0,
+                14.0
+              ],
+              "back": [
+                960.0,
+                774.0,
+                69.0,
+                32.0
+              ],
+              "save": [
+                1039.0,
+                774.0,
+                82.0,
+                32.0
+              ],
+              "finalize": [
+                1131.0,
+                774.0,
+                82.0,
+                32.0
+              ]
+            },
+            "focusOrder": [
+              "freq_start",
+              "freq_step",
+              "freq_stop",
+              "freq_extra",
+              "addScanPlan",
+              "scan_0_start_power",
+              "scan_0_step",
+              "scan_0_stop_power",
+              "scan_0_delete",
+              "scan_1_start_power",
+              "scan_1_step",
+              "scan_1_stop_power",
+              "scan_1_delete",
+              "compression",
+              "attenuator",
+              "max_input_power",
+              "back",
+              "save",
+              "finalize"
+            ]
+          },
+          "multi-segment": {
+            "file": "test-configuration-multi-segment-qml.png",
+            "facts": {
+              "previews": {
+                "frequencyPreview": "共 11 个频点：1，1.1，1.2，1.3，…，1.8，1.9，2 GHz",
+                "frequencySummary": "DUT 频率扫描：1 段，共 11 个频点（1 → 2 GHz）",
+                "scanSummary": "DUT 功率扫描：3 段，共 31 个目标点（-20 → 5 dBm）",
+                "scan_0_preview": "共 21 点：-20，-19，-18，-17，…，-2，-1，0 dBm",
+                "scan_1_preview": "共 11 点：0，0.5，1，1.5，…，4，4.5，5 dBm",
+                "scan_2_preview": "共 1 点：5 dBm"
+              },
+              "frequencyWarning": false,
+              "scanWarning": [
+                false,
+                false,
+                false
+              ],
+              "summaryWarning": false,
+              "formErrors": [],
+              "finalizeEnabled": true,
+              "finalizeVisible": true,
+              "saveEnabled": true,
+              "backEnabled": true,
+              "editable": true,
+              "driver": true,
+              "readOnly": false,
+              "readOnlyNotice": "",
+              "simulationNotice": "",
+              "scanCount": 3,
+              "runStatus": "当前执行: 未连接",
+              "compression": 2,
+              "attenuator": 1,
+              "fieldTexts": {
+                "freq_start": "1",
+                "freq_step": "0.1",
+                "freq_stop": "2",
+                "freq_extra": "",
+                "max_input_power": "6",
+                "driver_gain": "40.0",
+                "driver_max_input_power": "0.0",
+                "scan_0_start_power": "-20",
+                "scan_0_step": "1",
+                "scan_0_stop_power": "0",
+                "scan_1_start_power": "0",
+                "scan_1_step": "0.5",
+                "scan_1_stop_power": "5",
+                "scan_2_start_power": "5",
+                "scan_2_step": "0.5",
+                "scan_2_stop_power": "5"
+              }
+            },
+            "rectangles": {
+              "topBar": [
+                0.0,
+                0.0,
+                1280.0,
+                52.0
+              ],
+              "form": [
+                16.0,
+                58.0,
+                1252.0,
+                750.0
+              ],
+              "scroll": [
+                16.0,
+                62.0,
+                1252.0,
+                691.0
+              ],
+              "dutGroup": [
+                52.0,
+                62.0,
+                1176.0,
+                504.0
+              ],
+              "frequencyTitle": [
+                76.0,
+                106.0,
+                115.0,
+                18.0
+              ],
+              "frequencyPlanNumber": [
+                76.0,
+                132.0,
+                70.0,
+                32.0
+              ],
+              "freq_start": [
+                248.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_step": [
+                476.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_stop": [
+                730.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_extra": [
+                958.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "frequencyPreview": [
+                76.0,
+                172.0,
+                1128.0,
+                17.0
+              ],
+              "frequencySummary": [
+                76.0,
+                197.0,
+                1128.0,
+                17.0
+              ],
+              "addScanPlan": [
+                1108.0,
+                222.0,
+                96.0,
+                32.0
+              ],
+              "scan_0_number": [
+                76.0,
+                262.0,
+                70.0,
+                32.0
+              ],
+              "scan_0_start_power": [
+                250.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_step": [
+                468.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_stop_power": [
+                724.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_delete": [
+                870.0,
+                262.0,
+                56.0,
+                32.0
+              ],
+              "scan_0_preview": [
+                76.0,
+                298.0,
+                1128.0,
+                17.0
+              ],
+              "scan_1_number": [
+                76.0,
+                323.0,
+                70.0,
+                32.0
+              ],
+              "scan_1_start_power": [
+                250.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_step": [
+                468.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_stop_power": [
+                724.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_delete": [
+                870.0,
+                323.0,
+                56.0,
+                32.0
+              ],
+              "scan_1_preview": [
+                76.0,
+                359.0,
+                1128.0,
+                17.0
+              ],
+              "scan_2_number": [
+                76.0,
+                384.0,
+                70.0,
+                32.0
+              ],
+              "scan_2_start_power": [
+                250.0,
+                384.0,
+                140.0,
+                32.0
+              ],
+              "scan_2_step": [
+                468.0,
+                384.0,
+                140.0,
+                32.0
+              ],
+              "scan_2_stop_power": [
+                724.0,
+                384.0,
+                140.0,
+                32.0
+              ],
+              "scan_2_delete": [
+                870.0,
+                384.0,
+                56.0,
+                32.0
+              ],
+              "scan_2_preview": [
+                76.0,
+                420.0,
+                1128.0,
+                17.0
+              ],
+              "scanSummary": [
+                76.0,
+                445.0,
+                1128.0,
+                17.0
+              ],
+              "compression": [
+                231.0,
+                470.0,
+                140.0,
+                32.0
+              ],
+              "attenuator": [
+                509.0,
+                470.0,
+                695.0,
+                32.0
+              ],
+              "maxInputPower": [
+                231.0,
+                510.0,
+                140.0,
+                32.0
+              ],
+              "driverGroup": [
+                52.0,
+                578.0,
+                698.0,
+                140.0
+              ],
+              "driverGain": [
+                214.0,
+                622.0,
+                140.0,
+                32.0
+              ],
+              "driverMaxInputPower": [
+                226.0,
+                662.0,
+                140.0,
+                32.0
+              ],
+              "instrumentGroup": [
+                762.0,
+                606.0,
+                466.0,
+                84.0
+              ],
+              "runStatus": [
+                786.0,
+                650.0,
+                418.0,
+                16.0
+              ],
+              "actionBar": [
+                52.0,
+                763.0,
+                1180.0,
+                45.0
+              ],
+              "saveHint": [
+                67.0,
+                783.0,
+                883.0,
+                14.0
+              ],
+              "back": [
+                960.0,
+                774.0,
+                69.0,
+                32.0
+              ],
+              "save": [
+                1039.0,
+                774.0,
+                82.0,
+                32.0
+              ],
+              "finalize": [
+                1131.0,
+                774.0,
+                82.0,
+                32.0
+              ]
+            },
+            "focusOrder": [
+              "freq_start",
+              "freq_step",
+              "freq_stop",
+              "freq_extra",
+              "addScanPlan",
+              "scan_0_start_power",
+              "scan_0_step",
+              "scan_0_stop_power",
+              "scan_0_delete",
+              "scan_1_start_power",
+              "scan_1_step",
+              "scan_1_stop_power",
+              "scan_1_delete",
+              "scan_2_start_power",
+              "scan_2_step",
+              "scan_2_stop_power",
+              "scan_2_delete",
+              "compression",
+              "attenuator",
+              "max_input_power",
+              "driver_gain",
+              "driver_max_input_power",
+              "back",
+              "save",
+              "finalize"
+            ]
+          },
+          "invalid": {
+            "file": "test-configuration-invalid-qml.png",
+            "facts": {
+              "previews": {
+                "frequencyPreview": "结束频率必须落在步长上：结束频率 = 起始频率 + 整数 × 步长；不在网格上的频点请写入增补",
+                "frequencySummary": "DUT 频率扫描：1 段，1 个问题；结束频率必须落在步长上：结束频率 = 起始频率 + 整数 × 步长；不在网格上的频点请写入增补",
+                "scanSummary": "DUT 功率扫描：2 段，共 31 个目标点（-20 → 5 dBm）",
+                "scan_0_preview": "共 21 点：-20，-19，-18，-17，…，-2，-1，0 dBm",
+                "scan_1_preview": "共 11 点：0，0.5，1，1.5，…，4，4.5，5 dBm"
+              },
+              "frequencyWarning": true,
+              "scanWarning": [
+                false,
+                false
+              ],
+              "summaryWarning": false,
+              "formErrors": [
+                "结束频率必须落在步长上：结束频率 = 起始频率 + 整数 × 步长；不在网格上的频点请写入增补"
+              ],
+              "finalizeEnabled": true,
+              "finalizeVisible": true,
+              "saveEnabled": true,
+              "backEnabled": true,
+              "editable": true,
+              "driver": true,
+              "readOnly": false,
+              "readOnlyNotice": "",
+              "simulationNotice": "",
+              "scanCount": 2,
+              "runStatus": "当前执行: 未连接",
+              "compression": 2,
+              "attenuator": 1,
+              "fieldTexts": {
+                "freq_start": "1",
+                "freq_step": "0.1",
+                "freq_stop": "5.05",
+                "freq_extra": "",
+                "max_input_power": "6",
+                "driver_gain": "40.0",
+                "driver_max_input_power": "0.0",
+                "scan_0_start_power": "-20",
+                "scan_0_step": "1",
+                "scan_0_stop_power": "0",
+                "scan_1_start_power": "0",
+                "scan_1_step": "0.5",
+                "scan_1_stop_power": "5"
+              }
+            },
+            "rectangles": {
+              "topBar": [
+                0.0,
+                0.0,
+                1280.0,
+                52.0
+              ],
+              "form": [
+                16.0,
+                58.0,
+                1252.0,
+                750.0
+              ],
+              "scroll": [
+                16.0,
+                62.0,
+                1252.0,
+                691.0
+              ],
+              "dutGroup": [
+                52.0,
+                62.0,
+                1176.0,
+                443.0
+              ],
+              "frequencyTitle": [
+                76.0,
+                106.0,
+                115.0,
+                18.0
+              ],
+              "frequencyPlanNumber": [
+                76.0,
+                132.0,
+                70.0,
+                32.0
+              ],
+              "freq_start": [
+                248.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_step": [
+                476.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_stop": [
+                730.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "freq_extra": [
+                958.0,
+                132.0,
+                140.0,
+                32.0
+              ],
+              "frequencyPreview": [
+                76.0,
+                172.0,
+                1128.0,
+                17.0
+              ],
+              "frequencySummary": [
+                76.0,
+                197.0,
+                1128.0,
+                17.0
+              ],
+              "addScanPlan": [
+                1108.0,
+                222.0,
+                96.0,
+                32.0
+              ],
+              "scan_0_number": [
+                76.0,
+                262.0,
+                70.0,
+                32.0
+              ],
+              "scan_0_start_power": [
+                250.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_step": [
+                468.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_stop_power": [
+                724.0,
+                262.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_delete": [
+                870.0,
+                262.0,
+                56.0,
+                32.0
+              ],
+              "scan_0_preview": [
+                76.0,
+                298.0,
+                1128.0,
+                17.0
+              ],
+              "scan_1_number": [
+                76.0,
+                323.0,
+                70.0,
+                32.0
+              ],
+              "scan_1_start_power": [
+                250.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_step": [
+                468.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_stop_power": [
+                724.0,
+                323.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_delete": [
+                870.0,
+                323.0,
+                56.0,
+                32.0
+              ],
+              "scan_1_preview": [
+                76.0,
+                359.0,
+                1128.0,
+                17.0
+              ],
+              "scanSummary": [
+                76.0,
+                384.0,
+                1128.0,
+                17.0
+              ],
+              "compression": [
+                231.0,
+                409.0,
+                140.0,
+                32.0
+              ],
+              "attenuator": [
+                509.0,
+                409.0,
+                695.0,
+                32.0
+              ],
+              "maxInputPower": [
+                231.0,
+                449.0,
+                140.0,
+                32.0
+              ],
+              "driverGroup": [
+                52.0,
+                517.0,
+                698.0,
+                140.0
+              ],
+              "driverGain": [
+                214.0,
+                561.0,
+                140.0,
+                32.0
+              ],
+              "driverMaxInputPower": [
+                226.0,
+                601.0,
+                140.0,
+                32.0
+              ],
+              "instrumentGroup": [
+                762.0,
+                545.0,
+                466.0,
+                84.0
+              ],
+              "runStatus": [
+                786.0,
+                589.0,
+                418.0,
+                16.0
+              ],
+              "actionBar": [
+                52.0,
+                763.0,
+                1180.0,
+                45.0
+              ],
+              "saveHint": [
+                67.0,
+                783.0,
+                883.0,
+                14.0
+              ],
+              "back": [
+                960.0,
+                774.0,
+                69.0,
+                32.0
+              ],
+              "save": [
+                1039.0,
+                774.0,
+                82.0,
+                32.0
+              ],
+              "finalize": [
+                1131.0,
+                774.0,
+                82.0,
+                32.0
+              ]
+            },
+            "focusOrder": [
+              "freq_start",
+              "freq_step",
+              "freq_stop",
+              "freq_extra",
+              "addScanPlan",
+              "scan_0_start_power",
+              "scan_0_step",
+              "scan_0_stop_power",
+              "scan_0_delete",
+              "scan_1_start_power",
+              "scan_1_step",
+              "scan_1_stop_power",
+              "scan_1_delete",
+              "compression",
+              "attenuator",
+              "max_input_power",
+              "driver_gain",
+              "driver_max_input_power",
+              "back",
+              "save",
+              "finalize"
+            ]
+          },
+          "read-only": {
+            "file": "test-configuration-read-only-qml.png",
+            "facts": {
+              "previews": {
+                "frequencyPreview": "共 11 个频点：1，1.1，1.2，1.3，…，1.8，1.9，2 GHz",
+                "frequencySummary": "DUT 频率扫描：1 段，共 11 个频点（1 → 2 GHz）",
+                "scanSummary": "DUT 功率扫描：2 段，共 31 个目标点（-20 → 5 dBm）",
+                "scan_0_preview": "共 21 点：-20，-19，-18，-17，…，-2，-1，0 dBm",
+                "scan_1_preview": "共 11 点：0，0.5，1，1.5，…，4，4.5，5 dBm"
+              },
+              "frequencyWarning": false,
+              "scanWarning": [
+                false,
+                false
+              ],
+              "summaryWarning": false,
+              "formErrors": [],
+              "finalizeEnabled": false,
+              "finalizeVisible": true,
+              "saveEnabled": false,
+              "backEnabled": true,
+              "editable": false,
+              "driver": true,
+              "readOnly": true,
+              "readOnlyNotice": "当前配置只读：当前配置来自 1.0 编辑文档，仅可查看，不能修改或保存",
+              "simulationNotice": "",
+              "scanCount": 2,
+              "runStatus": "当前执行: 未连接",
+              "compression": 2,
+              "attenuator": 1,
+              "fieldTexts": {
+                "freq_start": "1",
+                "freq_step": "0.1",
+                "freq_stop": "2",
+                "freq_extra": "",
+                "max_input_power": "6",
+                "driver_gain": "40.0",
+                "driver_max_input_power": "0.0",
+                "scan_0_start_power": "-20",
+                "scan_0_step": "1",
+                "scan_0_stop_power": "0",
+                "scan_1_start_power": "0",
+                "scan_1_step": "0.5",
+                "scan_1_stop_power": "5"
+              }
+            },
+            "rectangles": {
+              "topBar": [
+                0.0,
+                0.0,
+                1280.0,
+                52.0
+              ],
+              "form": [
+                16.0,
+                58.0,
+                1252.0,
+                750.0
+              ],
+              "scroll": [
+                16.0,
+                89.0,
+                1252.0,
+                664.0
+              ],
+              "dutGroup": [
+                52.0,
+                89.0,
+                1176.0,
+                443.0
+              ],
+              "frequencyTitle": [
+                76.0,
+                133.0,
+                115.0,
+                18.0
+              ],
+              "frequencyPlanNumber": [
+                76.0,
+                159.0,
+                70.0,
+                32.0
+              ],
+              "freq_start": [
+                248.0,
+                159.0,
+                140.0,
+                32.0
+              ],
+              "freq_step": [
+                476.0,
+                159.0,
+                140.0,
+                32.0
+              ],
+              "freq_stop": [
+                730.0,
+                159.0,
+                140.0,
+                32.0
+              ],
+              "freq_extra": [
+                958.0,
+                159.0,
+                140.0,
+                32.0
+              ],
+              "frequencyPreview": [
+                76.0,
+                199.0,
+                1128.0,
+                17.0
+              ],
+              "frequencySummary": [
+                76.0,
+                224.0,
+                1128.0,
+                17.0
+              ],
+              "addScanPlan": [
+                1108.0,
+                249.0,
+                96.0,
+                32.0
+              ],
+              "scan_0_number": [
+                76.0,
+                289.0,
+                70.0,
+                32.0
+              ],
+              "scan_0_start_power": [
+                250.0,
+                289.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_step": [
+                468.0,
+                289.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_stop_power": [
+                724.0,
+                289.0,
+                140.0,
+                32.0
+              ],
+              "scan_0_delete": [
+                870.0,
+                289.0,
+                56.0,
+                32.0
+              ],
+              "scan_0_preview": [
+                76.0,
+                325.0,
+                1128.0,
+                17.0
+              ],
+              "scan_1_number": [
+                76.0,
+                350.0,
+                70.0,
+                32.0
+              ],
+              "scan_1_start_power": [
+                250.0,
+                350.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_step": [
+                468.0,
+                350.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_stop_power": [
+                724.0,
+                350.0,
+                140.0,
+                32.0
+              ],
+              "scan_1_delete": [
+                870.0,
+                350.0,
+                56.0,
+                32.0
+              ],
+              "scan_1_preview": [
+                76.0,
+                386.0,
+                1128.0,
+                17.0
+              ],
+              "scanSummary": [
+                76.0,
+                411.0,
+                1128.0,
+                17.0
+              ],
+              "compression": [
+                231.0,
+                436.0,
+                140.0,
+                32.0
+              ],
+              "attenuator": [
+                509.0,
+                436.0,
+                695.0,
+                32.0
+              ],
+              "maxInputPower": [
+                231.0,
+                476.0,
+                140.0,
+                32.0
+              ],
+              "driverGroup": [
+                52.0,
+                544.0,
+                698.0,
+                140.0
+              ],
+              "driverGain": [
+                214.0,
+                588.0,
+                140.0,
+                32.0
+              ],
+              "driverMaxInputPower": [
+                226.0,
+                628.0,
+                140.0,
+                32.0
+              ],
+              "instrumentGroup": [
+                762.0,
+                572.0,
+                466.0,
+                84.0
+              ],
+              "runStatus": [
+                786.0,
+                616.0,
+                418.0,
+                16.0
+              ],
+              "readOnlyNotice": [
+                54.0,
+                62.0,
+                1176.0,
+                17.0
+              ],
+              "actionBar": [
+                52.0,
+                763.0,
+                1180.0,
+                45.0
+              ],
+              "saveHint": [
+                67.0,
+                783.0,
+                883.0,
+                14.0
+              ],
+              "back": [
+                960.0,
+                774.0,
+                69.0,
+                32.0
+              ],
+              "save": [
+                1039.0,
+                774.0,
+                82.0,
+                32.0
+              ],
+              "finalize": [
+                1131.0,
+                774.0,
+                82.0,
+                32.0
+              ]
+            },
+            "focusOrder": [
+              "back"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "observed_differences": {
+    "test_configuration": [
+      "QML marks invalid fields with a red border; Widgets only reports validation errors when the user submits."
+    ]
+  },
+  "baseline_status": "phase_1_test_configuration_evidence; see the page acceptance record",
+  "capture_generated_at_utc": "2026-12-14T11:10:22.276187+00:00",
+  "working_tree_status": [
+    " M presentation/qt/quick/TestConfigurationForm.qml",
+    " M presentation/qt/quick/TestConfigurationPage.qml",
+    " M presentation/qt/quick/configuration_form.py",
+    " M tools/capture_qml_widget_baseline.py",
+    "?? tools/capture_test_configuration_parity.py"
+  ],
+  "source_digests_sha256": {
+    "presentation/qt/welcome_page.py": "1f7b498622aebf01e33d7101e4b3fffcfbece8d9923d47e53ee15b949785b0e7",
+    "presentation/qt/quick/welcome.py": "fa300b98258bb5c6beda5840a61fcd66ab04df75c86be20ff9141bc7fee1bd3c",
+    "presentation/qt/quick/Welcome.qml": "63709e7b573fecd504575286041f9539a1bba9e9d75d47594e8d1091e31a22fc",
+    "presentation/qt/instrument_setup_page.py": "01251b090aed99d5d582d225692250ebe7e2758feada37e0c253d8138a473c71",
+    "presentation/qt/instrument_discovery_panel.py": "e034a49f2f7fa718359ca983a0fe3134fac7da16abf6a1e3b347ef1f1feb9656",
+    "presentation/qt/quick/discovery_session.py": "a0f98586826763b3a75c708d3fd9f105898986f32401ee243bc6a35300f25ce1",
+    "presentation/qt/quick/DeviceDiscovery.qml": "32dcc943dc3f6b2c973f7c613a357269ad086abf0952db6e15f52a53fe2aa429",
+    "presentation/qt/rack_overview_page.py": "2c7fb5746dadd5d77f78452c1312e29433ea60fb9b23db34f148a51a1d22cabf",
+    "presentation/qt/quick/rack_session.py": "7d092d798a2a1ba9a05cde2708f7d51913c4ed98b01221406304e8a9684ce4a1",
+    "presentation/qt/quick/RackOverview.qml": "aea0e28bb499d1826f93f0c00612a9fa9f217ce7cc37547fbcf870fddbde7273",
+    "presentation/qt/power_configuration_page.py": "8c48c2adf721e0ba01f4171a002bbe6b51f3f268c1cff326fa34ccc8bf6fbd80",
+    "presentation/qt/power_card_wall.py": "c0a1d32d0fbe0cbe3e5f9ed1e54dc69d38a2b6d249ffa301c40c926ef9f79edb",
+    "presentation/qt/quick/power_edit_session.py": "3d72bb7584c71144d700bc638bb895b095908255afd3ae68bd43ae8ba76e9523",
+    "presentation/qt/quick/PowerConfigurationForm.qml": "b72311a6da6bbb541e79a6383b25c502f3caee9a5e6efe5756dcb74b25f83ccb",
+    "presentation/qt/test_configuration_page.py": "f3b33de5a7288e5f4e64f8de2439aaab2b10971ac6c3053dc79b6a5503d2e8ef",
+    "presentation/qt/quick/test_edit_session.py": "7983c43ce94580898a98bce274f178cb9efb4194a31853666cc165f6478658c7",
+    "presentation/qt/quick/TestConfigurationPage.qml": "5b00d6f9fc2b6b36d2a68c192f122f1ebb77ae87fe57494e070e74b529335c17",
+    "presentation/qt/quick/TestConfigurationForm.qml": "69e0238e000df34fff0679e2e7c7c3a3a97ba877fd40ef6074fb7ce493ae7f26",
+    "presentation/qt/configuration_fields.py": "60867e5f20a696b9f24c44a209a4ff8c0286acf6ebdb591f80f4fe36b2342797",
+    "presentation/qt/quick/configuration_form.py": "58bd78a72005ce5c3c1ac5c77332c423e78ee47e99a66e8b778744af661b5dc3",
+    "presentation/qt/config_form_adapter.py": "d7f7239c5bcb4e2bb3ec0b8b198138fd8e5b8fa697ce1babec9c5a9c2a9dc0d1",
+    "presentation/qt/config_form_state.py": "a4f824e20501ae09a5d15ab619dbbbceec66e771823f3c7fb908e5802a703769",
+    "presentation/qt/quick/InlineField.qml": "db08ee161276edd8361cbeda903f8aca02505fde8b0752da0afe3730120ef200",
+    "presentation/qt/quick/ConfigComboBox.qml": "53be9b55d14aa3e5c4a51f93c8162b5dfcd8065ff0a3d240fcd944bcd57af1db",
+    "presentation/qt/quick/WizardGroup.qml": "02f77d3791e1a5f35ed21d3d2846414b95c647a727b6004c222345a0eb360a0f",
+    "tools/capture_test_configuration_parity.py": "92475b8570524e9a75ac23c6e054af2ea2230f89c2f9708e4390167b89fb79c2",
+    "presentation/qt/cable_loss_page.py": "90e2930c4e3992650c2f5ac5f8a6ef33c1684c5469f53a41c8002dfb1e0b9f9e",
+    "presentation/qt/quick/measurement_session.py": "47cb5caa4e9b24e77b3f0fd4fd9b91e919124e4c356cf3aa6f2d50385a1d1283",
+    "presentation/qt/quick/MeasurementWorkspace.qml": "ffd96f36682151b4d80ea8e0830ad594f5c3f4828c1a8ac6b29a55270b6f4521",
+    "presentation/qt/driver_mapping_page.py": "f9d52fb7d92391b4c28fff1d4a21eab5e63ee93e8ec0e5b0e58c0a654dbb727c",
+    "presentation/qt/amplifier_page.py": "281c42c9806e4dc2fafb5525afddef535f2f3290cf810a2ac553298ec686d12d",
+    "presentation/qt/visualization_page.py": "83321f51b5b251c472a18cdd2f15a846f898d7d46913c57b30f30dfd263f53a2",
+    "presentation/qt/quick/history_session.py": "a4a1132d84f74d01a140446fba7c99c9ff3715f7bbc9f559765d09f5cccf5ae4",
+    "presentation/qt/quick/HistoryWorkspace.qml": "986b09b1bef2f4e76ad8100bdaebb2d2e2ec9112974dfd2979e494f30b733ff9",
+    "tests/ui/test_quick_host.py": "658b5c1c1dbfc88cb67b46a9d6a1b7b4e0bf5ee7b23f55a4b1afdae610473d04",
+    "tests/integration/test_main_window_flow.py": "2ab0f52c116c4c5dd95c5450e9fe6839d6331a6ccf6c834143aacb8dfc4ba409",
+    "tests/ui/test_quick_discovery_layout.py": "15fefc29ef84f8372fb6e75b3e45faf2d99a9ecfdee31efc0c7276e1f1504bbd",
+    "tests/integration/device_discovery/test_discovery_phase.py": "b842e2d3b72520754ce6813fd6baad5f06368d642377eedb0c034296a9eff604",
+    "tests/integration/device_discovery/test_panel_presentation.py": "f48c16308f261e01ae32edd783fc7c9f77042a32349e3e5f96226a2d468133eb",
+    "tests/integration/test_independent_configuration_wizard.py": "2f65fef1505893280a7caf40fef53fd69dbb76919e4abdfe2782f0cfb8695217",
+    "tests/ui/test_quick_power_card.py": "50ff6ebf4b99d43f2463414b29bdde9a0c5bb033ecc0bb0a09c81172c4076063",
+    "tests/ui/test_config_page.py": "6ee21855e865bdd0bad64280f53908b47526ff0d500df22e334e720e51697884",
+    "tests/ui/test_quick_power_scan_edit.py": "6675942a427c5cc8f92e9864bcb76b5e46e1a74efa297d772856a5fc6d4c2f76",
+    "tests/integration/test_config_save_roundtrip.py": "072783588939e45068a55f4f46e374c2c348d0b3f1150573e76905f6bfc8067a",
+    "tests/integration/test_simulated_run_lifecycle.py": "bbd1ad8dfb461b88f1f65b5b391d76bde8612b87ebc2587109608b071d8a3304",
+    "tests/integration/test_run_history_service.py": "acb1bdff3e11520d38b49e72ac56d0cc0fa5756bc35d265b3113fba8b913c315",
+    "tests/integration/test_visualization_export.py": "0f6823aa44baf0170405cd41ead16074be6c510f6d2b4922b04a7e754f94407c",
+    "tools/capture_qml_widget_baseline.py": "1597722a2320db30e518ad9e3c811371c863b90bf97d0f8b36cb34dba12c81f3"
+  },
+  "fixture_digests_sha256": {
+    "config.mock.json": "bd2d3ce569fe2fa7fd086c905427b6b3e624f974752fc16b37f3e47b793d5c75",
+    "mock_data/README.md": "4701c325979af382adacc0db3c74b76be6e6f6b8c15f642999fcfae6a90b8280",
+    "mock_data/amplifier/20261117T070237Z_7b3d9f21.json": "225ec66c7234f9510792e9905702383c530426a74ca98ed0fa669f8f7a237307",
+    "mock_data/amplifier/readings.json": "eb24b3c53ead8e66209879a713ed399a2c93e4917dbf3ed57ccd7a8e7b947c01",
+    "mock_data/amplifier/scenario.json": "ba9a0dd9546e64811bc93b45c08e5c9c1fbde9548208f30bc89f6b9178d1bdc4",
+    "mock_data/cable_loss/20261117T060245Z_9b2e7d10.json": "fc78135d90f2e7e0401d524b6856d07cb62b8f5238623c8f6184643472a307af",
+    "mock_data/cable_loss/readings.json": "a21c920b4bea7c71cfe1132a967b93fee159e556335d6555319cf7ecda510892",
+    "mock_data/cable_loss/scenario.json": "5500374fc8c741965de03ce109d6c49af65e7dee582041e3ca69f76752c829b6",
+    "mock_data/driver_mapping/20261117T060600Z_5c1d9e42.json": "e3e8ab3af822582bd5be9942ff7dd76f5fa0df1c76624d1995e5a13f37ceeb80",
+    "mock_data/driver_mapping/readings.json": "72228e051b88b1a9d3030a0e8c79a42ec1e5255f157d1a4acfffd6205fef2908",
+    "mock_data/driver_mapping/scenario.json": "07f35114a8cf5495ad95a4182e6c5451af70c4648ad24ce92314daddd71bcfb2"
+  },
+  "capture_conditions": {
+    "window_client_size_logical_px": [
+      1280,
+      820
+    ],
+    "screen_geometry": [
+      0,
+      0,
+      1920,
+      1080
+    ],
+    "available_geometry": [
+      0,
+      0,
+      1920,
+      1032
+    ],
+    "window_geometry": [
+      201,
+      41,
+      1280,
+      820
+    ],
+    "logical_dpi": 96.0,
+    "device_pixel_ratio": 1.0,
+    "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+    "resolved_font": "Microsoft YaHei UI",
+    "qt": "6.11.2",
+    "platform": "windows",
+    "qt_quick_backend": "software",
+    "motion_enabled": false
+  },
+  "capture_verification": {
+    "page_count": 1,
+    "paired_screenshot_count": 2,
+    "all_page_states_equal": true,
+    "all_capture_conditions_equal": true,
+    "all_frontends_use_static_motion": true
+  }
+}

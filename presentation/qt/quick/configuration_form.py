@@ -35,6 +35,13 @@ class TestFormBinding(QObject):
         page.form_projected.connect(self.refresh)
         page.form_changed.connect(self.refresh)
         page.validation_failed.connect(self.show_error)
+        # Frequency previews are recomputed from the committed numeric value, which
+        # updates the native labels after ``textChanged`` already fired.  Subscribe
+        # after the page's own slots so the QML surface sees the refreshed text and
+        # warning tone in the same edit.
+        for key in ("freq_start", "freq_step", "freq_stop"):
+            getattr(page, key).valueChanged.connect(self.refresh)
+        page.freq_extra.textChanged.connect(self.refresh)
         self.refresh()
 
     def clear_error(self):

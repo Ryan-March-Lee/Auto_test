@@ -31,8 +31,8 @@ from ..measurement_console_model import (
 from ..measurement_controls import MeasurementAction, MeasurementControlPresenter
 from ..measurement_page_session import MeasurementPageSession
 from ..measurement_start_facade import MeasurementStartFacade, StartMeasurementRequest
-from ..measurement_state import MeasurementKind, MeasurementStatus
-from ..realtime_buffer import RealtimeMeasurementBuffer, normalize_frequency
+from ..measurement_state import MeasurementKind, MeasurementStatus, driver_mapping_points
+from ..realtime_buffer import DriverMappingBuffer, RealtimeMeasurementBuffer, normalize_frequency
 from ..realtime_page import format_latest_number
 from ..plot_figure import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS, compression_target_bands
 from ..recovery_progress import RecoveryProgressWindow
@@ -511,6 +511,8 @@ class CableLossSession(MeasurementSession):
 
 class CalibratedSession(MeasurementSession):
     frequencyBrowsed = Signal()
+    buffer_type = RealtimeMeasurementBuffer
+
     def __init__(self, workspace, kind, diagram, title, panels):
         super().__init__(workspace, kind, diagram, title)
         self._calibration = CalibrationSelection()
@@ -519,7 +521,7 @@ class CalibratedSession(MeasurementSession):
             selection=lambda: self._calibration,
             requires_driver_mapping=self.requires_driver_mapping,
         )
-        self._buffer = RealtimeMeasurementBuffer()
+        self._buffer = self.buffer_type()
         self._plot = QuickPlot(kind.value, self, panels)
         self._result = {"overview": [], "metrics": self.readout_metrics({}, ()), "frequencies": [], "current": 0.0,
                         "active": False,
@@ -698,10 +700,29 @@ class CalibratedSession(MeasurementSession):
 
 class DriverMappingSession(CalibratedSession):
     result_type = DriverPowerMappingMeasurementResult
+    buffer_type = DriverMappingBuffer
 
     def __init__(self, workspace):
         super().__init__(workspace, MeasurementKind.DRIVER_MAPPING, "driver_mapping", "驱动映射",
                          DRIVER_MAPPING_PANELS)
+
+    def _receive_result(self, reference):
+        """正式 DTO 与存量页面结果走同一归一化，再按频点并入共享缓冲。"""
+        if reference.kind is not self.kind:
+            return
+        if self._page_session.defer_launch_event(self._receive_result, reference):
+            return
+        normalized = driver_mapping_points(getattr(reference, "value", None))
+        if normalized is None:
+            self._error_callback(f"{self._title}结果不是正式结果模型，无法显示")
+            return
+        for point in normalized.points:
+            record = self._buffer.merge_point(point)
+            if record is not None:
+                self._buffer.store(record)
+        self.flush_results()
+        if normalized.invalid:
+            self._error_callback("驱动映射结果包含无效功率点，已跳过无效数据")
 
     def load(self):
         self.workspace.choose_result("driver_cable_loss")

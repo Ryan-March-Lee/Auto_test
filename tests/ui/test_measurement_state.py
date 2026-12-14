@@ -3,13 +3,17 @@ import unittest
 from presentation.qt.measurement_state import (
     CableLossPageResultState,
     DriverMappingPageResultState,
+    DriverMappingPoint,
     MeasurementKind,
     MeasurementResultReference,
     MeasurementStatus,
     MeasurementViewState,
     StageResultSelection,
+    driver_mapping_points,
 )
+from presentation.qt.realtime_buffer import DriverMappingBuffer
 from application.dto import MeasurementStatus as ApplicationMeasurementStatus
+from application.dto import DriverMappingRawPoint, DriverPowerMappingMeasurementResult
 from application.dto.measurement_requests import StageResultDigest
 
 
@@ -143,6 +147,104 @@ class MeasurementStateTests(unittest.TestCase):
             StageResultDigest(sha256="not-a-digest", size_bytes=1)
         with self.assertRaises(ValueError):
             StageResultDigest(sha256="a" * 64, size_bytes=-1)
+
+
+class DriverMappingNormalizationTests(unittest.TestCase):
+    def _formal(self, *points):
+        return DriverPowerMappingMeasurementResult(
+            run_id="run-driver",
+            status=MeasurementStatus.COMPLETED,
+            raw_points=points,
+        )
+
+    def test_legacy_page_rows_share_one_normalized_form(self):
+        normalized = driver_mapping_points(
+            DriverMappingPageResultState(
+                rows=(
+                    {"frequency": "2.4", "input_power": "-20", "output_power": "-10"},
+                    {"frequency": 3.5, "input_power": -18, "output_power": -6, "gain": 11.5},
+                )
+            )
+        )
+        self.assertIsNotNone(normalized)
+        self.assertEqual(normalized.invalid_rows, 0)
+        self.assertEqual(
+            [(point.frequency, point.frequency_text, point.gain) for point in normalized.points],
+            [(2.4, "2.4", 10.0), (3.5, "3.5", 11.5)],
+        )
+
+    def test_formal_result_and_legacy_rows_share_the_same_point_shape(self):
+        formal = driver_mapping_points(
+            self._formal(
+                DriverMappingRawPoint(
+                    frequency_ghz="2400 MHz",
+                    source_power_dbm=-20,
+                    driver_output_power_dbm=-10,
+                )
+            )
+        )
+        legacy = driver_mapping_points(
+            DriverMappingPageResultState(
+                rows=({"frequency": "2.4", "input_power": -20, "output_power": -10},)
+            )
+        )
+        self.assertEqual(formal.points, legacy.points)
+        self.assertEqual(formal.points[0].frequency_text, "2.4")
+        self.assertEqual(
+            formal.points[0].sweep_data(),
+            {"input_power_sg": [-20.0], "output_power_driver": [-10.0], "gain": [10.0]},
+        )
+
+    def test_invalid_rows_are_skipped_and_counted_once(self):
+        normalized = driver_mapping_points(
+            DriverMappingPageResultState(
+                rows=(
+                    {"frequency": "1.0", "input_power": "bad", "output_power": None},
+                    {"frequency": "", "input_power": -10, "output_power": 0},
+                    {"frequency": "2.0", "input_power": -10, "output_power": 0, "gain": float("nan")},
+                    {"frequency": "3.0", "input_power": -10, "output_power": 0},
+                )
+            )
+        )
+        self.assertEqual(normalized.invalid_rows, 3)
+        self.assertEqual([point.frequency for point in normalized.points], [3.0])
+
+    def test_unknown_payload_is_not_normalized(self):
+        self.assertIsNone(driver_mapping_points({"rows": ()}))
+        self.assertIsNone(driver_mapping_points(None))
+
+
+class DriverMappingBufferTests(unittest.TestCase):
+    def test_merging_the_same_point_twice_keeps_a_single_power_point(self):
+        buffer = DriverMappingBuffer()
+        point = DriverMappingPoint(2.4, "2.4", -20.0, -10.0, 10.0)
+        record = buffer.merge_point(point)
+        self.assertIsNotNone(record)
+        buffer.store(record)
+        self.assertIsNone(buffer.merge_point(point))
+        self.assertEqual(
+            buffer.data["2.4"]["sweep_data"],
+            {"input_power_sg": [-20.0], "output_power_driver": [-10.0], "gain": [10.0]},
+        )
+
+    def test_formal_point_merges_into_live_points_without_duplicating_them(self):
+        buffer = DriverMappingBuffer()
+        buffer.store({
+            "frequency": 2.4,
+            "sweep_data": {"input_power_sg": [-20.0], "output_power_driver": [-10.0]},
+        })
+        record = buffer.merge_point(DriverMappingPoint(2.4, "2.4", -20.0, -10.0, 10.0))
+        buffer.store(record)
+        record = buffer.merge_point(DriverMappingPoint(2.4, "2.4", -15.0, -4.0, 11.0))
+        buffer.store(record)
+        self.assertEqual(
+            buffer.data["2.4"]["sweep_data"],
+            {
+                "input_power_sg": [-20.0, -15.0],
+                "output_power_driver": [-10.0, -4.0],
+                "gain": [10.0, 11.0],
+            },
+        )
 
 
 if __name__ == "__main__":

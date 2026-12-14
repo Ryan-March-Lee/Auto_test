@@ -585,6 +585,92 @@ class DriverMappingPageTests(unittest.TestCase):
         self.assertEqual(self.page._frequency_list, [])
         self.assertEqual(len(self.errors), 1)
 
+    def _formal_result(self, *points):
+        return DriverPowerMappingMeasurementResult(
+            run_id="run-driver",
+            status=MeasurementStatus.COMPLETED,
+            raw_points=points,
+        )
+
+    def _emit_formal(self, result):
+        reference = type(
+            "Reference", (), {
+                "kind": MeasurementKind.DRIVER_MAPPING,
+                "value": result,
+            }
+        )()
+        self.controller.signals.result.emit(reference)
+
+    def test_legacy_page_rows_are_normalized_and_displayed(self):
+        reference = type(
+            "Reference", (), {
+                "kind": MeasurementKind.DRIVER_MAPPING,
+                "value": DriverMappingPageResultState(
+                    rows=(
+                        {"frequency": "2.4", "input_power": "-20", "output_power": "-10"},
+                        {"frequency": "2.4", "input_power": -15, "output_power": -4},
+                    )
+                ),
+            }
+        )()
+        self.controller.signals.result.emit(reference)
+        self.assertEqual(self.page._frequency_list, ["2.4"])
+        sweep = self.page.realtime_buffer.data["2.4"]["sweep_data"]
+        self.assertEqual(sweep["input_power_sg"], [-20.0, -15.0])
+        self.assertEqual(sweep["output_power_driver"], [-10.0, -4.0])
+        self.assertEqual(sweep["gain"], [10.0, 11.0])
+
+    def test_a_duplicate_result_event_does_not_append_a_second_power_point(self):
+        result = self._formal_result(
+            DriverMappingRawPoint(frequency_ghz="2.4", source_power_dbm=-20, driver_output_power_dbm=-10),
+            DriverMappingRawPoint(frequency_ghz="2.4", source_power_dbm=-15, driver_output_power_dbm=-4),
+        )
+        self._emit_formal(result)
+        updates = len(self.page.driver_plot_widget.updated)
+        self._emit_formal(result)
+        sweep = self.page.realtime_buffer.data["2.4"]["sweep_data"]
+        self.assertEqual(sweep["input_power_sg"], [-20.0, -15.0])
+        self.assertEqual(sweep["gain"], [10.0, 11.0])
+        self.assertEqual(len(self.page.driver_plot_widget.updated), updates)
+
+    def test_formal_result_with_unit_bearing_frequency_matches_the_shared_form(self):
+        self._emit_formal(self._formal_result(
+            DriverMappingRawPoint(frequency_ghz="2400 MHz", source_power_dbm=-20, driver_output_power_dbm=-10),
+        ))
+        self.assertEqual(self.page._frequency_list, ["2.4"])
+        sweep = self.page.realtime_buffer.data["2.4"]["sweep_data"]
+        self.assertEqual(sweep["input_power_sg"], [-20.0])
+        self.assertEqual(sweep["gain"], [10.0])
+
+    def test_a_result_merges_with_live_points_without_duplicating_them(self):
+        self.page.update_realtime({
+            "frequency": "2.4",
+            "sweep_data": {"input_power_sg": [-20.0], "output_power_driver": [-10.0]},
+        })
+        self._emit_formal(self._formal_result(
+            DriverMappingRawPoint(frequency_ghz="2.4", source_power_dbm=-20, driver_output_power_dbm=-10),
+            DriverMappingRawPoint(frequency_ghz="2.4", source_power_dbm=-15, driver_output_power_dbm=-4),
+        ))
+        sweep = self.page.realtime_buffer.data["2.4"]["sweep_data"]
+        self.assertEqual(sweep["input_power_sg"], [-20.0, -15.0])
+        self.assertEqual(sweep["output_power_driver"], [-10.0, -4.0])
+        self.assertEqual(sweep["gain"], [10.0, 11.0])
+
+    def test_a_result_does_not_steal_a_pinned_frequency(self):
+        emit = self.controller.signals.data_update.emit
+        for frequency in ("1.0", "2.0"):
+            emit({
+                "frequency": frequency,
+                "sweep_data": {"input_power_sg": [-10.0], "output_power_driver": [2.0]},
+            })
+        self.page.select_frequency("1.0")
+        self._emit_formal(self._formal_result(
+            DriverMappingRawPoint(frequency_ghz="2.0", source_power_dbm=-9, driver_output_power_dbm=3),
+        ))
+        self.assertTrue(self.page.realtime_buffer.user_browsing)
+        self.assertEqual(self.page.realtime_buffer.current()["frequency"], 1.0)
+        self.assertEqual(self.page.readout.frequency_text(), "1.0")
+
 
     def test_stop_error_and_finished_update_page_state(self):
         self.controller.signals.state_changed.emit(

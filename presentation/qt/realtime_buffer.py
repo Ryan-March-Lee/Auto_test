@@ -118,4 +118,92 @@ class RealtimeMeasurementBuffer:
         self.user_browsing = False
 
 
-__all__ = ["RealtimeMeasurementBuffer", "normalize_frequency"]
+_DRIVER_MAPPING_IDENTITY_COLUMNS = ("input_power_sg", "output_power_driver")
+
+
+def _value_at(values: Any, index: int) -> Any:
+    if isinstance(values, (list, tuple)) and index < len(values):
+        return values[index]
+    return None
+
+
+def _matching_sweep_row(rows, incoming):
+    identity = [name for name in _DRIVER_MAPPING_IDENTITY_COLUMNS if name in incoming]
+    if not identity:
+        identity = list(incoming)
+    for row in rows:
+        if all(row.get(name) == incoming[name] for name in identity):
+            return row
+    return None
+
+
+def _merge_sweep_columns(existing, incoming):
+    """把单个扫频点并入同一频点的列；没有新信息时返回 ``None``。"""
+    if not isinstance(incoming, Mapping) or not incoming:
+        return None
+    existing = existing if isinstance(existing, Mapping) else {}
+    columns = list(existing)
+    for name in incoming:
+        if name not in columns:
+            columns.append(name)
+    length = max(
+        (len(values) for values in existing.values() if isinstance(values, (list, tuple))),
+        default=0,
+    )
+    rows = [
+        {name: _value_at(existing.get(name), index) for name in columns}
+        for index in range(length)
+    ]
+    changed = False
+    # 存量实时点只有输入/输出功率；补上增益列时按同一约定（输出 - 输入）派生，
+    # 避免空值污染整列。
+    if "gain" in columns:
+        for row in rows:
+            if row.get("gain") is None:
+                pin = row.get("input_power_sg")
+                pout = row.get("output_power_driver")
+                if pin is not None and pout is not None:
+                    row["gain"] = pout - pin
+                    changed = True
+    match = _matching_sweep_row(rows, incoming)
+    if match is None:
+        rows.append(dict(incoming))
+        changed = True
+    else:
+        for name, value in incoming.items():
+            if match.get(name) != value:
+                match[name] = value
+                changed = True
+    if not changed:
+        return None
+    return {name: [row.get(name) for row in rows] for name in columns}
+
+
+class DriverMappingBuffer(RealtimeMeasurementBuffer):
+    """驱动映射页的共享缓冲：实时点与正式/存量结果按频点合并并去重。
+
+    双端只把归一化后的功率点交给 :meth:`merge_point`；扫频列合并、完全相同点的
+    去重与阅读状态都留在这一份实现里。``merge_point`` 只计算合并结果、不写入缓存，
+    调用方仍通过各自的实时入口发布，从而保留 Widgets/Quick 既有的发布与浏览语义。
+    """
+
+    def merge_point(self, point: Any) -> dict[str, Any] | None:
+        """并入一个归一化功率点；该点已存在且无新字段时返回 ``None``。"""
+        frequency = normalize_frequency(getattr(point, "frequency", None))
+        if frequency is None:
+            return None
+        sweep = point.sweep_data()
+        incoming = {name: values[0] for name, values in sweep.items() if values}
+        key = str(frequency)
+        existing = self._data.get(key)
+        existing_columns = (
+            existing.get("sweep_data") if isinstance(existing, Mapping) else None
+        )
+        merged = _merge_sweep_columns(existing_columns, incoming)
+        if merged is None:
+            return None
+        text = getattr(point, "frequency_text", None)
+        return {"frequency": text if text else frequency, "sweep_data": merged}
+
+
+__all__ = ["RealtimeMeasurementBuffer", "DriverMappingBuffer", "normalize_frequency"]

@@ -604,7 +604,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E9 统一驱动映射结果投影与缓冲
 
-- [ ] 完成。预计一天。依赖 E6、E8。
+- [x] 完成。预计一天。依赖 E6、E8。
 - **变更类别**为实现替换（对外契约不变）。
 - **修改范围**为 `presentation/qt/driver_mapping_page.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/measurement_state.py`、`presentation/qt/realtime_buffer.py`、`tests/ui/test_driver_mapping_page.py`、`tests/ui/test_measurement_state.py`。
 - **执行策略**为抽出驱动映射 DTO/存量页面结果的归一化，统一缓冲与浏览状态，双端仅保留表格、读数和图表绑定。

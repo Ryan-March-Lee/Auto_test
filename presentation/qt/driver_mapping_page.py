@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -22,7 +21,6 @@ from .measurement_start_facade import (
     StartMeasurementRequest,
     is_busy,
 )
-from application.dto import DriverPowerMappingMeasurementResult
 from .archival_page import ArchivalPageMixin
 from .calibration_selection import CABLE_LOSS_KEY, CalibrationSelection
 from .measurement_console import MeasurementRunConsole
@@ -39,10 +37,10 @@ from .measurement_controls import (
 )
 from .measurement_readout import MeasurementReadout, ReadoutMetric
 from .measurement_state import (
-    DriverMappingPageResultState,
     MeasurementKind,
     MeasurementStatus,
     StageResultSelection,
+    driver_mapping_points,
 )
 from .measurement_surface import (
     CONTROL_SURFACE,
@@ -50,7 +48,7 @@ from .measurement_surface import (
     build_surface,
 )
 from .controller_binding import PageControllerBindingMixin
-from .realtime_buffer import RealtimeMeasurementBuffer
+from .realtime_buffer import DriverMappingBuffer
 from .realtime_page import RealtimePageMixin, format_latest_number
 from .plot_figure import DRIVER_MAPPING_PANELS
 from .stage_summary import (
@@ -123,7 +121,7 @@ class DriverMappingPage(
             run_id_provider=archival_run_id_provider,
             run_provider=run_provider,
         )
-        self.realtime_buffer = RealtimeMeasurementBuffer()
+        self.realtime_buffer = DriverMappingBuffer()
         self.root = self.build_ui()
 
     def build_ui(self) -> QWidget:
@@ -459,67 +457,20 @@ class DriverMappingPage(
             return
         if self._page_session.defer_launch_event(self.show_result, reference):
             return
-        value = getattr(reference, "value", None)
-        if isinstance(value, DriverMappingPageResultState):
-            rows = value.rows
-        elif isinstance(value, DriverPowerMappingMeasurementResult):
-            rows = (
-                {
-                    "frequency": point.frequency_ghz,
-                    "input_power": point.source_power_dbm,
-                    "output_power": point.driver_output_power_dbm,
-                    "gain": point.gain_db,
-                }
-                for point in value.raw_points
-            )
-        else:
+        normalized = driver_mapping_points(getattr(reference, "value", None))
+        if normalized is None:
             self._error_callback("驱动映射测量结果不是正式结果模型，无法显示")
             return
-        invalid_rows = False
         self._suspend_stage_summary = True
         try:
-            for row in rows:
-                frequency = str(row.get("frequency", ""))
-                if not frequency:
-                    invalid_rows = True
-                    continue
-                try:
-                    input_power = float(row["input_power"])
-                    output_power = float(row["output_power"])
-                except (KeyError, TypeError, ValueError):
-                    invalid_rows = True
-                    continue
-                sweep = self._realtime_data.get(frequency, {}).copy()
-                sweep["frequency"] = frequency
-                existing = sweep.get("sweep_data", {})
-                if not isinstance(existing, Mapping):
-                    existing = {}
-                inputs = list(existing.get("input_power_sg", ()))
-                outputs = list(existing.get("output_power_driver", ()))
-                gains = list(existing.get("gain", ()))
-                inputs.append(input_power)
-                outputs.append(output_power)
-                # 正式结果的增益已经由 DTO 校验为“输出功率 - 源功率”；旧的
-                # 页面行数据没有 gain 字段时也在这里补算，保持历史结果显示兼容。
-                try:
-                    gain = float(row.get("gain", output_power - input_power))
-                except (TypeError, ValueError):
-                    invalid_rows = True
-                    continue
-                if not math.isfinite(gain):
-                    invalid_rows = True
-                    continue
-                gains.append(gain)
-                sweep["sweep_data"] = {
-                    "input_power_sg": inputs,
-                    "output_power_driver": outputs,
-                    "gain": gains,
-                }
-                self.update_realtime(sweep)
+            for point in normalized.points:
+                record = self.realtime_buffer.merge_point(point)
+                if record is not None:
+                    self.update_realtime(record)
         finally:
             self._suspend_stage_summary = False
             self._refresh_stage_summary()
-        if invalid_rows:
+        if normalized.invalid:
             self._error_callback("驱动映射结果包含无效功率点，已跳过无效数据")
 
     def stage_summary(self) -> StageSummary:

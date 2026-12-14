@@ -1166,6 +1166,16 @@
 - 验证缺口：真实硬件等待点与真实屏幕模态对话框交互未运行（E8 判据不要求，UI/接线层以离屏替身覆盖）；Quick 100 ms 合并窗口由探针显式 `flush_results()` 模拟；Widgets 探针取共享 owner 序列，真实终态帧由 `test_simulated_run_lifecycle` 覆盖
 - 本步证据：`test_results/pg05/E8/record.md`、`review-package.md`、`status.txt`、`diff.txt`、`diffstat.txt`、`content-hashes.txt`、`unittest.log`、`ui.log`、`integration.log`、`checklist.txt`、`projection_cases.py`、`projection-cases-before.txt`、`projection-cases-after.txt`、`projection-diff.txt`、`reproof.py`、`reproof.txt`、`mutation.py`、`mutation.txt`、`review/`；审查回传（通过）
 
+### E9 · 统一驱动映射结果投影与缓冲
+- 状态：非阻断
+- 交付：`feat: E9 统一驱动映射结果投影与缓冲`（同次提交，代码 + 本记录 + 计划勾选；SHA 按提交主题在 `git log` 定位，不预填）
+- 基线与受审版本：基线 `d68d532e264bbf2c5682ff1eebe6334e0499378d`；受审 6 文件（`driver_mapping_page.py`、`measurement_state.py`、`quick/measurement_session.py`、`realtime_buffer.py`、`tests/ui/test_driver_mapping_page.py`、`tests/ui/test_measurement_state.py`），无新增/删除/暂存；内容摘要 `test_results/pg05/E9/content-hashes.txt`（6 项，审查前后一致）
+- 判据及反证：命令判定 `tests.ui.test_driver_mapping_page tests.ui.test_measurement_state` 61 项 `OK`、`--layer ui` 2076 项 `OK`、`--layer integration` 退出码 0（门禁 176 + UI 2076 + 27 个接线模块），审查独立复跑目标用例与 `--layer ui`、核证接线层。比对判定：`merge_cases.py` 在基线树与工作树各跑 7 场景，`invalid_rows`/`legacy_rows`/`legacy_with_gain` 逐字相等，`duplicate_result` 4→2 点、`live_then_formal_overlap` 去重且增益列对齐、`formal_dto` 由空变为 `2.4`、`browsing` 保持当前频点仅补齐增益；审查在 `git archive d68d532` 干净基线树复跑，输出与 before/after 逐字相同。清单核对：`checklist.txt` 逐行核对，`DriverMappingPageResultState` 在 `presentation/qt` 只余 `measurement_state.py`，`driver_mapping_points`/`DriverMappingBuffer` 各一处实现，双端分别引用共享缓冲。L1：`reproof.py` 13 项 `failures=0`；L2：`mutation.py` 4 个错误实现全部被区分，审查另以跨形态重复（正式 DTO→存量结果、实时点→正式结果→同结果）与“新频点+固定浏览”探针复核通过
+- 台账变化：新增 D-158、D-159、D-160、D-161、D-162、D-163（未授权决定·closed）；解决无；D-147（责任 E11）保持 open，与本步无交集
+- 剩余事项：D-147（open，E11）；E11 双端快照对照需纳入「实时点与正式结果不完全重叠」样本（D-163）
+- 验证缺口：Quick `_receive_result` 无独立端到端用例（由共享归一化/缓冲的 Widgets 用例与 `reproof` 间接覆盖，端到端差异归 E11）；真实硬件与真实屏幕模态对话框未运行（本步判据不要求，离屏替身覆盖）
+- 本步证据：`test_results/pg05/E9/record.md`、`review-package.md`、`status.txt`、`diff.txt`、`diffstat.txt`、`content-hashes.txt`、`unittest.log`、`ui.log`、`integration.log`、`checklist.txt`、`merge_cases.py`、`merge-cases-before.txt`、`merge-cases-after.txt`、`merge-diff.txt`、`reproof.py`、`reproof.txt`、`mutation.py`、`mutation.txt`；审查回传（非阻断）
+
 ## 偏差台账
 
 
@@ -1325,6 +1335,12 @@
 | D-155 | E8 | Quick 绘图 thunk 现闭包 flush 时快照；发布后、绘制前到达的新点最多滞后约一个发布周期（约 100～200 ms） | 未授权决定 | 低 | 否 | closed | 接受：终态/路径 2 flush 后完整，图表与指标口径一致；`finished/stopped/error_flush` 与路径 2 矩阵、`test_simulated_run_lifecycle` 覆盖 | E11（对照以终态快照为准） | `quick/measurement_session.py:464`、`projection-cases-after.txt`、`integration.log` |
 | D-156 | E8 | Quick `show_loaded_result` 不再发一次中间空发布，最终态一致 | 未授权决定 | 低 | 否 | closed | 接受：`load` 先 materialize 再清空并一次性发布；`load`/`invalid_load` 双端矩阵与页面用例一致 | 无 | `projection-cases-after.txt`、`tests/ui/test_cable_loss_page.py` |
 | D-157 | E8 | `filename=None` 时来源文本由“来源文件：None”变为空 | 未授权决定 | 低 | 否 | closed | 接受：该入口无生产调用者；页面清空路径本就要求隐藏来源行，既有 `test_new_measurement_clears_the_selected_source_filename` 通过 | 无 | `cable_loss_projection.py:150-151`、`tests/ui/test_cable_loss_page.py` |
+| D-158 | E9 | 新增 `DriverMappingBuffer(RealtimeMeasurementBuffer)` 与公开 `merge_point(point)`，名称/形状计划未逐项点名；两端各持一个实例 | 未授权决定 | 低 | 否 | closed | 接受：本步即“统一缓冲与浏览”的最小定型形态，落在计划点名的 `realtime_buffer.py`；去重、增益补齐与浏览继承由 2 项直接缓冲用例、13 项 `reproof` 与 4 个变异覆盖；审查判为授权落点 | E11 可复用同一缓冲 | `test_results/pg05/E9/reproof.txt`、`mutation.txt`、`record.md` |
+| D-159 | E9 | 合并正式/存量结果时，对既有实时行缺失的 `gain` 按 `output - input` 派生；同一次合并会顺带补齐旧行增益（`browsing` 场景） | 未授权决定 | 低 | 否 | closed | 接受：只在 `merge_point` 发生，未改实时 `store` 语义；与旧页面“正式结果 gain = 输出 - 源功率”的既有约定一致；`browsing` 前后差异仅为增益列补齐 | 无 | `merge-diff.txt`、`realtime_buffer.py:169-177`、`record.md` |
+| D-160 | E9 | Quick `DriverMappingSession._receive_result` 改为接受存量 `DriverMappingPageResultState`（此前仅正式 DTO，其他载荷报“不是正式结果模型”） | 未授权决定 | 低 | 否 | closed | 接受：计划“抽出 DTO/存量页面结果归一化、双端仅保留绑定”的直接结果；共享归一化由 Widgets 用例覆盖；Quick 无独立用例，端到端差异归 E11（D-163） | E11 | `quick/measurement_session.py:709-727`、`reproof.txt`、`record.md` |
+| D-161 | E9 | 频率解析统一为 `Frequency.from_document_key`：Widgets 旧路径对 `"2400 MHz"` 静默丢点改为归一到 `2.4`；不可解析频率文本由“静默丢弃、无提示”改为“计为无效行并提示已跳过无效数据” | 未授权决定 | 低 | 否 | closed | 接受：归一化只做一次的直接结果，与 Quick 既有行为一致；`formal_dto` 与 `invalid_rows` 双树对照、`mutation.py` `no_unit_parse` 被区分 | 无 | `merge-diff.txt`、`mutation.txt`、`measurement_state.py:232-250` |
+| D-162 | E9 | 合并产物只保留 `frequency`/`sweep_data`，同频点原有实时附加字段（`target_dbm`、`current_point`、`probe_index`、`analyzer_raw_power_dbm`、`gain_db` 等）不再进入缓冲记录 | 未授权决定 | 低 | 否 | closed | 接受：全仓 `presentation` 无这些键的读取方（审查探针核对），无可见影响；若后续出现消费方需重新评估 | 无（后续若接入需复核） | `test_results/pg05/E9/record.md`、审查回传 |
+| D-163 | E9 | Quick 端正式结果由“整频点 `store` 替换”改为“按点合并”：实时独有点（不在正式结果内）会被保留，而非被替换掉 | 未授权决定 | 低 | 否 | closed | 接受：与 Widgets 既有合并语义对齐；正常流程实时点集与正式结果一致，无差异；E11 双端快照对照须包含“实时点与正式结果不完全重叠”样本 | E11（验收：该样本双端结果快照一致） | `quick/measurement_session.py:709-727`、`record.md`、审查回传 |
 
 
 

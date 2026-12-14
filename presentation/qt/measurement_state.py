@@ -6,14 +6,20 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, Mapping
 
 from application.dto.measurement_requests import StageResultDigest
-from application.dto.measurement_results import MeasurementStatus, MeasurementType
+from application.dto.measurement_results import (
+    DriverPowerMappingMeasurementResult,
+    MeasurementStatus,
+    MeasurementType,
+)
 from application.lifecycle import MeasurementLifecycle
+from domain.measurement.values import Frequency
 
 
 class MeasurementKind(str, Enum):
@@ -193,6 +199,136 @@ class DriverMappingPageResultState(PageResultState):
         super().__post_init__()
 
 
+@dataclass(frozen=True)
+class DriverMappingPoint:
+    """一个驱动映射功率点的唯一规范化形态（频率统一为 GHz）。"""
+
+    frequency: float
+    frequency_text: str
+    input_power: float
+    output_power: float
+    gain: float
+
+    def sweep_data(self) -> dict[str, list[float]]:
+        """本点的扫频列；双端共用同一组列名，避免各写一套映射。"""
+        return {
+            "input_power_sg": [self.input_power],
+            "output_power_driver": [self.output_power],
+            "gain": [self.gain],
+        }
+
+
+@dataclass(frozen=True)
+class DriverMappingNormalizedResult:
+    """驱动映射结果的归一化产物：功率点序列与跳过的无效行数。"""
+
+    points: tuple[DriverMappingPoint, ...]
+    invalid_rows: int = 0
+
+    @property
+    def invalid(self) -> bool:
+        return self.invalid_rows > 0
+
+
+def _canonical_driver_frequency(raw: Any) -> tuple[float, str] | None:
+    """把页面行/正式结果的频率标识统一成 ``(GHz, 显示文本)``。"""
+    if isinstance(raw, str):
+        try:
+            frequency = Frequency.from_document_key(raw)
+        except (TypeError, ValueError):
+            return None
+        return frequency.ghz, frequency.key
+    if isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    return value, str(value)
+
+
+def _legacy_driver_mapping_points(rows: Any) -> DriverMappingNormalizedResult:
+    points: list[DriverMappingPoint] = []
+    invalid = 0
+    for row in rows:
+        if not isinstance(row, Mapping):
+            invalid += 1
+            continue
+        raw = row.get("frequency", "")
+        if raw is None or not str(raw).strip():
+            invalid += 1
+            continue
+        canonical = _canonical_driver_frequency(raw)
+        if canonical is None:
+            invalid += 1
+            continue
+        try:
+            input_power = float(row["input_power"])
+            output_power = float(row["output_power"])
+        except (KeyError, TypeError, ValueError):
+            invalid += 1
+            continue
+        try:
+            gain = float(row.get("gain", output_power - input_power))
+        except (TypeError, ValueError):
+            invalid += 1
+            continue
+        if not math.isfinite(gain):
+            invalid += 1
+            continue
+        points.append(
+            DriverMappingPoint(
+                canonical[0], canonical[1], input_power, output_power, gain
+            )
+        )
+    return DriverMappingNormalizedResult(tuple(points), invalid)
+
+
+def _formal_driver_mapping_points(
+    result: DriverPowerMappingMeasurementResult,
+) -> DriverMappingNormalizedResult:
+    points: list[DriverMappingPoint] = []
+    invalid = 0
+    for frequency_key, rows in result.sweep_rows().items():
+        canonical = _canonical_driver_frequency(frequency_key)
+        if canonical is None:
+            invalid += len(rows)
+            continue
+        for row in rows:
+            try:
+                input_power = float(row["input_power_sg"])
+                output_power = float(row["output_power_driver"])
+                gain = float(row["gain"])
+            except (KeyError, TypeError, ValueError):
+                invalid += 1
+                continue
+            if not math.isfinite(gain):
+                invalid += 1
+                continue
+            points.append(
+                DriverMappingPoint(
+                    canonical[0], canonical[1], input_power, output_power, gain
+                )
+            )
+    return DriverMappingNormalizedResult(tuple(points), invalid)
+
+
+def driver_mapping_points(value: Any) -> DriverMappingNormalizedResult | None:
+    """把正式 DTO 与存量页面结果归一成同一功率点序列。
+
+    ``DriverMappingPageResultState`` 是旧页面结果（``input_power``/``output_power``，
+    ``gain`` 可省略）；``DriverPowerMappingMeasurementResult`` 是正式结果。无法显示的
+    载荷返回 ``None``，调用方据此报告“不是正式结果模型”。归一化只在这里发生一次。
+    """
+    if isinstance(value, DriverMappingPageResultState):
+        return _legacy_driver_mapping_points(value.rows)
+    if isinstance(value, DriverPowerMappingMeasurementResult):
+        return _formal_driver_mapping_points(value)
+    return None
+
+
 __all__ = [
     "MEASUREMENT_TYPES",
     "MeasurementKind",
@@ -203,4 +339,7 @@ __all__ = [
     "PageResultState",
     "CableLossPageResultState",
     "DriverMappingPageResultState",
+    "DriverMappingPoint",
+    "DriverMappingNormalizedResult",
+    "driver_mapping_points",
 ]

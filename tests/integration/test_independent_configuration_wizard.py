@@ -1608,7 +1608,9 @@ class IndependentWizardTests(unittest.TestCase):
 
             def observe_live_band(data):
                 if "small_signal_gain_db" in data and data["small_signal_gain_db"] is not None:
-                    live_bands.setdefault(data["frequency"], amplifier._target_bands.get(data["frequency"]))
+                    live_bands.setdefault(
+                        data["frequency"], amplifier.target_bands_for(data["frequency"])
+                    )
 
             controller.signals.data_update.connect(observe_live_band)
             self.click("startCableLoss")

@@ -32,9 +32,13 @@ from ..measurement_controls import MeasurementAction, MeasurementControlPresente
 from ..measurement_page_session import MeasurementPageSession
 from ..measurement_start_facade import MeasurementStartFacade, StartMeasurementRequest
 from ..measurement_state import MeasurementKind, MeasurementStatus, driver_mapping_points
-from ..realtime_buffer import DriverMappingBuffer, RealtimeMeasurementBuffer, normalize_frequency
+from ..realtime_buffer import (
+    AmplifierResults,
+    DriverMappingBuffer,
+    RealtimeMeasurementBuffer,
+)
 from ..realtime_page import format_latest_number
-from ..plot_figure import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS, compression_target_bands
+from ..plot_figure import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS
 from ..recovery_progress import RecoveryProgressWindow
 from ..stage_summary import frequency_headline
 from ..window_close import Path2Handoff
@@ -293,7 +297,6 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         if self._page_session.defer_launch_event(self._on_error, message):
             return
         if self.controller.state.kind is self.kind:
-            self.flush_results()
             self._archival_test_failed(message)
             self._error_callback(message)
 
@@ -301,15 +304,17 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         if self._page_session.defer_launch_event(self._on_stopped, reason):
             return
         if self.controller.state.kind is self.kind:
-            self.flush_results()
             self._archival_test_stopped(reason, self._partial_result_path())
 
     def _on_finished(self):
         if self._page_session.defer_launch_event(self._on_finished):
             return
         if self.controller.state.kind is self.kind:
-            self.flush_results()
             self._archival_test_finished()
+
+    def _finalize_pending_results(self):
+        """终止事件前的最后一帧：共享归档钩子只在这里触发一次结果刷新。"""
+        self.flush_results()
 
     def _on_archival_progress(self, value):
         if self.controller.state.kind is self.kind and not self._page_session.defer_launch_event(self._on_archival_progress, value):
@@ -528,7 +533,6 @@ class CalibratedSession(MeasurementSession):
                         "summary": "", "source": "", "columns": [], "rows": [], "browsing": False}
         self._result_timer = QTimer(self, singleShot=True, interval=QuickPlot.DRAW_INTERVAL_MS)
         self._result_timer.timeout.connect(self.flush_results)
-        self._target_bands = {}
         self._plot.adapter.previous_requested.connect(self.previous_frequency)
         self._plot.adapter.next_requested.connect(self.next_frequency)
         self._plot.adapter.frequency_selected.connect(self.selectFrequency)
@@ -543,9 +547,9 @@ class CalibratedSession(MeasurementSession):
     def _receive_point(self, data):
         if self._page_session.defer_launch_event(self._receive_point, data):
             return
+        # 频点缓存与目标带都由共享结果持有：store 同时记录该点的压缩目标带。
         if isinstance(data, Mapping) and self.controller.state.kind is self.kind and self._buffer.store(data):
             self.workspace.coordinator.store_realtime_data(dict(data))
-            self._store_live_target_bands(data)
             if not self._result_timer.isActive():
                 self._result_timer.start()
 
@@ -559,21 +563,18 @@ class CalibratedSession(MeasurementSession):
             self._error_callback(f"{self._title}结果不是正式结果模型，无法显示")
             return
         series, frequencies = result_plot_series(value)
-        self.set_archived_target_bands(value)
+        self._apply_archived_bands(value)
         for frequency in frequencies:
             record = {"frequency": frequency, **series[str(frequency)]}
             self._buffer.store(record)
         self.flush_results()
 
-    def set_archived_target_bands(self, result):
-        pass
-
-    def _store_live_target_bands(self, data):
-        pass
+    def _apply_archived_bands(self, result):
+        """载入/完成的正式结果替换目标带来源；默认这类会话没有目标带。"""
+        return None
 
     def clear_results(self):
         self._buffer.clear()
-        self._target_bands.clear()
         self._plot.clear_plots()
         self.workspace.coordinator.clear_realtime_data()
         self.flush_results()
@@ -601,7 +602,7 @@ class CalibratedSession(MeasurementSession):
         self._plot.adapter.set_frequency_navigation(
             frequencies, self._buffer.current_index, self._buffer.user_browsing,
         )
-        self._plot.set_target_bands(self._target_bands.get(record.get("frequency"), ()))
+        self._plot.set_target_bands(self._buffer.bands_for(record.get("frequency")))
         self._plot.update_plot(record)
         self._plot.flush_pending()
         headline = frequency_headline(len(frequencies)) if frequencies else ""
@@ -743,6 +744,7 @@ class DriverMappingSession(CalibratedSession):
 
 class AmplifierSession(CalibratedSession):
     result_type = AmplifierMeasurementResult
+    buffer_type = AmplifierResults
 
     def __init__(self, workspace):
         super().__init__(workspace, MeasurementKind.AMPLIFIER, "amplifier_test", "主功放测量", ALL_PANELS)
@@ -791,18 +793,20 @@ class AmplifierSession(CalibratedSession):
         else:
             self.workspace.choose_result("amplifier_cable_loss")
 
-    def set_archived_target_bands(self, result):
-        self._target_bands = {
-            Frequency.from_document_key(row.frequency_ghz).ghz:
-                compression_target_bands(row.small_signal_gain_db, row.compression_type)
+    def _apply_archived_bands(self, result):
+        """正式结果按频点整体替换目标带来源（本次载入，不与实时点混用）。"""
+        self._buffer.replace_bands(
+            (
+                Frequency.from_document_key(row.frequency_ghz).ghz,
+                row.small_signal_gain_db,
+                row.compression_type,
+            )
             for row in result.frequencies
-        }
+        )
 
-    def _store_live_target_bands(self, data):
-        bands = compression_target_bands(data.get("small_signal_gain_db", data.get("small_signal_gain")),
-                                         data.get("compression_type"))
-        if bands:
-            self._target_bands[normalize_frequency(data["frequency"])] = bands
+    def target_bands_for(self, frequency):
+        """某个频点的压缩目标带：共享结果的只读视图，供对照用例读取。"""
+        return self._buffer.bands_for(frequency)
 
     def result_columns(self):
         return (("input_power_dut", "输入功率", "dBm"), ("output_power_dut", "输出功率", "dBm"),

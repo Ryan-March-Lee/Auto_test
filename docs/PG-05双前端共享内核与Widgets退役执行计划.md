@@ -618,7 +618,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E10 统一功放结果、目标带与终态收尾
 
-- [ ] 完成。预计一天。依赖 E7、E9。
+- [x] 完成。预计一天。依赖 E7、E9。
 - **变更类别**为实现替换（对外契约不变）。
 - **修改范围**为 `presentation/qt/amplifier_page.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/realtime_buffer.py`、`presentation/qt/archival_page.py`、`tests/ui/test_amplifier_page.py`、`tests/integration/test_simulated_run_lifecycle.py`。
 - **执行策略**为迁移功放缓存、目标带、频点浏览及清理流程，统一停止、失败、完成前的刷新与归档交接。

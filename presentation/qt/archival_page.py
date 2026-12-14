@@ -17,6 +17,10 @@ self._archival_try_start(
 
 ``_archival_try_start()`` 只在 controller 接受启动后才显示“结束后会自动归档”：被拒绝
 的启动不能留下等待外观，但也不能抹掉刚被 controller 上报的失败原因或上一次真实结果。
+
+失败、停止、完成三个终止事件都先经过 :meth:`ArchivalPageMixin._finalize_pending_results`：
+持有延迟刷新计时或共享结果状态的页面在那里交出最后一帧，再进入归档文案。顺序只有
+这一份实现，页面与 QML 会话不再各写一遍。
 """
 
 from __future__ import annotations
@@ -176,8 +180,18 @@ class ArchivalPageMixin:
 
     # -- 终止事件 -----------------------------------------------------------
 
+    def _finalize_pending_results(self) -> None:
+        """终止事件之前把待发布的结果交给视图：失败、停止、完成共用这一处顺序。
+
+        默认没有待发布帧（页面已经在数据到达时同步刷新）。持有延迟刷新计时或共享
+        结果状态的页面覆盖本钩子，用同一个入口完成“刷新 → 归档交接”，避免每个
+        终止处理各写一份顺序。钩子必须幂等：重复的终止事件不能重复提交结果。
+        """
+        return None
+
     def _archival_test_failed(self, message: str) -> None:
         """测试异常：本次没有归档结果。"""
+        self._finalize_pending_results()
         self._archival_pending = False
         self._archival_saving = False
         self._archival_terminal_events += 1
@@ -187,6 +201,7 @@ class ArchivalPageMixin:
 
     def _archival_test_stopped(self, reason: str, partial_path: str | None = None) -> None:
         """停止：本次没有归档结果；有部分结果时说明保存位置。"""
+        self._finalize_pending_results()
         self._archival_pending = False
         self._archival_saving = False
         self._archival_terminal_events += 1
@@ -214,6 +229,7 @@ class ArchivalPageMixin:
 
     def _archival_test_finished(self) -> None:
         """测试完成：已收到归档结果时保留；否则如实提示“状态未知”。"""
+        self._finalize_pending_results()
         if not self._archival_pending:
             return
         self._archival_pending = False

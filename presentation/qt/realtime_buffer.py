@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from math import isfinite
 from typing import Any
+
+from .plot_figure import PlotTargetBand, compression_target_bands
 
 
 def normalize_frequency(value: Any) -> float | None:
@@ -111,6 +113,14 @@ class RealtimeMeasurementBuffer:
         if self._frequencies:
             self.current_index = len(self._frequencies) - 1
 
+    def bands_for(self, frequency: Any) -> tuple[Any, ...]:
+        """某个频点的绘图目标带；没有目标带的测量类型返回空元组。
+
+        视图侧的刷新路径统一读这个入口，因此持有目标带的缓冲（主功放）与不持有
+        目标带的缓冲（线损、驱动映射）共用同一段发布代码。
+        """
+        return ()
+
     def clear(self) -> None:
         self._data.clear()
         self._frequencies.clear()
@@ -206,4 +216,90 @@ class DriverMappingBuffer(RealtimeMeasurementBuffer):
         return {"frequency": text if text else frequency, "sweep_data": merged}
 
 
-__all__ = ["RealtimeMeasurementBuffer", "DriverMappingBuffer", "normalize_frequency"]
+class AmplifierResults(RealtimeMeasurementBuffer):
+    """主功放实时结果的唯一所有者：频点缓存、压缩目标带、浏览与清理。
+
+    双端共享这一份状态：Widgets 主功放页与独立 QML ``AmplifierSession`` 都从它读取
+    频点、浏览位置与目标带；刷新计时和绘制仍留在各自的视图侧。目标带只由这一处
+    计算——实时点到达时按该点的压缩类型与增益，载入正式结果时按结果行整体替换，
+    两处不会各算一份。Widgets 视图当前不绘制目标带，因此这里的状态不改变其画面。
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._bands: dict[float, tuple[PlotTargetBand, ...]] = {}
+        self._pending = False
+
+    @property
+    def pending(self) -> bool:
+        """自上次终止收尾（:meth:`flush`）或清空以来是否累积了新结果。
+
+        视图按自己的节奏刷新（Widgets 数据到达即绘制，Quick 用计时器合并绘制）；
+        本标志只表示“自上次终止收尾后状态变了”，由 :meth:`flush` 在失败/停止/完成
+        的归档交接前清零。
+        """
+        return self._pending
+
+    def store(self, value: Mapping[str, Any]) -> bool:
+        if not super().store(value):
+            return False
+        self._remember_bands_from_point(value)
+        self._pending = True
+        return True
+
+    def replace_bands(self, entries: Iterable[Any]) -> None:
+        """用一次载入的正式结果整体替换目标带。
+
+        ``entries`` 的每一项是 ``(频率, 小信号增益, 压缩类型)``；不合法项跳过，不让
+        一次坏行把已经显示的目标带清空成半份。调用方在把结果写进缓存后调用本方法，
+        目标带来源因此只可能是“本次运行的点”或“本次载入的结果”，不混用。
+        """
+        bands: dict[float, tuple[PlotTargetBand, ...]] = {}
+        for entry in entries:
+            try:
+                frequency, small_signal_gain, compression_type = entry
+            except (TypeError, ValueError):
+                continue
+            value = normalize_frequency(frequency)
+            if value is None:
+                continue
+            computed = compression_target_bands(small_signal_gain, compression_type)
+            if computed:
+                bands[value] = computed
+        self._bands = bands
+        self._pending = True
+
+    def bands_for(self, frequency: Any) -> tuple[PlotTargetBand, ...]:
+        """某个频点的压缩目标带；没有该频点的目标带时返回空元组。"""
+        value = normalize_frequency(frequency)
+        if value is None:
+            return ()
+        return self._bands.get(value, ())
+
+    def clear(self) -> None:
+        super().clear()
+        self._bands.clear()
+        self._pending = True
+
+    def flush(self) -> None:
+        """把当前状态标记为已交给视图；视图侧的刷新计时由各自适配器负责。"""
+        self._pending = False
+
+    def _remember_bands_from_point(self, value: Mapping[str, Any]) -> None:
+        frequency = normalize_frequency(value.get("frequency"))
+        if frequency is None:
+            return
+        bands = compression_target_bands(
+            value.get("small_signal_gain_db", value.get("small_signal_gain")),
+            value.get("compression_type"),
+        )
+        if bands:
+            self._bands[frequency] = bands
+
+
+__all__ = [
+    "AmplifierResults",
+    "RealtimeMeasurementBuffer",
+    "DriverMappingBuffer",
+    "normalize_frequency",
+]

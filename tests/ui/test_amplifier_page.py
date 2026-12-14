@@ -13,6 +13,8 @@ from presentation.qt.measurement_console_model import CheckState
 from presentation.qt.measurement_controller_contract import MeasurementCommand
 from presentation.qt.measurement_controls import MeasurementAction
 from presentation.qt.measurement_state import MeasurementKind, MeasurementStatus
+from presentation.qt.plot_figure import compression_target_bands
+from presentation.qt.realtime_buffer import AmplifierResults
 from presentation.qt.stage_summary import NOT_STARTED
 from presentation.qt.theme import MEASUREMENT_LEFT_PANEL_WIDTH
 
@@ -782,6 +784,119 @@ class AmplifierPageTests(unittest.TestCase):
             [metric.unit for metric in readout.metrics()],
             ["dBm", "dB", "%", "W"],
         )
+
+    def test_the_page_result_state_owns_compression_target_bands_per_frequency(self):
+        self.assertIsInstance(self.page.realtime_buffer, AmplifierResults)
+        self.controller.signals.data_update.emit(
+            {
+                "frequency": "2.4",
+                "small_signal_gain_db": 30.0,
+                "compression_type": "3dB",
+                "sweep_data": {"output_power_dut": [10]},
+            }
+        )
+        self.controller.signals.data_update.emit(
+            {
+                "frequency": "3.5",
+                "small_signal_gain_db": 35.0,
+                "compression_type": "1dB",
+                "sweep_data": {"output_power_dut": [11]},
+            }
+        )
+
+        self.assertEqual(
+            self.page.realtime_buffer.bands_for(2.4),
+            compression_target_bands(30.0, "3dB"),
+        )
+        self.assertEqual(
+            self.page.realtime_buffer.bands_for(3.5),
+            compression_target_bands(35.0, "1dB"),
+        )
+        # 浏览到旧频点时目标带跟着频点走，不沿用最新频点的那一条。
+        self.page.select_frequency(2.4)
+        self.assertEqual(
+            self.page.realtime_buffer.bands_for(
+                self.page.realtime_buffer.current()["frequency"]
+            ),
+            compression_target_bands(30.0, "3dB"),
+        )
+
+    def test_points_without_compression_facts_do_not_fabricate_target_bands(self):
+        self.controller.signals.data_update.emit(
+            {"frequency": "2.4", "sweep_data": {"output_power_dut": [10]}}
+        )
+        self.assertEqual(self.page.realtime_buffer.bands_for(2.4), ())
+
+        self.controller.signals.data_update.emit(
+            {
+                "frequency": "2.4",
+                "small_signal_gain_db": 28.0,
+                "compression_type": "3dB",
+                "sweep_data": {"output_power_dut": [10]},
+            }
+        )
+        self.assertEqual(
+            self.page.realtime_buffer.bands_for(2.4),
+            compression_target_bands(28.0, "3dB"),
+        )
+
+    def test_clearing_the_display_also_drops_the_target_bands(self):
+        self.controller.signals.data_update.emit(
+            {
+                "frequency": "2.4",
+                "small_signal_gain_db": 30.0,
+                "compression_type": "3dB",
+                "sweep_data": {"output_power_dut": [10]},
+            }
+        )
+        self.assertTrue(self.page.realtime_buffer.bands_for(2.4))
+
+        self.page.reset_realtime_data()
+
+        self.assertEqual(self.page.realtime_buffer.frequencies, [])
+        self.assertEqual(self.page.realtime_buffer.bands_for(2.4), ())
+
+    def test_terminal_events_finalize_the_shared_result_state_without_a_redraw(self):
+        page = self.page
+        for name, emit in (
+            ("stopped", lambda: self.controller.signals.stopped.emit("用户停止")),
+            ("error", lambda: self.controller.signals.error.emit("失败")),
+            ("finished", lambda: self.controller.signals.finished.emit()),
+        ):
+            with self.subTest(event=name):
+                page.clear_realtime_data()
+                self.controller.state = type(
+                    "State",
+                    (),
+                    {
+                        "kind": MeasurementKind.AMPLIFIER,
+                        "status": MeasurementStatus.RUNNING,
+                        "is_active": True,
+                    },
+                )()
+                self.controller.signals.data_update.emit(
+                    {
+                        "frequency": "2.4",
+                        "small_signal_gain_db": 30.0,
+                        "compression_type": "3dB",
+                        "sweep_data": {"output_power_dut": [10]},
+                    }
+                )
+                self.assertTrue(page.realtime_buffer.pending)
+                updates = len(page.amplifier_plot_widget.updated)
+
+                emit()
+
+                # 终止事件的刷新只交出已经画出的最后一帧：共享状态不再挂起，
+                # 但不会为终止事件额外重画一次 Widgets 图表。
+                self.assertFalse(page.realtime_buffer.pending)
+                self.assertEqual(page.realtime_buffer.frequencies, [2.4])
+                self.assertEqual(len(page.amplifier_plot_widget.updated), updates)
+
+    def test_the_quick_session_reuses_the_same_amplifier_result_state(self):
+        from presentation.qt.quick.measurement_session import AmplifierSession
+
+        self.assertIs(AmplifierSession.buffer_type, AmplifierResults)
 
     def test_stop_and_error_restore_controls(self):
         self.controller.signals.state_changed.emit(type("State", (), {

@@ -1176,6 +1176,16 @@
 - 验证缺口：Quick `_receive_result` 无独立端到端用例（由共享归一化/缓冲的 Widgets 用例与 `reproof` 间接覆盖，端到端差异归 E11）；真实硬件与真实屏幕模态对话框未运行（本步判据不要求，离屏替身覆盖）
 - 本步证据：`test_results/pg05/E9/record.md`、`review-package.md`、`status.txt`、`diff.txt`、`diffstat.txt`、`content-hashes.txt`、`unittest.log`、`ui.log`、`integration.log`、`checklist.txt`、`merge_cases.py`、`merge-cases-before.txt`、`merge-cases-after.txt`、`merge-diff.txt`、`reproof.py`、`reproof.txt`、`mutation.py`、`mutation.txt`；审查回传（非阻断）
 
+### E10 · 统一功放结果、目标带与终态收尾
+- 状态：非阻断
+- 交付：`feat: E10 统一功放结果、目标带与终态收尾`（同次提交，代码 + 本记录 + 计划勾选；SHA 按提交主题在 `git log` 定位，不预填）
+- 基线与受审版本：基线 `fa0fae3fa805791bd804f83934e68b7d47f4340a`；受审 6 文件（`amplifier_page.py`、`archival_page.py`、`quick/measurement_session.py`、`realtime_buffer.py`、`tests/ui/test_amplifier_page.py`、`tests/integration/test_independent_configuration_wizard.py`），无新增/删除/暂存；内容摘要 `test_results/pg05/E10/content-hashes.txt`（6 项，审查前后一致）。声明范围内 `tests/integration/test_simulated_run_lifecycle.py` 复核无 diff（D-169）
+- 判据及反证：命令判定 `tests.ui.test_amplifier_page` + `tests.integration.test_simulated_run_lifecycle` 70 项 `OK`、`--layer integration` 退出码 0（编译、依赖锁、7 门禁 176 项、UI 2081 项、逐模块接线层全 OK），审查独立复跑并与基线树重建比对。比对判定：`finalize_cases.py` 在基线树与工作树各跑 62 行，仅 3 项 Widgets 共享状态新增（视图未绘制）；`cases.py` 122→127 条 verdict 不变；目标带来源清单只剩 `realtime_buffer.py` 一处计算、`measurement_session.py` 只读 `bands_for`，旧私有入口 grep 零命中。L2：删除终止钩子使 `terminal_flushes` 1→0、重复刷新变 2、目标带不共享使 `before_bands`/`live_bands` 为空，均可区分；盲区为归档文案与最后一帧先后仅结构保证、同值第二份目标带只能靠 L1 区分
+- 台账变化：新增 D-164、D-166、D-167、D-168（未授权决定·closed）、D-165（范围偏差·机械接入·closed）、D-169（计划冲突·closed）、D-170（未授权决定·open，责任 E11）；D-147（责任 E11）保持 open，与本步无交集
+- 剩余事项：D-147（open，E11，含功放页同型）；D-163（E11 双端快照对照须含实时/正式不完全重叠样本）；D-170（open，E11 接受或移出导入闭包并更正文档）
+- 验证缺口：归档文案与最后一帧绘制的先后无行为观测（结构保证，风险低）；Quick 另算一份同值目标带只能靠清单区分；`replace_bands` 坏行跳过无专门用例；真实硬件与真实屏幕模态对话框未运行（本步判据不要求）
+- 本步证据：`test_results/pg05/E10/record.md`、`review-package.md`、`content-hashes.txt`、`unittest.log`、`integration.log`、`finalize_cases.py`、`finalize-cases-before.txt`、`finalize-cases-after.txt`、`finalize-diff.txt`、`cases.py`、`cases-before.txt`、`cases-after.txt`、`checklist.txt`、`review/review-report.md`、`review/*`；审查回传（非阻断）
+
 ## 偏差台账
 
 
@@ -1341,6 +1351,13 @@
 | D-161 | E9 | 频率解析统一为 `Frequency.from_document_key`：Widgets 旧路径对 `"2400 MHz"` 静默丢点改为归一到 `2.4`；不可解析频率文本由“静默丢弃、无提示”改为“计为无效行并提示已跳过无效数据” | 未授权决定 | 低 | 否 | closed | 接受：归一化只做一次的直接结果，与 Quick 既有行为一致；`formal_dto` 与 `invalid_rows` 双树对照、`mutation.py` `no_unit_parse` 被区分 | 无 | `merge-diff.txt`、`mutation.txt`、`measurement_state.py:232-250` |
 | D-162 | E9 | 合并产物只保留 `frequency`/`sweep_data`，同频点原有实时附加字段（`target_dbm`、`current_point`、`probe_index`、`analyzer_raw_power_dbm`、`gain_db` 等）不再进入缓冲记录 | 未授权决定 | 低 | 否 | closed | 接受：全仓 `presentation` 无这些键的读取方（审查探针核对），无可见影响；若后续出现消费方需重新评估 | 无（后续若接入需复核） | `test_results/pg05/E9/record.md`、审查回传 |
 | D-163 | E9 | Quick 端正式结果由“整频点 `store` 替换”改为“按点合并”：实时独有点（不在正式结果内）会被保留，而非被替换掉 | 未授权决定 | 低 | 否 | closed | 接受：与 Widgets 既有合并语义对齐；正常流程实时点集与正式结果一致，无差异；E11 双端快照对照须包含“实时点与正式结果不完全重叠”样本 | E11（验收：该样本双端结果快照一致） | `quick/measurement_session.py:709-727`、`record.md`、审查回传 |
+| D-164 | E10 | 新增 `AmplifierResults(RealtimeMeasurementBuffer)` 与 `bands_for()` 空默认，名称/形状计划未逐项点名；`bands_for()` 默认实际只被 `DriverMappingSession` 的 `CalibratedSession.flush_results` 共用（`CableLossSession` 自有 `flush_results`）。观察面语义瑕疵：`pending`/`flush()` 仅在 Widgets 路径调用，Quick 从不调 `_buffer.flush()` 致 `pending` 恒 True；`clear()` 置 True 与“自清空以来是否累积新结果”的文档相反 | 未授权决定 | 低 | 否 | closed | 接受：落在计划点名的 `realtime_buffer.py`，频点/目标带/浏览/清理由同一所有者持有，L1 清单与 L2 终止对照均覆盖；`pending` 当前无生产消费者，若 E11 复用该标志须先收口语义 | E11（仅当复用 `pending`/`flush`） | `test_results/pg05/E10/record.md`、`review/review-report.md`、`realtime_buffer.py:219-320` |
+| D-165 | E10 | 范围外 `tests/integration/test_independent_configuration_wizard.py:1608-1613` 由 `amplifier._target_bands.get(...)` 改为 `amplifier.target_bands_for(...)` | 范围偏差 | 低 | 否 | closed | 接受：属 §三 第 2/4 类符号引用与调用名机械替换，断言、容差、跳过与用例数不变；审查复跑该模块 verdict 逐条不变 | 无 | `test_results/pg05/E10/review/review-report.md`、`cases-before.txt`/`cases-after.txt` |
+| D-166 | E10 | `AmplifierSession.target_bands_for()` 为只读观察入口，计划未点名 | 未授权决定 | 低 | 否 | closed | 接受：只读 `bands_for()`，不构成第二份状态；当前仅由既有接线用例消费，属观察面而非生产契约 | 无 | `quick/measurement_session.py:803-805`、`test_independent_configuration_wizard.py` |
+| D-167 | E10 | Widgets 主功放页的共享结果状态也开始持有目标带，视图未绘制；基线只有 Quick 持有 | 未授权决定 | 低 | 否 | closed | 接受：共享结果单一所有者的直接结果；`finalize` 对照仅多出 3 项状态事实，`plot_updates` 与基线相同，无可见行为变化 | 无 | `finalize-diff.txt`、`amplifier_page.py:128-130` |
+| D-168 | E10 | 终止事件统一经 `ArchivalPageMixin._finalize_pending_results()`；定义=1 个基类钩子 + 2 个覆盖（Widgets `amplifier_page.py` / Quick `MeasurementSession`），终止顺序调用点只在 `archival_page.py`；Quick 基类移除三处显式 `flush_results()`。另：`replace_bands` docstring 称“把结果写进缓存后调用”，实际在 `_receive_result` 的 `store` 循环之前调用 | 未授权决定 | 低 | 否 | closed | 接受：刷新次数与执行前一致（Quick 终止各 1 次，Widgets 0 次重画），删除钩子/重复刷新均可被 `finalize` 对照区分；`replace_bands` 文档顺序与代码相反，属误导性文档，当前行为等价（结果 record 不含压缩事实），随 E11 文档更正 | E11（文档更正） | `archival_page.py:194/204/232`、`quick/measurement_session.py:315-317`、`review/review-report.md` |
+| D-169 | E10 | 计划修改范围列 `tests/integration/test_simulated_run_lifecycle.py`，实际复核无需改动 | 计划冲突 | 低 | 否 | closed | 接受：计划只写修改范围、未要求必须产生 diff；现有用例已覆盖停止/完成/归档交接，改动后仍通过，无覆盖缺口 | 无 | `test_results/pg05/E10/review/review-report.md`、`integration.log` |
+| D-170 | E10 | `realtime_buffer.py` 由纯 Python 缓存改为导入 `plot_figure`（matplotlib），导入闭包连带 `presentation.qt.theme`（PySide6.QtCore/QtGui）、`infrastructure.logging` 与 `cable_loss_projection`；模块头部仍写“纯 Python 缓存”，无门禁记录该闭包扩大 | 未授权决定 | 低 | 否 | open | 责任 E11。验收：E11 记录中明确接受该导入闭包或将其移出；核实无无绘图生产入口依赖它；保留时更正 `realtime_buffer.py` 文档措辞。依据：计划技术决定授权复用 `compression_target_bands()` 且文件在 E10 范围内，分层门禁、依赖锁与投影纯度探针均通过，无 GUI-free 生产入口 | E11 | `realtime_buffer.py:1-8`、`test_results/pg05/E10/review/review-report.md` |
 
 
 

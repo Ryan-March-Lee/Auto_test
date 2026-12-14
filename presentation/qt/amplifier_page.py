@@ -46,7 +46,7 @@ from .measurement_start_facade import (
 from .measurement_state import MeasurementKind, MeasurementStatus, StageResultSelection
 from .measurement_surface import CONTROL_SURFACE, RESULT_SURFACE, build_surface
 from .controller_binding import PageControllerBindingMixin
-from .realtime_buffer import RealtimeMeasurementBuffer
+from .realtime_buffer import AmplifierResults
 from .realtime_page import RealtimePageMixin, format_latest_number
 from .recovery_progress import RecoveryProgressWindow
 from .stage_summary import (
@@ -123,7 +123,9 @@ class AmplifierPage(
             run_id_provider=archival_run_id_provider,
             run_provider=run_provider,
         )
-        self.realtime_buffer = RealtimeMeasurementBuffer()
+        # 频点缓存、目标带、浏览与清理由共享主功放结果唯一持有；本页只把快照画到
+        # 读数条与绘图控件，并在终止事件里交出最后一帧（ArchivalPageMixin 钩子）。
+        self.realtime_buffer = AmplifierResults()
         self._recovery = RecoveryProgressWindow(
             self, parent_window=lambda: self.window().windowHandle(),
             request_stop=self.stop_measurement,
@@ -706,6 +708,10 @@ class AmplifierPage(
             self.readout.set_active(False)
         self._archival_test_failed(message)
         self._error_callback(message)
+
+    def _finalize_pending_results(self) -> None:
+        """终止事件前把共享主功放结果标记为已发布：本页数据到达即同步绘制。"""
+        self.realtime_buffer.flush()
 
     def _on_stopped(self, reason: str) -> None:
         if self._page_session.defer_launch_event(self._on_stopped, reason):

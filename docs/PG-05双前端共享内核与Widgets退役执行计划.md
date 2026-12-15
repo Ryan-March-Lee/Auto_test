@@ -782,7 +782,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### G1 完整 Mock 路径验证，无驱放
 
-- [ ] **G1** 完成。预计半天。
+- [x] **G1** 完成。预计半天。
 - **变更类别**为实现替换（对外契约不变）。
 - **修改范围**为 `tests/integration/test_independent_configuration_wizard.py`、`tests/integration/test_simulated_run_lifecycle.py`、`tests/integration/test_run_history_service.py`、执行记录中的运行记录。
 - **执行策略**为从干净入口完成配置开始/载入、绑定、排布、电源、测试配置、线损、功放、历史、正常关闭，核对归档和退出码。

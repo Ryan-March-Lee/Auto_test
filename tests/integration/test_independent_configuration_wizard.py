@@ -1,16 +1,20 @@
 """The independent configuration wizard, without a Widgets host or equipment."""
 
 import csv
+from hashlib import sha256
 import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 from datetime import datetime
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
 from time import monotonic, sleep
+import traceback
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -19,7 +23,7 @@ import weakref
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
-from PySide6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, QPoint, QPointF, QRectF, Qt, QUrl
+from PySide6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, QPoint, QPointF, QRectF, Qt, QTimer, QUrl
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
 from shiboken6 import isValid
@@ -37,7 +41,8 @@ from domain.instruments.models import InstrumentIdentity
 from infrastructure.discovery.instrument_discovery import SCAN_MODE_NETWORK, SCAN_MODE_SIMULATED, build_scanner
 from infrastructure.filesystem.line_endings import canonical_file_sha256
 from infrastructure.filesystem.paths import MockDataPathService, PathService
-from domain.run.models import StageStatus
+from infrastructure.persistence.cleanup_events import FileCleanupEvents
+from domain.run.models import RunStatus, StageStatus
 from presentation.qt.run_flow_state import RunFlowState
 from presentation.qt.discovery_flow import DiscoveryPhase
 from presentation.qt.config_projection import DEFAULT_POWER_ON_DELAY_S
@@ -806,16 +811,25 @@ class IndependentWizardTests(unittest.TestCase):
     def configure_new_no_driver_run(self):
         wizard = self.wizard
         self.click("welcomeWithoutDriver")
+        self.wait_for_page("discovery")
         self.scan_devices()
         self.click("discoverySelectAll")
         self.click("discoveryApply")
+        self.wait_for_page("rack")
+        bindings = wizard.coordinator.config["device_bindings"]
+        self.assertEqual(set(bindings["power_supplies"]), {"DP8B1519"})
         for slot, supply in enumerate(wizard.rack.tray):
             wizard.rack.place(supply, slot)
+        self.assertEqual(wizard.rack.slots(), {"DP8B1519": 0})
         self.click("rackNext")
+        self.visible_control("powerCard_DP8B1519")
         wizard.power.role("DP8B1519", "CH2", "dut")
         wizard.power.edit("DP8B1519", "CH2", "voltage", "5.0")
         wizard.power.edit("DP8B1519", "CH2", "current", "2.0")
         wizard.power.toggle("DP8B1519", "CH2", "calibration", True)
+        channel = wizard.power.devices["DP8B1519"]["channels"]["CH2"]
+        self.assertEqual(channel["mode"], "dut")
+        self.assertTrue(channel["calibration"])
         self.click("powerNext")
         self.assertEqual(wizard.page, "test")
         self.assertFalse(wizard.test.state["driver"])
@@ -1285,6 +1299,146 @@ class IndependentWizardTests(unittest.TestCase):
                     bucket["points"] = [dict(point, sg_power_dbm=power, raw_output_dbm=output)
                                         for power, output in ((-30, -43), (0, -13), (10, -16))]
             readings_path.write_text(json.dumps(readings, ensure_ascii=False), encoding="utf-8")
+
+    def run_no_driver_mock_path(self):
+        wizard = self.wizard
+        coordinator = wizard.coordinator
+        paths = coordinator.paths
+        wizard.motionEnabled = False
+        self.wait_for_page("welcome")
+        self.install_scripted_discovery()
+        self.configure_new_no_driver_run()
+        fields = wizard.test.fields
+        self.click("configurationSave")
+        wizard.snapshot_name.submit("Mock")
+        snapshot = coordinator.last_configuration_snapshot
+        self.assertIsNotNone(snapshot, wizard.message)
+        self.assertEqual(snapshot.rack_slots, {"DP8B1519": 0})
+        self.install_no_driver_readings(paths.project_root, coordinator.config)
+        wizard.returnToWelcome()
+        self.wait_for_page("welcome")
+        self.click("welcomeLoadSnapshot")
+        index = next(i for i, row in enumerate(wizard.snapshots.entries) if row["name"] == "Mock")
+        self.assertNotEqual(wizard.snapshots.entries[index]["savedAt"], "项目内置模板")
+        self.click(f"snapshotRow{index}")
+        self.click("snapshotLoad")
+        self.wait_for_page("test")
+        self.assertEqual(wizard.test.fields, fields)
+        self.assertEqual(wizard.rack.slots().get("DP8B1519"), snapshot.rack_slots["DP8B1519"])
+        self.assertFalse(wizard.test.state["driver"])
+
+        self.click("configurationFinalize")
+        self.wait_for_page("cable_loss")
+        run = coordinator.prepared_run
+        controller = coordinator.controller
+        port = coordinator.instrument_ctrl
+        self.assertTrue(run.run_directory.is_relative_to(paths.simulation_runs_root))
+        workspace = wizard.workspace
+        self.assertFalse(self.visible_control("stage_driver_mapping").isEnabled())
+        cable = self.run_cable_loss(controller)
+        self.click("stage_amplifier")
+        self.wait_for_page("amplifier")
+        self.assertEqual(workspace.amplifier_page.cable_loss_selection.path,
+                         cable.result_reference["archive_path"])
+        self.assertIsNone(workspace.amplifier_page.driver_mapping_selection)
+        self.click("startCableLoss")
+        self.wait_for_wiring("主功放")
+        self.click("acceptWiring")
+        amplifier = self.finish_measurement(controller, timeout_ms=60000)
+
+        self.click("stage_visualization")
+        self.wait_for_page("visualization")
+        view = workspace.history
+        self.wait_for_history(view, timeout_ms=60000)
+        self.click("loadHistory")
+        self.wait_for_history(view, timeout_ms=60000)
+        cable_path = Path(cable.result_reference["archive_path"])
+        amplifier_path = Path(amplifier.result_reference["archive_path"])
+        self.assertCountEqual([row["filename"] for row in view.rows],
+                              [cable_path.name, amplifier_path.name])
+        index = next(i for i, row in enumerate(view.rows) if row["filename"] == amplifier_path.name)
+        self.click(f"historyRow{index}")
+        self.click("historyLoad")
+        self.wait_for_history(view, timeout_ms=60000)
+        self.assertEqual(view.history.loaded.result.measurement_id, amplifier.measurement_id)
+        self.assertEqual(self.visible_control("historyLoadedName").property("text"), amplifier_path.name)
+        with patch("presentation.qt.quick.history_session.QDesktopServices.openUrl", return_value=True) as open_url:
+            self.click("openReport")
+            self.wait_for_history(view, timeout_ms=60000)
+            report_path = amplifier_path.with_name(f"{amplifier_path.stem}_report.html")
+            open_url.assert_called_once_with(QUrl.fromLocalFile(str(report_path)))
+        self.assertEqual(coordinator.gui_data_service.results.list_results(), [])
+        archive = self.check_no_driver_archive(run, paths, cable_path, amplifier_path, amplifier, report_path)
+        artifact_hashes = self.stage_archive_hashes(paths)
+
+        self.assertFalse(port.closed)
+        self.window.close()
+        self.assertTrue(wait_for_quick(lambda: not self.window.isVisible(), 5000), wizard.message)
+        cleanup = {
+            "port_closed": port.closed,
+            "port_detached": coordinator.instrument_ctrl is None,
+            "no_unreleased_ports": not coordinator.has_unreleased_ports(),
+            "no_connection_worker": not coordinator.has_instrument_worker(),
+            "no_measurement_worker": not controller.is_busy and controller.current_worker is None,
+            "no_discovery_worker": wizard.discovery.worker is None,
+            "history_closed": view._closed and not view.busy,
+        }
+        self.assertTrue(all(cleanup.values()), cleanup)
+        self.assertEqual(self.stage_archive_hashes(paths), artifact_hashes)
+        self.assertEqual(self.check_no_driver_archive(run, paths, cable_path, amplifier_path, amplifier, report_path),
+                         archive)
+        return dict(archive, cleanup=cleanup, history_count=2)
+
+    def check_no_driver_archive(self, run, paths, cable_path, amplifier_path, amplifier, report_path):
+        manifest = run.run_repository.verify_manifest_files(run.run_id)
+        self.assertIs(manifest.status, RunStatus.COMPLETED)
+        statuses = {name: stage.status.value for name, stage in manifest.stages.items()}
+        self.assertEqual(statuses, {"cable_loss": "completed", "driver_mapping": "skipped", "amplifier": "completed"})
+        self.assertIsNone(manifest.stages["driver_mapping"].result)
+        events = FileCleanupEvents(paths.simulation_runs_root).list_cleanup(run_id=run.run_id)
+        stage_cleanup = sorted((event.stage, event.cleanup.state.value) for event in events)
+        self.assertEqual(stage_cleanup, [("amplifier", "succeeded"), ("cable_loss", "succeeded")])
+        losses = json.loads(cable_path.read_text(encoding="utf-8"))["cable_losses"]
+        self.assertTrue(losses)
+        for profile in losses.values():
+            self.assertNotIn("cable3", profile)
+            self.assertAlmostEqual(profile["cable4"], profile["total_path2"] - profile["total_path1"])
+        csv_path = amplifier_path.with_suffix(".csv")
+        with csv_path.open(encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertTrue(rows)
+        self.assertEqual(len(rows), len(amplifier.report_rows()))
+        for actual, expected in zip(rows, amplifier.report_rows()):
+            for key, value in expected.items():
+                self.assertAlmostEqual(float(actual[key]), float(value))
+
+        html = report_path.read_text(encoding="utf-8")
+        self.assertIn(f'href="{csv_path.name}"', html)
+        images = re.findall(r'<img src="([^"]+)"', html)
+        expected_plots = (
+            "p_in_vs_p_out", "p_out_vs_gain", "p_out_vs_efficiency", "p_out_vs_eff_gain_combined",
+            "freq_vs_sat_efficiency", "freq_vs_sat_pout_gain", "freq_vs_all_sat_metrics",
+        )
+        self.assertCountEqual(images, [f"{amplifier_path.stem}_{plot}.png" for plot in expected_plots])
+        for image in images:
+            self.assertTrue((report_path.parent / image).read_bytes().startswith(b"\x89PNG\r\n\x1a\n"), image)
+
+        stage_root = paths.simulation_paths.test_results_dir
+        files = {path.relative_to(stage_root).as_posix() for path in stage_root.rglob("*") if path.is_file()}
+        artifacts = [cable_path, amplifier_path, csv_path, report_path, *(report_path.parent / image for image in images)]
+        self.assertEqual(files, {path.relative_to(stage_root).as_posix() for path in artifacts})
+        run_files = sorted(path.relative_to(run.run_directory).as_posix()
+                           for path in run.run_directory.rglob("*") if path.is_file())
+        artifact_names = sorted(name.replace(cable_path.stem, "<cable-id>").replace(
+            amplifier_path.stem, "<amplifier-id>") for name in files)
+        return {"stages": statuses, "stage_cleanup": stage_cleanup, "cable_losses": losses, "amplifier_csv": rows,
+                "stage_files": artifact_names, "run_files": run_files}
+
+    @staticmethod
+    def stage_archive_hashes(paths):
+        root = paths.simulation_paths.test_results_dir
+        return {path.relative_to(root).as_posix(): sha256(path.read_bytes()).hexdigest()
+                for path in root.rglob("*") if path.is_file()}
 
     def test_no_driver_simulation_archives_completed_results_without_exposing_stopped_results(self):
         wizard = self.wizard
@@ -2532,3 +2686,81 @@ class IndependentWizardTests(unittest.TestCase):
                 reports.append(f"第 {round_index + 1} 轮：{destruction.report()}")
         self.assertEqual(len(reports), 6)
         print("QML 多轮装拆销毁证据\n" + "\n".join(reports))
+
+
+class NoDriverMockPathTests(unittest.TestCase):
+    def test_quick_preview_no_driver_mock_path_exits_cleanly(self):
+        with TemporaryDirectory() as directory:
+            result = subprocess.run(
+                [sys.executable, "-X", "faulthandler", "-u", "-m", __spec__.name, directory],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
+                env=dict(os.environ, PYTHONIOENCODING="utf-8", QT_QPA_PLATFORM="offscreen",
+                         QT_QUICK_BACKEND="software"),
+            )
+            print(result.stdout, end="", flush=True)
+            if result.stderr:
+                print(result.stderr, file=sys.stderr, end="", flush=True)
+            print(f"G1_EXIT {result.returncode}", flush=True)
+            self.assertEqual(result.returncode, 0, "--quick-preview process did not exit cleanly")
+            self.assertTrue(any(line.startswith("G1_ARCHIVE ") for line in result.stdout.splitlines()),
+                            "process exited without completing the Mock path")
+
+
+def launch_no_driver_mock_path(directory):
+    import launcher
+    from infrastructure.logging.app_logging import setup_logging
+
+    paths = PathService(Path(directory))
+    shutil.copy2(Path(__file__).resolve().parents[2] / "config.mock.json", paths.project_root)
+    shutil.copy2(paths.project_root / "config.mock.json", paths.config_file)
+    test = IndependentWizardTests()
+    archive = None
+    pages = []
+
+    def drive_window():
+        nonlocal archive
+        try:
+            archive = test.run_no_driver_mock_path()
+        except Exception:  # The Qt callback must forward assertion failures to the launcher.
+            traceback.print_exc()
+            if isValid(test.window) and test.window.isVisible():
+                test.window.close()
+                if test.wizard.closeConfirmationOpen:
+                    test.wizard.confirmClose(True)
+            # A refused close must not force Qt to destroy a window that still owns workers.
+            if not test.window.isVisible():
+                test.app.exit(1)
+
+    def build_fixture_window():
+        test.app = QGuiApplication.instance()
+        test.engine, test.window, test.wizard = build_configuration_window(
+            paths=paths, scanner_factory=Mock(side_effect=AssertionError("use scripted discovery")),
+        )
+        pages.append(test.wizard.page)
+        test.wizard.pageChanged.connect(lambda: pages.append(test.wizard.page))
+        QTimer.singleShot(0, drive_window)
+        return test.engine, test.window, test.wizard
+
+    with (
+        patch("presentation.qt.quick.configuration_window.build_configuration_window", side_effect=build_fixture_window),
+        patch("presentation.qt.measurement_worker_factories.simulation_sleep_fn", return_value=lambda _seconds: None),
+        patch("app.qt_composition.connect_instruments", side_effect=AssertionError("Mock must not connect to instruments")) as connect,
+        patch("pyvisa.ResourceManager", side_effect=AssertionError("Mock must not open VISA")) as visa,
+        patch.object(launcher, "setup_logging", side_effect=lambda: setup_logging(paths=paths)),
+    ):
+        code = launcher.main(["--quick-preview", "--silent"])
+    if archive is None:
+        return code or 1
+    connect.assert_not_called()
+    visa.assert_not_called()
+    test.assertFalse(isValid(test.engine))
+    test.assertFalse(isValid(test.window))
+    test.assertEqual(pages, ["welcome", "discovery", "rack", "power", "test", "welcome", "test",
+                             "cable_loss", "amplifier", "visualization"])
+    archive.update(pages=pages, qt=QGuiApplication.platformName())
+    print("G1_ARCHIVE " + json.dumps(archive, ensure_ascii=False, sort_keys=True), flush=True)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(launch_no_driver_mock_path(sys.argv[1]))

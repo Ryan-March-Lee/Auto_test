@@ -730,7 +730,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### F6 线损页面签收
 
-- [ ] **F6** 完成。预计一天。
+- [x] **F6** 完成。预计一天。
 - **变更类别**为视觉等价。
 - **修改范围**为 `presentation/qt/quick/MeasurementResults.qml`、`presentation/qt/quick/RunConsole.qml`、`presentation/qt/quick/MeasurementDialogs.qml`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/quick/CableSpan.qml`。
 - **执行策略**为补采开始、首点、路径切换、停止及结果加载状态，核对读数和中间帧；证据更新 `docs/qml-widget-baseline/phase-1-cable-loss/`。

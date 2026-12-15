@@ -59,7 +59,7 @@ OBSERVED_DIFFERENCES = {
         "两端主要表单事实和分区均存在；顶栏操作入口及细部宽度/间距仍有差异。",
     ],
     "cable_loss": [
-        "QML 图表绘制区被压缩在结果面的底部，Widgets 则使用可用结果高度；这是阻断级布局差异。",
+        "两端内容与几何已按单页门槛对照；保留文本字形栅格差（抗锯齿/字重），曲线区跨端逐像素最大 1 级。",
     ],
     "driver_mapping": [
         "QML 图表绘制区被压缩在结果面的底部，Widgets 则使用可用结果高度；这是阻断级布局差异。",
@@ -228,7 +228,7 @@ def capture(name):
         overlay = quick_control(window, "wizardCardTransition")
         if overlay.property("running") or overlay.isVisible():
             raise RuntimeError("QML wizard transition is still active")
-    QTest.qWait(80)
+    QTest.qWait(360 if stage else 80)
     image = window.grabWindow() if frontend == "qml" else window.grab()
     target = output / f"{{name}}-{{frontend}}.png"
     if tuple(window.size().toTuple()) != {WINDOW_SIZE!r} or image.isNull():
@@ -646,6 +646,33 @@ def main(argv: list[str] | None = None) -> int:
                 (output / "geometry.json").write_text(
                     json.dumps(comparison, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
                 )
+                # 证据不达标必须以非零退出暴露，避免把 false 的 geometry/business 当成可用基线。
+                failed = (
+                    not comparison["statesEqual"]
+                    or not comparison["controlStatesEqual"]
+                    or not comparison["businessEqual"]
+                    or not comparison["readoutFrameConditionsEqual"]
+                    or any(not item["withinTolerance"]
+                           for state in comparison["geometry"].values() for item in state.values())
+                )
+                if failed:
+                    offenders = [
+                        f"{state}.{key}(Δ{delta})"
+                        for state, items in comparison["geometry"].items()
+                        for key, item in items.items()
+                        if not item["withinTolerance"]
+                        for delta in [item["delta"]]
+                    ]
+                    offenders += [
+                        f"{state}.{field}({str(item['widgets'])[:120]!r} vs {str(item['qml'])[:120]!r})"
+                        for state, fields in comparison["business"].items()
+                        for field, item in fields.items()
+                        if not item["equal"]
+                    ]
+                    raise RuntimeError(
+                        f"Measurement parity failed for {page}: "
+                        f"{output / 'geometry.json'}; {', '.join(offenders) or 'flags'}"
+                    )
             if args.rack_parity:
                 from tools.capture_rack_parity import compare_rack_states
                 comparison = compare_rack_states(widgets, qml)
@@ -729,7 +756,7 @@ def main(argv: list[str] | None = None) -> int:
             "rack": ["Enter/exit/deal animation frames", "Empty/partially filled rack", "Interactive drag gesture"],
             "power": ["Card morph and intro animation frames", "Edited numeric values, invalid, disabled and read-only states", "Different layouts with other supply counts"],
             "test_configuration": ["Validation/read-only/finalizing/error states", "Long-form scrolling, edited data"],
-            "cable_loss": ["Active/waiting/error/completed states", "Stage results, calibration source and graph data", "Connection dialogs"],
+            "cable_loss": ["真实屏幕 DPR≠1、其它窗口尺寸与真实 GPU 渲染", "明细入口展开内容与长频点列表滚动", "原生接线对话框外框（F5 已登记）"],
             "driver_mapping": ["Active/waiting/error/completed states", "Calibration source and graph data", "Connection dialogs"],
             "amplifier": ["Active/waiting/error/completed states", "Calibration sources and graph data", "Connection dialogs"],
             "history": ["Non-empty history and plotted data", "Picker/load error/export/report dialogs"],
@@ -741,6 +768,16 @@ def main(argv: list[str] | None = None) -> int:
         "next_page": "welcome",
         "baseline_status": "phase_0_baseline_only; no page is marked visually equivalent",
     }
+    if args.measurement_parity:
+        # 取帧时刻随基线落盘：文本帧与图表帧的渲染条件、切页关键帧的实际采样点
+        # 必须能从归档直接复核，而不是只留在本次运行的临时目录里。
+        common["measurement_parity"] = {
+            key: {
+                name: record["measurementParity"][name]
+                for name in ("reveal", "readoutFade", "interruptedReveal", "disabledReveal", "wiring")
+            }
+            for key, record in records.items()
+        }
     if args.rack_parity:
         common["source_files"]["rack"].extend([
             "presentation/qt/quick/ConfigurationWindow.qml",

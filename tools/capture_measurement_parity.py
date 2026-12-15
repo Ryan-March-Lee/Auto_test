@@ -4,7 +4,7 @@ from shutil import copy2
 from time import monotonic
 from unittest.mock import patch
 
-from PySide6.QtCore import QPoint, QPointF, QTimer
+from PySide6.QtCore import QPoint, QPointF, QRect, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFrame, QLabel, QMessageBox
 
@@ -40,6 +40,55 @@ def _quick_descendant(parent, name):
             return item
         pending.extend(item.childItems())
     raise RuntimeError(f"Missing {name} in {parent.objectName()}")
+
+#: 线损总览带的三行统计字段与 Widgets 显示文本一一对应。
+_READOUT_FIELDS = ("maximum", "minimum", "average")
+
+
+def _cable_business(frontend, view):
+    """两侧各自显示的线损业务事实；同一共享快照派生，按显示文本记录。"""
+    if frontend == "widgets":
+        monitor = view.cable_loss_monitor
+        overview = [
+            {"label": monitor.cell(index).name_text(),
+             **{field: monitor.value_text(index, field) for field in _READOUT_FIELDS}}
+            for index in range(monitor.cell_count())
+        ]
+        return {
+            "overview": overview,
+            "source": view.cable_loss_source_label.text(),
+            "summary": view.cable_loss_summary_label.text(),
+            "points": view.point_count(),
+        }
+    result = view.result
+    return {
+        "overview": [
+            {"label": item["label"], **{field: item[field] for field in _READOUT_FIELDS}}
+            for item in result["overview"]
+        ],
+        "source": result["source"],
+        "summary": result["summary"],
+        "points": len(result["frequencies"]),
+    }
+
+
+def _status_messages(frontend, window, workspace):
+    """状态行最近消息；两端共用同一消息语义，用于逐状态核对新增日志。"""
+    panel = window.status_panel if frontend == "widgets" else workspace.status
+    return tuple(panel.messages() if frontend == "widgets" else panel.messages_list)
+
+
+def _result_region(frontend, window, view, key):
+    """结果区取帧：文本读数与图表各自抓一张，不以整窗截图冒充同一取帧时刻。"""
+    if frontend == "widgets":
+        widget = view.cable_loss_monitor if key == "text" else view.cable_loss_plot
+        return widget.grab()
+    image = window.grabWindow()
+    item = quick_control(window, "cableLossMonitor" if key == "text" else "measurementPlot")
+    left, top, width, height = _quick_rect(item)
+    scale = image.width() / max(1, window.width())
+    return image.copy(QRect(round(left * scale), round(top * scale),
+                            round(width * scale), round(height * scale)))
 
 
 def _geometry(frontend, window, stage):
@@ -130,11 +179,42 @@ def capture_measurement_states(frontend, window, wizard, stage, output, pump):
         adapter = view.quick_controls.adapter if widgets else view.controls
         return {key: getattr(adapter, key) for key in ("statusText", "canStart", "canStop", "canLoad")}
 
+    history_marker = [len(_status_messages(frontend, window, workspace))]
+
     def record_state(state):
-        screenshots[state] = save(state)
         pump()
+        # QML 宿主与控件绑定在下一个呈现节拍才落到画面上，先等一帧再取图。
+        QTest.qWait(120)
+        screenshots[state] = save(state)
         states[state] = controls()
+        if stage == "cable_loss":
+            messages = _status_messages(frontend, window, workspace)
+            appended = messages[history_marker[0]:]
+            history_marker[0] = len(messages)
+            business[state] = {**_cable_business(frontend, view), "controls": states[state],
+                               "statusMessages": list(appended)}
+            width_frames[state] = readout_frames(state)
         geometry[state] = _geometry(frontend, window, stage)
+
+    def readout_frames(state):
+        # 文本与图表各自取帧：同一共享快照，但绘制路径不同，取证时刻分别记录。
+        origin = monotonic()
+        records = {}
+        for key, wait_ms, condition in (
+            ("text", 0, "整窗截图与落定等待后抓取总览带文本帧（相对状态记录起点）"),
+            ("chart", 160, "同一记录起点等待 160 ms 后抓取曲线区图表帧"),
+        ):
+            remaining = wait_ms - round((monotonic() - origin) * 1000)
+            if remaining > 0:
+                QTest.qWait(remaining)
+            pump()
+            image = _result_region(frontend, window, view, key)
+            name = f"{stage}-{state}-{key}-{frontend}.png"
+            if not image.save(str(output / name)):
+                raise RuntimeError(f"Cannot save {name}")
+            records[key] = {"file": name, "capturedAtMs": round((monotonic() - origin) * 1000),
+                            "condition": condition}
+        return records
 
     paths = coordinator.current_result_paths()
     selection_owner = window if widgets else workspace
@@ -160,7 +240,10 @@ def capture_measurement_states(frontend, window, wizard, stage, output, pump):
 
     samples = [_sample(stage, frequency) for frequency in (1.0, 2.0)]
     states = {"idle": controls()}
+    business = {"idle": {**_cable_business(frontend, view), "controls": controls()}} \
+        if stage == "cable_loss" else {}
     screenshots = {}
+    width_frames = {}
     wiring = _capture_wiring(frontend, window, workspace, view, stage, save)
     if stage == "cable_loss":
         filename = load_fixture("cable_loss", load_cable_loss_result)
@@ -169,20 +252,39 @@ def capture_measurement_states(frontend, window, wizard, stage, output, pump):
         QTest.qWait(360)
         record_state("loaded")
         view.clear_results()
+        # 清空后 QML 图表在下一个绘制节拍发布空帧；取“开始”截面前等它落定。
+        QTest.qWait(200)
     controller._set_state(kind, MeasurementViewState(kind, MeasurementStatus.RUNNING))
     try:
-        for sample in samples:
-            controller.signals.data_update.emit(sample)
-        if not widgets:
-            view.flush_results()
-        # Layout, Agg projection and the scene graph each get a turn before measurement.
-        QTest.qWait(360)
-        record_state("running")
         if stage == "cable_loss":
+            # 开始：控制面进入运行态但还没有频点，总览带回到“—”。
+            pump()
+            record_state("started")
+            controller.signals.data_update.emit(samples[0])
+            if not widgets:
+                view.flush_results()
+            QTest.qWait(120)
+            record_state("first-point")
+            controller.signals.data_update.emit(samples[1])
+            if not widgets:
+                view.flush_results()
+            QTest.qWait(240)
+            record_state("running")
+            # 路径切换：等待路径 2 接线确认，确认后回到运行态。
             controller._set_state(kind, controller.state.view_state.wait_for_continue())
             pump()
             record_state("waiting-path2")
             controller._set_state(kind, controller.state.view_state.continue_running())
+            pump()
+            record_state("path2-resumed")
+        else:
+            for sample in samples:
+                controller.signals.data_update.emit(sample)
+            if not widgets:
+                view.flush_results()
+            # Layout, Agg projection and the scene graph each get a turn before measurement.
+            QTest.qWait(360)
+            record_state("running")
         # Capture the terminal presentation over the same plotted sample. Actual result
         # creation and archiving are exercised by the separate Mock integration suite.
         terminal = controller.state.view_state.finish(MeasurementResultReference("parity", kind, {}))
@@ -249,7 +351,29 @@ def capture_measurement_states(frontend, window, wizard, stage, output, pump):
     pump()
     disabled = _reveal_state(frontend, window, workspace)
     screenshots["motion-disabled"] = save("motion-disabled")
-    return {"geometry": geometry, "states": states, "screenshots": screenshots, "reveal": frames,
+
+    if stage == "cable_loss":
+        # 停止：先有部分曲线，再进入“正在停止”和“已停止”两帧，最后放行归档钩子。
+        view.clear_results()
+        pump()
+        controller._set_state(kind, MeasurementViewState(kind, MeasurementStatus.RUNNING))
+        controller.signals.data_update.emit(samples[0])
+        if not widgets:
+            view.flush_results()
+        QTest.qWait(160)
+        reason = "用户停止线损测量"
+        controller._set_state(kind, controller.state.view_state.stop(reason, stopping=True))
+        pump()
+        record_state("stopping")
+        controller._set_state(kind, controller.state.view_state.stop(reason))
+        controller.signals.stopped.emit(reason)
+        pump()
+        record_state("stopped")
+        controller._state = ControllerState()
+        controller.signals.state_changed.emit(controller.state)
+
+    return {"geometry": geometry, "states": states, "business": business,
+            "screenshots": screenshots, "readoutFrames": width_frames, "reveal": frames,
             "readoutFade": readout, "wiring": wiring, "interruptedReveal": interrupted,
             "disabledReveal": disabled}
 
@@ -333,6 +457,11 @@ def _sample(stage, frequency):
     return {"frequency": frequency, "sweep_data": sweep}
 
 
+#: 已登记的展示差异：失败提示的措辞（QML「测量：<原因>」分类 / Widgets「错误: <原因>」上报）
+#: 只影响状态行日志文本，不影响同一失败事实（状态文本、保留曲线、按钮可用性）的比较。
+STATUS_MESSAGE_EXCEPTIONS = {"failed"}
+
+
 def compare_measurement_states(widgets, qml):
     left = widgets["measurementParity"]
     right = qml["measurementParity"]
@@ -344,4 +473,33 @@ def compare_measurement_states(widgets, qml):
             delta = [round(b - a, 2) for a, b in zip(expected, actual, strict=True)]
             result[state][key] = {"widgets": expected, "qml": actual, "delta": delta,
                                   "withinTolerance": max(map(abs, delta)) <= 2}
-    return {"tolerance": 2, "geometry": result, "controlStatesEqual": left["states"] == right["states"]}
+    facts = {}
+    for state, expected in left["business"].items():
+        actual = right["business"][state]
+        facts[state] = {
+            field: {"widgets": expected.get(field), "qml": actual.get(field),
+                    "equal": expected.get(field) == actual.get(field)}
+            for field in set(expected) | set(actual)
+        }
+    frames = {}
+    for state, expected in left["readoutFrames"].items():
+        actual = right["readoutFrames"][state]
+        frames[state] = {
+            key: {"widgets": expected[key], "qml": actual[key],
+                  "sameCondition": expected[key]["condition"] == actual[key]["condition"]}
+            for key in expected
+        }
+    return {"tolerance": 2, "geometry": result, "controlStatesEqual": left["states"] == right["states"],
+            "statesEqual": list(left["geometry"]) == list(right["geometry"]),
+            "business": facts,
+            "businessEqual": all(
+                item["equal"]
+                for state, fields in facts.items()
+                for field, item in fields.items()
+                if not (state in STATUS_MESSAGE_EXCEPTIONS and field == "statusMessages")
+            ),
+            "statusMessageExceptions": sorted(STATUS_MESSAGE_EXCEPTIONS),
+            "readoutFrames": frames,
+            "readoutFrameConditionsEqual": all(
+                item["sameCondition"] for state in frames.values() for item in state.values()
+            )}

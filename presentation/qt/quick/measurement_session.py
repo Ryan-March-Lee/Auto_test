@@ -450,6 +450,9 @@ class CableLossSession(MeasurementSession):
             self._error_callback("线损测量结果不是正式结果模型，无法显示")
             return
         self._result_timer.stop()
+        # 先清空旧画面：与 Widgets 页一样记录“已清空”再记录“已加载”，
+        # 两端状态行的最近消息与 tooltip 历史保持同一序列。
+        self.clear_results()
         self._results.load(rows, filename=filename)
         self._plot.clear_plots()
         self._clear_archival_summary()
@@ -461,6 +464,8 @@ class CableLossSession(MeasurementSession):
         self._results.clear()
         self._plot.clear_plots()
         self._publish_result()
+        # 与 Widgets 页清空时写同一条日志：开始新一轮时两端“最近状态”显示同一事实。
+        self._log_callback("已清空上一次线损测量结果")
 
     def close(self):
         self._path2.cancel(stop_waiting=True)

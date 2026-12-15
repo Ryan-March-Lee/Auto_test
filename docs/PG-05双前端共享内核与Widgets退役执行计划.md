@@ -700,7 +700,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### F4 发现页动效证据补齐
 
-- [ ] 完成。预计半天。
+- [x] 完成。预计半天。
 - **变更类别**为视觉等价。
 - **修改范围**为 `docs/qml-widget-baseline/phase-1-discovery/README.md`、`docs/qml-widget-baseline/phase-1-discovery/sha256.json`、必要采集 fixture 与 `tools/capture_discovery_interaction.py`。
 - **执行策略**为复核已有本地关键帧的提交、状态和哈希，可追溯时登记，无法复现的部分重新采集发牌、收牌、翻牌及发现↔排布往返；更新 `phase-1-discovery/` 记录。

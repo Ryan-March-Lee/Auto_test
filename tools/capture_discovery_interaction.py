@@ -4,6 +4,11 @@ Each frontend runs in its own process against a temporary Mock fixture, on the s
 1280x820 logical client area as the phase-0 baseline.  The waiting deck is frozen at the
 same elapsed millisecond on both sides: ``ScanWaitStack`` and the QML ``WaitDeckPainted``
 read one pure function (``scan_card_scene.wait_poses_at``), so a frozen frame must match.
+The deal / flip and return timelines are frozen the same way: Widgets
+``CardDealAnimation`` and QML ``CardDealPainted`` both build a
+``card_deal_scene.DealScene`` from the same ``elapsed`` milliseconds, and the
+discovery <-> rack round trip freezes both hosts' 700 ms card-flight clocks at the same
+sample times.
 
 Run from the repository root with the locked project interpreter::
 
@@ -36,6 +41,9 @@ DECK_FRAMES = (0, 260, 640, 1300)
 #: Frozen "查找设备" card states as (ambient, particle) in 0..1.
 PROMPT_FRAMES = ((0.0, 0.0), (0.45, 0.8))
 
+#: Frozen discovery <-> rack card-flight samples (ms into the 700 ms transition).
+TRANSITION_FRAMES = (0, 160, 350, 600)
+
 
 def _child_source(frontend: str, fixture: Path, output: Path) -> str:
     return f'''\
@@ -43,6 +51,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from time import monotonic
 
 root_dir = Path({str(PROJECT_ROOT)!r})
 sys.path.insert(0, str(root_dir))
@@ -52,13 +61,24 @@ frontend = {frontend!r}
 
 os.environ["QT_QUICK_BACKEND"] = "software"
 
-from PySide6.QtCore import QPoint, QPointF, QRect, qVersion
+from PySide6.QtCore import QEasingCurve, QObject, QPoint, QPointF, QRect, qVersion
 from PySide6.QtGui import QFontInfo
 from PySide6.QtTest import QTest
 from infrastructure.discovery.instrument_discovery import SCAN_MODE_SIMULATED, build_scanner
 from infrastructure.filesystem.paths import PathService
 from infrastructure.persistence.instrument_registry import InstrumentRegistry
 from infrastructure.discovery.simulated_network import demo_idn_responses
+from presentation.qt.card_deal_scene import (
+    DEAL_FLY_MS,
+    DEAL_SETTLE_MS,
+    DEAL_STAGGER_MS,
+    FLIP_MS,
+    FLIP_STAGGER_MS,
+    RETURN_FLIP_MS,
+    RETURN_FLIP_STAGGER_MS,
+    RETURN_FLY_MS,
+    RETURN_FLY_STAGGER_MS,
+)
 
 paths = PathService(fixture)
 registry = InstrumentRegistry.load(paths.instruments_file)
@@ -102,7 +122,7 @@ if frontend == "widgets":
 else:
     from PySide6.QtGui import QGuiApplication
     from presentation.qt.quick.configuration_window import build_configuration_window
-    from tests.support.quick_controls import quick_control
+    from tests.support.quick_controls import click_quick_control, quick_control
     app = QGuiApplication([])
     app.setApplicationName("PA自动测试系统")
     app.setApplicationVersion("1.0")
@@ -258,17 +278,79 @@ for elapsed in {DECK_FRAMES!r}:
     wait(40)
     frames[f"deck-{{elapsed}}"] = capture(f"deck-{{elapsed}}", deck_crop)
 
+if frontend == "qml":
+    #: QML 的发牌/翻牌只在动效开启时播放；跑完整时间轴才能与 Widgets 对照。
+    wizard.motionEnabled = True
 release.set()
+
+def wait_until(predicate, timeout_ms=6000, step=10):
+    deadline = monotonic() + timeout_ms / 1000.0
+    while monotonic() < deadline:
+        app.processEvents()
+        if predicate():
+            return True
+        QTest.qWait(step)
+    app.processEvents()
+    return bool(predicate())
+
+# ---- deal / flip: freeze the shared DealScene at the same elapsed on both sides ----
 if frontend == "widgets":
     panel.worker.wait(5000)
     pump(30)
     panel.wait_stack.finish_cycle()
-    if panel.deal_animation.is_running():
-        panel.deal_animation.finish()
+    deal = panel.deal_animation
+    if not deal.is_running():
+        raise RuntimeError("Widgets deal animation did not start")
+    deal._timer.stop()
 else:
     wizard.discovery.worker.wait(5000)
     pump(20)
+    wizard.discovery.waitCycleFinished()
+    deal = quick_control(window, "discoveryDeal")
+    if not wait_until(lambda: deal.property("running")):
+        raise RuntimeError("QML deal animation did not start")
+    deal.freeze(0.0)
+
+deal_count = len(panel.cards()) if frontend == "widgets" else wizard.discovery.rowCount()
+deal_end = (deal_count - 1) * DEAL_STAGGER_MS + DEAL_FLY_MS
+flip_start = deal_end + DEAL_SETTLE_MS
+flip_end = flip_start + (deal_count - 1) * FLIP_STAGGER_MS + FLIP_MS
+DEAL_FRAMES = (0, deal_end // 3, 2 * deal_end // 3, deal_end)
+FLIP_FRAMES = (flip_start + 60, flip_start + FLIP_MS,
+               flip_start + 3 * FLIP_STAGGER_MS + 20)
+motion = {{}}
+
+def freeze_deal(elapsed_ms):
+    if frontend == "widgets":
+        deal._timer.stop()
+        deal._elapsed = float(elapsed_ms)
+        deal.update()
+    else:
+        deal.freeze(float(elapsed_ms))
+
+for elapsed in DEAL_FRAMES:
+    freeze_deal(elapsed)
+    frames[f"deal-{{elapsed:03d}}"] = capture(f"deal-{{elapsed:03d}}")
+for elapsed in FLIP_FRAMES:
+    freeze_deal(elapsed)
+    frames[f"flip-{{elapsed:03d}}"] = capture(f"flip-{{elapsed:03d}}")
+
+if frontend == "widgets":
+    deal.finish()
+else:
+    deal.finishNow()
+pump(20)
+if frontend == "qml":
+    #: 静态结果帧沿用旧归档条件（动效关闭态）；关闭后悬浮开关文本与整页状态同一。
+    wizard.motionEnabled = False
+    pump(20)
 wait(200)
+motion["deal"] = {{
+    "cards": deal_count, "flyMs": DEAL_FLY_MS, "staggerMs": DEAL_STAGGER_MS,
+    "settleMs": DEAL_SETTLE_MS, "flipMs": FLIP_MS,
+    "flipStaggerMs": FLIP_STAGGER_MS, "totalMs": flip_end,
+    "framesMs": [*DEAL_FRAMES, *FLIP_FRAMES],
+}}
 
 # ---- results (nothing selected) ---------------------------------------------
 states = {{}}
@@ -314,6 +396,162 @@ if frontend == "widgets":
 else:
     states["nextEnabled"] = wizard.discovery.state["selected"]
 
+# ---- discovery <-> rack roundtrip: shared card flight frozen at the same elapsed ----
+easing = QEasingCurve(QEasingCurve.Type.OutCubic)
+
+def transition_frames(prefix, duration, set_progress):
+    for ms in {TRANSITION_FRAMES!r}:
+        set_progress(ms, easing.valueForProgress(ms / duration))
+        pump(5)
+        frames[f"{{prefix}}-{{ms:03d}}"] = capture(f"{{prefix}}-{{ms:03d}}")
+
+if frontend == "widgets":
+    rack = window.rack_page
+    window.connection_page.request_next()
+    if window.view_stack.currentWidget() is not rack or not rack.transition_running():
+        raise RuntimeError("Widgets rack entry transition did not start")
+    animation = rack.board._animation
+    entry_duration = int(animation.duration())
+    animation.pause()
+    transition_frames("to-rack", entry_duration,
+                      lambda ms, _progress: animation.setCurrentTime(ms))
+    rack.finish_transition()
+    pump(10)
+    frames["to-rack-end"] = capture("to-rack-end")
+
+    rack.back_btn.click()
+    if not rack.transition_running():
+        raise RuntimeError("Widgets rack return transition did not start")
+    animation = rack.board._animation
+    return_duration = int(animation.duration())
+    animation.pause()
+    transition_frames("from-rack", return_duration,
+                      lambda ms, _progress: animation.setCurrentTime(ms))
+    rack.finish_transition()
+    if not wait_until(lambda: window.view_stack.currentWidget() is window.connection_page):
+        raise RuntimeError("Widgets rack return did not settle on discovery")
+    #: 回到发现页时“下一步”胶囊从灰白重播一遍填充（``showEvent`` 重新起动画）；
+    #: 等它走完再取终态帧，否则拍到半块蓝色，两次运行还会停在不同的中间进度。
+    if not wait_until(lambda: window.connection_page.next_btn._fill >= 0.999, 3000):
+        raise RuntimeError("Widgets next button fill animation did not settle")
+    pump(10)
+    frames["from-rack-end"] = capture("from-rack-end")
+    states["afterReturnPage"] = "discovery"
+    states["afterReturnRows"] = len(panel.cards())
+    states["afterReturnInteractive"] = bool(panel.is_interactive())
+    states["afterReturnDealRunning"] = bool(panel.deal_animation.is_running())
+else:
+    overlay = quick_control(window, "wizardCardTransition")
+    apply_pill = quick_control(window, "discoveryApply")
+    clock = overlay.findChild(QObject, "wizardCardFlightClock")
+    if clock is None:
+        raise RuntimeError("QML wizard card flight clock is missing")
+    wizard.motionEnabled = True
+    click_quick_control(window, "discoveryApply")
+    if not wait_until(lambda: overlay.property("running")):
+        raise RuntimeError("QML rack entry transition did not start")
+    if not clock.setProperty("paused", True):
+        raise RuntimeError("Cannot pause the QML rack flight clock")
+    entry_duration = int(overlay.property("moveDuration"))
+    transition_frames("to-rack", entry_duration,
+                      lambda ms, progress: overlay.setProperty("progress", progress))
+    wizard.motionEnabled = False
+    if not wait_until(lambda: wizard.page == "rack" and not overlay.property("running")):
+        raise RuntimeError("QML rack entry transition did not settle")
+    frames["to-rack-end"] = capture("to-rack-end")
+
+    wizard.motionEnabled = True
+    click_quick_control(window, "rackBack")
+    if not wait_until(lambda: overlay.property("running")):
+        raise RuntimeError("QML rack return transition did not start")
+    if not clock.setProperty("paused", True):
+        raise RuntimeError("Cannot pause the QML rack return clock")
+    return_duration = int(overlay.property("moveDuration"))
+    transition_frames("from-rack", return_duration,
+                      lambda ms, progress: overlay.setProperty("progress", progress))
+    wizard.motionEnabled = False
+    if not wait_until(lambda: wizard.page == "discovery" and not overlay.property("running")):
+        raise RuntimeError("QML rack return did not settle on discovery")
+    #: 回到发现页时“下一步”胶囊从灰白重播一遍填充；等它走完再取终态帧。
+    if not wait_until(lambda: float(apply_pill.property("fill")) >= 0.999, 3000):
+        raise RuntimeError("QML next button fill animation did not settle")
+    pump(10)
+    frames["from-rack-end"] = capture("from-rack-end")
+    states["afterReturnPage"] = wizard.page
+    states["afterReturnRows"] = wizard.discovery.rowCount()
+    states["afterReturnInteractive"] = wizard.discovery.phase().value == "interactive"
+    states["afterReturnDealRunning"] = bool(deal.property("running"))
+
+motion["roundtrip"] = {{
+    "transitionMs": entry_duration,
+    "returnMs": return_duration,
+    "framesMs": list({TRANSITION_FRAMES!r}),
+}}
+
+# ---- return (收牌): shared reverse timeline frozen at the same elapsed ----
+#: “查找设备”卡片在清空结果后重新露出；先按静止帧（0 / 0）冻结，和旧归档同一条件。
+_freeze_prompt(0.0, 0.0)
+pump(5)
+wait(60)
+if frontend == "widgets":
+    panel.back_btn.click()
+    return_layer = panel.deal_animation
+    if not return_layer.is_running():
+        raise RuntimeError("Widgets return animation did not start")
+    #: ``_start_return_reveal`` 排了 ``QTimer.singleShot(0)`` 在下一拍把牌堆目的地
+    #: 对齐到“查找设备”按钮的最终位置；冻结前先让这一拍跑完，否则冻在旧布局上。
+    pump(2)
+    QTest.qWait(30)
+    pump(2)
+    return_layer._timer.stop()
+else:
+    wizard.motionEnabled = True
+    click_quick_control(window, "discoveryClear")
+    if not wait_until(lambda: deal.property("running")):
+        raise RuntimeError("QML return animation did not start")
+    deal.freeze(0.0)
+
+return_count = deal_count
+return_flip_end = (return_count - 1) * RETURN_FLIP_STAGGER_MS + RETURN_FLIP_MS
+return_total = return_flip_end + (return_count - 1) * RETURN_FLY_STAGGER_MS + RETURN_FLY_MS
+RETURN_FRAMES = (0, return_flip_end // 2, return_flip_end,
+                 return_flip_end + 2 * RETURN_FLY_STAGGER_MS + RETURN_FLY_MS // 2)
+
+def freeze_return(elapsed_ms):
+    if frontend == "widgets":
+        layer = panel.deal_animation
+        layer._timer.stop()
+        layer._elapsed = float(elapsed_ms)
+        layer.update()
+    else:
+        deal.freeze(float(elapsed_ms))
+
+for elapsed in RETURN_FRAMES:
+    freeze_return(elapsed)
+    frames[f"return-{{elapsed:03d}}"] = capture(f"return-{{elapsed:03d}}")
+
+if frontend == "widgets":
+    panel.deal_animation.finish()
+else:
+    deal.finishNow()
+pump(20)
+if frontend == "qml":
+    wizard.motionEnabled = False
+    pump(20)
+wait(120)
+#: 收回后的“查找设备”卡片会重新 showEvent，Widgets 的帧计时器随之重启；再冻一次
+#: 静止帧，终态才与旧归档的 idle 同一条件。
+_freeze_prompt(0.0, 0.0)
+pump(5)
+wait(60)
+frames["return-end"] = capture("return-end")
+motion["return"] = {{
+    "cards": return_count, "flipMs": RETURN_FLIP_MS,
+    "flipStaggerMs": RETURN_FLIP_STAGGER_MS, "flyMs": RETURN_FLY_MS,
+    "flyStaggerMs": RETURN_FLY_STAGGER_MS, "flipEndMs": return_flip_end,
+    "totalMs": return_total, "framesMs": list(RETURN_FRAMES),
+}}
+
 # ---- back to idle, then an empty scan ----------------------------------------
 if frontend == "widgets":
     panel.clear_results()
@@ -341,6 +579,27 @@ else:
     states["emptyHasResults"] = wizard.discovery.state["hasResults"]
     states["emptyRows"] = wizard.discovery.rowCount()
 
+# ---- 动效关闭行为 ------------------------------------------------------------
+#: QML 有右上角动效开关，关闭后结果直接落位、清除立即完成（不播发牌 / 收牌）；
+#: Widgets 入口没有这个开关，发牌/收牌恒播。
+states["motionSwitchAvailable"] = frontend == "qml"
+if frontend == "qml":
+    wizard.motionEnabled = False
+    pump(20)
+    wizard.discovery.scanner_factory = fixed_scanner_factory
+    wizard.discovery.request("scan")
+    wizard.discovery.worker.wait(5000)
+    pump(60)
+    wait(150)
+    states["motionOffDealStarted"] = bool(deal.property("running"))
+    states["motionOffInteractive"] = wizard.discovery.phase().value == "interactive"
+    states["motionOffRows"] = wizard.discovery.rowCount()
+    click_quick_control(window, "discoveryClear")
+    pump(60)
+    wait(100)
+    states["motionOffClearRunning"] = bool(deal.property("running"))
+    states["motionOffClearRows"] = wizard.discovery.rowCount()
+
 conditions = {{
     "clientSize": window.size().toTuple(),
     "devicePixelRatio": float(window.devicePixelRatioF() if frontend == "widgets" else window.devicePixelRatio()),
@@ -352,7 +611,7 @@ conditions = {{
 }}
 
 print(json.dumps({{"frames": frames, "geometry": geometry, "states": states,
-                  "conditions": conditions}}, ensure_ascii=True))
+                  "motion": motion, "conditions": conditions}}, ensure_ascii=True))
 
 if frontend == "widgets":
     if not window.close():
@@ -430,6 +689,41 @@ def _validate(records) -> None:
         raise RuntimeError(
             "Empty-result message differs: "
             f"{widgets['states']['emptyStatus']!r} / {qml['states']['emptyStatus']!r}"
+        )
+    if set(widgets["frames"]) != set(qml["frames"]):
+        raise RuntimeError(
+            "The two captures produced different frame sets: "
+            f"{sorted(widgets['frames'])} / {sorted(qml['frames'])}"
+        )
+    if widgets.get("motion") != qml.get("motion"):
+        raise RuntimeError(
+            f"Motion timelines differ: {widgets.get('motion')!r} / {qml.get('motion')!r}"
+        )
+    for key in ("afterReturnPage", "afterReturnRows", "afterReturnInteractive",
+                "afterReturnDealRunning"):
+        if widgets["states"].get(key) != qml["states"].get(key):
+            raise RuntimeError(
+                f"{key} differs: {widgets['states'].get(key)!r} / "
+                f"{qml['states'].get(key)!r}"
+            )
+    if widgets["states"]["afterReturnDealRunning"]:
+        raise RuntimeError("The discovery page replayed a deal after the rack round trip")
+    if widgets["states"].get("motionSwitchAvailable") is not False:
+        raise RuntimeError("The Widgets discovery entry is expected to have no motion switch")
+    if qml["states"].get("motionSwitchAvailable") is not True:
+        raise RuntimeError("The QML discovery entry is expected to expose the motion switch")
+    if qml["states"].get("motionOffDealStarted"):
+        raise RuntimeError("QML played a deal while motion was disabled")
+    if qml["states"].get("motionOffClearRunning"):
+        raise RuntimeError("QML played a return animation while motion was disabled")
+    if qml["states"].get("motionOffInteractive") is not True:
+        raise RuntimeError("QML did not land directly on the interactive result with motion off")
+    if qml["states"].get("motionOffClearRows") != 0:
+        raise RuntimeError("QML did not clear its rows immediately with motion off")
+    if qml["states"].get("motionOffRows") != qml["states"].get("afterReturnRows"):
+        raise RuntimeError(
+            "The motion-off scan produced an unexpected card count: "
+            f"{qml['states'].get('motionOffRows')!r}"
         )
 
 

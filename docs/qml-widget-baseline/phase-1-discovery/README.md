@@ -82,6 +82,35 @@ $output = "test_results/parity/$(git rev-parse HEAD)-discovery"
 - 等待牌堆静止帧（0 ms）整张同时差 35 像素、最大 22 级；摊开 / 叠回的中间帧主要差异在旋转后的边缘抗锯齿（每帧约 0.7–0.9 级平均绝对差，最大 102–115），端点、角度、扇形宽度与两端完全一致（蓝角标包围盒相同，`deck-640` 右侧多出 2px 来自 QML 1px 的抗锯齿覆盖）。
 - 结果态与全选态：动作行、返回按钮、文字与卡片 0 差；残余 175 / 203 个像素来自卡片圆角与投影边缘。
 
+### 动效关键帧（2026-12-15 F4 补齐）
+
+**复核既有 20 张。** `interaction/` 里原有的 20 张（未查找 / 查找设备卡片 2 帧 / 等待牌堆 4 帧 / 结果 / 全选 / 空态）由提交 `dbfd09d`（`feat: 完成阶段 1 仪表发现页的 QML 视觉与交互对齐`）引入（20 张的 `git log -1` 均为该提交，工作树内未被修改），本记录在本次之前最近一次改动为 `77e4ad1`（仅文档）。F4 用同一工具、同一条件下重采，20 张与归档逐字节相同（SHA-256 相同），因此沿用原图并登记其来源提交。
+
+**无法复现的部分。** 旧路线图（2026-12-11 现状复核）记载的发牌关键帧存放在本地临时目录 `C:\Users\dell\OneDrive\opencode\animation-check\`（Widgets/QML 各 300/800/1500 ms）。该目录现为空目录，没有原图、原采集提交或哈希可核，故按共享时间轴重新采集发牌、翻牌、收牌与发现↔排布往返的关键帧（22 对、44 张，`interaction/{widgets,qml}-*.png`）；旧记录“落点、翻面顺序与牌背画面一致”由新帧逐项复核。真实卡面飞行已由提交 `ed16bd8` 解决（`RackCardFlightPainted` 按真实设备数据调用 `render_card_front`），本步只补 `to-rack` / `from-rack` 证据，未改产品代码。
+
+**采集与冻结。** 条件同上文静态对照（1280×820 逻辑像素、96 DPI、DPR 1、Qt 6.11.2、Qt Quick 软件渲染、内置 Mock、独立临时数据根）。两端冻结同一个 `elapsed` 毫秒：发牌/翻牌/收牌读共享 `card_deal_scene.DealScene`，发现↔排布读共享的 700 ms OutCubic 卡片飞行时钟（QML `wizardCardTransition` 的 `progress`，Widgets `board._animation.setCurrentTime()`）。取帧时刻与时长写入 [`interaction/metadata.json`](interaction/metadata.json) 的 `motion` 段。
+
+| 帧组（Widgets / QML 同名） | 取帧时刻（ms） | 触发动作 | 时长 |
+| --- | --- | --- | --- |
+| 发牌 `deal-000/200/400/600` | 发牌 0 / 200 / 400 / 600 | 等待牌堆满一轮（`finish_cycle()` / `waitCycleFinished()`）后结果返回开始发牌 | 发牌 320 ms/张、间隔 70 ms、静置 140 ms → 结束 600 ms |
+| 翻牌 `flip-800/1000/1075` | 740（发牌结束 + 静置）起 | 同一时间轴 | 翻牌 260 ms/张、间隔 105 ms → 结束 1420 ms |
+| 收牌 `return-000/235/470/730`、`return-end` | 0 / 235 / 470 / 730；终态 | 结果页点「返回」（`panel.back_btn.click()` / `discoveryClear`） | 翻回 230 ms/张、间隔 60 ms → 470 ms；飞回 300 ms/张、间隔 55 ms → 共 990 ms |
+| 发现 → 排布 `to-rack-000/160/350/600`、`to-rack-end` | 0 / 160 / 350 / 600；终态 | 结果页点「下一步」（`connection_page.request_next()` / `discoveryApply`） | 700 ms OutCubic |
+| 排布 → 发现 `from-rack-000/160/350/600`、`from-rack-end` | 0 / 160 / 350 / 600；终态 | 排布页点「返回」（`rack_page.back_btn.click()` / `rackBack`） | 700 ms OutCubic，同一时钟反向 |
+
+**反向与动效关闭行为。**
+
+- 反向：排布 → 发现是去程同一个 700 ms OutCubic 时钟的返程（QML 由 `wizardCardFlightClock` 暂停后改 `progress`，Widgets 暂停 `board._animation` 后 `setCurrentTime(ms)`）；采样时刻与 [`phase-1-rack/`](../phase-1-rack/README.md) 的 0/160/350/600 对齐。收牌也不是发牌的倒放：它是 `DealScene` 的返回时间轴，先逐张翻回牌背（0→470 ms），再逐张飞回「查找设备」卡片位（470→990 ms），终点与 `idle` 逐字节相同。
+- 动效关闭：QML 的右上角动效开关关掉后，扫描结果直接落到可交互结果态（`states.motionOffDealStarted=false`、`motionOffInteractive=true`、`motionOffRows=5`），清空立即完成（`motionOffClearRunning=false`、`motionOffClearRows=0`），中间帧不出现；静态 `results` / `selected` / 空态与往返终态也在开关关闭条件下采集（`wizard.motionEnabled=False`），与旧 20 张同条件。Widgets 入口没有这个开关（`motionSwitchAvailable=false`），发牌/收牌恒播，宿主 `finish()` 才直接到终态。等待牌堆与「查找设备」卡片的环境光/粒子不受开关影响（见上节）。返回发现页后，结果与全选 4 张保留（`states.afterReturnRows=5`、`afterReturnDealRunning=false`；`from-rack-end` 与 `selected` 两端逐字节相同）。
+
+**快照对照**（22 对新增帧，`test_results/pg05/F4/pixel-compare.txt`；每帧 1,049,600 像素；开关区/带内细项见 `test_results/pg05/F4/pixel-details.txt`）：
+
+- 平均绝对差 0.07–0.58 级；除 `to-rack-end`（排布页，无该开关）外，每帧恒有的 2,524 个 >2 级像素来自 QML 独有右上角动效开关（既有差异；bbox `1186,12–1267,43`）。
+- 中间帧的投影带与翻转放大：QML 的发牌场景在卡片上下沿画投影（y≈40–46 与 y≈298–310，x 145–1135）；`deal-400`/`deal-600`/`return-000` 带内 >16 为 3.1–7.7 千像素、带内最大差 77 级，Widgets 同一位置是面板底色；卡片本体与上下沿位置逐像素相同（x=500 取样：上沿 y=46、下沿 y=298 两端同值）。`flip-800/1000/1075` 与 `return-235` 的带内 >16 为 5.8–8.1 千、最大差 201–226 级，另含 `DealScene._paint_flip` 的翻转高度放大 `grow = 1 + 0.04·sin(π·p)`（卡边移入带内），不全是投影带。静态 `results` / `selected` 带内 0 个 >16（最大 5 级）。
+- 收牌 470 ms 帧（翻回结束、飞回起点）除动效开关外 0 个像素 >2；收牌终态 `return-end` 与 `idle` 同端逐字节相同；跨端 `return-end` 对 `idle` 的 >2 像素 2,683 = 2,524（动效开关）+ 159（y≈156–189 扫描行文字/下拉框文字抗锯齿，与 `idle` 跨端差相同），其中 >16 为 34 个（最大差 146）。
+- 飞行/翻转中的卡片轮廓与页头、按钮文字是既有的插值/字形抗锯齿差（与静态记录同源）；`to-rack-end` 的差属于已签收的排布页像素差（见 `phase-1-rack/`）。`from-rack-end` 除动效开关外与同端 `selected` 完全相同。
+- `sha256.json` 66 项（2 张静态 + 64 张交互）与归档文件逐项一致（`test_results/pg05/F4/verify_hashes.py`）。
+
 ## 交互回归
 
 - 扫描 → 等待牌堆（至少完整一轮）→ 发牌/翻牌 → 结果 → 全选 → 下一步：两端都经 `wizard.discovery` / 页面 `request_*` 进入同一业务接口，`apply` 后进入仪器排布页。QML 与 Widgets 的逐张选择、全选、返回（重设扫描）在 `tests/integration/test_independent_configuration_wizard.py` 与 `tests/integration/device_discovery/*` 覆盖，未改断言。
@@ -108,12 +137,15 @@ $output = "test_results/parity/$(git rev-parse HEAD)-discovery"
 - 全量离线套件 `tools/run_tests.py`：编译检查、依赖锁校验、仓库门禁、`tests/ui` 与全部 `tests/integration` 模块通过。记录期间出现的 `test_rebinding_power_supplies_keeps_unsaved_power_edits`（`KeyError: 'DP8B1519'`）与本页无关，来自上游 `6b7213a`“应用设备选择时整批替换电源集合”与两条仍按旧行为断言的用例；这些断言已改写为新规则（见“剩余差异”）。2026-12-07 复跑为 4,740 项通过、10 项跳过。
 - 锁定 `qmllint --max-warnings 0`（全部 `presentation/qt/quick/**/*.qml`）通过；QML 发布隔离加载门禁随 `--layer ui` 一起通过。
 - `launcher.py --check` 与 `launcher.py --validate-config` 均通过（配置校验只报告既有的模拟绑定警告）。
+- F4 复采（2026-12-15）：`& $python tools/capture_discovery_interaction.py --output test_results/parity/cb5ec12/discovery-interaction` 退出码 0（64 张 PNG + `metadata.json`，`test_results/pg05/F4/final-capture.log`）；两次独立复跑（`trial8`/`trial9`）的 64 张 PNG 与 `metadata.json` 逐字节一致。`& $python -m unittest tests.integration.test_independent_configuration_wizard -v` → `Ran 54 tests in 145.763s`、`OK`（`test_results/pg05/F4/integration-wizard.log`）。`& $python test_results/pg05/F4/verify_hashes.py test_results/pg05/F4/hashes.txt` → `entries=66 assets=66 mismatched=0 missing=0 unlisted=0`；`compare_capture.py` → `compared=64 mismatched=0 new=0`。（全量复跑见执行记录 F4 行。）
 
 ## 剩余差异
 
 - 右上角悬浮动效开关：QML 有、Widgets 无（阶段 1 欢迎页记录里的既定差异，保留）。
 - 等待牌堆与两张卡片的旋转/投影边缘抗锯齿：两端渲染路径不同（Qt Widgets 直接画到窗口，QML 经场景图合成），只能逐像素逼近到最大差 ~115 级，几何与端点一致。
 - 空态提示文字的抗锯齿差 0 级；`QComboBox` 下拉箭头有 1–2px 抗锯齿差。
+- 发牌/翻牌/收牌的中间帧：QML 的发牌场景在卡片上下沿画出投影带（y≈40–46 与 y≈298–310，带内最大差 77 级；翻牌帧另含 `_paint_flip` 的 +4% 高度放大，最大差 201–226 级），Widgets 同一位置为面板底色；卡片本体与上下沿位置逐像素相同，静态结果/全选带内 0 个 >16（F4 登记，未改渲染代码）。
+- 发现↔排布往返终态：`to-rack-end` 的像素差属于已签收的排布页既有像素差（见 `phase-1-rack/`）；中间帧的差来自飞行层真实卡面边缘的插值抗锯齿与动效开关。
 - 本页未引入新的业务规则、未改默认入口、未删除 Widgets 回退代码。
 - 电源集合的整批替换（上游 `6b7213a`）曾让两条集成用例按旧行为断言而失败：`test_rebinding_power_supplies_keeps_unsaved_power_edits` 抛 `KeyError: 'DP8B1519'`，`test_unbound_supply_can_be_removed_from_the_plan_in_qml` 找不到 `DP8B1519_CH2_role`。两条断言已改写为描述新规则（失去绑定的电源卡片离开页面，其计划/漏极引用留在文档里交给正式校验）；前者保留原名，后者更名为 `test_unbound_supply_leaves_the_card_wall_but_stays_in_the_plan_in_qml`。本页未改产品代码。
 

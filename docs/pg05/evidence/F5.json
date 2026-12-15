@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "baseline": "3ad7608dc2915f5bdf0b126dd29fb3a56945fb62",
+  "baseline": "aec7fdfde63ec36bdf7557044288c9ca023ac433",
   "mapping": {
     "presentation/qt/quick/wiring_render.py:render_wiring": "presentation/qt/quick/wiring_render.py:render_wiring",
     "presentation/qt/quick/agg_frame.py:agg_image": "presentation/qt/quick/agg_frame.py:agg_image"

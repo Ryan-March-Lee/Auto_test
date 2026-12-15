@@ -24,6 +24,9 @@ ColumnLayout {
     }
     readonly property bool imageReady: adapter.available && diagram.status === Image.Ready
         && diagram.sourceSize.width > 0 && diagram.sourceSize.height > 0
+    //: 浮层每次打开都把键盘焦点放在第一个动作上：Widgets 原生对话框的初始焦点
+    //: 也在取消/关闭按钮，Enter 直接触发它。可见性随浮层开关变化，可重复触发。
+    onVisibleChanged: if (visible) rejectButton.forceActiveFocus()
     onImageReadyChanged: reportReady()
     onRevisionChanged: reportReady()
     Component.onCompleted: reportReady()
@@ -57,9 +60,12 @@ ColumnLayout {
         Layout.alignment: Qt.AlignRight
         spacing: 10
         MeasurementButton {
+            id: rejectButton
             theme: root.theme
             objectName: "rejectWiring"
             text: root.confirmation ? qsTr("取消") : qsTr("关闭")
+            //: 查看态只有关闭动作，Widgets 把该按钮作为主操作；确认态的取消是次要操作。
+            highlighted: !root.confirmation
             onClicked: root.finish(false)
         }
         MeasurementButton {

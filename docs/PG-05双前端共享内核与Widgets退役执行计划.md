@@ -716,7 +716,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### F5 收口测量公共接线浮层
 
-- [ ] **F5** 完成。预计一天。
+- [x] **F5** 完成。预计一天。
 - **变更类别**为视觉等价。
 - **修改范围**为 `presentation/qt/quick/MeasurementDialogs.qml`、`presentation/qt/quick/WiringConfirmation.qml`、`presentation/qt/quick/wiring.py`、`presentation/qt/quick/wiring_render.py`、`docs/qml-widget-baseline/phase-1-measurement.md`。
 - **执行策略**为对照原生对话框的可见信息、确认/取消、键盘焦点和背景操作限制，逐项修正遮罩浮层；证据补入测量页记录。

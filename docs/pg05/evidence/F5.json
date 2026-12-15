@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "baseline": "3ad7608dc2915f5bdf0b126dd29fb3a56945fb62",
+  "mapping": {
+    "presentation/qt/quick/wiring_render.py:render_wiring": "presentation/qt/quick/wiring_render.py:render_wiring",
+    "presentation/qt/quick/agg_frame.py:agg_image": "presentation/qt/quick/agg_frame.py:agg_image"
+  },
+  "renders": [
+    {
+      "name": "cable-path-1", "kind": "wiring", "dpr": 1,
+      "before": "presentation.qt.quick.wiring_render:render_wiring",
+      "after": "presentation.qt.quick.wiring_render:render_wiring",
+      "args": ["cable_loss_path1"]
+    },
+    {
+      "name": "cable-path-2", "kind": "wiring", "dpr": 1,
+      "before": "presentation.qt.quick.wiring_render:render_wiring",
+      "after": "presentation.qt.quick.wiring_render:render_wiring",
+      "args": ["cable_loss_path2"]
+    }
+  ],
+  "assertions": [
+    {"same": ["presentation.qt.quick.wiring:render_wiring", "presentation.qt.quick.wiring_render:render_wiring"]},
+    {"same": ["presentation.qt.quick.wiring_confirmation:render_wiring", "presentation.qt.quick.wiring_render:render_wiring"]},
+    {"import": "presentation.qt.quick.wiring_render", "forbid": ["PySide6.QtWidgets", "presentation.qt.quick.host", "presentation.qt.quick.wiring_confirmation"]}
+  ]
+}

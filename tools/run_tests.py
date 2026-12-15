@@ -120,20 +120,27 @@ def root_test_modules() -> tuple[str, ...]:
     )
 
 
-def integration_module_steps() -> tuple[Step, ...]:
+def integration_module_steps(selected: Sequence[str] = ()) -> tuple[Step, ...]:
     """接线测试按模块分进程执行。
 
     同进程连续运行接线模块曾触发 Windows 原生访问冲突（``0xC0000005``）。
     独立进程隔离模块间的 Qt 状态，不把原生崩溃解释成测试通过。
     """
     directory = PROJECT_ROOT / "tests" / "integration"
-    modules = (
+    modules = tuple(
         ".".join(path.relative_to(PROJECT_ROOT).with_suffix("").parts)
         for path in sorted(directory.rglob("test_*.py"))
     )
+    wanted = set(selected)
+    unknown = wanted.difference(modules)
+    if unknown:
+        raise ValueError(f"未知接线测试模块: {', '.join(sorted(unknown))}")
+    if len(wanted) > 3:
+        raise ValueError("影响超过三个模块时，请运行完整接线层")
     return tuple(
         Step(f"接线测试（{module}）", unit_arguments(module))
         for module in modules
+        if not wanted or module in wanted
     )
 
 
@@ -151,8 +158,11 @@ def build_plan(
     unittest_arguments: Sequence[str] = (),
     parallel: bool = False,
     workers: int = 0,
+    integration_modules: Sequence[str] = (),
 ) -> tuple[Step, ...]:
     """返回该改动面要顺序执行的步骤。"""
+    if integration_modules and (layer != "integration" or parallel or unittest_arguments):
+        raise ValueError("--integration-module 仅用于 --layer integration，不能与并行或透传参数混用")
     steps = [
         Step("编译检查", ("tools/compile_check.py", ".")),
         Step("依赖核对", ("tools/export_dependency_lock.py", "--check")),
@@ -172,7 +182,7 @@ def build_plan(
         steps.append(Step("表现层测试", discover_arguments("tests/ui", top_level=True)))
     elif layer == "integration":
         steps.append(Step("表现层测试", discover_arguments("tests/ui", top_level=True)))
-        steps.extend(integration_module_steps())
+        steps.extend(integration_module_steps(integration_modules))
     elif layer == "hardware":
         steps.append(Step("硬件冒烟", discover_arguments(HARDWARE_DIRECTORY)))
     elif parallel:
@@ -280,6 +290,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--layer", choices=LAYERS, default="offline", help="改动面（默认 offline）")
     parser.add_argument("--parallel", action="store_true", help="用 pytest-xdist 并行跑全量离线测试")
     parser.add_argument("--workers", type=int, default=0, help="并行 worker 数（默认按 CPU，上限 4）")
+    parser.add_argument(
+        "--integration-module",
+        action="append",
+        default=[],
+        metavar="MODULE",
+        help="指定 1–3 个接线模块（可重复传入完整模块名；仍先运行全部门禁与 UI）",
+    )
     parser.add_argument("--config", type=Path, default=None, help="硬件冒烟配置（hardware/ 下的本地文件）")
     parser.add_argument(
         "--confirm-hardware-smoke",
@@ -299,6 +316,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not supported:
         print(detail, file=sys.stderr)
         return EXIT_ENVIRONMENT_ERROR
+
+    try:
+        plan = build_plan(
+            layer=arguments.layer,
+            unittest_arguments=arguments.unittest_arguments,
+            parallel=arguments.parallel,
+            workers=arguments.workers,
+            integration_modules=arguments.integration_module,
+        )
+    except ValueError as error:
+        parser.error(str(error))
 
     environment = dict(os.environ)
     if arguments.layer == "hardware" and not arguments.unittest_arguments:
@@ -321,12 +349,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if added_directories:
         print(f"Runtime PATH: 已前置 {added_directories} 个 conda 目录（无需预先 activate）")
 
-    plan = build_plan(
-        layer=arguments.layer,
-        unittest_arguments=arguments.unittest_arguments,
-        parallel=arguments.parallel,
-        workers=arguments.workers,
-    )
+    if arguments.integration_module:
+        print("本步受影响模块: " + ", ".join(dict.fromkeys(arguments.integration_module)))
+        print("阶段出口运行完整接线层: tools/run_tests.py --layer integration")
     for step in plan:
         command = " ".join(step.arguments)
         print(f"==> {step.label}: {command}", flush=True)

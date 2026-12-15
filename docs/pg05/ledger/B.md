@@ -1,0 +1,343 @@
+### B1 · 迁出电源卡数据与常量
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`1c7a41797d4416a77c5ada3e3a1db38f6b70895a`（HEAD，审查范围为 HEAD → 工作树 diff）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，Python 3.11.x；依赖按 `requirements.lock.txt`，未安装或升级。（迁移补记：B1～B4 原始记录未单列运行时，版本按仓库契约与 B5 起记录回填；B5 起记录实测 Python 3.11.18。）
+- 实际修改文件：
+  - `presentation/qt/power_card.py`：删除已迁常量、两个数据类与两个私有校验辅助；改为从 `power_card_model` 导入并保留 Widgets/测试兼容再导出（注释与 `# noqa: F401` 标注 H9b 清零）；`POWER_CARD_SIZE`（`QSize`）与布局/绘制代码留在本模块给 B2。
+  - `presentation/qt/power_card_model.py`：接收 `CHANNEL_NAMES`、`CHANNEL_MODES`、`CHANNEL_MODE_LABELS`、`VALUE_KINDS`、`PROTECTION_KINDS`、`POWER_CARD_WIDTH`、`POWER_CARD_HEIGHT`、`POWER_CARD_RADIUS`、`PowerChannelData`、`PowerSupplyCardData`、`_finite_non_negative`、`_power_delay`；仍只导入纯 Python 依赖（`math`、`dataclasses`、`application.dto.amplifier_inputs`），A5 的 `VALUE_LIMITS`/`VALUE_DECIMALS` 未重复迁移。
+  - `presentation/qt/quick/power_form.py`：`CHANNEL_NAMES` 改从 `..power_card_model` 导入。
+  - `presentation/qt/quick/theme.py`：`POWER_CARD_HEIGHT`/`POWER_CARD_RADIUS`/`POWER_CARD_WIDTH` 改从 `..power_card_model` 导入，同源注释同步。
+  - `presentation/qt/quick/card_paint_types.py`：`PowerChannelData`/`PowerSupplyCardData` 改从 `..power_card_model` 导入，`render_power_card` 仍来自 `..power_card`（绘制属 B2）。
+  - 新增 `tests/ui/test_power_card_model.py`：21 个直接用例（常量、通道快照校验与更新、卡片规整与更新、子进程 Qt-free 探针）。
+  - `presentation/qt/quick/power_edit_session.py`：经复核无需改动（本已只导入 `VALUE_LIMITS`），按计划允许保持不变。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_power_card_model -v` → 退出码 0，`Ran 21 tests ... OK`；`& $python tools/run_tests.py --layer ui` → 退出码 0，编译检查、依赖核对、仓库门禁全部通过，`Ran 1732 tests ... OK`。
+  - 比对判定：`& $python test_results/pg05/B1/ast_compare.py` → 退出码 0，`definitions=12 failures=0`，12 项（8 常量、2 数据类、2 私有辅助）全部 `equal`（旧/新 SHA-256 逐项相同）；脚本头 9–22 行逐项列出“旧定义名 → 新定义名”（同名优先）。`tests/ui/test_power_card_model.py` 的子进程用例确认导入模型后 `sys.modules` 不含 `PySide6.QtWidgets`、`presentation.qt.power_card`（也不含任何 `PySide6` 模块）。
+  - 清单核对：`git grep -n "from .*power_card import" -- presentation tests` 输出逐行写入 `test_results/pg05/B1/imports.txt`；`quick/*` 消费者（`power_form.py`、`theme.py`、`card_paint_types.py` 的数据类）已直接指向 `power_card_model`，仅 `card_paint_types.py` 的 `render_power_card` 仍来自 `power_card`（B2 迁移项）。Widgets/测试兼容再导出调用方见偏差台账 D-003（H9b 清零）。
+- 反证：
+  - 单一实现：`git grep -nE "^(CHANNEL_NAMES|CHANNEL_MODES|CHANNEL_MODE_LABELS|VALUE_KINDS|PROTECTION_KINDS|POWER_CARD_WIDTH|POWER_CARD_HEIGHT|POWER_CARD_RADIUS) =|^class (PowerChannelData|PowerSupplyCardData)" -- presentation` 只命中 `power_card_model.py`，`power_card.py` 侧仅剩导入再导出，无第二份实现。
+  - 旧路径不可达（Quick）：`presentation/qt/quick` 已无任何对 `power_card` 的迁移符号导入；`from ..power_card import` 在 `quick/` 下只剩 `render_power_card`。
+  - Qt-free 保持：`POWER_CARD_SIZE` 仍在 `presentation/qt/power_card.py:166`，模型中无 `QSize`/`PySide6` 引用；`tests.test_presentation_boundaries` 的 Qt-free 门禁在 `--layer ui` 中通过。
+- 未授权决定：
+  1. `_finite_non_negative`/`_power_delay` 随两个数据类一并迁入模型并保留唯一实现；`power_card.py` 以私有名导回，供控件侧上电间隔校验（`_on_power_value_changed`）。AST 与基线逐字节结构相同，错误文案与边界未变。影响后续：B2 不得再复制一份数值校验；H9b 清零清单需包含该私有名。
+  2. `quick/card_paint_types.py` 保留 `render_power_card` 自 `power_card` 导入。绘制符号按计划归 B2，本步只迁数据/常量。影响后续：B2 完成后该导入须改指向绘制模块。
+- 计划澄清/范围偏差：
+  - 计划澄清：失败模式字面写“`quick/theme.py` 或 `quick/card_paint_types.py` 仍从 `power_card.py` 导入”，与执行策略“绘制留给 B2”存在轻微冲突；按保守原则解释为“本步已迁移的数据/常量不得再经 `power_card.py` 消费”，实际满足，未放宽门禁。
+  - 范围偏差：无。所有改动都在“修改范围”内；`power_card_wall.py`、`power_configuration_page.py` 与既有测试未改，仍经再导出消费，已登记 D-003。
+- 判定：非阻断
+- 跨步债务：新增 open 2 条（D-003、D-004）；本步负责的 open 清零 0/0。
+- 阻断解除条件：—
+- 剩余差异：
+  - Widgets 侧（`power_card_wall.py`、`power_configuration_page.py`）与既有测试仍经 `power_card.py` 再导出消费迁移符号，待 H9b 清零（D-003）。
+  - `presentation/qt/quick/PowerConfigurationForm.qml:85` 注释仍写尺寸常量来自 `power_card.py`，实际已在 `power_card_model.py`；属文档漂移，未改动 QML（D-004）。
+  - 工作树存在与本步无关的未跟踪文件 `tools/demo_video_capture.py`（非本步产物，未纳入提交，见待核实 V-001）。
+- 证据位置：本行、`test_results/pg05/B1/ast.txt`、`test_results/pg05/B1/ast_compare.py`、`test_results/pg05/B1/ui.log`、`test_results/pg05/B1/imports.txt`、`test_results/pg05/B1/reproof.txt`；审查复跑 `test_results/pg05/B1/review_{unittest,ast,ui,imports}.*`。
+
+### B2 · 迁出电源卡布局与绘制
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`78ca5daee7664e4dec198e4fa0793773d19218fd`（HEAD，审查范围为 HEAD → 工作树 diff）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，Python 3.11.x；依赖按 `requirements.lock.txt`，未安装或升级。（迁移补记：B1～B4 原始记录未单列运行时，版本按仓库契约与 B5 起记录回填；B5 起记录实测 Python 3.11.18。）
+- 实际修改文件：
+  - `presentation/qt/power_card.py`：按行段原文切出卡面几何/配色常量、两个布局数据类、`power_card_layout()`、全部绘制函数、`_device_pixel_ratio()` 与 `render_power_card()`（1009 行，未改一行被迁代码）；`__all__` 去掉 `PowerCardLayout`/`PowerChannelLayout`/`power_card_layout`/`render_power_card`；仅从 `power_card_paint` 导入控件 `sizeHint` 与 `paintEvent` 需要的 `power_card_layout`、`_paint_power_card`、`_SELECTOR_*`/`_CALIBRATION_*`/`_CELL_WIDTH`/`_PROTECTION_ROW_HEIGHT`；模块文档改为“布局与绘制在 `power_card_paint`，本模块只做控件与输入适配”。
+  - 新增 `presentation/qt/power_card_paint.py`：接收布局值对象、卡面几何/配色常量、`power_card_layout()`、全部绘制函数、`_device_pixel_ratio()` 与 `render_power_card()`；只导入 `PySide6.QtCore`/`PySide6.QtGui`、`power_card_model`、`theme`，不导入 `QtWidgets`，也不导入 `power_card`。
+  - `presentation/qt/quick/card_paint_types.py`：`render_power_card` 改从 `..power_card_paint` 导入（B1 的 D-002 后续落实），导入顺序与文档引用同步。
+  - `presentation/qt/quick/theme.py`：仅注释/文档字符串把 `power_card` 改指 `power_card_paint`；`POWER_*` 数值仍以同名常量登记（第 401 行注释漏改，见 D-006）。
+  - 新增 `tests/ui/test_power_card_paint.py`：15 个用例——布局几何与镜像、DPR 与渲染确定性、交互进度由参数传入、绘制模块不导入 `QtWidgets`/不导入 `power_card`、`POWER_CARD_SIZE` 仍留在控件模块。
+  - `tests/ui/test_power_card.py`、`tests/ui/test_power_card_wall.py`、`tests/ui/test_quick_power_card.py`、`tests/ui/test_quick_power_calibration_fill.py`：只改导入来源到 `power_card_paint`；`test_quick_power_card.py` 的 parity 基准改读 `power_card_paint._*`，断言、容差与用例数未变。
+  - `presentation/qt/power_card_morph.py`：经复核无需改动（不导入 `power_card`，几何与卡面都由入参矩形/位图给出），按模板允许保持不变。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_power_card_paint tests.ui.test_power_card -v` → 退出码 0，`Ran 38 tests ... OK`；`& $python tools/run_tests.py --layer ui` → 退出码 0，编译检查、依赖核对与仓库门禁全过，`Ran 1747 tests ... OK`。
+  - 比对判定：`& $python test_results/pg05/B2/ast_compare.py` → 退出码 0，`moved=83 stayed=12 failures=0`（83 项迁出定义与 12 项留在 `power_card.py` 的定义全部 `equal`，无 `diff/missing`）；`render-hashes.txt` 记录迁移前后各 18 个 QImage SHA-256（静态卡面 DPR 1/2、Driver 停用、单通道关闭、滚筒 0.0–2.0、`Cal.` 0.0–1.0、悬停/焦点/按下态），`pixel-identical=True`，无字体或抗锯齿边缘差异；审查者另以 `git show HEAD:…power_card.py` 在内存还原旧渲染器复跑 → `cases=18 failures=0`，证明 before 记录确为 HEAD 产物。
+  - 清单核对：`git grep -n "from .*power_card import" -- presentation/qt/quick` 退出码 1、0 行（输出写入 `test_results/pg05/B2/imports.txt`）；`quick/` 已无任何对 `power_card` 的导入，强于“不再导入绘制函数或私有辅助”。
+- 反证：
+  - 单一实现：`test_results/pg05/B2/reproof.txt` 19 项全 `ok`；`power_card.power_card_layout`/`_paint_power_card`/`_SELECTOR_WIDTH` 与绘制模块是同一对象（导入而非复制）；`power_card.py` 顶层只剩 11 个控件/适配定义与 `POWER_CARD_SIZE` 赋值。
+  - 旧路径不可达：`render_power_card`、`PowerCardLayout`、`_paint_mode_selector`、`_GRID_TOP` 已不在 `power_card` 绑定；被迁符号在 `power_card.py` 中零定义。
+  - 无控件依赖：子进程导入 `power_card_paint` 后 `sys.modules` 不含 `PySide6.QtWidgets` 与 `presentation.qt.power_card`；`reproof.py` 同时核对源码层导入。
+- 未授权决定：
+  1. 不再从 `power_card.py` 再导出布局/渲染名（D-005）：`__all__` 同步删除，全仓消费者已改指绘制模块。影响后续：H9b 引用清理仍覆盖控件模块自身。
+  2. 控件侧以私有名导入绘制模块的几何常量与 `_paint_power_card` 供 `sizeHint`/`paintEvent` 使用（同一对象，非第二份实现）。影响后续：无。
+  3. `theme` 保持数值同名登记，只把 parity 门禁基准改到 `power_card_paint._*`，避免门禁同源自证。影响后续：H 阶段若把 QML 数值并入绘制模块，需同步调整该用例。
+- 计划澄清/范围偏差：
+  - 计划澄清：`power_card.py` “只保留 QWidget 控件与输入适配”与既有测试/文档对 `render_power_card`、`power_card_layout` 的引用存在轻微冲突；按保守原则执行“不再有第二份实现”，把引用机械改指绘制模块，不新增兼容再导出，未放宽门禁。
+  - 范围偏差：3 个既有测试与 2 个 Quick 文件为机械导入/注释调整，登记 D-005/D-006；`power_card_morph.py` 复核无需改动，保持不变。
+- 判定：非阻断
+- 跨步债务：新增 open 2 条（D-006、D-007）；本步负责的 open 清零 0/0。
+- 阻断解除条件：—
+- 剩余差异：
+  - `presentation/qt/quick/theme.py:401` 注释仍写“与 `power_card` 的布局常量逐项同值”（D-006），同文件其余已改指。
+  - `presentation/qt/quick/PowerSupplyCard.qml:18` 同类注释漂移（D-007），`PowerConfigurationForm.qml:85` 见 D-004；QML 不在本步修改范围，统一留 H 阶段。
+  - 工作树存在与本步无关的未跟踪文件 `tools/demo_video_capture.py` 与 `tools/demo_video_compose.py`（演示视频录制/剪辑工具，非本步产物、未纳入提交，见 V-001/V-002）。
+  - `power_card.py` 仍从 `power_card_model` 再导出 B1 的模型符号（D-003，H9b 清零）。
+- 证据位置：本行、`test_results/pg05/B2/ast.txt`、`ast_compare.py`、`render-hashes.txt`、`render_hashes.py`、`ui.log`、`unittest.log`、`imports.txt`、`reproof.txt`、`reproof.py`、`integration.log`、`split_module.py`；审查复跑 `test_results/pg05/B2/review_{notes.txt,unittest.log,ui.log,ast.txt,imports.txt,render-after.txt,render_before.py,before-repro.log}`。
+
+### B3 · 迁出仪器卡片模型、图片与几何
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`55b8114e1422c74c52c0722f0e1aeafff9523495`（HEAD，审查范围为 HEAD → 工作树 diff；开始前工作树干净）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，Python 3.11.x；依赖按 `requirements.lock.txt`，未安装或升级。（迁移补记：B1～B4 原始记录未单列运行时，版本按仓库契约与 B5 起记录回填；B5 起记录实测 Python 3.11.18。）
+- 实际修改文件：
+  - 新增 `presentation/qt/instrument_card_model.py`：按原源码行段迁入卡片尺寸/内容常量、图片目录与角色/型号解析、`device_code`、主体边界与去色、`InstrumentPicture`/`_PictureCache`/`instrument_picture`、图片落点与全部行几何、`InstrumentCardData`、`CardRowPlan`、`card_row_plan`；41 项迁出定义 AST 全部等价，不导入 QWidget。
+  - `presentation/qt/device_cards.py`：仅保留 `InstrumentImage`、`InstrumentCard`、`_ElidedLabel` 及控件适配导入；3 项保留定义 AST 全部等价；`__all__` 收敛为三个公开控件/数据符号。
+  - `presentation/qt/card_assets.py`：模型符号改从共享模型导入，同步文档引用；绘制函数体未改，导入闭包不再到达 QWidget。
+  - `presentation/qt/quick/card_paint_types.py`、`quick/theme.py`、`quick/discovery_session.py`、`quick/rack.py`、`quick/rack_session.py`：模型/图片/几何符号直接改从 `instrument_card_model` 导入，Quick 对 `device_cards` 导入清零。
+  - `presentation/qt/instrument_discovery_panel.py`、`rack_overview_page.py`、`scan_card.py`：直接消费者机械拆分控件与模型导入，同步两处文档引用。
+  - 新增 `tests/ui/test_instrument_card_model.py`：18 个直接用例，覆盖数据只读与 caption、设备码回退、图片角色/型号解析、主体边界、去色 alpha/DPR、GUI 线程缓存身份、尺寸契约、固定行几何、窄卡片不重叠、状态行高度、QtWidgets 导入闭包与 Quick 零导入门禁。
+  - `tests/ui/test_device_cards.py`、`test_card_assets.py`、`test_quick_card_rows.py`、`test_quick_instrument_card.py`、`test_quick_theme.py`、`test_rack_overview_page.py`、`test_scan_card.py`、`test_connection_page_port.py`、`tests/test_asset_budget.py`、`tests/integration/device_discovery/test_identity_resolution.py`、`test_panel_presentation.py`：仅机械调整模型/控件导入来源或同步注释，断言、容差、用例数未变。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_instrument_card_model tests.ui.test_device_cards tests.ui.test_card_assets -v` → 退出码 0，`Ran 37 tests ... OK`；`& $python tools/run_tests.py --layer ui` → 退出码 0，编译检查、依赖核对与仓库门禁全过，`Ran 1765 tests ... OK`。补充 `& $python tools/run_tests.py --layer integration` → 退出码 0，门禁、1765 项 UI 与 28 个接线模块全部 OK。
+  - 比对判定：`& $python test_results/pg05/B3/ast_compare.py` → 退出码 0，`moved=41 stayed=3 failures=0`；固定 DPR 渲染与几何 before/after 文件逐行一致，31 条 QImage SHA-256 全部相同，20 组卡片/发现排布几何矩形差为 0，`pixel-identical=True`、`geometry_zero_diff=True`。
+  - 清单核对：子进程导入 `instrument_card_model` 与 `card_assets` 后 `sys.modules` 均不含 `PySide6.QtWidgets`；`git grep -nE 'from .*device_cards import|import .*device_cards' -- presentation/qt/quick` 退出码 1、0 行。
+- 反证：
+  - `reproof.py` 18 项全 `ok`：5 个共享符号在控件与模型中是同一对象；`CardRowPlan`、`device_code`、`instrument_picture_path`、`card_inner_rect`、`card_size`、`card_status_height`、`_content_rect`、`_PictureCache` 旧绑定不可达；无第二份模型实现。
+  - 控件模块仅剩自身实现所需的同名对象导入；其余生产/测试消费者均直接迁移到模型模块，不保留模型再导出清单。
+- 未授权决定：无。独立审查确认没有新增参数、默认值、异常分支或兼容分支影响后续步骤。
+- 计划澄清/范围偏差：
+  - 解释器：本地提示词模板的 `CONDA_PYTHON` 与仓库契约的 `AUTO_TEST_PYTHON` 键名不同；按仓库唯一来源读取 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18，符合 3.11.x 与依赖锁门禁。
+  - 范围偏差：4 个生产文件与 11 个测试文件为直接消费者机械导入/注释调整，已登记 D-009；无语义、断言、容差或用例数变化。范围内文件均有实际修改。
+- 判定：通过
+- 跨步债务：新增 open 0 条；本步负责的 open 清零 0/0。
+- 阻断解除条件：—
+- 剩余差异：无本步阻断或剩余行为差异。B3 不新增兼容再导出债；B1/B2 既有文档与 H9b 台账项仍按原记录处理。
+- 证据位置：本行、`test_results/pg05/B3/ast.txt`、`ast_compare.py`、`render-hashes.txt`、`render-hashes-before.txt`、`render-hashes-after.txt`、`render_hashes.py`、`ui.log`、`unittest.log`、`integration.log`、`reproof.txt`、`reproof.py`、`split_module.py`；审查复跑 `test_results/pg05/B3/review_{notes.txt,unittest.log,ui.log,ast.log,reproof.log,integration.log}`。
+
+### B4 · 迁出发牌与收牌场景
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`bdfded1e026d5df41bfa08558e7ee9b854861132`（HEAD，审查范围为 HEAD → 工作树 diff；开始前工作树干净）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，Python 3.11.x；依赖按 `requirements.lock.txt`，未安装或升级。（迁移补记：B1～B4 原始记录未单列运行时，版本按仓库契约与 B5 起记录回填；B5 起记录实测 Python 3.11.18。）
+- 实际修改文件：
+  - 新增 `presentation/qt/card_deal_scene.py`：按原源码行段逐行切出时间轴常量（发牌/翻牌/收牌两段时长与间隔、帧间隔、弧线、起手缩放/角度、牌堆层数、阶段名、方向、正面前来源）、`_BACK_PARTICLE_PHASE_STEP`、投影常量、`CardDealItem`、`_ease_out_cubic`、`_render_shadow`、`_card_silhouette` 与 `DealScene`（608 行，未改一行被迁代码）；33 项迁出定义 AST 全部等价；只导入 QtCore/QtGui、`card_assets`、`photon_card`，不导入 QWidget，也不导入宿主模块。
+  - `presentation/qt/card_deal_animation.py`：只保留 `CardDealAnimation` QWidget 宿主（734 行，类体未改一行）；从 `card_deal_scene` 导入场景所需的 9 名（`CardDealItem`、`DealScene`、`DEAL_FRAME_MS`、`DEAL_PHASE_IDLE/FINISHED`、`DIRECTION_DEAL/RETURN`、`DEAL_FRONT_SOURCE_ASSET/SCREENSHOT`）；`__all__` 收敛为 `["CardDealAnimation"]`；模块文档补一句指向场景模块，其余宿主行为与说明未改。
+  - `presentation/qt/quick/card_paint_types.py`：`DEAL_FRAME_MS`、两个方向、`CardDealItem`、`DealScene` 改从 `..card_deal_scene` 导入；第 626 行文档引用同步。
+  - `presentation/qt/quick/theme.py`：12 个动效时长/弧线/缩放常量改从 `..card_deal_scene` 导入（数值与 `quick_theme` 输出未变）。
+  - `presentation/qt/instrument_discovery_panel.py`：`CardDealAnimation` 仍来自宿主，`CardDealItem`、`DIRECTION_RETURN`、两个正面前来源改从 `card_deal_scene` 导入（机械拆分，无语义变化）。
+  - 新增 `tests/ui/test_card_deal_scene.py`：14 个直接用例（场景模块 Qt-free 与“不导入宿主”的子进程门禁、发牌/收牌时长与阶段、绝对进度公式、进度不累计、`CardDealItem` 冻结、牌堆层数上限、裁剪外不画、已翻开的牌交回页面、空场景、确定性绘制与翻后正面、粒子相位错开与周期）。
+  - `tests/ui/test_card_deal_animation.py`、`tests/ui/test_card_deal_frames.py`：`CardDealItem` 与时间常量改从 `card_deal_scene` 导入，`CardDealAnimation` 仍来自宿主；断言、容差与用例数未变。
+  - `tests/ui/test_quick_theme.py`：parity 基准改读 `card_deal_scene`，用例名同步为 `test_card_deal_motion_matches_card_deal_scene`；断言与用例数未变。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_card_deal_scene tests.ui.test_card_deal_animation tests.ui.test_card_deal_frames -v` → 退出码 0，`Ran 20 tests ... OK`（场景 14、宿主 5、帧 1）；`& $python tools/run_tests.py --layer ui` → 退出码 0，编译检查、依赖锁核对与仓库门禁全部通过，`Ran 1779 tests ... OK`。
+  - 比对判定：`& $python test_results/pg05/B4/ast_compare.py` → 退出码 0，`moved=33 stayed=1 failures=0`，34 项全部 `equal`（旧/新 SHA-256 逐项相同）。`render_hashes.py` 记录发牌起点/中间/落定/翻牌中间/终点与收牌翻回、飞回中间/终点共 12 帧；`before.txt` 在改动前树上产出、`after.txt` 在改动后树上产出，逐行相同，12 张 PNG 字节相同。关闭动效：`finish()` 后 `phase=finished`、`elapsed=duration=1070`、`coloured_pixels=0`、`paint_frames` 6→6（未再多画一帧），即立即到达终态且无中间帧。
+  - 清单核对：`git grep -n "from .*card_deal_animation import" -- presentation/qt/quick` 退出码 1、0 行（`quick-imports.txt` 只剩 `..card_deal_scene` 导入与一处文档引用）；`imports.txt` 逐行列出仓库内剩余 6 处宿主导入（面板 1、测试 5，全部为 `CardDealAnimation`）。
+- 反证：
+  - `reproof.py` 38 项全 `ok`：9 个宿主仍需要的名字与场景模块是同一对象；24 个已迁常量/私有函数在宿主中 `hasattr` 为否（旧绑定不可达）；`git`/文件扫描只命中场景模块的 3 个定义与赋值（无第二份实现）；`quick` 对宿主导入为 0；子进程导入场景后 `sys.modules` 无 `PySide6.QtWidgets`、无宿主模块；AST 复跑 `failures=0`；关键帧 before/after 相同。
+  - 失败模式复核：①位姿仍按绝对 `elapsed` 计算（进度函数 AST 等价，`test_progress_does_not_accumulate_between_frames` 通过），打断/反向终态在 `CardDealAnimation` AST 等价下未变；②场景模块只导入 QtCore/QtGui 与两个共享模块，不含 `QWidget`、`QTimer`/宿主计时器。
+- 未授权决定：
+  1. `test_quick_theme.py` 的 parity 基准与用例名改指 `card_deal_scene`（D-010）。影响后续：theme 与场景常量的同源比对对象改为场景模块。
+  2. `card_deal_animation.__all__` 只保留 `CardDealAnimation`，被迁常量不再定义；宿主因自身使用而直接导入的 9 名仍以同名属性可达（同一对象、未入 `__all__`，属正常导入命名空间，不是兼容再导出）。影响后续：H9b 引用清理不得把这 9 个直接导入名当作再导出债；其余 24 个迁移名在宿主零绑定。
+  3. 证据脚本 `render_hashes.py` 从宿主命名空间取 `CardDealItem`（仅证据用，便于同一脚本在迁移前后运行）。影响后续：无，不得当作兼容接口。
+  4. 新增 14 条场景直接用例。影响后续：无。
+- 计划澄清/范围偏差：
+  - 计划澄清（审查要求补充）：先前“被迁常量不再从宿主可达”只对 24 个迁移名成立；`CardDealItem`、`DealScene`、`DEAL_FRAME_MS`、`DEAL_PHASE_IDLE/FINISHED`、`DIRECTION_DEAL/RETURN`、`DEAL_FRONT_SOURCE_ASSET/SCREENSHOT` 共 9 名因宿主直接导入而以同名属性可达（同一对象、未导出），已按此更正措辞，未降低门禁。
+  - 范围偏差：4 个范围外文件为直接消费者机械接入调整（D-010）；均无语义、断言、容差或用例数变化。范围内文件均有实际修改。
+  - 台账笔误：审查回传的 D-010 行把“严重度/阻断”两列写成“是/是”，与判定“非阻断”冲突；按判定更正为“低/否”，其余文字原文保留。
+- 判定：非阻断
+- 跨步债务：新增 open 0 条；本步负责的 open 清零 0/0。
+- 阻断解除条件：—
+- 剩余差异：证据脚本结尾的 `frames=11` 是计数笔误（实际 12 帧，含 `close-immediate`），不影响任何哈希或判据；脚本位于已忽略的 `test_results/pg05/B4/`，未改到生产代码。除此之外无本步剩余行为差异。
+- 证据位置：本行、`test_results/pg05/B4/ast.txt`、`ast_compare.py`、`keyframes/{before,after}.txt`、`keyframes/{before,after}/`、`ui.log`、`unittest.log`、`imports.txt`、`quick-imports.txt`、`reproof.txt`、`reproof.py`、`render_hashes.py`、`split_module.py`；审查复跑 `test_results/pg05/B4/review_{unittest,ui,ast_compare,render_after,reproof}.log`。
+
+### B5 · 迁出扫描卡面与等待时间轴
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`0437e52a2be014e49bca7575c81ab4ed61666f4b`（HEAD；审查范围为该提交到工作树）。本步开始时 HEAD 为 `e26f0d3b6bfb6cc9720e8836480f27bc8a4f8859`，执行期间另一会话提交了 docs-only `0437e52a2be014e49bca7575c81ab4ed61666f4b`（仅修订计划的审查预算与 AST 规则），代码未变；AST 比对基线固定为 `e26f0d3b6bfb6cc9720e8836480f27bc8a4f8859`（不可变代码基线）。开始前工作树干净。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级。
+- 实际修改文件：
+  - 新增 `presentation/qt/scan_card_scene.py`：按原源码行段逐行迁入 photon 短名别名、`CARD_EDGE_WIDTH`、全部 `WAIT_*`/`_WAIT_*`、卡面文案与配色、环境动效常量、`_ease_in_out_cubic`、`_CardPose`、`wait_open_amounts_at`、`wait_poses_at`、字体/文字路径/标题 halo、`paint_scan_card` 与全部绘制辅助、`paint_card_back`、`_render_card_back`/`_render_card_shadow`/`_render_wait_sprite`/`_render_wait_sprites`；只导入 QtCore/QtGui、`photon_card`、`theme`，不导入 QWidget、也不导入宿主。新增 8 个公开别名（`CardPose`、`CYBER_PERIOD_MS`、`SHADOW_LAYERS`、`WAIT_SPRITE_PAD`、`paint_card_particles`、`render_card_face`、`render_title_halo`、`render_wait_sprites`），均指向已迁出的私有实现（同一对象）。
+  - `presentation/qt/scan_card.py`：只保留 `_CardBackdrop`、`ScanPromptCard`、`ScanWaitStack` 及宿主自有 token（`SCAN_CARD_HEADROOM`、`BACKDROP_MARGIN_*`、`HOVER_*`、`_FRAME_MS`、`_DISABLED_OPACITY`、`_hover_curve`）；宿主以 `as` 别名从场景导入类体需要的公开名，三个类体 AST 逐字节不变；`_BLACK`/`_PARTICLE_PERIOD_MS` 改为从 `photon_card` 同名导入；`__all__` 收敛为宿主与宿主自有常量，删除迁出名的再导出。
+  - `presentation/qt/quick/card_paint_types.py`：改从 `..scan_card_scene` 导入公开名（`paint_scan_card`、`wait_poses_at`、`render_wait_sprites`、`render_card_face`、`render_title_halo`、`WAIT_SPRITE_PAD`、`SHADOW_LAYERS`、`paint_card_particles` 等），`PARTICLE_PERIOD_MS` 直接取自 `..photon_card`；Quick 不再导入任何 `scan_card` 私有名；文档引用同步到场景模块。
+  - `presentation/qt/quick/theme.py`：`CARD_EDGE_WIDTH` 与全部 WAIT 常量改指 `..scan_card_scene`；`BACKDROP_MARGIN_*`、`HOVER_DURATION`、`SCAN_CARD_HEADROOM` 仍取自宿主；文档引用补 `scan_card_scene`。
+  - `presentation/qt/quick/discovery_session.py`：`WAIT_CYCLE_MS` 改指 `..scan_card_scene`。
+  - `presentation/qt/instrument_discovery_panel.py`、`tests/ui/test_quick_theme.py`、`tests/ui/test_connection_page_port.py`：直接消费者机械导入调整（`WAIT_STACK_HEIGHT`、`CARD_EDGE_WIDTH`、WAIT 常量改指场景模块），无语义、断言、容差或用例数变化（D-015）。
+  - `tests/ui/test_quick_wait_deck.py`：`scan_card` 改指 `scan_card_scene`，用例名与断言不变。
+  - 新增 `tests/ui/test_scan_card_scene.py`：12 个直接用例（子进程导入闭包、公开别名同一对象、等待周期/摊开/对称/捻牌/取模、卡面与 halo 确定性、卡面相位、牌堆 sprite 数量与留白、牌背确定性）。
+  - `tests/ui/test_scan_card.py`：经复核无需改动。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_scan_card_scene tests.ui.test_scan_card tests.ui.test_quick_wait_deck -v` → 退出码 0，`Ran 22 tests ... OK`；`& $python tools/run_tests.py --layer ui` → 退出码 0，编译检查、依赖锁与仓库门禁全过，`Ran 1792 tests ... OK`；补充 `& $python tools/run_tests.py --layer integration` → 退出码 0，28 个接线模块 `OK`。
+  - 比对判定：`& $python test_results/pg05/B5/ast_compare.py` → 退出码 0，`moved=71 stayed=11 replaced_imports=2 aliases=8 failures=0`，82 行 `equal`、0 `diff`；旧侧 85 个顶层名恰好 71+11+2+1（`__all__`）全部分类；规范化只剔除顶层 import 与模块 docstring，函数内导入未忽略。审查者独立复跑与 `ast.txt` 逐行一致，并以基线模块重放渲染。
+  - 比对判定（关键帧）：`render_hashes.py` 记录扫描卡面 5 帧与等待牌堆 10 帧（含 `finish_cycle` 收拢终态），15/15 尺寸与 SHA-256 在 `keyframes/before.txt` 与 `after.txt` 逐行相同；`before` 在 `e26f0d3b6bfb6cc9720e8836480f27bc8a4f8859` 临时 worktree 内以同一脚本产出，审查者另以基线模块独立重放 15/15 相同。
+  - 清单核对：`git grep -nE "_render_wait_sprites|_POINT_SIZE|_draw_pixmap" -- presentation/qt/quick` 共 6 行：`_render_wait_sprites` 0 行；`_POINT_SIZE` 属 B8 目标、`_draw_pixmap` 属 B6 目标（`rack_overview_page` 导入），均已登记（D-012）。
+- 反证：
+  - 单一实现：`reproof.py` 18 个宿主别名与场景目标 `is` 同对象，`host_redefinitions=0`，`WAIT_CYCLE_MS =` 全仓仅 `scan_card_scene.py:141` 一处；`_render_wait_sprites` 等 7 个私有名在 Quick 均为 absent。
+  - 旧路径不可达（宿主定义）：71 个迁出名在 `scan_card.py` 顶层零定义，仅类体需要的名字以导入绑定存在；`_BLACK`/`_PARTICLE_PERIOD_MS` 为 `photon_card` 同名对象。
+  - 导入闭包：子进程导入 `scan_card_scene` 后 `sys.modules` 不含 `PySide6.QtWidgets`，也不含 `presentation.qt.scan_card`。
+  - 失败模式复核：①`WAIT_CYCLE_MS` 未分叉——定义唯一，宿主/theme/card_paint_types/discovery_session 读同一对象；②Quick 未导入私有名。
+- 未授权决定：
+  1. 场景新增 8 个公开别名作为跨模块消费面（审查接受）。影响后续：B6/B7 直接消费这些公开名，不再经宿主。
+  2. 宿主以 `as` 别名导入场景公开名以冻结类体 AST（审查接受）。影响后续：无。
+  3. 宿主类 docstring 仍引用已迁出的 `_render_wait_sprite`/`_render_card_back` 等私有名（为保持类体 AST 一致未改），属文档漂移（D-013，F/H 同步）。
+  4. 新增直接测试以确定性/几何断言为主（审查接受）。影响后续：无。
+- 计划澄清/范围偏差：
+  - 计划澄清 #1：3 个直接消费者为机械导入调整，断言、容差与用例数不变（D-015）。
+  - 计划澄清 #2：`scan_card.__all__` 收敛并删除迁出名的再导出；全仓 Python 消费者已改指场景，但 `tools/manual_acceptance.py:665/808/863` 与 `tools/capture_discovery_interaction.py:30` 仍经宿主导入绑定取 `WAIT_CYCLE_MS`/`_PARTICLE_PERIOD_MS`（当前同一对象、可用），审查要求补登记到 D7（D-011）。
+  - 计划澄清 #3：宿主类体 AST 冻结，接受。
+  - 计划澄清 #4：`_BLACK`/`_PARTICLE_PERIOD_MS` 改由 `photon_card` 同名导入，AST 脚本显式分类为 `replaced_imports`，接受。
+  - 证据方法说明：首次 `before` 抓帧未停控件计时器，2 帧受漂移影响；随后固定脚本（停 `_frame_timer` 与 hover 动画、钉住相位）在基线 worktree 重跑 before、当前树重跑 after，15/15 相同。修正的是证据可复现性，未改判据或容差。
+  - QML 注释漂移：`quick/ScanPromptCard.qml`、`quick/DeviceDiscovery.qml` 仍写 `scan_card.paint_scan_card`/`wait_poses_at`，登记 D-013，F/H 同步。
+  - 长期证据位置：`ast_compare.py`/`render_hashes.py` 绑定本步基线与本步文件，属步骤内证据（与 B1～B4 同性质）；长期视觉基线仍在版本化的 `docs/qml-widget-baseline/phase-1-discovery/`。
+  - 清单核对模式中的 `_POINT_SIZE`/`_draw_pixmap` 为前序步骤遗留（D-012），非本步新增。
+- 判定：非阻断
+- 跨步债务：新增 open 2 条（D-011、D-013）；本步负责的 open 清零 0/0。
+- 阻断解除条件：—
+- 剩余差异：
+  - `tools/manual_acceptance.py`、`tools/capture_discovery_interaction.py` 仍从宿主取 `WAIT_CYCLE_MS`/`_PARTICLE_PERIOD_MS`（同一对象，D-011，D7 收口）。
+  - 宿主类 docstring 与两处 QML 注释仍指向已迁出符号（D-013，F/H 同步）。
+  - 清单核对 grep 仍命中 B6 的 `_draw_pixmap` 与 B8 的 `_POINT_SIZE`，非本步范围（D-012）。
+- 证据位置：本行、`test_results/pg05/B5/ast.txt`、`ast_compare.py`、`keyframes/{before,after}.txt`、`keyframes/{before,after}/`、`keyframes/README.txt`、`ui.log`、`unittest.log`、`integration.log`、`imports.txt`、`quick-imports.txt`、`import-diff.txt`、`import_diff.py`、`reproof.txt`、`reproof.py`、`render_hashes.py`、`split_module.py`；审查复跑 `test_results/pg05/B5/review-{unittest.txt,ui.log,ast.txt,reproof.txt,baseline-render.txt,render.txt}` 与 `review_probe.py`。长期视觉基线：`docs/qml-widget-baseline/phase-1-discovery/`。
+
+### B6 · 迁出排布格位与卡片变形绘制
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`d9f25e760719889a3e3f31f8a45af06e5cb7cb77`（HEAD；审查范围为该提交到工作树）。开始前 `git status --porcelain -uall` 为空，执行与审查期间 HEAD 未变。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级；无头抓帧用 `QT_QPA_PLATFORM=offscreen`。
+- 实际修改文件：
+  - 新增 `presentation/qt/rack_paint.py`：把基线宿主的设计坐标段整段搬出（48 个常量：画布/托盘/九宫格/箭头/两侧卡片/功放三角/链路端点、配色、morph/格位文字/拖拽缩放、`_SLOT_PEN` 与其 dash 设置），以及 `_amplifier_font`、`_amplifier_text_rect`、`_elided`、`_rounded`、`paint_rack_tile`、`paint_rack_slot`、`paint_rack_tray_target`、`_lerp`、`_morph_image_fade`、`_morph_code_font`、`_morph_code_rect`、`_lerp_rect`、`_draw_pixmap`、`_cable_source`/`_cable_asset`、`RackCardEntry`；`_RackBoard.paint_power_morph` / `_RackBoard._paint_morph_code` 转成模块函数 `paint_power_morph` / `_paint_morph_code`。只导入 QtCore/QtGui、`instrument_card_model` 的卡片尺寸与 `theme`，不导入 QWidget、不导入宿主。新增公开别名 `lerp_rect`/`draw_pixmap`（与私有实现同一对象）。
+  - `presentation/qt/rack_overview_page.py`：只保留 `_RackBoard` 与 `RackOverviewPage` 交互宿主；从 `rack_paint` 导入迁出的常量/函数与 `RackCardEntry`（宿主自身使用的导入绑定，非再导出）；删除迁出定义；`__all__` 收敛为 `RackOverviewPage`；`_paint_power_morph` 保留为薄适配并改调模块函数；`entries_from_cards` 的 docstring 引用改指 `rack_paint.paint_power_morph`。
+  - `presentation/qt/quick/card_paint_types.py`：`RackCardEntry`、`paint_rack_tile/slot/tray_target`、`paint_power_morph`、`lerp_rect`、`draw_pixmap` 改从 `..rack_paint` 导入；`RackCardFlightPainted.paint()` 三处调用同步改用公开名，Quick 不再导入宿主或宿主私有符号。
+  - `presentation/qt/quick/theme.py`：仅把注释里的常量来源由 `rack_overview_page` 改为 `rack_paint`；“同值登记 + `tests/ui/test_quick_theme.py` 逐项比对”的既有模式与数值未变。
+  - `tests/ui/test_quick_theme.py`：两个 rack parity 用例的参照模块由 `rack_overview_page` 改为 `rack_paint`，用例名同步（断言、取值与用例数不变）。
+  - 新增 `tests/ui/test_rack_paint.py`：16 个直接用例（子进程导入闭包无 QtWidgets/无宿主、公开名同一对象与 `__all__`、`RackCardEntry` 冻结、Quick 绘制项取场景公开名且无 `_RackBoard`、格位/链路几何不变量、矩形与设备码字号/位置插值端点、码表淡出区间、tile/slot/tray 与 morph 的确定性绘制）。
+  - `tests/ui/test_rack_overview_page.py`、`tests/ui/test_quick_card_rows.py`：经复核无需改动，按计划保留。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_rack_paint tests.ui.test_rack_overview_page tests.ui.test_quick_card_rows -v` → 退出码 0，`Ran 34 tests ... OK`（16+15+3）；`& $python tools/run_tests.py --layer ui` → 退出码 0，编译检查、依赖锁与仓库门禁全过，`Ran 1808 tests ... OK`；补充 `& $python tools/run_tests.py --layer integration` → 退出码 0，28 个接线模块 `OK`。
+  - 比对判定：`& $python test_results/pg05/B6/ast_compare.py` → 退出码 0，`moved=66 (constants=48 functions=15 classes=1 methods=2) stayed=4 failures=0`；67 行 `equal`，旧顶层定义 100% 分类；规范化只去掉顶层 import/docstring/位置，仅两个迁移静态方法去 `@staticmethod`，其余装饰器（含 `@dataclass(frozen=True)`）原样比较，两处类限定调用各改写 1 次。
+  - 比对判定（关键帧）：`& $python test_results/pg05/B6/render_hashes.py` 在改动前后各抓 14 帧（tray/partial/placed 静置、finish 淡出 50%、入场 0/20/50/80/95%、返回 100/50/10/0%、无驱放链路，均为真实 `render_card_front` 卡面）；`compare_frames.py` → `frames=14 diff=0 geometry_lines=23 equal=True`，格位几何矩形差为零。
+  - 清单核对：`git grep -n "from .*rack_overview_page import" -- presentation/qt/quick` 退出码 1、0 行；`git grep -nE "_RackBoard|_draw_pixmap|_lerp_rect" -- presentation/qt/quick` 同样 0 行（`quick-imports.txt`）；`_RackBoard` 在 Quick 与全仓均无独立导入路径（仅宿主定义与 H9a 退役清单）。
+- 反证：`reproof.py` 64 项全 `ok`：34 个迁移常量/函数在宿主与 `rack_paint` 是 `is` 同一对象；`_RackBoard.paint_power_morph`/`_paint_morph_code` 类属性 absent；`card_paint_types` 无 `_RackBoard`/`_draw_pixmap`/`_lerp_rect` 且三个入口与场景同一对象；12 个绘制/插值名在 `presentation` 下各只有一处定义（`_lerp_rect`/`_draw_pixmap` 另有 `power_card_morph` 的既有并行链，D-019）；宿主零绘制函数定义。审查者另以 `git show d9f25e7` 字节快照独立重画 14 帧，摘要与 `before.txt` 逐行一致并逐像素解码核对相同。失败模式复核：①tile/slot/tray/morph 全部在 `rack_paint`，Quick 零宿主导入；②设备码字体插值与矩形端点 AST equal，14 帧像素一致。
+- 未授权决定：
+  1. 新增公开别名 `lerp_rect`/`draw_pixmap`，宿主 `__all__` 收敛为 `RackOverviewPage`，`RackCardEntry` 仍以导入名在宿主可达（自身使用，非再导出）（D-017）。影响后续：H9b 引用清理不得把该导入名当再导出债。
+  2. 额外纯搬移 `_amplifier_font`/`_amplifier_text_rect`/`_cable_source`/`_cable_asset`/`_CABLE_ASSET` 及上述几何常量入 `rack_paint`（计划策略只点名 tile/slot/tray、矩形插值与 morph 链）（D-020）。影响后续：B7 引用面。
+  3. 宿主 `_paint_power_morph` 保留为薄适配方法（既有测试对其打桩），仅改调用目标为模块函数。影响后续：无，属宿主编排，不是第二份绘制。
+  4. 宿主 docstring 与 `quick/theme.py` 注释改指 `rack_paint`（D-018）。影响后续：无。
+- 计划澄清/范围偏差：
+  - 范围偏差：范围外 `tests/ui/test_quick_theme.py` 为直接消费者的机械改指（D-016）；断言、取值与用例数不变。
+  - 既有事实登记：`power_card_morph.py` 自带 `_lerp_rect`/`_draw_pixmap`，B6 之前即存在，本步未合并（D-019，B7）。
+  - 文档漂移：`quick/RackOverview.qml`、`CableSpan.qml` 注释仍写常量来自 `rack_overview_page`（D-021，F/H 同步）。
+  - 证据方法更正：`ast_compare.py` 首版对全部迁移节点忽略装饰器、头部计数写错；审查登记 D-022 后收窄为只对两个静态方法去 `@staticmethod`、计数改由清单打印（48/15），复审确认可结。
+  - 执行记录缺项：审查时本文件尚无 B6 行（D-023）；本次已写入。
+  - 测试引用观察：`tests/ui/test_rack_overview_page.py` 仍从宿主导入 `RackCardEntry`（宿主自身使用的导入名可达），未改（D-024，H9a）。
+- 判定：非阻断
+- 跨步债务：新增 open 2 条（D-021、D-024）；本步负责的 open 清零 0/1（D-012 的 `_draw_pixmap` 已落实，余项留 B8/B9）。
+- 阻断解除条件：—
+- 剩余差异：
+  - `quick/RackOverview.qml:12/556/686`、`quick/CableSpan.qml:4` 注释仍指向 `rack_overview_page` 的常量/绘制名（D-021，F/H 同步）。
+  - `power_card_morph.py` 与 `rack_paint.py` 各有一份 `_lerp_rect`/`_draw_pixmap`（既有并行链，D-019，B7 统一/引用）。
+  - `tests/ui/test_rack_overview_page.py` 从宿主导入 `RackCardEntry`（D-024，H9a 删除页面时一并清理）。
+- 证据位置：本行、`test_results/pg05/B6/ast.txt`、`ast_compare.py`、`keyframes/{before,after}.txt`、`keyframes/{before,after}/`、`keyframes/{before,after}-geometry.txt`、`keyframes/README.txt`、`compare_frames.py`、`compare.txt`、`ui.log`、`unittest.log`、`integration.log`、`imports.txt`、`quick-imports.txt`、`reproof.txt`、`reproof.py`、`render_hashes.py`、`split_module.py`、`run_evidence.py`、`baseline/rack_overview_page.py`；审查复跑 `review-{unittest,ui,ast,compare,reproof}.log`、`review-frames-hash.log`、`review-baseline-render.log`、`review-baseline-diff.log`、`review-baseline-diff.py`、`review-ast-fix.log`。
+
+### B7 · 分离电源展开绘制与覆盖层
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`5c1d4b1435932d4fdfd2207dd7e970dedd2881b8`（HEAD；审查范围为该提交到工作树）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级；无头抓帧用 `QT_QPA_PLATFORM=offscreen`。
+- 实际修改文件：
+  - 新增 `presentation/qt/power_card_morph_scene.py`：按基线行段迁入 `_CANVAS`/`_SURFACE`/`_BORDER`/`_INK`/`_TEXT_INSET`、`PowerCardMorphItem`、`_rounded`/`_elided`/`_tile_opacity`/`_backdrop_opacity`/`_paint_tile`、`paint_power_card_morph`；只导入 QtCore/QtGui、`theme` 与 `rack_paint`，不导入 QWidget、不导入覆盖层宿主。按 D-019 不再自带 `_lerp_rect`/`_draw_pixmap`，改从 `rack_paint` 导入公开别名，`_lerp` 重复副本删除。
+  - `presentation/qt/power_card_morph.py`：只保留 `_MORPH_MS` 与 `PowerCardMorphOverlay` 宿主适配；从场景模块导入 `PowerCardMorphItem`/`paint_power_card_morph`，`paintEvent` 继续调用同一公共绘制；`__all__` 收敛为 `["PowerCardMorphOverlay"]`；模块文档改为“展开画法在场景模块，本模块只做宿主适配”。
+  - `presentation/qt/power_configuration_page.py`：`PowerCardMorphItem` 改从 `power_card_morph_scene` 导入，`PowerCardMorphOverlay` 仍从宿主显式导入。
+  - `presentation/qt/quick/card_paint_types.py`：`PowerCardMorphItem`/`paint_power_card_morph` 改从 `..power_card_morph_scene` 导入。
+  - 新增 `tests/ui/test_power_card_morph_scene.py`：11 个直接用例（子进程导入闭包、公开面、冻结数据类、与 `rack_paint` 的同一辅助对象、覆盖层/Quick 同一实现、格位/画布淡出与矩形插值、空条目与确定性绘制、终态等于卡片墙）。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_power_card_morph_scene -v` → 退出码 0，`Ran 11 tests ... OK`；`& $python tools/run_tests.py --layer ui` → 退出码 0，编译检查、依赖锁与仓库门禁全过，`Ran 1819 tests ... OK`；`& $python -m unittest tests.integration.test_quick_configuration_wizard -v` → 退出码 0，`Ran 14 tests ... OK`；补充 `& $python tools/run_tests.py --layer integration` → 退出码 0，28 个接线模块 `OK`。
+  - 比对判定（AST）：`& $python test_results/pg05/B7/ast_compare.py` → 退出码 0，`moved=12 stayed=2 unified=2 deleted_duplicates=1 failures=0`，25 行 `equal`；旧侧 18 个顶层名（含 `__all__`）全部分类，`PowerCardMorphOverlay` 9 个成员逐一 `equal`；`_lerp_rect`/`_draw_pixmap` 与 `rack_paint` 私有实现逐节点等价比对通过。审查者读取映射表与比较逻辑并独立复跑，结果一致。
+  - 比对判定（关键帧）：`render_hashes.py` 记录 9 个进度帧加 `hidden` 终态；`compare_frames.py` → `frames=10 geometry_lines=27 png=10 text_equal=True png_diff=0`。`before` 由同一脚本在基线提交的只读 worktree（仓库外）产出，审查者另以只读基线独立重放，47 行逐行相同。Widgets 返回路径为静态，无逆向帧；隐藏终态由 `hidden` 帧与既有 `finish_now` 语义覆盖。
+  - 清单核对：`git grep -n "from .*power_card_morph import" -- presentation` 仅剩 `power_configuration_page.py` 取 `PowerCardMorphOverlay`；`power_card_morph_scene` 的消费者为覆盖层、电源页与 Quick；`git grep -nE "_lerp_rect|_draw_pixmap" -- presentation/qt/quick` 为 0 行。
+- 反证：`reproof.py` 10/10 `ok`：覆盖层与 Quick 拿到的是场景的同一对象；场景 `_lerp_rect`/`_draw_pixmap` 与 `rack_paint` 是同一对象；宿主零绘制定义、零 `PowerCardMorphItem` 定义；全仓 `_lerp`/`_lerp_rect`/`_draw_pixmap` 各仅 `rack_paint.py` 一份定义；场景子进程闭包 `PySide6.QtWidgets=[]`，宿主与电源页均 `False`。失败模式复核：①场景与覆盖层无循环——场景零宿主导入，覆盖层单向导入场景；②终态帧与卡片墙逐像素一致，`finish_now` 只发一次 `finished` 的既有语义未改。
+- 未授权决定：
+  1. 宿主 `__all__` 收敛为 `["PowerCardMorphOverlay"]`；`PowerCardMorphItem`/`paint_power_card_morph` 仍作为覆盖层自身导入绑定可达，不对外导出（审查接受，D-026）。影响后续：H9b 退役覆盖层时一并清理绑定。
+  2. 按 D-019 删除 `_lerp` 重复副本并让 `_lerp_rect`/`_draw_pixmap` 引用 `rack_paint` 的公共别名（审查接受）。影响后续：无。
+- 计划澄清/范围偏差：
+  - 无范围偏差：声明 5 个文件 = 实际 5 个文件，`git status` 无越界。
+  - D-019 在 B6 已登记“B7 统一/引用”，本步按最小实现处理并清零；`paint_power_card_morph` 函数体逐节点不变，别名让内部调用名保持原样。
+  - 计划文本“复用 B2 卡面渲染”在既有实现中体现为条目携带 `render_power_card` 生成的位图；本步未新增卡面渲染路径，绘制仍只消费位图。
+  - 证据脚本 `render_hashes.py`/`ast_compare.py` 绑定本步基线与本步文件，属步骤内证据（与 B5/B6 同性质）；无新增长期视觉基线。
+- 判定：非阻断
+- 跨步债务：新增 open 1 条（D-026）；本步负责的 open 清零 0/0。
+- 阻断解除条件：—
+- 剩余差异：
+  - 宿主仍保留 `PowerCardMorphItem`/`paint_power_card_morph` 导入绑定供覆盖层使用（非对外导出；H9b 退役覆盖层时一并清理）。
+- 证据位置：本行、`test_results/pg05/B7/ast.txt`、`ast_compare.py`、`baseline/power_card_morph.py`、`keyframes/{before,after}.txt`、`keyframes/{before,after}/`、`compare_frames.py`、`compare.txt`、`ui.log`、`unittest.log`、`integration.log`、`integration-quick.log`、`imports.txt`、`reproof.txt`、`reproof.py`、`render_hashes.py`；审查复跑 `review-{unittest-scene,ui,integration,ast,reproof}.log`、`review-baseline-repro.py`/`.txt`、`review-after-repro.log`/`.txt`、`review-{before,after}-frames/`。
+
+### B8 · 迁出欢迎按钮绘制
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`5840cfa3ccdc99a8b0078ca0b053edf09e5bc277`（HEAD；审查范围为该提交到工作树）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级；无头绘制用 `QT_QPA_PLATFORM=offscreen`。
+- 实际修改文件：
+  - 新增 `presentation/qt/welcome_paint.py`：从基线 `welcome_page.py` 按原行段迁入 28 个尺寸/颜色令牌（`REFERENCE_SIZE` … `_ARROW_GLYPH`）、10 个绘制函数（`_mode_button_shadow_paths` … `_arrow_glyph`，含 `mode_button_size`/`mode_button_text_width`/`paint_mode_button`）；只导入 QtCore/QtGui 与 `theme` 的 `FONT_FAMILIES`/`TOKENS`，不导入 QtWidgets、不导入 `welcome_page`；`_PILL_FACE.setAlpha(236)` 与其赋值同段保留。
+  - `presentation/qt/welcome_page.py`：删除迁出定义，改从 `welcome_paint` 导入（含宿主自用的私有辅助）；只保留 `ModeChoiceButton`、`WelcomePage`、`apply_test_mode` 再导出，以及页面背景绘制 `_welcome_background`/`_MASK_STOPS`；`__all__` 仍为 `["ModeChoiceButton", "WelcomePage"]`。
+  - `presentation/qt/quick/mode_button_item.py`：`mode_button_size`/`paint_mode_button` 改从 `..welcome_paint` 导入，docstring 同步指向共享绘制模块。
+  - `presentation/qt/quick/theme.py`：19 个欢迎令牌改从 `..welcome_paint` 导入（数值与键名未变），模块 docstring 同步。
+  - `presentation/qt/quick/qml_types.py`：注册说明同步为 `welcome_paint.paint_mode_button`（纯文档）。
+  - `presentation/qt/quick/Welcome.qml`：一处注释由 `welcome_page.paint_mode_button` 改为 `welcome_paint.paint_mode_button`（纯文档，审查登记 D-033）。
+  - `tests/ui/test_welcome_page.py`、`tests/ui/test_quick_mode_button.py`：`SHADOW_MARGIN`/`mode_button_size`/`paint_mode_button` 的导入来源改指 `welcome_paint`，断言、容差与用例数不变。
+  - `tests/ui/test_quick_theme.py`：欢迎令牌比对目标由 `welcome_page` 改为 `welcome_paint`，22 行取值断言与用例数不变。
+  - 新增 `tests/ui/test_welcome_paint.py`：9 个直接用例（子进程导入闭包无 QtWidgets/无欢迎页宿主、公开面与宿主导入同一对象、尺寸公式与 `sizeHint` 逐像素一致、字宽随缩放、静止白胶囊/扫满强调色、确定性哈希、画笔状态还原、`_PILL_FACE` 半透明底）。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_welcome_paint tests.ui.test_welcome_page tests.ui.test_quick_mode_button -v` → 退出码 0，`Ran 17 tests ... OK`；`& $python tools/run_tests.py --layer ui` → 退出码 0，编译检查、依赖锁与仓库门禁全过，`Ran 1828 tests ... OK`（59.5s）；补充 `& $python tools/run_tests.py --layer integration` → 退出码 0，28 个接线模块 `OK`。
+  - 比对判定（AST）：`& $python test_results/pg05/B8/ast_compare.py` → 退出码 0，`moved=38 (constants=28 functions=10) stayed=4 failures=0`，39 行 `equal`；基线 43 个顶层名全部归类，宿主/绘制模块顶层集合精确相等；规范化只忽略顶层 import、模块/函数/类 docstring 与位置，无方法转模块函数。审查者读取映射表并独立复跑，结果一致。
+  - 比对判定（关键帧/几何）：`render_hashes.py` 在改动前后各抓 13 个按钮帧（scale 0.6/1.0/1.3/1.5 × sweep/foreground、按下、焦点）与 4 个页面尺寸下的 34 行几何/字号/整页抓图；两次 before 复跑一致（确定性）；`compare_frames.py before.txt after.txt` → `frames_before=13 frames_after=13 geometry_before=34 geometry_after=34 diff_lines=0 equal=True`。审查者另以 `git show 5840cfa3:...` 的基线文件独立重放，13 帧+33 行几何与 after 全等（`review-baseline-render.txt`）。
+  - 清单核对：`git grep --untracked -n "from .*welcome_page import" -- presentation/qt/quick` → 1（0 行）；剩余消费者仅 `main_window.py`（`WelcomePage`/`apply_test_mode`，再导出登记 H11）、两个保留测试的 `ModeChoiceButton`/`WelcomePage` 与 `apply_test_mode`、`tools/qml_widget_parity.py`（`WelcomePage`），以及新增测试对 `ModeChoiceButton` 的几何比对。`quick/theme.py` 与 `quick/mode_button_item.py` 全部改指 `welcome_paint`。
+- 反证：`reproof.py` 16/16 `ok`：`welcome_page.paint_mode_button`/`mode_button_size` 与 `welcome_paint` 及 `mode_button_item` 为同一对象；`paint_mode_button.__module__` 为 `welcome_paint`；宿主顶层无任何迁出符号定义；`welcome_paint` 子进程闭包 `PySide6.QtWidgets=[]`、`welcome_page=False`；Quick 按钮绘制项闭包 `welcome_page=False`；`mode_button_size` 在 1.0/0.6 仍为 217x88/143x67；`_PILL_FACE.alpha()==236`。失败模式复核：①尺寸公式同名同值，QML 未取到不同尺寸（关键帧与几何零差异）；②`welcome_page` 不再被 Quick 导入（闭包证据），QWidget 只在宿主侧出现（`quick/theme.py` 的 QtWidgets 来自既有 `action_button` 导入，属 B9 目标，非欢迎页宿主）。
+- 未授权决定：
+  1. `welcome_paint.__all__` 只列公开令牌与三个绘制入口；私有辅助不计入（宿主按 B5/B6 惯例以私有名导入）。审查接受。影响后续：无。
+  2. `welcome_page` 除声明的 `apply_test_mode` 外，仍以模块级导入绑定形式隐式再导出全部 38 个迁出名（外部零消费者，`reproof` 证实与 `welcome_paint` 同一对象）。登记 D-031，随 H7 删除宿主自然清零（台账行 1145），若 H7 保留宿主则按 H11 收口。
+  3. `ModeChoiceButton._text_width`/`_sweep_circle` 为既有空壳委托（基线即无调用方），保留以满足成员集 AST 相等，非本步引入。审查接受。影响后续：无。
+  4. 页面背景绘制 `_welcome_background`/`_MASK_STOPS` 留在宿主（见计划澄清 #1）。审查接受。影响后续：无。
+- 计划澄清/范围偏差：
+  - 计划澄清 #1：`welcome_page.py` “只保留 `ModeChoiceButton`、`WelcomePage` 与 `apply_test_mode` 再导出”按保守原则解释为“迁出尺寸令牌 + 按钮几何 + 绘制”；页面背景属于宿主自有绘制，留在宿主，全库仅此一份，未新增第二套实现（与 B5～B7 宿主保留自有 token 一致）。
+  - 计划澄清 #2：`apply_test_mode` 维持基线形态（模块级导入再导出、未入 `__all__`），与计划文本及再导出登记（H11）一致；`welcome_page.__all__` 原本不含迁出符号，故未改。
+  - 范围偏差 #3：`tests/ui/test_quick_theme.py` 不在「修改范围」也未列入「保留」清单，但它是迁出令牌的直接消费者，仅把 22 行比对目标改指 `welcome_paint`（断言/容差/用例数不变）。审查判为非阻断（D-032）。
+  - 范围偏差 #4：`presentation/qt/quick/Welcome.qml` 仅修正一处注释指向（纯文档，D-033）。
+  - 证据方法 #5：`keyframes/README.txt` 初稿把 before 记作“基线提交渲染”，实为改动前工作树（宿主路径与基线同类）；已修正措辞，审查者的基线独立重放补强为证据（D-027）。`quick-closure.txt` 初稿三行无标签且与 `reproof` 口径混淆，已按模块分别重生成（D-028）。证据脚本绑定本步基线与本步文件，属步骤内证据（与 B5～B7 同性质）；长期视觉基线仍在版本化的 `docs/qml-widget-baseline/phase-1-welcome/`。
+- 判定：非阻断
+- 跨步债务：新增 open 1 条（D-031）；本步负责的 open 清零 0/1（D-012 的欢迎绘制部分已落实，余项留 B9）。
+- 阻断解除条件：—
+- 剩余差异：
+  - `welcome_page` 以导入绑定隐式再导出 38 个迁出名（外部零消费者，D-031；随 H7 宿主退役清零）。
+  - `quick/theme.py` 的 `PySide6.QtWidgets` 闭包来自既有 `action_button` 常量导入，属 B9 范围，本步未改。
+  - D-012 的 B8 部分（欢迎绘制定义迁出）已履行；`_POINT_SIZE` 残余归 B9（D-030）。
+- 证据位置：本行、`test_results/pg05/B8/ast.txt`、`ast_compare.py`、`baseline/welcome_page.py`、`keyframes/{before,after,before-run2}.txt`、`keyframes/{before,after}/`、`keyframes/compare.txt`、`keyframes/README.txt`、`render_hashes.py`、`compare_frames.py`、`ui.log`、`unittest.log`、`unittest-required.log`、`integration.log`、`imports.txt`、`quick-closure.txt`、`reproof.txt`、`reproof.py`、`split_welcome_page.py`；审查复跑 `review-{ast,unittest,ui,reproof}.txt/.log`、`review_baseline_render.py`/`review-baseline-render.txt`、`b5-criterion-grep.txt`。
+
+### B9 · 迁出动作按钮公共参数
+
+- 步骤类别：纯搬移 / 重命名。
+- 基线 commit：`8b85623c26de65f3717edbd6bb51968811c68a9b`（HEAD；审查范围为该提交到工作树）。
+- 项目契约与运行时：按根 `AGENTS.md` 与 `.env` 的 `AUTO_TEST_PYTHON=D:\Anaconda\envs\Auto_test\python.exe`，实测 Python 3.11.18；依赖按 `requirements.lock.txt`，未安装或升级；无头绘制用 `QT_QPA_PLATFORM=offscreen`。
+- 实际修改文件：
+  - 新增 `presentation/qt/action_button_style.py`：从基线 `action_button.py` 按原行段迁入 11 个几何/动效常量（`PILL_HEIGHT` … `LIFT_DURATION`、`POINT_SIZE`）与 3 个辅助（`activation_curve`、`mix`、`with_alpha`）；只导入 `PySide6.QtCore`（`QEasingCurve`/`QPointF`）与 `PySide6.QtGui.QColor`，不导入 QtWidgets、不导入 `action_button`、不导入 `theme`；新增公开面 `__all__`（14 项）。
+  - `presentation/qt/action_button.py`：删除全部迁出常量与辅助，改为从 `action_button_style` 导入；4 处调用名同步（`_POINT_SIZE`→`POINT_SIZE`、`_activation_curve()`→`activation_curve()`、`_mix`→`mix`、`_with_alpha`→`with_alpha`）；`__all__` 与两个类的成员逐语句未变；顶层只剩 `AnimatedActionButton`、`OutlineActionButton`。
+  - `presentation/qt/quick/action_pill_item.py`：常量与辅助改从 `..action_button_style` 导入并改用公开名；docstring 补一句数值来源。
+  - `presentation/qt/quick/theme.py`：删去 6 条 `_ACTION_*` 私有别名导入，改为模块式 `from .. import action_button_style`，6 个主题键按属性取值（数值与键名未变）；模块 docstring 改指 `action_button_style`。
+  - 新增 `tests/ui/test_action_button_style.py`：10 个直接用例（子进程导入闭包无 QtWidgets/无宿主、宿主与 Quick 导入同一对象、公开面无私有名、主题 6 键同源、`mix` 通道混合与裁剪、`with_alpha` 透明度裁剪且不改入参、缓动曲线为参考 ease-out、按钮 `sizeHint` 仍按共用常量、QML 绘制项同一字号）。
+  - `tests/ui/test_action_button.py`、`tests/ui/test_quick_theme.py`：仅把常量/模块导入目标由 `action_button` 改为 `action_button_style`，断言、容差与用例数不变。
+  - `tests/ui/test_quick_action_pill.py`：经复核无需改动，保持原样。
+- 判据与结果：
+  - 命令判定：`& $python -m unittest tests.ui.test_action_button_style tests.ui.test_action_button tests.ui.test_quick_action_pill -v` → 退出码 0，`Ran 15 tests ... OK`；`& $python tools/run_tests.py --layer ui` → 退出码 0，编译检查、依赖锁与仓库门禁全过，`Ran 1838 tests ... OK`（59.7s）；补充 `& $python tools/run_tests.py --layer integration` → 退出码 0，接线模块全部 `OK`。
+  - 比对判定（AST）：`& $python test_results/pg05/B9/ast_compare.py` → 退出码 0，`baseline=8b85623 moved=14 (constants=11 functions=3) stayed=2`，17 项 `equal`（含 2 个类的成员 23/13 项），`failures=0`；基线 17 个顶层名全部归类；规范化只忽略顶层 import、docstring 与位置，另把新侧 `POINT_SIZE`/`activation_curve`/`mix`/`with_alpha` 还原成旧名比较；审查者读取映射并独立复跑，`baseline/action_button.py` 与 `git show 8b85623:` 逐字节一致。
+  - 比对判定（渲染）：`render_hashes.py` 抓 10 种状态（普通可用/禁用、描边可用/禁用、悬停、半程填充+悬停、按下、焦点）× DPR 1/2 = 20 帧；改动前 `hashes/before.txt` 与 `hashes/before-run2.txt` 逐行相同（确定性）；`compare_frames.py` → `frames_before=20 frames_after=20 diff_lines=0 equal=True`；另以 `render_hashes.py --baseline` 从基线文件重放生成 `before-baseline.txt`，与 `before.txt` 逐行一致，证明执行前产物确为基线实现。
+  - 清单核对：`git grep -n "from .*action_button import" -- presentation/qt/quick` → 退出码 1、0 行（`quick-imports.txt`）；`git grep -nE "\b_POINT_SIZE\b|\b_mix\b|\b_with_alpha\b|\b_activation_curve\b" -- presentation/qt/quick` → 0 行；其余消费者见 `imports.txt`（Widgets 页面只取两个按钮类，测试分别取类或样式模块）。
+- 反证：`reproof.py` 17/17 `ok`：动作按钮 11 常量只在 `action_button_style.py` 顶层定义，宿主顶层无常量赋值，Quick 绘制面孔零定义；`action_button`/`action_pill_item` 与样式模块的 11 个令牌、`mix`/`with_alpha`/`activation_curve` 为同一对象且 `__module__` 为样式模块；样式模块子进程闭包 `PySide6.QtWidgets=[]`、`action_button=False`；`quick/theme` 闭包无 `action_button`；`mix` 28 组、`with_alpha` 35 组输入与基线逐值一致（含钳制与透明通道），缓动 7 个进度点一致，两个按钮 4 个文案的 `sizeHint` 与基线相同。失败模式复核：①私有辅助改名后混合结果不变（逐值比对 + 20 帧哈希零差异）；②`action_button.py` 不再进入 Quick 导入（grep 与闭包双证）。
+- 未授权决定：
+  1. 样式模块新增 `__all__`（14 项公开面），私有名不再存在；AST 脚本把它声明为唯一允许的新侧顶层定义。审查接受。影响后续：无。
+  2. `quick/theme.py` 用模块式导入而非逐名导入：欢迎按钮与动作按钮各有同名 `PILL_HEIGHT`/`FILL_DURATION`，逐名导入会与 `welcome_paint` 冲突，而计划又要求去掉 `_ACTION_*` 别名；模块属性取值同时满足两者。审查接受。影响后续：无。
+  3. 计划文本「宿主只保留两类」按严格解释执行，`_activation_curve` 一并迁出并公开为 `activation_curve`；缓动曲线逐点与基线一致。审查接受。影响后续：无。
+  4. 新测试用 `sys.executable` 起子进程做闭包探针（与 B5～B8 既有用例同法）。审查接受。影响后续：无。
+- 计划澄清/范围偏差：
+  - 计划澄清 #1：技术决定「`action_button.py` 只保留 `AnimatedActionButton`、`OutlineActionButton`」与执行策略「动效常量与共用辅助」并读，`_activation_curve`（缓动辅助）亦迁出并公开；宿主不再有模块级函数。
+  - 计划澄清 #2：改名清单 `_POINT_SIZE`→`POINT_SIZE`、`_mix`→`mix`、`_with_alpha`→`with_alpha`、`_activation_curve`→`activation_curve`；函数体/取值逐语句未变（AST 还原名后全等）。
+  - 范围偏差 #3：`tests/ui/test_quick_theme.py` 不在「修改范围」也未列入保留清单，仅把动作令牌比对目标改指 `action_button_style`（1 行导入 + 6 行断言），断言/容差/用例数不变；审查判为非阻断（D-036）。
+  - 范围偏差 #4：保留测试 `tests/ui/test_action_button.py` 的 3 处常量导入改指 `action_button_style`（D-037）。
+  - 文档 #5：`quick/action_pill_item.py`、`quick/theme.py` 的 docstring 同步指向样式模块；QML 注释（`ActionPill.qml:5`、`DeviceDiscovery.qml:23`）未改，登记 D-041。
+  - 证据方法 #6：PowerShell `*>` 重定向先落 UTF-16，日志统一转为 UTF-8（内容未改）；`hashes/before.txt` 同样转码，另由 `render_hashes.py --baseline` 的基线重放证明取值。审查指出 `reproof.txt` 中文标签因二次解码乱码、`integration.log` 仍 UTF-16（D-043），已以 `--out` 直写 UTF-8 重新生成 reproof、并把 integration.log 转 UTF-8。
+  - 观察 #7：`welcome_paint.py` 自带同名 `PILL_HEIGHT`/`FILL_DURATION`/`_with_alpha`（B8 欢迎按钮令牌，与动作按钮不同源），本步未扩大范围（D-040）；`quick/theme.py` 的 `PySide6.QtWidgets` 闭包在本步后仍非空，逐模块复核来源为既有 `scan_card` 宿主，D-028 原文「来自 action_button」归属有误，已在 D-039 更正。
+- 判定：非阻断
+- 跨步债务：新增 open 2 条（D-034、D-041）；本步负责的 open 清零 2/2（D-012、D-030）。
+- 阻断解除条件：—
+- 剩余差异：
+  - 宿主仍以导入绑定形式隐式可达 11 个常量与 3 个辅助（外部零消费者；测试已改指样式模块），随 H9b/H11 退役清零（D-034）。
+  - `quick/theme.py` 的 `PySide6.QtWidgets` 闭包仍经 `scan_card` 宿主带入（既有，属 F/H 注释与宿主退役范围），动作按钮来源已清零（D-039）。
+  - `welcome_paint` 的同名欢迎按钮令牌不合并（D-040）；QML 注释仍写 `action_button`（D-041）。
+  - D-012/D-030 的 `_POINT_SIZE` 残余已在本步清零（D-044）。
+- 证据位置：本行、`test_results/pg05/B9/ast.txt`、`ast_compare.py`、`baseline/action_button.py`、`hashes/{before,before-run2,before-baseline,after,compare}.txt`、`render_hashes.py`、`compare_frames.py`、`ui.log`、`unittest.log`、`integration.log`、`imports.txt`、`quick-imports.txt`、`residue.txt`、`reproof.txt`、`reproof.py`；审查复跑 `review-{unittest,ui}.log`、`review-ast.txt`、`review-hashes-{baseline,after}.txt`。
+

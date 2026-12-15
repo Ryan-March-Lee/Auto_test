@@ -90,6 +90,29 @@ class TestRunnerPlanTests(unittest.TestCase):
         self.assertIn("tests/ui", plan[3].arguments)
         self._assert_integration_coverage(plan[4:])
 
+    def test_integration_layer_can_select_only_affected_modules(self):
+        first = "tests.integration.device_discovery.test_discovery_phase"
+        second = "tests.integration.test_main_window_flow"
+        plan = build_plan(layer="integration", integration_modules=(second, first, first))
+        self.assertEqual(plan[:4], build_plan(layer="ui"))
+        self.assertCountEqual([step.arguments for step in plan[4:]], [
+            ("-m", "unittest", first, "-v"), ("-m", "unittest", second, "-v"),
+        ])
+
+    def test_module_selection_cannot_skip_gates_or_narrow_offline(self):
+        selected = ("tests.integration.test_main_window_flow",)
+        for options in ({}, {"layer": "ui"}, {"layer": "integration", "parallel": True},
+                        {"layer": "integration", "unittest_arguments": ("-V",)}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                build_plan(integration_modules=selected, **options)
+        four = [step.arguments[2] for step in build_plan(layer="integration")[4:8]]
+        with self.assertRaises(ValueError):
+            build_plan(layer="integration", integration_modules=four)
+
+    def test_integration_layer_rejects_unknown_selected_modules(self):
+        with self.assertRaisesRegex(ValueError, "未知接线测试模块"):
+            build_plan(layer="integration", integration_modules=("tests.integration.missing",))
+
     def test_parallel_plan_excludes_hardware_qt_flow_and_global_scan(self):
         plan = build_plan(parallel=True, workers=2)
         self.assertEqual(_labels(plan)[2:4], ["并行离线测试", "串行补跑"])
@@ -123,6 +146,7 @@ class TestRunnerInterpreterTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         for layer in LAYERS:
             self.assertIn(layer, completed.stdout)
+        self.assertIn("--integration-module", completed.stdout)
 
 
 if __name__ == "__main__":

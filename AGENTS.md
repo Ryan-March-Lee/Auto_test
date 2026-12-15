@@ -31,12 +31,14 @@ The runner resolves the interpreter from `.env`, puts the Conda runtime director
 | Change surface | Command | What runs |
 | --- | --- | --- |
 | Only `presentation/qt` (widgets, layout, theme, page interaction) and no DTO/port signature change | `tools/run_tests.py --layer ui` | `tests/ui` (pure presentation) + all repository gates, ~45 s |
-| `presentation` plus real wiring (new page bound to application services) | `tools/run_tests.py --layer integration` | `tests/ui` + `tests/integration` (real windows/pages with real backend) + gates, ~85 s |
+| `presentation` plus real wiring, 1–3 known affected modules in a staged refactor | `tools/run_tests.py --layer integration --integration-module tests.integration.test_main_window_flow` (repeat flag per module) | gates + UI + selected modules in separate processes |
+| Broad wiring changes, wiring outside a staged refactor, or stage exit | `tools/run_tests.py --layer integration` | gates + UI + every integration module |
 | `application`, `domain`, `infrastructure`, `instrument`, `app`, `launcher.py`, `tools/` | `tools/run_tests.py` (full offline) | ~150 s |
 | Dependencies, release, or anything before handing off | full suite + `launcher.py --check` + `launcher.py --validate-config` | — |
 
 Rules:
 
+- For staged refactors record the changed call path, affected modules (or none), and the named full integration exit. If the same revision already passed the full offline suite, use its integrated coverage once. Keep required negative cases and independent review; verify complete matching gate logs per 公共规则 §六. For PG-05 start with `tools/pg05_ledger.py context <step>` and `docs/pg05/README.md`.
 - A pure UI task must **not** run the full suite; `tools/run_tests.py --layer ui` is the expected verification.
 - Every scope still runs the repository gates (`tests/test_architecture_dependencies.py`, `test_presentation_boundaries.py`, `test_exception_taxonomy.py`, `test_static_quality_gate.py`, `test_runtime_dependency_contract.py`); `--layer ui`/`integration` run them before their tests, and `tests/test_test_runner_contract.py` keeps that order.
 - `tests/ui` may import only `presentation`, `application` DTO/ports and Qt; importing `app`/`infrastructure`/hardware fails `test_presentation_boundaries`. Real-backend UI scenarios belong in `tests/integration`.

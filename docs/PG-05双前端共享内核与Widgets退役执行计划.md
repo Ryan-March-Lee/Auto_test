@@ -2,6 +2,8 @@
 
 编制日期为 2026-12-11。当前状态为执行中，未勾选的复选框均表示后续工作。
 
+2026-12-15 起按[单步执行约定](pg05/README.md)与[提速说明书 v2](重构执行单步提速-需求说明书.md)执行。先用 `& $python tools/pg05_ledger.py context F5`（替换编号）取本步、阶段摘要与全局未结，核对全局 `stats --compact`。复选框补编号供统计，勾选状态不变。B1～F4 为历史记录。
+
 2026-12-13 D7 执行前范围修订（落实执行记录 D-060）：D7「修改范围」补入 D0 基线 6 条违规边的源模块、其直接消费者与两个新增纯模块；仅扩大 D7 授权落点，不改步骤不变量、验收条件或依赖顺序。
 
 2026-12-12 审查修订：补充 AST 比对的定义映射完整性与内部导入处理规则；审查预算按语义定点、人工、机械批次复核、证据签收分别计数，H 批次由“定点”改登记为“机械复核”，自检与批次表统一为语义定点 8、人工 3、机械批次复核 5、证据签收 3。既有步骤、验收条件与阶段依赖不变。
@@ -24,13 +26,13 @@
 
 ## Steps
 
-- [ ] 阶段 B，拆分卡片模型、绘制和动画内核。
-- [ ] 阶段 C，拆分发现 worker 与发现流程。
-- [ ] 阶段 D，解除独立 QML 对混合宿主的依赖。
-- [ ] 阶段 E，收敛双端测量页面会话。
-- [ ] 阶段 F，完成逐页视觉与交互签收。
-- [ ] 阶段 G，完成 Mock 路径、默认入口切换与观察。
-- [ ] 阶段 H，逐批退役 Widgets 视图和混合装配。
+- [ ] **B-exit** 阶段 B，拆分卡片模型、绘制和动画内核。
+- [ ] **C-exit** 阶段 C，拆分发现 worker 与发现流程。
+- [ ] **D-exit** 阶段 D，解除独立 QML 对混合宿主的依赖。
+- [ ] **E-exit** 阶段 E，收敛双端测量页面会话。
+- [ ] **F-exit** 阶段 F，完成逐页视觉与交互签收。
+- [ ] **G-exit** 阶段 G，完成 Mock 路径、默认入口切换与观察。
+- [ ] **H-exit** 阶段 H，逐批退役 Widgets 视图和混合装配。
 
 ## 执行约定与技术边界
 
@@ -43,7 +45,7 @@
 - 「修改范围」是默认允许修改的集合与预期热点，不是必须逐文件产生 diff 的清单。范围内文件经复核无需改动时保持不变；直接消费者为接入本步产物所需的机械导入路径调整，可记录为范围偏差后纳入本步，但不得夹带无关修复或语义变化。
 - 长期计划允许出现轻微文本冲突。执行者应按「保持本步不变量、最小范围、行为不变、门禁不降低、不新增长期兼容债」的保守原则解释并继续，把冲突与选择写入执行记录的「计划澄清/范围偏差」。只有改变步骤不变量、公开契约、依赖顺序、测试范围/容差、兼容策略或不可逆行为时，才升级为需人工裁决。
 - 每步的审查判据在本步提交前执行完毕，不推迟到批次或阶段末。批次审查只复核跨步骤集成、遗漏迁移、重复实现、兼容层清理与阶段出口证据。
-- 计划文档只承载计划与修订。每次执行的事实、证据、偏差写入 `docs/PG-05双前端共享内核与Widgets退役执行计划-执行记录.md`（按本地私有提示词 `.opencode/prompt/执行记录模板.md` 新建，只追加；`.opencode/prompt/` 不入库）。计划步骤的勾选以执行记录中的「判定：通过 / 非阻断」为依据。
+- 计划文档只承载计划与修订。步骤判定与剩余事项追加至 `docs/pg05/ledger/<阶段>.md`，偏差和待核实集中写入[主台账](PG-05双前端共享内核与Widgets退役执行计划-执行记录.md)。计划步骤的勾选以执行记录中的「通过 / 非阻断」为依据。
 
 ### 共享模块的落点
 
@@ -64,15 +66,15 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 ```
 
 - 文档更新只核对链接、步骤依赖和事实。纯 `presentation/qt` 改动且无 DTO/端口变化，运行 `& $python tools/run_tests.py --layer ui`。
-- 涉及真实窗口装配、跨页交接、生产入口依赖探针或真实后端接线，运行 `& $python tools/run_tests.py --layer integration`。
+- 真实装配、跨页交接或接线改动按[模块表](pg05/README.md)复核调用链后运行 `& $python tools/run_tests.py --layer integration --integration-module tests.integration.<模块>`，每模块重复一次选项；超过 3 个模块跑整层。F/G/H 出口均须完整 integration；同版全量已覆盖则引用原日志。
 - 涉及 launcher、app、application、domain、infrastructure、tools 或 DTO/端口契约，运行 `& $python tools/run_tests.py` 全量离线套件。
 - QML 修改还须通过锁定环境的 `qmllint --max-warnings 0`（`& $python -m unittest tests.test_qml_release_gate -v` 内的门禁）与 QML 发布加载门禁。入口切换和最终交付运行全量离线套件及 `& $python launcher.py --check`、`& $python launcher.py --validate-config`。
 - Qt 测试沿用仓库清理协议，接线模块由 runner 分进程执行。视觉采集使用同条件生产入口，证据遵循现有归档策略，记录源提交、工作树状态、环境、哈希与复现方法。
-- 定向用例使用 `& $python -m unittest tests.ui.<模块> -v` 或 `& $python -m unittest tests.integration.<模块> -v`，期望输出以 `OK` 结尾。分层命令不可用定向命令替代门禁。
+- 命令判定中点名的用例必须在所选范围内实际执行并 `OK`，完整日志可逐项核证时不再单跑。审查者独立验证不变量与反证，重复通用门禁按公共规则 §六 核证，缺证、变更或明确要求复跑时复跑。
 
 ### 纯搬移步骤的比对与门禁
 
-- 阶段 A～D 为纯抽取，不得借拆分改变业务规则、静态画面或交互顺序。阶段 A 已完成后，本节约束继续完整适用于 B～D 的纯搬移步骤。纯搬移步骤使用 **AST 等价比对**：执行时在证据目录生成只读脚本 `<证据目录>/ast_compare.py`，读取 `git show <基线提交>:<原文件>` 与迁移后模块，`ast.parse` 后按公开接口映射表把旧定义名映射到新名或保留位置，逐定义比较 `ast.dump(node, annotate_fields=False, include_attributes=False)` 的 SHA-256。脚本必须断言旧侧全部相关顶层定义均已分类为迁移/保留/明确删除，新侧没有未映射的新增、删除或改名；未分类项、`diff` 或 `missing` 均使退出码非零。规范化只忽略明确允许的顶层导入、注释、格式和位置；函数/方法内部导入不得静默忽略，若忽略须另有运行时导入闭包或行为判据。导入调整另做导入图 diff，审查者读取映射表与比较逻辑并独立复跑，不能只接受 `failures=0` 汇总。长期依赖的脚本、配置和基线清单位于版本化位置；本地证据脚本可以是该版本化脚本的只读副本。纯搬移一旦需要修改函数体，改为「实现替换」并补充行为用例或基线。
+- 阶段 A～D 为纯抽取，不得借拆分改变业务规则、静态画面或交互顺序。历史证据按原记录查阅。新步骤用 `& $python tools/pg05_evidence.py docs/pg05/evidence/<编号>.json` 复跑。纯搬移须覆盖源、目标模块全部顶层定义（迁移、保留、说明理由的删除），逐项比对 AST SHA-256，未映射、缺失或差异均失败。仅规范化声明名、顶层导入、模块说明、注释、位置和格式；内部导入、装饰器与函数体必须保留。审查者独立核对清单覆盖、导入差异与反证并复跑专项判据；修改函数体须改按实现替换并补行为用例或基线。
 - 绘制类纯搬移另加 **固定数据与固定 DPR 渲染哈希**：执行前在证据目录记录受影响函数（如 `render_power_card`、场景关键帧）的 QImage SHA-256，执行后同测试同数据必须一致。字体与抗锯齿边缘差异允许单独列出，但布局像素不得变。
 - 迁出的模型、状态与绘制函数增加直接单元测试，覆盖纯函数入口和关键几何/帧计算。现有页面 UI 测试与后续 F 阶段视觉签收不能替代这些直接测试。
 - 每个 D 步骤完成后运行 D0 门禁。新增从独立路径指向 QWidget、QQuickWidget、QuickHost 或页面装配的模块级导入边必须失败；函数内惰性导入只在独立路径实际调用时判定，并在 D0 建立时登记调用条件。
@@ -104,7 +106,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### B1 迁出电源卡数据与常量
 
-- [x] 完成。预计半天。依赖 A5。
+- [x] **B1** 完成。预计半天。依赖 A5。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/power_card.py`、`presentation/qt/power_card_model.py`、`presentation/qt/quick/power_form.py`、`presentation/qt/quick/power_edit_session.py`、`presentation/qt/quick/theme.py`、`presentation/qt/quick/card_paint_types.py`；新增 `tests/ui/test_power_card_model.py` 直接用例。`quick/power_edit_session.py` 若经复核无需改动可保持不变。
 - **执行策略**为将 `PowerChannelData`、`PowerSupplyCardData`、`CHANNEL_NAMES`、`CHANNEL_MODES`、`CHANNEL_MODE_LABELS`、`VALUE_KINDS`、`PROTECTION_KINDS`、`POWER_CARD_WIDTH`、`POWER_CARD_HEIGHT`、`POWER_CARD_RADIUS` 迁到 `power_card_model.py`，一次性迁移上述已知消费者；`POWER_CARD_SIZE` 是 `QSize` 实例，继续留在 `power_card.py`，避免破坏 `power_card_model.py` 的 Qt-free 门禁。`power_card.py` 保留 `PowerSupplyCard` 及其子控件，以及明确留给 B2 的布局与绘制代码。A5 已迁的 `VALUE_LIMITS`/`VALUE_DECIMALS` 不重复迁移。
@@ -118,7 +120,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### B2 迁出电源卡布局与绘制
 
-- [x] 完成。预计一天。依赖 B1。
+- [x] **B2** 完成。预计一天。依赖 B1。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/power_card.py`、新增 `presentation/qt/power_card_paint.py`、`presentation/qt/quick/card_paint_types.py`、`presentation/qt/quick/theme.py`、`presentation/qt/power_card_morph.py`；新增 `tests/ui/test_power_card_paint.py`，保留 `tests/ui/test_power_card.py`。
 - **执行策略**为将布局值对象、`power_card_layout()`、`render_power_card()` 及所需绘制函数迁到 `power_card_paint.py`，Widgets 与 Quick 同时改用公共绘制；`power_card.py` 只保留 QWidget 控件与输入适配。
@@ -132,7 +134,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### B3 迁出仪器卡片模型、图片与几何
 
-- [x] 完成。预计一天。
+- [x] **B3** 完成。预计一天。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/device_cards.py`、`presentation/qt/card_assets.py`、新增 `presentation/qt/instrument_card_model.py`、`presentation/qt/quick/discovery_session.py`、`presentation/qt/quick/rack.py`、`presentation/qt/quick/card_paint_types.py`、`presentation/qt/quick/theme.py`；新增 `tests/ui/test_instrument_card_model.py`。
 - **执行策略**为将 `InstrumentCardData`、`CardRowPlan`、行计划函数、`device_code`、图片缓存与几何函数迁到 `instrument_card_model.py`，迁移卡片与资产消费者；Widgets 的 `InstrumentImage`、`InstrumentCard`、`_ElidedLabel` 留在 `device_cards.py`。
@@ -146,7 +148,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### B4 迁出发牌与收牌场景
 
-- [x] 完成。预计一天。依赖 B3。
+- [x] **B4** 完成。预计一天。依赖 B3。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/card_deal_animation.py`、新增 `presentation/qt/card_deal_scene.py`、`presentation/qt/quick/card_paint_types.py`、`presentation/qt/quick/theme.py`；新增 `tests/ui/test_card_deal_scene.py`，保留 `tests/ui/test_card_deal_animation.py`、`tests/ui/test_card_deal_frames.py`。
 - **执行策略**为将 `CardDealItem`、`DealScene` 和发牌、翻牌、收牌时间轴迁到 `card_deal_scene.py`，两个宿主共用场景；`card_deal_animation.py` 只保留 `CardDealAnimation` QWidget 宿主。
@@ -160,7 +162,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### B5 迁出扫描卡面与等待时间轴
 
-- [x] 完成。预计一天。依赖 B4 的 `quick/card_paint_types.py` 合并顺序。
+- [x] **B5** 完成。预计一天。依赖 B4 的 `quick/card_paint_types.py` 合并顺序。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/scan_card.py`、新增 `presentation/qt/scan_card_scene.py`、`presentation/qt/quick/card_paint_types.py`、`presentation/qt/quick/theme.py`、`presentation/qt/quick/discovery_session.py`；新增 `tests/ui/test_scan_card_scene.py`，保留 `tests/ui/test_scan_card.py`、`tests/ui/test_quick_wait_deck.py`。
 - **执行策略**为将等待周期、位姿、卡面、halo 与 sprite 绘制迁到 `scan_card_scene.py`，公开实际被跨模块消费的函数；`scan_card.py` 只保留 `ScanPromptCard`、`ScanWaitStack`、`_CardBackdrop` 等宿主。
@@ -174,7 +176,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### B6 迁出排布格位与卡片变形绘制
 
-- [x] 完成。预计一天。依赖 B5 的 `quick/card_paint_types.py` 合并顺序。
+- [x] **B6** 完成。预计一天。依赖 B5 的 `quick/card_paint_types.py` 合并顺序。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/rack_overview_page.py`、新增 `presentation/qt/rack_paint.py`、`presentation/qt/quick/card_paint_types.py`、`presentation/qt/quick/theme.py`；新增 `tests/ui/test_rack_paint.py`，保留 `tests/ui/test_rack_overview_page.py`、`tests/ui/test_quick_card_rows.py`。
 - **执行策略**为迁出 `RackCardEntry`、tile/slot/tray 绘制、矩形插值及完整 `paint_power_morph()` 调用链到 `rack_paint.py`；`rack_overview_page.py` 只保留 `_RackBoard` 与 `RackOverviewPage` 的交互宿主。
@@ -188,7 +190,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### B7 分离电源展开绘制与覆盖层
 
-- [x] 完成。预计一天。依赖 B2、B6。
+- [x] **B7** 完成。预计一天。依赖 B2、B6。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/power_card_morph.py`、新增 `presentation/qt/power_card_morph_scene.py`、`presentation/qt/power_configuration_page.py`、`presentation/qt/quick/card_paint_types.py`；新增 `tests/ui/test_power_card_morph_scene.py`。
 - **执行策略**为将 `PowerCardMorphItem` 和 `paint_power_card_morph()` 迁到 `power_card_morph_scene.py`，保留 `PowerCardMorphOverlay` QWidget 覆盖层对公共绘制的适配；Widgets 页面继续显式引用覆盖层。
@@ -202,7 +204,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### B8 迁出欢迎按钮绘制
 
-- [x] 完成。预计半天。依赖 B4 的 `quick/theme.py` 合并顺序。
+- [x] **B8** 完成。预计半天。依赖 B4 的 `quick/theme.py` 合并顺序。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/welcome_page.py`、新增 `presentation/qt/welcome_paint.py`、`presentation/qt/quick/mode_button_item.py`、`presentation/qt/quick/theme.py`、`presentation/qt/quick/qml_types.py`；新增 `tests/ui/test_welcome_paint.py`，保留 `tests/ui/test_welcome_page.py`、`tests/ui/test_quick_mode_button.py`。
 - **执行策略**为将欢迎尺寸令牌、按钮几何、`mode_button_size()`、`mode_button_text_width()`、`paint_mode_button()` 迁到 `welcome_paint.py`，双端迁移调用；`welcome_page.py` 只保留 `ModeChoiceButton`、`WelcomePage` 与 `apply_test_mode` 再导出。
@@ -216,7 +218,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### B9 迁出动作按钮公共参数
 
-- [x] 完成。预计半天。依赖 B8 的 `quick/theme.py` 合并顺序。
+- [x] **B9** 完成。预计半天。依赖 B8 的 `quick/theme.py` 合并顺序。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/action_button.py`、新增 `presentation/qt/action_button_style.py`、`presentation/qt/quick/action_pill_item.py`、`presentation/qt/quick/theme.py`；新增 `tests/ui/test_action_button_style.py`，保留 `tests/ui/test_action_button.py`、`tests/ui/test_quick_action_pill.py`。
 - **执行策略**为将几何、动效常量与共用颜色辅助（`_POINT_SIZE`、`_mix`、`_with_alpha` 等）放入 `action_button_style.py`，迁移跨模块私有名导入，公共辅助改为公开命名；按钮事件留在各自视图。
@@ -238,7 +240,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### C1 分离发现 worker 与结果投影
 
-- [x] 完成。预计一天。依赖 B3、B5。
+- [x] **C1** 完成。预计一天。依赖 B3、B5。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/instrument_discovery_panel.py`、新增 `presentation/qt/discovery_worker.py`、新增 `presentation/qt/discovery_model.py`、`presentation/qt/quick/discovery.py`、`presentation/qt/quick/discovery_session.py`；新增 `tests/ui/test_discovery_worker.py`、`tests/ui/test_discovery_model.py`，保留 `tests/unit/test_instrument_discovery.py`。
 - **执行策略**为将 `DiscoveryWorker` 放入 `discovery_worker.py`，扫描模式、设备排序、标签、网段解析与卡片辅助放入 `discovery_model.py`，迁移双端消费者；`instrument_discovery_panel.py` 只保留 `InstrumentDiscoveryPanel` QWidget 面板。
@@ -252,7 +254,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### C2 抽出发现流程状态并接入 Widgets
 
-- [x] 完成。预计一天。依赖 C1。
+- [x] **C2** 完成。预计一天。依赖 C1。
 - **变更类别**为新契约（共享 API / 状态机）。
 - **修改范围**为 `presentation/qt/instrument_discovery_panel.py`、新增 `presentation/qt/discovery_flow.py`、`tests/integration/device_discovery/test_discovery_phase.py`；新增 `tests/ui/test_discovery_flow.py`。
 - **执行策略**为迁出 `DiscoveryPhase`、转移规则、挂起结果及等待完整周期规则，先替换 Widgets 面板对应状态维护，形成发现流程的**最小定型形态**；本步完成该契约审查，后续 C3 只接入同一契约。
@@ -266,7 +268,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### C3 Quick 接入同一发现流程
 
-- [x] 完成。预计一天。依赖 C2。
+- [x] **C3** 完成。预计一天。依赖 C2。
 - **变更类别**为实现替换（对外契约不变）。
 - **修改范围**为 `presentation/qt/quick/discovery.py`、`presentation/qt/quick/discovery_session.py`、`presentation/qt/quick/DeviceDiscovery.qml`、`presentation/qt/quick/ScanPromptCard.qml`；`tests/ui/test_quick_discovery_deal_gate.py`、`tests/ui/test_quick_discovery_layout.py`、`tests/integration/test_independent_configuration_wizard.py`。
 - **执行策略**为用 C2 流程替换 Quick 重复的等待与结果落位规则，保留列表模型和 QML 通知适配；Quick 不再维护第二套阶段判断。
@@ -288,7 +290,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D0 建立独立路径基线门禁
 
-- [x] 完成。预计一天。
+- [x] **D0** 完成。预计一天。
 - **变更类别**为新契约（共享 API / 状态机）——门禁契约。
 - **修改范围**为 `tests/test_presentation_boundaries.py`、`tests/support/presentation_imports.py`、新增 `tests/support/independent_path_probe.py`、新增 `tests/ui/test_independent_path_dependencies.py`。
 - **执行策略**为复用现有 AST 导入解析，先登记当前独立 QML 根仍到达的混合控件边作为显式基线；门禁同时检查模块级导入闭包和独立进程 `sys.modules`。函数内惰性导入只在独立路径实际调用时判定，并登记调用条件。每个 D 步骤完成后删除对应基线行，形成**门禁契约的最小定型形态**并在本步完成审查。
@@ -302,7 +304,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D1 分离阶段条适配器
 
-- [x] 完成。预计半天。依赖 D0。
+- [x] **D1** 完成。预计半天。依赖 D0。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/quick/stage_rail.py`、新增 `presentation/qt/quick/stage_rail_adapter.py`、`presentation/qt/quick/workspace.py`、`tests/ui/test_quick_stage_rail.py`、`tests/ui/test_measurement_workspace.py`。
 - **执行策略**为将 `StageItem`、`StageRailAdapter`、`stage_rail_theme()` 放入 `quick/stage_rail_adapter.py`，原模块只保留 `QuickStageRail` QWidget 宿主；迁移独立窗口与宿主导入。
@@ -316,7 +318,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D2a 分离进度适配器
 
-- [x] 完成。预计半天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
+- [x] **D2a** 完成。预计半天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/quick/workspace_progress.py`、新增 `presentation/qt/quick/workspace_progress_adapter.py`、`presentation/qt/quick/workspace.py`、`tests/ui/test_measurement_workspace.py`。
 - **执行策略**为迁出 `ProgressAdapter` 到 `quick/workspace_progress_adapter.py`，迁移独立窗口与宿主导入；`MeasurementProgressHairline` QWidget 宿主留在原模块。
@@ -330,7 +332,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D2b 分离模式徽标适配器
 
-- [x] 完成。预计半天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
+- [x] **D2b** 完成。预计半天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/quick/workspace_status.py`、新增 `presentation/qt/quick/workspace_status_adapter.py`、`presentation/qt/quick/workspace.py`、`tests/ui/test_status_realtime.py`。
 - **执行策略**为迁出 `BadgeAdapter` 到 `quick/workspace_status_adapter.py`，迁移两端引用；`WorkspaceStatusBadge` QWidget 宿主留在原模块。
@@ -344,7 +346,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D2c 分离结果选择适配器
 
-- [x] 完成。预计半天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
+- [x] **D2c** 完成。预计半天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/quick/stage_result_picker.py`、新增 `presentation/qt/quick/stage_result_picker_adapter.py`、`presentation/qt/quick/workspace.py`、`presentation/qt/main_window.py`、`tests/integration/test_stage_result_file_selection.py`。
 - **执行策略**为迁出 `PickerAdapter` 到 `quick/stage_result_picker_adapter.py`，Widgets 宿主显式引用该适配器；`StageResultPicker` QWidget 宿主留在原模块。
@@ -358,7 +360,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D2d 分离状态行适配器
 
-- [x] 完成。预计一天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
+- [x] **D2d** 完成。预计一天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/quick/status_line.py`、新增 `presentation/qt/quick/status_line_adapter.py`、`presentation/qt/status_panel.py`、`presentation/qt/quick/workspace.py`、`presentation/qt/main_window.py`、`tests/ui/test_status_realtime.py`、`tests/ui/test_main_window.py`。
 - **执行策略**为迁出 `StatusAdapter` 到 `quick/status_line_adapter.py`，`StatusPanel`、`StatusSlot`、`_StatusProxy` 等 QWidget 宿主留在各自原模块并显式引用适配器；迁移独立窗口与 Widgets 装配。
@@ -372,7 +374,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D2e 分离测量控制适配器
 
-- [x] 完成。预计一天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
+- [x] **D2e** 完成。预计一天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/quick/measurement_controls.py`、新增 `presentation/qt/quick/measurement_controls_adapter.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/cable_loss_page.py`、`presentation/qt/driver_mapping_page.py`、`presentation/qt/amplifier_page.py`、`tests/ui/test_measurement_controls.py`。
 - **执行策略**为迁出 `ControlAdapter`、状态文案映射到 `quick/measurement_controls_adapter.py`，`QuickMeasurementControls`、`_QuickActionProxy` 留在原模块；Quick 会话与三个 Widgets 测量页改为直接导入适配器。
@@ -386,7 +388,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D2f 分离配置快照适配器
 
-- [x] 完成。预计一天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
+- [x] **D2f** 完成。预计一天。依赖 D0、D1 的 `quick/workspace.py` 合并顺序。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/quick/snapshot.py`、新增 `presentation/qt/quick/snapshot_adapters.py`、`presentation/qt/quick/configuration_window.py`、`presentation/qt/configuration_snapshot_actions.py`、`tests/ui/test_configuration_snapshot_dialog.py`、`tests/ui/test_quick_restyle_forms.py`。
 - **执行策略**为迁出 `SnapshotList`、`SnapshotName` 到 `quick/snapshot_adapters.py`，保留 `_SnapshotDialog`、`SnapshotPicker`、`request_name()` 作为 Widgets 宿主；A2 的 `format_saved_at()` 继续由适配器消费。
@@ -400,7 +402,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D3 分离接线图渲染与对话框宿主
 
-- [x] 完成。预计一天。依赖 D0、A3。
+- [x] **D3** 完成。预计一天。依赖 D0、A3。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/quick/wiring_confirmation.py`、新增 `presentation/qt/quick/wiring_render.py`、`presentation/qt/quick/wiring.py`、`tests/ui/test_wiring_confirmation.py`。
 - **执行策略**为将 `render_wiring()` 放入 `quick/wiring_render.py`，复用 A3 的 `connection_diagram_model.build_diagram()` 与 `dialog_size()`；独立 `Wiring` 改为直接消费渲染模块，`WiringConfirmation` QDialog 宿主保留。
@@ -414,7 +416,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D3b 分离线损统计模型与监控控件
 
-- [x] 完成。预计一天。依赖 D0。
+- [x] **D3b** 完成。预计一天。依赖 D0。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/cable_loss_monitor.py`、新增 `presentation/qt/cable_loss_stats.py`、`presentation/qt/cable_loss_projection.py`、`presentation/qt/cable_loss_page.py`、`tests/ui/test_cable_loss_monitor.py`、`tests/ui/test_cable_loss_page.py`。
 - **执行策略**为将 `CableLossStats` 与统计格式化等纯计算迁到 `cable_loss_stats.py`，`CableLossProjection` 改为直接导入统计模型；`CableLossMonitor` 与 `_CableStatCell` 留在原文件。
@@ -428,7 +430,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D4 分离 PlotFigure 与 QtAgg 控件
 
-- [x] 完成。预计一天。依赖 D0、D3b。
+- [x] **D4** 完成。预计一天。依赖 D0、D3b。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/realtime_plot.py`、新增 `presentation/qt/plot_figure.py`、`presentation/qt/quick/plot.py`、`presentation/qt/quick/history_session.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/cable_loss_page.py`、`presentation/qt/driver_mapping_page.py`、`presentation/qt/visualization_page.py`、`tests/ui/test_realtime_plot.py`、`tests/ui/test_quick_plot.py`。
 - **执行策略**为将 `PlotFigure`、面板规格、目标带及公共数值绘制辅助迁到 `plot_figure.py`，原文件保留 `RealTimePlotWidget` 和 QtAgg canvas；迁移上述图表消费者。
@@ -442,7 +444,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D5 分离 QuickPlot 与 QuickPlotWidget
 
-- [x] 完成。预计一天。依赖 D0、D4。
+- [x] **D5** 完成。预计一天。依赖 D0、D4。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/quick/plot.py`、新增 `presentation/qt/quick/plot_widget.py`、`presentation/qt/main_window.py`、`presentation/qt/pages.py`、`presentation/qt/visualization_page.py`、`tests/ui/test_quick_plot.py`。
 - **执行策略**为保留 `QuickPlot`、`_AggPlot`、`FrameProvider` 的无宿主实现（`agg_image()` 已在 D3 迁至 `quick/agg_frame.py`，`quick/plot.py` 只保留同名导入绑定，D-081），将 `QuickPlotWidget` 迁到 `quick/plot_widget.py`；混合窗口与页面注册显式导入新宿主文件。
@@ -456,7 +458,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D6 分离控制器绑定与页面注册表
 
-- [x] 完成。预计一天。依赖 D0。
+- [x] **D6** 完成。预计一天。依赖 D0。
 - **变更类别**为纯搬移 / 重命名。
 - **修改范围**为 `presentation/qt/pages.py`、新增 `presentation/qt/controller_binding.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/cable_loss_page.py`、`presentation/qt/driver_mapping_page.py`、`presentation/qt/amplifier_page.py`、`presentation/qt/visualization_page.py`、`tests/ui/test_main_window.py`、`tests/ui/test_measurement_session.py`。
 - **执行策略**为将 `PageControllerBindingMixin` 迁到 `controller_binding.py`，迁移全部消费者；页面注册表继续负责 Widgets 工厂。
@@ -470,7 +472,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### D7 收口共享内核与生产导入闭包门禁
 
-- [x] 完成。预计一天。依赖 D1、D2a～D2f、D3、D3b、D4、D5、D6。
+- [x] **D7** 完成。预计一天。依赖 D1、D2a～D2f、D3、D3b、D4、D5、D6。
 - **变更类别**为纯删除 / 退役（删除基线中所有已知违规边）。
 - **修改范围**为 `tests/test_presentation_boundaries.py`、`tests/support/independent_path_probe.py`、`tests/ui/test_independent_path_dependencies.py`、D1～D6 中仍保留惰性导入或兼容再导出的模块文件，以及 D0 基线 6 条违规边的源模块与其直接消费者：`presentation/qt/connection_worker_binding.py`、`presentation/qt/scan_card.py`、`presentation/qt/stage_result_selection.py`、`presentation/qt/quick/theme.py`、`presentation/qt/quick/workspace.py`、`presentation/qt/quick/stage_result_binding.py`、`presentation/qt/main_window.py`；新增纯模块 `presentation/qt/scan_card_metrics.py`、`presentation/qt/stage_result_loading.py`。
 - **执行策略**为在 D0 基线上删除所有已知违规边，检查迁出模块及独立 QML 根的模块级依赖闭包，覆盖相对导入、已登记的函数内惰性导入、已知动态装配；用独立进程实际装配并检查 `sys.modules`。
@@ -492,7 +494,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E1 定义页面会话状态与行为对照
 
-- [x] 完成。预计一天。依赖 D7。
+- [x] **E1** 完成。预计一天。依赖 D7。
 - **变更类别**为新契约（共享 API / 状态机）。
 - **修改范围**为新增 `presentation/qt/measurement_page_session.py`、新增 `presentation/qt/quick/measurement_session_adapter.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/cable_loss_page.py`、`presentation/qt/driver_mapping_page.py`、`presentation/qt/amplifier_page.py`；新增 `tests/ui/test_measurement_page_session.py`、`tests/ui/test_measurement_session_adapter.py`。
 - **执行策略**为明确空闲、待确认、提交中、运行、待路径 2、停止及关闭状态，列出双端事件输入和可观察输出，先提供**最小状态对象**并在本步完成契约审查；同时确定三层边界：共享会话负责状态/事件，Quick 适配器负责 QML 属性，Widgets 与 Quick 视图只保留表格、读数、图表和弹窗绑定。
@@ -506,7 +508,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E2 统一校准选择及启动输入快照
 
-- [x] 完成。预计一天。依赖 E1。
+- [x] **E2** 完成。预计一天。依赖 E1。
 - **变更类别**为新契约（共享 API / 状态机）——校准选择与启动输入快照在本步第一次定型并完成审查。
 - **修改范围**为新增 `presentation/qt/calibration_selection.py`、`presentation/qt/cable_loss_page.py`、`presentation/qt/driver_mapping_page.py`、`presentation/qt/amplifier_page.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/quick/measurement_session_adapter.py`；新增 `tests/ui/test_calibration_selection.py`。
 - **执行策略**为提取校准选择状态，集中生成路径、digest、必需输入提示与加载目标，双端改为读取该状态；先覆盖线损与驱动映射的启动输入，再覆盖功放。
@@ -520,7 +522,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E3 统一启动确认的有效性检查
 
-- [x] 完成。预计一天。依赖 E2。
+- [x] **E3** 完成。预计一天。依赖 E2。
 - **变更类别**为新契约（共享 API / 状态机）——确认令牌与失效规则在本步第一次定型并完成审查。
 - **修改范围**为 `presentation/qt/measurement_page_session.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/cable_loss_page.py`、`presentation/qt/cable_loss_projection.py`；新增 `tests/ui/test_measurement_page_session.py` 中的确认令牌用例。
 - **执行策略**为引入共享确认令牌，记录 controller、运行身份与原始请求，确认返回后统一重做 preflight 并核对身份；视图只负责弹窗与返回确认结果。
@@ -534,7 +536,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E4 统一启动提交与同步事件暂存
 
-- [x] 完成。预计一天。依赖 E3。
+- [x] **E4** 完成。预计一天。依赖 E3。
 - **变更类别**为新契约（共享 API / 状态机）——提交与事件暂存协议在本步第一次定型并完成审查。
 - **修改范围**为 `presentation/qt/measurement_page_session.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/cable_loss_page.py`；新增 `tests/ui/test_measurement_page_session.py` 中的暂存/重放用例。
 - **执行策略**为将提交、事件暂存、接受后清理及事件重放收敛成公共操作，先接入双端线损；视图不再自行排队启动事件。
@@ -548,7 +550,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E5 统一线损路径 2 与退出确认交接
 
-- [x] 完成。预计一天。依赖 E4。
+- [x] **E5** 完成。预计一天。依赖 E4。
 - **变更类别**为实现替换（对外契约不变）——路径 2 状态已在 E1 定型，本步只迁移线损消费者。
 - **修改范围**为 `presentation/qt/cable_loss_page.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/window_close.py`、`presentation/qt/quick/WindowCloseHandler.qml`、`tests/integration/test_cable_loss_wait_cancellation.py`、`tests/integration/test_history_window_shutdown.py`。
 - **执行策略**为共享待继续状态、worker/run 身份和取消收尾，窗口将退出确认、取消退出和关闭事件交给会话。
@@ -562,7 +564,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E6 驱动映射页接入共享启动会话
 
-- [x] 完成。预计一天。依赖 E5（启动协议）与 E2（校准快照）。
+- [x] **E6** 完成。预计一天。依赖 E5（启动协议）与 E2（校准快照）。
 - **变更类别**为实现替换（对外契约不变）。
 - **修改范围**为 `presentation/qt/driver_mapping_page.py`、`presentation/qt/quick/measurement_session.py`、`tests/ui/test_driver_mapping_page.py`、`tests/integration/test_main_window_flow.py`。
 - **执行策略**为迁移启动门禁、接线确认、提交和停止编排，删除已替代的页面状态分支；Quick `DriverMappingSession` 通过共享会话驱动。
@@ -576,7 +578,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E7 功放页接入共享启动会话
 
-- [x] 完成。预计一天。依赖 E6。
+- [x] **E7** 完成。预计一天。依赖 E6。
 - **变更类别**为实现替换（对外契约不变）。
 - **修改范围**为 `presentation/qt/amplifier_page.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/recovery_progress.py`、`presentation/qt/quick/RecoveryProgressWindow.qml`、`tests/ui/test_amplifier_page.py`、`tests/integration/test_amplifier_recovery_progress.py`。
 - **执行策略**为迁移模式检查、确认、提交和停止，恢复事件通过共享会话核对所属阶段及运行后交给现有恢复窗口。
@@ -590,7 +592,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E8 统一线损结果状态与刷新时机
 
-- [x] 完成。预计一天。依赖 E5。
+- [x] **E8** 完成。预计一天。依赖 E5。
 - **变更类别**为实现替换（对外契约不变）。
 - **修改范围**为 `presentation/qt/cable_loss_page.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/cable_loss_projection.py`、`tests/ui/test_cable_loss_page.py`。
 - **执行策略**为共享投影所有权、来源、最新/浏览频点以及清空、加载和 flush 操作，视图消费快照；线损页与 Quick `CableLossSession` 不再各自编排刷新。
@@ -604,7 +606,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E9 统一驱动映射结果投影与缓冲
 
-- [x] 完成。预计一天。依赖 E6、E8。
+- [x] **E9** 完成。预计一天。依赖 E6、E8。
 - **变更类别**为实现替换（对外契约不变）。
 - **修改范围**为 `presentation/qt/driver_mapping_page.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/measurement_state.py`、`presentation/qt/realtime_buffer.py`、`tests/ui/test_driver_mapping_page.py`、`tests/ui/test_measurement_state.py`。
 - **执行策略**为抽出驱动映射 DTO/存量页面结果的归一化，统一缓冲与浏览状态，双端仅保留表格、读数和图表绑定。
@@ -618,7 +620,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E10 统一功放结果、目标带与终态收尾
 
-- [x] 完成。预计一天。依赖 E7、E9。
+- [x] **E10** 完成。预计一天。依赖 E7、E9。
 - **变更类别**为实现替换（对外契约不变）。
 - **修改范围**为 `presentation/qt/amplifier_page.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/realtime_buffer.py`、`presentation/qt/archival_page.py`、`tests/ui/test_amplifier_page.py`、`tests/integration/test_simulated_run_lifecycle.py`。
 - **执行策略**为迁移功放缓存、目标带、频点浏览及清理流程，统一停止、失败、完成前的刷新与归档交接。
@@ -632,7 +634,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### E11 双端页面会话一致性收口
 
-- [x] 完成。预计一天。依赖 E6～E10。
+- [x] **E11** 完成。预计一天。依赖 E6～E10。
 - **变更类别**为实现替换（对外契约不变）。
 - **修改范围**为 `presentation/qt/cable_loss_page.py`、`presentation/qt/driver_mapping_page.py`、`presentation/qt/amplifier_page.py`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/quick/measurement_session_adapter.py`、`tests/ui/test_measurement_page_session.py`、`tests/integration/test_main_window_flow.py`。
 - **执行策略**为用同一事件序列分别驱动双端适配，比较启动提交、停止次数、结果快照、校准来源与归档事实，移除已无调用方的重复编排。
@@ -658,7 +660,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### F1 电源配置页签收
 
-- [x] 完成。预计一天。
+- [x] **F1** 完成。预计一天。
 - **变更类别**为视觉等价。
 - **修改范围**为 `presentation/qt/quick/PowerConfigurationForm.qml`、`presentation/qt/quick/PowerSupplyCard.qml`、`presentation/qt/quick/power_form.py`、`presentation/qt/quick/power_edit_session.py`、`presentation/qt/quick/card_paint_types.py`。
 - **执行策略**为先采集空态、绑定、无驱放和只读四态，按差异修正标题、卡片墙、计划区和动作区，再补角色滚筒、Cal. 与展开关键帧；证据登记到 `docs/qml-widget-baseline/phase-1-power/`。
@@ -672,7 +674,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### F2 测试配置页签收
 
-- [x] 完成。预计一天。
+- [x] **F2** 完成。预计一天。
 - **变更类别**为视觉等价。
 - **修改范围**为 `presentation/qt/quick/TestConfigurationPage.qml`、`presentation/qt/quick/TestConfigurationForm.qml`、`presentation/qt/quick/test_edit_session.py`、`presentation/qt/quick/configuration_form.py`、`presentation/qt/configuration_fields.py`。
 - **执行策略**为覆盖默认、无驱放、多段扫描、非法输入、冻结只读，逐项处理布局和焦点、导航、提交差异；证据登记到 `docs/qml-widget-baseline/phase-1-test-configuration/`。
@@ -686,7 +688,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### F3 历史结果页签收
 
-- [x] 完成。预计一天。
+- [x] **F3** 完成。预计一天。
 - **变更类别**为视觉等价。
 - **修改范围**为 `presentation/qt/quick/HistoryWorkspace.qml`、`presentation/qt/quick/HistoryResults.qml`、`presentation/qt/quick/history_session.py`、`presentation/qt/quick/history_results.py`。
 - **执行策略**为覆盖空态、已加载、忙碌、报告缺失，核对文件名、动作区、频点与曲线及切页后的浏览状态；证据登记到 `docs/qml-widget-baseline/phase-1-history/`。
@@ -700,7 +702,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### F4 发现页动效证据补齐
 
-- [x] 完成。预计半天。
+- [x] **F4** 完成。预计半天。
 - **变更类别**为视觉等价。
 - **修改范围**为 `docs/qml-widget-baseline/phase-1-discovery/README.md`、`docs/qml-widget-baseline/phase-1-discovery/sha256.json`、必要采集 fixture 与 `tools/capture_discovery_interaction.py`。
 - **执行策略**为复核已有本地关键帧的提交、状态和哈希，可追溯时登记，无法复现的部分重新采集发牌、收牌、翻牌及发现↔排布往返；更新 `phase-1-discovery/` 记录。
@@ -714,13 +716,13 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### F5 收口测量公共接线浮层
 
-- [ ] 完成。预计一天。
+- [ ] **F5** 完成。预计一天。
 - **变更类别**为视觉等价。
 - **修改范围**为 `presentation/qt/quick/MeasurementDialogs.qml`、`presentation/qt/quick/WiringConfirmation.qml`、`presentation/qt/quick/wiring.py`、`presentation/qt/quick/wiring_render.py`、`docs/qml-widget-baseline/phase-1-measurement.md`。
 - **执行策略**为对照原生对话框的可见信息、确认/取消、键盘焦点和背景操作限制，逐项修正遮罩浮层；证据补入测量页记录。
 - **技术决定**为沿用独立 QML 浮层承载，窗口级模态语义通过输入阻断、焦点及退出确认优先级实现，原生外框差异在验收中明确记录；查看与确认保持两个独立操作。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python -m unittest tests.ui.test_wiring_confirmation -v` 输出 `OK`；`& $python tools/run_tests.py --layer integration` 输出 `OK`；`& $python -m unittest tests.test_qml_release_gate -v` 输出 `OK`。
+  - 命令判定：`& $python tools/run_tests.py --layer ui`（含 `test_wiring_confirmation`、`test_qml_release_gate`）与 `& $python tools/pg05_evidence.py docs/pg05/evidence/F5.json` 通过；涉及真实交接时按模块表升级。
   - 比对判定：浮层与原生对话框的可见信息、确认/取消、焦点恢复和 Esc 行为逐项一致；背景操作被阻断；图未就绪时确认不可用。
   - 清单核对：原生外框差异、退出冲突优先级、查看/确认语义逐项登记；证据补入 `phase-1-measurement.md`。
 - **失败模式**为：焦点或 Esc 未恢复，背景仍可操作；图未就绪时仍可确认；查看与确认被合并成一个语义。
@@ -728,13 +730,13 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### F6 线损页面签收
 
-- [ ] 完成。预计一天。
+- [ ] **F6** 完成。预计一天。
 - **变更类别**为视觉等价。
 - **修改范围**为 `presentation/qt/quick/MeasurementResults.qml`、`presentation/qt/quick/RunConsole.qml`、`presentation/qt/quick/MeasurementDialogs.qml`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/quick/CableSpan.qml`。
 - **执行策略**为补采开始、首点、路径切换、停止及结果加载状态，核对读数和中间帧；证据更新 `docs/qml-widget-baseline/phase-1-cable-loss/`。
 - **技术决定**为以共享会话快照作为同一采样时刻的业务事实，图表帧与文本帧记录各自渲染条件；不把文本帧与图表帧混记为同一取证时刻。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python tools/capture_qml_widget_baseline.py --page cable_loss --output test_results/parity/<commit>/cable-loss` 成功生成成对截图；`& $python -m unittest tests.ui.test_cable_loss_page -v` 输出 `OK`；`& $python tools/run_tests.py --layer integration` 输出 `OK`。
+  - 命令判定：`& $python tools/capture_qml_widget_baseline.py --page cable_loss --output test_results/parity/<commit>/cable-loss` 成功生成成对截图；`& $python tools/run_tests.py --layer ui` 含 `test_cable_loss_page` 通过；真实交接按模块表升级。
   - 比对判定：开始、首点、路径切换、停止及结果加载状态的读数与关键矩形差 ≤ 2 个逻辑像素；中间帧按同一取帧条件成对记录。
   - 清单核对：单页静态、交互和动效门槛逐项勾选；`phase-1-cable-loss/` 更新签收记录与哈希。
 - **失败模式**为：文本帧与图表帧取证条件混记；路径切换或停止中间帧缺失。
@@ -742,13 +744,13 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### F7 驱动映射页面签收
 
-- [ ] 完成。预计一天。
+- [ ] **F7** 完成。预计一天。
 - **变更类别**为视觉等价。
 - **修改范围**为 `presentation/qt/quick/MeasurementResults.qml`、`presentation/qt/quick/MeasurementWorkspace.qml`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/quick/CableSpan.qml`、`docs/qml-widget-baseline/phase-1-driver-mapping/README.md`。
 - **执行策略**为补齐校准选择、查看接线图、测量读数、浏览与切页中间帧；证据更新 `docs/qml-widget-baseline/phase-1-driver-mapping/`。
 - **技术决定**为查看接线图只表达查看意图，启动确认使用独立确认操作，双端按钮语义进入回归；校准来源取自 E2 快照。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python tools/capture_qml_widget_baseline.py --page driver_mapping --output test_results/parity/<commit>/driver-mapping` 成功生成成对截图；`& $python -m unittest tests.ui.test_driver_mapping_page -v` 输出 `OK`；`& $python tools/run_tests.py --layer integration` 输出 `OK`。
+  - 命令判定：`& $python tools/capture_qml_widget_baseline.py --page driver_mapping --output test_results/parity/<commit>/driver-mapping` 成功生成成对截图；`& $python tools/run_tests.py --layer ui` 含 `test_driver_mapping_page` 通过；真实交接按模块表升级。
   - 比对判定：校准选择、查看接线图、测量读数、浏览与切页的关键矩形差 ≤ 2 个逻辑像素；查看/确认按钮语义与 Widgets 一致。
   - 清单核对：`phase-1-driver-mapping/` 的语义差异和中间帧差异逐项收口；单页门槛逐项勾选。
 - **失败模式**为：查看与确认语义再次合并；切页中间帧未采集；校准来源显示与 E2 快照不一致。
@@ -756,19 +758,19 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### F8 功放页面签收
 
-- [ ] 完成。预计一天。
+- [ ] **F8** 完成。预计一天。
 - **变更类别**为视觉等价。
 - **修改范围**为 `presentation/qt/quick/MeasurementResults.qml`、`presentation/qt/quick/MeasurementWorkspace.qml`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/quick/RecoveryProgressWindow.qml`、`docs/qml-widget-baseline/phase-1-amplifier/README.md`。
 - **执行策略**为覆盖两种驱放模式、运行、停止、恢复中与归档终态，补齐读数与切页关键帧；证据更新 `docs/qml-widget-baseline/phase-1-amplifier/`。
 - **技术决定**为模式和校准事实来自共享会话，目标带沿用绘图内核，恢复窗口遵循现有生命周期协议；无驱放与有驱放分别签收。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python tools/capture_qml_widget_baseline.py --page amplifier --output test_results/parity/<commit>/amplifier` 与加 `--no-driver` 的采集均成功；`& $python -m unittest tests.ui.test_amplifier_page tests.integration.test_amplifier_recovery_progress -v` 输出 `OK`；`& $python tools/run_tests.py --layer integration` 输出 `OK`。
+  - 命令判定：`& $python tools/capture_qml_widget_baseline.py --page amplifier --output test_results/parity/<commit>/amplifier` 与加 `--no-driver` 的采集均成功；F 出口 `& $python tools/run_tests.py --layer integration` 覆盖 `test_amplifier_page`、`test_amplifier_recovery_progress` 并通过。
   - 比对判定：两种驱放模式的运行、停止、恢复中与归档终态关键矩形差 ≤ 2 个逻辑像素；目标带与读数与 Widgets 一致。
   - 清单核对：`phase-1-amplifier/` 单页门槛通过；三个测量页及先前已签收页面的受影响项全部收口。
 - **失败模式**为：两模式只签收一种；恢复窗口生命周期未覆盖；目标带来源与 E10 不一致。
 - **证据落点**为 `docs/qml-widget-baseline/phase-1-amplifier/`、执行记录 F8 行、`test_results/pg05/F8/commands.log`。
 
-**阶段 F 出口判据**：F1～F8 全部勾选且执行记录通过；每个生产可达页面均有固定条件下的成对截图、关键矩形差 ≤ 2 个逻辑像素、状态与动效覆盖、验证命令与剩余差异；锁定的 `qmllint --max-warnings 0` 与 QML 发布隔离加载门禁通过。
+**阶段 F 出口判据**：完整 `& $python tools/run_tests.py --layer integration` 通过；F1～F8 全部勾选且执行记录通过；每个生产可达页面均有固定条件下的成对截图、关键矩形差 ≤ 2 个逻辑像素、状态与动效覆盖、验证命令与剩余差异；锁定的 `qmllint --max-warnings 0` 与 QML 发布隔离加载门禁通过。
 
 **阶段 F 收口审查范围**：复核页面清单是否覆盖全部生产可达页面、是否有页面以「主体几何达标」代替单页门槛、证据哈希与资产是否一致、剩余差异是否都有处置结论；不重审每张截图。
 
@@ -778,13 +780,13 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### G1 完整 Mock 路径验证，无驱放
 
-- [ ] 完成。预计半天。
+- [ ] **G1** 完成。预计半天。
 - **变更类别**为实现替换（对外契约不变）。
 - **修改范围**为 `tests/integration/test_independent_configuration_wizard.py`、`tests/integration/test_simulated_run_lifecycle.py`、`tests/integration/test_run_history_service.py`、执行记录中的运行记录。
 - **执行策略**为从干净入口完成配置开始/载入、绑定、排布、电源、测试配置、线损、功放、历史、正常关闭，核对归档和退出码。
 - **技术决定**为使用本地隔离 fixture 和 bundled Mock，沿用旧配置和运行目录兼容用例；不连接真实仪器。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python tools/run_tests.py --layer integration` 输出 `OK`；完整路径场景退出码为 0。
+  - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_independent_configuration_wizard --integration-module tests.integration.test_simulated_run_lifecycle --integration-module tests.integration.test_run_history_service` 通过；完整路径场景退出码为 0。
   - 比对判定：结果、报告、历史和清理记录与执行前基线一致；归档产物清单逐项相同。
   - 清单核对：路径步骤（配置 → 绑定 → 排布 → 电源 → 测试配置 → 线损 → 功放 → 历史 → 正常关闭）逐项勾选，无跳过页。
 - **失败模式**为：路径中某页被跳过仍记为通过；归档产物与退出码不一致。
@@ -792,13 +794,13 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### G2 完整 Mock 路径验证，有驱放
 
-- [ ] 完成。预计半天。
+- [ ] **G2** 完成。预计半天。
 - **变更类别**为实现替换（对外契约不变）。
 - **修改范围**为 `tests/integration/test_independent_configuration_wizard.py`、`tests/integration/test_simulated_run_lifecycle.py`、`tests/integration/test_config_save_roundtrip.py`、执行记录中的运行记录。
 - **执行策略**为走完配置到线损、驱动映射、功放及历史，核对校准来源、配置往返与正常关闭。
 - **技术决定**为保留来源 digest 和运行归档身份，显式验证阶段资格与校准数据消费；配置往返使用同一 fixture。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python tools/run_tests.py --layer integration` 输出 `OK`；有驱放完整路径退出码为 0。
+  - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_independent_configuration_wizard --integration-module tests.integration.test_simulated_run_lifecycle --integration-module tests.integration.test_config_save_roundtrip` 通过；有驱放完整路径退出码为 0。
   - 比对判定：校准来源、digest、配置往返产物与执行前基线一致；归档身份可追溯。
   - 清单核对：有驱放路径步骤与校准数据消费点逐项勾选。
 - **失败模式**为：校准来源 digest 未核对；阶段资格未验证，跳过驱动映射仍进入功放。
@@ -806,13 +808,13 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### G3 复测原生另存取消与关闭
 
-- [ ] 完成。预计半天。
+- [ ] **G3** 完成。预计半天。
 - **变更类别**为实现替换（对外契约不变）。
 - **修改范围**为 `presentation/qt/quick/HistoryWorkspace.qml`、`presentation/qt/quick/history_session.py`、`presentation/qt/quick/application_window.py`、`tests/integration/test_history_window_shutdown.py`。
 - **执行策略**为在当前工作站复现另存取消后关闭、另存完成后关闭和重复打开取消，采集退出码及必要日志，出现崩溃时先定位最小调用链再修复。
 - **技术决定**为保留窗口弱引用、引擎公开销毁和业务安全停机顺序，修复以可复现用例约束；修复超过一天时单列 G3 子步骤。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python -m unittest tests.integration.test_history_window_shutdown -v` 输出 `OK`；三次复测退出码均为 0，无 `0xC0000005`。
+  - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_history_window_shutdown` 通过；三次复测退出码均为 0，无 `0xC0000005`。
   - 比对判定：另存取消、完成后关闭、重复打开取消三条链的最小调用顺序与修复前可复现记录一致；修复后日志无原生访问冲突。
   - 清单核对：复测环境、系统版本、Qt 版本、退出码与日志路径逐项登记；未复现时写明环境差异，不以「不稳定」结案。
 - **失败模式**为：崩溃不可复现就直接结案；修复改变停机顺序但未加可复现用例。
@@ -820,7 +822,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### G4 切换前验证与回退记录
 
-- [ ] 完成。预计半天。
+- [ ] **G4** 完成。预计半天。
 - **变更类别**为不可逆（默认入口切换前的回退演练）。
 - **修改范围**为执行记录中的切换前验收记录、`tests/test_launcher.py`、`tests/test_qml_release_gate.py`、`launcher.py` 的回退帮助文本。
 - **执行策略**为核对逐页签收，运行全量离线、锁定 QML 门禁、发布隔离加载、启动检查和配置校验，记录恢复 Widgets 默认入口的提交与操作。
@@ -834,7 +836,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### G5 独立提交默认入口切换
 
-- [ ] 完成。预计半天。
+- [ ] **G5** 完成。预计半天。
 - **变更类别**为不可逆（默认入口）。
 - **修改范围**为 `launcher.py`、`launch_qml.py`、`tests/test_launcher.py`、`tests/test_qml_release_gate.py`、`launcher.py` 的帮助文字与三份 PG-05 相关文档的入口说明。
 - **执行策略**为默认启动独立 QML，`--widgets` 保留回退，`--quick-preview` 继续显式选择同一 QML 入口并更新帮助语义；入口切换单独提交。
@@ -848,7 +850,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### G6 实际使用观察与问题收口
 
-- [ ] 完成。观察期不少于 1～2 周，问题整理预计半天。
+- [ ] **G6** 完成。观察期不少于 1～2 周，问题整理预计半天。
 - **变更类别**为不可逆（观察结论决定是否进入退役）。
 - **修改范围**为执行记录中的观察记录与实际复现的问题修复。
 - **执行策略**为记录默认入口的配置、测量、历史、原生对话框和关闭使用情况，阻断问题修复后复验，必要时按 G4 记录恢复默认入口。观察期至少覆盖 10 次完整 Mock 路径或等价的真实使用覆盖；真实仪器使用仅作人工观察，遵守硬件冒烟门禁，不纳入自动化测试。
@@ -860,7 +862,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 - **失败模式**为：观察次数不足或只覆盖一种路径；存在阻断问题仍进入退役；非阻断问题没有处置计划。
 - **证据落点**为执行记录 G6 行、`test_results/pg05/G6/observation.md`、`test_results/pg05/G6/fixes.log`。
 
-**阶段 G 出口判据**：两种驱放模式的完整 Mock 路径通过；原生另存取消/关闭复测通过；切换前全部门禁通过且回退步骤可执行；默认入口为独立 QML，`--widgets` 回退明确；观察期达到最低覆盖且无未解决阻断项，进入退役的结论有用户确认记录。
+**阶段 G 出口判据**：完整 `& $python tools/run_tests.py --layer integration` 通过；两种驱放模式的完整 Mock 路径通过；原生另存取消/关闭复测通过；切换前全部门禁通过且回退步骤可执行；默认入口为独立 QML，`--widgets` 回退明确；观察期达到最低覆盖且无未解决阻断项，进入退役的结论有用户确认记录。
 
 **阶段 G 收口审查范围**：复核完整路径是否真的覆盖全部页面、入口切换提交是否只含切换、回退方法是否可执行、观察结论是否有证据支撑；不重审每页截图。
 
@@ -882,7 +884,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H1 结束 Widgets 回退并拆开退役测试入口
 
-- [ ] 完成。预计一天。
+- [ ] **H1** 完成。预计一天。
 - **变更类别**为纯删除 / 退役。
 - **修改范围**为 `launcher.py`、`tests/test_launcher.py`、`tests/test_qml_release_gate.py`、`tools/capture_qml_widget_baseline.py`、`tools/capture_discovery_interaction.py`、`tools/capture_welcome_interaction.py`、`tools/qml_widget_parity.py`、`tools/launch_stage_four_display_acceptance.py`。
 - **执行策略**为在观察通过后单独结束 `--widgets` 回退，参数保留明确的退役提示与非零退出码。旧窗口仅为后续逐批迁移测试和基线复核提供内部工厂；采集工具改为按归档版本复现或直接使用 QML 生产入口。
@@ -896,13 +898,13 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H2 退役失去调用方的阶段条、进度、状态与对话框宿主
 
-- [ ] 完成。预计一天。依赖 H1。
+- [ ] **H2** 完成。预计一天。依赖 H1。
 - **变更类别**为纯删除 / 退役。
 - **修改范围**为 `presentation/qt/quick/stage_rail.py`（`QuickStageRail`）、`presentation/qt/quick/workspace_progress.py`（`MeasurementProgressHairline`）、`presentation/qt/quick/workspace_status.py`（`WorkspaceStatusBadge`）、`presentation/qt/quick/stage_result_picker.py`（`StageResultPicker`）、`presentation/qt/quick/status_line.py`（`StatusPanel`/`_StatusProxy`）、`presentation/qt/quick/measurement_controls.py`（`QuickMeasurementControls`/`_QuickActionProxy`）、`presentation/qt/quick/snapshot.py`（`_SnapshotDialog`/`SnapshotPicker`/`request_name`）、`tests/ui/test_quick_stage_rail.py`、`tests/ui/test_status_realtime.py`、`tests/ui/test_measurement_workspace.py`、`tests/ui/test_configuration_snapshot_dialog.py`。
 - **执行策略**为逐个核对引用：当前基线中这些宿主仍被 `measurement_workspace.py`、`status_panel.py`、`main_window.py`、三个 Widgets 测量页和 `configuration_snapshot_actions.py` 引用。本步只删除核对后确认零调用方的宿主；仍有调用方的组件登记「最后调用方 + 删除步骤」（预计 `QuickMeasurementControls`/`_QuickActionProxy` 为 H5，其余为 H11），不强行删除。若核对后没有零调用方宿主，本步只产出登记表并登记该结论。
 - **技术决定**为保留 D 阶段适配器与 QML 组件，组件是否删除以实际调用链为依据；QWidget 宿主删除后，独立窗口与测试只使用适配器。本步的交付重点是无调用方清单与最后调用方登记，不以删除数量衡量完成。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python tools/run_tests.py --layer ui` 输出 `OK`；`& $python tools/run_tests.py --layer integration` 输出 `OK`。
+  - 命令判定：`& $python tools/run_tests.py --layer ui` 通过，涉及宿主装配按模块表升级。
   - 零引用判定：对清单中每个符号运行零引用命令；零输出则本步删除，仍有输出则登记最后调用方与删除步骤。通过条件为「清单中每个符号要么已删除，要么已登记」，不得存在无台账的残留宿主。
   - 资源对称判定：H2 实际删除的宿主关闭/重开用例通过，线程与定时器无残留；未删除的宿主仍由原装配覆盖。
 - **失败模式**为：为凑删除数量删掉仍被后续测试装配使用的宿主，测试被迫跳过；残留宿主没有最后调用方与删除步骤，H11/H12 无法收口。
@@ -910,13 +912,13 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H3 退役线损 Widgets 页面
 
-- [ ] 完成。预计一天。依赖 H2。
+- [ ] **H3** 完成。预计一天。依赖 H2。
 - **变更类别**为纯删除 / 退役。
 - **修改范围**为 `presentation/qt/cable_loss_page.py`、`presentation/qt/cable_loss_monitor.py`、`presentation/qt/pages.py`（线损页面工厂）、`tests/ui/test_cable_loss_page.py`、`tests/integration/test_main_window_flow.py`。
 - **执行策略**为迁移残留页面行为断言，解除注册和测试引用后删除 `CableLossPage`、`CableLossMonitor`、`_CableStatCell` 及页面专属接线宿主；共享线损会话、投影与接线图模型保持。
 - **技术决定**为旧测试按同一用户行为验证 QML 或共享会话，不缩小覆盖；页面删除后路径 1/2、取消、迟到确认与结果保留仍有用例。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python -m unittest tests.ui.test_cable_loss_page -v` 输出 `OK`；`& $python tools/run_tests.py --layer integration` 输出 `OK`。
+  - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_main_window_flow --integration-module tests.integration.test_cable_loss_wait_cancellation` 含 `test_cable_loss_page` 通过。
   - 零引用判定：`cable_loss_page`、`CableLossPage`、`CableLossMonitor` 的零引用命令输出为空。
   - 清单核对：路径 1/2、取消、迟到确认、结果保留和完整 Mock 路径逐项通过；台账 H3 行更新。
 - **失败模式**为：仍有动态工厂或测试引用就删除；迁移断言只删旧断言而未补 QML 行为覆盖。
@@ -924,13 +926,13 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H4 退役驱动映射 Widgets 页面
 
-- [ ] 完成。预计一天。依赖 H3。
+- [ ] **H4** 完成。预计一天。依赖 H3。
 - **变更类别**为纯删除 / 退役。
 - **修改范围**为 `presentation/qt/driver_mapping_page.py`、`presentation/qt/pages.py`（驱动映射页面工厂）、`tests/ui/test_driver_mapping_page.py`、`tests/integration/test_main_window_flow.py`。
 - **执行策略**为迁移校准加载、启动及浏览断言后删除 Widgets 页面，清理该页独占资源。
 - **技术决定**为存量输入兼容继续由共享投影覆盖，页面删除后仍有对应回归用例；共享校准选择与结果归一化保持。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python -m unittest tests.ui.test_driver_mapping_page -v` 输出 `OK`；`& $python tools/run_tests.py --layer integration` 输出 `OK`。
+  - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_main_window_flow` 含 `test_driver_mapping_page` 通过。
   - 零引用判定：`driver_mapping_page`、`DriverMappingPage` 的零引用命令输出为空。
   - 清单核对：驱动映射及有驱放完整 Mock 路径通过；台账 H4 行更新。
 - **失败模式**为：页面独占资源未清理；存量输入兼容用例随页面一起删除。
@@ -938,13 +940,13 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H5 退役功放 Widgets 页面
 
-- [ ] 完成。预计一天。依赖 H4。
+- [ ] **H5** 完成。预计一天。依赖 H4。
 - **变更类别**为纯删除 / 退役。
 - **修改范围**为 `presentation/qt/amplifier_page.py`、`presentation/qt/pages.py`（功放页面工厂）、`presentation/qt/quick/measurement_controls.py`（`QuickMeasurementControls`/`_QuickActionProxy`，最后调用方清零后删除）、`tests/ui/test_amplifier_page.py`。
 - **执行策略**为迁移模式、恢复进度及终态测试，删除页面和其最后使用的专属读数控件。
 - **技术决定**为保留共享会话和 `RecoveryProgressWindow`，关窗等待及失败重试覆盖延续到独立窗口；恢复窗口生命周期用例不得随页面删除。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python -m unittest tests.ui.test_amplifier_page tests.integration.test_amplifier_recovery_progress -v` 输出 `OK`；`& $python tools/run_tests.py --layer integration` 输出 `OK`。
+  - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_amplifier_recovery_progress --integration-module tests.integration.test_main_window_flow` 含 `test_amplifier_page` 通过。
   - 零引用判定：`amplifier_page`、`AmplifierPage`、`QuickMeasurementControls` 的零引用命令输出为空。
   - 清单核对：两模式、停止、恢复及完整 Mock 路径通过；台账 H5 行更新。
 - **失败模式**为：恢复窗口用例随页面删除，关窗等待失去覆盖；专属读数控件仍有调用方。
@@ -952,13 +954,13 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H6 退役历史结果 Widgets 页面
 
-- [ ] 完成。预计一天。依赖 H5。
+- [ ] **H6** 完成。预计一天。依赖 H5。
 - **变更类别**为纯删除 / 退役。
 - **修改范围**为 `presentation/qt/visualization_page.py`、`presentation/qt/history_result_dialog.py`、`presentation/qt/pages.py`（历史页面工厂）、`tests/ui/test_visualization_page.py`、`tests/integration/test_visualization_export.py`、`tests/integration/test_history_window_shutdown.py`。
 - **执行策略**为迁移报告、导出目的地、载入失败保留结果、后台关闭等断言，解除旧页面和弹窗装配后删除。
 - **技术决定**为保留 `HistoryViewModel`、后台任务和导出服务，原生文件对话框验证继续覆盖独立 QML；历史文件兼容用例保持。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python -m unittest tests.ui.test_visualization_page tests.ui.test_history_view_model -v` 输出 `OK`；`& $python tools/run_tests.py --layer integration` 输出 `OK`。
+  - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_visualization_export --integration-module tests.integration.test_history_window_shutdown` 含 `test_visualization_page`、`test_history_view_model` 通过。
   - 零引用判定：`visualization_page`、`VisualizationPage`、`history_result_dialog` 的零引用命令输出为空。
   - 清单核对：历史隔离、报告、导出与关闭用例及完整 Mock 路径通过；台账 H6 行更新。
 - **失败模式**为：原生文件对话框验证随旧页面删除；载入失败保留结果的行为失去覆盖。
@@ -966,13 +968,13 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H7 退役欢迎 Widgets 页面
 
-- [ ] 完成。预计一天。依赖 H6。
+- [ ] **H7** 完成。预计一天。依赖 H6。
 - **变更类别**为纯删除 / 退役。
 - **修改范围**为 `presentation/qt/welcome_page.py`、`presentation/qt/main_window.py`（欢迎装配）、`presentation/qt/pages.py`、`tests/ui/test_welcome_page.py`、`tests/integration/test_main_window_flow.py`。
 - **执行策略**为将模式选择、键盘和配置载入覆盖迁到 QML，删除 `WelcomePage`、`ModeChoiceButton` 和旧窗口欢迎装配；`welcome_paint.py`、图片与共享模式编辑接口保留。
 - **技术决定**为核对 `apply_test_mode` 的最后消费者后再处理：`welcome_page.apply_test_mode` 是 `test_mode.apply_test_mode` 的再导出，最后消费者为 `main_window.py` 与旧测试，移除步骤登记为 H11；`test_mode.apply_test_mode` 保留。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python -m unittest tests.ui.test_welcome_page tests.ui.test_quick_mode_button -v` 输出 `OK`；`& $python tools/run_tests.py --layer integration` 输出 `OK`。
+  - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_main_window_flow` 含 `test_welcome_page`、`test_quick_mode_button` 通过。
   - 零引用判定：`WelcomePage`、`ModeChoiceButton` 的零引用命令输出为空；`apply_test_mode` 仅剩 `test_mode.py` 与登记的消费者。
   - 清单核对：欢迎导航、两模式和完整 Mock 路径通过；欢迎模块残留辅助有明确公共落点；台账 H7 行更新。
 - **失败模式**为：`apply_test_mode` 再导出随页面删除而误删，旧测试/窗口导入失败；`welcome_paint.py` 被一并删除。
@@ -980,13 +982,13 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H8a 退役仪器配置 Widgets 页面
 
-- [ ] 完成。预计一天。依赖 H7。
+- [ ] **H8a** 完成。预计一天。依赖 H7。
 - **变更类别**为纯删除 / 退役。
 - **修改范围**为 `presentation/qt/instrument_setup_page.py`、`presentation/qt/pages.py`（仪器配置页面工厂）、`tests/integration/test_main_window_flow.py`、`tests/integration/test_independent_configuration_wizard.py`。
 - **执行策略**为迁移绑定、选择、前后导航与状态交接覆盖，解除页面装配后删除该视图。
 - **技术决定**为继续通过现有配置会话及设备绑定服务处理选择，发现面板测试在 H8b 迁移。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python tools/run_tests.py --layer integration` 输出 `OK`。
+  - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_main_window_flow --integration-module tests.integration.test_independent_configuration_wizard --integration-module tests.integration.device_discovery.test_connection_page` 通过。
   - 零引用判定：`instrument_setup_page`、`InstrumentSetupPage` 的零引用命令输出为空。
   - 清单核对：绑定写入、绑定拒绝、模式切换、导航和完整 Mock 路径通过；台账 H8a 行更新。
 - **失败模式**为：绑定拒绝或模式切换用例随页面删除；发现面板仍经该页跳转。
@@ -994,13 +996,13 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H8b 退役发现 Widgets 面板
 
-- [ ] 完成。预计一天。依赖 H8a。
+- [ ] **H8b** 完成。预计一天。依赖 H8a。
 - **变更类别**为纯删除 / 退役。
 - **修改范围**为 `presentation/qt/instrument_discovery_panel.py`、`presentation/qt/quick/discovery.py`、`presentation/qt/quick/discovery_session.py`、`tests/integration/device_discovery/test_discovery_phase.py`、`tests/integration/test_independent_configuration_wizard.py`。
 - **执行策略**为迁移扫描、取消、关闭和卡片交互测试后删除 `InstrumentDiscoveryPanel`，清理已失去消费者的布局与旧卡片控件。
 - **技术决定**为保留 C 阶段 worker、发现流程和设备绑定服务，扫描真实线程退出协议继续覆盖；QML 发现页只消费流程快照。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python tools/run_tests.py --layer integration` 输出 `OK`。
+  - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.device_discovery.test_discovery_phase --integration-module tests.integration.test_independent_configuration_wizard` 通过。
   - 零引用判定：`instrument_discovery_panel`、`InstrumentDiscoveryPanel` 的零引用命令输出为空。
   - 清单核对：发现、旧代次结果、关闭扫描及完整 Mock 路径通过；台账 H8b 行更新。
 - **失败模式**为：面板删除后面板专属布局/卡片控件仍被导入；线程退出协议失去覆盖。
@@ -1008,13 +1010,13 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H9a 退役排布 Widgets 页面
 
-- [ ] 完成。预计一天。依赖 H8b。
+- [ ] **H9a** 完成。预计一天。依赖 H8b。
 - **变更类别**为纯删除 / 退役。
 - **修改范围**为 `presentation/qt/rack_overview_page.py`、`presentation/qt/pages.py`（排布页面工厂）、`presentation/qt/card_deal_animation.py`（最后宿主装配）、`tests/ui/test_rack_overview_page.py`、`tests/integration/test_main_window_flow.py`。
 - **执行策略**为迁移点选、拖动、键盘、只读和往返动画覆盖，解除页面注册后删除 `RackOverviewPage` 与 `_RackBoard`，旧覆盖层按最后调用方清理。
 - **技术决定**为保留公共架位规则、卡片绘制和变形场景；卡片绘制与场景已由 B 阶段抽出，不随页面删除。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python -m unittest tests.ui.test_rack_overview_page -v` 输出 `OK`；`& $python tools/run_tests.py --layer integration` 输出 `OK`。
+  - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_main_window_flow` 含 `test_rack_overview_page` 通过。
   - 零引用判定：`RackOverviewPage`、`_RackBoard`、`rack_overview_page` 的零引用命令输出为空。
   - 清单核对：排布、卡片往返、动效关闭及完整 Mock 路径通过；台账 H9a 行更新。
 - **失败模式**为：公共架位规则/卡片绘制被误随页面删除；排布专属覆盖层仍有调用方。
@@ -1022,13 +1024,13 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H9b 退役电源 Widgets 页面
 
-- [ ] 完成。预计一天。依赖 H9a。
+- [ ] **H9b** 完成。预计一天。依赖 H9a。
 - **变更类别**为纯删除 / 退役。
 - **修改范围**为 `presentation/qt/power_configuration_page.py`、`presentation/qt/power_card.py`（`PowerSupplyCard` 及子控件）、`presentation/qt/config_power_section.py`（`PowerFormSection`）、`presentation/qt/power_card_morph.py`（`PowerCardMorphOverlay` 最后装配）、`presentation/qt/pages.py`（电源页面工厂）、`tests/ui/test_power_configuration_page.py`、`tests/ui/test_power_card.py`。
 - **执行策略**为迁移卡面编辑、设备重绑、计划回填与保存覆盖，删除页面、`PowerFormSection`、`PowerSupplyCard` 及其子控件，以及已无调用方的展开覆盖层。
 - **技术决定**为保留公共电源卡模型、绘制、计划状态和场景模块；配置编辑沿用公共表单适配；B1 若保留再导出，本步清零。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python -m unittest tests.ui.test_power_configuration_page tests.ui.test_power_card tests.integration.test_quick_configuration_wizard -v` 输出 `OK`；`& $python tools/run_tests.py --layer integration` 输出 `OK`。
+  - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_quick_configuration_wizard` 含 `test_power_configuration_page`、`test_power_card` 通过。
   - 零引用判定：`PowerConfigurationPage`、`PowerFormSection`、`PowerSupplyCard`、`PowerCardMorphOverlay` 的零引用命令输出为空。
   - 清单核对：重绑、计划保存、无驱放、只读及完整 Mock 路径通过；台账 H9b 行更新。
 - **失败模式**为：公共电源卡绘制/模型被误删；B1 再导出未清零，`power_card.py` 仍残留符号。
@@ -1036,13 +1038,13 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H10 退役测试配置 Widgets 页面
 
-- [ ] 完成。预计一天。依赖 H9b。
+- [ ] **H10** 完成。预计一天。依赖 H9b。
 - **变更类别**为纯删除 / 退役。
 - **修改范围**为 `presentation/qt/test_configuration_page.py`、`presentation/qt/config_form_bindings.py`、`presentation/qt/config_form_adapter.py`、`presentation/qt/quick/configuration_form.py`（混合宿主绑定部分）、`presentation/qt/pages.py`（测试配置页面工厂）、`tests/ui/test_config_page.py`。
 - **执行策略**为迁移配置往返、只读、连接交接与清理失败覆盖，删除页面和 `quick/configuration_form.py` 的混合宿主绑定部分。
 - **技术决定**为保留共享字段描述、编辑状态、表单适配及最终化事务；输入辅助按实际剩余调用方处理，QML 只保留纯字段与校验绑定。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python -m unittest tests.ui.test_config_page tests.integration.test_config_save_roundtrip -v` 输出 `OK`；`& $python -m unittest tests.integration.test_independent_configuration_wizard -v` 输出 `OK`。
+  - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_config_save_roundtrip --integration-module tests.integration.test_independent_configuration_wizard` 含 `test_config_page` 通过。
   - 零引用判定：`TestConfigurationPage`、`test_configuration_page` 的零引用命令输出为空。
   - 清单核对：旧配置、多段扫描、非法输入、连接取消、失败重试与完整 Mock 路径通过；台账 H10 行更新。
 - **失败模式**为：共享字段/编辑状态被随页面删除；QML 绑定仍引用混合宿主。
@@ -1050,13 +1052,13 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H11 清理混合窗口、注册表与剩余宿主
 
-- [ ] 完成。预计一天。依赖 H2～H10。
+- [ ] **H11** 完成。预计一天。依赖 H2～H10。
 - **变更类别**为纯删除 / 退役。
 - **修改范围**为 `presentation/qt/main_window.py`、`presentation/qt/pages.py`、`presentation/qt/quick/host.py`、`presentation/qt/measurement_workspace.py`、`presentation/qt/workspace_binding.py`、`presentation/qt/status_panel.py`、`presentation/qt/quick/status_line.py`、`presentation/qt/quick/measurement_controls.py`、`presentation/qt/quick/snapshot.py`、`presentation/qt/connection_dialog.py`、`presentation/qt/configuration_snapshot_actions.py`、`tests/ui/test_main_window.py`、`tests/integration/test_main_window_flow.py`、`tools/capture_qml_widget_baseline.py`、`tools/capture_discovery_interaction.py`、`tools/capture_welcome_interaction.py`、`tools/qml_widget_parity.py`、`tools/launch_stage_four_display_acceptance.py`。
 - **执行策略**为确认 D6 的公共绑定迁移已完成，删除旧窗口 `MainWindow`、`build_application` 的混合装配、`pages.py` 注册工厂、`QuickHost`、`MeasurementWorkspace`、`WorkspaceBinding`、`StatusPanel`/`StatusSlot`、`ConnectionDialog`、`ConfigurationSnapshotActions`，逐项清理 H2 登记的最后引用、D2d～D2f 拆出的状态行/测量控制/快照宿主及退役期间的内部测试工厂；历史基准采集工具按归档版本复现或更新为当前 QML 采集。
 - **技术决定**为现有控制器绑定的断连、弱引用和关闭协议延续到 `controller_binding.py`；Agg 图表、适配器、资源注册及报表继续由 QML 装配使用；`main_window.py` 不再保留可被生产入口误加载的混合装配。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python tools/run_tests.py --layer integration` 输出 `OK`；`& $python launcher.py --check` 退出码为 0。
+  - 命令判定：`& $python tools/run_tests.py` 全量通过；`& $python launcher.py --check` 退出码为 0。
   - 零引用判定：`MainWindow`、`QuickHost`、`MeasurementWorkspace`、`WorkspaceBinding`、`ConfigurationSnapshotActions`、`QuickStageRail`、`WorkspaceStatusBadge`、`StageResultPicker`、`_SnapshotDialog`、`SnapshotPicker`、`request_name`、`quick.status_line.StatusPanel` 及 H2 登记表全部符号的零引用命令输出为空；`pages.py` 的 Widgets 注册工厂无残留。
   - 清单核对：H2 登记的最后引用逐项清零；内部测试工厂用途与删除记录完整；基线采集工具可执行且使用 QML 生产入口或归档版本。
 - **失败模式**为：旧装配仍有间接引用；`QuickHost` 被 QML 注册类型间接使用；采集工具未迁移，H12 无法收口。
@@ -1064,7 +1066,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H12 最终边界、资源与兼容性收口
 
-- [ ] 完成。预计一天。依赖 H11。
+- [ ] **H12** 完成。预计一天。依赖 H11。
 - **变更类别**为纯删除 / 退役。
 - **修改范围**为 `tests/test_presentation_boundaries.py`、`tests/test_architecture_dependencies.py`、`release_manifest.py`、`tests/test_qml_release_gate.py`、`launcher.py` 帮助文字、`release_manifest.py` 目录式发布清单与资源声明、`presentation/qt/pages.py`（`PageContext` 残留）、`docs/技术债调研报告.md`、`docs/QML视觉等价与Widgets退役短路线图.md`、`docs/Qt Widgets 到 QML 分阶段重构计划.md`。
 - **执行策略**为核对页面登记、`PageContext` 和旧入口基线，删除随退役失效的登记并保留替代行为覆盖。核对 `release_manifest.py` 的目录式发布范围和实际产物，清除确无消费者的资源。明确 `--widgets` 的最终语义：按 H1 已定的退役提示永久删除并保留错误提示，或仅保留隐藏的内部测试参数；同步帮助文字、启动测试和文档，不再引入其他语义。
@@ -1189,6 +1191,6 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 一个阶段完成的判定为：该阶段全部步骤已勾选，且阶段出口判据全部通过。阶段复选框在所属步骤全部完成后勾选；阶段收口审查通过后再勾选阶段复选框。
 
-执行记录文件为 `docs/PG-05双前端共享内核与Widgets退役执行计划-执行记录.md`，按本地私有提示词 `.opencode/prompt/执行记录模板.md` 新建并只追加（`.opencode/prompt/` 不入库）。每个步骤记录至少包含：基线提交、实际修改文件、命令与结果、反证、未授权决定、计划澄清/范围偏差、判定、证据位置、剩余差异；偏差写入偏差台账，步骤拆分或落点调整记录原因及后继步骤，原有验收条件不得删除。计划文档只保留计划与修订，不承载执行日志与偏差台账。
+执行记录按[单步执行约定](pg05/README.md)只追加。每步记录基线提交、修改范围、影响模块与整层出口、判定、反证、证据位置与剩余差异；命令原文与结果保存在步骤证据。未授权决定、计划澄清及偏差写入主台账，步骤拆分或落点调整记录原因及后继步骤，原有验收条件不得删除。计划文档只保留计划与修订。
 
 阶段完成后的文档同步：按各阶段出口证据更新[技术债调研报告 PG-05](技术债调研报告.md#pg-05-双前端共享内核与-widgets-退役)、[短路线图](QML视觉等价与Widgets退役短路线图.md)与[Qt Widgets 到 QML 分阶段重构计划](Qt%20Widgets%20到%20QML%20分阶段重构计划.md)中的对应工作项状态；本计划只修订计划本身。

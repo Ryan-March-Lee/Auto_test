@@ -760,7 +760,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### F8 功放页面签收
 
-- [ ] **F8** 完成。预计一天。
+- [x] **F8** 完成。预计一天。
 - **变更类别**为视觉等价。
 - **修改范围**为 `presentation/qt/quick/MeasurementResults.qml`、`presentation/qt/quick/MeasurementWorkspace.qml`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/quick/RecoveryProgressWindow.qml`、`docs/qml-widget-baseline/phase-1-amplifier/README.md`。
 - **执行策略**为覆盖两种驱放模式、运行、停止、恢复中与归档终态，补齐读数与切页关键帧；证据更新 `docs/qml-widget-baseline/phase-1-amplifier/`。

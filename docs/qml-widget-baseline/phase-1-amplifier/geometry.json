@@ -549,6 +549,554 @@
         "withinTolerance": true
       }
     },
+    "selected": {
+      "page": {
+        "widgets": [
+          16,
+          54,
+          1252,
+          754
+        ],
+        "qml": [
+          16.0,
+          54.0,
+          1252.0,
+          754.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "left": {
+        "widgets": [
+          16,
+          58,
+          288,
+          750
+        ],
+        "qml": [
+          16.0,
+          58.0,
+          288.0,
+          750.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "console": {
+        "widgets": [
+          16,
+          58,
+          288,
+          208
+        ],
+        "qml": [
+          16.0,
+          58.0,
+          288.0,
+          209.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "withinTolerance": true
+      },
+      "controls": {
+        "widgets": [
+          16,
+          278,
+          288,
+          151
+        ],
+        "qml": [
+          16.0,
+          279.0,
+          288.0,
+          151.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "status": {
+        "widgets": [
+          16,
+          441,
+          288,
+          32
+        ],
+        "qml": [
+          16.0,
+          442.0,
+          288.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "result": {
+        "widgets": [
+          316,
+          58,
+          952,
+          750
+        ],
+        "qml": [
+          316.0,
+          58.0,
+          952.0,
+          750.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "header": {
+        "widgets": [
+          333,
+          97,
+          918,
+          96
+        ],
+        "qml": [
+          333.0,
+          97.0,
+          918.0,
+          96.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plot": {
+        "widgets": [
+          333,
+          203,
+          918,
+          589
+        ],
+        "qml": [
+          333.0,
+          203.0,
+          918.0,
+          589.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "divider": {
+        "widgets": [
+          1081,
+          15,
+          1,
+          22
+        ],
+        "qml": [
+          1081.0,
+          15.0,
+          1.0,
+          22.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "badge": {
+        "widgets": [
+          1094.0,
+          15.0,
+          70.0,
+          21.0
+        ],
+        "qml": [
+          1094.0,
+          15.0,
+          70.0,
+          21.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "configure": {
+        "widgets": [
+          1208,
+          10,
+          56,
+          32
+        ],
+        "qml": [
+          1208.0,
+          10.0,
+          56.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomOut": {
+        "widgets": [
+          1091.0,
+          203.0,
+          48.0,
+          32.0
+        ],
+        "qml": [
+          1091.0,
+          203.0,
+          48.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomIn": {
+        "widgets": [
+          1143.0,
+          203.0,
+          48.0,
+          32.0
+        ],
+        "qml": [
+          1143.0,
+          203.0,
+          48.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomReset": {
+        "widgets": [
+          1195.0,
+          203.0,
+          56.0,
+          32.0
+        ],
+        "qml": [
+          1195.0,
+          203.0,
+          56.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "viewport": {
+        "widgets": [
+          333.0,
+          239.0,
+          918.0,
+          553.0
+        ],
+        "qml": [
+          333.0,
+          239.0,
+          918.0,
+          553.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "startCableLoss": {
+        "widgets": [
+          33.0,
+          341.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          33.0,
+          342.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stopCableLoss": {
+        "widgets": [
+          164.0,
+          341.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          164.0,
+          342.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "loadCableLoss": {
+        "widgets": [
+          33.0,
+          381.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          33.0,
+          382.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "viewCableDiagram": {
+        "widgets": [
+          164.0,
+          381.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          164.0,
+          382.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_cable_loss": {
+        "widgets": [
+          16.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          16.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_driver_mapping": {
+        "widgets": [
+          281.0,
+          0.0,
+          258.0,
+          52.0
+        ],
+        "qml": [
+          281.0,
+          0.0,
+          258.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_amplifier": {
+        "widgets": [
+          547.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          547.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_visualization": {
+        "widgets": [
+          812.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          812.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "consoleTitle": {
+        "widgets": [
+          33,
+          73,
+          254,
+          14
+        ],
+        "qml": [
+          33.0,
+          73.0,
+          254.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "controlsTitle": {
+        "widgets": [
+          33,
+          293,
+          254,
+          14
+        ],
+        "qml": [
+          33.0,
+          294.0,
+          254.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "resultTitle": {
+        "widgets": [
+          333,
+          73,
+          918,
+          14
+        ],
+        "qml": [
+          333.0,
+          73.0,
+          918.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      }
+    },
     "running": {
       "page": {
         "widgets": [
@@ -856,6 +1404,1102 @@
           278.0,
           918.0,
           514.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "startCableLoss": {
+        "widgets": [
+          33.0,
+          341.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          33.0,
+          342.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stopCableLoss": {
+        "widgets": [
+          164.0,
+          341.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          164.0,
+          342.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "loadCableLoss": {
+        "widgets": [
+          33.0,
+          381.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          33.0,
+          382.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "viewCableDiagram": {
+        "widgets": [
+          164.0,
+          381.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          164.0,
+          382.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_cable_loss": {
+        "widgets": [
+          16.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          16.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_driver_mapping": {
+        "widgets": [
+          281.0,
+          0.0,
+          258.0,
+          52.0
+        ],
+        "qml": [
+          281.0,
+          0.0,
+          258.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_amplifier": {
+        "widgets": [
+          547.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          547.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_visualization": {
+        "widgets": [
+          812.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          812.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "consoleTitle": {
+        "widgets": [
+          33,
+          73,
+          254,
+          14
+        ],
+        "qml": [
+          33.0,
+          73.0,
+          254.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "controlsTitle": {
+        "widgets": [
+          33,
+          293,
+          254,
+          14
+        ],
+        "qml": [
+          33.0,
+          294.0,
+          254.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "resultTitle": {
+        "widgets": [
+          333,
+          73,
+          918,
+          14
+        ],
+        "qml": [
+          333.0,
+          73.0,
+          918.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      }
+    },
+    "stopping": {
+      "page": {
+        "widgets": [
+          16,
+          54,
+          1252,
+          754
+        ],
+        "qml": [
+          16.0,
+          54.0,
+          1252.0,
+          754.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "left": {
+        "widgets": [
+          16,
+          58,
+          288,
+          750
+        ],
+        "qml": [
+          16.0,
+          58.0,
+          288.0,
+          750.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "console": {
+        "widgets": [
+          16,
+          58,
+          288,
+          208
+        ],
+        "qml": [
+          16.0,
+          58.0,
+          288.0,
+          209.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "withinTolerance": true
+      },
+      "controls": {
+        "widgets": [
+          16,
+          278,
+          288,
+          151
+        ],
+        "qml": [
+          16.0,
+          279.0,
+          288.0,
+          151.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "status": {
+        "widgets": [
+          16,
+          441,
+          288,
+          32
+        ],
+        "qml": [
+          16.0,
+          442.0,
+          288.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "result": {
+        "widgets": [
+          316,
+          58,
+          952,
+          750
+        ],
+        "qml": [
+          316.0,
+          58.0,
+          952.0,
+          750.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "header": {
+        "widgets": [
+          333,
+          97,
+          918,
+          99
+        ],
+        "qml": [
+          333.0,
+          97.0,
+          918.0,
+          99.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plot": {
+        "widgets": [
+          333,
+          206,
+          918,
+          586
+        ],
+        "qml": [
+          333.0,
+          206.0,
+          918.0,
+          586.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "divider": {
+        "widgets": [
+          1081,
+          15,
+          1,
+          22
+        ],
+        "qml": [
+          1081.0,
+          15.0,
+          1.0,
+          22.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "badge": {
+        "widgets": [
+          1094.0,
+          15.0,
+          70.0,
+          21.0
+        ],
+        "qml": [
+          1094.0,
+          15.0,
+          70.0,
+          21.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "configure": {
+        "widgets": [
+          1208,
+          10,
+          56,
+          32
+        ],
+        "qml": [
+          1208.0,
+          10.0,
+          56.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomOut": {
+        "widgets": [
+          1091.0,
+          242.0,
+          48.0,
+          32.0
+        ],
+        "qml": [
+          1091.0,
+          242.0,
+          48.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomIn": {
+        "widgets": [
+          1143.0,
+          242.0,
+          48.0,
+          32.0
+        ],
+        "qml": [
+          1143.0,
+          242.0,
+          48.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomReset": {
+        "widgets": [
+          1195.0,
+          242.0,
+          56.0,
+          32.0
+        ],
+        "qml": [
+          1195.0,
+          242.0,
+          56.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "viewport": {
+        "widgets": [
+          333.0,
+          278.0,
+          918.0,
+          514.0
+        ],
+        "qml": [
+          333.0,
+          278.0,
+          918.0,
+          514.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "startCableLoss": {
+        "widgets": [
+          33.0,
+          341.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          33.0,
+          342.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stopCableLoss": {
+        "widgets": [
+          164.0,
+          341.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          164.0,
+          342.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "loadCableLoss": {
+        "widgets": [
+          33.0,
+          381.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          33.0,
+          382.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "viewCableDiagram": {
+        "widgets": [
+          164.0,
+          381.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          164.0,
+          382.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_cable_loss": {
+        "widgets": [
+          16.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          16.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_driver_mapping": {
+        "widgets": [
+          281.0,
+          0.0,
+          258.0,
+          52.0
+        ],
+        "qml": [
+          281.0,
+          0.0,
+          258.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_amplifier": {
+        "widgets": [
+          547.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          547.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_visualization": {
+        "widgets": [
+          812.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          812.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "consoleTitle": {
+        "widgets": [
+          33,
+          73,
+          254,
+          14
+        ],
+        "qml": [
+          33.0,
+          73.0,
+          254.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "controlsTitle": {
+        "widgets": [
+          33,
+          293,
+          254,
+          14
+        ],
+        "qml": [
+          33.0,
+          294.0,
+          254.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "resultTitle": {
+        "widgets": [
+          333,
+          73,
+          918,
+          14
+        ],
+        "qml": [
+          333.0,
+          73.0,
+          918.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      }
+    },
+    "stopped": {
+      "page": {
+        "widgets": [
+          16,
+          54,
+          1252,
+          754
+        ],
+        "qml": [
+          16.0,
+          54.0,
+          1252.0,
+          754.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "left": {
+        "widgets": [
+          16,
+          58,
+          288,
+          750
+        ],
+        "qml": [
+          16.0,
+          58.0,
+          288.0,
+          750.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "console": {
+        "widgets": [
+          16,
+          58,
+          288,
+          208
+        ],
+        "qml": [
+          16.0,
+          58.0,
+          288.0,
+          209.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "withinTolerance": true
+      },
+      "controls": {
+        "widgets": [
+          16,
+          278,
+          288,
+          151
+        ],
+        "qml": [
+          16.0,
+          279.0,
+          288.0,
+          151.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "status": {
+        "widgets": [
+          16,
+          441,
+          288,
+          32
+        ],
+        "qml": [
+          16.0,
+          442.0,
+          288.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "result": {
+        "widgets": [
+          316,
+          58,
+          952,
+          750
+        ],
+        "qml": [
+          316.0,
+          58.0,
+          952.0,
+          750.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "header": {
+        "widgets": [
+          333,
+          97,
+          918,
+          96
+        ],
+        "qml": [
+          333.0,
+          97.0,
+          918.0,
+          96.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plot": {
+        "widgets": [
+          333,
+          203,
+          918,
+          589
+        ],
+        "qml": [
+          333.0,
+          203.0,
+          918.0,
+          589.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "divider": {
+        "widgets": [
+          1081,
+          15,
+          1,
+          22
+        ],
+        "qml": [
+          1081.0,
+          15.0,
+          1.0,
+          22.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "badge": {
+        "widgets": [
+          1094.0,
+          15.0,
+          70.0,
+          21.0
+        ],
+        "qml": [
+          1094.0,
+          15.0,
+          70.0,
+          21.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "configure": {
+        "widgets": [
+          1208,
+          10,
+          56,
+          32
+        ],
+        "qml": [
+          1208.0,
+          10.0,
+          56.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomOut": {
+        "widgets": [
+          1091.0,
+          239.0,
+          48.0,
+          32.0
+        ],
+        "qml": [
+          1091.0,
+          239.0,
+          48.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomIn": {
+        "widgets": [
+          1143.0,
+          239.0,
+          48.0,
+          32.0
+        ],
+        "qml": [
+          1143.0,
+          239.0,
+          48.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomReset": {
+        "widgets": [
+          1195.0,
+          239.0,
+          56.0,
+          32.0
+        ],
+        "qml": [
+          1195.0,
+          239.0,
+          56.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "viewport": {
+        "widgets": [
+          333.0,
+          275.0,
+          918.0,
+          517.0
+        ],
+        "qml": [
+          333.0,
+          275.0,
+          918.0,
+          517.0
         ],
         "delta": [
           0.0,
@@ -2192,7 +3836,3165 @@
         ],
         "withinTolerance": true
       }
+    },
+    "revisited": {
+      "page": {
+        "widgets": [
+          16,
+          54,
+          1252,
+          754
+        ],
+        "qml": [
+          16.0,
+          54.0,
+          1252.0,
+          754.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "left": {
+        "widgets": [
+          16,
+          58,
+          288,
+          750
+        ],
+        "qml": [
+          16.0,
+          58.0,
+          288.0,
+          750.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "console": {
+        "widgets": [
+          16,
+          58,
+          288,
+          208
+        ],
+        "qml": [
+          16.0,
+          58.0,
+          288.0,
+          209.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "withinTolerance": true
+      },
+      "controls": {
+        "widgets": [
+          16,
+          278,
+          288,
+          151
+        ],
+        "qml": [
+          16.0,
+          279.0,
+          288.0,
+          151.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "status": {
+        "widgets": [
+          16,
+          441,
+          288,
+          32
+        ],
+        "qml": [
+          16.0,
+          442.0,
+          288.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "result": {
+        "widgets": [
+          316,
+          58,
+          952,
+          750
+        ],
+        "qml": [
+          316.0,
+          58.0,
+          952.0,
+          750.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "header": {
+        "widgets": [
+          333,
+          97,
+          918,
+          96
+        ],
+        "qml": [
+          333.0,
+          97.0,
+          918.0,
+          96.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plot": {
+        "widgets": [
+          333,
+          203,
+          918,
+          589
+        ],
+        "qml": [
+          333.0,
+          203.0,
+          918.0,
+          589.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "divider": {
+        "widgets": [
+          1081,
+          15,
+          1,
+          22
+        ],
+        "qml": [
+          1081.0,
+          15.0,
+          1.0,
+          22.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "badge": {
+        "widgets": [
+          1094.0,
+          15.0,
+          70.0,
+          21.0
+        ],
+        "qml": [
+          1094.0,
+          15.0,
+          70.0,
+          21.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "configure": {
+        "widgets": [
+          1208,
+          10,
+          56,
+          32
+        ],
+        "qml": [
+          1208.0,
+          10.0,
+          56.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomOut": {
+        "widgets": [
+          1091.0,
+          239.0,
+          48.0,
+          32.0
+        ],
+        "qml": [
+          1091.0,
+          239.0,
+          48.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomIn": {
+        "widgets": [
+          1143.0,
+          239.0,
+          48.0,
+          32.0
+        ],
+        "qml": [
+          1143.0,
+          239.0,
+          48.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "plotZoomReset": {
+        "widgets": [
+          1195.0,
+          239.0,
+          56.0,
+          32.0
+        ],
+        "qml": [
+          1195.0,
+          239.0,
+          56.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "viewport": {
+        "widgets": [
+          333.0,
+          275.0,
+          918.0,
+          517.0
+        ],
+        "qml": [
+          333.0,
+          275.0,
+          918.0,
+          517.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "startCableLoss": {
+        "widgets": [
+          33.0,
+          341.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          33.0,
+          342.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stopCableLoss": {
+        "widgets": [
+          164.0,
+          341.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          164.0,
+          342.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "loadCableLoss": {
+        "widgets": [
+          33.0,
+          381.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          33.0,
+          382.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "viewCableDiagram": {
+        "widgets": [
+          164.0,
+          381.0,
+          123.0,
+          32.0
+        ],
+        "qml": [
+          164.0,
+          382.0,
+          123.0,
+          32.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_cable_loss": {
+        "widgets": [
+          16.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          16.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_driver_mapping": {
+        "widgets": [
+          281.0,
+          0.0,
+          258.0,
+          52.0
+        ],
+        "qml": [
+          281.0,
+          0.0,
+          258.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_amplifier": {
+        "widgets": [
+          547.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          547.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "stage_visualization": {
+        "widgets": [
+          812.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "qml": [
+          812.0,
+          0.0,
+          257.0,
+          52.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "consoleTitle": {
+        "widgets": [
+          33,
+          73,
+          254,
+          14
+        ],
+        "qml": [
+          33.0,
+          73.0,
+          254.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "controlsTitle": {
+        "widgets": [
+          33,
+          293,
+          254,
+          14
+        ],
+        "qml": [
+          33.0,
+          294.0,
+          254.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      },
+      "resultTitle": {
+        "widgets": [
+          333,
+          73,
+          918,
+          14
+        ],
+        "qml": [
+          333.0,
+          73.0,
+          918.0,
+          14.0
+        ],
+        "delta": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "withinTolerance": true
+      }
     }
   },
-  "controlStatesEqual": true
+  "controlStatesEqual": true,
+  "statesEqual": true,
+  "business": {
+    "idle": {
+      "driverMode": {
+        "widgets": true,
+        "qml": true,
+        "equal": true
+      },
+      "readout": {
+        "widgets": {
+          "frequency": "—",
+          "unit": "",
+          "metrics": [
+            [
+              "输出功率",
+              "—",
+              "dBm"
+            ],
+            [
+              "增益",
+              "—",
+              "dB"
+            ],
+            [
+              "效率",
+              "—",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "—",
+              "W"
+            ]
+          ],
+          "browsing": false
+        },
+        "qml": {
+          "frequency": "—",
+          "unit": "",
+          "metrics": [
+            [
+              "输出功率",
+              "—",
+              "dBm"
+            ],
+            [
+              "增益",
+              "—",
+              "dB"
+            ],
+            [
+              "效率",
+              "—",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "—",
+              "W"
+            ]
+          ],
+          "browsing": false
+        },
+        "equal": true
+      },
+      "targetBands": {
+        "widgets": [],
+        "qml": [],
+        "equal": true
+      },
+      "loadTooltip": {
+        "widgets": "加载数据\n线损数据：20261117T060245Z_9b2e7d10.json\n测量时间：2026-11-17T06:02:45.317000+00:00\n驱放数据：20261117T060600Z_5c1d9e42.json\n测量时间：2026-11-17T06:06:00.214000+00:00",
+        "qml": "加载数据\n线损数据：20261117T060245Z_9b2e7d10.json\n测量时间：2026-11-17T06:02:45.317000+00:00\n驱放数据：20261117T060600Z_5c1d9e42.json\n测量时间：2026-11-17T06:06:00.214000+00:00",
+        "equal": true
+      },
+      "controls": {
+        "widgets": {
+          "statusText": "等待测量",
+          "canStart": true,
+          "canStop": false,
+          "canLoad": true
+        },
+        "qml": {
+          "statusText": "等待测量",
+          "canStart": true,
+          "canStop": false,
+          "canLoad": true
+        },
+        "equal": true
+      },
+      "archival": {
+        "widgets": {
+          "headline": "",
+          "detail": "",
+          "tone": "",
+          "canRegenerate": false
+        },
+        "qml": {
+          "headline": "",
+          "detail": "",
+          "tone": "",
+          "canRegenerate": false
+        },
+        "equal": true
+      }
+    },
+    "selected": {
+      "statusMessages": {
+        "widgets": [
+          "已将外部cable_loss结果登记为当前运行的已完成阶段",
+          "已选择主功放线损测量结果：20261117T060245Z_9b2e7d10.json（测量时间：2026-11-17T06:02:45.317000+00:00）",
+          "已将外部driver_mapping结果登记为当前运行的已完成阶段",
+          "已选择主功放驱动映射测量结果：20261117T060600Z_5c1d9e42.json（测量时间：2026-11-17T06:06:00.214000+00:00）"
+        ],
+        "qml": [
+          "已将外部cable_loss结果登记为当前运行的已完成阶段",
+          "已选择主功放测量的校准输入：20261117T060245Z_9b2e7d10.json（2026-11-17T06:02:45.317000+00:00）",
+          "已将外部driver_mapping结果登记为当前运行的已完成阶段",
+          "已选择主功放测量的校准输入：20261117T060600Z_5c1d9e42.json（2026-11-17T06:06:00.214000+00:00）"
+        ],
+        "equal": false
+      },
+      "driverMode": {
+        "widgets": true,
+        "qml": true,
+        "equal": true
+      },
+      "readout": {
+        "widgets": {
+          "frequency": "—",
+          "unit": "",
+          "metrics": [
+            [
+              "输出功率",
+              "—",
+              "dBm"
+            ],
+            [
+              "增益",
+              "—",
+              "dB"
+            ],
+            [
+              "效率",
+              "—",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "—",
+              "W"
+            ]
+          ],
+          "browsing": false
+        },
+        "qml": {
+          "frequency": "—",
+          "unit": "",
+          "metrics": [
+            [
+              "输出功率",
+              "—",
+              "dBm"
+            ],
+            [
+              "增益",
+              "—",
+              "dB"
+            ],
+            [
+              "效率",
+              "—",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "—",
+              "W"
+            ]
+          ],
+          "browsing": false
+        },
+        "equal": true
+      },
+      "targetBands": {
+        "widgets": [],
+        "qml": [],
+        "equal": true
+      },
+      "loadTooltip": {
+        "widgets": "加载数据\n线损数据：20261117T060245Z_9b2e7d10.json\n测量时间：2026-11-17T06:02:45.317000+00:00\n驱放数据：20261117T060600Z_5c1d9e42.json\n测量时间：2026-11-17T06:06:00.214000+00:00",
+        "qml": "加载数据\n线损数据：20261117T060245Z_9b2e7d10.json\n测量时间：2026-11-17T06:02:45.317000+00:00\n驱放数据：20261117T060600Z_5c1d9e42.json\n测量时间：2026-11-17T06:06:00.214000+00:00",
+        "equal": true
+      },
+      "controls": {
+        "widgets": {
+          "statusText": "等待测量",
+          "canStart": true,
+          "canStop": false,
+          "canLoad": true
+        },
+        "qml": {
+          "statusText": "等待测量",
+          "canStart": true,
+          "canStop": false,
+          "canLoad": true
+        },
+        "equal": true
+      },
+      "archival": {
+        "widgets": {
+          "headline": "",
+          "detail": "",
+          "tone": "",
+          "canRegenerate": false
+        },
+        "qml": {
+          "headline": "",
+          "detail": "",
+          "tone": "",
+          "canRegenerate": false
+        },
+        "equal": true
+      }
+    },
+    "running": {
+      "statusMessages": {
+        "widgets": [],
+        "qml": [],
+        "equal": true
+      },
+      "driverMode": {
+        "widgets": true,
+        "qml": true,
+        "equal": true
+      },
+      "readout": {
+        "widgets": {
+          "frequency": "2.0",
+          "unit": "GHz",
+          "metrics": [
+            [
+              "输出功率",
+              "21.2",
+              "dBm"
+            ],
+            [
+              "增益",
+              "21.2",
+              "dB"
+            ],
+            [
+              "效率",
+              "5.2",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "12.00",
+              "W"
+            ]
+          ],
+          "browsing": false
+        },
+        "qml": {
+          "frequency": "2.0",
+          "unit": "GHz",
+          "metrics": [
+            [
+              "输出功率",
+              "21.2",
+              "dBm"
+            ],
+            [
+              "增益",
+              "21.2",
+              "dB"
+            ],
+            [
+              "效率",
+              "5.2",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "12.00",
+              "W"
+            ]
+          ],
+          "browsing": false
+        },
+        "equal": true
+      },
+      "targetBands": {
+        "widgets": [
+          [
+            1,
+            11.1,
+            11.3,
+            "1db 压缩目标"
+          ]
+        ],
+        "qml": [
+          [
+            1,
+            11.1,
+            11.3,
+            "1db 压缩目标"
+          ]
+        ],
+        "equal": true
+      },
+      "loadTooltip": {
+        "widgets": "加载数据\n线损数据：20261117T060245Z_9b2e7d10.json\n测量时间：2026-11-17T06:02:45.317000+00:00\n驱放数据：20261117T060600Z_5c1d9e42.json\n测量时间：2026-11-17T06:06:00.214000+00:00",
+        "qml": "加载数据\n线损数据：20261117T060245Z_9b2e7d10.json\n测量时间：2026-11-17T06:02:45.317000+00:00\n驱放数据：20261117T060600Z_5c1d9e42.json\n测量时间：2026-11-17T06:06:00.214000+00:00",
+        "equal": true
+      },
+      "controls": {
+        "widgets": {
+          "statusText": "测量进行中",
+          "canStart": false,
+          "canStop": true,
+          "canLoad": false
+        },
+        "qml": {
+          "statusText": "测量进行中",
+          "canStart": false,
+          "canStop": true,
+          "canLoad": false
+        },
+        "equal": true
+      },
+      "archival": {
+        "widgets": {
+          "headline": "",
+          "detail": "",
+          "tone": "",
+          "canRegenerate": false
+        },
+        "qml": {
+          "headline": "",
+          "detail": "",
+          "tone": "",
+          "canRegenerate": false
+        },
+        "equal": true
+      }
+    },
+    "stopping": {
+      "statusMessages": {
+        "widgets": [],
+        "qml": [],
+        "equal": true
+      },
+      "driverMode": {
+        "widgets": true,
+        "qml": true,
+        "equal": true
+      },
+      "readout": {
+        "widgets": {
+          "frequency": "2.0",
+          "unit": "GHz",
+          "metrics": [
+            [
+              "输出功率",
+              "21.2",
+              "dBm"
+            ],
+            [
+              "增益",
+              "21.2",
+              "dB"
+            ],
+            [
+              "效率",
+              "5.2",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "12.00",
+              "W"
+            ]
+          ],
+          "browsing": false
+        },
+        "qml": {
+          "frequency": "2.0",
+          "unit": "GHz",
+          "metrics": [
+            [
+              "输出功率",
+              "21.2",
+              "dBm"
+            ],
+            [
+              "增益",
+              "21.2",
+              "dB"
+            ],
+            [
+              "效率",
+              "5.2",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "12.00",
+              "W"
+            ]
+          ],
+          "browsing": false
+        },
+        "equal": true
+      },
+      "targetBands": {
+        "widgets": [
+          [
+            1,
+            11.1,
+            11.3,
+            "1db 压缩目标"
+          ]
+        ],
+        "qml": [
+          [
+            1,
+            11.1,
+            11.3,
+            "1db 压缩目标"
+          ]
+        ],
+        "equal": true
+      },
+      "loadTooltip": {
+        "widgets": "加载数据\n线损数据：20261117T060245Z_9b2e7d10.json\n测量时间：2026-11-17T06:02:45.317000+00:00\n驱放数据：20261117T060600Z_5c1d9e42.json\n测量时间：2026-11-17T06:06:00.214000+00:00",
+        "qml": "加载数据\n线损数据：20261117T060245Z_9b2e7d10.json\n测量时间：2026-11-17T06:02:45.317000+00:00\n驱放数据：20261117T060600Z_5c1d9e42.json\n测量时间：2026-11-17T06:06:00.214000+00:00",
+        "equal": true
+      },
+      "controls": {
+        "widgets": {
+          "statusText": "正在停止测量",
+          "canStart": false,
+          "canStop": false,
+          "canLoad": false
+        },
+        "qml": {
+          "statusText": "正在停止测量",
+          "canStart": false,
+          "canStop": false,
+          "canLoad": false
+        },
+        "equal": true
+      },
+      "archival": {
+        "widgets": {
+          "headline": "",
+          "detail": "",
+          "tone": "",
+          "canRegenerate": false
+        },
+        "qml": {
+          "headline": "",
+          "detail": "",
+          "tone": "",
+          "canRegenerate": false
+        },
+        "equal": true
+      }
+    },
+    "stopped": {
+      "statusMessages": {
+        "widgets": [
+          "[归档警告] 主功放测试已停止：本次未归档结果：停止原因：用户停止主功放测量；阶段结果已清理，未生成交付产物。"
+        ],
+        "qml": [
+          "[归档警告] 主功放测试已停止：本次未归档结果：停止原因：用户停止主功放测量；阶段结果已清理，未生成交付产物。"
+        ],
+        "equal": true
+      },
+      "driverMode": {
+        "widgets": true,
+        "qml": true,
+        "equal": true
+      },
+      "readout": {
+        "widgets": {
+          "frequency": "2.0",
+          "unit": "GHz",
+          "metrics": [
+            [
+              "输出功率",
+              "21.2",
+              "dBm"
+            ],
+            [
+              "增益",
+              "21.2",
+              "dB"
+            ],
+            [
+              "效率",
+              "5.2",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "12.00",
+              "W"
+            ]
+          ],
+          "browsing": false
+        },
+        "qml": {
+          "frequency": "2.0",
+          "unit": "GHz",
+          "metrics": [
+            [
+              "输出功率",
+              "21.2",
+              "dBm"
+            ],
+            [
+              "增益",
+              "21.2",
+              "dB"
+            ],
+            [
+              "效率",
+              "5.2",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "12.00",
+              "W"
+            ]
+          ],
+          "browsing": false
+        },
+        "equal": true
+      },
+      "targetBands": {
+        "widgets": [
+          [
+            1,
+            11.1,
+            11.3,
+            "1db 压缩目标"
+          ]
+        ],
+        "qml": [
+          [
+            1,
+            11.1,
+            11.3,
+            "1db 压缩目标"
+          ]
+        ],
+        "equal": true
+      },
+      "loadTooltip": {
+        "widgets": "加载数据\n线损数据：20261117T060245Z_9b2e7d10.json\n测量时间：2026-11-17T06:02:45.317000+00:00\n驱放数据：20261117T060600Z_5c1d9e42.json\n测量时间：2026-11-17T06:06:00.214000+00:00",
+        "qml": "加载数据\n线损数据：20261117T060245Z_9b2e7d10.json\n测量时间：2026-11-17T06:02:45.317000+00:00\n驱放数据：20261117T060600Z_5c1d9e42.json\n测量时间：2026-11-17T06:06:00.214000+00:00",
+        "equal": true
+      },
+      "controls": {
+        "widgets": {
+          "statusText": "等待测量",
+          "canStart": true,
+          "canStop": false,
+          "canLoad": true
+        },
+        "qml": {
+          "statusText": "等待测量",
+          "canStart": true,
+          "canStop": false,
+          "canLoad": true
+        },
+        "equal": true
+      },
+      "archival": {
+        "widgets": {
+          "headline": "主功放测试已停止：本次未归档结果",
+          "detail": "停止原因：用户停止主功放测量；阶段结果已清理，未生成交付产物。",
+          "tone": "warning",
+          "canRegenerate": false
+        },
+        "qml": {
+          "headline": "主功放测试已停止：本次未归档结果",
+          "detail": "停止原因：用户停止主功放测量；阶段结果已清理，未生成交付产物。",
+          "tone": "warning",
+          "canRegenerate": false
+        },
+        "equal": true
+      }
+    },
+    "completed": {
+      "statusMessages": {
+        "widgets": [],
+        "qml": [],
+        "equal": true
+      },
+      "driverMode": {
+        "widgets": true,
+        "qml": true,
+        "equal": true
+      },
+      "readout": {
+        "widgets": {
+          "frequency": "2.0",
+          "unit": "GHz",
+          "metrics": [
+            [
+              "输出功率",
+              "21.2",
+              "dBm"
+            ],
+            [
+              "增益",
+              "21.2",
+              "dB"
+            ],
+            [
+              "效率",
+              "5.2",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "12.00",
+              "W"
+            ]
+          ],
+          "browsing": false
+        },
+        "qml": {
+          "frequency": "2.0",
+          "unit": "GHz",
+          "metrics": [
+            [
+              "输出功率",
+              "21.2",
+              "dBm"
+            ],
+            [
+              "增益",
+              "21.2",
+              "dB"
+            ],
+            [
+              "效率",
+              "5.2",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "12.00",
+              "W"
+            ]
+          ],
+          "browsing": false
+        },
+        "equal": true
+      },
+      "targetBands": {
+        "widgets": [
+          [
+            1,
+            11.1,
+            11.3,
+            "1db 压缩目标"
+          ]
+        ],
+        "qml": [
+          [
+            1,
+            11.1,
+            11.3,
+            "1db 压缩目标"
+          ]
+        ],
+        "equal": true
+      },
+      "loadTooltip": {
+        "widgets": "加载数据\n线损数据：20261117T060245Z_9b2e7d10.json\n测量时间：2026-11-17T06:02:45.317000+00:00\n驱放数据：20261117T060600Z_5c1d9e42.json\n测量时间：2026-11-17T06:06:00.214000+00:00",
+        "qml": "加载数据\n线损数据：20261117T060245Z_9b2e7d10.json\n测量时间：2026-11-17T06:02:45.317000+00:00\n驱放数据：20261117T060600Z_5c1d9e42.json\n测量时间：2026-11-17T06:06:00.214000+00:00",
+        "equal": true
+      },
+      "controls": {
+        "widgets": {
+          "statusText": "等待测量",
+          "canStart": true,
+          "canStop": false,
+          "canLoad": true
+        },
+        "qml": {
+          "statusText": "等待测量",
+          "canStart": true,
+          "canStop": false,
+          "canLoad": true
+        },
+        "equal": true
+      },
+      "archival": {
+        "widgets": {
+          "headline": "",
+          "detail": "",
+          "tone": "",
+          "canRegenerate": false
+        },
+        "qml": {
+          "headline": "",
+          "detail": "",
+          "tone": "",
+          "canRegenerate": false
+        },
+        "equal": true
+      }
+    },
+    "failed": {
+      "statusMessages": {
+        "widgets": [
+          "[归档错误] 主功放测试异常：本次未归档结果：失败原因：Mock: fixture interrupted。请处理异常后重新测量。",
+          "错误: Mock: fixture interrupted"
+        ],
+        "qml": [
+          "[归档错误] 主功放测试异常：本次未归档结果：失败原因：Mock: fixture interrupted。请处理异常后重新测量。",
+          "测量：Mock: fixture interrupted"
+        ],
+        "equal": false
+      },
+      "driverMode": {
+        "widgets": true,
+        "qml": true,
+        "equal": true
+      },
+      "readout": {
+        "widgets": {
+          "frequency": "2.0",
+          "unit": "GHz",
+          "metrics": [
+            [
+              "输出功率",
+              "21.2",
+              "dBm"
+            ],
+            [
+              "增益",
+              "21.2",
+              "dB"
+            ],
+            [
+              "效率",
+              "5.2",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "12.00",
+              "W"
+            ]
+          ],
+          "browsing": false
+        },
+        "qml": {
+          "frequency": "2.0",
+          "unit": "GHz",
+          "metrics": [
+            [
+              "输出功率",
+              "21.2",
+              "dBm"
+            ],
+            [
+              "增益",
+              "21.2",
+              "dB"
+            ],
+            [
+              "效率",
+              "5.2",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "12.00",
+              "W"
+            ]
+          ],
+          "browsing": false
+        },
+        "equal": true
+      },
+      "targetBands": {
+        "widgets": [
+          [
+            1,
+            11.1,
+            11.3,
+            "1db 压缩目标"
+          ]
+        ],
+        "qml": [
+          [
+            1,
+            11.1,
+            11.3,
+            "1db 压缩目标"
+          ]
+        ],
+        "equal": true
+      },
+      "loadTooltip": {
+        "widgets": "加载数据\n线损数据：20261117T060245Z_9b2e7d10.json\n测量时间：2026-11-17T06:02:45.317000+00:00\n驱放数据：20261117T060600Z_5c1d9e42.json\n测量时间：2026-11-17T06:06:00.214000+00:00",
+        "qml": "加载数据\n线损数据：20261117T060245Z_9b2e7d10.json\n测量时间：2026-11-17T06:02:45.317000+00:00\n驱放数据：20261117T060600Z_5c1d9e42.json\n测量时间：2026-11-17T06:06:00.214000+00:00",
+        "equal": true
+      },
+      "controls": {
+        "widgets": {
+          "statusText": "等待测量",
+          "canStart": true,
+          "canStop": false,
+          "canLoad": true
+        },
+        "qml": {
+          "statusText": "等待测量",
+          "canStart": true,
+          "canStop": false,
+          "canLoad": true
+        },
+        "equal": true
+      },
+      "archival": {
+        "widgets": {
+          "headline": "主功放测试异常：本次未归档结果",
+          "detail": "失败原因：Mock: fixture interrupted。请处理异常后重新测量。",
+          "tone": "error",
+          "canRegenerate": false
+        },
+        "qml": {
+          "headline": "主功放测试异常：本次未归档结果",
+          "detail": "失败原因：Mock: fixture interrupted。请处理异常后重新测量。",
+          "tone": "error",
+          "canRegenerate": false
+        },
+        "equal": true
+      }
+    },
+    "revisited": {
+      "statusMessages": {
+        "widgets": [],
+        "qml": [],
+        "equal": true
+      },
+      "driverMode": {
+        "widgets": true,
+        "qml": true,
+        "equal": true
+      },
+      "readout": {
+        "widgets": {
+          "frequency": "2.0",
+          "unit": "GHz",
+          "metrics": [
+            [
+              "输出功率",
+              "21.2",
+              "dBm"
+            ],
+            [
+              "增益",
+              "21.2",
+              "dB"
+            ],
+            [
+              "效率",
+              "5.2",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "12.00",
+              "W"
+            ]
+          ],
+          "browsing": false
+        },
+        "qml": {
+          "frequency": "2.0",
+          "unit": "GHz",
+          "metrics": [
+            [
+              "输出功率",
+              "21.2",
+              "dBm"
+            ],
+            [
+              "增益",
+              "21.2",
+              "dB"
+            ],
+            [
+              "效率",
+              "5.2",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "12.00",
+              "W"
+            ]
+          ],
+          "browsing": false
+        },
+        "equal": true
+      },
+      "targetBands": {
+        "widgets": [
+          [
+            1,
+            11.1,
+            11.3,
+            "1db 压缩目标"
+          ]
+        ],
+        "qml": [
+          [
+            1,
+            11.1,
+            11.3,
+            "1db 压缩目标"
+          ]
+        ],
+        "equal": true
+      },
+      "loadTooltip": {
+        "widgets": "加载数据\n线损数据：20261117T060245Z_9b2e7d10.json\n测量时间：2026-11-17T06:02:45.317000+00:00\n驱放数据：20261117T060600Z_5c1d9e42.json\n测量时间：2026-11-17T06:06:00.214000+00:00",
+        "qml": "加载数据\n线损数据：20261117T060245Z_9b2e7d10.json\n测量时间：2026-11-17T06:02:45.317000+00:00\n驱放数据：20261117T060600Z_5c1d9e42.json\n测量时间：2026-11-17T06:06:00.214000+00:00",
+        "equal": true
+      },
+      "controls": {
+        "widgets": {
+          "statusText": "等待测量",
+          "canStart": true,
+          "canStop": false,
+          "canLoad": true
+        },
+        "qml": {
+          "statusText": "等待测量",
+          "canStart": true,
+          "canStop": false,
+          "canLoad": true
+        },
+        "equal": true
+      },
+      "archival": {
+        "widgets": {
+          "headline": "主功放测试异常：本次未归档结果",
+          "detail": "失败原因：Mock: fixture interrupted。请处理异常后重新测量。",
+          "tone": "error",
+          "canRegenerate": false
+        },
+        "qml": {
+          "headline": "主功放测试异常：本次未归档结果",
+          "detail": "失败原因：Mock: fixture interrupted。请处理异常后重新测量。",
+          "tone": "error",
+          "canRegenerate": false
+        },
+        "equal": true
+      }
+    }
+  },
+  "businessEqual": true,
+  "statusMessageExceptions": [
+    "failed",
+    "selected"
+  ],
+  "readoutFrames": {
+    "selected": {
+      "text": {
+        "widgets": {
+          "file": "amplifier-selected-text-widgets.png",
+          "capturedAtMs": 15,
+          "condition": "整窗截图与落定等待后抓取总览带文本帧（相对状态记录起点）"
+        },
+        "qml": {
+          "file": "amplifier-selected-text-qml.png",
+          "capturedAtMs": 0,
+          "condition": "整窗截图与落定等待后抓取总览带文本帧（相对状态记录起点）"
+        },
+        "sameCondition": true
+      },
+      "chart": {
+        "widgets": {
+          "file": "amplifier-selected-chart-widgets.png",
+          "capturedAtMs": 187,
+          "condition": "同一记录起点等待 160 ms 后抓取曲线区图表帧"
+        },
+        "qml": {
+          "file": "amplifier-selected-chart-qml.png",
+          "capturedAtMs": 187,
+          "condition": "同一记录起点等待 160 ms 后抓取曲线区图表帧"
+        },
+        "sameCondition": true
+      }
+    },
+    "running": {
+      "text": {
+        "widgets": {
+          "file": "amplifier-running-text-widgets.png",
+          "capturedAtMs": 16,
+          "condition": "整窗截图与落定等待后抓取总览带文本帧（相对状态记录起点）"
+        },
+        "qml": {
+          "file": "amplifier-running-text-qml.png",
+          "capturedAtMs": 15,
+          "condition": "整窗截图与落定等待后抓取总览带文本帧（相对状态记录起点）"
+        },
+        "sameCondition": true
+      },
+      "chart": {
+        "widgets": {
+          "file": "amplifier-running-chart-widgets.png",
+          "capturedAtMs": 188,
+          "condition": "同一记录起点等待 160 ms 后抓取曲线区图表帧"
+        },
+        "qml": {
+          "file": "amplifier-running-chart-qml.png",
+          "capturedAtMs": 187,
+          "condition": "同一记录起点等待 160 ms 后抓取曲线区图表帧"
+        },
+        "sameCondition": true
+      }
+    },
+    "stopping": {
+      "text": {
+        "widgets": {
+          "file": "amplifier-stopping-text-widgets.png",
+          "capturedAtMs": 16,
+          "condition": "整窗截图与落定等待后抓取总览带文本帧（相对状态记录起点）"
+        },
+        "qml": {
+          "file": "amplifier-stopping-text-qml.png",
+          "capturedAtMs": 0,
+          "condition": "整窗截图与落定等待后抓取总览带文本帧（相对状态记录起点）"
+        },
+        "sameCondition": true
+      },
+      "chart": {
+        "widgets": {
+          "file": "amplifier-stopping-chart-widgets.png",
+          "capturedAtMs": 188,
+          "condition": "同一记录起点等待 160 ms 后抓取曲线区图表帧"
+        },
+        "qml": {
+          "file": "amplifier-stopping-chart-qml.png",
+          "capturedAtMs": 203,
+          "condition": "同一记录起点等待 160 ms 后抓取曲线区图表帧"
+        },
+        "sameCondition": true
+      }
+    },
+    "stopped": {
+      "text": {
+        "widgets": {
+          "file": "amplifier-stopped-text-widgets.png",
+          "capturedAtMs": 15,
+          "condition": "整窗截图与落定等待后抓取总览带文本帧（相对状态记录起点）"
+        },
+        "qml": {
+          "file": "amplifier-stopped-text-qml.png",
+          "capturedAtMs": 0,
+          "condition": "整窗截图与落定等待后抓取总览带文本帧（相对状态记录起点）"
+        },
+        "sameCondition": true
+      },
+      "chart": {
+        "widgets": {
+          "file": "amplifier-stopped-chart-widgets.png",
+          "capturedAtMs": 203,
+          "condition": "同一记录起点等待 160 ms 后抓取曲线区图表帧"
+        },
+        "qml": {
+          "file": "amplifier-stopped-chart-qml.png",
+          "capturedAtMs": 187,
+          "condition": "同一记录起点等待 160 ms 后抓取曲线区图表帧"
+        },
+        "sameCondition": true
+      }
+    },
+    "completed": {
+      "text": {
+        "widgets": {
+          "file": "amplifier-completed-text-widgets.png",
+          "capturedAtMs": 0,
+          "condition": "整窗截图与落定等待后抓取总览带文本帧（相对状态记录起点）"
+        },
+        "qml": {
+          "file": "amplifier-completed-text-qml.png",
+          "capturedAtMs": 15,
+          "condition": "整窗截图与落定等待后抓取总览带文本帧（相对状态记录起点）"
+        },
+        "sameCondition": true
+      },
+      "chart": {
+        "widgets": {
+          "file": "amplifier-completed-chart-widgets.png",
+          "capturedAtMs": 203,
+          "condition": "同一记录起点等待 160 ms 后抓取曲线区图表帧"
+        },
+        "qml": {
+          "file": "amplifier-completed-chart-qml.png",
+          "capturedAtMs": 187,
+          "condition": "同一记录起点等待 160 ms 后抓取曲线区图表帧"
+        },
+        "sameCondition": true
+      }
+    },
+    "failed": {
+      "text": {
+        "widgets": {
+          "file": "amplifier-failed-text-widgets.png",
+          "capturedAtMs": 0,
+          "condition": "整窗截图与落定等待后抓取总览带文本帧（相对状态记录起点）"
+        },
+        "qml": {
+          "file": "amplifier-failed-text-qml.png",
+          "capturedAtMs": 0,
+          "condition": "整窗截图与落定等待后抓取总览带文本帧（相对状态记录起点）"
+        },
+        "sameCondition": true
+      },
+      "chart": {
+        "widgets": {
+          "file": "amplifier-failed-chart-widgets.png",
+          "capturedAtMs": 187,
+          "condition": "同一记录起点等待 160 ms 后抓取曲线区图表帧"
+        },
+        "qml": {
+          "file": "amplifier-failed-chart-qml.png",
+          "capturedAtMs": 203,
+          "condition": "同一记录起点等待 160 ms 后抓取曲线区图表帧"
+        },
+        "sameCondition": true
+      }
+    },
+    "revisited": {
+      "text": {
+        "widgets": {
+          "file": "amplifier-revisited-text-widgets.png",
+          "capturedAtMs": 0,
+          "condition": "整窗截图与落定等待后抓取总览带文本帧（相对状态记录起点）"
+        },
+        "qml": {
+          "file": "amplifier-revisited-text-qml.png",
+          "capturedAtMs": 0,
+          "condition": "整窗截图与落定等待后抓取总览带文本帧（相对状态记录起点）"
+        },
+        "sameCondition": true
+      },
+      "chart": {
+        "widgets": {
+          "file": "amplifier-revisited-chart-widgets.png",
+          "capturedAtMs": 203,
+          "condition": "同一记录起点等待 160 ms 后抓取曲线区图表帧"
+        },
+        "qml": {
+          "file": "amplifier-revisited-chart-qml.png",
+          "capturedAtMs": 203,
+          "condition": "同一记录起点等待 160 ms 后抓取曲线区图表帧"
+        },
+        "sameCondition": true
+      }
+    }
+  },
+  "readoutFrameConditionsEqual": true,
+  "readoutFade": {
+    "0": {
+      "requestedMs": {
+        "widgets": 0,
+        "qml": 0,
+        "same": true
+      },
+      "actualMs": {
+        "widgets": 0,
+        "qml": 0
+      },
+      "opacity": {
+        "widgets": 0.55,
+        "qml": 0.55
+      },
+      "facts": {
+        "widgets": {
+          "frequency": "1.0",
+          "unit": "GHz",
+          "metrics": [
+            [
+              "输出功率",
+              "21.1",
+              "dBm"
+            ],
+            [
+              "增益",
+              "21.1",
+              "dB"
+            ],
+            [
+              "效率",
+              "5.1",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "12.00",
+              "W"
+            ]
+          ],
+          "browsing": true
+        },
+        "qml": {
+          "frequency": "1.0",
+          "unit": "GHz",
+          "metrics": [
+            [
+              "输出功率",
+              "21.1",
+              "dBm"
+            ],
+            [
+              "增益",
+              "21.1",
+              "dB"
+            ],
+            [
+              "效率",
+              "5.1",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "12.00",
+              "W"
+            ]
+          ],
+          "browsing": true
+        },
+        "equal": true
+      }
+    },
+    "1": {
+      "requestedMs": {
+        "widgets": 90,
+        "qml": 90,
+        "same": true
+      },
+      "actualMs": {
+        "widgets": 93,
+        "qml": 94
+      },
+      "opacity": {
+        "widgets": 0.9054750771604938,
+        "qml": 0.8492959104938271
+      },
+      "facts": {
+        "widgets": {
+          "frequency": "1.0",
+          "unit": "GHz",
+          "metrics": [
+            [
+              "输出功率",
+              "21.1",
+              "dBm"
+            ],
+            [
+              "增益",
+              "21.1",
+              "dB"
+            ],
+            [
+              "效率",
+              "5.1",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "12.00",
+              "W"
+            ]
+          ],
+          "browsing": true
+        },
+        "qml": {
+          "frequency": "1.0",
+          "unit": "GHz",
+          "metrics": [
+            [
+              "输出功率",
+              "21.1",
+              "dBm"
+            ],
+            [
+              "增益",
+              "21.1",
+              "dB"
+            ],
+            [
+              "效率",
+              "5.1",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "12.00",
+              "W"
+            ]
+          ],
+          "browsing": true
+        },
+        "equal": true
+      }
+    },
+    "2": {
+      "requestedMs": {
+        "widgets": 400,
+        "qml": 400,
+        "same": true
+      },
+      "actualMs": {
+        "widgets": 422,
+        "qml": 406
+      },
+      "opacity": {
+        "widgets": 1,
+        "qml": 1.0
+      },
+      "facts": {
+        "widgets": {
+          "frequency": "1.0",
+          "unit": "GHz",
+          "metrics": [
+            [
+              "输出功率",
+              "21.1",
+              "dBm"
+            ],
+            [
+              "增益",
+              "21.1",
+              "dB"
+            ],
+            [
+              "效率",
+              "5.1",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "12.00",
+              "W"
+            ]
+          ],
+          "browsing": true
+        },
+        "qml": {
+          "frequency": "1.0",
+          "unit": "GHz",
+          "metrics": [
+            [
+              "输出功率",
+              "21.1",
+              "dBm"
+            ],
+            [
+              "增益",
+              "21.1",
+              "dB"
+            ],
+            [
+              "效率",
+              "5.1",
+              "%"
+            ],
+            [
+              "DC功耗",
+              "12.00",
+              "W"
+            ]
+          ],
+          "browsing": true
+        },
+        "equal": true
+      }
+    }
+  },
+  "readoutFadeEqual": true,
+  "wiring": {
+    "title": {
+      "widgets": "连接说明",
+      "qml": "主功放测量连接图",
+      "equal": false
+    },
+    "confirmation": {
+      "widgets": true,
+      "qml": false,
+      "equal": false
+    },
+    "actions": {
+      "widgets": [
+        {
+          "text": "取消",
+          "primary": false
+        },
+        {
+          "text": "我已正确连接",
+          "primary": true
+        }
+      ],
+      "qml": [
+        {
+          "text": "关闭",
+          "primary": true
+        }
+      ],
+      "equal": false
+    },
+    "size": {
+      "widgets": [
+        920,
+        280
+      ],
+      "qml": [
+        920,
+        280
+      ],
+      "delta": [
+        0,
+        0
+      ]
+    }
+  },
+  "wiringEqual": false,
+  "reveal": {
+    "widgets": [
+      [
+        0,
+        110,
+        400
+      ],
+      10.0,
+      0.0,
+      0,
+      1,
+      true
+    ],
+    "qml": [
+      [
+        0,
+        110,
+        400
+      ],
+      10.0,
+      0.0,
+      0.0,
+      1.0,
+      true
+    ],
+    "actualMs": {
+      "widgets": [
+        0,
+        125,
+        422
+      ],
+      "qml": [
+        16,
+        125,
+        407
+      ]
+    },
+    "equal": true
+  },
+  "revealEqual": true,
+  "recovery": {
+    "tolerance": 2,
+    "geometry": {
+      "reconnecting": {
+        "window": {
+          "widgets": [
+            0,
+            0,
+            480,
+            192
+          ],
+          "qml": [
+            0,
+            0,
+            480,
+            192
+          ],
+          "delta": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryPhase": {
+          "widgets": [
+            20.0,
+            20.0,
+            440.0,
+            16.0
+          ],
+          "qml": [
+            20.0,
+            20.0,
+            440.0,
+            16.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryAttempt": {
+          "widgets": [
+            20.0,
+            20.0,
+            103.0,
+            16.0
+          ],
+          "qml": [
+            20.0,
+            20.0,
+            103.0,
+            16.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryMessage": {
+          "widgets": [
+            20.0,
+            72.0,
+            440.0,
+            16.0
+          ],
+          "qml": [
+            20.0,
+            72.0,
+            440.0,
+            16.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryProgress": {
+          "widgets": [
+            20.0,
+            98.0,
+            440.0,
+            6.0
+          ],
+          "qml": [
+            20.0,
+            98.0,
+            440.0,
+            6.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "stopRecoveryMeasurement": {
+          "widgets": [
+            378.0,
+            114.0,
+            82.0,
+            32.0
+          ],
+          "qml": [
+            378.0,
+            114.0,
+            82.0,
+            32.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        }
+      },
+      "scanning": {
+        "window": {
+          "widgets": [
+            0,
+            0,
+            480,
+            244
+          ],
+          "qml": [
+            0,
+            0,
+            480,
+            244
+          ],
+          "delta": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryPhase": {
+          "widgets": [
+            20.0,
+            20.0,
+            440.0,
+            16.0
+          ],
+          "qml": [
+            20.0,
+            20.0,
+            440.0,
+            16.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryAttempt": {
+          "widgets": [
+            20.0,
+            72.0,
+            440.0,
+            16.0
+          ],
+          "qml": [
+            20.0,
+            72.0,
+            440.0,
+            16.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryMessage": {
+          "widgets": [
+            20.0,
+            98.0,
+            440.0,
+            16.0
+          ],
+          "qml": [
+            20.0,
+            98.0,
+            440.0,
+            16.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryProgress": {
+          "widgets": [
+            20.0,
+            124.0,
+            440.0,
+            6.0
+          ],
+          "qml": [
+            20.0,
+            124.0,
+            440.0,
+            6.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "stopRecoveryMeasurement": {
+          "widgets": [
+            378.0,
+            166.0,
+            82.0,
+            32.0
+          ],
+          "qml": [
+            378.0,
+            166.0,
+            82.0,
+            32.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        }
+      },
+      "verifying": {
+        "window": {
+          "widgets": [
+            0,
+            0,
+            480,
+            244
+          ],
+          "qml": [
+            0,
+            0,
+            480,
+            244
+          ],
+          "delta": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryPhase": {
+          "widgets": [
+            20.0,
+            20.0,
+            440.0,
+            16.0
+          ],
+          "qml": [
+            20.0,
+            20.0,
+            440.0,
+            16.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryAttempt": {
+          "widgets": [
+            20.0,
+            72.0,
+            440.0,
+            16.0
+          ],
+          "qml": [
+            20.0,
+            72.0,
+            440.0,
+            16.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryMessage": {
+          "widgets": [
+            20.0,
+            98.0,
+            440.0,
+            16.0
+          ],
+          "qml": [
+            20.0,
+            98.0,
+            440.0,
+            16.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryProgress": {
+          "widgets": [
+            20.0,
+            124.0,
+            440.0,
+            6.0
+          ],
+          "qml": [
+            20.0,
+            124.0,
+            440.0,
+            6.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "stopRecoveryMeasurement": {
+          "widgets": [
+            378.0,
+            166.0,
+            82.0,
+            32.0
+          ],
+          "qml": [
+            378.0,
+            166.0,
+            82.0,
+            32.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        }
+      },
+      "stopping": {
+        "window": {
+          "widgets": [
+            0,
+            0,
+            480,
+            244
+          ],
+          "qml": [
+            0,
+            0,
+            480,
+            244
+          ],
+          "delta": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryPhase": {
+          "widgets": [
+            20.0,
+            22.0,
+            440.0,
+            16.0
+          ],
+          "qml": [
+            20.0,
+            22.0,
+            440.0,
+            16.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryAttempt": {
+          "widgets": [
+            20.0,
+            81.0,
+            440.0,
+            16.0
+          ],
+          "qml": [
+            20.0,
+            81.0,
+            440.0,
+            16.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryMessage": {
+          "widgets": [
+            20.0,
+            111.0,
+            440.0,
+            16.0
+          ],
+          "qml": [
+            20.0,
+            111.0,
+            440.0,
+            16.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryProgress": {
+          "widgets": [
+            20.0,
+            139.0,
+            440.0,
+            6.0
+          ],
+          "qml": [
+            20.0,
+            139.0,
+            440.0,
+            6.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "stopRecoveryMeasurement": {
+          "widgets": [
+            367.0,
+            189.0,
+            93.0,
+            32.0
+          ],
+          "qml": [
+            367.0,
+            189.0,
+            93.0,
+            32.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        }
+      },
+      "recovered": {
+        "window": {
+          "widgets": [
+            0,
+            0,
+            480,
+            218
+          ],
+          "qml": [
+            0,
+            0,
+            480,
+            218
+          ],
+          "delta": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryPhase": {
+          "widgets": [
+            20.0,
+            32.0,
+            440.0,
+            16.0
+          ],
+          "qml": [
+            20.0,
+            32.0,
+            440.0,
+            16.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryAttempt": {
+          "widgets": [
+            20.0,
+            81.0,
+            440.0,
+            16.0
+          ],
+          "qml": [
+            20.0,
+            81.0,
+            440.0,
+            16.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryMessage": {
+          "widgets": [
+            20.0,
+            111.0,
+            440.0,
+            16.0
+          ],
+          "qml": [
+            20.0,
+            111.0,
+            440.0,
+            16.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryProgress": {
+          "widgets": [
+            20.0,
+            75.0,
+            440.0,
+            6.0
+          ],
+          "qml": [
+            20.0,
+            75.0,
+            440.0,
+            6.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "stopRecoveryMeasurement": {
+          "widgets": [
+            378.0,
+            119.0,
+            82.0,
+            32.0
+          ],
+          "qml": [
+            378.0,
+            119.0,
+            82.0,
+            32.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        }
+      },
+      "resent": {
+        "window": {
+          "widgets": [
+            0,
+            0,
+            480,
+            244
+          ],
+          "qml": [
+            0,
+            0,
+            480,
+            244
+          ],
+          "delta": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryPhase": {
+          "widgets": [
+            20.0,
+            20.0,
+            440.0,
+            16.0
+          ],
+          "qml": [
+            20.0,
+            20.0,
+            440.0,
+            16.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryAttempt": {
+          "widgets": [
+            20.0,
+            72.0,
+            440.0,
+            16.0
+          ],
+          "qml": [
+            20.0,
+            72.0,
+            440.0,
+            16.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryMessage": {
+          "widgets": [
+            20.0,
+            98.0,
+            440.0,
+            16.0
+          ],
+          "qml": [
+            20.0,
+            98.0,
+            440.0,
+            16.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "recoveryProgress": {
+          "widgets": [
+            20.0,
+            124.0,
+            440.0,
+            6.0
+          ],
+          "qml": [
+            20.0,
+            124.0,
+            440.0,
+            6.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        },
+        "stopRecoveryMeasurement": {
+          "widgets": [
+            378.0,
+            166.0,
+            82.0,
+            32.0
+          ],
+          "qml": [
+            378.0,
+            166.0,
+            82.0,
+            32.0
+          ],
+          "delta": [
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "withinTolerance": true
+        }
+      }
+    },
+    "facts": {
+      "reconnecting": {
+        "title": {
+          "widgets": "仪器通信恢复",
+          "qml": "仪器通信恢复",
+          "equal": true
+        },
+        "phaseText": {
+          "widgets": "正在重新连接电源",
+          "qml": "正在重新连接电源",
+          "equal": true
+        },
+        "supply": {
+          "widgets": "DP8B1519",
+          "qml": "DP8B1519",
+          "equal": true
+        },
+        "message": {
+          "widgets": "正在重新连接电源",
+          "qml": "正在重新连接电源",
+          "equal": true
+        },
+        "total": {
+          "widgets": 0,
+          "qml": 0,
+          "equal": true
+        },
+        "done": {
+          "widgets": 0,
+          "qml": 0,
+          "equal": true
+        },
+        "attempt": {
+          "widgets": 0,
+          "qml": 0,
+          "equal": true
+        },
+        "stopping": {
+          "widgets": false,
+          "qml": false,
+          "equal": true
+        },
+        "buttonText": {
+          "widgets": "停止重连",
+          "qml": "停止重连",
+          "equal": true
+        },
+        "buttonEnabled": {
+          "widgets": true,
+          "qml": true,
+          "equal": true
+        },
+        "visible": {
+          "widgets": true,
+          "qml": true,
+          "equal": true
+        }
+      },
+      "scanning": {
+        "title": {
+          "widgets": "仪器通信恢复",
+          "qml": "仪器通信恢复",
+          "equal": true
+        },
+        "phaseText": {
+          "widgets": "正在搜索电源地址",
+          "qml": "正在搜索电源地址",
+          "equal": true
+        },
+        "supply": {
+          "widgets": "DP8B1519",
+          "qml": "DP8B1519",
+          "equal": true
+        },
+        "message": {
+          "widgets": "正在搜索电源地址",
+          "qml": "正在搜索电源地址",
+          "equal": true
+        },
+        "total": {
+          "widgets": 4,
+          "qml": 4,
+          "equal": true
+        },
+        "done": {
+          "widgets": 1,
+          "qml": 1,
+          "equal": true
+        },
+        "attempt": {
+          "widgets": 2,
+          "qml": 2,
+          "equal": true
+        },
+        "stopping": {
+          "widgets": false,
+          "qml": false,
+          "equal": true
+        },
+        "buttonText": {
+          "widgets": "停止重连",
+          "qml": "停止重连",
+          "equal": true
+        },
+        "buttonEnabled": {
+          "widgets": true,
+          "qml": true,
+          "equal": true
+        },
+        "visible": {
+          "widgets": true,
+          "qml": true,
+          "equal": true
+        }
+      },
+      "verifying": {
+        "title": {
+          "widgets": "仪器通信恢复",
+          "qml": "仪器通信恢复",
+          "equal": true
+        },
+        "phaseText": {
+          "widgets": "正在复核恢复结果",
+          "qml": "正在复核恢复结果",
+          "equal": true
+        },
+        "supply": {
+          "widgets": "DP8B1519",
+          "qml": "DP8B1519",
+          "equal": true
+        },
+        "message": {
+          "widgets": "正在复核恢复结果",
+          "qml": "正在复核恢复结果",
+          "equal": true
+        },
+        "total": {
+          "widgets": 4,
+          "qml": 4,
+          "equal": true
+        },
+        "done": {
+          "widgets": 3,
+          "qml": 3,
+          "equal": true
+        },
+        "attempt": {
+          "widgets": 2,
+          "qml": 2,
+          "equal": true
+        },
+        "stopping": {
+          "widgets": false,
+          "qml": false,
+          "equal": true
+        },
+        "buttonText": {
+          "widgets": "停止重连",
+          "qml": "停止重连",
+          "equal": true
+        },
+        "buttonEnabled": {
+          "widgets": true,
+          "qml": true,
+          "equal": true
+        },
+        "visible": {
+          "widgets": true,
+          "qml": true,
+          "equal": true
+        }
+      },
+      "stopping": {
+        "title": {
+          "widgets": "仪器通信恢复",
+          "qml": "仪器通信恢复",
+          "equal": true
+        },
+        "phaseText": {
+          "widgets": "正在停止测量",
+          "qml": "正在停止测量",
+          "equal": true
+        },
+        "supply": {
+          "widgets": "DP8B1519",
+          "qml": "DP8B1519",
+          "equal": true
+        },
+        "message": {
+          "widgets": "正在复核恢复结果",
+          "qml": "正在复核恢复结果",
+          "equal": true
+        },
+        "total": {
+          "widgets": 4,
+          "qml": 4,
+          "equal": true
+        },
+        "done": {
+          "widgets": 3,
+          "qml": 3,
+          "equal": true
+        },
+        "attempt": {
+          "widgets": 2,
+          "qml": 2,
+          "equal": true
+        },
+        "stopping": {
+          "widgets": true,
+          "qml": true,
+          "equal": true
+        },
+        "buttonText": {
+          "widgets": "正在停止…",
+          "qml": "正在停止…",
+          "equal": true
+        },
+        "buttonEnabled": {
+          "widgets": false,
+          "qml": false,
+          "equal": true
+        },
+        "visible": {
+          "widgets": true,
+          "qml": true,
+          "equal": true
+        }
+      },
+      "recovered": {
+        "title": {
+          "widgets": "仪器通信恢复",
+          "qml": "仪器通信恢复",
+          "equal": true
+        },
+        "phaseText": {
+          "widgets": "",
+          "qml": "",
+          "equal": true
+        },
+        "supply": {
+          "widgets": "",
+          "qml": "",
+          "equal": true
+        },
+        "message": {
+          "widgets": "",
+          "qml": "",
+          "equal": true
+        },
+        "total": {
+          "widgets": 0,
+          "qml": 0,
+          "equal": true
+        },
+        "done": {
+          "widgets": 0,
+          "qml": 0,
+          "equal": true
+        },
+        "attempt": {
+          "widgets": 0,
+          "qml": 0,
+          "equal": true
+        },
+        "stopping": {
+          "widgets": false,
+          "qml": false,
+          "equal": true
+        },
+        "buttonText": {
+          "widgets": "停止重连",
+          "qml": "停止重连",
+          "equal": true
+        },
+        "buttonEnabled": {
+          "widgets": true,
+          "qml": true,
+          "equal": true
+        },
+        "visible": {
+          "widgets": false,
+          "qml": false,
+          "equal": true
+        }
+      },
+      "resent": {
+        "title": {
+          "widgets": "仪器通信恢复",
+          "qml": "仪器通信恢复",
+          "equal": true
+        },
+        "phaseText": {
+          "widgets": "正在搜索电源地址",
+          "qml": "正在搜索电源地址",
+          "equal": true
+        },
+        "supply": {
+          "widgets": "DP8B1519",
+          "qml": "DP8B1519",
+          "equal": true
+        },
+        "message": {
+          "widgets": "正在搜索电源地址",
+          "qml": "正在搜索电源地址",
+          "equal": true
+        },
+        "total": {
+          "widgets": 4,
+          "qml": 4,
+          "equal": true
+        },
+        "done": {
+          "widgets": 1,
+          "qml": 1,
+          "equal": true
+        },
+        "attempt": {
+          "widgets": 2,
+          "qml": 2,
+          "equal": true
+        },
+        "stopping": {
+          "widgets": false,
+          "qml": false,
+          "equal": true
+        },
+        "buttonText": {
+          "widgets": "停止重连",
+          "qml": "停止重连",
+          "equal": true
+        },
+        "buttonEnabled": {
+          "widgets": true,
+          "qml": true,
+          "equal": true
+        },
+        "visible": {
+          "widgets": true,
+          "qml": true,
+          "equal": true
+        }
+      }
+    },
+    "staleIgnored": {
+      "widgets": true,
+      "qml": true
+    },
+    "closeRejected": {
+      "widgets": true,
+      "qml": true
+    },
+    "equal": true
+  },
+  "recoveryEqual": true
 }

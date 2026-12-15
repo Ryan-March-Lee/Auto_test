@@ -9,6 +9,7 @@ from PySide6.QtGui import QCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFrame, QLabel, QMessageBox, QPushButton
 
+from application.dto.measurement_events import RecoveryProgressEvent
 from presentation.qt.measurement_controller_contract import ControllerState
 from presentation.qt.measurement_state import (
     MeasurementKind, MeasurementResultReference, MeasurementStatus, MeasurementViewState,
@@ -125,19 +126,62 @@ def _cable_business(frontend, view):
     }
 
 
+def _current_frequency(frontend, view):
+    """当前显示频点；没有测量结果时为 0，目标带因此为空。"""
+    if frontend == "widgets":
+        record = view.realtime_buffer.current() or {}
+        return record.get("frequency", 0.0)
+    return view.result.get("current", 0.0)
+
+
+def _band_facts(frontend, view, frequency):
+    """共享结果持有的压缩目标带；两端都从同一 ``AmplifierResults`` 只读视图取。"""
+    bands = (view.realtime_buffer.bands_for(frequency) if frontend == "widgets"
+             else view.target_bands_for(frequency))
+    return [[band.panel, round(float(band.low), 6), round(float(band.high), 6), band.label]
+            for band in bands]
+
+
+def _archival_facts(view):
+    """终止事件后的归档提示：标题、说明、语气与是否可补生成。"""
+    summary = getattr(view, "_archival_summary", None)
+    if summary is None:
+        return {"headline": "", "detail": "", "tone": "", "canRegenerate": False}
+    return {"headline": summary.headline, "detail": summary.detail,
+            "tone": summary.tone, "canRegenerate": bool(summary.can_regenerate)}
+
+
+def _amplifier_business(frontend, view, driver_mode):
+    """功放页的驱放模式、校准来源、读数、目标带与归档提示（同一共享事实）。"""
+    tooltip = view.load_data_btn.toolTip() if frontend == "widgets" else view.loadToolTip
+    return {
+        "driverMode": bool(driver_mode),
+        "loadTooltip": tooltip,
+        "readout": _readout_facts(frontend, view),
+        "targetBands": _band_facts(frontend, view, _current_frequency(frontend, view)),
+        "archival": _archival_facts(view),
+    }
+
+
 def _status_messages(frontend, window, workspace):
     """状态行最近消息；两端共用同一消息语义，用于逐状态核对新增日志。"""
     panel = window.status_panel if frontend == "widgets" else workspace.status
     return tuple(panel.messages() if frontend == "widgets" else panel.messages_list)
 
 
-def _result_region(frontend, window, view, key):
+def _result_region(frontend, window, view, key, stage="cable_loss"):
     """结果区取帧：文本读数与图表各自抓一张，不以整窗截图冒充同一取帧时刻。"""
     if frontend == "widgets":
-        widget = view.cable_loss_monitor if key == "text" else view.cable_loss_plot
+        if stage == "cable_loss":
+            widget = view.cable_loss_monitor if key == "text" else view.cable_loss_plot
+        elif stage == "amplifier":
+            widget = view.readout if key == "text" else view.amplifier_plot_widget
+        else:
+            widget = view.readout if key == "text" else view.driver_plot_widget
         return widget.grab()
     image = window.grabWindow()
-    item = quick_control(window, "cableLossMonitor" if key == "text" else "measurementPlot")
+    text_name = "cableLossMonitor" if stage == "cable_loss" else "measurementReadout"
+    item = quick_control(window, text_name if key == "text" else "measurementPlot")
     left, top, width, height = _quick_rect(item)
     scale = image.width() / max(1, window.width())
     return image.copy(QRect(round(left * scale), round(top * scale),
@@ -209,6 +253,7 @@ def capture_measurement_states(frontend, window, wizard, stage, output, pump):
     controller = coordinator.controller
     kind = MeasurementKind(stage)
     view = window.pages[stage] if widgets else workspace.session
+    driver_mode = coordinator.amplifier_driver_mode() if stage == "amplifier" else None
     geometry = {"idle": _geometry(frontend, window, stage)}
 
     def clear_hover():
@@ -220,6 +265,16 @@ def capture_measurement_states(frontend, window, wizard, stage, output, pump):
     def save(state, widget=None):
         clear_hover()
         image = widget.grab() if widget is not None else (window.grab() if widgets else window.grabWindow())
+        name = f"{stage}-{state}-{frontend}.png"
+        if not image.save(str(output / name)):
+            raise RuntimeError(f"Cannot save {name}")
+        return name
+
+    def save_window(state, qwindow):
+        clear_hover()
+        image = qwindow.grabWindow()
+        if image.isNull():
+            raise RuntimeError(f"Cannot grab window for {state}")
         name = f"{stage}-{state}-{frontend}.png"
         if not image.save(str(output / name)):
             raise RuntimeError(f"Cannot save {name}")
@@ -248,7 +303,7 @@ def capture_measurement_states(frontend, window, wizard, stage, output, pump):
         screenshots[state] = save(state)
         states[state] = controls()
         appended = ()
-        if stage in ("cable_loss", "driver_mapping"):
+        if stage in ("cable_loss", "driver_mapping", "amplifier"):
             messages = _status_messages(frontend, window, workspace)
             appended = messages[history_marker[0]:]
             history_marker[0] = len(messages)
@@ -259,6 +314,10 @@ def capture_measurement_states(frontend, window, wizard, stage, output, pump):
         elif stage == "driver_mapping":
             business[state] = {**_driver_business(frontend, view), "controls": states[state],
                                "statusMessages": list(appended)}
+        elif stage == "amplifier":
+            business[state] = {**_amplifier_business(frontend, view, driver_mode),
+                               "controls": states[state], "statusMessages": list(appended)}
+            width_frames[state] = readout_frames(state)
         geometry[state] = _geometry(frontend, window, stage)
 
     def readout_frames(state):
@@ -273,7 +332,7 @@ def capture_measurement_states(frontend, window, wizard, stage, output, pump):
             if remaining > 0:
                 QTest.qWait(remaining)
             pump()
-            image = _result_region(frontend, window, view, key)
+            image = _result_region(frontend, window, view, key, stage)
             name = f"{stage}-{state}-{key}-{frontend}.png"
             if not image.save(str(output / name)):
                 raise RuntimeError(f"Cannot save {name}")
@@ -305,12 +364,17 @@ def capture_measurement_states(frontend, window, wizard, stage, output, pump):
 
     samples = [_sample(stage, frequency) for frequency in (1.0, 2.0)]
     states = {"idle": controls()}
-    business = {"idle": {**_cable_business(frontend, view), "controls": controls()}} \
-        if stage == "cable_loss" else {}
+    if stage == "cable_loss":
+        business = {"idle": {**_cable_business(frontend, view), "controls": controls()}}
+    elif stage == "amplifier":
+        business = {"idle": {**_amplifier_business(frontend, view, driver_mode),
+                             "controls": controls()}}
+    else:
+        business = {}
     screenshots = {}
     width_frames = {}
     # 校准选择后的静态态：来源 tooltip、控制台检查行与读数在开始运行前留一帧。
-    if stage == "driver_mapping":
+    if stage in ("driver_mapping", "amplifier"):
         record_state("selected")
     wiring = _capture_wiring(frontend, window, workspace, view, stage, save)
     if stage == "cable_loss":
@@ -322,6 +386,7 @@ def capture_measurement_states(frontend, window, wizard, stage, output, pump):
         view.clear_results()
         # 清空后 QML 图表在下一个绘制节拍发布空帧；取“开始”截面前等它落定。
         QTest.qWait(200)
+    recovery = None
     controller._set_state(kind, MeasurementViewState(kind, MeasurementStatus.RUNNING))
     try:
         if stage == "cable_loss":
@@ -353,6 +418,28 @@ def capture_measurement_states(frontend, window, wizard, stage, output, pump):
             # Layout, Agg projection and the scene graph each get a turn before measurement.
             QTest.qWait(360)
             record_state("running")
+            if stage == "amplifier":
+                # 恢复中：恢复窗生命周期与页面运行态并存，随后再签收停止态。
+                recovery = _capture_recovery(
+                    frontend, window, workspace, view, controller, save_window, pump,
+                )
+                reason = "用户停止主功放测量"
+                controller._set_state(kind, controller.state.view_state.stop(reason, stopping=True))
+                pump()
+                record_state("stopping")
+                controller._set_state(kind, controller.state.view_state.stop(reason))
+                controller.signals.stopped.emit(reason)
+                pump()
+                record_state("stopped")
+                # 采集只模拟终止提示，不伪造正式归档结果；重启完成态从干净提示开始。
+                view._clear_archival_summary()
+                # 归档终态：重新进入运行并正常完成，完成态保留读数、曲线与压缩目标带。
+                controller._set_state(kind, MeasurementViewState(kind, MeasurementStatus.RUNNING))
+                for sample in samples:
+                    controller.signals.data_update.emit(sample)
+                if not widgets:
+                    view.flush_results()
+                QTest.qWait(360)
         # Capture the terminal presentation over the same plotted sample. Actual result
         # creation and archiving are exercised by the separate Mock integration suite.
         terminal = controller.state.view_state.finish(MeasurementResultReference("parity", kind, {}))
@@ -380,7 +467,11 @@ def capture_measurement_states(frontend, window, wizard, stage, output, pump):
     QTest.qWait(240)
     navigate(stage)
     QTest.qWait(240)
-    screenshots["revisited"] = save("revisited")
+    if stage == "amplifier":
+        # 切回页面：归档/终止后的画面保留读数、曲线与压缩目标带，按完整状态签收。
+        record_state("revisited")
+    else:
+        screenshots["revisited"] = save("revisited")
     set_motion(True)
     readout = _capture_readout(frontend, window, view, stage, save) if stage != "cable_loss" else []
     navigate(origin)
@@ -443,7 +534,7 @@ def capture_measurement_states(frontend, window, wizard, stage, output, pump):
     return {"geometry": geometry, "states": states, "business": business,
             "screenshots": screenshots, "readoutFrames": width_frames, "reveal": frames,
             "readoutFade": readout, "wiring": wiring, "interruptedReveal": interrupted,
-            "disabledReveal": disabled}
+            "disabledReveal": disabled, "recovery": recovery}
 
 
 def _dialog_actions(buttons):
@@ -452,9 +543,10 @@ def _dialog_actions(buttons):
             for button in buttons]
 
 
-#: 查看动作已签收为“只读意图”的阶段。功放页在 F8 签收前仍与启动确认共用单图
-#: 对话框（D-217）；它的接线事实照常记录，但不作为本工具失败条件，避免 F8 的
-#: 必需采集命令被本步的语义门禁挡住。
+#: 查看动作已签收为“只读意图”的阶段。功放页由 F8 按 D-217 接受差异：Widgets 的
+#: “查看接线图”仍与启动确认共用单图对话框，QML 已是只读预览；采集照常记录接线事实
+#: （title/confirmation/actions/size）供双端语义比较，但不作为失败条件，避免已登记
+#: 的差异挡住 F8 的必需采集命令。
 VIEW_SEMANTICS_SIGNED_STAGES = frozenset({"cable_loss", "driver_mapping"})
 
 
@@ -516,6 +608,92 @@ def _capture_wiring(frontend, window, workspace, view, stage, save):
     return result
 
 
+_RECOVERY_ITEMS = ("recoveryPhase", "recoveryAttempt", "recoveryMessage",
+                   "recoveryProgress", "stopRecoveryMeasurement")
+
+
+def _recovery_geometry(host):
+    """恢复窗自身的内容区与关键控件矩形；两端共用同一 QML 窗口实现。"""
+    geometry = {"window": [0, 0, host.width(), host.height()]}
+    for name in _RECOVERY_ITEMS:
+        item = quick_control(host, name)
+        point = item.mapToScene(QPointF())
+        geometry[name] = [round(point.x(), 2), round(point.y(), 2),
+                          round(item.width(), 2), round(item.height(), 2)]
+    return geometry
+
+
+def _recovery_facts(recovery):
+    """恢复窗对外显示的事实与停止按钮状态。"""
+    window = recovery.window
+    button = quick_control(window, "stopRecoveryMeasurement") if window is not None else None
+    return {
+        "title": window.property("title") if window is not None else "",
+        "phaseText": recovery.phaseText, "supply": recovery.supply,
+        "message": recovery.message, "total": recovery.total, "done": recovery.done,
+        "attempt": recovery.attempt, "stopping": recovery.stopping,
+        "buttonText": button.property("text") if button is not None else "",
+        "buttonEnabled": bool(button.property("enabled")) if button is not None else False,
+        "visible": bool(window.isVisible()) if window is not None else False,
+    }
+
+
+def _capture_recovery(frontend, window, workspace, view, controller, save_window, pump):
+    """恢复窗生命周期：阶段推进、停止、恢复完成清空、迟到事件与关闭拦截。"""
+    recovery = view._recovery
+    run_id = "parity-amplifier-run"
+    kind = MeasurementKind.AMPLIFIER
+    previous_run_id = controller._active_run_id
+    controller._active_run_id = run_id
+    controller._set_state(kind, MeasurementViewState(kind, MeasurementStatus.RUNNING))
+    signal = getattr(controller.signals, "recovery_progress", None)
+    if signal is None:
+        raise RuntimeError(f"{frontend}: controller has no recovery_progress signal")
+    geometry, facts, screenshots = {}, {}, {}
+
+    def send(phase, **fields):
+        signal.emit(RecoveryProgressEvent(
+            run_id=fields.pop("run_id", run_id), phase=phase,
+            supply_id=fields.pop("supply_id", ""), message=fields.pop("message", ""),
+            done=fields.pop("done", 0), total=fields.pop("total", 0),
+            device_kind=fields.pop("device_kind", "power_supply"),
+            attempt=fields.pop("attempt", 0),
+        ))
+
+    def record(name):
+        pump()
+        QTest.qWait(180)
+        screenshots[name] = save_window(f"recovery-{name}", recovery.window)
+        facts[name] = _recovery_facts(recovery)
+        geometry[name] = _recovery_geometry(recovery.window)
+
+    send("reconnecting", supply_id="DP8B1519", message="正在重新连接电源", attempt=0)
+    record("reconnecting")
+    send("scanning", supply_id="DP8B1519", message="正在搜索电源地址", attempt=2, done=1, total=4)
+    record("scanning")
+    send("verifying", supply_id="DP8B1519", message="正在复核恢复结果", attempt=2, done=3, total=4)
+    record("verifying")
+    controller._set_state(kind, controller.state.view_state.stop("用户停止主功放测量", stopping=True))
+    record("stopping")
+    send("recovered")
+    record("recovered")
+    # 迟到事件：run_id 不属于当前运行，恢复窗必须保持隐藏。
+    send("reconnecting", run_id="parity-stale-run", supply_id="DP8B1519",
+         message="正在重新连接电源", attempt=1)
+    stale_ignored = not recovery.window.isVisible()
+    controller._set_state(kind, MeasurementViewState(kind, MeasurementStatus.RUNNING))
+    send("scanning", supply_id="DP8B1519", message="正在搜索电源地址", attempt=2, done=1, total=4)
+    record("resent")
+    window_before = recovery.window.isVisible()
+    closed = recovery.window.close()
+    close_rejected = window_before and not closed and recovery.window.isVisible()
+    recovery.clear()
+    controller._active_run_id = previous_run_id
+    controller._set_state(kind, MeasurementViewState(kind, MeasurementStatus.RUNNING))
+    return {"geometry": geometry, "facts": facts, "screenshots": screenshots,
+            "staleIgnored": stale_ignored, "closeRejected": close_rejected}
+
+
 def _capture_readout(frontend, window, view, stage, save):
     host = view.driver_plot_widget if frontend == "widgets" and stage == "driver_mapping" else window
     if frontend == "widgets" and stage == "amplifier":
@@ -563,7 +741,12 @@ def _sample(stage, frequency):
     else:
         sweep = {"input_power_dut": [-10, -5, 0], "output_power_dut": [12, 17, 21 + offset],
                  "gain": [22, 22, 21 + offset], "efficiency": [2, 3, 5 + offset], "dc_power": [10, 11, 12]}
-    return {"frequency": frequency, "sweep_data": sweep}
+    record = {"frequency": frequency, "sweep_data": sweep}
+    if stage == "amplifier":
+        # 压缩目标带来自共享结果：实时点自带小信号增益与压缩类型，E10 的
+        # ``AmplifierResults.store`` 据此计算目标带，两端读取同一份只读视图。
+        record.update(small_signal_gain_db=12.0 + offset, compression_type="1db")
+    return record
 
 
 #: 已登记的展示差异：失败提示与“已选择校准输入”两句状态行措辞。
@@ -630,6 +813,43 @@ def _reveal_summary(left, right):
             "equal": equal}, equal
 
 
+def _recovery_summary(left, right):
+    """恢复中：同一 QML 恢复窗的阶段事实与关键矩形，冲突/迟到/关闭策略一并比较。"""
+    if not left and not right:
+        return {}, True
+    left = left or {}
+    right = right or {}
+    geometry = {}
+    for state, expected in (left.get("geometry") or {}).items():
+        actual = (right.get("geometry") or {}).get(state) or {}
+        geometry[state] = {}
+        for key, value in expected.items():
+            qml = actual.get(key)
+            delta = ([round(b - a, 2) for a, b in zip(value, qml, strict=False)]
+                     if qml is not None else None)
+            geometry[state][key] = {"widgets": value, "qml": qml, "delta": delta,
+                                    "withinTolerance": delta is not None and max(map(abs, delta)) <= 2}
+    facts = {}
+    for state, expected in (left.get("facts") or {}).items():
+        actual = (right.get("facts") or {}).get(state) or {}
+        facts[state] = {
+            field: {"widgets": value, "qml": actual.get(field), "equal": value == actual.get(field)}
+            for field, value in expected.items()
+        }
+    equal = (
+        list(left.get("geometry") or {}) == list(right.get("geometry") or {})
+        and list(left.get("facts") or {}) == list(right.get("facts") or {})
+        and all(item["withinTolerance"] for state in geometry.values() for item in state.values())
+        and all(item["equal"] for state in facts.values() for item in state.values())
+        and left.get("staleIgnored") == right.get("staleIgnored")
+        and left.get("closeRejected") == right.get("closeRejected")
+    )
+    return {"tolerance": 2, "geometry": geometry, "facts": facts,
+            "staleIgnored": {"widgets": left.get("staleIgnored"), "qml": right.get("staleIgnored")},
+            "closeRejected": {"widgets": left.get("closeRejected"), "qml": right.get("closeRejected")},
+            "equal": equal}, equal
+
+
 def compare_measurement_states(widgets, qml):
     left = widgets["measurementParity"]
     right = qml["measurementParity"]
@@ -660,6 +880,7 @@ def compare_measurement_states(widgets, qml):
     fade, fade_equal = _fade_summary(left.get("readoutFade") or [], right.get("readoutFade") or [])
     wiring, wiring_equal = _wiring_summary(left.get("wiring") or {}, right.get("wiring") or {})
     reveal, reveal_equal = _reveal_summary(left.get("reveal") or [], right.get("reveal") or [])
+    recovery, recovery_equal = _recovery_summary(left.get("recovery"), right.get("recovery"))
     return {"tolerance": 2, "geometry": result, "controlStatesEqual": left["states"] == right["states"],
             "statesEqual": list(left["geometry"]) == list(right["geometry"]),
             "business": facts,
@@ -679,4 +900,6 @@ def compare_measurement_states(widgets, qml):
             "wiring": wiring,
             "wiringEqual": wiring_equal,
             "reveal": reveal,
-            "revealEqual": reveal_equal}
+            "revealEqual": reveal_equal,
+            "recovery": recovery,
+            "recoveryEqual": recovery_equal}

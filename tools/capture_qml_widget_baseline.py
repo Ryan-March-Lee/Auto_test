@@ -660,6 +660,7 @@ def main(argv: list[str] | None = None) -> int:
                     or not comparison["readoutFadeEqual"]
                     or (view_semantics_enforced and not comparison["wiringEqual"])
                     or not comparison["revealEqual"]
+                    or not comparison["recoveryEqual"]
                     or any(not item["withinTolerance"]
                            for state in comparison["geometry"].values() for item in state.values())
                 )
@@ -686,8 +687,21 @@ def main(argv: list[str] | None = None) -> int:
                             if isinstance(item, dict) and "equal" in item and not item["equal"]
                         ]
                     offenders += [
-                        flag for flag in ("readoutFadeEqual", "revealEqual")
+                        flag for flag in ("readoutFadeEqual", "revealEqual", "recoveryEqual")
                         if not comparison[flag]
+                    ]
+                    offenders += [
+                        f"recovery.{state}.{key}(Δ{item['delta']})"
+                        for state, items in (comparison["recovery"].get("geometry") or {}).items()
+                        for key, item in items.items()
+                        if not item["withinTolerance"]
+                    ]
+                    offenders += [
+                        f"recovery.{state}.{field}({str(item['widgets'])[:120]!r} vs "
+                        f"{str(item['qml'])[:120]!r})"
+                        for state, fields in (comparison["recovery"].get("facts") or {}).items()
+                        for field, item in fields.items()
+                        if not item["equal"]
                     ]
                     raise RuntimeError(
                         f"Measurement parity failed for {page}: "
@@ -794,7 +808,8 @@ def main(argv: list[str] | None = None) -> int:
         common["measurement_parity"] = {
             key: {
                 name: record["measurementParity"][name]
-                for name in ("reveal", "readoutFade", "interruptedReveal", "disabledReveal", "wiring")
+                for name in ("reveal", "readoutFade", "interruptedReveal", "disabledReveal",
+                             "wiring", "recovery")
             }
             for key, record in records.items()
         }

@@ -11,7 +11,67 @@ from application.dto.run_history import ResultReportLocation, ResultReportState
 from ..background_task import BackgroundTaskRunner
 from ..history_view_model import HistoryViewModel
 from ..plot_figure import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS, compression_target_bands
+from ..theme import TOKENS
 from .plot import QuickPlot
+
+
+class _HistoryActionsAdapter(QObject):
+    """Bridge ``HistoryActions.qml`` (shared with the Widgets page) to the session."""
+
+    changed = Signal()
+
+    def __init__(self, session):
+        super().__init__(session)
+        self._session = session
+
+    @Property(bool, notify=changed)
+    def canOpenReport(self):
+        return bool(self._session.reportAvailable and self._session.actionsEnabled)
+
+    @Property(bool, notify=changed)
+    def canSave(self):
+        return bool(self._session.actionsEnabled and self._session.loadedName)
+
+    @Property(bool, notify=changed)
+    def hasPrevious(self):
+        return bool(self._session.history.has_previous)
+
+    @Property(bool, notify=changed)
+    def hasNext(self):
+        return bool(self._session.history.has_next)
+
+    @Property(str, notify=changed)
+    def frequencyText(self):
+        return self._session.frequencyText or "未加载数据"
+
+    @Property(str, notify=changed)
+    def reportHint(self):
+        return self._session.reportHint
+
+    @Property(str, constant=True)
+    def borderColor(self):
+        return TOKENS["border"]
+
+    @Property(str, constant=True)
+    def secondaryText(self):
+        return TOKENS["text_secondary"]
+
+    @Slot(str)
+    def request(self, action):
+        if action == "load":
+            self._session.openPicker()
+        elif action == "report":
+            self._session.openReport()
+        elif action == "json":
+            self._session.requestExport("json")
+        elif action == "csv":
+            self._session.requestExport("csv")
+        elif action == "reportCopy":
+            self._session.requestExport("report")
+        elif action == "previous":
+            self._session.previousFrequency()
+        elif action == "next":
+            self._session.nextFrequency()
 
 
 class HistorySession(QObject):
@@ -39,7 +99,7 @@ class HistorySession(QObject):
         self._pending_export = None
         self._export_revision = 0
         self._report_available = False
-        self._report_hint = "请先加载历史结果"
+        self._report_hint = "请先加载一条历史结果"
         self._feedback = ""
         self._picker_open = False
         self._rows = []
@@ -51,6 +111,12 @@ class HistorySession(QObject):
         adapter.previous_requested.connect(self._previous_frequency)
         adapter.next_requested.connect(self._next_frequency)
         adapter.frequency_selected.connect(self._select_frequency)
+        self._actions = _HistoryActionsAdapter(self)
+        for signal in (self.changed, self.selectionChanged, self.pickerChanged,
+                       self.frequencyChanged, self.actionsChanged, self.exportChanged):
+            signal.connect(self._actions.changed)
+
+    historyActions = Property(QObject, lambda self: self._actions, constant=True)
 
     pickerOpen = Property(bool, lambda self: self._picker_open, notify=pickerChanged)
     rows = Property("QVariantList", lambda self: self._rows, notify=rowsChanged)
@@ -100,7 +166,7 @@ class HistorySession(QObject):
         frequency = self.history.current_frequency
         if frequency is None:
             return ""
-        return f"{frequency:g} GHz ({self.history.frequency_index + 1}/{self.history.frequency_count})"
+        return f"{frequency} GHz ({self.history.frequency_index + 1}/{self.history.frequency_count})"
 
     def _invalidate_task(self):
         self._runner.cancel()
@@ -281,7 +347,7 @@ class HistorySession(QObject):
         reports = self._reports
         generation = self._generation
         if loaded is None or self._closed:
-            self._set_report(None, "请先加载历史结果")
+            self._set_report(None, "请先加载一条历史结果")
             return None
         if not loaded.result.is_amplifier:
             message = "只有功放测试结果有归档报告"
@@ -453,6 +519,14 @@ class HistorySession(QObject):
         self._plot.set_target_bands(compression_target_bands(*loaded.compression_target_at(index)))
         self._plot.update_plot(loaded.plot_record(index))
         self.frequencyChanged.emit()
+
+    @Slot()
+    def previousFrequency(self):
+        self._previous_frequency()
+
+    @Slot()
+    def nextFrequency(self):
+        self._next_frequency()
 
     def _previous_frequency(self):
         if self.history.previous_frequency():

@@ -129,7 +129,8 @@ def _prepare_fixture(root: Path, *, no_driver: bool = False) -> None:
 def _child_source(frontend: str, fixture: Path, page: str, output: Path,
                   measurement_parity: bool = False, rack_parity: bool = False,
                   power_parity: bool = False,
-                  test_configuration_parity: bool = False) -> str:
+                  test_configuration_parity: bool = False,
+                  history_parity: bool = False) -> str:
     return f'''\
 import json
 import os
@@ -427,9 +428,9 @@ def open_measurement_stage(stage):
     from app.simulation_runtime import prepare_simulated_run as prepare_simulated_run_for_capture
     fixed_run_time = datetime(2026, 12, 1, 2, 32, tzinfo=timezone.utc)
     with patch(
-        "presentation.qt.application_coordinator.prepare_simulated_run",
+        "app.qt_composition.prepare_simulated_run",
         side_effect=lambda candidate, match, **kwargs: prepare_simulated_run_for_capture(
-            candidate, match, **kwargs, now=fixed_run_time,
+            candidate, match, **{{**kwargs, "now": fixed_run_time}},
         ),
     ):
         if frontend == "widgets":
@@ -496,6 +497,12 @@ if {test_configuration_parity!r}:
         frontend, window, None if frontend == "widgets" else wizard, output, pump,
         run_discovery, continue_from_discovery,
     )
+if {history_parity!r}:
+    from tools.capture_history_parity import capture_history_states
+    record["historyParity"] = capture_history_states(
+        frontend, window, None if frontend == "widgets" else wizard, output, pump,
+        run_discovery, continue_from_discovery,
+    )
 print(json.dumps(record, ensure_ascii=True))
 if frontend == "widgets":
     if not window.close():
@@ -518,7 +525,8 @@ pump(5)
 def _run_capture(frontend: str, page: str, fixture: Path, output: Path,
                  measurement_parity: bool = False, rack_parity: bool = False,
                  power_parity: bool = False,
-                 test_configuration_parity: bool = False) -> dict:
+                 test_configuration_parity: bool = False,
+                 history_parity: bool = False) -> dict:
     environment = dict(os.environ)
     environment["QT_QUICK_BACKEND"] = "software"
     environment["PYTHONIOENCODING"] = "utf-8"
@@ -533,7 +541,8 @@ def _run_capture(frontend: str, page: str, fixture: Path, output: Path,
             script_path = Path(temporary) / f"{frontend}_{page}.py"
             script_path.write_text(
                 _child_source(frontend, fixture, page, output, measurement_parity,
-                              rack_parity, power_parity, test_configuration_parity),
+                              rack_parity, power_parity, test_configuration_parity,
+                              history_parity),
                 encoding="utf-8",
             )
             completed = subprocess.run(
@@ -576,6 +585,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Capture power states, critical rectangles and card animation frames")
     parser.add_argument("--test-configuration-parity", action="store_true",
                         help="Capture test-configuration states, rectangles and focus order")
+    parser.add_argument("--history-parity", action="store_true",
+                        help="Capture history states, rectangles and business facts")
     parser.add_argument("--no-driver", action="store_true", help="Use the direct-drive amplifier fixture")
     args = parser.parse_args(argv)
     if args.rack_parity and args.page != ["rack"]:
@@ -584,6 +595,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--power-parity requires --page power")
     if args.test_configuration_parity and args.page != ["test_configuration"]:
         parser.error("--test-configuration-parity requires --page test_configuration")
+    if args.history_parity and args.page != ["history"]:
+        parser.error("--history-parity requires --page history")
     if args.measurement_parity and (not args.page or len(args.page) != 1 or args.page[0] not in (
             "cable_loss", "driver_mapping", "amplifier")):
         parser.error("--measurement-parity requires exactly one measurement --page")
@@ -616,7 +629,7 @@ def main(argv: list[str] | None = None) -> int:
                     records[f"{page}.{frontend}"] = _run_capture(
                         frontend, page, fixture, output, args.measurement_parity,
                         args.rack_parity, args.power_parity,
-                        args.test_configuration_parity,
+                        args.test_configuration_parity, args.history_parity,
                     )
             widgets, qml = (records[f"{page}.{frontend}"] for frontend in ("widgets", "qml"))
             conditions = ("width", "height", "devicePixelRatio", "logicalDpi", "clientSize",
@@ -651,6 +664,13 @@ def main(argv: list[str] | None = None) -> int:
                     compare_test_configuration_states,
                 )
                 comparison = compare_test_configuration_states(widgets, qml)
+                (output / "geometry.json").write_text(
+                    json.dumps(comparison, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+            if args.history_parity:
+                from tools.capture_history_parity import compare_history_states
+                comparison = compare_history_states(widgets, qml)
                 (output / "geometry.json").write_text(
                     json.dumps(comparison, ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8",
@@ -800,6 +820,38 @@ def main(argv: list[str] | None = None) -> int:
             "phase_1_test_configuration_evidence; see the page acceptance record"
         )
         common.pop("next_page")
+    if args.history_parity:
+        common["source_files"]["history"].extend([
+            "presentation/qt/quick/HistoryResults.qml",
+            "presentation/qt/quick/HistoryActions.qml",
+            "presentation/qt/quick/FrequencyStrip.qml",
+            "presentation/qt/quick/PlotFrame.qml",
+            "presentation/qt/history_view_model.py",
+        ])
+        common["tests"]["history"].extend([
+            "tests/ui/test_quick_history_results.py",
+            "tests/ui/test_quick_history_session.py",
+            "tests/ui/test_history_view_model.py",
+            "tests/integration/test_independent_configuration_wizard.py",
+        ])
+        common["capture_helpers"] = ["tools/capture_history_parity.py"]
+        common["animations"] = (
+            "All four states are static; both entries run with Widgets animations "
+            "and QML wizard motion disabled before display."
+        )
+        common["not_compared"]["history"] = [
+            "Native save dialog, report opening and export destination",
+            "History picker dialog/flyout pixels beyond the shared HistoryResults.qml",
+            "QML-only loaded filename and busy/report hint rows below the control surface",
+            "Other sweep lengths, DPR values and window sizes",
+        ]
+        common["observed_differences"]["history"] = [
+            "The Widgets baseline does not render the loaded file name, busy hint or report "
+            "missing hint; the QML page keeps those below the control surface so the compared "
+            "controls and plot keep the same rectangles.",
+        ]
+        common["baseline_status"] = "phase_1_history_evidence; see the page acceptance record"
+        common.pop("next_page")
     source_digests = {}
     for paths in common["source_files"].values():
         for relative in paths:
@@ -815,6 +867,11 @@ def main(argv: list[str] | None = None) -> int:
     source_digests[capture_tool.relative_to(PROJECT_ROOT).as_posix()] = hashlib.sha256(
         capture_tool.read_bytes()
     ).hexdigest()
+    if args.history_parity:
+        history_helper = PROJECT_ROOT / "tools/capture_history_parity.py"
+        source_digests[history_helper.relative_to(PROJECT_ROOT).as_posix()] = (
+            hashlib.sha256(history_helper.read_bytes()).hexdigest()
+        )
     if args.measurement_parity:
         for path in (PROJECT_ROOT / "presentation/qt/quick").glob("*.qml"):
             source_digests[path.relative_to(PROJECT_ROOT).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -942,6 +999,17 @@ def main(argv: list[str] | None = None) -> int:
             "- Production windows use isolated Mock fixtures and a fixed 1280×820 logical-pixel client area.",
             "- `baseline.json` records capture conditions, source digests, per-state facts and focus order.",
             "- `geometry.json` records the five state rectangles (default, no driver, multi-segment, invalid input, read-only) and their per-coordinate logical-pixel deltas.",
+            "- `sha256.json` records every PNG produced by this run.",
+            "",
+        ]
+    if args.history_parity:
+        lines = [
+            "# QML / Widgets history parity",
+            "",
+            f"- Base commit: `{current_commit}`.",
+            "- Production windows use isolated Mock fixtures and a fixed 1280×820 logical-pixel client area.",
+            "- `baseline.json` records capture conditions, source digests and per-state business facts.",
+            "- `geometry.json` records the four state rectangles (empty, loaded, busy, report missing) and their per-coordinate logical-pixel deltas.",
             "- `sha256.json` records every PNG produced by this run.",
             "",
         ]

@@ -44,6 +44,7 @@ class _Query:
         self.list_started = threading.Event()
         self.list_release = threading.Event()
         self.mismatch = False
+        self.result = None
 
     def list_results(self):
         self.list_calls += 1
@@ -55,6 +56,8 @@ class _Query:
         self.load_ids.append(result_id)
         self.load_started.set()
         self.load_release.wait(3.0)
+        if self.result is not None:
+            return self.result
         return _loaded("wrong" if self.mismatch else result_id)
 
 
@@ -132,6 +135,26 @@ class QuickHistorySessionTests(unittest.TestCase):
         self.assertTrue(self.query.load_started.wait(1.0), (self.session.rows, self.session.errorText))
         self.assertTrue(_wait_until(lambda: self.session.history.loaded is not None
                                      and self.session.reportAvailable and not self.session.busy), self.logs)
+
+    def test_frequency_navigation_slots_share_the_loaded_browsing_state(self):
+        self.query.result = LoadedResultDto(RESULT_ID, "amplifier.json", AmplifierMeasurementResult(
+            run_id="quick", frequencies=(
+                AmplifierFrequencyResult(frequency_ghz="5.2", sweep_data={"input_power_dut": [-10.0]}),
+                AmplifierFrequencyResult(frequency_ghz="5.3", sweep_data={"input_power_dut": [-10.0]}),
+                AmplifierFrequencyResult(frequency_ghz="5.4", sweep_data={"input_power_dut": [-10.0]}),
+            )))
+        self._load()
+        actions = self.session.historyActions
+        self.assertEqual(self.session.frequencyText, "5.2 GHz (1/3)")
+        self.assertEqual(actions.frequencyText, self.session.frequencyText)
+        self.assertFalse(actions.hasPrevious)
+        self.assertTrue(actions.hasNext)
+        self.session.nextFrequency()
+        self.assertEqual(self.session.frequencyText, "5.3 GHz (2/3)")
+        self.assertTrue(actions.hasPrevious)
+        self.assertTrue(actions.hasNext)
+        self.session.previousFrequency()
+        self.assertEqual(self.session.frequencyText, "5.2 GHz (1/3)")
 
     def test_slow_list_and_load_do_not_block_gui_and_reject_duplicate_clicks(self):
         self.query.list_release.clear()

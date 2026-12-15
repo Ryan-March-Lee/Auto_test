@@ -1,0 +1,1240 @@
+{
+  "baseline_commit": "e31ccd9bb2d7a8a9fcedca6133b390837a7ff954",
+  "no_driver": false,
+  "capture_tool": "tools/capture_qml_widget_baseline.py",
+  "window_client_size_logical_px": [
+    1280,
+    820
+  ],
+  "fixture": "Each capture gets a fresh temporary data root. The tracked config.mock.json and mock_data/ supply the bundled Mock run. The editable draft and simulated registry are derived from config.mock.json with two supplies.",
+  "data_state": "Discovery page: four selectable devices selected and one unknown. Rack page: DP8B1519 in slot 0 and DP8B0885 in slot 1. Power page: both supplies and both channels OFF. Test configuration page: driver mode enabled; the preceding flow sets DP8B1519 CH2 to DUT before entering the page. Measurement pages: bundled Mock connected, idle, no measurement results. History page: no loaded result.",
+  "hardware": "The scanner is explicitly built in SCAN_MODE_SIMULATED using demo_idn_responses from the temporary fixture registry. No TCP scan, VISA resource, or real instrument connection is used.",
+  "production_assembly": "Same window factories and application types as launcher.py --widgets and --quick-preview, called directly for fixture injection. MainWindow uses its default hybrid composition.",
+  "capture": "Fresh process per capture. Full 1280x820 logical client area via QWidget.grab or QQuickWindow.grabWindow; Qt Quick software rendering on both sides, native Windows platform.",
+  "animations": "All four states are static; both entries run with Widgets animations and QML wizard motion disabled before display.",
+  "source_files": {
+    "welcome": [
+      "presentation/qt/welcome_page.py",
+      "presentation/qt/quick/welcome.py",
+      "presentation/qt/quick/Welcome.qml"
+    ],
+    "discovery": [
+      "presentation/qt/instrument_setup_page.py",
+      "presentation/qt/instrument_discovery_panel.py",
+      "presentation/qt/quick/discovery_session.py",
+      "presentation/qt/quick/DeviceDiscovery.qml"
+    ],
+    "rack": [
+      "presentation/qt/rack_overview_page.py",
+      "presentation/qt/quick/rack_session.py",
+      "presentation/qt/quick/RackOverview.qml"
+    ],
+    "power": [
+      "presentation/qt/power_configuration_page.py",
+      "presentation/qt/power_card_wall.py",
+      "presentation/qt/quick/power_edit_session.py",
+      "presentation/qt/quick/PowerConfigurationForm.qml"
+    ],
+    "test_configuration": [
+      "presentation/qt/test_configuration_page.py",
+      "presentation/qt/quick/test_edit_session.py",
+      "presentation/qt/quick/TestConfigurationPage.qml",
+      "presentation/qt/quick/TestConfigurationForm.qml"
+    ],
+    "cable_loss": [
+      "presentation/qt/cable_loss_page.py",
+      "presentation/qt/quick/measurement_session.py",
+      "presentation/qt/quick/MeasurementWorkspace.qml"
+    ],
+    "driver_mapping": [
+      "presentation/qt/driver_mapping_page.py",
+      "presentation/qt/quick/measurement_session.py",
+      "presentation/qt/quick/MeasurementWorkspace.qml"
+    ],
+    "amplifier": [
+      "presentation/qt/amplifier_page.py",
+      "presentation/qt/quick/measurement_session.py",
+      "presentation/qt/quick/MeasurementWorkspace.qml"
+    ],
+    "history": [
+      "presentation/qt/visualization_page.py",
+      "presentation/qt/quick/history_session.py",
+      "presentation/qt/quick/HistoryWorkspace.qml",
+      "presentation/qt/quick/MeasurementWorkspace.qml",
+      "presentation/qt/quick/HistoryResults.qml",
+      "presentation/qt/quick/HistoryActions.qml",
+      "presentation/qt/quick/FrequencyStrip.qml",
+      "presentation/qt/quick/PlotFrame.qml",
+      "presentation/qt/history_view_model.py"
+    ]
+  },
+  "tests": {
+    "welcome": [
+      "tests/ui/test_quick_host.py",
+      "tests/integration/test_main_window_flow.py"
+    ],
+    "discovery": [
+      "tests/ui/test_quick_discovery_layout.py",
+      "tests/integration/device_discovery/test_discovery_phase.py",
+      "tests/integration/device_discovery/test_panel_presentation.py"
+    ],
+    "rack": [
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_independent_configuration_wizard.py"
+    ],
+    "power": [
+      "tests/ui/test_quick_power_card.py",
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_independent_configuration_wizard.py"
+    ],
+    "test_configuration": [
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_independent_configuration_wizard.py"
+    ],
+    "cable_loss": [
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_simulated_run_lifecycle.py"
+    ],
+    "driver_mapping": [
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_simulated_run_lifecycle.py"
+    ],
+    "amplifier": [
+      "tests/integration/test_main_window_flow.py",
+      "tests/integration/test_simulated_run_lifecycle.py"
+    ],
+    "history": [
+      "tests/integration/test_run_history_service.py",
+      "tests/integration/test_visualization_export.py",
+      "tests/ui/test_quick_history_results.py",
+      "tests/ui/test_quick_history_session.py",
+      "tests/ui/test_history_view_model.py",
+      "tests/integration/test_independent_configuration_wizard.py"
+    ]
+  },
+  "major_interactions": {
+    "welcome": [
+      "Select test mode",
+      "Load a saved configuration"
+    ],
+    "discovery": [
+      "Edit subnet/mode",
+      "Simulated scan",
+      "Select discovered devices",
+      "Apply selection or return"
+    ],
+    "rack": [
+      "Place/move power cards in nine slots",
+      "Back/continue"
+    ],
+    "power": [
+      "Set channel role",
+      "Set voltage/current/protection and order",
+      "Back/continue"
+    ],
+    "test_configuration": [
+      "Edit frequencies, power plans, DUT/driver parameters",
+      "Save, return, simulate final action"
+    ],
+    "cable_loss": [
+      "Configure wiring",
+      "Start/stop/load",
+      "Navigate to another stage"
+    ],
+    "driver_mapping": [
+      "Configure wiring",
+      "Start/stop/load",
+      "Navigate to another stage"
+    ],
+    "amplifier": [
+      "Configure wiring",
+      "Start/stop/load",
+      "Navigate to another stage"
+    ],
+    "history": [
+      "Open/filter/load history",
+      "Browse frequencies",
+      "Open report/export"
+    ]
+  },
+  "not_compared": {
+    "welcome": [
+      "Button hover fill/foreground animation",
+      "Link/button focus and pressed states"
+    ],
+    "discovery": [
+      "Wait-stack and dealing animation frames",
+      "Scan failure/cancel, empty result, partial selection",
+      "Tooltips/focus"
+    ],
+    "rack": [
+      "Enter/exit/deal animation frames",
+      "Empty/partially filled rack",
+      "Interactive drag gesture"
+    ],
+    "power": [
+      "Card morph and intro animation frames",
+      "Edited numeric values, invalid, disabled and read-only states",
+      "Different layouts with other supply counts"
+    ],
+    "test_configuration": [
+      "Validation/read-only/finalizing/error states",
+      "Long-form scrolling, edited data"
+    ],
+    "cable_loss": [
+      "Active/waiting/error/completed states",
+      "Stage results, calibration source and graph data",
+      "Connection dialogs"
+    ],
+    "driver_mapping": [
+      "Active/waiting/error/completed states",
+      "Calibration source and graph data",
+      "Connection dialogs"
+    ],
+    "amplifier": [
+      "Active/waiting/error/completed states",
+      "Calibration sources and graph data",
+      "Connection dialogs"
+    ],
+    "history": [
+      "Native save dialog, report opening and export destination",
+      "History picker dialog/flyout pixels beyond the shared HistoryResults.qml",
+      "QML-only loaded filename and busy/report hint rows below the control surface",
+      "Other sweep lengths, DPR values and window sizes"
+    ]
+  },
+  "screenshots": {
+    "history.widgets": {
+      "file": "history-widgets.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "history",
+      "motionEnabled": false,
+      "pageState": {
+        "mock": true,
+        "simulated_run": true,
+        "busy": false,
+        "history_loaded": false
+      },
+      "historyParity": {
+        "states": {
+          "empty": {
+            "file": "history-empty-widgets.png",
+            "facts": {
+              "loaded": "",
+              "frequency": "未加载数据",
+              "reportAvailable": false,
+              "reportHint": "请先加载一条历史结果",
+              "loadEnabled": true,
+              "openEnabled": false,
+              "saveEnabled": false,
+              "previousEnabled": false,
+              "nextEnabled": false,
+              "busy": false
+            },
+            "rectangles": {
+              "left": [
+                16.0,
+                58.0,
+                288.0,
+                750.0
+              ],
+              "leftSurface": [
+                16.0,
+                58.0,
+                288.0,
+                272.0
+              ],
+              "resultsSurface": [
+                316.0,
+                58.0,
+                952.0,
+                750.0
+              ],
+              "plotViewport": [
+                333.0,
+                133.0,
+                918.0,
+                659.0
+              ],
+              "loadHistory": [
+                33.0,
+                97.0,
+                254.0,
+                40.0
+              ],
+              "openReport": [
+                33.0,
+                145.0,
+                254.0,
+                40.0
+              ],
+              "saveAs": [
+                33.0,
+                193.0,
+                254.0,
+                40.0
+              ],
+              "previousFrequency": [
+                33.0,
+                274.0,
+                100.0,
+                40.0
+              ],
+              "frequencyLabel": [
+                138.0,
+                286.0,
+                44.0,
+                16.0
+              ],
+              "nextFrequency": [
+                187.0,
+                274.0,
+                100.0,
+                40.0
+              ],
+              "plotZoomOut": [
+                1091.0,
+                97.0,
+                48.0,
+                32.0
+              ],
+              "plotZoomIn": [
+                1143.0,
+                97.0,
+                48.0,
+                32.0
+              ],
+              "plotZoomReset": [
+                1195.0,
+                97.0,
+                56.0,
+                32.0
+              ]
+            }
+          },
+          "loaded": {
+            "file": "history-loaded-widgets.png",
+            "facts": {
+              "loaded": "20261201T023200Z_a1b2c3d4.json",
+              "frequency": "1.0 GHz (1/11)",
+              "reportAvailable": true,
+              "reportHint": "打开这次运行归档的最终报告",
+              "loadEnabled": true,
+              "openEnabled": true,
+              "saveEnabled": true,
+              "previousEnabled": false,
+              "nextEnabled": true,
+              "busy": false
+            },
+            "rectangles": {
+              "left": [
+                16.0,
+                58.0,
+                288.0,
+                750.0
+              ],
+              "leftSurface": [
+                16.0,
+                58.0,
+                288.0,
+                272.0
+              ],
+              "resultsSurface": [
+                316.0,
+                58.0,
+                952.0,
+                750.0
+              ],
+              "plotViewport": [
+                333.0,
+                173.0,
+                918.0,
+                619.0
+              ],
+              "frequencyStrip": [
+                333.0,
+                97.0,
+                918.0,
+                30.0
+              ],
+              "loadHistory": [
+                33.0,
+                97.0,
+                254.0,
+                40.0
+              ],
+              "openReport": [
+                33.0,
+                145.0,
+                254.0,
+                40.0
+              ],
+              "saveAs": [
+                33.0,
+                193.0,
+                254.0,
+                40.0
+              ],
+              "previousFrequency": [
+                33.0,
+                274.0,
+                100.0,
+                40.0
+              ],
+              "frequencyLabel": [
+                138.0,
+                286.0,
+                44.0,
+                16.0
+              ],
+              "nextFrequency": [
+                187.0,
+                274.0,
+                100.0,
+                40.0
+              ],
+              "plotZoomOut": [
+                1091.0,
+                137.0,
+                48.0,
+                32.0
+              ],
+              "plotZoomIn": [
+                1143.0,
+                137.0,
+                48.0,
+                32.0
+              ],
+              "plotZoomReset": [
+                1195.0,
+                137.0,
+                56.0,
+                32.0
+              ]
+            }
+          },
+          "busy": {
+            "file": "history-busy-widgets.png",
+            "facts": {
+              "loaded": "20261201T023200Z_a1b2c3d4.json",
+              "frequency": "1.0 GHz (1/11)",
+              "reportAvailable": false,
+              "reportHint": "正在定位测试报告…",
+              "loadEnabled": true,
+              "openEnabled": false,
+              "saveEnabled": false,
+              "previousEnabled": false,
+              "nextEnabled": true,
+              "busy": true
+            },
+            "rectangles": {
+              "left": [
+                16.0,
+                58.0,
+                288.0,
+                750.0
+              ],
+              "leftSurface": [
+                16.0,
+                58.0,
+                288.0,
+                272.0
+              ],
+              "resultsSurface": [
+                316.0,
+                58.0,
+                952.0,
+                750.0
+              ],
+              "plotViewport": [
+                333.0,
+                173.0,
+                918.0,
+                619.0
+              ],
+              "frequencyStrip": [
+                333.0,
+                97.0,
+                918.0,
+                30.0
+              ],
+              "loadHistory": [
+                33.0,
+                97.0,
+                254.0,
+                40.0
+              ],
+              "openReport": [
+                33.0,
+                145.0,
+                254.0,
+                40.0
+              ],
+              "saveAs": [
+                33.0,
+                193.0,
+                254.0,
+                40.0
+              ],
+              "previousFrequency": [
+                33.0,
+                274.0,
+                100.0,
+                40.0
+              ],
+              "frequencyLabel": [
+                138.0,
+                286.0,
+                44.0,
+                16.0
+              ],
+              "nextFrequency": [
+                187.0,
+                274.0,
+                100.0,
+                40.0
+              ],
+              "plotZoomOut": [
+                1091.0,
+                137.0,
+                48.0,
+                32.0
+              ],
+              "plotZoomIn": [
+                1143.0,
+                137.0,
+                48.0,
+                32.0
+              ],
+              "plotZoomReset": [
+                1195.0,
+                137.0,
+                56.0,
+                32.0
+              ]
+            }
+          },
+          "missing": {
+            "file": "history-missing-widgets.png",
+            "facts": {
+              "loaded": "20261201T023200Z_b2c3d4e5.json",
+              "frequency": "1.0 GHz (1/11)",
+              "reportAvailable": false,
+              "reportHint": "该阶段结果的报告未生成或文件缺失，可用“另存为 → 测试报告…”生成副本",
+              "loadEnabled": true,
+              "openEnabled": false,
+              "saveEnabled": true,
+              "previousEnabled": false,
+              "nextEnabled": true,
+              "busy": false
+            },
+            "rectangles": {
+              "left": [
+                16.0,
+                58.0,
+                288.0,
+                750.0
+              ],
+              "leftSurface": [
+                16.0,
+                58.0,
+                288.0,
+                272.0
+              ],
+              "resultsSurface": [
+                316.0,
+                58.0,
+                952.0,
+                750.0
+              ],
+              "plotViewport": [
+                333.0,
+                173.0,
+                918.0,
+                619.0
+              ],
+              "frequencyStrip": [
+                333.0,
+                97.0,
+                918.0,
+                30.0
+              ],
+              "loadHistory": [
+                33.0,
+                97.0,
+                254.0,
+                40.0
+              ],
+              "openReport": [
+                33.0,
+                145.0,
+                254.0,
+                40.0
+              ],
+              "saveAs": [
+                33.0,
+                193.0,
+                254.0,
+                40.0
+              ],
+              "previousFrequency": [
+                33.0,
+                274.0,
+                100.0,
+                40.0
+              ],
+              "frequencyLabel": [
+                138.0,
+                286.0,
+                44.0,
+                16.0
+              ],
+              "nextFrequency": [
+                187.0,
+                274.0,
+                100.0,
+                40.0
+              ],
+              "plotZoomOut": [
+                1091.0,
+                137.0,
+                48.0,
+                32.0
+              ],
+              "plotZoomIn": [
+                1143.0,
+                137.0,
+                48.0,
+                32.0
+              ],
+              "plotZoomReset": [
+                1195.0,
+                137.0,
+                56.0,
+                32.0
+              ]
+            }
+          }
+        }
+      }
+    },
+    "history.qml": {
+      "file": "history-qml.png",
+      "width": 1280,
+      "height": 820,
+      "devicePixelRatio": 1.0,
+      "windowGeometry": [
+        201,
+        41,
+        1280,
+        820
+      ],
+      "clientSize": [
+        1280,
+        820
+      ],
+      "logicalDpi": 96.0,
+      "screenGeometry": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "availableGeometry": [
+        0,
+        0,
+        1920,
+        1032
+      ],
+      "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+      "fontFamilies": [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI"
+      ],
+      "resolvedFont": "Microsoft YaHei UI",
+      "qt": "6.11.2",
+      "platform": "windows",
+      "page": "history",
+      "motionEnabled": false,
+      "pageState": {
+        "mock": true,
+        "simulated_run": true,
+        "busy": false,
+        "history_loaded": false
+      },
+      "historyParity": {
+        "states": {
+          "empty": {
+            "file": "history-empty-qml.png",
+            "facts": {
+              "loaded": "",
+              "frequency": "未加载数据",
+              "reportAvailable": false,
+              "reportHint": "请先加载一条历史结果",
+              "loadEnabled": true,
+              "openEnabled": false,
+              "saveEnabled": false,
+              "previousEnabled": false,
+              "nextEnabled": false,
+              "busy": false
+            },
+            "rectangles": {
+              "left": [
+                16.0,
+                58.0,
+                288.0,
+                750.0
+              ],
+              "leftSurface": [
+                16.0,
+                58.0,
+                288.0,
+                272.0
+              ],
+              "resultsSurface": [
+                316.0,
+                58.0,
+                952.0,
+                750.0
+              ],
+              "loadHistory": [
+                33.0,
+                97.0,
+                254.0,
+                40.0
+              ],
+              "openReport": [
+                33.0,
+                145.0,
+                254.0,
+                40.0
+              ],
+              "saveAs": [
+                33.0,
+                193.0,
+                254.0,
+                40.0
+              ],
+              "previousFrequency": [
+                33.0,
+                274.0,
+                100.0,
+                40.0
+              ],
+              "frequencyLabel": [
+                138.0,
+                286.0,
+                44.0,
+                16.0
+              ],
+              "nextFrequency": [
+                187.0,
+                274.0,
+                100.0,
+                40.0
+              ],
+              "plotZoomOut": [
+                1091.0,
+                97.0,
+                48.0,
+                32.0
+              ],
+              "plotZoomIn": [
+                1143.0,
+                97.0,
+                48.0,
+                32.0
+              ],
+              "plotZoomReset": [
+                1195.0,
+                97.0,
+                56.0,
+                32.0
+              ],
+              "plotViewport": [
+                333.0,
+                133.0,
+                918.0,
+                659.0
+              ]
+            }
+          },
+          "loaded": {
+            "file": "history-loaded-qml.png",
+            "facts": {
+              "loaded": "20261201T023200Z_a1b2c3d4.json",
+              "frequency": "1.0 GHz (1/11)",
+              "reportAvailable": true,
+              "reportHint": "打开归档报告",
+              "loadEnabled": true,
+              "openEnabled": true,
+              "saveEnabled": true,
+              "previousEnabled": false,
+              "nextEnabled": true,
+              "busy": false
+            },
+            "rectangles": {
+              "left": [
+                16.0,
+                58.0,
+                288.0,
+                750.0
+              ],
+              "leftSurface": [
+                16.0,
+                58.0,
+                288.0,
+                272.0
+              ],
+              "resultsSurface": [
+                316.0,
+                58.0,
+                952.0,
+                750.0
+              ],
+              "loadHistory": [
+                33.0,
+                97.0,
+                254.0,
+                40.0
+              ],
+              "openReport": [
+                33.0,
+                145.0,
+                254.0,
+                40.0
+              ],
+              "saveAs": [
+                33.0,
+                193.0,
+                254.0,
+                40.0
+              ],
+              "previousFrequency": [
+                33.0,
+                274.0,
+                100.0,
+                40.0
+              ],
+              "frequencyLabel": [
+                138.0,
+                286.0,
+                44.0,
+                16.0
+              ],
+              "nextFrequency": [
+                187.0,
+                274.0,
+                100.0,
+                40.0
+              ],
+              "plotZoomOut": [
+                1091.0,
+                137.0,
+                48.0,
+                32.0
+              ],
+              "plotZoomIn": [
+                1143.0,
+                137.0,
+                48.0,
+                32.0
+              ],
+              "plotZoomReset": [
+                1195.0,
+                137.0,
+                56.0,
+                32.0
+              ],
+              "plotViewport": [
+                333.0,
+                173.0,
+                918.0,
+                619.0
+              ],
+              "frequencyStrip": [
+                333.0,
+                97.0,
+                918.0,
+                30.0
+              ],
+              "loadedName": [
+                16.0,
+                338.0,
+                288.0,
+                16.0
+              ]
+            }
+          },
+          "busy": {
+            "file": "history-busy-qml.png",
+            "facts": {
+              "loaded": "20261201T023200Z_a1b2c3d4.json",
+              "frequency": "1.0 GHz (1/11)",
+              "reportAvailable": false,
+              "reportHint": "正在定位测试报告…",
+              "loadEnabled": true,
+              "openEnabled": false,
+              "saveEnabled": false,
+              "previousEnabled": false,
+              "nextEnabled": true,
+              "busy": true
+            },
+            "rectangles": {
+              "left": [
+                16.0,
+                58.0,
+                288.0,
+                750.0
+              ],
+              "leftSurface": [
+                16.0,
+                58.0,
+                288.0,
+                272.0
+              ],
+              "resultsSurface": [
+                316.0,
+                58.0,
+                952.0,
+                750.0
+              ],
+              "loadHistory": [
+                33.0,
+                97.0,
+                254.0,
+                40.0
+              ],
+              "openReport": [
+                33.0,
+                145.0,
+                254.0,
+                40.0
+              ],
+              "saveAs": [
+                33.0,
+                193.0,
+                254.0,
+                40.0
+              ],
+              "previousFrequency": [
+                33.0,
+                274.0,
+                100.0,
+                40.0
+              ],
+              "frequencyLabel": [
+                138.0,
+                286.0,
+                44.0,
+                16.0
+              ],
+              "nextFrequency": [
+                187.0,
+                274.0,
+                100.0,
+                40.0
+              ],
+              "plotZoomOut": [
+                1091.0,
+                137.0,
+                48.0,
+                32.0
+              ],
+              "plotZoomIn": [
+                1143.0,
+                137.0,
+                48.0,
+                32.0
+              ],
+              "plotZoomReset": [
+                1195.0,
+                137.0,
+                56.0,
+                32.0
+              ],
+              "plotViewport": [
+                333.0,
+                173.0,
+                918.0,
+                619.0
+              ],
+              "frequencyStrip": [
+                333.0,
+                97.0,
+                918.0,
+                30.0
+              ],
+              "loadedName": [
+                16.0,
+                338.0,
+                288.0,
+                16.0
+              ]
+            }
+          },
+          "missing": {
+            "file": "history-missing-qml.png",
+            "facts": {
+              "loaded": "20261201T023200Z_b2c3d4e5.json",
+              "frequency": "1.0 GHz (1/11)",
+              "reportAvailable": false,
+              "reportHint": "该阶段结果的报告未生成或文件缺失，可用“另存为 → 测试报告…”生成副本",
+              "loadEnabled": true,
+              "openEnabled": false,
+              "saveEnabled": true,
+              "previousEnabled": false,
+              "nextEnabled": true,
+              "busy": false
+            },
+            "rectangles": {
+              "left": [
+                16.0,
+                58.0,
+                288.0,
+                750.0
+              ],
+              "leftSurface": [
+                16.0,
+                58.0,
+                288.0,
+                272.0
+              ],
+              "resultsSurface": [
+                316.0,
+                58.0,
+                952.0,
+                750.0
+              ],
+              "loadHistory": [
+                33.0,
+                97.0,
+                254.0,
+                40.0
+              ],
+              "openReport": [
+                33.0,
+                145.0,
+                254.0,
+                40.0
+              ],
+              "saveAs": [
+                33.0,
+                193.0,
+                254.0,
+                40.0
+              ],
+              "previousFrequency": [
+                33.0,
+                274.0,
+                100.0,
+                40.0
+              ],
+              "frequencyLabel": [
+                138.0,
+                286.0,
+                44.0,
+                16.0
+              ],
+              "nextFrequency": [
+                187.0,
+                274.0,
+                100.0,
+                40.0
+              ],
+              "plotZoomOut": [
+                1091.0,
+                137.0,
+                48.0,
+                32.0
+              ],
+              "plotZoomIn": [
+                1143.0,
+                137.0,
+                48.0,
+                32.0
+              ],
+              "plotZoomReset": [
+                1195.0,
+                137.0,
+                56.0,
+                32.0
+              ],
+              "plotViewport": [
+                333.0,
+                173.0,
+                918.0,
+                619.0
+              ],
+              "frequencyStrip": [
+                333.0,
+                97.0,
+                918.0,
+                30.0
+              ],
+              "loadedName": [
+                16.0,
+                338.0,
+                288.0,
+                16.0
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "observed_differences": {
+    "history": [
+      "The Widgets baseline does not render the loaded file name, busy hint or report missing hint; the QML page keeps those below the control surface so the compared controls and plot keep the same rectangles."
+    ]
+  },
+  "baseline_status": "phase_1_history_evidence; see the page acceptance record",
+  "capture_helpers": [
+    "tools/capture_history_parity.py"
+  ],
+  "capture_generated_at_utc": "2026-12-14T16:13:08.865622+00:00",
+  "working_tree_status": [
+    " M presentation/qt/quick/HistoryWorkspace.qml",
+    " M presentation/qt/quick/history_session.py",
+    " M tests/integration/test_independent_configuration_wizard.py",
+    " M tools/capture_qml_widget_baseline.py",
+    "?? docs/qml-widget-baseline/phase-1-history/",
+    "?? tools/capture_history_parity.py"
+  ],
+  "source_digests_sha256": {
+    "presentation/qt/welcome_page.py": "1f7b498622aebf01e33d7101e4b3fffcfbece8d9923d47e53ee15b949785b0e7",
+    "presentation/qt/quick/welcome.py": "fa300b98258bb5c6beda5840a61fcd66ab04df75c86be20ff9141bc7fee1bd3c",
+    "presentation/qt/quick/Welcome.qml": "63709e7b573fecd504575286041f9539a1bba9e9d75d47594e8d1091e31a22fc",
+    "presentation/qt/instrument_setup_page.py": "01251b090aed99d5d582d225692250ebe7e2758feada37e0c253d8138a473c71",
+    "presentation/qt/instrument_discovery_panel.py": "e034a49f2f7fa718359ca983a0fe3134fac7da16abf6a1e3b347ef1f1feb9656",
+    "presentation/qt/quick/discovery_session.py": "a0f98586826763b3a75c708d3fd9f105898986f32401ee243bc6a35300f25ce1",
+    "presentation/qt/quick/DeviceDiscovery.qml": "32dcc943dc3f6b2c973f7c613a357269ad086abf0952db6e15f52a53fe2aa429",
+    "presentation/qt/rack_overview_page.py": "2c7fb5746dadd5d77f78452c1312e29433ea60fb9b23db34f148a51a1d22cabf",
+    "presentation/qt/quick/rack_session.py": "7d092d798a2a1ba9a05cde2708f7d51913c4ed98b01221406304e8a9684ce4a1",
+    "presentation/qt/quick/RackOverview.qml": "aea0e28bb499d1826f93f0c00612a9fa9f217ce7cc37547fbcf870fddbde7273",
+    "presentation/qt/power_configuration_page.py": "8c48c2adf721e0ba01f4171a002bbe6b51f3f268c1cff326fa34ccc8bf6fbd80",
+    "presentation/qt/power_card_wall.py": "c0a1d32d0fbe0cbe3e5f9ed1e54dc69d38a2b6d249ffa301c40c926ef9f79edb",
+    "presentation/qt/quick/power_edit_session.py": "3d72bb7584c71144d700bc638bb895b095908255afd3ae68bd43ae8ba76e9523",
+    "presentation/qt/quick/PowerConfigurationForm.qml": "b72311a6da6bbb541e79a6383b25c502f3caee9a5e6efe5756dcb74b25f83ccb",
+    "presentation/qt/test_configuration_page.py": "f3b33de5a7288e5f4e64f8de2439aaab2b10971ac6c3053dc79b6a5503d2e8ef",
+    "presentation/qt/quick/test_edit_session.py": "7983c43ce94580898a98bce274f178cb9efb4194a31853666cc165f6478658c7",
+    "presentation/qt/quick/TestConfigurationPage.qml": "5b00d6f9fc2b6b36d2a68c192f122f1ebb77ae87fe57494e070e74b529335c17",
+    "presentation/qt/quick/TestConfigurationForm.qml": "69e0238e000df34fff0679e2e7c7c3a3a97ba877fd40ef6074fb7ce493ae7f26",
+    "presentation/qt/cable_loss_page.py": "90e2930c4e3992650c2f5ac5f8a6ef33c1684c5469f53a41c8002dfb1e0b9f9e",
+    "presentation/qt/quick/measurement_session.py": "47cb5caa4e9b24e77b3f0fd4fd9b91e919124e4c356cf3aa6f2d50385a1d1283",
+    "presentation/qt/quick/MeasurementWorkspace.qml": "ffd96f36682151b4d80ea8e0830ad594f5c3f4828c1a8ac6b29a55270b6f4521",
+    "presentation/qt/driver_mapping_page.py": "f9d52fb7d92391b4c28fff1d4a21eab5e63ee93e8ec0e5b0e58c0a654dbb727c",
+    "presentation/qt/amplifier_page.py": "281c42c9806e4dc2fafb5525afddef535f2f3290cf810a2ac553298ec686d12d",
+    "presentation/qt/visualization_page.py": "83321f51b5b251c472a18cdd2f15a846f898d7d46913c57b30f30dfd263f53a2",
+    "presentation/qt/quick/history_session.py": "b3e5384ae20dbb5509987a9248e998961b0c553daa587e8146d652bc5581cc22",
+    "presentation/qt/quick/HistoryWorkspace.qml": "04a4f2909d6dec08096efc041d9dd0a77ae570c18601a090f6794d53dd1ec606",
+    "presentation/qt/quick/HistoryResults.qml": "cbe598828b67e11a0d6b84962ccc86cdc0fae5b34b8e2824a99081f8beb04330",
+    "presentation/qt/quick/HistoryActions.qml": "01bf1c5c1f52d6f28565e5c1c698b01a565c485a62d5de657d3c3ba6861a82ea",
+    "presentation/qt/quick/FrequencyStrip.qml": "0259ecb69adf8090114e2ef1847a46f4be82774fda0765b3332e5ec9d451f2f4",
+    "presentation/qt/quick/PlotFrame.qml": "79e7906ed949de75bcad16d4d551ed6f9dff1907aa418d3e32eafe8e4b5bec24",
+    "presentation/qt/history_view_model.py": "20b6313ebbd7d9a89e770629f0c0c9af42abd8b5f01e75573744c68f984fd7b9",
+    "tests/ui/test_quick_host.py": "658b5c1c1dbfc88cb67b46a9d6a1b7b4e0bf5ee7b23f55a4b1afdae610473d04",
+    "tests/integration/test_main_window_flow.py": "2ab0f52c116c4c5dd95c5450e9fe6839d6331a6ccf6c834143aacb8dfc4ba409",
+    "tests/ui/test_quick_discovery_layout.py": "15fefc29ef84f8372fb6e75b3e45faf2d99a9ecfdee31efc0c7276e1f1504bbd",
+    "tests/integration/device_discovery/test_discovery_phase.py": "b842e2d3b72520754ce6813fd6baad5f06368d642377eedb0c034296a9eff604",
+    "tests/integration/device_discovery/test_panel_presentation.py": "f48c16308f261e01ae32edd783fc7c9f77042a32349e3e5f96226a2d468133eb",
+    "tests/integration/test_independent_configuration_wizard.py": "66c4ea9704f5b6f1e066d4440de864159a41e433fb75854bd9ade43272fc00c9",
+    "tests/ui/test_quick_power_card.py": "50ff6ebf4b99d43f2463414b29bdde9a0c5bb033ecc0bb0a09c81172c4076063",
+    "tests/integration/test_simulated_run_lifecycle.py": "bbd1ad8dfb461b88f1f65b5b391d76bde8612b87ebc2587109608b071d8a3304",
+    "tests/integration/test_run_history_service.py": "acb1bdff3e11520d38b49e72ac56d0cc0fa5756bc35d265b3113fba8b913c315",
+    "tests/integration/test_visualization_export.py": "0f6823aa44baf0170405cd41ead16074be6c510f6d2b4922b04a7e754f94407c",
+    "tests/ui/test_quick_history_results.py": "e5992c3e2330ef175d700b481f136ada027d50416cf8ed315ec5606f6ab2cbd8",
+    "tests/ui/test_quick_history_session.py": "7fda46fef466b3c523335a76901792a8369203cc9360d573bc2460a390ba8dc6",
+    "tests/ui/test_history_view_model.py": "01d41c9daeb0f980fd3271976d0e2c9174e48b6198f6751ef58b693a4a0091d6",
+    "tools/capture_qml_widget_baseline.py": "7e645b66b726dd06050ba4c05e534076d8719f91aa151ae17b0e6e8ecf1f7d86",
+    "tools/capture_history_parity.py": "d77c86721825ec6db0d9ddcf9ebfb691b8177aa09898eec79daeb0607aa85806"
+  },
+  "fixture_digests_sha256": {
+    "config.mock.json": "bd2d3ce569fe2fa7fd086c905427b6b3e624f974752fc16b37f3e47b793d5c75",
+    "mock_data/README.md": "4701c325979af382adacc0db3c74b76be6e6f6b8c15f642999fcfae6a90b8280",
+    "mock_data/amplifier/20261117T070237Z_7b3d9f21.json": "225ec66c7234f9510792e9905702383c530426a74ca98ed0fa669f8f7a237307",
+    "mock_data/amplifier/readings.json": "eb24b3c53ead8e66209879a713ed399a2c93e4917dbf3ed57ccd7a8e7b947c01",
+    "mock_data/amplifier/scenario.json": "ba9a0dd9546e64811bc93b45c08e5c9c1fbde9548208f30bc89f6b9178d1bdc4",
+    "mock_data/cable_loss/20261117T060245Z_9b2e7d10.json": "fc78135d90f2e7e0401d524b6856d07cb62b8f5238623c8f6184643472a307af",
+    "mock_data/cable_loss/readings.json": "a21c920b4bea7c71cfe1132a967b93fee159e556335d6555319cf7ecda510892",
+    "mock_data/cable_loss/scenario.json": "5500374fc8c741965de03ce109d6c49af65e7dee582041e3ca69f76752c829b6",
+    "mock_data/driver_mapping/20261117T060600Z_5c1d9e42.json": "e3e8ab3af822582bd5be9942ff7dd76f5fa0df1c76624d1995e5a13f37ceeb80",
+    "mock_data/driver_mapping/readings.json": "72228e051b88b1a9d3030a0e8c79a42ec1e5255f157d1a4acfffd6205fef2908",
+    "mock_data/driver_mapping/scenario.json": "07f35114a8cf5495ad95a4182e6c5451af70c4648ad24ce92314daddd71bcfb2"
+  },
+  "capture_conditions": {
+    "window_client_size_logical_px": [
+      1280,
+      820
+    ],
+    "screen_geometry": [
+      0,
+      0,
+      1920,
+      1080
+    ],
+    "available_geometry": [
+      0,
+      0,
+      1920,
+      1032
+    ],
+    "window_geometry": [
+      201,
+      41,
+      1280,
+      820
+    ],
+    "logical_dpi": 96.0,
+    "device_pixel_ratio": 1.0,
+    "font": "Microsoft YaHei UI,9.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0",
+    "resolved_font": "Microsoft YaHei UI",
+    "qt": "6.11.2",
+    "platform": "windows",
+    "qt_quick_backend": "software",
+    "motion_enabled": false
+  },
+  "capture_verification": {
+    "page_count": 1,
+    "paired_screenshot_count": 2,
+    "all_page_states_equal": true,
+    "all_capture_conditions_equal": true,
+    "all_frontends_use_static_motion": true
+  }
+}

@@ -686,7 +686,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### F3 历史结果页签收
 
-- [ ] 完成。预计一天。
+- [x] 完成。预计一天。
 - **变更类别**为视觉等价。
 - **修改范围**为 `presentation/qt/quick/HistoryWorkspace.qml`、`presentation/qt/quick/HistoryResults.qml`、`presentation/qt/quick/history_session.py`、`presentation/qt/quick/history_results.py`。
 - **执行策略**为覆盖空态、已加载、忙碌、报告缺失，核对文件名、动作区、频点与曲线及切页后的浏览状态；证据登记到 `docs/qml-widget-baseline/phase-1-history/`。

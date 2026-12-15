@@ -912,7 +912,7 @@ class IndependentWizardTests(unittest.TestCase):
             list_results=lambda: rows,
             load=lambda key: LoadedResultDto(key, key + ".json", result) if key != "broken" else self.missing_history(),
         )
-        self.click("historyChoose")
+        self.click("loadHistory")
         self.wait_for_history(view)
         self.assertEqual([row["group"] for row in view.rows], ["功放", "", "线损"])
         self.assertEqual([row["filename"] for row in view.rows], ["current.json", "older.json", "broken.json"])
@@ -921,7 +921,7 @@ class IndependentWizardTests(unittest.TestCase):
         self.wait_for_history(view)
         self.assertEqual(view.history.loaded.result_id, "older")
         self.assertEqual(self.visible_control("historyLoadedName").property("text"), "older.json")
-        self.click("historyChoose")
+        self.click("loadHistory")
         self.wait_for_history(view)
         self.click("historyRow2")
         self.click("historyLoad")
@@ -930,7 +930,7 @@ class IndependentWizardTests(unittest.TestCase):
         workspace.navigate("cable_loss")
         self.assertEqual(workspace.stage, "visualization")
         self.click("historyCancel")
-        self.click("historyChoose")
+        self.click("loadHistory")
         self.wait_for_history(view)
         view.history.query.list_results = lambda: [object()]
         view.refresh()
@@ -944,7 +944,7 @@ class IndependentWizardTests(unittest.TestCase):
         workspace.navigate("visualization")
         self.wait_for_history(view)
         view.history.query.list_results = lambda: rows
-        self.click("historyChoose")
+        self.click("loadHistory")
         self.wait_for_history(view)
         self.assertEqual(len(view.rows), 3)
         self.click("historyCancel")
@@ -979,7 +979,7 @@ class IndependentWizardTests(unittest.TestCase):
         workspace = self.wizard.workspace
         workspace.navigate("visualization")
         view = workspace.history
-        self.assertFalse(self.visible_control("historyOpenReport").isEnabled())
+        self.assertFalse(self.visible_control("openReport").isEnabled())
         path = Path(self.wizard.coordinator.paths.project_root) / "历史 报告.html"
         available = ResultReportLocation("loaded", ResultReportState.AVAILABLE, str(path))
         missing = ResultReportLocation("loaded", ResultReportState.MISSING, reason="归档报告文件缺失")
@@ -991,10 +991,10 @@ class IndependentWizardTests(unittest.TestCase):
             self.wait_for_history(view)
             view.select(1)
             view.cancel()
-            self.click("historyOpenReport")
+            self.click("openReport")
             self.wait_for_history(view)
             locate.return_value = missing
-            self.click("historyOpenReport")
+            self.click("openReport")
             self.wait_for_history(view)
             self.assertIs(view._reports, reports, (view.reportHint, view._generation, view.busy))
             self.assertEqual([call.args for call in locate.call_args_list], [("loaded",)] * 3,
@@ -1002,12 +1002,12 @@ class IndependentWizardTests(unittest.TestCase):
             open_url.assert_called_once_with(QUrl.fromLocalFile(str(path)))
             self.assertEqual(self.visible_control("historyFeedback").property("text"), "归档报告文件缺失")
             self.assertFalse(view.reportAvailable, (view.reportHint, view.busy))
-            self.assertFalse(self.visible_control("historyOpenReport").isEnabled())
+            self.assertFalse(self.visible_control("openReport").isEnabled())
             locate.return_value = available
             workspace.navigate("cable_loss")
             workspace.navigate("visualization")
             self.wait_for_history(view)
-            self.assertTrue(self.visible_control("historyOpenReport").isEnabled())
+            self.assertTrue(self.visible_control("openReport").isEnabled())
 
             started = threading.Event()
             release = threading.Event()
@@ -1039,10 +1039,10 @@ class IndependentWizardTests(unittest.TestCase):
         exports.export_report.return_value = str(report_copy)
         view._exports = ResultExportUseCase(history=view.history.query, exports=exports)
         self.app.processEvents()
-        self.click("historySaveAs")
+        self.click("saveAs")
         documents = "presentation.qt.quick.history_session.QStandardPaths.writableLocation"
         with patch(documents, return_value=str(base)):
-            self.click("historyExportJson")
+            self.click("saveJson")
         dialog = self.window.findChild(QObject, "historySaveDialog")
         self.assertIsNotNone(dialog)
         self.assertEqual(dialog.property("defaultSuffix"), "json")
@@ -1099,7 +1099,11 @@ class IndependentWizardTests(unittest.TestCase):
         workspace.navigate("visualization")
         self.assertEqual(workspace.stage, "visualization")
         view = workspace.history
-        self.assertEqual(self.visible_control("historyLoadedName").property("text"), "未加载历史结果")
+        self.assertEqual(self.visible_control("frequencyLabel").property("text"), "未加载数据")
+        # 空态不显示已加载文件名行（Widgets 基线也不渲染该元素）。
+        empty_name = quick_control(self.window, "historyLoadedName")
+        self.assertEqual(empty_name.property("text"), "")
+        self.assertFalse(empty_name.isVisible())
         run_id = self.wizard.coordinator.current_run_id()
         samples = {
             "cable": CableLossMeasurementResult(run_id=run_id, points=(
@@ -1130,16 +1134,25 @@ class IndependentWizardTests(unittest.TestCase):
                 view.loadSelected()
                 self.wait_for_history(view)
                 self.assertEqual(view.loadedName, f"{name}.json", view.errorText)
-                self.click("historySaveAs")
-                self.assertTrue(self.visible_control("historyExportJson").isEnabled())
-                self.assertEqual(self.visible_control("historyExportCsv").isEnabled(), name == "amplifier")
-                self.assertEqual(self.visible_control("historyExportReport").isEnabled(), name == "amplifier")
+                self.click("saveAs")
+                self.assertTrue(self.visible_control("saveJson").isEnabled())
+                # 共享 HistoryActions.qml 的导出项与 Widgets 入口一致：始终可点，
+                # 不适用格式由共享会话的导出入口拒绝并给出反馈。
+                self.assertTrue(self.visible_control("saveCsv").isEnabled())
+                self.assertTrue(self.visible_control("saveReport").isEnabled())
+                if name != "amplifier":
+                    view.requestExport("csv")
+                    self.assertIn("只有功放测试结果支持", view.feedback)
+                    # 报告副本也由共享会话拒绝，且不进入另存对话框。
+                    view.requestExport("report")
+                    self.assertIn("只有功放测试结果支持", view.feedback)
+                    self.assertEqual(view.exportRevision, 0)
                 QTest.keyClick(self.window, Qt.Key.Key_Escape)
                 self.app.processEvents()
                 self.visible_control("plotFrame")
                 plot.flush_pending()
                 axes = plot.figure.axes
-                self.assertIn("2.4 GHz", self.visible_control("historyFrequency").property("text"))
+                self.assertIn("2.4 GHz", self.visible_control("frequencyLabel").property("text"))
                 if name == "cable":
                     self.assertEqual(len(axes), 4)
                     self.assertEqual(list(axes[0].lines[0].get_xdata()), [2.4, 3.5])
@@ -1174,7 +1187,7 @@ class IndependentWizardTests(unittest.TestCase):
                     self.assertFalse(axes[2].lines[0].get_visible())
                     workspace.navigate("cable_loss")
                     workspace.navigate("visualization")
-                    self.assertEqual(self.visible_control("historyFrequency").property("text"), "3.5 GHz (2/2)")
+                    self.assertEqual(self.visible_control("frequencyLabel").property("text"), "3.5 GHz (2/2)")
         self.wait_for_history(view)
         view.openPicker()
         self.wait_for_history(view)
@@ -1202,7 +1215,10 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertIsNotNone(worker)
             workspace.navigate("visualization")
             self.assertEqual(workspace.stage, "visualization")
-            self.assertFalse(self.visible_control("historyChoose").isEnabled())
+            # Widgets 的“加载测试数据”在测量运行中保持可用；是否真的打开选择器由
+            # 共享会话的 actionsEnabled 拒绝，因此这里直接点一次并断言选择器未打开。
+            self.assertTrue(self.visible_control("loadHistory").isEnabled())
+            self.click("loadHistory")
             self.assertFalse(workspace.history.pickerOpen)
             for _ in range(3):
                 workspace.navigate("amplifier")

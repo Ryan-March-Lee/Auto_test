@@ -12,22 +12,29 @@ from typing import Any
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 
-from .connection_diagram_model import VIEW_ONLY_DIAGRAM_TYPES, build_diagram, dialog_size
+from .connection_diagram_model import (
+    VIEW_ONLY_DIAGRAM_TITLES,
+    VIEW_ONLY_DIAGRAM_TYPES,
+    build_diagram,
+    dialog_size,
+)
 from .theme import set_button_variant
 
 
 class ConnectionDialog(QDialog):
-    """连接图对话框：单张图用于现场接线确认，组合图只用于查看。
+    """连接图对话框：单张图用于现场接线确认，只读预览只用于查看。
 
     单张连接图不可用（可选依赖缺失、图工厂失败或未知图类型）时**禁用确认按钮**：
-    看不到接线图就确认接线等于绕过现场核对，只允许取消。组合图没有确认语义，只提供
+    看不到接线图就确认接线等于绕过现场核对，只允许取消。只读预览没有确认语义，只提供
     关闭按钮，因此渲染失败也允许关闭窗口。
     """
 
     def __init__(self, diagram_type: str, parent: Any = None) -> None:
         super().__init__(parent)
         self.view_only = diagram_type in VIEW_ONLY_DIAGRAM_TYPES
-        self.setWindowTitle("线损测量连接图" if self.view_only else "连接说明")
+        self.setWindowTitle(
+            VIEW_ONLY_DIAGRAM_TITLES[diagram_type] if self.view_only else "连接说明"
+        )
         self.setModal(True)
         self.figure, self.unavailable_reason = build_diagram(diagram_type)
         self.resize(*dialog_size(self.figure))

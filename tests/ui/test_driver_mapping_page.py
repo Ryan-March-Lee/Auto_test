@@ -82,6 +82,13 @@ class Dialog:
         return self.result
 
 
+class ImmediateDialog(QDialog):
+    """``exec()`` 立即返回的离屏替身：查看动作用例不能卡在模态循环里。"""
+
+    def exec(self):
+        return QDialog.Rejected
+
+
 class Plot(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -127,7 +134,7 @@ class DriverMappingPageTests(unittest.TestCase):
         def wiring_dialog_factory(diagram_type, parent):
             self.dialog_types.append(diagram_type)
             self.dialogs.append(True)
-            dialog = QDialog(parent)
+            dialog = ImmediateDialog(parent)
             dialog.setModal(True)
             self.wiring_dialogs.append(dialog)
             return dialog
@@ -814,6 +821,16 @@ class DriverMappingPageTests(unittest.TestCase):
         self.assertIsNotNone(root.findChild(QObject, "loadCableLoss"))
         self.assertIsNotNone(root.findChild(QObject, "viewCableDiagram"))
         self.assertFalse(hasattr(self.page, "cable_loss_source_label"))
+
+    def test_view_opens_a_read_only_diagram_and_start_keeps_the_confirmation(self):
+        """查看只表达查看意图；启动确认是另一个操作，两条路径不共用同一个入口。"""
+        self.page.show_connection_diagram()
+        self.assertEqual(self.dialog_types, ["driver_mapping_view"])
+        self._select_cable_loss()
+        self.page.start_measurement()
+        self.assertEqual(self.dialog_types, ["driver_mapping_view", "driver_mapping"])
+        self._reject_wiring()
+        self.assertIsNone(self.page._wiring)
 
     def test_result_surface_wraps_the_plot(self):
         from PySide6.QtWidgets import QFrame

@@ -4,9 +4,10 @@ from shutil import copy2
 from time import monotonic
 from unittest.mock import patch
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QTimer
+from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QTimer
+from PySide6.QtGui import QCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFrame, QLabel, QMessageBox
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QMessageBox, QPushButton
 
 from presentation.qt.measurement_controller_contract import ControllerState
 from presentation.qt.measurement_state import (
@@ -43,6 +44,58 @@ def _quick_descendant(parent, name):
 
 #: 线损总览带的三行统计字段与 Widgets 显示文本一一对应。
 _READOUT_FIELDS = ("maximum", "minimum", "average")
+
+
+def _qml_number_text(value):
+    """QML ``String(number)`` 的显示文本；整数频点在 QML 里补一个 ``.0``。"""
+    number = float(value)
+    return f"{int(number)}.0" if number.is_integer() else repr(number)
+
+
+def _readout_facts(frontend, view):
+    """两端读数条的显示事实：当前频点、单位、四个读数与浏览状态。
+
+    Widgets 的 ``MeasurementReadout`` 与独立 QML 会话的 ``result`` 都从同一共享缓存
+    派生；这里按**显示文本**记录，比较的是用户看到的内容而不是内部数值类型。
+    """
+    if frontend == "widgets":
+        readout = view.readout
+        return {
+            "frequency": readout.frequency_text(),
+            "unit": readout.unit_text(),
+            "metrics": [[metric.label, metric.value, metric.unit] for metric in readout.metrics()],
+            "browsing": bool(view.realtime_buffer.user_browsing),
+        }
+    result = view.result
+    frequencies = result.get("frequencies") or ()
+    return {
+        "frequency": _qml_number_text(result.get("current", 0.0)) if frequencies else "—",
+        "unit": "GHz" if frequencies else "",
+        "metrics": [
+            [metric["label"], metric["value"], metric["unit"]] for metric in result["metrics"]
+        ],
+        "browsing": bool(result.get("browsing", False)),
+    }
+
+
+def _driver_business(frontend, view):
+    """驱动映射的校准选择、控制台检查行与读数事实（同一共享选择/缓存派生）。"""
+    if frontend == "widgets":
+        return {
+            "loadTooltip": view.load_data_btn.toolTip(),
+            "checks": [
+                [check.label, check.state.value, check.detail] for check in view.console.checks()
+            ],
+            "readout": _readout_facts(frontend, view),
+        }
+    return {
+        "loadTooltip": view.loadToolTip,
+        "checks": [
+            [check["label"], check["state"], check["detail"]]
+            for check in view.console["checks"]
+        ],
+        "readout": _readout_facts(frontend, view),
+    }
 
 
 def _cable_business(frontend, view):
@@ -158,7 +211,14 @@ def capture_measurement_states(frontend, window, wizard, stage, output, pump):
     view = window.pages[stage] if widgets else workspace.session
     geometry = {"idle": _geometry(frontend, window, stage)}
 
+    def clear_hover():
+        """把指针移出控件再取帧：QML 的悬停 tooltip 不得混入静态证据帧。"""
+        QCursor.setPos(window.screen().availableGeometry().bottomRight())
+        QTest.mouseMove(window, QPoint(window.width() - 2, 2))
+        pump(5)
+
     def save(state, widget=None):
+        clear_hover()
         image = widget.grab() if widget is not None else (window.grab() if widgets else window.grabWindow())
         name = f"{stage}-{state}-{frontend}.png"
         if not image.save(str(output / name)):
@@ -187,13 +247,18 @@ def capture_measurement_states(frontend, window, wizard, stage, output, pump):
         QTest.qWait(120)
         screenshots[state] = save(state)
         states[state] = controls()
-        if stage == "cable_loss":
+        appended = ()
+        if stage in ("cable_loss", "driver_mapping"):
             messages = _status_messages(frontend, window, workspace)
             appended = messages[history_marker[0]:]
             history_marker[0] = len(messages)
+        if stage == "cable_loss":
             business[state] = {**_cable_business(frontend, view), "controls": states[state],
                                "statusMessages": list(appended)}
             width_frames[state] = readout_frames(state)
+        elif stage == "driver_mapping":
+            business[state] = {**_driver_business(frontend, view), "controls": states[state],
+                               "statusMessages": list(appended)}
         geometry[state] = _geometry(frontend, window, stage)
 
     def readout_frames(state):
@@ -244,6 +309,9 @@ def capture_measurement_states(frontend, window, wizard, stage, output, pump):
         if stage == "cable_loss" else {}
     screenshots = {}
     width_frames = {}
+    # 校准选择后的静态态：来源 tooltip、控制台检查行与读数在开始运行前留一帧。
+    if stage == "driver_mapping":
+        record_state("selected")
     wiring = _capture_wiring(frontend, window, workspace, view, stage, save)
     if stage == "cable_loss":
         filename = load_fixture("cable_loss", load_cable_loss_result)
@@ -378,16 +446,50 @@ def capture_measurement_states(frontend, window, wizard, stage, output, pump):
             "disabledReveal": disabled}
 
 
+def _dialog_actions(buttons):
+    """按钮文本与主/次层级；查看态只有一个主操作。"""
+    return [{"text": button.text(), "primary": button.property("variant") == "primary"}
+            for button in buttons]
+
+
+#: 查看动作已签收为“只读意图”的阶段。功放页在 F8 签收前仍与启动确认共用单图
+#: 对话框（D-217）；它的接线事实照常记录，但不作为本工具失败条件，避免 F8 的
+#: 必需采集命令被本步的语义门禁挡住。
+VIEW_SEMANTICS_SIGNED_STAGES = frozenset({"cable_loss", "driver_mapping"})
+
+
+def _require_view_semantics(frontend, stage, result):
+    """已签收阶段：查看态必须是只读、单一“关闭”主操作。"""
+    if stage in VIEW_SEMANTICS_SIGNED_STAGES and (
+        result["confirmation"] or len(result["actions"]) != 1
+        or result["actions"][0]["text"] != "关闭"
+    ):
+        raise RuntimeError(f"{frontend} {stage} view opened the confirmation actions: {result}")
+
+
 def _capture_wiring(frontend, window, workspace, view, stage, save):
     if frontend == "qml":
         click_quick_control(window, "viewCableDiagram")
         QTest.qWait(200)
         if not workspace.wiring.dialogOpen or not quick_control(window, "wiringDiagram").isVisible():
             raise RuntimeError(f"QML {stage} connection diagram did not open")
-        result = {"file": save("wiring"), "title": workspace.wiring.title}
+        reject = quick_control(window, "rejectWiring")
+        accept = quick_control(window, "acceptWiring")
+        actions = [{"text": reject.property("text"),
+                    "primary": bool(reject.property("highlighted"))}]
+        if accept.isVisible():
+            actions.append({"text": accept.property("text"),
+                            "primary": bool(accept.property("highlighted"))})
+        dialog = window.findChild(QObject, "measurementWiringDialog")
+        if dialog is None:
+            raise RuntimeError(f"QML {stage} wiring dialog item is missing")
+        result = {"file": save("wiring"), "title": workspace.wiring.title,
+                  "confirmation": bool(workspace.wiring.confirmation), "actions": actions,
+                  "size": [round(dialog.property("width")), round(dialog.property("height"))]}
         click_quick_control(window, "rejectWiring")
         if workspace.wiring.dialogOpen:
             raise RuntimeError(f"QML {stage} connection diagram did not close")
+        _require_view_semantics(frontend, stage, result)
         return result
 
     result = {}
@@ -396,8 +498,13 @@ def _capture_wiring(frontend, window, workspace, view, stage, save):
         dialog = QApplication.activeModalWidget()
         if dialog is not None:
             try:
-                result.update(file=save("wiring", dialog), title=dialog.windowTitle(),
-                              clientSize=list(dialog.size().toTuple()))
+                buttons = dialog.findChildren(QPushButton)
+                result.update(
+                    file=save("wiring", dialog), title=dialog.windowTitle(),
+                    confirmation=not getattr(dialog, "view_only", True),
+                    actions=_dialog_actions(buttons),
+                    size=list(dialog.size().toTuple()),
+                )
             finally:
                 dialog.reject()
 
@@ -405,6 +512,7 @@ def _capture_wiring(frontend, window, workspace, view, stage, save):
     click_quick_control(view.quick_controls, "viewCableDiagram")
     if not result:
         raise RuntimeError(f"Widgets {stage} connection diagram did not open")
+    _require_view_semantics(frontend, stage, result)
     return result
 
 
@@ -427,6 +535,7 @@ def _capture_readout(frontend, window, view, stage, save):
             opacity = quick_control(window, "measurementReadoutContent").opacity()
         actual = round((monotonic() - start) * 1000)
         frames.append({"requestedMs": requested, "actualMs": actual, "opacity": opacity,
+                       "facts": _readout_facts(frontend, view),
                        "file": save(f"readout-{requested:03d}")})
     if frames[0]["opacity"] >= 1 or frames[-1]["opacity"] != 1:
         raise RuntimeError(f"{frontend}/{stage}: readout fade did not start or settle: {frames}")
@@ -457,9 +566,68 @@ def _sample(stage, frequency):
     return {"frequency": frequency, "sweep_data": sweep}
 
 
-#: 已登记的展示差异：失败提示的措辞（QML「测量：<原因>」分类 / Widgets「错误: <原因>」上报）
-#: 只影响状态行日志文本，不影响同一失败事实（状态文本、保留曲线、按钮可用性）的比较。
-STATUS_MESSAGE_EXCEPTIONS = {"failed"}
+#: 已登记的展示差异：失败提示与“已选择校准输入”两句状态行措辞。
+#: 只影响状态行日志文本，不影响同一失败事实（状态文本、保留曲线、按钮可用性）与
+#: 同一校准来源（文件名、测量时间、tooltip、控制台检查行）的比较。
+STATUS_MESSAGE_EXCEPTIONS = {"failed", "selected"}
+
+
+def _fade_summary(left, right):
+    """读数淡入帧：同一取帧序列、同一显示事实，起点与终点的透明度相位一致。"""
+    if not left and not right:
+        return {}, True
+    frames = {}
+    for index in range(max(len(left), len(right))):
+        expected = left[index] if index < len(left) else {}
+        actual = right[index] if index < len(right) else {}
+        frames[str(index)] = {
+            "requestedMs": {"widgets": expected.get("requestedMs"), "qml": actual.get("requestedMs"),
+                            "same": expected.get("requestedMs") == actual.get("requestedMs")},
+            "actualMs": {"widgets": expected.get("actualMs"), "qml": actual.get("actualMs")},
+            "opacity": {"widgets": expected.get("opacity"), "qml": actual.get("opacity")},
+            "facts": {"widgets": expected.get("facts"), "qml": actual.get("facts"),
+                      "equal": expected.get("facts") == actual.get("facts")},
+        }
+    equal = (
+        len(left) == len(right)
+        and all(item["requestedMs"]["same"] and item["facts"]["equal"] for item in frames.values())
+        and bool(left) and left[0]["opacity"] < 1 and left[-1]["opacity"] == 1
+        and right[0]["opacity"] < 1 and right[-1]["opacity"] == 1
+    )
+    return frames, equal
+
+
+def _wiring_summary(left, right):
+    fields = ("title", "confirmation", "actions")
+    detail = {field: {"widgets": left.get(field), "qml": right.get(field),
+                      "equal": left.get(field) == right.get(field)} for field in fields}
+    size = {"widgets": left.get("size"), "qml": right.get("size"),
+            "delta": [round(b - a, 2) for a, b in zip(left.get("size", ()), right.get("size", ()), strict=False)]
+            if left.get("size") and right.get("size") else None}
+    equal = (
+        all(item["equal"] for item in detail.values())
+        and size["delta"] is not None and max(map(abs, size["delta"])) <= 2
+        and left.get("actions") and len(left["actions"]) == 1
+    )
+    detail["size"] = size
+    return detail, equal
+
+
+def _reveal_summary(left, right):
+    """切页关键帧：同一取帧目标序列，起点 10px/0 透明度，终点归零，中间帧可见。"""
+    def shape(frames):
+        return (
+            [frame["requestedMs"] for frame in frames],
+            round(frames[0]["offsetX"], 2), round(frames[0]["opacity"], 2),
+            round(frames[-1]["offsetX"], 2), round(frames[-1]["opacity"], 2),
+            all(0 < frame["opacity"] < 1 for frame in frames[1:-1]),
+        )
+
+    equal = bool(left) and bool(right) and shape(left) == shape(right)
+    return {"widgets": shape(left), "qml": shape(right),
+            "actualMs": {"widgets": [frame["actualMs"] for frame in left],
+                         "qml": [frame["actualMs"] for frame in right]},
+            "equal": equal}, equal
 
 
 def compare_measurement_states(widgets, qml):
@@ -489,6 +657,9 @@ def compare_measurement_states(widgets, qml):
                   "sameCondition": expected[key]["condition"] == actual[key]["condition"]}
             for key in expected
         }
+    fade, fade_equal = _fade_summary(left.get("readoutFade") or [], right.get("readoutFade") or [])
+    wiring, wiring_equal = _wiring_summary(left.get("wiring") or {}, right.get("wiring") or {})
+    reveal, reveal_equal = _reveal_summary(left.get("reveal") or [], right.get("reveal") or [])
     return {"tolerance": 2, "geometry": result, "controlStatesEqual": left["states"] == right["states"],
             "statesEqual": list(left["geometry"]) == list(right["geometry"]),
             "business": facts,
@@ -502,4 +673,10 @@ def compare_measurement_states(widgets, qml):
             "readoutFrames": frames,
             "readoutFrameConditionsEqual": all(
                 item["sameCondition"] for state in frames.values() for item in state.values()
-            )}
+            ),
+            "readoutFade": fade,
+            "readoutFadeEqual": fade_equal,
+            "wiring": wiring,
+            "wiringEqual": wiring_equal,
+            "reveal": reveal,
+            "revealEqual": reveal_equal}

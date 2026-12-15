@@ -69,6 +69,17 @@ class ConnectionDialogTests(unittest.TestCase):
                 self.assertFalse(hasattr(dialog, "ok_btn"))
                 self.assertFalse(hasattr(dialog, "cancel_btn"))
 
+    def test_driver_mapping_view_is_read_only_with_its_own_title(self):
+        dialog = ConnectionDialog("driver_mapping_view")
+        self.addCleanup(dialog.deleteLater)
+
+        self.assertTrue(dialog.view_only)
+        self.assertEqual(dialog.windowTitle(), "驱动映射连接图")
+        self.assertEqual(dialog.close_btn.text(), "关闭")
+        self.assertEqual(dialog.close_btn.property("variant"), "primary")
+        self.assertFalse(hasattr(dialog, "ok_btn"))
+        self.assertFalse(hasattr(dialog, "cancel_btn"))
+
     def test_dialog_uses_the_shared_size_for_its_figure(self):
         dialog = ConnectionDialog("amplifier_test")
         self.addCleanup(destroy_widgets, dialog)

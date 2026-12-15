@@ -1572,6 +1572,11 @@ class IndependentWizardTests(unittest.TestCase):
             workspace.navigate("driver_mapping")
             self.assertEqual(driver.console["runId"], amplifier.console["runId"])
             self.assertIn(selected.filename, quick_control(self.window, "loadCableLoss").property("loadTip"))
+            # 查看只表达查看意图（只有关闭）；启动时的现场确认是另一个操作。
+            self.click("viewCableDiagram")
+            self.assertFalse(self.wait_for_wiring("连接图").confirmation)
+            self.assertEqual(workspace.wiring.title, "驱动映射连接图")
+            self.click("rejectWiring")
             with patch.object(workspace.picker, "open"):
                 driver.controls.request("load")
                 self.pick_measurement_file()

@@ -13,10 +13,12 @@ from unittest.mock import patch
 from matplotlib.figure import Figure
 
 from presentation.qt.connection_diagram_model import (
+    VIEW_ONLY_DIAGRAM_TITLES,
     VIEW_ONLY_DIAGRAM_TYPES,
     build_diagram,
     cable_loss_path2_diagram_type,
     dialog_size,
+    driver_mapping_diagram_type,
     logger,
 )
 from tests.support.presentation_imports import import_targets
@@ -140,11 +142,26 @@ class LoggerCategoryTests(unittest.TestCase):
 
 
 class DiagramTypeSelectionTests(unittest.TestCase):
-    def test_view_only_types_are_the_combined_two_path_previews(self):
+    def test_view_only_types_are_the_read_only_previews(self):
         self.assertEqual(
             VIEW_ONLY_DIAGRAM_TYPES,
-            frozenset({"cable_loss_paths", "cable_loss_paths_no_driver"}),
+            frozenset({
+                "cable_loss_paths",
+                "cable_loss_paths_no_driver",
+                "driver_mapping_view",
+            }),
         )
+        self.assertEqual(dict(VIEW_ONLY_DIAGRAM_TITLES), {
+            "cable_loss_paths": "线损测量连接图",
+            "cable_loss_paths_no_driver": "线损测量连接图",
+            "driver_mapping_view": "驱动映射连接图",
+        })
+
+    def test_driver_mapping_view_and_confirmation_stay_distinct(self):
+        self.assertEqual(driver_mapping_diagram_type(view_only=True), "driver_mapping_view")
+        self.assertEqual(driver_mapping_diagram_type(), "driver_mapping")
+        self.assertIn("driver_mapping_view", VIEW_ONLY_DIAGRAM_TYPES)
+        self.assertNotIn("driver_mapping", VIEW_ONLY_DIAGRAM_TYPES)
 
     def test_path2_confirmation_and_preview_keep_their_no_driver_variants(self):
         cases = (

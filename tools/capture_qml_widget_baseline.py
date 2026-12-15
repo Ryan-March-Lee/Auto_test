@@ -641,17 +641,25 @@ def main(argv: list[str] | None = None) -> int:
             if widgets["pageState"] != qml["pageState"]:
                 raise RuntimeError(f"Page state differs for {page}: {widgets['pageState']} / {qml['pageState']}")
             if args.measurement_parity:
-                from tools.capture_measurement_parity import compare_measurement_states
+                from tools.capture_measurement_parity import (
+                    VIEW_SEMANTICS_SIGNED_STAGES,
+                    compare_measurement_states,
+                )
                 comparison = compare_measurement_states(widgets, qml)
                 (output / "geometry.json").write_text(
                     json.dumps(comparison, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
                 )
                 # 证据不达标必须以非零退出暴露，避免把 false 的 geometry/business 当成可用基线。
+                # 查看语义只在已签收页面上作为门禁；功放页的残留差异登记给 F8（D-217）。
+                view_semantics_enforced = page in VIEW_SEMANTICS_SIGNED_STAGES
                 failed = (
                     not comparison["statesEqual"]
                     or not comparison["controlStatesEqual"]
                     or not comparison["businessEqual"]
                     or not comparison["readoutFrameConditionsEqual"]
+                    or not comparison["readoutFadeEqual"]
+                    or (view_semantics_enforced and not comparison["wiringEqual"])
+                    or not comparison["revealEqual"]
                     or any(not item["withinTolerance"]
                            for state in comparison["geometry"].values() for item in state.values())
                 )
@@ -668,6 +676,18 @@ def main(argv: list[str] | None = None) -> int:
                         for state, fields in comparison["business"].items()
                         for field, item in fields.items()
                         if not item["equal"]
+                        and not (state in comparison["statusMessageExceptions"]
+                                 and field == "statusMessages")
+                    ]
+                    if view_semantics_enforced:
+                        offenders += [
+                            f"wiring.{field}({str(item['widgets'])[:120]!r} vs {str(item['qml'])[:120]!r})"
+                            for field, item in comparison["wiring"].items()
+                            if isinstance(item, dict) and "equal" in item and not item["equal"]
+                        ]
+                    offenders += [
+                        flag for flag in ("readoutFadeEqual", "revealEqual")
+                        if not comparison[flag]
                     ]
                     raise RuntimeError(
                         f"Measurement parity failed for {page}: "

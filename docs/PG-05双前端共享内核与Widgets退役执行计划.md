@@ -746,7 +746,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### F7 驱动映射页面签收
 
-- [ ] **F7** 完成。预计一天。
+- [x] **F7** 完成。预计一天。
 - **变更类别**为视觉等价。
 - **修改范围**为 `presentation/qt/quick/MeasurementResults.qml`、`presentation/qt/quick/MeasurementWorkspace.qml`、`presentation/qt/quick/measurement_session.py`、`presentation/qt/quick/CableSpan.qml`、`docs/qml-widget-baseline/phase-1-driver-mapping/README.md`。
 - **执行策略**为补齐校准选择、查看接线图、测量读数、浏览与切页中间帧；证据更新 `docs/qml-widget-baseline/phase-1-driver-mapping/`。

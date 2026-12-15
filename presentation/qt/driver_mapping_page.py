@@ -23,6 +23,7 @@ from .measurement_start_facade import (
 )
 from .archival_page import ArchivalPageMixin
 from .calibration_selection import CABLE_LOSS_KEY, CalibrationSelection
+from .connection_diagram_model import driver_mapping_diagram_type
 from .measurement_console import MeasurementRunConsole
 from .measurement_console_model import (
     archive_check,
@@ -393,7 +394,10 @@ class DriverMappingPage(
             self.controller.stop()
 
     def show_connection_diagram(self) -> None:
-        self._connection_dialog_factory("driver_mapping", self).exec()
+        """“查看接线图”只表达查看意图：只读预览只有关闭，确认留给启动操作。"""
+        self._connection_dialog_factory(
+            driver_mapping_diagram_type(view_only=True), self
+        ).exec()
 
     def show_loaded_cable_loss(
         self,

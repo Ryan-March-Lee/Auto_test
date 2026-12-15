@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests.support import architecture_imports
+from tools.compile_check import python_sources
 from tests.support.architecture_imports import (
     FORBIDDEN_LAYER_DEPENDENCIES,
     PRESENTATION_STARTUP_APP_IMPORTS,
@@ -267,7 +268,7 @@ def _production_sources():
     excluded_parts = {".git", "__pycache__", "tests"}
     return sorted(
         path
-        for path in ROOT.rglob("*.py")
+        for path in python_sources(ROOT)
         if not (set(path.relative_to(ROOT).parts) & excluded_parts)
     )
 

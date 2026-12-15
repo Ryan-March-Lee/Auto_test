@@ -8,6 +8,9 @@
 # 全量离线测试（默认）
 & $env:AUTO_TEST_PYTHON tools/run_tests.py
 
+# 保留门禁输出（独立目录 artifacts/pg05/F6/execution/<唯一编号>/）
+& $env:AUTO_TEST_PYTHON tools/run_tests.py --evidence pg05/F6/execution
+
 # 改动只涉及表现层：表现层测试 + 全部门禁
 & $env:AUTO_TEST_PYTHON tools/run_tests.py --layer ui
 
@@ -31,7 +34,9 @@ import argparse
 import os
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Mapping, Sequence
 
@@ -41,6 +46,8 @@ if str(PROJECT_ROOT) not in sys.path:
     # 直接以 ``python tools/run_tests.py`` 运行时，仓库根尚未在 sys.path 上。
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from tools.evidence_paths import evidence_path
+from tools.run_logged import log_files, run_command, save_result
 from infrastructure.runtime.runtime_contract import (  # noqa: E402  (需先补齐 sys.path)
     configured_python,
     python_version_supported,
@@ -277,6 +284,36 @@ def hardware_environment(
     return prepared
 
 
+def execute_plan(
+    plan: Sequence[Step], environment: dict[str, str], output: Path | None
+) -> int:
+    """Stream both child channels directly to fresh files, including on failed steps."""
+    started = time.monotonic()
+    steps = []
+    metadata = {
+        'run_id': environment['AUTO_TEST_RUN_ID'], 'python': sys.version,
+        'executable': sys.executable, 'cwd': str(PROJECT_ROOT),
+        'started_utc': datetime.now(timezone.utc).isoformat(), 'steps': steps,
+    }
+    with log_files(output) as (stdout, stderr):
+        result = 0
+        for step in plan:
+            heading = f"==> {step.label}: {' '.join(step.arguments)}"
+            print(heading, flush=True)
+            if output is not None:
+                print(heading, file=stdout, flush=True)
+                print(heading, file=stderr, flush=True)
+            result = run_command(
+                [sys.executable, *step.arguments], PROJECT_ROOT, environment, stdout, stderr
+            )
+            steps.append({'label': step.label, 'arguments': step.arguments, 'exit_code': result})
+            if result != 0:
+                break
+    if output is not None:
+        save_result(output, metadata, started, result)
+    return result
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """解析参数、准备运行时环境并顺序执行计划。"""
     raw = list(sys.argv[1:] if argv is None else argv)
@@ -289,6 +326,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--layer", choices=LAYERS, default="offline", help="改动面（默认 offline）")
     parser.add_argument("--parallel", action="store_true", help="用 pytest-xdist 并行跑全量离线测试")
+    parser.add_argument('--evidence', metavar='GROUP', help='将门禁输出保存到 artifacts/<组>/<唯一编号>/')
     parser.add_argument("--workers", type=int, default=0, help="并行 worker 数（默认按 CPU，上限 4）")
     parser.add_argument(
         "--integration-module",
@@ -318,6 +356,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_ENVIRONMENT_ERROR
 
     try:
+        output = evidence_path(arguments.evidence) if arguments.evidence is not None else None
         plan = build_plan(
             layer=arguments.layer,
             unittest_arguments=arguments.unittest_arguments,
@@ -352,17 +391,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if arguments.integration_module:
         print("本步受影响模块: " + ", ".join(dict.fromkeys(arguments.integration_module)))
         print("阶段出口运行完整接线层: tools/run_tests.py --layer integration")
-    for step in plan:
-        command = " ".join(step.arguments)
-        print(f"==> {step.label}: {command}", flush=True)
-        completed = subprocess.run(
-            [sys.executable, *step.arguments],
-            cwd=PROJECT_ROOT,
-            env=environment,
-        )
-        if completed.returncode != 0:
-            return completed.returncode
-    return 0
+    return execute_plan(plan, environment, output)
 
 
 if __name__ == "__main__":

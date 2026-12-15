@@ -36,9 +36,11 @@
 使用 `.env` 中的 `AUTO_TEST_PYTHON` 对应解释器运行：
 
 ```powershell
-& $python tools/capture_qml_widget_baseline.py --page history --output test_results/parity/e31ccd9/history
-& $python tools/capture_qml_widget_baseline.py --page history --history-parity --output test_results/parity/e31ccd9/history-parity-recheck
-& $python test_results/pg05/F3/pixel_compare.py test_results/parity/e31ccd9/history-parity-recheck
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$out = "artifacts/parity/$(git rev-parse HEAD)/history-$stamp"
+& $python tools/capture_qml_widget_baseline.py --page history --output $out
+& $python tools/capture_qml_widget_baseline.py --page history --history-parity --output "$out-parity"
+& $python test_results/pg05/F3/pixel_compare.py "$out-parity"
 & $python test_results/pg05/F3/parity-gate-probe.py
 ```
 

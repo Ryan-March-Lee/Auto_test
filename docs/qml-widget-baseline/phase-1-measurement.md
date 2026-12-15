@@ -20,7 +20,7 @@
 $entry = Get-Content .env | Where-Object { $_ -like '*AUTO_TEST_PYTHON=*' } | Select-Object -First 1
 $python = ($entry -split '=', 2)[1].Trim().Trim('"').Trim("'")
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Configured Python interpreter not found' }
-$root = "test_results/parity/$(git rev-parse HEAD)"
+$root = "artifacts/parity/$(git rev-parse HEAD)"
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 foreach ($page in @('cable_loss', 'driver_mapping', 'amplifier')) {
     & $python tools/capture_qml_widget_baseline.py --page $page --measurement-parity --output "$root/phase-1-$page-$stamp"

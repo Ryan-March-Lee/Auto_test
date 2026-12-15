@@ -21,7 +21,7 @@
     # 高 DPI（本机系统默认缩放 125%，DPR 1.25）
     & $env:AUTO_TEST_PYTHON tools/manual_acceptance.py --label high-dpi
 
-报告、截图与 JSON 默认写到 ``test_results/manual_acceptance/<时间>-<标签>/``；
+报告、截图与 JSON 默认写到 ``artifacts/manual_acceptance/<运行编号>-<标签>/``；
 该目录已被 ``.gitignore`` 忽略，验收证据只留在本机。退出码：0 全部通过，1 有检查
 未通过，2 参数错误，3 运行环境不符合真实验收条件（非 Windows，或
 ``offscreen`` / ``minimal`` 等非桌面平台）。
@@ -47,6 +47,8 @@ from typing import Any, Callable, Sequence
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+from tools.evidence_paths import evidence_path, output_argument
 
 #: 验收窗口的逻辑尺寸（1366×768）。
 WINDOW_WIDTH = 1366
@@ -1219,9 +1221,9 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--output",
-        type=Path,
+        type=output_argument,
         default=None,
-        help="报告目录；省略时写到 test_results/manual_acceptance/<时间>-<标签>/",
+        help="报告目录；省略时写到 artifacts/manual_acceptance/<运行编号>-<标签>/",
     )
     parser.add_argument(
         "--only",
@@ -1231,7 +1233,10 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         metavar="场景",
         help=f"只跑指定场景（可多个）：{', '.join(SCENARIO_KEYS)}",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if any(c in '<>:/\\|?*' for c in args.label) or args.label.endswith((' ', '.')):
+        parser.error('--label 不能含路径分隔符或非法文件名字符')
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1256,12 +1261,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 3
 
     started_at = datetime.now()
-    slug = started_at.strftime("%Y%m%d-%H%M%S")
-    suffix = f"-{args.label}" if args.label else ""
-    run_dir = args.output or (
-        PROJECT_ROOT / "test_results" / "manual_acceptance" / f"{slug}{suffix}"
-    )
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir = args.output or evidence_path('manual_acceptance')
+    if args.label and not args.output:
+        run_dir = run_dir.with_name(f'{run_dir.name}-{args.label}')
+    if run_dir.exists():
+        print(f"输出目录已存在，请使用新目录: {run_dir}", file=sys.stderr)
+        return 2
+    run_dir.mkdir(parents=True)
     screen = app.primaryScreen()
 
     results: list[ScenarioResult] = []

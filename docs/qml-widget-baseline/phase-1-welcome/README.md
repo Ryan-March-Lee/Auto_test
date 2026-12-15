@@ -48,7 +48,8 @@
 
 ```powershell
 $python = 'D:\Anaconda\envs\Auto_test\python.exe'
-$output = "test_results/parity/$(git rev-parse HEAD)/stage-1-welcome"
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$output = "artifacts/parity/$(git rev-parse HEAD)/stage-1-welcome-$stamp"
 & $python tools/capture_qml_widget_baseline.py --page welcome --output "$output/static"
 & $python tools/capture_welcome_interaction.py --output "$output/interaction"
 & $python tools/run_tests.py

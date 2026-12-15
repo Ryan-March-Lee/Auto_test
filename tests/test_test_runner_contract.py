@@ -5,9 +5,11 @@
 """
 
 from collections import Counter
+import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -21,7 +23,9 @@ from tools.run_tests import (  # noqa: E402  (需先补齐 sys.path)
     LAYERS,
     PARALLEL_EXCLUSIONS,
     PARALLEL_SERIAL_MODULES,
+    Step,
     build_plan,
+    execute_plan,
 )
 
 
@@ -59,6 +63,24 @@ class TestRunnerPlanTests(unittest.TestCase):
                 self.assertEqual(_labels(plan)[:2], ["编译检查", "依赖核对"])
                 self.assertIn("tools/compile_check.py", plan[0].arguments)
                 self.assertIn("tools/export_dependency_lock.py", plan[1].arguments)
+
+    def test_compile_source_discovery_prunes_only_repository_output_roots(self):
+        from tools.compile_check import python_sources
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            included = root / 'package' / 'artifacts' / 'source.py'
+            included.parent.mkdir(parents=True)
+            included.write_text('x = 1', encoding='utf-8')
+            excluded = []
+            for relative in ('artifacts/probe.py', 'test_results/probe.py', 'runs/probe.py', '.git/probe.py'):
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('x = 1', encoding='utf-8')
+                excluded.append(path)
+            sources = set(python_sources(root))
+            self.assertIn(included, sources)
+            self.assertTrue(set(excluded).isdisjoint(sources))
 
     def test_default_layer_is_the_full_offline_suite(self):
         plan = build_plan()
@@ -147,6 +169,37 @@ class TestRunnerInterpreterTests(unittest.TestCase):
         for layer in LAYERS:
             self.assertIn(layer, completed.stdout)
         self.assertIn("--integration-module", completed.stdout)
+
+    def test_execute_plan_records_both_channels_and_exit_code(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'evidence'
+            environment = dict(os.environ, AUTO_TEST_RUN_ID='test-run')
+            result = execute_plan(
+                (Step('probe', ('-c', "import sys; print('out'); print('err', file=sys.stderr)")),),
+                environment,
+                output,
+            )
+            self.assertEqual(result, 0)
+            self.assertIn('out', (output / 'stdout.log').read_text(encoding='utf-8').splitlines())
+            self.assertIn('err', (output / 'stderr.log').read_text(encoding='utf-8').splitlines())
+            self.assertEqual((output / 'exit-code.txt').read_text(encoding='utf-8'), '0\n')
+            self.assertIn('"status": "passed"', (output / 'metadata.json').read_text(encoding='utf-8'))
+
+    def test_execute_plan_preserves_failed_step_exit_code(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'evidence'
+            result = execute_plan(
+                (Step('failure', ('-c', 'raise SystemExit(7)')),
+                 Step('must-not-run', ('-c', 'raise SystemExit(0)'))),
+                dict(os.environ, AUTO_TEST_RUN_ID='test-run'),
+                output,
+            )
+            self.assertEqual(result, 7)
+            self.assertEqual((output / 'exit-code.txt').read_text(encoding='utf-8'), '7\n')
+            metadata = json.loads((output / 'metadata.json').read_text(encoding='utf-8'))
+            self.assertEqual(metadata['steps'], [
+                {'label': 'failure', 'arguments': ['-c', 'raise SystemExit(7)'], 'exit_code': 7},
+            ])
 
 
 if __name__ == "__main__":

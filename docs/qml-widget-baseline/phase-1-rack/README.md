@@ -34,7 +34,7 @@
 使用 `.env` 中的 `AUTO_TEST_PYTHON` 对应解释器运行：
 
 ```powershell
-& $python tools/capture_qml_widget_baseline.py --page rack --rack-parity --output test_results/parity/734335e/phase-1-rack-recheck
+& $python tools/capture_qml_widget_baseline.py --page rack --rack-parity
 ```
 
 主要改动：`RackOverview.qml`、`ConfigurationWindow.qml`、`WizardCardTransition.qml`、`card_paint_types.py`、`rack_overview_page.py`，发现与排布绑定，以及 `tools/capture_rack_parity.py`。

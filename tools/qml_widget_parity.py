@@ -6,7 +6,7 @@
     & "D:\\Anaconda\\envs\\Auto_test\\python.exe" tools/qml_widget_parity.py --page welcome --measure
 
 每个页面各截两张（``<page>-widgets.png`` / ``<page>-qml.png``），写到
-``test_results/parity/``（该目录已被 ``.gitignore`` 忽略）。``--measure`` 同时把
+``artifacts/parity/<运行编号>/``（该目录已被 ``.gitignore`` 忽略）。``--measure`` 同时把
 Widgets 与 QML 的关键控件矩形打印出来，便于逐项核对版式是否同一套坐标。
 
 脚本只做“并排呈现”与量取，不做像素判定：差异由人对照，或由后续的像素比对把一个页面
@@ -23,6 +23,8 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+from tools.evidence_paths import evidence_path, output_argument
 
 #: 截图要看出真实字体，因此不强制 ``offscreen``（那里没有系统中文字体，会画成方块）。
 #: 需要离屏时由调用方自己设置 ``QT_QPA_PLATFORM``。
@@ -196,9 +198,12 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--page", choices=tuple(PAGES), default=None)
     parser.add_argument("--measure", action="store_true", help="同时打印两个入口的控件矩形")
-    parser.add_argument("--output", type=Path,
-                        default=PROJECT_ROOT / "test_results" / "parity")
+    parser.add_argument("--output", type=output_argument)
     args = parser.parse_args(argv)
+    args.output = args.output or evidence_path('parity')
+    if args.output.exists():
+        parser.error(f"--output 必须是新目录: {args.output}")
+    args.output.mkdir(parents=True)
 
     app = _application()
     for name in ([args.page] if args.page else list(PAGES)):

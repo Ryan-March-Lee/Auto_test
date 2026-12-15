@@ -40,6 +40,7 @@ from application.mock_configuration_matcher import MockConfigurationMatcher
 from application.simulation_run import SIMULATION_MARKER_PATH, read_simulation_marker
 from infrastructure.filesystem.paths import DEFAULT_MOCK_DATA_PATHS, DEFAULT_PATHS, PathService
 from infrastructure.persistence.run_repository import RunRepository
+from tests.support.directory_guard import DirectoryGuard
 
 PROJECT_ROOT = Path(__file__).parents[1]
 MOCK_CONFIG_PATH = PROJECT_ROOT / "config.mock.json"
@@ -48,38 +49,6 @@ MOCK_TYPES = (
     MeasurementType.DRIVER_POWER_MAPPING,
     MeasurementType.AMPLIFIER,
 )
-PARITY_EVIDENCE_TOP_LEVELS = ("parity",)
-
-
-def _snapshot_tree(root, *, ignored_top_levels=()):
-    """目录元数据指纹：证明真实数据根在测试期间没有新增/删除/改写条目。"""
-    root = Path(root)
-    if not root.exists():
-        return ()
-    ignored = frozenset(ignored_top_levels)
-    if not ignored:
-        stat = root.stat()
-        entries = [(".", "dir", 0, stat.st_mtime_ns)]
-        paths = sorted(root.rglob("*"))
-    else:
-        paths = [
-            path for path in sorted(root.rglob("*"))
-            if path.relative_to(root).parts[0] not in ignored
-        ]
-        if not paths:
-            return ()
-        entries = [(".", "dir", 0, 0)]
-    for path in paths:
-        item = path.stat()
-        entries.append(
-            (
-                path.relative_to(root).as_posix(),
-                "dir" if path.is_dir() else "file",
-                0 if path.is_dir() else item.st_size,
-                item.st_mtime_ns,
-            )
-        )
-    return tuple(entries)
 
 
 def _candidate_and_match():
@@ -105,25 +74,11 @@ class SimulationRuntimeTestCase(unittest.TestCase):
         self.paths = PathService(self.base)
         self.simulation_root = self.paths.simulation_root
         self.runs_root = self.paths.simulation_runs_root
-        self.real_roots = (
-            ("runs", DEFAULT_PATHS.root / "runs"),
-            ("test_results", DEFAULT_PATHS.test_results_dir),
-        )
-        self.real_before = tuple(
-            (name, _snapshot_tree(path, ignored_top_levels=PARITY_EVIDENCE_TOP_LEVELS)
-             if name == "test_results" else _snapshot_tree(path))
-            for name, path in self.real_roots
-        )
+        self._guard = DirectoryGuard(DEFAULT_PATHS.root)
 
     def tearDown(self):
         try:
-            for name, path in self.real_roots:
-                self.assertEqual(
-                    (_snapshot_tree(path, ignored_top_levels=PARITY_EVIDENCE_TOP_LEVELS)
-                     if name == "test_results" else _snapshot_tree(path)),
-                    dict(self.real_before)[name],
-                    f"真实 {name} 目录在仿真运行装配测试中被改动",
-                )
+            self._guard.assert_untouched()
         finally:
             super().tearDown()
 
@@ -142,23 +97,77 @@ class SimulationRuntimeSnapshotTests(unittest.TestCase):
     def test_parity_evidence_is_ignored_but_business_results_are_not(self):
         with tempfile.TemporaryDirectory() as directory:
             results_root = Path(directory) / "test_results"
+            guard = DirectoryGuard(Path(directory))
             parity = results_root / "parity" / "baseline.json"
             parity.parent.mkdir(parents=True)
             parity.write_text("evidence", encoding="utf-8")
-            before_business_write = _snapshot_tree(
-                results_root,
-                ignored_top_levels=PARITY_EVIDENCE_TOP_LEVELS,
-            )
-            self.assertEqual(before_business_write, ())
+            artifact = Path(directory) / "artifacts" / "pg05" / "record.md"
+            artifact.parent.mkdir(parents=True)
+            artifact.write_text("evidence", encoding="utf-8")
+            guard.assert_untouched()
 
             business_result = results_root / "cable_loss" / "result.json"
             business_result.parent.mkdir(parents=True)
             business_result.write_text("business result", encoding="utf-8")
-            after_business_write = _snapshot_tree(
-                results_root,
-                ignored_top_levels=PARITY_EVIDENCE_TOP_LEVELS,
-            )
-            self.assertNotEqual(after_business_write, before_business_write)
+            with self.assertRaisesRegex(AssertionError, 'cable_loss/result.json'):
+                guard.assert_untouched()
+
+    def test_directory_guard_reports_added_modified_and_deleted_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            item = root / 'test_results' / 'cable_loss' / 'result.json'
+            item.parent.mkdir(parents=True)
+            item.write_text('before', encoding='utf-8')
+            guard = DirectoryGuard(root)
+            item.write_text('changed size', encoding='utf-8')
+            # Some filesystems update the parent directory mtime on overwrite too.
+            with self.assertRaisesRegex(AssertionError, r'修改 .*cable_loss/result\.json'):
+                guard.assert_untouched()
+
+            item.unlink()
+            with self.assertRaisesRegex(AssertionError, r'删除 .*cable_loss/result\.json'):
+                guard.assert_untouched()
+
+    def test_legacy_pg05_and_runs_remain_protected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            guard = DirectoryGuard(root)
+            for relative in ('test_results/pg05/F7', 'runs/parity'):
+                target = root / relative
+                target.mkdir(parents=True)
+                (target / 'probe.log').write_text('probe', encoding='utf-8')
+            with self.assertRaises(AssertionError) as caught:
+                guard.assert_untouched()
+            self.assertIn('pg05/F7/probe.log', str(caught.exception))
+            self.assertIn('parity/probe.log', str(caught.exception))
+
+    def test_directory_guard_tracks_empty_protected_root_and_symlink_without_following(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            guard = DirectoryGuard(root)
+            (root / 'runs').mkdir()
+            with self.assertRaises(AssertionError):
+                guard.assert_untouched()
+
+        from tests.test_mock_data_paths import _create_directory_link, _remove_link
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root.parent / f'{root.name}-outside'
+            target.mkdir()
+            link = root / 'runs' / 'external'
+            link.parent.mkdir()
+            _create_directory_link(self, target, link)
+            guard = DirectoryGuard(root)
+            try:
+                guard.assert_untouched()
+                (target / 'outside.txt').write_text('outside', encoding='utf-8')
+                guard.assert_untouched()
+            finally:
+                _remove_link(link)
+                (target / 'outside.txt').unlink(missing_ok=True)
+                target.rmdir()
+
 
 class SimulationContractTests(SimulationRuntimeTestCase):
     def test_app_module_keeps_only_its_own_composition_contracts(self):

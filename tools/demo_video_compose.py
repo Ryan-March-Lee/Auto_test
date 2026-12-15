@@ -10,12 +10,12 @@
 跑法::
 
     # 1) 只渲染静帧预览，先看构图
-    & $python tools/demo_video_compose.py --input test_results/demo-video/run-03 \\
-        --output test_results/demo-video/run-03/video --preview 3.0 9.5 24.0
+    & $python tools/demo_video_compose.py --input artifacts/demo-video/run-03 \\
+        --output artifacts/demo-video/run-03-preview --preview 3.0 9.5 24.0
 
     # 2) 渲染全部帧并编码
-    & $python tools/demo_video_compose.py --input test_results/demo-video/run-03 \\
-        --output test_results/demo-video/run-03/video --ffmpeg C:\\path\\to\\ffmpeg.exe
+    & $python tools/demo_video_compose.py --input artifacts/demo-video/run-03 \\
+        --output artifacts/demo-video/run-03-video --ffmpeg C:\\path\\to\\ffmpeg.exe
 
 ``--output`` 下会生成 ``render/*.jpg``（1920×1080）与 ``demo.mp4``。
 """
@@ -32,6 +32,8 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+from tools.evidence_paths import output_argument
 
 CANVAS = (1920, 1080)
 OUTPUT_FPS = 30
@@ -531,7 +533,7 @@ def _find_ffmpeg() -> str | None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, required=True, help="录制目录（含 manifest.json）")
-    parser.add_argument("--output", type=Path, required=True, help="成片输出目录")
+    parser.add_argument("--output", type=output_argument, required=True, help="成片输出目录")
     parser.add_argument("--ffmpeg", help="ffmpeg 可执行文件；省略时只渲染帧不编码")
     parser.add_argument(
         "--preview",
@@ -544,7 +546,11 @@ def main(argv: list[str] | None = None) -> int:
     os_qt()
     source = args.input.resolve()
     output = args.output.resolve()
-    output.mkdir(parents=True, exist_ok=True)
+    if output == source or source in output.parents:
+        parser.error(f"输出目录不能位于录制输入目录中: {output}")
+    if output.exists():
+        parser.error(f"请选择新的输出目录，目录已存在: {output}")
+    output.mkdir(parents=True)
     manifest = _load_manifest(source)
     compositor = Compositor(source, manifest)
     print(

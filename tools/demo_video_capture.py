@@ -15,7 +15,7 @@
 
 跑法::
 
-    & $python tools/demo_video_capture.py --output test_results/demo-video/run-01
+    & $python tools/demo_video_capture.py --output artifacts/demo-video/run-01
 
 输出目录里是 ``frames/*.jpg``（1920×1080，逐帧带真实时间戳）与 ``manifest.json``；
 视频由 ``tools/demo_video_compose.py`` 合成。录制会临时打开一个无边框窗口，使用临时
@@ -39,6 +39,8 @@ from unittest.mock import patch
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+from tools.evidence_paths import output_argument
 
 MOCK_CONFIG_FILE = PROJECT_ROOT / "config.mock.json"
 #: 抓图尺寸：窗口客户区（1600×1000 是页面版式的设计基准，内容密度最高）；
@@ -465,7 +467,7 @@ def _run_script(window, app, recorder: Recorder, snapshot, pace: dict, stage_pac
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True, help="录制输出目录")
+    parser.add_argument("--output", type=output_argument, required=True, help="录制输出目录")
     parser.add_argument("--fps", type=int, default=DEFAULT_FPS, help="抓帧目标帧率")
     parser.add_argument(
         "--speed",
@@ -480,9 +482,9 @@ def main(argv: list[str] | None = None) -> int:
     from PySide6.QtWidgets import QApplication  # noqa: F401  (平台插件在导入时初始化)
 
     output = args.output.resolve()
-    if output.exists() and any(output.iterdir()):
-        parser.error(f"输出目录非空: {output}")
-    output.mkdir(parents=True, exist_ok=True)
+    if output.exists():
+        parser.error(f"请选择新的输出目录，目录已存在: {output}")
+    output.mkdir(parents=True)
 
     from infrastructure.filesystem.paths import PathService
     from presentation.qt.main_window import build_application

@@ -141,7 +141,7 @@ def run_manifest(path: Path) -> None:
         archive = Path(folder) / "baseline.zip"
         before = Path(folder) / "tree"
         subprocess.run(["git", "archive", "--format=zip", "-o", str(archive), commit,
-                        "--", ".", ":!docs", ":!test_results"], cwd=PROJECT_ROOT, check=True)
+                        "--", ".", ":!docs", ":!test_results", ":!artifacts"], cwd=PROJECT_ROOT, check=True)
         with ZipFile(archive) as source:
             source.extractall(before)
         verify(before, PROJECT_ROOT, manifest)

@@ -10,7 +10,8 @@
 $line = Select-String -LiteralPath .env -Pattern '^AUTO_TEST_PYTHON=' | Select-Object -First 1
 $python = ($line.Line -split '=', 2)[1].Trim().Trim('"').Trim("'")
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Configured Python interpreter not found' }
-$output = "test_results/parity/$(git rev-parse HEAD)-discovery"
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$output = "artifacts/parity/$(git rev-parse HEAD)-discovery-$stamp"
 & $python tools/capture_qml_widget_baseline.py --page discovery --output "$output/static"
 & $python tools/capture_discovery_interaction.py --output "$output/interaction"
 ```

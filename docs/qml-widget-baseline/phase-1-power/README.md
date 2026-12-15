@@ -39,8 +39,10 @@
 使用 `.env` 中的 `AUTO_TEST_PYTHON` 对应解释器运行：
 
 ```powershell
-& $python tools/capture_qml_widget_baseline.py --page power --output test_results/parity/10e0d56/power-recheck
-& $python tools/capture_qml_widget_baseline.py --page power --power-parity --output test_results/parity/10e0d56/phase-1-power-recheck
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$out = "artifacts/parity/$(git rev-parse HEAD)/power-recheck-$stamp"
+& $python tools/capture_qml_widget_baseline.py --page power --output $out
+& $python tools/capture_qml_widget_baseline.py --page power --power-parity --output "$out-parity"
 ```
 
 `--power-parity` 在静态对之外采集四态、关键矩形与滚筒/`Cal.`/展开帧；几何、状态事实或帧进度不一致时采集目录会被删除并以非零退出。主要改动：`PowerConfigurationForm.qml`、`PowerSupplyCard.qml`（注释）、`tools/capture_qml_widget_baseline.py`、新增 `tools/capture_power_parity.py`。

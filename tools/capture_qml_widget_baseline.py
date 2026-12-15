@@ -4,7 +4,7 @@ Run from the repository root with the interpreter configured in .env::
 
     & $python tools/capture_qml_widget_baseline.py
 
-Captures are isolated by frontend under a fresh ``test_results/parity/<commit>/``
+Captures are isolated by frontend under a fresh ``artifacts/parity/<commit>/``
 directory.  The completed directory can be copied to the versioned baseline
 archive under ``docs/``; failed captures are removed instead of looking like a
 usable baseline.
@@ -27,6 +27,8 @@ from tempfile import TemporaryDirectory
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+from tools.evidence_paths import evidence_path, output_argument
 from infrastructure.runtime import validate_python_interpreter, python_version_supported
 from infrastructure.filesystem.line_endings import canonical_file_sha256
 
@@ -575,8 +577,8 @@ def _run_capture(frontend: str, page: str, fixture: Path, output: Path,
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path,
-                        help="New output directory (default: test_results/parity/<HEAD>/stage-0-<timestamp>)")
+    parser.add_argument("--output", type=output_argument,
+                        help="New output directory (default: artifacts/parity/<HEAD>/<run-id>)")
     parser.add_argument("--page", choices=PAGES, action="append")
     parser.add_argument("--measurement-parity", action="store_true",
                         help="Also capture geometry, live data, and transitions for one measurement page")
@@ -611,9 +613,7 @@ def main(argv: list[str] | None = None) -> int:
         ["git", "rev-parse", "HEAD"], cwd=PROJECT_ROOT,
         capture_output=True, text=True, check=True,
     ).stdout.strip()
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    output = (args.output or PROJECT_ROOT / "test_results" / "parity" / current_commit
-              / f"stage-0-{stamp}").resolve()
+    output = args.output or evidence_path(f'parity/{current_commit}')
     if output.exists():
         parser.error(f"Capture directory already exists; choose a new --output: {output}")
     output.mkdir(parents=True)
@@ -1000,7 +1000,7 @@ def main(argv: list[str] | None = None) -> int:
         "## 复现",
         "",
         "```powershell",
-        f"& '{INTERPRETER}' tools/capture_qml_widget_baseline.py --output test_results/parity/{current_commit}/recheck",
+        f"& '{INTERPRETER}' tools/capture_qml_widget_baseline.py",
         "```",
         "",
     ])

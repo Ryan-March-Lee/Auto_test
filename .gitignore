@@ -18,6 +18,7 @@ temp_loaded_data.json
 .openchamber/
 
 # Generated reports and temporary files
+/artifacts/
 test_results/**
 !test_results/.gitkeep
 # Generated baseline samples (local-only artifacts, never force-add)

@@ -13,7 +13,7 @@ sample times.
 Run from the repository root with the locked project interpreter::
 
     & "D:\\Anaconda\\envs\\Auto_test\\python.exe" tools/capture_discovery_interaction.py \
-        --output test_results/parity/discovery-interaction
+        --output artifacts/parity/discovery-interaction
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from tools.evidence_paths import output_argument
 from presentation.qt.photon_card import PARTICLE_PERIOD_MS as _PARTICLE_PERIOD_MS
 from tools.capture_qml_widget_baseline import INTERPRETER, WINDOW_SIZE, _prepare_fixture
 
@@ -729,7 +730,7 @@ def _validate(records) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=output_argument, required=True)
     args = parser.parse_args(argv)
     if not INTERPRETER.is_file():
         parser.error(f"Required project interpreter is missing: {INTERPRETER}")

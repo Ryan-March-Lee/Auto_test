@@ -40,8 +40,10 @@ Tab 顺序（两端逐项相同，`<n>` 为第 n 段计划）：
 使用 `.env` 中 `AUTO_TEST_PYTHON` 对应解释器运行：
 
 ```powershell
-& $python tools/capture_qml_widget_baseline.py --page test_configuration --test-configuration-parity --output test_results/parity/636b8d0/test-configuration-recheck
-& $python test_results/pg05/F2/pixel_compare.py test_results/parity/636b8d0/test-configuration-recheck
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$out = "artifacts/parity/$(git rev-parse HEAD)/test-configuration-recheck-$stamp"
+& $python tools/capture_qml_widget_baseline.py --page test_configuration --test-configuration-parity --output $out
+& $python test_results/pg05/F2/pixel_compare.py $out
 & $python test_results/pg05/F2/parity-gate-probe.py
 ```
 

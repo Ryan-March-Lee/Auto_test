@@ -22,6 +22,14 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 & $python tools/run_tests.py
 ```
 
+Local verification evidence and raw logs belong in the Git-ignored `artifacts/` tree, never in the business `test_results/` or `runs/` trees. Use a fresh output location per run and per reviewer. For test logs, prefer:
+
+```powershell
+& $python tools/run_tests.py --evidence pg05/F6/execution
+```
+
+The runner prints the unique output path and records stdout, stderr, each step's exit code, runtime, and overall status there. For other commands, use `& $python tools/run_logged.py --group pg05/F6/review -- $python launcher.py --check`. Both tools record command arguments, so keep secrets out of the command line. Capture tools accept a fresh `--output` directory under `artifacts/` or outside the repository. Keep historical evidence in place. When replaying old instructions, map `test_results/pg05/` to `artifacts/pg05/` and `test_results/parity/` to `artifacts/parity/` with a fresh run directory.
+
 The runner resolves the interpreter from `.env`, puts the Conda runtime directories on `PATH` (Qt and matplotlib DLLs load lazily), runs the in-memory compile check and the dependency-lock check, then the selected scope. The first failing step stops the run. A raw `-m unittest discover -s tests -v` skips the compile and dependency-lock checks, so prefer the runner unless you deliberately need a single module.
 
 ### Pick the test scope from the change surface

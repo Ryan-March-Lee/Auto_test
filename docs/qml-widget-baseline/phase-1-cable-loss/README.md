@@ -3,7 +3,7 @@
 本目录在 F6 重新采集了成对截图：生产窗口以 `33aff143111049cb8ce61b11a0b3456a0ed80f3d`（F5 收口提交）为基准，使用 1280×820 逻辑像素客户区、96 DPI、DPR 1、Microsoft YaHei UI 9.5 pt、Qt 6.11.2 和软件渲染。Widgets 与独立 QML 分进程、使用隔离的 Mock 数据根，不连接真实仪器。页面静态截图在进入页面后等待首帧落定（360 ms）再抓取；两次独立采集的空态除状态行运行编号外逐像素一致。[采集元数据](baseline.json) · [截图哈希](sha256.json)（76 个 PNG）· [几何与读数明细](geometry.json)
 
 ```powershell
-& $python tools/capture_qml_widget_baseline.py --page cable_loss --measurement-parity --output test_results/parity/<commit>/cable-loss
+& $python tools/capture_qml_widget_baseline.py --page cable_loss --measurement-parity
 ```
 
 ## 状态覆盖与成对截图

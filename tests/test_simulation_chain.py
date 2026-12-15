@@ -72,6 +72,7 @@ from infrastructure.filesystem.paths import (
 from infrastructure.persistence.result_repository import FileMeasurementResultRepository
 from infrastructure.persistence.run_repository import RunRepository
 from infrastructure.persistence.stage_result_repository import FileStageResultRepository
+from tests.support.directory_guard import DirectoryGuard
 from instrument.simulation_port import (
     SIMULATION_POWER_COMMAND_FORMAT,
     SimulationRunPort,
@@ -80,7 +81,6 @@ from instrument.simulation_port import (
 
 PROJECT_ROOT = Path(__file__).parents[1]
 MOCK_CONFIG_PATH = PROJECT_ROOT / "config.mock.json"
-PARITY_EVIDENCE_TOP_LEVELS = ("parity",)
 MEASUREMENT_STAGES = (
     MeasurementStage.CABLE_LOSS,
     MeasurementStage.DRIVER_MAPPING,
@@ -100,47 +100,6 @@ def _mock_stage(stage):
 
 def _frequency(value):
     return Frequency.from_ghz(float(value))
-
-
-def _snapshot_tree(root, *, ignored_top_levels=()):
-    """记录目录的元数据指纹；用于证明真实 runs/ 与 test_results/ 未被改动。
-
-    只读文件系统信息，不读取/散列文件内容：真实结果目录可能很大，而验收要证明的是
-    “测试期间没有新增、删除或改写任何条目”。目录自身的 mtime 也纳入，空目录被创建
-    时同样能发现。
-    """
-    root = Path(root)
-    if not root.exists():
-        return ()
-    ignored = frozenset(ignored_top_levels)
-    if not ignored:
-        stat = root.stat()
-        entries = [(".", "dir", 0, stat.st_mtime_ns)]
-        paths = sorted(root.rglob("*"))
-    else:
-        paths = [
-            path for path in sorted(root.rglob("*"))
-            if path.relative_to(root).parts[0] not in ignored
-        ]
-        if not paths:
-            return ()
-        entries = [(".", "dir", 0, 0)]
-    for path in paths:
-        item = path.stat()
-        if path.is_dir():
-            entries.append(
-                (path.relative_to(root).as_posix(), "dir", 0, item.st_mtime_ns)
-            )
-        else:
-            entries.append(
-                (
-                    path.relative_to(root).as_posix(),
-                    "file",
-                    item.st_size,
-                    item.st_mtime_ns,
-                )
-            )
-    return tuple(entries)
 
 
 class _EventRecorder:
@@ -173,11 +132,7 @@ class SimulationChainTestCase(unittest.TestCase):
         self.stage_repository = FileStageResultRepository(paths=self.paths)
         self._run_counter = 0
         self._readings = self._load_readings()
-        self._real_roots = (
-            ("runs", DEFAULT_PATHS.root / "runs"),
-            ("test_results", DEFAULT_PATHS.test_results_dir),
-        )
-        self._real_snapshot = self._snapshot_real_directories()
+        self._guard = DirectoryGuard(DEFAULT_PATHS.root)
 
     def tearDown(self):
         # 每个用例结束都复核真实数据根：仅比较路径对象相等不足以证明没有误写。
@@ -375,24 +330,13 @@ class SimulationChainTestCase(unittest.TestCase):
             f"{path} 不在临时仿真根内",
         )
 
-    def _snapshot_real_directories(self):
-        return tuple(
-            (label, _snapshot_tree(path, ignored_top_levels=PARITY_EVIDENCE_TOP_LEVELS)
-             if label == "test_results" else _snapshot_tree(path))
-            for label, path in self._real_roots
-        )
-
     def _assert_real_directories_untouched(self, run_id=None):
         if run_id is not None:
             self.assertFalse((DEFAULT_PATHS.root / "runs" / run_id).exists())
         self.assertNotEqual(
             self.paths.test_results_dir, DEFAULT_PATHS.test_results_dir
         )
-        self.assertEqual(
-            self._snapshot_real_directories(),
-            self._real_snapshot,
-            "真实 runs/ 或 test_results/ 在测试期间发生变化；仿真用例必须只写临时根",
-        )
+        self._guard.assert_untouched()
 
     # -- 比较工具 -----------------------------------------------------------
 

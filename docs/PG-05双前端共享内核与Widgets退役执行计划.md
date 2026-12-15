@@ -97,7 +97,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 - 审查判据只允许三种形态：命令判定（确切命令与期望输出）、比对判定（比对对象、方法与容差）、清单核对（清单条目与逐行核对方式）。禁止把「表现正常」「保持一致」「测试通过」作为完整判据。
 - 默认审查预算按口径分别统计：语义定点审查点 ≤ 8、人工审查点 ≤ 3；机械批次复核与证据签收另列数量，不混入语义定点预算，也不得隐藏。语义定点或人工超额时优先合并低风险步骤或改用机械判定；仍无法降低的必须列出全部审查点编号、超额原因和高风险分布。纯删除批次使用零引用命令、资源对称清单与台账逐行核对，登记为机械批次复核，不另设语义定点审查。
 - 每个新契约步骤写明契约在哪一步第一次定型，并在该步完成审查；后续消费者步骤只做接入等价性审查，不在阶段末累积补审。
-- 证据落点：执行记录对应步骤行、命令日志 `test_results/pg05/<步骤>/`（本地、不入库）、AST/哈希输出 `test_results/pg05/<步骤>/ast.txt`、视觉证据按 `docs/qml-widget-baseline/` 现有目录。门禁输出写 `test_results/pg05/<步骤>/gate.log`。长期复跑依赖的脚本、配置与基线清单须有版本化位置，并在执行记录登记；本地证据脚本可以是其只读副本，不能把已忽略目录中的临时脚本作为唯一长期依据。
+- 证据落点：已完成步骤的 `test_results/pg05/<步骤>/` 为历史证据路径，不迁移；**自 2026-12-15 起，所有新执行、审查与复跑证据统一写到 `artifacts/pg05/<步骤>/<用途>/<运行编号>/`**，用途用 `execution`、`review` 或 `rerun` 区分。测试日志使用 `tools/run_tests.py --evidence pg05/<步骤>/execution`，其他命令使用 `tools/run_logged.py --group pg05/<步骤>/review -- <程序> <参数...>`；报告实际生成的唯一目录。旧步骤原文里指到 `test_results/` 的输出参数按同一映射改写：采集工具省略 `--output` 即写入默认唯一目录，且会直接拒绝受保护路径。视觉采集用工具默认创建的 `artifacts/parity/<提交>/<运行编号>/`。视觉资产长期归档仍写入对应的 `docs/qml-widget-baseline/`。`test_results/` 和 `runs/` 是受保护业务数据目录，工程证据不得写入其中。长期复跑依赖的脚本、配置与基线清单须有版本化位置，并在执行记录登记；临时副本不得作为唯一长期依据。
 - 判据写成「不成立即失败」：每个步骤的审查判据首句为「以下任一条不成立即判本步失败」。
 
 ## 阶段 B 卡片模型、绘制与动画内核
@@ -742,6 +742,8 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 - **失败模式**为：文本帧与图表帧取证条件混记；路径切换或停止中间帧缺失。
 - **证据落点**为 `docs/qml-widget-baseline/phase-1-cable-loss/`、执行记录 F6 行、`test_results/pg05/F6/commands.log`。
 
+> 路径更新：本步及其后尚未执行的步骤，所有旧计划中的 `test_results/pg05/` 证据示例均按本计划通用证据落点改用 `artifacts/pg05/<步骤>/<运行编号>/`；`test_results/parity/` 示例改用 `artifacts/parity/<提交>/<运行编号>/`。已完成步骤的引用不变。
+
 ### F7 驱动映射页面签收
 
 - [ ] **F7** 完成。预计一天。
@@ -750,11 +752,11 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 - **执行策略**为补齐校准选择、查看接线图、测量读数、浏览与切页中间帧；证据更新 `docs/qml-widget-baseline/phase-1-driver-mapping/`。
 - **技术决定**为查看接线图只表达查看意图，启动确认使用独立确认操作，双端按钮语义进入回归；校准来源取自 E2 快照。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python tools/capture_qml_widget_baseline.py --page driver_mapping --output test_results/parity/<commit>/driver-mapping` 成功生成成对截图；`& $python tools/run_tests.py --layer ui` 含 `test_driver_mapping_page` 通过；真实交接按模块表升级。
+  - 命令判定：`& $python tools/capture_qml_widget_baseline.py --page driver_mapping` 成功生成成对截图（工具报告唯一 `artifacts/parity/<commit>/<run-id>/`）；`& $python tools/run_tests.py --layer ui --evidence pg05/F7/execution` 含 `test_driver_mapping_page` 通过；真实交接按模块表升级。
   - 比对判定：校准选择、查看接线图、测量读数、浏览与切页的关键矩形差 ≤ 2 个逻辑像素；查看/确认按钮语义与 Widgets 一致。
   - 清单核对：`phase-1-driver-mapping/` 的语义差异和中间帧差异逐项收口；单页门槛逐项勾选。
 - **失败模式**为：查看与确认语义再次合并；切页中间帧未采集；校准来源显示与 E2 快照不一致。
-- **证据落点**为 `docs/qml-widget-baseline/phase-1-driver-mapping/`、执行记录 F7 行、`test_results/pg05/F7/commands.log`。
+- **证据落点**为 `docs/qml-widget-baseline/phase-1-driver-mapping/`、执行记录 F7 行、`artifacts/pg05/F7/<用途>/<运行编号>/` 与本次 parity 输出目录。
 
 ### F8 功放页面签收
 
@@ -764,11 +766,11 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 - **执行策略**为覆盖两种驱放模式、运行、停止、恢复中与归档终态，补齐读数与切页关键帧；证据更新 `docs/qml-widget-baseline/phase-1-amplifier/`。
 - **技术决定**为模式和校准事实来自共享会话，目标带沿用绘图内核，恢复窗口遵循现有生命周期协议；无驱放与有驱放分别签收。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python tools/capture_qml_widget_baseline.py --page amplifier --output test_results/parity/<commit>/amplifier` 与加 `--no-driver` 的采集均成功；F 出口 `& $python tools/run_tests.py --layer integration` 覆盖 `test_amplifier_page`、`test_amplifier_recovery_progress` 并通过。
+  - 命令判定：`& $python tools/capture_qml_widget_baseline.py --page amplifier` 与另一次加 `--no-driver` 的采集均成功（工具分别报告唯一 parity 输出目录）；F 出口 `& $python tools/run_tests.py --layer integration --evidence pg05/F8/execution` 覆盖 `test_amplifier_page`、`test_amplifier_recovery_progress` 并通过。
   - 比对判定：两种驱放模式的运行、停止、恢复中与归档终态关键矩形差 ≤ 2 个逻辑像素；目标带与读数与 Widgets 一致。
   - 清单核对：`phase-1-amplifier/` 单页门槛通过；三个测量页及先前已签收页面的受影响项全部收口。
 - **失败模式**为：两模式只签收一种；恢复窗口生命周期未覆盖；目标带来源与 E10 不一致。
-- **证据落点**为 `docs/qml-widget-baseline/phase-1-amplifier/`、执行记录 F8 行、`test_results/pg05/F8/commands.log`。
+- **证据落点**为 `docs/qml-widget-baseline/phase-1-amplifier/`、执行记录 F8 行、`artifacts/pg05/F8/<用途>/<运行编号>/` 与两次 parity 输出目录。
 
 **阶段 F 出口判据**：完整 `& $python tools/run_tests.py --layer integration` 通过；F1～F8 全部勾选且执行记录通过；每个生产可达页面均有固定条件下的成对截图、关键矩形差 ≤ 2 个逻辑像素、状态与动效覆盖、验证命令与剩余差异；锁定的 `qmllint --max-warnings 0` 与 QML 发布隔离加载门禁通过。
 
@@ -786,11 +788,11 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 - **执行策略**为从干净入口完成配置开始/载入、绑定、排布、电源、测试配置、线损、功放、历史、正常关闭，核对归档和退出码。
 - **技术决定**为使用本地隔离 fixture 和 bundled Mock，沿用旧配置和运行目录兼容用例；不连接真实仪器。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_independent_configuration_wizard --integration-module tests.integration.test_simulated_run_lifecycle --integration-module tests.integration.test_run_history_service` 通过；完整路径场景退出码为 0。
+  - 命令判定：`& $python tools/run_tests.py --layer integration --evidence pg05/G1/execution --integration-module tests.integration.test_independent_configuration_wizard --integration-module tests.integration.test_simulated_run_lifecycle --integration-module tests.integration.test_run_history_service` 通过；完整路径场景退出码为 0，其独立日志保存到 `artifacts/pg05/G1/execution/<run-id>/`。
   - 比对判定：结果、报告、历史和清理记录与执行前基线一致；归档产物清单逐项相同。
   - 清单核对：路径步骤（配置 → 绑定 → 排布 → 电源 → 测试配置 → 线损 → 功放 → 历史 → 正常关闭）逐项勾选，无跳过页。
 - **失败模式**为：路径中某页被跳过仍记为通过；归档产物与退出码不一致。
-- **证据落点**为执行记录 G1 行、`test_results/pg05/G1/path.log`、`test_results/pg05/G1/artifacts.txt`。
+- **证据落点**为执行记录 G1 行、`artifacts/pg05/G1/<用途>/<运行编号>/`（含 runner 原始日志）及该次 Mock 路径产物清单。
 
 ### G2 完整 Mock 路径验证，有驱放
 
@@ -800,11 +802,11 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 - **执行策略**为走完配置到线损、驱动映射、功放及历史，核对校准来源、配置往返与正常关闭。
 - **技术决定**为保留来源 digest 和运行归档身份，显式验证阶段资格与校准数据消费；配置往返使用同一 fixture。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_independent_configuration_wizard --integration-module tests.integration.test_simulated_run_lifecycle --integration-module tests.integration.test_config_save_roundtrip` 通过；有驱放完整路径退出码为 0。
+  - 命令判定：`& $python tools/run_tests.py --layer integration --evidence pg05/G2/execution --integration-module tests.integration.test_independent_configuration_wizard --integration-module tests.integration.test_simulated_run_lifecycle --integration-module tests.integration.test_config_save_roundtrip` 通过；有驱放完整路径退出码为 0。
   - 比对判定：校准来源、digest、配置往返产物与执行前基线一致；归档身份可追溯。
   - 清单核对：有驱放路径步骤与校准数据消费点逐项勾选。
 - **失败模式**为：校准来源 digest 未核对；阶段资格未验证，跳过驱动映射仍进入功放。
-- **证据落点**为执行记录 G2 行、`test_results/pg05/G2/path.log`、`test_results/pg05/G2/artifacts.txt`。
+- **证据落点**为执行记录 G2 行、`artifacts/pg05/G2/<用途>/<运行编号>/`（含 runner 原始日志）及该次 Mock 路径产物清单。
 
 ### G3 复测原生另存取消与关闭
 
@@ -818,7 +820,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
   - 比对判定：另存取消、完成后关闭、重复打开取消三条链的最小调用顺序与修复前可复现记录一致；修复后日志无原生访问冲突。
   - 清单核对：复测环境、系统版本、Qt 版本、退出码与日志路径逐项登记；未复现时写明环境差异，不以「不稳定」结案。
 - **失败模式**为：崩溃不可复现就直接结案；修复改变停机顺序但未加可复现用例。
-- **证据落点**为执行记录 G3 行、`test_results/pg05/G3/exit-codes.txt`、`test_results/pg05/G3/logs/`。
+- **证据落点**为执行记录 G3 行、`artifacts/pg05/G3/<用途>/<运行编号>/`（命令标准输出、标准错误与退出码）。
 
 ### G4 切换前验证与回退记录
 
@@ -828,11 +830,11 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 - **执行策略**为核对逐页签收，运行全量离线、锁定 QML 门禁、发布隔离加载、启动检查和配置校验，记录恢复 Widgets 默认入口的提交与操作。
 - **技术决定**为使用本次版本实际结果作为切换依据，发布探针同时验证独立与混合窗口的可用性；回退步骤必须由当前版本可执行。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python tools/run_tests.py` 输出 `OK`；`& $python -m unittest tests.test_qml_release_gate -v` 输出 `OK`；`& $python launcher.py --check` 与 `& $python launcher.py --validate-config` 退出码为 0。
+  - 命令判定：`& $python tools/run_tests.py --evidence pg05/G4/execution` 输出 `OK`；`& $python tools/run_logged.py --group pg05/G4/review -- $python -m unittest tests.test_qml_release_gate -v` 输出 `OK`；经 `tools/run_logged.py` 记录的 `launcher.py --check` 与 `launcher.py --validate-config` 退出码为 0。
   - 比对判定：发布隔离加载的实际产物清单与 `release_manifest.py` 声明一致；独立与混合窗口均可加载。
   - 清单核对：逐页签收、切换门槛、回退提交与操作步骤逐项勾选；问题清单无阻断项。
 - **失败模式**为：回退步骤不可执行（提交或命令已失效）；发布探针只验证独立窗口，混合窗口不可用仍切换。
-- **证据落点**为执行记录 G4 行、`test_results/pg05/G4/full.log`、`test_results/pg05/G4/rollback.txt`。
+- **证据落点**为执行记录 G4 行、`artifacts/pg05/G4/<用途>/<运行编号>/`（runner 日志及人工回退演练记录）。
 
 ### G5 独立提交默认入口切换
 
@@ -842,11 +844,11 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 - **执行策略**为默认启动独立 QML，`--widgets` 保留回退，`--quick-preview` 继续显式选择同一 QML 入口并更新帮助语义；入口切换单独提交。
 - **技术决定**为保留互斥参数规则，默认分支直接加载 QML 装配，QML 启动失败明确返回错误；默认与两个显式入口均有实际加载验证；本提交不混入 Widgets 删除。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python -m unittest tests.test_launcher -v` 输出 `OK`；`& $python tools/run_tests.py` 输出 `OK`；`& $python launcher.py --check` 与 `& $python launcher.py --validate-config` 退出码为 0。
+  - 命令判定：`& $python tools/run_logged.py --group pg05/G5/execution -- $python -m unittest tests.test_launcher -v` 输出 `OK`；`& $python tools/run_tests.py --evidence pg05/G5/full` 输出 `OK`；经 `tools/run_logged.py` 记录的 `launcher.py --check` 与 `launcher.py --validate-config` 退出码为 0。
   - 比对判定：默认入口实际加载独立 QML；`--quick-preview` 与默认入口进入同一装配；`--widgets` 仍可加载混合窗口；三者的启动诊断一致。
   - 清单核对：提交范围只含入口切换及配套验证；帮助文字、启动测试、发布门禁与文档入口说明逐项一致。
 - **失败模式**为：默认入口切换混入 Widgets 删除；`--widgets` 行为未明确或帮助未更新；QML 启动失败被静默吞掉。
-- **证据落点**为执行记录 G5 行、`test_results/pg05/G5/entry-checks.txt`、`test_results/pg05/G5/full.log`。
+- **证据落点**为执行记录 G5 行、`artifacts/pg05/G5/<用途>/<运行编号>/`（入口检查、runner 原始输出与切换记录）。
 
 ### G6 实际使用观察与问题收口
 
@@ -860,7 +862,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
   - 比对判定：观察记录的场景、次数与问题列表逐条对应；修复前后的复现步骤与结果一致。
   - 清单核对：观察时长/运行次数达到最低门槛；阻断问题为零；非阻断问题有处置计划；进入退役的结论由用户确认并记录判定人。
 - **失败模式**为：观察次数不足或只覆盖一种路径；存在阻断问题仍进入退役；非阻断问题没有处置计划。
-- **证据落点**为执行记录 G6 行、`test_results/pg05/G6/observation.md`、`test_results/pg05/G6/fixes.log`。
+- **证据落点**为执行记录 G6 行、`artifacts/pg05/G6/<用途>/<运行编号>/`（观察记录、问题复验日志与结论）。
 
 **阶段 G 出口判据**：完整 `& $python tools/run_tests.py --layer integration` 通过；两种驱放模式的完整 Mock 路径通过；原生另存取消/关闭复测通过；切换前全部门禁通过且回退步骤可执行；默认入口为独立 QML，`--widgets` 回退明确；观察期达到最低覆盖且无未解决阻断项，进入退役的结论有用户确认记录。
 
@@ -894,7 +896,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
   - 比对判定：`--widgets` 现在返回明确的非零退出码，输出含退役说明；旧窗口只经内部工厂可达。
   - 清单核对：`git grep -n "MainWindow" -- tools tests launcher.py` 的命中逐行登记，测试/采集工具不再依赖生产回退入口；台账 H1 行更新。
 - **失败模式**为：测试或采集工具仍依赖 `--widgets`；发布门禁仍允许混合入口作为生产路径。
-- **证据落点**为执行记录 H1 行、`test_results/pg05/H1/zero-ref.txt`、`test_results/pg05/H1/gate.log`。
+- **证据落点**为执行记录 H1 行、`artifacts/pg05/H1/<用途>/<运行编号>/`（零引用输出、门禁日志与状态记录）。
 
 ### H2 退役失去调用方的阶段条、进度、状态与对话框宿主
 
@@ -908,7 +910,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
   - 零引用判定：对清单中每个符号运行零引用命令；零输出则本步删除，仍有输出则登记最后调用方与删除步骤。通过条件为「清单中每个符号要么已删除，要么已登记」，不得存在无台账的残留宿主。
   - 资源对称判定：H2 实际删除的宿主关闭/重开用例通过，线程与定时器无残留；未删除的宿主仍由原装配覆盖。
 - **失败模式**为：为凑删除数量删掉仍被后续测试装配使用的宿主，测试被迫跳过；残留宿主没有最后调用方与删除步骤，H11/H12 无法收口。
-- **证据落点**为执行记录 H2 行、`test_results/pg05/H2/zero-ref.txt`、退役台账中的 H2 登记表。
+- **证据落点**为执行记录 H2 行、`artifacts/pg05/H2/<用途>/<运行编号>/`（零引用输出）及退役台账中的 H2 登记表。
 
 ### H3 退役线损 Widgets 页面
 
@@ -922,7 +924,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
   - 零引用判定：`cable_loss_page`、`CableLossPage`、`CableLossMonitor` 的零引用命令输出为空。
   - 清单核对：路径 1/2、取消、迟到确认、结果保留和完整 Mock 路径逐项通过；台账 H3 行更新。
 - **失败模式**为：仍有动态工厂或测试引用就删除；迁移断言只删旧断言而未补 QML 行为覆盖。
-- **证据落点**为执行记录 H3 行、`test_results/pg05/H3/zero-ref.txt`、退役台账 H3 行。
+- **证据落点**为执行记录 H3 行、`artifacts/pg05/H3/<用途>/<运行编号>/`（零引用输出）及退役台账 H3 行。
 
 ### H4 退役驱动映射 Widgets 页面
 
@@ -936,7 +938,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
   - 零引用判定：`driver_mapping_page`、`DriverMappingPage` 的零引用命令输出为空。
   - 清单核对：驱动映射及有驱放完整 Mock 路径通过；台账 H4 行更新。
 - **失败模式**为：页面独占资源未清理；存量输入兼容用例随页面一起删除。
-- **证据落点**为执行记录 H4 行、`test_results/pg05/H4/zero-ref.txt`、退役台账 H4 行。
+- **证据落点**为执行记录 H4 行、`artifacts/pg05/H4/<用途>/<运行编号>/`（零引用输出）及退役台账 H4 行。
 
 ### H5 退役功放 Widgets 页面
 
@@ -950,7 +952,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
   - 零引用判定：`amplifier_page`、`AmplifierPage`、`QuickMeasurementControls` 的零引用命令输出为空。
   - 清单核对：两模式、停止、恢复及完整 Mock 路径通过；台账 H5 行更新。
 - **失败模式**为：恢复窗口用例随页面删除，关窗等待失去覆盖；专属读数控件仍有调用方。
-- **证据落点**为执行记录 H5 行、`test_results/pg05/H5/zero-ref.txt`、退役台账 H5 行。
+- **证据落点**为执行记录 H5 行、`artifacts/pg05/H5/<用途>/<运行编号>/`（零引用输出）及退役台账 H5 行。
 
 ### H6 退役历史结果 Widgets 页面
 
@@ -964,7 +966,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
   - 零引用判定：`visualization_page`、`VisualizationPage`、`history_result_dialog` 的零引用命令输出为空。
   - 清单核对：历史隔离、报告、导出与关闭用例及完整 Mock 路径通过；台账 H6 行更新。
 - **失败模式**为：原生文件对话框验证随旧页面删除；载入失败保留结果的行为失去覆盖。
-- **证据落点**为执行记录 H6 行、`test_results/pg05/H6/zero-ref.txt`、退役台账 H6 行。
+- **证据落点**为执行记录 H6 行、`artifacts/pg05/H6/<用途>/<运行编号>/`（零引用输出）及退役台账 H6 行。
 
 ### H7 退役欢迎 Widgets 页面
 
@@ -978,7 +980,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
   - 零引用判定：`WelcomePage`、`ModeChoiceButton` 的零引用命令输出为空；`apply_test_mode` 仅剩 `test_mode.py` 与登记的消费者。
   - 清单核对：欢迎导航、两模式和完整 Mock 路径通过；欢迎模块残留辅助有明确公共落点；台账 H7 行更新。
 - **失败模式**为：`apply_test_mode` 再导出随页面删除而误删，旧测试/窗口导入失败；`welcome_paint.py` 被一并删除。
-- **证据落点**为执行记录 H7 行、`test_results/pg05/H7/zero-ref.txt`、退役台账 H7 行。
+- **证据落点**为执行记录 H7 行、`artifacts/pg05/H7/<用途>/<运行编号>/`（零引用输出）及退役台账 H7 行。
 
 ### H8a 退役仪器配置 Widgets 页面
 
@@ -992,7 +994,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
   - 零引用判定：`instrument_setup_page`、`InstrumentSetupPage` 的零引用命令输出为空。
   - 清单核对：绑定写入、绑定拒绝、模式切换、导航和完整 Mock 路径通过；台账 H8a 行更新。
 - **失败模式**为：绑定拒绝或模式切换用例随页面删除；发现面板仍经该页跳转。
-- **证据落点**为执行记录 H8a 行、`test_results/pg05/H8a/zero-ref.txt`、退役台账 H8a 行。
+- **证据落点**为执行记录 H8a 行、`artifacts/pg05/H8a/<用途>/<运行编号>/`（零引用输出）及退役台账 H8a 行。
 
 ### H8b 退役发现 Widgets 面板
 
@@ -1006,7 +1008,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
   - 零引用判定：`instrument_discovery_panel`、`InstrumentDiscoveryPanel` 的零引用命令输出为空。
   - 清单核对：发现、旧代次结果、关闭扫描及完整 Mock 路径通过；台账 H8b 行更新。
 - **失败模式**为：面板删除后面板专属布局/卡片控件仍被导入；线程退出协议失去覆盖。
-- **证据落点**为执行记录 H8b 行、`test_results/pg05/H8b/zero-ref.txt`、退役台账 H8b 行。
+- **证据落点**为执行记录 H8b 行、`artifacts/pg05/H8b/<用途>/<运行编号>/`（零引用输出）及退役台账 H8b 行。
 
 ### H9a 退役排布 Widgets 页面
 
@@ -1020,7 +1022,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
   - 零引用判定：`RackOverviewPage`、`_RackBoard`、`rack_overview_page` 的零引用命令输出为空。
   - 清单核对：排布、卡片往返、动效关闭及完整 Mock 路径通过；台账 H9a 行更新。
 - **失败模式**为：公共架位规则/卡片绘制被误随页面删除；排布专属覆盖层仍有调用方。
-- **证据落点**为执行记录 H9a 行、`test_results/pg05/H9a/zero-ref.txt`、退役台账 H9a 行。
+- **证据落点**为执行记录 H9a 行、`artifacts/pg05/H9a/<用途>/<运行编号>/`（零引用输出）及退役台账 H9a 行。
 
 ### H9b 退役电源 Widgets 页面
 
@@ -1034,7 +1036,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
   - 零引用判定：`PowerConfigurationPage`、`PowerFormSection`、`PowerSupplyCard`、`PowerCardMorphOverlay` 的零引用命令输出为空。
   - 清单核对：重绑、计划保存、无驱放、只读及完整 Mock 路径通过；台账 H9b 行更新。
 - **失败模式**为：公共电源卡绘制/模型被误删；B1 再导出未清零，`power_card.py` 仍残留符号。
-- **证据落点**为执行记录 H9b 行、`test_results/pg05/H9b/zero-ref.txt`、退役台账 H9b 行。
+- **证据落点**为执行记录 H9b 行、`artifacts/pg05/H9b/<用途>/<运行编号>/`（零引用输出）及退役台账 H9b 行。
 
 ### H10 退役测试配置 Widgets 页面
 
@@ -1048,7 +1050,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
   - 零引用判定：`TestConfigurationPage`、`test_configuration_page` 的零引用命令输出为空。
   - 清单核对：旧配置、多段扫描、非法输入、连接取消、失败重试与完整 Mock 路径通过；台账 H10 行更新。
 - **失败模式**为：共享字段/编辑状态被随页面删除；QML 绑定仍引用混合宿主。
-- **证据落点**为执行记录 H10 行、`test_results/pg05/H10/zero-ref.txt`、退役台账 H10 行。
+- **证据落点**为执行记录 H10 行、`artifacts/pg05/H10/<用途>/<运行编号>/`（零引用输出）及退役台账 H10 行。
 
 ### H11 清理混合窗口、注册表与剩余宿主
 
@@ -1062,7 +1064,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
   - 零引用判定：`MainWindow`、`QuickHost`、`MeasurementWorkspace`、`WorkspaceBinding`、`ConfigurationSnapshotActions`、`QuickStageRail`、`WorkspaceStatusBadge`、`StageResultPicker`、`_SnapshotDialog`、`SnapshotPicker`、`request_name`、`quick.status_line.StatusPanel` 及 H2 登记表全部符号的零引用命令输出为空；`pages.py` 的 Widgets 注册工厂无残留。
   - 清单核对：H2 登记的最后引用逐项清零；内部测试工厂用途与删除记录完整；基线采集工具可执行且使用 QML 生产入口或归档版本。
 - **失败模式**为：旧装配仍有间接引用；`QuickHost` 被 QML 注册类型间接使用；采集工具未迁移，H12 无法收口。
-- **证据落点**为执行记录 H11 行、`test_results/pg05/H11/zero-ref.txt`、退役台账 H11 行。
+- **证据落点**为执行记录 H11 行、`artifacts/pg05/H11/<用途>/<运行编号>/`（零引用输出）及退役台账 H11 行。
 
 ### H12 最终边界、资源与兼容性收口
 
@@ -1076,7 +1078,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
   - 零引用判定：`PageContext`、`build_pages`、`PageDefinition` 及已删资源的零引用命令输出为空；发布产物与清单逐项一致。
   - 清单核对：两模式完整 Mock 路径通过；`--widgets` 行为与帮助/文档一致；配置、运行目录、历史结果、报告及导出格式兼容用例通过；技术债与原 G/H/I 状态更新。
 - **失败模式**为：发布清单与实际产物不一致；`PageContext`/旧登记仍被导入；兼容用例随清理删除。
-- **证据落点**为执行记录 H12 行、`test_results/pg05/H12/zero-ref.txt`、`test_results/pg05/H12/release.txt`、退役台账 H12 行。
+- **证据落点**为执行记录 H12 行、`artifacts/pg05/H12/<用途>/<运行编号>/`（零引用与发布输出）及退役台账 H12 行。
 
 **阶段 H 出口判据**：Widgets 视图、混合宿主与旧装配从生产、测试、工具和发布清单中零引用；资源对称（线程、关窗、注册项）通过对应用例；`--widgets` 行为与帮助/文档一致；两种驱放模式完整 Mock 路径、全量离线、QML 发布隔离加载、`launcher.py --check`、`launcher.py --validate-config` 全部通过；配置、运行目录、历史结果、报告与导出格式兼容；技术债报告与原 G/H/I 状态依据证据更新。
 
@@ -1106,15 +1108,15 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 | F-1 | F1、F2 | 电源配置与测试配置页达到单页门槛 | 证据签收 | `docs/qml-widget-baseline/phase-1-power/`、`phase-1-test-configuration/` |
 | F-2 | F3、F4 | 历史结果页签收与发现动效证据可复现 | 证据签收 | `phase-1-history/`、`phase-1-discovery/` |
 | F-3 | F5、F6、F7、F8 | 测量公共浮层与三个测量页达到单页门槛 | 证据签收 | `phase-1-measurement.md`、`phase-1-cable-loss/`、`phase-1-driver-mapping/`、`phase-1-amplifier/` |
-| G-1 | G1、G2、G3 | 生产入口完整路径与退出稳定性不变 | 定点，单点 | 执行记录 G1～G3；`test_results/pg05/G1`～`G3` |
-| G-2 | G4 | 切换门槛通过且回退步骤可执行 | 人工 | 执行记录 G4；`test_results/pg05/G4` |
-| G-3 | G5 | 默认入口切换可回退、提交范围单一 | 人工 | 执行记录 G5；`test_results/pg05/G5` |
-| G-4 | G6 | 观察结论无阻断项，达到最低覆盖 | 人工 | 执行记录 G6；`test_results/pg05/G6` |
-| H-1 | H1、H2 | 生产回退结束，无调用方宿主退役 | 机械，步内 + 批次机械复核（零引用命令） | 执行记录 H1～H2；`test_results/pg05/H1`、`H2` |
-| H-2 | H3、H4、H5 | 三个测量页退役后共享会话覆盖同一行为 | 机械，步内 + 批次机械复核（零引用命令） | 执行记录 H3～H5；`test_results/pg05/H3`～`H5` |
-| H-3 | H6、H7 | 历史与欢迎页退役后 QML 行为覆盖完整 | 机械，步内 + 批次机械复核（零引用命令） | 执行记录 H6～H7；`test_results/pg05/H6`、`H7` |
-| H-4 | H8a、H8b、H9a、H9b、H10 | 配置向导页族退役后共享服务覆盖完整 | 机械，步内 + 批次机械复核（零引用命令） | 执行记录 H8a～H10；`test_results/pg05/H8a`～`H10` |
-| H-5 | H11、H12 | 混合装配、注册表、资源与兼容性收口 | 机械，步内 + 批次机械复核（零引用命令） | 执行记录 H11～H12；`test_results/pg05/H11`、`H12` |
+| G-1 | G1、G2、G3 | 生产入口完整路径与退出稳定性不变 | 定点，单点 | 执行记录 G1～G3；`artifacts/pg05/G1`～`G3` |
+| G-2 | G4 | 切换门槛通过且回退步骤可执行 | 人工 | 执行记录 G4；`artifacts/pg05/G4` |
+| G-3 | G5 | 默认入口切换可回退、提交范围单一 | 人工 | 执行记录 G5；`artifacts/pg05/G5` |
+| G-4 | G6 | 观察结论无阻断项，达到最低覆盖 | 人工 | 执行记录 G6；`artifacts/pg05/G6` |
+| H-1 | H1、H2 | 生产回退结束，无调用方宿主退役 | 机械，步内 + 批次机械复核（零引用命令） | 执行记录 H1～H2；`artifacts/pg05/H1`、`H2` |
+| H-2 | H3、H4、H5 | 三个测量页退役后共享会话覆盖同一行为 | 机械，步内 + 批次机械复核（零引用命令） | 执行记录 H3～H5；`artifacts/pg05/H3`～`H5` |
+| H-3 | H6、H7 | 历史与欢迎页退役后 QML 行为覆盖完整 | 机械，步内 + 批次机械复核（零引用命令） | 执行记录 H6～H7；`artifacts/pg05/H6`、`H7` |
+| H-4 | H8a、H8b、H9a、H9b、H10 | 配置向导页族退役后共享服务覆盖完整 | 机械，步内 + 批次机械复核（零引用命令） | 执行记录 H8a～H10；`artifacts/pg05/H8a`～`H10` |
+| H-5 | H11、H12 | 混合装配、注册表、资源与兼容性收口 | 机械，步内 + 批次机械复核（零引用命令） | 执行记录 H11～H12；`artifacts/pg05/H11`、`H12` |
 
 ## 串并行通道表
 
@@ -1134,26 +1136,26 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 | 符号 | 最后消费者 | 删除步骤 | 证据位置 |
 | --- | --- | --- | --- |
-| `launcher.py --widgets` 生产回退分支 | 启动测试、采集工具、发布门禁 | H1 | `test_results/pg05/H1/zero-ref.txt` |
-| `QuickStageRail` | `presentation/qt/measurement_workspace.py` | H11 | `test_results/pg05/H11/zero-ref.txt` |
-| `MeasurementProgressHairline`（quick 宿主） | `presentation/qt/measurement_workspace.py` | H11 | `test_results/pg05/H11/zero-ref.txt` |
-| `WorkspaceStatusBadge` | `presentation/qt/main_window.py` | H11 | `test_results/pg05/H11/zero-ref.txt` |
-| `StageResultPicker` | `presentation/qt/main_window.py` | H11 | `test_results/pg05/H11/zero-ref.txt` |
-| `QuickMeasurementControls`、`_QuickActionProxy` | 三个 Widgets 测量页（最后为功放页） | H5 | `test_results/pg05/H5/zero-ref.txt` |
-| `_SnapshotDialog`、`SnapshotPicker`、`request_name` | `presentation/qt/configuration_snapshot_actions.py` | H11 | `test_results/pg05/H11/zero-ref.txt` |
-| `quick.status_line.StatusPanel`、`_StatusProxy` | `presentation/qt/status_panel.py` | H11 | `test_results/pg05/H11/zero-ref.txt` |
-| `CableLossPage`、`CableLossMonitor`、`_CableStatCell`、`_PendingWiring` | 线损 Widgets 页与旧窗口测试 | H3 | `test_results/pg05/H3/zero-ref.txt` |
-| `DriverMappingPage` | 驱动映射 Widgets 页与旧窗口测试 | H4 | `test_results/pg05/H4/zero-ref.txt` |
-| `AmplifierPage` | 功放 Widgets 页与旧窗口测试 | H5 | `test_results/pg05/H5/zero-ref.txt` |
-| `VisualizationPage`、`HistoryResultDialog` | 历史 Widgets 页与旧窗口测试 | H6 | `test_results/pg05/H6/zero-ref.txt` |
-| `WelcomePage`、`ModeChoiceButton`、`welcome_page.apply_test_mode`（再导出） | 旧欢迎装配与旧测试 | H7 | `test_results/pg05/H7/zero-ref.txt` |
-| `InstrumentSetupPage` | 仪器配置 Widgets 页 | H8a | `test_results/pg05/H8a/zero-ref.txt` |
-| `InstrumentDiscoveryPanel` | 发现 Widgets 面板 | H8b | `test_results/pg05/H8b/zero-ref.txt` |
-| `RackOverviewPage`、`_RackBoard` | 排布 Widgets 页 | H9a | `test_results/pg05/H9a/zero-ref.txt` |
-| `PowerConfigurationPage`、`PowerFormSection`、`PowerSupplyCard` 及其子控件、`PowerCardMorphOverlay` | 电源 Widgets 页与展开覆盖层 | H9b | `test_results/pg05/H9b/zero-ref.txt` |
-| `TestConfigurationPage`、`quick/configuration_form.py` 混合宿主绑定 | 测试配置 Widgets 页 | H10 | `test_results/pg05/H10/zero-ref.txt` |
-| `MainWindow`、`build_application` 混合装配、`QuickHost`、`MeasurementWorkspace`、`WorkspaceBinding`、`ConnectionDialog`、`ConfigurationSnapshotActions`、`status_panel.py` 的 `StatusPanel`/`StatusSlot`/`_StatusLine`、`pages.py` 注册工厂、`PageDefinition`、`build_pages`、内部测试工厂、基线采集工具的 Widgets 装配调用 | 旧工作台、主窗口与启动/采集工具 | H11 | `test_results/pg05/H11/zero-ref.txt` |
-| `PageContext`、随退役失效的页面登记与资源声明 | 旧页面工厂最后残留 | H12 | `test_results/pg05/H12/zero-ref.txt` |
+| `launcher.py --widgets` 生产回退分支 | 启动测试、采集工具、发布门禁 | H1 | `artifacts/pg05/H1/zero-ref.txt` |
+| `QuickStageRail` | `presentation/qt/measurement_workspace.py` | H11 | `artifacts/pg05/H11/zero-ref.txt` |
+| `MeasurementProgressHairline`（quick 宿主） | `presentation/qt/measurement_workspace.py` | H11 | `artifacts/pg05/H11/zero-ref.txt` |
+| `WorkspaceStatusBadge` | `presentation/qt/main_window.py` | H11 | `artifacts/pg05/H11/zero-ref.txt` |
+| `StageResultPicker` | `presentation/qt/main_window.py` | H11 | `artifacts/pg05/H11/zero-ref.txt` |
+| `QuickMeasurementControls`、`_QuickActionProxy` | 三个 Widgets 测量页（最后为功放页） | H5 | `artifacts/pg05/H5/zero-ref.txt` |
+| `_SnapshotDialog`、`SnapshotPicker`、`request_name` | `presentation/qt/configuration_snapshot_actions.py` | H11 | `artifacts/pg05/H11/zero-ref.txt` |
+| `quick.status_line.StatusPanel`、`_StatusProxy` | `presentation/qt/status_panel.py` | H11 | `artifacts/pg05/H11/zero-ref.txt` |
+| `CableLossPage`、`CableLossMonitor`、`_CableStatCell`、`_PendingWiring` | 线损 Widgets 页与旧窗口测试 | H3 | `artifacts/pg05/H3/zero-ref.txt` |
+| `DriverMappingPage` | 驱动映射 Widgets 页与旧窗口测试 | H4 | `artifacts/pg05/H4/zero-ref.txt` |
+| `AmplifierPage` | 功放 Widgets 页与旧窗口测试 | H5 | `artifacts/pg05/H5/zero-ref.txt` |
+| `VisualizationPage`、`HistoryResultDialog` | 历史 Widgets 页与旧窗口测试 | H6 | `artifacts/pg05/H6/zero-ref.txt` |
+| `WelcomePage`、`ModeChoiceButton`、`welcome_page.apply_test_mode`（再导出） | 旧欢迎装配与旧测试 | H7 | `artifacts/pg05/H7/zero-ref.txt` |
+| `InstrumentSetupPage` | 仪器配置 Widgets 页 | H8a | `artifacts/pg05/H8a/zero-ref.txt` |
+| `InstrumentDiscoveryPanel` | 发现 Widgets 面板 | H8b | `artifacts/pg05/H8b/zero-ref.txt` |
+| `RackOverviewPage`、`_RackBoard` | 排布 Widgets 页 | H9a | `artifacts/pg05/H9a/zero-ref.txt` |
+| `PowerConfigurationPage`、`PowerFormSection`、`PowerSupplyCard` 及其子控件、`PowerCardMorphOverlay` | 电源 Widgets 页与展开覆盖层 | H9b | `artifacts/pg05/H9b/zero-ref.txt` |
+| `TestConfigurationPage`、`quick/configuration_form.py` 混合宿主绑定 | 测试配置 Widgets 页 | H10 | `artifacts/pg05/H10/zero-ref.txt` |
+| `MainWindow`、`build_application` 混合装配、`QuickHost`、`MeasurementWorkspace`、`WorkspaceBinding`、`ConnectionDialog`、`ConfigurationSnapshotActions`、`status_panel.py` 的 `StatusPanel`/`StatusSlot`/`_StatusLine`、`pages.py` 注册工厂、`PageDefinition`、`build_pages`、内部测试工厂、基线采集工具的 Widgets 装配调用 | 旧工作台、主窗口与启动/采集工具 | H11 | `artifacts/pg05/H11/zero-ref.txt` |
+| `PageContext`、随退役失效的页面登记与资源声明 | 旧页面工厂最后残留 | H12 | `artifacts/pg05/H12/zero-ref.txt` |
 
 ### 再导出登记
 
@@ -1183,7 +1185,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
    - G3 原生访问冲突在当前工作站可复现性；未复现时按环境差异记录，不以「不稳定」结案。
    - H12 `--widgets` 的最终语义按 H1 结果与用户确认核对。
 8. **范围与判据自洽**：B1 的已知 Quick 消费者均已纳入范围；Qt-free 模块的迁移清单不含 `QSize` 实例；AST 复跑脚本给出完整命令，并强制检查定义映射完整性与内部导入；范围偏差与计划澄清有保守处理出口，不要求每个范围文件都必须改动。
-9. **证据可复现**：长期验收依赖的 AST/哈希脚本、配置与基线清单有版本化位置；本地日志与证据目录不是唯一复现来源。B1～B4 的既有证据按历史记录保留，后续步骤自 B5 起执行本规则。
+9. **证据可复现**：长期验收依赖的 AST/哈希脚本、配置与基线清单有版本化位置；本地日志与证据目录不是唯一复现来源。B1～F6 的既有证据按历史记录保留；自 2026-12-15 起新增的执行、审查与复跑证据按本计划通用证据落点写入 `artifacts/`。
 
 ## 阶段完成判定与执行记录
 

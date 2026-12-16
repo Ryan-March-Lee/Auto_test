@@ -66,6 +66,15 @@ def _forbidden_module(module, forbidden_roots):
     )
 
 
+def _fast_dynamic_call_name(func):
+    """快速识别可对应已知动态导入别名的调用名，避免逐调用 ast.unparse。"""
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        return f"{func.value.id}.{func.attr}"
+    return None
+
+
 def _dynamic_import_calls(tree):
     """返回 ``{调用节点: 调用类别}``，包括 importlib/builtins 的别名形式。
 
@@ -73,6 +82,7 @@ def _dynamic_import_calls(tree):
     ``__import__`` 和 ``importlib.import_module`` 参数语义分别解析。
     """
     functions = {"__import__": "builtin"}
+    candidates = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -101,10 +111,14 @@ def _dynamic_import_calls(tree):
                 for alias in node.names:
                     if alias.name == "__import__":
                         functions[alias.asname or alias.name] = "builtin"
+        elif isinstance(node, ast.Call):
+            name = _fast_dynamic_call_name(node.func)
+            if name is not None:
+                candidates.append((node, name))
     return {
-        node: functions[ast.unparse(node.func)]
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and ast.unparse(node.func) in functions
+        node: functions[name]
+        for node, name in candidates
+        if name in functions
     }
 
 
@@ -185,6 +199,71 @@ def _dynamic_import_argument(node, package, kind):
     return _resolve_relative("." * level + name, package_value)
 
 
+def _package_for(source_path):
+    return ".".join(source_path.relative_to(ROOT).with_suffix("").parts[:-1])
+
+
+def _resolve_dynamic_targets(tree, package, dynamic_calls=None):
+    """一次性解析动态调用目标；值为 ``None`` 表示目标无法静态确定。"""
+    if dynamic_calls is None:
+        dynamic_calls = _dynamic_import_calls(tree)
+    return {
+        node: _dynamic_import_argument(node, package, kind)
+        for node, kind in dynamic_calls.items()
+    }
+
+
+def _record_import_node(node, found, package, dynamic_targets):
+    def record(module, names=None):
+        if names is None:
+            found.setdefault(module, set()).add(WHOLE_MODULE_IMPORT)
+        elif names:
+            found.setdefault(module, set()).update(names)
+
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            record(alias.name)
+    elif isinstance(node, ast.ImportFrom):
+        if node.level:
+            try:
+                module = resolve_name("." * node.level + (node.module or ""), package)
+            except ImportError:
+                # 越过包根的相对导入不是合法的跨包依赖；其它导入门禁负责报告它。
+                return
+        else:
+            module = node.module or ""
+        # ``from app import cancellation`` 导入的是子模块，而不是 app 包本身。
+        module_names = set()
+        for alias in node.names:
+            candidate = f"{module}.{alias.name}" if module else alias.name
+            if _module_path(candidate) is not None:
+                record(candidate)
+            else:
+                module_names.add(alias.name)
+        # 常规 ``from app.gui_runtime import X``；星号导入同样按名称记录。
+        record(module, module_names)
+    elif isinstance(node, ast.Call):
+        target = dynamic_targets.get(node)
+        if target:
+            record(target)
+
+
+def _collect_imports(tree, package, dynamic_targets):
+    found = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)) or node in dynamic_targets:
+            _record_import_node(node, found, package, dynamic_targets)
+    return found
+
+
+def _filter_forbidden(imports, forbidden_roots):
+    return {
+        module: set(names)
+        for module, names in imports.items()
+        if _forbidden_module(module, forbidden_roots)
+    }
+
+
 def dependency_imports_in_tree(
     tree, source_path, forbidden_roots, *, dynamic_calls=None
 ):
@@ -194,47 +273,11 @@ def dependency_imports_in_tree(
     ``import_module``/``__import__``。整包导入与 ``from 包 import 子模块``
     使用 ``<module>``；动态导入没有具名符号，同样使用该标记。
     """
-    package = ".".join(source_path.relative_to(ROOT).with_suffix("").parts[:-1])
-    found = {}
-
-    def record(module, names=None):
-        if _forbidden_module(module, forbidden_roots) and (names is None or names):
-            found.setdefault(module, set()).update(
-                {WHOLE_MODULE_IMPORT} if names is None else names
-            )
-
-    if dynamic_calls is None:
-        dynamic_calls = _dynamic_import_calls(tree)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                record(alias.name)
-        elif isinstance(node, ast.ImportFrom):
-            if node.level:
-                try:
-                    module = resolve_name("." * node.level + (node.module or ""), package)
-                except ImportError:
-                    # 越过包根的相对导入不是合法的跨包依赖；其它导入门禁负责报告它。
-                    continue
-            else:
-                module = node.module or ""
-            # ``from app import cancellation`` 导入的是子模块，而不是 app 包本身。
-            module_names = set()
-            for alias in node.names:
-                candidate = f"{module}.{alias.name}" if module else alias.name
-                if _module_path(candidate) is not None:
-                    record(candidate)
-                else:
-                    module_names.add(alias.name)
-            # 常规 ``from app.gui_runtime import X``；星号导入同样按名称记录。
-            record(module, module_names)
-        elif isinstance(node, ast.Call) and node in dynamic_calls:
-            module = _dynamic_import_argument(
-                node, package, dynamic_calls[node]
-            )
-            if module:
-                record(module)
-    return found
+    package = _package_for(source_path)
+    dynamic_targets = _resolve_dynamic_targets(tree, package, dynamic_calls)
+    return _filter_forbidden(
+        _collect_imports(tree, package, dynamic_targets), forbidden_roots
+    )
 
 
 def _unallowlisted_startup_app_imports(imports, source_path):
@@ -255,61 +298,60 @@ def presentation_startup_app_import_violations(tree, source_path):
     目标模块无法静态确定的动态导入记为 ``(UNRESOLVED_DYNAMIC_IMPORT, 行号: 表达式)``，
     启动入口不能借它绕过“只允许精确具名导入”的约束。
     """
-    imports = dependency_imports_in_tree(tree, source_path, frozenset({"app"}))
+    package = _package_for(source_path)
+    dynamic_targets = _resolve_dynamic_targets(tree, package)
+    imports = _filter_forbidden(
+        _collect_imports(tree, package, dynamic_targets), frozenset({"app"})
+    )
     remaining = _unallowlisted_startup_app_imports(imports, source_path)
     violations = sorted(
         (module, name)
         for module, names in remaining.items()
         for name in names
     )
-    package = ".".join(source_path.relative_to(ROOT).with_suffix("").parts[:-1])
     violations.extend(
         (UNRESOLVED_DYNAMIC_IMPORT, f"{node.lineno}: {ast.unparse(node)}")
-        for node, kind in _dynamic_import_calls(tree).items()
-        if _dynamic_import_argument(node, package, kind) is None
+        for node, target in dynamic_targets.items()
+        if target is None
     )
     return violations
 
 
 def dynamic_import_targets(tree, source_path):
     """返回可静态确定的动态导入目标模块名，供旧模块登记表检查。"""
-    package = ".".join(source_path.relative_to(ROOT).with_suffix("").parts[:-1])
+    package = _package_for(source_path)
     return [
         module
-        for node, kind in _dynamic_import_calls(tree).items()
-        if (module := _dynamic_import_argument(node, package, kind)) is not None
+        for module in _resolve_dynamic_targets(tree, package).values()
+        if module is not None
     ]
 
 
 def dependency_import_sites(source_path, forbidden_roots):
     """返回 ``(行号, 目标模块, 导入名称)``，用于定位精确导入点。"""
     tree = _tree(source_path)
+    package = _package_for(source_path)
+    dynamic_targets = _resolve_dynamic_targets(tree, package)
     sites = []
-    dynamic_calls = _dynamic_import_calls(tree)
     for node in ast.walk(tree):
         if not isinstance(node, (ast.Import, ast.ImportFrom, ast.Call)):
             continue
-        if isinstance(node, ast.Call) and node not in dynamic_calls:
+        if isinstance(node, ast.Call) and node not in dynamic_targets:
             continue
-        single_node_tree = ast.Module(body=[node], type_ignores=[])
-        imports = dependency_imports_in_tree(
-            single_node_tree,
-            source_path,
-            forbidden_roots,
-            dynamic_calls=dynamic_calls,
-        )
-        for module, names in imports.items():
+        imports = {}
+        _record_import_node(node, imports, package, dynamic_targets)
+        for module, names in _filter_forbidden(imports, forbidden_roots).items():
             sites.extend((node.lineno, module, name) for name in sorted(names))
     return sorted(sites)
 
 
 def dynamic_import_violations_in_tree(tree, source_path):
     """返回目标模块无法静态确定的动态导入 ``(行号, 表达式)``。"""
-    package = ".".join(source_path.relative_to(ROOT).with_suffix("").parts[:-1])
+    package = _package_for(source_path)
     return [
         (node.lineno, ast.unparse(node))
-        for node, kind in _dynamic_import_calls(tree).items()
-        if _dynamic_import_argument(node, package, kind) is None
+        for node, target in _resolve_dynamic_targets(tree, package).items()
+        if target is None
     ]
 
 
@@ -332,14 +374,23 @@ def current_dependency_violations():
     G2 的完整包级矩阵：结果必须为每个方向都空的字典。合法 Qt 启动组合根
     导入由独立白名单约束，不计作违规。
     """
-    violations = {}
+    violations = {direction: {} for direction in FORBIDDEN_LAYER_DEPENDENCIES}
+    directions_by_package = {}
     for direction, (package, forbidden_roots) in FORBIDDEN_LAYER_DEPENDENCIES.items():
-        files = {}
+        directions_by_package.setdefault(package, []).append(
+            (direction, forbidden_roots)
+        )
+    for package, directions in directions_by_package.items():
         for path in sorted((ROOT / package).rglob("*.py")):
-            imports = dependency_imports_in_tree(_tree(path), path, forbidden_roots)
-            if direction == "presentation -> app":
-                imports = _unallowlisted_startup_app_imports(imports, path)
-            if imports:
-                files[path.relative_to(ROOT).as_posix()] = imports
-        violations[direction] = files
+            package_name = _package_for(path)
+            tree = _tree(path)
+            dynamic_targets = _resolve_dynamic_targets(tree, package_name)
+            all_imports = _collect_imports(tree, package_name, dynamic_targets)
+            relative = path.relative_to(ROOT).as_posix()
+            for direction, forbidden_roots in directions:
+                imports = _filter_forbidden(all_imports, forbidden_roots)
+                if direction == "presentation -> app":
+                    imports = _unallowlisted_startup_app_imports(imports, path)
+                if imports:
+                    violations[direction][relative] = imports
     return violations

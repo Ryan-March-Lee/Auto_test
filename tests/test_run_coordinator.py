@@ -162,11 +162,43 @@ class RunCoordinatorTests(unittest.TestCase):
             RunCoordinator(poll_interval=0)
 
     def test_unc_root_is_rejected_instead_of_silently_running_unlocked(self):
-        with self.assertRaisesRegex(RunRepositoryError, "UNC|网络共享"):
-            with self.coordinator.hold(
-                r"\\server\share\runs", RUN_ID, operation="unsupported"
-            ):
-                self.fail("UNC 运行根不得进入临界区")
+        for root in (r"\\server\share\runs", r"//server/share/runs"):
+            with self.subTest(root=root):
+                with patch.object(
+                    Path,
+                    "resolve",
+                    side_effect=AssertionError("UNC 词法拒绝不得调用 Path.resolve"),
+                ) as resolve:
+                    with self.assertRaises(RunRepositoryLockError) as raised:
+                        with self.coordinator.hold(
+                            root, RUN_ID, operation="unsupported"
+                        ):
+                            self.fail("UNC 运行根不得进入临界区")
+                resolve.assert_not_called()
+                self.assertIsInstance(raised.exception, RunRepositoryError)
+                self.assertRegex(str(raised.exception), "UNC|网络共享")
+                self.assertEqual(raised.exception.run_id, RUN_ID)
+                self.assertEqual(raised.exception.operation, "unsupported")
+                self.assertEqual(raised.exception.commit_state, "not_committed")
+
+    def test_unc_lexical_rejection_keeps_operation_and_run_id_validation_priority(self):
+        root = r"\\server\share\runs"
+        with patch.object(Path, "resolve", side_effect=AssertionError) as resolve:
+            for operation, pattern in [("", "operation"), ("unsupported", "run_id")]:
+                with self.subTest(operation=operation), self.assertRaisesRegex(ValueError, pattern):
+                    with self.coordinator.hold(root, "invalid/run", operation=operation):
+                        self.fail("校验失败不得进入临界区")
+            resolve.assert_not_called()
+
+    def test_local_paths_resolving_to_unc_are_rejected_after_resolution(self):
+        for root in (r"\\?\C:\runs", r"\\.\C:\runs", "///dir/runs", self.root):
+            with self.subTest(root=root), patch.object(
+                Path, "resolve", return_value=Path(r"\\server\share\runs")
+            ) as resolve:
+                with self.assertRaisesRegex(RunRepositoryLockError, "UNC"):
+                    with self.coordinator.hold(root, RUN_ID, operation="alias"):
+                        self.fail("解析到网络路径时不得进入临界区")
+                resolve.assert_called_once_with(strict=False)
 
     def test_cross_process_lock_times_out_then_succeeds_after_release(self):
         context = multiprocessing.get_context("spawn")

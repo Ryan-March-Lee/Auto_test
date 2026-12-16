@@ -437,6 +437,28 @@ class LayerDependencyMatrixTests(unittest.TestCase):
             with self.subTest(direction=direction):
                 self.assertEqual(violations[direction], {relative: expected})
 
+    def test_from_import_submodule_resolution_checks_module_existence_live(self):
+        """``from 包 import 子模块`` 的模块存在性必须实时检查，不能复用旧判定。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "app"
+            package.mkdir()
+            (package / "__init__.py").write_text("", encoding="utf-8")
+            submodule = package / "sub.py"
+            submodule.write_text("", encoding="utf-8")
+            source_path = root / "application" / "consumer.py"
+            tree = ast.parse("from app import sub\n")
+            with patch.object(architecture_imports, "ROOT", root):
+                self.assertEqual(
+                    dependency_imports_in_tree(tree, source_path, frozenset({"app"})),
+                    {"app.sub": {"<module>"}},
+                )
+                submodule.unlink()
+                self.assertEqual(
+                    dependency_imports_in_tree(tree, source_path, frozenset({"app"})),
+                    {"app": {"sub"}},
+                )
+
     def test_presentation_startup_imports_are_limited_to_declared_symbols(self):
         """启动白名单与生产导入同步，presentation 违规矩阵保持为空。"""
         actual = {}

@@ -38,6 +38,7 @@ import ast
 import json
 import tempfile
 import unittest
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from unittest.mock import patch
@@ -218,7 +219,6 @@ CONFIG_PATH_REFERENCE_SITES = {
 }
 
 
-@lru_cache(maxsize=None)
 def _tree(path):
     return ast.parse(path.read_text(encoding="utf-8-sig"), str(path))
 
@@ -280,6 +280,14 @@ def _called_name(node):
 
 def _call_name(node):
     """返回调用的完整名字（``os.replace``、``self.repository.save_document``）。"""
+    func = node.func
+    parts = []
+    while isinstance(func, ast.Attribute):
+        parts.append(func.attr)
+        func = func.value
+    if isinstance(func, ast.Name):
+        parts.append(func.id)
+        return ".".join(reversed(parts))
     try:
         return ast.unparse(node.func)
     except Exception:  # noqa: BLE001 - 无法反解析时按“非写入调用”处理
@@ -326,51 +334,24 @@ def _atomic_write_importers():
     ``import infrastructure.filesystem.atomic_json`` 这类模块级导入无法静态区分用途，
     因此一律计入，由清单强制说明。
     """
-    importers = set()
-    for source in _production_sources():
-        for node in ast.walk(_tree(source)):
-            if isinstance(node, ast.Import):
-                if any(
-                    alias.name == "infrastructure.filesystem.atomic_json"
-                    for alias in node.names
-                ):
-                    importers.add(_relative(source))
-            elif (
-                isinstance(node, ast.ImportFrom)
-                and not node.level
-                and node.module == "infrastructure.filesystem.atomic_json"
-                and any(alias.name == "write_json_atomic" for alias in node.names)
-            ):
-                importers.add(_relative(source))
-    return sorted(importers)
+    return sorted({
+        _relative(source)
+        for source in _production_sources()
+        if _source_scan(source).imports_atomic_write
+    })
 
 
 def _official_format_writers():
     """返回生产代码里显式写出正式配置格式的 ``(模块, 作用域)`` 集合。"""
-    writers = set()
-    for source in _production_sources():
-        tree = _tree(source)
-        owners = _scopes(tree)
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            if _called_name(node.func) not in SERIALIZER_CALLS:
-                continue
-            keywords = {keyword.arg: keyword.value for keyword in node.keywords if keyword.arg}
-            if set(OFFICIAL_FORMAT_KWARGS) - set(keywords):
-                continue
-            if all(
-                isinstance(keywords[name], ast.Constant)
-                and keywords[name].value == value
-                for name, value in OFFICIAL_FORMAT_KWARGS.items()
-            ):
-                writers.add((_relative(source), _scope_of(owners, node)))
-    return writers
+    return {
+        (_relative(source), scope)
+        for source in _production_sources()
+        for scope in _source_scan(source).official_format_scopes
+    }
 
 
-def _opened_for_writing(node):
+def _opened_for_writing(node, name):
     """``open(...)`` / ``path.open(...)`` 是否以写模式打开。"""
-    name = _call_name(node)
     positional = 1 if name in {"open", "io.open"} else 0
     mode = node.args[positional] if len(node.args) > positional else None
     for keyword in node.keywords:
@@ -383,9 +364,8 @@ def _opened_for_writing(node):
     )
 
 
-def _write_api(node):
+def _write_api(node, name):
     """返回该调用使用的落盘 API 名；不落盘时返回 ``None``。"""
-    name = _call_name(node)
     if not name:
         return None
     tail = name.rsplit(".", 1)[-1]
@@ -393,18 +373,17 @@ def _write_api(node):
         return name
     if name in QUALIFIED_FILE_WRITE_APIS:
         return name
-    if tail == "open" and _opened_for_writing(node):
+    if tail == "open" and _opened_for_writing(node, name):
         return name
     return None
 
 
-def _is_json_write(node):
+def _is_json_write(node, name):
     """是否是写入 JSON 文档的调用（``json.dump`` / 原子原语 / ``json.dumps`` 落盘）。
 
     ``write_text`` / ``write_bytes`` 只在载荷来自 ``*.dumps(...)`` 时才算 JSON 写入点；
     ``import json as j`` 这类别名无法静态还原，因此按调用名后缀判断（略偏保守）。
     """
-    name = _call_name(node)
     if name in {"json.dump", "write_json_atomic"}:
         return True
     if name.rsplit(".", 1)[-1] in {"write_text", "write_bytes"}:
@@ -416,38 +395,102 @@ def _is_json_write(node):
     return False
 
 
-def _call_sites(predicate):
-    """返回生产代码里满足 ``predicate`` 的调用点 ``(模块, 作用域)`` 集合。"""
-    sites = set()
-    for source in _production_sources():
-        tree = _tree(source)
-        owners = _scopes(tree)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and predicate(node):
-                sites.add((_relative(source), _scope_of(owners, node)))
-    return sites
+@dataclass(frozen=True)
+class _SourceScan:
+    """单文件一次遍历得到的紧凑只读派生数据（不缓存整仓结论）。"""
+
+    imports_atomic_write: bool
+    official_format_scopes: frozenset[str]
+    file_write_scopes: frozenset[str]
+    json_write_scopes: frozenset[str]
+    config_path_reference_scopes: frozenset[str]
+
+
+def _source_scan(source):
+    # 同一路径可能被改写。按内容复用分析结果，不保留整棵 AST。
+    return _scan_text(source, source.read_text(encoding="utf-8-sig"))
+
+
+@lru_cache(maxsize=512)
+def _scan_text(source, text):
+    tree = ast.parse(text, str(source))
+    owners = _scopes(tree)
+    imports_atomic_write = False
+    official_format_scopes = set()
+    file_write_scopes = set()
+    json_write_scopes = set()
+    config_path_reference_scopes = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(
+                alias.name == "infrastructure.filesystem.atomic_json"
+                for alias in node.names
+            ):
+                imports_atomic_write = True
+        elif isinstance(node, ast.ImportFrom):
+            if (
+                not node.level
+                and node.module == "infrastructure.filesystem.atomic_json"
+                and any(alias.name == "write_json_atomic" for alias in node.names)
+            ):
+                imports_atomic_write = True
+        elif isinstance(node, ast.Call):
+            scope = _scope_of(owners, node)
+            name = _call_name(node)
+            if _write_api(node, name) is not None:
+                file_write_scopes.add(scope)
+            if _is_json_write(node, name):
+                json_write_scopes.add(scope)
+            if _called_name(node.func) in SERIALIZER_CALLS:
+                keywords = {
+                    keyword.arg: keyword.value
+                    for keyword in node.keywords
+                    if keyword.arg
+                }
+                if all(
+                    isinstance(keywords.get(key), ast.Constant)
+                    and keywords[key].value == value
+                    for key, value in OFFICIAL_FORMAT_KWARGS.items()
+                ):
+                    official_format_scopes.add(scope)
+        elif isinstance(node, ast.Attribute):
+            if node.attr == "config_file":
+                config_path_reference_scopes.add(_scope_of(owners, node))
+        elif isinstance(node, ast.Name):
+            if node.id == "CONFIG_FILE":
+                config_path_reference_scopes.add(_scope_of(owners, node))
+    return _SourceScan(
+        imports_atomic_write=imports_atomic_write,
+        official_format_scopes=frozenset(official_format_scopes),
+        file_write_scopes=frozenset(file_write_scopes),
+        json_write_scopes=frozenset(json_write_scopes),
+        config_path_reference_scopes=frozenset(config_path_reference_scopes),
+    )
 
 
 def _file_write_sites():
-    return _call_sites(lambda node: _write_api(node) is not None)
+    return {
+        (_relative(source), scope)
+        for source in _production_sources()
+        for scope in _source_scan(source).file_write_scopes
+    }
 
 
 def _json_write_sites():
-    return _call_sites(_is_json_write)
+    return {
+        (_relative(source), scope)
+        for source in _production_sources()
+        for scope in _source_scan(source).json_write_scopes
+    }
 
 
 def _config_path_reference_sites():
     """引用正式配置路径（``.config_file`` / ``CONFIG_FILE``）的 ``(模块, 作用域)``。"""
-    sites = set()
-    for source in _production_sources():
-        tree = _tree(source)
-        owners = _scopes(tree)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and node.attr == "config_file":
-                sites.add((_relative(source), _scope_of(owners, node)))
-            elif isinstance(node, ast.Name) and node.id == "CONFIG_FILE":
-                sites.add((_relative(source), _scope_of(owners, node)))
-    return sites
+    return {
+        (_relative(source), scope)
+        for source in _production_sources()
+        for scope in _source_scan(source).config_path_reference_scopes
+    }
 
 
 class ConfigurationWriteEntranceTests(unittest.TestCase):
@@ -639,6 +682,14 @@ class ConfigurationWriteSourceBoundaryTests(unittest.TestCase):
             "正式配置路径只允许被登记过的少量作用域引用；新增引用必须先说明它是读、写还是"
             "只做路径绑定",
         )
+
+    def test_new_write_in_an_already_scanned_file_is_detected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "config.py"
+            source.write_text("def save():\n    open('x', 'r')\n", encoding="utf-8")
+            self.assertFalse(_source_scan(source).file_write_scopes)
+            source.write_text("def save():\n    open('x', 'w')\n", encoding="utf-8")
+            self.assertEqual(_source_scan(source).file_write_scopes, {"save"})
 
     def test_no_scope_that_touches_the_configuration_path_writes_files(self):
         offenders = sorted(_file_write_sites() & set(CONFIG_PATH_REFERENCE_SITES))

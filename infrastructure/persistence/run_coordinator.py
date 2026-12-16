@@ -73,6 +73,23 @@ _REGISTRY_GUARD = threading.Lock()
 _PROCESS_LOCKS: dict[str, _ProcessLockEntry] = {}
 
 
+def _is_windows_unc_share_path(root: PathLike) -> bool:
+    """只预拒绝普通 UNC 共享；设备命名空间仍按解析后的路径校验。"""
+    drive = Path(root).drive
+    return drive.startswith("\\\\") and not drive.startswith(("\\\\?\\", "\\\\.\\"))
+
+
+def _unc_root_error(
+    root: PathLike, *, run_id: str, operation: str
+) -> RunRepositoryLockError:
+    return RunRepositoryLockError(
+        f"运行根目录 {root} 是 UNC/网络共享路径，PG-01 不支持跨主机协调",
+        run_id=run_id,
+        operation=operation,
+        commit_state="not_committed",
+    )
+
+
 def _normalized_root(root: PathLike) -> Path:
     return Path(os.path.normcase(str(Path(root).expanduser().resolve(strict=False))))
 
@@ -147,12 +164,7 @@ def _validate_local_ntfs_root(root: Path, *, run_id: str, operation: str) -> Non
             commit_state="not_committed",
         )
     if root.drive.startswith("\\\\") or str(root).startswith("\\\\"):
-        raise RunRepositoryLockError(
-            f"运行根目录 {root} 是 UNC/网络共享路径，PG-01 不支持跨主机协调",
-            run_id=run_id,
-            operation=operation,
-            commit_state="not_committed",
-        )
+        raise _unc_root_error(root, run_id=run_id, operation=operation)
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.GetDriveTypeW.argtypes = [ctypes.c_wchar_p]
@@ -272,6 +284,10 @@ class RunCoordinator:
         """取得运行级锁并保证异常/超时路径释放；只覆盖调用方短提交区。"""
         if not isinstance(operation, str) or not operation.strip():
             raise ValueError("operation 必须是非空字符串")
+        if _is_windows_unc_share_path(root):
+            # 保持 run_lock_identity 的参数校验顺序，避免在拒绝前触发 SMB 解析。
+            validate_run_id(run_id)
+            raise _unc_root_error(Path(root), run_id=run_id, operation=operation)
         identity = run_lock_identity(root, run_id)
         _validate_local_ntfs_root(identity.root, run_id=run_id, operation=operation)
         budget = self.timeout if timeout is None else float(timeout)

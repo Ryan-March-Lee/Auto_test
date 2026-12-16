@@ -900,7 +900,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H2 退役失去调用方的阶段条、进度、状态与对话框宿主
 
-- [ ] **H2** 完成。预计一天。依赖 H1。
+- [x] **H2** 完成。预计一天。依赖 H1。
 - **变更类别**为纯删除 / 退役。
 - **修改范围**为 `presentation/qt/quick/stage_rail.py`（`QuickStageRail`）、`presentation/qt/quick/workspace_progress.py`（`MeasurementProgressHairline`）、`presentation/qt/quick/workspace_status.py`（`WorkspaceStatusBadge`）、`presentation/qt/quick/stage_result_picker.py`（`StageResultPicker`）、`presentation/qt/quick/status_line.py`（`StatusPanel`/`_StatusProxy`）、`presentation/qt/quick/measurement_controls.py`（`QuickMeasurementControls`/`_QuickActionProxy`）、`presentation/qt/quick/snapshot.py`（`_SnapshotDialog`/`SnapshotPicker`/`request_name`）、`tests/ui/test_quick_stage_rail.py`、`tests/ui/test_status_realtime.py`、`tests/ui/test_measurement_workspace.py`、`tests/ui/test_configuration_snapshot_dialog.py`。
 - **执行策略**为逐个核对引用：当前基线中这些宿主仍被 `measurement_workspace.py`、`status_panel.py`、`main_window.py`、三个 Widgets 测量页和 `configuration_snapshot_actions.py` 引用。本步只删除核对后确认零调用方的宿主；仍有调用方的组件登记「最后调用方 + 删除步骤」（预计 `QuickMeasurementControls`/`_QuickActionProxy` 为 H5，其余为 H11），不强行删除。若核对后没有零调用方宿主，本步只产出登记表并登记该结论。

@@ -810,7 +810,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### G3 复测原生另存取消与关闭
 
-- [ ] **G3** 完成。预计半天。
+- [x] **G3** 完成。预计半天。
 - **变更类别**为实现替换（对外契约不变）。
 - **修改范围**为 `presentation/qt/quick/HistoryWorkspace.qml`、`presentation/qt/quick/history_session.py`、`presentation/qt/quick/application_window.py`、`tests/integration/test_history_window_shutdown.py`。
 - **执行策略**为在当前工作站复现另存取消后关闭、另存完成后关闭和重复打开取消，采集退出码及必要日志，出现崩溃时先定位最小调用链再修复。

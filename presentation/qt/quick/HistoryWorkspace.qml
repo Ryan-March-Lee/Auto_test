@@ -148,32 +148,67 @@ Item {
             }
         }
     }
-    FileDialog {
-        id: saveDialog
-        objectName: "historySaveDialog"
-        property int revision: -1
-        fileMode: FileDialog.SaveFile
-        onAccepted: root.history.acceptExport(saveDialog.revision, saveDialog.selectedFile)
-        onRejected: root.history.cancelExport(saveDialog.revision)
+    // 每次“另存为”都用新的 FileDialog 实例。QQuickAbstractDialog 对原生对话框
+    // 会一直复用同一个 QPlatformDialogHelper；程序化取消后立刻再次打开时，上一次的
+    // Windows 原生窗口尚未退出，qwindows.dll 会以 0xC0000005 中止（G3 桌面探针
+    // 10/10 复现）。改为一次性实例并在关闭后销毁，新的请求就不会复用旧句柄。
+    Component {
+        id: saveDialogComponent
+        FileDialog {
+            objectName: "historySaveDialog"
+            property int revision: -1
+            fileMode: FileDialog.SaveFile
+            onAccepted: {
+                root.history.acceptExport(revision, selectedFile);
+                root.dropSaveDialog();
+            }
+            onRejected: {
+                root.history.cancelExport(revision);
+                root.dropSaveDialog();
+            }
+        }
+    }
+    function dropSaveDialog() {
+        const dialog = root.saveDialog;
+        root.saveDialog = null;
+        if (dialog === null)
+            return;
+        // 在对话框自身的 accepted/rejected 信号里不能直接删发送者；下一轮事件循环再销毁。
+        // 窗口先关闭时对象随根项一同销毁，这里只吞掉对已失效对象的销毁请求。
+        Qt.callLater(function () {
+            try {
+                dialog.destroy();
+            } catch (error) {
+                // 对象已随窗口销毁。
+            }
+        });
     }
     Connections {
         target: root.history
         function onExportRequested(revision, label, suffix, suggestedFile) {
             try {
-                saveDialog.revision = revision;
-                saveDialog.title = qsTr("另存 %1").arg(label);
-                saveDialog.defaultSuffix = suffix;
-                saveDialog.nameFilters = [label + " (*." + suffix + ")"];
-                saveDialog.selectedFile = suggestedFile;
-                saveDialog.open();
+                const stale = root.saveDialog;
+                root.saveDialog = null;
+                if (stale !== null)
+                    Qt.callLater(function () { stale.destroy(); });
+                const dialog = saveDialogComponent.createObject(root);
+                if (dialog === null)
+                    throw new Error("无法创建另存对话框");
+                root.saveDialog = dialog;
+                root.saveDialog.revision = revision;
+                root.saveDialog.title = qsTr("另存 %1").arg(label);
+                root.saveDialog.defaultSuffix = suffix;
+                root.saveDialog.nameFilters = [label + " (*." + suffix + ")"];
+                root.saveDialog.selectedFile = suggestedFile;
+                root.saveDialog.open();
             } catch (error) {
                 // 原生另存对话框没能打开时，把这次导出作废，让页面回到可操作状态。
                 root.history.exportDialogFailed(revision);
             }
         }
         function onExportChanged() {
-            if (!root.history.exportRevision && saveDialog.visible)
-                saveDialog.close();
+            if (!root.history.exportRevision && root.saveDialog !== null && root.saveDialog.visible)
+                root.saveDialog.close();
         }
     }
 }

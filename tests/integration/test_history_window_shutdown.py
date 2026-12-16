@@ -12,6 +12,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
+from PySide6.QtCore import QMetaObject, QObject
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QApplication, QMessageBox
 from shiboken6 import isValid
@@ -280,6 +281,63 @@ class HistoryWindowShutdownTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def _build(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        engine, window, wizard = build_configuration_window(
+            paths=PathService(Path(temporary.name)), scanner_factory=lambda: None,
+        )
+
+        def cleanup():
+            wizard.workspace.release_sessions()
+            if not engine.is_destroyed:
+                destroy_qml_window(window, engine, close=False)
+            else:
+                flush_deferred_deletes()
+
+        self.addCleanup(cleanup)
+        window.show()
+        self.app.processEvents()
+        return engine, window, wizard
+
+    def test_each_export_request_uses_a_fresh_save_dialog(self):
+        # G3 原生崩溃的最小调用链：同一个 FileDialog 在程序化取消后立刻再次 open，
+        # QQuickAbstractDialog 复用的 QWindowsFileDialogHelper 会在 qwindows.dll 里
+        # 以 0xC0000005 中止。这里锁定“每次请求都换新实例”，旧实例在关闭后销毁。
+        engine, window, wizard = self._build()
+        wizard.show_page("visualization")
+        self.app.processEvents()
+        self.assertEqual(wizard.workspace.stage, "visualization")
+        view = wizard.workspace.history
+        view.history.show(LoadedResultDto(
+            "run::g3::result.json", "result.json", AmplifierMeasurementResult(
+                run_id="g3",
+                frequencies=(AmplifierFrequencyResult(
+                    frequency_ghz="5.2",
+                    sweep_data={"input_power_dut": [-10.0], "output_power_dut": [1.0]},
+                ),),
+            )
+        ))
+        self.assertTrue(view.actionsEnabled, view.feedback)
+
+        view.requestExport("json")
+        self.app.processEvents()
+        first = window.findChild(QObject, "historySaveDialog")
+        self.assertIsNotNone(first)
+        self.assertEqual(first.property("revision"), view.exportRevision)
+        QMetaObject.invokeMethod(first, "reject")
+        self.assertTrue(wait_for_quick(lambda: not isValid(first)))
+
+        view.requestExport("json")
+        self.app.processEvents()
+        second = window.findChild(QObject, "historySaveDialog")
+        self.assertIsNotNone(second)
+        self.assertFalse(isValid(first), "取消后旧另存对话框必须销毁，不能复用同一原生句柄")
+        self.assertIsNot(second, first)
+        self.assertEqual(second.property("revision"), view.exportRevision)
+        QMetaObject.invokeMethod(second, "reject")
+        self.assertTrue(wait_for_quick(lambda: not isValid(second)))
 
     def test_failed_history_shutdown_keeps_window_open_and_public_close_can_retry(self):
         temporary = TemporaryDirectory()

@@ -133,10 +133,22 @@ class IndependentWizardTests(unittest.TestCase):
         if name == "rackBack":
             self.wait_for_page("discovery" if not self.wizard.write_block_reason() else "welcome")
 
+    def _wait_for_background(self, predicate, timeout_ms=1500):
+        """等待后台 Python 工作线程；推进 Qt 事件的同时让出执行机会。"""
+        deadline = monotonic() + timeout_ms / 1000
+        while not predicate():
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return False
+            # 让工作线程运行，醒来先投递结果，再判断是否超时。
+            sleep(min(0.01, remaining))
+            self.app.processEvents()
+        return True
+
     def wait_for_history(self, view, *, timeout_ms=15000):
         """等待真实历史线程及其后续报告定位任务结束。"""
         for _ in range(2):
-            completed = wait_for_quick(lambda: not view.busy, timeout_ms)
+            completed = self._wait_for_background(lambda: not view.busy, timeout_ms)
             if not completed:
                 loaded = view.history.loaded
                 thread = view._runner._thread
@@ -794,7 +806,7 @@ class IndependentWizardTests(unittest.TestCase):
                     run, connect_factory=lambda _run: port, sleep_fn=lambda _seconds: None,
                 )
                 self.click("configurationFinalize")
-                self.assertTrue(wait_for_quick(lambda: self.wizard.page == "cable_loss"))
+                self.assertTrue(self._wait_for_background(lambda: self.wizard.page == "cable_loss"))
                 workspace = self.wizard.workspace
                 stage = "driver_mapping" if driver_mode else "amplifier"
                 workspace.navigate(stage)
@@ -873,7 +885,7 @@ class IndependentWizardTests(unittest.TestCase):
                 ))
                 with patch.object(coordinator, "finalize_configuration", wraps=coordinator.finalize_configuration) as submit:
                     self.click("configurationFinalize")
-                    self.assertTrue(wait_for_quick(lambda: wizard.page == "cable_loss"),
+                    self.assertTrue(self._wait_for_background(lambda: wizard.page == "cable_loss"),
                                     (wizard.message, wizard.test.state["error"], wizard.workspace.status.text))
                     run = coordinator.prepared_run
                     wizard.workspace.navigate("visualization")
@@ -1250,7 +1262,7 @@ class IndependentWizardTests(unittest.TestCase):
             self.click("rejectWiring")
             # 停止收尾现在全部在 worker 内执行，包含持久化安全路径复核；慢盘上
             # 不能再用 GUI 同步收尾的 5 秒预算，等待的是真实终态而非固定睡眠。
-            self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=15000))
+            self.assertTrue(self._wait_for_background(lambda: not controller.is_busy, timeout_ms=15000))
             self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
             session = workspace.cable_loss_page
             self.assertTrue(session.result["frequencies"])
@@ -1479,7 +1491,7 @@ class IndependentWizardTests(unittest.TestCase):
             # 停止收尾全部在 worker 内执行，包含持久化安全路径复核与终态记账；
             # 慢盘上不能沿用 GUI 同步收尾预算，等待真实终态而非固定睡眠。
             self.assertTrue(
-                wait_for_quick(lambda: not controller.is_busy, timeout_ms=30000),
+                self._wait_for_background(lambda: not controller.is_busy, timeout_ms=30000),
                 (controller.state.status, wizard.message, workspace.status.messages_list[-5:]),
             )
             self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
@@ -1632,7 +1644,7 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertEqual(session.result["metrics"][-1]["value"], "—")
             self.assertIn("dB", session.result["metrics"][0]["value"])
             self.click("acceptWiring")
-            self.assertTrue(wait_for_quick(lambda: not controller.is_busy, timeout_ms=30000))
+            self.assertTrue(self._wait_for_background(lambda: not controller.is_busy, timeout_ms=30000))
             self.assertIs(controller.state.status, MeasurementStatus.COMPLETED)
             value = controller.state.view_state.result.value
             query = self.wizard.coordinator.current_result_query()
@@ -1681,11 +1693,7 @@ class IndependentWizardTests(unittest.TestCase):
             controller._state = ControllerState()
 
     def finish_measurement(self, controller, *, timeout_ms=30000):
-        deadline = monotonic() + timeout_ms / 1000
-        while controller.is_busy and monotonic() < deadline:
-            self.app.processEvents()
-            # Let the Python measurement and Agg report worker make progress.
-            sleep(0.01)
+        self._wait_for_background(lambda: not controller.is_busy, timeout_ms)
         self.assertFalse(controller.is_busy, (controller.state.status, self.wizard.workspace.status.text))
         self.assertIs(controller.state.status, MeasurementStatus.COMPLETED, self.wizard.workspace.status.text)
         return controller.state.view_state.result.value
@@ -1764,7 +1772,7 @@ class IndependentWizardTests(unittest.TestCase):
                 self.assertEqual(command.driver_mapping_path, Path(selection.path))
                 self.assertEqual(command.driver_mapping_digest, selection.digest)
                 self.assertTrue(
-                    wait_for_quick(
+                    self._wait_for_background(
                         lambda: not controller.is_busy
                         and controller.state.status is MeasurementStatus.FAILED,
                         timeout_ms=30000,
@@ -1993,7 +2001,7 @@ class IndependentWizardTests(unittest.TestCase):
                       patch.object(view._exports, "execute", wraps=view._exports.execute) as execute_export):
                     view.requestExport(suffix)
                     view.acceptExport(view.exportRevision, QUrl.fromLocalFile(str(target)))
-                    self.assertTrue(wait_for_quick(lambda: not view.busy and target.is_file(), 60000),
+                    self.assertTrue(self._wait_for_background(lambda: not view.busy and target.is_file(), 60000),
                                     (suffix, view.feedback, view.exportRevision, view.actionsEnabled,
                                      view.busy, execute_export.call_args_list,
                                      None if view._runner._thread is None else view._runner._thread.isRunning()))
@@ -2015,7 +2023,7 @@ class IndependentWizardTests(unittest.TestCase):
                 view.requestExport("json")
             view.acceptExport(view.exportRevision, QUrl.fromLocalFile(str(formal_target)))
             self.wait_for_history(view, timeout_ms=60000)
-            self.assertTrue(wait_for_quick(lambda: "受保护" in view.feedback, 15000),
+            self.assertTrue(self._wait_for_background(lambda: "受保护" in view.feedback, 15000),
                             (view.feedback, view.busy))
             self.assertIn("受保护", view.feedback)
             self.assertEqual(formal_target.read_bytes(), b"formal archive")
@@ -2128,7 +2136,7 @@ class IndependentWizardTests(unittest.TestCase):
             run, connect_factory=lambda _run: _ConnectedPort(), sleep_fn=lambda _seconds: None,
         )
         self.click("configurationFinalize")
-        self.assertTrue(wait_for_quick(lambda: self.wizard.page == "cable_loss", timeout_ms=5000),
+        self.assertTrue(self._wait_for_background(lambda: self.wizard.page == "cable_loss", timeout_ms=5000),
                         (self.wizard.message, self.wizard.test.state["error"]))
         workspace = self.wizard.workspace
         workspace.navigate("driver_mapping")
@@ -2189,7 +2197,7 @@ class IndependentWizardTests(unittest.TestCase):
         )
         self.click("configurationFinalize")
         self.assertTrue(
-            wait_for_quick(lambda: self.wizard.page == "cable_loss", timeout_ms=5000),
+            self._wait_for_background(lambda: self.wizard.page == "cable_loss", timeout_ms=5000),
             (self.wizard.message, self.wizard.test.state["error"]),
         )
         prepared = coordinator.prepared_run

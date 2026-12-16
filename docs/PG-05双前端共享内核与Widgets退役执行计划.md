@@ -886,7 +886,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H1 结束 Widgets 回退并拆开退役测试入口
 
-- [ ] **H1** 完成。预计一天。
+- [x] **H1** 完成。预计一天。
 - **变更类别**为纯删除 / 退役。
 - **修改范围**为 `launcher.py`、`tests/test_launcher.py`、`tests/test_qml_release_gate.py`、`tools/capture_qml_widget_baseline.py`、`tools/capture_discovery_interaction.py`、`tools/capture_welcome_interaction.py`、`tools/qml_widget_parity.py`、`tools/launch_stage_four_display_acceptance.py`。
 - **执行策略**为在观察通过后单独结束 `--widgets` 回退，参数保留明确的退役提示与非零退出码。旧窗口仅为后续逐批迁移测试和基线复核提供内部工厂；采集工具改为按归档版本复现或直接使用 QML 生产入口。

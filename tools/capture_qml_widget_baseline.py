@@ -1,5 +1,10 @@
 """Capture the QML/Widgets phase-0 baseline through production window assemblies.
 
+The QML side uses the independent Qt Quick production entry
+(``build_configuration_window``).  The Widgets baseline side uses the internal
+``MainWindow`` baseline factory retained for baseline review and archived-commit
+reproduction; ``launcher.py --widgets`` is retired and is not used here.
+
 Run from the repository root with the interpreter configured in .env::
 
     & $python tools/capture_qml_widget_baseline.py
@@ -748,7 +753,7 @@ def main(argv: list[str] | None = None) -> int:
         "fixture": "Each capture gets a fresh temporary data root. The tracked config.mock.json and mock_data/ supply the bundled Mock run. The editable draft and simulated registry are derived from config.mock.json with two supplies.",
         "data_state": "Discovery page: four selectable devices selected and one unknown. Rack page: DP8B1519 in slot 0 and DP8B0885 in slot 1. Power page: both supplies and both channels OFF. Test configuration page: driver mode enabled; the preceding flow sets DP8B1519 CH2 to DUT before entering the page. Measurement pages: bundled Mock connected, idle, no measurement results. History page: no loaded result.",
         "hardware": "The scanner is explicitly built in SCAN_MODE_SIMULATED using demo_idn_responses from the temporary fixture registry. No TCP scan, VISA resource, or real instrument connection is used.",
-        "production_assembly": "Same window factories and application types as launcher.py --widgets and --quick-preview, called directly for fixture injection. MainWindow uses its default hybrid composition.",
+        "production_assembly": "QML side uses the independent Qt Quick production entry (build_configuration_window, launched by launcher.py default and --quick-preview). Widgets baseline side uses the internal MainWindow baseline factory for baseline review and archived-commit reproduction; launcher.py --widgets is retired and returns a nonzero retirement notice.",
         "capture": "Fresh process per capture. Full 1280x820 logical client area via QWidget.grab or QQuickWindow.grabWindow; Qt Quick software rendering on both sides, native Windows platform.",
         "animations": "Static end states; Widgets animations and QML wizard motion are disabled before display. The production motion toggle remains visible. QML wizard transitions are checked for a settled state before each grab.",
         "source_files": {
@@ -1025,7 +1030,7 @@ def main(argv: list[str] | None = None) -> int:
         lines.append(f"- **{page}**：" + "；".join(OBSERVED_DIFFERENCES[page]))
     lines.extend([
         "",
-        "首个阶段 1 页面：`welcome`。当前仍保留 Widgets 作为基准和回退路径。",
+        "首个阶段 1 页面：`welcome`。Widgets 基准按归档提交复现；`launcher.py --widgets` 已退役并返回非零提示。",
         "",
         "## 验证记录",
         "",

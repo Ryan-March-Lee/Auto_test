@@ -1,4 +1,10 @@
-"""Launch the Stage 4 display walkthrough with simulated discovery only."""
+"""Launch the historical Stage 4 display walkthrough with simulated discovery only.
+
+This historical acceptance tool builds the hybrid window through the internal
+``MainWindow`` baseline factory for archived display review.  Production
+``launcher.py`` defaults to the independent Qt Quick entry; ``--widgets`` is
+retired and returns a nonzero retirement notice.
+"""
 
 from __future__ import annotations
 
@@ -39,7 +45,7 @@ def prepare_display_data(paths):
 
 
 def build_display_window(paths, *, quick: bool):
-    """Build the selected hybrid window with the same display-only restrictions."""
+    """Build the historical hybrid display window through the internal baseline factory."""
     from application.ports.device_discovery import SCAN_MODE_SIMULATED
     from app.qt_composition import build_device_scanner_factory
     from presentation.qt.main_window import MainWindow

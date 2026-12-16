@@ -357,24 +357,39 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(launcher.main(["--help"]), launcher.EXIT_SUCCESS)
         self.assertNotIn("--gui", output.getvalue())
 
-    def test_help_documents_the_widgets_rollback_entry(self):
+    def test_help_documents_the_retired_widgets_entry(self):
         output = io.StringIO()
         with redirect_stdout(output):
             self.assertEqual(launcher.main(["--help"]), launcher.EXIT_SUCCESS)
         help_text = output.getvalue()
         self.assertIn("--widgets", help_text)
-        self.assertIn("回退", help_text)
-        self.assertIn("原 Widgets 混合窗口", help_text)
+        self.assertIn("已退役", help_text)
+        self.assertNotIn("回退：显式启动原 Widgets 混合窗口", help_text)
         self.assertIn("默认启动独立 Qt Quick 窗口", help_text)
         self.assertIn("与默认入口相同", help_text)
-        self.assertIn("--widgets", launcher.build_argument_parser().format_help())
+        parser_help = launcher.build_argument_parser().format_help()
+        self.assertIn("--widgets", parser_help)
+        self.assertIn("已退役", parser_help)
 
-    def test_widgets_rollback_and_quick_preview_are_mutually_exclusive(self):
-        with redirect_stderr(io.StringIO()):
-            self.assertEqual(
-                launcher.main(["--widgets", "--quick-preview"]),
-                2,
-            )
+    def test_show_help_documents_the_retired_widgets_entry(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            launcher.show_help()
+        help_text = output.getvalue()
+        self.assertIn("--widgets 已退役", help_text)
+        self.assertNotIn("恢复原 Widgets 混合窗口时附加 --widgets", help_text)
+
+    def test_widgets_entry_is_retired_with_explicit_nonzero_exit(self):
+        for arguments in (["--widgets"], ["--widgets", "--quick-preview"], ["--silent", "--widgets"]):
+            with self.subTest(arguments=arguments):
+                error = io.StringIO()
+                with redirect_stderr(error):
+                    code = launcher.main(arguments)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(code, 2)
+                self.assertIn("--widgets", error.getvalue())
+                self.assertIn("已退役", error.getvalue())
+                self.assertIn("独立 Qt Quick", error.getvalue())
 
     def test_check_and_validate_config_are_mutually_exclusive(self):
         with redirect_stderr(io.StringIO()):
@@ -397,24 +412,24 @@ class LauncherTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(launcher.main(["--silent"]), launcher.EXIT_DEPENDENCY_ERROR)
 
-    def test_gui_entry_defaults_to_mixed_window_and_exposes_qml_preview(self):
+    def test_gui_entry_defaults_to_independent_qml_window(self):
         self.assertFalse(hasattr(launcher, "get_gui_version"))
         self.assertFalse(hasattr(launcher, "launch_gui_version"))
         parameters = inspect.signature(launcher.launch_gui).parameters
-        self.assertEqual(list(parameters), ["silent", "quick_preview", "widgets"])
+        self.assertEqual(list(parameters), ["silent", "quick_preview"])
         self.assertIs(parameters["silent"].default, False)
         self.assertIs(parameters["quick_preview"].default, False)
-        self.assertIs(parameters["widgets"].default, False)
+        self.assertNotIn("presentation.qt.main_window", inspect.getsource(launcher))
 
-    def test_default_entry_starts_the_original_mixed_window(self):
+    def test_default_entry_starts_the_independent_qml_window(self):
         mixed = types.ModuleType("presentation.qt.main_window")
         mixed.main = Mock()
         preview = types.ModuleType("presentation.qt.quick.configuration_window")
         preview.run_application = Mock(return_value=0)
         with patch.dict(sys.modules, {mixed.__name__: mixed, preview.__name__: preview}):
             self.assertTrue(launcher.launch_gui(silent=True))
-            mixed.main.assert_called_once_with()
-            preview.run_application.assert_not_called()
+            preview.run_application.assert_called_once_with([])
+            mixed.main.assert_not_called()
 
     def test_quick_preview_starts_qml_and_preserves_diagnostics(self):
         mixed = types.ModuleType("presentation.qt.main_window")
@@ -454,26 +469,30 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("GUI 启动失败: 独立 QML 窗口返回退出码 1", diagnostics[0])
         self.assertEqual(preview.run_application.call_count, 2)
 
-    def test_widgets_fallback_and_quick_preview_route_only_gui_commands(self):
+    def test_default_and_quick_preview_route_only_gui_commands(self):
         with (patch.object(launcher, "check_environment", return_value=True),
               patch.object(launcher, "check_packages", return_value={}),
               patch.object(launcher, "check_dependency_lock"),
               patch.object(launcher, "setup_logging"),
               patch.object(launcher, "launch_gui", return_value=True) as launch):
-            for args, preview, widgets in (
-                ([], True, False),
-                (["--quick-preview"], True, False),
-                (["--widgets"], False, True),
+            for args, preview in (
+                ([], False),
+                (["--quick-preview"], True),
             ):
                 self.assertEqual(launcher.main(["--silent", *args]), launcher.EXIT_SUCCESS)
                 launch.assert_called_with(
-                    silent=True, quick_preview=preview, widgets=widgets
+                    silent=True, quick_preview=preview
                 )
             launch.reset_mock()
-            with redirect_stderr(io.StringIO()):
-                for args in (["--check"], ["--validate-config"], ["--list-runs"],
-                             ["--run-id", "run"], ["--verify-run", "run"], ["--resume-run", "run"]):
-                    self.assertEqual(launcher.main(["--widgets", *args]), 2)
+            for args in (["--widgets"], ["--widgets", "--quick-preview"],
+                         ["--widgets", "--check"], ["--check", "--widgets"],
+                         ["--widgets", "--validate-config"], ["--widgets", "--list-runs"],
+                         ["--widgets", "--run-id", "run"], ["--widgets", "--verify-run", "run"],
+                         ["--widgets", "--resume-run", "run"]):
+                error = io.StringIO()
+                with redirect_stderr(error):
+                    self.assertEqual(launcher.main(["--silent", *args]), 2)
+                self.assertIn("已退役", error.getvalue())
             launch.assert_not_called()
 
     def test_launch_qml_wrapper_uses_the_default_launcher_entry(self):
@@ -488,41 +507,19 @@ class LauncherTests(unittest.TestCase):
             check=False,
         )
 
-    def test_widgets_fallback_starts_the_main_window_module(self):
-        fake_gui = types.ModuleType("presentation.qt.main_window")
-        fake_gui.main = Mock()
-        with patch.dict(sys.modules, {"presentation.qt.main_window": fake_gui}):
-            self.assertTrue(launcher.launch_gui(silent=True, widgets=True))
-        fake_gui.main.assert_called_once_with()
-
-    def test_widgets_fallback_reports_a_missing_main_window_module(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            launcher, "PROJECT_ROOT", Path(directory)
-        ):
-            error = io.StringIO()
-            with redirect_stderr(error):
-                self.assertFalse(launcher.launch_gui(widgets=True))
-        self.assertIn("GUI 启动失败: presentation/qt/main_window.py 文件不存在", error.getvalue())
-
-    def test_widgets_fallback_reports_start_failure(self):
-        fake_gui = types.ModuleType("presentation.qt.main_window")
-        fake_gui.main = Mock(side_effect=RuntimeError("boom"))
-        error = io.StringIO()
-        with patch.dict(sys.modules, {"presentation.qt.main_window": fake_gui}), redirect_stdout(
-            io.StringIO()
-        ), redirect_stderr(error):
-            self.assertFalse(launcher.launch_gui(widgets=True))
-        self.assertIn("GUI 启动失败: boom", error.getvalue())
+    def test_launch_gui_has_no_widgets_fallback_keyword(self):
+        with self.assertRaises(TypeError):
+            launcher.launch_gui(silent=True, widgets=True)
 
     def test_gui_entry_keeps_silent_mode_quiet(self):
-        fake_gui = types.ModuleType("presentation.qt.main_window")
-        fake_gui.main = Mock(side_effect=RuntimeError("boom"))
+        preview = types.ModuleType("presentation.qt.quick.configuration_window")
+        preview.run_application = Mock(side_effect=RuntimeError("boom"))
         output = io.StringIO()
         error = io.StringIO()
-        with patch.dict(sys.modules, {"presentation.qt.main_window": fake_gui}), redirect_stdout(
+        with patch.dict(sys.modules, {preview.__name__: preview}), redirect_stdout(
             output
         ), redirect_stderr(error):
-            self.assertFalse(launcher.launch_gui(silent=True, widgets=True))
+            self.assertFalse(launcher.launch_gui(silent=True))
         self.assertEqual(output.getvalue(), "")
         self.assertIn("GUI 启动失败: boom", error.getvalue())
 

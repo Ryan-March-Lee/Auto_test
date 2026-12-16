@@ -528,24 +528,11 @@ def validate_default_config() -> int:
     return EXIT_SUCCESS if result.valid else EXIT_CONFIG_ERROR
 
 
-def launch_gui(
-    silent: bool = False, *, quick_preview: bool = False, widgets: bool = False
-) -> bool:
-    """装配选定的前端；命令行默认与试用入口都选择独立 QML。"""
-    use_quick = quick_preview and not widgets
-    use_widgets = not use_quick
-    gui_file = PROJECT_ROOT / "presentation" / "qt" / "main_window.py"
-    if use_widgets and not gui_file.exists():
-        print("GUI 启动失败: presentation/qt/main_window.py 文件不存在", file=sys.stderr)
-        return False
+def launch_gui(silent: bool = False, *, quick_preview: bool = False) -> bool:
+    """装配独立 QML 前端；默认入口与 --quick-preview 选择同一生产装配。"""
     if not silent:
         print("正在启动 GUI...")
     try:
-        if use_widgets:
-            from presentation.qt.main_window import main
-
-            main()
-            return True
         from presentation.qt.quick.configuration_window import run_application
 
         exit_code = run_application([])
@@ -583,7 +570,7 @@ def show_help() -> None:
     rows = (
         (interpreter_command("launcher.py"), "启动独立 Qt Quick 窗口（默认）"),
         (interpreter_command("launcher.py", "--quick-preview"), "显式选择独立 Qt Quick 窗口（与默认入口相同）"),
-        (interpreter_command("launcher.py", "--widgets"), "回退：显式启动原 Widgets 混合窗口"),
+        (interpreter_command("launcher.py", "--widgets"), "已退役：原 Widgets 混合窗口已移除，仅返回退役提示"),
         (verification_commands()["launcher_check"], "检查 Python 和依赖包"),
         (verification_commands()["dependency_lock"], "核对依赖锁定清单与当前环境"),
         (verification_commands()["static_quality"], "静态质量门禁（异常写法、输出、旧入口导入）"),
@@ -610,7 +597,7 @@ def show_help() -> None:
     for command, description in rows:
         print(f"    {command.ljust(width)}   {description}")
     print("    上述运行命令可附加 --runs-root PATH 指定离线运行根目录")
-    print("    回退说明: 恢复原 Widgets 混合窗口时附加 --widgets")
+    print("    说明: --widgets 已退役并返回非零退出码；默认入口与 --quick-preview 均启动独立 Qt Quick 窗口")
     print()
     print("退出码:")
     for line in (
@@ -629,7 +616,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "PA 自动测试系统启动器；无入口参数时默认启动独立 Qt Quick 窗口，"
-            "--quick-preview 选择同一入口，--widgets 显式回退到原混合窗口"
+            "--quick-preview 选择同一入口；--widgets 已退役并返回非零退出码"
         )
     )
     command_group = parser.add_mutually_exclusive_group()
@@ -663,8 +650,10 @@ def build_argument_parser() -> argparse.ArgumentParser:
     command_group.add_argument(
         "--quick-preview", action="store_true", help="显式选择独立 Qt Quick 窗口（与默认入口相同）"
     )
-    command_group.add_argument(
-        "--widgets", action="store_true", help="回退：显式启动原 Widgets 混合窗口"
+    parser.add_argument(
+        "--widgets",
+        action="store_true",
+        help="已退役：原 Widgets 混合窗口已移除，仅返回退役提示",
     )
     parser.add_argument("--runs-root", metavar="PATH", help="指定 runs 目录（离线归档或迁移目录）")
     parser.add_argument("--silent", action="store_true", help="隐藏常规启动输出")
@@ -679,6 +668,16 @@ def main(argv: object = None) -> int:
         parsed = parser.parse_args(arguments)
     except SystemExit as error:
         return int(error.code)
+    if parsed.widgets:
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        print(
+            "--widgets 已退役：原 Widgets 混合窗口已移除，不再作为启动入口；"
+            "请使用默认入口或 --quick-preview 启动独立 Qt Quick 窗口。",
+            file=sys.stderr,
+        )
+        return 2
     if parsed.operation_id and not parsed.retry_terminal:
         parser.print_usage(sys.stderr)
         print("--operation-id 必须与 --retry-terminal 连用", file=sys.stderr)
@@ -763,8 +762,7 @@ def main(argv: object = None) -> int:
                 print(f"日志初始化失败（忽略）: {logging_error}")
         return EXIT_SUCCESS if launch_gui(
             silent=silent_mode,
-            quick_preview=parsed.quick_preview or not parsed.widgets,
-            widgets=parsed.widgets,
+            quick_preview=parsed.quick_preview,
         ) else EXIT_GUI_ERROR
     except KeyboardInterrupt:
         if not silent_mode:

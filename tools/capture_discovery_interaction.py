@@ -1,5 +1,10 @@
 """Capture paired discovery-page states and animation keyframes from the production assemblies.
 
+The QML side runs the independent Qt Quick production entry
+(``build_configuration_window``); the Widgets baseline side uses the internal
+``MainWindow`` baseline factory retained for baseline review/archived-commit
+reproduction.  ``launcher.py --widgets`` is retired and is not used here.
+
 Each frontend runs in its own process against a temporary Mock fixture, on the same
 1280x820 logical client area as the phase-0 baseline.  The waiting deck is frozen at the
 same elapsed millisecond on both sides: ``ScanWaitStack`` and the QML ``WaitDeckPainted``

@@ -1,5 +1,10 @@
 """Capture paired welcome-page animation frames from the production assemblies.
 
+The QML side runs the independent Qt Quick production entry
+(``build_configuration_window``); the Widgets baseline side uses the internal
+``MainWindow`` baseline factory retained for baseline review/archived-commit
+reproduction.  ``launcher.py --widgets`` is retired and is not used here.
+
 The capture uses the same temporary Mock fixture and 1280x820 client area as the
 phase-0 baseline.  Each frontend is run in a fresh process so the Widgets and
 Qt Quick event loops cannot affect one another.

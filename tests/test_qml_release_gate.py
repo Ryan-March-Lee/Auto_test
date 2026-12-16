@@ -20,23 +20,21 @@ from release_manifest import RELEASE_FILES, build_manifest
 ROOT = Path(__file__).resolve().parents[1]
 QML_DIRECTORY = Path("presentation/qt/quick")
 
-# 由发布目录之外的进程执行。加载全部组件，再用现有生产装配实例化启动页。
+# 由发布目录之外的进程执行。校验发布图片、注册 QML 类型并编译全部 QML 组件。
 _LOAD_RELEASE = """
 import sys
 from pathlib import Path
 
 from PySide6.QtCore import QUrl
-from PySide6.QtGui import QImageReader
+from PySide6.QtGui import QGuiApplication, QImageReader
 from PySide6.QtQml import QQmlComponent, QQmlEngine
-from PySide6.QtQuickWidgets import QQuickWidget
 
 release = Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(release))
-from presentation.qt.main_window import MainWindow, build_application
 from presentation.qt.connection_diagrams import PICTURE_FILES
 from presentation.qt.theme import WELCOME_BACKGROUND_FILE
 
-app = build_application([])
+app = QGuiApplication.instance() or QGuiApplication([])
 images = [WELCOME_BACKGROUND_FILE, *PICTURE_FILES]
 images.extend(release / path for path in sys.argv[2].splitlines())
 for image in images:
@@ -44,7 +42,7 @@ for image in images:
         raise RuntimeError(f'Release image not found or cannot be decoded: {image}')
 
 # QML 组件里引用的 Python 注册类型（欢迎页的 ModeButtonPainted、仪器卡片的绘制项）必须先
-# 注册，与生产装配（QuickHost / QQmlApplicationEngine 加载路径）一致。
+# 注册，与生产 QML 装配（build_configuration_window / QQmlApplicationEngine 加载路径）一致。
 from presentation.qt.quick.qml_types import (
     register_action_type,
     register_card_types,
@@ -59,24 +57,6 @@ for relative in sys.argv[3:]:
     component = QQmlComponent(engine, QUrl.fromLocalFile(str(release / relative)))
     if not component.isReady():
         raise RuntimeError(component.errorString())
-
-window = MainWindow()
-try:
-    window.show()
-    app.processEvents()
-    hosts = window.findChildren(QQuickWidget)
-    if not window.welcome_page.isVisible():
-        raise RuntimeError('Production window did not show the welcome page')
-    if not any(Path(host.source().toLocalFile()).name == 'TestConfigurationForm.qml' for host in hosts):
-        raise RuntimeError('TestConfigurationForm.qml was not mounted by the production window')
-    for host in hosts:
-        if host.status() != QQuickWidget.Status.Ready:
-            raise RuntimeError('\\n'.join(error.toString() for error in host.errors()))
-        if not Path(host.source().toLocalFile()).resolve().is_relative_to(release):
-            raise RuntimeError(f'QML loaded outside the release: {host.source().toString()}')
-finally:
-    if not window.close():
-        raise RuntimeError('Production window refused to close')
 """
 
 # 让启动器以默认或显式 QML 入口进入事件循环，验证生产装配并正常关窗。
@@ -150,70 +130,6 @@ QtGui.QGuiApplication = ProbeApplication
 exit_code = launcher.main()
 if exit_code == 0 and not verified:
     raise RuntimeError('Independent release exited before the window was verified')
-sys.exit(exit_code)
-"""
-
-
-# 让启动器以显式回退入口启动混合窗口的事件循环，通过定时器验证生产装配并正常关窗。
-_LOAD_WIDGETS_RELEASE = """
-import sys
-from pathlib import Path
-
-from PySide6 import QtWidgets
-from PySide6.QtCore import QTimer
-from PySide6.QtQuickWidgets import QQuickWidget
-
-release = Path(sys.argv.pop(1)).resolve()
-sys.path.insert(0, str(release))
-import launcher
-
-verified = False
-
-def verify_and_close():
-    global verified
-    app = QtWidgets.QApplication.instance()
-    windows = []
-    try:
-        from presentation.qt.main_window import MainWindow
-        windows = [
-            widget for widget in app.topLevelWidgets()
-            if isinstance(widget, MainWindow) and widget.isVisible()
-        ]
-        if len(windows) != 1:
-            raise RuntimeError(f'Expected one mixed production window, got: {windows}')
-        window = windows[0]
-        if not window.welcome_page.isVisible():
-            raise RuntimeError('Mixed release did not show the welcome page')
-        hosts = window.findChildren(QQuickWidget)
-        if not any(Path(host.source().toLocalFile()).name == 'TestConfigurationForm.qml' for host in hosts):
-            raise RuntimeError('TestConfigurationForm.qml was not mounted by the mixed release')
-        for host in hosts:
-            if host.status() != QQuickWidget.Status.Ready:
-                raise RuntimeError('\\n'.join(error.toString() for error in host.errors()))
-            if not Path(host.source().toLocalFile()).resolve().is_relative_to(release):
-                raise RuntimeError(f'QML loaded outside the release: {host.source().toString()}')
-        verified = True
-    finally:
-        if not windows:
-            app.exit(1)
-        elif not windows[0].close():
-            app.exit(1)
-        else:
-            app.quit()
-
-class ProbeApplication(QtWidgets.QApplication):
-    def __init__(self, args):
-        super().__init__(args)
-        QTimer.singleShot(0, verify_and_close)
-        QTimer.singleShot(15000, lambda: self.exit(1))
-
-QtWidgets.QApplication = ProbeApplication
-try:
-    exit_code = launcher.main()
-except SystemExit as error:
-    exit_code = int(error.code or 0)
-if exit_code == 0 and not verified:
-    raise RuntimeError('Mixed release exited before the window was verified')
 sys.exit(exit_code)
 """
 
@@ -351,7 +267,6 @@ class QmlReleaseGateTests(unittest.TestCase):
             launcher_script = ("import sys; sys.path.insert(0, sys.argv.pop(1)); "
                                "import launcher; sys.exit(launcher.main())")
             qml_args = ("-c", _LOAD_QML_RELEASE, str(release))
-            widgets_args = ("-c", _LOAD_WIDGETS_RELEASE, str(release), "--widgets")
             workers = min(3, os.cpu_count() or 1)
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 # 先并发验证启动检查；此时仍是无 config.json 的隔离副本。
@@ -372,21 +287,27 @@ class QmlReleaseGateTests(unittest.TestCase):
                 self.assertTrue(icons, "发布目录应包含界面图标")
                 load_args = ("-c", _LOAD_RELEASE, str(release), "\n".join(icons))
                 sources = [source.as_posix() for source in _qml_sources()]
-                # 只让首个混合窗口生成配置，避免与 --widgets 并发写入。
                 result = run_probe("load_release", (*load_args, *sources))
                 assert_clean_success("load_release", result)
-                self.assertTrue(
-                    (release / "config.json").is_file(),
-                    "加载发布后应已生成 config.json",
-                )
+
+                # 独立 QML 生产入口单独先跑，确认默认入口实际加载成功。
+                default_result = run_probe("launcher default", qml_args)
+                assert_clean_success("launcher default", default_result)
 
                 results = run_batch(pool, [
-                    ("launcher default", qml_args),
                     ("launcher --quick-preview", (*qml_args, "--quick-preview")),
-                    ("launcher --widgets", widgets_args),
+                    ("launcher --widgets retired",
+                     ("-c", launcher_script, str(release), "--widgets")),
                 ])
-                for label, result in results:
-                    assert_clean_success(label, result)
+                quick_label, quick_result = results[0]
+                assert_clean_success(quick_label, quick_result)
+                widgets_label, widgets_result = results[1]
+                self.assertEqual(
+                    widgets_result.returncode, 2,
+                    f"{widgets_label}: {widgets_result.stdout}{widgets_result.stderr}",
+                )
+                self.assertIn("--widgets", widgets_result.stderr)
+                self.assertIn("已退役", widgets_result.stderr)
 
                 (release / QML_DIRECTORY / "MeasurementButton.qml").unlink()
                 broken = run_batch(pool, [
@@ -421,17 +342,6 @@ class QmlReleaseGateTests(unittest.TestCase):
                     )
                     diagnostics.append(match.group(0))
                 self.assertEqual(diagnostics[0], diagnostics[1])
-
-                (release / "presentation/qt/main_window.py").unlink()
-                broken_widgets = run_probe("missing main_window.py / --widgets", widgets_args)
-                self.assertEqual(
-                    broken_widgets.returncode, 6,
-                    f"missing main_window.py / --widgets: {broken_widgets.stdout}{broken_widgets.stderr}",
-                )
-                self.assertIn(
-                    "GUI 启动失败: presentation/qt/main_window.py 文件不存在",
-                    broken_widgets.stderr,
-                )
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,8 @@
 """
 
 from collections import Counter
+from contextlib import redirect_stdout
+import io
 import json
 import os
 import subprocess
@@ -12,19 +14,22 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.run_tests import (  # noqa: E402  (需先补齐 sys.path)
+from tools import run_tests as runner  # noqa: E402  (需先补齐 sys.path)
+from tools.run_tests import (  # noqa: E402
     GATE_MODULES,
     LAYERS,
     PARALLEL_EXCLUSIONS,
     PARALLEL_SERIAL_MODULES,
     Step,
     build_plan,
+    build_plan_with_scope,
     execute_plan,
 )
 
@@ -154,8 +159,42 @@ class TestRunnerPlanTests(unittest.TestCase):
         self.assertEqual(_labels(plan)[-1], "硬件冒烟")
         self.assertIn("tests/hardware", plan[-1].arguments)
 
+    def test_formal_and_custom_scopes_are_distinguishable(self):
+        first = "tests.integration.test_main_window_flow"
+        raw = ("-m", "unittest", "tests.test_evidence_paths", "-v")
+        cases = [
+            ({}, ("offline", "full", [])),
+            ({"parallel": True, "workers": 2}, ("parallel", "full", [])),
+            ({"layer": "ui"}, ("ui", "full", [])),
+            ({"layer": "unit"}, ("unit", "full", [])),
+            ({"layer": "simulation"}, ("simulation", "full", [])),
+            ({"layer": "hardware"}, ("hardware", "full", [])),
+            ({"layer": "integration"}, ("integration", "full", [])),
+            (
+                {"layer": "integration", "integration_modules": (first, first)},
+                ("integration", "subset", [first]),
+            ),
+            ({"unittest_arguments": raw}, ("custom", "custom", [])),
+        ]
+        for options, (mode, selection, modules) in cases:
+            with self.subTest(options=options):
+                _, scope = build_plan_with_scope(**options)
+                self.assertEqual(
+                    (scope["mode"], scope["selection"], scope["modules"]),
+                    (mode, selection, modules),
+                )
+        plan, scope = build_plan_with_scope(unittest_arguments=raw)
+        self.assertEqual(_labels(plan), ["编译检查", "依赖核对", "自定义测试参数"])
+        self.assertEqual(plan[2].arguments, raw)
+        self.assertNotIn("discover", _flatten(plan))
+        self.assertNotIn("tests/ui", _flatten(plan))
+        self.assertIn("不声明正式验收", scope["note"])
+
 
 class TestRunnerInterpreterTests(unittest.TestCase):
+    module = "tests.test_evidence_paths"
+    nested = "tests.integration.device_discovery.test_discovery_phase"
+
     def test_the_runner_can_be_started_without_powershell(self):
         completed = subprocess.run(
             [sys.executable, str(ROOT / "tools" / "run_tests.py"), "--help"],
@@ -169,27 +208,83 @@ class TestRunnerInterpreterTests(unittest.TestCase):
         for layer in LAYERS:
             self.assertIn(layer, completed.stdout)
         self.assertIn("--integration-module", completed.stdout)
+        self.assertIn("--focus", completed.stdout)
+        self.assertIn("--review", completed.stdout)
+        self.assertIn("-- -m unittest ...", completed.stdout)
+
+    def test_focus_and_review_print_and_forward_targeted_scope(self):
+        captured = {}
+
+        def fake_execute(plan, environment, output, scope):
+            captured.update(plan=plan, output=output, scope=scope)
+            return 0
+
+        cases = [
+            (
+                ["--focus", self.module, "--focus", self.nested, "--focus", self.module],
+                {"focus_modules": (self.module, self.nested, self.module)},
+                "focus",
+                "开发反馈",
+            ),
+            (
+                ["--review", self.module, "--evidence", "runner-tier/probe"],
+                {"review_modules": (self.module,)},
+                "review",
+                "独立复审",
+            ),
+        ]
+        for argv, options, mode, label in cases:
+            with self.subTest(mode=mode):
+                captured.clear()
+                output_text = io.StringIO()
+                with (
+                    patch.object(runner, "reexec_with_configured_python", return_value=None),
+                    patch.object(runner, "execute_plan", side_effect=fake_execute),
+                    patch.object(runner, "evidence_path", return_value=Path("evidence")),
+                    redirect_stdout(output_text),
+                ):
+                    code = runner.main(argv)
+                self.assertEqual(code, 0)
+                expected_plan, expected_scope = build_plan_with_scope(**options)
+                self.assertEqual(captured["plan"], expected_plan)
+                self.assertEqual(captured["scope"], expected_scope)
+                self.assertEqual(captured["scope"]["mode"], mode)
+                self.assertEqual(captured["scope"]["selection"], "targeted")
+                self.assertIn("不能替代正式验收", captured["scope"]["note"])
+                text = output_text.getvalue()
+                self.assertIn(f"实际范围: {mode} / targeted", text)
+                self.assertIn("定向模块: " + ", ".join(expected_scope["modules"]), text)
+                self.assertIn(label, text)
+                self.assertIn("不能替代正式验收", text)
 
     def test_execute_plan_records_both_channels_and_exit_code(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / 'evidence'
             environment = dict(os.environ, AUTO_TEST_RUN_ID='test-run')
-            result = execute_plan(
-                (Step('probe', ('-c', "import sys; print('out'); print('err', file=sys.stderr)")),),
-                environment,
-                output,
-            )
+            command = ('-c', "import sys; print('out'); print('err', file=sys.stderr)")
+            result = execute_plan((Step('probe', command),), environment, output)
             self.assertEqual(result, 0)
             self.assertIn('out', (output / 'stdout.log').read_text(encoding='utf-8').splitlines())
             self.assertIn('err', (output / 'stderr.log').read_text(encoding='utf-8').splitlines())
             self.assertEqual((output / 'exit-code.txt').read_text(encoding='utf-8'), '0\n')
-            self.assertIn('"status": "passed"', (output / 'metadata.json').read_text(encoding='utf-8'))
+            metadata = json.loads((output / 'metadata.json').read_text(encoding='utf-8'))
+            self.assertEqual(metadata['status'], 'passed')
+            self.assertEqual(metadata['scope']['mode'], 'custom')
+            self.assertEqual(metadata['scope']['selection'], 'custom')
+            self.assertGreaterEqual(metadata['duration_seconds'], 0)
+            step = metadata['steps'][0]
+            self.assertEqual(step['label'], 'probe')
+            self.assertEqual(step['arguments'], list(command))
+            self.assertEqual(step['command'], [sys.executable, *command])
+            self.assertEqual(step['exit_code'], 0)
+            self.assertGreaterEqual(step['duration_seconds'], 0)
 
     def test_execute_plan_preserves_failed_step_exit_code(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / 'evidence'
+            command = ('-c', 'import time; time.sleep(0.05); raise SystemExit(7)')
             result = execute_plan(
-                (Step('failure', ('-c', 'raise SystemExit(7)')),
+                (Step('failure', command),
                  Step('must-not-run', ('-c', 'raise SystemExit(0)'))),
                 dict(os.environ, AUTO_TEST_RUN_ID='test-run'),
                 output,
@@ -197,9 +292,54 @@ class TestRunnerInterpreterTests(unittest.TestCase):
             self.assertEqual(result, 7)
             self.assertEqual((output / 'exit-code.txt').read_text(encoding='utf-8'), '7\n')
             metadata = json.loads((output / 'metadata.json').read_text(encoding='utf-8'))
-            self.assertEqual(metadata['steps'], [
-                {'label': 'failure', 'arguments': ['-c', 'raise SystemExit(7)'], 'exit_code': 7},
-            ])
+            self.assertEqual(metadata['status'], 'failed')
+            self.assertEqual(len(metadata['steps']), 1)
+            step = metadata['steps'][0]
+            self.assertEqual(step['label'], 'failure')
+            self.assertEqual(step['arguments'], list(command))
+            self.assertEqual(step['command'], [sys.executable, *command])
+            self.assertEqual(step['exit_code'], 7)
+            self.assertGreaterEqual(step['duration_seconds'], 0.05)
+            self.assertGreaterEqual(metadata['duration_seconds'], step['duration_seconds'])
+
+    def test_targeted_metadata_records_scope_commands_fail_fast_and_logs(self):
+        plan, scope = build_plan_with_scope(
+            review_modules=(self.module, self.nested, self.module)
+        )
+        calls = []
+
+        def fake_run(command, cwd, environment, stdout, stderr):
+            calls.append(command)
+            return 5 if len(calls) == 3 else 0
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'evidence'
+            with patch.object(runner, 'run_command', side_effect=fake_run):
+                result = execute_plan(
+                    plan, dict(os.environ, AUTO_TEST_RUN_ID='test-run'), output, scope
+                )
+            self.assertEqual(result, 5)
+            metadata = json.loads((output / 'metadata.json').read_text(encoding='utf-8'))
+            self.assertEqual(metadata['status'], 'failed')
+            self.assertEqual(metadata['scope']['mode'], 'review')
+            self.assertEqual(metadata['scope']['selection'], 'targeted')
+            self.assertEqual(metadata['scope']['modules'], [self.module, self.nested])
+            self.assertIn('不能替代正式验收', metadata['scope']['note'])
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(len(metadata['steps']), 3)
+            self.assertEqual(
+                [step['label'] for step in metadata['steps']],
+                ['编译检查', '依赖核对', f'定向测试（{self.module}）'],
+            )
+            self.assertEqual(
+                [step['exit_code'] for step in metadata['steps']], [0, 0, 5]
+            )
+            for step in metadata['steps']:
+                self.assertEqual(step['command'][0], sys.executable)
+                self.assertEqual(step['command'][1:], step['arguments'])
+                self.assertGreaterEqual(step['duration_seconds'], 0)
+            self.assertTrue((output / 'stdout.log').is_file())
+            self.assertTrue((output / 'stderr.log').is_file())
 
 
 if __name__ == "__main__":

@@ -38,17 +38,26 @@ The runner resolves the interpreter from `.env`, puts the Conda runtime director
 
 | Change surface | Command | What runs |
 | --- | --- | --- |
-| Only `presentation/qt` (widgets, layout, theme, page interaction) and no DTO/port signature change | `tools/run_tests.py --layer ui` | `tests/ui` (pure presentation) + all repository gates, ~45 s |
-| `presentation` plus real wiring, 1–3 known affected modules in a staged refactor | `tools/run_tests.py --layer integration --integration-module tests.integration.test_main_window_flow` (repeat flag per module) | gates + UI + selected modules in separate processes |
+| Only `presentation/qt` (widgets, layout, theme, page interaction) and no DTO/port signature change | `tools/run_tests.py --layer ui` | `tests/ui` (pure presentation) + all repository gates |
+| `presentation` plus real wiring, 1–3 known affected modules in a staged refactor | `tools/run_tests.py --layer integration --integration-module tests.integration.test_main_window_flow` (repeat flag per module in one command) | gates + UI + selected modules in separate processes |
 | Broad wiring changes, wiring outside a staged refactor, or stage exit | `tools/run_tests.py --layer integration` | gates + UI + every integration module |
-| `application`, `domain`, `infrastructure`, `instrument`, `app`, `launcher.py`, `tools/` | `tools/run_tests.py` (full offline) | ~150 s |
+| `application`, `domain`, `infrastructure`, `instrument`, `app`, `launcher.py`, `tools/` | `tools/run_tests.py` (full offline) | compile/lock checks + root tests/gates + unit + simulation + UI + every integration module |
 | Dependencies, release, or anything before handing off | full suite + `launcher.py --check` + `launcher.py --validate-config` | — |
+
+Fixed durations in old notes are outdated; use the actual evidence logs.
+
+### Three test tiers and evidence boundaries
+
+1. **Development feedback (not acceptance):** `tools/run_tests.py --focus <MODULE>` (repeat `--focus` to pass several modules in one command). After the compile check and dependency lock check, each listed module runs in its own process (`-m unittest <MODULE> -v`). It adds no repository gates, no full UI, no default discovery, and no hardware. Only existing offline `tests.test_*`, `tests.ui.*`, `tests.integration.*` (including nested), `tests.unit.*`, and `tests.simulation.*` `test_*.py` modules are accepted. This is development feedback only and **cannot replace formal acceptance**.
+2. **Formal acceptance (existing scopes):** use the layered/full commands in the table above or `tools/run_tests.py --parallel`; stage exits still require the full named scope. Multiple modules are named in one invocation by repeating the relevant flag. Formal offline/parallel, UI, and integration scopes run repository gates; `unit`/`simulation` run only the static pre-check, while hardware, passthrough, `--focus`, and `--review` do not add repository gates.
+3. **Independent review:** `tools/run_tests.py --review <MODULE> --evidence <GROUP>` (repeat `--review` in one command). `--evidence` must be explicitly present and non-empty. It uses the same targeted plan as `--focus` and is also **not a substitute for formal acceptance**. Before reusing any result, manually check the same reviewed input snapshot (not merely equal `HEAD`), complete logs, command/environment, and actual results; evidence missing/contradictory, versions changed, or the gate itself changed requires rerunning the affected formal scope as required. Explicit double-runs and plan hard requirements still apply; never replace them with a targeted run.
 
 Rules:
 
 - For staged refactors record the changed call path, affected modules (or none), and the named full integration exit. If the same revision already passed the full offline suite, use its integrated coverage once. Keep required negative cases and independent review; verify complete matching gate logs per 公共规则 §六. For PG-05 start with `tools/pg05_ledger.py context <step>` and `docs/pg05/README.md`.
 - A pure UI task must **not** run the full suite; `tools/run_tests.py --layer ui` is the expected verification.
-- Every scope still runs the repository gates (`tests/test_architecture_dependencies.py`, `test_presentation_boundaries.py`, `test_exception_taxonomy.py`, `test_static_quality_gate.py`, `test_runtime_dependency_contract.py`); `--layer ui`/`integration` run them before their tests, and `tests/test_test_runner_contract.py` keeps that order.
+- Formal scopes include the repository gates (`tests/test_architecture_dependencies.py`, `test_presentation_boundaries.py`, `test_exception_taxonomy.py`, `test_static_quality_gate.py`, `test_runtime_dependency_contract.py`, `test_qml_release_gate.py`, `test_qt_widget_cleanup.py`) as described above; `--layer ui`/`--layer integration` run all of them before their tests, and `tests/test_test_runner_contract.py` keeps that order. `--focus`/`--review`, hardware, and passthrough runs intentionally do not add them.
+- `tools/run_tests.py --focus`/`--review` reject mixing with explicit `--layer` (including `offline`), `--integration-module`, `--parallel`/`--workers`, hardware configuration/confirmation, or passthrough arguments (CLI exit code 2 before any test runs).
 - `tests/ui` may import only `presentation`, `application` DTO/ports and Qt; importing `app`/`infrastructure`/hardware fails `test_presentation_boundaries`. Real-backend UI scenarios belong in `tests/integration`.
 - Qt 离屏用例结束时用 `tests.support.qt_cleanup.destroy_widgets` 销毁顶层控件；持有线程的 fixture 要先安全停机，不得强制删除拒绝关闭的窗口。`tests/test_qt_widget_cleanup.py` 对常见控件变量检查 `addCleanup(widget.close)` 写法，UI 用例另验证实际销毁行为。
 - **接线测试按模块隔离**：同进程运行多个接线模块曾触发 Windows 原生访问冲突。`tools/run_tests.py` 在默认、接线层和并行模式中都让 `tests/integration` 每个模块使用独立进程；新增模块自动纳入。此隔离不能证明原生崩溃的所有原因已消除。

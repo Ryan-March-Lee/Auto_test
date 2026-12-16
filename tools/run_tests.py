@@ -17,6 +17,13 @@
 # 表现层 + 真实后端接线
 & $env:AUTO_TEST_PYTHON tools/run_tests.py --layer integration
 
+# 开发定向（可重复 --focus；只反馈，不能替代正式验收）
+& $env:AUTO_TEST_PYTHON tools/run_tests.py --focus tests.ui.test_welcome_page
+
+# 独立复审定向（必须显式 --evidence）
+& $env:AUTO_TEST_PYTHON tools/run_tests.py --review tests.ui.test_welcome_page `
+    --evidence pg05/review
+
 # 全量并行（需要 requirements-test.txt 的 pytest-xdist）
 & $env:AUTO_TEST_PYTHON tools/run_tests.py --parallel
 
@@ -56,7 +63,7 @@ from infrastructure.runtime.runtime_contract import (  # noqa: E402  (需先补�
 
 EXIT_ENVIRONMENT_ERROR = 2
 REEXEC_MARKER = "AUTO_TEST_TEST_RUNNER_REEXEC"
-# 每个改动面都必须先通过的仓库门禁。
+# UI 和接线层显式运行；全量离线通过根目录测试覆盖。
 GATE_MODULES = (
     "tests.test_architecture_dependencies",
     "tests.test_presentation_boundaries",
@@ -86,6 +93,12 @@ PARALLEL_SERIAL_MODULES = (
 )
 MAX_PARALLEL_WORKERS = 4
 HARDWARE_DIRECTORY = "tests/hardware"
+TARGETED_CATEGORIES = ("ui", "integration", "unit", "simulation")
+TARGETED_SCOPE_NOTES = {
+    "focus": "定向运行仅用于开发反馈，不能替代正式验收",
+    "review": "定向运行仅用于独立复审，不能替代正式验收",
+}
+CUSTOM_SCOPE_NOTE = "手工或透传步骤，不声明正式验收范围"
 
 
 @dataclass(frozen=True)
@@ -127,8 +140,45 @@ def root_test_modules() -> tuple[str, ...]:
     )
 
 
+def _scope(
+    mode: str, selection: str, modules: Sequence[str] = (), note: str = ""
+) -> dict:
+    scope = {"mode": mode, "selection": selection, "modules": list(modules)}
+    if note:
+        scope["note"] = note
+    return scope
+
+
+def targeted_module_plan(selected: Sequence[str]) -> tuple[tuple[Step, ...], tuple[str, ...]]:
+    """验证并构造定向计划：每个模块独立进程，不附加门禁或全 UI。
+
+    只接受确实存在的 test_*.py 完整点分名；只查文件，不导入目标。
+    """
+    if not selected:
+        raise ValueError("--focus/--review 至少需要一个定向测试模块")
+    modules = tuple(dict.fromkeys(selected))
+    for module in modules:
+        if not isinstance(module, str) or not module:
+            raise ValueError("定向测试模块名不能为空")
+        parts = module.split(".")
+        if not all(part.isidentifier() for part in parts):
+            raise ValueError(f"无效的定向测试模块名: {module!r}（需为完整点分模块名）")
+        if len(parts) < 2 or parts[0] != "tests":
+            raise ValueError(f"定向测试模块须位于 tests 下: {module}")
+        if len(parts) > 2 and parts[1] not in TARGETED_CATEGORIES:
+            raise ValueError(f"不在支持的离线测试范围内: {module}")
+        if not parts[-1].startswith("test_"):
+            raise ValueError(f"定向模块必须是 test_*.py: {module}")
+        if not PROJECT_ROOT.joinpath(*parts).with_suffix(".py").is_file():
+            raise ValueError(f"未知定向测试模块: {module}")
+    steps = tuple(
+        Step(f"定向测试（{module}）", unit_arguments(module)) for module in modules
+    )
+    return steps, modules
+
+
 def integration_module_steps(selected: Sequence[str] = ()) -> tuple[Step, ...]:
-    """接线测试按模块分进程执行。
+    """接线测试按模块分进程执行，按文件顺序去重。
 
     同进程连续运行接线模块曾触发 Windows 原生访问冲突（``0xC0000005``）。
     独立进程隔离模块间的 Qt 状态，不把原生崩溃解释成测试通过。
@@ -160,42 +210,90 @@ def parallel_arguments(workers: int = 0) -> tuple[str, ...]:
     return tuple(arguments)
 
 
-def build_plan(
-    layer: str = "offline",
+def build_plan_with_scope(
+    layer: str | None = None,
     unittest_arguments: Sequence[str] = (),
     parallel: bool = False,
-    workers: int = 0,
+    workers: int | None = None,
     integration_modules: Sequence[str] = (),
-) -> tuple[Step, ...]:
-    """返回该改动面要顺序执行的步骤。"""
-    if integration_modules and (layer != "integration" or parallel or unittest_arguments):
-        raise ValueError("--integration-module 仅用于 --layer integration，不能与并行或透传参数混用")
-    steps = [
+    focus_modules: Sequence[str] = (),
+    review_modules: Sequence[str] = (),
+    hardware_options: bool = False,
+    passthrough: bool = False,
+) -> tuple[tuple[Step, ...], dict]:
+    """返回该改动面要顺序执行的步骤和实际范围元数据。
+
+    ``layer=None`` 表示默认全量离线；显式 ``layer="offline"`` 视为与定向模式混用。
+    定向模式先完成全部模块验证，再返回计划，不触发默认发现或硬件入口。
+    """
+    if focus_modules and review_modules:
+        raise ValueError("--focus 与 --review 不能同时使用")
+    base = [
         Step("编译检查", ("tools/compile_check.py", ".")),
         Step("依赖核对", ("tools/export_dependency_lock.py", "--check")),
     ]
+    if focus_modules or review_modules:
+        mode = "focus" if focus_modules else "review"
+        selected = focus_modules if mode == "focus" else review_modules
+        conflicts = []
+        if layer is not None:
+            conflicts.append("--layer")
+        if integration_modules:
+            conflicts.append("--integration-module")
+        if parallel:
+            conflicts.append("--parallel")
+        if workers is not None:
+            conflicts.append("--workers")
+        if hardware_options:
+            conflicts.append("硬件配置/确认")
+        if unittest_arguments or passthrough:
+            conflicts.append("透传参数")
+        if conflicts:
+            raise ValueError(f"--{mode} 不能与 {', '.join(conflicts)} 混用")
+        targeted_steps, modules = targeted_module_plan(selected)
+        return (
+            (*base, *targeted_steps),
+            _scope(mode, "targeted", modules, TARGETED_SCOPE_NOTES[mode]),
+        )
+    effective_layer = "offline" if layer is None else layer
+    if integration_modules and (
+        effective_layer != "integration" or parallel or unittest_arguments
+    ):
+        raise ValueError("--integration-module 仅用于 --layer integration，不能与并行或透传参数混用")
     if unittest_arguments:
         # 保留原脚本的透传形式：追加参数替代默认发现，仍先跑编译与依赖核对。
-        return (*steps, Step("自定义测试参数", tuple(unittest_arguments)))
-    if layer in ("unit", "simulation"):
+        plan = (*base, Step("自定义测试参数", tuple(unittest_arguments)))
+        return plan, _scope("custom", "custom", note=CUSTOM_SCOPE_NOTE)
+    steps = list(base)
+    if effective_layer in ("unit", "simulation"):
         steps.append(Step("静态质量门禁", unit_arguments(*STATIC_PRE_CHECK_MODULES)))
-    if layer in ("ui", "integration"):
+    if effective_layer in ("ui", "integration"):
         steps.append(Step("仓库门禁", unit_arguments(*GATE_MODULES)))
-    if layer == "unit":
+    if effective_layer == "unit":
         steps.append(Step("单元测试", discover_arguments("tests/unit")))
-    elif layer == "simulation":
+        scope = _scope("unit", "full")
+    elif effective_layer == "simulation":
         steps.append(Step("仿真测试", discover_arguments("tests/simulation")))
-    elif layer == "ui":
+        scope = _scope("simulation", "full")
+    elif effective_layer == "ui":
         steps.append(Step("表现层测试", discover_arguments("tests/ui", top_level=True)))
-    elif layer == "integration":
+        scope = _scope("ui", "full")
+    elif effective_layer == "integration":
         steps.append(Step("表现层测试", discover_arguments("tests/ui", top_level=True)))
         steps.extend(integration_module_steps(integration_modules))
-    elif layer == "hardware":
+        scope = (
+            _scope("integration", "subset", sorted(set(integration_modules)))
+            if integration_modules
+            else _scope("integration", "full")
+        )
+    elif effective_layer == "hardware":
         steps.append(Step("硬件冒烟", discover_arguments(HARDWARE_DIRECTORY)))
+        scope = _scope("hardware", "full")
     elif parallel:
-        steps.append(Step("并行离线测试", parallel_arguments(workers)))
+        steps.append(Step("并行离线测试", parallel_arguments(workers or 0)))
         steps.append(Step("串行补跑", unit_arguments(*PARALLEL_SERIAL_MODULES)))
         steps.extend(integration_module_steps())
+        scope = _scope("parallel", "full")
     else:
         steps.append(
             Step("全量离线测试（根目录模块）", unit_arguments(*root_test_modules()))
@@ -204,7 +302,34 @@ def build_plan(
         steps.append(Step("仿真测试", discover_arguments("tests/simulation")))
         steps.append(Step("表现层测试", discover_arguments("tests/ui", top_level=True)))
         steps.extend(integration_module_steps())
-    return tuple(steps)
+        scope = _scope("offline", "full")
+    return tuple(steps), scope
+
+
+def build_plan(
+    layer: str | None = None,
+    unittest_arguments: Sequence[str] = (),
+    parallel: bool = False,
+    workers: int | None = None,
+    integration_modules: Sequence[str] = (),
+    focus_modules: Sequence[str] = (),
+    review_modules: Sequence[str] = (),
+    hardware_options: bool = False,
+    passthrough: bool = False,
+) -> tuple[Step, ...]:
+    """返回该改动面要顺序执行的步骤。"""
+    plan, _ = build_plan_with_scope(
+        layer=layer,
+        unittest_arguments=unittest_arguments,
+        parallel=parallel,
+        workers=workers,
+        integration_modules=integration_modules,
+        focus_modules=focus_modules,
+        review_modules=review_modules,
+        hardware_options=hardware_options,
+        passthrough=passthrough,
+    )
+    return plan
 
 
 def conda_runtime_directories(prefix: Path) -> tuple[Path, ...]:
@@ -285,7 +410,10 @@ def hardware_environment(
 
 
 def execute_plan(
-    plan: Sequence[Step], environment: dict[str, str], output: Path | None
+    plan: Sequence[Step],
+    environment: dict[str, str],
+    output: Path | None,
+    scope: Mapping[str, object] | None = None,
 ) -> int:
     """Stream both child channels directly to fresh files, including on failed steps."""
     started = time.monotonic()
@@ -293,6 +421,9 @@ def execute_plan(
     metadata = {
         'run_id': environment['AUTO_TEST_RUN_ID'], 'python': sys.version,
         'executable': sys.executable, 'cwd': str(PROJECT_ROOT),
+        'scope': dict(scope) if scope is not None else _scope(
+            'custom', 'custom', note='未声明入口范围的自定义步骤计划'
+        ),
         'started_utc': datetime.now(timezone.utc).isoformat(), 'steps': steps,
     }
     with log_files(output) as (stdout, stderr):
@@ -303,10 +434,17 @@ def execute_plan(
             if output is not None:
                 print(heading, file=stdout, flush=True)
                 print(heading, file=stderr, flush=True)
+            step_started = time.monotonic()
             result = run_command(
                 [sys.executable, *step.arguments], PROJECT_ROOT, environment, stdout, stderr
             )
-            steps.append({'label': step.label, 'arguments': step.arguments, 'exit_code': result})
+            steps.append({
+                'label': step.label,
+                'command': [sys.executable, *step.arguments],
+                'arguments': step.arguments,
+                'exit_code': result,
+                'duration_seconds': time.monotonic() - step_started,
+            })
             if result != 0:
                 break
     if output is not None:
@@ -324,10 +462,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="按改动面运行测试（编译检查 + 依赖核对 + 分层测试）",
     )
-    parser.add_argument("--layer", choices=LAYERS, default="offline", help="改动面（默认 offline）")
+    parser.add_argument(
+        "--layer",
+        choices=LAYERS,
+        default=None,
+        help="改动面（默认 offline）",
+    )
+    parser.add_argument(
+        "--focus",
+        action="append",
+        default=[],
+        metavar="MODULE",
+        help=(
+            "开发定向：可重复传入完整离线测试模块名；只跑编译、依赖核对与所列模块"
+            "（不附加仓库门禁或全套 UI），仅用于开发反馈，不能替代正式验收"
+        ),
+    )
+    parser.add_argument(
+        "--review",
+        action="append",
+        default=[],
+        metavar="MODULE",
+        help=(
+            "独立复审定向：可重复传入完整离线测试模块名，必须同时显式 --evidence；"
+            "仅用于独立复审，不能替代正式验收"
+        ),
+    )
     parser.add_argument("--parallel", action="store_true", help="用 pytest-xdist 并行跑全量离线测试")
     parser.add_argument('--evidence', metavar='GROUP', help='将门禁输出保存到 artifacts/<组>/<唯一编号>/')
-    parser.add_argument("--workers", type=int, default=0, help="并行 worker 数（默认按 CPU，上限 4）")
+    parser.add_argument(
+        "--workers", type=int, default=None, help="并行 worker 数（默认按 CPU，上限 4）"
+    )
     parser.add_argument(
         "--integration-module",
         action="append",
@@ -344,11 +509,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "unittest_arguments",
         nargs=argparse.REMAINDER,
-        help="直接传给 unittest 的参数，例如 discover -s tests -v",
+        help="透传参数，实际用法：-- -m unittest ...（仍先跑编译与依赖核对）",
     )
     arguments = parser.parse_args(raw)
-    if arguments.unittest_arguments[:1] == ["--"]:
-        del arguments.unittest_arguments[0]
+    raw_remainder = list(arguments.unittest_arguments)
+    passthrough_requested = bool(raw_remainder)
+    if raw_remainder[:1] == ["--"]:
+        raw_remainder = raw_remainder[1:]
+    if arguments.review and not (
+        arguments.evidence is not None and arguments.evidence.strip()
+    ):
+        parser.error("--review 必须显式提供非空的 --evidence GROUP")
 
     supported, detail = python_version_supported()
     if not supported:
@@ -357,18 +528,24 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         output = evidence_path(arguments.evidence) if arguments.evidence is not None else None
-        plan = build_plan(
+        plan, scope = build_plan_with_scope(
             layer=arguments.layer,
-            unittest_arguments=arguments.unittest_arguments,
+            unittest_arguments=raw_remainder,
             parallel=arguments.parallel,
             workers=arguments.workers,
             integration_modules=arguments.integration_module,
+            focus_modules=arguments.focus,
+            review_modules=arguments.review,
+            hardware_options=(
+                arguments.config is not None or arguments.confirm_hardware_smoke
+            ),
+            passthrough=passthrough_requested,
         )
     except ValueError as error:
         parser.error(str(error))
 
     environment = dict(os.environ)
-    if arguments.layer == "hardware" and not arguments.unittest_arguments:
+    if arguments.layer == "hardware" and not raw_remainder:
         from hardware.smoke_gate import HardwareSmokeGateError
 
         try:
@@ -388,10 +565,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     if added_directories:
         print(f"Runtime PATH: 已前置 {added_directories} 个 conda 目录（无需预先 activate）")
 
+    print(f"实际范围: {scope['mode']} / {scope['selection']}")
+    if scope['selection'] == 'targeted':
+        print("定向模块: " + ", ".join(scope['modules']))
+    if scope.get('note'):
+        print(f"范围说明: {scope['note']}")
     if arguments.integration_module:
         print("本步受影响模块: " + ", ".join(dict.fromkeys(arguments.integration_module)))
         print("阶段出口运行完整接线层: tools/run_tests.py --layer integration")
-    return execute_plan(plan, environment, output)
+    return execute_plan(plan, environment, output, scope)
 
 
 if __name__ == "__main__":

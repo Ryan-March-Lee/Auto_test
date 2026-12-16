@@ -27,9 +27,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\.config\opencode\prom
 
 ## 选择门禁
 
-按实际修改选一次足够的范围。纯表现层无 DTO/端口改动用 `--layer ui`。真实接线按调用链选 1–3 个完整模块，逐个重复 `--integration-module`，包含全部 UI 和门禁；超过三个跑整层。边界不清、工具、启动器、后端或 DTO/端口改动用全量离线。保留计划的契约与失败路径、实际 Mock 路径、QML 发布与采集等专项判据。阶段出口运行无筛选 integration，H12 用全量覆盖。不要再单跑同版本已覆盖且有完整结果的通用门禁。
+按用途分三档，多模块在同一条命令里重复对应选项：
+
+1. **开发定向（仅反馈，不能替代正式验收）**：`--focus` 可重复传入完整离线测试模块名（仅存在的 `tests.test_*`、`tests.ui.*`、`tests.integration.*` 含嵌套、`tests.unit.*`、`tests.simulation.*` 的 `test_*.py`）。先跑编译检查与依赖核对，再逐模块独立进程运行；不附加仓库门禁、全 UI、默认发现或硬件。
+2. **正式验收（现有分层/全量不改）**：纯表现层无 DTO/端口改动用 `--layer ui`；真实接线按调用链选 1–3 个完整模块，逐个重复 `--integration-module`，包含全部 UI 和门禁，超过三个跑整层；边界不清、工具、启动器、后端或 DTO/端口改动用全量离线。保留计划的契约与失败路径、实际 Mock 路径、QML 发布与采集等专项判据。阶段出口运行无筛选 integration，H12 用全量覆盖。不要再单跑同版本已覆盖且有完整结果的通用门禁。
+3. **独立复审定向（不能替代正式验收）**：`--review` 可重复传入模块，必须显式指定非空 `--evidence GROUP`；与 `--focus` 共用同一套定向计划。复审先人工核对同一受审输入快照（实际受审内容，不能只以 HEAD 相同替代）、完整日志、命令/环境与实际结果；证据缺失或矛盾、版本变动、门禁自身变动时按要求补跑受影响正式范围。证据应由本次运行生成并显式双跑时照做，不得用定向结果替代计划硬要求或伪装成已复用的正式证据；控制台与 `metadata.json` 的 `scope` 标明实际模式与定向模块。
 
 ```powershell
+# 开发反馈：一次指定多个模块（重复 --focus）
+& $python tools/run_tests.py --focus tests.ui.test_welcome_page --focus tests.test_evidence_paths
+
+# 独立复审：必须显式给出证据组
+& $python tools/run_tests.py --review tests.ui.test_welcome_page --evidence pg05/F7/review
+
+# 正式接线子集：仍是门禁 + 全 UI + 所选模块
 & $python tools/run_tests.py --layer integration --integration-module tests.integration.test_cable_loss_wait_cancellation
 ```
 
@@ -42,7 +53,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\.config\opencode\prom
 | F8 功放恢复 | `test_amplifier_recovery_progress`，F 出口覆盖全层 |
 | H2 结果文件、工作台或向导宿主 | 按实际消费者选 `test_stage_result_file_selection`、`test_main_window_flow`、`test_quick_configuration_wizard` |
 
-F2 既有 `integration.log` 可按 runner 模块标题与后续 `Ran …` 对应，独立向导约 159 秒、主窗口约 54 秒；该日志没有第三个约 58 秒的接线模块。按实际发现的模块和覆盖范围选择，不按耗时排除。审查独立进行：核对受审文件摘要、命令、运行时、配置、完整原始输出与退出码。显式双跑、门禁本身变更、基线不符、异常跳过、证据缺失或矛盾时复跑。专项不变量和反证独立验证。
+F2 既有 `integration.log` 可按 runner 模块标题与后续 `Ran …` 对应，独立向导约 159 秒、主窗口约 54 秒；该日志没有第三个约 58 秒的接线模块。按实际发现的模块和覆盖范围选择，不按耗时排除。审查独立进行：先人工核对同一受审输入快照（不能只以 HEAD 相同替代）、受审文件摘要、命令、运行时与环境、配置、完整原始输出与退出码。显式双跑、门禁本身变更、版本/基线不符、异常跳过、证据缺失或矛盾时按要求复跑受影响正式范围；不得用 `--focus`/`--review` 定向结果替代这些正式要求。专项不变量和反证独立验证。
 
 ## 复跑证据
 

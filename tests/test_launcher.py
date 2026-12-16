@@ -356,6 +356,23 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(launcher.main(["--help"]), launcher.EXIT_SUCCESS)
         self.assertNotIn("--gui", output.getvalue())
 
+    def test_help_documents_the_widgets_rollback_entry(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(launcher.main(["--help"]), launcher.EXIT_SUCCESS)
+        help_text = output.getvalue()
+        self.assertIn("--widgets", help_text)
+        self.assertIn("回退", help_text)
+        self.assertIn("原 Widgets 混合窗口", help_text)
+        self.assertIn("--widgets", launcher.build_argument_parser().format_help())
+
+    def test_widgets_rollback_and_quick_preview_are_mutually_exclusive(self):
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                launcher.main(["--widgets", "--quick-preview"]),
+                2,
+            )
+
     def test_check_and_validate_config_are_mutually_exclusive(self):
         with redirect_stderr(io.StringIO()):
             self.assertEqual(launcher.main(["--check", "--validate-config"]), 2)

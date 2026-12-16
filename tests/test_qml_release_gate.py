@@ -152,8 +152,90 @@ sys.exit(exit_code)
 """
 
 
+# 让启动器以显式回退入口启动混合窗口的事件循环，通过定时器验证生产装配并正常关窗。
+_LOAD_WIDGETS_RELEASE = """
+import sys
+from pathlib import Path
+
+from PySide6 import QtWidgets
+from PySide6.QtCore import QTimer
+from PySide6.QtQuickWidgets import QQuickWidget
+
+release = Path(sys.argv.pop(1)).resolve()
+sys.path.insert(0, str(release))
+import launcher
+
+verified = False
+
+def verify_and_close():
+    global verified
+    app = QtWidgets.QApplication.instance()
+    windows = []
+    try:
+        from presentation.qt.main_window import MainWindow
+        windows = [
+            widget for widget in app.topLevelWidgets()
+            if isinstance(widget, MainWindow) and widget.isVisible()
+        ]
+        if len(windows) != 1:
+            raise RuntimeError(f'Expected one mixed production window, got: {windows}')
+        window = windows[0]
+        if not window.welcome_page.isVisible():
+            raise RuntimeError('Mixed release did not show the welcome page')
+        hosts = window.findChildren(QQuickWidget)
+        if not any(Path(host.source().toLocalFile()).name == 'TestConfigurationForm.qml' for host in hosts):
+            raise RuntimeError('TestConfigurationForm.qml was not mounted by the mixed release')
+        for host in hosts:
+            if host.status() != QQuickWidget.Status.Ready:
+                raise RuntimeError('\\n'.join(error.toString() for error in host.errors()))
+            if not Path(host.source().toLocalFile()).resolve().is_relative_to(release):
+                raise RuntimeError(f'QML loaded outside the release: {host.source().toString()}')
+        verified = True
+    finally:
+        if not windows:
+            app.exit(1)
+        elif not windows[0].close():
+            app.exit(1)
+        else:
+            app.quit()
+
+class ProbeApplication(QtWidgets.QApplication):
+    def __init__(self, args):
+        super().__init__(args)
+        QTimer.singleShot(0, verify_and_close)
+        QTimer.singleShot(15000, lambda: self.exit(1))
+
+QtWidgets.QApplication = ProbeApplication
+try:
+    exit_code = launcher.main()
+except SystemExit as error:
+    exit_code = int(error.code or 0)
+if exit_code == 0 and not verified:
+    raise RuntimeError('Mixed release exited before the window was verified')
+sys.exit(exit_code)
+"""
+
+
 def _qml_sources():
     return sorted(path.relative_to(ROOT) for path in (ROOT / QML_DIRECTORY).rglob("*.qml"))
+
+
+def _release_files(root, entries):
+    """按声明边界列出实际应进入隔离副本的文件，排除运行时字节码缓存。"""
+    files = []
+    for entry in entries:
+        source = root / entry
+        if source.is_dir():
+            files.extend(
+                path.relative_to(root).as_posix()
+                for path in source.rglob("*")
+                if path.is_file()
+                and "__pycache__" not in path.parts
+                and path.suffix != ".pyc"
+            )
+        elif source.is_file():
+            files.append(entry)
+    return sorted(set(files))
 
 
 def _qmllint() -> Path:
@@ -201,11 +283,19 @@ class QmlReleaseGateTests(unittest.TestCase):
             f"qmllint 检查失败:\n{completed.stdout}\n{completed.stderr}",
         )
 
+    def test_release_manifest_matches_the_declared_release_boundary(self):
+        manifest = build_manifest(ROOT)
+        missing = [entry for entry in RELEASE_FILES if not (ROOT / entry).exists()]
+        self.assertEqual(missing, [], f"发布清单声明的路径缺失: {missing}")
+        self.assertEqual(manifest["release_files"], list(RELEASE_FILES))
+
     def test_staged_release_loads_and_detects_missing_qml_with_source_location(self):
         with tempfile.TemporaryDirectory(prefix="pa-qml-release-") as directory:
             outside = Path(directory)
             release = outside / "release"
-            for entry in build_manifest(ROOT)["release_files"]:
+            manifest = build_manifest(ROOT)
+            self.assertEqual(manifest["release_files"], list(RELEASE_FILES))
+            for entry in manifest["release_files"]:
                 source, target = ROOT / entry, release / entry
                 if source.is_dir():
                     shutil.copytree(
@@ -215,6 +305,19 @@ class QmlReleaseGateTests(unittest.TestCase):
                 else:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(source, target)
+            expected = _release_files(ROOT, manifest["release_files"])
+            actual = sorted(
+                path.relative_to(release).as_posix()
+                for path in release.rglob("*")
+                if path.is_file()
+            )
+            self.assertEqual(
+                actual,
+                expected,
+                "发布隔离产物清单与 release_manifest.py 声明不一致："
+                f"缺少 {sorted(set(expected) - set(actual))}，"
+                f"多出 {sorted(set(actual) - set(expected))}",
+            )
 
             env = os.environ.copy()
             for name in ("QML_IMPORT_PATH", "QML2_IMPORT_PATH", "QT_PLUGIN_PATH",
@@ -246,6 +349,11 @@ class QmlReleaseGateTests(unittest.TestCase):
 
             quick_args = ("-c", _LOAD_QUICK_RELEASE, str(release), "--quick-preview")
             result = run(*quick_args)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotRegex(result.stderr, r"\.qml:\d+(?::\d+)?:")
+
+            widgets_args = ("-c", _LOAD_WIDGETS_RELEASE, str(release), "--widgets")
+            result = run(*widgets_args)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertNotRegex(result.stderr, r"\.qml:\d+(?::\d+)?:")
 

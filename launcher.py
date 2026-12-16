@@ -579,7 +579,7 @@ def show_help() -> None:
     rows = (
         (interpreter_command("launcher.py"), "启动原混合窗口（默认，保持原卡片与动效）"),
         (interpreter_command("launcher.py", "--quick-preview"), "试用独立 Qt Quick 窗口"),
-        (interpreter_command("launcher.py", "--widgets"), "显式启动原混合窗口（回退）"),
+        (interpreter_command("launcher.py", "--widgets"), "回退：显式启动原 Widgets 混合窗口"),
         (verification_commands()["launcher_check"], "检查 Python 和依赖包"),
         (verification_commands()["dependency_lock"], "核对依赖锁定清单与当前环境"),
         (verification_commands()["static_quality"], "静态质量门禁（异常写法、输出、旧入口导入）"),
@@ -606,6 +606,7 @@ def show_help() -> None:
     for command, description in rows:
         print(f"    {command.ljust(width)}   {description}")
     print("    上述运行命令可附加 --runs-root PATH 指定离线运行根目录")
+    print("    回退说明: 恢复原 Widgets 混合窗口时附加 --widgets")
     print()
     print("退出码:")
     for line in (
@@ -654,7 +655,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "--quick-preview", action="store_true", help="显式试用独立 Qt Quick 窗口"
     )
     command_group.add_argument(
-        "--widgets", action="store_true", help="显式启动原混合窗口（回退）"
+        "--widgets", action="store_true", help="回退：显式启动原 Widgets 混合窗口"
     )
     parser.add_argument("--runs-root", metavar="PATH", help="指定 runs 目录（离线归档或迁移目录）")
     parser.add_argument("--silent", action="store_true", help="隐藏常规启动输出")

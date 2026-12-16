@@ -824,7 +824,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### G4 切换前验证与回退记录
 
-- [ ] **G4** 完成。预计半天。
+- [x] **G4** 完成。预计半天。
 - **变更类别**为不可逆（默认入口切换前的回退演练）。
 - **修改范围**为执行记录中的切换前验收记录、`tests/test_launcher.py`、`tests/test_qml_release_gate.py`、`launcher.py` 的回退帮助文本。
 - **执行策略**为核对逐页签收，运行全量离线、锁定 QML 门禁、发布隔离加载、启动检查和配置校验，记录恢复 Widgets 默认入口的提交与操作。

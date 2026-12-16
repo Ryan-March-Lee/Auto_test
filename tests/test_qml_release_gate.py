@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import PySide6
@@ -327,59 +328,110 @@ class QmlReleaseGateTests(unittest.TestCase):
             env.update(QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software",
                        QML_DISABLE_DISK_CACHE="1", AUTO_TEST_PYTHON=sys.executable)
 
-            def run(*args):
-                return subprocess.run(
-                    [sys.executable, "-I", *args], cwd=outside, env=env,
-                    capture_output=True, encoding="utf-8", errors="replace", timeout=90,
-                )
+            def run_probe(label, args):
+                try:
+                    return subprocess.run(
+                        [sys.executable, "-I", "-B", *args], cwd=outside, env=env,
+                        capture_output=True, encoding="utf-8", errors="replace", timeout=90,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    error.add_note(f"发布探针: {label}")
+                    raise
 
-            for flag in ("--check", "--validate-config"):
-                # -I removes the script directory, so add only the staged project root.
-                result = run("-c", "import sys; sys.path.insert(0, sys.argv.pop(1)); "
-                             "import launcher; sys.exit(launcher.main())", str(release), flag)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            def run_batch(pool, probes):
+                # 先提交整批，再按声明顺序收齐结果；下一次修改发布副本必须等本批结束。
+                pending = [(label, pool.submit(run_probe, label, args)) for label, args in probes]
+                return [(label, future.result()) for label, future in pending]
 
-            icon_dir = ROOT / "presentation" / "qt" / "assets"
-            icons = sorted(path.relative_to(ROOT).as_posix() for path in icon_dir.glob("*.svg"))
-            self.assertTrue(icons, "发布目录应包含界面图标")
-            load_args = ("-c", _LOAD_RELEASE, str(release), "\n".join(icons))
-            sources = [source.as_posix() for source in _qml_sources()]
-            result = run(*load_args, *sources)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertNotRegex(result.stderr, r"\.qml:\d+(?::\d+)?:")
+            def assert_clean_success(label, result):
+                self.assertEqual(result.returncode, 0, f"{label}: {result.stdout}{result.stderr}")
+                self.assertNotRegex(result.stderr, r"\.qml:\d+(?::\d+)?:", label)
 
+            # -I removes the script directory, so add only the staged project root.
+            launcher_script = ("import sys; sys.path.insert(0, sys.argv.pop(1)); "
+                               "import launcher; sys.exit(launcher.main())")
             qml_args = ("-c", _LOAD_QML_RELEASE, str(release))
-            for entry_args in ((), ("--quick-preview",)):
-                result = run(*qml_args, *entry_args)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertNotRegex(result.stderr, r"\.qml:\d+(?::\d+)?:")
-
             widgets_args = ("-c", _LOAD_WIDGETS_RELEASE, str(release), "--widgets")
-            result = run(*widgets_args)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertNotRegex(result.stderr, r"\.qml:\d+(?::\d+)?:")
-
-            (release / QML_DIRECTORY / "MeasurementButton.qml").unlink()
-            broken = run(*load_args, (QML_DIRECTORY / "Welcome.qml").as_posix())
-            self.assertNotEqual(broken.returncode, 0, broken.stdout + broken.stderr)
-            self.assertRegex(broken.stderr, r"Welcome\.qml:\d+(?::\d+)?:.*MeasurementButton")
-
-            diagnostics = []
-            for entry_args in ((), ("--quick-preview",)):
-                broken = run(*qml_args, *entry_args)
-                self.assertEqual(broken.returncode, 6, broken.stdout + broken.stderr)
-                match = re.search(
-                    r"ConfigurationWindow\.qml:\d+(?::\d+)?:.*MeasurementButton",
-                    broken.stderr,
+            workers = min(3, os.cpu_count() or 1)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                # 先并发验证启动检查；此时仍是无 config.json 的隔离副本。
+                checks = run_batch(pool, [
+                    ("launcher --check", ("-c", launcher_script, str(release), "--check")),
+                    ("launcher --validate-config",
+                     ("-c", launcher_script, str(release), "--validate-config")),
+                ])
+                for label, result in checks:
+                    self.assertEqual(result.returncode, 0, f"{label}: {result.stdout}{result.stderr}")
+                self.assertFalse(
+                    (release / "config.json").exists(),
+                    "启动检查阶段不应生成 config.json",
                 )
-                self.assertIsNotNone(match, broken.stdout + broken.stderr)
-                diagnostics.append(match.group(0))
-            self.assertEqual(diagnostics[0], diagnostics[1])
 
-            (release / "presentation/qt/main_window.py").unlink()
-            broken_widgets = run("-c", _LOAD_WIDGETS_RELEASE, str(release), "--widgets")
-            self.assertEqual(broken_widgets.returncode, 6, broken_widgets.stdout + broken_widgets.stderr)
-            self.assertIn("GUI 启动失败: presentation/qt/main_window.py 文件不存在", broken_widgets.stderr)
+                icon_dir = ROOT / "presentation" / "qt" / "assets"
+                icons = sorted(path.relative_to(ROOT).as_posix() for path in icon_dir.glob("*.svg"))
+                self.assertTrue(icons, "发布目录应包含界面图标")
+                load_args = ("-c", _LOAD_RELEASE, str(release), "\n".join(icons))
+                sources = [source.as_posix() for source in _qml_sources()]
+                # 只让首个混合窗口生成配置，避免与 --widgets 并发写入。
+                result = run_probe("load_release", (*load_args, *sources))
+                assert_clean_success("load_release", result)
+                self.assertTrue(
+                    (release / "config.json").is_file(),
+                    "加载发布后应已生成 config.json",
+                )
+
+                results = run_batch(pool, [
+                    ("launcher default", qml_args),
+                    ("launcher --quick-preview", (*qml_args, "--quick-preview")),
+                    ("launcher --widgets", widgets_args),
+                ])
+                for label, result in results:
+                    assert_clean_success(label, result)
+
+                (release / QML_DIRECTORY / "MeasurementButton.qml").unlink()
+                broken = run_batch(pool, [
+                    ("missing MeasurementButton / load_release",
+                     (*load_args, (QML_DIRECTORY / "Welcome.qml").as_posix())),
+                    ("missing MeasurementButton / default", qml_args),
+                    ("missing MeasurementButton / --quick-preview",
+                     (*qml_args, "--quick-preview")),
+                ])
+                load_label, load_broken = broken[0]
+                self.assertNotEqual(
+                    load_broken.returncode, 0,
+                    f"{load_label}: {load_broken.stdout}{load_broken.stderr}",
+                )
+                self.assertRegex(
+                    load_broken.stderr,
+                    r"Welcome\.qml:\d+(?::\d+)?:.*MeasurementButton",
+                )
+
+                diagnostics = []
+                for label, broken_result in broken[1:]:
+                    self.assertEqual(
+                        broken_result.returncode, 6,
+                        f"{label}: {broken_result.stdout}{broken_result.stderr}",
+                    )
+                    match = re.search(
+                        r"ConfigurationWindow\.qml:\d+(?::\d+)?:.*MeasurementButton",
+                        broken_result.stderr,
+                    )
+                    self.assertIsNotNone(
+                        match, f"{label}: {broken_result.stdout}{broken_result.stderr}"
+                    )
+                    diagnostics.append(match.group(0))
+                self.assertEqual(diagnostics[0], diagnostics[1])
+
+                (release / "presentation/qt/main_window.py").unlink()
+                broken_widgets = run_probe("missing main_window.py / --widgets", widgets_args)
+                self.assertEqual(
+                    broken_widgets.returncode, 6,
+                    f"missing main_window.py / --widgets: {broken_widgets.stdout}{broken_widgets.stderr}",
+                )
+                self.assertIn(
+                    "GUI 启动失败: presentation/qt/main_window.py 文件不存在",
+                    broken_widgets.stderr,
+                )
 
 if __name__ == "__main__":
     unittest.main()

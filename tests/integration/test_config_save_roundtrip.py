@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 import unittest
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -17,19 +18,6 @@ from infrastructure.filesystem.paths import PathService
 from infrastructure.gui_data_service import JsonConfigurationAdapter
 from app.qt_composition import build_configuration_template_loader
 from tests.ui.test_gui_config_readers import _coordinator
-
-
-class _FileConfiguration:
-    """实现配置端口的 ``save``/``load``：读写同一个临时文件，不靠 ``getattr`` 猜能力。"""
-
-    def __init__(self, path):
-        self.path = path
-
-    def save(self, configuration):
-        self.path.write_text(json.dumps(configuration), encoding="utf-8")
-
-    def load(self):
-        return json.loads(self.path.read_text(encoding="utf-8"))
 
 
 def _editing_config(*, signal_source=None) -> dict:
@@ -113,7 +101,7 @@ class ConfigurationSaveRoundTripTests(unittest.TestCase):
             self.coordinator.config_path = path
 
             self.coordinator.gui_data_service = SimpleNamespace(
-                configuration=_FileConfiguration(path)
+                configuration=JsonConfigurationAdapter(path)
             )
             self.assertTrue(self.coordinator.save_configuration())
 
@@ -146,12 +134,21 @@ class ConfigurationSaveRoundTripTests(unittest.TestCase):
             self.coordinator.paths = PathService(Path(directory))
             self.coordinator.config_path = path
 
+            configuration = JsonConfigurationAdapter(path)
             self.coordinator.gui_data_service = SimpleNamespace(
-                configuration=_FileConfiguration(path)
+                configuration=configuration
             )
             self.assertTrue(self.coordinator.save_configuration())
 
-            saved = json.loads(path.read_text(encoding="utf-8"))
+            saved_bytes = path.read_bytes()
+            self.assertEqual(
+                sha256(saved_bytes).hexdigest(),
+                "7df1c61f74c447a56fc9605b893ff0a5b1445b127e716ae1085d4e18c71eaaa7",
+            )
+            loaded_document = configuration.load()
+            configuration.save(loaded_document)
+            self.assertEqual(path.read_bytes(), saved_bytes)
+            saved = json.loads(path.read_bytes().decode("utf-8"))
             loaded = ConfigurationRepository().load(path)
 
         self.assertTrue(loaded.valid, loaded.validation.errors)
@@ -168,6 +165,19 @@ class ConfigurationSaveRoundTripTests(unittest.TestCase):
         self.assertIsNone(loaded.configuration.test_plan.power_step)
         self.assertEqual(
             saved["test_plan"]["signal_source"]["power_scan_plans"], plans
+        )
+        print(
+            "G2_CONFIGURATION "
+            + json.dumps(
+                {
+                    "schema_version": loaded.configuration.test_plan.schema_version,
+                    "saved_sha256": sha256(saved_bytes).hexdigest(),
+                    "power_scan_plans": plans,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            ),
+            flush=True,
         )
 
 

@@ -1707,9 +1707,101 @@ class IndependentWizardTests(unittest.TestCase):
             workspace.picker.selectedFile(QUrl.fromLocalFile(str(path)))
         self.app.processEvents()
 
+    def test_driver_enabled_amplifier_rejects_skipped_mapping_stage(self):
+        with patch("presentation.qt.measurement_worker_factories.simulation_sleep_fn", return_value=lambda _seconds: None):
+            controller = self.enter_mock_measurement()
+            run = self.wizard.coordinator.prepared_run
+            self.assertTrue(run.configuration.test_plan.driver_enabled)
+
+            self.run_cable_loss(controller)
+            RunStageRecorder(run.run_repository, run.run_id).skip(
+                "driver_mapping", note="G2 反例：有驱放运行错误跳过驱动映射"
+            )
+            workspace = self.wizard.workspace
+            workspace.refresh_run_stage_statuses()
+            workspace.navigate("amplifier")
+
+            manifest = run.run_repository.load_manifest(run.run_id)
+            self.assertEqual(manifest.stages["driver_mapping"].status, StageStatus.SKIPPED)
+            self.assertEqual(manifest.stages["amplifier"].status, StageStatus.PENDING)
+            self.assertIsNotNone(workspace.amplifier_page.cable_loss_selection)
+            self.assertIsNone(workspace.amplifier_page.driver_mapping_selection)
+            self.assertIn("驱动映射", workspace.amplifier_page.start_block_reason())
+
+            with patch.object(controller, "start_amplifier", wraps=controller.start_amplifier) as start:
+                self.click("startCableLoss")
+                start.assert_not_called()
+            self.assertFalse(workspace.wiring.dialogOpen)
+            self.assertIn("驱动映射", workspace.status.text)
+
+    def test_amplifier_rejects_driver_mapping_changed_after_selection(self):
+        with patch("presentation.qt.measurement_worker_factories.simulation_sleep_fn", return_value=lambda _seconds: None):
+            controller = self.enter_mock_measurement()
+            coordinator = self.wizard.coordinator
+            run = coordinator.prepared_run
+            workspace = self.wizard.workspace
+            self.run_cable_loss(controller)
+
+            workspace.navigate("driver_mapping")
+            self.click("startCableLoss")
+            self.wait_for_wiring("驱动映射")
+            self.click("acceptWiring")
+            self.finish_measurement(controller)
+            selection = workspace.amplifier_page.driver_mapping_selection
+            self.assertIsNotNone(selection)
+            workspace.navigate("amplifier")
+
+            mapping_path = Path(selection.path)
+            original_bytes = mapping_path.read_bytes()
+            try:
+                mapping_path.write_bytes(original_bytes + b"\n")
+                self.click("startCableLoss")
+                self.wait_for_wiring("主功放")
+                with patch.object(controller, "start_amplifier", wraps=controller.start_amplifier) as start:
+                    self.click("acceptWiring")
+                    start.assert_called_once()
+                    command = start.call_args.args[0]
+                self.assertEqual(command.driver_mapping_path, Path(selection.path))
+                self.assertEqual(command.driver_mapping_digest, selection.digest)
+                self.assertTrue(
+                    wait_for_quick(
+                        lambda: not controller.is_busy
+                        and controller.state.status is MeasurementStatus.FAILED,
+                        timeout_ms=30000,
+                    ),
+                    workspace.status.text,
+                )
+                self.assertIn(
+                    "已被修改或替换",
+                    controller.state.view_state.error_text,
+                )
+                manifest = run.run_repository.load_manifest(run.run_id)
+                self.assertIs(manifest.stages["amplifier"].status, StageStatus.PENDING)
+                self.assertIsNone(manifest.stages["amplifier"].result)
+                self.assertIsNone(controller.current_worker)
+                print(
+                    "G2_DIGEST_REJECTION "
+                    + json.dumps(
+                        {
+                            "run_id": run.run_id,
+                            "amplifier_status": manifest.stages["amplifier"].status.value,
+                            "rejected": True,
+                        },
+                        sort_keys=True,
+                    ),
+                    flush=True,
+                )
+            finally:
+                mapping_path.write_bytes(original_bytes)
+
     def test_driver_and_amplifier_use_archived_calibrations_and_project_results(self):
         with patch("presentation.qt.measurement_worker_factories.simulation_sleep_fn", return_value=lambda _seconds: None):
             controller = self.enter_mock_measurement()
+            coordinator = self.wizard.coordinator
+            run = coordinator.prepared_run
+            self.assertTrue(coordinator.is_mock_mode())
+            self.assertTrue(run.configuration.test_plan.driver_enabled)
+            port = coordinator.instrument_ctrl
             workspace = self.wizard.workspace
             workspace.navigate("driver_mapping")
             self.assertEqual(workspace.stage, "driver_mapping")
@@ -1748,9 +1840,10 @@ class IndependentWizardTests(unittest.TestCase):
                                                  size_bytes=selected.digest.size_bytes)
                 self.assertIn(alternate.name, quick_control(self.window, "loadCableLoss").property("loadTip"))
                 amplifier.show_loaded_cable_loss(path=selected.path, filename=selected.filename,
-                                                 created_at=selected.created_at, sha256=selected.digest.sha256,
-                                                 size_bytes=selected.digest.size_bytes)
+                                                  created_at=selected.created_at, sha256=selected.digest.sha256,
+                                                  size_bytes=selected.digest.size_bytes)
                 workspace.navigate("driver_mapping")
+                corrupt.unlink(missing_ok=True)
             with patch.object(controller, "start_driver_mapping", wraps=controller.start_driver_mapping) as start:
                 self.click("startCableLoss")
                 self.wait_for_wiring("驱动映射")
@@ -1777,7 +1870,8 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertTrue(driver.result["browsing"])
             driver.followLatest()
             self.assertEqual(driver.result["current"], driver.result["frequencies"][-1])
-            self.assertEqual(amplifier.driver_mapping_selection.path, mapping.result_reference["archive_path"])
+            mapping_selection = amplifier.driver_mapping_selection
+            self.assertEqual(mapping_selection.path, mapping.result_reference["archive_path"])
             workspace.navigate("amplifier")
             live_bands = {}
 
@@ -1790,8 +1884,14 @@ class IndependentWizardTests(unittest.TestCase):
             controller.signals.data_update.connect(observe_live_band)
             self.click("startCableLoss")
             self.wait_for_wiring("主功放")
-            self.click("acceptWiring")
-            completed = self.finish_measurement(controller, timeout_ms=120000)
+            with patch.object(controller, "start_amplifier", wraps=controller.start_amplifier) as start:
+                self.click("acceptWiring")
+                completed = self.finish_measurement(controller, timeout_ms=120000)
+                command = start.call_args.args[0]
+                self.assertEqual(command.cable_loss_path, Path(amplifier.cable_loss_selection.path))
+                self.assertEqual(command.cable_loss_digest, amplifier.cable_loss_selection.digest)
+                self.assertEqual(command.driver_mapping_path, Path(mapping_selection.path))
+                self.assertEqual(command.driver_mapping_digest, mapping_selection.digest)
             controller.signals.data_update.disconnect(observe_live_band)
             self.assertEqual(len(amplifier.plot.figure.axes), 4)
             self.assertTrue(amplifier.result["rows"])
@@ -1812,11 +1912,33 @@ class IndependentWizardTests(unittest.TestCase):
                 self.assertEqual(amplifier.plot.target_bands(), compression_target_bands(
                     archived.small_signal_gain_db, archived.compression_type,
                 ))
-            coordinator = self.wizard.coordinator
-            run = coordinator.prepared_run
             manifest = run.run_repository.load_manifest(run.run_id)
-            for stage in ("cable_loss", "driver_mapping", "amplifier"):
+            stage_results = {
+                "cable_loss": cable,
+                "driver_mapping": mapping,
+                "amplifier": completed,
+            }
+            archive_root = Path(
+                coordinator.measurement_session.current_result_paths().test_results_dir
+            ).resolve()
+            archive_files = set()
+            stage_summary = {}
+            for stage, result in stage_results.items():
                 self.assertIs(manifest.stages[stage].status, StageStatus.COMPLETED)
+                self.assertEqual(result.run_id, run.run_id)
+                pointer = run.run_repository.read_run_json(
+                    run.run_id, manifest.stages[stage].result
+                )
+                self.assertEqual(pointer["measurement_id"], result.measurement_id)
+                archive_path = Path(result.result_reference["archive_path"]).resolve()
+                self.assertTrue(archive_path.is_relative_to(archive_root))
+                self.assertTrue(archive_path.is_file())
+                archive_files.add(archive_path)
+                stage_summary[stage] = {
+                    "status": manifest.stages[stage].status.value,
+                    "measurement_id": result.measurement_id,
+                    "archive_path": archive_path.relative_to(archive_root).as_posix(),
+                }
             workspace.navigate("visualization")
             view = workspace.history
             view.openPicker()
@@ -1845,6 +1967,14 @@ class IndependentWizardTests(unittest.TestCase):
             for image in images:
                 self.assertTrue((report_path.parent / image).read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
             archived_csv = archive.with_suffix(".csv")
+            archive_files.update((archived_csv.resolve(), report_path.resolve()))
+            archive_files.update((report_path.parent / image).resolve() for image in images)
+            actual_archive_files = {
+                path.resolve()
+                for path in archive_root.rglob("*")
+                if path.is_file()
+            }
+            self.assertEqual(actual_archive_files, archive_files)
             self.assertIn(f'href="{archived_csv.name}"', html)
             with archived_csv.open(encoding="utf-8-sig", newline="") as handle:
                 rows = list(csv.DictReader(handle))
@@ -1894,6 +2024,102 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertTrue(wait_for_quick(lambda: not self.window.isVisible()), self.wizard.message)
             self.assertIsNone(controller.current_worker)
             self.assertIsNone(coordinator.instrument_ctrl)
+            cleanup = {
+                "window_closed": not self.window.isVisible(),
+                "port_detached": coordinator.instrument_ctrl is None,
+                "simulation_port_closed": port.closed,
+                "no_unreleased_ports": not coordinator.has_unreleased_ports(),
+                "no_connection_worker": not coordinator.has_instrument_worker(),
+                "no_measurement_worker": controller.current_worker is None,
+                "no_discovery_worker": self.wizard.discovery.worker is None,
+                "history_closed": view._closed and not view.busy,
+                "history_worker_stopped": (
+                    view._runner._thread is None or not view._runner._thread.isRunning()
+                ),
+            }
+            self.assertTrue(all(cleanup.values()), cleanup)
+            calibration_inputs_path = run.run_directory / "inputs" / "calibration_inputs.json"
+            calibration_inputs_bytes = calibration_inputs_path.read_bytes()
+            calibration_inputs = json.loads(calibration_inputs_bytes.decode("utf-8"))
+            self.assertEqual(calibration_inputs["schema"], "pa_auto_test.calibration_inputs")
+            self.assertEqual(calibration_inputs["version"], 1)
+            self.assertEqual(calibration_inputs["run_id"], run.run_id)
+            expected_inputs = {
+                ("driver_power_mapping", "cable_loss"): cable,
+                ("amplifier", "cable_loss"): cable,
+                ("amplifier", "driver_mapping"): mapping,
+            }
+            actual_inputs = {
+                (entry["measurement_type"], entry["stage"]): entry
+                for entry in calibration_inputs["inputs"]
+            }
+            self.assertEqual(set(actual_inputs), set(expected_inputs))
+            for key, result in expected_inputs.items():
+                entry = actual_inputs[key]
+                source_path = Path(result.result_reference["archive_path"]).resolve()
+                self.assertEqual(Path(entry["path"]).resolve(), source_path)
+                self.assertEqual(entry["measurement_id"], result.measurement_id)
+                self.assertEqual(entry["source_run_id"], result.run_id)
+                self.assertEqual(entry["size_bytes"], source_path.stat().st_size)
+                self.assertEqual(entry["sha256"], sha256(source_path.read_bytes()).hexdigest())
+            self.assertEqual(
+                actual_inputs[("amplifier", "cable_loss")]["sha256"],
+                command.cable_loss_digest.sha256,
+            )
+            self.assertEqual(
+                actual_inputs[("amplifier", "driver_mapping")]["sha256"],
+                command.driver_mapping_digest.sha256,
+            )
+            registered_inputs = {item.path: item for item in manifest.inputs}
+            self.assertIn("inputs/calibration_inputs.json", registered_inputs)
+            self.assertEqual(
+                registered_inputs["inputs/calibration_inputs.json"].sha256,
+                sha256(calibration_inputs_bytes).hexdigest(),
+            )
+            self.assertEqual(
+                registered_inputs["inputs/calibration_inputs.json"].size_bytes,
+                len(calibration_inputs_bytes),
+            )
+            archive_manifest = {
+                "run_id": run.run_id,
+                "calibration_sources": {
+                    "cable_loss": {
+                        "path": Path(selected.path).resolve().relative_to(archive_root).as_posix(),
+                        "sha256": selected.digest.sha256,
+                    },
+                    "driver_mapping": {
+                        "path": Path(mapping_selection.path).resolve().relative_to(archive_root).as_posix(),
+                        "sha256": mapping_selection.digest.sha256,
+                    },
+                },
+                "stages": stage_summary,
+                "calibration_inputs": sorted(
+                    calibration_inputs["inputs"],
+                    key=lambda entry: (entry["measurement_type"], entry["stage"]),
+                ),
+                "artifacts": [
+                    {
+                        "path": path.relative_to(archive_root).as_posix(),
+                        "sha256": sha256(path.read_bytes()).hexdigest(),
+                    }
+                    for path in sorted(archive_files)
+                ],
+                "run_files": sorted(
+                    path.relative_to(run.run_directory).as_posix()
+                    for path in run.run_directory.rglob("*")
+                    if path.is_file()
+                ),
+                "run_file_hashes": [
+                    {
+                        "path": path.relative_to(run.run_directory).as_posix(),
+                        "sha256": sha256(path.read_bytes()).hexdigest(),
+                    }
+                    for path in sorted(run.run_directory.rglob("*"))
+                    if path.is_file()
+                ],
+                "cleanup": cleanup,
+            }
+            print("G2_ARCHIVE " + json.dumps(archive_manifest, ensure_ascii=False, sort_keys=True), flush=True)
 
     def test_no_driver_amplifier_asks_only_for_cable_loss(self):
         self.wizard.motionEnabled = False

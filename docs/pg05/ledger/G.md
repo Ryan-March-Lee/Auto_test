@@ -40,3 +40,14 @@
 - 剩余事项：无 G4 待办；阶段 G 出口仍待 G5、G6。
 - 验证缺口：发布探针使用 offscreen/软件 Qt，未覆盖真实桌面/GPU 与窗口管理器关闭确认；混合探针关窗拒绝分支仅静态核实；清单断言不能识别声明自身截断（后续修改发布边界时补独立源树必要文件清单断言）；`show_help()` 页脚当前无调用方，`--help` 输出由 argparse 提供；回退演练为隔离发布副本等价命令验证，未另做独立桌面手工会话。
 - 本步证据：[G4 执行证据](../../../artifacts/pg05/G4/execution/20261216T080327Z-5456a6cea327/record.md)（同目录 runner 日志与 `diff-utf8.txt`）；定向门禁/启动/配置日志 `artifacts/pg05/G4/review/20261216T081201Z-8aec7a63b04a/`、`artifacts/pg05/G4/execution/20261216T081201Z-3efbccbbd70b/`、`.../1d7982b812f2/`；快照 `artifacts/pg05/G4/snapshots/`；独立审查 [审查报告](../../../artifacts/pg05/G4/review/reviewer-20261216T082000Z/review-report.md) 与复跑 `20261216T081527Z-30bd4863a1d8/`、`.../5ce535ec35a3/`、`.../45dcddb437d3/`。
+
+### G5 · 独立提交默认入口切换
+- 状态：通过，非阻断。独立审查首次发现 QML 事件循环非零返回时缺少诊断；已补充统一标准错误输出与回归断言，修复后独立复审通过，未遗留 G5 阻断项。
+- 交付：默认入口切换候选（`launcher.py` 无参数默认启动独立 QML，`--quick-preview` 选择同一装配，`--widgets` 保留原 Widgets 混合窗口回退），并更新 `launch_qml.py`、入口测试、QML 发布门禁及三份 PG-05 文档；本步计划勾选、代码、测试与记录按入口切换单独提交，以提交历史定位。
+- 基线与受审版本：业务基线 `899edfc0c01a8ac9b7e2438f144821caf8bffdd5`，执行前工作树干净；提示词仓库 `138f378892400c788a19a67588a883164d8afbb5`，工作树干净。受审输入由 `artifacts/pg05/G5/snapshots/acceptance/snapshot-20261216T093536Z/snapshot.json` 固定，代码修复核验 `final-verify/verify-20261216T101041Z/` 报告无漂移；记录落盘后的工作树快照为 `post-record/snapshot-20261216T103212Z/snapshot.json`。
+- 影响与出口：`launcher.py` → `launch_gui()` → `presentation.qt.quick.configuration_window.run_application()`；`--widgets` 仍进入 `presentation.qt.main_window.main()`；`launch_qml.py` 转交默认启动器入口。受影响模块为启动器与 QML 发布门禁，无 DTO、端口或业务状态变化；整层出口 G6，批次 G-3。
+- 判据及反证：入口单测 `tests.test_launcher` 54 项通过；正式全量 runner 33 个阶段全部退出 0，耗时 456.547 s；QML 发布门禁同时验证无参数与 `--quick-preview` 的独立 QML 装配、`--widgets` 混合窗口回退、缺少 QML 组件的源位置诊断及 Widgets 缺件失败；QML 非零返回反证覆盖默认与显式入口，两者均输出 `GUI 启动失败: 独立 QML 窗口返回退出码 1` 并返回 6。`launcher.py --check` 与 `--validate-config` 均退出 0。
+- 台账变化：无新增、继承、解决或改派项。写入前 `context G5` 与全局 `stats --compact` 核对为 49/65、偏差 221（open 11、fixed 68、closed 142、escalated 0）、未分配 7；统计入口退出 2 的原因仍为既有未分配责任、D-217/D-218 重复历史行，均非 G5 责任，不改主台账。
+- 剩余事项：无 G5 待办；G6 观察期仍待执行，阶段 G 出口仍待 G6。
+- 验证缺口：发布加载使用 offscreen/软件 Qt，未覆盖真实桌面/GPU 和窗口管理器行为；实际使用观察、真实仪器场景及 Widgets 退役不属于本步，按 G6 处理。
+- 本步证据：入口单测 `artifacts/pg05/G5/execution/20261216T093331Z-f56b07196ada/`；正式全量 `artifacts/pg05/G5/full/20261216T093914Z-f8464c2b01f3/`；顺序独立复审 `artifacts/pg05/G5/review-rerun/20261216T095443Z-6f006ba28de6/`；启动检查 `artifacts/pg05/G5/execution/20261216T095900Z-af6002530c8b/` 与配置校验 `.../a438fee01117/`；代码快照核验 `artifacts/pg05/G5/snapshots/final-verify/verify-20261216T101041Z/`；记录落盘快照 `artifacts/pg05/G5/snapshots/post-record/snapshot-20261216T103212Z/`；修复增量复审报告 `artifacts/pg05/G5/review/20261216T094239Z-e3846673a74a/`。

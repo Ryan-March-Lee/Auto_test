@@ -29,7 +29,7 @@ def main() -> int:
 
     try:
         result = subprocess.run(
-            [str(interpreter), str(PROJECT_ROOT / "launcher.py"), "--quick-preview"],
+            [str(interpreter), str(PROJECT_ROOT / "launcher.py")],
             cwd=PROJECT_ROOT,
             check=False,
         )

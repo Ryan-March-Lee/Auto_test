@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import launcher
+import launch_qml
 
 
 CONFIG_FIXTURE = (
@@ -364,6 +365,8 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("--widgets", help_text)
         self.assertIn("回退", help_text)
         self.assertIn("原 Widgets 混合窗口", help_text)
+        self.assertIn("默认启动独立 Qt Quick 窗口", help_text)
+        self.assertIn("与默认入口相同", help_text)
         self.assertIn("--widgets", launcher.build_argument_parser().format_help())
 
     def test_widgets_rollback_and_quick_preview_are_mutually_exclusive(self):
@@ -429,6 +432,28 @@ class LauncherTests(unittest.TestCase):
             self.assertIn("ConfigurationWindow.qml:4:5", stderr.getvalue())
             mixed.main.assert_not_called()
 
+    def test_default_and_quick_preview_report_nonzero_qml_exit(self):
+        preview = types.ModuleType("presentation.qt.quick.configuration_window")
+        preview.run_application = Mock(return_value=1)
+        diagnostics = []
+        with patch.dict(sys.modules, {preview.__name__: preview}), patch.object(
+            launcher, "check_environment", return_value=True
+        ), patch.object(launcher, "check_packages", return_value={}), patch.object(
+            launcher, "check_dependency_lock"
+        ), patch.object(launcher, "setup_logging"):
+            for entry_args in ([], ["--quick-preview"]):
+                stderr = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                    self.assertEqual(
+                        launcher.main(["--silent", *entry_args]),
+                        launcher.EXIT_GUI_ERROR,
+                    )
+                diagnostics.append(stderr.getvalue())
+
+        self.assertEqual(diagnostics[0], diagnostics[1])
+        self.assertIn("GUI 启动失败: 独立 QML 窗口返回退出码 1", diagnostics[0])
+        self.assertEqual(preview.run_application.call_count, 2)
+
     def test_widgets_fallback_and_quick_preview_route_only_gui_commands(self):
         with (patch.object(launcher, "check_environment", return_value=True),
               patch.object(launcher, "check_packages", return_value={}),
@@ -436,7 +461,7 @@ class LauncherTests(unittest.TestCase):
               patch.object(launcher, "setup_logging"),
               patch.object(launcher, "launch_gui", return_value=True) as launch):
             for args, preview, widgets in (
-                ([], False, False),
+                ([], True, False),
                 (["--quick-preview"], True, False),
                 (["--widgets"], False, True),
             ):
@@ -451,6 +476,18 @@ class LauncherTests(unittest.TestCase):
                     self.assertEqual(launcher.main(["--widgets", *args]), 2)
             launch.assert_not_called()
 
+    def test_launch_qml_wrapper_uses_the_default_launcher_entry(self):
+        interpreter = Path(__file__).resolve()
+        with patch.object(launch_qml, "configured_python", return_value=interpreter), patch.object(
+            launch_qml.subprocess, "run", return_value=Mock(returncode=0)
+        ) as run:
+            self.assertEqual(launch_qml.main(), 0)
+        run.assert_called_once_with(
+            [str(interpreter), str(launch_qml.PROJECT_ROOT / "launcher.py")],
+            cwd=launch_qml.PROJECT_ROOT,
+            check=False,
+        )
+
     def test_widgets_fallback_starts_the_main_window_module(self):
         fake_gui = types.ModuleType("presentation.qt.main_window")
         fake_gui.main = Mock()
@@ -462,30 +499,32 @@ class LauncherTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.object(
             launcher, "PROJECT_ROOT", Path(directory)
         ):
-            output = io.StringIO()
-            with redirect_stdout(output):
+            error = io.StringIO()
+            with redirect_stderr(error):
                 self.assertFalse(launcher.launch_gui(widgets=True))
-        self.assertIn("GUI 启动失败: presentation/qt/main_window.py 文件不存在", output.getvalue())
+        self.assertIn("GUI 启动失败: presentation/qt/main_window.py 文件不存在", error.getvalue())
 
     def test_widgets_fallback_reports_start_failure(self):
         fake_gui = types.ModuleType("presentation.qt.main_window")
         fake_gui.main = Mock(side_effect=RuntimeError("boom"))
-        output = io.StringIO()
+        error = io.StringIO()
         with patch.dict(sys.modules, {"presentation.qt.main_window": fake_gui}), redirect_stdout(
-            output
-        ), redirect_stderr(io.StringIO()):
+            io.StringIO()
+        ), redirect_stderr(error):
             self.assertFalse(launcher.launch_gui(widgets=True))
-        self.assertIn("GUI 启动失败: boom", output.getvalue())
+        self.assertIn("GUI 启动失败: boom", error.getvalue())
 
     def test_gui_entry_keeps_silent_mode_quiet(self):
         fake_gui = types.ModuleType("presentation.qt.main_window")
         fake_gui.main = Mock(side_effect=RuntimeError("boom"))
         output = io.StringIO()
+        error = io.StringIO()
         with patch.dict(sys.modules, {"presentation.qt.main_window": fake_gui}), redirect_stdout(
             output
-        ), redirect_stderr(io.StringIO()):
+        ), redirect_stderr(error):
             self.assertFalse(launcher.launch_gui(silent=True, widgets=True))
         self.assertEqual(output.getvalue(), "")
+        self.assertIn("GUI 启动失败: boom", error.getvalue())
 
     def test_silent_config_error_is_written_to_standard_error(self):
         from domain.configuration.types import ConfigIssue

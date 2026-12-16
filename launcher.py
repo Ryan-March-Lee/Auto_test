@@ -531,13 +531,12 @@ def validate_default_config() -> int:
 def launch_gui(
     silent: bool = False, *, quick_preview: bool = False, widgets: bool = False
 ) -> bool:
-    """每次只装配一个前端；默认保留原混合窗口，QML 通过试用开关进入。"""
+    """装配选定的前端；命令行默认与试用入口都选择独立 QML。"""
     use_quick = quick_preview and not widgets
     use_widgets = not use_quick
     gui_file = PROJECT_ROOT / "presentation" / "qt" / "main_window.py"
     if use_widgets and not gui_file.exists():
-        if not silent:
-            print("GUI 启动失败: presentation/qt/main_window.py 文件不存在")
+        print("GUI 启动失败: presentation/qt/main_window.py 文件不存在", file=sys.stderr)
         return False
     if not silent:
         print("正在启动 GUI...")
@@ -549,12 +548,17 @@ def launch_gui(
             return True
         from presentation.qt.quick.configuration_window import run_application
 
-        return run_application([]) == 0
+        exit_code = run_application([])
+        if exit_code != 0:
+            print(
+                f"GUI 启动失败: 独立 QML 窗口返回退出码 {exit_code}",
+                file=sys.stderr,
+            )
+            return False
+        return True
     except Exception as error:
-        if use_quick:
-            print(f"独立 QML 窗口启动失败: {error}", file=sys.stderr)
-        elif not silent:
-            print(f"GUI 启动失败: {error}")
+        print(f"GUI 启动失败: {error}", file=sys.stderr)
+        if not silent:
             traceback.print_exc()
         return False
 
@@ -577,8 +581,8 @@ def show_installation_guide(packages: Dict[str, Dict[str, object]]) -> None:
 def show_help() -> None:
     """显示帮助信息。"""
     rows = (
-        (interpreter_command("launcher.py"), "启动原混合窗口（默认，保持原卡片与动效）"),
-        (interpreter_command("launcher.py", "--quick-preview"), "试用独立 Qt Quick 窗口"),
+        (interpreter_command("launcher.py"), "启动独立 Qt Quick 窗口（默认）"),
+        (interpreter_command("launcher.py", "--quick-preview"), "显式选择独立 Qt Quick 窗口（与默认入口相同）"),
         (interpreter_command("launcher.py", "--widgets"), "回退：显式启动原 Widgets 混合窗口"),
         (verification_commands()["launcher_check"], "检查 Python 和依赖包"),
         (verification_commands()["dependency_lock"], "核对依赖锁定清单与当前环境"),
@@ -622,7 +626,12 @@ def show_help() -> None:
 
 def build_argument_parser() -> argparse.ArgumentParser:
     """构造启动器参数解析器。"""
-    parser = argparse.ArgumentParser(description="PA 自动测试系统启动器")
+    parser = argparse.ArgumentParser(
+        description=(
+            "PA 自动测试系统启动器；无入口参数时默认启动独立 Qt Quick 窗口，"
+            "--quick-preview 选择同一入口，--widgets 显式回退到原混合窗口"
+        )
+    )
     command_group = parser.add_mutually_exclusive_group()
     command_group.add_argument("--check", "-c", action="store_true", help="检查 Python 和 GUI 依赖")
     command_group.add_argument("--validate-config", action="store_true", help="只读校验配置，不连接仪器")
@@ -652,7 +661,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "--operation-id", metavar="ID", help="与 --retry-terminal 连用，指定唯一目标操作"
     )
     command_group.add_argument(
-        "--quick-preview", action="store_true", help="显式试用独立 Qt Quick 窗口"
+        "--quick-preview", action="store_true", help="显式选择独立 Qt Quick 窗口（与默认入口相同）"
     )
     command_group.add_argument(
         "--widgets", action="store_true", help="回退：显式启动原 Widgets 混合窗口"
@@ -754,7 +763,7 @@ def main(argv: object = None) -> int:
                 print(f"日志初始化失败（忽略）: {logging_error}")
         return EXIT_SUCCESS if launch_gui(
             silent=silent_mode,
-            quick_preview=parsed.quick_preview,
+            quick_preview=parsed.quick_preview or not parsed.widgets,
             widgets=parsed.widgets,
         ) else EXIT_GUI_ERROR
     except KeyboardInterrupt:

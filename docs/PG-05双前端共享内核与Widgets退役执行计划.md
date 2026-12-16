@@ -838,7 +838,7 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 ### G5 独立提交默认入口切换
 
-- [ ] **G5** 完成。预计半天。
+- [x] **G5** 完成。预计半天。
 - **变更类别**为不可逆（默认入口）。
 - **修改范围**为 `launcher.py`、`launch_qml.py`、`tests/test_launcher.py`、`tests/test_qml_release_gate.py`、`launcher.py` 的帮助文字与三份 PG-05 相关文档的入口说明。
 - **执行策略**为默认启动独立 QML，`--widgets` 保留回退，`--quick-preview` 继续显式选择同一 QML 入口并更新帮助语义；入口切换单独提交。

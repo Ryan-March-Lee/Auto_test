@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -77,8 +78,8 @@ finally:
         raise RuntimeError('Production window refused to close')
 """
 
-# 让启动器以显式试用入口进入独立窗口的事件循环，通过定时器验证生产装配并正常关窗。
-_LOAD_QUICK_RELEASE = """
+# 让启动器以默认或显式 QML 入口进入事件循环，验证生产装配并正常关窗。
+_LOAD_QML_RELEASE = """
 import sys
 from pathlib import Path
 
@@ -347,10 +348,11 @@ class QmlReleaseGateTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertNotRegex(result.stderr, r"\.qml:\d+(?::\d+)?:")
 
-            quick_args = ("-c", _LOAD_QUICK_RELEASE, str(release), "--quick-preview")
-            result = run(*quick_args)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertNotRegex(result.stderr, r"\.qml:\d+(?::\d+)?:")
+            qml_args = ("-c", _LOAD_QML_RELEASE, str(release))
+            for entry_args in ((), ("--quick-preview",)):
+                result = run(*qml_args, *entry_args)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotRegex(result.stderr, r"\.qml:\d+(?::\d+)?:")
 
             widgets_args = ("-c", _LOAD_WIDGETS_RELEASE, str(release), "--widgets")
             result = run(*widgets_args)
@@ -362,9 +364,22 @@ class QmlReleaseGateTests(unittest.TestCase):
             self.assertNotEqual(broken.returncode, 0, broken.stdout + broken.stderr)
             self.assertRegex(broken.stderr, r"Welcome\.qml:\d+(?::\d+)?:.*MeasurementButton")
 
-            broken = run(*quick_args)
-            self.assertEqual(broken.returncode, 6, broken.stdout + broken.stderr)
-            self.assertRegex(broken.stderr, r"ConfigurationWindow\.qml:\d+(?::\d+)?:.*MeasurementButton")
+            diagnostics = []
+            for entry_args in ((), ("--quick-preview",)):
+                broken = run(*qml_args, *entry_args)
+                self.assertEqual(broken.returncode, 6, broken.stdout + broken.stderr)
+                match = re.search(
+                    r"ConfigurationWindow\.qml:\d+(?::\d+)?:.*MeasurementButton",
+                    broken.stderr,
+                )
+                self.assertIsNotNone(match, broken.stdout + broken.stderr)
+                diagnostics.append(match.group(0))
+            self.assertEqual(diagnostics[0], diagnostics[1])
+
+            (release / "presentation/qt/main_window.py").unlink()
+            broken_widgets = run("-c", _LOAD_WIDGETS_RELEASE, str(release), "--widgets")
+            self.assertEqual(broken_widgets.returncode, 6, broken_widgets.stdout + broken_widgets.stderr)
+            self.assertIn("GUI 启动失败: presentation/qt/main_window.py 文件不存在", broken_widgets.stderr)
 
 if __name__ == "__main__":
     unittest.main()

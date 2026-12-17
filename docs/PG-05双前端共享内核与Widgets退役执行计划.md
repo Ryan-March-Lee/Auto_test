@@ -4,6 +4,8 @@
 
 2026-12-15 起按[单步执行约定](pg05/README.md)执行。先用 `& $python tools/pg05_ledger.py context F5`（替换编号）取本步、阶段摘要与全局未结，核对全局 `stats --compact`。复选框补编号供统计，勾选状态不变。B1～F4 为历史记录。
 
+2026-12-17 H3 执行前边界修订：用户确认 H3 与 H11 的责任边界。H3～H5 先迁移并核验独立 QML/共享会话的行为覆盖，逐项登记仍由旧 `MainWindow`、`pages.py`、旧窗口测试或采集工具保留的消费者；因 H11 才负责混合装配、页面注册表和剩余宿主收口，H3～H5 不提前删除仍被这些消费者使用的页面。`CableLossPage`、`CableLossMonitor`、`_CableStatCell`、`_PendingWiring` 的实际删除与最终零引用验收改由 H11 承担。该修订不改变共享会话、结果投影、路径 1/2、取消/迟到确认及完整 Mock 路径的保持义务。
+
 2026-12-13 D7 执行前范围修订（落实执行记录 D-060）：D7「修改范围」补入 D0 基线 6 条违规边的源模块、其直接消费者与两个新增纯模块；仅扩大 D7 授权落点，不改步骤不变量、验收条件或依赖顺序。
 
 2026-12-12 审查修订：补充 AST 比对的定义映射完整性与内部导入处理规则；审查预算按语义定点、人工、机械批次复核、证据签收分别计数，H 批次由“定点”改登记为“机械复核”，自检与批次表统一为语义定点 8、人工 3、机械批次复核 5、证据签收 3。既有步骤、验收条件与阶段依赖不变。
@@ -872,7 +874,9 @@ if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interprete
 
 依赖 G6。对应原计划 I2～I5，并显式覆盖历史结果页。
 
-每批预计半天至一天。每批执行生产装配、动态工厂、测试和资源引用搜索，先将行为覆盖迁到共享内核或 QML 入口，再删除无调用方代码。使用内部测试工厂迁移既有覆盖时，在该批交付记录登记其用途，H11 完成删除。
+H3～H5 的页面族步骤分为“行为覆盖迁移与消费者收口”和“H11 最终删除”两段：前者必须证明独立 QML/共享会话已经覆盖同一用户行为，并逐项列出旧窗口消费者；后者在 `MainWindow`、`pages.py` 及其余混合宿主一并退役时删除页面文件、页面专属控件和旧窗口测试入口。页面族步骤不得为满足零引用而提前删除仍被后续页面族共用的旧窗口装配。
+
+每批预计半天至一天。每批执行生产装配、动态工厂、测试和资源引用搜索，先将行为覆盖迁到共享内核或 QML 入口，再登记旧装配仍需保留的消费者。H3～H5 的页面及其专属 Widgets 控件由 H11 在混合装配退役时统一删除；H11 按 H3～H10 清单执行最终零引用检查。使用内部测试工厂迁移既有覆盖时，在该批交付记录登记其用途，H11 完成删除。
 
 每批结束验证对应 QML 页面与完整 Mock 路径。纯视图删除使用 UI 范围，真实装配及完整路径使用 integration，入口、发布或跨层改动使用全量离线范围。测量三页、配置向导页可按页面族合并完整路径验证：族内每批仍跑对应 UI/integration，族末跑一次完整路径；最后一批与发布前不得省略全量验证。
 
@@ -912,30 +916,30 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 - **失败模式**为：为凑删除数量删掉仍被后续测试装配使用的宿主，测试被迫跳过；残留宿主没有最后调用方与删除步骤，H11/H12 无法收口。
 - **证据落点**为执行记录 H2 行、`artifacts/pg05/H2/<用途>/<运行编号>/`（零引用输出）及退役台账中的 H2 登记表。
 
-### H3 退役线损 Widgets 页面
+### H3 线损 Widgets 退役前行为覆盖与消费者收口
 
-- [ ] **H3** 完成。预计一天。依赖 H2。
+- [x] **H3** 完成。预计一天。依赖 H2。
 - **变更类别**为纯删除 / 退役。
-- **修改范围**为 `presentation/qt/cable_loss_page.py`、`presentation/qt/cable_loss_monitor.py`、`presentation/qt/pages.py`（线损页面工厂）、`tests/ui/test_cable_loss_page.py`、`tests/integration/test_main_window_flow.py`。
-- **执行策略**为迁移残留页面行为断言，解除注册和测试引用后删除 `CableLossPage`、`CableLossMonitor`、`_CableStatCell` 及页面专属接线宿主；共享线损会话、投影与接线图模型保持。
-- **技术决定**为旧测试按同一用户行为验证 QML 或共享会话，不缩小覆盖；页面删除后路径 1/2、取消、迟到确认与结果保留仍有用例。
+- **修改范围**为 `presentation/qt/cable_loss_page.py`、`presentation/qt/cable_loss_monitor.py`、`presentation/qt/pages.py`（线损页面工厂）、`tests/ui/test_cable_loss_page.py`、`tests/ui/test_cable_loss_monitor.py`、`tests/integration/test_main_window_flow.py`、`tests/integration/test_independent_configuration_wizard.py`、`tests/integration/test_cable_loss_wait_cancellation.py`。
+- **执行策略**为把线损页面的路径 1/2、取消、迟到确认、结果保留和完整 Mock 行为交给独立 QML/共享会话用例核验；随后对 `CableLossPage`、`CableLossMonitor`、`_CableStatCell`、`_PendingWiring` 及其生产、测试、工具引用逐项建账。仍由旧 `MainWindow`/`pages.py` 装配或为 H4/H5 提供内部回归的引用在本步保留并登记，H11 统一解除后再删除页面和页面专属控件。
+- **技术决定**为 `CableLossSession`、`CableLossResults`、`CableLossStats` 与共享接线图模型保持唯一共享实现；本步不把旧 Widgets 页面从仍在使用的 `MainWindow` 注册表中强行拔除，也不删除旧测试来制造零引用。Quick 的 `cable_loss_page` 会话属性、通用 `stage_result_loading` 路由及 `CableLossPageResultState` 均属共享路径，不作为旧 Widgets 页面的残留引用。路径 1/2、取消、迟到确认、结果保留和完整 Mock 的 QML 覆盖是本步的行为证据，旧页面删除与全仓零引用是 H11 的收口判据。
 - **审查判据**为以下任一条不成立即判本步失败。
-  - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_main_window_flow --integration-module tests.integration.test_cable_loss_wait_cancellation` 含 `test_cable_loss_page` 通过。
-  - 零引用判定：`cable_loss_page`、`CableLossPage`、`CableLossMonitor` 的零引用命令输出为空。
-  - 清单核对：路径 1/2、取消、迟到确认、结果保留和完整 Mock 路径逐项通过；台账 H3 行更新。
-- **失败模式**为：仍有动态工厂或测试引用就删除；迁移断言只删旧断言而未补 QML 行为覆盖。
-- **证据落点**为执行记录 H3 行、`artifacts/pg05/H3/<用途>/<运行编号>/`（零引用输出）及退役台账 H3 行。
+  - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_main_window_flow --integration-module tests.integration.test_cable_loss_wait_cancellation --integration-module tests.integration.test_independent_configuration_wizard` 通过；保留的旧窗口消费者与独立 QML 消费者均实际执行。
+  - 引用清单判定：`git grep -n -E 'CableLossPage|CableLossMonitor|_CableStatCell|_PendingWiring|cable_loss_page|cable_loss_monitor' -- presentation tests tools launcher.py release_manifest.py` 的每一行输出均归类为“共享实现”“H3 保留回归”或“H11 最终删除”；不得有未登记的动态工厂、注册、测试或工具引用。H3 不要求在 H11 前伪造零输出。
+  - 清单核对：独立 QML/共享会话的路径 1/2、取消、迟到确认、结果保留和完整 Mock 用例逐项通过；`CableLossStats`/`CableLossResults` 的共享所有权保留；台账 H3 行更新。
+- **失败模式**为：为满足零引用提前破坏 `MainWindow` 或 H4/H5 的旧窗口回归；只删除 Widgets 断言而未补 QML 行为覆盖；旧页面或监控控件出现未登记消费者。
+- **证据落点**为执行记录 H3 行、`artifacts/pg05/H3/<用途>/<运行编号>/`（正式门禁、消费者清单与快照）及退役台账 H3 行；最终零引用证据由 H11 追加。
 
 ### H4 退役驱动映射 Widgets 页面
 
 - [ ] **H4** 完成。预计一天。依赖 H3。
 - **变更类别**为纯删除 / 退役。
 - **修改范围**为 `presentation/qt/driver_mapping_page.py`、`presentation/qt/pages.py`（驱动映射页面工厂）、`tests/ui/test_driver_mapping_page.py`、`tests/integration/test_main_window_flow.py`。
-- **执行策略**为迁移校准加载、启动及浏览断言后删除 Widgets 页面，清理该页独占资源。
-- **技术决定**为存量输入兼容继续由共享投影覆盖，页面删除后仍有对应回归用例；共享校准选择与结果归一化保持。
+- **执行策略**为迁移校准加载、启动及浏览断言到独立 QML/共享会话，逐项登记旧 `MainWindow` 注册表和内部回归消费者；H11 解除混合装配后删除 Widgets 页面与该页独占资源。
+- **技术决定**为存量输入兼容继续由共享投影覆盖，H4 保留仍服务 H5 的旧窗口回归入口；共享校准选择与结果归一化保持，最终零引用由 H11 验收。
 - **审查判据**为以下任一条不成立即判本步失败。
   - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_main_window_flow` 含 `test_driver_mapping_page` 通过。
-  - 零引用判定：`driver_mapping_page`、`DriverMappingPage` 的零引用命令输出为空。
+  - 零引用判定：`driver_mapping_page`、`DriverMappingPage` 的固定命中逐行归类，无未登记消费者；H11 完成旧装配后再核对零输出。
   - 清单核对：驱动映射及有驱放完整 Mock 路径通过；台账 H4 行更新。
 - **失败模式**为：页面独占资源未清理；存量输入兼容用例随页面一起删除。
 - **证据落点**为执行记录 H4 行、`artifacts/pg05/H4/<用途>/<运行编号>/`（零引用输出）及退役台账 H4 行。
@@ -945,11 +949,11 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 - [ ] **H5** 完成。预计一天。依赖 H4。
 - **变更类别**为纯删除 / 退役。
 - **修改范围**为 `presentation/qt/amplifier_page.py`、`presentation/qt/pages.py`（功放页面工厂）、`presentation/qt/quick/measurement_controls.py`（`QuickMeasurementControls`/`_QuickActionProxy`，最后调用方清零后删除）、`tests/ui/test_amplifier_page.py`。
-- **执行策略**为迁移模式、恢复进度及终态测试，删除页面和其最后使用的专属读数控件。
-- **技术决定**为保留共享会话和 `RecoveryProgressWindow`，关窗等待及失败重试覆盖延续到独立窗口；恢复窗口生命周期用例不得随页面删除。
+- **执行策略**为迁移模式、恢复进度及终态测试到独立 QML/共享会话，登记旧 `MainWindow` 装配与内部回归消费者；H11 解除混合装配后删除页面和其最后使用的专属读数控件。
+- **技术决定**为保留共享会话和 `RecoveryProgressWindow`，关窗等待及失败重试覆盖延续到独立窗口；恢复窗口生命周期用例不得随页面删除，最终零引用由 H11 验收。
 - **审查判据**为以下任一条不成立即判本步失败。
   - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_amplifier_recovery_progress --integration-module tests.integration.test_main_window_flow` 含 `test_amplifier_page` 通过。
-  - 零引用判定：`amplifier_page`、`AmplifierPage`、`QuickMeasurementControls` 的零引用命令输出为空。
+  - 零引用判定：`amplifier_page`、`AmplifierPage`、`QuickMeasurementControls` 的固定命中逐行归类，无未登记消费者；H11 完成旧装配后再核对零输出。
   - 清单核对：两模式、停止、恢复及完整 Mock 路径通过；台账 H5 行更新。
 - **失败模式**为：恢复窗口用例随页面删除，关窗等待失去覆盖；专属读数控件仍有调用方。
 - **证据落点**为执行记录 H5 行、`artifacts/pg05/H5/<用途>/<运行编号>/`（零引用输出）及退役台账 H5 行。
@@ -1056,14 +1060,14 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 - [ ] **H11** 完成。预计一天。依赖 H2～H10。
 - **变更类别**为纯删除 / 退役。
-- **修改范围**为 `presentation/qt/main_window.py`、`presentation/qt/pages.py`、`presentation/qt/quick/host.py`、`presentation/qt/measurement_workspace.py`、`presentation/qt/workspace_binding.py`、`presentation/qt/status_panel.py`、`presentation/qt/quick/status_line.py`、`presentation/qt/quick/measurement_controls.py`、`presentation/qt/quick/snapshot.py`、`presentation/qt/connection_dialog.py`、`presentation/qt/configuration_snapshot_actions.py`、`tests/ui/test_main_window.py`、`tests/integration/test_main_window_flow.py`、`tools/capture_qml_widget_baseline.py`、`tools/capture_discovery_interaction.py`、`tools/capture_welcome_interaction.py`、`tools/qml_widget_parity.py`、`tools/launch_stage_four_display_acceptance.py`。
-- **执行策略**为确认 D6 的公共绑定迁移已完成，删除旧窗口 `MainWindow`、`build_application` 的混合装配、`pages.py` 注册工厂、`QuickHost`、`MeasurementWorkspace`、`WorkspaceBinding`、`StatusPanel`/`StatusSlot`、`ConnectionDialog`、`ConfigurationSnapshotActions`，逐项清理 H2 登记的最后引用、D2d～D2f 拆出的状态行/测量控制/快照宿主及退役期间的内部测试工厂；历史基准采集工具按归档版本复现或更新为当前 QML 采集。
+- **修改范围**为 `presentation/qt/main_window.py`、`presentation/qt/pages.py`、`presentation/qt/cable_loss_page.py`、`presentation/qt/cable_loss_monitor.py`、`presentation/qt/cable_loss_stats.py`、`presentation/qt/theme.py`、`presentation/qt/quick/host.py`、`presentation/qt/measurement_workspace.py`、`presentation/qt/workspace_binding.py`、`presentation/qt/status_panel.py`、`presentation/qt/quick/status_line.py`、`presentation/qt/quick/measurement_controls.py`、`presentation/qt/quick/snapshot.py`、`presentation/qt/connection_dialog.py`、`presentation/qt/configuration_snapshot_actions.py`、`tests/ui/test_main_window.py`、`tests/ui/test_cable_loss_page.py`、`tests/ui/test_cable_loss_monitor.py`、`tests/ui/test_archival_display.py`、`tests/ui/test_measurement_left_panel_width.py`、`tests/ui/test_measurement_controls.py`、`tests/ui/test_measurement_start_facade.py`、`tests/ui/test_calibration_selection.py`、`tests/ui/test_measurement_page_session.py`、`tests/ui/test_measurement_session_adapter.py`、`tests/ui/test_workspace_binding.py`、`tests/test_architecture_dependencies.py`、`tests/test_presentation_boundaries.py`、`tests/integration/test_main_window_flow.py`、`tests/integration/test_simulated_run_lifecycle.py`、`tests/integration/test_quick_configuration_wizard.py`、`tests/integration/test_history_window_shutdown.py`、`tools/demo_video_capture.py`、`tools/capture_qml_widget_baseline.py`、`tools/capture_measurement_parity.py`、`tools/capture_discovery_interaction.py`、`tools/capture_welcome_interaction.py`、`tools/qml_widget_parity.py`、`tools/launch_stage_four_display_acceptance.py`。
+- **执行策略**为确认 D6 的公共绑定迁移已完成，删除旧窗口 `MainWindow`、`build_application` 的混合装配、`pages.py` 注册工厂、H3～H5 登记的线损/驱动映射/功放旧页面与页面专属控件、`QuickHost`、`MeasurementWorkspace`、`WorkspaceBinding`、`StatusPanel`/`StatusSlot`、`ConnectionDialog`、`ConfigurationSnapshotActions`，逐项清理 H2 登记的最后引用、D2d～D2f 拆出的状态行/测量控制/快照宿主及退役期间的内部测试工厂；H3～H5 的消费者清单是本步删除和零引用验收的输入，不得跳过或重算。旧窗口专属 UI/集成用例按 H3～H5 已验证的行为覆盖迁入独立 QML/共享会话测试后再删除；同时移除线损监控台专属样式与 Widgets 截图采集路径，保留 `CableLossStats`、`CableLossResults`、`CableLossSession`、接线图模型及其共享行为测试。架构登记、页面路径静态契约和模块闭包断言在同一步改为检查剩余实现；历史基准采集工具按归档版本复现或更新为当前 QML 采集。
 - **技术决定**为现有控制器绑定的断连、弱引用和关闭协议延续到 `controller_binding.py`；Agg 图表、适配器、资源注册及报表继续由 QML 装配使用；`main_window.py` 不再保留可被生产入口误加载的混合装配。
 - **审查判据**为以下任一条不成立即判本步失败。
   - 命令判定：`& $python tools/run_tests.py` 全量通过；`& $python launcher.py --check` 退出码为 0。
-  - 零引用判定：`MainWindow`、`QuickHost`、`MeasurementWorkspace`、`WorkspaceBinding`、`ConfigurationSnapshotActions`、`QuickStageRail`、`WorkspaceStatusBadge`、`StageResultPicker`、`_SnapshotDialog`、`SnapshotPicker`、`request_name`、`quick.status_line.StatusPanel` 及 H2 登记表全部符号的零引用命令输出为空；`pages.py` 的 Widgets 注册工厂无残留。
+  - 零引用判定：`MainWindow`、`QuickHost`、`MeasurementWorkspace`、`WorkspaceBinding`、`ConfigurationSnapshotActions`、`QuickStageRail`、`WorkspaceStatusBadge`、`StageResultPicker`、`_SnapshotDialog`、`SnapshotPicker`、`request_name`、`quick.status_line.StatusPanel`、`CableLossPage`、`CableLossMonitor`、`_CableStatCell`、`_PendingWiring` 及 H2/H3～H10 退役台账全部符号的零引用命令输出为空；`pages.py` 的 Widgets 注册工厂无残留。
   - 清单核对：H2 登记的最后引用逐项清零；内部测试工厂用途与删除记录完整；基线采集工具可执行且使用 QML 生产入口或归档版本。
-- **失败模式**为：旧装配仍有间接引用；`QuickHost` 被 QML 注册类型间接使用；采集工具未迁移，H12 无法收口。
+- **失败模式**为：旧装配或旧测量页面仍有间接引用；迁移测试只删除旧窗口断言而未保留 H3～H5 行为覆盖；`QuickHost` 被 QML 注册类型间接使用；采集工具未迁移，H12 无法收口。
 - **证据落点**为执行记录 H11 行、`artifacts/pg05/H11/<用途>/<运行编号>/`（零引用输出）及退役台账 H11 行。
 
 ### H12 最终边界、资源与兼容性收口
@@ -1144,7 +1148,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 | `QuickMeasurementControls`、`_QuickActionProxy` | 三个 Widgets 测量页（最后为功放页） | H5 | `artifacts/pg05/H5/zero-ref.txt` |
 | `_SnapshotDialog`、`SnapshotPicker`、`request_name` | `presentation/qt/configuration_snapshot_actions.py` | H11 | `artifacts/pg05/H11/zero-ref.txt` |
 | `quick.status_line.StatusPanel`、`_StatusProxy` | `presentation/qt/status_panel.py` | H11 | `artifacts/pg05/H11/zero-ref.txt` |
-| `CableLossPage`、`CableLossMonitor`、`_CableStatCell`、`_PendingWiring` | 线损 Widgets 页与旧窗口测试 | H3 | `artifacts/pg05/H3/zero-ref.txt` |
+| `CableLossPage`、`CableLossMonitor`、`_CableStatCell`、`_PendingWiring` | H3～H5 期间的 `MainWindow`/`pages.py` 装配、旧窗口测试与采集工具；独立 QML 使用共享会话 | H11（H3 消费者清单） | `artifacts/pg05/H11/zero-ref.txt` |
 | `DriverMappingPage` | 驱动映射 Widgets 页与旧窗口测试 | H4 | `artifacts/pg05/H4/zero-ref.txt` |
 | `AmplifierPage` | 功放 Widgets 页与旧窗口测试 | H5 | `artifacts/pg05/H5/zero-ref.txt` |
 | `VisualizationPage`、`HistoryResultDialog` | 历史 Widgets 页与旧窗口测试 | H6 | `artifacts/pg05/H6/zero-ref.txt` |
@@ -1172,10 +1176,10 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 ## 计划自检
 
 1. **步骤字段完整**：本计划共 65 个步骤（B 9、C 3、D 14、E 11、F 8、G 6、H 14）；抽查 B1、C2、D0、E1、F1、G5、H3，每个步骤均含变更类别、修改范围、执行策略、技术决定、审查判据、失败模式六项字段，变更类别取值均在枚举内。
-2. **判据可执行**：每步至少一条命令判定；纯搬移另有 AST 等价或固定 DPR 渲染哈希比对；退役步骤另有零引用命令与台账；视觉步骤另有证据目录与关键矩形/关键帧比对。抽查 B1（AST + 子进程闭包）、D0（门禁负例注入）、H3（零引用命令 + 台账）均可在执行时直接运行。
+2. **判据可执行**：每步至少一条命令判定；纯搬移另有 AST 等价或固定 DPR 渲染哈希比对；退役步骤另有零引用命令与台账；视觉步骤另有证据目录与关键矩形/关键帧比对。抽查 B1（AST + 子进程闭包）、D0（门禁负例注入）、H3（固定引用扫描 + 逐行分类台账）均可在执行时直接运行。
 3. **审查预算**：与审查批次表逐项一致，分别统计——语义定点 8 个（C-2、D-0、D-4、E-1、E-2、E-3、E-4、G-1）；人工 3 个（G-4、G-5、G-6）；机械批次复核 5 个（H-1～H-5）；证据签收 3 个（F-1～F-3）。H 批次使用零引用命令、资源对称清单与台账逐行核对，不混入语义定点预算；高风险集中在 H3～H10 的删除残留，由各批零引用与资源对称判据覆盖。语义定点与人工均在默认预算内，无隐藏超额项。
 4. **阶段出口可判定**：阶段 B～H 均写明出口判据（测试/门禁/闭包/证据/零引用），不存在「进度过半即进入下一阶段」的表述。
-5. **删除与再导出可追溯**：H1、H3～H12 每个删除步骤在退役台账中至少一行；H2 是退役核对步骤，不承诺具体删除，零调用方宿主由 H2 删除时补台账行，否则其最后调用方与删除步骤已登记在台账。每个再导出在「再导出登记」中列调用方与移除步骤；B1 新增的临时再导出已按 D-001、D-003 登记，并在本计划补入台账。
+5. **删除与再导出可追溯**：H1 与 H11～H12 负责实际删除；H2～H10 的页面族步骤负责零引用前的消费者清单、行为迁移与删除责任登记，且每个 H3～H10 符号族在退役台账中有唯一最终删除步骤。H2 是退役核对步骤，不承诺具体删除，零调用方宿主由 H2 删除时补台账行，否则其最后调用方与删除步骤已登记在台账。每个再导出在「再导出登记」中列调用方与移除步骤；B1 新增的临时再导出已按 D-001、D-003 登记，并在本计划补入台账。
 6. **依赖无环**：串行边为 A→B→C→D→E→F→G→H；阶段内 B5→B6→B7、D4→D5、E1→E2→E3→E4、E5/E6/E7→E8/E9→E10→E11、H1→H2→H3→H4→H5→H6→H7→H8a→H8b→H9a→H9b→H10→H11→H12；并行组之间无相互前置，依赖图无环。
 7. **无未支撑符号**：文中的代码符号、文件与测试名来自当前源码与既有文档；新增模块/测试文件名是预定落点，执行时若已有等价模块则复用并登记。以下内容调研不足以固定，标注「待执行时复核」：
    - C2 的 `DiscoveryPhase` 实际转移规则与等待周期消费点。

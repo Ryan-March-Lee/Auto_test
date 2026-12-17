@@ -1016,17 +1016,17 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H9a 退役排布 Widgets 页面
 
-- [ ] **H9a** 完成。预计一天。依赖 H8b。
+- [x] **H9a** 完成。预计一天。依赖 H8b。
 - **变更类别**为纯删除 / 退役。
-- **修改范围**为 `presentation/qt/rack_overview_page.py`、`presentation/qt/pages.py`（排布页面工厂）、`presentation/qt/card_deal_animation.py`（最后宿主装配）、`tests/ui/test_rack_overview_page.py`、`tests/integration/test_main_window_flow.py`。
-- **执行策略**为迁移点选、拖动、键盘、只读和往返动画覆盖，解除页面注册后删除 `RackOverviewPage` 与 `_RackBoard`，旧覆盖层按最后调用方清理。
-- **技术决定**为保留公共架位规则、卡片绘制和变形场景；卡片绘制与场景已由 B 阶段抽出，不随页面删除。
+- **修改范围**为删除 `presentation/qt/rack_overview_page.py`、`presentation/qt/card_deal_animation.py`、`tools/capture_rack_parity.py`、`tests/ui/test_card_deal_animation.py`、`tests/ui/test_card_deal_frames.py`、`tests/ui/visual_baselines/card_deal_frames/*.png`；新增 `presentation/qt/rack_overview_host.py`、`docs/pg05/evidence/H9a.json`；修改 `presentation/qt/main_window.py`、`presentation/qt/quick/rack.py`、`presentation/qt/quick/RackOverview.qml`、`presentation/qt/quick/CableSpan.qml`、`presentation/qt/quick/DeviceDiscovery.qml`、`presentation/qt/quick/card_paint_types.py`、`presentation/qt/animation_diagnostics.py`、`presentation/qt/animation_lifecycle.py`、`presentation/qt/animation_overlay.py`、`presentation/qt/card_assets.py`、`presentation/qt/card_deal_scene.py`、`presentation/qt/rack_paint.py`、`tests/integration/test_main_window_flow.py`、`tests/integration/test_stage_four_display_acceptance.py`、`tests/test_presentation_boundaries.py`、`tests/ui/test_animation_lifecycle.py`、`tests/ui/test_card_deal_scene.py`、`tests/ui/test_quick_card_rows.py`、`tests/ui/test_quick_theme.py`、`tests/ui/test_rack_overview_page.py`、`tests/ui/test_rack_paint.py`、`tools/capture_qml_widget_baseline.py`、`docs/静态资源版本管理.md`（原列 `presentation/qt/pages.py` 已无排布页工厂未改；实际 36 个受审文件：23 修改 + 11 删除 + 2 新增，见 D-245/D-246/D-247/D-248）。
+- **执行策略**为迁移点选、拖动、键盘、只读和往返动画覆盖至 QML 宿主 `RackOverviewHost`/`RackBinding`，解除页面注册后删除 `RackOverviewPage` 与 `_RackBoard`，旧覆盖层按最后调用方清理（删除 `card_deal_animation.py` 及两套 Widgets 发牌测试/帧基线）；`MainWindow` 保留排布步骤但装配 QML 宿主并接入只读与动效门禁；`--rack-parity` 明确退役并保留按归档提交复现口径。
+- **技术决定**为保留公共架位规则、卡片绘制和变形场景；卡片绘制与场景已由 B 阶段抽出，不随页面删除；QML 宿主沿用既有 `RackOverview.qml` 与共享 `rack_layout`/`rack_paint`/`card_deal_scene`，不新增第二套摆位或状态规则；工具能力降级登记 D-246，QML 宿主适配与兼容钩子边缘登记 D-247。
 - **审查判据**为以下任一条不成立即判本步失败。
   - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_main_window_flow` 含 `test_rack_overview_page` 通过。
   - 零引用判定：`RackOverviewPage`、`_RackBoard`、`rack_overview_page` 的零引用命令输出为空。
   - 清单核对：排布、卡片往返、动效关闭及完整 Mock 路径通过；台账 H9a 行更新。
 - **失败模式**为：公共架位规则/卡片绘制被误随页面删除；排布专属覆盖层仍有调用方。
-- **证据落点**为执行记录 H9a 行、`artifacts/pg05/H9a/<用途>/<运行编号>/`（零引用输出）及退役台账 H9a 行。
+- **证据落点**为执行记录 H9a 行（`docs/pg05/ledger/H.md`）、正式批次 `artifacts/pg05/H9a/execution/run-20261217T100025Z/`、零引用输出 `artifacts/pg05/H9a/zero-ref/20261217T101416Z-7091b6165f1f/`、`zero-ref-symbol/20261217T101416Z-ae8bccc896c9/`、`zero-ref-module/20261217T101416Z-0669a537bb01/`、独立审查 `artifacts/pg05/H9a/review/20261217T101609Z-independent/` 及退役台账 H9a 行。
 
 ### H9b 退役电源 Widgets 页面
 
@@ -1155,7 +1155,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 | `WelcomePage`、`ModeChoiceButton`、`welcome_page.apply_test_mode`（再导出） | 旧欢迎装配与旧测试 | H7 | `artifacts/pg05/H7/analysis/20261217T054425Z-{db0a22e7d052,a4203e00c933,c61b703942f3,472c13db7ce3}/` |
 | `InstrumentSetupPage` | 仪器配置 Widgets 页（H8a 已删除旧页与 `.ui`；保留 QML `DiscoveryHost` 与隐藏发现面板至 H8b） | H8a（已完成） | `artifacts/pg05/H8a/analysis/20261217T065920Z-{11e008ed4796,1d576cbf20fe}/` |
 | `InstrumentDiscoveryPanel`、`_CardRowsLayout`、`ScanPromptCard`、`ScanWaitStack`、`InstrumentCard`、`InstrumentImage`、`quick/discovery.py` 的 `DiscoveryBinding`（再导出与代理） | 发现 Widgets 面板与已失消费者的旧卡片/扫描卡控件（H8b 已删除面板、独占布局与旧控件；保留 C 阶段 worker/流程/模型/绑定服务及 QML 发牌层至 H9a） | H8b（已完成） | `artifacts/pg05/H8b/zero-ref/20261217T085149Z-3714608b892f/`、`zero-ref-symbol/20261217T085149Z-4b4df2894cae/`、`zero-ref-binding/20261217T085149Z-1c27846bfd81/` |
-| `RackOverviewPage`、`_RackBoard` | 排布 Widgets 页 | H9a | `artifacts/pg05/H9a/zero-ref.txt` |
+| `RackOverviewPage`、`_RackBoard` | 排布 Widgets 页（H9a 已删除旧页，保留共享 `rack_layout`/`rack_paint`/`card_deal_scene` 与 QML `RackOverviewHost`） | H9a（已完成） | `artifacts/pg05/H9a/zero-ref/20261217T101416Z-7091b6165f1f/`、`zero-ref-symbol/20261217T101416Z-ae8bccc896c9/`、`zero-ref-module/20261217T101416Z-0669a537bb01/` |
 | `PowerConfigurationPage`、`PowerFormSection`、`PowerSupplyCard` 及其子控件、`PowerCardMorphOverlay` | 电源 Widgets 页与展开覆盖层 | H9b | `artifacts/pg05/H9b/zero-ref.txt` |
 | `TestConfigurationPage`、`quick/configuration_form.py` 混合宿主绑定 | 测试配置 Widgets 页 | H10 | `artifacts/pg05/H10/zero-ref.txt` |
 | `MainWindow`、`build_application` 混合装配、`QuickHost`、`MeasurementWorkspace`、`WorkspaceBinding`、`ConnectionDialog`、`ConfigurationSnapshotActions`、`status_panel.py` 的 `StatusPanel`/`StatusSlot`/`_StatusLine`、`pages.py` 注册工厂、`PageDefinition`、`build_pages`、内部测试工厂、基线采集工具的 Widgets 装配调用 | 旧工作台、主窗口与启动/采集工具 | H11 | `artifacts/pg05/H11/zero-ref.txt` |

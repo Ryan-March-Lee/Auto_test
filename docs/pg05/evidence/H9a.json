@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "baseline": "2de6655b310c299f30f1a471ba8cbcf20f06156a",
+  "assertions": [
+    {"absent": "presentation.qt.quick.rack:RackOverviewPage"},
+    {"absent": "presentation.qt.rack_overview_host:_RackBoard"},
+    {"import": "presentation.qt.quick.rack", "forbid": ["PySide6.QtWidgets", "presentation.qt.rack_overview_host"]},
+    {"import": "presentation.qt.rack_paint", "forbid": ["PySide6.QtWidgets", "presentation.qt.rack_overview_host"]}
+  ]
+}

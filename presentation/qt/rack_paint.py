@@ -1,7 +1,7 @@
 """仪器排布页的场景：设计画布常量、格位绘制、矩形插值与电源卡变形。
 
-流程位置：Widgets 的 :class:`presentation.qt.rack_overview_page.RackOverviewPage`
-与 QML 的 ``RackOverviewCardPainted`` 共用一个画面。本模块给出格位/空位/托盘的
+流程位置：QML 的 ``RackOverview.qml``（经 ``RackCardFlightPainted``）使用本模块的
+格位、卡片与变形场景。本模块给出格位/空位/托盘的
 画法、发现页卡片到格位卡片的矩形插值，以及电源卡“上边不动、下边收拢”的完整
 变形链（位图淡出、设备码的位置与字号插值）。
 

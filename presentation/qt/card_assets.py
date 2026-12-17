@@ -42,8 +42,8 @@
 :mod:`presentation.qt.photon_card` 画出同一份位图；牌背朝上时，动画再按
 :attr:`CardAsset.back_particles` 叠一层外飘的绿色粒子。发牌动画正面用
 :attr:`CardAsset.front`、背面用 :attr:`CardAsset.back`
-（计划步骤 7 已把发牌层拆成独立的
-:class:`presentation.qt.card_deal_animation.CardDealAnimation`）。
+（计划步骤 7 已把发牌画面拆成共享场景
+:mod:`presentation.qt.card_deal_scene`，由 QML ``CardDealPainted`` 绘制）。
 面板的旧 ``card.grab()`` 截图路径只在
 :data:`presentation.qt.card_deal_scene.CardDealScene` 使用同一组资产数据
 打开时用于排障对照，默认不走。
@@ -353,8 +353,7 @@ def render_card_back(
     深色 45° 渐变、三团青绿光晕与靛蓝四角角标都由
     :func:`presentation.qt.photon_card.render_photon_card` 画出；发牌牌背、等待牌堆
     最上面那张与“查找设备”按钮的卡面因此是同一份位图，不会各画一套。牌背上的绿色
-    粒子是动效，由 :class:`presentation.qt.card_deal_animation.CardDealAnimation`
-    每帧另画（见 :attr:`CardAsset.back_particles`）。
+    粒子是动效，由 QML 发牌层每帧另画（见 :attr:`CardAsset.back_particles`）。
 
     尺寸契约与 :func:`render_card_front` 相同（正整数、GUI 线程）。
     """

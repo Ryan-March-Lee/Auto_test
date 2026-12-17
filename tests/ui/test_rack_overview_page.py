@@ -1,48 +1,31 @@
-"""仪器排布页：入场动画、九宫格拖放与“下一步”门禁。
+"""仪器排布 QML 宿主：摆位规则、QML 交互、只读门禁与动画覆盖。
 
-本组用例是纯表现层测试：卡片正面用一份纯色位图代替真实照片，页面不读配置、不连接
-仪器。绘制用例只验证页面能完成静态与动画帧的绘制，不比较像素内容——外观由
-``theme`` 的令牌决定，行为契约在这里锁定。
+原 Widgets 排布页已随 H9a 退役；场景绘制继续由 ``rack_paint`` 门禁
+（``test_rack_paint``）保护，本组用例验证 QML 宿主与 ``quick/rack.py`` 的绑定：
+点选/拖放/键盘落位、占用交换与托盘退回、只读拒绝、卡片入口重建和入场/下一步淡出。
 """
 
 import os
+import time
 import unittest
-from dataclasses import replace
-from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
-import numpy as np
+from PySide6.QtCore import QPointF, QRect, Qt
+from PySide6.QtGui import QColor, QPixmap
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
 
+from presentation.qt.quick.host import QuickHost
+from presentation.qt.rack_overview_host import RackOverviewHost
+from presentation.qt.rack_paint import RackCardEntry
 from tests.support.qt_cleanup import destroy_widgets
-from PySide6.QtCore import (
-    QMimeData,
-    QPoint,
-    QPointF,
-    QRect,
-    QRectF,
-    QSize,
-    Qt,
-    QVariantAnimation,
-)
-from PySide6.QtGui import QColor, QDropEvent, QImage, QPainter, QPixmap
-from PySide6.QtWidgets import QApplication, QLabel
-
-from presentation.qt import rack_overview_page as rack
-from presentation.qt.card_assets import render_card_front
-from presentation.qt.instrument_card_model import (
-    CARD_HEIGHT,
-    CARD_MIN_WIDTH,
-    CARD_WIDTH,
-    InstrumentCardData,
-    card_row_plan,
-)
-from presentation.qt.rack_overview_page import RackCardEntry, RackOverviewPage
-from presentation.qt.theme import TOKENS, card_code_font
+from tests.support.quick_controls import click_quick_control, quick_control
 
 
 def _front() -> QPixmap:
-    pixmap = QPixmap(CARD_WIDTH, CARD_HEIGHT)
+    pixmap = QPixmap(190, 252)
     pixmap.fill(QColor("#FFFFFF"))
     return pixmap
 
@@ -53,7 +36,7 @@ def _entries(power_codes=("DP8B1519", "DP8B0885"), *, sides=True, offset=0):
             "power_supply",
             code,
             _front(),
-            QRect(120 + index * 40 + offset, 120 + offset, CARD_WIDTH, CARD_HEIGHT),
+            QRect(120 + index * 40 + offset, 120 + offset, 190, 252),
         )
         for index, code in enumerate(power_codes)
     ]
@@ -63,7 +46,7 @@ def _entries(power_codes=("DP8B1519", "DP8B0885"), *, sides=True, offset=0):
                 "signal_generator",
                 "5462",
                 _front(),
-                QRect(120 + offset, 420 + offset, CARD_WIDTH, CARD_HEIGHT),
+                QRect(120 + offset, 420 + offset, 190, 252),
             )
         )
         entries.append(
@@ -71,146 +54,116 @@ def _entries(power_codes=("DP8B1519", "DP8B0885"), *, sides=True, offset=0):
                 "spectrum_analyzer",
                 "QZNI0866",
                 _front(),
-                QRect(900 + offset, 420 + offset, CARD_WIDTH, CARD_HEIGHT),
+                QRect(900 + offset, 420 + offset, 190, 252),
             )
         )
     return entries
 
 
-def _image_difference(first: QImage, second: QImage) -> float:
-    """两张位图不一致的字节占比；只用来放过抗锯齿级差异。"""
-
-    def pixels(image: QImage) -> np.ndarray:
-        image = image.convertToFormat(QImage.Format.Format_RGBA8888)
-        raw = np.frombuffer(image.constBits(), dtype=np.uint8)
-        return raw.reshape(image.height(), image.bytesPerLine())[
-            :, : image.width() * 4
-        ].copy()
-
-    a = pixels(first)
-    b = pixels(second)
-    return float(np.count_nonzero(a != b)) / max(1, a.size)
+def _pump(app, count=8):
+    for _ in range(count):
+        app.processEvents()
 
 
-class RackOverviewPageTests(unittest.TestCase):
+class RackOverviewHostTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def _page(self, entries=None):
-        page = RackOverviewPage()
-        page.resize(1180, 760)
-        page.show()
-        self.app.processEvents()
-        page.enter(_entries() if entries is None else entries)
-        self.addCleanup(destroy_widgets, page)
-        return page
+    def _host(self, editable=None, *, show=True):
+        host = RackOverviewHost(editable=editable)
+        host.resize(1180, 760)
+        if show:
+            host.show()
+        _pump(self.app)
+        self.addCleanup(destroy_widgets, host)
+        quick = host.findChild(QuickHost)
+        self.assertIsNotNone(quick)
+        self.assertEqual(quick.status(), QuickHost.Status.Ready, quick.errors())
+        return host, quick
 
     # ---- 动画与门禁 -------------------------------------------------------
 
     def test_enter_starts_the_transition_and_disables_next(self):
-        page = self._page()
-        self.assertTrue(page.transition_running())
-        self.assertFalse(page.next_btn.isEnabled())
+        host, quick = self._host()
+        host.enter(_entries())
+        _pump(self.app)
+        self.assertTrue(host.transition_running())
+        self.assertFalse(quick_control(quick, "rackNext").isEnabled())
 
-        page.finish_transition()
-
-        self.assertFalse(page.transition_running())
-        self.assertFalse(page.next_btn.isEnabled(), "电源还没摆好，不能进入测试配置页")
+        host.finish_transition()
+        _pump(self.app)
+        self.assertFalse(host.transition_running())
+        self.assertFalse(quick_control(quick, "rackNext").isEnabled())
 
     def test_no_power_supplies_allows_next_after_the_transition(self):
-        page = self._page(_entries(power_codes=()))
-        page.finish_transition()
-
-        self.assertTrue(page.all_supplies_placed())
-        self.assertTrue(page.next_btn.isEnabled())
+        host, quick = self._host()
+        host.enter(_entries(power_codes=()))
+        emitted = []
+        host.next_requested.connect(lambda: emitted.append(True))
+        host.request_next()
+        self.assertEqual(emitted, [], "入场动画结束前不能推进")
+        host.finish_transition()
+        _pump(self.app)
+        self.assertTrue(host.all_supplies_placed())
+        self.assertTrue(quick_control(quick, "rackNext").isEnabled())
+        host.request_next()
+        self.assertEqual(emitted, [True])
 
     def test_every_power_supply_must_be_placed_before_next(self):
-        page = self._page()
-        page.finish_transition()
-        supplies = page.power_supply_ids()
+        host, quick = self._host()
+        host.enter(_entries())
+        host.finish_transition()
+        _pump(self.app)
+        supplies = host.power_supply_ids()
         self.assertEqual(len(supplies), 2)
 
-        page.place_supply(supplies[0], 0)
-        self.assertFalse(page.next_btn.isEnabled(), "只放一台还不够")
+        host.place_supply(supplies[0], 0)
+        _pump(self.app)
+        self.assertFalse(host.state["ready"])
+        self.assertFalse(quick_control(quick, "rackNext").isEnabled())
 
-        page.place_supply(supplies[1], 4)
-        self.assertTrue(page.all_supplies_placed())
-        self.assertTrue(page.next_btn.isEnabled())
+        host.place_supply(supplies[1], 4)
+        _pump(self.app)
+        self.assertTrue(host.all_supplies_placed())
+        self.assertTrue(quick_control(quick, "rackNext").isEnabled())
 
-        page.unplace_supply(supplies[0])
-        self.assertFalse(page.next_btn.isEnabled(), "取回一台后要重新变灰")
+        host.unplace_supply(supplies[0])
+        _pump(self.app)
+        self.assertFalse(quick_control(quick, "rackNext").isEnabled())
 
     def test_entering_again_resets_the_rack(self):
-        page = self._page()
-        page.finish_transition()
-        supply = page.power_supply_ids()[0]
-        page.place_supply(supply, 3)
+        host, _quick = self._host()
+        host.enter(_entries())
+        host.finish_transition()
+        supply = host.power_supply_ids()[0]
+        host.place_supply(supply, 3)
 
-        page.enter(_entries(offset=20))
-        page.finish_transition()
-
-        self.assertEqual(page.slot_assignments(), {})
-        self.assertFalse(page.next_btn.isEnabled())
+        host.enter(_entries(offset=20))
+        host.finish_transition()
+        self.assertEqual(host.slot_assignments(), {})
+        self.assertFalse(host.all_supplies_placed())
 
     def test_animated_enter_can_be_skipped_for_a_loaded_configuration(self):
-        page = RackOverviewPage()
-        page.resize(1180, 760)
-        page.show()
-        self.addCleanup(destroy_widgets, page)
-
-        page.enter(_entries(), animate=False)
-
-        self.assertFalse(page.transition_running())
-        self.assertFalse(page.next_btn.isEnabled(), "电源还没恢复格位")
-        page.set_slot_assignments({"DP8B1519": 4, "DP8B0885": 7})
-        self.assertTrue(page.next_btn.isEnabled())
-
-    def test_animated_enter_shrinks_supplies_to_restored_slots_and_tray(self):
-        page = self._page(_entries(sides=False))
-        page.set_slot_assignments({"DP8B1519": 4})
-        board = page.board
-        animation = board._animation
-        animation.setCurrentTime(animation.duration() // 2)
-
-        with patch.object(
-            board, "_paint_power_morph", wraps=board._paint_power_morph
-        ) as paint_morph:
-            board.grab()
-
-        targets = {
-            call.args[1].code: call.args[3]
-            for call in paint_morph.call_args_list
-        }
-        self.assertEqual(
-            targets,
-            {
-                "DP8B1519": board._slot_rects()[4],
-                "DP8B0885": board._tray_layout()["DP8B0885"],
-            },
-        )
+        host, quick = self._host()
+        host.enter(_entries(), animate=False)
+        _pump(self.app)
+        self.assertFalse(host.transition_running())
+        self.assertFalse(quick_control(quick, "rackNext").isEnabled())
+        host.set_slot_assignments({"DP8B1519": 4, "DP8B0885": 7})
+        _pump(self.app)
+        self.assertTrue(quick_control(quick, "rackNext").isEnabled())
 
     def test_set_slot_assignments_filters_unknown_and_invalid_entries(self):
-        page = self._page()
-        page.finish_transition()
+        host, quick = self._host()
+        host.enter(_entries())
+        host.finish_transition()
+        host.set_slot_assignments({"UNKNOWN": 0, "DP8B1519": 99, "DP8B0885": 3})
+        self.assertEqual(host.slot_assignments(), {"DP8B0885": 3})
+        self.assertFalse(quick_control(quick, "rackNext").isEnabled())
 
-        page.set_slot_assignments(
-            {
-                "UNKNOWN": 0,
-                "DP8B1519": 99,
-                "DP8B0885": 3,
-            }
-        )
-
-        self.assertEqual(page.slot_assignments(), {"DP8B0885": 3})
-        self.assertFalse(page.next_btn.isEnabled())
-
-        page.set_slot_assignments({"DP8B1519": 2, "DP8B0885": 2})
-        self.assertEqual(
-            page.slot_assignments(),
-            {"DP8B1519": 2},
-            "同一格位只能留给第一台电源",
-        )
+        host.set_slot_assignments({"DP8B1519": 2, "DP8B0885": 2})
+        self.assertEqual(host.slot_assignments(), {"DP8B1519": 2})
 
     def test_configuration_entries_rebuild_the_same_instrument_roles(self):
         config = {
@@ -231,152 +184,244 @@ class RackOverviewPageTests(unittest.TestCase):
                 },
             },
         }
-
-        entries = RackOverviewPage.entries_from_configuration(config)
-
+        entries = RackOverviewHost.entries_from_configuration(config)
         self.assertEqual(
             [entry.role_key for entry in entries],
             ["signal_generator", "spectrum_analyzer", "power_supply", "power_supply"],
         )
-        self.assertEqual(
-            [entry.code for entry in entries[2:]],
-            ["PS1", "PS2"],
-            "电源条目的 code 必须是配置里的 supply_id，九宫格映射才不丢",
-        )
+        self.assertEqual([entry.code for entry in entries[2:]], ["PS1", "PS2"])
         self.assertTrue(all(not entry.front.isNull() for entry in entries))
-
-    def test_next_emits_only_when_the_button_is_ready(self):
-        page = self._page()
-        emitted = []
-        page.next_requested.connect(lambda: emitted.append(True))
-
-        page.finish_transition()
-        page.next_btn.click()
-        self.assertEqual(emitted, [], "未摆好时点击不能推进")
-
-        for index, supply in enumerate(page.power_supply_ids()):
-            page.place_supply(supply, index)
-        page.next_btn.click()
-        self.assertEqual(emitted, [], "淡出动画结束前还不能切页")
-        page.finish_transition()
-        self.assertEqual(emitted, [True])
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     # ---- 摆位规则 ---------------------------------------------------------
 
     def test_placing_on_an_occupied_slot_swaps_the_two_supplies(self):
-        page = self._page()
-        first, second = page.power_supply_ids()
-        page.place_supply(first, 0)
-        page.place_supply(second, 1)
-
-        page.place_supply(first, 1)
-
-        self.assertEqual(page.slot_of(first), 1)
-        self.assertEqual(page.slot_of(second), 0)
-
-    def test_dropping_a_placed_supply_on_an_occupied_slot_swaps(self):
-        page = self._page()
-        first, second = page.power_supply_ids()
-        page.place_supply(first, 2)
-        page.place_supply(second, 5)
-        # 第二台还在格子里，第一台拖到第二台的格子：两台互换，不能把第二台挤掉。
-        page.place_supply(first, 5)
-        self.assertEqual(page.slot_of(first), 5)
-        self.assertEqual(page.slot_of(second), 2)
+        host, _quick = self._host()
+        host.enter(_entries())
+        host.finish_transition()
+        first, second = host.power_supply_ids()
+        host.place_supply(first, 0)
+        host.place_supply(second, 1)
+        host.place_supply(first, 1)
+        self.assertEqual(host.slot_of(first), 1)
+        self.assertEqual(host.slot_of(second), 0)
 
     def test_placing_on_an_occupied_slot_from_the_tray_returns_the_occupant(self):
-        page = self._page()
-        first, second = page.power_supply_ids()
-        page.place_supply(first, 4)
-
-        page.place_supply(second, 4)
-
-        self.assertEqual(page.slot_of(second), 4)
-        self.assertIsNone(page.slot_of(first), "被占用的电源应退回托盘")
+        host, _quick = self._host()
+        host.enter(_entries())
+        host.finish_transition()
+        first, second = host.power_supply_ids()
+        host.place_supply(first, 4)
+        host.place_supply(second, 4)
+        self.assertEqual(host.slot_of(second), 4)
+        self.assertIsNone(host.slot_of(first))
 
     def test_drop_supply_accepts_slot_and_tray_targets(self):
-        page = self._page()
-        supply = page.power_supply_ids()[0]
-
-        self.assertTrue(page.drop_supply(supply, 7))
-        self.assertEqual(page.slot_of(supply), 7)
-
-        self.assertTrue(page.drop_supply(supply, -1))
-        self.assertIsNone(page.slot_of(supply))
-
-        self.assertFalse(page.drop_supply(supply, None), "落点不在本页时不改变状态")
+        host, _quick = self._host()
+        host.enter(_entries())
+        host.finish_transition()
+        supply = host.power_supply_ids()[0]
+        self.assertTrue(host.drop_supply(supply, 7))
+        self.assertEqual(host.slot_of(supply), 7)
+        self.assertTrue(host.drop_supply(supply, -1))
+        self.assertIsNone(host.slot_of(supply))
+        self.assertFalse(host.drop_supply(supply, None))
 
     def test_place_rejects_unknown_supply_and_out_of_range_slot(self):
-        page = self._page()
-        supply = page.power_supply_ids()[0]
-
+        host, _quick = self._host()
+        host.enter(_entries())
+        host.finish_transition()
+        supply = host.power_supply_ids()[0]
         with self.assertRaises(ValueError):
-            page.place_supply("NOT-A-SUPPLY", 0)
+            host.place_supply("NOT-A-SUPPLY", 0)
         with self.assertRaises(ValueError):
-            page.place_supply(supply, rack._SLOT_COUNT)
+            host.place_supply(supply, 9)
         with self.assertRaises(ValueError):
-            page.place_supply(supply, -1)
-
-    # ---- 拖放事件 ---------------------------------------------------------
-
-
-    # ---- 卡片入口与绘制 ---------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-    # ---- 链路几何与功放标签 -----------------------------------------------
-
-
-
-
+            host.place_supply(supply, -1)
 
     def test_no_driver_mode_drops_the_driver_from_the_chain(self):
-        """无驱放测试没有驱动功放：链路里只留居中的 DUT，两侧射频线等长。"""
-        page = self._page()
-        page.finish_transition()
-        self.assertEqual(
-            [label for label, _ in page.board._amplifiers()], ["Driver", "DUT"]
-        )
+        host, quick = self._host()
+        host.enter(_entries())
+        host.finish_transition()
+        _pump(self.app)
+        self.assertTrue(host.state["driver"])
+        self.assertTrue(quick_control(quick, "rackDriver").isVisible())
+        self.assertEqual(quick_control(quick, "rackDut").property("label"), "DUT")
 
-        page.enter(_entries(), driver_enabled=False)
-        page.finish_transition()
+        host.enter(_entries(), driver_enabled=False)
+        host.finish_transition()
+        _pump(self.app)
+        self.assertFalse(host.state["driver"])
+        self.assertFalse(quick_control(quick, "rackDriver").isVisible())
+        self.assertEqual(quick_control(quick, "rackDut").property("label"), "DUT")
 
-        amplifiers = page.board._amplifiers()
-        self.assertEqual([label for label, _ in amplifiers], ["DUT"])
-        dut = amplifiers[0][1]
-        self.assertAlmostEqual(dut.center().x(), rack._CENTER_X, places=6)
-        self.assertAlmostEqual(
-            dut.left() - rack._CHAIN_LEFT,
-            rack._CHAIN_RIGHT - dut.right(),
-            places=6,
-            msg="没有 Driver 时两侧射频线仍要等长",
-        )
+    # ---- 点击、拖放、键盘与只读 -------------------------------------------
 
+    def test_qml_click_and_keyboard_place_and_return_supplies(self):
+        host, quick = self._host()
+        host.enter(_entries())
+        host.finish_transition()
+        _pump(self.app)
 
+        click_quick_control(quick, "tray_DP8B1519")
+        click_quick_control(quick, "rackSlot4")
+        _pump(self.app)
+        self.assertEqual(host.slot_assignments(), {"DP8B1519": 4})
+
+        click_quick_control(quick, "slot_DP8B1519")
+        click_quick_control(quick, "rackEmptyTray")
+        _pump(self.app)
+        self.assertEqual(host.slot_assignments(), {})
+
+        quick_control(quick, "tray_DP8B0885").forceActiveFocus()
+        QTest.keyClick(quick, Qt.Key.Key_Space)
+        _pump(self.app)
+        self.assertEqual(host.state["selected"], "DP8B0885")
+        quick_control(quick, "rackSlot6").forceActiveFocus()
+        QTest.keyClick(quick, Qt.Key.Key_Return)
+        _pump(self.app)
+        self.assertEqual(host.slot_assignments(), {"DP8B0885": 6})
+
+    def test_qml_drag_places_a_supply_in_a_slot(self):
+        host, quick = self._host()
+        host.enter(_entries())
+        host.finish_transition()
+        _pump(self.app)
+        source = quick_control(quick, "tray_DP8B1519")
+        target = quick_control(quick, "rackSlot4")
+        start = source.mapToScene(QPointF(source.width() / 2, source.height() / 2)).toPoint()
+        end = target.mapToScene(QPointF(target.width() / 2, target.height() / 2)).toPoint()
+        QTest.mousePress(quick, Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(quick, (start + end) / 2)
+        QTest.mouseMove(quick, end)
+        QTest.mouseRelease(quick, Qt.MouseButton.LeftButton, pos=end)
+        _pump(self.app)
+        self.assertEqual(host.slot_assignments(), {"DP8B1519": 4})
+
+    def test_read_only_blocks_rack_changes_but_allows_navigation(self):
+        editable = [True]
+        host, quick = self._host(editable=lambda: editable[0])
+        host.enter(_entries())
+        host.finish_transition()
+        _pump(self.app)
+        host.place_supply("DP8B1519", 4)
+        self.assertEqual(host.slot_assignments(), {"DP8B1519": 4})
+
+        editable[0] = False
+        host.refresh()
+        _pump(self.app)
+        self.assertFalse(host.state["editable"])
+        self.assertFalse(quick_control(quick, "slot_DP8B1519").isEnabled())
+        self.assertFalse(quick_control(quick, "tray_DP8B0885").isEnabled())
+        host.place_supply("DP8B1519", 8)
+        host.unplace_supply("DP8B1519")
+        self.assertEqual(host.slot_assignments(), {"DP8B1519": 4})
+
+        next_events = []
+        back_events = []
+        host.next_requested.connect(lambda: next_events.append(True))
+        host.back_requested.connect(lambda: back_events.append(True))
+        self.assertTrue(quick_control(quick, "rackNext").isEnabled())
+        click_quick_control(quick, "rackNext")
+        deadline = time.monotonic() + 1.5
+        while not next_events and time.monotonic() < deadline:
+            QTest.qWait(20)
+            self.app.processEvents()
+        self.assertEqual(next_events, [True])
+        click_quick_control(quick, "rackBack")
+        _pump(self.app)
+        self.assertTrue(host.transition_running())
+        host.finish_transition()
+        _pump(self.app)
+        self.assertEqual(back_events, [True])
+
+    def test_next_request_requires_all_supplies_and_back_emits(self):
+        host, _quick = self._host()
+        host.enter(_entries())
+        host.finish_transition()
+        next_events, back_events = [], []
+        host.next_requested.connect(lambda: next_events.append(True))
+        host.back_requested.connect(lambda: back_events.append(True))
+        host.request_next()
+        self.assertEqual(next_events, [])
+        for index, supply in enumerate(host.power_supply_ids()):
+            host.place_supply(supply, index)
+        host.request_next()
+        self.assertEqual(next_events, [True])
+        host.request_back()
+        self.assertTrue(host.transition_running())
+        self.assertEqual(back_events, [])
+        host.finish_transition()
+        self.assertEqual(back_events, [True])
+
+    def test_back_during_entry_settles_and_returns(self):
+        host, quick = self._host()
+        host.enter(_entries())
+        _pump(self.app)
+        root = quick.rootObject()
+        self.assertTrue(root.property("hostEntryFlight"))
+        back_events = []
+        host.back_requested.connect(lambda: back_events.append(True))
+        click_quick_control(quick, "rackBack")
+        _pump(self.app)
+        self.assertFalse(root.property("hostEntryFlight"), "返程前先落定被中断的入场动画")
+        self.assertTrue(root.property("returning"))
+        self.assertTrue(host.transition_running())
+        self.assertEqual(back_events, [], "返程动画结束前不能切回选择页")
+        host.finish_transition()
+        _pump(self.app)
+        self.assertFalse(root.property("returning"))
+        self.assertEqual(back_events, [True])
+
+    def test_return_animation_runs_before_back_requested_and_can_be_disabled(self):
+        host, quick = self._host()
+        host.enter(_entries())
+        host.finish_transition()
+        _pump(self.app)
+        back_events = []
+        host.back_requested.connect(lambda: back_events.append(True))
+        click_quick_control(quick, "rackBack")
+        _pump(self.app)
+        root = quick.rootObject()
+        self.assertTrue(root.property("returning"))
+        self.assertTrue(host.transition_running())
+        self.assertEqual(back_events, [], "返程动画结束前不能切回选择页")
+        deadline = time.monotonic() + 1.5
+        while not back_events and time.monotonic() < deadline:
+            QTest.qWait(20)
+            self.app.processEvents()
+        self.assertEqual(back_events, [True])
+        self.assertFalse(root.property("returning"))
+
+        root.setProperty("motionEnabled", False)
+        host.enter(_entries(offset=10))
+        host.finish_transition()
+        _pump(self.app)
+        click_quick_control(quick, "rackBack")
+        _pump(self.app)
+        self.assertFalse(root.property("returning"))
+        self.assertEqual(back_events, [True, True], "关闭动效后返回应立即发出信号")
+
+    def test_qml_finish_fade_waits_before_requesting_next(self):
+        host, quick = self._host()
+        host.enter(_entries())
+        host.finish_transition()
+        _pump(self.app)
+        for index, supply in enumerate(host.power_supply_ids()):
+            host.place_supply(supply, index)
+        _pump(self.app)
+        emitted = []
+        host.next_requested.connect(lambda: emitted.append(True))
+        click_quick_control(quick, "rackNext")
+        _pump(self.app)
+        root = quick.rootObject()
+        self.assertTrue(root.property("leavingNext"))
+        self.assertEqual(emitted, [], "淡出动画结束前不能切页")
+        deadline = time.monotonic() + 1.5
+        while not emitted and time.monotonic() < deadline:
+            QTest.qWait(20)
+            self.app.processEvents()
+        self.assertEqual(emitted, [True])
+        self.assertFalse(root.property("leavingNext"))
 
 
 if __name__ == "__main__":

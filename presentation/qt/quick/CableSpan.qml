@@ -1,7 +1,7 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 
-// 一段射频线：与 Widgets 的 ``rack_overview_page._paint_cable`` 同一画法。
+// 一段射频线：与共享 ``rack_paint`` 的链路几何常量同一画法。
 //
 // 整张 ``assets/cable.png`` 不能直接拉伸：图里两端的金色接头会被拉成细线。Widgets
 // 先按不透明像素包围盒裁掉透明留白，再把裁出的内容切成左接头 / 线身 / 右接头三份：

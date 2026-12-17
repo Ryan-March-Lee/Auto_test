@@ -18,11 +18,10 @@
 - **不吃鼠标、不占焦点**：``WA_TransparentForMouseEvents`` + ``NoFocus``，点击、悬停与
   键盘焦点都落到下面的普通内容；它只是画面。
 
-覆盖层坐标系就是页面根容器的坐标系：卡片落点在动画开始前一次性换算到这里（见
-:meth:`CardDealAnimation._start_deal_reveal`），之后滚动或内部布局变化都不会再
-影响已经开始的动画。宿主尺寸变化时发出 :attr:`resized`；宿主被藏起来或所在窗口被
-最小化时发出 :attr:`host_hidden`（同一次“看不见”只发一次）。页面把这些事件交给
-:class:`presentation.qt.animation_lifecycle.OverlayLifecycle`，按“取消并恢复”的确定
+覆盖层坐标系就是页面根容器的坐标系：卡片落点在动画开始前一次性换算到这里，之后滚动
+或内部布局变化都不会再影响已经开始的动画。宿主尺寸变化时发出 :attr:`resized`；宿主被
+藏起来或所在窗口被最小化时发出 :attr:`host_hidden`（同一次“看不见”只发一次）。页面把
+这些事件交给 :class:`presentation.qt.animation_lifecycle.OverlayLifecycle`，按“取消并恢复”的确定
 策略收尾，而不是在动画中途逐帧追踪复杂布局。
 
 跨分支换算必须用 :func:`widget_rect_in`：覆盖层与卡片位于页面根容器的两个分支，
@@ -66,8 +65,7 @@ class AnimationOverlay(QWidget):
     """页面级覆盖画布：铺满宿主、鼠标穿透、不进布局。
 
     宿主（通常是页面根容器）拥有它，普通内容与它同级；覆盖层的几何始终等于
-    :meth:`host` 的 ``rect()``。它自己什么也不画，由动画对象（目前是
-    :class:`presentation.qt.card_deal_animation.CardDealAnimation`）作为子控件铺满它。
+    :meth:`host` 的 ``rect()``。它自己什么也不画，可由动画控件作为子控件铺满它。
     """
 
     #: 宿主尺寸变了：已经换算好的动画坐标因此失效。

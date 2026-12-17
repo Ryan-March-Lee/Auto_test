@@ -10,9 +10,8 @@
   ``cancel()`` 自己停掉时间轴；页面登记的收尾入口另外回答“这一次是否真的收尾了”，
   由它恢复真实控件与流程状态。收尾原因使用本模块的固定名称，日志与测试因此能按同
   一个词复现（发牌层的字段见 :mod:`presentation.qt.animation_diagnostics`）。
-- **完成信号**：自然播完时恰好发一次“整段结束”（发牌层是
-  :attr:`~presentation.qt.card_deal_animation.CardDealAnimation.finished`，扫描等待
-  牌堆是 :attr:`~presentation.qt.scan_card.ScanWaitStack.cycle_finished`）。被取消时
+- **完成信号**：自然播完时恰好发一次“整段结束”（发牌层是 QML ``CardDealPainted.finished``
+  与 ``DealScene`` 的阶段判定）。被取消时
   动画不会重复发结束信号，由页面登记的收尾入口统一恢复真实控件与流程；页面只按这两条
   路径收尾，不读动画内部阶段。
 - **生命周期**：宿主隐藏（切页、标签页切走、窗口最小化）时自动收尾；宿主尺寸或滚动

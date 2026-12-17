@@ -709,7 +709,7 @@ Item {
             root.dealRunning = false;
             root.dealVisibleCards = [];
             root.returnAnimation = false;
-            //: 与 Widgets 的 ``CardDealAnimation.finished`` 对应：翻完最后一张，流程才
+            //: 与 ``CardDealPainted.finished`` 语义对应：翻完最后一张，流程才
             //: 进入可交互（收牌结束时流程已经在 IDLE，这里是一步空操作）。
             if (root.form.dealFinished !== undefined)
                 root.form.dealFinished();

@@ -4,16 +4,16 @@ import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import ParityCard 1.0
 
-// 仪器排布页：与 Widgets 入口 ``rack_overview_page`` 共用同一套设计坐标与时长。
+// 仪器排布页：QML 独立向导与混合窗口共用同一套设计坐标与时长。
 //
 // 设计画布 ``theme.rackDesignWidth`` × ``theme.rackDesignHeight``（1120×664）等比缩放居中：
 // 顶部电源托盘（170×80 卡片、22 间距）、3×3 架位九宫格（格位 170×80、横间距 22、
 // 纵间距 12）、向下箭头、信号链路（两段功放三角 + 射频线图片）与左右两张仪器卡片
-// （190×252）。数值全部来自 ``theme.rack*``（即 ``rack_overview_page`` 的常量），
+// （190×252）。数值全部来自 ``theme.rack*``（与 ``rack_paint`` 常量同值登记），
 // 因此两个入口的画布比例、卡片位置与入场时长（700ms）一致。
 //
-// 画布所在的格子就是 Widgets 的 ``rackOverviewBoardSlot``：标题行 37、间距 10、
-// 动作行 32，所以缩放比例与 Widgets 的 ``_transform`` 逐像素相同。
+// 画布所在格子的标题行 37、间距 10、动作行 32，比例与共享 ``rack_paint`` 的
+// ``_transform`` 逐像素相同。
 Rectangle {
     id: root
     objectName: "rackOverviewRoot"
@@ -30,8 +30,8 @@ Rectangle {
     signal backRequested()
     color: theme.canvas
 
-    //: 页面版心与 Widgets 的列布局一致：居中的 1180 宽内容列 + 左右 24、上 12、下 16、
-    //: 行距 10（``rack_overview_page.build_ui`` 与 ``PAGE_CONTENT_MAX_WIDTH``）。
+    //: 页面版心：居中的 1180 宽内容列 + 左右 24、上 12、下 16、
+    //: 行距 10（``rack_paint`` 与 ``PAGE_CONTENT_MAX_WIDTH``）。
     readonly property int contentMarginLeft: 24
     readonly property int contentMarginTop: 12
     readonly property int contentMarginBottom: 16
@@ -59,7 +59,7 @@ Rectangle {
     readonly property real sceneLeft: root.boardLeft + (root.boardWidth - root.sceneWidth) / 2
     readonly property real sceneTop: root.boardTop
         + (root.boardHeight - root.sceneHeight) / 2
-    //: 入场进度：与 rack_overview_page 的 _TRANSITION_MS（700ms）同一时长。
+    //: 入场进度：与 ``rack_paint`` 的入场时长同一参数（700ms）。
     property real introProgress: motionEnabled && !restoreOnly ? 0 : 1
     //: 只在首次进入本页时播一次入场；窗口最小化/隐藏后恢复不重播。
     property bool introPlayed: false
@@ -68,7 +68,8 @@ Rectangle {
     //: 去电源配置页时除电源卡片外的淡出进度（Widgets 的 260ms OutCubic）。
     property real finishProgress: 0
     property bool leavingNext: false
-    readonly property bool introRunning: intro.running || (externalFlight && entryMotion)
+    readonly property bool introRunning: intro.running || hostEntryFlight
+        || (externalFlight && entryMotion)
     readonly property bool showTiles: root.introProgress >= 0.999
         && !root.introRunning && !root.returning
     readonly property real middleShift:
@@ -80,6 +81,85 @@ Rectangle {
     property string dragging: ""
     property real dragX: 0
     property real dragY: 0
+    //: 混合宿主入场/返程动画的卡片事实与起止点（本地坐标），由 Python 宿主注入。
+    property var hostEntryCards: []
+    property var hostReturnCards: []
+    property bool hostEntryFlight: false
+    function hostFlightRecords(cards, returning) {
+        const records = [];
+        for (let i = 0; i < cards.length; ++i) {
+            const card = cards[i];
+            const rackRect = card.role === "power_supply"
+                ? root.cardRect(card.supply, hostCardTransition)
+                : root.instrumentRect(card.role, hostCardTransition);
+            const discoveryRect = Qt.rect(card.start.x, card.start.y,
+                                          card.start.width, card.start.height);
+            records.push(Object.assign({}, card, {
+                from: returning ? rackRect : discoveryRect,
+                to: returning ? discoveryRect : rackRect,
+                discoveryRect: discoveryRect
+            }));
+        }
+        return records;
+    }
+    function beginHostReturn() {
+        if (root.returning || root.leavingNext)
+            return;
+        if (root.hostEntryFlight) {
+            // 入场动画还没播完时先落定最终版面，再从那里反向飞回选择页。
+            root.hostEntryFlight = false;
+            if (hostCardTransition.running)
+                hostCardTransition.finish();
+            root.introProgress = 1;
+        }
+        const cards = root.hostReturnCards ?? [];
+        if (!root.motionEnabled || cards.length === 0) {
+            root.form.backNow();
+            return;
+        }
+        const records = root.hostFlightRecords(cards, true);
+        if (records.length === 0) {
+            root.form.backNow();
+            return;
+        }
+        root.returning = true;
+        root.flightProgress = 0;
+        hostCardTransition.play(records, {
+            duration: root.theme.rackTransitionMs,
+            reverse: true,
+            rackScale: root.sceneScale
+        });
+    }
+    function completeHostEntry() {
+        if (!root.hostEntryFlight)
+            return;
+        root.hostEntryFlight = false;
+        root.introProgress = 1;
+        root.startHeaderFade();
+    }
+    function finishHostEntry() {
+        if (!root.hostEntryFlight)
+            return;
+        if (hostCardTransition.running)
+            hostCardTransition.finish();
+        else
+            root.completeHostEntry();
+    }
+    function completeHostReturn() {
+        if (!root.returning)
+            return;
+        root.returning = false;
+        root.flightProgress = 0;
+        root.form.backNow();
+    }
+    function finishHostReturn() {
+        if (!root.returning)
+            return;
+        if (hostCardTransition.running)
+            hostCardTransition.finish();
+        else
+            root.completeHostReturn();
+    }
     readonly property int dropTarget: root.dragging.length > 0
         ? root.targetAt(Qt.point(root.dragX, root.dragY)) : -2
 
@@ -195,6 +275,18 @@ Rectangle {
         headerFade.stop();
         root.introProgress = 0;
         root.headerProgress = 0;
+        if (!root.externalFlight && (root.hostEntryCards ?? []).length > 0) {
+            const records = root.hostFlightRecords(root.hostEntryCards, false);
+            if (records.length > 0) {
+                root.hostEntryFlight = true;
+                hostCardTransition.play(records, {
+                    duration: root.theme.rackTransitionMs,
+                    reverse: false,
+                    rackScale: root.sceneScale
+                });
+                return;
+            }
+        }
         if (!root.externalFlight)
             intro.start();
     }
@@ -553,7 +645,7 @@ Rectangle {
                     height: parent.height
                     text: amplifier.label
                     color: root.theme.text
-                    //: 与 rack_overview_page 的 _AMP_FONT_FAMILIES / 13pt 一致。
+                    //: 与 ``rack_paint`` 的功放字体族 / 13pt 一致。
                     font.family: "Times New Roman"
                     font.pointSize: root.theme.rackAmplifierPointSize
                     font.bold: true
@@ -683,7 +775,26 @@ Rectangle {
         }
     }
 
-    //: 入场与返回共用一条 700ms / OutCubic 的时间轴（与 rack_overview_page 一致）。
+    //: 入场与返回共用一条 700ms / OutCubic 的时间轴（与 ``rack_paint`` 一致）。
+    WizardCardTransition {
+        id: hostCardTransition
+        objectName: "rackHostCardTransition"
+        anchors.fill: parent
+        z: 3
+        motionEnabled: root.motionEnabled
+        onFinished: {
+            if (root.hostEntryFlight)
+                root.completeHostEntry();
+            else if (root.returning)
+                root.completeHostReturn();
+        }
+        onProgressChanged: {
+            if (root.hostEntryFlight)
+                root.introProgress = hostCardTransition.progress;
+            else if (!root.externalFlight && root.returning)
+                root.flightProgress = hostCardTransition.progress;
+        }
+    }
     NumberAnimation {
         id: intro
         target: root

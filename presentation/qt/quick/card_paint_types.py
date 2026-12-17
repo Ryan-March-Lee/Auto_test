@@ -621,7 +621,7 @@ class WaitDeckPainted(QQuickPaintedItem):
 
 
 class CardDealPainted(QQuickPaintedItem):
-    """QML 里的发牌 / 收牌画面：与 Widgets 的 ``CardDealAnimation`` 同一份绘制。
+    """QML 里的发牌 / 收牌画面：与共享 ``card_deal_scene.DealScene`` 同一份绘制。
 
     QML 侧只递两样东西：卡片事实（与卡片委托同源）和它们在覆盖层里的落点；牌背、
     正面、弧线、翻面与粒子都交给 :class:`presentation.qt.card_deal_scene.DealScene`

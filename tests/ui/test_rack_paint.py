@@ -1,8 +1,8 @@
 """仪器排布场景共享绘制：``rack_paint`` 的导入闭包、公开名、几何与确定性。
 
 排布页的格位、托盘卡片、矩形插值与电源卡变形只在 ``rack_paint`` 里实现一次：
-Widgets 的 ``_RackBoard`` 与 QML 的 ``RackCardFlightPainted`` 读同一份常量与绘制
-入口，因此这里直接对场景模块设门禁：
+QML 的 ``RackCardFlightPainted`` 等绘制项读同一份常量与绘制入口，因此这里直接对
+场景模块设门禁：
 
 - 场景模块可以在没有 ``QWidget``、没有 Widgets 宿主的情况下导入（子进程核对）；
 - 跨模块消费者拿到的公开名与私有实现是同一对象，不是第二份实现；
@@ -81,7 +81,7 @@ class RackPaintImportTests(unittest.TestCase):
                 sys.executable,
                 "-c",
                 "import sys, presentation.qt.rack_paint; "
-                "print('presentation.qt.rack_overview_page' in sys.modules)",
+                "print('presentation.qt.rack_overview_host' in sys.modules)",
             ],
             cwd=ROOT,
             capture_output=True,
@@ -136,10 +136,13 @@ class RackPaintSurfaceTests(unittest.TestCase):
         self.assertIs(card_paint_types.RackCardEntry, module.RackCardEntry)
         self.assertIs(card_paint_types.paint_power_morph, module.paint_power_morph)
         self.assertIs(card_paint_types.paint_rack_tile, module.paint_rack_tile)
-        self.assertFalse(
-            hasattr(card_paint_types, "_RackBoard"),
-            "QML 绘制项不得再导入 Widgets 宿主的私有符号",
-        )
+        for name in ("RackOverviewHost", "rack_overview_host"):
+            with self.subTest(name=name):
+                self.assertNotIn(
+                    name,
+                    vars(card_paint_types),
+                    "QML 绘制项不得导入或暴露排布宿主符号",
+                )
 
 
 class RackPaintGeometryTests(unittest.TestCase):

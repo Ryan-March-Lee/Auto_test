@@ -31,7 +31,7 @@ from presentation.qt.connection_dialog import ConnectionDialog
 from presentation.qt.connection_worker_binding import ConnectionWorkerBinding
 from presentation.qt.discovery_host import DiscoveryHost
 from presentation.qt.power_configuration_page import PowerConfigurationPage
-from presentation.qt.rack_overview_page import RackOverviewPage
+from presentation.qt.rack_overview_host import RackOverviewHost
 from presentation.qt.run_flow_state import RunFlowState
 from presentation.qt.measurement_stage import MEASUREMENT_STAGES
 from presentation.qt.measurement_workspace import MeasurementWorkspace
@@ -231,7 +231,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
             self.configuration_session,
             scanner_factory=build_device_scanner_factory(self.paths),
         )
-        self.connection_page.next_requested.connect(self._open_rack_overview_page)
+        self.connection_page.next_requested.connect(self._open_rack_overview)
         self.connection_page.return_welcome_requested.connect(self._return_to_welcome)
         self.connection_page.log_message.connect(self.add_log_message)
         self.test_config_page.discovery_message.connect(self.connection_page.log_message.emit)
@@ -239,7 +239,9 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
             self.connection_page.status_port
         )
         self.view_stack.insertWidget(1, self.connection_page)
-        self.rack_page = RackOverviewPage(self)
+        self.rack_page = RackOverviewHost(
+            self, editable=self._rack_edit_allowed
+        )
         self.rack_page.next_requested.connect(self._open_test_configuration_page)
         self.rack_page.back_requested.connect(
             lambda: self._return_to_connection_page(keep_results=True)
@@ -249,7 +251,6 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         self.power_page.next_requested.connect(self._open_workspace_configuration)
         self.view_stack.insertWidget(3, self.power_page)
         if self._quick_wizard_views:
-            self.rack_page.use_quick_view()
             self.power_page.use_quick_form()
         if self.quick_configuration_wizard:
             self.test_config_page.use_quick_form()
@@ -280,6 +281,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         self.configuration_editor.set_test_mode(driver_enabled)
         read_only_reason = self.coordinator.editing_read_only_reason()
         self.configuration_editor.set_read_only(read_only_reason)
+        self.rack_page.refresh()
         if read_only_reason:
             self.add_log_message(f"配置只读: {read_only_reason}")
         # 正常流程会经过仪器排布；每次从欢迎页进入都保证电源页“上一步”可用。
@@ -292,12 +294,12 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         self.view_stack.setCurrentWidget(self.connection_page)
         self._sync_status_panel_visibility()
 
-    def _open_rack_overview_page(self) -> None:
+    def _open_rack_overview(self) -> None:
         """仪表配置完成：先在“仪器排布”确认电源架位，再进入测试配置页。"""
         cards = self.connection_page.selected_card_snapshots()
         # 卡片起点必须在选择页仍可见、布局尚未因切页而变化时冻结；隐藏页面后再取
         # mapToGlobal()，部分 Qt 布局/滚动容器会给出已经失效的全局位置。
-        entries = RackOverviewPage.entries_from_cards(cards)
+        entries = RackOverviewHost.entries_from_cards(cards)
         self.view_stack.setCurrentWidget(self.rack_page)
         self.rack_page.enter(entries, driver_enabled=self._current_driver_mode())
         self._restore_loaded_rack_layout()
@@ -350,6 +352,14 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         enter()
         self.view_stack.setCurrentWidget(self.connection_page)
         self._sync_status_panel_visibility()
+
+    def _rack_edit_allowed(self) -> bool:
+        """排布在只读配置或 Mock 会话下保持只读，和独立向导门禁一致。"""
+        editor = getattr(self, "configuration_editor", None)
+        return not (
+            getattr(editor, "read_only_reason", None)
+            or self.coordinator.simulation_read_only_reason()
+        )
 
     def _current_driver_mode(self) -> bool:
         """当前配置会话的驱动模式；测量进行中始终使用冻结运行的模式。"""

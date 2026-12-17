@@ -142,7 +142,6 @@ REGISTERED_PAGE_MODULES = frozenset(
     {
         "test_configuration_page",
         "power_configuration_page",
-        "rack_overview_page",
         "cable_loss_page",
         "driver_mapping_page",
         "amplifier_page",

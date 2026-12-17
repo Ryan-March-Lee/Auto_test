@@ -345,7 +345,8 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertFalse(window.power_page.back_btn.isHidden())
         self.assertEqual(window.power_page.rack_slots(), {"DP8B1519": 4})
         self.assertEqual(window.rack_page.slot_assignments(), {"DP8B1519": 4})
-        self.assertTrue(window.rack_page.next_btn.isEnabled())
+        self.assertTrue(window.rack_page.state["ready"])
+        self.assertTrue(window.rack_page.all_supplies_placed())
 
         window.test_config_page.previous_step_btn.click()
         self.app.processEvents()
@@ -356,8 +357,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertIs(window.view_stack.currentWidget(), window.rack_page)
         self.assertEqual(window.rack_page.slot_assignments(), {"DP8B1519": 4})
 
-        window.rack_page.back_btn.click()
-        window.rack_page.finish_transition()
+        window.rack_page.request_back()
         self.app.processEvents()
         self.assertIs(window.view_stack.currentWidget(), window.connection_page)
 
@@ -399,8 +399,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         # 按真实向导退到仪表配置页：测试配置 → 电源配置 → 仪器排布 → 仪表配置。
         window.test_config_page.previous_step_btn.click()
         window.power_page.back_btn.click()
-        window.rack_page.back_btn.click()
-        window.rack_page.finish_transition()
+        window.rack_page.request_back()
         self.app.processEvents()
         self.assertIs(window.view_stack.currentWidget(), window.connection_page)
 
@@ -472,8 +471,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertEqual(window.rack_page.slot_assignments(), {"DP8B1519": 4})
 
         window.rack_page.finish_transition()
-        window.rack_page.next_btn.click()
-        window.rack_page.finish_transition()
+        window.rack_page.request_next()
         self.app.processEvents()
         self.assertIs(window.view_stack.currentWidget(), window.power_page)
         channels = window.power_page.build_config()["instruments"]["power_supplies"][
@@ -498,10 +496,10 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
             window.welcome_page.load_config_requested.emit()
         self.app.processEvents()
 
-        from presentation.qt.rack_overview_page import RackOverviewPage
+        from presentation.qt.rack_overview_host import RackOverviewHost
 
         window.rack_page.enter(
-            RackOverviewPage.entries_from_configuration(window.coordinator.config),
+            RackOverviewHost.entries_from_configuration(window.coordinator.config),
             driver_enabled=window._current_driver_mode(),
         )
         self.assertEqual(window.rack_page.slot_assignments(), {})
@@ -895,14 +893,14 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         window.connection_page.request_next()
         self.assertIs(window.view_stack.currentWidget(), window.rack_page)
         self.assertEqual(
-            [label for label, _ in window.rack_page.board._amplifiers()],
-            ["Driver", "DUT"],
+            window.rack_page.chain_labels(),
+            ("Driver", "DUT"),
             "有驱放测试的链路里 Driver 和 DUT 都要在",
         )
         window.rack_page.finish_transition()
-        window.rack_page.next_btn.click()
+        window.rack_page.request_next()
         # 排布页先把除电源卡片外的内容淡出，再进整屏电源配置页展开通道卡片。
-        window.rack_page.finish_transition()
+        self.app.processEvents()
         self.assertIs(window.view_stack.currentWidget(), window.power_page)
         self.assertNotIn(
             "电源配置",
@@ -927,7 +925,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         from PySide6.QtTest import QTest
         from presentation.qt.main_window import MainWindow
         from presentation.qt.quick.host import QuickHost
-        from presentation.qt.rack_overview_page import RackOverviewPage
+        from presentation.qt.rack_overview_host import RackOverviewHost
 
         def image_difference(first, second):
             first = first.convertToFormat(QImage.Format.Format_RGBA8888)
@@ -1001,7 +999,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
             power_card.mapToGlobal(QPoint(0, 0)).toPoint(),
             power_card.size().toSize(),
         )
-        original_entries_from_cards = RackOverviewPage.entries_from_cards
+        original_entries_from_cards = RackOverviewHost.entries_from_cards
 
         def capture_entries(cards):
             self.assertTrue(
@@ -1018,23 +1016,40 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
             return entries
 
         with patch.object(
-            RackOverviewPage,
+            RackOverviewHost,
             "entries_from_cards",
             side_effect=capture_entries,
         ):
             window.connection_page.request_next()
         self.app.processEvents()
         self.assertIs(window.view_stack.currentWidget(), window.rack_page)
-        board = window.rack_page.board
-        self.assertTrue(board.transition_running())
-        self.assertEqual(board.power_supply_ids(), ("DP8B1519",))
+        rack_quick = window.rack_page.findChild(QuickHost)
+        self.assertIsNotNone(rack_quick)
+        self.assertEqual(rack_quick.status(), QuickHost.Status.Ready, rack_quick.errors())
+        root = quick_control(rack_quick, "rackOverviewRoot")
+        self.assertTrue(window.rack_page.transition_running())
+        self.assertEqual(window.rack_page.power_supply_ids(), ("DP8B1519",))
 
-        board._animation.setCurrentTime(0)
-        first = board.grab().toImage().convertToFormat(QImage.Format.Format_RGBA8888)
-        board._animation.setCurrentTime(350)
-        middle = board.grab().toImage().convertToFormat(QImage.Format.Format_RGBA8888)
-        board._animation.setCurrentTime(700)
-        final = board.grab().toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+        first = rack_quick.grab().toImage().convertToFormat(
+            QImage.Format.Format_RGBA8888
+        )
+        self.assertTrue(
+            wait_for_quick(
+                lambda: 0.2 < float(root.property("introProgress")) < 0.9, 1500
+            ),
+            "排布 QML 入场动画未进入中间帧",
+        )
+        middle = rack_quick.grab().toImage().convertToFormat(
+            QImage.Format.Format_RGBA8888
+        )
+        self.assertTrue(
+            wait_for_quick(lambda: not root.property("introRunning"), 2000),
+            "排布 QML 入场动画没有在预期时间内结束",
+        )
+        self.app.processEvents()
+        final = rack_quick.grab().toImage().convertToFormat(
+            QImage.Format.Format_RGBA8888
+        )
 
         self.assertGreater(
             image_difference(first, middle), 0.01,
@@ -1042,12 +1057,14 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         )
         self.assertGreater(
             image_difference(middle, final), 0.01,
-            "电源卡片中间帧应继续收拢到最终设备码卡片",
+            "入场动画应继续收拢到最终排布画面",
         )
 
         window.rack_page.place_supply("DP8B1519", 4)
+        self.app.processEvents()
         power_tile_rect = window.rack_page.power_tile_rects_global()["DP8B1519"]
-        window.rack_page.next_btn.click()
+        click_quick_control(rack_quick, "rackNext")
+        self.app.processEvents()
         self.assertTrue(window.rack_page.next_transition_running())
         original_tile_rects_global = window.rack_page.power_tile_rects_global
 
@@ -1982,11 +1999,11 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         window._return_to_welcome()
         window._enter_test_mode(False)
 
-        window._open_rack_overview_page()
-        self.assertFalse(window.rack_page.board._driver_enabled)
+        window._open_rack_overview()
+        self.assertFalse(window.rack_page.state["driver"])
         self.assertEqual(
-            [label for label, _rect in window.rack_page.board._amplifiers()],
-            ["DUT"],
+            window.rack_page.chain_labels(),
+            ("DUT",),
             "无驱放测试的排布链路里不能出现 Driver",
         )
 
@@ -2017,11 +2034,11 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         window._return_to_welcome()
         window._enter_test_mode(True)
 
-        window._open_rack_overview_page()
-        self.assertTrue(window.rack_page.board._driver_enabled)
+        window._open_rack_overview()
+        self.assertTrue(window.rack_page.state["driver"])
         self.assertEqual(
-            [label for label, _rect in window.rack_page.board._amplifiers()],
-            ["Driver", "DUT"],
+            window.rack_page.chain_labels(),
+            ("Driver", "DUT"),
         )
 
         window.amplifier_page.on_activated()
@@ -2061,11 +2078,11 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         window._enter_test_mode(False)
         self.assertEqual(window.mode_badge.text(), "无驱放测试")
 
-        window._open_rack_overview_page()
-        self.assertFalse(window.rack_page.board._driver_enabled)
+        window._open_rack_overview()
+        self.assertFalse(window.rack_page.state["driver"])
         self.assertEqual(
-            [label for label, _rect in window.rack_page.board._amplifiers()],
-            ["DUT"],
+            window.rack_page.chain_labels(),
+            ("DUT",),
             "新模式 B 的排布链路里不能沿用旧运行的 Driver",
         )
         window.amplifier_page.on_activated()
@@ -2177,8 +2194,8 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         window.connection_page.request_next()
         self.assertIs(window.view_stack.currentWidget(), window.rack_page)
         window.rack_page.finish_transition()
-        window.rack_page.next_btn.click()
-        window.rack_page.finish_transition()
+        window.rack_page.request_next()
+        self.app.processEvents()
         self.assertIs(window.view_stack.currentWidget(), window.power_page)
         window.power_page.finish_card_morph()
         power_before_step_away = copy.deepcopy(window.power_page.build_config())
@@ -2223,9 +2240,10 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertIs(window.view_stack.currentWidget(), window.rack_page)
         window.rack_page.finish_transition()
 
-        window.rack_page.back_btn.click()
-        # 反向动画播完前仍停在排布页。
+        window.rack_page.request_back()
+        # 返程动画播完前仍停在排布页。
         self.assertIs(window.view_stack.currentWidget(), window.rack_page)
+        self.assertTrue(window.rack_page.transition_running())
         window.rack_page.finish_transition()
 
         self.assertIs(window.view_stack.currentWidget(), window.connection_page)

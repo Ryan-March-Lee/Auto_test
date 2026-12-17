@@ -62,7 +62,10 @@ class StageFourDisplayAcceptanceTests(unittest.TestCase):
         self.assertIs(window.view_stack.currentWidget(), window.rack_page)
         for index, supply in enumerate(("DP8B1519", "DP8B0950", "DP8B0885")):
             window.rack_page.place_supply(supply, index)
-        self.wait_until(window.rack_page.next_btn.isEnabled)
+        self.wait_until(
+            lambda: not window.rack_page.transition_running()
+            and window.rack_page.state["ready"]
+        )
         window.rack_page.request_next()
         self.wait_until(lambda: window.view_stack.currentWidget() is window.power_page)
         self.assertIs(window.view_stack.currentWidget(), window.power_page)

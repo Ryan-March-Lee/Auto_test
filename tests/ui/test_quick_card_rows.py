@@ -1,4 +1,4 @@
-"""Device card row heights must come from ``device_cards``, not from QML literals."""
+"""Device card row heights must come from ``instrument_card_model``, not from QML literals."""
 
 import os
 import unittest

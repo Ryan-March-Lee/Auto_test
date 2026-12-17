@@ -1,10 +1,9 @@
-"""发牌、翻牌与收牌场景：Widgets 与 Quick 读取同一份时间轴与画法。
+"""发牌、翻牌与收牌场景：QML 发牌层读取同一份时间轴与画法。
 
 :class:`DealScene` 是一次冻结的画面输入：资产、落点、已翻开状态与时间。
-Widgets 的 :class:`~presentation.qt.card_deal_animation.CardDealAnimation` 在自己的
-``paintEvent`` 里建一份它，``presentation.qt.quick.card_paint_types.CardDealPainted`` 在
-QML 的 ``QQuickPaintedItem`` 里建同一份。两端的弧线、缩放、角度、翻面与牌背粒子因此
-读同一份代码，不再各写一套时间轴。
+``presentation.qt.quick.card_paint_types.CardDealPainted`` 在 QML 的
+``QQuickPaintedItem`` 里建一份它；弧线、缩放、角度、翻面与牌背粒子都读同一份代码，
+不再各写一套时间轴。
 
 :class:`CardDealItem` 描述一张牌的资产、落点与身份；所有时间常量（发牌、翻牌、收牌两段）
 都定义在这里。本模块只画画面与算时间：不持有 ``QWidget``、不连信号、不读页面状态，
@@ -84,7 +83,7 @@ RETURN_FLY_STAGGER_MS = 55
 _BACK_PARTICLE_PHASE_STEP = 0.13
 #: 牌堆最多叠几张：发走一张，剩下的少一层，看得出“牌是从这叠里出去的”。
 DEAL_DECK_DEPTH = 3
-#: 发牌/翻牌阶段名：运行时日志与 :meth:`CardDealAnimation.diagnostics` 使用固定名称。
+#: 发牌/翻牌阶段名：QML 发牌层与运行时诊断使用固定名称。
 DEAL_PHASE_IDLE = "idle"
 DEAL_PHASE_DEALING = "dealing"
 DEAL_PHASE_SETTLING = "settling"
@@ -116,7 +115,7 @@ class CardDealItem:
 
     ``index`` 是这一张在整组里的位置，必须构成 ``0..N-1`` 的连续编号（面板里就是
     卡片在结果区里的显示顺序）。动画按 ``index`` 排序发牌、翻牌，并在翻开时通过
-    :attr:`CardDealAnimation.card_revealed` 原样交回，页面据此恢复对应的真实卡片；
+    ``cardRevealed`` 原样交回，页面据此恢复对应的真实卡片；
     编号必须连续，页面才能把交回的 ``index`` 直接当作卡片列表的下标。``target_rect``
     是覆盖层坐标；动画开始时复制一份，之后调用方再改也不会影响已经开始的画面。
     """
@@ -177,9 +176,8 @@ class DealScene:
     """发牌/收牌画面的一次冻结输入：资产、落点、时间与可见区域。
 
     这一层只画画面，不持有 ``QWidget``、不连信号、不读页面状态：
-    :class:`CardDealAnimation` 在自己的 ``paintEvent`` 里建一份它，
     ``presentation.qt.quick.card_paint_types.CardDealPainted`` 在 QML 的
-    ``QQuickPaintedItem`` 里建同一份。两端的弧线、缩放、角度、翻面与牌背粒子因此
+    ``QQuickPaintedItem`` 里建一份它；弧线、缩放、角度、翻面与牌背粒子因此
     读同一份代码，不再各写一套时间轴。
 
     ``bounds`` 是覆盖层自己的矩形（可见性判断用），``device_pixel_ratio`` 由调用方

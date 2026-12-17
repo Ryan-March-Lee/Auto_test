@@ -28,7 +28,7 @@ class QuickThemeTests(unittest.TestCase):
         for name, value in TOKENS.items():
             self.assertEqual(theme[name], value, name)
 
-    def test_card_geometry_matches_device_cards(self):
+    def test_card_geometry_matches_instrument_card_model(self):
         theme = self.theme()
         self.assertEqual(theme["cardWidth"], instrument_card_model.CARD_WIDTH)
         self.assertEqual(theme["cardHeight"], instrument_card_model.CARD_HEIGHT)

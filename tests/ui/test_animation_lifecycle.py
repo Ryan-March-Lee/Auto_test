@@ -73,11 +73,15 @@ class OverlayLifecycleTests(unittest.TestCase):
     def test_an_animation_only_needs_is_running_and_cancel(self):
         """动画对象只回答“是否在播”与“如何收尾”，不承担页面状态恢复。"""
         from presentation.qt.animation_lifecycle import CancelableAnimation
-        from presentation.qt.card_deal_animation import CardDealAnimation
 
-        animation = CardDealAnimation()
-        self.addCleanup(animation.deleteLater)
+        class _SampleAnimation:
+            def is_running(self):
+                return False
 
+            def cancel(self, *, reveal=True, reason="unspecified"):
+                return None
+
+        animation = _SampleAnimation()
         self.assertIsInstance(animation, CancelableAnimation)
         self.assertFalse(animation.is_running())
         self.assertIsNone(

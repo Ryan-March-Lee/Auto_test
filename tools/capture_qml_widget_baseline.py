@@ -124,7 +124,7 @@ def _prepare_fixture(root: Path, *, no_driver: bool = False) -> None:
 
 
 def _child_source(frontend: str, fixture: Path, page: str, output: Path,
-                  measurement_parity: bool = False, rack_parity: bool = False,
+                  measurement_parity: bool = False,
                   power_parity: bool = False,
                   test_configuration_parity: bool = False) -> str:
     return f'''\
@@ -436,12 +436,6 @@ else:
         raise RuntimeError(f"Wrong QML page for {{page_name}}: {{wizard.page}}")
 
 record = capture(page_name)
-if {rack_parity!r}:
-    from tools.capture_rack_parity import capture_rack_states
-    record["rackParity"] = capture_rack_states(
-        frontend, window, None if frontend == "widgets" else wizard, output, pump,
-        run_discovery, continue_from_discovery,
-    )
 if {measurement_parity!r}:
     from tools.capture_measurement_parity import capture_measurement_states
     record["measurementParity"] = capture_measurement_states(
@@ -479,7 +473,7 @@ pump(5)
 
 
 def _run_capture(frontend: str, page: str, fixture: Path, output: Path,
-                 measurement_parity: bool = False, rack_parity: bool = False,
+                 measurement_parity: bool = False,
                  power_parity: bool = False,
                  test_configuration_parity: bool = False) -> dict:
     environment = dict(os.environ)
@@ -496,7 +490,7 @@ def _run_capture(frontend: str, page: str, fixture: Path, output: Path,
             script_path = Path(temporary) / f"{frontend}_{page}.py"
             script_path.write_text(
                 _child_source(frontend, fixture, page, output, measurement_parity,
-                              rack_parity, power_parity, test_configuration_parity),
+                              power_parity, test_configuration_parity),
                 encoding="utf-8",
             )
             completed = subprocess.run(
@@ -534,7 +528,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--page", choices=PAGES, action="append")
     parser.add_argument("--measurement-parity", action="store_true",
                         help="Also capture geometry, live data, and transitions for one measurement page")
-    parser.add_argument("--rack-parity", action="store_true", help="Capture rack states and synchronized flight frames")
+    parser.add_argument("--rack-parity", action="store_true",
+                        help="已随 H9a 退役；用于输出按归档提交复现排布对比的说明")
     parser.add_argument("--power-parity", action="store_true",
                         help="Capture power states, critical rectangles and card animation frames")
     parser.add_argument("--test-configuration-parity", action="store_true",
@@ -543,8 +538,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="已随 H6 退役；用于输出按归档提交复现历史基线的说明")
     parser.add_argument("--no-driver", action="store_true", help="Use the direct-drive amplifier fixture")
     args = parser.parse_args(argv)
-    if args.rack_parity and args.page != ["rack"]:
-        parser.error("--rack-parity requires --page rack")
+    if args.rack_parity:
+        parser.error("--rack-parity 的 Widgets 排布页已在 H9a 退役；历史排布对比请按归档提交复现")
     if args.power_parity and args.page != ["power"]:
         parser.error("--power-parity requires --page power")
     if args.test_configuration_parity and args.page != ["test_configuration"]:
@@ -580,7 +575,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"Capturing {page}/{frontend} ...", flush=True)
                     records[f"{page}.{frontend}"] = _run_capture(
                         frontend, page, fixture, output, args.measurement_parity,
-                        args.rack_parity, args.power_parity,
+                        args.power_parity,
                         args.test_configuration_parity,
                     )
             widgets, qml = (records[f"{page}.{frontend}"] for frontend in ("widgets", "qml"))
@@ -659,12 +654,6 @@ def main(argv: list[str] | None = None) -> int:
                         f"Measurement parity failed for {page}: "
                         f"{output / 'geometry.json'}; {', '.join(offenders) or 'flags'}"
                     )
-            if args.rack_parity:
-                from tools.capture_rack_parity import compare_rack_states
-                comparison = compare_rack_states(widgets, qml)
-                (output / "geometry.json").write_text(
-                    json.dumps(comparison, indent=2) + "\n", encoding="utf-8",
-                )
             if args.power_parity:
                 from tools.capture_power_parity import compare_power_states
                 comparison = compare_power_states(widgets, qml)
@@ -697,7 +686,7 @@ def main(argv: list[str] | None = None) -> int:
         "capture": "Fresh process per capture. Full 1280x820 logical client area via QWidget.grab or QQuickWindow.grabWindow; Qt Quick software rendering on both sides, native Windows platform.",
         "animations": "Static end states; Widgets animations and QML wizard motion are disabled before display. The production motion toggle remains visible. QML wizard transitions are checked for a settled state before each grab.",
         "source_files": {
-            "rack": ["presentation/qt/rack_overview_page.py", "presentation/qt/quick/rack_session.py", "presentation/qt/quick/RackOverview.qml"],
+            "rack": ["presentation/qt/rack_overview_host.py", "presentation/qt/quick/rack.py", "presentation/qt/quick/rack_session.py", "presentation/qt/quick/RackOverview.qml"],
             "power": ["presentation/qt/power_configuration_page.py", "presentation/qt/power_card_wall.py", "presentation/qt/quick/power_edit_session.py", "presentation/qt/quick/PowerConfigurationForm.qml"],
             "test_configuration": ["presentation/qt/test_configuration_page.py", "presentation/qt/quick/test_edit_session.py", "presentation/qt/quick/TestConfigurationPage.qml", "presentation/qt/quick/TestConfigurationForm.qml"],
             "cable_loss": ["presentation/qt/cable_loss_page.py", "presentation/qt/quick/measurement_session.py", "presentation/qt/quick/MeasurementWorkspace.qml"],
@@ -746,20 +735,6 @@ def main(argv: list[str] | None = None) -> int:
             }
             for key, record in records.items()
         }
-    if args.rack_parity:
-        common["source_files"]["rack"].extend([
-            "presentation/qt/quick/ConfigurationWindow.qml",
-            "presentation/qt/quick/WizardCardTransition.qml",
-            "presentation/qt/quick/card_paint_types.py",
-            "presentation/qt/quick/configuration_window.py",
-            "presentation/qt/quick/rack.py",
-            "tools/capture_rack_parity.py",
-        ])
-        common["animations"] = "Static states use disabled motion. Flights are frozen at matching OutCubic progress; end frames show the settled page after skipping the remaining motion."
-        common["not_compared"]["rack"] = ["Interactive drag preview pixels"]
-        common["observed_differences"]["rack"] = ["QML retains the motion toggle when enabled; minor outline and antialiasing differences remain."]
-        common["baseline_status"] = "phase_1_rack_evidence; see the page acceptance record"
-        common.pop("next_page")
     if args.power_parity:
         common["source_files"]["power"].extend([
             "presentation/qt/power_card.py",
@@ -921,7 +896,7 @@ def main(argv: list[str] | None = None) -> int:
         lines.append(f"- **{page}**：" + "；".join(OBSERVED_DIFFERENCES[page]))
     lines.extend([
         "",
-        "欢迎页 Widgets 基线已随 H7 退役（欢迎页统一为 QML 宿主）；仪表配置页 Widgets 基线已随 H8a 退役（旧页已删除），两者旧基线均按归档提交复现；`launcher.py --widgets` 已退役并返回非零提示。",
+        "欢迎页 Widgets 基线已随 H7 退役（欢迎页统一为 QML 宿主）；仪表配置页 Widgets 基线已随 H8a 退役（旧页已删除），排布页 Widgets 基线已随 H9a 退役（旧页已删除，混合窗口装配同一 QML 宿主）；旧基线均按归档提交复现，`--history-parity`/`--rack-parity` 已退役并返回非零提示；`launcher.py --widgets` 已退役并返回非零提示。",
         "",
         "## 验证记录",
         "",
@@ -946,8 +921,6 @@ def main(argv: list[str] | None = None) -> int:
             "- `sha256.json` records every PNG produced by this run.",
             "",
         ]
-    if args.rack_parity:
-        lines = ["# QML / Widgets rack parity", "", "See `geometry.json` and `baseline.json` for measured geometry, states and frame times.", ""]
     if args.power_parity:
         lines = [
             "# QML / Widgets power parity",

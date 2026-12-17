@@ -1,6 +1,6 @@
 """发牌、翻牌与收牌共享场景：时间轴、位姿与画法只在 ``card_deal_scene`` 里实现一次。
 
-这里直接对场景模块设门禁：Widgets 宿主与 QML 绘制项读同一份 ``DealScene``，因此
+这里直接对场景模块设门禁：QML 发牌层读取同一份 ``DealScene``，因此
 
 - 场景模块可以在没有 ``QWidget``、没有宿主模块的情况下导入（子进程核对）；
 - 时长、阶段、发牌/翻牌/收牌进度全部由绝对 ``elapsed`` 算出，不逐帧累计；
@@ -72,13 +72,16 @@ class CardDealSceneImportTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "[]", "场景模块不得导入 QWidget")
 
-    def test_scene_module_does_not_import_the_widgets_host(self):
+    def test_scene_module_does_not_import_a_widgets_host(self):
         result = subprocess.run(
             [
                 sys.executable,
                 "-c",
                 "import sys, presentation.qt.card_deal_scene; "
-                "print('presentation.qt.card_deal_animation' in sys.modules)",
+                "print(any(name in sys.modules for name in ("
+                "'presentation.qt.quick.card_paint_types', "
+                "'presentation.qt.quick.host', "
+                "'presentation.qt.rack_overview_host')))",
             ],
             cwd=ROOT,
             capture_output=True,

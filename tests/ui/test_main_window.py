@@ -451,20 +451,19 @@ class MainWindowCloseEventTests(unittest.TestCase):
         self.assertFalse(window._page_signals_connected)
 
 class MainWindowPageReleaseRetryTests(unittest.TestCase):
-    def test_visualization_timeout_does_not_disconnect_measurement_pages(self):
+    def test_page_timeout_does_not_disconnect_measurement_pages(self):
         from types import MethodType, SimpleNamespace
         from unittest.mock import Mock
 
         from presentation.qt.main_window import MainWindow
-        from presentation.qt.visualization_page import VisualizationPage
 
         central = Mock()
         measurement = Mock()
-        visualization = Mock(spec=VisualizationPage)
-        visualization.close.side_effect = [False, True]
+        refusing = Mock()
+        refusing.close.side_effect = [False, True]
         window = SimpleNamespace(
             centralWidget=Mock(return_value=central),
-            pages={"cable_loss": measurement, "visualization": visualization},
+            pages={"test_configuration": refusing, "cable_loss": measurement},
             _page_signals_connected=True,
         )
         window._disconnect_page_signals = Mock(
@@ -480,7 +479,7 @@ class MainWindowPageReleaseRetryTests(unittest.TestCase):
 
         release()
         measurement.close.assert_called_once_with()
-        visualization.close.assert_called_with()
+        refusing.close.assert_called_with()
         central.setEnabled.assert_called_once_with(False)
         window._disconnect_page_signals.assert_called_once_with()
 
@@ -495,7 +494,7 @@ class MainWindowPageReleaseRetryTests(unittest.TestCase):
         page.close.side_effect = [False, True]
         window = SimpleNamespace(
             centralWidget=Mock(return_value=central),
-            pages={"visualization": page},
+            pages={"browsing": page},
             _page_signals_connected=True,
         )
         window._disconnect_page_signals = Mock(side_effect=lambda: setattr(window, "_page_signals_connected", False))
@@ -567,7 +566,7 @@ class StatusPanelPlacementTests(unittest.TestCase):
 
         browsing = SimpleNamespace()
         window.tab_widget = SimpleNamespace(currentWidget=lambda: browsing)
-        window.pages = {"cable_loss": page, "visualization": browsing}
+        window.pages = {"cable_loss": page, "browsing": browsing}
         window._sync_status_panel_visibility()
 
         self.assertTrue(panel.isHidden())

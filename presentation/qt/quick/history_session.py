@@ -16,7 +16,7 @@ from .plot import QuickPlot
 
 
 class _HistoryActionsAdapter(QObject):
-    """Bridge ``HistoryActions.qml`` (shared with the Widgets page) to the session."""
+    """Bridge ``HistoryActions.qml`` to the history session."""
 
     changed = Signal()
 

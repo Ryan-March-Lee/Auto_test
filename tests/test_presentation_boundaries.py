@@ -147,7 +147,6 @@ REGISTERED_PAGE_MODULES = frozenset(
         "cable_loss_page",
         "driver_mapping_page",
         "amplifier_page",
-        "visualization_page",
         "welcome_page",
     }
 )
@@ -174,7 +173,6 @@ PAGE_CONTEXT_FIELDS = (
     "amplifier_realtime_data_callback",
     "clear_realtime_callback",
     "build_configuration",
-    "build_visualization",
 )
 
 # 阶段五：运行流程入口的长期基线。

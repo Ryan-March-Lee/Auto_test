@@ -14,7 +14,7 @@ os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
 from PySide6.QtCore import QMetaObject, QObject
 from PySide6.QtTest import QSignalSpy
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication
 from shiboken6 import isValid
 
 from application.dto import AmplifierFrequencyResult, AmplifierMeasurementResult
@@ -419,89 +419,6 @@ class HistoryWindowShutdownTests(unittest.TestCase):
             self.assertIs(history.history.loaded, loaded)
             for close in session_closes:
                 close.assert_called_once_with()
-
-
-class WidgetsHistoryWindowShutdownTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.app = QApplication.instance() or QApplication([])
-
-    def test_slow_report_keeps_window_pages_and_qml_host_alive_until_retry(self):
-        temporary = TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        paths = PathService(Path(temporary.name))
-        paths.config_file.write_text(json.dumps(fully_valid_gui_config()), encoding="utf-8")
-        window = MainWindow(paths=paths)
-        page = window.visualization_page
-        controls = BlockingTaskControls()
-
-        def cleanup():
-            controls.unblock()
-            if page._runner.busy:
-                self.assertTrue(page.close())
-            destroy_widgets(window)
-            self.assertFalse(
-                isValid(window),
-                "Widgets 主窗口关闭后 C++ 对象仍有效；close() 不能作为销毁证明",
-            )
-
-        self.addCleanup(cleanup)
-        window.show()
-        self.app.processEvents()
-        self.assertTrue(wait_for_quick(
-            lambda: page.data_plot_widget.status() == page.data_plot_widget.Status.Ready
-        ))
-
-        class BlockingReports:
-            def report_for_result(self, result_id):
-                controls()
-                return ResultReportLocation(
-                    result_id, ResultReportState.AVAILABLE, location="reports/report.html"
-                )
-
-        page.run_history_service = BlockingReports()
-        page.history.show(LoadedResultDto(
-            "run::widgets-close::result.json", "result.json",
-            AmplifierMeasurementResult(
-                run_id="widgets-close",
-                frequencies=(AmplifierFrequencyResult(
-                    frequency_ghz="5.2",
-                    sweep_data={"input_power_dut": [-10.0], "output_power_dut": [1.0]},
-                ),),
-            ),
-        ))
-        page.open_test_report()
-        self.assertTrue(controls.wait_started(1000))
-        connections = {
-            key: len(getattr(candidate, "_controller_connections", ()))
-            for key, candidate in window.pages.items()
-        }
-        shutdown = page._runner.shutdown
-
-        with patch.object(
-            page._runner, "shutdown",
-            side_effect=lambda timeout_ms=2000: shutdown(timeout_ms=20),
-        ), patch("presentation.qt.main_window.QMessageBox.question", return_value=QMessageBox.Yes):
-            self.assertFalse(window.close())
-            self.assertTrue(window.isVisible())
-            self.assertTrue(window.centralWidget().isEnabled())
-            self.assertTrue(window._page_signals_connected)
-            self.assertTrue(page.busy)
-            self.assertTrue(isValid(page.data_plot_widget))
-            for key, candidate in window.pages.items():
-                self.assertFalse(getattr(candidate, "_closed", False))
-                self.assertEqual(
-                    len(getattr(candidate, "_controller_connections", ())), connections[key]
-                )
-
-            controls.unblock()
-            self.assertTrue(wait_for_quick(
-                lambda: not page._runner._thread.isRunning()
-            ))
-            self.assertTrue(page.busy)
-            self.assertTrue(window.close())
-            self.assertFalse(window.isVisible())
-            self.assertTrue(page._closed)
 
 
 if __name__ == "__main__":

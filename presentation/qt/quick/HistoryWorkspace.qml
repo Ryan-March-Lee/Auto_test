@@ -4,20 +4,18 @@ import QtQuick.Controls.Basic
 import QtQuick.Dialogs
 import QtQuick.Layouts
 
-// 历史结果页：与 Widgets 入口“数据可视化”页同一版式。
+// 历史结果页：QML 工作台中的只读历史浏览页。
 //
-// 左栏固定 288（与 Widgets 的 MEASUREMENT_LEFT_PANEL_WIDTH 同值）放结果浏览的三个动作与
-// 频点浏览；左栏动作直接复用 Widgets 同款 HistoryActions.qml，频点浏览与上一页/下一页
-// 由该组件的适配器提供，因此两端关键矩形同源。右侧是“可视化结果”测量面：已加载频点带
-// + 双端共用的 PlotFrame 曲线面。两块面都与其他测量页共用 MeasurementSurface（白底、
-// 细边、14px 圆角、底部承托边），与 Widgets 的 build_surface 逐像素同源。
+// 左栏固定 288 放结果浏览的三个动作与频点浏览；动作与频点浏览由 HistoryActions.qml
+// 及适配器提供。右侧是“可视化结果”测量面：已加载频点带与 PlotFrame 曲线面。
+// 两块面都与其他测量页共用 MeasurementSurface（白底、细边、14px 圆角、底部承托边）。
 Item {
     id: root
     objectName: "historyWorkspace"
     required property var history
     required property var theme
     property FileDialog saveDialog: null
-    //: 与 Widgets 的 MEASUREMENT_LEFT_PANEL_WIDTH 同一宽度。
+    //: 固定左栏宽度，供结果浏览动作与频点控件对齐。
     readonly property int leftPanelWidth: 288
     readonly property bool loaded: root.history.loadedName.length > 0
 
@@ -45,8 +43,8 @@ Item {
                     adapter: root.history.historyActions
                 }
             }
-            //: 文件名、忙碌/报告缺失提示与反馈放在控制面下方的留白里；Widgets 基线
-            //: 这一区域没有文字，因此不参与关键矩形对照，只在业务事实上核对。
+            //: 文件名、忙碌/报告缺失提示与反馈放在控制面下方的留白里，
+            //: 不参与关键矩形对照，只在业务事实上核对。
             Label {
                 objectName: "historyLoadedName"
                 Layout.fillWidth: true
@@ -93,8 +91,8 @@ Item {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 spacing: 0
-                //: 与 Widgets 的 FrequencyFilmstrip 同高：有频点时 30px + 10px 间隔，
-                //: 空态完全收起，曲线面从与 Widgets 相同的位置开始。
+                //: 频点带与曲线面高度保持稳定：有频点时 30px + 10px 间隔，
+                //: 空态完全收起。
                 Item {
                     objectName: "historyFrequencyStrip"
                     Layout.fillWidth: true

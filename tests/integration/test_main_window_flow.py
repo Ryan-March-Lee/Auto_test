@@ -15,12 +15,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from application.dto import (
-    AmplifierFrequencyResult,
-    AmplifierMeasurementResult,
-)
-from application.dto.run_history import ResultReportLocation, ResultReportState
-from application.ports.gui_data_service import LoadedResultDto
 from domain.run.models import RunStatus
 from infrastructure.filesystem.paths import PathService
 from infrastructure.persistence.configuration_snapshot_repository import (
@@ -55,21 +49,6 @@ from tests.ui.test_gui_import import gui_dependencies_available
 
 
 _APPLICATION = None
-RUN_ID = "20261028T010203Z_abcdef12"
-RESULT_ID = f"run::{RUN_ID}::results/amplifier_measurement.json"
-REPORT_LOCATION = f"/runs/{RUN_ID}/artifacts/amplifier_report.html"
-
-
-class _StaticReportLocation:
-    """报告定位端口替身：按需返回固定状态，并记录被查询的结果标识。"""
-
-    def __init__(self, report):
-        self.report = report
-        self.result_ids = []
-
-    def report_for_result(self, result_id):
-        self.result_ids.append(result_id)
-        return self.report
 
 
 def _measurement_state(kind: MeasurementKind, status: MeasurementStatus):
@@ -100,25 +79,6 @@ def _measurement_state(kind: MeasurementKind, status: MeasurementStatus):
     else:
         raise AssertionError(f"未覆盖的状态: {status}")
     return ControllerState(kind, status, view)
-
-
-def _loaded_amplifier_result() -> LoadedResultDto:
-    return LoadedResultDto(
-        RESULT_ID,
-        "amplifier_measurement.json",
-        AmplifierMeasurementResult(
-            run_id=RUN_ID,
-            frequencies=(
-                AmplifierFrequencyResult(
-                    frequency_ghz="4.8",
-                    sweep_data={
-                        "input_power_dut": [-20.0],
-                        "output_power_dut": [-9.0],
-                    },
-                ),
-            ),
-        ),
-    )
 
 
 class _UnconfirmedClosePort:
@@ -1148,8 +1108,8 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertNotIn(window.connection_page, pages)
         self.assertTrue(window.status_panel.isHidden())
 
-    def test_workspace_registers_exactly_the_five_remaining_pages(self):
-        """步骤 18：标签栏只剩五个注册页，历史运行页不再出现。"""
+    def test_workspace_registers_exactly_the_four_remaining_pages(self):
+        """步骤 18 / H6：标签栏只剩四个注册页，历史运行页与历史 Widgets 页不再出现。"""
         self._silence_dialogs()
         window = self._window()
 
@@ -1160,7 +1120,6 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
             ("cable_loss", "线损测量"),
             ("driver_mapping", "驱动映射"),
             ("amplifier", "功放测试"),
-            ("visualization", "数据可视化"),
         )
         self.assertEqual(window.tab_widget.count(), len(definitions))
         self.assertEqual(
@@ -1237,9 +1196,8 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertTrue(workspace.configuration_btn.isEnabled())
         self.assertIs(window.status_panel.parentWidget(), window.amplifier_page.status_slot)
 
-        # 标签页不可见时导航被拒绝，QML 仍以实际当前页为准。
-        visualization = window.tab_widget.indexOf(window.visualization_page)
-        window.tab_widget.setTabVisible(visualization, False)
+        # 历史 Widgets 页已退役：阶段条仍共享该只读阶段，但 Widgets 标签页不存在，
+        # 点击后保持当前页与阶段选中不变。
         click_stage(rail, "visualization")
         self.assertIs(window.tab_widget.currentWidget(), window.amplifier_page)
         self.assertTrue(stage_button(rail, "amplifier").property("selected"))
@@ -1510,9 +1468,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
             self.app.processEvents()
             handle.cancel.assert_not_called()
 
-            window.tab_widget.setCurrentWidget(
-                window.visualization_page
-            )
+            window.tab_widget.setCurrentWidget(window.cable_loss_page)
             self.app.processEvents()
 
             self.assertEqual(reveal_mock.call_count, 2)
@@ -2180,46 +2136,6 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertIs(
             rail.display_state_for("driver_mapping"), StageState.PENDING
         )
-
-    def test_visualization_activation_refreshes_report_availability(self):
-        """移除历史页后，切回数据可视化仍按最新报告状态刷新按钮。"""
-        self._silence_dialogs()
-        window = self._window()
-        window._enter_test_mode(False)
-        page = window.visualization_page
-        service = _StaticReportLocation(
-            ResultReportLocation(
-                RESULT_ID,
-                ResultReportState.MISSING,
-                reason="报告缺失",
-            )
-        )
-        page.run_history_service = service
-        page.chooser = _loaded_amplifier_result
-
-        self.assertTrue(page.load_test_data())
-        self.assertTrue(wait_for_quick(
-            lambda: len(service.result_ids) == 1 and not page.busy, 5000
-        ), "首次报告定位未在有界时间内完成")
-        self.assertFalse(page.open_report_button.isEnabled())
-        self.assertEqual(service.result_ids, [RESULT_ID])
-
-        # 切离可视化页后报告在别处补生成；切回时激活钩子必须重新定位。
-        window.tab_widget.setCurrentWidget(window.cable_loss_page)
-        self.assertIs(window.tab_widget.currentWidget(), window.cable_loss_page)
-        service.report = ResultReportLocation(
-            RESULT_ID,
-            ResultReportState.AVAILABLE,
-            location=REPORT_LOCATION,
-        )
-        window.tab_widget.setCurrentWidget(page)
-
-        self.assertIs(window.tab_widget.currentWidget(), page)
-        self.assertTrue(wait_for_quick(
-            lambda: len(service.result_ids) == 2 and not page.busy, 5000
-        ), "重新激活后的报告定位未在有界时间内完成")
-        self.assertTrue(page.open_report_button.isEnabled())
-        self.assertEqual(service.result_ids, [RESULT_ID, RESULT_ID])
 
     def test_previous_step_returns_to_the_power_configuration_page(self):
         """测试配置页的“上一步”回上一级电源配置页，“下一步”再回到同一标签页。"""

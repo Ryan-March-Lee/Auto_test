@@ -870,7 +870,8 @@ class ProductionDependencyTests(unittest.TestCase):
         self.assertNotIn("_legacy_tab", source)
         self.assertNotIn("on_measurement_finished", source)
         self.assertIn("build_configuration=self.create_test_config_tab", source)
-        self.assertIn("build_visualization=self.create_visualization_tab", source)
+        self.assertNotIn("build_visualization", source)
+        self.assertNotIn("create_visualization_tab", source)
         self.assertIn("self.tab_widget.addTab(page, definition.title)", source)
         # 步骤 18：历史运行页已从标签栏移除，窗口不再构造它或为它准备上下文。
         self.assertNotIn("build_run_history", source)
@@ -1074,8 +1075,6 @@ class ProductionDependencyTests(unittest.TestCase):
             ROOT / "presentation" / "qt" / "test_configuration_page.py",
             ROOT / "presentation" / "qt" / "config_projection.py",
             ROOT / "presentation" / "qt" / "history_view_model.py",
-            ROOT / "presentation" / "qt" / "history_result_dialog.py",
-            ROOT / "presentation" / "qt" / "visualization_page.py",
         )
         forbidden_imports = ("infrastructure", "result_storage", "json_result_repository")
         forbidden_calls = {
@@ -1981,7 +1980,7 @@ class ProductionDependencyTests(unittest.TestCase):
             "self.current_freq_index =",
             "self.frequency_list =",
         )
-        for name in ("visualization_page.py",):
+        for name in ("quick/history_session.py",):
             source = (ROOT / "presentation" / "qt" / name).read_text(
                 encoding="utf-8-sig"
             )
@@ -1995,20 +1994,19 @@ class ProductionDependencyTests(unittest.TestCase):
                     )
                 self.assertNotIn("legacy_payload", source)
 
-    def test_visualization_page_only_builds_export_requests(self):
-        """步骤 11：导出由 application 用例执行，页面只描述意图并生成文案。"""
-        source = (ROOT / "presentation" / "qt" / "visualization_page.py").read_text(
+    def test_quick_history_session_only_builds_export_requests(self):
+        """步骤 11 / H6：导出由 application 用例执行，Quick 历史会话只描述导出意图。"""
+        source = (ROOT / "presentation" / "qt" / "quick" / "history_session.py").read_text(
             encoding="utf-8-sig"
         )
         self.assertIn("ExportRequest(", source)
         self.assertIn("ExportFormat", source)
         self.assertIn("self._runner.submit(", source)
-        self.assertIn("service.execute(request)", source)
+        self.assertIn("exports.execute(request)", source)
         self.assertIn("request = ExportRequest(", source)
-        self.assertIn("self.export_service is not service", source)
-        self.assertIn("self.history.loaded is not loaded", source)
-        self.assertIn("ResultExportServicePort", source)
-        self.assertIn("_success_message", source)
+        self.assertIn("self._service_identity[2] is exports", source)
+        self.assertIn("self.history.loaded is loaded", source)
+        self.assertIn("_export_current", source)
         for direct_port_call in (
             "self.result_service",
             ".export_json(",
@@ -2019,23 +2017,19 @@ class ProductionDependencyTests(unittest.TestCase):
             self.assertNotIn(
                 direct_port_call,
                 source,
-                "导出页面不得直接调用导出端口；必须构造 ExportRequest",
+                "导出会话不得直接调用导出端口；必须构造 ExportRequest",
             )
 
-
-    def test_visualization_page_only_requests_reports_through_the_export_use_case(self):
-        """步骤 8：报告只有一个应用层实现，可视化页不再自己生成报告。"""
-        source = (ROOT / "presentation" / "qt" / "visualization_page.py").read_text(
+    def test_quick_history_session_only_requests_reports_through_the_port(self):
+        """步骤 8 / H6：报告只有一个应用层实现，Quick 历史会话只经历史运行端口定位。"""
+        source = (ROOT / "presentation" / "qt" / "quick" / "history_session.py").read_text(
             encoding="utf-8-sig"
         )
-        self.assertIn("ExportRequest(", source)
-        self.assertIn("ExportFormat.REPORT", source)
+        self.assertIn("report_for_result(", source)
         self.assertIn("self._runner.submit(", source)
-        self.assertIn("service.execute(request)", source)
-        self.assertIn("request = ExportRequest(", source)
-        self.assertIn("self.export_service is not service", source)
-        self.assertIn("self.history.loaded is not loaded", source)
-        self.assertIn("ResultExportServicePort", source)
+        self.assertIn("exports.execute(request)", source)
+        self.assertIn("ResultReportLocation", source)
+        self.assertIn("self.history.loaded is loaded", source)
         self.assertIn("loaded.result_id", source)
         # “最新结果”与页面级报告服务都是步骤 8 删除的重复入口，不得重新引入。
         for removed_entry in (
@@ -2048,7 +2042,7 @@ class ProductionDependencyTests(unittest.TestCase):
             self.assertNotIn(
                 removed_entry,
                 source,
-                "可视化页不得自己决定报告来源或复制报告生成规则",
+                "历史会话不得自己决定报告来源或复制报告生成规则",
             )
 
     def test_report_copies_are_rendered_from_the_archived_result_only(self):

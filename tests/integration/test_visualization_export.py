@@ -19,6 +19,7 @@ from application.dto import (
     generate_measurement_id,
     measurement_result_from_document,
 )
+from application.dto.run_history import ResultReportLocation, ResultReportState
 from application.ports.gui_data_service import (
     RESULT_SOURCE_RUN,
     RESULT_SOURCE_STAGE,
@@ -40,7 +41,7 @@ from infrastructure.gui_data_service import ResultExportAdapter, ResultQueryAdap
 from infrastructure.persistence.run_history_repository import FileRunHistoryRepository
 from infrastructure.persistence.run_repository import RunRepository
 from infrastructure.persistence.stage_result_repository import FileStageResultRepository
-from presentation.qt.visualization_page import VisualizationPage, result_plot_series
+from presentation.qt.history_view_model import result_plot_series
 
 
 def _amplifier_result() -> AmplifierMeasurementResult:
@@ -73,18 +74,48 @@ def _driver_result() -> DriverPowerMappingMeasurementResult:
     )
 
 
-def _wait_for_task(page, timeout_ms=5000):
+def _wait_for_session(session, timeout_ms=5000):
     from tests.support.background_task_controls import pump_until
 
-    if not pump_until(lambda: not page._runner.busy, timeout_ms=timeout_ms):
-        raise AssertionError("历史后台任务未在有界时间内完成")
+    if not pump_until(lambda: not session.busy, timeout_ms=timeout_ms):
+        raise AssertionError("历史会话后台任务未在有界时间内完成")
 
 
-def _destroy_page(page) -> None:
-    """离屏用例结束后销毁顶层控件，避免 Qt 对象在后续用例里累积。"""
-    from tests.support.qt_cleanup import destroy_widgets
+class _SessionReports:
+    """历史会话报告端口替身：只记录定位调用，不参与本模块的导出断言。"""
 
-    destroy_widgets(page)
+    def __init__(self):
+        self.result_ids: list[str] = []
+
+    def report_for_result(self, result_id):
+        self.result_ids.append(result_id)
+        return ResultReportLocation(
+            result_id,
+            ResultReportState.NOT_APPLICABLE,
+            reason="模块不评估报告可用性",
+        )
+
+
+def _make_history_session(query, export_service, logs, export_requests):
+    from PySide6.QtWidgets import QApplication
+
+    from presentation.qt.quick.history_session import HistorySession
+
+    QApplication.instance() or QApplication([])
+    session = HistorySession(
+        query,
+        reports=_SessionReports(),
+        exports=export_service,
+        parent=None,
+        can_open=lambda: True,
+        log=logs.append,
+    )
+    session.exportRequested.connect(
+        lambda revision, label, suffix, url: export_requests.append(
+            (revision, label, suffix, url)
+        )
+    )
+    return session
 
 
 class VisualizationDataBoundaryTests(unittest.TestCase):
@@ -319,8 +350,8 @@ class RunHistoryOnlyTests(unittest.TestCase):
                         adapter.load(result_id)
 
 
-class VisualizationPageRequestTests(unittest.TestCase):
-    """步骤 8/11：可视化页只对已加载结果构造 ExportRequest，导出由应用用例执行。"""
+class HistorySessionExportRequestTests(unittest.TestCase):
+    """H6：独立 QML 历史会话只对已加载结果构造 ExportRequest，导出由应用用例执行。"""
 
     RUN_ID = RunHistoryOnlyTests.RUN_ID
 
@@ -332,15 +363,18 @@ class VisualizationPageRequestTests(unittest.TestCase):
         self._temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self._temporary.cleanup)
         self.root = Path(self._temporary.name)
-        # 离屏环境里任何模态对话框都会永久阻塞：统一替身并记录调用。
-        for name in ("warning", "information", "critical"):
-            patcher = patch(f"presentation.qt.visualization_page.QMessageBox.{name}")
-            setattr(self, f"{name}_dialog", patcher.start())
-            self.addCleanup(patcher.stop)
+        self.logs: list[str] = []
+        self.export_requests = []
+        self.sessions = []
+        self.addCleanup(self._cleanup_sessions)
 
-    def _page(self, *, kind="amplifier", load=True):
+    def _cleanup_sessions(self):
+        for session in reversed(self.sessions):
+            _wait_for_session(session)
+            self.assertTrue(session.close())
+
+    def _session(self, *, kind="amplifier", load=True):
         from application.export_service import ResultExportUseCase
-        from presentation.qt.history_view_model import HistoryViewModel
 
         paths = PathService(self.root)
         runs = RunRepository(paths.test_results_dir / "runs")
@@ -394,82 +428,84 @@ class VisualizationPageRequestTests(unittest.TestCase):
                     "cable_losses": {"1.0": {"cable1": 1.0}},
                 },
             )
-        loaded = query.load(query.list_results()[0].result_id)
-        page = VisualizationPage(
-            history=HistoryViewModel(query),
-            chooser=lambda: loaded,
-            export_service=ResultExportUseCase(
-                history=query, exports=ResultExportAdapter(query, paths)
-            ),
+        export_service = ResultExportUseCase(
+            history=query, exports=ResultExportAdapter(query, paths)
         )
+        session = _make_history_session(
+            query, export_service, self.logs, self.export_requests
+        )
+        self.sessions.append(session)
         if load:
-            self.assertTrue(page.load_test_data())
-        self.addCleanup(_destroy_page, page)
-        return page
+            loaded = query.load(query.list_results()[0].result_id)
+            session.history.show(loaded)
+        return session
 
     def test_json_export_writes_the_loaded_history_result(self):
-        page = self._page()
-        target = self.root / "exported.json"
+        from PySide6.QtCore import QUrl
 
+        session = self._session()
+        target = self.root / "exported.json"
         with patch(
-            "presentation.qt.visualization_page.QFileDialog.getSaveFileName",
-            return_value=(str(target), "JSON files (*.json)"),
+            "presentation.qt.quick.history_session.QStandardPaths.writableLocation",
+            return_value=str(self.root),
         ):
-            self.assertFalse(page.export(ExportFormat.JSON))
-            _wait_for_task(page)
+            session.requestExport("json")
+        revision, label, suffix, suggested = self.export_requests[0]
+        self.assertEqual((label, suffix), ("JSON", "json"))
+        self.assertEqual(
+            Path(suggested.toLocalFile()),
+            self.root / "amplifier_measurement.json",
+        )
+
+        session.acceptExport(revision, QUrl.fromLocalFile(str(target)))
+        _wait_for_session(session)
 
         self.assertTrue(target.is_file())
-        self.information_dialog.assert_called_once()
-        message = self.information_dialog.call_args.args[2]
-        self.assertIn(str(target), message)
+        self.assertIn(QUrl.fromLocalFile(str(target)).toLocalFile(), session.feedback)
 
     def test_csv_export_is_rejected_for_non_amplifier_results(self):
-        page = self._page(kind="driver")
+        session = self._session(kind="driver")
         target = self.root / "exported.csv"
 
-        with patch(
-            "presentation.qt.visualization_page.QFileDialog.getSaveFileName",
-            return_value=(str(target), "CSV files (*.csv)"),
-        ):
-            self.assertFalse(page.export(ExportFormat.CSV))
-            _wait_for_task(page)
+        session.requestExport("csv")
 
+        self.assertEqual(self.export_requests, [])
+        self.assertEqual(session.exportRevision, 0)
+        self.assertIn("只有功放测试结果支持", session.feedback)
         self.assertFalse(target.is_file())
-        self.warning_dialog.assert_called_once()
 
     def test_report_export_shows_the_generated_location(self):
-        page = self._page()
+        session = self._session()
 
-        self.assertFalse(page.export(ExportFormat.REPORT))
-        _wait_for_task(page)
+        session.requestExport("report")
+        _wait_for_session(session)
 
-        message = self.information_dialog.call_args.args[2]
-        self.assertIn("test_report.html", message)
-        self.assertTrue(Path(message.split(": ", 1)[1]).is_file())
+        self.assertIn("test_report.html", session.feedback)
+        location = Path(session.feedback.split("已另存：", 1)[1])
+        self.assertTrue(location.is_file())
 
     def test_report_export_requires_an_amplifier_result(self):
-        page = self._page(kind="driver")
+        session = self._session(kind="driver")
 
-        self.assertFalse(page.export(ExportFormat.REPORT))
-        _wait_for_task(page)
+        session.requestExport("report")
+        _wait_for_session(session)
 
-        self.warning_dialog.assert_called_once()
-        self.information_dialog.assert_not_called()
+        self.assertEqual(self.export_requests, [])
+        self.assertIn("只有功放测试结果支持", session.feedback)
+        self.assertNotIn("已另存", session.feedback)
 
-    def test_export_without_a_loaded_result_warns_and_does_nothing(self):
-        page = self._page(load=False)
+    def test_export_without_a_loaded_result_does_nothing(self):
+        session = self._session(load=False)
 
-        with patch(
-            "presentation.qt.visualization_page.QFileDialog.getSaveFileName"
-        ) as dialog:
-            self.assertFalse(page.export(ExportFormat.JSON))
+        session.requestExport("json")
 
-        self.warning_dialog.assert_called_once()
-        dialog.assert_not_called()
+        self.assertEqual(self.export_requests, [])
+        self.assertEqual(session.exportRevision, 0)
+        self.assertEqual(session.feedback, "")
 
 
-class StageDirectoryVisualizationTests(unittest.TestCase):
-    """步骤 19：真实页面从阶段目录列出、加载、绘图并导出。"""
+class StageDirectoryHistorySessionTests(unittest.TestCase):
+    """步骤 19 / H6：独立 QML 历史会话从阶段目录列出、加载、绘图并导出。"""
 
     RUN_ID = "20261112T010203Z_a1b2c3d4"
 
@@ -481,15 +517,18 @@ class StageDirectoryVisualizationTests(unittest.TestCase):
         self._temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self._temporary.cleanup)
         self.root = Path(self._temporary.name)
-        # 离屏环境里任何模态对话框都会永久阻塞：统一替身并记录调用。
-        for name in ("warning", "information", "critical"):
-            patcher = patch(f"presentation.qt.visualization_page.QMessageBox.{name}")
-            setattr(self, f"{name}_dialog", patcher.start())
-            self.addCleanup(patcher.stop)
+        self.logs: list[str] = []
+        self.export_requests = []
+        self.sessions = []
+        self.addCleanup(self._cleanup_sessions)
 
-    def _page(self):
+    def _cleanup_sessions(self):
+        for session in reversed(self.sessions):
+            _wait_for_session(session)
+            self.assertTrue(session.close())
+
+    def _session(self):
         from application.export_service import ResultExportUseCase
-        from presentation.qt.history_view_model import HistoryViewModel
 
         paths = PathService(self.root)
         stage_results = FileStageResultRepository(paths=paths)
@@ -506,43 +545,63 @@ class StageDirectoryVisualizationTests(unittest.TestCase):
             measurement_id=generate_measurement_id(),
             created_at="2026-11-12T01:02:03+00:00",
         )
-        saved = stage_results.save(MeasurementStage.AMPLIFIER, result)
-        loaded = query.load(f"stage::amplifier::{saved.measurement_id}")
-        page = VisualizationPage(
-            history=HistoryViewModel(query),
-            chooser=lambda: loaded,
-            export_service=ResultExportUseCase(
-                history=query, exports=ResultExportAdapter(query, paths)
-            ),
+        stage_results.save(MeasurementStage.AMPLIFIER, result)
+        export_service = ResultExportUseCase(
+            history=query, exports=ResultExportAdapter(query, paths)
         )
-        self.addCleanup(_destroy_page, page)
-        return page, query
+        session = _make_history_session(
+            query, export_service, self.logs, self.export_requests
+        )
+        self.sessions.append(session)
+        return session, query
 
-    def test_stage_result_is_drawn_by_the_real_page(self):
-        page, query = self._page()
+    def _load_stage_result(self, session):
+        session.openPicker()
+        _wait_for_session(session)
+        self.assertEqual(len(session.rows), 1)
+        session.select(0)
+        session.loadSelected()
+        from tests.support.background_task_controls import pump_until
 
+        self.assertTrue(
+            pump_until(
+                lambda: session.history.loaded is not None and not session.busy,
+                timeout_ms=5000,
+            ),
+            (session.errorText, session.logs if hasattr(session, "logs") else self.logs),
+        )
+
+    def test_stage_result_is_drawn_by_the_real_session(self):
+        from presentation.qt.plot_figure import ALL_PANELS
+
+        session, query = self._session()
         [row] = query.list_results()
         self.assertEqual(row.source, RESULT_SOURCE_STAGE)
-        self.assertTrue(page.load_test_data())
+        self._load_stage_result(session)
 
-        # 频率按数值排序（4.8 在前），真实绘图控件拿到了数据。
-        self.assertIn("4.8", page.freq_label.text())
-        self.assertTrue(page.data_plot_widget.ax1.lines)
-        self.assertTrue(page.data_plot_widget.ax2.lines)
-        self.assertTrue(page.save_as_button.isEnabled())
+        # 频率按数值排序（4.8 在前），Quick 图表适配器与面板拿到了数据。
+        self.assertTrue(session.frequencyText.startswith("4.8 GHz"))
+        self.assertEqual(session._plot.adapter.frequencies, [4.8, 5.2, 10.0])
+        self.assertEqual(session._plot.adapter.frequencyIndex, 0)
+        self.assertEqual(session._plot.panel_keys(), ALL_PANELS)
+        self.assertTrue(session.actionsEnabled)
+        self.assertTrue(session.historyActions.canSave)
 
     def test_stage_result_json_export_copies_the_authoritative_file(self):
-        page, query = self._page()
-        self.assertTrue(page.load_test_data())
+        from PySide6.QtCore import QUrl
+
+        session, query = self._session()
+        self._load_stage_result(session)
         [row] = query.list_results()
         target = self.root / "stage_export.json"
-
         with patch(
-            "presentation.qt.visualization_page.QFileDialog.getSaveFileName",
-            return_value=(str(target), "JSON files (*.json)"),
+            "presentation.qt.quick.history_session.QStandardPaths.writableLocation",
+            return_value=str(self.root),
         ):
-            self.assertFalse(page.export(ExportFormat.JSON))
-            _wait_for_task(page)
+            session.requestExport("json")
+        revision, _label, _suffix, _suggested = self.export_requests[0]
+        session.acceptExport(revision, QUrl.fromLocalFile(str(target)))
+        _wait_for_session(session)
 
         self.assertEqual(target.read_bytes(), query.read_bytes(row.result_id))
 

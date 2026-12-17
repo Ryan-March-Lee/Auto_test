@@ -960,14 +960,14 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H6 退役历史结果 Widgets 页面
 
-- [ ] **H6** 完成。预计一天。依赖 H5。
+- [x] **H6** 完成。预计一天。依赖 H5。
 - **变更类别**为纯删除 / 退役。
-- **修改范围**为 `presentation/qt/visualization_page.py`、`presentation/qt/history_result_dialog.py`、`presentation/qt/pages.py`（历史页面工厂）、`tests/ui/test_visualization_page.py`、`tests/integration/test_visualization_export.py`、`tests/integration/test_history_window_shutdown.py`。
+- **修改范围**为 `presentation/qt/visualization_page.py`、`presentation/qt/history_result_dialog.py`、`presentation/qt/main_window.py`、`presentation/qt/pages.py`、`presentation/qt/quick/history_actions.py`、`presentation/qt/quick/history_session.py`、`presentation/qt/quick/HistoryResults.qml`、`presentation/qt/quick/HistoryWorkspace.qml`、`tests/ui/test_visualization_page.py`、`tests/ui/test_history_result_dialog.py`、`tests/integration/test_visualization_export.py`、`tests/integration/test_history_window_shutdown.py`、`tests/integration/test_main_window_flow.py`、`tests/test_architecture_dependencies.py`、`tests/test_presentation_boundaries.py`、`tests/test_result_export_requests.py`、`tests/test_static_quality_gate.py`、`tests/ui/test_history_view_model.py`、`tests/ui/test_main_window.py`、`tests/ui/test_measurement_left_panel_width.py`、`tests/ui/test_measurement_stage.py`、`tools/benchmark_qml_plots.py`、`tools/capture_history_parity.py`、`tools/capture_qml_widget_baseline.py`、`tools/demo_video_capture.py`（原列 6 文件；零引用清理补齐 19 个直接消费者、门禁与工具，见 D-234）。
 - **执行策略**为迁移报告、导出目的地、载入失败保留结果、后台关闭等断言，解除旧页面和弹窗装配后删除。
 - **技术决定**为保留 `HistoryViewModel`、后台任务和导出服务，原生文件对话框验证继续覆盖独立 QML；历史文件兼容用例保持。
 - **审查判据**为以下任一条不成立即判本步失败。
   - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_visualization_export --integration-module tests.integration.test_history_window_shutdown` 含 `test_visualization_page`、`test_history_view_model` 通过。
-  - 零引用判定：`visualization_page`、`VisualizationPage`、`history_result_dialog` 的零引用命令输出为空。
+  - 零引用判定：`visualization_page`、`VisualizationPage`、`history_result_dialog` 在 `presentation`、`tests`、`tools`、`launcher.py`、`release_manifest.py` 的零引用命令输出为空。
   - 清单核对：历史隔离、报告、导出与关闭用例及完整 Mock 路径通过；台账 H6 行更新。
 - **失败模式**为：原生文件对话框验证随旧页面删除；载入失败保留结果的行为失去覆盖。
 - **证据落点**为执行记录 H6 行、`artifacts/pg05/H6/<用途>/<运行编号>/`（零引用输出）及退役台账 H6 行。
@@ -1151,7 +1151,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 | `CableLossPage`、`CableLossMonitor`、`_CableStatCell`、`_PendingWiring` | H3～H5 期间的 `MainWindow`/`pages.py` 装配、旧窗口测试与采集工具；独立 QML 使用共享会话 | H11（H3 消费者清单） | `artifacts/pg05/H11/zero-ref.txt` |
 | `DriverMappingPage` | H3～H5 期间的 `MainWindow`/`pages.py` 装配、旧窗口测试、静态契约与采集工具；独立 QML 使用 `DriverMappingSession`，存量输入兼容保留共享 `DriverMappingPageResultState` | H11（H4 消费者清单） | `artifacts/pg05/H11/zero-ref.txt` |
 | `AmplifierPage` | H3～H5 期间的 `MainWindow`/`pages.py` 装配、旧窗口测试与恢复生命周期用例；独立 QML 使用共享会话 | H11（H5 消费者清单） | `artifacts/pg05/H11/zero-ref.txt` |
-| `VisualizationPage`、`HistoryResultDialog` | 历史 Widgets 页与旧窗口测试 | H6 | `artifacts/pg05/H6/zero-ref.txt` |
+| `VisualizationPage`、`HistoryResultDialog` | 历史 Widgets 页、旧对话框与旧窗口测试（H6 已删除；保留 `HistoryViewModel`、后台任务/导出服务与独立 QML 历史会话） | H6（已完成） | `artifacts/pg05/H6/analysis/20261217T051041Z-{6f5564d5a9b7,0b54f4b1659b,f9a47d892fbb,2a73efd930ac}/` |
 | `WelcomePage`、`ModeChoiceButton`、`welcome_page.apply_test_mode`（再导出） | 旧欢迎装配与旧测试 | H7 | `artifacts/pg05/H7/zero-ref.txt` |
 | `InstrumentSetupPage` | 仪器配置 Widgets 页 | H8a | `artifacts/pg05/H8a/zero-ref.txt` |
 | `InstrumentDiscoveryPanel` | 发现 Widgets 面板 | H8b | `artifacts/pg05/H8b/zero-ref.txt` |

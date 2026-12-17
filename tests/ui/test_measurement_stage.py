@@ -21,6 +21,10 @@ MEASUREMENT_PAGES = tuple(
 )
 
 
+def _stage_measurement_pages(stages):
+    return tuple(stage for stage in stages if stage.kind is not None)
+
+
 def _descriptor(**overrides):
     return replace(MEASUREMENT_STAGES[0], **overrides)
 
@@ -31,23 +35,28 @@ class MeasurementStageMetadataTests(unittest.TestCase):
             all(isinstance(stage, StageDescriptor) for stage in MEASUREMENT_STAGES)
         )
         self.assertEqual(
-            tuple(stage.key for stage in MEASUREMENT_STAGES),
+            tuple(stage.key for stage in _stage_measurement_pages(MEASUREMENT_STAGES)),
             tuple(definition.key for definition in MEASUREMENT_PAGES),
-            "阶段 key 必须按顺序覆盖 PAGE_DEFINITIONS 的全部测量页",
+            "测量阶段必须按顺序覆盖 PAGE_DEFINITIONS 的全部测量页；visualization 是独立 QML 只读阶段",
         )
         self.assertEqual(
             tuple(stage.order for stage in MEASUREMENT_STAGES),
             tuple(range(1, len(MEASUREMENT_STAGES) + 1)),
         )
         self.assertEqual(
-            {stage.key: stage.title for stage in MEASUREMENT_STAGES},
+            {stage.key: stage.title for stage in _stage_measurement_pages(MEASUREMENT_STAGES)},
             {definition.key: definition.title for definition in MEASUREMENT_PAGES},
-            "阶段标题必须与 PAGE_DEFINITIONS 的测量页标题一致，避免两处文案漂移",
+            "测量阶段标题必须与 PAGE_DEFINITIONS 的测量页标题一致，避免两处文案漂移",
         )
         self.assertNotIn(
             "test_configuration",
             {stage.key for stage in MEASUREMENT_STAGES},
             "测试配置是右侧工具入口，不属于阶段条",
+        )
+        self.assertNotIn(
+            "visualization",
+            {definition.key for definition in PAGE_DEFINITIONS},
+            "Widgets 历史页已退役；数据可视化只由独立 QML 工作台承载",
         )
 
     def test_subtitles_are_static_purpose_text(self):

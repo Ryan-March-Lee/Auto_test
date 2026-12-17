@@ -1,4 +1,4 @@
-"""Qt Quick history controls bound to VisualizationPage actions."""
+"""Qt Quick history controls bound to the Quick history session actions."""
 
 from PySide6.QtCore import QObject, Property, QRect, Signal, Slot
 from PySide6.QtQuick import QQuickItem

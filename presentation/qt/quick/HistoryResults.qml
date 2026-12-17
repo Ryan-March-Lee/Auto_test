@@ -3,7 +3,7 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
-// 历史结果选择弹窗：与 Widgets 的 HistoryResultDialog 同一张表。
+// 历史结果选择弹窗：列出已归档结果的同一张表。
 //
 // 每行一条记录：文件名（左上，可省略）、类型/来源/修改时间（右侧小字）；选中行用主色
 // 浅底与主色描边，鼠标悬停转浅底；底部三个动作（刷新 / 取消 / 加载选中结果），主操作

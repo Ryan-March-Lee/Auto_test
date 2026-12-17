@@ -41,13 +41,12 @@ INTERPRETER = Path(sys.executable).resolve()
 WINDOW_SIZE = (1280, 820)
 PAGES = (
     "welcome", "discovery", "rack", "power", "test_configuration",
-    "cable_loss", "driver_mapping", "amplifier", "history",
+    "cable_loss", "driver_mapping", "amplifier",
 )
 STAGE_BY_PAGE = {
     "cable_loss": "cable_loss",
     "driver_mapping": "driver_mapping",
     "amplifier": "amplifier",
-    "history": "visualization",
 }
 OBSERVED_DIFFERENCES = {
     "welcome": [
@@ -73,9 +72,6 @@ OBSERVED_DIFFERENCES = {
     ],
     "amplifier": [
         "QML 图表绘制区被压缩在结果面的底部，Widgets 则使用可用结果高度；这是阻断级布局差异。",
-    ],
-    "history": [
-        "QML 历史空态缺少 Widgets 左侧完整的操作/频点控件布局。",
     ],
 }
 
@@ -136,8 +132,7 @@ def _prepare_fixture(root: Path, *, no_driver: bool = False) -> None:
 def _child_source(frontend: str, fixture: Path, page: str, output: Path,
                   measurement_parity: bool = False, rack_parity: bool = False,
                   power_parity: bool = False,
-                  test_configuration_parity: bool = False,
-                  history_parity: bool = False) -> str:
+                  test_configuration_parity: bool = False) -> str:
     return f'''\
 import json
 import os
@@ -262,11 +257,6 @@ def capture(name):
             card = window.power_page.card_wall.supply_card("DP8B1519")
             page_state = {{"driver_mode": window.test_config_page.driver_mode_requested(),
                            "dut_channel": card.channel_mode("CH2")}}
-        elif page_name == "history":
-            page_state = {{"mock": window.coordinator.is_mock_mode(),
-                           "simulated_run": window.coordinator.is_simulated_run_active(),
-                           "busy": window.coordinator.controller.is_busy,
-                           "history_loaded": window.visualization_page.history.loaded is not None}}
         else:
             page_state = {{"mock": window.coordinator.is_mock_mode(),
                            "simulated_run": window.coordinator.is_simulated_run_active(),
@@ -286,11 +276,6 @@ def capture(name):
         elif page_name == "test_configuration":
             page_state = {{"driver_mode": wizard.test.driver_mode_requested(),
                            "dut_channel": wizard.power.devices["DP8B1519"]["channels"]["CH2"]["mode"]}}
-        elif page_name == "history":
-            page_state = {{"mock": wizard.coordinator.is_mock_mode(),
-                           "simulated_run": wizard.coordinator.is_simulated_run_active(),
-                           "busy": wizard.coordinator.controller.is_busy,
-                           "history_loaded": wizard.workspace.history.history.loaded is not None}}
         else:
             page_state = {{"mock": wizard.coordinator.is_mock_mode(),
                            "simulated_run": wizard.coordinator.is_simulated_run_active(),
@@ -329,8 +314,6 @@ def capture(name):
     elif stage:
         if page_state["mock"] is not True or page_state["simulated_run"] is not True or page_state["busy"] is not False:
             raise RuntimeError(f"Unexpected simulated workbench state: {{page_state}}")
-        if page_name == "history" and page_state["history_loaded"] is not False:
-            raise RuntimeError(f"History fixture unexpectedly has a loaded result: {{page_state}}")
     return metadata
 
 def run_discovery(driver_enabled=True):
@@ -504,12 +487,6 @@ if {test_configuration_parity!r}:
         frontend, window, None if frontend == "widgets" else wizard, output, pump,
         run_discovery, continue_from_discovery,
     )
-if {history_parity!r}:
-    from tools.capture_history_parity import capture_history_states
-    record["historyParity"] = capture_history_states(
-        frontend, window, None if frontend == "widgets" else wizard, output, pump,
-        run_discovery, continue_from_discovery,
-    )
 print(json.dumps(record, ensure_ascii=True))
 if frontend == "widgets":
     if not window.close():
@@ -532,8 +509,7 @@ pump(5)
 def _run_capture(frontend: str, page: str, fixture: Path, output: Path,
                  measurement_parity: bool = False, rack_parity: bool = False,
                  power_parity: bool = False,
-                 test_configuration_parity: bool = False,
-                 history_parity: bool = False) -> dict:
+                 test_configuration_parity: bool = False) -> dict:
     environment = dict(os.environ)
     environment["QT_QUICK_BACKEND"] = "software"
     environment["PYTHONIOENCODING"] = "utf-8"
@@ -548,8 +524,7 @@ def _run_capture(frontend: str, page: str, fixture: Path, output: Path,
             script_path = Path(temporary) / f"{frontend}_{page}.py"
             script_path.write_text(
                 _child_source(frontend, fixture, page, output, measurement_parity,
-                              rack_parity, power_parity, test_configuration_parity,
-                              history_parity),
+                              rack_parity, power_parity, test_configuration_parity),
                 encoding="utf-8",
             )
             completed = subprocess.run(
@@ -593,7 +568,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--test-configuration-parity", action="store_true",
                         help="Capture test-configuration states, rectangles and focus order")
     parser.add_argument("--history-parity", action="store_true",
-                        help="Capture history states, rectangles and business facts")
+                        help="已随 H6 退役；用于输出按归档提交复现历史基线的说明")
     parser.add_argument("--no-driver", action="store_true", help="Use the direct-drive amplifier fixture")
     args = parser.parse_args(argv)
     if args.rack_parity and args.page != ["rack"]:
@@ -602,8 +577,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--power-parity requires --page power")
     if args.test_configuration_parity and args.page != ["test_configuration"]:
         parser.error("--test-configuration-parity requires --page test_configuration")
-    if args.history_parity and args.page != ["history"]:
-        parser.error("--history-parity requires --page history")
+    if args.history_parity:
+        parser.error("--history-parity 的 Widgets 基线页已在 H6 退役；历史 Widgets 对比请按归档提交复现")
     if args.measurement_parity and (not args.page or len(args.page) != 1 or args.page[0] not in (
             "cable_loss", "driver_mapping", "amplifier")):
         parser.error("--measurement-parity requires exactly one measurement --page")
@@ -634,7 +609,7 @@ def main(argv: list[str] | None = None) -> int:
                     records[f"{page}.{frontend}"] = _run_capture(
                         frontend, page, fixture, output, args.measurement_parity,
                         args.rack_parity, args.power_parity,
-                        args.test_configuration_parity, args.history_parity,
+                        args.test_configuration_parity,
                     )
             widgets, qml = (records[f"{page}.{frontend}"] for frontend in ("widgets", "qml"))
             conditions = ("width", "height", "devicePixelRatio", "logicalDpi", "clientSize",
@@ -734,13 +709,6 @@ def main(argv: list[str] | None = None) -> int:
                     json.dumps(comparison, ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8",
                 )
-            if args.history_parity:
-                from tools.capture_history_parity import compare_history_states
-                comparison = compare_history_states(widgets, qml)
-                (output / "geometry.json").write_text(
-                    json.dumps(comparison, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8",
-                )
     except Exception:
         shutil.rmtree(output, ignore_errors=True)
         raise
@@ -751,7 +719,7 @@ def main(argv: list[str] | None = None) -> int:
         "capture_tool": "tools/capture_qml_widget_baseline.py",
         "window_client_size_logical_px": list(WINDOW_SIZE),
         "fixture": "Each capture gets a fresh temporary data root. The tracked config.mock.json and mock_data/ supply the bundled Mock run. The editable draft and simulated registry are derived from config.mock.json with two supplies.",
-        "data_state": "Discovery page: four selectable devices selected and one unknown. Rack page: DP8B1519 in slot 0 and DP8B0885 in slot 1. Power page: both supplies and both channels OFF. Test configuration page: driver mode enabled; the preceding flow sets DP8B1519 CH2 to DUT before entering the page. Measurement pages: bundled Mock connected, idle, no measurement results. History page: no loaded result.",
+        "data_state": "Discovery page: four selectable devices selected and one unknown. Rack page: DP8B1519 in slot 0 and DP8B0885 in slot 1. Power page: both supplies and both channels OFF. Test configuration page: driver mode enabled; the preceding flow sets DP8B1519 CH2 to DUT before entering the page. Measurement pages: bundled Mock connected, idle, no measurement results.",
         "hardware": "The scanner is explicitly built in SCAN_MODE_SIMULATED using demo_idn_responses from the temporary fixture registry. No TCP scan, VISA resource, or real instrument connection is used.",
         "production_assembly": "QML side uses the independent Qt Quick production entry (build_configuration_window, launched by launcher.py default and --quick-preview). Widgets baseline side uses the internal MainWindow baseline factory for baseline review and archived-commit reproduction; launcher.py --widgets is retired and returns a nonzero retirement notice.",
         "capture": "Fresh process per capture. Full 1280x820 logical client area via QWidget.grab or QQuickWindow.grabWindow; Qt Quick software rendering on both sides, native Windows platform.",
@@ -765,7 +733,6 @@ def main(argv: list[str] | None = None) -> int:
             "cable_loss": ["presentation/qt/cable_loss_page.py", "presentation/qt/quick/measurement_session.py", "presentation/qt/quick/MeasurementWorkspace.qml"],
             "driver_mapping": ["presentation/qt/driver_mapping_page.py", "presentation/qt/quick/measurement_session.py", "presentation/qt/quick/MeasurementWorkspace.qml"],
             "amplifier": ["presentation/qt/amplifier_page.py", "presentation/qt/quick/measurement_session.py", "presentation/qt/quick/MeasurementWorkspace.qml"],
-            "history": ["presentation/qt/visualization_page.py", "presentation/qt/quick/history_session.py", "presentation/qt/quick/HistoryWorkspace.qml", "presentation/qt/quick/MeasurementWorkspace.qml"],
         },
         "tests": {
             "welcome": ["tests/ui/test_quick_host.py", "tests/integration/test_main_window_flow.py"],
@@ -776,7 +743,6 @@ def main(argv: list[str] | None = None) -> int:
             "cable_loss": ["tests/integration/test_main_window_flow.py", "tests/integration/test_simulated_run_lifecycle.py"],
             "driver_mapping": ["tests/integration/test_main_window_flow.py", "tests/integration/test_simulated_run_lifecycle.py"],
             "amplifier": ["tests/integration/test_main_window_flow.py", "tests/integration/test_simulated_run_lifecycle.py"],
-            "history": ["tests/integration/test_run_history_service.py", "tests/integration/test_visualization_export.py"],
         },
         "major_interactions": {
             "welcome": ["Select test mode", "Load a saved configuration"],
@@ -787,7 +753,6 @@ def main(argv: list[str] | None = None) -> int:
             "cable_loss": ["Configure wiring", "Start/stop/load", "Navigate to another stage"],
             "driver_mapping": ["Configure wiring", "Start/stop/load", "Navigate to another stage"],
             "amplifier": ["Configure wiring", "Start/stop/load", "Navigate to another stage"],
-            "history": ["Open/filter/load history", "Browse frequencies", "Open report/export"],
         },
         "not_compared": {
             "welcome": ["Button hover fill/foreground animation", "Link/button focus and pressed states"],
@@ -798,7 +763,6 @@ def main(argv: list[str] | None = None) -> int:
             "cable_loss": ["真实屏幕 DPR≠1、其它窗口尺寸与真实 GPU 渲染", "明细入口展开内容与长频点列表滚动", "原生接线对话框外框（F5 已登记）"],
             "driver_mapping": ["Active/waiting/error/completed states", "Calibration source and graph data", "Connection dialogs"],
             "amplifier": ["Active/waiting/error/completed states", "Calibration sources and graph data", "Connection dialogs"],
-            "history": ["Non-empty history and plotted data", "Picker/load error/export/report dialogs"],
         },
         "screenshots": records,
         "observed_differences": {
@@ -897,38 +861,6 @@ def main(argv: list[str] | None = None) -> int:
             "phase_1_test_configuration_evidence; see the page acceptance record"
         )
         common.pop("next_page")
-    if args.history_parity:
-        common["source_files"]["history"].extend([
-            "presentation/qt/quick/HistoryResults.qml",
-            "presentation/qt/quick/HistoryActions.qml",
-            "presentation/qt/quick/FrequencyStrip.qml",
-            "presentation/qt/quick/PlotFrame.qml",
-            "presentation/qt/history_view_model.py",
-        ])
-        common["tests"]["history"].extend([
-            "tests/ui/test_quick_history_results.py",
-            "tests/ui/test_quick_history_session.py",
-            "tests/ui/test_history_view_model.py",
-            "tests/integration/test_independent_configuration_wizard.py",
-        ])
-        common["capture_helpers"] = ["tools/capture_history_parity.py"]
-        common["animations"] = (
-            "All four states are static; both entries run with Widgets animations "
-            "and QML wizard motion disabled before display."
-        )
-        common["not_compared"]["history"] = [
-            "Native save dialog, report opening and export destination",
-            "History picker dialog/flyout pixels beyond the shared HistoryResults.qml",
-            "QML-only loaded filename and busy/report hint rows below the control surface",
-            "Other sweep lengths, DPR values and window sizes",
-        ]
-        common["observed_differences"]["history"] = [
-            "The Widgets baseline does not render the loaded file name, busy hint or report "
-            "missing hint; the QML page keeps those below the control surface so the compared "
-            "controls and plot keep the same rectangles.",
-        ]
-        common["baseline_status"] = "phase_1_history_evidence; see the page acceptance record"
-        common.pop("next_page")
     source_digests = {}
     for paths in common["source_files"].values():
         for relative in paths:
@@ -944,11 +876,6 @@ def main(argv: list[str] | None = None) -> int:
     source_digests[capture_tool.relative_to(PROJECT_ROOT).as_posix()] = hashlib.sha256(
         capture_tool.read_bytes()
     ).hexdigest()
-    if args.history_parity:
-        history_helper = PROJECT_ROOT / "tools/capture_history_parity.py"
-        source_digests[history_helper.relative_to(PROJECT_ROOT).as_posix()] = (
-            hashlib.sha256(history_helper.read_bytes()).hexdigest()
-        )
     if args.measurement_parity:
         for path in (PROJECT_ROOT / "presentation/qt/quick").glob("*.qml"):
             source_digests[path.relative_to(PROJECT_ROOT).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -1076,17 +1003,6 @@ def main(argv: list[str] | None = None) -> int:
             "- Production windows use isolated Mock fixtures and a fixed 1280×820 logical-pixel client area.",
             "- `baseline.json` records capture conditions, source digests, per-state facts and focus order.",
             "- `geometry.json` records the five state rectangles (default, no driver, multi-segment, invalid input, read-only) and their per-coordinate logical-pixel deltas.",
-            "- `sha256.json` records every PNG produced by this run.",
-            "",
-        ]
-    if args.history_parity:
-        lines = [
-            "# QML / Widgets history parity",
-            "",
-            f"- Base commit: `{current_commit}`.",
-            "- Production windows use isolated Mock fixtures and a fixed 1280×820 logical-pixel client area.",
-            "- `baseline.json` records capture conditions, source digests and per-state business facts.",
-            "- `geometry.json` records the four state rectangles (empty, loaded, busy, report missing) and their per-coordinate logical-pixel deltas.",
             "- `sha256.json` records every PNG produced by this run.",
             "",
         ]

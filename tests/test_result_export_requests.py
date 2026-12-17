@@ -300,18 +300,18 @@ class ExportLayeringTests(unittest.TestCase):
                 offenders, [], f"应用层不得拼接界面文案（{wording}）: {offenders}"
             )
 
-    def test_visualization_page_owns_the_user_wording(self):
+    def test_quick_history_session_owns_the_user_wording(self):
         runtime = self._runtime_strings(
-            ROOT / "presentation" / "qt" / "visualization_page.py"
+            ROOT / "presentation" / "qt" / "quick" / "history_session.py"
         )
 
         self.assertTrue(
-            any("已另存为" in text for text in runtime),
-            "另存为成功文案应由页面生成",
+            any("已另存：" in text for text in runtime),
+            "另存为成功文案应由历史会话生成",
         )
         self.assertTrue(
-            any("测试报告副本已生成" in text for text in runtime),
-            "报告成功文案应由页面生成",
+            any("已请求系统打开测试报告：" in text for text in runtime),
+            "打开报告提示文案应由历史会话生成",
         )
 
     def test_outcome_dto_has_no_message_field(self):

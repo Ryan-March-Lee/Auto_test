@@ -33,7 +33,6 @@ from presentation.qt.instrument_setup_page import InstrumentSetupPage
 from presentation.qt.power_configuration_page import PowerConfigurationPage
 from presentation.qt.rack_overview_page import RackOverviewPage
 from presentation.qt.run_flow_state import RunFlowState
-from presentation.qt.history_view_model import HistoryViewModel
 from presentation.qt.measurement_stage import MEASUREMENT_STAGES
 from presentation.qt.measurement_workspace import MeasurementWorkspace
 from presentation.qt.pages import PageContext, build_pages
@@ -49,7 +48,6 @@ from presentation.qt.stage_result_loading import (
 )
 from presentation.qt.status_panel import StatusPanel
 from presentation.qt.theme import apply_theme, build_stylesheet
-from presentation.qt.visualization_page import VisualizationPage
 from presentation.qt.welcome_page import WelcomePage, apply_test_mode
 from presentation.qt.window_geometry import fit_window_to_screen
 from presentation.qt.window_close import CloseActions, WindowShutdown, confirm_with_wiring
@@ -128,18 +126,6 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
     @property
     def prepared_run(self):
         return self.coordinator.measurement_session.prepared_run
-
-    @property
-    def loaded_data(self):
-        return self.visualization_page.loaded_data
-
-    @property
-    def frequency_list(self):
-        return self.visualization_page.frequency_list
-
-    @property
-    def current_freq_index(self):
-        return self.visualization_page.current_freq_index
 
     @property
     def real_time_data(self):
@@ -391,7 +377,6 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
             amplifier_realtime_data_callback=self.coordinator.store_realtime_data,
             clear_realtime_callback=self.clear_real_time_data,
             build_configuration=self.create_test_config_tab,
-            build_visualization=self.create_visualization_tab,
         )
         self.pages = {}
         for definition, page in build_pages(context):
@@ -426,7 +411,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         """把工作台的动效开关转发给页面里自绘的读数条。
 
         外壳仍拥有开关：它只发一个布尔值，页面只把读数条的淡入与呼吸点落到静态
-        外观；没有自绘动效的页面（线损结果带、测试配置、可视化）自然跳过。
+        外观；没有自绘动效的页面（线损结果带、测试配置）自然跳过。
         """
         for page in getattr(self, "pages", {}).values():
             setter = getattr(page, "set_animations_enabled", None)
@@ -436,8 +421,8 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
     def _on_page_changed(self, index):
         """Keep page activation hooks aligned with the visible tab.
 
-        并不是每个页面都实现激活钩子（例如只读的可视化页）；缺少钩子时直接跳过，
-        而不是让每次切换标签页都抛 ``AttributeError``。
+        并不是每个页面都实现激活钩子；缺少钩子时直接跳过，而不是让每次切换标签页
+        都抛 ``AttributeError``。
         """
         previous = getattr(self, "_active_page_index", -1)
         if previous == index:
@@ -514,28 +499,6 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         )
         self.coordinator.configuration_editor = self.configuration_editor
         return page
-
-    def create_visualization_tab(self):
-        """创建数据可视化选项卡（浏览历史结果，并对已加载结果另存为）"""
-        self.visualization_page = VisualizationPage(
-            # 历史查看状态归只读视图模型：列表、选中项、已加载结果与频率浏览。
-            history=HistoryViewModel(self.gui_data_service.results),
-            # 另存为只有一个应用层实现：页面只提交“对哪条结果、哪种格式”的导出请求。
-            export_service=self.gui_data_service.export_requests,
-            # 报告查看按已加载结果定位归档产物：页面不解析结果标识或路径。
-            run_history_service=self.gui_data_service.run_history,
-            log_callback=self.add_log_message,
-            parent=self,
-        )
-        self.load_data_btn = self.visualization_page.load_data_btn
-        self.open_report_button = self.visualization_page.open_report_button
-        self.save_as_button = self.visualization_page.save_as_button
-        self.save_as_menu = self.visualization_page.save_as_menu
-        self.freq_prev_btn = self.visualization_page.freq_prev_btn
-        self.freq_label = self.visualization_page.freq_label
-        self.freq_next_btn = self.visualization_page.freq_next_btn
-        self.data_plot_widget = self.visualization_page.data_plot_widget
-        return self.visualization_page
 
     def create_status_panel(self):
         """创建唯一的运行状态面板。
@@ -702,11 +665,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         return WindowShutdown(self.coordinator, self.measurement_controller, actions)
 
     def _release_pages_for_close(self) -> None:
-        # Visualization alone has asynchronous teardown: release it first so a
-        # timeout leaves every measurement page connected and usable for retry.
-        pages = sorted(self.pages.values(),
-                       key=lambda page: not isinstance(page, VisualizationPage))
-        for page in pages:
+        for page in self.pages.values():
             if page.close() is False:
                 raise RuntimeError(f"{type(page).__name__} 拒绝关闭")
         self.centralWidget().setEnabled(False)

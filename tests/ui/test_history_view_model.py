@@ -469,8 +469,8 @@ class HistoryViewModelBoundaryTests(unittest.TestCase):
 
     def test_measurement_pages_do_not_call_legacy_payload(self):
         for relative in (
-            "presentation/qt/visualization_page.py",
             "presentation/qt/history_view_model.py",
+            "presentation/qt/quick/history_session.py",
         ):
             called = {
                 node.func.attr

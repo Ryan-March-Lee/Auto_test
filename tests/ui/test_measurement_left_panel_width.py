@@ -1,8 +1,8 @@
-"""门禁：四个左栏页面等宽，且宽度是固定值。
+"""门禁：三个左栏 Widgets 页面等宽，且宽度是固定值。
 
-线损、驱动映射、功放与数据可视化共用同一个“左侧控制栏 + 右侧结果面”结构。四个
-页面只要有一个按自己的 sizeHint 取宽度，切页时整栏就会横向跳动；功放页的校准
-说明曾经把左栏推到 417，而其余页面停在 400。因此宽度只能来自
+线损、驱动映射与功放共用同一个“左侧控制栏 + 右侧结果面”结构；历史结果页已由独立
+QML 工作台承载。三个页面只要有一个按自己的 sizeHint 取宽度，切页时整栏就会横向跳动；
+功放页的校准说明曾经把左栏推到 417，而其余页面停在 400。因此宽度只能来自
 :mod:`presentation.qt.theme` 的单一常量，本模块在装好主题后按真实渲染宽度回归，
 并覆盖窗口变宽、变窄两种情况。
 """
@@ -18,13 +18,11 @@ from PySide6.QtWidgets import QApplication, QDialog, QWidget
 from presentation.qt.amplifier_page import AmplifierPage
 from presentation.qt.cable_loss_page import CableLossPage
 from presentation.qt.driver_mapping_page import DriverMappingPage
-from presentation.qt.history_view_model import HistoryViewModel
 from presentation.qt.status_panel import StatusPanel
 from presentation.qt.theme import (
     MEASUREMENT_LEFT_PANEL_WIDTH,
     apply_theme,
 )
-from presentation.qt.visualization_page import VisualizationPage
 
 
 class _Dialog:
@@ -73,7 +71,6 @@ class MeasurementLeftPanelWidthTests(unittest.TestCase):
                 plot_widget_factory=_Plot,
                 **common,
             ),
-            "visualization": VisualizationPage(history=HistoryViewModel()),
         }
         self.status_panels = []
         for page in self.pages.values():

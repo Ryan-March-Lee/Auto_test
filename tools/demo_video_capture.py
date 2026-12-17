@@ -11,7 +11,7 @@
 3. 回到欢迎页加载内置 ``Mock`` 配置，配置页只读徽标显示「仿真运行」；
 4. 本次运行的仪器排布与电源配置（加载快照时已自动还原）；
 5. 「连接仪器」进入仿真运行：线损（两次接线确认）→ 驱动映射 → 主功放；
-6. 停在工作台并切到数据可视化，方便合成时取结果画面。
+6. 停在工作台并展示结果画面（Widgets 历史结果页已随 H6 退役，脚本停留在当前结果页并记录 result 阶段）。
 
 跑法::
 
@@ -459,8 +459,8 @@ def _run_script(window, app, recorder: Recorder, snapshot, pace: dict, stage_pac
     recorder.phase("amplifier-done")
     _hold(3200)
 
-    window.tab_widget.setCurrentWidget(window.visualization_page)
-    recorder.phase("visualization")
+    # H6 已退役 Widgets 历史结果页；停留在当前结果画面并标记 result 阶段。
+    recorder.phase("result")
     _hold(2200)
     recorder.phase("end")
 

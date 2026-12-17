@@ -124,8 +124,7 @@ def _prepare_fixture(root: Path, *, no_driver: bool = False) -> None:
 
 
 def _child_source(frontend: str, fixture: Path, page: str, output: Path,
-                  measurement_parity: bool = False,
-                  test_configuration_parity: bool = False) -> str:
+                  measurement_parity: bool = False) -> str:
     return f'''\
 import json
 import os
@@ -437,12 +436,6 @@ if {measurement_parity!r}:
     record["measurementParity"] = capture_measurement_states(
         frontend, window, None if frontend == "widgets" else wizard, stage, output, pump,
     )
-if {test_configuration_parity!r}:
-    from tools.capture_test_configuration_parity import capture_test_configuration_states
-    record["testConfigurationParity"] = capture_test_configuration_states(
-        frontend, window, None if frontend == "widgets" else wizard, output, pump,
-        run_discovery, continue_from_discovery,
-    )
 print(json.dumps(record, ensure_ascii=True))
 if frontend == "widgets":
     if not window.close():
@@ -463,8 +456,7 @@ pump(5)
 
 
 def _run_capture(frontend: str, page: str, fixture: Path, output: Path,
-                 measurement_parity: bool = False,
-                 test_configuration_parity: bool = False) -> dict:
+                 measurement_parity: bool = False) -> dict:
     environment = dict(os.environ)
     environment["QT_QUICK_BACKEND"] = "software"
     environment["PYTHONIOENCODING"] = "utf-8"
@@ -478,8 +470,7 @@ def _run_capture(frontend: str, page: str, fixture: Path, output: Path,
         with TemporaryDirectory(prefix="qml-parity-child-") as temporary:
             script_path = Path(temporary) / f"{frontend}_{page}.py"
             script_path.write_text(
-                _child_source(frontend, fixture, page, output, measurement_parity,
-                              test_configuration_parity),
+                _child_source(frontend, fixture, page, output, measurement_parity),
                 encoding="utf-8",
             )
             completed = subprocess.run(
@@ -522,7 +513,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--power-parity", action="store_true",
                         help="已随 H9b 退役；用于输出按归档提交复现电源对比的说明")
     parser.add_argument("--test-configuration-parity", action="store_true",
-                        help="Capture test-configuration states, rectangles and focus order")
+                        help="已随 H10 退役；用于输出按归档提交复现测试配置对比的说明")
     parser.add_argument("--history-parity", action="store_true",
                         help="已随 H6 退役；用于输出按归档提交复现历史基线的说明")
     parser.add_argument("--no-driver", action="store_true", help="Use the direct-drive amplifier fixture")
@@ -531,8 +522,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--rack-parity 的 Widgets 排布页已在 H9a 退役；历史排布对比请按归档提交复现")
     if args.power_parity:
         parser.error("--power-parity 的 Widgets 电源页已在 H9b 退役；历史电源对比请按归档提交复现")
-    if args.test_configuration_parity and args.page != ["test_configuration"]:
-        parser.error("--test-configuration-parity requires --page test_configuration")
+    if args.test_configuration_parity:
+        parser.error("--test-configuration-parity 的 Widgets 测试配置页已在 H10 退役；历史测试配置对比请按归档提交复现")
     if args.history_parity:
         parser.error("--history-parity 的 Widgets 基线页已在 H6 退役；历史 Widgets 对比请按归档提交复现")
     if args.measurement_parity and (not args.page or len(args.page) != 1 or args.page[0] not in (
@@ -564,7 +555,6 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"Capturing {page}/{frontend} ...", flush=True)
                     records[f"{page}.{frontend}"] = _run_capture(
                         frontend, page, fixture, output, args.measurement_parity,
-                        args.test_configuration_parity,
                     )
             widgets, qml = (records[f"{page}.{frontend}"] for frontend in ("widgets", "qml"))
             conditions = ("width", "height", "devicePixelRatio", "logicalDpi", "clientSize",
@@ -642,15 +632,6 @@ def main(argv: list[str] | None = None) -> int:
                         f"Measurement parity failed for {page}: "
                         f"{output / 'geometry.json'}; {', '.join(offenders) or 'flags'}"
                     )
-            if args.test_configuration_parity:
-                from tools.capture_test_configuration_parity import (
-                    compare_test_configuration_states,
-                )
-                comparison = compare_test_configuration_states(widgets, qml)
-                (output / "geometry.json").write_text(
-                    json.dumps(comparison, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8",
-                )
     except Exception:
         shutil.rmtree(output, ignore_errors=True)
         raise
@@ -669,7 +650,7 @@ def main(argv: list[str] | None = None) -> int:
         "source_files": {
             "rack": ["presentation/qt/rack_overview_host.py", "presentation/qt/quick/rack.py", "presentation/qt/quick/rack_session.py", "presentation/qt/quick/RackOverview.qml"],
             "power": ["presentation/qt/power_configuration_host.py", "presentation/qt/quick/power_edit_session.py", "presentation/qt/quick/PowerConfigurationHost.qml", "presentation/qt/quick/PowerConfigurationForm.qml", "presentation/qt/quick/PowerCard.qml"],
-            "test_configuration": ["presentation/qt/test_configuration_page.py", "presentation/qt/quick/test_edit_session.py", "presentation/qt/quick/TestConfigurationPage.qml", "presentation/qt/quick/TestConfigurationForm.qml"],
+            "test_configuration": ["presentation/qt/test_configuration_host.py", "presentation/qt/quick/test_edit_session.py", "presentation/qt/quick/TestConfigurationFormPage.qml", "presentation/qt/quick/TestConfigurationForm.qml"],
             "cable_loss": ["presentation/qt/cable_loss_page.py", "presentation/qt/quick/measurement_session.py", "presentation/qt/quick/MeasurementWorkspace.qml"],
             "driver_mapping": ["presentation/qt/driver_mapping_page.py", "presentation/qt/quick/measurement_session.py", "presentation/qt/quick/MeasurementWorkspace.qml"],
             "amplifier": ["presentation/qt/amplifier_page.py", "presentation/qt/quick/measurement_session.py", "presentation/qt/quick/MeasurementWorkspace.qml"],
@@ -716,39 +697,6 @@ def main(argv: list[str] | None = None) -> int:
             }
             for key, record in records.items()
         }
-    if args.test_configuration_parity:
-        common["source_files"]["test_configuration"].extend([
-            "presentation/qt/configuration_fields.py",
-            "presentation/qt/quick/configuration_form.py",
-            "presentation/qt/config_form_adapter.py",
-            "presentation/qt/config_form_state.py",
-            "presentation/qt/quick/InlineField.qml",
-            "presentation/qt/quick/ConfigComboBox.qml",
-            "presentation/qt/quick/WizardGroup.qml",
-            "tools/capture_test_configuration_parity.py",
-        ])
-        common["tests"]["test_configuration"].extend([
-            "tests/ui/test_config_page.py",
-            "tests/ui/test_quick_power_scan_edit.py",
-            "tests/integration/test_config_save_roundtrip.py",
-        ])
-        common["animations"] = (
-            "All five states are static; both frontends run with Widgets animations disabled "
-            "and QML wizard motion disabled before display."
-        )
-        common["not_compared"]["test_configuration"] = [
-            "Edited numeric values beyond the typed off-grid stop and the read-only freeze",
-            "Finalizing, connecting, cleanup-required and recovery states",
-            "Long-form scrolling and window widths other than 1280x820 / DPR 1",
-        ]
-        common["observed_differences"]["test_configuration"] = [
-            "QML marks invalid fields with a red border; Widgets only reports validation errors "
-            "when the user submits.",
-        ]
-        common["baseline_status"] = (
-            "phase_1_test_configuration_evidence; see the page acceptance record"
-        )
-        common.pop("next_page")
     source_digests = {}
     for paths in common["source_files"].values():
         for relative in paths:
@@ -845,7 +793,7 @@ def main(argv: list[str] | None = None) -> int:
         lines.append(f"- **{page}**：" + "；".join(OBSERVED_DIFFERENCES[page]))
     lines.extend([
         "",
-        "欢迎页 Widgets 基线已随 H7 退役（欢迎页统一为 QML 宿主）；仪表配置页 Widgets 基线已随 H8a 退役（旧页已删除），排布页 Widgets 基线已随 H9a 退役（旧页已删除，混合窗口装配同一 QML 宿主），电源页 Widgets 基线已随 H9b 退役（旧页已删除，混合窗口装配同一 QML 宿主）；旧基线均按归档提交复现，`--history-parity`/`--rack-parity`/`--power-parity` 已退役并返回非零提示；`launcher.py --widgets` 已退役并返回非零提示。",
+        "欢迎页 Widgets 基线已随 H7 退役（欢迎页统一为 QML 宿主）；仪表配置页 Widgets 基线已随 H8a 退役（旧页已删除），排布页 Widgets 基线已随 H9a 退役（旧页已删除，混合窗口装配同一 QML 宿主），电源页 Widgets 基线已随 H9b 退役（旧页已删除，混合窗口装配同一 QML 宿主），测试配置页 Widgets 基线已随 H10 退役（旧页已删除，混合窗口装配同一 QML 宿主）；旧基线均按归档提交复现，`--history-parity`/`--rack-parity`/`--power-parity`/`--test-configuration-parity` 已退役并返回非零提示；`launcher.py --widgets` 已退役并返回非零提示。",
         "",
         "## 验证记录",
         "",
@@ -867,17 +815,6 @@ def main(argv: list[str] | None = None) -> int:
             "- Production windows use isolated Mock fixtures and a fixed 1280×820 logical-pixel client area.",
             "- `baseline.json` records capture conditions, source digests, and per-frontend states and frames.",
             "- `geometry.json` records critical rectangles and their per-coordinate logical-pixel deltas.",
-            "- `sha256.json` records every PNG produced by this run.",
-            "",
-        ]
-    if args.test_configuration_parity:
-        lines = [
-            "# QML / Widgets test-configuration parity",
-            "",
-            f"- Base commit: `{current_commit}`.",
-            "- Production windows use isolated Mock fixtures and a fixed 1280×820 logical-pixel client area.",
-            "- `baseline.json` records capture conditions, source digests, per-state facts and focus order.",
-            "- `geometry.json` records the five state rectangles (default, no driver, multi-segment, invalid input, read-only) and their per-coordinate logical-pixel deltas.",
             "- `sha256.json` records every PNG produced by this run.",
             "",
         ]

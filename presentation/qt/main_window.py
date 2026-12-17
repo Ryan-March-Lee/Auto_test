@@ -25,7 +25,7 @@ from infrastructure.logging.app_logging import setup_logging
 from presentation.qt.application_coordinator import ApplicationCoordinator
 from presentation.qt.configuration_editor import ConfigurationEditor
 from presentation.qt.configuration_snapshot_actions import ConfigurationSnapshotActions
-from presentation.qt.test_configuration_page import TestConfigurationPage
+from presentation.qt.test_configuration_host import TestConfigurationHost
 from presentation.qt.configuration_session import ConfigurationSession
 from presentation.qt.connection_dialog import ConnectionDialog
 from presentation.qt.connection_worker_binding import ConnectionWorkerBinding
@@ -242,7 +242,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         self.rack_page = RackOverviewHost(
             self, editable=self._rack_edit_allowed
         )
-        self.rack_page.next_requested.connect(self._open_test_configuration_page)
+        self.rack_page.next_requested.connect(self._open_test_configuration_step)
         self.rack_page.back_requested.connect(
             lambda: self._return_to_connection_page(keep_results=True)
         )
@@ -251,7 +251,6 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         self.power_page.next_requested.connect(self._open_workspace_configuration)
         self.view_stack.insertWidget(3, self.power_page)
         if self.quick_configuration_wizard:
-            self.test_config_page.use_quick_form()
             self.view_stack.currentChanged.connect(self._cancel_scan_when_leaving_discovery)
 
         central_layout = QVBoxLayout(central_widget)
@@ -300,7 +299,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         self.rack_page.enter(entries, driver_enabled=self._current_driver_mode())
         self._restore_loaded_rack_layout()
 
-    def _open_test_configuration_page(self) -> None:
+    def _open_test_configuration_step(self) -> None:
         """排布完成：进整屏电源配置页，把排布页的电源卡片展开成通道卡片。"""
         # 与选择页卡片起点一样，排布卡片的屏幕位置也要在来源页隐藏前读取。
         start_rects = {} if self._quick_wizard_views else self.rack_page.power_tile_rects_global()
@@ -398,9 +397,11 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
             driver_realtime_data_callback=self.coordinator.store_realtime_data,
             amplifier_realtime_data_callback=self.coordinator.store_realtime_data,
             clear_realtime_callback=self.clear_real_time_data,
-            build_configuration=self.create_test_config_tab,
         )
         self.pages = {}
+        test_config_page = self.create_test_config_tab()
+        self.pages["test_configuration"] = test_config_page
+        self.tab_widget.addTab(test_config_page, "测试配置")
         for definition, page in build_pages(context):
             self.pages[definition.key] = page
             self.tab_widget.addTab(page, definition.title)
@@ -489,8 +490,9 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         return None
 
     def create_test_config_tab(self):
-        """创建测试配置选项卡；配置页与协调器在这里互相登记。"""
-        tab = TestConfigurationPage(self.config, self)
+        """创建测试配置宿主；配置页与协调器在这里互相登记。"""
+        tab = TestConfigurationHost(self.config, self, coordinator=self.coordinator)
+        tab.bind_controller(self.measurement_controller)
         tab.save_requested.connect(self.save_config)
         tab.finalize_run_requested.connect(self._finalize_run)
         tab.cancel_connection_requested.connect(self._connection_binding.cancel)

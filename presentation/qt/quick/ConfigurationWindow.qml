@@ -262,7 +262,7 @@ ApplicationWindow {
         anchors.fill: parent
         active: root.wizard.page === "test" || root.testVisited
         visible: root.wizard.page === "test"
-        sourceComponent: TestConfigurationPage {
+        sourceComponent: TestConfigurationFormPage {
             form: root.testForm
             theme: root.tokens
             workspace: root.workspaceForm

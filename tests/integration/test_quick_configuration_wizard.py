@@ -235,16 +235,16 @@ class QuickWizardTests(unittest.TestCase):
         form = self.host(page)
         self.type_field(form, "freq_startInput", "")
         self.type_field(form, "scan_0_stop_powerInput", "-")
-        self.assertTrue(page._quick_form.previews["frequencyWarning"])
-        self.assertEqual(page._quick_form.previews["frequency"], "")
-        self.assertEqual(page._quick_form.previews["scanWarning"], [True])
-        self.assertNotIn("目标点", page._quick_form.previews["scan"][0])
+        self.assertTrue(page.session.previews["frequencyWarning"])
+        self.assertEqual(page.session.previews["frequency"], "")
+        self.assertEqual(page.session.previews["scanWarning"], [True])
+        self.assertNotIn("目标点", page.session.previews["scan"][0])
         self.assertFalse(page.validate())
         self.assertTrue(window.configuration_editor.is_dirty())
         self.assertTrue(window.configuration_editor.view_model.dirty)
-        fields_before = page._quick_form.fields
-        previews_before = page._quick_form.previews
-        error_before = page._quick_form.state["error"]
+        fields_before = page.session.fields
+        previews_before = page.session.previews
+        error_before = page.session.state["error"]
 
         original = window.power_page.apply_config
         replacement = copy.deepcopy(window.config)
@@ -258,9 +258,9 @@ class QuickWizardTests(unittest.TestCase):
         with patch.object(window.power_page, "apply_config", side_effect=fail_once):
             with self.assertRaises(ConfigBackfillError):
                 window.configuration_editor.apply_config(replacement)
-        self.assertEqual(page._quick_form.fields, fields_before)
-        self.assertEqual(page._quick_form.previews, previews_before)
-        self.assertEqual(page._quick_form.state["error"], error_before)
+        self.assertEqual(page.session.fields, fields_before)
+        self.assertEqual(page.session.previews, previews_before)
+        self.assertEqual(page.session.state["error"], error_before)
         self.assertTrue(window.configuration_editor.is_dirty())
         self.assertTrue(window.configuration_editor.view_model.dirty)
         window.configuration_editor.apply_config(replacement)
@@ -540,8 +540,8 @@ class QuickWizardTests(unittest.TestCase):
         host = self.host(page)
         self.type_field(host, "driver_gainInput", "nan")
         self.type_field(host, "driver_max_input_powerInput", "-")
-        self.assertTrue(page._quick_form.invalid["driver_gain"])
-        self.assertTrue(page._quick_form.invalid["driver_max_input_power"])
+        self.assertTrue(page.session.invalid["driver_gain"])
+        self.assertTrue(page.session.invalid["driver_max_input_power"])
         self.assertFalse(page.validate())
         self.assertTrue(window.configuration_editor.view_model.dirty)
 
@@ -573,17 +573,17 @@ class QuickWizardTests(unittest.TestCase):
         page = window.test_config_page
         config = self.host(page)
         click_quick_control(config, "addScanPlan")
-        self.assertEqual(page._quick_form.scanCount, 2)
-        page._quick_form.edit("scan_1_stop_power", "3")
-        page._quick_form.edit("scan_1_start_power", "2")
-        self.assertTrue(page._quick_form.previews["summaryWarning"])
+        self.assertEqual(page.session.scanCount, 2)
+        page.session.edit("scan_1_stop_power", "3")
+        page.session.edit("scan_1_start_power", "2")
+        self.assertTrue(page.session.previews["summaryWarning"])
         self.assertFalse(page.validate())
-        page._quick_form.edit("scan_1_start_power", "0")
-        self.assertFalse(page._quick_form.previews["summaryWarning"])
+        page.session.edit("scan_1_start_power", "0")
+        self.assertFalse(page.session.previews["summaryWarning"])
         self.assertTrue(page.validate())
         outcome = window.coordinator.save_named_configuration("Two scan segments")
         self.assertTrue(outcome.configuration_saved)
         self.assertIsNotNone(outcome.snapshot, outcome.error)
         self.assertTrue(window.coordinator.load_named_configuration(outcome.snapshot.configuration_path))
-        self.assertEqual(page._quick_form.scanCount, 2)
+        self.assertEqual(page.session.scanCount, 2)
         self.assertEqual([row.values() for row in page.power_scan_plan_rows], [(-10, 1, 0), (0, 1, 3)])

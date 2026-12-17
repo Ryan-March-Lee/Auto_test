@@ -161,7 +161,7 @@ class ConfigurationSessionBoundaryTests(unittest.TestCase):
 
         self.assertNotIn("from PySide6", source)
         self.assertNotIn("import PySide6", source)
-        self.assertNotIn("from .test_configuration_page", source)
+        self.assertNotIn("from .test_configuration_host", source)
         self.assertNotIn("test_config_page.", source)
 
 

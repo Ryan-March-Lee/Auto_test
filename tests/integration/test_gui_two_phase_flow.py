@@ -900,7 +900,7 @@ class ApplicationCoordinatorRunLifecycleTests(unittest.TestCase):
         self.assertEqual(coordinator.config, {"test_frequencies": [2.4]})
 
     def test_load_run_reports_backfill_failure_instead_of_success(self):
-        from presentation.qt.test_configuration_page import ConfigBackfillError
+        from presentation.qt.config_projection import ConfigBackfillError
 
         current_port = _ClosedPort()
         current_run = object()
@@ -1014,12 +1014,12 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def test_finalize_run_signal_is_emitted_after_validation(self):
-        from presentation.qt.test_configuration_page import TestConfigurationPage
+        from presentation.qt.test_configuration_host import TestConfigurationHost
 
-        page = TestConfigurationPage(_fully_valid_gui_config())
+        page = TestConfigurationHost(_fully_valid_gui_config())
         requested = []
         page.finalize_run_requested.connect(lambda: requested.append(True))
-        page.finalize_run_btn.click()
+        page.request_finalize_run()
         self.assertEqual(requested, [True])
 
     def test_finalize_run_is_blocked_when_no_device_is_bound(self):
@@ -1067,11 +1067,11 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
         self.assertTrue(failures, "缺少仪器/频率等配置仍应阻止发起运行")
         self.assertFalse(any("供电角色" in message for message in failures), failures)
 
-    def test_configuration_page_no_longer_exposes_run_id_loading(self):
+    def test_configuration_host_no_longer_exposes_run_id_loading(self):
         """用户界面不再有“加载运行”入口；执行会话只由连接事务在后台创建。"""
-        from presentation.qt.test_configuration_page import TestConfigurationPage
+        from presentation.qt.test_configuration_host import TestConfigurationHost
 
-        page = TestConfigurationPage({})
+        page = TestConfigurationHost({})
 
         for attribute in (
             "load_run_requested",
@@ -1082,17 +1082,17 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
             self.assertFalse(hasattr(page, attribute), attribute)
 
     def test_run_status_label_is_updated_by_the_window(self):
-        from presentation.qt.test_configuration_page import TestConfigurationPage
+        from presentation.qt.test_configuration_host import TestConfigurationHost
 
-        page = TestConfigurationPage({})
+        page = TestConfigurationHost({})
         page.set_run_status(f"当前运行: {RUN_ID}")
-        self.assertEqual(page.run_status_label.text(), f"当前运行: {RUN_ID}")
+        self.assertEqual(page.state["status"], f"当前运行: {RUN_ID}")
 
     def test_apply_config_reflects_a_frozen_run_on_the_widgets(self):
-        from presentation.qt.test_configuration_page import TestConfigurationPage
+        from presentation.qt.test_configuration_host import TestConfigurationHost
         from presentation.qt.power_configuration_host import PowerConfigurationHost
 
-        page = TestConfigurationPage({})
+        page = TestConfigurationHost({})
         power = PowerConfigurationHost({})
         frozen = _fully_valid_gui_config()
         frozen["test_frequencies"] = [2.4, 2.6]
@@ -1101,10 +1101,10 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
         page.apply_config(frozen)
         power.apply_config(frozen)
 
-        self.assertEqual(page.freq_start.value(), 2.4)
-        self.assertEqual(page.freq_stop.value(), 2.6)
-        self.assertEqual(page.freq_step.value(), 0.2)
-        self.assertEqual(page.freq_extra.text(), "")
+        self.assertEqual(page.session.freq_start.value(), 2.4)
+        self.assertEqual(page.session.freq_stop.value(), 2.6)
+        self.assertEqual(page.session.freq_step.value(), 0.2)
+        self.assertEqual(page.session.freq_extra.text(), "")
         self.assertFalse(page.driver_mode_requested())
         built = page.build_config()["instruments"]
         self.assertEqual(built["signal_generator"]["address"], "sim::sg")
@@ -1123,9 +1123,9 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
 
     def test_config_page_build_config_does_not_write_channel_roles(self):
         """步骤 6：通道 role 不再进入保存文档；控件默认值只是旧页面的显示状态。"""
-        from presentation.qt.test_configuration_page import TestConfigurationPage
+        from presentation.qt.test_configuration_host import TestConfigurationHost
 
-        page = TestConfigurationPage({})
+        page = TestConfigurationHost({})
         page.apply_config(_fully_valid_gui_config())
 
         built = page.build_config()
@@ -1135,13 +1135,13 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
         self.assertNotIn("role", channels["CH2"])
 
     def test_config_page_does_not_keep_channel_roles_from_the_configuration(self):
-        from presentation.qt.test_configuration_page import TestConfigurationPage
+        from presentation.qt.test_configuration_host import TestConfigurationHost
         from presentation.qt.power_configuration_host import PowerConfigurationHost
 
         config = _fully_valid_gui_config()
         config["instruments"]["power_supplies"]["DP8B1519"]["channels"]["CH1"]["role"] = "drain"
         config["instruments"]["power_supplies"]["DP8B1519"]["channels"]["CH2"]["role"] = "gate"
-        page = TestConfigurationPage({})
+        page = TestConfigurationHost({})
         power = PowerConfigurationHost({})
         page.apply_config(config)
         power.apply_config(config)
@@ -1157,17 +1157,18 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
         self.assertNotIn("role", channels["CH2"])
 
     def test_apply_config_clears_previous_values(self):
-        from presentation.qt.test_configuration_page import TestConfigurationPage
+        from presentation.qt.test_configuration_host import TestConfigurationHost
         from presentation.qt.power_configuration_host import PowerConfigurationHost
 
-        page = TestConfigurationPage({})
+        page = TestConfigurationHost({})
         power = PowerConfigurationHost({})
         page.apply_config(_fully_valid_gui_config())
         power.apply_config(_fully_valid_gui_config())
         # 先确认配置 A 确实写入了非基线值，避免测试空转。
         built = page.build_config()["instruments"]
         self.assertEqual(built["signal_generator"]["address"], "sim::sg")
-        self.assertEqual(page.start_power.value(), -10.0)
+        first_row = page.power_scan_plan_rows[0]
+        self.assertEqual(first_row.start_power.value(), -10.0)
         self.assertFalse(page.driver_mode_requested())
 
         # 配置 B 为空：所有受控控件必须回到空配置基线，不残留 A 的值。
@@ -1179,23 +1180,24 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
         # 空配置既没有可连接的电源，也没有电源条目或标签页留下上一份配置的参数。
         self.assertEqual(built["power_supplies"], {})
         self.assertEqual(power.power_config_widgets, {})
-        self.assertEqual(page.freq_start.value(), 4.0)
-        self.assertEqual(page.freq_stop.value(), 5.6)
-        self.assertEqual(page.freq_step.value(), 0.4)
-        self.assertEqual(page.freq_extra.text(), "5.8")
-        self.assertEqual(page.start_power.value(), -38.0)
-        self.assertEqual(page.stop_power.value(), -16.0)
-        self.assertEqual(page.power_step.value(), 1.0)
-        self.assertEqual(page.compression_combo.currentText(), "5dB")
-        self.assertEqual(page.attenuator_combo.currentText(), "40dB")
+        self.assertEqual(page.session.freq_start.value(), 4.0)
+        self.assertEqual(page.session.freq_stop.value(), 5.6)
+        self.assertEqual(page.session.freq_step.value(), 0.4)
+        self.assertEqual(page.session.freq_extra.text(), "5.8")
+        first_row = page.power_scan_plan_rows[0]
+        self.assertEqual(first_row.start_power.value(), -38.0)
+        self.assertEqual(first_row.stop_power.value(), -16.0)
+        self.assertEqual(first_row.step.value(), 1.0)
+        self.assertEqual(page.session.compression_combo.currentText(), "5dB")
+        self.assertEqual(page.session.attenuator_combo.currentText(), "40dB")
         self.assertTrue(page.driver_mode_requested())
-        self.assertEqual(page.max_input_power.value(), 33.5)
+        self.assertEqual(page.session.max_input_power.value(), 33.5)
         # 没有任何已绑定/已保存的电源：电源分配不再提供可选项（旧界面默认的 PS1/PS2
         # 来自已被移除的“启用”勾选框，不再是连接来源）。
         self.assertEqual(power.get_enabled_power_supplies(), [])
 
     def test_apply_config_projects_all_supported_fields(self):
-        from presentation.qt.test_configuration_page import TestConfigurationPage
+        from presentation.qt.test_configuration_host import TestConfigurationHost
         from presentation.qt.power_configuration_host import PowerConfigurationHost
 
         frozen = {
@@ -1277,22 +1279,23 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
             },
         }
 
-        page = TestConfigurationPage({})
+        page = TestConfigurationHost({})
         power = PowerConfigurationHost({})
         page.apply_config(frozen)
         power.apply_config(frozen)
 
-        self.assertEqual(page.freq_start.value(), 2.4)
-        self.assertEqual(page.freq_stop.value(), 2.6)
-        self.assertEqual(page.freq_step.value(), 0.2)
-        self.assertEqual(page.freq_extra.text(), "")
-        self.assertEqual(page.start_power.value(), -30.0)
-        self.assertEqual(page.stop_power.value(), -5.0)
-        self.assertEqual(page.power_step.value(), 0.5)
-        self.assertEqual(page.compression_combo.currentText(), "3dB")
-        self.assertEqual(page.attenuator_combo.currentText(), "30dB")
+        self.assertEqual(page.session.freq_start.value(), 2.4)
+        self.assertEqual(page.session.freq_stop.value(), 2.6)
+        self.assertEqual(page.session.freq_step.value(), 0.2)
+        self.assertEqual(page.session.freq_extra.text(), "")
+        first_row = page.power_scan_plan_rows[0]
+        self.assertEqual(first_row.start_power.value(), -30.0)
+        self.assertEqual(first_row.stop_power.value(), -5.0)
+        self.assertEqual(first_row.step.value(), 0.5)
+        self.assertEqual(page.session.compression_combo.currentText(), "3dB")
+        self.assertEqual(page.session.attenuator_combo.currentText(), "30dB")
         self.assertTrue(page.driver_mode_requested())
-        self.assertEqual(page.max_input_power.value(), 25.5)
+        self.assertEqual(page.session.max_input_power.value(), 25.5)
         built = page.build_config()["instruments"]
         # 设备未启用（enabled False）时没有绑定，地址不会留在配置里。
         self.assertNotIn("address", built["signal_generator"])
@@ -1330,27 +1333,28 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
         )
 
     def test_apply_config_matches_a_freshly_built_page(self):
-        from presentation.qt.test_configuration_page import TestConfigurationPage
+        from presentation.qt.test_configuration_host import TestConfigurationHost
         from presentation.qt.power_configuration_host import PowerConfigurationHost
 
         partial = {"test_frequencies": [9.0], "driver_mode": {"enabled": False}}
-        rebuilt = TestConfigurationPage(partial)
+        rebuilt = TestConfigurationHost(partial)
         rebuilt_power = PowerConfigurationHost(partial)
-        page = TestConfigurationPage({})
+        page = TestConfigurationHost({})
         power = PowerConfigurationHost({})
         page.apply_config(_fully_valid_gui_config())
         power.apply_config(_fully_valid_gui_config())
         page.apply_config(partial)
         power.apply_config(partial)
 
-        self.assertEqual(page.freq_start.value(), rebuilt.freq_start.value())
-        self.assertEqual(page.freq_stop.value(), rebuilt.freq_stop.value())
-        self.assertEqual(page.freq_step.value(), rebuilt.freq_step.value())
-        self.assertEqual(page.freq_extra.text(), rebuilt.freq_extra.text())
+        self.assertEqual(page.session.freq_start.value(), rebuilt.session.freq_start.value())
+        self.assertEqual(page.session.freq_stop.value(), rebuilt.session.freq_stop.value())
+        self.assertEqual(page.session.freq_step.value(), rebuilt.session.freq_step.value())
+        self.assertEqual(page.session.freq_extra.text(), rebuilt.session.freq_extra.text())
         self.assertEqual(page.frequency_import_error, rebuilt.frequency_import_error)
-        self.assertEqual(page.start_power.value(), rebuilt.start_power.value())
+        self.assertEqual(page.power_scan_plan_rows[0].start_power.value(), rebuilt.power_scan_plan_rows[0].start_power.value())
         self.assertEqual(
-            page.compression_combo.currentText(), rebuilt.compression_combo.currentText()
+            page.session.compression_combo.currentText(),
+            rebuilt.session.compression_combo.currentText(),
         )
         self.assertFalse(page.driver_mode_requested())
         # 回填结果必须与直接用同一份文档构造的页面完全一致（含仪器连接信息）。
@@ -1362,19 +1366,20 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
         )
 
     def test_apply_config_reports_invalid_payload(self):
-        from presentation.qt.test_configuration_page import ConfigBackfillError, TestConfigurationPage
+        from presentation.qt.config_projection import ConfigBackfillError
+        from presentation.qt.test_configuration_host import TestConfigurationHost
 
-        page = TestConfigurationPage({})
+        page = TestConfigurationHost({})
         for payload in (None, ["not", "a", "mapping"], "text"):
             with self.subTest(payload=payload):
                 with self.assertRaises(ConfigBackfillError):
                     page.apply_config(payload)
 
     def test_apply_config_uses_defaults_for_invalid_field_types(self):
-        from presentation.qt.test_configuration_page import TestConfigurationPage
+        from presentation.qt.test_configuration_host import TestConfigurationHost
         from presentation.qt.power_configuration_host import PowerConfigurationHost
 
-        page = TestConfigurationPage({})
+        page = TestConfigurationHost({})
         power = PowerConfigurationHost({})
         payload = {
             "test_frequencies": ["invalid"],
@@ -1405,27 +1410,27 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
         # 字符串不是合法文本值：布尔回落默认，数字回落基线。仪器连接信息不由控件
         # 编辑，也不在这里做类型容错，留给正式校验在连接前明确报告。
         self.assertTrue(page.driver_mode_requested())
-        self.assertEqual(page.freq_start.value(), 4.0)
-        self.assertEqual(page.freq_stop.value(), 5.6)
-        self.assertEqual(page.freq_step.value(), 0.4)
-        self.assertEqual(page.freq_extra.text(), "5.8")
-        self.assertEqual(page.max_input_power.value(), 33.5)
+        self.assertEqual(page.session.freq_start.value(), 4.0)
+        self.assertEqual(page.session.freq_stop.value(), 5.6)
+        self.assertEqual(page.session.freq_step.value(), 0.4)
+        self.assertEqual(page.session.freq_extra.text(), "5.8")
+        self.assertEqual(page.session.max_input_power.value(), 33.5)
         channel = power.power_config_widgets["PS1"]["channels"]["CH1"]
         self.assertEqual(channel["voltage"].value(), 0.0)
         self.assertEqual(channel["current"].value(), 0.0)
         self.assertFalse(channel["current_protection_enabled"].isChecked())
 
     def test_apply_config_rejects_invalid_frequency_lists(self):
-        from presentation.qt.test_configuration_page import TestConfigurationPage
+        from presentation.qt.test_configuration_host import TestConfigurationHost
 
-        page = TestConfigurationPage({})
+        page = TestConfigurationHost({})
         for bad in (None, "not-a-list", [], ["bad"], [True], [float("nan")], [[]]):
             with self.subTest(bad=bad):
                 page.apply_config({"test_frequencies": bad})
-                self.assertEqual(page.freq_start.value(), 4.0)
-                self.assertEqual(page.freq_stop.value(), 5.6)
-                self.assertEqual(page.freq_step.value(), 0.4)
-                self.assertEqual(page.freq_extra.text(), "5.8")
+                self.assertEqual(page.session.freq_start.value(), 4.0)
+                self.assertEqual(page.session.freq_stop.value(), 5.6)
+                self.assertEqual(page.session.freq_step.value(), 0.4)
+                self.assertEqual(page.session.freq_extra.text(), "5.8")
                 self.assertTrue(page.frequency_import_error)
                 self.assertFalse(page.validate())
 
@@ -1690,7 +1695,7 @@ class MultiPlanGuiToMeasurementFlowTests(unittest.TestCase):
 
     def _page_with_multi_plan(self, *, driver_enabled=False):
         """从 GUI 配置页填写两段计划，返回真实页面读数入口。"""
-        from presentation.qt.test_configuration_page import TestConfigurationPage
+        from presentation.qt.test_configuration_host import TestConfigurationHost
 
         authored = _fully_valid_gui_config(driver_enabled=driver_enabled)
         editing = {
@@ -1698,10 +1703,17 @@ class MultiPlanGuiToMeasurementFlowTests(unittest.TestCase):
             for key, value in authored.items()
             if key not in {"test_plan", "run_mapping"}
         }
-        page = TestConfigurationPage(editing)
+        page = TestConfigurationHost(editing)
         self.addCleanup(self._destroy_page, page)
-        page.power_scan_plan_rows[0].set_values(-20.0, 2.0, -16.0)
-        page.add_power_scan_plan().set_values(-16.0, 1.0, -13.0)
+        first = page.power_scan_plan_rows[0]
+        first.start_power.setValue(-20.0)
+        first.step.setValue(2.0)
+        first.stop_power.setValue(-16.0)
+        page.session.scanAction("add", -1)
+        second = page.power_scan_plan_rows[1]
+        second.start_power.setValue(-16.0)
+        second.step.setValue(1.0)
+        second.stop_power.setValue(-13.0)
         return page
 
     def _official_from_page(self, page, *, driver_enabled=False):

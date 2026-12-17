@@ -5,8 +5,8 @@
 :func:`validate_power_scan_schedule`、:func:`target_input_power_grid`）。这里不重新
 实现步长网格、端点容差或相邻计划比较，避免页面预览与实际测量出现两套解释。
 
-输出是可直接写进 :class:`presentation.qt.power_sweep_plan_row.PowerSweepPlanRow`
-的文本、语义色和 tooltip：
+输出改由 :class:`presentation.qt.quick.test_edit_session.TestEditSession` 消费为 QML
+的字段、点位预览和 tooltip：
 
 - 合法行显示该段实际会进入目标序列的功率点；点多时只显示首尾与总数，完整点列放进
   tooltip，避免把页面撑高；

@@ -32,9 +32,8 @@ QUICK_EDITOR_MODULE = "presentation.qt.quick.test_edit_session"
 #: 共享字段模块的落点：可见标签只允许在这里出现一次。
 FIELD_SOURCE = QT_ROOT / "configuration_fields.py"
 FORBIDDEN_IN_QUICK_EDITOR_CHAIN = {
-    "presentation.qt.config_page_widgets",
-    "presentation.qt.input_controls",
     "presentation.qt.quick.configuration_form",
+    "presentation.qt.test_configuration_host",
 }
 
 
@@ -108,10 +107,11 @@ class VisibleLabelTests(unittest.TestCase):
         )
 
     def test_qml_bindings_and_form_read_the_shared_labels(self):
-        for relative in ("quick/configuration_form.py", "quick/test_edit_session.py"):
-            source = (QT_ROOT / relative).read_text(encoding="utf-8-sig")
-            self.assertIn("form_field_labels", source)
-            self.assertIn("def labels(self)", source)
+        source = (QT_ROOT / "quick" / "test_edit_session.py").read_text(
+            encoding="utf-8-sig"
+        )
+        self.assertIn("form_field_labels", source)
+        self.assertIn("def labels(self)", source)
         form = (QT_ROOT / "quick" / "TestConfigurationForm.qml").read_text(
             encoding="utf-8-sig"
         )
@@ -176,7 +176,7 @@ class InputRangeTests(unittest.TestCase):
         source = QUICK_EDITOR.read_text(encoding="utf-8")
         self.assertIn("POWER_RANGE_DBM", source)
         self.assertIn("POWER_STEP_RANGE_DB", source)
-        self.assertNotIn("config_page_widgets", source)
+        self.assertNotIn("PySide6.QtWidgets", source)
 
 
 class QuickEditorImportChainTests(unittest.TestCase):
@@ -197,8 +197,8 @@ class QuickEditorImportChainTests(unittest.TestCase):
     def test_the_gate_would_flag_the_forbidden_forms_the_scanner_must_see(self):
         """绝对包内导入是合法写法，门禁必须解析它而不是抛异常跳过。"""
         cases = (
-            ("from presentation.qt import config_page_widgets\n", "presentation.qt.config_page_widgets"),
-            ("from .. import config_page_widgets\n", "presentation.qt.config_page_widgets"),
+            ("from presentation.qt import configuration_fields\n", "presentation.qt.configuration_fields"),
+            ("from .. import configuration_fields\n", "presentation.qt.configuration_fields"),
             ("from presentation.qt import power_form_state as state\n", "presentation.qt.power_form_state"),
         )
         for source, expected in cases:

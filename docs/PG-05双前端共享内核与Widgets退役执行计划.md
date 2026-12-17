@@ -1044,17 +1044,17 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H10 退役测试配置 Widgets 页面
 
-- [ ] **H10** 完成。预计一天。依赖 H9b。
+- [x] **H10** 完成。预计一天。依赖 H9b。
 - **变更类别**为纯删除 / 退役。
-- **修改范围**为 `presentation/qt/test_configuration_page.py`、`presentation/qt/config_form_bindings.py`、`presentation/qt/config_form_adapter.py`、`presentation/qt/quick/configuration_form.py`（混合宿主绑定部分）、`presentation/qt/pages.py`（测试配置页面工厂）、`tests/ui/test_config_page.py`。
-- **执行策略**为迁移配置往返、只读、连接交接与清理失败覆盖，删除页面和 `quick/configuration_form.py` 的混合宿主绑定部分。
-- **技术决定**为保留共享字段描述、编辑状态、表单适配及最终化事务；输入辅助按实际剩余调用方处理，QML 只保留纯字段与校验绑定。
+- **修改范围**为删除 `presentation/qt/test_configuration_page.py`、`presentation/qt/config_page_widgets.py`、`presentation/qt/input_controls.py`、`presentation/qt/power_sweep_plan_row.py`、`presentation/qt/quick/TestConfigurationPage.qml`（字节等价重命名为 `presentation/qt/quick/TestConfigurationFormPage.qml`）、`tools/capture_test_configuration_parity.py`、`tests/ui/test_config_page_widgets.py`、`tests/ui/test_power_sweep_plan_row.py`；新增 `presentation/qt/test_configuration_host.py`、`docs/pg05/evidence/H10.json`；修改 `presentation/qt/config_form_adapter.py`（仅注释/引用改指宿主）、`presentation/qt/quick/configuration_form.py`（移除混合宿主绑定，仅保留 `mount_form`）、`presentation/qt/pages.py`（移除测试配置页面工厂与 `PageContext.build_configuration`）、`presentation/qt/main_window.py`（改用 `TestConfigurationHost` 并直接注册测试配置标签页）、`presentation/qt/quick/ConfigurationWindow.qml`、`presentation/qt/quick/TestConfigurationForm.qml`、`presentation/qt/{configuration_editor,configuration_fields,configuration_session,power_scan_preview}.py`（注释/文档改指）、`tests/integration/{device_discovery/support,test_gui_two_phase_flow,test_main_window_flow,test_quick_configuration_wizard}.py`、`tests/support/presentation_imports.py`、`tests/test_{architecture_dependencies,configuration_view_model,device_binding,presentation_boundaries}.py`、`tests/ui/{test_application_coordinator,test_config_form_adapter,test_config_page,test_config_projection,test_configuration_fields,test_configuration_session,test_connection_page_port,test_gui_config_readers,test_gui_pages,test_presentation_imports,test_quick_discovery_layout,test_quick_power_scan_edit}.py`、`tools/{capture_qml_widget_baseline,launch_stage_four_display_acceptance}.py`（原白名单 `presentation/qt/config_form_bindings.py` 经核对无需修改并保留；受审 44 状态条目 = 33 修改 + 8 删除 + 3 未跟踪新增，见 D-253～D-255）。
+- **执行策略**为迁移配置往返、只读、连接交接与清理失败覆盖，删除页面和 `quick/configuration_form.py` 的混合宿主绑定部分；旧输入辅助/计划行控件与旧专属测试按零调用方清理；混合窗口在 H11 前由新增 `TestConfigurationHost` 挂载共享 QML 表单，测试配置页零引用清理覆盖直接消费者、静态门禁与采集/验收工具（D-253/D-254）。
+- **技术决定**为保留共享字段描述、编辑状态、表单适配及最终化事务；输入辅助按实际剩余调用方处理（`config_page_widgets.py`/`input_controls.py`/`power_sweep_plan_row.py` 已无生产调用方并删除，`power_scan_preview.py` 保留），QML 只保留纯字段与校验绑定；`TestConfigurationHost` 以 `TestEditSession`/`ConfigurationFormAdapter`/`ConfigurationViewModel` 为单一来源承接旧页窄信号、页面生命周期、只读/模拟/最终化/清理/重连门禁、设备绑定与配置回填事务，混合窗口统一采用共享会话严格驱动字段校验（D-255）；`capture_qml_widget_baseline.py --test-configuration-parity` 明确退役退出 2，`--page test_configuration` 保留混合窗口静态基线采集（D-254）。
 - **审查判据**为以下任一条不成立即判本步失败。
   - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_config_save_roundtrip --integration-module tests.integration.test_independent_configuration_wizard` 含 `test_config_page` 通过。
-  - 零引用判定：`TestConfigurationPage`、`test_configuration_page` 的零引用命令输出为空。
+  - 零引用判定：`TestConfigurationPage`、`test_configuration_page` 的零引用命令输出为空（固定路径 `git grep -n -w ... -- presentation tests tools launcher.py release_manifest.py`；`-w` 不命中共享 `TestConfigurationPagePort`，字面词边界口径见 D-253）。
   - 清单核对：旧配置、多段扫描、非法输入、连接取消、失败重试与完整 Mock 路径通过；台账 H10 行更新。
 - **失败模式**为：共享字段/编辑状态被随页面删除；QML 绑定仍引用混合宿主。
-- **证据落点**为执行记录 H10 行、`artifacts/pg05/H10/<用途>/<运行编号>/`（零引用输出）及退役台账 H10 行。
+- **证据落点**为执行记录 H10 行（`docs/pg05/ledger/H.md`）、正式批次 `artifacts/pg05/H10/execution/run-20261217T131436Z/`、零引用 `artifacts/pg05/H10/zero-ref/20261217T131355Z-255a9ac5781e/`、`zero-ref/20261217T131355Z-2afac36ab462/`、工具探针 `artifacts/pg05/H10/tool/20261217T131356Z-289928072862/`、`artifacts/pg05/H10/tool/20261217T131401Z-f7ec189e6ae2/`、写前统计 `artifacts/pg05/H10/analysis/20261217T131355Z-2eb5fd49d61e/`、独立审查 `artifacts/pg05/H10/review/20261217T133128Z-independent/` 及退役台账 H10 行。
 
 ### H11 清理混合窗口、注册表与剩余宿主
 
@@ -1157,7 +1157,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 | `InstrumentDiscoveryPanel`、`_CardRowsLayout`、`ScanPromptCard`、`ScanWaitStack`、`InstrumentCard`、`InstrumentImage`、`quick/discovery.py` 的 `DiscoveryBinding`（再导出与代理） | 发现 Widgets 面板与已失消费者的旧卡片/扫描卡控件（H8b 已删除面板、独占布局与旧控件；保留 C 阶段 worker/流程/模型/绑定服务及 QML 发牌层至 H9a） | H8b（已完成） | `artifacts/pg05/H8b/zero-ref/20261217T085149Z-3714608b892f/`、`zero-ref-symbol/20261217T085149Z-4b4df2894cae/`、`zero-ref-binding/20261217T085149Z-1c27846bfd81/` |
 | `RackOverviewPage`、`_RackBoard` | 排布 Widgets 页（H9a 已删除旧页，保留共享 `rack_layout`/`rack_paint`/`card_deal_scene` 与 QML `RackOverviewHost`） | H9a（已完成） | `artifacts/pg05/H9a/zero-ref/20261217T101416Z-7091b6165f1f/`、`zero-ref-symbol/20261217T101416Z-ae8bccc896c9/`、`zero-ref-module/20261217T101416Z-0669a537bb01/` |
 | `PowerConfigurationPage`、`PowerFormSection`、`PowerSupplyCard` 及其子控件、`PowerCardMorphOverlay` | 电源 Widgets 页与展开覆盖层（H9b 已删除旧页/表单/卡片/覆盖层/墙及旧 QML 绑定；保留共享 `power_card_model`/`power_card_paint`/`power_card_morph_scene`/`power_form_state` 与 QML `PowerConfigurationHost`/`PowerCard.qml`） | H9b（已完成） | `artifacts/pg05/H9b/zero-ref/20261217T111634Z-9eb876eb21d7/`、`zero-ref-form/20261217T111634Z-ccd9c9c18662/`、`zero-ref-card/20261217T111634Z-49c358d7b4b7/`、`zero-ref-morph/20261217T111634Z-594c810eb3dc/`、`zero-ref-module/20261217T111634Z-80f07f7f7bd6/` |
-| `TestConfigurationPage`、`quick/configuration_form.py` 混合宿主绑定 | 测试配置 Widgets 页 | H10 | `artifacts/pg05/H10/zero-ref.txt` |
+| `TestConfigurationPage`、`quick/configuration_form.py` 混合宿主绑定 | 测试配置 Widgets 页 | H10 | `artifacts/pg05/H10/zero-ref/20261217T131355Z-255a9ac5781e/`、`zero-ref/20261217T131355Z-2afac36ab462/`、`artifacts/pg05/H10/execution/run-20261217T131436Z/` |
 | `MainWindow`、`build_application` 混合装配、`QuickHost`、`MeasurementWorkspace`、`WorkspaceBinding`、`ConnectionDialog`、`ConfigurationSnapshotActions`、`status_panel.py` 的 `StatusPanel`/`StatusSlot`/`_StatusLine`、`pages.py` 注册工厂、`PageDefinition`、`build_pages`、内部测试工厂、基线采集工具的 Widgets 装配调用 | 旧工作台、主窗口与启动/采集工具 | H11 | `artifacts/pg05/H11/zero-ref.txt` |
 | `PageContext`、随退役失效的页面登记与资源声明 | 旧页面工厂最后残留 | H12 | `artifacts/pg05/H12/zero-ref.txt` |
 

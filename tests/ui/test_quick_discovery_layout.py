@@ -49,9 +49,9 @@ class DiscoveryLayoutParityTests(unittest.TestCase):
         from presentation.qt.configuration_session import ConfigurationSession
         from presentation.qt.discovery_host import DiscoveryHost
         from presentation.qt.quick.host import QuickHost
-        from presentation.qt.test_configuration_page import TestConfigurationPage
+        from presentation.qt.test_configuration_host import TestConfigurationHost
 
-        config_page = TestConfigurationPage(dict(CONFIG))
+        config_page = TestConfigurationHost(dict(CONFIG))
         session = ConfigurationSession(config_page)
         host = DiscoveryHost(session, scanner_factory=lambda mode: None)
         host.resize(*WINDOW)

@@ -848,7 +848,7 @@ class ProductionDependencyTests(unittest.TestCase):
         )
         self.assertTrue((ROOT / "infrastructure" / "persistence" / "json_result_repository.py").is_file())
 
-    def test_configuration_page_owns_configuration_ui(self):
+    def test_configuration_surface_owns_configuration_ui(self):
         source = MAIN_WINDOW_SOURCE.read_text(encoding="utf-8-sig")
         tree = _tree(MAIN_WINDOW_SOURCE)
         methods = {
@@ -860,7 +860,7 @@ class ProductionDependencyTests(unittest.TestCase):
         self.assertNotIn("create_power_assignment_config", methods)
 
     def test_configuration_modules_do_not_depend_on_main_window(self):
-        for path in (Path("presentation/qt/test_configuration_page.py"), Path("presentation/qt/config_form_state.py")):
+        for path in (Path("presentation/qt/test_configuration_host.py"), Path("presentation/qt/config_form_state.py")):
             source = path.read_text(encoding="utf-8-sig")
             self.assertNotIn("enhanced_main_gui", source)
             self.assertNotIn("MeasurementController", source)
@@ -869,7 +869,7 @@ class ProductionDependencyTests(unittest.TestCase):
         source = MAIN_WINDOW_SOURCE.read_text(encoding="utf-8-sig")
         self.assertNotIn("_legacy_tab", source)
         self.assertNotIn("on_measurement_finished", source)
-        self.assertIn("build_configuration=self.create_test_config_tab", source)
+        self.assertIn("self.create_test_config_tab()", source)
         self.assertNotIn("build_visualization", source)
         self.assertNotIn("create_visualization_tab", source)
         self.assertIn("self.tab_widget.addTab(page, definition.title)", source)
@@ -1072,7 +1072,7 @@ class ProductionDependencyTests(unittest.TestCase):
 
     def test_gui_data_pages_do_not_access_storage_implementations(self):
         sources = (
-            ROOT / "presentation" / "qt" / "test_configuration_page.py",
+            ROOT / "presentation" / "qt" / "test_configuration_host.py",
             ROOT / "presentation" / "qt" / "config_projection.py",
             ROOT / "presentation" / "qt" / "history_view_model.py",
         )
@@ -1330,8 +1330,8 @@ class ProductionDependencyTests(unittest.TestCase):
             "配置页端口能力集合变化时必须同步更新协调器与页面，而不是放开断言",
         )
         page = _class_node(
-            _tree(ROOT / "presentation" / "qt" / "test_configuration_page.py"),
-            "TestConfigurationPage",
+            _tree(ROOT / "presentation" / "qt" / "test_configuration_host.py"),
+            "TestConfigurationHost",
         )
         page_methods = {
             node.name for node in page.body if isinstance(node, ast.FunctionDef)
@@ -1339,7 +1339,7 @@ class ProductionDependencyTests(unittest.TestCase):
         self.assertEqual(
             members - page_methods,
             set(),
-            "TestConfigurationPage 必须实现配置页端口的全部能力",
+            "TestConfigurationHost 必须实现配置页端口的全部能力",
         )
 
     def test_run_coordinator_requires_explicit_user_feedback_callbacks(self):
@@ -2080,11 +2080,14 @@ class ProductionDependencyTests(unittest.TestCase):
         self.assertIn("application.ports.gui_data_service", modules)
         self.assertIn("application.dto.export_requests", modules)
 
-    def test_configuration_pages_delegate_backfill_to_the_projection_module(self):
-        """步骤 7 / 11 / 12 / H9b：配置页、电源宿主与共享会话只经表单 Adapter 回填。"""
-        page_source = (ROOT / "presentation" / "qt" / "test_configuration_page.py").read_text(
+    def test_configuration_hosts_delegate_backfill_to_the_projection_module(self):
+        """步骤 7 / 11 / 12 / H9b / H10：配置宿主与共享会话只经表单 Adapter 回填。"""
+        page_source = (ROOT / "presentation" / "qt" / "test_configuration_host.py").read_text(
             encoding="utf-8-sig"
         )
+        test_session_source = (
+            ROOT / "presentation" / "qt" / "quick" / "test_edit_session.py"
+        ).read_text(encoding="utf-8-sig")
         host_source = (
             ROOT / "presentation" / "qt" / "power_configuration_host.py"
         ).read_text(encoding="utf-8-sig")
@@ -2094,11 +2097,13 @@ class ProductionDependencyTests(unittest.TestCase):
         adapter_source = (
             ROOT / "presentation" / "qt" / "config_form_adapter.py"
         ).read_text(encoding="utf-8-sig")
-        self.assertIn("self.form_adapter.apply_configuration(", page_source)
+        self.assertIn("TestConfigurationHost", page_source)
+        self.assertIn("TestEditSession", page_source)
+        self.assertIn("apply_configuration(", test_session_source)
         self.assertIn("apply_power_configuration(", session_source)
         self.assertIn("class PowerConfigurationHost", host_source)
         self.assertIn("PowerEditSession", host_source)
-        for source in (page_source, host_source, session_source):
+        for source in (page_source, test_session_source, host_source, session_source):
             self.assertNotIn("project_authoring_config(", source)
             self.assertNotIn("project_power_config(", source)
         self.assertIn("project_authoring_config(", adapter_source)

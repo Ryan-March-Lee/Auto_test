@@ -1,6 +1,6 @@
 """两个配置页共享一份编辑草稿的装配器（步骤 13）。
 
-``TestConfigurationPage`` 拥有测试参数、设备连接与运行入口，``PowerConfigurationHost``
+``TestConfigurationHost`` 拥有测试参数、设备连接与运行入口，``PowerConfigurationHost``
 拥有电源参数、上电计划与漏极。窗口把两个页面实例交给本模块，由它统一：
 
 - 连接“设备绑定写回”这一跨页派生事件；

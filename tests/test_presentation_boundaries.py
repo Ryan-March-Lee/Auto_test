@@ -120,7 +120,7 @@ CONFIGURATION_BUSINESS_IMPORT_BASELINE = {
             "ConfigurationEditingDocument",
         },
     },
-    "test_configuration_page.py": {
+    "test_configuration_host.py": {
         "application.device_binding": {"ApplyDeviceSelectionRequest"},
     },
     "config_projection.py": {},
@@ -139,7 +139,6 @@ CONFIGURATION_BUSINESS_IMPORT_BASELINE = {
 # 可以导入页面类型；其他页面必须通过窄接口/端口拿依赖，不能持有另一个页面实例。
 REGISTERED_PAGE_MODULES = frozenset(
     {
-        "test_configuration_page",
         "cable_loss_page",
         "driver_mapping_page",
         "amplifier_page",
@@ -167,7 +166,6 @@ PAGE_CONTEXT_FIELDS = (
     "driver_realtime_data_callback",
     "amplifier_realtime_data_callback",
     "clear_realtime_callback",
-    "build_configuration",
 )
 
 # 阶段五：运行流程入口的长期基线。
@@ -179,7 +177,7 @@ PAGE_CONTEXT_FIELDS = (
 # 文件 -> 必须具备的入口名（信号与方法都按声明名匹配）。只冻结契约与事务编排，
 # 不冻结页面外观；按钮文案由页面测试各自维护。
 FINALIZATION_ENTRY_BASELINE = {
-    "test_configuration_page.py": (
+    "test_configuration_host.py": (
         "finalize_run_requested",
         "set_finalizing",
         "set_reconnect_required",
@@ -435,7 +433,7 @@ def _page_constructor_violations(page_class, page_names):
 
 
 def _imported_page_modules(tree):
-    """返回模块导入的已登记页面模块，例如 ``presentation.qt.test_configuration_page``。"""
+    """返回模块导入的已登记页面模块，例如 ``presentation.qt.cable_loss_page``。"""
     imported = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -902,7 +900,7 @@ class RunFlowEntryBoundaryTests(unittest.TestCase):
 
     def test_page_requests_finalization_only_through_its_signal(self):
         """测试配置页不直接调用协调器：最终动作只经页面自己的信号交给窗口。"""
-        page = function_definitions(_tree(QT_ROOT / "test_configuration_page.py"))
+        page = function_definitions(_tree(QT_ROOT / "test_configuration_host.py"))
         request = page.get("request_finalize_run")
         self.assertIsNotNone(
             request, "测试配置页必须保留唯一的最终动作请求入口 request_finalize_run"

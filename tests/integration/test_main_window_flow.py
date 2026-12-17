@@ -1,6 +1,6 @@
 """步骤 10 收尾：真实 MainWindow + ApplicationCoordinator 的离屏流程回归。
 
-这些用例不使用协调器替身：它们构造真实窗口、真实 TestConfigurationPage 和真实运行契约，
+这些用例不使用协调器替身：它们构造真实窗口、真实 TestConfigurationHost 和真实运行契约，
 固定“页面信号 → 协调器 → 运行目录 / 状态栏”的端到端接线，避免只靠属性写入的
 静态门禁来判断所有权。
 """
@@ -271,7 +271,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertIs(window.config, window.coordinator.config)
         self.assertIsNone(window.prepared_run)
         self.assertEqual(
-            window.test_config_page.run_status_label.text(), "当前执行: 未连接"
+            window.test_config_page.state["status"], "当前执行: 未连接"
         )
 
     def test_save_does_not_create_a_run_directory_or_connect(self):
@@ -363,7 +363,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertTrue(window.rack_page.state["ready"])
         self.assertTrue(window.rack_page.all_supplies_placed())
 
-        window.test_config_page.previous_step_btn.click()
+        window.test_config_page.request("back")
         self.app.processEvents()
         self.assertIs(window.view_stack.currentWidget(), window.power_page)
 
@@ -412,7 +412,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.app.processEvents()
 
         # 按真实向导退到仪表配置页：测试配置 → 电源配置 → 仪器排布 → 仪表配置。
-        window.test_config_page.previous_step_btn.click()
+        window.test_config_page.request("back")
         self._power_request(window, "back")
         window.rack_page.request_back()
         self.app.processEvents()
@@ -582,7 +582,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         coordinator._set_state(RunFlowState.RECONNECT_REQUIRED)
         window._sync_finalize_entry()
         self.assertEqual(
-            window.test_config_page.finalize_run_btn.text(), "重新连接仪器"
+            window.test_config_page.state["finalizeText"], "重新连接仪器"
         )
 
         changed = copy.deepcopy(coordinator.config)
@@ -595,7 +595,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertIs(coordinator.prepared_run, old)
         self.assertFalse(coordinator.can_reconnect_current_run())
         self.assertEqual(
-            window.test_config_page.finalize_run_btn.text(), "连接仪器"
+            window.test_config_page.state["finalizeText"], "连接仪器"
         )
 
     def test_finalize_after_saving_a_changed_config_freezes_a_new_context(self):
@@ -640,16 +640,17 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertIn("重新创建", window.power_page.read_only_reason)
 
         window._enter_test_mode(False)
-        window._open_test_configuration_page()
+        window._open_test_configuration_step()
 
         self.assertIn("重新创建", window.test_config_page.read_only_reason)
         self.assertIn("重新创建", window.power_page.read_only_reason)
-        self.assertFalse(window.test_config_page.read_only_notice.isHidden())
+        state = window.test_config_page.state
+        self.assertIn("重新创建", state["readOnly"])
         self.assertTrue(self._power_notice(window).property("visible"))
-        self.assertFalse(window.test_config_page.save_config_btn.isEnabled())
-        self.assertFalse(window.test_config_page.finalize_run_btn.isEnabled())
+        self.assertFalse(state["editable"])
+        self.assertFalse(state["finalize"])
         self.assertFalse(window.power_page.state["editable"])
-        self.assertTrue(window.test_config_page.previous_step_btn.isEnabled())
+        self.assertTrue(state["back"])
         # 配置页被登记成协调器的窄接口，而不是控件宿主。
         self.assertIs(window.coordinator.test_config_page, window.test_config_page)
 
@@ -664,7 +665,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertIs(window.coordinator.state, RunFlowState.FINALIZING)
         self.assertIsNone(window.prepared_run, "待提交运行不能提前成为当前运行")
         self.assertIs(window.view_stack.currentWidget(), window.connection_page)
-        self.assertFalse(window.test_config_page.finalize_run_btn.isEnabled(), "连接中不能重复提交")
+        self.assertFalse(window.test_config_page.state["finalize"], "连接中不能重复提交")
 
         port = _ConnectedPort()
         window.on_instrument_controller_ready(port)
@@ -677,7 +678,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         # 连接成功后的交接：从测试配置页前进到 01 线损测量，而不是停在配置页。
         self.assertIs(window.tab_widget.currentWidget(), window.cable_loss_page)
         self.assertEqual(window.measurement_workspace.current_stage(), "cable_loss")
-        self.assertTrue(window.test_config_page.finalize_run_btn.isEnabled())
+        self.assertTrue(window.test_config_page.state["finalize"])
 
     def test_connection_success_hands_over_to_the_cable_loss_stage(self):
         """步骤 7：连接成功只做一次“配置 → 01 线损测量”的交接，不自动开始测量。"""
@@ -769,7 +770,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertIsNone(window.coordinator._pending_run)
         self.assertIs(window.coordinator.state, RunFlowState.CONFIGURING)
         self.assertIs(window.view_stack.currentWidget(), window.connection_page)
-        self.assertTrue(window.test_config_page.finalize_run_btn.isEnabled(), "失败后允许重试")
+        self.assertTrue(window.test_config_page.state["finalize"], "失败后允许重试")
 
     def test_user_stop_compensates_the_pending_run_without_navigating(self):
         self._silence_dialogs()
@@ -783,7 +784,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertIsNone(window.coordinator._pending_run)
         self.assertIs(window.coordinator.state, RunFlowState.CONFIGURING)
         self.assertIs(window.view_stack.currentWidget(), window.connection_page)
-        self.assertTrue(window.test_config_page.finalize_run_btn.isEnabled())
+        self.assertTrue(window.test_config_page.state["finalize"])
 
     def test_failed_connection_discards_the_unstarted_run(self):
         """连接未成功时执行上下文只是本次事务的新建目录：补偿要把它撤销干净。"""
@@ -841,7 +842,8 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         )
         self.assertTrue(window.coordinator.has_unreleased_ports())
         self.assertIs(window.view_stack.currentWidget(), window.connection_page)
-        self.assertTrue(window.test_config_page.finalize_run_btn.isEnabled())
+        self.assertTrue(window.test_config_page.state["cleanupRequired"])
+        self.assertFalse(window.test_config_page.state["finalize"])
         self.assertTrue(dialogs["warning"].called, "清理未完成必须提示用户")
 
     def test_finished_event_does_not_enter_the_workspace_before_commit(self):
@@ -855,7 +857,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         # 只有 result 已经原子提交后才导航；单独的完成事件不能宣称成功。
         self.assertIs(window.coordinator.state, RunFlowState.FINALIZING)
         self.assertIs(window.view_stack.currentWidget(), window.connection_page)
-        self.assertTrue(window.test_config_page.finalize_run_btn.isEnabled())
+        self.assertTrue(window.test_config_page.state["finalize"])
 
     def test_finalize_restores_the_page_when_the_connection_cannot_start(self):
         self._silence_dialogs()
@@ -868,7 +870,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
             window._finalize_run()
 
         self.assertIs(window.view_stack.currentWidget(), window.connection_page)
-        self.assertTrue(window.test_config_page.finalize_run_btn.isEnabled())
+        self.assertTrue(window.test_config_page.state["finalize"])
 
     def test_finalize_signal_routes_to_the_coordinator_once(self):
         """测试配置页信号必须由主窗口转给唯一最终化入口，页面不直接调用协调器。"""
@@ -1131,7 +1133,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
             "用例前提：保存的配置里 CH1/CH2 都是 DUT",
         )
 
-        window._open_test_configuration_page()
+        window._open_test_configuration_step()
         window.power_page.finish_card_morph()
 
         self.assertIn("DP8B1519", list(window.power_page.devices))
@@ -2215,9 +2217,9 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         power_before_step_away = copy.deepcopy(window.power_page.build_config())
         self._power_request(window, "next")
         self.assertIs(window.view_stack.currentWidget(), window.workspace_page)
-        window.test_config_page.freq_start.setValue(12.5)
+        window.test_config_page.session.edit("freq_start", "12.5")
 
-        window.test_config_page.previous_step_btn.click()
+        window.test_config_page.request("back")
 
         self.assertIs(
             window.view_stack.currentWidget(),
@@ -2235,7 +2237,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertIs(window.view_stack.currentWidget(), window.workspace_page)
         self.assertIs(window.tab_widget.currentWidget(), window.test_config_page)
         self.assertEqual(
-            window.test_config_page.freq_start.value(),
+            window.test_config_page.session.freq_start.value(),
             12.5,
             "往返电源配置页不能丢掉测试配置页已经填好的参数",
         )
@@ -2277,7 +2279,11 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         """
         self._silence_dialogs()
         saved = _fully_valid_gui_config()
-        saved["driver_mode"] = {"enabled": True, "max_input_power": 10.0}
+        saved["driver_mode"] = {
+            "enabled": True,
+            "estimated_gain_db": 30.0,
+            "max_input_power": 10.0,
+        }
         saved["instruments"]["power_supplies"]["DP8B0885"] = {
             "label": "DP8B0885",
             "model": "DP832A",
@@ -2372,8 +2378,8 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         dialogs = self._silence_dialogs()
         window = self._window()
         window._enter_test_mode(False)
-        window.test_config_page.freq_start.setValue(9.0)
-        window.test_config_page.freq_stop.setValue(9.0)
+        window.test_config_page.session.edit("freq_start", "9.0")
+        window.test_config_page.session.edit("freq_stop", "9.0")
         panel = self._scan_and_select(window)
         self.assertGreater(panel.card_count(), 0)
 
@@ -2876,7 +2882,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self._silence_dialogs()
         window = self._window()
         window._enter_test_mode(False)
-        window._open_test_configuration_page()
+        window._open_test_configuration_step()
         window.power_page.finish_card_morph()
         channel = window.power_page.power_config_widgets["DP8B1519"]["channels"]["CH1"]
         channel["voltage"].setValue(7.5)
@@ -3099,7 +3105,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertIs(window.prepared_run, prepared)
         self.assertTrue(prepared.run_directory.is_dir())
         self.assertEqual(
-            window.test_config_page.run_status_label.text(), "当前执行会话已就绪"
+            window.test_config_page.state["status"], "当前执行会话已就绪"
         )
         # 创建运行只冻结参数：接线不再是配置字段，冻结快照与保存的配置里都没有它。
         frozen = json.loads(prepared.config_path.read_text(encoding="utf-8"))
@@ -3129,7 +3135,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertEqual(port.close_calls, 1)
         self.assertTrue(window.coordinator.has_unreleased_ports())
         self.assertIs(window.coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
-        self.assertIn("仪器清理未完成", window.test_config_page.run_status_label.text())
+        self.assertIn("仪器清理未完成", window.test_config_page.state["status"])
         dialogs["warning"].assert_called_once()
 
     def test_measurement_start_is_blocked_until_a_port_is_connected(self):

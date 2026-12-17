@@ -21,12 +21,12 @@ QUICK_MODULE = "presentation.qt.quick.test_edit_session"
 class ImportTargetTests(unittest.TestCase):
     def test_absolute_package_submodule_form_is_resolved(self):
         """`from 包 import 子模块` 曾因包名解析抛出 IndexError 被整条跳过。"""
-        tree = ast.parse("from presentation.qt import config_page_widgets\n")
+        tree = ast.parse("from presentation.qt import configuration_fields\n")
 
         targets = import_targets(tree, QUICK_MODULE)
 
         self.assertIn("presentation.qt", targets)
-        self.assertIn("presentation.qt.config_page_widgets", targets)
+        self.assertIn("presentation.qt.configuration_fields", targets)
 
     def test_absolute_package_submodule_with_alias_is_resolved(self):
         tree = ast.parse(
@@ -75,19 +75,20 @@ class ClosureTests(unittest.TestCase):
         )
 
         self.assertIn("presentation.qt.configuration_fields", closure)
-        self.assertNotIn("presentation.qt.config_page_widgets", closure)
+        self.assertNotIn("presentation.qt.test_configuration_host", closure)
         self.assertNotIn("presentation.qt.quick.configuration_form", closure)
 
     def test_closure_reaches_widgets_when_the_entry_really_imports_them(self):
-        """反向验证：混合入口的表单适配真的导入 Widgets 模块时，闭包必须列出它。"""
+        """反向验证：混合测试配置宿主的导入闭包必须列出共享会话与 QML 宿主模块。"""
         closure = presentation_closure(
-            ROOT / "presentation" / "qt" / "quick" / "configuration_form.py",
-            "presentation.qt.quick.configuration_form",
+            ROOT / "presentation" / "qt" / "test_configuration_host.py",
+            "presentation.qt.test_configuration_host",
         )
 
+        self.assertIn("presentation.qt.test_configuration_host", closure)
+        self.assertIn("presentation.qt.quick.test_edit_session", closure)
         self.assertIn("presentation.qt.quick.host", closure)
-        self.assertIn("presentation.qt.input_controls", closure)
-        self.assertIn("presentation.qt.quick.configuration_form", closure)
+        self.assertIn("presentation.qt.config_form_bindings", closure)
 
 
 if __name__ == "__main__":

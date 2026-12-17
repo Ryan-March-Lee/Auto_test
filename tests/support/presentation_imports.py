@@ -5,7 +5,7 @@ Qt Quick 适配、不依赖 Qt 的共享模型与 QWidget 宿主分处 ``present
 一件事：把静态导入（绝对、相对、别名、``from 包 import 子模块``）解析成完整点分名，
 禁止清单与判定由调用方按自己的口径执行，避免每个步骤各写一套扫描器。
 
-``from presentation.qt import config_page_widgets`` 这类写法里，别名可能是模块也可能
+``from presentation.qt import configuration_fields`` 这类写法里，别名可能是模块也可能
 是符号，因此同时产出“包本身”与“包 + 别名”两个候选，再由 :func:`module_file` 按
 仓库布局过滤：只有真正存在的模块才并入闭包。
 """

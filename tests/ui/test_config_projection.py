@@ -29,7 +29,8 @@ from presentation.qt.config_projection import (
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECTION_SOURCE = ROOT / "presentation" / "qt" / "config_projection.py"
-PAGE_SOURCE = ROOT / "presentation" / "qt" / "test_configuration_page.py"
+PAGE_SOURCE = ROOT / "presentation" / "qt" / "test_configuration_host.py"
+SESSION_SOURCE = ROOT / "presentation" / "qt" / "quick" / "test_edit_session.py"
 ADAPTER_SOURCE = ROOT / "presentation" / "qt" / "config_form_adapter.py"
 AUTHORING_SOURCE = ROOT / "application" / "configuration_authoring.py"
 BACKFILL_HELPERS = (
@@ -592,9 +593,12 @@ class ConfigurationPageOwnershipTests(unittest.TestCase):
 
     def test_config_page_delegates_apply_config_to_the_form_adapter(self):
         page_source = PAGE_SOURCE.read_text(encoding="utf-8")
+        session_source = SESSION_SOURCE.read_text(encoding="utf-8")
 
-        self.assertIn("self.form_adapter.apply_configuration(", page_source)
+        self.assertIn("self._session.apply_config(", page_source)
+        self.assertIn("self.form_adapter().apply_configuration(", session_source)
         self.assertNotIn("project_authoring_config(", page_source)
+        self.assertNotIn("project_authoring_config(", session_source)
         adapter = ADAPTER_SOURCE.read_text(encoding="utf-8")
         self.assertIn("project_authoring_config(", adapter)
         self.assertNotIn(

@@ -15,7 +15,7 @@
 ViewModel”由这里承担；连接意图不再经过本会话，测试配置页的最终按钮直接发出最终动作。
 
 依赖方向：本模块只认结构类型 :class:`ConfigurationBindingTarget` 与
-:class:`DiscoveryPanelPort`（两个 Protocol），不把具体 ``TestConfigurationPage`` / ``QWidget`` 写进
+:class:`DiscoveryPanelPort`（两个 Protocol），不把具体 ``TestConfigurationHost`` / ``QWidget`` 写进
 接口，因此会话可以用纯 Python 替身单独测试。
 """
 

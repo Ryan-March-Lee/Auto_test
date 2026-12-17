@@ -1,6 +1,6 @@
 """发现宿主与文档化窄接口：用替身端口独立验证选择、拒绝与推进边界。
 
-这里不构造 ``TestConfigurationPage``：宿主只依赖
+这里不构造真实配置宿主：宿主只依赖
 :class:`application.ports.device_binding.DeviceBindingPort`。测试断言读取的是只读
 ``ConfigurationViewState``、提交的是 ``ApplyDeviceSelectionRequest``，并且 QML 宿主
 只发出用户意图而不越过绑定写入的检查。
@@ -269,8 +269,8 @@ class DiscoveryHostBoundaryTests(unittest.TestCase):
 
         for fragment in (
             "self.test_config_page",
-            "from .test_configuration_page",
-            "TestConfigurationPage(",
+            "from .test_configuration_host",
+            "TestConfigurationHost(",
             "test_config_page.device_bindings",
             "test_config_page.config",
         ):

@@ -13,7 +13,8 @@ from presentation.qt.config_form_adapter import ConfigurationFormAdapter
 
 ROOT = Path(__file__).resolve().parents[2]
 ADAPTER_SOURCE = ROOT / "presentation" / "qt" / "config_form_adapter.py"
-PAGE_SOURCE = ROOT / "presentation" / "qt" / "test_configuration_page.py"
+PAGE_SOURCE = ROOT / "presentation" / "qt" / "test_configuration_host.py"
+SESSION_SOURCE = ROOT / "presentation" / "qt" / "quick" / "test_edit_session.py"
 
 
 class _Text:
@@ -387,15 +388,16 @@ class ConfigurationFormAdapterBoundaryTests(unittest.TestCase):
 
     def test_config_page_only_delegates_widget_reads_to_the_adapter(self):
         source = PAGE_SOURCE.read_text(encoding="utf-8-sig")
-        self.assertIn("from .config_form_adapter import ConfigurationFormAdapter", source)
-        self.assertIn("reading = self.form_adapter.read_form(", source)
-        self.assertIn("self.form_adapter.apply_configuration(", source)
-        # 页面不得为了测试参数快照再读一次控件：快照必须来自 read_form 的同一次读数。
-        self.assertNotIn("self.form_adapter.read_configuration(", source)
-        self.assertNotIn("self.form_adapter.read_test_parameters(", source)
-        self.assertNotIn("from .config_form_state import ConfigFormState", source)
-        self.assertNotIn("ConfigFormState(", source)
-        self.assertNotIn("project_authoring_config(", source)
+        session = SESSION_SOURCE.read_text(encoding="utf-8-sig")
+        self.assertIn("self.form_adapter.read_form(", source)
+        self.assertIn("self.form_adapter().apply_configuration(", session)
+        # 宿主不为单字段读取另开入口；控件读取与回填统一经共享 Adapter。
+        for text in (source, session):
+            self.assertNotIn("self.form_adapter.read_configuration(", text)
+            self.assertNotIn("self.form_adapter.read_test_parameters(", text)
+            self.assertNotIn("from .config_form_state import ConfigFormState", text)
+            self.assertNotIn("ConfigFormState(", text)
+            self.assertNotIn("project_authoring_config(", text)
 
 
 if __name__ == "__main__":

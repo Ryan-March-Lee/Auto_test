@@ -3,7 +3,7 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
-// 配置表单：与 Widgets 的 ``test_configuration_page`` 逐项同版式。
+// 配置表单：与旧 Widgets 测试配置页逐项同版式（旧页已在 PG-05 H10 退役）。
 //
 // 版心 ``theme.contentWidth``（1180）在页面里居中，内容列宽再减 4px（Widgets 的
 // ``QGridLayout`` 右边距）：DUT 卡片整行占满，驱放参数与仪器连接按 3:2 并排在下一行。

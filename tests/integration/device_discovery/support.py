@@ -24,7 +24,7 @@ from infrastructure.discovery.instrument_discovery import (
 )
 from infrastructure.discovery.simulated_network import demo_idn_responses
 from infrastructure.persistence.instrument_registry import InstrumentRegistry
-from presentation.qt.test_configuration_page import TestConfigurationPage
+from presentation.qt.test_configuration_host import TestConfigurationHost
 from presentation.qt.configuration_session import ConfigurationSession
 from presentation.qt.discovery_host import DiscoveryHost
 from presentation.qt.discovery_flow import DiscoveryPhase
@@ -341,7 +341,7 @@ class DiscoveryHostTestCase(unittest.TestCase):
 
     def make_page(self, config=None):
         config = config if config is not None else {"test_frequencies": [1.0], "instruments": {"power_supplies": {}}}
-        page = TestConfigurationPage(config)
+        page = TestConfigurationHost(config)
         power_page = PowerConfigurationHost(config)
         page.device_selection_finished.connect(
             lambda _result, _message: power_page.apply_device_bindings(page.device_bindings)

@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from presentation.qt.quick.host import QuickHost
 from presentation.qt.quick.test_edit_session import TestEditSession as QuickTestEditor
-from presentation.qt.test_configuration_page import TestConfigurationPage as ConfigurationPage
+from presentation.qt.test_configuration_host import TestConfigurationHost as ConfigurationPage
 from tests.support.qt_cleanup import destroy_widgets
 from tests.support.quick_controls import quick_control
 
@@ -44,7 +44,6 @@ class QuickPowerScanEditTests(unittest.TestCase):
             "driver_mode": {"enabled": False},
         }, parent=window)
         QVBoxLayout(window).addWidget(page)
-        page.use_quick_form()
         window.resize(1000, 800)
         window.show()
         self.app.processEvents()
@@ -66,7 +65,7 @@ class QuickPowerScanEditTests(unittest.TestCase):
 
         enter("max_input_power", "35")
 
-        previews = page._quick_form.previews
+        previews = page.binding.previews
         self.assertEqual(previews["scanWarning"], [False, False, False], previews)
         self.assertIn("20 个目标点", previews["scanSummary"])
         self.assertIn("0 → 35 dBm", previews["scanSummary"])

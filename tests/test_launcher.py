@@ -357,27 +357,29 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(launcher.main(["--help"]), launcher.EXIT_SUCCESS)
         self.assertNotIn("--gui", output.getvalue())
 
-    def test_help_documents_the_retired_widgets_entry(self):
+    def test_help_does_not_advertise_retired_widgets_argument(self):
         output = io.StringIO()
         with redirect_stdout(output):
             self.assertEqual(launcher.main(["--help"]), launcher.EXIT_SUCCESS)
         help_text = output.getvalue()
-        self.assertIn("--widgets", help_text)
-        self.assertIn("已退役", help_text)
-        self.assertNotIn("回退：显式启动原 Widgets 混合窗口", help_text)
+        self.assertNotIn("--widgets", help_text)
         self.assertIn("默认启动独立 Qt Quick 窗口", help_text)
         self.assertIn("与默认入口相同", help_text)
-        parser_help = launcher.build_argument_parser().format_help()
-        self.assertIn("--widgets", parser_help)
-        self.assertIn("已退役", parser_help)
+        parser = launcher.build_argument_parser()
+        parser_help = parser.format_help()
+        self.assertNotIn("--widgets", parser_help)
+        with redirect_stdout(io.StringIO()):
+            parsed = parser.parse_args([])
+        self.assertFalse(hasattr(parsed, "widgets"))
 
-    def test_show_help_documents_the_retired_widgets_entry(self):
+    def test_show_help_does_not_advertise_retired_widgets_argument(self):
         output = io.StringIO()
         with redirect_stdout(output):
             launcher.show_help()
         help_text = output.getvalue()
-        self.assertIn("--widgets 已退役", help_text)
-        self.assertNotIn("恢复原 Widgets 混合窗口时附加 --widgets", help_text)
+        self.assertNotIn("--widgets", help_text)
+        self.assertIn("独立 Qt Quick", help_text)
+        self.assertIn("--quick-preview", help_text)
 
     def test_widgets_entry_is_retired_with_explicit_nonzero_exit(self):
         for arguments in (["--widgets"], ["--widgets", "--quick-preview"], ["--silent", "--widgets"]):
@@ -485,7 +487,9 @@ class LauncherTests(unittest.TestCase):
                 error = io.StringIO()
                 with redirect_stderr(error):
                     self.assertEqual(launcher.main(["--silent", *args]), 2)
+                self.assertIn("--widgets", error.getvalue())
                 self.assertIn("已退役", error.getvalue())
+                self.assertIn("独立 Qt Quick", error.getvalue())
             launch.assert_not_called()
 
     def test_launch_qml_wrapper_uses_the_default_launcher_entry(self):

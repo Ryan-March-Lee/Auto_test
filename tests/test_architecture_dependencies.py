@@ -1,5 +1,5 @@
 import ast
-from importlib.util import resolve_name
+from importlib.util import find_spec, resolve_name
 import tempfile
 import unittest
 from functools import lru_cache
@@ -351,7 +351,7 @@ class LayerDependencyMatrixTests(unittest.TestCase):
         """
         path = ROOT / "presentation" / "qt" / "quick" / "configuration_window.py"
         tree = ast.parse(
-            "from ..pages import PageContext\n"
+            "from ..shared import LocalThing\n"
             "from .measurements import local\n"
         )
         self.assertEqual(
@@ -837,28 +837,12 @@ class ProductionDependencyTests(unittest.TestCase):
             self.assertNotIn("enhanced_main_gui", source)
             self.assertNotIn("MeasurementController", source)
 
-    def test_pages_module_no_longer_registers_widget_pages(self):
-        tree = ast.parse(
-            (ROOT / "presentation" / "qt" / "pages.py").read_text(
-                encoding="utf-8-sig"
-            )
+    def test_retired_pages_module_is_deleted(self):
+        self.assertFalse(
+            (ROOT / "presentation" / "qt" / "pages.py").exists(),
+            "旧页面注册模块已随 H12 退役，不得重新引入",
         )
-        classes = {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
-        functions = {
-            node.name
-            for node in tree.body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
-        assignments = {
-            target.id
-            for node in tree.body
-            if isinstance(node, ast.Assign)
-            for target in node.targets
-            if isinstance(target, ast.Name)
-        }
-        self.assertEqual(classes, {"PageContext"})
-        self.assertEqual(functions, set())
-        self.assertEqual(assignments, {"__all__"})
+        self.assertIsNone(find_spec("presentation.qt.pages"))
 
     def test_qml_window_separates_instrument_worker_callbacks(self):
         source = QML_WINDOW_SOURCE.read_text(encoding="utf-8-sig")

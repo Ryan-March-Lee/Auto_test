@@ -570,7 +570,6 @@ def show_help() -> None:
     rows = (
         (interpreter_command("launcher.py"), "启动独立 Qt Quick 窗口（默认）"),
         (interpreter_command("launcher.py", "--quick-preview"), "显式选择独立 Qt Quick 窗口（与默认入口相同）"),
-        (interpreter_command("launcher.py", "--widgets"), "已退役：原 Widgets 混合窗口已移除，仅返回退役提示"),
         (verification_commands()["launcher_check"], "检查 Python 和依赖包"),
         (verification_commands()["dependency_lock"], "核对依赖锁定清单与当前环境"),
         (verification_commands()["static_quality"], "静态质量门禁（异常写法、输出、旧入口导入）"),
@@ -597,12 +596,12 @@ def show_help() -> None:
     for command, description in rows:
         print(f"    {command.ljust(width)}   {description}")
     print("    上述运行命令可附加 --runs-root PATH 指定离线运行根目录")
-    print("    说明: --widgets 已退役并返回非零退出码；默认入口与 --quick-preview 均启动独立 Qt Quick 窗口")
+    print("    说明: 默认入口与 --quick-preview 均启动独立 Qt Quick 窗口")
     print()
     print("退出码:")
     for line in (
         "   0  成功",
-        "   2  --validate-config 配置校验失败",
+        "   2  参数错误（含已退役参数）或 --validate-config 配置校验失败",
         "   3  --validate-config 配置文件不存在或 JSON 无效",
         "   4  Python 运行环境不满足要求",
         "   5  缺少 GUI 必需依赖",
@@ -616,7 +615,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "PA 自动测试系统启动器；无入口参数时默认启动独立 Qt Quick 窗口，"
-            "--quick-preview 选择同一入口；--widgets 已退役并返回非零退出码"
+            "--quick-preview 选择同一入口"
         )
     )
     command_group = parser.add_mutually_exclusive_group()
@@ -650,11 +649,6 @@ def build_argument_parser() -> argparse.ArgumentParser:
     command_group.add_argument(
         "--quick-preview", action="store_true", help="显式选择独立 Qt Quick 窗口（与默认入口相同）"
     )
-    parser.add_argument(
-        "--widgets",
-        action="store_true",
-        help="已退役：原 Widgets 混合窗口已移除，仅返回退役提示",
-    )
     parser.add_argument("--runs-root", metavar="PATH", help="指定 runs 目录（离线归档或迁移目录）")
     parser.add_argument("--silent", action="store_true", help="隐藏常规启动输出")
     return parser
@@ -663,12 +657,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
 def main(argv: object = None) -> int:
     """运行启动器并返回可供脚本使用的退出码。"""
     arguments = list(sys.argv[1:] if argv is None else argv)
-    parser = build_argument_parser()
-    try:
-        parsed = parser.parse_args(arguments)
-    except SystemExit as error:
-        return int(error.code)
-    if parsed.widgets:
+    if "--widgets" in arguments:
         for stream in (sys.stdout, sys.stderr):
             if hasattr(stream, "reconfigure"):
                 stream.reconfigure(encoding="utf-8", errors="replace")
@@ -678,6 +667,11 @@ def main(argv: object = None) -> int:
             file=sys.stderr,
         )
         return 2
+    parser = build_argument_parser()
+    try:
+        parsed = parser.parse_args(arguments)
+    except SystemExit as error:
+        return int(error.code)
     if parsed.operation_id and not parsed.retry_terminal:
         parser.print_usage(sys.stderr)
         print("--operation-id 必须与 --retry-terminal 连用", file=sys.stderr)

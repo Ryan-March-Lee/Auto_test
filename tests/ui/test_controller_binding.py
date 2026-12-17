@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import subprocess
 import sys
 import unittest
@@ -133,12 +134,10 @@ class PageControllerBindingTests(unittest.TestCase):
         binding.close()
         self.assertEqual(progress.slots, [])
 
-    def test_shared_binding_is_not_a_pages_export(self):
-        from presentation.qt import pages
-
+    def test_shared_binding_stays_in_controller_binding_module(self):
         self.assertIsInstance(_Bound(), PageControllerBindingMixin)
-        self.assertEqual(pages.__all__, ["PageContext"])
-        self.assertNotIn("PageControllerBindingMixin", pages.__all__)
+        self.assertIs(controller_binding.PageControllerBindingMixin, PageControllerBindingMixin)
+        self.assertIsNone(importlib.util.find_spec("presentation.qt.pages"))
 
     def test_importing_the_binding_module_does_not_load_pages_or_hosts(self):
         code = (

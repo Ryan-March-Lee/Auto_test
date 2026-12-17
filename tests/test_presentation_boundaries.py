@@ -1,10 +1,8 @@
 import ast
-import collections.abc
+import importlib.util
 import re
 import unittest
-from dataclasses import fields
 from pathlib import Path
-from typing import get_origin, get_type_hints
 
 from tests.support.run_flow_contract import (
     COORDINATOR_FINALIZATION_ENTRY_NAMES,
@@ -46,10 +44,9 @@ CROSS_CUTTING_INFRASTRUCTURE = "infrastructure.logging"
 # UI 测试只覆盖表现层与 DTO/端口，装配真实后端的场景属于 tests/integration。
 BACKEND_IMPLEMENTATION_ROOTS = HARDWARE_ROOTS | {"app", "infrastructure"}
 
-# 纯 Python 表现层模块：不导入 Qt，也不导入页面注册表。新增此类模块时在这里登记，
+# 纯 Python 表现层模块：不导入 Qt。新增此类模块时在这里登记，
 # 避免每个步骤各写一套 AST 扫描。
 QT_FREE_PRESENTATION_MODULES = (
-    "pages.py",
     "configuration_fields.py",
     "calibration_selection.py",
     "load_target_model.py",
@@ -64,7 +61,6 @@ QT_FREE_PRESENTATION_MODULES = (
     "workspace_state.py",
 )
 QT_BINDING_ROOTS = frozenset({"PySide6", "PyQt5", "PyQt6", "PySide2"})
-PAGE_REGISTRY_MODULE = "presentation.qt.pages"
 
 # 步骤 14：配置 authoring、设备绑定与 domain 校验的唯一实现留在 application/domain。
 # 门禁按模块族判定：新增 ``application.configuration_*`` 或 ``domain.configuration.*``
@@ -132,29 +128,6 @@ CONFIGURATION_BUSINESS_IMPORT_BASELINE = {
 # 已登记的用户可见页面模块。旧页面注册表已退役；页面必须通过窄接口/端口拿依赖，
 # 不能持有另一个页面实例。
 REGISTERED_PAGE_MODULES = frozenset()
-PAGE_ASSEMBLY_PATHS = frozenset({"pages.py"})
-
-# 页面构造的唯一上下文。新增页面动作应经 ViewModel/Application facade 与页面自己的
-# 一个信号完成，不得把新回调塞进 PageContext；确需调整契约时先更新分层规则文档。
-#
-# 仿真运行与正式运行共用 ``run_provider``（resolve_measurement_session）：仿真运行
-# 同样返回真实 ``PreparedRun``，端口读数来源由协调器持有的上下文决定，页面不需要
-# 第二套模式判断。
-PAGE_CONTEXT_FIELDS = (
-    "controller",
-    "config_path_provider",
-    "run_provider",
-    "driver_mode_provider",
-    "connection_dialog_factory",
-    "plot_widget_factory",
-    "log_callback",
-    "error_callback",
-    "archival_location_provider",
-    "archival_run_id_provider",
-    "driver_realtime_data_callback",
-    "amplifier_realtime_data_callback",
-    "clear_realtime_callback",
-)
 
 # 阶段五：运行流程入口的长期基线。
 #
@@ -216,8 +189,8 @@ def _imported_roots(tree):
 def _resolved_import_modules(tree, package):
     """把绝对/相对导入解析成完整模块名。
 
-    覆盖 ``from . import pages``、``from .pages import X``、
-    ``from presentation.qt import pages`` 与 ``import presentation.qt.pages`` 四种
+    覆盖 ``from . import module``、``from .sub import X``、
+    ``from presentation.qt import module`` 与 ``import presentation.qt.module`` 四种
     形式；只检查 ``node.module`` 会漏掉前两种和包内具名导入。
     """
     modules = set()
@@ -330,19 +303,8 @@ def _configuration_business_imports(path):
 
 
 def _module_relative_path(path):
-    """返回相对 Qt 根目录的 POSIX 路径，例如 ``ui/pages.py``。"""
+    """返回相对 Qt 根目录的 POSIX 路径，例如 ``ui/example.py``。"""
     return path.relative_to(QT_ROOT).as_posix()
-
-
-def _is_page_assembly_module(path):
-    """只有 Qt 根目录下的页面注册表与窗口装配根可以导入页面类型。
-
-    按相对路径而不是文件名判定：子目录里的同名模块不继承装配根豁免。
-    """
-    try:
-        return _module_relative_path(path) in PAGE_ASSEMBLY_PATHS
-    except ValueError:
-        return False
 
 
 def _declared_page_classes_in_tree(tree):
@@ -364,8 +326,6 @@ def _declared_page_modules():
     """
     declared = {}
     for path in sorted(QT_ROOT.rglob("*.py")):
-        if _is_page_assembly_module(path):
-            continue
         classes = _declared_page_classes_in_tree(_tree(path))
         if classes:
             declared[path] = classes
@@ -456,6 +416,10 @@ class PresentationBoundaryTests(unittest.TestCase):
     def test_legacy_qt_composition_module_is_deleted(self):
         self.assertFalse((QT_ROOT / "composition.py").exists())
 
+    def test_retired_pages_module_is_deleted(self):
+        self.assertFalse((QT_ROOT / "pages.py").exists())
+        self.assertIsNone(importlib.util.find_spec("presentation.qt.pages"))
+
     def test_presentation_app_dependency_matrix_is_clean(self):
         """PG-04 G2：表现层没有未登记的组合根 app 导入（含相对/函数内导入）。"""
         violations = current_dependency_violations()["presentation -> app"]
@@ -514,7 +478,6 @@ class PresentationBoundaryTests(unittest.TestCase):
 
     def test_qt_peripheral_modules_have_no_hardware_imports(self):
         peripheral_paths = (
-            QT_ROOT / "pages.py",
             QT_ROOT / "measurement_state.py",
             QT_ROOT / "measurement_controller_contract.py",
         )
@@ -528,8 +491,8 @@ class PresentationBoundaryTests(unittest.TestCase):
                 violations.append(f"{path.relative_to(ROOT)}: {sorted(hardware)}")
         self.assertEqual(violations, [])
 
-    def test_qt_free_presentation_modules_do_not_import_qt_or_page_registry(self):
-        """纯 Python 表现层模块不得导入 Qt 或页面注册表，避免绕过页面装配门禁。"""
+    def test_qt_free_presentation_modules_do_not_import_qt(self):
+        """纯 Python 表现层模块不得导入 Qt，避免绕过页面装配门禁。"""
         violations = []
         for name in QT_FREE_PRESENTATION_MODULES:
             path = QT_ROOT / name
@@ -542,14 +505,10 @@ class PresentationBoundaryTests(unittest.TestCase):
                     f"{path.relative_to(ROOT)} imports Qt: "
                     f"{sorted(roots & QT_BINDING_ROOTS)}"
                 )
-            if PAGE_REGISTRY_MODULE in modules:
-                violations.append(
-                    f"{path.relative_to(ROOT)} imports {PAGE_REGISTRY_MODULE}"
-                )
         self.assertEqual(
             violations,
             [],
-            "纯 Python 表现层模块不得导入 Qt 或页面注册表；新增此类模块时登记到 "
+            "纯 Python 表现层模块不得导入 Qt；新增此类模块时登记到 "
             "QT_FREE_PRESENTATION_MODULES: " + "; ".join(violations),
         )
 
@@ -695,13 +654,6 @@ class QtMigrationResidueTests(unittest.TestCase):
             "业务失败不得被 except Exception: pass 掩盖: " + ", ".join(violations),
         )
 
-    def test_pages_module_does_not_export_private_names(self):
-        """``__all__`` 曾把私有转发器当兼容导出，私有名字不得再出现在导出表里。"""
-        from presentation.qt import pages
-
-        private = [name for name in pages.__all__ if name.startswith("_")]
-        self.assertEqual(private, [], "pages.__all__ 不得导出私有名字: " + ", ".join(private))
-
     def test_production_qt_code_never_terminates_a_thread(self):
         """超时必须保持引用让用户重试，``QThread.terminate()`` 会让线程带锁退出。"""
         violations = []
@@ -724,7 +676,7 @@ class LongTermChangeBoundaryTests(unittest.TestCase):
     """步骤 14：重构完成后的长期改动规则。
 
     这里冻结的不是页面外观，而是三件事：配置业务规则只能由 application/domain 实现；
-    页面之间只能通过窄接口协作；页面构造上下文不得被新动作持续扩张。
+    页面之间只能通过窄接口协作；页面构造只接收窄依赖。
     """
 
     def test_configuration_business_import_baseline_is_exact(self):
@@ -771,22 +723,6 @@ class LongTermChangeBoundaryTests(unittest.TestCase):
             + "; ".join(removed),
         )
 
-    def test_pages_module_only_exports_the_shared_context(self):
-        """Widgets 页面注册表已退役：pages 只保留待 H12 收口的 PageContext。"""
-        from presentation.qt import pages
-
-        self.assertEqual(pages.__all__, ["PageContext"])
-        defined = [
-            name
-            for name, value in vars(pages).items()
-            if not name.startswith("_")
-            and getattr(value, "__module__", None) == "presentation.qt.pages"
-        ]
-        self.assertEqual(defined, ["PageContext"])
-
-
-
-
     def test_page_module_registry_covers_every_declared_page_class(self):
         """新增页面必须登记，页面导入门禁才能覆盖它。"""
         declared = {path.stem for path in _declared_page_modules()}
@@ -816,33 +752,6 @@ class LongTermChangeBoundaryTests(unittest.TestCase):
             "页面构造只能接收窄依赖（端口、ViewModel、回调、工厂）；不接受 "
             "*args/**kwargs、页面类型注解或另一个页面实例: " + "; ".join(violations),
         )
-
-
-    def test_page_context_stays_frozen_and_narrow(self):
-        """新增页面动作经 ViewModel/Application facade，不扩张 PageContext。"""
-        from presentation.qt.pages import PageContext
-
-        self.assertTrue(
-            PageContext.__dataclass_params__.frozen,
-            "PageContext 必须是冻结的构造契约，页面不能回写共享上下文",
-        )
-        actual = tuple(field.name for field in fields(PageContext))
-        self.assertEqual(
-            actual,
-            PAGE_CONTEXT_FIELDS,
-            "PageContext 是页面的窄组合接口。新增动作应加在 ViewModel/Application facade "
-            "并用页面自己的一个信号表达；确需调整此契约时，先更新 "
-            "本文件的长期规则用例与本基线。",
-        )
-        hints = get_type_hints(PageContext)
-        for field in fields(PageContext):
-            if field.name == "controller":
-                continue
-            self.assertIs(
-                get_origin(hints[field.name]),
-                collections.abc.Callable,
-                f"PageContext.{field.name} 必须是回调或共享 controller，不能塞入页面对象",
-            )
 
 
 class RunFlowEntryBoundaryTests(unittest.TestCase):

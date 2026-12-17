@@ -308,6 +308,7 @@ class QmlReleaseGateTests(unittest.TestCase):
                 )
                 self.assertIn("--widgets", widgets_result.stderr)
                 self.assertIn("已退役", widgets_result.stderr)
+                self.assertIn("独立 Qt Quick", widgets_result.stderr)
 
                 (release / QML_DIRECTORY / "MeasurementButton.qml").unlink()
                 broken = run_batch(pool, [

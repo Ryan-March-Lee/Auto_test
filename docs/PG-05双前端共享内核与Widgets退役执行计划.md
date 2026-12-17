@@ -1072,7 +1072,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H12 最终边界、资源与兼容性收口
 
-- [ ] **H12** 完成。预计一天。依赖 H11。
+- [x] **H12** 完成。预计一天。依赖 H11。
 - **变更类别**为纯删除 / 退役。
 - **修改范围**为 `tests/test_presentation_boundaries.py`、`tests/test_architecture_dependencies.py`、`release_manifest.py`、`tests/test_qml_release_gate.py`、`launcher.py` 帮助文字、`release_manifest.py` 目录式发布清单与资源声明、`presentation/qt/pages.py`（`PageContext` 残留）、`docs/技术债调研报告.md`、`docs/QML视觉等价与Widgets退役短路线图.md`、`docs/Qt Widgets 到 QML 分阶段重构计划.md`。
 - **执行策略**为核对页面登记、`PageContext` 和旧入口基线，删除随退役失效的登记并保留替代行为覆盖。核对 `release_manifest.py` 的目录式发布范围和实际产物，清除确无消费者的资源。明确 `--widgets` 的最终语义：按 H1 已定的退役提示永久删除并保留错误提示，或仅保留隐藏的内部测试参数；同步帮助文字、启动测试和文档，不再引入其他语义。
@@ -1159,7 +1159,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 | `PowerConfigurationPage`、`PowerFormSection`、`PowerSupplyCard` 及其子控件、`PowerCardMorphOverlay` | 电源 Widgets 页与展开覆盖层（H9b 已删除旧页/表单/卡片/覆盖层/墙及旧 QML 绑定；保留共享 `power_card_model`/`power_card_paint`/`power_card_morph_scene`/`power_form_state` 与 QML `PowerConfigurationHost`/`PowerCard.qml`） | H9b（已完成） | `artifacts/pg05/H9b/zero-ref/20261217T111634Z-9eb876eb21d7/`、`zero-ref-form/20261217T111634Z-ccd9c9c18662/`、`zero-ref-card/20261217T111634Z-49c358d7b4b7/`、`zero-ref-morph/20261217T111634Z-594c810eb3dc/`、`zero-ref-module/20261217T111634Z-80f07f7f7bd6/` |
 | `TestConfigurationPage`、`quick/configuration_form.py` 混合宿主绑定 | 测试配置 Widgets 页 | H10 | `artifacts/pg05/H10/zero-ref/20261217T131355Z-255a9ac5781e/`、`zero-ref/20261217T131355Z-2afac36ab462/`、`artifacts/pg05/H10/execution/run-20261217T131436Z/` |
 | `MainWindow`、`build_application` 混合装配、`QuickHost`、`MeasurementWorkspace`、`WorkspaceBinding`、`ConnectionDialog`、`ConfigurationSnapshotActions`、`status_panel.py` 的 `StatusPanel`/`StatusSlot`/`_StatusLine`、`pages.py` 注册工厂、`PageDefinition`、`build_pages`、`AnimatedActionButton`/`OutlineActionButton`（`action_button.py`，D-034）、H8a～H10 混合 QML 包装宿主、内部测试工厂、基线采集工具的 Widgets 装配调用 | 旧工作台、主窗口与启动/采集工具 | H11 | `artifacts/pg05/H11/zero-ref/20261217T160428Z-7b98b53e6879/`、`artifacts/pg05/H11/zero-ref/20261217T160428Z-c106dcb3d6da/` |
-| `PageContext`、随退役失效的页面登记与资源声明 | 旧页面工厂最后残留 | H12 | `artifacts/pg05/H12/zero-ref.txt` |
+| `PageContext`、随退役失效的页面登记与资源声明 | 旧页面工厂最后残留 | H12 | `artifacts/pg05/H12/zero-ref/20261217T165100Z-bfcb326587a5/` |
 
 ### 再导出登记
 

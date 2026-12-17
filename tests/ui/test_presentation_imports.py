@@ -62,8 +62,11 @@ class ImportTargetTests(unittest.TestCase):
         self.assertEqual(targets, ["presentation.qt.theme"])
 
     def test_identical_targets_are_only_resolved_when_a_module_exists(self):
-        self.assertIsNotNone(module_file("presentation.qt.pages"))
-        self.assertIsNone(module_file("presentation.qt.pages.PageControllerBindingMixin"))
+        self.assertIsNotNone(module_file("presentation.qt.controller_binding"))
+        self.assertIsNone(module_file("presentation.qt.pages"))
+        self.assertIsNone(
+            module_file("presentation.qt.controller_binding.PageControllerBindingMixin")
+        )
 
 
 class ClosureTests(unittest.TestCase):

@@ -45,6 +45,10 @@ class StageFourDisplayAcceptanceTests(unittest.TestCase):
         window.measurement_workspace.animations_changed.emit(False)
         window.welcome_page.mode_selected.emit(False)
         page = window.connection_page
+        self.assertIsNotNone(
+            page.findChild(QuickHost),
+            "仪表配置步骤已统一为 QML 宿主",
+        )
         panel = page.discovery_panel
         with self.assertRaises(ValueError):
             panel.scanner_factory(SCAN_MODE_NETWORK)

@@ -7,7 +7,7 @@
 剧本（每一段都写进 ``manifest.json`` 的阶段标签，供合成脚本挑镜头）：
 
 1. 欢迎页（QML 宿主）：模式按钮悬停色块扫入；
-2. 仪器配置：模拟扫描 → 发牌 → 翻牌 → 勾选；
+2. 仪器配置（QML 宿主）：模拟扫描 → 发牌 → 翻牌 → 勾选；
 3. 回到欢迎页加载内置 ``Mock`` 配置，配置页只读徽标显示「仿真运行」；
 4. 本次运行的仪器排布与电源配置（加载快照时已自动还原）；
 5. 「连接仪器」进入仿真运行：线损（两次接线确认）→ 驱动映射 → 主功放；
@@ -380,18 +380,27 @@ def _run_script(window, app, recorder: Recorder, snapshot, pace: dict, stage_pac
     recorder.phase("welcome")
     _hold(400)
 
-    # ---- 2. 仪器配置：模拟扫描 → 发牌 → 翻牌 → 勾选 -----------------------
+    # ---- 2. 仪器配置（QML 宿主）：模拟扫描 → 发牌 → 翻牌 → 勾选 -----------
     window._enter_test_mode(True)
     recorder.phase("discovery")
     _hold(700)
-    panel = window.connection_page.discovery_panel
-    _wait(lambda: panel.scan_btn.isEnabled(), timeout_s=10, what="发现页扫描按钮可点")
-    panel.scan_btn.click()
+    from presentation.qt.quick.host import QuickHost
+    from tests.support.quick_controls import click_quick_control, quick_control
+
+    discovery_host = window.connection_page.findChild(QuickHost)
+    if discovery_host is None or discovery_host.status() != QuickHost.Status.Ready:
+        raise DemoError("仪表配置 QML 宿主未就绪")
+    scan = quick_control(discovery_host, "discoveryScan")
+    _wait(lambda: scan.isEnabled(), timeout_s=10, what="发现页扫描按钮可点")
+    click_quick_control(discovery_host, "discoveryScan")
     _hold(1000)
     recorder.phase("discovery-deal")
+    panel = window.connection_page.discovery_panel
     _wait(lambda: bool(panel.cards()), timeout_s=20, what="发现页出现设备卡片")
     _hold(2600)
-    window.connection_page.select_all_btn.click()
+    select_all = quick_control(discovery_host, "discoverySelectAll")
+    _wait(lambda: select_all.isEnabled(), timeout_s=10, what="发现页全选按钮可点")
+    click_quick_control(discovery_host, "discoverySelectAll")
     _hold(1600)
 
     # ---- 3. 回欢迎页，加载 Mock 配置（仿真运行入口） ---------------------

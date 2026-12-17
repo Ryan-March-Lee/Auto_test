@@ -58,9 +58,12 @@ class DiscoveryBinding(DeviceListModel):
         panel.presentation_changed.connect(self.refresh)
         panel.phase_changed.connect(self.refresh)
         panel.selection_changed.connect(self.refresh)
-        panel.subnet_edit.textChanged.connect(self.changed.emit)
-        panel.mode_combo.currentIndexChanged.connect(self.changed.emit)
+        panel.subnet_edit.textChanged.connect(self._notify_changed)
+        panel.mode_combo.currentIndexChanged.connect(self._notify_changed)
         self.refresh()
+
+    def _notify_changed(self, *_args):
+        self.changed.emit()
 
     @Slot()
     def refresh(self):
@@ -84,7 +87,8 @@ class DiscoveryBinding(DeviceListModel):
         return {
             "subnet": panel.subnet_edit.text(), "mode": panel.mode_combo.currentIndex(),
             "hint": panel.mode_hint.text(), "status": panel.status_label.text(),
-            "scanning": scanning, "ready": panel.worker is None and not panel._closed,
+            "scanning": scanning, "editable": True,
+            "ready": panel.worker is None and not panel._closed,
             "selectable": selectable, "allSelected": panel.all_selectable_selected(),
             "selected": panel.has_selected_devices(), "hasResults": bool(self._rows),
         }

@@ -1,14 +1,9 @@
-"""连接页与文档化窄接口（GUI 重构步骤 8）：用替身端口独立验证页面行为。
+"""发现宿主与文档化窄接口：用替身端口独立验证选择、拒绝与推进边界。
 
-这里不构造 ``TestConfigurationPage``：连接页只依赖
-:class:`application.ports.device_binding.DeviceBindingPort`。测试断言页面读的是只读
-``ConfigurationViewState``、提交的是 ``ApplyDeviceSelectionRequest``，并且“连接仪器”
-只发出用户意图。
-
-步骤 12 起，静态骨架的测试也走页面公开的语义查询（标题、动作文案与可见性），不再按
-``.ui`` 的 objectName 找控件；控件层级契约只在 ``tests/ui/test_ui_loader.py`` 里保留。
-版心宽度与上下留白属于视觉契约，由本模块直接量取页面呈现出来的几何，不为此在生产
-页面上新增测试专用查询方法。
+这里不构造 ``TestConfigurationPage``：宿主只依赖
+:class:`application.ports.device_binding.DeviceBindingPort`。测试断言读取的是只读
+``ConfigurationViewState``、提交的是 ``ApplyDeviceSelectionRequest``，并且 QML 宿主
+只发出用户意图而不越过绑定写入的检查。
 """
 
 import os
@@ -17,11 +12,12 @@ import unittest
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
-from PySide6.QtCore import QPoint
 from PySide6.QtWidgets import QApplication
 
 from tests.support.qt_cleanup import destroy_widgets
+from tests.support.quick_controls import quick_control
 
 from application.configuration_editing import ValidationIssue, ValidationResult
 from application.configuration_view_model import ConfigurationViewState
@@ -30,16 +26,15 @@ from application.device_binding import (
     AppliedDeviceBinding,
     DeviceBindingResult,
 )
-from presentation.qt.action_button import AnimatedActionButton, OutlineActionButton
-from presentation.qt.instrument_setup_page import InstrumentSetupPage
+from presentation.qt.discovery_host import DiscoveryHost
 from presentation.qt.instrument_discovery_panel import BOX_STATE_RESULTS
-from presentation.qt.theme import PAGE_CONTENT_MAX_WIDTH
+from presentation.qt.quick.host import QuickHost
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 def _scanner_factory(_mode):
-    """连接页构造时只需要一个扫描器工厂；本组用例从不真正扫描。"""
+    """宿主构造时只需要一个扫描器工厂；本组用例从不真正扫描。"""
 
     class _UnusedScanner:
         def scan(self, *_args, **_kwargs):
@@ -98,13 +93,13 @@ class _PanelStub:
         return True
 
 
-class InstrumentSetupPagePortTests(unittest.TestCase):
+class DiscoveryHostPortTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
     def make_page(self, port):
-        page = InstrumentSetupPage(port, scanner_factory=_scanner_factory)
+        page = DiscoveryHost(port, scanner_factory=_scanner_factory)
         self.addCleanup(destroy_widgets, page)
         return page
 
@@ -219,7 +214,7 @@ class InstrumentSetupPagePortTests(unittest.TestCase):
         self.assertEqual(requested, [])
 
     def test_connect_button_no_longer_exists(self):
-        """连接仪器已并入测试配置页的最终动作：仪表配置页没有连接入口。"""
+        """连接仪器已并入测试配置页的最终动作：发现宿主没有连接入口。"""
         page = self.make_page(_StubPort())
 
         self.assertFalse(hasattr(page, "connect_btn"))
@@ -254,11 +249,11 @@ class InstrumentSetupPagePortTests(unittest.TestCase):
         self.assertTrue(page.discovery_panel.messages)
 
 
-class InstrumentSetupPageBoundaryTests(unittest.TestCase):
-    """静态边界：连接页不回读配置页，也不自己构造它。"""
+class DiscoveryHostBoundaryTests(unittest.TestCase):
+    """静态边界：宿主不回读配置页，也不自己构造它。"""
 
     def test_module_never_reaches_into_the_configuration_page(self):
-        source = (ROOT / "presentation" / "qt" / "instrument_setup_page.py").read_text(
+        source = (ROOT / "presentation" / "qt" / "discovery_host.py").read_text(
             encoding="utf-8-sig"
         )
 
@@ -272,169 +267,48 @@ class InstrumentSetupPageBoundaryTests(unittest.TestCase):
             with self.subTest(fragment=fragment):
                 self.assertNotIn(fragment, source)
 
-    def test_static_layout_and_visual_tokens_live_outside_the_page_module(self):
-        """步骤 11：页面模块不写颜色、字号或内联样式；静态排列在 ``.ui``。"""
-        source = (ROOT / "presentation" / "qt" / "instrument_setup_page.py").read_text(
+    def test_host_does_not_embed_styles_or_retired_designer_skeleton(self):
+        source = (ROOT / "presentation" / "qt" / "discovery_host.py").read_text(
             encoding="utf-8-sig"
         )
 
-        self.assertIn('load_ui("instrument_setup_page")', source)
+        self.assertNotIn("load_ui", source)
         self.assertNotIn("setStyleSheet", source)
         self.assertNotRegex(source, re.compile(r"#[0-9A-Fa-f]{6}"))
         self.assertNotIn("font-size", source)
 
-    def test_page_local_geometry_stays_in_the_designed_skeleton(self):
-        """静态边距/间距只能在 ``.ui``：页面模块只把外壳布局归零。
 
-        Qt 的布局尺寸只能长在布局对象上，Designer 是唯一能预览它们的地方，因此页面
-        本地的几何归 ``.ui`` 单文件所有；这条门禁防止它慢慢散回 Python 常量。
-        """
-        source = (ROOT / "presentation" / "qt" / "instrument_setup_page.py").read_text(
-            encoding="utf-8-sig"
-        )
-
-        self.assertNotIn("addSpacing(", source)
-        # 静态像素边距只能留在 .ui；页面唯一允许的运行时边距是隐藏页头时把结果卡片
-        # 贴回页面顶部（top 由 header 布局计算，不是新的固定像素常量）。
-        self.assertNotRegex(
-            source,
-            r"setContentsMargins\((?!0, 0, 0, 0\))"
-            r"(?!\s*margins\.left\(\), top, margins\.right\(\), margins\.bottom\(\)\s*\))",
-        )
-        self.assertNotRegex(source, r"setSpacing\((?!0\))")
-        for call in (
-            "setMinimumWidth",
-            "setFixedWidth",
-            "setMinimumHeight",
-            "setFixedHeight",
-        ):
-            with self.subTest(call=call):
-                self.assertNotIn(call, source)
-        # 版心宽度是跨页面令牌：页面只引用令牌，不在这里另写数字。
-        self.assertIn("setMaximumWidth(", source)
-        self.assertIn("PAGE_CONTENT_MAX_WIDTH", source)
-        self.assertNotRegex(source, r"setMaximumWidth\(\s*\d")
-
-
-class InstrumentSetupPageStaticLayoutTests(unittest.TestCase):
-    """步骤 12：静态骨架的视觉契约通过页面呈现结果验证。
-
-    ``.ui`` 的控件层级与 objectName 契约只在 ``tests/ui/test_ui_loader.py`` 里保留；
-    这里断言用户看得见的结果——标题文案、页面动作、版心宽度与上下留白的比例。视觉几何
-    直接量取页面呈现出来的控件位置与尺寸，不要求生产页面新增测试专用查询方法。
-    """
-
+class DiscoveryHostQmlTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
     def make_page(self):
-        page = InstrumentSetupPage(_StubPort(), scanner_factory=_scanner_factory)
+        page = DiscoveryHost(_StubPort(), scanner_factory=_scanner_factory)
         self.addCleanup(destroy_widgets, page)
-        return page
-
-    def test_page_shows_its_title_and_page_actions(self):
-        page = self.make_page()
-
-        self.assertEqual(page.page_title(), "仪表配置")
-        self.assertEqual(page.action_labels(), ("返回欢迎页", "下一步"))
-
-    def test_page_actions_use_the_shared_pill_geometry(self):
-        """下一步保留自绘动效胶囊；全选使用同一份胶囊几何的描边版本。"""
-        page = self.make_page()
-
-        self.assertIsInstance(page.next_btn, AnimatedActionButton)
-        self.assertIsInstance(page.select_all_btn, OutlineActionButton)
-        self.assertEqual(page.next_btn.property("variant"), "primary")
-        self.assertEqual(page.select_all_btn.property("variant"), "secondary")
-        self.assertEqual(
-            page.next_btn.sizeHint().height(),
-            page.select_all_btn.sizeHint().height(),
-            "两个按钮的胶囊高度必须一致",
-        )
-
-    def test_page_actions_appear_only_after_a_usable_result(self):
-        page = self.make_page()
-        page.show()
-        self.app.processEvents()
-
-        # 首次查找前“下一步”不出现，只保留页头里的“返回欢迎页”。
-        self.assertEqual(page.page_actions_visible(), (True, False))
-
-    def test_content_is_constrained_to_the_shared_width_and_stays_centred(self):
-        page = self.make_page()
-        page.resize(PAGE_CONTENT_MAX_WIDTH + 400, 900)
-        page.show()
-        self.app.processEvents()
-        self.app.processEvents()
-
-        # 版心是标题所在的滚动内容列；它在超宽窗口里应停在主题令牌上并保持居中。
-        content = page.title_label.parentWidget()
-        self.assertIsNotNone(content)
-        self.assertEqual(
-            content.width(),
-            PAGE_CONTENT_MAX_WIDTH,
-            "超宽窗口下版心应被主题令牌收住",
-        )
-        offset = content.mapTo(page, QPoint(0, 0)).x()
-        self.assertAlmostEqual(
-            offset,
-            (page.width() - content.width()) / 2,
-            delta=2,
-            msg="版心应居中而不是贴向一侧",
-        )
-
-    def test_the_result_cards_sit_above_the_scan_button(self):
-        """页面主体靠上：标题靠近顶部，结果卡片那一格在按钮上方。
-
-        “查找设备”按钮被引导间距压到结果卡片下沿之下：结果卡片在页面顶部出现，
-        两者不重叠，过渡动画才有干净的起点与终点。
-        """
-        from presentation.qt.instrument_card_model import CARD_HEIGHT
-
-        page = self.make_page()
         page.resize(1200, 900)
         page.show()
         self.app.processEvents()
-        self.app.processEvents()
+        return page
 
-        title_top = page.title_label.mapTo(
-            page, page.title_label.rect().topLeft()
-        ).y()
-        self.assertLess(title_top, page.height() * 0.2, "页标题应靠近窗口上部")
+    def test_host_mounts_the_qml_discovery_view(self):
+        page = self.make_page()
 
-        # 设备发现面板（扫描行 + 结果区）从页面上部开始。
-        panel = page.discovery_panel
-        panel_top = panel.mapTo(page, panel.rect().topLeft()).y()
-        self.assertLess(panel_top, page.height() * 0.35, "设备发现面板应靠近页面上部")
+        host = page.findChild(QuickHost)
+        self.assertIsNotNone(host)
+        self.assertEqual(host.status(), QuickHost.Status.Ready, host.errors())
+        self.assertEqual(quick_control(host, "discoveryTitle").property("text"), "仪表配置")
+        self.assertTrue(quick_control(host, "discoveryWelcome").isVisible())
+        self.assertTrue(quick_control(host, "discoveryScan").isVisible())
+        self.assertFalse(quick_control(host, "discoverySelectAll").isVisible())
+        self.assertFalse(quick_control(host, "discoveryApply").isVisible())
 
-        # 结果卡片从结果区顶部开始排；按钮被引导间距整体压到下半区，给卡片让位。
-        box_top = panel.results_box.mapTo(
-            page, panel.results_box.rect().topLeft()
-        ).y()
-        button_top = panel.scan_btn.mapTo(
-            page, panel.scan_btn.rect().topLeft()
-        ).y()
-        # 等待动画的舞台比卡片高，上沿要伸到按钮上方；按钮至少得下沉这段溢出，
-        # 舞台才不会越出结果区上沿（卡片上方的投影留白另算）。
-        from presentation.qt.scan_card_scene import WAIT_STACK_HEIGHT
+    def test_host_does_not_expose_retired_widget_controls(self):
+        page = self.make_page()
 
-        stage_overhang = max(0, (WAIT_STACK_HEIGHT - CARD_HEIGHT) // 2)
-        self.assertGreater(
-            button_top - box_top,
-            stage_overhang + 8,
-            "按钮要给上方卡片与等待动画的舞台让出引导高度",
-        )
-        self.assertGreater(
-            button_top - box_top,
-            CARD_HEIGHT // 2,
-            "按钮整体落在卡片下沿附近，不贴结果区顶部",
-        )
-        self.assertGreater(
-            panel.scan_btn.mapTo(page, panel.scan_btn.rect().center()).y(),
-            page.height() / 2.0,
-            "按钮整体应落在页面下半区，卡片在其上方",
-        )
+        for name in ("next_btn", "select_all_btn", "title_label", "animation_overlay"):
+            self.assertFalse(hasattr(page, name), name)
+        self.assertTrue(page.discovery_panel.quick_view)
 
 
 if __name__ == "__main__":

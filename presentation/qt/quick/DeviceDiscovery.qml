@@ -3,9 +3,9 @@ import QtQuick
 import QtQuick.Controls.Basic
 import ParityCard 1.0
 
-// 仪表配置页：与 Widgets 入口 ``instrument_setup_page`` 同一版式与动效。
+// 仪表配置页：已退役的 Widgets 入口（H8a）之后唯一的 QML 发现视图。
 //
-// 版面自上而下，位置逐一取自 Widgets 页面的实际量测（1280×820 时）：
+// 版面自上而下，位置逐一取自旧 Widgets 页面的实际量测（1280×820 时）：
 //
 // - 页头：72 起是大标题（高 37），145 起是「扫描网段 / 扫描方式」一行（高 36），
 //   199 是黄色说明，246 是「返回欢迎页」文字链接；
@@ -49,7 +49,7 @@ Item {
         color: root.theme.canvas
     }
 
-    // ---- 版面常量（instrument_setup_page.ui + 面板实际量测） --------------------
+    // ---- 版面常量（旧 Widgets 页面与面板实际量测） -------------------------------
     //: 页头第一行（大标题）的顶边；标题高度就是文字自身的一行高（Widgets 的
     //: ``QLabel[role=pageTitle]`` 同样是字体一行高，见 ``theme.pageTitleLineHeight``）。
     readonly property int headerTop: 72

@@ -1,21 +1,14 @@
-"""仪表配置页的版式核对：QML 与 Widgets 用同一组常量算出同一套坐标。
+"""仪表配置页的版式核对：QML 版心坐标与面板结果区公式使用同一组主题常量。
 
 离屏平台的字体度量与真实平台不同（同一个 12pt 标签的行高、``QLineEdit`` 的 sizeHint
-都会变），因此 Widgets 侧那些“由字体撑出来的”尺寸在离屏量不到真实平台的数。这里只
-核对两类东西：
-
-1. **与字体无关的几何**：版心收窄后的结果区 / 动作行 / 卡片的矩形，两个入口逐像素相等；
-2. **同一条公式**：结果区自然高度、状态行高度都从 ``instrument_discovery_panel`` 的
-   常量算出来，QML 侧同一组常量必须给出同一个数。
-
-绝对坐标与逐像素外观由 ``tools/qml_widget_parity.py``（真实平台截图 + 量取）核对。
+都会变），因此这里只核对与字体无关的几何和同一条公式；纯 Widgets 旧页面的逐像素
+外观基准已随 H8a 退役，Widgets 面板本身在 H8b 前仍保留独立行为测试。
 """
 
 from __future__ import annotations
 
 import os
 import unittest
-from tempfile import TemporaryDirectory
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
@@ -24,6 +17,7 @@ from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import QApplication
 
 from tests.support.qt_cleanup import destroy_widgets
+from tests.support.quick_controls import quick_control
 
 WINDOW = (1280, 820)
 
@@ -33,17 +27,6 @@ CONFIG = {"test_frequencies": [1.0], "instruments": {"power_supplies": {}}}
 def _pump(app, times=40):
     for _ in range(times):
         app.processEvents()
-
-
-def _page_rect(widget):
-    """控件相对仪器设置页的矩形（与 QML 场景坐标同口径）。"""
-    from PySide6.QtCore import QPoint
-
-    page = widget
-    while page.parentWidget() is not None:
-        page = page.parentWidget()
-    point = widget.mapTo(page, QPoint(0, 0))
-    return [point.x(), point.y(), widget.width(), widget.height()]
 
 
 def _scene_rect(item):
@@ -62,72 +45,67 @@ class DiscoveryLayoutParityTests(unittest.TestCase):
         # 至少保证基数字体与生产一致（``apply_theme`` 自带幂等标记）。
         apply_light_theme(cls.app)
 
-    def setUp(self):
-        self.temporary = TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
-
-    def page(self, *, quick):
+    def host(self):
         from presentation.qt.configuration_session import ConfigurationSession
-        from presentation.qt.instrument_setup_page import InstrumentSetupPage
+        from presentation.qt.discovery_host import DiscoveryHost
+        from presentation.qt.quick.host import QuickHost
         from presentation.qt.test_configuration_page import TestConfigurationPage
 
         config_page = TestConfigurationPage(dict(CONFIG))
         session = ConfigurationSession(config_page)
-        setup = InstrumentSetupPage(session, scanner_factory=lambda mode: None)
-        setup.resize(*WINDOW)
-        setup.show()
-        setup.enter()
+        host = DiscoveryHost(session, scanner_factory=lambda mode: None)
+        host.resize(*WINDOW)
+        host.show()
+        host.enter()
         _pump(self.app)
-        if quick:
-            from presentation.qt.quick.configuration_form import mount_form
-            from presentation.qt.quick.discovery import DiscoveryBinding
+        self.addCleanup(destroy_widgets, host)
+        quick_host = host.findChild(QuickHost)
+        self.assertIsNotNone(quick_host)
+        self.assertEqual(quick_host.status(), QuickHost.Status.Ready, quick_host.errors())
+        return quick_host
 
-            host, _binding = mount_form(setup, "DeviceDiscovery.qml", DiscoveryBinding)
-            setup.overlay_host.hide()
-            setup.layout().addWidget(host, 1)
-            _pump(self.app)
-        self.addCleanup(destroy_widgets, setup)
-        return setup
+    def test_band_width_and_x_match_the_shared_content_tokens(self):
+        """版心（``PAGE_CONTENT_MAX_WIDTH`` 居中 + 左右内边距）必须落在 QML 坐标里。"""
+        from presentation.qt.quick.theme import quick_theme
+        from presentation.qt.theme import PAGE_CONTENT_MAX_WIDTH
 
-    def test_band_width_and_x_match_the_widgets(self):
-        """版心（``PAGE_CONTENT_MAX_WIDTH`` 居中 + 左右内边距）与字体无关，必须相等。"""
-        widgets = self.page(quick=False)
-        qml = self.page(quick=True)
-        host = qml.layout().itemAt(1).widget()
-        from tests.support.quick_controls import quick_control
+        host = self.host()
+        outer = min(WINDOW[0], PAGE_CONTENT_MAX_WIDTH)
+        expected_x = (WINDOW[0] - outer) / 2 + 16
+        expected_width = outer - 32
+        results = _scene_rect(quick_control(host, "discoveryResultsBox"))
+        self.assertAlmostEqual(results[0], expected_x, delta=1, msg="结果区左边")
+        self.assertAlmostEqual(results[2], expected_width, delta=1, msg="结果区宽度")
+        # 动作行在结果区内左右各收 12px 内边距。
+        actions = _scene_rect(quick_control(host, "discoveryActionsRow"))
+        self.assertAlmostEqual(actions[0], expected_x + 12, delta=1, msg="动作行左边")
+        self.assertAlmostEqual(actions[2], expected_width - 24, delta=1, msg="动作行宽度")
 
-        panel = widgets.discovery_panel
-        for name, widget_rect, item in (
-            ("结果区", _page_rect(panel.results_box),
-             quick_control(host, "discoveryResultsBox")),
-            ("动作行", _page_rect(panel.actions_row),
-             quick_control(host, "discoveryActionsRow")),
-        ):
-            with self.subTest(name=name):
-                actual = _scene_rect(item)
-                self.assertAlmostEqual(widget_rect[0], actual[0], delta=0, msg=f"{name} 左边")
-                self.assertAlmostEqual(widget_rect[2], actual[2], delta=0, msg=f"{name} 宽度")
-
-        # “查找设备”卡片：尺寸来自 ``device_cards``，两边同源。
+        # “查找设备”卡片：尺寸来自共享主题令牌。
         card = _scene_rect(quick_control(host, "discoveryScan"))
-        widget_card = _page_rect(panel.scan_btn)
-        self.assertAlmostEqual(widget_card[2], card[2], delta=0, msg="查找卡片宽度")
-        self.assertAlmostEqual(widget_card[3], card[3], delta=0, msg="查找卡片高度")
+        theme = quick_theme()
+        self.assertAlmostEqual(card[2], theme["cardWidth"], delta=0, msg="查找卡片宽度")
+        self.assertAlmostEqual(card[3], theme["cardHeight"], delta=0, msg="查找卡片高度")
 
     def test_results_box_height_uses_the_same_constants(self):
         """结果区自然高度 = 内边距 + 两行卡片 + 行距 + 状态行 + 动作行，两边同一条公式。"""
+        from presentation.qt.instrument_discovery_panel import InstrumentDiscoveryPanel
         from presentation.qt.quick.theme import quick_theme
 
-        widgets = self.page(quick=False)
-        panel = widgets.discovery_panel
+        host = self.host()
         theme = quick_theme()
         inner_margin, inner_spacing, card_gap, action_height = 12, 8, 10, 46
         self.assertEqual(
-            panel._results_box_height(),
+            host.rootObject().property("resultsNaturalHeight"),
             2 * inner_margin + 2 * theme["cardHeight"] + card_gap
-            + 2 * inner_spacing + panel._status_line_height() + action_height,
-            "结果区自然高度的组成必须与 QML 的 resultsNaturalHeight 一致",
+            + 2 * inner_spacing + 14 + action_height,
+            "QML 结果区自然高度的组成必须与面板常量一致",
         )
+        panel = InstrumentDiscoveryPanel(scanner_factory=lambda mode: None)
+        self.addCleanup(destroy_widgets, panel)
+        panel.resize(1200, 900)
+        panel.show()
+        _pump(self.app)
         self.assertEqual(
             panel._results_box_height(rows=1),
             panel._results_box_height() - theme["cardHeight"] - card_gap,

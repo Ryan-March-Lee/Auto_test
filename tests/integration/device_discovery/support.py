@@ -9,6 +9,7 @@ import os
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication
@@ -24,7 +25,7 @@ from infrastructure.discovery.simulated_network import demo_idn_responses
 from infrastructure.persistence.instrument_registry import InstrumentRegistry
 from presentation.qt.test_configuration_page import TestConfigurationPage
 from presentation.qt.configuration_session import ConfigurationSession
-from presentation.qt.instrument_setup_page import InstrumentSetupPage
+from presentation.qt.discovery_host import DiscoveryHost
 from presentation.qt.instrument_discovery_panel import InstrumentDiscoveryPanel
 from presentation.qt.power_configuration_page import PowerConfigurationPage
 
@@ -207,11 +208,11 @@ class DiscoveryPanelTestCase(unittest.TestCase):
         return panel
 
 
-class InstrumentSetupPageTestCase(unittest.TestCase):
-    """同时持有配置页、独立电源页与连接页：绑定写在配置页，扫描与勾选在连接页的面板。
+class DiscoveryHostTestCase(unittest.TestCase):
+    """同时持有配置页、独立电源页与发现宿主：绑定写在配置页，扫描与勾选在宿主面板。
 
     ``page`` 是配置页（绑定写入），``self.power_page`` 是独立电源页（电源标签页与
-    分配可选项），``self.connection`` 是连接页（面板入口）。绑定写入后按窗口的接线把
+    分配可选项），``self.connection`` 是 QML 发现宿主。绑定写入后按窗口的接线把
     结果同步给电源页，测试覆盖的正是两页协作的真实路径。
     """
 
@@ -220,7 +221,11 @@ class InstrumentSetupPageTestCase(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def finish_scan(self, panel):
-        """把等待动画走到一轮结束（牌堆复原），再把发牌/翻牌动画直接走完。"""
+        """Quick 宿主的结果直接落位；面板仍需等后台线程结束后的排队信号送达。"""
+        self.app.processEvents()
+        self.app.processEvents()
+        if panel.quick_view:
+            return
         panel.wait_stack.finish_cycle()
         self.app.processEvents()
         self.app.processEvents()
@@ -229,7 +234,7 @@ class InstrumentSetupPageTestCase(unittest.TestCase):
             self.app.processEvents()
 
     def run_scan(self, panel):
-        """点“查找设备”，等到后台扫描线程结束、等待动画也走完一轮后返回。"""
+        """点“查找设备”，等到后台扫描线程结束、结果落位后返回。"""
         panel.request_scan()
         self.assertTrue(panel.worker is not None)
         panel.worker.wait(5000)
@@ -255,10 +260,10 @@ class InstrumentSetupPageTestCase(unittest.TestCase):
             )
         )
         session = ConfigurationSession(page)
-        connection = InstrumentSetupPage(session, scanner_factory=scanner_factory)
+        connection = DiscoveryHost(session, scanner_factory=scanner_factory)
         page.discovery_message.connect(connection.log_message.emit)
         session.attach_discovery_panel(connection.discovery_panel)
-        # 连接页是整屏页面：按窗口尺寸布局，卡片网格才按真实宽度换行。
+        # 宿主是整屏页面：按窗口尺寸布局，QML 与隐藏面板都拿到真实尺寸。
         connection.resize(1200, 900)
         page.show()
         power_page.show()
@@ -266,7 +271,7 @@ class InstrumentSetupPageTestCase(unittest.TestCase):
         self.app.processEvents()
         self.connection = connection
         self.power_page = power_page
-        # LIFO：先关闭连接页与配置页（关闭连接页会停扫描/动画），再销毁它们并投递排队的
+        # LIFO：先关闭连接宿主与配置页（关闭宿主会停扫描），再销毁它们并投递排队的
         # 卡片删除，避免 DeferredDelete 与成百上千个存活控件落到下一个用例。
         self.addCleanup(_destroy_widgets, connection, page, power_page)
         return page

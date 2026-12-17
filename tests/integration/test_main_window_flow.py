@@ -15,6 +15,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QT_QUICK_BACKEND", "software")
+
 from domain.run.models import RunStatus
 from infrastructure.filesystem.paths import PathService
 from infrastructure.persistence.configuration_snapshot_repository import (
@@ -207,12 +210,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.app.processEvents()
         self.app.processEvents()
         self.assertIsNone(panel.worker)
-        panel.wait_stack.finish_cycle()
-        self.app.processEvents()
-        self.app.processEvents()
-        if panel.deal_animation.is_running():
-            panel.deal_animation.finish()
-            self.app.processEvents()
+        self.assertTrue(wait_for_quick(lambda: panel.is_interactive(), 1500))
         for card in panel.cards():
             if card.is_checked():
                 panel.set_card_checked(card.data.heading, False)
@@ -460,12 +458,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.app.processEvents()
         self.app.processEvents()
         self.assertIsNone(panel.worker)
-        panel.wait_stack.finish_cycle()
-        self.app.processEvents()
-        self.app.processEvents()
-        if panel.deal_animation.is_running():
-            panel.deal_animation.finish()
-            self.app.processEvents()
+        self.assertTrue(wait_for_quick(lambda: panel.is_interactive(), 1500))
         for card in panel.cards():
             if card.checkable:
                 panel.set_card_checked(card.data.heading, True)
@@ -897,7 +890,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertTrue(window.config["driver_mode"]["enabled"])
 
         self._scan_and_select(window)
-        window.connection_page.next_btn.click()
+        window.connection_page.request_next()
         self.assertIs(window.view_stack.currentWidget(), window.rack_page)
         self.assertEqual(
             [label for label, _ in window.rack_page.board._amplifiers()],
@@ -968,6 +961,9 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.app.processEvents()
         from tests.integration.device_discovery.support import two_supply_factory
 
+        host = window.connection_page.findChild(QuickHost)
+        self.assertIsNotNone(host)
+        self.assertEqual(host.status(), QuickHost.Status.Ready, host.errors())
         panel = window.connection_page.discovery_panel
         panel.scanner_factory = two_supply_factory
         panel.request_scan()
@@ -975,14 +971,16 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.app.processEvents()
         self.app.processEvents()
         self.assertIsNone(panel.worker)
-        self.assertTrue(panel.wait_stack.isVisible())
-        panel.wait_stack.finish_cycle()
-        self.app.processEvents()
-        self.assertTrue(panel.deal_animation.is_running())
-        self.assertFalse(panel.is_interactive())
-        panel.deal_animation.finish()
-        self.app.processEvents()
-        self.assertTrue(panel.is_interactive())
+        self.assertTrue(wait_for_quick(lambda: panel.is_interactive(), 1500))
+        deal = quick_control(host, "discoveryDeal")
+        self.assertTrue(
+            wait_for_quick(lambda: deal.property("running"), 1500),
+            "QML 发现页应播放发牌动效",
+        )
+        self.assertTrue(
+            wait_for_quick(lambda: not deal.property("running"), 3000),
+            "QML 发现页发牌动效没有在预期时间内结束",
+        )
         power_heading = next(
             card.data.heading
             for card in panel.cards()
@@ -990,7 +988,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         )
         panel.set_card_checked(power_heading, True)
         self.app.processEvents()
-        self.assertTrue(window.connection_page.next_btn.isEnabled())
+        self.assertTrue(quick_control(host, "discoveryApply").isEnabled())
         selected, problems = panel.selected_assignments()
         self.assertFalse(problems, problems)
         self.assertTrue(
@@ -1021,7 +1019,8 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
             "entries_from_cards",
             side_effect=capture_entries,
         ):
-            window.connection_page.next_btn.click()
+            window.connection_page.request_next()
+        self.app.processEvents()
         self.assertIs(window.view_stack.currentWidget(), window.rack_page)
         board = window.rack_page.board
         self.assertTrue(board.transition_running())
@@ -2172,7 +2171,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
 
         window._enter_test_mode(True)
         self._scan_and_select(window)
-        window.connection_page.next_btn.click()
+        window.connection_page.request_next()
         self.assertIs(window.view_stack.currentWidget(), window.rack_page)
         window.rack_page.finish_transition()
         window.rack_page.next_btn.click()
@@ -2217,7 +2216,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         checked = {card.data.heading for card in panel.cards() if card.is_checked()}
         self.assertTrue(checked, "用例前提：本次结果里至少勾选一台设备")
 
-        window.connection_page.next_btn.click()
+        window.connection_page.request_next()
         self.assertIs(window.view_stack.currentWidget(), window.rack_page)
         window.rack_page.finish_transition()
 
@@ -2333,7 +2332,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
             "现场配置没有本机驱动供电通道：计划留空即驱放自带供电",
         )
 
-    def test_instrument_setup_page_return_link_routes_to_welcome(self):
+    def test_discovery_return_link_routes_to_welcome(self):
         """步骤 4/6：返回欢迎页只保留仪表配置页入口，并清掉本次扫描结果。"""
         dialogs = self._silence_dialogs()
         window = self._window()

@@ -1,5 +1,6 @@
 """The independent configuration wizard, without a Widgets host or equipment."""
 
+import copy
 import csv
 from hashlib import sha256
 import json
@@ -345,6 +346,39 @@ class IndependentWizardTests(unittest.TestCase):
         bindings = self.wizard.coordinator.config["device_bindings"]["power_supplies"]
         self.assertEqual(set(bindings), {"DP8B1519", "DP8B0885"})
         self.assertEqual(bindings["DP8B1519"]["device_key"], "rigol technologies:dp8b214901519")
+
+    def test_discovery_rejects_duplicate_role_without_writing_bindings(self):
+        """QML 发现页按角色拒绝歧义选择：留在本页显示原因，不写半份绑定。"""
+        from infrastructure.persistence.instrument_registry import InstrumentRegistry
+
+        second_smw_idn = "Rohde&Schwarz,SMW200A,1412.0000K02/200001,5.20.043.47"
+        registry = InstrumentRegistry()
+        registry.upsert(InstrumentIdentity.from_idn(SMW_IDN), role="signal_generator")
+        registry.upsert(
+            InstrumentIdentity.from_idn(second_smw_idn), role="signal_generator"
+        )
+        self.wizard.discovery.scanner_factory = lambda _mode: build_scanner(
+            registry=registry, mode=SCAN_MODE_SIMULATED, timeout_s=0.02,
+            responses={
+                ("192.168.1.201", 5025): SMW_IDN,
+                ("192.168.1.203", 5025): second_smw_idn,
+            },
+        )
+        self.click("welcomeWithoutDriver")
+        bindings_before = copy.deepcopy(
+            self.wizard.coordinator.config["device_bindings"]
+        )
+        self.scan_devices()
+        self.assertEqual(self.wizard.discovery.rowCount(), 2)
+        self.click("discoverySelectAll")
+        self.click("discoveryApply")
+        self.app.processEvents()
+
+        self.assertEqual(self.wizard.page, "discovery")
+        self.assertIn("重复", self.wizard.discovery.state["status"])
+        self.assertEqual(
+            self.wizard.coordinator.config["device_bindings"], bindings_before
+        )
 
     def test_discovery_waits_for_one_wait_cycle_then_deals_cards(self):
         """扫描结论要等牌堆完整走完一轮，再从牌堆发牌；返回时反向收牌。"""

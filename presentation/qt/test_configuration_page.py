@@ -14,7 +14,7 @@
 页面不持有逐字段回填逻辑，也不依赖窗口、测量 controller 或硬件实现。
 
 仪表配置（扫描、勾选设备、设备身份绑定）已独立成
-:mod:`presentation.qt.instrument_setup_page`：本页不再创建发现面板、不持有它，也不再提供
+:class:`presentation.qt.discovery_host.DiscoveryHost`：本页不再创建发现面板、不持有它，也不再提供
 设备发现入口，只保留写绑定的边界（整批校验 + 写地址/身份）与派生界面更新。写入结果经
 ``device_selection_finished`` 交给 :class:`presentation.qt.configuration_session`，
 由会话把状态行与绑定回写给仪表配置页的面板。页面底部的最终按钮一次完成“校验 →
@@ -1185,7 +1185,7 @@ class TestConfigurationPage(PageControllerBindingMixin, QWidget):
         self._refresh_frequency_preview()
         self._apply_driver_gain_state()
         self.binding_problems = self._binding_problems_of(config)
-        # 面板归连接页所有：窗口在回填后调用 ``InstrumentSetupPage.enter()``，由它按新的
+        # 面板归连接页所有：窗口在回填后调用 ``DiscoveryHost.enter()``，由它按新的
         # 只读视图重置面板；本页只在日志里报告读入时就不可用的绑定。
         if self.binding_problems:
             self.discovery_message.emit("；".join(self.binding_problems))

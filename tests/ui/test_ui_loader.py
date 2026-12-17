@@ -17,13 +17,7 @@ import xml.etree.ElementTree as ElementTree
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import (
-    QApplication,
-    QLabel,
-    QPushButton,
-    QScrollArea,
-    QWidget,
-)
+from PySide6.QtWidgets import QApplication
 
 from presentation.qt.theme import (
     BUTTON_VARIANTS,
@@ -74,35 +68,9 @@ class UiLoaderTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_instrument_setup_page_ui_loads_its_static_skeleton(self):
-        ui = load_ui("instrument_setup_page")
-
-        self.assertEqual(ui.objectName(), "instrumentSetupPageUi")
-        title = ui.findChild(QLabel, "instrumentSetupPageTitle")
-        self.assertIsNotNone(title)
-        self.assertEqual(title.text(), "仪表配置")
-        self.assertEqual(title.property("role"), "pageTitle")
-
-        scroll = ui.findChild(QScrollArea, "instrumentSetupScroll")
-        self.assertIsNotNone(scroll)
-        self.assertTrue(scroll.widgetResizable())
-        self.assertIsNotNone(ui.findChild(QWidget, "instrumentSetupContent"))
-        self.assertIsNotNone(ui.findChild(QWidget, "discoveryPanelHost"))
-
-        next_btn = ui.findChild(QPushButton, "nextButton")
-        return_btn = ui.findChild(QPushButton, "returnWelcomeButton")
-        select_all_btn = ui.findChild(QPushButton, "selectAllButton")
-        self.assertEqual(next_btn.text(), "下一步")
-        self.assertEqual(return_btn.text(), "返回欢迎页")
-        self.assertEqual(select_all_btn.text(), "全选")
-        self.assertEqual(next_btn.property("variant"), "primary")
-        self.assertEqual(return_btn.property("variant"), "link")
-        self.assertEqual(select_all_btn.property("variant"), "secondary")
-
     def test_ui_files_declare_no_colors_fonts_styles_or_fixed_sizes(self):
         """结构在 ``.ui``，外观与尺寸令牌在 ``theme.py``：两边不各自维护一套视觉常量。"""
         files = sorted(UI_DIRECTORY.rglob("*.ui"))
-        self.assertTrue(files, "至少应有一个 Qt Designer 静态布局文件")
 
         violations = []
         for path in files:
@@ -152,7 +120,7 @@ class UiLoaderTests(unittest.TestCase):
         for name in (
             "../connection_page",
             "connection_page/../../outside",
-            "InstrumentSetupPage",
+            "BadPage",
             "connection-page",
             "",
             ".hidden",

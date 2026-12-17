@@ -40,7 +40,7 @@ from infrastructure.filesystem.line_endings import canonical_file_sha256
 INTERPRETER = Path(sys.executable).resolve()
 WINDOW_SIZE = (1280, 820)
 PAGES = (
-    "discovery", "rack", "power", "test_configuration",
+    "rack", "power", "test_configuration",
     "cable_loss", "driver_mapping", "amplifier",
 )
 STAGE_BY_PAGE = {
@@ -49,9 +49,6 @@ STAGE_BY_PAGE = {
     "amplifier": "amplifier",
 }
 OBSERVED_DIFFERENCES = {
-    "discovery": [
-        "两端均显示四台可选设备和一台未知设备；卡片宽度、图片比例、操作区几何位置及返回链接位置存在可见差异。",
-    ],
     "rack": [
         "两端的两台电源格位及仪器链路一致；QML 动效开关与页脚状态控件的表达不同。",
     ],
@@ -235,15 +232,7 @@ def capture(name):
     if not image.save(str(target)):
         raise RuntimeError(f"Screenshot failed: {{target}} {{image.size()}}")
     if frontend == "widgets":
-        if page_name == "discovery":
-            panel = window.connection_page.discovery_panel
-            page_state = {{
-                "cards": [{{"code": card.data.code, "checkable": card.checkable,
-                           "selected": card.is_checked()}} for card in panel.cards()],
-                "selected_count": sum(card.is_checked() for card in panel.cards()),
-                "scanning": panel.worker is not None,
-            }}
-        elif page_name == "rack":
+        if page_name == "rack":
             page_state = {{"slots": window.rack_page.slot_assignments()}}
         elif page_name == "power":
             page_state = {{"supplies": {{supply: {{channel: card.channel_mode(channel)
@@ -259,12 +248,7 @@ def capture(name):
                            "simulated_run": window.coordinator.is_simulated_run_active(),
                            "busy": window.coordinator.controller.is_busy}}
     else:
-        if page_name == "discovery":
-            page_state = {{"cards": [{{"code": row[1], "checkable": row[7],
-                                       "selected": row[8]}} for row in wizard.discovery._rows],
-                           "selected_count": len(wizard.discovery.selectedCards),
-                           "scanning": wizard.discovery.worker is not None}}
-        elif page_name == "rack":
+        if page_name == "rack":
             page_state = {{"slots": wizard.rack.slots()}}
         elif page_name == "power":
             page_state = {{"supplies": {{supply: {{channel: device["channels"][channel]["mode"]
@@ -292,12 +276,7 @@ def capture(name):
         "motionEnabled": wizard.motionEnabled if frontend == "qml" else False,
         "pageState": page_state,
     }}
-    if page_name == "discovery":
-        expected_codes = ["5462", "DP8B1519", "DP8B0885", "QZNI0866", "MY51234567"]
-        actual_codes = [card["code"] for card in page_state["cards"]]
-        if actual_codes != expected_codes or page_state["selected_count"] != 4 or page_state["scanning"]:
-            raise RuntimeError(f"Unexpected discovery state: {{page_state}}")
-    elif page_name == "rack":
+    if page_name == "rack":
         if page_state["slots"] != {{"DP8B1519": 0, "DP8B0885": 1}}:
             raise RuntimeError(f"Unexpected rack state: {{page_state}}")
     elif page_name == "power":
@@ -322,10 +301,6 @@ def run_discovery(driver_enabled=True):
         if worker is None or not worker.wait(5000):
             raise RuntimeError("Simulated Widgets discovery did not finish")
         pump(30)
-        panel.wait_stack.finish_cycle()
-        if panel.deal_animation.is_running():
-            panel.deal_animation.finish()
-        pump(10)
         window.connection_page.request_select_all()
         if len([card for card in panel.cards() if card.is_checked()]) != 4:
             raise RuntimeError(f"No selectable fixture devices: {{panel.status_label.text()}}")
@@ -437,17 +412,15 @@ if stage:
     open_measurement_stage(stage)
 else:
     run_discovery()
-    if page_name != "discovery":
-        continue_from_discovery()
-        set_slots()
-        if page_name != "rack":
-            open_power()
-            if page_name == "test_configuration":
-                open_test_configuration()
+    continue_from_discovery()
+    set_slots()
+    if page_name != "rack":
+        open_power()
+        if page_name == "test_configuration":
+            open_test_configuration()
 
 if frontend == "widgets":
-    outer_pages = {{"discovery": window.connection_page,
-                   "rack": window.rack_page, "power": window.power_page}}
+    outer_pages = {{"rack": window.rack_page, "power": window.power_page}}
     outer = outer_pages.get(page_name, window.workspace_page)
     if window.view_stack.currentWidget() is not outer or (
         outer is window.workspace_page and window.tab_widget.currentWidget() is not window.pages[stage or page_name]
@@ -716,13 +689,12 @@ def main(argv: list[str] | None = None) -> int:
         "capture_tool": "tools/capture_qml_widget_baseline.py",
         "window_client_size_logical_px": list(WINDOW_SIZE),
         "fixture": "Each capture gets a fresh temporary data root. The tracked config.mock.json and mock_data/ supply the bundled Mock run. The editable draft and simulated registry are derived from config.mock.json with two supplies.",
-        "data_state": "Discovery page: four selectable devices selected and one unknown. Rack page: DP8B1519 in slot 0 and DP8B0885 in slot 1. Power page: both supplies and both channels OFF. Test configuration page: driver mode enabled; the preceding flow sets DP8B1519 CH2 to DUT before entering the page. Measurement pages: bundled Mock connected, idle, no measurement results.",
+        "data_state": "The prerequisite discovery step runs through the retained QML DiscoveryHost and selects the four fixture devices. Rack page: DP8B1519 in slot 0 and DP8B0885 in slot 1. Power page: both supplies and both channels OFF. Test configuration page: driver mode enabled; the preceding flow sets DP8B1519 CH2 to DUT before entering the page. Measurement pages: bundled Mock connected, idle, no measurement results.",
         "hardware": "The scanner is explicitly built in SCAN_MODE_SIMULATED using demo_idn_responses from the temporary fixture registry. No TCP scan, VISA resource, or real instrument connection is used.",
         "production_assembly": "QML side uses the independent Qt Quick production entry (build_configuration_window, launched by launcher.py default and --quick-preview). Widgets baseline side uses the internal MainWindow baseline factory for baseline review and archived-commit reproduction; launcher.py --widgets is retired and returns a nonzero retirement notice.",
         "capture": "Fresh process per capture. Full 1280x820 logical client area via QWidget.grab or QQuickWindow.grabWindow; Qt Quick software rendering on both sides, native Windows platform.",
         "animations": "Static end states; Widgets animations and QML wizard motion are disabled before display. The production motion toggle remains visible. QML wizard transitions are checked for a settled state before each grab.",
         "source_files": {
-            "discovery": ["presentation/qt/instrument_setup_page.py", "presentation/qt/instrument_discovery_panel.py", "presentation/qt/quick/discovery_session.py", "presentation/qt/quick/DeviceDiscovery.qml"],
             "rack": ["presentation/qt/rack_overview_page.py", "presentation/qt/quick/rack_session.py", "presentation/qt/quick/RackOverview.qml"],
             "power": ["presentation/qt/power_configuration_page.py", "presentation/qt/power_card_wall.py", "presentation/qt/quick/power_edit_session.py", "presentation/qt/quick/PowerConfigurationForm.qml"],
             "test_configuration": ["presentation/qt/test_configuration_page.py", "presentation/qt/quick/test_edit_session.py", "presentation/qt/quick/TestConfigurationPage.qml", "presentation/qt/quick/TestConfigurationForm.qml"],
@@ -731,7 +703,6 @@ def main(argv: list[str] | None = None) -> int:
             "amplifier": ["presentation/qt/amplifier_page.py", "presentation/qt/quick/measurement_session.py", "presentation/qt/quick/MeasurementWorkspace.qml"],
         },
         "tests": {
-            "discovery": ["tests/ui/test_quick_discovery_layout.py", "tests/integration/device_discovery/test_discovery_phase.py", "tests/integration/device_discovery/test_panel_presentation.py"],
             "rack": ["tests/integration/test_main_window_flow.py", "tests/integration/test_independent_configuration_wizard.py"],
             "power": ["tests/ui/test_quick_power_card.py", "tests/integration/test_main_window_flow.py", "tests/integration/test_independent_configuration_wizard.py"],
             "test_configuration": ["tests/integration/test_main_window_flow.py", "tests/integration/test_independent_configuration_wizard.py"],
@@ -740,7 +711,6 @@ def main(argv: list[str] | None = None) -> int:
             "amplifier": ["tests/integration/test_main_window_flow.py", "tests/integration/test_simulated_run_lifecycle.py"],
         },
         "major_interactions": {
-            "discovery": ["Edit subnet/mode", "Simulated scan", "Select discovered devices", "Apply selection or return"],
             "rack": ["Place/move power cards in nine slots", "Back/continue"],
             "power": ["Set channel role", "Set voltage/current/protection and order", "Back/continue"],
             "test_configuration": ["Edit frequencies, power plans, DUT/driver parameters", "Save, return, simulate final action"],
@@ -749,7 +719,6 @@ def main(argv: list[str] | None = None) -> int:
             "amplifier": ["Configure wiring", "Start/stop/load", "Navigate to another stage"],
         },
         "not_compared": {
-            "discovery": ["Wait-stack and dealing animation frames", "Scan failure/cancel, empty result, partial selection", "Tooltips/focus"],
             "rack": ["Enter/exit/deal animation frames", "Empty/partially filled rack", "Interactive drag gesture"],
             "power": ["Card morph and intro animation frames", "Edited numeric values, invalid, disabled and read-only states", "Different layouts with other supply counts"],
             "test_configuration": ["Validation/read-only/finalizing/error states", "Long-form scrolling, edited data"],
@@ -761,7 +730,7 @@ def main(argv: list[str] | None = None) -> int:
         "observed_differences": {
             page: OBSERVED_DIFFERENCES[page] for page in selected_pages
         },
-        "next_page": "discovery",
+        "next_page": "rack",
         "baseline_status": "phase_0_baseline_only; no page is marked visually equivalent",
     }
     if args.measurement_parity:
@@ -950,7 +919,7 @@ def main(argv: list[str] | None = None) -> int:
         lines.append(f"- **{page}**：" + "；".join(OBSERVED_DIFFERENCES[page]))
     lines.extend([
         "",
-        "欢迎页 Widgets 基线已随 H7 退役（欢迎页统一为 QML 宿主，旧基线按归档提交复现）；`launcher.py --widgets` 已退役并返回非零提示。",
+        "欢迎页 Widgets 基线已随 H7 退役（欢迎页统一为 QML 宿主）；仪表配置页 Widgets 基线已随 H8a 退役（旧页已删除），两者旧基线均按归档提交复现；`launcher.py --widgets` 已退役并返回非零提示。",
         "",
         "## 验证记录",
         "",

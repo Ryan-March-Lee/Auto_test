@@ -25,7 +25,7 @@
 
 电源参数、通道上电计划与漏极路由都归本页；测试参数、运行入口与
 设备发现仍属于 :mod:`presentation.qt.test_configuration_page` 与
-:mod:`presentation.qt.instrument_setup_page`。页面只把控件组合成显式的电源片段，
+:class:`presentation.qt.discovery_host.DiscoveryHost`。页面只把控件组合成显式的电源片段，
 不写文件、不连接仪器、不导入基础设施或硬件模块；统一保存、版本门禁与运行冻结由
 协调器/配置会话在后续接线中完成。
 

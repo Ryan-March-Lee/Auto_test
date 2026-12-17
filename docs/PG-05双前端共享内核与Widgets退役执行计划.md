@@ -988,11 +988,11 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H8a 退役仪器配置 Widgets 页面
 
-- [ ] **H8a** 完成。预计一天。依赖 H7。
+- [x] **H8a** 完成。预计一天。依赖 H7。
 - **变更类别**为纯删除 / 退役。
-- **修改范围**为 `presentation/qt/instrument_setup_page.py`、`presentation/qt/pages.py`（仪器配置页面工厂）、`tests/integration/test_main_window_flow.py`、`tests/integration/test_independent_configuration_wizard.py`。
-- **执行策略**为迁移绑定、选择、前后导航与状态交接覆盖，解除页面装配后删除该视图。
-- **技术决定**为继续通过现有配置会话及设备绑定服务处理选择，发现面板测试在 H8b 迁移。
+- **修改范围**为 `presentation/qt/instrument_setup_page.py`（删除）、`presentation/qt/ui/instrument_setup_page.ui`（删除）、`presentation/qt/discovery_host.py`（新增 QML 宿主）、`presentation/qt/main_window.py`（仪表配置装配）、`presentation/qt/quick/discovery.py`、`presentation/qt/quick/DeviceDiscovery.qml`、`presentation/qt/animation_overlay.py`、`presentation/qt/configuration_session.py`、`presentation/qt/instrument_discovery_panel.py`、`presentation/qt/power_configuration_page.py`、`presentation/qt/test_configuration_page.py`、`tests/test_presentation_boundaries.py`、`tests/test_asset_budget.py`、`tests/ui/test_ui_loader.py`、`tests/ui/test_connection_page_port.py`、`tests/ui/test_quick_discovery_layout.py`、`tests/integration/device_discovery/support.py`、`tests/integration/device_discovery/test_binding_writes.py`、`tests/integration/device_discovery/test_binding_rejections.py`、`tests/integration/device_discovery/test_connection_page.py`、`tests/integration/test_main_window_flow.py`、`tests/integration/test_independent_configuration_wizard.py`、`tests/integration/test_stage_four_display_acceptance.py`、`tools/capture_discovery_interaction.py`、`tools/capture_qml_widget_baseline.py`、`tools/demo_video_capture.py`、`tools/manual_acceptance.py`、`tools/qml_widget_parity.py`（原列 `presentation/qt/pages.py` 无仪器配置页面工厂无需改动；零引用清理补齐 `.ui` 资源、新增 QML 宿主、直接消费者、门禁、工具与注释残留，见 D-239/D-240/D-241）。
+- **执行策略**为以 QML `DiscoveryHost` 承接原整屏步骤装配，迁移绑定、选择、前后导航与状态交接覆盖后删除旧页面及 `.ui` 视图；发现面板测试在 H8b 迁移。
+- **技术决定**为继续通过现有配置会话及设备绑定服务处理选择，`InstrumentDiscoveryPanel` 保留（`quick_view=True` 隐藏）作为发现流程、卡片与扫描线程来源直至 H8b；QML 绑定仅补信号参数适配与等价的 `editable` 交互态（D-241）。
 - **审查判据**为以下任一条不成立即判本步失败。
   - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_main_window_flow --integration-module tests.integration.test_independent_configuration_wizard --integration-module tests.integration.device_discovery.test_connection_page` 通过。
   - 零引用判定：`instrument_setup_page`、`InstrumentSetupPage` 的零引用命令输出为空。
@@ -1153,7 +1153,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 | `AmplifierPage` | H3～H5 期间的 `MainWindow`/`pages.py` 装配、旧窗口测试与恢复生命周期用例；独立 QML 使用共享会话 | H11（H5 消费者清单） | `artifacts/pg05/H11/zero-ref.txt` |
 | `VisualizationPage`、`HistoryResultDialog` | 历史 Widgets 页、旧对话框与旧窗口测试（H6 已删除；保留 `HistoryViewModel`、后台任务/导出服务与独立 QML 历史会话） | H6（已完成） | `artifacts/pg05/H6/analysis/20261217T051041Z-{6f5564d5a9b7,0b54f4b1659b,f9a47d892fbb,2a73efd930ac}/` |
 | `WelcomePage`、`ModeChoiceButton`、`welcome_page.apply_test_mode`（再导出） | 旧欢迎装配与旧测试 | H7 | `artifacts/pg05/H7/analysis/20261217T054425Z-{db0a22e7d052,a4203e00c933,c61b703942f3,472c13db7ce3}/` |
-| `InstrumentSetupPage` | 仪器配置 Widgets 页 | H8a | `artifacts/pg05/H8a/zero-ref.txt` |
+| `InstrumentSetupPage` | 仪器配置 Widgets 页（H8a 已删除旧页与 `.ui`；保留 QML `DiscoveryHost` 与隐藏发现面板至 H8b） | H8a（已完成） | `artifacts/pg05/H8a/analysis/20261217T065920Z-{11e008ed4796,1d576cbf20fe}/` |
 | `InstrumentDiscoveryPanel` | 发现 Widgets 面板 | H8b | `artifacts/pg05/H8b/zero-ref.txt` |
 | `RackOverviewPage`、`_RackBoard` | 排布 Widgets 页 | H9a | `artifacts/pg05/H9a/zero-ref.txt` |
 | `PowerConfigurationPage`、`PowerFormSection`、`PowerSupplyCard` 及其子控件、`PowerCardMorphOverlay` | 电源 Widgets 页与展开覆盖层 | H9b | `artifacts/pg05/H9b/zero-ref.txt` |

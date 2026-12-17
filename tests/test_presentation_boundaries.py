@@ -131,7 +131,7 @@ CONFIGURATION_BUSINESS_IMPORT_BASELINE = {
             "DeviceBindingResult",
         },
     },
-    "instrument_setup_page.py": {
+    "discovery_host.py": {
         "application.device_binding": {"ApplyDeviceSelectionRequest"},
     },
 }
@@ -142,7 +142,6 @@ REGISTERED_PAGE_MODULES = frozenset(
     {
         "test_configuration_page",
         "power_configuration_page",
-        "instrument_setup_page",
         "rack_overview_page",
         "cable_loss_page",
         "driver_mapping_page",
@@ -188,12 +187,11 @@ FINALIZATION_ENTRY_BASELINE = {
         "set_finalizing",
         "set_reconnect_required",
     ),
-    "instrument_setup_page.py": (
+    "discovery_host.py": (
         "next_requested",
         "return_welcome_requested",
         "request_next",
         "request_select_all",
-        "page_actions_visible",
     ),
     "configuration_session.py": (
         "apply_selection",

@@ -29,7 +29,7 @@ from presentation.qt.test_configuration_page import TestConfigurationPage
 from presentation.qt.configuration_session import ConfigurationSession
 from presentation.qt.connection_dialog import ConnectionDialog
 from presentation.qt.connection_worker_binding import ConnectionWorkerBinding
-from presentation.qt.instrument_setup_page import InstrumentSetupPage
+from presentation.qt.discovery_host import DiscoveryHost
 from presentation.qt.power_configuration_page import PowerConfigurationPage
 from presentation.qt.rack_overview_page import RackOverviewPage
 from presentation.qt.run_flow_state import RunFlowState
@@ -224,10 +224,10 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         self.view_stack.addWidget(self.workspace_page)
 
         # 仪表配置是欢迎页之后的整屏页面，不登记进标签栏：先选设备，再配测试参数，
-        # 最后由测试配置页的“连接仪器”提交最终动作。仪表配置页只依赖配置
-        # 会话的窄接口，不持有配置页实例；面板回写由窗口装配给会话。
+        # 最后由测试配置页的“连接仪器”提交最终动作。仪表配置宿主装配 QML 视图，
+        # 只依赖配置会话的窄接口，不持有配置页实例；面板回写由窗口装配给会话。
         self.configuration_session = ConfigurationSession(self.test_config_page)
-        self.connection_page = InstrumentSetupPage(
+        self.connection_page = DiscoveryHost(
             self.configuration_session,
             scanner_factory=build_device_scanner_factory(self.paths),
         )
@@ -249,7 +249,6 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         self.power_page.next_requested.connect(self._open_workspace_configuration)
         self.view_stack.insertWidget(3, self.power_page)
         if self._quick_wizard_views:
-            self.connection_page.use_quick_view()
             self.rack_page.use_quick_view()
             self.power_page.use_quick_form()
         if self.quick_configuration_wizard:

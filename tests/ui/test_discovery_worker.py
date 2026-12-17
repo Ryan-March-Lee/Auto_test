@@ -139,7 +139,7 @@ class DiscoveryWorkerImportTests(unittest.TestCase):
                 "-c",
                 "import sys, presentation.qt.discovery_worker; "
                 "print(sorted(m for m in sys.modules if m.startswith('PySide6.QtWidgets')));"
-                "print('presentation.qt.instrument_discovery_panel' in sys.modules);",
+                "print('instrument_discovery_module=' + str(any(m.endswith('discovery_panel') for m in sys.modules)));",
             ],
             cwd=ROOT,
             capture_output=True,
@@ -147,14 +147,7 @@ class DiscoveryWorkerImportTests(unittest.TestCase):
             env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), ["[]", "False"])
-
-    def test_panel_reexports_the_same_class_once(self):
-        from presentation.qt import instrument_discovery_panel
-
-        self.assertIs(instrument_discovery_panel.DiscoveryWorker, DiscoveryWorker)
-        self.assertEqual(DiscoveryWorker.__module__, "presentation.qt.discovery_worker")
-
+        self.assertEqual(result.stdout.splitlines(), ["[]", "instrument_discovery_module=False"])
 
 class DiscoveryWorkerSuccessTests(DiscoveryWorkerTestCase):
     """成功一次扫描：结果原样上报，扫描参数与代次随 worker 保存。"""

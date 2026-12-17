@@ -30,7 +30,6 @@ from PySide6.QtWidgets import QApplication, QLabel
 
 from presentation.qt import rack_overview_page as rack
 from presentation.qt.card_assets import render_card_front
-from presentation.qt.device_cards import InstrumentCard
 from presentation.qt.instrument_card_model import (
     CARD_HEIGHT,
     CARD_MIN_WIDTH,

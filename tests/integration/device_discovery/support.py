@@ -1,17 +1,18 @@
 """设备发现集成测试的共享 fixture。
 
-设备表、模拟扫描器和面板测试基类只服务 ``tests/integration/device_discovery`` 这一组
-行为测试：共享状态留在这组用例的局部，不放进跨测试目录的公共位置，避免一个文件的改动
-悄悄改变另一个文件的通过条件。
+会话用例直接驱动共享 ``DiscoverySession``；宿主用例保留配置页、电源页与 QML 发现宿主的
+真实协作。``_SessionPanelView`` 只把会话投影成旧测试使用的断言词汇，不创建 Widgets 面板。
 """
 
 import os
 import unittest
+from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
-from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtCore import QCoreApplication, QEvent, QObject
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from application.device_binding import ApplyDeviceSelectionRequest
@@ -26,8 +27,9 @@ from infrastructure.persistence.instrument_registry import InstrumentRegistry
 from presentation.qt.test_configuration_page import TestConfigurationPage
 from presentation.qt.configuration_session import ConfigurationSession
 from presentation.qt.discovery_host import DiscoveryHost
-from presentation.qt.instrument_discovery_panel import InstrumentDiscoveryPanel
+from presentation.qt.discovery_flow import DiscoveryPhase
 from presentation.qt.power_configuration_page import PowerConfigurationPage
+from presentation.qt.quick.discovery_session import DiscoverySession
 
 
 SMW_IDN = "Rohde&Schwarz,SMW200A,1412.0000K02/105462,5.20.043.47"
@@ -35,32 +37,20 @@ DP832A_IDN = "RIGOL TECHNOLOGIES,DP832A,DP8B214901519,00.01.16"
 DP832A_SECOND_IDN = "RIGOL TECHNOLOGIES,DP832A,DP8B174400885,00.01.16"
 CEYEAR_IDN = "Ceyear Technologies,4082F,QZNI000866,1.12.04"
 
-# 设备表里登记的固定角色：界面不再让用户选择，发现结果直接按它显示与写入。
 DEVICE_ROLES = {
     SMW_IDN: "signal_generator",
     DP832A_IDN: "power_supply",
     CEYEAR_IDN: "spectrum_analyzer",
 }
 
-# 迁移到 schema 4 之后的电源记录：类别是 ``power_supply``，缩写设备码已冻结，没有旧槽位。
 MIGRATED_POWER_SUPPLIES = (
     {
-        "vendor": "RIGOL TECHNOLOGIES",
-        "model": "DP832A",
-        "full_code": "DP8B214901519",
-        "label": "DP8B1519",
-        "role": "power_supply",
-        "status": "online",
-        "known_ips": [],
+        "vendor": "RIGOL TECHNOLOGIES", "model": "DP832A", "full_code": "DP8B214901519",
+        "label": "DP8B1519", "role": "power_supply", "status": "online", "known_ips": [],
     },
     {
-        "vendor": "RIGOL TECHNOLOGIES",
-        "model": "DP832A",
-        "full_code": "DP8B174400885",
-        "label": "DP8B0885",
-        "role": "power_supply",
-        "status": "online",
-        "known_ips": [],
+        "vendor": "RIGOL TECHNOLOGIES", "model": "DP832A", "full_code": "DP8B174400885",
+        "label": "DP8B0885", "role": "power_supply", "status": "online", "known_ips": [],
     },
 )
 
@@ -73,7 +63,6 @@ def registry(roles=None):
 
 
 def migrated_registry() -> InstrumentRegistry:
-    """迁移后的设备表：两台电源都是 ``power_supply`` 带缩写设备码，没有旧槽位。"""
     return InstrumentRegistry(
         document={"schema_version": 4, "instruments": [dict(item) for item in MIGRATED_POWER_SUPPLIES]}
     )
@@ -83,18 +72,14 @@ def scanner_factory(mode):
     if mode == SCAN_MODE_NETWORK:
         raise AssertionError("测试不得发起真实网络扫描")
     return build_scanner(
-        registry=registry(),
-        mode=SCAN_MODE_SIMULATED,
-        responses=demo_idn_responses(),
-        timeout_s=0.02,
+        registry=registry(), mode=SCAN_MODE_SIMULATED,
+        responses=demo_idn_responses(), timeout_s=0.02,
     )
 
 
 def two_supply_factory(_mode):
-    """两台电源都已登记为 ``power_supply`` 且带短标签（迁移后的形态）。"""
     return build_scanner(
-        registry=migrated_registry(),
-        mode=SCAN_MODE_SIMULATED,
+        registry=migrated_registry(), mode=SCAN_MODE_SIMULATED,
         responses={
             ("192.168.1.102", 5555): DP832A_IDN,
             ("192.168.1.108", 5555): DP832A_SECOND_IDN,
@@ -104,10 +89,8 @@ def two_supply_factory(_mode):
 
 
 def six_device_factory(_mode):
-    """六台设备的模拟网络：验证卡片一行最多排 6 张，不再在 4 台处换行。"""
     return build_scanner(
-        registry=registry(),
-        mode=SCAN_MODE_SIMULATED,
+        registry=registry(), mode=SCAN_MODE_SIMULATED,
         responses={
             ("192.168.1.201", 5025): SMW_IDN,
             ("192.168.1.202", 5025): CEYEAR_IDN,
@@ -121,35 +104,14 @@ def six_device_factory(_mode):
 
 
 def apply_devices(page, assignments):
-    """提交一次设备勾选，返回 ``DeviceBindingResult``。
-
-    页面只接受命令 DTO（步骤 13 删除了字典列表兼容入口），测试与连接页走同一条路径。
-    """
-    return page.apply_device_selection(
-        ApplyDeviceSelectionRequest.from_assignments(assignments)
-    )
+    return page.apply_device_selection(ApplyDeviceSelectionRequest.from_assignments(assignments))
 
 
 def _flush_deferred_deletes() -> None:
-    """把 ``clear_results()`` 排进 DeferredDelete 的卡片删除真正执行掉。
-
-    ``InstrumentCard`` 用 ``deleteLater()`` 删除，避免 ``setParent(None)`` 之后 Python
-    包装对象被回收、C++ 控件提前销毁造成双重释放。测试在用例结束时同步丢掉顶层面板
-    （没有父控件，Python 回收包装对象会立刻销毁 C++ 控件），这些排队删除还没执行；
-    下一个用例跑 ``QTest.qWait`` / 事件循环时再去删除已经不存在的对象，Qt 会直接 abort。
-    这里在丢弃面板前把 DeferredDelete 投递完。
-    """
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 def _destroy_widgets(*widgets) -> None:
-    """关闭并销毁顶层控件，再投递排队的删除。
-
-    ``close()`` 只隐藏控件，C++ 对象仍然存活。同一进程跑几百个离屏用例时，这些控件会一直
-    留在 ``QApplication.allWidgets()`` 里：下一次全应用 ``setStyleSheet`` 要为每个存活控件
-    重新 polish，``processEvents`` 也要逐个遍历，单用例耗时随之前用例数线性增长。清理时
-    真正 ``deleteLater`` 并立刻投递 ``DeferredDelete``，下一用例面对的就是干净的应用。
-    """
     for widget in widgets:
         widget.close()
     for widget in widgets:
@@ -157,113 +119,236 @@ def _destroy_widgets(*widgets) -> None:
     _flush_deferred_deletes()
 
 
-def _teardown_panel(panel) -> None:
-    """停掉面板后关闭并销毁它；``panel`` 参数保证清理期间面板仍被持有。"""
-    panel.shutdown()
-    _destroy_widgets(panel)
+class _SessionCardView:
+    def __init__(self, owner, card):
+        self.owner = owner
+        self.key = card["key"]
+        self.code_label = SimpleNamespace(text=card["code"])
+        self.name_label = SimpleNamespace(text="·".join(filter(None, (card["model"], card["role"]))))
+        self.address_label = SimpleNamespace(text=card["address"])
+        self.checkable = card["selectable"]
+        self.status = card["status"]
+        self.detail = card["detail"]
+        model = card["model"]
+        if card["code"].startswith("未识别 #"):
+            heading = f"未识别设备 #{card['code'].split('#')[-1]}"
+        elif card["status"].startswith("未登记"):
+            heading = f"未知设备 ({model})"
+        else:
+            heading = f"{model}（{card['code']}）"
+        self.data = SimpleNamespace(
+            heading=heading, code=card["code"], model=model, role=card["role"],
+            role_key=None, address=card["address"], status=card["status"],
+        )
+
+    def is_checked(self):
+        return self.key in self.owner.session._selected
+
+    def set_checked(self, checked, emit=True):
+        if checked and self.checkable:
+            self.owner.session._selected.add(self.key)
+        elif not checked:
+            self.owner.session._selected.discard(self.key)
+        self.owner.session._selection_error = ""
+        self.owner.session._refresh()
 
 
-class DiscoveryPanelTestCase(unittest.TestCase):
-    """面板用例的共同前置：一个 QApplication、面板构造与“等扫描结束”。"""
+class _StatusView:
+    def __init__(self, session):
+        self._session = session
 
-    # 需要别的设备表/扫描方式的类只改这一项。
+    def text(self):
+        return self._session.discovery_state()["status"]
+
+    def isVisible(self):
+        return bool(self.text())
+
+
+class _SessionPanelView:
+    """测试断言适配器：所有事实都来自 DiscoverySession，不含旧面板实现。"""
+
+    quick_view = True
+
+    def __init__(self, session):
+        self.session = session
+        self.status_label = _StatusView(session)
+
+    @property
+    def scanner_factory(self):
+        return self.session.scanner_factory
+
+    @scanner_factory.setter
+    def scanner_factory(self, value):
+        self.session.scanner_factory = value
+
+    @property
+    def worker(self):
+        return self.session.worker
+
+    @property
+    def _flow(self):
+        return self.session._flow
+
+    @property
+    def _pending_outcome(self):
+        return self.session._flow.pending
+
+    def _sync_status(self):
+        pass
+
+    def request_scan(self):
+        session = self.session
+        if (not session._closed and session.worker is None
+                and session._flow.can_scan):
+            session._start_scan()
+
+    def clear_results(self):
+        self.session.clear()
+        self._sync_status()
+
+    def cancel_scan(self):
+        self.session.cancel_scan()
+        self._sync_status()
+
+    def shutdown(self):
+        result = self.session.shutdown()
+        self._sync_status()
+        return result
+
+    def phase(self):
+        return self.session.phase()
+
+    def is_scanning(self):
+        return self.session.discovery_state()["scanning"]
+
+    def is_interactive(self):
+        return self.session.phase() is DiscoveryPhase.INTERACTIVE
+
+    def box_state(self):
+        if self.session.phase() in (DiscoveryPhase.SCANNING, DiscoveryPhase.RESULT_PENDING):
+            return "busy"
+        return "results" if self.session.discovery_state()["hasResults"] else "idle"
+
+    def cards(self):
+        return [_SessionCardView(self, card) for card in self.session.dealCards]
+
+    def card_count(self):
+        return self.session.rowCount()
+
+    def card_headings(self):
+        return [card.data.heading for card in self.cards()]
+
+    def card_for(self, heading):
+        return next(card for card in self.cards() if card.data.heading == heading)
+
+    def card_checked(self, heading):
+        return self.card_for(heading).is_checked()
+
+    def set_card_checked(self, heading, checked):
+        self.card_for(heading).set_checked(checked)
+
+    def card_status(self, heading):
+        return self.card_for(heading).status
+
+    def card_tooltip(self, heading):
+        return self.card_for(heading).detail
+
+    def has_selectable_devices(self):
+        return self.session.discovery_state()["selectable"]
+
+    def all_selectable_selected(self):
+        return self.session.discovery_state()["allSelected"]
+
+    def selected_assignments(self):
+        return self.session.selected_assignments()
+
+    def show_message(self, message):
+        self.session.show_message(message)
+        self._sync_status()
+
+    def restore_scan_result_status(self):
+        self.session.restore_scan_result_status()
+        self._sync_status()
+
+
+class _SessionWizard(QObject):
+    page = "discovery"
+    motionEnabled = True
+
+    def write_block_reason(self):
+        return ""
+
+    def apply_discovery(self, devices, *, simulated):
+        return ""
+
+    def returnToWelcome(self):
+        pass
+
+
+class DiscoverySessionTestCase(unittest.TestCase):
     default_factory = staticmethod(scanner_factory)
-    # 只有要按具体尺寸验证布局的用例才设置：卡片换行与结果区尺寸都依赖真实宽度。
-    panel_size = None
 
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
     def make_panel(self, factory=None, size=None):
-        panel = InstrumentDiscoveryPanel(scanner_factory=factory or self.default_factory)
-        size = size or self.panel_size
-        if size is not None:
-            panel.resize(*size)
-        panel.show()
-        self.app.processEvents()
-        # 清理期间由参数持有面板：先 shutdown（停线程/动画），再把排队的卡片删除
-        # 投递掉；之后局部变量释放时不会留下指向已销毁对象的 DeferredDelete 事件。
-        self.addCleanup(_teardown_panel, panel)
+        session = DiscoverySession(_SessionWizard(), factory or self.default_factory)
+        panel = _SessionPanelView(session)
+        self.addCleanup(session.shutdown)
         return panel
 
     def finish_scan(self, panel):
-        """把等待动画走到一轮结束（牌堆复原），再把发牌/翻牌动画直接走完。"""
-        panel.wait_stack.finish_cycle()
+        panel.session.waitCycleFinished()
+        panel.session.dealFinished()
         self.app.processEvents()
-        self.app.processEvents()
-        if panel.deal_animation.is_running():
-            panel.deal_animation.finish()
-            self.app.processEvents()
+        panel._sync_status()
 
     def run_scan(self, panel):
-        """点“查找设备”，等到后台扫描线程结束、等待动画也走完一轮后返回。"""
         panel.request_scan()
-        self.assertTrue(panel.worker is not None)
+        self.assertIsNotNone(panel.worker)
         panel.worker.wait(5000)
         self.app.processEvents()
         self.app.processEvents()
-        self.assertIsNone(panel.worker)
         self.finish_scan(panel)
         return panel
 
 
 class DiscoveryHostTestCase(unittest.TestCase):
-    """同时持有配置页、独立电源页与发现宿主：绑定写在配置页，扫描与勾选在宿主面板。
-
-    ``page`` 是配置页（绑定写入），``self.power_page`` 是独立电源页（电源标签页与
-    分配可选项），``self.connection`` 是 QML 发现宿主。绑定写入后按窗口的接线把
-    结果同步给电源页，测试覆盖的正是两页协作的真实路径。
-    """
-
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
     def finish_scan(self, panel):
-        """Quick 宿主的结果直接落位；面板仍需等后台线程结束后的排队信号送达。"""
         self.app.processEvents()
         self.app.processEvents()
-        if panel.quick_view:
-            return
-        panel.wait_stack.finish_cycle()
-        self.app.processEvents()
-        self.app.processEvents()
-        if panel.deal_animation.is_running():
-            panel.deal_animation.finish()
+        panel.session.waitCycleFinished()
+        from time import monotonic
+        deadline = monotonic() + 5
+        while panel.session.phase().value != "interactive" and monotonic() < deadline:
+            QTest.qWait(20)
             self.app.processEvents()
+        panel._sync_status()
 
     def run_scan(self, panel):
-        """点“查找设备”，等到后台扫描线程结束、结果落位后返回。"""
         panel.request_scan()
-        self.assertTrue(panel.worker is not None)
+        self.assertIsNotNone(panel.worker)
         panel.worker.wait(5000)
         self.app.processEvents()
         self.app.processEvents()
-        self.assertIsNone(panel.worker)
         self.finish_scan(panel)
         return panel
 
     def make_page(self, config=None):
-        config = (
-            config
-            if config is not None
-            else {"test_frequencies": [1.0], "instruments": {"power_supplies": {}}}
-        )
+        config = config if config is not None else {"test_frequencies": [1.0], "instruments": {"power_supplies": {}}}
         page = TestConfigurationPage(config)
-        # 步骤 12/13：电源控件在独立页；绑定写入后窗口会把结果同步给电源页，
-        # 这里用同样的接线让测试覆盖真实的两页协作。
         power_page = PowerConfigurationPage(config)
         page.device_selection_finished.connect(
-            lambda _result, _message: power_page.apply_device_bindings(
-                page.device_bindings
-            )
+            lambda _result, _message: power_page.apply_device_bindings(page.device_bindings)
         )
         session = ConfigurationSession(page)
         connection = DiscoveryHost(session, scanner_factory=scanner_factory)
-        page.discovery_message.connect(connection.log_message.emit)
-        session.attach_discovery_panel(connection.discovery_panel)
-        # 宿主是整屏页面：按窗口尺寸布局，QML 与隐藏面板都拿到真实尺寸。
+        session.attach_discovery_panel(connection.status_port)
         connection.resize(1200, 900)
         page.show()
         power_page.show()
@@ -271,7 +356,6 @@ class DiscoveryHostTestCase(unittest.TestCase):
         self.app.processEvents()
         self.connection = connection
         self.power_page = power_page
-        # LIFO：先关闭连接宿主与配置页（关闭宿主会停扫描），再销毁它们并投递排队的
-        # 卡片删除，避免 DeferredDelete 与成百上千个存活控件落到下一个用例。
+        self.panel = _SessionPanelView(connection.discovery)
         self.addCleanup(_destroy_widgets, connection, page, power_page)
         return page

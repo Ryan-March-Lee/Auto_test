@@ -72,7 +72,7 @@ from .instrument_card_model import (
     card_row_plan,
     instrument_picture_path,
 )
-from .instrument_discovery_panel import role_label
+from .discovery_model import role_label
 from .rack_layout import configured_power_supply_ids, move_rack_supply, valid_rack_slots
 from .rack_paint import (
     RackCardEntry,

@@ -1,7 +1,6 @@
 """设备发现的流程状态机：双端共用的阶段、转移与结果消费规则。
 
-流程位置：Widgets 的 :class:`presentation.qt.instrument_discovery_panel.InstrumentDiscoveryPanel`
-与独立 QML 的 ``quick/discovery_session.py`` 共用这一份状态机。它只接收扫描与动画事件，
+流程位置：QML 的 ``quick/discovery_session.py`` 使用这份共享状态机。它只接收扫描与动画事件，
 输出当前阶段和允许的操作；控件布局、动画调度、卡片与线程仍留在各自的界面侧。
 
 边界：

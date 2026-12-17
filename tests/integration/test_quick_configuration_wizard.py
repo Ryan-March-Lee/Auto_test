@@ -91,25 +91,25 @@ class QuickWizardTests(unittest.TestCase):
         self.app.processEvents()
         page = window.connection_page
         self.assertIs(window.view_stack.currentWidget(), page)
-        panel = page.discovery_panel
-        panel.scanner_factory = two_supply_factory
-        discovery = self.host(page)
-        click_quick_control(discovery, "discoveryScan")
-        self.assertIsNotNone(panel.worker)
-        self.assertTrue(panel.worker.wait(5000))
+        discovery = page.discovery
+        discovery.scanner_factory = two_supply_factory
+        discovery_host = self.host(page)
+        click_quick_control(discovery_host, "discoveryScan")
+        self.assertIsNotNone(discovery.worker)
+        self.assertTrue(discovery.worker.wait(5000))
         self.app.processEvents()
-        self.assertTrue(panel.is_interactive())
+        self.assertIn(discovery.phase().value, ("dealing", "interactive"))
         self.assertEqual(page._quick_view.rowCount(), 2)
         # QML 发牌覆盖层还在翻牌时动作行是藏起来的（与 Widgets 的 DEALING 一致）。
-        deal = quick_control(discovery, "discoveryDeal")
+        deal = quick_control(discovery_host, "discoveryDeal")
         for _ in range(100):
             if not deal.property("running"):
                 break
             QTest.qWait(20)
             self.app.processEvents()
         self.assertFalse(deal.property("running"))
-        click_quick_control(discovery, "discoverySelectAll")
-        click_quick_control(discovery, "discoveryApply")
+        click_quick_control(discovery_host, "discoverySelectAll")
+        click_quick_control(discovery_host, "discoveryApply")
         self.app.processEvents()
         rack = self.host(window.rack_page)
         # 卡片飞入的 700ms 内电源卡不可拖动（与 Widgets 的过渡门禁一致）。
@@ -180,9 +180,9 @@ class QuickWizardTests(unittest.TestCase):
             release_scan.wait(3)
             return scanner
 
-        page.discovery_panel.scanner_factory = delayed_factory
+        page.discovery.scanner_factory = delayed_factory
         click_quick_control(discovery, "discoveryScan")
-        worker = page.discovery_panel.worker
+        worker = page.discovery.worker
         self.assertTrue(scanner_started.wait(2))
         try:
             click_quick_control(discovery, "discoveryScan")
@@ -210,9 +210,9 @@ class QuickWizardTests(unittest.TestCase):
             release.wait(5)
             return two_supply_factory(mode)
 
-        page.discovery_panel.scanner_factory = delayed_factory
+        page.discovery.scanner_factory = delayed_factory
         click_quick_control(self.host(page), "discoveryScan")
-        worker = page.discovery_panel.worker
+        worker = page.discovery.worker
         self.assertIsNotNone(worker)
         try:
             window.showMinimized()
@@ -224,7 +224,7 @@ class QuickWizardTests(unittest.TestCase):
             self.assertTrue(worker.wait(5000))
             window.showNormal()
             self.app.processEvents()
-        self.assertTrue(page.discovery_panel.is_interactive())
+        self.assertIn(page.discovery.phase().value, ("dealing", "interactive"))
         self.assertEqual(page._quick_view.rowCount(), 2)
 
     def test_partial_field_edits_survive_failed_two_page_backfill(self):

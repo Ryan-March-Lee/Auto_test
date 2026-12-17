@@ -197,7 +197,7 @@ class DeviceBindingRejectionTests(DiscoveryHostTestCase):
             [{"role": "signal_generator", "address": "TCPIP0::192.168.1.201::inst0::INSTR"}]
         )
 
-        self.assertIn("缺少设备身份", self.connection.discovery_panel.status_label.text())
+        self.assertIn("缺少设备身份", self.connection.discovery.discovery_state()["status"])
 
     def test_power_supply_id_with_a_channel_separator_is_rejected(self):
         """引用会拼成 ``supply_id/CHx``：含分隔符的标签整批拒绝，不写进配置。"""
@@ -270,6 +270,6 @@ class DeviceBindingRejectionTests(DiscoveryHostTestCase):
         self.assertEqual(self.power_page.get_enabled_power_supplies(), [])
         self.assertEqual(page.device_bindings, {})
         self.assertIn("缺少设备身份", "；".join(page.binding_problems))
-        self.assertIn("缺少设备身份", self.connection.discovery_panel.status_label.text())
+        self.assertIn("缺少设备身份", self.connection.discovery.discovery_state()["status"])
         self.assertFalse(page.validate())
         self.assertIn("设备绑定不可用", messages[-1])

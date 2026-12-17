@@ -88,8 +88,7 @@ class DiscoveryLayoutParityTests(unittest.TestCase):
         self.assertAlmostEqual(card[3], theme["cardHeight"], delta=0, msg="查找卡片高度")
 
     def test_results_box_height_uses_the_same_constants(self):
-        """结果区自然高度 = 内边距 + 两行卡片 + 行距 + 状态行 + 动作行，两边同一条公式。"""
-        from presentation.qt.instrument_discovery_panel import InstrumentDiscoveryPanel
+        """QML 结果区自然高度 = 内边距 + 两行卡片 + 行距 + 状态行 + 动作行。"""
         from presentation.qt.quick.theme import quick_theme
 
         host = self.host()
@@ -99,17 +98,7 @@ class DiscoveryLayoutParityTests(unittest.TestCase):
             host.rootObject().property("resultsNaturalHeight"),
             2 * inner_margin + 2 * theme["cardHeight"] + card_gap
             + 2 * inner_spacing + 14 + action_height,
-            "QML 结果区自然高度的组成必须与面板常量一致",
-        )
-        panel = InstrumentDiscoveryPanel(scanner_factory=lambda mode: None)
-        self.addCleanup(destroy_widgets, panel)
-        panel.resize(1200, 900)
-        panel.show()
-        _pump(self.app)
-        self.assertEqual(
-            panel._results_box_height(rows=1),
-            panel._results_box_height() - theme["cardHeight"] - card_gap,
-            "少一行卡片只少一张牌与一道行距",
+            "QML 结果区自然高度的组成必须与共享主题常量一致",
         )
 
 

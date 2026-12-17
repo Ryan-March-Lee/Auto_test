@@ -42,21 +42,6 @@ class WaitDeckTimelineTests(unittest.TestCase):
             self.assertAlmostEqual(left.x, -right.x, places=6)
             self.assertAlmostEqual(left.y, right.y, places=6)
 
-    def test_widgets_stack_reads_the_same_function(self):
-        from presentation.qt.scan_card import ScanWaitStack
-
-        stack = ScanWaitStack()
-        self.addCleanup(stack.deleteLater)
-        for elapsed in (0.0, 260.0, 640.0, 1300.0, 2100.0):
-            with self.subTest(elapsed=elapsed):
-                self.assertEqual(
-                    stack.poses_at(elapsed), scan_card_scene.wait_poses_at(elapsed)
-                )
-                self.assertEqual(
-                    stack.open_amounts_at(elapsed),
-                    scan_card_scene.wait_open_amounts_at(elapsed),
-                )
-
 
 if __name__ == "__main__":
     unittest.main()

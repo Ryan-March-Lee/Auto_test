@@ -101,7 +101,7 @@ Item {
     readonly property real bandX: (root.width - root.bandOuter) / 2 + 16
     readonly property real bandWidth: Math.max(0, root.bandOuter - 32)
 
-    // ---- 卡片网格（instrument_discovery_panel 的列数与收窄规则） ----------------
+    // ---- 卡片网格（共享列数与收窄规则） ----------------
     readonly property int cardWidthMax: root.theme.cardWidth
     readonly property int cardWidthMin: root.theme.cardMinWidth
     readonly property int cardHeight: root.theme.cardHeight

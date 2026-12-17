@@ -26,6 +26,7 @@ MODEL_NAMES = (
     "card_heading",
     "card_model",
     "card_status_text",
+    "card_tooltip",
     "device_applicable",
     "device_heading",
     "order_devices_for_cards",
@@ -82,29 +83,25 @@ class DiscoveryModelImportTests(unittest.TestCase):
                 "-c",
                 "import sys, presentation.qt.discovery_model; "
                 "print(sorted(m for m in sys.modules if m.startswith('PySide6')));"
-                "print('presentation.qt.instrument_discovery_panel' in sys.modules);",
+                "print('instrument_discovery_module=' + str(any(m.endswith('discovery_panel') for m in sys.modules)));",
             ],
             cwd=ROOT,
             capture_output=True,
             text=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), ["[]", "False"])
+        self.assertEqual(result.stdout.splitlines(), ["[]", "instrument_discovery_module=False"])
 
     def test_public_surface_lists_every_shared_name(self):
         model = _model()
         self.assertEqual([name for name in MODEL_NAMES if name not in model.__all__], [])
         self.assertEqual([name for name in model.__all__ if name.startswith("_")], [])
 
-    def test_panel_and_quick_import_the_same_objects(self):
+    def test_quick_session_uses_the_same_shared_objects(self):
         model = _model()
-        from presentation.qt import instrument_discovery_panel
         from presentation.qt.quick import discovery as quick_discovery
         from presentation.qt.quick import discovery_session
 
-        for name in MODEL_NAMES:
-            with self.subTest(name=name):
-                self.assertIs(getattr(instrument_discovery_panel, name), getattr(model, name))
         self.assertIs(discovery_session.card_model, model.card_model)
         self.assertIs(discovery_session.subnet_from_address, model.subnet_from_address)
         self.assertIs(quick_discovery.SCAN_MODE_CHOICES, model.SCAN_MODE_CHOICES)

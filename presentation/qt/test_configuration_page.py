@@ -113,7 +113,7 @@ from .config_page_widgets import (
 )
 from .configuration_fields import TEST_FIELD_LABELS
 from .frequency_scan_preview import preview_frequency_scan
-from .instrument_discovery_panel import role_label
+from .discovery_model import role_label
 from .controller_binding import PageControllerBindingMixin
 from .power_scan_preview import preview_power_scan_plans
 from .power_sweep_plan_row import PLAN_NUMBER_LABEL_SAMPLE, PowerSweepPlanRow

@@ -199,10 +199,11 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         窗口默认的扫描器会读临时目录里的设备表；这里换成集成测试使用的模拟设备表，
         使“查找 → 勾选 → 下一步”的整条页面流程可以离屏复现，不依赖现场网络。
         """
-        from tests.integration.device_discovery.support import scanner_factory
+        from tests.integration.device_discovery.support import _SessionPanelView, scanner_factory
 
         page = window.connection_page
-        panel = page.discovery_panel
+        discovery = page.discovery
+        panel = _SessionPanelView(discovery)
         panel.scanner_factory = scanner_factory
         panel.request_scan()
         self.assertIsNotNone(panel.worker)
@@ -445,7 +446,8 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
                 ],
             }
         )
-        panel = window.connection_page.discovery_panel
+        from tests.integration.device_discovery.support import _SessionPanelView
+        panel = _SessionPanelView(window.connection_page.discovery)
         panel.scanner_factory = lambda _mode: build_scanner(
             registry=registry,
             mode=SCAN_MODE_SIMULATED,
@@ -964,7 +966,8 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         host = window.connection_page.findChild(QuickHost)
         self.assertIsNotNone(host)
         self.assertEqual(host.status(), QuickHost.Status.Ready, host.errors())
-        panel = window.connection_page.discovery_panel
+        from tests.integration.device_discovery.support import _SessionPanelView
+        panel = _SessionPanelView(window.connection_page.discovery)
         panel.scanner_factory = two_supply_factory
         panel.request_scan()
         panel.worker.wait(5000)
@@ -981,12 +984,11 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
             wait_for_quick(lambda: not deal.property("running"), 3000),
             "QML 发现页发牌动效没有在预期时间内结束",
         )
-        power_heading = next(
-            card.data.heading
-            for card in panel.cards()
-            if card.checkable and card.data.role == "电源"
+        power_key = next(
+            card["key"] for card in panel.session.dealCards
+            if card["selectable"] and card["role"] == "电源"
         )
-        panel.set_card_checked(power_heading, True)
+        panel.session.select(power_key, True)
         self.app.processEvents()
         self.assertTrue(quick_control(host, "discoveryApply").isEnabled())
         selected, problems = panel.selected_assignments()
@@ -994,9 +996,10 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertTrue(
             any(item["role"] == "power_supply" for item in selected), selected
         )
-        power_card = panel.card_for(power_heading)
+        power_card = quick_control(host, f"discovered_{power_key}")
         power_start = QRect(
-            power_card.mapToGlobal(QPoint(0, 0)), power_card.size()
+            power_card.mapToGlobal(QPoint(0, 0)).toPoint(),
+            power_card.size().toSize(),
         )
         original_entries_from_cards = RackOverviewPage.entries_from_cards
 
@@ -2429,7 +2432,8 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
                 gate.wait(5)
                 return self.scanner.scan(subnet, progress=progress)
 
-        panel = window.connection_page.discovery_panel
+        from tests.integration.device_discovery.support import _SessionPanelView
+        panel = _SessionPanelView(window.connection_page.discovery)
         panel.scanner_factory = lambda mode: _GatedScanner(base_factory(mode))
         panel.request_scan()
         self.assertIsNotNone(panel.worker)

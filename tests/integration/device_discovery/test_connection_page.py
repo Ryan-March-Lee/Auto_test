@@ -2,10 +2,8 @@
 
 from PySide6.QtCore import Qt
 
-from presentation.qt.instrument_discovery_panel import (
-    BOX_STATE_IDLE,
-    InstrumentDiscoveryPanel,
-)
+from presentation.qt.discovery_flow import DiscoveryPhase
+from presentation.qt.quick.discovery_session import DiscoverySession
 from presentation.qt.quick.host import QuickHost
 from tests.support.quick_controls import click_quick_control, quick_control
 from tests.support.quick_stage_rail import wait_for_quick
@@ -35,9 +33,8 @@ class DiscoveryHostLayoutTests(DiscoveryHostTestCase):
 
     def test_page_builds_the_discovery_panel_in_a_qml_host(self):
         page = self.make_page()
-        self.assertIsInstance(self.connection.discovery_panel, InstrumentDiscoveryPanel)
-        self.assertTrue(self.connection.discovery_panel.quick_view)
-        self.assertTrue(self.connection.discovery_panel.isHidden())
+        self.assertIsInstance(self.connection.discovery, DiscoverySession)
+        self.assertTrue(self.connection._quick_view is self.connection.discovery)
         self.assertIsNotNone(self._host())
         # 面板只归发现宿主所有：配置页不再登记或持有它，回写出配置会话完成。
         self.assertFalse(hasattr(page, "discovery_panel"))
@@ -57,7 +54,7 @@ class DiscoveryHostLayoutTests(DiscoveryHostTestCase):
     def test_entering_the_page_resets_stale_scan_results(self):
         """再次进入本步时，上一次的结果不能冒充本次的发现结果。"""
         self.make_page()
-        panel = self.connection.discovery_panel
+        panel = self.panel
         self.run_scan(panel)
         self.assertTrue(panel.card_headings())
         self.assertTrue(self.connection._quick_view.rowCount() > 0)
@@ -90,16 +87,13 @@ class DiscoveryHostLayoutTests(DiscoveryHostTestCase):
                 },
             }
         )
-        self.assertEqual(self.connection.discovery_panel.subnet_edit.text(), "10.2.3.0/24")
+        self.assertEqual(self.panel.session.discovery_state()["subnet"], "10.2.3.0/24")
         self.assertEqual(self.connection._quick_view.state["subnet"], "10.2.3.0/24")
 
     def test_connection_box_has_no_manual_address_widgets(self):
         """仪器连接只有“扫描后勾选”一套逻辑：不再逐台填写地址或勾选启用。"""
         page = self.make_page()
-        self.assertEqual(
-            self.connection.discovery_panel.results_box.objectName(),
-            "discoveryResultsBox",
-        )
+        self.assertEqual(quick_control(self._host(), "discoveryResultsBox").objectName(), "discoveryResultsBox")
         for widget in (
             "sg_address", "sg_enabled", "sa_address", "sa_enabled",
             "ps1_address", "ps1_enabled", "ps4_address", "ps4_enabled",
@@ -124,7 +118,7 @@ class DiscoveryHostLayoutTests(DiscoveryHostTestCase):
 
     def test_select_all_and_back_drive_the_qml_actions(self):
         self.make_page()
-        panel = self.connection.discovery_panel
+        panel = self.panel
         self.run_scan(panel)
         host = self._wait_actions_ready()
         select_all = quick_control(host, "discoverySelectAll")
@@ -153,7 +147,7 @@ class DiscoveryHostLayoutTests(DiscoveryHostTestCase):
         click_quick_control(host, "discoveryClear")
         self.app.processEvents()
         self.assertFalse(apply.isVisible())
-        self.assertEqual(panel.box_state(), BOX_STATE_IDLE)
+        self.assertEqual(panel.box_state(), "idle")
 
     def test_return_welcome_link_emits_the_host_signal(self):
         self.make_page()
@@ -164,9 +158,27 @@ class DiscoveryHostLayoutTests(DiscoveryHostTestCase):
         self.app.processEvents()
         self.assertEqual(requested, [True])
 
+    def test_clicking_qml_cards_toggles_only_selectable_devices(self):
+        self.make_page()
+        panel = self.run_scan(self.panel)
+        host = self._wait_actions_ready()
+        cards = panel.session.dealCards
+        selectable = next(card for card in cards if card["selectable"])
+        blocked = next(card for card in cards if not card["selectable"])
+
+        click_quick_control(host, f"discovered_{selectable['key']}")
+        self.app.processEvents()
+        self.assertEqual([card["key"] for card in panel.session.selectedCards], [selectable["key"]])
+        self.assertTrue(quick_control(host, "discoveryApply").isEnabled())
+        click_quick_control(host, f"discovered_{blocked['key']}")
+        self.assertEqual([card["key"] for card in panel.session.selectedCards], [selectable["key"]])
+        click_quick_control(host, f"discovered_{selectable['key']}")
+        self.app.processEvents()
+        self.assertEqual(panel.session.selectedCards, [])
+
     def test_resume_keeps_results_and_selection(self):
         self.make_page()
-        panel = self.connection.discovery_panel
+        panel = self.panel
         self.run_scan(panel)
         heading = next(card.data.heading for card in panel.cards() if card.checkable)
         panel.set_card_checked(heading, True)
@@ -184,7 +196,7 @@ class DiscoveryHostNextWriteTests(DiscoveryHostTestCase):
     """QML “下一步”就是写入点：勾选结果整批替换配置里的设备绑定。"""
 
     def _scan(self):
-        panel = self.connection.discovery_panel
+        panel = self.panel
         return self.run_scan(panel)
 
     def _host(self):
@@ -206,7 +218,7 @@ class DiscoveryHostNextWriteTests(DiscoveryHostTestCase):
 
     def test_the_panel_has_no_apply_or_clear_buttons(self):
         self.make_page()
-        panel = self.connection.discovery_panel
+        panel = self.panel
 
         self.assertFalse(hasattr(panel, "apply_btn"))
         self.assertFalse(hasattr(panel, "clear_btn"))
@@ -286,7 +298,7 @@ class DiscoveryHostNextWriteTests(DiscoveryHostTestCase):
             )
 
         page = self.make_page()
-        panel = self.connection.discovery_panel
+        panel = self.panel
         panel.scanner_factory = factory
         panel = self._scan()
         for heading in panel.card_headings():
@@ -326,11 +338,11 @@ class DiscoveryHostNextWriteTests(DiscoveryHostTestCase):
 
         self.assertEqual(requested, [])
         self.assertIn("signal_generator", page.device_bindings)
-        self.assertIn("请先查找设备", self.connection.discovery_panel.status_label.text())
+        self.assertIn("请先查找设备", self.panel.status_label.text())
 
     def test_next_appears_only_after_a_selectable_result(self):
         self.make_page()
-        panel = self.connection.discovery_panel
+        panel = self.panel
         host = self._host()
         apply = quick_control(host, "discoveryApply")
         self.assertFalse(apply.isVisible(), "首次查找前隐藏")
@@ -363,12 +375,16 @@ class DiscoveryHostNextWriteTests(DiscoveryHostTestCase):
         from unittest.mock import Mock
 
         self.make_page()
+        original = self.connection.discovery
         panel = Mock()
         panel.shutdown.return_value = False
-        self.connection.discovery_panel = panel
+        self.connection.discovery = panel
         logs = []
         self.connection.log_message.connect(logs.append)
         event = Mock()
-        self.connection.closeEvent(event)
+        try:
+            self.connection.closeEvent(event)
+        finally:
+            self.connection.discovery = original
         event.ignore.assert_called_once_with()
         self.assertIn("设备扫描线程未能在关闭期限内停止", logs)

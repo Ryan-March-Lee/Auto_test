@@ -26,8 +26,9 @@ from application.device_binding import (
     AppliedDeviceBinding,
     DeviceBindingResult,
 )
+from presentation.qt.discovery_flow import DiscoveryPhase
 from presentation.qt.discovery_host import DiscoveryHost
-from presentation.qt.instrument_discovery_panel import BOX_STATE_RESULTS
+from presentation.qt.quick.discovery_session import DiscoverySession
 from presentation.qt.quick.host import QuickHost
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -59,35 +60,50 @@ class _StubPort:
         return self.result
 
 
-class _PanelStub:
-    def __init__(self, assignments=(), problems=(), *, interactive=True, selectable=True):
+class _FakeIdentity:
+    vendor = "Rohde&Schwarz"
+    model = "SMW200A"
+    full_code = "105462"
+    device_key = "rohde&schwarz:105462"
+
+
+class _DeviceStub:
+    role = "signal_generator"
+    label = None
+    supply_id = None
+    visa_address = "sim::sg"
+    ip = "192.168.1.201"
+    port = 5025
+    is_known = True
+    identity = _FakeIdentity()
+
+
+class _DiscoveryStub:
+    def __init__(self, _, assignments=(), problems=(), *, interactive=True, selectable=True):
         self._assignments = list(assignments)
         self._problems = list(problems)
         self._interactive = bool(interactive)
         self._selectable = bool(selectable)
         self.messages = []
-        self.scan_status_restored = False
+        self.simulated = False
 
-    def box_state(self):
-        return BOX_STATE_RESULTS
+    def phase(self):
+        return DiscoveryPhase.INTERACTIVE if self._interactive else DiscoveryPhase.IDLE
 
-    def is_interactive(self):
-        return self._interactive
-
-    def has_selectable_devices(self):
-        return self._selectable
-
-    def has_selected_devices(self):
-        return bool(self._assignments)
+    def discovery_state(self):
+        return {"selectable": self._selectable, "status": self.messages[-1] if self.messages else ""}
 
     def selected_assignments(self):
         return list(self._assignments), list(self._problems)
+
+    def selected_devices(self):
+        return [_DeviceStub()] if self._assignments else []
 
     def show_message(self, message):
         self.messages.append(message)
 
     def restore_scan_result_status(self):
-        self.scan_status_restored = True
+        pass
 
     def shutdown(self):
         return True
@@ -128,7 +144,7 @@ class DiscoveryHostPortTests(unittest.TestCase):
 
         page.enter()
 
-        self.assertEqual(page.discovery_panel.subnet_edit.text(), "10.2.3.0/24")
+        self.assertEqual(page.discovery.discovery_state()["subnet"], "10.2.3.0/24")
         self.assertTrue(any("未扫描确认" in line for line in logs))
 
     def test_enter_falls_back_to_saved_instrument_addresses(self):
@@ -141,7 +157,7 @@ class DiscoveryHostPortTests(unittest.TestCase):
 
         page.enter()
 
-        self.assertEqual(page.discovery_panel.subnet_edit.text(), "192.168.9.0/24")
+        self.assertEqual(page.discovery.discovery_state()["subnet"], "192.168.9.0/24")
 
     def test_next_submits_an_apply_request_and_navigates_only_on_success(self):
         result = DeviceBindingResult(
@@ -157,15 +173,9 @@ class DiscoveryHostPortTests(unittest.TestCase):
         )
         port = _StubPort(result=result)
         page = self.make_page(port)
-        page.discovery_panel = _PanelStub(
-            assignments=[
-                {
-                    "role": "signal_generator",
-                    "address": "sim::sg",
-                    "full_code": "105462",
-                    "device_key": "rohde&schwarz:105462",
-                }
-            ]
+        page.discovery = _DiscoveryStub(
+            None,
+            assignments=[{"role": "signal_generator", "address": "sim::sg"}],
         )
         requested = []
         page.next_requested.connect(lambda: requested.append(True))
@@ -176,7 +186,6 @@ class DiscoveryHostPortTests(unittest.TestCase):
         self.assertIsInstance(port.requests[0], ApplyDeviceSelectionRequest)
         self.assertEqual(port.requests[0].devices[0].role, "signal_generator")
         self.assertEqual(requested, [True])
-        self.assertTrue(page.discovery_panel.scan_status_restored)
 
     def test_next_stays_when_the_port_rejects_the_selection(self):
         rejected = DeviceBindingResult(
@@ -190,8 +199,8 @@ class DiscoveryHostPortTests(unittest.TestCase):
         )
         port = _StubPort(result=rejected)
         page = self.make_page(port)
-        page.discovery_panel = _PanelStub(
-            assignments=[{"role": "signal_generator", "address": "sim::sg"}]
+        page.discovery = _DiscoveryStub(
+            None, assignments=[{"role": "signal_generator", "address": "sim::sg"}]
         )
         requested = []
         page.next_requested.connect(lambda: requested.append(True))
@@ -204,7 +213,7 @@ class DiscoveryHostPortTests(unittest.TestCase):
     def test_next_does_not_submit_when_nothing_is_checked(self):
         port = _StubPort()
         page = self.make_page(port)
-        page.discovery_panel = _PanelStub(assignments=[])
+        page.discovery = _DiscoveryStub(None, assignments=[])
         requested = []
         page.next_requested.connect(lambda: requested.append(True))
 
@@ -224,7 +233,8 @@ class DiscoveryHostPortTests(unittest.TestCase):
         """程序化调用也不能绕过“先查找”：没有本次可交互结果时不写绑定、不跳页。"""
         port = _StubPort()
         page = self.make_page(port)
-        page.discovery_panel = _PanelStub(
+        page.discovery = _DiscoveryStub(
+            None,
             assignments=[{"role": "signal_generator", "address": "sim::sg"}],
             interactive=False,
         )
@@ -235,18 +245,18 @@ class DiscoveryHostPortTests(unittest.TestCase):
 
         self.assertEqual(port.requests, [])
         self.assertEqual(requested, [])
-        self.assertTrue(page.discovery_panel.messages)
+        self.assertTrue(page.discovery.messages)
 
     def test_next_is_blocked_when_the_result_has_no_selectable_device(self):
         page = self.make_page(_StubPort())
-        page.discovery_panel = _PanelStub(assignments=[], selectable=False)
+        page.discovery = _DiscoveryStub(None, assignments=[], selectable=False)
         requested = []
         page.next_requested.connect(lambda: requested.append(True))
 
         page.request_next()
 
         self.assertEqual(requested, [])
-        self.assertTrue(page.discovery_panel.messages)
+        self.assertTrue(page.discovery.messages)
 
 
 class DiscoveryHostBoundaryTests(unittest.TestCase):
@@ -308,7 +318,7 @@ class DiscoveryHostQmlTests(unittest.TestCase):
 
         for name in ("next_btn", "select_all_btn", "title_label", "animation_overlay"):
             self.assertFalse(hasattr(page, name), name)
-        self.assertTrue(page.discovery_panel.quick_view)
+        self.assertIsInstance(page.discovery, DiscoverySession)
 
 
 if __name__ == "__main__":

@@ -15,7 +15,6 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QRect, QSize  # noqa: E402
 from PySide6.QtGui import QColor, QImage, QPainter  # noqa: E402
-from PySide6.QtWidgets import QWidget  # noqa: E402
 
 from presentation.qt.card_assets import (  # noqa: E402
     CARD_ASSET_SHADOW_MARGIN,
@@ -24,7 +23,6 @@ from presentation.qt.card_assets import (  # noqa: E402
     render_card_back,
     render_card_front,
 )
-from presentation.qt.device_cards import InstrumentCard  # noqa: E402
 from presentation.qt.instrument_card_model import (  # noqa: E402
     CARD_BORDER_WIDTH,
     CARD_CONTENT_SPACING,
@@ -200,22 +198,6 @@ class CardRowPlanTests(unittest.TestCase):
         self.assertTrue(photo(400, 200, QRect(100, 20, 200, 160)).save(str(path)))
         return path
 
-    def card(self, data: InstrumentCardData, width: int = CARD_WIDTH) -> InstrumentCard:
-        host = QWidget()
-        host.resize(width + 80, CARD_HEIGHT + 80)
-        host.show()
-        self.addCleanup(host.deleteLater)
-        card = InstrumentCard(data)
-        card.setParent(host)
-        # 挪开 (0,0)：离屏平台的鼠标停在原点，卡片贴在原点会被判成悬停（边框换色）。
-        card.move(40, 40)
-        card.setFixedWidth(width)
-        card.show()
-        self.application.processEvents()
-        card.layout().activate()
-        self.application.processEvents()
-        return card
-
     def variants(self) -> dict[str, InstrumentCardData]:
         picture = self.save_picture()
         return {
@@ -266,45 +248,6 @@ class CardRowPlanTests(unittest.TestCase):
                 checkable=False,
             ),
         }
-
-    def rows_of(self, card: InstrumentCard):
-        return (
-            ("code", card.code_label),
-            ("picture", card.image),
-            ("status", card.status_label),
-            ("caption", card.name_label),
-            ("address", card.address_label),
-        )
-
-    def test_the_live_card_sits_exactly_where_the_plan_says(self):
-        """两种宽度、九种内容：真实卡片的行几何 == 行计划（不再靠单组数据碰运气）。"""
-        for width in (CARD_WIDTH, CARD_MIN_WIDTH, 175):
-            for label, data in self.variants().items():
-                with self.subTest(width=width, variant=label):
-                    card = self.card(data, width)
-                    plan = card_row_plan(card.data, card.width(), card.height())
-
-                    for name, row, widget in (
-                        ("code", plan.code, card.code_label),
-                        ("picture", plan.picture, card.image),
-                        ("status", plan.status, card.status_label),
-                        ("caption", plan.caption, card.name_label),
-                        ("address", plan.address, card.address_label),
-                    ):
-                        if row.isEmpty():
-                            self.assertFalse(
-                                widget.isVisibleTo(card),
-                                f"{name} 在计划里没有位置，控件就不该显示",
-                            )
-                            continue
-                        self.assertTrue(
-                            widget.isVisibleTo(card), f"{name} 在计划里有位置，控件就该显示"
-                        )
-                        self.assertEqual(
-                            _rect_tuple(_card_rect(card, widget)),
-                            _rect_tuple(row),
-                            f"{name} 的位置与行计划不一致",
-                        )
 
 
     def test_rows_never_overlap_and_stay_inside_the_content_area(self):

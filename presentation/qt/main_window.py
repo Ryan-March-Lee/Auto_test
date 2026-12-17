@@ -236,7 +236,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         self.connection_page.log_message.connect(self.add_log_message)
         self.test_config_page.discovery_message.connect(self.connection_page.log_message.emit)
         self.configuration_session.attach_discovery_panel(
-            self.connection_page.discovery_panel
+            self.connection_page.status_port
         )
         self.view_stack.insertWidget(1, self.connection_page)
         self.rack_page = RackOverviewPage(self)
@@ -294,8 +294,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
 
     def _open_rack_overview_page(self) -> None:
         """仪表配置完成：先在“仪器排布”确认电源架位，再进入测试配置页。"""
-        cards = [card for card in self.connection_page.discovery_panel.cards()
-                 if card.is_checked()]
+        cards = self.connection_page.selected_card_snapshots()
         # 卡片起点必须在选择页仍可见、布局尚未因切页而变化时冻结；隐藏页面后再取
         # mapToGlobal()，部分 Qt 布局/滚动容器会给出已经失效的全局位置。
         entries = RackOverviewPage.entries_from_cards(cards)
@@ -363,7 +362,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
     def _return_to_welcome(self) -> None:
         """返回欢迎页：先作废本次查找，再放弃会话，清理成功才切页。"""
         # 顺序不能反：迟到扫描结果要先失效；端口没清干净就不能进入欢迎页。
-        self.connection_page.discovery_panel.clear_results()
+        self.connection_page.clear_results()
         if self.coordinator.abandon_current_session():
             self.workspace_binding.reset_identity()
             self._clear_loaded_rack_layout()
@@ -371,7 +370,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
 
     def _cancel_scan_when_leaving_discovery(self, index: int) -> None:
         if self.view_stack.widget(index) is not self.connection_page:
-            self.connection_page.discovery_panel.cancel_scan()
+            self.connection_page.cancel_scan()
 
     def _register_pages(self):
         """构造标签页并登记；测量页面通过共享 controller 连接。

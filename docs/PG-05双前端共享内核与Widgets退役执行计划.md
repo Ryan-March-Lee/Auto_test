@@ -1002,17 +1002,17 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H8b 退役发现 Widgets 面板
 
-- [ ] **H8b** 完成。预计一天。依赖 H8a。
+- [x] **H8b** 完成。预计一天。依赖 H8a。
 - **变更类别**为纯删除 / 退役。
-- **修改范围**为 `presentation/qt/instrument_discovery_panel.py`、`presentation/qt/quick/discovery.py`、`presentation/qt/quick/discovery_session.py`、`tests/integration/device_discovery/test_discovery_phase.py`、`tests/integration/test_independent_configuration_wizard.py`。
-- **执行策略**为迁移扫描、取消、关闭和卡片交互测试后删除 `InstrumentDiscoveryPanel`，清理已失去消费者的布局与旧卡片控件。
-- **技术决定**为保留 C 阶段 worker、发现流程和设备绑定服务，扫描真实线程退出协议继续覆盖；QML 发现页只消费流程快照。
+- **修改范围**为 `presentation/qt/instrument_discovery_panel.py`（删除）、`presentation/qt/scan_card.py`（删除，`ScanPromptCard`/`ScanWaitStack`）、`presentation/qt/device_cards.py`（删除，`InstrumentCard`/`InstrumentImage`）、`presentation/qt/discovery_host.py`、`presentation/qt/quick/discovery.py`、`presentation/qt/quick/discovery_session.py`、`presentation/qt/discovery_model.py`、`presentation/qt/quick/DeviceDiscovery.qml`、`presentation/qt/main_window.py`、`presentation/qt/rack_overview_page.py`、`presentation/qt/test_configuration_page.py`、`presentation/qt/theme.py`、`presentation/qt/animation_lifecycle.py`、`presentation/qt/animation_overlay.py`、`presentation/qt/card_assets.py`、`presentation/qt/discovery_flow.py`、`presentation/qt/discovery_worker.py`（注释清理）、`tests/integration/device_discovery/support.py`、`tests/integration/device_discovery/test_discovery_phase.py`、`tests/integration/device_discovery/test_scan_lifecycle.py`、`tests/integration/device_discovery/test_power_supply_discovery.py`、`tests/integration/device_discovery/test_binding_writes.py`、`tests/integration/device_discovery/test_binding_rejections.py`、`tests/integration/device_discovery/test_connection_page.py`、`tests/integration/device_discovery/test_identity_resolution.py`（删除 `test_panel_presentation.py`、`test_discovery_frames.py`）、`tests/integration/test_main_window_flow.py`、`tests/integration/test_quick_configuration_wizard.py`、`tests/integration/test_stage_four_display_acceptance.py`、`tests/integration/test_independent_configuration_wizard.py`、`tests/ui/test_card_assets.py`、`tests/ui/test_connection_page_port.py`、`tests/ui/test_quick_discovery_layout.py`、`tests/ui/test_quick_wait_deck.py`、`tests/ui/test_discovery_flow.py`、`tests/ui/test_discovery_model.py`、`tests/ui/test_discovery_worker.py`、`tests/ui/test_rack_overview_page.py`（删除 `test_scan_card.py`、`test_device_cards.py`）、`tools/capture_qml_widget_baseline.py`、`tools/demo_video_capture.py`、`tools/launch_stage_four_display_acceptance.py`；新增 `docs/pg05/evidence/H8b.json`（原列 5 文件不足，实际 43 个已跟踪变更 36 修改/7 删除＋1 新增，见 D-242/D-243/D-244）。
+- **执行策略**为迁移扫描、取消、关闭和卡片交互测试后删除 `InstrumentDiscoveryPanel` 及已失去消费者的独占布局（`_CardRowsLayout`）与旧卡片/扫描卡控件；直接消费者仅作必要机械接入，`card_deal_animation.py` 留 H9a。
+- **技术决定**为保留 C 阶段 worker、发现流程和设备绑定服务，扫描真实线程退出协议继续覆盖；QML 发现页只消费流程快照。`DiscoveryHost` 直接挂载并复用单一 `DiscoverySession`（不新增第二套状态机），以 `motionEnabled=False` 保持原 `quick_view` 即时落位、独立配置窗口原等待周期不变；`status_port` 隔离配置回写与宿主日志防信号回环；Host 统一校验可交互/可选/非空/无问题后提交绑定；`selected_card_snapshots` 提供只读几何/DPR 快照供旧排布页动画起点；会话补选中/赋值校验/状态回写/取消/关闭释放等窄公共方法，卡片工具提示迁入 `discovery_model.card_tooltip`（D-243）；Host 统一会话后状态文案与发现日志收敛到独立向导语义，记为非阻断可见变化（D-244）。
 - **审查判据**为以下任一条不成立即判本步失败。
   - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.device_discovery.test_discovery_phase --integration-module tests.integration.test_independent_configuration_wizard` 通过。
-  - 零引用判定：`instrument_discovery_panel`、`InstrumentDiscoveryPanel` 的零引用命令输出为空。
+  - 零引用判定：`instrument_discovery_panel`、`InstrumentDiscoveryPanel` 的零引用命令输出为空（并复核 `DiscoveryBinding` 清零）。
   - 清单核对：发现、旧代次结果、关闭扫描及完整 Mock 路径通过；台账 H8b 行更新。
 - **失败模式**为：面板删除后面板专属布局/卡片控件仍被导入；线程退出协议失去覆盖。
-- **证据落点**为执行记录 H8b 行、`artifacts/pg05/H8b/<用途>/<运行编号>/`（零引用输出）及退役台账 H8b 行。
+- **证据落点**为执行记录 H8b 行（`docs/pg05/ledger/H.md`）、正式批次 `artifacts/pg05/H8b/execution/run-20261217T083740Z/`、零引用输出 `artifacts/pg05/H8b/zero-ref/20261217T085149Z-3714608b892f/`、`zero-ref-symbol/20261217T085149Z-4b4df2894cae/`、`zero-ref-binding/20261217T085149Z-1c27846bfd81/`、独立审查 `artifacts/pg05/H8b/review/20261217T085242Z-independent/` 及退役台账 H8b 行。
 
 ### H9a 退役排布 Widgets 页面
 
@@ -1154,7 +1154,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 | `VisualizationPage`、`HistoryResultDialog` | 历史 Widgets 页、旧对话框与旧窗口测试（H6 已删除；保留 `HistoryViewModel`、后台任务/导出服务与独立 QML 历史会话） | H6（已完成） | `artifacts/pg05/H6/analysis/20261217T051041Z-{6f5564d5a9b7,0b54f4b1659b,f9a47d892fbb,2a73efd930ac}/` |
 | `WelcomePage`、`ModeChoiceButton`、`welcome_page.apply_test_mode`（再导出） | 旧欢迎装配与旧测试 | H7 | `artifacts/pg05/H7/analysis/20261217T054425Z-{db0a22e7d052,a4203e00c933,c61b703942f3,472c13db7ce3}/` |
 | `InstrumentSetupPage` | 仪器配置 Widgets 页（H8a 已删除旧页与 `.ui`；保留 QML `DiscoveryHost` 与隐藏发现面板至 H8b） | H8a（已完成） | `artifacts/pg05/H8a/analysis/20261217T065920Z-{11e008ed4796,1d576cbf20fe}/` |
-| `InstrumentDiscoveryPanel` | 发现 Widgets 面板 | H8b | `artifacts/pg05/H8b/zero-ref.txt` |
+| `InstrumentDiscoveryPanel`、`_CardRowsLayout`、`ScanPromptCard`、`ScanWaitStack`、`InstrumentCard`、`InstrumentImage`、`quick/discovery.py` 的 `DiscoveryBinding`（再导出与代理） | 发现 Widgets 面板与已失消费者的旧卡片/扫描卡控件（H8b 已删除面板、独占布局与旧控件；保留 C 阶段 worker/流程/模型/绑定服务及 QML 发牌层至 H9a） | H8b（已完成） | `artifacts/pg05/H8b/zero-ref/20261217T085149Z-3714608b892f/`、`zero-ref-symbol/20261217T085149Z-4b4df2894cae/`、`zero-ref-binding/20261217T085149Z-1c27846bfd81/` |
 | `RackOverviewPage`、`_RackBoard` | 排布 Widgets 页 | H9a | `artifacts/pg05/H9a/zero-ref.txt` |
 | `PowerConfigurationPage`、`PowerFormSection`、`PowerSupplyCard` 及其子控件、`PowerCardMorphOverlay` | 电源 Widgets 页与展开覆盖层 | H9b | `artifacts/pg05/H9b/zero-ref.txt` |
 | `TestConfigurationPage`、`quick/configuration_form.py` 混合宿主绑定 | 测试配置 Widgets 页 | H10 | `artifacts/pg05/H10/zero-ref.txt` |

@@ -395,8 +395,8 @@ def _run_script(window, app, recorder: Recorder, snapshot, pace: dict, stage_pac
     click_quick_control(discovery_host, "discoveryScan")
     _hold(1000)
     recorder.phase("discovery-deal")
-    panel = window.connection_page.discovery_panel
-    _wait(lambda: bool(panel.cards()), timeout_s=20, what="发现页出现设备卡片")
+    discovery = window.connection_page.discovery
+    _wait(lambda: bool(discovery.dealCards), timeout_s=20, what="发现页出现设备卡片")
     _hold(2600)
     select_all = quick_control(discovery_host, "discoverySelectAll")
     _wait(lambda: select_all.isEnabled(), timeout_s=10, what="发现页全选按钮可点")

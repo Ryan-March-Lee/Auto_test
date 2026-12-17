@@ -66,7 +66,7 @@ class DeviceBindingWriteTests(DiscoveryHostTestCase):
         )
 
         self.assertEqual(
-            self.connection.discovery_panel.status_label.text(),
+            self.connection.discovery.discovery_state()["status"],
             "已应用发现设备: 信号发生器 SMW200A，电源 DP8B1519",
         )
 
@@ -121,7 +121,7 @@ class DeviceBindingWriteTests(DiscoveryHostTestCase):
         binding = page.device_bindings["power_supplies"]["DP8B1519"]
         self.assertFalse(binding["known"])
         self.assertEqual(binding["full_code"], "MY51234567")
-        self.assertIn("电源 DP8B1519", self.connection.discovery_panel.status_label.text())
+        self.assertIn("电源 DP8B1519", self.connection.discovery.discovery_state()["status"])
 
     def test_single_power_supply_binding_uses_its_supply_id(self):
         """一台电源：绑定键是短标签，地址写进同名的配置条目。"""
@@ -188,7 +188,7 @@ class DeviceBindingWriteTests(DiscoveryHostTestCase):
         for field in ("role", "label", "supply_id"):
             self.assertNotIn(field, binding, "集合的键就是引用 ID，记录里不再重复")
         self.assertEqual(binding["device_key"], "rigol technologies:dp8b214901519")
-        self.assertIn("电源 DP8B1519", self.connection.discovery_panel.status_label.text())
+        self.assertIn("电源 DP8B1519", self.connection.discovery.discovery_state()["status"])
 
     def test_two_power_supplies_become_two_independent_bindings_in_one_batch(self):
         """绑定两台电源后一次应用即得到两条独立绑定与两条独立地址。"""
@@ -330,7 +330,7 @@ class DeviceBindingWriteTests(DiscoveryHostTestCase):
         self.assertNotIn("address", supply)
         self.assertFalse(supply["enabled"])
         self.assertEqual(self.power_page.get_enabled_power_supplies(), [])
-        self.assertIn("已移除", self.connection.discovery_panel.status_label.text())
+        self.assertIn("已移除", self.connection.discovery.discovery_state()["status"])
 
     def test_loading_a_config_restores_device_bindings(self):
         page = self.make_page()
@@ -401,7 +401,7 @@ class DeviceBindingWriteTests(DiscoveryHostTestCase):
         self.assertIn("signal_generator", page.device_bindings)
 
         self.connection.enter()
-        panel = self.connection.discovery_panel
+        panel = self.panel
         self.run_scan(panel)
 
         for card in panel.cards():

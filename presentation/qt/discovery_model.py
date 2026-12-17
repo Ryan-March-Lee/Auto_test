@@ -1,7 +1,6 @@
 """设备发现的共享内核模型：扫描模式、设备排序、标签、网段解析与卡片辅助。
 
-流程位置：Widgets 的 :class:`presentation.qt.instrument_discovery_panel.InstrumentDiscoveryPanel`
-与 QML 的 ``quick/discovery_session.py`` 展示的是同一份发现结果。本模块给出两端共用的
+流程位置：QML 的 ``quick/discovery_session.py`` 展示的发现结果与绘制/排布共享模型本模块给出两端共用的
 “结果投影”：扫描方式选项、设备码/型号/角色的界面标签、卡片显示顺序、卡片状态文案与
 扫描框初值的网段推导。面板与 Quick 会话都从这里取，不再各自拼一份。
 
@@ -22,7 +21,7 @@ import re
 from typing import Any, Sequence
 
 from application.ports.device_discovery import SCAN_MODE_NETWORK, SCAN_MODE_SIMULATED
-from domain.instruments.labels import instrument_display_label
+from domain.instruments.labels import instrument_display_label, supply_identity_text
 from domain.instruments.models import (
     POWER_SUPPLY_ROLE,
     canonical_role,
@@ -166,6 +165,45 @@ def subnet_from_address(address: Any) -> str | None:
         return None
 
 
+def card_tooltip(device: Any, code_detail: str = "") -> str:
+    """卡片的悬浮提示：身份详情、角色变化与无法应用的原因都写在这里。"""
+    identity = device.identity
+    lines: list[str] = [device_heading(device)]
+    if identity is not None and device.is_power_supply:
+        lines.append(
+            supply_identity_text(
+                device.label, identity.model, identity.full_code, identity.device_key
+            )
+        )
+        if device.idn:
+            lines.append(str(device.idn))
+    elif identity is not None:
+        lines.append(f"{identity.model} / {identity.vendor}")
+        if device.label:
+            lines.append(f"短标签 {device.label}")
+        if device.idn:
+            lines.append(str(device.idn))
+    elif device.error:
+        lines.append(device.error)
+    if code_detail:
+        lines.append(code_detail)
+    status = card_status_text(device)
+    if device.is_unidentified:
+        lines.append("端口有应答但 *IDN? 无法解析，不能应用")
+    elif device.is_unknown_identity:
+        lines.append("未在设备表 instruments.json 中登记，无法确定测试角色；请先登记设备")
+    elif not device.has_role:
+        lines.append("设备表没有登记这台设备的测试角色（role）；补上后才能应用")
+    elif device.is_power_supply and not device.label:
+        lines.append(
+            "设备表里还没有这台电源的缩写设备码（label），当前显示的是型号，"
+            "也无法写入配置引用；保存一次设备表后会自动补上"
+        )
+    elif status:
+        lines.append(status)
+    return "\n".join(line for line in lines if line)
+
+
 __all__ = [
     "ROLE_LABELS",
     "SCAN_MODE_CHOICES",
@@ -173,6 +211,7 @@ __all__ = [
     "card_heading",
     "card_model",
     "card_status_text",
+    "card_tooltip",
     "device_applicable",
     "device_heading",
     "order_devices_for_cards",

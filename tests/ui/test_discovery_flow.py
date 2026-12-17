@@ -27,7 +27,7 @@ bad = [
     name
     for name in (
         "PySide6.QtWidgets",
-        "presentation.qt.instrument_discovery_panel",
+        "presentation.qt.quick.configuration_form",
         "presentation.qt.quick.discovery_session",
         "presentation.qt.quick.discovery",
     )
@@ -57,18 +57,6 @@ class DiscoveryFlowContractTests(unittest.TestCase):
         )
 
     def test_the_flow_module_is_qt_free_and_owns_the_only_enum(self):
-        from presentation.qt import instrument_discovery_panel as panel
-
-        self.assertIs(panel.DiscoveryPhase, flow_module.DiscoveryPhase)
-        self.assertIs(panel.DiscoveryFlow, flow_module.DiscoveryFlow)
-        self.assertFalse(
-            hasattr(panel, "_PHASE_TRANSITIONS"),
-            "面板不再保留第二张转移表",
-        )
-        self.assertFalse(
-            hasattr(panel, "WAIT_FOR_FULL_CYCLE"),
-            "结果消费策略只在流程里",
-        )
         self.assertEqual(set(flow_module.PHASE_TRANSITIONS), set(flow_module.DiscoveryPhase))
 
         process = subprocess.run(

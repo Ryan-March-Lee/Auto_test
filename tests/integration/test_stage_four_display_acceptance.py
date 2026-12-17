@@ -49,14 +49,14 @@ class StageFourDisplayAcceptanceTests(unittest.TestCase):
             page.findChild(QuickHost),
             "仪表配置步骤已统一为 QML 宿主",
         )
-        panel = page.discovery_panel
+        discovery = page.discovery
         with self.assertRaises(ValueError):
-            panel.scanner_factory(SCAN_MODE_NETWORK)
-        panel.request_scan()
-        self.assertIsNotNone(panel.worker)
-        self.assertTrue(panel.worker.wait(5000))
-        self.wait_until(panel.is_interactive)
-        self.assertEqual(len(panel.cards()), 6)
+            discovery.scanner_factory(SCAN_MODE_NETWORK)
+        discovery.request("scan")
+        self.assertIsNotNone(discovery.worker)
+        self.assertTrue(discovery.worker.wait(5000))
+        self.wait_until(lambda: discovery.phase().value == "interactive")
+        self.assertEqual(len(discovery.dealCards), 6)
         page.request_select_all()
         page.request_next()
         self.assertIs(window.view_stack.currentWidget(), window.rack_page)

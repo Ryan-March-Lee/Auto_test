@@ -10,14 +10,14 @@ import unittest
 from domain.instruments.models import DeviceStatus, InstrumentIdentity
 from infrastructure.discovery.instrument_discovery import DiscoveredDevice
 from presentation.qt.instrument_card_model import device_code, instrument_picture_path
-from presentation.qt.instrument_discovery_panel import (
-    binding_device_key,
+from presentation.qt.discovery_model import (
     card_heading,
     card_model,
     card_status_text,
     device_heading,
     subnet_from_address,
 )
+from presentation.qt.config_form_bindings import binding_device_key
 
 from .support import CEYEAR_IDN, DP832A_IDN, SMW_IDN
 

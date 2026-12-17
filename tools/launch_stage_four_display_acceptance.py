@@ -61,7 +61,7 @@ def build_display_window(paths, *, quick: bool):
     class DisplayAcceptanceWindow(MainWindow):
         def __init__(self):
             super().__init__(paths=paths, quick_configuration_wizard=True if quick else None)
-            self.connection_page.discovery_panel.scanner_factory = scanner_factory
+            self.connection_page.discovery.scanner_factory = scanner_factory
             self.test_config_page.finalize_run_btn.setEnabled(False)
             mode_label = "Quick 混合向导" if quick else "默认混合入口"
             self.setWindowTitle(f"{mode_label} · 阶段四显示验收（模拟数据）")

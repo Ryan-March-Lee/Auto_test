@@ -7,12 +7,14 @@
 from PySide6.QtCore import Property, QUrl, Slot
 
 from application.ports.device_discovery import DEMO_SUBNET, SCAN_MODE_SIMULATED
+from domain.instruments.models import POWER_SUPPLY_ROLE
 
 from ..discovery_flow import DiscoveryFlow, DiscoveryPhase
 from ..discovery_model import (
     SCAN_MODE_CHOICES,
     card_model,
     card_status_text,
+    card_tooltip,
     device_applicable,
     order_devices_for_cards,
     role_label,
@@ -35,9 +37,12 @@ class DiscoverySession(DeviceListModel):
         self._status = ""
         self._selection_error = ""
         self._devices = {}
+        self._visitor_numbers = {}
         self._selected = set()
         self._simulated = True
         self._scan_mode = SCAN_MODE_SIMULATED
+        self._closed = False
+        self._scan_result_status = ""
         #: 与 Widgets 面板同一份发现流程：阶段、挂起结论与等待牌堆周期都由
         #: :class:`~presentation.qt.discovery_flow.DiscoveryFlow` 决定。QML 的动效开关
         #: 在每次判定时读取，切换动效后无需重建流程。
@@ -85,6 +90,83 @@ class DiscoverySession(DeviceListModel):
     def _applicable_keys(self):
         return {key for key, device in self._devices.items() if device_applicable(device)}
 
+    @property
+    def simulated(self) -> bool:
+        return self._simulated
+
+    def selected_items(self):
+        return [(key, self._devices[key]) for key in self._devices if key in self._selected]
+
+    def selected_devices(self):
+        return [device for _key, device in self.selected_items()]
+
+    def select_all_devices(self) -> None:
+        if self._closed:
+            return
+        self._selected = self._applicable_keys()
+        self._selection_error = ""
+        self._refresh()
+
+    def selected_assignments(self):
+        """把当前勾选结果转成绑定命令快照；角色与身份规则与原面板一致。"""
+        assignments = []
+        problems = []
+        used_roles = {}
+        for _key, device in self.selected_items():
+            if not device.has_identity:
+                problems.append(
+                    f"{device.ip}:{device.port} 无法识别身份，不能应用；请检查设备响应后重试"
+                )
+                continue
+            role_value = device.role
+            if not role_value:
+                problems.append(
+                    f"{device.display_name} 在设备表中没有登记测试角色，不能应用"
+                )
+                continue
+            if role_value != POWER_SUPPLY_ROLE:
+                if role_value in used_roles:
+                    problems.append(
+                        f"角色 {role_label(role_value)} 被重复选择："
+                        f"{used_roles[role_value]} 与 {device.display_name}"
+                    )
+                    continue
+                used_roles[role_value] = device.display_name
+            elif not device.supply_id:
+                problems.append(
+                    f"{device.display_name} 在设备表里还没有缩写设备码（supply_id），"
+                    "没有可写的电源引用；请先保存一次设备表补上缩写设备码后重新扫描"
+                )
+                continue
+            identity = device.identity
+            assignments.append(
+                {
+                    "role": role_value,
+                    "label": device.label,
+                    "supply_id": device.supply_id,
+                    "address": device.visa_address,
+                    "vendor": identity.vendor,
+                    "model": identity.model,
+                    "full_code": identity.full_code,
+                    "device_key": identity.device_key,
+                    "ip": device.ip,
+                    "port": device.port,
+                    "known": device.is_known,
+                    "simulated": self._simulated,
+                }
+            )
+        return assignments, problems
+
+    def show_message(self, message: str) -> None:
+        if not self._closed:
+            self._selection_error = message
+            self._refresh()
+
+    def restore_scan_result_status(self) -> None:
+        self._selection_error = ""
+        self._status = self._scan_result_status
+        self._refresh()
+
     def reset(self, addresses=()):
         self.clear()
         subnets = (subnet_from_address(address) for address in addresses)
@@ -94,6 +176,7 @@ class DiscoverySession(DeviceListModel):
     def clear(self):
         self._generation += 1
         self._devices.clear()
+        self._visitor_numbers.clear()
         self._selected.clear()
         self._status = ""
         self._selection_error = ""
@@ -107,12 +190,22 @@ class DiscoverySession(DeviceListModel):
         if self.worker is not None:
             self.worker.cancel_event.set()
             self.worker.requestInterruption()
+            scanner = getattr(self.worker, "scanner", None)
+            request_cancel = getattr(scanner, "request_cancel", None)
+            if callable(request_cancel):
+                request_cancel()
 
     def shutdown(self):
-        self.clear()
+        self._closed = True
+        if self._flow.phase is not DiscoveryPhase.CLOSED:
+            self.clear()
+            self._flow.close(outcome="closed")
         worker = self.worker
-        if worker is not None and not worker.wait(3000):
+        if worker is None:
+            return True
+        if worker.isRunning() and not worker.wait(3000):
             return False
+        self.worker = None
         return True
 
     @Property("QVariantList", notify=DeviceListModel.changed)
@@ -157,7 +250,7 @@ class DiscoverySession(DeviceListModel):
     def request(self, action):
         if self.wizard.page != "discovery":
             return
-        if action == "scan" and self.worker is None and self._flow.can_scan:
+        if action == "scan" and not self._closed and self.worker is None and self._flow.can_scan:
             self._start_scan()
         elif action == "stop":
             self._cancel_scan()
@@ -186,7 +279,12 @@ class DiscoverySession(DeviceListModel):
         self.clear()
         self._set_outcome("扫描已取消")
 
+    def cancel_scan(self):
+        self._cancel_scan()
+
     def _start_scan(self):
+        if self._closed:
+            return
         self.clear()
         mode = SCAN_MODE_CHOICES[self._mode][0]
         worker = DiscoveryWorker(self.scanner_factory, self._subnet.strip(), mode, self,
@@ -250,6 +348,7 @@ class DiscoverySession(DeviceListModel):
         """QML 的发牌覆盖层翻完最后一张：流程这时才进入可交互。"""
         if self._flow.phase is DiscoveryPhase.DEALING:
             self._flow.set_phase(DiscoveryPhase.INTERACTIVE, outcome="deal-finished")
+            self.changed.emit()
 
     def _hold(self, kind, payload):
         """把扫描结论交给流程挂起；流程按统一策略返回现在是否允许直接落位。"""
@@ -288,6 +387,7 @@ class DiscoverySession(DeviceListModel):
         if not self.wizard.motionEnabled:
             self._flow.set_phase(DiscoveryPhase.INTERACTIVE, outcome="completed")
         self._set_outcome("；".join(messages))
+        self._scan_result_status = self._status
 
     @Slot(str)
     def _failed(self, message):
@@ -313,14 +413,25 @@ class DiscoverySession(DeviceListModel):
         self._status = message
         self._refresh()
 
+    def _visitor_index(self, device):
+        key = (str(getattr(device, "ip", "") or ""), int(getattr(device, "port", 0) or 0))
+        number = self._visitor_numbers.get(key)
+        if number is None:
+            number = len(self._visitor_numbers) + 1
+            self._visitor_numbers[key] = number
+        return number
+
     def _refresh(self):
         rows = []
-        for index, (key, device) in enumerate(self._devices.items(), 1):
-            code, detail = device_code(device, index)
+        for key, device in self._devices.items():
+            visitor_index = 0
+            if not device.has_identity or device.is_unidentified:
+                visitor_index = self._visitor_index(device)
+            code, detail = device_code(device, visitor_index)
             model = card_model(device)
             picture = instrument_picture_path(device.role or "", model)
             rows.append((key, code, " · ".join(filter(None, (model, role_label(device.role)))),
-                         device.ip, card_status_text(device), detail,
+                         device.ip, card_status_text(device), card_tooltip(device, detail),
                          QUrl.fromLocalFile(str(picture)) if picture else QUrl(),
                          device_applicable(device), key in self._selected))
         self.replace_rows(rows)

@@ -176,7 +176,7 @@ if frontend == "widgets":
     window.resize(*{WINDOW_SIZE!r})
     window.show()
     app.processEvents()
-    window.connection_page.discovery_panel.scanner_factory = fixed_scanner_factory
+    window.connection_page.discovery.scanner_factory = fixed_scanner_factory
     window.measurement_workspace.set_animations_enabled(False)
     for view in window.pages.values():
         disable = getattr(view, "set_animations_enabled", None)
@@ -295,15 +295,17 @@ def capture(name):
 def run_discovery(driver_enabled=True):
     if frontend == "widgets":
         window._enter_test_mode(driver_enabled)
-        panel = window.connection_page.discovery_panel
-        panel.request_scan()
-        worker = panel.worker
+        discovery = window.connection_page.discovery
+        discovery.request("scan")
+        worker = discovery.worker
         if worker is None or not worker.wait(5000):
             raise RuntimeError("Simulated Widgets discovery did not finish")
         pump(30)
+        discovery.waitCycleFinished()
+        discovery.dealFinished()
         window.connection_page.request_select_all()
-        if len([card for card in panel.cards() if card.is_checked()]) != 4:
-            raise RuntimeError(f"No selectable fixture devices: {{panel.status_label.text()}}")
+        if len(discovery.selectedCards) != 4:
+            raise RuntimeError(f"No selectable fixture devices: {{discovery.discovery_state()['status']}}")
     else:
         wizard.start_session(driver_enabled)
         wizard.discovery.request("scan")

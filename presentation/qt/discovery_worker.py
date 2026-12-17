@@ -1,7 +1,6 @@
 """设备发现的后台扫描线程：``DiscoveryWorker``。
 
-流程位置：Widgets 的 :class:`presentation.qt.instrument_discovery_panel.InstrumentDiscoveryPanel`
-与 QML 的 ``quick/discovery_session.py`` 发起一次查找时都启动同一个 ``DiscoveryWorker``，
+流程位置：QML 的 ``quick/discovery_session.py`` 发起一次查找时启动共用 ``DiscoveryWorker``，
 只把结果与失败上报给各自的界面。扫描实现由 ``scanner_factory(mode)`` 注入，因此离线测试
 与现场扫描共用同一套线程逻辑。
 

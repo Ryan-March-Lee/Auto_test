@@ -1,7 +1,8 @@
-"""电源通道卡片的数据契约与页面交互。
+"""共享电源卡片的数据契约与 QML 卡片交互。
 
-只覆盖配置页仍依赖的行为：通道/角色/工作值/保护标志的取值规则，以及滚筒、``Cal.``、
-保护勾选框和功率行的编辑信号。绘制几何与像素颜色不再作为回归门禁。
+数据部分只覆盖通道/角色/工作值/保护标志的取值规则与配置读取辅助；视图部分用共享
+``PowerCard.qml`` 与最小表单桩验证滚筒、``Cal.``、保护勾选和顺序/间隔控件的启用状态，
+确认旧 Widgets 卡片退役后卡片交互仍由共享 QML 实现承接。
 """
 
 from __future__ import annotations
@@ -10,29 +11,29 @@ import os
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
-from PySide6.QtCore import Qt  # noqa: E402
-from PySide6.QtGui import QColor  # noqa: E402
+from PySide6.QtCore import QObject, Property, Slot  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QWidget  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from application.dto.amplifier_inputs import MAX_INTER_CHANNEL_DELAY_S  # noqa: E402
 
-from presentation.qt.power_card import (  # noqa: E402
+from presentation.qt.power_card_model import (  # noqa: E402
     CHANNEL_MODES,
     CHANNEL_NAMES,
+    POWER_CARD_COLUMNS,
+    POWER_CARD_GAP,
     POWER_CARD_HEIGHT,
     POWER_CARD_WIDTH,
     PROTECTION_KINDS,
     PowerChannelData,
-    PowerSupplyCard,
     PowerSupplyCardData,
+    power_card_data,
 )
-from presentation.qt.power_card_paint import (  # noqa: E402
-    power_card_layout,
-    render_power_card,
-)
-from presentation.qt.theme import TOKENS  # noqa: E402
+from presentation.qt.quick.host import QuickHost  # noqa: E402
+from presentation.qt.quick.theme import quick_theme  # noqa: E402
+from tests.support.quick_controls import click_quick_control, quick_control  # noqa: E402
 
 
 def _application():
@@ -50,6 +51,8 @@ def _data(
     ch2_current: bool = True,
     ch1_cal: bool = False,
     ch2_cal: bool = False,
+    ch1_mode: str = "driver",
+    ch2_mode: str = "driver",
 ) -> PowerSupplyCardData:
     return PowerSupplyCardData(
         code="DP8B1519",
@@ -60,6 +63,7 @@ def _data(
             PowerChannelData(
                 "CH1",
                 enabled=ch1,
+                mode=ch1_mode if ch1 else "off",
                 voltage_set=12.0,
                 current_set=1.5,
                 voltage_protection_enabled=ch1_voltage,
@@ -69,6 +73,7 @@ def _data(
             PowerChannelData(
                 "CH2",
                 enabled=ch2,
+                mode=ch2_mode if ch2 else "off",
                 voltage_set=5.0,
                 current_set=0.8,
                 voltage_protection_enabled=ch2_voltage,
@@ -77,25 +82,6 @@ def _data(
             ),
         ),
     )
-
-
-def _color_at(pixmap, x: float, y: float) -> QColor:
-    """取位图在逻辑坐标 ``(x, y)`` 处的颜色（自动换算物理像素）。"""
-    ratio = float(pixmap.devicePixelRatio())
-    image = pixmap.toImage()
-    return QColor.fromRgba(image.pixel(round(x * ratio), round(y * ratio)))
-
-
-def _ink_count(image, rect) -> int:
-    """``rect`` 内既不是全透明、也不是白底的像素数（文字、色块、描边都算）。"""
-    count = 0
-    for y in range(max(0, int(rect.top())), min(image.height(), int(rect.bottom()) + 1)):
-        for x in range(max(0, int(rect.left())), min(image.width(), int(rect.right()) + 1)):
-            color = QColor.fromRgba(image.pixel(x, y))
-            is_white = color.red() > 250 and color.green() > 250 and color.blue() > 250
-            if color.alpha() > 20 and not is_white:
-                count += 1
-    return count
 
 
 class PowerCardDataTests(unittest.TestCase):
@@ -255,228 +241,355 @@ class PowerCardDataTests(unittest.TestCase):
             _data().with_channel_protection("CH1", "power", True)
 
 
+class PowerCardConfigDataTests(unittest.TestCase):
+    """共享配置读取辅助：缺字段按 0 / 未勾选保护 / 2s 显示，两个通道始终存在。"""
+
+    def test_config_entry_becomes_two_channel_card_data(self):
+        data = power_card_data(
+            {
+                "label": " DP8B1519 ",
+                "model": "DP832A",
+                "full_code": "DP8B214901519",
+                "device_key": "rigol technologies:dp8b1519",
+                "channels": {
+                    "CH1": {
+                        "voltage": {"value": 2.5, "protection_enabled": True},
+                        "current": {"value": 0.4},
+                        "power_on_delay_s": 3.5,
+                    }
+                },
+            },
+            "DP8B1519",
+        )
+
+        self.assertEqual(data.code, "DP8B1519")
+        self.assertEqual(data.model, "DP832A")
+        self.assertEqual(data.full_code, "DP8B214901519")
+        self.assertEqual(data.device_key, "rigol technologies:dp8b1519")
+        self.assertEqual(data.channel("CH1").voltage_set, 2.5)
+        self.assertEqual(data.channel("CH1").current_set, 0.4)
+        self.assertTrue(data.channel_protection("CH1", "voltage"))
+        self.assertFalse(data.channel_protection("CH1", "current"))
+        self.assertEqual(data.channel("CH1").power_delay_s, 3.5)
+        self.assertEqual(data.channel("CH2").voltage_set, 0.0)
+        self.assertEqual(data.channel("CH2").power_delay_s, 2.0)
+
+    def test_invalid_values_fall_back_to_display_defaults(self):
+        data = power_card_data(
+            {
+                "channels": {
+                    "CH1": {
+                        "voltage": {"value": "bad", "protection_enabled": "yes"},
+                        "current": {"value": True},
+                        "power_on_delay_s": -1,
+                    }
+                }
+            },
+            "DP8B1519",
+        )
+        self.assertEqual(data.code, "DP8B1519")
+        self.assertEqual(data.channel("CH1").voltage_set, 0.0)
+        self.assertEqual(data.channel("CH1").current_set, 0.0)
+        self.assertEqual(data.channel("CH1").power_delay_s, 2.0)
+        self.assertFalse(data.channel_protection("CH1", "voltage"))
+
+    def test_shared_card_constants_stay_aligned(self):
+        self.assertEqual(len(CHANNEL_MODES), 3)
+        self.assertEqual(len(PROTECTION_KINDS), 2)
+        self.assertGreater(POWER_CARD_WIDTH, POWER_CARD_HEIGHT)
+        self.assertGreater(POWER_CARD_GAP, 0)
+        self.assertEqual(POWER_CARD_COLUMNS, 3)
 
 
+class _RecordingForm(QObject):
+    """记录卡片交互的最小表单桩。"""
+
+    def __init__(self, *, driver=True, editable=True, parent=None):
+        super().__init__(parent)
+        self._state = {"driver": bool(driver), "editable": bool(editable)}
+        self.calls = []
+
+    @Property("QVariantMap", constant=True)
+    def state(self):
+        return self._state
+
+    @Slot(str, str, str)
+    def role(self, supply, channel, mode):
+        self.calls.append(("role", supply, channel, mode))
+
+    @Slot(str, str, str, str)
+    def edit(self, supply, channel, key, value):
+        self.calls.append(("edit", supply, channel, key, value))
+
+    @Slot(str, str, str, bool)
+    def toggle(self, supply, channel, kind, enabled):
+        self.calls.append(("toggle", supply, channel, kind, enabled))
+
+    @Slot(str, str, int)
+    def order(self, supply, channel, index):
+        self.calls.append(("order", supply, channel, index))
 
 
-class PowerSupplyCardWidgetTests(unittest.TestCase):
-    """真实控件：开关与保护勾选框可点击/可键盘操作，只改卡面状态，不发多余信号。"""
+def _channel(
+    mode,
+    *,
+    calibration=False,
+    voltage_protection=True,
+    current_protection=True,
+    order=0,
+    orders=("1", "2"),
+    delay="2",
+):
+    return {
+        "mode": mode,
+        "enabled": mode != "off",
+        "calibration": calibration,
+        "voltageProtection": voltage_protection,
+        "currentProtection": current_protection,
+        "order": order,
+        "orders": list(orders),
+        "voltage": "12",
+        "current": "1.5",
+        "power_on_delay": delay,
+        "voltageInvalid": False,
+        "currentInvalid": False,
+        "power_on_delayInvalid": False,
+    }
+
+
+def _device(ch1, ch2):
+    return {
+        "label": "DP8B1519",
+        "model": "DP832A",
+        "slot": 1,
+        "bound": True,
+        "address": "sim::ps1",
+        "identity": "DP832A（DP8B1519）",
+        "channels": {"CH1": ch1, "CH2": ch2},
+    }
+
+
+class PowerCardQmlTests(unittest.TestCase):
+    """共享 ``PowerCard.qml``：点击只把对应通道/参数交给表单，不改别的通道。"""
 
     @classmethod
     def setUpClass(cls):
         cls.application = _application()
+        cls.theme = quick_theme()
 
-    def widget(self) -> PowerSupplyCard:
-        host = QWidget()
-        host.resize(POWER_CARD_WIDTH + 40, POWER_CARD_HEIGHT + 40)
+    def card(self, *, driver=True, editable=True, ch1=None, ch2=None):
+        form = _RecordingForm(driver=driver, editable=editable)
+        ch1 = _channel("driver", calibration=False) if ch1 is None else ch1
+        ch2 = _channel("driver", calibration=False) if ch2 is None else ch2
+        host = QuickHost()
+        host.resize(POWER_CARD_WIDTH, POWER_CARD_HEIGHT)
+        host.load_component(
+            "PowerCard.qml",
+            {
+                "theme": self.theme,
+                "form": form,
+                "supply": "DP8B1519",
+                "device": _device(ch1, ch2),
+                "scaleFactor": 1.0,
+                "motionEnabled": False,
+            },
+        )
         host.show()
-        self.addCleanup(host.deleteLater)
-        card = PowerSupplyCard(_data(), host)
-        card.move(20, 20)
-        card.show()
+        for _ in range(10):
+            self.application.processEvents()
+        self.assertEqual(host.status(), QuickHost.Status.Ready, host.errors())
+        self.addCleanup(self._destroy, host)
+        return host, form
+
+    def _destroy(self, host):
+        host.close()
+        host.deleteLater()
+        self.application.sendPostedEvents(None, 0)
         self.application.processEvents()
-        return card
-
-
-
-
-    def test_editing_a_value_changes_the_snapshot_and_emits(self):
-        card = self.widget()
-        events: list[tuple[str, str, float]] = []
-        card.value_changed.connect(lambda *args: events.append(args))
-        field = card.value_field("CH1", "voltage")
-        field.setValue(7.5)
-
-        self.assertAlmostEqual(card.data.channel("CH1").voltage_set, 7.5)
-        self.assertEqual(events, [("CH1", "voltage", 7.5)])
-        self.assertAlmostEqual(card.channel_value("CH1", "voltage"), 7.5)
-
-    def test_set_data_syncs_values_without_emitting(self):
-        card = self.widget()
-        events: list[tuple[str, str, float]] = []
-        card.value_changed.connect(lambda *args: events.append(args))
-
-        card.set_data(_data(ch2=False))
-
-        self.assertEqual(events, [])
-        self.assertAlmostEqual(card.channel_value("CH2", "voltage"), 5.0)
-        self.assertFalse(card.channel_enabled("CH2"))
-        self.assertFalse(card.value_field("CH2", "voltage").isEnabled())
 
     def test_clicking_the_reel_cycles_only_that_channel(self):
-        card = self.widget()
-        events: list[tuple[str, str]] = []
-        card.channel_mode_changed.connect(
-            lambda channel, mode: events.append((channel, mode))
+        host, form = self.card(
+            driver=False,
+            ch1=_channel("off"),
+            ch2=_channel("dut"),
         )
-        card.set_channel_mode("CH1", "off")
-        selector = card.channel_mode_selector("CH1")
-        self.assertEqual(card.channel_mode("CH1"), "off")
 
-        # 点一下切到 DUT：通道开启，但还不碰驱放计划。
-        QTest.mouseClick(selector, Qt.LeftButton, pos=selector.rect().center())
-        self.assertEqual(events, [("CH1", "dut")])
-        self.assertEqual(card.channel_mode("CH1"), "dut")
-        self.assertTrue(card.value_field("CH1", "voltage").isEnabled())
+        click_quick_control(host, "DP8B1519_CH1_role")
+        self.application.processEvents()
 
-        # 点两下切到 Driver。
-        QTest.mouseClick(selector, Qt.LeftButton, pos=selector.rect().center())
-        self.assertEqual(events, [("CH1", "dut"), ("CH1", "driver")])
-        self.assertEqual(card.channel_mode("CH1"), "driver")
-        self.assertEqual(card.channel_mode("CH2"), "driver")
+        self.assertEqual(form.calls, [("role", "DP8B1519", "CH1", "dut")])
 
-        # 第三下回到 OFF，其余通道不受影响。
-        QTest.mouseClick(selector, Qt.LeftButton, pos=selector.rect().center())
+    def test_reel_cycle_skips_driver_when_driver_mode_is_off(self):
+        host, form = self.card(
+            driver=False,
+            ch1=_channel("dut"),
+            ch2=_channel("off"),
+        )
+
+        click_quick_control(host, "DP8B1519_CH1_role")
+        self.application.processEvents()
+
+        self.assertEqual(form.calls, [("role", "DP8B1519", "CH1", "off")])
+
+    def test_driver_mode_enabled_includes_driver_in_cycle(self):
+        host, form = self.card(
+            driver=True,
+            ch1=_channel("dut"),
+            ch2=_channel("off"),
+        )
+
+        click_quick_control(host, "DP8B1519_CH1_role")
+        self.application.processEvents()
+
+        self.assertEqual(form.calls, [("role", "DP8B1519", "CH1", "driver")])
+
+    def test_role_is_disabled_when_not_editable(self):
+        host, form = self.card(
+            driver=True,
+            editable=False,
+            ch1=_channel("dut"),
+            ch2=_channel("dut"),
+        )
+        role = quick_control(host, "DP8B1519_CH1_role")
+        self.assertFalse(role.property("enabled"))
+
+        click_quick_control(host, "DP8B1519_CH1_role")
+        self.application.processEvents()
+
+        self.assertEqual(form.calls, [])
+
+    def test_clicking_calibration_toggles_that_channel_mark(self):
+        host, form = self.card(
+            ch1=_channel("dut", calibration=False),
+            ch2=_channel("dut", calibration=False),
+        )
         self.assertEqual(
-            events, [("CH1", "dut"), ("CH1", "driver"), ("CH1", "off")]
+            quick_control(host, "DP8B1519_CH1_calibration").property("calibrationValue"),
+            0,
         )
-        self.assertEqual(card.channel_mode("CH1"), "off")
-        self.assertEqual(card.channel_mode("CH2"), "driver")
-        self.assertFalse(card.value_field("CH1", "voltage").isEnabled())
 
-    def test_driver_mode_unavailable_turns_driver_channels_off_and_skips_the_stop(self):
-        card = self.widget()
-        self.assertEqual(card.channel_mode("CH1"), "driver")
+        click_quick_control(host, "DP8B1519_CH1_calibration")
+        self.application.processEvents()
 
-        card.set_driver_available(False)
-        self.assertEqual(card.channel_mode("CH1"), "off")
-        self.assertFalse(card.value_field("CH1", "voltage").isEnabled())
-
-        selector = card.channel_mode_selector("CH1")
-        QTest.mouseClick(selector, Qt.LeftButton, pos=selector.rect().center())
-        self.assertEqual(card.channel_mode("CH1"), "dut")
-        QTest.mouseClick(selector, Qt.LeftButton, pos=selector.rect().center())
-        self.assertEqual(card.channel_mode("CH1"), "off")
-
-
-    def test_power_row_shows_order_and_delay_and_emits_changes(self):
-        card = self.widget()
-        order_events: list[tuple[str, int]] = []
-        delay_events: list[tuple[str, float]] = []
-        card.power_order_changed.connect(
-            lambda channel, order: order_events.append((channel, order))
-        )
-        card.power_delay_changed.connect(
-            lambda channel, delay: delay_events.append((channel, delay))
-        )
-        card.set_channel_power("CH1", 2, 3, 2.5)
-
-        combo = card.order_combo("CH1")
-        field = card.delay_field("CH1")
-        self.assertEqual(combo.count(), 3)
         self.assertEqual(
-            [combo.itemData(index) for index in range(combo.count())],
-            [1, 2, 3],
+            form.calls, [("toggle", "DP8B1519", "CH1", "calibration", True)]
         )
-        self.assertEqual(card.channel_power_order("CH1"), 2)
-        self.assertAlmostEqual(card.channel_power_delay("CH1"), 2.5)
-
-        combo.setCurrentIndex(0)
-        self.assertEqual(order_events, [("CH1", 1)])
-        self.assertEqual(card.channel_power_order("CH1"), 1)
-
-        field.setValue(4.0)
-        self.assertEqual(delay_events, [("CH1", 4.0)])
-        self.assertAlmostEqual(card.channel_power_delay("CH1"), 4.0)
-
-    def test_power_row_is_disabled_when_the_channel_is_off_or_has_no_plan(self):
-        card = self.widget()
-        card.set_channel_power("CH1", 1, 3, 2.0)
-        self.assertTrue(card.order_combo("CH1").isEnabled())
-        self.assertTrue(card.delay_field("CH1").isEnabled())
-
-        card.set_channel_mode("CH1", "off")
-        self.assertFalse(card.order_combo("CH1").isEnabled())
-        self.assertFalse(card.delay_field("CH1").isEnabled())
-
-        # CH2 仍在 Driver 档，但不在任何计划里：顺序无意义，间隔仍可设置。
-        self.assertEqual(card.channel_mode("CH2"), "driver")
-        self.assertFalse(card.order_combo("CH2").isEnabled())
-        self.assertTrue(card.delay_field("CH2").isEnabled())
-
-
-
-    def test_clicking_calibration_marks_multiple_channels(self):
-        card = self.widget()
-        events: list[tuple[str, bool]] = []
-        card.efficiency_calibration_toggled.connect(
-            lambda channel, marked: events.append((channel, marked))
+        self.assertEqual(
+            quick_control(host, "DP8B1519_CH2_calibration").property("calibrationValue"),
+            0,
         )
 
-        ch1 = card.calibration_toggle("CH1")
-        ch2 = card.calibration_toggle("CH2")
-        QTest.mouseClick(ch1, Qt.LeftButton, pos=ch1.rect().center())
-        QTest.mouseClick(ch2, Qt.LeftButton, pos=ch2.rect().center())
-
-        self.assertEqual(events, [("CH1", True), ("CH2", True)])
-        self.assertTrue(card.channel_efficiency_calibration("CH1"))
-        self.assertTrue(card.channel_efficiency_calibration("CH2"))
-        self.assertTrue(
-            card.data.channel_efficiency_calibration("CH1")
-            and card.data.channel_efficiency_calibration("CH2")
+    def test_calibration_is_disabled_for_off_or_read_only_channel(self):
+        host, form = self.card(
+            ch1=_channel("off", calibration=False),
+            ch2=_channel("dut", calibration=True),
+        )
+        self.assertFalse(
+            quick_control(host, "DP8B1519_CH1_calibration").property("enabled")
+        )
+        self.assertEqual(
+            quick_control(host, "DP8B1519_CH2_calibration").property("calibrationValue"),
+            1,
         )
 
+        click_quick_control(host, "DP8B1519_CH1_calibration")
+        self.application.processEvents()
+        self.assertEqual(form.calls, [])
 
-
-
-
-    def test_clicking_a_protection_check_toggles_only_that_flag(self):
-        card = self.widget()
-        events: list[tuple[str, str, bool]] = []
-        card.protection_toggled.connect(
-            lambda channel, kind, enabled: events.append((channel, kind, enabled))
+        read_only_host, read_only_form = self.card(
+            editable=False,
+            ch1=_channel("dut"),
+            ch2=_channel("dut"),
         )
-        check = card.protection_check("CH1", "voltage")
-
-        QTest.mouseClick(check, Qt.LeftButton, pos=check.rect().center())
-
-        self.assertEqual(events, [("CH1", "voltage", False)])
-        self.assertFalse(card.channel_protection("CH1", "voltage"))
-        self.assertTrue(card.channel_protection("CH1", "current"))
-        self.assertFalse(card.data.channel_protection("CH1", "voltage"))
-
-
-
-    def test_off_channel_disables_its_protection_checks(self):
-        card = self.widget()
-        check = card.protection_check("CH2", "voltage")
-        field = card.value_field("CH2", "voltage")
-        selector = card.channel_mode_selector("CH2")
-
-        # CH2 默认 Driver；点一下到 OFF。
-        QTest.mouseClick(selector, Qt.LeftButton, pos=selector.rect().center())
-        self.assertEqual(card.channel_mode("CH2"), "off")
-        self.assertFalse(check.isEnabled())
-        self.assertFalse(field.isEnabled())
-        self.assertFalse(check.hasFocus())
-        card.set_channel_mode("CH2", "dut")
-        self.assertTrue(check.isEnabled())
-        self.assertTrue(field.isEnabled())
-
-
-    def test_set_data_updates_modes_and_checks_without_emitting(self):
-        card = self.widget()
-        mode_events: list[tuple[str, str]] = []
-        protection_events: list[tuple[str, str, bool]] = []
-        card.channel_mode_changed.connect(
-            lambda channel, mode: mode_events.append((channel, mode))
-        )
-        card.protection_toggled.connect(
-            lambda channel, kind, enabled: protection_events.append(
-                (channel, kind, enabled)
+        self.assertFalse(
+            quick_control(read_only_host, "DP8B1519_CH1_calibration").property(
+                "enabled"
             )
         )
+        click_quick_control(read_only_host, "DP8B1519_CH1_calibration")
+        self.application.processEvents()
+        self.assertEqual(read_only_form.calls, [])
 
-        card.set_data(_data(ch2=False, ch1_voltage=False))
+    def test_clicking_a_protection_check_toggles_only_that_flag(self):
+        host, form = self.card(
+            ch1=_channel("dut", voltage_protection=True, current_protection=True),
+            ch2=_channel("dut"),
+        )
 
-        self.assertEqual(mode_events, [])
-        self.assertEqual(protection_events, [])
-        self.assertEqual(card.channel_mode("CH1"), "driver")
-        self.assertEqual(card.channel_mode("CH2"), "off")
-        self.assertFalse(card.channel_protection("CH1", "voltage"))
-        self.assertTrue(card.channel_protection("CH1", "current"))
+        click_quick_control(host, "DP8B1519_CH1_voltageProtection")
+        self.application.processEvents()
 
+        self.assertEqual(
+            form.calls, [("toggle", "DP8B1519", "CH1", "voltage", False)]
+        )
 
+    def test_off_channel_disables_protection_and_power_row(self):
+        host, form = self.card(
+            ch1=_channel("off", orders=(), order=-1),
+            ch2=_channel("driver", orders=(), order=-1, delay="2.5"),
+        )
+        self.assertFalse(
+            quick_control(host, "DP8B1519_CH1_voltageInput").property("enabled")
+        )
+        click_quick_control(host, "DP8B1519_CH1_voltageProtection")
+        self.application.processEvents()
+        self.assertEqual(form.calls, [])
+        self.assertFalse(
+            quick_control(host, "DP8B1519_CH1_order").property("enabled")
+        )
+        self.assertFalse(
+            quick_control(host, "DP8B1519_CH1_power_on_delayInput").property("enabled")
+        )
+        # CH2 仍在 Driver 档，但不在任何计划里：顺序无意义，间隔仍可设置。
+        self.assertFalse(
+            quick_control(host, "DP8B1519_CH2_order").property("enabled")
+        )
+        self.assertTrue(
+            quick_control(host, "DP8B1519_CH2_power_on_delayInput").property("enabled")
+        )
+        self.assertEqual(
+            quick_control(host, "DP8B1519_CH2_power_on_delayInput").property("text"),
+            "2.50",
+        )
+
+    def test_typing_a_value_reports_only_that_channel_and_key(self):
+        host, form = self.card(
+            ch1=_channel("dut"),
+            ch2=_channel("dut"),
+        )
+        field = quick_control(host, "DP8B1519_CH1_voltageInput")
+        host.setFocus()
+        field.forceActiveFocus()
+        from PySide6.QtCore import Qt
+
+        QTest.keyClick(host, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+        QTest.keyClick(host, Qt.Key.Key_Backspace)
+        QTest.keyClicks(host, "7.5")
+        self.application.processEvents()
+
+        self.assertTrue(form.calls)
+        self.assertTrue(
+            all(call[:4] == ("edit", "DP8B1519", "CH1", "voltage") for call in form.calls)
+        )
+        self.assertEqual(form.calls[-1][4], "7.5")
+        self.assertEqual(
+            quick_control(host, "DP8B1519_CH2_voltageInput").property("text"),
+            "12.00",
+        )
+
+    def test_order_and_delay_values_are_rendered_from_the_shared_device_map(self):
+        host, _form = self.card(
+            ch1=_channel("dut", order=1, orders=("1", "2"), delay="4.5"),
+            ch2=_channel("dut", order=0, orders=("1", "2"), delay="2"),
+        )
+        order = quick_control(host, "DP8B1519_CH1_order")
+        self.assertTrue(order.property("enabled"))
+        self.assertEqual(order.property("count"), 2)
+        self.assertEqual(order.property("currentIndex"), 1)
+        self.assertEqual(
+            quick_control(host, "DP8B1519_CH1_power_on_delayInput").property("text"),
+            "4.50",
+        )
 
 
 if __name__ == "__main__":

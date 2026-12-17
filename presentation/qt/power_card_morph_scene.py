@@ -1,12 +1,12 @@
 """电源卡片展开场景：排布格位 → 电源配置通道卡片的共享绘制。
 
-流程位置：Widgets 的 :class:`presentation.qt.power_card_morph.PowerCardMorphOverlay`
-与 QML 的 ``PowerCardMorphPainted`` 共用这一份画法。每张卡片从它在排布页里的屏幕
+流程位置：旧 Widgets 展开覆盖层已在 PG-05 H9b 退役；当前消费者是 QML 的
+``PowerCardMorphPainted``，绘制只此一份。每张卡片从它在排布页里的屏幕
 位置出发，边移动到卡片墙上的最终格位、边展开成带黄蓝通道的通道卡片，其余区域保持
-画布底色，最后淡出并交给页面真实的卡片墙。两张卡片的外接矩形来自同一个
-:class:`PowerCardWall`，所以最后一帧与卡片墙的静止画面逐像素一致，不会在交接时跳一下。
+画布底色，最后淡出并交给页面真实的卡片墙。终态矩形由 QML 卡片墙按同一版面常量
+算出，因此最后一帧与静止画面一致，不会在交接时跳一下。
 
-只依赖 QtCore/QtGui、``theme`` 与 ``rack_paint``：不导入 QWidget，也不导入覆盖层宿主。
+只依赖 QtCore/QtGui、``theme`` 与 ``rack_paint``：不导入 QWidget，也不导入宿主。
 绘制函数的输入全部显式给出（条目、进度、画布边界），模块不持有控件状态。
 """
 

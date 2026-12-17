@@ -41,7 +41,7 @@ from presentation.qt.config_projection import supply_option_label
 
 ROOT = Path(__file__).parents[1]
 PROJECTION_SOURCE = ROOT / "presentation" / "qt" / "config_projection.py"
-POWER_CARD_SOURCE = ROOT / "presentation" / "qt" / "power_card.py"
+POWER_EDITOR_SOURCE = ROOT / "presentation" / "qt" / "quick" / "power_edit_session.py"
 PLAN_SOURCE = ROOT / "instrument" / "assembly_plan.py"
 ROUTING_SOURCE = ROOT / "instrument" / "power_routing.py"
 FACTORY_SOURCE = ROOT / "instrument" / "measurement_factory.py"
@@ -357,9 +357,9 @@ class SharedImplementationTests(unittest.TestCase):
         self.assertIn("return supply_display_label(supply_id, model)", source)
 
     def test_power_cards_use_the_shared_identity_text(self):
-        # 电源卡片的悬浮提示由 ``power_card`` 构建：完整设备码与设备键仍只有
+        # 电源卡片的悬浮提示由共享会话构建：完整设备码与设备键仍只有
         # ``supply_identity_text`` 一份实现，卡面本身只放缩写设备码。
-        source = POWER_CARD_SOURCE.read_text(encoding="utf-8")
+        source = POWER_EDITOR_SOURCE.read_text(encoding="utf-8")
         self.assertIn("from domain.instruments.labels import supply_identity_text", source)
         self.assertIn("supply_identity_text(", source)
 

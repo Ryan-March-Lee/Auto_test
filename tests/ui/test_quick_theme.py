@@ -4,7 +4,7 @@ import unittest
 
 from presentation.qt import instrument_card_model, rack_paint, scan_card_metrics, scan_card_scene
 from presentation.qt import welcome_paint, action_button_style, card_deal_scene
-from presentation.qt import power_card, power_card_wall
+from presentation.qt import power_card_model
 from presentation.qt.quick import theme as quick_theme_module
 from presentation.qt.quick.theme import DERIVED_KEY_SUFFIXES, quick_theme
 
@@ -182,15 +182,15 @@ class QuickThemeTests(unittest.TestCase):
     def test_power_card_geometry_matches_power_card_modules(self):
         theme = self.theme()
         self.assertEqual(theme["powerCardWidth"],
-                         power_card.POWER_CARD_WIDTH)
+                         power_card_model.POWER_CARD_WIDTH)
         self.assertEqual(theme["powerCardHeight"],
-                         power_card.POWER_CARD_HEIGHT)
+                         power_card_model.POWER_CARD_HEIGHT)
         self.assertAlmostEqual(theme["powerCardRadius"],
-                               power_card.POWER_CARD_RADIUS)
+                               power_card_model.POWER_CARD_RADIUS)
         self.assertAlmostEqual(theme["powerCardGap"],
-                               power_card_wall._CARD_GAP)
+                               power_card_model.POWER_CARD_GAP)
         self.assertEqual(theme["powerCardColumns"],
-                         power_card_wall._SLOT_COLUMNS)
+                         power_card_model.POWER_CARD_COLUMNS)
 
     def test_motion_constants_come_from_theme_module(self):
         from presentation.qt import theme as widgets_theme
@@ -212,15 +212,13 @@ class QuickThemeTests(unittest.TestCase):
                          rack_paint._TRANSITION_MS)
 
     def test_configuration_motion_matches_the_page_implementations(self):
-        from presentation.qt import power_card_morph, power_configuration_page
-
         theme = self.theme()
         self.assertEqual(theme["rackHeaderFadeInMs"],
                          rack_paint._HEADER_FADE_IN_MS)
         self.assertEqual(theme["powerCardMorphMs"],
-                         power_card_morph._MORPH_MS)
+                         power_card_model.POWER_CARD_MORPH_MS)
         self.assertEqual(theme["powerIntroFadeMs"],
-                         power_configuration_page._INTRO_FADE_MS)
+                         power_card_model.POWER_INTRO_FADE_MS)
 
     def test_page_title_line_height_matches_the_widgets_font_metrics(self):
         """页面标题行高 = 28pt 页面标题那一行的字体度量（Widgets 的 ``QLabel`` sizeHint）。

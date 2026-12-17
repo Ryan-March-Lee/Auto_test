@@ -2080,21 +2080,27 @@ class ProductionDependencyTests(unittest.TestCase):
         self.assertIn("application.ports.gui_data_service", modules)
         self.assertIn("application.dto.export_requests", modules)
 
-    def test_configuration_page_delegates_backfill_to_the_projection_module(self):
-        """步骤 7 / 11 / 12：配置页与独立电源页只经表单 Adapter 回填。"""
+    def test_configuration_pages_delegate_backfill_to_the_projection_module(self):
+        """步骤 7 / 11 / 12 / H9b：配置页、电源宿主与共享会话只经表单 Adapter 回填。"""
         page_source = (ROOT / "presentation" / "qt" / "test_configuration_page.py").read_text(
             encoding="utf-8-sig"
         )
-        power_page_source = (
-            ROOT / "presentation" / "qt" / "power_configuration_page.py"
+        host_source = (
+            ROOT / "presentation" / "qt" / "power_configuration_host.py"
+        ).read_text(encoding="utf-8-sig")
+        session_source = (
+            ROOT / "presentation" / "qt" / "quick" / "power_edit_session.py"
         ).read_text(encoding="utf-8-sig")
         adapter_source = (
             ROOT / "presentation" / "qt" / "config_form_adapter.py"
         ).read_text(encoding="utf-8-sig")
         self.assertIn("self.form_adapter.apply_configuration(", page_source)
-        self.assertIn("self.form_adapter.apply_power_configuration(", power_page_source)
-        self.assertNotIn("project_authoring_config(", page_source)
-        self.assertNotIn("project_authoring_config(", power_page_source)
+        self.assertIn("apply_power_configuration(", session_source)
+        self.assertIn("class PowerConfigurationHost", host_source)
+        self.assertIn("PowerEditSession", host_source)
+        for source in (page_source, host_source, session_source):
+            self.assertNotIn("project_authoring_config(", source)
+            self.assertNotIn("project_power_config(", source)
         self.assertIn("project_authoring_config(", adapter_source)
         self.assertIn("project_power_config(", adapter_source)
         self.assertNotIn(
@@ -2102,10 +2108,10 @@ class ProductionDependencyTests(unittest.TestCase):
             adapter_source,
             "投影不再接收或转发旧固定分配参数",
         )
-        tree = _tree(ROOT / "presentation" / "qt" / "power_configuration_page.py")
-        page = _class_node(tree, "PowerConfigurationPage")
-        page_methods = {
-            node.name for node in page.body if isinstance(node, ast.FunctionDef)
+        tree = _tree(ROOT / "presentation" / "qt" / "power_configuration_host.py")
+        host = _class_node(tree, "PowerConfigurationHost")
+        host_methods = {
+            node.name for node in host.body if isinstance(node, ast.FunctionDef)
         }
         for helper in (
             "_reset_control_widgets",
@@ -2123,7 +2129,7 @@ class ProductionDependencyTests(unittest.TestCase):
         ):
             self.assertNotIn(
                 helper,
-                page_methods,
+                host_methods,
                 f"逐字段回填规则必须留在 config_projection，不得回到 {helper}",
             )
 

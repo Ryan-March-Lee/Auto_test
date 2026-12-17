@@ -274,7 +274,7 @@ class QuickWizardTests(unittest.TestCase):
         self.app.processEvents()
         form = self.host(page)
         supply = "DP8B1519"
-        binding = page._quick_form
+        binding = page.binding
         binding.role(supply, "CH1", "dut")
         self.type_field(form, f"{supply}_CH1_voltageInput", "12.5")
         self.type_field(form, f"{supply}_CH1_currentInput", "1.2")
@@ -299,7 +299,7 @@ class QuickWizardTests(unittest.TestCase):
         self.app.processEvents()
         host = self.host(page)
         supply = "DP8B1519"
-        page._quick_form.role(supply, "CH1", "off")
+        page.binding.role(supply, "CH1", "off")
         self.app.processEvents()
         name = f"{supply}_CH1_role"
 
@@ -325,7 +325,7 @@ class QuickWizardTests(unittest.TestCase):
         self.assertEqual(quick_control(host, name).property("reelMode"), "off")
         self.assertAlmostEqual(role_position(), 0, places=3)
 
-        page._quick_form.role(supply, "CH1", "dut")
+        page.binding.role(supply, "CH1", "dut")
         QTest.qWait(800)
         calibration = f"{supply}_CH1_calibration"
         self.assertEqual(quick_control(host, calibration).property("calibrationValue"), 0)
@@ -362,7 +362,7 @@ class QuickWizardTests(unittest.TestCase):
                 self.assertEqual(source.read_bytes(), original_bytes)
                 self.assertEqual(tuple(coordinator.configuration_snapshots.list()), original_snapshots)
                 self.type_field(host, name, original_text)
-        page._quick_form.role(supply, "CH2", "off")
+        page.binding.role(supply, "CH2", "off")
         self.assertFalse(page.validate())
         outcome = coordinator.save_named_configuration("Incomplete plan")
         self.assertTrue(outcome.configuration_saved, outcome.error)
@@ -400,9 +400,9 @@ class QuickWizardTests(unittest.TestCase):
         self.app.processEvents()
         host = self.host(page)
         # 失去绑定的电源不再有卡片：它的滚筒既不存在也不可切换，页面只留重新选择的电源。
-        self.assertEqual([cell.supply_id for cell in page.card_wall.cards()], [second])
-        self.assertEqual(page._quick_form.supplies, [second])
-        remaining = page._quick_form.devices[second]["channels"]["CH1"]
+        self.assertEqual(page.binding.supplies, [second])
+        self.assertEqual(list(page.devices), [second])
+        remaining = page.binding.devices[second]["channels"]["CH1"]
         self.assertEqual(remaining["order"], 2, "仍被绑定的通道保住自己的上电位次")
         self.assertEqual(remaining["power_on_delay"], "3.5")
         # 失去绑定的引用不静默消失：计划按原顺序保留，由正式校验报告。
@@ -417,10 +417,7 @@ class QuickWizardTests(unittest.TestCase):
         page.validation_failed.connect(failures.append)
         self.assertFalse(page.validate())
         self.assertIn("上电顺序引用了不存在的电源", "；".join(failures))
-        self.assertIsNone(
-            page.card_wall.supply_card("DP8B1519"),
-            "失去绑定的电源已没有卡片，因此也不存在它的滚筒",
-        )
+        self.assertNotIn("DP8B1519", page.devices)
 
     def test_snapshot_name_picker_and_rack_round_trip(self):
         window = self.window

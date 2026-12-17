@@ -186,7 +186,6 @@ class ConfigurationSnapshotActions:
         power_page = getattr(self, "power_page", None)
         if power_page is not None:
             power_page.set_rack_slots(layout)
-            power_page.back_btn.setVisible(True)
         self._prepare_rack_page_from_loaded_config(layout)
         self.tab_widget.setCurrentIndex(self.tab_widget.indexOf(self.test_config_page))
         self.view_stack.setCurrentWidget(self.workspace_page)

@@ -1,12 +1,12 @@
 """电源通道卡面的共享绘制：布局几何、绘制函数与静态导出。
 
-B2 把卡面布局与绘制从控件模块 ``power_card`` 迁到这里，Widgets
-（:meth:`PowerSupplyCard.paintEvent`）与 Quick（形变覆盖层用
-:func:`render_power_card` 生成卡面位图）因此读同一份实现，卡面像素不再随前端变化。
+卡面布局与绘制收敛在这里，旧 Widgets 电源卡片已在 PG-05 H9b 退役；当前消费者是
+共享卡面数据与 QML 的卡片展开绘制（``PowerCardMorphPainted`` 用
+:func:`render_power_card` 生成卡面位图，独立场景用 :func:`_paint_power_card`），
+因此卡面像素仍只有一份实现。
 
-界面语义、控件与输入适配仍留在 ``power_card.py``。本模块只吃
-:class:`presentation.qt.power_card_model.PowerSupplyCardData` 与显式传入的交互进度
-（滚筒位置、``Cal.`` 进度、悬停 / 焦点 / 按下），不读控件状态，也不导入
+本模块只吃 :class:`presentation.qt.power_card_model.PowerSupplyCardData` 与显式传入的
+交互进度（滚筒位置、``Cal.`` 进度、悬停 / 焦点 / 按下），不读控件状态，也不导入
 ``PySide6.QtWidgets``：
 
 - :func:`power_card_layout` 给出整张卡 440×186 的几何（通道色块、角色滚筒、

@@ -6,9 +6,14 @@ from copy import deepcopy
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
 from application.dto.amplifier_inputs import MAX_INTER_CHANNEL_DELAY_S
+from domain.instruments.labels import supply_identity_text
 
 from ..config_form_adapter import ConfigurationFormAdapter
-from ..config_form_bindings import bound_power_supply_entries, effective_device_bindings
+from ..config_form_bindings import (
+    bound_power_supply_entries,
+    effective_device_bindings,
+    power_supply_bindings,
+)
 from ..config_power_assignments import POWER_SUPPLY_CHANNELS
 from ..config_projection import ConfigBackfillError, projected_driver_mode
 from ..power_card_model import VALUE_LIMITS
@@ -36,8 +41,11 @@ class PowerEditSession(QObject):
         self.power_config_widgets = {}
         self._slots = {}
         self._supplies = []
+        self._sources = {}
+        self._choices = {}
         self.read_only_reason = None
         self._finalizing = False
+        self._host_input_changed = None
         self.apply_config({})
 
     def _adapter(self):
@@ -53,9 +61,18 @@ class PowerEditSession(QObject):
         supplies = instruments.get("power_supplies") if isinstance(instruments, Mapping) else None
         sources = dict(supplies) if isinstance(supplies, Mapping) else {}
         self._choices = bound_power_supply_entries(self.device_bindings)
+        records = power_supply_bindings(self.device_bindings)
         for supply in self._choices:
-            sources.setdefault(supply, {})
+            entry = dict(sources.get(supply) or {})
+            record = records.get(supply, {})
+            for field in ("label", "model", "full_code", "device_key"):
+                value = record.get(field)
+                if isinstance(value, str) and value.strip():
+                    entry[field] = value
+            entry.setdefault("label", supply)
+            sources[supply] = entry
         sources = {key: value if isinstance(value, Mapping) else {} for key, value in sources.items()}
+        self._sources = {str(key): dict(value) for key, value in sources.items()}
         self.plans.set_power_choices(sources, self._choices)
         previous = self.power_config_widgets if keep_fields else {}
         self.power_config_widgets = {
@@ -94,9 +111,42 @@ class PowerEditSession(QObject):
         self.plans.apply_power_plan_config(config, driver_plan_active=driver_plan_active)
 
     def apply_device_bindings(self, bindings):
-        self.device_bindings = bindings
+        self.device_bindings = bindings if isinstance(bindings, Mapping) else {}
+        # 绑定整批替换是电源集合的权威来源：丢失绑定的电源离开卡片/表单，计划与漏极
+        # 引用保留给正式校验报告（旧 Widgets 电源页的既定语义）。
+        instruments = self.config.get("instruments") if isinstance(self.config, dict) else None
+        if isinstance(instruments, dict):
+            records = power_supply_bindings(self.device_bindings)
+            supplies = instruments.get("power_supplies")
+            if isinstance(supplies, dict):
+                instruments["power_supplies"] = {
+                    supply_id: entry
+                    for supply_id, entry in supplies.items()
+                    if supply_id in records
+                }
         self._build_channels(self.config, keep_fields=True)
         self.set_rack_slots(self._slots)
+        self._sync_drains_to_dut_calibration()
+
+    def _calibration_routes(self, selected):
+        supplies = list(self._supplies)
+        supplies.extend(supply for supply in self.power_config_widgets if supply not in supplies)
+        ordered = []
+        for supply in supplies:
+            for channel in POWER_SUPPLY_CHANNELS:
+                route = (supply, channel)
+                if route in selected and route not in ordered and self._mode(route) == "dut":
+                    ordered.append(route)
+        return [{"supply_id": supply, "channel": channel} for supply, channel in ordered]
+
+    def _sync_drains_to_dut_calibration(self):
+        selected = {
+            (item["supply_id"], item["channel"])
+            for item in self.read_drain_channels()
+        }
+        routes = self._calibration_routes(selected)
+        if routes:
+            self.plans.select_drain_routes(routes)
 
     def set_rack_slots(self, slots):
         self._slots = dict(slots)
@@ -185,10 +235,14 @@ class PowerEditSession(QObject):
     @Property("QVariantMap", notify=changed)
     def state(self):
         reason = self.read_only_reason or self.wizard.run_edit_block_reason()
-        return {"driver": self.test_mode_enabled, "editable": not (reason or self._finalizing),
+        blocked = reason or self._finalizing or self._extra_edit_block()
+        return {"driver": self.test_mode_enabled, "editable": not blocked,
                 "readOnly": reason or "", "back": True, "navigable": not self._finalizing,
                 "backText": "返回欢迎页" if self.wizard.run_edit_block_reason() else "上一步",
                 "error": self._error}
+
+    def _extra_edit_block(self):
+        return None
 
     @Property("QVariantMap", notify=changed)
     def devices(self):
@@ -197,6 +251,7 @@ class PowerEditSession(QObject):
         records = {}
         for supply, item in self.power_config_widgets.items():
             binding = self._choices.get(supply, {})
+            source = self._sources.get(supply, {})
             channels = {}
             for channel, fields in item["channels"].items():
                 route = (supply, channel)
@@ -211,11 +266,24 @@ class PowerEditSession(QObject):
                     **{key: fields[key].text() for key in _NUMERIC},
                     **{key + "Invalid": mode != "off" and fields[key].number() is None for key in _NUMERIC},
                 }
-            records[supply] = {"label": supply, "model": binding.get("model") or "",
+            label = source.get("label") or binding.get("label")
+            label = label.strip() if isinstance(label, str) and label.strip() else supply
+            model = source.get("model") or binding.get("model") or ""
+            records[supply] = {"label": label, "model": model,
                                "slot": slots[supply] + 1 if supply in slots else None,
                                "address": binding.get("visa_address") or "", "bound": bool(binding),
+                               "identity": self._identity(supply, binding),
                                "channels": channels}
         return records
+
+    def _identity(self, supply, binding):
+        source = self._sources.get(supply, {})
+        return supply_identity_text(
+            source.get("label") or binding.get("label") or supply,
+            source.get("model") or binding.get("model"),
+            source.get("full_code") or binding.get("full_code"),
+            source.get("device_key") or binding.get("device_key"),
+        )
 
     def _fields(self, supply, channel):
         if self.wizard.page == "power" and self.state["editable"] and not self.wizard.write_block_reason():
@@ -233,6 +301,8 @@ class PowerEditSession(QObject):
         if fields and key in _NUMERIC and self._mode((supply, channel)) != "off":
             fields[key].setText(text)
             self._edited()
+            if self._host_input_changed is not None:
+                self._host_input_changed()
 
     @Slot(str, str, str)
     def role(self, supply, channel, mode):
@@ -249,14 +319,25 @@ class PowerEditSession(QObject):
                 editor.set_route_checked(route, False)
         if mode != "dut":
             self._set_calibration(route, False)
+        self._sync_drains_to_dut_calibration()
         self._edited()
 
     def _set_calibration(self, route, checked):
         drains = [(item["supply_id"], item["channel"]) for item in self.read_drain_channels()]
         drains = [value for value in drains if value != route]
         if checked:
+            if self._mode(route) != "dut":
+                return
             drains.append(route)
-        self.plans.select_drain_routes([{"supply_id": supply, "channel": channel} for supply, channel in drains])
+        selected = set(drains)
+        ordered = []
+        for supply in [*self._supplies, *self.power_config_widgets]:
+            for channel in POWER_SUPPLY_CHANNELS:
+                candidate = (supply, channel)
+                if candidate in selected and candidate not in ordered:
+                    ordered.append(candidate)
+        ordered.extend(value for value in drains if value not in ordered)
+        self.plans.select_drain_routes([{"supply_id": supply, "channel": channel} for supply, channel in ordered])
 
     @Slot(str, str, str, bool)
     def toggle(self, supply, channel, kind, enabled):
@@ -265,7 +346,16 @@ class PowerEditSession(QObject):
         if not fields or self._mode(route) == "off":
             return
         if kind == "calibration":
-            self._set_calibration(route, enabled)
+            if self._mode(route) != "dut":
+                return
+            selected = {
+                (item["supply_id"], item["channel"])
+                for item in self.read_drain_channels()
+            }
+            selected.discard(route)
+            if enabled:
+                selected.add(route)
+            self.plans.select_drain_routes(self._calibration_routes(selected))
         elif kind in ("voltage", "current"):
             fields[kind + "_protection_enabled"].setChecked(enabled)
         else:

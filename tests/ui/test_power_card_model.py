@@ -48,7 +48,11 @@ _IMPORT_PROBE = textwrap.dedent(
 
     forbidden = [
         name
-        for name in ("PySide6.QtWidgets", "presentation.qt.power_card")
+        for name in (
+            "PySide6.QtWidgets",
+            "presentation.qt.power_card_paint",
+            "presentation.qt.power_configuration_host",
+        )
         if name in sys.modules
     ]
     qt_binding = sorted(name for name in sys.modules if name.startswith("PySide6"))

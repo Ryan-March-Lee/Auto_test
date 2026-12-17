@@ -30,12 +30,12 @@ class ImportTargetTests(unittest.TestCase):
 
     def test_absolute_package_submodule_with_alias_is_resolved(self):
         tree = ast.parse(
-            "from presentation.qt import config_power_section as section\n"
+            "from presentation.qt import power_form_state as state\n"
         )
 
         targets = import_targets(tree, QUICK_MODULE)
 
-        self.assertIn("presentation.qt.config_power_section", targets)
+        self.assertIn("presentation.qt.power_form_state", targets)
 
     def test_relative_import_uses_the_module_package_not_a_guessed_prefix(self):
         tree = ast.parse("from .. import pages\nfrom ..pages import binding\n")

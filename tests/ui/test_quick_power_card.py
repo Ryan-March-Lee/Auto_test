@@ -1,4 +1,4 @@
-"""Power card geometry parity between the Widgets card and the QML theme keys."""
+"""Power card geometry parity between shared constants and the QML theme keys."""
 
 import os
 import unittest
@@ -8,7 +8,7 @@ os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
 from PySide6.QtGui import QGuiApplication
 
-from presentation.qt import power_card, power_card_paint, power_card_wall
+from presentation.qt import power_card_model, power_card_paint
 from presentation.qt.quick.theme import quick_theme
 
 
@@ -83,12 +83,14 @@ class QuickPowerCardTests(unittest.TestCase):
         self.assertAlmostEqual(theme["powerIndicatorSize"],
                                power_card_paint._INDICATOR_SIZE)
 
-    def test_card_wall_geometry_matches_power_card_wall(self):
+    def test_card_wall_geometry_matches_power_card_model(self):
         theme = self.theme()
         self.assertAlmostEqual(theme["powerHalfWidth"],
-                               power_card.POWER_CARD_WIDTH / 2.0)
-        self.assertAlmostEqual(theme["powerCardGap"], power_card_wall._CARD_GAP)
-        self.assertEqual(theme["powerCardColumns"], power_card_wall._SLOT_COLUMNS)
+                               power_card_model.POWER_CARD_WIDTH / 2.0)
+        self.assertAlmostEqual(theme["powerCardGap"],
+                               power_card_model.POWER_CARD_GAP)
+        self.assertEqual(theme["powerCardColumns"],
+                         power_card_model.POWER_CARD_COLUMNS)
 
 
 if __name__ == "__main__":

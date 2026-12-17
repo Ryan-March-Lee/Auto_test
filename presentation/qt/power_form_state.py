@@ -1,15 +1,13 @@
 """双端共享的电源表单状态：组上电计划、候选路由与漏极路由。
 
-电源通道参数不在这里建表单：VS/IS、角色滚筒与保护勾选已经融合到卡片上
-（:mod:`presentation.qt.power_card` / :mod:`presentation.qt.power_card_wall`）。
+电源通道参数不在这里建表单：VS/IS、角色滚筒与保护勾选已经融合到卡片上。
 上电角色与上电顺序也已经在卡片上编辑，因此卡片下方不再有“通道上电计划”两块设置
 框；本模块不构建任何可见控件，只保留 :class:`PowerPlanState` 的计划状态和一份
 漏极路由状态。``Cal.`` 标记是效率计算通道的唯一界面，页面把所有已上电的标记通道
 写进漏极集合。
 
-:class:`PowerFormState` 把它们收在一个 QObject 状态对象里，Widgets 页面与独立
-QML 编辑会话都直接消费同一实现；:class:`~presentation.qt.config_power_section.PowerFormSection`
-只负责把这份状态挂进 QWidget 控件树。
+:class:`PowerFormState` 把它们收在一个 QObject 状态对象里，混合宿主与独立
+QML 编辑会话都直接消费同一实现。
 
 页面传进来的输入都是显式声明的结构（见 :data:`PowerSupplySources` 与
 :data:`PowerSupplyChoices`）：键是电源键，值是配置条目里本模块要显示的字段，本模块不从

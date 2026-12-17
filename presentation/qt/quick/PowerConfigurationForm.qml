@@ -3,11 +3,11 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
-// 电源配置页：与 Widgets 入口 ``power_configuration_page`` 同一版式与卡片资产。
+// 电源配置页：独立 QML 窗口与混合窗口宿主共用的页面视图。
 //
 // 版心宽 ``theme.contentWidth``、左右 24 / 上 12 / 下 16 的页边距，页首只有居中大标题
 // （pageTitle 28pt）；卡片墙按九宫格（每行 3 张）居中排布电源通道卡片，卡片尺寸 440×186、
-// 间距 22（与 ``power_card_wall._CARD_GAP`` 一致），整体按可用宽度等比收窄。
+// 间距 22（与 ``power_card_model.POWER_CARD_GAP`` 一致），整体按可用宽度等比收窄。
 Rectangle {
     id: root
     required property var form
@@ -15,8 +15,8 @@ Rectangle {
     property bool motionEnabled: true
     color: theme.canvas
 
-    //: 排布页的电源卡片展开完成后，标题与底部导航再淡入（Widgets 的 180ms
-    //: ``_INTRO_FADE_MS``）。卡片展开期间卡面墙先藏起来，覆盖层落位后再交给真实卡片。
+    //: 排布页的电源卡片展开完成后，标题与底部导航再淡入（共享的 180ms
+    //: ``POWER_INTRO_FADE_MS``）。卡片展开期间卡片墙先藏起来，过渡层落位后再交给真实卡片。
     property real introProgress: 1
     property bool cardIntroActive: false
     //: 从排布页切进来时，覆盖层马上接管卡片；页面第一帧就不要先闪出标题与卡片墙。
@@ -53,6 +53,11 @@ Rectangle {
             return;
         introFade.restart();
     }
+    function settleCardIntro() {
+        introFade.stop();
+        root.cardIntroActive = false;
+        root.introProgress = 1;
+    }
     onVisibleChanged: {
         if (!visible) {
             introFade.stop();
@@ -83,13 +88,13 @@ Rectangle {
     }
 
     //: 与 power_card_model.py 的 POWER_CARD_WIDTH / POWER_CARD_HEIGHT、
-    //: power_card_wall._CARD_GAP / _SIDE_MARGIN / _SHADOW_PAD 一致。
+    //: POWER_CARD_GAP / POWER_WALL_SIDE_MARGIN / POWER_WALL_SHADOW_PAD 一致。
     readonly property int cardWidth: root.theme.powerCardWidth
     readonly property int cardHeight: root.theme.powerCardHeight
     readonly property int cardGap: root.theme.powerCardGap
     readonly property int cardColumns: root.theme.powerCardColumns
-    //: 卡片墙两侧留白与每张卡片外圈的投影余量（Widgets 的 ``_SIDE_MARGIN`` /
-    //: ``_SHADOW_PAD``），QML 墙面的缩窄比例因此与 Widgets 相同。
+    //: 卡片墙两侧留白与每张卡片外圈的投影余量（``POWER_WALL_SIDE_MARGIN`` /
+    //: ``POWER_WALL_SHADOW_PAD``），QML 墙面的缩窄比例按同一组常量计算。
     readonly property int wallSideMargin: 16
     readonly property int wallShadowPad: 8
 
@@ -100,10 +105,9 @@ Rectangle {
     readonly property int maxColumn: root._maxSlotColumn()
     readonly property int columns: Math.max(1, maxColumn - minColumn + 1)
     readonly property int rows: Math.max(1, maxRow - minRow + 1)
-    //: 卡片墙的实际宽度：Widgets 的 ``PowerCardWall`` 铺满滚动区内容（体列右侧只留 4px）。
+    //: 卡片墙的实际宽度：墙面铺满滚动区内容（内容列右侧只留 4px）。
     readonly property real wallWidth: Math.max(1, scroller.availableWidth - 4)
-    //: 缩窄比例：Widgets 的 ``power_card_wall._layout_for_width`` 同一公式
-    //: （墙面宽度扣掉两侧留白与列间距，再按自然宽度取 min(1.0, …)）。
+    //: 缩窄比例：墙面宽度扣掉两侧留白与列间距，再按自然宽度取 min(1.0, …)。
     readonly property real cardScale: Math.min(1,
         Math.max(0.35, (root.wallWidth
                         - 2 * root.wallSideMargin
@@ -207,8 +211,8 @@ Rectangle {
 
                 Item {
                     id: cardWall
-                    //: 卡片展开期间覆盖层接管画面；真实卡片墙等覆盖层落位后再出现，
-                    //: 与 Widgets 的 ``set_paint_enabled(False)`` 一致。
+                    //: 卡片展开期间过渡层接管画面；真实卡片墙等过渡层落位后再出现，
+                    //: 同时关闭卡片交互。
                     opacity: root.cardIntroActive ? 0 : 1
                     enabled: !root.cardIntroActive
                     //: 墙面铺满滚动区（右侧让出 4px，与 Widgets 的 ``inner.setContentsMargins(0,0,4,0)``
@@ -263,7 +267,7 @@ Rectangle {
                                 }
                             }
 
-                            PowerSupplyCard {
+                            PowerCard {
                                 anchors.fill: parent
                                 theme: root.theme
                                 form: root.form

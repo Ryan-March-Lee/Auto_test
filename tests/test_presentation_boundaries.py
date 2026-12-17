@@ -123,7 +123,6 @@ CONFIGURATION_BUSINESS_IMPORT_BASELINE = {
     "test_configuration_page.py": {
         "application.device_binding": {"ApplyDeviceSelectionRequest"},
     },
-    "config_power_section.py": {},
     "config_projection.py": {},
     "configuration_session.py": {
         "application.device_binding": {
@@ -141,7 +140,6 @@ CONFIGURATION_BUSINESS_IMPORT_BASELINE = {
 REGISTERED_PAGE_MODULES = frozenset(
     {
         "test_configuration_page",
-        "power_configuration_page",
         "cable_loss_page",
         "driver_mapping_page",
         "amplifier_page",

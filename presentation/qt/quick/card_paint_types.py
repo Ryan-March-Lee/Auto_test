@@ -881,7 +881,7 @@ def _record_asset(record: dict, width: int, height: int, ratio: float) -> CardAs
 
 
 class PowerCardMorphPainted(QQuickPaintedItem):
-    """电源排布 → 电源配置的卡片展开：与 Widgets 的 ``PowerCardMorphOverlay`` 同一份画法。
+    """电源排布 → 电源配置的卡片展开：使用共享场景模块的唯一一份画法。
 
     ``cards`` 每项带 ``from`` / ``to``（覆盖层坐标）、``label`` 与 ``device``（与
     QML 卡片同一份通道事实）。起点是排布页里那张 170×80 的电源格位，终点是电源

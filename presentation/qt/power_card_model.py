@@ -1,19 +1,18 @@
-"""电源通道卡片的纯数据模型与常量（不依赖 Qt）。
+"""电源通道卡片的纯数据模型、卡片数据读取辅助与常量（不依赖 Qt）。
 
-B1 把卡片数据、通道角色、工作值与尺寸常量从控件模块 ``power_card`` 迁到这里；A5 先
-迁出编辑会话需要的通道数值范围，解除 Quick 电源编辑会话对控件模块的依赖。卡面输入框
-的显示上下界只约束控件能填到哪里，正式校验的合法范围仍在 domain。
+本模块只保留共享的卡片数据、通道角色、工作值范围与尺寸常量；旧 Widgets 卡片控件
+已在 PG-05 H9b 退役，这里不再承担任何控件再导出。卡面输入框的显示上下界只约束控件
+能填到哪里，正式校验的合法范围仍在 domain。
 
 本模块登记在 ``tests/test_presentation_boundaries.py`` 的 Qt-free 表现层模块表里，
-因此只允许纯 Python：不导入 ``PySide6``，也不导入任何控件/页面模块。``POWER_CARD_SIZE``
-是 ``QSize`` 实例，继续留在 ``power_card.py``，不随尺寸常量迁入这里。
+因此只允许纯 Python：不导入 ``PySide6``，也不导入任何控件/页面模块。
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Mapping
 
 from application.dto.amplifier_inputs import (
     DEFAULT_POWER_ON_DELAY_S,
@@ -24,15 +23,22 @@ __all__ = [
     "CHANNEL_MODE_LABELS",
     "CHANNEL_MODES",
     "CHANNEL_NAMES",
+    "POWER_CARD_COLUMNS",
+    "POWER_CARD_GAP",
     "POWER_CARD_HEIGHT",
+    "POWER_CARD_MORPH_MS",
     "POWER_CARD_RADIUS",
     "POWER_CARD_WIDTH",
+    "POWER_INTRO_FADE_MS",
+    "POWER_WALL_SHADOW_PAD",
+    "POWER_WALL_SIDE_MARGIN",
     "PROTECTION_KINDS",
     "PowerChannelData",
     "PowerSupplyCardData",
     "VALUE_DECIMALS",
     "VALUE_KINDS",
     "VALUE_LIMITS",
+    "power_card_data",
 ]
 
 #: 卡面数值框的显示上下界：只约束输入框能填到哪里，正式校验的合法范围在 domain。
@@ -61,6 +67,15 @@ POWER_CARD_HEIGHT = 186
 
 #: 卡片圆角：比通用卡片（``theme.CARD_RADIUS`` = 8）更大，440 宽的卡面才看得出轮廓。
 POWER_CARD_RADIUS = 12.0
+
+#: 卡片墙与展开动画共用的版面常量（QML 视图按同一组数值排布与缩放）。
+POWER_CARD_GAP = 22.0
+POWER_CARD_COLUMNS = 3
+POWER_WALL_SIDE_MARGIN = 16.0
+POWER_WALL_SHADOW_PAD = 8.0
+#: 排布 → 电源配置的卡片展开与标题/导航淡入时长（毫秒）。
+POWER_CARD_MORPH_MS = 520
+POWER_INTRO_FADE_MS = 180
 
 #: 两个工作值的字段名，顺序与卡面 ``VS`` / ``IS`` 的左右顺序一致。
 VALUE_KINDS = ("voltage", "current")
@@ -108,8 +123,8 @@ class PowerChannelData:
     电流设定，单位分别是 V、A。保护阈值不再出现在卡面上，只保留“是否启用电压/
     电流保护”两个状态，阈值仍由配置读取按工作值的 110% 推导。``efficiency_calibration_enabled``
     是卡面 ``Cal.`` 开关的效率计算标记，与通道开关无关，两个通道可以同时为真。
-    数据类只做“有限且非负”的显示校验，0–50 V / 0–10 A 的输入上下界由卡面输入控件
-    （:class:`CardValueField`）约束，不在数据快照里夹值。
+    数据类只做“有限且非负”的显示校验，0–50 V / 0–10 A 的输入上下界由卡面输入
+    控件约束，不在数据快照里夹值。
     """
 
     channel: str
@@ -384,3 +399,63 @@ class PowerSupplyCardData:
                 for item in self.channels
             ),
         )
+
+
+def _number(value: Any, default: float = 0.0) -> float:
+    """卡片显示的数值：只接受非 bool 的有限非负数，其余显示为缺省值。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    number = float(value)
+    if not math.isfinite(number) or number < 0.0:
+        return default
+    return number
+
+
+def _channel_data(name: str, entry: Mapping[str, Any]) -> PowerChannelData:
+    channels = entry.get("channels")
+    channels = channels if isinstance(channels, Mapping) else {}
+    channel = channels.get(name)
+    channel = channel if isinstance(channel, Mapping) else {}
+    voltage = channel.get("voltage")
+    voltage = voltage if isinstance(voltage, Mapping) else {}
+    current = channel.get("current")
+    current = current if isinstance(current, Mapping) else {}
+    raw_delay = channel.get("power_on_delay_s")
+    delay = (
+        DEFAULT_POWER_ON_DELAY_S
+        if raw_delay is None
+        else _number(raw_delay, DEFAULT_POWER_ON_DELAY_S)
+    )
+    return PowerChannelData(
+        channel=name,
+        # 两个通道始终保留；角色由页面按上电计划回填，缺省是 OFF。
+        mode="off",
+        voltage_set=_number(voltage.get("value")),
+        current_set=_number(current.get("value")),
+        # 卡面只保留“是否启用保护”；阈值仍由配置读取按 110% 推导，不在这里显示。
+        voltage_protection_enabled=voltage.get("protection_enabled") is True,
+        current_protection_enabled=current.get("protection_enabled") is True,
+        power_delay_s=delay,
+    )
+
+
+def power_card_data(
+    entry: Mapping[str, Any], supply_id: str
+) -> PowerSupplyCardData:
+    """把一条电源配置读成通道卡片数据；缺字段按 0 与未勾选保护显示。
+
+    两个通道都会出现在卡面上（配置里没有的通道显示 0），通道是否可编辑由计划
+    状态统一决定，不从配置里的键是否存在推导。
+    """
+    label = entry.get("label")
+    code = label.strip() if isinstance(label, str) and label.strip() else supply_id
+    model = entry.get("model")
+    full_code = entry.get("full_code")
+    device_key = entry.get("device_key")
+    return PowerSupplyCardData(
+        code=code,
+        model=model if isinstance(model, str) else None,
+        full_code=full_code if isinstance(full_code, str) else None,
+        device_key=device_key if isinstance(device_key, str) else None,
+        channels=tuple(_channel_data(name, entry) for name in CHANNEL_NAMES),
+    )

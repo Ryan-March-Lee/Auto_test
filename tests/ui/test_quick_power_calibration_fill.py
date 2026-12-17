@@ -1,6 +1,6 @@
 """QML 电源卡片 ``Cal.`` 标记的像素回归：激活态必须真的填上通道强调色。
 
-历史缺陷：``PowerSupplyCard.qml`` 的 ``mixColor()`` 按分量混合，但填充两端写成了
+历史缺陷：``PowerCard.qml`` 的 ``mixColor()`` 按分量混合，但填充两端写成了
 字符串字面量 ``"#FFFFFF"`` / ``"#000000"``。JS 里取不到 ``.r/.g/.b`` 分量，
 ``Qt.rgba(NaN, …)`` 得到透明黑——标记后填充与描边一起消失，只剩浅色辉光，
 QML 的 ``Cal.`` 看起来比 Widgets 明显偏淡。这里渲染两张卡并按卡片几何取样，
@@ -18,7 +18,7 @@ from PySide6.QtGui import QImage
 from PySide6.QtQuickWidgets import QQuickWidget
 from PySide6.QtWidgets import QApplication
 
-from presentation.qt.power_card import POWER_CARD_WIDTH
+from presentation.qt.power_card_model import POWER_CARD_WIDTH
 from presentation.qt.power_card_paint import power_card_layout
 from presentation.qt.quick.host import QuickHost
 from presentation.qt.quick.theme import quick_theme
@@ -97,7 +97,7 @@ class QuickCalibrationFillTests(unittest.TestCase):
         host = QuickHost()
         self.addCleanup(destroy_widgets, host)
         host.resize(POWER_CARD_WIDTH, 186)
-        host.load_component("PowerSupplyCard.qml", {
+        host.load_component("PowerCard.qml", {
             "theme": self.theme,
             "form": _Form(),
             "supply": "DP8B1519",

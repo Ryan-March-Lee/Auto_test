@@ -1024,9 +1024,9 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
 
     def test_finalize_run_is_blocked_when_no_device_is_bound(self):
         """没有任何已应用设备时电源分配无法成立，电源页必须明确拒绝。"""
-        from presentation.qt.power_configuration_page import PowerConfigurationPage
+        from presentation.qt.power_configuration_host import PowerConfigurationHost
 
-        page = PowerConfigurationPage({})
+        page = PowerConfigurationHost({})
         failures = []
         page.validation_failed.connect(failures.append)
 
@@ -1038,9 +1038,9 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
 
     def test_validate_no_longer_blocks_duplicate_power_channel_roles(self):
         """步骤 5/11：角色重复不再是否决条件，电源表单也不再提供角色控件。"""
-        from presentation.qt.power_configuration_page import PowerConfigurationPage
+        from presentation.qt.power_configuration_host import PowerConfigurationHost
 
-        page = PowerConfigurationPage(
+        page = PowerConfigurationHost(
             {
                 "instruments": {
                     "power_supplies": {
@@ -1090,10 +1090,10 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
 
     def test_apply_config_reflects_a_frozen_run_on_the_widgets(self):
         from presentation.qt.test_configuration_page import TestConfigurationPage
-        from presentation.qt.power_configuration_page import PowerConfigurationPage
+        from presentation.qt.power_configuration_host import PowerConfigurationHost
 
         page = TestConfigurationPage({})
-        power = PowerConfigurationPage({})
+        power = PowerConfigurationHost({})
         frozen = _fully_valid_gui_config()
         frozen["test_frequencies"] = [2.4, 2.6]
         frozen["driver_mode"] = {"enabled": False}
@@ -1136,13 +1136,13 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
 
     def test_config_page_does_not_keep_channel_roles_from_the_configuration(self):
         from presentation.qt.test_configuration_page import TestConfigurationPage
-        from presentation.qt.power_configuration_page import PowerConfigurationPage
+        from presentation.qt.power_configuration_host import PowerConfigurationHost
 
         config = _fully_valid_gui_config()
         config["instruments"]["power_supplies"]["DP8B1519"]["channels"]["CH1"]["role"] = "drain"
         config["instruments"]["power_supplies"]["DP8B1519"]["channels"]["CH2"]["role"] = "gate"
         page = TestConfigurationPage({})
-        power = PowerConfigurationPage({})
+        power = PowerConfigurationHost({})
         page.apply_config(config)
         power.apply_config(config)
 
@@ -1158,10 +1158,10 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
 
     def test_apply_config_clears_previous_values(self):
         from presentation.qt.test_configuration_page import TestConfigurationPage
-        from presentation.qt.power_configuration_page import PowerConfigurationPage
+        from presentation.qt.power_configuration_host import PowerConfigurationHost
 
         page = TestConfigurationPage({})
-        power = PowerConfigurationPage({})
+        power = PowerConfigurationHost({})
         page.apply_config(_fully_valid_gui_config())
         power.apply_config(_fully_valid_gui_config())
         # 先确认配置 A 确实写入了非基线值，避免测试空转。
@@ -1196,7 +1196,7 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
 
     def test_apply_config_projects_all_supported_fields(self):
         from presentation.qt.test_configuration_page import TestConfigurationPage
-        from presentation.qt.power_configuration_page import PowerConfigurationPage
+        from presentation.qt.power_configuration_host import PowerConfigurationHost
 
         frozen = {
             "test_frequencies": [2.4, 2.6],
@@ -1278,7 +1278,7 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
         }
 
         page = TestConfigurationPage({})
-        power = PowerConfigurationPage({})
+        power = PowerConfigurationHost({})
         page.apply_config(frozen)
         power.apply_config(frozen)
 
@@ -1331,13 +1331,13 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
 
     def test_apply_config_matches_a_freshly_built_page(self):
         from presentation.qt.test_configuration_page import TestConfigurationPage
-        from presentation.qt.power_configuration_page import PowerConfigurationPage
+        from presentation.qt.power_configuration_host import PowerConfigurationHost
 
         partial = {"test_frequencies": [9.0], "driver_mode": {"enabled": False}}
         rebuilt = TestConfigurationPage(partial)
-        rebuilt_power = PowerConfigurationPage(partial)
+        rebuilt_power = PowerConfigurationHost(partial)
         page = TestConfigurationPage({})
-        power = PowerConfigurationPage({})
+        power = PowerConfigurationHost({})
         page.apply_config(_fully_valid_gui_config())
         power.apply_config(_fully_valid_gui_config())
         page.apply_config(partial)
@@ -1372,10 +1372,10 @@ class ConfigurationPageRunEntryTests(unittest.TestCase):
 
     def test_apply_config_uses_defaults_for_invalid_field_types(self):
         from presentation.qt.test_configuration_page import TestConfigurationPage
-        from presentation.qt.power_configuration_page import PowerConfigurationPage
+        from presentation.qt.power_configuration_host import PowerConfigurationHost
 
         page = TestConfigurationPage({})
-        power = PowerConfigurationPage({})
+        power = PowerConfigurationHost({})
         payload = {
             "test_frequencies": ["invalid"],
             "driver_mode": {"enabled": "false"},

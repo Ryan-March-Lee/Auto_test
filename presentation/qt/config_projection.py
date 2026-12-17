@@ -13,8 +13,8 @@
 - 投影只认识配置编写文档的字段名，不读取旧字段别名，也不做旧格式推断；旧 `power_supply_assignment.*.supplies` / `power_supply_count` 不再参与投影（器件电源由计划路由决定），只有通道工作值与漏极仍从这里回填；
 - ``instruments`` 不由控件编辑（仪器连接只来自设备发现结果），因此投影只携带它，
   不把它写到控件上；
-- 上电计划与漏极属于电源表单组件：投影只重置它们，实际回填由
-  ``PowerFormSection.apply_power_plan_config`` 按同一份文档完成；计划路由就是“哪个电源的
+- 上电计划与漏极属于电源计划状态：投影只重置它们，实际回填由
+  ``PowerFormState.apply_power_plan_config`` 按同一份文档完成；计划路由就是“哪个电源的
   哪个通道给哪个器件上电”的唯一来源；
 - 电源候选（计划列表的可选项）由页面按设备绑定与电源声明的通道生成，投影不挑选电源、
   不补默认值；引用了未绑定电源的路由保留在计划里，由正式校验报告；
@@ -78,7 +78,7 @@ DEFAULT_DRIVER_GAIN_ESTIMATE = ""
 DEFAULT_DRIVER_MAX_INPUT_POWER = ""
 DEFAULT_MAX_INPUT_POWER = 33.5
 # 电源通道的空配置基线：重置时把工作值/保护值填成它，卡片输入框也把非法或缺失的字段
-# 显示成它（见 :func:`presentation.qt.power_card.PowerSupplyCard.set_data`），因此“没写
+# 显示成它（见 :mod:`presentation.qt.power_card_model` 的卡片数据规范化），因此“没写
 # 这个字段”与“字段类型不对”在页面上是同一个显示值，规则只有一处。
 DEFAULT_POWER_CHANNEL_VALUE = 0.0
 

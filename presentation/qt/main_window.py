@@ -30,7 +30,7 @@ from presentation.qt.configuration_session import ConfigurationSession
 from presentation.qt.connection_dialog import ConnectionDialog
 from presentation.qt.connection_worker_binding import ConnectionWorkerBinding
 from presentation.qt.discovery_host import DiscoveryHost
-from presentation.qt.power_configuration_page import PowerConfigurationPage
+from presentation.qt.power_configuration_host import PowerConfigurationHost
 from presentation.qt.rack_overview_host import RackOverviewHost
 from presentation.qt.run_flow_state import RunFlowState
 from presentation.qt.measurement_stage import MEASUREMENT_STAGES
@@ -250,8 +250,6 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         self.power_page.back_requested.connect(self._return_to_rack_page)
         self.power_page.next_requested.connect(self._open_workspace_configuration)
         self.view_stack.insertWidget(3, self.power_page)
-        if self._quick_wizard_views:
-            self.power_page.use_quick_form()
         if self.quick_configuration_wizard:
             self.test_config_page.use_quick_form()
             self.view_stack.currentChanged.connect(self._cancel_scan_when_leaving_discovery)
@@ -284,8 +282,6 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         self.rack_page.refresh()
         if read_only_reason:
             self.add_log_message(f"配置只读: {read_only_reason}")
-        # 正常流程会经过仪器排布；每次从欢迎页进入都保证电源页“上一步”可用。
-        self.power_page.back_btn.setVisible(True)
         self._clear_loaded_rack_layout()
         self.workspace_binding.start_session(driver_enabled)
         self.tab_widget.setCurrentIndex(0)
@@ -514,7 +510,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         电源配置是排布页之后的整屏步骤，不再登记进工作区标签栏；它和测试配置页仍由
         同一个 :class:`ConfigurationEditor` 装配成一份共享草稿。
         """
-        page = PowerConfigurationPage(self.config, self)
+        page = PowerConfigurationHost(self.config, self)
         self.power_page = page
         page.bind_controller(self.measurement_controller)
         self.coordinator.bind_power_page(page)

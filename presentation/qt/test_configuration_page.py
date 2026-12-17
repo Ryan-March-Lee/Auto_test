@@ -1,11 +1,11 @@
 """测试配置页面及其控件联动（``TestConfigurationPage``）。
 
 模块与页面类都使用领域名称“test configuration”，与
-:mod:`presentation.qt.power_configuration_page` 的“power configuration”成对命名。
+:mod:`presentation.qt.power_configuration_host` 的“power configuration”成对命名。
 
 页面拥有配置控件，窗口只通过信号协调保存和连接。该模块只负责控件组合、用户意图
 转发和派生界面状态（驱动模式）；电源参数、通道上电计划与漏极已移入
-:mod:`presentation.qt.power_configuration_page`，本页不再创建或重建电源控件，也不再
+:mod:`presentation.qt.power_configuration_host`，本页不再创建或重建电源控件，也不再
 读取计划候选。把冻结配置投影到控件的规则在
 :mod:`presentation.qt.config_projection`，读取控件值组装配置的规则在
 :mod:`presentation.qt.config_form_state`。控件读写统一经

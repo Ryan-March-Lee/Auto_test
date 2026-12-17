@@ -67,9 +67,13 @@ class StageFourDisplayAcceptanceTests(unittest.TestCase):
             and window.rack_page.state["ready"]
         )
         window.rack_page.request_next()
-        self.wait_until(lambda: window.view_stack.currentWidget() is window.power_page)
+        self.wait_until(
+            lambda: window.view_stack.currentWidget() is window.power_page
+            and window.power_page.findChild(QuickHost).status() == QuickHost.Status.Ready
+        )
         self.assertIs(window.view_stack.currentWidget(), window.power_page)
-        window.power_page.next_btn.click()
+        window.power_page.finish_card_morph()
+        window.power_page.request("next")
         self.app.processEvents()
         test_page = window.test_config_page
         self.assertIs(window.tab_widget.currentWidget(), test_page)

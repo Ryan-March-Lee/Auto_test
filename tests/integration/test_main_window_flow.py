@@ -179,6 +179,21 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.addCleanup(_destroy_window, window)
         return window
 
+    def _power_host(self, window):
+        from presentation.qt.quick.host import QuickHost
+
+        host = window.power_page.findChild(QuickHost)
+        self.assertIsNotNone(host)
+        self.assertEqual(host.status(), QuickHost.Status.Ready, host.errors())
+        return host
+
+    def _power_notice(self, window):
+        return quick_control(self._power_host(window), "powerReadOnlyNotice")
+
+    def _power_request(self, window, action):
+        window.power_page.request(action)
+        self.app.processEvents()
+
     def _release_test_ports(self, coordinator):
         """用例结束后的模拟现场确认：只修改测试端口，不绕过生产清理入口。"""
         for port in tuple(coordinator._unreleased_ports):
@@ -342,7 +357,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.app.processEvents()
 
         self.assertIs(window.view_stack.currentWidget(), window.workspace_page)
-        self.assertFalse(window.power_page.back_btn.isHidden())
+        self.assertTrue(window.power_page.state["back"])
         self.assertEqual(window.power_page.rack_slots(), {"DP8B1519": 4})
         self.assertEqual(window.rack_page.slot_assignments(), {"DP8B1519": 4})
         self.assertTrue(window.rack_page.state["ready"])
@@ -352,7 +367,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.app.processEvents()
         self.assertIs(window.view_stack.currentWidget(), window.power_page)
 
-        window.power_page.back_btn.click()
+        self._power_request(window, "back")
         self.app.processEvents()
         self.assertIs(window.view_stack.currentWidget(), window.rack_page)
         self.assertEqual(window.rack_page.slot_assignments(), {"DP8B1519": 4})
@@ -378,7 +393,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
 
         self.assertEqual(window.power_page.rack_slots(), {"DP8B1519": 0})
         self.assertEqual(window.rack_page.slot_assignments(), {"DP8B1519": 0})
-        self.assertFalse(window.power_page.back_btn.isHidden())
+        self.assertTrue(window.power_page.state["back"])
 
     def test_forward_from_instrument_setup_keeps_the_loaded_power_values(self):
         """加载后回到仪表配置页重新扫描：继续前进不能把已加载的电源参数重置。"""
@@ -398,7 +413,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
 
         # 按真实向导退到仪表配置页：测试配置 → 电源配置 → 仪器排布 → 仪表配置。
         window.test_config_page.previous_step_btn.click()
-        window.power_page.back_btn.click()
+        self._power_request(window, "back")
         window.rack_page.request_back()
         self.app.processEvents()
         self.assertIs(window.view_stack.currentWidget(), window.connection_page)
@@ -630,10 +645,10 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertIn("重新创建", window.test_config_page.read_only_reason)
         self.assertIn("重新创建", window.power_page.read_only_reason)
         self.assertFalse(window.test_config_page.read_only_notice.isHidden())
-        self.assertFalse(window.power_page.read_only_notice.isHidden())
+        self.assertTrue(self._power_notice(window).property("visible"))
         self.assertFalse(window.test_config_page.save_config_btn.isEnabled())
         self.assertFalse(window.test_config_page.finalize_run_btn.isEnabled())
-        self.assertFalse(window.power_page.power_section.isEnabled())
+        self.assertFalse(window.power_page.state["editable"])
         self.assertTrue(window.test_config_page.previous_step_btn.isEnabled())
         # 配置页被登记成协调器的窄接口，而不是控件宿主。
         self.assertIs(window.coordinator.test_config_page, window.test_config_page)
@@ -914,7 +929,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertTrue(window.power_page.intro_visible())
 
         # 电源配置的下一步才进入工作区的“测试配置”标签页。
-        window.power_page.next_btn.click()
+        self._power_request(window, "next")
         self.assertIs(window.view_stack.currentWidget(), window.workspace_page)
         self.assertIs(window.tab_widget.currentWidget(), window.test_config_page)
 
@@ -1088,26 +1103,30 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
             window.power_page.card_morph_running(),
             "电源配置页应接手并播放卡片展开过渡",
         )
-        item = window.power_page._card_morph.items()[0]
+        starts = self._power_host(window).rootObject().property("morphRequest")["starts"]
+        start = starts["DP8B1519"]
         self.assertEqual(
-            item.start.topLeft(),
-            window.power_page.mapFromGlobal(power_tile_rect.topLeft()),
+            (round(start["x"]), round(start["y"])),
+            (
+                window.power_page.mapFromGlobal(power_tile_rect.topLeft()).x(),
+                window.power_page.mapFromGlobal(power_tile_rect.topLeft()).y(),
+            ),
         )
         self.assertEqual(
-            (item.start.width(), item.start.height()),
+            (round(start["width"]), round(start["height"])),
             (power_tile_rect.width(), power_tile_rect.height()),
         )
         window.power_page.finish_card_morph()
 
     def test_first_entry_to_the_power_step_starts_from_default_channels(self):
         """上次保存的电源配置不再带入页面：首次进入全是 OFF / 0 / 2s。"""
-        from presentation.qt.power_card import DEFAULT_POWER_ON_DELAY_S
+        from application.dto.amplifier_inputs import DEFAULT_POWER_ON_DELAY_S
 
         self._silence_dialogs()
         window = self._window()
         window._enter_test_mode(False)
         self.assertEqual(
-            window.power_page.card_wall.supply_card("DP8B1519").channel_mode("CH1"),
+            window.power_page.devices["DP8B1519"]["channels"]["CH1"]["mode"],
             "dut",
             "用例前提：保存的配置里 CH1/CH2 都是 DUT",
         )
@@ -1115,25 +1134,20 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         window._open_test_configuration_page()
         window.power_page.finish_card_morph()
 
-        card = window.power_page.card_wall.supply_card("DP8B1519")
-        self.assertIsNotNone(card)
+        self.assertIn("DP8B1519", list(window.power_page.devices))
+        fields = window.power_page.power_config_widgets["DP8B1519"]["channels"]
         for channel in ("CH1", "CH2"):
             with self.subTest(channel=channel):
-                self.assertEqual(card.channel_mode(channel), "off")
                 self.assertEqual(
-                    card.value_field(channel, "voltage").value(), 0.0
+                    window.power_page.devices["DP8B1519"]["channels"][channel]["mode"],
+                    "off",
                 )
-                self.assertEqual(
-                    card.value_field(channel, "current").value(), 0.0
-                )
-                self.assertFalse(
-                    card.protection_check(channel, "voltage").isChecked()
-                )
-                self.assertFalse(
-                    card.protection_check(channel, "current").isChecked()
-                )
+                self.assertEqual(fields[channel]["voltage"].value(), 0.0)
+                self.assertEqual(fields[channel]["current"].value(), 0.0)
+                self.assertFalse(fields[channel]["voltage_protection_enabled"].isChecked())
+                self.assertFalse(fields[channel]["current_protection_enabled"].isChecked())
                 self.assertAlmostEqual(
-                    card.channel_power_delay(channel),
+                    fields[channel]["power_on_delay"].value(),
                     DEFAULT_POWER_ON_DELAY_S,
                 )
         self.assertEqual(window.power_page.read_drain_channels(), [])
@@ -2199,7 +2213,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         self.assertIs(window.view_stack.currentWidget(), window.power_page)
         window.power_page.finish_card_morph()
         power_before_step_away = copy.deepcopy(window.power_page.build_config())
-        window.power_page.next_btn.click()
+        self._power_request(window, "next")
         self.assertIs(window.view_stack.currentWidget(), window.workspace_page)
         window.test_config_page.freq_start.setValue(12.5)
 
@@ -2216,7 +2230,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
             "返回电源配置页不能重置已经填好的电源参数",
         )
 
-        window.power_page.next_btn.click()
+        self._power_request(window, "next")
 
         self.assertIs(window.view_stack.currentWidget(), window.workspace_page)
         self.assertIs(window.tab_widget.currentWidget(), window.test_config_page)
@@ -2868,7 +2882,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         channel["voltage"].setValue(7.5)
         self.assertTrue(window.configuration_editor.is_dirty())
 
-        window.power_page.next_btn.click()
+        self._power_request(window, "next")
         self.app.processEvents()
         self.assertIs(window.view_stack.currentWidget(), window.workspace_page)
         self.assertEqual(
@@ -2934,7 +2948,7 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         )
 
         self.assertEqual(
-            [cell.supply_id for cell in window.power_page.card_wall.cards()],
+            list(window.power_page.supplies),
             expected,
         )
 

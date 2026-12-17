@@ -1,8 +1,8 @@
 """电源计划与漏极状态的直接用例（不构造页面或 QWidget 容器）。
 
-``PowerPlanState``、``PowerFormState`` 与漏极路由已从 ``config_power_section`` 迁到
+``PowerPlanState``、``PowerFormState`` 与漏极路由集中在
 :mod:`presentation.qt.power_form_state`。这里直接覆盖计划回填、成员/顺序、设备重绑后
-保留未提交编辑、漏极多选，以及独立编辑会话不再经由 QWidget 模块取得这些状态。
+保留未提交编辑、漏极多选，以及独立编辑会话不再经由控件模块取得这些状态。
 """
 
 import ast
@@ -26,8 +26,8 @@ QUICK_EDITOR = QT_ROOT / "quick" / "power_edit_session.py"
 STATE_MODULE = "presentation.qt.power_form_state"
 QUICK_EDITOR_MODULE = "presentation.qt.quick.power_edit_session"
 WIDGET_MODULES = {
-    "presentation.qt.config_power_section",
-    "presentation.qt.power_card",
+    "presentation.qt.power_configuration_host",
+    "presentation.qt.power_card_paint",
 }
 
 SUPPLIES = ("DP8B1519", "DP8B0885", "DP8B0950")

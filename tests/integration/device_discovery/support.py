@@ -28,7 +28,7 @@ from presentation.qt.test_configuration_page import TestConfigurationPage
 from presentation.qt.configuration_session import ConfigurationSession
 from presentation.qt.discovery_host import DiscoveryHost
 from presentation.qt.discovery_flow import DiscoveryPhase
-from presentation.qt.power_configuration_page import PowerConfigurationPage
+from presentation.qt.power_configuration_host import PowerConfigurationHost
 from presentation.qt.quick.discovery_session import DiscoverySession
 
 
@@ -342,7 +342,7 @@ class DiscoveryHostTestCase(unittest.TestCase):
     def make_page(self, config=None):
         config = config if config is not None else {"test_frequencies": [1.0], "instruments": {"power_supplies": {}}}
         page = TestConfigurationPage(config)
-        power_page = PowerConfigurationPage(config)
+        power_page = PowerConfigurationHost(config)
         page.device_selection_finished.connect(
             lambda _result, _message: power_page.apply_device_bindings(page.device_bindings)
         )

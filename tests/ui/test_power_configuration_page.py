@@ -1,21 +1,26 @@
-"""步骤 12：独立电源配置页的纯 UI 测试。
+"""H9b：电源配置 QML 宿主与共享编辑会话的纯 UI 测试。
 
-覆盖独立创建、驱动模式派生、通道参数/保护开关/上电计划/漏极回填、片段提交与
-校验消息。页面只消费配置文档与设备绑定，不启动完整测试配置页或真实后端。
+旧 Widgets 电源配置页、通道卡片控件与形变覆盖层已退役。宿主把共享的
+``PowerConfigurationForm`` / ``PowerCard`` 挂进混合窗口，配置编辑、设备重绑、
+计划回填、只读状态与卡片编辑全部走共享 ``PowerEditSession`` / ``PowerFormState`` /
+``ConfigurationFormAdapter``。这里覆盖这些行为以及卡片展开过渡。
 """
 
 import os
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
-from PySide6.QtCore import QEvent, QPoint, QRect, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from presentation.qt.config_projection import ConfigBackfillError
-from presentation.qt.power_card import CHANNEL_NAMES, DEFAULT_POWER_ON_DELAY_S
-from presentation.qt.power_configuration_page import PowerConfigurationPage
+from presentation.qt.power_card_model import CHANNEL_NAMES
+from presentation.qt.power_configuration_host import PowerConfigurationHost
+from presentation.qt.quick.host import QuickHost
+from tests.support.quick_controls import click_quick_control, quick_control
 
 
 def power_supply_bindings(*supply_ids):
@@ -42,7 +47,7 @@ def plan(*routes, delay=0.0):
 
 
 def valid_config():
-    """一份可被正式校验接受的编辑文档，用于验证页面的错误通道。"""
+    """一份可被正式校验接受的编辑文档，用于验证宿主的错误通道。"""
     return {
         "test_frequencies": [1.0],
         "signal_source": {"start_power": -10.0, "stop_power": 0.0, "step": 1.0},
@@ -110,152 +115,173 @@ def valid_config():
     }
 
 
-class PowerConfigurationPageTests(unittest.TestCase):
+class PowerConfigurationHostTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def make_page(self, **extra):
-        config = valid_config()
-        config.update(extra)
-        page = PowerConfigurationPage(config)
+    def make_page(self, config=None, **extra):
+        document = valid_config() if config is None else config
+        document = dict(document)
+        document.update(extra)
+        page = PowerConfigurationHost(document)
         page.resize(1100, 900)
         page.show()
-        self.app.processEvents()
+        for _ in range(5):
+            self.app.processEvents()
         self.addCleanup(self._destroy_page, page)
         return page
 
     def _destroy_page(self, page) -> None:
-        page.close()
-        page.deleteLater()
+        from tests.support.qt_cleanup import destroy_widgets
+
+        destroy_widgets(page)
         self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+        self.app.processEvents()
 
-    # ---- 独立创建与绑定状态 ------------------------------------------------
+    def _quick_host(self, page) -> QuickHost:
+        host = page.findChild(QuickHost)
+        self.assertIsNotNone(host)
+        self.assertEqual(host.status(), QuickHost.Status.Ready, host.errors())
+        return host
 
-    def test_the_page_is_created_without_the_parameter_page(self):
+    def _devices(self, page):
+        return page.devices
+
+    def _channel(self, page, channel="CH1", supply="DP8B1519"):
+        return page.power_config_widgets[supply]["channels"][channel]
+
+    def _type_into(self, page, name, text):
+        from PySide6.QtCore import Qt
+
+        host = self._quick_host(page)
+        field = quick_control(host, name)
+        host.setFocus()
+        field.forceActiveFocus()
+        # 用 Ctrl+A 选中后输入，确保原值被替换。
+        QTest.keyClick(host, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+        if text:
+            QTest.keyClicks(host, text)
+        else:
+            QTest.keyClick(host, Qt.Key.Key_Backspace)
+        self.app.processEvents()
+        self.assertEqual(field.property("text"), text)
+        return field
+
+    # ---- 宿主与共享视图 -----------------------------------------------------
+
+    def test_host_embeds_the_shared_quick_form_and_shows_cards(self):
         page = self.make_page()
-
-        self.assertIsInstance(page, PowerConfigurationPage)
-        self.assertIsNotNone(page.power_section)
+        self.assertIsInstance(page, PowerConfigurationHost)
+        host = self._quick_host(page)
+        root = host.rootObject()
+        self.assertIsNotNone(root)
+        self.assertEqual(quick_control(host, "powerTitle").property("text"), "电源配置")
+        self.assertIsNotNone(quick_control(host, "powerCard_DP8B1519"))
+        self.assertEqual(list(page.supplies), ["DP8B1519"])
         self.assertFalse(hasattr(page, "power_tabs"), "电源详细配置标签页已删除")
-        self.assertEqual(
-            [cell.supply_id for cell in page.card_wall.cards()], ["DP8B1519"]
-        )
+        self.assertFalse(hasattr(page, "power_section"))
+        self.assertFalse(hasattr(page, "card_wall"))
 
-    def test_the_card_view_is_the_main_area_and_has_no_form_below_it(self):
-        """页面以通道卡片为主：卡片下方不再有「效率测量」表单。"""
+    def test_card_view_is_the_main_area_and_has_no_form_below_it(self):
         page = self.make_page()
-
-        self.assertIsNotNone(page.card_wall)
-        self.assertEqual(
-            [cell.supply_id for cell in page.card_wall.cards()], ["DP8B1519"]
-        )
-        self.assertFalse(page.power_section.isVisibleTo(page))
+        host = self._quick_host(page)
+        self.assertIsNotNone(quick_control(host, "powerScrollView"))
+        self.assertIsNotNone(quick_control(host, "powerActions"))
         self.assertFalse(hasattr(page, "drain_channel_combo"))
         self.assertFalse(hasattr(page, "drain_channel_group"))
 
-    def test_the_page_has_a_centered_power_configuration_title(self):
-        """整屏步骤页：顶部是“电源配置”大标题，不是标签页。"""
+    def test_page_has_centered_power_configuration_title(self):
         page = self.make_page()
-
-        self.assertEqual(page.title_label.text(), "电源配置")
-        self.assertEqual(page.title_label.property("role"), "pageTitle")
+        host = self._quick_host(page)
+        title = quick_control(host, "powerTitle")
+        root = host.rootObject()
+        self.assertEqual(title.property("text"), "电源配置")
         self.assertAlmostEqual(
-            page.title_label.mapTo(page, QPoint(0, 0)).x()
-            + page.title_label.width() / 2.0,
-            page.rect().center().x(),
+            title.mapToScene(QPointF(0, 0)).x() + title.width() / 2.0,
+            root.width() / 2.0,
             delta=2.0,
             msg="标题在页面里水平居中",
         )
 
     def test_footer_buttons_emit_navigation_signals(self):
         page = self.make_page()
+        host = self._quick_host(page)
         events: list[str] = []
         page.back_requested.connect(lambda: events.append("back"))
         page.next_requested.connect(lambda: events.append("next"))
+        self.assertTrue(quick_control(host, "powerBack").property("visible"))
+        self.assertTrue(quick_control(host, "powerNext").property("enabled"))
 
-        QTest.mouseClick(page.back_btn, Qt.LeftButton)
-        QTest.mouseClick(page.next_btn, Qt.LeftButton)
+        click_quick_control(host, "powerBack")
+        click_quick_control(host, "powerNext")
+        self.app.processEvents()
 
         self.assertEqual(events, ["back", "next"])
 
     def test_card_morph_hides_then_reveals_the_title_and_form(self):
-        """卡片展开期间标题/表单/导航先藏起来，落位后再次出现。"""
         page = self.make_page()
-        start = QRect(40, 40, 170, 80)
+        host = self._quick_host(page)
+        root = host.rootObject()
+        start = page.mapToGlobal(QPoint(40, 40))
+        starts = {"DP8B1519": QRect(start.x(), start.y(), 170, 80)}
 
-        self.assertTrue(page.play_card_morph({"DP8B1519": start}))
+        self.assertTrue(page.play_card_morph(starts))
+        for _ in range(5):
+            self.app.processEvents()
         self.assertTrue(page.card_morph_running())
         self.assertFalse(page.intro_visible())
-        self.assertFalse(page.next_btn.isEnabled())
+        self.assertTrue(root.property("cardIntroActive"))
+        self.assertFalse(quick_control(host, "powerNext").property("enabled"))
 
         page.finish_card_morph()
+        self.app.processEvents()
 
         self.assertFalse(page.card_morph_running())
         self.assertTrue(page.intro_visible())
-        self.assertTrue(page.next_btn.isEnabled())
-        self.assertTrue(page.card_wall.paint_enabled())
-
-    def _card(self, page):
-        return page.card_wall.supply_card("DP8B1519")
-
-    def _channel_controls(self, page, channel: str = "CH1"):
-        return page.power_config_widgets["DP8B1519"]["channels"][channel]
+        self.assertFalse(root.property("cardIntroActive"))
+        self.assertTrue(root.property("introReady"))
+        self.assertEqual(quick_control(host, "powerTitle").property("opacity"), 1.0)
+        self.assertTrue(quick_control(host, "powerNext").property("enabled"))
 
     def test_channels_show_the_roles_saved_in_power_plans(self):
         page = self.make_page()
-        card = self._card(page)
-
+        host = self._quick_host(page)
+        devices = self._devices(page)
         for channel in CHANNEL_NAMES:
             with self.subTest(channel=channel):
-                self.assertEqual(card.channel_mode(channel), "dut")
-                self.assertTrue(card.channel_enabled(channel))
+                self.assertEqual(devices["DP8B1519"]["channels"][channel]["mode"], "dut")
+                self.assertTrue(devices["DP8B1519"]["channels"][channel]["enabled"])
                 self.assertTrue(
-                    card.value_field(channel, "voltage").isEnabled()
+                    quick_control(host, f"DP8B1519_{channel}_role").property("enabled")
                 )
                 self.assertTrue(
-                    card.protection_check(channel, "voltage").isEnabled()
+                    quick_control(host, f"DP8B1519_{channel}_voltageInput").property("enabled")
                 )
 
     def test_first_enter_ignores_saved_power_channels_and_plans(self):
         """每次选择测试模式后的第一次进入：角色/工作值/保护/间隔全回到初始值。"""
         config = valid_config()
-        channel = config["instruments"]["power_supplies"]["DP8B1519"][
-            "channels"
-        ]["CH1"]
+        channel = config["instruments"]["power_supplies"]["DP8B1519"]["channels"]["CH1"]
         channel["voltage"]["protection_enabled"] = True
         channel["current"]["protection_enabled"] = True
         channel["power_on_delay_s"] = 5.0
-        page = PowerConfigurationPage(config)
-        page.resize(1100, 900)
-        page.show()
-        self.app.processEvents()
-        self.addCleanup(self._destroy_page, page)
+        page = self.make_page(config)
 
         page.enter()
 
-        card = self._card(page)
-        for channel in CHANNEL_NAMES:
-            with self.subTest(channel=channel):
-                self.assertEqual(card.channel_mode(channel), "off")
-                self.assertFalse(card.channel_enabled(channel))
-                self.assertEqual(
-                    card.value_field(channel, "voltage").value(), 0.0
-                )
-                self.assertEqual(
-                    card.value_field(channel, "current").value(), 0.0
-                )
-                self.assertFalse(
-                    card.protection_check(channel, "voltage").isChecked()
-                )
-                self.assertFalse(
-                    card.protection_check(channel, "current").isChecked()
-                )
-                self.assertAlmostEqual(
-                    card.channel_power_delay(channel),
-                    DEFAULT_POWER_ON_DELAY_S,
-                    msg="未设置的通道间隔统一回到 2s",
-                )
+        devices = self._devices(page)
+        self.assertIn("DP8B1519", devices)
+        for name in CHANNEL_NAMES:
+            with self.subTest(channel=name):
+                self.assertEqual(devices["DP8B1519"]["channels"][name]["mode"], "off")
+                self.assertFalse(devices["DP8B1519"]["channels"][name]["enabled"])
+                fields = self._channel(page, name)
+                self.assertEqual(fields["voltage"].value(), 0.0)
+                self.assertEqual(fields["current"].value(), 0.0)
+                self.assertFalse(fields["voltage_protection_enabled"].isChecked())
+                self.assertFalse(fields["current_protection_enabled"].isChecked())
+                self.assertAlmostEqual(fields["power_on_delay"].value(), 2.0)
         self.assertEqual(page.read_drain_channels(), [])
         assignment = page.build_config()["power_supply_assignment"]
         for group in ("dut_amplifier", "driver_amplifier"):
@@ -265,50 +291,55 @@ class PowerConfigurationPageTests(unittest.TestCase):
                 )
 
     def test_returning_to_the_page_keeps_in_session_edits(self):
-        """本次会话内回排布页再进来：已填的角色/电压不被清空。"""
         page = self.make_page()
         page.enter()
-        card = self._card(page)
-        selector = card.channel_mode_selector("CH1")
-
-        QTest.mouseClick(selector, Qt.LeftButton, pos=selector.rect().center())
-        card.value_field("CH1", "voltage").setValue(3.3)
+        binding = page.binding
+        binding.role("DP8B1519", "CH1", "dut")
+        binding.edit("DP8B1519", "CH1", "voltage", "3.3")
 
         page.enter()
 
-        self.assertEqual(card.channel_mode("CH1"), "dut")
-        self.assertAlmostEqual(card.value_field("CH1", "voltage").value(), 3.3)
+        self.assertEqual(
+            self._devices(page)["DP8B1519"]["channels"]["CH1"]["mode"], "dut"
+        )
+        self.assertAlmostEqual(self._channel(page, "CH1")["voltage"].value(), 3.3)
 
     def test_selecting_the_test_mode_again_restarts_from_defaults(self):
-        """重新选择测试模式等于重新载入配置，下一次进入必须再清空。"""
         page = self.make_page()
         page.enter()
-        card = self._card(page)
-        selector = card.channel_mode_selector("CH1")
-        QTest.mouseClick(selector, Qt.LeftButton, pos=selector.rect().center())
-        self.assertEqual(card.channel_mode("CH1"), "dut")
+        page.binding.role("DP8B1519", "CH1", "dut")
+        self.assertEqual(
+            self._devices(page)["DP8B1519"]["channels"]["CH1"]["mode"], "dut"
+        )
 
         page.set_test_mode(True)
         page.enter()
 
-        self.assertEqual(card.channel_mode("CH1"), "off")
-        self.assertAlmostEqual(card.value_field("CH1", "voltage").value(), 0.0)
-        self.assertAlmostEqual(
-            card.channel_power_delay("CH1"), DEFAULT_POWER_ON_DELAY_S
+        self.assertEqual(
+            self._devices(page)["DP8B1519"]["channels"]["CH1"]["mode"], "off"
         )
+        self.assertEqual(self._channel(page, "CH1")["voltage"].value(), 0.0)
+        self.assertAlmostEqual(
+            self._channel(page, "CH1")["power_on_delay"].value(), 2.0
+        )
+
+    # ---- 卡片交互（QML） ----------------------------------------------------
 
     def test_clicking_the_reel_updates_both_plans_and_marks_dirty(self):
         page = self.make_page()
-        card = self._card(page)
+        host = self._quick_host(page)
         changes: list[bool] = []
         page.fragment_changed.connect(lambda: changes.append(True))
-        selector = card.channel_mode_selector("CH1")
-        self.assertEqual(card.channel_mode("CH1"), "dut")
+        self.assertEqual(
+            self._devices(page)["DP8B1519"]["channels"]["CH1"]["mode"], "dut"
+        )
 
-        # DUT → OFF：两份计划里都不再出现 CH1。
-        QTest.mouseClick(selector, Qt.LeftButton, pos=selector.rect().center())
+        click_quick_control(host, "DP8B1519_CH1_role")
+        self.app.processEvents()
 
-        self.assertEqual(card.channel_mode("CH1"), "off")
+        self.assertEqual(
+            self._devices(page)["DP8B1519"]["channels"]["CH1"]["mode"], "off"
+        )
         assignment = page.build_config()["power_supply_assignment"]
         for group in ("dut_amplifier", "driver_amplifier"):
             routes = {
@@ -321,40 +352,49 @@ class PowerConfigurationPageTests(unittest.TestCase):
 
     def test_reel_cycle_skips_driver_when_driver_mode_is_off(self):
         page = self.make_page()
-        card = self._card(page)
-        selector = card.channel_mode_selector("CH2")
+        host = self._quick_host(page)
+        name = "DP8B1519_CH2_role"
+        self.assertEqual(
+            self._devices(page)["DP8B1519"]["channels"]["CH2"]["mode"], "dut"
+        )
 
-        # 当前 DUT；Driver 不可用，循环只走 DUT → OFF → DUT。
-        QTest.mouseClick(selector, Qt.LeftButton, pos=selector.rect().center())
-        self.assertEqual(card.channel_mode("CH2"), "off")
-        QTest.mouseClick(selector, Qt.LeftButton, pos=selector.rect().center())
-        self.assertEqual(card.channel_mode("CH2"), "dut")
+        click_quick_control(host, name)
+        self.app.processEvents()
+        self.assertEqual(
+            self._devices(page)["DP8B1519"]["channels"]["CH2"]["mode"], "off"
+        )
+        click_quick_control(host, name)
+        self.app.processEvents()
+        self.assertEqual(
+            self._devices(page)["DP8B1519"]["channels"]["CH2"]["mode"], "dut"
+        )
 
     def test_selecting_driver_writes_the_driver_plan(self):
         config = valid_config()
         config["driver_mode"] = {"enabled": True}
         config["power_supply_assignment"]["dut_amplifier"]["power_plan"] = plan()
-        page = PowerConfigurationPage(config)
-        page.resize(1100, 900)
-        page.show()
+        page = self.make_page(config)
+        host = self._quick_host(page)
+        self.assertEqual(
+            self._devices(page)["DP8B1519"]["channels"]["CH1"]["mode"], "off"
+        )
+        name = "DP8B1519_CH1_role"
+
+        click_quick_control(host, name)
         self.app.processEvents()
-        self.addCleanup(self._destroy_page, page)
-        card = self._card(page)
-        selector = card.channel_mode_selector("CH1")
-        self.assertEqual(card.channel_mode("CH1"), "off")
+        self.assertEqual(
+            self._devices(page)["DP8B1519"]["channels"]["CH1"]["mode"], "dut"
+        )
+        click_quick_control(host, name)
+        self.app.processEvents()
 
-        # 点一下先到 DUT，再点一下才到 Driver（循环是 OFF → DUT → Driver）。
-        QTest.mouseClick(selector, Qt.LeftButton, pos=selector.rect().center())
-        self.assertEqual(card.channel_mode("CH1"), "dut")
-        QTest.mouseClick(selector, Qt.LeftButton, pos=selector.rect().center())
-
-        self.assertEqual(card.channel_mode("CH1"), "driver")
+        self.assertEqual(
+            self._devices(page)["DP8B1519"]["channels"]["CH1"]["mode"], "driver"
+        )
         assignment = page.build_config()["power_supply_assignment"]
         driver_routes = {
             (item["supply_id"], item["channel"])
-            for item in assignment["driver_amplifier"]["power_plan"][
-                "power_sequence"
-            ]
+            for item in assignment["driver_amplifier"]["power_plan"]["power_sequence"]
         }
         dut_routes = {
             (item["supply_id"], item["channel"])
@@ -365,24 +405,20 @@ class PowerConfigurationPageTests(unittest.TestCase):
 
     def test_cards_show_the_plan_order_and_default_delay(self):
         page = self.make_page()
-        card = self._card(page)
-
-        self.assertEqual(card.channel_power_order("CH1"), 1)
-        self.assertEqual(card.channel_power_order("CH2"), 2)
-        self.assertEqual(card.order_combo("CH1").count(), 2)
+        channel = self._devices(page)["DP8B1519"]["channels"]
+        self.assertEqual(channel["CH1"]["order"], 0)
+        self.assertEqual(channel["CH2"]["order"], 1)
+        self.assertEqual(channel["CH1"]["orders"], ["1", "2"])
         self.assertAlmostEqual(
-            card.channel_power_delay("CH1"),
-            DEFAULT_POWER_ON_DELAY_S,
-            msg="组默认间隔不再参与回落，未单独设置的通道统一 2s",
+            self._channel(page, "CH1")["power_on_delay"].value(), 2.0
         )
 
     def test_selecting_order_on_the_card_reorders_the_plan(self):
         page = self.make_page()
-        card = self._card(page)
         changes: list[bool] = []
         page.fragment_changed.connect(lambda: changes.append(True))
 
-        card.order_combo("CH1").setCurrentIndex(1)
+        page.binding.order("DP8B1519", "CH1", 1)
 
         plan_document = page.build_config()["power_supply_assignment"][
             "dut_amplifier"
@@ -394,16 +430,16 @@ class PowerConfigurationPageTests(unittest.TestCase):
             ],
             [("DP8B1519", "CH2"), ("DP8B1519", "CH1")],
         )
-        self.assertEqual(card.channel_power_order("CH1"), 2)
-        self.assertEqual(card.channel_power_order("CH2"), 1)
+        devices = self._devices(page)["DP8B1519"]["channels"]
+        self.assertEqual(devices["CH1"]["order"], 1)
+        self.assertEqual(devices["CH2"]["order"], 0)
         self.assertEqual(changes, [True])
         self.assertTrue(page.is_dirty())
 
     def test_moving_an_order_up_on_the_card_reorders_the_plan(self):
         page = self.make_page()
-        card = self._card(page)
 
-        card.order_combo("CH2").setCurrentIndex(0)
+        page.binding.order("DP8B1519", "CH2", 0)
 
         plan_document = page.build_config()["power_supply_assignment"][
             "dut_amplifier"
@@ -415,15 +451,16 @@ class PowerConfigurationPageTests(unittest.TestCase):
             ],
             [("DP8B1519", "CH2"), ("DP8B1519", "CH1")],
         )
-        self.assertEqual(card.channel_power_order("CH2"), 1)
+        self.assertEqual(
+            self._devices(page)["DP8B1519"]["channels"]["CH2"]["order"], 0
+        )
 
     def test_editing_the_delay_on_the_card_writes_the_channel_config(self):
         page = self.make_page()
-        card = self._card(page)
         changes: list[bool] = []
         page.fragment_changed.connect(lambda: changes.append(True))
 
-        card.delay_field("CH1").setValue(3.5)
+        page.binding.edit("DP8B1519", "CH1", "power_on_delay", "3.5")
 
         channel = page.build_config()["instruments"]["power_supplies"][
             "DP8B1519"
@@ -434,12 +471,12 @@ class PowerConfigurationPageTests(unittest.TestCase):
 
     def test_delay_edit_survives_a_plan_reorder(self):
         page = self.make_page()
-        card = self._card(page)
+        page.binding.edit("DP8B1519", "CH1", "power_on_delay", "3.5")
+        page.binding.order("DP8B1519", "CH1", 1)
 
-        card.delay_field("CH1").setValue(3.5)
-        card.order_combo("CH1").setCurrentIndex(1)
-
-        self.assertAlmostEqual(card.channel_power_delay("CH1"), 3.5)
+        self.assertAlmostEqual(
+            self._channel(page, "CH1")["power_on_delay"].value(), 3.5
+        )
         channel = page.build_config()["instruments"]["power_supplies"][
             "DP8B1519"
         ]["channels"]["CH1"]
@@ -447,13 +484,13 @@ class PowerConfigurationPageTests(unittest.TestCase):
 
     def test_edited_channel_delay_does_not_leak_to_the_other_channel(self):
         page = self.make_page()
-        card = self._card(page)
+        page.binding.edit("DP8B1519", "CH1", "power_on_delay", "5")
 
-        card.delay_field("CH1").setValue(5.0)
-
-        self.assertAlmostEqual(card.channel_power_delay("CH1"), 5.0)
         self.assertAlmostEqual(
-            card.channel_power_delay("CH2"), DEFAULT_POWER_ON_DELAY_S
+            self._channel(page, "CH1")["power_on_delay"].value(), 5.0
+        )
+        self.assertAlmostEqual(
+            self._channel(page, "CH2")["power_on_delay"].value(), 2.0
         )
 
     def test_an_off_channel_has_the_order_and_delay_disabled(self):
@@ -461,19 +498,21 @@ class PowerConfigurationPageTests(unittest.TestCase):
         config["power_supply_assignment"]["dut_amplifier"]["power_plan"] = plan(
             ("DP8B1519", "CH2"), delay=1.0
         )
-        page = PowerConfigurationPage(config)
-        page.resize(1100, 900)
-        page.show()
-        self.app.processEvents()
-        self.addCleanup(self._destroy_page, page)
+        page = self.make_page(config)
+        host = self._quick_host(page)
+        devices = self._devices(page)["DP8B1519"]["channels"]
 
-        card = self._card(page)
-        self.assertEqual(card.channel_mode("CH1"), "off")
-        self.assertFalse(card.order_combo("CH1").isEnabled())
-        self.assertFalse(card.delay_field("CH1").isEnabled())
-        self.assertIsNone(card.channel_power_order("CH1"))
+        self.assertEqual(devices["CH1"]["mode"], "off")
+        self.assertEqual(devices["CH1"]["order"], -1)
+        self.assertEqual(devices["CH1"]["orders"], [])
+        self.assertFalse(
+            quick_control(host, "DP8B1519_CH1_order").property("enabled")
+        )
+        self.assertFalse(
+            quick_control(host, "DP8B1519_CH1_power_on_delayInput").property("enabled")
+        )
         self.assertAlmostEqual(
-            card.channel_power_delay("CH1"), DEFAULT_POWER_ON_DELAY_S
+            self._channel(page, "CH1")["power_on_delay"].value(), 2.0
         )
 
     def test_apply_config_backfills_an_explicit_delay(self):
@@ -481,52 +520,37 @@ class PowerConfigurationPageTests(unittest.TestCase):
         config["instruments"]["power_supplies"]["DP8B1519"]["channels"]["CH1"][
             "power_on_delay_s"
         ] = 4.0
-        page = PowerConfigurationPage(config)
-        page.resize(1100, 900)
-        page.show()
-        self.app.processEvents()
-        self.addCleanup(self._destroy_page, page)
+        page = self.make_page(config)
 
-        self.assertAlmostEqual(self._card(page).channel_power_delay("CH1"), 4.0)
+        self.assertAlmostEqual(
+            self._channel(page, "CH1")["power_on_delay"].value(), 4.0
+        )
 
-    def test_checking_a_plan_row_updates_the_card_role(self):
+    def test_plan_editors_update_roles_through_shared_plan_state(self):
         page = self.make_page()
-        card = self._card(page)
-        # 先把 CH1 从 DUT 计划里移除，让卡片回到 OFF。
-        page.power_section.dut_power_plan_editor.set_route_checked(
-            ("DP8B1519", "CH1"), False
+        page.dut_power_plan_editor.set_route_checked(("DP8B1519", "CH1"), False)
+        page.binding.changed.emit()
+        self.assertEqual(
+            self._devices(page)["DP8B1519"]["channels"]["CH1"]["mode"], "off"
         )
-        self.app.processEvents()
-        self.assertEqual(card.channel_mode("CH1"), "off")
 
-        page.power_section.dut_power_plan_editor.set_route_checked(
-            ("DP8B1519", "CH1"), True
+        page.dut_power_plan_editor.set_route_checked(("DP8B1519", "CH1"), True)
+        page.binding.changed.emit()
+        self.assertEqual(
+            self._devices(page)["DP8B1519"]["channels"]["CH1"]["mode"], "dut"
         )
-        self.app.processEvents()
 
-        self.assertEqual(card.channel_mode("CH1"), "dut")
-
-    def test_checking_a_route_in_one_plan_unchecks_the_other(self):
+    def test_plan_editors_enforce_mutual_exclusion_through_roles(self):
         config = valid_config()
         config["driver_mode"] = {"enabled": True}
-        page = PowerConfigurationPage(config)
-        page.resize(1100, 900)
-        page.show()
-        self.app.processEvents()
-        self.addCleanup(self._destroy_page, page)
-        card = self._card(page)
-
-        page.power_section.driver_power_plan_editor.set_route_checked(
-            ("DP8B1519", "CH1"), True
+        page = self.make_page(config)
+        page.binding.role("DP8B1519", "CH1", "driver")
+        self.assertEqual(
+            self._devices(page)["DP8B1519"]["channels"]["CH1"]["mode"], "driver"
         )
-        self.app.processEvents()
-
-        self.assertEqual(card.channel_mode("CH1"), "driver")
         dut_routes = {
             (item["supply_id"], item["channel"])
-            for item in page.power_section.dut_power_plan_editor.read_plan()[
-                "power_sequence"
-            ]
+            for item in page.dut_power_plan_editor.read_plan()["power_sequence"]
         }
         self.assertNotIn(("DP8B1519", "CH1"), dut_routes)
 
@@ -537,27 +561,24 @@ class PowerConfigurationPageTests(unittest.TestCase):
         ]
         channel["voltage"]["protection_enabled"] = True
         channel["current"]["protection_enabled"] = False
-        page = PowerConfigurationPage(config)
-        page.resize(1100, 900)
-        page.show()
-        self.app.processEvents()
-        self.addCleanup(self._destroy_page, page)
+        page = self.make_page(config)
 
-        data = page.card_wall.cards()[0].data
-        self.assertTrue(data.channel_protection("CH1", "voltage"))
-        self.assertFalse(data.channel_protection("CH1", "current"))
+        data = self._devices(page)["DP8B1519"]["channels"]["CH1"]
+        self.assertTrue(data["voltageProtection"])
+        self.assertFalse(data["currentProtection"])
 
     def test_clicking_a_card_protection_check_updates_the_config_and_dirty(self):
         page = self.make_page()
-        card = self._card(page)
-        card.set_channel_mode("CH1", "dut")
+        host = self._quick_host(page)
         changes: list[bool] = []
         page.fragment_changed.connect(lambda: changes.append(True))
 
-        check = card.protection_check("CH1", "voltage")
-        QTest.mouseClick(check, Qt.LeftButton, pos=check.rect().center())
+        click_quick_control(host, "DP8B1519_CH1_voltageProtection")
+        self.app.processEvents()
 
-        self.assertTrue(card.channel_protection("CH1", "voltage"))
+        self.assertTrue(
+            self._devices(page)["DP8B1519"]["channels"]["CH1"]["voltageProtection"]
+        )
         self.assertTrue(
             page.build_config()["instruments"]["power_supplies"]["DP8B1519"][
                 "channels"
@@ -567,20 +588,20 @@ class PowerConfigurationPageTests(unittest.TestCase):
 
     def test_calibration_marks_multiple_channels_and_sets_drain_routes(self):
         page = self.make_page()
+        host = self._quick_host(page)
         config = valid_config()
         config["dut_config"].pop("drain_channel", None)
         page.apply_config(config)
-        card = self._card(page)
-        events: list[tuple[str, str, bool]] = []
-        page.efficiency_calibration_changed.connect(
-            lambda *args: events.append(args)
-        )
+        for _ in range(5):
+            self.app.processEvents()
+        events: list[tuple] = []
+        page.efficiency_calibration_changed.connect(lambda *args: events.append(args))
         changes: list[bool] = []
         page.fragment_changed.connect(lambda: changes.append(True))
 
         for channel in CHANNEL_NAMES:
-            toggle = card.calibration_toggle(channel)
-            QTest.mouseClick(toggle, Qt.LeftButton, pos=toggle.rect().center())
+            click_quick_control(host, f"DP8B1519_{channel}_calibration")
+            self.app.processEvents()
 
         self.assertEqual(
             events,
@@ -622,9 +643,9 @@ class PowerConfigurationPageTests(unittest.TestCase):
 
         page.apply_config(config)
 
-        card = self._card(page)
-        self.assertTrue(card.channel_efficiency_calibration("CH1"))
-        self.assertTrue(card.channel_efficiency_calibration("CH2"))
+        channels = self._devices(page)["DP8B1519"]["channels"]
+        self.assertTrue(channels["CH1"]["calibration"])
+        self.assertTrue(channels["CH2"]["calibration"])
         self.assertEqual(
             page.read_drain_channels(),
             [
@@ -639,22 +660,16 @@ class PowerConfigurationPageTests(unittest.TestCase):
 
     def test_calibration_survives_a_card_wall_rebuild(self):
         page = self.make_page()
-        card = self._card(page)
-        toggle = card.calibration_toggle("CH1")
-        QTest.mouseClick(toggle, Qt.LeftButton, pos=toggle.rect().center())
+        host = self._quick_host(page)
+        click_quick_control(host, "DP8B1519_CH1_calibration")
+        self.app.processEvents()
 
         page.set_rack_slots({"DP8B1519": 4})
         page.apply_device_bindings(power_supply_bindings("DP8B1519"))
 
-        rebuilt = self._card(page)
-        self.assertTrue(
-            rebuilt.channel_efficiency_calibration("CH1"),
-            "格位/绑定重建保留尚未提交的 Cal. 标记",
-        )
-        self.assertTrue(
-            rebuilt.channel_efficiency_calibration("CH2"),
-            "配置里已有漏极对应的标记也保留",
-        )
+        channels = self._devices(page)["DP8B1519"]["channels"]
+        self.assertTrue(channels["CH1"]["calibration"], "格位/绑定重建保留尚未提交的 Cal. 标记")
+        self.assertTrue(channels["CH2"]["calibration"], "配置里已有漏极对应的标记也保留")
         self.assertEqual(
             page.read_efficiency_calibration_channels(),
             (("DP8B1519", "CH1"), ("DP8B1519", "CH2")),
@@ -670,10 +685,12 @@ class PowerConfigurationPageTests(unittest.TestCase):
 
     def test_calibration_resets_with_the_rest_of_the_power_page(self):
         page = self.make_page()
-        card = self._card(page)
-        toggle = card.calibration_toggle("CH1")
-        QTest.mouseClick(toggle, Qt.LeftButton, pos=toggle.rect().center())
-        self.assertTrue(card.channel_efficiency_calibration("CH1"))
+        host = self._quick_host(page)
+        click_quick_control(host, "DP8B1519_CH1_calibration")
+        self.app.processEvents()
+        self.assertTrue(
+            self._devices(page)["DP8B1519"]["channels"]["CH1"]["calibration"]
+        )
 
         page.set_test_mode(True)
         page.enter()
@@ -682,101 +699,135 @@ class PowerConfigurationPageTests(unittest.TestCase):
 
     def test_editing_a_card_value_writes_the_config_and_marks_dirty(self):
         page = self.make_page()
-        card = self._card(page)
-        card.set_channel_mode("CH1", "dut")
 
-        card.value_field("CH1", "voltage").setValue(7.5)
+        page.binding.edit("DP8B1519", "CH1", "voltage", "7.5")
 
-        channel = page.build_config()["instruments"]["power_supplies"]["DP8B1519"][
-            "channels"
-        ]["CH1"]
+        channel = page.build_config()["instruments"]["power_supplies"][
+            "DP8B1519"
+        ]["channels"]["CH1"]
         self.assertEqual(channel["voltage"]["value"], 7.5)
         self.assertEqual(channel["voltage"]["protection"], 8.25)
         self.assertTrue(page.is_dirty())
 
+    def test_typing_into_the_qml_card_writes_the_channel_config(self):
+        page = self.make_page()
+        page.binding.role("DP8B1519", "CH1", "dut")
+
+        self._type_into(page, "DP8B1519_CH1_voltageInput", "12.5")
+
+        channel = page.build_config()["instruments"]["power_supplies"][
+            "DP8B1519"
+        ]["channels"]["CH1"]
+        self.assertEqual(channel["voltage"]["value"], 12.5)
+        self.assertTrue(page.is_dirty())
+
     def test_roles_survive_leaving_and_reentering_the_page(self):
         page = self.make_page()
-        card = self._card(page)
-        selector = card.channel_mode_selector("CH1")
-        # DUT → OFF：真实点击会同时把 CH1 从计划里移除。
-        QTest.mouseClick(selector, Qt.LeftButton, pos=selector.rect().center())
-        self.assertEqual(card.channel_mode("CH1"), "off")
+        page.binding.role("DP8B1519", "CH1", "off")
+        self.assertEqual(
+            self._devices(page)["DP8B1519"]["channels"]["CH1"]["mode"], "off"
+        )
 
         page.hide()
         page.show()
-        self.app.processEvents()
+        for _ in range(5):
+            self.app.processEvents()
 
-        self.assertEqual(self._card(page).channel_mode("CH1"), "off")
-        self.assertEqual(self._card(page).channel_mode("CH2"), "dut")
+        devices = self._devices(page)["DP8B1519"]["channels"]
+        self.assertEqual(devices["CH1"]["mode"], "off")
+        self.assertEqual(devices["CH2"]["mode"], "dut")
 
     def test_read_only_or_morphing_page_does_not_toggle_from_the_card(self):
         page = self.make_page()
-        card = self._card(page)
-        card.set_channel_mode("CH1", "dut")
-        check = card.protection_check("CH1", "voltage")
+        host = self._quick_host(page)
+        page.binding.role("DP8B1519", "CH1", "dut")
 
         page.set_read_only("1.0 配置只能查看")
-        self.assertFalse(page.card_wall.isEnabled())
-        QTest.mouseClick(check, Qt.LeftButton, pos=check.rect().center())
-        self.assertFalse(card.protection_check("CH1", "voltage").isChecked())
+        for _ in range(5):
+            self.app.processEvents()
+        self.assertFalse(
+            quick_control(host, "DP8B1519_CH1_role").property("enabled")
+        )
+        self.assertFalse(page.state["editable"])
+        click_quick_control(host, "DP8B1519_CH1_voltageProtection")
+        self.app.processEvents()
+        self.assertFalse(
+            self._devices(page)["DP8B1519"]["channels"]["CH1"]["voltageProtection"]
+        )
 
         page.set_read_only(None)
-        self.assertTrue(page.card_wall.isEnabled())
+        for _ in range(5):
+            self.app.processEvents()
+        self.assertTrue(page.state["editable"])
         start = page.mapToGlobal(QPoint(240, 420))
-        page.play_card_morph(
-            {"DP8B1519": QRect(start.x(), start.y(), 170, 80)}
+        page.play_card_morph({"DP8B1519": QRect(start.x(), start.y(), 170, 80)})
+        for _ in range(5):
+            self.app.processEvents()
+        self.assertFalse(page.state["editable"], "过渡中不接受卡面点击")
+        click_quick_control(host, "DP8B1519_CH1_voltageProtection")
+        self.app.processEvents()
+        self.assertFalse(
+            self._devices(page)["DP8B1519"]["channels"]["CH1"]["voltageProtection"]
         )
-        self.assertFalse(page.card_wall.isEnabled(), "过渡中不接受卡面点击")
-        QTest.mouseClick(check, Qt.LeftButton, pos=check.rect().center())
-        self.assertFalse(card.protection_check("CH1", "voltage").isChecked())
         page.finish_card_morph()
-        self.assertTrue(page.card_wall.isEnabled())
+        self.assertTrue(page.state["editable"])
 
     def test_rack_slots_decide_the_cards_relative_positions(self):
-        """排布页的九宫格格位决定卡片在页面上的相对位置。"""
         page = self.make_page()
         page.apply_device_bindings(power_supply_bindings("DP8B1519", "DP8B0885"))
         page.set_rack_slots({"DP8B1519": 0, "DP8B0885": 4})
+        host = self._quick_host(page)
+        for _ in range(10):
+            self.app.processEvents()
 
-        first = page.card_wall.card_rect("DP8B1519")
-        second = page.card_wall.card_rect("DP8B0885")
+        first = quick_control(host, "powerCard_DP8B1519").mapToScene(QPointF(0, 0))
+        second = quick_control(host, "powerCard_DP8B0885").mapToScene(QPointF(0, 0))
         self.assertLess(first.x(), second.x())
         self.assertLess(first.y(), second.y())
 
     def test_the_card_morph_runs_between_the_rack_tiles_and_the_wall(self):
         page = self.make_page()
+        host = self._quick_host(page)
         start = page.mapToGlobal(QPoint(240, 420))
         starts = {"DP8B1519": QRect(start.x(), start.y(), 170, 80)}
 
         self.assertTrue(page.play_card_morph(starts))
+        for _ in range(5):
+            self.app.processEvents()
         self.assertTrue(page.card_morph_running())
-        overlay = page._card_morph
-        self.assertEqual(
-            [item.supply_id for item in overlay.items()], ["DP8B1519"]
-        )
+        request = host.rootObject().property("morphRequest")
+        self.assertEqual(list(request["starts"]), ["DP8B1519"])
 
         page.finish_card_morph()
 
         self.assertFalse(page.card_morph_running())
-        self.assertTrue(page.card_wall.paint_enabled(), "交接后卡片墙恢复自绘")
+        self.assertTrue(page.intro_visible(), "交接后标题与卡片墙重新显示")
 
     def test_a_read_only_document_disables_the_power_form_and_shows_the_reason(self):
         page = self.make_page()
+        host = self._quick_host(page)
 
         page.set_read_only("1.0 配置只能查看，不能保存；请按当前模板重新创建配置")
+        for _ in range(5):
+            self.app.processEvents()
 
-        self.assertTrue(page.read_only_notice.isVisibleTo(page))
-        self.assertIn("重新创建", page.read_only_notice.text())
-        self.assertFalse(page.power_section.isEnabled())
+        notice = quick_control(host, "powerReadOnlyNotice")
+        self.assertTrue(notice.property("visible"))
+        self.assertIn("重新创建", notice.property("text"))
+        self.assertFalse(page.state["editable"])
+        self.assertFalse(
+            quick_control(host, "DP8B1519_CH1_role").property("enabled")
+        )
 
         page.set_read_only(None)
-        self.assertFalse(page.read_only_notice.isVisibleTo(page))
-        self.assertTrue(page.power_section.isEnabled())
+        for _ in range(5):
+            self.app.processEvents()
+        self.assertFalse(notice.property("visible"))
+        self.assertTrue(page.state["editable"])
 
     def test_the_page_has_no_device_binding_box(self):
         """绑定只在上游“测试配置”页确认，电源页不再显示绑定状态框。"""
         page = self.make_page()
-
         self.assertFalse(hasattr(page, "binding_group"))
         self.assertFalse(hasattr(page, "binding_status_label"))
 
@@ -794,27 +845,21 @@ class PowerConfigurationPageTests(unittest.TestCase):
             ),
             "计划候选是每台已绑定电源声明（或默认）的全部通道",
         )
-        self.assertEqual(len(page.card_wall.cards()), 2)
+        self.assertEqual(set(page.power_config_widgets), {"DP8B1519", "DP8B0885"})
+        self.assertEqual(set(page.devices), {"DP8B1519", "DP8B0885"})
 
     def test_first_enter_keeps_newly_bound_supplies(self):
-        """首次进入重置电源字段时不能把刚扫描到的绑定退回旧配置。
-
-        回归：``enter`` 曾经用页面里尚未更新的配置副本重建绑定，排布了三台电源，
-        进入电源页却只剩保存配置里的那一台。
-        """
+        """首次进入重置电源字段时不能把刚扫描到的绑定退回旧配置。"""
         page = self.make_page()
         page.apply_device_bindings(
             power_supply_bindings("DP8B1519", "DP8B0885", "DP8B1234")
         )
 
         page.enter()
-        page.set_rack_slots(
-            {"DP8B1519": 0, "DP8B0885": 1, "DP8B1234": 2}
-        )
+        page.set_rack_slots({"DP8B1519": 0, "DP8B0885": 1, "DP8B1234": 2})
 
         self.assertEqual(
-            [cell.supply_id for cell in page.card_wall.cards()],
-            ["DP8B1519", "DP8B0885", "DP8B1234"],
+            list(page.supplies), ["DP8B1519", "DP8B0885", "DP8B1234"]
         )
         fragment = page.build_fragment()
         self.assertEqual(
@@ -824,7 +869,7 @@ class PowerConfigurationPageTests(unittest.TestCase):
         )
 
     def test_cards_show_each_supply_code_and_identity_tooltip(self):
-        page = PowerConfigurationPage(
+        page = self.make_page(
             {
                 "instruments": {
                     "power_supplies": {
@@ -835,15 +880,14 @@ class PowerConfigurationPageTests(unittest.TestCase):
                 "device_bindings": power_supply_bindings("DP8B1519", "DP8B0885"),
             }
         )
-        page.show()
-        self.app.processEvents()
+        host = self._quick_host(page)
 
-        self.assertEqual(
-            [cell.data.code for cell in page.card_wall.cards()],
-            ["DP8B1519", "DP8B0885"],
-        )
+        devices = self._devices(page)
+        self.assertEqual(list(devices), ["DP8B1519", "DP8B0885"])
         self.assertEqual(set(page.power_config_widgets), {"DP8B1519", "DP8B0885"})
-        self.assertIn("DP832A", page.card_wall.supply_card("DP8B1519").toolTip())
+        self.assertIn("DP832A", devices["DP8B1519"]["identity"])
+        self.assertIsNotNone(quick_control(host, "powerCard_DP8B1519"))
+        self.assertIsNotNone(quick_control(host, "powerCard_DP8B0885"))
 
     # ---- 驱动模式 -----------------------------------------------------------
 
@@ -887,7 +931,7 @@ class PowerConfigurationPageTests(unittest.TestCase):
             [],
         )
 
-    # ---- 片段提交与回填 ----------------------------------------------------
+    # ---- 片段提交与回填 -----------------------------------------------------
 
     def test_build_fragment_contains_only_the_power_fields(self):
         page = self.make_page()
@@ -927,9 +971,7 @@ class PowerConfigurationPageTests(unittest.TestCase):
         )
 
     def test_apply_config_backfills_channels_plan_and_drain(self):
-        page = PowerConfigurationPage({})
-        page.show()
-        self.app.processEvents()
+        page = self.make_page({})
 
         page.apply_config(valid_config())
 
@@ -985,7 +1027,7 @@ class PowerConfigurationPageTests(unittest.TestCase):
         self.assertEqual(page.dut_power_plan_editor.read_plan(), expected_plan)
         self.assertEqual(page.read_drain_channels(), expected_drain)
 
-    # ---- 计划候选 ----------------------------------------------------------
+    # ---- 计划候选 -----------------------------------------------------------
 
     def test_candidates_are_all_channels_of_the_bound_supplies(self):
         page = self.make_page(
@@ -1007,7 +1049,6 @@ class PowerConfigurationPageTests(unittest.TestCase):
             page.dut_power_plan_editor.routes(),
             "两个编辑器使用同一份候选，器件归属由勾在哪一组决定",
         )
-
 
     def test_a_plan_route_from_an_unbound_supply_stays_visible(self):
         """引用已失效的电源不能从计划里静默消失，交给正式校验报告。"""
@@ -1043,7 +1084,7 @@ class PowerConfigurationPageTests(unittest.TestCase):
             ),
         )
 
-    # ---- 漏极 --------------------------------------------------------------
+    # ---- 漏极 ---------------------------------------------------------------
 
     def test_the_drain_selection_is_read_as_a_physical_route(self):
         page = self.make_page()
@@ -1067,7 +1108,7 @@ class PowerConfigurationPageTests(unittest.TestCase):
             "不在当前电源集合里的漏极不能被静默清空",
         )
 
-    # ---- 校验消息 ----------------------------------------------------------
+    # ---- 校验消息 -----------------------------------------------------------
 
     def test_validation_passes_for_a_complete_power_configuration(self):
         page = self.make_page()
@@ -1079,9 +1120,7 @@ class PowerConfigurationPageTests(unittest.TestCase):
         config["power_supply_assignment"]["dut_amplifier"]["power_plan"][
             "power_sequence"
         ][0]["supply_id"] = "DP8B9999"
-        page = PowerConfigurationPage(config)
-        page.show()
-        self.app.processEvents()
+        page = self.make_page(config)
         failures = []
         page.validation_failed.connect(failures.append)
 
@@ -1095,9 +1134,7 @@ class PowerConfigurationPageTests(unittest.TestCase):
         """正式校验按页面归属拆分：测试参数的问题由测试配置页报告。"""
         config = valid_config()
         config["test_frequencies"] = []
-        page = PowerConfigurationPage(config)
-        page.show()
-        self.app.processEvents()
+        page = self.make_page(config)
         failures = []
         page.validation_failed.connect(failures.append)
 
@@ -1113,9 +1150,7 @@ class PowerConfigurationPageTests(unittest.TestCase):
         config["power_supply_assignment"]["dut_amplifier"]["power_plan"][
             "power_sequence"
         ][0]["supply_id"] = "DP8B9999"
-        page = PowerConfigurationPage(config)
-        page.show()
-        self.app.processEvents()
+        page = self.make_page(config)
         failures = []
         page.validation_failed.connect(failures.append)
 
@@ -1127,7 +1162,7 @@ class PowerConfigurationPageTests(unittest.TestCase):
         self.assertNotIn("必须是非空列表", joined)
         self.assertNotIn("测试频率", joined)
 
-    # ---- dirty -------------------------------------------------------------
+    # ---- dirty --------------------------------------------------------------
 
     def test_editing_a_channel_marks_the_page_dirty(self):
         page = self.make_page()
@@ -1144,31 +1179,29 @@ class PowerConfigurationPageTests(unittest.TestCase):
         page = self.make_page()
         changes = []
         page.fragment_changed.connect(lambda: changes.append(True))
-        controls = page.power_config_widgets["DP8B1519"]["channels"]["CH1"]
 
-        for name, widget, value in (
-            ("voltage", controls["voltage"], 5.0),
-            ("current", controls["current"], 0.7),
-        ):
-            with self.subTest(name=name):
+        for key, value in (("voltage", "5"), ("current", "0.7")):
+            with self.subTest(key=key):
                 before = len(changes)
-                widget.setValue(value)
+                page.binding.edit("DP8B1519", "CH1", key, value)
                 self.assertEqual(len(changes), before + 1)
 
-        for key in ("voltage_protection_enabled", "current_protection_enabled"):
-            with self.subTest(name=key):
+        for kind in ("voltage", "current"):
+            with self.subTest(kind=kind):
                 before = len(changes)
-                controls[key].setChecked(not controls[key].isChecked())
+                current = self._devices(page)["DP8B1519"]["channels"]["CH1"][
+                    kind + "Protection"
+                ]
+                page.binding.toggle("DP8B1519", "CH1", kind, not current)
                 self.assertEqual(len(changes), before + 1)
 
     def test_protection_threshold_is_derived_from_the_work_value(self):
         """用户只勾选是否启用保护，阈值自动取设定值的 110%。"""
         page = self.make_page()
-        controls = page.power_config_widgets["DP8B1519"]["channels"]["CH1"]
-        controls["voltage"].setValue(10.0)
-        controls["current"].setValue(1.0)
-        controls["voltage_protection_enabled"].setChecked(True)
-        controls["current_protection_enabled"].setChecked(False)
+        page.binding.edit("DP8B1519", "CH1", "voltage", "10")
+        page.binding.edit("DP8B1519", "CH1", "current", "1")
+        page.binding.toggle("DP8B1519", "CH1", "voltage", True)
+        page.binding.toggle("DP8B1519", "CH1", "current", False)
 
         channel = page.build_config()["instruments"]["power_supplies"][
             "DP8B1519"
@@ -1181,8 +1214,18 @@ class PowerConfigurationPageTests(unittest.TestCase):
 
     def test_channel_controls_have_no_protection_value_boxes(self):
         page = self.make_page()
-        controls = page.power_config_widgets["DP8B1519"]["channels"]["CH1"]
+        controls = self._channel(page, "CH1")
 
+        self.assertEqual(
+            set(controls),
+            {
+                "voltage",
+                "current",
+                "power_on_delay",
+                "voltage_protection_enabled",
+                "current_protection_enabled",
+            },
+        )
         self.assertNotIn("voltage_protection", controls)
         self.assertNotIn("current_protection", controls)
 

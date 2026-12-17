@@ -2,7 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic
 
-// 电源通道卡片：与 Widgets 的 ``power_card.PowerSupplyCard`` 同一张卡片。
+// 电源通道卡片：共享的电源配置卡片视图。
 //
 // 卡片 ``theme.powerCardWidth`` × ``theme.powerCardHeight``（440×186）、圆角 12；
 // 左右各半张（220 宽），通道色块内缩 ``theme.powerPanelInset``（5）、中央留
@@ -31,6 +31,13 @@ Item {
     readonly property real halfWidth: card.theme.powerHalfWidth
     width: card.cardWidth * card.scaleFactor
     height: card.cardHeight * card.scaleFactor
+    HoverHandler {
+        id: identityHover
+    }
+    ToolTip.visible: identityHover.hovered
+        && String(card.device.identity ?? "").length > 0
+    ToolTip.delay: 400
+    ToolTip.text: card.device.identity ?? ""
 
     function modeLabel(mode) {
         if (mode === "dut") return "DUT";

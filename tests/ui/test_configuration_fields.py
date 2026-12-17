@@ -199,7 +199,7 @@ class QuickEditorImportChainTests(unittest.TestCase):
         cases = (
             ("from presentation.qt import config_page_widgets\n", "presentation.qt.config_page_widgets"),
             ("from .. import config_page_widgets\n", "presentation.qt.config_page_widgets"),
-            ("from presentation.qt import config_power_section as section\n", "presentation.qt.config_power_section"),
+            ("from presentation.qt import power_form_state as state\n", "presentation.qt.power_form_state"),
         )
         for source, expected in cases:
             with self.subTest(source=source):

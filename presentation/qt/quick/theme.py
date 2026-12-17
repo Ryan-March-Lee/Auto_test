@@ -140,19 +140,19 @@ RACK_TRANSITION_MS = 700
 RACK_FINISH_MS = 260
 #: 排布页入场结束后标题行的淡入时长（``rack_paint._HEADER_FADE_IN_MS``）。
 RACK_HEADER_FADE_IN_MS = 160
-#: 电源页卡片展开与标题/导航淡入（``power_card_morph._MORPH_MS`` /
-#: ``power_configuration_page._INTRO_FADE_MS``）。
+#: 电源页卡片展开与标题/导航淡入（``power_card_model.POWER_CARD_MORPH_MS`` /
+#: ``POWER_INTRO_FADE_MS``）。
 POWER_CARD_MORPH_MS = 520
 POWER_INTRO_FADE_MS = 180
 #: 左右仪器卡片的外边距：与 ``rack_paint._CARD_MARGIN`` 同值。
 RACK_CARD_MARGIN = 24.0
 
-#: 电源通道卡片：与 ``power_card_model.POWER_CARD_*`` 同值；间距与 ``power_card_wall._CARD_GAP``
-#: 同值，卡片墙按三列排布。
+#: 电源通道卡片：与 ``power_card_model.POWER_CARD_*`` 同值；间距与列数取同模块常量，
+#: 卡片墙按三列排布。
 POWER_CARD_GAP = 22.0
 POWER_CARD_COLUMNS = 3
 #: 电源卡片内部的半张卡布局（``power_card_paint`` 的卡面几何，在这里以同名值登记，
-#: 由 ``tests/ui/test_quick_power_card.py`` 与 Widgets 侧逐项比对）：
+#: 由 ``tests/ui/test_quick_power_card.py`` 与共享卡面常量逐项比对）：
 #: 通道色块内缩 5、中央白缝 10、色块圆角 10，内容左右内边距 14。
 POWER_PANEL_INSET = 5.0
 POWER_PANEL_GAP = 10.0
@@ -395,7 +395,7 @@ def quick_theme() -> dict:
         "powerCardRadius": POWER_CARD_RADIUS,
         "powerCardGap": POWER_CARD_GAP,
         "powerCardColumns": POWER_CARD_COLUMNS,
-        #: 卡片内部几何：与 ``power_card`` 的布局常量逐项同值。
+        #: 卡片内部几何：与 ``power_card_paint`` 的布局常量逐项同值。
         "powerPanelInset": POWER_PANEL_INSET,
         "powerPanelGap": POWER_PANEL_GAP,
         "powerPanelRadius": POWER_PANEL_RADIUS,

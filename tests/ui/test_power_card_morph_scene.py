@@ -1,11 +1,10 @@
 """电源卡片展开场景：``power_card_morph_scene`` 的导入闭包、公开名与确定性绘制。
 
-排布 → 电源配置的卡片展开只在 ``power_card_morph_scene`` 里实现一次：Widgets 的
-``PowerCardMorphOverlay`` 与 QML 的 ``PowerCardMorphPainted`` 共用同一份绘制入口，
-覆盖层只做宿主适配。这里直接对场景模块设门禁：
+排布 → 电源配置的卡片展开只在 ``power_card_morph_scene`` 里实现一次：QML 的
+``PowerCardMorphPainted`` 使用这一份绘制入口，覆盖层只做视图适配。这里直接对场景模块设门禁：
 
-- 场景模块可以在没有 ``QWidget``、没有覆盖层宿主、没有电源配置页的情况下导入；
-- ``PowerCardMorphItem`` 与 ``paint_power_card_morph`` 只有这一份实现，宿主与 Quick
+- 场景模块可以在没有 ``QWidget``、没有宿主、没有电源配置宿主的情况下导入；
+- ``PowerCardMorphItem`` 与 ``paint_power_card_morph`` 只有这一份实现，QML 视图
   拿到的是同一对象；
 - 矩形插值、格位/画布淡出与终态卡面只由进度与条目算出，同一输入给出同一张图。
 """
@@ -73,15 +72,15 @@ def _items(scene):
 class PowerCardMorphSceneImportTests(unittest.TestCase):
     """场景模块不得把 QWidget、覆盖层宿主或电源配置页拉进导入闭包。"""
 
-    def test_scene_module_imports_without_widgets_host_or_page(self):
+    def test_scene_module_imports_without_widgets_host(self):
         result = subprocess.run(
             [
                 sys.executable,
                 "-c",
                 "import sys, presentation.qt.power_card_morph_scene; "
                 "print(sorted(m for m in sys.modules if m.startswith('PySide6.QtWidgets')));"
-                "print('presentation.qt.power_card_morph' in sys.modules);"
-                "print('presentation.qt.power_configuration_page' in sys.modules)",
+                "print('presentation.qt.power_configuration_host' in sys.modules);"
+                "print('presentation.qt.quick.card_paint_types' in sys.modules)",
             ],
             cwd=ROOT,
             capture_output=True,
@@ -119,22 +118,8 @@ class PowerCardMorphSceneSurfaceTests(unittest.TestCase):
         self.assertIs(module._draw_pixmap, rack_paint.draw_pixmap)
         self.assertIs(module._lerp_rect, rack_paint._lerp_rect)
 
-    def test_the_widgets_overlay_and_quick_item_share_the_scene(self):
+    def test_the_quick_item_uses_the_shared_scene(self):
         module = _scene()
-        from presentation.qt import power_card_morph
-
-        self.assertIs(power_card_morph.PowerCardMorphItem, module.PowerCardMorphItem)
-        self.assertIs(
-            power_card_morph.paint_power_card_morph,
-            module.paint_power_card_morph,
-        )
-        self.assertEqual(list(power_card_morph.__all__), ["PowerCardMorphOverlay"])
-
-        from PySide6.QtWidgets import QWidget
-
-        self.assertTrue(issubclass(power_card_morph.PowerCardMorphOverlay, QWidget))
-        self.assertFalse(hasattr(module, "PowerCardMorphOverlay"))
-
         from presentation.qt.quick import card_paint_types
 
         self.assertIs(card_paint_types.PowerCardMorphItem, module.PowerCardMorphItem)
@@ -142,6 +127,7 @@ class PowerCardMorphSceneSurfaceTests(unittest.TestCase):
             card_paint_types.paint_power_card_morph,
             module.paint_power_card_morph,
         )
+        self.assertTrue(hasattr(card_paint_types, "PowerCardMorphPainted"))
 
 
 class PowerCardMorphProgressTests(unittest.TestCase):

@@ -1,12 +1,12 @@
-"""B2 电源卡面绘制模块的契约：几何、渲染确定性与“无 QWidget 依赖”。
+"""共享电源卡面绘制模块的契约：几何、渲染确定性与“无 QWidget 依赖”。
 
-``power_card_paint`` 是 Widgets 卡片与 Quick 形变覆盖层共用的唯一卡面实现。这里锁住三
-件事：
+``power_card_paint`` 是 QML 卡面绘制（形变覆盖层 ``PowerCardMorphPainted``）的唯一卡面
+实现。这里锁住三件事：
 
 - 布局几何：整张卡 440×186、左右通道互为镜像、工作值 / 保护 / 顺序三行都在卡内；
 - 渲染：``render_power_card`` 按固定 DPR 输出、两次调用逐像素一致，交互进度由参数
   传入而不是读控件状态；
-- 依赖：绘制模块不导入 ``PySide6.QtWidgets``，也不回到控件模块 ``power_card``。
+- 依赖：绘制模块不导入 ``PySide6.QtWidgets``，也不导入宿主或页面模块。
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtGui import QImage, QPainter, QPixmap  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from presentation.qt import power_card, power_card_paint  # noqa: E402
+from presentation.qt import power_card_paint  # noqa: E402
 from presentation.qt.power_card_model import (  # noqa: E402
     CHANNEL_NAMES,
     POWER_CARD_HEIGHT,
@@ -103,7 +103,7 @@ def _application() -> QApplication:
 class PowerCardPaintDependencyTests(unittest.TestCase):
     """绘制模块保持 QtWidgets-free：Widgets 与 Quick 才能共用同一份画法。"""
 
-    def test_source_imports_no_qt_widgets_or_card_widget_module(self):
+    def test_source_imports_no_qt_widgets_or_host_module(self):
         tree = ast.parse(PAINT_SOURCE.read_text(encoding="utf-8"))
         offenders: list[str] = []
         for node in ast.walk(tree):
@@ -117,8 +117,11 @@ class PowerCardPaintDependencyTests(unittest.TestCase):
                 module = node.module or ""
                 if "QtWidgets" in module:
                     offenders.append(module)
-                if node.level == 1 and module == "power_card":
-                    offenders.append("power_card")
+                if node.level == 1 and module in (
+                    "power_configuration_host",
+                    "power_card_paint_host",
+                ):
+                    offenders.append(module)
         self.assertEqual(offenders, [])
 
     def test_importing_paint_module_does_not_load_qt_widgets(self):
@@ -127,7 +130,7 @@ class PowerCardPaintDependencyTests(unittest.TestCase):
             "import presentation.qt.power_card_paint;"
             "print(json.dumps({"
             "'widgets': 'PySide6.QtWidgets' in sys.modules,"
-            "'card': 'presentation.qt.power_card' in sys.modules}))"
+            "'host': 'presentation.qt.power_configuration_host' in sys.modules}))"
         )
         completed = subprocess.run(
             [sys.executable, "-c", code],
@@ -141,7 +144,7 @@ class PowerCardPaintDependencyTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         report = json.loads(completed.stdout.strip().splitlines()[-1])
         self.assertFalse(report["widgets"], "绘制模块不得拉起 QtWidgets")
-        self.assertFalse(report["card"], "绘制模块不得导入控件模块")
+        self.assertFalse(report["host"], "绘制模块不得导入宿主模块")
 
 
 class PowerCardLayoutTests(unittest.TestCase):
@@ -225,16 +228,9 @@ class PowerCardLayoutTests(unittest.TestCase):
                 channel.value_labels[0].top() + power_card_paint._ROW_HEIGHT,
             )
 
-    def test_widget_module_keeps_its_size_instance(self):
+    def test_model_constants_match_layout_size(self):
         self.assertEqual(
-            (power_card.POWER_CARD_SIZE.width(), power_card.POWER_CARD_SIZE.height()),
             (POWER_CARD_WIDTH, POWER_CARD_HEIGHT),
-        )
-        self.assertEqual(
-            (
-                power_card.POWER_CARD_SIZE.width(),
-                power_card.POWER_CARD_SIZE.height(),
-            ),
             (round(self.layout.card.width()), round(self.layout.card.height())),
         )
 

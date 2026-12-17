@@ -57,8 +57,8 @@ Item {
         easing.type: effect.easingType
         onFinished: effect.finish()
     }
-    //: 电源卡片：真实通道卡面从排布格位拉开到卡片墙格位，与 Widgets 的
-    //: ``PowerCardMorphOverlay`` 共用 ``paint_power_card_morph``；没有白底占位。
+    //: 电源卡片：真实通道卡面从排布格位拉开到卡片墙格位，使用共享场景模块的
+    //: ``paint_power_card_morph``；没有白底占位。
     PowerCardMorphPainted {
         anchors.fill: parent
         objectName: "wizardPowerMorph"

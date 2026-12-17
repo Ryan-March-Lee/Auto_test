@@ -117,11 +117,6 @@ class PowerCardPaintDependencyTests(unittest.TestCase):
                 module = node.module or ""
                 if "QtWidgets" in module:
                     offenders.append(module)
-                if node.level == 1 and module in (
-                    "power_configuration_host",
-                    "power_card_paint_host",
-                ):
-                    offenders.append(module)
         self.assertEqual(offenders, [])
 
     def test_importing_paint_module_does_not_load_qt_widgets(self):
@@ -130,7 +125,7 @@ class PowerCardPaintDependencyTests(unittest.TestCase):
             "import presentation.qt.power_card_paint;"
             "print(json.dumps({"
             "'widgets': 'PySide6.QtWidgets' in sys.modules,"
-            "'host': 'presentation.qt.power_configuration_host' in sys.modules}))"
+            "'window': 'presentation.qt.quick.configuration_window' in sys.modules}))"
         )
         completed = subprocess.run(
             [sys.executable, "-c", code],
@@ -144,7 +139,7 @@ class PowerCardPaintDependencyTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         report = json.loads(completed.stdout.strip().splitlines()[-1])
         self.assertFalse(report["widgets"], "绘制模块不得拉起 QtWidgets")
-        self.assertFalse(report["host"], "绘制模块不得导入宿主模块")
+        self.assertFalse(report["window"], "绘制模块不得导入窗口装配模块")
 
 
 class PowerCardLayoutTests(unittest.TestCase):

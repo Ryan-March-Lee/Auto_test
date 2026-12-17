@@ -81,9 +81,8 @@ class ConfigurationFormAdapter:
     ``on_error`` 是页面提供的错误显示通道（例如 ``validation_failed.emit``），
     只在确有用户可见错误时调用一次。
 
-    适配器本身不保存控件读数，页面按需创建它（见
-    :meth:`presentation.qt.test_configuration_host.TestConfigurationHost.form_adapter`）：这样页面与适配器之间
-    不形成引用环，Qt 控件不会因为后台线程触发的循环垃圾回收而在非主线程析构。
+    适配器本身不保存控件读数，页面按需创建它：这样页面与适配器之间不形成引用环，
+    Qt 控件不会因为后台线程触发的循环垃圾回收而在非主线程析构。
     """
 
     def __init__(

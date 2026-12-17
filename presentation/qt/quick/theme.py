@@ -3,8 +3,7 @@
 
 样式表（QSS）用 ``pt`` / ``px`` 字符串描述外观，QML 的 ``font.pointSize``、``radius``
 与 ``duration`` 却只接受数值。如果每个 QML 组件各自写 ``28``、``14`` 或 ``700``，
-两个入口（``launcher.py`` 的窗口与 ``--quick-preview`` 的独立窗口）就会慢慢漂移——
-这正是独立 QML 窗口与 Widgets 窗口“画面和动效相差很多”的来源。
+独立窗口与配置向导之间就会慢慢漂移。
 
 因此 QML 只从一张字典取外观数值：:func:`quick_theme` 返回原有 :data:`TOKENS`，再补上
 
@@ -12,12 +11,12 @@
   磅值，与样式表里写的 ``28pt`` 是同一个数；
 - 圆角（``radiusCard`` / ``radiusSoft`` / ``radiusControl``）：取 ``CARD_RADIUS`` 等常量；
 - 版面尺寸（``cardWidth`` / ``cardHeight`` / ``rackTileWidth`` / ``powerCardWidth`` …）：
-  与 ``device_cards``、``rack_paint``、``power_card_paint`` 的常量同值，
-  卡片、格位、九宫格因此与 Widgets 同尺寸；
+  与 ``instrument_card_model``、``rack_paint``、``power_card_paint`` 的常量同值，
+  卡片、格位、九宫格因此保持共享尺寸；
 - 动效时长（``motionStageMs`` / ``motionBreathMs`` / ``motionDealFlyMs`` …）：取
   ``theme`` 的 ``MOTION_*`` 常量与各动效模块的时长，两个入口共用同一条时间轴。
 
-``presentation.qt.device_cards``、``scan_card_metrics``、``scan_card_scene``、``welcome_paint``、
+``instrument_card_model``、``scan_card_metrics``、``scan_card_scene``、``welcome_paint``、
 ``action_button_style`` 的可复用常量在这里直接引用；``rack_paint`` 与
 ``power_card_paint`` 的尺寸是界面私有的（``_DESIGN_WIDTH`` 之类），因此在本模块里以同名值
 登记，并由 ``tests/ui/test_quick_theme.py`` 与 Widgets 侧逐项比对，任何一侧改动都会让比对失败。

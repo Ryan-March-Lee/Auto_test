@@ -4,8 +4,8 @@
 :mod:`presentation.qt.stage_result_loading`：阶段目录边界、JSON、正式 DTO、类型、状态、
 schema 与身份全部由阶段结果仓库校验，这里不扫描目录，也不回退到“最新结果”。
 
-独立 QML 路径使用自己的 QML 选择器，只消费 ``stage_result_loading``；本模块只由
-Widgets 装配（``main_window``）与它自己的测试使用。
+独立 QML 路径使用自己的 QML 选择器，只消费 ``stage_result_loading``；本模块只作为
+``stage_result_loading`` 缺少显式路径时的惰性原生选择器兼容入口。
 """
 
 from __future__ import annotations

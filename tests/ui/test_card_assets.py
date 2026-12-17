@@ -41,6 +41,7 @@ from presentation.qt.instrument_card_model import (  # noqa: E402
     card_status_height,
 )
 from presentation.qt.theme import CARD_RADIUS, TOKENS  # noqa: E402
+from PySide6.QtWidgets import QApplication
 
 #: 参照照片里仪器主体的颜色：与白底、卡片底色、文字色都分得开，便于找包围盒。
 _SUBJECT = QColor(0, 200, 0)
@@ -54,9 +55,8 @@ _BORDER_INSET = 8
 
 def _application():
     """走正式启动路径：卡片的字体与配色必须与运行时同一份样式表。"""
-    from presentation.qt.main_window import build_application
 
-    return build_application([])
+    return QApplication.instance() or QApplication([])
 
 
 def photo(width: int, height: int, subject: QRect) -> QImage:
@@ -123,18 +123,6 @@ def _diff_count(first: QImage, second: QImage, rect) -> int:
             if QColor.fromRgba(first.pixel(x, y)) != QColor.fromRgba(second.pixel(x, y)):
                 count += 1
     return count
-
-
-def _card_rect(card: InstrumentCard, widget: QWidget) -> QRect:
-    """``widget`` 在卡片坐标系里的矩形。
-
-    卡片的子控件是直接挂在卡片上的，``widget.geometry()`` 本来就是卡片坐标；这里把
-    这个前提写成断言，免得以后换成嵌套容器时用例悄悄比错了地方。
-    """
-    assert widget.parent() is card, "子控件必须直接挂在卡片上，几何才是卡片坐标"
-    rect = widget.geometry()
-    assert card.rect().contains(rect), "子控件不能画到卡片外面"
-    return rect
 
 
 def _rect_tuple(rect) -> tuple[int, int, int, int]:

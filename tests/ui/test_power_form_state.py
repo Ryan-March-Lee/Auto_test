@@ -26,7 +26,6 @@ QUICK_EDITOR = QT_ROOT / "quick" / "power_edit_session.py"
 STATE_MODULE = "presentation.qt.power_form_state"
 QUICK_EDITOR_MODULE = "presentation.qt.quick.power_edit_session"
 WIDGET_MODULES = {
-    "presentation.qt.power_configuration_host",
     "presentation.qt.power_card_paint",
 }
 

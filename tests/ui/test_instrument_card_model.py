@@ -15,6 +15,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QCoreApplication, QRect, QRectF, QThread  # noqa: E402
 from PySide6.QtGui import QColor, QImage, QPainter  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from presentation.qt.instrument_card_model import (
     CARD_ADDRESS_HEIGHT,
@@ -59,9 +60,8 @@ class InstrumentCardModelTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         # QFontMetrics used by row planning requires a live QApplication.
-        from presentation.qt.main_window import build_application
-
-        cls.application = build_application([])
+    
+        cls.application = QApplication.instance() or QApplication([])
 
     def test_data_is_frozen_and_caption_has_one_implementation(self):
         data = InstrumentCardData("h", model="DP832A", role="电源")
@@ -158,9 +158,8 @@ class InstrumentCardModelTests(unittest.TestCase):
 class InstrumentPictureGuiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from presentation.qt.main_window import build_application
-
-        cls.application = build_application([])
+    
+        cls.application = QApplication.instance() or QApplication([])
 
     def setUp(self):
         self._directory = tempfile.TemporaryDirectory()
@@ -218,17 +217,13 @@ class InstrumentModelImportTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "False")
 
-    def test_quick_has_no_device_cards_model_import(self):
+    def test_quick_theme_reads_card_geometry_from_shared_model(self):
         root = Path(__file__).resolve().parents[2]
-        result = subprocess.run(
-            ["git", "grep", "-nE", r"from .*device_cards import|import .*device_cards", "--", "presentation/qt/quick"],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            check=False,
+        source = (root / "presentation" / "qt" / "quick" / "theme.py").read_text(
+            encoding="utf-8-sig"
         )
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertEqual(result.stdout, "")
+        self.assertIn("from ..instrument_card_model import", source)
+        self.assertIn("CARD_WIDTH", source)
 
 
 if __name__ == "__main__":

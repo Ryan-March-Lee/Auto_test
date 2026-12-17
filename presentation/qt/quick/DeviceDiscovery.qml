@@ -19,8 +19,8 @@ import ParityCard 1.0
 // ``_apply_centre_lead`` 压缩到放得下）之后；扫描期间换成叠 7 张的等待牌堆，牌堆
 // 以卡片矩形为圆心上下对称溢出（Widgets 的 ``_sync_wait_stack_geometry`` 同做法）。
 //
-// 仪器卡片与按钮分别用 InstrumentCard.qml / ActionPill.qml，尺寸与时间轴和
-// Widgets 的 ``device_cards.InstrumentCard`` / ``action_button`` 同源。
+// 仪器卡片与按钮分别用 DiscoveryDeviceCard.qml / ActionPill.qml，尺寸与时间轴共用
+// 共享主题令牌与卡片模型。
 Item {
     id: root
     required property var form
@@ -519,7 +519,7 @@ Item {
                     //: 发牌结束或没有发牌时全部可见。
                     opacity: root.cardOpacity(cardWrapper.index)
 
-                    InstrumentCard {
+                    DiscoveryDeviceCard {
                         anchors.fill: parent
                         theme: root.theme
                         cardScale: root.cardScale
@@ -553,7 +553,7 @@ Item {
             height: root.cardHeight
             visible: root.scanControlsVisible
 
-            ScanPromptCard {
+            ScanPrompt {
                 //: 与 Widgets 一致：未查找时按钮是“查找设备”（discoveryScan），
                 //: 扫描期间卡片收走，同一个名字落在下面的“停止扫描”上。
                 objectName: root.form.state.scanning
@@ -582,9 +582,9 @@ Item {
                 width: root.theme.waitStackWidth
                 height: root.theme.waitStackHeight
                 visible: root.form.state.scanning
-                //: 与 Widgets 的 ``ScanWaitStack`` 同一条时间轴：牌堆的姿态由
-                //: ``scan_card.wait_poses_at`` 这条纯函数给出，摊开、停顿、捻牌、叠回
-                //: 的每一刻两边完全一致。QML 只推进“走到第几毫秒”。
+                //: 等待牌堆走共享场景的同一套时间轴：牌堆的姿态由
+                //: ``presentation.qt.scan_card_scene.wait_poses_at`` 给出，摊开、停顿、
+                //: 捻牌、叠回的每一刻与共享绘制保持一致。QML 只推进“走到第几毫秒”。
                 //:
                 //: 这是“正在查找”的进度指示，不是装饰动效：Widgets 的牌堆也没有开关，
                 //: 因此它照常播放。``clockRunning`` 只给宿主（截图、低动效环境）把画面
@@ -682,8 +682,8 @@ Item {
     }
 
     // ---- 发牌 / 收牌覆盖层：铺满页面，坐标与结果卡片同一套 ------------------
-    //: 等待牌堆走完一整轮（牌堆复原）才让挂起的扫描结论落位；与 Widgets 的
-    //: ``ScanWaitStack.cycle_finished`` 同一条时间轴。
+    //: 等待牌堆走完一整轮（牌堆复原）才让挂起的扫描结论落位；与共享场景的
+    //: 等待周期 ``motionWaitCycleMs`` 保持同一条时间轴。
     Timer {
         id: waitCycleTimer
         interval: root.theme.motionWaitCycleMs

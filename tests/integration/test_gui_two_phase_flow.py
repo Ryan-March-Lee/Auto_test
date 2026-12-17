@@ -980,461 +980,6 @@ class ApplicationCoordinatorRunLifecycleTests(unittest.TestCase):
         self.assertIs(coordinator.instrument_ctrl, idle_port)
 
 
-class MainWindowCompositionTests(unittest.TestCase):
-    """窗口只剩组装职责：连接与测量入口必须委托给协调器。"""
-
-    def test_instrument_worker_callbacks_delegate_to_the_coordinator(self):
-        from presentation.qt.main_window import MainWindow
-
-        window = MainWindow.__new__(MainWindow)
-        window.connection_page = MagicMock()
-        window.add_log_message = MagicMock()
-        window.coordinator = MagicMock()
-
-        with patch("presentation.qt.main_window.QMessageBox.critical") as critical:
-            MainWindow.on_instrument_error(window, "连接失败")
-
-        critical.assert_called_once()
-        window.coordinator.fail_finalization.assert_called_once_with("连接失败")
-        window.coordinator.release_instrument_port.assert_not_called()
-
-        MainWindow.on_instrument_stopped(window, "用户停止")
-        window.coordinator.cancel_finalization.assert_called_once_with("用户停止")
-        window.coordinator.release_instrument_port.assert_not_called()
-
-
-class ConfigurationPageRunEntryTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        import os
-
-        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        from PySide6.QtWidgets import QApplication
-
-        cls.app = QApplication.instance() or QApplication([])
-
-    def test_finalize_run_signal_is_emitted_after_validation(self):
-        from presentation.qt.test_configuration_host import TestConfigurationHost
-
-        page = TestConfigurationHost(_fully_valid_gui_config())
-        requested = []
-        page.finalize_run_requested.connect(lambda: requested.append(True))
-        page.request_finalize_run()
-        self.assertEqual(requested, [True])
-
-    def test_finalize_run_is_blocked_when_no_device_is_bound(self):
-        """没有任何已应用设备时电源分配无法成立，电源页必须明确拒绝。"""
-        from presentation.qt.power_configuration_host import PowerConfigurationHost
-
-        page = PowerConfigurationHost({})
-        failures = []
-        page.validation_failed.connect(failures.append)
-
-        self.assertFalse(page.validate())
-
-        self.assertTrue(failures)
-        self.assertIn("必须配置非空的 DUT 上电顺序", failures[0])
-        self.assertIn("必须至少登记一台本机供电电源", failures[0])
-
-    def test_validate_no_longer_blocks_duplicate_power_channel_roles(self):
-        """步骤 5/11：角色重复不再是否决条件，电源表单也不再提供角色控件。"""
-        from presentation.qt.power_configuration_host import PowerConfigurationHost
-
-        page = PowerConfigurationHost(
-            {
-                "instruments": {
-                    "power_supplies": {
-                        "DP8B1519": {
-                            "channels": {
-                                "CH1": {"role": "gate"},
-                                "CH2": {"role": "gate"},
-                            }
-                        }
-                    }
-                }
-            }
-        )
-        self.assertNotIn(
-            "role",
-            page.power_config_widgets["DP8B1519"]["channels"]["CH1"],
-            "步骤 11 起电源通道不再提供供电角色控件",
-        )
-        failures = []
-        page.validation_failed.connect(failures.append)
-
-        self.assertFalse(page.validate())
-
-        self.assertTrue(failures, "缺少仪器/频率等配置仍应阻止发起运行")
-        self.assertFalse(any("供电角色" in message for message in failures), failures)
-
-    def test_configuration_host_no_longer_exposes_run_id_loading(self):
-        """用户界面不再有“加载运行”入口；执行会话只由连接事务在后台创建。"""
-        from presentation.qt.test_configuration_host import TestConfigurationHost
-
-        page = TestConfigurationHost({})
-
-        for attribute in (
-            "load_run_requested",
-            "load_run_id_edit",
-            "load_run_btn",
-            "request_load_run",
-        ):
-            self.assertFalse(hasattr(page, attribute), attribute)
-
-    def test_run_status_label_is_updated_by_the_window(self):
-        from presentation.qt.test_configuration_host import TestConfigurationHost
-
-        page = TestConfigurationHost({})
-        page.set_run_status(f"当前运行: {RUN_ID}")
-        self.assertEqual(page.state["status"], f"当前运行: {RUN_ID}")
-
-    def test_apply_config_reflects_a_frozen_run_on_the_widgets(self):
-        from presentation.qt.test_configuration_host import TestConfigurationHost
-        from presentation.qt.power_configuration_host import PowerConfigurationHost
-
-        page = TestConfigurationHost({})
-        power = PowerConfigurationHost({})
-        frozen = _fully_valid_gui_config()
-        frozen["test_frequencies"] = [2.4, 2.6]
-        frozen["driver_mode"] = {"enabled": False}
-
-        page.apply_config(frozen)
-        power.apply_config(frozen)
-
-        self.assertEqual(page.session.freq_start.value(), 2.4)
-        self.assertEqual(page.session.freq_stop.value(), 2.6)
-        self.assertEqual(page.session.freq_step.value(), 0.2)
-        self.assertEqual(page.session.freq_extra.text(), "")
-        self.assertFalse(page.driver_mode_requested())
-        built = page.build_config()["instruments"]
-        self.assertEqual(built["signal_generator"]["address"], "sim::sg")
-        self.assertEqual(built["power_supplies"]["DP8B1519"]["address"], "sim::ps1")
-        self.assertEqual(
-            power.dut_power_plan_editor.read_plan()["power_sequence"],
-            [
-                {"supply_id": "DP8B1519", "channel": "CH1"},
-                {"supply_id": "DP8B1519", "channel": "CH2"},
-            ],
-        )
-        self.assertEqual(
-            power.power_config_widgets["DP8B1519"]["channels"]["CH2"]["voltage"].value(),
-            28.0,
-        )
-
-    def test_config_page_build_config_does_not_write_channel_roles(self):
-        """步骤 6：通道 role 不再进入保存文档；控件默认值只是旧页面的显示状态。"""
-        from presentation.qt.test_configuration_host import TestConfigurationHost
-
-        page = TestConfigurationHost({})
-        page.apply_config(_fully_valid_gui_config())
-
-        built = page.build_config()
-
-        channels = built["instruments"]["power_supplies"]["DP8B1519"]["channels"]
-        self.assertNotIn("role", channels["CH1"])
-        self.assertNotIn("role", channels["CH2"])
-
-    def test_config_page_does_not_keep_channel_roles_from_the_configuration(self):
-        from presentation.qt.test_configuration_host import TestConfigurationHost
-        from presentation.qt.power_configuration_host import PowerConfigurationHost
-
-        config = _fully_valid_gui_config()
-        config["instruments"]["power_supplies"]["DP8B1519"]["channels"]["CH1"]["role"] = "drain"
-        config["instruments"]["power_supplies"]["DP8B1519"]["channels"]["CH2"]["role"] = "gate"
-        page = TestConfigurationHost({})
-        power = PowerConfigurationHost({})
-        page.apply_config(config)
-        power.apply_config(config)
-
-        self.assertNotIn(
-            "role",
-            power.power_config_widgets["DP8B1519"]["channels"]["CH1"],
-            "旧 role 只作为历史读取内容，不再出现在电源表单控件里",
-        )
-        built = page.build_config()
-        channels = built["instruments"]["power_supplies"]["DP8B1519"]["channels"]
-        self.assertNotIn("role", channels["CH1"])
-        self.assertNotIn("role", channels["CH2"])
-
-    def test_apply_config_clears_previous_values(self):
-        from presentation.qt.test_configuration_host import TestConfigurationHost
-        from presentation.qt.power_configuration_host import PowerConfigurationHost
-
-        page = TestConfigurationHost({})
-        power = PowerConfigurationHost({})
-        page.apply_config(_fully_valid_gui_config())
-        power.apply_config(_fully_valid_gui_config())
-        # 先确认配置 A 确实写入了非基线值，避免测试空转。
-        built = page.build_config()["instruments"]
-        self.assertEqual(built["signal_generator"]["address"], "sim::sg")
-        first_row = page.power_scan_plan_rows[0]
-        self.assertEqual(first_row.start_power.value(), -10.0)
-        self.assertFalse(page.driver_mode_requested())
-
-        # 配置 B 为空：所有受控控件必须回到空配置基线，不残留 A 的值。
-        page.apply_config({})
-        power.apply_config({})
-
-        built = page.build_config()["instruments"]
-        self.assertEqual(built["signal_generator"], {"enabled": False})
-        # 空配置既没有可连接的电源，也没有电源条目或标签页留下上一份配置的参数。
-        self.assertEqual(built["power_supplies"], {})
-        self.assertEqual(power.power_config_widgets, {})
-        self.assertEqual(page.session.freq_start.value(), 4.0)
-        self.assertEqual(page.session.freq_stop.value(), 5.6)
-        self.assertEqual(page.session.freq_step.value(), 0.4)
-        self.assertEqual(page.session.freq_extra.text(), "5.8")
-        first_row = page.power_scan_plan_rows[0]
-        self.assertEqual(first_row.start_power.value(), -38.0)
-        self.assertEqual(first_row.stop_power.value(), -16.0)
-        self.assertEqual(first_row.step.value(), 1.0)
-        self.assertEqual(page.session.compression_combo.currentText(), "5dB")
-        self.assertEqual(page.session.attenuator_combo.currentText(), "40dB")
-        self.assertTrue(page.driver_mode_requested())
-        self.assertEqual(page.session.max_input_power.value(), 33.5)
-        # 没有任何已绑定/已保存的电源：电源分配不再提供可选项（旧界面默认的 PS1/PS2
-        # 来自已被移除的“启用”勾选框，不再是连接来源）。
-        self.assertEqual(power.get_enabled_power_supplies(), [])
-
-    def test_apply_config_projects_all_supported_fields(self):
-        from presentation.qt.test_configuration_host import TestConfigurationHost
-        from presentation.qt.power_configuration_host import PowerConfigurationHost
-
-        frozen = {
-            "test_frequencies": [2.4, 2.6],
-            "signal_source": {"start_power": -30.0, "stop_power": -5.0, "step": 0.5},
-            "compression_point": {"type": "3dB"},
-            "attenuator": {"type": "30dB"},
-            "driver_mode": {"enabled": True},
-            "dut_config": {"max_input_power": 25.5},
-            "instruments": {
-                "signal_generator": {"address": "sim::sg2", "enabled": False},
-                "spectrum_analyzer": {"address": "sim::sa2", "enabled": True},
-                "power_supplies": {
-                    "DP8B1519": {
-                        "address": "sim::ps1",
-                        "enabled": True,
-                        "channels": {
-                            "CH1": {
-                                "voltage": {
-                                    "value": 3.3,
-                                    "protection": 5.0,
-                                    "protection_enabled": True,
-                                },
-                                "current": {
-                                    "value": 0.5,
-                                    "protection": 1.0,
-                                    "protection_enabled": True,
-                                },
-                            },
-                            "CH2": {
-                                "voltage": {"value": 12.0},
-                                "current": {"value": 2.5},
-                            },
-                        },
-                    },
-                    "DP8B0885": {"address": "sim::ps2", "enabled": True},
-                    "DP8B1191": {"address": "sim::ps3", "enabled": True},
-                },
-            },
-            "device_bindings": {
-                "spectrum_analyzer": {"visa_address": "sim::sa2", "source": "scan"},
-                "power_supplies": {
-                    "DP8B1519": {
-                        "device_key": "rigol technologies:dp8b214901519",
-                        "visa_address": "sim::ps1",
-                        "source": "scan",
-                    },
-                    "DP8B0885": {
-                        "device_key": "rigol technologies:dp8b174400885",
-                        "visa_address": "sim::ps2",
-                        "source": "scan",
-                    },
-                    "DP8B1191": {
-                        "device_key": "rigol technologies:dp8b234501191",
-                        "visa_address": "sim::ps3",
-                        "source": "scan",
-                    },
-                },
-            },
-            "power_supply_assignment": {
-                "driver_amplifier": {
-                    "power_plan": {
-                        "power_sequence": [
-                            {"supply_id": "DP8B1519", "channel": "CH1"}
-                        ],
-                        "inter_channel_delay_s": 0.0,
-                    },
-                },
-                "dut_amplifier": {
-                    "power_plan": {
-                        "power_sequence": [
-                            {"supply_id": "DP8B0885", "channel": "CH1"},
-                            {"supply_id": "DP8B1191", "channel": "CH2"},
-                            {"supply_id": "DP8B1519", "channel": "CH1"},
-                        ],
-                        "inter_channel_delay_s": 0.0,
-                    },
-                },
-            },
-        }
-
-        page = TestConfigurationHost({})
-        power = PowerConfigurationHost({})
-        page.apply_config(frozen)
-        power.apply_config(frozen)
-
-        self.assertEqual(page.session.freq_start.value(), 2.4)
-        self.assertEqual(page.session.freq_stop.value(), 2.6)
-        self.assertEqual(page.session.freq_step.value(), 0.2)
-        self.assertEqual(page.session.freq_extra.text(), "")
-        first_row = page.power_scan_plan_rows[0]
-        self.assertEqual(first_row.start_power.value(), -30.0)
-        self.assertEqual(first_row.stop_power.value(), -5.0)
-        self.assertEqual(first_row.step.value(), 0.5)
-        self.assertEqual(page.session.compression_combo.currentText(), "3dB")
-        self.assertEqual(page.session.attenuator_combo.currentText(), "30dB")
-        self.assertTrue(page.driver_mode_requested())
-        self.assertEqual(page.session.max_input_power.value(), 25.5)
-        built = page.build_config()["instruments"]
-        # 设备未启用（enabled False）时没有绑定，地址不会留在配置里。
-        self.assertNotIn("address", built["signal_generator"])
-        self.assertFalse(built["signal_generator"]["enabled"])
-        self.assertEqual(built["spectrum_analyzer"]["address"], "sim::sa2")
-        self.assertTrue(built["spectrum_analyzer"]["enabled"])
-        self.assertEqual(built["power_supplies"]["DP8B1519"]["address"], "sim::ps1")
-        self.assertEqual(
-            set(power.get_enabled_power_supplies()),
-            {"DP8B1519", "DP8B0885", "DP8B1191"},
-        )
-        channel = power.power_config_widgets["DP8B1519"]["channels"]["CH1"]
-        self.assertEqual(channel["voltage"].value(), 3.3)
-        self.assertTrue(channel["voltage_protection_enabled"].isChecked())
-        self.assertEqual(channel["current"].value(), 0.5)
-        self.assertTrue(channel["current_protection_enabled"].isChecked())
-        self.assertNotIn("voltage_protection", channel)
-        self.assertNotIn("current_protection", channel)
-        written = power.build_config()["instruments"]["power_supplies"][
-            "DP8B1519"
-        ]["channels"]["CH1"]
-        self.assertEqual(written["voltage"]["protection"], 3.63)
-        self.assertEqual(written["current"]["protection"], 0.55)
-        self.assertEqual(
-            power.driver_power_plan_editor.read_plan()["power_sequence"],
-            [{"supply_id": "DP8B1519", "channel": "CH1"}],
-        )
-        self.assertEqual(
-            power.dut_power_plan_editor.read_plan()["power_sequence"],
-            [
-                {"supply_id": "DP8B0885", "channel": "CH1"},
-                {"supply_id": "DP8B1191", "channel": "CH2"},
-                {"supply_id": "DP8B1519", "channel": "CH1"},
-            ],
-        )
-
-    def test_apply_config_matches_a_freshly_built_page(self):
-        from presentation.qt.test_configuration_host import TestConfigurationHost
-        from presentation.qt.power_configuration_host import PowerConfigurationHost
-
-        partial = {"test_frequencies": [9.0], "driver_mode": {"enabled": False}}
-        rebuilt = TestConfigurationHost(partial)
-        rebuilt_power = PowerConfigurationHost(partial)
-        page = TestConfigurationHost({})
-        power = PowerConfigurationHost({})
-        page.apply_config(_fully_valid_gui_config())
-        power.apply_config(_fully_valid_gui_config())
-        page.apply_config(partial)
-        power.apply_config(partial)
-
-        self.assertEqual(page.session.freq_start.value(), rebuilt.session.freq_start.value())
-        self.assertEqual(page.session.freq_stop.value(), rebuilt.session.freq_stop.value())
-        self.assertEqual(page.session.freq_step.value(), rebuilt.session.freq_step.value())
-        self.assertEqual(page.session.freq_extra.text(), rebuilt.session.freq_extra.text())
-        self.assertEqual(page.frequency_import_error, rebuilt.frequency_import_error)
-        self.assertEqual(page.power_scan_plan_rows[0].start_power.value(), rebuilt.power_scan_plan_rows[0].start_power.value())
-        self.assertEqual(
-            page.session.compression_combo.currentText(),
-            rebuilt.session.compression_combo.currentText(),
-        )
-        self.assertFalse(page.driver_mode_requested())
-        # 回填结果必须与直接用同一份文档构造的页面完全一致（含仪器连接信息）。
-        self.assertEqual(page.build_config(), rebuilt.build_config())
-        self.assertEqual(power.build_config(), rebuilt_power.build_config())
-        self.assertEqual(
-            power.dut_power_plan_editor.read_plan(),
-            rebuilt_power.dut_power_plan_editor.read_plan(),
-        )
-
-    def test_apply_config_reports_invalid_payload(self):
-        from presentation.qt.config_projection import ConfigBackfillError
-        from presentation.qt.test_configuration_host import TestConfigurationHost
-
-        page = TestConfigurationHost({})
-        for payload in (None, ["not", "a", "mapping"], "text"):
-            with self.subTest(payload=payload):
-                with self.assertRaises(ConfigBackfillError):
-                    page.apply_config(payload)
-
-    def test_apply_config_uses_defaults_for_invalid_field_types(self):
-        from presentation.qt.test_configuration_host import TestConfigurationHost
-        from presentation.qt.power_configuration_host import PowerConfigurationHost
-
-        page = TestConfigurationHost({})
-        power = PowerConfigurationHost({})
-        payload = {
-            "test_frequencies": ["invalid"],
-            "driver_mode": {"enabled": "false"},
-            "dut_config": {"max_input_power": "30"},
-            "instruments": {
-                "signal_generator": {"address": None, "enabled": "false"},
-                "power_supplies": {
-                    "PS1": {
-                        "address": 123,
-                        "enabled": "false",
-                        "channels": {
-                            "CH1": {
-                                "voltage": {"value": "12"},
-                                "current": {
-                                    "value": True,
-                                    "protection_enabled": "false",
-                                },
-                            }
-                        },
-                    }
-                },
-            },
-        }
-        page.apply_config(payload)
-        power.apply_config(payload)
-
-        # 字符串不是合法文本值：布尔回落默认，数字回落基线。仪器连接信息不由控件
-        # 编辑，也不在这里做类型容错，留给正式校验在连接前明确报告。
-        self.assertTrue(page.driver_mode_requested())
-        self.assertEqual(page.session.freq_start.value(), 4.0)
-        self.assertEqual(page.session.freq_stop.value(), 5.6)
-        self.assertEqual(page.session.freq_step.value(), 0.4)
-        self.assertEqual(page.session.freq_extra.text(), "5.8")
-        self.assertEqual(page.session.max_input_power.value(), 33.5)
-        channel = power.power_config_widgets["PS1"]["channels"]["CH1"]
-        self.assertEqual(channel["voltage"].value(), 0.0)
-        self.assertEqual(channel["current"].value(), 0.0)
-        self.assertFalse(channel["current_protection_enabled"].isChecked())
-
-    def test_apply_config_rejects_invalid_frequency_lists(self):
-        from presentation.qt.test_configuration_host import TestConfigurationHost
-
-        page = TestConfigurationHost({})
-        for bad in (None, "not-a-list", [], ["bad"], [True], [float("nan")], [[]]):
-            with self.subTest(bad=bad):
-                page.apply_config({"test_frequencies": bad})
-                self.assertEqual(page.session.freq_start.value(), 4.0)
-                self.assertEqual(page.session.freq_stop.value(), 5.6)
-                self.assertEqual(page.session.freq_step.value(), 0.4)
-                self.assertEqual(page.session.freq_extra.text(), "5.8")
-                self.assertTrue(page.frequency_import_error)
-                self.assertFalse(page.validate())
-
-
 class FrozenSnapshotValidationBoundaryTests(unittest.TestCase):
     """步骤 E：领域配置快照与硬件装配快照使用各自独立的校验规则。
 
@@ -1684,18 +1229,36 @@ class MultiPlanGuiToMeasurementFlowTests(unittest.TestCase):
         self.paths = PathService(self.base)
         self.stage_repository = FileStageResultRepository(paths=self.paths)
 
-    @staticmethod
-    def _destroy_page(page):
-        """离屏用例结束时销毁顶层页面，避免控件在后续用例中累积。"""
-        from PySide6.QtCore import QCoreApplication, QEvent
-
-        page.close()
-        page.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-
     def _page_with_multi_plan(self, *, driver_enabled=False):
-        """从 GUI 配置页填写两段计划，返回真实页面读数入口。"""
-        from presentation.qt.test_configuration_host import TestConfigurationHost
+        """从共享测试编辑会话填写两段计划，返回真实读数入口。"""
+        from PySide6.QtCore import QObject
+        from presentation.qt.quick.test_edit_session import TestEditSession
+
+        class _Wizard(QObject):
+            page = "test"
+
+            def write_block_reason(self):
+                return ""
+
+            def run_edit_block_reason(self):
+                return ""
+
+            def can_return_to_measurement(self):
+                return False
+
+            def return_to_measurement(self):
+                pass
+
+            def report_message(self, _message):
+                pass
+
+            def show_page(self, _page):
+                pass
+
+            def open_snapshot_name(self):
+                pass
+
+            coordinator = SimpleNamespace(can_reconnect_current_run=lambda: False)
 
         authored = _fully_valid_gui_config(driver_enabled=driver_enabled)
         editing = {
@@ -1703,21 +1266,13 @@ class MultiPlanGuiToMeasurementFlowTests(unittest.TestCase):
             for key, value in authored.items()
             if key not in {"test_plan", "run_mapping"}
         }
-        page = TestConfigurationHost(editing)
-        self.addCleanup(self._destroy_page, page)
-        first = page.power_scan_plan_rows[0]
-        first.start_power.setValue(-20.0)
-        first.step.setValue(2.0)
-        first.stop_power.setValue(-16.0)
-        page.session.scanAction("add", -1)
-        second = page.power_scan_plan_rows[1]
-        second.start_power.setValue(-16.0)
-        second.step.setValue(1.0)
-        second.stop_power.setValue(-13.0)
+        editing["signal_source"] = {"power_scan_plans": [dict(plan) for plan in self.PLANS]}
+        page = TestEditSession(_Wizard(), None)
+        page.apply_config(editing)
         return page
 
     def _official_from_page(self, page, *, driver_enabled=False):
-        """页面读数经正式 authoring 生成正式配置（而不是手工拼 DTO）。"""
+        """会话读数经正式 authoring 生成正式配置（而不是手工拼 DTO）。"""
         flat = page.build_config()
         # 正式段是 authoring 的产物，不属于编辑文档；页面只提交编辑字段。
         flat.pop("test_plan", None)

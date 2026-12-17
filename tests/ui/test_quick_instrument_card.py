@@ -1,4 +1,4 @@
-"""Device card asset parity between the Widgets and QML implementations."""
+"""QML device card uses the shared card model and asset geometry."""
 
 import os
 import unittest
@@ -17,7 +17,7 @@ from presentation.qt.instrument_card_model import (
     CARD_PICTURE_HEIGHT,
     CARD_WIDTH,
 )
-from presentation.qt.quick.host import QuickHost
+from tests.support.qml_test_host import QmlTestHost
 from presentation.qt.quick.theme import quick_theme
 from tests.support.qt_cleanup import destroy_widgets
 
@@ -28,10 +28,10 @@ class QuickInstrumentCardTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def create(self, **properties):
-        host = QuickHost()
+        host = QmlTestHost()
         self.addCleanup(destroy_widgets, host)
         host.resize(CARD_WIDTH + 40, CARD_HEIGHT + 40)
-        host.load_component("InstrumentCard.qml", properties)
+        host.load_component("DiscoveryDeviceCard.qml", properties)
         self.app.processEvents()
         self.assertEqual(host.status(), QQuickWidget.Status.Ready, host.errors())
         return host, host.rootObject()

@@ -308,40 +308,33 @@ class BindingRecordIdentityTests(unittest.TestCase):
 
 
 class PresentationDelegationTests(unittest.TestCase):
-    """页面不再自己校验：写入只经过 application 服务。"""
+    """QML 向导不再自己校验：设备选择经视图模型与 application 服务写入。"""
 
     @classmethod
     def setUpClass(cls):
-        source_path = ROOT / "presentation" / "qt" / "test_configuration_host.py"
-        cls.source = source_path.read_text(encoding="utf-8-sig")
-        cls.tree = ast.parse(cls.source)
-        cls.page = next(
-            node
-            for node in cls.tree.body
-            if isinstance(node, ast.ClassDef) and node.name == "TestConfigurationHost"
+        window_path = ROOT / "presentation" / "qt" / "quick" / "configuration_window.py"
+        cls.window_source = window_path.read_text(encoding="utf-8-sig")
+        cls.window_tree = ast.parse(cls.window_source)
+        cls.window = next(
+            node for node in cls.window_tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "ConfigurationWizard"
         )
         cls.method = next(
-            node
-            for node in cls.page.body
-            if isinstance(node, ast.FunctionDef) and node.name == "apply_device_selection"
+            node for node in cls.window.body
+            if isinstance(node, ast.FunctionDef) and node.name == "apply_discovery"
         )
-        cls.method_source = ast.get_source_segment(cls.source, cls.method)
+        cls.method_source = ast.get_source_segment(cls.window_source, cls.method)
+        cls.session_source = (
+            ROOT / "presentation" / "qt" / "configuration_session.py"
+        ).read_text(encoding="utf-8-sig")
 
-    def test_page_submits_the_selection_to_the_view_model(self):
-        """步骤 8 起页面经视图模型提交勾选结果；请求 DTO 与服务调用都在 application。"""
-        self.assertIn("self.view_model.apply_device_selection(", self.method_source)
+    def test_wizard_submits_discovery_through_the_shared_binding_helper(self):
+        self.assertIn("apply_discovered_devices(", self.method_source)
         self.assertNotIn("DeviceBindingService()", self.method_source)
+        self.assertIn("view_model.apply_device_selection(", self.session_source)
+        self.assertIn("ApplyDeviceSelectionRequest.from_assignments(", self.session_source)
 
-    def test_page_has_no_dictionary_list_compatibility_entry(self):
-        """步骤 13 删除了 ``apply_discovered_devices``：调用方只提交命令 DTO。"""
-        names = {
-            node.name
-            for node in self.page.body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
-        self.assertNotIn("apply_discovered_devices", names)
-
-    def test_page_has_no_binding_validation_loop_left(self):
+    def test_wizard_has_no_binding_validation_loop_left(self):
         for fragment in (
             "未知的测试角色",
             "make_device_key",
@@ -351,6 +344,7 @@ class PresentationDelegationTests(unittest.TestCase):
             "同一台设备不能重复绑定",
         ):
             self.assertNotIn(fragment, self.method_source)
+            self.assertNotIn(fragment, self.session_source)
 
     def test_the_view_model_submits_the_request_to_the_application_service(self):
         view_model_source = (
@@ -362,7 +356,7 @@ class PresentationDelegationTests(unittest.TestCase):
             if isinstance(node, ast.ImportFrom) and not node.level
         }
         self.assertIn("application.device_binding", modules)
-        # 视图模型只接受命令 DTO：字典列表只在发现面板的交付边界收敛（步骤 13）。
+        # 视图模型只接受命令 DTO：字典列表只在发现页的交付边界收敛（步骤 13）。
         self.assertNotIn("ApplyDeviceSelectionRequest.from_assignments(", view_model_source)
         self.assertIn("self._binding_service.apply(", view_model_source)
 

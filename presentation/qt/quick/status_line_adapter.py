@@ -1,7 +1,7 @@
 """Shared single-line status state used by the QWidget and QML status lines.
 
 纯状态对象：最近一条状态文本、消息列表与 tooltip 历史都由这里维护；本模块不导入
-``QFrame``、``QuickHost`` 或任一宿主控件，QWidget 宿主只负责装载 QML 并注入实例。
+任一 Qt 控件宿主，QML 状态行只负责展示并绑定注入的实例。
 """
 
 from html import escape

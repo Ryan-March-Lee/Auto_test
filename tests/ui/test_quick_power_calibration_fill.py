@@ -20,7 +20,7 @@ from PySide6.QtWidgets import QApplication
 
 from presentation.qt.power_card_model import POWER_CARD_WIDTH
 from presentation.qt.power_card_paint import power_card_layout
-from presentation.qt.quick.host import QuickHost
+from tests.support.qml_test_host import QmlTestHost
 from presentation.qt.quick.theme import quick_theme
 from tests.support.qt_cleanup import destroy_widgets
 
@@ -94,7 +94,7 @@ class QuickCalibrationFillTests(unittest.TestCase):
         cls.cal_rects = {c.channel: c.calibration_toggle for c in layout.channels}
 
     def card(self, ch1_marked, ch2_marked):
-        host = QuickHost()
+        host = QmlTestHost()
         self.addCleanup(destroy_widgets, host)
         host.resize(POWER_CARD_WIDTH, 186)
         host.load_component("PowerCard.qml", {

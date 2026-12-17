@@ -79,7 +79,6 @@ class PowerCardMorphSceneImportTests(unittest.TestCase):
                 "-c",
                 "import sys, presentation.qt.power_card_morph_scene; "
                 "print(sorted(m for m in sys.modules if m.startswith('PySide6.QtWidgets')));"
-                "print('presentation.qt.power_configuration_host' in sys.modules);"
                 "print('presentation.qt.quick.card_paint_types' in sys.modules)",
             ],
             cwd=ROOT,
@@ -89,7 +88,7 @@ class PowerCardMorphSceneImportTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = result.stdout.splitlines()
-        self.assertEqual(lines, ["[]", "False", "False"])
+        self.assertEqual(lines, ["[]", "False"])
 
 
 class PowerCardMorphSceneSurfaceTests(unittest.TestCase):

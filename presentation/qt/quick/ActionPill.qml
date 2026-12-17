@@ -2,7 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import ParityAction 1.0
 
-// 页面主操作胶囊按钮：与 Widgets 的 ``action_button.AnimatedActionButton`` 同一外观与时间轴。
+// 页面主操作胶囊按钮：使用共享样式令牌与时间轴绘制。
 //
 // 胶囊高 ``theme.actionPillHeight``（30）、左右内边距 ``theme.actionPillPaddingX``（22）、
 // 四边留 ``theme.actionGlowMargin``（8）画光晕、上浮投影与按下缩放；文字
@@ -27,7 +27,7 @@ Item {
     property bool pressed: false
     property bool visualFocus: false
     property bool cardEnabled: true
-    //: 描边层级（Widgets 的 ``OutlineActionButton``）：白底 + 2px 边，没有填充动效。
+    //: 描边层级：白底 + 2px 边，没有填充动效。
     property bool outline: false
     signal clicked()
 

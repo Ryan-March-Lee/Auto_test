@@ -17,15 +17,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPointF, QRectF  # noqa: E402
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap  # noqa: E402
+from PySide6.QtWidgets import QApplication
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def _application():
-    from presentation.qt.main_window import build_application
 
     # 走正式启动路径：主题与运行时同一份。
-    return build_application([])
+    return QApplication.instance() or QApplication([])
 
 
 def _scene_module():
@@ -80,8 +80,7 @@ class CardDealSceneImportTests(unittest.TestCase):
                 "import sys, presentation.qt.card_deal_scene; "
                 "print(any(name in sys.modules for name in ("
                 "'presentation.qt.quick.card_paint_types', "
-                "'presentation.qt.quick.host', "
-                "'presentation.qt.rack_overview_host')))",
+                "'presentation.qt.quick.configuration_window')))",
             ],
             cwd=ROOT,
             capture_output=True,

@@ -1,4 +1,4 @@
-"""Behavior of the shared Agg-to-QML chart surface."""
+"""Shared Agg-to-QML plot surface behavior (test mount only; no production Widgets host)."""
 
 import os
 from pathlib import Path
@@ -11,15 +11,52 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from presentation.qt.quick.application_window import load_application_window
-from presentation.qt.quick.plot import QuickPlot
-from presentation.qt.quick.plot_widget import QuickPlotWidget
+from presentation.qt.quick.plot import QuickPlot, _AggPlot
 from presentation.qt.plot_figure import CABLE_LOSS_PANELS, PlotTargetBand
 from presentation.qt.realtime_plot import RealTimePlotWidget
+from tests.support.qml_test_host import QmlTestHost
 from tests.support.qt_cleanup import destroy_widgets
 from tests.support.quick_controls import click_quick_control, quick_control
 from tests.support.quick_stage_rail import wait_for_quick
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+
+class _TestPlotHost(QmlTestHost, _AggPlot):
+    """Test-only Qt Quick widget mount around the shared plot scheduling mixin."""
+
+    def __init__(self, parent=None, panels=None, *, draw_interval_ms=_AggPlot.DRAW_INTERVAL_MS):
+        super().__init__(parent)
+        self.setObjectName("quickPlotPanel")
+        self.setMinimumSize(480, 370)
+        self._setup_frame("plot", draw_interval_ms)
+        self.engine().addImageProvider("plot", self._provider)
+        self.load_component("PlotFrame.qml", {
+            "adapter": self._adapter, "frequencyNavigation": False,
+        })
+        self._init_plot(panels)
+
+    def _frame_size(self):
+        height = self.rootObject().property("plotHeight") if self.rootObject() else self.height()
+        return max(480, self.width()), max(340, int(height))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._request_draw()
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.invalidate_background()
+
+    def event(self, event):
+        handled = super().event(event)
+        if event.type() == QEvent.Type.DevicePixelRatioChange and hasattr(self, "_timer"):
+            self._request_draw()
+        return handled
 
 
 class QuickPlotTests(unittest.TestCase):
@@ -28,7 +65,7 @@ class QuickPlotTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def _chart(self):
-        chart = QuickPlotWidget(panels=CABLE_LOSS_PANELS)
+        chart = _TestPlotHost(panels=CABLE_LOSS_PANELS)
         self.addCleanup(destroy_widgets, chart)
         chart.resize(820, 540)
         chart.show()
@@ -149,7 +186,7 @@ ApplicationWindow {{
             self.assertTrue(wait_for_quick(lambda: chart.figure.dpi == 250))
 
     def test_snapshot_is_coalesced_while_hidden_and_published_on_show(self):
-        chart = QuickPlotWidget(panels=CABLE_LOSS_PANELS)
+        chart = _TestPlotHost(panels=CABLE_LOSS_PANELS)
         self.addCleanup(destroy_widgets, chart)
         chart.resize(820, 540)
         chart.show()
@@ -201,7 +238,7 @@ ApplicationWindow {{
                 "gain": [24, 25], "efficiency": [5, 12], "dc_power": [0.5, 1.2],
             }}),
         ):
-            quick = QuickPlotWidget(panels=panels)
+            quick = _TestPlotHost(panels=panels)
             legacy = RealTimePlotWidget(panels=panels)
             self.addCleanup(destroy_widgets, quick, legacy)
             quick.show()
@@ -218,15 +255,18 @@ ApplicationWindow {{
                     self.assertEqual(list(line.get_xdata()), list(baseline.get_xdata()))
                     self.assertEqual(list(line.get_ydata()), list(baseline.get_ydata()))
 
-    def test_widget_owns_image_provider_and_throttle_timer(self):
-        chart = QuickPlotWidget(panels=CABLE_LOSS_PANELS)
+    def test_mount_owns_image_provider_and_throttle_timer(self):
+        chart = _TestPlotHost(panels=CABLE_LOSS_PANELS)
         self.addCleanup(destroy_widgets, chart)
         chart.resize(820, 540)
         chart.show()
-        self.assertEqual(QuickPlotWidget.__module__, "presentation.qt.quick.plot_widget")
         self.assertIs(chart.engine().imageProvider("plot"), chart._provider)
         self.assertIs(chart._timer.parent(), chart)
         self.assertTrue(chart._timer.isSingleShot())
         self.assertEqual(chart._timer.interval(), 100)
         chart.hide()
         self.assertFalse(chart._timer.isActive())
+
+
+if __name__ == "__main__":
+    unittest.main()

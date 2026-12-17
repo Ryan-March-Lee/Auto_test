@@ -68,8 +68,7 @@ class WelcomePaintImportTests(unittest.TestCase):
                 sys.executable,
                 "-c",
                 "import sys, presentation.qt.welcome_paint; "
-                "print(sorted(m for m in sys.modules if m.startswith('PySide6.QtWidgets')));"
-                "print('presentation.qt.quick.host' in sys.modules);",
+                "print(sorted(m for m in sys.modules if m.startswith('PySide6.QtWidgets')))",
             ],
             cwd=ROOT,
             capture_output=True,
@@ -77,7 +76,7 @@ class WelcomePaintImportTests(unittest.TestCase):
             env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), ["[]", "False"])
+        self.assertEqual(result.stdout.splitlines(), ["[]"])
 
 
 class WelcomePaintSurfaceTests(unittest.TestCase):

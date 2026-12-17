@@ -3,7 +3,7 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
-// 测量页左栏的“最近状态”一行：与 Widgets 的 StatusPanel 同一条面板。
+// 测量页左栏的“最近状态”一行：共享状态适配器的单行展示。
 //
 // 标题“最近状态”用次级文字色加粗；状态文本只占一行，鼠标可选、tooltip 里留最近
 // 几条完整消息（Widgets 侧是 QLabel + tooltip，这里用只读 TextField 保持可选中）。

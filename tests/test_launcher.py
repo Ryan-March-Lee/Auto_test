@@ -419,33 +419,26 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(list(parameters), ["silent", "quick_preview"])
         self.assertIs(parameters["silent"].default, False)
         self.assertIs(parameters["quick_preview"].default, False)
-        self.assertNotIn("presentation.qt.main_window", inspect.getsource(launcher))
+        self.assertIn("presentation.qt.quick.configuration_window", inspect.getsource(launcher))
 
     def test_default_entry_starts_the_independent_qml_window(self):
-        mixed = types.ModuleType("presentation.qt.main_window")
-        mixed.main = Mock()
         preview = types.ModuleType("presentation.qt.quick.configuration_window")
         preview.run_application = Mock(return_value=0)
-        with patch.dict(sys.modules, {mixed.__name__: mixed, preview.__name__: preview}):
+        with patch.dict(sys.modules, {preview.__name__: preview}):
             self.assertTrue(launcher.launch_gui(silent=True))
             preview.run_application.assert_called_once_with([])
-            mixed.main.assert_not_called()
 
     def test_quick_preview_starts_qml_and_preserves_diagnostics(self):
-        mixed = types.ModuleType("presentation.qt.main_window")
-        mixed.main = Mock()
         preview = types.ModuleType("presentation.qt.quick.configuration_window")
         preview.run_application = Mock(return_value=0)
-        with patch.dict(sys.modules, {mixed.__name__: mixed, preview.__name__: preview}):
+        with patch.dict(sys.modules, {preview.__name__: preview}):
             self.assertTrue(launcher.launch_gui(quick_preview=True, silent=True))
             preview.run_application.assert_called_once_with([])
-            mixed.main.assert_not_called()
             preview.run_application.side_effect = RuntimeError("ConfigurationWindow.qml:4:5: MissingPage")
             stderr = io.StringIO()
             with redirect_stderr(stderr):
                 self.assertFalse(launcher.launch_gui(quick_preview=True, silent=True))
             self.assertIn("ConfigurationWindow.qml:4:5", stderr.getvalue())
-            mixed.main.assert_not_called()
 
     def test_default_and_quick_preview_report_nonzero_qml_exit(self):
         preview = types.ModuleType("presentation.qt.quick.configuration_window")

@@ -26,7 +26,6 @@ from presentation.qt.measurement_state import (
 ROOT = Path(__file__).resolve().parents[2]
 QT_ROOT = ROOT / "presentation" / "qt"
 CONTROLS_SOURCE = QT_ROOT / "measurement_controls.py"
-PAGE_NAMES = ("cable_loss_page.py", "driver_mapping_page.py", "amplifier_page.py")
 
 
 class _Sink:
@@ -287,73 +286,7 @@ class StateIsActiveTests(unittest.TestCase):
             state_is_active(state)
 
 
-class MeasurementPagesUseThePresenterTests(unittest.TestCase):
-    """三个页面不再各自写按钮可用性判断，也不再直接调用 setEnabled。"""
-
-    def test_pages_declare_actions_and_delegate_both_state_and_terminal_events(self):
-        expected_actions = {
-            "cable_loss_page.py": {
-                "START", "STOP",
-            },
-            "driver_mapping_page.py": {
-                "START", "STOP",
-            },
-            "amplifier_page.py": {
-                "START", "STOP",
-            },
-        }
-        for name in PAGE_NAMES:
-            with self.subTest(page=name):
-                source = (QT_ROOT / name).read_text(encoding="utf-8")
-                self.assertIn("MeasurementControlPresenter", source)
-                self.assertNotIn("setEnabled", source)
-                tree = ast.parse(source, name)
-                classes = [
-                    node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
-                ]
-                self.assertTrue(classes)
-                methods = {
-                    node.name: node
-                    for node in ast.walk(tree)
-                    if isinstance(node, ast.FunctionDef)
-                }
-                state_attributes = {
-                    node.attr
-                    for node in ast.walk(methods["_on_state_changed"])
-                    if isinstance(node, ast.Attribute)
-                }
-                quick = name in {
-                    "cable_loss_page.py",
-                    "driver_mapping_page.py",
-                    "amplifier_page.py",
-                }
-                self.assertIn("_refresh_controls" if quick else "apply", state_attributes)
-                if quick:
-                    self.assertTrue(any(isinstance(node, ast.Attribute) and node.attr == "availability"
-                                        for node in ast.walk(methods["_refresh_controls"])))
-                for terminal in ("_on_error", "_on_stopped", "_on_finished"):
-                    terminal_attributes = {
-                        node.attr
-                        for node in ast.walk(methods[terminal])
-                        if isinstance(node, ast.Attribute)
-                    }
-                    if quick:
-                        self.assertTrue(
-                            {"_refresh_controls", "_publish_idle_controls"}
-                            & terminal_attributes
-                        )
-                    else:
-                        self.assertIn("show_idle", terminal_attributes)
-
-                declared = {
-                    node.attr
-                    for node in ast.walk(tree)
-                    if isinstance(node, ast.Attribute)
-                    and isinstance(node.value, ast.Name)
-                    and node.value.id == "MeasurementAction"
-                }
-                self.assertEqual(declared, expected_actions[name])
-
+class MeasurementControlsModuleTests(unittest.TestCase):
     def test_auxiliary_inputs_follow_the_external_session_fact(self):
         first = _Sink()
         second = _Sink()

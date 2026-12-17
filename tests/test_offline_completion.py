@@ -71,11 +71,11 @@ class _Events:
 
 
 class OfflineCompletionTests(unittest.TestCase):
-    def test_measurement_workers_are_created_outside_main_window_module(self):
+    def test_measurement_workers_are_created_outside_qml_window_module(self):
         import ast
 
         project_root = Path(__file__).resolve().parents[1]
-        gui_source = (project_root / "presentation" / "qt" / "main_window.py").read_text(encoding="utf-8-sig")
+        gui_source = (project_root / "presentation" / "qt" / "quick" / "configuration_window.py").read_text(encoding="utf-8-sig")
         class_names = {
             node.name
             for node in ast.walk(ast.parse(gui_source))

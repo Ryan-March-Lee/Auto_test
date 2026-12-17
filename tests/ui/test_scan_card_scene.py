@@ -59,13 +59,16 @@ class ScanCardSceneImportTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "[]", "场景模块不得导入 QWidget")
 
-    def test_scene_module_does_not_import_the_widgets_host(self):
+    def test_scene_module_import_closure_stays_on_shared_pure_modules(self):
         result = subprocess.run(
             [
                 sys.executable,
                 "-c",
                 "import sys, presentation.qt.scan_card_scene; "
-                "print('presentation.qt.scan_card' in sys.modules)",
+                "allowed = {'presentation.qt', 'presentation.qt.photon_card', "
+                "'presentation.qt.scan_card_scene', 'presentation.qt.theme'}; "
+                "print(sorted(m for m in sys.modules "
+                "if m.startswith('presentation.qt.') and m not in allowed))",
             ],
             cwd=ROOT,
             capture_output=True,
@@ -73,7 +76,7 @@ class ScanCardSceneImportTests(unittest.TestCase):
             env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "False", "场景模块不得反向导入宿主")
+        self.assertEqual(result.stdout.strip(), "[]", "场景模块不得带入宿主或页面模块")
 
 
 class ScanCardSceneSurfaceTests(unittest.TestCase):

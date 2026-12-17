@@ -1,4 +1,4 @@
-﻿pragma ComponentBehavior: Bound
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
@@ -674,7 +674,7 @@ Rectangle {
             // ---- 左右两张仪器卡片：与设备发现页同一份卡片资产 --------------------
             //: Widgets 只给“这次真的被选中的仪器”画侧卡（``_signal`` / ``_spectrum`` 为
             //: ``None`` 时整张不画）。因此这里也按绑定标签判断：只选电源时没有侧卡。
-            InstrumentCard {
+            DiscoveryDeviceCard {
                 id: signalCard
                 objectName: "rackSignalSource"
                 visible: root.form.state.source.length > 0 && root.showTiles
@@ -693,7 +693,7 @@ Rectangle {
                 selectable: true
                 cardEnabled: false
             }
-            InstrumentCard {
+            DiscoveryDeviceCard {
                 id: spectrumCard
                 objectName: "rackSpectrumAnalyzer"
                 visible: root.form.state.analyzer.length > 0 && root.showTiles

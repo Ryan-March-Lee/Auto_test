@@ -67,28 +67,26 @@ class ImportTargetTests(unittest.TestCase):
 
 
 class ClosureTests(unittest.TestCase):
-    def test_closure_follows_a_forbidden_edge_to_the_widget_container(self):
-        """闭包沿相对导入继续走，能把“独立入口到达 Widgets 宿主”报出来。"""
+    def test_test_edit_session_closure_stays_on_shared_quick_modules(self):
         closure = presentation_closure(
             ROOT / "presentation" / "qt" / "quick" / "test_edit_session.py",
             QUICK_MODULE,
         )
 
         self.assertIn("presentation.qt.configuration_fields", closure)
-        self.assertNotIn("presentation.qt.test_configuration_host", closure)
-        self.assertNotIn("presentation.qt.quick.configuration_form", closure)
+        self.assertNotIn("PySide6.QtWidgets", closure)
+        self.assertNotIn("presentation.qt.quick.configuration_window", closure)
 
-    def test_closure_reaches_widgets_when_the_entry_really_imports_them(self):
-        """反向验证：混合测试配置宿主的导入闭包必须列出共享会话与 QML 宿主模块。"""
+    def test_configuration_window_closure_stays_on_qml_production_modules(self):
         closure = presentation_closure(
-            ROOT / "presentation" / "qt" / "test_configuration_host.py",
-            "presentation.qt.test_configuration_host",
+            ROOT / "presentation" / "qt" / "quick" / "configuration_window.py",
+            "presentation.qt.quick.configuration_window",
         )
 
-        self.assertIn("presentation.qt.test_configuration_host", closure)
         self.assertIn("presentation.qt.quick.test_edit_session", closure)
-        self.assertIn("presentation.qt.quick.host", closure)
+        self.assertIn("presentation.qt.quick.power_edit_session", closure)
         self.assertIn("presentation.qt.config_form_bindings", closure)
+        self.assertNotIn("PySide6.QtWidgets", closure)
 
 
 if __name__ == "__main__":

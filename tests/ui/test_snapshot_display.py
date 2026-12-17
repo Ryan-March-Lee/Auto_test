@@ -59,7 +59,7 @@ class QuickSnapshotImportTests(unittest.TestCase):
         )
 
         self.assertIn("presentation.qt.snapshot_display", targets)
-        self.assertNotIn("presentation.qt.configuration_snapshot_dialog", targets)
+        self.assertNotIn("presentation.qt.quick.configuration_window", targets)
 
 
 if __name__ == "__main__":

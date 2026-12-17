@@ -1,6 +1,6 @@
 """“查找设备”卡片的留白与悬停度量：Widgets 宿主与 QML 主题共用同一份数值。
 
-这些值原先定义在 :mod:`presentation.qt.scan_card`（QWidget 宿主）里；独立 QML 路径只经
+这些值原先放在旧 QWidget 宿主里；独立 QML 路径只经
 ``quick/theme.py`` 读它们，却因此把整个宿主模块带进模块级闭包。本模块只做数值登记，
 不导入 Qt，也不导入任何宿主。
 

@@ -1732,12 +1732,23 @@ class ConfigurationPagePortTests(unittest.TestCase):
         import os
 
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QObject
         from PySide6.QtWidgets import QApplication
 
-        from presentation.qt.test_configuration_host import TestConfigurationHost
+        from presentation.qt.quick.test_edit_session import TestEditSession
 
         self.assertIsNotNone(QApplication.instance() or QApplication([]))
-        page = TestConfigurationHost({})
+
+        class _Wizard(QObject):
+            page = "test"
+
+            def write_block_reason(self):
+                return ""
+
+            def run_edit_block_reason(self):
+                return ""
+
+        page = TestEditSession(_Wizard(), None)
         self.assertIsInstance(page, TestConfigurationPagePort)
 
     def test_building_configuration_requires_a_bound_page(self):

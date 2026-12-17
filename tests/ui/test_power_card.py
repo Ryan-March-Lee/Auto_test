@@ -31,7 +31,7 @@ from presentation.qt.power_card_model import (  # noqa: E402
     PowerSupplyCardData,
     power_card_data,
 )
-from presentation.qt.quick.host import QuickHost  # noqa: E402
+from tests.support.qml_test_host import QmlTestHost  # noqa: E402
 from presentation.qt.quick.theme import quick_theme  # noqa: E402
 from tests.support.quick_controls import click_quick_control, quick_control  # noqa: E402
 
@@ -381,7 +381,7 @@ class PowerCardQmlTests(unittest.TestCase):
         form = _RecordingForm(driver=driver, editable=editable)
         ch1 = _channel("driver", calibration=False) if ch1 is None else ch1
         ch2 = _channel("driver", calibration=False) if ch2 is None else ch2
-        host = QuickHost()
+        host = QmlTestHost()
         host.resize(POWER_CARD_WIDTH, POWER_CARD_HEIGHT)
         host.load_component(
             "PowerCard.qml",
@@ -397,7 +397,7 @@ class PowerCardQmlTests(unittest.TestCase):
         host.show()
         for _ in range(10):
             self.application.processEvents()
-        self.assertEqual(host.status(), QuickHost.Status.Ready, host.errors())
+        self.assertEqual(host.status(), QmlTestHost.Status.Ready, host.errors())
         self.addCleanup(self._destroy, host)
         return host, form
 

@@ -23,7 +23,7 @@ from PySide6.QtCore import Property, QCoreApplication, QEvent, Slot
 from PySide6.QtWidgets import QApplication
 
 from presentation.qt.quick.discovery import DeviceListModel
-from presentation.qt.quick.host import QuickHost
+from tests.support.qml_test_host import QmlTestHost
 from tests.support.quick_controls import quick_control
 from tests.support.quick_stage_rail import wait_for_quick
 
@@ -132,14 +132,14 @@ class DiscoveryDealGateTests(unittest.TestCase):
         self.app.processEvents()
 
     def mount(self, form=None):
-        host = QuickHost()
+        host = QmlTestHost()
         self.hosts.append(host)
         self.form = form or DealFormStub()
         host.resize(1280, 820)
         host.load_component("DeviceDiscovery.qml", {"form": self.form})
         for _ in range(10):
             self.app.processEvents()
-        self.assertEqual(host.status(), QuickHost.Status.Ready, host.errors())
+        self.assertEqual(host.status(), QmlTestHost.Status.Ready, host.errors())
         self.host = host
         return host.rootObject()
 

@@ -11,19 +11,18 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
 import shiboken6
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication
 
 from application.dto.measurement_events import RecoveryProgressEvent
 from app.gui_runtime import _CallbackEventSink
 from infrastructure.filesystem.paths import PathService
-from presentation.qt.amplifier_page import AmplifierPage
 from presentation.qt.measurement_controller import MeasurementController
 from presentation.qt.measurement_controller_contract import MeasurementCommand
 from presentation.qt.measurement_state import MeasurementKind, MeasurementStatus
 from presentation.qt.quick.configuration_window import build_configuration_window
 from presentation.qt.workers import AmplifierWorker
 from tests.contract_doubles import contract_run
-from tests.support.qt_cleanup import destroy_qml_window, destroy_widgets, flush_deferred_deletes
+from tests.support.qt_cleanup import destroy_qml_window, flush_deferred_deletes
 from tests.support.quick_controls import click_quick_control, quick_control
 from tests.support.quick_stage_rail import wait_for_quick
 
@@ -126,34 +125,13 @@ class AmplifierRecoveryProgressTests(unittest.TestCase):
         self.assertFalse(window.isVisible())
         self.assertEqual(self.errors, [])
 
-        # 分别经过 Widgets 页面和 Quick 测量会话的公开关闭入口。
+        # 经过 Quick 测量会话的公开关闭入口。
         close_owner()
         close_owner()
         self.assertTrue(recovery.closed)
         recovery.receive(reconnecting, controller.state)
         recovery.sync_state(controller.state)
         self.assertIsNone(recovery.window)
-
-    def test_widget_amplifier_page(self):
-        controller = MeasurementController({MeasurementKind.AMPLIFIER: self._worker},
-                                           lambda: "config.json")
-        page = AmplifierPage(
-            config_path_provider=lambda: "config.json", run_provider=lambda: self.run,
-            driver_mode_provider=lambda: False, connection_dialog_factory=lambda *_: None,
-            plot_widget_factory=QWidget,
-        )
-        host = QWidget()
-        page.setParent(host)
-
-        def cleanup():
-            page.close()  # 页面生命周期入口，控件由宿主一并销毁。
-            destroy_widgets(host)
-
-        self.addCleanup(cleanup)
-        page.bind_controller(controller)
-        host.show()
-        page.show()
-        self._exercise_recovery(controller, page, host.windowHandle(), page.close)
 
     def test_quick_amplifier_session(self):
         temporary = TemporaryDirectory()

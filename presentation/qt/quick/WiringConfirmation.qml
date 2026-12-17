@@ -3,7 +3,7 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
-// 接线确认：与 Widgets 的 ConnectionDialog 同一张图 + 同一组动作。
+// 接线确认：共享接线渲染器生成的图像与确认动作。
 //
 // 连接图由 Python 侧用 Matplotlib 渲染成位图（与 Widgets 共用 build_diagram），这里只负责
 // PreserveAspectFit 铺满、加载失败时用警示红说明原因，底部“取消/关闭”与“我已正确连接”

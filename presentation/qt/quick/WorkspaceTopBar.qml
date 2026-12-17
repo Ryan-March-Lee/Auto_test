@@ -2,7 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
 
-// 工作台顶栏：与 Widgets 的 ``measurement_workspace._build_top_bar`` 同一条 52px 行。
+// 工作台顶栏：与共享工作台布局保持同一条 52px 行。
 //
 // 白到极浅蓝的竖向渐变 + 底部 1px 冷蓝分隔线；左侧阶段条铺满剩余宽度，右侧 1px 分隔、
 // 模式徽标、“动效”开关与“配置”工具入口，左右留 16px、间距 12px。

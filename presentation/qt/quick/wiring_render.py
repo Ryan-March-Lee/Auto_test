@@ -1,8 +1,8 @@
-"""Render a connection diagram to an Agg image for both wiring hosts.
+"""Render a connection diagram to an Agg image for the QML wiring overlay.
 
 The renderer owns the Agg canvas and the failure reason only. It deliberately
-imports neither ``QDialog`` nor ``QuickHost``: the native confirmation window
-and the QML overlay each consume the same ``(figure, frame, reason)`` result.
+imports no Qt widgets: the QML confirmation overlay consumes the
+``(figure, frame, reason)`` result and shares one Agg implementation.
 """
 
 from matplotlib.backends.backend_agg import FigureCanvasAgg

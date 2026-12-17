@@ -61,12 +61,9 @@ _IMPORT_PROBE = textwrap.dedent(
         if name.startswith("PySide6")
         or name
         in {
-            "presentation.qt.cable_loss_page",
-            "presentation.qt.driver_mapping_page",
-            "presentation.qt.amplifier_page",
             "presentation.qt.quick.measurement_session",
             "presentation.qt.quick.workspace",
-            "presentation.qt.quick.host",
+            "presentation.qt.quick.configuration_window",
         }
     )
     print(";".join(forbidden))

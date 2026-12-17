@@ -814,26 +814,29 @@ class ConfigurationViewModelBoundaryTests(unittest.TestCase):
             set(),
         )
 
-    def test_configuration_host_delegates_state_and_actions_to_the_view_model(self):
-        page_source = (
-            ROOT / "presentation" / "qt" / "test_configuration_host.py"
+    def test_qml_wizard_delegates_state_and_actions_to_the_view_model(self):
+        window_source = (
+            ROOT / "presentation" / "qt" / "quick" / "configuration_window.py"
+        ).read_text(encoding="utf-8-sig")
+        session_source = (
+            ROOT / "presentation" / "qt" / "quick" / "test_edit_session.py"
         ).read_text(encoding="utf-8-sig")
 
-        self.assertIn("from application.configuration_view_model import", page_source)
-        self.assertIn("self.view_model.apply_device_selection(", page_source)
-        self.assertIn("self.view_model.update_form(", page_source)
-        self.assertIn("self.view_model.update_test_parameters(", page_source)
-        self.assertIn("self.view_model.set_run_status(", page_source)
-        self.assertIn("self.view_model.mark_clean()", page_source)
-        self.assertNotIn("DeviceBindingService()", page_source)
+        self.assertIn("from application.configuration_view_model import", window_source)
+        self.assertIn("ConfigurationViewModel()", window_source)
+        self.assertIn("apply_discovered_devices(self.view_model,", window_source)
+        self.assertIn("TestEditSession(self, self.view_model)", window_source)
+        self.assertIn("self.view_model.set_run_status(", session_source)
+        self.assertIn("self.view_model.run_status", session_source)
+        self.assertNotIn("DeviceBindingService()", session_source)
 
-    def test_page_no_longer_copies_the_binding_validation_loop(self):
-        """步骤 5 的边界保持不变：页面不出现三轮校验的服务调用与规则副本。"""
-        page_source = (
-            ROOT / "presentation" / "qt" / "test_configuration_host.py"
+    def test_qml_sessions_do_not_copy_the_binding_validation_loop(self):
+        """步骤 5 的边界保持不变：会话不出现三轮校验的服务调用与规则副本。"""
+        session_source = (
+            ROOT / "presentation" / "qt" / "configuration_session.py"
         ).read_text(encoding="utf-8-sig")
         for rule_copy in ("_checked_devices", "supply_id_problem(", "binding_identity_problem("):
-            self.assertNotIn(rule_copy, page_source)
+            self.assertNotIn(rule_copy, session_source)
 
 
 if __name__ == "__main__":

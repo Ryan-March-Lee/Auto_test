@@ -3,7 +3,7 @@
 这里不构造 Qt 控件：``WorkspaceRunState`` 与 ``mode_text`` 都是纯 Python，
 ``WorkspaceRunState`` 只把 ``ControllerState`` 的 ``kind`` / ``status`` 折叠成阶段条的
 ``StageState``，``mode_text`` 只把驱放模式与仿真事实折成共用文案。真实窗口的信号接线
-在 ``tests/integration/test_main_window_flow.py``。
+在 ``tests/integration/test_independent_configuration_wizard.py``。
 
 锁定的行为：
 

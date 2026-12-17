@@ -2,8 +2,8 @@
 
 D0 把“独立 QML 窗口是否会连带加载 Widgets 宿主”固化成契约；D7 把基线清零：
 
-- 静态：从独立窗口装配入口出发的**模块级**导入闭包不得指向 QWidget、QQuickWidget、
-  QuickHost 或页面装配；函数内惰性导入必须逐行登记调用条件，是否真的被触发由运行时判定；
+- 静态：从独立窗口装配入口出发的**模块级**导入闭包不得指向 QWidget、QQuickWidget
+  等 Widgets 宿主绑定；函数内惰性导入必须逐行登记调用条件，是否真的被触发由运行时判定；
 - 运行时：在独立子进程里用生产装配 ``build_configuration_window`` 离屏装配窗口并走配置页
   导航，``sys.modules`` 实际加载的宿主模块必须为空；
 - 基线只减不增：新增边必须失败并输出文件与行号。
@@ -102,7 +102,7 @@ class InjectedEdgeNegativeTests(unittest.TestCase):
 
     _HOST_MODULE = "from PySide6.QtQuickWidgets import QQuickWidget\n"
     _INJECTED_MODULE = (
-        "from .host import QuickHost\n"
+        "from .legacy_host import LegacyHost\n"
         "from PySide6.QtWidgets import QWidget\n"
     )
 
@@ -112,7 +112,7 @@ class InjectedEdgeNegativeTests(unittest.TestCase):
         for directory in (root / "presentation", root / "presentation" / "qt"):
             (directory / "__init__.py").write_text("", encoding="utf-8")
         (package / "__init__.py").write_text("", encoding="utf-8")
-        (package / "host.py").write_text(self._HOST_MODULE, encoding="utf-8")
+        (package / "legacy_host.py").write_text(self._HOST_MODULE, encoding="utf-8")
         (package / "workspace.py").write_text(self._INJECTED_MODULE, encoding="utf-8")
         return "presentation.qt.quick.workspace"
 
@@ -125,7 +125,7 @@ class InjectedEdgeNegativeTests(unittest.TestCase):
             failures = gate_failures((module_edges, lazy_edges), baseline=())
         self.assertEqual(
             {edge.target for edge in module_edges},
-            {"PySide6.QtQuickWidgets", "PySide6.QtWidgets", "presentation.qt.quick.host"},
+            {"PySide6.QtQuickWidgets", "PySide6.QtWidgets", "presentation.qt.quick.legacy_host"},
         )
         joined = "\n".join(failures)
         self.assertIn(

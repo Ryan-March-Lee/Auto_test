@@ -137,7 +137,7 @@ class PageControllerBindingTests(unittest.TestCase):
         from presentation.qt import pages
 
         self.assertIsInstance(_Bound(), PageControllerBindingMixin)
-        self.assertIs(pages.BasePage.__mro__[1], PageControllerBindingMixin)
+        self.assertEqual(pages.__all__, ["PageContext"])
         self.assertNotIn("PageControllerBindingMixin", pages.__all__)
 
     def test_importing_the_binding_module_does_not_load_pages_or_hosts(self):
@@ -148,8 +148,7 @@ class PageControllerBindingTests(unittest.TestCase):
             "print(json.dumps({\n"
             "    'pages': [n for n in names if n == 'presentation.qt.pages'],\n"
             "    'hosts': [n for n in names if n in (\n"
-            "        'PySide6.QtWidgets', 'PySide6.QtQuickWidgets',\n"
-            "        'presentation.qt.quick.host')],\n"
+            "        'PySide6.QtWidgets', 'PySide6.QtQuickWidgets')],\n"
             "}))\n"
         )
         completed = subprocess.run(

@@ -53,7 +53,7 @@ INSTRUMENT_PICTURE_DIR = (
 )
 
 # 卡片尺寸：所有卡片同宽等高，成行排列时不会参差。“查找设备”那张卡片按钮
-# （:mod:`presentation.qt.scan_card`）也取这一份尺寸，并且与仪器卡片共用同一个圆角
+# 也取这一份尺寸，并且与仪器卡片共用同一个圆角
 # （:data:`presentation.qt.theme.CARD_RADIUS`），所以按钮始终和仪器卡片同形同大；
 # 要改卡片大小只改这里。CARD_WIDTH 是宽窗口下的理想宽度；结果区排不下 6 张时按
 # CARD_MIN_WIDTH 等比收窄，卡片不会被挤成一条窄带，也不会因此退到 5 张换行。
@@ -332,7 +332,7 @@ _PICTURES = _PictureCache()
 def instrument_picture(path: Path | None) -> InstrumentPicture:
     """按路径取已解码的仪器图（含主体包围盒）；同一张图只解码一次。
 
-    真实卡片（:class:`InstrumentImage`）与动画正面（:mod:`presentation.qt.card_assets`）
+    QML 设备卡片与动画正面（:mod:`presentation.qt.card_assets`）
     都从这里取图：两边看到的是同一张位图、同一个主体边界，因此动画正面不需要截取控件。
     """
     return _PICTURES.picture(path)

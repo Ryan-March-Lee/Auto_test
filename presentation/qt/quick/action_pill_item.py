@@ -1,18 +1,15 @@
-"""把页面主操作胶囊与描边胶囊画成 ``QQuickPaintedItem``：与 Widgets 同一份画法。
+"""把页面主操作胶囊与描边胶囊画成 ``QQuickPaintedItem``。
 
-Widgets 的 :class:`presentation.qt.action_button.AnimatedActionButton` 与
-:class:`~presentation.qt.action_button.OutlineActionButton` 在 ``paintEvent`` 里自绘：
-投影、胶囊、从中心展开的圆形色块（**用胶囊轮廓裁**，因此色块落在圆角里）、随填充变宽的
-外圈光晕、被色块扫过转白的文字、键盘焦点框。
+绘制内容包括投影、胶囊、从中心展开的圆形色块（**用胶囊轮廓裁**，因此色块落在圆角里）、
+随填充变宽的外圈光晕、被色块扫过转白的文字与键盘焦点框。
 
 QML 侧原先用 ``Rectangle`` 拼这套外观，但 ``Rectangle`` 的 ``clip`` 只按矩形裁，圆形色块
-会溢出到圆角外面（基线里“下一步”可用时是一块带硬直边的蓝方块，Widgets 是圆角胶囊）。
-声明式组件没有等价的“按路径裁剪”，因此这里把整块绘制搬进 ``QQuickPaintedItem``：
-属性只有状态（文字、可用、填充进度、上浮、按下、焦点、是否描边层级），画法与 Widgets
-逐项相同，两个入口因此逐像素一致。
+会溢出到圆角外面。声明式组件没有等价的“按路径裁剪”，因此这里把整块绘制放进
+``QQuickPaintedItem``：属性只有状态（文字、可用、填充进度、上浮、按下、焦点、是否描边
+层级）。
 
-组件仍然只读主题令牌里的颜色，尺寸公式也与 ``action_button.sizeHint`` 同一条；几何、
-时长与颜色辅助统一取自 :mod:`presentation.qt.action_button_style`。
+组件只读主题令牌里的颜色，几何、时长与颜色辅助统一取自
+:mod:`presentation.qt.action_button_style`。
 """
 
 from __future__ import annotations
@@ -45,7 +42,7 @@ _action_registered = False
 
 
 class ActionPillPainted(QQuickPaintedItem):
-    """一枚胶囊按钮的画面：状态由属性给，画法与 Widgets 自绘按钮相同。"""
+    """一枚胶囊按钮的画面：状态由属性给，按共享样式令牌绘制。"""
 
     def __init__(self, parent=None) -> None:  # noqa: ANN001 - QML 构造
         super().__init__(parent)
@@ -67,7 +64,7 @@ class ActionPillPainted(QQuickPaintedItem):
     # ---- 属性 -------------------------------------------------------------
 
     def _apply_metrics(self) -> None:
-        """按 Widgets 的 ``sizeHint`` 同一条公式给出隐式尺寸（含四边光晕留白）。"""
+        """按共享尺寸公式给出隐式尺寸（含四边光晕留白）。"""
         text_width = QFontMetricsF(self._font).horizontalAdvance(self.text_)
         self.setImplicitWidth(
             round(text_width + 2.0 * PILL_PADDING_X + 2.0 * GLOW_MARGIN)

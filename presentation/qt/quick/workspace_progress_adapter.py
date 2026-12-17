@@ -1,8 +1,7 @@
 """QML 进度适配器：进度数值与活动状态，不依赖宿主控件。
 
-本模块只承载与 ``WorkspaceProgress.qml`` 绑定的状态对象，不导入
-``QuickHost``/``QWidget``；QWidget 宿主在 :mod:`presentation.qt.quick.workspace_progress`，
-由它加载 QML 并把本适配器注入。
+本模块只承载与 ``WorkspaceProgress.qml`` 绑定的状态对象，不导入任何 Qt 控件宿主；
+独立 QML 工作台把本适配器注入进度组件。
 """
 
 import math

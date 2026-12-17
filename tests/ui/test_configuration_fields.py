@@ -32,8 +32,8 @@ QUICK_EDITOR_MODULE = "presentation.qt.quick.test_edit_session"
 #: 共享字段模块的落点：可见标签只允许在这里出现一次。
 FIELD_SOURCE = QT_ROOT / "configuration_fields.py"
 FORBIDDEN_IN_QUICK_EDITOR_CHAIN = {
-    "presentation.qt.quick.configuration_form",
-    "presentation.qt.test_configuration_host",
+    "PySide6.QtWidgets",
+    "presentation.qt.quick.configuration_window",
 }
 
 

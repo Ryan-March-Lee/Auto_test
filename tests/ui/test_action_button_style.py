@@ -1,11 +1,10 @@
 """动作按钮共用样式：``action_button_style`` 的导入闭包、公开名与颜色辅助。
 
-胶囊几何、动效时长与颜色辅助只在 ``action_button_style`` 里定义一次：Widgets 的
-``AnimatedActionButton`` / ``OutlineActionButton`` 与 QML 的 ``ActionPillPainted``
-都从这里取同一组数值。这里直接对样式模块设门禁：
+胶囊几何、动效时长与颜色辅助只在 ``action_button_style`` 里定义一次，QML 的
+``ActionPillPainted`` 从样式模块取同一组数值。这里直接对样式模块设门禁：
 
-- 样式模块可以在没有 ``QWidget``、没有 ``action_button`` 宿主的情况下导入；
-- 宿主导入的常量与辅助是同一对象，不是第二份实现；
+- 样式模块可以在没有 ``QWidget`` 的情况下导入；
+- QML 绘制项导入的常量与辅助是同一对象，不是第二份实现；
 - ``mix`` / ``with_alpha`` 的混合与透明度裁剪与搬移前一致。
 """
 
@@ -36,14 +35,13 @@ def _style():
 class ActionButtonStyleImportTests(unittest.TestCase):
     """样式模块不得把 QWidget 或按钮宿主拉进导入闭包。"""
 
-    def test_module_imports_without_widgets_or_action_button(self):
+    def test_module_imports_without_widgets(self):
         result = subprocess.run(
             [
                 sys.executable,
                 "-c",
                 "import sys, presentation.qt.action_button_style; "
-                "print(sorted(m for m in sys.modules if m.startswith('PySide6.QtWidgets')));"
-                "print('presentation.qt.action_button' in sys.modules);",
+                "print(sorted(m for m in sys.modules if m.startswith('PySide6.QtWidgets')));",
             ],
             cwd=ROOT,
             capture_output=True,
@@ -51,38 +49,11 @@ class ActionButtonStyleImportTests(unittest.TestCase):
             env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), ["[]", "False"])
+        self.assertEqual(result.stdout.splitlines(), ["[]"])
 
 
 class ActionButtonStyleSurfaceTests(unittest.TestCase):
     """公开常量与辅助只有一份实现，宿主导入的是同一对象。"""
-
-    def test_host_imports_the_same_objects(self):
-        style = _style()
-        from presentation.qt import action_button
-
-        for name in (
-            "PILL_HEIGHT",
-            "PILL_PADDING_X",
-            "GLOW_MARGIN",
-            "LIFT_OFFSET",
-            "PRESS_SCALE",
-            "RING_WIDTH_IDLE",
-            "RING_WIDTH_ACTIVE",
-            "OUTLINE_WIDTH",
-            "FILL_DURATION",
-            "LIFT_DURATION",
-            "POINT_SIZE",
-        ):
-            with self.subTest(name=name):
-                self.assertIs(getattr(action_button, name), getattr(style, name))
-        self.assertIs(action_button.mix, style.mix)
-        self.assertIs(action_button.with_alpha, style.with_alpha)
-        self.assertIs(action_button.activation_curve, style.activation_curve)
-        self.assertEqual(style.mix.__module__, "presentation.qt.action_button_style")
-        self.assertEqual(
-            style.with_alpha.__module__, "presentation.qt.action_button_style"
-        )
 
     def test_quick_pill_imports_the_same_objects(self):
         style = _style()
@@ -177,44 +148,11 @@ class ActionButtonStyleColorTests(unittest.TestCase):
 
 
 class ActionButtonStyleGeometryTests(unittest.TestCase):
-    """尺寸公式仍按共用常量计算，两个按钮与 QML 绘制项同高。"""
+    """QML 绘制项按共用常量计算字号。"""
 
     @classmethod
     def setUpClass(cls):
         cls.app = _application()
-
-    def test_size_hint_uses_the_shared_tokens(self):
-        from PySide6.QtGui import QFontMetricsF
-
-        style = _style()
-        from presentation.qt.action_button import (
-            AnimatedActionButton,
-            OutlineActionButton,
-        )
-        from tests.support.qt_cleanup import destroy_widgets
-
-        for factory, text in (
-            (AnimatedActionButton, "下一步"),
-            (OutlineActionButton, "全选"),
-        ):
-            with self.subTest(button=factory.__name__):
-                button = factory(text)
-                self.addCleanup(destroy_widgets, button)
-                metrics = QFontMetricsF(button._font, button)
-                expected = button.sizeHint()
-                self.assertEqual(
-                    expected.width(),
-                    round(
-                        metrics.horizontalAdvance(text)
-                        + 2.0 * style.PILL_PADDING_X
-                        + 2.0 * style.GLOW_MARGIN
-                    ),
-                )
-                self.assertEqual(
-                    expected.height(),
-                    round(style.PILL_HEIGHT + 2.0 * style.GLOW_MARGIN),
-                )
-                self.assertEqual(button._font.pointSizeF(), style.POINT_SIZE)
 
     def test_quick_pill_uses_the_same_font_size(self):
         from tests.support.qt_cleanup import flush_deferred_deletes

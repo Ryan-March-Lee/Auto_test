@@ -399,7 +399,7 @@ def card_status_font() -> QFont:
 
 
 def card_placeholder_font() -> QFont:
-    """图片占位文字的字体：界面基准字号（``$font_base``），与 ``InstrumentImage`` 一致。"""
+    """图片占位文字的字体：界面基准字号（``$font_base``），与设备卡片图片绘制规则一致。"""
     return _card_font("font_base")
 
 
@@ -601,18 +601,17 @@ QFrame#discoveryResultsBox {
     background: transparent;
     border: none;
 }
-/* 结果区顶部的“查找设备”在这里没有规则：它是一张自绘的深色卡片按钮
-   （``scan_card.ScanPromptCard``），正中的渐变标题、柔光、光带与粒子都画在它自己的
-   画布上；悬停时淡出的文字也一样——伪元素与 ``transition``
-   不在 QSS 的能力里，整块画下来才做得出来。按钮本身只有那张卡片那么大，投影画在它同级
-   的一层透明覆盖层上（``scan_card._CardBackdrop``），不进布局、不吃鼠标。 */
+/* 结果区顶部的“查找设备”在这里没有规则：它是一张自绘的深色卡片按钮，
+   正中的渐变标题、柔光、光带与粒子都画在它自己的画布上；悬停时淡出的文字也一样——
+   伪元素与 ``transition`` 不在 QSS 的能力里，整块画下来才做得出来。按钮本身只有
+   那张卡片那么大，投影画在它同级的一层透明覆盖层上，不进布局、不吃鼠标。 */
 
 /* ===== 设备卡片（“仪表配置”页的发现结果） =====
    一台仪器一张卡片，自上而下读：第一行加粗放大的设备码缩写、仪器图、型号·角色、
    最下面一行的灰色 IP 地址。
    图片直接贴在卡片本色上，不垫底板也不描边。卡片可点击选中，选中状态只用底色、
-   文字色与仪器图表达：未选中是灰底、型号·角色灰字（仪器图另由
-   ``device_cards.InstrumentImage`` 去色变淡），选中后换白底黑字与彩色原图；两种状态
+   文字色与仪器图表达：未选中是灰底、型号·角色灰字（仪器图另由共享卡片绘制
+   去色变淡），选中后换白底黑字与彩色原图；两种状态
    的描边都是 1px，选中不再加粗边框。不可应用的卡片沿用未选中的灰底灰字，但它不可选，
    仪器图保持彩色。 */
 QFrame#instrumentCard {
@@ -1255,41 +1254,6 @@ QFrame#measurementReadoutChip {
     background-color: $readout_chip_bg;
     border: 1px solid $readout_chip_border;
     border-radius: 8px;
-}
-/* 线损监控台：结果面顶部的四等分实时统计带。底色与网格由 CableLossMonitor 自绘，
-   这里只定义格子与文字；颜色沿用读数条令牌，让两个结果面保持同一套深色语言。 */
-QFrame#cableLossMonitor {
-    background: transparent;
-    border: none;
-}
-QFrame#cableLossMonitorCell {
-    background-color: $readout_chip_bg;
-    border: 1px solid $readout_chip_border;
-    border-radius: 8px;
-}
-QLabel#cableLossMonitorCable {
-    color: $readout_text;
-    font-size: $font_body;
-    font-weight: 700;
-}
-QLabel#cableLossMonitorUnit {
-    color: $readout_text_muted;
-    font-size: $font_small;
-}
-QFrame#cableLossMonitorHairline {
-    background-color: $readout_chip_border;
-    border: none;
-}
-QLabel#cableLossMonitorMetricLabel {
-    color: $readout_text_muted;
-    font-size: $font_small;
-    font-weight: 600;
-}
-QLabel#cableLossMonitorValue {
-    color: $readout_text;
-    font-family: "$font_mono";
-    font-size: $font_monitor_value;
-    font-weight: 600;
 }
 /* 面内分隔：只是一条 1px 的线，不加边距，也不使用 QFrame 的立体边框。 */
 QFrame#measurementHairline {

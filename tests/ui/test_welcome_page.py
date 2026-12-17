@@ -16,7 +16,7 @@ from PySide6.QtCore import QObject, Qt, Signal  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from presentation.qt.quick.host import QuickHost  # noqa: E402
+from tests.support.qml_test_host import QmlTestHost  # noqa: E402
 from presentation.qt.quick.welcome import WelcomeBinding  # noqa: E402
 from presentation.qt.theme import WELCOME_BACKGROUND_FILE  # noqa: E402
 from tests.support.qt_cleanup import destroy_widgets  # noqa: E402
@@ -48,14 +48,14 @@ class WelcomeQmlTests(unittest.TestCase):
         self.loads = []
         self.page.mode_selected.connect(self.choices.append)
         self.page.load_config_requested.connect(lambda: self.loads.append(True))
-        self.host = QuickHost()
+        self.host = QmlTestHost()
         self.addCleanup(destroy_widgets, self.host)
         self.binding = WelcomeBinding(self.page, self.host)
         self.host.resize(900, 600)
         self.host.load_component("Welcome.qml", {"form": self.binding})
         self.host.show()
         self.app.processEvents()
-        self.assertEqual(self.host.status(), QuickHost.Status.Ready, self.host.errors())
+        self.assertEqual(self.host.status(), QmlTestHost.Status.Ready, self.host.errors())
 
     def test_two_mode_buttons_report_the_choice(self):
         self.assertEqual(

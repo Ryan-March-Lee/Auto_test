@@ -1,22 +1,21 @@
-"""配置会话协调器（GUI 重构步骤 8）：连接页与配置页之间的窄接口。
+"""配置会话协调器：独立配置窗口与共享会话之间的窄接口。
 
-“仪表配置”步骤（:class:`presentation.qt.discovery_host.DiscoveryHost`）不再持有配置页实例，也不再读它的
-``device_bindings`` / ``config``。它只依赖 :class:`application.ports.device_binding.DeviceBindingPort`：
+配置编辑入口不再持有 Qt 页面实例，也不再直接读取它的 ``device_bindings`` / ``config``。
+会话只依赖 :class:`application.ports.device.binding.DeviceBindingPort`：
 
-- :meth:`ConfigurationSession.view_state` 转发配置页的只读视图
+- :meth:`ConfigurationSession.view_state` 转发配置会话的只读视图
   :class:`application.configuration_view_model.ConfigurationViewState`；
 - :meth:`ConfigurationSession.apply_selection` 把 ``ApplyDeviceSelectionRequest`` 交给
-  配置页，由配置页委托视图模型与 ``DeviceBindingService`` 写入，并投影派生界面；
-- 配置页发出 ``device_selection_finished(result, message)`` 后，本会话把提示文案回写给
-  连接页的设备发现面板。面板归连接页所有，配置页不持有它。
+  配置会话，由会话委托视图模型与 ``DeviceBindingService`` 写入，并投影派生界面；
+- 配置会话发出 ``device_selection_finished(result, message)`` 后，本会话把提示文案回写给
+  发现页面的设备发现面板。
 
 本模块属于 presentation controller：只做装配与转发，不读控件、不定义设备绑定规则，也不
-写文件或连接仪器。路径规划中的“MainWindow 或配置会话协调器负责把连接页结果交给
-ViewModel”由这里承担；连接意图不再经过本会话，测试配置页的最终按钮直接发出最终动作。
+写文件或连接仪器。连接意图不经过本会话，配置页的最终按钮直接发出最终动作。
 
 依赖方向：本模块只认结构类型 :class:`ConfigurationBindingTarget` 与
-:class:`DiscoveryPanelPort`（两个 Protocol），不把具体 ``TestConfigurationHost`` / ``QWidget`` 写进
-接口，因此会话可以用纯 Python 替身单独测试。
+:class:`DiscoveryPanelPort`（两个 Protocol），不把具体 Qt 控件写进接口，因此会话可以用
+纯 Python 替身单独测试。
 """
 
 from __future__ import annotations

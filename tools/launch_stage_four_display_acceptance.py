@@ -1,9 +1,9 @@
-"""Launch the historical Stage 4 display walkthrough with simulated discovery only.
+"""Launch the Stage 4 QML display walkthrough with simulated discovery only.
 
-This historical acceptance tool builds the hybrid window through the internal
-``MainWindow`` baseline factory for archived display review.  Production
-``launcher.py`` defaults to the independent Qt Quick entry; ``--widgets`` is
-retired and returns a nonzero retirement notice.
+The production Qt Quick entry (``build_configuration_window``) is the sole
+window assembly.  This display-acceptance tool walks the independent wizard
+through configuration without opening hardware resources; finalization is
+blocked so no connection is attempted.
 """
 
 from __future__ import annotations
@@ -44,51 +44,55 @@ def prepare_display_data(paths):
     shutil.copyfile(template, paths.config_file)
 
 
-def build_display_window(paths, *, quick: bool):
-    """Build the historical hybrid display window through the internal baseline factory."""
+def build_display_window(paths):
+    """Build the independent QML display window with simulated-only scanning."""
     from application.ports.device_discovery import SCAN_MODE_SIMULATED
     from app.qt_composition import build_device_scanner_factory
-    from presentation.qt.main_window import MainWindow
+    from presentation.qt.quick.configuration_window import build_configuration_window
 
     simulated_factory = build_device_scanner_factory(paths)
 
     def scanner_factory(mode):
         if mode != SCAN_MODE_SIMULATED:
-            # DiscoveryWorker turns this into a scan error and restores the page.
+            # DiscoverySession turns this into a scan error and restores the page.
             raise ValueError("显示验收只允许模拟数据，请将扫描方式切回模拟数据")
         return simulated_factory(mode)
 
-    class DisplayAcceptanceWindow(MainWindow):
-        def __init__(self):
-            super().__init__(paths=paths, quick_configuration_wizard=True if quick else None)
-            self.connection_page.discovery.scanner_factory = scanner_factory
-            self.test_config_page.set_finalize_entry_enabled(False)
-            mode_label = "Quick 混合向导" if quick else "默认混合入口"
-            self.setWindowTitle(f"{mode_label} · 阶段四显示验收（模拟数据）")
+    engine, window, wizard = build_configuration_window(
+        paths=paths, scanner_factory=scanner_factory,
+    )
+    window.setTitle("阶段四显示验收（模拟数据）")
 
-        def _finalize_run(self):
-            self.add_log_message("显示验收模式禁止连接仪器")
+    def refuse_finalize():
+        wizard.add_log_message("显示验收模式禁止连接仪器")
 
-    return DisplayAcceptanceWindow()
+    wizard.finalize = refuse_finalize
+    wizard.test.can_finalize = lambda: False
+    wizard.test.changed.emit()
+    return engine, window, wizard
 
 
 def main(argv=None) -> int:
-    """Open a desktop Qt window backed by a fresh temporary data root."""
+    """Open a desktop Qt Quick window backed by a fresh temporary data root."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--layout", choices=("quick", "default"), default="quick")
+    parser.add_argument("--layout", choices=("quick",), default="quick")
     args = parser.parse_args(argv)
 
+    from PySide6.QtGui import QGuiApplication
     from infrastructure.filesystem.paths import PathService
-    from presentation.qt.main_window import build_application, fit_window_to_screen
+    from presentation.qt.window_geometry import fit_window_to_screen
 
     with TemporaryDirectory(prefix="stage-four-display-") as temporary_directory:
         paths = PathService(Path(temporary_directory))
         prepare_display_data(paths)
+        app = QGuiApplication.instance() or QGuiApplication([])
+        app.setApplicationName("PA自动测试系统")
+        app.setApplicationVersion("1.0")
+        app.setOrganizationName("PA Test Lab")
+        engine, window, _wizard = build_display_window(paths)
         try:
-            app = build_application([], paths=paths)
             if app.platformName() != "windows":
                 parser.error(f"显示验收需要 Windows 桌面 Qt 平台，当前平台为 {app.platformName()}")
-            window = build_display_window(paths, quick=args.layout == "quick")
             window.show()
             fit_window_to_screen(window)
             screen = window.screen()
@@ -99,6 +103,7 @@ def main(argv=None) -> int:
                   f"window={window.width()}x{window.height()}", flush=True)
             return app.exec()
         finally:
+            engine.destroy()
             logging.shutdown()
 
 

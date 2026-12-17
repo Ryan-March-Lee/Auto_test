@@ -1,8 +1,7 @@
 """Qt Quick 阶段条适配器：QObject 状态、QML 属性与主题。
 
-本模块只承载与 QML 绑定的状态对象和主题字典，不导入 ``QuickHost``/``QWidget``；
-QWidget 宿主在 :mod:`presentation.qt.quick.stage_rail`，由它加载 QML 并把本适配器
-注入 ``StageRail.qml``。
+本模块只承载与 QML 绑定的状态对象和主题字典，不导入任何 Qt 控件宿主；独立 QML
+窗口把本适配器注入 ``StageRail.qml``。
 """
 
 from __future__ import annotations

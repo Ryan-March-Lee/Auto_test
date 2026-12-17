@@ -23,23 +23,22 @@ from tests.support.architecture_imports import (
 
 ROOT = Path(__file__).parents[1]
 
-PAGE_SOURCES = tuple(
-    ROOT / "presentation" / "qt" / name
-    for name in ("cable_loss_page.py", "driver_mapping_page.py", "amplifier_page.py")
+QML_WINDOW_SOURCE = ROOT / "presentation" / "qt" / "quick" / "configuration_window.py"
+QUICK_SESSION_SOURCES = tuple(
+    ROOT / "presentation" / "qt" / "quick" / name
+    for name in (
+        "configuration_window.py",
+        "measurement_session.py",
+        "power_edit_session.py",
+        "test_edit_session.py",
+        "discovery_session.py",
+        "workspace.py",
+    )
 )
 CONTROLLER_SOURCE = ROOT / "presentation" / "qt" / "measurement_controller.py"
-MAIN_WINDOW_SOURCE = ROOT / "presentation" / "qt" / "main_window.py"
 COORDINATOR_SOURCE = ROOT / "presentation" / "qt" / "application_coordinator.py"
 MEASUREMENT_STATE_FIELDS = {
     "current_worker",
-    "instrument_ctrl",
-    "instrument_worker",
-    "real_time_data",
-    "rt_frequency_list",
-    "rt_current_freq_index",
-    "rt_user_browsing",
-}
-LEGACY_MAIN_WINDOW_MEASUREMENT_WRITES = {
     "instrument_ctrl",
     "instrument_worker",
     "real_time_data",
@@ -212,10 +211,6 @@ def _worker_construction_violations(tree):
     return violations
 
 
-def _main_window_class(tree):
-    return _class_node(tree, "MainWindow")
-
-
 def _class_node(tree, name):
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and node.name == name:
@@ -238,26 +233,6 @@ def _self_attr_writes(class_node):
                     isinstance(child, ast.Attribute)
                     and isinstance(child.value, ast.Name)
                     and child.value.id == "self"
-                ):
-                    writes.add(child.attr)
-    return writes
-
-
-def _main_window_measurement_writes(tree):
-    writes = set()
-    for node in ast.walk(_main_window_class(tree)):
-        targets = []
-        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-        elif isinstance(node, ast.NamedExpr):
-            targets = [node.target]
-        for target in targets:
-            for child in ast.walk(target):
-                if (
-                    isinstance(child, ast.Attribute)
-                    and isinstance(child.value, ast.Name)
-                    and child.value.id == "self"
-                    and child.attr in MEASUREMENT_STATE_FIELDS
                 ):
                     writes.add(child.attr)
     return writes
@@ -478,7 +453,7 @@ class LayerDependencyMatrixTests(unittest.TestCase):
         self.assertEqual(current_dependency_violations()["presentation -> app"], {})
 
     def test_presentation_startup_allowlist_rejects_same_name_in_other_file(self):
-        path = ROOT / "presentation" / "qt" / "nested" / "main_window.py"
+        path = ROOT / "presentation" / "qt" / "nested" / "configuration_window.py"
         tree = ast.parse("from app.qt_composition import default_paths\n")
         self.assertEqual(
             presentation_startup_app_import_violations(tree, path),
@@ -486,7 +461,7 @@ class LayerDependencyMatrixTests(unittest.TestCase):
         )
 
     def test_presentation_startup_allowlist_rejects_expanded_import_forms(self):
-        path = ROOT / "presentation" / "qt" / "main_window.py"
+        path = ROOT / "presentation" / "qt" / "quick" / "configuration_window.py"
         cases = {
             "extra symbol": (
                 "from app.qt_composition import default_paths, "
@@ -547,7 +522,7 @@ class LayerDependencyMatrixTests(unittest.TestCase):
                 )
 
     def test_presentation_startup_allowlist_accepts_exact_type_checking_and_nested(self):
-        path = ROOT / "presentation" / "qt" / "main_window.py"
+        path = ROOT / "presentation" / "qt" / "quick" / "configuration_window.py"
         tree = ast.parse(
             "from typing import TYPE_CHECKING\n"
             "if TYPE_CHECKING:\n"
@@ -849,55 +824,52 @@ class ProductionDependencyTests(unittest.TestCase):
         self.assertTrue((ROOT / "infrastructure" / "persistence" / "json_result_repository.py").is_file())
 
     def test_configuration_surface_owns_configuration_ui(self):
-        source = MAIN_WINDOW_SOURCE.read_text(encoding="utf-8-sig")
-        tree = _tree(MAIN_WINDOW_SOURCE)
-        methods = {
-            node.name
-            for node in _main_window_class(tree).body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
-        self.assertNotIn("create_power_supply_config", methods)
-        self.assertNotIn("create_power_assignment_config", methods)
+        source = QML_WINDOW_SOURCE.read_text(encoding="utf-8-sig")
+        self.assertNotIn("create_power_supply_config", source)
+        self.assertNotIn("create_power_assignment_config", source)
 
-    def test_configuration_modules_do_not_depend_on_main_window(self):
-        for path in (Path("presentation/qt/test_configuration_host.py"), Path("presentation/qt/config_form_state.py")):
+    def test_configuration_modules_do_not_depend_on_legacy_gui(self):
+        for path in (
+            ROOT / "presentation" / "qt" / "configuration_session.py",
+            ROOT / "presentation" / "qt" / "config_form_state.py",
+        ):
             source = path.read_text(encoding="utf-8-sig")
             self.assertNotIn("enhanced_main_gui", source)
             self.assertNotIn("MeasurementController", source)
 
-    def test_main_window_registers_pages_without_legacy_builder(self):
-        source = MAIN_WINDOW_SOURCE.read_text(encoding="utf-8-sig")
-        self.assertNotIn("_legacy_tab", source)
-        self.assertNotIn("on_measurement_finished", source)
-        self.assertIn("self.create_test_config_tab()", source)
-        self.assertNotIn("build_visualization", source)
-        self.assertNotIn("create_visualization_tab", source)
-        self.assertIn("self.tab_widget.addTab(page, definition.title)", source)
-        # 步骤 18：历史运行页已从标签栏移除，窗口不再构造它或为它准备上下文。
-        self.assertNotIn("build_run_history", source)
-        self.assertNotIn("create_run_history_tab", source)
-        self.assertNotIn("run_history_page", source)
-
-    def test_main_window_has_no_history_page_refresh_wiring(self):
-        """步骤 18：测量完成信号不再刷新已移除的历史运行页。"""
-        source = MAIN_WINDOW_SOURCE.read_text(encoding="utf-8-sig")
-        self.assertNotIn("refresh_history", source)
-        self.assertIn(
-            "self.measurement_controller.signals.thread_finished.connect(",
-            source,
-            "线程结束的端口释放连接不能被历史页移除连带删掉",
+    def test_pages_module_no_longer_registers_widget_pages(self):
+        tree = ast.parse(
+            (ROOT / "presentation" / "qt" / "pages.py").read_text(
+                encoding="utf-8-sig"
+            )
         )
+        classes = {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
+        functions = {
+            node.name
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        assignments = {
+            target.id
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            for target in node.targets
+            if isinstance(target, ast.Name)
+        }
+        self.assertEqual(classes, {"PageContext"})
+        self.assertEqual(functions, set())
+        self.assertEqual(assignments, {"__all__"})
 
-    def test_main_window_separates_instrument_worker_callbacks(self):
-        source = MAIN_WINDOW_SOURCE.read_text(encoding="utf-8-sig")
-        binding_source = MAIN_WINDOW_SOURCE.with_name("connection_worker_binding.py").read_text(encoding="utf-8")
-        self.assertIn("self._connection_binding.bind(worker)", source)
+    def test_qml_window_separates_instrument_worker_callbacks(self):
+        source = QML_WINDOW_SOURCE.read_text(encoding="utf-8-sig")
+        binding_path = QML_WINDOW_SOURCE.parents[1] / "connection_worker_binding.py"
+        binding_source = binding_path.read_text(encoding="utf-8")
         self.assertIn("WorkerLifecycleCoordinator(", binding_source)
         self.assertNotIn("self.sender()", binding_source)
         self.assertNotIn("_is_current_connection_signal", binding_source)
         # 五类业务信号全部经过绑定身份过滤，message 不再绕过 lifecycle。
         binding_handlers = next(
-            node.args[0] for node in ast.walk(_tree(MAIN_WINDOW_SOURCE.with_name("connection_worker_binding.py")))
+            node.args[0] for node in ast.walk(_tree(binding_path))
             if isinstance(node, ast.Call) and _dotted_name(node.func) == "WorkerLifecycleCoordinator"
             and node.args and isinstance(node.args[0], ast.Dict)
         )
@@ -907,7 +879,7 @@ class ProductionDependencyTests(unittest.TestCase):
         for name in ("result", "finished", "stopped", "error", "message"):
             self.assertTrue(handlers.get(name, "").startswith("self._on_connection_"))
         self.assertNotIn("worker.signals.", binding_source)
-        coordinator_path = MAIN_WINDOW_SOURCE.with_name("application_coordinator.py")
+        coordinator_path = ROOT / "presentation" / "qt" / "application_coordinator.py"
         manager_path = coordinator_path.with_name("instrument_worker_manager.py")
         finalization_tree = _tree(coordinator_path.with_name("run_finalization.py"))
         manager_tree = _tree(manager_path)
@@ -978,20 +950,20 @@ class ProductionDependencyTests(unittest.TestCase):
             and isinstance(node.value, ast.Constant) and node.value.value is False
             for node in ast.walk(stop)
         ), "停止超时后不得在 stop 内恢复连接结果投递")
-        self.assertIn(
-            "error_callback=lambda message: self.on_measurement_error(message)",
-            source,
-        )
         for callback in ("on_instrument_error", "on_instrument_stopped"):
+            self.assertIn(f"def {callback}(", source)
             method = next(
-                node
-                for node in _main_window_class(_tree(MAIN_WINDOW_SOURCE)).body
+                node for node in _tree(QML_WINDOW_SOURCE).body
+                if isinstance(node, ast.ClassDef) and node.name == "ConfigurationWizard"
+            )
+            method_def = next(
+                node for node in method.body
                 if isinstance(node, ast.FunctionDef) and node.name == callback
             )
-            callback_source = ast.get_source_segment(source, method)
-            self.assertNotIn("stage1_measurement_btn", callback_source)
-            self.assertNotIn("driver_mapping_btn", callback_source)
-            self.assertNotIn("amplifier_test_btn", callback_source)
+            method_source = ast.get_source_segment(source, method_def)
+            self.assertNotIn("stage1_measurement_btn", method_source)
+            self.assertNotIn("driver_mapping_btn", method_source)
+            self.assertNotIn("amplifier_test_btn", method_source)
 
     def test_production_modules_do_not_import_enhanced_workers(self):
         violations = []
@@ -1072,7 +1044,7 @@ class ProductionDependencyTests(unittest.TestCase):
 
     def test_gui_data_pages_do_not_access_storage_implementations(self):
         sources = (
-            ROOT / "presentation" / "qt" / "test_configuration_host.py",
+            ROOT / "presentation" / "qt" / "quick" / "test_edit_session.py",
             ROOT / "presentation" / "qt" / "config_projection.py",
             ROOT / "presentation" / "qt" / "history_view_model.py",
         )
@@ -1192,8 +1164,8 @@ class ProductionDependencyTests(unittest.TestCase):
         self.assertNotIn("path", annotated)
         self.assertNotIn("file_path", annotated)
 
-    def test_main_window_does_not_assemble_storage_implementations(self):
-        tree = _tree(MAIN_WINDOW_SOURCE)
+    def test_qml_window_does_not_assemble_storage_implementations(self):
+        tree = _tree(QML_WINDOW_SOURCE)
         modules = {module for module, _alias, _name in _imported_modules(tree)}
         self.assertFalse(any(module.startswith("infrastructure.persistence") for module in modules))
         self.assertFalse(any(module.startswith("infrastructure.config") for module in modules))
@@ -1204,9 +1176,9 @@ class ProductionDependencyTests(unittest.TestCase):
         modules = {module for module, _alias, _name in _imported_modules(tree)}
         self.assertNotIn("application.inputs.result_reading", modules)
 
-    def test_measurement_pages_have_no_forbidden_architecture_dependencies(self):
+    def test_quick_sessions_have_no_forbidden_architecture_dependencies(self):
         violations = []
-        for source_path in PAGE_SOURCES:
+        for source_path in QUICK_SESSION_SOURCES:
             tree = _tree(source_path)
             for module, _alias, _name in _imported_modules(tree):
                 if _module_has_forbidden_root(module, FORBIDDEN_PAGE_IMPORT_ROOTS):
@@ -1219,7 +1191,7 @@ class ProductionDependencyTests(unittest.TestCase):
                 f"{source_path.relative_to(ROOT)} constructs a measurement worker"
                 for _ in _worker_construction_violations(tree)
             )
-        self.assertEqual(violations, [], "测量页面存在禁止依赖: " + "; ".join(violations))
+        self.assertEqual(violations, [], "QML 会话存在禁止依赖: " + "; ".join(violations))
 
     def test_measurement_controller_has_no_implementation_dependencies(self):
         tree = _tree(CONTROLLER_SOURCE)
@@ -1232,9 +1204,9 @@ class ProductionDependencyTests(unittest.TestCase):
         ]
         self.assertEqual(violations, [], "controller 存在实现层依赖: " + "; ".join(violations))
 
-    def test_main_window_does_not_directly_assemble_measurements(self):
-        tree = _tree(MAIN_WINDOW_SOURCE)
-        main_window = _main_window_class(tree)
+    def test_qml_window_does_not_directly_assemble_measurements(self):
+        tree = _tree(QML_WINDOW_SOURCE)
+        qml_window = _class_node(tree, "ConfigurationWizard")
         imported_aliases = {
             alias
             for module, alias, name in _imported_modules(tree)
@@ -1247,7 +1219,7 @@ class ProductionDependencyTests(unittest.TestCase):
         }
         forbidden_names = FORBIDDEN_MEASUREMENT_CALLS | imported_aliases
         calls = set()
-        for node in ast.walk(main_window):
+        for node in ast.walk(qml_window):
             if not isinstance(node, ast.Call):
                 continue
             called = _called_name(node.func)
@@ -1263,7 +1235,7 @@ class ProductionDependencyTests(unittest.TestCase):
         self.assertEqual(
             calls,
             set(),
-            "MainWindow 不得直接调用 app.gui_runtime 测量组装函数: " + ", ".join(sorted(calls)),
+            "QML 窗口不得直接调用 app.gui_runtime 测量组装函数: " + ", ".join(sorted(calls)),
         )
 
     def test_configuration_editing_talks_to_the_test_config_page_through_a_narrow_port(self):
@@ -1330,8 +1302,8 @@ class ProductionDependencyTests(unittest.TestCase):
             "配置页端口能力集合变化时必须同步更新协调器与页面，而不是放开断言",
         )
         page = _class_node(
-            _tree(ROOT / "presentation" / "qt" / "test_configuration_host.py"),
-            "TestConfigurationHost",
+            _tree(ROOT / "presentation" / "qt" / "quick" / "test_edit_session.py"),
+            "TestEditSession",
         )
         page_methods = {
             node.name for node in page.body if isinstance(node, ast.FunctionDef)
@@ -1339,7 +1311,7 @@ class ProductionDependencyTests(unittest.TestCase):
         self.assertEqual(
             members - page_methods,
             set(),
-            "TestConfigurationHost 必须实现配置页端口的全部能力",
+            "TestEditSession 必须实现配置页端口的全部能力",
         )
 
     def test_run_coordinator_requires_explicit_user_feedback_callbacks(self):
@@ -1358,13 +1330,13 @@ class ProductionDependencyTests(unittest.TestCase):
                 f"{name} 必须由调用方注入，默认静默会让失败路径丢消息",
             )
 
-    def test_main_window_measurement_state_writes_stay_within_legacy_baseline(self):
-        writes = _main_window_measurement_writes(_tree(MAIN_WINDOW_SOURCE))
-        added_writes = writes - LEGACY_MAIN_WINDOW_MEASUREMENT_WRITES
+    def test_qml_window_does_not_write_measurement_business_state(self):
+        window = _class_node(_tree(QML_WINDOW_SOURCE), "ConfigurationWizard")
+        writes = _self_attr_writes(window) & MEASUREMENT_STATE_FIELDS
         self.assertEqual(
-            added_writes,
+            writes,
             set(),
-            "MainWindow 新增测量业务状态写入: " + ", ".join(sorted(added_writes)),
+            "QML 窗口不得直接写入测量业务状态: " + ", ".join(sorted(writes)),
         )
 
     def test_configuration_and_run_state_have_one_owner_each(self):
@@ -1421,11 +1393,13 @@ class ProductionDependencyTests(unittest.TestCase):
                 ),
                 f"协调器 {name} 必须通过属性转发，不能复制所有者状态",
             )
-        window_writes = _self_attr_writes(_main_window_class(_tree(MAIN_WINDOW_SOURCE)))
+        window_writes = _self_attr_writes(
+            _class_node(_tree(QML_WINDOW_SOURCE), "ConfigurationWizard")
+        )
         self.assertEqual(
             window_writes & (run_owned | persistence_owned),
             set(),
-            "MainWindow 不得重新持有配置/持久化/运行/端口状态: "
+            "QML 窗口不得重新持有配置/持久化/运行/端口状态: "
             + ", ".join(sorted(window_writes & (run_owned | persistence_owned))),
         )
 
@@ -1455,11 +1429,9 @@ class ProductionDependencyTests(unittest.TestCase):
         self.assertNotIn("self._stage_result_adoption_factory =", coordinator_source)
 
         page_paths = (
-            "presentation/qt/main_window.py",
             "presentation/qt/quick/workspace.py",
             "presentation/qt/quick/measurement_session.py",
             "presentation/qt/quick/configuration_window.py",
-            "presentation/qt/configuration_snapshot_actions.py",
         )
         bypasses = {
             "prepared_run",
@@ -1860,38 +1832,35 @@ class ProductionDependencyTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, source)
 
-    def test_main_window_cannot_create_runs_without_the_coordinator(self):
-        tree = _tree(MAIN_WINDOW_SOURCE)
+    def test_qml_window_cannot_create_runs_without_the_coordinator(self):
+        tree = _tree(QML_WINDOW_SOURCE)
         modules = {module for module, _alias, _name in _imported_modules(tree)}
         self.assertNotIn("app.gui_runtime", modules)
-        self.assertIn("presentation.qt.application_coordinator", modules)
+        self.assertIn("application_coordinator", modules)
         # 运行创建与加载均由最终化事务调用准备端口；协调器只保留公开门面。
-        for source_path in (MAIN_WINDOW_SOURCE, ROOT / "presentation" / "qt" / "run_finalization.py"):
+        for source_path in (QML_WINDOW_SOURCE, ROOT / "presentation" / "qt" / "run_finalization.py"):
             calls = {
                 _called_name(node.func)
                 for node in ast.walk(_tree(source_path))
                 if isinstance(node, ast.Call)
             }
-            expected = {"load"}
             if source_path.name == "run_finalization.py":
-                self.assertTrue(
-                    expected <= calls,
-                    "最终化事务必须承担创建/加载运行: " + ", ".join(sorted(expected - calls)),
-                )
                 self.assertIn("prepare", calls)
+                self.assertIn("load", calls)
             else:
                 self.assertEqual(
-                    calls & expected,
+                    calls & {"prepare", "load_prepared_run", "create_run"},
                     set(),
-                    "主窗口不得直接创建或加载运行: " + ", ".join(sorted(calls & expected)),
+                    "QML 窗口不得直接创建或加载运行: "
+                    + ", ".join(sorted(calls & {"prepare", "load_prepared_run", "create_run"})),
                 )
 
-    def test_main_window_does_not_construct_instrument_workers(self):
-        tree = _tree(MAIN_WINDOW_SOURCE)
+    def test_qml_window_does_not_construct_instrument_workers(self):
+        tree = _tree(QML_WINDOW_SOURCE)
         self.assertEqual(
             _worker_construction_violations(tree),
             [],
-            "仪器连接 worker 的构造属于协调器，主窗口只连接信号",
+            "仪器连接 worker 的构造属于协调器，QML 窗口只连接信号",
         )
         session_tree = _tree(ROOT / "presentation" / "qt" / "instrument_session.py")
         manager_tree = _tree(ROOT / "presentation" / "qt" / "instrument_worker_manager.py")
@@ -2080,16 +2049,10 @@ class ProductionDependencyTests(unittest.TestCase):
         self.assertIn("application.ports.gui_data_service", modules)
         self.assertIn("application.dto.export_requests", modules)
 
-    def test_configuration_hosts_delegate_backfill_to_the_projection_module(self):
-        """步骤 7 / 11 / 12 / H9b / H10：配置宿主与共享会话只经表单 Adapter 回填。"""
-        page_source = (ROOT / "presentation" / "qt" / "test_configuration_host.py").read_text(
-            encoding="utf-8-sig"
-        )
+    def test_configuration_sessions_delegate_backfill_to_the_projection_module(self):
+        """步骤 7 / 11 / 12 / H9b / H10 / H11：共享会话只经表单 Adapter 回填。"""
         test_session_source = (
             ROOT / "presentation" / "qt" / "quick" / "test_edit_session.py"
-        ).read_text(encoding="utf-8-sig")
-        host_source = (
-            ROOT / "presentation" / "qt" / "power_configuration_host.py"
         ).read_text(encoding="utf-8-sig")
         session_source = (
             ROOT / "presentation" / "qt" / "quick" / "power_edit_session.py"
@@ -2097,13 +2060,9 @@ class ProductionDependencyTests(unittest.TestCase):
         adapter_source = (
             ROOT / "presentation" / "qt" / "config_form_adapter.py"
         ).read_text(encoding="utf-8-sig")
-        self.assertIn("TestConfigurationHost", page_source)
-        self.assertIn("TestEditSession", page_source)
         self.assertIn("apply_configuration(", test_session_source)
         self.assertIn("apply_power_configuration(", session_source)
-        self.assertIn("class PowerConfigurationHost", host_source)
-        self.assertIn("PowerEditSession", host_source)
-        for source in (page_source, test_session_source, host_source, session_source):
+        for source in (test_session_source, session_source):
             self.assertNotIn("project_authoring_config(", source)
             self.assertNotIn("project_power_config(", source)
         self.assertIn("project_authoring_config(", adapter_source)
@@ -2113,30 +2072,6 @@ class ProductionDependencyTests(unittest.TestCase):
             adapter_source,
             "投影不再接收或转发旧固定分配参数",
         )
-        tree = _tree(ROOT / "presentation" / "qt" / "power_configuration_host.py")
-        host = _class_node(tree, "PowerConfigurationHost")
-        host_methods = {
-            node.name for node in host.body if isinstance(node, ast.FunctionDef)
-        }
-        for helper in (
-            "_reset_control_widgets",
-            "_apply_instrument_widgets",
-            "_apply_test_parameter_widgets",
-            "_apply_power_supply_widgets",
-            "_apply_channel_widgets",
-            "_apply_power_assignment_widgets",
-            "_text_or_empty",
-            "_bool_or_default",
-            "_number_or_none",
-            "_set_combo",
-            "_select_supply",
-            "_supply_options",
-        ):
-            self.assertNotIn(
-                helper,
-                host_methods,
-                f"逐字段回填规则必须留在 config_projection，不得回到 {helper}",
-            )
 
     def test_production_routing_never_reads_legacy_assignments(self):
         """旧 ``supplies`` 表只属于读取/迁移边界，生产路由不得再把它当来源。"""

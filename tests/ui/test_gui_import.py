@@ -30,7 +30,7 @@ def _coordinator(controller=None):
 class GuiImportSmokeTests(unittest.TestCase):
     def test_gui_module_import_does_not_open_instruments(self):
         with patch("pyvisa.ResourceManager") as resource_manager:
-            import presentation.qt.main_window  # noqa: F401
+            import presentation.qt.quick.configuration_window  # noqa: F401
             import presentation.qt.application_coordinator  # noqa: F401
 
             resource_manager.assert_not_called()

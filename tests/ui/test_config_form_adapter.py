@@ -13,7 +13,6 @@ from presentation.qt.config_form_adapter import ConfigurationFormAdapter
 
 ROOT = Path(__file__).resolve().parents[2]
 ADAPTER_SOURCE = ROOT / "presentation" / "qt" / "config_form_adapter.py"
-PAGE_SOURCE = ROOT / "presentation" / "qt" / "test_configuration_host.py"
 SESSION_SOURCE = ROOT / "presentation" / "qt" / "quick" / "test_edit_session.py"
 
 
@@ -386,18 +385,16 @@ class ConfigurationFormAdapterBoundaryTests(unittest.TestCase):
         for forbidden in ("DeviceBindingService", "author_official_configuration"):
             self.assertNotIn(forbidden, source)
 
-    def test_config_page_only_delegates_widget_reads_to_the_adapter(self):
-        source = PAGE_SOURCE.read_text(encoding="utf-8-sig")
+    def test_config_session_only_delegates_widget_reads_to_the_adapter(self):
         session = SESSION_SOURCE.read_text(encoding="utf-8-sig")
-        self.assertIn("self.form_adapter.read_form(", source)
+        self.assertIn("self.form_adapter().read_form(", session)
         self.assertIn("self.form_adapter().apply_configuration(", session)
-        # 宿主不为单字段读取另开入口；控件读取与回填统一经共享 Adapter。
-        for text in (source, session):
-            self.assertNotIn("self.form_adapter.read_configuration(", text)
-            self.assertNotIn("self.form_adapter.read_test_parameters(", text)
-            self.assertNotIn("from .config_form_state import ConfigFormState", text)
-            self.assertNotIn("ConfigFormState(", text)
-            self.assertNotIn("project_authoring_config(", text)
+        # 会话不为单字段读取另开入口；控件读取与回填统一经共享 Adapter。
+        self.assertNotIn("self.form_adapter.read_configuration(", session)
+        self.assertNotIn("self.form_adapter.read_test_parameters(", session)
+        self.assertNotIn("from .config_form_state import ConfigFormState", session)
+        self.assertNotIn("ConfigFormState(", session)
+        self.assertNotIn("project_authoring_config(", session)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """设备发现集成测试的共享 fixture。
 
-会话用例直接驱动共享 ``DiscoverySession``；宿主用例保留配置页、电源页与 QML 发现宿主的
-真实协作。``_SessionPanelView`` 只把会话投影成旧测试使用的断言词汇，不创建 Widgets 面板。
+用例直接驱动共享 ``DiscoverySession``。``_SessionPanelView`` 只把会话投影成旧测试使用的
+断言词汇，不创建 Widgets 面板。
 """
 
 import os
@@ -11,8 +11,7 @@ from types import SimpleNamespace
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject
-from PySide6.QtTest import QTest
+from PySide6.QtCore import QObject
 from PySide6.QtWidgets import QApplication
 
 from application.device_binding import ApplyDeviceSelectionRequest
@@ -24,11 +23,7 @@ from infrastructure.discovery.instrument_discovery import (
 )
 from infrastructure.discovery.simulated_network import demo_idn_responses
 from infrastructure.persistence.instrument_registry import InstrumentRegistry
-from presentation.qt.test_configuration_host import TestConfigurationHost
-from presentation.qt.configuration_session import ConfigurationSession
-from presentation.qt.discovery_host import DiscoveryHost
 from presentation.qt.discovery_flow import DiscoveryPhase
-from presentation.qt.power_configuration_host import PowerConfigurationHost
 from presentation.qt.quick.discovery_session import DiscoverySession
 
 
@@ -105,18 +100,6 @@ def six_device_factory(_mode):
 
 def apply_devices(page, assignments):
     return page.apply_device_selection(ApplyDeviceSelectionRequest.from_assignments(assignments))
-
-
-def _flush_deferred_deletes() -> None:
-    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-
-
-def _destroy_widgets(*widgets) -> None:
-    for widget in widgets:
-        widget.close()
-    for widget in widgets:
-        widget.deleteLater()
-    _flush_deferred_deletes()
 
 
 class _SessionCardView:
@@ -312,50 +295,3 @@ class DiscoverySessionTestCase(unittest.TestCase):
         self.app.processEvents()
         self.finish_scan(panel)
         return panel
-
-
-class DiscoveryHostTestCase(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.app = QApplication.instance() or QApplication([])
-
-    def finish_scan(self, panel):
-        self.app.processEvents()
-        self.app.processEvents()
-        panel.session.waitCycleFinished()
-        from time import monotonic
-        deadline = monotonic() + 5
-        while panel.session.phase().value != "interactive" and monotonic() < deadline:
-            QTest.qWait(20)
-            self.app.processEvents()
-        panel._sync_status()
-
-    def run_scan(self, panel):
-        panel.request_scan()
-        self.assertIsNotNone(panel.worker)
-        panel.worker.wait(5000)
-        self.app.processEvents()
-        self.app.processEvents()
-        self.finish_scan(panel)
-        return panel
-
-    def make_page(self, config=None):
-        config = config if config is not None else {"test_frequencies": [1.0], "instruments": {"power_supplies": {}}}
-        page = TestConfigurationHost(config)
-        power_page = PowerConfigurationHost(config)
-        page.device_selection_finished.connect(
-            lambda _result, _message: power_page.apply_device_bindings(page.device_bindings)
-        )
-        session = ConfigurationSession(page)
-        connection = DiscoveryHost(session, scanner_factory=scanner_factory)
-        session.attach_discovery_panel(connection.status_port)
-        connection.resize(1200, 900)
-        page.show()
-        power_page.show()
-        connection.show()
-        self.app.processEvents()
-        self.connection = connection
-        self.power_page = power_page
-        self.panel = _SessionPanelView(connection.discovery)
-        self.addCleanup(_destroy_widgets, connection, page, power_page)
-        return page

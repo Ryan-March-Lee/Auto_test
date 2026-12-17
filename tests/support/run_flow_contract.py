@@ -104,7 +104,7 @@ FINALIZATION_WINDOW_CALLS = {
     ),
 }
 
-#: 只允许由 ``presentation/qt/main_window.py`` 调用的事务入口。
+#: 只允许由 QML 窗口 ``presentation/qt/quick/configuration_window.py`` 调用的事务入口。
 #:
 #: 出现第二个调用文件就等于出现了第二个提交端口/补偿的入口，无论它是否叫“连接”。
 SINGLE_FINALIZATION_ENTRY_NAMES = (

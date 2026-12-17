@@ -272,7 +272,7 @@ ApplicationWindow {
     Loader {
         anchors.fill: parent
         active: root.workspaceForm !== null && root.workspaceForm.active
-        sourceComponent: MeasurementWorkspace {
+        sourceComponent: WorkspaceSurface {
             workspace: root.workspaceForm
             theme: root.tokens
             wizard: root.wizard

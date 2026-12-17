@@ -3,7 +3,7 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
-// 测量工作台外壳：与 Widgets 的 MeasurementWorkspace 同一条结构。
+// 测量工作台外壳：独立 QML 窗口的阶段导航、状态栏与结果展示结构。
 //
 // 顶栏 52px（白到极浅蓝的竖向渐变 + 底部 1px 冷蓝分隔线）：左侧阶段条，右侧 1px 分隔线、
 // 模式徽标、动效开关与“配置”。其下是 2px 进度发丝线，再下面是内容槽：
@@ -17,7 +17,7 @@ ColumnLayout {
     objectName: "measurementWorkspace"
     spacing: 0
 
-    //: 与 theme.MEASUREMENT_LEFT_PANEL_WIDTH / measurement_workspace._CONTENT_MARGINS 一致。
+    //: 与 theme.MEASUREMENT_LEFT_PANEL_WIDTH 及共享工作台内容边距一致。
     readonly property int leftPanelWidth: 288
     readonly property int topBarHeight: 52
 

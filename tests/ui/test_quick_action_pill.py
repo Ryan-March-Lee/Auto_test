@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QUICK_BACKEND", "software")
 from PySide6.QtQuickWidgets import QQuickWidget
 from PySide6.QtWidgets import QApplication
 
-from presentation.qt.quick.host import QuickHost
+from tests.support.qml_test_host import QmlTestHost
 from presentation.qt.quick.theme import DERIVED_KEY_SUFFIXES, quick_theme
 from tests.support.qt_cleanup import destroy_widgets
 
@@ -25,7 +25,7 @@ class QuickComponentLoadTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def load(self, name, properties):
-        host = QuickHost()
+        host = QmlTestHost()
         self.addCleanup(destroy_widgets, host)
         host.load_component(name, properties)
         self.app.processEvents()

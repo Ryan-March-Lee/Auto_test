@@ -18,7 +18,7 @@ Item {
         border.color: root.theme.border
     }
 
-    StageResultPicker { adapter: root.workspace.picker }
+    StageResultSelection { adapter: root.workspace.picker }
     Dialog {
         id: calibrationDialog
         anchors.centerIn: Overlay.overlay

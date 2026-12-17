@@ -27,7 +27,6 @@ bad = [
     name
     for name in (
         "PySide6.QtWidgets",
-        "presentation.qt.quick.configuration_form",
         "presentation.qt.quick.discovery_session",
         "presentation.qt.quick.discovery",
     )

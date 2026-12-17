@@ -1,8 +1,8 @@
 """纯快照适配器：已保存配置的列表与命名输入绑定。
 
-Widgets 快照对话框（``snapshot.py`` 的 ``SnapshotPicker``）与独立 QML 窗口共用这份
-状态适配；它只依赖 ``QtCore`` 的 QObject/Property/Signal/Slot 与 A2 的
-``format_saved_at()``，不加载 QDialog、QWidget 或 ``QuickHost``。
+独立 QML 配置窗口的已保存配置列表与命名输入共用这份状态适配；它只依赖
+``QtCore`` 的 QObject/Property/Signal/Slot 与 A2 的 ``format_saved_at()``，
+不加载任何 Qt 控件宿主。
 """
 
 from PySide6.QtCore import QObject, Property, Signal, Slot

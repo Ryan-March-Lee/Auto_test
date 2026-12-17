@@ -1,18 +1,15 @@
-"""“查找设备”卡面与等待牌堆的共享场景：Widgets 与 Quick 读取同一份画法与时间轴。
+"""“查找设备”卡面与等待牌堆的共享场景：绘制画法与时间轴只实现一份。
 
 这里集中三样东西：
 
 - 等待动画的时间常量与纯函数（:func:`wait_open_amounts_at` / :func:`wait_poses_at`）：
-  Widgets 的 :class:`presentation.qt.scan_card.ScanWaitStack` 与 QML 的 ``WaitDeckPainted``
-  都读它，摊开、停顿、捻牌、叠回每一刻一致；
+  QML 的 ``WaitDeckPainted`` 与共享测试都读它，摊开、停顿、捻牌、叠回每一刻一致；
 - 卡面绘制（:func:`paint_scan_card`）、牌背与整叠牌的预渲染（:func:`render_wait_sprites`），
-  以及标题光晕与卡面位图的生成：Widgets 的 ``ScanPromptCard`` 与 QML 的
-  ``ScanCardPainted`` 调同一份；
+  以及标题光晕与卡面位图的生成：QML 的 ``ScanCardPainted`` 调用同一份；
 - 实际被跨模块消费的入口以公开名导出（:func:`render_card_face`、
   :func:`render_wait_sprites`、``WAIT_SPRITE_PAD`` 等），内部辅助保持模块私有。
 
-本模块只画画面与算时间：不持有 ``QWidget``、不连信号、不读页面状态，也不导入宿主模块
-:mod:`presentation.qt.scan_card`。
+本模块只画画面与算时间：不持有 ``QWidget``、不连信号、不读页面状态，也不导入宿主模块。
 """
 
 from __future__ import annotations
@@ -240,8 +237,8 @@ def wait_open_amounts_at(elapsed_ms: float) -> tuple[float, ...]:
     叠回时反过来：左半边由外向内先收，最上面那一组最后收起。整轮的最后一段是停顿，
     所有项都回到 0。
 
-    这段时间轴是纯函数：Widgets 的 :class:`ScanWaitStack` 与 QML 的等待牌堆都读它，
-    两边因此摊开、停顿、叠回、再停的每一刻都一致。
+    这段时间轴是纯函数：QML 的等待牌堆与共享测试都读它，
+    摊开、停顿、叠回、再停的每一刻因此一致。
     """
     elapsed = float(elapsed_ms) % WAIT_CYCLE_MS
     centre_slot = (WAIT_STACK_CARDS - 1) // 2
@@ -381,7 +378,7 @@ def paint_scan_card(
 ) -> None:
     """把“查找设备”卡片整张画出来：卡面 → 光带 / 扫描线 / 粒子 → 两行字 → 高光 → 描边。
 
-    Widgets 的 :class:`ScanPromptCard` 与 QML 的 ``ScanCardPainted`` 都调用这一个函数：
+    QML 的 ``ScanCardPainted`` 与共享测试都调用这一个函数：
     卡面与标题光晕两张预渲染位图由调用方给（它们只在尺寸与屏幕像素比变化时重建），
     四条光带、扫描线、六个粒子、渐变标题与副标题、斜向高光和 3px 卡片描边都在这里一次
     画完。``ambient``（0..1，3s 一轮的光带 / 扫描线相位）、``particle``（0..1，2s 一轮）

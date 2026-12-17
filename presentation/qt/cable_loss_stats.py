@@ -1,8 +1,8 @@
-"""线损统计与显示格式：纯计算，不依赖 QWidget。
+"""线损统计：纯计算，不依赖 QWidget。
 
 一条线缆的统计是页面已显示频点的最大值、最小值与算术平均；缺数据时三项同时为空，
-显示层统一写 ``—``。本模块由 Widgets 监控台（``cable_loss_monitor``）与共享投影
-（``cable_loss_projection``）共同消费，保持统计口径、空值与舍入规则只有一份实现。
+显示层统一写 ``—``。统计口径、空值与舍入规则只有一份实现，由共享投影
+（``cable_loss_projection``）消费。
 """
 
 from __future__ import annotations
@@ -13,12 +13,6 @@ from dataclasses import dataclass
 from statistics import fmean
 
 __all__ = ["CableLossStats"]
-
-#: 每格里的三行统计；顺序固定，界面与无障碍文本共用同一组标签。
-_STAT_ROWS = (("Max", "maximum"), ("Min", "minimum"), ("Avg", "average"))
-
-#: 没有数值时统一写一个破折号，不伪造 0.000。
-_PLACEHOLDER = "—"
 
 
 @dataclass(frozen=True)
@@ -63,13 +57,3 @@ class CableLossStats:
             minimum=min(samples),
             average=fmean(samples),
         )
-
-
-def _format_value(value: float | None) -> str:
-    """统一三位小数；真值与负零都写成 ``0.000``，避免出现 ``-0.000``。"""
-    if value is None:
-        return _PLACEHOLDER
-    number = float(value)
-    if number == 0.0:
-        number = 0.0
-    return f"{number:.3f}"

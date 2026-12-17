@@ -29,7 +29,6 @@ from presentation.qt.config_projection import (
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECTION_SOURCE = ROOT / "presentation" / "qt" / "config_projection.py"
-PAGE_SOURCE = ROOT / "presentation" / "qt" / "test_configuration_host.py"
 SESSION_SOURCE = ROOT / "presentation" / "qt" / "quick" / "test_edit_session.py"
 ADAPTER_SOURCE = ROOT / "presentation" / "qt" / "config_form_adapter.py"
 AUTHORING_SOURCE = ROOT / "application" / "configuration_authoring.py"
@@ -577,8 +576,8 @@ class ConfigProjectionTests(unittest.TestCase):
 class ConfigurationPageOwnershipTests(unittest.TestCase):
     """配置页只编辑配置编写文档：逐字段回填规则与正式 schema 都不属于页面。"""
 
-    def test_config_page_no_longer_holds_projection_helpers(self):
-        tree = ast.parse(PAGE_SOURCE.read_text(encoding="utf-8"))
+    def test_config_session_no_longer_holds_projection_helpers(self):
+        tree = ast.parse(SESSION_SOURCE.read_text(encoding="utf-8"))
         names = {
             node.name
             for node in ast.walk(tree)
@@ -592,12 +591,9 @@ class ConfigurationPageOwnershipTests(unittest.TestCase):
         )
 
     def test_config_page_delegates_apply_config_to_the_form_adapter(self):
-        page_source = PAGE_SOURCE.read_text(encoding="utf-8")
         session_source = SESSION_SOURCE.read_text(encoding="utf-8")
 
-        self.assertIn("self._session.apply_config(", page_source)
         self.assertIn("self.form_adapter().apply_configuration(", session_source)
-        self.assertNotIn("project_authoring_config(", page_source)
         self.assertNotIn("project_authoring_config(", session_source)
         adapter = ADAPTER_SOURCE.read_text(encoding="utf-8")
         self.assertIn("project_authoring_config(", adapter)
@@ -610,7 +606,7 @@ class ConfigurationPageOwnershipTests(unittest.TestCase):
 
     def test_config_page_and_projection_do_not_interpret_the_formal_schema(self):
         """正式 ``test_plan`` / ``run_mapping`` 只能由 configuration_authoring 生成。"""
-        for path in (PAGE_SOURCE, PROJECTION_SOURCE):
+        for path in (SESSION_SOURCE, PROJECTION_SOURCE):
             with self.subTest(module=path.name):
                 runtime = _runtime_strings(path)
                 self.assertNotIn("test_plan", runtime)

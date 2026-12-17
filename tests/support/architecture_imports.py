@@ -23,13 +23,6 @@ UNRESOLVED_DYNAMIC_IMPORT = "<dynamic>"
 # 列出的符号。整包/模块导入、通配符、额外符号、其他 app 模块和动态导入
 # 均不在此白名单内；判定仍复用覆盖 TYPE_CHECKING、相对和嵌套导入的扫描器。
 PRESENTATION_STARTUP_APP_IMPORTS = {
-    "presentation/qt/main_window.py": {
-        "app.qt_composition": frozenset({
-            "build_coordinator_kwargs",
-            "build_device_scanner_factory",
-            "default_paths",
-        }),
-    },
     "presentation/qt/quick/configuration_window.py": {
         "app.qt_composition": frozenset({
             "build_coordinator_kwargs",

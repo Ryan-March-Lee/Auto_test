@@ -3,7 +3,7 @@
 门禁回答三个问题：
 
 1. **模块级导入闭包**：从独立 QML 根（``quick/configuration_window.py``）出发，
-   只沿模块级导入能到达哪些 QWidget / QQuickWidget / QuickHost / 页面装配边；
+   只沿模块级导入能到达哪些 QWidget / QQuickWidget 宿主边；
 2. **惰性导入登记**：函数内导入不进入静态闭包，但凡是能到达宿主的惰性导入都必须
    登记调用条件与调用点（``LAZY_IMPORT_ROWS``）；它是否真的被独立路径触发，由第 3 条
    的独立进程判定；
@@ -48,15 +48,8 @@ QT_WIDGET_BINDINGS = frozenset(
     }
 )
 
-#: QuickHost 模块本身；独立路径导入它就会连带 QQuickWidget。
-QUICK_HOST_MODULE = "presentation.qt.quick.host"
-
-#: 页面注册表与窗口装配根；独立路径不得到达页面工厂。
-PAGE_ASSEMBLY_MODULES = frozenset(
-    {"presentation.qt.pages", "presentation.qt.main_window"}
-)
-
-WATCHED_MODULES = QT_WIDGET_BINDINGS | {QUICK_HOST_MODULE} | PAGE_ASSEMBLY_MODULES
+#: 独立 QML 路径不得直接触达的 Widgets 宿主绑定集合。
+WATCHED_MODULES = QT_WIDGET_BINDINGS
 
 #: 允许出现在 ``removal_step`` 的 D 阶段步骤编号（按计划顺序）。
 PROGRESSION = (
@@ -166,14 +159,14 @@ def _closure(entries: tuple[str, ...], root: Path) -> set[str]:
 
 
 def widget_host_modules(closure: set[str], root: Path = ROOT) -> set[str]:
-    """闭包内直接导入 Widgets 绑定或 QuickHost 的模块，以及页面装配模块。"""
-    hosts = {module for module in closure if module in PAGE_ASSEMBLY_MODULES}
+    """闭包内直接导入 Widgets 绑定或其它宿主模块的模块。"""
+    hosts: set[str] = set()
     for module in closure:
         path = module_file(module, root)
         if path is None:
             continue
         if any(
-            binding.target in QT_WIDGET_BINDINGS or binding.target == QUICK_HOST_MODULE
+            binding.target in QT_WIDGET_BINDINGS
             for binding in _direct_bindings(module, path)
         ):
             hosts.add(module)
@@ -181,10 +174,8 @@ def widget_host_modules(closure: set[str], root: Path = ROOT) -> set[str]:
 
 
 def host_capable_module(module: str, root: Path = ROOT) -> bool:
-    """该模块（或其模块级闭包）是否直接导入 Widgets/QuickHost，或是页面装配根。"""
-    if module in PAGE_ASSEMBLY_MODULES or module in QT_WIDGET_BINDINGS:
-        return True
-    if module == QUICK_HOST_MODULE:
+    """该模块（或其模块级闭包）是否直接导入 Widgets 宿主绑定。"""
+    if module in QT_WIDGET_BINDINGS:
         return True
     path = module_file(module, root)
     if path is None:
@@ -193,11 +184,7 @@ def host_capable_module(module: str, root: Path = ROOT) -> bool:
 
 
 def is_forbidden_target(target: str, hosts: set[str]) -> bool:
-    return (
-        target in QT_WIDGET_BINDINGS
-        or target in hosts
-        or target in PAGE_ASSEMBLY_MODULES
-    )
+    return target in QT_WIDGET_BINDINGS or target in hosts
 
 
 def scan(
@@ -469,7 +456,7 @@ def classify_loaded_modules(names: tuple[str, ...]) -> dict[str, list[str]]:
         except (OSError, SyntaxError):
             continue
         if any(
-            binding.target in QT_WIDGET_BINDINGS or binding.target == QUICK_HOST_MODULE
+            binding.target in QT_WIDGET_BINDINGS
             for binding in module_import_bindings(tree, name)
             if not binding.function_path
         ):
@@ -544,9 +531,7 @@ def baseline_document() -> dict[str, object]:
 
 __all__ = [
     "ENTRY_MODULES",
-    "PAGE_ASSEMBLY_MODULES",
     "QT_WIDGET_BINDINGS",
-    "QUICK_HOST_MODULE",
     "PROGRESSION",
     "WATCHED_MODULES",
     "BaselineRow",

@@ -1,7 +1,8 @@
 """仿真运行阶段结果的自动回填规则。
 
 本模块只验证“阶段完成后是否把本次结果交给下游页面”的判定与副作用，不跑测量：
-真实窗口与三段链路由 ``tests/integration/test_simulated_run_lifecycle.py`` 覆盖。
+真实 QML 窗口与三段链路由 ``tests/integration/test_independent_configuration_wizard.py``
+及共享会话用例覆盖。
 页面、结果查询和协调器都是记录型替身，断言集中在三件事：
 
 1. 只有仿真运行内才回填，正式运行不会悄悄替换用户的校准输入；

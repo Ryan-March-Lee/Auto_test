@@ -618,19 +618,6 @@ FINALIZATION_COMPENSATION_CHAIN = {
             ("stop", "cleanup_connection"),
         ),
     },
-    "presentation/qt/main_window.py": {
-        "definitions": WINDOW_FINALIZATION_ENTRY_NAMES,
-        "calls": (
-            ("_finalize_run", "finalize_configuration"),
-            ("on_instrument_controller_ready", "commit_finalization"),
-            ("on_instrument_error", "fail_finalization"),
-            ("on_instrument_stopped", "cancel_finalization"),
-            (
-                "_on_measurement_controller_thread_finished",
-                "release_port_after_measurement",
-            ),
-        ),
-    },
     "instrument/ports.py": {"definitions": ("end_stage",)},
     "instrument/session.py": {"definitions": ("end_stage",)},
     "instrument/measurement_adapter.py": {"definitions": ("end_stage",)},
@@ -975,7 +962,6 @@ class RunFlowEntryGateTests(unittest.TestCase):
     def test_only_window_assemblies_open_the_finalization_transaction(self):
         """两种装配互斥，均须经同一个协调器的待提交运行与端口事务。"""
         window_callers = {
-            "presentation/qt/main_window.py",
             "presentation/qt/quick/configuration_window.py",
         }
         internal_callers = {

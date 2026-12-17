@@ -184,22 +184,14 @@ class QuickConsumerImportTests(unittest.TestCase):
         module = "presentation.qt." + relative.removesuffix(".py").replace("/", ".")
         return import_targets(ast.parse(self._source(relative)), module)
 
-    def test_quick_measurement_session_does_not_import_the_widgets_dialog(self):
+    def test_quick_measurement_session_does_not_import_widget_hosts(self):
         targets = self._targets("quick/measurement_session.py")
 
-        self.assertNotIn("presentation.qt.connection_dialog", targets)
         self.assertIn("presentation.qt.connection_diagram_model", targets)
+        self.assertNotIn("PySide6.QtWidgets", targets)
 
-    def test_quick_wiring_hosts_use_the_shared_model(self):
-        for relative in ("quick/wiring.py", "quick/wiring_confirmation.py"):
-            with self.subTest(module=relative):
-                targets = self._targets(relative)
-
-                self.assertNotIn("presentation.qt.connection_dialog", targets)
-                self.assertIn("presentation.qt.connection_diagram_model", targets)
-
-    def test_widgets_host_keeps_using_the_shared_model(self):
-        targets = self._targets("connection_dialog.py")
+    def test_quick_wiring_uses_the_shared_model(self):
+        targets = self._targets("quick/wiring.py")
 
         self.assertIn("presentation.qt.connection_diagram_model", targets)
 

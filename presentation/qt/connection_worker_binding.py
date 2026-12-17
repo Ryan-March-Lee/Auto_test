@@ -15,8 +15,7 @@ logger = get_logger(__name__)
 def _log_only_warning(title: str, message: str) -> None:
     """没有注入告警通道时的兜底：写日志，不加载 Widgets 对话框。
 
-    Widgets 窗口在装配时显式注入 ``QMessageBox.warning``（见 ``main_window``）；QML 窗口
-    注入自己的浮层告警。这样本模块不直接依赖 QtWidgets，独立 QML 路径的导入闭包不会
+    窗口装配时显式注入告警回调；QML 窗口注入自己的浮层告警。这样本模块不直接依赖 QtWidgets，独立 QML 路径的导入闭包不会
     因为事件投递绑定而带上宿主（D7 收口）。
     """
     logger.warning("%s: %s", title, message)

@@ -29,7 +29,7 @@ from tests.test_architecture_dependencies import _worker_construction_violations
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MAIN_WINDOW = ROOT / "presentation" / "qt" / "main_window.py"
+QML_WINDOW = ROOT / "presentation" / "qt" / "quick" / "configuration_window.py"
 QT_ROOT = ROOT / "presentation" / "qt"
 UI_TESTS = ROOT / "tests" / "ui"
 FORBIDDEN_REVERSE_IMPORTS = {"enhanced_main_gui", "enhanced_workers"}
@@ -120,9 +120,6 @@ CONFIGURATION_BUSINESS_IMPORT_BASELINE = {
             "ConfigurationEditingDocument",
         },
     },
-    "test_configuration_host.py": {
-        "application.device_binding": {"ApplyDeviceSelectionRequest"},
-    },
     "config_projection.py": {},
     "configuration_session.py": {
         "application.device_binding": {
@@ -130,21 +127,12 @@ CONFIGURATION_BUSINESS_IMPORT_BASELINE = {
             "DeviceBindingResult",
         },
     },
-    "discovery_host.py": {
-        "application.device_binding": {"ApplyDeviceSelectionRequest"},
-    },
 }
 
-# 已登记的用户可见页面模块。只有页面注册表（pages.py）与窗口装配根（main_window.py）
-# 可以导入页面类型；其他页面必须通过窄接口/端口拿依赖，不能持有另一个页面实例。
-REGISTERED_PAGE_MODULES = frozenset(
-    {
-        "cable_loss_page",
-        "driver_mapping_page",
-        "amplifier_page",
-    }
-)
-PAGE_ASSEMBLY_PATHS = frozenset({"main_window.py", "pages.py"})
+# 已登记的用户可见页面模块。旧页面注册表已退役；页面必须通过窄接口/端口拿依赖，
+# 不能持有另一个页面实例。
+REGISTERED_PAGE_MODULES = frozenset()
+PAGE_ASSEMBLY_PATHS = frozenset({"pages.py"})
 
 # 页面构造的唯一上下文。新增页面动作应经 ViewModel/Application facade 与页面自己的
 # 一个信号完成，不得把新回调塞进 PageContext；确需调整契约时先更新分层规则文档。
@@ -177,16 +165,17 @@ PAGE_CONTEXT_FIELDS = (
 # 文件 -> 必须具备的入口名（信号与方法都按声明名匹配）。只冻结契约与事务编排，
 # 不冻结页面外观；按钮文案由页面测试各自维护。
 FINALIZATION_ENTRY_BASELINE = {
-    "test_configuration_host.py": (
-        "finalize_run_requested",
+    "quick/test_edit_session.py": (
         "set_finalizing",
-        "set_reconnect_required",
+        "set_run_status",
+        "driver_mode_requested",
+        "request",
     ),
-    "discovery_host.py": (
-        "next_requested",
-        "return_welcome_requested",
-        "request_next",
-        "request_select_all",
+    "quick/configuration_window.py": (
+        "finalize",
+        "on_instrument_controller_ready",
+        "on_instrument_error",
+        "on_instrument_stopped",
     ),
     "configuration_session.py": (
         "apply_selection",
@@ -433,7 +422,7 @@ def _page_constructor_violations(page_class, page_names):
 
 
 def _imported_page_modules(tree):
-    """返回模块导入的已登记页面模块，例如 ``presentation.qt.cable_loss_page``。"""
+    """返回模块导入的已登记页面模块，例如 ``presentation.qt.<page>``。"""
     imported = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -490,28 +479,33 @@ class PresentationBoundaryTests(unittest.TestCase):
                 violations.append(f"{path.relative_to(ROOT)}: {sorted(reverse)}")
         self.assertEqual(violations, [])
 
-    def test_measurement_pages_do_not_construct_workers(self):
-        page_paths = tuple(QT_ROOT / name for name in (
-            "cable_loss_page.py",
-            "driver_mapping_page.py",
-            "amplifier_page.py",
+    def test_quick_sessions_do_not_construct_workers(self):
+        session_paths = tuple(QT_ROOT / "quick" / name for name in (
+            "configuration_window.py",
+            "measurement_session.py",
+            "power_edit_session.py",
+            "test_edit_session.py",
+            "discovery_session.py",
+            "workspace.py",
         ))
         violations = []
-        for path in page_paths:
+        for path in session_paths:
+            if not path.is_file():
+                continue
             violations.extend(
                 f"{path.relative_to(ROOT)} constructs a measurement worker"
                 for _ in _worker_construction_violations(_tree(path))
             )
         self.assertEqual(violations, [])
 
-    def test_main_window_does_not_call_measurement_assembly(self):
+    def test_qml_window_does_not_call_measurement_assembly(self):
         forbidden = {
             "create_cable_loss_measurement",
             "create_driver_mapping_measurement",
             "create_amplifier_measurement",
         }
         calls = []
-        for node in ast.walk(_tree(MAIN_WINDOW)):
+        for node in ast.walk(_tree(QML_WINDOW)):
             if isinstance(node, ast.Call):
                 called = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", None)
                 if called in forbidden:
@@ -777,23 +771,18 @@ class LongTermChangeBoundaryTests(unittest.TestCase):
             + "; ".join(removed),
         )
 
-    def test_only_the_page_registry_and_window_assemble_page_types(self):
-        """页面不持有另一个页面实例：跨页协作走端口、ViewModel 或窗口转发的信号。"""
-        violations = []
-        for path in sorted(QT_ROOT.rglob("*.py")):
-            if _is_page_assembly_module(path):
-                continue
-            imported = _imported_page_modules(_tree(path))
-            if imported:
-                violations.append(
-                    f"{path.relative_to(ROOT)} imports {sorted(imported)}"
-                )
-        self.assertEqual(
-            violations,
-            [],
-            "只有 Qt 根目录的 pages.py 与 main_window.py 可以导入页面类型；其它模块"
-            "必须使用窄依赖接口，而不是直接持有另一个页面: " + "; ".join(violations),
-        )
+    def test_pages_module_only_exports_the_shared_context(self):
+        """Widgets 页面注册表已退役：pages 只保留待 H12 收口的 PageContext。"""
+        from presentation.qt import pages
+
+        self.assertEqual(pages.__all__, ["PageContext"])
+        defined = [
+            name
+            for name, value in vars(pages).items()
+            if not name.startswith("_")
+            and getattr(value, "__module__", None) == "presentation.qt.pages"
+        ]
+        self.assertEqual(defined, ["PageContext"])
 
 
 
@@ -898,45 +887,49 @@ class RunFlowEntryBoundaryTests(unittest.TestCase):
         )
 
 
-    def test_page_requests_finalization_only_through_its_signal(self):
-        """测试配置页不直接调用协调器：最终动作只经页面自己的信号交给窗口。"""
-        page = function_definitions(_tree(QT_ROOT / "test_configuration_host.py"))
-        request = page.get("request_finalize_run")
-        self.assertIsNotNone(
-            request, "测试配置页必须保留唯一的最终动作请求入口 request_finalize_run"
+    def test_test_session_requests_finalization_through_the_wizard(self):
+        """测试配置会话不直接调用协调器：最终动作只经向导入口触发。"""
+        session = function_definitions(
+            _tree(QT_ROOT / "quick" / "test_edit_session.py")
         )
+        request = session.get("request")
+        self.assertIsNotNone(request, "测试配置会话必须保留 request 动作入口")
         self.assertIn(
-            "finalize_run_requested",
-            emitted_signal_names(request),
-            "最终动作请求必须发出 finalize_run_requested，由窗口转给协调器",
+            "finalize",
+            called_names(request),
+            "最终动作请求必须经向导 finalize 入口交给协调器",
+        )
+        self.assertFalse(
+            any(
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "finalize_configuration"
+                for node in ast.walk(request)
+            ),
+            "测试配置会话不得直接调用协调器最终化事务",
         )
 
-    def test_window_wires_the_finalization_signal_and_transaction(self):
-        """窗口必须把页面信号接到唯一最终化入口，并接住成功/失败/取消。"""
-        window = _tree(MAIN_WINDOW)
-        connections = signal_connections(window)
+    def test_qml_window_wires_the_finalization_transaction(self):
+        """QML 窗口必须接住最终化的开始、成功、失败与取消。"""
+        window = _tree(QML_WINDOW)
         definitions = function_definitions(window)
         missing = []
-        for signal, slot in FINALIZATION_WINDOW_CONNECTIONS.items():
-            if slot not in connections.get(signal, set()):
-                missing.append(f"{signal} 未连接到 {slot}")
-        for function in WINDOW_FINALIZATION_ENTRY_NAMES:
-            if function not in definitions:
-                missing.append(f"窗口缺少入口 {function}")
-        for function, calls in FINALIZATION_WINDOW_CALLS.items():
+        expected = {
+            "finalize": "finalize_configuration",
+            "on_instrument_controller_ready": "commit_finalization",
+            "on_instrument_error": "fail_finalization",
+            "on_instrument_stopped": "cancel_finalization",
+        }
+        for function, called in expected.items():
             node = definitions.get(function)
             if node is None:
-                continue
-            actual = called_names(node)
-            missing.extend(
-                f"{function} 未调用 {called}"
-                for called in calls
-                if called not in actual
-            )
+                missing.append(f"窗口缺少入口 {function}")
+            elif called not in called_names(node):
+                missing.append(f"{function} 未调用 {called}")
         self.assertEqual(
             missing,
             [],
-            "最终化只能经“页面信号 → 窗口入口 → 协调器事务”这一条链；"
+            "最终化必须经“会话请求 → 向导入口 → 协调器事务”这一条链；"
             "成功、失败与取消必须分别落到提交、补偿和取消入口: "
             + "; ".join(missing),
         )

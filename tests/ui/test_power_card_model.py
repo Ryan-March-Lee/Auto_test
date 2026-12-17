@@ -51,7 +51,6 @@ _IMPORT_PROBE = textwrap.dedent(
         for name in (
             "PySide6.QtWidgets",
             "presentation.qt.power_card_paint",
-            "presentation.qt.power_configuration_host",
         )
         if name in sys.modules
     ]

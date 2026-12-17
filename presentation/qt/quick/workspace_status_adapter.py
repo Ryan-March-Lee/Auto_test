@@ -1,8 +1,8 @@
 """QML 模式徽标适配器：徽标文案与主题颜色，不依赖宿主控件。
 
 本模块只承载与 ``WorkspaceStatus.qml`` 绑定的状态对象，不导入
-``QuickHost``/``QWidget``；QWidget 宿主在 :mod:`presentation.qt.quick.workspace_status`，
-由它加载 QML 并把本适配器注入。徽标文案仍由调用方经
+任何 Qt 控件宿主；独立 QML 工作台把本适配器注入状态徽标与结果选择组件。
+徽标文案仍由调用方经
 :func:`presentation.qt.workspace_state.mode_text` 生成，不在本模块重写。
 """
 

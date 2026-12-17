@@ -10,7 +10,7 @@ from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtQuickWidgets import QQuickWidget
 from PySide6.QtWidgets import QApplication
 
-from presentation.qt.quick.host import QuickHost
+from tests.support.qml_test_host import QmlTestHost
 from presentation.qt.quick.theme import quick_theme
 from tests.ui.test_quick_restyle_forms import (
     DiscoveryFormStub,
@@ -39,7 +39,7 @@ class QuickSurfaceLoadTests(unittest.TestCase):
         self.app.processEvents()
 
     def load(self, name, form):
-        host = QuickHost()
+        host = QmlTestHost()
         self.hosts.append(host)
         host.resize(1280, 820)
         host.load_component(name, {"form": form, "theme": self.theme})

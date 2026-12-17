@@ -1,17 +1,14 @@
 """动作按钮的共用样式：几何、动效常量与颜色辅助。
 
-Widgets 的 :class:`~presentation.qt.action_button.AnimatedActionButton` /
-:class:`~presentation.qt.action_button.OutlineActionButton` 在 ``paintEvent`` 里自绘，
-QML 的 :class:`~presentation.qt.quick.action_pill_item.ActionPillPainted` 按同一套数值
-重绘同一枚胶囊。两边如果各写一份 ``28``、``700`` 或颜色混合公式，独立 QML 窗口就会
-慢慢和主窗口漂移；这里把数值与画法所需要的辅助集中一处，两个入口都从这里取。
+QML 的 :class:`~presentation.qt.quick.action_pill_item.ActionPillPainted` 按这一套数值
+绘制胶囊；``quick/theme.py`` 也从这里读取主题令牌，避免各处各写一份 ``28``、``700``
+或颜色混合公式。这里把数值与画法所需要的辅助集中一处。
 
 本模块不导入 QtWidgets，也不导入任何按钮控件：``activation_curve`` 只造
 ``QEasingCurve``，``mix`` / ``with_alpha`` 只在 ``QColor`` 上做通道运算，因此
 ``quick/theme.py`` 读取这些令牌时不会把 QWidget 带进 QML 侧导入闭包。
 
-按钮的点击、悬停、焦点事件与动画推进仍留在各自视图（``action_button.py`` 与
-``action_pill_item.py``）。
+按钮的点击、悬停、焦点事件与动画推进留在 ``action_pill_item.py`` 与 ``ActionPill.qml``。
 """
 
 from __future__ import annotations

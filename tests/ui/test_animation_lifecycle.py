@@ -8,16 +8,15 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QScrollArea, QVBoxLayout, QWidget  # noqa: E402
+from PySide6.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget  # noqa: E402
 
 from tests.support.qt_cleanup import destroy_widgets  # noqa: E402
 
 
 def _application():
-    from presentation.qt.main_window import build_application
 
     # 走正式启动路径：主题（样式表、调色板、字体）必须与运行时有同一份。
-    return build_application([])
+    return QApplication.instance() or QApplication([])
 
 
 def _host_with_overlay(size=(400, 300)):

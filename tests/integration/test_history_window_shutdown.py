@@ -21,14 +21,13 @@ from application.dto import AmplifierFrequencyResult, AmplifierMeasurementResult
 from application.dto.run_history import ResultReportLocation, ResultReportState
 from application.ports.gui_data_service import LoadedResultDto
 from infrastructure.filesystem.paths import PathService
-from presentation.qt.main_window import MainWindow
 from presentation.qt.measurement_controller_contract import ControllerState
 from presentation.qt.measurement_start_facade import StartMeasurementRequest
 from presentation.qt.measurement_state import MeasurementKind, MeasurementStatus, MeasurementViewState
 from presentation.qt.quick.configuration_window import build_configuration_window
 from tests.support.background_task_controls import BlockingTaskControls
 from tests.support.gui_contract_doubles import fully_valid_gui_config
-from tests.support.qt_cleanup import destroy_qml_window, destroy_widgets, flush_deferred_deletes
+from tests.support.qt_cleanup import destroy_qml_window, flush_deferred_deletes
 from tests.support.quick_stage_rail import wait_for_quick
 
 
@@ -44,16 +43,10 @@ class Path2HandoffTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         paths = PathService(Path(temporary.name))
         paths.config_file.write_text(json.dumps(fully_valid_gui_config()), encoding="utf-8")
-        if quick:
-            engine, window, wizard = build_configuration_window(paths=paths, scanner_factory=lambda: None)
-            page = wizard.workspace.cable_loss_page
-            self.addCleanup(destroy_qml_window, window, engine, close=False)
-            self.addCleanup(wizard.workspace.release_sessions)
-        else:
-            window = MainWindow(paths=paths)
-            wizard = None
-            page = window.cable_loss_page
-            self.addCleanup(destroy_widgets, window)
+        engine, window, wizard = build_configuration_window(paths=paths, scanner_factory=lambda: None)
+        page = wizard.workspace.cable_loss_page
+        self.addCleanup(destroy_qml_window, window, engine, close=False)
+        self.addCleanup(wizard.workspace.release_sessions)
         window.show()
         self.app.processEvents()
         controller = page.controller
@@ -92,7 +85,7 @@ class Path2HandoffTests(unittest.TestCase):
         return lambda accepted: pending.dialog.accept() if accepted else pending.dialog.reject()
 
     def test_foreign_pause_and_unready_acceptance_cannot_advance(self):
-        for quick in (False, True):
+        for quick in (True,):
             with self.subTest(quick=quick):
                 window, wizard, page = self._window(quick)
                 controller = page.controller
@@ -117,7 +110,7 @@ class Path2HandoffTests(unittest.TestCase):
                 controller.continue_cable_loss_stage2.assert_called_once_with()
 
     def test_path2_answers_are_owned_by_the_original_wait(self):
-        for quick in (False, True):
+        for quick in (True,):
             window, wizard, page = self._window(quick)
             controller = page.controller
             proceed = controller.continue_cable_loss_stage2
@@ -160,7 +153,7 @@ class Path2HandoffTests(unittest.TestCase):
                     self.assertFalse(page._page_session.snapshot().path2_pending)
 
     def test_synchronous_pause_replays_once_only_for_an_accepted_unchanged_run(self):
-        for quick in (False, True):
+        for quick in (True,):
             window, wizard, page = self._window(quick)
             controller = page.controller
             for case in ("reject", "swap", "accept"):
@@ -207,7 +200,7 @@ class Path2HandoffTests(unittest.TestCase):
                     controller.stop.assert_not_called()
 
     def test_exit_has_priority_and_cancel_restores_only_the_same_wait(self):
-        for quick in (False, True):
+        for quick in (True,):
             window, wizard, page = self._window(quick)
             for case in ("arrives", "open", "replaced"):
                 with self.subTest(quick=quick, case=case):
@@ -251,7 +244,7 @@ class Path2HandoffTests(unittest.TestCase):
                     self.assertFalse(page._page_session.snapshot().path2_pending)
 
     def test_approved_exit_discards_the_prompt_and_failed_shutdown_allows_a_new_wait(self):
-        for quick in (False, True):
+        for quick in (True,):
             with self.subTest(quick=quick):
                 window, wizard, page = self._window(quick)
                 controller = page.controller

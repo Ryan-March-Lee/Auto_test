@@ -119,7 +119,7 @@ class TestRunnerPlanTests(unittest.TestCase):
 
     def test_integration_layer_can_select_only_affected_modules(self):
         first = "tests.integration.device_discovery.test_discovery_phase"
-        second = "tests.integration.test_main_window_flow"
+        second = "tests.integration.test_independent_configuration_wizard"
         plan = build_plan(layer="integration", integration_modules=(second, first, first))
         self.assertEqual(plan[:4], build_plan(layer="ui"))
         self.assertCountEqual([step.arguments for step in plan[4:]], [
@@ -127,7 +127,7 @@ class TestRunnerPlanTests(unittest.TestCase):
         ])
 
     def test_module_selection_cannot_skip_gates_or_narrow_offline(self):
-        selected = ("tests.integration.test_main_window_flow",)
+        selected = ("tests.integration.test_independent_configuration_wizard",)
         for options in ({}, {"layer": "ui"}, {"layer": "integration", "parallel": True},
                         {"layer": "integration", "unittest_arguments": ("-V",)}):
             with self.subTest(options=options), self.assertRaises(ValueError):
@@ -160,7 +160,7 @@ class TestRunnerPlanTests(unittest.TestCase):
         self.assertIn("tests/hardware", plan[-1].arguments)
 
     def test_formal_and_custom_scopes_are_distinguishable(self):
-        first = "tests.integration.test_main_window_flow"
+        first = "tests.integration.test_independent_configuration_wizard"
         raw = ("-m", "unittest", "tests.test_evidence_paths", "-v")
         cases = [
             ({}, ("offline", "full", [])),

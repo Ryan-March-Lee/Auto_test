@@ -1,6 +1,6 @@
 """仪器卡片的动画资产：不截取控件，也能得到完整、稳定的正面与牌背。
 
-发牌动画原来用 ``InstrumentCard.grab()`` 取正面：卡片必须先挂进布局、显示出来、
+发牌动画直接渲染卡片正面，不再截取控件：旧做法要求卡片先挂进布局、显示出来、
 完成一次重排，动画才能拿到画面，于是动画时间轴反过来依赖页面状态。这里把“卡片长
 什么样”从控件里拆出来：:class:`CardAsset` 只装几张位图与卡片几何，动画开始前由
 :func:`render_card_asset` 按 :class:`~presentation.qt.instrument_card_model.InstrumentCardData`
@@ -14,7 +14,7 @@
   的”，也不会因为标签自己的折行结果而错开；
 - 字体取自 :mod:`presentation.qt.theme` 的 ``card_*_font()``：这些函数读样式表里同一个
   字号令牌，所以资产上的字与真实卡片上的字同名、同号、同字重；
-- 图片按“仪器主体包围盒等比放进图片区”的规则，与 ``InstrumentImage`` 共用
+- 图片按“仪器主体包围盒等比放进图片区”的规则，与 QML 设备卡片共用
   :func:`~presentation.qt.instrument_card_model.picture_target_rect` 与
   :func:`~presentation.qt.instrument_card_model.instrument_picture`；
 - 选中、不可应用与空字段的颜色/留白与卡片样式表一致：未选中的可勾选卡片是灰底、

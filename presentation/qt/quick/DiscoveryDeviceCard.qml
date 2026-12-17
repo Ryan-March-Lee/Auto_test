@@ -3,17 +3,16 @@ import QtQuick
 import QtQuick.Controls.Basic
 import ParityCard 1.0
 
-// 设备卡片：与 Widgets 入口 ``device_cards.InstrumentCard`` 同一份卡片资产。
+// 设备卡片：使用共享 ``InstrumentCardData`` 与卡片资产渲染。
 //
 // 卡面整块交给 ``CardFrontPainted``（``QQuickPaintedItem``）：它按同一份
-// ``InstrumentCardData`` 调 ``card_assets.render_card_front``，行位置由
-// ``device_cards.card_row_plan`` 一次算定，仪器图按“主体包围盒等比放入图片区”绘制、
-// 未选中时去色变淡。QLML 侧因此不再维护第二套行高、字号与图片算法——这正是基线上
-// 卡片正文偏高、仪器图偏小、未选中图仍是彩色的来源。
+// ``instrument_card_model.InstrumentCardData`` 调 ``card_assets.render_card_front``，
+// 行位置由 ``instrument_card_model.card_row_plan`` 一次算定，仪器图按“主体包围盒等比
+// 放入图片区”绘制、未选中时去色变淡。
 //
-// 卡片尺寸 ``theme.cardWidth`` × ``theme.cardHeight``（190×252）来自 ``device_cards``；
+// 卡片尺寸 ``theme.cardWidth`` × ``theme.cardHeight``（190×252）来自共享模型；
 // ``cardScale`` 只在结果区排不下时把整张卡片等比收窄，行位置仍由行计划按实际宽高算。
-// Widgets 的卡片没有投影（样式表只有 1px 描边），这里也不再自己叠一层柔影。
+// 卡片没有投影（样式表只有 1px 描边），这里也不再自己叠一层柔影。
 Item {
     id: card
     required property var theme

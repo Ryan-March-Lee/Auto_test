@@ -5,14 +5,14 @@ from contextlib import chdir
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, QObject, QPointF, Qt  # noqa: E402
+from PySide6.QtCore import QEvent, QObject, QPointF, Qt, Signal  # noqa: E402
 from PySide6.QtGui import QColor, QMouseEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QPushButton, QWidget  # noqa: E402
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QPushButton, QSizePolicy, QWidget  # noqa: E402
 
 from presentation.qt.measurement_stage import MEASUREMENT_STAGES, StageState  # noqa: E402
-from presentation.qt.quick.stage_rail import QuickStageRail  # noqa: E402
-from presentation.qt.quick.stage_rail_adapter import stage_rail_theme  # noqa: E402
+from presentation.qt.quick.stage_rail_adapter import StageRailAdapter, stage_rail_theme  # noqa: E402
+from tests.support.qml_test_host import QmlTestHost  # noqa: E402
 from presentation.qt.theme import MOTION_STAGE_MS, TOKENS  # noqa: E402
 from tests.support.qt_cleanup import destroy_widgets  # noqa: E402
 from tests.support.quick_stage_rail import (  # noqa: E402
@@ -21,14 +21,95 @@ from tests.support.quick_stage_rail import (  # noqa: E402
 )
 
 
-class QuickStageRailTests(unittest.TestCase):
+
+
+class RailHost(QmlTestHost):
+    """Test-only mount around the shared StageRailAdapter and StageRail.qml."""
+
+    stage_selected = Signal(str)
+
+    def __init__(self, stages=MEASUREMENT_STAGES, parent=None):
+        super().__init__(parent)
+        self.adapter = StageRailAdapter(stages, self)
+        self.adapter.set_host_enabled(self.isEnabled())
+        self.adapter.stage_selected.connect(self.stage_selected)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.load_component("StageRail.qml", {
+            "adapter": self.adapter, "theme": stage_rail_theme(),
+        })
+        root = self.rootObject()
+        if root is None:
+            errors = "\n".join(error.toString() for error in self.errors())
+            raise RuntimeError(f"无法加载测量工作台 QML 阶段条：{errors}")
+        root.implicitWidthChanged.connect(self._sync_size_constraints)
+        root.implicitHeightChanged.connect(self._sync_size_constraints)
+        self._sync_size_constraints()
+
+    def _sync_size_constraints(self):
+        from math import ceil
+        root = self.rootObject()
+        self.setMinimumWidth(ceil(root.implicitWidth()))
+        self.setFixedHeight(ceil(root.implicitHeight()))
+
+    def current_key(self):
+        return self.adapter.current_key()
+
+    def state_for(self, key):
+        return self.adapter.item(key).run_state
+
+    def display_state_for(self, key):
+        return self.state_for(key) if self.is_stage_enabled(key) else StageState.DISABLED
+
+    def participates_in_run(self, key):
+        return self.adapter.item(key).measurable
+
+    def summary_for(self, key):
+        return self.adapter.item(key).summary_text
+
+    def is_stage_enabled(self, key):
+        return self.adapter.item(key).stage_enabled and self.adapter.hostEnabled
+
+    def animations_enabled(self):
+        return self.adapter.animations_enabled()
+
+    def set_current(self, key):
+        self.adapter.set_current(key)
+
+    def set_state(self, key, state):
+        self.adapter.set_state(key, state)
+
+    def set_summary(self, key, text):
+        self.adapter.set_summary(key, text)
+
+    def set_stage_enabled(self, key, enabled):
+        self.adapter.set_stage_enabled(key, enabled)
+
+    def set_animations_enabled(self, enabled):
+        self.adapter.set_animations_enabled(enabled)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.adapter.set_host_visible(True)
+
+    def hideEvent(self, event):
+        self.adapter.set_host_visible(False)
+        super().hideEvent(event)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.EnabledChange:
+            self.adapter.set_host_enabled(self.isEnabled())
+
+
+class StageRailTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
         with tempfile.TemporaryDirectory() as directory, chdir(directory):
-            self.rail = QuickStageRail()
+            self.rail = RailHost()
         self.addCleanup(destroy_widgets, self.rail)
         self.rail.resize(720, 52)
         self.rail.show()
@@ -78,7 +159,7 @@ class QuickStageRailTests(unittest.TestCase):
         self.addCleanup(destroy_widgets, parent)
         layout = QHBoxLayout(parent)
         previous = QPushButton("Previous", parent)
-        rail = QuickStageRail(parent=parent)
+        rail = RailHost(parent=parent)
         following = QPushButton("Following", parent)
         for widget in (previous, rail, following):
             layout.addWidget(widget)
@@ -160,7 +241,7 @@ class QuickStageRailTests(unittest.TestCase):
     def test_parent_disabling_blocks_navigation_and_motion_but_keeps_run_state(self):
         parent = QWidget()
         self.addCleanup(destroy_widgets, parent)
-        rail = QuickStageRail(parent=parent)
+        rail = RailHost(parent=parent)
         rail.set_stage_enabled("driver_mapping", False)
         rail.set_current("cable_loss")
         rail.set_state("cable_loss", StageState.ACTIVE)
@@ -193,7 +274,7 @@ class QuickStageRailTests(unittest.TestCase):
         self.addCleanup(destroy_widgets, parent)
         layout = QHBoxLayout(parent)
         layout.setContentsMargins(0, 0, 0, 0)
-        rail = QuickStageRail(parent=parent)
+        rail = RailHost(parent=parent)
         layout.addWidget(rail)
         parent.show()
         parent.resize(536, 52)

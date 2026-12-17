@@ -2,15 +2,15 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import ParityCard 1.0
 
-// “查找设备”卡片按钮：与 Widgets 的 ``scan_card.ScanPromptCard`` 同一张深色卡片。
+// “查找设备”卡片按钮：使用共享扫描卡面绘制。
 //
-// 卡面整块交给 ``ScanCardPainted``：它调用 ``scan_card.paint_scan_card``，与 Widgets
-// 的 ``ScanPromptCard.paintEvent`` 共用同一份画法——预渲染卡面（45° 近黑渐变、青绿柔光、
-// 三团光斑、靛蓝角标）、四条横向光带、自上而下的扫描线、六个外飘粒子、青绿→天蓝渐变
-// 标题、底边半透明副标题与高亮词、125° 镜面高光，以及 3px 的 ``EDGE`` 描边。因此卡面
-// 的每一层都与 Widgets 逐项同源，不再各画一套。
+// 卡面整块交给 ``ScanCardPainted``：它调用
+// ``presentation.qt.scan_card_scene.paint_scan_card``——预渲染卡面（45° 近黑渐变、
+// 青绿柔光、三团光斑、靛蓝角标）、四条横向光带、自上而下的扫描线、六个外飘粒子、
+// 青绿→天蓝渐变标题、底边半透明副标题与高亮词、125° 镜面高光，以及 3px 的 ``EDGE``
+// 描边都在共享场景中一次绘制。
 //
-// 时间轴仍在 QML 里按 Widgets 的时长推进：扫描线 2000ms 一去一回、中间停 1000ms；粒子
+// 时间轴仍在 QML 里推进：扫描线 2000ms 一去一回、中间停 1000ms；粒子
 // 相位取 ``theme.photonParticlePeriodMs``（2000ms）；悬停时两行字淡到看不见（600ms，
 // ``theme.motionScanHoverMs`` 与 ``scan_card_metrics.HOVER_DURATION`` 同值）。
 Item {
@@ -33,7 +33,7 @@ Item {
         NumberAnimation {
             duration: card.theme.motionScanHoverMs
             easing.type: Easing.BezierSpline
-            //: ``cubic-bezier(0.175, 0.885, 0.32, 1.275)``（``scan_card.HOVER_CURVE``）。
+            //: 共享悬停缓动曲线 ``cubic-bezier(0.175, 0.885, 0.32, 1.275)``。
             easing.bezierCurve: [0.175, 0.885, 0.32, 1.275, 1, 1]
         }
     }

@@ -81,7 +81,7 @@ class RackPaintImportTests(unittest.TestCase):
                 sys.executable,
                 "-c",
                 "import sys, presentation.qt.rack_paint; "
-                "print('presentation.qt.rack_overview_host' in sys.modules)",
+                "print('presentation.qt.quick.configuration_window' in sys.modules)",
             ],
             cwd=ROOT,
             capture_output=True,
@@ -136,13 +136,11 @@ class RackPaintSurfaceTests(unittest.TestCase):
         self.assertIs(card_paint_types.RackCardEntry, module.RackCardEntry)
         self.assertIs(card_paint_types.paint_power_morph, module.paint_power_morph)
         self.assertIs(card_paint_types.paint_rack_tile, module.paint_rack_tile)
-        for name in ("RackOverviewHost", "rack_overview_host"):
-            with self.subTest(name=name):
-                self.assertNotIn(
-                    name,
-                    vars(card_paint_types),
-                    "QML 绘制项不得导入或暴露排布宿主符号",
-                )
+        self.assertNotIn(
+            "QWidget",
+            vars(card_paint_types),
+            "QML 绘制项不得导入或暴露 Widgets 宿主符号",
+        )
 
 
 class RackPaintGeometryTests(unittest.TestCase):

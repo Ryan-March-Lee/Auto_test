@@ -26,7 +26,6 @@ from presentation.qt.run_contract import is_valid_prepared_run
 ROOT = Path(__file__).resolve().parents[2]
 QT_ROOT = ROOT / "presentation" / "qt"
 FACADE_SOURCE = QT_ROOT / "measurement_start_facade.py"
-PAGE_NAMES = ("cable_loss_page.py", "driver_mapping_page.py", "amplifier_page.py")
 
 
 def _prepared_run(run_id="run-1"):
@@ -425,51 +424,7 @@ class MeasurementStartFacadeTests(unittest.TestCase):
         )
 
 
-class MeasurementPagesUseTheFacadeTests(unittest.TestCase):
-    """三个页面不再各自构造命令或复制运行契约判据。"""
-
-    def test_pages_delegate_startup_to_the_facade(self):
-        start_methods = {
-            "cable_loss_page.py": "start_measurement",
-            "driver_mapping_page.py": "start_measurement",
-            "amplifier_page.py": "start_measurement",
-        }
-        for name in PAGE_NAMES:
-            with self.subTest(page=name):
-                source = (QT_ROOT / name).read_text(encoding="utf-8")
-                self.assertIn("MeasurementStartFacade", source)
-                self.assertIn("StartMeasurementRequest", source)
-                self.assertNotIn("MeasurementCommand", source)
-                self.assertNotIn("is_valid_prepared_run", source)
-                tree = ast.parse(source, name)
-                start = next(
-                    node
-                    for node in ast.walk(tree)
-                    if isinstance(node, ast.FunctionDef)
-                    and node.name == start_methods[name]
-                )
-                attributes = {
-                    node.attr
-                    for node in ast.walk(start)
-                    if isinstance(node, ast.Attribute)
-                }
-                if name in {"cable_loss_page.py", "driver_mapping_page.py", "amplifier_page.py"}:
-                    self.assertIn("preflight", attributes)
-                    submit_name = (
-                        "_submit_wiring" if name == "cable_loss_page.py"
-                        else "_submit_start"
-                    )
-                    submit = next(node for node in ast.walk(tree)
-                                  if isinstance(node, ast.FunctionDef) and node.name == submit_name)
-                    submitted = {node.attr for node in ast.walk(submit) if isinstance(node, ast.Attribute)}
-                    self.assertTrue({"preflight", "prepare_confirmed", "launch"} <= submitted)
-
-    def test_cable_loss_continues_path2_from_the_step_pause_checkpoint(self):
-        source = (QT_ROOT / "cable_loss_page.py").read_text(encoding="utf-8")
-        self.assertIn("def _on_step_pause", source)
-        self.assertIn("continue_cable_loss_stage2", source)
-        self.assertNotIn("stage2_measurement_btn", source)
-
+class FacadeModuleTests(unittest.TestCase):
     def test_facade_is_pure_python(self):
         tree = ast.parse(FACADE_SOURCE.read_text(encoding="utf-8"), str(FACADE_SOURCE))
         imported_roots = set()

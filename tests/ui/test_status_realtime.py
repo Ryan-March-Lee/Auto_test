@@ -1,29 +1,20 @@
+"""Shared realtime buffer and QML status-line/badge behavior."""
+
 import os
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject
-from PySide6.QtWidgets import (
-    QApplication,
-    QProgressBar,
-    QTextEdit,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtCore import QObject
+from PySide6.QtWidgets import QApplication
 
 from presentation.qt.realtime_buffer import RealtimeMeasurementBuffer
-from presentation.qt.status_panel import StatusPanel, StatusSlot
-from presentation.qt.quick.workspace_status import WorkspaceStatusBadge
+from presentation.qt.quick.status_line_adapter import StatusAdapter
+from presentation.qt.quick.workspace_status_adapter import BadgeAdapter
 from presentation.qt.theme import TOKENS
+from tests.support.qml_test_host import QmlTestHost
 from tests.support.qt_cleanup import destroy_widgets
-
-
-def _destroy(widget):
-    """关闭并销毁顶层控件，再投递排队的删除（离屏用例的统一收尾方式）。"""
-    widget.close()
-    widget.deleteLater()
-    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 class RealtimeBufferTests(unittest.TestCase):
@@ -107,145 +98,97 @@ class RealtimeBufferTests(unittest.TestCase):
             buffer.select("0")
 
 
-class StatusPanelTests(unittest.TestCase):
+class StatusAdapterTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def _panel(self):
-        panel = StatusPanel()
-        self.addCleanup(_destroy, panel)
-        return panel
+    def _adapter(self):
+        self._parent = QObject()
+        return StatusAdapter(self._parent)
 
     def test_one_line_status_shows_only_the_latest_message(self):
-        panel = self._panel()
+        adapter = self._adapter()
+        adapter.add_log_message("", initial=True)
+        self.assertEqual(adapter.text, "暂无状态")
+        self.assertEqual(adapter.messages_list, [])
 
-        self.assertEqual(panel.status_text(), "暂无状态")
-        self.assertEqual(panel.messages(), ())
-        self.assertIsNone(panel.latest_message())
+        adapter.add_log_message("first")
+        self.assertEqual(adapter.text, "first")
+        self.assertIn("first", adapter.history)
+        adapter.add_log_message("second")
+        self.assertEqual(adapter.text, "second")
+        self.assertEqual(adapter.messages_list, ["first", "second"])
+        self.assertIn("first", adapter.history)
+        self.assertIn("second", adapter.history)
 
-        panel.add_log_message("first")
-        self.assertEqual(panel.status_text(), "first")
-        self.assertEqual(panel.latest_message(), "first")
-        self.assertIn("first", panel.status_line.toolTip())
+    def test_multiline_message_is_compressed_on_the_line_and_kept_in_tooltip(self):
+        adapter = self._adapter()
+        adapter.add_log_message("<b>错误</b> & 路径\n第二行")
 
-        panel.add_log_message("second")
-        self.assertEqual(panel.status_text(), "second")
-        self.assertEqual(panel.messages(), ("first", "second"))
-        self.assertIn("first", panel.status_line.toolTip())
-        self.assertIn("second", panel.status_line.toolTip())
-        self.assertEqual(panel.status_line.text(), "second")
+        self.assertEqual(adapter.text, "<b>错误</b> & 路径 第二行")
+        self.assertTrue(adapter.history.startswith("<qt>"))
+        self.assertIn("&lt;b&gt;", adapter.history)
+        self.assertIn("&amp;", adapter.history)
+        self.assertIn("<br>", adapter.history)
 
-    def test_status_proxy_preserves_label_text_and_tooltip_methods(self):
-        panel = self._panel()
+    def test_blank_message_still_counts_without_showing_an_empty_line(self):
+        adapter = self._adapter()
+        adapter.add_log_message("   ")
 
-        panel.status_line.set_full_text("compatibility text")
-        panel.status_line.setToolTip("compatibility tooltip")
+        self.assertEqual(adapter.text, "—")
+        self.assertEqual(adapter.messages_list, ["   "])
 
-        self.assertEqual(panel.status_line.full_text(), "compatibility text")
-        self.assertEqual(panel.status_line.text(), "compatibility text")
-        self.assertEqual(panel.status_line.toolTip(), "compatibility tooltip")
-        self.assertEqual(panel.adapter.text, "compatibility text")
+    def test_clear_log_resets_the_line_and_history(self):
+        adapter = self._adapter()
+        adapter.add_log_message("first")
+
+        adapter.clear_log()
+
+        self.assertEqual(adapter.text, "暂无状态")
+        self.assertEqual(adapter.messages_list, [])
+        self.assertEqual(adapter.history, "")
 
     def test_status_line_qml_keeps_text_selectable_and_theme_bound(self):
-        panel = self._panel()
-        status = panel.host.rootObject().findChild(QObject, "statusLine")
+        from presentation.qt.quick.theme import quick_theme
+
+        self._parent = QObject()
+        adapter = StatusAdapter(self._parent)
+        host = QmlTestHost()
+        self.addCleanup(destroy_widgets, host)
+        host.resize(500, 40)
+        host.load_component(
+            "StatusLine.qml", {"adapter": adapter, "theme": quick_theme()}
+        )
+        host.show()
+        self.app.processEvents()
+        self.assertEqual(host.status(), QmlTestHost.Status.Ready, host.errors())
+        status = host.rootObject().findChild(QObject, "statusLine")
 
         self.assertIsNotNone(status)
         self.assertTrue(status.property("selectByMouse"))
-        self.assertEqual(status.property("color"), panel.adapter.textColor)
-        caption = panel.host.rootObject().findChild(QObject, "statusCaption")
-        self.assertEqual(caption.property("color"), panel.adapter.secondaryText)
+        self.assertEqual(status.property("color").name().lower(), TOKENS["text"].lower())
+        caption = host.rootObject().findChild(QObject, "statusCaption")
+        self.assertEqual(caption.property("color").name().lower(), TOKENS["text_secondary"].lower())
 
     def test_workspace_mode_badge_uses_existing_theme_roles(self):
-        badge = WorkspaceStatusBadge("仿真运行")
-        self.addCleanup(destroy_widgets, badge)
-        item = badge.rootObject().findChild(QObject, "workspaceModeBadge")
-        background = badge.rootObject().findChild(QObject, "workspaceModeBadgeBackground")
+        self._parent = QObject()
+        adapter = BadgeAdapter(self._parent, "仿真运行")
+        host = QmlTestHost()
+        self.addCleanup(destroy_widgets, host)
+        host.resize(220, 36)
+        host.load_component("WorkspaceStatus.qml", {"adapter": adapter})
+        host.show()
+        self.app.processEvents()
+        item = host.rootObject().findChild(QObject, "workspaceModeBadge")
+        background = host.rootObject().findChild(QObject, "workspaceModeBadgeBackground")
 
         self.assertIsNotNone(item)
         self.assertIsNotNone(background)
-        self.assertEqual(item.property("color"), TOKENS["primary_pressed"])
-        self.assertEqual(badge.adapter.borderColor, TOKENS["primary_soft_border"])
-        self.assertEqual(background.property("color"), TOKENS["primary_soft"])
+        self.assertEqual(item.property("color").name().lower(), TOKENS["primary_pressed"].lower())
+        self.assertEqual(TOKENS["primary_soft_border"], adapter.property("borderColor"))
+        self.assertEqual(background.property("color").name().lower(), TOKENS["primary_soft"].lower())
         self.assertEqual(background.property("radius"), 11)
-
-    def test_multiline_message_is_compressed_on_the_line_and_kept_in_tooltip(self):
-        panel = self._panel()
-
-        panel.add_log_message("<b>错误</b> & 路径\n第二行")
-
-        self.assertEqual(panel.status_text(), "<b>错误</b> & 路径 第二行")
-        tooltip = panel.status_line.toolTip()
-        self.assertTrue(tooltip.startswith("<qt>"))
-        self.assertIn("&lt;b&gt;", tooltip)
-        self.assertIn("&amp;", tooltip)
-        self.assertIn("<br>", tooltip)
-
-    def test_blank_message_still_counts_without_showing_an_empty_line(self):
-        panel = self._panel()
-
-        panel.add_log_message("   ")
-
-        self.assertEqual(panel.status_text(), "—")
-        self.assertEqual(panel.latest_message(), "   ")
-
-    def test_panel_has_no_progress_bar_or_expandable_log(self):
-        """进度由频点与阶段条表达；面板不再保留第二条进度或完整日志框。"""
-        panel = self._panel()
-
-        self.assertEqual(panel.findChildren(QProgressBar), [])
-        self.assertEqual(panel.findChildren(QTextEdit), [])
-        self.assertFalse(hasattr(panel, "progress_bar"))
-        self.assertFalse(hasattr(panel, "log_text"))
-
-    def test_clear_log_resets_the_line_and_history(self):
-        panel = self._panel()
-        panel.add_log_message("first")
-
-        panel.clear_log()
-
-        self.assertEqual(panel.status_text(), "暂无状态")
-        self.assertEqual(panel.messages(), ())
-        self.assertEqual(panel.status_line.toolTip(), "")
-
-    def test_message_history_survives_remounting_into_another_page(self):
-        """面板只有一份：切页只是换挂点，最近状态与历史不能途中丢失。"""
-        panel = StatusPanel()
-        first = StatusSlot()
-        second = StatusSlot()
-        # 面板最后挂进 second，销毁时先拆面板再拆容器，避免对已删除的 C++ 对象收尾。
-        self.addCleanup(_destroy, second)
-        self.addCleanup(_destroy, first)
-        self.addCleanup(_destroy, panel)
-        first.mount(panel)
-        panel.add_log_message("配置页日志")
-
-        first.unmount(panel)
-        second.mount(panel)
-
-        self.assertEqual(panel.status_text(), "配置页日志")
-        self.assertIn("配置页日志", panel.messages())
-
-    def test_one_line_panel_stays_at_the_top_of_the_slot(self):
-        """面板固定一行高，多余高度留在下方，不能浮在槽中间。"""
-        panel = StatusPanel()
-        slot = StatusSlot()
-        host = QWidget()
-        layout = QVBoxLayout(host)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(slot, 1)
-        # 面板最后挂在 slot 下，销毁时先拆面板，再依次拆容器。
-        self.addCleanup(_destroy, host)
-        self.addCleanup(_destroy, slot)
-        self.addCleanup(_destroy, panel)
-        slot.mount(panel)
-        host.resize(400, 700)
-        host.show()
-        self.app.processEvents()
-
-        self.assertEqual(panel.y(), 0)
-        self.assertLess(panel.height(), slot.height())
 
 
 if __name__ == "__main__":

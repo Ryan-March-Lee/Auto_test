@@ -1,8 +1,7 @@
-"""仪表配置页的版式核对：QML 版心坐标与面板结果区公式使用同一组主题常量。
+"""仪表配置 QML 页的版式核对：版心坐标与面板结果区公式使用同一组主题常量。
 
-离屏平台的字体度量与真实平台不同（同一个 12pt 标签的行高、``QLineEdit`` 的 sizeHint
-都会变），因此这里只核对与字体无关的几何和同一条公式；纯 Widgets 旧页面的逐像素
-外观基准已随 H8a 退役，Widgets 面板本身在 H8b 前仍保留独立行为测试。
+离屏平台的字体度量与真实平台不同，因此这里只核对与字体无关的几何和同一条公式；
+Widgets 旧页面与混合窗口宿主已随 PG-05 H11 退役，本用例直接挂载生产 QML 组件。
 """
 
 from __future__ import annotations
@@ -13,15 +12,29 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
-from PySide6.QtCore import QPointF
+from PySide6.QtCore import QObject, QPointF
 from PySide6.QtWidgets import QApplication
 
+from presentation.qt.quick.discovery_session import DiscoverySession
+from tests.support.qml_test_host import QmlTestHost
 from tests.support.qt_cleanup import destroy_widgets
 from tests.support.quick_controls import quick_control
 
 WINDOW = (1280, 820)
 
-CONFIG = {"test_frequencies": [1.0], "instruments": {"power_supplies": {}}}
+
+class _DiscoveryWizard(QObject):
+    page = "discovery"
+    motionEnabled = True
+
+    def write_block_reason(self):
+        return ""
+
+    def apply_discovery(self, devices, *, simulated):
+        return ""
+
+    def returnToWelcome(self):
+        pass
 
 
 def _pump(app, times=40):
@@ -38,31 +51,19 @@ def _scene_rect(item):
 class DiscoveryLayoutParityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from presentation.qt.main_window import apply_light_theme, build_application
-
-        cls.app = QApplication.instance() or build_application()
-        # 同进程里先起来的 ``QApplication`` 未必装过生产样式表；量坐标前装上，
-        # 至少保证基数字体与生产一致（``apply_theme`` 自带幂等标记）。
-        apply_light_theme(cls.app)
+        cls.app = QApplication.instance() or QApplication([])
 
     def host(self):
-        from presentation.qt.configuration_session import ConfigurationSession
-        from presentation.qt.discovery_host import DiscoveryHost
-        from presentation.qt.quick.host import QuickHost
-        from presentation.qt.test_configuration_host import TestConfigurationHost
-
-        config_page = TestConfigurationHost(dict(CONFIG))
-        session = ConfigurationSession(config_page)
-        host = DiscoveryHost(session, scanner_factory=lambda mode: None)
+        session = DiscoverySession(_DiscoveryWizard(), lambda mode: None)
+        self.addCleanup(session.shutdown)
+        host = QmlTestHost()
         host.resize(*WINDOW)
+        host.load_component("DeviceDiscovery.qml", {"form": session})
         host.show()
-        host.enter()
         _pump(self.app)
         self.addCleanup(destroy_widgets, host)
-        quick_host = host.findChild(QuickHost)
-        self.assertIsNotNone(quick_host)
-        self.assertEqual(quick_host.status(), QuickHost.Status.Ready, quick_host.errors())
-        return quick_host
+        self.assertEqual(host.status(), QmlTestHost.Status.Ready, host.errors())
+        return host
 
     def test_band_width_and_x_match_the_shared_content_tokens(self):
         """版心（``PAGE_CONTENT_MAX_WIDTH`` 居中 + 左右内边距）必须落在 QML 坐标里。"""

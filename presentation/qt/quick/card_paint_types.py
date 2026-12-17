@@ -1,18 +1,18 @@
 """把仪器卡片正面、卡片投影、“查找设备”卡面与等待牌堆注册给 QML 的绘制项。
 
-QML 是声明式语言，不能直接调用 Widgets 的 ``paintEvent``；要让两个入口看到同一份画面，
-就把整块绘制做成 ``QQuickPaintedItem``，它内部调用 Widgets 已在用的绘制函数：
+QML 是声明式语言，不直接调用控件绘制；要让画面只保留一份实现，
+就把整块绘制做成 ``QQuickPaintedItem``，它内部调用共享绘制函数：
 
 - :class:`CardFrontPainted` 调用 :func:`presentation.qt.card_assets.render_card_front`，
   卡片内容来自同一份 :class:`~presentation.qt.instrument_card_model.InstrumentCardData`，行位置
   由 :func:`~presentation.qt.instrument_card_model.card_row_plan` 算定，仪器图按主体包围盒等比
-  放入图片区、未选中时去色变淡——因此与真实卡片的版面逐项同源；
+  放入图片区、未选中时去色变淡；
 - :class:`CardShadowPainted` 画卡片外面那一圈投影（卡片本体压在它上面）；
-- :class:`ScanCardPainted` 调用 :func:`presentation.qt.scan_card_scene.paint_scan_card`，与
-  Widgets 的 ``ScanPromptCard`` 共用同一份卡面 / 光带 / 扫描线 / 粒子 / 两行字 / 高光；
+- :class:`ScanCardPainted` 调用 :func:`presentation.qt.scan_card_scene.paint_scan_card`，使用
+  共享的卡面 / 光带 / 扫描线 / 粒子 / 两行字 / 高光绘制；
 - :class:`WaitDeckPainted` 调用 ``scan_card_scene`` 的整叠牌预渲染图与
   :func:`presentation.qt.scan_card_scene.wait_poses_at`，摊开、停顿、捻牌、叠回的角度与位置
-  与 Widgets 的 ``ScanWaitStack`` 由同一条纯函数决定。
+  由共享纯函数决定。
 
 **渲染必须在绘制之外完成，绘制路径也不读窗口。** 在 ``paint()`` 里调 ``self.window()``
 会让 Qt 在场景项被删掉（例如清空结果时卡片随模型一道销毁）时重入窗口析构，把整个
@@ -109,7 +109,7 @@ def _screen_ratio() -> float:
 
 
 class CardFrontPainted(QQuickPaintedItem):
-    """一张仪器卡片的正面：内容与 Widgets 的 ``InstrumentCard`` 读同一份数据。
+    """一张仪器卡片的正面：内容全部来自共享卡片模型。
 
     属性就是卡片上的全部事实（设备码、型号、角色、地址、状态说明、图片、是否选中、
     能否选中）与悬停状态；修改任何一项都会按当前尺寸重画一次位图。位图按控件当前尺寸
@@ -332,13 +332,13 @@ class CardFrontPainted(QQuickPaintedItem):
 class CardShadowPainted(QQuickPaintedItem):
     """卡片背后那层装饰：投影。
 
-    Qt 会把画到控件矩形外的像素裁掉，而投影本来就要露在卡片外面；Widgets 的做法是把
-    投影画在一张与卡片**同级**的透明覆盖层上（``scan_card._CardBackdrop``）。QML 里同理：
-    用一块比卡片四边各宽 :data:`CARD_SHADOW_MARGIN` 的绘制项画投影，卡片本体压在它上面。
+    Qt 会把画到控件矩形外的像素裁掉，而投影本来就要露在卡片外面；因此把
+    投影画在一张与卡片**同级**的透明覆盖层上：用一块比卡片四边各宽
+    :data:`CARD_SHADOW_MARGIN` 的绘制项画投影，卡片本体压在它上面。
 
-    覆盖层的矩形并不总是对称的：Widgets 的覆盖层下沿正好落在父控件的下边，而那里就是
-    卡片的下沿，因此投影只在左右与上方露出来。四个 ``inset*`` 告诉绘制项卡片在它里面的
-    位置，画出来的轮廓才与卡片本体严丝合缝。
+    覆盖层的矩形并不总是对称的：覆盖层下沿正好落在卡片的下沿，因此投影只在左右与
+    上方露出来。四个 ``inset*`` 告诉绘制项卡片在它里面的位置，画出来的轮廓才与卡片
+    本体严丝合缝。
     """
 
     def __init__(self, parent=None) -> None:  # noqa: ANN001 - QML 构造
@@ -416,7 +416,7 @@ class CardShadowPainted(QQuickPaintedItem):
 
 
 class ScanCardPainted(QQuickPaintedItem):
-    """“查找设备”的卡面：与 Widgets 的 ``ScanPromptCard`` 读同一份画法。
+    """“查找设备”的卡面：调用共享扫描卡面绘制。
 
     ``ambient``（0..1，3s 一轮）同时推进四条横向光带与那条自上而下的扫描线，
     ``particlePhase``（0..1，2s 一轮）是六个亮点外飘的相位，``hover``（0..1）只让
@@ -523,12 +523,12 @@ class WaitDeckPainted(QQuickPaintedItem):
     """扫描期间的等待牌堆：7 张卡摊成扇形、捻过一遍再叠回。
 
     ``elapsedMs`` 是这一轮动画已经走到哪一刻（0..``WAIT_CYCLE_MS``）。每张卡的位置、
-    角度由 :func:`presentation.qt.scan_card_scene.wait_poses_at` 给出——与 Widgets 的
-    ``ScanWaitStack`` 读同一条纯函数，因此两边在任何时刻都摊在同一个角度上。
+    角度由 :func:`presentation.qt.scan_card_scene.wait_poses_at` 给出，由共享纯函数
+    保证任何时刻都保持同一角度。
 
     整张牌的投影、暗缝、卡面、压暗与亮边都由
     :func:`presentation.qt.scan_card_scene.render_wait_sprites` 预渲染
-    成位图（Widgets 侧同一份），这里每帧只旋转着贴；最上面那张再画一层粒子。
+    成位图（共享绘制使用同一份），这里每帧只旋转着贴；最上面那张再画一层粒子。
     """
 
     def __init__(self, parent=None) -> None:  # noqa: ANN001 - QML 构造
@@ -583,7 +583,7 @@ class WaitDeckPainted(QQuickPaintedItem):
         sprites = self._deck_sprites()
         if not sprites:
             return
-        #: Widgets 的 ``ScanWaitStack.paintEvent`` 只开抗锯齿、不开平滑缩放；这里保持
+        #: 共享绘制只开抗锯齿、不开平滑缩放；这里保持
         #: 同一组提示，旋转后的卡片边缘才落在同一批像素上。
         painter.setRenderHint(QPainter.Antialiasing, True)
         centre = QPointF(self.width() / 2.0, self.height() / 2.0)

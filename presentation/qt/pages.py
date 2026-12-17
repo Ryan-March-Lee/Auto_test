@@ -1,61 +1,18 @@
-"""Qt 页面的注册顺序、构造上下文与生命周期契约。
+"""旧页面构造上下文的临时残留，供后续边界收口核对。
 
-本模块是页面注册的唯一位置：``PAGE_DEFINITIONS`` 固定用户可见顺序，``PageContext``
-提供页面构造所需的窄接口。测试配置由窗口直接装配 QML 宿主，不再经过这里；电源
-配置是整屏步骤，也由窗口在注册表之外创建（它仍与测试配置页共用同一个编辑器），
-窗口不持有页面内部状态。
-
-这里的契约不导入 Qt、worker、装配层或测量服务，因此页面可以用纯 Python 替身
-controller 单独测试；每个页面把自己的 signal 连接与解除放在自己的生命周期里。
+Widgets 页面注册表、页面协议与构造工厂已随 PG-05 H11 退役；本模块仅保留
+``PageContext`` 数据类，等待最终边界清理移除。
 """
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Callable, Protocol, runtime_checkable
-
-from .controller_binding import PageControllerBindingMixin
-
-
-@runtime_checkable
-class PageProtocol(Protocol):
-    """最小页面生命周期协议。
-
-    页面实现必须把 controller signal 的连接和解除连接放在自己的生命周期
-    内。``close`` 是销毁页面时的统一入口，必须是幂等操作。
-    """
-
-    def build_ui(self) -> Any:
-        """创建并返回页面根 widget。"""
-
-    def bind_controller(self, controller: Any) -> None:
-        """绑定共享 controller，并连接页面所需的事件。"""
-
-    def on_activated(self) -> None:
-        """页面成为当前页面时调用。"""
-
-    def on_deactivated(self) -> None:
-        """页面离开当前页面时调用。"""
-
-    def close(self) -> None:
-        """解除 controller signal 连接并释放页面资源。"""
-
-
-class BasePage(PageControllerBindingMixin, ABC):
-    """可由纯 Python 页面继承的抽象页面基类。"""
-
-    @abstractmethod
-    def build_ui(self) -> Any:
-        """创建并返回页面根 widget。"""
+from typing import Any, Callable
 
 
 @dataclass(frozen=True)
 class PageContext:
-    """页面构造所需的窄组合接口。
-
-    页面定义只消费这些回调和共享 controller，不需要知道主窗口的实现。
-    """
+    """页面构造所需的窄组合接口（已无生产消费者）。"""
 
     controller: Any
     config_path_provider: Callable[[], str]
@@ -72,93 +29,4 @@ class PageContext:
     clear_realtime_callback: Callable[[], Any]
 
 
-@dataclass(frozen=True)
-class PageDefinition:
-    key: str
-    title: str
-    builder: Callable[[Any], Any]
-
-
-def _build_cable_loss_page(context: PageContext) -> Any:
-    from .cable_loss_page import CableLossPage
-    from .quick.plot_widget import QuickPlotWidget
-
-    page = CableLossPage(
-        config_path_provider=context.config_path_provider,
-        run_provider=context.run_provider,
-        driver_mode_provider=context.driver_mode_provider,
-        connection_dialog_factory=context.connection_dialog_factory,
-        # 线损页的横轴是频率，整条曲线一次看全，不需要频点胶片条：用同样的绘图
-        # 控件但不带导航行，面板组由页面自己收窄成“线缆1–4”。
-        plot_widget_factory=QuickPlotWidget,
-        log_callback=context.log_callback,
-        error_callback=context.error_callback,
-        archival_location_provider=context.archival_location_provider,
-        archival_run_id_provider=context.archival_run_id_provider,
-    )
-    page.bind_controller(context.controller)
-    return page
-
-
-def _build_driver_mapping_page(context: PageContext) -> Any:
-    from .driver_mapping_page import DriverMappingPage
-
-    page = DriverMappingPage(
-        config_path_provider=context.config_path_provider,
-        run_provider=context.run_provider,
-        connection_dialog_factory=context.connection_dialog_factory,
-        plot_widget_factory=context.plot_widget_factory,
-        realtime_data_callback=context.driver_realtime_data_callback,
-        clear_realtime_callback=context.clear_realtime_callback,
-        log_callback=context.log_callback,
-        error_callback=context.error_callback,
-        archival_location_provider=context.archival_location_provider,
-        archival_run_id_provider=context.archival_run_id_provider,
-    )
-    page.bind_controller(context.controller)
-    return page
-
-
-def _build_amplifier_page(context: PageContext) -> Any:
-    from .amplifier_page import AmplifierPage
-
-    page = AmplifierPage(
-        config_path_provider=context.config_path_provider,
-        run_provider=context.run_provider,
-        driver_mode_provider=context.driver_mode_provider,
-        connection_dialog_factory=context.connection_dialog_factory,
-        plot_widget_factory=context.plot_widget_factory,
-        realtime_data_callback=context.amplifier_realtime_data_callback,
-        clear_realtime_callback=context.clear_realtime_callback,
-        log_callback=context.log_callback,
-        error_callback=context.error_callback,
-        archival_location_provider=context.archival_location_provider,
-        archival_run_id_provider=context.archival_run_id_provider,
-    )
-    page.bind_controller(context.controller)
-    return page
-
-
-PAGE_DEFINITIONS = (
-    PageDefinition("cable_loss", "线损测量", _build_cable_loss_page),
-    PageDefinition("driver_mapping", "驱动映射", _build_driver_mapping_page),
-    PageDefinition("amplifier", "功放测试", _build_amplifier_page),
-)
-
-
-def build_pages(context: Any) -> list[Any]:
-    """按用户可见顺序构造并返回 ``(页面定义, 页面实例)`` 列表。"""
-    pages = []
-    for page in PAGE_DEFINITIONS:
-        pages.append((page, page.builder(context)))
-    return pages
-
-
-__all__ = [
-    "PageProtocol",
-    "BasePage",
-    "PageDefinition",
-    "PageContext",
-    "PAGE_DEFINITIONS",
-    "build_pages",
-]
+__all__ = ["PageContext"]

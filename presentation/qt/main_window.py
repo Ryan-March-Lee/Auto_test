@@ -10,7 +10,7 @@ import logging
 import sys
 from typing import Any
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication, QLabel, QMainWindow, QMessageBox,
     QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
@@ -48,7 +48,7 @@ from presentation.qt.stage_result_loading import (
 )
 from presentation.qt.status_panel import StatusPanel
 from presentation.qt.theme import apply_theme, build_stylesheet
-from presentation.qt.welcome_page import WelcomePage, apply_test_mode
+from presentation.qt.test_mode import apply_test_mode
 from presentation.qt.window_geometry import fit_window_to_screen
 from presentation.qt.window_close import CloseActions, WindowShutdown, confirm_with_wiring
 from presentation.qt.workspace_binding import WorkspaceBinding
@@ -67,6 +67,25 @@ def apply_light_theme(app: QApplication) -> None:
     基准字体，保证未单独设置样式的区域也是浅底深字。
     """
     apply_theme(app)
+
+
+class WelcomeHost(QWidget):
+    """欢迎页的 QML 装配宿主（旧 Widgets 欢迎页已随 H7 退役）。"""
+
+    mode_selected = Signal(bool)
+    load_config_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("welcomePage")
+        from presentation.qt.quick.configuration_form import mount_form
+        from presentation.qt.quick.welcome import WelcomeBinding
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        host, self._quick_view = mount_form(self, "Welcome.qml", WelcomeBinding)
+        layout.addWidget(host)
 
 
 class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMainWindow):
@@ -145,7 +164,7 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         self.setCentralWidget(central_widget)
 
         self.view_stack = QStackedWidget()
-        self.welcome_page = WelcomePage()
+        self.welcome_page = WelcomeHost()
         self.welcome_page.mode_selected.connect(self._enter_test_mode)
         self.welcome_page.load_config_requested.connect(
             self.load_configuration_from_welcome
@@ -230,7 +249,6 @@ class MainWindow(StageResultSelectionBinding, ConfigurationSnapshotActions, QMai
         self.power_page.next_requested.connect(self._open_workspace_configuration)
         self.view_stack.insertWidget(3, self.power_page)
         if self._quick_wizard_views:
-            self.welcome_page.use_quick_view()
             self.connection_page.use_quick_view()
             self.rack_page.use_quick_view()
             self.power_page.use_quick_form()

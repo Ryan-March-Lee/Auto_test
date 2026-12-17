@@ -477,54 +477,6 @@ QWidget#measurementWorkspaceTopBarDivider {
     border: none;
 }
 
-/* ===== 欢迎页 =====
-   整页是一张场景图（蓝色实验室），标题与按钮直接压在图上，不再套白色卡片；
-   标题用白色粗体，落在图中偏亮的天空区域；按钮白底深字，悬停整块转主色蓝、文字转白，
-   未悬停与悬停的差别一眼可见。
-   背景图不写在这里：页面里的按钮与拉伸空白会让 Qt 只在局部画出这层背景，图片改由
-   ``welcome_page.WelcomePage.paintEvent`` 铺满整页，这里只负责文字与按钮。
-   字号也不写在这里：它随窗口尺寸缩放（``welcome_page.TITLE_POINT_SIZE`` 等），由
-   ``WelcomePage`` 在尺寸变化时写进控件自己的样式表；应用样式表里写死一个字号会被
-   窗口化/全屏切换后的版面比例顶开。这里只留与尺寸无关的颜色、字重与内边距。 */
-QLabel#welcomeTitle {
-    background: transparent;
-    color: #FFFFFF;
-    font-weight: 700;
-    padding: 4px 18px;
-}
-QLabel#welcomeSubtitle {
-    background: transparent;
-    color: #E8F1FF;
-    padding: 0 18px;
-}
-/* 模式按钮下方的“加载配置”：透明底、白色、下划线小字。字号由
-   ``welcome_page.WelcomePage`` 随窗口缩放写进控件样式表；下划线同时由 QFont
-   设置，避免不同 Qt 版本对 ``text-decoration`` 的支持差异。 */
-QPushButton#welcomeLoadConfig {
-    background: transparent;
-    border: none;
-    color: #FFFFFF;
-    font-weight: 500;
-    text-decoration: underline;
-    min-height: 0px;
-    padding: 0px;
-}
-QPushButton#welcomeLoadConfig:hover {
-    background: transparent;
-    border: none;
-    color: #E8F1FF;
-    text-decoration: underline;
-}
-QPushButton#welcomeLoadConfig:pressed {
-    background: transparent;
-    border: none;
-    color: #D6E6FF;
-    text-decoration: underline;
-}
-/* 模式按钮（#welcomeChoice）在这里没有规则：它由 ``welcome_page.ModeChoiceButton``
-   自绘，悬停时一块圆形色块从左侧涌入并放大、箭头同时旋转。伪元素、``transition`` 与
-   ``transform`` 都不在 QSS 的能力里，整块画下来才做得出来；用到的颜色仍取自 TOKENS。 */
-
 /* ===== 主标签栏（分段选择器） ===== */
 QTabWidget#mainTabs::pane {
     border: none;

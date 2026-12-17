@@ -3,11 +3,12 @@
 Widgets 侧仅复用保留的内部基准工厂（``MainWindow`` / 旧页面），用于按归档提交
 复现历史基线；QML 侧复用组件与适配器。当前生产入口是 ``launcher.py`` 默认入口
 或 ``--quick-preview`` 的独立 Qt Quick 窗口；``launcher.py --widgets`` 已退役。
+欢迎页 Widgets 基线已随 H7 退役（欢迎页统一为 QML），欢迎页旧基线按归档提交复现。
 
 用法::
 
     & "D:\\Anaconda\\envs\\Auto_test\\python.exe" tools/qml_widget_parity.py
-    & "D:\\Anaconda\\envs\\Auto_test\\python.exe" tools/qml_widget_parity.py --page welcome --measure
+    & "D:\\Anaconda\\envs\\Auto_test\\python.exe" tools/qml_widget_parity.py --page discovery --measure
 
 每个页面各截两张（``<page>-widgets.png`` / ``<page>-qml.png``），写到
 ``artifacts/parity/<运行编号>/``（该目录已被 ``.gitignore`` 忽略）。``--measure`` 同时把
@@ -68,52 +69,6 @@ def _page_rect(widget):
     window = widget.window()
     point = widget.mapTo(window, QPoint(0, 0))
     return [point.x(), point.y(), widget.width(), widget.height()]
-
-
-# ---- 欢迎页 -----------------------------------------------------------------
-
-
-def welcome_widgets(app):
-    from presentation.qt.welcome_page import WelcomePage
-
-    page = WelcomePage()
-    page.resize(WINDOW_WIDTH, WINDOW_HEIGHT)
-    page.show()
-    _pump(app)
-    return page
-
-
-def welcome_qml(app):
-    from presentation.qt.quick.host import QuickHost
-    from presentation.qt.quick.welcome import WelcomeBinding
-
-    host = QuickHost()
-    host.resize(WINDOW_WIDTH, WINDOW_HEIGHT)
-    host.load_component("Welcome.qml", {"form": WelcomeBinding(None, host)})
-    host.show()
-    _pump(app)
-    return host
-
-
-def welcome_measure(widgets, qml):
-    from tests.support.quick_controls import quick_control
-
-    widgets_data = {
-        "scale": round(widgets._scale, 3),
-        "title": _page_rect(widgets._title),
-        "subtitle": _page_rect(widgets._subtitle),
-        "buttons": [_page_rect(button) for button in widgets._buttons],
-        "load": _page_rect(widgets._load_link),
-    }
-    qml_data = {
-        "scale": round(qml.rootObject().property("layoutScale"), 3),
-        "title": _scene_rect(quick_control(qml, "welcomeTitle")),
-        "subtitle": _scene_rect(quick_control(qml, "welcomeSubtitle")),
-        "buttons": [_scene_rect(quick_control(qml, name)) for name in
-                    ("welcomeWithoutDriver", "welcomeWithDriver")],
-        "load": _scene_rect(quick_control(qml, "welcomeLoadSnapshot")),
-    }
-    return {"widgets": widgets_data, "qml": qml_data}
 
 
 # ---- 仪表配置页 -------------------------------------------------------------
@@ -189,7 +144,6 @@ def discovery_measure(widgets, qml):
 
 
 PAGES = {
-    "welcome": (welcome_widgets, welcome_qml, welcome_measure),
     "discovery": (discovery_widgets, discovery_qml, discovery_measure),
 }
 

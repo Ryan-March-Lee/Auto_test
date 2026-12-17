@@ -9,7 +9,7 @@
   就是“可用”的终态。可用状态下鼠标移入再轻微上浮 2px，按下时整枚胶囊缩到 0.95。
 
 样式表表达不了伪元素、``transition``、圆形裁剪与 ``transform``，所以整块自绘
-（与欢迎页的 :class:`~presentation.qt.welcome_page.ModeChoiceButton` 同一做法）：
+（与欢迎页模式按钮的共享绘制同一做法）：
 ``paintEvent`` 依次画投影、胶囊、圆形填充、光晕、文字与焦点框，数值由
 ``QVariantAnimation`` 推进。颜色仍取自 :mod:`presentation.qt.theme` 的令牌，控件本身
 不写主题之外的颜色常量。

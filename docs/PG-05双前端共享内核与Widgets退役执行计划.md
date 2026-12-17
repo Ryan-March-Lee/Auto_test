@@ -974,11 +974,11 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 ### H7 退役欢迎 Widgets 页面
 
-- [ ] **H7** 完成。预计一天。依赖 H6。
+- [x] **H7** 完成。预计一天。依赖 H6。
 - **变更类别**为纯删除 / 退役。
-- **修改范围**为 `presentation/qt/welcome_page.py`、`presentation/qt/main_window.py`（欢迎装配）、`presentation/qt/pages.py`、`tests/ui/test_welcome_page.py`、`tests/integration/test_main_window_flow.py`。
+- **修改范围**为 `presentation/qt/welcome_page.py`（删除）、`presentation/qt/main_window.py`（欢迎装配）、`presentation/qt/theme.py`、`presentation/qt/welcome_paint.py`、`presentation/qt/action_button.py`、`presentation/qt/quick/Welcome.qml`、`presentation/qt/quick/mode_button_item.py`、`tests/ui/test_welcome_page.py`、`tests/ui/test_welcome_paint.py`、`tests/ui/test_quick_mode_button.py`、`tests/integration/test_main_window_flow.py`、`tests/integration/test_stage_four_display_acceptance.py`、`tests/test_presentation_boundaries.py`、`tools/qml_widget_parity.py`、`tools/capture_welcome_interaction.py`、`tools/demo_video_capture.py`、`tools/capture_qml_widget_baseline.py`、`docs/静态资源版本管理.md`（原列 `presentation/qt/pages.py` 无欢迎页引用无需改动；零引用清理补齐直接消费者、门禁、工具与文档残留，见 D-236/D-237/D-238）。
 - **执行策略**为将模式选择、键盘和配置载入覆盖迁到 QML，删除 `WelcomePage`、`ModeChoiceButton` 和旧窗口欢迎装配；`welcome_paint.py`、图片与共享模式编辑接口保留。
-- **技术决定**为核对 `apply_test_mode` 的最后消费者后再处理：`welcome_page.apply_test_mode` 是 `test_mode.apply_test_mode` 的再导出，最后消费者为 `main_window.py` 与旧测试，移除步骤登记为 H11；`test_mode.apply_test_mode` 保留。
+- **技术决定**为核对 `apply_test_mode` 的最后消费者后随 H7 删除 `welcome_page.py` 同步移除 `welcome_page.apply_test_mode` 再导出；消费者改从 `test_mode.apply_test_mode` 导入，`test_mode.apply_test_mode` 保留（原写移除步骤为 H11，按退役台账 H7 行与 D-031 收口同步，见 D-236）。
 - **审查判据**为以下任一条不成立即判本步失败。
   - 命令判定：`& $python tools/run_tests.py --layer integration --integration-module tests.integration.test_main_window_flow` 含 `test_welcome_page`、`test_quick_mode_button` 通过。
   - 零引用判定：`WelcomePage`、`ModeChoiceButton` 的零引用命令输出为空；`apply_test_mode` 仅剩 `test_mode.py` 与登记的消费者。
@@ -1152,7 +1152,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 | `DriverMappingPage` | H3～H5 期间的 `MainWindow`/`pages.py` 装配、旧窗口测试、静态契约与采集工具；独立 QML 使用 `DriverMappingSession`，存量输入兼容保留共享 `DriverMappingPageResultState` | H11（H4 消费者清单） | `artifacts/pg05/H11/zero-ref.txt` |
 | `AmplifierPage` | H3～H5 期间的 `MainWindow`/`pages.py` 装配、旧窗口测试与恢复生命周期用例；独立 QML 使用共享会话 | H11（H5 消费者清单） | `artifacts/pg05/H11/zero-ref.txt` |
 | `VisualizationPage`、`HistoryResultDialog` | 历史 Widgets 页、旧对话框与旧窗口测试（H6 已删除；保留 `HistoryViewModel`、后台任务/导出服务与独立 QML 历史会话） | H6（已完成） | `artifacts/pg05/H6/analysis/20261217T051041Z-{6f5564d5a9b7,0b54f4b1659b,f9a47d892fbb,2a73efd930ac}/` |
-| `WelcomePage`、`ModeChoiceButton`、`welcome_page.apply_test_mode`（再导出） | 旧欢迎装配与旧测试 | H7 | `artifacts/pg05/H7/zero-ref.txt` |
+| `WelcomePage`、`ModeChoiceButton`、`welcome_page.apply_test_mode`（再导出） | 旧欢迎装配与旧测试 | H7 | `artifacts/pg05/H7/analysis/20261217T054425Z-{db0a22e7d052,a4203e00c933,c61b703942f3,472c13db7ce3}/` |
 | `InstrumentSetupPage` | 仪器配置 Widgets 页 | H8a | `artifacts/pg05/H8a/zero-ref.txt` |
 | `InstrumentDiscoveryPanel` | 发现 Widgets 面板 | H8b | `artifacts/pg05/H8b/zero-ref.txt` |
 | `RackOverviewPage`、`_RackBoard` | 排布 Widgets 页 | H9a | `artifacts/pg05/H9a/zero-ref.txt` |
@@ -1167,7 +1167,7 @@ git grep -n "<符号或模块名>" -- presentation tests tools launcher.py relea
 
 | 再导出符号 | 当前位置 | 调用方 | 移除步骤 |
 | --- | --- | --- | --- |
-| `apply_test_mode` | `presentation/qt/welcome_page.py`（再导出 `test_mode.apply_test_mode`） | `presentation/qt/main_window.py`、`tests/ui/test_welcome_page.py`、`tests/integration/test_main_window_flow.py` | H11 |
+| `apply_test_mode` | 已随 H7 删除 `presentation/qt/welcome_page.py`（含再导出）移除 | `presentation/qt/main_window.py`、`presentation/qt/quick/configuration_window.py`、`tests/integration/test_independent_configuration_wizard.py`、`tests/ui/test_welcome_page.py` 均改从 `presentation.qt.test_mode` 导入（`test_mode.apply_test_mode` 保留） | H7（已完成） |
 | `MeasurementProgressHairline` | `presentation/qt/measurement_workspace.py`（指向 `quick.workspace_progress` 宿主的别名） | `presentation/qt/measurement_workspace.py` | H11 |
 | `PowerChannelData`、`PowerSupplyCardData`、`CHANNEL_NAMES`、`CHANNEL_MODES`、`CHANNEL_MODE_LABELS`、`VALUE_KINDS`、`PROTECTION_KINDS`、`POWER_CARD_WIDTH`、`POWER_CARD_HEIGHT`、`POWER_CARD_RADIUS`、`_finite_non_negative`、`_power_delay` | B1 迁到 `power_card_model.py` 后由 `power_card.py` 临时再导出 | `power_card_wall.py`、`power_configuration_page.py`、`tests/integration/test_main_window_flow.py`、`tests/ui/test_power_card.py`、`test_power_card_wall.py`、`test_power_configuration_page.py`、`test_quick_power_calibration_fill.py`；以 B1 执行记录清单为准 | H9b |
 

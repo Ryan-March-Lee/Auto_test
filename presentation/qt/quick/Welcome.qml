@@ -4,15 +4,14 @@ import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import ParityButton 1.0
 
-// 独立 QML 窗口的欢迎页：与 Widgets 入口 ``welcome_page.WelcomePage`` 同一版式。
+// 欢迎页组件：独立 QML 窗口与嵌入式 QML 宿主共用这一版式。
 //
-// 背景图铺满整页（Stretch，与 Widgets 的 drawPixmap(rect) 一致），其上叠一层自上而下
-// 变淡的黑色蒙版；标题、副标题与两个模式按钮按窗口尺寸整体缩放（参考尺寸
-// ``theme.welcomeReferenceWidth`` × ``theme.welcomeReferenceHeight``，缩放夹在
-// ``theme.welcomeScaleMin``–``theme.welcomeScaleMax``），与 Widgets 的
-// REFERENCE_SIZE / SCALE_MIN / SCALE_MAX 同源。
+// 背景图铺满整页（Stretch），其上叠一层自上而下变淡的黑色蒙版；标题、副标题与两个
+// 模式按钮按窗口尺寸整体缩放（参考尺寸 ``theme.welcomeReferenceWidth`` ×
+// ``theme.welcomeReferenceHeight``，缩放夹在 ``theme.welcomeScaleMin``–
+// ``theme.welcomeScaleMax``），尺寸基准来自共享 ``welcome_paint``。
 //
-// 模式按钮复刻 ``ModeChoiceButton``：白胶囊 + 从左侧涌入并放大的圆形色块
+// 模式按钮：白胶囊 + 从左侧涌入并放大的圆形色块
 // （``theme.motionWelcomeFillMs``，cubic-bezier(0.4, 0, 0.2, 1)），文字扫过转白、箭头在
 // ``theme.motionWelcomeForegroundMs`` 内由 45° 转到 90° 并从描边圆淡成实心白圆。
 // 胶囊高度、左右内边距、内容间距、箭头尺寸与阴影留白全部取 ``theme.welcome*``。
@@ -132,7 +131,7 @@ Rectangle {
         fillMode: Image.Stretch
         cache: false
     }
-    // 蒙版：与 welcome_page._MASK_STOPS 同一组位置与不透明度，顶部最深、到底部透出原图。
+    // 蒙版：共享欢迎页同一组位置与不透明度，顶部最深、到底部透出原图。
     Rectangle {
         anchors.fill: parent
         gradient: Gradient {

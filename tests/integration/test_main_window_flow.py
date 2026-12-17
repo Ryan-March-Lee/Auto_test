@@ -292,12 +292,21 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         )
         window = self._window()
         self.assertIs(window.view_stack.currentWidget(), window.welcome_page)
+        from presentation.qt.quick.host import QuickHost
+
+        welcome_host = window.welcome_page.findChild(QuickHost)
+        self.assertIsNotNone(welcome_host)
+        self.assertEqual(
+            welcome_host.status(), QuickHost.Status.Ready, welcome_host.errors()
+        )
+        window.show()
+        self.app.processEvents()
 
         with patch(
             "presentation.qt.configuration_snapshot_actions.choose_configuration_snapshot",
             return_value=snapshot,
         ):
-            window.welcome_page.load_config_requested.emit()
+            click_quick_control(welcome_host, "welcomeLoadSnapshot")
         self.app.processEvents()
 
         self.assertIs(window.view_stack.currentWidget(), window.workspace_page)
@@ -871,7 +880,17 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         window = self._window()
 
         self.assertIs(window.view_stack.currentWidget(), window.welcome_page)
-        window._enter_test_mode(True)
+        from presentation.qt.quick.host import QuickHost
+
+        welcome_host = window.welcome_page.findChild(QuickHost)
+        self.assertIsNotNone(welcome_host)
+        self.assertEqual(
+            welcome_host.status(), QuickHost.Status.Ready, welcome_host.errors()
+        )
+        window.show()
+        self.app.processEvents()
+        click_quick_control(welcome_host, "welcomeWithDriver")
+        self.app.processEvents()
         # 选好测试模式后先进“仪器连接配置”页（整屏，不占标签），再进测试配置页。
         self.assertIs(window.view_stack.currentWidget(), window.connection_page)
         self.assertTrue(window.test_config_page.driver_mode_requested())
@@ -909,10 +928,11 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
     def test_default_wizard_preserves_motion_through_power_configuration(self):
         """默认启动必须显示欢迎扫色、等待发牌、排布收拢和电源卡片展开。"""
         from PySide6.QtCore import QPoint, QPointF, QRect
-        from PySide6.QtGui import QEnterEvent, QImage
+        from PySide6.QtGui import QImage
+        from PySide6.QtTest import QTest
         from presentation.qt.main_window import MainWindow
+        from presentation.qt.quick.host import QuickHost
         from presentation.qt.rack_overview_page import RackOverviewPage
-        from presentation.qt.welcome_page import ModeChoiceButton
 
         def image_difference(first, second):
             first = first.convertToFormat(QImage.Format.Format_RGBA8888)
@@ -929,15 +949,23 @@ class MainWindowCoordinatorFlowTests(unittest.TestCase):
         window.resize(1280, 820)
         window.show()
         self.app.processEvents()
-        welcome = next(button for button in window.welcome_page.findChildren(ModeChoiceButton)
-                       if button.text() == "有驱放测试")
+        welcome_host = window.welcome_page.findChild(QuickHost)
+        self.assertIsNotNone(welcome_host)
+        self.assertEqual(
+            welcome_host.status(), QuickHost.Status.Ready, welcome_host.errors()
+        )
+        welcome = quick_control(welcome_host, "welcomeWithDriver")
         self.assertTrue(welcome.isVisible())
-        point = QPointF(welcome.rect().center())
-        self.app.sendEvent(welcome, QEnterEvent(point, point, point))
-        welcome._fill_animation.setCurrentTime(200)
-        self.assertGreater(welcome._fill, 0.0)
-        self.assertLess(welcome._fill, 1.0)
-        welcome.click()
+        point = welcome.mapToScene(
+            QPointF(welcome.width() / 2, welcome.height() / 2)
+        ).toPoint()
+        QTest.mouseMove(welcome_host, point)
+        self.assertTrue(
+            wait_for_quick(lambda: 0.0 < float(welcome.property("sweep")) < 1.0),
+            "欢迎页 QML 模式按钮未播放扫色动效",
+        )
+        click_quick_control(welcome_host, "welcomeWithDriver")
+        self.app.processEvents()
         from tests.integration.device_discovery.support import two_supply_factory
 
         panel = window.connection_page.discovery_panel

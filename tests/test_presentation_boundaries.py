@@ -147,7 +147,6 @@ REGISTERED_PAGE_MODULES = frozenset(
         "cable_loss_page",
         "driver_mapping_page",
         "amplifier_page",
-        "welcome_page",
     }
 )
 PAGE_ASSEMBLY_PATHS = frozenset({"main_window.py", "pages.py"})

@@ -38,7 +38,10 @@ class StageFourDisplayAcceptanceTests(unittest.TestCase):
 
     def check_display_walkthrough(self, window, *, quick):
         window.show()
-        self.assertEqual(window.welcome_page.findChild(QuickHost) is not None, quick)
+        self.assertIsNotNone(
+            window.welcome_page.findChild(QuickHost),
+            "欢迎页已统一为 QML 宿主",
+        )
         window.measurement_workspace.animations_changed.emit(False)
         window.welcome_page.mode_selected.emit(False)
         page = window.connection_page

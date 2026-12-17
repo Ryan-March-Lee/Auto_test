@@ -1,9 +1,8 @@
 """欢迎页共享绘制：尺寸令牌、模式按钮几何与像素绘制。
 
-Widgets 的 :class:`~presentation.qt.welcome_page.ModeChoiceButton` 与 QML 的
-:class:`~presentation.qt.quick.mode_button_item.ModeButtonPaintedItem` 都调用本模块的
+QML 的 :class:`~presentation.qt.quick.mode_button_item.ModeButtonPaintedItem` 调用本模块的
 :func:`paint_mode_button`，尺寸也取 :func:`mode_button_size` 的同一条公式；欢迎页的
-尺寸基准（:data:`REFERENCE_SIZE` 等）同样由两端共用。本模块只依赖 QtCore/QtGui，
+尺寸基准（:data:`REFERENCE_SIZE` 等）由主题与 QML 共用。本模块只依赖 QtCore/QtGui，
 不导入 ``QtWidgets``，因此 QML 独立路径不引入控件宿主。
 """
 
@@ -109,11 +108,11 @@ def _mode_button_shadow_paths(
 
 
 def mode_button_size(text: str, scale: float) -> QSize:
-    """模式按钮的控件尺寸：胶囊 + 两侧投影留白，与 :class:`ModeChoiceButton` 同一条公式。
+    """模式按钮的尺寸：胶囊 + 两侧投影留白，QML 绘制项按这条公式取整数量。
 
-    Widgets 的 ``sizeHint`` 是 ``QSize(int(content) + 2*SHADOW_MARGIN,
-    int(PILL_HEIGHT * scale) + 2*SHADOW_MARGIN)``；QML 的绘制项也按这个整数量取尺寸，
-    两个入口的按钮因此逐像素同宽同高，四周留白也一致。
+    ``QSize(int(content) + 2*SHADOW_MARGIN,
+    int(PILL_HEIGHT * scale) + 2*SHADOW_MARGIN)``；绘制项与共享绘制因此逐像素
+    同宽同高，四周留白也一致。
     """
     scale = max(0.1, float(scale))
     font = _mode_button_font(MODE_BUTTON_POINT_SIZE * scale)
@@ -138,7 +137,7 @@ def mode_button_text_width(text: str, scale: float) -> float:
 
 
 def _mode_button_pill(rect: QRectF) -> QRectF:
-    """胶囊本体在控件里的矩形：四边留出画投影的余地（Widgets 与 QML 共用的坐标）。"""
+    """胶囊本体在控件里的矩形：四边留出画投影的余地（共享坐标）。"""
     return QRectF(rect).adjusted(
         SHADOW_MARGIN, SHADOW_MARGIN, -SHADOW_MARGIN, -SHADOW_MARGIN
     )
@@ -199,10 +198,8 @@ def paint_mode_button(
 ) -> None:
     """画一枚欢迎页模式按钮：投影 → 胶囊底 → 扫入的圆形色块 → 白描边 → 文字与箭头。
 
-    Widgets 的 :class:`ModeChoiceButton` 与 QML 的
-    :class:`~presentation.qt.quick.mode_button_item.ModeButtonPaintedItem` 都调用这一个
-    函数，因此两个入口的按钮是同一份绘制结果：同样的胶囊与投影尺寸、同样的色块扫过
-    位置、同样的字宽与箭头。
+    QML 的 :class:`~presentation.qt.quick.mode_button_item.ModeButtonPaintedItem` 调用这
+    一个函数，因此画面只有一份绘制结果：胶囊与投影尺寸、色块扫过位置、字宽与箭头一致。
 
     ``scale`` 是相对设计基准的缩放；``sweep`` / ``foreground`` 是色块与前景的两条进度
     （0..1）；``shadow_paths`` 可由调用方预先算好（见 :func:`_mode_button_shadow_paths`），

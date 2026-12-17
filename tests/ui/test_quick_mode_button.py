@@ -1,4 +1,4 @@
-"""欢迎页 QML 绘制项与 Widgets 控件的一致性与存活核对。"""
+"""欢迎页 QML 模式按钮绘制项与共享 ``welcome_paint`` 的尺寸和绘制核对。"""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ from PySide6.QtCore import QCoreApplication, QEvent, QRectF, QSize
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication
 
-from presentation.qt import welcome_page
 from presentation.qt import welcome_paint
 from presentation.qt.quick import mode_button_item
 
@@ -24,34 +23,26 @@ def _flush(item) -> None:
 
 
 class ModeButtonParityTests(unittest.TestCase):
-    """按钮尺寸、绘制与动效都来自 ``welcome_paint``，两个入口因此同一份结果。"""
+    """按钮尺寸与绘制全部来自 ``welcome_paint``，QML 绘制项只有这一套结果。"""
 
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_size_matches_the_widgets_size_hint(self):
-        for scale in (0.6, 0.64, 0.8, 1.0, 1.5):
-            with self.subTest(scale=scale):
-                button = welcome_page.ModeChoiceButton("无驱放测试")
-                button.set_scale(scale)
-                self.assertEqual(
-                    welcome_paint.mode_button_size("无驱放测试", scale),
-                    button.sizeHint(),
-                    "QML 绘制项的尺寸必须与 Widgets 的 sizeHint 逐像素一致",
-                )
-                button.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-
-    def test_painted_item_reports_the_widgets_sizes(self):
-        item = mode_button_item.ModeButtonPaintedItem()
-        self.addCleanup(_flush, item)
-        item.text = "有驱放测试"
-        item.layoutScale = 0.8
-        self.assertEqual(
-            QSize(round(item.implicitWidth()), round(item.implicitHeight())),
-            welcome_paint.mode_button_size("有驱放测试", 0.8),
-        )
+    def test_painted_item_reports_the_shared_sizes(self):
+        self.assertIs(mode_button_item.mode_button_size, welcome_paint.mode_button_size)
+        self.assertIs(mode_button_item.paint_mode_button, welcome_paint.paint_mode_button)
+        for text in ("无驱放测试", "有驱放测试"):
+            for scale in (0.6, 0.8, 1.0):
+                with self.subTest(text=text, scale=scale):
+                    item = mode_button_item.ModeButtonPaintedItem()
+                    self.addCleanup(_flush, item)
+                    item.text = text
+                    item.layoutScale = scale
+                    self.assertEqual(
+                        QSize(round(item.implicitWidth()), round(item.implicitHeight())),
+                        welcome_paint.mode_button_size(text, scale),
+                    )
 
     def test_shared_paint_function_draws_the_resting_capsule(self):
         image = QImage(400, 200, QImage.Format.Format_ARGB32_Premultiplied)
@@ -80,7 +71,7 @@ class ModeButtonParityTests(unittest.TestCase):
             )
         finally:
             painter.end()
-        # 扫满时胶囊被强调色盖住：与 Widgets 的 ``_ACCENT`` 同一个令牌。
+        # 扫满时胶囊被强调色盖住：与欢迎按钮的强调色令牌同源。
         centre = image.pixelColor(95, 40)
         self.assertLess(centre.red(), 120, f"扫满后应为强调色，实际 {centre.name()}")
         self.assertGreater(centre.green(), 100, f"扫满后应为强调色，实际 {centre.name()}")

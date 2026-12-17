@@ -1,11 +1,10 @@
 """欢迎页共享绘制：``welcome_paint`` 的导入闭包、公开名与确定性绘制。
 
-欢迎页尺寸令牌与模式按钮绘制只在 ``welcome_paint`` 里实现一次：Widgets 的
-``ModeChoiceButton`` 与 QML 的 ``ModeButtonPaintedItem`` 共用同一份绘制函数。这里
-直接对绘制模块设门禁：
+欢迎页尺寸令牌与模式按钮绘制只在 ``welcome_paint`` 里实现一次：QML 的
+``ModeButtonPaintedItem`` 消费同一份绘制函数与尺寸公式。这里直接对绘制模块设门禁：
 
-- 绘制模块可以在没有 ``QWidget``、没有 ``welcome_page`` 宿主的情况下导入；
-- ``paint_mode_button`` / ``mode_button_size`` 只有这一份实现，宿主导入的是同一对象；
+- 绘制模块可以在没有 ``QWidget``、没有 QML 宿主的情况下导入；
+- ``paint_mode_button`` / ``mode_button_size`` 只有这一份实现，QML 绘制项绑定同一对象；
 - 同一输入给出同一张图，且绘制不污染调用方的画笔状态。
 """
 
@@ -61,16 +60,16 @@ def _render(module, sweep: float, foreground: float) -> QImage:
 
 
 class WelcomePaintImportTests(unittest.TestCase):
-    """绘制模块不得把 QWidget 或欢迎页宿主拉进导入闭包。"""
+    """绘制模块不得把 QWidget 或 QML 宿主拉进导入闭包。"""
 
-    def test_module_imports_without_widgets_or_welcome_page(self):
+    def test_module_imports_without_widgets_or_quick_host(self):
         result = subprocess.run(
             [
                 sys.executable,
                 "-c",
                 "import sys, presentation.qt.welcome_paint; "
                 "print(sorted(m for m in sys.modules if m.startswith('PySide6.QtWidgets')));"
-                "print('presentation.qt.welcome_page' in sys.modules);",
+                "print('presentation.qt.quick.host' in sys.modules);",
             ],
             cwd=ROOT,
             capture_output=True,
@@ -82,16 +81,16 @@ class WelcomePaintImportTests(unittest.TestCase):
 
 
 class WelcomePaintSurfaceTests(unittest.TestCase):
-    """公开绘制入口与宿主导入的绑定是同一对象，不是第二份实现。"""
+    """公开绘制入口与 QML 绘制项的绑定是同一对象，不是第二份实现。"""
 
-    def test_only_one_implementation_is_shared_with_the_widgets_host(self):
+    def test_only_one_implementation_is_shared_with_the_qml_item(self):
         module = _paint()
-        from presentation.qt import welcome_page
+        from presentation.qt.quick import mode_button_item
 
-        self.assertIs(welcome_page.paint_mode_button, module.paint_mode_button)
-        self.assertIs(welcome_page.mode_button_size, module.mode_button_size)
+        self.assertIs(mode_button_item.paint_mode_button, module.paint_mode_button)
+        self.assertIs(mode_button_item.mode_button_size, module.mode_button_size)
         self.assertEqual(
-            sys.modules["presentation.qt.welcome_page"].paint_mode_button.__module__,
+            mode_button_item.paint_mode_button.__module__,
             "presentation.qt.welcome_paint",
         )
 
@@ -114,25 +113,21 @@ class WelcomePaintSurfaceTests(unittest.TestCase):
 
 
 class WelcomePaintGeometryTests(unittest.TestCase):
-    """尺寸公式与 Widgets 的 ``sizeHint`` 逐像素一致，字宽随缩放增长。"""
+    """尺寸公式随机缩放增长，字宽随缩放增长。"""
 
     @classmethod
     def setUpClass(cls):
         cls.app = _application()
 
-    def test_size_matches_the_widgets_size_hint(self):
+    def test_size_grows_with_scale_and_keeps_reserved_margin(self):
         module = _paint()
-        from presentation.qt.welcome_page import ModeChoiceButton
-        from tests.support.qt_cleanup import destroy_widgets
-
-        for scale in (0.6, 0.8, 1.0, 1.3, 1.5):
-            with self.subTest(scale=scale):
-                button = ModeChoiceButton(TEXT)
-                self.addCleanup(destroy_widgets, button)
-                button.set_scale(scale)
-                self.assertEqual(
-                    module.mode_button_size(TEXT, scale), button.sizeHint()
-                )
+        small = module.mode_button_size(TEXT, 0.6)
+        large = module.mode_button_size(TEXT, 1.5)
+        self.assertGreater(small.width(), 0)
+        self.assertGreater(small.height(), 0)
+        self.assertGreater(large.width(), small.width())
+        self.assertGreater(large.height(), small.height())
+        self.assertGreaterEqual(small.height(), 2 * module.SHADOW_MARGIN)
 
     def test_text_width_grows_with_scale_and_ignores_floor(self):
         module = _paint()

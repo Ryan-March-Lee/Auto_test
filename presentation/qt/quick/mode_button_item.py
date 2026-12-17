@@ -1,14 +1,12 @@
-"""在 QML 里按 Widgets 的同一份绘制代码画欢迎页模式按钮。
+"""在 QML 里按共享绘制代码画欢迎页模式按钮。
 
-Widgets 的 ``welcome_page.ModeChoiceButton`` 是整块自绘的：投影、胶囊、扫入的圆形色块、
-白描边、文字与箭头都由 ``presentation.qt.welcome_paint.paint_mode_button`` 依次画出，
-数值由 ``QVariantAnimation`` 推进。QML 原先用 ``Canvas`` 手工重画同一段画面，两套绘法
-各有自己的细节（例如按钮高度按字号走、Canvas 的取整与坐标不同），画面与动效就会慢慢
-分开。
+投影、胶囊、扫入的圆形色块、白描边、文字与箭头都由
+``presentation.qt.welcome_paint.paint_mode_button`` 依次画出；旧 Widgets 欢迎页已随
+H7 退役，QML 继续复用同一份共享绘制与尺寸公式。
 
-这里把“怎么画”交回同一份绘制代码：一个 ``QQuickPaintedItem`` 直接调用
-``paint_mode_button``，尺寸也取 ``mode_button_size`` 的同一条公式。QML 只负责布局、
-鼠标与键盘，并把 ``sweep`` / ``foreground`` 两个进度传进来。
+这里一个 ``QQuickPaintedItem`` 直接调用 ``paint_mode_button``，尺寸也取
+``mode_button_size`` 的同一条公式。QML 只负责布局、鼠标与键盘，并把
+``sweep`` / ``foreground`` 两个进度传进来。
 """
 
 from __future__ import annotations
@@ -25,7 +23,7 @@ __all__ = ["ModeButtonPaintedItem"]
 class ModeButtonPaintedItem(QQuickPaintedItem):
     """一枚模式按钮的画面：尺寸、字宽与绘制全部取自 ``welcome_paint``。
 
-    ``text`` 与 ``layoutScale`` 决定控件尺寸（与 Widgets 的 ``sizeHint`` 同一个函数）；
+    ``text`` 与 ``layoutScale`` 决定绘制尺寸（取 ``welcome_paint.mode_button_size``）；
     ``sweep`` / ``foreground`` 是两条动效轴上的进度（0..1），由 QML 的动画推进后写进来；
     ``pressed`` / ``focusVisible`` 对应按下的底色与键盘焦点框。
     """
@@ -44,7 +42,7 @@ class ModeButtonPaintedItem(QQuickPaintedItem):
     # ---- 属性 ---------------------------------------------------------------
 
     def _apply_size(self) -> None:
-        """按钮尺寸与 Widgets 的 ``sizeHint`` 同一条公式（含投影留白）。"""
+        """按钮尺寸取共享 ``welcome_paint.mode_button_size``（含投影留白）。"""
         size = mode_button_size(self._text, self._scale)
         self.setImplicitSize(size.width(), size.height())
 

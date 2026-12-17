@@ -40,7 +40,7 @@ from infrastructure.filesystem.line_endings import canonical_file_sha256
 INTERPRETER = Path(sys.executable).resolve()
 WINDOW_SIZE = (1280, 820)
 PAGES = (
-    "welcome", "discovery", "rack", "power", "test_configuration",
+    "discovery", "rack", "power", "test_configuration",
     "cable_loss", "driver_mapping", "amplifier",
 )
 STAGE_BY_PAGE = {
@@ -49,9 +49,6 @@ STAGE_BY_PAGE = {
     "amplifier": "amplifier",
 }
 OBSERVED_DIFFERENCES = {
-    "welcome": [
-        "静态截图中 QML 右上角仍显示生产动效开关“开启动效”；Widgets 窗口没有对应悬浮控件。",
-    ],
     "discovery": [
         "两端均显示四台可选设备和一台未知设备；卡片宽度、图片比例、操作区几何位置及返回链接位置存在可见差异。",
     ],
@@ -438,7 +435,7 @@ def open_measurement_stage(stage):
 stage = {STAGE_BY_PAGE!r}.get(page_name)
 if stage:
     open_measurement_stage(stage)
-elif page_name != "welcome":
+else:
     run_discovery()
     if page_name != "discovery":
         continue_from_discovery()
@@ -449,7 +446,7 @@ elif page_name != "welcome":
                 open_test_configuration()
 
 if frontend == "widgets":
-    outer_pages = {{"welcome": window.welcome_page, "discovery": window.connection_page,
+    outer_pages = {{"discovery": window.connection_page,
                    "rack": window.rack_page, "power": window.power_page}}
     outer = outer_pages.get(page_name, window.workspace_page)
     if window.view_stack.currentWidget() is not outer or (
@@ -725,7 +722,6 @@ def main(argv: list[str] | None = None) -> int:
         "capture": "Fresh process per capture. Full 1280x820 logical client area via QWidget.grab or QQuickWindow.grabWindow; Qt Quick software rendering on both sides, native Windows platform.",
         "animations": "Static end states; Widgets animations and QML wizard motion are disabled before display. The production motion toggle remains visible. QML wizard transitions are checked for a settled state before each grab.",
         "source_files": {
-            "welcome": ["presentation/qt/welcome_page.py", "presentation/qt/quick/welcome.py", "presentation/qt/quick/Welcome.qml"],
             "discovery": ["presentation/qt/instrument_setup_page.py", "presentation/qt/instrument_discovery_panel.py", "presentation/qt/quick/discovery_session.py", "presentation/qt/quick/DeviceDiscovery.qml"],
             "rack": ["presentation/qt/rack_overview_page.py", "presentation/qt/quick/rack_session.py", "presentation/qt/quick/RackOverview.qml"],
             "power": ["presentation/qt/power_configuration_page.py", "presentation/qt/power_card_wall.py", "presentation/qt/quick/power_edit_session.py", "presentation/qt/quick/PowerConfigurationForm.qml"],
@@ -735,7 +731,6 @@ def main(argv: list[str] | None = None) -> int:
             "amplifier": ["presentation/qt/amplifier_page.py", "presentation/qt/quick/measurement_session.py", "presentation/qt/quick/MeasurementWorkspace.qml"],
         },
         "tests": {
-            "welcome": ["tests/ui/test_quick_host.py", "tests/integration/test_main_window_flow.py"],
             "discovery": ["tests/ui/test_quick_discovery_layout.py", "tests/integration/device_discovery/test_discovery_phase.py", "tests/integration/device_discovery/test_panel_presentation.py"],
             "rack": ["tests/integration/test_main_window_flow.py", "tests/integration/test_independent_configuration_wizard.py"],
             "power": ["tests/ui/test_quick_power_card.py", "tests/integration/test_main_window_flow.py", "tests/integration/test_independent_configuration_wizard.py"],
@@ -745,7 +740,6 @@ def main(argv: list[str] | None = None) -> int:
             "amplifier": ["tests/integration/test_main_window_flow.py", "tests/integration/test_simulated_run_lifecycle.py"],
         },
         "major_interactions": {
-            "welcome": ["Select test mode", "Load a saved configuration"],
             "discovery": ["Edit subnet/mode", "Simulated scan", "Select discovered devices", "Apply selection or return"],
             "rack": ["Place/move power cards in nine slots", "Back/continue"],
             "power": ["Set channel role", "Set voltage/current/protection and order", "Back/continue"],
@@ -755,7 +749,6 @@ def main(argv: list[str] | None = None) -> int:
             "amplifier": ["Configure wiring", "Start/stop/load", "Navigate to another stage"],
         },
         "not_compared": {
-            "welcome": ["Button hover fill/foreground animation", "Link/button focus and pressed states"],
             "discovery": ["Wait-stack and dealing animation frames", "Scan failure/cancel, empty result, partial selection", "Tooltips/focus"],
             "rack": ["Enter/exit/deal animation frames", "Empty/partially filled rack", "Interactive drag gesture"],
             "power": ["Card morph and intro animation frames", "Edited numeric values, invalid, disabled and read-only states", "Different layouts with other supply counts"],
@@ -768,7 +761,7 @@ def main(argv: list[str] | None = None) -> int:
         "observed_differences": {
             page: OBSERVED_DIFFERENCES[page] for page in selected_pages
         },
-        "next_page": "welcome",
+        "next_page": "discovery",
         "baseline_status": "phase_0_baseline_only; no page is marked visually equivalent",
     }
     if args.measurement_parity:
@@ -957,7 +950,7 @@ def main(argv: list[str] | None = None) -> int:
         lines.append(f"- **{page}**：" + "；".join(OBSERVED_DIFFERENCES[page]))
     lines.extend([
         "",
-        "首个阶段 1 页面：`welcome`。Widgets 基准按归档提交复现；`launcher.py --widgets` 已退役并返回非零提示。",
+        "欢迎页 Widgets 基线已随 H7 退役（欢迎页统一为 QML 宿主，旧基线按归档提交复现）；`launcher.py --widgets` 已退役并返回非零提示。",
         "",
         "## 验证记录",
         "",

@@ -6,7 +6,7 @@
 
 剧本（每一段都写进 ``manifest.json`` 的阶段标签，供合成脚本挑镜头）：
 
-1. 欢迎页：模式按钮悬停色块扫入；
+1. 欢迎页（QML 宿主）：模式按钮悬停色块扫入；
 2. 仪器配置：模拟扫描 → 发牌 → 翻牌 → 勾选；
 3. 回到欢迎页加载内置 ``Mock`` 配置，配置页只读徽标显示「仿真运行」；
 4. 本次运行的仪器排布与电源配置（加载快照时已自动还原）；
@@ -310,20 +310,22 @@ def _wait(predicate, *, timeout_s: float, what: str) -> None:
     raise DemoError(f"等待超时：{what}")
 
 
-def _hover(widget) -> None:
-    """把鼠标移到控件中心，触发真实的 enterEvent（欢迎页按钮的扫入动效靠它）。"""
+def _hover_quick(host, item) -> None:
+    """把鼠标移到 QML 欢迎页模式按钮中心，触发真实的悬停动效。"""
+    from PySide6.QtCore import QPointF
     from PySide6.QtTest import QTest
 
-    window = widget.window()
-    QTest.mouseMove(window.windowHandle(), widget.mapTo(window, widget.rect().center()))
+    center = item.mapToScene(
+        QPointF(item.width() / 2, item.height() / 2)
+    ).toPoint()
+    QTest.mouseMove(host, center)
 
 
-def _away(widget) -> None:
+def _away_quick(host) -> None:
     from PySide6.QtCore import QPoint
     from PySide6.QtTest import QTest
 
-    window = widget.window()
-    QTest.mouseMove(window.windowHandle(), QPoint(4, 4))
+    QTest.mouseMove(host, QPoint(4, 4))
 
 
 def _build_window(paths):
@@ -364,11 +366,17 @@ def _run_script(window, app, recorder: Recorder, snapshot, pace: dict, stage_pac
     # ---- 1. 欢迎页 -------------------------------------------------------
     recorder.phase("welcome")
     _hold(900)
-    button = window.welcome_page._buttons[1]
-    _hover(button)
+    from presentation.qt.quick.host import QuickHost
+    from tests.support.quick_controls import quick_control
+
+    welcome_host = window.welcome_page.findChild(QuickHost)
+    if welcome_host is None or welcome_host.status() != QuickHost.Status.Ready:
+        raise DemoError("欢迎页 QML 宿主未就绪")
+    button = quick_control(welcome_host, "welcomeWithDriver")
+    _hover_quick(welcome_host, button)
     recorder.phase("welcome-hover")
     _hold(1300)
-    _away(button)
+    _away_quick(welcome_host)
     recorder.phase("welcome")
     _hold(400)
 

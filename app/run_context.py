@@ -22,6 +22,7 @@ from application.run_service import (
     find_run_hardware_config,
     load_hardware_config,
     load_run_configuration,
+    read_run_configuration_snapshot,
 )
 from domain.configuration.rules import validate_hardware_connections
 from domain.models import RunContext
@@ -135,9 +136,10 @@ def load_prepared_run(
         run_directory=repository.layout(run_id).run_directory,
         default_simulation_root=DEFAULT_PATHS.simulation_root,
     )
+    payload = read_run_configuration_snapshot(repository, run_id)
     hardware_config_path = find_run_hardware_config(repository, run_id)
     hardware_config = load_hardware_config(repository, run_id)
-    loaded = load_run_configuration(repository, run_id)
+    loaded = load_run_configuration(repository, run_id, payload=payload)
     if not loaded.valid:
         details = "; ".join(f"{issue.path}: {issue.message}" for issue in loaded.validation.errors)
         raise ValueError(f"运行 {run_id} 的配置快照校验失败: {details}")

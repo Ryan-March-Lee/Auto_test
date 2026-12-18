@@ -16,6 +16,18 @@ import launch_qml
 CONFIG_FIXTURE = (
     Path(__file__).resolve().parent / "fixtures" / "config_driver_enabled_no_assignment.json"
 )
+RUN_ID = "20261022T153000Z_a1b2c3d4"
+
+
+def _create_legacy_run(repository, version):
+    return repository.create_run(
+        {
+            "schema_version": 1,
+            "test_plan": {"schema_version": version},
+            "run_mapping": {"schema_version": version},
+        },
+        run_id=RUN_ID,
+    )
 
 
 class LauncherTests(unittest.TestCase):
@@ -40,6 +52,97 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("状态: failed", output.getvalue())
         self.assertIn("阶段 cable_loss: failed", output.getvalue())
         self.assertIn("错误: 仪器超时", output.getvalue())
+
+    def test_run_id_lists_registered_files_without_reading_config(self):
+        from infrastructure.persistence.run_repository import RunRepository
+
+        with tempfile.TemporaryDirectory() as directory:
+            repository = RunRepository(Path(directory) / "runs")
+            layout, _ = _create_legacy_run(repository, "1.0")
+            result = layout.results_dir / "historical.json"
+            result.write_text('{"schema_version": "1.0"}', encoding="utf-8")
+            repository.register_file(RUN_ID, result)
+            output, error = io.StringIO(), io.StringIO()
+            with patch.object(
+                RunRepository, "read_config", side_effect=AssertionError("不应读取配置")
+            ), patch.object(
+                RunRepository, "verify_file", side_effect=AssertionError("不应校验登记文件")
+            ), redirect_stdout(output), redirect_stderr(error):
+                code = launcher.main(["--run-id", RUN_ID, "--runs-root", str(repository.root)])
+            self.assertEqual(code, launcher.EXIT_SUCCESS, error.getvalue())
+            self.assertEqual(error.getvalue(), "")
+            self.assertIn("状态: created", output.getvalue())
+            self.assertIn("config.json", output.getvalue())
+            self.assertIn("results/historical.json", output.getvalue())
+            self.assertNotIn("文件校验", output.getvalue())
+            self.assertNotIn("恢复", output.getvalue())
+
+    def test_run_id_preserves_missing_run_exit_code(self):
+        error = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory, redirect_stderr(error):
+            code = launcher.main(["--run-id", RUN_ID, "--runs-root", directory])
+        self.assertEqual(code, launcher.EXIT_RUN_NOT_FOUND)
+        self.assertIn("运行不存在", error.getvalue())
+
+    def test_verify_completed_run_checks_registered_files_but_never_loads_config(self):
+        from domain.run.models import RunStatus, StageStatus
+        from infrastructure.persistence.run_repository import RunRepository
+
+        with tempfile.TemporaryDirectory() as directory:
+            repository = RunRepository(Path(directory) / "runs")
+            layout, _ = _create_legacy_run(repository, "1.0")
+            result = layout.results_dir / "historical.json"
+            result.write_text('{"schema_version": "1.0"}', encoding="utf-8")
+            repository.register_file(RUN_ID, result)
+            created = repository.load_manifest(RUN_ID)
+            running = repository.update_manifest(
+                RUN_ID, created.with_status(RunStatus.RUNNING), baseline=created
+            )
+            completed = running.with_status(RunStatus.COMPLETED)
+            for name in running.stages:
+                completed = completed.transition_stage(name, StageStatus.SKIPPED)
+            repository.update_manifest(RUN_ID, completed, baseline=running)
+            before = layout.manifest_path.read_bytes()
+            verify = ["--verify-run", RUN_ID, "--runs-root", str(repository.root)]
+            with patch.object(
+                RunRepository, "read_config", side_effect=AssertionError("不应读取配置")
+            ), patch(
+                "application.run_service.load_run_configuration",
+                side_effect=AssertionError("不应加载配置"),
+            ):
+                output, error = io.StringIO(), io.StringIO()
+                with redirect_stdout(output), redirect_stderr(error):
+                    code = launcher.main(verify)
+                self.assertEqual(code, launcher.EXIT_RUN_NOT_RESUMABLE)
+                self.assertIn("已处于终态 completed", error.getvalue())
+                self.assertIn("results/historical.json: 通过", output.getvalue())
+
+                result.write_text("{}", encoding="utf-8")
+                output, error = io.StringIO(), io.StringIO()
+                with redirect_stdout(output), redirect_stderr(error):
+                    code = launcher.main(verify)
+                self.assertEqual(code, launcher.EXIT_RUN_INTEGRITY_ERROR)
+                self.assertIn("results/historical.json: 失败", output.getvalue())
+                self.assertIn("文件完整性错误", error.getvalue())
+            self.assertEqual(layout.manifest_path.read_bytes(), before)
+
+    def test_verify_and_resume_reject_created_legacy_runs_with_version_attribution(self):
+        from infrastructure.persistence.run_repository import RunRepository
+
+        for version, instruction in (("1.0", "重新创建"), ("1.1", "重新保存")):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+                repository = RunRepository(Path(directory) / "runs")
+                layout, _ = _create_legacy_run(repository, version)
+                before = layout.manifest_path.read_bytes()
+                for option in ("--verify-run", "--resume-run"):
+                    with self.subTest(option=option):
+                        error = io.StringIO()
+                        with redirect_stdout(io.StringIO()), redirect_stderr(error):
+                            code = launcher.main([option, RUN_ID, "--runs-root", str(repository.root)])
+                        self.assertEqual(code, launcher.EXIT_RUN_INTEGRITY_ERROR)
+                        self.assertIn("运行使用旧版配置，不能继续测量", error.getvalue())
+                        self.assertIn(instruction, error.getvalue())
+                self.assertEqual(layout.manifest_path.read_bytes(), before)
 
     def test_bad_manifest_fails_closed_for_list_inspect_and_pending_recovery(self):
         from infrastructure.persistence.operation_log import iter_operations

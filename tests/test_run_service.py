@@ -7,18 +7,21 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from application.dto.prepared_run import PreparedRun
 from app.run_context import create_prepared_run, load_prepared_run
 from application.dto.amplifier_inputs import DrainChannel, PowerPlan, SupplyChannel
 from application.ports.config_repository import ConfigurationLoadResult
 from application.run_service import (
+    RUN_CONFIG_SNAPSHOT_SCHEMA_VERSION,
     RunNotDiscardable,
     RunNotResumable,
     RunSnapshot,
     configuration_snapshot,
     create_run_snapshot,
     discard_unstarted_run,
+    ensure_domain_snapshot_is_intact,
     find_run_hardware_config,
     load_hardware_config,
     load_run_configuration,
@@ -33,6 +36,7 @@ from domain.configuration.models import (
     validate_run_configuration,
 )
 from domain.configuration.types import ConfigIssue, ConfigValidationResult
+from domain.models import SCHEMA_VERSION
 from domain.run.models import (
     HARDWARE_CONFIG_INPUT_PATH,
     MANIFEST_FILENAME,
@@ -43,6 +47,7 @@ from domain.run.models import (
 )
 from infrastructure.config.json_config_repository import ConfigurationRepository
 from infrastructure.filesystem.paths import PathService
+from infrastructure.persistence.run_directory import file_reference, save_run_manifest
 from infrastructure.persistence.run_repository import RunRepository
 from application.configuration_authoring import author_official_configuration
 
@@ -724,6 +729,23 @@ class RunSnapshotIsolationTests(unittest.TestCase):
             now=CREATED_AT,
         )
 
+    def _snapshot_payload(self, plan_version="1.2", mapping_version="1.2"):
+        configuration = _valid_configuration()
+        return configuration_snapshot(
+            RunConfiguration(
+                replace(configuration.test_plan, schema_version=plan_version),
+                replace(configuration.run_mapping, schema_version=mapping_version),
+            ),
+            run_id=RUN_ID,
+        )
+
+    def _create_from_payload(self, payload):
+        # 旧版快照在仓储层按原始文档入库：当前正式创建入口本身拒绝旧版。
+        layout, _ = self.repository.create_run(payload, run_id=RUN_ID, now=CREATED_AT)
+        hardware = self.repository.write_run_json(RUN_ID, HARDWARE_CONFIG_INPUT_PATH, _gui_config())
+        self.repository.register_file(RUN_ID, hardware)
+        return layout
+
     def test_offline_inspection_accepts_created_run(self):
         self._create(RUN_ID, start_power=-10.0, address="sim::sg-a")
         before = (self.repository.root / RUN_ID / "manifest.json").read_bytes()
@@ -731,6 +753,140 @@ class RunSnapshotIsolationTests(unittest.TestCase):
         self.assertTrue(result.resumable, result.reason)
         self.assertEqual(result.manifest.status, RunStatus.CREATED)
         self.assertEqual((self.repository.root / RUN_ID / "manifest.json").read_bytes(), before)
+        with patch.object(self.repository, "read_config", wraps=self.repository.read_config) as read:
+            reopened = load_prepared_run(RUN_ID, run_repository=self.repository)
+        read.assert_called_once_with(RUN_ID)
+        self.assertEqual(reopened.configuration.test_plan.schema_version, "1.2")
+        self.assertEqual(reopened.configuration.run_mapping.schema_version, "1.2")
+        self.assertEqual(self.repository.read_config(RUN_ID)["schema_version"], 1)
+        self.assertEqual(RUN_CONFIG_SNAPSHOT_SCHEMA_VERSION, 1)
+        self.assertEqual(SCHEMA_VERSION, "1.0")
+
+    def test_created_legacy_snapshots_are_rejected_before_model_and_hardware_reads(self):
+        for versions, instructions in (
+            (("1.0", "1.0"), ("重新创建", "重新创建")),
+            (("1.1", "1.1"), ("重新保存", "重新保存")),
+            (("1.0", "1.1"), ("重新创建", "重新保存")),
+        ):
+            with self.subTest(versions=versions), tempfile.TemporaryDirectory() as directory:
+                self.repository = RunRepository(Path(directory) / "runs")
+                layout = self._create_from_payload(self._snapshot_payload(*versions))
+                before = layout.manifest_path.read_bytes()
+                with patch.object(
+                    self.repository, "read_run_json", side_effect=OSError("硬件装配读取故障")
+                ), patch.object(
+                    TestPlan, "from_dict", side_effect=ValueError("模型解析故障")
+                ):
+                    result = inspect_run(self.repository, RUN_ID)
+                    self.assertEqual(result.manifest.status, RunStatus.CREATED)
+                    self.assertFalse(result.resumable)
+                    self.assertEqual(result.failure_kind, "integrity")
+                    self.assertIn("运行使用旧版配置，不能继续测量", result.reason)
+                    self.assertNotIn("配置快照校验失败", result.reason)
+                    for path, instruction in zip(("test_plan", "run_mapping"), instructions):
+                        self.assertRegex(result.reason, rf"{path}\.schema_version: [^;]*{instruction}")
+                    with self.assertRaises(RunNotResumable) as reopened:
+                        load_prepared_run(RUN_ID, run_repository=self.repository)
+                    with self.assertRaises(RunNotResumable) as snapshot_guard:
+                        ensure_domain_snapshot_is_intact(self.repository, RUN_ID)
+                    self.assertEqual(str(reopened.exception), result.reason)
+                    self.assertEqual(str(snapshot_guard.exception), result.reason)
+                self.assertEqual(layout.manifest_path.read_bytes(), before)
+
+    def test_incomplete_or_unrecognized_snapshots_fail_without_legacy_attribution(self):
+        old = {"schema_version": "1.1"}
+        for overrides, detail in (
+            ({"test_plan": old}, "缺少必需的配置段"),
+            ({"run_mapping": old}, "缺少必需的配置段"),
+            ({"test_plan": [], "run_mapping": old}, "缺少必需的配置段"),
+            ({"test_plan": old, "run_mapping": None}, "缺少必需的配置段"),
+            ({"test_plan": {}, "run_mapping": old}, "配置快照校验失败.*schema_version"),
+            ({"test_plan": old, "run_mapping": {"schema_version": "1.x"}},
+             "配置快照校验失败.*schema_version"),
+            ({"test_plan": {"schema_version": 1.0}, "run_mapping": old},
+             "配置快照校验失败.*schema_version"),
+            ({"test_plan": old, "run_mapping": {"schema_version": []}},
+             "配置快照校验失败.*schema_version"),
+            ({"test_plan": old, "run_mapping": old, "schema_version": 99},
+             "config.json schema_version 不受支持"),
+            ({"test_plan": old, "run_mapping": old, "schema_version": "1"},
+             "config.json schema_version 不受支持"),
+        ):
+            with self.subTest(overrides=overrides), tempfile.TemporaryDirectory() as directory:
+                self.repository = RunRepository(Path(directory) / "runs")
+                self._create_from_payload({"schema_version": 1, **overrides})
+                self._assert_snapshot_rejected_without_legacy_attribution(detail)
+
+    def test_old_and_current_sections_do_not_reopen_even_if_domain_validation_passes(self):
+        payload = self._snapshot_payload("1.1", "1.2")
+        mixed = RunConfiguration(
+            TestPlan.from_dict(payload["test_plan"]),
+            RunResourceMapping.from_dict(payload["run_mapping"]),
+        )
+        self.assertTrue(validate_run_configuration(mixed).valid)
+        self._create_from_payload(payload)
+        self._assert_snapshot_rejected_without_legacy_attribution(
+            r"配置快照校验失败.*test_plan\.schema_version"
+        )
+
+    def test_unreadable_snapshot_bytes_are_not_attributed_to_legacy_version(self):
+        for content in (b"", b'{"schema_version": 1,', b"[]"):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as directory:
+                self.repository = RunRepository(Path(directory) / "runs")
+                layout = self._create_from_payload(self._snapshot_payload("1.1", "1.1"))
+                # 摘要匹配但配置无法读取：校验通过不能掩盖 JSON/根节点错误。
+                layout.config_path.write_bytes(content)
+                manifest = self.repository.load_manifest(RUN_ID)
+                save_run_manifest(layout.manifest_path, replace(
+                    manifest, config=file_reference(layout.config_path, layout=layout)
+                ))
+                self._assert_snapshot_rejected_without_legacy_attribution(
+                    "根节点必须是对象" if content == b"[]" else "line 1 column"
+                )
+
+    def test_legacy_snapshot_with_wrong_digest_reports_integrity_first(self):
+        payload = self._snapshot_payload("1.0", "1.0")
+        layout = self._create_from_payload(payload)
+        layout.config_path.write_text(json.dumps({**payload, "tampered": True}), encoding="utf-8")
+        result = inspect_run(self.repository, RUN_ID)
+        self.assertFalse(result.resumable)
+        self.assertEqual(result.failure_kind, "integrity")
+        self.assertIn("文件完整性错误", result.reason)
+        self.assertNotIn("旧版配置", result.reason)
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            load_prepared_run(RUN_ID, run_repository=self.repository)
+
+    def _assert_snapshot_rejected_without_legacy_attribution(self, detail):
+        result = inspect_run(self.repository, RUN_ID)
+        self.assertFalse(result.resumable)
+        self.assertEqual(result.failure_kind, "integrity")
+        self.assertRegex(result.reason, detail)
+        self.assertNotIn("运行使用旧版配置，不能继续测量", result.reason)
+        with self.assertRaisesRegex(ValueError, detail) as reopened:
+            load_prepared_run(RUN_ID, run_repository=self.repository)
+        self.assertNotIn("运行使用旧版配置，不能继续测量", str(reopened.exception))
+
+    def test_completed_1_0_run_rejects_reopening_without_reading_config(self):
+        self._create_from_payload(self._snapshot_payload("1.0", "1.0"))
+        baseline = self.repository.load_manifest(RUN_ID)
+        running = self.repository.update_manifest(
+            RUN_ID, baseline.with_status(RunStatus.RUNNING), baseline=baseline
+        )
+        completed = running.with_status(RunStatus.COMPLETED)
+        for name in running.stages:
+            completed = completed.transition_stage(name, StageStatus.SKIPPED)
+        self.repository.update_manifest(
+            RUN_ID, completed, baseline=running
+        )
+        with patch.object(self.repository, "read_config", side_effect=OSError("配置读取故障")) as read:
+            result = inspect_run(self.repository, RUN_ID, verify_files=True)
+            self.assertFalse(result.resumable)
+            self.assertEqual(result.failure_kind, "not_resumable")
+            self.assertRegex(result.reason, "已处于终态 completed.*请创建新运行")
+            self.assertNotIn("旧版配置", result.reason)
+            with self.assertRaisesRegex(RunNotResumable, "已处于终态 completed.*请创建新运行"):
+                load_prepared_run(RUN_ID, run_repository=self.repository)
+            read.assert_not_called()
 
     def test_offline_inspection_rejects_running_run_without_mutation(self):
         self._create(RUN_ID, start_power=-10.0, address="sim::sg-a")

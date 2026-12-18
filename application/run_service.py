@@ -138,15 +138,6 @@ def inspect_run(
             raise RunIntegrityError(
                 "运行配置快照校验失败: " + _validation_details(loaded.validation)
             )
-        # 规则 16：1.0 快照可查看已保存结果，但不能作为可恢复运行继续测量。
-        version_issues = require_current_schema_version(loaded.configuration)
-        if version_issues:
-            raise RunIntegrityError(
-                "运行使用旧版配置，不能继续测量: "
-                + _validation_details(
-                    ConfigValidationResult(errors=version_issues, warnings=[])
-                )
-            )
         load_hardware_config(run_repository, run_id)
         _require_completed_stage_inputs(run_repository, manifest)
     except OSError as error:
@@ -410,15 +401,15 @@ def _ensure_run_unstarted(manifest: RunManifest) -> None:
         )
 
 
-def load_run_configuration(
+def read_run_configuration_snapshot(
     run_repository: RunRepositoryPort, run_id: str
-) -> ConfigurationLoadResult:
-    """从运行目录的 ``config.json`` 单独重建配置并重新执行完整运行校验。
-
-    返回带校验结果的 :class:`ConfigurationLoadResult`，因此调用方可以脱离 GUI
-    判断快照是否仍可作为一次完整运行使用，而不仅仅是“能解析”。
-    """
+) -> dict[str, Any]:
+    """读取领域配置快照并预检版本，不解析模型或读取硬件装配。"""
     payload = run_repository.read_config(run_id)
+    return _preflight_run_configuration_snapshot(run_id, payload)
+
+
+def _preflight_run_configuration_snapshot(run_id: str, payload: Any) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError(f"运行 {run_id} 的 config.json 根节点必须是对象")
     version = payload.get("schema_version")
@@ -427,16 +418,58 @@ def load_run_configuration(
             f"运行 {run_id} 的 config.json schema_version 不受支持: {version!r}，"
             f"期望 {RUN_CONFIG_SNAPSHOT_SCHEMA_VERSION}"
         )
+
+    plan = payload.get("test_plan")
+    mapping = payload.get("run_mapping")
+    if not isinstance(plan, Mapping) or not isinstance(mapping, Mapping):
+        return payload
+    plan_version = plan.get("schema_version")
+    mapping_version = mapping.get("schema_version")
+    if all(
+        isinstance(version, str) and version in ("1.0", "1.1")
+        for version in (plan_version, mapping_version)
+    ):
+        # 版本门禁只读取两个版本字段；不把历史文档交给模型解析器。
+        versions = RunConfiguration(
+            TestPlan(schema_version=plan_version),
+            RunResourceMapping(schema_version=mapping_version),
+        )
+        issues = require_current_schema_version(versions)
+        raise RunIntegrityError(
+            "运行使用旧版配置，不能继续测量: "
+            + _validation_details(ConfigValidationResult(errors=issues, warnings=[]))
+        )
+    return payload
+
+
+def load_run_configuration(
+    run_repository: RunRepositoryPort, run_id: str, *, payload: dict[str, Any] | None = None
+) -> ConfigurationLoadResult:
+    """重建并校验领域配置；``payload`` 必须来自同一运行的快照读取入口。"""
+    if payload is None:
+        payload = read_run_configuration_snapshot(run_repository, run_id)
+    else:
+        payload = _preflight_run_configuration_snapshot(run_id, payload)
     try:
-        test_plan = TestPlan.from_dict(payload["test_plan"])
-        run_mapping = RunResourceMapping.from_dict(payload["run_mapping"])
+        plan = payload["test_plan"]
+        mapping = payload["run_mapping"]
+        if not isinstance(plan, Mapping):
+            raise TypeError("test_plan 必须是对象")
+        if not isinstance(mapping, Mapping):
+            raise TypeError("run_mapping 必须是对象")
+        test_plan = TestPlan.from_dict(plan)
+        run_mapping = RunResourceMapping.from_dict(mapping)
     except (KeyError, TypeError) as error:
         raise ValueError(f"运行 {run_id} 的 config.json 缺少必需的配置段: {error}") from error
     configuration = RunConfiguration(test_plan=test_plan, run_mapping=run_mapping)
-    return ConfigurationLoadResult(
-        configuration=configuration,
-        validation=validate_run_configuration(configuration),
-    )
+    validation = validate_run_configuration(configuration)
+    if validation.valid:
+        # 旧/当前混合版本不能通过，但应走普通配置校验失败路径。
+        validation = ConfigValidationResult(
+            errors=require_current_schema_version(configuration),
+            warnings=validation.warnings,
+        )
+    return ConfigurationLoadResult(configuration=configuration, validation=validation)
 
 
 def ensure_run_resumable(manifest: RunManifest) -> None:
@@ -592,15 +625,6 @@ def ensure_domain_snapshot_is_intact(run_repository: Any, run_id: str) -> None:
             f"运行 {run_id} 的配置快照校验失败，拒绝连接仪器；"
             f"请重新保存配置并连接仪器: {details}"
         )
-    # 规则 16：1.0 历史快照可查看已保存结果，但不能继续运行/连接仪器。
-    version_issues = require_current_schema_version(loaded.configuration)
-    if version_issues:
-        details = "; ".join(
-            f"{issue.path}: {issue.message}" for issue in version_issues
-        )
-        raise RunNotResumable(
-            f"运行 {run_id} 使用旧版配置，不能继续测量；请重新保存配置并连接仪器: {details}"
-        )
 
 
 def ensure_hardware_snapshot_is_intact(run_repository: Any, run_id: str) -> None:
@@ -639,4 +663,5 @@ __all__ = [
     "inspect_run",
     "load_hardware_config",
     "load_run_configuration",
+    "read_run_configuration_snapshot",
 ]

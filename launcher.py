@@ -51,8 +51,13 @@ def inspect_run(run_id: str, *, resume: bool = False, verify: bool = False, runs
     from infrastructure.persistence.run_repository import RunRepository
 
     repository = RunRepository(root=runs_root) if runs_root is not None else RunRepository()
+    result = None
     try:
-        result = inspect_run_service(repository, run_id, verify_files=verify)
+        if resume or verify:
+            result = inspect_run_service(repository, run_id, verify_files=verify)
+            manifest = result.manifest
+        else:
+            manifest = repository.load_manifest(run_id)
     except FileNotFoundError as error:
         print(f"运行不存在: {error}", file=sys.stderr)
         return EXIT_RUN_NOT_FOUND
@@ -60,8 +65,7 @@ def inspect_run(run_id: str, *, resume: bool = False, verify: bool = False, runs
         print(f"运行无效: {error}", file=sys.stderr)
         return EXIT_RUN_INVALID
 
-    manifest = result.manifest
-    if resume and not result.resumable:
+    if result is not None and resume and not result.resumable:
         print(f"运行 {run_id} 不可恢复: {result.reason}", file=sys.stderr)
         return (
             EXIT_RUN_INTEGRITY_ERROR
@@ -81,6 +85,15 @@ def inspect_run(run_id: str, *, resume: bool = False, verify: bool = False, runs
             print(f"  错误: {stage.error}")
         if stage.result:
             print(f"  结果: {stage.result}")
+    if result is None:
+        references = (*manifest.inputs, *manifest.outputs)
+        if manifest.config is not None:
+            references = (manifest.config, *references)
+        if references:
+            print("登记文件:")
+            for reference in references:
+                print(f"  {reference.path}")
+        return EXIT_SUCCESS
     if result.files:
         print("文件校验:")
         for check in result.files:

@@ -63,7 +63,7 @@ Rules:
 - **接线测试按模块隔离**：同进程运行多个接线模块曾触发 Windows 原生访问冲突。`tools/run_tests.py` 在默认、接线层和并行模式中都让 `tests/integration` 每个模块使用独立进程；新增模块自动纳入。此隔离不能证明原生崩溃的所有原因已消除。
 - If the boundary is unclear, or a DTO/port signature changed, run the full suite. `tools/run_tests.py --parallel` runs the non-integration portion via pytest-xdist and the integration modules separately; the default verification is serial.
 
-Where a change belongs and which tests come first: visual changes stay in `presentation/qt`, business rules are added in `domain`/`application` with tests before Qt wiring, and hardware changes stay in `app`/`application`/`instrument`. `tests/test_presentation_boundaries.py` rejects new Qt imports of configuration business modules (`application.configuration_*`, `application.device_binding`, `domain.configuration.*`), cross-page type imports outside the root `pages.py`/`main_window.py`, page constructors that take another page or `*args`/`**kwargs`, and growth of `PageContext`.
+Where a change belongs and which tests come first: visual changes stay in `presentation/qt`, business rules are added in `domain`/`application` with tests before Qt wiring, and hardware changes stay in `app`/`application`/`instrument`. `tests/test_presentation_boundaries.py` rejects new Qt imports of configuration business modules (`application.configuration_*`, `application.device_binding`, `domain.configuration.*`) against an exact registered baseline, page classes that are not listed in `REGISTERED_PAGE_MODULES` (any class ending in `Page`, whatever the file name), and page constructors that take another page or `*args`/`**kwargs`.
 
 ### Real-device smoke
 

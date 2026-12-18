@@ -55,8 +55,8 @@ def module_import_bindings(tree: ast.AST, module: str) -> list[ImportBinding]:
     """列出语法树里的全部导入边（绝对、相对、别名与 ``from 包 import 子模块``）。
 
     ``module`` 是被扫描文件自己的模块名；相对导入按它推导包名，因此
-    ``presentation/qt/quick`` 下的 ``from ..pages import X`` 解析为
-    ``presentation.qt.pages``，不会因手工拼接前缀而错位。
+    ``presentation/qt/quick`` 下的 ``from ..measurement_session import X`` 解析为
+    ``presentation.qt.measurement_session``，不会因手工拼接前缀而错位。
     """
     package = module.rsplit(".", 1)[0]
     owners = _import_owner_chains(tree)

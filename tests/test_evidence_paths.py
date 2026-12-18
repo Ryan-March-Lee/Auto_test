@@ -1,6 +1,7 @@
 """Engineering artifacts stay out of production, run, and simulation data roots."""
 
 from concurrent.futures import ThreadPoolExecutor
+import re
 import tempfile
 from threading import Barrier
 import unittest
@@ -9,35 +10,57 @@ from pathlib import Path
 from tests.support.directory_guard import DirectoryGuard
 from tools.evidence_paths import check_output, evidence_path
 
+PLAN_POLICY_FIXTURE = Path(__file__).parent / 'fixtures' / 'pg05' / 'plan-evidence-policy.md'
+
+
+def unfinished_step_violations(text):
+    """返回未完成步骤正文里指向受保护目录的违规证据路径。"""
+    states = {
+        step: mark != ' '
+        for mark, step in re.findall(r'^- \[([ xX])\] \*\*([B-H]\d+[a-z]?)\*\* ', text, re.M)
+    }
+    violations = []
+    for step, done in states.items():
+        if done:
+            continue
+        start = text.index(f'### {step} ')
+        section = re.split(r'^(?:###|\*\*阶段 )', text[start + 4:], maxsplit=1, flags=re.M)[0]
+        if 'test_results/pg05/' in section or 'test_results/parity/' in section:
+            violations.append(step)
+    return [step for step, done in states.items() if not done], violations
+
 
 class PlanEvidencePathTests(unittest.TestCase):
     """未完成的步骤只能把新证据指向 artifacts/，历史路径保留原样。"""
 
     def test_unfinished_steps_and_shared_rules_use_the_artifact_tree(self):
-        import re
-
-        plan = Path(__file__).parents[1] / 'docs' / 'PG-05双前端共享内核与Widgets退役执行计划.md'
-        text = plan.read_text(encoding='utf-8-sig')
-        states = {
-            step: mark != ' '
-            for mark, step in re.findall(r'^- \[([ xX])\] \*\*([B-H]\d+[a-z]?)\*\* ', text, re.M)
-        }
-        unfinished = [step for step, done in states.items() if not done]
-        self.assertTrue(unfinished)
-        for step in unfinished:
-            start = text.index(f'### {step} ')
-            section = re.split(
-                r'^(?:###|\*\*阶段 )', text[start + 4:], maxsplit=1, flags=re.M
-            )[0]
-            with self.subTest(step=step):
-                self.assertNotIn('test_results/pg05/', section)
-                self.assertNotIn('test_results/parity/', section)
-                self.assertIn('artifacts/', section)
+        text = PLAN_POLICY_FIXTURE.read_text(encoding='utf-8-sig')
+        unfinished, violations = unfinished_step_violations(text)
+        self.assertEqual(unfinished, ['B2'])
+        self.assertEqual(violations, [])
+        section = re.split(
+            r'^(?:###|\*\*阶段 )',
+            text[text.index('### B2 ') + 4:],
+            maxsplit=1,
+            flags=re.M,
+        )[0]
+        self.assertIn('artifacts/', section)
         self.assertIn(
             '所有新执行、审查与复跑证据统一写到 `artifacts/pg05/<步骤>/<用途>/<运行编号>/`',
             text,
         )
         self.assertIn('tools/run_logged.py --group pg05/<步骤>/review', text)
+
+    def test_unfinished_step_pointing_at_protected_roots_is_reported(self):
+        text = PLAN_POLICY_FIXTURE.read_text(encoding='utf-8-sig')
+        for protected in ('test_results/pg05/', 'test_results/parity/'):
+            with self.subTest(protected=protected):
+                section_start = text.index('### B2 ·')
+                bad = text[:section_start] + text[section_start:].replace(
+                    'artifacts/', protected, 1
+                )
+                _, violations = unfinished_step_violations(bad)
+                self.assertEqual(violations, ['B2'])
 
 
 class EvidencePathTests(unittest.TestCase):

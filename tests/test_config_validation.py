@@ -415,10 +415,6 @@ class OfficialConfigFileValidationTests(unittest.TestCase):
                 "visa_address": "TCPIP0::192.168.1.102::inst0::INSTR",
             }
         }
-        config["run_mapping"]["dut_power_channels"] = [
-            {"channel": "DP8B1519/CH1", "role": "gate", "connection": "DP8B1519/CH1 -> DUT 栅极"},
-            {"channel": "DP8B1519/CH2", "role": "drain", "connection": "DP8B1519/CH2 -> DUT 漏极"},
-        ]
         config["run_mapping"]["instruments"]["power_supply"] = {
             "model": "PS1",
             "visa_address": "TCPIP0::192.168.1.101::inst0::INSTR",

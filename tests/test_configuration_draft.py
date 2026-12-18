@@ -60,7 +60,7 @@ def _instrument_entry(address, model, device_key):
 def _document():
     """一份配置页当前写出的典型文档：两台设备角色 + 一台电源 + DUT/驱动分配。"""
     return {
-        "schema_version": "1.0",
+        "schema_version": "1.2",
         "test_frequencies": [2.4, 5.8],
         "signal_source": {
             "start_power": -38.0,
@@ -154,8 +154,8 @@ def _document():
             "power_supplies": {"PSA": _binding()},
         },
         # 正式段不属于草稿，应当被忽略；保留它们确认读取不依赖正式输出。
-        "test_plan": {"schema_version": "1.0"},
-        "run_mapping": {"schema_version": "1.0"},
+        "test_plan": {"schema_version": "1.2"},
+        "run_mapping": {"schema_version": "1.2"},
     }
 
 

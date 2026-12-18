@@ -342,6 +342,100 @@ def _relative(path):
     return path.relative_to(ROOT).as_posix()
 
 
+def _retired_symbol_scan_files():
+    """退役符号检查面：第一方包、tests 与根入口脚本。"""
+    for root in RETIRED_CONFIGURATION_SCAN_ROOTS:
+        path = ROOT / root
+        if path.is_file():
+            yield path
+            continue
+        yield from sorted(path.rglob("*.py"))
+
+
+def _bound_names(tree):
+    """AST 里的定义/绑定名：def/class 名、赋值目标、参数与 import alias（含 asname）。
+
+    字符串、注释与文档字符串不是 AST 绑定，因此不计入。
+    """
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add(alias.name)
+                if alias.asname:
+                    names.add(alias.asname)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*":
+                    names.add(alias.name)
+                if alias.asname:
+                    names.add(alias.asname)
+    return names
+
+
+def _attribute_names(tree):
+    return {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+
+
+def _qualified_reference(node):
+    """把 ``domain.configuration.models`` / ``cm`` 这类引用还原成点号名。"""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        prefix = _qualified_reference(node.value)
+        return f"{prefix}.{node.attr}" if prefix else node.attr
+    return ""
+
+
+def _configuration_model_import_aliases(tree):
+    """``import domain.configuration.models [as cm]`` 绑定的模块引用名。"""
+    aliases = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == RETIRED_CONFIGURATION_MODEL_MODULE:
+                    aliases.add(alias.asname or alias.name)
+    return aliases
+
+
+def _configuration_model_import_violations(tree, relative):
+    """从 ``domain.configuration.models`` 导入退役受限符号的违规站点。"""
+    violations = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.ImportFrom)
+            and (node.module or "") == RETIRED_CONFIGURATION_MODEL_MODULE
+        ):
+            for alias in node.names:
+                if alias.name in RETIRED_CONFIGURATION_MODEL_SYMBOLS:
+                    violations.append(f"{relative}:{node.lineno} imports {alias.name}")
+    aliases = _configuration_model_import_aliases(tree)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Attribute):
+            continue
+        if node.attr not in RETIRED_CONFIGURATION_MODEL_SYMBOLS:
+            continue
+        base = _qualified_reference(node.value)
+        if node.attr == "legacy_power_supply" or base in aliases:
+            violations.append(f"{relative}:{node.lineno} accesses {base}.{node.attr}")
+    return violations
+
+
+def _models_module_imports_os(tree):
+    return any(
+        alias.name == "os"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    )
+
+
 def _is_broad_handler(node):
     """处理器是否捕获 ``Exception`` / ``BaseException``（含元组形式）。"""
     if not isinstance(node, ast.ExceptHandler) or node.type is None:
@@ -550,6 +644,52 @@ RETIRED_MODULE_NAMES = frozenset(
         "connection_diagrams",
         "persistence",
     }
+)
+
+# S1.2 退役的 1.0 schema 读取符号：在整个第一方代码面上按定义/绑定零出现。
+# 字符串、注释与文档字符串不参与这些判定。
+RETIRED_CONFIGURATION_SYMBOLS = frozenset(
+    {
+        "LEGACY_SCHEMA_VERSION",
+        "PowerChannelPlan",
+        "_channel_plans",
+        "_channel_mappings",
+        "_has_legacy_power_fields",
+        "_mapping_uses_legacy_power_fields",
+        "_is_legacy_plan",
+        "_is_legacy_mapping",
+        "_is_legacy_configuration",
+        "_is_legacy_power_snapshot",
+        "_validate_channels",
+        "_validate_mappings",
+        "_validate_channel_routing",
+        "_first_mapping",
+    }
+)
+# 只按 ``Attribute.attr`` 判定的退役属性名（方法/字段访问）。
+RETIRED_CONFIGURATION_ATTRIBUTES = frozenset({"from_instrument_slot"})
+# 同名但语义受限的符号：只判 ``domain/configuration/models.py`` 内的定义/赋值、
+# 从该模块导入的 alias，以及 ``legacy_power_supply`` 的属性访问。
+RETIRED_CONFIGURATION_MODEL_SYMBOLS = frozenset({"PathLike", "legacy_power_supply"})
+RETIRED_CONFIGURATION_MODEL_MODULE = "domain.configuration.models"
+# 退役符号检查的文件面：第一方生产包、tests 与根入口脚本。
+RETIRED_CONFIGURATION_SCAN_ROOTS = (
+    "domain",
+    "application",
+    "infrastructure",
+    "presentation",
+    "app",
+    "instrument",
+    "tests",
+    "launcher.py",
+)
+# 同名符号的明确豁免：这些文件里的同名符号是另一种语义，检查面不覆盖或显式排除。
+# 断言它们仍存在，避免豁免清单在代码漂移后悄悄失效。
+RETIRED_SYMBOL_SCOPE_EXCLUSIONS = (
+    ("domain/configuration/rules.py", "PathLike", "binding"),
+    ("infrastructure/filesystem/paths.py", "PathLike", "binding"),
+    ("domain/models.py", "legacy_power_supply", "parameter"),
+    ("domain/models.py", "_legacy_power_supply", "definition"),
 )
 
 # 最终化与失败补偿的调用链基线：文件 -> 必须存在的定义、导入与直接调用。
@@ -896,6 +1036,105 @@ class LegacyImportTests(unittest.TestCase):
             + "; ".join(missing),
         )
 
+
+
+class RetiredConfigurationSymbolTests(unittest.TestCase):
+    """S1.2 删除的 1.0 schema 读取符号不得以定义/绑定/属性形式回归。"""
+
+    def test_retired_1_0_symbols_are_not_defined_or_bound_anywhere(self):
+        offenders = []
+        for path in _retired_symbol_scan_files():
+            tree = _tree(path)
+            relative = _relative(path)
+            for name in sorted(_bound_names(tree) & RETIRED_CONFIGURATION_SYMBOLS):
+                offenders.append(f"{relative} binds {name}")
+            for name in sorted(
+                _attribute_names(tree) & RETIRED_CONFIGURATION_ATTRIBUTES
+            ):
+                offenders.append(f"{relative} accesses .{name}")
+        self.assertEqual(
+            offenders,
+            [],
+            "1.0 schema 读取符号已退役，不得再定义、绑定或按属性访问: "
+            + "; ".join(offenders),
+        )
+
+    def test_restricted_pathlike_and_legacy_power_supply_symbols(self):
+        models_path = ROOT / "domain" / "configuration" / "models.py"
+        tree = _tree(models_path)
+        residual = sorted(_bound_names(tree) & RETIRED_CONFIGURATION_MODEL_SYMBOLS)
+        self.assertEqual(
+            residual,
+            [],
+            "domain/configuration/models.py 不得再定义/绑定退役符号: "
+            + ", ".join(residual),
+        )
+        self.assertFalse(
+            _models_module_imports_os(tree),
+            "domain/configuration/models.py 不再需要 os；PathLike 退役后不得重新导入",
+        )
+        offenders = []
+        for path in _retired_symbol_scan_files():
+            offenders.extend(
+                _configuration_model_import_violations(_tree(path), _relative(path))
+            )
+        self.assertEqual(
+            offenders,
+            [],
+            "不得从 domain.configuration.models 导入或按属性访问退役符号: "
+            + "; ".join(offenders),
+        )
+
+    def test_retired_symbol_scope_exclusions_still_exist(self):
+        """豁免只对确认过的同名符号生效；豁免对象漂移后检查应立即失败。"""
+        for relative, symbol, kind in RETIRED_SYMBOL_SCOPE_EXCLUSIONS:
+            with self.subTest(file=relative, symbol=symbol):
+                tree = _tree(ROOT / relative)
+                if kind == "binding":
+                    self.assertIn(symbol, _bound_names(tree))
+                elif kind == "parameter":
+                    arguments = {
+                        node.arg for node in ast.walk(tree) if isinstance(node, ast.arg)
+                    }
+                    self.assertIn(symbol, arguments)
+                elif kind == "definition":
+                    definitions = {
+                        node.name
+                        for node in ast.walk(tree)
+                        if isinstance(
+                            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                        )
+                    }
+                    self.assertIn(symbol, definitions)
+                else:
+                    self.fail(f"未知的豁免类型: {kind}")
+
+    def test_checker_sees_alias_imports_and_attribute_access(self):
+        """检查器必须覆盖多行 import、alias（asname）与 Attribute.attr。"""
+        source = (
+            "import PowerChannelPlan as Plan\n"
+            "from somewhere import (\n"
+            "    _is_legacy_plan,\n"
+            "    _first_mapping as first,\n"
+            ")\n"
+            "def _validate_channels():\n"
+            "    pass\n"
+            "value = object()\n"
+            "value.legacy_power_supply = None\n"
+        )
+        tree = ast.parse(source)
+        bound = _bound_names(tree)
+        for name in (
+            "PowerChannelPlan",
+            "Plan",
+            "_is_legacy_plan",
+            "_first_mapping",
+            "first",
+            "_validate_channels",
+        ):
+            with self.subTest(name=name):
+                self.assertIn(name, bound)
+        self.assertIn("legacy_power_supply", _attribute_names(tree))
 
 
 class DynamicDeviceRoutingTests(unittest.TestCase):

@@ -1,14 +1,18 @@
+import ast
 import json
 import tempfile
 import unittest
-from dataclasses import replace
+from dataclasses import fields, replace
 from pathlib import Path
 
+from domain.configuration import models as configuration_models
 from domain.configuration.models import (
     READABLE_SCHEMA_VERSIONS,
+    RETIRED_SCHEMA_VERSIONS,
     REWRITABLE_SCHEMA_VERSIONS,
     SUPPORTED_SCHEMA_VERSION,
     PowerScanPlan,
+    PowerSupplyMapping,
     RunConfiguration,
     RunResourceMapping,
     TestPlan,
@@ -55,32 +59,10 @@ def complete_plan():
     }
 
 
-def complete_mapping():
-    return {
-        "schema_version": "1.0",
-        "template": False,
-        "run_id": "run-1",
-        "run_datetime": "2026-08-19T10:00:00",
-        "operator": "tester",
-        "instruments": {
-            "signal_generator": {"model": "SG", "visa_address": "TCPIP::SG::INSTR"},
-            "spectrum_analyzer": {"model": "SA", "visa_address": "TCPIP::SA::INSTR"},
-            "power_supply": {"model": "PS", "visa_address": "TCPIP::PS::INSTR"},
-        },
-        "driver_mode": {"enabled": False, "power_channels": []},
-        "dut_power_channels": [
-            {"channel": "CH_A", "role": "gate", "connection": "DUT 栅极"},
-            {"channel": "CH_B", "role": "drain", "connection": "DUT 漏极"},
-        ],
-    }
-
-
 def complete_current_mapping():
     """一份通过当前版校验、可创建运行的运行映射（单电源、两通道、DUT 上电计划）。
 
-    与 :func:`complete_mapping` 的区别是本节使用当前版本形状：电源集合、DUT 上电
-    计划与 ``driver_mode.power_plan``。旧 1.0 映射会让 ``validate_run_configuration``
-    走只读兼容分支并跳过可运行规则，不能用来证明一份配置真的能开始运行。
+    本节使用当前版本形状：电源集合、DUT 上电计划与 ``driver_mode.power_plan``。
     """
     return {
         "schema_version": SUPPORTED_SCHEMA_VERSION,
@@ -163,13 +145,20 @@ def complete_current_plan():
 
 
 class ConfigModelTests(unittest.TestCase):
-    def test_cable_loss_does_not_require_amplifier_power_roles(self):
-        plan = complete_plan()
-        plan["dut"]["power_channels"] = {}
-        plan["driver_mode"] = {"enabled": True, "power_channels": {}}
-        mapping = complete_mapping()
-        mapping["dut_power_channels"] = []
-        mapping["driver_mode"] = {"enabled": True, "power_channels": []}
+    def test_cable_loss_does_not_require_dut_power_channels(self):
+        plan = complete_current_plan()
+        plan["dut"]["channel_settings"] = []
+        plan["driver_mode"] = {
+            "enabled": True,
+            "channel_settings": [],
+            "max_input_power": 10.0,
+        }
+        mapping = complete_current_mapping()
+        mapping["instruments"].pop("power_supplies", None)
+        mapping["dut_power_plan"] = {
+            "power_sequence": [],
+            "inter_channel_delay_s": 2.0,
+        }
         result = validate_cable_loss_configuration(
             RunConfiguration(TestPlan.from_dict(plan), RunResourceMapping.from_dict(mapping))
         )
@@ -177,8 +166,8 @@ class ConfigModelTests(unittest.TestCase):
 
     def test_cable_loss_requires_no_wiring_confirmation(self):
         """接线由测量前的连接图对话框确认，不再是配置字段。"""
-        plan = complete_plan()
-        mapping = complete_mapping()
+        plan = complete_current_plan()
+        mapping = complete_current_mapping()
         result = validate_cable_loss_configuration(
             RunConfiguration(TestPlan.from_dict(plan), RunResourceMapping.from_dict(mapping))
         )
@@ -186,12 +175,19 @@ class ConfigModelTests(unittest.TestCase):
         self.assertNotIn("wiring", RunResourceMapping.from_dict(mapping).to_dict())
 
     def test_driver_mapping_does_not_require_any_power_channel_assignment(self):
-        plan = complete_plan()
-        plan["dut"]["power_channels"] = {}
-        plan["driver_mode"] = {"enabled": True, "power_channels": {}}
-        mapping = complete_mapping()
-        mapping["dut_power_channels"] = []
-        mapping["driver_mode"] = {"enabled": True, "power_channels": []}
+        plan = complete_current_plan()
+        plan["dut"]["channel_settings"] = []
+        plan["driver_mode"] = {
+            "enabled": True,
+            "channel_settings": [],
+            "max_input_power": 10.0,
+        }
+        mapping = complete_current_mapping()
+        mapping["instruments"].pop("power_supplies", None)
+        mapping["dut_power_plan"] = {
+            "power_sequence": [],
+            "inter_channel_delay_s": 2.0,
+        }
         result = validate_driver_mapping_configuration(
             RunConfiguration(TestPlan.from_dict(plan), RunResourceMapping.from_dict(mapping))
         )
@@ -199,7 +195,7 @@ class ConfigModelTests(unittest.TestCase):
 
     def test_legacy_wiring_block_is_ignored(self):
         """旧配置里的 wiring 块不再进入映射契约，也不会影响校验。"""
-        mapping = complete_mapping()
+        mapping = complete_current_mapping()
         mapping["wiring"] = {"confirmed": False, "connection_note": None}
         parsed = RunResourceMapping.from_dict(mapping)
         self.assertNotIn("wiring", parsed.to_dict())
@@ -207,10 +203,11 @@ class ConfigModelTests(unittest.TestCase):
         self.assertTrue(result.valid, result.errors)
 
     def test_complete_plan_supports_different_per_channel_values(self):
-        plan = TestPlan.from_dict(complete_plan())
+        plan = TestPlan.from_dict(complete_current_plan())
         result = validate_test_plan(plan)
         self.assertTrue(result.valid, result.errors)
-        self.assertNotEqual(plan.dut_power_channels["gate"].voltage, plan.dut_power_channels["drain"].voltage)
+        settings = plan.channel_settings
+        self.assertNotEqual(settings[0]["voltage"], settings[1]["voltage"])
 
     def test_formal_run_validation_checks_explicit_settle_delay(self):
         cases = (
@@ -219,10 +216,10 @@ class ConfigModelTests(unittest.TestCase):
         )
         for value, valid in cases:
             with self.subTest(value=value):
-                plan = complete_plan()
+                plan = complete_current_plan()
                 plan["other_parameters"]["settle_delay_s"] = value
                 configuration = RunConfiguration(
-                    TestPlan.from_dict(plan), RunResourceMapping.from_dict(complete_mapping())
+                    TestPlan.from_dict(plan), RunResourceMapping.from_dict(complete_current_mapping())
                 )
                 result = validate_run_configuration(configuration)
                 self.assertEqual(result.valid, valid)
@@ -234,42 +231,25 @@ class ConfigModelTests(unittest.TestCase):
     def test_plan_rejects_unsupported_units_instead_of_assuming_canonical_units(self):
         for section, unit in (("frequencies", "MHz"), ("signal_source", "W"), ("attenuator", "dBm")):
             with self.subTest(section=section, unit=unit):
-                plan = complete_plan()
+                plan = complete_current_plan()
                 plan[section]["unit"] = unit
                 result = validate_test_plan(plan)
                 self.assertIn(section + ".unit", {issue.path for issue in result.errors})
 
     def test_empty_frequency_list_is_invalid(self):
-        config = complete_plan()
+        config = complete_current_plan()
         config["frequencies"]["values"] = []
         result = validate_test_plan(config)
         self.assertIn("frequencies.values", {issue.path for issue in result.errors})
 
     def test_numeric_duplicate_frequencies_are_invalid(self):
-        config = complete_plan()
+        config = complete_current_plan()
         config["frequencies"]["values"] = [1, 1.0]
         result = validate_test_plan(config)
         self.assertIn("frequencies.values", {issue.path for issue in result.errors})
 
-    def test_empty_dut_power_channels_are_invalid(self):
-        config = complete_plan()
-        config["dut"]["power_channels"] = {}
-        result = validate_test_plan(config)
-        self.assertIn("dut.power_channels", {issue.path for issue in result.errors})
-
-    def test_malformed_channel_entries_are_not_silently_dropped(self):
-        plan = complete_plan()
-        plan["dut"]["power_channels"]["CH_BAD"] = None
-        result = validate_test_plan(plan)
-        # 角色已不参与校验；非对象条目仍按空参数保留在计划里，不再伪装成角色错误。
-        self.assertTrue(result.valid, result.errors)
-        mapping = complete_mapping()
-        mapping["dut_power_channels"].append(None)
-        result = validate_run_mapping(mapping)
-        self.assertTrue(any("dut_power_channels[2].channel" == issue.path for issue in result.errors))
-
     def test_invalid_power_range_and_step_are_invalid(self):
-        config = complete_plan()
+        config = complete_current_plan()
         config["signal_source"].update({"start_power": 10, "stop_power": 0, "step": 0})
         result = validate_test_plan(config)
         paths = {issue.path for issue in result.errors}
@@ -277,83 +257,67 @@ class ConfigModelTests(unittest.TestCase):
         self.assertIn("signal_source.step", paths)
 
     def test_invalid_compression_point_is_invalid(self):
-        config = complete_plan()
+        config = complete_current_plan()
         config["compression_point"]["type"] = "2dB"
         result = validate_test_plan(config)
         self.assertIn("compression_point.type", {issue.path for issue in result.errors})
 
     def test_driver_mode_allows_external_power_without_local_channels(self):
-        config = complete_plan()
-        config["driver_mode"]["enabled"] = True
+        config = complete_current_plan()
+        config["driver_mode"] = {
+            "enabled": True,
+            "channel_settings": [],
+            "max_input_power": 10.0,
+        }
         result = validate_test_plan(config)
-        self.assertNotIn("driver_mode.power_channels", {issue.path for issue in result.errors})
+        self.assertNotIn("driver_mode.channel_settings", {issue.path for issue in result.errors})
 
     def test_driver_mode_must_be_boolean(self):
-        plan = complete_plan()
+        plan = complete_current_plan()
         plan["driver_mode"]["enabled"] = "false"
-        mapping = complete_mapping()
+        mapping = complete_current_mapping()
         mapping["driver_mode"]["enabled"] = "false"
         self.assertIn("driver_mode.enabled", {issue.path for issue in validate_test_plan(plan).errors})
         self.assertIn("driver_mode.enabled", {issue.path for issue in validate_run_mapping(mapping).errors})
 
     def test_missing_mapping_address_is_invalid(self):
-        config = complete_mapping()
-        config["instruments"]["power_supply"]["visa_address"] = None
+        config = complete_current_mapping()
+        config["instruments"]["power_supplies"]["PS1"]["visa_address"] = None
         result = validate_run_mapping(config)
         paths = {issue.path for issue in result.errors}
-        self.assertIn("instruments.power_supply.visa_address", paths)
+        self.assertIn("instruments.power_supplies.PS1.visa_address", paths)
 
     def test_driver_and_dut_cannot_share_a_channel(self):
-        config = complete_mapping()
+        config = complete_current_mapping()
         config["driver_mode"] = {
             "enabled": True,
-            "power_channels": [{"channel": "CH_A", "role": "driver", "connection": "驱动功放"}],
+            "power_plan": {
+                "power_sequence": [{"supply_id": "PS1", "channel": "CH1"}],
+                "inter_channel_delay_s": 0.0,
+            },
         }
         result = validate_run_mapping(config)
         self.assertTrue(any("不能重复使用通道" in issue.message for issue in result.errors))
 
     def test_driver_disabled_rejects_driver_mapping(self):
-        config = complete_mapping()
-        config["driver_mode"]["power_channels"] = [{"channel": "CH_X", "role": "driver", "connection": "驱动功放"}]
+        config = complete_current_mapping()
+        config["driver_mode"] = {
+            "enabled": False,
+            "power_plan": {
+                "power_sequence": [{"supply_id": "PS1", "channel": "CH1"}],
+                "inter_channel_delay_s": 0.0,
+            },
+        }
         result = validate_run_mapping(config)
-        self.assertTrue(any(issue.path == "driver_mode.power_channels" for issue in result.errors))
+        self.assertTrue(any(issue.path == "driver_mode.power_plan" for issue in result.errors))
 
     def test_round_trip_and_combined_validation(self):
-        plan = TestPlan.from_dict(complete_plan())
-        mapping = RunResourceMapping.from_dict(complete_mapping())
+        plan = TestPlan.from_dict(complete_current_plan())
+        mapping = RunResourceMapping.from_dict(complete_current_mapping())
         combined = validate_run_configuration(RunConfiguration(plan, mapping))
         self.assertTrue(combined.valid, combined.errors)
-        self.assertEqual(TestPlan.from_dict(plan.to_dict()).dut_power_channels.keys(), plan.dut_power_channels.keys())
-        self.assertEqual(RunResourceMapping.from_dict(mapping.to_dict()).dut_power_channels[0].channel, "CH_A")
-
-    def test_combined_validation_does_not_compare_channel_roles(self):
-        """角色不再参与 DUT 计划与运行映射的配对：物理通道一致即可。"""
-        plan = TestPlan.from_dict(complete_plan())
-        mapping_data = complete_mapping()
-        mapping_data["dut_power_channels"][1]["role"] = "bias"
-        result = validate_run_configuration(
-            RunConfiguration(plan, RunResourceMapping.from_dict(mapping_data))
-        )
-        self.assertTrue(result.valid, result.errors)
-
-    def test_run_mapping_does_not_require_channel_role(self):
-        mapping = complete_mapping()
-        del mapping["dut_power_channels"][0]["role"]
-        result = validate_run_mapping(mapping)
-        self.assertTrue(result.valid, result.errors)
-
-    def test_role_free_plan_and_mapping_are_valid(self):
-        """步骤 5：通道没有 role 也能通过正式校验。"""
-        plan = complete_plan()
-        for channel in plan["dut"]["power_channels"].values():
-            channel.pop("role", None)
-        mapping = complete_mapping()
-        for channel in mapping["dut_power_channels"]:
-            channel.pop("role", None)
-        result = validate_run_configuration(
-            RunConfiguration(TestPlan.from_dict(plan), RunResourceMapping.from_dict(mapping))
-        )
-        self.assertTrue(result.valid, result.errors)
+        self.assertEqual(TestPlan.from_dict(plan.to_dict()).channel_settings, plan.channel_settings)
+        self.assertEqual(RunResourceMapping.from_dict(mapping.to_dict()).dut_power_channels[0].channel, "PS1/CH1")
 
     def test_channel_settings_rejects_legacy_and_unknown_fields(self):
         """1.1 的 ``channel_settings`` 不接受 ``role`` / ``connection`` 或任意未知键。"""
@@ -374,19 +338,54 @@ class ConfigModelTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             plan_path = Path(directory) / "plan.json"
             mapping_path = Path(directory) / "mapping.json"
-            plan_path.write_text(json.dumps(complete_plan(), ensure_ascii=False), encoding="utf-8")
-            mapping_path.write_text(json.dumps(complete_mapping(), ensure_ascii=False), encoding="utf-8")
+            plan_path.write_text(json.dumps(complete_current_plan(), ensure_ascii=False), encoding="utf-8")
+            mapping_path.write_text(json.dumps(complete_current_mapping(), ensure_ascii=False), encoding="utf-8")
             configuration = load_run_configuration(plan_path, mapping_path)
             self.assertEqual(configuration.test_plan.plan_id, "plan-1")
             self.assertEqual(configuration.run_mapping.run_id, "run-1")
 
 
 class SchemaVersionGateTests(unittest.TestCase):
-    """步骤 2.1：写入版本为 1.2，旧版仍可读取，运行创建只接受当前版本。"""
+    """步骤 2.1：写入版本为 1.2；1.0 已停止支持，1.1 可显式重写。"""
 
     def test_current_version_and_readable_set(self):
         self.assertEqual(SUPPORTED_SCHEMA_VERSION, "1.2")
-        self.assertEqual(READABLE_SCHEMA_VERSIONS, ("1.0", "1.1", "1.2"))
+        self.assertEqual(READABLE_SCHEMA_VERSIONS, ("1.1", "1.2"))
+        self.assertEqual(RETIRED_SCHEMA_VERSIONS, ("1.0",))
+
+    def test_retired_1_0_symbols_are_gone_from_the_model_namespace(self):
+        for name in ("LEGACY_SCHEMA_VERSION", "PowerChannelPlan", "_first_mapping", "PathLike"):
+            with self.subTest(symbol=name):
+                self.assertNotIn(name, vars(configuration_models))
+
+    def test_model_source_no_longer_imports_os(self):
+        source = (Path(__file__).parents[1] / "domain" / "configuration" / "models.py").read_text(
+            encoding="utf-8"
+        )
+        imported = {
+            alias.name
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Import)
+            for alias in node.names
+        }
+        self.assertNotIn("os", imported)
+
+    def test_test_plan_no_longer_carries_1_0_power_channels(self):
+        names = {item.name for item in fields(TestPlan)}
+        for name in ("dut_power_channels", "driver_power_channels", "legacy_power_fields"):
+            with self.subTest(field=name):
+                self.assertNotIn(name, names)
+
+    def test_run_mapping_drops_1_0_fields_but_keeps_the_plan_projection(self):
+        names = {item.name for item in fields(RunResourceMapping)}
+        self.assertNotIn("legacy_power_fields", names)
+        self.assertFalse(hasattr(RunResourceMapping, "legacy_power_supply"))
+        # 1.1 计划的只读投影仍保留。
+        self.assertIn("dut_power_channels", names)
+        self.assertIn("driver_power_channels", names)
+
+    def test_power_supply_mapping_no_longer_reads_the_instrument_slot(self):
+        self.assertFalse(hasattr(PowerSupplyMapping, "from_instrument_slot"))
 
     def test_current_plan_version_is_not_treated_as_unknown(self):
         plan = complete_current_plan()
@@ -400,17 +399,52 @@ class SchemaVersionGateTests(unittest.TestCase):
         )
 
     def test_newer_version_is_reported_as_written_by_a_newer_program(self):
-        plan = complete_current_plan()
-        plan["schema_version"] = "1.3"
+        for version in ("1.3", "2.0", "9.0"):
+            with self.subTest(version=version):
+                plan = complete_current_plan()
+                plan["schema_version"] = version
 
-        issues = [
-            issue
-            for issue in validate_test_plan(plan).errors
-            if issue.path == "schema_version"
-        ]
+                issues = [
+                    issue
+                    for issue in validate_test_plan(plan).errors
+                    if issue.path == "schema_version"
+                ]
 
-        self.assertTrue(issues)
-        self.assertIn("更新版本", issues[0].message)
+                self.assertTrue(issues)
+                self.assertIn("更新版本", issues[0].message)
+                self.assertIn("升级程序", issues[0].message)
+
+    def test_1_0_and_unknown_versions_report_the_supported_set(self):
+        cases = ("1.0", "", "abc", "1", "1.0.1")
+        for version in cases:
+            with self.subTest(version=version):
+                plan = complete_current_plan()
+                plan["schema_version"] = version
+
+                issues = [
+                    issue
+                    for issue in validate_test_plan(plan).errors
+                    if issue.path == "schema_version"
+                ]
+
+                self.assertEqual(len(issues), 1, plan)
+                self.assertIn("必须是 1.1 或 1.2", issues[0].message)
+                self.assertNotIn("重新创建", issues[0].message)
+
+    def test_current_document_with_legacy_power_fields_is_rejected(self):
+        plan = _current_plan_with_plans((-10.0, 1.0, 0.0))
+        plan["dut"]["power_roles"] = {}
+        plan["driver_mode"]["power_channels"] = []
+        paths = {issue.path for issue in validate_test_plan(plan).errors}
+        self.assertIn("dut.power_roles", paths)
+        self.assertIn("driver_mode.power_roles", paths)
+
+        mapping = complete_current_mapping()
+        mapping["dut_power_channels"] = []
+        mapping["driver_mode"]["power_channels"] = []
+        paths = {issue.path for issue in validate_run_mapping(mapping).errors}
+        self.assertIn("dut_power_channels", paths)
+        self.assertIn("driver_mode.power_channels", paths)
 
     def test_run_creation_gate_accepts_only_the_current_version(self):
         current = RunConfiguration(
@@ -444,7 +478,10 @@ class SchemaVersionGateTests(unittest.TestCase):
 
         issues = require_current_schema_version(legacy)
 
-        self.assertTrue(issues)
+        self.assertEqual(
+            {issue.path for issue in issues},
+            {"test_plan.schema_version", "run_mapping.schema_version"},
+        )
         self.assertTrue(all("重新创建" in issue.message for issue in issues))
 
     def test_rewritable_versions_are_explicit_not_derived_from_readable_ones(self):
@@ -697,7 +734,7 @@ class PowerScanPlanModelTests(unittest.TestCase):
         # “删除多段门禁后配置仍然不合法”也通过。
         self.assertEqual(saved.errors, [])
         self.assertEqual(runnable.errors, [])
-        # 当前版本不走 1.0 只读兼容分支，运行就绪规则确实执行过。
+        # 当前版本不进入旧版只读兼容路径，运行就绪规则确实执行过。
         self.assertFalse(
             any(issue.path == "schema_version" for issue in runnable.warnings),
             runnable.warnings,
@@ -720,7 +757,7 @@ class PowerScanStageGateTests(unittest.TestCase):
             document["dut"]["max_input_power"] = max_input_power
         return RunConfiguration(
             TestPlan.from_dict(document),
-            RunResourceMapping.from_dict(complete_mapping()),
+            RunResourceMapping.from_dict(complete_current_mapping()),
         )
 
     def test_driver_mapping_rejects_invalid_plans_before_hardware(self):
@@ -803,7 +840,7 @@ class PowerScanStageGateTests(unittest.TestCase):
                 document["signal_source"] = signal_source
                 configuration = RunConfiguration(
                     TestPlan.from_dict(document),
-                    RunResourceMapping.from_dict(complete_mapping()),
+                    RunResourceMapping.from_dict(complete_current_mapping()),
                 )
 
                 result = validate_cable_loss_configuration(configuration)

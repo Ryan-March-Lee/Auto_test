@@ -36,20 +36,37 @@ def _fixture(name: str) -> dict:
 def _plan() -> TestPlan:
     return TestPlan.from_dict(
         {
-            "schema_version": "1.0",
+            "schema_version": "1.1",
             "template": False,
             "frequencies": {"values": [2.4], "unit": "GHz"},
-            "signal_source": {"start_power": -10.0, "stop_power": 0.0, "step": 1.0, "unit": "dBm"},
+            "signal_source": {
+                "start_power": -10.0,
+                "stop_power": 0.0,
+                "step": 1.0,
+                "unit": "dBm",
+                "power_reference": "dut_input",
+            },
             "compression_point": {"type": "5dB"},
             "attenuator": {"value": 30.0, "unit": "dB"},
             "dut": {
                 "max_input_power": 30.0,
-                "power_roles": {
-                    "gate": {"role": "gate", "voltage": 2.8, "current": 0.1},
-                    "drain": {"role": "drain", "voltage": 28.0, "current": 2.0},
-                },
+                "drain_channel": {"supply_id": "DP8B0885", "channel": "CH2"},
+                "channel_settings": [
+                    {
+                        "supply_id": "DP8B1519",
+                        "channel": "CH1",
+                        "voltage": 2.8,
+                        "current": 0.1,
+                    },
+                    {
+                        "supply_id": "DP8B0885",
+                        "channel": "CH2",
+                        "voltage": 28.0,
+                        "current": 2.0,
+                    },
+                ],
             },
-            "driver_mode": {"enabled": False, "power_roles": {}},
+            "driver_mode": {"enabled": False, "channel_settings": []},
             "other_parameters": {},
         }
     )
@@ -58,7 +75,7 @@ def _plan() -> TestPlan:
 def two_supply_mapping() -> dict:
     """两台电源、gate 与 drain 来自不同设备的新结构运行映射。"""
     return {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "template": False,
         "instruments": {
             "signal_generator": {
@@ -92,12 +109,36 @@ def two_supply_mapping() -> dict:
                 },
             },
         },
-        "driver_mode": {"enabled": False, "power_channels": []},
-        "dut_power_channels": [
-            {"channel": "DP8B1519/CH1", "role": "gate", "connection": "DP8B1519/CH1 -> DUT 栅极"},
-            {"channel": "DP8B0885/CH2", "role": "drain", "connection": "DP8B0885/CH2 -> DUT 漏极"},
-        ],
+        "driver_mode": {
+            "enabled": False,
+            "power_plan": {"power_sequence": [], "inter_channel_delay_s": 0.0},
+        },
+        "dut_power_plan": {
+            "power_sequence": [
+                {"supply_id": "DP8B1519", "channel": "CH1"},
+                {"supply_id": "DP8B0885", "channel": "CH2"},
+            ],
+            "inter_channel_delay_s": 0.0,
+        },
     }
+
+
+def legacy_context_mapping() -> dict:
+    """``domain.models.RunContext`` 仍保留的原始 1.0 形状回退样本。
+
+    这是运行上下文自己的历史字段读取（``dut_power_channels`` 的 role/connection），
+    不经过 ``RunResourceMapping`` 的 1.0 读取路径；后者已随 S1.2 删除。
+    """
+    data = two_supply_mapping()
+    data["dut_power_channels"] = [
+        {
+            "channel": "DP8B0885/CH2",
+            "role": "drain",
+            "connection": "DP8B0885/CH2 -> DUT 漏极",
+        },
+    ]
+    data["driver_mode"]["power_channels"] = []
+    return data
 
 
 class MultiSupplyMappingTests(unittest.TestCase):
@@ -215,45 +256,35 @@ class MultiSupplyMappingTests(unittest.TestCase):
 
     def test_channel_route_must_point_at_a_registered_supply(self):
         data = two_supply_mapping()
-        data["dut_power_channels"][1]["channel"] = "DP8B0000/CH2"
+        data["instruments"]["power_supplies"].pop("DP8B0885")
 
-        paths = {issue.path for issue in validate_run_mapping(data).errors}
+        paths = {
+            issue.path
+            for issue in validate_run_configuration(
+                RunConfiguration(_plan(), RunResourceMapping.from_dict(data))
+            ).errors
+        }
 
-        self.assertIn("dut_power_channels[1].channel", paths)
-
-    def test_bare_channel_name_is_rejected_in_the_new_structure(self):
-        data = two_supply_mapping()
-        data["dut_power_channels"][0]["channel"] = "CH1"
-
-        paths = {issue.path for issue in validate_run_mapping(data).errors}
-
-        self.assertIn("dut_power_channels[0].channel", paths)
+        self.assertIn("run_mapping.instruments.power_supplies.DP8B0885", paths)
 
     def test_same_physical_channel_assigned_twice_is_rejected(self):
         """同一个 ``supply_id/CHx`` 出现两次：一条物理通道不可能同时供两个角色。"""
         data = two_supply_mapping()
-        data["dut_power_channels"][1]["channel"] = "DP8B1519/CH1"
+        data["dut_power_plan"]["power_sequence"].append(
+            {"supply_id": "DP8B1519", "channel": "CH1"}
+        )
 
         paths = {issue.path for issue in validate_run_mapping(data).errors}
 
-        self.assertIn("dut_power_channels[1].channel", paths)
+        self.assertIn("dut_power_plan.power_sequence", paths)
 
-    def test_duplicate_supply_role_is_no_longer_rejected(self):
-        """通道不再按角色寻址，两台电源写同一个角色不再有意义。"""
-        data = two_supply_mapping()
-        data["dut_power_channels"][1]["role"] = "gate"
-
-        result = validate_run_mapping(data)
-
-        self.assertTrue(result.valid, result.errors)
-
-    def test_one_supply_may_feed_both_roles_of_the_dut(self):
-        """两台电源不是前提：同一台的两条通道分别供 gate 与 drain 仍然合法。"""
+    def test_one_supply_may_feed_both_dut_channels(self):
+        """两台电源不是前提：同一台的两条通道分别供两个 DUT 通道仍然合法。"""
         data = two_supply_mapping()
         data["instruments"]["power_supplies"].pop("DP8B0885")
-        data["dut_power_channels"] = [
-            {"channel": "DP8B1519/CH1", "role": "gate", "connection": "DP8B1519/CH1 -> DUT 栅极"},
-            {"channel": "DP8B1519/CH2", "role": "drain", "connection": "DP8B1519/CH2 -> DUT 漏极"},
+        data["dut_power_plan"]["power_sequence"] = [
+            {"supply_id": "DP8B1519", "channel": "CH1"},
+            {"supply_id": "DP8B1519", "channel": "CH2"},
         ]
 
         result = validate_run_mapping(data)
@@ -265,9 +296,10 @@ class MultiSupplyMappingTests(unittest.TestCase):
         data = two_supply_mapping()
         data["driver_mode"] = {
             "enabled": True,
-            "power_channels": [
-                {"channel": "DP8B0885/CH2", "role": "driver", "connection": "驱动功放"}
-            ],
+            "power_plan": {
+                "power_sequence": [{"supply_id": "DP8B0885", "channel": "CH2"}],
+                "inter_channel_delay_s": 0.0,
+            },
         }
 
         result = validate_run_mapping(data)
@@ -282,9 +314,10 @@ class MultiSupplyMappingTests(unittest.TestCase):
         data = two_supply_mapping()
         data["driver_mode"] = {
             "enabled": True,
-            "power_channels": [
-                {"channel": "DP8B0885/CH1", "role": "driver", "connection": "驱动功放"}
-            ],
+            "power_plan": {
+                "power_sequence": [{"supply_id": "DP8B0885", "channel": "CH1"}],
+                "inter_channel_delay_s": 0.0,
+            },
         }
 
         result = validate_run_mapping(data)
@@ -299,14 +332,20 @@ class MultiSupplyMappingTests(unittest.TestCase):
 
         self.assertIn("instruments.power_supply", paths)
 
-    def test_empty_collection_is_rejected_with_the_new_path(self):
+    def test_empty_collection_fails_run_readiness_not_structure(self):
         data = two_supply_mapping()
         data["instruments"]["power_supplies"] = {}
-        data["dut_power_channels"] = []
 
-        paths = {issue.path for issue in validate_run_mapping(data).errors}
+        mapping = RunResourceMapping.from_dict(data)
+        self.assertTrue(validate_run_mapping(mapping).valid)
+        paths = {
+            issue.path
+            for issue in validate_run_configuration(
+                RunConfiguration(_plan(), mapping)
+            ).errors
+        }
 
-        self.assertIn("instruments.power_supplies", paths)
+        self.assertIn("run_mapping.instruments.power_supplies", paths)
 
 
     def test_the_collection_is_not_listed_as_an_instrument(self):
@@ -338,7 +377,9 @@ class RunContextSupplyTests(unittest.TestCase):
     """运行上下文：多电源进 ``power_supplies``，旧字段只在唯一一台时有值。"""
 
     def test_context_carries_every_supply_with_identity(self):
-        context = RunContext.from_resource_mapping(two_supply_mapping(), run_id="run-1")
+        context = RunContext.from_resource_mapping(
+            legacy_context_mapping(), run_id="run-1"
+        )
 
         self.assertEqual(sorted(context.power_supplies), ["DP8B0885", "DP8B1519"])
         self.assertEqual(context.power_supplies["DP8B1519"]["full_code"], "DP8B214901519")

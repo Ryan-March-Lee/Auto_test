@@ -16,7 +16,6 @@ from domain.configuration.models import (
     DRIVER_MAX_INPUT_POWER_FIELD,
     INPUT_POWER_REFERENCE,
     LEGACY_POWER_SCAN_FIELDS,
-    LEGACY_SCHEMA_VERSION,
     MAX_INTER_CHANNEL_DELAY_S,
     POWER_REFERENCE_REQUIRED_MESSAGE,
     POWER_SCAN_PLAN_FIELDS,
@@ -185,9 +184,7 @@ def validate_config(config: Dict[str, Any]) -> ConfigValidationResult:
         reference = signal_source.get(SIGNAL_SOURCE_REFERENCE_FIELD)
         reference_path = f"signal_source.{SIGNAL_SOURCE_REFERENCE_FIELD}"
         if reference is None:
-            # 1.0 是只读历史形状，缺标记由版本门禁负责；1.1/1.2 必须显式声明。
-            if root.get("schema_version") != LEGACY_SCHEMA_VERSION:
-                error(reference_path, POWER_REFERENCE_REQUIRED_MESSAGE)
+            error(reference_path, POWER_REFERENCE_REQUIRED_MESSAGE)
         elif reference != INPUT_POWER_REFERENCE:
             error(
                 reference_path,

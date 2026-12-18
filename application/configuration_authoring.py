@@ -72,8 +72,8 @@ from domain.configuration.models import (
     DRIVER_MAX_INPUT_POWER_FIELD,
     INPUT_POWER_REFERENCE,
     LEGACY_POWER_SCAN_FIELDS,
-    LEGACY_SCHEMA_VERSION,
     POWER_REFERENCE_REQUIRED_MESSAGE,
+    RETIRED_SCHEMA_VERSIONS,
     REWRITABLE_SCHEMA_VERSIONS,
     RunConfiguration,
     RunResourceMapping,
@@ -460,7 +460,7 @@ def _require_saveable_document(document: Mapping[str, Any]) -> None:
             # 1.1 与当前版本共用电源结构，只差 DUT 功率扫描字段；保存时由 authoring
             # 生成当前版本。文件本身要等调用方写回才会改变，这里不做隐式升级。
             return
-        if version == LEGACY_SCHEMA_VERSION:
+        if version in RETIRED_SCHEMA_VERSIONS:
             raise ConfigurationAuthoringError(
                 "1.0 配置只能查看，不能保存；请按当前模板重新创建配置（当前写入版本 "
                 f"{OFFICIAL_SCHEMA_VERSION}）",

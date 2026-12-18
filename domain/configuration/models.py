@@ -9,27 +9,26 @@
 from __future__ import annotations
 
 import math
-import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 from domain.configuration.types import ConfigIssue, ConfigValidationResult
 
 
-PathLike = Union[str, os.PathLike[str]]
 # 配置文档（根 config.json、test_plan、run_mapping）的唯一版本来源。写入只写
 # SUPPORTED_SCHEMA_VERSION；读取接受 READABLE_SCHEMA_VERSIONS（按旧→新排列）。
 # 其它 ``schema_version`` 轴（运行快照包装、manifest、设备表、迁移摘要、结果文件）
 # 各自定义，不引用这里的值。
 SUPPORTED_SCHEMA_VERSION = "1.2"
-READABLE_SCHEMA_VERSIONS = ("1.0", "1.1", "1.2")
+READABLE_SCHEMA_VERSIONS = ("1.1", "1.2")
 # 可以由 authoring 在用户明确保存时**重写**为当前版本的旧版本。这里必须显式列出，
 # 不能从 READABLE_SCHEMA_VERSIONS 推导：将来新增的更高版本默认不可重写，否则
 # ``authoring`` 会悄悄接受并降级比它更新的文档。1.0 是角色化电源段的只读历史形状，
 # 不能重写，也不在这个集合里。
 REWRITABLE_SCHEMA_VERSIONS = ("1.1",)
-# 旧角色化电源段的最后版本；1.0 只读，不能保存或创建新运行。
-LEGACY_SCHEMA_VERSION = READABLE_SCHEMA_VERSIONS[0]
+# 已停止支持的配置版本墓碑：只用于保存门禁与运行门禁的拒绝/提示，不参与读取、
+# 升级或序列化；1.0 只能按当前模板重新创建。
+RETIRED_SCHEMA_VERSIONS = ("1.0",)
 SUPPORTED_COMPRESSION_POINTS = {"1dB", "3dB", "5dB"}
 PLACEHOLDER_VALUES = {"", "无", "待填写", "<channel_name>", "<gate_or_drain_or_other>"}
 # 起止功率的语义标记：``signal_source.start_power`` / ``stop_power`` / ``step``
@@ -90,56 +89,6 @@ CHANNEL_SETTING_FIELDS = frozenset(
 LEGACY_POWER_SUPPLY_KEY = "power_supply"
 # 运行映射里电源集合的键。电源只有一个来源：写它就不能再写旧单数条目。
 POWER_SUPPLIES_KEY = "power_supplies"
-
-
-@dataclass(frozen=True)
-class PowerChannelPlan:
-    """一个旧式供电角色键下的测试方案参数，不绑定现场物理通道名。
-
-    ``role`` 只为读取/写回 1.0 正式段保留；步骤 5 起它不再参与任何校验或上电，
-    新计划（``power_plan`` + ``channel_settings``）由后续步骤接管。
-    """
-
-    role: Optional[str] = None
-    voltage: Optional[float] = None
-    current: Optional[float] = None
-    voltage_protection: Optional[float] = None
-    current_protection: Optional[float] = None
-    extra: Dict[str, Any] = field(default_factory=dict)
-
-    @classmethod
-    def from_dict(cls, value: Mapping[str, Any]) -> "PowerChannelPlan":
-        known = {
-            "role",
-            "connection",
-            "voltage",
-            "current",
-            "voltage_protection",
-            "current_protection",
-            "unit_voltage",
-            "unit_current",
-        }
-        return cls(
-            role=value.get("role", value.get("connection")),
-            voltage=value.get("voltage"),
-            current=value.get("current"),
-            voltage_protection=value.get("voltage_protection"),
-            current_protection=value.get("current_protection"),
-            extra={key: item for key, item in value.items() if key not in known},
-        )
-
-    def to_dict(self) -> Dict[str, Any]:
-        result: Dict[str, Any] = {
-            "role": self.role,
-            "voltage": self.voltage,
-            "current": self.current,
-            "voltage_protection": self.voltage_protection,
-            "current_protection": self.current_protection,
-            "unit_voltage": "V",
-            "unit_current": "A",
-        }
-        result.update(self.extra)
-        return result
 
 
 @dataclass(frozen=True)
@@ -219,8 +168,6 @@ class TestPlan:
     attenuator_value: Optional[float] = None
     attenuator_unit: str = "dB"
     max_input_power: Optional[float] = None
-    # 1.0 只读兼容：角色键 -> 参数。1.1 不再写这个字段。
-    dut_power_channels: Dict[str, PowerChannelPlan] = field(default_factory=dict)
     # 1.1：漏极测量路由与每路由工作值/保护值。保持文档形状（两段路由对象与
     # 平铺参数），由 :func:`validate_run_configuration` 做跨段判定；domain 不引入
     # 第二份路由/计划值对象，application 的 ``PowerPlan`` 只负责编辑段的值对象。
@@ -232,12 +179,8 @@ class TestPlan:
     # 驱放最大输入功率（dBm）。驱动开启时是信号源输出设定值的硬上限；旧配置缺失
     # 保持 None，读取不因此失败，但新的保存/驱动测量前必须补齐。
     driver_max_input_power: Optional[float] = None
-    # 1.0 只读兼容：角色键 -> 参数。1.1 用 driver_channel_settings。
-    driver_power_channels: Dict[str, PowerChannelPlan] = field(default_factory=dict)
+    # 1.1：驱动功率路由的每路由工作值/保护值。1.0 的角色化结构不再读取或写出。
     driver_channel_settings: List[Any] = field(default_factory=list)
-    # 来源文档是否使用 1.0 的角色化电源字段。用于版本分派与 1.1 的“不得写旧字段”
-    # 判定；程序内直接构造的对象没有这个标记。
-    legacy_power_fields: bool = field(default=False, compare=False, repr=False)
     other_parameters: Dict[str, Any] = field(default_factory=dict)
     raw: Dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
@@ -273,9 +216,6 @@ class TestPlan:
             attenuator_value=attenuator.get("value") if isinstance(attenuator, Mapping) else None,
             attenuator_unit=attenuator.get("unit", "dB") if isinstance(attenuator, Mapping) else "dB",
             max_input_power=dut.get("max_input_power") if isinstance(dut, Mapping) else None,
-            dut_power_channels=_channel_plans(
-                _first_mapping(dut, "power_roles", "power_channels") if isinstance(dut, Mapping) else {}
-            ),
             drain_channel=dut.get("drain_channel") if isinstance(dut, Mapping) else None,
             channel_settings=_list_value(
                 dut.get("channel_settings", []) if isinstance(dut, Mapping) else []
@@ -289,13 +229,9 @@ class TestPlan:
                 if isinstance(driver, Mapping)
                 else None
             ),
-            driver_power_channels=_channel_plans(
-                _first_mapping(driver, "power_roles", "power_channels") if isinstance(driver, Mapping) else {}
-            ),
             driver_channel_settings=_list_value(
                 driver.get("channel_settings", []) if isinstance(driver, Mapping) else []
             ),
-            legacy_power_fields=_has_legacy_power_fields(dut, driver),
             other_parameters=_mapping_value(value.get("other_parameters", {})),
             raw=dict(value),
         )
@@ -367,44 +303,28 @@ class TestPlan:
     def to_dict(self) -> Dict[str, Any]:
         """按版本写出正式测试方案。
 
-        1.0 是历史只读形状（角色键参数），只有 ``schema_version == "1.0"`` 的读取结果
-        才会再写成它；当前版本一律写 ``drain_channel`` / ``channel_settings``，绝不
-        重新输出 ``power_roles`` / ``power_channels``。功率扫描同理：1.2 只写
-        ``signal_source.power_scan_plans``，不再写 ``start_power`` / ``stop_power`` /
-        ``step`` 标量，避免同一份配置出现两个来源。
+        当前版本一律写 ``drain_channel`` / ``channel_settings``，绝不重新输出
+        ``power_roles`` / ``power_channels``。功率扫描按版本区分：1.2 只写
+        ``signal_source.power_scan_plans``，1.1 保持历史标量形状；同一份配置不会
+        出现两个来源。
         """
-        if self.schema_version == LEGACY_SCHEMA_VERSION:
-            dut: Dict[str, Any] = {
-                "max_input_power": self.max_input_power,
-                "power_roles": {name: channel.to_dict() for name, channel in self.dut_power_channels.items()},
-            }
-            driver_mode: Dict[str, Any] = {
-                "enabled": self.driver_enabled,
-                "power_roles": {name: channel.to_dict() for name, channel in self.driver_power_channels.items()},
-            }
-            if (
-                self.driver_gain_estimate_db is not None
-                and self.schema_version != LEGACY_SCHEMA_VERSION
-            ):
-                driver_mode[DRIVER_GAIN_FIELD] = self.driver_gain_estimate_db
-        else:
-            dut = {
-                "max_input_power": self.max_input_power,
-                "drain_channel": _drain_document(self.drain_channel),
-                "channel_settings": [dict(item) if isinstance(item, Mapping) else item for item in self.channel_settings],
-            }
-            driver_mode = {
-                "enabled": self.driver_enabled,
-                "channel_settings": [
-                    dict(item) if isinstance(item, Mapping) else item
-                    for item in self.driver_channel_settings
-                ],
-            }
-            if self.driver_gain_estimate_db is not None:
-                driver_mode[DRIVER_GAIN_FIELD] = self.driver_gain_estimate_db
-            # 驱放最大输入是当前版本参数；只在确实配置后写出，旧配置不会凭空多一个值。
-            if self.driver_max_input_power is not None:
-                driver_mode[DRIVER_MAX_INPUT_POWER_FIELD] = self.driver_max_input_power
+        dut: Dict[str, Any] = {
+            "max_input_power": self.max_input_power,
+            "drain_channel": _drain_document(self.drain_channel),
+            "channel_settings": [dict(item) if isinstance(item, Mapping) else item for item in self.channel_settings],
+        }
+        driver_mode: Dict[str, Any] = {
+            "enabled": self.driver_enabled,
+            "channel_settings": [
+                dict(item) if isinstance(item, Mapping) else item
+                for item in self.driver_channel_settings
+            ],
+        }
+        if self.driver_gain_estimate_db is not None:
+            driver_mode[DRIVER_GAIN_FIELD] = self.driver_gain_estimate_db
+        # 驱放最大输入是当前版本参数；只在确实配置后写出，旧配置不会凭空多一个值。
+        if self.driver_max_input_power is not None:
+            driver_mode[DRIVER_MAX_INPUT_POWER_FIELD] = self.driver_max_input_power
         if self.schema_version == SUPPORTED_SCHEMA_VERSION:
             signal_source: Dict[str, Any] = {
                 "power_scan_plans": [plan.to_dict() for plan in self.power_scan_plans],
@@ -417,10 +337,7 @@ class TestPlan:
                 "step": self.power_step,
                 "unit": self.power_unit,
             }
-        if (
-            self.power_reference is not None
-            and self.schema_version != LEGACY_SCHEMA_VERSION
-        ):
+        if self.power_reference is not None:
             signal_source[SIGNAL_SOURCE_REFERENCE_FIELD] = self.power_reference
         return {
             "schema_version": self.schema_version,
@@ -521,28 +438,6 @@ class PowerSupplyMapping:
             "visa_address": self.visa_address,
         }
 
-    @classmethod
-    def from_instrument_slot(
-        cls, value: Any, *, address: Optional[str] = None
-    ) -> "PowerSupplyMapping":
-        """把旧的单数 ``instruments.power_supply`` 读成一个条目。
-
-        旧条目只有 ``model`` / ``visa_address``；``model`` 当时存的是电源槽位名
-        （``PS1`` 等），因此按槽位名回填 ``label``/``device_key``，让旧快照在
-        ``power_supplies`` 里也能被唯一指到。``address`` 用于取回条目里的真实地址：
-        旧运行上下文把单数条目改写成 ``power_supply: {model, visa_address}``。
-        """
-        slot = value if isinstance(value, Mapping) else {}
-        instrument = InstrumentMapping.from_dict(slot)
-        label = instrument.model or None
-        return cls(
-            label=label,
-            model=label,
-            full_code=None,
-            device_key=label,
-            visa_address=address if address is not None else instrument.visa_address,
-        )
-
 
 @dataclass(frozen=True)
 class ChannelMapping:
@@ -579,15 +474,14 @@ class RunResourceMapping:
     # 时也会在两种结构之间来回变形状。它只描述文档形状，不参与相等比较。
     power_supplies_declared: bool = field(default=False, compare=False, repr=False)
     driver_enabled: bool = False
-    # 1.0 只读兼容：角色化通道清单。1.1 不再写这两个字段。
+    # 1.1 计划的只读投影：由冻结的上电计划按顺序生成，消费方只读 ``channel``。
+    # 1.0 原始键 ``dut_power_channels`` / ``driver_mode.power_channels`` 不再读取。
     driver_power_channels: List[ChannelMapping] = field(default_factory=list)
     dut_power_channels: List[ChannelMapping] = field(default_factory=list)
     # 1.1：冻结的上电计划（``{power_sequence, inter_channel_delay_s}``）。顺序只在
     # 编辑段可写，这里是创建运行时冻结的副本；形状由 validate_run_mapping 校验。
     dut_power_plan: Any = None
     driver_power_plan: Any = None
-    # 来源文档是否使用 1.0 的角色化电源字段（版本分派与“1.1 不得写旧字段”）。
-    legacy_power_fields: bool = field(default=False, compare=False, repr=False)
     notes: Optional[str] = None
     raw: Dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
@@ -597,19 +491,11 @@ class RunResourceMapping:
         instruments = instruments if isinstance(instruments, Mapping) else {}
         power_supplies = instruments.get(POWER_SUPPLIES_KEY)
         driver = value.get("driver_mode", {})
-        # 1.0 只读兼容：角色化通道清单是原字段。1.1 文档没有它，旧消费方（测量输入
-        # DTO、装配）仍按同一属性读取；这里从冻结的上电计划按顺序投影，role/connection
-        # 不再有语义，等步骤 7–9 改成直接消费物理路由后删除该投影。
-        dut_legacy = _channel_mappings(value.get("dut_power_channels", []))
-        if not dut_legacy:
-            dut_legacy = _plan_channel_mappings(value.get("dut_power_plan"))
-        driver_legacy = _channel_mappings(
-            driver.get("power_channels", []) if isinstance(driver, Mapping) else []
+        # 投影只来自 1.1 冻结计划：原始 1.0 角色化通道清单已停止读取。
+        dut_legacy = _plan_channel_mappings(value.get("dut_power_plan"))
+        driver_legacy = _plan_channel_mappings(
+            driver.get("power_plan") if isinstance(driver, Mapping) else None
         )
-        if not driver_legacy:
-            driver_legacy = _plan_channel_mappings(
-                driver.get("power_plan") if isinstance(driver, Mapping) else None
-            )
         return cls(
             schema_version=value.get("schema_version", ""),
             template=value.get("template", False),
@@ -632,17 +518,15 @@ class RunResourceMapping:
             driver_power_plan=(
                 driver.get("power_plan") if isinstance(driver, Mapping) else None
             ),
-            legacy_power_fields=_mapping_uses_legacy_power_fields(value, driver),
             notes=value.get("notes"),
             raw=dict(value),
         )
 
     def to_dict(self) -> Dict[str, Any]:
-        """按来源的形状写回电源段：新结构只写集合，旧快照只写单数条目。
+        """按当前结构写回电源段：集合与上电计划是唯一来源。
 
-        电源只有一个来源，所以两种形状互斥。旧快照（只有 ``instruments.power_supply``、
-        没有集合）读入后再写回仍是旧形状，不会被补一个空集合变成“新旧混写”的文档；
-        新结构则丢掉旧单数条目，只写 ``instruments.power_supplies``。
+        新结构丢掉旧单数条目，只写 ``instruments.power_supplies``；上电顺序只写
+        ``dut_power_plan`` / ``driver_mode.power_plan``，不再写出 1.0 的角色化通道。
         """
         instruments = {name: item.to_dict() for name, item in self.instruments.items()}
         if self.declares_power_supplies():
@@ -651,20 +535,6 @@ class RunResourceMapping:
             instruments[POWER_SUPPLIES_KEY] = {
                 supply_id: item.to_dict() for supply_id, item in self.power_supplies.items()
             }
-        if self.schema_version == LEGACY_SCHEMA_VERSION:
-            driver_mode: Dict[str, Any] = {
-                "enabled": self.driver_enabled,
-                "power_channels": [item.to_dict() for item in self.driver_power_channels],
-            }
-            dut_power_channels: List[Any] = [
-                item.to_dict() for item in self.dut_power_channels
-            ]
-        else:
-            driver_mode = {
-                "enabled": self.driver_enabled,
-                "power_plan": _plan_document(self.driver_power_plan),
-            }
-            dut_power_channels = []
         result: Dict[str, Any] = {
             "schema_version": self.schema_version,
             "template": self.template,
@@ -672,12 +542,12 @@ class RunResourceMapping:
             "run_datetime": self.run_datetime,
             "operator": self.operator,
             "instruments": instruments,
-            "driver_mode": driver_mode,
+            "driver_mode": {
+                "enabled": self.driver_enabled,
+                "power_plan": _plan_document(self.driver_power_plan),
+            },
+            "dut_power_plan": _plan_document(self.dut_power_plan),
         }
-        if self.schema_version == LEGACY_SCHEMA_VERSION:
-            result["dut_power_channels"] = dut_power_channels
-        else:
-            result["dut_power_plan"] = _plan_document(self.dut_power_plan)
         result["notes"] = self.notes
         return result
 
@@ -689,21 +559,6 @@ class RunResourceMapping:
         时才是这个问题的唯一答案。
         """
         return bool(self.power_supplies) or self.power_supplies_declared
-
-    def legacy_power_supply(self) -> Optional[InstrumentMapping]:
-        """旧单数 ``instruments.power_supply`` 的读取兼容。
-
-        新快照不再写这个键；历史运行的字段查看仍可以按旧名字取到“唯一那台”电源。
-        恰好一台电源时用它的型号和地址回填，多台时返回 ``None``——多台电源之下
-        “那台电源”没有唯一答案，调用方应改用 :attr:`power_supplies`。
-        """
-        instrument = self.instruments.get(LEGACY_POWER_SUPPLY_KEY)
-        if instrument is not None:
-            return instrument
-        if len(self.power_supplies) != 1:
-            return None
-        item = next(iter(self.power_supplies.values()))
-        return InstrumentMapping(model=item.model, visa_address=item.visa_address)
 
 
 @dataclass(frozen=True)
@@ -758,10 +613,7 @@ def validate_test_plan(plan: Union[TestPlan, Mapping[str, Any]]) -> ConfigValida
             f"driver_mode.{DRIVER_MAX_INPUT_POWER_FIELD}",
             error,
         )
-    elif (
-        plan.schema_version != LEGACY_SCHEMA_VERSION
-        and plan.driver_enabled is True
-    ):
+    elif plan.driver_enabled is True:
         # 驱动模式必须有源功率硬上限，保存与创建运行都按同一个判据拒绝。
         error(
             f"driver_mode.{DRIVER_MAX_INPUT_POWER_FIELD}",
@@ -784,42 +636,29 @@ def validate_test_plan(plan: Union[TestPlan, Mapping[str, Any]]) -> ConfigValida
             validate_settle_delay_seconds(plan.other_parameters[SETTLE_DELAY_KEY])
         except ValueError as issue:
             error(f"other_parameters.{SETTLE_DELAY_KEY}", str(issue))
-    legacy = _is_legacy_plan(plan)
-    if legacy:
-        if not plan.dut_power_channels:
-            error("dut.power_channels", "必须至少配置一个 DUT 电源通道")
-        _validate_channels(plan.dut_power_channels, "dut.power_channels", error)
-        _validate_channels(plan.driver_power_channels, "driver_mode.power_channels", error)
-        _validate_driver_mode(
-            plan.driver_enabled,
-            plan.driver_power_channels,
-            error,
-            path="driver_mode.power_channels",
-        )
-    else:
-        # 当前版本不能再写 1.0 的角色化电源字段：两套结构同时存在就没有唯一来源。
-        if "power_roles" in _mapping_value(plan.raw.get("dut")) or "power_channels" in _mapping_value(plan.raw.get("dut")):
-            error("dut.power_roles", "当前版本不再写 power_roles/power_channels；电源参数只写 channel_settings")
-        if "power_roles" in _mapping_value(plan.raw.get("driver_mode")) or "power_channels" in _mapping_value(plan.raw.get("driver_mode")):
-            error("driver_mode.power_roles", "当前版本不再写 power_roles/power_channels；电源参数只写 channel_settings")
-        for section_path, section in (
-            ("dut", _mapping_value(plan.raw.get("dut"))),
-            ("driver_mode", _mapping_value(plan.raw.get("driver_mode"))),
-        ):
-            raw_settings = section.get("channel_settings")
-            if raw_settings is not None and not isinstance(raw_settings, list):
-                error(f"{section_path}.channel_settings", "必须是列表")
-        _validate_channel_settings(plan.channel_settings, "dut.channel_settings", error)
-        _validate_channel_settings(
-            plan.driver_channel_settings, "driver_mode.channel_settings", error
-        )
-        _validate_drain_routes(plan.drain_channel, "dut.drain_channel", error)
-        _validate_driver_mode(
-            plan.driver_enabled,
-            plan.driver_channel_settings,
-            error,
-            path="driver_mode.channel_settings",
-        )
+    # 当前版本不能再写 1.0 的角色化电源字段：两套结构同时存在就没有唯一来源。
+    if "power_roles" in _mapping_value(plan.raw.get("dut")) or "power_channels" in _mapping_value(plan.raw.get("dut")):
+        error("dut.power_roles", "当前版本不再写 power_roles/power_channels；电源参数只写 channel_settings")
+    if "power_roles" in _mapping_value(plan.raw.get("driver_mode")) or "power_channels" in _mapping_value(plan.raw.get("driver_mode")):
+        error("driver_mode.power_roles", "当前版本不再写 power_roles/power_channels；电源参数只写 channel_settings")
+    for section_path, section in (
+        ("dut", _mapping_value(plan.raw.get("dut"))),
+        ("driver_mode", _mapping_value(plan.raw.get("driver_mode"))),
+    ):
+        raw_settings = section.get("channel_settings")
+        if raw_settings is not None and not isinstance(raw_settings, list):
+            error(f"{section_path}.channel_settings", "必须是列表")
+    _validate_channel_settings(plan.channel_settings, "dut.channel_settings", error)
+    _validate_channel_settings(
+        plan.driver_channel_settings, "driver_mode.channel_settings", error
+    )
+    _validate_drain_routes(plan.drain_channel, "dut.drain_channel", error)
+    _validate_driver_mode(
+        plan.driver_enabled,
+        plan.driver_channel_settings,
+        error,
+        path="driver_mode.channel_settings",
+    )
     return ConfigValidationResult(errors=errors, warnings=warnings)
 
 
@@ -846,46 +685,28 @@ def validate_run_mapping(mapping: Union[RunResourceMapping, Mapping[str, Any]]) 
         _required_text(instrument.model, f"instruments.{name}.model", error)
         _required_text(instrument.visa_address, f"instruments.{name}.visa_address", error)
     _validate_power_supplies(mapping, error)
-    if _is_legacy_mapping(mapping):
-        _validate_mappings(mapping.dut_power_channels, "dut_power_channels", error)
-        _validate_mappings(mapping.driver_power_channels, "driver_mode.power_channels", error)
-        dut_channels = {item.channel for item in mapping.dut_power_channels}
-        driver_channels = {item.channel for item in mapping.driver_power_channels}
-        if not dut_channels:
-            error("dut_power_channels", "必须至少分配一个 DUT 电源通道")
-        overlap = dut_channels & driver_channels
-        if overlap:
-            error("power_channels", f"DUT 和驱动功放不能重复使用通道: {', '.join(sorted(overlap))}")
-        _validate_channel_routing(mapping, error)
-        _validate_driver_mode(
-            mapping.driver_enabled,
-            mapping.driver_power_channels,
-            error,
-            path="driver_mode.power_channels",
+    if "dut_power_channels" in mapping.raw:
+        error("dut_power_channels", "当前版本不再写 dut_power_channels；上电顺序只写 dut_power_plan")
+    if "power_channels" in _mapping_value(mapping.raw.get("driver_mode")):
+        error("driver_mode.power_channels", "当前版本不再写 power_channels；上电顺序只写 power_plan")
+    dut_sequence = _validate_plan_document(
+        mapping.dut_power_plan, "dut_power_plan", error
+    )
+    driver_sequence = _validate_plan_document(
+        mapping.driver_power_plan, "driver_mode.power_plan", error
+    )
+    overlap = set(dut_sequence or ()) & set(driver_sequence or ())
+    if overlap:
+        error(
+            "driver_mode.power_plan.power_sequence",
+            "DUT 和驱动功放不能重复使用通道: "
+            + ", ".join(f"{supply_id}/{channel}" for supply_id, channel in sorted(overlap)),
         )
-    else:
-        if "dut_power_channels" in mapping.raw:
-            error("dut_power_channels", "当前版本不再写 dut_power_channels；上电顺序只写 dut_power_plan")
-        if "power_channels" in _mapping_value(mapping.raw.get("driver_mode")):
-            error("driver_mode.power_channels", "当前版本不再写 power_channels；上电顺序只写 power_plan")
-        dut_sequence = _validate_plan_document(
-            mapping.dut_power_plan, "dut_power_plan", error
-        )
-        driver_sequence = _validate_plan_document(
-            mapping.driver_power_plan, "driver_mode.power_plan", error
-        )
-        overlap = set(dut_sequence or ()) & set(driver_sequence or ())
-        if overlap:
-            error(
-                "driver_mode.power_plan.power_sequence",
-                "DUT 和驱动功放不能重复使用通道: "
-                + ", ".join(f"{supply_id}/{channel}" for supply_id, channel in sorted(overlap)),
-            )
-        _validate_driver_plan(
-            mapping.driver_enabled,
-            driver_sequence,
-            error,
-        )
+    _validate_driver_plan(
+        mapping.driver_enabled,
+        driver_sequence,
+        error,
+    )
     return ConfigValidationResult(errors=errors, warnings=warnings)
 
 
@@ -903,18 +724,7 @@ def validate_run_configuration(
     mapping_result = validate_run_mapping(configuration.run_mapping)
     errors = plan_result.errors + mapping_result.errors
     warnings = plan_result.warnings + mapping_result.warnings
-    if _is_legacy_configuration(configuration):
-        # 1.0 只做结构/类型校验：跳过 v1.1 的电源计划、漏极与运行必填规则，只给一条
-        # warning。warning 不得升级为 error，否则历史配置打不开、启动器校验会误红。
-        warnings.append(
-            ConfigIssue(
-                "warning",
-                "schema_version",
-                "旧版电源计划：可查看，不能创建新运行；请按当前模板重新创建配置（写入版本 "
-                f"{SUPPORTED_SCHEMA_VERSION}）",
-            )
-        )
-    elif require_runnable:
+    if require_runnable:
         errors.extend(_validate_current_power_configuration(configuration))
     return ConfigValidationResult(errors=errors, warnings=warnings)
 
@@ -936,7 +746,7 @@ def require_current_schema_version(
     ):
         if version == SUPPORTED_SCHEMA_VERSION:
             continue
-        if version == LEGACY_SCHEMA_VERSION:
+        if version in RETIRED_SCHEMA_VERSIONS:
             instruction = (
                 "1.0 只读，不能升级或运行；"
                 f"请按当前模板重新创建配置（写入版本 {SUPPORTED_SCHEMA_VERSION}）"
@@ -1028,11 +838,9 @@ def validate_driver_mapping_configuration(configuration: RunConfiguration) -> Co
         _required_text(instrument.visa_address, f"instruments.{name}.visa_address", error)
 
     # 驱放上电计划只校验形状：空序列表示驱放自带供电，不要求本机上电顺序。
-    # 1.0 只读，不做该判据，交给创建运行的版本门禁。
-    if not _is_legacy_configuration(configuration):
-        _validate_plan_document(
-            mapping.driver_power_plan, "run_mapping.driver_mode.power_plan", error
-        )
+    _validate_plan_document(
+        mapping.driver_power_plan, "run_mapping.driver_mode.power_plan", error
+    )
 
     return ConfigValidationResult(errors=errors, warnings=[])
 
@@ -1043,41 +851,6 @@ def _as_test_plan(value: Union[TestPlan, Mapping[str, Any]]) -> TestPlan:
 
 def _as_run_mapping(value: Union[RunResourceMapping, Mapping[str, Any]]) -> RunResourceMapping:
     return value if isinstance(value, RunResourceMapping) else RunResourceMapping.from_dict(value)
-
-
-def _channel_plans(value: Any) -> Dict[str, PowerChannelPlan]:
-    if not isinstance(value, Mapping):
-        return {}
-    return {
-        str(name): PowerChannelPlan.from_dict(item) if isinstance(item, Mapping) else PowerChannelPlan()
-        for name, item in value.items()
-    }
-
-
-def _first_mapping(value: Mapping[str, Any], *keys: str) -> Any:
-    for key in keys:
-        if key in value:
-            return value[key]
-    return {}
-
-
-def _has_legacy_power_fields(dut: Any, driver: Any) -> bool:
-    """正式测试方案来源文档是否使用 1.0 的角色化电源字段。"""
-    for section in (dut, driver):
-        if not isinstance(section, Mapping):
-            continue
-        if any(key in section for key in ("power_roles", "power_channels")):
-            return True
-    return False
-
-
-def _mapping_uses_legacy_power_fields(
-    value: Mapping[str, Any], driver: Any
-) -> bool:
-    """运行映射来源文档是否使用 1.0 的角色化通道清单。"""
-    if "dut_power_channels" in value:
-        return True
-    return isinstance(driver, Mapping) and "power_channels" in driver
 
 
 def _plan_channel_mappings(plan: Any) -> List["ChannelMapping"]:
@@ -1181,15 +954,6 @@ def _mapping_value(value: Any) -> Dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
-def _channel_mappings(value: Any) -> List[ChannelMapping]:
-    if not isinstance(value, list):
-        return []
-    return [
-        ChannelMapping.from_dict(item) if isinstance(item, Mapping) else ChannelMapping(channel="")
-        for item in value
-    ]
-
-
 def _power_supply_mappings(value: Any) -> Dict[str, PowerSupplyMapping]:
     """读取 ``instruments.power_supplies``；非映射或空值时是空集合。"""
     if not isinstance(value, Mapping):
@@ -1211,21 +975,33 @@ def _scan_plans(value: Any) -> Tuple[PowerScanPlan, ...]:
     return tuple(PowerScanPlan.from_dict(item) for item in value)
 
 
+def _version_tuple(value: str) -> Optional[Tuple[int, ...]]:
+    """把 ``"1.3"`` / ``"2.0"`` 这类点分数字串解析成可比较的整数元组。"""
+    parts = value.split(".")
+    if not parts or any(not part.isdigit() for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
 def _validate_version(value: Any, path: str, error: Any) -> None:
-    if value not in READABLE_SCHEMA_VERSIONS:
-        if isinstance(value, str) and value > SUPPORTED_SCHEMA_VERSION:
+    if value in READABLE_SCHEMA_VERSIONS:
+        return
+    if isinstance(value, str):
+        parsed = _version_tuple(value)
+        supported = _version_tuple(SUPPORTED_SCHEMA_VERSION)
+        if parsed is not None and supported is not None and parsed > supported:
             error(
                 path,
                 f"配置由更新版本写入（{value}），请升级程序；"
                 f"当前支持 {SUPPORTED_SCHEMA_VERSION}",
             )
             return
-        expected = " 或 ".join(READABLE_SCHEMA_VERSIONS)
-        error(path, f"schema_version 必须是 {expected}，收到 {value!r}")
+    expected = " 或 ".join(READABLE_SCHEMA_VERSIONS)
+    error(path, f"schema_version 必须是 {expected}，收到 {value!r}")
 
 
 def _validate_power_scan(plan: TestPlan, error: Any) -> None:
-    """按版本校验功率扫描：1.2 只接受计划列表，1.0/1.1 保持历史标量形状。
+    """按版本校验功率扫描：1.2 只接受计划列表，1.1 保持历史标量形状。
 
     1.2 的唯一正式来源是 ``signal_source.power_scan_plans``；同一份文档里再出现
     ``start_power`` / ``stop_power`` / ``step`` 就说明存在两个来源，直接报告而不是
@@ -1346,13 +1122,12 @@ def _validate_power_reference(plan: TestPlan, error: Any) -> None:
     """校验起止功率的语义标记。
 
     当前配置必须声明 ``signal_source.power_reference == "dut_input"``；缺少标记是
-    错误，不再提供兼容提示。1.0 是只读历史形状，缺标记由版本门禁负责，不重复报错。
+    错误，不再提供兼容提示。
     """
     reference = plan.power_reference
     path = f"signal_source.{SIGNAL_SOURCE_REFERENCE_FIELD}"
     if reference is None:
-        if plan.schema_version != LEGACY_SCHEMA_VERSION:
-            error(path, POWER_REFERENCE_REQUIRED_MESSAGE)
+        error(path, POWER_REFERENCE_REQUIRED_MESSAGE)
         return
     if reference != INPUT_POWER_REFERENCE:
         error(
@@ -1360,29 +1135,6 @@ def _validate_power_reference(plan: TestPlan, error: Any) -> None:
             f"功率范围语义必须是 {INPUT_POWER_REFERENCE!r}（主功放输入功率），"
             f"收到 {reference!r}",
         )
-
-
-def _is_legacy_plan(plan: TestPlan) -> bool:
-    """测试方案是否按 1.0 角色化电源段解释。
-
-    版本是唯一判据：``1.0`` 文档只读兼容；程序内直接构造（``raw`` 为空）且显式写了
-    旧字段的对象也按旧结构解释，避免尚未迁移的调用方突然被套上 1.1 的必填规则。
-    """
-    return plan.schema_version == LEGACY_SCHEMA_VERSION or (
-        not plan.raw and plan.legacy_power_fields
-    )
-
-
-def _is_legacy_mapping(mapping: RunResourceMapping) -> bool:
-    return mapping.schema_version == LEGACY_SCHEMA_VERSION or (
-        not mapping.raw and mapping.legacy_power_fields
-    )
-
-
-def _is_legacy_configuration(configuration: RunConfiguration) -> bool:
-    return _is_legacy_plan(configuration.test_plan) or _is_legacy_mapping(
-        configuration.run_mapping
-    )
 
 
 def _validate_route_shape(
@@ -1693,17 +1445,6 @@ def _optional_number(value: Any, path: str, error: Any, *, positive: bool = Fals
     return _number(value, path, error, positive=positive, non_negative=non_negative)
 
 
-def _validate_channels(channels: Mapping[str, PowerChannelPlan], path: str, error: Any) -> None:
-    for name, channel in channels.items():
-        channel_path = f"{path}.{name}"
-        if not name.strip() or name in PLACEHOLDER_VALUES:
-            error(channel_path, "通道名称不能是空值或占位值")
-        _optional_number(channel.voltage, f"{channel_path}.voltage", error)
-        _optional_number(channel.current, f"{channel_path}.current", error, non_negative=True)
-        _optional_number(channel.voltage_protection, f"{channel_path}.voltage_protection", error)
-        _optional_number(channel.current_protection, f"{channel_path}.current_protection", error, non_negative=True)
-
-
 def _validate_identity_field_conflicts(mapping: RunResourceMapping, error: Any) -> None:
     """同一快照条目不得同时写 ``serial`` 与 ``full_code``。
 
@@ -1738,9 +1479,8 @@ def _check_identity_fields(entry: Mapping[str, Any], path: str, error: Any) -> N
 def _validate_power_supplies(mapping: RunResourceMapping, error: Any) -> None:
     """校验运行映射里的电源段。
 
-    - 1.1 的电源快照按计划路由生成：尚未确认上电顺序时集合为空是结构完整的可保存
+    - 电源快照按计划路由生成：尚未确认上电顺序时集合为空是结构完整的可保存
       状态，运行就绪由规则 8 与 ``_validate_current_power_configuration`` 另行判定；
-      1.0 旧结构没有计划可推导，空集合仍报“缺电源段”；
     - 新快照不得同时写旧单数条目，电源只有一个来源。判据是集合**键**在不在，不是
       集合非不非空——``power_supplies: {}`` 加旧条目同样是混写；
     - 旧快照的单数条目仍在时，按旧规则检查它自己的 ``model`` / ``visa_address``，
@@ -1777,9 +1517,7 @@ def _validate_power_supplies(mapping: RunResourceMapping, error: Any) -> None:
     if not supplies:
         # 1.1 的运行映射只登记“计划里实际用到的电源”：尚未确认上电顺序时集合为空是
         # 结构完整、但还不能运行的状态（运行就绪由规则 8 与 `_validate_current_power_configuration`
-        # 另行判定）。1.0 的旧结构没有计划可以推导，空集合仍然意味着缺电源段。
-        if legacy_entry is None and _is_legacy_mapping(mapping):
-            error(f"instruments.{POWER_SUPPLIES_KEY}", "必须至少登记一台本机供电电源")
+        # 另行判定）。
         return
     for supply_id, supply in supplies.items():
         path = f"instruments.{POWER_SUPPLIES_KEY}.{supply_id}"
@@ -1809,61 +1547,6 @@ def _validate_power_supplies(mapping: RunResourceMapping, error: Any) -> None:
                 seen_addresses[address] = path
 
 
-def _validate_channel_routing(mapping: RunResourceMapping, error: Any) -> None:
-    """通道必须写成 ``supply_id/CHx``，且前缀指向快照里的电源。
-
-    新快照的每个通道值都是显式路由（与 ``measurement_factory`` 的 ``supply/channel``
-    一致）。唯一的例外是已冻结的历史快照：它本来就写成裸通道名 ``CH1``，用旧的单数
-    电源条目指代唯一电源，硬性要求加上路由会让历史运行再也打不开。因此只在旧快照
-    （不带 ``instruments.power_supplies``）下放行裸通道名。
-    """
-    legacy_snapshot = _is_legacy_power_snapshot(mapping)
-    for field in ("dut_power_channels", "driver_mode.power_channels"):
-        channels = (
-            mapping.dut_power_channels
-            if field == "dut_power_channels"
-            else mapping.driver_power_channels
-        )
-        for index, item in enumerate(channels):
-            token = item.channel
-            if not isinstance(token, str) or not token:
-                continue
-            if "/" not in token:
-                if not legacy_snapshot:
-                    error(
-                        f"{field}[{index}].channel",
-                        f"电源通道必须写成 supply_id/CHx: {token!r}",
-                    )
-                continue
-            supply_id, _, channel = token.partition("/")
-            if supply_id not in mapping.power_supplies:
-                error(
-                    f"{field}[{index}].channel",
-                    f"通道路由指向快照里没有的电源: {supply_id!r}",
-                )
-            elif not channel.strip():
-                error(f"{field}[{index}].channel", f"通道路由缺少通道名: {token!r}")
-
-
-def _is_legacy_power_snapshot(mapping: RunResourceMapping) -> bool:
-    """快照只带旧的单数 ``instruments.power_supply``，没有电源集合（连空集合都没有）。"""
-    if mapping.declares_power_supplies():
-        return False
-    return isinstance(mapping.instruments.get(LEGACY_POWER_SUPPLY_KEY), InstrumentMapping)
-
-
-def _validate_mappings(mappings: List[ChannelMapping], path: str, error: Any) -> None:
-    seen = set()
-    for index, item in enumerate(mappings):
-        item_path = f"{path}[{index}]"
-        if not _required_text(item.channel, f"{item_path}.channel", error):
-            continue
-        if item.channel in seen:
-            error(f"{item_path}.channel", f"通道重复分配: {item.channel}")
-        seen.add(item.channel)
-        _required_text(item.connection, f"{item_path}.connection", error)
-
-
 def _validate_driver_mode(
     enabled: Any,
     channels: Any,
@@ -1874,8 +1557,7 @@ def _validate_driver_mode(
     """校验驱放测试模式与驱动通道是否一致。
 
     关闭驱放测试模式时不得配置驱动功放通道。开启时通道可有可无：通道为空表示驱放
-    自带供电（本系统不控制其电源），通道非空表示由本机直流电源供电。``path`` 区分
-    1.0 的 ``power_channels`` 与 1.1 的 ``channel_settings``，判据本身只有一份。
+    自带供电（本系统不控制其电源），通道非空表示由本机直流电源供电。判据只有一份。
     """
     if enabled is not True and channels:
         error(path, "驱放测试模式关闭时不能配置驱动功放通道")

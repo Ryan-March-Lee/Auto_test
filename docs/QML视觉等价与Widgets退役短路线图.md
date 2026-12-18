@@ -8,14 +8,14 @@
 
 **入口更新（2026-12-16，PG-05 G5，历史记录）**：`launcher.py` 无参数启动独立 QML；`--quick-preview` 仍选择同一装配，`--widgets` 保留原混合窗口作为观察期回退。该条为 G5 当时状态；后续 G6 结案、H1 结束回退与 H12 终态见下方收口更新。
 
-**收口更新（2026-12-18，PG-05 G6、H1～H11 与 H12 实现批次）**：G6 已非阻断结案（见[阶段 G 记录](pg05/ledger/G.md)；观察时长/人工次数未达计划门槛，按用户裁决 D-225 接受差异，未虚构达标）。H1～H11 已完成（见[阶段 H 记录](pg05/ledger/H.md)）：混合 `MainWindow`、旧页面/注册表、旧 QML 包装宿主与旧采集工具已删除，独立 Qt Quick `presentation/qt/quick/configuration_window.py` 为唯一生产窗口，默认与 `--quick-preview` 启动同一装配。`--widgets` 终态为帮助/参数解析器不再展示或登记，传入时仍输出 H1 退役说明（stderr 含 `--widgets`、`已退役`、`独立 Qt Quick`）并在环境检查前返回退出码 2。H12 删除最后残留 `presentation/qt/pages.py`，核对发布清单/资源（`release_manifest.py` 18 项与实际产物一致，`presentation/qt/assets` 5 个 SVG 均有消费者，`assets/icons` 按既有文档保留）并同步三份文档。收尾验证（2026-12-18）已通过：全量离线 4,958 项（10 项既有环境跳过）、QML 发布门禁、`launcher.py --check`/`--validate-config`、证据清单复跑与计划自检均成功，台账 open 0，V-001～V-003 待核实项结案（`artifacts/pg05/final/execution/20261218T054639Z-4988fad3c437/`、`artifacts/pg05/final/checks/`）。未运行缺口保留：真实仪器、真实桌面/GPU、硬件冒烟未运行；旧 Widgets 像素/关键帧无法从当前树同输入双跑，仅可按归档提交复现。下方带日期现状复核与阶段记录保留当时入口语义，不代表当前入口。
+**收口更新（2026-12-18，PG-05 G6、H1～H11 与 H12 实现批次）**：G6 已非阻断结案（观察时长/人工次数未达计划门槛，按用户裁决接受差异，未虚构达标）。H1～H11 已完成：混合 `MainWindow`、旧页面/注册表、旧 QML 包装宿主与旧采集工具已删除，独立 Qt Quick `presentation/qt/quick/configuration_window.py` 为唯一生产窗口，默认与 `--quick-preview` 启动同一装配。`--widgets` 终态为帮助/参数解析器不再展示或登记，传入时仍输出 H1 退役说明（stderr 含 `--widgets`、`已退役`、`独立 Qt Quick`）并在环境检查前返回退出码 2。H12 删除最后残留 `presentation/qt/pages.py`，核对发布清单/资源（`release_manifest.py` 18 项与实际产物一致，`presentation/qt/assets` 5 个 SVG 均有消费者，`assets/icons` 按既有文档保留）并同步三份文档。收尾验证（2026-12-18）已通过：全量离线 4,958 项（10 项既有环境跳过）、QML 发布门禁、`launcher.py --check`/`--validate-config`、证据清单复跑与计划自检均成功，台账 open 0，V-001～V-003 待核实项结案（`artifacts/pg05/final/execution/20261218T054639Z-4988fad3c437/`、`artifacts/pg05/final/checks/`）。未运行缺口保留：真实仪器、真实桌面/GPU、硬件冒烟未运行；旧 Widgets 像素/关键帧无法从当前树同输入双跑，仅可按归档提交复现。下方带日期现状复核保留当时入口语义，不代表当前入口。
 
 原则：
 
 - 先完成视觉与交互验收，再切换默认入口；默认入口稳定后再逐批删除 Widgets 视图。
 - 一次只迁移和验收一个页面或明确的共享组件，保持改动可审查、问题可定位。
 - 沿用现有应用服务、会话、状态投影和校验逻辑。没有明确缺口时不改业务规则、不重写控制器。
-- 对应 QML 页面通过验收前，Widgets 页面继续作为视觉基准和回退路径（2026-12-18 收口时各页已按 F/G/H 记录签收，Widgets 已退役）。
+- 对应 QML 页面通过验收前，Widgets 页面继续作为视觉基准和回退路径（2026-12-18 收口时各页已按 F/G/H 签收，Widgets 已退役）。
 - 路线图规定顺序和门槛；页面的具体差异以运行时对照为准，不预设实现细节。
 
 ## 阶段 0：建立逐页基线

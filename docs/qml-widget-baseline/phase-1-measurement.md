@@ -46,7 +46,7 @@ foreach ($page in @('cable_loss', 'driver_mapping', 'amplifier')) {
 
 - 查看态：标题「线损测量连接图」、两张图组合的连接图、右下角唯一动作「关闭」；确认态：标题「确认线损路径 1/2 接线」、单张图、「取消」次要 +「我已正确连接」主要。
 - 查看态「关闭」在原生侧是 `variant=primary`；浮层 F5 改为 `highlighted: !confirmation`，现在同为一级按钮（确认态「取消」仍为次要）。
-- 图不可用：查看态两端都在面板内显示原因文本（警示红）。确认态浮层沿用既有失败路径——不打开浮层，状态行给「无法打开接线确认：<原因>」并取消启动；原生侧则打开对话框、显示原因连同「连接图不可用时不能确认接线…」提示并禁用确认。双端一致的事实是「确认不可用」，呈现位置不同（D-203）。
+- 图不可用：查看态两端都在面板内显示原因文本（警示红）。确认态浮层沿用既有失败路径——不打开浮层，状态行给「无法打开接线确认：<原因>」并取消启动；原生侧则打开对话框、显示原因连同「连接图不可用时不能确认接线…」提示并禁用确认。双端一致的事实是「确认不可用」，呈现位置不同（已登记差异）。
 - 原生外框差异：原生对话框有系统窗口外框和「连接说明」窗口标题；浮层是窗口内遮罩面板，用浮层标题呈现同一题目。查看态的窗口标题两端都是「线损测量连接图」。
 
 ### 确认/取消与查看语义
@@ -76,8 +76,8 @@ Esc 关闭浮层并回传「未确认/取消」（确认态回调 `accepted=Fals
 ### 剩余差异与盲区
 
 - 原生窗口外框、窗口标题与浮层标题的差异（本节上文已登记）。
-- 确认态渲染失败的呈现位置不同（D-203），原生对话框随 H11 退役，最终形态不再有该比较对象。
-- 混合入口的原生 `QDialog` 宿主（`quick/wiring_confirmation.py`，把同一份 `WiringConfirmation.qml` 装进 `QDialog`）初始焦点仍在内容根项：该宿主创建内容时根项即 `visible=true`，`onVisibleChanged` 不触发，打开后 Enter 无动作，按一次 Tab 才到「取消」；原生 `ConnectionDialog` 同态焦点在「取消」、Enter 取消。该宿主文件不在本步修改范围，随 H10/H11 退役；本次未改其焦点行为（D-204）。
+- 确认态渲染失败的呈现位置不同（已登记差异），原生对话框随 H11 退役，最终形态不再有该比较对象。
+- 混合入口的原生 `QDialog` 宿主（`quick/wiring_confirmation.py`，把同一份 `WiringConfirmation.qml` 装进 `QDialog`）初始焦点仍在内容根项：该宿主创建内容时根项即 `visible=true`，`onVisibleChanged` 不触发，打开后 Enter 无动作，按一次 Tab 才到「取消」；原生 `ConnectionDialog` 同态焦点在「取消」、Enter 取消。该宿主文件不在本步修改范围，随 H10/H11 退役；本次未改其焦点行为（已登记焦点差异）。
 - 初始焦点：原生 `QPushButton:focus` 的样式表描边在无键盘焦点环时也画，浮层的焦点框只在键盘焦点理由下画；离屏截图不体现该差异，未作逐像素签收。
 - 未覆盖：真实屏幕 DPR ≠ 1、其它窗口尺寸、真实 GPU 渲染、系统级对话框外框、真实窗口激活状态下的键盘焦点；成对截图是单次固定条件采集，未做多轮哈希重复性验证。
 
@@ -86,8 +86,9 @@ Esc 关闭浮层并回传「未确认/取消」（确认态回调 `accepted=Fals
 ```powershell
 & $python -m unittest tests.ui.test_wiring_confirmation -v        # Ran 7, OK
 & $python tools/run_tests.py --layer ui                            # 门禁 176 OK + UI 2,089 OK
-& $python tools/pg05_evidence.py docs/pg05/evidence/F5.json        # evidence OK
 & $python tools/run_tests.py --layer integration --integration-module tests.integration.test_cable_loss_wait_cancellation --integration-module tests.integration.test_independent_configuration_wizard --integration-module tests.integration.test_simulated_run_lifecycle
 ```
 
 最后一条：门禁 176 OK、UI 2,089 OK，`test_cable_loss_wait_cancellation` 3 OK、`test_independent_configuration_wizard` 54 OK（161.962 s）、`test_simulated_run_lifecycle` 9 OK（20.558 s），整体退出码 0。日志见 `test_results/pg05/F5/ui.log`、`integration.log`、`evidence.log`。
+
+F5 的 `pg05_evidence` 规格依赖 H11 已退役的 `quick/wiring_confirmation.py`，不再在当前树复跑；当时输出见 `test_results/pg05/F5/evidence.log`。

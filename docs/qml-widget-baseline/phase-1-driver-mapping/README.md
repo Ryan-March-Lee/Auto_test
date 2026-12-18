@@ -54,7 +54,7 @@
 - [x] 覆盖主要操作与前后导航，提交经既有接口、数据不被页隐藏或重建丢失：查看接线图、加载校准、开始/停止（既有会话/controller 用例）、线损 ↔ 驱动映射 ↔ 功放往返（`driver_mapping-revisited` 与接线层用例）。
 - [x] 特有动效保留同一操作的起点、中间帧、终点三组成对截图，记录触发动作、时长与取帧时刻，并覆盖打断/反向与关闭动效终态：切页 0/110/400 ms、读数淡入 0/90/400 ms、反向重入与关闭动效见「切页与读数动效」。
 - [x] 对照步骤可由其他执行者复现：固定 fixture、源码摘要、截图哈希与命令见下文；本归档的同条件复采 20/28 逐字节相同（独立审查复采 21/28，差异同为状态行运行标识尾段与动效中间帧取样相位），矩形/事实/flag 一致。
-- [x] 按改动范围运行 UI/integration 测试，QML 通过锁定 `qmllint --max-warnings 0` 与发布加载门禁：UI 2,092 项、接线 3 模块（向导 54、主窗口 94、仿真生命周期 9）、全量复跑 27 个接线模块全部 `OK`，门禁含 QML 门禁 3 项。详见执行记录 F7 行。
+- [x] 按改动范围运行 UI/integration 测试，QML 通过锁定 `qmllint --max-warnings 0` 与发布加载门禁：UI 2,092 项、接线 3 模块（向导 54、主窗口 94、仿真生命周期 9）、全量复跑 27 个接线模块全部 `OK`，门禁含 QML 门禁 3 项。采集与门禁数据见本目录归档文件。
 
 ## 验证与复现
 
@@ -64,6 +64,6 @@ $python = ((Get-Content .env | Where-Object { $_ -match '^AUTO_TEST_PYTHON=' } |
 & $python -m unittest tests.ui.test_connection_diagram_model tests.ui.test_connection_dialog tests.ui.test_driver_mapping_page -v
 ```
 
-采集工具报告唯一的 `artifacts/parity/<commit>/<run-id>/` 目录；`geometry.json` 汇总 5 个状态的矩形差、业务事实、读数淡入与切页关键帧、接线查看语义，任一 flag 不成立或矩形超差即非零退出并删除输出。查看语义门禁只对已签收页面（线损、驱动映射）生效；功放页的接线事实仍写入 `geometry.json`（`wiringEqual=false`），其查看/确认残留交 F8（D-217）。本次采集与日志见执行记录 F7 行。
+采集工具报告唯一的 `artifacts/parity/<commit>/<run-id>/` 目录；`geometry.json` 汇总 5 个状态的矩形差、业务事实、读数淡入与切页关键帧、接线查看语义，任一 flag 不成立或矩形超差即非零退出并删除输出。查看语义门禁只对已签收页面（线损、驱动映射）生效；功放页的接线事实仍写入 `geometry.json`（`wiringEqual=false`），其查看/确认残留交 F8。本次采集数据见本目录 `baseline.json`/`geometry.json`/`sha256.json`。
 
 共享改动、复现及三测量页的公共细节见 [测量页对照说明](../phase-1-measurement.md)。

@@ -54,7 +54,7 @@ Fixed durations in old notes are outdated; use the actual evidence logs.
 
 Rules:
 
-- For staged refactors record the changed call path, affected modules (or none), and the named full integration exit. If the same revision already passed the full offline suite, use its integrated coverage once. Keep required negative cases and independent review; verify complete matching gate logs per 公共规则 §六. For PG-05 start with `tools/pg05_ledger.py context <step>` and `docs/pg05/README.md`.
+- For staged refactors record the changed call path, affected modules (or none), and the named full integration exit. If the same revision already passed the full offline suite, use its integrated coverage once. Keep required negative cases and independent review; verify complete matching gate logs per 公共规则 §六.
 - A pure UI task must **not** run the full suite; `tools/run_tests.py --layer ui` is the expected verification.
 - Formal scopes include the repository gates (`tests/test_architecture_dependencies.py`, `test_presentation_boundaries.py`, `test_exception_taxonomy.py`, `test_static_quality_gate.py`, `test_runtime_dependency_contract.py`, `test_qml_release_gate.py`, `test_qt_widget_cleanup.py`) as described above; `--layer ui`/`--layer integration` run all of them before their tests, and `tests/test_test_runner_contract.py` keeps that order. `--focus`/`--review`, hardware, and passthrough runs intentionally do not add them.
 - `tools/run_tests.py --focus`/`--review` reject mixing with explicit `--layer` (including `offline`), `--integration-module`, `--parallel`/`--workers`, hardware configuration/confirmation, or passthrough arguments (CLI exit code 2 before any test runs).

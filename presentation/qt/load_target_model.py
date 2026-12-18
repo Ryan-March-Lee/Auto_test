@@ -2,9 +2,9 @@
 
 本模块只描述页面**已经保存的事实**如何变成界面文案：可加载的来源（键、按钮文案、
 当前已选来源）与来源/tooltip 文本。它不打开对话框、不打开文件选择器、不读文件，
-也不碰应用层；QDialog 宿主与模态选择仍在 :mod:`presentation.qt.load_data_dialog`。
+也不碰应用层；Qt Quick 页面只消费这里的纯数据结果。
 
-Widgets 页面与 Quick 会话共用这里的说法，避免两端各写一套格式。
+Quick 会话与管理页共用这里的说法，避免各写一套格式。
 """
 
 from __future__ import annotations

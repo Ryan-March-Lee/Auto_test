@@ -9,8 +9,7 @@
 :mod:`presentation.qt.theme`，因此测量页与历史可视化页的图看起来是同一套。面板集合
 可以按页面收窄（:data:`DRIVER_MAPPING_PANELS`、:data:`CABLE_LOSS_PANELS`），目标带
 只在调用方明确给出时绘制，最新点标注按可用空间选方向；静态背景缓存加
-``restore_region`` 让单点更新保持在十几毫秒，详见迁移前的
-``presentation/qt/realtime_plot.py`` 模块文档与 :class:`PlotFigure` 各方法注释。
+``restore_region`` 让单点更新保持在十几毫秒，详见 :class:`PlotFigure` 各方法注释。
 """
 
 from __future__ import annotations

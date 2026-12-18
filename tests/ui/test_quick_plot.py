@@ -13,7 +13,6 @@ from PySide6.QtWidgets import QApplication
 from presentation.qt.quick.application_window import load_application_window
 from presentation.qt.quick.plot import QuickPlot, _AggPlot
 from presentation.qt.plot_figure import CABLE_LOSS_PANELS, PlotTargetBand
-from presentation.qt.realtime_plot import RealTimePlotWidget
 from tests.support.qml_test_host import QmlTestHost
 from tests.support.qt_cleanup import destroy_widgets
 from tests.support.quick_controls import click_quick_control, quick_control
@@ -226,34 +225,6 @@ ApplicationWindow {{
         self.assertFalse(chart._timer.isActive())
         chart.flush_pending()
         self.assertEqual(frame.property("source"), current_source)
-
-    def test_qml_and_widgets_share_coordinates_and_reject_invalid_series(self):
-        for panels, record in (
-            (CABLE_LOSS_PANELS, {"series": {
-                "cable1": ([2.4, 3.5], [1.0, 2.0]),
-                "cable2": ([2.4], [float("nan")]),
-            }}),
-            (None, {"sweep_data": {
-                "input_power_dut": [-20, -10], "output_power_dut": [4, 14],
-                "gain": [24, 25], "efficiency": [5, 12], "dc_power": [0.5, 1.2],
-            }}),
-        ):
-            quick = _TestPlotHost(panels=panels)
-            legacy = RealTimePlotWidget(panels=panels)
-            self.addCleanup(destroy_widgets, quick, legacy)
-            quick.show()
-            quick.update_plot(record)
-            quick.flush_pending()
-            legacy.update_plot(record)
-            for actual, expected in zip(quick.figure.axes, legacy.figure.axes, strict=True):
-                self.assertEqual(actual.get_xlim(), expected.get_xlim())
-                self.assertEqual(actual.get_ylim(), expected.get_ylim())
-                self.assertEqual(actual.get_xlabel(), expected.get_xlabel())
-                self.assertEqual(actual.get_ylabel(), expected.get_ylabel())
-                for line, baseline in zip(actual.lines, expected.lines, strict=True):
-                    self.assertEqual(line.get_visible(), baseline.get_visible())
-                    self.assertEqual(list(line.get_xdata()), list(baseline.get_xdata()))
-                    self.assertEqual(list(line.get_ydata()), list(baseline.get_ydata()))
 
     def test_mount_owns_image_provider_and_throttle_timer(self):
         chart = _TestPlotHost(panels=CABLE_LOSS_PANELS)

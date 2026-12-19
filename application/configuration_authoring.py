@@ -73,11 +73,13 @@ from domain.configuration.document import RunConfiguration
 from domain.configuration.mapping import RunResourceMapping
 from domain.configuration.plan import TestPlan
 from domain.configuration.power import (
+    CHANNEL_SETTING_FIELDS,
     DRIVER_GAIN_FIELD,
     DRIVER_MAX_INPUT_POWER_FIELD,
     INPUT_POWER_REFERENCE,
     LEGACY_POWER_SCAN_FIELDS,
     POWER_REFERENCE_REQUIRED_MESSAGE,
+    POWER_SCAN_PLAN_FIELDS,
     SIGNAL_SOURCE_REFERENCE_FIELD,
 )
 from domain.configuration.rules import (
@@ -415,12 +417,14 @@ class ConfigurationAuthoringService:
     def validate_template_document(
         self, document: Mapping[str, Any]
     ) -> ValidationResult:
-        """校验一份**模板副本**的结构与域规则，不编写、不改写、不落盘。
+        """纯内存校验一份**模板副本**的结构、域规则与编辑段 stale 一致性。
 
-        根配置重建只接受一份可解析、且正式段结构完整的模板：本方法只回答“这份模板
-        能不能作为重建来源”，因此
+        根配置重建只接受一份可解析、正式段结构完整且与编辑段一致的模板：本方法只回答
+        “这份模板能不能作为重建来源”，因此
 
-        - 不调用任何编写入口（不 ``author``、不补 ``schema_version``、不改写输入）；
+        - 纯内存比较：不修改输入、不写盘、不调用仓储或任何保存入口；编辑段 stale
+          判据复用 :meth:`stale_formal_sections`，可用 :meth:`author_document` 构造
+          预期派生段，但不调用 ``author`` 或 ``save``；
         - 不执行硬件连接校验（模板不是现场装配，不能拿真机冲突拒绝重建）；
         - 不复制版本集合：根与 ``test_plan`` / ``run_mapping`` 的 ``schema_version``
           必须同为 :data:`OFFICIAL_SCHEMA_VERSION`，比较只引用这一既有常量；调用方的
@@ -432,12 +436,19 @@ class ConfigurationAuthoringService:
         齐备后先核对版本一致性：根或任一正式段的版本缺失、为 1.1/未知/更高版本、或三者
         不同值时，在解析与域校验之前失败关闭，只在 ``schema_version`` /
         ``test_plan.schema_version`` / ``run_mapping.schema_version`` 上返回
-        ``configuration.template`` 问题，模板不进入 ``author`` 或写盘。版本一致且为当前
-        版本时调用 ``validate_test_plan`` 与
+        ``configuration.template`` 问题，模板不进入 ``author_document`` 或写盘。版本
+        一致且为当前版本时调用 ``validate_test_plan`` 与
         ``validate_run_configuration(require_runnable=False)``，问题码统一为
         ``configuration.template``；``require_runnable=False`` 保证“尚未排序的空计划”
         这类可保存状态不被模板校验误拦。两处校验对同一字段会给出同一问题，投影后按
         ``(path, code, message, severity)`` 去重，用户不会看到重复行。
+
+        域校验没有问题时，只有 :func:`has_editing_section` 为真的当前版本模板才执行
+        stale 检查（纯正式模板不会被当作编辑文档）；检查沿用与读取边界相同的
+        authoring 派生键投影，stale 问题映射为 ``configuration.template``，``path``
+        保留为对应的 ``test_plan`` / ``run_mapping`` 段。authoring 对域上有效但编辑段
+        自身无法重写的模板抛出的 :class:`ConfigurationAuthoringError` 也投影成该路径
+        的 ``configuration.template`` 问题，不放宽现有结构/版本/域门禁。
         """
         issues: list[ValidationIssue] = []
         if not isinstance(document, Mapping):
@@ -517,6 +528,29 @@ class ConfigurationAuthoringService:
                 continue
             seen.add(key)
             issues.append(issue)
+        if not issues and has_editing_section(document):
+            try:
+                stale_issues = self.stale_formal_sections(
+                    ConfigurationEditingDocument.from_mapping(document)
+                )
+            except ConfigurationAuthoringError as failure:
+                issues.append(
+                    ValidationIssue(
+                        path=failure.path or "configuration",
+                        code=_CODE_TEMPLATE,
+                        message=str(failure),
+                    )
+                )
+            else:
+                for stale in stale_issues:
+                    issues.append(
+                        ValidationIssue(
+                            path=stale.path,
+                            code=_CODE_TEMPLATE,
+                            message=stale.message,
+                            severity=stale.severity,
+                        )
+                    )
         return ValidationResult(issues=tuple(issues))
 
     def stale_formal_sections(
@@ -525,9 +559,10 @@ class ConfigurationAuthoringService:
         """当前版本编辑文档的正式段是否与“用编辑段重新编写”的结果不一致。
 
         配置文件同时保存编辑段与派生段；若手改文件或写入中断，页面上的顺序与运行时的
-        顺序会分叉。这里只比较语义数据（键序/缩进不参与），并忽略运行元数据
-        ``run_id`` / ``run_datetime`` / ``operator``。1.0/1.1 文档不参与该比对：1.0 只读，
-        1.1 在保存时才重写为当前版本。
+        顺序会分叉。这里只比较 authoring 由编辑段派生的白名单语义键（见
+        :func:`_normalized_section`）：非派生保留字段、运行元数据与未知字段不参与，
+        键序/缩进不参与；缺失与显式 ``None`` 保持可区分。1.0/1.1 文档不参与该比对：
+        1.0 只读，1.1 在保存时才重写为当前版本。输入文档不会被修改。
         """
         values = document.to_mapping()
         if values.get("schema_version") != OFFICIAL_SCHEMA_VERSION:
@@ -838,47 +873,203 @@ def _strip_legacy_editing_fields(document: dict[str, Any]) -> None:
             block.pop("power_supply_count", None)
 
 
-def _normalized_section(value: Any, section: str) -> Any:
-    """stale 比对用的语义规范化。
+_INSTRUMENT_ENTRY_FIELDS = (
+    "label",
+    "model",
+    "full_code",
+    "device_key",
+    "visa_address",
+)
 
-    - ``run_mapping`` 忽略运行元数据 ``run_id`` / ``run_datetime`` / ``operator``；
-    - ``channel_settings`` 是无序集合（§6.1），比较前按路由排序；
-    - 上电顺序与列表顺序其余部分照常比较，``2`` 与 ``2.0`` 按数值相等。
+
+def _project_mapping_fields(value: Any, projectors: Mapping[str, Any]) -> Any:
+    """按显式白名单投影映射，不补造缺失键、不保留未知键。
+
+    ``projectors`` 的值是 ``None``（深拷贝原值）或针对该键的投影函数。非映射原样
+    深拷贝，避免把畸形结构悄悄规范成空映射；映射只复制真实存在的键，因此“缺失”与
+    “显式 ``None``”保持可区分。
     """
-    data = copy.deepcopy(dict(value)) if isinstance(value, Mapping) else value
-    if not isinstance(data, dict):
-        return data
-    if section == "run_mapping":
-        for key in ("run_id", "run_datetime", "operator"):
-            data.pop(key, None)
-        return data
+    if not isinstance(value, Mapping):
+        return copy.deepcopy(value)
+    projected: dict[str, Any] = {}
+    for key, projector in projectors.items():
+        if key not in value:
+            continue
+        item = value[key]
+        projected[key] = copy.deepcopy(item) if projector is None else projector(item)
+    return projected
+
+
+def _project_route(value: Any) -> Any:
+    return _project_mapping_fields(value, {"supply_id": None, "channel": None})
+
+
+def _project_drain_channel(value: Any) -> Any:
+    if isinstance(value, list):
+        return [
+            _project_route(item) if isinstance(item, Mapping) else copy.deepcopy(item)
+            for item in value
+        ]
+    return _project_route(value)
+
+
+def _project_power_scan_plans(value: Any) -> Any:
+    if not isinstance(value, list):
+        return copy.deepcopy(value)
+    plan_fields = {field: None for field in POWER_SCAN_PLAN_FIELDS}
+    return [
+        _project_mapping_fields(item, plan_fields)
+        if isinstance(item, Mapping)
+        else copy.deepcopy(item)
+        for item in value
+    ]
+
+
+def _channel_setting_route_key(item: Any) -> tuple[str, str]:
+    if not isinstance(item, Mapping):
+        return ("", "")
+    return (str(item.get("supply_id")), str(item.get("channel")))
+
+
+def _project_channel_settings(value: Any) -> Any:
+    if not isinstance(value, list):
+        return copy.deepcopy(value)
+    setting_fields = {field: None for field in sorted(CHANNEL_SETTING_FIELDS)}
+    projected = [
+        _project_mapping_fields(item, setting_fields)
+        if isinstance(item, Mapping)
+        else copy.deepcopy(item)
+        for item in value
+    ]
+    return sorted(projected, key=_channel_setting_route_key)
+
+
+def _project_power_sequence(value: Any) -> Any:
+    if not isinstance(value, list):
+        return copy.deepcopy(value)
+    return [
+        _project_route(item) if isinstance(item, Mapping) else copy.deepcopy(item)
+        for item in value
+    ]
+
+
+def _project_power_plan(value: Any) -> Any:
+    return _project_mapping_fields(
+        value,
+        {
+            "power_sequence": _project_power_sequence,
+            "inter_channel_delay_s": None,
+        },
+    )
+
+
+def _project_instrument_entry(value: Any) -> Any:
+    return _project_mapping_fields(
+        value, {field: None for field in _INSTRUMENT_ENTRY_FIELDS}
+    )
+
+
+def _project_power_supplies(value: Any) -> Any:
+    if not isinstance(value, Mapping):
+        return copy.deepcopy(value)
+    return {
+        supply_id: _project_instrument_entry(entry)
+        for supply_id, entry in value.items()
+    }
+
+
+def _project_instruments(value: Any) -> Any:
+    return _project_mapping_fields(
+        value,
+        {
+            "signal_generator": _project_instrument_entry,
+            "spectrum_analyzer": _project_instrument_entry,
+            "power_supplies": _project_power_supplies,
+        },
+    )
+
+
+def _project_test_plan(value: Any) -> Any:
+    return _project_mapping_fields(
+        value,
+        {
+            "frequencies": lambda item: _project_mapping_fields(
+                item, {"values": None}
+            ),
+            "signal_source": lambda item: _project_mapping_fields(
+                item,
+                {
+                    "power_scan_plans": _project_power_scan_plans,
+                    "unit": None,
+                },
+            ),
+            "compression_point": lambda item: _project_mapping_fields(
+                item, {"type": None}
+            ),
+            "attenuator": lambda item: _project_mapping_fields(
+                item, {"value": None, "unit": None}
+            ),
+            "dut": lambda item: _project_mapping_fields(
+                item,
+                {
+                    "max_input_power": None,
+                    "drain_channel": _project_drain_channel,
+                    "channel_settings": _project_channel_settings,
+                },
+            ),
+            "driver_mode": lambda item: _project_mapping_fields(
+                item,
+                {
+                    "enabled": None,
+                    "channel_settings": _project_channel_settings,
+                },
+            ),
+        },
+    )
+
+
+def _project_run_mapping(value: Any) -> Any:
+    return _project_mapping_fields(
+        value,
+        {
+            "instruments": _project_instruments,
+            "driver_mode": lambda item: _project_mapping_fields(
+                item,
+                {
+                    "enabled": None,
+                    "power_plan": _project_power_plan,
+                },
+            ),
+            "dut_power_plan": _project_power_plan,
+        },
+    )
+
+
+def _normalized_section(value: Any, section: str) -> Any:
+    """stale 比对用的 authoring 派生键白名单投影。
+
+    - ``test_plan`` 只比较 ``frequencies.values``、``signal_source.power_scan_plans``
+      与 ``signal_source.unit``、``compression_point.type``、``attenuator.value``/
+      ``unit``、``dut.max_input_power``/``drain_channel``/``channel_settings``、
+      ``driver_mode.enabled``/``channel_settings``；
+    - ``run_mapping`` 只比较已知 ``instruments``（``signal_generator``/
+      ``spectrum_analyzer``/``power_supplies`` 集合）、``driver_mode.enabled``/
+      ``power_plan`` 与 ``dut_power_plan``；
+    - 不比较 ``template``、``plan_id``、``frequencies.unit``、``notes``、
+      ``run_id``/``run_datetime``/``operator``、``other_parameters`` 以及任何未知
+      字段（包括已知映射结构内的未知键）；authoring 元数据
+      ``signal_source.power_reference``、``driver_mode.estimated_gain_db``、
+      ``driver_mode.max_input_power`` 沿用忽略语义；
+    - ``channel_settings`` 按物理路由排序后比较（集合语义），其余列表顺序保持；
+      每个已知映射按键白名单投影而不是整字典比较，只保留文档实际存在的键（缺失与
+      显式 ``None`` 保持可区分）；值深拷贝后按 Python 数值相等语义比较（``2`` 与
+      ``2.0`` 相等），不做字符串化。
+    """
     if section == "test_plan":
-        # 新功率语义标记、驱动增益与驱放最大输入是“保存时写入的派生元数据”：
-        # 旧 1.1 文档没有它们，重新编写时会被补上，不能因此把一份完好旧配置判成
-        # “正式段被手改”。
-        source = data.get("signal_source")
-        if isinstance(source, dict):
-            source.pop(SIGNAL_SOURCE_REFERENCE_FIELD, None)
-        driver = data.get("driver_mode")
-        if isinstance(driver, dict):
-            driver.pop(DRIVER_GAIN_FIELD, None)
-            driver.pop(DRIVER_MAX_INPUT_POWER_FIELD, None)
-        for block, key in (
-            (data.get("dut"), "channel_settings"),
-            (data.get("driver_mode"), "channel_settings"),
-        ):
-            if not isinstance(block, dict):
-                continue
-            settings = block.get(key)
-            if isinstance(settings, list):
-                block[key] = sorted(
-                    (item for item in settings),
-                    key=lambda item: (
-                        str(item.get("supply_id")) if isinstance(item, Mapping) else "",
-                        str(item.get("channel")) if isinstance(item, Mapping) else "",
-                    ),
-                )
-    return data
+        return _project_test_plan(value)
+    if section == "run_mapping":
+        return _project_run_mapping(value)
+    return copy.deepcopy(value)
 
 
 def _scan_plan_documents(value: Any) -> Any:

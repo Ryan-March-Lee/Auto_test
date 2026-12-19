@@ -1145,6 +1145,324 @@ class ConfigurationAuthoringServiceTests(unittest.TestCase):
         )
 
 
+class StaleFormalSectionProjectionTests(unittest.TestCase):
+    """S3.1：stale 比较只投影 authoring 由编辑段派生的白名单键。"""
+
+    def setUp(self):
+        self.service = ConfigurationAuthoringService()
+        self.document = author_official_configuration(_flat_config())
+
+    def _stale(self, document):
+        return self.service.stale_formal_sections(
+            ConfigurationEditingDocument.from_mapping(document)
+        )
+
+    def test_non_derived_and_authoring_metadata_fields_are_ignored(self):
+        document = copy.deepcopy(self.document)
+        document["test_plan"]["template"] = True
+        document["test_plan"]["plan_id"] = "site-plan"
+        document["test_plan"]["frequencies"]["unit"] = "MHz"
+        document["test_plan"]["other_parameters"] = {
+            "settle_delay_s": 0,
+            "site": {"enabled": True},
+        }
+        document["test_plan"]["driver_mode"]["estimated_gain_db"] = 20.5
+        document["test_plan"]["driver_mode"]["max_input_power"] = 10.0
+        document["other_parameters"] = {"settle_delay_s": 0, "site": "editing"}
+        document["run_mapping"]["template"] = True
+        document["run_mapping"]["notes"] = "现场备注"
+        document["run_mapping"]["run_id"] = "run-1"
+        document["run_mapping"]["run_datetime"] = "2026-12-19T10:00:00"
+        document["run_mapping"]["operator"] = "tester"
+        before = copy.deepcopy(document)
+
+        self.assertEqual(self._stale(document), ())
+        self.assertEqual(document, before)
+
+    def test_unknown_fields_outside_and_inside_known_structures_are_ignored(self):
+        document = copy.deepcopy(self.document)
+        document["unknown_top_level"] = {"kept": True}
+        plan = document["test_plan"]
+        plan["unknown_segment"] = {"kept": True}
+        plan["frequencies"]["unknown_field"] = "kept"
+        plan["signal_source"]["unknown_field"] = "kept"
+        plan["signal_source"]["power_scan_plans"][0]["unknown_field"] = "kept"
+        plan["compression_point"]["unknown_field"] = "kept"
+        plan["attenuator"]["unknown_field"] = "kept"
+        plan["dut"]["unknown_field"] = "kept"
+        plan["dut"]["drain_channel"]["unknown_field"] = "kept"
+        plan["dut"]["channel_settings"][0]["unknown_field"] = "kept"
+        plan["driver_mode"]["unknown_field"] = "kept"
+        mapping = document["run_mapping"]
+        mapping["unknown_segment"] = {"kept": True}
+        mapping["instruments"]["unknown_instrument"] = {"model": "X"}
+        mapping["instruments"]["signal_generator"]["unknown_field"] = "kept"
+        mapping["instruments"]["spectrum_analyzer"]["unknown_field"] = "kept"
+        mapping["instruments"]["power_supplies"]["DP8B1519"]["unknown_field"] = (
+            "kept"
+        )
+        mapping["driver_mode"]["unknown_field"] = "kept"
+        mapping["driver_mode"]["power_plan"]["unknown_field"] = "kept"
+        mapping["dut_power_plan"]["unknown_field"] = "kept"
+        mapping["dut_power_plan"]["power_sequence"][0]["unknown_field"] = "kept"
+        before = copy.deepcopy(document)
+
+        self.assertEqual(self._stale(document), ())
+        self.assertEqual(document, before)
+
+    def test_derived_field_changes_are_reported_at_their_section_path(self):
+        def set_field(section, path, value):
+            def mutate(document):
+                target = document[section]
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+
+            return mutate
+
+        def change_dut_setting(document):
+            document["test_plan"]["dut"]["channel_settings"][0]["voltage"] = 9.9
+
+        driver_setting = {
+            "supply_id": "DP8B1519",
+            "channel": "CH1",
+            "voltage": 2.8,
+            "current": 0.1,
+            "voltage_protection": None,
+            "current_protection": None,
+            "unit_voltage": "V",
+            "unit_current": "A",
+        }
+        cases = (
+            (
+                "frequencies.values",
+                "test_plan",
+                set_field("test_plan", ("frequencies", "values"), [9.9]),
+            ),
+            (
+                "signal_source.power_scan_plans",
+                "test_plan",
+                set_field(
+                    "test_plan",
+                    ("signal_source", "power_scan_plans"),
+                    [
+                        {
+                            "start_power": -9.0,
+                            "step": 1.0,
+                            "stop_power": 0.0,
+                        }
+                    ],
+                ),
+            ),
+            (
+                "signal_source.unit",
+                "test_plan",
+                set_field("test_plan", ("signal_source", "unit"), "dB"),
+            ),
+            (
+                "compression_point.type",
+                "test_plan",
+                set_field("test_plan", ("compression_point", "type"), "3dB"),
+            ),
+            (
+                "attenuator.value",
+                "test_plan",
+                set_field("test_plan", ("attenuator", "value"), 40.0),
+            ),
+            (
+                "attenuator.unit",
+                "test_plan",
+                set_field("test_plan", ("attenuator", "unit"), "dBm"),
+            ),
+            (
+                "dut.max_input_power",
+                "test_plan",
+                set_field("test_plan", ("dut", "max_input_power"), 20.0),
+            ),
+            (
+                "dut.drain_channel",
+                "test_plan",
+                set_field(
+                    "test_plan",
+                    ("dut", "drain_channel"),
+                    {"supply_id": "DP8B1519", "channel": "CH1"},
+                ),
+            ),
+            (
+                "dut.channel_settings",
+                "test_plan",
+                change_dut_setting,
+            ),
+            (
+                "driver_mode.enabled",
+                "test_plan",
+                set_field("test_plan", ("driver_mode", "enabled"), True),
+            ),
+            (
+                "driver_mode.channel_settings",
+                "test_plan",
+                set_field(
+                    "test_plan", ("driver_mode", "channel_settings"), [driver_setting]
+                ),
+            ),
+            (
+                "run_mapping.instruments.signal_generator",
+                "run_mapping",
+                set_field(
+                    "run_mapping",
+                    ("instruments", "signal_generator", "visa_address"),
+                    "sim::other",
+                ),
+            ),
+            (
+                "run_mapping.instruments.spectrum_analyzer",
+                "run_mapping",
+                set_field(
+                    "run_mapping",
+                    ("instruments", "spectrum_analyzer", "label"),
+                    "SA-other",
+                ),
+            ),
+            (
+                "run_mapping.instruments.power_supplies",
+                "run_mapping",
+                set_field(
+                    "run_mapping",
+                    ("instruments", "power_supplies", "DP8B1519", "label"),
+                    "DP8B1519-other",
+                ),
+            ),
+            (
+                "run_mapping.driver_mode.enabled",
+                "run_mapping",
+                set_field("run_mapping", ("driver_mode", "enabled"), True),
+            ),
+            (
+                "run_mapping.driver_mode.power_plan",
+                "run_mapping",
+                set_field(
+                    "run_mapping",
+                    ("driver_mode", "power_plan"),
+                    {"power_sequence": [], "inter_channel_delay_s": 1.0},
+                ),
+            ),
+            (
+                "run_mapping.dut_power_plan",
+                "run_mapping",
+                set_field(
+                    "run_mapping",
+                    ("dut_power_plan", "inter_channel_delay_s"),
+                    3.0,
+                ),
+            ),
+        )
+        for label, expected_path, mutate in cases:
+            with self.subTest(field=label):
+                document = copy.deepcopy(self.document)
+                mutate(document)
+                issues = self._stale(document)
+                self.assertEqual(
+                    [(issue.path, issue.code) for issue in issues],
+                    [(expected_path, "configuration.stale_formal_sections")],
+                )
+
+    def test_channel_settings_are_sorted_by_route_but_values_still_matter(self):
+        document = copy.deepcopy(self.document)
+        dut_settings = document["test_plan"]["dut"]["channel_settings"]
+        self.assertEqual(len(dut_settings), 2)
+        dut_settings.reverse()
+        self.assertEqual(self._stale(document), ())
+
+        document["test_plan"]["dut"]["channel_settings"][0]["voltage"] = 99.0
+        issues = self._stale(document)
+        self.assertEqual(
+            [(issue.path, issue.code) for issue in issues],
+            [("test_plan", "configuration.stale_formal_sections")],
+        )
+
+    def test_numeric_equality_is_preserved_without_stringifying_values(self):
+        document = copy.deepcopy(self.document)
+        document["test_plan"]["dut"]["max_input_power"] = 30
+        self.assertEqual(self._stale(document), ())
+
+        document["test_plan"]["dut"]["max_input_power"] = "30.0"
+        issues = self._stale(document)
+        self.assertEqual(
+            [(issue.path, issue.code) for issue in issues],
+            [("test_plan", "configuration.stale_formal_sections")],
+        )
+
+    def test_missing_derived_field_is_not_treated_as_explicit_none(self):
+        flat = _flat_config()
+        flat["dut_config"]["max_input_power"] = None
+        document = author_official_configuration(flat)
+        self.assertEqual(self._stale(document), ())
+        self.assertIsNone(document["test_plan"]["dut"]["max_input_power"])
+
+        document["test_plan"]["dut"].pop("max_input_power")
+        issues = self._stale(document)
+        self.assertEqual(
+            [(issue.path, issue.code) for issue in issues],
+            [("test_plan", "configuration.stale_formal_sections")],
+        )
+
+    def test_single_variable_a_b_a_control(self):
+        retained = copy.deepcopy(self.document)
+        retained["unknown_top"] = {"kept": True}
+        retained["test_plan"]["plan_id"] = "site-plan"
+        retained["test_plan"]["frequencies"]["unit"] = "MHz"
+        retained["test_plan"]["other_parameters"] = {"settle_delay_s": 0}
+        retained["run_mapping"]["notes"] = "现场备注"
+
+        self.assertEqual(self._stale(retained), ())
+
+        stale = copy.deepcopy(retained)
+        stale["test_frequencies"] = [5.0]
+        issues = self._stale(stale)
+        self.assertEqual(
+            [(issue.path, issue.code) for issue in issues],
+            [("test_plan", "configuration.stale_formal_sections")],
+        )
+
+        restored = copy.deepcopy(retained)
+        self.assertEqual(self._stale(restored), ())
+
+    def test_synthetic_1_2_migration_retained_fields_stay_current(self):
+        document = copy.deepcopy(self.document)
+        self.assertEqual(
+            [
+                document["schema_version"],
+                document["test_plan"]["schema_version"],
+                document["run_mapping"]["schema_version"],
+            ],
+            ["1.2", "1.2", "1.2"],
+        )
+        document["retained_root"] = {"template": "site"}
+        document["test_plan"]["template"] = True
+        document["test_plan"]["plan_id"] = "site-plan"
+        document["test_plan"]["frequencies"]["unit"] = "MHz"
+        document["test_plan"]["other_parameters"] = {
+            "settle_delay_s": 0,
+            "site": "lab",
+        }
+        document["test_plan"]["signal_source"]["retained"] = True
+        document["test_plan"]["dut"]["retained"] = True
+        document["run_mapping"]["template"] = True
+        document["run_mapping"]["notes"] = "现场备注"
+        document["run_mapping"]["run_id"] = "run-1"
+        document["run_mapping"]["run_datetime"] = "2026-12-19T10:00:00"
+        document["run_mapping"]["operator"] = "tester"
+        document["run_mapping"]["instruments"]["signal_generator"]["retained"] = True
+        document["run_mapping"]["instruments"]["power_supplies"]["DP8B1519"][
+            "retained"
+        ] = True
+        document["run_mapping"]["retained_unknown"] = {"kept": True}
+        before = copy.deepcopy(document)
+
+        self.assertEqual(self._stale(document), ())
+        self.assertEqual(document, before)
+
+
 class ConfigurationVersionClassificationTests(unittest.TestCase):
     """S1.3 版本分类唯一入口与无版本失败关闭契约。"""
 

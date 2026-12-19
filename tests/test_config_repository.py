@@ -7,7 +7,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from application.configuration_authoring import ConfigurationAuthoringService
+from application.configuration_authoring import (
+    ConfigurationAuthoringService,
+    EDITING_SECTION_FIELDS,
+)
 from application.ports.gui_data_service import ConfigurationBackupError
 from infrastructure.config.json_config_repository import (
     ConfigurationRepository,
@@ -380,13 +383,26 @@ class CombinedConfigurationRootVersionTests(unittest.TestCase):
 
 
 class TemplateDocumentValidationTests(unittest.TestCase):
-    """模板副本校验：只报告结构与域问题，不编写、不改写、不落盘（S1.4 委托入口）。"""
+    """模板副本校验：结构/版本/解析/域规则 + 含编辑段模板的只读 stale 比对（S1.4 委托入口，S3.1 契约）。"""
 
     def setUp(self):
         self.service = ConfigurationAuthoringService()
 
+    def _validate_template_read_only(self, template):
+        before = copy.deepcopy(template)
+        with patch.object(
+            JsonConfigurationRepository, "save_document"
+        ) as save_document, patch(
+            "infrastructure.config.json_config_repository.write_json_atomic"
+        ) as write_json_atomic:
+            result = self.service.validate_template_document(template)
+        save_document.assert_not_called()
+        write_json_atomic.assert_not_called()
+        self.assertEqual(template, before, "模板校验不得改写输入文档")
+        return result
+
     def test_current_template_has_no_issues(self):
-        result = self.service.validate_template_document(complete_combined_config())
+        result = self._validate_template_read_only(complete_combined_config())
 
         self.assertEqual(result.issues, ())
 
@@ -502,6 +518,96 @@ class TemplateDocumentValidationTests(unittest.TestCase):
         self.assertEqual(len(plan_issues), 1, [issue.path for issue in result.issues])
         self.assertEqual(plan_issues[0].code, "configuration.template")
         self.assertIn("段无法解析", plan_issues[0].message)
+
+    def test_stale_formal_frequencies_conflict_is_rejected_as_template_issue(self):
+        template = complete_combined_config()
+        template["test_plan"]["frequencies"]["values"] = [9.9]
+
+        result = self._validate_template_read_only(template)
+
+        self.assertFalse(result.valid)
+        self.assertEqual(
+            [(issue.path, issue.code, issue.severity) for issue in result.issues],
+            [("test_plan", "configuration.template", "error")],
+        )
+        self.assertIn("正式段", result.issues[0].message)
+
+    def test_stale_editing_channel_settings_conflict_is_rejected_as_template_issue(self):
+        template = complete_combined_config()
+        template["instruments"]["power_supplies"]["DP8B1519"]["channels"]["CH1"][
+            "voltage"
+        ]["value"] = 9.9
+
+        result = self._validate_template_read_only(template)
+
+        self.assertFalse(result.valid)
+        self.assertEqual(
+            [(issue.path, issue.code) for issue in result.issues],
+            [("test_plan", "configuration.template")],
+        )
+
+    def test_stale_editing_instrument_address_is_reported_at_run_mapping(self):
+        template = complete_combined_config()
+        template["instruments"]["signal_generator"]["address"] = "sim::other"
+
+        result = self._validate_template_read_only(template)
+
+        self.assertFalse(result.valid)
+        self.assertEqual(
+            [(issue.path, issue.code) for issue in result.issues],
+            [("run_mapping", "configuration.template")],
+        )
+
+    def test_pure_formal_template_without_editing_section_skips_stale_check(self):
+        template = complete_combined_config()
+        for field in EDITING_SECTION_FIELDS:
+            template.pop(field, None)
+        self.assertTrue(EDITING_SECTION_FIELDS.isdisjoint(template))
+        template["test_plan"]["frequencies"]["values"] = [9.9]
+
+        result = self._validate_template_read_only(template)
+
+        self.assertEqual(result.issues, ())
+
+    def test_non_derived_and_unknown_fields_do_not_make_template_stale(self):
+        template = complete_combined_config()
+        template["retained_top"] = {"version": "site"}
+        template["test_plan"]["plan_id"] = "site-plan"
+        template["test_plan"]["other_parameters"] = {
+            "settle_delay_s": 0,
+            "site": {"enabled": True},
+        }
+        template["test_plan"]["retained_unknown"] = True
+        template["test_plan"]["signal_source"]["retained_unknown"] = "kept"
+        template["test_plan"]["dut"]["retained_unknown"] = "kept"
+        template["run_mapping"]["notes"] = "现场备注"
+        template["run_mapping"]["run_id"] = "run-1"
+        template["run_mapping"]["run_datetime"] = "2026-12-19T10:00:00"
+        template["run_mapping"]["operator"] = "tester"
+        template["run_mapping"]["instruments"]["signal_generator"]["retained"] = True
+        template["run_mapping"]["instruments"]["power_supplies"]["DP8B1519"][
+            "retained"
+        ] = True
+        template["run_mapping"]["retained_unknown"] = {"kept": True}
+
+        result = self._validate_template_read_only(template)
+
+        self.assertEqual(result.issues, ())
+
+    def test_unrewritable_editing_section_is_projected_as_template_issue(self):
+        template = complete_combined_config()
+        template["signal_source"].update(
+            {"start_power": -10.0, "stop_power": 0.0, "step": 1.0}
+        )
+
+        result = self._validate_template_read_only(template)
+
+        self.assertFalse(result.valid)
+        self.assertEqual(
+            [(issue.path, issue.code) for issue in result.issues],
+            [("signal_source", "configuration.template")],
+        )
+        self.assertIn("power_scan_plans", result.issues[0].message)
 
 
 if __name__ == "__main__":

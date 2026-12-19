@@ -28,7 +28,8 @@ from application.configuration_draft import (
     DeviceBindingDraft,
     DeviceBindingsDraft,
 )
-from domain.configuration.models import validate_run_configuration, validate_test_plan
+from domain.configuration.validation_document import validate_run_configuration
+from domain.configuration.validation_plan import validate_test_plan
 
 ROOT = Path(__file__).resolve().parents[1]
 GOLDEN_FIXTURE = (

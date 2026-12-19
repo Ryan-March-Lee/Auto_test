@@ -20,9 +20,9 @@ from domain.configuration.models import (
     RunConfiguration,
     RunResourceMapping,
     TestPlan,
-    validate_run_configuration,
-    validate_run_mapping,
 )
+from domain.configuration.validation_document import validate_run_configuration
+from domain.configuration.validation_mapping import validate_run_mapping
 from domain.models import RunContext
 
 

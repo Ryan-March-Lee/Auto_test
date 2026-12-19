@@ -1245,7 +1245,7 @@ class GuiRuntimePreparationTests(unittest.TestCase):
             path.write_text(json.dumps(config), encoding="utf-8")
 
             from application.configuration_service import load_for_run
-            from domain.configuration.models import validate_cable_loss_configuration
+            from domain.configuration.validation_document import validate_cable_loss_configuration
             from infrastructure.config.json_config_repository import (
                 JsonConfigurationRepository,
             )
@@ -1376,8 +1376,8 @@ class MockConfigurationRepository:
             RunConfiguration,
             RunResourceMapping,
             TestPlan,
-            validate_run_configuration,
         )
+        from domain.configuration.validation_document import validate_run_configuration
 
         self.loaded_paths.append((path, mapping_path))
         configuration = RunConfiguration(TestPlan(), RunResourceMapping())

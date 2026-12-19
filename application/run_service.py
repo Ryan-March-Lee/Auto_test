@@ -28,10 +28,12 @@ from domain.configuration.models import (
     RunConfiguration,
     RunResourceMapping,
     TestPlan,
+)
+from domain.configuration.types import ConfigValidationResult
+from domain.configuration.validation_document import (
     require_current_schema_version,
     validate_run_configuration,
 )
-from domain.configuration.types import ConfigValidationResult
 from domain.run.models import (
     HARDWARE_CONFIG_INPUT_PATH,
     STAGE_CABLE_LOSS,

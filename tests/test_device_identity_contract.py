@@ -45,6 +45,7 @@ ROOT_MODULES = ("launcher.py", "release_manifest.py", "collect_baseline.py")
 SERIAL_HISTORY_BOUNDARY_MODULES = frozenset(
     {
         "domain/configuration/models.py",
+        "domain/configuration/validation_mapping.py",
         "domain/models.py",
         "infrastructure/persistence/instrument_registry.py",
         "application/device_binding.py",

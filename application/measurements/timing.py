@@ -21,8 +21,8 @@ from typing import Any
 from domain.configuration.models import (
     MAX_SETTLE_DELAY_S,
     SETTLE_DELAY_KEY,
-    validate_settle_delay_seconds,
 )
+from domain.configuration.validation_common import validate_settle_delay_seconds
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:

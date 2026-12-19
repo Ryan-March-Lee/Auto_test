@@ -54,9 +54,9 @@ from domain.configuration.models import (
     RunConfiguration,
     RunResourceMapping,
     TestPlan,
-    validate_run_configuration,
 )
 from domain.configuration.types import ConfigIssue, ConfigValidationResult
+from domain.configuration.validation_document import validate_run_configuration
 from infrastructure.config.json_io import load_json_object
 from infrastructure.filesystem.atomic_json import write_json_atomic
 

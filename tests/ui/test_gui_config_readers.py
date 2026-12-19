@@ -818,8 +818,8 @@ class CoordinatorConfigSaveTests(unittest.TestCase):
             RunConfiguration,
             RunResourceMapping,
             TestPlan,
-            validate_run_configuration,
         )
+        from domain.configuration.validation_document import validate_run_configuration
 
         configuration = RunConfiguration(
             TestPlan.from_dict(written["test_plan"]),

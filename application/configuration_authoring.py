@@ -83,14 +83,14 @@ from domain.configuration.models import (
     SIGNAL_SOURCE_REFERENCE_FIELD,
     SUPPORTED_SCHEMA_VERSION,
     TestPlan,
-    validate_run_configuration,
-    validate_test_plan,
 )
 from domain.configuration.rules import (
     validate_hardware_connections,
     validate_power_plan,
 )
 from domain.configuration.types import ConfigIssue
+from domain.configuration.validation_document import validate_run_configuration
+from domain.configuration.validation_plan import validate_test_plan
 
 __all__ = [
     "ConfigurationAuthoringError",

@@ -15,6 +15,8 @@
 | D-07 | S1.4 | save 成功后 `commit_draft` 未捕获 `ConfigBackfillError`，可能抛出并造成“已写盘/提示失败”歧义 | 缺陷修复 | 中 | 否 | closed | 精确捕获、告警“已写入但页面回填失败”、返回 False、保留原只读现场；注入失败对照通过 | S1.4 / `presentation/qt/configuration_editing.py` | `fix1/targeted/20261219T074237Z-d02ee43b0406`、`review-r3/` |
 | D-08 | S1.4 | 模板校验接受根 1.2+正式段 1.1 混合版本，写盘后重读失败 | 缺陷修复 | 高 | 是（已解除） | closed | 模板根/`test_plan`/`run_mapping` 版本必须同为 `OFFICIAL_SCHEMA_VERSION`；混合/缺失/更高版本拒绝；端到端负例通过 | S1.4 / `application/configuration_authoring.py` | `fix2/targeted/20261219T085303Z-d947db1b4671`、`review-r3/probe_f6_f4.json` |
 | D-09 | S1.4 | 同秒同名备份被静默覆盖，威胁“保留全部代际” | 缺陷修复 | 中 | 否 | closed | 目标备份已存在时写前抛 `ConfigurationBackupError`，不覆盖既有副本/不写回；正常备份格式不变；冲突/秒级重试用例通过 | S1.4 / `infrastructure/config/json_config_repository.py` | `fix2/targeted/20261219T085303Z-d947db1b4671`、`review-r3/probe_f6_f4.json` |
+| D-10 | S2.1 | 计划 S2.1 符号清单未列出 `_version_tuple`（仅列 `_validate_version` 等）；该方法实际由 `_validate_version` 唯一消费，随其同模块迁入 `validation_common.py` | 计划冲突 | 低 | 否 | closed | 主控核证为同模块纯搬移，AST 与函数签名等价，唯一消费者 `_validate_version` 保持等价；无需后续行动 | S2.1 / `domain/configuration/validation_common.py` | `artifacts/pg06/S2.1/implementation/ast-symbol-map.json`；`artifacts/pg06/S2.1/review/independent_review_check.log` |
+| D-11 | S2.1 | 计划 S2.1 引用 `tests/ui/test_gui_config_readers.py:747-752` 的内联导入，实际位置为 817-822（此前行号漂移）；改动已按符号定位完成，仅迁移 `validate_run_configuration`，模型类导入留待 S2.2 | 文档 | 低 | 否 | closed | 计划行号与落盘不符属文档偏差；按符号定位的实际落点已正确迁移并核证，无需后续行动 | S2.1 / `tests/ui/test_gui_config_readers.py` | 基线 `626bdee5613e75bc5b142b29d233ffc12e0a7db9` 与当前工作树 `tests/ui/test_gui_config_readers.py`；`artifacts/pg06/S2.1/review/independent_review_check.log` |
 
 本步新增 7 条，closed 6、open 1（D-05→S3.1），无未分配；D-05 非阻断，不影响本步交付。
 

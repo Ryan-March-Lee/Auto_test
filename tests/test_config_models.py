@@ -16,13 +16,15 @@ from domain.configuration.models import (
     RunConfiguration,
     RunResourceMapping,
     TestPlan,
+)
+from domain.configuration.validation_document import (
     require_current_schema_version,
-    validate_run_configuration,
     validate_cable_loss_configuration,
     validate_driver_mapping_configuration,
-    validate_run_mapping,
-    validate_test_plan,
+    validate_run_configuration,
 )
+from domain.configuration.validation_mapping import validate_run_mapping
+from domain.configuration.validation_plan import validate_test_plan
 from infrastructure.config.json_config_repository import load_run_configuration
 
 

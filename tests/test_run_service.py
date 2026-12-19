@@ -33,9 +33,9 @@ from domain.configuration.models import (
     RunConfiguration,
     RunResourceMapping,
     TestPlan,
-    validate_run_configuration,
 )
 from domain.configuration.types import ConfigIssue, ConfigValidationResult
+from domain.configuration.validation_document import validate_run_configuration
 from domain.models import SCHEMA_VERSION
 from domain.run.models import (
     HARDWARE_CONFIG_INPUT_PATH,

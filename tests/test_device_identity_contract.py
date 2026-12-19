@@ -44,7 +44,7 @@ ROOT_MODULES = ("launcher.py", "release_manifest.py", "collect_baseline.py")
 # 这些模块读入后立即投影为 ``full_code``；除此之外生产代码不得再出现这个字段名。
 SERIAL_HISTORY_BOUNDARY_MODULES = frozenset(
     {
-        "domain/configuration/models.py",
+        "domain/configuration/mapping.py",
         "domain/configuration/validation_mapping.py",
         "domain/models.py",
         "infrastructure/persistence/instrument_registry.py",

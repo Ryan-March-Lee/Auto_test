@@ -16,11 +16,9 @@ import json
 import unittest
 from pathlib import Path
 
-from domain.configuration.models import (
-    RunConfiguration,
-    RunResourceMapping,
-    TestPlan,
-)
+from domain.configuration.document import RunConfiguration
+from domain.configuration.mapping import RunResourceMapping
+from domain.configuration.plan import TestPlan
 from domain.configuration.validation_document import validate_run_configuration
 from domain.configuration.validation_mapping import validate_run_mapping
 from domain.models import RunContext

@@ -69,20 +69,16 @@ from typing import Any, Mapping
 from application.configuration_draft import ConfigurationDraft
 from application.configuration_editing import ValidationIssue, ValidationResult
 from application.errors import ConfigurationError
-from domain.configuration.models import (
+from domain.configuration.document import RunConfiguration
+from domain.configuration.mapping import RunResourceMapping
+from domain.configuration.plan import TestPlan
+from domain.configuration.power import (
     DRIVER_GAIN_FIELD,
     DRIVER_MAX_INPUT_POWER_FIELD,
     INPUT_POWER_REFERENCE,
     LEGACY_POWER_SCAN_FIELDS,
     POWER_REFERENCE_REQUIRED_MESSAGE,
-    READABLE_SCHEMA_VERSIONS,
-    RETIRED_SCHEMA_VERSIONS,
-    REWRITABLE_SCHEMA_VERSIONS,
-    RunConfiguration,
-    RunResourceMapping,
     SIGNAL_SOURCE_REFERENCE_FIELD,
-    SUPPORTED_SCHEMA_VERSION,
-    TestPlan,
 )
 from domain.configuration.rules import (
     validate_hardware_connections,
@@ -91,6 +87,12 @@ from domain.configuration.rules import (
 from domain.configuration.types import ConfigIssue
 from domain.configuration.validation_document import validate_run_configuration
 from domain.configuration.validation_plan import validate_test_plan
+from domain.configuration.versions import (
+    READABLE_SCHEMA_VERSIONS,
+    RETIRED_SCHEMA_VERSIONS,
+    REWRITABLE_SCHEMA_VERSIONS,
+    SUPPORTED_SCHEMA_VERSION,
+)
 
 __all__ = [
     "ConfigurationAuthoringError",

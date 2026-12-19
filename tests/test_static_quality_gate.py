@@ -616,6 +616,7 @@ RETIRED_MODULE_NAMES = frozenset(
         "driver_power_mapping",
         "amplifier_measurement",
         "app.legacy_amplifier_measurement",
+        "domain.configuration.models",
         "config_io",
         "config_models",
         "config_validation",
@@ -976,6 +977,14 @@ class ProductionPrintTests(unittest.TestCase):
 class LegacyImportTests(unittest.TestCase):
     """旧入口已删除：生产代码不得再导入它们，也不得导入不存在的模块路径。"""
 
+    def test_retired_configuration_models_module_stays_deleted(self):
+        """S2.2 已按类拆分模型与序列化，不得保留 models.py 再导出空壳。"""
+        self.assertFalse(
+            (ROOT / "domain" / "configuration" / "models.py").exists(),
+            "domain.configuration.models 已退役；模型与序列化分别落在 "
+            "versions/serialization/power/plan/mapping/document 模块",
+        )
+
     def test_retired_measurement_services_module_stays_deleted(self):
         """G1 已删除 services.py 兼容层，不得重新引入再导出空壳。"""
         self.assertFalse(
@@ -1061,18 +1070,19 @@ class RetiredConfigurationSymbolTests(unittest.TestCase):
 
     def test_restricted_pathlike_and_legacy_power_supply_symbols(self):
         models_path = ROOT / "domain" / "configuration" / "models.py"
-        tree = _tree(models_path)
-        residual = sorted(_bound_names(tree) & RETIRED_CONFIGURATION_MODEL_SYMBOLS)
-        self.assertEqual(
-            residual,
-            [],
-            "domain/configuration/models.py 不得再定义/绑定退役符号: "
-            + ", ".join(residual),
-        )
-        self.assertFalse(
-            _models_module_imports_os(tree),
-            "domain/configuration/models.py 不再需要 os；PathLike 退役后不得重新导入",
-        )
+        if models_path.exists():
+            tree = _tree(models_path)
+            residual = sorted(_bound_names(tree) & RETIRED_CONFIGURATION_MODEL_SYMBOLS)
+            self.assertEqual(
+                residual,
+                [],
+                "domain/configuration/models.py 不得再定义/绑定退役符号: "
+                + ", ".join(residual),
+            )
+            self.assertFalse(
+                _models_module_imports_os(tree),
+                "domain/configuration/models.py 不再需要 os；PathLike 退役后不得重新导入",
+            )
         offenders = []
         for path in _retired_symbol_scan_files():
             offenders.extend(

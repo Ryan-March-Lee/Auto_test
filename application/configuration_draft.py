@@ -47,7 +47,7 @@ from application.dto.amplifier_inputs import (
     PowerSweep,
     SupplyChannel,
 )
-from domain.configuration.models import (
+from domain.configuration.power import (
     DRIVER_MAX_INPUT_POWER_FIELD,
     LEGACY_POWER_SCAN_FIELDS,
     POWER_REFERENCE_REQUIRED_MESSAGE,

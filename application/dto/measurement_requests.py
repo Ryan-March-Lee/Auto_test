@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Mapping
 from application.ports.cancellation import CancellationToken
 from application.ports.measurement_events import EventSink
 from domain.models import RunContext
-from domain.configuration.models import RunConfiguration
+from domain.configuration.document import RunConfiguration
 from domain.run.models import SHA256_PATTERN
 from application.ports.result_repository import MeasurementResultRepository
 from application.ports.result_input_reader import ResultInputReader

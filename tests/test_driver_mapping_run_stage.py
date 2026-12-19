@@ -919,7 +919,7 @@ class DriverMappingRunStageTests(unittest.TestCase):
     def test_service_config_passes_multi_segment_plans_in_order(self):
         """步骤 4.2：运行配置的 1.2 计划列表原样交给映射服务，不再写旧标量。"""
         from application.measurements.driver_mapping import _service_config
-        from domain.configuration.models import TestPlan
+        from domain.configuration.plan import TestPlan
 
         plan = TestPlan.from_dict(
             {

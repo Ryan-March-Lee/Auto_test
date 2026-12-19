@@ -36,7 +36,7 @@ from application.dto import (
     SupplyChannel,
 )
 from application.errors import ConfigurationError, ErrorCategory
-from domain.configuration.models import SUPPORTED_COMPRESSION_POINTS
+from domain.configuration.power import SUPPORTED_COMPRESSION_POINTS
 from domain.measurement.values import Decibels, Frequency, PowerDbm
 
 
@@ -675,11 +675,9 @@ class PowerScanScheduleInputTests(unittest.TestCase):
 
 class RunConfigurationInputTests(unittest.TestCase):
     def _configuration(self):
-        from domain.configuration.models import (
-            RunConfiguration,
-            RunResourceMapping,
-            TestPlan,
-        )
+        from domain.configuration.document import RunConfiguration
+        from domain.configuration.mapping import RunResourceMapping
+        from domain.configuration.plan import TestPlan
 
         return RunConfiguration(
             test_plan=TestPlan(
@@ -764,7 +762,7 @@ class RunConfigurationInputTests(unittest.TestCase):
         """用 1.2 的 ``power_scan_plans`` 替换单段兼容标量。"""
         from dataclasses import replace
 
-        from domain.configuration.models import PowerScanPlan
+        from domain.configuration.power import PowerScanPlan
 
         configuration = self._configuration()
         return replace(
@@ -929,7 +927,7 @@ class RunConfigurationInputTests(unittest.TestCase):
         """1.0 的 ``dut_power_channels`` 不再被读成上电顺序。"""
         from dataclasses import replace
 
-        from domain.configuration.models import (
+        from domain.configuration.mapping import (
             ChannelMapping,
             RunResourceMapping,
         )
@@ -956,7 +954,7 @@ class RunConfigurationInputTests(unittest.TestCase):
         """缺少电源身份的裸通道必须在正式输入转换边界失败。"""
         from dataclasses import replace
 
-        from domain.configuration.models import RunResourceMapping
+        from domain.configuration.mapping import RunResourceMapping
 
         configuration = self._configuration()
         configuration = replace(

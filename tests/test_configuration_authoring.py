@@ -146,7 +146,9 @@ def _bindings_for(document) -> DeviceBindingsDraft:
 
 class ConfigurationAuthoringTests(unittest.TestCase):
     def _configuration(self, document):
-        from domain.configuration.models import RunConfiguration, RunResourceMapping, TestPlan
+        from domain.configuration.document import RunConfiguration
+        from domain.configuration.mapping import RunResourceMapping
+        from domain.configuration.plan import TestPlan
 
         return RunConfiguration(
             TestPlan.from_dict(document["test_plan"]),
@@ -602,7 +604,9 @@ class ConfigurationAuthoringTests(unittest.TestCase):
         document = author_official_configuration(flat)
         self.assertEqual(document["run_mapping"]["instruments"]["power_supplies"], {})
 
-        from domain.configuration.models import RunConfiguration, RunResourceMapping, TestPlan
+        from domain.configuration.document import RunConfiguration
+        from domain.configuration.mapping import RunResourceMapping
+        from domain.configuration.plan import TestPlan
 
         configuration = RunConfiguration(
             TestPlan.from_dict(document["test_plan"]),

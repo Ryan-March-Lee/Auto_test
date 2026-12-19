@@ -8,14 +8,16 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Mapping, Optional, Union
 
-from domain.configuration.models import (
+from domain.configuration.mapping import (
     InstrumentMapping,
+    RunResourceMapping,
+)
+from domain.configuration.power import (
     LEGACY_POWER_SUPPLY_KEY,
     MAX_INTER_CHANNEL_DELAY_S,
     POWER_SUPPLIES_KEY,
-    RunResourceMapping,
-    _mapping_value,
 )
+from domain.configuration.serialization import _mapping_value
 from domain.configuration.types import ConfigIssue, ConfigValidationResult
 from domain.configuration.validation_common import (
     _as_run_mapping,

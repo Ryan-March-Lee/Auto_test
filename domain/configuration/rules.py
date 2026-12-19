@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from domain.configuration.types import ConfigIssue, ConfigValidationResult
-from domain.configuration.models import (
+from domain.configuration.power import (
     DRIVER_GAIN_FIELD,
     DRIVER_MAX_INPUT_POWER_FIELD,
     INPUT_POWER_REFERENCE,

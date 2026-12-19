@@ -8,14 +8,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Mapping
 
-from domain.configuration.models import (
-    CHANNEL_SETTING_FIELDS,
-    READABLE_SCHEMA_VERSIONS,
-    RETIRED_SCHEMA_VERSIONS,
-    REWRITABLE_SCHEMA_VERSIONS,
-    SUPPORTED_SCHEMA_VERSION,
-    RunConfiguration,
-)
+from domain.configuration.document import RunConfiguration
+from domain.configuration.power import CHANNEL_SETTING_FIELDS
 from domain.configuration.types import ConfigIssue, ConfigValidationResult
 from domain.configuration.validation_common import (
     _finite_list,
@@ -24,6 +18,12 @@ from domain.configuration.validation_common import (
     _required_text,
     _validate_route_shape,
     _validate_version,
+)
+from domain.configuration.versions import (
+    READABLE_SCHEMA_VERSIONS,
+    RETIRED_SCHEMA_VERSIONS,
+    REWRITABLE_SCHEMA_VERSIONS,
+    SUPPORTED_SCHEMA_VERSION,
 )
 from domain.configuration.validation_mapping import (
     _validate_plan_document,

@@ -23,11 +23,9 @@ from application.ports.stage_result_repository import (
     StageResultReference,
 )
 from application.run_stages import StageInputUnavailable, StageResultNotRecorded
-from domain.configuration.models import (
-    RunConfiguration,
-    RunResourceMapping,
-    TestPlan,
-)
+from domain.configuration.document import RunConfiguration
+from domain.configuration.mapping import RunResourceMapping
+from domain.configuration.plan import TestPlan
 from domain.measurement.values import CableLossTable, Decibels, Frequency, PowerDbm
 from domain.run.models import STAGE_AMPLIFIER, ArtifactKind
 from tests.contract_doubles import (

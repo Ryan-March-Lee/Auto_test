@@ -32,10 +32,10 @@ from typing import Any
 from application.dto.measurement_results import MeasurementType
 from application.dto.mock_scenario import MockScenario, MockSourceConfig
 from application.errors import ConfigurationError
-from domain.configuration.models import (
+from domain.configuration.plan import TestPlan
+from domain.configuration.power import (
     INPUT_POWER_REFERENCE,
     LEGACY_POWER_SCAN_FIELDS,
-    TestPlan,
 )
 
 

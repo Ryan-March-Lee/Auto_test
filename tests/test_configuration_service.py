@@ -2,7 +2,9 @@ import unittest
 
 from application.configuration_service import load_for_run
 from application.ports.config_repository import ConfigurationLoadResult
-from domain.configuration.models import RunConfiguration, RunResourceMapping, TestPlan
+from domain.configuration.document import RunConfiguration
+from domain.configuration.mapping import RunResourceMapping
+from domain.configuration.plan import TestPlan
 from domain.configuration.types import ConfigValidationResult
 
 

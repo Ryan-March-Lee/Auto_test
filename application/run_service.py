@@ -24,11 +24,9 @@ from typing import Any, Mapping
 from application.errors import ConfigurationError
 from application.ports.config_repository import ConfigurationLoadResult
 from application.ports.run_repository import RunRepositoryPort
-from domain.configuration.models import (
-    RunConfiguration,
-    RunResourceMapping,
-    TestPlan,
-)
+from domain.configuration.document import RunConfiguration
+from domain.configuration.mapping import RunResourceMapping
+from domain.configuration.plan import TestPlan
 from domain.configuration.types import ConfigValidationResult
 from domain.configuration.validation_document import (
     require_current_schema_version,

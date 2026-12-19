@@ -814,11 +814,9 @@ class CoordinatorConfigSaveTests(unittest.TestCase):
                 {"supply_id": "DP8B0885", "channel": "CH2"},
             ],
         )
-        from domain.configuration.models import (
-            RunConfiguration,
-            RunResourceMapping,
-            TestPlan,
-        )
+        from domain.configuration.document import RunConfiguration
+        from domain.configuration.mapping import RunResourceMapping
+        from domain.configuration.plan import TestPlan
         from domain.configuration.validation_document import validate_run_configuration
 
         configuration = RunConfiguration(

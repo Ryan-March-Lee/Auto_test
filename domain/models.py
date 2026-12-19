@@ -1,8 +1,8 @@
 """阶段 1 冻结的运行与方案模型。
 
 模型不读取文件、不连接硬件，也不依赖 Qt、PyVISA 或绘图库。
-这里的 ``TestPlan`` 是内部领域模型；正式配置对象由 ``domain.configuration.models``
-定义，二者之间的转换留给后续领域收敛阶段。
+这里的 ``TestPlan`` 是内部领域模型；正式配置对象由 ``domain.configuration.plan``、
+``domain.configuration.mapping``/``domain.configuration.document`` 定义，二者之间的转换留给后续领域收敛阶段。
 
 测量结果的唯一正式契约在 ``application.dto.measurement_results``；本模块不再定义
 结果模型、结果状态或结果元数据，避免同一份结果存在两套模型。
@@ -164,9 +164,9 @@ def _project_legacy_full_code(record: dict[str, Any]) -> dict[str, Any]:
 
     读入后立即投影为 ``full_code`` 并丢弃旧键——快照里始终只有一份完整设备码。显式写
     ``full_code: null`` 与没写等价，此时仍按旧键投影；这一点与
-    :meth:`domain.configuration.models.InstrumentMapping.from_dict` 保持同一判据，否则同一
+    :meth:`domain.configuration.mapping.InstrumentMapping.from_dict` 保持同一判据，否则同一
     份旧文档在“校验/追溯”和“运行”两条路径上会得到不同的身份。来源文档同时写出两个键
-    仍会被 :func:`domain.configuration.models.validate_run_mapping` 拒绝——投影只管读入，
+    仍会被 :func:`domain.configuration.validation_mapping.validate_run_mapping` 拒绝——投影只管读入，
     不替操作员判断哪一份才算身份。
     """
     if record.get("full_code") is None and "serial" in record:

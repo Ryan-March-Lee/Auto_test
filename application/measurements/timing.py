@@ -18,7 +18,7 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from domain.configuration.models import (
+from domain.configuration.power import (
     MAX_SETTLE_DELAY_S,
     SETTLE_DELAY_KEY,
 )

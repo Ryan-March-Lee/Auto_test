@@ -15,7 +15,8 @@ from application.ports.stage_result_repository import MeasurementStage
 from application.run_service import RunNotResumable
 from application.run_stage_adoption import ExternalStageResultAdoption
 from application.run_stages import StageInputUnavailable
-from domain.configuration.models import RunConfiguration, TestPlan
+from domain.configuration.document import RunConfiguration
+from domain.configuration.plan import TestPlan
 from domain.run.models import RunStatus, default_manifest
 from tests.contract_doubles import loaded_stage_result
 

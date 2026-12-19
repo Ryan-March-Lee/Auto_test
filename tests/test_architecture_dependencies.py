@@ -1,5 +1,6 @@
 import ast
 from importlib.util import find_spec, resolve_name
+import sys
 import tempfile
 import unittest
 from functools import lru_cache
@@ -761,6 +762,68 @@ class ProductionDependencyTests(unittest.TestCase):
                 if root in forbidden:
                     violations.append(f"{source_path.relative_to(ROOT)} imports {module}")
         self.assertEqual(violations, [], "配置领域层不得依赖基础设施或文件格式: " + "; ".join(violations))
+
+    def test_configuration_split_modules_have_an_acyclic_bounded_import_closure(self):
+        """S2.2 拆出的模型/序列化模块只互相按单向依赖，无环且不越出 domain 配置边界。"""
+        root = ROOT / "domain" / "configuration"
+        split_modules = (
+            "versions",
+            "serialization",
+            "power",
+            "plan",
+            "mapping",
+            "document",
+            "validation_common",
+            "validation_plan",
+            "validation_mapping",
+            "validation_document",
+        )
+        model_modules = (
+            "versions",
+            "serialization",
+            "power",
+            "plan",
+            "mapping",
+            "document",
+        )
+        dependencies = {}
+        for name in split_modules:
+            local_dependencies = set()
+            for module, _alias, _name in _imported_modules(_tree(root / f"{name}.py")):
+                if module.split(".")[0] in sys.stdlib_module_names:
+                    continue
+                if module == "domain.configuration.types":
+                    continue
+                if module.startswith("domain.configuration."):
+                    target = module.split(".")[2]
+                    if target in split_modules:
+                        local_dependencies.add(target)
+                        continue
+                self.fail(f"domain/configuration/{name}.py 导入了未授权模块 {module}")
+            dependencies[name] = local_dependencies
+
+        self.assertTrue(
+            all(not dependencies[name] & {"validation_common", "validation_plan", "validation_mapping", "validation_document"} for name in model_modules)
+        )
+        self.assertNotIn("plan", dependencies["mapping"])
+        self.assertNotIn("mapping", dependencies["power"])
+        self.assertNotIn("plan", dependencies["power"])
+
+        visiting = set()
+        visited = set()
+
+        def assert_acyclic(node):
+            if node in visited:
+                return
+            self.assertNotIn(node, visiting, f"配置模块存在循环导入: {node}")
+            visiting.add(node)
+            for target in dependencies[node]:
+                assert_acyclic(target)
+            visiting.remove(node)
+            visited.add(node)
+
+        for name in split_modules:
+            assert_acyclic(name)
 
     def test_application_configuration_service_depends_on_port_not_json_repository(self):
         source_path = ROOT / "application" / "configuration_service.py"

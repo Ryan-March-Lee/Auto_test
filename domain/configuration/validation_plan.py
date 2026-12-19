@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from typing import Any, List, Mapping, Optional, Tuple, Union
 
-from domain.configuration.models import (
+from domain.configuration.plan import TestPlan
+from domain.configuration.power import (
     CHANNEL_SETTING_FIELDS,
     DRIVER_GAIN_FIELD,
     DRIVER_MAX_INPUT_POWER_FIELD,
@@ -19,12 +20,11 @@ from domain.configuration.models import (
     SETTLE_DELAY_KEY,
     SIGNAL_SOURCE_REFERENCE_FIELD,
     SUPPORTED_COMPRESSION_POINTS,
-    SUPPORTED_SCHEMA_VERSION,
-    TestPlan,
-    _mapping_value,
     power_scan_boundary_tolerance,
 )
+from domain.configuration.serialization import _mapping_value
 from domain.configuration.types import ConfigIssue, ConfigValidationResult
+from domain.configuration.versions import SUPPORTED_SCHEMA_VERSION
 from domain.configuration.validation_common import (
     _as_test_plan,
     _finite_list,

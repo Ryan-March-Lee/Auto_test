@@ -9,13 +9,15 @@ from __future__ import annotations
 import math
 from typing import Any, List, Mapping, Optional, Tuple, Union
 
-from domain.configuration.models import (
+from domain.configuration.mapping import RunResourceMapping
+from domain.configuration.plan import TestPlan
+from domain.configuration.power import (
     MAX_SETTLE_DELAY_S,
     PLACEHOLDER_VALUES,
+)
+from domain.configuration.versions import (
     READABLE_SCHEMA_VERSIONS,
     SUPPORTED_SCHEMA_VERSION,
-    RunResourceMapping,
-    TestPlan,
 )
 
 

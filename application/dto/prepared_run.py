@@ -13,7 +13,7 @@ from application.run_service import (
     find_run_hardware_config,
     has_run_contract,
 )
-from domain.configuration.models import RunConfiguration
+from domain.configuration.document import RunConfiguration
 from domain.models import RunContext
 
 

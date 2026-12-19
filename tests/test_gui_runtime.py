@@ -37,7 +37,9 @@ from application.ports.measurement_session import (
 )
 from application.run_service import RunNotResumable
 from application.run_stages import StageInputUnavailable
-from domain.configuration.models import RunConfiguration, RunResourceMapping, TestPlan
+from domain.configuration.document import RunConfiguration
+from domain.configuration.mapping import RunResourceMapping
+from domain.configuration.plan import TestPlan
 from domain.run.models import HARDWARE_CONFIG_INPUT_PATH
 from infrastructure.discovery.recovery_scanner import create_recovery_scanner
 from infrastructure.filesystem.paths import DEFAULT_PATHS
@@ -1372,11 +1374,9 @@ class MockConfigurationRepository:
 
     def load(self, path, mapping_path=None):
         from application.ports.config_repository import ConfigurationLoadResult
-        from domain.configuration.models import (
-            RunConfiguration,
-            RunResourceMapping,
-            TestPlan,
-        )
+        from domain.configuration.document import RunConfiguration
+        from domain.configuration.mapping import RunResourceMapping
+        from domain.configuration.plan import TestPlan
         from domain.configuration.validation_document import validate_run_configuration
 
         self.loaded_paths.append((path, mapping_path))

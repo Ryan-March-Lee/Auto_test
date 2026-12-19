@@ -48,15 +48,15 @@ from application.ports.config_repository import (
     PathLike,
 )
 from application.ports.gui_data_service import ConfigurationBackupError
-from domain.configuration.models import (
-    READABLE_SCHEMA_VERSIONS,
-    SUPPORTED_SCHEMA_VERSION,
-    RunConfiguration,
-    RunResourceMapping,
-    TestPlan,
-)
+from domain.configuration.document import RunConfiguration
+from domain.configuration.mapping import RunResourceMapping
+from domain.configuration.plan import TestPlan
 from domain.configuration.types import ConfigIssue, ConfigValidationResult
 from domain.configuration.validation_document import validate_run_configuration
+from domain.configuration.versions import (
+    READABLE_SCHEMA_VERSIONS,
+    SUPPORTED_SCHEMA_VERSION,
+)
 from infrastructure.config.json_io import load_json_object
 from infrastructure.filesystem.atomic_json import write_json_atomic
 

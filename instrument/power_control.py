@@ -22,7 +22,7 @@ from application.errors import (
     MeasurementError,
     cause_of,
 )
-from domain.configuration.models import MAX_INTER_CHANNEL_DELAY_S
+from domain.configuration.power import MAX_INTER_CHANNEL_DELAY_S
 
 from ._logging import get_logger
 

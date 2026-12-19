@@ -27,13 +27,13 @@ from application.run_service import (
     load_run_configuration,
     inspect_run,
 )
-from domain.configuration.models import (
+from domain.configuration.document import RunConfiguration
+from domain.configuration.mapping import (
     InstrumentMapping,
     PowerSupplyMapping,
-    RunConfiguration,
     RunResourceMapping,
-    TestPlan,
 )
+from domain.configuration.plan import TestPlan
 from domain.configuration.types import ConfigIssue, ConfigValidationResult
 from domain.configuration.validation_document import validate_run_configuration
 from domain.models import SCHEMA_VERSION

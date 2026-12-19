@@ -28,7 +28,9 @@ from application.measurements.timing import (
     settle_delay_seconds,
 )
 from application.ports.stage_result_repository import StageResultReference
-from domain.configuration.models import RunConfiguration, RunResourceMapping, TestPlan
+from domain.configuration.document import RunConfiguration
+from domain.configuration.mapping import RunResourceMapping
+from domain.configuration.plan import TestPlan
 from domain.run.models import STAGE_AMPLIFIER, STAGE_CABLE_LOSS, STAGE_DRIVER_MAPPING
 from tests.contract_doubles import MappingInputReader, RecordingStageRecorder, amplifier_inputs
 from tests.fakes import safety_cleanup_for

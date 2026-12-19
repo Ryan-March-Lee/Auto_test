@@ -5,18 +5,25 @@ import unittest
 from dataclasses import fields, replace
 from pathlib import Path
 
-from domain.configuration import models as configuration_models
-from domain.configuration.models import (
-    READABLE_SCHEMA_VERSIONS,
-    RETIRED_SCHEMA_VERSIONS,
-    REWRITABLE_SCHEMA_VERSIONS,
-    SUPPORTED_SCHEMA_VERSION,
-    PowerScanPlan,
-    PowerSupplyMapping,
-    RunConfiguration,
-    RunResourceMapping,
-    TestPlan,
+from domain.configuration import (
+    document,
+    mapping,
+    plan,
+    power,
+    serialization,
+    validation_common,
+    validation_document,
+    validation_mapping,
+    validation_plan,
+    versions,
 )
+from domain.configuration.document import RunConfiguration
+from domain.configuration.mapping import (
+    PowerSupplyMapping,
+    RunResourceMapping,
+)
+from domain.configuration.plan import TestPlan
+from domain.configuration.power import PowerScanPlan
 from domain.configuration.validation_document import (
     require_current_schema_version,
     validate_cable_loss_configuration,
@@ -25,6 +32,12 @@ from domain.configuration.validation_document import (
 )
 from domain.configuration.validation_mapping import validate_run_mapping
 from domain.configuration.validation_plan import validate_test_plan
+from domain.configuration.versions import (
+    READABLE_SCHEMA_VERSIONS,
+    RETIRED_SCHEMA_VERSIONS,
+    REWRITABLE_SCHEMA_VERSIONS,
+    SUPPORTED_SCHEMA_VERSION,
+)
 from infrastructure.config.json_config_repository import load_run_configuration
 
 
@@ -356,21 +369,46 @@ class SchemaVersionGateTests(unittest.TestCase):
         self.assertEqual(RETIRED_SCHEMA_VERSIONS, ("1.0",))
 
     def test_retired_1_0_symbols_are_gone_from_the_model_namespace(self):
-        for name in ("LEGACY_SCHEMA_VERSION", "PowerChannelPlan", "_first_mapping", "PathLike"):
-            with self.subTest(symbol=name):
-                self.assertNotIn(name, vars(configuration_models))
+        configuration_modules = (
+            versions,
+            serialization,
+            power,
+            plan,
+            mapping,
+            document,
+            validation_common,
+            validation_plan,
+            validation_mapping,
+            validation_document,
+        )
+        for module in configuration_modules:
+            for name in ("LEGACY_SCHEMA_VERSION", "PowerChannelPlan", "_first_mapping", "PathLike"):
+                with self.subTest(module=module.__name__, symbol=name):
+                    self.assertNotIn(name, vars(module))
 
     def test_model_source_no_longer_imports_os(self):
-        source = (Path(__file__).parents[1] / "domain" / "configuration" / "models.py").read_text(
-            encoding="utf-8"
-        )
-        imported = {
-            alias.name
-            for node in ast.walk(ast.parse(source))
-            if isinstance(node, ast.Import)
-            for alias in node.names
-        }
-        self.assertNotIn("os", imported)
+        configuration_root = Path(__file__).parents[1] / "domain" / "configuration"
+        for name in (
+            "versions.py",
+            "serialization.py",
+            "power.py",
+            "plan.py",
+            "mapping.py",
+            "document.py",
+            "validation_common.py",
+            "validation_plan.py",
+            "validation_mapping.py",
+            "validation_document.py",
+        ):
+            source = (configuration_root / name).read_text(encoding="utf-8")
+            imported = {
+                alias.name
+                for node in ast.walk(ast.parse(source))
+                if isinstance(node, ast.Import)
+                for alias in node.names
+            }
+            with self.subTest(module=name):
+                self.assertNotIn("os", imported)
 
     def test_test_plan_no_longer_carries_1_0_power_channels(self):
         names = {item.name for item in fields(TestPlan)}

@@ -6,7 +6,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from domain.configuration.models import RunConfiguration, RunResourceMapping, TestPlan
+from domain.configuration.document import RunConfiguration
+from domain.configuration.mapping import RunResourceMapping
+from domain.configuration.plan import TestPlan
 from domain.configuration.types import ConfigIssue, ConfigValidationResult
 
 

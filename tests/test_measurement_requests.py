@@ -18,13 +18,13 @@ from application.dto import (
 from application.dto.measurement_requests import StageResultDigest
 from application.inputs import ResultInputReader
 from application.run_service import configuration_snapshot
-from domain.configuration.models import (
+from domain.configuration.document import RunConfiguration
+from domain.configuration.mapping import (
     InstrumentMapping,
     PowerSupplyMapping,
-    RunConfiguration,
     RunResourceMapping,
-    TestPlan,
 )
+from domain.configuration.plan import TestPlan
 from domain.run.models import HARDWARE_CONFIG_INPUT_PATH
 from tests.contract_doubles import RecordingStageRecorder
 

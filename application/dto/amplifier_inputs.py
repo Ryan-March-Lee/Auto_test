@@ -85,7 +85,7 @@ from types import MappingProxyType
 from typing import Any
 
 from application.errors import ConfigurationError
-from domain.configuration.models import (
+from domain.configuration.power import (
     CHANNEL_SETTING_FIELDS,
     INPUT_POWER_REFERENCE,
     MAX_INTER_CHANNEL_DELAY_S,

@@ -396,7 +396,7 @@ class PowerPlanExportTests(unittest.TestCase):
 
     def test_delay_limit_has_a_single_source_in_domain(self):
         """上限由 domain 拥有，application 只再导出，避免两处各写一个数值。"""
-        from domain.configuration.models import (
+        from domain.configuration.power import (
             MAX_INTER_CHANNEL_DELAY_S as domain_limit,
         )
 

@@ -133,6 +133,7 @@ class ApplicationCoordinator:
             configuration_template=configuration_template,
             configuration_snapshots=configuration_snapshots,
             configuration_author=self._author_configuration_document,
+            configuration_version_classifier=ConfigurationAuthoringService().classify_version,
             read_only_reason=lambda: ConfigurationAuthoringService().save_block_reason(
                 ConfigurationEditingDocument.from_mapping(self.config)
             ),
@@ -439,6 +440,16 @@ class ApplicationCoordinator:
     @property
     def seeded_configuration_from_template(self) -> bool:
         return self._configuration_editing.seeded_configuration_from_template
+
+    @property
+    def configuration_draft_origin(self) -> str:
+        """当前配置草稿来源（磁盘或内存）；只读转发控制器状态。"""
+        return self._configuration_editing.configuration_draft_origin
+
+    @property
+    def last_version_classification(self) -> Any:
+        """最近一次磁盘加载的版本分类结果；只在控制器中保存。"""
+        return self._configuration_editing.last_version_classification
 
     @property
     def configuration_snapshots(self) -> ConfigurationSnapshotRepository | None:

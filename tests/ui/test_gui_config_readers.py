@@ -1,6 +1,7 @@
 """配置读取、组装与保存：控件读取归 ConfigFormState，持久化归配置编辑控制器。"""
 
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -604,8 +605,77 @@ class CoordinatorConfigSaveTests(unittest.TestCase):
         result = self.coordinator.save_configuration()
 
         self.assertTrue(result)
-        self.service.configuration.save.assert_called_once_with(self.coordinator.config)
+        self.service.configuration.save.assert_called_once_with(
+            self.coordinator.config
+        )
         self.assertIsNone(self.coordinator.last_save_error)
+        self.assertEqual(self.coordinator.configuration_draft_origin, "memory")
+        self.assertIsNone(self.coordinator.last_version_classification)
+        written = self.service.configuration.save.call_args[0][0]
+        self.assertEqual(written["schema_version"], "1.2")
+        self.assertEqual(self.coordinator.config["schema_version"], "1.2")
+
+    def test_disk_configuration_without_schema_version_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            original = {"test_frequencies": [2.4]}
+            raw = json.dumps(original, ensure_ascii=False, indent=2).encode("utf-8")
+            path.write_bytes(raw)
+            saved_writes = []
+            service = MagicMock()
+            service.configuration.load.side_effect = lambda: json.loads(
+                path.read_text(encoding="utf-8")
+            )
+
+            def write_if_saved(config):
+                saved_writes.append(config)
+                path.write_text(
+                    json.dumps(config, ensure_ascii=False), encoding="utf-8"
+                )
+
+            service.configuration.save.side_effect = write_if_saved
+            warnings = []
+            coordinator = _coordinator(
+                service=service,
+                warn=lambda title, message: warnings.append((title, message)),
+            )
+            coordinator.config = {"stale": True}
+
+            loaded = coordinator.load_configuration()
+
+            reason = (
+                "配置缺少 schema_version，无法判定为旧文档，不能保存；"
+                "请按当前模板重新创建配置"
+            )
+            self.assertEqual(loaded, {})
+            self.assertEqual(coordinator.config, {})
+            self.assertFalse(coordinator.seeded_configuration_from_template)
+            self.assertEqual(warnings, [("配置加载", reason)])
+            self.assertIsNotNone(coordinator.last_load_error)
+            self.assertIn("无法判定为旧文档", str(coordinator.last_load_error))
+            self.assertIn(
+                "无法判定为旧文档", str(coordinator.editing_read_only_reason())
+            )
+            self.assertEqual(coordinator.configuration_draft_origin, "disk")
+            classification = coordinator.last_version_classification
+            self.assertIsNotNone(classification)
+            self.assertEqual(classification.status.value, "missing_new_draft")
+            self.assertEqual(
+                classification.code, "configuration.version.missing_new_draft"
+            )
+            self.assertEqual(classification.path, "schema_version")
+            self.assertEqual(
+                classification.message,
+                "配置缺少 schema_version（新草稿）；保存时写入 1.2",
+            )
+            controller = coordinator._configuration_editing
+            self.assertEqual(controller.configuration_draft_origin, "disk")
+            self.assertIs(controller.last_version_classification, classification)
+            self.assertFalse(coordinator.save_configuration())
+            self.assertIn("无法判定为旧文档", str(coordinator.last_save_error))
+            service.configuration.save.assert_not_called()
+            self.assertEqual(saved_writes, [])
+            self.assertEqual(path.read_bytes(), raw)
 
     def test_save_configuration_returns_false_on_error(self):
         self.service.configuration.save.side_effect = OSError("test write failure")

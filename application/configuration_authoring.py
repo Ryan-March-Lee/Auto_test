@@ -39,9 +39,10 @@
   ``start_power`` / ``step`` / ``stop_power``），不再写旧的三个标量。1.1 的单段标量
   在保存边界被包装成一段计划；计划与标量同时出现时拒绝，不选其中一个来源。
 - authoring 同时是**版本门禁**：输入缺失版本（新建草稿）、等于当前版本，或属于可显式
-  重写的 1.1 才允许保存；1.0、更高版本，以及“无版本但含 1.0 遗留电源字段”的文档一律
-  拒绝。1.1 在保存时由 authoring 重写为当前版本，但不会隐式修改文件；1.0 只读，
-  只能按当前模板重新创建配置，authoring 不做隐式升级。
+  重写的 1.1 才允许保存；1.0、更高版本、未知版本，以及“无版本但含正式段或 1.0 遗留
+  电源字段”的文档一律拒绝。版本判定唯一来源是
+  :func:`classify_configuration_version`；1.1 在保存时由 authoring 重写为当前版本，
+  但不会隐式修改文件；1.0 只读，只能按当前模板重新创建配置，authoring 不做隐式升级。
 - 正式 ``run_mapping`` 的电源段是**集合** ``instruments.power_supplies.<supply_id>``：
   每台在上电计划里**实际使用**的电源各占一条，条目自带 ``label`` / ``model`` /
   ``full_code`` / ``device_key`` / ``visa_address``。快照只登记计划引用的电源，绑定了
@@ -62,6 +63,7 @@ import copy
 import math
 import re
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Mapping
 
 from application.configuration_draft import ConfigurationDraft
@@ -73,6 +75,7 @@ from domain.configuration.models import (
     INPUT_POWER_REFERENCE,
     LEGACY_POWER_SCAN_FIELDS,
     POWER_REFERENCE_REQUIRED_MESSAGE,
+    READABLE_SCHEMA_VERSIONS,
     RETIRED_SCHEMA_VERSIONS,
     REWRITABLE_SCHEMA_VERSIONS,
     RunConfiguration,
@@ -92,9 +95,12 @@ __all__ = [
     "ConfigurationAuthoringError",
     "ConfigurationAuthoringService",
     "ConfigurationEditingDocument",
+    "ConfigurationVersionClassification",
+    "ConfigurationVersionStatus",
     "EDITING_SECTION_FIELDS",
     "OFFICIAL_SCHEMA_VERSION",
     "author_official_configuration",
+    "classify_configuration_version",
     "has_editing_section",
     "is_power_validation_issue",
     "parse_db_value",
@@ -209,6 +215,124 @@ class ConfigurationEditingDocument:
         return copy.deepcopy(dict(self.values))
 
 
+class ConfigurationVersionStatus(str, Enum):
+    """配置文档的版本状态枚举；值同时是结构化分类结果中的稳定状态名。"""
+
+    CURRENT = "current"
+    UPGRADABLE = "upgradable"
+    RETIRED = "retired"
+    MISSING_NEW_DRAFT = "missing_new_draft"
+    MISSING_LEGACY_DOCUMENT = "missing_legacy_document"
+    UNKNOWN = "unknown"
+    NEWER = "newer"
+
+
+@dataclass(frozen=True)
+class ConfigurationVersionClassification:
+    """配置版本的唯一结构化分类结果；显式保存前只消费 :attr:`saveable`。"""
+
+    status: ConfigurationVersionStatus
+    code: str
+    path: str
+    message: str
+
+    @property
+    def saveable(self) -> bool:
+        return self.status in (
+            ConfigurationVersionStatus.CURRENT,
+            ConfigurationVersionStatus.UPGRADABLE,
+            ConfigurationVersionStatus.MISSING_NEW_DRAFT,
+        )
+
+
+def _schema_version_tuple(value: str) -> tuple[int, ...] | None:
+    """把 ``"1.3"`` / ``"2.0"`` 这类点分数字串解析为可比较的整数元组。"""
+    parts = value.split(".")
+    if not parts or any(not part.isdigit() for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
+def classify_configuration_version(
+    document: Any,
+) -> ConfigurationVersionClassification:
+    """对配置文档的 ``schema_version`` 做唯一分类，不修改输入文档。
+
+    覆盖当前版本、可升级旧版本、已退役版本、无版本新草稿、无版本旧文档、
+    未知版本与更高版本；无版本分支先按正式运行段/1.0 遗留电源字段形状判定。
+    版本集合只引用 domain 的既有常量，更高版本沿用点分数字元组比较语义。
+    """
+    values: Mapping[str, Any] = document if isinstance(document, Mapping) else {}
+    version = values.get("schema_version")
+
+    if version is None:
+        if "test_plan" in values or "run_mapping" in values:
+            return ConfigurationVersionClassification(
+                ConfigurationVersionStatus.MISSING_LEGACY_DOCUMENT,
+                "configuration.version.missing_legacy_document",
+                "schema_version",
+                "配置缺少 schema_version，但包含正式运行段，无法判定为旧文档；"
+                f"请按当前模板重新创建配置（写入版本 {OFFICIAL_SCHEMA_VERSION}）",
+            )
+        retired_field_path = _legacy_power_field_path(values)
+        if retired_field_path is not None:
+            return ConfigurationVersionClassification(
+                ConfigurationVersionStatus.MISSING_LEGACY_DOCUMENT,
+                "configuration.version.missing_legacy_field",
+                retired_field_path,
+                "配置没有 schema_version，但包含 1.0 遗留电源字段；"
+                f"请按当前模板重新创建配置（写入版本 {OFFICIAL_SCHEMA_VERSION}，"
+                f"问题字段: {retired_field_path}）",
+            )
+        return ConfigurationVersionClassification(
+            ConfigurationVersionStatus.MISSING_NEW_DRAFT,
+            "configuration.version.missing_new_draft",
+            "schema_version",
+            f"配置缺少 schema_version（新草稿）；保存时写入 {OFFICIAL_SCHEMA_VERSION}",
+        )
+
+    if version == SUPPORTED_SCHEMA_VERSION:
+        return ConfigurationVersionClassification(
+            ConfigurationVersionStatus.CURRENT,
+            "configuration.version.current",
+            "schema_version",
+            f"配置版本 {SUPPORTED_SCHEMA_VERSION}（当前版本）",
+        )
+    if version in READABLE_SCHEMA_VERSIONS and version in REWRITABLE_SCHEMA_VERSIONS:
+        return ConfigurationVersionClassification(
+            ConfigurationVersionStatus.UPGRADABLE,
+            "configuration.version.upgradable",
+            "schema_version",
+            f"配置版本 {version}（保存时升级为 {OFFICIAL_SCHEMA_VERSION}）",
+        )
+    if version in RETIRED_SCHEMA_VERSIONS:
+        return ConfigurationVersionClassification(
+            ConfigurationVersionStatus.RETIRED,
+            "configuration.version.retired",
+            "schema_version",
+            "1.0 配置只能查看，不能保存；请按当前模板重新创建配置（当前写入版本 "
+            f"{OFFICIAL_SCHEMA_VERSION}）",
+        )
+    if isinstance(version, str):
+        parsed = _schema_version_tuple(version)
+        supported = _schema_version_tuple(SUPPORTED_SCHEMA_VERSION)
+        if parsed is not None and supported is not None and parsed > supported:
+            return ConfigurationVersionClassification(
+                ConfigurationVersionStatus.NEWER,
+                "configuration.version.newer",
+                "schema_version",
+                f"配置由更新版本写入（{version}），请升级程序；"
+                f"当前支持 {SUPPORTED_SCHEMA_VERSION}",
+            )
+    return ConfigurationVersionClassification(
+        ConfigurationVersionStatus.UNKNOWN,
+        "configuration.version.unknown",
+        "schema_version",
+        f"配置版本 {version!r} 不能由当前程序保存；"
+        f"当前写入版本是 {OFFICIAL_SCHEMA_VERSION}",
+    )
+
+
 class ConfigurationAuthoringService:
     """正式配置文档的唯一生成服务。
 
@@ -276,6 +400,12 @@ class ConfigurationAuthoringService:
         except ConfigurationAuthoringError as failure:
             return str(failure)
         return None
+
+    def classify_version(
+        self, document: Mapping[str, Any] | None
+    ) -> ConfigurationVersionClassification:
+        """返回文档版本的结构化分类结果；委托唯一模块入口，供注入回调消费。"""
+        return classify_configuration_version(document)
 
     def stale_formal_sections(
         self, document: ConfigurationEditingDocument
@@ -444,41 +574,14 @@ def parse_db_value(value: Any) -> float | None:
 def _require_saveable_document(document: Mapping[str, Any]) -> None:
     """保存版本门禁（v1.1 §6.11.3、§6.12 规则 20）。
 
-    只有“缺失版本的新草稿”、“版本等于当前写入版本”或“可直接重写的 1.1 文档”允许
-    进入 authoring。1.1 的字段形状由 authoring 重写为当前版本（保存即用户确认），
-    不会隐式修改原文件；1.0 与更高版本都拒绝，1.0 只能按当前模板重新创建。无版本但
-    含 1.0 遗留电源字段的文档同样按 1.0 处理，避免一份旧文件被“打开→保存”悄悄写成
-    半新半旧。
+    只消费 :func:`classify_configuration_version` 的结果：可保存的新草稿、当前版本与
+    可重写的 1.1 放行；1.0、未知/更高版本、无版本但含正式段或 1.0 遗留电源字段的文档
+    按分类给出的文案与路径拒绝。1.1 保存时由 authoring 重写为当前版本，不隐式修改原
+    文件；1.0 只能按当前模板重新创建。
     """
-    version = document.get("schema_version")
-    if version is not None:
-        if version == OFFICIAL_SCHEMA_VERSION:
-            # 当前版本允许编辑段残留旧角色字段：它们在写出时被剥离（见
-            # ``_strip_legacy_editing_fields``），不会进入当前版本输出。
-            return
-        if version in REWRITABLE_SCHEMA_VERSIONS:
-            # 1.1 与当前版本共用电源结构，只差 DUT 功率扫描字段；保存时由 authoring
-            # 生成当前版本。文件本身要等调用方写回才会改变，这里不做隐式升级。
-            return
-        if version in RETIRED_SCHEMA_VERSIONS:
-            raise ConfigurationAuthoringError(
-                "1.0 配置只能查看，不能保存；请按当前模板重新创建配置（当前写入版本 "
-                f"{OFFICIAL_SCHEMA_VERSION}）",
-                path="schema_version",
-            )
-        raise ConfigurationAuthoringError(
-            f"配置版本 {version!r} 不能由当前程序保存；"
-            f"当前写入版本是 {OFFICIAL_SCHEMA_VERSION}",
-            path="schema_version",
-        )
-    retired_field_path = _legacy_power_field_path(document)
-    if retired_field_path is not None:
-        raise ConfigurationAuthoringError(
-            "配置没有 schema_version，但包含 1.0 遗留电源字段；"
-            f"请按当前模板重新创建配置（写入版本 {OFFICIAL_SCHEMA_VERSION}，"
-            f"问题字段: {retired_field_path}）",
-            path=retired_field_path,
-        )
+    result = classify_configuration_version(document)
+    if not result.saveable:
+        raise ConfigurationAuthoringError(result.message, path=result.path)
 
 
 def _legacy_power_field_path(document: Mapping[str, Any]) -> str | None:

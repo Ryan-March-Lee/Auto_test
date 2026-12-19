@@ -1840,13 +1840,15 @@ class ConfigurationLoadTests(unittest.TestCase):
 
     def test_load_configuration_reads_through_the_gui_data_service(self):
         service = MagicMock()
-        document = {"test_frequencies": [2.4]}
+        document = {"schema_version": "1.2", "test_frequencies": [2.4]}
         service.configuration.load.return_value = document
         coordinator = _coordinator(service=service)
 
         loaded = coordinator.load_configuration()
 
-        self.assertEqual(loaded, {"test_frequencies": [2.4]})
+        self.assertEqual(
+            loaded, {"schema_version": "1.2", "test_frequencies": [2.4]}
+        )
         self.assertIs(loaded, coordinator.config)
         # 协调器持有自己的顶层副本：后续组装/保存不得改写服务返回的对象。
         self.assertIsNot(loaded, document)

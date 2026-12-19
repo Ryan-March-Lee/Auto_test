@@ -218,6 +218,8 @@ class StartupConfigurationSeedTests(unittest.TestCase):
                 json.loads(paths.config_file.read_text(encoding="utf-8")), template
             )
             self.assertTrue(coordinator.seeded_configuration_from_template)
+            self.assertEqual(coordinator.configuration_draft_origin, "memory")
+            self.assertIsNone(coordinator.last_version_classification)
 
     def test_mock_template_is_used_only_when_explicitly_selected(self):
         template = {"schema_version": "1.2", "source": "mock-template"}
@@ -273,6 +275,7 @@ class StartupConfigurationSeedTests(unittest.TestCase):
                 json.loads(paths.config_file.read_text(encoding="utf-8")), template
             )
             self.assertTrue(coordinator.seeded_configuration_from_template)
+            self.assertEqual(coordinator.configuration_draft_origin, "memory")
 
 
 if __name__ == "__main__":

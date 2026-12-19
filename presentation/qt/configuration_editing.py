@@ -7,7 +7,9 @@
 通知会话层重新判断旧运行上下文是否仍可复用，并发布命名快照的 Mock 身份。
 
 两个页面始终共享同一份 ``config`` 草稿对象。版本只读结论来自 application 的
-authoring 服务；Mock/仿真只读原因由协调器查询后传入，控制器不感知运行状态。
+authoring 服务（经注入的版本分类回调消费结构化结果）；Mock/仿真只读原因由协调器
+查询后传入，控制器不感知运行状态。控制器记录草稿来源（磁盘/内存）以对无版本磁盘
+文档失败关闭，不自行复制版本集合或字符串版本比较。
 """
 
 from __future__ import annotations
@@ -30,6 +32,10 @@ from .configuration_editor import ConfigurationEditor, apply_config_to_pages
 MOCK_SIMULATION_READ_ONLY_REASON = (
     "Mock 仿真配置：参数固定只读，不能保存配置或连接真实仪器；"
     "点击“连接仪器”进入仿真运行"
+)
+
+_MISSING_SCHEMA_VERSION_DISK_BLOCK_REASON = (
+    "配置缺少 schema_version，无法判定为旧文档，不能保存；请按当前模板重新创建配置"
 )
 
 _TEST_CONFIG_PAGE_MEMBERS = (
@@ -92,6 +98,7 @@ class ConfigurationEditingController:
         configuration_template: Callable[[], Mapping[str, Any]] | None = None,
         configuration_snapshots: ConfigurationSnapshotRepository | None = None,
         configuration_author: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        configuration_version_classifier: Callable[[Mapping[str, Any]], Any],
         read_only_reason: Callable[[], str | None],
         simulation_active: Callable[[], bool],
         log: Callable[[str], Any],
@@ -108,6 +115,8 @@ class ConfigurationEditingController:
             raise TypeError("配置编辑控制器必须显式注入只读结论与仿真状态查询")
         if configuration_author is not None and not callable(configuration_author):
             raise TypeError("配置文档编写器必须可调用")
+        if not callable(configuration_version_classifier):
+            raise TypeError("配置版本分类器必须可调用")
         if configuration_persisted is not None and not callable(configuration_persisted):
             raise TypeError("配置持久化会话回调必须可调用")
         if configuration_loaded is not None and not callable(configuration_loaded):
@@ -117,6 +126,7 @@ class ConfigurationEditingController:
         self._configuration_template = configuration_template
         self.configuration_snapshots = configuration_snapshots
         self._configuration_author = configuration_author
+        self._configuration_version_classifier = configuration_version_classifier
         self._read_only_reason = read_only_reason
         self._simulation_active = simulation_active
         self._log = log
@@ -125,6 +135,9 @@ class ConfigurationEditingController:
         self._configuration_persisted = configuration_persisted
         self._configuration_loaded = configuration_loaded
         self.seeded_configuration_from_template = False
+        self.configuration_draft_origin: str = "memory"
+        self.last_version_classification: Any | None = None
+        self._version_block_reason: str | None = None
         self.test_config_page: TestConfigurationPagePort | None = None
         self.power_page: PowerConfigurationPagePort | None = None
         self.configuration_editor: ConfigurationEditor | None = None
@@ -187,6 +200,39 @@ class ConfigurationEditingController:
             return self._configuration_provider()
         return self._configuration
 
+    def _classify_configuration_version(self, document: Mapping[str, Any]) -> Any:
+        return self._configuration_version_classifier(document)
+
+    @staticmethod
+    def _classification_status(result: Any) -> Any:
+        status = getattr(result, "status", None)
+        return getattr(status, "value", status)
+
+    def _is_disk_missing_version(self, result: Any) -> bool:
+        return self._classification_status(result) in (
+            "missing_new_draft",
+            "missing_legacy_document",
+        )
+
+    def _version_block_for(self, result: Any, origin: str) -> str | None:
+        status = self._classification_status(result)
+        message = str(getattr(result, "message", ""))
+        if origin == "disk" and status in (
+            "missing_new_draft",
+            "missing_legacy_document",
+        ):
+            if status == "missing_legacy_document":
+                return message
+            return _MISSING_SCHEMA_VERSION_DISK_BLOCK_REASON
+        if bool(getattr(result, "saveable", False)):
+            return None
+        return message
+
+    def _mark_memory_draft(self) -> None:
+        self.configuration_draft_origin = "memory"
+        self.last_version_classification = None
+        self._version_block_reason = None
+
     def load_configuration(self) -> dict[str, Any]:
         """读取当前配置；仅配置缺失时用模板生成，其它失败不拿模板掩盖。"""
         try:
@@ -195,6 +241,7 @@ class ConfigurationEditingController:
             self._warn("配置加载", f"无法加载配置文件: {failure}")
             self.config = {}
             self.seeded_configuration_from_template = False
+            self._mark_memory_draft()
         else:
             self._load_configuration_port(configuration)
         self.sync_page_read_only(self.simulation_read_only_reason())
@@ -205,16 +252,30 @@ class ConfigurationEditingController:
         try:
             self.config = dict(configuration.load())
         except FileNotFoundError:
+            self._mark_memory_draft()
             self.config = self._seed_configuration_from_template(configuration)
         except Exception as failure:  # noqa: BLE001 - 读取失败必须让用户看到，而不是带着旧配置运行
             self._warn("配置加载", f"无法加载配置文件: {failure}")
             self.config = {}
             self.seeded_configuration_from_template = False
+            self._mark_memory_draft()
         else:
             self.seeded_configuration_from_template = False
+            classification = self._classify_configuration_version(self.config)
+            block_reason = self._version_block_for(classification, "disk")
+            self.configuration_draft_origin = "disk"
+            self.last_version_classification = classification
+            self._version_block_reason = block_reason
+            if self._is_disk_missing_version(classification):
+                reason = block_reason or _MISSING_SCHEMA_VERSION_DISK_BLOCK_REASON
+                self._warn("配置加载", reason)
+                self.config = {}
+                self.seeded_configuration_from_template = False
+                self.last_load_error = ConfigurationError(reason)
 
     def _seed_configuration_from_template(self, configuration: Any) -> dict[str, Any]:
         """从只读模板生成本机当前配置；失败时告警并返回空草稿。"""
+        self._mark_memory_draft()
         self.seeded_configuration_from_template = False
         loader = self._configuration_template
         if loader is None:
@@ -232,7 +293,9 @@ class ConfigurationEditingController:
         return template
 
     def editing_read_only_reason(self) -> str | None:
-        """当前编辑文档为何只读；版本规则只由 authoring 服务判定。"""
+        """当前编辑文档为何只读；版本阻断原因优先于注入的只读结论。"""
+        if self._version_block_reason is not None:
+            return self._version_block_reason
         return self._read_only_reason()
 
     def simulation_read_only_reason(self) -> str | None:
@@ -362,6 +425,7 @@ class ConfigurationEditingController:
         except Exception as failure:  # noqa: BLE001 - 展示失败不阻断运行契约，但必须可见
             self._log(f"冻结配置同步到配置页出现未预期错误: {failure}")
             return False
+        self._mark_memory_draft()
         self.sync_page_read_only(self.simulation_read_only_reason())
         return True
 
@@ -375,6 +439,9 @@ class ConfigurationEditingController:
         """
         if self._simulation_active():
             self.last_save_error = ConfigurationError(MOCK_SIMULATION_READ_ONLY_REASON)
+            return False
+        if self._version_block_reason is not None:
+            self.last_save_error = ConfigurationError(self._version_block_reason)
             return False
         try:
             if self._configuration_author is None:
@@ -472,10 +539,20 @@ class ConfigurationEditingController:
             self.last_load_error = RuntimeError("配置快照仓储未装配")
             self._warn("加载配置失败", "配置快照仓储未装配")
             return False
+        classification: Any = None
         try:
             document = self.configuration_snapshots.load(path)
             if not isinstance(document, dict):
                 raise ValueError("配置快照根节点必须是对象")
+            classification = self._classify_configuration_version(document)
+            if self._is_disk_missing_version(classification):
+                reason = self._version_block_for(classification, "disk")
+                if reason is None:
+                    reason = str(getattr(classification, "message", ""))
+                self.last_load_error = ConfigurationError(reason)
+                self._log(f"加载配置失败: {reason}")
+                self._warn("加载配置失败", reason)
+                return False
             if self.test_config_page is None:
                 raise RuntimeError("未登记配置页，无法回填配置")
             draft = copy.deepcopy(document)
@@ -488,6 +565,9 @@ class ConfigurationEditingController:
             self._warn("加载配置失败", str(failure))
             return False
 
+        self.configuration_draft_origin = "disk"
+        self.last_version_classification = classification
+        self._version_block_reason = self._version_block_for(classification, "disk")
         self.last_configuration_snapshot = None
         self.last_save_error = None
         # 草稿与页面已经回填：后续身份通知与展示刷新失败只记录，不能把“已加载”

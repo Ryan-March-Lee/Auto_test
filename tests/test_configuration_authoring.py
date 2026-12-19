@@ -9,14 +9,18 @@ import ast
 import copy
 import json
 import unittest
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 from application.configuration_authoring import (
     ConfigurationAuthoringError,
     ConfigurationAuthoringService,
     ConfigurationEditingDocument,
+    ConfigurationVersionClassification,
+    ConfigurationVersionStatus,
     OFFICIAL_SCHEMA_VERSION,
     author_official_configuration,
+    classify_configuration_version,
     parse_db_value,
 )
 from application.configuration_draft import (
@@ -1134,6 +1138,374 @@ class ConfigurationAuthoringServiceTests(unittest.TestCase):
             "configuration.stale_formal_sections",
             {issue.code for issue in result.errors},
         )
+
+
+class ConfigurationVersionClassificationTests(unittest.TestCase):
+    """S1.3 版本分类唯一入口与无版本失败关闭契约。"""
+
+    def _assert_classification(
+        self, document, *, status, code, path, message, saveable
+    ):
+        result = classify_configuration_version(document)
+        self.assertIsInstance(result, ConfigurationVersionClassification)
+        self.assertIsInstance(result.status, ConfigurationVersionStatus)
+        self.assertIsInstance(result.status, str)
+        self.assertEqual(result.status, status)
+        self.assertEqual(result.status.value, status.value)
+        self.assertEqual(result.code, code)
+        self.assertEqual(result.path, path)
+        self.assertEqual(result.message, message)
+        self.assertIs(result.saveable, saveable)
+        return result
+
+    def test_classification_table_covers_every_version_state(self):
+        current = _flat_config()
+        current["schema_version"] = "1.2"
+        self._assert_classification(
+            current,
+            status=ConfigurationVersionStatus.CURRENT,
+            code="configuration.version.current",
+            path="schema_version",
+            message="配置版本 1.2（当前版本）",
+            saveable=True,
+        )
+
+        upgradable = _flat_config()
+        self._assert_classification(
+            upgradable,
+            status=ConfigurationVersionStatus.UPGRADABLE,
+            code="configuration.version.upgradable",
+            path="schema_version",
+            message="配置版本 1.1（保存时升级为 1.2）",
+            saveable=True,
+        )
+
+        retired = _flat_config()
+        retired["schema_version"] = "1.0"
+        self._assert_classification(
+            retired,
+            status=ConfigurationVersionStatus.RETIRED,
+            code="configuration.version.retired",
+            path="schema_version",
+            message=(
+                "1.0 配置只能查看，不能保存；请按当前模板重新创建配置"
+                "（当前写入版本 1.2）"
+            ),
+            saveable=False,
+        )
+
+        missing_new_draft = _flat_config()
+        missing_new_draft.pop("schema_version")
+        self._assert_classification(
+            missing_new_draft,
+            status=ConfigurationVersionStatus.MISSING_NEW_DRAFT,
+            code="configuration.version.missing_new_draft",
+            path="schema_version",
+            message="配置缺少 schema_version（新草稿）；保存时写入 1.2",
+            saveable=True,
+        )
+
+        for section, value in (("test_plan", {}), ("run_mapping", None)):
+            with self.subTest(section=section):
+                missing_formal = _flat_config()
+                missing_formal.pop("schema_version")
+                missing_formal[section] = value
+                self._assert_classification(
+                    missing_formal,
+                    status=ConfigurationVersionStatus.MISSING_LEGACY_DOCUMENT,
+                    code="configuration.version.missing_legacy_document",
+                    path="schema_version",
+                    message=(
+                        "配置缺少 schema_version，但包含正式运行段，无法判定为旧文档；"
+                        "请按当前模板重新创建配置（写入版本 1.2）"
+                    ),
+                    saveable=False,
+                )
+
+        legacy_field = _flat_config()
+        legacy_field.pop("schema_version")
+        legacy_field["instruments"]["power_supplies"]["DP8B1519"]["channels"]["CH1"][
+            "role"
+        ] = "gate"
+        legacy_path = (
+            "instruments.power_supplies.DP8B1519.channels.CH1.role"
+        )
+        self._assert_classification(
+            legacy_field,
+            status=ConfigurationVersionStatus.MISSING_LEGACY_DOCUMENT,
+            code="configuration.version.missing_legacy_field",
+            path=legacy_path,
+            message=(
+                "配置没有 schema_version，但包含 1.0 遗留电源字段；"
+                "请按当前模板重新创建配置（写入版本 1.2，"
+                f"问题字段: {legacy_path}）"
+            ),
+            saveable=False,
+        )
+
+        legacy_name = _flat_config()
+        legacy_name.pop("schema_version")
+        entry = legacy_name["power_supply_assignment"]["dut_amplifier"]["supplies"][
+            "carrier"
+        ]
+        entry.pop("supply_id")
+        entry["name"] = "DP8B1519"
+        name_path = (
+            "power_supply_assignment.dut_amplifier.supplies.carrier.name"
+        )
+        self._assert_classification(
+            legacy_name,
+            status=ConfigurationVersionStatus.MISSING_LEGACY_DOCUMENT,
+            code="configuration.version.missing_legacy_field",
+            path=name_path,
+            message=(
+                "配置没有 schema_version，但包含 1.0 遗留电源字段；"
+                "请按当前模板重新创建配置（写入版本 1.2，"
+                f"问题字段: {name_path}）"
+            ),
+            saveable=False,
+        )
+
+        for unknown_version in ("abc", "1.x", 12):
+            with self.subTest(unknown_version=unknown_version):
+                unknown = _flat_config()
+                unknown["schema_version"] = unknown_version
+                self._assert_classification(
+                    unknown,
+                    status=ConfigurationVersionStatus.UNKNOWN,
+                    code="configuration.version.unknown",
+                    path="schema_version",
+                    message=(
+                        f"配置版本 {unknown_version!r} 不能由当前程序保存；"
+                        "当前写入版本是 1.2"
+                    ),
+                    saveable=False,
+                )
+
+        for newer_version in ("1.3", "2.0", "1.2.0"):
+            with self.subTest(newer_version=newer_version):
+                newer = _flat_config()
+                newer["schema_version"] = newer_version
+                self._assert_classification(
+                    newer,
+                    status=ConfigurationVersionStatus.NEWER,
+                    code="configuration.version.newer",
+                    path="schema_version",
+                    message=(
+                        f"配置由更新版本写入（{newer_version}），请升级程序；"
+                        "当前支持 1.2"
+                    ),
+                    saveable=False,
+                )
+
+    def test_formal_section_takes_precedence_over_legacy_fields(self):
+        document = _flat_config()
+        document.pop("schema_version")
+        document["test_plan"] = None
+        document["instruments"]["power_supplies"]["DP8B1519"]["channels"]["CH1"][
+            "role"
+        ] = "gate"
+        self._assert_classification(
+            document,
+            status=ConfigurationVersionStatus.MISSING_LEGACY_DOCUMENT,
+            code="configuration.version.missing_legacy_document",
+            path="schema_version",
+            message=(
+                "配置缺少 schema_version，但包含正式运行段，无法判定为旧文档；"
+                "请按当前模板重新创建配置（写入版本 1.2）"
+            ),
+            saveable=False,
+        )
+
+    def test_none_and_non_mapping_documents_follow_missing_version_rules(self):
+        for document in (None, ["not", "a", "mapping"]):
+            with self.subTest(document=document):
+                self._assert_classification(
+                    document,
+                    status=ConfigurationVersionStatus.MISSING_NEW_DRAFT,
+                    code="configuration.version.missing_new_draft",
+                    path="schema_version",
+                    message="配置缺少 schema_version（新草稿）；保存时写入 1.2",
+                    saveable=True,
+                )
+
+        explicit_none = _flat_config()
+        explicit_none["schema_version"] = None
+        self._assert_classification(
+            explicit_none,
+            status=ConfigurationVersionStatus.MISSING_NEW_DRAFT,
+            code="configuration.version.missing_new_draft",
+            path="schema_version",
+            message="配置缺少 schema_version（新草稿）；保存时写入 1.2",
+            saveable=True,
+        )
+        explicit_none["run_mapping"] = {}
+        self._assert_classification(
+            explicit_none,
+            status=ConfigurationVersionStatus.MISSING_LEGACY_DOCUMENT,
+            code="configuration.version.missing_legacy_document",
+            path="schema_version",
+            message=(
+                "配置缺少 schema_version，但包含正式运行段，无法判定为旧文档；"
+                "请按当前模板重新创建配置（写入版本 1.2）"
+            ),
+            saveable=False,
+        )
+
+    def test_classification_result_is_frozen_and_exported(self):
+        import application.configuration_authoring as authoring_module
+
+        self.assertIn("classify_configuration_version", authoring_module.__all__)
+        self.assertIn("ConfigurationVersionStatus", authoring_module.__all__)
+        self.assertIn(
+            "ConfigurationVersionClassification", authoring_module.__all__
+        )
+        result = classify_configuration_version(_flat_config())
+        with self.assertRaises(FrozenInstanceError):
+            result.status = ConfigurationVersionStatus.UNKNOWN
+
+    def test_save_gate_and_block_reason_agree_with_classification(self):
+        service = ConfigurationAuthoringService()
+        documents = []
+        current = _flat_config()
+        current["schema_version"] = "1.2"
+        documents.append(current)
+        documents.append(_flat_config())
+        retired = _flat_config()
+        retired["schema_version"] = "1.0"
+        documents.append(retired)
+        missing_new_draft = _flat_config()
+        missing_new_draft.pop("schema_version")
+        documents.append(missing_new_draft)
+        missing_formal = _flat_config()
+        missing_formal.pop("schema_version")
+        missing_formal["test_plan"] = {}
+        documents.append(missing_formal)
+        legacy_field = _flat_config()
+        legacy_field.pop("schema_version")
+        legacy_field["instruments"]["power_supplies"]["DP8B1519"]["channels"]["CH1"][
+            "role"
+        ] = "gate"
+        documents.append(legacy_field)
+        unknown = _flat_config()
+        unknown["schema_version"] = "abc"
+        documents.append(unknown)
+        newer = _flat_config()
+        newer["schema_version"] = "1.3"
+        documents.append(newer)
+
+        for document in documents:
+            with self.subTest(version=document.get("schema_version")):
+                classification = classify_configuration_version(document)
+                editable = ConfigurationEditingDocument.from_mapping(document)
+                block_reason = service.save_block_reason(editable)
+                if classification.saveable:
+                    self.assertIsNone(block_reason)
+                    authored = service.author_document(editable)
+                    self.assertEqual(
+                        authored["schema_version"], OFFICIAL_SCHEMA_VERSION
+                    )
+                else:
+                    self.assertEqual(block_reason, classification.message)
+                    with self.assertRaises(
+                        ConfigurationAuthoringError
+                    ) as caught:
+                        service.author_document(editable)
+                    self.assertEqual(str(caught.exception), classification.message)
+                    self.assertEqual(caught.exception.path, classification.path)
+
+    def test_versionless_document_with_formal_sections_fails_at_schema_version(self):
+        for section in ("test_plan", "run_mapping"):
+            for value in ({}, None):
+                with self.subTest(section=section, value=value):
+                    document = _flat_config()
+                    document.pop("schema_version")
+                    document[section] = value
+                    with self.assertRaises(
+                        ConfigurationAuthoringError
+                    ) as caught:
+                        author_official_configuration(document)
+                    self.assertEqual(caught.exception.path, "schema_version")
+                    self.assertEqual(
+                        caught.exception.path,
+                        classify_configuration_version(document).path,
+                    )
+                    self.assertEqual(
+                        str(caught.exception),
+                        classify_configuration_version(document).message,
+                    )
+
+    def test_versionless_clean_draft_still_authors_as_current_version(self):
+        flat = _flat_config()
+        flat.pop("schema_version")
+        classification = classify_configuration_version(flat)
+        self.assertEqual(
+            classification.status,
+            ConfigurationVersionStatus.MISSING_NEW_DRAFT,
+        )
+        self.assertTrue(classification.saveable)
+
+        authored = author_official_configuration(flat)
+        self.assertEqual(authored["schema_version"], OFFICIAL_SCHEMA_VERSION)
+
+        draft = ConfigurationDraft.from_document(
+            flat, bindings=_bindings_for(flat)
+        ).draft
+        by_draft = ConfigurationAuthoringService().author(draft)
+        self.assertEqual(by_draft["schema_version"], OFFICIAL_SCHEMA_VERSION)
+        self.assertEqual(by_draft["test_plan"]["schema_version"], "1.2")
+        self.assertEqual(by_draft["run_mapping"]["schema_version"], "1.2")
+
+    def test_versionless_legacy_power_fields_fail_with_specific_paths(self):
+        role_document = _flat_config()
+        role_document.pop("schema_version")
+        role_document["instruments"]["power_supplies"]["DP8B1519"]["channels"][
+            "CH1"
+        ]["role"] = "gate"
+        with self.assertRaises(ConfigurationAuthoringError) as role_failure:
+            author_official_configuration(role_document)
+        self.assertEqual(
+            role_failure.exception.path,
+            "instruments.power_supplies.DP8B1519.channels.CH1.role",
+        )
+
+        name_document = _flat_config()
+        name_document.pop("schema_version")
+        entry = name_document["power_supply_assignment"]["dut_amplifier"][
+            "supplies"
+        ]["carrier"]
+        entry.pop("supply_id")
+        entry["name"] = "DP8B1519"
+        with self.assertRaises(ConfigurationAuthoringError) as name_failure:
+            author_official_configuration(name_document)
+        self.assertEqual(
+            name_failure.exception.path,
+            "power_supply_assignment.dut_amplifier.supplies.carrier.name",
+        )
+
+    def test_classification_entry_is_unique_in_domain_and_application(self):
+        definitions = []
+        for package in ("domain", "application"):
+            for path in sorted((ROOT / package).rglob("*.py")):
+                tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        if node.name == "classify_configuration_version":
+                            definitions.append(path.relative_to(ROOT).as_posix())
+        self.assertEqual(
+            definitions, ["application/configuration_authoring.py"]
+        )
+
+        presentation_definitions = []
+        for path in sorted((ROOT / "presentation").rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if node.name == "classify_configuration_version":
+                        presentation_definitions.append(
+                            path.relative_to(ROOT).as_posix()
+                        )
+        self.assertEqual(presentation_definitions, [])
 
 
 class GoldenConfigurationTests(unittest.TestCase):

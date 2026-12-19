@@ -48,6 +48,7 @@ class ConfigurationWizard(QObject):
     messageChanged = Signal()
     closeConfirmationChanged = Signal()
     wiringInvalidated = Signal()
+    configurationRebuildChanged = Signal()
 
     def __init__(
         self,
@@ -168,6 +169,18 @@ class ConfigurationWizard(QObject):
         return (self.test.read_only_reason or self.test.simulation_reason
                 or self.run_edit_block_reason())
 
+    @Property(bool, notify=configurationRebuildChanged)
+    def configurationRebuildRequired(self):
+        return bool(self.coordinator.configuration_rebuild_required())
+
+    @Slot(result=bool)
+    def rebuildConfigurationFromTemplate(self):
+        rebuilt = self.coordinator.rebuild_configuration_from_template()
+        self.configurationRebuildChanged.emit()
+        if rebuilt:
+            self.report_message("已按当前模板重新创建配置，原文件已备份到 config_backups/")
+        return rebuilt
+
     def run_edit_block_reason(self):
         if self.coordinator.state is RunFlowState.MANUAL_CLEANUP_REQUIRED:
             return "请先完成仪器清理。"
@@ -212,6 +225,7 @@ class ConfigurationWizard(QObject):
         ):
             self.report_message(f"加载配置失败：{coordinator.last_load_error}")
             return
+        self.configurationRebuildChanged.emit()
         self.report_message("")
         self.discovery.reset(self.view_model.view_state().instrument_addresses)
         self.rack.apply_projection(rack_projection)
@@ -262,6 +276,7 @@ class ConfigurationWizard(QObject):
         self.report_message("")
         coordinator = self.coordinator
         config = apply_test_mode(dict(coordinator.load_configuration()), driver_enabled)
+        self.configurationRebuildChanged.emit()
         coordinator.config = config
         self.editor.apply_config(config)
         self.discovery.reset(self.view_model.view_state().instrument_addresses)

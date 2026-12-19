@@ -6,7 +6,9 @@
   临时文件、首次保存自动创建目标目录；
 - 失败路径：序列化失败、fsync 失败、目标替换失败、目标目录创建失败或载荷不是映射时，
   已有配置文件**字节不变**、不出现半份新配置、失败原因原样上抛，且不留临时文件；
-  清理临时文件失败只记录日志，**不得**顶替原始写入异常。
+  清理临时文件失败只记录日志，**不得**顶替原始写入异常；
+- 版本变化：写回前先把磁盘上的原文件逐字节复制到同级 ``config_backups/``（S1.4）；
+  同版本覆盖与首次写入不产生备份，备份失败在写入前中止并抛 ``ConfigurationBackupError``。
 
 所有失败路径都使用隔离临时目录加故障注入，不读写真实配置文件；断言只绑定可观察契约，
 不依赖临时文件的随机命名或内部实现步骤。
@@ -18,6 +20,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from application.ports.gui_data_service import ConfigurationBackupError
 from infrastructure.config.json_config_repository import ConfigurationRepository
 from infrastructure.filesystem.atomic_json import write_json_atomic
 from infrastructure.gui_data_service import JsonConfigurationAdapter
@@ -189,6 +192,53 @@ class JsonConfigurationAdapterFailureTests(unittest.TestCase):
         self.assertEqual(str(caught.exception), "替换失败")
         self.assertTrue(any("临时文件被占用" in line for line in logs.output), logs.output)
         self.assertEqual(self.path.read_bytes(), self.original_bytes)
+
+
+class JsonConfigurationAdapterBackupTests(unittest.TestCase):
+    """适配器保存同样走“版本变化先备份、备份失败中止”的仓储契约。"""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.path = self.directory / "config.json"
+        self.adapter = JsonConfigurationAdapter(self.path)
+
+    def _backup_entries(self) -> list[Path]:
+        backups = self.directory / "config_backups"
+        return sorted(backups.iterdir()) if backups.is_dir() else []
+
+    def test_version_change_backs_up_the_previous_configuration(self):
+        original = json.dumps({"schema_version": "1.0"})
+        self.path.write_text(original, encoding="utf-8")
+
+        self.adapter.save(complete_combined_config())
+
+        entries = self._backup_entries()
+        self.assertEqual(len(entries), 1)
+        self.assertRegex(entries[0].name, r"^config\.json\.1\.0\.\d{8}T\d{6}Z\.json$")
+        self.assertEqual(entries[0].read_bytes(), original.encode("utf-8"))
+        self.assertEqual(self.adapter.load(), complete_combined_config())
+
+    def test_same_version_save_creates_no_backup(self):
+        self.adapter.save(complete_combined_config())
+        self.adapter.save(dict(complete_combined_config(), note="再次保存"))
+
+        self.assertEqual(_directory_entries(self.directory), ["config.json"])
+
+    def test_backup_failure_is_reported_as_the_port_sentinel(self):
+        original = json.dumps({"schema_version": "1.0"})
+        self.path.write_text(original, encoding="utf-8")
+
+        with patch(
+            "infrastructure.config.json_config_repository.shutil.copy2",
+            side_effect=OSError("备份失败"),
+        ):
+            with self.assertRaises(ConfigurationBackupError):
+                self.adapter.save(complete_combined_config())
+
+        self.assertEqual(self.path.read_bytes(), original.encode("utf-8"))
+        self.assertEqual(self._backup_entries(), [])
 
 
 class WriteJsonAtomicEncoderTests(unittest.TestCase):

@@ -2956,6 +2956,291 @@ class IndependentWizardTests(unittest.TestCase):
         print("QML 多轮装拆销毁证据\n" + "\n".join(reports))
 
 
+class RootConfigurationRebuildTests(unittest.TestCase):
+    """S1.4：真实装配下 1.0 根配置只读提示与显式备份重建。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QGuiApplication.instance() or QGuiApplication([])
+
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.paths = PathService(Path(temporary.name))
+        shutil.copy2(
+            Path(__file__).resolve().parents[2] / "config.mock.json",
+            self.paths.project_root,
+        )
+        legacy = _fully_valid_gui_config()
+        legacy["schema_version"] = "1.0"
+        self.legacy_raw = json.dumps(
+            legacy, ensure_ascii=False, indent=2
+        ).encode("utf-8")
+        self.paths.config_file.write_bytes(self.legacy_raw)
+        self.template_path = self.paths.project_root / "config.default.json"
+        self.template_path.write_text(
+            json.dumps(_fully_valid_gui_config(), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        self.engine, self.window, self.wizard = build_configuration_window(
+            paths=self.paths, scanner_factory=two_supply_factory,
+        )
+        self.addCleanup(self.destroy_window)
+        self._template_env = patch(
+            "infrastructure.config.config_templates.load_env_value",
+            return_value=None,
+        )
+        self._template_env.start()
+        self.addCleanup(self._template_env.stop)
+        self.window.show()
+        self.app.processEvents()
+
+    def destroy_window(self):
+        window = self.wizard.workspace.window
+        if window is not None and window.isVisible():
+            window.close()
+            if self.wizard.closeConfirmationOpen:
+                self.wizard.confirmClose(True)
+            self.app.processEvents()
+            self.assertFalse(window.isVisible(), self.wizard.message)
+        if not self.engine.is_destroyed:
+            destruction = destroy_qml_window(window, self.engine, close=False)
+            self.window = None
+            self.engine = None
+            self.wizard = None
+            del window
+            destruction.assert_released()
+
+    def _visible_control(self, name):
+        deadline = monotonic() + 5
+        while True:
+            try:
+                item = quick_control(self.window, name)
+            except AssertionError:
+                pass
+            else:
+                if item.isVisible() and item.width() > 0 and item.height() > 0:
+                    return item
+            if monotonic() >= deadline:
+                self.fail(f"控件未就绪：{name}（页面 {self.wizard.page}）")
+            self.app.processEvents()
+            sleep(0.01)
+
+    def _click(self, name):
+        self._visible_control(name)
+        click_quick_control(self.window, name)
+        self.app.processEvents()
+
+    def _start_retired_session(self):
+        self._click("welcomeWithoutDriver")
+        self.assertEqual(self.wizard.page, "discovery")
+        self.assertTrue(self.wizard.configurationRebuildRequired)
+        return self.wizard.coordinator
+
+    def test_retired_root_load_and_explicit_rebuild_backs_up_then_writes_template(self):
+        coordinator = self.wizard.coordinator
+        adapter = coordinator.gui_data_service.configuration
+        template = json.loads(self.template_path.read_text(encoding="utf-8"))
+        with patch.object(adapter, "save", wraps=adapter.save) as save_spy:
+            self._start_retired_session()
+            self.assertTrue(coordinator.configuration_rebuild_required())
+            self.assertIsNotNone(coordinator.editing_read_only_reason())
+            self.assertFalse(self.wizard.test.state["editable"])
+            self.assertEqual(self.paths.config_file.read_bytes(), self.legacy_raw)
+            self.assertFalse(
+                (self.paths.project_root / "config_backups").exists()
+            )
+            save_spy.assert_not_called()
+            self._visible_control("configurationRebuildButton")
+            self.assertIn(
+                "1.0 已停止支持",
+                quick_control(self.window, "configurationRebuildText").property("text"),
+            )
+            self.assertIn(
+                "备份", quick_control(self.window, "configurationRebuildText").property("text")
+            )
+
+            self._click("configurationRebuildButton")
+            self.app.processEvents()
+
+            save_spy.assert_called_once()
+            written = save_spy.call_args[0][0]
+            self.assertEqual(written, template)
+            self.assertIsNot(written, template)
+            saved = json.loads(self.paths.config_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved, template)
+            self.assertEqual(saved["schema_version"], "1.2")
+            backups = sorted(
+                (self.paths.project_root / "config_backups").iterdir()
+            )
+            self.assertEqual(len(backups), 1)
+            self.assertRegex(
+                backups[0].name, r"^config\.json\.1\.0\.\d{8}T\d{6}Z\.json$"
+            )
+            self.assertEqual(backups[0].read_bytes(), self.legacy_raw)
+            self.assertFalse(coordinator.configuration_rebuild_required())
+            self.assertFalse(self.wizard.configurationRebuildRequired)
+            self.assertIsNone(coordinator.editing_read_only_reason())
+            self.assertTrue(self.wizard.test.state["editable"])
+            self.assertTrue(self.wizard.power.state["editable"])
+            self.assertEqual(coordinator.config["schema_version"], "1.2")
+            self.assertEqual(coordinator.config["test_plan"], template["test_plan"])
+            self.assertEqual(
+                coordinator.config["test_frequencies"], template["test_frequencies"]
+            )
+            self.assertIn("config_backups", self.wizard.message)
+            self.app.processEvents()
+            self.assertFalse(
+                quick_control(self.window, "configurationRebuildPrompt").isVisible()
+            )
+
+    def test_invalid_templates_fail_without_save_backup_or_state_change(self):
+        coordinator = self._start_retired_session()
+        adapter = coordinator.gui_data_service.configuration
+        invalid_document = _fully_valid_gui_config()
+        invalid_document["test_plan"]["frequencies"]["values"] = []
+        mixed_test_plan = _fully_valid_gui_config()
+        mixed_test_plan["test_plan"]["schema_version"] = "1.1"
+        mixed_run_mapping = _fully_valid_gui_config()
+        mixed_run_mapping["run_mapping"]["schema_version"] = "1.1"
+        cases = (
+            ("not_current", {"schema_version": "1.1"}),
+            ("non_mapping", [["schema_version", "1.2"]]),
+            ("missing_formal_sections", {"schema_version": "1.2"}),
+            ("validation_issue", invalid_document),
+            ("mixed_test_plan_version", mixed_test_plan),
+            ("mixed_run_mapping_version", mixed_run_mapping),
+        )
+        with patch.object(adapter, "save", wraps=adapter.save) as save_spy:
+            for label, document in cases:
+                with self.subTest(label=label):
+                    self.template_path.write_text(
+                        json.dumps(document, ensure_ascii=False), encoding="utf-8"
+                    )
+                    before_config = copy.deepcopy(coordinator.config)
+                    before_fields = copy.deepcopy(self.wizard.test.fields)
+                    before_devices = copy.deepcopy(self.wizard.power.devices)
+                    self.wizard.report_message("")
+                    self.app.processEvents()
+
+                    self._click("configurationRebuildButton")
+                    self.app.processEvents()
+
+                    save_spy.assert_not_called()
+                    self.assertEqual(
+                        self.paths.config_file.read_bytes(), self.legacy_raw
+                    )
+                    self.assertFalse(
+                        (self.paths.project_root / "config_backups").exists()
+                    )
+                    self.assertTrue(coordinator.configuration_rebuild_required())
+                    self.assertTrue(self.wizard.configurationRebuildRequired)
+                    self.assertIsNotNone(coordinator.editing_read_only_reason())
+                    self.assertFalse(self.wizard.test.state["editable"])
+                    self.assertEqual(coordinator.config, before_config)
+                    self.assertEqual(self.wizard.test.fields, before_fields)
+                    self.assertEqual(self.wizard.power.devices, before_devices)
+                    self.assertIn("配置重建", self.wizard.message)
+                    if label.startswith("mixed_"):
+                        self.assertIn("schema_version", self.wizard.message)
+                        self.assertIn("必须同为当前 1.2", self.wizard.message)
+                    self.assertTrue(
+                        quick_control(
+                            self.window, "configurationRebuildPrompt"
+                        ).isVisible()
+                    )
+
+    def test_backup_and_write_failures_keep_original_retired_file(self):
+        coordinator = self._start_retired_session()
+        backups = self.paths.project_root / "config_backups"
+        backup_error = OSError("备份失败")
+        with patch(
+            "infrastructure.config.json_config_repository.shutil.copy2",
+            side_effect=backup_error,
+        ):
+            self._click("configurationRebuildButton")
+            self.app.processEvents()
+        backup_error.__traceback__ = None
+        self.assertEqual(self.paths.config_file.read_bytes(), self.legacy_raw)
+        self.assertTrue(coordinator.configuration_rebuild_required())
+        self.assertIsNotNone(coordinator.editing_read_only_reason())
+        self.assertFalse(self.wizard.test.state["editable"])
+        self.assertIn("配置重建", self.wizard.message)
+        self.assertTrue(
+            not backups.exists() or not any(backups.iterdir())
+        )
+
+        write_error = OSError("写回失败")
+        with patch(
+            "infrastructure.config.json_config_repository.write_json_atomic",
+            side_effect=write_error,
+        ):
+            self._click("configurationRebuildButton")
+            self.app.processEvents()
+        write_error.__traceback__ = None
+        self.assertEqual(self.paths.config_file.read_bytes(), self.legacy_raw)
+        self.assertTrue(coordinator.configuration_rebuild_required())
+        self.assertIsNotNone(coordinator.editing_read_only_reason())
+        self.assertFalse(self.wizard.test.state["editable"])
+        self.assertIn("写回失败", self.wizard.message)
+        entries = sorted(backups.iterdir())
+        self.assertEqual(len(entries), 1)
+        self.assertRegex(
+            entries[0].name, r"^config\.json\.1\.0\.\d{8}T\d{6}Z\.json$"
+        )
+        self.assertEqual(entries[0].read_bytes(), self.legacy_raw)
+
+
+    def test_named_1_0_snapshot_is_not_offered_as_root_rebuild(self):
+        """命名 1.0 快照加载后不得出现根配置重建入口，也不得改写根配置。"""
+        coordinator = self.wizard.coordinator
+        adapter = coordinator.gui_data_service.configuration
+        root_document = _fully_valid_gui_config()
+        root_document["test_frequencies"] = [3.3]
+        self.paths.config_file.write_text(
+            json.dumps(root_document, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        root_raw = self.paths.config_file.read_bytes()
+        repository = coordinator.configuration_snapshots
+        legacy = _fully_valid_gui_config()
+        legacy["schema_version"] = "1.0"
+        snapshot = repository.save("Legacy snapshot", legacy)
+
+        with patch.object(adapter, "save", wraps=adapter.save) as save_spy:
+            self.wizard.load_snapshot(snapshot)
+            self.app.processEvents()
+
+            self.assertEqual(self.wizard.page, "test")
+            self.assertEqual(coordinator.configuration_draft_origin, "disk")
+            self.assertEqual(
+                coordinator.last_version_classification.status.value, "retired"
+            )
+            self.assertIsNotNone(coordinator.editing_read_only_reason())
+            self.assertFalse(self.wizard.test.state["editable"])
+            self.assertFalse(coordinator.configuration_rebuild_required())
+            self.assertFalse(self.wizard.configurationRebuildRequired)
+            self.assertFalse(
+                quick_control(self.window, "configurationRebuildPrompt").isVisible()
+            )
+            self.assertFalse(
+                quick_control(self.window, "configurationRebuildButton").isVisible()
+            )
+            save_spy.assert_not_called()
+            self.assertEqual(self.paths.config_file.read_bytes(), root_raw)
+            self.assertFalse(
+                (self.paths.project_root / "config_backups").exists()
+            )
+
+            self.assertFalse(coordinator.rebuild_configuration_from_template())
+            self.app.processEvents()
+            save_spy.assert_not_called()
+            self.assertEqual(self.paths.config_file.read_bytes(), root_raw)
+            self.assertFalse(
+                (self.paths.project_root / "config_backups").exists()
+            )
+            self.assertNotIn("已按当前模板重新创建", self.wizard.message)
+
+
 class NoDriverMockPathTests(unittest.TestCase):
     def test_quick_preview_no_driver_mock_path_exits_cleanly(self):
         with TemporaryDirectory() as directory:

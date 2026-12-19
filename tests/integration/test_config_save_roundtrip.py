@@ -17,6 +17,7 @@ from infrastructure.config.json_config_repository import ConfigurationRepository
 from infrastructure.filesystem.paths import PathService
 from infrastructure.gui_data_service import JsonConfigurationAdapter
 from app.qt_composition import build_configuration_template_loader
+from tests.support.gui_contract_doubles import fully_valid_gui_config
 from tests.ui.test_gui_config_readers import _coordinator
 
 
@@ -148,6 +149,7 @@ class ConfigurationSaveRoundTripTests(unittest.TestCase):
             loaded_document = configuration.load()
             configuration.save(loaded_document)
             self.assertEqual(path.read_bytes(), saved_bytes)
+            self.assertFalse((path.parent / "config_backups").exists())
             saved = json.loads(path.read_bytes().decode("utf-8"))
             loaded = ConfigurationRepository().load(path)
 
@@ -179,6 +181,50 @@ class ConfigurationSaveRoundTripTests(unittest.TestCase):
             ),
             flush=True,
         )
+
+    def test_root_1_0_load_does_not_write_and_rebuild_backs_up_before_writing_1_2(self):
+        template = fully_valid_gui_config()
+        legacy = fully_valid_gui_config()
+        legacy["schema_version"] = "1.0"
+        raw = json.dumps(legacy, ensure_ascii=False, indent=2).encode("utf-8")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "config.json"
+            path.write_bytes(raw)
+            adapter = JsonConfigurationAdapter(path)
+            coordinator = _coordinator(
+                service=SimpleNamespace(configuration=adapter),
+                configuration_template=lambda: template,
+            )
+            coordinator.paths = PathService(root)
+            coordinator.config_path = path
+
+            loaded = coordinator.load_configuration()
+
+            self.assertEqual(loaded, legacy)
+            self.assertEqual(path.read_bytes(), raw)
+            self.assertTrue(coordinator.configuration_rebuild_required())
+            self.assertIsNotNone(coordinator.editing_read_only_reason())
+            self.assertFalse(
+                (root / "config_backups").exists()
+            )
+
+            with patch.object(adapter, "save", wraps=adapter.save) as save_spy:
+                self.assertTrue(coordinator.rebuild_configuration_from_template())
+
+            save_spy.assert_called_once()
+            self.assertEqual(save_spy.call_args[0][0], template)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved, template)
+            self.assertEqual(saved["schema_version"], "1.2")
+            backups = sorted((root / "config_backups").iterdir())
+            self.assertEqual(len(backups), 1)
+            self.assertRegex(
+                backups[0].name, r"^config\.json\.1\.0\.\d{8}T\d{6}Z\.json$"
+            )
+            self.assertEqual(backups[0].read_bytes(), raw)
+            self.assertFalse(coordinator.configuration_rebuild_required())
+            self.assertIsNone(coordinator.editing_read_only_reason())
 
 
 class StartupConfigurationSeedTests(unittest.TestCase):
@@ -216,6 +262,10 @@ class StartupConfigurationSeedTests(unittest.TestCase):
             self.assertEqual(loaded, template)
             self.assertEqual(
                 json.loads(paths.config_file.read_text(encoding="utf-8")), template
+            )
+            self.assertEqual(
+                json.loads(paths.config_file.read_text(encoding="utf-8"))["schema_version"],
+                "1.2",
             )
             self.assertTrue(coordinator.seeded_configuration_from_template)
             self.assertEqual(coordinator.configuration_draft_origin, "memory")

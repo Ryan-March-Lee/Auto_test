@@ -99,6 +99,7 @@ class ConfigurationEditingController:
         configuration_snapshots: ConfigurationSnapshotRepository | None = None,
         configuration_author: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         configuration_version_classifier: Callable[[Mapping[str, Any]], Any],
+        configuration_template_validator: Callable[[Mapping[str, Any]], Any],
         read_only_reason: Callable[[], str | None],
         simulation_active: Callable[[], bool],
         log: Callable[[str], Any],
@@ -117,6 +118,8 @@ class ConfigurationEditingController:
             raise TypeError("配置文档编写器必须可调用")
         if not callable(configuration_version_classifier):
             raise TypeError("配置版本分类器必须可调用")
+        if not callable(configuration_template_validator):
+            raise TypeError("配置模板校验器必须可调用")
         if configuration_persisted is not None and not callable(configuration_persisted):
             raise TypeError("配置持久化会话回调必须可调用")
         if configuration_loaded is not None and not callable(configuration_loaded):
@@ -127,6 +130,7 @@ class ConfigurationEditingController:
         self.configuration_snapshots = configuration_snapshots
         self._configuration_author = configuration_author
         self._configuration_version_classifier = configuration_version_classifier
+        self._configuration_template_validator = configuration_template_validator
         self._read_only_reason = read_only_reason
         self._simulation_active = simulation_active
         self._log = log
@@ -136,6 +140,9 @@ class ConfigurationEditingController:
         self._configuration_loaded = configuration_loaded
         self.seeded_configuration_from_template = False
         self.configuration_draft_origin: str = "memory"
+        # 根配置文件是否已从磁盘成功读取；命名快照/模板 seed 草稿不置位，避免把
+        # 1.0 命名快照误当成可重建的根配置。
+        self._root_configuration_loaded = False
         self.last_version_classification: Any | None = None
         self._version_block_reason: str | None = None
         self.test_config_page: TestConfigurationPagePort | None = None
@@ -230,6 +237,7 @@ class ConfigurationEditingController:
 
     def _mark_memory_draft(self) -> None:
         self.configuration_draft_origin = "memory"
+        self._root_configuration_loaded = False
         self.last_version_classification = None
         self._version_block_reason = None
 
@@ -264,6 +272,7 @@ class ConfigurationEditingController:
             classification = self._classify_configuration_version(self.config)
             block_reason = self._version_block_for(classification, "disk")
             self.configuration_draft_origin = "disk"
+            self._root_configuration_loaded = True
             self.last_version_classification = classification
             self._version_block_reason = block_reason
             if self._is_disk_missing_version(classification):
@@ -273,16 +282,25 @@ class ConfigurationEditingController:
                 self.seeded_configuration_from_template = False
                 self.last_load_error = ConfigurationError(reason)
 
+    def _read_template_copy(self) -> Any:
+        """读取默认配置模板的独立副本；不写盘，也不改写加载器返回的对象。"""
+        loader = self._configuration_template
+        if loader is None:
+            raise RuntimeError("未装配默认配置模板")
+        template = loader()
+        if isinstance(template, Mapping):
+            return copy.deepcopy(dict(template))
+        return copy.deepcopy(template)
+
     def _seed_configuration_from_template(self, configuration: Any) -> dict[str, Any]:
         """从只读模板生成本机当前配置；失败时告警并返回空草稿。"""
         self._mark_memory_draft()
         self.seeded_configuration_from_template = False
-        loader = self._configuration_template
-        if loader is None:
+        if self._configuration_template is None:
             self._warn("配置加载", "当前配置不存在，且未装配默认配置模板")
             return {}
         try:
-            template = dict(loader())
+            template = dict(self._read_template_copy())
             if not template:
                 raise ValueError("默认配置模板为空")
             configuration.save(template)
@@ -291,6 +309,118 @@ class ConfigurationEditingController:
             return {}
         self.seeded_configuration_from_template = True
         return template
+
+    def _is_retired_disk_configuration(self) -> bool:
+        """根配置文件是否为从磁盘读取的已停止支持版本文档。
+
+        命名快照加载成功后也置 ``configuration_draft_origin="disk"``，所以仅凭来源与
+        分类不足以判定“根配置需要重建”；必须叠加根配置文件已读取的状态。
+        """
+        return (
+            self._root_configuration_loaded
+            and self.configuration_draft_origin == "disk"
+            and self._classification_status(self.last_version_classification)
+            == "retired"
+        )
+
+    def configuration_rebuild_required(self) -> bool:
+        """当前草稿是否为已停止支持的磁盘 1.0 根配置，需要用户显式按模板重建。"""
+        return self._is_retired_disk_configuration()
+
+    def rebuild_configuration_from_template(self) -> bool:
+        """用户显式把已停止支持的磁盘 1.0 根配置按当前模板备份后重建。
+
+        只接受“磁盘来源且注入分类为停止支持”的根配置；先读取模板副本（不写盘），
+        再用注入分类确认模板为当前版本、用注入校验回调确认结构/域规则无问题，
+        最后才经配置端口唯一 ``save`` 走仓储备份后写回。任一失败都只告警，不改原
+        文件、草稿、页面或版本状态。写盘成功后页面回填失败时保留原只读状态，返回
+        ``False`` 并提示重新打开配置，不把“已写入”报成“未写入”。
+        """
+        if not self.configuration_rebuild_required():
+            self._warn(
+                "配置重建",
+                "当前配置不是已停止支持的磁盘 1.0 根配置，不能按模板重建",
+            )
+            return False
+        if self._configuration_template is None:
+            self._warn("配置重建", "未装配默认配置模板，无法按当前模板重建配置")
+            return False
+        try:
+            template = self._read_template_copy()
+        except (OSError, ValueError, TypeError) as failure:
+            self._warn("配置重建", f"无法读取配置模板，未重建配置: {failure}")
+            return False
+        if not isinstance(template, Mapping):
+            self._warn("配置重建", "配置模板根节点必须是对象（映射），未重建配置")
+            return False
+        classification = self._classify_configuration_version(template)
+        if self._classification_status(classification) != "current":
+            message = str(getattr(classification, "message", "") or "")
+            detail = f": {message}" if message else ""
+            self._warn("配置重建", f"配置模板版本不是当前版本，未重建配置{detail}")
+            return False
+        try:
+            validation = self._configuration_template_validator(template)
+        except (OSError, ValueError, TypeError, KeyError) as failure:
+            self._warn("配置重建", f"配置模板校验失败，未重建配置: {failure}")
+            return False
+        issues = getattr(validation, "issues", None)
+        if issues is None:
+            self._warn("配置重建", "配置模板校验结果不可判定，未重建配置")
+            return False
+        try:
+            issue_list = tuple(issues)
+        except TypeError:
+            self._warn("配置重建", "配置模板校验结果不可判定，未重建配置")
+            return False
+        if issue_list:
+            messages = []
+            for issue in issue_list:
+                path = getattr(issue, "path", None)
+                message = getattr(issue, "message", None)
+                if message is None:
+                    message = str(issue)
+                messages.append(f"{path}: {message}" if path else str(message))
+            self._warn(
+                "配置重建",
+                "配置模板校验未通过，未重建配置: " + "；".join(messages),
+            )
+            return False
+        try:
+            configuration = self._configuration_port()
+            configuration.save(dict(template))
+        except (OSError, ValueError, TypeError) as failure:
+            self._warn("配置重建", f"按模板重建配置失败，原配置保持不变: {failure}")
+            return False
+        try:
+            self.commit_draft(copy.deepcopy(dict(template)))
+        except ConfigBackfillError as failure:
+            # 写盘已经成功：不能把“已写入”报成“未写入”，也不清空版本只读状态伪造成功。
+            message = (
+                "配置已按模板写入，但页面回填失败，请重新打开配置: "
+                f"{failure}"
+            )
+            self.last_save_error = ConfigurationError(message)
+            self._warn("配置重建", message)
+            return False
+        self.seeded_configuration_from_template = False
+        self.configuration_draft_origin = "disk"
+        self._root_configuration_loaded = True
+        self.last_version_classification = classification
+        self._version_block_reason = None
+        self.last_load_error = None
+        self.last_save_error = None
+        self._notify_safely(
+            "配置已按模板重建，但只读状态同步失败",
+            lambda: self.sync_page_read_only(self.simulation_read_only_reason()),
+        )
+        self._notify_safely(
+            "配置已按模板重建，但会话失效通知失败", self._notify_configuration_persisted
+        )
+        self._notify_safely(
+            "配置已按模板重建，但界面变更通知失败", self.notify_configuration_changed
+        )
+        return True
 
     def editing_read_only_reason(self) -> str | None:
         """当前编辑文档为何只读；版本阻断原因优先于注入的只读结论。"""
@@ -566,6 +696,7 @@ class ConfigurationEditingController:
             return False
 
         self.configuration_draft_origin = "disk"
+        self._root_configuration_loaded = False
         self.last_version_classification = classification
         self._version_block_reason = self._version_block_for(classification, "disk")
         self.last_configuration_snapshot = None

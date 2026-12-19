@@ -24,6 +24,15 @@ RESULT_SOURCE_RUN = "run"
 RESULT_SOURCE_STAGE = "stage"
 
 
+class ConfigurationBackupError(OSError):
+    """写回正式配置前的备份失败（端口层可判别哨兵）。
+
+    根配置重建必须“先备份、成功后才写回”：备份失败时原文件与目录都保持重建前的状态，
+    应用层据此区分“备份失败”和“写回失败的其他 ``OSError``”，不把两种失败混成一句
+    通用错误。具体的备份位置与文件名由持久化实现决定，端口只声明可判别的异常类型。
+    """
+
+
 @dataclass(frozen=True)
 class ResultFileDto:
     result_id: str

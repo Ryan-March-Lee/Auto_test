@@ -435,6 +435,22 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(code, launcher.EXIT_CONFIG_ERROR)
         self.assertIn("test_plan", error.getvalue())
 
+    def test_validate_config_reports_retired_1_0_root_with_rebuild_instruction(self):
+        """根 1.0 配置给出“停止支持 + 重新创建”的明确失败（S1.4 契约）。"""
+        document = json.loads(CONFIG_FIXTURE.read_text(encoding="utf-8"))
+        for section in (document, document["test_plan"], document["run_mapping"]):
+            section["schema_version"] = "1.0"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(json.dumps(document), encoding="utf-8")
+            with patch("infrastructure.config.json_io.CONFIG_FILE", path):
+                error = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(error):
+                    code = launcher.main(["--validate-config"])
+        self.assertEqual(code, launcher.EXIT_CONFIG_ERROR)
+        self.assertIn("配置版本 1.0 已停止支持", error.getvalue())
+        self.assertIn("重新创建", error.getvalue())
+
     def test_unknown_argument_returns_argument_error(self):
         with redirect_stderr(io.StringIO()):
             self.assertEqual(launcher.main(["--unknown-option"]), 2)

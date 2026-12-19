@@ -1927,6 +1927,151 @@ class ConfigurationLoadTests(unittest.TestCase):
         )
 
 
+class RootConfigurationRebuildCoordinatorTests(unittest.TestCase):
+    """S1.4：协调器注入模板校验回调并转发 1.0 根配置的显式重建。"""
+
+    @staticmethod
+    def _legacy():
+        return {"schema_version": "1.0", "test_frequencies": [1.0]}
+
+    @staticmethod
+    def _valid_template():
+        from tests.support.gui_contract_doubles import fully_valid_gui_config
+
+        return fully_valid_gui_config()
+
+    def test_retired_root_load_is_read_only_and_does_not_save(self):
+        service = MagicMock()
+        legacy = self._legacy()
+        service.configuration.load.return_value = legacy
+        loader = MagicMock(return_value=self._valid_template())
+        coordinator = _coordinator(service=service, configuration_template=loader)
+        page = _Page()
+        coordinator.bind_test_config_page(page)
+
+        loaded = coordinator.load_configuration()
+
+        self.assertEqual(loaded, legacy)
+        self.assertEqual(coordinator.config, legacy)
+        service.configuration.save.assert_not_called()
+        loader.assert_not_called()
+        self.assertTrue(coordinator.configuration_rebuild_required())
+        self.assertIsNotNone(coordinator.editing_read_only_reason())
+        self.assertEqual(coordinator.configuration_draft_origin, "disk")
+        self.assertEqual(
+            coordinator.last_version_classification.status.value, "retired"
+        )
+        self.assertIsNotNone(page.read_only_reasons[-1])
+
+    def test_rebuild_configuration_from_template_forwards_success(self):
+        service = MagicMock()
+        legacy = self._legacy()
+        service.configuration.load.return_value = legacy
+        template = self._valid_template()
+        loader = MagicMock(return_value=template)
+        coordinator = _coordinator(service=service, configuration_template=loader)
+        page = _Page()
+        coordinator.bind_test_config_page(page)
+        coordinator.load_configuration()
+
+        self.assertTrue(coordinator.rebuild_configuration_from_template())
+
+        loader.assert_called_once_with()
+        service.configuration.save.assert_called_once()
+        written = service.configuration.save.call_args[0][0]
+        self.assertEqual(written, template)
+        self.assertIsNot(written, template)
+        self.assertEqual(coordinator.config, template)
+        self.assertEqual(coordinator.configuration_draft_origin, "disk")
+        self.assertEqual(
+            coordinator.last_version_classification.status.value, "current"
+        )
+        self.assertIsNone(coordinator.editing_read_only_reason())
+        self.assertFalse(coordinator.configuration_rebuild_required())
+        self.assertIsNone(page.read_only_reasons[-1])
+
+    def test_rebuild_rejects_template_missing_formal_sections_without_saving(self):
+        service = MagicMock()
+        legacy = self._legacy()
+        service.configuration.load.return_value = legacy
+        loader = MagicMock(return_value={"schema_version": "1.2"})
+        coordinator = _coordinator(service=service, configuration_template=loader)
+        coordinator.load_configuration()
+
+        self.assertFalse(coordinator.rebuild_configuration_from_template())
+
+        service.configuration.save.assert_not_called()
+        self.assertEqual(coordinator.warnings[-1][0], "配置重建")
+        self.assertIn("test_plan", coordinator.warnings[-1][1])
+        self.assertIn("run_mapping", coordinator.warnings[-1][1])
+        self.assertEqual(coordinator.config, legacy)
+        self.assertTrue(coordinator.configuration_rebuild_required())
+        self.assertIsNotNone(coordinator.editing_read_only_reason())
+
+    def test_rebuild_rejects_non_current_template_without_saving(self):
+        service = MagicMock()
+        legacy = self._legacy()
+        service.configuration.load.return_value = legacy
+        loader = MagicMock(
+            return_value={
+                "schema_version": "1.1",
+                "test_plan": {},
+                "run_mapping": {},
+            }
+        )
+        coordinator = _coordinator(service=service, configuration_template=loader)
+        coordinator.load_configuration()
+
+        self.assertFalse(coordinator.rebuild_configuration_from_template())
+
+        service.configuration.save.assert_not_called()
+        self.assertEqual(coordinator.warnings[-1][0], "配置重建")
+        self.assertEqual(coordinator.config, legacy)
+        self.assertTrue(coordinator.configuration_rebuild_required())
+
+    def test_rebuild_save_failure_keeps_retired_state_and_reports_warning(self):
+        service = MagicMock()
+        legacy = self._legacy()
+        service.configuration.load.return_value = legacy
+        service.configuration.save.side_effect = OSError("写回失败")
+        template = self._valid_template()
+        loader = MagicMock(return_value=template)
+        coordinator = _coordinator(service=service, configuration_template=loader)
+        coordinator.load_configuration()
+
+        self.assertFalse(coordinator.rebuild_configuration_from_template())
+
+        service.configuration.save.assert_called_once()
+        self.assertEqual(coordinator.warnings[-1][0], "配置重建")
+        self.assertIn("写回失败", coordinator.warnings[-1][1])
+        self.assertEqual(coordinator.config, legacy)
+        self.assertTrue(coordinator.configuration_rebuild_required())
+        self.assertIsNotNone(coordinator.editing_read_only_reason())
+
+    def test_rebuild_write_succeeded_but_backfill_failed_reports_written_fact(self):
+        service = MagicMock()
+        legacy = self._legacy()
+        service.configuration.load.return_value = legacy
+        template = self._valid_template()
+        loader = MagicMock(return_value=template)
+        coordinator = _coordinator(service=service, configuration_template=loader)
+        page = _Page(apply_error=ConfigBackfillError("页面拒绝回填"))
+        coordinator.bind_test_config_page(page)
+        coordinator.load_configuration()
+
+        self.assertFalse(coordinator.rebuild_configuration_from_template())
+
+        service.configuration.save.assert_called_once()
+        self.assertEqual(coordinator.warnings[-1][0], "配置重建")
+        self.assertIn("页面回填失败", coordinator.warnings[-1][1])
+        self.assertIn("重新打开配置", coordinator.warnings[-1][1])
+        self.assertIsNotNone(coordinator.last_save_error)
+        self.assertIn("页面回填失败", str(coordinator.last_save_error))
+        self.assertEqual(coordinator.config, legacy)
+        self.assertTrue(coordinator.configuration_rebuild_required())
+        self.assertIsNotNone(coordinator.editing_read_only_reason())
+
+
 class FeedbackCallbackTests(unittest.TestCase):
     def test_feedback_callbacks_are_required(self):
         for missing in ("log", "warn", "error"):

@@ -1,10 +1,23 @@
+import copy
 import json
+import re
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
-from infrastructure.config.json_config_repository import ConfigurationRepository
+from application.configuration_authoring import ConfigurationAuthoringService
+from application.ports.gui_data_service import ConfigurationBackupError
+from infrastructure.config.json_config_repository import (
+    ConfigurationRepository,
+    JsonConfigurationRepository,
+    load_combined_configuration,
+)
 from tests.config_fixtures import complete_combined_config
+
+
+BACKUP_NAME = re.compile(r"^config\.json\.(1\.0|unknown)\.\d{8}T\d{6}Z\.json$")
 
 
 class ConfigurationRepositoryTests(unittest.TestCase):
@@ -163,6 +176,332 @@ class ConfigurationRepositoryTests(unittest.TestCase):
             ),
             [issue.message for issue in result.validation.errors],
         )
+
+
+class ConfigurationBackupTests(unittest.TestCase):
+    """版本变化写回前先备份原文件；备份失败在写入前中止（S1.4 契约）。
+
+    断言只绑定可观察契约：备份目录位置、备份文件名与逐字节内容、原文件在被拒绝时
+    保持原样，以及“备份失败”与“写回失败”两种 ``OSError`` 可判别。
+    """
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.path = self.directory / "config.json"
+        self.repository = JsonConfigurationRepository()
+
+    def _backup_entries(self) -> list[Path]:
+        backups = self.directory / "config_backups"
+        return sorted(backups.iterdir()) if backups.is_dir() else []
+
+    def _write_disk_document(self, payload: str) -> bytes:
+        self.path.write_text(payload, encoding="utf-8")
+        return self.path.read_bytes()
+
+    def test_same_version_save_creates_no_backup(self):
+        self._write_disk_document(json.dumps({"schema_version": "1.2", "note": "旧"}))
+
+        self.repository.save_document(self.path, {"schema_version": "1.2", "note": "新"})
+
+        self.assertEqual(self._backup_entries(), [])
+        self.assertEqual(
+            json.loads(self.path.read_text(encoding="utf-8")), {"schema_version": "1.2", "note": "新"}
+        )
+
+    def test_initial_save_creates_no_backup(self):
+        self.repository.save_document(self.path, {"schema_version": "1.2"})
+
+        self.assertEqual(self._backup_entries(), [])
+
+    def test_retired_1_0_document_is_backed_up_byte_for_byte(self):
+        original = self._write_disk_document(json.dumps({"schema_version": "1.0"}))
+
+        self.repository.save_document(self.path, {"schema_version": "1.2"})
+
+        entries = self._backup_entries()
+        self.assertEqual(len(entries), 1)
+        self.assertRegex(entries[0].name, BACKUP_NAME)
+        self.assertIn(".1.0.", entries[0].name)
+        self.assertEqual(entries[0].read_bytes(), original)
+        self.assertEqual(
+            json.loads(self.path.read_text(encoding="utf-8")), {"schema_version": "1.2"}
+        )
+
+    def test_upgradable_1_1_document_is_backed_up_on_version_change(self):
+        original = self._write_disk_document(json.dumps({"schema_version": "1.1"}))
+
+        self.repository.save_document(self.path, {"schema_version": "1.2"})
+
+        entries = self._backup_entries()
+        self.assertEqual(len(entries), 1)
+        self.assertIn(".1.1.", entries[0].name)
+        self.assertEqual(entries[0].read_bytes(), original)
+
+    def test_unreadable_disk_document_is_backed_up_as_unknown_version(self):
+        for payload in ("{不是 JSON", "[1, 2]"):
+            with self.subTest(payload=payload):
+                directory = tempfile.TemporaryDirectory()
+                self.addCleanup(directory.cleanup)
+                self.directory = Path(directory.name)
+                self.path = self.directory / "config.json"
+                original = self._write_disk_document(payload)
+
+                self.repository.save_document(self.path, {"schema_version": "1.2"})
+
+                entries = self._backup_entries()
+                self.assertEqual(len(entries), 1)
+                self.assertIn(".unknown.", entries[0].name)
+                self.assertRegex(entries[0].name, BACKUP_NAME)
+                self.assertEqual(entries[0].read_bytes(), original)
+
+    def test_backup_failure_aborts_before_writing(self):
+        original = self._write_disk_document(json.dumps({"schema_version": "1.0"}))
+
+        with patch(
+            "infrastructure.config.json_config_repository.shutil.copy2",
+            side_effect=OSError("备份磁盘已满"),
+        ), patch(
+            "infrastructure.config.json_config_repository.write_json_atomic"
+        ) as write_json_atomic:
+            with self.assertRaises(ConfigurationBackupError) as caught:
+                self.repository.save_document(self.path, {"schema_version": "1.2"})
+
+        self.assertIn("备份磁盘已满", str(caught.exception))
+        write_json_atomic.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(self._backup_entries(), [])
+
+    def test_write_failure_keeps_original_bytes_and_the_completed_backup(self):
+        original = self._write_disk_document(json.dumps({"schema_version": "1.0"}))
+
+        with patch(
+            "infrastructure.filesystem.atomic_json.os.replace",
+            side_effect=OSError("替换失败"),
+        ):
+            with self.assertRaises(OSError) as caught:
+                self.repository.save_document(self.path, {"schema_version": "1.2"})
+
+        self.assertNotIsInstance(caught.exception, ConfigurationBackupError)
+        self.assertIn("替换失败", str(caught.exception))
+        self.assertEqual(self.path.read_bytes(), original)
+        entries = self._backup_entries()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].read_bytes(), original)
+
+    def test_existing_backup_for_the_same_timestamp_fails_closed(self):
+        """同名备份已存在时失败关闭：不覆盖既有副本、不写回、原文件与副本都不变。"""
+        original = self._write_disk_document(json.dumps({"schema_version": "1.0"}))
+        backups = self.directory / "config_backups"
+        backups.mkdir()
+        existing = backups / "config.json.1.0.20261219T084807Z.json"
+        previous_generation = b'{"schema_version": "1.0", "generation": "previous"}'
+        existing.write_bytes(previous_generation)
+
+        with patch(
+            "infrastructure.config.json_config_repository.datetime"
+        ) as clock, patch(
+            "infrastructure.config.json_config_repository.write_json_atomic"
+        ) as write_json_atomic:
+            clock.now.return_value = datetime(2026, 12, 19, 8, 48, 7, tzinfo=timezone.utc)
+            with self.assertRaises(ConfigurationBackupError) as caught:
+                self.repository.save_document(self.path, {"schema_version": "1.2"})
+
+        self.assertIn("备份文件已存在", str(caught.exception))
+        self.assertIn("拒绝覆盖", str(caught.exception))
+        write_json_atomic.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(existing.read_bytes(), previous_generation)
+        self.assertEqual(self._backup_entries(), [existing])
+
+    def test_backup_name_keeps_the_utc_timestamp_format(self):
+        """正常备份仍用 ``YYYYMMDDTHHMMSSZ`` 命名，不因冲突检查改变格式。"""
+        self._write_disk_document(json.dumps({"schema_version": "1.0"}))
+
+        with patch(
+            "infrastructure.config.json_config_repository.datetime"
+        ) as clock:
+            clock.now.return_value = datetime(2026, 12, 19, 8, 48, 7, tzinfo=timezone.utc)
+            self.repository.save_document(self.path, {"schema_version": "1.2"})
+
+        entries = self._backup_entries()
+        self.assertEqual(
+            [entry.name for entry in entries],
+            ["config.json.1.0.20261219T084807Z.json"],
+        )
+        self.assertRegex(entries[0].name, BACKUP_NAME)
+
+    def test_non_mapping_payload_is_rejected_without_backup(self):
+        original = self._write_disk_document(json.dumps({"schema_version": "1.0"}))
+
+        with self.assertRaises(ValueError) as caught:
+            self.repository.save_document(self.path, [("schema_version", "1.0")])
+
+        self.assertEqual(str(caught.exception), "JSON 根节点必须是映射")
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertFalse((self.directory / "config_backups").exists())
+
+
+class CombinedConfigurationRootVersionTests(unittest.TestCase):
+    """根 1.0 只给“停止支持 + 重新创建”；未知/更高版本保留原通用文案。"""
+
+    def test_retired_1_0_root_points_at_recreating_the_configuration(self):
+        document = complete_combined_config()
+        for section in (document, document["test_plan"], document["run_mapping"]):
+            section["schema_version"] = "1.0"
+
+        result = load_combined_configuration(document)
+
+        retired = [
+            issue
+            for issue in result.validation.errors
+            if issue.path == "schema_version"
+            and "配置版本 1.0 已停止支持" in issue.message
+        ]
+        self.assertEqual(len(retired), 1, result.validation.messages())
+        self.assertIn("重新创建", retired[0].message)
+        self.assertFalse(result.valid)
+
+    def test_unknown_and_newer_root_versions_keep_the_generic_message(self):
+        for version in ("9.0", "2.0"):
+            with self.subTest(version=version):
+                result = load_combined_configuration({"schema_version": version})
+
+                root_errors = [
+                    issue
+                    for issue in result.validation.errors
+                    if issue.path == "schema_version"
+                    and "配置根节点" in issue.message
+                ]
+                self.assertEqual(len(root_errors), 1, result.validation.messages())
+                self.assertIn("必须是 1.1 或 1.2", root_errors[0].message)
+                self.assertNotIn("停止支持", root_errors[0].message)
+
+
+class TemplateDocumentValidationTests(unittest.TestCase):
+    """模板副本校验：只报告结构与域问题，不编写、不改写、不落盘（S1.4 委托入口）。"""
+
+    def setUp(self):
+        self.service = ConfigurationAuthoringService()
+
+    def test_current_template_has_no_issues(self):
+        result = self.service.validate_template_document(complete_combined_config())
+
+        self.assertEqual(result.issues, ())
+
+    def test_non_mapping_document_is_reported_at_the_configuration_path(self):
+        result = self.service.validate_template_document([("schema_version", "1.2")])
+
+        self.assertEqual(len(result.issues), 1)
+        issue = result.issues[0]
+        self.assertEqual((issue.path, issue.code, issue.severity), ("configuration", "configuration.template", "error"))
+
+    def test_missing_formal_sections_are_reported_per_section(self):
+        result = self.service.validate_template_document({})
+
+        self.assertEqual(
+            {(issue.path, issue.code) for issue in result.issues},
+            {("test_plan", "configuration.template"), ("run_mapping", "configuration.template")},
+        )
+
+    def test_test_plan_version_must_match_the_current_root_version(self):
+        template = complete_combined_config()
+        template["test_plan"]["schema_version"] = "1.1"
+        before = copy.deepcopy(template)
+
+        with patch("application.configuration_authoring.TestPlan.from_dict") as from_dict:
+            result = self.service.validate_template_document(template)
+
+        from_dict.assert_not_called()
+        self.assertEqual(
+            [(issue.path, issue.code) for issue in result.issues],
+            [("test_plan.schema_version", "configuration.template")],
+        )
+        self.assertFalse(result.valid)
+        self.assertIn("必须同为当前 1.2", result.issues[0].message)
+        self.assertEqual(template, before, "模板校验不得改写版本字段")
+
+    def test_run_mapping_version_must_match_the_current_root_version(self):
+        template = complete_combined_config()
+        template["run_mapping"]["schema_version"] = "1.1"
+
+        result = self.service.validate_template_document(template)
+
+        self.assertEqual(
+            [(issue.path, issue.code) for issue in result.issues],
+            [("run_mapping.schema_version", "configuration.template")],
+        )
+
+    def test_root_version_must_be_current_even_when_sections_are(self):
+        template = complete_combined_config()
+        template["schema_version"] = "1.1"
+
+        result = self.service.validate_template_document(template)
+
+        self.assertEqual(
+            [(issue.path, issue.code) for issue in result.issues],
+            [("schema_version", "configuration.template")],
+        )
+
+    def test_three_inconsistent_versions_are_reported_at_each_section(self):
+        template = complete_combined_config()
+        template["schema_version"] = "1.2"
+        template["test_plan"]["schema_version"] = "1.1"
+        template["run_mapping"]["schema_version"] = "1.0"
+
+        result = self.service.validate_template_document(template)
+
+        self.assertEqual(
+            {issue.path for issue in result.issues},
+            {"test_plan.schema_version", "run_mapping.schema_version"},
+        )
+        self.assertTrue(
+            all(issue.code == "configuration.template" for issue in result.issues)
+        )
+
+    def test_missing_root_or_section_version_is_rejected(self):
+        for target in (None, "test_plan", "run_mapping"):
+            with self.subTest(target=target):
+                template = complete_combined_config()
+                if target is None:
+                    template.pop("schema_version")
+                    expected = "schema_version"
+                else:
+                    template[target].pop("schema_version")
+                    expected = f"{target}.schema_version"
+
+                result = self.service.validate_template_document(template)
+
+                self.assertEqual([issue.path for issue in result.issues], [expected])
+
+    def test_domain_problems_are_projected_without_authoring_the_document(self):
+        template = complete_combined_config()
+        template["test_plan"]["frequencies"]["values"] = []
+        before = json.loads(json.dumps(template))
+
+        result = self.service.validate_template_document(template)
+
+        self.assertTrue(
+            any(issue.path == "frequencies.values" and issue.code == "configuration.template" for issue in result.issues),
+            [f"{issue.path}: {issue.message}" for issue in result.issues],
+        )
+        self.assertEqual(template, before, "模板校验不得改写输入文档")
+        self.assertEqual(template["schema_version"], "1.2")
+
+    def test_unparseable_section_is_converted_to_a_structured_issue(self):
+        template = complete_combined_config()
+
+        with patch(
+            "application.configuration_authoring.TestPlan.from_dict",
+            side_effect=ValueError("段无法解析"),
+        ):
+            result = self.service.validate_template_document(template)
+
+        plan_issues = [issue for issue in result.issues if issue.path == "test_plan"]
+        self.assertEqual(len(plan_issues), 1, [issue.path for issue in result.issues])
+        self.assertEqual(plan_issues[0].code, "configuration.template")
+        self.assertIn("段无法解析", plan_issues[0].message)
 
 
 if __name__ == "__main__":

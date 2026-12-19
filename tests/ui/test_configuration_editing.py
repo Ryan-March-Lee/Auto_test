@@ -9,7 +9,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
-from application.configuration_authoring import classify_configuration_version
+from application.configuration_authoring import (
+    ConfigurationAuthoringService,
+    classify_configuration_version,
+)
 from application.errors import ConfigurationError
 from presentation.qt.config_projection import ConfigBackfillError
 from presentation.qt.configuration_editing import (
@@ -100,6 +103,10 @@ def _saveable_config():
     }
 
 
+def _valid_template_validation(_template):
+    return SimpleNamespace(issues=())
+
+
 def _controller(
     *,
     repository=None,
@@ -112,6 +119,7 @@ def _controller(
     loaded=None,
     template=None,
     classifier=None,
+    template_validator=None,
     author=None,
 ):
     return ConfigurationEditingController(
@@ -122,6 +130,9 @@ def _controller(
         configuration_author=author
         or (lambda config: {**config, "schema_version": "1.2"}),
         configuration_version_classifier=classifier or classify_configuration_version,
+        configuration_template_validator=(
+            template_validator or _valid_template_validation
+        ),
         read_only_reason=read_only or (lambda: None),
         simulation_active=lambda: simulation,
         log=lambda _message: None,
@@ -273,6 +284,7 @@ class ConfigurationEditingControllerTests(unittest.TestCase):
         controller = ConfigurationEditingController(
             configuration_provider=MagicMock(side_effect=RuntimeError("unavailable")),
             configuration_version_classifier=classify_configuration_version,
+            configuration_template_validator=_valid_template_validation,
             read_only_reason=lambda: None,
             simulation_active=lambda: False,
             log=lambda _message: None,
@@ -293,6 +305,7 @@ class ConfigurationEditingControllerTests(unittest.TestCase):
             configuration_provider=MagicMock(side_effect=FileNotFoundError("port missing")),
             configuration_template=template,
             configuration_version_classifier=classify_configuration_version,
+            configuration_template_validator=_valid_template_validation,
             read_only_reason=lambda: None,
             simulation_active=lambda: False,
             log=lambda _message: None,
@@ -318,6 +331,7 @@ class ConfigurationEditingControllerTests(unittest.TestCase):
             repository,
             configuration_template=template,
             configuration_version_classifier=classify_configuration_version,
+            configuration_template_validator=_valid_template_validation,
             read_only_reason=lambda: None,
             simulation_active=lambda: False,
             log=lambda _message: None,
@@ -384,11 +398,34 @@ class ConfigurationEditingControllerTests(unittest.TestCase):
                 simulation_active=lambda: False,
                 log=lambda _message: None,
                 warn=lambda _title, _message: None,
+                configuration_template_validator=_valid_template_validation,
             )
         with self.assertRaises(TypeError):
             ConfigurationEditingController(
                 MagicMock(),
                 configuration_version_classifier=object(),
+                configuration_template_validator=_valid_template_validation,
+                read_only_reason=lambda: None,
+                simulation_active=lambda: False,
+                log=lambda _message: None,
+                warn=lambda _title, _message: None,
+            )
+
+    def test_constructor_requires_a_callable_template_validator(self):
+        with self.assertRaises(TypeError):
+            ConfigurationEditingController(
+                MagicMock(),
+                configuration_version_classifier=classify_configuration_version,
+                read_only_reason=lambda: None,
+                simulation_active=lambda: False,
+                log=lambda _message: None,
+                warn=lambda _title, _message: None,
+            )
+        with self.assertRaises(TypeError):
+            ConfigurationEditingController(
+                MagicMock(),
+                configuration_version_classifier=classify_configuration_version,
+                configuration_template_validator=object(),
                 read_only_reason=lambda: None,
                 simulation_active=lambda: False,
                 log=lambda _message: None,
@@ -406,6 +443,7 @@ class ConfigurationEditingControllerTests(unittest.TestCase):
             controller = ConfigurationEditingController(
                 port,
                 configuration_version_classifier=classify_configuration_version,
+                configuration_template_validator=_valid_template_validation,
                 read_only_reason=lambda: None,
                 simulation_active=lambda: False,
                 log=lambda _message: None,
@@ -456,6 +494,7 @@ class ConfigurationEditingControllerTests(unittest.TestCase):
         controller = ConfigurationEditingController(
             repository,
             configuration_version_classifier=classify_configuration_version,
+            configuration_template_validator=_valid_template_validation,
             read_only_reason=lambda: None,
             simulation_active=lambda: False,
             log=lambda _message: None,
@@ -708,6 +747,7 @@ class ConfigurationEditingControllerTests(unittest.TestCase):
             MagicMock(),
             configuration_snapshots=snapshots,
             configuration_version_classifier=classify_configuration_version,
+            configuration_template_validator=_valid_template_validation,
             read_only_reason=lambda: None,
             simulation_active=lambda: False,
             log=logs.append,
@@ -757,6 +797,7 @@ class ConfigurationEditingControllerTests(unittest.TestCase):
             MagicMock(),
             configuration_snapshots=snapshots,
             configuration_version_classifier=classify_configuration_version,
+            configuration_template_validator=_valid_template_validation,
             read_only_reason=lambda: None,
             simulation_active=lambda: False,
             log=lambda _message: None,
@@ -836,6 +877,728 @@ class ConfigurationEditingControllerTests(unittest.TestCase):
                 modules.add(node.module)
         forbidden = ("application_coordinator", "instrument", "workers", "run_session", "simulated_run")
         self.assertFalse([module for module in modules if module.startswith(forbidden)])
+
+    def _retired_controller(
+        self,
+        *,
+        port=None,
+        template=None,
+        template_validator=None,
+        changed=None,
+        persisted=None,
+    ):
+        warnings = []
+        loader = template if callable(template) else (lambda: template)
+        if template is None:
+            loader = None
+        if port is None:
+            port = MagicMock()
+            port.load.return_value = {
+                "schema_version": "1.0",
+                "test_frequencies": [1.0],
+            }
+        controller = ConfigurationEditingController(
+            port,
+            configuration_template=loader,
+            configuration_version_classifier=classify_configuration_version,
+            configuration_template_validator=(
+                template_validator or _valid_template_validation
+            ),
+            read_only_reason=lambda: None,
+            simulation_active=lambda: False,
+            log=lambda _message: None,
+            warn=lambda title, message: warnings.append((title, message)),
+            configuration_changed=changed,
+            configuration_persisted=persisted,
+        )
+        controller.warnings = warnings
+        controller.load_configuration()
+        return controller, port
+
+    @staticmethod
+    def _template_config():
+        return {
+            "schema_version": "1.2",
+            "test_plan": {"marker": True},
+            "run_mapping": {},
+        }
+
+    @staticmethod
+    def _retired_snapshot(controller, page):
+        return (
+            controller.config,
+            controller.configuration_draft_origin,
+            controller.last_version_classification,
+            controller._version_block_reason,
+            controller.editing_read_only_reason(),
+            controller.seeded_configuration_from_template,
+            controller.last_load_error,
+            page.config,
+            tuple(page.applied),
+            tuple(page.read_only),
+        )
+
+    def test_retired_root_configuration_loads_read_only_without_writing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            original = {"schema_version": "1.0", "test_frequencies": [1.0]}
+            raw = json.dumps(original, ensure_ascii=False, indent=2).encode("utf-8")
+            path.write_bytes(raw)
+            port = _FileConfigurationPort(path)
+            loader = MagicMock(return_value=self._template_config())
+            validator = MagicMock(return_value=SimpleNamespace(issues=()))
+            warnings = []
+            controller = ConfigurationEditingController(
+                port,
+                configuration_template=loader,
+                configuration_version_classifier=classify_configuration_version,
+                configuration_template_validator=validator,
+                read_only_reason=lambda: None,
+                simulation_active=lambda: False,
+                log=lambda _message: None,
+                warn=lambda title, message: warnings.append((title, message)),
+            )
+            page = _Page()
+            controller.bind_test_config_page(page)
+
+            loaded = controller.load_configuration()
+
+            self.assertEqual(loaded, original)
+            self.assertEqual(controller.config, original)
+            self.assertEqual(controller.configuration_draft_origin, "disk")
+            self.assertEqual(
+                controller.last_version_classification.status.value, "retired"
+            )
+            self.assertTrue(controller.configuration_rebuild_required())
+            self.assertIsNotNone(controller.editing_read_only_reason())
+            self.assertEqual(
+                controller.editing_read_only_reason(),
+                controller.last_version_classification.message,
+            )
+            self.assertEqual(page.read_only[-1], controller.editing_read_only_reason())
+            self.assertEqual(port.saved, [])
+            self.assertEqual(path.read_bytes(), raw)
+            loader.assert_not_called()
+            validator.assert_not_called()
+            self.assertEqual(warnings, [])
+            self.assertFalse(controller.save_configuration())
+            self.assertEqual(port.saved, [])
+            self.assertEqual(path.read_bytes(), raw)
+
+    def test_explicit_rebuild_reads_template_then_saves_once_and_restores_editing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            original = {"schema_version": "1.0", "test_frequencies": [1.0]}
+            raw = json.dumps(original, ensure_ascii=False, indent=2).encode("utf-8")
+            path.write_bytes(raw)
+            port = _FileConfigurationPort(path)
+            template = self._template_config()
+            events = []
+
+            def loader():
+                events.append(("template", list(port.saved), path.read_bytes()))
+                return template
+
+            def validator(document):
+                self.assertEqual(document, template)
+                self.assertIsNot(document, template)
+                events.append(("validate", list(port.saved), path.read_bytes()))
+                return SimpleNamespace(issues=())
+
+            changed = MagicMock()
+            persisted = MagicMock()
+            warnings = []
+            controller = ConfigurationEditingController(
+                port,
+                configuration_template=loader,
+                configuration_version_classifier=classify_configuration_version,
+                configuration_template_validator=validator,
+                read_only_reason=lambda: None,
+                simulation_active=lambda: False,
+                log=lambda _message: None,
+                warn=lambda title, message: warnings.append((title, message)),
+                configuration_changed=changed,
+                configuration_persisted=persisted,
+            )
+            page = _Page()
+            page.config = {"old": True}
+            controller.bind_test_config_page(page)
+            controller.load_configuration()
+            before_events = len(events)
+
+            self.assertTrue(controller.configuration_rebuild_required())
+            self.assertTrue(controller.rebuild_configuration_from_template())
+
+            self.assertEqual(
+                events[before_events:],
+                [("template", [], raw), ("validate", [], raw)],
+            )
+            self.assertEqual(len(port.saved), 1)
+            self.assertEqual(port.saved[0], template)
+            self.assertIsNot(port.saved[0], template)
+            self.assertEqual(
+                json.loads(path.read_text(encoding="utf-8")), template
+            )
+            self.assertNotEqual(path.read_bytes(), raw)
+            self.assertEqual(controller.config, template)
+            self.assertIsNot(controller.config, template)
+            self.assertIs(page.config, controller.config)
+            self.assertEqual(page.applied, [template])
+            self.assertFalse(controller.seeded_configuration_from_template)
+            self.assertEqual(controller.configuration_draft_origin, "disk")
+            self.assertEqual(
+                controller.last_version_classification.status.value, "current"
+            )
+            self.assertIsNone(controller.editing_read_only_reason())
+            self.assertIsNone(controller._version_block_reason)
+            self.assertIsNone(controller.last_load_error)
+            self.assertIsNone(controller.last_save_error)
+            self.assertFalse(controller.configuration_rebuild_required())
+            self.assertIsNone(page.read_only[-1])
+            changed.assert_called_once_with()
+            persisted.assert_called_once_with()
+
+    def test_explicit_rebuild_works_without_bound_pages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            original = {"schema_version": "1.0", "test_frequencies": [1.0]}
+            raw = json.dumps(original, ensure_ascii=False, indent=2).encode("utf-8")
+            path.write_bytes(raw)
+            port = _FileConfigurationPort(path)
+            template = self._template_config()
+            controller, _ = self._retired_controller(
+                port=port, template=lambda: template
+            )
+
+            self.assertTrue(controller.rebuild_configuration_from_template())
+
+            self.assertEqual(controller.config, template)
+            self.assertEqual(len(port.saved), 1)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), template)
+
+    def test_explicit_rebuild_rejects_invalid_templates_without_writing_or_state_change(self):
+        cases = (
+            ("non_mapping", [("schema_version", "1.2")]),
+            ("not_current_1_1", {"schema_version": "1.1"}),
+            ("not_current_1_0", {"schema_version": "1.0"}),
+            ("missing_version", {"test_plan": {}, "run_mapping": {}}),
+            ("newer", {"schema_version": "1.3"}),
+        )
+        for label, template in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "config.json"
+                original = {"schema_version": "1.0", "test_frequencies": [1.0]}
+                raw = json.dumps(original, ensure_ascii=False, indent=2).encode("utf-8")
+                path.write_bytes(raw)
+                port = _FileConfigurationPort(path)
+                loader = MagicMock(return_value=template)
+                validator = MagicMock(return_value=SimpleNamespace(issues=()))
+                warnings = []
+                controller = ConfigurationEditingController(
+                    port,
+                    configuration_template=loader,
+                    configuration_version_classifier=classify_configuration_version,
+                    configuration_template_validator=validator,
+                    read_only_reason=lambda: None,
+                    simulation_active=lambda: False,
+                    log=lambda _message: None,
+                    warn=lambda title, message: warnings.append((title, message)),
+                )
+                page = _Page()
+                controller.bind_test_config_page(page)
+                controller.load_configuration()
+                before = self._retired_snapshot(controller, page)
+
+                self.assertFalse(controller.rebuild_configuration_from_template())
+
+                self.assertEqual(warnings[-1][0], "配置重建")
+                loader.assert_called_once_with()
+                validator.assert_not_called()
+                self.assertEqual(port.saved, [])
+                self.assertEqual(path.read_bytes(), raw)
+                self.assertEqual(self._retired_snapshot(controller, page), before)
+                self.assertTrue(controller.configuration_rebuild_required())
+
+    def test_explicit_rebuild_rejects_a_mixed_version_template_without_writing(self):
+        """根 1.2 但正式段 1.1 的模板不得进入写盘；状态、页面与原文件都不变。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            original = {"schema_version": "1.0", "test_frequencies": [1.0]}
+            raw = json.dumps(original, ensure_ascii=False, indent=2).encode("utf-8")
+            path.write_bytes(raw)
+            port = _FileConfigurationPort(path)
+            template = {
+                "schema_version": "1.2",
+                "test_plan": {"marker": True, "schema_version": "1.1"},
+                "run_mapping": {"schema_version": "1.2"},
+            }
+            warnings = []
+            controller = ConfigurationEditingController(
+                port,
+                configuration_template=lambda: template,
+                configuration_version_classifier=classify_configuration_version,
+                configuration_template_validator=(
+                    ConfigurationAuthoringService().validate_template_document
+                ),
+                read_only_reason=lambda: None,
+                simulation_active=lambda: False,
+                log=lambda _message: None,
+                warn=lambda title, message: warnings.append((title, message)),
+            )
+            page = _Page()
+            page.config = {"old": True}
+            controller.bind_test_config_page(page)
+            controller.load_configuration()
+            before = self._retired_snapshot(controller, page)
+
+            self.assertFalse(controller.rebuild_configuration_from_template())
+
+            self.assertEqual(warnings[-1][0], "配置重建")
+            self.assertIn("test_plan.schema_version", warnings[-1][1])
+            self.assertIn("必须同为当前 1.2", warnings[-1][1])
+            self.assertEqual(port.saved, [])
+            self.assertEqual(path.read_bytes(), raw)
+            self.assertFalse((Path(directory) / "config_backups").exists())
+            self.assertEqual(self._retired_snapshot(controller, page), before)
+            self.assertTrue(controller.configuration_rebuild_required())
+
+    def test_explicit_rebuild_rejects_template_validation_issues(self):
+        for label, issues in (
+            (
+                "error",
+                (SimpleNamespace(path="test_plan", message="坏字段", severity="error"),),
+            ),
+            (
+                "warning",
+                (
+                    SimpleNamespace(
+                        path="run_mapping", message="警告字段", severity="warning"
+                    ),
+                ),
+            ),
+            ("unjudgeable_missing_issues", None),
+            ("unjudgeable_non_iterable", 5),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "config.json"
+                original = {"schema_version": "1.0", "test_frequencies": [1.0]}
+                raw = json.dumps(original, ensure_ascii=False, indent=2).encode("utf-8")
+                path.write_bytes(raw)
+                port = _FileConfigurationPort(path)
+                template = self._template_config()
+                validator = MagicMock(
+                    return_value=(
+                        SimpleNamespace() if issues is None else SimpleNamespace(issues=issues)
+                    )
+                )
+                warnings = []
+                controller = ConfigurationEditingController(
+                    port,
+                    configuration_template=lambda: template,
+                    configuration_version_classifier=classify_configuration_version,
+                    configuration_template_validator=validator,
+                    read_only_reason=lambda: None,
+                    simulation_active=lambda: False,
+                    log=lambda _message: None,
+                    warn=lambda title, message: warnings.append((title, message)),
+                )
+                page = _Page()
+                controller.bind_test_config_page(page)
+                controller.load_configuration()
+                before = self._retired_snapshot(controller, page)
+
+                self.assertFalse(controller.rebuild_configuration_from_template())
+
+                self.assertEqual(warnings[-1][0], "配置重建")
+                validator.assert_called_once_with(template)
+                self.assertEqual(port.saved, [])
+                self.assertEqual(path.read_bytes(), raw)
+                self.assertEqual(self._retired_snapshot(controller, page), before)
+
+    def test_explicit_rebuild_rejects_template_missing_formal_sections(self):
+        from application.configuration_authoring import ConfigurationAuthoringService
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            original = {"schema_version": "1.0", "test_frequencies": [1.0]}
+            raw = json.dumps(original, ensure_ascii=False, indent=2).encode("utf-8")
+            path.write_bytes(raw)
+            port = _FileConfigurationPort(path)
+            template = {"schema_version": "1.2"}
+            warnings = []
+            controller = ConfigurationEditingController(
+                port,
+                configuration_template=lambda: template,
+                configuration_version_classifier=classify_configuration_version,
+                configuration_template_validator=(
+                    ConfigurationAuthoringService().validate_template_document
+                ),
+                read_only_reason=lambda: None,
+                simulation_active=lambda: False,
+                log=lambda _message: None,
+                warn=lambda title, message: warnings.append((title, message)),
+            )
+            page = _Page()
+            controller.bind_test_config_page(page)
+            controller.load_configuration()
+            before = self._retired_snapshot(controller, page)
+
+            self.assertFalse(controller.rebuild_configuration_from_template())
+
+            self.assertEqual(warnings[-1][0], "配置重建")
+            self.assertIn("test_plan", warnings[-1][1])
+            self.assertIn("run_mapping", warnings[-1][1])
+            self.assertEqual(port.saved, [])
+            self.assertEqual(path.read_bytes(), raw)
+            self.assertEqual(self._retired_snapshot(controller, page), before)
+
+    def test_explicit_rebuild_rejects_validator_exceptions(self):
+        for error in (
+            OSError("io"),
+            ValueError("value"),
+            TypeError("type"),
+            KeyError("key"),
+        ):
+            with self.subTest(error=type(error).__name__), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "config.json"
+                original = {"schema_version": "1.0", "test_frequencies": [1.0]}
+                raw = json.dumps(original, ensure_ascii=False, indent=2).encode("utf-8")
+                path.write_bytes(raw)
+                port = _FileConfigurationPort(path)
+                template = self._template_config()
+
+                def fail_validator(_document, failure=error):
+                    raise failure
+
+                warnings = []
+                controller = ConfigurationEditingController(
+                    port,
+                    configuration_template=lambda: template,
+                    configuration_version_classifier=classify_configuration_version,
+                    configuration_template_validator=fail_validator,
+                    read_only_reason=lambda: None,
+                    simulation_active=lambda: False,
+                    log=lambda _message: None,
+                    warn=lambda title, message: warnings.append((title, message)),
+                )
+                page = _Page()
+                controller.bind_test_config_page(page)
+                controller.load_configuration()
+                before = self._retired_snapshot(controller, page)
+
+                self.assertFalse(controller.rebuild_configuration_from_template())
+
+                self.assertEqual(warnings[-1][0], "配置重建")
+                self.assertIn(str(error), warnings[-1][1])
+                self.assertEqual(port.saved, [])
+                self.assertEqual(path.read_bytes(), raw)
+                self.assertEqual(self._retired_snapshot(controller, page), before)
+
+    def test_explicit_rebuild_template_read_failures_keep_state(self):
+        for label, loader in (
+            ("missing_loader", None),
+            ("loader_raises", lambda: (_ for _ in ()).throw(OSError("坏模板"))),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "config.json"
+                original = {"schema_version": "1.0", "test_frequencies": [1.0]}
+                raw = json.dumps(original, ensure_ascii=False, indent=2).encode("utf-8")
+                path.write_bytes(raw)
+                port = _FileConfigurationPort(path)
+                warnings = []
+                controller = ConfigurationEditingController(
+                    port,
+                    configuration_template=loader,
+                    configuration_version_classifier=classify_configuration_version,
+                    configuration_template_validator=_valid_template_validation,
+                    read_only_reason=lambda: None,
+                    simulation_active=lambda: False,
+                    log=lambda _message: None,
+                    warn=lambda title, message: warnings.append((title, message)),
+                )
+                page = _Page()
+                controller.bind_test_config_page(page)
+                controller.load_configuration()
+                before = self._retired_snapshot(controller, page)
+
+                self.assertFalse(controller.rebuild_configuration_from_template())
+
+                self.assertEqual(warnings[-1][0], "配置重建")
+                self.assertEqual(port.saved, [])
+                self.assertEqual(path.read_bytes(), raw)
+                self.assertEqual(self._retired_snapshot(controller, page), before)
+
+    def test_explicit_rebuild_backup_or_write_failure_keeps_original_and_state(self):
+        from application.ports.gui_data_service import ConfigurationBackupError
+
+        for failure in (
+            ConfigurationBackupError("备份失败"),
+            OSError("写回失败"),
+        ):
+            with self.subTest(failure=type(failure).__name__), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "config.json"
+                original = {"schema_version": "1.0", "test_frequencies": [1.0]}
+                raw = json.dumps(original, ensure_ascii=False, indent=2).encode("utf-8")
+                path.write_bytes(raw)
+                port = _FileConfigurationPort(path)
+                port.save = MagicMock(side_effect=failure)
+                template = self._template_config()
+                warnings = []
+                controller = ConfigurationEditingController(
+                    port,
+                    configuration_template=lambda: template,
+                    configuration_version_classifier=classify_configuration_version,
+                    configuration_template_validator=_valid_template_validation,
+                    read_only_reason=lambda: None,
+                    simulation_active=lambda: False,
+                    log=lambda _message: None,
+                    warn=lambda title, message: warnings.append((title, message)),
+                )
+                page = _Page()
+                controller.bind_test_config_page(page)
+                controller.load_configuration()
+                before = self._retired_snapshot(controller, page)
+
+                self.assertFalse(controller.rebuild_configuration_from_template())
+
+                port.save.assert_called_once_with(template)
+                self.assertEqual(warnings[-1][0], "配置重建")
+                self.assertIn(str(failure), warnings[-1][1])
+                self.assertEqual(path.read_bytes(), raw)
+                self.assertEqual(self._retired_snapshot(controller, page), before)
+                self.assertTrue(controller.configuration_rebuild_required())
+
+    def test_named_1_0_snapshot_is_not_a_root_rebuild_candidate(self):
+        """命名快照加载后也置磁盘来源，但不能进入根配置的“备份重建”入口。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            root_document = {"schema_version": "1.2", "test_frequencies": [3.3]}
+            root_raw = json.dumps(
+                root_document, ensure_ascii=False, indent=2
+            ).encode("utf-8")
+            path.write_bytes(root_raw)
+            port = _FileConfigurationPort(path)
+            snapshot_document = {"schema_version": "1.0", "test_frequencies": [1.0]}
+            snapshots = MagicMock()
+            snapshots.load.return_value = snapshot_document
+            loader = MagicMock(return_value=self._template_config())
+            validator = MagicMock(return_value=SimpleNamespace(issues=()))
+            warnings = []
+            controller = ConfigurationEditingController(
+                port,
+                configuration_template=loader,
+                configuration_snapshots=snapshots,
+                configuration_version_classifier=classify_configuration_version,
+                configuration_template_validator=validator,
+                read_only_reason=lambda: None,
+                simulation_active=lambda: False,
+                log=lambda _message: None,
+                warn=lambda title, message: warnings.append((title, message)),
+            )
+            page = _Page()
+            controller.bind_test_config_page(page)
+            controller.load_configuration()
+            self.assertFalse(controller.configuration_rebuild_required())
+            self.assertEqual(port.saved, [])
+
+            self.assertTrue(
+                controller.load_named_configuration("configurations/x/x.json")
+            )
+
+            self.assertEqual(controller.configuration_draft_origin, "disk")
+            self.assertEqual(
+                controller.last_version_classification.status.value, "retired"
+            )
+            self.assertIsNotNone(controller.editing_read_only_reason())
+            self.assertFalse(controller.configuration_rebuild_required())
+            self.assertFalse(controller.rebuild_configuration_from_template())
+
+            self.assertEqual(warnings[-1][0], "配置重建")
+            loader.assert_not_called()
+            validator.assert_not_called()
+            self.assertEqual(port.saved, [])
+            self.assertEqual(path.read_bytes(), root_raw)
+            self.assertFalse((Path(directory) / "config_backups").exists())
+
+    def test_named_1_0_snapshot_displaces_a_retired_root_rebuild_candidate(self):
+        """先读 1.0 根、再成功加载 1.0 命名快照后，重建入口只属于根配置现场。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            root_document = {"schema_version": "1.0", "test_frequencies": [1.0]}
+            root_raw = json.dumps(
+                root_document, ensure_ascii=False, indent=2
+            ).encode("utf-8")
+            path.write_bytes(root_raw)
+            port = _FileConfigurationPort(path)
+            snapshots = MagicMock()
+            snapshots.load.return_value = {
+                "schema_version": "1.0",
+                "test_frequencies": [2.0],
+            }
+            loader = MagicMock(return_value=self._template_config())
+            validator = MagicMock(return_value=SimpleNamespace(issues=()))
+            warnings = []
+            controller = ConfigurationEditingController(
+                port,
+                configuration_template=loader,
+                configuration_snapshots=snapshots,
+                configuration_version_classifier=classify_configuration_version,
+                configuration_template_validator=validator,
+                read_only_reason=lambda: None,
+                simulation_active=lambda: False,
+                log=lambda _message: None,
+                warn=lambda title, message: warnings.append((title, message)),
+            )
+            page = _Page()
+            controller.bind_test_config_page(page)
+            controller.load_configuration()
+            self.assertTrue(controller.configuration_rebuild_required())
+
+            self.assertTrue(
+                controller.load_named_configuration("configurations/x/x.json")
+            )
+
+            self.assertFalse(controller.configuration_rebuild_required())
+            self.assertFalse(controller.rebuild_configuration_from_template())
+            self.assertEqual(port.saved, [])
+            self.assertEqual(path.read_bytes(), root_raw)
+            self.assertFalse((Path(directory) / "config_backups").exists())
+
+    def test_failed_named_snapshot_load_keeps_the_root_rebuild_candidate(self):
+        """命名快照加载失败不得改写根配置现场，重建入口仍只对根 1.0 成立。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            root_document = {"schema_version": "1.0", "test_frequencies": [1.0]}
+            root_raw = json.dumps(
+                root_document, ensure_ascii=False, indent=2
+            ).encode("utf-8")
+            path.write_bytes(root_raw)
+            port = _FileConfigurationPort(path)
+            snapshots = MagicMock()
+            snapshots.load.side_effect = OSError("坏快照")
+            warnings = []
+            controller = ConfigurationEditingController(
+                port,
+                configuration_template=lambda: self._template_config(),
+                configuration_snapshots=snapshots,
+                configuration_version_classifier=classify_configuration_version,
+                configuration_template_validator=_valid_template_validation,
+                read_only_reason=lambda: None,
+                simulation_active=lambda: False,
+                log=lambda _message: None,
+                warn=lambda title, message: warnings.append((title, message)),
+            )
+            page = _Page()
+            controller.bind_test_config_page(page)
+            controller.load_configuration()
+            self.assertTrue(controller.configuration_rebuild_required())
+
+            self.assertFalse(
+                controller.load_named_configuration("configurations/x/x.json")
+            )
+
+            self.assertEqual(warnings[-1][0], "加载配置失败")
+            self.assertTrue(controller.configuration_rebuild_required())
+            self.assertEqual(port.saved, [])
+            self.assertEqual(path.read_bytes(), root_raw)
+
+    def test_explicit_rebuild_reports_a_successful_write_when_backfill_fails(self):
+        """写盘成功但页面回填失败：返回失败、保留只读，并明确报告“已写入”。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            original = {"schema_version": "1.0", "test_frequencies": [1.0]}
+            raw = json.dumps(original, ensure_ascii=False, indent=2).encode("utf-8")
+            path.write_bytes(raw)
+            port = _FileConfigurationPort(path)
+            template = self._template_config()
+            warnings = []
+            controller = ConfigurationEditingController(
+                port,
+                configuration_template=lambda: template,
+                configuration_version_classifier=classify_configuration_version,
+                configuration_template_validator=_valid_template_validation,
+                read_only_reason=lambda: None,
+                simulation_active=lambda: False,
+                log=lambda _message: None,
+                warn=lambda title, message: warnings.append((title, message)),
+            )
+            port.save = MagicMock(wraps=port.save)
+            page = _Page(apply_error=ConfigBackfillError("页面拒绝回填"))
+            controller.bind_test_config_page(page)
+            controller.load_configuration()
+
+            self.assertFalse(controller.rebuild_configuration_from_template())
+
+            port.save.assert_called_once_with(template)
+            self.assertEqual(
+                json.loads(path.read_text(encoding="utf-8")), template
+            )
+            self.assertEqual(json.loads(path.read_text())["schema_version"], "1.2")
+            self.assertEqual(warnings[-1][0], "配置重建")
+            self.assertIn("页面回填失败", warnings[-1][1])
+            self.assertIn("重新打开配置", warnings[-1][1])
+            self.assertIsInstance(controller.last_save_error, ConfigurationError)
+            self.assertIn("页面回填失败", str(controller.last_save_error))
+            self.assertEqual(controller.config, original)
+            self.assertIsNotNone(controller.editing_read_only_reason())
+            self.assertTrue(controller.configuration_rebuild_required())
+
+    def test_explicit_rebuild_rejected_for_ordinary_or_memory_configuration(self):
+        for document in (
+            {"schema_version": "1.2"},
+            {"schema_version": "1.1"},
+        ):
+            with self.subTest(version=document["schema_version"]):
+                repository = MagicMock()
+                repository.load.return_value = document
+                loader = MagicMock(return_value=self._template_config())
+                validator = MagicMock(return_value=SimpleNamespace(issues=()))
+                warnings = []
+                controller = ConfigurationEditingController(
+                    repository,
+                    configuration_template=loader,
+                    configuration_version_classifier=classify_configuration_version,
+                    configuration_template_validator=validator,
+                    read_only_reason=lambda: None,
+                    simulation_active=lambda: False,
+                    log=lambda _message: None,
+                    warn=lambda title, message: warnings.append((title, message)),
+                )
+                controller.load_configuration()
+                before = controller.config
+
+                self.assertFalse(controller.configuration_rebuild_required())
+                self.assertFalse(controller.rebuild_configuration_from_template())
+
+                self.assertEqual(warnings[-1][0], "配置重建")
+                loader.assert_not_called()
+                validator.assert_not_called()
+                repository.save.assert_not_called()
+                self.assertEqual(controller.config, before)
+
+        repository = MagicMock()
+        loader = MagicMock(return_value=self._template_config())
+        validator = MagicMock(return_value=SimpleNamespace(issues=()))
+        warnings = []
+        controller = ConfigurationEditingController(
+            repository,
+            configuration_template=loader,
+            configuration_version_classifier=classify_configuration_version,
+            configuration_template_validator=validator,
+            read_only_reason=lambda: None,
+            simulation_active=lambda: False,
+            log=lambda _message: None,
+            warn=lambda title, message: warnings.append((title, message)),
+        )
+        controller.config = {"schema_version": "1.2"}
+
+        self.assertEqual(controller.configuration_draft_origin, "memory")
+        self.assertFalse(controller.configuration_rebuild_required())
+        self.assertFalse(controller.rebuild_configuration_from_template())
+        self.assertEqual(warnings[-1][0], "配置重建")
+        loader.assert_not_called()
+        validator.assert_not_called()
+        repository.save.assert_not_called()
 
     def test_controller_consumes_injected_classification_without_version_rules(self):
         path = Path(__file__).parents[2] / "presentation" / "qt" / "configuration_editing.py"

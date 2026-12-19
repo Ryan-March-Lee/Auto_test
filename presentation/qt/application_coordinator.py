@@ -134,6 +134,9 @@ class ApplicationCoordinator:
             configuration_snapshots=configuration_snapshots,
             configuration_author=self._author_configuration_document,
             configuration_version_classifier=ConfigurationAuthoringService().classify_version,
+            configuration_template_validator=(
+                ConfigurationAuthoringService().validate_template_document
+            ),
             read_only_reason=lambda: ConfigurationAuthoringService().save_block_reason(
                 ConfigurationEditingDocument.from_mapping(self.config)
             ),
@@ -504,6 +507,14 @@ class ApplicationCoordinator:
     def editing_read_only_reason(self) -> str | None:
         """当前编辑文档为何只读；可编辑时返回 ``None``。"""
         return self._configuration_editing.editing_read_only_reason()
+
+    def configuration_rebuild_required(self) -> bool:
+        """当前根配置是否为已停止支持、需要显式按模板重建的磁盘配置。"""
+        return self._configuration_editing.configuration_rebuild_required()
+
+    def rebuild_configuration_from_template(self) -> bool:
+        """委托编辑控制器执行 1.0 根配置的显式备份后模板重建。"""
+        return self._configuration_editing.rebuild_configuration_from_template()
 
     @property
     def _mock_paths(self) -> Any:

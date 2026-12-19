@@ -47,3 +47,6 @@ hardware/smoke_*_result.local.json
 
 # Private agent config and prompt system (local-only, never commit)
 /.opencode/
+
+# 1.0 root configuration backups (PG-06 S1.4; created next to config.json)
+/config_backups/

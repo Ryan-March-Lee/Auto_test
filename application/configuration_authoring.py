@@ -84,6 +84,7 @@ from domain.configuration.models import (
     SUPPORTED_SCHEMA_VERSION,
     TestPlan,
     validate_run_configuration,
+    validate_test_plan,
 )
 from domain.configuration.rules import (
     validate_hardware_connections,
@@ -131,6 +132,8 @@ EDITING_SECTION_FIELDS = frozenset(
 _CODE_POWER_PLAN = "configuration.power_plan"
 _CODE_RUN_VALIDATION = "configuration.run_validation"
 _CODE_HARDWARE_CONNECTIONS = "configuration.hardware_connections"
+# 模板副本校验的来源码：模板不是编辑草稿，问题统一挂在“模板”这个边界上。
+_CODE_TEMPLATE = "configuration.template"
 # 独立电源页负责的正式校验路径（domain 在 ``path`` 上区分问题位置）。
 # 页面归属按“电源字段”划分：同一个问题只由一个页面报告，测试参数/设备连接的故障
 # 不会以“电源配置校验失败”的名义出现，也不会在参数页重复报告电源问题。
@@ -407,6 +410,113 @@ class ConfigurationAuthoringService:
         """返回文档版本的结构化分类结果；委托唯一模块入口，供注入回调消费。"""
         return classify_configuration_version(document)
 
+    def validate_template_document(
+        self, document: Mapping[str, Any]
+    ) -> ValidationResult:
+        """校验一份**模板副本**的结构与域规则，不编写、不改写、不落盘。
+
+        根配置重建只接受一份可解析、且正式段结构完整的模板：本方法只回答“这份模板
+        能不能作为重建来源”，因此
+
+        - 不调用任何编写入口（不 ``author``、不补 ``schema_version``、不改写输入）；
+        - 不执行硬件连接校验（模板不是现场装配，不能拿真机冲突拒绝重建）；
+        - 不复制版本集合：根与 ``test_plan`` / ``run_mapping`` 的 ``schema_version``
+          必须同为 :data:`OFFICIAL_SCHEMA_VERSION`，比较只引用这一既有常量；调用方的
+          版本分类仍负责根版本的分类与用户提示，本方法独立作为模板契约使用。
+
+        输入非对象、缺 ``test_plan`` / ``run_mapping`` 正式段、或段本身无法解析
+        （``TestPlan`` / ``RunResourceMapping`` 解析抛 ``TypeError`` / ``ValueError`` /
+        ``KeyError``）时，都会转成对应路径的结构化问题返回，异常不抛给控制器。正式段
+        齐备后先核对版本一致性：根或任一正式段的版本缺失、为 1.1/未知/更高版本、或三者
+        不同值时，在解析与域校验之前失败关闭，只在 ``schema_version`` /
+        ``test_plan.schema_version`` / ``run_mapping.schema_version`` 上返回
+        ``configuration.template`` 问题，模板不进入 ``author`` 或写盘。版本一致且为当前
+        版本时调用 ``validate_test_plan`` 与
+        ``validate_run_configuration(require_runnable=False)``，问题码统一为
+        ``configuration.template``；``require_runnable=False`` 保证“尚未排序的空计划”
+        这类可保存状态不被模板校验误拦。两处校验对同一字段会给出同一问题，投影后按
+        ``(path, code, message, severity)`` 去重，用户不会看到重复行。
+        """
+        issues: list[ValidationIssue] = []
+        if not isinstance(document, Mapping):
+            return ValidationResult(
+                issues=(
+                    ValidationIssue(
+                        path="configuration",
+                        code=_CODE_TEMPLATE,
+                        message="配置模板必须是 JSON 对象（映射），收到 "
+                        f"{type(document).__name__}",
+                    ),
+                )
+            )
+        sections: dict[str, Mapping[str, Any]] = {}
+        for section, missing_message in (
+            ("test_plan", "缺少正式测试方案配置段"),
+            ("run_mapping", "缺少正式运行映射配置段"),
+        ):
+            data = document.get(section)
+            if not isinstance(data, Mapping):
+                issues.append(
+                    ValidationIssue(
+                        path=section, code=_CODE_TEMPLATE, message=missing_message
+                    )
+                )
+                continue
+            sections[section] = data
+        if len(sections) != 2:
+            return ValidationResult(issues=tuple(issues))
+
+        version_issues = [
+            _template_version_issue(path, found)
+            for path, found in (
+                ("schema_version", document.get("schema_version")),
+                (
+                    "test_plan.schema_version",
+                    sections["test_plan"].get("schema_version"),
+                ),
+                (
+                    "run_mapping.schema_version",
+                    sections["run_mapping"].get("schema_version"),
+                ),
+            )
+            if found != OFFICIAL_SCHEMA_VERSION
+        ]
+        if version_issues:
+            # 版本不一致时解析/域校验的结论不可信：先失败关闭，不进入 author 或写盘。
+            return ValidationResult(issues=tuple(issues + version_issues))
+
+        try:
+            plan = TestPlan.from_dict(sections["test_plan"])
+        except (TypeError, ValueError, KeyError) as failure:
+            issues.append(_template_parse_issue("test_plan", failure))
+            plan = None
+        try:
+            mapping = RunResourceMapping.from_dict(sections["run_mapping"])
+        except (TypeError, ValueError, KeyError) as failure:
+            issues.append(_template_parse_issue("run_mapping", failure))
+            mapping = None
+        if plan is None or mapping is None:
+            return ValidationResult(issues=tuple(issues))
+
+        plan_result = validate_test_plan(plan)
+        configuration_result = validate_run_configuration(
+            RunConfiguration(plan, mapping), require_runnable=False
+        )
+        seen: set[tuple[str, str, str, str]] = set()
+        for source in (
+            *plan_result.errors,
+            *plan_result.warnings,
+            *configuration_result.errors,
+            *configuration_result.warnings,
+        ):
+            issue = _validation_issue(source, _CODE_TEMPLATE)
+            key = (issue.path, issue.code, issue.message, issue.severity)
+            if key in seen:
+                continue
+            seen.add(key)
+            issues.append(issue)
+        return ValidationResult(issues=tuple(issues))
+
     def stale_formal_sections(
         self, document: ConfigurationEditingDocument
     ) -> tuple[ValidationIssue, ...]:
@@ -557,6 +667,37 @@ def _validation_issue(issue: ConfigIssue, code: str) -> ValidationIssue:
         code=code,
         message=issue.message,
         severity="warning" if issue.level == "warning" else "error",
+    )
+
+
+def _template_version_issue(path: str, found: Any) -> ValidationIssue:
+    """模板根/正式段的版本必须同为当前写入版本；返回该路径上的结构化问题。
+
+    只引用 :data:`OFFICIAL_SCHEMA_VERSION`（``SUPPORTED_SCHEMA_VERSION`` 的既有导出），
+    不新造版本集合，也不改写模板里的版本字段。
+    """
+    return ValidationIssue(
+        path=path,
+        code=_CODE_TEMPLATE,
+        message=(
+            f"模板根/正式段版本必须同为当前 {OFFICIAL_SCHEMA_VERSION}；"
+            f"{path} 实际为 {found!r}"
+        ),
+    )
+
+
+def _template_parse_issue(section: str, failure: Exception) -> ValidationIssue:
+    """把模板正式段解析失败转成该段路径上的结构化问题。
+
+    ``TestPlan`` / ``RunResourceMapping`` 的 ``from_dict`` 对部分畸形输入会抛
+    ``TypeError`` / ``ValueError`` / ``KeyError``；模板校验的职责是“拒绝重建”，不是把
+    异常抛给控制器，因此统一落成 ``configuration.template`` 错误并保留原始说明。
+    """
+    detail = str(failure) or type(failure).__name__
+    return ValidationIssue(
+        path=section,
+        code=_CODE_TEMPLATE,
+        message=f"{section} 无法解析为正式配置段：{detail}",
     )
 
 

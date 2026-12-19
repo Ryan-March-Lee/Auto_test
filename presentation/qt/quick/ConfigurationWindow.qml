@@ -302,7 +302,8 @@ ApplicationWindow {
     }
     Label {
         objectName: "wizardMessage"
-        anchors.top: parent.top
+        anchors.top: configurationRebuildPrompt.visible ? configurationRebuildPrompt.bottom : parent.top
+        anchors.topMargin: configurationRebuildPrompt.visible ? 8 : 0
         anchors.horizontalCenter: parent.horizontalCenter
         width: Math.min(parent.width - 24, 560)
         text: root.wizard.message
@@ -312,6 +313,47 @@ ApplicationWindow {
         padding: 10
         color: root.tokens.text
         background: Rectangle { color: root.tokens.surface }
+    }
+    Rectangle {
+        id: configurationRebuildPrompt
+        objectName: "configurationRebuildPrompt"
+        visible: root.wizard.configurationRebuildRequired
+        anchors.top: parent.top
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.topMargin: 12
+        width: Math.min(parent.width - 24, 720)
+        height: rebuildColumn.implicitHeight + 24
+        z: 20
+        radius: root.tokens.radiusControl
+        color: root.tokens.surface
+        border.width: 1
+        border.color: root.tokens.border_strong
+        ColumnLayout {
+            id: rebuildColumn
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: 12
+            spacing: 8
+            Label {
+                objectName: "configurationRebuildText"
+                Layout.fillWidth: true
+                text: "配置版本 1.0 已停止支持，当前配置只读；可按当前模板重新创建（重建前会备份原文件到 config_backups/）。"
+                color: root.tokens.text
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                MeasurementButton {
+                    objectName: "configurationRebuildButton"
+                    theme: root.tokens
+                    highlighted: true
+                    text: "按当前模板重新创建"
+                    onClicked: root.wizard.rebuildConfigurationFromTemplate()
+                }
+            }
+        }
     }
     Popup {
         id: snapshotPicker

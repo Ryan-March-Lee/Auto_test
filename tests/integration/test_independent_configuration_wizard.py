@@ -621,12 +621,16 @@ class IndependentWizardTests(unittest.TestCase):
 
     def test_snapshot_picker_cancel_then_load_legacy_and_mock(self):
         wizard = self.wizard
-        repository = wizard.coordinator.configuration_snapshots
-        repository.save("Legacy", _fully_valid_gui_config())
-        self.click("welcomeLoadSnapshot")
-        self.click("snapshotCancel")
-        self.assertEqual(wizard.page, "welcome")
-        self.assertFalse(wizard.snapshotPickerOpen)
+        coordinator = wizard.coordinator
+        repository = coordinator.configuration_snapshots
+        adapter = coordinator.gui_data_service.configuration
+        legacy = repository.save("Legacy", _fully_valid_gui_config())
+        legacy_path = Path(legacy.configuration_path)
+        legacy_raw = legacy_path.read_bytes()
+        self.assertEqual(json.loads(legacy_raw)["schema_version"], "1.2")
+        entries_before = repository.list()
+        root_path = coordinator.paths.config_file
+        root_raw = root_path.read_bytes()
 
         def load(template):
             self.click("welcomeLoadSnapshot")
@@ -635,56 +639,81 @@ class IndependentWizardTests(unittest.TestCase):
             self.click("snapshotLoad")
             self.assertEqual(wizard.page, "test")
 
-        load(False)
-        self.assertEqual(wizard.rack.slots(), {"DP8B1519": 0})
-        self.assertEqual(wizard.power.rack_slots(), wizard.rack.slots())
-        self.assertTrue(wizard.test.state["editable"])
-        wizard.returnToWelcome()
-        load(True)
-        self.assertTrue(wizard.coordinator.is_mock_mode())
-        self.assertFalse(wizard.test.state["editable"])
-        self.assertTrue(wizard.test.state["simulation"])
-        self.assertTrue(wizard.power.state["readOnly"])
-        self.assertIsNone(wizard.coordinator.prepared_run)
+        with patch.object(repository, "save", wraps=repository.save) as snapshot_save_spy, \
+                patch.object(adapter, "save", wraps=adapter.save) as root_save_spy:
+            self.click("welcomeLoadSnapshot")
+            self.click("snapshotCancel")
+            self.assertEqual(wizard.page, "welcome")
+            self.assertFalse(wizard.snapshotPickerOpen)
+            snapshot_save_spy.assert_not_called()
+            root_save_spy.assert_not_called()
+            self.assertEqual(legacy_path.read_bytes(), legacy_raw)
+            self.assertEqual(repository.list(), entries_before)
+            self.assertEqual(root_path.read_bytes(), root_raw)
+
+            load(False)
+            self.assertEqual(wizard.rack.slots(), {"DP8B1519": 0})
+            self.assertEqual(wizard.power.rack_slots(), wizard.rack.slots())
+            self.assertTrue(wizard.test.state["editable"])
+            before_fields = copy.deepcopy(wizard.test.fields)
+            wizard.test.edit("freq_start", "3")
+            self.assertNotEqual(wizard.test.fields, before_fields)
+            self.assertTrue(wizard.editor.is_dirty())
+            wizard.returnToWelcome()
+            self.assertEqual(wizard.page, "welcome")
+            snapshot_save_spy.assert_not_called()
+            root_save_spy.assert_not_called()
+            self.assertEqual(legacy_path.read_bytes(), legacy_raw)
+            self.assertEqual(repository.list(), entries_before)
+            self.assertEqual(root_path.read_bytes(), root_raw)
+
+            load(True)
+            self.assertTrue(coordinator.is_mock_mode())
+            self.assertFalse(wizard.test.state["editable"])
+            self.assertTrue(wizard.test.state["simulation"])
+            self.assertTrue(wizard.power.state["readOnly"])
+            self.assertIsNone(coordinator.prepared_run)
+            snapshot_save_spy.assert_not_called()
+            root_save_spy.assert_not_called()
 
     def test_read_only_snapshots_cannot_change_bindings_or_rack_slots(self):
         wizard = self.wizard
         coordinator = wizard.coordinator
         repository = coordinator.configuration_snapshots
-        mock = next(entry for entry in repository.list() if entry.is_template)
-        legacy = _fully_valid_gui_config()
-        legacy["schema_version"] = "1.0"
-        for snapshot in (repository.save("Read only", legacy), mock):
-            with self.subTest(snapshot=snapshot.display_name):
-                wizard.load_snapshot(snapshot)
-                self.app.processEvents()
-                original_config = repository.load(snapshot.configuration_path)
-                original_slots = wizard.rack.slots()
-                self.click("configurationBack")
-                self.click("powerBack")
-                self.assertEqual(wizard.page, "rack")
-                supply = next(iter(original_slots))
-                self.assertFalse(quick_control(self.window, f"slot_{supply}").isEnabled())
-                wizard.rack.place(supply, 8)
-                self.assertEqual(wizard.rack.slots(), original_slots)
-                # A delayed/programmatic apply must be rejected even without going through the UI.
-                scan = two_supply_factory("simulated").scan("192.168.1.0/24")
-                self.assertEqual(len(scan.devices), 2)
-                self.assertEqual(wizard.apply_discovery(scan.devices, simulated=True), wizard.write_block_reason())
-                self.assertEqual(coordinator.config, original_config)
-                self.click("rackNext")
-                self.click("powerNext")
-                self.assertEqual(wizard.page, "test")
-                self.assertFalse(wizard.test.state["editable"])
-                if snapshot is mock:
-                    coordinator._mock_paths = MockDataPathService(Path(__file__).resolve().parents[2])
-                    with patch.object(coordinator._instrument_workers, "_connection_worker_factory") as real_worker:
-                        self.click("configurationFinalize")
-                        real_worker.assert_not_called()
-                    self.assertEqual(wizard.page, "cable_loss", wizard.message)
-                    self.assertTrue(coordinator.is_simulated_run_active())
-                wizard.returnToWelcome()
-                self.assertEqual(wizard.page, "welcome")
+        snapshot = next(entry for entry in repository.list() if entry.is_template)
+        self.assertTrue(snapshot.is_template)
+        self.assertEqual(
+            [entry.display_name for entry in repository.list() if entry.is_template],
+            [snapshot.display_name],
+        )
+        wizard.load_snapshot(snapshot)
+        self.app.processEvents()
+        original_config = repository.load(snapshot.configuration_path)
+        original_slots = wizard.rack.slots()
+        self.click("configurationBack")
+        self.click("powerBack")
+        self.assertEqual(wizard.page, "rack")
+        supply = next(iter(original_slots))
+        self.assertFalse(quick_control(self.window, f"slot_{supply}").isEnabled())
+        wizard.rack.place(supply, 8)
+        self.assertEqual(wizard.rack.slots(), original_slots)
+        # A delayed/programmatic apply must be rejected even without going through the UI.
+        scan = two_supply_factory("simulated").scan("192.168.1.0/24")
+        self.assertEqual(len(scan.devices), 2)
+        self.assertEqual(wizard.apply_discovery(scan.devices, simulated=True), wizard.write_block_reason())
+        self.assertEqual(coordinator.config, original_config)
+        self.click("rackNext")
+        self.click("powerNext")
+        self.assertEqual(wizard.page, "test")
+        self.assertFalse(wizard.test.state["editable"])
+        coordinator._mock_paths = MockDataPathService(Path(__file__).resolve().parents[2])
+        with patch.object(coordinator._instrument_workers, "_connection_worker_factory") as real_worker:
+            self.click("configurationFinalize")
+            real_worker.assert_not_called()
+        self.assertEqual(wizard.page, "cable_loss", wizard.message)
+        self.assertTrue(coordinator.is_simulated_run_active())
+        wizard.returnToWelcome()
+        self.assertEqual(wizard.page, "welcome")
 
     def test_snapshot_projects_one_driver_mode_and_keeps_state_on_failure(self):
         wizard = self.wizard
@@ -3191,54 +3220,69 @@ class RootConfigurationRebuildTests(unittest.TestCase):
         self.assertEqual(entries[0].read_bytes(), self.legacy_raw)
 
 
-    def test_named_1_0_snapshot_is_not_offered_as_root_rebuild(self):
-        """命名 1.0 快照加载后不得出现根配置重建入口，也不得改写根配置。"""
+    def test_named_1_0_snapshot_load_is_rejected_as_read_only_draft_or_root_rebuild(self):
+        """S1.5：1.0 命名快照只拒绝加载，不回填草稿/页面，也不写快照或根配置。"""
         coordinator = self.wizard.coordinator
         adapter = coordinator.gui_data_service.configuration
-        root_document = _fully_valid_gui_config()
-        root_document["test_frequencies"] = [3.3]
-        self.paths.config_file.write_text(
-            json.dumps(root_document, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        root_raw = self.paths.config_file.read_bytes()
         repository = coordinator.configuration_snapshots
         legacy = _fully_valid_gui_config()
         legacy["schema_version"] = "1.0"
         snapshot = repository.save("Legacy snapshot", legacy)
+        snapshot_path = Path(snapshot.configuration_path)
+        snapshot_raw = snapshot_path.read_bytes()
+        coordinator.load_configuration()
+        self.assertTrue(coordinator.configuration_rebuild_required())
+        config_ref = coordinator.config
+        before_config = copy.deepcopy(coordinator.config)
+        before_fields = copy.deepcopy(self.wizard.test.fields)
+        before_devices = copy.deepcopy(self.wizard.power.devices)
+        before_test_state = copy.deepcopy(self.wizard.test.state)
+        before_power_state = copy.deepcopy(self.wizard.power.state)
+        before_rack_state = copy.deepcopy(self.wizard.rack.state)
+        before_entries = repository.list()
+        prepare = Mock()
 
-        with patch.object(adapter, "save", wraps=adapter.save) as save_spy:
-            self.wizard.load_snapshot(snapshot)
+        with patch.object(repository, "save", wraps=repository.save) as snapshot_save_spy, \
+                patch.object(adapter, "save", wraps=adapter.save) as root_save_spy:
+            self.assertFalse(
+                coordinator.load_named_configuration(
+                    snapshot.configuration_path,
+                    display_name=snapshot.display_name,
+                    prepare_projection=prepare,
+                )
+            )
+            self._click("welcomeLoadSnapshot")
+            index = next(
+                i
+                for i, entry in enumerate(repository.list())
+                if entry.display_name == snapshot.display_name
+            )
+            self._click(f"snapshotRow{index}")
+            self._click("snapshotLoad")
             self.app.processEvents()
 
-            self.assertEqual(self.wizard.page, "test")
-            self.assertEqual(coordinator.configuration_draft_origin, "disk")
-            self.assertEqual(
-                coordinator.last_version_classification.status.value, "retired"
-            )
-            self.assertIsNotNone(coordinator.editing_read_only_reason())
-            self.assertFalse(self.wizard.test.state["editable"])
-            self.assertFalse(coordinator.configuration_rebuild_required())
-            self.assertFalse(self.wizard.configurationRebuildRequired)
-            self.assertFalse(
-                quick_control(self.window, "configurationRebuildPrompt").isVisible()
-            )
-            self.assertFalse(
-                quick_control(self.window, "configurationRebuildButton").isVisible()
-            )
-            save_spy.assert_not_called()
-            self.assertEqual(self.paths.config_file.read_bytes(), root_raw)
+            self.assertIn("停止支持", str(coordinator.last_load_error))
+            self.assertIn("加载配置失败", self.wizard.message)
+            self.assertEqual(self.wizard.page, "welcome")
+            self.assertFalse(self.wizard.snapshotPickerOpen)
+            self.assertIs(coordinator.config, config_ref)
+            self.assertEqual(coordinator.config, before_config)
+            self.assertEqual(self.wizard.test.fields, before_fields)
+            self.assertEqual(self.wizard.power.devices, before_devices)
+            self.assertEqual(self.wizard.test.state, before_test_state)
+            self.assertEqual(self.wizard.power.state, before_power_state)
+            self.assertEqual(self.wizard.rack.state, before_rack_state)
+            self.assertTrue(coordinator.configuration_rebuild_required())
+            self.assertTrue(self.wizard.configurationRebuildRequired)
+            prepare.assert_not_called()
+            snapshot_save_spy.assert_not_called()
+            root_save_spy.assert_not_called()
+            self.assertEqual(repository.list(), before_entries)
+            self.assertEqual(snapshot_path.read_bytes(), snapshot_raw)
+            self.assertEqual(self.paths.config_file.read_bytes(), self.legacy_raw)
             self.assertFalse(
                 (self.paths.project_root / "config_backups").exists()
             )
-
-            self.assertFalse(coordinator.rebuild_configuration_from_template())
-            self.app.processEvents()
-            save_spy.assert_not_called()
-            self.assertEqual(self.paths.config_file.read_bytes(), root_raw)
-            self.assertFalse(
-                (self.paths.project_root / "config_backups").exists()
-            )
-            self.assertNotIn("已按当前模板重新创建", self.wizard.message)
 
 
 class NoDriverMockPathTests(unittest.TestCase):

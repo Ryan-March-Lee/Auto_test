@@ -789,6 +789,74 @@ class ConfigurationEditingControllerTests(unittest.TestCase):
         self.assertIsNone(controller.last_version_classification)
         self.assertIsNone(controller.editing_read_only_reason())
 
+    def test_retired_named_snapshot_is_rejected_before_projection_and_commit(self):
+        """S1.5：1.0 命名快照只拒绝加载，原文件字节不变，不回填草稿/页面，也不写任何持久化入口。"""
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot_path = Path(directory) / "Legacy.json"
+            snapshot_raw = json.dumps(
+                {"schema_version": "1.0", "test_frequencies": [2.4]},
+                ensure_ascii=False,
+                indent=2,
+            ).encode("utf-8")
+            snapshot_path.write_bytes(snapshot_raw)
+            snapshots = MagicMock()
+            snapshots.load.side_effect = lambda path: json.loads(
+                Path(path).read_text(encoding="utf-8")
+            )
+            repository = MagicMock()
+            loaded = MagicMock()
+            persisted = MagicMock()
+            changed = MagicMock()
+            warnings = []
+            logs = []
+            controller = ConfigurationEditingController(
+                repository,
+                configuration_snapshots=snapshots,
+                configuration_version_classifier=classify_configuration_version,
+                configuration_template_validator=_valid_template_validation,
+                read_only_reason=lambda: None,
+                simulation_active=lambda: False,
+                log=logs.append,
+                warn=lambda title, message: warnings.append((title, message)),
+                configuration_changed=changed,
+                configuration_persisted=persisted,
+                configuration_loaded=loaded,
+            )
+            page = _Page()
+            original = {"old": True}
+            controller.config = original
+            page.config = original
+            controller.bind_test_config_page(page)
+            prepare = MagicMock()
+
+            self.assertFalse(
+                controller.load_named_configuration(
+                    snapshot_path, prepare_projection=prepare
+                )
+            )
+
+            reason = "配置快照版本 1.0 已停止支持，不能加载；请按当前模板重新创建配置"
+            self.assertIsInstance(controller.last_load_error, ConfigurationError)
+            self.assertEqual(str(controller.last_load_error), reason)
+            self.assertEqual(warnings, [("加载配置失败", reason)])
+            self.assertEqual(logs, [f"加载配置失败: {reason}"])
+            snapshots.load.assert_called_once_with(snapshot_path)
+            self.assertEqual(snapshot_path.read_bytes(), snapshot_raw)
+            self.assertIs(controller.config, original)
+            self.assertIs(page.config, original)
+            self.assertEqual(page.applied, [])
+            self.assertEqual(page.read_only, [])
+            prepare.assert_not_called()
+            snapshots.save.assert_not_called()
+            repository.save.assert_not_called()
+            loaded.assert_not_called()
+            persisted.assert_not_called()
+            changed.assert_not_called()
+            self.assertEqual(controller.configuration_draft_origin, "memory")
+            self.assertIsNone(controller.last_version_classification)
+            self.assertIsNone(controller.editing_read_only_reason())
+            self.assertFalse(controller.configuration_rebuild_required())
+
     def test_named_snapshot_with_formal_section_without_version_uses_classification_message(self):
         snapshots = MagicMock()
         snapshots.load.return_value = {"run_mapping": {}, "test_frequencies": [2.4]}
@@ -1368,8 +1436,8 @@ class ConfigurationEditingControllerTests(unittest.TestCase):
                 self.assertEqual(self._retired_snapshot(controller, page), before)
                 self.assertTrue(controller.configuration_rebuild_required())
 
-    def test_named_1_0_snapshot_is_not_a_root_rebuild_candidate(self):
-        """命名快照加载后也置磁盘来源，但不能进入根配置的“备份重建”入口。"""
+    def test_retired_named_snapshot_is_rejected_without_root_rebuild_or_writes(self):
+        """1.0 命名快照只拒绝加载：不改根配置现场，也不进入根配置重建入口。"""
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
             root_document = {"schema_version": "1.2", "test_frequencies": [3.3]}
@@ -1396,32 +1464,45 @@ class ConfigurationEditingControllerTests(unittest.TestCase):
                 warn=lambda title, message: warnings.append((title, message)),
             )
             page = _Page()
+            page.config = {"old": True}
             controller.bind_test_config_page(page)
             controller.load_configuration()
             self.assertFalse(controller.configuration_rebuild_required())
             self.assertEqual(port.saved, [])
+            config_before = controller.config
+            before = self._retired_snapshot(controller, page)
+            prepare = MagicMock()
 
-            self.assertTrue(
-                controller.load_named_configuration("configurations/x/x.json")
+            self.assertFalse(
+                controller.load_named_configuration(
+                    "configurations/x/x.json", prepare_projection=prepare
+                )
             )
 
+            reason = "配置快照版本 1.0 已停止支持，不能加载；请按当前模板重新创建配置"
+            self.assertIsInstance(controller.last_load_error, ConfigurationError)
+            self.assertIn("停止支持", str(controller.last_load_error))
+            self.assertEqual(str(controller.last_load_error), reason)
+            self.assertEqual(warnings, [("加载配置失败", reason)])
+            after = self._retired_snapshot(controller, page)
+            self.assertEqual(after[:6], before[:6])
+            self.assertEqual(after[7:], before[7:])
+            self.assertIs(controller.config, config_before)
             self.assertEqual(controller.configuration_draft_origin, "disk")
             self.assertEqual(
-                controller.last_version_classification.status.value, "retired"
+                controller.last_version_classification.status.value, "current"
             )
-            self.assertIsNotNone(controller.editing_read_only_reason())
             self.assertFalse(controller.configuration_rebuild_required())
-            self.assertFalse(controller.rebuild_configuration_from_template())
-
-            self.assertEqual(warnings[-1][0], "配置重建")
+            prepare.assert_not_called()
+            snapshots.save.assert_not_called()
             loader.assert_not_called()
             validator.assert_not_called()
             self.assertEqual(port.saved, [])
             self.assertEqual(path.read_bytes(), root_raw)
             self.assertFalse((Path(directory) / "config_backups").exists())
 
-    def test_named_1_0_snapshot_displaces_a_retired_root_rebuild_candidate(self):
-        """先读 1.0 根、再成功加载 1.0 命名快照后，重建入口只属于根配置现场。"""
+    def test_rejected_named_1_0_snapshot_keeps_a_retired_root_rebuild_candidate(self):
+        """先读 1.0 根、再加载被拒绝的 1.0 命名快照，根配置重建现场保持不变。"""
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
             root_document = {"schema_version": "1.0", "test_frequencies": [1.0]}
@@ -1453,13 +1534,25 @@ class ConfigurationEditingControllerTests(unittest.TestCase):
             controller.bind_test_config_page(page)
             controller.load_configuration()
             self.assertTrue(controller.configuration_rebuild_required())
+            before = self._retired_snapshot(controller, page)
+            prepare = MagicMock()
 
-            self.assertTrue(
-                controller.load_named_configuration("configurations/x/x.json")
+            self.assertFalse(
+                controller.load_named_configuration(
+                    "configurations/x/x.json", prepare_projection=prepare
+                )
             )
 
-            self.assertFalse(controller.configuration_rebuild_required())
-            self.assertFalse(controller.rebuild_configuration_from_template())
+            self.assertIn("停止支持", str(controller.last_load_error))
+            self.assertEqual(warnings[-1][0], "加载配置失败")
+            after = self._retired_snapshot(controller, page)
+            self.assertEqual(after[:6], before[:6])
+            self.assertEqual(after[7:], before[7:])
+            self.assertTrue(controller.configuration_rebuild_required())
+            prepare.assert_not_called()
+            snapshots.save.assert_not_called()
+            loader.assert_not_called()
+            validator.assert_not_called()
             self.assertEqual(port.saved, [])
             self.assertEqual(path.read_bytes(), root_raw)
             self.assertFalse((Path(directory) / "config_backups").exists())

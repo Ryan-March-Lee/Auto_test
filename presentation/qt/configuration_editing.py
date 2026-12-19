@@ -38,6 +38,10 @@ _MISSING_SCHEMA_VERSION_DISK_BLOCK_REASON = (
     "配置缺少 schema_version，无法判定为旧文档，不能保存；请按当前模板重新创建配置"
 )
 
+_RETIRED_NAMED_SNAPSHOT_REASON = (
+    "配置快照版本 1.0 已停止支持，不能加载；请按当前模板重新创建配置"
+)
+
 _TEST_CONFIG_PAGE_MEMBERS = (
     "validate",
     "build_config",
@@ -661,8 +665,9 @@ class ConfigurationEditingController:
         """加载用户明确选择的配置快照，只更新编辑草稿，不创建执行上下文。
 
         会话兼容性门禁由仿真会话在调用前完成；本方法只拥有仓储读取、深拷贝、投影、
-        原子回填、错误状态与成功通知。``mock_name`` 是仿真会话已识别的 Mock 身份，
-        仅通过加载回调交还会话层，控制器不据此访问运行状态。
+        原子回填、错误状态与成功通知。已停止支持的 1.0 快照在投影与回填前拒绝加载，
+        不改草稿、页面或版本状态，也不写入任何持久化入口。``mock_name`` 是仿真会话
+        已识别的 Mock 身份，仅通过加载回调交还会话层，控制器不据此访问运行状态。
         """
         self.last_load_error = None
         if self.configuration_snapshots is None:
@@ -675,6 +680,12 @@ class ConfigurationEditingController:
             if not isinstance(document, dict):
                 raise ValueError("配置快照根节点必须是对象")
             classification = self._classify_configuration_version(document)
+            if self._classification_status(classification) == "retired":
+                reason = _RETIRED_NAMED_SNAPSHOT_REASON
+                self.last_load_error = ConfigurationError(reason)
+                self._log(f"加载配置失败: {reason}")
+                self._warn("加载配置失败", reason)
+                return False
             if self._is_disk_missing_version(classification):
                 reason = self._version_block_for(classification, "disk")
                 if reason is None:

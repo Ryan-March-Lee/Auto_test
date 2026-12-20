@@ -73,12 +73,18 @@ class QtCompositionFactoryTests(unittest.TestCase):
                     "mock_paths",
                     "gui_data_service",
                     "configuration_template",
+                    "configuration_migration_preview",
+                    "configuration_migration_execute_root",
+                    "configuration_migration_execute_snapshot",
                 },
             )
             self.assertIs(kwargs["paths"], paths)
             self.assertEqual(kwargs["config_path"], paths.config_file)
             self.assertTrue(callable(kwargs["configuration_template"]))
             self.assertTrue(callable(kwargs["stage_result_adoption_factory"]))
+            self.assertTrue(callable(kwargs["configuration_migration_preview"]))
+            self.assertTrue(callable(kwargs["configuration_migration_execute_root"]))
+            self.assertTrue(callable(kwargs["configuration_migration_execute_snapshot"]))
 
     def test_default_paths_are_owned_by_the_application_composition_root(self):
         self.assertIs(default_paths(), DEFAULT_PATHS)

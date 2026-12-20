@@ -14,6 +14,16 @@ from application.configuration_authoring import (
     classify_configuration_version,
 )
 from application.errors import ConfigurationError
+from application.dto.configuration_migration import (
+    ConfigurationMigrationFailureReason,
+    ConfigurationMigrationFailureStage,
+    ConfigurationMigrationIssue,
+    ConfigurationMigrationOutcome,
+    ConfigurationMigrationPreview,
+    ConfigurationMigrationResult,
+    ConfigurationMigrationResultStatus,
+    ConfigurationMigrationSourceKind,
+)
 from presentation.qt.config_projection import ConfigBackfillError
 from presentation.qt.configuration_editing import (
     ConfigurationEditingController,
@@ -121,6 +131,10 @@ def _controller(
     classifier=None,
     template_validator=None,
     author=None,
+    migration_preview=None,
+    migration_execute_root=None,
+    migration_execute_snapshot=None,
+    migration_changed=None,
 ):
     return ConfigurationEditingController(
         repository if repository is not None else MagicMock(),
@@ -140,6 +154,10 @@ def _controller(
         configuration_changed=changed,
         configuration_persisted=persisted,
         configuration_loaded=loaded,
+        configuration_migration_preview=migration_preview,
+        configuration_migration_execute_root=migration_execute_root,
+        configuration_migration_execute_snapshot=migration_execute_snapshot,
+        configuration_migration_changed=migration_changed,
     )
 
 
@@ -1741,6 +1759,420 @@ class ConfigurationEditingControllerTests(unittest.TestCase):
                             version_literal.fullmatch(inner.value),
                             f"控制器不得比较版本字符串字面量: {inner.value!r}",
                         )
+
+
+class ConfigurationMigrationControllerTests(unittest.TestCase):
+    """S3.6：共享控制器接入迁移预览、显式确认与部分成功状态机。"""
+
+    def _preview(self, source_kind="root", *, candidate=None, fingerprint="migration-fingerprint"):
+        return ConfigurationMigrationPreview(
+            source_kind=ConfigurationMigrationSourceKind(source_kind),
+            source_version="1.1",
+            target_version="1.2",
+            outcome=ConfigurationMigrationOutcome.UPGRADE_AVAILABLE,
+            changes=(),
+            preserved_fields=(),
+            confirmation_items=(),
+            completion_items=(),
+            issues=(),
+            source_fingerprint=fingerprint,
+            candidate_document=candidate
+            or {"schema_version": "1.2", "migrated": True},
+        )
+
+    def _preview_service(self, calls, *, fail_on_candidate=False):
+        def preview(
+            document,
+            *,
+            source_kind,
+            confirm_power_reference=False,
+            driver_max_input_power=None,
+        ):
+            calls.append(
+                (dict(document), str(getattr(source_kind, "value", source_kind)),
+                 confirm_power_reference, driver_max_input_power)
+            )
+            if fail_on_candidate and (
+                confirm_power_reference or driver_max_input_power is not None
+            ):
+                raise ValueError("候选生成失败")
+            return self._preview(
+                source_kind,
+                candidate={
+                    "schema_version": "1.2",
+                    "migrated": True,
+                    "power_reference": confirm_power_reference,
+                    "max_input_power": driver_max_input_power,
+                },
+            )
+
+        return preview
+
+    def _result(self, status, *, stage=ConfigurationMigrationFailureStage.NONE, issues=()):
+        reason = None
+        if status is not ConfigurationMigrationResultStatus.SUCCEEDED:
+            reason = ConfigurationMigrationFailureReason(
+                code="migration.test", message="迁移测试结果"
+            )
+        return ConfigurationMigrationResult(
+            status=status,
+            failure_stage=stage,
+            failure_reason=reason,
+            validation_issues=tuple(issues),
+        )
+
+    def test_root_1_1_load_prepares_preview_and_pending_blocks_both_save_entries(self):
+        repository = MagicMock()
+        repository.load.return_value = _saveable_config()
+        snapshots = MagicMock()
+        author = MagicMock(side_effect=lambda config: {**config, "schema_version": "1.2"})
+        changed = MagicMock()
+        preview_calls = []
+        controller = _controller(
+            repository=repository,
+            snapshots=snapshots,
+            author=author,
+            migration_preview=self._preview_service(preview_calls),
+            migration_changed=changed,
+        )
+
+        loaded = controller.load_configuration()
+
+        self.assertEqual(loaded["schema_version"], "1.1")
+        self.assertTrue(controller.migration_pending)
+        self.assertIsNotNone(controller.migration_preview)
+        self.assertEqual(
+            controller.migration_preview.outcome,
+            ConfigurationMigrationOutcome.UPGRADE_AVAILABLE,
+        )
+        changed.assert_called_once_with()
+        repository.save.assert_not_called()
+        author.assert_not_called()
+
+        self.assertFalse(controller.save_configuration())
+        self.assertIn("待确认的升级预览", str(controller.last_save_error))
+        named = controller.save_named_configuration("不应写入")
+        self.assertFalse(named.configuration_saved)
+        self.assertIsNone(named.snapshot)
+        self.assertIn("待确认的升级预览", str(named.error))
+        author.assert_not_called()
+        repository.save.assert_not_called()
+        snapshots.save.assert_not_called()
+        self.assertEqual(len(preview_calls), 1)
+        self.assertTrue(controller.migration_pending)
+
+    def test_cancel_keeps_1_1_and_request_reopens_the_preview(self):
+        repository = MagicMock()
+        repository.load.return_value = _saveable_config()
+        changed = MagicMock()
+        preview_calls = []
+        controller = _controller(
+            repository=repository,
+            migration_preview=self._preview_service(preview_calls),
+            migration_changed=changed,
+        )
+        controller.load_configuration()
+        self.assertTrue(controller.migration_pending)
+
+        self.assertTrue(controller.cancel_configuration_migration())
+
+        self.assertFalse(controller.migration_pending)
+        self.assertIsNone(controller.migration_preview)
+        self.assertEqual(controller.config["schema_version"], "1.1")
+        self.assertEqual(changed.call_args_list, [unittest.mock.call(), unittest.mock.call()])
+        repository.save.assert_not_called()
+
+        self.assertTrue(controller.request_configuration_migration_preview())
+        self.assertTrue(controller.migration_pending)
+        self.assertEqual(len(preview_calls), 2)
+        self.assertEqual(changed.call_count, 3)
+
+    def test_confirm_root_reexecutes_no_duplicate_and_uses_the_bound_preview(self):
+        repository = MagicMock()
+        repository.load.return_value = _saveable_config()
+        preview_calls = []
+        executor = MagicMock(
+            return_value=self._result(ConfigurationMigrationResultStatus.SUCCEEDED)
+        )
+        changed = MagicMock()
+        persisted = MagicMock()
+        controller = _controller(
+            repository=repository,
+            author=MagicMock(side_effect=lambda config: {**config, "schema_version": "1.2"}),
+            migration_preview=self._preview_service(preview_calls),
+            migration_execute_root=executor,
+            migration_changed=changed,
+            persisted=persisted,
+        )
+        page = _Page()
+        controller.bind_test_config_page(page)
+        controller.load_configuration()
+        bound_preview = controller.migration_preview
+
+        self.assertTrue(
+            controller.confirm_configuration_migration(
+                confirm_power_reference=True, driver_max_input_power=12.5
+            )
+        )
+
+        executor.assert_called_once()
+        call = executor.call_args
+        self.assertIs(call.args[0], bound_preview)
+        self.assertTrue(call.kwargs["confirmed"])
+        self.assertTrue(call.kwargs["confirm_power_reference"])
+        self.assertEqual(call.kwargs["driver_max_input_power"], 12.5)
+        self.assertFalse(controller.migration_pending)
+        self.assertEqual(controller.config["schema_version"], "1.2")
+        self.assertTrue(controller.config["migrated"])
+        self.assertIs(page.config, controller.config)
+        self.assertEqual(
+            controller.migration_result.status,
+            ConfigurationMigrationResultStatus.SUCCEEDED,
+        )
+        persisted.assert_called_once_with()
+        self.assertEqual(changed.call_args_list, [unittest.mock.call(), unittest.mock.call()])
+
+        self.assertFalse(controller.confirm_configuration_migration())
+        executor.assert_called_once()
+
+    def test_partial_success_updates_new_draft_and_keeps_stage_specific_messages(self):
+        for stage, expected in (
+            (
+                ConfigurationMigrationFailureStage.AUDIT,
+                "升级已写入但审计失败，备份已保留",
+            ),
+            (
+                ConfigurationMigrationFailureStage.POST_WRITE_VALIDATION,
+                "升级已写入但写后校验未通过，备份已保留",
+            ),
+        ):
+            with self.subTest(stage=stage):
+                repository = MagicMock()
+                repository.load.return_value = _saveable_config()
+                preview_calls = []
+                issue = ConfigurationMigrationIssue(
+                    code="configuration.migration.validation",
+                    path="driver_mode.max_input_power",
+                    message="缺失",
+                )
+                result = self._result(
+                    ConfigurationMigrationResultStatus.PARTIAL_SUCCESS,
+                    stage=stage,
+                    issues=(issue,) if stage is ConfigurationMigrationFailureStage.POST_WRITE_VALIDATION else (),
+                )
+                executor = MagicMock(return_value=result)
+                controller = _controller(
+                    repository=repository,
+                    author=MagicMock(side_effect=lambda config: config),
+                    migration_preview=self._preview_service(preview_calls),
+                    migration_execute_root=executor,
+                )
+                page = _Page()
+                controller.bind_test_config_page(page)
+                controller.load_configuration()
+
+                self.assertTrue(
+                    controller.confirm_configuration_migration(
+                        confirm_power_reference=True, driver_max_input_power=12.5
+                    )
+                )
+
+                self.assertFalse(controller.migration_pending)
+                self.assertIs(controller.migration_result, result)
+                self.assertEqual(controller.config["schema_version"], "1.2")
+                self.assertEqual(controller.migration_message, expected)
+                if stage is ConfigurationMigrationFailureStage.POST_WRITE_VALIDATION:
+                    self.assertIn("driver_mode.max_input_power", controller.migration_validation_issues[0].path)
+                else:
+                    self.assertEqual(controller.migration_validation_issues, ())
+                self.assertFalse(controller.confirm_configuration_migration())
+                executor.assert_called_once()
+
+    def test_failure_keeps_old_draft_and_the_same_bound_preview(self):
+        repository = MagicMock()
+        repository.load.return_value = _saveable_config()
+        preview_calls = []
+        result = self._result(
+            ConfigurationMigrationResultStatus.ABORTED,
+            stage=ConfigurationMigrationFailureStage.PRE_WRITE,
+        )
+        executor = MagicMock(return_value=result)
+        controller = _controller(
+            repository=repository,
+            migration_preview=self._preview_service(preview_calls),
+            migration_execute_root=executor,
+        )
+        controller.load_configuration()
+        bound_preview = controller.migration_preview
+        original = dict(controller.config)
+
+        self.assertFalse(controller.confirm_configuration_migration())
+
+        self.assertTrue(controller.migration_pending)
+        self.assertIs(controller.migration_preview, bound_preview)
+        self.assertEqual(controller.config, original)
+        self.assertEqual(len(preview_calls), 1)
+        self.assertFalse(controller.confirm_configuration_migration())
+        self.assertIs(executor.call_args_list[1].args[0], bound_preview)
+        self.assertEqual(len(preview_calls), 1)
+
+    def test_confirm_rejects_overflowing_integer_before_execution(self):
+        repository = MagicMock()
+        repository.load.return_value = _saveable_config()
+        preview_calls = []
+        executor = MagicMock()
+        controller = _controller(
+            repository=repository,
+            migration_preview=self._preview_service(preview_calls),
+            migration_execute_root=executor,
+        )
+        controller.load_configuration()
+        bound_preview = controller.migration_preview
+        original = dict(controller.config)
+
+        self.assertFalse(
+            controller.confirm_configuration_migration(
+                confirm_power_reference=True,
+                driver_max_input_power=10 ** 4000,
+            )
+        )
+
+        executor.assert_not_called()
+        self.assertTrue(controller.migration_pending)
+        self.assertIs(controller.migration_preview, bound_preview)
+        self.assertEqual(controller.config, original)
+        self.assertEqual(len(preview_calls), 1)
+
+    def test_snapshot_1_1_preview_defers_backfill_until_confirmation(self):
+        document = _saveable_config()
+        snapshot = SimpleNamespace(
+            display_name="快照",
+            configuration_path=Path("configurations/快照/快照.json"),
+            metadata_path=Path("configurations/快照/metadata.json"),
+            is_template=False,
+            rack_slots={"DP8B1519": 4},
+        )
+        snapshots = MagicMock()
+        snapshots.load.return_value = document
+        snapshots.list.return_value = (snapshot,)
+        preview_calls = []
+        loaded = MagicMock()
+        persisted = MagicMock()
+        changed = MagicMock()
+        executor = MagicMock(
+            return_value=self._result(ConfigurationMigrationResultStatus.SUCCEEDED)
+        )
+        controller = _controller(
+            snapshots=snapshots,
+            author=MagicMock(side_effect=lambda config: {**config, "schema_version": "1.2"}),
+            loaded=loaded,
+            persisted=persisted,
+            changed=changed,
+            migration_preview=self._preview_service(preview_calls),
+            migration_execute_snapshot=executor,
+        )
+        page = _Page()
+        controller.bind_test_config_page(page)
+        original = {"old": True}
+        controller.config = original
+        page.config = original
+        prepare = MagicMock()
+
+        self.assertTrue(
+            controller.load_named_configuration(
+                snapshot.configuration_path, prepare_projection=prepare
+            )
+        )
+
+        self.assertTrue(controller.migration_pending)
+        self.assertIs(controller.config, original)
+        self.assertIs(page.config, original)
+        self.assertEqual(page.applied, [])
+        prepare.assert_not_called()
+        loaded.assert_not_called()
+        persisted.assert_not_called()
+        changed.assert_not_called()
+        snapshots.save.assert_not_called()
+        self.assertEqual(preview_calls[0][1], "snapshot")
+
+        self.assertTrue(controller.confirm_configuration_migration())
+        executor.assert_called_once()
+        self.assertIs(executor.call_args.kwargs["snapshot"], snapshot)
+        prepare.assert_called_once()
+        self.assertEqual(controller.config["schema_version"], "1.2")
+        self.assertFalse(controller.migration_pending)
+        loaded.assert_called_once_with(None)
+        persisted.assert_called_once_with()
+        changed.assert_called_once_with()
+        snapshots.save.assert_not_called()
+
+    def test_template_1_1_snapshot_uses_existing_load_without_in_place_upgrade(self):
+        document = _saveable_config()
+        snapshot = SimpleNamespace(
+            display_name="Mock",
+            configuration_path=Path("config.mock.json"),
+            metadata_path=None,
+            is_template=True,
+            rack_slots=None,
+        )
+        snapshots = MagicMock()
+        snapshots.load.return_value = document
+        snapshots.list.return_value = (snapshot,)
+        preview = MagicMock()
+        executor = MagicMock()
+        controller = _controller(
+            snapshots=snapshots,
+            migration_preview=preview,
+            migration_execute_snapshot=executor,
+            author=MagicMock(side_effect=lambda config: {**config, "schema_version": "1.2"}),
+        )
+        page = _Page()
+        controller.bind_test_config_page(page)
+
+        self.assertTrue(
+            controller.load_named_configuration(snapshot.configuration_path)
+        )
+
+        self.assertFalse(controller.migration_pending)
+        self.assertIsNone(controller.migration_preview)
+        preview.assert_not_called()
+        executor.assert_not_called()
+        snapshots.save.assert_not_called()
+        self.assertEqual(controller.config["schema_version"], "1.1")
+        self.assertIs(page.config, controller.config)
+
+    def test_partial_success_without_readable_document_still_reports_written(self):
+        repository = MagicMock()
+        repository.load.return_value = _saveable_config()
+        preview_calls = []
+        result = self._result(
+            ConfigurationMigrationResultStatus.PARTIAL_SUCCESS,
+            stage=ConfigurationMigrationFailureStage.POST_WRITE_VALIDATION,
+        )
+        executor = MagicMock(return_value=result)
+        controller = _controller(
+            repository=repository,
+            migration_preview=self._preview_service(
+                preview_calls, fail_on_candidate=True
+            ),
+            migration_execute_root=executor,
+        )
+        controller.load_configuration()
+        old = dict(controller.config)
+
+        self.assertTrue(
+            controller.confirm_configuration_migration(
+                confirm_power_reference=True
+            )
+        )
+
+        self.assertFalse(controller.migration_pending)
+        self.assertEqual(controller.config, old)
+        self.assertIn("升级已写入但写后校验未通过，备份已保留", controller.migration_message)
+        self.assertIn("无法重建升级后的草稿", controller.migration_message)
+        self.assertNotIn("未写入", controller.migration_message)
+        self.assertFalse(controller.confirm_configuration_migration())
+        executor.assert_called_once()
 
 
 if __name__ == "__main__":

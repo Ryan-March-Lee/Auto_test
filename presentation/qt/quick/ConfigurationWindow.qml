@@ -355,6 +355,129 @@ ApplicationWindow {
             }
         }
     }
+    MeasurementButton {
+        objectName: "migrationEntryButton"
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.margins: 12
+        z: 20
+        theme: root.tokens
+        text: "配置升级预览"
+        visible: root.wizard.migrationPending
+        enabled: root.wizard.migrationPending
+        onClicked: root.wizard.requestConfigurationMigrationPreview()
+    }
+    Dialog {
+        objectName: "configurationMigrationDialog"
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(640, root.width - 24)
+        height: Math.min(560, root.height - 24)
+        modal: true
+        focus: true
+        visible: root.wizard.migrationPending
+        closePolicy: Popup.NoAutoClose
+        title: "配置升级预览"
+        contentItem: ColumnLayout {
+            spacing: 8
+            Label {
+                objectName: "migrationSummaryText"
+                Layout.fillWidth: true
+                text: root.wizard.migrationSummary
+                color: root.tokens.text
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+            }
+            Label {
+                objectName: "migrationPreservedText"
+                Layout.fillWidth: true
+                text: "保留字段：" + root.wizard.migrationPreservedText
+                color: root.tokens.text
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+            }
+            Label {
+                objectName: "migrationChangesText"
+                Layout.fillWidth: true
+                Layout.maximumHeight: 160
+                text: root.wizard.migrationChangesText
+                color: root.tokens.text
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+            }
+            CheckBox {
+                id: migrationPowerReferenceConfirm
+                objectName: "migrationPowerReferenceConfirm"
+                visible: root.wizard.migrationNeedsPowerReferenceConfirm
+                text: "确认迁移后的功率参考为 DUT 输入"
+                palette.text: root.tokens.text
+            }
+            Label {
+                objectName: "migrationConfirmationText"
+                Layout.fillWidth: true
+                visible: root.wizard.migrationNeedsPowerReferenceConfirm
+                text: root.wizard.migrationConfirmationText
+                color: root.tokens.text
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+            }
+            TextField {
+                id: migrationMaxInputPowerField
+                objectName: "migrationMaxInputPowerField"
+                visible: root.wizard.migrationNeedsMaxInputPower
+                placeholderText: "驱动最大输入功率（dBm）"
+                selectByMouse: true
+                palette.text: root.tokens.text
+            }
+            Label {
+                objectName: "migrationCompletionText"
+                Layout.fillWidth: true
+                visible: root.wizard.migrationNeedsMaxInputPower
+                text: root.wizard.migrationCompletionText
+                color: root.tokens.text
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+            }
+            Label {
+                objectName: "migrationMessageText"
+                Layout.fillWidth: true
+                text: root.wizard.migrationMessage
+                visible: text.length > 0
+                color: root.tokens.text
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+            }
+            Label {
+                objectName: "migrationIssuesText"
+                Layout.fillWidth: true
+                text: root.wizard.migrationIssuesText
+                visible: text.length > 0
+                color: root.tokens.text
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+            }
+            Item { Layout.fillHeight: true }
+        }
+        footer: RowLayout {
+            Item { Layout.fillWidth: true }
+            MeasurementButton {
+                objectName: "migrationCancelButton"
+                theme: root.tokens
+                text: "取消"
+                onClicked: root.wizard.cancelConfigurationMigration()
+            }
+            MeasurementButton {
+                objectName: "migrationConfirmButton"
+                theme: root.tokens
+                highlighted: true
+                text: "确认升级"
+                onClicked: root.wizard.confirmConfigurationMigration(
+                    root.wizard.migrationNeedsPowerReferenceConfirm
+                        ? migrationPowerReferenceConfirm.checked : false,
+                    root.wizard.migrationNeedsMaxInputPower
+                        ? migrationMaxInputPowerField.text : "")
+            }
+        }
+    }
     Popup {
         id: snapshotPicker
         anchors.centerIn: Overlay.overlay

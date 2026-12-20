@@ -86,6 +86,9 @@ class ApplicationCoordinator:
         controller: MeasurementController | None = None,
         configuration_template: Callable[[], Mapping[str, Any]] | None = None,
         mock_paths: Any | None = None,
+        configuration_migration_preview: Callable[..., Any] | None = None,
+        configuration_migration_execute_root: Callable[..., Any] | None = None,
+        configuration_migration_execute_snapshot: Callable[..., Any] | None = None,
     ) -> None:
         for name, callback in (("log", log), ("warn", warn), ("error", error)):
             if not callable(callback):
@@ -146,6 +149,10 @@ class ApplicationCoordinator:
             configuration_changed=lambda: self.run_status_changed(self.run_status_text()),
             configuration_persisted=lambda: self._finalization.on_configuration_persisted(),
             configuration_loaded=lambda mock_name: self._simulation.on_named_configuration_loaded(mock_name),
+            configuration_migration_preview=configuration_migration_preview,
+            configuration_migration_execute_root=configuration_migration_execute_root,
+            configuration_migration_execute_snapshot=configuration_migration_execute_snapshot,
+            configuration_migration_changed=lambda: self._notify_migration_state_changed(),
         )
         # 运行身份、pending 所有权和最终化标志集中持有；端口与 worker 分别由独立
         # 管理器唯一拥有。最终化事务只编排，协调器通过回调转接清理事实与页面反馈。
@@ -209,6 +216,7 @@ class ApplicationCoordinator:
         self._state = RunFlowState.DEVICE_SELECTION
         self._finalization_settled_observers: list[Callable[[], None]] = []
         self._recovery_settled_observers: list[Callable[[], None]] = []
+        self._migration_state_observers: list[Callable[[], None]] = []
 
     def add_instrument_recovery_settled_observer(self, observer: Callable[[], None]) -> None:
         """登记恢复线程真实退出后的窗口通知，不依赖业务 finished 信号。"""
@@ -229,6 +237,72 @@ class ApplicationCoordinator:
     def _notify_finalization_settled(self) -> None:
         for observer in tuple(self._finalization_settled_observers):
             self._run_cleanup_safely(observer, "刷新最终化页面状态失败")
+
+    # ---- 配置迁移状态观察 ----
+
+    def add_migration_state_observer(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """登记迁移状态观察者并返回取消注册函数；单个观察者异常不影响业务结果。"""
+        if not callable(callback):
+            raise TypeError("配置迁移状态观察者必须是可调用对象")
+        self._migration_state_observers.append(callback)
+
+        def unregister() -> None:
+            try:
+                self._migration_state_observers.remove(callback)
+            except ValueError:
+                return
+
+        return unregister
+
+    def _notify_migration_state_changed(self) -> None:
+        for observer in tuple(self._migration_state_observers):
+            if not self._run_cleanup_safely(observer, "刷新配置迁移状态失败"):
+                self._warn("配置升级", "刷新配置迁移状态失败，请重新打开升级预览核对")
+
+    @property
+    def migration_pending(self) -> bool:
+        """当前文档是否为 1.1 且存在未确认的迁移预览。"""
+        return self._configuration_editing.migration_pending
+
+    @property
+    def migration_preview(self) -> Any:
+        """当前待确认的迁移预览 DTO；无预览时为 ``None``。"""
+        return self._configuration_editing.migration_preview
+
+    @property
+    def migration_result(self) -> Any:
+        """最近一次迁移执行结果 DTO；未执行或已取消时为 ``None``。"""
+        return self._configuration_editing.migration_result
+
+    @property
+    def migration_message(self) -> str:
+        """最近一次迁移确认后的用户可见结果文案。"""
+        return self._configuration_editing.migration_message
+
+    @property
+    def migration_validation_issues(self) -> tuple[Any, ...]:
+        """最近一次迁移结果携带的校验问题。"""
+        return self._configuration_editing.migration_validation_issues
+
+    def request_configuration_migration_preview(self) -> bool:
+        """转发编辑控制器：为当前 1.1 文档重新生成待确认升级预览。"""
+        return self._configuration_editing.request_configuration_migration_preview()
+
+    def confirm_configuration_migration(
+        self,
+        *,
+        confirm_power_reference: bool = False,
+        driver_max_input_power: Any = None,
+    ) -> bool:
+        """转发编辑控制器：按同一预览指纹执行一次显式确认的迁移。"""
+        return self._configuration_editing.confirm_configuration_migration(
+            confirm_power_reference=confirm_power_reference,
+            driver_max_input_power=driver_max_input_power,
+        )
+
+    def cancel_configuration_migration(self) -> bool:
+        """转发编辑控制器：取消待确认预览且不修改草稿或文件。"""
+        return self._configuration_editing.cancel_configuration_migration()
 
     # ---- 仪器 worker 兼容门面 ----
 

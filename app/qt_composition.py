@@ -26,6 +26,11 @@ from app.simulation_runtime import (
     prepare_simulated_run,
 )
 from application.archival_service import ResultArchivalService
+from application.configuration_migration import (
+    execute_named_snapshot_configuration_migration,
+    execute_root_configuration_migration,
+    preview_configuration_migration,
+)
 from application.gui_data_service import GuiDataService
 from application.run_history_service import RunHistoryService
 from application.run_stage_adoption import ExternalStageResultAdoption
@@ -54,6 +59,9 @@ from infrastructure.logging.app_logging import get_logger
 from infrastructure.persistence.artifact_generator import ArchiveArtifactGenerator
 from infrastructure.persistence.configuration_snapshot_repository import (
     FileConfigurationSnapshotRepository,
+)
+from infrastructure.persistence.configuration_migration_log import (
+    FileConfigurationMigrationAuditLog,
 )
 from infrastructure.persistence.instrument_registry import InstrumentRegistry
 from infrastructure.persistence.run_deletion import FileRunDeletion
@@ -117,6 +125,16 @@ def build_configuration_template_loader(
         return load_config_template(selected_config_template(root))
 
     return load_template
+
+
+def build_configuration_migration_audit_log(
+    paths: PathService | None = None,
+) -> FileConfigurationMigrationAuditLog:
+    """装配配置迁移审计适配器，路径固定为应用运行数据目录下的独立日志。"""
+    service = paths or DEFAULT_PATHS
+    return FileConfigurationMigrationAuditLog(
+        service.test_results_dir / "configuration_migration_log.json"
+    )
 
 
 def build_gui_data_service(
@@ -338,14 +356,28 @@ def build_coordinator_kwargs(
     """
     paths = paths or default_paths()
     kwargs = build_coordinator_factory_kwargs(paths)
+    snapshots = build_configuration_snapshot_repository(paths)
+    gui_data_service = build_gui_data_service(paths, config_path=config_path)
+    migration_audit_log = build_configuration_migration_audit_log(paths)
     kwargs.update({
         "paths": paths,
         "config_path": config_path,
-        "configuration_snapshots": build_configuration_snapshot_repository(paths),
+        "configuration_snapshots": snapshots,
         "stage_result_adoption_factory": build_stage_result_adoption_factory(),
         "mock_paths": build_mock_data_paths(paths),
-        "gui_data_service": build_gui_data_service(paths, config_path=config_path),
+        "gui_data_service": gui_data_service,
         "configuration_template": build_configuration_template_loader(paths),
+        "configuration_migration_preview": preview_configuration_migration,
+        "configuration_migration_execute_root": partial(
+            execute_root_configuration_migration,
+            configuration_port=gui_data_service.configuration,
+            audit_port=migration_audit_log,
+        ),
+        "configuration_migration_execute_snapshot": partial(
+            execute_named_snapshot_configuration_migration,
+            snapshot_repository=snapshots,
+            audit_port=migration_audit_log,
+        ),
     })
     return kwargs
 
@@ -367,6 +399,7 @@ __all__ = [
     "build_coordinator_factory_kwargs",
     "build_coordinator_kwargs",
     "build_configuration_snapshot_repository",
+    "build_configuration_migration_audit_log",
     "build_configuration_template_loader",
     "build_device_scanner_factory",
     "build_gui_data_service",

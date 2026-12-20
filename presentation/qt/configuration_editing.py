@@ -15,9 +15,19 @@ authoring 服务（经注入的版本分类回调消费结构化结果）；Mock
 from __future__ import annotations
 
 import copy
+import math
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, runtime_checkable
 
+from application.dto.configuration_migration import (
+    ConfigurationMigrationFailureStage,
+    ConfigurationMigrationOutcome,
+    ConfigurationMigrationPreview,
+    ConfigurationMigrationResult,
+    ConfigurationMigrationResultStatus,
+    ConfigurationMigrationSourceKind,
+    thaw_value,
+)
 from application.dto.configuration_snapshots import validate_configuration_name
 from application.errors import ConfigurationError
 from application.ports.configuration_snapshots import (
@@ -111,6 +121,10 @@ class ConfigurationEditingController:
         configuration_changed: Callable[[], Any] | None = None,
         configuration_persisted: Callable[[], Any] | None = None,
         configuration_loaded: Callable[[str | None], Any] | None = None,
+        configuration_migration_preview: Callable[..., Any] | None = None,
+        configuration_migration_execute_root: Callable[..., Any] | None = None,
+        configuration_migration_execute_snapshot: Callable[..., Any] | None = None,
+        configuration_migration_changed: Callable[[], Any] | None = None,
     ) -> None:
         if configuration is None and configuration_provider is None:
             raise TypeError("配置编辑控制器必须显式注入配置端口或其提供器")
@@ -128,6 +142,17 @@ class ConfigurationEditingController:
             raise TypeError("配置持久化会话回调必须可调用")
         if configuration_loaded is not None and not callable(configuration_loaded):
             raise TypeError("配置加载会话回调必须可调用")
+        for name, callback in (
+            ("configuration_migration_preview", configuration_migration_preview),
+            ("configuration_migration_execute_root", configuration_migration_execute_root),
+            (
+                "configuration_migration_execute_snapshot",
+                configuration_migration_execute_snapshot,
+            ),
+            ("configuration_migration_changed", configuration_migration_changed),
+        ):
+            if callback is not None and not callable(callback):
+                raise TypeError(f"{name} 必须可调用")
         self._configuration = configuration
         self._configuration_provider = configuration_provider
         self._configuration_template = configuration_template
@@ -135,6 +160,12 @@ class ConfigurationEditingController:
         self._configuration_author = configuration_author
         self._configuration_version_classifier = configuration_version_classifier
         self._configuration_template_validator = configuration_template_validator
+        self._configuration_migration_preview = configuration_migration_preview
+        self._configuration_migration_execute_root = configuration_migration_execute_root
+        self._configuration_migration_execute_snapshot = (
+            configuration_migration_execute_snapshot
+        )
+        self._configuration_migration_changed = configuration_migration_changed
         self._read_only_reason = read_only_reason
         self._simulation_active = simulation_active
         self._log = log
@@ -156,6 +187,12 @@ class ConfigurationEditingController:
         self.last_save_error: Exception | None = None
         self.last_load_error: Exception | None = None
         self.last_configuration_snapshot: ConfigurationSnapshot | None = None
+        self._migration_preview: ConfigurationMigrationPreview | None = None
+        self._migration_result: ConfigurationMigrationResult | None = None
+        self._migration_message: str = ""
+        self._migration_pending: bool = False
+        self._migration_context: dict[str, Any] | None = None
+        self._root_migration_source: dict[str, Any] | None = None
 
     def notify_configuration_changed(self) -> None:
         """草稿提交后通知会话门面刷新依赖配置的展示。"""
@@ -244,6 +281,424 @@ class ConfigurationEditingController:
         self._root_configuration_loaded = False
         self.last_version_classification = None
         self._version_block_reason = None
+        self._clear_migration_state()
+
+    @property
+    def migration_pending(self) -> bool:
+        """当前 1.1 文档是否存在尚未确认的迁移预览。"""
+        return self._migration_pending
+
+    @property
+    def migration_preview(self) -> ConfigurationMigrationPreview | None:
+        """当前待确认的迁移预览 DTO；无预览时为 ``None``。"""
+        return self._migration_preview
+
+    @property
+    def migration_result(self) -> ConfigurationMigrationResult | None:
+        """最近一次迁移执行结果 DTO；未执行或已取消时为 ``None``。"""
+        return self._migration_result
+
+    @property
+    def migration_message(self) -> str:
+        """最近一次迁移确认后的用户可见结果文案。"""
+        return self._migration_message
+
+    @property
+    def migration_validation_issues(self) -> tuple[Any, ...]:
+        """最近一次迁移结果携带的校验问题（仅写后核对等场景）。"""
+        result = self._migration_result
+        return () if result is None else result.validation_issues
+
+    def _notify_migration_state_changed(self) -> None:
+        """在状态写入后通知协调器刷新迁移状态观察者。"""
+        if self._configuration_migration_changed is None:
+            return
+        self._notify_safely(
+            "配置迁移状态通知失败", self._configuration_migration_changed
+        )
+
+    def _clear_migration_state(self, *, keep_root_source: bool = False) -> None:
+        """清除待确认预览与执行结果；只在 pending 变化时通知观察者。"""
+        changed = self._migration_pending
+        self._migration_preview = None
+        self._migration_result = None
+        self._migration_message = ""
+        self._migration_context = None
+        self._migration_pending = False
+        if not keep_root_source:
+            self._root_migration_source = None
+        if changed:
+            self._notify_migration_state_changed()
+
+    def _begin_migration_preview(
+        self,
+        document: Mapping[str, Any],
+        source_kind: ConfigurationMigrationSourceKind | str,
+        context: Mapping[str, Any] | None = None,
+    ) -> ConfigurationMigrationPreview | None:
+        """生成并保存待确认预览；输入只读副本，不写盘。"""
+        preview_callback = self._configuration_migration_preview
+        if preview_callback is None:
+            self._clear_migration_state()
+            return None
+        try:
+            preview = preview_callback(
+                copy.deepcopy(dict(document)),
+                source_kind=source_kind,
+            )
+        except (ConfigurationError, ValueError, OSError) as failure:
+            self._migration_message = f"生成配置升级预览失败: {failure}"
+            self._warn("配置升级", self._migration_message)
+            self._log(f"生成配置升级预览失败: {failure}")
+            self._clear_migration_state()
+            return None
+        if not isinstance(preview, ConfigurationMigrationPreview):
+            self._migration_message = "生成配置升级预览失败: 返回值不是迁移预览"
+            self._warn("配置升级", self._migration_message)
+            self._clear_migration_state()
+            return None
+        self._migration_preview = preview
+        self._migration_result = None
+        self._migration_message = ""
+        migration_context = dict(context or {})
+        migration_context["document"] = copy.deepcopy(dict(document))
+        migration_context["kind"] = str(getattr(source_kind, "value", source_kind))
+        self._migration_context = migration_context
+        if migration_context["kind"] == ConfigurationMigrationSourceKind.ROOT.value:
+            self._root_migration_source = copy.deepcopy(dict(document))
+        pending = preview.outcome is ConfigurationMigrationOutcome.UPGRADE_AVAILABLE
+        changed = self._migration_pending != pending
+        self._migration_pending = pending
+        if changed:
+            self._notify_migration_state_changed()
+        return preview
+
+    def request_configuration_migration_preview(self) -> bool:
+        """为当前 1.1 文档重新生成待确认预览；不修改草稿、文件或运行状态。"""
+        if self._configuration_migration_preview is None:
+            self._warn("配置升级", "未装配配置迁移预览服务")
+            return False
+        if self._migration_pending and self._migration_preview is not None:
+            return True
+        if self._migration_context is not None:
+            return True
+        if not self._root_configuration_loaded or self.configuration_draft_origin != "disk":
+            self._warn("配置升级", "当前配置不是可升级的磁盘根配置 1.1，未生成升级预览")
+            return False
+        source_document = self._root_migration_source
+        if not isinstance(source_document, Mapping):
+            source_document = self.config
+        classification = self._classify_configuration_version(source_document)
+        if self._classification_status(classification) != "upgradable":
+            self._warn("配置升级", "当前配置不是可升级的 1.1 文档，未生成升级预览")
+            return False
+        preview = self._begin_migration_preview(
+            source_document,
+            ConfigurationMigrationSourceKind.ROOT,
+            {"root": True},
+        )
+        return preview is not None and preview.outcome is ConfigurationMigrationOutcome.UPGRADE_AVAILABLE
+
+    def cancel_configuration_migration(self) -> bool:
+        """取消当前待确认预览；保持草稿与文件不变，允许稍后重新发起预览。"""
+        if self._migration_preview is None and not self._migration_pending:
+            return False
+        self._clear_migration_state(keep_root_source=True)
+        return True
+
+    @staticmethod
+    def _format_migration_issues(result: ConfigurationMigrationResult) -> str:
+        return "；".join(
+            f"{issue.path}: {issue.message}" if issue.path else issue.message
+            for issue in result.validation_issues
+        )
+
+    def _migration_written_document(
+        self,
+        *,
+        confirm_power_reference: bool,
+        driver_max_input_power: Any,
+    ) -> dict[str, Any] | None:
+        """用受确认参数重建候选，或允许的重读取得已写入文档。
+
+        结果 DTO 不带新文档；候选由同一预览服务以已绑定的源文档与确认参数生成，
+        指纹必须仍等于待确认预览的指纹。候选不可得时才允许经既有读取端口重读，
+        并只接受分类为当前版本的文档。两者都不可得时返回 ``None``，调用方不得把
+        已写入的部分成功误报成未写入，也不得保留待确认状态允许重复执行。
+        """
+        context = self._migration_context
+        preview = self._migration_preview
+        if context is None or preview is None:
+            return None
+        source_document = context.get("document")
+        if (
+            self._configuration_migration_preview is not None
+            and isinstance(source_document, Mapping)
+        ):
+            try:
+                candidate_preview = self._configuration_migration_preview(
+                    copy.deepcopy(dict(source_document)),
+                    source_kind=context.get("kind", "root"),
+                    confirm_power_reference=confirm_power_reference is True,
+                    driver_max_input_power=driver_max_input_power,
+                )
+            except (ConfigurationError, ValueError, OSError):
+                candidate_preview = None
+            if (
+                isinstance(candidate_preview, ConfigurationMigrationPreview)
+                and candidate_preview.source_fingerprint == preview.source_fingerprint
+                and isinstance(candidate_preview.candidate_document, Mapping)
+            ):
+                candidate = thaw_value(candidate_preview.candidate_document)
+                if isinstance(candidate, dict):
+                    return candidate
+
+        kind = context.get("kind")
+        document: Any = None
+        try:
+            if kind == "snapshot":
+                snapshot = context.get("snapshot")
+                if snapshot is not None and self.configuration_snapshots is not None:
+                    document = self.configuration_snapshots.load(
+                        snapshot.configuration_path
+                    )
+            else:
+                document = self._configuration_port().load()
+        except (ConfigurationError, OSError, ValueError, TypeError):
+            document = None
+        if isinstance(document, Mapping) and self._classification_status(
+            self._classify_configuration_version(document)
+        ) == "current":
+            return copy.deepcopy(dict(document))
+        return None
+
+    def _partial_success_message(self, result: ConfigurationMigrationResult) -> str:
+        if result.failure_stage is ConfigurationMigrationFailureStage.AUDIT:
+            return "升级已写入但审计失败，备份已保留"
+        if (
+            result.failure_stage
+            is ConfigurationMigrationFailureStage.POST_WRITE_VALIDATION
+        ):
+            return "升级已写入但写后校验未通过，备份已保留"
+        reason = result.failure_reason
+        return (
+            reason.message
+            if reason is not None
+            else "升级已部分完成，但存在未完成的步骤"
+        )
+
+    def _apply_root_migration_success(
+        self,
+        result: ConfigurationMigrationResult,
+        *,
+        confirm_power_reference: bool,
+        driver_max_input_power: Any,
+    ) -> None:
+        written = self._migration_written_document(
+            confirm_power_reference=confirm_power_reference,
+            driver_max_input_power=driver_max_input_power,
+        )
+        backfill_error: ConfigBackfillError | None = None
+        if written is not None:
+            draft = copy.deepcopy(written)
+            try:
+                self.commit_draft(draft)
+            except ConfigBackfillError as failure:
+                backfill_error = failure
+                self.config = draft
+                self.push_config_to_pages()
+            classification = self._classify_configuration_version(self.config)
+            self.configuration_draft_origin = "disk"
+            self._root_configuration_loaded = True
+            self.last_version_classification = classification
+            self._version_block_reason = self._version_block_for(classification, "disk")
+            self.last_load_error = None
+        self.last_save_error = None
+        self._migration_result = result
+        if result.status is ConfigurationMigrationResultStatus.PARTIAL_SUCCESS:
+            self._migration_message = self._partial_success_message(result)
+        else:
+            self._migration_message = "配置已升级到 1.2"
+        if written is None:
+            self._migration_message += "；升级已写入但无法重建升级后的草稿，请重新打开配置"
+        if backfill_error is not None:
+            self._migration_message += f"；升级已写入但页面回填失败: {backfill_error}"
+        self._migration_preview = None
+        self._migration_context = None
+        self._root_migration_source = None
+        changed = self._migration_pending
+        self._migration_pending = False
+        if changed:
+            self._notify_migration_state_changed()
+        if written is not None:
+            self._notify_safely(
+                "配置已升级，但只读状态同步失败",
+                lambda: self.sync_page_read_only(self.simulation_read_only_reason()),
+            )
+            self._notify_safely(
+                "配置已升级，但会话失效通知失败",
+                self._notify_configuration_persisted,
+            )
+            self._notify_safely(
+                "配置已升级，但界面变更通知失败",
+                self.notify_configuration_changed,
+            )
+
+    def _apply_snapshot_migration_success(
+        self,
+        result: ConfigurationMigrationResult,
+        *,
+        confirm_power_reference: bool,
+        driver_max_input_power: Any,
+    ) -> None:
+        context = self._migration_context or {}
+        written = self._migration_written_document(
+            confirm_power_reference=confirm_power_reference,
+            driver_max_input_power=driver_max_input_power,
+        )
+        backfill_error: ConfigBackfillError | None = None
+        if written is not None:
+            try:
+                draft = copy.deepcopy(written)
+                prepare_projection = context.get("prepare_projection")
+                if prepare_projection is not None:
+                    prepare_projection(draft)
+                self.commit_draft(draft)
+            except (ConfigBackfillError, ValueError, TypeError, RuntimeError) as failure:
+                backfill_error = failure
+                self.config = copy.deepcopy(written)
+                self.push_config_to_pages()
+            classification = self._classify_configuration_version(self.config)
+            self.configuration_draft_origin = "disk"
+            self._root_configuration_loaded = False
+            self.last_version_classification = classification
+            self._version_block_reason = self._version_block_for(classification, "disk")
+            self.last_configuration_snapshot = None
+            self.last_load_error = None
+        self.last_save_error = None
+        self._migration_result = result
+        if result.status is ConfigurationMigrationResultStatus.PARTIAL_SUCCESS:
+            self._migration_message = self._partial_success_message(result)
+        else:
+            self._migration_message = "配置快照已升级到 1.2"
+        if written is None:
+            self._migration_message += "；升级已写入但无法重建升级后的草稿，请重新打开配置"
+        if backfill_error is not None:
+            self._migration_message += f"；升级已写入但页面回填失败: {backfill_error}"
+        mock_name = context.get("mock_name")
+        self._migration_preview = None
+        self._migration_context = None
+        changed = self._migration_pending
+        self._migration_pending = False
+        if changed:
+            self._notify_migration_state_changed()
+        if written is not None:
+            if self._configuration_loaded is not None:
+                self._notify_safely(
+                    "配置快照已升级，但 Mock 身份通知失败",
+                    lambda: self._configuration_loaded(mock_name),
+                )
+            self._notify_safely(
+                "配置快照已升级，但只读状态同步失败",
+                lambda: self.sync_page_read_only(self.simulation_read_only_reason()),
+            )
+            self._notify_safely(
+                "配置快照已升级，但会话失效通知失败",
+                self._notify_configuration_persisted,
+            )
+            self._notify_safely(
+                "配置快照已升级，但界面变更通知失败",
+                self.notify_configuration_changed,
+            )
+            self._log("已加载配置快照: 升级到 1.2")
+
+    def confirm_configuration_migration(
+        self,
+        *,
+        confirm_power_reference: bool = False,
+        driver_max_input_power: Any = None,
+    ) -> bool:
+        """以绑定的同一预览指纹执行一次迁移；不刷新预览绕过执行时过期检查。"""
+        preview = self._migration_preview
+        context = self._migration_context
+        if not self._migration_pending or preview is None or context is None:
+            self._warn("配置升级", "当前没有待确认的配置升级预览")
+            return False
+        if driver_max_input_power is not None:
+            try:
+                finite_power = (
+                    not isinstance(driver_max_input_power, bool)
+                    and isinstance(driver_max_input_power, (int, float))
+                    and math.isfinite(float(driver_max_input_power))
+                )
+            except OverflowError:
+                finite_power = False
+            if not finite_power:
+                self._warn("配置升级", "最大输入功率必须是有限数值")
+                return False
+        kind = context.get("kind")
+        if kind == "snapshot":
+            executor = self._configuration_migration_execute_snapshot
+        else:
+            executor = self._configuration_migration_execute_root
+        if executor is None:
+            self._warn("配置升级", "未装配配置迁移执行服务")
+            return False
+        try:
+            if kind == "snapshot":
+                snapshot = context.get("snapshot")
+                if snapshot is None:
+                    raise ValueError("缺少命名快照元数据")
+                result = executor(
+                    preview,
+                    snapshot=snapshot,
+                    confirmed=True,
+                    confirm_power_reference=confirm_power_reference is True,
+                    driver_max_input_power=driver_max_input_power,
+                )
+            else:
+                result = executor(
+                    preview,
+                    confirmed=True,
+                    confirm_power_reference=confirm_power_reference is True,
+                    driver_max_input_power=driver_max_input_power,
+                )
+        except (ConfigurationError, ValueError, OSError) as failure:
+            self._migration_message = f"配置升级失败: {failure}"
+            self._warn("配置升级", self._migration_message)
+            self._log(f"配置升级失败: {failure}")
+            return False
+        if not isinstance(result, ConfigurationMigrationResult):
+            self._migration_message = "配置升级失败: 执行服务未返回迁移结果"
+            self._warn("配置升级", self._migration_message)
+            return False
+        written = result.status in (
+            ConfigurationMigrationResultStatus.SUCCEEDED,
+            ConfigurationMigrationResultStatus.PARTIAL_SUCCESS,
+        )
+        if not written:
+            self._migration_result = result
+            reason = result.failure_reason
+            self._migration_message = (
+                reason.message
+                if reason is not None
+                else "配置升级失败，未写入配置"
+            )
+            self._log(self._migration_message)
+            return False
+        if kind == "snapshot":
+            self._apply_snapshot_migration_success(
+                result,
+                confirm_power_reference=confirm_power_reference,
+                driver_max_input_power=driver_max_input_power,
+            )
+        else:
+            self._apply_root_migration_success(
+                result,
+                confirm_power_reference=confirm_power_reference,
+                driver_max_input_power=driver_max_input_power,
+            )
+        return True
 
     def load_configuration(self) -> dict[str, Any]:
         """读取当前配置；仅配置缺失时用模板生成，其它失败不拿模板掩盖。"""
@@ -285,6 +740,18 @@ class ConfigurationEditingController:
                 self.config = {}
                 self.seeded_configuration_from_template = False
                 self.last_load_error = ConfigurationError(reason)
+                self._clear_migration_state()
+            elif (
+                self._classification_status(classification) == "upgradable"
+                and self._configuration_migration_preview is not None
+            ):
+                self._begin_migration_preview(
+                    self.config,
+                    ConfigurationMigrationSourceKind.ROOT,
+                    {"root": True},
+                )
+            else:
+                self._clear_migration_state()
 
     def _read_template_copy(self) -> Any:
         """读取默认配置模板的独立副本；不写盘，也不改写加载器返回的对象。"""
@@ -571,6 +1038,11 @@ class ConfigurationEditingController:
         配置同样拒绝保存。本方法只持久化配置，不创建或切换运行；成功后仅通过会话回调
         通知协调器重新判断旧运行上下文是否可复用。
         """
+        if self._migration_pending:
+            self.last_save_error = ConfigurationError(
+                "配置存在待确认的升级预览，请先确认或处理升级后再保存"
+            )
+            return False
         if self._simulation_active():
             self.last_save_error = ConfigurationError(MOCK_SIMULATION_READ_ONLY_REASON)
             return False
@@ -611,6 +1083,12 @@ class ConfigurationEditingController:
         快照未保存”的事实。
         """
         self.last_configuration_snapshot = None
+        if self._migration_pending:
+            failure = ConfigurationError(
+                "配置存在待确认的升级预览，请先确认或处理升级后再保存"
+            )
+            self.last_save_error = failure
+            return ConfigurationSaveOutcome(False, None, failure)
         if self._simulation_active():
             failure = RuntimeError(MOCK_SIMULATION_READ_ONLY_REASON)
             self.last_save_error = failure
@@ -655,6 +1133,37 @@ class ConfigurationEditingController:
         self.last_save_error = None
         return ConfigurationSaveOutcome(True, snapshot, None)
 
+    def _snapshot_metadata_for_path(self, path: str | Path) -> ConfigurationSnapshot | None:
+        """按配置文件路径查找快照元数据，用于识别内置模板与原地升级目标。"""
+        repository = self.configuration_snapshots
+        if repository is None:
+            return None
+        try:
+            entries = repository.list()
+        except (OSError, ValueError, TypeError):
+            return None
+        try:
+            target = Path(path).expanduser()
+        except TypeError:
+            return None
+        try:
+            resolved_target = target.resolve()
+        except OSError:
+            resolved_target = target
+        for snapshot in entries or ():
+            configuration_path = getattr(snapshot, "configuration_path", None)
+            if configuration_path is None:
+                continue
+            candidate = Path(configuration_path).expanduser()
+            if candidate == target:
+                return snapshot
+            try:
+                if candidate.resolve() == resolved_target:
+                    return snapshot
+            except OSError:
+                continue
+        return None
+
     def load_named_configuration(
         self,
         path: str | Path,
@@ -694,6 +1203,28 @@ class ConfigurationEditingController:
                 self._log(f"加载配置失败: {reason}")
                 self._warn("加载配置失败", reason)
                 return False
+            if (
+                self._classification_status(classification) == "upgradable"
+                and self._configuration_migration_preview is not None
+            ):
+                snapshot = self._snapshot_metadata_for_path(path)
+                if snapshot is not None:
+                    template_snapshot = bool(
+                        getattr(snapshot, "is_template", False)
+                    ) or getattr(snapshot, "metadata_path", None) is None
+                    if not template_snapshot:
+                        self.last_load_error = None
+                        self._begin_migration_preview(
+                            document,
+                            ConfigurationMigrationSourceKind.SNAPSHOT,
+                            {
+                                "snapshot": snapshot,
+                                "path": path,
+                                "prepare_projection": prepare_projection,
+                                "mock_name": mock_name,
+                            },
+                        )
+                        return self._migration_pending
             if self.test_config_page is None:
                 raise RuntimeError("未登记配置页，无法回填配置")
             draft = copy.deepcopy(document)
@@ -706,6 +1237,7 @@ class ConfigurationEditingController:
             self._warn("加载配置失败", str(failure))
             return False
 
+        self._clear_migration_state()
         self.configuration_draft_origin = "disk"
         self._root_configuration_loaded = False
         self.last_version_classification = classification

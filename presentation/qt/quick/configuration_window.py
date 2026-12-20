@@ -1,10 +1,15 @@
 """Independent Qt Quick window composition."""
 
 import logging
+import math
+import re
 
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, Property, Signal, Slot
 from PySide6.QtGui import QGuiApplication
 from application.configuration_view_model import ConfigurationViewModel
+from application.dto.configuration_migration import (
+    ConfigurationMigrationSourceKind,
+)
 from app.qt_composition import (
     build_coordinator_kwargs,
     build_device_scanner_factory,
@@ -49,6 +54,9 @@ class ConfigurationWizard(QObject):
     closeConfirmationChanged = Signal()
     wiringInvalidated = Signal()
     configurationRebuildChanged = Signal()
+    migrationPendingChanged = Signal()
+    migrationMessageChanged = Signal()
+    migrationPreviewChanged = Signal()
 
     def __init__(
         self,
@@ -60,7 +68,21 @@ class ConfigurationWizard(QObject):
         super().__init__()
         if not callable(simulation_history_service_factory):
             raise TypeError("Quick 配置窗口必须显式注入仿真历史服务工厂")
+        self._coordinator = None
+        self._migration_unregister = None
+        self._migration_pending = False
+        self._migration_message = ""
+        self._migration_summary = ""
+        self._migration_changes_text = ""
+        self._migration_preserved_text = ""
+        self._migration_confirmation_text = ""
+        self._migration_completion_text = ""
+        self._migration_issues_text = ""
+        self._migration_needs_power_reference = False
+        self._migration_needs_max_input_power = False
+        self._pending_snapshot_load = None
         self.coordinator = coordinator
+        self.destroyed.connect(self._unregister_migration_observer)
         self.simulation_history_service_factory = simulation_history_service_factory
         self.welcome = WelcomeBinding(None, self)
         self.welcome.modeSelected.connect(self.start_session)
@@ -112,6 +134,241 @@ class ConfigurationWizard(QObject):
             report_failure=self.report_shutdown_failure,
         ))
         self.close_binding = WindowCloseBinding(self._request_close, self)
+
+    @property
+    def coordinator(self):
+        return self._coordinator
+
+    @coordinator.setter
+    def coordinator(self, coordinator):
+        unregister = getattr(self, "_migration_unregister", None)
+        if unregister is not None:
+            self._migration_unregister = None
+            try:
+                unregister()
+            except (RuntimeError, TypeError, ValueError):
+                pass
+        self._coordinator = coordinator
+        pending = bool(getattr(coordinator, "migration_pending", False))
+        changed = pending != getattr(self, "_migration_pending", False)
+        self._migration_pending = pending
+        register = getattr(coordinator, "add_migration_state_observer", None)
+        if callable(register):
+            self._migration_unregister = register(self._on_migration_state_changed)
+        self._sync_migration_details()
+        if changed:
+            self.migrationPendingChanged.emit()
+
+    def _unregister_migration_observer(self, *_args):
+        unregister = getattr(self, "_migration_unregister", None)
+        if unregister is None:
+            return
+        self._migration_unregister = None
+        try:
+            unregister()
+        except (RuntimeError, TypeError, ValueError):
+            return
+
+    def _on_migration_state_changed(self):
+        pending = bool(self.coordinator.migration_pending)
+        changed = pending != self._migration_pending
+        self._migration_pending = pending
+        self._sync_migration_details()
+        if changed:
+            self.migrationPendingChanged.emit()
+
+    @staticmethod
+    def _migration_value_text(value):
+        if value is None:
+            return "null"
+        if isinstance(value, str):
+            return value
+        return str(value)
+
+    def _sync_migration_details(self):
+        coordinator = self.coordinator
+        preview = getattr(coordinator, "migration_preview", None)
+        result = getattr(coordinator, "migration_result", None)
+        self._migration_message = str(
+            getattr(coordinator, "migration_message", "") or ""
+        )
+        if preview is None:
+            self._migration_summary = ""
+            self._migration_changes_text = ""
+            self._migration_preserved_text = ""
+            self._migration_confirmation_text = ""
+            self._migration_completion_text = ""
+            self._migration_needs_power_reference = False
+            self._migration_needs_max_input_power = False
+        else:
+            self._migration_summary = (
+                f"配置版本 {preview.source_version} → {preview.target_version}，"
+                f"共 {len(preview.changes)} 项变更"
+            )
+            self._migration_changes_text = "\n".join(
+                f"{change.path}: "
+                f"{self._migration_value_text(change.old_value)} → "
+                f"{self._migration_value_text(change.new_value)}"
+                for change in preview.changes
+            )
+            self._migration_preserved_text = (
+                "、".join(preview.preserved_fields)
+                if preview.preserved_fields
+                else "无保留字段差异"
+            )
+            self._migration_confirmation_text = "；".join(
+                f"{item.path}: {item.message}"
+                for item in preview.confirmation_items
+            )
+            self._migration_completion_text = "；".join(
+                f"{item.path}: {item.message}"
+                for item in preview.completion_items
+            )
+            self._migration_needs_power_reference = bool(
+                preview.confirmation_items
+            )
+            self._migration_needs_max_input_power = bool(
+                preview.completion_items
+            )
+        issues = ()
+        if result is not None:
+            issues = result.validation_issues
+        self._migration_issues_text = "；".join(
+            f"{issue.path}: {issue.message}" if issue.path else issue.message
+            for issue in issues
+        )
+        self.migrationMessageChanged.emit()
+        self.migrationPreviewChanged.emit()
+
+    @Property(bool, notify=migrationPendingChanged)
+    def migrationPending(self):
+        return self._migration_pending
+
+    @property
+    def migration_preview(self):
+        """当前待确认迁移预览 DTO；供测试与窗口转发读取。"""
+        return getattr(self.coordinator, "migration_preview", None)
+
+    @Property(str, notify=migrationMessageChanged)
+    def migrationMessage(self):
+        return self._migration_message
+
+    @Property(str, notify=migrationPreviewChanged)
+    def migrationSummary(self):
+        return self._migration_summary
+
+    @Property(str, notify=migrationPreviewChanged)
+    def migrationChangesText(self):
+        return self._migration_changes_text
+
+    @Property(str, notify=migrationPreviewChanged)
+    def migrationPreservedText(self):
+        return self._migration_preserved_text
+
+    @Property(str, notify=migrationPreviewChanged)
+    def migrationConfirmationText(self):
+        return self._migration_confirmation_text
+
+    @Property(str, notify=migrationPreviewChanged)
+    def migrationCompletionText(self):
+        return self._migration_completion_text
+
+    @Property(bool, notify=migrationPreviewChanged)
+    def migrationNeedsPowerReferenceConfirm(self):
+        return self._migration_needs_power_reference
+
+    @Property(bool, notify=migrationPreviewChanged)
+    def migrationNeedsMaxInputPower(self):
+        return self._migration_needs_max_input_power
+
+    @Property(str, notify=migrationPreviewChanged)
+    def migrationIssuesText(self):
+        return self._migration_issues_text
+
+    @Slot(result=bool)
+    def requestConfigurationMigrationPreview(self):
+        requested = self.coordinator.request_configuration_migration_preview()
+        self._sync_migration_details()
+        if not requested:
+            self.report_message(str(self.coordinator.migration_message or "无法生成配置升级预览"))
+        return requested
+
+    @Slot(bool, str, result=bool)
+    def confirmConfigurationMigration(self, power_reference_confirmed, max_input_power_text):
+        max_input_power, error = self._parse_migration_max_input_power(
+            max_input_power_text
+        )
+        if error is not None:
+            self.report_message(error)
+            return False
+        preview = getattr(self.coordinator, "migration_preview", None)
+        pending_snapshot = None
+        if (
+            preview is not None
+            and preview.source_kind is ConfigurationMigrationSourceKind.SNAPSHOT
+        ):
+            pending_snapshot = self._pending_snapshot_load
+        confirmed = self.coordinator.confirm_configuration_migration(
+            confirm_power_reference=bool(power_reference_confirmed),
+            driver_max_input_power=max_input_power,
+        )
+        self._sync_migration_details()
+        if self._migration_message:
+            visible_message = self._migration_message
+            if self._migration_issues_text:
+                visible_message = (
+                    f"{visible_message}；校验问题：{self._migration_issues_text}"
+                )
+            self.report_message(visible_message)
+        if confirmed and pending_snapshot is not None:
+            self._complete_pending_snapshot_load(pending_snapshot)
+        return confirmed
+
+    @Slot(result=bool)
+    def cancelConfigurationMigration(self):
+        cancelled = self.coordinator.cancel_configuration_migration()
+        self._pending_snapshot_load = None
+        self._sync_migration_details()
+        if cancelled:
+            self.report_message("已取消配置升级预览")
+        return cancelled
+
+    @staticmethod
+    def _parse_migration_max_input_power(text):
+        if text is None:
+            return None, None
+        value = str(text).strip()
+        if not value:
+            return None, None
+        try:
+            number = int(value) if re.fullmatch(r"[+-]?\d+", value) else float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None, "最大输入功率必须是有效数值"
+        try:
+            finite = math.isfinite(float(number))
+        except OverflowError:
+            finite = False
+        if not finite:
+            return None, "最大输入功率必须是有限数值"
+        return number, None
+
+    def _snapshot_rack_projection(self, snapshot, config):
+        ids = configured_power_supply_ids(config)
+        slots = normalize_rack_slots(snapshot.rack_slots, ids)
+        return self.rack.project(config, slots, supply_ids=ids)
+
+    def _complete_pending_snapshot_load(self, snapshot):
+        self._pending_snapshot_load = None
+        coordinator = self.coordinator
+        rack_projection = self._snapshot_rack_projection(snapshot, coordinator.config)
+        self.discovery.reset(self.view_model.view_state().instrument_addresses)
+        self.rack.apply_projection(rack_projection)
+        self.power.set_rack_slots(self.rack.slots())
+        self._rack_confirmed = True
+        self._reset_power_on_entry = False
+        coordinator.begin_configuration()
+        self.reset_measurement_projection()
+        self.show_page("test")
 
     @Property(str, notify=pageChanged)
     def page(self):
@@ -215,9 +472,7 @@ class ConfigurationWizard(QObject):
 
         def prepare(config):
             nonlocal rack_projection
-            ids = configured_power_supply_ids(config)
-            slots = normalize_rack_slots(snapshot.rack_slots, ids)
-            rack_projection = self.rack.project(config, slots, supply_ids=ids)
+            rack_projection = self._snapshot_rack_projection(snapshot, config)
 
         rack_projection = None
         if not coordinator.load_named_configuration(
@@ -226,6 +481,16 @@ class ConfigurationWizard(QObject):
             self.report_message(f"加载配置失败：{coordinator.last_load_error}")
             return
         self.configurationRebuildChanged.emit()
+        preview = getattr(coordinator, "migration_preview", None)
+        if (
+            coordinator.migration_pending
+            and preview is not None
+            and preview.source_kind is ConfigurationMigrationSourceKind.SNAPSHOT
+        ):
+            self._pending_snapshot_load = snapshot
+            self._sync_migration_details()
+            self.report_message("配置快照版本 1.1 需要先确认升级预览")
+            return
         self.report_message("")
         self.discovery.reset(self.view_model.view_state().instrument_addresses)
         self.rack.apply_projection(rack_projection)
@@ -444,6 +709,8 @@ class ConfigurationWizard(QObject):
             self.workspace.cable_loss_page.resume_path2()
 
     def _release_wizard(self):
+        self._unregister_migration_observer()
+        self._pending_snapshot_load = None
         self.dismissSnapshotPicker()
         self.dismissSnapshotName()
         self.workspace.release_sessions()

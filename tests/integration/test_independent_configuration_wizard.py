@@ -30,6 +30,13 @@ from PySide6.QtTest import QTest
 from shiboken6 import isValid
 
 from application.run_stages import RunStageRecorder
+from application.dto.configuration_migration import (
+    ConfigurationMigrationFailureReason,
+    ConfigurationMigrationFailureStage,
+    ConfigurationMigrationIssue,
+    ConfigurationMigrationResult,
+    ConfigurationMigrationResultStatus,
+)
 from application.dto import (
     AmplifierFrequencyResult, AmplifierMeasurementResult, CableLossMeasurementResult,
     CableLossRow, DriverMappingRawPoint, DriverMappingTargetPoint,
@@ -84,6 +91,8 @@ class IndependentWizardTests(unittest.TestCase):
         self.app.processEvents()
 
     def destroy_window(self):
+        if self.wizard is None:
+            return
         window = self.wizard.workspace.window
         if window is not None and window.isVisible():
             window.close()
@@ -3025,6 +3034,8 @@ class RootConfigurationRebuildTests(unittest.TestCase):
         self.app.processEvents()
 
     def destroy_window(self):
+        if self.wizard is None:
+            return
         window = self.wizard.workspace.window
         if window is not None and window.isVisible():
             window.close()
@@ -3282,6 +3293,454 @@ class RootConfigurationRebuildTests(unittest.TestCase):
             self.assertEqual(self.paths.config_file.read_bytes(), self.legacy_raw)
             self.assertFalse(
                 (self.paths.project_root / "config_backups").exists()
+            )
+
+
+class _MigrationWizardHarness(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QGuiApplication.instance() or QGuiApplication([])
+
+    def _build(self, template_document=None, root_document=None):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.paths = PathService(Path(temporary.name))
+        template = template_document or json.loads(
+            (Path(__file__).resolve().parents[2] / "config.mock.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        (self.paths.project_root / "config.mock.json").write_text(
+            json.dumps(template, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        self.paths.config_file.write_text(
+            json.dumps(
+                root_document or _fully_valid_gui_config(),
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        self.engine, self.window, self.wizard = build_configuration_window(
+            paths=self.paths, scanner_factory=two_supply_factory,
+        )
+        self.addCleanup(self.destroy_window)
+        self.window.show()
+        self.app.processEvents()
+
+    def destroy_window(self):
+        if self.wizard is None:
+            return
+        window = self.wizard.workspace.window
+        if window is not None and window.isVisible():
+            window.close()
+            if self.wizard.closeConfirmationOpen:
+                self.wizard.confirmClose(True)
+            self.app.processEvents()
+            self.assertFalse(window.isVisible(), self.wizard.message)
+        if not self.engine.is_destroyed:
+            destruction = destroy_qml_window(window, self.engine, close=False)
+            self.window = None
+            self.engine = None
+            self.wizard = None
+            del window
+            destruction.assert_released()
+
+    def visible_control(self, name):
+        deadline = monotonic() + 5
+        while True:
+            try:
+                item = quick_control(self.window, name)
+            except AssertionError:
+                pass
+            else:
+                if item.isVisible() and item.width() > 0 and item.height() > 0:
+                    return item
+            if monotonic() >= deadline:
+                self.fail(f"控件未就绪：{name}（页面 {self.wizard.page}）")
+            self.app.processEvents()
+            sleep(0.01)
+
+    def click(self, name):
+        self.visible_control(name)
+        click_quick_control(self.window, name)
+        self.app.processEvents()
+
+    def migration_dialog(self):
+        dialog = self.window.findChild(QObject, "configurationMigrationDialog")
+        self.assertIsNotNone(dialog)
+        return dialog
+
+    def _legacy_document(self):
+        fixture = (
+            Path(__file__).resolve().parents[1]
+            / "fixtures"
+            / "power_supply_identity"
+            / "config_one_supply.json"
+        )
+        return json.loads(fixture.read_text(encoding="utf-8"))
+
+    def _fill_migration_inputs(self):
+        self.click("migrationPowerReferenceConfirm")
+        field = self.visible_control("migrationMaxInputPowerField")
+        field.setProperty("text", "12.5")
+        self.app.processEvents()
+
+    def _post_write_partial_result(self):
+        issue = ConfigurationMigrationIssue(
+            code="configuration.migration.post_write_validation",
+            path="driver_mode.max_input_power",
+            message="写后校验发现问题",
+        )
+        return ConfigurationMigrationResult(
+            status=ConfigurationMigrationResultStatus.PARTIAL_SUCCESS,
+            failure_stage=ConfigurationMigrationFailureStage.POST_WRITE_VALIDATION,
+            failure_reason=ConfigurationMigrationFailureReason(
+                code="configuration.migration.post_write_validation",
+                message="写后校验未通过",
+            ),
+            validation_issues=(issue,),
+        )
+
+
+class RootConfigurationMigrationWizardTests(_MigrationWizardHarness):
+    """S3.6：真实组装窗口中的根 1.1 预览、取消、重开与确认写回。"""
+
+    def test_root_1_1_preview_blocks_save_and_quick_controls_confirm_upgrade(self):
+        legacy = self._legacy_document()
+        self._build(root_document=legacy)
+        wizard = self.wizard
+        coordinator = wizard.coordinator
+        adapter = coordinator.gui_data_service.configuration
+        raw = self.paths.config_file.read_bytes()
+
+        with patch.object(adapter, "save", wraps=adapter.save) as save_spy:
+            loaded = coordinator.load_configuration()
+            self.app.processEvents()
+            self.assertEqual(loaded["schema_version"], "1.1")
+            self.assertTrue(coordinator.migration_pending)
+            self.assertTrue(wizard.migrationPending)
+            self.assertTrue(self.migration_dialog().property("visible"))
+            self.assertTrue(quick_control(self.window, "migrationEntryButton").isEnabled())
+            self.assertTrue(self.visible_control("migrationPowerReferenceConfirm").isVisible())
+            migration_power_field = self.visible_control("migrationMaxInputPowerField")
+            self.assertTrue(migration_power_field.isVisible())
+            placeholder = migration_power_field.property("placeholderText")
+            self.assertIn("dBm", placeholder)
+            self.assertNotIn("（W）", placeholder)
+            save_spy.assert_not_called()
+            self.assertEqual(self.paths.config_file.read_bytes(), raw)
+
+            self.assertFalse(coordinator.save_configuration())
+            outcome = coordinator.save_named_configuration("确认前不得写入")
+            self.assertFalse(outcome.configuration_saved)
+            self.assertIsNone(outcome.snapshot)
+            save_spy.assert_not_called()
+            self.assertEqual(self.paths.config_file.read_bytes(), raw)
+
+            self.click("migrationCancelButton")
+            self.assertFalse(coordinator.migration_pending)
+            self.assertFalse(wizard.migrationPending)
+            self.assertFalse(self.migration_dialog().property("visible"))
+            self.assertFalse(quick_control(self.window, "migrationEntryButton").isEnabled())
+            self.assertEqual(self.paths.config_file.read_bytes(), raw)
+            save_spy.assert_not_called()
+
+            self.assertTrue(coordinator.request_configuration_migration_preview())
+            self.app.processEvents()
+            self.assertTrue(wizard.migrationPending)
+            self.assertTrue(quick_control(self.window, "migrationEntryButton").isEnabled())
+            self.assertTrue(self.migration_dialog().property("visible"))
+
+            self._fill_migration_inputs()
+            self.click("migrationConfirmButton")
+
+            save_spy.assert_called_once()
+            self.assertFalse(coordinator.migration_pending)
+            self.assertFalse(wizard.migrationPending)
+            self.assertFalse(self.migration_dialog().property("visible"))
+            saved = json.loads(self.paths.config_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["schema_version"], "1.2")
+            self.assertEqual(coordinator.config["schema_version"], "1.2")
+            backups = sorted((self.paths.project_root / "config_backups").glob("config.json.1.1.*.json"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_bytes(), raw)
+            audit_path = self.paths.test_results_dir / "configuration_migration_log.json"
+            self.assertTrue(audit_path.is_file())
+            events = json.loads(audit_path.read_text(encoding="utf-8"))["events"]
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["source"], "root_config")
+
+    def test_window_migration_observer_unregisters_on_replacement_and_destroy(self):
+        self._build(root_document=self._legacy_document())
+        wizard = self.wizard
+        coordinator = wizard.coordinator
+        self.assertTrue(
+            any(
+                getattr(observer, "__self__", None) is wizard
+                for observer in coordinator._migration_state_observers
+            )
+        )
+
+        replaced_unregister = Mock()
+        replacement = SimpleNamespace(
+            migration_pending=False,
+            migration_preview=None,
+            migration_result=None,
+            migration_message="",
+            add_migration_state_observer=Mock(return_value=replaced_unregister),
+        )
+        wizard.coordinator = replacement
+        self.assertFalse(
+            any(
+                getattr(observer, "__self__", None) is wizard
+                for observer in coordinator._migration_state_observers
+            )
+        )
+        replacement.add_migration_state_observer.assert_called_once_with(
+            wizard._on_migration_state_changed
+        )
+
+        wizard.coordinator = coordinator
+        replaced_unregister.assert_called_once_with()
+        self.assertTrue(
+            any(
+                getattr(observer, "__self__", None) is wizard
+                for observer in coordinator._migration_state_observers
+            )
+        )
+
+        self.destroy_window()
+        self.assertFalse(
+            any(
+                getattr(observer, "__self__", None) is wizard
+                for observer in coordinator._migration_state_observers
+            )
+        )
+
+    def test_confirm_keeps_bound_preview_when_source_changed_after_preview(self):
+        legacy = self._legacy_document()
+        self._build(root_document=legacy)
+        wizard = self.wizard
+        coordinator = wizard.coordinator
+        raw = self.paths.config_file.read_bytes()
+        adapter = coordinator.gui_data_service.configuration
+        with patch.object(adapter, "save", wraps=adapter.save) as save_spy:
+            coordinator.load_configuration()
+            self.app.processEvents()
+            bound_preview = coordinator.migration_preview
+            self.assertTrue(coordinator.migration_pending)
+
+            changed = copy.deepcopy(legacy)
+            changed["test_frequencies"] = [1.0]
+            self.paths.config_file.write_text(
+                json.dumps(changed, indent=4, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            changed_bytes = self.paths.config_file.read_bytes()
+            self.assertNotEqual(changed_bytes, raw)
+
+            self._fill_migration_inputs()
+            self.click("migrationConfirmButton")
+            self.app.processEvents()
+
+            save_spy.assert_not_called()
+            self.assertTrue(coordinator.migration_pending)
+            self.assertTrue(wizard.migrationPending)
+            self.assertIs(coordinator.migration_preview, bound_preview)
+            self.assertEqual(coordinator.config["test_frequencies"], [2.4, 2.5])
+            self.assertEqual(self.paths.config_file.read_bytes(), changed_bytes)
+            self.assertFalse((self.paths.project_root / "config_backups").exists())
+            self.assertFalse(
+                (self.paths.test_results_dir / "configuration_migration_log.json").exists()
+            )
+            self.assertIn("不一致", wizard.migrationMessage)
+            self.assertTrue(coordinator.request_configuration_migration_preview())
+            self.assertIs(coordinator.migration_preview, bound_preview)
+
+    def test_post_write_validation_partial_success_shows_stage_and_issue_outside_dialog(self):
+        self._build(root_document=self._legacy_document())
+        wizard = self.wizard
+        coordinator = wizard.coordinator
+        executor = Mock(return_value=self._post_write_partial_result())
+        with patch.object(
+            coordinator._configuration_editing,
+            "_configuration_migration_execute_root",
+            executor,
+        ):
+            coordinator.load_configuration()
+            self.app.processEvents()
+            self._fill_migration_inputs()
+            self.click("migrationConfirmButton")
+            self.app.processEvents()
+
+            self.assertFalse(coordinator.migration_pending)
+            self.assertFalse(wizard.migrationPending)
+            self.assertFalse(self.migration_dialog().property("visible"))
+            message_item = quick_control(self.window, "wizardMessage")
+            self.assertTrue(message_item.isVisible())
+            message = message_item.property("text")
+            self.assertIn("升级已写入但写后校验未通过，备份已保留", message)
+            self.assertIn("driver_mode.max_input_power", message)
+            self.assertIn("写后校验发现问题", message)
+            self.assertNotIn("审计失败", message)
+            self.assertEqual(coordinator.config["schema_version"], "1.2")
+            executor.assert_called_once()
+
+    def test_overflowing_max_input_power_text_is_rejected_without_execution(self):
+        legacy = self._legacy_document()
+        self._build(root_document=legacy)
+        wizard = self.wizard
+        coordinator = wizard.coordinator
+        adapter = coordinator.gui_data_service.configuration
+        raw = self.paths.config_file.read_bytes()
+        executor = Mock()
+        with patch.object(adapter, "save", wraps=adapter.save) as save_spy, patch.object(
+            coordinator._configuration_editing,
+            "_configuration_migration_execute_root",
+            executor,
+        ):
+            coordinator.load_configuration()
+            self.app.processEvents()
+            self.click("migrationPowerReferenceConfirm")
+            field = self.visible_control("migrationMaxInputPowerField")
+            field.setProperty("text", "9" * 4000)
+            self.app.processEvents()
+            self.click("migrationConfirmButton")
+            self.app.processEvents()
+
+            executor.assert_not_called()
+            save_spy.assert_not_called()
+            self.assertTrue(coordinator.migration_pending)
+            self.assertTrue(wizard.migrationPending)
+            self.assertTrue(self.migration_dialog().property("visible"))
+            self.assertIn("有限数值", wizard.message)
+            self.assertEqual(self.paths.config_file.read_bytes(), raw)
+
+
+class SnapshotConfigurationMigrationWizardTests(_MigrationWizardHarness):
+    """S3.6：真实组装窗口中的命名快照延迟回填、取消与原地升级。"""
+
+    def test_snapshot_1_1_preview_defers_backfill_and_confirm_upgrades_in_place(self):
+        self._build()
+        wizard = self.wizard
+        coordinator = wizard.coordinator
+        legacy = self._legacy_document()
+        repository = coordinator.configuration_snapshots
+        snapshot = repository.save(
+            "旧版快照", legacy, rack_slots={"DP8B1519": 4},
+        )
+        raw = snapshot.configuration_path.read_bytes()
+        original_config = copy.deepcopy(coordinator.config)
+        archive_root = snapshot.directory.parent / ".archive"
+
+        wizard.load_snapshot(snapshot)
+        self.app.processEvents()
+
+        self.assertTrue(coordinator.migration_pending)
+        self.assertTrue(wizard.migrationPending)
+        self.assertEqual(wizard.page, "welcome")
+        self.assertEqual(coordinator.config, original_config)
+        self.assertEqual(snapshot.configuration_path.read_bytes(), raw)
+        self.assertFalse(archive_root.exists())
+        self.assertTrue(self.migration_dialog().property("visible"))
+
+        self.click("migrationCancelButton")
+        self.assertFalse(coordinator.migration_pending)
+        self.assertFalse(wizard.migrationPending)
+        self.assertEqual(wizard.page, "welcome")
+        self.assertEqual(coordinator.config, original_config)
+        self.assertEqual(snapshot.configuration_path.read_bytes(), raw)
+        self.assertFalse(archive_root.exists())
+
+        wizard.load_snapshot(snapshot)
+        self.app.processEvents()
+        self.assertTrue(coordinator.migration_pending)
+        self.assertEqual(wizard.page, "welcome")
+        self.assertEqual(coordinator.config, original_config)
+        self.assertEqual(snapshot.configuration_path.read_bytes(), raw)
+
+        self._fill_migration_inputs()
+        self.click("migrationConfirmButton")
+        self.app.processEvents()
+
+        self.assertFalse(coordinator.migration_pending)
+        self.assertFalse(wizard.migrationPending)
+        self.assertEqual(wizard.page, "test")
+        self.assertEqual(coordinator.config["schema_version"], "1.2")
+        self.assertEqual(wizard.rack.slots(), {"DP8B1519": 4})
+        entries = [entry for entry in repository.list() if entry.display_name == "旧版快照"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].directory, snapshot.directory)
+        self.assertEqual(entries[0].rack_slots, {"DP8B1519": 4})
+        upgraded = repository.load(entries[0].configuration_path)
+        self.assertEqual(upgraded["schema_version"], "1.2")
+        self.assertTrue(archive_root.is_dir())
+        archived = list(archive_root.glob("旧版快照_*/*.json"))
+        self.assertTrue(any(path.read_bytes() == raw for path in archived))
+
+    def test_post_write_validation_partial_success_shows_issue_outside_dialog(self):
+        self._build()
+        wizard = self.wizard
+        coordinator = wizard.coordinator
+        legacy = self._legacy_document()
+        snapshot = coordinator.configuration_snapshots.save(
+            "旧版快照", legacy, rack_slots={"DP8B1519": 4},
+        )
+        executor = Mock(return_value=self._post_write_partial_result())
+        with patch.object(
+            coordinator._configuration_editing,
+            "_configuration_migration_execute_snapshot",
+            executor,
+        ):
+            wizard.load_snapshot(snapshot)
+            self.app.processEvents()
+            self.assertTrue(coordinator.migration_pending)
+            self._fill_migration_inputs()
+            self.click("migrationConfirmButton")
+            self.app.processEvents()
+
+            self.assertFalse(coordinator.migration_pending)
+            self.assertFalse(wizard.migrationPending)
+            self.assertFalse(self.migration_dialog().property("visible"))
+            self.assertEqual(wizard.page, "test")
+            self.assertEqual(coordinator.config["schema_version"], "1.2")
+            self.assertEqual(wizard.rack.slots(), {"DP8B1519": 4})
+            message_item = quick_control(self.window, "wizardMessage")
+            self.assertTrue(message_item.isVisible())
+            message = message_item.property("text")
+            self.assertIn("升级已写入但写后校验未通过，备份已保留", message)
+            self.assertIn("driver_mode.max_input_power", message)
+            self.assertIn("写后校验发现问题", message)
+            self.assertNotIn("审计失败", message)
+            executor.assert_called_once()
+
+    def test_template_1_1_snapshot_never_enters_in_place_upgrade(self):
+        legacy = self._legacy_document()
+        self._build(template_document=legacy)
+        wizard = self.wizard
+        coordinator = wizard.coordinator
+        repository = coordinator.configuration_snapshots
+        template = next(entry for entry in repository.list() if entry.is_template)
+        original_bytes = template.configuration_path.read_bytes()
+        executor = Mock()
+        with patch.object(
+            coordinator._configuration_editing,
+            "_configuration_migration_execute_snapshot",
+            executor,
+        ):
+            wizard.load_snapshot(template)
+            self.app.processEvents()
+
+            self.assertFalse(coordinator.migration_pending)
+            self.assertFalse(wizard.migrationPending)
+            self.assertEqual(wizard.page, "test")
+            self.assertFalse(quick_control(self.window, "migrationEntryButton").isEnabled())
+            executor.assert_not_called()
+            self.assertEqual(template.configuration_path.read_bytes(), original_bytes)
+            self.assertFalse((self.paths.configuration_snapshots_dir / ".archive").exists())
+            self.assertFalse(
+                (self.paths.test_results_dir / "configuration_migration_log.json").exists()
             )
 
 

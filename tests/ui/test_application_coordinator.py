@@ -20,6 +20,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from application.dto.configuration_migration import (
+    ConfigurationMigrationOutcome,
+    ConfigurationMigrationPreview,
+    ConfigurationMigrationSourceKind,
+)
 from application.ports.configuration_snapshots import ConfigurationSaveOutcome
 from domain.run.models import RunStatus, default_manifest
 from presentation.qt.application_coordinator import (
@@ -2484,6 +2489,81 @@ class MockModeTests(unittest.TestCase):
         self.assertIs(coordinator.state, RunFlowState.DEVICE_SELECTION)
         self.assertFalse(page.simulation_modes[-1][0])
         self.assertEqual(coordinator.run_status_text(), "当前执行: 未连接")
+
+
+class ConfigurationMigrationObserverTests(unittest.TestCase):
+    """S3.6：协调器迁移状态门面、观察者生命周期与异常隔离。"""
+
+    def _preview(self, document, *, source_kind, **_kwargs):
+        return ConfigurationMigrationPreview(
+            source_kind=ConfigurationMigrationSourceKind(source_kind),
+            source_version="1.1",
+            target_version="1.2",
+            outcome=ConfigurationMigrationOutcome.UPGRADE_AVAILABLE,
+            changes=(),
+            preserved_fields=(),
+            confirmation_items=(),
+            completion_items=(),
+            issues=(),
+            source_fingerprint="fingerprint",
+            candidate_document={"schema_version": "1.2"},
+        )
+
+    def _service(self):
+        service = MagicMock()
+        service.configuration.load.return_value = {
+            "schema_version": "1.1",
+            "test_frequencies": [2.4],
+        }
+        return service
+
+    def test_observer_callbacks_follow_pending_and_single_failure_is_isolated(self):
+        coordinator = _coordinator(
+            service=self._service(),
+            configuration_migration_preview=self._preview,
+        )
+        failing = MagicMock(side_effect=RuntimeError("观察者不可用"))
+        healthy = MagicMock()
+        unregister_failing = coordinator.add_migration_state_observer(failing)
+        unregister_healthy = coordinator.add_migration_state_observer(healthy)
+        self.assertTrue(callable(unregister_failing))
+        self.assertTrue(callable(unregister_healthy))
+
+        coordinator.load_configuration()
+
+        self.assertTrue(coordinator.migration_pending)
+        self.assertIsNotNone(coordinator.migration_preview)
+        failing.assert_called_once_with()
+        healthy.assert_called_once_with()
+        self.assertTrue(any(title == "配置升级" for title, _message in coordinator.warnings))
+
+        coordinator.cancel_configuration_migration()
+        self.assertFalse(coordinator.migration_pending)
+        self.assertIsNone(coordinator.migration_preview)
+        self.assertEqual(failing.call_count, 2)
+        self.assertEqual(healthy.call_count, 2)
+
+        healthy.reset_mock()
+        unregister_healthy()
+        unregister_healthy()
+        self.assertTrue(coordinator.request_configuration_migration_preview())
+        failing.assert_called()
+        healthy.assert_not_called()
+        unregister_failing()
+        self.assertTrue(coordinator.cancel_configuration_migration())
+        self.assertEqual(healthy.call_count, 0)
+
+    def test_direct_construction_without_migration_dependencies_keeps_existing_behavior(self):
+        coordinator = _coordinator(service=self._service())
+
+        loaded = coordinator.load_configuration()
+
+        self.assertEqual(loaded["schema_version"], "1.1")
+        self.assertFalse(coordinator.migration_pending)
+        self.assertIsNone(coordinator.migration_preview)
+        self.assertFalse(coordinator.request_configuration_migration_preview())
+        with self.assertRaises(TypeError):
+            coordinator.add_migration_state_observer(object())
 
 
 if __name__ == "__main__":

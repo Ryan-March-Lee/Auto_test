@@ -16,7 +16,8 @@ from unittest.mock import MagicMock, patch
 from infrastructure.config.json_config_repository import ConfigurationRepository
 from infrastructure.filesystem.paths import PathService
 from infrastructure.gui_data_service import JsonConfigurationAdapter
-from app.qt_composition import build_configuration_template_loader
+from app.qt_composition import build_configuration_template_loader, build_coordinator_kwargs
+from presentation.qt.application_coordinator import ApplicationCoordinator
 from tests.support.gui_contract_doubles import fully_valid_gui_config
 from tests.ui.test_gui_config_readers import _coordinator
 
@@ -120,6 +121,56 @@ class ConfigurationSaveRoundTripTests(unittest.TestCase):
                 {"supply_id": "PS1", "channel": "CH2"},
             ],
         )
+
+    def test_composed_coordinator_blocks_save_until_1_1_migration_is_confirmed(self):
+        """真实组合根注入迁移预览：1.1 根配置先进入待确认状态且保存不写盘。"""
+        fixture = (
+            Path(__file__).resolve().parents[1]
+            / "fixtures"
+            / "power_supply_identity"
+            / "config_one_supply.json"
+        )
+        raw = fixture.read_bytes()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "config.json"
+            path.write_bytes(raw)
+            paths = PathService(root)
+            coordinator = ApplicationCoordinator(
+                **build_coordinator_kwargs(paths, config_path=path),
+                log=lambda _message: None,
+                warn=lambda _title, _message: None,
+                error=lambda _message: None,
+                controller=MagicMock(),
+            )
+            adapter = coordinator.gui_data_service.configuration
+
+            with patch.object(adapter, "save", wraps=adapter.save) as save_spy:
+                loaded = coordinator.load_configuration()
+                self.assertEqual(loaded["schema_version"], "1.1")
+                self.assertTrue(coordinator.migration_pending)
+                self.assertIsNotNone(coordinator.migration_preview)
+                self.assertEqual(path.read_bytes(), raw)
+
+                self.assertFalse(coordinator.save_configuration())
+                self.assertIn(
+                    "待确认的升级预览", str(coordinator.last_save_error)
+                )
+                outcome = coordinator.save_named_configuration("未确认快照")
+                self.assertFalse(outcome.configuration_saved)
+                self.assertIsNone(outcome.snapshot)
+                save_spy.assert_not_called()
+                self.assertEqual(
+                    list(paths.configuration_snapshots_dir.glob("**/*.json"))
+                    if paths.configuration_snapshots_dir.exists()
+                    else [],
+                    [],
+                )
+                self.assertEqual(path.read_bytes(), raw)
+
+            self.assertTrue(coordinator.cancel_configuration_migration())
+            self.assertFalse(coordinator.migration_pending)
+            self.assertEqual(path.read_bytes(), raw)
 
     def test_multi_plan_power_scan_is_saved_and_read_back_in_order(self):
         """步骤 5.3：GUI 保存的多段计划经正式仓储读回后顺序和数值不变。"""

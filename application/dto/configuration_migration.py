@@ -126,12 +126,34 @@ class ConfigurationMigrationCompletionItem:
 
 @dataclass(frozen=True)
 class ConfigurationMigrationIssue:
-    """迁移预览中的校验/冲突问题。"""
+    """迁移预览/执行结果中的校验或冲突问题。"""
 
     code: str
     path: str
     message: str
     severity: str = "error"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "path": self.path,
+            "message": self.message,
+            "severity": self.severity,
+        }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "ConfigurationMigrationIssue":
+        if not isinstance(value, Mapping):
+            raise ValueError("迁移校验问题必须是 JSON 对象")
+        _require_allowed_keys(
+            value, {"code", "path", "message"}, {"severity"}, "迁移校验问题"
+        )
+        return cls(
+            code=value["code"],
+            path=value["path"],
+            message=value["message"],
+            severity=value.get("severity", "error"),
+        )
 
 
 @dataclass(frozen=True)
@@ -314,9 +336,11 @@ class ConfigurationMigrationFailureReason:
 class ConfigurationMigrationConfirmationSummary:
     """审计事件确认摘要，只允许 power_reference 与 max_input_power。
 
-    ``power_reference`` 只记录确认或已有状态；``max_input_power`` 只记录用户
-    提供的有限数值（``int`` 精确保留，``float`` 必须为有限值），不接受字符串
-    状态、布尔、``None``、NaN 或无穷；不得携带凭据或任意额外字段。
+    ``power_reference`` 只记录确认或已有状态；``max_input_power`` 记录用户
+    提供的有限数值（``int`` 精确保留，``float`` 必须为有限值）。唯一例外：
+    驱动关闭且配置中没有 ``max_input_power`` 时，``0`` 是 not applicable
+    （不适用）标记，不代表用户提供值，也不会写回配置文档；其余情况不接受
+    字符串状态、布尔、``None``、NaN 或无穷；不得携带凭据或任意额外字段。
     """
 
     power_reference: str
@@ -357,13 +381,19 @@ class ConfigurationMigrationConfirmationSummary:
 
 @dataclass(frozen=True)
 class ConfigurationMigrationResult:
-    """迁移执行结果；``partial_success`` 必须携带非 ``none`` 的阶段。"""
+    """迁移执行结果；``partial_success`` 必须携带非 ``none`` 的阶段。
+
+    ``validation_issues`` 只在写后核对等需要向调用方展示校验问题的场景
+    携带（为空时保持既有序列化键集合不变）；其中保存的文案必须是安全文案，
+    不得夹带异常原文、凭据或绝对机器路径。
+    """
 
     status: ConfigurationMigrationResultStatus
     failure_stage: ConfigurationMigrationFailureStage = (
         ConfigurationMigrationFailureStage.NONE
     )
     failure_reason: Optional[ConfigurationMigrationFailureReason] = None
+    validation_issues: Tuple[ConfigurationMigrationIssue, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -383,6 +413,14 @@ class ConfigurationMigrationResult:
             raise ValueError(
                 "failure_reason 必须是 ConfigurationMigrationFailureReason 或空"
             )
+        issues = tuple(self.validation_issues)
+        if any(
+            not isinstance(issue, ConfigurationMigrationIssue) for issue in issues
+        ):
+            raise ValueError(
+                "validation_issues 只能包含 ConfigurationMigrationIssue"
+            )
+        object.__setattr__(self, "validation_issues", issues)
         if (
             self.status is ConfigurationMigrationResultStatus.PARTIAL_SUCCESS
             and self.failure_stage is ConfigurationMigrationFailureStage.NONE
@@ -390,13 +428,18 @@ class ConfigurationMigrationResult:
             raise ValueError("partial_success 结果必须携带非 none 的失败阶段")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "status": self.status.value,
             "failure_stage": self.failure_stage.value,
             "failure_reason": (
                 None if self.failure_reason is None else self.failure_reason.to_dict()
             ),
         }
+        if self.validation_issues:
+            payload["validation_issues"] = [
+                issue.to_dict() for issue in self.validation_issues
+            ]
+        return payload
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "ConfigurationMigrationResult":
@@ -405,7 +448,7 @@ class ConfigurationMigrationResult:
         _require_allowed_keys(
             value,
             {"status"},
-            {"failure_stage", "failure_reason"},
+            {"failure_stage", "failure_reason", "validation_issues"},
             "迁移结果",
         )
         raw_reason = value.get("failure_reason")
@@ -415,12 +458,23 @@ class ConfigurationMigrationResult:
             reason = ConfigurationMigrationFailureReason.from_dict(raw_reason)
         else:
             raise ValueError("failure_reason 必须是 JSON 对象或 null")
+        if "validation_issues" in value:
+            raw_issues = value["validation_issues"]
+            if not isinstance(raw_issues, (list, tuple)):
+                raise ValueError("validation_issues 必须是 JSON 数组")
+            issues = tuple(
+                ConfigurationMigrationIssue.from_dict(item)
+                for item in raw_issues
+            )
+        else:
+            issues = ()
         return cls(
             status=value.get("status"),
             failure_stage=value.get(
                 "failure_stage", ConfigurationMigrationFailureStage.NONE
             ),
             failure_reason=reason,
+            validation_issues=issues,
         )
 
 

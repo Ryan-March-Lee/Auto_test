@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import copy
 import json
+import re
+import tempfile
 import unittest
 from collections.abc import Mapping
 from pathlib import Path
@@ -23,20 +25,37 @@ from application.configuration_authoring import (
 )
 from application.configuration_migration import (
     configuration_document_fingerprint,
+    execute_root_configuration_migration,
     preview_configuration_migration,
 )
 from application.dto.configuration_migration import (
     MISSING,
+    ConfigurationMigrationFailureStage,
     ConfigurationMigrationOutcome,
+    ConfigurationMigrationResultStatus,
     ConfigurationMigrationSourceKind,
     thaw_value,
 )
+from domain.configuration.document import RunConfiguration
+from domain.configuration.mapping import RunResourceMapping
 from domain.configuration.migration import (
     MISSING as DOMAIN_MISSING,
     convert_configuration_document,
 )
+from domain.configuration.plan import TestPlan
+from domain.configuration.rules import (
+    validate_hardware_connections,
+    validate_power_plan,
+)
 from domain.configuration.rules import (
     validate_hardware_connections as real_validate_hardware_connections,
+)
+from domain.configuration.validation_document import validate_run_configuration
+from domain.configuration.validation_plan import validate_test_plan
+from infrastructure.config.json_config_repository import JsonConfigurationRepository
+from infrastructure.gui_data_service import JsonConfigurationAdapter
+from infrastructure.persistence.configuration_migration_log import (
+    FileConfigurationMigrationAuditLog,
 )
 
 
@@ -1730,6 +1749,519 @@ class ResilienceTests(unittest.TestCase):
         self.assertIsNotNone(unconfirmed.candidate_document)
         self.assertIsNotNone(confirmed.candidate_document)
         self.assertEqual(confirmed.issues, ())
+
+
+class _ScriptedConfigurationPort:
+    """在真实配置适配器外包一层可编排的 load 响应与调用计数。"""
+
+    def __init__(self, inner, *, load_overrides=None):
+        self._inner = inner
+        self._load_overrides = dict(load_overrides or {})
+        self.load_calls = 0
+        self.save_calls = 0
+
+    def load(self):
+        self.load_calls += 1
+        if self.load_calls in self._load_overrides:
+            return copy.deepcopy(self._load_overrides[self.load_calls])
+        return self._inner.load()
+
+    def save(self, configuration):
+        self.save_calls += 1
+        return self._inner.save(configuration)
+
+
+class RootConfigurationMigrationExecutionTests(unittest.TestCase):
+    """S3.4：临时目录真实配置适配器/审计适配器下的根 1.1→1.2 执行语义。"""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.config_path = self.directory / "config.json"
+        self.audit_path = self.directory / "configuration_migration_log.json"
+        self.original_document = _load_fixture("config_one_supply.json")
+        self.config_path.write_text(
+            json.dumps(self.original_document, indent=4, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        self.original_bytes = self.config_path.read_bytes()
+        self.adapter = JsonConfigurationAdapter(self.config_path)
+        self.audit_log = FileConfigurationMigrationAuditLog(self.audit_path)
+        self.preview = preview_configuration_migration(
+            self.original_document,
+            source_kind="root",
+            confirm_power_reference=True,
+            driver_max_input_power=12.5,
+        )
+
+    def _execute(self, preview=None, *, port=None, audit_port=None, **overrides):
+        options = {
+            "configuration_port": port or self.adapter,
+            "audit_port": audit_port or self.audit_log,
+            "confirmed": True,
+            "confirm_power_reference": True,
+            "driver_max_input_power": 12.5,
+        }
+        options.update(overrides)
+        return execute_root_configuration_migration(
+            self.preview if preview is None else preview, **options
+        )
+
+    def _backup_files(self):
+        backup_dir = self.directory / "config_backups"
+        if not backup_dir.exists():
+            return []
+        return sorted(path for path in backup_dir.iterdir() if path.is_file())
+
+    def _audit_events(self):
+        if not self.audit_path.exists():
+            return []
+        return json.loads(self.audit_path.read_text(encoding="utf-8"))["events"]
+
+    def test_explicit_confirmation_writes_1_2_with_backup_audit_and_single_save(self):
+        port = _ScriptedConfigurationPort(self.adapter)
+        with patch.object(
+            ConfigurationAuthoringService,
+            "author_document",
+            side_effect=AssertionError("execution must not use author_document"),
+        ) as author_sentinel:
+            result = self._execute(port=port)
+        self.assertFalse(author_sentinel.called)
+
+        self.assertIs(result.status, ConfigurationMigrationResultStatus.SUCCEEDED)
+        self.assertIs(result.failure_stage, ConfigurationMigrationFailureStage.NONE)
+        self.assertIsNone(result.failure_reason)
+        self.assertEqual(result.validation_issues, ())
+        self.assertEqual(port.save_calls, 1)
+        self.assertEqual(port.load_calls, 3)
+
+        repository_methods = {
+            name
+            for name, value in JsonConfigurationRepository.__dict__.items()
+            if callable(value) and not name.startswith("_")
+        }
+        self.assertEqual(
+            repository_methods - {"load", "load_for_run"},
+            {"save_document"},
+        )
+
+        written = self.adapter.load()
+        self.assertEqual(written["schema_version"], "1.2")
+        self.assertEqual(written["test_plan"]["schema_version"], "1.2")
+        self.assertEqual(written["run_mapping"]["schema_version"], "1.2")
+        expected_diff = (
+            VERSION_PATHS
+            | SHAPE_PATHS
+            | _missing_power_paths(self.original_document)
+            | _missing_driver_paths(self.original_document)
+        )
+        self.assertEqual(_diff_paths(self.original_document, written), expected_diff)
+
+        self.assertEqual(validate_test_plan(written["test_plan"]).errors, [])
+        configuration = RunConfiguration(
+            TestPlan.from_dict(written["test_plan"]),
+            RunResourceMapping.from_dict(written["run_mapping"]),
+        )
+        self.assertEqual(
+            validate_run_configuration(
+                configuration, require_runnable=False
+            ).errors,
+            [],
+        )
+        self.assertEqual(validate_power_plan(written).errors, [])
+        self.assertEqual(validate_hardware_connections(written).errors, [])
+
+        backups = self._backup_files()
+        self.assertEqual(len(backups), 1)
+        self.assertRegex(
+            backups[0].name, r"^config\.json\.1\.1\.\d{8}T\d{6}Z\.json$"
+        )
+        self.assertNotIn(":", backups[0].name)
+        self.assertEqual(backups[0].read_bytes(), self.original_bytes)
+
+        events = self._audit_events()
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertEqual(event["schema"], "auto_test.configuration_migration_audit/1")
+        self.assertEqual(event["source"], "root_config")
+        self.assertEqual(event["target"], "config.json")
+        self.assertEqual(event["source_version"], "1.1")
+        self.assertEqual(event["target_version"], "1.2")
+        self.assertEqual(
+            event["confirmation"],
+            {"power_reference": "confirmed", "max_input_power": 12.5},
+        )
+        self.assertEqual(
+            event["result"],
+            {
+                "status": "succeeded",
+                "failure_stage": "none",
+                "failure_reason": None,
+            },
+        )
+
+    def test_driver_disabled_without_max_records_not_applicable_zero_in_audit_summary(self):
+        document = copy.deepcopy(self.original_document)
+        document["driver_mode"]["enabled"] = False
+        document["test_plan"]["driver_mode"]["enabled"] = False
+        document["run_mapping"]["driver_mode"]["enabled"] = False
+        self.config_path.write_text(
+            json.dumps(document, indent=4, ensure_ascii=False), encoding="utf-8"
+        )
+        original_bytes = self.config_path.read_bytes()
+        preview = preview_configuration_migration(
+            document,
+            source_kind="root",
+            confirm_power_reference=True,
+            driver_max_input_power=None,
+        )
+        self.assertIs(
+            preview.outcome, ConfigurationMigrationOutcome.UPGRADE_AVAILABLE
+        )
+        self.assertEqual(preview.completion_items, ())
+        self.assertEqual(preview.issues, ())
+
+        result = self._execute(
+            preview,
+            confirm_power_reference=True,
+            driver_max_input_power=None,
+        )
+
+        self.assertIs(result.status, ConfigurationMigrationResultStatus.SUCCEEDED)
+        written = self.adapter.load()
+        self.assertIs(written["driver_mode"]["enabled"], False)
+        self.assertNotIn("max_input_power", written["driver_mode"])
+        self.assertNotIn("max_input_power", written["test_plan"]["driver_mode"])
+        events = self._audit_events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(
+            events[0]["confirmation"],
+            {"power_reference": "confirmed", "max_input_power": 0},
+        )
+        backups = self._backup_files()
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), original_bytes)
+
+    def test_unconfirmed_or_unfinished_confirmation_aborts_without_writes(self):
+        for overrides in (
+            {"confirmed": False},
+            {"confirm_power_reference": False},
+            {"driver_max_input_power": None},
+        ):
+            with self.subTest(overrides=overrides):
+                port = _ScriptedConfigurationPort(self.adapter)
+                result = self._execute(port=port, **overrides)
+                self.assertIs(
+                    result.status, ConfigurationMigrationResultStatus.ABORTED
+                )
+                self.assertIs(
+                    result.failure_stage,
+                    ConfigurationMigrationFailureStage.PRE_WRITE,
+                )
+                self.assertEqual(port.save_calls, 0)
+                self.assertEqual(self.config_path.read_bytes(), self.original_bytes)
+                self.assertEqual(self._backup_files(), [])
+                self.assertFalse((self.directory / "config_backups").exists())
+                self.assertFalse(self.audit_path.exists())
+
+    def test_source_changed_after_preview_aborts_without_writes(self):
+        changed = copy.deepcopy(self.original_document)
+        changed["test_plan"]["plan_id"] = "changed-after-preview"
+        self.config_path.write_text(
+            json.dumps(changed, indent=4, ensure_ascii=False), encoding="utf-8"
+        )
+        changed_bytes = self.config_path.read_bytes()
+        port = _ScriptedConfigurationPort(self.adapter)
+        result = self._execute(port=port)
+
+        self.assertIs(result.status, ConfigurationMigrationResultStatus.ABORTED)
+        self.assertIs(
+            result.failure_stage, ConfigurationMigrationFailureStage.PRE_WRITE
+        )
+        self.assertEqual(port.save_calls, 0)
+        self.assertEqual(self.config_path.read_bytes(), changed_bytes)
+        self.assertEqual(self._backup_files(), [])
+        self.assertFalse((self.directory / "config_backups").exists())
+        self.assertFalse(self.audit_path.exists())
+
+    def test_second_load_mismatch_before_save_aborts_without_writes(self):
+        changed = copy.deepcopy(self.original_document)
+        changed["run_mapping"]["notes"] = "changed-between-loads"
+        port = _ScriptedConfigurationPort(
+            self.adapter, load_overrides={2: changed}
+        )
+        result = self._execute(port=port)
+
+        self.assertIs(result.status, ConfigurationMigrationResultStatus.ABORTED)
+        self.assertIs(
+            result.failure_stage, ConfigurationMigrationFailureStage.PRE_WRITE
+        )
+        self.assertEqual(port.load_calls, 2)
+        self.assertEqual(port.save_calls, 0)
+        self.assertEqual(self.config_path.read_bytes(), self.original_bytes)
+        self.assertEqual(self._backup_files(), [])
+        self.assertFalse((self.directory / "config_backups").exists())
+        self.assertFalse(self.audit_path.exists())
+
+    def test_backup_failure_aborts_with_backup_stage_and_no_write_or_audit(self):
+        port = _ScriptedConfigurationPort(self.adapter)
+        with patch(
+            "infrastructure.config.json_config_repository.shutil.copy2",
+            side_effect=PermissionError(
+                "backup token=TOPSECRET_CREDENTIAL_9f3a at "
+                "C:/Users/sentinel/private.json"
+            ),
+        ):
+            result = self._execute(port=port)
+
+        self.assertIs(result.status, ConfigurationMigrationResultStatus.ABORTED)
+        self.assertIs(
+            result.failure_stage, ConfigurationMigrationFailureStage.BACKUP
+        )
+        self.assertNotIn("TOPSECRET_CREDENTIAL_9f3a", result.failure_reason.message)
+        self.assertNotIn("sentinel", result.failure_reason.message)
+        self.assertEqual(self.config_path.read_bytes(), self.original_bytes)
+        self.assertEqual(self._backup_files(), [])
+        self.assertFalse(self.audit_path.exists())
+
+    def test_write_failure_reports_failed_write_with_backup_preserved_and_no_audit(self):
+        port = _ScriptedConfigurationPort(self.adapter)
+        with patch(
+            "infrastructure.config.json_config_repository.write_json_atomic",
+            side_effect=OSError(
+                "write token=TOPSECRET_CREDENTIAL_9f3a at "
+                "C:/Users/sentinel/private.json"
+            ),
+        ):
+            result = self._execute(port=port)
+
+        self.assertIs(result.status, ConfigurationMigrationResultStatus.FAILED)
+        self.assertIs(
+            result.failure_stage, ConfigurationMigrationFailureStage.WRITE
+        )
+        self.assertNotIn("TOPSECRET_CREDENTIAL_9f3a", result.failure_reason.message)
+        self.assertNotIn("sentinel", result.failure_reason.message)
+        self.assertEqual(self.config_path.read_bytes(), self.original_bytes)
+        backups = self._backup_files()
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), self.original_bytes)
+        self.assertFalse(self.audit_path.exists())
+
+    def test_audit_failure_reports_partial_success_audit_without_rollback(self):
+        port = _ScriptedConfigurationPort(self.adapter)
+        with patch(
+            "infrastructure.persistence.configuration_migration_log.write_json_atomic",
+            side_effect=OSError(
+                "audit token=TOPSECRET_CREDENTIAL_9f3a at "
+                "C:/Users/sentinel/private.json"
+            ),
+        ):
+            result = self._execute(port=port)
+
+        self.assertIs(
+            result.status, ConfigurationMigrationResultStatus.PARTIAL_SUCCESS
+        )
+        self.assertIs(
+            result.failure_stage, ConfigurationMigrationFailureStage.AUDIT
+        )
+        self.assertNotIn("TOPSECRET_CREDENTIAL_9f3a", result.failure_reason.message)
+        self.assertNotIn("sentinel", result.failure_reason.message)
+        self.assertEqual(self.adapter.load()["schema_version"], "1.2")
+        self.assertEqual(len(self._backup_files()), 1)
+        self.assertFalse(self.audit_path.exists())
+
+    def test_post_write_validation_failure_reports_partial_success_with_issues(self):
+        invalid_written = thaw_value(self.preview.candidate_document)
+        invalid_written["test_plan"]["driver_mode"].pop("max_input_power", None)
+        invalid_written["driver_mode"].pop("max_input_power", None)
+        port = _ScriptedConfigurationPort(
+            self.adapter, load_overrides={3: invalid_written}
+        )
+        result = self._execute(port=port)
+
+        self.assertIs(
+            result.status, ConfigurationMigrationResultStatus.PARTIAL_SUCCESS
+        )
+        self.assertIs(
+            result.failure_stage,
+            ConfigurationMigrationFailureStage.POST_WRITE_VALIDATION,
+        )
+        self.assertIsNot(
+            result.failure_stage, ConfigurationMigrationFailureStage.AUDIT
+        )
+        self.assertEqual(result.failure_reason.code, "migration.post_write_validation")
+        self.assertTrue(result.validation_issues)
+        self.assertEqual(self.adapter.load()["schema_version"], "1.2")
+        self.assertEqual(len(self._backup_files()), 1)
+        events = self._audit_events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["result"]["status"], "partial_success")
+        self.assertEqual(
+            events[0]["result"]["failure_stage"], "post_write_validation"
+        )
+        self.assertTrue(events[0]["result"].get("validation_issues"))
+
+    def test_audit_event_and_result_use_safe_copy_without_exception_sentinels(self):
+        sentinels = (
+            "TOPSECRET_CREDENTIAL_9f3a",
+            "C:/Users/sentinel/private.json",
+        )
+        real_validate_test_plan = validate_test_plan
+        calls = {"count": 0}
+
+        def flaky_validate_test_plan(plan):
+            calls["count"] += 1
+            if calls["count"] >= 2:
+                raise ValueError(
+                    "credential=TOPSECRET_CREDENTIAL_9f3a at "
+                    "C:/Users/sentinel/private.json"
+                )
+            return real_validate_test_plan(plan)
+
+        with patch(
+            "application.configuration_migration.validate_test_plan",
+            side_effect=flaky_validate_test_plan,
+        ):
+            result = self._execute()
+
+        self.assertIs(
+            result.status, ConfigurationMigrationResultStatus.PARTIAL_SUCCESS
+        )
+        self.assertIs(
+            result.failure_stage,
+            ConfigurationMigrationFailureStage.POST_WRITE_VALIDATION,
+        )
+        self.assertTrue(result.validation_issues)
+        persisted = self.audit_path.read_text(encoding="utf-8")
+        for sentinel in sentinels:
+            self.assertNotIn(sentinel, persisted)
+            self.assertNotIn(sentinel, result.failure_reason.message)
+            for issue in result.validation_issues:
+                self.assertNotIn(sentinel, issue.message)
+
+    def test_post_write_validation_and_audit_failure_preserves_validation_stage(self):
+        sentinels = (
+            "TOPSECRET_CREDENTIAL_9f3a",
+            "C:/Users/sentinel/private.json",
+        )
+        real_validate_test_plan = validate_test_plan
+        calls = {"count": 0}
+
+        def flaky_validate_test_plan(plan):
+            calls["count"] += 1
+            if calls["count"] >= 2:
+                raise ValueError(
+                    "validation TOPSECRET_CREDENTIAL_9f3a at "
+                    "C:/Users/sentinel/private.json"
+                )
+            return real_validate_test_plan(plan)
+
+        with patch(
+            "application.configuration_migration.validate_test_plan",
+            side_effect=flaky_validate_test_plan,
+        ), patch(
+            "infrastructure.persistence.configuration_migration_log.write_json_atomic",
+            side_effect=OSError(
+                "audit TOPSECRET_CREDENTIAL_9f3a at "
+                "C:/Users/sentinel/private.json"
+            ),
+        ):
+            result = self._execute()
+
+        self.assertIs(
+            result.status, ConfigurationMigrationResultStatus.PARTIAL_SUCCESS
+        )
+        self.assertIs(
+            result.failure_stage,
+            ConfigurationMigrationFailureStage.POST_WRITE_VALIDATION,
+        )
+        self.assertIsNot(
+            result.failure_stage, ConfigurationMigrationFailureStage.AUDIT
+        )
+        self.assertEqual(result.failure_reason.code, "migration.post_write_validation")
+        self.assertIn("写后校验未通过", result.failure_reason.message)
+        self.assertIn("审计记录写入失败", result.failure_reason.message)
+        self.assertIn("备份已保留", result.failure_reason.message)
+        self.assertTrue(result.validation_issues)
+        self.assertEqual(self.adapter.load()["schema_version"], "1.2")
+        backups = self._backup_files()
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), self.original_bytes)
+        self.assertFalse(self.audit_path.exists())
+        serialized = json.dumps(
+            result.to_dict(), ensure_ascii=False, default=str
+        )
+        for sentinel in sentinels:
+            self.assertNotIn(sentinel, serialized)
+            self.assertNotIn(sentinel, result.failure_reason.message)
+            for issue in result.validation_issues:
+                self.assertNotIn(sentinel, issue.message)
+
+    def test_backup_copy_restores_original_1_1_bytes_for_manual_rollback(self):
+        result = self._execute()
+        self.assertIs(result.status, ConfigurationMigrationResultStatus.SUCCEEDED)
+        backups = self._backup_files()
+        self.assertEqual(len(backups), 1)
+        self.assertNotEqual(self.config_path.read_bytes(), self.original_bytes)
+
+        self.config_path.write_bytes(backups[0].read_bytes())
+
+        self.assertEqual(self.config_path.read_bytes(), self.original_bytes)
+        restored = self.adapter.load()
+        self.assertEqual(restored["schema_version"], "1.1")
+        self.assertEqual(restored["test_plan"]["schema_version"], "1.1")
+        self.assertEqual(restored["run_mapping"]["schema_version"], "1.1")
+        self.assertIs(
+            classify_configuration_version(restored).status,
+            ConfigurationVersionStatus.UPGRADABLE,
+        )
+        re_preview = preview_configuration_migration(
+            restored,
+            source_kind="root",
+            confirm_power_reference=True,
+            driver_max_input_power=12.5,
+        )
+        self.assertIs(
+            re_preview.outcome, ConfigurationMigrationOutcome.UPGRADE_AVAILABLE
+        )
+        self.assertEqual(re_preview.issues, ())
+
+    def test_repeating_migration_on_current_1_2_aborts_without_new_backup_or_audit(self):
+        first = self._execute()
+        self.assertIs(first.status, ConfigurationMigrationResultStatus.SUCCEEDED)
+        backups_before = self._backup_files()
+        events_before = self._audit_events()
+        upgraded_bytes = self.config_path.read_bytes()
+
+        stale_port = _ScriptedConfigurationPort(self.adapter)
+        second = self._execute(port=stale_port)
+        self.assertIs(second.status, ConfigurationMigrationResultStatus.ABORTED)
+        self.assertIs(
+            second.failure_stage, ConfigurationMigrationFailureStage.PRE_WRITE
+        )
+        self.assertEqual(second.failure_reason.code, "migration.not_required")
+        self.assertEqual(stale_port.save_calls, 0)
+        self.assertEqual(self.config_path.read_bytes(), upgraded_bytes)
+        self.assertEqual(self._backup_files(), backups_before)
+        self.assertEqual(self._audit_events(), events_before)
+
+        current_preview = preview_configuration_migration(
+            self.adapter.load(), source_kind="root"
+        )
+        self.assertIs(
+            current_preview.outcome, ConfigurationMigrationOutcome.NOT_REQUIRED
+        )
+        fresh_port = _ScriptedConfigurationPort(self.adapter)
+        third = self._execute(current_preview, port=fresh_port)
+        self.assertIs(third.status, ConfigurationMigrationResultStatus.ABORTED)
+        self.assertIs(
+            third.failure_stage, ConfigurationMigrationFailureStage.PRE_WRITE
+        )
+        self.assertEqual(fresh_port.save_calls, 0)
+        self.assertEqual(self.config_path.read_bytes(), upgraded_bytes)
+        self.assertEqual(self._backup_files(), backups_before)
+        self.assertEqual(self._audit_events(), events_before)
 
 
 if __name__ == "__main__":

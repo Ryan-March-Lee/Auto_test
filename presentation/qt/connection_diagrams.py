@@ -13,8 +13,9 @@
   间距过短时整根电缆等比缩短。连续多根线缆分段相接；每张图的设备都排在同一行，线缆
   水平画在相邻设备之间。
 
-模块导入不修改全局 matplotlib 配置；中文字体样式由 :func:`configure_diagram_style`
-在创建图形时显式应用。图片只在真正绘图时读取并缓存，导入模块不碰文件系统。
+模块导入不修改全局 matplotlib 配置；标题、设备与线缆标签分别显式绑定中文字体，
+不依赖调用方或其它消费者设置的全局 rcParams。图片只在真正绘图时读取并缓存，
+导入模块不碰文件系统。
 """
 
 from __future__ import annotations
@@ -28,21 +29,35 @@ import matplotlib.image as mimage
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.figure import Figure
+from matplotlib.font_manager import FontProperties, findfont
 from matplotlib.patches import FancyBboxPatch
 
 from .theme import TOKENS
 
-_DIAGRAM_STYLE_CONFIGURED = False
+#: 接线图文本显式绑定的中文字体回退顺序；不写入 matplotlib 全局 rcParams。
+_DIAGRAM_FONT_FAMILIES = (
+    "Microsoft YaHei",
+    "SimHei",
+    "Arial Unicode MS",
+    "DejaVu Sans",
+)
 
 
-def configure_diagram_style() -> None:
-    """应用连接图所需的中文字体样式；幂等，可在创建图形前重复调用。"""
-    global _DIAGRAM_STYLE_CONFIGURED
-    if _DIAGRAM_STYLE_CONFIGURED:
-        return
-    plt.rcParams['font.sans-serif'] = ['Microsoft YaHei', 'SimHei', 'Arial Unicode MS', 'DejaVu Sans']
-    plt.rcParams['axes.unicode_minus'] = False
-    _DIAGRAM_STYLE_CONFIGURED = True
+@lru_cache(maxsize=None)
+def _diagram_font(weight: str, size: float) -> FontProperties:
+    """返回显式指定字体的属性对象；保留 ``sans-serif`` 族名但固定解析结果。"""
+    lookup = FontProperties(
+        family=list(_DIAGRAM_FONT_FAMILIES), weight=weight, size=size
+    )
+    try:
+        font_path = findfont(lookup, fallback_to_default=True)
+    except (OSError, RuntimeError, ValueError):
+        return lookup
+    if not font_path:
+        return lookup
+    return FontProperties(
+        family=["sans-serif"], fname=font_path, weight=weight, size=size
+    )
 
 
 # 每张连接图的设备布局与标题。绘图方法从这里取内容，回归测试也直接断言这些数据，
@@ -250,6 +265,7 @@ def _draw_device(axis, name, x, y):
         axis.text(
             x, y - height / 2 - 0.08, name,
             ha="center", va="top", fontsize=10, weight="bold",
+            fontproperties=_diagram_font("bold", 10),
             color=TOKENS["text"], zorder=5,
         )
         return width, height
@@ -273,6 +289,7 @@ def _draw_device(axis, name, x, y):
     axis.text(
         x, y, name,
         ha="center", va="center", fontsize=10.5, weight="bold",
+        fontproperties=_diagram_font("bold", 10.5),
         color=TOKENS["text"], zorder=5,
     )
     return width, height
@@ -320,6 +337,7 @@ def _draw_cable_label(axis, name, x0, x1, cable_y, devices):
     axis.text(
         label_x, cable_y - CABLE_THICKNESS / 2 - 0.05, name,
         ha="center", va="top", fontsize=9.5,
+        fontproperties=_diagram_font("normal", 9.5),
         color=TOKENS["text_secondary"], zorder=5,
     )
 
@@ -363,13 +381,15 @@ def _draw_diagram(axis, key):
     axis.set_xlim(*x_limits)
     axis.set_ylim(*y_limits)
     axis.set_aspect("equal")
-    axis.set_title(DIAGRAM_TITLES[key], fontsize=13, weight='bold', color=TOKENS["text"], pad=16)
+    axis.set_title(
+        DIAGRAM_TITLES[key], fontsize=13, weight='bold', color=TOKENS["text"],
+        pad=16, fontproperties=_diagram_font("bold", 13),
+    )
     axis.axis('off')
 
 
 def _render_diagram(key):
     """按 :data:`DIAGRAM_DEVICES` 画一张连接图。"""
-    configure_diagram_style()
     width = DIAGRAM_VIEWS[key][0]
     figure = Figure(figsize=(width, _diagram_height(key)), layout="constrained")
     _draw_diagram(figure.subplots(), key)
@@ -378,7 +398,6 @@ def _render_diagram(key):
 
 def _render_combined_diagrams(keys):
     """把多张连接图上下排在同一张画布上，供一次查看。"""
-    configure_diagram_style()
     width = max(DIAGRAM_VIEWS[key][0] for key in keys)
     height = (
         sum(_diagram_height(key, width) for key in keys)

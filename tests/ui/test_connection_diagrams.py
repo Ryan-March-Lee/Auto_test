@@ -9,8 +9,15 @@
 
 import base64
 import unittest
+import warnings
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
+
+import matplotlib
+from matplotlib import font_manager
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.ft2font import FT2Font
 
 from presentation.qt import connection_diagrams as diagrams
 from presentation.qt.connection_diagrams import ConnectionDiagram
@@ -129,25 +136,211 @@ class ConnectionDiagramAssetTests(unittest.TestCase):
                 self.assertNotIn(marker, source)
 
 
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+# 旧报表全局样式会留下的 rc 状态；接线图必须不继承它（Arial 缺中文字形）。
+_REPORT_STYLE_RC = {
+    "font.family": "sans-serif",
+    "font.sans-serif": [
+        "Arial", "DejaVu Sans", "Liberation Sans", "Bitstream Vera Sans", "sans-serif",
+    ],
+    "font.size": 14.399999999999999,
+    "font.serif": ["Times New Roman", "DejaVu Serif"],
+    "axes.unicode_minus": False,
+    "axes.grid": True,
+    "axes.edgecolor": ".8",
+    "axes.labelcolor": ".15",
+    "axes.linewidth": 1.25,
+    "text.color": ".15",
+}
+_CLEAN_STYLE_RC = {
+    "font.family": "sans-serif",
+    "font.sans-serif": ["DejaVu Sans"],
+    "font.size": 10.0,
+    "axes.unicode_minus": True,
+    "axes.grid": False,
+    "text.color": "black",
+}
+_ALT_STYLE_RC = {
+    "font.family": "serif",
+    "font.sans-serif": ["DejaVu Sans"],
+    "font.size": 8.0,
+    "axes.unicode_minus": True,
+    "text.color": "red",
+}
+
+
+def _rc_snapshot():
+    return {key: repr(value) for key, value in matplotlib.rcParams.items()}
+
+
+def _draw_and_save(figure):
+    """真实绘图与保存，返回 RGBA、PNG 负载、阶段 rc 快照与缺字告警。"""
+    canvas = FigureCanvasAgg(figure)
+    before_draw = _rc_snapshot()
+    with warnings.catch_warnings(record=True) as draw_warnings:
+        warnings.simplefilter("always")
+        canvas.draw()
+    after_draw = _rc_snapshot()
+    target = BytesIO()
+    before_save = _rc_snapshot()
+    with warnings.catch_warnings(record=True) as save_warnings:
+        warnings.simplefilter("always")
+        figure.savefig(target, format="png", dpi=100, bbox_inches="tight")
+    after_save = _rc_snapshot()
+    glyph_warnings = [
+        str(item.message)
+        for item in (*draw_warnings, *save_warnings)
+        if str(item.message).startswith("Glyph ")
+    ]
+    return {
+        "rgba": bytes(canvas.buffer_rgba()),
+        "png": target.getvalue(),
+        "before_draw": before_draw,
+        "after_draw": after_draw,
+        "before_save": before_save,
+        "after_save": after_save,
+        "glyph_warnings": glyph_warnings,
+    }
+
+
+def _text_artists(figure):
+    for axis in figure.axes:
+        if axis.title.get_text():
+            yield "title", axis.title
+        for artist in axis.texts:
+            yield "text", artist
+
+
 class ConnectionDiagramStyleTests(unittest.TestCase):
-    def test_configure_diagram_style_is_idempotent(self):
-        import matplotlib.pyplot as plt
-
-        diagrams.configure_diagram_style()
-        first = list(plt.rcParams["font.sans-serif"])
-        diagrams.configure_diagram_style()
-        self.assertEqual(list(plt.rcParams["font.sans-serif"]), first)
-        self.assertIn("Microsoft YaHei", first)
-
-    def test_module_has_no_import_time_global_style_side_effects(self):
+    def test_module_has_no_global_style_setter_or_rc_assignment(self):
         source = (
             Path(__file__).resolve().parents[2]
             / "presentation" / "qt" / "connection_diagrams.py"
         ).read_text(encoding="utf-8-sig")
-        self.assertNotIn("_get_font", source)
+        self.assertNotIn("configure_diagram_style", source)
+        self.assertNotIn("_DIAGRAM_STYLE_CONFIGURED", source)
         for line in source.splitlines():
-            if line.startswith("plt.rcParams") or line.startswith("matplotlib.font_manager"):
-                self.fail(f"模块顶层仍修改全局样式: {line}")
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            if "rcParams" in line and "=" in line:
+                self.fail(f"模块仍写入全局 matplotlib 样式: {line}")
+
+    def test_build_draw_and_save_leave_global_rc_unchanged(self):
+        factories = (
+            ConnectionDiagram.create_cable_loss_path1,
+            ConnectionDiagram.create_cable_loss_path2,
+            ConnectionDiagram.create_driver_mapping,
+            ConnectionDiagram.create_amplifier_test,
+            ConnectionDiagram.create_amplifier_test_no_driver,
+            ConnectionDiagram.create_cable_loss_combined,
+        )
+        for factory in factories:
+            with self.subTest(factory=factory.__name__):
+                before_build = _rc_snapshot()
+                figure = factory()
+                self.assertEqual(_rc_snapshot(), before_build, "构造修改了全局 rc")
+                result = _draw_and_save(figure)
+                self.assertEqual(result["after_draw"], result["before_draw"], "draw 泄漏 rc")
+                self.assertEqual(result["after_save"], result["before_save"], "save 泄漏 rc")
+                self.assertTrue(result["png"].startswith(_PNG_SIGNATURE))
+                self.assertEqual(result["glyph_warnings"], [])
+                figure.clear()
+
+    def test_text_artists_keep_explicit_cjk_font_sizes_and_glyphs(self):
+        with matplotlib.rc_context(_REPORT_STYLE_RC):
+            figure = ConnectionDiagram.create_amplifier_test()
+
+        texts = list(_text_artists(figure))
+        by_text = {artist.get_text(): (role, artist) for role, artist in texts}
+        expected_labels = {
+            diagrams.DIAGRAM_TITLES["amplifier_test"],
+            "信号源", "频谱仪", "驱动功放", "主功放", "衰减器",
+            "线缆①", "线缆②", "线缆③", "线缆④",
+        }
+        self.assertTrue(expected_labels.issubset(by_text), sorted(by_text))
+        for role, artist in texts:
+            text = artist.get_text()
+            with self.subTest(text=text):
+                props = artist.get_fontproperties()
+                self.assertEqual(list(props.get_family()), ["sans-serif"])
+                self.assertEqual(props.get_name(), "Microsoft YaHei")
+                resolved = font_manager.findfont(props, fallback_to_default=True)
+                self.assertIn(Path(resolved).name, {"msyh.ttc", "msyhbd.ttc"})
+                font = FT2Font(resolved)
+                missing = [
+                    character
+                    for character in text
+                    if not character.isspace()
+                    and font.get_char_index(ord(character)) == 0
+                ]
+                self.assertEqual(missing, [])
+                if role == "title":
+                    self.assertEqual(artist.get_fontsize(), 13.0)
+                    self.assertEqual(artist.get_weight(), "bold")
+                elif text.startswith("线缆"):
+                    self.assertEqual(artist.get_fontsize(), 9.5)
+                    self.assertEqual(artist.get_weight(), "normal")
+                elif text in diagrams.DEVICE_PICTURE_FILES:
+                    self.assertEqual(artist.get_fontsize(), 10.0)
+                    self.assertEqual(artist.get_weight(), "bold")
+                else:
+                    self.assertEqual(artist.get_fontsize(), 10.5)
+                    self.assertEqual(artist.get_weight(), "bold")
+        figure.clear()
+
+    def test_rendering_is_stable_across_report_style_order_and_late_draw(self):
+        with matplotlib.rc_context(_CLEAN_STYLE_RC):
+            reference_figure = ConnectionDiagram.create_amplifier_test()
+            reference = _draw_and_save(reference_figure)
+
+        # 接线图 → 报表样式 → 再接线图
+        with matplotlib.rc_context(_REPORT_STYLE_RC):
+            report_state_figure = ConnectionDiagram.create_amplifier_test()
+            report_state = _draw_and_save(report_state_figure)
+        with matplotlib.rc_context(_CLEAN_STYLE_RC):
+            after_report_figure = ConnectionDiagram.create_amplifier_test()
+            after_report = _draw_and_save(after_report_figure)
+
+        # 先构造、返回后才在另一套全局样式下 draw/save
+        with matplotlib.rc_context(_CLEAN_STYLE_RC):
+            late_figure = ConnectionDiagram.create_amplifier_test()
+        with matplotlib.rc_context(_ALT_STYLE_RC):
+            late = _draw_and_save(late_figure)
+
+        for name, rendered in (
+            ("report-style", report_state),
+            ("after-report", after_report),
+            ("late-draw", late),
+        ):
+            with self.subTest(case=name):
+                self.assertEqual(rendered["rgba"], reference["rgba"])
+                self.assertEqual(rendered["glyph_warnings"], [])
+                self.assertEqual(rendered["after_draw"], rendered["before_draw"])
+                self.assertEqual(rendered["after_save"], rendered["before_save"])
+        self.assertEqual(reference["glyph_warnings"], [])
+        for figure in (reference_figure, report_state_figure, after_report_figure, late_figure):
+            figure.clear()
+
+    def test_render_wiring_overlay_path_keeps_rc_and_glyphs_under_report_style(self):
+        from presentation.qt.quick.wiring_render import render_wiring
+
+        with matplotlib.rc_context(_REPORT_STYLE_RC):
+            before = _rc_snapshot()
+            with warnings.catch_warnings(record=True) as captured:
+                warnings.simplefilter("always")
+                figure, frame, reason = render_wiring("amplifier_test")
+            self.assertIsNone(reason)
+            self.assertIsNotNone(frame)
+            self.assertFalse(frame.isNull())
+            self.assertEqual(_rc_snapshot(), before)
+            glyph_warnings = [
+                str(item.message)
+                for item in captured
+                if str(item.message).startswith("Glyph ")
+            ]
+            self.assertEqual(glyph_warnings, [])
+        figure.clear()
 
 
 class ConnectionDiagramOutputTests(unittest.TestCase):

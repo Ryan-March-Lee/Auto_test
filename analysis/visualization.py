@@ -20,6 +20,8 @@ import matplotlib
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.font_manager import FontProperties
+from matplotlib.lines import Line2D
+from matplotlib.ticker import ScalarFormatter
 import seaborn as sns
 
 from analysis.result_source import ReportResult, plain_document, require_report_result
@@ -75,13 +77,116 @@ BASE_COLOR_PALETTE = [
 ]
 
 
-def configure_plot_style() -> None:
-    """设置绘图使用的全局字体与样式；由可视化入口显式调用。"""
-    matplotlib.rcParams['font.family'] = 'serif'
-    matplotlib.rcParams['font.serif'] = ['Times New Roman'] + list(matplotlib.rcParams['font.serif'])
-    matplotlib.rcParams['axes.unicode_minus'] = False
-    sns.set_style("whitegrid")
-    sns.set_context("notebook", font_scale=1.2)
+#: 只读取 Seaborn 的样式/上下文字典作为数值来源，不向全局 rcParams 写入任何键。
+_REPORT_STYLE = sns.axes_style("whitegrid")
+_REPORT_CONTEXT = sns.plotting_context("notebook", font_scale=1.2)
+_REPORT_FONT_FAMILY = _REPORT_STYLE["font.sans-serif"][0]
+_REPORT_TEXT_COLOR = _REPORT_STYLE["text.color"]
+_REPORT_AXIS_EDGE_COLOR = _REPORT_STYLE["axes.edgecolor"]
+_REPORT_AXIS_LINEWIDTH = _REPORT_CONTEXT["axes.linewidth"]
+_REPORT_GRID_COLOR = _REPORT_STYLE["grid.color"]
+_REPORT_GRID_LINEWIDTH = _REPORT_CONTEXT["grid.linewidth"]
+_REPORT_TICK_LABEL_SIZE = _REPORT_CONTEXT["xtick.labelsize"]
+_REPORT_TICK_MAJOR_SIZE = _REPORT_CONTEXT["xtick.major.size"]
+_REPORT_TICK_MAJOR_WIDTH = _REPORT_CONTEXT["xtick.major.width"]
+_REPORT_TICK_MINOR_SIZE = _REPORT_CONTEXT["xtick.minor.size"]
+_REPORT_TICK_MINOR_WIDTH = _REPORT_CONTEXT["xtick.minor.width"]
+
+
+class _ReportScalarFormatter(ScalarFormatter):
+    """使用 ASCII 减号的刻度格式器，等价于原报表 ``axes.unicode_minus=False``。"""
+
+    @staticmethod
+    def fix_minus(s):
+        return s
+
+
+def _style_report_axis(axis) -> None:
+    """把报表样式显式设置到单个坐标轴，不修改全局 ``rcParams``。"""
+    axis.set_facecolor("white")
+    axis.set_axisbelow(True)
+    for spine in axis.spines.values():
+        spine.set_edgecolor(_REPORT_AXIS_EDGE_COLOR)
+        spine.set_linewidth(_REPORT_AXIS_LINEWIDTH)
+    axis.xaxis.label.set_color(_REPORT_TEXT_COLOR)
+    axis.yaxis.label.set_color(_REPORT_TEXT_COLOR)
+    axis.title.set_color(_REPORT_TEXT_COLOR)
+    axis.tick_params(
+        axis="both",
+        which="major",
+        direction="out",
+        colors=_REPORT_TEXT_COLOR,
+        labelcolor=_REPORT_TEXT_COLOR,
+        labelsize=_REPORT_TICK_LABEL_SIZE,
+        labelfontfamily=_REPORT_FONT_FAMILY,
+        length=_REPORT_TICK_MAJOR_SIZE,
+        width=_REPORT_TICK_MAJOR_WIDTH,
+        bottom=False,
+        top=False,
+        left=False,
+        right=False,
+        grid_color=_REPORT_GRID_COLOR,
+        grid_linewidth=_REPORT_GRID_LINEWIDTH,
+        grid_alpha=1.0,
+    )
+    axis.tick_params(
+        axis="both",
+        which="minor",
+        direction="out",
+        colors=_REPORT_TEXT_COLOR,
+        labelcolor=_REPORT_TEXT_COLOR,
+        length=_REPORT_TICK_MINOR_SIZE,
+        width=_REPORT_TICK_MINOR_WIDTH,
+        bottom=False,
+        top=False,
+        left=False,
+        right=False,
+        grid_color=_REPORT_GRID_COLOR,
+        grid_linewidth=_REPORT_GRID_LINEWIDTH,
+        grid_alpha=1.0,
+    )
+    axis.grid(True, which="both", axis="both")
+
+
+def _finalize_report_figure(figure: Figure) -> None:
+    """保存前补齐后创建艺人的显式样式与局部格式器；不修改全局 ``rcParams``。"""
+    figure.set_facecolor("white")
+    if figure._suptitle is not None:
+        figure._suptitle.set_color(_REPORT_TEXT_COLOR)
+    for axis in figure.axes:
+        axis.set_facecolor("white")
+        axis.set_axisbelow(True)
+        for spine in axis.spines.values():
+            spine.set_edgecolor(_REPORT_AXIS_EDGE_COLOR)
+            spine.set_linewidth(_REPORT_AXIS_LINEWIDTH)
+        axis.grid(True, which="both", axis="both")
+        axis.tick_params(
+            axis="both",
+            which="both",
+            labelsize=_REPORT_TICK_LABEL_SIZE,
+            labelfontfamily=_REPORT_FONT_FAMILY,
+            grid_color=_REPORT_GRID_COLOR,
+            grid_linewidth=_REPORT_GRID_LINEWIDTH,
+            grid_alpha=1.0,
+        )
+        axis.xaxis.set_major_formatter(_ReportScalarFormatter())
+        axis.yaxis.set_major_formatter(_ReportScalarFormatter())
+        legend = axis.get_legend()
+        if legend is not None:
+            for text in legend.get_texts():
+                text.set_color(_REPORT_TEXT_COLOR)
+            if legend.get_title().get_text():
+                legend.get_title().set_color(_REPORT_TEXT_COLOR)
+    for line in figure.findobj(Line2D):
+        line.set_solid_capstyle(_REPORT_STYLE["lines.solid_capstyle"])
+
+
+def _apply_report_tight_layout(figure: Figure, *, rect=None) -> None:
+    """按原报表 ``font.size=14.4`` 换算 tight_layout 间距，不受全局 rc 漂移影响。"""
+    expected = FontProperties(size=_REPORT_CONTEXT["font.size"]).get_size_in_points()
+    current = FontProperties(size=matplotlib.rcParams["font.size"]).get_size_in_points()
+    scale = expected / current if current else 1.0
+    figure.tight_layout(pad=1.08 * scale, rect=rect)
 
 
 def _new_figure(figsize: tuple[float, float]) -> Figure:
@@ -125,7 +230,6 @@ class DataVisualization:
         dpi: int = 300,
         quiet: bool = False,
     ):
-        configure_plot_style()
         self.output_dir = Path(output_dir)
         self.filename_prefix = _plot_prefix(filename_prefix)
         if isinstance(dpi, bool) or not isinstance(dpi, int) or dpi <= 0:
@@ -148,6 +252,7 @@ class DataVisualization:
         name = f"{self.filename_prefix}{base_name}"
         save_path_png = self.output_dir / f"{name}.png"
         try:
+            _finalize_report_figure(fig)
             fig.savefig(save_path_png, dpi=self.dpi, bbox_inches='tight')
             if self.include_pdf:
                 fig.savefig(self.output_dir / f"{name}.pdf", bbox_inches='tight')
@@ -220,6 +325,7 @@ class DataVisualization:
         dfs = self._extract_data_for_plotting(data)
         fig = _new_figure((8, 6))
         ax = fig.subplots()
+        _style_report_axis(ax)
         # 使用高对比度颜色，确保容易区分
         if len(dfs) <= len(self.base_color_palette):
             colors = self.base_color_palette[:len(dfs)]
@@ -243,6 +349,7 @@ class DataVisualization:
         dfs = self._extract_data_for_plotting(data)
         fig = _new_figure((8, 6))
         ax = fig.subplots()
+        _style_report_axis(ax)
         # 使用高对比度颜色，确保容易区分
         if len(dfs) <= len(self.base_color_palette):
             colors = self.base_color_palette[:len(dfs)]
@@ -265,6 +372,7 @@ class DataVisualization:
         dfs = self._extract_data_for_plotting(data)
         fig = _new_figure((8, 6))
         ax = fig.subplots()
+        _style_report_axis(ax)
         # 使用高对比度颜色，确保容易区分
         if len(dfs) <= len(self.base_color_palette):
             colors = self.base_color_palette[:len(dfs)]
@@ -288,6 +396,7 @@ class DataVisualization:
         if sat_df.empty: return None
         fig = _new_figure((8, 6))
         ax = fig.subplots()
+        _style_report_axis(ax)
         ax.plot(sat_df['frequency'], sat_df['efficiency'], 'o-', label='饱和效率', color='r')
         ax.set_xlabel('工作频率 (GHz)', fontproperties=chinese_font)
         ax.set_ylabel('饱和效率 (%)', fontproperties=chinese_font, color='r')
@@ -302,6 +411,7 @@ class DataVisualization:
         if sat_df.empty: return None
         fig = _new_figure((8, 6))
         ax1 = fig.subplots()
+        _style_report_axis(ax1)
 
         ax1.plot(sat_df['frequency'], sat_df['output_power'], 'o-', color='b', label='饱和输出功率')
         ax1.set_xlabel('工作频率 (GHz)', fontproperties=chinese_font)
@@ -310,13 +420,15 @@ class DataVisualization:
         ax1.legend(loc='upper left', prop=chinese_font)
 
         ax2 = ax1.twinx()
+        _style_report_axis(ax2)
+        ax2.yaxis.tick_right()
         ax2.plot(sat_df['frequency'], sat_df['gain'], 's--', color='g', label='饱和增益')
         ax2.set_ylabel('饱和增益 (dB)', fontproperties=chinese_font, color='g')
         ax2.tick_params(axis='y', labelcolor='g')
         ax2.legend(loc='upper right', prop=chinese_font)
 
         ax1.set_title('频率 vs 饱和功率和增益', fontproperties=chinese_font)
-        fig.tight_layout()
+        _apply_report_tight_layout(fig)
         return self._save_plot(fig, 'freq_vs_sat_pout_gain')
 
     def plot_p_out_vs_eff_and_gain_combined(self, data: ResultSource) -> Path:
@@ -326,6 +438,8 @@ class DataVisualization:
         rows = (num_freqs + 1) // 2
         fig = _new_figure((16, 5 * rows))
         axes = fig.subplots(nrows=rows, ncols=2, squeeze=False).flatten()
+        for axis in axes:
+            _style_report_axis(axis)
 
         for i, (freq, df) in enumerate(dfs.items()):
             ax1 = axes[i]
@@ -335,6 +449,8 @@ class DataVisualization:
             ax1.tick_params(axis='y', labelcolor='b')
 
             ax2 = ax1.twinx()
+            _style_report_axis(ax2)
+            ax2.yaxis.tick_right()
             p2, = ax2.plot(df['output_power_dut'], df['gain'], 's--', color='g', label='增益')
             ax2.set_ylabel('增益 (dB)', fontproperties=chinese_font, color='g')
             ax2.tick_params(axis='y', labelcolor='g')
@@ -347,7 +463,7 @@ class DataVisualization:
             fig.delaxes(axes[j])
 
         fig.suptitle('输出功率 vs (效率 + 增益) 组合图', fontsize=16, fontproperties=chinese_font)
-        fig.tight_layout(rect=[0, 0.03, 1, 0.95])
+        _apply_report_tight_layout(fig, rect=[0, 0.03, 1, 0.95])
         return self._save_plot(fig, 'p_out_vs_eff_gain_combined')
 
     def plot_freq_vs_all_sat_metrics_combined(self, data: ResultSource) -> Path:
@@ -355,6 +471,7 @@ class DataVisualization:
         if sat_df.empty: return None
         fig = _new_figure((10, 7))
         ax1 = fig.subplots()
+        _style_report_axis(ax1)
 
         p1, = ax1.plot(sat_df['frequency'], sat_df['efficiency'], 'o-', color='r', label='饱和效率')
         ax1.set_xlabel('工作频率 (GHz)', fontproperties=chinese_font)
@@ -362,6 +479,8 @@ class DataVisualization:
         ax1.tick_params(axis='y', labelcolor='r')
 
         ax2 = ax1.twinx()
+        _style_report_axis(ax2)
+        ax2.yaxis.tick_right()
         p2, = ax2.plot(sat_df['frequency'], sat_df['output_power'], 's--', color='b', label='饱和输出功率')
         p3, = ax2.plot(sat_df['frequency'], sat_df['gain'], 'd-.', color='g', label='饱和增益')
         ax2.set_ylabel('功率 (dBm) / 增益 (dB)', fontproperties=chinese_font)
@@ -371,7 +490,7 @@ class DataVisualization:
         ax1.legend(plots, labels, loc='best', prop=chinese_font)
 
         ax1.set_title('频率 vs 饱和性能 (效率/功率/增益)', fontproperties=chinese_font)
-        fig.tight_layout()
+        _apply_report_tight_layout(fig)
         return self._save_plot(fig, 'freq_vs_all_sat_metrics')
 
     # generate_csv_report 和 create_summary_report 函数不需要修改字体设置

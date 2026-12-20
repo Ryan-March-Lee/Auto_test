@@ -13,6 +13,7 @@ import re
 import tempfile
 import unittest
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -25,6 +26,7 @@ from application.configuration_authoring import (
 )
 from application.configuration_migration import (
     configuration_document_fingerprint,
+    execute_named_snapshot_configuration_migration,
     execute_root_configuration_migration,
     preview_configuration_migration,
 )
@@ -52,10 +54,14 @@ from domain.configuration.rules import (
 )
 from domain.configuration.validation_document import validate_run_configuration
 from domain.configuration.validation_plan import validate_test_plan
+from application.ports.configuration_snapshots import ConfigurationSnapshot
 from infrastructure.config.json_config_repository import JsonConfigurationRepository
 from infrastructure.gui_data_service import JsonConfigurationAdapter
 from infrastructure.persistence.configuration_migration_log import (
     FileConfigurationMigrationAuditLog,
+)
+from infrastructure.persistence.configuration_snapshot_repository import (
+    FileConfigurationSnapshotRepository,
 )
 
 
@@ -2261,6 +2267,659 @@ class RootConfigurationMigrationExecutionTests(unittest.TestCase):
         self.assertEqual(fresh_port.save_calls, 0)
         self.assertEqual(self.config_path.read_bytes(), upgraded_bytes)
         self.assertEqual(self._backup_files(), backups_before)
+        self.assertEqual(self._audit_events(), events_before)
+
+
+class NamedSnapshotMigrationExecutionTests(unittest.TestCase):
+    """S3.5：命名快照 1.1→1.2 原地升级、归档副本与失败阶段/恢复语义。"""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.root = self.directory / "configurations"
+        self.audit_path = self.directory / "configuration_migration_log.json"
+        self.repository = FileConfigurationSnapshotRepository(self.root)
+        self.audit_log = FileConfigurationMigrationAuditLog(self.audit_path)
+        self.original_document = _load_fixture("config_one_supply.json")
+        self.snapshot = self.repository.save(
+            "现场配置",
+            self.original_document,
+            rack_slots={"DP8B1519": 4},
+            now=datetime(2026, 11, 14, 9, 5, tzinfo=timezone.utc),
+        )
+        self.original_bytes = self.snapshot.configuration_path.read_bytes()
+        self.original_metadata_bytes = self.snapshot.metadata_path.read_bytes()
+        self.preview = preview_configuration_migration(
+            self.original_document,
+            source_kind="snapshot",
+            confirm_power_reference=True,
+            driver_max_input_power=12.5,
+        )
+        self.assertIs(
+            self.preview.outcome, ConfigurationMigrationOutcome.UPGRADE_AVAILABLE
+        )
+
+    def _execute(self, preview=None, *, snapshot=None, **overrides):
+        options = {
+            "snapshot_repository": self.repository,
+            "snapshot": self.snapshot if snapshot is None else snapshot,
+            "audit_port": self.audit_log,
+            "confirmed": True,
+            "confirm_power_reference": True,
+            "driver_max_input_power": 12.5,
+        }
+        options.update(overrides)
+        return execute_named_snapshot_configuration_migration(
+            self.preview if preview is None else preview, **options
+        )
+
+    def _archive_directories(self):
+        archive_root = self.root / ".archive"
+        if not archive_root.exists():
+            return []
+        return sorted(path for path in archive_root.iterdir() if path.is_dir())
+
+    def _audit_events(self):
+        if not self.audit_path.exists():
+            return []
+        return json.loads(self.audit_path.read_text(encoding="utf-8"))["events"]
+
+    def _assert_untouched_without_archive_or_audit(self):
+        self.assertEqual(
+            self.snapshot.configuration_path.read_bytes(), self.original_bytes
+        )
+        self.assertEqual(
+            self.snapshot.metadata_path.read_bytes(),
+            self.original_metadata_bytes,
+        )
+        self.assertEqual(self._archive_directories(), [])
+        self.assertFalse(self.audit_path.exists())
+
+    def test_explicit_confirmation_upgrades_in_place_with_archive_and_audit(self):
+        with patch.object(
+            ConfigurationAuthoringService,
+            "author_document",
+            side_effect=AssertionError("snapshot execution must not use author_document"),
+        ) as author_sentinel:
+            result = self._execute()
+
+        self.assertFalse(author_sentinel.called)
+        self.assertIs(result.status, ConfigurationMigrationResultStatus.SUCCEEDED)
+        self.assertIs(result.failure_stage, ConfigurationMigrationFailureStage.NONE)
+        self.assertIsNone(result.failure_reason)
+        self.assertEqual(result.validation_issues, ())
+
+        written = self.repository.load(self.snapshot.configuration_path)
+        self.assertEqual(written["schema_version"], "1.2")
+        self.assertEqual(written["test_plan"]["schema_version"], "1.2")
+        self.assertEqual(written["run_mapping"]["schema_version"], "1.2")
+        expected_diff = (
+            VERSION_PATHS
+            | SHAPE_PATHS
+            | _missing_power_paths(self.original_document)
+            | _missing_driver_paths(self.original_document)
+        )
+        self.assertEqual(_diff_paths(self.original_document, written), expected_diff)
+
+        metadata = json.loads(
+            self.snapshot.metadata_path.read_text(encoding="utf-8")
+        )
+        self.assertEqual(metadata["display_name"], "现场配置")
+        self.assertEqual(metadata["rack_slots"], {"DP8B1519": 4})
+        listed = self.repository.list()
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0].directory, self.snapshot.directory)
+        self.assertEqual(listed[0].configuration_path, self.snapshot.configuration_path)
+        self.assertEqual(listed[0].rack_slots, {"DP8B1519": 4})
+
+        archived = self._archive_directories()
+        self.assertEqual(len(archived), 1)
+        self.assertRegex(archived[0].name, r"^现场配置_\d{8}T\d{6}Z$")
+        self.assertNotIn(":", archived[0].name)
+        self.assertEqual(
+            (archived[0] / "现场配置.json").read_bytes(), self.original_bytes
+        )
+        self.assertEqual(
+            (archived[0] / "metadata.json").read_bytes(),
+            self.original_metadata_bytes,
+        )
+        with self.assertRaises(ValueError):
+            self.repository.load(archived[0] / "现场配置.json")
+
+        self.assertEqual(validate_test_plan(written["test_plan"]).errors, [])
+        configuration = RunConfiguration(
+            TestPlan.from_dict(written["test_plan"]),
+            RunResourceMapping.from_dict(written["run_mapping"]),
+        )
+        self.assertEqual(
+            validate_run_configuration(
+                configuration, require_runnable=False
+            ).errors,
+            [],
+        )
+        self.assertEqual(validate_power_plan(written).errors, [])
+        self.assertEqual(validate_hardware_connections(written).errors, [])
+
+        events = self._audit_events()
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertEqual(event["schema"], "auto_test.configuration_migration_audit/1")
+        self.assertEqual(event["source"], "named_snapshot")
+        self.assertEqual(event["target"], "现场配置")
+        self.assertEqual(event["source_version"], "1.1")
+        self.assertEqual(event["target_version"], "1.2")
+        self.assertEqual(
+            event["confirmation"],
+            {"power_reference": "confirmed", "max_input_power": 12.5},
+        )
+        self.assertEqual(
+            event["archive_reference"], f".archive/{archived[0].name}"
+        )
+        self.assertIsNone(event["backup_reference"])
+        self.assertEqual(
+            event["result"],
+            {
+                "status": "succeeded",
+                "failure_stage": "none",
+                "failure_reason": None,
+            },
+        )
+
+    def test_unconfirmed_or_unfinished_confirmation_aborts_before_write(self):
+        for overrides in (
+            {"confirmed": False},
+            {"confirm_power_reference": False},
+            {"driver_max_input_power": None},
+        ):
+            with self.subTest(overrides=overrides):
+                with patch.object(
+                    self.repository, "save", wraps=self.repository.save
+                ) as save_spy:
+                    result = self._execute(**overrides)
+                self.assertIs(
+                    result.status, ConfigurationMigrationResultStatus.ABORTED
+                )
+                self.assertIs(
+                    result.failure_stage,
+                    ConfigurationMigrationFailureStage.PRE_WRITE,
+                )
+                self.assertFalse(save_spy.called)
+                self._assert_untouched_without_archive_or_audit()
+
+    def test_root_source_preview_is_rejected_for_named_snapshot_execution(self):
+        root_preview = preview_configuration_migration(
+            self.original_document,
+            source_kind="root",
+            confirm_power_reference=True,
+            driver_max_input_power=12.5,
+        )
+        with patch.object(
+            self.repository, "save", wraps=self.repository.save
+        ) as save_spy:
+            result = self._execute(root_preview)
+        self.assertIs(result.status, ConfigurationMigrationResultStatus.ABORTED)
+        self.assertIs(
+            result.failure_stage, ConfigurationMigrationFailureStage.PRE_WRITE
+        )
+        self.assertEqual(result.failure_reason.code, "migration.source_kind")
+        self.assertFalse(save_spy.called)
+        self._assert_untouched_without_archive_or_audit()
+
+    def test_candidate_validation_failure_aborts_without_archive_write_or_audit(self):
+        invalid = copy.deepcopy(self.original_document)
+        invalid["test_plan"]["compression_point"] = {"type": "bad"}
+        invalid_bytes = json.dumps(invalid, indent=4, ensure_ascii=False).encode(
+            "utf-8"
+        )
+        self.snapshot.configuration_path.write_bytes(invalid_bytes)
+        preview = preview_configuration_migration(
+            invalid,
+            source_kind="snapshot",
+            confirm_power_reference=True,
+            driver_max_input_power=12.5,
+        )
+        self.assertIs(
+            preview.outcome, ConfigurationMigrationOutcome.UPGRADE_AVAILABLE
+        )
+        self.assertTrue(preview.issues)
+
+        with patch.object(
+            self.repository, "save", wraps=self.repository.save
+        ) as save_spy:
+            result = self._execute(preview)
+        self.assertIs(result.status, ConfigurationMigrationResultStatus.ABORTED)
+        self.assertIs(
+            result.failure_stage, ConfigurationMigrationFailureStage.PRE_WRITE
+        )
+        self.assertEqual(result.failure_reason.code, "migration.candidate_invalid")
+        self.assertTrue(result.validation_issues)
+        self.assertFalse(save_spy.called)
+        self.assertEqual(
+            self.snapshot.configuration_path.read_bytes(), invalid_bytes
+        )
+        self.assertEqual(self._archive_directories(), [])
+        self.assertFalse(self.audit_path.exists())
+
+    def test_template_snapshot_is_rejected_without_archive_write_or_audit(self):
+        template_directory = self.directory / "template_root"
+        template_path = self.directory / "config.mock.json"
+        template_path.write_text(
+            json.dumps(self.original_document, indent=4, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        template_bytes = template_path.read_bytes()
+        template_repository = FileConfigurationSnapshotRepository(
+            template_directory, bundled_mock_config=template_path
+        )
+        template_snapshot = template_repository.list()[0]
+        self.assertTrue(template_snapshot.is_template)
+        self.assertIsNone(template_snapshot.metadata_path)
+        template_preview = preview_configuration_migration(
+            self.original_document,
+            source_kind="snapshot",
+            confirm_power_reference=True,
+            driver_max_input_power=12.5,
+        )
+        with patch.object(
+            template_repository, "save", wraps=template_repository.save
+        ) as save_spy:
+            result = execute_named_snapshot_configuration_migration(
+                template_preview,
+                snapshot_repository=template_repository,
+                snapshot=template_snapshot,
+                audit_port=self.audit_log,
+                confirmed=True,
+                confirm_power_reference=True,
+                driver_max_input_power=12.5,
+            )
+        self.assertIs(result.status, ConfigurationMigrationResultStatus.ABORTED)
+        self.assertIs(
+            result.failure_stage, ConfigurationMigrationFailureStage.PRE_WRITE
+        )
+        self.assertEqual(result.failure_reason.code, "migration.template_snapshot")
+        self.assertFalse(save_spy.called)
+        self.assertEqual(template_path.read_bytes(), template_bytes)
+        self.assertFalse((template_directory / ".archive").exists())
+        self.assertFalse(self.audit_path.exists())
+
+        metadata_missing = ConfigurationSnapshot(
+            display_name=self.snapshot.display_name,
+            directory=self.snapshot.directory,
+            configuration_path=self.snapshot.configuration_path,
+            metadata_path=None,
+            saved_at=self.snapshot.saved_at,
+            rack_slots=self.snapshot.rack_slots,
+            is_template=False,
+        )
+        with patch.object(
+            self.repository, "save", wraps=self.repository.save
+        ) as save_spy:
+            result = self._execute(snapshot=metadata_missing)
+        self.assertIs(result.status, ConfigurationMigrationResultStatus.ABORTED)
+        self.assertIs(
+            result.failure_stage, ConfigurationMigrationFailureStage.PRE_WRITE
+        )
+        self.assertEqual(result.failure_reason.code, "migration.template_snapshot")
+        self.assertFalse(save_spy.called)
+        self._assert_untouched_without_archive_or_audit()
+
+    def test_source_changed_after_preview_aborts_without_archive_or_write(self):
+        changed = copy.deepcopy(self.original_document)
+        changed["test_plan"]["plan_id"] = "changed-after-preview"
+        self.repository.save(
+            "现场配置",
+            changed,
+            rack_slots={"DP8B1519": 4},
+            now=datetime(2026, 11, 14, 9, 6, tzinfo=timezone.utc),
+        )
+        changed_bytes = self.snapshot.configuration_path.read_bytes()
+        with patch.object(
+            self.repository, "save", wraps=self.repository.save
+        ) as save_spy:
+            result = self._execute()
+        self.assertIs(result.status, ConfigurationMigrationResultStatus.ABORTED)
+        self.assertIs(
+            result.failure_stage, ConfigurationMigrationFailureStage.PRE_WRITE
+        )
+        self.assertEqual(result.failure_reason.code, "migration.source_changed")
+        self.assertFalse(save_spy.called)
+        self.assertEqual(self.snapshot.configuration_path.read_bytes(), changed_bytes)
+        self.assertEqual(self._archive_directories(), [])
+        self.assertFalse(self.audit_path.exists())
+
+    def test_second_load_mismatch_before_save_aborts_without_archive_or_write(self):
+        changed = copy.deepcopy(self.original_document)
+        changed["run_mapping"]["notes"] = "changed-between-loads"
+        real_load = self.repository.load
+        calls = {"count": 0}
+
+        def scripted_load(path):
+            calls["count"] += 1
+            if calls["count"] == 2:
+                return changed
+            return real_load(path)
+
+        with patch.object(
+            self.repository, "load", side_effect=scripted_load
+        ), patch.object(
+            self.repository, "save", wraps=self.repository.save
+        ) as save_spy:
+            result = self._execute()
+
+        self.assertIs(result.status, ConfigurationMigrationResultStatus.ABORTED)
+        self.assertIs(
+            result.failure_stage, ConfigurationMigrationFailureStage.PRE_WRITE
+        )
+        self.assertEqual(result.failure_reason.code, "migration.source_changed")
+        self.assertEqual(calls["count"], 2)
+        self.assertFalse(save_spy.called)
+        self._assert_untouched_without_archive_or_audit()
+
+    def test_archive_failure_aborts_with_archive_stage_and_keeps_old_snapshot(self):
+        sentinels = (
+            "TOPSECRET_CREDENTIAL_9f3a",
+            "C:/Users/sentinel/private.json",
+        )
+        with patch(
+            "infrastructure.persistence.configuration_snapshot_repository.shutil.copy2",
+            side_effect=PermissionError(
+                "archive TOPSECRET_CREDENTIAL_9f3a at "
+                "C:/Users/sentinel/private.json"
+            ),
+        ):
+            result = self._execute()
+
+        self.assertIs(result.status, ConfigurationMigrationResultStatus.ABORTED)
+        self.assertIs(
+            result.failure_stage, ConfigurationMigrationFailureStage.ARCHIVE
+        )
+        self.assertEqual(result.failure_reason.code, "migration.archive_failed")
+        for sentinel in sentinels:
+            self.assertNotIn(sentinel, result.failure_reason.message)
+        self.assertEqual(
+            self.repository.load(self.snapshot.configuration_path)["schema_version"],
+            "1.1",
+        )
+        self._assert_untouched_without_archive_or_audit()
+
+    def test_commit_replace_failure_reports_failed_write_with_old_snapshot_restored(self):
+        from infrastructure.persistence import configuration_snapshot_repository as repo_module
+
+        real_replace = repo_module.os.replace
+        staging_prefix = f".{self.snapshot.directory.name}.staging-"
+
+        def fail_commit(source, destination):
+            if (
+                Path(source).name.startswith(staging_prefix)
+                and Path(destination) == self.snapshot.directory
+            ):
+                raise OSError(
+                    "commit TOPSECRET_CREDENTIAL_9f3a at "
+                    "C:/Users/sentinel/private.json"
+                )
+            return real_replace(source, destination)
+
+        with patch.object(repo_module.os, "replace", side_effect=fail_commit):
+            result = self._execute()
+
+        self.assertIs(result.status, ConfigurationMigrationResultStatus.FAILED)
+        self.assertIs(
+            result.failure_stage, ConfigurationMigrationFailureStage.WRITE
+        )
+        self.assertEqual(result.failure_reason.code, "migration.write_failed")
+        self.assertNotIn("TOPSECRET_CREDENTIAL_9f3a", result.failure_reason.message)
+        self.assertNotIn("sentinel", result.failure_reason.message)
+        self.assertEqual(
+            self.snapshot.configuration_path.read_bytes(), self.original_bytes
+        )
+        self.assertEqual(
+            self.repository.load(self.snapshot.configuration_path)["schema_version"],
+            "1.1",
+        )
+        archived = self._archive_directories()
+        self.assertEqual(len(archived), 1)
+        self.assertEqual(
+            (archived[0] / "现场配置.json").read_bytes(), self.original_bytes
+        )
+        self.assertFalse(self.audit_path.exists())
+
+    def test_audit_failure_reports_partial_success_audit_without_rollback(self):
+        with patch(
+            "infrastructure.persistence.configuration_migration_log.write_json_atomic",
+            side_effect=OSError(
+                "audit TOPSECRET_CREDENTIAL_9f3a at "
+                "C:/Users/sentinel/private.json"
+            ),
+        ):
+            result = self._execute()
+
+        self.assertIs(
+            result.status, ConfigurationMigrationResultStatus.PARTIAL_SUCCESS
+        )
+        self.assertIs(
+            result.failure_stage, ConfigurationMigrationFailureStage.AUDIT
+        )
+        self.assertEqual(result.failure_reason.code, "migration.audit_failed")
+        self.assertIn("审计记录写入失败", result.failure_reason.message)
+        self.assertIn("归档已保留", result.failure_reason.message)
+        self.assertNotIn("TOPSECRET_CREDENTIAL_9f3a", result.failure_reason.message)
+        self.assertNotIn("sentinel", result.failure_reason.message)
+        self.assertEqual(
+            self.repository.load(self.snapshot.configuration_path)["schema_version"],
+            "1.2",
+        )
+        self.assertEqual(len(self._archive_directories()), 1)
+        self.assertFalse(self.audit_path.exists())
+
+    def test_post_write_validation_failure_reports_partial_success_with_issues(self):
+        invalid_written = thaw_value(self.preview.candidate_document)
+        invalid_written["test_plan"]["driver_mode"].pop("max_input_power", None)
+        invalid_written["driver_mode"].pop("max_input_power", None)
+        real_load = self.repository.load
+        calls = {"count": 0}
+
+        def scripted_load(path):
+            calls["count"] += 1
+            if calls["count"] == 3:
+                return invalid_written
+            return real_load(path)
+
+        with patch.object(self.repository, "load", side_effect=scripted_load):
+            result = self._execute()
+
+        self.assertIs(
+            result.status, ConfigurationMigrationResultStatus.PARTIAL_SUCCESS
+        )
+        self.assertIs(
+            result.failure_stage,
+            ConfigurationMigrationFailureStage.POST_WRITE_VALIDATION,
+        )
+        self.assertIsNot(
+            result.failure_stage, ConfigurationMigrationFailureStage.AUDIT
+        )
+        self.assertEqual(result.failure_reason.code, "migration.post_write_validation")
+        self.assertTrue(result.validation_issues)
+        self.assertEqual(
+            self.repository.load(self.snapshot.configuration_path)["schema_version"],
+            "1.2",
+        )
+        self.assertEqual(len(self._archive_directories()), 1)
+        events = self._audit_events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["result"]["status"], "partial_success")
+        self.assertEqual(
+            events[0]["result"]["failure_stage"], "post_write_validation"
+        )
+        self.assertTrue(events[0]["result"].get("validation_issues"))
+
+    def test_post_write_validation_and_audit_failure_preserves_validation_stage(self):
+        sentinels = (
+            "TOPSECRET_CREDENTIAL_9f3a",
+            "C:/Users/sentinel/private.json",
+        )
+        real_validate_test_plan = validate_test_plan
+        calls = {"count": 0}
+
+        def flaky_validate_test_plan(plan):
+            calls["count"] += 1
+            if calls["count"] >= 2:
+                raise ValueError(
+                    "validation TOPSECRET_CREDENTIAL_9f3a at "
+                    "C:/Users/sentinel/private.json"
+                )
+            return real_validate_test_plan(plan)
+
+        with patch(
+            "application.configuration_migration.validate_test_plan",
+            side_effect=flaky_validate_test_plan,
+        ), patch(
+            "infrastructure.persistence.configuration_migration_log.write_json_atomic",
+            side_effect=OSError(
+                "audit TOPSECRET_CREDENTIAL_9f3a at "
+                "C:/Users/sentinel/private.json"
+            ),
+        ):
+            result = self._execute()
+
+        self.assertIs(
+            result.status, ConfigurationMigrationResultStatus.PARTIAL_SUCCESS
+        )
+        self.assertIs(
+            result.failure_stage,
+            ConfigurationMigrationFailureStage.POST_WRITE_VALIDATION,
+        )
+        self.assertIsNot(
+            result.failure_stage, ConfigurationMigrationFailureStage.AUDIT
+        )
+        self.assertEqual(result.failure_reason.code, "migration.post_write_validation")
+        self.assertIn("写后校验未通过", result.failure_reason.message)
+        self.assertIn("审计记录写入失败", result.failure_reason.message)
+        self.assertIn("归档已保留", result.failure_reason.message)
+        self.assertTrue(result.validation_issues)
+        self.assertEqual(
+            self.repository.load(self.snapshot.configuration_path)["schema_version"],
+            "1.2",
+        )
+        self.assertEqual(len(self._archive_directories()), 1)
+        self.assertFalse(self.audit_path.exists())
+        serialized = json.dumps(result.to_dict(), ensure_ascii=False, default=str)
+        for sentinel in sentinels:
+            self.assertNotIn(sentinel, serialized)
+            self.assertNotIn(sentinel, result.failure_reason.message)
+            for issue in result.validation_issues:
+                self.assertNotIn(sentinel, issue.message)
+
+    def test_audit_event_uses_safe_validation_issues_without_exception_text(self):
+        sentinels = (
+            "TOPSECRET_CREDENTIAL_9f3a",
+            "C:/Users/sentinel/private.json",
+        )
+        real_validate_test_plan = validate_test_plan
+        calls = {"count": 0}
+
+        def flaky_validate_test_plan(plan):
+            calls["count"] += 1
+            if calls["count"] >= 2:
+                raise ValueError(
+                    "credential=TOPSECRET_CREDENTIAL_9f3a at "
+                    "C:/Users/sentinel/private.json"
+                )
+            return real_validate_test_plan(plan)
+
+        with patch(
+            "application.configuration_migration.validate_test_plan",
+            side_effect=flaky_validate_test_plan,
+        ):
+            result = self._execute()
+
+        self.assertIs(
+            result.status, ConfigurationMigrationResultStatus.PARTIAL_SUCCESS
+        )
+        self.assertIs(
+            result.failure_stage,
+            ConfigurationMigrationFailureStage.POST_WRITE_VALIDATION,
+        )
+        self.assertTrue(result.validation_issues)
+        persisted = self.audit_path.read_text(encoding="utf-8")
+        for sentinel in sentinels:
+            self.assertNotIn(sentinel, persisted)
+            self.assertNotIn(sentinel, result.failure_reason.message)
+            for issue in result.validation_issues:
+                self.assertNotIn(sentinel, issue.message)
+
+    def test_same_second_archive_collision_does_not_overwrite_existing_archive(self):
+        archive_root = self.root / ".archive"
+        existing_archive = archive_root / "现场配置_20261114T090500Z"
+        existing_archive.mkdir(parents=True)
+        sentinel = existing_archive / "existing.json"
+        sentinel.write_text("上一代归档", encoding="utf-8")
+        fixed_moment = datetime(2026, 11, 14, 9, 5, tzinfo=timezone.utc)
+
+        class _FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_moment if tz is not None else fixed_moment.replace(tzinfo=None)
+
+        with patch(
+            "application.configuration_migration.datetime", _FixedDatetime
+        ):
+            result = self._execute()
+
+        self.assertIs(result.status, ConfigurationMigrationResultStatus.ABORTED)
+        self.assertIs(
+            result.failure_stage, ConfigurationMigrationFailureStage.ARCHIVE
+        )
+        self.assertEqual(result.failure_reason.code, "migration.archive_failed")
+        self.assertEqual(self._archive_directories(), [existing_archive])
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "上一代归档")
+        self.assertEqual(
+            self.snapshot.configuration_path.read_bytes(), self.original_bytes
+        )
+        self.assertEqual(
+            self.repository.load(self.snapshot.configuration_path)["schema_version"],
+            "1.1",
+        )
+        self.assertFalse(self.audit_path.exists())
+
+    def test_repeating_migration_on_upgraded_snapshot_is_idempotent(self):
+        first = self._execute()
+        self.assertIs(first.status, ConfigurationMigrationResultStatus.SUCCEEDED)
+        archived_before = self._archive_directories()
+        events_before = self._audit_events()
+        upgraded_bytes = self.snapshot.configuration_path.read_bytes()
+
+        with patch.object(
+            self.repository, "save", wraps=self.repository.save
+        ) as save_spy:
+            second = self._execute()
+        self.assertIs(second.status, ConfigurationMigrationResultStatus.ABORTED)
+        self.assertIs(
+            second.failure_stage, ConfigurationMigrationFailureStage.PRE_WRITE
+        )
+        self.assertEqual(second.failure_reason.code, "migration.not_required")
+        self.assertFalse(save_spy.called)
+        self.assertEqual(self.snapshot.configuration_path.read_bytes(), upgraded_bytes)
+        self.assertEqual(self._archive_directories(), archived_before)
+        self.assertEqual(self._audit_events(), events_before)
+
+        current_preview = preview_configuration_migration(
+            self.repository.load(self.snapshot.configuration_path),
+            source_kind="snapshot",
+        )
+        self.assertIs(
+            current_preview.outcome, ConfigurationMigrationOutcome.NOT_REQUIRED
+        )
+        with patch.object(
+            self.repository, "save", wraps=self.repository.save
+        ) as save_spy:
+            third = self._execute(current_preview)
+        self.assertIs(third.status, ConfigurationMigrationResultStatus.ABORTED)
+        self.assertIs(
+            third.failure_stage, ConfigurationMigrationFailureStage.PRE_WRITE
+        )
+        self.assertFalse(save_spy.called)
+        self.assertEqual(self._archive_directories(), archived_before)
         self.assertEqual(self._audit_events(), events_before)
 
 

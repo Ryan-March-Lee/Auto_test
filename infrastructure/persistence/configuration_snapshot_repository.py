@@ -37,6 +37,7 @@ from application.dto.configuration_snapshots import (
     validate_configuration_name,
 )
 from application.ports.configuration_snapshots import ConfigurationSnapshot
+from application.ports.gui_data_service import ConfigurationBackupError
 from application.ports.types import PathLike
 from infrastructure.config.json_io import load_json_object
 from infrastructure.filesystem.atomic_json import write_json_atomic
@@ -49,6 +50,9 @@ logger = logging.getLogger(__name__)
 
 _METADATA_FILENAME = "metadata.json"
 _METADATA_SCHEMA = "auto_test.configuration_snapshot/1"
+#: 版本变化前旧快照的归档目录放在快照根下，名字以点开头，不会被 ``list()``
+#: 当作普通快照列出，也不匹配暂存/备份目录的恢复正则。
+_ARCHIVE_DIRECTORY_NAME = ".archive"
 #: 与仪器排布页的 3×3 九宫格一致；元数据只接受这个范围内的格位下标。
 _RACK_SLOT_COUNT = 9
 #: 暂存/备份目录名：``.<目标目录名>.staging-<uuid>``。点前缀让用户目录列表不把它
@@ -73,6 +77,13 @@ def _saved_at(now: datetime | None) -> str:
 def _folder_moment(now: datetime | None) -> datetime:
     """目录名与保存时间共用一个时刻，避免午夜前后落到不同日期。"""
     return now or datetime.now().astimezone()
+
+
+def _archive_stamp(moment: datetime) -> str:
+    """归档目录名使用的 UTC 时间戳，固定 ``YYYYMMDDTHHMMSSZ`` 且无冒号。"""
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
 def _clean_rack_slots(value: Any) -> dict[str, int]:
@@ -145,6 +156,8 @@ class FileConfigurationSnapshotRepository:
                 directory = existing.directory
             configuration_path = directory / f"{name}.json"
             metadata_path = directory / _METADATA_FILENAME
+            if existing is not None:
+                self._archive_before_version_change(existing, configuration, moment)
             staging = self._transient_path(directory, "staging")
             staging.mkdir(parents=True, exist_ok=False)
             try:
@@ -221,6 +234,88 @@ class FileConfigurationSnapshotRepository:
 
     # ---- 提交与恢复 ---------------------------------------------------------
 
+    def _archive_before_version_change(
+        self,
+        existing: ConfigurationSnapshot,
+        configuration: Mapping[str, Any],
+        moment: datetime,
+    ) -> Path | None:
+        """版本变化前把既有命名快照复制到 ``.archive/<显示名>_<UTC时间>/``。
+
+        只对同名普通命名快照在既有配置可读且 ``schema_version`` 与待写文档不同
+        （或既有配置不可读）时归档；同版本覆盖不产生归档。归档在暂存与提交之前
+        完成，失败抛 :class:`ConfigurationBackupError` 并中止，既有快照保持原样、
+        不写回新代。归档目录名已存在（同一 UTC 秒与显示名的既有代际）时不覆盖
+        既有归档，直接失败关闭；既有快照、既有归档都不改动。归档复制中途失败
+        只清理本次新建的归档目录，不触碰既有代际；全部归档保留，不自动清理。
+        """
+        try:
+            existing_document = load_json_object(existing.configuration_path)
+        except (OSError, ValueError, TypeError):
+            version_changed = True
+        else:
+            version_changed = (
+                existing_document.get("schema_version")
+                != configuration.get("schema_version")
+            )
+        if not version_changed:
+            return None
+
+        archive_parent = self.root / _ARCHIVE_DIRECTORY_NAME
+        archive_directory = archive_parent / (
+            f"{existing.display_name}_{_archive_stamp(moment)}"
+        )
+        metadata_source = existing.metadata_path
+        if metadata_source is None:
+            raise ConfigurationBackupError(
+                "升级快照前归档原快照失败，已中止保存（原快照未改动）："
+                "原快照缺少 metadata.json 位置"
+            )
+        try:
+            archive_parent.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise ConfigurationBackupError(
+                "升级快照前归档原快照失败，已中止保存（原快照未改动）："
+                f"无法创建归档目录: {error}"
+            ) from error
+        if archive_directory.exists():
+            raise ConfigurationBackupError(
+                "升级快照前归档原快照失败，已中止保存（原快照未改动）："
+                f"归档目录已存在，拒绝覆盖既有归档: {archive_directory}"
+            )
+        try:
+            archive_directory.mkdir()
+        except FileExistsError as error:
+            raise ConfigurationBackupError(
+                "升级快照前归档原快照失败，已中止保存（原快照未改动）："
+                f"归档目录已存在，拒绝覆盖既有归档: {archive_directory}"
+            ) from error
+        except OSError as error:
+            raise ConfigurationBackupError(
+                "升级快照前归档原快照失败，已中止保存（原快照未改动）："
+                f"无法创建归档目录: {error}"
+            ) from error
+        try:
+            shutil.copy2(
+                existing.configuration_path,
+                archive_directory / existing.configuration_path.name,
+            )
+            shutil.copy2(
+                metadata_source,
+                archive_directory / metadata_source.name,
+            )
+        except OSError as error:
+            shutil.rmtree(archive_directory, ignore_errors=True)
+            try:
+                archive_parent.rmdir()
+            except OSError:
+                pass
+            raise ConfigurationBackupError(
+                "升级快照前归档原快照失败，已中止保存（原快照未改动）："
+                f"{archive_directory}: {error}"
+            ) from error
+        return archive_directory
+
     def _transient_path(self, directory: Path, kind: str) -> Path:
         return self.root / f".{directory.name}.{kind}-{uuid.uuid4().hex}"
 
@@ -268,6 +363,9 @@ class FileConfigurationSnapshotRepository:
 
         for entry in entries:
             if not entry.is_dir():
+                continue
+            if entry.name == _ARCHIVE_DIRECTORY_NAME:
+                # 归档副本不是暂存/备份交换目录；恢复逻辑不得删除或换回它。
                 continue
             match = _TRANSIENT_DIRECTORY.match(entry.name)
             if match is None:
@@ -347,6 +445,8 @@ class FileConfigurationSnapshotRepository:
         except ValueError as error:
             raise ValueError("配置快照路径必须位于配置快照目录内") from error
         # 只允许 configurations/<snapshot>/<name>.json，不能加载 metadata 或嵌套文件。
+        if relative.parts[0] == _ARCHIVE_DIRECTORY_NAME:
+            raise ValueError("配置快照归档副本不能作为快照加载")
         if len(relative.parts) != 2 or candidate.name == _METADATA_FILENAME:
             raise ValueError("配置快照路径必须是快照目录中的直接配置文件")
         if candidate.suffix.lower() != ".json":

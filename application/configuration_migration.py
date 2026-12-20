@@ -40,6 +40,10 @@ from application.dto.configuration_migration import (
 from application.ports.configuration_migration import (
     ConfigurationMigrationAuditPort,
 )
+from application.ports.configuration_snapshots import (
+    ConfigurationSnapshot,
+    ConfigurationSnapshotRepository,
+)
 from application.ports.gui_data_service import (
     ConfigurationBackupError,
     ConfigurationPort,
@@ -553,6 +557,69 @@ def _utc_now_text() -> str:
     )
 
 
+def _archive_timestamp(moment: datetime) -> str:
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _prepare_candidate(
+    source: Mapping[str, Any],
+    *,
+    confirm_power_reference: bool,
+    driver_max_input_power: Any,
+) -> Tuple[
+    Mapping[str, Any] | None,
+    ConfigurationMigrationResult | None,
+]:
+    """从已校验的 1.1 源文档重建候选并执行保存级校验。
+
+    与预览共用 domain 纯转换和同一四项校验组合；确认/补全项未完成或候选有
+    错误时返回 ``pre_write`` 阶段的结构化中止结果，不写盘也不审计。
+    """
+    conversion = convert_configuration_document(
+        source,
+        confirm_power_reference=confirm_power_reference,
+        driver_max_input_power=driver_max_input_power,
+    )
+    candidate = conversion.candidate_document
+    candidate_issues: List[ConfigurationMigrationIssue] = [
+        _document_issue(issue)
+        for issue in conversion.issues
+        if issue.severity == "error"
+    ]
+    candidate_issues.extend(
+        _safe_issue(issue)
+        for issue in _collect_validation_issues(candidate)
+        if issue.severity == "error"
+    )
+    if conversion.confirmation_items:
+        return None, _aborted(
+            _reason(
+                "migration.confirmation_required",
+                "配置仍有需用户确认的迁移项，未执行配置迁移",
+            ),
+            validation_issues=tuple(candidate_issues),
+        )
+    if conversion.completion_items:
+        return None, _aborted(
+            _reason(
+                "migration.completion_required",
+                "配置仍有需用户补全的迁移项，未执行配置迁移",
+            ),
+            validation_issues=tuple(candidate_issues),
+        )
+    if candidate_issues:
+        return None, _aborted(
+            _reason(
+                "migration.candidate_invalid",
+                "迁移候选未通过保存级校验，未执行配置迁移",
+            ),
+            validation_issues=tuple(candidate_issues),
+        )
+    return candidate, None
+
+
 def execute_root_configuration_migration(
     preview: ConfigurationMigrationPreview,
     *,
@@ -655,46 +722,13 @@ def execute_root_configuration_migration(
         )
     baseline = _clone_document_value(current)
 
-    conversion = convert_configuration_document(
+    candidate, candidate_abort = _prepare_candidate(
         current,
         confirm_power_reference=confirm_power_reference is True,
         driver_max_input_power=driver_max_input_power,
     )
-    candidate = conversion.candidate_document
-    candidate_issues: List[ConfigurationMigrationIssue] = [
-        _document_issue(issue)
-        for issue in conversion.issues
-        if issue.severity == "error"
-    ]
-    candidate_issues.extend(
-        _safe_issue(issue)
-        for issue in _collect_validation_issues(candidate)
-        if issue.severity == "error"
-    )
-    if conversion.confirmation_items:
-        return _aborted(
-            _reason(
-                "migration.confirmation_required",
-                "配置仍有需用户确认的迁移项，未执行配置迁移",
-            ),
-            validation_issues=tuple(candidate_issues),
-        )
-    if conversion.completion_items:
-        return _aborted(
-            _reason(
-                "migration.completion_required",
-                "配置仍有需用户补全的迁移项，未执行配置迁移",
-            ),
-            validation_issues=tuple(candidate_issues),
-        )
-    if candidate_issues:
-        return _aborted(
-            _reason(
-                "migration.candidate_invalid",
-                "迁移候选未通过保存级校验，未执行配置迁移",
-            ),
-            validation_issues=tuple(candidate_issues),
-        )
+    if candidate_abort is not None:
+        return candidate_abort
 
     try:
         refreshed = configuration_port.load()
@@ -843,8 +877,285 @@ def execute_root_configuration_migration(
     return result
 
 
+def execute_named_snapshot_configuration_migration(
+    preview: ConfigurationMigrationPreview,
+    *,
+    snapshot_repository: ConfigurationSnapshotRepository,
+    snapshot: ConfigurationSnapshot,
+    audit_port: ConfigurationMigrationAuditPort,
+    confirmed: bool = False,
+    confirm_power_reference: bool = False,
+    driver_max_input_power: Any = None,
+) -> ConfigurationMigrationResult:
+    """在显式确认后把命名快照 1.1 原地升级为 1.2 并留下归档与审计。
+
+    流程与根配置执行保持同一失败语义：要求非内置模板快照、``snapshot``
+    来源且处于 ``upgrade_available`` 的预览；经快照仓储 ``load`` 读取当前
+    文档校验仍为 1.1 且指纹等于预览指纹，以显式确认参数重建候选并跑同一
+    保存级校验，紧接 ``save`` 前再次 ``load`` 复核版本、指纹与同内容深度
+    相等，再以原显示名与原 ``rack_slots`` 调用同一
+    :meth:`ConfigurationSnapshotRepository.save` 原地替换（仓储在版本变化前
+    把旧配置与元数据归档到 ``.archive/<显示名>_<UTC时间>/``），写回后用
+    快照仓储 ``load`` 复核并追加审计事件。
+
+    - 未确认、预览拒绝、模板快照、来源种类不符、版本/指纹/写前同内容复核
+      不通过、候选校验失败：``aborted``（``pre_write``），不归档、不写、
+      不审计；
+    - 归档复制失败（``ConfigurationBackupError``）：``aborted``（``archive``），
+      旧快照保持可加载且不变；
+    - 提交或暂存写入的其他 ``OSError``：``failed``（``write``），仓储恢复
+      上一代旧快照，已生成归档保留，不审计；
+    - 写回成功但写后核对不通过：``partial_success``（``post_write_validation``），
+      新快照可加载、归档保留、结果携带安全文案的校验问题，不回滚；
+    - 写回成功但审计端口记录失败：``partial_success``（``audit``），新快照
+      可加载且归档保留，不回滚；
+    - 已是 1.2 或重复执行：``aborted``（``pre_write``），不重复归档/写入/审计。
+    """
+    if not isinstance(preview, ConfigurationMigrationPreview):
+        raise TypeError("preview 必须是 ConfigurationMigrationPreview")
+    if not isinstance(snapshot, ConfigurationSnapshot):
+        raise TypeError("snapshot 必须是 ConfigurationSnapshot")
+    if confirmed is not True:
+        return _aborted(
+            _reason(
+                "migration.not_confirmed",
+                "未获得用户显式确认，未执行配置迁移",
+            )
+        )
+    if preview.source_kind is not ConfigurationMigrationSourceKind.SNAPSHOT:
+        return _aborted(
+            _reason(
+                "migration.source_kind",
+                "命名快照迁移只接受 snapshot 来源的预览",
+            )
+        )
+    if snapshot.is_template or snapshot.metadata_path is None:
+        return _aborted(
+            _reason(
+                "migration.template_snapshot",
+                "内置模板快照不支持原地升级，未执行配置迁移",
+            )
+        )
+    if preview.outcome is ConfigurationMigrationOutcome.NOT_REQUIRED:
+        return _aborted(
+            _reason(
+                "migration.not_required",
+                "当前配置已是 1.2，不需要迁移",
+            )
+        )
+    if preview.outcome is not ConfigurationMigrationOutcome.UPGRADE_AVAILABLE:
+        return _aborted(
+            _reason(
+                "migration.preview_rejected",
+                "迁移预览未通过，未执行配置迁移",
+            )
+        )
+
+    try:
+        current = snapshot_repository.load(snapshot.configuration_path)
+    except _LOAD_FAILURES:
+        return _aborted(
+            _reason(
+                "migration.source_unreadable",
+                "无法读取当前命名快照，未执行配置迁移",
+            )
+        )
+    if not isinstance(current, Mapping):
+        return _aborted(
+            _reason(
+                "migration.source_unreadable",
+                "当前命名快照不是 JSON 对象，未执行配置迁移",
+            )
+        )
+    classification = classify_configuration_version(current)
+    if classification.status is ConfigurationVersionStatus.CURRENT:
+        return _aborted(
+            _reason(
+                "migration.not_required",
+                "当前配置已是 1.2，不需要迁移",
+            )
+        )
+    if (
+        classification.status is not ConfigurationVersionStatus.UPGRADABLE
+        or configuration_document_fingerprint(current)
+        != preview.source_fingerprint
+    ):
+        return _aborted(
+            _reason(
+                "migration.source_changed",
+                "当前命名快照与迁移预览不一致或已不是 1.1，未执行配置迁移",
+            )
+        )
+    baseline = _clone_document_value(current)
+
+    candidate, candidate_abort = _prepare_candidate(
+        current,
+        confirm_power_reference=confirm_power_reference is True,
+        driver_max_input_power=driver_max_input_power,
+    )
+    if candidate_abort is not None:
+        return candidate_abort
+
+    try:
+        refreshed = snapshot_repository.load(snapshot.configuration_path)
+    except _LOAD_FAILURES:
+        return _aborted(
+            _reason(
+                "migration.source_changed",
+                "写前复核无法读取当前命名快照，未执行配置迁移",
+            )
+        )
+    if not isinstance(refreshed, Mapping):
+        return _aborted(
+            _reason(
+                "migration.source_changed",
+                "写前复核的当前命名快照不是 JSON 对象，未执行配置迁移",
+            )
+        )
+    refreshed_classification = classify_configuration_version(refreshed)
+    if (
+        refreshed_classification.status
+        is not ConfigurationVersionStatus.UPGRADABLE
+        or configuration_document_fingerprint(refreshed)
+        != preview.source_fingerprint
+        or not _values_deep_equal(refreshed, baseline)
+    ):
+        return _aborted(
+            _reason(
+                "migration.source_changed",
+                "写前复核发现命名快照已变化，未执行配置迁移",
+            )
+        )
+
+    moment = datetime.now(timezone.utc)
+    archive_reference = (
+        f".archive/{snapshot.display_name}_{_archive_timestamp(moment)}"
+    )
+    try:
+        saved = snapshot_repository.save(
+            snapshot.display_name,
+            candidate,
+            rack_slots=snapshot.rack_slots,
+            now=moment,
+        )
+    except ConfigurationBackupError:
+        return _aborted(
+            _reason(
+                "migration.archive_failed",
+                "写入前归档原命名快照失败，已中止写入（原快照未改动）",
+            ),
+            stage=ConfigurationMigrationFailureStage.ARCHIVE,
+        )
+    except OSError:
+        return _failed(
+            _reason(
+                "migration.write_failed",
+                "写回升级后的命名快照失败，原快照与已保留的归档未回滚",
+            ),
+            stage=ConfigurationMigrationFailureStage.WRITE,
+        )
+
+    post_write_issues: List[ConfigurationMigrationIssue] = []
+    try:
+        written = snapshot_repository.load(saved.configuration_path)
+    except _LOAD_FAILURES:
+        post_write_issues.append(
+            ConfigurationMigrationIssue(
+                code="configuration.migration.post_write_validation",
+                path="configuration",
+                message=_SAFE_ISSUE_FALLBACK,
+            )
+        )
+    else:
+        if not isinstance(written, Mapping):
+            post_write_issues.append(
+                ConfigurationMigrationIssue(
+                    code="configuration.migration.post_write_validation",
+                    path="configuration",
+                    message=_SAFE_ISSUE_FALLBACK,
+                )
+            )
+        else:
+            if (
+                classify_configuration_version(written).status
+                is not ConfigurationVersionStatus.CURRENT
+            ):
+                post_write_issues.append(
+                    ConfigurationMigrationIssue(
+                        code="configuration.migration.post_write_validation",
+                        path="schema_version",
+                        message=_SAFE_ISSUE_FALLBACK,
+                    )
+                )
+            post_write_issues.extend(
+                _safe_issue(issue)
+                for issue in _collect_validation_issues(written)
+                if issue.severity == "error"
+            )
+
+    if post_write_issues:
+        result = ConfigurationMigrationResult(
+            status=ConfigurationMigrationResultStatus.PARTIAL_SUCCESS,
+            failure_stage=(
+                ConfigurationMigrationFailureStage.POST_WRITE_VALIDATION
+            ),
+            failure_reason=_reason(
+                "migration.post_write_validation",
+                "升级已写入，但写后校验未通过，归档已保留",
+            ),
+            validation_issues=tuple(post_write_issues),
+        )
+    else:
+        result = ConfigurationMigrationResult(
+            status=ConfigurationMigrationResultStatus.SUCCEEDED
+        )
+
+    try:
+        event = ConfigurationMigrationAuditEvent(
+            created_at=_utc_now_text(),
+            source=ConfigurationMigrationAuditSource.NAMED_SNAPSHOT,
+            target=snapshot.display_name,
+            source_version=baseline.get("schema_version", "1.1"),
+            target_version=SUPPORTED_SCHEMA_VERSION,
+            confirmation=_build_confirmation_summary(
+                baseline, candidate, driver_max_input_power
+            ),
+            result=result,
+            archive_reference=archive_reference,
+        )
+        audit_port.record_event(event)
+    except _AUDIT_FAILURES:
+        if (
+            result.status is ConfigurationMigrationResultStatus.PARTIAL_SUCCESS
+            and result.failure_stage
+            is ConfigurationMigrationFailureStage.POST_WRITE_VALIDATION
+        ):
+            return ConfigurationMigrationResult(
+                status=ConfigurationMigrationResultStatus.PARTIAL_SUCCESS,
+                failure_stage=(
+                    ConfigurationMigrationFailureStage.POST_WRITE_VALIDATION
+                ),
+                failure_reason=_reason(
+                    "migration.post_write_validation",
+                    "升级已写入，但写后校验未通过且审计记录写入失败，归档已保留",
+                ),
+                validation_issues=result.validation_issues,
+            )
+        return ConfigurationMigrationResult(
+            status=ConfigurationMigrationResultStatus.PARTIAL_SUCCESS,
+            failure_stage=ConfigurationMigrationFailureStage.AUDIT,
+            failure_reason=_reason(
+                "migration.audit_failed",
+                "升级已写入，但审计记录写入失败，归档已保留",
+            ),
+            validation_issues=result.validation_issues,
+        )
+    return result
+
+
 __all__ = [
     "configuration_document_fingerprint",
+    "execute_named_snapshot_configuration_migration",
     "execute_root_configuration_migration",
     "preview_configuration_migration",
 ]

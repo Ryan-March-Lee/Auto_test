@@ -52,6 +52,15 @@ _RETIRED_NAMED_SNAPSHOT_REASON = (
     "配置快照版本 1.0 已停止支持，不能加载；请按当前模板重新创建配置"
 )
 
+_MIGRATION_PENDING_SAVE_BLOCK_MESSAGE = (
+    "配置存在待确认的升级预览，请先确认或处理升级后再保存"
+)
+
+_UPGRADABLE_SAVE_BLOCK_MESSAGE = (
+    "配置版本 1.1 尚未确认升级预览，不能静默升级保存；"
+    "请打开升级预览并确认后再保存"
+)
+
 _TEST_CONFIG_PAGE_MEMBERS = (
     "validate",
     "build_config",
@@ -1030,17 +1039,26 @@ class ConfigurationEditingController:
         self.sync_page_read_only(self.simulation_read_only_reason())
         return True
 
+    def _upgradable_save_gate_error(self) -> ConfigurationError | None:
+        """源版本仍为 1.1 时在 author/持久化前拒绝保存并恢复待升级入口。"""
+        classification = self._classify_configuration_version(self.config)
+        if self._classification_status(classification) != "upgradable":
+            return None
+        self.request_configuration_migration_preview()
+        return ConfigurationError(_UPGRADABLE_SAVE_BLOCK_MESSAGE)
+
     def save_configuration(self) -> bool:
         """把当前配置写为正式配置；失败时保留 :attr:`last_save_error`。
 
         先在应用边界生成正式文档，校验失败就不会写盘；再经配置端口交给仓储原子写入。
-        版本门禁先于字段改写执行，因此 1.0 只读文档不会在这里被迁移或写盘。Mock/仿真
-        配置同样拒绝保存。本方法只持久化配置，不创建或切换运行；成功后仅通过会话回调
-        通知协调器重新判断旧运行上下文是否可复用。
+        版本门禁先于字段改写执行，因此 1.0 只读文档不会在这里被迁移或写盘；1.1 文档
+        或待确认升级预览也在此拒绝，必须经升级预览确认后才写回，不调用 author 重写。
+        Mock/仿真配置同样拒绝保存。本方法只持久化配置，不创建或切换运行；成功后仅通过
+        会话回调通知协调器重新判断旧运行上下文是否可复用。
         """
         if self._migration_pending:
             self.last_save_error = ConfigurationError(
-                "配置存在待确认的升级预览，请先确认或处理升级后再保存"
+                _MIGRATION_PENDING_SAVE_BLOCK_MESSAGE
             )
             return False
         if self._simulation_active():
@@ -1048,6 +1066,10 @@ class ConfigurationEditingController:
             return False
         if self._version_block_reason is not None:
             self.last_save_error = ConfigurationError(self._version_block_reason)
+            return False
+        upgradable_gate = self._upgradable_save_gate_error()
+        if upgradable_gate is not None:
+            self.last_save_error = upgradable_gate
             return False
         try:
             if self._configuration_author is None:
@@ -1085,7 +1107,7 @@ class ConfigurationEditingController:
         self.last_configuration_snapshot = None
         if self._migration_pending:
             failure = ConfigurationError(
-                "配置存在待确认的升级预览，请先确认或处理升级后再保存"
+                _MIGRATION_PENDING_SAVE_BLOCK_MESSAGE
             )
             self.last_save_error = failure
             return ConfigurationSaveOutcome(False, None, failure)
@@ -1093,6 +1115,10 @@ class ConfigurationEditingController:
             failure = RuntimeError(MOCK_SIMULATION_READ_ONLY_REASON)
             self.last_save_error = failure
             return ConfigurationSaveOutcome(False, None, failure)
+        upgradable_gate = self._upgradable_save_gate_error()
+        if upgradable_gate is not None:
+            self.last_save_error = upgradable_gate
+            return ConfigurationSaveOutcome(False, None, upgradable_gate)
         try:
             validate_configuration_name(display_name)
         except (TypeError, ValueError) as failure:

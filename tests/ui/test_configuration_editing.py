@@ -99,7 +99,7 @@ class _Page:
 
 def _saveable_config():
     return {
-        "schema_version": "1.1",
+        "schema_version": "1.2",
         "test_frequencies": [2.4],
         "signal_source": {
             "power_scan_plans": [
@@ -111,6 +111,12 @@ def _saveable_config():
         "attenuator": {"type": "30dB"},
         "dut_config": {"max_input_power": 30.0},
     }
+
+
+def _upgradable_config():
+    config = _saveable_config()
+    config["schema_version"] = "1.1"
+    return config
 
 
 def _valid_template_validation(_template):
@@ -706,7 +712,7 @@ class ConfigurationEditingControllerTests(unittest.TestCase):
         snapshots.save.assert_not_called()
 
     def test_named_snapshot_load_uses_an_isolated_draft_and_notifies_the_session(self):
-        document = _saveable_config()
+        document = _upgradable_config()
         document["nested"] = {"values": [1.0]}
         snapshots = MagicMock()
         snapshots.load.return_value = document
@@ -1823,7 +1829,7 @@ class ConfigurationMigrationControllerTests(unittest.TestCase):
 
     def test_root_1_1_load_prepares_preview_and_pending_blocks_both_save_entries(self):
         repository = MagicMock()
-        repository.load.return_value = _saveable_config()
+        repository.load.return_value = _upgradable_config()
         snapshots = MagicMock()
         author = MagicMock(side_effect=lambda config: {**config, "schema_version": "1.2"})
         changed = MagicMock()
@@ -1863,7 +1869,7 @@ class ConfigurationMigrationControllerTests(unittest.TestCase):
 
     def test_cancel_keeps_1_1_and_request_reopens_the_preview(self):
         repository = MagicMock()
-        repository.load.return_value = _saveable_config()
+        repository.load.return_value = _upgradable_config()
         changed = MagicMock()
         preview_calls = []
         controller = _controller(
@@ -1887,9 +1893,60 @@ class ConfigurationMigrationControllerTests(unittest.TestCase):
         self.assertEqual(len(preview_calls), 2)
         self.assertEqual(changed.call_count, 3)
 
+    def test_cancelled_1_1_save_gate_rejects_both_entries_without_writing_and_reopens_preview(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            original = _upgradable_config()
+            raw = json.dumps(original, ensure_ascii=False, indent=2).encode("utf-8")
+            path.write_bytes(raw)
+            port = _FileConfigurationPort(path)
+            snapshots = MagicMock()
+            author = MagicMock(side_effect=lambda config: {**config, "schema_version": "1.2"})
+            preview_calls = []
+            controller = _controller(
+                repository=port,
+                snapshots=snapshots,
+                author=author,
+                migration_preview=self._preview_service(preview_calls),
+            )
+
+            self.assertEqual(controller.load_configuration()["schema_version"], "1.1")
+            self.assertTrue(controller.migration_pending)
+            self.assertTrue(controller.cancel_configuration_migration())
+            self.assertFalse(controller.migration_pending)
+            self.assertEqual(len(preview_calls), 1)
+
+            self.assertFalse(controller.save_configuration())
+
+            error = str(controller.last_save_error)
+            for hint in ("升级", "预览", "确认"):
+                self.assertIn(hint, error)
+            author.assert_not_called()
+            self.assertEqual(port.saved, [])
+            self.assertEqual(path.read_bytes(), raw)
+            self.assertEqual(controller.config["schema_version"], "1.1")
+            self.assertTrue(controller.migration_pending)
+            self.assertIsNotNone(controller.migration_preview)
+            self.assertEqual(len(preview_calls), 2)
+
+            self.assertTrue(controller.cancel_configuration_migration())
+            outcome = controller.save_named_configuration("确认前不得写入")
+
+            self.assertFalse(outcome.configuration_saved)
+            self.assertIsNone(outcome.snapshot)
+            for hint in ("升级", "预览", "确认"):
+                self.assertIn(hint, str(outcome.error))
+            author.assert_not_called()
+            snapshots.save.assert_not_called()
+            self.assertEqual(port.saved, [])
+            self.assertEqual(path.read_bytes(), raw)
+            self.assertEqual(controller.config["schema_version"], "1.1")
+            self.assertTrue(controller.migration_pending)
+            self.assertEqual(len(preview_calls), 3)
+
     def test_confirm_root_reexecutes_no_duplicate_and_uses_the_bound_preview(self):
         repository = MagicMock()
-        repository.load.return_value = _saveable_config()
+        repository.load.return_value = _upgradable_config()
         preview_calls = []
         executor = MagicMock(
             return_value=self._result(ConfigurationMigrationResultStatus.SUCCEEDED)
@@ -1948,7 +2005,7 @@ class ConfigurationMigrationControllerTests(unittest.TestCase):
         ):
             with self.subTest(stage=stage):
                 repository = MagicMock()
-                repository.load.return_value = _saveable_config()
+                repository.load.return_value = _upgradable_config()
                 preview_calls = []
                 issue = ConfigurationMigrationIssue(
                     code="configuration.migration.validation",
@@ -1990,7 +2047,7 @@ class ConfigurationMigrationControllerTests(unittest.TestCase):
 
     def test_failure_keeps_old_draft_and_the_same_bound_preview(self):
         repository = MagicMock()
-        repository.load.return_value = _saveable_config()
+        repository.load.return_value = _upgradable_config()
         preview_calls = []
         result = self._result(
             ConfigurationMigrationResultStatus.ABORTED,
@@ -2018,7 +2075,7 @@ class ConfigurationMigrationControllerTests(unittest.TestCase):
 
     def test_confirm_rejects_overflowing_integer_before_execution(self):
         repository = MagicMock()
-        repository.load.return_value = _saveable_config()
+        repository.load.return_value = _upgradable_config()
         preview_calls = []
         executor = MagicMock()
         controller = _controller(
@@ -2044,7 +2101,7 @@ class ConfigurationMigrationControllerTests(unittest.TestCase):
         self.assertEqual(len(preview_calls), 1)
 
     def test_snapshot_1_1_preview_defers_backfill_until_confirmation(self):
-        document = _saveable_config()
+        document = _upgradable_config()
         snapshot = SimpleNamespace(
             display_name="快照",
             configuration_path=Path("configurations/快照/快照.json"),
@@ -2107,7 +2164,7 @@ class ConfigurationMigrationControllerTests(unittest.TestCase):
         snapshots.save.assert_not_called()
 
     def test_template_1_1_snapshot_uses_existing_load_without_in_place_upgrade(self):
-        document = _saveable_config()
+        document = _upgradable_config()
         snapshot = SimpleNamespace(
             display_name="Mock",
             configuration_path=Path("config.mock.json"),
@@ -2143,7 +2200,7 @@ class ConfigurationMigrationControllerTests(unittest.TestCase):
 
     def test_partial_success_without_readable_document_still_reports_written(self):
         repository = MagicMock()
-        repository.load.return_value = _saveable_config()
+        repository.load.return_value = _upgradable_config()
         preview_calls = []
         result = self._result(
             ConfigurationMigrationResultStatus.PARTIAL_SUCCESS,

@@ -25,7 +25,7 @@ from tests.ui.test_gui_config_readers import _coordinator
 def _editing_config(*, signal_source=None) -> dict:
     """一份可保存的 GUI 编辑文档；``signal_source`` 用来替换功率扫描形状。"""
     config = {
-        "schema_version": "1.1",
+        "schema_version": "1.2",
         "test_frequencies": [2.4],
         "signal_source": {
             "start_power": -10.0,
@@ -171,6 +171,21 @@ class ConfigurationSaveRoundTripTests(unittest.TestCase):
             self.assertTrue(coordinator.cancel_configuration_migration())
             self.assertFalse(coordinator.migration_pending)
             self.assertEqual(path.read_bytes(), raw)
+
+            with patch.object(adapter, "save", wraps=adapter.save) as gate_spy:
+                self.assertFalse(coordinator.save_configuration())
+                outcome = coordinator.save_named_configuration("取消后也不得写入")
+
+            self.assertFalse(outcome.configuration_saved)
+            self.assertIsNone(outcome.snapshot)
+            for hint in ("升级", "预览", "确认"):
+                self.assertIn(hint, str(coordinator.last_save_error))
+                self.assertIn(hint, str(outcome.error))
+            gate_spy.assert_not_called()
+            self.assertTrue(coordinator.migration_pending)
+            self.assertIsNotNone(coordinator.migration_preview)
+            self.assertEqual(path.read_bytes(), raw)
+            self.assertFalse(paths.configuration_snapshots_dir.exists())
 
     def test_multi_plan_power_scan_is_saved_and_read_back_in_order(self):
         """步骤 5.3：GUI 保存的多段计划经正式仓储读回后顺序和数值不变。"""

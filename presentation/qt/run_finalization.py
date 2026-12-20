@@ -30,9 +30,21 @@ from .run_flow_state import RunFlowState
 from .run_session_state import RunSessionState
 
 
-def _configuration_semantics(config: Any) -> Any:
-    """返回配置文档的语义快照，供运行上下文复用比较。"""
+def _configuration_status(config: Any) -> Any:
+    """返回配置文档的版本分类状态；非映射或分类失败返回 ``None``。"""
     if not isinstance(config, Mapping):
+        return None
+    try:
+        classification = ConfigurationAuthoringService().classify_version(config)
+    except (TypeError, ValueError):
+        return None
+    status = getattr(classification, "status", None)
+    return getattr(status, "value", status)
+
+
+def _configuration_semantics(config: Any) -> Any:
+    """返回当前版本配置文档的语义快照，供运行上下文复用比较。"""
+    if _configuration_status(config) != "current":
         return None
     try:
         return ConfigurationAuthoringService().author_document(
@@ -400,12 +412,28 @@ class RunFinalizationTransaction:
         )
         return pending
 
+    def _configuration_is_upgradable(self) -> bool:
+        return _configuration_status(self._configuration.config) == "upgradable"
+
+    def _reopen_migration_preview_for_gate(self) -> None:
+        """保存/冻结版本门禁失败后重新发起或保留待确认预览入口。"""
+        self._configuration.request_configuration_migration_preview()
+
     def _save_configuration_for_finalize(self) -> bool:
         """步骤：从页面读取完整配置并写入正式配置。失败不释放旧端口。"""
         self._configuration.update_configuration_from_ui()
         if not self._configuration.save_configuration():
-            self._host._log(f"配置保存失败: {self._configuration.last_save_error}")
-            self._host._warn("最终化失败", f"配置保存失败: {self._configuration.last_save_error}")
+            error = self._configuration.last_save_error
+            if self._configuration_is_upgradable():
+                self._reopen_migration_preview_for_gate()
+                message = (
+                    f"配置保存失败: {error}；版本门禁：配置版本 1.1 需先通过"
+                    "升级预览确认后再保存或运行"
+                )
+            else:
+                message = f"配置保存失败: {error}"
+            self._host._log(message)
+            self._host._warn("最终化失败", message)
             return False
         if self._configuration.configuration_editor is not None:
             self._configuration.configuration_editor.mark_clean()
@@ -547,9 +575,22 @@ class RunFinalizationTransaction:
                 hardware_config=copy.deepcopy(self._configuration.config),
             )
         except Exception as failure:  # noqa: BLE001 - 建运行失败必须回到界面，且不得切换运行
-            self._host._log(f"冻结待提交运行失败: {failure}")
+            detail = str(failure)
+            version_gate = self._configuration_is_upgradable() and (
+                "旧版配置" in detail or "重新保存" in detail
+            )
+            if version_gate:
+                self._reopen_migration_preview_for_gate()
+                warning = (
+                    f"{detail}；版本门禁：配置版本 1.1 需先通过升级预览"
+                    "确认并重新保存后再连接仪器"
+                )
+                self._host._log(f"冻结待提交运行失败: {warning}")
+            else:
+                warning = detail
+                self._host._log(f"冻结待提交运行失败: {detail}")
             # 最终化是用户明确要求的一次动作：失败必须弹到界面上。
-            self._host._warn("最终化失败", str(failure))
+            self._host._warn("最终化失败", warning)
             # 旧端口已在冻结前释放；旧运行若还在，只能通过重新连接继续。
             if self._session.prepared_run is not None:
                 self._publish_state(RunFlowState.RECONNECT_REQUIRED)

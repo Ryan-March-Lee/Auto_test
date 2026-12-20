@@ -696,6 +696,66 @@ class CoordinatorConfigSaveTests(unittest.TestCase):
         self.assertEqual(coordinator.config["schema_version"], "1.0")
         self.service.configuration.save.assert_not_called()
 
+    def test_1_1_save_gate_rejects_direct_and_named_saves_without_authoring(self):
+        current_1_1 = {
+            "schema_version": "1.1",
+            "test_frequencies": [2.4],
+            "signal_source": {
+                "power_scan_plans": [
+                    {"start_power": -10.0, "step": 1.0, "stop_power": 0.0}
+                ]
+            },
+            "compression_point": {"type": "5dB"},
+            "driver_mode": {"enabled": False},
+            "attenuator": {"type": "30dB"},
+            "dut_config": {"max_input_power": 30.0},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            raw = json.dumps(current_1_1, ensure_ascii=False, indent=2).encode("utf-8")
+            path.write_bytes(raw)
+
+            class _Port:
+                def __init__(self):
+                    self.saved = []
+
+                def load(self):
+                    return json.loads(path.read_text(encoding="utf-8"))
+
+                def save(self, config):
+                    self.saved.append(config)
+                    path.write_text(
+                        json.dumps(config, ensure_ascii=False), encoding="utf-8"
+                    )
+
+            port = _Port()
+            coordinator = _coordinator(
+                config=current_1_1,
+                service=SimpleNamespace(configuration=port),
+            )
+            coordinator.configuration_snapshots = MagicMock()
+            author = MagicMock(side_effect=AssertionError("1.1 不得静默重写"))
+
+            with patch.object(
+                coordinator._configuration_editing,
+                "_configuration_author",
+                author,
+            ):
+                self.assertFalse(coordinator.save_configuration())
+                outcome = coordinator.save_named_configuration("确认前不得写入")
+
+            for hint in ("升级", "预览", "确认"):
+                self.assertIn(hint, str(coordinator.last_save_error))
+                self.assertIn(hint, str(outcome.error))
+            author.assert_not_called()
+            self.assertEqual(port.saved, [])
+            coordinator.configuration_snapshots.save.assert_not_called()
+            self.assertEqual(coordinator.config, current_1_1)
+            self.assertEqual(coordinator.config["schema_version"], "1.1")
+            self.assertEqual(path.read_bytes(), raw)
+            self.assertFalse(outcome.configuration_saved)
+            self.assertIsNone(outcome.snapshot)
+
     def test_read_only_document_is_not_rewritten_from_page_widgets(self):
         """只读文档也不接受页面读数：保存前不会先把 1.0 就地合并成新草稿。"""
 
@@ -730,12 +790,12 @@ class CoordinatorConfigSaveTests(unittest.TestCase):
     def test_save_configuration_accepts_a_two_supply_plan(self):
         """步骤 10：多电源上电计划已成为正式 schema，保存写出的 run_mapping 能通过正式校验。"""
         self.coordinator.config = {
-            "schema_version": "1.1",
+            "schema_version": "1.2",
             "test_frequencies": [2.4],
             "signal_source": {
-                "start_power": -10.0,
-                "stop_power": 0.0,
-                "step": 1.0,
+                "power_scan_plans": [
+                    {"start_power": -10.0, "step": 1.0, "stop_power": 0.0}
+                ],
                 "power_reference": "dut_input",
             },
             "compression_point": {"type": "5dB"},

@@ -1480,7 +1480,7 @@ class ConfigurationSnapshotCoordinatorTests(unittest.TestCase):
 
     def _saveable_config(self):
         return {
-            "schema_version": "1.1",
+            "schema_version": "1.2",
             "test_frequencies": [2.4],
             "signal_source": {
                 "power_scan_plans": [
@@ -2350,7 +2350,7 @@ class MockModeTests(unittest.TestCase):
 
     def _saveable_config(self):
         return {
-            "schema_version": "1.1",
+            "schema_version": "1.2",
             "test_frequencies": [2.4],
             "signal_source": {
                 "power_scan_plans": [
@@ -2552,6 +2552,152 @@ class ConfigurationMigrationObserverTests(unittest.TestCase):
         unregister_failing()
         self.assertTrue(coordinator.cancel_configuration_migration())
         self.assertEqual(healthy.call_count, 0)
+
+    def test_save_gate_failure_keeps_old_run_and_port_and_reopens_preview(self):
+        service = self._service()
+        service.configuration.save.return_value = None
+        coordinator = _coordinator(
+            page=_Page(),
+            service=service,
+            configuration_migration_preview=self._preview,
+        )
+        coordinator.load_configuration()
+        self.assertTrue(coordinator.migration_pending)
+        self.assertTrue(coordinator.cancel_configuration_migration())
+        self.assertFalse(coordinator.migration_pending)
+
+        previous_run = _prepared_run()
+        previous_background = _prepared_run()
+        port = _OkPort()
+        coordinator.prepared_run = previous_run
+        coordinator.background_run = previous_background
+        coordinator.instrument_ctrl = port
+        author = MagicMock(side_effect=AssertionError("1.1 不得静默 author"))
+
+        with patch.object(
+            coordinator._configuration_editing,
+            "_configuration_author",
+            author,
+        ), patch.object(
+            coordinator._finalization._run_preparation, "prepare"
+        ) as create:
+            self.assertFalse(coordinator.finalize_configuration())
+
+        create.assert_not_called()
+        author.assert_not_called()
+        service.configuration.save.assert_not_called()
+        self.assertIs(coordinator.prepared_run, previous_run)
+        self.assertIs(coordinator.background_run, previous_background)
+        self.assertIs(coordinator.instrument_ctrl, port)
+        self.assertEqual(port.close_calls, 0)
+        self.assertIsNone(coordinator._pending_run)
+        self.assertTrue(coordinator.migration_pending)
+        self.assertIsNotNone(coordinator.migration_preview)
+        self.assertIn("升级", str(coordinator.last_save_error))
+        self.assertIn("预览", str(coordinator.last_save_error))
+        self.assertIn("确认", str(coordinator.last_save_error))
+        self.assertTrue(
+            any(
+                "版本门禁" in message and "升级预览" in message
+                for _title, message in coordinator.warnings
+            )
+        )
+        self.assertTrue(
+            any(
+                "版本门禁" in message and "升级预览" in message
+                for message in coordinator.messages
+            )
+        )
+
+    def test_freeze_version_gate_after_release_requires_reconnect_and_reopens_preview(self):
+        service = self._service()
+        coordinator = _coordinator(
+            page=_Page(),
+            service=service,
+            configuration_migration_preview=self._preview,
+        )
+        coordinator.load_configuration()
+        self.assertTrue(coordinator.cancel_configuration_migration())
+        self.assertFalse(coordinator.migration_pending)
+
+        previous_run = _prepared_run()
+        previous_background = _prepared_run()
+        port = _OkPort()
+        coordinator.prepared_run = previous_run
+        coordinator.background_run = previous_background
+        coordinator.instrument_ctrl = port
+        coordinator._configuration_editing.save_configuration = MagicMock(
+            return_value=True
+        )
+        version_gate_error = ValueError(
+            "旧版配置不能创建执行上下文: 旧版配置不能创建或继续运行，"
+            "请在配置页核对功率语义并重新保存为 1.2（保存会显式升级配置）；"
+            "当前为 '1.1'"
+        )
+
+        with patch.object(
+            coordinator._finalization._run_preparation,
+            "prepare",
+            side_effect=version_gate_error,
+        ) as create:
+            self.assertFalse(coordinator.finalize_configuration())
+
+        create.assert_called_once()
+        self.assertEqual(port.close_calls, 1)
+        self.assertIsNone(coordinator.instrument_ctrl)
+        self.assertIs(coordinator.prepared_run, previous_run)
+        self.assertIs(coordinator.background_run, previous_background)
+        self.assertIsNone(coordinator._pending_run)
+        self.assertIs(coordinator.state, RunFlowState.RECONNECT_REQUIRED)
+        self.assertTrue(coordinator.migration_pending)
+        self.assertIsNotNone(coordinator.migration_preview)
+        self.assertTrue(
+            any(
+                "版本门禁" in message and "升级预览" in message
+                for message in coordinator.messages
+            )
+        )
+        self.assertTrue(
+            any(
+                "重新保存" in message and "版本门禁" in message
+                for message in coordinator.messages
+            )
+        )
+        self.assertTrue(
+            any(
+                "重新保存" in message and "版本门禁" in message
+                for _title, message in coordinator.warnings
+            )
+        )
+
+    def test_on_configuration_persisted_does_not_author_1_1_and_keeps_pending(self):
+        import presentation.qt.run_finalization as run_finalization_module
+
+        service = self._service()
+        coordinator = _coordinator(
+            service=service,
+            configuration_migration_preview=self._preview,
+        )
+        coordinator.load_configuration()
+        self.assertTrue(coordinator.cancel_configuration_migration())
+        frozen_1_2 = coordinator._author_configuration_document(
+            {"schema_version": "1.1", "test_frequencies": [2.4]}
+        )
+        previous_run = _prepared_run()
+        previous_run.hardware_config = frozen_1_2
+        coordinator.prepared_run = previous_run
+
+        with patch.object(
+            run_finalization_module.ConfigurationAuthoringService,
+            "author_document",
+            wraps=run_finalization_module.ConfigurationAuthoringService.author_document,
+        ) as author:
+            coordinator._finalization.on_configuration_persisted()
+
+        self.assertTrue(coordinator._saved_configuration_pending)
+        self.assertEqual(author.call_count, 1)
+        authored_document = author.call_args.args[0]
+        self.assertEqual(authored_document.values["schema_version"], "1.2")
 
     def test_direct_construction_without_migration_dependencies_keeps_existing_behavior(self):
         coordinator = _coordinator(service=self._service())

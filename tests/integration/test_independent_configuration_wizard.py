@@ -3386,6 +3386,37 @@ class _MigrationWizardHarness(unittest.TestCase):
         field.setProperty("text", "12.5")
         self.app.processEvents()
 
+    def _assert_finalization_after_migration_creates_run(self, coordinator):
+        page = coordinator._configuration_editing.test_config_page
+        if "driver_gain" in page.input_errors():
+            # 迁移夹具启用了驱动模式但未填写增益；运行前按界面要求补全该可编辑输入。
+            page.driver_gain.setText("20.0")
+            page.changed.emit()
+        port = _ConnectedPort()
+        coordinator._instrument_worker_factory = lambda run: InstrumentWorker(
+            run,
+            connect_factory=lambda _run: port,
+            sleep_fn=lambda _seconds: None,
+        )
+        self.assertTrue(
+            coordinator.finalize_configuration(self.wizard.connection.bind),
+            (
+                self.wizard.message,
+                getattr(coordinator, "state", None),
+                coordinator._configuration_editing.last_save_error,
+            ),
+        )
+        worker = coordinator.instrument_worker
+        self.assertIsNotNone(worker)
+        self.assertTrue(worker.wait(5000))
+        self.app.processEvents()
+        run = coordinator.prepared_run
+        self.assertIsNotNone(run)
+        self.assertIs(run, worker.prepared_run)
+        self.assertIs(coordinator.instrument_ctrl, port)
+        self.assertEqual(coordinator.config["schema_version"], "1.2")
+        self.assertFalse(coordinator.migration_pending)
+
     def _post_write_partial_result(self):
         issue = ConfigurationMigrationIssue(
             code="configuration.migration.post_write_validation",
@@ -3470,6 +3501,54 @@ class RootConfigurationMigrationWizardTests(_MigrationWizardHarness):
             events = json.loads(audit_path.read_text(encoding="utf-8"))["events"]
             self.assertEqual(len(events), 1)
             self.assertEqual(events[0]["source"], "root_config")
+
+    def test_cancelled_root_preview_reopens_on_save_gate_failure_without_writing(self):
+        legacy = self._legacy_document()
+        self._build(root_document=legacy)
+        wizard = self.wizard
+        coordinator = wizard.coordinator
+        adapter = coordinator.gui_data_service.configuration
+        raw = self.paths.config_file.read_bytes()
+        with patch.object(adapter, "save", wraps=adapter.save) as save_spy:
+            coordinator.load_configuration()
+            self.app.processEvents()
+            self.assertTrue(coordinator.migration_pending)
+            self.click("migrationCancelButton")
+            self.assertFalse(coordinator.migration_pending)
+            self.assertFalse(wizard.migrationPending)
+            self.assertFalse(
+                quick_control(self.window, "migrationEntryButton").isEnabled()
+            )
+
+            self.assertFalse(coordinator.save_configuration())
+            self.app.processEvents()
+
+            for hint in ("升级", "预览", "确认"):
+                self.assertIn(hint, str(coordinator.last_save_error))
+            self.assertTrue(coordinator.migration_pending)
+            self.assertTrue(wizard.migrationPending)
+            self.assertTrue(
+                quick_control(self.window, "migrationEntryButton").isEnabled()
+            )
+            self.assertTrue(self.migration_dialog().property("visible"))
+            save_spy.assert_not_called()
+            self.assertEqual(self.paths.config_file.read_bytes(), raw)
+            self.assertEqual(coordinator.config["schema_version"], "1.1")
+
+    def test_root_confirm_upgrade_then_run_creation_succeeds(self):
+        self._build(root_document=self._legacy_document())
+        wizard = self.wizard
+        coordinator = wizard.coordinator
+        coordinator.load_configuration()
+        self.app.processEvents()
+        self._fill_migration_inputs()
+        self.click("migrationConfirmButton")
+
+        self.assertFalse(coordinator.migration_pending)
+        self.assertFalse(wizard.migrationPending)
+        self.assertEqual(coordinator.config["schema_version"], "1.2")
+
+        self._assert_finalization_after_migration_creates_run(coordinator)
 
     def test_window_migration_observer_unregisters_on_replacement_and_destroy(self):
         self._build(root_document=self._legacy_document())
@@ -3678,6 +3757,8 @@ class SnapshotConfigurationMigrationWizardTests(_MigrationWizardHarness):
         self.assertTrue(archive_root.is_dir())
         archived = list(archive_root.glob("旧版快照_*/*.json"))
         self.assertTrue(any(path.read_bytes() == raw for path in archived))
+
+        self._assert_finalization_after_migration_creates_run(coordinator)
 
     def test_post_write_validation_partial_success_shows_issue_outside_dialog(self):
         self._build()

@@ -15,7 +15,9 @@ from application.errors import (
     DeviceConnectionError,
     MeasurementError,
     PowerCommunicationError,
+    ProtocolError,
     SpectrumAnalyzerCommunicationError,
+    mark_recorder_failure,
 )
 from application.ports.cancellation import CancellationToken, MeasurementCancelled
 from application.measurements.amplifier_recovery import (
@@ -466,6 +468,200 @@ class ShutdownRecoveryTests(unittest.TestCase):
         error = CleanupError("关断失败", [CleanupError("内层失败", [nested])])
         self.assertIs(power_communication_fault(error), nested)
         self.assertIsNone(power_communication_fault(CleanupError("关断失败")))
+
+
+class RecorderFailureRetryBoundaryTests(unittest.TestCase):
+    @staticmethod
+    def _marked(error):
+        mark_recorder_failure(error)
+        return error
+
+    def test_marked_recorder_failure_exits_power_recovery_without_retry(self):
+        for failure_factory in (
+            lambda: RuntimeError("recorder failed after write"),
+            lambda: ValueError("recorder decode failed"),
+            lambda: OSError("recorder local os failure"),
+            lambda: ProtocolError("recorder protocol failure"),
+        ):
+            failure = self._marked(failure_factory())
+            with self.subTest(error_type=type(failure).__name__):
+                instrument = _RecoveryInstrument()
+                instrument.power_error = failure
+                instrument.power_failures = 1
+                coordinator, events, waits = _coordinator(instrument)
+
+                with self.assertRaises(type(failure)) as raised:
+                    coordinator.recover_power(
+                        PowerCommunicationError(DRAIN, TimeoutError("断线")), FREQUENCY
+                    )
+
+                self.assertIs(raised.exception, failure)
+                self.assertEqual(instrument.power_attempts, 1)
+                self.assertEqual(waits, [])
+                self.assertEqual(
+                    [phase for _, phase, _ in events.phases()],
+                    ["reconnecting", "scanning"],
+                )
+
+    def test_marked_recorder_failure_exits_spectrum_recovery_without_retry(self):
+        for failure_factory in (
+            lambda: RuntimeError("recorder failed after write"),
+            lambda: ValueError("recorder decode failed"),
+            lambda: OSError("recorder local os failure"),
+            lambda: ProtocolError("recorder protocol failure"),
+        ):
+            failure = self._marked(failure_factory())
+
+            class _OnceFailingSpectrum(_RecoveryInstrument):
+                def __init__(self, error):
+                    super().__init__()
+                    self._error = error
+                    self._failed = False
+
+                def recover_spectrum_analyzer(self, *, check_cancelled):
+                    self.spectrum_attempts += 1
+                    self.actions.append("recover_spectrum")
+                    if not self._failed:
+                        self._failed = True
+                        raise self._error
+                    check_cancelled()
+
+            with self.subTest(error_type=type(failure).__name__):
+                instrument = _OnceFailingSpectrum(failure)
+                coordinator, _, waits = _coordinator(instrument)
+
+                with self.assertRaises(type(failure)) as raised:
+                    coordinator.recover_spectrum(
+                        SpectrumAnalyzerCommunicationError("频谱仪：SCPI 通信失败"),
+                        FREQUENCY,
+                    )
+
+                self.assertIs(raised.exception, failure)
+                self.assertEqual(instrument.spectrum_attempts, 1)
+                self.assertEqual(waits, [])
+                self.assertNotIn("verify_bias", instrument.actions)
+
+    def test_marked_recorder_failure_during_bias_verification_exits_spectrum_recovery(self):
+        failure = self._marked(RuntimeError("recorder failed after bias write"))
+        instrument = _RecoveryInstrument()
+        state = {"failed": False}
+
+        def verify_active_bias(*, check_cancelled):
+            instrument.actions.append("verify_bias")
+            check_cancelled()
+            if not state["failed"]:
+                state["failed"] = True
+                raise failure
+
+        instrument.verify_active_bias = verify_active_bias
+        coordinator, _, waits = _coordinator(instrument)
+
+        with self.assertRaises(RuntimeError) as raised:
+            coordinator.recover_spectrum(
+                SpectrumAnalyzerCommunicationError("频谱仪：SCPI 通信失败"), FREQUENCY
+            )
+
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(instrument.spectrum_attempts, 1)
+        self.assertEqual(instrument.actions.count("recover_spectrum"), 1)
+        self.assertEqual(instrument.actions.count("verify_bias"), 1)
+        self.assertEqual(waits, [])
+
+    def test_marked_recorder_failure_preserves_primary_context_and_cleanup_failures(self):
+        failure = self._marked(RuntimeError("recorder failed after write"))
+
+        class _OnceFailingSpectrum(_RecoveryInstrument):
+            def __init__(self, error):
+                super().__init__()
+                self._error = error
+
+            def recover_spectrum_analyzer(self, *, check_cancelled):
+                self.spectrum_attempts += 1
+                self.actions.append("recover_spectrum")
+                check_cancelled()
+                if self.spectrum_attempts == 1:
+                    raise self._error
+
+        instrument = _OnceFailingSpectrum(failure)
+        coordinator, _, waits = _coordinator(instrument)
+        primary = SpectrumAnalyzerCommunicationError("频谱仪：SCPI 通信失败")
+        local_failure = RuntimeError("local rf close failed")
+        primary.cleanup_failures = (("扫频后的 RF 关闭", local_failure),)
+        sweep_attempts = {"count": 0}
+
+        def sweep():
+            sweep_attempts["count"] += 1
+            if sweep_attempts["count"] == 1:
+                raise primary
+            return "unreachable"
+
+        with self.assertRaises(RuntimeError) as raised:
+            coordinator.sweep_with_recovery(sweep, frequency=FREQUENCY)
+
+        self.assertIs(raised.exception, failure)
+        self.assertIs(raised.exception.__context__, primary)
+        self.assertEqual(
+            [(action, item) for action, item in raised.exception.cleanup_failures],
+            [("扫频后的 RF 关闭", local_failure)],
+        )
+        self.assertEqual(
+            [(action, item) for action, item in coordinator.cleanup_failures],
+            [("扫频后的 RF 关闭", local_failure)],
+        )
+        self.assertEqual(waits, [])
+        self.assertEqual(sweep_attempts["count"], 1)
+
+    def test_unmarked_retriable_error_still_retries_spectrum_recovery(self):
+        failure = RuntimeError("real transient recovery failure")
+
+        class _OnceFailingSpectrum(_RecoveryInstrument):
+            def __init__(self, error):
+                super().__init__()
+                self._error = error
+
+            def recover_spectrum_analyzer(self, *, check_cancelled):
+                self.spectrum_attempts += 1
+                self.actions.append("recover_spectrum")
+                check_cancelled()
+                if self.spectrum_attempts == 1:
+                    raise self._error
+
+        instrument = _OnceFailingSpectrum(failure)
+        coordinator, _, waits = _coordinator(instrument)
+
+        coordinator.recover_spectrum(
+            SpectrumAnalyzerCommunicationError("频谱仪：SCPI 通信失败"), FREQUENCY
+        )
+
+        self.assertEqual(instrument.spectrum_attempts, 2)
+        self.assertEqual(waits, [RECONNECT_RETRY_DELAYS_S[0]])
+        self.assertIn("verify_bias", instrument.actions)
+
+    def test_cancellation_during_recovery_keeps_existing_stopping_semantics(self):
+        token = CancellationToken()
+
+        class _CancelledRecovery(_RecoveryInstrument):
+            def recover_power_supply(self, supply_id, *, report, check_cancelled, verify_bias):
+                self.power_attempts += 1
+                self.actions.append(("recover_power", verify_bias))
+                token.request_stop()
+                check_cancelled()
+
+        instrument = _CancelledRecovery()
+        events = _Sink()
+        coordinator, _, waits = _coordinator(instrument, token=token, events=events)
+
+        with self.assertRaises(MeasurementCancelled):
+            coordinator.recover_power(
+                PowerCommunicationError(DRAIN, TimeoutError("断线")), FREQUENCY
+            )
+
+        self.assertEqual(instrument.power_attempts, 1)
+        self.assertEqual(waits, [])
+        self.assertIn(
+            ("power_supply", "stopping"),
+            [(kind, phase) for kind, phase, _ in events.phases()],
+        )
 
 
 if __name__ == "__main__":

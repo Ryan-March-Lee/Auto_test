@@ -31,6 +31,7 @@ from application.errors import (
     PowerCommunicationError,
     ProtocolError,
     SpectrumAnalyzerCommunicationError,
+    is_recorder_failure,
 )
 from application.measurements.cleanup import extend_cleanup_failures
 from application.ports.cancellation import MeasurementCancelled
@@ -230,6 +231,8 @@ class AmplifierRecoveryCoordinator:
                 self._event(error.supply_id, "failed", message)
                 raise MeasurementError(message) from error
             except _RETRIABLE_RECOVERY_ERRORS as recovery_error:
+                if is_recorder_failure(recovery_error):
+                    raise
                 attempt += 1
                 self._wait_for_retry(
                     attempt, recovery_error, supply_id=error.supply_id,
@@ -278,6 +281,8 @@ class AmplifierRecoveryCoordinator:
                 report("failed", message, attempt=attempt + 1)
                 raise MeasurementError(message) from recovery_error
             except _RETRIABLE_RECOVERY_ERRORS as recovery_error:
+                if is_recorder_failure(recovery_error):
+                    raise
                 attempt += 1
                 self._wait_for_retry(
                     attempt, recovery_error, supply_id="",
@@ -303,6 +308,8 @@ class AmplifierRecoveryCoordinator:
                 report("failed", message, attempt=attempt + 1)
                 raise MeasurementError(message) from recovery_error
             except _RETRIABLE_RECOVERY_ERRORS as recovery_error:
+                if is_recorder_failure(recovery_error):
+                    raise
                 attempt += 1
                 self._wait_for_retry(
                     attempt, recovery_error, supply_id="",

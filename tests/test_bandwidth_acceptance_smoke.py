@@ -4,14 +4,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from pyvisa import constants, errors
+
 from hardware.bandwidth_acceptance_smoke import execute_and_write_bandwidth_report
 from hardware.read_only_smoke import SmokeExecutionError
+from instrument.transport import ScpiTransportError
 
 
 class _SpectrumAnalyzerResource:
     def __init__(self, *, identity="Ceyear Technologies,4082F,QZNI000866,1.12.04",
                  clamp_rbw=False, fail_restore=False, fail_restore_read=False,
-                 fail_bandwidth_read=False, fail_fixed_apply=False):
+                 bandwidth_read_error=None, fail_fixed_apply=False):
         self.timeout = None
         self.identity = identity
         self.center_hz = 1.9e9
@@ -23,7 +26,7 @@ class _SpectrumAnalyzerResource:
         self.clamp_rbw = clamp_rbw
         self.fail_restore = fail_restore
         self.fail_restore_read = fail_restore_read
-        self.fail_bandwidth_read = fail_bandwidth_read
+        self.bandwidth_read_error = bandwidth_read_error
         self.fail_fixed_apply_on = (
             1 if fail_fixed_apply is True else int(fail_fixed_apply) if fail_fixed_apply else None
         )
@@ -73,8 +76,8 @@ class _SpectrumAnalyzerResource:
             "BAND:RES:AUTO?": "1" if self.rbw_auto else "0",
             "BAND:VID:AUTO?": "1" if self.vbw_auto else "0",
         }
-        if self.fail_bandwidth_read and command == "BAND:VID?":
-            raise RuntimeError("simulated bandwidth readback failure")
+        if self.bandwidth_read_error is not None and command == "BAND:VID?":
+            raise self.bandwidth_read_error
         if command not in responses:
             raise AssertionError(f"Unexpected SCPI query: {command}")
         return responses[command]
@@ -164,14 +167,29 @@ class BandwidthAcceptanceSmokeTests(unittest.TestCase):
         self.assertEqual(result["restored_geometry"], result["original_geometry"])
         self.assertTrue(resource.closed)
 
-    def test_bandwidth_read_error_fails_acceptance(self):
-        resource = _SpectrumAnalyzerResource(fail_bandwidth_read=True)
+    def test_explicit_visa_bandwidth_read_error_fails_acceptance(self):
+        visa_error = errors.VisaIOError(constants.StatusCode.error_io)
+        resource = _SpectrumAnalyzerResource(bandwidth_read_error=visa_error)
         with self.assertRaises(SmokeExecutionError) as raised:
             self._run(resource)
 
         self.assertIn("BAND:VID?", str(raised.exception))
         self.assertIn("ScpiTransportError", raised.exception.report["error"])
         self.assertIn("BAND:VID?", raised.exception.report["error"])
+        self.assertIsInstance(raised.exception.__cause__, ScpiTransportError)
+        self.assertIs(raised.exception.__cause__.original_error, visa_error)
+        self.assertTrue(resource.closed)
+
+    def test_unknown_bandwidth_read_error_keeps_original_type(self):
+        failure = RuntimeError("simulated bandwidth readback failure timeout")
+        resource = _SpectrumAnalyzerResource(bandwidth_read_error=failure)
+        with self.assertRaises(SmokeExecutionError) as raised:
+            self._run(resource)
+
+        self.assertIn("RuntimeError: simulated bandwidth readback failure", raised.exception.report["error"])
+        self.assertNotIn("ScpiTransportError", raised.exception.report["error"])
+        self.assertNotIn("ScpiTransportTimeoutError", raised.exception.report["error"])
+        self.assertIs(raised.exception.__cause__, failure)
         self.assertTrue(resource.closed)
 
     def test_geometry_restore_error_fails_even_if_bandwidth_is_valid(self):

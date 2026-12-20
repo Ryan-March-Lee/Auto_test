@@ -18,6 +18,8 @@ from instrument.measurement_factory import create_measurement_port, _VisaSession
 from instrument.power_control import PowerGroupPlan
 from instrument.ports import PowerSupplyPort
 from instrument.simulation import SimulatedSignalGenerator, SimulatedSpectrumAnalyzer, SimulatedPowerSupply
+from instrument.transport import ScpiTransportTimeoutError
+from instrument.transport.visa_transport import is_visa_transfer_failure
 from tests.support.spectrum_bandwidth import BANDWIDTH_OPERATIONS, SPECTRUM_IDENTITY, BandwidthState
 
 
@@ -233,6 +235,230 @@ class MeasurementFactoryTests(unittest.TestCase):
         self.assertEqual(port.measure_power_with_average(), -30.0)
         self.assertEqual(port.close_all(close_rf=True), [])
         self.assertTrue(all(resource.closed for resource in manager.resources))
+
+    def test_spectrum_raw_programming_failure_after_off_restores_without_reconnect(self):
+        manager = _FakeResourceManager()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(
+                _hardware_config(), mode="hardware",
+                recovery_scanner_factory=_unused_recovery_scanner_factory,
+            )
+        self.addCleanup(port.close_all, close_rf=True)
+        port.set_frequency(2.3)
+        port.set_span(0.3)
+        resource = manager.resources[1]
+        state = {"continuous": True, "writes": [], "queries": []}
+        failure = RuntimeError("local timeout parsing response")
+        original_write = resource.write
+        original_query = resource.query
+
+        def write(command):
+            original_write(command)
+            state["writes"].append(command)
+            if command == "INIT:CONT OFF":
+                state["continuous"] = False
+            elif command == "INIT:CONT ON":
+                state["continuous"] = True
+
+        def query(command):
+            state["queries"].append(command)
+            if command == "INIT:CONT?":
+                resource.commands.append(("query", command))
+                return "1" if state["continuous"] else "0"
+            if command == "CALC:MARK1:Y?" and not state["continuous"]:
+                resource.commands.append(("query", command))
+                raise failure
+            return original_query(command)
+
+        resource.write = write
+        resource.query = query
+
+        with self.assertRaises(RuntimeError) as raised:
+            port.measure_power_with_average()
+
+        self.assertIs(raised.exception, failure)
+        self.assertNotIsInstance(raised.exception, SpectrumAnalyzerCommunicationError)
+        self.assertEqual(manager.opened_addresses, ["SG", "SA", "PS"])
+        self.assertTrue(state["continuous"])
+        self.assertEqual(state["writes"].count("INIT:IMM"), 1)
+        self.assertEqual(state["writes"][-1], "INIT:CONT ON")
+        on_index = max(
+            index for index, item in enumerate(resource.commands)
+            if item == ("write", "INIT:CONT ON")
+        )
+        self.assertIn(("query", "INIT:CONT?"), resource.commands[on_index + 1:])
+
+    def test_spectrum_wrapper_carries_restore_note_in_message_without_duplicating_notes(self):
+        manager = _FakeResourceManager()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(
+                _hardware_config(), mode="hardware",
+                recovery_scanner_factory=_unused_recovery_scanner_factory,
+            )
+        self.addCleanup(port.close_all, close_rf=True)
+        port.set_frequency(2.3)
+        port.set_span(0.3)
+        resource = manager.resources[1]
+        opened_before = list(manager.opened_addresses)
+        original_write = resource.write
+        original_query = resource.query
+        state = {"continuous": True}
+        visa_error = errors.VisaIOError(constants.StatusCode.error_timeout)
+        restore_failure = RuntimeError("restore failed after measurement fault")
+
+        def write(command):
+            if command == "INIT:CONT OFF":
+                state["continuous"] = False
+                original_write(command)
+                return
+            if command == "INIT:CONT ON":
+                resource.commands.append(("write", command))
+                raise restore_failure
+            original_write(command)
+
+        def query(command):
+            if command == "INIT:CONT?":
+                resource.commands.append(("query", command))
+                return "1" if state["continuous"] else "0"
+            if command == "CALC:MARK1:Y?" and not state["continuous"]:
+                resource.commands.append(("query", command))
+                raise visa_error
+            return original_query(command)
+
+        resource.write = write
+        resource.query = query
+
+        with self.assertRaises(SpectrumAnalyzerCommunicationError) as raised:
+            port.measure_power_with_average()
+
+        wrapped = raised.exception
+        self.assertEqual(manager.opened_addresses, opened_before)
+        self.assertIn("扫描模式恢复失败", str(wrapped))
+        self.assertIn(str(restore_failure), str(wrapped))
+        self.assertEqual(getattr(wrapped, "__notes__", ()), ())
+        cause = wrapped.__cause__
+        self.assertIsInstance(cause, ScpiTransportTimeoutError)
+        self.assertIs(cause.original_error, visa_error)
+        self.assertIs(getattr(cause, "sweep_restore_error", None), restore_failure)
+        cause_notes = "\n".join(getattr(cause, "__notes__", ()))
+        self.assertIn("扫描模式恢复失败", cause_notes)
+        self.assertIn(str(restore_failure), cause_notes)
+
+    def test_spectrum_write_recorder_failure_does_not_reconnect_or_retry(self):
+        recorder_calls = []
+        armed = {"value": False}
+        recorder_error = RuntimeError("recorder local timeout after write")
+
+        def recorder(operation, command, *rest):
+            recorder_calls.append((operation, command, *rest))
+            if armed["value"] and operation == "write" and command == "FREQ:CENT 2.3e+09":
+                raise recorder_error
+
+        manager = _FakeResourceManager()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(
+                _hardware_config(), mode="hardware",
+                recovery_scanner_factory=_unused_recovery_scanner_factory,
+                recorder=recorder,
+            )
+        self.addCleanup(port.close_all, close_rf=True)
+        resource = manager.resources[1]
+        opened_before = list(manager.opened_addresses)
+        armed["value"] = True
+
+        with self.assertRaises(RuntimeError) as raised:
+            port.set_center_frequency(2.3)
+
+        self.assertIs(raised.exception, recorder_error)
+        self.assertNotIsInstance(raised.exception, SpectrumAnalyzerCommunicationError)
+        self.assertEqual(manager.opened_addresses, opened_before)
+        self.assertEqual(
+            [item for item in resource.commands if item == ("write", "FREQ:CENT 2.3e+09")],
+            [("write", "FREQ:CENT 2.3e+09")],
+        )
+        self.assertEqual(
+            [call for call in recorder_calls if call[:2] == ("write", "FREQ:CENT 2.3e+09")],
+            [("write", "FREQ:CENT 2.3e+09")],
+        )
+
+    def test_spectrum_recorder_transport_error_does_not_trigger_link_recovery(self):
+        recorder_calls = []
+        armed = {"value": False}
+        recorder_error = ScpiTransportTimeoutError(
+            "recorder timeout after successful write", operation="write", command="FREQ:CENT 2.3e+09"
+        )
+
+        def recorder(operation, command, *rest):
+            recorder_calls.append((operation, command, *rest))
+            if armed["value"] and operation == "write" and command == "FREQ:CENT 2.3e+09":
+                raise recorder_error
+
+        manager = _FakeResourceManager()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(
+                _hardware_config(), mode="hardware",
+                recovery_scanner_factory=_unused_recovery_scanner_factory,
+                recorder=recorder,
+            )
+        self.addCleanup(port.close_all, close_rf=True)
+        resource = manager.resources[1]
+        opened_before = list(manager.opened_addresses)
+        armed["value"] = True
+
+        with self.assertRaises(ScpiTransportTimeoutError) as raised:
+            port.set_center_frequency(2.3)
+
+        self.assertIs(raised.exception, recorder_error)
+        self.assertNotIsInstance(raised.exception, SpectrumAnalyzerCommunicationError)
+        self.assertFalse(is_visa_transfer_failure(raised.exception))
+        self.assertEqual(manager.opened_addresses, opened_before)
+        self.assertEqual(
+            [item for item in resource.commands if item == ("write", "FREQ:CENT 2.3e+09")],
+            [("write", "FREQ:CENT 2.3e+09")],
+        )
+        self.assertEqual(
+            [call for call in recorder_calls if call[:2] == ("write", "FREQ:CENT 2.3e+09")],
+            [("write", "FREQ:CENT 2.3e+09")],
+        )
+
+    def test_spectrum_recovery_recorder_error_is_not_retried_or_adopted(self):
+        armed = {"value": False}
+        recorder_error = ScpiTransportTimeoutError(
+            "recovery recorder timeout", operation="query", command="*IDN?"
+        )
+        recorder_calls = []
+
+        def recorder(operation, command, *rest):
+            recorder_calls.append((operation, command, *rest))
+            if armed["value"] and operation == "query" and command == "*IDN?":
+                raise recorder_error
+
+        manager = _FakeResourceManager()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(
+                _hardware_config(), mode="hardware",
+                recovery_scanner_factory=_unused_recovery_scanner_factory,
+                recorder=recorder,
+            )
+        self.addCleanup(port.close_all, close_rf=True)
+        old = manager.resources[1]
+        recorder_calls.clear()
+        armed["value"] = True
+
+        with self.assertRaises(ScpiTransportTimeoutError) as raised:
+            port.recover_spectrum_analyzer(check_cancelled=lambda: None)
+
+        self.assertIs(raised.exception, recorder_error)
+        self.assertFalse(is_visa_transfer_failure(raised.exception))
+        self.assertEqual(manager.opened_addresses, ["SG", "SA", "PS", "SA"])
+        replacement = manager.resources[-1]
+        self.assertTrue(replacement.closed)
+        self.assertFalse(old.closed)
+        self.assertIs(port.session.spectrum_analyzer.transport.resource, old)
+        self.assertEqual(len(manager.resources), 4)
+        self.assertEqual(
+            len([call for call in recorder_calls if call[:2] == ("query", "*IDN?")]), 1
+        )
 
     def test_spectrum_recovery_rejects_a_different_serial_before_writing(self):
         manager = _FakeResourceManager()

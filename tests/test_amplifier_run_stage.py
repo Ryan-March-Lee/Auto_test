@@ -22,7 +22,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from pyvisa import constants, errors
+
 from application.ports.cancellation import CancellationToken, MeasurementCancelled
+from application.errors import MeasurementError
 from app.gui_runtime import (
     build_external_stage_result_adoption,
     create_amplifier_measurement,
@@ -71,6 +74,8 @@ from infrastructure.filesystem.paths import PathService
 from application.configuration_authoring import author_official_configuration
 from tests.contract_doubles import MappingInputReader, amplifier_inputs
 from tests.fakes import safety_cleanup_for
+from instrument.measurement_factory import create_measurement_port
+from tests.support.spectrum_bandwidth import SPECTRUM_IDENTITY, BandwidthState
 
 
 RUN_ID = "20261022T153000Z_a1b2c3d4"
@@ -1116,6 +1121,459 @@ class AmplifierRunStageTests(unittest.TestCase):
         self.assertTrue(manifest.outputs == ())
         # 运行随阶段失败同步收敛为 failed，不会长期停留在 running。
         self.assertEqual(manifest.status, RunStatus.FAILED)
+
+    def test_stage_failure_does_not_append_suppressed_unrelated_context_notes(self):
+        self._create_run()
+        self._complete_cable_loss()
+        unrelated = ValueError("unrelated staged context")
+        unrelated.add_note("unrelated suppressed context note")
+        failure = RuntimeError("measurement failed")
+
+        class _ContextFailureInstrument(_Instrument):
+            def measure_power_with_average(self):
+                failure.__context__ = unrelated
+                failure.__suppress_context__ = True
+                raise failure
+
+        use_case = AmplifierMeasurementUseCase(
+            self._request(instrument=_ContextFailureInstrument()),
+            sleep_fn=lambda _: None,
+        )
+
+        with self.assertRaises(RuntimeError) as raised:
+            use_case.measure_all_frequencies()
+
+        self.assertIs(raised.exception, failure)
+        stage = self.repository.load_manifest(RUN_ID).stage(STAGE_AMPLIFIER)
+        self.assertEqual(stage.status, StageStatus.FAILED)
+        self.assertIn("measurement failed", stage.error)
+        self.assertNotIn("unrelated suppressed context note", stage.error)
+        self.assertNotIn("unrelated staged context", stage.error)
+
+    def test_real_entry_recorder_failure_during_recovery_does_not_retry_or_resend_write(self):
+        class _Resource:
+            def __init__(self, address, *, identity=None):
+                self.address = address
+                self.timeout = None
+                self.closed = False
+                self.commands = []
+                self.identity = identity
+                self.bandwidth = BandwidthState()
+                self.continuous = True
+                self.rf_on = False
+                self.center_hz = 1.9e9
+                self.primary_visa_fault = None
+
+            def write(self, command):
+                self.commands.append(("write", command))
+                if self.address == "SA":
+                    if command == "INIT:CONT OFF":
+                        self.continuous = False
+                    elif command == "INIT:CONT ON":
+                        self.continuous = True
+                    elif command.startswith("FREQ:CENT "):
+                        self.center_hz = float(command.split(" ", 1)[1])
+                    self.bandwidth.write(command)
+                elif self.address == "SG":
+                    if command == "OUTP:STAT ON":
+                        self.rf_on = True
+                    elif command == "OUTP:STAT OFF":
+                        self.rf_on = False
+
+            def query(self, command):
+                self.commands.append(("query", command))
+                if self.address == "SA":
+                    if command == "*IDN?":
+                        return self.identity
+                    if command == "INIT:CONT?":
+                        return "1" if self.continuous else "0"
+                    if command == "CALC:MARK1:Y?":
+                        if not self.continuous and self.primary_visa_fault is not None:
+                            raise self.primary_visa_fault
+                        return "-30.0"
+                    bandwidth = self.bandwidth.query(command)
+                    if bandwidth is not None:
+                        return bandwidth
+                    return {
+                        "*OPC?": "1",
+                        "CALC:MARK1:TRAC?": "1",
+                        "TRAC1:TYPE?": "WRIT",
+                        "TRAC1:UPD?": "1",
+                        "SWE:POIN?": "1001",
+                        "SYST:ERR?": '+0,"No Error"',
+                        "CALC:MARK1:X?": repr(self.center_hz),
+                    }.get(command, "-30.0")
+                if self.address == "SG":
+                    if command == "*IDN?":
+                        return "TEST,SG,1,1"
+                    if command == "OUTP:STAT?":
+                        return "ON" if self.rf_on else "OFF"
+                    return "OK"
+                if self.address == "PS":
+                    if command == "*IDN?":
+                        return "RIGOL TECHNOLOGIES,DP832A,TEST,1.0"
+                    if command.startswith("OUTP?"):
+                        return "OFF"
+                    if command.startswith((":OUTP:OVP:QUES? ", ":OUTP:OCP:QUES? ")):
+                        return "NO"
+                    if command.startswith((":OUTP:OVP? ", ":OUTP:OCP? ")):
+                        return "OFF"
+                    if command == ":MEASure:VOLTage? CH2":
+                        return "28.0"
+                    if command == ":MEASure:CURRent? CH2":
+                        return "1.0"
+                    if command == ":MEASure:VOLTage? CH1":
+                        return "2.8"
+                    if command == ":MEASure:CURRent? CH1":
+                        return "0.1"
+                    return "0"
+                return "OK"
+
+            def close(self):
+                self.closed = True
+
+        class _Manager:
+            def __init__(self):
+                self.opened_addresses = []
+                self.resources = []
+                self.closed = False
+                self.sa_opens = 0
+                self.on_sa_reopen = None
+
+            def open_resource(self, address, *, open_timeout=None):
+                self.opened_addresses.append(address)
+                if address == "SA":
+                    self.sa_opens += 1
+                    if self.sa_opens > 1 and self.on_sa_reopen is not None:
+                        self.on_sa_reopen()
+                resource = _Resource(
+                    address, identity=SPECTRUM_IDENTITY if address == "SA" else None
+                )
+                self.resources.append(resource)
+                return resource
+
+            def close(self):
+                self.closed = True
+
+        def _unused_scanner():
+            raise AssertionError("恢复不应进入地址扫描")
+
+        hardware_config = {
+            "instruments": {
+                "signal_generator": {"address": "SG", "enabled": True},
+                "spectrum_analyzer": {"address": "SA", "enabled": True},
+                "power_supplies": {
+                    "PS1": {
+                        "address": "PS",
+                        "enabled": True,
+                        "channels": {
+                            "CH1": {
+                                "role": "gate",
+                                "voltage": {"value": 2.8, "protection": 0.0, "protection_enabled": False},
+                                "current": {"value": 0.1, "protection": 0.0, "protection_enabled": False},
+                            },
+                            "CH2": {
+                                "role": "drain",
+                                "voltage": {"value": 28.0, "protection": 0.0, "protection_enabled": False},
+                                "current": {"value": 2.0, "protection": 0.0, "protection_enabled": False},
+                            },
+                        },
+                    }
+                },
+            },
+            "power_supply_assignment": {
+                "dut_amplifier": {
+                    "power_plan": {
+                        "power_sequence": [
+                            {"supply_id": "PS1", "channel": "CH1"},
+                            {"supply_id": "PS1", "channel": "CH2"},
+                        ],
+                        "inter_channel_delay_s": 0.0,
+                    }
+                },
+                "driver_amplifier": {
+                    "power_plan": {"power_sequence": [], "inter_channel_delay_s": 0.0}
+                },
+            },
+        }
+        recorder_error = RuntimeError("recorder failed after successful bandwidth write")
+        state = {"fail": True, "armed": False, "failures": 0, "calls": [], "armed_calls": []}
+
+        def recorder(operation, command, *rest):
+            call = (operation, command, *rest)
+            state["calls"].append(call)
+            if state["armed"]:
+                state["armed_calls"].append(call)
+            if (
+                state["fail"]
+                and state["armed"]
+                and operation == "write"
+                and command.startswith("BAND:")
+            ):
+                state["fail"] = False
+                state["failures"] += 1
+                raise recorder_error
+
+        manager = _Manager()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(
+                hardware_config,
+                mode="hardware",
+                recovery_scanner_factory=_unused_scanner,
+                recorder=recorder,
+            )
+        self.addCleanup(port.close_all, close_rf=True)
+        manager.on_sa_reopen = lambda: state.__setitem__("armed", True)
+        signal, spectrum = manager.resources[0], manager.resources[1]
+        spectrum.primary_visa_fault = errors.VisaIOError(constants.StatusCode.error_timeout)
+
+        layout = self._create_run()
+        self._complete_cable_loss()
+        use_case = AmplifierMeasurementUseCase(
+            self._request(instrument=port), sleep_fn=lambda _: None
+        )
+
+        with self.assertRaises(RuntimeError) as raised:
+            use_case.measure_all_frequencies()
+
+        self.assertIs(raised.exception, recorder_error)
+        self.assertEqual(manager.opened_addresses, ["SG", "SA", "PS", "SA"])
+        self.assertEqual(manager.sa_opens, 2)
+        self.assertEqual(state["failures"], 1)
+        candidate = manager.resources[-1]
+        self.assertTrue(candidate.closed)
+        self.assertIs(port.session.spectrum_analyzer.transport.resource, spectrum)
+        self.assertEqual(
+            candidate.commands.count(("write", "BAND:RES:AUTO OFF")), 1
+        )
+        self.assertEqual(
+            len([
+                call for call in state["armed_calls"]
+                if call[:2] == ("write", "BAND:RES:AUTO OFF")
+            ]),
+            1,
+        )
+        self.assertFalse(signal.rf_on)
+        self.assertEqual(spectrum.commands.count(("write", "INIT:CONT OFF")), 1)
+        self.assertEqual(spectrum.commands.count(("query", "CALC:MARK1:Y?")), 1)
+        self.assertEqual(spectrum.commands.count(("write", "INIT:IMM")), 1)
+        stage = self.repository.load_manifest(RUN_ID).stage(STAGE_AMPLIFIER)
+        self.assertEqual(stage.status, StageStatus.FAILED)
+        self.assertIn("recorder failed after successful bandwidth write", stage.error)
+        self.assertFalse((layout.run_directory / AMPLIFIER_RESULT_PATH).exists())
+
+    def test_real_entry_persists_primary_visa_fault_and_secondary_sweep_restore_failure(self):
+        class _HardwareResource:
+            def __init__(self, address, *, identity=None):
+                self.address = address
+                self.timeout = None
+                self.closed = False
+                self.commands = []
+                self.identity = identity
+                self.bandwidth = BandwidthState()
+                self.continuous = True
+                self.rf_on = False
+                self.center_hz = 1.9e9
+                self.primary_visa_fault = None
+                self.restore_failure = None
+
+            def write(self, command):
+                self.commands.append(("write", command))
+                if self.address == "SA":
+                    if command == "INIT:CONT OFF":
+                        self.continuous = False
+                    elif command == "INIT:CONT ON":
+                        if self.restore_failure is not None:
+                            raise self.restore_failure
+                        self.continuous = True
+                    elif command.startswith("FREQ:CENT "):
+                        self.center_hz = float(command.split(" ", 1)[1])
+                    self.bandwidth.write(command)
+                elif self.address == "SG":
+                    if command == "OUTP:STAT ON":
+                        self.rf_on = True
+                    elif command == "OUTP:STAT OFF":
+                        self.rf_on = False
+
+            def query(self, command):
+                self.commands.append(("query", command))
+                if self.address == "SA":
+                    if command == "*IDN?":
+                        return self.identity
+                    if command == "INIT:CONT?":
+                        return "1" if self.continuous else "0"
+                    if command == "CALC:MARK1:Y?":
+                        if not self.continuous and self.primary_visa_fault is not None:
+                            raise self.primary_visa_fault
+                        return "-30.0"
+                    bandwidth = self.bandwidth.query(command)
+                    if bandwidth is not None:
+                        return bandwidth
+                    return {
+                        "*OPC?": "1",
+                        "CALC:MARK1:TRAC?": "1",
+                        "TRAC1:TYPE?": "WRIT",
+                        "TRAC1:UPD?": "1",
+                        "SWE:POIN?": "1001",
+                        "SYST:ERR?": '+0,"No Error"',
+                        "CALC:MARK1:X?": repr(self.center_hz),
+                    }.get(command, "-30.0")
+                if self.address == "SG":
+                    if command == "*IDN?":
+                        return "TEST,SG,1,1"
+                    if command == "OUTP:STAT?":
+                        return "ON" if self.rf_on else "OFF"
+                    return "OK"
+                if self.address == "PS":
+                    if command == "*IDN?":
+                        return "RIGOL TECHNOLOGIES,DP832A,TEST,1.0"
+                    if command.startswith("OUTP?"):
+                        return "OFF"
+                    if command.startswith((":OUTP:OVP:QUES? ", ":OUTP:OCP:QUES? ")):
+                        return "NO"
+                    if command.startswith((":OUTP:OVP? ", ":OUTP:OCP? ")):
+                        return "OFF"
+                    if command == ":MEASure:VOLTage? CH2":
+                        return "28.0"
+                    if command == ":MEASure:CURRent? CH2":
+                        return "1.0"
+                    if command == ":MEASure:VOLTage? CH1":
+                        return "2.8"
+                    if command == ":MEASure:CURRent? CH1":
+                        return "0.1"
+                    return "0"
+                return "OK"
+
+            def close(self):
+                self.closed = True
+
+        class _RecoveryCandidate:
+            def __init__(self, identity):
+                self.timeout = None
+                self.closed = False
+                self.commands = []
+                self.identity = identity
+
+            def query(self, command):
+                self.commands.append(("query", command))
+                if command == "*IDN?":
+                    return self.identity
+                raise AssertionError(f"身份不匹配前不得执行查询: {command}")
+
+            def write(self, command):
+                self.commands.append(("write", command))
+                raise AssertionError(f"身份不匹配前不得执行写入: {command}")
+
+            def close(self):
+                self.closed = True
+
+        class _Manager:
+            def __init__(self):
+                self.opened_addresses = []
+                self.resources = {}
+                self.candidate = None
+                self.recovery_opens = 0
+                self.closed = False
+
+            def open_resource(self, address, *, open_timeout=None):
+                self.opened_addresses.append(address)
+                if address == "SA" and "SA" in self.resources:
+                    self.recovery_opens += 1
+                    self.candidate = _RecoveryCandidate(
+                        SPECTRUM_IDENTITY.replace(",TEST,", ",OTHER,")
+                    )
+                    return self.candidate
+                resource = _HardwareResource(
+                    address, identity=SPECTRUM_IDENTITY if address == "SA" else None
+                )
+                self.resources[address] = resource
+                return resource
+
+            def close(self):
+                self.closed = True
+
+        def _unused_scanner():
+            raise AssertionError("身份确定性失败不应进入地址扫描")
+
+        hardware_config = {
+            "instruments": {
+                "signal_generator": {"address": "SG", "enabled": True},
+                "spectrum_analyzer": {"address": "SA", "enabled": True},
+                "power_supplies": {
+                    "PS1": {
+                        "address": "PS",
+                        "enabled": True,
+                        "channels": {
+                            "CH1": {
+                                "role": "gate",
+                                "voltage": {"value": 2.8, "protection": 0.0, "protection_enabled": False},
+                                "current": {"value": 0.1, "protection": 0.0, "protection_enabled": False},
+                            },
+                            "CH2": {
+                                "role": "drain",
+                                "voltage": {"value": 28.0, "protection": 0.0, "protection_enabled": False},
+                                "current": {"value": 2.0, "protection": 0.0, "protection_enabled": False},
+                            },
+                        },
+                    }
+                },
+            },
+            "power_supply_assignment": {
+                "dut_amplifier": {
+                    "power_plan": {
+                        "power_sequence": [
+                            {"supply_id": "PS1", "channel": "CH1"},
+                            {"supply_id": "PS1", "channel": "CH2"},
+                        ],
+                        "inter_channel_delay_s": 0.0,
+                    }
+                },
+                "driver_amplifier": {
+                    "power_plan": {"power_sequence": [], "inter_channel_delay_s": 0.0}
+                },
+            },
+        }
+        manager = _Manager()
+        with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
+            port = create_measurement_port(
+                hardware_config, mode="hardware", recovery_scanner_factory=_unused_scanner
+            )
+        self.addCleanup(port.close_all, close_rf=True)
+        spectrum = manager.resources["SA"]
+        signal = manager.resources["SG"]
+        spectrum.primary_visa_fault = errors.VisaIOError(constants.StatusCode.error_timeout)
+        spectrum.restore_failure = RuntimeError("模拟扫描模式恢复失败")
+
+        layout = self._create_run()
+        self._complete_cable_loss()
+        use_case = AmplifierMeasurementUseCase(
+            self._request(instrument=port), sleep_fn=lambda _: None
+        )
+
+        with self.assertRaises(MeasurementError) as raised:
+            use_case.measure_all_frequencies()
+
+        self.assertEqual(manager.opened_addresses, ["SG", "SA", "PS", "SA"])
+        self.assertEqual(manager.recovery_opens, 1)
+        self.assertTrue(manager.candidate.closed)
+        self.assertEqual(manager.candidate.commands, [("query", "*IDN?")])
+        self.assertIn(("query", "OUTP:STAT?"), signal.commands)
+        self.assertEqual(spectrum.commands.count(("write", "INIT:CONT OFF")), 1)
+        self.assertEqual(spectrum.commands.count(("write", "INIT:CONT ON")), 1)
+        self.assertEqual(spectrum.commands.count(("query", "CALC:MARK1:Y?")), 1)
+        self.assertEqual(spectrum.commands.count(("write", "INIT:IMM")), 1)
+
+        manifest = self.repository.load_manifest(RUN_ID)
+        stage = manifest.stage(STAGE_AMPLIFIER)
+        self.assertEqual(stage.status, StageStatus.FAILED)
+        self.assertIn("CALC:MARK1:Y?", stage.error)
+        self.assertIn("扫描模式恢复失败", stage.error)
+        self.assertIn("模拟扫描模式恢复失败", stage.error)
+        self.assertIn("不同设备身份", stage.error)
+        self.assertIn("CALC:MARK1:Y?", str(raised.exception))
+        self.assertIn("扫描模式恢复失败", str(raised.exception))
+        self.assertIn("模拟扫描模式恢复失败", str(raised.exception))
+        self.assertFalse((layout.run_directory / AMPLIFIER_RESULT_PATH).exists())
 
     def test_run_completion_failure_is_surfaced_not_swallowed(self):
         layout = self._create_run()

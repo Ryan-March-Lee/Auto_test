@@ -147,7 +147,10 @@ class PortMeasurementAdapter:
             return action(*args, timeout_s=timeout_s)
         except ScpiTransportError as error:
             if self._reconnect_spectrum is not None and is_visa_transfer_failure(error):
-                raise SpectrumAnalyzerCommunicationError(f"频谱仪：{error}") from error
+                notes = tuple(getattr(error, "__notes__", ()))
+                raise SpectrumAnalyzerCommunicationError(
+                    _message_with_notes(f"频谱仪：{error}", notes)
+                ) from error
             raise
 
     def recover_spectrum_analyzer(self, *, check_cancelled: Callable[[], None]) -> None:
@@ -393,6 +396,11 @@ class PortMeasurementAdapter:
     def safe_shutdown(self):
         """Compatibility name for GUI callers during the migration."""
         return self.close_all(close_rf=True)
+
+
+def _message_with_notes(message: str, notes: Iterable[str]) -> str:
+    notes = tuple(notes)
+    return "\n".join((message, *notes)) if notes else message
 
 
 def _checked_plan(label: str, plan: PowerGroupPlan | None) -> PowerGroupPlan:

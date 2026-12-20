@@ -156,6 +156,87 @@ class InstrumentCloseRetryTests(unittest.TestCase):
         self.assertIs(session.state, InstrumentState.CLEANED)
         self.assertEqual([resource.close_calls for resource in resources], [2, 1, 1])
 
+    def test_adapter_close_recorder_failure_after_off_keeps_source_and_retries_idempotently(self):
+        events = []
+        resources = [
+            _Resource(name="signal", events=events),
+            _Resource(name="spectrum", events=events),
+            _Resource(name="power", events=events),
+        ]
+        state = {"fail": True, "failures": 0}
+
+        class _RecorderFailure(RuntimeError):
+            pass
+
+        def recorder(operation, command, *rest):
+            if state["fail"] and operation == "write" and command == "OUTP:STAT OFF":
+                state["failures"] += 1
+                raise _RecorderFailure("recorder failed after OUTP:STAT OFF")
+
+        drivers = [
+            SignalGeneratorDriver(VisaScpiTransport(resources[0], recorder=recorder)),
+            ScpiSpectrumAnalyzerDriver(VisaScpiTransport(resources[1])),
+            ScpiPowerSupplyDriver(VisaScpiTransport(resources[2])),
+        ]
+        session = ManagedInstrumentSession(*drivers)
+        adapter = PortMeasurementAdapter(session)
+        session.validate()
+        session.connect()
+        session.prepare(frequency_hz=1e9, bandwidth_hz=1e6)
+        session.set_rf_enabled(True)
+        events.clear()
+
+        errors = adapter.close_all(close_rf=True)
+
+        off_writes = [
+            event for event in events if event == ("signal", "write", "OUTP:STAT OFF")
+        ]
+        self.assertEqual(len(off_writes), 2)
+        self.assertEqual(state["failures"], 2)
+        self.assertEqual(len(errors), 2)
+        self.assertIsInstance(errors[0], _RecorderFailure)
+        self.assertIn("OUTP:STAT OFF", str(errors[0]))
+        self.assertIn("cleanup failed", str(errors[1]))
+        self.assertIs(session.state, InstrumentState.STOPPING)
+        self.assertFalse(adapter._session_cleaned)
+        self.assertTrue(drivers[0].connected)
+        self.assertFalse(drivers[0].closed)
+        self.assertTrue(drivers[0].rf_enabled)
+        self.assertIn(drivers[0], session._attempted)
+        self.assertIn(drivers[0], session._connected)
+        self.assertEqual([r.close_calls for r in resources], [0, 1, 1])
+        self.assertTrue(drivers[1].closed)
+        self.assertTrue(drivers[2].closed)
+        self.assertFalse(any(event[1] == "query" for event in events))
+
+        state["fail"] = False
+        events.clear()
+
+        self.assertEqual(adapter.close_all(close_rf=True), [])
+
+        self.assertEqual(
+            [event for event in events if event == ("signal", "write", "OUTP:STAT OFF")],
+            [("signal", "write", "OUTP:STAT OFF"), ("signal", "write", "OUTP:STAT OFF")],
+        )
+        self.assertEqual(
+            [event for event in events if event[1] == "write" and event[0] != "signal"], []
+        )
+        self.assertEqual([event for event in events if event[1] == "close"], [("signal", "close")])
+        self.assertFalse(any(event[1] == "query" for event in events))
+        self.assertEqual([r.close_calls for r in resources], [1, 1, 1])
+        self.assertIs(session.state, InstrumentState.CLEANED)
+        self.assertTrue(adapter._session_cleaned)
+        self.assertTrue(all(driver.closed for driver in drivers))
+        self.assertEqual(session._attempted, [])
+        self.assertEqual(session._connected, [])
+
+        events.clear()
+        self.assertEqual(adapter.close_all(close_rf=True), [])
+        self.assertEqual(adapter.close_all(close_rf=True), [])
+        self.assertEqual(events, [])
+        self.assertEqual([r.close_calls for r in resources], [1, 1, 1])
+        self.assertIs(session.state, InstrumentState.CLEANED)
+
     def test_unknown_rf_state_with_disconnected_source_is_not_released(self):
         class UnknownSource:
             connected = False

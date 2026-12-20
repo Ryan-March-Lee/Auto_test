@@ -44,6 +44,8 @@ __all__ = [
     "ProtocolError",
     "SpectrumAnalyzerCommunicationError",
     "cause_of",
+    "is_recorder_failure",
+    "mark_recorder_failure",
     "normalize_failures",
 ]
 
@@ -101,6 +103,22 @@ def cause_of(failures: Iterable[FailureRecord]) -> BaseException | None:
 
 # 失败项的三种来源：结构化记录、原始异常（历史 API 的 ``list[BaseException]``）与文本说明。
 FailureKind = FailureRecord | BaseException | str
+
+_RECORDER_FAILURE_ATTRIBUTE = "_scpi_recorder_failure"
+
+
+def mark_recorder_failure(error: BaseException) -> None:
+    """标记录制观察者抛出的本地故障，供跨层恢复边界识别。
+
+    标记只记录异常来源，不改变异常类型、消息或传播链；instrument 在已获准的
+    捕获边界调用，application 恢复编排据此不再重试该本地故障。
+    """
+    setattr(error, _RECORDER_FAILURE_ATTRIBUTE, True)
+
+
+def is_recorder_failure(error: BaseException) -> bool:
+    """异常是否来自 recorder 本地观察者而非设备传输。"""
+    return bool(getattr(error, _RECORDER_FAILURE_ATTRIBUTE, False))
 
 
 def normalize_failures(failures: Iterable[FailureKind]) -> tuple[FailureRecord, ...]:

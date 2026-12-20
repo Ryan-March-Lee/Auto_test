@@ -13,6 +13,14 @@ from .scpi_transport import (
     _command_summary,
     _validate_command,
 )
+from application.errors import is_recorder_failure, mark_recorder_failure
+
+_RESOURCE_FAILURE_TYPES = (
+    errors.VisaIOError,
+    errors.InvalidSession,
+    TimeoutError,
+    ConnectionError,
+)
 
 
 class VisaScpiTransport:
@@ -48,10 +56,15 @@ class VisaScpiTransport:
         self._ensure_open()
         try:
             self.resource.write(command)
-            if self.recorder is not None:
-                self.recorder("write", command)
-        except Exception as exc:
+        except _RESOURCE_FAILURE_TYPES as exc:
             raise _translate_error(exc, command, "write") from exc
+        if self.recorder is not None:
+            try:
+                # 命令已经写出；recorder 是本地观察者，其失败不得被视为链路故障或重发命令。
+                self.recorder("write", command)
+            except Exception as exc:
+                mark_recorder_failure(exc)
+                raise
 
     def set_timeout_s(self, timeout_s: float) -> None:
         timeout_s = float(timeout_s)
@@ -75,7 +88,7 @@ class VisaScpiTransport:
         self._ensure_open()
         try:
             response = self.resource.query(command)
-        except Exception as exc:
+        except _RESOURCE_FAILURE_TYPES as exc:
             raise _translate_error(exc, command, "query") from exc
         if not isinstance(response, str):
             raise ScpiTransportError(
@@ -84,7 +97,12 @@ class VisaScpiTransport:
                 command=command,
             )
         if self.recorder is not None:
-            self.recorder("query", command, response.strip())
+            reported = response.strip()
+            try:
+                self.recorder("query", command, reported)
+            except Exception as exc:
+                mark_recorder_failure(exc)
+                raise
         return response
 
     def close(self) -> None:
@@ -95,7 +113,7 @@ class VisaScpiTransport:
         try:
             self.resource.close()
         except Exception as exc:
-            raise _translate_error(exc, "close", "close") from exc
+            raise _translate_close_error(exc) from exc
         self.closed = True
 
     def _ensure_open(self) -> None:
@@ -103,23 +121,32 @@ class VisaScpiTransport:
             raise ScpiTransportError("SCPI transport 已关闭或关闭未确认", operation="transport")
 
 
+def is_scpi_recorder_failure(error: BaseException) -> bool:
+    return is_recorder_failure(error)
+
+
 def is_visa_transfer_failure(error: ScpiTransportError) -> bool:
-    return error.operation in {"query", "write", "configure_timeout"} and (
+    if is_recorder_failure(error):
+        return False
+    if error.operation == "configure_timeout":
+        # 初始化/timeout 配置保持原分类：generic OSError 仍属于连接配置失败。
+        return isinstance(error, ScpiTransportTimeoutError) or isinstance(
+            error.original_error, (errors.VisaIOError, errors.InvalidSession, OSError)
+        )
+    return error.operation in {"query", "write"} and (
         isinstance(error, ScpiTransportTimeoutError)
-        or isinstance(error.original_error, (errors.VisaIOError, errors.InvalidSession, OSError))
+        or isinstance(error.original_error, _RESOURCE_FAILURE_TYPES)
     )
 
 
+def _is_timeout_error(error: Exception) -> bool:
+    if isinstance(error, errors.VisaIOError):
+        return getattr(error, "error_code", None) == constants.StatusCode.error_timeout
+    return isinstance(error, TimeoutError)
+
+
 def _translate_error(error: Exception, command: str, operation: str) -> ScpiTransportError:
-    if getattr(error, "error_code", None) == constants.StatusCode.error_timeout:
-        return ScpiTransportTimeoutError(
-            f"SCPI 操作超时: {_command_summary(command)}",
-            operation=operation,
-            command=command,
-            original_error=error,
-        )
-    text = str(error).lower()
-    if isinstance(error, TimeoutError) or "timeout" in text or "timed out" in text:
+    if _is_timeout_error(error):
         return ScpiTransportTimeoutError(
             f"SCPI 操作超时: {_command_summary(command)}",
             operation=operation,
@@ -130,6 +157,31 @@ def _translate_error(error: Exception, command: str, operation: str) -> ScpiTran
         f"SCPI 通信失败: {_command_summary(command)}",
         operation=operation,
         command=command,
+        original_error=error,
+    )
+
+
+def _translate_close_error(error: Exception) -> ScpiTransportError:
+    """保留资源关闭的既有分类：按状态码、类型或消息识别超时并可重试。"""
+    if getattr(error, "error_code", None) == constants.StatusCode.error_timeout:
+        return ScpiTransportTimeoutError(
+            "SCPI 操作超时: close",
+            operation="close",
+            command="close",
+            original_error=error,
+        )
+    text = str(error).lower()
+    if isinstance(error, TimeoutError) or "timeout" in text or "timed out" in text:
+        return ScpiTransportTimeoutError(
+            "SCPI 操作超时: close",
+            operation="close",
+            command="close",
+            original_error=error,
+        )
+    return ScpiTransportError(
+        "SCPI 通信失败: close",
+        operation="close",
+        command="close",
         original_error=error,
     )
 

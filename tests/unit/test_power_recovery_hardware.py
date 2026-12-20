@@ -345,7 +345,7 @@ class TestDirectedRecovery(unittest.TestCase):
         self.assertEqual(self.old.close_count, 0)
 
     def test_stop_during_failed_visa_query_takes_priority_over_io_error(self):
-        self.candidate.responses["*IDN?"] = OSError("连接已断开")
+        self.candidate.responses["*IDN?"] = ConnectionResetError("连接已断开")
 
         def check_cancelled():
             if self.candidate.queries:
@@ -356,6 +356,26 @@ class TestDirectedRecovery(unittest.TestCase):
         self.recovery.scanner_factory.assert_not_called()
         self.assertEqual(self.candidate.close_count, 1)
         self.assertEqual(self.old.close_count, 0)
+
+    def test_recorder_transport_error_during_recovery_does_not_retry_or_scan(self):
+        recorder_error = ScpiTransportTimeoutError(
+            "recorder timeout", operation="query", command="*IDN?"
+        )
+
+        def recorder(operation, command, *rest):
+            if operation == "query" and command == "*IDN?":
+                raise recorder_error
+
+        self.recovery.recorder = recorder
+        self.recovery.scanner_factory = Mock(side_effect=AssertionError("不应创建扫描器"))
+        with self.assertRaises(ScpiTransportTimeoutError) as raised:
+            self._recover(verify_bias=False)
+        self.assertIs(raised.exception, recorder_error)
+        self.assertEqual(self.manager.opens, [(_address(OLD_IP), 800)])
+        self.recovery.scanner_factory.assert_not_called()
+        self.assertEqual(self.candidate.close_count, 1)
+        self.assertEqual(self.old.close_count, 0)
+        self.assertIs(self.power.supplies[DRAIN].transport.resource, self.old)
 
     def test_stop_during_scan_never_opens_candidate_visa(self):
         self.manager.resources = {_address(NEW_IP): self.candidate}

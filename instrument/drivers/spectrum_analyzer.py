@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from time import monotonic
 
 from application.errors import MeasurementError, ProtocolError
+from application.measurements.cleanup import attach_secondary_error, finish_action
 
 from ..transport.scpi_transport import ScpiTransportError, ScpiTransportTimeoutError
 from ._base import DriverTransport, ScpiDriverBase
@@ -156,21 +158,35 @@ class ScpiSpectrumAnalyzerDriver(ScpiDriverBase):
                 "不能使用保持、平均或冻结轨迹"
             )
         points = self._query_integer("SWE:POIN?", deadline, minimum=2)
+        value = None
+        completed = False
         try:
             if continuous:
                 self._write("INIT:CONT OFF", deadline)
                 self._wait_for_sweep(deadline)
             value = self._measure_single_sweep_peak(deadline, center_hz, span_hz, points)
-        except (SpectrumAnalyzerMeasurementError, ScpiTransportError) as error:
-            try:
-                self._restore_sweep_mode(continuous)
-            except (SpectrumAnalyzerMeasurementError, ScpiTransportError) as restore_error:
-                error.add_note(f"频谱仪扫描模式恢复失败：{restore_error}")
-            raise
-        else:
-            if continuous:
-                self._restore_sweep_mode(continuous)
-            return value
+            completed = True
+        finally:
+            # 测量失败时尽力恢复原扫描模式并回读（包含 ``INIT:CONT OFF`` 已生效后的
+            # 协议错误与计划外原始异常）；恢复失败只作为次要诊断，不能取代主异常。
+            # ``completed`` 防止调用者已有异常经 ``sys.exception`` 误判为本次失败；
+            # KeyboardInterrupt/SystemExit 等 BaseException 保持原退出语义，不恢复不改写。
+            primary = None if completed else sys.exception()
+            if primary is None:
+                if continuous:
+                    self._restore_sweep_mode(continuous)
+            elif isinstance(primary, Exception):
+                finish_action(
+                    lambda: self._restore_sweep_mode(continuous),
+                    primary=primary,
+                    on_error=lambda restore_error: attach_secondary_error(
+                        primary,
+                        "sweep_restore_error",
+                        "频谱仪扫描模式恢复失败",
+                        restore_error,
+                    ),
+                )
+        return value
 
     def _measure_single_sweep_peak(
         self, deadline: float, center_hz: float, span_hz: float, points: int,

@@ -514,6 +514,242 @@ class InstrumentDriverTests(unittest.TestCase):
         with self.assertRaisesRegex(ScpiTransportError, "INIT:CONT ON"):
             driver.measure_peak_power_dbm()
 
+    def test_spectrum_analyzer_raw_failure_after_off_restores_and_reads_back_mode(self):
+        failure = RuntimeError("local timeout decoding failure")
+
+        class _RawFailureTransport(_SpectrumTransport):
+            def query(self, command):
+                if command == "CALC:MARK1:Y?" and not self.continuous:
+                    self.operations.append(("query", command))
+                    raise failure
+                return super().query(command)
+
+        transport = _RawFailureTransport({
+            "CALC:MARK1:X?": "1e9", "CALC:MARK1:Y?": "-5",
+        }, continuous=True)
+        driver = ScpiSpectrumAnalyzerDriver(transport)
+        driver.connect()
+        driver.set_center_frequency_hz(1e9)
+        driver.set_span_hz(1000)
+
+        with self.assertRaises(RuntimeError) as raised:
+            driver.measure_peak_power_dbm()
+
+        self.assertIs(raised.exception, failure)
+        self.assertTrue(transport.continuous)
+        self.assertEqual(transport.writes[-1], "INIT:CONT ON")
+        self.assertEqual(transport.writes.count("INIT:IMM"), 1)
+        on_index = max(
+            index for index, item in enumerate(transport.operations)
+            if item == ("write", "INIT:CONT ON")
+        )
+        self.assertIn(("query", "INIT:CONT?"), transport.operations[on_index + 1:])
+
+    def test_spectrum_analyzer_dual_failure_keeps_primary_and_records_restore_note(self):
+        primary = RuntimeError("primary local timeout decode")
+        restore_failure = ValueError("restore write rejected locally")
+
+        class _DualFailureTransport(_SpectrumTransport):
+            def query(self, command):
+                if command == "CALC:MARK1:Y?" and not self.continuous:
+                    self.operations.append(("query", command))
+                    raise primary
+                return super().query(command)
+
+            def write(self, command):
+                if command == "INIT:CONT ON":
+                    self.operations.append(("write", command))
+                    raise restore_failure
+                return super().write(command)
+
+        transport = _DualFailureTransport({
+            "CALC:MARK1:X?": "1e9", "CALC:MARK1:Y?": "-5",
+        }, continuous=True)
+        driver = ScpiSpectrumAnalyzerDriver(transport)
+        driver.connect()
+        driver.set_center_frequency_hz(1e9)
+        driver.set_span_hz(1000)
+
+        with self.assertRaises(RuntimeError) as raised:
+            driver.measure_peak_power_dbm()
+
+        self.assertIs(raised.exception, primary)
+        notes = "\n".join(getattr(raised.exception, "__notes__", ()))
+        self.assertIn("扫描模式恢复失败", notes)
+        self.assertIn(str(restore_failure), notes)
+        self.assertEqual(transport.writes.count("INIT:IMM"), 1)
+        self.assertFalse(transport.continuous)
+
+    def test_spectrum_analyzer_restore_readback_mismatch_is_secondary_to_primary(self):
+        primary = RuntimeError("primary timeout during trace decode")
+
+        class _ReadbackFailureTransport(_SpectrumTransport):
+            def query(self, command):
+                if command == "CALC:MARK1:Y?" and not self.continuous:
+                    self.operations.append(("query", command))
+                    raise primary
+                if (
+                    command == "INIT:CONT?"
+                    and self.writes
+                    and self.writes[-1] == "INIT:CONT ON"
+                ):
+                    self.operations.append(("query", command))
+                    return "0"
+                return super().query(command)
+
+        transport = _ReadbackFailureTransport({
+            "CALC:MARK1:X?": "1e9", "CALC:MARK1:Y?": "-5",
+        }, continuous=True)
+        driver = ScpiSpectrumAnalyzerDriver(transport)
+        driver.connect()
+        driver.set_center_frequency_hz(1e9)
+        driver.set_span_hz(1000)
+
+        with self.assertRaises(RuntimeError) as raised:
+            driver.measure_peak_power_dbm()
+
+        self.assertIs(raised.exception, primary)
+        notes = "\n".join(getattr(raised.exception, "__notes__", ()))
+        self.assertIn("扫描模式恢复失败", notes)
+        self.assertIn("未恢复原扫描模式", notes)
+        self.assertEqual(transport.writes.count("INIT:IMM"), 1)
+
+    def test_spectrum_analyzer_custom_restore_exception_keeps_primary_chain_and_secondary(self):
+        class _PrimaryRuntime(RuntimeError):
+            pass
+
+        class _CustomRestoreFailure(Exception):
+            pass
+
+        cause = LookupError("decode root cause")
+        primary = _PrimaryRuntime("primary raw failure")
+        primary.__cause__ = cause
+        restore_failure = _CustomRestoreFailure("custom restore failure")
+
+        class _CustomFailureTransport(_SpectrumTransport):
+            def query(self, command):
+                if command == "CALC:MARK1:Y?" and not self.continuous:
+                    self.operations.append(("query", command))
+                    raise primary
+                return super().query(command)
+
+            def write(self, command):
+                if command == "INIT:CONT ON":
+                    self.operations.append(("write", command))
+                    raise restore_failure
+                return super().write(command)
+
+        transport = _CustomFailureTransport({
+            "CALC:MARK1:X?": "1e9", "CALC:MARK1:Y?": "-5",
+        }, continuous=True)
+        driver = ScpiSpectrumAnalyzerDriver(transport)
+        driver.connect()
+        driver.set_center_frequency_hz(1e9)
+        driver.set_span_hz(1000)
+
+        with self.assertRaises(_PrimaryRuntime) as raised:
+            driver.measure_peak_power_dbm()
+
+        self.assertIs(raised.exception, primary)
+        self.assertIs(raised.exception.__cause__, cause)
+        self.assertIs(getattr(raised.exception, "sweep_restore_error", None), restore_failure)
+        notes = "\n".join(getattr(raised.exception, "__notes__", ()))
+        self.assertIn("扫描模式恢复失败", notes)
+        self.assertIn(str(restore_failure), notes)
+        self.assertEqual(transport.writes.count("INIT:IMM"), 1)
+
+    def test_spectrum_analyzer_base_exception_is_not_restored_or_annotated(self):
+        for interruption_type in (KeyboardInterrupt, SystemExit):
+            with self.subTest(interruption=interruption_type.__name__):
+                interruption = interruption_type("process exit")
+                restore_failure = RuntimeError("restore must not run")
+
+                class _InterruptTransport(_SpectrumTransport):
+                    def query(self, command):
+                        if command == "CALC:MARK1:Y?" and not self.continuous:
+                            self.operations.append(("query", command))
+                            raise interruption
+                        return super().query(command)
+
+                    def write(self, command):
+                        if command == "INIT:CONT ON":
+                            self.operations.append(("write", command))
+                            raise restore_failure
+                        return super().write(command)
+
+                transport = _InterruptTransport({
+                    "CALC:MARK1:X?": "1e9", "CALC:MARK1:Y?": "-5",
+                }, continuous=True)
+                driver = ScpiSpectrumAnalyzerDriver(transport)
+                driver.connect()
+                driver.set_center_frequency_hz(1e9)
+                driver.set_span_hz(1000)
+
+                with self.assertRaises(interruption_type) as raised:
+                    driver.measure_peak_power_dbm()
+
+                self.assertIs(raised.exception, interruption)
+                self.assertEqual(getattr(raised.exception, "__notes__", []), [])
+                self.assertFalse(hasattr(raised.exception, "sweep_restore_error"))
+                self.assertNotIn("INIT:CONT ON", transport.writes)
+
+    def test_spectrum_analyzer_restore_only_failure_is_not_attached_to_callers_exception(self):
+        class _CustomRestoreFailure(Exception):
+            pass
+
+        restore_failure = _CustomRestoreFailure("restore only failed")
+
+        class _RestoreOnlyTransport(_SpectrumTransport):
+            def write(self, command):
+                if command == "INIT:CONT ON":
+                    self.operations.append(("write", command))
+                    raise restore_failure
+                return super().write(command)
+
+        transport = _RestoreOnlyTransport({
+            "CALC:MARK1:X?": "1e9", "CALC:MARK1:Y?": "-5",
+        }, continuous=True)
+        driver = ScpiSpectrumAnalyzerDriver(transport)
+        driver.connect()
+        driver.set_center_frequency_hz(1e9)
+        driver.set_span_hz(1000)
+        caller_error = RuntimeError("caller active exception")
+
+        try:
+            raise caller_error
+        except RuntimeError:
+            with self.assertRaises(_CustomRestoreFailure) as raised:
+                driver.measure_peak_power_dbm()
+
+        self.assertIs(raised.exception, restore_failure)
+        self.assertEqual(getattr(caller_error, "__notes__", []), [])
+        self.assertFalse(hasattr(caller_error, "sweep_restore_error"))
+
+    def test_spectrum_analyzer_restore_only_raw_failure_propagates_without_value(self):
+        restore_failure = ValueError("restore rejected locally")
+
+        class _RestoreRejectTransport(_SpectrumTransport):
+            def write(self, command):
+                if command == "INIT:CONT ON":
+                    self.operations.append(("write", command))
+                    raise restore_failure
+                return super().write(command)
+
+        transport = _RestoreRejectTransport({
+            "CALC:MARK1:X?": "1e9", "CALC:MARK1:Y?": "-5",
+        }, continuous=True)
+        driver = ScpiSpectrumAnalyzerDriver(transport)
+        driver.connect()
+        driver.set_center_frequency_hz(1e9)
+        driver.set_span_hz(1000)
+
+        with self.assertRaises(ValueError) as raised:
+            driver.measure_peak_power_dbm()
+
+        self.assertIs(raised.exception, restore_failure)
+        self.assertEqual(transport.writes.count("INIT:IMM"), 1)
+        self.assertFalse(transport.continuous)
+
     def test_power_supply_formats_channel_commands_and_parses_readings(self):
         transport = MockScpiTransport({":MEASure:VOLTage? CH1": "12.50", ":MEASure:CURRent? CH1": "0.125"})
         driver = ScpiPowerSupplyDriver(transport)

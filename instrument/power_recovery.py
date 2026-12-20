@@ -20,7 +20,7 @@ from .power_protection import ProtectionSettings, output_state, read_number, req
 from .power_supply_models import DP821A, DP821A_CHANNELS, is_supported_power_identity, parse_power_identity
 from .transport import VisaScpiTransport
 from .transport.scpi_transport import ScpiTransportError
-from .transport.visa_transport import is_visa_transfer_failure
+from .transport.visa_transport import is_scpi_recorder_failure, is_visa_transfer_failure
 
 logger = get_logger(__name__)
 
@@ -163,6 +163,8 @@ class PowerSupplyRecovery:
                 # 它覆盖成连接错误，最终变成无限退避。
                 raise
             except (DeviceConnectionError, ProtocolError) as error:
+                if is_scpi_recorder_failure(error):
+                    raise
                 last_error = error
                 logger.info("生产电源 %s 原址 %s 未能重连：%s", plan.label, current, error)
             if round_no != 1:
@@ -175,6 +177,8 @@ class PowerSupplyRecovery:
                 except DeviceCapabilityError:
                     raise
                 except (DeviceConnectionError, ProtocolError) as error:
+                    if is_scpi_recorder_failure(error):
+                        raise
                     last_error = error
                     logger.info("生产电源 %s 候选地址 %s 未能通过 VISA 核对：%s", plan.label, scanned, error)
         if isinstance(last_error, DeviceCapabilityError):

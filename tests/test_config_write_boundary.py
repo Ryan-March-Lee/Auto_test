@@ -67,6 +67,9 @@ ATOMIC_WRITE_IMPORTERS = {
     ),
     "infrastructure/persistence/instrument_registry.py": "设备表 instruments.json",
     "infrastructure/persistence/operation_log.py": "运行根外不可变操作事件（删除、撤销、阶段发布与终态记账）",
+    "infrastructure/persistence/configuration_migration_log.py": (
+        "配置迁移审计事件独立日志"
+    ),
     "infrastructure/persistence/run_directory.py": "运行 manifest",
     "infrastructure/persistence/run_repository.py": "运行目录快照与阶段结果",
     "infrastructure/persistence/stage_result_repository.py": (
@@ -177,6 +180,13 @@ JSON_WRITE_SITES = {
     ),
     ("infrastructure/persistence/operation_log.py", "append_event"): (
         "运行根外不可变操作事件，不是用户配置或运行 manifest",
+        CATEGORY_OTHER_JSON,
+    ),
+    (
+        "infrastructure/persistence/configuration_migration_log.py",
+        "FileConfigurationMigrationAuditLog.record_event",
+    ): (
+        "配置迁移审计事件独立日志",
         CATEGORY_OTHER_JSON,
     ),
     (
@@ -581,6 +591,24 @@ class ConfigurationWriteSourceBoundaryTests(unittest.TestCase):
             RESULT_DOCUMENT_FORMAT_SITES | {OFFICIAL_CONFIGURATION_FORMAT_SITE},
             "正式配置的序列化格式只允许在配置仓储的 save_document 里声明；"
             "新增声明点必须先确认它不是第二条配置写入路径",
+        )
+
+    def test_configuration_migration_audit_log_uses_atomic_write_defaults(self):
+        source = (
+            ROOT / "infrastructure" / "persistence" / "configuration_migration_log.py"
+        )
+        calls = [
+            node
+            for node in ast.walk(_tree(source))
+            if isinstance(node, ast.Call)
+            and _called_name(node.func) == "write_json_atomic"
+        ]
+        self.assertEqual(len(calls), 1, "审计适配器只保留一个原子写入调用")
+        self.assertEqual(len(calls[0].args), 2, "原子写入只传路径与载荷两个位置参数")
+        self.assertEqual(
+            calls[0].keywords,
+            [],
+            "审计适配器不得显式声明 indent/ensure_ascii，沿用原语默认格式",
         )
 
     def test_atomic_write_importers_match_the_registered_purposes(self):

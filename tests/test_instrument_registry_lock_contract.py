@@ -162,10 +162,36 @@ class RegistryConditionalSaveTests(unittest.TestCase):
             registry.upsert(
                 InstrumentIdentity.from_idn("TestVendor,FAKE,A,1.0"),
                 role="power_supply",
+                seen_at="2026-12-20T00:00:00+00:00",
             )
         first.save()
         second.save()
         self.assertEqual(len(InstrumentRegistry.load(self.path).list()), 1)
+
+    def test_same_new_device_with_different_seen_at_conflicts(self):
+        self.path.unlink()
+        first = InstrumentRegistry(self.path)
+        second = InstrumentRegistry(self.path)
+        identity = InstrumentIdentity.from_idn("TestVendor,FAKE,A,1.0")
+        first.upsert(
+            identity,
+            role="power_supply",
+            seen_at="2026-12-20T00:00:00+00:00",
+        )
+        second.upsert(
+            identity,
+            role="power_supply",
+            seen_at="2026-12-20T00:00:01+00:00",
+        )
+        first.save()
+        before = self.path.read_bytes()
+        stale = second.raw
+        with self.assertRaises(InstrumentRegistryConflictError) as raised:
+            second.save()
+        self.assertEqual(raised.exception.device_key, "testvendor:a")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(second.raw, stale)
+        self.assertEqual(active_registry_lock_count(), 0)
 
     def test_label_collision_is_explicit_and_does_not_commit(self):
         self.path.unlink()
@@ -355,7 +381,7 @@ class RegistryProcessLockTests(unittest.TestCase):
             "from infrastructure.persistence.instrument_registry import InstrumentRegistry\n"
             "from domain.instruments.models import InstrumentIdentity\n"
             "r = InstrumentRegistry(sys.argv[1])\n"
-            "r.upsert(InstrumentIdentity.from_idn('TestVendor,FAKE,A,1.0'), role='power_supply')\n"
+            "r.upsert(InstrumentIdentity.from_idn('TestVendor,FAKE,A,1.0'), role='power_supply', seen_at='2026-12-20T00:00:00+00:00')\n"
             "r.save()\n"
         )
         processes = [

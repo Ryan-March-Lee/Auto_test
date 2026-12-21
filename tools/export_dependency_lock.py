@@ -7,7 +7,7 @@
 # 按已安装环境重写 requirements.lock.txt
 & $env:AUTO_TEST_PYTHON tools/export_dependency_lock.py
 
-# 校验锁文件与当前环境、requirements.txt 是否一致（CI 与发布前使用）
+# 校验锁文件与当前环境、requirements.txt 是否一致（发布前使用）
 & $env:AUTO_TEST_PYTHON tools/export_dependency_lock.py --check
 ```
 

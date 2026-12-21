@@ -457,7 +457,9 @@ Item {
             anchors.fill: parent
             anchors.margins: -4
             hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
+            cursorShape: root.form.state.editable ? Qt.PointingHandCursor : Qt.ArrowCursor
+            enabled: root.form.state.editable && !root.form.state.scanning
+                && root.form.state.registering !== true
             onClicked: root.form.request("welcome")
         }
     }
@@ -503,6 +505,10 @@ Item {
                     required property url picture
                     required property bool selectable
                     required property bool selected
+                    required property bool registrable
+                    required property string modelSupportStatus
+                    required property string modelSupportReason
+                    required property string modelSupportText
                     objectName: "discovered_" + key
                     readonly property int row: Math.floor(index / root.columnCount)
                     readonly property int column: index % root.columnCount
@@ -533,11 +539,17 @@ Item {
                         picture: cardWrapper.picture
                         selected: cardWrapper.selected
                         selectable: cardWrapper.selectable
+                        registrable: cardWrapper.registrable
+                        registerEnabled: root.form.state.registerAvailable === true
+                        modelSupportStatus: cardWrapper.modelSupportStatus
+                        modelSupportReason: cardWrapper.modelSupportReason
+                        modelSupportText: cardWrapper.modelSupportText
                         cardEnabled: root.form.state.editable
                             && !root.form.state.scanning && !root.dealRunning
                             && !root.dealPending
                         onActivated: root.form.select(cardWrapper.key,
                                                       !cardWrapper.selected)
+                        onRegisterRequested: root.form.openRegister(cardWrapper.key)
                     }
                 }
             }
@@ -562,6 +574,7 @@ Item {
                 theme: root.theme
                 motionEnabled: root.motionEnabled
                 visible: !root.form.state.scanning
+                enabled: root.form.state.ready && root.form.state.registering !== true
                 onClicked: root.form.request("scan")
             }
             //: 扫描期间的“停止扫描”：与 Widgets 一样占着“查找设备”卡片那一格
@@ -674,9 +687,41 @@ Item {
                 ghost: true
                 text: qsTr("返回")
                 visible: root.form.state.hasResults
+                enabled: root.form.state.editable
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
                 onClicked: root.requestClear()
+            }
+        }
+    }
+
+    // ---- 显式登记对话框：只通过 session 选角色、预览与确认 --------------------
+    Loader {
+        id: registerDialogLayer
+        objectName: "discoveryRegisterDialogLayer"
+        anchors.fill: parent
+        z: 30
+        active: root.form.registerDialogOpen === true
+        sourceComponent: Item {
+            anchors.fill: parent
+            Rectangle {
+                anchors.fill: parent
+                color: "#66000000"
+            }
+            Rectangle {
+                anchors.centerIn: parent
+                width: Math.min(520, parent.width - 32)
+                height: Math.min(360, parent.height - 32)
+                color: root.theme.canvas
+                radius: root.theme.radiusSoft
+                border.width: 1
+                border.color: root.theme.border_strong
+                DiscoveryRegisterDialog {
+                    objectName: "discoveryRegisterDialog"
+                    anchors.fill: parent
+                    form: root.form
+                    theme: root.theme
+                }
             }
         }
     }

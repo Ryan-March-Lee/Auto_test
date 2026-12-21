@@ -28,18 +28,22 @@ from tests.support.quick_controls import quick_control
 from tests.support.quick_stage_rail import wait_for_quick
 
 ROWS = (
-    ("k1", "D1", "DP8B1519 · 电源", "192.168.1.10", "可应用", "detail", "", True, False),
-    ("k2", "D2", "DP8B0885 · 电源", "192.168.1.11", "可应用", "detail", "", True, False),
+    ("k1", "D1", "DP8B1519 · 电源", "192.168.1.10", "可应用", "detail", "", True, False,
+     False, "", "", ""),
+    ("k2", "D2", "DP8B0885 · 电源", "192.168.1.11", "可应用", "detail", "", True, False,
+     False, "", "", ""),
 )
 CARDS = [
     {
         "key": key, "code": code, "model": description.split(" · ")[0],
         "role": description.split(" · ")[1], "address": address, "status": status,
         "detail": detail, "picture": picture, "selected": selected,
-        "selectable": selectable,
+        "selectable": selectable, "registrable": registrable,
+        "modelSupportStatus": model_status, "modelSupportReason": model_reason,
+        "modelSupportText": model_text,
     }
-    for key, code, description, address, status, detail, picture, selectable, selected
-    in ROWS
+    for (key, code, description, address, status, detail, picture, selectable,
+         selected, registrable, model_status, model_reason, model_text) in ROWS
 ]
 
 

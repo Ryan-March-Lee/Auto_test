@@ -46,7 +46,12 @@ from application.ports.gui_data_service import LoadedResultDto, ResultFileDto
 from application.dto.run_history import ResultReportLocation, ResultReportState
 from application.export_service import ResultExportUseCase
 from domain.instruments.models import InstrumentIdentity
-from infrastructure.discovery.instrument_discovery import SCAN_MODE_NETWORK, SCAN_MODE_SIMULATED, build_scanner
+from infrastructure.discovery.instrument_discovery import (
+    SCAN_MODE_NETWORK,
+    SCAN_MODE_SIMULATED,
+    InstrumentScanner,
+    build_scanner,
+)
 from infrastructure.filesystem.line_endings import canonical_file_sha256
 from infrastructure.filesystem.paths import MockDataPathService, PathService
 from infrastructure.persistence.cleanup_events import FileCleanupEvents
@@ -70,6 +75,67 @@ from tests.support.gui_contract_doubles import ConnectedPort as _ConnectedPort
 from tests.support.qt_cleanup import destroy_qml_window, flush_deferred_deletes
 from tests.support.quick_controls import click_quick_control, quick_control
 from tests.support.quick_stage_rail import wait_for_quick
+
+
+class _SingleIdnProbe:
+    def __init__(self, host, port, idn):
+        self.key = (host, port)
+        self.idn = idn
+        self.queried = []
+
+    def query_idn(self, host, port, timeout_s):
+        self.queried.append((host, port))
+        if (host, port) != self.key:
+            raise TimeoutError("no device")
+        return self.idn
+
+
+def _registration_scanner_factory(paths, idn=DP832A_IDN, *, host="192.0.2.1", port=5555):
+    from infrastructure.persistence.instrument_registry import InstrumentRegistry
+
+    probe = _SingleIdnProbe(host, port, idn)
+
+    def factory(mode):
+        registry = InstrumentRegistry.load(paths.instruments_file)
+        if mode == SCAN_MODE_NETWORK:
+            return InstrumentScanner(
+                registry=registry,
+                probe=probe,
+                ports=(5025, 5555),
+                timeout_s=0.02,
+                max_workers=4,
+                mode=SCAN_MODE_NETWORK,
+            )
+        return build_scanner(
+            registry=registry,
+            mode=SCAN_MODE_SIMULATED,
+            responses={},
+            timeout_s=0.02,
+        )
+    return factory
+
+
+class _BlockingRegistrationService:
+    def __init__(self, inner, started, release):
+        self.inner = inner
+        self.started = started
+        self.release = release
+        self.register_calls = []
+        self.lookup_calls = []
+
+    def preview(self, *, identity, raw_idn, role):
+        return self.inner.preview(identity=identity, raw_idn=raw_idn, role=role)
+
+    def register(self, request):
+        self.register_calls.append(request)
+        self.started.set()
+        if not self.release.wait(5):
+            raise TimeoutError("registration test worker was not released")
+        return self.inner.register(request)
+
+    def lookup(self, request, *, label):
+        self.lookup_calls.append((request, label))
+        return self.inner.lookup(request, label=label)
 
 
 class IndependentWizardTests(unittest.TestCase):
@@ -388,6 +454,227 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertEqual(
             self.wizard.coordinator.config["device_bindings"], bindings_before
         )
+
+    def _start_network_discovery(self, factory):
+        wizard = self.wizard
+        wizard.motionEnabled = False
+        self.click("welcomeWithoutDriver")
+        wizard.discovery.scanner_factory = factory
+        wizard.discovery.editSubnet("192.0.2.0/30")
+        wizard.discovery.chooseMode(1)
+        self.scan_devices()
+
+    def test_discovery_registration_round_trip_and_manual_apply(self):
+        from infrastructure.persistence.instrument_registry import InstrumentRegistry
+
+        paths = self.wizard.coordinator.paths
+        config_before = paths.config_file.read_bytes()
+        snapshot_dir = paths.configuration_snapshots_dir
+        snapshots_before = {
+            path.relative_to(snapshot_dir): path.read_bytes()
+            for path in snapshot_dir.rglob("*") if path.is_file()
+        } if snapshot_dir.exists() else {}
+        self._start_network_discovery(_registration_scanner_factory(paths))
+        session = self.wizard.discovery
+        self.assertEqual(session.rowCount(), 1)
+        card = session.dealCards[0]
+        self.assertEqual(card["model"], "DP832A")
+        self.assertTrue(card["registrable"])
+        self.assertEqual(card["modelSupportText"], "")
+        key = card["key"]
+
+        session.openRegister(key)
+        session.chooseRegisterRole("power_supply")
+        self.assertEqual(session.registerModelSupportText, "型号规则已支持")
+        button = self.visible_control("registerConfirmButton")
+        self.assertTrue(button.property("enabled"))
+        session.confirmRegister()
+        self.assertTrue(
+            self._wait_for_background(lambda: not session.registration_busy, timeout_ms=3000)
+        )
+        self.app.processEvents()
+        self.assertTrue(session._devices[key].registered)
+        self.assertEqual(session._devices[key].role, "power_supply")
+        label = session._devices[key].label
+        self.assertTrue(label)
+        self.assertEqual(session._devices[key].supply_id, label)
+        self.assertEqual(session.dealCards[0]["key"], key)
+        self.assertEqual(session.dealCards[0]["modelSupportText"], "型号规则已支持")
+        self.assertFalse(session.dealCards[0]["selected"])
+        self.assertEqual(session.selectedCards, [])
+
+        registry = InstrumentRegistry.load(paths.instruments_file)
+        stored = registry.get_by_device_key(session._devices[key].identity.device_key)
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored.role, "power_supply")
+        self.assertEqual(stored.label, label)
+        self.assertEqual(paths.config_file.read_bytes(), config_before)
+        self.assertEqual(
+            {path.relative_to(snapshot_dir): path.read_bytes()
+             for path in snapshot_dir.rglob("*") if path.is_file()}
+            if snapshot_dir.exists() else {},
+            snapshots_before,
+        )
+
+        self.click("discovered_" + key)
+        self.assertTrue(session._devices[key].registered)
+        self.assertIn(key, session._selected)
+        self.assertIsNone(self.wizard.coordinator.instrument_ctrl)
+        self.assertIsNone(self.wizard.coordinator.prepared_run)
+        self.click("discoveryApply")
+        self.wait_for_page("rack")
+        bindings = self.wizard.coordinator.config["device_bindings"]["power_supplies"]
+        self.assertIn(label, bindings)
+        self.assertEqual(bindings[label]["device_key"], session._devices[key].identity.device_key)
+        self.assertEqual(bindings[label]["visa_address"], "TCPIP0::192.0.2.1::inst0::INSTR")
+        self.assertIsNone(self.wizard.coordinator.instrument_ctrl)
+        self.assertIsNone(self.wizard.coordinator.prepared_run)
+
+    def _start_blocked_network_registration(self):
+        paths = self.wizard.coordinator.paths
+        started, release = threading.Event(), threading.Event()
+        blocking = _BlockingRegistrationService(
+            self.wizard.device_registration, started, release
+        )
+        session = self.wizard.discovery
+        session.device_registration = blocking
+        self._start_network_discovery(_registration_scanner_factory(paths))
+        key = session.dealCards[0]["key"]
+        session.openRegister(key)
+        session.chooseRegisterRole("power_supply")
+        session.confirmRegister()
+        self.assertTrue(started.wait(3), "登记后台任务未启动")
+        self.assertTrue(session.registration_busy)
+        return session, blocking, release, key, paths
+
+    def test_ordinary_close_during_registration_waits_without_invalidating_result(self):
+        from infrastructure.persistence.instrument_registry import InstrumentRegistry
+
+        session, blocking, release, key, paths = self._start_blocked_network_registration()
+        try:
+            self.assertFalse(self.window.close())
+            self.app.processEvents()
+            self.assertTrue(self.window.isVisible())
+            self.assertIn("等待", self.wizard.message)
+            self.assertFalse(self.wizard.closeConfirmationOpen)
+            self.assertTrue(session.registration_busy)
+            self.assertFalse(session.registration_shutdown_confirmed)
+            self.assertEqual(len(blocking.lookup_calls), 0)
+        finally:
+            release.set()
+        self.assertTrue(
+            self._wait_for_background(lambda: not session.registration_busy, timeout_ms=3000)
+        )
+        self.app.processEvents()
+        self.assertTrue(session._devices[key].registered)
+        registry = InstrumentRegistry.load(paths.instruments_file)
+        stored = registry.get_by_device_key(session._devices[key].identity.device_key)
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored.role, "power_supply")
+        self.assertEqual(len(blocking.register_calls), 1)
+        self.assertFalse(self.wizard.closeConfirmationOpen)
+
+    def test_shutdown_timeout_retry_window_feedback_and_second_close_release(self):
+        from infrastructure.persistence.instrument_registry import InstrumentRegistry
+
+        session, blocking, release, key, paths = self._start_blocked_network_registration()
+        runner = session._runner
+        thread = runner._thread
+        snapshot = session.registration_task_snapshot
+        try:
+            first = session.shutdown()
+            self.assertFalse(first)
+            self.assertTrue(session.registration_shutdown_retry_required)
+            self.assertIs(runner.parent(), session)
+            self.assertIs(runner._thread, thread)
+            self.assertIs(session.registration_task_snapshot, snapshot)
+
+            # 首次关窗重试不被普通 busy 门禁死锁；线程仍阻塞时窗口保持打开。
+            self.assertFalse(self.window.close())
+            self.app.processEvents()
+            self.assertTrue(self.window.isVisible())
+            self.assertIn("窗口保持打开", self.wizard.message)
+            self.assertTrue(runner.busy)
+            self.assertIs(session.registration_task_snapshot, snapshot)
+
+            release.set()
+            self.assertTrue(
+                self._wait_for_background(lambda: not thread.isRunning(), timeout_ms=3000)
+            )
+            self.assertTrue(runner.busy)
+
+            # 线程退出后再次关窗：只读核盘匹配反馈，本次仍失败、窗口保持打开。
+            self.assertFalse(self.window.close())
+            self.app.processEvents()
+            self.assertTrue(self.window.isVisible())
+            self.assertIn("匹配", self.wizard.message)
+            self.assertIn("不代表", self.wizard.message)
+            self.assertEqual(
+                quick_control(self.window, "wizardMessage").property("text"),
+                self.wizard.message,
+            )
+            self.assertEqual(len(blocking.register_calls), 1)
+            self.assertEqual(len(blocking.lookup_calls), 1)
+            self.assertIs(session.registration_task_snapshot, snapshot)
+            self.assertTrue(paths.instruments_file.exists())
+            registry = InstrumentRegistry.load(paths.instruments_file)
+            stored = registry.get_by_device_key(session._devices.get(key).identity.device_key
+                if key in session._devices else snapshot.identity.device_key)
+            self.assertIsNotNone(stored)
+            self.assertEqual(stored.role, "power_supply")
+        finally:
+            release.set()
+
+        # 用户再次发起关闭后才释放 session 并关闭窗口。
+        self.window.close()
+        self.assertTrue(
+            wait_for_quick(lambda: not self.window.isVisible(), 5000),
+            self.wizard.message,
+        )
+        self.assertIsNone(session.registration_task_snapshot)
+        self.assertEqual(len(blocking.register_calls), 1)
+
+    def test_shutdown_timeout_unconfirmed_feedback_keeps_window_open_until_next_close(self):
+        session, blocking, release, key, paths = self._start_blocked_network_registration()
+        runner = session._runner
+        try:
+            self.assertFalse(session.shutdown())
+            self.assertTrue(session.registration_shutdown_retry_required)
+            release.set()
+            self.assertTrue(
+                self._wait_for_background(
+                    lambda: not runner._thread.isRunning(), timeout_ms=3000
+                )
+            )
+            data = json.loads(paths.instruments_file.read_text(encoding="utf-8"))
+            data["instruments"][0]["role"] = "signal_generator"
+            paths.instruments_file.write_text(
+                json.dumps(data, ensure_ascii=False), encoding="utf-8"
+            )
+            self.assertFalse(self.window.close())
+            self.app.processEvents()
+            self.assertTrue(self.window.isVisible())
+            self.assertIn("提交结果未确认", self.wizard.message)
+            self.assertIn("检查设备表", self.wizard.message)
+            self.assertEqual(
+                quick_control(self.window, "wizardMessage").property("text"),
+                self.wizard.message,
+            )
+            self.assertTrue(session.registration_shutdown_confirmed)
+            self.assertIn("提交结果未确认", session.registration_shutdown_message)
+            self.assertEqual(len(blocking.register_calls), 1)
+            self.assertEqual(len(blocking.lookup_calls), 1)
+            self.assertIs(session._runner, runner)
+        finally:
+            release.set()
+
+        self.window.close()
+        self.assertTrue(
+            wait_for_quick(lambda: not self.window.isVisible(), 5000),
+            self.wizard.message,
+        )
+        self.assertIsNone(session.registration_task_snapshot)
+        self.assertEqual(len(blocking.register_calls), 1)
 
     def test_discovery_waits_for_one_wait_cycle_then_deals_cards(self):
         """扫描结论要等牌堆完整走完一轮，再从牌堆发牌；返回时反向收牌。"""

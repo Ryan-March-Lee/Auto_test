@@ -10,6 +10,7 @@ class DeviceListModel(QAbstractListModel):
     _roles = (
         "key", "code", "description", "address", "status", "detail", "picture",
         "selectable", "selected",
+        "registrable", "modelSupportStatus", "modelSupportReason", "modelSupportText",
     )
 
     def __init__(self, parent):

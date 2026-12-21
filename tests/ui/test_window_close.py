@@ -63,6 +63,22 @@ class SharedWindowCloseTests(unittest.TestCase):
         self.assertTrue(shutdown())
         trace.release_pages.assert_called_once_with()
 
+    def test_scan_failure_message_is_reported_and_still_blocks_release(self):
+        from presentation.qt.window_close import ShutdownFailure
+
+        shutdown, trace, _ = self._shutdown()
+        message = ShutdownFailure("提交结果未确认：请先检查设备表；核验后再次关闭窗口")
+        trace.stop_scan.side_effect = [message, True]
+
+        self.assertFalse(shutdown())
+        trace.release_pages.assert_not_called()
+        self.assertEqual(trace.report_failure.call_args.args[0], str(message))
+        self.assertFalse(message)
+        self.assertEqual(str(message), "提交结果未确认：请先检查设备表；核验后再次关闭窗口")
+
+        self.assertTrue(shutdown())
+        trace.release_pages.assert_called_once_with()
+
     def test_finalization_compensation_failure_restores_configuration(self):
         shutdown, trace, _ = self._shutdown()
         trace.compensate_finalization.return_value = False

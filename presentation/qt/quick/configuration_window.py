@@ -106,7 +106,9 @@ class ConfigurationWizard(QObject):
             active=lambda: self._snapshot_name_open and self._page == "test",
         )
         self.view_model = ConfigurationViewModel()
-        self.discovery = DiscoverySession(self, scanner_factory)
+        self.discovery = DiscoverySession(
+            self, scanner_factory, self.device_registration
+        )
         self.rack = RackSession(self)
         self.test = TestEditSession(self, self.view_model)
         self.power = PowerEditSession(self)
@@ -666,6 +668,13 @@ class ConfigurationWizard(QObject):
     def _request_close(self):
         if self._shutdown_complete:
             return True
+        if (self.discovery.registration_busy
+                and not self.discovery.registration_shutdown_retry_required):
+            self.report_warning(
+                "无法退出",
+                "设备登记正在进行，请等待登记完成后再关闭窗口。",
+            )
+            return False
         coordinator = self.coordinator
         needs_confirmation = (
             coordinator.controller.is_busy or coordinator.has_instrument_worker()

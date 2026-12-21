@@ -20,6 +20,7 @@ from application.ports.device_discovery import (  # noqa: E402
 from domain.instruments.models import canonical_role  # noqa: E402
 
 MODEL_NAMES = (
+    "MODEL_SUPPORT_TEXT",
     "ROLE_LABELS",
     "SCAN_MODE_CHOICES",
     "card_display_order_key",
@@ -29,6 +30,8 @@ MODEL_NAMES = (
     "card_tooltip",
     "device_applicable",
     "device_heading",
+    "device_registrable",
+    "model_support_text",
     "order_devices_for_cards",
     "role_label",
     "subnet_from_address",
@@ -262,6 +265,35 @@ class DiscoveryModelLabelTests(unittest.TestCase):
             _device(model="N9020A", registered=False)))
         self.assertFalse(model.device_applicable(_device(model="DP832A")))
         self.assertFalse(model.device_applicable(_device(identified=False, role="power_supply")))
+
+    def test_device_registrable_depends_only_on_identity_registration_and_scan_source(self):
+        model = _model()
+        unregistered = _device(model="N9020A", registered=False)
+        self.assertTrue(model.device_registrable(unregistered, simulated=False))
+        self.assertFalse(model.device_registrable(unregistered, simulated=True))
+        self.assertFalse(model.device_registrable(
+            _device(model="N9020A", registered=False, identified=False), simulated=False))
+        self.assertFalse(model.device_registrable(
+            _device(model="N9020A", registered=True), simulated=False))
+        # 资格不依赖 status/selectable/角色：缺角色仍是未登记可登记目标。
+        self.assertFalse(model.device_applicable(unregistered))
+        self.assertFalse(unregistered.is_known)
+
+    def test_model_support_text_maps_exact_status_reason_pairs(self):
+        model = _model()
+        rows = (
+            ("unsupported", "known_rule_rejection", "当前不支持"),
+            ("undeclared", "rule_undeclared", "未声明"),
+            ("undeclared", "identity_insufficient", "信息不足"),
+            ("supported", "none", "型号规则已支持"),
+        )
+        for status, reason, expected in rows:
+            with self.subTest(status=status, reason=reason):
+                self.assertEqual(model.model_support_text(status, reason), expected)
+                self.assertNotIn("可用", expected)
+                self.assertNotIn("已连接", expected)
+        self.assertEqual(model.model_support_text("", ""), "")
+        self.assertEqual(model.model_support_text(None, None), "")
 
 
 class DiscoveryModelSubnetTests(unittest.TestCase):

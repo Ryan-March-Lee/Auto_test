@@ -16,6 +16,18 @@ from .run_flow_state import RunFlowState
 _LOG = logging.getLogger(__name__)
 
 
+class ShutdownFailure(str):
+    """Falsy failure message: callers still see a failed shutdown, while
+    :class:`WindowShutdown` can display the specific reason instead of a generic one.
+    """
+
+    def __new__(cls, message: str) -> "ShutdownFailure":
+        return super().__new__(cls, message)
+
+    def __bool__(self) -> bool:
+        return False
+
+
 @dataclass(frozen=True)
 class _WaitingRun:
     controller: object
@@ -160,7 +172,7 @@ class CloseActions:
     invalidate_wiring: Callable[[], None]
     compensate_finalization: Callable[[], bool]
     restore_configuration: Callable[[], None]
-    stop_scan: Callable[[], bool]
+    stop_scan: Callable[[], bool | str]
     release_pages: Callable[[], None]
     report_failure: Callable[[str], None]
 
@@ -260,7 +272,10 @@ class WindowShutdown:
             return failure
 
         self._step = "停止设备扫描"
-        if not actions.stop_scan():
+        stop_result = actions.stop_scan()
+        if isinstance(stop_result, str):
+            return str(stop_result) or "设备扫描线程尚未退出；窗口保持打开"
+        if not stop_result:
             return "设备扫描线程尚未退出；窗口保持打开"
         self._step = "释放页面"
         actions.release_pages()
@@ -330,4 +345,11 @@ class WindowCloseBinding(QObject):
             self.closePermitted.emit()
 
 
-__all__ = ["CloseActions", "Path2Handoff", "WindowCloseBinding", "WindowShutdown", "confirm_with_wiring"]
+__all__ = [
+    "CloseActions",
+    "Path2Handoff",
+    "ShutdownFailure",
+    "WindowCloseBinding",
+    "WindowShutdown",
+    "confirm_with_wiring",
+]

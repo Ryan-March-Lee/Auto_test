@@ -35,6 +35,21 @@ ROLE_LABELS: dict[str, str] = {
     "spectrum_analyzer": "频谱分析仪",
     POWER_SUPPLY_ROLE: "电源",
 }
+# 型号准入提示的唯一表现层映射：S3 DTO 原样携带状态/原因，只有这里转成用户可读文案。
+# 未知或尚未选角色的组合返回空串，不猜型号支持状态。
+MODEL_SUPPORT_TEXT: dict[tuple[str, str], str] = {
+    ("unsupported", "known_rule_rejection"): "当前不支持",
+    ("undeclared", "rule_undeclared"): "未声明",
+    ("undeclared", "identity_insufficient"): "信息不足",
+    ("supported", "none"): "型号规则已支持",
+}
+
+
+def model_support_text(status: Any, reason: Any) -> str:
+    """把型号规则的 ``(状态, 原因)`` 投影成对话框与卡片共用的提示文案。"""
+    status_value = getattr(status, "value", status)
+    reason_value = getattr(reason, "value", reason)
+    return MODEL_SUPPORT_TEXT.get((str(status_value or ""), str(reason_value or "")), "")
 SCAN_MODE_CHOICES: tuple[tuple[str, str], ...] = (
     (SCAN_MODE_SIMULATED, "模拟设备（离线演示）"),
     (SCAN_MODE_NETWORK, "真实网络扫描"),
@@ -83,6 +98,19 @@ def device_heading(device: Any) -> str:
 def device_applicable(device: Any) -> bool:
     """这台设备能否被应用：身份可解析，且设备表登记了固定测试角色。"""
     return bool(device.has_identity and canonical_role(device.known_role))
+
+
+def device_registrable(device: Any, *, simulated: bool) -> bool:
+    """这台设备是否具备显式登记入口的资格。
+
+    只看身份可解析、尚未登记与当前扫描结果是否真实；不从 ``status``/``selectable``
+    或角色文案推断。用户显式选角色是提交条件，不在这里预判。
+    """
+    return bool(
+        device.has_identity
+        and not getattr(device, "registered", False)
+        and not simulated
+    )
 
 
 def card_display_order_key(device: Any) -> int:
@@ -205,6 +233,7 @@ def card_tooltip(device: Any, code_detail: str = "") -> str:
 
 
 __all__ = [
+    "MODEL_SUPPORT_TEXT",
     "ROLE_LABELS",
     "SCAN_MODE_CHOICES",
     "card_display_order_key",
@@ -214,6 +243,8 @@ __all__ = [
     "card_tooltip",
     "device_applicable",
     "device_heading",
+    "device_registrable",
+    "model_support_text",
     "order_devices_for_cards",
     "role_label",
     "subnet_from_address",

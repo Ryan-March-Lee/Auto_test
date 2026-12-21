@@ -7,6 +7,7 @@ from time import monotonic
 from typing import Protocol
 
 from application.errors import AutoTestError, DeviceCapabilityError, MeasurementError, ProtocolError
+from domain.instruments.model_support import spectrum_analyzer_model_support
 
 from .transport import ScpiTransportTimeoutError
 
@@ -38,9 +39,8 @@ class SpectrumAnalyzerBandwidthError(MeasurementError, ValueError):
 
 
 def require_supported_spectrum_analyzer(identity: str) -> None:
-    """在任何带宽写入之前，对照 SCPI 身份的厂商和型号字段。"""
-    fields = [field.strip().casefold() for field in identity.split(",")]
-    if len(fields) < 2 or fields[0] not in {"ceyear", "ceyear technologies"} or fields[1] != "4082f":
+    """在任何带宽写入之前，经领域纯规则对照 SCPI 身份的前两段字段。"""
+    if not spectrum_analyzer_model_support(identity).is_supported:
         raise DeviceCapabilityError(f"固定带宽仅支持 Ceyear 4082F；频谱仪 *IDN? 返回 {identity!r}")
 
 

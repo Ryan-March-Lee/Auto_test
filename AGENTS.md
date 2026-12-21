@@ -65,6 +65,15 @@ Rules:
 
 Where a change belongs and which tests come first: visual changes stay in `presentation/qt`, business rules are added in `domain`/`application` with tests before Qt wiring, and hardware changes stay in `app`/`application`/`instrument`. `tests/test_presentation_boundaries.py` rejects new Qt imports of configuration business modules (`application.configuration_*`, `application.device_binding`, `domain.configuration.*`) against an exact registered baseline, page classes that are not listed in `REGISTERED_PAGE_MODULES` (any class ending in `Page`, whatever the file name), and page constructors that take another page or `*args`/`**kwargs`.
 
+### Known Offscreen Test Flake
+
+In `tests.integration.test_independent_configuration_wizard.RootConfigurationMigrationWizardTests`, these two tests can click the power-reference checkbox before the QML migration dialog finishes positioning:
+
+- `test_root_1_1_preview_blocks_save_and_quick_controls_confirm_upgrade`: the save spy reports zero calls.
+- `test_root_confirm_upgrade_then_run_creation_succeeds`: `migration_pending` remains true.
+
+When the failure matches this known click race (the checkbox remains unchecked and migration is rejected before saving), treat it as a non-blocking baseline test issue. Keep the original failure and exit code in the evidence. Run any checks the runner did not reach and report the exception separately from passing results. Do not skip either test in the runner or apply this exception to other failures or to changes that affect the migration flow itself.
+
 ### Real-device smoke
 
 `tests/hardware` drives real instruments; do not run it on a hunch and do not add it to ordinary discovery. Every module there calls `hardware/smoke_gate.py` before opening a VISA resource, and the gate refuses to start unless: the config is a local file under `hardware/` and not an example/template, it declares `environment: hardware_smoke` with `require_user_confirmation` and `require_empty_setup` both `true`, it contains no `REPLACE_WITH_` placeholder, `HARDWARE_SMOKE_ENABLED=1` is set, the process is not CI, and the operator confirmed the setup is unloaded:

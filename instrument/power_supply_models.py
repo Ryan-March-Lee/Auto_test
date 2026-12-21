@@ -7,16 +7,18 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from application.errors import DeviceCapabilityError, ProtocolError
+from domain.instruments.model_support import (
+    SUPPORTED_POWER_MODELS,
+    power_supply_model_support,
+)
 from domain.instruments.models import InstrumentIdentity
 
 if TYPE_CHECKING:
     from .assembly_plan import HardwareAssemblyPlan, SupplyPlan
 
 
-DP832A = "DP832A"
-DP821A = "DP821A"
-SUPPORTED_MODELS = (DP832A, DP821A)
-_RIGOL_VENDORS = frozenset({"rigol technologies", "rigol"})
+DP832A, DP821A = SUPPORTED_POWER_MODELS
+SUPPORTED_MODELS = SUPPORTED_POWER_MODELS
 
 
 @dataclass(frozen=True)
@@ -50,11 +52,7 @@ def parse_power_identity(response: str, label: str) -> InstrumentIdentity:
 
 
 def is_supported_power_identity(identity: InstrumentIdentity) -> bool:
-    return (
-        identity.vendor.casefold() in _RIGOL_VENDORS
-        and identity.model in SUPPORTED_MODELS
-        and identity.order_no is None
-    )
+    return power_supply_model_support(identity).is_supported
 
 
 def power_output_check_channels(

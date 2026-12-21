@@ -10,7 +10,6 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import launcher
-import launch_qml
 
 
 CONFIG_FIXTURE = (
@@ -610,18 +609,6 @@ class LauncherTests(unittest.TestCase):
                 self.assertIn("已退役", error.getvalue())
                 self.assertIn("独立 Qt Quick", error.getvalue())
             launch.assert_not_called()
-
-    def test_launch_qml_wrapper_uses_the_default_launcher_entry(self):
-        interpreter = Path(__file__).resolve()
-        with patch.object(launch_qml, "configured_python", return_value=interpreter), patch.object(
-            launch_qml.subprocess, "run", return_value=Mock(returncode=0)
-        ) as run:
-            self.assertEqual(launch_qml.main(), 0)
-        run.assert_called_once_with(
-            [str(interpreter), str(launch_qml.PROJECT_ROOT / "launcher.py")],
-            cwd=launch_qml.PROJECT_ROOT,
-            check=False,
-        )
 
     def test_launch_gui_has_no_widgets_fallback_keyword(self):
         with self.assertRaises(TypeError):

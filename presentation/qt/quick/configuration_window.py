@@ -63,6 +63,7 @@ class ConfigurationWizard(QObject):
         coordinator,
         scanner_factory,
         *,
+        device_registration,
         simulation_history_service_factory,
     ):
         super().__init__()
@@ -84,6 +85,7 @@ class ConfigurationWizard(QObject):
         self.coordinator = coordinator
         self.destroyed.connect(self._unregister_migration_observer)
         self.simulation_history_service_factory = simulation_history_service_factory
+        self.device_registration = device_registration
         self.welcome = WelcomeBinding(None, self)
         self.welcome.modeSelected.connect(self.start_session)
         self.welcome.loadRequested.connect(self.open_snapshot_picker)
@@ -723,8 +725,12 @@ def build_configuration_window(*, paths=None, config_path=None, scanner_factory=
     def warn(title, message):
         wizard.report_warning(title, message)
 
+    dependencies = build_coordinator_kwargs(
+        paths, config_path=config_path, include_device_registration=True,
+    )
+    device_registration = dependencies.pop("device_registration")
     coordinator = ApplicationCoordinator(
-        **build_coordinator_kwargs(paths, config_path=config_path),
+        **dependencies,
         controller=controller,
         log=lambda message: wizard.add_log_message(message), warn=warn,
         error=lambda message: warn("错误", message),
@@ -732,6 +738,7 @@ def build_configuration_window(*, paths=None, config_path=None, scanner_factory=
     wizard = ConfigurationWizard(
         coordinator,
         scanner_factory or build_device_scanner_factory(paths),
+        device_registration=device_registration,
         simulation_history_service_factory=build_simulation_history_service_factory(paths),
     )
     coordinator.add_finalization_settled_observer(wizard._restore_test_config_page)

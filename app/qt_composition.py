@@ -31,6 +31,7 @@ from application.configuration_migration import (
     execute_root_configuration_migration,
     preview_configuration_migration,
 )
+from application.device_registration import DeviceRegistrationService
 from application.gui_data_service import GuiDataService
 from application.run_history_service import RunHistoryService
 from application.run_stage_adoption import ExternalStageResultAdoption
@@ -63,6 +64,7 @@ from infrastructure.persistence.configuration_snapshot_repository import (
 from infrastructure.persistence.configuration_migration_log import (
     FileConfigurationMigrationAuditLog,
 )
+from infrastructure.persistence.device_registration import FileDeviceRegistration
 from infrastructure.persistence.instrument_registry import InstrumentRegistry
 from infrastructure.persistence.run_deletion import FileRunDeletion
 from infrastructure.persistence.run_directory import default_runs_root
@@ -223,6 +225,12 @@ def build_mock_data_paths(paths: PathService | None = None) -> MockDataPathServi
     return MockDataPathService((paths or DEFAULT_PATHS).project_root)
 
 
+def build_device_registration_service(
+    paths: PathService | None = None,
+) -> DeviceRegistrationService:
+    return DeviceRegistrationService(FileDeviceRegistration(paths or DEFAULT_PATHS))
+
+
 def build_device_scanner_factory(
     paths: PathService | None = None,
 ) -> Any:
@@ -347,6 +355,7 @@ def build_coordinator_kwargs(
     paths: PathService | None = None,
     *,
     config_path: Path | None = None,
+    include_device_registration: bool = False,
 ) -> dict[str, Any]:
     """Assemble every explicit dependency consumed by a Qt startup entry.
 
@@ -356,6 +365,8 @@ def build_coordinator_kwargs(
     """
     paths = paths or default_paths()
     kwargs = build_coordinator_factory_kwargs(paths)
+    if include_device_registration:
+        kwargs["device_registration"] = build_device_registration_service(paths)
     snapshots = build_configuration_snapshot_repository(paths)
     gui_data_service = build_gui_data_service(paths, config_path=config_path)
     migration_audit_log = build_configuration_migration_audit_log(paths)
@@ -402,6 +413,7 @@ __all__ = [
     "build_configuration_migration_audit_log",
     "build_configuration_template_loader",
     "build_device_scanner_factory",
+    "build_device_registration_service",
     "build_gui_data_service",
     "build_instrument_worker_factories",
     "build_mock_data_paths",

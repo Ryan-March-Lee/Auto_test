@@ -11,13 +11,17 @@ from PySide6.QtCore import QCoreApplication
 from app.qt_composition import (
     build_coordinator_factory_kwargs,
     build_coordinator_kwargs,
+    build_device_scanner_factory,
     build_instrument_worker_factories,
     build_runtime_factories,
     build_simulation_history_service_factory,
     build_stage_result_adoption,
     default_paths,
 )
+from application.dto.device_registration import DeviceRegistrationRequest
 from application.dto.prepared_run import PreparedRun
+from application.ports.device_discovery import SCAN_MODE_NETWORK, SCAN_MODE_SIMULATED
+from domain.instruments.models import InstrumentEndpoint, InstrumentIdentity
 from infrastructure.filesystem.paths import DEFAULT_PATHS, PathService
 from presentation.qt.coordinator_factories import CoordinatorFactories
 from presentation.qt.workers import (
@@ -88,6 +92,30 @@ class QtCompositionFactoryTests(unittest.TestCase):
 
     def test_default_paths_are_owned_by_the_application_composition_root(self):
         self.assertIs(default_paths(), DEFAULT_PATHS)
+
+    def test_window_registration_uses_supplied_paths_and_scanning_is_read_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = PathService(Path(directory))
+            service = build_coordinator_kwargs(paths, include_device_registration=True)[
+                "device_registration"
+            ]
+            raw_idn = "Ceyear,4082F,12345678,1.0"
+            identity = InstrumentIdentity.from_idn(raw_idn)
+            request = DeviceRegistrationRequest(
+                identity, raw_idn, "spectrum_analyzer", InstrumentEndpoint("192.0.2.5"),
+                SCAN_MODE_NETWORK,
+            )
+            scanner_factory = build_device_scanner_factory(paths)
+            self.assertFalse(paths.instruments_file.exists())
+            service.register(request)
+            before = paths.instruments_file.read_bytes()
+
+            with patch("app.qt_composition.InstrumentRegistry.register_new") as register:
+                result = scanner_factory(SCAN_MODE_SIMULATED).scan("192.0.2.5/32")
+                register.assert_not_called()
+            self.assertTrue(any(device.registered and device.device_key == identity.device_key
+                                for device in result.devices))
+            self.assertEqual(paths.instruments_file.read_bytes(), before)
 
     def test_simulation_history_factory_keeps_the_simulation_scope(self):
         with tempfile.TemporaryDirectory() as directory:

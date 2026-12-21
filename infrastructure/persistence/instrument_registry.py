@@ -73,7 +73,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from domain.instruments.labels import InstrumentLabelError, generate_instrument_label
+from domain.instruments.labels import (
+    InstrumentLabelError,
+    generate_instrument_label,
+    label_candidates,
+)
 from domain.instruments.models import (
     POWER_SUPPLY_ROLE,
     TEST_ROLES,
@@ -144,6 +148,95 @@ class InstrumentRegistryLabelConflictError(InstrumentRegistryConflictError):
             f"设备表 {path} 中设备 {device_key!r} 与 {other_device_key!r} "
             f"的标签 {label!r} 冲突；标签同时作为 supply_id，保存时不会自动改名，"
             "请重读设备表并由操作员明确处理",
+        )
+
+
+class InstrumentRegistryTargetExistsError(InstrumentRegistryError):
+    """单设备登记的目标身份已经存在于设备表中；即使内容相同也不幂等成功。"""
+
+    def __init__(
+        self,
+        path: Path,
+        device_key: str,
+        *,
+        existing_entry: Any,
+    ) -> None:
+        self.path = path
+        self.device_key = device_key
+        self.existing_entry = copy.deepcopy(existing_entry)
+        super().__init__(
+            f"设备表 {path} 中目标设备 {device_key!r} 已登记，拒绝重复登记"
+        )
+
+
+class InstrumentRegistryLabelGenerationError(InstrumentRegistryError):
+    """单设备登记无法为目标分配可用缩写码（候选用尽或完整设备码不可派生）。"""
+
+    def __init__(
+        self,
+        path: Path,
+        device_key: str,
+        full_code: str,
+        reason: BaseException,
+        *,
+        occupied: Iterable[tuple[str, Any]] = (),
+    ) -> None:
+        self.path = path
+        self.device_key = device_key
+        self.full_code = full_code
+        self.reason = str(reason)
+        self.occupied = tuple(occupied)
+        occupant_text = ""
+        if self.occupied:
+            occupant_text = "；候选标签已被 " + "、".join(
+                f"{other_key!r} 的 {label!r}" for other_key, label in self.occupied
+            ) + " 占用"
+        super().__init__(
+            f"设备表 {path} 中目标设备 {device_key!r}（完整设备码 {full_code!r}）"
+            f"无法分配缩写设备码：{reason}{occupant_text}"
+        )
+
+
+class InstrumentRegistryCommitPendingError(RuntimeError):
+    """原子替换已完成但释放保存锁失败：提交结果未确认，只能只读核对盘面。
+
+    携带本次目标与预期字段供上层（S3 适配器）只读重载后核对完整身份、角色、地址与
+    短码；不得据此断言确定未写入、自动重试或回滚。
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        device_key: str,
+        *,
+        identity: InstrumentIdentity,
+        role: str,
+        endpoint: InstrumentEndpoint,
+        label: str,
+        expected_entry: Mapping[str, Any],
+        cause: BaseException,
+    ) -> None:
+        self.path = path
+        self.device_key = device_key
+        self.identity = identity
+        self.role = role
+        self.endpoint = endpoint
+        self.label = label
+        self.expected = {
+            "device_key": device_key,
+            "vendor": identity.vendor,
+            "model": identity.model,
+            "full_code": identity.full_code,
+            "role": role,
+            "label": label,
+            "ip": normalize_text(endpoint.ip),
+        }
+        self.expected_entry = copy.deepcopy(dict(expected_entry))
+        self.lock_error = cause
+        super().__init__(
+            f"设备表 {path} 中目标设备 {device_key!r} 写入后的保存锁释放失败："
+            "提交结果未确认，请只读重载设备表核对本次目标，不要自动重试或回滚"
+            f"（{cause}）"
         )
 
 
@@ -588,6 +681,164 @@ class InstrumentRegistry:
             self._baseline_file_existed = True
             return path
 
+    def register_new(
+        self,
+        identity: InstrumentIdentity,
+        role: str,
+        endpoint: InstrumentEndpoint,
+    ) -> Instrument:
+        """在保存锁内只追加一台新登记设备，不规范化或改写任何非目标条目。
+
+        事务顺序：取得路径锁 → 重读并校验最新整表 → 确认完整 ``device_key`` 不存在
+        （内容完全相同的重复请求也拒绝）→ 从当前冻结标签分配目标短码 → 构造唯一目标
+        记录并附当前 endpoint → 整表校验 → 原子替换。原子替换前任何失败都不改变盘面
+        与实例内存；替换后释放锁失败抛 :class:`InstrumentRegistryCommitPendingError`
+        并附带目标与预期字段，由上层只读核盘，不自动重试或回滚。
+        """
+        if not isinstance(identity, InstrumentIdentity):
+            raise InstrumentRegistryError("单设备登记需要结构化的 InstrumentIdentity")
+        vendor = normalize_vendor(identity.vendor)
+        model = normalize_model(identity.model)
+        full_code = normalize_full_code(identity.full_code)
+        raw_idn = identity.raw_idn
+        if not vendor or not model or not full_code:
+            raise InstrumentRegistryError(
+                "单设备登记的设备身份不完整：厂商、型号与完整设备码均为必填"
+            )
+        role_value = normalize_role(role)
+        if role_value is None:
+            raise InstrumentRegistryError(
+                f"单设备登记需要明确角色 {list(TEST_ROLES)} 之一，实际 {role!r}"
+            )
+        if not isinstance(endpoint, InstrumentEndpoint):
+            raise InstrumentRegistryError(
+                f"单设备登记需要 InstrumentEndpoint 当前地址，实际 {endpoint!r}"
+            )
+        ip_text = normalize_text(endpoint.ip)
+        if not ip_text:
+            raise InstrumentRegistryError("单设备登记需要非空当前地址")
+        normalized_identity = InstrumentIdentity(
+            vendor=vendor,
+            model=model,
+            full_code=full_code,
+            raw_idn=raw_idn,
+            order_no=normalize_text(identity.order_no) or None,
+            firmware=normalize_text(identity.firmware) or None,
+        )
+        device_key = normalized_identity.device_key
+        timestamp = utc_now_iso()
+        mac_text = normalize_text(endpoint.mac).upper().replace(":", "-") or None
+        endpoint_entry = {
+            "ip": ip_text,
+            "mac": mac_text,
+            "idn_port": endpoint.idn_port,
+            "scpi_port": endpoint.scpi_port,
+            "visa_address": normalize_text(endpoint.visa_address) or None,
+            "source": normalize_text(endpoint.source) or "scan",
+            "last_seen": normalize_text(endpoint.last_seen_at) or timestamp,
+        }
+        active_path = self.path
+        committed: dict[str, Any] | None = None
+        target_entry: dict[str, Any] | None = None
+        label: str | None = None
+        written_path: Path | None = None
+        write_completed = False
+        try:
+            with registry_save_lock(self.path) as target:
+                active_path = target
+                if target.exists():
+                    payload = read_json(target)
+                    if not isinstance(payload, dict):
+                        raise InstrumentRegistryError(
+                            f"设备表根节点必须是对象: {target}"
+                        )
+                    latest = payload
+                else:
+                    latest = _empty_document()
+                _validate_document(latest)
+                for entry in latest["instruments"]:
+                    if _entry_device_key(entry) == device_key:
+                        raise InstrumentRegistryTargetExistsError(
+                            target, device_key, existing_entry=entry
+                        )
+                frozen_labels = [
+                    entry.get("label")
+                    for entry in latest["instruments"]
+                    if isinstance(entry, Mapping)
+                ]
+                try:
+                    label = generate_instrument_label(full_code, frozen_labels)
+                except InstrumentLabelError as error:
+                    try:
+                        candidate_keys = {
+                            normalize_text(candidate).upper()
+                            for candidate in label_candidates(full_code)
+                        }
+                    except InstrumentLabelError:
+                        candidate_keys = set()
+                    occupied = [
+                        (_entry_device_key(entry), entry.get("label"))
+                        for entry in latest["instruments"]
+                        if normalize_text(entry.get("label")).upper()
+                        in candidate_keys
+                    ]
+                    raise InstrumentRegistryLabelGenerationError(
+                        target,
+                        device_key,
+                        full_code,
+                        error,
+                        occupied=occupied,
+                    ) from error
+                target_entry = {
+                    "vendor": vendor,
+                    "model": model,
+                    "full_code": full_code,
+                    "label": label,
+                    "order_no": normalized_identity.order_no,
+                    "firmware": normalized_identity.firmware,
+                    "options": [],
+                    "role": role_value,
+                    "status": DeviceStatus.UNKNOWN.value,
+                    "current_ip": ip_text,
+                    "notes": None,
+                    "first_seen_at": timestamp,
+                    "last_seen_at": timestamp,
+                    "known_ips": [endpoint_entry],
+                }
+                committed = copy.deepcopy(latest)
+                committed["updated_at"] = timestamp
+                committed.setdefault("schema_version", SCHEMA_VERSION)
+                committed["instruments"] = [
+                    *committed["instruments"],
+                    target_entry,
+                ]
+                _raise_for_label_conflicts(target, committed)
+                _validate_document(committed)
+                written_path = write_json_atomic(target, committed)
+                write_completed = True
+        except InstrumentRegistryLockError as error:
+            if write_completed:
+                assert committed is not None and target_entry is not None and label is not None
+                raise InstrumentRegistryCommitPendingError(
+                    active_path,
+                    device_key,
+                    identity=normalized_identity,
+                    role=role_value,
+                    endpoint=endpoint,
+                    label=label,
+                    expected_entry=target_entry,
+                    cause=error,
+                ) from error
+            raise
+        assert committed is not None and written_path is not None
+        self.path = written_path
+        self._document = committed
+        self._baseline = copy.deepcopy(committed)
+        self._baseline_file_existed = True
+        created = self.get_by_device_key(device_key)
+        assert created is not None
+        return created
+
     def reload(self) -> None:
         if self.path.exists():
             payload = read_json(self.path)
@@ -849,10 +1100,13 @@ class InstrumentRegistry:
 __all__ = [
     "DEFAULT_REGISTRY_FILENAME",
     "InstrumentRegistry",
+    "InstrumentRegistryCommitPendingError",
     "InstrumentRegistryConflictError",
     "InstrumentRegistryError",
     "InstrumentRegistryLabelConflictError",
+    "InstrumentRegistryLabelGenerationError",
     "InstrumentRegistryLockError",
+    "InstrumentRegistryTargetExistsError",
     "MAX_KNOWN_IPS",
     "SCHEMA_VERSION",
     "default_registry_path",

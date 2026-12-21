@@ -158,6 +158,13 @@ JSON_WRITE_SITES = {
         "设备表 instruments.json",
         CATEGORY_OTHER_JSON,
     ),
+    (
+        "infrastructure/persistence/instrument_registry.py",
+        "InstrumentRegistry.register_new",
+    ): (
+        "设备表单设备登记追加（只追加目标并原子替换 instruments.json）",
+        CATEGORY_OTHER_JSON,
+    ),
     ("infrastructure/persistence/json_result_repository.py", "save_json_result"): (
         "测量结果明细 JSON",
         CATEGORY_OTHER_JSON,

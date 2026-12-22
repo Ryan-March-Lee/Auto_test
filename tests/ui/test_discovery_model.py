@@ -266,11 +266,11 @@ class DiscoveryModelLabelTests(unittest.TestCase):
         self.assertFalse(model.device_applicable(_device(model="DP832A")))
         self.assertFalse(model.device_applicable(_device(identified=False, role="power_supply")))
 
-    def test_device_registrable_depends_only_on_identity_registration_and_scan_source(self):
+    def test_device_registrable_depends_only_on_identity_and_registration(self):
         model = _model()
         unregistered = _device(model="N9020A", registered=False)
         self.assertTrue(model.device_registrable(unregistered, simulated=False))
-        self.assertFalse(model.device_registrable(unregistered, simulated=True))
+        self.assertTrue(model.device_registrable(unregistered, simulated=True))
         self.assertFalse(model.device_registrable(
             _device(model="N9020A", registered=False, identified=False), simulated=False))
         self.assertFalse(model.device_registrable(

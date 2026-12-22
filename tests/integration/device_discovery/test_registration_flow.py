@@ -316,7 +316,7 @@ class RegistrationFlowIntegrationTests(unittest.TestCase):
             registry.get_by_device_key(InstrumentIdentity.from_idn(SPECTRUM_SUPPORTED).device_key)
         )
 
-        # 模拟结果之后切到真实网络：当前来源仍是模拟，拒绝登记直到重扫。
+        # 模拟扫描允许本地登记，但不得写入正式设备表；重扫恢复演示初始状态。
         self.paths.instruments_file.unlink(missing_ok=True)
         simulated_responses = {
             ("192.0.2.2", 5025): "Keysight Technologies,N9020A,UNK0001,A.18.21",
@@ -325,25 +325,41 @@ class RegistrationFlowIntegrationTests(unittest.TestCase):
         self.run_scan(second)
         self.assertTrue(second.simulated)
         key2 = second.dealCards[0]["key"]
-        self.assertFalse(_row_value(second, 0, "registrable"))
+        self.assertTrue(_row_value(second, 0, "registrable"))
         second.chooseMode(1)
         self.assertEqual(second.discovery_state()["mode"], 1)
         self.assertTrue(second.simulated)
-        self.assertFalse(_row_value(second, 0, "registrable"))
+        self.assertTrue(_row_value(second, 0, "registrable"))
+        host = self.mount(second)
+        register_button = quick_control(host, "registerDeviceButton")
+        self.assertTrue(register_button.property("visible"))
         with patch.object(self.service, "register", wraps=self.service.register) as register:
             second.openRegister(key2)
-            self.assertFalse(second.registerDialogOpen)
+            self.assertTrue(second.registerDialogOpen)
+            second.chooseRegisterRole("spectrum_analyzer")
+            self.assertTrue(second.registerConfirmEnabled)
             second.confirmRegister()
+            self.assertTrue(pump_until(lambda: not second.registration_busy, timeout_ms=3000))
             register.assert_not_called()
+        self.assertTrue(second._devices[key2].registered)
+        self.assertFalse(second.dealCards[0]["registrable"])
+        self.assertFalse(register_button.property("visible"))
         self.assertFalse(self.paths.instruments_file.exists())
         self.assertFalse(second.registerDialogOpen)
 
-        # 重扫网络结果后当前来源才切换为真实。
+        # 每次模拟重扫都重置为未登记演示设备。
+        second.chooseMode(0)
         second.request("scan")
         self.finish_scan(second)
-        self.assertFalse(second.simulated)
+        self.assertTrue(second.simulated)
         self.assertTrue(_row_value(second, 0, "registrable"))
-        second.chooseMode(0)
+        self.assertFalse(second._devices[second.dealCards[0]["key"]].registered)
+        self.assertTrue(quick_control(host, "registerDeviceButton").property("visible"))
+
+        # 重新扫描真实网络结果后仍走正式登记入口。
+        second.chooseMode(1)
+        second.request("scan")
+        self.finish_scan(second)
         self.assertFalse(second.simulated)
         self.assertTrue(_row_value(second, 0, "registrable"))
 

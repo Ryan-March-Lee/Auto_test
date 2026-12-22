@@ -103,13 +103,12 @@ def device_applicable(device: Any) -> bool:
 def device_registrable(device: Any, *, simulated: bool) -> bool:
     """这台设备是否具备显式登记入口的资格。
 
-    只看身份可解析、尚未登记与当前扫描结果是否真实；不从 ``status``/``selectable``
+    只看身份可解析、尚未登记；不从 ``status``/``selectable``
     或角色文案推断。用户显式选角色是提交条件，不在这里预判。
     """
     return bool(
         device.has_identity
         and not getattr(device, "registered", False)
-        and not simulated
     )
 
 

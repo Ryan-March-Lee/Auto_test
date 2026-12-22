@@ -11,6 +11,7 @@ from PySide6.QtCore import Property, QUrl, Signal, Slot
 from application.dto.device_registration import (
     DeviceRegistrationLookupStatus,
     DeviceRegistrationRequest,
+    DeviceRegistrationResult,
 )
 from application.ports.device_discovery import (
     DEMO_SUBNET,
@@ -23,9 +24,12 @@ from application.ports.device_registration import (
 )
 from domain.instruments.models import (
     DEVICE_ROLES,
+    DeviceStatus,
+    Instrument,
     POWER_SUPPLY_ROLE,
     InstrumentEndpoint,
 )
+from domain.instruments.labels import generate_instrument_label
 
 from ..background_task import BackgroundTaskRunner
 from ..discovery_flow import DiscoveryFlow, DiscoveryPhase
@@ -347,6 +351,11 @@ class DiscoverySession(DeviceListModel):
                 return ShutdownFailure(self._registration_shutdown_message)
             task = self._registration_task
             if task is not None:
+                if task.source == SCAN_MODE_SIMULATED:
+                    self._registration_task = None
+                    self._registration_capture = None
+                    self._registration_shutdown_retry = False
+                    return True
                 message = self._confirm_registration_disk(task)
                 self._registration_shutdown_message = message
                 self._registration_shutdown_retry = True
@@ -356,6 +365,8 @@ class DiscoverySession(DeviceListModel):
         return True
 
     def _confirm_registration_disk(self, task):
+        if task.source == SCAN_MODE_SIMULATED:
+            return "模拟登记只存在于本次扫描结果，没有写入设备表。"
         service = self.device_registration
         capture = self._registration_capture or {}
         result = capture.get("result")
@@ -481,8 +492,6 @@ class DiscoverySession(DeviceListModel):
             return "当前不在设备发现页，不能登记"
         if self._flow.phase is not DiscoveryPhase.INTERACTIVE:
             return "当前结果尚不可操作，请等待结果稳定后再登记"
-        if self._simulated:
-            return "模拟扫描结果不能登记，请使用真实网络扫描"
         if self._runner.busy:
             return "设备登记正在进行，请等待完成后再操作"
         if key not in self._devices:
@@ -655,7 +664,7 @@ class DiscoverySession(DeviceListModel):
                 scpi_port=device.port,
                 visa_address=getattr(device, "visa_address", None),
             ),
-            scan_source=SCAN_MODE_NETWORK,
+            scan_source=(SCAN_MODE_SIMULATED if self._simulated else SCAN_MODE_NETWORK),
         )
         task = _RegistrationTask(
             session_generation=self._generation,
@@ -673,7 +682,10 @@ class DiscoverySession(DeviceListModel):
         capture = {"result": None}
 
         def work():
-            result = service.register(request)
+            if self._simulated:
+                result = self._simulated_registration_result(device, role, request.endpoint)
+            else:
+                result = service.register(request)
             capture["result"] = result
             return result
 
@@ -704,6 +716,35 @@ class DiscoverySession(DeviceListModel):
         # 才能在同一轮转换里禁用登记、取消、角色与页面变异入口。
         self._refresh()
 
+    def _simulated_registration_result(self, device, role, endpoint):
+        existing_labels = (
+            getattr(current, "label", None)
+            for current in self._devices.values()
+            if current is not device
+        )
+        label = generate_instrument_label(device.identity.full_code, existing_labels)
+        instrument = Instrument(
+            id=0,
+            vendor=device.identity.vendor,
+            model=device.identity.model,
+            full_code=device.identity.full_code,
+            device_key=device.identity.device_key,
+            order_no=device.identity.order_no,
+            firmware=device.identity.firmware,
+            status=DeviceStatus.UNKNOWN,
+            role=role,
+            endpoints=(endpoint,),
+            label=label,
+        )
+        preview = self.device_registration.preview(
+            identity=device.identity, raw_idn=device.idn, role=role
+        )
+        return DeviceRegistrationResult(
+            instrument,
+            preview.model_support_status,
+            preview.model_support_reason,
+        )
+
     def _task_is_current(self, task):
         if task is None or task is not self._registration_task:
             return False
@@ -724,7 +765,8 @@ class DiscoverySession(DeviceListModel):
             return False
         if device.ip != task.ip or device.port != task.port:
             return False
-        if self._simulated or task.source != SCAN_MODE_NETWORK:
+        expected_source = SCAN_MODE_SIMULATED if self._simulated else SCAN_MODE_NETWORK
+        if task.source != expected_source or task.request.scan_source != expected_source:
             return False
         if task.role not in DEVICE_ROLES:
             return False

@@ -485,16 +485,20 @@ class DiscoveryRegistrationUiTests(unittest.TestCase):
         self.assertIs(session2.phase(), DiscoveryPhase.INTERACTIVE)
         self.assertTrue(session2.discovery_state()["registerAvailable"])
 
-        # 模拟结果不可登记：资格与当前扫描来源绑定，不随下拉模式变化。
+        # 模拟结果允许本地登记：资格与当前扫描结果绑定，不随下拉模式变化。
         simulated_device = _device(idn="Rohde&Schwarz,SMW200A,105462,1.0")
         session3, _ = self.make_session([simulated_device], service=service, simulated=True)
         key3 = session3.dealCards[0]["key"]
-        self.assertFalse(_row_value(session3, 0, "registrable"))
+        self.assertTrue(_row_value(session3, 0, "registrable"))
         session3.chooseMode(1)
-        self.assertFalse(_row_value(session3, 0, "registrable"))
+        self.assertTrue(_row_value(session3, 0, "registrable"))
         session3.openRegister(key3)
-        self.assertFalse(session3.registerDialogOpen)
-        self.assertEqual(session3._devices, {key3: simulated_device})
+        self.assertTrue(session3.registerDialogOpen)
+        session3.chooseRegisterRole("signal_generator")
+        session3.confirmRegister()
+        self.assertTrue(pump_until(lambda: not session3.registration_busy, timeout_ms=3000))
+        self.assertTrue(session3._devices[key3].registered)
+        self.assertFalse(service.register_calls)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from PySide6.QtCore import QCoreApplication, QEvent, QSize
+from PySide6.QtQuick import QQuickItem
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -24,14 +25,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 class _TestPlotHost(QmlTestHost, _AggPlot):
     """Test-only Qt Quick widget mount around the shared plot scheduling mixin."""
 
-    def __init__(self, parent=None, panels=None, *, draw_interval_ms=_AggPlot.DRAW_INTERVAL_MS):
+    def __init__(self, parent=None, panels=None, *, draw_interval_ms=_AggPlot.DRAW_INTERVAL_MS, zoom_controls=True):
         super().__init__(parent)
         self.setObjectName("quickPlotPanel")
         self.setMinimumSize(480, 370)
         self._setup_frame("plot", draw_interval_ms)
         self.engine().addImageProvider("plot", self._provider)
         self.load_component("PlotFrame.qml", {
-            "adapter": self._adapter, "frequencyNavigation": False,
+            "adapter": self._adapter, "frequencyNavigation": False, "zoomControls": zoom_controls,
         })
         self._init_plot(panels)
 
@@ -156,6 +157,26 @@ ApplicationWindow {{
         chart.flush_pending()
         self.assertGreater(chart.adapter.revision, revision)
         self.assertEqual(len(chart._overlay_regions), 1)
+
+    def test_plot_without_zoom_controls_keeps_fitted_frame_and_refreshes_data(self):
+        chart = _TestPlotHost(panels=CABLE_LOSS_PANELS, zoom_controls=False)
+        self.addCleanup(destroy_widgets, chart)
+        chart.resize(820, 540)
+        chart.show()
+        chart.update_plot({"series": {"cable1": ([2.4, 3.5], [1.0, 2.0])}})
+        chart.flush_pending()
+        root = chart.rootObject()
+        for name in ("plotZoomOut", "plotZoomIn", "plotZoomReset"):
+            self.assertIsNone(root.findChild(QQuickItem, name))
+        frame = quick_control(chart, "plotFrame")
+        old_source = frame.property("source")
+        self.assertTrue(old_source)
+        self.assertGreater(frame.property("sourceSize").width(), 0)
+        self.assertFalse(chart.grabFramebuffer().isNull())
+        chart.update_plot({"series": {"cable1": ([2.4, 3.5], [3.0, 4.0])}})
+        chart.flush_pending()
+        self.assertNotEqual(frame.property("source"), old_source)
+        self.assertEqual(list(chart.ax1.lines[0].get_ydata()), [3.0, 4.0])
 
     def test_empty_plot_resets_zoom_before_next_frequency(self):
         chart = self._chart()

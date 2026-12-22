@@ -118,6 +118,7 @@ Item {
                     plot: root.history.plot
                     theme: root.theme
                     frequencyNavigation: false
+                    zoomControls: true
                 }
             }
         }

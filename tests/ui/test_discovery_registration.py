@@ -359,17 +359,9 @@ class DiscoveryRegistrationUiTests(unittest.TestCase):
                     "address": session.dealCards[0]["address"],
                     "status": session.dealCards[0]["status"],
                     "registrable": session.dealCards[0]["registrable"],
-                    "modelSupportStatus": status,
-                    "modelSupportReason": reason,
-                    "modelSupportText": expected_text,
                 })
-                card_label = quick_control(card_host, "modelSupportLabel")
-                self.assertTrue(card_label.property("visible"))
-                self.assertEqual(card_label.property("text"), expected_text)
-                if reason in ("rule_undeclared", "identity_insufficient"):
-                    self.assertNotEqual(card_label.property("text"), "当前不支持")
-                self.assertNotIn("可用", card_label.property("text"))
-                self.assertNotIn("已连接", card_label.property("text"))
+                with self.assertRaisesRegex(AssertionError, "modelSupportLabel"):
+                    quick_control(card_host, "modelSupportLabel")
 
     def test_unsupported_confirm_registers_once_keeps_hint_and_never_applies(self):
         service = _FakeRegistrationService(
@@ -444,7 +436,6 @@ class DiscoveryRegistrationUiTests(unittest.TestCase):
         card_host = self.mount("DiscoveryDeviceCard.qml", {
             "theme": quick_theme(),
             "code": session2.dealCards[0]["code"],
-            "modelSupportText": "",
             "registrable": _row_value(session2, 0, "registrable"),
         })
         register_button = quick_control(card_host, "registerDeviceButton")

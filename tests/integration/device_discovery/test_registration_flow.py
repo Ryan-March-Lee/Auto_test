@@ -430,10 +430,7 @@ class RegistrationFlowIntegrationTests(unittest.TestCase):
                 self.app.processEvents()
                 self.assertTrue(session._devices[key].registered)
                 card = quick_control(host, "discovered_" + key)
-                card_label = _first_named(card, "modelSupportLabel")
-                self.assertIsNotNone(card_label)
-                self.assertTrue(card_label.property("visible"))
-                self.assertEqual(card_label.property("text"), expected_text)
+                self.assertIsNone(_first_named(card, "modelSupportLabel"))
                 self.assertEqual(wizard.apply_calls, [])
                 self.assertEqual(wizard.connect_calls, [])
                 self.assertEqual(session.selected_items(), [])
@@ -476,10 +473,7 @@ class RegistrationFlowIntegrationTests(unittest.TestCase):
                     self.assertEqual(reload_wizard.connect_calls, [])
                     reload_host = self.mount(reloaded_session)
                     reloaded_card = quick_control(reload_host, "discovered_" + reloaded_key)
-                    reloaded_label = _first_named(reloaded_card, "modelSupportLabel")
-                    self.assertIsNotNone(reloaded_label)
-                    self.assertTrue(reloaded_label.property("visible"))
-                    self.assertEqual(reloaded_label.property("text"), "当前不支持")
+                    self.assertIsNone(_first_named(reloaded_card, "modelSupportLabel"))
 
                     # 手动勾选后既有 apply 链仍可用，不自动连接。
                     session.request("apply")

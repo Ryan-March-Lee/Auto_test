@@ -541,9 +541,6 @@ Item {
                         selectable: cardWrapper.selectable
                         registrable: cardWrapper.registrable
                         registerEnabled: root.form.state.registerAvailable === true
-                        modelSupportStatus: cardWrapper.modelSupportStatus
-                        modelSupportReason: cardWrapper.modelSupportReason
-                        modelSupportText: cardWrapper.modelSupportText
                         cardEnabled: root.form.state.editable
                             && !root.form.state.scanning && !root.dealRunning
                             && !root.dealPending

@@ -29,9 +29,6 @@ Item {
     //: 显式登记资格、型号投影与入口状态：角色来自 S3 DTO 的逐值投影。
     property bool registrable: false
     property bool registerEnabled: true
-    property string modelSupportStatus: ""
-    property string modelSupportReason: ""
-    property string modelSupportText: ""
     //: 卡片是否可点：``enabled`` 是 QQuickItem 自带属性，这里用独立名字避免遮蔽。
     property bool cardEnabled: true
     //: 卡片整体缩放：结果区排不下 6 张时等比收窄（Widgets 侧 CARD_MIN_WIDTH…CARD_WIDTH）。
@@ -65,24 +62,6 @@ Item {
         onEntered: card.hovered = true
         onExited: card.hovered = false
         onClicked: card.activated()
-    }
-
-    Text {
-        objectName: "modelSupportLabel"
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.bottom: registerButton.top
-        anchors.bottomMargin: 4
-        anchors.leftMargin: 10
-        anchors.rightMargin: 10
-        visible: card.modelSupportText.length > 0
-        text: card.modelSupportText
-        horizontalAlignment: Text.AlignHCenter
-        elide: Text.ElideRight
-        color: card.theme.text_secondary
-        font.family: "Microsoft YaHei UI"
-        font.pointSize: card.theme.fontSmall
-        z: 2
     }
 
     MeasurementButton {

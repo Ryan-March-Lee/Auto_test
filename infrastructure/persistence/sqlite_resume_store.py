@@ -202,6 +202,34 @@ class SqliteResumeStore(ResumeStorePort):
     def available(self) -> bool:
         return self._path.is_file()
 
+    @classmethod
+    def for_production(
+        cls,
+        database_path: PathLike,
+        *,
+        read_only: bool = False,
+        create_schema: bool = True,
+        clock: Callable[[], str] | None = None,
+    ) -> "SqliteResumeStore":
+        """按 S1.3 探针证据选定的生产存储策略构造存档适配器。
+
+        日志模式/同步级别/忙等待一律取自 :mod:`resume_storage_policy` 中被证据选定
+        的生产策略，调用方不得在此处另选模式；无候选通过时 ``require_storage_profile``
+        抛错并保持清晰失败状态，阻止据未定案参数进行生产发布。
+        """
+        from infrastructure.persistence import resume_storage_policy
+
+        profile = resume_storage_policy.require_storage_profile()
+        return cls(
+            database_path,
+            read_only=read_only,
+            create_schema=create_schema,
+            journal_mode=profile.journal_mode,
+            synchronous=profile.synchronous,
+            busy_timeout_ms=profile.busy_timeout_ms,
+            clock=clock,
+        )
+
     # ------------------------------------------------------------------
     # 连接、事务与完整性
     # ------------------------------------------------------------------

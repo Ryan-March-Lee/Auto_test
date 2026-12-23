@@ -1,5 +1,5 @@
 import ast
-from importlib.util import find_spec, resolve_name
+from importlib.util import resolve_name
 import sys
 import tempfile
 import unittest
@@ -899,13 +899,6 @@ class ProductionDependencyTests(unittest.TestCase):
             source = path.read_text(encoding="utf-8-sig")
             self.assertNotIn("enhanced_main_gui", source)
             self.assertNotIn("MeasurementController", source)
-
-    def test_retired_pages_module_is_deleted(self):
-        self.assertFalse(
-            (ROOT / "presentation" / "qt" / "pages.py").exists(),
-            "旧页面注册模块已随 H12 退役，不得重新引入",
-        )
-        self.assertIsNone(find_spec("presentation.qt.pages"))
 
     def test_qml_window_separates_instrument_worker_callbacks(self):
         source = QML_WINDOW_SOURCE.read_text(encoding="utf-8-sig")

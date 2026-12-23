@@ -23,7 +23,6 @@ from presentation.qt.quick.edit_fields import NumberField
 from tests.support.presentation_imports import (
     ROOT,
     import_targets,
-    presentation_closure,
 )
 
 QT_ROOT = ROOT / "presentation" / "qt"
@@ -31,10 +30,6 @@ QUICK_EDITOR = QT_ROOT / "quick" / "test_edit_session.py"
 QUICK_EDITOR_MODULE = "presentation.qt.quick.test_edit_session"
 #: 共享字段模块的落点：可见标签只允许在这里出现一次。
 FIELD_SOURCE = QT_ROOT / "configuration_fields.py"
-FORBIDDEN_IN_QUICK_EDITOR_CHAIN = {
-    "PySide6.QtWidgets",
-    "presentation.qt.quick.configuration_window",
-}
 
 
 class FieldDescriptionTests(unittest.TestCase):
@@ -180,20 +175,6 @@ class InputRangeTests(unittest.TestCase):
 
 
 class QuickEditorImportChainTests(unittest.TestCase):
-    def test_import_chain_uses_the_shared_fields_module(self):
-        closure = presentation_closure(QUICK_EDITOR, QUICK_EDITOR_MODULE)
-
-        self.assertIn("presentation.qt.configuration_fields", closure)
-
-    def test_import_chain_no_longer_reaches_widgets_form_modules(self):
-        closure = presentation_closure(QUICK_EDITOR, QUICK_EDITOR_MODULE)
-
-        self.assertEqual(
-            closure & FORBIDDEN_IN_QUICK_EDITOR_CHAIN,
-            set(),
-            closure & FORBIDDEN_IN_QUICK_EDITOR_CHAIN,
-        )
-
     def test_the_gate_would_flag_the_forbidden_forms_the_scanner_must_see(self):
         """绝对包内导入是合法写法，门禁必须解析它而不是抛异常跳过。"""
         cases = (

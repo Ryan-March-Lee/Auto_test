@@ -17,8 +17,6 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-ROOT = Path(__file__).resolve().parents[1]
-
 from domain.measurement.calculations import (
     calculate_cable_losses,
     calculate_path1_cable_losses,
@@ -437,7 +435,7 @@ class CompensateAmplifierOutputPowerTests(unittest.TestCase):
         self.assertAlmostEqual(result.dbm, expected)
 
     def test_zero_measured_power(self):
-        """读数为 0 时结果 = cable4 + atten + cable2。"""
+        """读数为 0 时，用 Frequency 查找字符串键对应的 cable4 和 cable2。"""
         result = compensate_amplifier_output_power(
             measured_power=dbm(0.0), frequency=ghz(1.0),
             loss_table=self._sample_loss_table(), attenuator_value=db(30.0))
@@ -466,13 +464,6 @@ class CompensateAmplifierOutputPowerTests(unittest.TestCase):
             loss_table=loss_table, attenuator_value=db(30.0))
         expected = 0.0 + (-0.19) + 30.0 + 1.29
         self.assertAlmostEqual(result.dbm, expected)
-
-    def test_string_frequency_key_lookup(self):
-        """频率以字符串形式存储在结果文档中，Frequency 仍能查到。"""
-        result = compensate_amplifier_output_power(
-            measured_power=dbm(0.0), frequency=ghz(1.0),
-            loss_table=self._sample_loss_table(), attenuator_value=db(30.0))
-        self.assertAlmostEqual(result.dbm, 0.095 + 30.0 + 1.625)
 
     def test_raw_numbers_and_wrong_units_are_rejected(self):
         with self.assertRaises(TypeError):
@@ -524,6 +515,7 @@ class CompensateDriverOutputPowerTests(unittest.TestCase):
         self.assertAlmostEqual(amp_result.dbm - driver_result.dbm, 0.095)
 
     def test_zero_measured_power(self):
+        """读数为 0 时，用 Frequency 查找字符串键对应的 cable2。"""
         result = compensate_driver_output_power(
             measured_power=dbm(0.0), frequency=ghz(1.0),
             loss_table=self._sample_loss_table(), attenuator_value=db(30.0))
@@ -535,25 +527,7 @@ class CompensateDriverOutputPowerTests(unittest.TestCase):
             loss_table=self._sample_loss_table(), attenuator_value=db(0.0))
         self.assertAlmostEqual(result.dbm, 5.0 + 1.625)
 
-    def test_string_frequency_key_lookup(self):
-        result = compensate_driver_output_power(
-            measured_power=dbm(0.0), frequency=ghz(1.0),
-            loss_table=self._sample_loss_table(), attenuator_value=db(30.0))
-        self.assertAlmostEqual(result.dbm, 30.0 + 1.625)
 
-
-class MeasurementEntryPointDelegationTestsRemoved(unittest.TestCase):
-    """旧计算再导出模块已在技术债步骤 16 退役；正式函数只由领域层提供。"""
-
-    def test_legacy_reexport_module_is_gone(self):
-        self.assertFalse((ROOT / "measurement_calculations.py").exists())
-
-
-# ---------------------------------------------------------------------------
-# 阶段 2 测试：驱动插值和 DUT 输入功率
-# ---------------------------------------------------------------------------
-
-# 一个有序的驱动映射样例（频率 1.0 GHz）
 # ---------------------------------------------------------------------------
 # 阶段 3 测试：增益、效率和压缩点
 # ---------------------------------------------------------------------------

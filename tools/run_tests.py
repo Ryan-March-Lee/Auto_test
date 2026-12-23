@@ -5,7 +5,7 @@
 不依赖 PowerShell，也不必先手动 activate conda 环境。
 
 ```powershell
-# 全量离线测试（默认）
+# 全量离线测试（默认使用 fast 有界并发调度）
 & $env:AUTO_TEST_PYTHON tools/run_tests.py
 
 # 保留门禁输出（独立目录 artifacts/pg05/F6/execution/<唯一编号>/）
@@ -26,6 +26,12 @@
 
 # 全量并行（需要 requirements-test.txt 的 pytest-xdist）
 & $env:AUTO_TEST_PYTHON tools/run_tests.py --parallel
+
+# 显式指定全量并发调度（与无开关的默认路径等价）
+& $env:AUTO_TEST_PYTHON tools/run_tests.py --fast
+
+# 显式保留原始串行全量复现/对照
+& $env:AUTO_TEST_PYTHON tools/run_tests.py --serial
 
 # 真实设备冒烟（另需 HARDWARE_SMOKE_ENABLED=1，见 hardware/smoke_gate.py）
 & $env:AUTO_TEST_PYTHON tools/run_tests.py --layer hardware `
@@ -53,6 +59,7 @@ if str(PROJECT_ROOT) not in sys.path:
     # 直接以 ``python tools/run_tests.py`` 运行时，仓库根尚未在 sys.path 上。
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from tools import fast_scheduler
 from tools.evidence_paths import evidence_path
 from tools.run_logged import log_files, run_command, save_result
 from infrastructure.runtime.runtime_contract import (  # noqa: E402  (需先补齐 sys.path)
@@ -92,6 +99,7 @@ PARALLEL_SERIAL_MODULES = (
     "tests.test_exception_taxonomy",
 )
 MAX_PARALLEL_WORKERS = 4
+OFFLINE_ROOT_LABEL = "全量离线测试（根目录模块）"
 HARDWARE_DIRECTORY = "tests/hardware"
 TARGETED_CATEGORIES = ("ui", "integration", "unit", "simulation")
 TARGETED_SCOPE_NOTES = {
@@ -220,12 +228,19 @@ def build_plan_with_scope(
     review_modules: Sequence[str] = (),
     hardware_options: bool = False,
     passthrough: bool = False,
+    fast: bool = False,
+    serial: bool = False,
 ) -> tuple[tuple[Step, ...], dict]:
     """返回该改动面要顺序执行的步骤和实际范围元数据。
 
-    ``layer=None`` 表示默认全量离线；显式 ``layer="offline"`` 视为与定向模式混用。
+    ``layer=None`` 表示默认全量离线；显式 ``layer="offline"`` 同样进入全量离线。
     定向模式先完成全部模块验证，再返回计划，不触发默认发现或硬件入口。
+    ``fast``/``serial`` 仅影响全量离线：两者互斥，且不能与分层、xdist 并行、定向、
+    接线子集、硬件或透传参数混用。全量离线默认使用 fast 有界并发调度，``serial=True``
+    显式复现原始串行计划。
     """
+    if fast and serial:
+        raise ValueError("--fast 与 --serial 不能同时使用")
     if focus_modules and review_modules:
         raise ValueError("--focus 与 --review 不能同时使用")
     base = [
@@ -248,6 +263,10 @@ def build_plan_with_scope(
             conflicts.append("硬件配置/确认")
         if unittest_arguments or passthrough:
             conflicts.append("透传参数")
+        if fast:
+            conflicts.append("--fast")
+        if serial:
+            conflicts.append("--serial")
         if conflicts:
             raise ValueError(f"--{mode} 不能与 {', '.join(conflicts)} 混用")
         targeted_steps, modules = targeted_module_plan(selected)
@@ -256,6 +275,40 @@ def build_plan_with_scope(
             _scope(mode, "targeted", modules, TARGETED_SCOPE_NOTES[mode]),
         )
     effective_layer = "offline" if layer is None else layer
+    if fast or serial:
+        flag = "--fast" if fast else "--serial"
+        conflicts = []
+        if effective_layer != "offline":
+            conflicts.append("--layer")
+        if parallel:
+            conflicts.append("--parallel")
+        if workers is not None:
+            conflicts.append("--workers")
+        if integration_modules:
+            conflicts.append("--integration-module")
+        if hardware_options:
+            conflicts.append("硬件配置/确认")
+        if unittest_arguments or passthrough:
+            conflicts.append("透传参数")
+        if conflicts:
+            raise ValueError(
+                f"{flag} 仅用于全量离线测试，不能与 {', '.join(conflicts)} 混用"
+            )
+    if (
+        effective_layer == "offline"
+        and not parallel
+        and not unittest_arguments
+        and not (fast or serial)
+    ):
+        # 默认/显式离线会进入全量测试：这些单独出现会被静默忽略的参数必须尽早失败，
+        # 避免无意启动完整套件。--workers 只随 --parallel 生效，硬件配置/确认只随
+        # --layer hardware 生效，透传分隔符 `--` 后必须真的带参数。
+        if workers is not None:
+            raise ValueError("--workers 仅用于 --parallel 并行运行，不能单独用于全量离线")
+        if hardware_options:
+            raise ValueError("硬件配置/确认仅用于 --layer hardware，不能用于全量离线")
+        if passthrough:
+            raise ValueError("透传分隔符 -- 后缺少实际参数，不能用于全量离线")
     if integration_modules and (
         effective_layer != "integration" or parallel or unittest_arguments
     ):
@@ -296,13 +349,32 @@ def build_plan_with_scope(
         scope = _scope("parallel", "full")
     else:
         steps.append(
-            Step("全量离线测试（根目录模块）", unit_arguments(*root_test_modules()))
+            Step(OFFLINE_ROOT_LABEL, unit_arguments(*root_test_modules()))
         )
         steps.append(Step("单元测试", discover_arguments("tests/unit")))
         steps.append(Step("仿真测试", discover_arguments("tests/simulation")))
         steps.append(Step("表现层测试", discover_arguments("tests/ui", top_level=True)))
         steps.extend(integration_module_steps())
-        scope = _scope("offline", "full")
+        schedule = "serial" if serial else "fast"
+        scope = _scope(
+            "offline",
+            "full",
+            note=(
+                "全量离线测试；默认 fast 有界并发调度，--serial 复现原始串行计划"
+            ),
+        )
+        scope["schedule"] = schedule
+        if schedule == "fast":
+            steps = list(
+                fast_scheduler.build_fast_plan(
+                    tuple(steps),
+                    step_factory=Step,
+                    unit_arguments=unit_arguments,
+                    gate_modules=GATE_MODULES,
+                    root_label=OFFLINE_ROOT_LABEL,
+                )
+            )
+            scope["concurrency"] = fast_scheduler.worker_limit()
     return tuple(steps), scope
 
 
@@ -316,6 +388,8 @@ def build_plan(
     review_modules: Sequence[str] = (),
     hardware_options: bool = False,
     passthrough: bool = False,
+    fast: bool = False,
+    serial: bool = False,
 ) -> tuple[Step, ...]:
     """返回该改动面要顺序执行的步骤。"""
     plan, _ = build_plan_with_scope(
@@ -328,6 +402,8 @@ def build_plan(
         review_modules=review_modules,
         hardware_options=hardware_options,
         passthrough=passthrough,
+        fast=fast,
+        serial=serial,
     )
     return plan
 
@@ -416,6 +492,10 @@ def execute_plan(
     scope: Mapping[str, object] | None = None,
 ) -> int:
     """Stream both child channels directly to fresh files, including on failed steps."""
+    if scope is not None and scope.get("schedule") == "fast":
+        return fast_scheduler.execute_fast_plan(
+            plan, environment, output, scope, project_root=PROJECT_ROOT
+        )
     started = time.monotonic()
     steps = []
     metadata = {
@@ -489,6 +569,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
     )
     parser.add_argument("--parallel", action="store_true", help="用 pytest-xdist 并行跑全量离线测试")
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="全量离线测试使用有界并发 unittest 调度（默认路径；显式传入便于核对）",
+    )
+    parser.add_argument(
+        "--serial",
+        action="store_true",
+        help="显式使用原始串行全量离线调度（复现/对照）",
+    )
     parser.add_argument('--evidence', metavar='GROUP', help='将门禁输出保存到 artifacts/<组>/<唯一编号>/')
     parser.add_argument(
         "--workers", type=int, default=None, help="并行 worker 数（默认按 CPU，上限 4）"
@@ -540,6 +630,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 arguments.config is not None or arguments.confirm_hardware_smoke
             ),
             passthrough=passthrough_requested,
+            fast=arguments.fast,
+            serial=arguments.serial,
         )
     except ValueError as error:
         parser.error(str(error))
@@ -566,6 +658,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Runtime PATH: 已前置 {added_directories} 个 conda 目录（无需预先 activate）")
 
     print(f"实际范围: {scope['mode']} / {scope['selection']}")
+    if scope.get("schedule"):
+        print(f"调度: {scope['schedule']}")
     if scope['selection'] == 'targeted':
         print("定向模块: " + ", ".join(scope['modules']))
     if scope.get('note'):

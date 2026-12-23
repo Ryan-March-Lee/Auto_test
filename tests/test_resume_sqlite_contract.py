@@ -1,0 +1,711 @@
+"""S1.2 阶段任务分区 SQLite schema 对照测试（约束、唯一键与阶段隔离）。"""
+
+import hashlib
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from domain.resume.models import TASK_SCOPED_TABLES
+from infrastructure.persistence import resume_schema
+
+
+RUN_ID = "20261223T010203Z_abcd1234"
+SECOND_RUN_ID = "20261223T020304Z_beef5678"
+CREATED_AT = "2026-12-23T01:02:03Z"
+STAGE_MAP = {
+    "cable_loss": ("cable_loss", "1.0"),
+    "driver_mapping": ("driver_power_mapping", "2.0"),
+    "amplifier": ("amplifier", "1.0"),
+}
+
+
+def _open(path):
+    connection = sqlite3.connect(str(path))
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    resume_schema.create_resume_schema(connection)
+    connection.commit()
+    return connection
+
+
+def _stage_values(stage_name, run_id=RUN_ID, **overrides):
+    measurement_type, schema_version = STAGE_MAP[stage_name]
+    if stage_name == "cable_loss":
+        frequencies, paths, targets, powers, total = "[1.0,2.0]", '["path1","path2"]', "[]", "[]", 4
+    elif stage_name == "driver_mapping":
+        frequencies, paths, targets, powers, total = "[1.0,2.0]", "[]", "[-10.0]", "[]", 2
+    else:
+        frequencies, paths, targets, powers, total = "[1.0,2.0]", "[]", "[]", "[0.0]", 2
+    values = {
+        "stage_task_id": f"{run_id}:{stage_name}",
+        "run_id": run_id,
+        "stage": stage_name,
+        "created_at": CREATED_AT,
+        "measurement_type": measurement_type,
+        "formal_result_schema_version": schema_version,
+        "formal_result_status": "completed",
+        "delivery_status": "MEASURING",
+        "delivery_reason": None,
+        "display_name": None,
+        "planned_frequencies_json": frequencies,
+        "planned_paths_json": paths,
+        "planned_target_inputs_json": targets,
+        "planned_power_points_json": powers,
+        "planned_points_total": total,
+    }
+    values.update(overrides)
+    return values
+
+
+def _insert_stage(connection, stage, run_id=RUN_ID, **overrides):
+    values = _stage_values(stage, run_id=run_id, **overrides)
+    _insert_values(connection, values)
+    return values
+
+
+def _insert_values(connection, values):
+    connection.execute(
+        """
+        INSERT INTO stage_tasks (
+            stage_task_id, run_id, stage, created_at, measurement_type,
+            formal_result_schema_version, formal_result_status,
+            delivery_status, delivery_reason, display_name,
+            planned_frequencies_json, planned_paths_json,
+            planned_target_inputs_json, planned_power_points_json,
+            planned_points_total
+        ) VALUES (
+            :stage_task_id, :run_id, :stage, :created_at, :measurement_type,
+            :formal_result_schema_version, :formal_result_status,
+            :delivery_status, :delivery_reason, :display_name,
+            :planned_frequencies_json, :planned_paths_json,
+            :planned_target_inputs_json, :planned_power_points_json,
+            :planned_points_total
+        )
+        """,
+        values,
+    )
+
+
+def _point_values(stage, stage_task_id=None, scan_round=1, frequency=1.0, **overrides):
+    path = "path1" if stage == "cable_loss" else None
+    target = -10.0 if stage == "driver_mapping" else None
+    power = 0.0 if stage == "amplifier" else None
+    measurement_type = STAGE_MAP[stage][0]
+    values = {
+        "stage_task_id": stage_task_id or f"{RUN_ID}:{stage}",
+        "scan_round": scan_round,
+        "measurement_type": measurement_type,
+        "point_kind": "target",
+        "frequency_ghz": frequency,
+        "path": path,
+        "target_input_dbm": target,
+        "power_dbm": power,
+        "source_power_dbm": None,
+        "path_key": "" if path is None else path,
+        "target_key": "" if target is None else repr(target),
+        "power_key": "" if power is None else repr(power),
+        "source_key": "",
+        "valid": 1,
+        "complete": 1,
+        "values_json": '{"raw":0.25}',
+        "committed_at": CREATED_AT,
+    }
+    values.update(overrides)
+    return values
+
+
+def _insert_point(connection, stage, **overrides):
+    values = _point_values(stage, **overrides)
+    connection.execute(
+        """
+        INSERT INTO points (
+            stage_task_id, scan_round, measurement_type, point_kind,
+            frequency_ghz, path, target_input_dbm, power_dbm, source_power_dbm,
+            path_key, target_key, power_key, source_key, valid, complete,
+            values_json, committed_at
+        ) VALUES (
+            :stage_task_id, :scan_round, :measurement_type, :point_kind,
+            :frequency_ghz, :path, :target_input_dbm, :power_dbm,
+            :source_power_dbm, :path_key, :target_key, :power_key, :source_key,
+            :valid, :complete, :values_json, :committed_at
+        )
+        """,
+        values,
+    )
+    return values
+
+
+def _insert_round(connection, stage, **overrides):
+    values = {
+        "stage_task_id": f"{RUN_ID}:{stage}",
+        "scan_round": 1,
+        "status": "completed",
+        "started_at": "2026-12-23T01:02:04Z",
+        "ended_at": "2026-12-23T01:02:05Z",
+        "protection_triggered": 0,
+    }
+    values.update(overrides)
+    connection.execute(
+        """
+        INSERT INTO scan_rounds (
+            stage_task_id, scan_round, status, started_at, ended_at,
+            protection_triggered
+        ) VALUES (
+            :stage_task_id, :scan_round, :status, :started_at, :ended_at,
+            :protection_triggered
+        )
+        """,
+        values,
+    )
+    return values
+
+
+def _insert_progress(connection, stage, **overrides):
+    values = {
+        "stage_task_id": f"{RUN_ID}:{stage}",
+        "scan_round": 1,
+        "planned_points_total": 1,
+        "committed_valid_points": 1,
+        "last_scan_round": None,
+        "last_frequency_ghz": None,
+        "last_point_kind": None,
+        "last_path": None,
+        "last_target_input_dbm": None,
+        "last_power_dbm": None,
+        "last_source_power_dbm": None,
+        "last_valid_points": None,
+        "updated_at": CREATED_AT,
+    }
+    values.update(overrides)
+    connection.execute(
+        """
+        INSERT INTO progress_snapshots (
+            stage_task_id, scan_round, planned_points_total,
+            committed_valid_points, last_scan_round, last_frequency_ghz,
+            last_point_kind, last_path, last_target_input_dbm, last_power_dbm,
+            last_source_power_dbm, last_valid_points, updated_at
+        ) VALUES (
+            :stage_task_id, :scan_round, :planned_points_total,
+            :committed_valid_points, :last_scan_round, :last_frequency_ghz,
+            :last_point_kind, :last_path, :last_target_input_dbm,
+            :last_power_dbm, :last_source_power_dbm, :last_valid_points,
+            :updated_at
+        )
+        """,
+        values,
+    )
+    return values
+
+
+class ResumeSchemaContractTests(unittest.TestCase):
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.path = Path(self._directory.name) / "resume.sqlite3"
+        self.connection = _open(self.path)
+        self.addCleanup(self._directory.cleanup)
+        self.addCleanup(self.connection.close)
+
+    def _commit(self):
+        self.connection.commit()
+
+    def test_schema_version_and_all_contract_tables_exist(self):
+        self.assertEqual(
+            resume_schema.detect_schema_version(self.connection),
+            resume_schema.RESUME_SCHEMA_VERSION,
+        )
+        tables = {
+            row[0]
+            for row in self.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        for name in resume_schema.expected_table_names():
+            self.assertIn(name, tables)
+        for name in TASK_SCOPED_TABLES:
+            self.assertIn(name, tables)
+        self.assertEqual(len(TASK_SCOPED_TABLES), 12)
+
+    def test_stage_task_id_is_not_null_and_must_be_canonical(self):
+        _insert_stage(self.connection, "cable_loss")
+        self._commit()
+        invalid_rows = (
+            ("empty run", _stage_values("cable_loss", run_id="", stage_task_id=":cable_loss")),
+            ("missing separator", _stage_values("cable_loss", stage_task_id=RUN_ID)),
+            (
+                "extra colon",
+                _stage_values(
+                    "cable_loss",
+                    stage_task_id=f"{RUN_ID}:cable_loss:extra",
+                ),
+            ),
+            (
+                "mismatched run",
+                _stage_values(
+                    "cable_loss",
+                    stage_task_id=f"{RUN_ID}:amlifier",
+                ),
+            ),
+            (
+                "trailing space",
+                _stage_values(
+                    "cable_loss",
+                    stage_task_id=f"{RUN_ID}:cable_loss ",
+                ),
+            ),
+        )
+        for label, values in invalid_rows:
+            with self.subTest(case=label):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    _insert_values(self.connection, values)
+        null_values = _stage_values("cable_loss")
+        null_values["stage_task_id"] = None
+        with self.assertRaises(sqlite3.IntegrityError):
+            _insert_values(self.connection, null_values)
+
+    def test_stage_measurement_and_schema_mapping_is_fixed(self):
+        invalid = (
+            _stage_values("cable_loss", measurement_type="amplifier"),
+            _stage_values("driver_mapping", formal_result_schema_version="1.0"),
+            _stage_values("amplifier", formal_result_schema_version="2.0"),
+            _stage_values("cable_loss", stage="not_a_stage"),
+        )
+        for values in invalid:
+            with self.subTest(values=values):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    _insert_values(self.connection, values)
+
+    def test_stage_task_id_and_run_stage_are_unique(self):
+        _insert_stage(self.connection, "cable_loss")
+        self._commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            _insert_stage(self.connection, "cable_loss")
+        _insert_stage(self.connection, "driver_mapping")
+        _insert_stage(self.connection, "cable_loss", run_id=SECOND_RUN_ID)
+        self._commit()
+        rows = self.connection.execute(
+            "SELECT stage FROM stage_tasks ORDER BY stage"
+        ).fetchall()
+        self.assertEqual([row[0] for row in rows], ["cable_loss", "cable_loss", "driver_mapping"])
+        sql = self.connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='stage_tasks'"
+        ).fetchone()[0]
+        self.assertIn("UNIQUE (run_id, stage)", sql)
+        self.assertIn("stage_task_id = run_id || ':' || stage", sql)
+
+    def test_delivery_status_is_not_null_enum_and_has_no_default(self):
+        columns = {
+            row["name"]: row for row in self.connection.execute("PRAGMA table_info(stage_tasks)")
+        }
+        self.assertEqual(columns["delivery_status"]["notnull"], 1)
+        self.assertIsNone(columns["delivery_status"]["dflt_value"])
+        _insert_stage(self.connection, "amplifier")
+        self._commit()
+        bad_values = (None, "", "measuring", "UNKNOWN")
+        for value in bad_values:
+            with self.subTest(value=value):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.connection.execute(
+                        "UPDATE stage_tasks SET delivery_status = ? WHERE stage = 'amplifier'",
+                        (value,),
+                    )
+        self.connection.execute(
+            "UPDATE stage_tasks SET delivery_status = 'REPAIRING', "
+            "delivery_reason = '修复中' WHERE stage = 'amplifier'"
+        )
+        self._commit()
+        row = self.connection.execute(
+            "SELECT delivery_status, delivery_reason FROM stage_tasks WHERE stage='amplifier'"
+        ).fetchone()
+        self.assertEqual((row["delivery_status"], row["delivery_reason"]), ("REPAIRING", "修复中"))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.connection.execute(
+                "UPDATE stage_tasks SET delivery_reason = '' WHERE stage = 'amplifier'"
+            )
+
+    def test_planned_grid_columns_are_not_null_and_immutable(self):
+        columns = {
+            row["name"]: row
+            for row in self.connection.execute("PRAGMA table_info(stage_tasks)")
+        }
+        for name in (
+            "planned_frequencies_json",
+            "planned_paths_json",
+            "planned_target_inputs_json",
+            "planned_power_points_json",
+            "planned_points_total",
+        ):
+            with self.subTest(column=name):
+                self.assertEqual(columns[name]["notnull"], 1)
+        _insert_stage(self.connection, "cable_loss")
+        self._commit()
+        row = self.connection.execute(
+            "SELECT planned_points_total, planned_paths_json "
+            "FROM stage_tasks WHERE stage = 'cable_loss'"
+        ).fetchone()
+        self.assertEqual((row["planned_points_total"], row["planned_paths_json"]), (4, '["path1","path2"]'))
+        for statement in (
+            "UPDATE stage_tasks SET planned_points_total = 5 WHERE stage = 'cable_loss'",
+            "UPDATE stage_tasks SET planned_frequencies_json = '[2.0]' "
+            "WHERE stage = 'cable_loss'",
+        ):
+            with self.subTest(statement=statement):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.connection.execute(statement)
+        with self.assertRaises(sqlite3.IntegrityError):
+            _insert_values(
+                self.connection,
+                _stage_values("amplifier", planned_points_total=0),
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            _insert_values(
+                self.connection,
+                _stage_values("amplifier", planned_power_points_json=""),
+            )
+
+    def test_created_at_requires_utc_rfc3339_shape(self):
+        _insert_stage(self.connection, "cable_loss")
+        self._commit()
+        for value in ("2026-12-23 01:02:03", "2026-12-23T01:02:03.000Z", "", "not-a-time"):
+            with self.subTest(value=value):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.connection.execute(
+                        "UPDATE stage_tasks SET created_at = ? WHERE stage='cable_loss'",
+                        (value,),
+                    )
+
+    def test_every_task_scoped_table_has_stage_task_id_not_null_and_in_key(self):
+        for table in TASK_SCOPED_TABLES:
+            with self.subTest(table=table):
+                columns = {
+                    row["name"]: row
+                    for row in self.connection.execute(f"PRAGMA table_info({table})")
+                }
+                self.assertIn("stage_task_id", columns)
+                self.assertEqual(columns["stage_task_id"]["notnull"], 1)
+                primary_key_columns = [
+                    row["name"]
+                    for row in self.connection.execute(f"PRAGMA table_info({table})")
+                    if int(row["pk"]) > 0
+                ]
+                unique_with_stage = any(
+                    [
+                        row["name"]
+                        for row in self.connection.execute(
+                            f"PRAGMA index_info({index['name']})"
+                        )
+                    ][:1] == ["stage_task_id"]
+                    for index in self.connection.execute(f"PRAGMA index_list({table})")
+                    if int(index["unique"]) == 1
+                )
+                self.assertTrue(
+                    primary_key_columns[:1] == ["stage_task_id"] or unique_with_stage,
+                    f"{table} 的主键/唯一约束必须包含 stage_task_id",
+                )
+
+    def test_points_enforce_type_coordinates_validity_and_identity(self):
+        _insert_stage(self.connection, "cable_loss")
+        _insert_stage(self.connection, "driver_mapping")
+        _insert_stage(self.connection, "amplifier")
+        self._commit()
+        _insert_point(self.connection, "cable_loss")
+        _insert_point(self.connection, "driver_mapping")
+        _insert_point(self.connection, "amplifier")
+        self._commit()
+        invalid = (
+            ("cable with target", "cable_loss", {"target_input_dbm": -3.0}),
+            ("driver without target", "driver_mapping", {"target_input_dbm": None}),
+            ("amplifier without power", "amplifier", {"power_dbm": None}),
+            ("invalid valid flag", "amplifier", {"valid": 2}),
+            ("invalid complete flag", "cable_loss", {"complete": -1}),
+            ("empty values json", "cable_loss", {"values_json": ""}),
+            ("bad committed_at", "cable_loss", {"committed_at": "2026-12-23 01:02:03"}),
+        )
+        for label, stage, overrides in invalid:
+            with self.subTest(case=label):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    _insert_point(self.connection, stage, **overrides)
+        with self.assertRaises(sqlite3.IntegrityError):
+            _insert_point(self.connection, "cable_loss")
+        with self.assertRaises(sqlite3.IntegrityError):
+            _insert_point(
+                self.connection,
+                "cable_loss",
+                stage_task_id=f"{SECOND_RUN_ID}:cable_loss",
+            )
+
+    def test_driver_raw_point_identity_and_progress_columns(self):
+        _insert_stage(self.connection, "driver_mapping")
+        _insert_stage(self.connection, "cable_loss")
+        self._commit()
+        _insert_point(self.connection, "driver_mapping")
+        raw = {
+            "point_kind": "driver_raw_point",
+            "target_input_dbm": None,
+            "target_key": "",
+            "source_power_dbm": -3.0,
+            "source_key": repr(-3.0),
+        }
+        _insert_point(self.connection, "driver_mapping", **raw)
+        self._commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            _insert_point(self.connection, "driver_mapping", **raw)
+        _insert_point(
+            self.connection,
+            "driver_mapping",
+            **{**raw, "source_power_dbm": -6.0, "source_key": repr(-6.0)},
+        )
+        self._commit()
+        invalid = (
+            ("raw on cable", "cable_loss", raw),
+            ("raw with target", "driver_mapping", {**raw, "target_input_dbm": -10.0, "target_key": repr(-10.0)}),
+            ("raw without source", "driver_mapping", {**raw, "source_power_dbm": None, "source_key": ""}),
+            ("target with source", "driver_mapping", {"source_power_dbm": -3.0, "source_key": repr(-3.0)}),
+        )
+        for label, stage, overrides in invalid:
+            with self.subTest(case=label):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    _insert_point(
+                        self.connection,
+                        stage,
+                        scan_round=2,
+                        frequency=2.0,
+                        **overrides,
+                    )
+        _insert_progress(
+            self.connection,
+            "driver_mapping",
+            last_scan_round=1,
+            last_frequency_ghz=1.0,
+            last_point_kind="driver_raw_point",
+            last_source_power_dbm=-3.0,
+            last_valid_points=1,
+        )
+        self._commit()
+        base_progress = {
+            "last_scan_round": 1,
+            "last_frequency_ghz": 1.0,
+            "last_point_kind": "driver_raw_point",
+            "last_source_power_dbm": -3.0,
+            "last_valid_points": 1,
+        }
+        for overrides in (
+            {"last_source_power_dbm": None},
+            {"last_path": "path1"},
+            {"last_point_kind": "target", "last_source_power_dbm": -3.0},
+        ):
+            with self.subTest(progress=overrides):
+                self.connection.execute(
+                    "DELETE FROM progress_snapshots WHERE stage_task_id = ?",
+                    (f"{RUN_ID}:driver_mapping",),
+                )
+                with self.assertRaises(sqlite3.IntegrityError):
+                    _insert_progress(
+                        self.connection, "driver_mapping", **{**base_progress, **overrides}
+                    )
+
+    def test_scan_round_and_progress_constraints(self):
+        _insert_stage(self.connection, "amplifier")
+        self._commit()
+        _insert_round(self.connection, "amplifier")
+        _insert_progress(self.connection, "amplifier")
+        self._commit()
+        invalid_rounds = (
+            {"status": "unknown"},
+            {"status": "completed", "ended_at": None},
+            {"status": "in_progress", "ended_at": "2026-12-23T01:02:05Z"},
+            {"status": "protection_aborted", "protection_triggered": 0},
+            {"status": "completed", "protection_triggered": 1},
+            {"status": "completed", "ended_at": "2026-12-23T01:00:00Z"},
+        )
+        for overrides in invalid_rounds:
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    _insert_round(
+                        self.connection, "amplifier", scan_round=2, **overrides
+                    )
+        with self.assertRaises(sqlite3.IntegrityError):
+            _insert_progress(
+                self.connection,
+                "amplifier",
+                planned_points_total=1,
+                committed_valid_points=2,
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            _insert_progress(
+                self.connection,
+                "amplifier",
+                last_valid_points=2,
+            )
+
+    def test_frozen_documents_enforce_hash_size_and_kind(self):
+        _insert_stage(self.connection, "cable_loss")
+        self._commit()
+        body = b'{"schema_version":1}'
+        values = {
+            "stage_task_id": f"{RUN_ID}:cable_loss",
+            "kind": "config",
+            "schema_version": "stage-config/1.0",
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "byte_size": len(body),
+            "source_path": None,
+            "body": body,
+            "created_at": CREATED_AT,
+        }
+        self.connection.execute(
+            """
+            INSERT INTO frozen_documents (
+                stage_task_id, kind, schema_version, sha256, byte_size,
+                source_path, body, created_at
+            ) VALUES (
+                :stage_task_id, :kind, :schema_version, :sha256, :byte_size,
+                :source_path, :body, :created_at
+            )
+            """,
+            values,
+        )
+        self._commit()
+        invalid = (
+            {"kind": "other"},
+            {"sha256": "abc"},
+            {"byte_size": len(body) + 1},
+            {"schema_version": " "},
+            {"source_path": ""},
+        )
+        for overrides in invalid:
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.connection.execute(
+                        """
+                        INSERT INTO frozen_documents (
+                            stage_task_id, kind, schema_version, sha256, byte_size,
+                            source_path, body, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            values["stage_task_id"],
+                            overrides.get("kind", "calibration"),
+                            overrides.get("schema_version", "1.0"),
+                            overrides.get("sha256", values["sha256"]),
+                            overrides.get("byte_size", values["byte_size"]),
+                            overrides.get("source_path", None),
+                            body,
+                            CREATED_AT,
+                        ),
+                    )
+
+    def test_publish_intents_are_stage_scoped_and_unresolved_requires_metadata(self):
+        _insert_stage(self.connection, "cable_loss")
+        _insert_stage(self.connection, "driver_mapping")
+        self._commit()
+        self.connection.execute(
+            """
+            INSERT INTO publish_intents (
+                stage_task_id, intent_id, status, reason, detection_entry,
+                handling_step, created_at, updated_at
+            ) VALUES (?, 'intent-1', 'pending', NULL, NULL, NULL, ?, ?)
+            """,
+            (f"{RUN_ID}:cable_loss", CREATED_AT, CREATED_AT),
+        )
+        self.connection.execute(
+            """
+            INSERT INTO publish_intents (
+                stage_task_id, intent_id, status, reason, detection_entry,
+                handling_step, created_at, updated_at
+            ) VALUES (?, 'intent-1', 'pending', NULL, NULL, NULL, ?, ?)
+            """,
+            (f"{RUN_ID}:driver_mapping", CREATED_AT, CREATED_AT),
+        )
+        self._commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.connection.execute(
+                """
+                INSERT INTO publish_intents (
+                    stage_task_id, intent_id, status, reason, detection_entry,
+                    handling_step, created_at, updated_at
+                ) VALUES (?, 'intent-1', 'pending', NULL, NULL, NULL, ?, ?)
+                """,
+                (f"{RUN_ID}:cable_loss", CREATED_AT, CREATED_AT),
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.connection.execute(
+                """
+                INSERT INTO publish_intents (
+                    stage_task_id, intent_id, status, reason, detection_entry,
+                    handling_step, created_at, updated_at
+                ) VALUES (?, 'intent-unresolved', 'unresolved', NULL, NULL, NULL, ?, ?)
+                """,
+                (f"{RUN_ID}:cable_loss", CREATED_AT, CREATED_AT),
+            )
+        self.connection.execute(
+            """
+            INSERT INTO publish_intents (
+                stage_task_id, intent_id, status, reason, detection_entry,
+                handling_step, created_at, updated_at
+            ) VALUES (?, 'intent-unresolved', 'unresolved', 'delivery_state_conflict',
+                      'domain.resume.models.evaluate_delivery_transition', 'S4.2', ?, ?)
+            """,
+            (f"{RUN_ID}:cable_loss", CREATED_AT, CREATED_AT),
+        )
+        self._commit()
+        rows = self.connection.execute(
+            "SELECT stage_task_id, intent_id, status FROM publish_intents ORDER BY stage_task_id, intent_id"
+        ).fetchall()
+        self.assertEqual(len(rows), 3)
+
+    def test_delivery_states_mirror_and_cascade_with_stage_task(self):
+        _insert_stage(self.connection, "cable_loss")
+        self._commit()
+        row = self.connection.execute(
+            "SELECT delivery_status, delivery_reason FROM delivery_states WHERE stage_task_id = ?",
+            (f"{RUN_ID}:cable_loss",),
+        ).fetchone()
+        self.assertEqual((row["delivery_status"], row["delivery_reason"]), ("MEASURING", None))
+        self.connection.execute(
+            "UPDATE stage_tasks SET delivery_status = 'PENDING_PUBLISH' WHERE stage_task_id = ?",
+            (f"{RUN_ID}:cable_loss",),
+        )
+        self._commit()
+        row = self.connection.execute(
+            "SELECT delivery_status FROM delivery_states WHERE stage_task_id = ?",
+            (f"{RUN_ID}:cable_loss",),
+        ).fetchone()
+        self.assertEqual(row["delivery_status"], "PENDING_PUBLISH")
+        _insert_point(self.connection, "cable_loss")
+        _insert_round(self.connection, "cable_loss")
+        _insert_progress(self.connection, "cable_loss")
+        self._commit()
+        self.connection.execute(
+            "DELETE FROM stage_tasks WHERE stage_task_id = ?",
+            (f"{RUN_ID}:cable_loss",),
+        )
+        self._commit()
+        for table in TASK_SCOPED_TABLES:
+            with self.subTest(table=table):
+                count = self.connection.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE stage_task_id = ?",
+                    (f"{RUN_ID}:cable_loss",),
+                ).fetchone()[0]
+                self.assertEqual(count, 0, f"{table} 未随阶段任务级联清理")
+
+    def test_schema_rejects_invalid_stage_and_measuring_initial_contract(self):
+        with self.assertRaises(sqlite3.IntegrityError):
+            _insert_values(
+                self.connection, _stage_values("cable_loss", stage="legacy")
+            )
+        _insert_stage(self.connection, "cable_loss")
+        _insert_stage(self.connection, "driver_mapping", run_id=SECOND_RUN_ID)
+        self._commit()
+        values = self.connection.execute(
+            "SELECT delivery_status FROM stage_tasks ORDER BY stage"
+        ).fetchall()
+        self.assertEqual([row["delivery_status"] for row in values], ["MEASURING", "MEASURING"])
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.connection.execute(
+                "UPDATE stage_tasks SET formal_result_status = 'pending' WHERE stage_task_id = ?",
+                (f"{RUN_ID}:cable_loss",),
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

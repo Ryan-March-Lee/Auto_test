@@ -34,6 +34,8 @@ from domain.resume.models import (
     MEASUREMENT_TYPE_CABLE_LOSS,
     MEASUREMENT_TYPE_DRIVER_POWER_MAPPING,
     PERSISTED_STAGE_TASK_COLUMNS,
+    POINT_KIND_DRIVER_RAW,
+    POINT_KIND_TARGET,
     RESUME_TRANSITIONS,
     STAGE_AMPLIFIER,
     STAGE_CABLE_LOSS,
@@ -153,6 +155,23 @@ def _point(
         path=path,
         target_input_dbm=target,
         power_dbm=power,
+    )
+
+
+def _raw_point(
+    identity: StageTaskIdentity,
+    *,
+    scan_round: int = 1,
+    frequency: float = 2.4,
+    source_power_dbm: float = 9.0,
+) -> LogicalPointIdentity:
+    return LogicalPointIdentity(
+        stage_task_id=identity.stage_task_id,
+        measurement_type=identity.measurement_type,
+        scan_round=scan_round,
+        frequency_ghz=frequency,
+        kind=POINT_KIND_DRIVER_RAW,
+        source_power_dbm=source_power_dbm,
     )
 
 
@@ -652,6 +671,7 @@ class TaskDeliveryStatusTests(unittest.TestCase):
         identity = _identity()
         request = CreateResumeTaskRequest(
             identity=identity,
+            grid=_grid(identity),
             created_at=_T0,
             frozen_documents=(
                 FrozenDocument(
@@ -953,6 +973,250 @@ class PointIdentityAndProgressTests(unittest.TestCase):
             counted.values["loss_db"] = 2.0
         with self.assertRaises((ResumeContractError, TypeError)):
             CommittedPoint(point=point, values=[("loss_db", 1.5)], valid=True, complete=True)
+
+    def test_committed_point_requires_measured_values_even_with_true_flags(self):
+        point = _point(_identity())
+        empty = CommittedPoint(point=point, values={}, valid=True, complete=True)
+        nulls = CommittedPoint(
+            point=point, values={"raw": None, "loss_db": None}, valid=True, complete=True
+        )
+        zero = CommittedPoint(point=point, values={"raw": 0.0}, valid=True, complete=True)
+        zero_with_missing = CommittedPoint(
+            point=point, values={"raw": 0, "aux": None}, valid=True, complete=True
+        )
+        diagnostic = CommittedPoint(point=point, values={}, valid=False, complete=False)
+        self.assertFalse(empty.has_measured_values)
+        self.assertFalse(empty.is_counted_valid_point)
+        self.assertFalse(nulls.has_measured_values)
+        self.assertFalse(nulls.is_counted_valid_point)
+        self.assertTrue(zero.has_measured_values)
+        self.assertTrue(zero.is_counted_valid_point)
+        self.assertTrue(zero_with_missing.is_counted_valid_point)
+        self.assertFalse(diagnostic.has_measured_values)
+        self.assertFalse(diagnostic.is_counted_valid_point)
+
+    def test_driver_raw_point_identity_is_independent_and_not_counted(self):
+        driver = _identity(stage=STAGE_DRIVER_MAPPING)
+        raw = _raw_point(driver, frequency=2.4, source_power_dbm=9.0)
+        retry = _raw_point(driver, frequency=2.4, source_power_dbm=9.0)
+        other_source = _raw_point(driver, frequency=2.4, source_power_dbm=12.0)
+        target = _point(driver, frequency=2.4, target=10.0)
+        self.assertEqual(raw, retry)
+        self.assertEqual(raw.logical_key, retry.logical_key)
+        self.assertNotEqual(raw, other_source)
+        self.assertNotEqual(raw.logical_key, other_source.logical_key)
+        self.assertNotEqual(raw.logical_key, target.logical_key)
+        self.assertEqual(raw.kind, POINT_KIND_DRIVER_RAW)
+        self.assertEqual(raw.source_power_dbm, 9.0)
+        self.assertEqual(target.kind, POINT_KIND_TARGET)
+        self.assertIsNone(target.source_power_dbm)
+
+        grid = PlannedMeasurementGrid(
+            stage_task_id=driver.stage_task_id,
+            stage=STAGE_DRIVER_MAPPING,
+            frequencies=(2.4, 2.5),
+            target_inputs_dbm=(10.0, 12.0),
+        )
+        self.assertTrue(grid.contains_point(raw), "raw 源功率可以不在目标输入网格内")
+        self.assertFalse(
+            grid.contains_point(_raw_point(driver, frequency=9.9)),
+            "raw 频点仍必须在冻结频率内",
+        )
+        counted = CommittedPoint(
+            point=raw, values={"raw_dbm": 0.0}, valid=True, complete=True
+        )
+        self.assertTrue(counted.has_measured_values)
+        self.assertTrue(counted.is_valid_measured_point)
+        self.assertFalse(counted.is_counted_valid_point, "raw 永远不计入目标进度")
+        self.assertFalse(
+            CommittedPoint(
+                point=raw, values={}, valid=True, complete=True
+            ).is_valid_measured_point
+        )
+
+        cable = _identity(stage=STAGE_CABLE_LOSS)
+        amplifier = _identity(stage=STAGE_AMPLIFIER)
+        invalid = (
+            dict(
+                stage_task_id=cable.stage_task_id,
+                measurement_type=cable.measurement_type,
+                scan_round=1,
+                frequency_ghz=2.4,
+                kind=POINT_KIND_DRIVER_RAW,
+                source_power_dbm=9.0,
+            ),
+            dict(
+                stage_task_id=amplifier.stage_task_id,
+                measurement_type=amplifier.measurement_type,
+                scan_round=1,
+                frequency_ghz=2.4,
+                kind=POINT_KIND_DRIVER_RAW,
+                source_power_dbm=9.0,
+            ),
+            dict(
+                stage_task_id=driver.stage_task_id,
+                measurement_type=driver.measurement_type,
+                scan_round=1,
+                frequency_ghz=2.4,
+                kind=POINT_KIND_DRIVER_RAW,
+            ),
+            dict(
+                stage_task_id=driver.stage_task_id,
+                measurement_type=driver.measurement_type,
+                scan_round=1,
+                frequency_ghz=2.4,
+                kind=POINT_KIND_DRIVER_RAW,
+                source_power_dbm=9.0,
+                target_input_dbm=10.0,
+            ),
+            dict(
+                stage_task_id=driver.stage_task_id,
+                measurement_type=driver.measurement_type,
+                scan_round=1,
+                frequency_ghz=2.4,
+                target_input_dbm=10.0,
+                source_power_dbm=9.0,
+            ),
+            dict(
+                stage_task_id=driver.stage_task_id,
+                measurement_type=driver.measurement_type,
+                scan_round=1,
+                frequency_ghz=2.4,
+                target_input_dbm=10.0,
+                kind="unknown",
+            ),
+        )
+        for kwargs in invalid:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises((ResumeContractError, TypeError)):
+                    LogicalPointIdentity(**kwargs)
+
+    def test_amplifier_early_stop_requires_every_frequency_validly_closed(self):
+        identity = _identity(stage=STAGE_AMPLIFIER)
+        grid = PlannedMeasurementGrid(
+            stage_task_id=identity.stage_task_id,
+            stage=STAGE_AMPLIFIER,
+            frequencies=(2.4, 2.5),
+            power_points_dbm=(10.0, 20.0, 30.0),
+        )
+        markers = CompletionMarkers(
+            stage_task_id=identity.stage_task_id,
+            scan_round=1,
+            completed_frequencies=(2.4, 2.5),
+        )
+        completed_round = ScanRound(
+            stage_task_id=identity.stage_task_id,
+            scan_round=1,
+            status=ScanRoundStatus.COMPLETED,
+            started_at=_T0,
+            ended_at=_T1,
+        )
+
+        def progress_for(
+            *,
+            scan_round=1,
+            committed=5,
+            valid_frequencies=(2.4, 2.5),
+            complete_markers=markers,
+        ):
+            return ProgressSnapshot(
+                stage_task_id=identity.stage_task_id,
+                scan_round=scan_round,
+                planned_points_total=6,
+                committed_valid_points=committed,
+                markers=complete_markers,
+                valid_frequencies=valid_frequencies,
+            )
+
+        early_stop = evaluate_measurement_completion(
+            markers=markers,
+            grid=grid,
+            progress=progress_for(),
+            rounds=(completed_round,),
+        )
+        self.assertTrue(early_stop.valid_points_complete)
+        self.assertTrue(early_stop.measurement_complete)
+        self.assertEqual(early_stop.reasons, ())
+
+        missing_frequency = evaluate_measurement_completion(
+            markers=markers,
+            grid=grid,
+            progress=progress_for(valid_frequencies=(2.4,)),
+            rounds=(completed_round,),
+        )
+        self.assertFalse(missing_frequency.valid_points_complete)
+        self.assertIn("valid_points_incomplete", missing_frequency.reasons)
+
+        no_data = evaluate_measurement_completion(
+            markers=markers,
+            grid=grid,
+            progress=progress_for(committed=0, valid_frequencies=()),
+            rounds=(completed_round,),
+        )
+        self.assertFalse(no_data.valid_points_complete)
+
+        partial_markers = CompletionMarkers(
+            stage_task_id=identity.stage_task_id,
+            scan_round=1,
+            completed_frequencies=(2.4,),
+        )
+        unclosed = evaluate_measurement_completion(
+            markers=partial_markers,
+            grid=grid,
+            progress=progress_for(complete_markers=partial_markers),
+            rounds=(completed_round,),
+        )
+        self.assertFalse(unclosed.grid_complete)
+        self.assertIn("grid_incomplete", unclosed.reasons)
+
+        markers_round2 = CompletionMarkers(
+            stage_task_id=identity.stage_task_id,
+            scan_round=2,
+            completed_frequencies=(2.4, 2.5),
+        )
+        current_unfinished = evaluate_measurement_completion(
+            markers=markers_round2,
+            grid=grid,
+            progress=progress_for(
+                scan_round=2, complete_markers=markers_round2
+            ),
+            rounds=(completed_round,),
+        )
+        self.assertFalse(current_unfinished.complete_valid_round_exists)
+        self.assertIn("no_complete_valid_round", current_unfinished.reasons)
+
+        second_completed = ScanRound(
+            stage_task_id=identity.stage_task_id,
+            scan_round=2,
+            status=ScanRoundStatus.COMPLETED,
+            started_at=_T1,
+            ended_at=_T2,
+        )
+        multiple_rounds = evaluate_measurement_completion(
+            markers=markers,
+            grid=grid,
+            progress=progress_for(),
+            rounds=(completed_round, second_completed),
+        )
+        self.assertFalse(multiple_rounds.complete_valid_round_exists)
+        self.assertIn("no_complete_valid_round", multiple_rounds.reasons)
+
+        protected = evaluate_measurement_completion(
+            markers=markers,
+            grid=grid,
+            progress=progress_for(),
+            rounds=(completed_round,),
+            protection=ProtectionRecord(
+                stage_task_id=identity.stage_task_id,
+                triggered=True,
+                active=True,
+                trigger_reason="input power protection",
+                triggered_round=1,
+                triggered_point=_point(identity, frequency=2.4, power=30.0),
+            ),
+        )
+        self.assertFalse(protected.protection_cleared)
+        self.assertIn("protection_not_cleared", protected.reasons)
 
     def test_completion_markers_validate_and_measure_grid_completion(self):
         for stage in (STAGE_CABLE_LOSS, STAGE_DRIVER_MAPPING, STAGE_AMPLIFIER):
@@ -1830,6 +2094,54 @@ class ResumeDtoTests(unittest.TestCase):
                 body=body,
             )
 
+    def test_create_request_carries_target_grid_and_planned_total_is_grid_authority(self):
+        for stage in (STAGE_CABLE_LOSS, STAGE_DRIVER_MAPPING, STAGE_AMPLIFIER):
+            with self.subTest(stage=stage):
+                identity = _identity(stage=stage)
+                grid = _grid(identity)
+                self.assertEqual(grid.planned_points_total, 4)
+                self.assertEqual(grid.stage_task_id, identity.stage_task_id)
+                config = FrozenDocument(
+                    stage_task_id=identity.stage_task_id,
+                    kind=FrozenDocumentKind.CONFIG,
+                    schema_version="1.0",
+                    body=b"{}",
+                )
+                request = CreateResumeTaskRequest(
+                    identity=identity,
+                    grid=grid,
+                    created_at=_T0,
+                    frozen_documents=(config,),
+                )
+                self.assertIs(request.grid, grid)
+                self.assertTrue(grid.contains_point(_point(identity)))
+                self.assertFalse(
+                    grid.contains_point(_point(identity, frequency=9.0))
+                )
+                foreign_stage = (
+                    STAGE_DRIVER_MAPPING
+                    if stage != STAGE_DRIVER_MAPPING
+                    else STAGE_CABLE_LOSS
+                )
+                self.assertFalse(
+                    grid.contains_point(_point(_identity(stage=foreign_stage)))
+                )
+        identity = _identity()
+        other = _identity(stage=STAGE_AMPLIFIER)
+        config = FrozenDocument(
+            stage_task_id=identity.stage_task_id,
+            kind=FrozenDocumentKind.CONFIG,
+            schema_version="1.0",
+            body=b"{}",
+        )
+        with self.assertRaises(ResumeContractError):
+            CreateResumeTaskRequest(
+                identity=identity,
+                grid=_grid(other),
+                created_at=_T0,
+                frozen_documents=(config,),
+            )
+
     def test_create_request_requires_matching_stage_documents_and_config(self):
         identity = _identity()
         other = _identity(stage=STAGE_AMPLIFIER)
@@ -1848,6 +2160,7 @@ class ResumeDtoTests(unittest.TestCase):
         self.assertEqual(
             CreateResumeTaskRequest(
                 identity=identity,
+                grid=_grid(identity),
                 created_at=_T0,
                 frozen_documents=(config, calibration),
             ).identity,
@@ -1856,12 +2169,14 @@ class ResumeDtoTests(unittest.TestCase):
         with self.assertRaises(ResumeContractError):
             CreateResumeTaskRequest(
                 identity=identity,
+                grid=_grid(identity),
                 created_at=_T0,
                 frozen_documents=(calibration,),
             )
         with self.assertRaises(ResumeContractError):
             CreateResumeTaskRequest(
                 identity=identity,
+                grid=_grid(identity),
                 created_at=_T0,
                 frozen_documents=(
                     config,
@@ -1876,6 +2191,7 @@ class ResumeDtoTests(unittest.TestCase):
         with self.assertRaises(ResumeContractError):
             CreateResumeTaskRequest(
                 identity=identity,
+                grid=_grid(identity),
                 created_at=_T0,
                 frozen_documents=(
                     config,
@@ -1982,6 +2298,7 @@ class ResumeDtoTests(unittest.TestCase):
         )
         replacement = CreateResumeTaskRequest(
             identity=replacement_identity,
+            grid=_grid(replacement_identity),
             created_at=_T1,
             frozen_documents=(config,),
         )
@@ -2086,6 +2403,7 @@ class IndependentReviewRegressionTests(unittest.TestCase):
             planned_points_total=2,
             committed_valid_points=2,
             markers=complete_markers,
+            valid_frequencies=(2.4, 2.5),
         )
         completed_round = ScanRound(
             stage_task_id=identity.stage_task_id,

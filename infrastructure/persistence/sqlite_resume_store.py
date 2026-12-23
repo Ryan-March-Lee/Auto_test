@@ -1,0 +1,1934 @@
+"""运行容器共置的续测 SQLite 存档适配器（S1.2 首次创建）。
+
+本模块是阶段任务存档的持久化实现，遵循 S1.1 冻结契约：
+
+- 一个运行容器目录共用一个续测 SQLite 库；所有任务级表按 ``stage_task_id`` 分区，
+  每次事务/查询只读写目标阶段任务的行，不读写同一运行内其它阶段的任务。
+- ``create_task`` 在同一事务写入阶段任务固定元数据、冻结配置/校准正文、初始
+  ``TaskDeliveryStatus.MEASURING`` 与初始进度/标记；固定元数据只写一次。
+- ``commit_point`` 在同一事务写入点、进度、完成标记与扫描轮次，返回最后成功提交位置；
+  同一逻辑点在同一轮次的重试按稳定身份幂等，不重复计数。
+- 冻结正文以库内字节和 SHA-256 为恢复权威；来源文件被修改、移动或删除不影响读取。
+- 写操作前校验库结构完整性与冻结正文摘要。校验失败时只读查看仍可定位既有行，
+  但所有写入与继续入口抛 :class:`ResumeStoreCorruptionError`。
+- 日志模式、同步级别与忙等待时间由策略注入（本步不写死生产模式）。
+
+本模块不启动测量、不连接仪器，也不依赖 Qt。
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterator, Mapping, Union
+
+from application.dto.resume import (
+    CreateResumeTaskRequest,
+    DeliveryTransitionRequest,
+    FrozenDocument,
+    FrozenDocumentKind,
+    FrozenDocumentReference,
+    PointCommitResult,
+    ResumeTaskDetail,
+    ResumeTaskSummary,
+)
+from application.ports.resume_store import (
+    ResumeStoreCorruptionError,
+    ResumeStoreError,
+    ResumeStorePort,
+)
+from domain.resume.models import (
+    DELIVERY_CONFLICT_DETECTION_ENTRY,
+    DELIVERY_CONFLICT_HANDLING_STEP,
+    DELIVERY_CONFLICT_REASON,
+    FORMAL_RESULT_STATUS_COMPLETED,
+    INITIAL_TASK_DELIVERY_STATUS,
+    POINT_KIND_DRIVER_RAW,
+    POINT_KIND_TARGET,
+    STAGE_AMPLIFIER,
+    AttemptOutcome,
+    AttemptRecord,
+    CommittedPoint,
+    CompletionMarkers,
+    DeliveryTransitionDecision,
+    InterruptionKind,
+    InterruptionRecord,
+    LogicalPointIdentity,
+    PlannedMeasurementGrid,
+    ProgressSnapshot,
+    ProtectionRecord,
+    RecoveryPosition,
+    RecoveryRecord,
+    ResumeContractError,
+    ResumeLifecycleState,
+    ResumeStartPosition,
+    ScanRound,
+    ScanRoundStatus,
+    StageTaskIdentity,
+    TaskDeliveryStatus,
+    evaluate_delivery_transition,
+    evaluate_measurement_completion,
+    parse_stage_task_id,
+    select_formal_result_round,
+    validate_utc_timestamp,
+)
+from infrastructure.persistence import resume_schema
+from infrastructure.persistence.resume_files import canonical_json_bytes, sha256_bytes
+
+
+PathLike = Union[str, Path]
+
+_ALLOWED_JOURNAL_MODES = frozenset(
+    {"DELETE", "TRUNCATE", "PERSIST", "MEMORY", "WAL", "OFF"}
+)
+_ALLOWED_SYNCHRONOUS = frozenset({"OFF", "NORMAL", "FULL", "EXTRA"})
+_DELIVERY_CONFLICT_INTENT_ID = "delivery_conflict"
+
+
+def _utc_now_text() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _json_text(value: Any) -> str:
+    return canonical_json_bytes(value).decode("utf-8")
+
+
+def _json_value(text: str) -> Any:
+    if not isinstance(text, str):
+        raise ResumeStoreError("存储的 JSON 列必须是文本")
+    try:
+        return json.loads(text)
+    except ValueError as error:
+        raise ResumeStoreError(f"存储的 JSON 列无法解析: {error}") from error
+
+
+def _stored_values_have_measured_value(text: Any) -> bool:
+    """判断库内点正文是否含本点实测值（不依赖字段名）。
+
+    只接受非空 JSON 对象且至少一个值不是 JSON ``null``；空映射、全 ``null``、
+    非对象形状或无法解析的正文都视为“没有该点数据”。
+    """
+    if not isinstance(text, str) or not text:
+        return False
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return False
+    if not isinstance(payload, dict) or not payload:
+        return False
+    return any(value is not None for value in payload.values())
+
+
+def _number_key(value: float | None) -> str:
+    return "" if value is None else repr(float(value))
+
+
+def _coerce_float(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ResumeStoreError(f"{label} 必须是数值")
+    return float(value)
+
+
+def _coerce_bool(value: Any, label: str) -> bool:
+    if value not in (0, 1):
+        raise ResumeStoreError(f"{label} 必须是 0/1")
+    return bool(value)
+
+
+class SqliteResumeStore(ResumeStorePort):
+    """阶段任务分区 SQLite 存档的完整实现（读入口与写入口分离使用）。"""
+
+    def __init__(
+        self,
+        database_path: PathLike,
+        *,
+        read_only: bool = False,
+        create_schema: bool = True,
+        journal_mode: str | None = None,
+        synchronous: str | None = None,
+        busy_timeout_ms: int | None = None,
+        clock: Callable[[], str] | None = None,
+    ) -> None:
+        self._path = Path(database_path)
+        self._read_only = bool(read_only)
+        self._journal_mode = self._check_choice(
+            journal_mode, _ALLOWED_JOURNAL_MODES, "journal_mode"
+        )
+        self._synchronous = self._check_choice(
+            synchronous, _ALLOWED_SYNCHRONOUS, "synchronous"
+        )
+        if busy_timeout_ms is not None:
+            if (
+                isinstance(busy_timeout_ms, bool)
+                or not isinstance(busy_timeout_ms, int)
+                or busy_timeout_ms < 0
+            ):
+                raise ValueError("busy_timeout_ms 必须是非负整数或 None")
+        self._busy_timeout_ms = busy_timeout_ms
+        self._clock = clock if clock is not None else _utc_now_text
+        if not callable(self._clock):
+            raise TypeError("clock 必须是返回 UTC 时间字符串的可调用对象")
+        if not self._path.parent.is_dir():
+            raise FileNotFoundError(
+                f"续测 SQLite 库必须位于已存在的运行容器目录: {self._path.parent}"
+            )
+        if self._journal_mode is not None and not self._read_only:
+            self._apply_journal_mode()
+        if not self._read_only and create_schema:
+            with self._transaction() as connection:
+                resume_schema.create_resume_schema(connection)
+
+    @staticmethod
+    def _check_choice(value: str | None, allowed: frozenset[str], label: str) -> str | None:
+        if value is None:
+            return None
+        normalized = value.upper()
+        if normalized not in allowed:
+            raise ValueError(f"{label} 必须是 {sorted(allowed)} 之一，收到 {value!r}")
+        return normalized
+
+    @property
+    def database_path(self) -> Path:
+        return self._path
+
+    @property
+    def read_only(self) -> bool:
+        return self._read_only
+
+    @property
+    def available(self) -> bool:
+        return self._path.is_file()
+
+    # ------------------------------------------------------------------
+    # 连接、事务与完整性
+    # ------------------------------------------------------------------
+
+    def _apply_journal_mode(self) -> None:
+        connection = sqlite3.connect(str(self._path))
+        try:
+            connection.execute(f"PRAGMA journal_mode = {self._journal_mode}").fetchone()
+        finally:
+            connection.close()
+
+    def _connect(self, *, write: bool) -> sqlite3.Connection:
+        connection = sqlite3.connect(
+            str(self._path), isolation_level=None
+        )
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        if self._busy_timeout_ms is not None:
+            connection.execute(f"PRAGMA busy_timeout = {int(self._busy_timeout_ms)}")
+        if write:
+            if self._synchronous is not None:
+                connection.execute(f"PRAGMA synchronous = {self._synchronous}")
+        else:
+            connection.execute("PRAGMA query_only = ON")
+        return connection
+
+    @contextmanager
+    def _read_connection(self) -> Iterator[sqlite3.Connection]:
+        if not self._path.is_file():
+            raise ResumeStoreError("续测 SQLite 库不存在")
+        connection = self._connect(write=False)
+        try:
+            yield connection
+        finally:
+            connection.close()
+
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        self._ensure_writable()
+        connection = self._connect(write=True)
+        try:
+            # 显式 BEGIN IMMEDIATE 在读取资格/计数前取得写锁，避免并发丢更新；
+            # connection 上下文管理器负责正常提交、异常回滚并重新抛出。
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
+    def _ensure_writable(self) -> None:
+        if self._read_only:
+            raise ResumeStoreError("只读续测库存档不允许写入")
+
+    def _require_measuring(
+        self,
+        task: Any,
+        *,
+        stage_task_id: str,
+        operation: str,
+    ) -> None:
+        """发布/交付后的测量资格写操作必须被拒绝，且不自动重开任务。"""
+        if TaskDeliveryStatus(task["delivery_status"]) is not TaskDeliveryStatus.MEASURING:
+            raise ResumeStoreError(
+                "阶段任务不在 MEASURING 状态，拒绝改变测量资格的写入",
+                stage_task_id=stage_task_id,
+                operation=operation,
+            )
+
+    @staticmethod
+    def _quick_check(connection: sqlite3.Connection) -> None:
+        rows = connection.execute("PRAGMA quick_check").fetchall()
+        messages = [str(row[0]) for row in rows]
+        if messages != ["ok"]:
+            raise ResumeStoreCorruptionError(
+                "续测 SQLite 库结构校验失败: " + "; ".join(messages)
+            )
+
+    @staticmethod
+    def _ensure_frozen_documents(document_rows: Any) -> None:
+        for row in document_rows:
+            body = row["body"]
+            if not isinstance(body, (bytes, bytearray)):
+                raise ResumeStoreCorruptionError("冻结正文不是二进制数据")
+            body_bytes = bytes(body)
+            if len(body_bytes) != int(row["byte_size"]):
+                raise ResumeStoreCorruptionError(
+                    f"冻结正文 {row['kind']} 字节数不一致: {len(body_bytes)} != {row['byte_size']}"
+                )
+            if sha256_bytes(body_bytes) != str(row["sha256"]):
+                raise ResumeStoreCorruptionError(
+                    f"冻结正文 {row['kind']} 的 SHA-256 校验失败"
+                )
+
+    def _ensure_integrity(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        stage_task_id: str | None = None,
+        structural: bool = False,
+    ) -> None:
+        """校验 schema 与冻结正文摘要。
+
+        ``stage_task_id`` 显式给出时只校验目标阶段行（阶段写事务的隔离边界）；
+        只有全库显式校验入口（``verify_integrity``）才允许省略并检查全部阶段。
+        """
+        try:
+            resume_schema.ensure_resume_schema(connection)
+        except resume_schema.ResumeSchemaError as error:
+            raise ResumeStoreError(str(error), operation="verify_schema") from error
+        if structural:
+            self._quick_check(connection)
+        if stage_task_id is None:
+            rows = connection.execute(
+                "SELECT stage_task_id, kind, sha256, byte_size, body FROM frozen_documents"
+            ).fetchall()
+        else:
+            parse_stage_task_id(stage_task_id)
+            rows = connection.execute(
+                """
+                SELECT stage_task_id, kind, sha256, byte_size, body
+                FROM frozen_documents WHERE stage_task_id = ?
+                """,
+                (stage_task_id,),
+            ).fetchall()
+        self._ensure_frozen_documents(rows)
+
+    def verify_integrity(self) -> None:
+        """只读校验全库结构与冻结正文摘要；失败即拒绝继续/写入。"""
+        with self._read_connection() as connection:
+            self._ensure_integrity(connection, structural=True)
+
+    def _require_task(self, connection: sqlite3.Connection, stage_task_id: str):
+        parse_stage_task_id(stage_task_id)
+        row = connection.execute(
+            "SELECT * FROM stage_tasks WHERE stage_task_id = ?",
+            (stage_task_id,),
+        ).fetchone()
+        if row is None:
+            raise ResumeStoreError(
+                f"阶段任务不存在: {stage_task_id}", stage_task_id=stage_task_id
+            )
+        return row
+
+    # ------------------------------------------------------------------
+    # 创建与冻结正文
+    # ------------------------------------------------------------------
+
+    def create_task(self, request: CreateResumeTaskRequest) -> ResumeTaskDetail:
+        if not isinstance(request, CreateResumeTaskRequest):
+            raise TypeError("request 必须是 CreateResumeTaskRequest")
+        identity = request.identity
+        grid = request.grid
+        with self._transaction() as connection:
+            self._ensure_integrity(
+                connection, stage_task_id=identity.stage_task_id, structural=True
+            )
+            existing = connection.execute(
+                "SELECT 1 FROM stage_tasks WHERE stage_task_id = ?",
+                (identity.stage_task_id,),
+            ).fetchone()
+            if existing is not None:
+                raise ResumeStoreError(
+                    f"阶段任务已存在，不能重复创建: {identity.stage_task_id}",
+                    stage_task_id=identity.stage_task_id,
+                    operation="create_task",
+                )
+            connection.execute(
+                """
+                INSERT INTO stage_tasks (
+                    stage_task_id, run_id, stage, created_at, measurement_type,
+                    formal_result_schema_version, formal_result_status,
+                    delivery_status, delivery_reason, display_name,
+                    planned_frequencies_json, planned_paths_json,
+                    planned_target_inputs_json, planned_power_points_json,
+                    planned_points_total
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)
+                """,
+                (
+                    identity.stage_task_id,
+                    identity.run_id,
+                    identity.stage,
+                    request.created_at,
+                    identity.measurement_type,
+                    identity.formal_result_schema_version,
+                    FORMAL_RESULT_STATUS_COMPLETED,
+                    INITIAL_TASK_DELIVERY_STATUS.value,
+                    _json_text(list(grid.frequencies)),
+                    _json_text(list(grid.paths)),
+                    _json_text(list(grid.target_inputs_dbm)),
+                    _json_text(list(grid.power_points_dbm)),
+                    grid.planned_points_total,
+                ),
+            )
+            for document in request.frozen_documents:
+                self._insert_frozen_document(
+                    connection, document, created_at=request.created_at
+                )
+            connection.execute(
+                """
+                INSERT INTO progress_snapshots (
+                    stage_task_id, scan_round, planned_points_total,
+                    committed_valid_points, last_scan_round, last_frequency_ghz,
+                    last_path, last_target_input_dbm, last_power_dbm,
+                    last_valid_points, updated_at
+                ) VALUES (?, 1, ?, 0, NULL, NULL, NULL, NULL, NULL, NULL, ?)
+                """,
+                (
+                    identity.stage_task_id,
+                    grid.planned_points_total,
+                    request.created_at,
+                ),
+            )
+            connection.execute(
+                """
+                INSERT INTO completion_markers (
+                    stage_task_id, scan_round, completed_paths_json,
+                    completed_path_frequencies_json, completed_frequencies_json,
+                    completed_target_points_json, updated_at
+                ) VALUES (?, 1, '[]', '[]', '[]', '[]', ?)
+                """,
+                (identity.stage_task_id, request.created_at),
+            )
+        return self.load_task(identity.stage_task_id)
+
+    def _insert_frozen_document(
+        self,
+        connection: sqlite3.Connection,
+        document: FrozenDocument,
+        *,
+        created_at: str,
+    ) -> None:
+        body = document.body
+        if not isinstance(body, bytes):
+            raise ResumeStoreError("冻结正文必须是 bytes")
+        connection.execute(
+            """
+            INSERT INTO frozen_documents (
+                stage_task_id, kind, schema_version, sha256, byte_size,
+                source_path, body, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                document.stage_task_id,
+                document.kind.value,
+                document.schema_version,
+                sha256_bytes(body),
+                len(body),
+                document.source_path,
+                body,
+                created_at,
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # 逐点事务
+    # ------------------------------------------------------------------
+
+    def commit_point(
+        self,
+        stage_task_id: str,
+        point: CommittedPoint,
+        *,
+        markers: CompletionMarkers,
+        scan_round: ScanRound,
+    ) -> PointCommitResult:
+        if not isinstance(point, CommittedPoint):
+            raise TypeError("point 必须是 CommittedPoint")
+        if not isinstance(markers, CompletionMarkers):
+            raise TypeError("markers 必须是 CompletionMarkers")
+        if not isinstance(scan_round, ScanRound):
+            raise TypeError("scan_round 必须是 ScanRound")
+        parse_stage_task_id(stage_task_id)
+        if point.point.stage_task_id != stage_task_id:
+            raise ResumeStoreError("点不属于目标阶段任务", stage_task_id=stage_task_id)
+        if markers.stage_task_id != stage_task_id:
+            raise ResumeStoreError("完成标记不属于目标阶段任务", stage_task_id=stage_task_id)
+        if scan_round.stage_task_id != stage_task_id:
+            raise ResumeStoreError("扫描轮次不属于目标阶段任务", stage_task_id=stage_task_id)
+        if point.point.scan_round != scan_round.scan_round:
+            raise ResumeStoreError("点身份与扫描轮次不一致", stage_task_id=stage_task_id)
+        if markers.scan_round != scan_round.scan_round:
+            raise ResumeStoreError("完成标记与扫描轮次不一致", stage_task_id=stage_task_id)
+
+        with self._transaction() as connection:
+            self._ensure_integrity(connection, stage_task_id=stage_task_id)
+            task = self._require_task(connection, stage_task_id)
+            self._require_measuring(
+                task, stage_task_id=stage_task_id, operation="commit_point"
+            )
+            if point.point.measurement_type != task["measurement_type"]:
+                raise ResumeStoreError(
+                    "点身份 measurement_type 与阶段任务不一致",
+                    stage_task_id=stage_task_id,
+                )
+            grid = self._grid_from_stage_row(task)
+            if not grid.contains_point(point.point):
+                raise ResumeStoreError(
+                    "点坐标不在冻结计划网格内",
+                    stage_task_id=stage_task_id,
+                    operation="commit_point",
+                )
+            if point.valid and point.complete:
+                # 有效且完整点必须在本事务写入非空、可解析且含本点实测值的正文；
+                # 空映射/仅缺失值不得计入进度，也不得为后续完成守卫留下假证据。
+                if not point.has_measured_values:
+                    raise ResumeStoreError(
+                        "有效且完整点的正文必须非空且包含本点实测值",
+                        stage_task_id=stage_task_id,
+                        operation="commit_point",
+                    )
+                try:
+                    _json_text(dict(point.values))
+                except (TypeError, ValueError) as error:
+                    raise ResumeStoreError(
+                        "有效且完整点的正文无法序列化为可解析 JSON",
+                        stage_task_id=stage_task_id,
+                        operation="commit_point",
+                    ) from error
+            progress_row = connection.execute(
+                "SELECT * FROM progress_snapshots WHERE stage_task_id = ?",
+                (stage_task_id,),
+            ).fetchone()
+            if progress_row is None:
+                raise ResumeStoreError("阶段任务缺少进度行", stage_task_id=stage_task_id)
+            planned = grid.planned_points_total
+            if int(progress_row["planned_points_total"]) != planned:
+                raise ResumeStoreCorruptionError(
+                    "进度计划总数与冻结网格不一致", stage_task_id=stage_task_id
+                )
+            current_round = int(progress_row["scan_round"])
+            if scan_round.scan_round < current_round:
+                raise ResumeStoreError(
+                    "旧扫描轮次只读可查看，不允许原地改写",
+                    stage_task_id=stage_task_id,
+                )
+            self._upsert_scan_round(connection, scan_round)
+            write_result = self._write_point_row(connection, point)
+            if int(progress_row["scan_round"]) == scan_round.scan_round:
+                count = int(progress_row["committed_valid_points"])
+            else:
+                count = 0
+            if write_result != "duplicate" and point.is_counted_valid_point:
+                count += 1
+            if count > planned:
+                raise ResumeStoreError(
+                    "已计入有效点超过冻结网格计划总数",
+                    stage_task_id=stage_task_id,
+                    operation="commit_point",
+                )
+            self._upsert_markers(connection, markers)
+            if write_result != "duplicate" and point.is_valid_measured_point:
+                # raw 也可成为最后成功位置；计数仍只增加 target 有效点。
+                last_point = point.point
+            elif current_round == scan_round.scan_round and progress_row["last_scan_round"] is not None:
+                last_point = self._point_from_progress(task, progress_row)
+            else:
+                last_point = None
+            self._write_progress(
+                connection,
+                stage_task_id=stage_task_id,
+                scan_round=scan_round.scan_round,
+                planned_points_total=planned,
+                committed_valid_points=count,
+                last_point=last_point,
+                updated_at=self._clock(),
+            )
+            valid_frequencies = self._valid_frequencies_for_round(
+                connection,
+                task,
+                stage_task_id=stage_task_id,
+                scan_round=scan_round.scan_round,
+            )
+        progress = ProgressSnapshot(
+            stage_task_id=stage_task_id,
+            scan_round=scan_round.scan_round,
+            planned_points_total=planned,
+            committed_valid_points=count,
+            markers=markers,
+            last_committed=(
+                None
+                if last_point is None
+                else RecoveryPosition(
+                    stage_task_id=stage_task_id,
+                    scan_round=last_point.scan_round,
+                    point=last_point,
+                    valid_points=count,
+                )
+            ),
+            valid_frequencies=valid_frequencies,
+        )
+        return PointCommitResult(
+            stage_task_id=stage_task_id,
+            accepted=write_result != "duplicate",
+            idempotent_duplicate=write_result == "duplicate",
+            last_committed=RecoveryPosition(
+                stage_task_id=stage_task_id,
+                scan_round=last_point.scan_round if last_point is not None else scan_round.scan_round,
+                point=last_point,
+                valid_points=count,
+            ),
+            progress=progress,
+        )
+
+    def _write_point_row(
+        self, connection: sqlite3.Connection, point: CommittedPoint
+    ) -> str:
+        """写入逻辑点，返回 ``inserted``/``updated``/``duplicate``。
+
+        已计入进度的点重试必须幂等：不重复计数、不覆盖已确认值。首次未计入
+        （无效/不完整）的点在同一逻辑身份重试时允许以新结果替换一次，成功后计入。
+        """
+        identity = point.point
+        path_key = identity.path or ""
+        target_key = _number_key(identity.target_input_dbm)
+        power_key = _number_key(identity.power_dbm)
+        source_key = _number_key(identity.source_power_dbm)
+        existing = connection.execute(
+            """
+            SELECT valid, complete FROM points
+            WHERE stage_task_id = ? AND scan_round = ? AND frequency_ghz = ?
+              AND path_key = ? AND target_key = ? AND power_key = ?
+              AND point_kind = ? AND source_key = ?
+            """,
+            (
+                identity.stage_task_id,
+                identity.scan_round,
+                identity.frequency_ghz,
+                path_key,
+                target_key,
+                power_key,
+                identity.kind,
+                source_key,
+            ),
+        ).fetchone()
+        if existing is None:
+            connection.execute(
+                """
+                INSERT INTO points (
+                    stage_task_id, scan_round, measurement_type, point_kind,
+                    frequency_ghz, path, target_input_dbm, power_dbm,
+                    source_power_dbm, path_key, target_key, power_key, source_key,
+                    valid, complete, values_json, committed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    identity.stage_task_id,
+                    identity.scan_round,
+                    identity.measurement_type,
+                    identity.kind,
+                    identity.frequency_ghz,
+                    identity.path,
+                    identity.target_input_dbm,
+                    identity.power_dbm,
+                    identity.source_power_dbm,
+                    path_key,
+                    target_key,
+                    power_key,
+                    source_key,
+                    1 if point.valid else 0,
+                    1 if point.complete else 0,
+                    _json_text(dict(point.values)),
+                    self._clock(),
+                ),
+            )
+            return "inserted"
+        if bool(existing["valid"]) and bool(existing["complete"]):
+            return "duplicate"
+        connection.execute(
+            """
+            UPDATE points SET measurement_type = ?, frequency_ghz = ?, path = ?,
+                target_input_dbm = ?, power_dbm = ?, source_power_dbm = ?,
+                path_key = ?, target_key = ?, power_key = ?, source_key = ?,
+                valid = ?, complete = ?, values_json = ?, committed_at = ?
+            WHERE stage_task_id = ? AND scan_round = ? AND frequency_ghz = ?
+              AND path_key = ? AND target_key = ? AND power_key = ?
+              AND point_kind = ? AND source_key = ?
+            """,
+            (
+                identity.measurement_type,
+                identity.frequency_ghz,
+                identity.path,
+                identity.target_input_dbm,
+                identity.power_dbm,
+                identity.source_power_dbm,
+                path_key,
+                target_key,
+                power_key,
+                source_key,
+                1 if point.valid else 0,
+                1 if point.complete else 0,
+                _json_text(dict(point.values)),
+                self._clock(),
+                identity.stage_task_id,
+                identity.scan_round,
+                identity.frequency_ghz,
+                path_key,
+                target_key,
+                power_key,
+                identity.kind,
+                source_key,
+            ),
+        )
+        return "updated"
+
+    def _upsert_markers(
+        self, connection: sqlite3.Connection, markers: CompletionMarkers
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO completion_markers (
+                stage_task_id, scan_round, completed_paths_json,
+                completed_path_frequencies_json, completed_frequencies_json,
+                completed_target_points_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (stage_task_id, scan_round) DO UPDATE SET
+                completed_paths_json = excluded.completed_paths_json,
+                completed_path_frequencies_json =
+                    excluded.completed_path_frequencies_json,
+                completed_frequencies_json = excluded.completed_frequencies_json,
+                completed_target_points_json = excluded.completed_target_points_json,
+                updated_at = excluded.updated_at
+            """,
+            (
+                markers.stage_task_id,
+                markers.scan_round,
+                _json_text(list(markers.completed_paths)),
+                _json_text([list(item) for item in markers.completed_path_frequencies]),
+                _json_text(list(markers.completed_frequencies)),
+                _json_text([list(item) for item in markers.completed_target_points]),
+                self._clock(),
+            ),
+        )
+
+    def _write_progress(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        stage_task_id: str,
+        scan_round: int,
+        planned_points_total: int,
+        committed_valid_points: int,
+        last_point: LogicalPointIdentity | None,
+        updated_at: str,
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO progress_snapshots (
+                stage_task_id, scan_round, planned_points_total,
+                committed_valid_points, last_scan_round, last_frequency_ghz,
+                last_point_kind, last_path, last_target_input_dbm,
+                last_power_dbm, last_source_power_dbm, last_valid_points,
+                updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (stage_task_id) DO UPDATE SET
+                scan_round = excluded.scan_round,
+                planned_points_total = excluded.planned_points_total,
+                committed_valid_points = excluded.committed_valid_points,
+                last_scan_round = excluded.last_scan_round,
+                last_frequency_ghz = excluded.last_frequency_ghz,
+                last_point_kind = excluded.last_point_kind,
+                last_path = excluded.last_path,
+                last_target_input_dbm = excluded.last_target_input_dbm,
+                last_power_dbm = excluded.last_power_dbm,
+                last_source_power_dbm = excluded.last_source_power_dbm,
+                last_valid_points = excluded.last_valid_points,
+                updated_at = excluded.updated_at
+            """,
+            (
+                stage_task_id,
+                scan_round,
+                planned_points_total,
+                committed_valid_points,
+                None if last_point is None else last_point.scan_round,
+                None if last_point is None else last_point.frequency_ghz,
+                None if last_point is None else last_point.kind,
+                None if last_point is None else last_point.path,
+                None if last_point is None else last_point.target_input_dbm,
+                None if last_point is None else last_point.power_dbm,
+                None if last_point is None else last_point.source_power_dbm,
+                None if last_point is None else committed_valid_points,
+                updated_at,
+            ),
+        )
+
+    def _valid_frequencies_for_round(
+        self,
+        connection: sqlite3.Connection,
+        task_row: Any,
+        *,
+        stage_task_id: str,
+        scan_round: int,
+    ) -> tuple[float, ...]:
+        """主功放当前轮由持久目标数据推导的已闭合频点集合。
+
+        只接受当前轮 target 点、valid+complete 且正文含实测值；raw 行和空正文
+        永远不能作为频点闭合证据。
+        """
+        if str(task_row["stage"]) != STAGE_AMPLIFIER:
+            return ()
+        rows = connection.execute(
+            """
+            SELECT frequency_ghz, values_json FROM points
+            WHERE stage_task_id = ? AND scan_round = ?
+              AND point_kind = ? AND valid = 1 AND complete = 1
+            """,
+            (stage_task_id, scan_round, POINT_KIND_TARGET),
+        ).fetchall()
+        frequencies = {
+            float(row["frequency_ghz"])
+            for row in rows
+            if _stored_values_have_measured_value(row["values_json"])
+        }
+        return tuple(sorted(frequencies))
+
+    # ------------------------------------------------------------------
+    # 扫描轮次与历史
+    # ------------------------------------------------------------------
+
+    def _upsert_scan_round(
+        self, connection: sqlite3.Connection, scan_round: ScanRound
+    ) -> None:
+        existing = connection.execute(
+            "SELECT * FROM scan_rounds WHERE stage_task_id = ? AND scan_round = ?",
+            (scan_round.stage_task_id, scan_round.scan_round),
+        ).fetchone()
+        values = (
+            scan_round.status.value,
+            scan_round.started_at,
+            scan_round.ended_at,
+            1 if scan_round.protection_triggered else 0,
+        )
+        if existing is None:
+            connection.execute(
+                """
+                INSERT INTO scan_rounds (
+                    stage_task_id, scan_round, status, started_at,
+                    ended_at, protection_triggered
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (scan_round.stage_task_id, scan_round.scan_round, *values),
+            )
+            return
+        stored = (
+            existing["status"],
+            existing["started_at"],
+            existing["ended_at"],
+            int(existing["protection_triggered"]),
+        )
+        if stored == values:
+            return
+        if existing["status"] == ScanRoundStatus.IN_PROGRESS.value:
+            if existing["started_at"] != scan_round.started_at:
+                raise ResumeStoreError(
+                    "扫描轮次开始时间不允许原地改写",
+                    stage_task_id=scan_round.stage_task_id,
+                    operation="save_scan_round",
+                )
+            connection.execute(
+                """
+                UPDATE scan_rounds SET status = ?, started_at = ?, ended_at = ?,
+                    protection_triggered = ?
+                WHERE stage_task_id = ? AND scan_round = ?
+                """,
+                (*values, scan_round.stage_task_id, scan_round.scan_round),
+            )
+            return
+        raise ResumeStoreError(
+            "扫描轮次已结束，旧轮次只读可查看，不允许原地改写",
+            stage_task_id=scan_round.stage_task_id,
+            operation="save_scan_round",
+        )
+
+    def save_scan_round(self, stage_task_id: str, scan_round: ScanRound) -> None:
+        parse_stage_task_id(stage_task_id)
+        if not isinstance(scan_round, ScanRound):
+            raise TypeError("scan_round 必须是 ScanRound")
+        if scan_round.stage_task_id != stage_task_id:
+            raise ResumeStoreError("扫描轮次不属于目标阶段任务")
+        with self._transaction() as connection:
+            self._ensure_integrity(connection, stage_task_id=stage_task_id)
+            task = self._require_task(connection, stage_task_id)
+            self._require_measuring(
+                task, stage_task_id=stage_task_id, operation="save_scan_round"
+            )
+            self._upsert_scan_round(connection, scan_round)
+
+    def save_attempt(self, stage_task_id: str, attempt: AttemptRecord) -> None:
+        parse_stage_task_id(stage_task_id)
+        if not isinstance(attempt, AttemptRecord):
+            raise TypeError("attempt 必须是 AttemptRecord")
+        if attempt.stage_task_id != stage_task_id:
+            raise ResumeStoreError("尝试记录不属于目标阶段任务")
+        with self._transaction() as connection:
+            self._ensure_integrity(connection, stage_task_id=stage_task_id)
+            self._require_task(connection, stage_task_id)
+            existing = connection.execute(
+                "SELECT * FROM attempts WHERE stage_task_id = ? AND attempt_id = ?",
+                (stage_task_id, attempt.attempt_id),
+            ).fetchone()
+            values = (
+                attempt.started_at,
+                attempt.ended_at,
+                attempt.outcome.value,
+            )
+            if existing is None:
+                connection.execute(
+                    """
+                    INSERT INTO attempts (
+                        stage_task_id, attempt_id, started_at, ended_at, outcome
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (stage_task_id, attempt.attempt_id, *values),
+                )
+            else:
+                stored = (
+                    existing["started_at"],
+                    existing["ended_at"],
+                    existing["outcome"],
+                )
+                if existing["started_at"] != attempt.started_at:
+                    raise ResumeStoreError(
+                        "尝试开始时间不允许原地改写",
+                        stage_task_id=stage_task_id,
+                        operation="save_attempt",
+                    )
+                if stored != values and existing["outcome"] != AttemptOutcome.ACTIVE.value:
+                    raise ResumeStoreError(
+                        "已结束的尝试记录不允许原地改写",
+                        stage_task_id=stage_task_id,
+                        operation="save_attempt",
+                    )
+                if stored != values:
+                    connection.execute(
+                        """
+                        UPDATE attempts SET started_at = ?, ended_at = ?, outcome = ?
+                        WHERE stage_task_id = ? AND attempt_id = ?
+                        """,
+                        (*values, stage_task_id, attempt.attempt_id),
+                    )
+            if attempt.interruption is not None:
+                self._save_interruption_row(connection, attempt.interruption)
+
+    def _save_interruption_row(
+        self, connection: sqlite3.Connection, interruption: InterruptionRecord
+    ) -> None:
+        existing = connection.execute(
+            "SELECT * FROM interruptions WHERE stage_task_id = ? AND attempt_id = ?",
+            (interruption.stage_task_id, interruption.attempt_id),
+        ).fetchone()
+        values = (
+            interruption.started_at,
+            interruption.interrupted_at,
+            1 if interruption.time_known else 0,
+            1 if interruption.reason_known else 0,
+            None if interruption.kind is None else interruption.kind.value,
+            1 if interruption.abnormal else 0,
+            None
+            if interruption.recovery_position is None
+            else _json_text(self._position_to_dict(interruption.recovery_position)),
+        )
+        if existing is None:
+            connection.execute(
+                """
+                INSERT INTO interruptions (
+                    stage_task_id, attempt_id, started_at, interrupted_at,
+                    time_known, reason_known, kind, abnormal,
+                    recovery_position_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (interruption.stage_task_id, interruption.attempt_id, *values),
+            )
+            return
+        stored = (
+            existing["started_at"],
+            existing["interrupted_at"],
+            int(existing["time_known"]),
+            int(existing["reason_known"]),
+            existing["kind"],
+            int(existing["abnormal"]),
+            existing["recovery_position_json"],
+        )
+        if stored != values:
+            raise ResumeStoreError(
+                "中断记录不允许原地改写",
+                stage_task_id=interruption.stage_task_id,
+                operation="save_interruption",
+            )
+
+    def save_interruption(
+        self, stage_task_id: str, interruption: InterruptionRecord
+    ) -> None:
+        parse_stage_task_id(stage_task_id)
+        if not isinstance(interruption, InterruptionRecord):
+            raise TypeError("interruption 必须是 InterruptionRecord")
+        if interruption.stage_task_id != stage_task_id:
+            raise ResumeStoreError("中断记录不属于目标阶段任务")
+        with self._transaction() as connection:
+            self._ensure_integrity(connection, stage_task_id=stage_task_id)
+            self._require_task(connection, stage_task_id)
+            self._save_interruption_row(connection, interruption)
+
+    def save_recovery(self, stage_task_id: str, recovery: RecoveryRecord) -> None:
+        parse_stage_task_id(stage_task_id)
+        if not isinstance(recovery, RecoveryRecord):
+            raise TypeError("recovery 必须是 RecoveryRecord")
+        if recovery.stage_task_id != stage_task_id:
+            raise ResumeStoreError("恢复记录不属于目标阶段任务")
+        with self._transaction() as connection:
+            self._ensure_integrity(connection, stage_task_id=stage_task_id)
+            self._require_task(connection, stage_task_id)
+            existing = connection.execute(
+                "SELECT * FROM recoveries WHERE stage_task_id = ? AND attempt_id = ?",
+                (stage_task_id, recovery.attempt_id),
+            ).fetchone()
+            values = (
+                recovery.resumed_at,
+                _json_text(self._start_position_to_dict(recovery.start_position)),
+                1 if recovery.explicit_continue else 0,
+                recovery.safety_check_id,
+                1 if recovery.protection_rescan else 0,
+            )
+            if existing is None:
+                connection.execute(
+                    """
+                    INSERT INTO recoveries (
+                        stage_task_id, attempt_id, resumed_at, start_position_json,
+                        explicit_continue, safety_check_id, protection_rescan
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (stage_task_id, recovery.attempt_id, *values),
+                )
+                return
+            stored = (
+                existing["resumed_at"],
+                existing["start_position_json"],
+                int(existing["explicit_continue"]),
+                existing["safety_check_id"],
+                int(existing["protection_rescan"]),
+            )
+            if stored != values:
+                raise ResumeStoreError(
+                    "恢复记录不允许原地改写",
+                    stage_task_id=stage_task_id,
+                    operation="save_recovery",
+                )
+
+    def save_protection(self, stage_task_id: str, protection: ProtectionRecord) -> None:
+        parse_stage_task_id(stage_task_id)
+        if not isinstance(protection, ProtectionRecord):
+            raise TypeError("protection 必须是 ProtectionRecord")
+        if protection.stage_task_id != stage_task_id:
+            raise ResumeStoreError("保护记录不属于目标阶段任务")
+        with self._transaction() as connection:
+            self._ensure_integrity(connection, stage_task_id=stage_task_id)
+            task = self._require_task(connection, stage_task_id)
+            self._require_measuring(
+                task, stage_task_id=stage_task_id, operation="save_protection"
+            )
+            values = (
+                1 if protection.triggered else 0,
+                1 if protection.active else 0,
+                1 if protection.operator_cleared else 0,
+                protection.trigger_reason,
+                protection.triggered_round,
+                None
+                if protection.triggered_point is None
+                else _json_text(self._point_to_dict(protection.triggered_point)),
+                protection.cleared_at,
+                self._clock(),
+            )
+            connection.execute(
+                """
+                INSERT INTO protection_states (
+                    stage_task_id, triggered, active, operator_cleared,
+                    trigger_reason, triggered_round, triggered_point_json,
+                    cleared_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (stage_task_id) DO UPDATE SET
+                    triggered = excluded.triggered,
+                    active = excluded.active,
+                    operator_cleared = excluded.operator_cleared,
+                    trigger_reason = excluded.trigger_reason,
+                    triggered_round = excluded.triggered_round,
+                    triggered_point_json = excluded.triggered_point_json,
+                    cleared_at = excluded.cleared_at,
+                    updated_at = excluded.updated_at
+                """,
+                (stage_task_id, *values),
+            )
+
+    # ------------------------------------------------------------------
+    # 交付状态
+    # ------------------------------------------------------------------
+
+    def transition_delivery_status(
+        self, request: DeliveryTransitionRequest
+    ) -> DeliveryTransitionDecision:
+        if not isinstance(request, DeliveryTransitionRequest):
+            raise TypeError("request 必须是 DeliveryTransitionRequest")
+        with self._transaction() as connection:
+            self._ensure_integrity(connection, stage_task_id=request.stage_task_id)
+            row = self._require_task(connection, request.stage_task_id)
+            current = TaskDeliveryStatus(row["delivery_status"])
+            if current is not request.expected_current:
+                raise ResumeStoreError(
+                    "交付状态已被其他操作改变，拒绝基于旧状态写入",
+                    stage_task_id=request.stage_task_id,
+                    operation="transition_delivery_status",
+                )
+            decision = evaluate_delivery_transition(
+                current,
+                request.target,
+                request.facts,
+                delivery_reason=request.delivery_reason,
+            )
+            if decision.conflict:
+                self._persist_unresolved_intent(
+                    connection, request.stage_task_id, decision
+                )
+                return decision
+            if not decision.allowed:
+                return decision
+            if (
+                current is TaskDeliveryStatus.MEASURING
+                and request.target is TaskDeliveryStatus.PENDING_PUBLISH
+                and not self._persisted_measurement_complete(
+                    connection, request.stage_task_id
+                )
+            ):
+                return DeliveryTransitionDecision(
+                    allowed=False,
+                    from_status=current,
+                    to_status=current,
+                    reason_code="persisted_measurement_incomplete",
+                )
+            reason = self._delivery_reason_for(request, decision)
+            connection.execute(
+                """
+                UPDATE stage_tasks SET delivery_status = ?, delivery_reason = ?
+                WHERE stage_task_id = ?
+                """,
+                (request.target.value, reason, request.stage_task_id),
+            )
+            return decision
+
+    def _delivery_reason_for(
+        self,
+        request: DeliveryTransitionRequest,
+        decision: DeliveryTransitionDecision,
+    ) -> str | None:
+        if decision.persisted_delivery_reason is not None:
+            return decision.persisted_delivery_reason
+        if request.target in (
+            TaskDeliveryStatus.DELIVERY_FAILED,
+            TaskDeliveryStatus.REPAIRING,
+        ):
+            if isinstance(request.delivery_reason, str) and request.delivery_reason.strip():
+                return request.delivery_reason.strip()
+        return None
+
+    def _persisted_measurement_complete(
+        self, connection: sqlite3.Connection, stage_task_id: str
+    ) -> bool:
+        """只用目标阶段持久数据验证测量完成，不信任调用方 ``facts``。
+
+        完成证据必须同时满足 S1.1 冻结语义：当前进度轮次与唯一 completed、非保护
+        正式结果轮次一致；当前轮完成标记覆盖冻结网格；已计入有效点数等于网格计划
+        总数且与库内点行一致；不存在活动保护。库内已计入点还必须持有含本点实测值
+        的非空正文（F1），仅 flags 为真不足以完成。
+        """
+        task = self._require_task(connection, stage_task_id)
+        grid = self._grid_from_stage_row(task)
+        progress = self._read_progress(connection, stage_task_id, task)
+        point_rows = connection.execute(
+            """
+            SELECT point_kind, values_json FROM points
+            WHERE stage_task_id = ? AND scan_round = ?
+              AND valid = 1 AND complete = 1
+            """,
+            (stage_task_id, progress.scan_round),
+        ).fetchall()
+        # 只数“正文含本点实测值”的目标点：raw 行不参与目标计数；库内历史/损坏
+        # 行即使 flags 为真，空映射、全 null 或非对象正文也不得满足完成守卫。
+        actual_count = sum(
+            1
+            for row in point_rows
+            if str(row["point_kind"]) == POINT_KIND_TARGET
+            and _stored_values_have_measured_value(row["values_json"])
+        )
+        if actual_count != progress.committed_valid_points:
+            return False
+        markers_row = connection.execute(
+            """
+            SELECT * FROM completion_markers
+            WHERE stage_task_id = ? AND scan_round = ?
+            """,
+            (stage_task_id, progress.scan_round),
+        ).fetchone()
+        if markers_row is None:
+            return False
+        markers = self._markers_from_row(
+            stage_task_id, progress.scan_round, markers_row
+        )
+        rounds = self._read_rounds(connection, stage_task_id)
+        protection = self._read_protection(connection, stage_task_id)
+        try:
+            assessment = evaluate_measurement_completion(
+                markers=markers,
+                grid=grid,
+                progress=progress,
+                rounds=rounds,
+                protection=protection,
+            )
+            selected = select_formal_result_round(
+                rounds, stage_task_id=stage_task_id
+            )
+        except ResumeContractError:
+            return False
+        if not assessment.measurement_complete:
+            return False
+        return selected.scan_round == progress.scan_round
+
+    def _persist_unresolved_intent(
+        self,
+        connection: sqlite3.Connection,
+        stage_task_id: str,
+        decision: DeliveryTransitionDecision,
+    ) -> None:
+        now = self._clock()
+        reason = decision.intent_reason or DELIVERY_CONFLICT_REASON
+        detection = decision.detection_entry or DELIVERY_CONFLICT_DETECTION_ENTRY
+        handling = decision.handling_step or DELIVERY_CONFLICT_HANDLING_STEP
+        connection.execute(
+            """
+            INSERT INTO publish_intents (
+                stage_task_id, intent_id, status, reason, detection_entry,
+                handling_step, created_at, updated_at
+            ) VALUES (?, ?, 'unresolved', ?, ?, ?, ?, ?)
+            ON CONFLICT (stage_task_id, intent_id) DO UPDATE SET
+                status = 'unresolved',
+                reason = excluded.reason,
+                detection_entry = excluded.detection_entry,
+                handling_step = excluded.handling_step,
+                updated_at = excluded.updated_at
+            """,
+            (
+                stage_task_id,
+                _DELIVERY_CONFLICT_INTENT_ID,
+                reason,
+                detection,
+                handling,
+                now,
+                now,
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # 管理写入
+    # ------------------------------------------------------------------
+
+    def update_display_name(
+        self, stage_task_id: str, display_name: str
+    ) -> ResumeTaskSummary:
+        parse_stage_task_id(stage_task_id)
+        if not isinstance(display_name, str) or not display_name.strip():
+            raise ResumeStoreError("display_name 必须是非空字符串")
+        with self._transaction() as connection:
+            self._ensure_integrity(connection, stage_task_id=stage_task_id)
+            connection.execute(
+                "UPDATE stage_tasks SET display_name = ? WHERE stage_task_id = ?",
+                (display_name, stage_task_id),
+            )
+            self._require_task(connection, stage_task_id)
+        return self.read_summary(stage_task_id)
+
+    def delete_task(self, stage_task_id: str) -> None:
+        parse_stage_task_id(stage_task_id)
+        with self._transaction() as connection:
+            self._ensure_integrity(connection, stage_task_id=stage_task_id)
+            self._require_task(connection, stage_task_id)
+            for table in (
+                "delivery_states",
+                "publish_intents",
+                "protection_states",
+                "recoveries",
+                "interruptions",
+                "attempts",
+                "frozen_documents",
+                "scan_rounds",
+                "completion_markers",
+                "progress_snapshots",
+                "points",
+            ):
+                connection.execute(
+                    f"DELETE FROM {table} WHERE stage_task_id = ?",
+                    (stage_task_id,),
+                )
+            connection.execute(
+                "DELETE FROM stage_tasks WHERE stage_task_id = ?",
+                (stage_task_id,),
+            )
+
+    # ------------------------------------------------------------------
+    # 只读入口
+    # ------------------------------------------------------------------
+
+    def list_tasks(self) -> tuple[ResumeTaskSummary, ...]:
+        if not self.available:
+            return ()
+        with self._read_connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM stage_tasks ORDER BY created_at, stage_task_id"
+            ).fetchall()
+            return tuple(self._build_summary(connection, row) for row in rows)
+
+    def load_task(self, stage_task_id: str) -> ResumeTaskDetail:
+        parse_stage_task_id(stage_task_id)
+        with self._read_connection() as connection:
+            row = self._require_task(connection, stage_task_id)
+            summary = self._build_summary(connection, row)
+            return ResumeTaskDetail(
+                summary=summary,
+                frozen_documents=self._read_frozen_references(connection, stage_task_id),
+                rounds=self._read_rounds(connection, stage_task_id),
+                attempts=self._read_attempts(connection, stage_task_id),
+                recoveries=self._read_recoveries(connection, stage_task_id),
+                points=self._read_points(connection, stage_task_id),
+            )
+
+    def read_summary(self, stage_task_id: str) -> ResumeTaskSummary:
+        parse_stage_task_id(stage_task_id)
+        with self._read_connection() as connection:
+            return self._build_summary(connection, self._require_task(connection, stage_task_id))
+
+    def read_progress(self, stage_task_id: str) -> ProgressSnapshot:
+        parse_stage_task_id(stage_task_id)
+        with self._read_connection() as connection:
+            task = self._require_task(connection, stage_task_id)
+            return self._read_progress(connection, stage_task_id, task)
+
+    def read_formal_result_round(self, stage_task_id: str) -> ScanRound:
+        parse_stage_task_id(stage_task_id)
+        rounds = self._read_rounds_for(stage_task_id)
+        try:
+            return select_formal_result_round(rounds, stage_task_id=stage_task_id)
+        except ResumeContractError as error:
+            raise ResumeStoreError(
+                str(error), stage_task_id=stage_task_id, operation="read_formal_result_round"
+            ) from error
+
+    def read_frozen_document(
+        self, stage_task_id: str, kind: FrozenDocumentKind
+    ) -> FrozenDocument:
+        parse_stage_task_id(stage_task_id)
+        if not isinstance(kind, FrozenDocumentKind):
+            raise TypeError("kind 必须是 FrozenDocumentKind")
+        with self._read_connection() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM frozen_documents
+                WHERE stage_task_id = ? AND kind = ?
+                """,
+                (stage_task_id, kind.value),
+            ).fetchone()
+            if row is None:
+                raise ResumeStoreError(
+                    f"阶段任务缺少冻结文档 {kind.value}",
+                    stage_task_id=stage_task_id,
+                )
+            body = row["body"]
+            if not isinstance(body, (bytes, bytearray)):
+                raise ResumeStoreCorruptionError(
+                    "冻结正文不是二进制数据", stage_task_id=stage_task_id
+                )
+            body_bytes = bytes(body)
+            if (
+                len(body_bytes) != int(row["byte_size"])
+                or sha256_bytes(body_bytes) != str(row["sha256"])
+            ):
+                raise ResumeStoreCorruptionError(
+                    f"冻结正文 {kind.value} 的 SHA-256 校验失败",
+                    stage_task_id=stage_task_id,
+                )
+            return FrozenDocument(
+                stage_task_id=stage_task_id,
+                kind=kind,
+                schema_version=str(row["schema_version"]),
+                body=body_bytes,
+                source_path=row["source_path"],
+            )
+
+    def _read_rounds_for(self, stage_task_id: str) -> tuple[ScanRound, ...]:
+        with self._read_connection() as connection:
+            return self._read_rounds(connection, stage_task_id)
+
+    # ------------------------------------------------------------------
+    # 行到 DTO 的重建
+    # ------------------------------------------------------------------
+
+    def _build_summary(self, connection: sqlite3.Connection, row: Any) -> ResumeTaskSummary:
+        stage_task_id = str(row["stage_task_id"])
+        identity = StageTaskIdentity(
+            stage_task_id=stage_task_id,
+            run_id=str(row["run_id"]),
+            stage=str(row["stage"]),
+            measurement_type=str(row["measurement_type"]),
+            formal_result_schema_version=str(row["formal_result_schema_version"]),
+        )
+        if row["formal_result_status"] != FORMAL_RESULT_STATUS_COMPLETED:
+            raise ResumeStoreCorruptionError(
+                "正式结果状态必须固定为 completed", stage_task_id=stage_task_id
+            )
+        created_at = validate_utc_timestamp(str(row["created_at"]), "created_at")
+        delivery_status = TaskDeliveryStatus(row["delivery_status"])
+        progress = self._read_progress(connection, stage_task_id, row)
+        references = self._read_frozen_references(connection, stage_task_id)
+        config_reference = next(
+            (item for item in references if item.kind is FrozenDocumentKind.CONFIG),
+            None,
+        )
+        if config_reference is None:
+            raise ResumeStoreCorruptionError(
+                "阶段任务缺少冻结配置正文引用", stage_task_id=stage_task_id
+            )
+        calibration_reference = next(
+            (item for item in references if item.kind is FrozenDocumentKind.CALIBRATION),
+            None,
+        )
+        attempts = self._read_attempts(connection, stage_task_id)
+        resume_state = self._resume_state(connection, stage_task_id, attempts)
+        return ResumeTaskSummary(
+            identity=identity,
+            created_at=created_at,
+            display_name=row["display_name"],
+            delivery_status=delivery_status,
+            resume_state=resume_state,
+            progress=progress,
+            last_interruption=self._last_interruption(connection, stage_task_id),
+            protection=self._read_protection(connection, stage_task_id),
+            frozen_config_sha256=config_reference.sha256,
+            frozen_calibration_sha256=(
+                None if calibration_reference is None else calibration_reference.sha256
+            ),
+        )
+
+    def _last_interruption(
+        self, connection: sqlite3.Connection, stage_task_id: str
+    ) -> InterruptionRecord | None:
+        row = connection.execute(
+            """
+            SELECT * FROM interruptions WHERE stage_task_id = ?
+            ORDER BY attempt_id DESC LIMIT 1
+            """,
+            (stage_task_id,),
+        ).fetchone()
+        return self._interruption_from_row(stage_task_id, row)
+
+    def _resume_state(
+        self,
+        connection: sqlite3.Connection,
+        stage_task_id: str,
+        attempts: tuple[AttemptRecord, ...],
+    ) -> ResumeLifecycleState:
+        protection = self._read_protection(connection, stage_task_id)
+        if protection is not None and protection.blocks_resume:
+            return ResumeLifecycleState.PROTECTION_BLOCKED
+        if not attempts:
+            return ResumeLifecycleState.MEASURING
+        latest = attempts[-1].outcome
+        if latest is AttemptOutcome.ACTIVE:
+            return ResumeLifecycleState.MEASURING
+        if latest is AttemptOutcome.STOPPED:
+            return ResumeLifecycleState.STOPPED
+        if latest is AttemptOutcome.INTERRUPTED:
+            return ResumeLifecycleState.INTERRUPTED
+        if latest is AttemptOutcome.PROTECTION_ABORTED:
+            return ResumeLifecycleState.PROTECTION_BLOCKED
+        return ResumeLifecycleState.MEASUREMENT_COMPLETE
+
+    def _read_progress(
+        self,
+        connection: sqlite3.Connection,
+        stage_task_id: str,
+        task_row: Any,
+    ) -> ProgressSnapshot:
+        row = connection.execute(
+            "SELECT * FROM progress_snapshots WHERE stage_task_id = ?",
+            (stage_task_id,),
+        ).fetchone()
+        if row is None:
+            raise ResumeStoreCorruptionError(
+                "阶段任务缺少进度行", stage_task_id=stage_task_id
+            )
+        grid = self._grid_from_stage_row(task_row)
+        if int(row["planned_points_total"]) != grid.planned_points_total:
+            raise ResumeStoreCorruptionError(
+                "进度计划总数与冻结网格不一致", stage_task_id=stage_task_id
+            )
+        scan_round = int(row["scan_round"])
+        markers_row = connection.execute(
+            """
+            SELECT * FROM completion_markers
+            WHERE stage_task_id = ? AND scan_round = ?
+            """,
+            (stage_task_id, scan_round),
+        ).fetchone()
+        if markers_row is None:
+            raise ResumeStoreCorruptionError(
+                "阶段任务缺少完成标记行", stage_task_id=stage_task_id
+            )
+        markers = self._markers_from_row(stage_task_id, scan_round, markers_row)
+        last_point = None
+        if row["last_scan_round"] is not None:
+            last_point = self._point_from_progress(task_row, row)
+        last_committed = (
+            None
+            if last_point is None
+            else RecoveryPosition(
+                stage_task_id=stage_task_id,
+                scan_round=last_point.scan_round,
+                point=last_point,
+                valid_points=int(row["committed_valid_points"]),
+            )
+        )
+        valid_frequencies = self._valid_frequencies_for_round(
+            connection,
+            task_row,
+            stage_task_id=stage_task_id,
+            scan_round=scan_round,
+        )
+        return ProgressSnapshot(
+            stage_task_id=stage_task_id,
+            scan_round=scan_round,
+            planned_points_total=int(row["planned_points_total"]),
+            committed_valid_points=int(row["committed_valid_points"]),
+            markers=markers,
+            last_committed=last_committed,
+            valid_frequencies=valid_frequencies,
+        )
+
+    def _markers_from_row(
+        self, stage_task_id: str, scan_round: int, row: Any
+    ) -> CompletionMarkers:
+        paths = tuple(_json_value(row["completed_paths_json"]))
+        path_frequencies = tuple(
+            tuple(item) for item in _json_value(row["completed_path_frequencies_json"])
+        )
+        frequencies = tuple(_json_value(row["completed_frequencies_json"]))
+        target_points = tuple(
+            tuple(item) for item in _json_value(row["completed_target_points_json"])
+        )
+        return CompletionMarkers(
+            stage_task_id=stage_task_id,
+            scan_round=scan_round,
+            completed_paths=paths,
+            completed_path_frequencies=path_frequencies,
+            completed_frequencies=frequencies,
+            completed_target_points=target_points,
+        )
+
+    def _grid_from_stage_row(self, task_row: Any) -> PlannedMeasurementGrid:
+        stage_task_id = str(task_row["stage_task_id"])
+        stage = str(task_row["stage"])
+        frequencies = tuple(
+            _coerce_float(item, "planned_frequency")
+            for item in _json_value(task_row["planned_frequencies_json"])
+        )
+        paths = tuple(
+            str(item) for item in _json_value(task_row["planned_paths_json"])
+        )
+        target_inputs = tuple(
+            _coerce_float(item, "planned_target_input")
+            for item in _json_value(task_row["planned_target_inputs_json"])
+        )
+        power_points = tuple(
+            _coerce_float(item, "planned_power_point")
+            for item in _json_value(task_row["planned_power_points_json"])
+        )
+        grid = PlannedMeasurementGrid(
+            stage_task_id=stage_task_id,
+            stage=stage,
+            frequencies=frequencies,
+            paths=paths,
+            power_points_dbm=power_points,
+            target_inputs_dbm=target_inputs,
+        )
+        stored_total = int(task_row["planned_points_total"])
+        if stored_total != grid.planned_points_total:
+            raise ResumeStoreCorruptionError(
+                "冻结网格计划总数与重新计算值不一致", stage_task_id=stage_task_id
+            )
+        return grid
+
+    def _point_from_progress(self, task_row: Any, row: Any) -> LogicalPointIdentity:
+        return LogicalPointIdentity(
+            stage_task_id=str(task_row["stage_task_id"]),
+            measurement_type=str(task_row["measurement_type"]),
+            scan_round=int(row["last_scan_round"]),
+            frequency_ghz=_coerce_float(row["last_frequency_ghz"], "last_frequency_ghz"),
+            path=row["last_path"],
+            target_input_dbm=(
+                None
+                if row["last_target_input_dbm"] is None
+                else _coerce_float(row["last_target_input_dbm"], "last_target_input_dbm")
+            ),
+            power_dbm=(
+                None
+                if row["last_power_dbm"] is None
+                else _coerce_float(row["last_power_dbm"], "last_power_dbm")
+            ),
+            kind=str(row["last_point_kind"]),
+            source_power_dbm=(
+                None
+                if row["last_source_power_dbm"] is None
+                else _coerce_float(row["last_source_power_dbm"], "last_source_power_dbm")
+            ),
+        )
+
+    def _read_frozen_references(
+        self, connection: sqlite3.Connection, stage_task_id: str
+    ) -> tuple[FrozenDocumentReference, ...]:
+        rows = connection.execute(
+            """
+            SELECT * FROM frozen_documents WHERE stage_task_id = ?
+            ORDER BY kind
+            """,
+            (stage_task_id,),
+        ).fetchall()
+        return tuple(
+            FrozenDocumentReference(
+                stage_task_id=stage_task_id,
+                kind=FrozenDocumentKind(row["kind"]),
+                sha256=str(row["sha256"]),
+                schema_version=str(row["schema_version"]),
+                source_path=row["source_path"],
+                byte_size=int(row["byte_size"]),
+            )
+            for row in rows
+        )
+
+    def _read_rounds(
+        self, connection: sqlite3.Connection, stage_task_id: str
+    ) -> tuple[ScanRound, ...]:
+        rows = connection.execute(
+            "SELECT * FROM scan_rounds WHERE stage_task_id = ? ORDER BY scan_round",
+            (stage_task_id,),
+        ).fetchall()
+        return tuple(
+            ScanRound(
+                stage_task_id=stage_task_id,
+                scan_round=int(row["scan_round"]),
+                status=ScanRoundStatus(row["status"]),
+                started_at=str(row["started_at"]),
+                ended_at=row["ended_at"],
+                protection_triggered=_coerce_bool(
+                    row["protection_triggered"], "protection_triggered"
+                ),
+            )
+            for row in rows
+        )
+
+    def _read_attempts(
+        self, connection: sqlite3.Connection, stage_task_id: str
+    ) -> tuple[AttemptRecord, ...]:
+        rows = connection.execute(
+            "SELECT * FROM attempts WHERE stage_task_id = ? ORDER BY attempt_id",
+            (stage_task_id,),
+        ).fetchall()
+        interruptions = {
+            int(row["attempt_id"]): row
+            for row in connection.execute(
+                "SELECT * FROM interruptions WHERE stage_task_id = ?",
+                (stage_task_id,),
+            ).fetchall()
+        }
+        return tuple(
+            AttemptRecord(
+                stage_task_id=stage_task_id,
+                attempt_id=int(row["attempt_id"]),
+                started_at=str(row["started_at"]),
+                ended_at=row["ended_at"],
+                outcome=AttemptOutcome(row["outcome"]),
+                interruption=self._interruption_from_row(
+                    stage_task_id, interruptions.get(int(row["attempt_id"]))
+                ),
+            )
+            for row in rows
+        )
+
+    def _interruption_from_row(
+        self, stage_task_id: str, row: Any
+    ) -> InterruptionRecord | None:
+        if row is None:
+            return None
+        recovery = None
+        if row["recovery_position_json"] is not None:
+            recovery = self._position_from_dict(
+                stage_task_id, _json_value(row["recovery_position_json"])
+            )
+        return InterruptionRecord(
+            stage_task_id=stage_task_id,
+            attempt_id=int(row["attempt_id"]),
+            started_at=str(row["started_at"]),
+            interrupted_at=row["interrupted_at"],
+            time_known=_coerce_bool(row["time_known"], "time_known"),
+            reason_known=_coerce_bool(row["reason_known"], "reason_known"),
+            kind=None if row["kind"] is None else InterruptionKind(row["kind"]),
+            abnormal=_coerce_bool(row["abnormal"], "abnormal"),
+            recovery_position=recovery,
+        )
+
+    def _read_recoveries(
+        self, connection: sqlite3.Connection, stage_task_id: str
+    ) -> tuple[RecoveryRecord, ...]:
+        rows = connection.execute(
+            "SELECT * FROM recoveries WHERE stage_task_id = ? ORDER BY attempt_id",
+            (stage_task_id,),
+        ).fetchall()
+        return tuple(
+            RecoveryRecord(
+                stage_task_id=stage_task_id,
+                attempt_id=int(row["attempt_id"]),
+                resumed_at=str(row["resumed_at"]),
+                start_position=self._start_position_from_dict(
+                    stage_task_id, _json_value(row["start_position_json"])
+                ),
+                explicit_continue=_coerce_bool(
+                    row["explicit_continue"], "explicit_continue"
+                ),
+                safety_check_id=str(row["safety_check_id"]),
+                protection_rescan=_coerce_bool(
+                    row["protection_rescan"], "protection_rescan"
+                ),
+            )
+            for row in rows
+        )
+
+    def _read_points(
+        self, connection: sqlite3.Connection, stage_task_id: str
+    ) -> tuple[CommittedPoint, ...]:
+        rows = connection.execute(
+            """
+            SELECT * FROM points WHERE stage_task_id = ?
+            ORDER BY scan_round, frequency_ghz, path_key, target_key, power_key,
+                point_kind, source_key
+            """,
+            (stage_task_id,),
+        ).fetchall()
+        return tuple(
+            CommittedPoint(
+                point=LogicalPointIdentity(
+                    stage_task_id=stage_task_id,
+                    measurement_type=str(row["measurement_type"]),
+                    scan_round=int(row["scan_round"]),
+                    frequency_ghz=_coerce_float(row["frequency_ghz"], "frequency_ghz"),
+                    path=row["path"],
+                    target_input_dbm=(
+                        None
+                        if row["target_input_dbm"] is None
+                        else _coerce_float(row["target_input_dbm"], "target_input_dbm")
+                    ),
+                    power_dbm=(
+                        None
+                        if row["power_dbm"] is None
+                        else _coerce_float(row["power_dbm"], "power_dbm")
+                    ),
+                    kind=str(row["point_kind"]),
+                    source_power_dbm=(
+                        None
+                        if row["source_power_dbm"] is None
+                        else _coerce_float(row["source_power_dbm"], "source_power_dbm")
+                    ),
+                ),
+                values=_json_value(row["values_json"]),
+                valid=_coerce_bool(row["valid"], "valid"),
+                complete=_coerce_bool(row["complete"], "complete"),
+            )
+            for row in rows
+        )
+
+    def _read_protection(
+        self, connection: sqlite3.Connection, stage_task_id: str
+    ) -> ProtectionRecord | None:
+        row = connection.execute(
+            "SELECT * FROM protection_states WHERE stage_task_id = ?",
+            (stage_task_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        point = None
+        if row["triggered_point_json"] is not None:
+            point = self._point_from_dict(
+                stage_task_id, _json_value(row["triggered_point_json"])
+            )
+        return ProtectionRecord(
+            stage_task_id=stage_task_id,
+            triggered=_coerce_bool(row["triggered"], "triggered"),
+            active=_coerce_bool(row["active"], "active"),
+            operator_cleared=_coerce_bool(row["operator_cleared"], "operator_cleared"),
+            trigger_reason=row["trigger_reason"],
+            triggered_round=(
+                None if row["triggered_round"] is None else int(row["triggered_round"])
+            ),
+            triggered_point=point,
+            cleared_at=row["cleared_at"],
+        )
+
+    # ------------------------------------------------------------------
+    # 序列化辅助
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _point_to_dict(point: LogicalPointIdentity) -> dict[str, Any]:
+        return {
+            "stage_task_id": point.stage_task_id,
+            "measurement_type": point.measurement_type,
+            "scan_round": point.scan_round,
+            "frequency_ghz": point.frequency_ghz,
+            "path": point.path,
+            "target_input_dbm": point.target_input_dbm,
+            "power_dbm": point.power_dbm,
+            "kind": point.kind,
+            "source_power_dbm": point.source_power_dbm,
+        }
+
+    @staticmethod
+    def _point_from_dict(
+        stage_task_id: str, payload: Mapping[str, Any]
+    ) -> LogicalPointIdentity:
+        if not isinstance(payload, Mapping):
+            raise ResumeStoreError("存储的点身份必须是对象")
+        if payload.get("stage_task_id") != stage_task_id:
+            raise ResumeStoreError("存储的点身份属于其它阶段任务")
+        return LogicalPointIdentity(
+            stage_task_id=stage_task_id,
+            measurement_type=str(payload["measurement_type"]),
+            scan_round=int(payload["scan_round"]),
+            frequency_ghz=_coerce_float(payload["frequency_ghz"], "frequency_ghz"),
+            path=payload.get("path"),
+            target_input_dbm=(
+                None
+                if payload.get("target_input_dbm") is None
+                else _coerce_float(payload["target_input_dbm"], "target_input_dbm")
+            ),
+            power_dbm=(
+                None
+                if payload.get("power_dbm") is None
+                else _coerce_float(payload["power_dbm"], "power_dbm")
+            ),
+            kind=payload.get("kind", POINT_KIND_TARGET),
+            source_power_dbm=(
+                None
+                if payload.get("source_power_dbm") is None
+                else _coerce_float(payload["source_power_dbm"], "source_power_dbm")
+            ),
+        )
+
+    @classmethod
+    def _position_to_dict(cls, position: RecoveryPosition) -> dict[str, Any]:
+        return {
+            "stage_task_id": position.stage_task_id,
+            "scan_round": position.scan_round,
+            "valid_points": position.valid_points,
+            "point": (
+                None if position.point is None else cls._point_to_dict(position.point)
+            ),
+        }
+
+    @classmethod
+    def _position_from_dict(
+        cls, stage_task_id: str, payload: Mapping[str, Any]
+    ) -> RecoveryPosition:
+        if not isinstance(payload, Mapping):
+            raise ResumeStoreError("存储的恢复位置必须是对象")
+        if payload.get("stage_task_id") != stage_task_id:
+            raise ResumeStoreError("存储的恢复位置属于其它阶段任务")
+        point_payload = payload.get("point")
+        return RecoveryPosition(
+            stage_task_id=stage_task_id,
+            scan_round=int(payload["scan_round"]),
+            point=(
+                None
+                if point_payload is None
+                else cls._point_from_dict(stage_task_id, point_payload)
+            ),
+            valid_points=int(payload["valid_points"]),
+        )
+
+    @staticmethod
+    def _start_position_to_dict(position: ResumeStartPosition) -> dict[str, Any]:
+        return {
+            "stage_task_id": position.stage_task_id,
+            "stage": position.stage,
+            "scan_round": position.scan_round,
+            "path": position.path,
+            "frequency_ghz": position.frequency_ghz,
+            "power_dbm": position.power_dbm,
+            "target_input_dbm": position.target_input_dbm,
+            "reason": position.reason,
+        }
+
+    @staticmethod
+    def _start_position_from_dict(
+        stage_task_id: str, payload: Mapping[str, Any]
+    ) -> ResumeStartPosition:
+        if not isinstance(payload, Mapping):
+            raise ResumeStoreError("存储的恢复起点必须是对象")
+        if payload.get("stage_task_id") != stage_task_id:
+            raise ResumeStoreError("存储的恢复起点属于其它阶段任务")
+        return ResumeStartPosition(
+            stage_task_id=stage_task_id,
+            stage=str(payload["stage"]),
+            scan_round=int(payload["scan_round"]),
+            path=payload.get("path"),
+            frequency_ghz=_coerce_float(payload["frequency_ghz"], "frequency_ghz"),
+            power_dbm=(
+                None
+                if payload.get("power_dbm") is None
+                else _coerce_float(payload["power_dbm"], "power_dbm")
+            ),
+            target_input_dbm=(
+                None
+                if payload.get("target_input_dbm") is None
+                else _coerce_float(payload["target_input_dbm"], "target_input_dbm")
+            ),
+            reason=str(payload["reason"]),
+        )
+
+
+__all__ = ["SqliteResumeStore"]

@@ -82,7 +82,7 @@ class ResumeStorePort(ResumeReadOnlyStorePort, Protocol):
     """阶段任务存档完整端口；所有写方法只作用于目标 stage_task_id。"""
 
     def create_task(self, request: CreateResumeTaskRequest) -> ResumeTaskDetail:
-        """同一事务创建阶段任务、冻结正文并初始化 TaskDeliveryStatus.MEASURING。"""
+        """同一事务创建阶段任务、冻结不可变计划网格/正文并初始化为 MEASURING。"""
 
     def commit_point(
         self,

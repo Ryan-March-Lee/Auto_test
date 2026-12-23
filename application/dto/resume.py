@@ -20,6 +20,7 @@ from domain.resume.models import (
     CommittedPoint,
     DeliveryFacts,
     InterruptionRecord,
+    PlannedMeasurementGrid,
     ProgressSnapshot,
     ProtectionRecord,
     RecoveryPosition,
@@ -255,15 +256,22 @@ class ResumeTaskDetail:
 
 @dataclass(frozen=True)
 class CreateResumeTaskRequest:
-    """创建阶段任务请求；实现必须在同一事务初始化为 MEASURING。"""
+    """创建阶段任务请求；实现必须在同一事务冻结计划网格并初始化为 MEASURING。"""
 
     identity: StageTaskIdentity
+    grid: PlannedMeasurementGrid
     created_at: str
     frozen_documents: tuple[FrozenDocument, ...]
 
     def __post_init__(self) -> None:
         if not isinstance(self.identity, StageTaskIdentity):
             raise ResumeContractError("identity 必须是 StageTaskIdentity")
+        if not isinstance(self.grid, PlannedMeasurementGrid):
+            raise ResumeContractError("grid 必须是 PlannedMeasurementGrid")
+        if self.grid.stage_task_id != self.identity.stage_task_id:
+            raise ResumeContractError("计划网格必须属于目标阶段任务")
+        if self.grid.stage != self.identity.stage:
+            raise ResumeContractError("计划网格 stage 必须与阶段任务一致")
         validate_utc_timestamp(self.created_at, "created_at")
         if not isinstance(self.frozen_documents, tuple) or not self.frozen_documents:
             raise ResumeContractError("frozen_documents 必须是非空元组")

@@ -36,6 +36,10 @@ from domain.run.models import (
 )
 from infrastructure.filesystem.atomic_json import read_json, write_json_atomic
 from infrastructure.filesystem.paths import DEFAULT_PATHS, PathService
+from infrastructure.persistence.resume_files import (
+    RESUME_STORE_FILENAME,
+    resume_companion_paths,
+)
 from infrastructure.runtime.runtime_contract import software_version_tag
 
 
@@ -83,6 +87,16 @@ class RunDirectoryLayout:
     def artifacts_dir(self) -> Path:
         """自动归档交付产物的受控目录；旧运行可能没有该目录。"""
         return self.run_directory / ARTIFACTS_DIRNAME
+
+    @property
+    def resume_store_path(self) -> Path:
+        """运行容器共置的续测 SQLite 库路径；旧运行可能没有该文件。"""
+        return self.run_directory / RESUME_STORE_FILENAME
+
+    @property
+    def resume_store_companion_paths(self) -> tuple[Path, ...]:
+        """续测库可能存在的 WAL/SHM/journal 伴随文件路径（只推导）。"""
+        return resume_companion_paths(self.resume_store_path)
 
     def create_directories(self) -> "RunDirectoryLayout":
         """创建运行目录骨架；已存在的运行目录不会被覆盖。"""

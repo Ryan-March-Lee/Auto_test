@@ -47,6 +47,11 @@ FORMAL_RESULT_STATUS_COMPLETED = "completed"
 
 STAGE_TASK_ID_SEPARATOR = ":"
 
+# 逻辑点种类：目标网格点计入目标进度；驱放原始探测使用独立身份且不计入进度。
+POINT_KIND_TARGET = "target"
+POINT_KIND_DRIVER_RAW = "driver_raw_point"
+_POINT_KINDS = (POINT_KIND_TARGET, POINT_KIND_DRIVER_RAW)
+
 _UTC_TIMESTAMP_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _CABLE_PATHS = ("path1", "path2")
 
@@ -955,6 +960,8 @@ class LogicalPointIdentity:
     path: str | None = None
     target_input_dbm: float | None = None
     power_dbm: float | None = None
+    kind: str = POINT_KIND_TARGET
+    source_power_dbm: float | None = None
 
     def __post_init__(self) -> None:
         _run_id, stage = parse_stage_task_id(self.stage_task_id)
@@ -967,6 +974,31 @@ class LogicalPointIdentity:
             "frequency_ghz",
             _finite_number(self.frequency_ghz, "frequency_ghz", positive=True),
         )
+        kind = _require_text(self.kind, "kind")
+        if kind not in _POINT_KINDS:
+            raise ResumeContractError(
+                f"点种类必须是 {'/'.join(_POINT_KINDS)} 之一"
+            )
+        object.__setattr__(self, "kind", kind)
+        if kind == POINT_KIND_DRIVER_RAW:
+            if stage != STAGE_DRIVER_MAPPING:
+                raise ResumeContractError("驱放原始探测只允许出现在驱放映射阶段")
+            if self.source_power_dbm is None:
+                raise ResumeContractError("驱放原始探测必须给出源功率坐标")
+            if (
+                self.path is not None
+                or self.target_input_dbm is not None
+                or self.power_dbm is not None
+            ):
+                raise ResumeContractError("驱放原始探测不得携带路径、目标或功率坐标")
+            object.__setattr__(
+                self,
+                "source_power_dbm",
+                _finite_number(self.source_power_dbm, "source_power_dbm"),
+            )
+            return
+        if self.source_power_dbm is not None:
+            raise ResumeContractError("目标网格点不得携带源功率坐标")
         if stage == STAGE_CABLE_LOSS:
             if self.path not in _CABLE_PATHS:
                 raise ResumeContractError("线损点身份必须给出 path1/path2 路径坐标")
@@ -1003,6 +1035,8 @@ class LogicalPointIdentity:
             self.path,
             self.target_input_dbm,
             self.power_dbm,
+            self.kind,
+            self.source_power_dbm,
         )
 
 
@@ -1025,8 +1059,28 @@ class CommittedPoint:
         _require_bool(self.complete, "complete")
 
     @property
+    def has_measured_values(self) -> bool:
+        """正文是否包含本点实测值：非空映射且至少一个值不是 ``None``。
+
+        只判断“有数据”，不校验字段名或测量业务有效性（归 S2.1–S2.4）；
+        ``0``/``False``/空字符串仍是实际值，缺失值用 ``None`` 表示。
+        """
+        return bool(self.values) and any(
+            value is not None for value in self.values.values()
+        )
+
+    @property
+    def is_valid_measured_point(self) -> bool:
+        """完整有效且正文含实测值；raw 与 target 都可用它表示已成功保存。"""
+        return self.valid and self.complete and self.has_measured_values
+
+    @property
     def is_counted_valid_point(self) -> bool:
-        return self.valid and self.complete
+        """只有目标网格点计入目标进度；驱放原始探测不计入。"""
+        return (
+            self.point.kind == POINT_KIND_TARGET
+            and self.is_valid_measured_point
+        )
 
 
 @dataclass(frozen=True)
@@ -1084,6 +1138,45 @@ class PlannedMeasurementGrid:
             if len(set(powers)) != len(powers):
                 raise ResumeContractError("主功放计划功率点不能重复")
             object.__setattr__(self, "power_points_dbm", powers)
+
+    @property
+    def planned_points_total(self) -> int:
+        """返回冻结网格的计划点数；不依赖任何实际提交读数。
+
+        - 线损：路径 × 频点；
+        - 驱放映射：频点 × 目标输入功率网格；
+        - 主功放：频点 × 计划功率点。
+        """
+        if self.stage == STAGE_CABLE_LOSS:
+            factor = len(self.paths)
+        elif self.stage == STAGE_DRIVER_MAPPING:
+            factor = len(self.target_inputs_dbm)
+        else:
+            factor = len(self.power_points_dbm)
+        return len(self.frequencies) * factor
+
+    def contains_point(self, point: LogicalPointIdentity) -> bool:
+        """判断逻辑点是否落在本网格内；用于拒绝网格外的事实。
+
+        - 目标点仍须命中对应路径/目标/功率坐标；
+        - 驱放原始探测只要求频点属于冻结频点，允许源功率不在目标输入网格内，
+          且不带目标/路径/功率坐标（身份构造已保证）。
+        """
+        if not isinstance(point, LogicalPointIdentity):
+            raise ResumeContractError("point 必须是 LogicalPointIdentity")
+        if point.stage_task_id != self.stage_task_id:
+            return False
+        if point.measurement_type != STAGE_SPECS[self.stage].measurement_type:
+            return False
+        if point.frequency_ghz not in set(self.frequencies):
+            return False
+        if point.kind == POINT_KIND_DRIVER_RAW:
+            return self.stage == STAGE_DRIVER_MAPPING
+        if self.stage == STAGE_CABLE_LOSS:
+            return point.path in set(self.paths)
+        if self.stage == STAGE_DRIVER_MAPPING:
+            return point.target_input_dbm in set(self.target_inputs_dbm)
+        return point.power_dbm in set(self.power_points_dbm)
 
 
 @dataclass(frozen=True)
@@ -1256,6 +1349,7 @@ class ProgressSnapshot:
     committed_valid_points: int
     markers: CompletionMarkers
     last_committed: RecoveryPosition | None = None
+    valid_frequencies: tuple[float, ...] = ()
 
     def __post_init__(self) -> None:
         parse_stage_task_id(self.stage_task_id)
@@ -1271,6 +1365,13 @@ class ProgressSnapshot:
             or self.markers.scan_round != self.scan_round
         ):
             raise ResumeContractError("完成标记必须与进度快照同阶段任务、同轮次")
+        frequencies = tuple(
+            _finite_number(item, "valid_frequencies", positive=True)
+            for item in tuple(self.valid_frequencies)
+        )
+        if len(set(frequencies)) != len(frequencies):
+            raise ResumeContractError("valid_frequencies 不能重复")
+        object.__setattr__(self, "valid_frequencies", frequencies)
         if self.last_committed is not None:
             if not isinstance(self.last_committed, RecoveryPosition):
                 raise ResumeContractError("last_committed 必须是 RecoveryPosition 或 None")
@@ -1563,6 +1664,28 @@ class CompletionAssessment:
         )
 
 
+def _valid_points_complete(
+    stage: str,
+    progress: ProgressSnapshot,
+    grid: PlannedMeasurementGrid,
+) -> bool:
+    """有效点完成判据。
+
+    - 线损/驱放：沿用严格判据，已计入点数必须等于冻结计划总数；
+    - 主功放：允许压缩早停造成计划功率点少于计划总数，但本轮必须覆盖全部
+      冻结频点，且每个已闭合频点至少有一条计入的有效目标数据。当前实现只
+      接受由持久数据推导的 ``valid_frequencies``，调用方不能只凭 flags 放行。
+    """
+    if stage == STAGE_AMPLIFIER:
+        frequencies = set(progress.valid_frequencies)
+        return (
+            progress.committed_valid_points > 0
+            and progress.committed_valid_points >= len(frequencies)
+            and frequencies == set(grid.frequencies)
+        )
+    return progress.all_planned_points_valid
+
+
 def evaluate_measurement_completion(
     *,
     markers: CompletionMarkers,
@@ -1599,11 +1722,12 @@ def evaluate_measurement_completion(
         if item.stage_task_id != stage_task_id:
             raise ResumeContractError("轮次必须属于同一阶段任务")
 
-    valid_points_complete = progress.all_planned_points_valid
+    _run_id, stage = parse_stage_task_id(stage_task_id)
+    valid_points_complete = _valid_points_complete(stage, progress, grid)
     grid_complete = progress.markers.is_grid_complete(grid)
     try:
-        select_formal_result_round(round_items, stage_task_id=stage_task_id)
-        complete_valid_round_exists = True
+        selected = select_formal_result_round(round_items, stage_task_id=stage_task_id)
+        complete_valid_round_exists = selected.scan_round == progress.scan_round
     except ResumeContractError:
         complete_valid_round_exists = False
     protection_cleared = protection is None or (
@@ -1849,6 +1973,8 @@ __all__ = [
     "MEASUREMENT_TYPE_CABLE_LOSS",
     "MEASUREMENT_TYPE_DRIVER_POWER_MAPPING",
     "PERSISTED_STAGE_TASK_COLUMNS",
+    "POINT_KIND_DRIVER_RAW",
+    "POINT_KIND_TARGET",
     "RESUME_TRANSITIONS",
     "STAGE_AMPLIFIER",
     "STAGE_CABLE_LOSS",

@@ -15,14 +15,17 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
 
+from application.dto.resume import FrozenDocument, FrozenDocumentKind
 from application.errors import ConfigurationError
 from application.ports.config_repository import ConfigurationLoadResult
+from application.ports.resume_store import ResumeReadOnlyStorePort, ResumeStoreError
 from application.ports.run_repository import RunRepositoryPort
 from domain.configuration.document import RunConfiguration
 from domain.configuration.mapping import RunResourceMapping
@@ -32,6 +35,7 @@ from domain.configuration.validation_document import (
     require_current_schema_version,
     validate_run_configuration,
 )
+from domain.resume.models import StageTaskIdentity
 from domain.run.models import (
     HARDWARE_CONFIG_INPUT_PATH,
     STAGE_CABLE_LOSS,
@@ -46,6 +50,8 @@ from domain.run.models import (
 
 
 RUN_CONFIG_SNAPSHOT_SCHEMA_VERSION = 1
+STAGE_CONFIG_DOCUMENT_RUN_CONFIG_KEY = "run_config"
+STAGE_CONFIG_DOCUMENT_HARDWARE_KEY = "hardware_config"
 
 # 挂到项目专用 ``pa_auto_test`` logger 树下（与 infrastructure.logging.get_logger
 # 的命名规则一致），清理失败的 ERROR 日志才能进入 ``setup_logging`` 的日志文件；
@@ -607,6 +613,61 @@ def find_run_hardware_config(
         ) from error
 
 
+def verify_stage_task_config_snapshot(
+    run_repository: RunRepositoryPort,
+    resume_store: ResumeReadOnlyStorePort,
+    stage_task_id: str,
+) -> FrozenDocument:
+    """交叉校验阶段任务冻结配置正文与运行容器内既有快照。
+
+    阶段任务库内正文是恢复权威；``config.json`` 与 ``inputs/hardware_config.json``
+    继续供既有消费者使用。读取时同时校验两者语义一致，任一被替换、缺失或与冻结
+    正文不符都抛出 :class:`RunIntegrityError`，不回退到全局可变配置。
+    """
+    identity = StageTaskIdentity.from_stage_task_id(stage_task_id)
+    try:
+        document = resume_store.read_frozen_document(
+            stage_task_id, FrozenDocumentKind.CONFIG
+        )
+    except ResumeStoreError as error:
+        raise RunIntegrityError(
+            f"阶段任务 {stage_task_id} 的冻结配置正文不可用: {error}"
+        ) from error
+    try:
+        payload = json.loads(document.body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RunIntegrityError(
+            f"阶段任务 {stage_task_id} 的冻结配置正文不是合法 UTF-8 JSON: {error}"
+        ) from error
+    if not isinstance(payload, Mapping):
+        raise RunIntegrityError(
+            f"阶段任务 {stage_task_id} 的冻结配置根节点必须是对象"
+        )
+    schema_version = payload.get("schema_version")
+    if not isinstance(schema_version, str) or not schema_version.strip():
+        raise RunIntegrityError(
+            f"阶段任务 {stage_task_id} 的冻结配置缺少非空 schema_version"
+        )
+    try:
+        run_config = run_repository.read_config(identity.run_id)
+        hardware_config = run_repository.read_run_json(
+            identity.run_id, HARDWARE_CONFIG_INPUT_PATH
+        )
+    except (OSError, ValueError) as error:
+        raise RunIntegrityError(
+            f"运行 {identity.run_id} 的既有快照不可用: {error}"
+        ) from error
+    if payload.get(STAGE_CONFIG_DOCUMENT_RUN_CONFIG_KEY) != run_config:
+        raise RunIntegrityError(
+            f"阶段任务 {stage_task_id} 的冻结运行配置与 config.json 不一致"
+        )
+    if payload.get(STAGE_CONFIG_DOCUMENT_HARDWARE_KEY) != hardware_config:
+        raise RunIntegrityError(
+            f"阶段任务 {stage_task_id} 的冻结硬件配置与硬件快照不一致"
+        )
+    return document
+
+
 def ensure_domain_snapshot_is_intact(run_repository: Any, run_id: str) -> None:
     """校验领域配置快照的 manifest 完整性、schema 与完整运行语义。"""
     try:
@@ -664,4 +725,5 @@ __all__ = [
     "load_hardware_config",
     "load_run_configuration",
     "read_run_configuration_snapshot",
+    "verify_stage_task_config_snapshot",
 ]

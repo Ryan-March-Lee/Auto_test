@@ -313,7 +313,7 @@ class SqliteResumeStore(ResumeStorePort):
 
     @staticmethod
     def _open_ro_uri(path: Path) -> sqlite3.Connection:
-        """以 ``mode=ro`` URI + ``query_only=ON`` 打开（禁 immutable/写 PRAGMA）。"""
+        """以 ``mode=ro`` URI + ``query_only=ON`` 打开（仅只读 PRAGMA）。"""
         uri = f"{path.resolve().as_uri()}?mode=ro"
         connection = sqlite3.connect(uri, uri=True, isolation_level=None)
         connection.row_factory = sqlite3.Row
@@ -489,10 +489,11 @@ class SqliteResumeStore(ResumeStorePort):
 
     def _connect(self, *, write: bool) -> sqlite3.Connection:
         if write:
+            self._ensure_writable()
             return self._open_rw_connection(self._resolved_path)
         # S1.4a ④ / S1.4c ①：所有只读查询连接统一真 mode=ro URI + query_only=ON，
-        # 禁 immutable=1、不写 synchronous、不切 journal_mode、不建表、不靠 keeper，
-        # 关闭时不做最后连接 checkpoint、不删/改主库或既有 WAL。
+        # 仅设只读安全 PRAGMA（foreign_keys 与可选非负 busy_timeout），不切日志/同步模式、
+        # 不建表、不靠 keeper，关闭时不做最后连接 checkpoint、不删/改主库或既有 WAL。
         uri = f"{self._path.resolve().as_uri()}?mode=ro"
         timeout_seconds = (
             float(self._busy_timeout_ms) / 1000.0
@@ -513,11 +514,35 @@ class SqliteResumeStore(ResumeStorePort):
             raise
         return connection
 
+    @staticmethod
+    def _read_sqlite_error(error: sqlite3.Error) -> ResumeStoreError:
+        text = str(error)
+        lowered = text.lower()
+        if isinstance(error, sqlite3.DatabaseError) and (
+            "not a database" in lowered
+            or "malformed" in lowered
+            or "corrupt" in lowered
+            or "disk image" in lowered
+        ):
+            return ResumeStoreCorruptionError(
+                f"续测 SQLite 库文件损坏: {text}",
+                reason_code="store_corrupt",
+            )
+        return ResumeStoreError(
+            f"续测 SQLite 只读读取失败: {text}",
+            reason_code="store_read_error",
+        )
+
     @contextmanager
     def _read_connection(self) -> Iterator[sqlite3.Connection]:
         if not self._path.is_file():
-            raise ResumeStoreError("续测 SQLite 库不存在")
-        connection = self._connect(write=False)
+            raise ResumeStoreError(
+                "续测 SQLite 库不存在", reason_code="store_not_found"
+            )
+        try:
+            connection = self._connect(write=False)
+        except sqlite3.Error as error:
+            raise self._read_sqlite_error(error) from error
         try:
             try:
                 resume_schema.ensure_read_compatible_resume_schema(connection)
@@ -527,11 +552,11 @@ class SqliteResumeStore(ResumeStorePort):
                     reason_code=error.reason_code or "schema_version_unsupported",
                 ) from error
             except sqlite3.Error as error:
-                raise ResumeStoreError(
-                    f"续测 SQLite 只读元数据读取失败: {error}",
-                    reason_code="store_read_error",
-                ) from error
-            yield connection
+                raise self._read_sqlite_error(error) from error
+            try:
+                yield connection
+            except sqlite3.Error as error:
+                raise self._read_sqlite_error(error) from error
         finally:
             connection.close()
 
@@ -564,7 +589,9 @@ class SqliteResumeStore(ResumeStorePort):
 
     def _ensure_writable(self) -> None:
         if self._read_only:
-            raise ResumeStoreError("只读续测库存档不允许写入")
+            raise ResumeStoreError(
+                "只读续测库存档不允许写入", reason_code="read_only_store"
+            )
 
     def _require_measuring(
         self,
@@ -674,6 +701,7 @@ class SqliteResumeStore(ResumeStorePort):
     # ------------------------------------------------------------------
 
     def create_task(self, request: CreateResumeTaskRequest) -> ResumeTaskDetail:
+        self._ensure_writable()
         if not isinstance(request, CreateResumeTaskRequest):
             raise TypeError("request 必须是 CreateResumeTaskRequest")
         identity = request.identity
@@ -803,6 +831,7 @@ class SqliteResumeStore(ResumeStorePort):
         markers: CompletionMarkers,
         scan_round: ScanRound,
     ) -> PointCommitResult:
+        self._ensure_writable()
         if not isinstance(point, CommittedPoint):
             raise TypeError("point 必须是 CommittedPoint")
         if not isinstance(markers, CompletionMarkers):
@@ -1211,6 +1240,7 @@ class SqliteResumeStore(ResumeStorePort):
         )
 
     def save_scan_round(self, stage_task_id: str, scan_round: ScanRound) -> None:
+        self._ensure_writable()
         parse_stage_task_id(stage_task_id)
         if not isinstance(scan_round, ScanRound):
             raise TypeError("scan_round 必须是 ScanRound")
@@ -1225,6 +1255,7 @@ class SqliteResumeStore(ResumeStorePort):
             self._upsert_scan_round(connection, scan_round)
 
     def save_attempt(self, stage_task_id: str, attempt: AttemptRecord) -> None:
+        self._ensure_writable()
         parse_stage_task_id(stage_task_id)
         if not isinstance(attempt, AttemptRecord):
             raise TypeError("attempt 必须是 AttemptRecord")
@@ -1429,6 +1460,7 @@ class SqliteResumeStore(ResumeStorePort):
     def save_interruption(
         self, stage_task_id: str, interruption: InterruptionRecord
     ) -> None:
+        self._ensure_writable()
         parse_stage_task_id(stage_task_id)
         if not isinstance(interruption, InterruptionRecord):
             raise TypeError("interruption 必须是 InterruptionRecord")
@@ -1440,6 +1472,7 @@ class SqliteResumeStore(ResumeStorePort):
             self._save_interruption_row(connection, interruption)
 
     def save_recovery(self, stage_task_id: str, recovery: RecoveryRecord) -> None:
+        self._ensure_writable()
         parse_stage_task_id(stage_task_id)
         if not isinstance(recovery, RecoveryRecord):
             raise TypeError("recovery 必须是 RecoveryRecord")
@@ -1485,6 +1518,7 @@ class SqliteResumeStore(ResumeStorePort):
                 )
 
     def save_protection(self, stage_task_id: str, protection: ProtectionRecord) -> None:
+        self._ensure_writable()
         parse_stage_task_id(stage_task_id)
         if not isinstance(protection, ProtectionRecord):
             raise TypeError("protection 必须是 ProtectionRecord")
@@ -1535,6 +1569,7 @@ class SqliteResumeStore(ResumeStorePort):
     def transition_delivery_status(
         self, request: DeliveryTransitionRequest
     ) -> DeliveryTransitionDecision:
+        self._ensure_writable()
         if not isinstance(request, DeliveryTransitionRequest):
             raise TypeError("request 必须是 DeliveryTransitionRequest")
         with self._transaction() as connection:
@@ -1701,16 +1736,95 @@ class SqliteResumeStore(ResumeStorePort):
     def update_display_name(
         self, stage_task_id: str, display_name: str
     ) -> ResumeTaskSummary:
-        parse_stage_task_id(stage_task_id)
-        if not isinstance(display_name, str) or not display_name.strip():
-            raise ResumeStoreError("display_name 必须是非空字符串")
-        with self._transaction() as connection:
-            self._ensure_integrity(connection, stage_task_id=stage_task_id)
-            connection.execute(
-                "UPDATE stage_tasks SET display_name = ? WHERE stage_task_id = ?",
-                (display_name, stage_task_id),
-            )
-            self._require_task(connection, stage_task_id)
+        """在写事务内守卫版本/完整性/墓碑/名称/交付态后仅更新目标 ``display_name``。
+
+        命名仅允许交付态 ``TaskDeliveryStatus.MEASURING``（``stage_tasks`` 与
+        ``delivery_states`` 镜像一致，属 S1.4c 计划工程定案）；非测量交付态、已墓碑
+        身份、不存在身份、非法名称、版本漂移或完整性失败均抛 ``ResumeStoreError``
+        并整体回滚，不改写尝试、点、进度、``publish_intents`` 或兄弟阶段行。
+        """
+        self._ensure_writable()
+        operation = "update_display_name"
+        try:
+            parse_stage_task_id(stage_task_id)
+        except ResumeContractError as error:
+            raise ResumeStoreError(
+                str(error),
+                stage_task_id=str(stage_task_id),
+                operation=operation,
+                reason_code="invalid_stage_task_id",
+            ) from error
+
+        try:
+            with self._transaction() as connection:
+                self._require_current_schema_version(connection)
+                self._ensure_integrity(connection, stage_task_id=stage_task_id)
+                retired = connection.execute(
+                    f"SELECT 1 FROM {resume_schema.RETIRED_STAGE_TASKS_TABLE} "
+                    "WHERE stage_task_id = ?",
+                    (stage_task_id,),
+                ).fetchone()
+                if retired is not None:
+                    raise ResumeStoreError(
+                        f"阶段任务身份已删除（存在墓碑），拒绝命名: {stage_task_id}",
+                        stage_task_id=stage_task_id,
+                        operation=operation,
+                        reason_code="stage_task_id_retired",
+                    )
+                task = connection.execute(
+                    "SELECT * FROM stage_tasks WHERE stage_task_id = ?",
+                    (stage_task_id,),
+                ).fetchone()
+                if task is None:
+                    raise ResumeStoreError(
+                        f"阶段任务不存在: {stage_task_id}",
+                        stage_task_id=stage_task_id,
+                        operation=operation,
+                        reason_code="stage_task_not_found",
+                    )
+                # 与 RenameResumeTaskRequest / ResumeTaskSummary 的 _require_text 对齐：
+                # 非空 str、strip 后非空且无首尾空白（否则摘要 DTO 反序列化会抛错）。
+                if (
+                    not isinstance(display_name, str)
+                    or not display_name.strip()
+                    or display_name != display_name.strip()
+                ):
+                    raise ResumeStoreError(
+                        "display_name 必须是非空且无首尾空白的字符串",
+                        stage_task_id=stage_task_id,
+                        operation=operation,
+                        reason_code="invalid_display_name",
+                    )
+                delivery_row = connection.execute(
+                    "SELECT delivery_status FROM delivery_states WHERE stage_task_id = ?",
+                    (stage_task_id,),
+                ).fetchone()
+                task_delivery = str(task["delivery_status"])
+                mirror_delivery = (
+                    None if delivery_row is None else str(delivery_row["delivery_status"])
+                )
+                if (
+                    task_delivery != TaskDeliveryStatus.MEASURING.value
+                    or mirror_delivery != TaskDeliveryStatus.MEASURING.value
+                ):
+                    raise ResumeStoreError(
+                        f"仅交付态为 {TaskDeliveryStatus.MEASURING.value} 的任务允许命名"
+                        f"（当前 {task_delivery!r}/{mirror_delivery!r}）: {stage_task_id}",
+                        stage_task_id=stage_task_id,
+                        operation=operation,
+                        reason_code="delivery_state_not_measuring",
+                    )
+                connection.execute(
+                    "UPDATE stage_tasks SET display_name = ? WHERE stage_task_id = ?",
+                    (display_name, stage_task_id),
+                )
+        except resume_schema.ResumeSchemaError as error:
+            raise ResumeStoreError(
+                str(error),
+                stage_task_id=stage_task_id,
+                operation=operation,
+                reason_code=error.reason_code or "schema_version_unsupported",
+            ) from error
         return self.read_summary(stage_task_id)
 
     def retire_unfinished_task(
@@ -1723,6 +1837,7 @@ class SqliteResumeStore(ResumeStorePort):
 
         返回新建或既有幂等墓碑的 ``delete_operation_id``；失败整体回滚。
         """
+        self._ensure_writable()
         parsed = parse_stage_task_id(stage_task_id)
         run_id, stage = parsed
         if (

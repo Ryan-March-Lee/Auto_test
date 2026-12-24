@@ -535,6 +535,35 @@ class InMemoryResumeStore:
         self._rebuild_detail(stage_task_id)
 
     def update_display_name(self, stage_task_id: str, display_name: str):
+        if stage_task_id in self.tombstones:
+            raise ResumeStoreError(
+                "内存墓碑身份拒绝命名",
+                stage_task_id=stage_task_id,
+                reason_code="stage_task_id_retired",
+            )
+        summary = self.summaries.get(stage_task_id)
+        if summary is None:
+            raise ResumeStoreError(
+                f"阶段任务不存在: {stage_task_id}",
+                stage_task_id=stage_task_id,
+                reason_code="stage_task_not_found",
+            )
+        if summary.delivery_status is not TaskDeliveryStatus.MEASURING:
+            raise ResumeStoreError(
+                f"交付状态非 MEASURING，拒绝命名: {summary.delivery_status.value}",
+                stage_task_id=stage_task_id,
+                reason_code="delivery_state_not_measuring",
+            )
+        if (
+            not isinstance(display_name, str)
+            or not display_name.strip()
+            or display_name != display_name.strip()
+        ):
+            raise ResumeStoreError(
+                "display_name 必须是非空且无首尾空白的字符串",
+                stage_task_id=stage_task_id,
+                reason_code="invalid_display_name",
+            )
         self.calls.append(("update_display_name", stage_task_id))
         self.display_names[stage_task_id] = display_name
         self._rebuild_detail(stage_task_id)
@@ -2185,6 +2214,265 @@ def os_normcase(value: str) -> str:
     import os
 
     return os.path.normcase(value)
+
+
+class ResumeDiscoveryAndRenameS14cUnitTests(unittest.TestCase):
+    """S1.4c ③④：发现服务只读不取锁/不改状态、命名锁顺序与同线程非重入拒绝。"""
+
+    def setUp(self) -> None:
+        self.store = InMemoryResumeStore()
+        self.ownership = FakeOwnership()
+        self.storage_locks = FakeStorageLocks(self.ownership)
+        self.instrument = FakeInstrumentRecorder()
+        self.management = ResumeManagementService(
+            self.store,
+            ownership=self.ownership,
+            storage_locks=self.storage_locks,
+        )
+        self.discovery = ResumeDiscoveryService(self.store)
+
+    def test_discovery_reads_without_any_ownership_or_storage_locks_across_states(self) -> None:
+        cable = self.store.seed(RUN_ID, "cable_loss")
+        amp = self.store.seed(RUN_ID, "amplifier")
+        other_cable = self.store.seed(OTHER_RUN_ID, "cable_loss")
+        # 覆盖过滤口径：DELIVERED 不出现，PENDING_PUBLISH/DELIVERY_FAILED 出现。
+        self.store.summaries[amp] = replace(
+            self.store.summaries[amp], delivery_status=TaskDeliveryStatus.PENDING_PUBLISH
+        )
+        self.store.summaries[other_cable] = replace(
+            self.store.summaries[other_cable],
+            delivery_status=TaskDeliveryStatus.DELIVERY_FAILED,
+        )
+        extra_run = "20261224T080099Z_delivered"
+        delivered_id = self.store.seed(extra_run, "driver_mapping")
+        self.store.summaries[delivered_id] = replace(
+            self.store.summaries[delivered_id],
+            delivery_status=TaskDeliveryStatus.DELIVERED,
+        )
+
+        ownership_spy_calls: list[str] = []
+
+        def forbidden_ownership_call(*args, **kwargs):
+            ownership_spy_calls.append("called")
+            raise AssertionError("发现服务不得调用 ownership 或存储锁")
+
+        before_summaries = dict(self.store.summaries)
+        calls_before = len(self.store.calls)
+        with patch.object(self.ownership, "hold_session_guard", side_effect=forbidden_ownership_call), \
+             patch.object(self.ownership, "is_session_active", side_effect=forbidden_ownership_call), \
+             patch.object(self.storage_locks, "hold_storage_lock", side_effect=forbidden_ownership_call):
+            listed = self.discovery.list_incomplete_tasks()
+            self.assertEqual(
+                {s.stage_task_id for s in listed}, {cable, amp, other_cable}
+            )
+            self.assertEqual(self.discovery.read_summary(cable).stage_task_id, cable)
+            self.assertEqual(
+                self.discovery.read_progress(cable).committed_valid_points, 0
+            )
+            self.assertNotIn(delivered_id, {s.stage_task_id for s in listed})
+            self.assertEqual(self.discovery.load_task(cable).summary.stage_task_id, cable)
+            self.store.frozen_documents[(cable, FrozenDocumentKind.CONFIG)] = _config_document(cable)
+            self.assertEqual(
+                self.discovery.read_frozen_document(cable, FrozenDocumentKind.CONFIG).body,
+                _config_document(cable).body,
+            )
+
+        self.assertEqual(ownership_spy_calls, [])
+        self.assertEqual(self.ownership.events, [])
+        new_calls = [c[0] for c in self.store.calls[calls_before:]]
+        self.assertIn("read_summary", new_calls)
+        self.assertTrue(
+            set(new_calls) <= {
+                "list_tasks", "read_summary", "load_task", "read_progress", "read_frozen_document"
+            },
+            f"发现链路出现非只读调用: {new_calls}",
+        )
+        self.assertEqual(self.store.summaries, before_summaries, "只读发现不得改写内存摘要/状态")
+        self.assertEqual(self.instrument.calls, [])
+        self.assertFalse(hasattr(self.discovery, "rename_task"))
+
+    def test_rename_lock_order_non_reentrancy_and_delivery_matrix(self) -> None:
+        from domain.resume.models import ResumeLifecycleState
+
+        self.assertNotIn("run_deletions", inspect.signature(ResumeManagementService.__init__).parameters)
+        self.assertFalse(hasattr(self.management, "run_deletions"))
+        self.assertIn("MEASURING", ResumeManagementPort.rename_task.__doc__)
+        self.assertIn("工程定案", ResumeManagementPort.rename_task.__doc__)
+        self.assertIn("MEASURING", self.management.rename_task.__doc__)
+
+        task = self.store.seed(RUN_ID, "cable_loss")
+        sibling = self.store.seed(RUN_ID, "amplifier")
+        self.ownership.events.clear()
+        self.store.calls.clear()
+        renamed = self.management.rename_task(
+            RenameResumeTaskRequest(stage_task_id=task, new_name="测量中命名")
+        )
+        self.assertEqual(renamed.display_name, "测量中命名")
+        self.assertEqual(
+            self.ownership.events,
+            [
+                "session_enter:resume_rename",
+                "storage_enter:resume_rename",
+                "storage_exit:resume_rename",
+                "session_exit:resume_rename",
+            ],
+        )
+        self.assertEqual(
+            [c for c in self.store.calls if c[0] == "update_display_name"],
+            [("update_display_name", task)],
+        )
+        self.assertIsNone(self.store.summaries[sibling].display_name)
+        # 命名不改尝试、不改状态为其它生命周期。
+        self.assertEqual(self.store.attempts[task], [])
+        self.assertIs(self.store.summaries[task].resume_state, ResumeLifecycleState.MEASURING)
+
+        # 同线程已持管理守卫（FakeOwnership 非重入）拒绝且不进入存储锁。
+        self.ownership.events.clear()
+        with self.ownership.hold_session_guard(RUN_ID, operation="outer_guard"):
+            self.ownership.events.clear()
+            with self.assertRaises(RunRepositoryBusyError):
+                self.management.rename_task(
+                    RenameResumeTaskRequest(stage_task_id=task, new_name="嵌套拒绝")
+                )
+            self.assertEqual(self.ownership.events, [])
+        self.assertEqual(self.store.summaries[task].display_name, "测量中命名")
+
+        # 非 MEASURING 交付态矩阵经管理服务同样拒绝且 display_name 不变。
+        for index, status in enumerate((
+            TaskDeliveryStatus.PENDING_PUBLISH,
+            TaskDeliveryStatus.PENDING_DELIVERY,
+            TaskDeliveryStatus.DELIVERY_FAILED,
+            TaskDeliveryStatus.REPAIRING,
+            TaskDeliveryStatus.DELIVERED,
+        )):
+            with self.subTest(status=status.value):
+                run_i = f"20261224T09{index:02d}00Z_delivery"
+                sid = self.store.seed(run_i, "driver_mapping")
+                self.store.summaries[sid] = replace(
+                    self.store.summaries[sid], delivery_status=status
+                )
+                before_name = self.store.summaries[sid].display_name
+                with self.assertRaises(ResumeStoreError):
+                    self.management.rename_task(
+                        RenameResumeTaskRequest(stage_task_id=sid, new_name="拒改")
+                    )
+                self.assertEqual(self.store.summaries[sid].display_name, before_name)
+
+        self.assertEqual(self.instrument.calls, [])
+
+    def test_p7_rename_pending_publish_rejected_through_management_service(self) -> None:
+        """独审 P7_rename_pending_publish 固化：原样复现 P7 发布前步骤后改名必须拒绝。"""
+        from application.dto.resume import DeliveryTransitionRequest
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name) / "runs"
+        repo = RunRepository(root)
+        layout, _ = repo.create_run({"c": 1}, run_id="20261224T110600Z_rename")
+        store = SqliteResumeStore.for_production(layout.resume_store_path)
+        sid = _create_task(store, "20261224T110600Z_rename", "cable_loss")
+        # 完成整轮后推进到 PENDING_PUBLISH（与原独审 P7 步骤一致）。
+        from tests.test_resume_store import _commit_full_grid, _full_facts
+
+        grid = _grid(sid, "cable_loss")
+        _commit_full_grid(store, sid, "cable_loss", grid)
+        decision = store.transition_delivery_status(
+            DeliveryTransitionRequest(
+                stage_task_id=sid,
+                expected_current=TaskDeliveryStatus.MEASURING,
+                target=TaskDeliveryStatus.PENDING_PUBLISH,
+                facts=_full_facts(),
+            )
+        )
+        self.assertTrue(decision.allowed)
+        mgmt = ResumeManagementService(
+            store, ownership=ResumeSessionOwnership(root), storage_locks=repo
+        )
+        before_summary = store.read_summary(sid)
+        with self.assertRaises(ResumeStoreError) as caught:
+            mgmt.rename_task(
+                RenameResumeTaskRequest(stage_task_id=sid, new_name="published-stage")
+            )
+        self.assertEqual(caught.exception.reason_code, "delivery_state_not_measuring")
+        after_summary = store.read_summary(sid)
+        self.assertIsNone(after_summary.display_name)
+        self.assertEqual(after_summary.display_name, before_summary.display_name)
+        self.assertIs(after_summary.delivery_status, TaskDeliveryStatus.PENDING_PUBLISH)
+        self.assertEqual(after_summary.progress, before_summary.progress)
+        self.assertIn("MEASURING", ResumeManagementService.rename_task.__doc__)
+        self.assertIsNot(before_summary.resume_state, ResumeLifecycleState.DELETED)
+
+    def test_real_lease_non_reentrant_and_other_thread_rename_rejected(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name) / "runs"
+        repo = RunRepository(root)
+        layout, _ = repo.create_run({"s14c": True}, run_id=RUN_ID)
+        store = SqliteResumeStore(
+            layout.resume_store_path, journal_mode="WAL", synchronous="FULL"
+        )
+        sid = _create_task(store, RUN_ID, "cable_loss")
+        amp_sid = _create_task(store, RUN_ID, "amplifier")
+        ownership = ResumeSessionOwnership(root)
+        mgmt = ResumeManagementService(
+            store, ownership=ownership, storage_locks=repo
+        )
+        inst = FakeInstrumentRecorder()
+
+        # 当前线程持测量租约时 rename_task 拒绝且不进入存储锁、不改写 ACTIVE。
+        with ownership.session(RUN_ID, store) as lease:
+            active = lease.start_attempt(sid)
+            with patch.object(
+                store, "update_display_name", wraps=store.update_display_name
+            ) as update_spy, patch.object(
+                repo, "hold_storage_lock", wraps=repo.hold_storage_lock
+            ) as lock_spy:
+                with self.assertRaises(ResumeSessionBusyError):
+                    mgmt.rename_task(
+                        RenameResumeTaskRequest(stage_task_id=sid, new_name="租约内拒绝")
+                    )
+                update_spy.assert_not_called()
+                lock_spy.assert_not_called()
+            still_active = [a for a in store.load_task(sid).attempts if a.attempt_id == active.attempt_id]
+            self.assertIs(still_active[0].outcome, AttemptOutcome.ACTIVE)
+        self.assertIsNone(store.read_summary(sid).display_name)
+
+        # 另一线程持会话锁时同样拒绝且不进入存储锁；释放后无活动会话时成功命名。
+        held = threading.Event()
+        release = threading.Event()
+
+        def holder():
+            with hold_session_lock(root, RUN_ID):
+                held.set()
+                release.wait(timeout=10.0)
+
+        worker = threading.Thread(target=holder)
+        worker.start()
+        try:
+            self.assertTrue(held.wait(timeout=5.0))
+            with patch.object(
+                repo, "hold_storage_lock", wraps=repo.hold_storage_lock
+            ) as lock_spy:
+                with self.assertRaises(RunRepositoryBusyError):
+                    mgmt.rename_task(
+                        RenameResumeTaskRequest(stage_task_id=sid, new_name="跨线程拒绝")
+                    )
+                lock_spy.assert_not_called()
+        finally:
+            release.set()
+            worker.join(timeout=5.0)
+        self.assertFalse(worker.is_alive())
+
+        # 活动会话拒绝期间，只读发现照常可用且不推断 ACTIVE。
+        listed = ResumeDiscoveryService(
+            SqliteResumeStore(layout.resume_store_path, read_only=True, create_schema=False)
+        ).list_incomplete_tasks()
+        self.assertTrue(any(s.stage_task_id == sid for s in listed))
+
+        ok = mgmt.rename_task(RenameResumeTaskRequest(stage_task_id=sid, new_name="释放后命名"))
+        self.assertEqual(ok.display_name, "释放后命名")
+        self.assertIsNone(store.read_summary(amp_sid).display_name)
+        self.assertEqual(inst.calls, [])
 
 
 if __name__ == "__main__":

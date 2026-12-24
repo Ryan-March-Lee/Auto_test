@@ -969,5 +969,171 @@ class ResumeSchemaV2TombstoneContractTests(unittest.TestCase):
             v1_conn.close()
 
 
+class ResumeReadOnlyAndRenameSchemaContractTests(unittest.TestCase):
+    """S1.4c 存储契约补充：只读连接 PRAGMA/URI 契约与命名只改目标列、不触发状态镜像。"""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self._directory.cleanup)
+        self.root = Path(self._directory.name)
+        self.db_path = self.root / "resume.sqlite3"
+        self.connection = _open(self.db_path)
+        self.addCleanup(self.connection.close)
+
+    def test_display_name_update_does_not_touch_delivery_mirror_or_grid_triggers(self):
+        from application.dto.resume import (
+            CreateResumeTaskRequest,
+            FrozenDocument,
+            FrozenDocumentKind,
+        )
+        from domain.resume.models import PlannedMeasurementGrid, StageTaskIdentity
+        from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
+
+        self.connection.close()
+        store = SqliteResumeStore(self.db_path, journal_mode="DELETE")
+        cable_id = f"{RUN_ID}:cable_loss"
+        amp_id = f"{RUN_ID}:amplifier"
+        for stage in ("cable_loss", "amplifier"):
+            store.create_task(
+                CreateResumeTaskRequest(
+                    identity=StageTaskIdentity.create(RUN_ID, stage),
+                    grid=PlannedMeasurementGrid(
+                        stage_task_id=f"{RUN_ID}:{stage}",
+                        stage=stage,
+                        frequencies=(1.0, 2.0),
+                        paths=("path1",) if stage == "cable_loss" else (),
+                        power_points_dbm=(0.0,) if stage == "amplifier" else (),
+                    ),
+                    created_at=CREATED_AT,
+                    frozen_documents=(
+                        FrozenDocument(
+                            stage_task_id=f"{RUN_ID}:{stage}",
+                            kind=FrozenDocumentKind.CONFIG,
+                            schema_version="1.0",
+                            body=b'{"cfg":1}',
+                        ),
+                    ),
+                )
+            )
+
+        raw = sqlite3.connect(str(self.db_path))
+        raw.row_factory = sqlite3.Row
+        try:
+            def mirror_rows():
+                return tuple(
+                    tuple(r)
+                    for r in raw.execute(
+                        "SELECT stage_task_id, delivery_status, delivery_reason, updated_at "
+                        "FROM delivery_states ORDER BY stage_task_id"
+                    ).fetchall()
+                )
+
+            before_mirror = mirror_rows()
+            before_amp = tuple(
+                tuple(r) for r in raw.execute("SELECT * FROM stage_tasks WHERE stage_task_id = ?", (amp_id,))
+            )
+            self.assertEqual(len(before_mirror), 2)
+
+            summary = store.update_display_name(cable_id, "契约线损命名")
+            self.assertEqual(summary.display_name, "契约线损命名")
+            self.assertEqual(mirror_rows(), before_mirror, "命名不得触碰 delivery_states 镜像或 updated_at")
+            after_amp = tuple(
+                tuple(r) for r in raw.execute("SELECT * FROM stage_tasks WHERE stage_task_id = ?", (amp_id,))
+            )
+            self.assertEqual(after_amp, before_amp, "命名不得触碰兄弟阶段行")
+            self.assertEqual(
+                raw.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='retired_stage_task_ids'"
+                ).fetchone()[0],
+                1,
+            )
+        finally:
+            raw.close()
+
+    def test_read_only_connection_pragma_contract_and_no_ddl_or_version_drift(self):
+        import contextlib
+        import hashlib as _hashlib
+
+        from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
+        from application.ports.resume_store import ResumeStoreError
+
+        _insert_stage(self.connection, "cable_loss")
+        _insert_progress(
+            self.connection, "cable_loss", planned_points_total=4, committed_valid_points=0
+        )
+        self.connection.execute(
+            "INSERT INTO completion_markers (stage_task_id, scan_round, completed_paths_json, "
+            "completed_path_frequencies_json, completed_frequencies_json, completed_target_points_json, updated_at) "
+            "VALUES (?, 1, '[]', '[]', '[]', '[]', ?)",
+            (f"{RUN_ID}:cable_loss", CREATED_AT),
+        )
+        body = b'{"cfg":1}'
+        self.connection.execute(
+            "INSERT INTO frozen_documents (stage_task_id, kind, schema_version, sha256, byte_size, body, created_at) "
+            "VALUES (?, 'config', '1.0', ?, ?, ?, ?)",
+            (f"{RUN_ID}:cable_loss", _hashlib.sha256(body).hexdigest(), len(body), body, CREATED_AT),
+        )
+        self.connection.commit()
+        before_bytes = self.db_path.read_bytes()
+
+        ro = SqliteResumeStore(
+            self.db_path,
+            read_only=True,
+            create_schema=False,
+            journal_mode="WAL",
+            synchronous="OFF",
+            busy_timeout_ms=1234,
+        )
+        traced = []
+        real_connect = sqlite3.connect
+
+        def traced_connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(traced.append)
+            return conn
+
+        from unittest.mock import patch
+
+        with patch(
+            "infrastructure.persistence.sqlite_resume_store.sqlite3.connect",
+            side_effect=traced_connect,
+        ):
+            with contextlib.closing(ro._connect(write=False)) as conn:
+                self.assertEqual(conn.execute("PRAGMA query_only").fetchone()[0], 1)
+                self.assertEqual(conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+                self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 1234)
+                # query_only=ON 下任何业务 DML 在 SQLite 原生层也被拒绝。
+                with self.assertRaises(sqlite3.OperationalError):
+                    conn.execute(
+                        "UPDATE stage_tasks SET display_name = 'x' WHERE stage_task_id = ?",
+                        (f"{RUN_ID}:cable_loss",),
+                    )
+            self.assertEqual(len(ro.list_tasks()), 1)
+
+        self.assertTrue(traced)
+        for sql in traced:
+            up = " ".join(sql.upper().split())
+            self.assertFalse(up.startswith("PRAGMA JOURNAL_MODE"), sql)
+            self.assertFalse(up.startswith("PRAGMA SYNCHRONOUS"), sql)
+            self.assertFalse(up.startswith("CREATE"), sql)
+            self.assertFalse(up.startswith("DROP"), sql)
+            self.assertFalse(up.startswith("ALTER"), sql)
+            self.assertFalse(up.startswith("PRAGMA WAL_CHECKPOINT"), sql)
+        self.assertEqual(self.db_path.read_bytes(), before_bytes)
+
+        # 非空库完全缺 resume_meta 表：只读拒绝且不补表。
+        bare_path = self.root / "bare.sqlite3"
+        bare = sqlite3.connect(str(bare_path))
+        bare.execute("CREATE TABLE stage_tasks (stage_task_id TEXT PRIMARY KEY)")
+        bare.commit()
+        bare.close()
+        bare_before = bare_path.read_bytes()
+        ro_bare = SqliteResumeStore(bare_path, read_only=True, create_schema=False)
+        with self.assertRaises(ResumeStoreError) as caught:
+            ro_bare.list_tasks()
+        self.assertEqual(caught.exception.reason_code, "schema_version_missing")
+        self.assertEqual(bare_path.read_bytes(), bare_before)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,25 @@
 点、进度、完成标记、扫描轮次、冻结正文以及 ``TaskDeliveryStatus``/``REPAIRING``
 （含持久 ``delivery_reason``）的唯一写者；每次写操作只作用于目标 ``stage_task_id``，
 不得读写或改写同一运行容器内其它阶段任务的行。
+
+只读打开与错误分类契约（S1.4c 核对，签名不变）：
+
+- 只读连接统一使用 ``file:<resolved>?mode=ro`` URI（``uri=True``，禁 ``immutable=1``）
+  并设 ``PRAGMA query_only=ON``、``PRAGMA foreign_keys=ON`` 与只读 ``busy_timeout``；
+  不执行 ``journal_mode``/``synchronous``/``wal_checkpoint`` 或任何 DDL，不自动补表、
+  不依赖 keeper 连接，关闭时不主动 checkpoint。主库与已提交未 checkpoint 的 ``-wal``
+  字节保持不变；``-shm`` 属 SQLite 共享内存文件，允许按平台语义创建或更新。
+- 只读版本兼容：``"1"``（12 张基础表齐全，不要求也不创建墓碑表）与当前 ``"2"`` 可读；
+  未知版本、缺失或空白版本元数据统一受控抛 ``ResumeStoreError``（``reason_code``
+  标明 ``version_unsupported``/``schema_version_missing``/``schema_tables_missing``），
+  绝不补表或改写文件；存储 schema 层函数自身抛出的 ``ResumeSchemaError`` 在 store
+  只读边界同样转换为带原 ``reason_code`` 的 ``ResumeStoreError``。
+- 坏库/结构或内容损坏抛 ``ResumeStoreCorruptionError``（``ResumeStoreError`` 子类）或
+  ``ResumeStoreError``（``reason_code='store_read_error'``），保留现场不改写。
+- ``read_only=True`` 实例的所有写方法在打开任何写连接前抛 ``ResumeStoreError``
+  （``reason_code='read_only_store'``）且零文件副作用；只读方法不写行、不改判 ACTIVE
+  尝试、不取会话锁。库文件不存在时 ``list_tasks()`` 保持返回空元组 ``()`` 的既有语义，
+  按 ``stage_task_id`` 的读方法抛 ``ResumeStoreError``。
 """
 
 from __future__ import annotations

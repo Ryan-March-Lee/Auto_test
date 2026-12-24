@@ -1660,5 +1660,331 @@ class RealCrossProcessS14bRegressionTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256(layout.manifest_path.read_bytes()).hexdigest(), manifest_sha)
 
 
+def _run_s14c_crash_writer(db_path: Path, report_path: Path, marker: str) -> None:
+    """以生产 WAL+FULL 写入 2 点 + 1 ACTIVE，持写者句柄验证后 ``os._exit(17)``。"""
+    store = SqliteResumeStore.for_production(db_path, create_schema=True)
+    holder = sqlite3.connect(str(db_path), isolation_level=None)
+    holder.execute("PRAGMA journal_mode=WAL")
+    holder.execute("PRAGMA synchronous=FULL")
+    holder.execute("PRAGMA wal_autocheckpoint=0")
+
+    task = _build_task_request(RUN_ID, "cable_loss")
+    store.create_task(task)
+    sid = task.identity.stage_task_id
+    store.save_attempt(
+        sid,
+        AttemptRecord(
+            stage_task_id=sid,
+            attempt_id=1,
+            started_at=CREATED_AT,
+            ended_at=None,
+            outcome=AttemptOutcome.ACTIVE,
+        ),
+    )
+    _commit_cable_point(store, sid, 1.0)
+    _commit_cable_point(store, sid, 2.0)
+    store.update_display_name(sid, marker)
+
+    # 写者未关前用 mode=ro 只读核实点已可读（不触发强制 checkpoint）。
+    ro = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        points = ro.execute(
+            "SELECT COUNT(*) FROM points WHERE stage_task_id = ?", (sid,)
+        ).fetchone()[0]
+        active = ro.execute(
+            "SELECT COUNT(*) FROM attempts WHERE stage_task_id = ? AND outcome = 'active'",
+            (sid,),
+        ).fetchone()[0]
+    finally:
+        ro.close()
+    assert points == 2 and active == 1, (points, active)
+    wal_path = Path(f"{db_path}-wal")
+    report_path.write_text(
+        json.dumps(
+            {
+                "points": int(points),
+                "active": int(active),
+                "wal_size": wal_path.stat().st_size,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os._exit(17)
+
+
+class RealCrossProcessS14cRegressionTests(unittest.TestCase):
+    """S1.4c 跨进程验收：无 keeper 未 checkpoint WAL 保护、租约接管与命名锁协调。"""
+
+    @staticmethod
+    def _state(path: Path):
+        if not path.exists():
+            return None
+        data = path.read_bytes()
+        return (len(data), hashlib.sha256(data).hexdigest(), data)
+
+    def test_no_keeper_wal_readonly_discovery_and_lease_takeover_across_process(self):
+        import subprocess
+        import sys
+
+        repo_root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "runs"
+            RunRepository(root).create_run({"s14c": True}, run_id=RUN_ID)
+            layout = RunRepository(root).layout(RUN_ID)
+            db_path = layout.resume_store_path
+            wal_path = Path(f"{db_path}-wal")
+            shm_path = Path(f"{db_path}-shm")
+            report_path = base / "crash-report.json"
+            marker = "S14C_WAL_ONLY_UNCHECKPOINTED_DISPLAY"
+
+            proc = subprocess.run(
+                [
+                    sys.executable, "-B", "-c",
+                    "import sys; sys.path.insert(0, sys.argv[4]); "
+                    "from tests.integration.test_resume_ownership import _run_s14c_crash_writer; "
+                    "from pathlib import Path; "
+                    "_run_s14c_crash_writer(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])",
+                    str(db_path), str(report_path), marker, str(repo_root),
+                ],
+                capture_output=True,
+                timeout=60,
+            )
+            self.assertEqual(
+                proc.returncode,
+                17,
+                f"崩溃写者子进程退出码应为 17: {proc.returncode}\n"
+                f"{proc.stderr.decode('utf-8', errors='replace')}",
+            )
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["points"], 2)
+            self.assertEqual(report["active"], 1)
+            self.assertGreater(report["wal_size"], 0)
+
+            before_main = self._state(db_path)
+            before_wal = self._state(wal_path)
+            self.assertIsNotNone(before_main)
+            self.assertIsNotNone(before_wal)
+            self.assertIn(marker.encode("utf-8"), before_wal[2])
+            self.assertNotIn(marker.encode("utf-8"), before_main[2])
+
+            shm_observations = [
+                {
+                    "phase": "before_read",
+                    "exists": shm_path.exists(),
+                    "sha256": (
+                        hashlib.sha256(shm_path.read_bytes()).hexdigest()
+                        if shm_path.is_file() else None
+                    ),
+                }
+            ]
+            sid = f"{RUN_ID}:cable_loss"
+            fake = FakeInstrumentPort()
+            last_committed_before = None
+
+            # 无 keeper、无其他写者：多次全新创建并关闭只读 store 与发现服务。
+            for cycle in range(4):
+                journal_kw = {} if cycle % 2 == 0 else {"journal_mode": "WAL"}
+                ro_store = SqliteResumeStore(
+                    db_path, read_only=True, create_schema=False, **journal_kw
+                )
+                discovery = ResumeDiscoveryService(ro_store)
+                listed = discovery.list_incomplete_tasks()
+                self.assertEqual(len(listed), 1)
+                self.assertEqual(listed[0].stage_task_id, sid)
+                self.assertEqual(listed[0].display_name, marker)
+                self.assertEqual(listed[0].progress.committed_valid_points, 2)
+                self.assertIs(listed[0].resume_state, ResumeLifecycleState.MEASURING)
+
+                detail = discovery.load_task(sid)
+                self.assertTrue(detail.read_only_view)
+                self.assertEqual(len(detail.points), 2)
+                self.assertEqual(detail.summary.progress.committed_valid_points, 2)
+                self.assertEqual(len(detail.attempts), 1)
+                self.assertIs(detail.attempts[0].outcome, AttemptOutcome.ACTIVE)
+                self.assertIsNone(detail.attempts[0].interruption)
+                self.assertIsNone(detail.summary.last_interruption)
+                self.assertEqual(len(detail.recoveries), 0)
+
+                summary = ro_store.read_summary(sid)
+                self.assertIs(summary.resume_state, ResumeLifecycleState.MEASURING)
+                self.assertEqual(discovery.read_summary(sid), summary)
+                progress = ro_store.read_progress(sid)
+                self.assertEqual(discovery.read_progress(sid), progress)
+                self.assertEqual(progress.committed_valid_points, 2)
+                self.assertIsNotNone(progress.last_committed)
+                self.assertEqual(progress.last_committed.point.frequency_ghz, 2.0)
+                self.assertEqual(
+                    progress.last_committed.valid_points,
+                    2,
+                )
+                if last_committed_before is None:
+                    last_committed_before = progress.last_committed
+                else:
+                    self.assertEqual(progress.last_committed, last_committed_before)
+
+                self.assertTrue(
+                    discovery.read_frozen_document(sid, FrozenDocumentKind.CONFIG).body
+                )
+                self.assertTrue(
+                    ro_store.read_frozen_document(
+                        sid, FrozenDocumentKind.CALIBRATION
+                    ).body
+                )
+
+                # interruptions 行数零变化、业务与墓碑行未增加。
+                check = sqlite3.connect(
+                    f"{db_path.resolve().as_uri()}?mode=ro", uri=True
+                )
+                try:
+                    self.assertEqual(
+                        check.execute(
+                            "SELECT COUNT(*) FROM interruptions WHERE stage_task_id = ?",
+                            (sid,),
+                        ).fetchone()[0],
+                        0,
+                    )
+                finally:
+                    check.close()
+
+                self.assertEqual(self._state(db_path), before_main)
+                self.assertEqual(self._state(wal_path), before_wal)
+                shm_observations.append(
+                    {
+                        "phase": f"after_cycle_{cycle}",
+                        "exists": shm_path.exists(),
+                        "sha256": (
+                            hashlib.sha256(shm_path.read_bytes()).hexdigest()
+                            if shm_path.is_file() else None
+                        ),
+                    }
+                )
+            self.assertEqual(fake.call_count, 0)
+            import sys as _sys
+
+            _sys.stderr.write(
+                "S14C_IT_SHM_OBSERVATION_LOG="
+                + json.dumps(shm_observations, ensure_ascii=False)
+                + "\n"
+            )
+
+            # 只读操作后仍留有未 checkpoint 标记在 WAL 中（未被折叠进主库或丢弃）。
+            self.assertIn(marker.encode("utf-8"), self._state(wal_path)[2])
+            self.assertNotIn(marker.encode("utf-8"), self._state(db_path)[2])
+
+            # 新所有者持排他租约接管：不丢 WAL 帧、点/进度等于最后提交，ACTIVE -> INTERRUPTED。
+            writer_store = SqliteResumeStore(
+                db_path, journal_mode="WAL", synchronous="FULL", create_schema=False
+            )
+            ownership = ResumeSessionOwnership(root)
+            with ownership.session(RUN_ID, writer_store) as lease:
+                self.assertEqual(len(lease.reconciled_attempts), 1)
+                closed = lease.reconciled_attempts[0]
+                self.assertIs(closed.outcome, AttemptOutcome.INTERRUPTED)
+                self.assertIsNone(closed.ended_at)
+                self.assertIsNotNone(closed.interruption)
+                self.assertFalse(closed.interruption.time_known)
+                self.assertFalse(closed.interruption.reason_known)
+                self.assertIsNone(closed.interruption.interrupted_at)
+                self.assertIsNone(closed.interruption.kind)
+                self.assertTrue(closed.interruption.abnormal)
+                self.assertEqual(
+                    closed.interruption.recovery_position, last_committed_before
+                )
+
+                summary = writer_store.read_summary(sid)
+                self.assertIs(summary.resume_state, ResumeLifecycleState.INTERRUPTED)
+                self.assertEqual(summary.progress.committed_valid_points, 2)
+                self.assertEqual(summary.progress.last_committed, last_committed_before)
+                after_detail = writer_store.load_task(sid)
+                self.assertEqual(len(after_detail.points), 2)
+                self.assertEqual(
+                    sorted(p.point.frequency_ghz for p in after_detail.points),
+                    [1.0, 2.0],
+                )
+                self.assertEqual(closed.interruption.recovery_position, last_committed_before)
+            self.assertEqual(fake.call_count, 0)
+
+    def test_cross_process_session_lock_blocks_rename_before_storage_and_discovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "runs"
+            RunRepository(root).create_run({"demo": True}, run_id=RUN_ID)
+            signal_file = Path(directory) / "s14c-signal.exit"
+            ctx = multiprocessing.get_context("spawn")
+            child = ctx.Process(
+                target=_child_live_session_until_signal,
+                args=(str(root), str(signal_file)),
+            )
+            child.start()
+            sid = f"{RUN_ID}:cable_loss"
+            fake = FakeInstrumentPort()
+            try:
+                deadline = time.monotonic() + 20.0
+                ready_marker = signal_file.with_suffix(".ready")
+                while time.monotonic() < deadline and not ready_marker.exists():
+                    self.assertTrue(child.is_alive(), "持锁子进程未就绪即退出")
+                    time.sleep(0.05)
+                self.assertTrue(ready_marker.exists())
+                self.assertTrue(is_session_lock_active(root, RUN_ID))
+
+                repository = RunRepository(root)
+                db_path = root / RUN_ID / "resume.sqlite3"
+                store = SqliteResumeStore(
+                    db_path, journal_mode="WAL", synchronous="FULL", create_schema=False
+                )
+                management = ResumeManagementService(
+                    store, ownership=ResumeSessionOwnership(root), storage_locks=repository
+                )
+
+                # 子进程持会话锁：rename_task 拒绝且不进入短存储锁。
+                with patch.object(
+                    management, "_storage_context", wraps=management._storage_context
+                ) as storage_ctx_spy:
+                    with self.assertRaises(RunRepositoryBusyError):
+                        management.rename_task(
+                            RenameResumeTaskRequest(
+                                stage_task_id=sid, new_name="跨进程持锁拒绝"
+                            )
+                        )
+                    storage_ctx_spy.assert_not_called()
+
+                # 活动会话持锁期间：只读发现正常列举/加载且不探测 is_session_active。
+                ro = SqliteResumeStore(db_path, read_only=True, create_schema=False)
+                discovery = ResumeDiscoveryService(ro)
+                with patch(
+                    "infrastructure.persistence.resume_session_lock.is_session_lock_active",
+                    side_effect=AssertionError("只读发现不得探测会话锁"),
+                ):
+                    listed = discovery.list_incomplete_tasks()
+                    self.assertIn(sid, [s.stage_task_id for s in listed])
+                    loaded = discovery.load_task(sid)
+                self.assertIs(loaded.attempts[-1].outcome, AttemptOutcome.ACTIVE)
+                self.assertEqual(loaded.summary.progress.committed_valid_points, 1)
+
+                # 通知子进程崩溃退出（os._exit(7) 释放 OS 会话锁，留下未关闭 ACTIVE）。
+                signal_file.write_text("exit", encoding="utf-8")
+                child.join(timeout=20)
+                self.assertFalse(child.is_alive())
+                self.assertEqual(child.exitcode, 7)
+            finally:
+                if child.is_alive():
+                    child.kill()
+                    child.join(timeout=5)
+                child.close()
+
+            # 会话释放后：命名正常执行且只改 display_name，不自行重整/改写遗留 ACTIVE 尝试。
+            self.assertFalse(is_session_lock_active(root, RUN_ID))
+            before_attempts = store.load_task(sid).attempts
+            self.assertEqual(len(before_attempts), 1)
+            self.assertIs(before_attempts[0].outcome, AttemptOutcome.ACTIVE)
+            renamed = management.rename_task(
+                RenameResumeTaskRequest(stage_task_id=sid, new_name="会话释放后可命名")
+            )
+            self.assertEqual(renamed.display_name, "会话释放后可命名")
+            self.assertEqual(store.load_task(sid).attempts, before_attempts)
+            self.assertIs(store.load_task(sid).attempts[0].outcome, AttemptOutcome.ACTIVE)
+            self.assertEqual(fake.call_count, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -37,7 +37,18 @@ class ResumeManagementPort(Protocol):
     """管理写入服务端口；与所有权/存储锁协调，不触发仪器动作。"""
 
     def rename_task(self, request: RenameResumeTaskRequest) -> ResumeTaskSummary:
-        """命名目标阶段任务并返回更新后的摘要。"""
+        """命名目标阶段任务并返回更新后的摘要；仅 ``TaskDeliveryStatus.MEASURING`` 可命名。
+
+        「命名仅限 ``MEASURING``」属 S1.4c 计划工程定案（由 Spec「未完成测量」管理语义
+        推导，非用户逐字指定条款），与改名不触碰测量事实的边界一并冻结：
+        ``PENDING_PUBLISH``（含已测完待发布及 ``STOPPED``/``MEASUREMENT_COMPLETE`` 生命
+        周期组合）、``PENDING_DELIVERY``、``DELIVERY_FAILED``、``REPAIRING``、``DELIVERED``
+        以及已墓碑化或不存在的 ``stage_task_id`` 均拒绝且 ``display_name`` 不变
+        （store 层抛 ``ResumeStoreError`` ``delivery_state_not_measuring`` 等）。
+        命名按「非重入会话守卫 -> 短存储锁 -> store 写事务」顺序协调：活动会话（含当前
+        线程持租约）立即抛会话忙错误且不进入存储写锁；命名不创建测量租约、不关闭或改写
+        尝试、不改点/进度/完成标记/发布意图或兄弟阶段，也不触发任何仪器动作。
+        """
 
     def delete_task(self, request: DeleteResumeTaskRequest) -> None:
         """只删除目标 ``stage_task_id`` 的未完成阶段任务存档；取消零改动。

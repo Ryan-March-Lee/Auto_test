@@ -2,8 +2,12 @@
 
 边界与不变量：
 
-- :class:`ResumeDiscoveryService` 只依赖只读存档端口，不取得测量会话锁、不写任何
-  行、不导入仪器/基础设施模块；它只反映已持久化的事实，不自行推断异常退出。
+- :class:`ResumeDiscoveryService` 只依赖只读存档端口，不取得测量会话锁/短存储锁、
+  不探测 ``is_session_active``、不写任何行、不导入仪器/基础设施模块；它只反映已持久化
+  的事实（过滤口径为 ``delivery_status is not DELIVERED`` 且生命周期非 ``DELETED``），
+  发现 ``ACTIVE`` 尝试如实呈现为测量中而不自行推断异常退出；``list_incomplete_tasks``、
+  ``load_task`` 以及只读 ``read_summary``/``read_progress``/``read_frozen_document``
+  均为纯只读入口，也不改变后续续测起点。
 - 异常退出推断只在成功取得会话排他所有权并持有有效租约凭证之后发生
   （私有 :func:`_reconcile_unclosed_attempts_with_lease`，仅供 ``ResumeSessionLease``
   进入时调用）：遗留未关闭尝试在 store 单事务内关闭为 ``INTERRUPTED``，时间未知写
@@ -54,6 +58,7 @@ from application.ports.run_repository import (
 from domain.resume.models import (
     AttemptRecord,
     PlannedMeasurementGrid,
+    ProgressSnapshot,
     ResumeContractError,
     ResumeEvent,
     ResumeFacts,
@@ -374,6 +379,14 @@ class ResumeDiscoveryService(ResumeDiscoveryPort):
         """按库内正文只读恢复冻结配置/校准正文；来源路径变化或删除不影响结果。"""
         return self._store_for_task(stage_task_id).read_frozen_document(stage_task_id, kind)
 
+    def read_summary(self, stage_task_id: str) -> ResumeTaskSummary:
+        """只读委托读取目标阶段摘要；不取会话锁、不改写 ACTIVE 或触发仪器。"""
+        return self._store_for_task(stage_task_id).read_summary(stage_task_id)
+
+    def read_progress(self, stage_task_id: str) -> ProgressSnapshot:
+        """只读委托读取目标阶段最后成功提交进度；不取会话锁、不写库。"""
+        return self._store_for_task(stage_task_id).read_progress(stage_task_id)
+
 
 class ResumeManagementService(ResumeManagementPort):
     """管理写入服务：实现 S1.1 冻结 ``ResumeManagementPort`` 并协调所有权/存储锁。"""
@@ -422,7 +435,15 @@ class ResumeManagementService(ResumeManagementPort):
         return self.storage_locks.hold_storage_lock(run_id, operation=operation)
 
     def rename_task(self, request: RenameResumeTaskRequest) -> ResumeTaskSummary:
-        """在会话守卫与存储锁内命名目标阶段任务；不触碰仪器。"""
+        """在会话守卫与存储锁内命名目标阶段任务；仅 ``MEASURING`` 可命名（计划工程定案）。
+
+        锁顺序固定为「非重入会话守卫 -> 短存储锁 -> store 写事务」，不预调
+        ``is_session_active`` 探测；活动会话（本线程、其它线程或其它进程持会话锁/
+        租约）立即拒绝且不进入存储写锁。命名不创建测量租约、不重整尝试、不触发仪器。
+        交付态、墓碑与名称合法性由 ``store.update_display_name`` 在写事务内核验：
+        仅 ``TaskDeliveryStatus.MEASURING``（计划工程定案，非用户逐字指定条款）可改名，
+        非 ``MEASURING`` 交付态抛 ``ResumeStoreError``（``delivery_state_not_measuring``）。
+        """
         if not isinstance(request, RenameResumeTaskRequest):
             raise TypeError("request 必须是 RenameResumeTaskRequest")
         run_id, _stage = parse_stage_task_id(request.stage_task_id)

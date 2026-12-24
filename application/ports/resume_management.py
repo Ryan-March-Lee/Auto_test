@@ -51,15 +51,47 @@ class ResumeManagementPort(Protocol):
         """
 
     def delete_task(self, request: DeleteResumeTaskRequest) -> None:
-        """只删除目标 ``stage_task_id`` 的未完成阶段任务存档；取消零改动。
+        """只删除目标 ``stage_task_id`` 的未完成阶段任务存档；取消零改动（唯一对外阶段删除入口）。
 
-        必要条件为交付态 ``TaskDeliveryStatus.MEASURING``（非充分），且未测完、
-        无 ``publish_intents``/正式结果占用、无活动会话与未核清 ``ACTIVE`` 尝试；
-        生命周期 ``STOPPED``/``INTERRUPTED``/``PROTECTION_BLOCKED`` 在满足上述守卫时
-        同样可删，不伪造 ``STOP``。同一事务写入持久墓碑（防 ``stage_task_id`` 复用）
-        与审计摘要，保留同容器兄弟阶段、manifest、正式结果及登记、校准、CSV、报告。
-        活动会话（含同线程）、未核清 ``ACTIVE``、归属不明或坏库一律拒绝保留现场。
-        整运行删除不进本端口。
+        路由与锁顺序固定为：非重入 ``hold_session_guard`` → 短存储锁
+        ``_storage_context`` → 经 ``run_repository.layout(run_id).resume_store_path``
+        （核路径仍位于目标 ``run_directory`` 内）与注入的 ``resume_store_factory``
+        解析专用目标 store（缺依赖抛 ``delete_dependency_unavailable``，不回退
+        ``self.store``/``store_for_run``）→ 经 ``run_repository.load_manifest`` 核
+        manifest 归属与正式结果/输出/Artifact ``source_result`` 占用 → 调
+        ``target_store.retire_unfinished_task`` 单事务完成 SQLite 守卫、删行与墓碑。
+
+        必要条件为交付态 ``TaskDeliveryStatus.MEASURING``（非充分），且未测完
+        （无持久测量完成事实、无最新 ``completed`` 尝试）、``publish_intents`` 为空、
+        无活动会话与未核清 ``ACTIVE`` 尝试、manifest 无该阶段 COMPLETED/输出归属或
+        引用其结果的产物登记；生命周期 ``STOPPED``/``INTERRUPTED``/
+        ``PROTECTION_BLOCKED`` 在满足上述守卫时同样可删，不伪造 ``STOP``、不自行
+        重整或关闭 ``ACTIVE``。同一事务写入持久 8 列墓碑（``original_created_at``、
+        11 键 ``audit_digest``）与防复用约束，保留同容器兄弟阶段、manifest、正式结果
+        及登记、校准、CSV、报告。活动会话（含同线程）、未核清 ``ACTIVE``、非
+        ``MEASURING`` 交付、已测完、manifest 正式登记、墓碑/活动行冲突、归属不明、
+        坏库或 schema 版本非当前（``schema_version_unsupported``）一律抛
+        ``ResumeManagementError``（含非空 ``reason_code``）保留现场；已墓碑身份幂等
+        重试成功返回且不重复产生副作用。整运行删除不进本端口。
+
+        异常承诺边界（端口只经 ``ResumeManagementPort`` 可见异常）：
+        - ``retire_unfinished_task`` 原语的拒绝、内部 SQLite ``OperationalError``/其它
+          ``sqlite3.Error`` 失败（回滚后归一为 ``ResumeStoreError``）以及存档域损坏内容
+          （``ResumeContractError``/``ValueError``/``TypeError``/``KeyError``，归一为
+          ``ResumeStoreError``/``ResumeStoreCorruptionError``，``reason_code`` 如
+          ``store_corrupt``）均由本方法捕获 ``ResumeStoreError`` 转为带非空
+          ``reason_code`` 的 ``ResumeManagementError``（``from`` 保留原始原因链）；
+          目标句柄关闭异常不会覆盖上述业务异常（用 ``add_note`` 附加诊断后原异常照常抛出）。
+        - ``resume_store_factory`` 创建目标 store 抛 ``ResumeManagementError`` 时原样重抛；
+          抛其它普通 ``Exception`` 时转为 ``ResumeManagementError``：类型名
+          ``ResumeSchemaError`` → ``schema_version_unsupported``（固定为端口统一原因码，
+          不泄露构造器内部细分码），``FileNotFoundError`` → ``stage_task_not_found``，
+          其余异常自带非空 ``reason_code`` 时复用该码，否则 ``stage_store_unavailable``。
+        - 请求类型不符抛 ``TypeError``、非法 ``stage_task_id`` 在进入锁前的格式解析抛
+          ``ValueError``、活动会话占用（``hold_session_guard``）抛 ``RunRepositoryBusyError``/
+          ``ResumeSessionBusyError`` 等既有约定异常原样保留，不被改写为删除业务拒绝；
+          无业务异常传播时目标句柄 ``close()`` 的普通 ``Exception`` 失败被忽略，
+          成功主结果仍返回 ``None``（不捕获 ``BaseException``）。
         """
 
     def restart_task(self, request: RestartResumeTaskRequest) -> ResumeTaskDetail:

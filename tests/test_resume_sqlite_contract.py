@@ -1135,5 +1135,251 @@ class ResumeReadOnlyAndRenameSchemaContractTests(unittest.TestCase):
         self.assertEqual(bare_path.read_bytes(), bare_before)
 
 
+class RetireSchemaAndPortContractS14dTests(unittest.TestCase):
+    """S1.4d ⑥ 契约与 schema 不变量：RunLayout.resume_store_path、墓碑 8 列、publish_intents DDL、端口签名。"""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self._directory.cleanup)
+        self.root = Path(self._directory.name)
+
+    def test_run_layout_protocol_declares_resume_store_path_and_real_layout_matches(self):
+        import typing
+
+        from application.ports.run_repository import RunLayout, RunRepositoryPort
+        from infrastructure.persistence.run_repository import RunRepository
+        from infrastructure.persistence.run_directory import RunDirectoryLayout
+
+        member = getattr(RunLayout, "resume_store_path", None)
+        self.assertIsInstance(member, property)
+        hints = typing.get_type_hints(member.fget)
+        self.assertIs(hints["return"], Path)
+        self.assertIn("resume_store_path", dir(RunLayout))
+        self.assertIn("layout", RunRepositoryPort.__dict__)
+
+        repo = RunRepository(self.root / "runs")
+        layout, _manifest = repo.create_run(
+            {"demo": True}, run_id="20261224T010000Z_s14dport"
+        )
+        self.assertIsInstance(layout, RunDirectoryLayout)
+        self.assertIsInstance(layout.resume_store_path, Path)
+        self.assertEqual(
+            layout.resume_store_path,
+            Path(layout.run_directory) / "resume.sqlite3",
+        )
+        self.assertEqual(layout.run_id, "20261224T010000Z_s14dport")
+
+    def test_retire_port_signatures_and_constants_frozen(self):
+        import inspect
+
+        from application.ports.resume_management import ResumeManagementPort
+        from application.ports.resume_store import (
+            ResumeReadOnlyStorePort,
+            ResumeStorePort,
+        )
+        from domain.resume.models import TaskDeliveryStatus
+
+        self.assertEqual(len(TASK_SCOPED_TABLES), 12)
+        self.assertNotIn("retired_stage_task_ids", TASK_SCOPED_TABLES)
+        self.assertEqual(resume_schema.RESUME_SCHEMA_VERSION, "2")
+        self.assertEqual(len(list(TaskDeliveryStatus)), 6)
+        self.assertFalse(hasattr(ResumeStorePort, "delete_task"))
+        self.assertFalse(hasattr(ResumeReadOnlyStorePort, "delete_task"))
+        self.assertIn("retire_unfinished_task", ResumeStorePort.__dict__)
+
+        params = inspect.signature(ResumeStorePort.retire_unfinished_task).parameters
+        self.assertEqual(
+            list(params), ["self", "stage_task_id", "reason_code"]
+        )
+        self.assertEqual(
+            params["reason_code"].default, "unfinished_stage_retired"
+        )
+        self.assertEqual(params["reason_code"].kind, inspect.Parameter.KEYWORD_ONLY)
+
+        sig_retire = inspect.signature(
+            __import__(
+                "infrastructure.persistence.sqlite_resume_store",
+                fromlist=["SqliteResumeStore"],
+            ).SqliteResumeStore.retire_unfinished_task
+        )
+        self.assertEqual(
+            list(sig_retire.parameters), ["self", "stage_task_id", "reason_code"]
+        )
+        self.assertEqual(
+            sig_retire.parameters["reason_code"].default,
+            "unfinished_stage_retired",
+        )
+
+        mgmt_params = inspect.signature(ResumeManagementPort.delete_task).parameters
+        self.assertEqual(list(mgmt_params), ["self", "request"])
+
+    def test_schema_version_referenced_via_constant_not_hardcoded_literal(self):
+        import ast
+        import inspect
+
+        from infrastructure.persistence import sqlite_resume_store
+
+        source = inspect.getsource(sqlite_resume_store)
+        tree = ast.parse(source)
+        version_attr_refs = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute)
+            and node.attr == "RESUME_SCHEMA_VERSION"
+        ]
+        self.assertGreaterEqual(len(version_attr_refs), 1)
+        # 确认本模块没有 module-level 另写 schema 版本字符串常量。
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "RESUME_SCHEMA_VERSION":
+                        self.fail("sqlite_resume_store 不应自行硬编码 RESUME_SCHEMA_VERSION")
+
+    def test_publish_intents_ddl_and_status_check_unchanged(self):
+        from infrastructure.persistence import resume_schema as rs
+
+        self.assertEqual(
+            rs._PUBLISH_INTENT_STATUS_CHECK, "status IN ('pending', 'unresolved')"
+        )
+        conn = _open(self.root / "publish_ddl.sqlite3")
+        self.addCleanup(conn.close)
+        ddl = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='publish_intents'"
+        ).fetchone()[0]
+        self.assertIn("PRIMARY KEY (stage_task_id, intent_id)", ddl)
+        self.assertIn("FOREIGN KEY (stage_task_id) REFERENCES stage_tasks (stage_task_id)", ddl)
+        self.assertIn("ON DELETE CASCADE", ddl)
+        self.assertIn("status IN ('pending', 'unresolved')", ddl)
+        self.assertIn("status = 'pending'", ddl)
+        self.assertIn("status = 'unresolved'", ddl)
+
+    def test_tombstone_written_by_real_primitive_keeps_eight_column_ddl_no_fk_and_digest(self):
+        import json
+
+        from application.dto.resume import (
+            CreateResumeTaskRequest,
+            FrozenDocument,
+            FrozenDocumentKind,
+        )
+        from domain.resume.models import (
+            PlannedMeasurementGrid,
+            StageTaskIdentity,
+        )
+        from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
+
+        db_path = self.root / "live_retire.sqlite3"
+        store = SqliteResumeStore(
+            db_path,
+            journal_mode="WAL",
+            synchronous="FULL",
+            clock=lambda: "2026-12-24T12:00:00Z",
+        )
+        run_id = "20261224T010000Z_liveprune"
+        stage = "cable_loss"
+        sid = f"{run_id}:{stage}"
+        body = b'{"schema_version":"stage-config/1.0","demo":true}'
+        store.create_task(
+            CreateResumeTaskRequest(
+                identity=StageTaskIdentity.create(run_id, stage),
+                grid=PlannedMeasurementGrid(
+                    stage_task_id=sid,
+                    stage=stage,
+                    frequencies=(1.0, 2.0),
+                    paths=("path1", "path2"),
+                ),
+                created_at=CREATED_AT,
+                frozen_documents=(
+                    FrozenDocument(
+                        stage_task_id=sid,
+                        kind=FrozenDocumentKind.CONFIG,
+                        schema_version="stage-config/1.0",
+                        body=body,
+                    ),
+                ),
+            )
+        )
+        pre_conn = sqlite3.connect(str(db_path))
+        try:
+            counts_before = {
+                table: int(
+                    pre_conn.execute(
+                        f"SELECT COUNT(*) FROM {table} WHERE stage_task_id = ?", (sid,)
+                    ).fetchone()[0]
+                )
+                for table in TASK_SCOPED_TABLES
+            }
+        finally:
+            pre_conn.close()
+        self.assertGreater(counts_before["frozen_documents"], 0)
+
+        op_id = store.retire_unfinished_task(sid, reason_code="stage_task_delete")
+        self.assertTrue(op_id)
+
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        self.addCleanup(conn.close)
+        conn.execute("PRAGMA foreign_keys = ON")
+        info = conn.execute("PRAGMA table_info(retired_stage_task_ids)").fetchall()
+        self.assertEqual(
+            [r["name"] for r in info],
+            [
+                "stage_task_id",
+                "run_id",
+                "stage",
+                "original_created_at",
+                "retired_at",
+                "delete_operation_id",
+                "reason_code",
+                "audit_digest",
+            ],
+        )
+        self.assertTrue(all(r["notnull"] == 1 for r in info))
+        self.assertEqual(
+            conn.execute("PRAGMA foreign_key_list(retired_stage_task_ids)").fetchall(),
+            [],
+        )
+        ddl = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name='retired_stage_task_ids'"
+        ).fetchone()[0]
+        self.assertIn("UNIQUE (run_id, stage)", " ".join(ddl.split()))
+        self.assertNotIn("REFERENCES", ddl.upper())
+
+        row = dict(
+            conn.execute(
+                "SELECT * FROM retired_stage_task_ids WHERE stage_task_id = ?", (sid,)
+            ).fetchone()
+        )
+        self.assertEqual(row["stage_task_id"], sid)
+        self.assertEqual(row["run_id"], run_id)
+        self.assertEqual(row["stage"], stage)
+        self.assertEqual(row["original_created_at"], CREATED_AT)
+        self.assertEqual(row["retired_at"], "2026-12-24T12:00:00Z")
+        self.assertEqual(row["delete_operation_id"], op_id)
+        self.assertEqual(row["reason_code"], "stage_task_delete")
+
+        digest_input = {
+            "stage_task_id": sid,
+            "run_id": run_id,
+            "stage": stage,
+            "measurement_type": "cable_loss",
+            "formal_result_schema_version": "1.0",
+            "original_created_at": CREATED_AT,
+            "delivery_status": "MEASURING",
+            "retired_at": row["retired_at"],
+            "delete_operation_id": op_id,
+            "reason_code": "stage_task_delete",
+            "deleted_row_counts": counts_before,
+        }
+        canonical = json.dumps(
+            digest_input,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        self.assertEqual(len(digest_input), 11)
+        self.assertEqual(row["audit_digest"], hashlib.sha256(canonical).hexdigest())
+
+
 if __name__ == "__main__":
     unittest.main()

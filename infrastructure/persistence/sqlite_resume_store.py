@@ -1835,51 +1835,90 @@ class SqliteResumeStore(ResumeStorePort):
     ) -> str:
         """单事务删除目标未完成阶段行并写入持久墓碑与审计摘要。
 
-        返回新建或既有幂等墓碑的 ``delete_operation_id``；失败整体回滚。
+        返回新建或既有幂等墓碑的 ``delete_operation_id``；先查墓碑再读活动行，
+        失败整体回滚，不改写尝试状态、不触碰兄弟阶段或容器文件。
+        业务拒绝、SQLite 读写/提交故障、存档域内容损坏均只抛 ``ResumeStoreError``
+        异常族且 ``reason_code`` 非空（域损坏为 ``ResumeStoreCorruptionError`` /
+        ``store_corrupt``），不裸漏 ``sqlite3.Error``；已有 ``ResumeStoreError`` 原样抛出。
         """
         self._ensure_writable()
-        parsed = parse_stage_task_id(stage_task_id)
-        run_id, stage = parsed
+        operation = "retire_unfinished_task"
+        try:
+            run_id, stage = parse_stage_task_id(stage_task_id)
+        except ResumeContractError as error:
+            raise ResumeStoreError(
+                str(error),
+                stage_task_id=str(stage_task_id),
+                operation=operation,
+                reason_code="invalid_stage_task_id",
+            ) from error
         if (
             not isinstance(reason_code, str)
             or not reason_code.strip()
             or reason_code != reason_code.strip()
         ):
-            raise ResumeStoreError(
+            raise self._retire_error(
                 "reason_code 必须是非空且无首尾空白的字符串",
-                stage_task_id=stage_task_id,
-                operation="retire_unfinished_task",
-                reason_code="invalid_reason_code",
+                stage_task_id,
+                "invalid_reason_code",
+            )
+        if not self._path.is_file():
+            raise self._retire_error(
+                f"续测 SQLite 库文件不存在，拒绝删除且不建库: {self._path}",
+                stage_task_id,
+                "stage_task_not_found",
             )
         tombstone_table = resume_schema.RETIRED_STAGE_TASKS_TABLE
         try:
             with self._transaction() as connection:
                 self._require_current_schema_version(connection)
-                self._ensure_integrity(
-                    connection, stage_task_id=stage_task_id, structural=True
-                )
-                tombstone = connection.execute(
-                    f"SELECT * FROM {tombstone_table} WHERE stage_task_id = ?",
-                    (stage_task_id,),
-                ).fetchone()
-                active_row = connection.execute(
-                    "SELECT * FROM stage_tasks WHERE stage_task_id = ?",
-                    (stage_task_id,),
-                ).fetchone()
+                required_tables = {
+                    "stage_tasks",
+                    "delivery_states",
+                    "attempts",
+                    "publish_intents",
+                    tombstone_table,
+                }
+                missing_tables = required_tables - set(self._user_tables(connection))
+                if missing_tables:
+                    raise resume_schema.ResumeSchemaError(
+                        f"续测 SQLite 库缺少必要表: {sorted(missing_tables)}",
+                        reason_code="schema_tables_missing",
+                    )
+                try:
+                    tombstone = connection.execute(
+                        f"SELECT * FROM {tombstone_table} WHERE stage_task_id = ?",
+                        (stage_task_id,),
+                    ).fetchone()
+                except sqlite3.Error as error:
+                    converted = self._read_sqlite_error(error)
+                    raise self._retire_error(
+                        str(converted),
+                        stage_task_id,
+                        converted.reason_code or "store_read_error",
+                    ) from error
 
-                # 先查墓碑再判活动行：幂等优先且防墓碑/活动行冲突。
+                # 第一步：先查墓碑完成幂等/冲突分支，不读活动行守卫、不做完整性预检。
                 if tombstone is not None:
-                    if (
-                        str(tombstone["run_id"]) != run_id
-                        or str(tombstone["stage"]) != stage
-                        or f"{tombstone['run_id']}:{tombstone['stage']}" != stage_task_id
-                    ):
+                    self._validate_retired_tombstone(
+                        tombstone,
+                        run_id=run_id,
+                        stage=stage,
+                        stage_task_id=stage_task_id,
+                    )
+                    try:
+                        active_exists = connection.execute(
+                            "SELECT 1 FROM stage_tasks WHERE stage_task_id = ? LIMIT 1",
+                            (stage_task_id,),
+                        ).fetchone()
+                    except sqlite3.Error as error:
+                        converted = self._read_sqlite_error(error)
                         raise self._retire_error(
-                            "墓碑身份与请求不一致",
+                            str(converted),
                             stage_task_id,
-                            "tombstone_identity_conflict",
-                        )
-                    if active_row is not None:
+                            converted.reason_code or "store_read_error",
+                        ) from error
+                    if active_exists is not None:
                         raise self._retire_error(
                             "墓碑与活动阶段任务行并存冲突",
                             stage_task_id,
@@ -1887,6 +1926,19 @@ class SqliteResumeStore(ResumeStorePort):
                         )
                     return str(tombstone["delete_operation_id"])
 
+                # 第二步：仅墓碑不存在时才读活动行并执行删除守卫。
+                try:
+                    active_row = connection.execute(
+                        "SELECT * FROM stage_tasks WHERE stage_task_id = ?",
+                        (stage_task_id,),
+                    ).fetchone()
+                except sqlite3.Error as error:
+                    converted = self._read_sqlite_error(error)
+                    raise self._retire_error(
+                        str(converted),
+                        stage_task_id,
+                        converted.reason_code or "store_read_error",
+                    ) from error
                 if active_row is None:
                     raise self._retire_error(
                         f"阶段任务不存在: {stage_task_id}",
@@ -1894,16 +1946,49 @@ class SqliteResumeStore(ResumeStorePort):
                         "stage_task_not_found",
                     )
                 if (
-                    str(active_row["run_id"]) != run_id
-                    or str(active_row["stage"]) != stage
+                    self._row_field(active_row, "stage_task_id") != stage_task_id
+                    or self._row_field(active_row, "run_id") != run_id
+                    or self._row_field(active_row, "stage") != stage
                     or f"{active_row['run_id']}:{active_row['stage']}" != stage_task_id
                 ):
                     raise self._retire_error(
                         "阶段任务行身份与请求不一致",
                         stage_task_id,
-                        "stage_task_identity_conflict",
+                        "tombstone_identity_conflict",
                     )
-                self._guard_retire_eligibility(connection, active_row)
+                try:
+                    self._ensure_integrity(connection, stage_task_id=stage_task_id)
+                    self._require_current_schema_version(connection)
+                    self._guard_retire_eligibility(connection, active_row)
+                except resume_schema.ResumeSchemaError as error:
+                    raise self._retire_error(
+                        str(error), stage_task_id, "schema_version_unsupported"
+                    ) from error
+                except sqlite3.Error as error:
+                    converted = self._read_sqlite_error(error)
+                    raise self._retire_error(
+                        str(converted),
+                        stage_task_id,
+                        converted.reason_code or "store_read_error",
+                    ) from error
+                except (ResumeContractError, TypeError, KeyError, ValueError) as error:
+                    # SQL CHECK 仅约束长度/基础类型的域非法 JSON/字段内容视为存档损坏，
+                    # 统一归一为 ResumeStoreError 族（损坏优先 ResumeStoreCorruptionError），
+                    # 非空原因码 store_corrupt，保留原始原因链且整体回滚、现场原样留存。
+                    raise ResumeStoreCorruptionError(
+                        f"目标阶段存档内容损坏，拒绝删除: {error}",
+                        stage_task_id=stage_task_id,
+                        operation=operation,
+                        reason_code="store_corrupt",
+                    ) from error
+
+                counts_before: dict[str, int] = {}
+                for table in TASK_SCOPED_TABLES:
+                    before_row = connection.execute(
+                        f"SELECT COUNT(*) FROM {table} WHERE stage_task_id = ?",
+                        (stage_task_id,),
+                    ).fetchone()
+                    counts_before[table] = int(before_row[0])
 
                 delete_operation_id = uuid4().hex
                 retired_at = self._clock()
@@ -1912,43 +1997,34 @@ class SqliteResumeStore(ResumeStorePort):
                 deleted_counts: dict[str, int] = {}
                 child_tables = [t for t in TASK_SCOPED_TABLES if t != "stage_tasks"]
                 for table in child_tables:
-                    before_count = int(
-                        connection.execute(
-                            f"SELECT COUNT(*) FROM {table} WHERE stage_task_id = ?",
-                            (stage_task_id,),
-                        ).fetchone()[0]
-                    )
                     cursor = connection.execute(
                         f"DELETE FROM {table} WHERE stage_task_id = ?",
                         (stage_task_id,),
                     )
                     deleted = int(cursor.rowcount)
-                    if deleted != before_count:
+                    if deleted != counts_before[table]:
                         raise self._retire_error(
-                            f"子表 {table} 删除行数与删前计数不一致: {deleted} != {before_count}",
+                            f"子表 {table} 删除行数与删前计数不一致: {deleted} != {counts_before[table]}",
                             stage_task_id,
                             "delete_rowcount_mismatch",
                         )
                     deleted_counts[table] = deleted
 
-                stage_before = int(
-                    connection.execute(
-                        "SELECT COUNT(*) FROM stage_tasks WHERE stage_task_id = ?",
-                        (stage_task_id,),
-                    ).fetchone()[0]
-                )
                 cursor = connection.execute(
                     "DELETE FROM stage_tasks WHERE stage_task_id = ?",
                     (stage_task_id,),
                 )
                 stage_deleted = int(cursor.rowcount)
-                if stage_deleted != stage_before:
+                if stage_deleted != counts_before["stage_tasks"]:
                     raise self._retire_error(
                         "stage_tasks 删除行数与删前计数不一致",
                         stage_task_id,
                         "delete_rowcount_mismatch",
                     )
                 deleted_counts["stage_tasks"] = stage_deleted
+                ordered_deleted_counts = {
+                    table: deleted_counts[table] for table in TASK_SCOPED_TABLES
+                }
 
                 digest = self._compute_audit_digest(
                     stage_task_id=stage_task_id,
@@ -1963,9 +2039,7 @@ class SqliteResumeStore(ResumeStorePort):
                     retired_at=retired_at,
                     delete_operation_id=delete_operation_id,
                     reason_code=reason_code,
-                    deleted_row_counts={
-                        table: deleted_counts[table] for table in TASK_SCOPED_TABLES
-                    },
+                    deleted_row_counts=ordered_deleted_counts,
                 )
                 connection.execute(
                     f"""
@@ -1985,7 +2059,25 @@ class SqliteResumeStore(ResumeStorePort):
                         digest,
                     ),
                 )
+                self._verify_retire_postconditions(
+                    connection, tombstone_table, stage_task_id
+                )
                 return delete_operation_id
+        except ResumeStoreError as error:
+            # 已存在的端口异常族（含各业务守卫 reason_code）原样重抛，保留原对象、
+            # traceback 与既有 __cause__ 链；仅对缺失 reason_code 的内部异常补齐非空原因码。
+            if isinstance(error.reason_code, str) and error.reason_code.strip():
+                raise
+            if isinstance(error, ResumeStoreCorruptionError):
+                raise ResumeStoreCorruptionError(
+                    str(error),
+                    stage_task_id=stage_task_id,
+                    operation=operation,
+                    reason_code="store_corrupt",
+                ) from error
+            raise self._retire_error(
+                str(error), stage_task_id, "store_read_error"
+            ) from error
         except resume_schema.ResumeSchemaError as error:
             raise ResumeStoreError(
                 str(error),
@@ -1993,6 +2085,107 @@ class SqliteResumeStore(ResumeStorePort):
                 operation="retire_unfinished_task",
                 reason_code="schema_version_unsupported",
             ) from error
+        except sqlite3.Error as error:
+            # 覆盖 _transaction() 预检/BEGIN IMMEDIATE、事务体内 SQL、提交与回滚全程；
+            # 事务已由 _transaction() 回滚后统一转换为带非空 reason_code 的 ResumeStoreError 族。
+            converted = self._read_sqlite_error(error)
+            raise self._retire_error(
+                str(converted),
+                stage_task_id,
+                converted.reason_code or "store_read_error",
+            ) from error
+        except (ResumeContractError, ValueError, TypeError, KeyError) as error:
+            # 事务后段（如提交前墓碑/后条件复核）若仍出现域损坏解析异常，同样在回滚后归入损坏族。
+            raise ResumeStoreCorruptionError(
+                f"目标阶段存档内容损坏，拒绝删除: {error}",
+                stage_task_id=stage_task_id,
+                operation=operation,
+                reason_code="store_corrupt",
+            ) from error
+        except RuntimeError as error:
+            # 事务体内非端口 RuntimeError（如时钟/内部运行时故障）同样在回滚后归入端口异常族。
+            raise self._retire_error(
+                f"续测删除事务运行期失败: {error}",
+                stage_task_id,
+                "store_write_error",
+            ) from error
+
+    @staticmethod
+    def _row_field(row: Any, key: str) -> Any:
+        try:
+            return row[key]
+        except (KeyError, IndexError, TypeError):
+            return None
+
+    def _validate_retired_tombstone(
+        self,
+        tombstone: Any,
+        *,
+        run_id: str,
+        stage: str,
+        stage_task_id: str,
+    ) -> None:
+        digest = self._row_field(tombstone, "audit_digest")
+        non_empty_fields_ok = all(
+            isinstance(self._row_field(tombstone, name), str)
+            and bool(str(self._row_field(tombstone, name)).strip())
+            for name in (
+                "original_created_at",
+                "retired_at",
+                "delete_operation_id",
+                "reason_code",
+            )
+        )
+        fields_ok = (
+            self._row_field(tombstone, "run_id") == run_id
+            and self._row_field(tombstone, "stage") == stage
+            and self._row_field(tombstone, "stage_task_id") == stage_task_id
+            and f"{self._row_field(tombstone, 'run_id')}:{self._row_field(tombstone, 'stage')}"
+            == stage_task_id
+            and non_empty_fields_ok
+            and isinstance(digest, str)
+            and len(digest) == 64
+            and all(char in "0123456789abcdef" for char in digest)
+        )
+        if not fields_ok:
+            raise self._retire_error(
+                "墓碑身份字段缺失、摘要格式非法或与请求不一致",
+                stage_task_id,
+                "tombstone_identity_conflict",
+            )
+
+    def _verify_retire_postconditions(
+        self,
+        connection: sqlite3.Connection,
+        tombstone_table: str,
+        stage_task_id: str,
+    ) -> None:
+        """提交前确认目标在 12 张任务表计数均为 0 且墓碑恰好 1 行。"""
+        for table in TASK_SCOPED_TABLES:
+            remaining = int(
+                connection.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE stage_task_id = ?",
+                    (stage_task_id,),
+                ).fetchone()[0]
+            )
+            if remaining != 0:
+                raise self._retire_error(
+                    f"提交前目标在 {table} 仍有残留行: {remaining}",
+                    stage_task_id,
+                    "retire_postcondition_failed",
+                )
+        tombstone_count = int(
+            connection.execute(
+                f"SELECT COUNT(*) FROM {tombstone_table} WHERE stage_task_id = ?",
+                (stage_task_id,),
+            ).fetchone()[0]
+        )
+        if tombstone_count != 1:
+            raise self._retire_error(
+                f"提交前目标墓碑行数应为 1，实际为 {tombstone_count}",
+                stage_task_id,
+                "retire_postcondition_failed",
+            )
 
     @staticmethod
     def _retire_error(
@@ -2008,7 +2201,7 @@ class SqliteResumeStore(ResumeStorePort):
     def _guard_retire_eligibility(
         self, connection: sqlite3.Connection, task_row: Any
     ) -> None:
-        """基础删除资格守卫：交付态 MEASURING + 镜像一致 + 无 ACTIVE + 无 intent。"""
+        """删除资格守卫：镜像一致 MEASURING + 无 ACTIVE + 未完成 + 无 publish_intents。"""
         stage_task_id = str(task_row["stage_task_id"])
         delivery_row = connection.execute(
             "SELECT delivery_status FROM delivery_states WHERE stage_task_id = ?",
@@ -2016,13 +2209,15 @@ class SqliteResumeStore(ResumeStorePort):
         ).fetchone()
         task_delivery = str(task_row["delivery_status"])
         mirror_delivery = None if delivery_row is None else str(delivery_row["delivery_status"])
-        if (
-            task_delivery != TaskDeliveryStatus.MEASURING.value
-            or mirror_delivery != TaskDeliveryStatus.MEASURING.value
-        ):
+        if delivery_row is None or task_delivery != mirror_delivery:
             raise self._retire_error(
-                f"交付状态非 {TaskDeliveryStatus.MEASURING.value} 或镜像不一致: "
-                f"{task_delivery!r}/{mirror_delivery!r}",
+                f"stage_tasks 与 delivery_states 交付状态镜像不一致: {task_delivery!r}/{mirror_delivery!r}",
+                stage_task_id,
+                "delivery_state_conflict",
+            )
+        if task_delivery != TaskDeliveryStatus.MEASURING.value:
+            raise self._retire_error(
+                f"交付状态非 {TaskDeliveryStatus.MEASURING.value}: {task_delivery!r}",
                 stage_task_id,
                 "delivery_state_not_measuring",
             )
@@ -2036,13 +2231,32 @@ class SqliteResumeStore(ResumeStorePort):
                 stage_task_id,
                 "active_attempt_unresolved",
             )
-        intent_row = connection.execute(
-            "SELECT 1 FROM publish_intents WHERE stage_task_id = ? LIMIT 1",
+        latest_attempt = connection.execute(
+            "SELECT outcome FROM attempts WHERE stage_task_id = ? "
+            "ORDER BY attempt_id DESC LIMIT 1",
             (stage_task_id,),
         ).fetchone()
-        if intent_row is not None:
+        latest_completed = (
+            latest_attempt is not None
+            and str(latest_attempt["outcome"]) == AttemptOutcome.COMPLETED.value
+        )
+        persisted_complete = self._persisted_measurement_complete(
+            connection, stage_task_id
+        )
+        if latest_completed or persisted_complete:
             raise self._retire_error(
-                "存在发布意图记录，拒绝删除未完成阶段任务",
+                "目标阶段已满足测量完成事实或最新尝试已完成，禁止从未完成测量入口删除",
+                stage_task_id,
+                "measurement_already_complete",
+            )
+        # 不按 ResumeLifecycleState 的 STOPPED/INTERRUPTED/PROTECTION_BLOCKED 拒删。
+        intent_row = connection.execute(
+            "SELECT COUNT(*) FROM publish_intents WHERE stage_task_id = ?",
+            (stage_task_id,),
+        ).fetchone()
+        if int(intent_row[0]) != 0:
+            raise self._retire_error(
+                f"存在 {intent_row[0]} 行发布意图记录，拒绝删除未完成阶段任务",
                 stage_task_id,
                 "publish_intent_exists",
             )

@@ -105,6 +105,11 @@ class RunLayout(Protocol):
     @property
     def config_path(self) -> Path: ...
 
+    @property
+    def resume_store_path(self) -> Path:
+        """运行容器共置续测 SQLite 库的布局路径（不保证文件已存在）。"""
+        ...
+
 
 class RunRepositoryPort(Protocol):
     """应用层创建和读取一次运行所需的最小仓储接口。"""

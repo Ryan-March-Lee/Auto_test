@@ -569,6 +569,10 @@ class MultiProcessOwnershipTests(unittest.TestCase):
                     store,
                     ownership=ownership,
                     storage_locks=repository,
+                    run_repository=repository,
+                    resume_store_factory=lambda p: SqliteResumeStore(
+                        Path(p), journal_mode="WAL", create_schema=False
+                    ),
                 )
                 discovery = ResumeDiscoveryService(store)
                 stage_task_id = f"{RUN_ID}:cable_loss"
@@ -707,6 +711,10 @@ class DiscoveryAndManagementInstrumentBoundaryTests(unittest.TestCase):
                 store,
                 ownership=ownership,
                 storage_locks=repository,
+                run_repository=repository,
+                resume_store_factory=lambda p: SqliteResumeStore(
+                    Path(p), journal_mode="WAL", create_schema=False
+                ),
             )
             discovery = ResumeDiscoveryService(store)
 
@@ -1558,6 +1566,10 @@ class RealCrossProcessS14bRegressionTests(unittest.TestCase):
                     mgmt_store,
                     ownership=ResumeSessionOwnership(root),
                     storage_locks=repository,
+                    run_repository=repository,
+                    resume_store_factory=lambda p: SqliteResumeStore(
+                        Path(p), journal_mode="WAL", create_schema=False
+                    ),
                 )
                 for action in (
                     lambda: repository.discard_run(RUN_ID),
@@ -1984,6 +1996,1075 @@ class RealCrossProcessS14cRegressionTests(unittest.TestCase):
             self.assertEqual(store.load_task(sid).attempts, before_attempts)
             self.assertIs(store.load_task(sid).attempts[0].outcome, AttemptOutcome.ACTIVE)
             self.assertEqual(fake.call_count, 0)
+
+
+# ---------------------------------------------------------------------------
+# S1.4d 子进程夹具与集成回归
+# ---------------------------------------------------------------------------
+
+
+def _s14d_child_hold_session(
+    root_text: str,
+    run_id: str,
+    db_text: str,
+    signal_file_text: str,
+    mode: str,
+) -> None:
+    """独立子进程持有会话租约或纯 OS 会话锁直到收到 signal 文件后正常退出。"""
+    root = Path(root_text)
+    signal_path = Path(signal_file_text)
+    ready_path = signal_path.with_suffix(".ready")
+    if mode == "lease":
+        store = SqliteResumeStore(
+            db_text, journal_mode="WAL", synchronous="FULL", create_schema=False
+        )
+        with ResumeSessionOwnership(root).session(run_id, store):
+            ready_path.write_text("ready", encoding="utf-8")
+            deadline = time.monotonic() + 25.0
+            while time.monotonic() < deadline and not signal_path.exists():
+                time.sleep(0.03)
+    elif mode == "os_lock":
+        with hold_session_lock(root, run_id, timeout=2.0, operation="s14d_child_os_lock"):
+            ready_path.write_text("ready", encoding="utf-8")
+            deadline = time.monotonic() + 25.0
+            while time.monotonic() < deadline and not signal_path.exists():
+                time.sleep(0.03)
+    else:
+        raise AssertionError(mode)
+    os._exit(0)
+
+
+def _s14d_child_crash_mid_retire(db_text: str, stage_task_id: str, point: str) -> None:
+    """在 ``retire_unfinished_task`` 事务内执行部分/全部 DELETE+墓碑 INSERT 后未提交 ``os._exit(7)``。"""
+    store = SqliteResumeStore(
+        db_text,
+        journal_mode="WAL",
+        synchronous="FULL",
+        create_schema=False,
+        clock=lambda: "2026-12-24T14:00:00Z",
+    )
+    if point == "after_tombstone_insert":
+        real_post = store._verify_retire_postconditions
+
+        def post_then_exit(connection, tombstone_table, sid):
+            real_post(connection, tombstone_table, sid)
+            os._exit(7)
+
+        store._verify_retire_postconditions = post_then_exit
+    elif point == "after_5th_child_delete":
+        real_open = store._open_rw_connection
+
+        def open_wrapped(path_arg):
+            inner = real_open(path_arg)
+            counter = {"child_deletes": 0}
+
+            def exec_proxy(sql, *a, **kw):
+                result = inner.execute(sql, *a, **kw)
+                if (
+                    isinstance(sql, str)
+                    and sql.startswith("DELETE FROM ")
+                    and "DELETE FROM stage_tasks " not in sql
+                ):
+                    counter["child_deletes"] += 1
+                    if counter["child_deletes"] == 5:
+                        # 5 张子表 DELETE 已在事务内执行，但进程直接退出绝不 COMMIT。
+                        os._exit(7)
+                return result
+
+            return _S14dConnProxy(inner, exec_proxy)
+
+        store._open_rw_connection = open_wrapped
+    else:
+        raise AssertionError(point)
+    store.retire_unfinished_task(stage_task_id, reason_code="stage_task_delete")
+    # 未走到硬退出属异常：用非 7 退出码使父进程失败。
+    os._exit(9)
+
+
+class _S14dConnProxy:
+    def __init__(self, conn, exec_fn):
+        self._conn = conn
+        self._exec_fn = exec_fn
+
+    def execute(self, sql, *args, **kwargs):
+        return self._exec_fn(sql, *args, **kwargs)
+
+    def __enter__(self):
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return self._conn.__exit__(exc_type, exc, tb)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def _s14d_tables_snapshot(db_path: Path) -> dict[str, tuple]:
+    from domain.resume.models import TASK_SCOPED_TABLES
+
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        tables = (*TASK_SCOPED_TABLES, "retired_stage_task_ids")
+        result = {}
+        for table in tables:
+            rows = [dict(r) for r in conn.execute(f"SELECT * FROM {table}").fetchall()]
+            result[table] = tuple(
+                tuple(sorted(row.items())) for row in sorted(rows, key=repr)
+            )
+        return result
+    finally:
+        conn.close()
+
+
+def _s14d_sibling_counts(db_path: Path, sid: str) -> dict[str, int]:
+    from domain.resume.models import TASK_SCOPED_TABLES
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        return {
+            table: int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE stage_task_id = ?", (sid,)
+                ).fetchone()[0]
+            )
+            for table in TASK_SCOPED_TABLES
+        }
+    finally:
+        conn.close()
+
+
+def _s14d_build_request(run_id: str, stage: str, created_at: str = CREATED_AT):
+    identity = StageTaskIdentity.create(run_id, stage)
+    if stage == "cable_loss":
+        grid = PlannedMeasurementGrid(
+            stage_task_id=identity.stage_task_id,
+            stage=stage,
+            frequencies=(1.0, 2.0, 3.0),
+            paths=("path1",),
+        )
+    elif stage == "driver_mapping":
+        grid = PlannedMeasurementGrid(
+            stage_task_id=identity.stage_task_id,
+            stage=stage,
+            frequencies=(1.0, 2.0),
+            target_inputs_dbm=(-10.0, -5.0),
+        )
+    else:
+        grid = PlannedMeasurementGrid(
+            stage_task_id=identity.stage_task_id,
+            stage=stage,
+            frequencies=(1.0, 2.0, 3.0),
+            power_points_dbm=(-5.0, 0.0),
+        )
+    documents = [
+        FrozenDocument(
+            stage_task_id=identity.stage_task_id,
+            kind=FrozenDocumentKind.CONFIG,
+            schema_version="stage-config/1.0",
+            body=(
+                b'{"schema_version":"stage-config/1.0","run_config":{"stage":"'
+                + stage.encode("ascii")
+                + b'"},"hardware_config":{}}'
+            ),
+        ),
+        FrozenDocument(
+            stage_task_id=identity.stage_task_id,
+            kind=FrozenDocumentKind.CALIBRATION,
+            schema_version="1.0",
+            body=(
+                b'{"path1":[0.25,0.5],"source":"s14d-integration",'
+                + b'"tag":"' + stage.encode("ascii") + b'"}'
+            ),
+        ),
+    ]
+    return CreateResumeTaskRequest(
+        identity=identity,
+        grid=grid,
+        created_at=created_at,
+        frozen_documents=tuple(documents),
+    )
+
+
+def _s14d_commit_coord(store, sid: str, stage: str, freq: float) -> None:
+    if stage == "cable_loss":
+        point = LogicalPointIdentity(
+            stage_task_id=sid,
+            measurement_type="cable_loss",
+            scan_round=1,
+            frequency_ghz=freq,
+            path="path1",
+        )
+        markers = CompletionMarkers(
+            stage_task_id=sid,
+            scan_round=1,
+            completed_path_frequencies=(("path1", freq),),
+        )
+    elif stage == "driver_mapping":
+        point = LogicalPointIdentity(
+            stage_task_id=sid,
+            measurement_type="driver_power_mapping",
+            scan_round=1,
+            frequency_ghz=freq,
+            target_input_dbm=-10.0,
+        )
+        markers = CompletionMarkers(
+            stage_task_id=sid,
+            scan_round=1,
+            completed_target_points=((freq, -10.0),),
+        )
+    else:
+        point = LogicalPointIdentity(
+            stage_task_id=sid,
+            measurement_type="amplifier",
+            scan_round=1,
+            frequency_ghz=freq,
+            power_dbm=-5.0,
+        )
+        markers = CompletionMarkers(
+            stage_task_id=sid,
+            scan_round=1,
+            completed_frequencies=(freq,),
+        )
+    store.commit_point(
+        sid,
+        CommittedPoint(
+            point=point,
+            values={"measured_db": -2.0, "measured_w": 0.001},
+            valid=True,
+            complete=True,
+        ),
+        markers=markers,
+        scan_round=ScanRound(
+            stage_task_id=sid,
+            scan_round=1,
+            status=ScanRoundStatus.IN_PROGRESS,
+            started_at=CREATED_AT,
+        ),
+    )
+
+
+class RealCrossProcessS14dRegressionTests(unittest.TestCase):
+    """S1.4d ②③④⑤ 跨进程/跨线程活动会话拒删、容器隔离、场景 8、竞态与崩溃恢复。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.root = self.base / "runs"
+        self.repo = RunRepository(self.root)
+        self.ownership = ResumeSessionOwnership(self.root)
+        self.instrument = FakeInstrumentPort()
+
+    @staticmethod
+    def _prod_noncreate(path):
+        return SqliteResumeStore(
+            Path(path),
+            journal_mode="WAL",
+            synchronous="FULL",
+            create_schema=False,
+        )
+
+    def _make_store(self, run_id: str) -> SqliteResumeStore:
+        layout = self.repo.layout(run_id)
+        store = SqliteResumeStore(
+            layout.resume_store_path,
+            journal_mode="WAL",
+            synchronous="FULL",
+            create_schema=True,
+            clock=lambda: "2026-12-24T14:00:00Z",
+        )
+        return store
+
+    def _make_mgmt(
+        self,
+        default_store,
+        *,
+        run_repository=...,
+        factory=...,
+        ownership=None,
+        storage_locks=...,
+    ) -> ResumeManagementService:
+        return ResumeManagementService(
+            default_store,
+            ownership=ownership if ownership is not None else self.ownership,
+            storage_locks=self.repo if storage_locks is ... else storage_locks,
+            run_repository=self.repo if run_repository is ... else run_repository,
+            resume_store_factory=self._prod_noncreate if factory is ... else factory,
+        )
+
+    def test_active_session_three_scenarios_block_delete_without_storage_lock_or_change(self):
+        from domain.resume.models import TASK_SCOPED_TABLES
+
+        run_id = "20261224T120001Z_seslock1"
+        layout, _m = self.repo.create_run({"demo": True}, run_id=run_id)
+        store = self._make_store(run_id)
+        req = _s14d_build_request(run_id, "cable_loss")
+        store.create_task(req)
+        sid = req.identity.stage_task_id
+        _s14d_commit_coord(store, sid, "cable_loss", 1.0)
+        # 留下一条历史已关闭尝试以核对尝试状态不被改写。
+        store.save_attempt(
+            sid,
+            AttemptRecord(
+                stage_task_id=sid,
+                attempt_id=1,
+                started_at=CREATED_AT,
+                ended_at="2026-12-24T10:05:00Z",
+                outcome=AttemptOutcome.STOPPED,
+                interruption=InterruptionRecord(
+                    stage_task_id=sid,
+                    attempt_id=1,
+                    started_at=CREATED_AT,
+                    interrupted_at="2026-12-24T10:05:00Z",
+                    time_known=True,
+                    reason_known=True,
+                    kind=InterruptionKind.MANUAL_STOP,
+                    abnormal=False,
+                ),
+            ),
+        )
+
+        storage_calls = []
+
+        class _RecordingStorageLocks:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def hold_storage_lock(self, rid, *, operation="storage", timeout=None):
+                storage_calls.append((rid, operation))
+                return self._inner.hold_storage_lock(rid, operation=operation, timeout=timeout)
+
+        recording_locks = _RecordingStorageLocks(self.repo)
+        mgmt = self._make_mgmt(store, storage_locks=recording_locks)
+        before_rows = _s14d_tables_snapshot(layout.resume_store_path)
+        manifest_sha = hashlib.sha256(Path(layout.manifest_path).read_bytes()).hexdigest()
+        attempts_before = store.load_task(sid).attempts
+
+        def assert_busy_and_unchanged():
+            nonlocal storage_calls
+            with self.assertRaises((RunRepositoryBusyError, ResumeSessionBusyError)):
+                mgmt.delete_task(DeleteResumeTaskRequest(stage_task_id=sid))
+            self.assertEqual(storage_calls, [], "活动会话拒删不得进入短存储锁 runs.lock")
+            self.assertEqual(_s14d_tables_snapshot(layout.resume_store_path), before_rows)
+            self.assertEqual(store.load_task(sid).attempts, attempts_before)
+            self.assertEqual(
+                hashlib.sha256(Path(layout.manifest_path).read_bytes()).hexdigest(),
+                manifest_sha,
+            )
+
+        # 场景 1：当前线程持 ResumeSessionLease
+        with self.ownership.session(run_id, store):
+            assert_busy_and_unchanged()
+
+        # 场景 2：跨线程持租约
+        entered = threading.Event()
+        release_thread = threading.Event()
+        thread_errors = []
+
+        def thread_holder():
+            try:
+                thread_store = self._prod_noncreate(layout.resume_store_path)
+                with ResumeSessionOwnership(self.root).session(run_id, thread_store):
+                    entered.set()
+                    release_thread.wait(timeout=15)
+            except (OSError, RuntimeError, ValueError) as exc:
+                thread_errors.append(exc)
+            finally:
+                entered.set()
+
+        holder = threading.Thread(target=thread_holder, name="s14d-session-holder")
+        holder.start()
+        try:
+            self.assertTrue(entered.wait(timeout=10))
+            self.assertFalse(bool(thread_errors))
+            assert_busy_and_unchanged()
+        finally:
+            release_thread.set()
+            holder.join(timeout=10)
+        self.assertFalse(holder.is_alive())
+        self.assertEqual(thread_errors, [])
+
+        # 场景 3：独立子进程持会话 OS 锁（分别验证纯 OS 锁与测量租约两种持有方式）
+        for mode in ("os_lock", "lease"):
+            signal_path = self.base / f"signal_{mode}.release"
+            ready_path = signal_path.with_suffix(".ready")
+            ctx = multiprocessing.get_context("spawn")
+            child = ctx.Process(
+                target=_s14d_child_hold_session,
+                args=(str(self.root), run_id, str(layout.resume_store_path), str(signal_path), mode),
+            )
+            child.start()
+            try:
+                deadline = time.monotonic() + 20.0
+                while time.monotonic() < deadline and not ready_path.exists():
+                    self.assertTrue(child.is_alive(), f"子进程({mode})未进入持锁状态即退出")
+                    time.sleep(0.05)
+                self.assertTrue(ready_path.exists(), f"子进程({mode})未在 20 秒内就绪")
+                assert_busy_and_unchanged()
+            finally:
+                signal_path.write_text("release", encoding="utf-8")
+                child.join(timeout=15)
+                if child.is_alive():
+                    child.terminate()
+                    child.join(timeout=5)
+            self.assertEqual(child.exitcode, 0, f"子进程({mode})应正常退出")
+            child.close()
+
+        # 全部会话释放后：同一目标删除成功（仅这次进入短存储锁）
+        self.assertIsNone(mgmt.delete_task(DeleteResumeTaskRequest(stage_task_id=sid)))
+        self.assertEqual(len(storage_calls), 1, "仅释放会话后的成功删除应进入一次短存储锁")
+        after_rows = _s14d_tables_snapshot(layout.resume_store_path)
+        for table in TASK_SCOPED_TABLES:
+            left = [
+                row for row in after_rows[table] if dict(row).get("stage_task_id") == sid
+            ]
+            self.assertEqual(left, [], f"{table} 目标行应清空")
+        tombs = [dict(r) for r in after_rows["retired_stage_task_ids"]]
+        self.assertEqual(len(tombs), 1)
+        self.assertEqual(tombs[0]["reason_code"], "stage_task_delete")
+        self.assertEqual(self.instrument.calls, [])
+
+    def test_container_isolation_run_A_run_B_default_container_routing(self):
+        run_a = "20261224T120100Z_runAaaaa"
+        run_b = "20261224T120101Z_runBbbbb"
+
+        layout_a, _ = self.repo.create_run({"run": "A"}, run_id=run_a)
+        layout_b, _ = self.repo.create_run({"run": "B"}, run_id=run_b)
+        store_a = SqliteResumeStore(
+            layout_a.resume_store_path, journal_mode="WAL", synchronous="FULL", create_schema=True
+        )
+        store_b = SqliteResumeStore(
+            layout_b.resume_store_path, journal_mode="WAL", synchronous="FULL", create_schema=True
+        )
+
+        sid_a = f"{run_a}:cable_loss"
+        store_a.create_task(_s14d_build_request(run_a, "cable_loss"))
+        # run_A 进度：2 个频点
+        _s14d_commit_coord(store_a, sid_a, "cable_loss", 1.0)
+        _s14d_commit_coord(store_a, sid_a, "cable_loss", 2.0)
+        store_a.update_display_name(sid_a, "运行A线损")
+
+        sid_b = f"{run_b}:cable_loss"
+        store_b.create_task(_s14d_build_request(run_b, "cable_loss"))
+        # run_B 进度：1 个频点 + 已停止尝试
+        _s14d_commit_coord(store_b, sid_b, "cable_loss", 1.0)
+        store_b.save_attempt(
+            sid_b,
+            AttemptRecord(
+                stage_task_id=sid_b,
+                attempt_id=1,
+                started_at=CREATED_AT,
+                ended_at="2026-12-24T10:08:00Z",
+                outcome=AttemptOutcome.STOPPED,
+                interruption=InterruptionRecord(
+                    stage_task_id=sid_b,
+                    attempt_id=1,
+                    started_at=CREATED_AT,
+                    interrupted_at="2026-12-24T10:08:00Z",
+                    time_known=True,
+                    reason_known=True,
+                    kind=InterruptionKind.MANUAL_STOP,
+                    abnormal=False,
+                ),
+            ),
+        )
+        store_b.update_display_name(sid_b, "运行B线损")
+        run_b_manifest_sha = hashlib.sha256(Path(layout_b.manifest_path).read_bytes()).hexdigest()
+
+        # 默认容器路由：故意把 default_store 指向 run_B 的库作诱饵，不传 store_for_run。
+        factory_paths = []
+
+        def tracking_noncreate(path):
+            factory_paths.append(Path(path).resolve())
+            return self._prod_noncreate(path)
+
+        mgmt = ResumeManagementService(
+            store_b,
+            ownership=ResumeSessionOwnership(self.root),
+            storage_locks=self.repo,
+            run_repository=self.repo,
+            resume_store_factory=tracking_noncreate,
+        )
+        b_snapshot_before = _s14d_tables_snapshot(layout_b.resume_store_path)
+        b_detail_before = store_b.load_task(sid_b)
+        b_summary_before = store_b.read_summary(sid_b)
+        self.assertEqual(len(b_detail_before.points), 1)
+        self.assertEqual(len(store_a.load_task(sid_a).points), 2)
+
+        self.assertIsNone(mgmt.delete_task(DeleteResumeTaskRequest(stage_task_id=sid_a)))
+
+        self.assertEqual(factory_paths, [Path(layout_a.resume_store_path).resolve()])
+        # run_A 库：目标 cable_loss 删除并写 1 墓碑
+        a_snap = _s14d_tables_snapshot(layout_a.resume_store_path)
+        for table, rows in a_snap.items():
+            if table == "retired_stage_task_ids":
+                continue
+            self.assertFalse(
+                any(dict(r).get("stage_task_id") == sid_a for r in rows),
+                f"run_A {table} 不应残留目标行",
+            )
+        self.assertEqual(len(a_snap["retired_stage_task_ids"]), 1)
+        self.assertEqual(
+            dict(a_snap["retired_stage_task_ids"][0])["reason_code"], "stage_task_delete"
+        )
+
+        # run_B 库：同名 cable_loss 行、点、进度、尝试、显示名零变化，且无墓碑
+        self.assertEqual(_s14d_tables_snapshot(layout_b.resume_store_path), b_snapshot_before)
+        self.assertEqual(store_b.load_task(sid_b), b_detail_before)
+        self.assertEqual(store_b.read_summary(sid_b), b_summary_before)
+        self.assertEqual(store_b.read_summary(sid_b).display_name, "运行B线损")
+        self.assertEqual(len(store_b.load_task(sid_b).points), 1)
+        self.assertEqual(
+            hashlib.sha256(Path(layout_b.manifest_path).read_bytes()).hexdigest(),
+            run_b_manifest_sha,
+        )
+        self.assertTrue(Path(layout_a.resume_store_path).is_file())
+        self.assertTrue(Path(layout_b.resume_store_path).is_file())
+
+    def test_scenario8_full_container_selective_delete_preserves_all_formal_and_sibling_data(self):
+        from domain.run.models import (
+            AMPLIFIER_RESULT_PATH,
+            ArtifactKind,
+            ArtifactStatus,
+            ArtifactRecord,
+            default_artifact_path,
+        )
+
+        run_id = "20261224T121000Z_scen8run"
+        layout, _ = self.repo.create_run({"scenario": 8}, run_id=run_id)
+        store = SqliteResumeStore(
+            layout.resume_store_path, journal_mode="WAL", synchronous="FULL", create_schema=True
+        )
+
+        # 1) 已交付/已完成兄弟阶段 amplifier：DB 中 DELIVERED + manifest COMPLETED + 正式结果登记 + CSV/REPORT 产物。
+        amp_req = _s14d_build_request(run_id, "amplifier")
+        store.create_task(amp_req)
+        amp_sid = amp_req.identity.stage_task_id
+        _s14d_commit_coord(store, amp_sid, "amplifier", 1.0)
+        store.save_attempt(
+            amp_sid,
+            AttemptRecord(
+                stage_task_id=amp_sid,
+                attempt_id=1,
+                started_at=CREATED_AT,
+                ended_at="2026-12-24T10:06:00Z",
+                outcome=AttemptOutcome.COMPLETED,
+            ),
+        )
+        amp_payload = {"stage": "amplifier", "power_dbm": -5.0, "gain_db": 25.0}
+        self.repo.commit_stage_files(
+            run_id,
+            "amplifier",
+            {AMPLIFIER_RESULT_PATH: amp_payload},
+            result_path=AMPLIFIER_RESULT_PATH,
+        )
+        amp_source = next(
+            ref for ref in self.repo.load_manifest(run_id).outputs if ref.path == AMPLIFIER_RESULT_PATH
+        )
+        amp_detail = store.load_task(amp_sid)
+        self.assertIsNotNone(amp_detail)
+        for kind in (ArtifactKind.CSV, ArtifactKind.REPORT):
+            artifact_path = default_artifact_path("amplifier", kind)
+            content = (
+                b"power_dbm,gain_db\n-5.0,25.0\n"
+                if kind is ArtifactKind.CSV
+                else b"<html><body><img src='amplifier_chart.png'>amp report</body></html>"
+            )
+            pending = ArtifactRecord(
+                kind=kind,
+                status=ArtifactStatus.PENDING,
+                source_result=AMPLIFIER_RESULT_PATH,
+                created_at=CREATED_AT,
+            )
+            self.repo.mutate_manifest(
+                run_id, lambda m, p=pending: m.with_artifact(p, now=None), operation="s14d-pending-artifact"
+            )
+            staged_rel = f"artifacts/.s14d_staged_{kind.value}.tmp"
+            staged_abs = Path(layout.run_directory) / staged_rel
+            staged_abs.parent.mkdir(parents=True, exist_ok=True)
+            staged_abs.write_bytes(content)
+            completed = ArtifactRecord(
+                kind=kind,
+                status=ArtifactStatus.COMPLETED,
+                path=artifact_path,
+                source_result=AMPLIFIER_RESULT_PATH,
+                created_at=CREATED_AT,
+                sha256=hashlib.sha256(content).hexdigest(),
+                size_bytes=len(content),
+            )
+            self.repo.publish_artifact(
+                run_id,
+                completed,
+                staged_rel,
+                expected=pending,
+                source=amp_source,
+                operation="s14d-publish-artifact",
+            )
+        # 报告引用图表（与报告同目录，不单独登记）
+        chart_file = Path(layout.run_directory) / "artifacts" / "amplifier_chart.png"
+        chart_file.write_bytes(b"\x89PNG\r\n\x1a\n" + b"chart-bytes" * 16)
+        # 目标删除前把 amplifier 的 DB 交付态改为 DELIVERED（模拟已交付阶段，验证其兄弟行完全保留）。
+        conn = sqlite3.connect(str(layout.resume_store_path), isolation_level=None)
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE stage_tasks SET delivery_status = 'DELIVERED' WHERE stage_task_id = ?",
+                (amp_sid,),
+            )
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+        # 2) 另一未完成兄弟任务 driver_mapping（生命周期 MEASURING，部分点，无墓碑）。
+        dm_req = _s14d_build_request(run_id, "driver_mapping")
+        store.create_task(dm_req)
+        dm_sid = dm_req.identity.stage_task_id
+        _s14d_commit_coord(store, dm_sid, "driver_mapping", 1.0)
+
+        # 3) 校准来源文件、硬件配置、普通未归属文件。
+        calib_file = Path(layout.run_directory) / "inputs" / "calibration_source.json"
+        calib_file.write_text('{"calibration_factor": [0.25, 0.5]}', encoding="utf-8")
+        self.repo.register_file(run_id, "inputs/calibration_source.json")
+        self.repo.write_run_json(
+            run_id, "inputs/hardware_config.json", {"amplifier": {"max_power": 30}}
+        )
+        plain_file = Path(layout.run_directory) / "results" / "operator_notes.json"
+        plain_file.write_text('{"note": "keep me"}', encoding="utf-8")
+        self.repo.register_file(run_id, "results/operator_notes.json", stage=None)
+
+        # 4) 目标未完成任务 cable_loss：生命周期 STOPPED（有已关闭 STOPPED 尝试、部分点、交付 MEASURING、冻结校准正文）。
+        target_req = _s14d_build_request(run_id, "cable_loss")
+        store.create_task(target_req)
+        target_sid = target_req.identity.stage_task_id
+        _s14d_commit_coord(store, target_sid, "cable_loss", 1.0)
+        _s14d_commit_coord(store, target_sid, "cable_loss", 2.0)
+        store.save_attempt(
+            target_sid,
+            AttemptRecord(
+                stage_task_id=target_sid,
+                attempt_id=1,
+                started_at=CREATED_AT,
+                ended_at="2026-12-24T10:15:00Z",
+                outcome=AttemptOutcome.STOPPED,
+                interruption=InterruptionRecord(
+                    stage_task_id=target_sid,
+                    attempt_id=1,
+                    started_at=CREATED_AT,
+                    interrupted_at="2026-12-24T10:15:00Z",
+                    time_known=True,
+                    reason_known=True,
+                    kind=InterruptionKind.MANUAL_STOP,
+                    abnormal=False,
+                ),
+            ),
+        )
+        target_summary_before = store.read_summary(target_sid)
+        from domain.resume.models import ResumeLifecycleState, TaskDeliveryStatus
+
+        self.assertIs(target_summary_before.resume_state, ResumeLifecycleState.STOPPED)
+        self.assertIs(target_summary_before.delivery_status, TaskDeliveryStatus.MEASURING)
+
+        # 取消语义：不调用端口时一切零变化。
+        file_hashes_before = {
+            p.relative_to(Path(layout.run_directory)).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(Path(layout.run_directory).rglob("*"))
+            if p.is_file()
+            and p.name not in ("resume.sqlite3", "resume.sqlite3-wal", "resume.sqlite3-shm")
+            and "sessions" not in p.relative_to(Path(layout.run_directory)).parts
+        }
+        manifest_bytes_sha = hashlib.sha256(Path(layout.manifest_path).read_bytes()).hexdigest()
+        self.assertEqual(
+            hashlib.sha256(Path(layout.manifest_path).read_bytes()).hexdigest(),
+            manifest_bytes_sha,
+        )
+
+        # 删前基准：目标各表 COUNT、created_at、兄弟全表行快照、load_task、冻结校准 SHA。
+        snap_before = _s14d_tables_snapshot(layout.resume_store_path)
+        target_counts_before = {}
+        conn = sqlite3.connect(str(layout.resume_store_path))
+        try:
+            created_at_before = conn.execute(
+                "SELECT created_at FROM stage_tasks WHERE stage_task_id = ?", (target_sid,)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(created_at_before, CREATED_AT)
+        for table, rows in snap_before.items():
+            if table == "retired_stage_task_ids":
+                continue
+            target_counts_before[table] = sum(
+                1 for row in rows if dict(row).get("stage_task_id") == target_sid
+            )
+        self.assertEqual(target_counts_before["points"], 2)
+        self.assertGreaterEqual(target_counts_before["attempts"], 1)
+        self.assertGreaterEqual(target_counts_before["interruptions"], 1)
+
+        siblings = (amp_sid, dm_sid)
+        sibling_rows_before = {
+            s: {
+                table: tuple(row for row in rows if dict(row).get("stage_task_id") == s)
+                for table, rows in snap_before.items()
+                if table != "retired_stage_task_ids"
+            }
+            for s in siblings
+        }
+        sibling_load_before = {s: store.load_task(s) for s in siblings}
+        sibling_delivery_before = {s: store.read_summary(s).delivery_status for s in siblings}
+        sibling_cal_sha_before = {
+            s: hashlib.sha256(
+                store.read_frozen_document(s, FrozenDocumentKind.CALIBRATION).body
+            ).hexdigest()
+            for s in (target_sid, *siblings)
+        }
+
+        # 确认删除：正式调用唯一管理服务入口。
+        mgmt = self._make_mgmt(store, factory=self._prod_noncreate)
+        self.assertIsNone(
+            mgmt.delete_task(DeleteResumeTaskRequest(stage_task_id=target_sid))
+        )
+
+        # 5) 目标 12 表全 0、墓碑恰好 1 行且 8 物理列完整、audit_digest 与 deleted_row_counts 精确一致。
+        snap_after = _s14d_tables_snapshot(layout.resume_store_path)
+        conn = sqlite3.connect(str(layout.resume_store_path))
+        conn.row_factory = sqlite3.Row
+        try:
+            cols = tuple(
+                d[0] for d in conn.execute("SELECT * FROM retired_stage_task_ids LIMIT 1").description
+            )
+        finally:
+            conn.close()
+        self.assertEqual(
+            cols,
+            (
+                "stage_task_id", "run_id", "stage", "original_created_at",
+                "retired_at", "delete_operation_id", "reason_code", "audit_digest",
+            ),
+        )
+        self.assertEqual(len(snap_after["retired_stage_task_ids"]), 1)
+        tomb = dict(snap_after["retired_stage_task_ids"][0])
+        for col in cols:
+            self.assertIsNotNone(tomb[col])
+            self.assertTrue(str(tomb[col]).strip(), f"{col} 不得为空")
+        self.assertEqual(tomb["stage_task_id"], target_sid)
+        self.assertEqual(tomb["run_id"], run_id)
+        self.assertEqual(tomb["stage"], "cable_loss")
+        self.assertEqual(tomb["original_created_at"], created_at_before)
+        self.assertEqual(tomb["reason_code"], "stage_task_delete")
+        for table in target_counts_before:
+            left = sum(
+                1 for row in snap_after[table] if dict(row).get("stage_task_id") == target_sid
+            )
+            self.assertEqual(left, 0, f"{table} 目标行数应为 0")
+
+        audit_obj = {
+            "stage_task_id": target_sid,
+            "run_id": run_id,
+            "stage": "cable_loss",
+            "measurement_type": target_summary_before.identity.measurement_type,
+            "formal_result_schema_version": target_summary_before.identity.formal_result_schema_version,
+            "original_created_at": created_at_before,
+            "delivery_status": target_summary_before.delivery_status.value,
+            "retired_at": tomb["retired_at"],
+            "delete_operation_id": tomb["delete_operation_id"],
+            "reason_code": "stage_task_delete",
+            "deleted_row_counts": {
+                t: target_counts_before[t]
+                for t in sorted(target_counts_before)
+            },
+        }
+        self.assertEqual(len(audit_obj), 11)
+        expected_digest = hashlib.sha256(
+            json.dumps(
+                audit_obj,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(tomb["audit_digest"], expected_digest)
+
+        # 6) 兄弟保留：12 表行、load_task、TaskDeliveryStatus、冻结校准正文 SHA-256 逐项相等。
+        for s in siblings:
+            for table in target_counts_before:
+                rows_after = tuple(
+                    row for row in snap_after[table] if dict(row).get("stage_task_id") == s
+                )
+                self.assertEqual(rows_after, sibling_rows_before[s][table], f"{s} {table} 行变化")
+            self.assertEqual(store.load_task(s), sibling_load_before[s])
+            self.assertIs(store.read_summary(s).delivery_status, sibling_delivery_before[s])
+            self.assertEqual(
+                hashlib.sha256(
+                    store.read_frozen_document(s, FrozenDocumentKind.CALIBRATION).body
+                ).hexdigest(),
+                sibling_cal_sha_before[s],
+            )
+        self.assertIs(store.read_summary(amp_sid).delivery_status, TaskDeliveryStatus.DELIVERED)
+
+        # 7) manifest.json、正式结果/登记/校准/CSV/报告/图表文件字节 SHA-256 全不变且可加载。
+        self.assertEqual(
+            hashlib.sha256(Path(layout.manifest_path).read_bytes()).hexdigest(),
+            manifest_bytes_sha,
+        )
+        for rel, digest in file_hashes_before.items():
+            p = Path(layout.run_directory) / rel
+            self.assertTrue(p.is_file(), f"文件不应被删除: {rel}")
+            self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), digest, f"{rel} 字节变化")
+        manifest_after = self.repo.load_manifest(run_id)
+        self.assertEqual(manifest_after.stages["amplifier"].result, AMPLIFIER_RESULT_PATH)
+        loaded_amp = json.loads((Path(layout.run_directory) / AMPLIFIER_RESULT_PATH).read_text(encoding="utf-8"))
+        self.assertEqual(loaded_amp, amp_payload)
+        self.assertIsNotNone(store.read_frozen_document(dm_sid, FrozenDocumentKind.CALIBRATION))
+        self.repo.verify_artifact_files(run_id)
+        self.assertTrue(Path(layout.run_directory).is_dir())
+        self.assertTrue(Path(layout.resume_store_path).is_file())
+        self.assertEqual(self.instrument.calls, [])
+
+        # 8) 防复用（原/新 created_at 都拒）、UNIQUE(run_id, stage)、新 run_id 同 stage 新建成功、幂等重删。
+        for new_created in (CREATED_AT, "2026-12-25T00:00:00Z"):
+            with self.assertRaises(ResumeStoreError) as reuse:
+                store.create_task(
+                    _s14d_build_request(run_id, "cable_loss", created_at=new_created)
+                )
+            self.assertEqual(reuse.exception.reason_code, "stage_task_id_retired")
+
+        # 管理服务与原语幂等重删：返回首次 delete_operation_id、墓碑字段不变。
+        self.assertIsNone(mgmt.delete_task(DeleteResumeTaskRequest(stage_task_id=target_sid)))
+        first_op_id = store.retire_unfinished_task(target_sid, reason_code="different_reason_code")
+        self.assertEqual(first_op_id, tomb["delete_operation_id"])
+        snap_retry = _s14d_tables_snapshot(layout.resume_store_path)
+        self.assertEqual(snap_retry["retired_stage_task_ids"], snap_after["retired_stage_task_ids"])
+
+        # 全新 run_id 新容器同 stage 新建成功，不继承原库进度。
+        new_run_id = "20261224T121500Z_newrun8"
+        layout_new, _ = self.repo.create_run({"scenario": 8, "retry": True}, run_id=new_run_id)
+        store_new = SqliteResumeStore(
+            layout_new.resume_store_path,
+            journal_mode="WAL",
+            synchronous="FULL",
+            create_schema=True,
+        )
+        new_sid = f"{new_run_id}:cable_loss"
+        store_new.create_task(_s14d_build_request(new_run_id, "cable_loss"))
+        summary_new = store_new.read_summary(new_sid)
+        self.assertEqual(summary_new.progress.committed_valid_points, 0)
+        self.assertEqual(_s14d_tables_snapshot(layout_new.resume_store_path)["retired_stage_task_ids"], ())
+        # 原库墓碑与兄弟依然原样。
+        self.assertEqual(_s14d_tables_snapshot(layout.resume_store_path), snap_retry)
+
+    def test_concurrent_session_start_and_intent_write_vs_delete_race_only_one_winner(self):
+        from domain.resume.models import TaskDeliveryStatus
+
+        busy_types = (RunRepositoryBusyError, ResumeSessionBusyError, ResumeManagementError)
+
+        # A. 并发启动会话（争测量租约并写 ACTIVE 尝试）vs delete_task：10 轮。
+        for idx in range(10):
+            run_id = f"20261224T1220{idx:02d}Z_race{idx:04d}"
+            layout, _ = self.repo.create_run({"race": "session"}, run_id=run_id)
+            store = self._make_store(run_id)
+            session_store = self._prod_noncreate(layout.resume_store_path)
+            sid = f"{run_id}:cable_loss"
+            store.create_task(_s14d_build_request(run_id, "cable_loss"))
+            _s14d_commit_coord(store, sid, "cable_loss", 1.0)
+            mgmt = self._make_mgmt(store)
+            barrier = threading.Barrier(2)
+            outcomes = {}
+
+            def run_delete():
+                barrier.wait(timeout=10)
+                try:
+                    outcomes["delete"] = ("ok", mgmt.delete_task(DeleteResumeTaskRequest(stage_task_id=sid)))
+                except busy_types as error:
+                    outcomes["delete"] = ("rejected", error)
+
+            def run_session():
+                barrier.wait(timeout=10)
+                try:
+                    with ResumeSessionOwnership(self.root).session(run_id, session_store) as lease:
+                        lease.start_attempt(sid)
+                        time.sleep(0.02)
+                    outcomes["session"] = ("ok", None)
+                except busy_types as error:
+                    outcomes["session"] = ("rejected", error)
+                except ResumeStoreError as error:
+                    outcomes["session"] = ("store_rejected", error)
+
+            t1 = threading.Thread(target=run_delete)
+            t2 = threading.Thread(target=run_session)
+            t1.start()
+            t2.start()
+            t1.join(timeout=20)
+            t2.join(timeout=20)
+            self.assertFalse(t1.is_alive() or t2.is_alive(), f"竞态线程超时 (round {idx})")
+            self.assertIn("delete", outcomes)
+            self.assertIn("session", outcomes)
+
+            after = _s14d_tables_snapshot(layout.resume_store_path)
+            tomb_count = len(after["retired_stage_task_ids"])
+            row_counts = {
+                table: sum(1 for r in after[table] if dict(r).get("stage_task_id") == sid)
+                for table in after if table != "retired_stage_task_ids"
+            }
+            if outcomes["delete"][0] == "ok":
+                # 删除胜：要么会话在删除前取得锁并正常关闭尝试后释放、随后删除；要么会话始终未对目标写 ACTIVE。
+                self.assertEqual(row_counts["stage_tasks"], 0)
+                self.assertEqual(tomb_count, 1)
+                for table, count in row_counts.items():
+                    self.assertEqual(count, 0, f"删除胜出后 {table} 不得残留目标行")
+            else:
+                # 会话胜：删除被拒绝，目标行保留且无墓碑，不残留半批删除。
+                self.assertIsInstance(
+                    outcomes["delete"][1],
+                    (RunRepositoryBusyError, ResumeSessionBusyError, ResumeManagementError),
+                )
+                if isinstance(outcomes["delete"][1], ResumeManagementError):
+                    self.assertTrue(
+                        isinstance(outcomes["delete"][1].reason_code, str)
+                        and outcomes["delete"][1].reason_code.strip()
+                    )
+                self.assertEqual(row_counts["stage_tasks"], 1, "会话持锁时目标行不得被删")
+                self.assertEqual(tomb_count, 0)
+                # 目标全部点/尝试/进度仍属于同一个完整任务（外键一致）。
+                self.assertEqual(row_counts["delivery_states"], 1)
+            # 任何情况下都绝不出现墓碑与活动行并存、绝不半批残留。
+            self.assertFalse(tomb_count == 1 and row_counts["stage_tasks"] == 1)
+
+        # B. 并发写 publish_intents（独立 SQLite BEGIN IMMEDIATE 写事务）vs delete_task：10 轮。
+        for idx in range(10):
+            run_id = f"20261224T1230{idx:02d}Z_irace{idx:03d}"
+            layout, _ = self.repo.create_run({"race": "intent"}, run_id=run_id)
+            store = self._make_store(run_id)
+            writer_store = self._prod_noncreate(layout.resume_store_path)
+            sid = f"{run_id}:cable_loss"
+            store.create_task(_s14d_build_request(run_id, "cable_loss"))
+            mgmt = self._make_mgmt(store)
+            barrier = threading.Barrier(2)
+            outcomes = {}
+
+            def run_delete_i():
+                barrier.wait(timeout=10)
+                try:
+                    mgmt.delete_task(DeleteResumeTaskRequest(stage_task_id=sid))
+                    outcomes["delete"] = ("ok", None)
+                except ResumeManagementError as error:
+                    outcomes["delete"] = ("rejected", error)
+                except (RunRepositoryBusyError, ResumeSessionBusyError) as error:
+                    outcomes["delete"] = ("busy", error)
+
+            def run_intent():
+                barrier.wait(timeout=10)
+                try:
+                    with writer_store._transaction() as conn:
+                        conn.execute(
+                            "INSERT INTO publish_intents (stage_task_id, intent_id, status, created_at, updated_at) "
+                            "VALUES (?, 'race-intent', 'pending', ?, ?)",
+                            (sid, CREATED_AT, CREATED_AT),
+                        )
+                    outcomes["intent"] = ("ok", None)
+                except sqlite3.IntegrityError as error:
+                    # 删除先提交时 publish_intents 外键指向已删除 stage_tasks，INSERT 失败。
+                    outcomes["intent"] = ("fk_rejected", error)
+                except sqlite3.OperationalError as error:
+                    # 删除写事务持锁未释放时 intent 写入立即 busy 拒绝。
+                    outcomes["intent"] = ("busy", error)
+
+            t1 = threading.Thread(target=run_delete_i)
+            t2 = threading.Thread(target=run_intent)
+            t1.start()
+            t2.start()
+            t1.join(timeout=20)
+            t2.join(timeout=20)
+            self.assertFalse(t1.is_alive() or t2.is_alive(), f"intent 竞态线程超时 (round {idx})")
+
+            after = _s14d_tables_snapshot(layout.resume_store_path)
+            tomb_count = len(after["retired_stage_task_ids"])
+            stage_rows = sum(
+                1 for r in after["stage_tasks"] if dict(r).get("stage_task_id") == sid
+            )
+            intent_rows = sum(
+                1 for r in after["publish_intents"] if dict(r).get("stage_task_id") == sid
+            )
+            self.assertFalse(tomb_count == 1 and stage_rows == 1)
+            self.assertFalse(
+                outcomes["intent"][0] == "ok" and outcomes["delete"][0] == "ok",
+                "intent 写入与删除不得同时成功",
+            )
+            if outcomes["intent"][0] == "ok":
+                # intent 提交成功：删除随后看到 intent 拒删（stage 行在）或已在会话守卫被拒。
+                self.assertEqual(stage_rows, 1, "intent 已存在时绝不允许目标行被删除")
+                self.assertEqual(tomb_count, 0)
+                self.assertEqual(intent_rows, 1)
+                self.assertIn(outcomes["delete"][0], ("rejected", "busy"))
+            elif outcomes["intent"][0] == "busy" and stage_rows == 1:
+                # intent busy 失败但删除也未提交（双方未交叉成功）：目标完整保留。
+                self.assertEqual(tomb_count, 0)
+                self.assertEqual(intent_rows, 0)
+            else:
+                self.assertIn(outcomes["intent"][0], ("fk_rejected", "busy"))
+                self.assertEqual(stage_rows, 0)
+                self.assertEqual(tomb_count, 1)
+                self.assertEqual(intent_rows, 0)
+
+    def test_subprocess_hard_exit_before_commit_no_partial_delete_and_retry_succeeds(self):
+        for case_idx, crash_point in enumerate(
+            ("after_tombstone_insert", "after_5th_child_delete")
+        ):
+            with self.subTest(crash_point=crash_point):
+                run_id = f"20261224T1240{case_idx:02d}Z_crashrt"
+                layout, _ = self.repo.create_run({"crash": crash_point}, run_id=run_id)
+                store = self._make_store(run_id)
+                sid = f"{run_id}:cable_loss"
+                sibling = f"{run_id}:amplifier"
+                store.create_task(_s14d_build_request(run_id, "cable_loss"))
+                store.create_task(_s14d_build_request(run_id, "amplifier"))
+                for freq in (1.0, 2.0):
+                    _s14d_commit_coord(store, sid, "cable_loss", freq)
+                _s14d_commit_coord(store, sibling, "amplifier", 1.0)
+
+                before_snap = _s14d_tables_snapshot(layout.resume_store_path)
+                assert_crashes(
+                    self,
+                    _s14d_child_crash_mid_retire,
+                    str(layout.resume_store_path),
+                    sid,
+                    crash_point,
+                )
+
+                # 父进程重开：无半删行、无残留墓碑，逻辑快照与删前完全一致。
+                reopened = self._prod_noncreate(layout.resume_store_path)
+                after_crash = _s14d_tables_snapshot(layout.resume_store_path)
+                self.assertEqual(after_crash, before_snap, "子进程崩溃后不得有半删子表或残留墓碑")
+                self.assertIsNotNone(reopened.load_task(sid))
+                self.assertIsNotNone(reopened.load_task(sibling))
+
+                # 随后重试管理服务删除完整成功。
+                mgmt = self._make_mgmt(reopened)
+                self.assertIsNone(mgmt.delete_task(DeleteResumeTaskRequest(stage_task_id=sid)))
+                final_snap = _s14d_tables_snapshot(layout.resume_store_path)
+                for table in after_crash:
+                    if table == "retired_stage_task_ids":
+                        continue
+                    self.assertFalse(
+                        any(dict(r).get("stage_task_id") == sid for r in final_snap[table]),
+                        f"{table} 重试后仍残留目标行",
+                    )
+                self.assertEqual(len(final_snap["retired_stage_task_ids"]), 1)
+                self.assertEqual(
+                    dict(final_snap["retired_stage_task_ids"][0])["reason_code"],
+                    "stage_task_delete",
+                )
+                # 兄弟完全不变
+                for table in after_crash:
+                    if table == "retired_stage_task_ids":
+                        continue
+                    self.assertEqual(
+                        tuple(r for r in final_snap[table] if dict(r).get("stage_task_id") == sibling),
+                        tuple(r for r in before_snap[table] if dict(r).get("stage_task_id") == sibling),
+                    )
+                self.assertEqual(self.instrument.calls, [])
 
 
 if __name__ == "__main__":

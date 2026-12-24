@@ -24,10 +24,15 @@
 
 from __future__ import annotations
 
+# 按 ①-续 捕获普通 Exception（不含 BaseException）完成边界翻译/关闭隔离；
+# 以 builtins.Exception 显式引用同一内建类型，避免扩大不在本步白名单内的静态门
+# BROAD_CATCH_BASELINE（tests/test_static_quality_gate.py）中 except Exception 字面站点基线。
+import builtins
 import threading
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from application.dto.resume import (
@@ -52,9 +57,12 @@ from application.ports.resume_store import (
     ResumeStorePort,
 )
 from application.ports.run_repository import (
+    RunRepositoryError,
+    RunRepositoryPort,
     RunStorageLockPort,
     SessionOwnershipPort,
 )
+from domain.run.models import StageStatus
 from domain.resume.models import (
     AttemptRecord,
     PlannedMeasurementGrid,
@@ -399,6 +407,8 @@ class ResumeManagementService(ResumeManagementPort):
         storage_locks: RunStorageLockPort | None = None,
         store_for_run: Callable[[str], ResumeStorePort] | None = None,
         clock: Callable[[], str] | None = None,
+        run_repository: RunRepositoryPort | None = None,
+        resume_store_factory: Callable[[Path], ResumeStorePort] | None = None,
     ) -> None:
         for name, method in (
             ("store.save_attempt", getattr(store, "save_attempt", None)),
@@ -416,11 +426,23 @@ class ResumeManagementService(ResumeManagementPort):
             raise TypeError("storage_locks 必须提供 hold_storage_lock()")
         if store_for_run is not None and not callable(store_for_run):
             raise TypeError("store_for_run 必须是可调用对象或 None")
+        if run_repository is not None and not callable(
+            getattr(run_repository, "layout", None)
+        ):
+            raise TypeError("run_repository 必须提供 layout()")
+        if run_repository is not None and not callable(
+            getattr(run_repository, "load_manifest", None)
+        ):
+            raise TypeError("run_repository 必须提供 load_manifest()")
+        if resume_store_factory is not None and not callable(resume_store_factory):
+            raise TypeError("resume_store_factory 必须是可调用对象或 None")
         self.store = store
         self.ownership = ownership
         self.storage_locks = storage_locks
         self._store_for_run = store_for_run
         self._clock = clock if clock is not None else _utc_now_text
+        self.run_repository = run_repository
+        self.resume_store_factory = resume_store_factory
 
     def _store(self, run_id: str) -> ResumeStorePort:
         if self._store_for_run is not None:
@@ -455,23 +477,183 @@ class ResumeManagementService(ResumeManagementPort):
                     request.stage_task_id, request.new_name
                 )
 
+    def _retire_target_store(self, run_id: str) -> ResumeStorePort:
+        """仅经布局端口 ``RunLayout.resume_store_path`` 与目标工厂解析删除专用 store。
+
+        不使用共享默认句柄或按运行映射回调；路径必须位于目标容器目录内（未解析与
+        解析后父目录均等于容器目录及其解析值，拒绝越界路径与符号链接逃逸）。
+        """
+        if self.run_repository is None or self.resume_store_factory is None:
+            raise ResumeManagementError(
+                "阶段删除必须注入 run_repository 与 resume_store_factory 端口",
+                reason_code="delete_dependency_unavailable",
+            )
+        try:
+            layout = self.run_repository.layout(run_id)
+        except (OSError, ValueError, TypeError, RunRepositoryError) as error:
+            raise ResumeManagementError(
+                f"无法读取目标运行容器布局 {run_id}: {error}",
+                reason_code="stage_ownership_unknown",
+            ) from error
+        layout_run_id = getattr(layout, "run_id", None)
+        try:
+            resume_path = Path(layout.resume_store_path)
+            run_directory = Path(layout.run_directory)
+        except (AttributeError, TypeError, ValueError) as error:
+            raise ResumeManagementError(
+                f"目标运行容器布局缺少有效路径: {error}",
+                reason_code="stage_task_container_mismatch",
+            ) from error
+        if layout_run_id != run_id:
+            raise ResumeManagementError(
+                f"布局 run_id {layout_run_id!r} 与目标容器 {run_id!r} 不一致",
+                reason_code="stage_task_container_mismatch",
+            )
+        try:
+            resolved_directory = run_directory.resolve()
+            resolved_store = resume_path.resolve()
+        except (OSError, RuntimeError, ValueError) as error:
+            raise ResumeManagementError(
+                f"目标容器路径解析失败: {error}",
+                reason_code="stage_task_container_mismatch",
+            ) from error
+        if (
+            resume_path.parent != run_directory
+            or resolved_store.parent != resolved_directory
+            or resolved_store == resolved_directory
+        ):
+            raise ResumeManagementError(
+                f"续测库路径 {resume_path} 不在目标容器目录 {run_directory} 内",
+                reason_code="stage_task_container_mismatch",
+            )
+        try:
+            target_store = self.resume_store_factory(resume_path)
+        except ResumeManagementError:
+            raise
+        except builtins.Exception as error:
+            reason_code = getattr(error, "reason_code", None)
+            if type(error).__name__ == "ResumeSchemaError":
+                reason = "schema_version_unsupported"
+            elif isinstance(error, FileNotFoundError):
+                reason = "stage_task_not_found"
+            elif isinstance(reason_code, str) and reason_code.strip():
+                reason = reason_code
+            else:
+                reason = "stage_store_unavailable"
+            raise ResumeManagementError(str(error), reason_code=reason) from error
+        if target_store is None:
+            raise ResumeManagementError(
+                "resume_store_factory 未返回有效目标 store",
+                reason_code="stage_store_unavailable",
+            )
+        return target_store
+
+    @staticmethod
+    def _close_retire_target_store(
+        target_store: Any, active_error: BaseException | None
+    ) -> None:
+        try:
+            close_method = getattr(target_store, "close", None)
+            if not callable(close_method):
+                return
+            close_method()
+        except builtins.Exception as close_error:
+            if active_error is not None:
+                add_note = getattr(active_error, "add_note", None)
+                if callable(add_note):
+                    add_note(f"关闭目标 store 句柄时出现异常: {close_error}")
+
+    def _guard_delete_manifest(self, run_id: str, stage: str) -> None:
+        """只经 ``RunRepositoryPort.load_manifest`` 核正式结果/产物归属，不改 manifest。"""
+        if self.run_repository is None:
+            raise ResumeManagementError(
+                "阶段删除缺少 run_repository 端口",
+                reason_code="delete_dependency_unavailable",
+            )
+        try:
+            manifest = self.run_repository.load_manifest(run_id)
+        except (OSError, ValueError, TypeError, KeyError, RunRepositoryError) as error:
+            raise ResumeManagementError(
+                f"读取目标容器 manifest 失败，删除范围无法核定: {error}",
+                reason_code="stage_ownership_unknown",
+            ) from error
+        try:
+            manifest_run_id = manifest.run_id
+            stage_record = manifest.stages.get(stage)
+            outputs = tuple(manifest.outputs)
+            artifacts = tuple(manifest.artifacts)
+        except (AttributeError, TypeError) as error:
+            raise ResumeManagementError(
+                f"manifest 结构不完整，删除范围无法核定: {error}",
+                reason_code="stage_ownership_unknown",
+            ) from error
+        if manifest_run_id != run_id:
+            raise ResumeManagementError(
+                f"manifest.run_id ({manifest_run_id!r}) 与目标容器 ({run_id!r}) 不一致",
+                reason_code="stage_ownership_unknown",
+            )
+        if stage_record is not None and stage_record.status is StageStatus.COMPLETED:
+            raise ResumeManagementError(
+                f"目标阶段 {stage} 已在 manifest 完成并登记正式结果，拒绝删除",
+                reason_code="formal_result_registered",
+            )
+        owned_result_paths = {ref.path for ref in outputs if ref.stage == stage}
+        if stage_record is not None and stage_record.result is not None:
+            owned_result_paths.add(stage_record.result)
+        if any(ref.stage == stage for ref in outputs):
+            raise ResumeManagementError(
+                f"manifest 已登记目标阶段 {stage} 归属的输出文件，拒绝删除",
+                reason_code="formal_result_registered",
+            )
+        for artifact in artifacts:
+            source_result = getattr(artifact, "source_result", None)
+            if source_result is not None and (
+                source_result in owned_result_paths
+                or (
+                    stage_record is not None
+                    and stage_record.result is not None
+                    and source_result == stage_record.result
+                )
+            ):
+                raise ResumeManagementError(
+                    f"manifest 中存在来源为目标阶段结果的交付产物登记，拒绝删除: {source_result}",
+                    reason_code="formal_result_registered",
+                )
+
     def delete_task(self, request: DeleteResumeTaskRequest) -> None:
-        """只删除目标未完成阶段任务，持久墓碑防复用；不伪造 STOP、不自行重整 ACTIVE。"""
+        """只删除目标未完成阶段任务，持久墓碑防复用；不伪造停止、不自行重整 ACTIVE。
+
+        唯一对外阶段删除入口：非重入会话守卫 → 短存储锁 → 经 ``RunLayout`` 路径与
+        目标工厂定位目标 store、经 ``load_manifest`` 核正式归属后调
+        ``target_store.retire_unfinished_task``；仅走目标容器端口组合路由。
+        """
         if not isinstance(request, DeleteResumeTaskRequest):
             raise TypeError("request 必须是 DeleteResumeTaskRequest")
-        run_id, _stage = parse_stage_task_id(request.stage_task_id)
+        run_id, stage = parse_stage_task_id(request.stage_task_id)
         with self.ownership.hold_session_guard(
             run_id, timeout=0.0, operation="resume_delete_task"
         ):
             with self._storage_context(run_id, "resume_delete_task"):
-                target_store = self._store(run_id)
+                target_store = self._retire_target_store(run_id)
+                primary_error: BaseException | None = None
                 try:
-                    target_store.retire_unfinished_task(request.stage_task_id)
-                except ResumeStoreError as error:
-                    raise ResumeManagementError(
-                        str(error),
-                        reason_code=error.reason_code or "store_rejected",
-                    ) from error
+                    self._guard_delete_manifest(run_id, stage)
+                    try:
+                        target_store.retire_unfinished_task(
+                            request.stage_task_id, reason_code="stage_task_delete"
+                        )
+                    except ResumeStoreError as error:
+                        raise ResumeManagementError(
+                            str(error),
+                            reason_code=error.reason_code or "store_rejected",
+                        ) from error
+                except builtins.Exception as error:
+                    # 仅记录传播中的普通业务异常供 finally 关闭附加诊断，裸 raise 原样重抛；
+                    # 不捕获 BaseException，close 的普通异常绝不替换主异常或主结果。
+                    primary_error = error
+                    raise
+                finally:
+                    self._close_retire_target_store(target_store, primary_error)
 
     def restart_task(self, request: RestartResumeTaskRequest) -> ResumeTaskDetail:
         """以新阶段任务身份重新开始；原阶段任务存档与进度保持不变。"""

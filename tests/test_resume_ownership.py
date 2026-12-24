@@ -684,6 +684,37 @@ class FakeStorageLocks:
         return _lock()
 
 
+class FakeManagementRunRepository:
+    """S1.4d 阶段删除目标容器路由的内存 ``RunRepositoryPort`` 最小夹具。"""
+
+    def __init__(self) -> None:
+        self.layouts: dict[str, object] = {}
+        self.manifests: dict[str, object] = {}
+        self.layout_calls: list[str] = []
+        self.manifest_calls: list[str] = []
+
+    def layout(self, run_id: str):
+        self.layout_calls.append(run_id)
+        if run_id in self.layouts:
+            return self.layouts[run_id]
+        run_dir = Path("memory-runs") / run_id
+        return SimpleNamespace(
+            run_id=run_id,
+            run_directory=run_dir,
+            config_path=run_dir / "config.json",
+            resume_store_path=run_dir / "resume.sqlite3",
+        )
+
+    def load_manifest(self, run_id: str):
+        self.manifest_calls.append(run_id)
+        if run_id in self.manifests:
+            value = self.manifests[run_id]
+            return value(run_id) if callable(value) else value
+        from domain.run.models import default_manifest
+
+        return default_manifest(run_id, created_at=CREATED_AT)
+
+
 class SessionLockUnitTests(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory()
@@ -1048,10 +1079,13 @@ class ManagementServiceUnitTests(unittest.TestCase):
         self.ownership = FakeOwnership()
         self.storage_locks = FakeStorageLocks(self.ownership)
         self.instrument = FakeInstrumentRecorder()
+        self.run_repository = FakeManagementRunRepository()
         self.management = ResumeManagementService(
             self.store,
             ownership=self.ownership,
             storage_locks=self.storage_locks,
+            run_repository=self.run_repository,
+            resume_store_factory=lambda p: self.store,
         )
         self.discovery = ResumeDiscoveryService(self.store)
 
@@ -1292,6 +1326,10 @@ class RealOwnershipBoundaryTests(unittest.TestCase):
             self.store,
             ownership=self.ownership,
             storage_locks=self.repo,
+            run_repository=self.repo,
+            resume_store_factory=lambda p: SqliteResumeStore(
+                Path(p), journal_mode="WAL", synchronous="FULL", create_schema=False
+            ),
         )
 
     def _history_service(self, *, with_ownership: bool) -> RunHistoryService:
@@ -2132,6 +2170,13 @@ class ResumeInActiveLeaseTests(unittest.TestCase):
                                     ResumeManagementService(
                                         store,
                                         ownership=ResumeSessionOwnership(sub_root),
+                                        storage_locks=sub_repo,
+                                        run_repository=sub_repo,
+                                        resume_store_factory=lambda p: SqliteResumeStore(
+                                            Path(p),
+                                            journal_mode="WAL",
+                                            create_schema=False,
+                                        ),
                                     ).delete_task(DeleteResumeTaskRequest(stage_task_id=sid))
                                     racer_unexpected.append(
                                         AssertionError("并发 delete_task 在租约期间竟然成功")
@@ -2473,6 +2518,1575 @@ class ResumeDiscoveryAndRenameS14cUnitTests(unittest.TestCase):
         self.assertEqual(ok.display_name, "释放后命名")
         self.assertIsNone(store.read_summary(amp_sid).display_name)
         self.assertEqual(inst.calls, [])
+
+
+class ResumeManagementDeleteTaskS14dTests(unittest.TestCase):
+    """S1.4d ①②④⑥ `ResumeManagementService.delete_task` 完整守卫矩阵、路由隔离与 AST/探针边界。"""
+
+    def setUp(self):
+        import ast  # noqa: F401
+        import sqlite3  # noqa: F401
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.runs_root = self.base / "runs"
+        self.repo = RunRepository(self.runs_root)
+        self.ownership = ResumeSessionOwnership(self.runs_root)
+        self.instrument = FakeInstrumentRecorder()
+
+    def _create_named_container(self, run_id, stage="cable_loss", *, db_clock=CREATED_AT):
+        layout, _manifest = self.repo.create_run(
+            {"demo": True, "label": run_id}, run_id=run_id
+        )
+        store = SqliteResumeStore(
+            layout.resume_store_path,
+            journal_mode="WAL",
+            synchronous="FULL",
+            clock=lambda: db_clock,
+        )
+        sid = _create_task_with_clock(store, run_id, stage, db_clock)
+        _commit_point(store, sid, 1.0)
+        return run_id, layout, store, sid
+
+    @staticmethod
+    def _prod_factory(path):
+        return SqliteResumeStore(
+            Path(path),
+            journal_mode="WAL",
+            synchronous="FULL",
+            create_schema=False,
+        )
+
+    def _management(self, default_store=None, *, run_repository=..., factory=..., ownership=None, storage_locks=...):
+        if default_store is None:
+            default_store = InMemoryResumeStore()
+        return ResumeManagementService(
+            default_store,
+            ownership=ownership if ownership is not None else self.ownership,
+            storage_locks=(self.repo if storage_locks is ... else storage_locks),
+            run_repository=(self.repo if run_repository is ... else run_repository),
+            resume_store_factory=(self._prod_factory if factory is ... else factory),
+        )
+
+    @staticmethod
+    def _req(sid):
+        return DeleteResumeTaskRequest(stage_task_id=sid)
+
+    def _container_non_sqlite_files(self, layout):
+        run_dir = Path(layout.run_directory)
+        files = {}
+        for path in sorted(run_dir.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(run_dir).as_posix()
+            if rel in ("resume.sqlite3", "resume.sqlite3-wal", "resume.sqlite3-shm", "resume.sqlite3-journal"):
+                continue
+            files[rel] = path.read_bytes()
+        # .run-control 下 sessions/*.lock 属于协调锁文件，单独排除时另行断言增量。
+        return files
+
+    def _control_events_and_claims(self, run_id):
+        identity = run_lock_identity(self.runs_root, run_id)
+        ctrl = identity.control_directory
+        events = []
+        if ctrl.exists():
+            for p in sorted(ctrl.rglob("*.json")):
+                events.append((p.relative_to(ctrl).as_posix(), p.read_bytes()))
+        claim_dir = ctrl / "claims"
+        claims = sorted(p.name for p in claim_dir.iterdir()) if claim_dir.exists() else []
+        return events, claims
+
+    def _assert_scene_unchanged(self, run_id, layout, before_manifest_sha, before_db_rows, before_files, before_ctrl):
+        from domain.resume.models import TASK_SCOPED_TABLES
+
+        manifest_path = Path(layout.manifest_path)
+        after_manifest_sha = _sha256(manifest_path) if manifest_path.is_file() else None
+        self.assertEqual(
+            after_manifest_sha, before_manifest_sha, "manifest.json SHA-256 不得改变"
+        )
+        self.assertEqual(
+            _s14d_db_logical_rows(layout.resume_store_path),
+            before_db_rows,
+            "SQLite 12 表/墓碑/resume_meta 逻辑快照不得改变",
+        )
+        self.assertEqual(
+            self._container_non_sqlite_files(layout),
+            before_files,
+            "容器目录内非 SQLite 文件清单与字节 SHA-256 不得改变",
+        )
+        after_ctrl = self._control_events_and_claims(run_id)
+        self.assertEqual(after_ctrl, before_ctrl, ".run-control 事件/认领不得新增或改写")
+        self.assertEqual(self.instrument.calls, [])
+
+    def _capture_scene(self, run_id, layout):
+        manifest_path = Path(layout.manifest_path)
+        return (
+            _sha256(manifest_path) if manifest_path.is_file() else None,
+            _s14d_db_logical_rows(layout.resume_store_path),
+            self._container_non_sqlite_files(layout),
+            self._control_events_and_claims(run_id),
+        )
+
+    def test_delivery_status_matrix_rejected_at_service_level_with_zero_change(self):
+        # 每个交付态都覆盖 4 种未完成生命周期，PENDING_PUBLISH 额外覆盖 MEASUREMENT_COMPLETE 在 DB MEASURING 时被先拒。
+        combos = []
+        for delivery in (
+            TaskDeliveryStatus.PENDING_PUBLISH,
+            TaskDeliveryStatus.PENDING_DELIVERY,
+            TaskDeliveryStatus.DELIVERY_FAILED,
+            TaskDeliveryStatus.REPAIRING,
+            TaskDeliveryStatus.DELIVERED,
+        ):
+            for lc in ("MEASURING", "STOPPED", "INTERRUPTED", "PROTECTION_BLOCKED"):
+                combos.append((delivery, lc))
+
+        mgmt = self._management(InMemoryResumeStore())
+        for idx, (delivery, lc) in enumerate(combos):
+            with self.subTest(delivery=delivery.value, lifecycle=lc):
+                run_id, layout, store, sid = self._create_named_container(
+                    f"20261224T092{idx:03d}Z_mat{idx}"
+                )
+                sibling = _create_task_with_clock(store, run_id, "amplifier", CREATED_AT)
+                _commit_point(store, sibling, 1.0)
+                if lc == "STOPPED":
+                    _seed_stopped_or_interrupted(store, sid, stopped=True)
+                elif lc == "INTERRUPTED":
+                    _seed_stopped_or_interrupted(store, sid, stopped=False)
+                elif lc == "PROTECTION_BLOCKED":
+                    from domain.resume.models import ProtectionRecord
+
+                    store.save_protection(
+                        sid,
+                        ProtectionRecord(
+                            stage_task_id=sid,
+                            triggered=True,
+                            active=True,
+                            operator_cleared=False,
+                            trigger_reason="保护测试",
+                            triggered_round=1,
+                            triggered_point=_s14d_cable_point(sid, 1.0),
+                        ),
+                    )
+                import sqlite3
+
+                reason_field = (
+                    "交付异常说明"
+                    if delivery in (TaskDeliveryStatus.DELIVERY_FAILED, TaskDeliveryStatus.REPAIRING)
+                    else None
+                )
+                conn = sqlite3.connect(str(layout.resume_store_path), isolation_level=None)
+                try:
+                    conn.execute("PRAGMA foreign_keys = ON")
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(
+                        "UPDATE stage_tasks SET delivery_status = ?, delivery_reason = ? WHERE stage_task_id = ?",
+                        (delivery.value, reason_field, sid),
+                    )
+                    conn.execute("COMMIT")
+                finally:
+                    conn.close()
+
+                summary = store.read_summary(sid)
+                self.assertIs(summary.delivery_status, delivery)
+                self.assertIs(summary.resume_state, ResumeLifecycleState[lc])
+                scene = self._capture_scene(run_id, layout)
+                with self.assertRaises(ResumeManagementError) as caught:
+                    mgmt.delete_task(self._req(sid))
+                self.assertEqual(caught.exception.reason_code, "delivery_state_not_measuring")
+                self.assertTrue(caught.exception.reason_code)
+                self._assert_scene_unchanged(run_id, layout, *scene)
+                self.assertEqual(store.read_summary(sid).resume_state, ResumeLifecycleState[lc])
+
+    def test_persisted_complete_and_completed_attempt_rejected_even_delivery_measuring(self):
+        from application.dto.resume import CommittedPoint
+
+        mgmt = self._management()
+        # A. 无尝试但持久测量完成事实为真（完整提交 2 频点 × path1 且完成标记齐全）。
+        run_id, layout, store, sid = self._create_named_container("20261224T093000Z_compA")
+        import sqlite3 as _sq
+
+        for freq in (1.0, 2.0):
+            store.commit_point(
+                sid,
+                CommittedPoint(
+                    point=_s14d_cable_point(sid, freq),
+                    values={"reading_db": -2.0},
+                    valid=True,
+                    complete=True,
+                ),
+                markers=CompletionMarkers(
+                    stage_task_id=sid,
+                    scan_round=1,
+                    completed_paths=("path1",),
+                    completed_path_frequencies=(("path1", 1.0), ("path1", 2.0)),
+                ),
+                scan_round=ScanRound(
+                    stage_task_id=sid,
+                    scan_round=1,
+                    status=ScanRoundStatus.COMPLETED,
+                    started_at=CREATED_AT,
+                    ended_at="2026-12-24T08:10:00Z",
+                ),
+            )
+        raw_conn = _sq.connect(str(layout.resume_store_path))
+        raw_conn.row_factory = _sq.Row
+        try:
+            self.assertTrue(store._persisted_measurement_complete(raw_conn, sid))
+        finally:
+            raw_conn.close()
+        summary = store.read_summary(sid)
+        self.assertIs(summary.delivery_status, TaskDeliveryStatus.MEASURING)
+        self.assertIs(summary.resume_state, ResumeLifecycleState.MEASURING)
+        scene = self._capture_scene(run_id, layout)
+        with self.assertRaises(ResumeManagementError) as c1:
+            mgmt.delete_task(self._req(sid))
+        self.assertEqual(c1.exception.reason_code, "measurement_already_complete")
+        self._assert_scene_unchanged(run_id, layout, *scene)
+
+        # B. 最新尝试 outcome='completed'，delivery 仍 MEASURING。
+        run2, layout2, store2, sid2 = self._create_named_container("20261224T093001Z_compB")
+        store2.save_attempt(
+            sid2,
+            AttemptRecord(
+                stage_task_id=sid2,
+                attempt_id=1,
+                started_at=CREATED_AT,
+                ended_at="2026-12-24T09:35:00Z",
+                outcome=AttemptOutcome.COMPLETED,
+            ),
+        )
+        self.assertIs(store2.read_summary(sid2).delivery_status, TaskDeliveryStatus.MEASURING)
+        self.assertIs(store2.read_summary(sid2).resume_state, ResumeLifecycleState.MEASUREMENT_COMPLETE)
+        scene2 = self._capture_scene(run2, layout2)
+        with self.assertRaises(ResumeManagementError) as c2:
+            mgmt.delete_task(self._req(sid2))
+        self.assertEqual(c2.exception.reason_code, "measurement_already_complete")
+        self._assert_scene_unchanged(run2, layout2, *scene2)
+
+        # C. 最新尝试为 STOPPED 但持久完成事实仍为真（生命周期 MEASURING/非测量完成亦不可绕）。
+        # 构造持久点完成但无 completed 尝试且由保护触发令生命周期非 MEASUREMENT_COMPLETE 的独立冲突探针：
+        # 使用 patch.object(store 工厂内实例, _persisted_measurement_complete) 验证独立检查。
+        run3, layout3, store3, sid3 = self._create_named_container("20261224T093002Z_compC")
+
+        def factory_with_persisted(path):
+            target = self._prod_factory(path)
+            orig_persist = target._persisted_measurement_complete
+            target._persisted_measurement_complete = lambda conn, tid: True if tid == sid3 else orig_persist(conn, tid)
+            return target
+
+        mgmt_c = self._management(factory=factory_with_persisted)
+        scene3 = self._capture_scene(run3, layout3)
+        with self.assertRaises(ResumeManagementError) as c3:
+            mgmt_c.delete_task(self._req(sid3))
+        self.assertEqual(c3.exception.reason_code, "measurement_already_complete")
+        self._assert_scene_unchanged(run3, layout3, *scene3)
+        self.assertEqual(store3.read_summary(sid3).identity.stage_task_id, sid3)
+
+    def test_publish_intents_pending_and_unresolved_rejected_at_service(self):
+        import sqlite3
+
+        mgmt = self._management()
+        for idx, (status, extra) in enumerate(
+            [
+                ("pending", (None, None, None)),
+                ("unresolved", ("delivery_state_conflict", "S4.1 扫描", "S4.2")),
+            ]
+        ):
+            with self.subTest(status=status):
+                run_id, layout, store, sid = self._create_named_container(
+                    f"20261224T093100Z_int{idx}"
+                )
+                conn = sqlite3.connect(str(layout.resume_store_path), isolation_level=None)
+                try:
+                    conn.execute("PRAGMA foreign_keys = ON")
+                    conn.execute(
+                        "INSERT INTO publish_intents (stage_task_id, intent_id, status, reason, detection_entry, handling_step, created_at, updated_at) "
+                        "VALUES (?, 'pi-1', ?, ?, ?, ?, ?, ?)",
+                        (sid, status, *extra, CREATED_AT, CREATED_AT),
+                    )
+                finally:
+                    conn.close()
+                scene = self._capture_scene(run_id, layout)
+                with self.assertRaises(ResumeManagementError) as caught:
+                    mgmt.delete_task(self._req(sid))
+                self.assertEqual(caught.exception.reason_code, "publish_intent_exists")
+                self.assertTrue(caught.exception.reason_code)
+                self._assert_scene_unchanged(run_id, layout, *scene)
+
+    def test_active_attempt_not_rewritten_then_independent_lease_reconciles_then_delete_succeeds(self):
+        run_id, layout, store, sid = self._create_named_container("20261224T093200Z_act01")
+        _seed_active(store, sid)
+        mgmt = self._management(InMemoryResumeStore())
+        before_attempts = store.load_task(sid).attempts
+        scene = self._capture_scene(run_id, layout)
+        with self.assertRaises(ResumeManagementError) as caught:
+            mgmt.delete_task(self._req(sid))
+        self.assertEqual(caught.exception.reason_code, "active_attempt_unresolved")
+        self.assertTrue(caught.exception.reason_code)
+        self._assert_scene_unchanged(run_id, layout, *scene)
+        after_attempts = store.load_task(sid).attempts
+        self.assertEqual(after_attempts, before_attempts)
+        self.assertIs(after_attempts[0].outcome, AttemptOutcome.ACTIVE)
+        self.assertIsNone(after_attempts[0].ended_at)
+
+        # 另起合法持有者租约由凭证独立重整 ACTIVE -> INTERRUPTED，退出释放会话锁后再删成功。
+        with self.ownership.session(run_id, store) as lease:
+            self.assertEqual(len(lease.reconciled_attempts), 1)
+            self.assertIs(lease.reconciled_attempts[0].outcome, AttemptOutcome.INTERRUPTED)
+        self.assertIs(
+            store.load_task(sid).attempts[0].outcome, AttemptOutcome.INTERRUPTED
+        )
+        self.assertEqual(_row_count_for_sid(layout, "stage_tasks", sid), 1)
+        self.assertIsNone(mgmt.delete_task(self._req(sid)))
+        self.assertEqual(_row_count_for_sid(layout, "stage_tasks", sid), 0)
+        self.assertEqual(_tombstone_count_for_sid(layout, sid), 1)
+        self.assertFalse(_row_exists(store, sid))
+        import sqlite3
+
+        conn = sqlite3.connect(str(layout.resume_store_path))
+        try:
+            self.assertIsNone(
+                conn.execute("SELECT 1 FROM stage_tasks WHERE stage_task_id = ?", (sid,)).fetchone()
+            )
+            tomb = conn.execute(
+                "SELECT reason_code, original_created_at FROM retired_stage_task_ids WHERE stage_task_id = ?",
+                (sid,),
+            ).fetchone()
+            self.assertIsNotNone(tomb)
+            self.assertEqual(tomb[0], "stage_task_delete")
+            self.assertEqual(tomb[1], CREATED_AT)
+        finally:
+            conn.close()
+
+    def test_manifest_formal_result_and_artifact_registration_guards(self):
+        import json
+
+        from domain.run.models import (
+            ArtifactKind,
+            ArtifactStatus,
+            ArtifactRecord,
+            FileReference,
+        )
+
+        mgmt = self._management()
+
+        # 1) register_file(..., stage=stage) 在 results/ 下登记输出引用（阶段未 COMPLETED）。
+        run1, layout1, store1, sid1 = self._create_named_container("20261224T093300Z_reg1")
+        result_rel = "results/cable_loss_partial_manual.json"
+        self.repo.write_run_json(run1, result_rel, {"partial": True})
+        ref = self.repo.register_file(run1, result_rel, stage="cable_loss")
+        self.assertEqual(ref.stage, "cable_loss")
+        self.assertEqual(self.repo.load_manifest(run1).stages["cable_loss"].status.value, "pending")
+        scene1 = self._capture_scene(run1, layout1)
+        with self.assertRaises(ResumeManagementError) as e1:
+            mgmt.delete_task(self._req(sid1))
+        self.assertEqual(e1.exception.reason_code, "formal_result_registered")
+        self._assert_scene_unchanged(run1, layout1, *scene1)
+
+        # 2) commit_stage_files 完成 amplifier 阶段 → stage_record COMPLETED + result 已登记。
+        run2, layout2, store2, sid2_amp = self._create_named_container(
+            "20261224T093301Z_reg2", stage="amplifier"
+        )
+        self.repo.commit_stage_files(
+            run2,
+            "amplifier",
+            {"results/amplifier_measurement.json": {"ok": True}},
+            result_path="results/amplifier_measurement.json",
+        )
+        manifest2 = self.repo.load_manifest(run2)
+        self.assertEqual(manifest2.stages["amplifier"].status.value, "completed")
+        scene2 = self._capture_scene(run2, layout2)
+        with self.assertRaises(ResumeManagementError) as e2:
+            mgmt.delete_task(self._req(sid2_amp))
+        self.assertEqual(e2.exception.reason_code, "formal_result_registered")
+        self._assert_scene_unchanged(run2, layout2, *scene2)
+
+        # 3) ArtifactRecord.source_result 指向上述目标结果路径（DB 仍 MEASURING 冲突夹具）。
+        # 若 DB 阶段已完成则由原语 measurement/delivery 守卫也会拒，这里要求命中 manifest 正式归属守卫：
+        # 使用真实 load_manifest 读取后替换 artifacts 元组的端口包装器注入（不改 manifest.json 磁盘文件）。
+        run3, layout3, store3, sid3 = self._create_named_container("20261224T093302Z_reg3")
+        result_rel3 = "results/driver_mapping_manual.json"
+        self.repo.write_run_json(run3, result_rel3, {"loss": -1.0})
+        self.repo.register_file(run3, result_rel3, stage="cable_loss")
+        art_rec = ArtifactRecord(
+            kind=ArtifactKind.CSV,
+            status=ArtifactStatus.COMPLETED,
+            path="artifacts/cable_loss/data.csv",
+            source_result=result_rel3,
+            created_at=CREATED_AT,
+            sha256="a" * 64,
+            size_bytes=10,
+        )
+        real_load = self.repo.load_manifest
+
+        class _ArtifactManifestRepo:
+            def layout(self, rid):
+                return real_repo.layout(rid)
+
+            def load_manifest(self, rid):
+                m = real_load(rid)
+                from dataclasses import replace as _replace
+
+                return _replace(m, artifacts=(*m.artifacts, art_rec))
+
+        real_repo = self.repo
+        mgmt_art = self._management(run_repository=_ArtifactManifestRepo())
+        scene3 = self._capture_scene(run3, layout3)
+        with self.assertRaises(ResumeManagementError) as e3:
+            mgmt_art.delete_task(self._req(sid3))
+        self.assertEqual(e3.exception.reason_code, "formal_result_registered")
+        self._assert_scene_unchanged(run3, layout3, *scene3)
+
+        # 3b) source_result 精确指向 manifest 中 ref.stage==stage 的 owned_result_paths（无 stage 引用时不命中普通文件）。
+        # 3c) 独立命中 source_result in owned_result_paths 分支：构造端口返回的 stage_record.result
+        # 非空但 status 非 COMPLETED 的归属不一致 manifest（不经 ref.stage / COMPLETED 前置分支），
+        # 并用 store spy 证明 guard 在调用 retire_unfinished_task 前即拦截。
+        run4, layout4, store4, sid4 = self._create_named_container("20261224T093303Z_reg4")
+        target_result = "results/cable_loss_conflict.json"
+        fake_manifest = SimpleNamespace(
+            run_id=run4,
+            stages={
+                "cable_loss": SimpleNamespace(
+                    status=__import__("domain.run.models", fromlist=["StageStatus"]).StageStatus.RUNNING,
+                    result=target_result,
+                )
+            },
+            outputs=(),
+            artifacts=(
+                SimpleNamespace(source_result=target_result),
+            ),
+        )
+        real_layout = self.repo.layout
+
+        class _ConflictManifestRepo:
+            def layout(self, rid):
+                return real_layout(rid)
+
+            def load_manifest(self, rid):
+                return fake_manifest
+
+        target4 = self._prod_factory(layout4.resume_store_path)
+        store4_spy_retire = patch.object(
+            target4, "retire_unfinished_task", wraps=target4.retire_unfinished_task
+        )
+        mgmt_conf = self._management(
+            run_repository=_ConflictManifestRepo(),
+            factory=lambda p: target4,
+        )
+        scene4 = self._capture_scene(run4, layout4)
+        with store4_spy_retire as retire_spy:
+            with self.assertRaises(ResumeManagementError) as e4:
+                mgmt_conf.delete_task(self._req(sid4))
+            self.assertEqual(e4.exception.reason_code, "formal_result_registered")
+            self.assertEqual(retire_spy.call_count, 0)
+        self._assert_scene_unchanged(run4, layout4, *scene4)
+        self.assertEqual(store4.read_summary(sid4).identity.stage_task_id, sid4)
+
+    def test_ordinary_file_with_none_stage_does_not_block_positive_delete(self):
+        run_id, layout, store, sid = self._create_named_container("20261224T093400Z_plain")
+        self.repo.write_run_json(run_id, "results/notes.json", {"hello": "world"})
+        self.repo.register_file(run_id, "results/notes.json", stage=None)
+        # 同时放入 artifact/CSV/报告文件与校准源文件。
+        csv_path = Path(layout.run_directory) / "artifacts" / "report.csv"
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        csv_path.write_bytes(b"a,b\n1,2\n")
+        report_path = Path(layout.run_directory) / "artifacts" / "report.html"
+        report_path.write_bytes(b"<html>report</html>")
+        calib_path = Path(layout.run_directory) / "inputs" / "cable_cal_source.json"
+        calib_path.write_text('{"cal": 1}', encoding="utf-8")
+
+        manifest_sha = _sha256(Path(layout.manifest_path))
+        file_hashes_before = {
+            str(p): _sha256(p) for p in (csv_path, report_path, calib_path)
+        }
+        sibling = _create_task_with_clock(store, run_id, "amplifier", CREATED_AT)
+        _commit_point(store, sibling, 1.0)
+        sibling_snapshot = store.load_task(sibling)
+        sibling_cal_sha = _sha256_from_doc(store.read_frozen_document(sibling, FrozenDocumentKind.CONFIG))
+
+        mgmt = self._management(InMemoryResumeStore())
+        self.assertIsNone(mgmt.delete_task(self._req(sid)))
+        self.assertEqual(_sha256(Path(layout.manifest_path)), manifest_sha)
+        for name, digest in file_hashes_before.items():
+            self.assertEqual(_sha256(Path(name)), digest)
+        self.assertTrue(Path(layout.run_directory).is_dir())
+        self.assertTrue(Path(layout.resume_store_path).is_file())
+        self.assertEqual(store.load_task(sibling), sibling_snapshot)
+        self.assertIs(
+            store.read_summary(sibling).delivery_status, TaskDeliveryStatus.MEASURING
+        )
+        self.assertEqual(
+            _sha256_from_doc(store.read_frozen_document(sibling, FrozenDocumentKind.CONFIG)),
+            sibling_cal_sha,
+        )
+
+    def test_ownership_unknown_manifest_mismatch_missing_corrupt_layout_escape(self):
+        mgmt = self._management()
+
+        # manifest.run_id 不符
+        run1, layout1, store1, sid1 = self._create_named_container("20261224T093500Z_mis1")
+        bad_layout = SimpleNamespace(
+            run_id=run1,
+            run_directory=Path(layout1.run_directory),
+            config_path=Path(layout1.config_path),
+            resume_store_path=Path(layout1.resume_store_path),
+        )
+
+        class _MismatchRepo:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def layout(self, rid):
+                return self.inner.layout(rid)
+
+            def load_manifest(self, rid):
+                from dataclasses import replace as _replace
+
+                return _replace(self.inner.load_manifest(rid), run_id="20261224T099999Z_wrongid")
+
+        scene1 = self._capture_scene(run1, layout1)
+        with self.assertRaises(ResumeManagementError) as e1:
+            self._management(run_repository=_MismatchRepo(self.repo)).delete_task(self._req(sid1))
+        self.assertEqual(e1.exception.reason_code, "stage_ownership_unknown")
+        self._assert_scene_unchanged(run1, layout1, *scene1)
+
+        # manifest 缺失/不可解析 → stage_ownership_unknown 且现场不变（先移走 manifest 再恢复比较场景）
+        manifest_path = Path(layout1.manifest_path)
+        original_bytes = manifest_path.read_bytes()
+        try:
+            manifest_path.unlink()
+            before_missing = self._capture_scene(run1, layout1)
+            with self.assertRaises(ResumeManagementError) as e_missing:
+                mgmt.delete_task(self._req(sid1))
+            self.assertEqual(e_missing.exception.reason_code, "stage_ownership_unknown")
+            self._assert_scene_unchanged(run1, layout1, *before_missing)
+
+            manifest_path.write_bytes(b"{not-valid-json")
+            before_corrupt = self._capture_scene(run1, layout1)
+            with self.assertRaises(ResumeManagementError) as e_corrupt:
+                mgmt.delete_task(self._req(sid1))
+            self.assertEqual(e_corrupt.exception.reason_code, "stage_ownership_unknown")
+            self._assert_scene_unchanged(run1, layout1, *before_corrupt)
+        finally:
+            manifest_path.write_bytes(original_bytes)
+        self.assertIsNotNone(store1.read_summary(sid1))
+
+        # layout.resume_store_path 越界 / 软链逃逸 / layout.run_id 不符 → stage_task_container_mismatch
+        outside_db = self.base / "outside.sqlite3"
+        outside_db.write_bytes(Path(layout1.resume_store_path).read_bytes())
+        outside_before = outside_db.read_bytes()
+        for label, override in (
+            ("outside_dir", Path(layout1.run_directory).parent / "escape.sqlite3"),
+            ("sub_directory", Path(layout1.run_directory) / "sub" / "resume.sqlite3"),
+            ("external_abs", outside_db),
+        ):
+            with self.subTest(label=label):
+                fake_layout = SimpleNamespace(
+                    run_id=run1,
+                    run_directory=Path(layout1.run_directory),
+                    config_path=Path(layout1.config_path),
+                    resume_store_path=override,
+                )
+
+                class _LayoutRepo:
+                    def layout(self, rid):
+                        return fake_layout
+
+                    def load_manifest(self, rid):
+                        return self_repo.load_manifest(rid)
+
+                self_repo = self.repo
+                scene = self._capture_scene(run1, layout1)
+                with self.assertRaises(ResumeManagementError) as esc:
+                    self._management(run_repository=_LayoutRepo()).delete_task(self._req(sid1))
+                self.assertEqual(esc.exception.reason_code, "stage_task_container_mismatch")
+                self._assert_scene_unchanged(run1, layout1, *scene)
+                if override != outside_db:
+                    self.assertFalse(override.exists(), f"越界路径不得被创建: {override}")
+
+        self.assertEqual(outside_db.read_bytes(), outside_before)
+
+        # 符号链接逃逸（平台支持时验证；不支持时用符号链接文件路径直接作为 resume_store_path 亦已覆盖解析后越界）。
+        link_run, link_layout, _s4, sid_link = self._create_named_container("20261224T093501Z_link")
+        ext_target = self.base / "external_link_target.sqlite3"
+        ext_target.write_bytes(Path(link_layout.resume_store_path).read_bytes())
+        ext_before = ext_target.read_bytes()
+        link_path = Path(link_layout.resume_store_path)
+        link_created = False
+        try:
+            link_path.unlink()
+            link_path.symlink_to(ext_target)
+            link_created = True
+        except OSError:
+            # 若无法建立符号链接则恢复目标文件，保持后续断言一致执行。
+            link_path.write_bytes(ext_before)
+        if link_created:
+            manifest_sha_link = _sha256(Path(link_layout.manifest_path))
+            files_before_link = self._container_non_sqlite_files(link_layout)
+            ctrl_before_link = self._control_events_and_claims(link_run)
+            with self.assertRaises(ResumeManagementError) as l_err:
+                mgmt.delete_task(self._req(sid_link))
+            self.assertEqual(l_err.exception.reason_code, "stage_task_container_mismatch")
+            self.assertEqual(ext_target.read_bytes(), ext_before)
+            self.assertEqual(_sha256(Path(link_layout.manifest_path)), manifest_sha_link)
+            self.assertEqual(self._container_non_sqlite_files(link_layout), files_before_link)
+            self.assertEqual(self._control_events_and_claims(link_run), ctrl_before_link)
+        else:
+            # 使用虚拟路径名通过 symlink 指向外部目录内文件的方式不可用时，再测一个目录符号链接形式：
+            # 用 resume_path.parent != run_directory 拒绝 `sub/..` 规范化边界（解析后相等但未解析不等）。
+            dotdot_layout = SimpleNamespace(
+                run_id=link_run,
+                run_directory=Path(link_layout.run_directory),
+                config_path=Path(link_layout.config_path),
+                resume_store_path=Path(link_layout.run_directory) / "sub" / ".." / "resume.sqlite3",
+            )
+
+            class _DotDotRepo:
+                def layout(self, rid):
+                    return dotdot_layout
+
+                def load_manifest(self, rid):
+                    return real_repo.load_manifest(rid)
+
+            real_repo = self.repo
+            with self.assertRaises(ResumeManagementError) as dd_err:
+                self._management(run_repository=_DotDotRepo()).delete_task(self._req(sid_link))
+            self.assertEqual(dd_err.exception.reason_code, "stage_task_container_mismatch")
+
+        # layout.run_id 不符
+        bad_id_layout = SimpleNamespace(
+            run_id="20261224T099999Z_other",
+            run_directory=Path(link_layout.run_directory),
+            config_path=Path(link_layout.config_path),
+            resume_store_path=Path(link_layout.run_directory) / "resume.sqlite3",
+        )
+        class _BadIdRepo:
+            def layout(self, rid):
+                return bad_id_layout
+
+            def load_manifest(self, rid):
+                return real_repo.load_manifest(rid)
+
+        real_repo = self.repo
+        with self.assertRaises(ResumeManagementError) as id_err:
+            self._management(run_repository=_BadIdRepo()).delete_task(self._req(sid_link))
+        self.assertEqual(id_err.exception.reason_code, "stage_task_container_mismatch")
+
+    def test_missing_db_corrupt_header_truncated_and_integrity_failures_rejected(self):
+        import sqlite3
+
+        mgmt = self._management()
+
+        # 1) 目标库不存在（create_schema=False 工厂）→ stage_task_not_found / 非空原因码且不建库文件
+        run1, layout1, store1, sid1 = self._create_named_container("20261224T093600Z_nodb")
+        db1 = Path(layout1.resume_store_path)
+        conn1 = sqlite3.connect(str(db1))
+        conn1.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn1.close()
+        saved_bytes = db1.read_bytes()
+        db1.unlink()
+        for suffix in ("-wal", "-shm"):
+            Path(f"{db1}{suffix}").unlink(missing_ok=True)
+        scene1 = self._capture_scene(run1, layout1)
+        with self.assertRaises(ResumeManagementError) as nf_err:
+            mgmt.delete_task(self._req(sid1))
+        self.assertIsInstance(nf_err.exception, ResumeManagementError)
+        self.assertTrue(nf_err.exception.reason_code)
+        self.assertEqual(nf_err.exception.reason_code, "store_not_found")
+        self.assertFalse(db1.exists(), "目标库不存在时绝不允许创建空库")
+        self._assert_scene_unchanged(run1, layout1, *scene1)
+        db1.write_bytes(saved_bytes)
+
+        # 2) 坏头（非 SQLite 字节）→ 非空 reason_code，文件字节不变
+        run2, layout2, store2, sid2 = self._create_named_container("20261224T093601Z_bad1")
+        db2 = Path(layout2.resume_store_path)
+        c2 = sqlite3.connect(str(db2))
+        c2.execute("PRAGMA journal_mode = DELETE")
+        c2.close()
+        db2.write_bytes(b"THIS IS NOT A SQLITE DATABASE HEADER AT ALL........" * 4)
+        before_bad = self._capture_scene(run2, layout2)
+        raw_db_before = db2.read_bytes()
+        with self.assertRaises(ResumeManagementError) as bad_err:
+            mgmt.delete_task(self._req(sid2))
+        self.assertTrue(bad_err.exception.reason_code)
+        self.assertEqual(db2.read_bytes(), raw_db_before)
+        self._assert_scene_unchanged(run2, layout2, *before_bad)
+
+        # 3) 截断库（保留前 512 字节 SQLite 头）→ ResumeManagementError 非空 reason_code，文件字节不变
+        run3, layout3, store3, sid3 = self._create_named_container("20261224T093602Z_trunc")
+        db3 = Path(layout3.resume_store_path)
+        c3 = sqlite3.connect(str(db3))
+        c3.execute("PRAGMA journal_mode = DELETE")
+        c3.close()
+        full = db3.read_bytes()
+        db3.write_bytes(full[:512])
+        before_trunc = self._capture_scene(run3, layout3)
+        raw_trunc_before = db3.read_bytes()
+        with self.assertRaises(ResumeManagementError) as t_err:
+            mgmt.delete_task(self._req(sid3))
+        self.assertTrue(t_err.exception.reason_code)
+        self.assertEqual(db3.read_bytes(), raw_trunc_before)
+        self._assert_scene_unchanged(run3, layout3, *before_trunc)
+
+        # 4) 注入 _ensure_integrity 抛 ResumeStoreError / sqlite3.DatabaseError → ResumeManagementError 非空 reason_code
+        run4, layout4, store4, sid4 = self._create_named_container("20261224T093603Z_intg")
+        for exc in (
+            ResumeStoreError("injected read failure", reason_code="injected_read"),
+            sqlite3.DatabaseError("injected database error"),
+            ResumeStoreError("injected corrupt", reason_code="store_corrupt"),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+
+                def factory_fail_integrity(path, exc=exc):
+                    target = self._prod_factory(path)
+
+                    def broken_integrity(*args, **kwargs):
+                        raise exc
+
+                    target._ensure_integrity = broken_integrity
+                    return target
+
+                scene4 = self._capture_scene(run4, layout4)
+                with self.assertRaises(ResumeManagementError) as ie:
+                    self._management(factory=factory_fail_integrity).delete_task(self._req(sid4))
+                self.assertTrue(ie.exception.reason_code)
+                self._assert_scene_unchanged(run4, layout4, *scene4)
+                self.assertEqual(store4.read_summary(sid4).identity.stage_task_id, sid4)
+
+    def test_close_sqlite_errors_and_custom_exceptions_never_override_result_or_main_error(self):
+        """CE3/CE4：close() 抛 OperationalError/DatabaseError/普通 Exception 不覆盖主结果或主异常。"""
+        import sqlite3
+
+        class _CloseExcStore:
+            def __init__(self, inner, close_exc):
+                self._inner = inner
+                self._close_exc = close_exc
+                self.close_calls = 0
+
+            def retire_unfinished_task(self, stage_task_id, *, reason_code="unfinished_stage_retired"):
+                return self._inner.retire_unfinished_task(stage_task_id, reason_code=reason_code)
+
+            def close(self):
+                self.close_calls += 1
+                if self._close_exc is not None:
+                    raise self._close_exc
+
+        # CE4：无业务异常传播，close 抛 sqlite3.Error / 普通 Exception → 仍返回 None，提交与墓碑保留。
+        close_errors = [
+            sqlite3.OperationalError("close sqlite operational failure"),
+            sqlite3.DatabaseError("close sqlite database failure"),
+            Exception("close generic ordinary failure"),
+        ]
+        for idx, close_exc in enumerate(close_errors):
+            with self.subTest(path="success", exc=type(close_exc).__name__):
+                run_id, layout, store, sid = self._create_named_container(
+                    f"20261224T0941{idx:02d}Z_ce4ok"
+                )
+                wrapper = _CloseExcStore(self._prod_factory(layout.resume_store_path), close_exc)
+                mgmt = self._management(InMemoryResumeStore(), factory=lambda p, w=wrapper: w)
+                result = mgmt.delete_task(self._req(sid))
+                self.assertIsNone(result)
+                self.assertEqual(wrapper.close_calls, 1)
+                self.assertFalse(_row_exists(store, sid))
+                self.assertEqual(_row_count_for_sid(layout, "stage_tasks", sid), 0)
+                self.assertEqual(_tombstone_count_for_sid(layout, sid), 1)
+
+        # CE3：已有 active_attempt_unresolved 主异常传播，close 抛错只 add_note，不替换异常对象。
+        for idx, close_exc in enumerate(close_errors):
+            with self.subTest(path="failure", exc=type(close_exc).__name__):
+                run_id, layout, store, sid = self._create_named_container(
+                    f"20261224T0942{idx:02d}Z_ce3er"
+                )
+                _seed_active(store, sid)
+                scene = self._capture_scene(run_id, layout)
+                captured_primary = {}
+
+                def factory(path, close_exc=close_exc):
+                    inner = self._prod_factory(path)
+                    wrapper = _CloseExcStore(inner, close_exc)
+                    orig_retire = inner.retire_unfinished_task
+
+                    def tracked_retire(stage_task_id, *, reason_code="unfinished_stage_retired"):
+                        try:
+                            return orig_retire(stage_task_id, reason_code=reason_code)
+                        except Exception as primary:
+                            captured_primary["exc"] = primary
+                            raise
+
+                    wrapper.retire_unfinished_task = tracked_retire
+                    holder["wrapper"] = wrapper
+                    return wrapper
+
+                holder = {}
+                mgmt = self._management(InMemoryResumeStore(), factory=factory)
+                try:
+                    mgmt.delete_task(self._req(sid))
+                except ResumeManagementError as raised:
+                    main_error = raised
+                else:
+                    self.fail("active_attempt_unresolved 主异常必须抛出")
+
+                self.assertEqual(main_error.reason_code, "active_attempt_unresolved")
+                # 主异常对象未被替换（__notes__ 附加在传播同一对象上，close 调用次数为 1）。
+                self.assertEqual(holder["wrapper"].close_calls, 1)
+                notes = getattr(main_error, "__notes__", [])
+                self.assertTrue(
+                    any("关闭目标 store" in note for note in notes),
+                    f"传播中的主异常应通过 add_note 记录 close 异常诊断，实际 notes={notes!r}",
+                )
+                self.assertIn(str(close_exc), " ".join(notes))
+                self.assertEqual(captured_primary.get("exc").reason_code, "active_attempt_unresolved")
+                self._assert_scene_unchanged(run_id, layout, *scene)
+
+    def test_close_base_exception_is_not_swallowed(self):
+        """B3 边界：close() 抛 BaseException（如 KeyboardInterrupt 子类）绝不被吞。"""
+
+        class _CustomBaseExit(BaseException):
+            pass
+
+        class _BaseExitCloseStore:
+            def __init__(self, inner):
+                self._inner = inner
+                self.close_calls = 0
+
+            def retire_unfinished_task(self, stage_task_id, *, reason_code="unfinished_stage_retired"):
+                return self._inner.retire_unfinished_task(stage_task_id, reason_code=reason_code)
+
+            def close(self):
+                self.close_calls += 1
+                raise _CustomBaseExit("base exception from close")
+
+        run_id, layout, store, sid = self._create_named_container("20261224T094399Z_bexit")
+        holder = {}
+
+        def factory(path):
+            w = _BaseExitCloseStore(self._prod_factory(path))
+            holder["w"] = w
+            return w
+
+        mgmt = self._management(InMemoryResumeStore(), factory=factory)
+        with self.assertRaises(_CustomBaseExit):
+            mgmt.delete_task(self._req(sid))
+        self.assertEqual(holder["w"].close_calls, 1)
+
+    def test_ce1_factory_exceptions_map_to_resume_management_error_and_keep_scene(self):
+        """CE1：factory 抛 OperationalError/DatabaseError/自定义 Exception 一律转 ResumeManagementError。"""
+        import sqlite3
+
+        class CustomFactoryBoom(Exception):
+            pass
+
+        class ReasonTaggedBoom(Exception):
+            reason_code = "injected_factory_reason"
+
+        def make_raising_factory(exc):
+            def factory(path):
+                raise exc
+
+            return factory
+
+        cases = [
+            ("op", "operational", sqlite3.OperationalError("factory sqlite busy/open failure"), "stage_store_unavailable"),
+            ("db", "database_error", sqlite3.DatabaseError("factory sqlite database error"), "stage_store_unavailable"),
+            ("cx", "custom_exception", CustomFactoryBoom("factory custom failure"), "stage_store_unavailable"),
+            ("fnf", "file_not_found", FileNotFoundError("target db missing"), "stage_task_not_found"),
+            ("rc", "with_reason_code", ReasonTaggedBoom("tagged failure"), "injected_factory_reason"),
+        ]
+        for tag, label, exc, expected_reason in cases:
+            with self.subTest(case=label):
+                run_id, layout, store, sid = self._create_named_container(
+                    f"20261224T0950{len(tag):02d}Z_ce1{tag}"
+                )
+                scene = self._capture_scene(run_id, layout)
+                mgmt = self._management(InMemoryResumeStore(), factory=make_raising_factory(exc))
+                with self.assertRaises(ResumeManagementError) as caught:
+                    mgmt.delete_task(self._req(sid))
+                self.assertEqual(caught.exception.reason_code, expected_reason)
+                self.assertTrue(caught.exception.reason_code)
+                self.assertIs(caught.exception.__cause__, exc)
+                self._assert_scene_unchanged(run_id, layout, *scene)
+
+        # ResumeManagementError 原样重抛：保留原对象与原因码。
+        original_mgmt_err = ResumeManagementError("already mapped", reason_code="already_mapped_reason")
+        run_id, layout, store, sid = self._create_named_container("20261224T094699Z_ce1pass")
+        scene = self._capture_scene(run_id, layout)
+        mgmt = self._management(InMemoryResumeStore(), factory=make_raising_factory(original_mgmt_err))
+        try:
+            mgmt.delete_task(self._req(sid))
+        except ResumeManagementError as raised:
+            self.assertIs(raised, original_mgmt_err)
+        else:
+            self.fail("ResumeManagementError 应原样重抛")
+        self._assert_scene_unchanged(run_id, layout, *scene)
+
+    def test_p2b_and_domain_corrupt_json_service_rejected_with_zero_scene_change(self):
+        """P2b/Item4 服务层：域损坏 JSON 抛 ResumeManagementError(store_corrupt)，完整保留现场与墓碑零写。"""
+        import json
+        import sqlite3
+
+        cases = [
+            ("p2b_path9", "UPDATE completion_markers SET completed_paths_json = ? WHERE stage_task_id = ?", ('["path9"]',)),
+            ("scalar_123", "UPDATE completion_markers SET completed_paths_json = ? WHERE stage_task_id = ?", ("123",)),
+            ("key_error_protection", "CUSTOM", None),
+        ]
+        for idx, (label, sql_stmt, params) in enumerate(cases):
+            with self.subTest(case=label):
+                run_id, layout, store, sid = self._create_named_container(
+                    f"20261224T0948{idx:02d}Z_p2b{idx}"
+                )
+                if sql_stmt == "CUSTOM":
+                    conn = sqlite3.connect(str(layout.resume_store_path), isolation_level=None)
+                    try:
+                        conn.execute(
+                            "INSERT INTO protection_states (stage_task_id, triggered, active, "
+                            "operator_cleared, trigger_reason, triggered_round, "
+                            "triggered_point_json, updated_at) VALUES (?, 1, 1, 0, 'corrupt', 1, ?, ?)",
+                            (sid, json.dumps({"stage_task_id": sid}), CREATED_AT),
+                        )
+                    finally:
+                        conn.close()
+                else:
+                    conn = sqlite3.connect(str(layout.resume_store_path), isolation_level=None)
+                    try:
+                        conn.execute(sql_stmt, (*params, sid))
+                    finally:
+                        conn.close()
+
+                # 目标无 ACTIVE、交付态 MEASURING、未完成、无 intent；损坏恢复后应可删（用独立副本验证）。
+                scene = self._capture_scene(run_id, layout)
+                mgmt = self._management(InMemoryResumeStore())
+                with self.assertRaises(ResumeManagementError) as caught:
+                    mgmt.delete_task(self._req(sid))
+                self.assertEqual(caught.exception.reason_code, "store_corrupt")
+                self.assertTrue(caught.exception.reason_code)
+                self.assertIsNotNone(caught.exception.__cause__)
+                self.assertIsInstance(caught.exception.__cause__, ResumeStoreError)
+                self._assert_scene_unchanged(run_id, layout, *scene)
+                self.assertEqual(_tombstone_count_for_sid(layout, sid), 0)
+                self.assertEqual(_row_count_for_sid(layout, "stage_tasks", sid), 1)
+
+    def test_service_retire_transaction_injections_rollback_and_map_to_management_error(self):
+        """B2 服务层：事务体内 OperationalError/RuntimeError 注入回滚，服务抛非空 reason_code 的 ResumeManagementError。"""
+        import sqlite3
+
+        for idx, exc_factory in enumerate(
+            [
+                lambda: sqlite3.OperationalError("injected service-level mid-delete OperationalError"),
+                lambda: RuntimeError("injected service-level mid-delete RuntimeError"),
+            ]
+        ):
+            with self.subTest(exc=type(exc_factory()).__name__):
+                run_id, layout, store, sid = self._create_named_container(
+                    f"20261224T0949{idx:02d}Z_svcinj"
+                )
+                sibling = _create_task_with_clock(store, run_id, "amplifier", CREATED_AT)
+                _commit_point(store, sibling, 1.0)
+                scene = self._capture_scene(run_id, layout)
+                count = {"n": 0}
+
+                def factory(path):
+                    target = self._prod_factory(path)
+                    orig_digest = target._compute_audit_digest
+
+                    def failing_digest(*args, **kwargs):
+                        count["n"] += 1
+                        raise exc_factory()
+
+                    target._compute_audit_digest = failing_digest
+                    return target
+
+                mgmt = self._management(InMemoryResumeStore(), factory=factory)
+                with self.assertRaises(ResumeManagementError) as caught:
+                    mgmt.delete_task(self._req(sid))
+                self.assertEqual(count["n"], 1, "必须触达事务体内墓碑摘要计算注入点")
+                self.assertTrue(caught.exception.reason_code)
+                self.assertIsInstance(caught.exception.__cause__, ResumeStoreError)
+                self._assert_scene_unchanged(run_id, layout, *scene)
+                self.assertEqual(_row_count_for_sid(layout, "stage_tasks", sid), 1)
+                self.assertEqual(_tombstone_count_for_sid(layout, sid), 0)
+
+    def test_schema_version_v1_and_v99_rejected_via_factory_and_drift_bytes_unchanged(self):
+        import sqlite3
+
+        from infrastructure.persistence import resume_schema
+        from infrastructure.persistence.resume_schema import ResumeSchemaError
+
+        mgmt = self._management()
+        for version in ("1", "99"):
+            with self.subTest(version=version):
+                run_id, layout, _st, sid = self._create_named_container(
+                    f"20261224T093700Z_v{version}"
+                )
+                db_path = Path(layout.resume_store_path)
+                # 将库改为真实 v1（12 基础表，无墓碑表）或 v99 版本标记，并 WAL 模式保留已提交 WAL 帧。
+                conn = sqlite3.connect(str(db_path), isolation_level=None)
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.close()
+                db_path.unlink()
+                for suffix in ("-wal", "-shm"):
+                    Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+                raw = sqlite3.connect(str(db_path), isolation_level=None)
+                raw.execute("PRAGMA journal_mode = WAL")
+                for stmt in resume_schema.SCHEMA_STATEMENTS:
+                    if "retired_stage_task_ids" in stmt:
+                        continue
+                    raw.execute(stmt)
+                raw.execute(
+                    "INSERT INTO resume_meta (key, value) VALUES ('schema_version', ?)",
+                    (version,),
+                )
+                raw.execute(
+                    """
+                    INSERT INTO stage_tasks (
+                        stage_task_id, run_id, stage, created_at, measurement_type,
+                        formal_result_schema_version, formal_result_status, delivery_status,
+                        planned_frequencies_json, planned_paths_json, planned_target_inputs_json,
+                        planned_power_points_json, planned_points_total
+                    ) VALUES (?, ?, 'cable_loss', ?, 'cable_loss', '1.0', 'completed', 'MEASURING',
+                              '[1.0,2.0]', '["path1"]', '[]', '[]', 2)
+                    """,
+                    (sid, run_id, CREATED_AT),
+                )
+                body = b'{"schema_version":"1.0","run_config":{},"hardware_config":{}}'
+                raw.execute(
+                    "INSERT INTO frozen_documents (stage_task_id, kind, schema_version, sha256, byte_size, source_path, body, created_at) "
+                    "VALUES (?, 'config', 'stage-config/1.0', ?, ?, NULL, ?, ?)",
+                    (sid, hashlib.sha256(body).hexdigest(), len(body), body, CREATED_AT),
+                )
+                raw.close()
+                # 通过常驻 keeper 保留未 checkpoint 的 WAL 帧，记录主库与 WAL 原始字节。
+                keeper = sqlite3.connect(str(db_path), isolation_level=None)
+                try:
+                    keeper.execute("PRAGMA journal_mode = WAL")
+                    keeper.execute("BEGIN IMMEDIATE")
+                    keeper.execute(
+                        "UPDATE stage_tasks SET delivery_reason = 'wal_frame' WHERE stage_task_id = ?",
+                        (sid,),
+                    )
+                    keeper.execute("COMMIT")
+
+                    db_main_before = db_path.read_bytes()
+                    wal_path = Path(f"{db_path}-wal")
+                    wal_before = wal_path.read_bytes() if wal_path.exists() else None
+                    self.assertTrue(wal_before, "WAL 应含未 checkpoint 帧")
+                    manifest_sha_before = _sha256(Path(layout.manifest_path))
+
+                    with self.assertRaises(ResumeManagementError) as caught:
+                        mgmt.delete_task(self._req(sid))
+                    self.assertEqual(
+                        caught.exception.reason_code, "schema_version_unsupported"
+                    )
+                    self.assertTrue(caught.exception.reason_code)
+
+                    # 主库与 WAL 逐字节完全相等。
+                    self.assertEqual(db_path.read_bytes(), db_main_before)
+                    self.assertEqual(wal_path.read_bytes(), wal_before)
+                    self.assertEqual(
+                        _sha256(Path(layout.manifest_path)), manifest_sha_before
+                    )
+                finally:
+                    keeper.close()
+
+        # 构造器工厂直接抛 ResumeSchemaError 的映射分支
+        def schema_err_factory(path):
+            raise ResumeSchemaError("injected schema precheck failure", reason_code="version_unsupported")
+
+        run_s, layout_s, store_s, sid_s = self._create_named_container("20261224T093799Z_scherr")
+        scene_s = self._capture_scene(run_s, layout_s)
+        with self.assertRaises(ResumeManagementError) as e_s:
+            self._management(factory=schema_err_factory).delete_task(self._req(sid_s))
+        self.assertEqual(e_s.exception.reason_code, "schema_version_unsupported")
+        self._assert_scene_unchanged(run_s, layout_s, *scene_s)
+
+    def test_idempotent_service_retry_and_tombstone_conflict_preserved(self):
+        import sqlite3
+
+        run_id, layout, store, sid = self._create_named_container("20261224T093800Z_idem")
+        mgmt = self._management(InMemoryResumeStore())
+        self.assertIsNone(mgmt.delete_task(self._req(sid)))
+
+        db_path = Path(layout.resume_store_path)
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        try:
+            tomb1 = dict(
+                conn.execute(
+                    "SELECT * FROM retired_stage_task_ids WHERE stage_task_id = ?", (sid,)
+                ).fetchone()
+            )
+        finally:
+            conn.close()
+        self.assertEqual(tomb1["reason_code"], "stage_task_delete")
+        self.assertEqual(tomb1["original_created_at"], CREATED_AT)
+
+        # 服务层再次删除同一 stage_task_id → 幂等成功且不修改墓碑字段。
+        self.assertIsNone(mgmt.delete_task(self._req(sid)))
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        try:
+            tombs2 = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM retired_stage_task_ids WHERE stage_task_id = ?", (sid,)
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+        self.assertEqual(tombs2, [tomb1])
+
+        # 墓碑+活动行并存 → 服务转 ResumeManagementError(tombstone_active_conflict)，保留全部现场。
+        with _raw_insert_active_row_for_coexist(db_path, run_id, "cable_loss", sid):
+            scene = self._capture_scene(run_id, layout)
+            with self.assertRaises(ResumeManagementError) as conflict:
+                mgmt.delete_task(self._req(sid))
+            self.assertEqual(conflict.exception.reason_code, "tombstone_active_conflict")
+            self._assert_scene_unchanged(run_id, layout, *scene)
+
+    def test_missing_dependencies_and_no_fallback_to_default_store_or_run_deletion(self):
+        from unittest.mock import MagicMock
+
+        run_id, layout, store, sid = self._create_named_container("20261224T093900Z_nodep")
+        spy_store = MagicMock(wraps=InMemoryResumeStore())
+        # 让 spy_store 满足构造器端口方法检查（wraps 已有真实方法）。
+        m_no_repo = self._management(spy_store, run_repository=None)
+        m_no_factory = self._management(spy_store, factory=None)
+        for m in (m_no_repo, m_no_factory):
+            with self.assertRaises(ResumeManagementError) as dep_err:
+                m.delete_task(self._req(sid))
+            self.assertEqual(dep_err.exception.reason_code, "delete_dependency_unavailable")
+        # self.store 完全零调用（除 __init__ getattr 方法探测不调用方法本身）。
+        for method_call in spy_store.method_calls:
+            self.fail(f"缺依赖时不得调用 self.store 方法: {method_call}")
+
+        # 即使注入 store_for_run 与 self.store 指向不同库，delete_task 也不调用它们，只调 target_store。
+        class _CloseTrackingStore:
+            def __init__(self, inner):
+                self._inner = inner
+                self.close_calls = 0
+                self.retire_calls = []
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            def close(self):
+                self.close_calls += 1
+
+            def retire_unfinished_task(self, stage_task_id, *, reason_code="unfinished_stage_retired"):
+                self.retire_calls.append((stage_task_id, reason_code))
+                return self._inner.retire_unfinished_task(stage_task_id, reason_code=reason_code)
+
+        raw_target = self._prod_factory(layout.resume_store_path)
+        target_spy = _CloseTrackingStore(raw_target)
+        map_spy = MagicMock(return_value=InMemoryResumeStore())
+        spy_default = MagicMock(wraps=InMemoryResumeStore())
+        spy_default.retire_unfinished_task.return_value = "should-not-be-called"
+        m_isolated = ResumeManagementService(
+            spy_default,
+            ownership=self.ownership,
+            storage_locks=self.repo,
+            store_for_run=map_spy,
+            run_repository=self.repo,
+            resume_store_factory=lambda p: target_spy,
+        )
+        deletion_spy = MagicMock(return_value=None)
+        with patch.object(RunRepository, "discard_run", deletion_spy), patch.object(
+            FileRunDeletion, "delete_run", deletion_spy
+        ):
+            self.assertIsNone(m_isolated.delete_task(self._req(sid)))
+        self.assertEqual(map_spy.call_count, 0, "不得调用 store_for_run 回退")
+        self.assertEqual(target_spy.retire_calls, [(sid, "stage_task_delete")])
+        for call in spy_default.method_calls:
+            self.fail(f"delete_task 不得调用 self.store 方法: {call}")
+        self.assertEqual(deletion_spy.call_count, 0, "不得调用 discard_run / FileRunDeletion.delete_run")
+        self.assertEqual(target_spy.close_calls, 1)
+        # 磁盘目标行已被 target_spy 删除
+        self.assertFalse(_row_exists(store, sid))
+
+    def test_target_store_close_called_and_close_failure_never_replaces_main_error(self):
+        from unittest.mock import MagicMock
+
+        class _CloseProbeStore:
+            def __init__(self, inner, close_exc=None):
+                self._inner = inner
+                self.close_exc = close_exc
+                self.close_calls = 0
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            def retire_unfinished_task(self, stage_task_id, *, reason_code="unfinished_stage_retired"):
+                return self._inner.retire_unfinished_task(stage_task_id, reason_code=reason_code)
+
+            def close(self):
+                self.close_calls += 1
+                if self.close_exc is not None:
+                    raise self.close_exc
+
+        run_id, layout, store, sid = self._create_named_container("20261224T094000Z_close")
+        p1 = _CloseProbeStore(self._prod_factory(layout.resume_store_path), close_exc=RuntimeError("close boom"))
+        mgmt_ok = self._management(InMemoryResumeStore(), factory=lambda p: p1)
+        # 正常删除时 close 异常不使业务失败、不回滚已提交墓碑。
+        self.assertIsNone(mgmt_ok.delete_task(self._req(sid)))
+        self.assertEqual(p1.close_calls, 1)
+        self.assertFalse(_row_exists(store, sid))
+
+        # 已有业务异常传播时 close 抛错不替换主异常（reason_code 保持 active_attempt_unresolved）。
+        run2, layout2, store2, sid2 = self._create_named_container("20261224T094001Z_close2")
+        _seed_active(store2, sid2)
+        p2 = _CloseProbeStore(self._prod_factory(layout2.resume_store_path), close_exc=OSError("close failed on error path"))
+        mgmt_err = self._management(InMemoryResumeStore(), factory=lambda p: p2)
+        with self.assertRaises(ResumeManagementError) as main_err:
+            mgmt_err.delete_task(self._req(sid2))
+        self.assertEqual(main_err.exception.reason_code, "active_attempt_unresolved")
+        self.assertEqual(p2.close_calls, 1)
+
+    def test_four_lifecycle_positive_controls_at_service_and_independent_audit_digest(self):
+        import json
+        import sqlite3
+
+        from domain.resume.models import ProtectionRecord, TASK_SCOPED_TABLES
+
+        mgmt = self._management(InMemoryResumeStore())
+        lifecycles = ("MEASURING", "STOPPED", "INTERRUPTED", "PROTECTION_BLOCKED")
+        for idx, lc in enumerate(lifecycles):
+            with self.subTest(lifecycle=lc):
+                run_id, layout, store, sid = self._create_named_container(
+                    f"20261224T0941{idx:02d}Z_pos{idx}"[:27]
+                )
+                sibling = _create_task_with_clock(store, run_id, "amplifier", CREATED_AT)
+                _commit_point(store, sibling, 1.0)
+                if lc == "STOPPED":
+                    _seed_stopped_or_interrupted(store, sid, stopped=True)
+                elif lc == "INTERRUPTED":
+                    _seed_stopped_or_interrupted(store, sid, stopped=False)
+                elif lc == "PROTECTION_BLOCKED":
+                    store.save_protection(
+                        sid,
+                        ProtectionRecord(
+                            stage_task_id=sid,
+                            triggered=True,
+                            active=True,
+                            operator_cleared=False,
+                            trigger_reason="保护未清除",
+                            triggered_round=1,
+                            triggered_point=_s14d_cable_point(sid, 1.0),
+                        ),
+                    )
+                summary_before = store.read_summary(sid)
+                self.assertIs(summary_before.delivery_status, TaskDeliveryStatus.MEASURING)
+                self.assertIs(summary_before.resume_state, ResumeLifecycleState[lc])
+                if lc == "MEASURING":
+                    self.assertEqual(store.load_task(sid).attempts, ())
+
+                counts_before = {}
+                conn = sqlite3.connect(str(layout.resume_store_path))
+                conn.row_factory = sqlite3.Row
+                try:
+                    for table in TASK_SCOPED_TABLES:
+                        counts_before[table] = int(
+                            conn.execute(
+                                f"SELECT COUNT(*) FROM {table} WHERE stage_task_id = ?",
+                                (sid,),
+                            ).fetchone()[0]
+                        )
+                finally:
+                    conn.close()
+
+                manifest_sha = _sha256(Path(layout.manifest_path))
+                sibling_before = store.load_task(sibling)
+                self.assertIsNone(mgmt.delete_task(self._req(sid)))
+
+                conn = sqlite3.connect(str(layout.resume_store_path))
+                conn.row_factory = sqlite3.Row
+                try:
+                    for table in TASK_SCOPED_TABLES:
+                        left = int(
+                            conn.execute(
+                                f"SELECT COUNT(*) FROM {table} WHERE stage_task_id = ?",
+                                (sid,),
+                            ).fetchone()[0]
+                        )
+                        self.assertEqual(left, 0, f"{lc}: {table} 应清零")
+                    cursor = conn.execute(
+                        "SELECT * FROM retired_stage_task_ids WHERE stage_task_id = ?",
+                        (sid,),
+                    )
+                    cols = tuple(d[0] for d in cursor.description)
+                    tomb_rows = [dict(r) for r in cursor.fetchall()]
+                    self.assertEqual(len(tomb_rows), 1)
+                    tomb = tomb_rows[0]
+                    for col in cols:
+                        self.assertIsNotNone(tomb[col], f"{col} 不得为 NULL")
+                        if col != "stage_task_id":
+                            self.assertTrue(str(tomb[col]).strip())
+                finally:
+                    conn.close()
+                self.assertEqual(
+                    cols,
+                    (
+                        "stage_task_id", "run_id", "stage", "original_created_at",
+                        "retired_at", "delete_operation_id", "reason_code", "audit_digest",
+                    ),
+                )
+                self.assertEqual(tomb["stage_task_id"], sid)
+                self.assertEqual(tomb["run_id"], run_id)
+                self.assertEqual(tomb["stage"], "cable_loss")
+                self.assertEqual(tomb["original_created_at"], CREATED_AT)
+                self.assertEqual(tomb["reason_code"], "stage_task_delete")
+
+                audit_obj = {
+                    "stage_task_id": sid,
+                    "run_id": run_id,
+                    "stage": "cable_loss",
+                    "measurement_type": "cable_loss",
+                    "formal_result_schema_version": summary_before.identity.formal_result_schema_version,
+                    "original_created_at": CREATED_AT,
+                    "delivery_status": "MEASURING",
+                    "retired_at": tomb["retired_at"],
+                    "delete_operation_id": tomb["delete_operation_id"],
+                    "reason_code": "stage_task_delete",
+                    "deleted_row_counts": counts_before,
+                }
+                self.assertEqual(len(audit_obj), 11)
+                expected_digest = hashlib.sha256(
+                    json.dumps(
+                        audit_obj,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    ).encode("utf-8")
+                ).hexdigest()
+                self.assertEqual(tomb["audit_digest"], expected_digest)
+                self.assertEqual(_sha256(Path(layout.manifest_path)), manifest_sha)
+                self.assertEqual(store.load_task(sibling), sibling_before)
+
+    def test_missing_target_row_without_tombstone_reports_stage_task_not_found(self):
+        import sqlite3
+
+        run_id, layout, store, sid = self._create_named_container("20261224T095000Z_rowmiss")
+        missing_sid = f"{run_id}:driver_mapping"
+        mgmt = self._management(InMemoryResumeStore())
+        before = self._capture_scene(run_id, layout)
+        with self.assertRaises(ResumeManagementError) as caught:
+            mgmt.delete_task(self._req(missing_sid))
+        self.assertEqual(caught.exception.reason_code, "stage_task_not_found")
+        self.assertTrue(caught.exception.reason_code)
+        self._assert_scene_unchanged(run_id, layout, *before)
+        conn = sqlite3.connect(str(layout.resume_store_path))
+        try:
+            tombs = conn.execute("SELECT COUNT(*) FROM retired_stage_task_ids").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(tombs, 0, "目标不存在拒绝不得写入墓碑")
+        self.assertEqual(store.read_summary(sid).identity.stage_task_id, sid)
+
+        # 非法请求类型 / 非法 stage_task_id 在锁前受控拒绝。
+        with self.assertRaises(TypeError):
+            mgmt.delete_task({"stage_task_id": sid})
+        with self.assertRaises(ValueError):
+            mgmt.delete_task(DeleteResumeTaskRequest(stage_task_id="not-a-valid-id"))
+
+    def test_ast_and_signature_probes_unique_delete_path_no_database_path_or_bypass(self):
+        import ast
+        import inspect
+
+        source = inspect.getsource(ms_module)
+        tree = ast.parse(source)
+
+        # 1) management_service.py 无 import sqlite3、无 infrastructure 导入、无 database_path 属性访问
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotEqual(alias.name.split(".")[0], "sqlite3")
+                    self.assertNotEqual(alias.name.split(".")[0], "infrastructure")
+            elif isinstance(node, ast.ImportFrom):
+                if node.module:
+                    root_mod = node.module.split(".")[0]
+                    self.assertNotEqual(root_mod, "sqlite3")
+                    self.assertNotEqual(root_mod, "infrastructure")
+            elif isinstance(node, ast.Attribute):
+                self.assertNotEqual(node.attr, "database_path")
+
+        # 2) delete_task 调用链无 open( 调用、无 run_deletions/discard_run/FileRunDeletion/store_for_run 引用
+        forbidden_names = {
+            "open", "FileRunDeletion", "discard_run", "run_deletions",
+            "store_for_run", "_store_for_run", "_store", "store",
+            "read_summary", "load_task", "evaluate_resume_transition",
+            "is_session_active", "save_attempt",
+        }
+        for fn in (
+            ResumeManagementService.delete_task,
+            ResumeManagementService._retire_target_store,
+            ResumeManagementService._guard_delete_manifest,
+            ResumeManagementService._close_retire_target_store,
+        ):
+            import textwrap
+
+            fn_tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+            for node in ast.walk(fn_tree):
+                if isinstance(node, ast.Name):
+                    self.assertNotIn(node.id, forbidden_names, f"{fn.__name__} 引用了禁用名称 {node.id}")
+                elif isinstance(node, ast.Attribute):
+                    self.assertNotIn(
+                        node.attr,
+                        {"open", "database_path", "discard_run", "run_deletions", "FileRunDeletion", "read_summary", "load_task", "is_session_active"},
+                        f"{fn.__name__} 访问了禁用属性 {node.attr}",
+                    )
+                elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    for bad in ("discard_run", "FileRunDeletion", "run_deletions", "store_for_run", "_store_for_run", "self.store", "self._store"):
+                        self.assertNotIn(bad, node.value, f"{fn.__name__} 字符串/注释含禁用引用 {bad}")
+
+        # 3) __init__ 无 run_deletions 形参、实例无该属性，传 run_deletions= 抛 TypeError
+        sig = inspect.signature(ResumeManagementService.__init__)
+        self.assertNotIn("run_deletions", sig.parameters)
+        self.assertIn("run_repository", sig.parameters)
+        self.assertIn("resume_store_factory", sig.parameters)
+        m = self._management()
+        self.assertFalse(hasattr(m, "run_deletions"))
+        with self.assertRaises(TypeError):
+            ResumeManagementService(
+                m.store,
+                ownership=m.ownership,
+                run_deletions=object(),
+            )
+        self.assertFalse(hasattr(ResumeStorePort, "delete_task"))
+
+        from domain.resume.models import TASK_SCOPED_TABLES
+        from infrastructure.persistence import resume_schema
+
+        self.assertEqual(len(TASK_SCOPED_TABLES), 12)
+        self.assertEqual(resume_schema.RESUME_SCHEMA_VERSION, "2")
+        self.assertEqual(self.instrument.calls, [])
+
+
+def _sha256_from_doc(doc) -> str:
+    body = doc.body if hasattr(doc, "body") else doc
+    return hashlib.sha256(body).hexdigest()
+
+
+def _s14d_cable_point(sid: str, freq: float):
+    return LogicalPointIdentity(
+        stage_task_id=sid,
+        measurement_type="cable_loss",
+        scan_round=1,
+        frequency_ghz=freq,
+        path="path1",
+    )
+
+
+def _create_task_with_clock(store, run_id: str, stage: str, created_at: str) -> str:
+    identity = StageTaskIdentity.create(run_id, stage)
+    docs = [_config_document(identity.stage_task_id)]
+    if stage == "cable_loss":
+        docs.append(_calibration_document(identity.stage_task_id))
+    store.create_task(
+        CreateResumeTaskRequest(
+            identity=identity,
+            grid=_grid(identity.stage_task_id, stage),
+            created_at=created_at,
+            frozen_documents=tuple(docs),
+        )
+    )
+    return identity.stage_task_id
+
+
+def _s14d_db_logical_rows(db_path: Path):
+    import sqlite3
+
+    if not Path(db_path).is_file():
+        return None
+    from domain.resume.models import TASK_SCOPED_TABLES
+
+    conn = sqlite3.connect(f"file:{Path(db_path).resolve().as_posix()}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        try:
+            existing = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            tables = [
+                t
+                for t in (*TASK_SCOPED_TABLES, "retired_stage_task_ids", "resume_meta")
+                if t in existing
+            ]
+            out = {}
+            for t in tables:
+                rows = [dict(r) for r in conn.execute(f"SELECT * FROM {t}").fetchall()]
+                out[t] = tuple(
+                    tuple(sorted(r.items())) for r in sorted(rows, key=repr)
+                )
+            return out
+        except sqlite3.DatabaseError:
+            # 坏头/截断库不可读时以原始文件 SHA-256 代表该不可读快照。
+            return {"__unreadable_db_sha256__": _sha256(Path(db_path))}
+    finally:
+        conn.close()
+
+
+@contextmanager
+def _raw_insert_active_row_for_coexist(db_path: Path, run_id: str, stage: str, sid: str):
+    import sqlite3
+
+    conn = sqlite3.connect(str(db_path), isolation_level=None)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """
+            INSERT INTO stage_tasks (
+                stage_task_id, run_id, stage, created_at, measurement_type,
+                formal_result_schema_version, formal_result_status, delivery_status,
+                planned_frequencies_json, planned_paths_json, planned_target_inputs_json,
+                planned_power_points_json, planned_points_total
+            ) VALUES (?, ?, ?, ?, 'cable_loss', '1.0', 'completed', 'MEASURING',
+                      '[1.0]', '["path1"]', '[]', '[]', 1)
+            """,
+            (sid, run_id, stage, CREATED_AT),
+        )
+        conn.execute("COMMIT")
+    finally:
+        conn.close()
+    try:
+        yield
+    finally:
+        conn = sqlite3.connect(str(db_path), isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM delivery_states WHERE stage_task_id = ?", (sid,))
+            conn.execute("DELETE FROM stage_tasks WHERE stage_task_id = ?", (sid,))
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+
+def _row_exists(store, sid: str) -> bool:
+    try:
+        store.read_summary(sid)
+        return True
+    except ResumeStoreError:
+        return False
+
+
+def _row_count_for_sid(layout, table: str, sid: str) -> int:
+    import sqlite3
+
+    conn = sqlite3.connect(f"file:{Path(layout.resume_store_path).resolve().as_posix()}?mode=ro", uri=True)
+    try:
+        return int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE stage_task_id = ?", (sid,)
+            ).fetchone()[0]
+        )
+    finally:
+        conn.close()
+
+
+def _tombstone_count_for_sid(layout, sid: str) -> int:
+    return _row_count_for_sid(layout, "retired_stage_task_ids", sid)
 
 
 if __name__ == "__main__":

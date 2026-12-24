@@ -173,12 +173,37 @@ class ResumeStorePort(ResumeReadOnlyStorePort, Protocol):
     ) -> str:
         """只由管理服务在会话守卫与存储锁内调用的未完成阶段删除原语。
 
-        仅删除目标 ``stage_task_id`` 行，同一事务写入持久 ``retired_stage_task_ids``
-        墓碑与 ``audit_digest``；任一步失败整体回滚。已删身份先查墓碑幂等返回既有
-        ``delete_operation_id``（不重复产生副作用），同 ``stage_task_id`` 不得重生。
-        返回本次新建或既有墓碑的 ``delete_operation_id``；不伪造 ``STOP``、不自行
-        重整未核清 ``ACTIVE`` 尝试，也不触碰兄弟阶段或容器/manifest 文件。
-        本方法不在 :class:`ResumeReadOnlyStorePort` 暴露。
+        先查墓碑再读活动行：墓碑已存在且身份自洽（`stage_task_id`/`run_id`/`stage` 与
+        请求一致、`original_created_at`/`retired_at`/`delete_operation_id`/`reason_code`
+        非空、`audit_digest` 为 64 位小写 hex）且活动行已消失时，直接幂等返回既有
+        `delete_operation_id`（零写入、不改墓碑任何字段）；墓碑字段不自洽抛
+        `tombstone_identity_conflict`，墓碑与活动行并存抛 `tombstone_active_conflict`。
+
+        墓碑不存在时才读活动行：不存在抛 `stage_task_not_found`；行身份不符抛
+        `tombstone_identity_conflict`；随后在同一 `BEGIN IMMEDIATE` 事务内依次核验：
+        目标冻结正文完整性（损坏/读取失败拒绝）、写 schema 版本与墓碑表就绪、
+        `delivery_states` 与 `stage_tasks.delivery_status` 镜像一致（不一致抛
+        `delivery_state_conflict`）、交付态必须为 `TaskDeliveryStatus.MEASURING`
+        （其余五态一律 `delivery_state_not_measuring`）、无 `outcome='active'` 未核清
+        尝试（`active_attempt_unresolved`，不改写尝试状态）、无测量完成事实且最新
+        尝试非 `completed`（`measurement_already_complete`）、`publish_intents`
+        行数为 0（任意状态，`publish_intent_exists`）。生命周期 `STOPPED`/
+        `INTERRUPTED`/`PROTECTION_BLOCKED` 在满足上述守卫时不拒删、不伪造 `STOP`。
+
+        放行时先统计 12 张 `TASK_SCOPED_TABLES` 删前 `COUNT(*)`，按顺序先删 11 张子表
+        （游标 `rowcount` 与删前计数逐一核对）再最后删 `stage_tasks`，同事务写入
+        `retired_stage_task_ids` 8 列墓碑（`original_created_at` 逐字取删前 `created_at`，
+        `retired_at` 取首次删除时钟，11 键 canonical JSON SHA-256 `audit_digest`）并在
+        提交前复核目标 12 表计数均为 0、墓碑恰 1 行。任一步失败整体回滚；同
+        `stage_task_id`（含新 `created_at`）不得经 `create_task` 复用。不触碰兄弟阶段、
+        manifest、正式结果/校准/CSV/报告或容器文件。本方法不在 `ResumeReadOnlyStorePort` 暴露。
+
+        异常承诺：原语拒绝、内部 SQLite `OperationalError`/其它 `sqlite3.Error`（回滚后
+        统一包装，保留 `__cause__` 原始原因链）及事务内运行期故障均以带非空 `reason_code`
+        的 `ResumeStoreError` 抛出；守卫段存档域内容损坏（`ResumeContractError`/`ValueError`/
+        `TypeError`/`KeyError`）归一为 `ResumeStoreCorruptionError`（`reason_code` 如
+        `store_corrupt`）；已有带非空 `reason_code` 的 `ResumeStoreError` 原样重抛并保留
+        原 traceback，绝不裸漏 `sqlite3.Error`。
         """
 
 

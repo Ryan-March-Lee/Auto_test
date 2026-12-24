@@ -43,6 +43,7 @@ from domain.resume.models import (
     ScanRound,
     ScanRoundStatus,
     StageTaskIdentity,
+    TASK_SCOPED_TABLES,
     TaskDeliveryStatus,
     build_stage_task_id,
 )
@@ -2082,6 +2083,31 @@ def _raw_conn(path, *, isolation_level=None):
         connection.close()
 
 
+def _delete_test_run_repository(run_directory, database_path, *, manifest=None):
+    """S1.4d 单测辅助：为使用显式容器布局路径的 fake 路由提供端口。"""
+    from types import SimpleNamespace
+
+    from domain.run.models import default_manifest
+
+    run_dir = Path(run_directory)
+
+    class _Repo:
+        def layout(self, run_id):
+            return SimpleNamespace(
+                run_id=run_id,
+                run_directory=run_dir,
+                resume_store_path=Path(database_path),
+                config_path=run_dir / "config.json",
+            )
+
+        def load_manifest(self, run_id):
+            if manifest is not None:
+                return manifest
+            return default_manifest(run_id, created_at=CREATED_AT)
+
+    return _Repo()
+
+
 def _sha256_file(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest() if Path(path).exists() else None
 
@@ -2335,7 +2361,10 @@ class ResumeRetireUnfinishedTaskTests(unittest.TestCase):
         from application.resume.management_service import ResumeManagementService
 
         management = ResumeManagementService(
-            self.store, ownership=ownership
+            self.store,
+            ownership=ownership,
+            run_repository=_delete_test_run_repository(self.directory, self.database),
+            resume_store_factory=lambda p: self.store,
         )
         result = management.delete_task(DeleteResumeTaskRequest(stage_task_id=sid))
         self.assertIsNone(result)
@@ -2538,7 +2567,7 @@ class ResumeRetireUnfinishedTaskTests(unittest.TestCase):
             )
         with self.assertRaises(ResumeStoreError) as mirror_error:
             self.store.retire_unfinished_task(mirror_sid)
-        self.assertEqual(mirror_error.exception.reason_code, "delivery_state_not_measuring")
+        self.assertEqual(mirror_error.exception.reason_code, "delivery_state_conflict")
 
     def test_injected_midway_failure_rolls_back_all_rows_and_tombstone(self):
         sid = _create(self.store, "cable_loss")
@@ -2552,8 +2581,12 @@ class ResumeRetireUnfinishedTaskTests(unittest.TestCase):
             "_compute_audit_digest",
             side_effect=sqlite3.OperationalError("injected tombstone audit failure"),
         ):
-            with self.assertRaises(sqlite3.OperationalError):
+            with self.assertRaises(ResumeStoreError) as caught_inject:
                 self.store.retire_unfinished_task(sid)
+        self.assertTrue(caught_inject.exception.reason_code)
+        self.assertIsInstance(
+            caught_inject.exception.__cause__, sqlite3.OperationalError
+        )
 
         self.assertEqual(_stage_snapshot(self.database, sid), before_tasks)
         self.assertEqual(self._tombstone_rows(), before_tombstones)
@@ -2578,7 +2611,10 @@ class ResumeRetireUnfinishedTaskTests(unittest.TestCase):
             ),
         )
         management = ResumeManagementService(
-            self.store, ownership=ResumeSessionOwnership(self.directory)
+            self.store,
+            ownership=ResumeSessionOwnership(self.directory),
+            run_repository=_delete_test_run_repository(self.directory, self.database),
+            resume_store_factory=lambda p: self.store,
         )
         # b 已改非重入会话守卫：此处当前线程未持会话锁故进入守卫，管理服务不自行
         # 重整 ACTIVE，由原语拒绝 active_attempt_unresolved 并转为 ResumeManagementError。
@@ -4835,6 +4871,1215 @@ def resume_storage_policy_sync_mode(db_path, store):
     # 在 store 写事务内实测 synchronous（FULL=2），与真实 WAL 连接语义一致。
     with store._transaction() as conn:
         return int(conn.execute("PRAGMA synchronous").fetchone()[0])
+
+
+def _all_task_and_tombstone_rows(db_path):
+    with _connect(db_path) as connection:
+        tables = (*TASK_SCOPED_TABLES, "retired_stage_task_ids")
+        existing = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        snapshot = {}
+        for table in tables:
+            if table not in existing:
+                continue
+            rows = [
+                dict(row)
+                for row in connection.execute(f"SELECT * FROM {table}").fetchall()
+            ]
+            snapshot[table] = tuple(
+                tuple(sorted(row.items())) for row in sorted(rows, key=repr)
+            )
+        return snapshot
+
+
+def _seed_attempt_with_interruption(store, stage_task_id, attempt_id, outcome, *, minute):
+    started = f"2026-12-23T02:{minute:02d}:00Z"
+    ended = f"2026-12-23T02:{minute:02d}:30Z"
+    interruption = None
+    if outcome is not AttemptOutcome.COMPLETED:
+        interruption = InterruptionRecord(
+            stage_task_id=stage_task_id,
+            attempt_id=attempt_id,
+            started_at=started,
+            interrupted_at=ended,
+            time_known=True,
+            reason_known=True,
+            kind=(
+                InterruptionKind.MANUAL_STOP
+                if outcome is AttemptOutcome.STOPPED
+                else InterruptionKind.COMMUNICATION_ERROR
+            ),
+            abnormal=False,
+        )
+    store.save_attempt(
+        stage_task_id,
+        AttemptRecord(
+            stage_task_id=stage_task_id,
+            attempt_id=attempt_id,
+            started_at=started,
+            ended_at=ended,
+            outcome=outcome,
+            interruption=interruption,
+        ),
+    )
+
+
+def _run_retire_crash_child(db_text: str, stage_task_id: str, crash_after_sql: str) -> None:
+    import os as _os
+
+    store = SqliteResumeStore(
+        db_text, journal_mode="WAL", synchronous="FULL", create_schema=False
+    )
+    real_open = store._open_rw_connection
+
+    class _CrashConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, *args, **kwargs):
+            cursor = self._inner.execute(sql, *args, **kwargs)
+            if isinstance(sql, str) and crash_after_sql in sql:
+                _os._exit(23)
+            return cursor
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    store._open_rw_connection = lambda p: _CrashConn(real_open(p))
+    store.retire_unfinished_task(stage_task_id)
+    _os._exit(99)
+
+
+def _commit_cable_coordinate(store, sid, freq, path):
+    store.commit_point(
+        sid,
+        CommittedPoint(
+            point=LogicalPointIdentity(
+                stage_task_id=sid,
+                measurement_type="cable_loss",
+                scan_round=1,
+                frequency_ghz=freq,
+                path=path,
+            ),
+            values={"loss_db": -1.2},
+            valid=True,
+            complete=True,
+        ),
+        markers=CompletionMarkers(
+            stage_task_id=sid,
+            scan_round=1,
+            completed_path_frequencies=((path, freq),),
+        ),
+        scan_round=_round(sid, scan_round=1, ended=False),
+    )
+
+
+class ResumeRetireUnfinishedTaskS14dTests(unittest.TestCase):
+    """S1.4d `retire_unfinished_task` 完整守卫矩阵、先墓碑幂等、回滚与崩溃恢复。"""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self._directory.cleanup)
+        self.root = Path(self._directory.name)
+
+    def _new_store(self, label):
+        db = self.root / label / "resume.sqlite3"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        store = SqliteResumeStore(
+            db,
+            journal_mode="WAL",
+            synchronous="FULL",
+            clock=lambda: "2026-12-24T12:30:00Z",
+        )
+        return store, db
+
+    def _seed_lifecycle(self, store, stage, lifecycle_name):
+        from domain.resume.models import ResumeLifecycleState
+
+        sid = _create(store, stage)
+        grid = _grid(sid, stage)
+        if lifecycle_name == "MEASURING":
+            pass
+        elif lifecycle_name == "STOPPED":
+            _commit(store, sid, stage)
+            _seed_attempt_with_interruption(
+                store, sid, 1, AttemptOutcome.STOPPED, minute=10
+            )
+        elif lifecycle_name == "INTERRUPTED":
+            _commit(store, sid, stage)
+            _seed_attempt_with_interruption(
+                store, sid, 1, AttemptOutcome.INTERRUPTED, minute=11
+            )
+        elif lifecycle_name == "PROTECTION_BLOCKED":
+            _commit(store, sid, stage)
+            store.save_protection(
+                sid,
+                ProtectionRecord(
+                    stage_task_id=sid,
+                    triggered=True,
+                    active=True,
+                    operator_cleared=False,
+                    trigger_reason="输入功率保护触发",
+                    triggered_round=1,
+                    triggered_point=_point(sid, stage).point,
+                ),
+            )
+        elif lifecycle_name == "MEASUREMENT_COMPLETE":
+            _commit_full_grid(store, sid, stage, grid)
+            store.save_attempt(
+                sid,
+                AttemptRecord(
+                    stage_task_id=sid,
+                    attempt_id=1,
+                    started_at=ROUND_STARTED,
+                    ended_at=ROUND_ENDED,
+                    outcome=AttemptOutcome.COMPLETED,
+                ),
+            )
+        else:
+            raise AssertionError(f"未知生命周期夹具: {lifecycle_name}")
+        self.assertIs(store.read_summary(sid).resume_state, ResumeLifecycleState[lifecycle_name])
+        self.assertIs(
+            store.read_summary(sid).delivery_status, TaskDeliveryStatus.MEASURING
+        )
+        return sid
+
+    def test_complete_delivery_x_lifecycle_matrix_rejected_at_store_level(self):
+        from domain.resume.models import ResumeLifecycleState
+
+        statuses = [
+            TaskDeliveryStatus.PENDING_PUBLISH,
+            TaskDeliveryStatus.PENDING_DELIVERY,
+            TaskDeliveryStatus.DELIVERY_FAILED,
+            TaskDeliveryStatus.REPAIRING,
+            TaskDeliveryStatus.DELIVERED,
+        ]
+        lifecycles = (
+            "MEASURING",
+            "STOPPED",
+            "INTERRUPTED",
+            "PROTECTION_BLOCKED",
+            "MEASUREMENT_COMPLETE",
+        )
+        case_index = 0
+        for status in statuses:
+            for lifecycle_name in lifecycles:
+                case_index += 1
+                with self.subTest(status=status.value, lifecycle=lifecycle_name):
+                    store, db = self._new_store(f"matrix-{case_index}")
+                    sibling = _create(store, "driver_mapping")
+                    sid = self._seed_lifecycle(store, "cable_loss", lifecycle_name)
+                    reason_field = (
+                        "交付异常原因"
+                        if status
+                        in (
+                            TaskDeliveryStatus.DELIVERY_FAILED,
+                            TaskDeliveryStatus.REPAIRING,
+                        )
+                        else None
+                    )
+                    with _raw_conn(db, isolation_level=None) as raw:
+                        raw.execute(
+                            "UPDATE stage_tasks SET delivery_status = ?, delivery_reason = ? "
+                            "WHERE stage_task_id = ?",
+                            (status.value, reason_field, sid),
+                        )
+                    summary = store.read_summary(sid)
+                    self.assertIs(summary.delivery_status, status)
+                    self.assertIs(
+                        summary.resume_state, ResumeLifecycleState[lifecycle_name]
+                    )
+                    before_all = _all_task_and_tombstone_rows(db)
+                    before_target = _stage_snapshot(db, sid)
+                    before_sibling = _stage_snapshot(db, sibling)
+                    with self.assertRaises(ResumeStoreError) as caught:
+                        store.retire_unfinished_task(sid)
+                    self.assertEqual(
+                        caught.exception.reason_code, "delivery_state_not_measuring"
+                    )
+                    self.assertTrue(caught.exception.reason_code)
+                    self.assertEqual(_all_task_and_tombstone_rows(db), before_all)
+                    self.assertEqual(_stage_snapshot(db, sid), before_target)
+                    self.assertEqual(_stage_snapshot(db, sibling), before_sibling)
+        self.assertEqual(len(TASK_SCOPED_TABLES), 12)
+
+    def test_mirror_mismatch_and_missing_mirror_raise_delivery_state_conflict(self):
+        store, db = self._new_store("mirror")
+        sid = _create(store, "cable_loss")
+        with _raw_conn(db, isolation_level=None) as raw:
+            raw.execute("DROP TRIGGER stage_tasks_delivery_update")
+            raw.execute(
+                "UPDATE delivery_states SET delivery_status = 'PENDING_DELIVERY' "
+                "WHERE stage_task_id = ?",
+                (sid,),
+            )
+        before = _all_task_and_tombstone_rows(db)
+        with self.assertRaises(ResumeStoreError) as conflict:
+            store.retire_unfinished_task(sid)
+        self.assertEqual(conflict.exception.reason_code, "delivery_state_conflict")
+        self.assertEqual(_all_task_and_tombstone_rows(db), before)
+
+        with _raw_conn(db, isolation_level=None) as raw:
+            raw.execute("DELETE FROM delivery_states WHERE stage_task_id = ?", (sid,))
+        with self.assertRaises(ResumeStoreError) as missing_mirror:
+            store.retire_unfinished_task(sid)
+        self.assertEqual(missing_mirror.exception.reason_code, "delivery_state_conflict")
+
+    def test_measurement_complete_facts_rejected_even_with_measuring_delivery(self):
+        from domain.resume.models import ResumeLifecycleState
+
+        # A. 持久测量完成事实为真但无任何尝试（delivery 与生命周期均 MEASURING）。
+        store, db = self._new_store("persisted-complete")
+        sid = _create(store, "cable_loss")
+        grid = _grid(sid, "cable_loss")
+        _commit_full_grid(store, sid, "cable_loss", grid)
+        with _connect(db) as conn:
+            self.assertTrue(store._persisted_measurement_complete(conn, sid))
+        summary = store.read_summary(sid)
+        self.assertIs(summary.delivery_status, TaskDeliveryStatus.MEASURING)
+        self.assertIs(summary.resume_state, ResumeLifecycleState.MEASURING)
+        before = _all_task_and_tombstone_rows(db)
+        with self.assertRaises(ResumeStoreError) as caught_a:
+            store.retire_unfinished_task(sid)
+        self.assertEqual(caught_a.exception.reason_code, "measurement_already_complete")
+        self.assertEqual(_all_task_and_tombstone_rows(db), before)
+
+        # B. 最新尝试 outcome='completed'（即使点未齐）且 delivery 仍 MEASURING。
+        store2, db2 = self._new_store("completed-attempt")
+        sid2 = _create(store2, "amplifier")
+        store2.save_attempt(
+            sid2,
+            AttemptRecord(
+                stage_task_id=sid2,
+                attempt_id=1,
+                started_at=ROUND_STARTED,
+                ended_at=ROUND_ENDED,
+                outcome=AttemptOutcome.COMPLETED,
+            ),
+        )
+        self.assertIs(
+            store2.read_summary(sid2).delivery_status, TaskDeliveryStatus.MEASURING
+        )
+        self.assertIs(
+            store2.read_summary(sid2).resume_state,
+            ResumeLifecycleState.MEASUREMENT_COMPLETE,
+        )
+        before2 = _all_task_and_tombstone_rows(db2)
+        with self.assertRaises(ResumeStoreError) as caught_b:
+            store2.retire_unfinished_task(sid2)
+        self.assertEqual(caught_b.exception.reason_code, "measurement_already_complete")
+        self.assertEqual(_all_task_and_tombstone_rows(db2), before2)
+
+        # C. 历史有 completed 尝试、后续又有 stopped 尝试且持久数据已完成：
+        # 持久完成事实仍独立拒绝（不能只看最新尝试 outcome）。
+        store3, db3 = self._new_store("history-completed")
+        sid3 = _create(store3, "cable_loss")
+        grid3 = _grid(sid3, "cable_loss")
+        _commit_full_grid(store3, sid3, "cable_loss", grid3)
+        store3.save_attempt(
+            sid3,
+            AttemptRecord(
+                stage_task_id=sid3,
+                attempt_id=1,
+                started_at=ROUND_STARTED,
+                ended_at=ROUND_ENDED,
+                outcome=AttemptOutcome.COMPLETED,
+            ),
+        )
+        _seed_attempt_with_interruption(
+            store3, sid3, 2, AttemptOutcome.STOPPED, minute=12
+        )
+        self.assertIs(
+            store3.read_summary(sid3).delivery_status, TaskDeliveryStatus.MEASURING
+        )
+        with self.assertRaises(ResumeStoreError) as caught_c:
+            store3.retire_unfinished_task(sid3)
+        self.assertEqual(caught_c.exception.reason_code, "measurement_already_complete")
+
+    def test_publish_intents_pending_and_unresolved_rejected_and_source_no_status_filter(self):
+        import ast
+        import inspect
+
+        from infrastructure.persistence import sqlite_resume_store as module
+
+        for status, extra in (
+            ("pending", {}),
+            (
+                "unresolved",
+                {
+                    "reason": "delivery_state_conflict",
+                    "detection_entry": "test",
+                    "handling_step": "S4.2",
+                },
+            ),
+        ):
+            with self.subTest(status=status):
+                store, db = self._new_store(f"intent-{status}")
+                sid = _create(store, "cable_loss")
+                now = CREATED_AT
+                with _raw_conn(db, isolation_level=None) as raw:
+                    raw.execute(
+                        "INSERT INTO publish_intents (stage_task_id, intent_id, status, reason, "
+                        "detection_entry, handling_step, created_at, updated_at) "
+                        "VALUES (?, 'i1', ?, ?, ?, ?, ?, ?)",
+                        (
+                            sid,
+                            status,
+                            extra.get("reason"),
+                            extra.get("detection_entry"),
+                            extra.get("handling_step"),
+                            now,
+                            now,
+                        ),
+                    )
+                before = _all_task_and_tombstone_rows(db)
+                with self.assertRaises(ResumeStoreError) as caught:
+                    store.retire_unfinished_task(sid)
+                self.assertEqual(caught.exception.reason_code, "publish_intent_exists")
+                self.assertEqual(_all_task_and_tombstone_rows(db), before)
+
+        import textwrap
+
+        tree = ast.parse(
+            textwrap.dedent(
+                inspect.getsource(module.SqliteResumeStore._guard_retire_eligibility)
+            )
+        )
+        joined_sql = " ".join(
+            node.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and "publish_intents" in node.value
+        )
+        self.assertIn("COUNT(*)", joined_sql)
+        self.assertIn("WHERE stage_task_id = ?", joined_sql)
+        self.assertNotIn("status", joined_sql.lower())
+
+    def test_tombstone_first_order_idempotency_no_writes_and_field_validation(self):
+        store, db = self._new_store("tomb-first")
+        sid = _create(store, "cable_loss")
+        sibling = _create(store, "amplifier")
+        _commit(store, sid, "cable_loss")
+        op_id = store.retire_unfinished_task(sid, reason_code="stage_task_delete")
+        tomb_before = _all_task_and_tombstone_rows(db)["retired_stage_task_ids"]
+
+        # 幂等重试不调用 _ensure_integrity / _guard_retire_eligibility，不执行任何 DML，
+        # 即使传入不同 reason_code 也返回首次 operation_id 且不改墓碑字段。
+        statements = []
+        real_open = store._open_rw_connection
+
+        def spy_open(path_arg):
+            inner = real_open(path_arg)
+            inner.set_trace_callback(statements.append)
+            return inner
+
+        with patch.object(
+            store,
+            "_ensure_integrity",
+            side_effect=AssertionError("幂等分支不得执行完整性守卫"),
+        ), patch.object(
+            store,
+            "_guard_retire_eligibility",
+            side_effect=AssertionError("幂等分支不得执行活动行守卫"),
+        ), patch.object(store, "_open_rw_connection", side_effect=spy_open):
+            again = store.retire_unfinished_task(sid, reason_code="another_reason")
+            self.assertEqual(again, op_id)
+        dml_statements = [
+            stmt
+            for stmt in statements
+            if stmt.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+        ]
+        self.assertEqual(dml_statements, [], f"幂等分支不得执行 DML: {dml_statements}")
+        self.assertEqual(
+            _all_task_and_tombstone_rows(db)["retired_stage_task_ids"], tomb_before
+        )
+
+        with _connect(db) as conn:
+            base_row = dict(
+                conn.execute(
+                    "SELECT * FROM retired_stage_task_ids WHERE stage_task_id = ?",
+                    (sid,),
+                ).fetchone()
+            )
+        bad_variants = [
+            {"original_created_at": ""},
+            {"original_created_at": None},
+            {"retired_at": ""},
+            {"delete_operation_id": ""},
+            {"reason_code": "   "},
+            {"audit_digest": "a" * 63},
+            {"audit_digest": "A" * 64},
+            {"audit_digest": "g" * 64},
+            {"run_id": "20261223T099999Z_otherid"},
+            {"stage": "amplifier"},
+        ]
+        for overrides in bad_variants:
+            with self.subTest(overrides=overrides):
+                forged = {**base_row, **overrides}
+                real_open_rw = store._open_rw_connection
+
+                def open_with_bad(path_arg, forged=forged):
+                    inner = real_open_rw(path_arg)
+
+                    def exec_proxy(sql, *a, **kw):
+                        result = inner.execute(sql, *a, **kw)
+                        if (
+                            isinstance(sql, str)
+                            and "SELECT * FROM retired_stage_task_ids WHERE stage_task_id = ?" in sql
+                        ):
+                            class _One:
+                                def fetchone(self_inner):
+                                    return forged
+
+                            return _One()
+                        return result
+
+                    return _ConnectionMethodProxy(inner, exec_proxy)
+
+                before_all = _all_task_and_tombstone_rows(db)
+                with patch.object(
+                    store, "_open_rw_connection", side_effect=open_with_bad
+                ):
+                    with self.assertRaises(ResumeStoreError) as bad_err:
+                        store.retire_unfinished_task(sid)
+                self.assertEqual(
+                    bad_err.exception.reason_code, "tombstone_identity_conflict"
+                )
+                self.assertEqual(_all_task_and_tombstone_rows(db), before_all)
+
+        # 不存在目标行且无墓碑：stage_task_not_found；库文件本身不存在也不建库。
+        missing_sid = build_stage_task_id("20261223T099999Z_missing", "cable_loss")
+        with self.assertRaises(ResumeStoreError) as nf:
+            store.retire_unfinished_task(missing_sid)
+        self.assertEqual(nf.exception.reason_code, "stage_task_not_found")
+
+        store2, db2 = self._new_store("missing-db-file")
+        sid2 = _create(store2, "cable_loss")
+        with _raw_conn(db2, isolation_level=None) as raw:
+            raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db2.unlink()
+        for suffix in ("-wal", "-shm"):
+            Path(f"{db2}{suffix}").unlink(missing_ok=True)
+        self.assertFalse(db2.exists())
+        with self.assertRaises(ResumeStoreError) as file_nf:
+            store2.retire_unfinished_task(sid2)
+        self.assertEqual(file_nf.exception.reason_code, "stage_task_not_found")
+        self.assertFalse(db2.exists(), "原语不得在删除失败时新建空库文件")
+
+        with _connect(db) as conn:
+            self.assertIsNotNone(
+                conn.execute(
+                    "SELECT 1 FROM stage_tasks WHERE stage_task_id = ?", (sibling,)
+                ).fetchone()
+            )
+
+    def test_create_task_anti_reuse_unique_and_new_run_same_stage_succeeds(self):
+        store, db = self._new_store("reuse")
+        sid = _create(store, "cable_loss")
+        store.retire_unfinished_task(sid)
+        for created in (CREATED_AT, "2026-12-26T00:00:00Z"):
+            with self.assertRaises(ResumeStoreError) as reuse:
+                store.create_task(
+                    CreateResumeTaskRequest(
+                        identity=StageTaskIdentity.create(RUN_ID, "cable_loss"),
+                        grid=_grid(sid, "cable_loss"),
+                        created_at=created,
+                        frozen_documents=(_config_document(sid),),
+                    )
+                )
+            self.assertEqual(reuse.exception.reason_code, "stage_task_id_retired")
+        with _connect(db) as conn:
+            idx_rows = conn.execute("PRAGMA index_list(stage_tasks)").fetchall()
+            unique_indexes = [r for r in idx_rows if int(r[2]) == 1]
+            cols_sets = [
+                tuple(
+                    info[2]
+                    for info in conn.execute(
+                        f"PRAGMA index_info({r[1]})"
+                    ).fetchall()
+                )
+                for r in unique_indexes
+            ]
+        self.assertIn(("run_id", "stage"), cols_sets)
+
+        new_sid = _create(store, "cable_loss", run_id="20261226T000000Z_newrun")
+        self.assertEqual(store.read_summary(new_sid).identity.stage_task_id, new_sid)
+
+    def test_rich_child_tables_counts_and_audit_digest_and_tombstone_columns(self):
+        from domain.resume.models import TASK_SCOPED_TABLES
+
+        store, db = self._new_store("rich-counts")
+        sid = _create(store, "cable_loss")
+        grid = _grid(sid, "cable_loss")
+        for freq, path in ((1.0, "path1"), (1.0, "path2"), (2.0, "path1")):
+            _commit_cable_coordinate(store, sid, freq, path)
+        _seed_attempt_with_interruption(store, sid, 1, AttemptOutcome.STOPPED, minute=20)
+        _seed_attempt_with_interruption(store, sid, 2, AttemptOutcome.STOPPED, minute=21)
+        store.save_recovery(
+            sid,
+            RecoveryRecord(
+                stage_task_id=sid,
+                attempt_id=2,
+                resumed_at="2026-12-23T02:22:00Z",
+                start_position=ResumeStartPosition(
+                    stage_task_id=sid,
+                    stage="cable_loss",
+                    scan_round=1,
+                    path="path1",
+                    frequency_ghz=1.0,
+                    power_dbm=None,
+                    target_input_dbm=None,
+                    reason="next_incomplete_path_frequency",
+                ),
+                explicit_continue=True,
+                safety_check_id="s14d-check",
+            ),
+        )
+        self.assertTrue(grid.planned_points_total >= 4)
+
+        sibling = _create(store, "driver_mapping")
+        _commit(store, sibling, "driver_mapping")
+        sibling_before = _stage_snapshot(db, sibling)
+        sibling_detail_before = store.load_task(sibling)
+
+        counts_before = {}
+        with _connect(db) as conn:
+            for table in TASK_SCOPED_TABLES:
+                counts_before[table] = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) FROM {table} WHERE stage_task_id = ?",
+                        (sid,),
+                    ).fetchone()[0]
+                )
+            created_before = conn.execute(
+                "SELECT created_at FROM stage_tasks WHERE stage_task_id = ?", (sid,)
+            ).fetchone()[0]
+        self.assertEqual(counts_before["points"], 3)
+        self.assertEqual(counts_before["attempts"], 2)
+        self.assertGreater(counts_before["interruptions"], 0)
+        self.assertGreater(counts_before["recoveries"], 0)
+
+        op_id = store.retire_unfinished_task(sid)
+        for table in TASK_SCOPED_TABLES:
+            remaining = [
+                row
+                for row in _raw_table_dicts(db, table)
+                if row.get("stage_task_id") == sid
+            ]
+            self.assertEqual(remaining, [], f"{table} 不应残留目标行")
+
+        with _connect(db) as conn:
+            cursor = conn.execute(
+                "SELECT * FROM retired_stage_task_ids WHERE stage_task_id = ?", (sid,)
+            )
+            cols = tuple(item[0] for item in cursor.description)
+            tomb_row = cursor.fetchone()
+        self.assertEqual(
+            cols,
+            (
+                "stage_task_id",
+                "run_id",
+                "stage",
+                "original_created_at",
+                "retired_at",
+                "delete_operation_id",
+                "reason_code",
+                "audit_digest",
+            ),
+        )
+        tomb = dict(tomb_row)
+        self.assertEqual(tomb["stage_task_id"], sid)
+        self.assertEqual(tomb["original_created_at"], created_before)
+        self.assertEqual(tomb["retired_at"], "2026-12-24T12:30:00Z")
+        self.assertNotEqual(tomb["original_created_at"], tomb["retired_at"])
+        self.assertEqual(tomb["delete_operation_id"], op_id)
+        self.assertEqual(tomb["reason_code"], "unfinished_stage_retired")
+
+        audit_input = {
+            "stage_task_id": sid,
+            "run_id": tomb["run_id"],
+            "stage": tomb["stage"],
+            "measurement_type": "cable_loss",
+            "formal_result_schema_version": "1.0",
+            "original_created_at": created_before,
+            "delivery_status": "MEASURING",
+            "retired_at": tomb["retired_at"],
+            "delete_operation_id": op_id,
+            "reason_code": tomb["reason_code"],
+            "deleted_row_counts": {k: counts_before[k] for k in TASK_SCOPED_TABLES},
+        }
+        expected_digest = hashlib.sha256(
+            json.dumps(
+                audit_input,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(tomb["audit_digest"], expected_digest)
+        self.assertEqual(_stage_snapshot(db, sibling), sibling_before)
+        self.assertEqual(store.load_task(sibling), sibling_detail_before)
+
+    def test_midway_failure_injection_points_and_exception_types_roll_back(self):
+        child_tables = [t for t in TASK_SCOPED_TABLES if t != "stage_tasks"]
+        self.assertEqual(len(child_tables), 11)
+        self.assertEqual(child_tables[0], "points")
+        self.assertEqual(child_tables[4], "frozen_documents")
+        self.assertEqual(child_tables[10], "publish_intents")
+        injection_points = (
+            ("after_child_1_points", "DELETE FROM points WHERE stage_task_id = ?"),
+            (
+                "after_child_5_frozen_documents",
+                "DELETE FROM frozen_documents WHERE stage_task_id = ?",
+            ),
+            (
+                "after_child_11_publish_intents",
+                "DELETE FROM publish_intents WHERE stage_task_id = ?",
+            ),
+            ("after_stage_tasks_delete", "DELETE FROM stage_tasks WHERE stage_task_id = ?"),
+            ("after_tombstone_insert", "INSERT INTO retired_stage_task_ids"),
+        )
+        case_idx = 0
+        for label, needle in injection_points:
+            for exc_factory in (
+                lambda: RuntimeError("injected failure"),
+                lambda: sqlite3.OperationalError("injected failure"),
+            ):
+                case_idx += 1
+                with self.subTest(
+                    point=label, exc=exc_factory().__class__.__name__
+                ):
+                    store, db = self._new_store(f"rollback-{case_idx}")
+                    sid = _create(store, "cable_loss")
+                    sibling = _create(store, "driver_mapping")
+                    _commit_cable_coordinate(store, sid, 1.0, "path1")
+                    _commit_cable_coordinate(store, sid, 2.0, "path1")
+                    _seed_attempt_with_interruption(
+                        store, sid, 1, AttemptOutcome.STOPPED, minute=31
+                    )
+                    store.save_recovery(
+                        sid,
+                        RecoveryRecord(
+                            stage_task_id=sid,
+                            attempt_id=1,
+                            resumed_at="2026-12-23T02:31:40Z",
+                            start_position=ResumeStartPosition(
+                                stage_task_id=sid,
+                                stage="cable_loss",
+                                scan_round=1,
+                                path="path1",
+                                frequency_ghz=1.0,
+                                power_dbm=None,
+                                target_input_dbm=None,
+                                reason="next_incomplete_path_frequency",
+                            ),
+                            explicit_continue=True,
+                            safety_check_id="s14d-rb",
+                        ),
+                    )
+                    _commit(store, sibling, "driver_mapping")
+                    before_all = _all_task_and_tombstone_rows(db)
+                    before_sibling_detail = store.load_task(sibling)
+
+                    real_open = store._open_rw_connection
+                    triggered = {"count": 0}
+
+                    def open_inject(
+                        path_arg,
+                        needle=needle,
+                        exc_factory=exc_factory,
+                        triggered=triggered,
+                    ):
+                        inner = real_open(path_arg)
+
+                        def exec_proxy(sql, *a, **kw):
+                            result = inner.execute(sql, *a, **kw)
+                            if (
+                                isinstance(sql, str)
+                                and needle in sql
+                                and triggered["count"] == 0
+                            ):
+                                triggered["count"] += 1
+                                raise exc_factory()
+                            return result
+
+                        return _ConnectionMethodProxy(inner, exec_proxy)
+
+                    with patch.object(
+                        store, "_open_rw_connection", side_effect=open_inject
+                    ):
+                        with self.assertRaises(ResumeStoreError) as caught_tx:
+                            store.retire_unfinished_task(sid)
+                    self.assertTrue(caught_tx.exception.reason_code)
+                    self.assertIsNotNone(caught_tx.exception.__cause__)
+                    self.assertEqual(
+                        triggered["count"], 1, f"注入点未触达: {label}"
+                    )
+                    self.assertEqual(_all_task_and_tombstone_rows(db), before_all)
+                    self.assertEqual(
+                        store.load_task(sibling), before_sibling_detail
+                    )
+
+        # 提交前注入（所有 DELETE 与墓碑 INSERT 完成后、COMMIT 前）。
+        store, db = self._new_store("rollback-precommit")
+        sid = _create(store, "cable_loss")
+        _commit_cable_coordinate(store, sid, 1.0, "path1")
+        before_all = _all_task_and_tombstone_rows(db)
+        real_verify = store._verify_retire_postconditions
+
+        def fail_after_postcheck(*args, **kwargs):
+            real_verify(*args, **kwargs)
+            raise sqlite3.OperationalError("injected right before commit")
+
+        with patch.object(
+            store, "_verify_retire_postconditions", side_effect=fail_after_postcheck
+        ):
+            with self.assertRaises(ResumeStoreError) as caught_precommit:
+                store.retire_unfinished_task(sid)
+        self.assertTrue(caught_precommit.exception.reason_code)
+        self.assertIsInstance(
+            caught_precommit.exception.__cause__, sqlite3.OperationalError
+        )
+        self.assertEqual(_all_task_and_tombstone_rows(db), before_all)
+        op_id = store.retire_unfinished_task(sid)
+        self.assertTrue(op_id)
+        self.assertEqual(
+            len(_all_task_and_tombstone_rows(db)["retired_stage_task_ids"]), 1
+        )
+
+    def test_subprocess_crash_before_commit_leaves_no_partial_delete_and_retry_succeeds(self):
+        import subprocess
+        import sys
+
+        for label, crash_sql in (
+            ("after-stage-delete", "DELETE FROM stage_tasks WHERE stage_task_id = ?"),
+            ("after-tombstone-insert", "INSERT INTO retired_stage_task_ids"),
+        ):
+            with self.subTest(crash_point=label):
+                sub_root = self.root / f"crash-{label}"
+                db = sub_root / "resume.sqlite3"
+                db.parent.mkdir(parents=True, exist_ok=True)
+                store = SqliteResumeStore(db, journal_mode="WAL", synchronous="FULL")
+                sid = _create(store, "cable_loss")
+                sibling = _create(store, "amplifier")
+                _commit_cable_coordinate(store, sid, 1.0, "path1")
+                _commit_cable_coordinate(store, sid, 2.0, "path1")
+                _commit(store, sibling, "amplifier", frequency=1.0)
+                before = _all_task_and_tombstone_rows(db)
+                repo_root = str(Path(__file__).resolve().parents[1])
+                code = (
+                    "import sys; "
+                    f"sys.path.insert(0, {repo_root!r}); "
+                    "from tests.test_resume_store import _run_retire_crash_child; "
+                    "_run_retire_crash_child(sys.argv[1], sys.argv[2], sys.argv[3])"
+                )
+                proc = subprocess.run(
+                    [sys.executable, "-B", "-c", code, str(db), sid, crash_sql],
+                    cwd=repo_root,
+                    capture_output=True,
+                    timeout=60,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    23,
+                    f"子进程未按预期在提交前硬退出: {proc.returncode}\n"
+                    f"{proc.stderr.decode('utf-8', errors='replace')}",
+                )
+                after_crash = _all_task_and_tombstone_rows(db)
+                self.assertEqual(
+                    after_crash, before, f"{label}: 崩溃后存在半删行或残留墓碑"
+                )
+                self.assertEqual(store.read_summary(sid).identity.stage_task_id, sid)
+                op_id = store.retire_unfinished_task(sid)
+                self.assertTrue(op_id)
+                self.assertEqual(
+                    len(_all_task_and_tombstone_rows(db)["retired_stage_task_ids"]), 1
+                )
+                with _connect(db) as conn:
+                    for table in TASK_SCOPED_TABLES:
+                        left = conn.execute(
+                            f"SELECT COUNT(*) FROM {table} WHERE stage_task_id = ?",
+                            (sid,),
+                        ).fetchone()[0]
+                        self.assertEqual(left, 0, f"{table} 重试后残留目标行")
+
+    def test_version_drift_and_corrupt_schema_map_to_resume_store_error(self):
+        from infrastructure.persistence import resume_schema
+
+        for bad_version in ("1", "99"):
+            with self.subTest(bad_version=bad_version):
+                store, db = self._new_store(f"ver-{bad_version}")
+                sid = _create(store, "cable_loss")
+                before = _all_task_and_tombstone_rows(db)
+                with _raw_conn(db, isolation_level=None) as raw:
+                    raw.execute(
+                        "UPDATE resume_meta SET value = ? WHERE key = 'schema_version'",
+                        (bad_version,),
+                    )
+                with self.assertRaises(ResumeStoreError) as caught:
+                    store.retire_unfinished_task(sid)
+                self.assertEqual(
+                    caught.exception.reason_code, "schema_version_unsupported"
+                )
+                self.assertEqual(
+                    _all_task_and_tombstone_rows(db)["retired_stage_task_ids"], ()
+                )
+                # 除版本值外其余行未变。
+                after = _all_task_and_tombstone_rows(db)
+                for table in (*TASK_SCOPED_TABLES, "retired_stage_task_ids"):
+                    self.assertEqual(after[table], before[table])
+                with _raw_conn(db, isolation_level=None) as raw:
+                    raw.execute(
+                        "UPDATE resume_meta SET value = ? WHERE key = 'schema_version'",
+                        (resume_schema.RESUME_SCHEMA_VERSION,),
+                    )
+
+        # 墓碑表缺失（schema 不完整）写前拒绝。
+        store, db = self._new_store("missing-tomb-table")
+        sid = _create(store, "cable_loss")
+        with _raw_conn(db, isolation_level=None) as raw:
+            raw.execute("DROP TABLE retired_stage_task_ids")
+        before = _all_task_and_tombstone_rows(db)
+        with self.assertRaises(ResumeStoreError):
+            store.retire_unfinished_task(sid)
+        self.assertEqual(_all_task_and_tombstone_rows(db), before)
+
+    def test_injected_integrity_failure_rejects_with_store_error_and_zero_write(self):
+        store, db = self._new_store("integrity-fail")
+        sid = _create(store, "cable_loss")
+        before = _all_task_and_tombstone_rows(db)
+        with patch.object(
+            store,
+            "_ensure_integrity",
+            side_effect=ResumeStoreCorruptionError("injected integrity failure"),
+        ):
+            with self.assertRaises(ResumeStoreError) as caught:
+                store.retire_unfinished_task(sid)
+        self.assertIsInstance(caught.exception, ResumeStoreCorruptionError)
+        self.assertEqual(_all_task_and_tombstone_rows(db), before)
+
+        with patch.object(
+            store,
+            "_ensure_integrity",
+            side_effect=sqlite3.DatabaseError("injected database read error"),
+        ):
+            with self.assertRaises(ResumeStoreError) as caught_db:
+                store.retire_unfinished_task(sid)
+        self.assertEqual(caught_db.exception.reason_code, "store_read_error")
+        self.assertEqual(_all_task_and_tombstone_rows(db), before)
+
+    def test_active_attempt_unresolved_then_lease_reconcile_then_delete_succeeds(self):
+        from infrastructure.persistence.resume_session_lock import ResumeSessionOwnership
+
+        ownership = ResumeSessionOwnership(self.root / "runs")
+        store, db = self._new_store("active-reconcile")
+        run_id = RUN_ID
+        sid = _create(store, "cable_loss")
+        store.save_attempt(
+            sid,
+            AttemptRecord(
+                stage_task_id=sid,
+                attempt_id=1,
+                started_at=ROUND_STARTED,
+                ended_at=None,
+                outcome=AttemptOutcome.ACTIVE,
+            ),
+        )
+        active_before = store.load_task(sid).attempts
+        self.assertEqual(len(active_before), 1)
+        self.assertIs(active_before[0].outcome, AttemptOutcome.ACTIVE)
+        before_rows = _all_task_and_tombstone_rows(db)
+
+        # 原语拒绝未核清 ACTIVE，且不自行关闭/改写尝试行，不写墓碑。
+        with self.assertRaises(ResumeStoreError) as caught:
+            store.retire_unfinished_task(sid)
+        self.assertEqual(caught.exception.reason_code, "active_attempt_unresolved")
+        self.assertEqual(_all_task_and_tombstone_rows(db), before_rows)
+        attempts_after_reject = store.load_task(sid).attempts
+        self.assertEqual(attempts_after_reject, active_before)
+        self.assertIs(
+            attempts_after_reject[0].outcome, AttemptOutcome.ACTIVE
+        )
+
+        # 合法测量租约持有者取得会话后由凭证机制独立重整为 INTERRUPTED；释放锁后再删成功。
+        with ownership.session(run_id, store) as lease:
+            self.assertEqual(len(lease.reconciled_attempts), 1)
+            self.assertIs(
+                lease.reconciled_attempts[0].outcome, AttemptOutcome.INTERRUPTED
+            )
+            # 租约仍持有时原语拒绝 ACTIVE 已核清但会话仍活动由服务守卫把关；
+            # 此处原语在退出锁后执行，先确认 ACTIVE 已不在 attempts 中。
+        attempts_after_lease = store.load_task(sid).attempts
+        self.assertEqual(len(attempts_after_lease), 1)
+        self.assertIs(attempts_after_lease[0].outcome, AttemptOutcome.INTERRUPTED)
+        self.assertFalse(attempts_after_lease[0].interruption.time_known)
+        self.assertFalse(attempts_after_lease[0].interruption.reason_known)
+
+        op_id = store.retire_unfinished_task(sid)
+        self.assertTrue(op_id)
+        tombstones = _all_task_and_tombstone_rows(db)["retired_stage_task_ids"]
+        self.assertEqual(len(tombstones), 1)
+        self.assertEqual(dict(tombstones[0])["reason_code"], "unfinished_stage_retired")
+
+    def test_tombstone_active_coexistence_and_input_validation_rejected(self):
+        store, db = self._new_store("coexist")
+        sid = _create(store, "cable_loss")
+        # 保存活动行完整快照供并存注入使用。
+        with _connect(db) as conn:
+            task_row = dict(
+                conn.execute(
+                    "SELECT * FROM stage_tasks WHERE stage_task_id = ?", (sid,)
+                ).fetchone()
+            )
+            mirror_row = dict(
+                conn.execute(
+                    "SELECT * FROM delivery_states WHERE stage_task_id = ?", (sid,)
+                ).fetchone()
+            )
+        store.retire_unfinished_task(sid)
+        tomb_before = _all_task_and_tombstone_rows(db)["retired_stage_task_ids"]
+
+        # 伪造并存：把活动行与镜像行插回（绕过 stage_tasks 删除触发器只清子表后回插行）。
+        with _raw_conn(db, isolation_level=None) as raw:
+            cols_t = ", ".join(task_row.keys())
+            raw.execute(
+                f"INSERT INTO stage_tasks ({cols_t}) VALUES ({', '.join('?' for _ in task_row)})",
+                tuple(task_row.values()),
+            )
+            raw.execute(
+                "DELETE FROM delivery_states WHERE stage_task_id = ?", (sid,)
+            )
+            raw.execute(
+                f"INSERT INTO delivery_states ({', '.join(mirror_row.keys())}) VALUES ({', '.join('?' for _ in mirror_row)})",
+                tuple(mirror_row.values()),
+            )
+        coexist_before = _all_task_and_tombstone_rows(db)
+        with self.assertRaises(ResumeStoreError) as caught:
+            store.retire_unfinished_task(sid)
+        self.assertEqual(caught.exception.reason_code, "tombstone_active_conflict")
+        self.assertEqual(_all_task_and_tombstone_rows(db), coexist_before)
+        self.assertEqual(
+            _all_task_and_tombstone_rows(db)["retired_stage_task_ids"], tomb_before
+        )
+
+        for bad_reason in ("", "   ", " leading", "trailing ", None):
+            with self.subTest(bad_reason=bad_reason):
+                with self.assertRaises(ResumeStoreError) as r_err:
+                    store.retire_unfinished_task(sid, reason_code=bad_reason)
+                self.assertEqual(r_err.exception.reason_code, "invalid_reason_code")
+        for bad_sid in ("not-a-stage-task-id", "badrun:unknown_stage"):
+            with self.subTest(bad_sid=bad_sid):
+                with self.assertRaises(ResumeStoreError) as s_err:
+                    store.retire_unfinished_task(bad_sid)
+                self.assertEqual(s_err.exception.reason_code, "invalid_stage_task_id")
+        self.assertEqual(_all_task_and_tombstone_rows(db), coexist_before)
+
+    def test_b2_sqlite_errors_in_body_and_precheck_become_resume_store_error_and_roll_back(self):
+        """B2：事务体内/预检 sqlite3.OperationalError、DatabaseError 统一转 ResumeStoreError 且全表回滚。"""
+
+        def make_proxy_exec(real_open, match_sql, exc_factory, counter):
+            def open_inject(path_arg):
+                inner = real_open(path_arg)
+
+                def exec_proxy(sql, *a, **kw):
+                    if (
+                        isinstance(sql, str)
+                        and match_sql in sql
+                        and counter["count"] == 0
+                    ):
+                        counter["count"] += 1
+                        raise exc_factory()
+                    return inner.execute(sql, *a, **kw)
+
+                return _ConnectionMethodProxy(inner, exec_proxy)
+
+            return open_inject
+
+        scenarios = [
+            ("child_delete_operational", "DELETE FROM points WHERE stage_task_id = ?", lambda: sqlite3.OperationalError("injected SQLITE_IOERR mid-delete")),
+            ("tombstone_insert_database", "INSERT INTO retired_stage_task_ids", lambda: sqlite3.DatabaseError("injected database write failure")),
+            ("body_integrity_database", "SELECT stage_task_id, kind, sha256, byte_size, body", lambda: sqlite3.DatabaseError("injected database integrity read failure")),
+        ]
+        for label, needle, exc_factory in scenarios:
+            with self.subTest(label=label):
+                store, db = self._new_store(f"b2-sqlite-{label}")
+                sid = _create(store, "cable_loss")
+                sibling = _create(store, "driver_mapping")
+                _commit(store, sid, "cable_loss")
+                _commit(store, sibling, "driver_mapping")
+                before_all = _all_task_and_tombstone_rows(db)
+                sibling_before = store.load_task(sibling)
+                counter = {"count": 0}
+                real_open = store._open_rw_connection
+
+                open_inject = make_proxy_exec(real_open, needle, exc_factory, counter)
+                with patch.object(store, "_open_rw_connection", side_effect=open_inject):
+                    with self.assertRaises(ResumeStoreError) as caught:
+                        store.retire_unfinished_task(sid)
+                self.assertEqual(counter["count"], 1, f"{label}: 注入点未触达")
+                self.assertTrue(isinstance(caught.exception.reason_code, str) and caught.exception.reason_code.strip())
+                self.assertIsInstance(caught.exception.__cause__, sqlite3.Error)
+                self.assertEqual(_all_task_and_tombstone_rows(db), before_all)
+                self.assertEqual(store.load_task(sibling), sibling_before)
+
+        # 真正 COMMIT 阶段失败（_transaction 的 with connection: 退出提交失败）：统一转换且整体回滚。
+        store_commit, db_commit = self._new_store("b2-sqlite-commit")
+        sid_commit = _create(store_commit, "cable_loss")
+        _commit(store_commit, sid_commit, "cable_loss")
+        before_commit = _all_task_and_tombstone_rows(db_commit)
+        commit_counter = {"count": 0}
+        real_open_commit = store_commit._open_rw_connection
+
+        class _CommitFailProxy(_ConnectionMethodProxy):
+            def __exit__(self, exc_type, exc, tb):
+                if exc_type is None and commit_counter["count"] == 0:
+                    commit_counter["count"] += 1
+                    self._connection.rollback()
+                    raise sqlite3.OperationalError("injected COMMIT failure")
+                return super().__exit__(exc_type, exc, tb)
+
+        def open_commit_fail_real(path_arg):
+            inner = real_open_commit(path_arg)
+            proxy = _CommitFailProxy(inner, lambda sql, *a, **kw: inner.execute(sql, *a, **kw))
+            return proxy
+
+        with patch.object(store_commit, "_open_rw_connection", side_effect=open_commit_fail_real):
+            with self.assertRaises(ResumeStoreError) as commit_caught:
+                store_commit.retire_unfinished_task(sid_commit)
+        self.assertEqual(commit_counter["count"], 1, "COMMIT 阶段注入点未触达")
+        self.assertTrue(commit_caught.exception.reason_code)
+        self.assertIsInstance(commit_caught.exception.__cause__, sqlite3.OperationalError)
+        self.assertEqual(_all_task_and_tombstone_rows(db_commit), before_commit)
+
+        # 预检打开阶段 _open_ro_uri 抛 OperationalError（非事务体内）同样不裸漏 sqlite3.Error。
+        store2, db2 = self._new_store("b2-precheck-open")
+        sid2 = _create(store2, "cable_loss")
+        before2 = _all_task_and_tombstone_rows(db2)
+        precheck_open = {"count": 0}
+
+        def ro_inject(*args, **kwargs):
+            precheck_open["count"] += 1
+            raise sqlite3.OperationalError("injected ro precheck failure")
+
+        with patch.object(store2, "_open_ro_uri", side_effect=ro_inject):
+            with self.assertRaises(ResumeStoreError) as precheck_caught:
+                store2.retire_unfinished_task(sid2)
+        self.assertEqual(precheck_open["count"], 1)
+        self.assertTrue(precheck_caught.exception.reason_code)
+        self.assertIsInstance(precheck_caught.exception.__cause__, sqlite3.OperationalError)
+        self.assertEqual(_all_task_and_tombstone_rows(db2), before2)
+
+    def test_p2b_and_domain_corrupt_fields_normalize_to_store_corruption_and_keep_scene(self):
+        """P2b / 域损坏：SQL CHECK 可放行的域非法 JSON 分别触发 ResumeContractError/TypeError/KeyError 并归一。"""
+
+        def insert_bad_protection(raw, sid):
+            raw.execute(
+                "INSERT INTO protection_states (stage_task_id, triggered, active, "
+                "operator_cleared, trigger_reason, triggered_round, "
+                "triggered_point_json, updated_at) VALUES (?, 1, 1, 0, 'corrupt', 1, ?, ?)",
+                (sid, json.dumps({"stage_task_id": sid}), CREATED_AT),
+            )
+            return (
+                "DELETE FROM protection_states WHERE stage_task_id = ?",
+                (sid,),
+            )
+
+        # 三个夹具均为 SQL CHECK（仅约束 length(json)>0 等）允许落库的域非法内容，
+        # 在守卫段自然抛出 ResumeContractError / TypeError / KeyError（非 mock 注入异常类型）。
+        cases = [
+            (
+                "p2b_completed_paths_path9_contract_error",
+                "UPDATE completion_markers SET completed_paths_json = ? WHERE stage_task_id = ?",
+                lambda sid: ('["path9"]', sid),
+                ResumeContractError,
+            ),
+            (
+                "completed_paths_scalar_type_error",
+                "UPDATE completion_markers SET completed_paths_json = ? WHERE stage_task_id = ?",
+                lambda sid: ("123", sid),
+                TypeError,
+            ),
+            (
+                "triggered_point_missing_field_key_error",
+                "CUSTOM_PROTECTION",
+                insert_bad_protection,
+                KeyError,
+            ),
+        ]
+
+        for label, sql_template, param_factory, cause_type in cases:
+            with self.subTest(case=label):
+                store, db = self._new_store(f"p2b-{label}")
+                sid = _create(store, "cable_loss")
+                sibling = _create(store, "driver_mapping")
+                _commit(store, sibling, "driver_mapping")
+                # 正对照：同样种子的干净目标在隔离库中可删，证明拒删非夹具本身不可删。
+                control_store, _control_db = self._new_store(f"p2b-control-{label}")
+                control_sid = _create(control_store, "cable_loss")
+                self.assertTrue(control_store.retire_unfinished_task(control_sid))
+
+                original_json = None
+                with _raw_conn(db, isolation_level=None) as raw:
+                    if sql_template == "CUSTOM_PROTECTION":
+                        undo_sql, undo_args = param_factory(raw, sid)
+                    else:
+                        original_json = raw.execute(
+                            "SELECT completed_paths_json FROM completion_markers WHERE stage_task_id = ?",
+                            (sid,),
+                        ).fetchone()[0]
+                        raw.execute(sql_template, param_factory(sid))
+                        undo_sql = None
+                        undo_args = None
+
+                before_all = _all_task_and_tombstone_rows(db)
+                sibling_before = store.load_task(sibling)
+                with self.assertRaises(ResumeStoreError) as caught:
+                    store.retire_unfinished_task(sid)
+                self.assertIsInstance(caught.exception, ResumeStoreCorruptionError)
+                self.assertEqual(caught.exception.reason_code, "store_corrupt")
+                self.assertIsInstance(caught.exception.__cause__, cause_type)
+                self.assertEqual(_all_task_and_tombstone_rows(db), before_all)
+                self.assertEqual(store.load_task(sibling), sibling_before)
+
+                # 恢复合法域内容后同一库删除成功，证明拒删确由域损坏触发且零残留写入。
+                with _raw_conn(db, isolation_level=None) as raw:
+                    if undo_sql is not None:
+                        raw.execute(undo_sql, undo_args)
+                    else:
+                        raw.execute(sql_template, (original_json, sid))
+                op_id = store.retire_unfinished_task(sid)
+                self.assertTrue(op_id)
+                with _connect(db) as check_conn:
+                    left_tasks = check_conn.execute(
+                        "SELECT COUNT(*) FROM stage_tasks WHERE stage_task_id = ?",
+                        (sid,),
+                    ).fetchone()[0]
+                    left_tombs = check_conn.execute(
+                        "SELECT COUNT(*) FROM retired_stage_task_ids WHERE stage_task_id = ?",
+                        (sid,),
+                    ).fetchone()[0]
+                self.assertEqual(left_tasks, 0)
+                self.assertEqual(left_tombs, 1)
+
+
+def _raw_table_dicts(db_path, table):
+    with _connect(db_path) as connection:
+        return [
+            dict(row) for row in connection.execute(f"SELECT * FROM {table}").fetchall()
+        ]
 
 
 if __name__ == "__main__":

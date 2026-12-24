@@ -10,7 +10,9 @@
 - 持有该文件第 0 字节的 OS 排他锁覆盖整个测量会话（而非单次文件操作）；进程退出或
   崩溃由操作系统释放句柄锁。锁文件只增创建、不清空、不改写已有内容、不删除。
 - 锁顺序固定为「会话排他锁 -> 短存储锁（``runs.lock``） -> SQLite 事务」，绝不在持有
-  短存储锁时阻塞等待会话锁；同一线程重入计数，不同线程与不同进程互斥。
+  短存储锁时阻塞等待会话锁；会话锁与测量租约采用**非重入排他**：同一线程、其它线程
+  或其它进程任一持有时，再次获取一律立即抛 ``ResumeSessionBusyError``，退出只释放
+  本层取得的 OS 句柄锁，不清空或删除 ``.lock`` 文件。
 - 尝试开始/关闭持久化在 S1.2 ``SqliteResumeStore`` 的 ``attempts``/``interruptions``
   表（唯一尝试状态来源，不在 ``.run-control`` 写任何尝试文件或事件）。
 - 只有成功取得会话排他锁之后，才把库内遗留 ``ACTIVE`` 尝试推断为异常中断，时间/原因
@@ -37,7 +39,10 @@ from application.ports.run_repository import (
     RunRepositoryBusyError,
     RunRepositoryLockError,
 )
-from application.resume.management_service import reconcile_unclosed_attempts
+from application.resume.management_service import (
+    _LeaseToken,
+    _reconcile_unclosed_attempts_with_lease,
+)
 from domain.resume.models import (
     AttemptOutcome,
     AttemptRecord,
@@ -161,7 +166,11 @@ def hold_session_lock(
     poll_interval: float = 0.02,
     operation: str = "session_lock",
 ) -> Iterator[SessionLockHandle]:
-    """限时持有运行容器的跨进程会话排他锁；同线程可重入，退出不删除锁文件。"""
+    """限时持有运行容器的跨进程非重入会话排他锁；退出不删除或清空锁文件。
+
+    本线程已持有会话锁（无论测量租约或管理守卫）时立即抛 ``ResumeSessionBusyError``
+    （不等待 ``timeout``、不进入临界区）；其它线程/进程持有时按 ``timeout`` 限时拒绝。
+    """
     if not isinstance(operation, str) or not operation.strip():
         raise ValueError("operation 必须是非空字符串")
     budget = float(timeout)
@@ -183,17 +192,13 @@ def hold_session_lock(
     key = os.path.normcase(str(lock_path))
     tls_map = _tls_held()
 
-    existing = tls_map.get(key)
-    if existing is not None:
-        # 同线程重入：复用已持有的 OS 锁句柄，退出只减计数，绝不提前释放外层锁。
-        existing["depth"] += 1
-        try:
-            yield SessionLockHandle(
-                run_id=run_id, lock_path=lock_path, digest=identity.digest
-            )
-        finally:
-            existing["depth"] -= 1
-        return
+    if key in tls_map:
+        raise ResumeSessionBusyError(
+            f"运行 {run_id} 会话锁已由当前线程持有（非重入），操作 {operation} 拒绝重入",
+            run_id=run_id,
+            operation=operation,
+            timeout_seconds=0.0,
+        )
 
     deadline = time.monotonic() + budget
     handle = None
@@ -233,7 +238,7 @@ def hold_session_lock(
                 commit_state="not_committed",
             ) from error
 
-        tls_map[key] = {"handle": handle, "depth": 1}
+        tls_map[key] = {"handle": handle}
         stored = True
         yield SessionLockHandle(
             run_id=run_id, lock_path=lock_path, digest=identity.digest
@@ -268,17 +273,17 @@ def hold_session_lock(
 
 
 def is_session_lock_active(root: PathLike, run_id: str) -> bool:
-    """非阻塞探测会话锁是否被**其它**线程或进程持有；不改变锁文件或任何状态。
+    """非阻塞探测会话锁是否被持有（含当前线程、其它线程或进程）；不改任何状态。
 
-    当前线程已经持有该会话守卫时，由于锁的排他性可证明没有其它会话同时持有，
-    返回 ``False``（便于嵌套管理入口重入）。不持有且锁文件不存在时直接返回
-    ``False``，不创建任何目录或文件。
+    只要会话锁/租约仍被本线程或外部持有即返回 ``True``（活动会话一律拒绝破坏性
+    管理操作）。锁未被持有且锁文件不存在时直接返回 ``False``，全程不创建任何
+    目录或 ``.lock`` 文件、不清空不改写锁文件。
     """
     identity = run_lock_identity(root, run_id)
     lock_path = identity.control_directory / SESSIONS_DIRNAME / f"{identity.digest}.lock"
     key = os.path.normcase(str(lock_path))
     if key in _tls_held():
-        return False
+        return True
     if not lock_path.exists():
         return False
     if os.name != "nt" or msvcrt is None:
@@ -351,6 +356,8 @@ class ResumeSessionLease:
         self.timeout = float(timeout)
         self._clock = clock if clock is not None else _utc_now_text
         self._guard_cm = None
+        self._entered = False
+        self._lease_token: _LeaseToken | None = None
         self._open_attempts: dict[str, tuple[int, str]] = {}
         self.reconciled_attempts: tuple[AttemptRecord, ...] = ()
 
@@ -363,8 +370,9 @@ class ResumeSessionLease:
         return self._guard_cm is not None
 
     def __enter__(self) -> "ResumeSessionLease":
-        if self._guard_cm is not None:
-            raise RuntimeError("会话租约已经处于持有状态，不能重复进入")
+        if self._guard_cm is not None or self._entered:
+            raise RuntimeError("会话租约已经处于持有状态或已使用，不能重复进入")
+        # 非重入 hold_session_lock：同线程已持会话锁/租约时立即抛 ResumeSessionBusyError。
         guard_cm = hold_session_lock(
             self.root,
             self.run_id,
@@ -372,15 +380,35 @@ class ResumeSessionLease:
             operation="measurement_session",
         )
         guard_cm.__enter__()
-        try:
-            # 仅当 OS 会话锁已成功取得后才执行异常退出推断与尝试读写。
-            self.reconciled_attempts = reconcile_unclosed_attempts(
-                self.store, self.run_id
-            )
-        except (ResumeStoreError, OSError, ValueError):
-            guard_cm.__exit__(*sys.exc_info())
-            raise
         self._guard_cm = guard_cm
+        self._entered = True
+        lock_key = os.path.normcase(str(session_lock_path(self.root, self.run_id)))
+        lock_handle = _tls_held().get(lock_key, {}).get("handle")
+
+        token = _LeaseToken._issue(
+            run_id=self.run_id,
+            store=self.store,
+            lease_ref=self,
+            owner_thread_id=threading.get_ident(),
+            held_check=lambda: (
+                self._guard_cm is not None
+                and _tls_held().get(lock_key, {}).get("handle") is lock_handle
+            ),
+        )
+        self._lease_token = token
+        entered_ok = False
+        try:
+            # 仅当 OS 会话锁已成功取得后才执行凭证校验的异常退出推断与尝试读写。
+            self.reconciled_attempts = _reconcile_unclosed_attempts_with_lease(
+                self.store, token, self.run_id
+            )
+            entered_ok = True
+        finally:
+            if not entered_ok:
+                token.active = False
+                self._lease_token = None
+                self._guard_cm = None
+                guard_cm.__exit__(*sys.exc_info())
         return self
 
     def _require_held(self) -> None:
@@ -497,6 +525,11 @@ class ResumeSessionLease:
                     self.close_attempt(stage_task_id, kind=InterruptionKind.ABNORMAL_EXIT)
             except (ResumeStoreError, OSError, ValueError) as error:
                 cleanup_failures.append(f"{stage_task_id}: {error}")
+        # 收尾期间 token 保持有效、held 保持 True；释放 OS 句柄前先失效并清空 token。
+        token = self._lease_token
+        self._lease_token = None
+        if token is not None:
+            token.active = False
         self._guard_cm = None
         guard_cm.__exit__(exc_type, exc, tb)
         if cleanup_failures:
@@ -531,7 +564,7 @@ class ResumeSessionOwnership:
         self, run_id: str, *, timeout: float = 0.0, operation: str = "management"
     ) -> AbstractContextManager[SessionLockHandle]:
         budget = self.default_timeout if timeout is None else float(timeout)
-        return hold_session_lock(
+        return hold_session_guard(
             self.root, run_id, timeout=budget, operation=operation
         )
 
@@ -557,7 +590,21 @@ class ResumeSessionOwnership:
 
 # 便于按语义检索的等价别名（同一实现，不是第二套协议）。
 is_session_active = is_session_lock_active
-hold_session_guard = hold_session_lock
+
+
+def hold_session_guard(
+    root: PathLike,
+    run_id: str,
+    *,
+    timeout: float = 0.0,
+    operation: str = "management",
+) -> AbstractContextManager[SessionLockHandle]:
+    """非重入管理会话守卫（委托同一非重入 ``hold_session_lock``）。
+
+    本线程已持测量租约或管理守卫、或其它线程/进程持会话锁时立即抛
+    ``ResumeSessionBusyError``；退出只释放本层句柄锁，不清空/删除锁文件。
+    """
+    return hold_session_lock(root, run_id, timeout=timeout, operation=operation)
 
 
 __all__ = [

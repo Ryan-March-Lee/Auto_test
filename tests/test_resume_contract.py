@@ -1957,11 +1957,13 @@ class ResumeLifecycleStateMachineTests(unittest.TestCase):
                 "save_protection",
                 "update_display_name",
                 "retire_unfinished_task",
+                "close_stale_active_attempts",
             }
             <= store
         )
         self.assertNotIn("delete_task", store)
         self.assertNotIn("retire_unfinished_task", read_only)
+        self.assertNotIn("close_stale_active_attempts", read_only)
         forbidded_read_only_actions = {
             "start",
             "start_measurement",

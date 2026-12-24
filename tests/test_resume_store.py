@@ -135,14 +135,14 @@ def _grid(
     )
 
 
-def _create(store, stage, *, calibration=False, grid=None):
-    stage_task_id = build_stage_task_id(RUN_ID, stage)
+def _create(store, stage, *, calibration=False, grid=None, run_id=RUN_ID):
+    stage_task_id = build_stage_task_id(run_id, stage)
     documents = [_config_document(stage_task_id)]
     if calibration:
         documents.append(_calibration_document(stage_task_id))
     store.create_task(
         CreateResumeTaskRequest(
-            identity=StageTaskIdentity.create(RUN_ID, stage),
+            identity=StageTaskIdentity.create(run_id, stage),
             grid=grid if grid is not None else _grid(stage_task_id, stage),
             created_at=CREATED_AT,
             frozen_documents=tuple(documents),
@@ -2580,13 +2580,217 @@ class ResumeRetireUnfinishedTaskTests(unittest.TestCase):
         management = ResumeManagementService(
             self.store, ownership=ResumeSessionOwnership(self.directory)
         )
-        # a 范围：hold_session_guard（当前候选可同线程重入，b 改非重入），管理服务不自行
+        # b 已改非重入会话守卫：此处当前线程未持会话锁故进入守卫，管理服务不自行
         # 重整 ACTIVE，由原语拒绝 active_attempt_unresolved 并转为 ResumeManagementError。
         with self.assertRaises(ResumeManagementError) as caught:
             management.delete_task(DeleteResumeTaskRequest(stage_task_id=sid))
         self.assertEqual(caught.exception.reason_code, "active_attempt_unresolved")
         self.assertIs(
             self.store.load_task(sid).attempts[0].outcome, AttemptOutcome.ACTIVE
+        )
+
+
+class CloseStaleActiveAttemptsTests(unittest.TestCase):
+    """S1.4b ``close_stale_active_attempts`` 单事务原子尝试重整原语。"""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self._directory.cleanup)
+        self.directory = Path(self._directory.name)
+        self.database = self.directory / "resume.sqlite3"
+        self.store = SqliteResumeStore(
+            self.database,
+            journal_mode="WAL",
+            synchronous="FULL",
+        )
+
+    @staticmethod
+    def _active(stage_task_id, attempt_id=1, started_at=ROUND_STARTED):
+        return AttemptRecord(
+            stage_task_id=stage_task_id,
+            attempt_id=attempt_id,
+            started_at=started_at,
+            ended_at=None,
+            outcome=AttemptOutcome.ACTIVE,
+        )
+
+    def test_single_transaction_scopes_to_run_and_optional_stage(self):
+        cable = _create(self.store, "cable_loss")
+        amp = _create(self.store, "amplifier")
+        other = _create(
+            self.store,
+            "cable_loss",
+            run_id="20261223T010299Z_otherrun",
+        )
+        for sid in (cable, amp, other):
+            self.store.save_attempt(sid, self._active(sid, 1))
+        _commit(self.store, cable, "cable_loss", frequency=1.0)
+        _commit(self.store, other, "cable_loss", frequency=2.0)
+        # 加一个历史已结束 STOPPED 尝试与恢复行，确认不被改写。
+        stopped_interruption = InterruptionRecord(
+            stage_task_id=cable,
+            attempt_id=2,
+            started_at="2026-12-23T01:03:00Z",
+            interrupted_at="2026-12-23T01:04:00Z",
+            time_known=True,
+            reason_known=True,
+            kind=InterruptionKind.MANUAL_STOP,
+            abnormal=False,
+        )
+        self.store.save_attempt(
+            cable,
+            AttemptRecord(
+                stage_task_id=cable,
+                attempt_id=2,
+                started_at="2026-12-23T01:03:00Z",
+                ended_at="2026-12-23T01:04:00Z",
+                outcome=AttemptOutcome.STOPPED,
+                interruption=stopped_interruption,
+            ),
+        )
+        start_pos = ResumeStartPosition(
+            stage_task_id=cable,
+            stage="cable_loss",
+            scan_round=2,
+            path="path1",
+            frequency_ghz=2.0,
+            power_dbm=None,
+            target_input_dbm=None,
+            reason="next_incomplete_path_frequency",
+        )
+        self.store.save_recovery(
+            cable,
+            RecoveryRecord(
+                stage_task_id=cable,
+                attempt_id=1,
+                resumed_at="2026-12-23T01:05:00Z",
+                start_position=start_pos,
+                explicit_continue=True,
+                safety_check_id="chk-prior",
+            ),
+        )
+        before_cable = _stage_snapshot(self.database, cable)
+        before_amp = _stage_snapshot(self.database, amp)
+        before_other = _stage_snapshot(self.database, other)
+
+        # 1) 指定阶段：只关闭 cable 的 ACTIVE 尝试，amp/other 的 ACTIVE 不动。
+        closed = self.store.close_stale_active_attempts(RUN_ID, stage_task_id=cable)
+        self.assertEqual(len(closed), 1)
+        cable_attempts = self.store.load_task(cable).attempts
+        self.assertEqual(len(cable_attempts), 2)  # 不新增尝试行，原地更新 ACTIVE 行
+        by_id = {a.attempt_id: a for a in cable_attempts}
+        rec1 = by_id[1]
+        self.assertIs(rec1.outcome, AttemptOutcome.INTERRUPTED)
+        self.assertIsNone(rec1.ended_at)
+        self.assertEqual(rec1.started_at, ROUND_STARTED)
+        interruption = rec1.interruption
+        self.assertIsNotNone(interruption)
+        self.assertIsNone(interruption.interrupted_at)
+        self.assertFalse(interruption.time_known)
+        self.assertFalse(interruption.reason_known)
+        self.assertIsNone(interruption.kind)
+        self.assertTrue(interruption.abnormal)
+        self.assertIsNotNone(interruption.recovery_position)
+        self.assertEqual(
+            interruption.recovery_position,
+            self.store.read_progress(cable).last_committed,
+        )
+        self.assertEqual(interruption.recovery_position.valid_points, 1)
+        self.assertEqual(by_id[2].outcome, AttemptOutcome.STOPPED)
+        self.assertEqual(by_id[2].interruption, stopped_interruption)
+        # 已结束尝试行、点/进度/标记/冻结正文/恢复行完全不变。
+        after_cable = _stage_snapshot(self.database, cable)
+        for table in (
+            "points",
+            "progress_snapshots",
+            "completion_markers",
+            "recoveries",
+            "frozen_documents",
+            "delivery_states",
+        ):
+            self.assertEqual(after_cable[table], before_cable[table], table)
+        # 已结束的 attempt_id=2 行未被修改。
+        row2_before = [r for r in before_cable["attempts"] if r["attempt_id"] == 2]
+        row2_after = [r for r in after_cable["attempts"] if r["attempt_id"] == 2]
+        self.assertEqual(row2_before, row2_after)
+
+        # 幂等：再次调用返回空元组，行内容不再变化。
+        self.assertEqual(
+            self.store.close_stale_active_attempts(RUN_ID, stage_task_id=cable),
+            (),
+        )
+        self.assertEqual(_stage_snapshot(self.database, cable), after_cable)
+
+        # 2) 整容器：只关闭本容器剩余 ACTIVE（amp），不触碰其它 run_id 的 ACTIVE（other）。
+        closed_all = self.store.close_stale_active_attempts(RUN_ID)
+        self.assertEqual([r.stage_task_id for r in closed_all], [amp])
+        self.assertIs(
+            self.store.load_task(amp).attempts[-1].outcome,
+            AttemptOutcome.INTERRUPTED,
+        )
+        self.assertEqual(_stage_snapshot(self.database, other), before_other)
+        self.assertEqual(before_amp["attempts"][0]["outcome"], "active")
+
+    def test_container_mismatch_and_invalid_run_id_rejected_without_writes(self):
+        cable = _create(self.store, "cable_loss")
+        other = _create(
+            self.store,
+            "cable_loss",
+            run_id="20261223T010298Z_otherrun2",
+        )
+        for sid in (cable, other):
+            self.store.save_attempt(sid, self._active(sid, 1))
+        before_cable = _stage_snapshot(self.database, cable)
+        before_other = _stage_snapshot(self.database, other)
+
+        with self.assertRaises(ResumeStoreError) as mismatch:
+            self.store.close_stale_active_attempts(RUN_ID, stage_task_id=other)
+        self.assertEqual(
+            mismatch.exception.reason_code, "stage_task_container_mismatch"
+        )
+        with self.assertRaises(ResumeStoreError):
+            self.store.close_stale_active_attempts("bad run:id")
+        self.assertEqual(_stage_snapshot(self.database, cable), before_cable)
+        self.assertEqual(_stage_snapshot(self.database, other), before_other)
+
+    def test_midway_failure_rolls_back_whole_batch_no_partial_close(self):
+        cable = _create(self.store, "cable_loss")
+        amp = _create(self.store, "amplifier")
+        for sid in (cable, amp):
+            self.store.save_attempt(sid, self._active(sid, 1))
+            _commit(self.store, sid, sid.split(":", 1)[1], frequency=1.0)
+        before_cable = _stage_snapshot(self.database, cable)
+        before_amp = _stage_snapshot(self.database, amp)
+
+        real_save_row = self.store._save_attempt_row
+        calls = {"n": 0}
+
+        def fail_on_second(connection, stage_task_id, attempt):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise sqlite3.OperationalError("injected stale-attempt failure")
+            return real_save_row(connection, stage_task_id, attempt)
+
+        with patch.object(self.store, "_save_attempt_row", side_effect=fail_on_second):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.store.close_stale_active_attempts(RUN_ID)
+        self.assertEqual(calls["n"], 2, "确在第二阶段写入时注入失败（证明跨阶段回滚）")
+        self.assertEqual(_stage_snapshot(self.database, cable), before_cable)
+        self.assertEqual(_stage_snapshot(self.database, amp), before_amp)
+
+    def test_does_not_call_public_save_attempt_and_no_nested_transaction(self):
+        cable = _create(self.store, "cable_loss")
+        self.store.save_attempt(cable, self._active(cable, 1))
+        with patch.object(
+            self.store,
+            "save_attempt",
+            side_effect=AssertionError("不得循环调用公开 save_attempt"),
+        ):
+            closed = self.store.close_stale_active_attempts(RUN_ID)
+        self.assertEqual(len(closed), 1)
+        self.assertIs(
+            self.store.load_task(cable).attempts[0].outcome,
+            AttemptOutcome.INTERRUPTED,
         )
 
 
@@ -3419,6 +3623,7 @@ class ResumeSchemaV2AndVersionGateTests(unittest.TestCase):
             calls_before_writes = len(connect_calls)
             for write_call in (
                 lambda: ro.retire_unfinished_task(sid),
+                lambda: ro.close_stale_active_attempts(RUN_ID),
                 lambda: ro.update_display_name(sid, "只读拒绝命名"),
                 lambda: ro.create_task(CreateResumeTaskRequest(
                     identity=StageTaskIdentity.create(RUN_ID, "amplifier"),
@@ -3606,6 +3811,7 @@ class ResumeSchemaV2AndVersionGateTests(unittest.TestCase):
             calls_before_writes = len(connect_calls)
             for write_call in (
                 lambda: ro.retire_unfinished_task(sid),
+                lambda: ro.close_stale_active_attempts(RUN_ID),
                 lambda: ro.update_display_name(sid, "hot-write-deny"),
                 lambda: ro.save_attempt(
                     sid,

@@ -128,6 +128,24 @@ class ResumeStorePort(ResumeReadOnlyStorePort, Protocol):
     def update_display_name(self, stage_task_id: str, display_name: str) -> ResumeTaskSummary:
         """修改目标阶段任务显示名称，不影响其它阶段任务。"""
 
+    def close_stale_active_attempts(
+        self,
+        run_id: str,
+        *,
+        stage_task_id: str | None = None,
+    ) -> tuple[AttemptRecord, ...]:
+        """单事务原子关闭指定容器（或指定阶段）内遗留的 ``ACTIVE`` 尝试。
+
+        仅将 ``outcome='active'`` 的尝试转为 ``INTERRUPTED``（``ended_at=None``，
+        关联中断 ``interrupted_at=None, time_known=False, reason_known=False,
+        kind=None, abnormal=True``，``recovery_position`` 取该阶段最后成功提交位置），
+        在一个事务内整批提交或整体回滚；不改已结束尝试、点/进度/完成标记、``recoveries``
+        或其它 ``run_id`` 的行。若传入 ``stage_task_id`` 归属容器与 ``run_id`` 不符
+        抛 ``ResumeStoreError``。返回本次新关闭的尝试元组（无遗留 ACTIVE 时为 ``()``）。
+        调用方必须先取得该容器排他测量租约并持有有效租约凭证（见管理服务私有重整入口）。
+        不在 :class:`ResumeReadOnlyStorePort` 暴露。
+        """
+
     def retire_unfinished_task(
         self,
         stage_task_id: str,

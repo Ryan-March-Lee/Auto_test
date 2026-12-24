@@ -98,7 +98,7 @@ from infrastructure.persistence.run_coordinator import (
 )
 from infrastructure.persistence.resume_session_lock import (
     ResumeSessionBusyError,
-    hold_session_lock,
+    hold_session_guard,
     is_session_lock_active,
 )
 from infrastructure.runtime.runtime_contract import software_version_tag
@@ -664,8 +664,8 @@ class RunRepository:
         target = layout.run_directory
         identity = run_lock_identity(self.root, run_id)
         operation_id = new_operation_id()
-        # 锁顺序：先会话排他守卫（活动会话立即拒绝），再既有短存储协调锁。
-        with hold_session_lock(
+        # 锁顺序：先非重入会话排他守卫（本线程/外部活动会话立即拒绝），再短存储协调锁。
+        with hold_session_guard(
             self.root, run_id, timeout=0.0, operation="discard_run"
         ):
             with self._coordinator.hold(
@@ -768,13 +768,13 @@ class RunRepository:
     def hold_session_guard(
         self, run_id: str, *, timeout: float = 0.0, operation: str = "management"
     ):
-        """返回会话排他守卫上下文（用于管理写入与删除协调）。"""
-        return hold_session_lock(
+        """返回非重入会话排他守卫上下文（本线程已持租约/守卫同样立即拒绝）。"""
+        return hold_session_guard(
             self.root, run_id, timeout=timeout, operation=operation
         )
 
     def is_session_active(self, run_id: str) -> bool:
-        """非阻塞探测是否有其它会话持有运行容器的会话锁。"""
+        """非阻塞探测会话锁是否被持有（含当前线程持锁返回 True）。"""
         return is_session_lock_active(self.root, run_id)
 
     def _build_run_deletion_inventory(
@@ -1407,8 +1407,9 @@ class RunRepository:
     def recover_interrupted_deletions(self) -> tuple[str, ...]:
         """显式续清已认领隔离项；重放复核身份与摘要，不触碰后来登记的文件。
 
-        先按非阻塞方式取得目标运行的会话排他守卫，再在守卫内使用短存储锁：
-        已有活动测量会话持有会话锁的认领/隔离项不纳入自动恢复，保持原现场不动。
+        先按非重入非阻塞方式取得目标运行的会话排他守卫，再在守卫内使用短存储锁：
+        本线程、其它线程或进程已有活动会话持有会话锁的认领/隔离项跳过且不写事件，
+        保持原现场不动；释放锁后同一 ``operation_id`` 可正常续清。
         """
         identity = run_lock_identity(self.root, "recovery")
         recovered: list[str] = []
@@ -1424,7 +1425,7 @@ class RunRepository:
             intent = operation["intent"]
             target_run_id = intent["run_id"]
             session_guard = (
-                hold_session_lock(
+                hold_session_guard(
                     self.root, target_run_id, timeout=0.0,
                     operation="recover_interrupted_deletions",
                 )
@@ -1450,7 +1451,7 @@ class RunRepository:
         # 旧版认领仍可读取；只处理隔离位置，不按旧 run_id 删除目录。
         for claim in legacy_recovery_claims(identity):
             try:
-                with hold_session_lock(
+                with hold_session_guard(
                     self.root, claim["run_id"], timeout=0.0,
                     operation="recover_legacy_claim",
                 ):

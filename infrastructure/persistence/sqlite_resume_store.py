@@ -76,6 +76,7 @@ from domain.resume.models import (
     evaluate_measurement_completion,
     parse_stage_task_id,
     select_formal_result_round,
+    validate_run_id_for_resume,
     validate_utc_timestamp,
 )
 from infrastructure.persistence import resume_schema
@@ -1232,52 +1233,152 @@ class SqliteResumeStore(ResumeStorePort):
         with self._transaction() as connection:
             self._ensure_integrity(connection, stage_task_id=stage_task_id)
             self._require_task(connection, stage_task_id)
-            existing = connection.execute(
-                "SELECT * FROM attempts WHERE stage_task_id = ? AND attempt_id = ?",
-                (stage_task_id, attempt.attempt_id),
-            ).fetchone()
-            values = (
-                attempt.started_at,
-                attempt.ended_at,
-                attempt.outcome.value,
+            self._save_attempt_row(connection, stage_task_id, attempt)
+
+    def _save_attempt_row(
+        self,
+        connection: sqlite3.Connection,
+        stage_task_id: str,
+        attempt: AttemptRecord,
+    ) -> None:
+        """在既有写事务连接上保存单条尝试（及关联中断）行，供单条与批量共用。"""
+        existing = connection.execute(
+            "SELECT * FROM attempts WHERE stage_task_id = ? AND attempt_id = ?",
+            (stage_task_id, attempt.attempt_id),
+        ).fetchone()
+        values = (
+            attempt.started_at,
+            attempt.ended_at,
+            attempt.outcome.value,
+        )
+        if existing is None:
+            connection.execute(
+                """
+                INSERT INTO attempts (
+                    stage_task_id, attempt_id, started_at, ended_at, outcome
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (stage_task_id, attempt.attempt_id, *values),
             )
-            if existing is None:
+        else:
+            stored = (
+                existing["started_at"],
+                existing["ended_at"],
+                existing["outcome"],
+            )
+            if existing["started_at"] != attempt.started_at:
+                raise ResumeStoreError(
+                    "尝试开始时间不允许原地改写",
+                    stage_task_id=stage_task_id,
+                    operation="save_attempt",
+                )
+            if stored != values and existing["outcome"] != AttemptOutcome.ACTIVE.value:
+                raise ResumeStoreError(
+                    "已结束的尝试记录不允许原地改写",
+                    stage_task_id=stage_task_id,
+                    operation="save_attempt",
+                )
+            if stored != values:
                 connection.execute(
                     """
-                    INSERT INTO attempts (
-                        stage_task_id, attempt_id, started_at, ended_at, outcome
-                    ) VALUES (?, ?, ?, ?, ?)
+                    UPDATE attempts SET started_at = ?, ended_at = ?, outcome = ?
+                    WHERE stage_task_id = ? AND attempt_id = ?
                     """,
-                    (stage_task_id, attempt.attempt_id, *values),
+                    (*values, stage_task_id, attempt.attempt_id),
                 )
-            else:
-                stored = (
-                    existing["started_at"],
-                    existing["ended_at"],
-                    existing["outcome"],
+        if attempt.interruption is not None:
+            self._save_interruption_row(connection, attempt.interruption)
+
+    def close_stale_active_attempts(
+        self,
+        run_id: str,
+        *,
+        stage_task_id: str | None = None,
+    ) -> tuple[AttemptRecord, ...]:
+        self._ensure_writable()
+        try:
+            checked_run_id = validate_run_id_for_resume(run_id)
+        except ResumeContractError as error:
+            raise ResumeStoreError(
+                str(error),
+                operation="close_stale_active_attempts",
+                reason_code="invalid_run_id",
+            ) from error
+        if stage_task_id is not None:
+            try:
+                target_run_id, _stage = parse_stage_task_id(stage_task_id)
+            except ResumeContractError as error:
+                raise ResumeStoreError(
+                    str(error),
+                    stage_task_id=stage_task_id,
+                    operation="close_stale_active_attempts",
+                    reason_code="invalid_stage_task_id",
+                ) from error
+            if target_run_id != checked_run_id:
+                raise ResumeStoreError(
+                    "stage_task_id 归属容器与 run_id 不一致",
+                    stage_task_id=stage_task_id,
+                    operation="close_stale_active_attempts",
+                    reason_code="stage_task_container_mismatch",
                 )
-                if existing["started_at"] != attempt.started_at:
-                    raise ResumeStoreError(
-                        "尝试开始时间不允许原地改写",
-                        stage_task_id=stage_task_id,
-                        operation="save_attempt",
-                    )
-                if stored != values and existing["outcome"] != AttemptOutcome.ACTIVE.value:
-                    raise ResumeStoreError(
-                        "已结束的尝试记录不允许原地改写",
-                        stage_task_id=stage_task_id,
-                        operation="save_attempt",
-                    )
-                if stored != values:
-                    connection.execute(
-                        """
-                        UPDATE attempts SET started_at = ?, ended_at = ?, outcome = ?
-                        WHERE stage_task_id = ? AND attempt_id = ?
-                        """,
-                        (*values, stage_task_id, attempt.attempt_id),
-                    )
-            if attempt.interruption is not None:
-                self._save_interruption_row(connection, attempt.interruption)
+
+        closed: list[AttemptRecord] = []
+        try:
+            with self._transaction() as connection:
+                query = "SELECT stage_task_id FROM stage_tasks WHERE run_id = ?"
+                params: tuple[Any, ...] = (checked_run_id,)
+                if stage_task_id is not None:
+                    query += " AND stage_task_id = ?"
+                    params = (checked_run_id, stage_task_id)
+                query += " ORDER BY stage_task_id"
+                targets = [
+                    str(row["stage_task_id"])
+                    for row in connection.execute(query, params).fetchall()
+                ]
+                for target_id in targets:
+                    self._ensure_integrity(connection, stage_task_id=target_id)
+                    task_row = self._require_task(connection, target_id)
+                    active_rows = connection.execute(
+                        "SELECT attempt_id, started_at FROM attempts "
+                        "WHERE stage_task_id = ? AND outcome = ? ORDER BY attempt_id",
+                        (target_id, AttemptOutcome.ACTIVE.value),
+                    ).fetchall()
+                    if not active_rows:
+                        continue
+                    position = self._read_progress(
+                        connection, target_id, task_row
+                    ).last_committed
+                    for active_row in active_rows:
+                        attempt_id = int(active_row["attempt_id"])
+                        started_at = str(active_row["started_at"])
+                        interruption = InterruptionRecord(
+                            stage_task_id=target_id,
+                            attempt_id=attempt_id,
+                            started_at=started_at,
+                            interrupted_at=None,
+                            time_known=False,
+                            reason_known=False,
+                            kind=None,
+                            abnormal=True,
+                            recovery_position=position,
+                        )
+                        record = AttemptRecord(
+                            stage_task_id=target_id,
+                            attempt_id=attempt_id,
+                            started_at=started_at,
+                            ended_at=None,
+                            outcome=AttemptOutcome.INTERRUPTED,
+                            interruption=interruption,
+                        )
+                        self._save_attempt_row(connection, target_id, record)
+                        closed.append(record)
+        except resume_schema.ResumeSchemaError as error:
+            raise ResumeStoreError(
+                str(error),
+                operation="close_stale_active_attempts",
+                reason_code=error.reason_code or "schema_version_unsupported",
+            ) from error
+        return tuple(closed)
 
     def _save_interruption_row(
         self, connection: sqlite3.Connection, interruption: InterruptionRecord

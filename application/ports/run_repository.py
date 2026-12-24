@@ -250,7 +250,8 @@ class RunRepositoryPort(Protocol):
         运行目录不存在时按幂等无操作处理；``run_id`` 不合法（例如包含路径穿越
         片段）或目标路径不是目录（普通文件、符号链接）时拒绝执行并抛出异常，
         避免误删运行根目录之外或非本仓储创建的内容。
-        存在活动测量会话（会话排他租约仍被持有）或运行状态为 ``running`` 时拒绝删除。
+        存在活动测量会话（会话排他租约仍被持有，含当前线程非重入持有）或运行状态
+        为 ``running`` 时抛 ``RunRepositoryBusyError``（会话锁占用）或按既有路径拒绝。
         """
 
     def recover_interrupted_deletions(self) -> tuple[str, ...]:
@@ -259,15 +260,30 @@ class RunRepositoryPort(Protocol):
     def hold_storage_lock(
         self, run_id: str, *, operation: str = "storage", timeout: float | None = None
     ) -> AbstractContextManager[Any]:
-        """取得既有短存储协调锁（``runs.lock`` 区域锁），用于管理写入协调。"""
+        """取得既有短存储协调锁（``runs.lock`` 区域锁，非重入），用于管理写入协调。
+
+        锁顺序固定为「会话锁/守卫 -> 短存储锁 -> SQLite 事务」：持会话锁/守卫期间可
+        进入短存储锁；同一 ``run_id`` 短存储锁在同一执行上下文不可嵌套，已持有短存储
+        锁时不得再反向获取会话锁或重复进入内部仓储的同 ``run_id`` 短存储锁。
+        """
 
     def hold_session_guard(
         self, run_id: str, *, timeout: float = 0.0, operation: str = "management"
     ) -> AbstractContextManager[Any]:
-        """限时取得会话排他守卫；活动会话持有时拒绝进入而不等待其测量。"""
+        """非重入会话排他守卫（与管理写入协调用，区别于测量租约但互斥规则相同）。
+
+        本线程（含已持测量租约或外层管理守卫）、其它线程或其它进程持有会话锁时，
+        立即抛 ``RunRepositoryBusyError``（``ResumeSessionBusyError``），不借 TLS
+        重入放行，``timeout`` 不用于等待本线程已有锁；退出只释放本层取得的句柄锁，
+        不删除或清空 ``.lock`` 文件。
+        """
 
     def is_session_active(self, run_id: str) -> bool:
-        """非阻塞探测会话排他锁是否被活动会话持有（只供管理/协调判断使用）。"""
+        """非阻塞探测会话排他锁是否正被持有（含当前线程持有）。
+
+        本线程、其它线程或其它进程持有会话锁/测量租约均返回 ``True``，锁完全未
+        被持有时返回 ``False``；只读探测不创建锁文件/目录、不抢占所有权。
+        """
 
     def publish_artifact(
         self,
@@ -315,18 +331,20 @@ class RunRepositoryPort(Protocol):
 class SessionOwnershipPort(Protocol):
     """会话排他所有权协调端口；由基础设施会话锁适配器实现。
 
-    锁顺序约束：先取得会话排他守卫，再在守卫内使用短存储锁；不得在持有短存储锁时
-    阻塞等待会话锁。只读发现/浏览/加载不得调用本端口。
+    锁顺序约束：先取得非重入会话排他守卫，再在守卫内使用短存储锁；不得在持有短
+    存储锁时阻塞等待会话锁。只读发现/浏览/加载不得调用本端口。
+    测量会话租约（``ResumeSessionLease``）与管理守卫共用同一非重入排他域：
+    本线程、其它线程或其它进程任一持锁时，守卫获取一律立即拒绝。
     """
 
     def hold_session_guard(
         self, run_id: str, *, timeout: float = 0.0, operation: str = "management"
     ) -> AbstractContextManager[Any]:
-        """返回会话排他守卫上下文；已有活动会话持锁时在 ``timeout`` 内拒绝。"""
+        """返回非重入会话排他守卫上下文；本线程或外部已持会话锁时立即拒绝。"""
         ...
 
     def is_session_active(self, run_id: str) -> bool:
-        """非阻塞探测会话锁是否正被持有（不改变尝试或存档状态）。"""
+        """非阻塞探测会话锁是否正被持有（含本线程持有返回 ``True``；不改状态）。"""
         ...
 
 

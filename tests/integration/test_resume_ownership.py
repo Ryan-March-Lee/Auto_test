@@ -39,6 +39,8 @@ from application.resume.management_service import (
     ResumeDiscoveryService,
     ResumeManagementError,
     ResumeManagementService,
+    ResumeOwnershipError,
+    resume_in_active_lease,
 )
 from domain.resume.models import (
     AttemptOutcome,
@@ -59,6 +61,7 @@ from infrastructure.persistence.operation_log import iter_operations
 from infrastructure.persistence.resume_session_lock import (
     ResumeSessionBusyError,
     ResumeSessionOwnership,
+    hold_session_guard,
     hold_session_lock,
     is_session_lock_active,
     session_lock_path,
@@ -250,6 +253,18 @@ def _child_crash_with_hot_journal(db_text: str) -> None:
     os._exit(7)
 
 
+def _child_hold_lock_for_recovery_skip(root_text: str, ready_path_text: str, release_path_text: str) -> None:
+    """独立子进程持有 ``RUN_ID`` 会话锁直到收到释放文件后 ``os._exit(0)``。"""
+    root = Path(root_text)
+    with hold_session_lock(root, RUN_ID):
+        Path(ready_path_text).write_text("held", encoding="utf-8")
+        deadline = time.monotonic() + 25.0
+        release_path = Path(release_path_text)
+        while time.monotonic() < deadline and not release_path.exists():
+            time.sleep(0.05)
+    os._exit(0)
+
+
 def _child_crash_during_quarantine_cleanup(root_text: str) -> None:
     """完成认领和隔离改名后，在清理隔离目录阶段硬退出 ``os._exit(7)``。"""
     root = Path(root_text)
@@ -271,7 +286,6 @@ def _child_crash_during_quarantine_cleanup(root_text: str) -> None:
 # ---------------------------------------------------------------------------
 # 测试辅助
 # ---------------------------------------------------------------------------
-
 
 def _tree_bytes(root: Path) -> dict[str, bytes]:
     if not root.exists():
@@ -401,19 +415,29 @@ def _populate_container(
     )
 
     if persistent_wal:
-        # 子进程提交一条不改变 schema 版本的 WAL 帧后 os._exit(0)，留下带未 checkpoint
-        # 帧的非空 -wal/-shm 供整运行删除清单核对（不经正常 close 触发最后连接 checkpoint）。
+        # 子进程写入改变页面内容的非业务标记（wal_autocheckpoint=0 防自动折叠）后
+        # os._exit(0) 不经正常 close，留下带真实未 checkpoint 提交帧的非空 -wal/-shm
+        # 供整运行删除清单核对（不触碰 schema_version 或任何业务任务行）。
         import subprocess
         import sys
+        from uuid import uuid4
 
+        # 不调用 c.close() 直接 os._exit(0)，避免最后一个连接关闭触发 checkpoint 折叠 WAL。
         code = (
             "import sqlite3, os, sys; "
             "c = sqlite3.connect(sys.argv[1], isolation_level=None); "
             "c.execute('PRAGMA journal_mode=WAL'); "
-            "c.execute(\"UPDATE resume_meta SET value=value WHERE key='schema_version'\"); "
+            "c.execute('PRAGMA wal_autocheckpoint=0'); "
+            "c.execute('INSERT OR REPLACE INTO resume_meta (key, value) VALUES (?, ?)', "
+            "('s14b_nonbusiness_wal_marker', sys.argv[2])); "
             "os._exit(0)"
         )
-        subprocess.run([sys.executable, "-c", code, str(db_path)], check=True)
+        marker_value = uuid4().hex
+        subprocess.run([sys.executable, "-c", code, str(db_path), marker_value], check=True)
+        wal_file = Path(f"{db_path}-wal")
+        assert wal_file.is_file() and wal_file.stat().st_size > 0, (
+            "persistent_wal=True 必须产生非空未 checkpoint WAL 帧"
+        )
 
     return repository, (req_a.identity.stage_task_id, req_b.identity.stage_task_id)
 
@@ -423,16 +447,22 @@ class MultiProcessOwnershipTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "runs"
             RunRepository(root).create_run({"demo": True}, run_id=RUN_ID)
+            # 预写非空哨兵字节到固定锁文件，验证跨崩溃租约建立与后续租约进入均不清空/截断。
+            with hold_session_lock(root, RUN_ID):
+                pass
+            identity = run_lock_identity(root, RUN_ID)
+            expected_lock = identity.control_directory / "sessions" / f"{identity.digest}.lock"
+            expected_lock.write_bytes(b"S14B-LOCK-SENTINEL\n")
+            sentinel_bytes = expected_lock.read_bytes()
 
             # 使用标准 process_crash.assert_crashes 驱动持有会话的子进程硬崩溃。
             assert_crashes(self, _child_crash_holding_session, str(root))
 
-            # 1) OS 释放会话排他锁，但 .lock 文件仍在固定单路径且不删除。
+            # 1) OS 释放会话排他锁，但 .lock 文件仍在固定单路径且不删除、不清空、不改写。
             self.assertFalse(is_session_lock_active(root, RUN_ID))
-            identity = run_lock_identity(root, RUN_ID)
-            expected_lock = identity.control_directory / "sessions" / f"{identity.digest}.lock"
             self.assertEqual(session_lock_path(root, RUN_ID), expected_lock)
             self.assertTrue(expected_lock.is_file())
+            self.assertEqual(expected_lock.read_bytes(), sentinel_bytes)
             self.assertEqual(list(identity.control_directory.glob("sessions/*.lock")), [expected_lock])
 
             # 2) 未取得会话所有权前：只读发现/列举/加载看到未关闭 ACTIVE 尝试，不自行推断关闭，
@@ -491,12 +521,21 @@ class MultiProcessOwnershipTests(unittest.TestCase):
             self.assertFalse(attempt.interruption.time_known)
             self.assertFalse(attempt.interruption.reason_known)
             self.assertTrue(attempt.interruption.abnormal)
+            self.assertIsNone(attempt.interruption.kind)
+            self.assertIsNone(attempt.interruption.interrupted_at)
+            self.assertIsNotNone(attempt.interruption.recovery_position)
+            self.assertEqual(
+                attempt.interruption.recovery_position,
+                detail.summary.progress.last_committed,
+            )
             # 点与进度止于最后一次成功提交（只有 1.0 GHz）。
             self.assertEqual(len(detail.points), 1)
             self.assertEqual(detail.points[0].point.frequency_ghz, 1.0)
             self.assertEqual(detail.summary.progress.committed_valid_points, 1)
             self.assertEqual(detail.summary.progress.last_committed.point.frequency_ghz, 1.0)
             self.assertEqual(attempt.interruption.recovery_position.point.frequency_ghz, 1.0)
+            self.assertEqual(expected_lock.read_bytes(), sentinel_bytes)
+            self.assertFalse(is_session_lock_active(root, RUN_ID))
 
     def test_live_child_session_blocks_continue_and_delete_across_processes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -530,46 +569,71 @@ class MultiProcessOwnershipTests(unittest.TestCase):
                     store,
                     ownership=ownership,
                     storage_locks=repository,
-                    run_deletions=FileRunDeletion(runs=repository),
                 )
                 discovery = ResumeDiscoveryService(store)
                 stage_task_id = f"{RUN_ID}:cable_loss"
+
+                # 端口外公开 continue_task / delete_run_container / run_deletions 已移除。
+                self.assertFalse(hasattr(management, "continue_task"))
+                self.assertFalse(hasattr(management, "delete_run_container"))
+                self.assertFalse(hasattr(management, "run_deletions"))
 
                 # 另一进程只读列举/加载可用，且不推断 ACTIVE 尝试关闭。
                 loaded = discovery.load_task(stage_task_id)
                 self.assertIs(loaded.attempts[-1].outcome, AttemptOutcome.ACTIVE)
                 self.assertEqual(len(discovery.list_incomplete_tasks()), 1)
 
-                # 另一进程继续、删除阶段任务、重命名、删除整个运行容器全部拒绝。
+                # 另一进程删除阶段任务、重命名、重新开始、删除整个运行容器全部拒绝。
                 for action in (
-                    lambda: management.continue_task(
-                        _safety_request(stage_task_id), resume_start=_start_position(stage_task_id)
-                    ),
+                    lambda: repository.discard_run(RUN_ID),
                     lambda: management.delete_task(DeleteResumeTaskRequest(stage_task_id=stage_task_id)),
                     lambda: management.rename_task(
                         RenameResumeTaskRequest(stage_task_id=stage_task_id, new_name="禁止")
                     ),
-                    lambda: management.delete_run_container(RUN_ID),
+                    lambda: management.restart_task(
+                        RestartResumeTaskRequest(
+                            original_stage_task_id=stage_task_id,
+                            replacement=_build_task_request(
+                                "20261224T100099Z_restartit", "cable_loss"
+                            ),
+                        )
+                    ),
                     lambda: FileRunDeletion(runs=repository).delete_run(RUN_ID),
                 ):
                     with self.assertRaises(RunRepositoryBusyError):
                         action()
+                for guard_factory in (
+                    lambda: hold_session_guard(root, RUN_ID, operation="cross_proc"),
+                    lambda: repository.hold_session_guard(RUN_ID, operation="cross_proc"),
+                    lambda: ownership.hold_session_guard(RUN_ID, operation="cross_proc"),
+                    lambda: ResumeSessionOwnership(root).session(RUN_ID, store),
+                ):
+                    with self.assertRaises(RunRepositoryBusyError):
+                        with guard_factory():
+                            pass
 
-                # RunHistoryService 批量入口注入会话所有权端口后逐项拒绝且不影响后续处理。
+                # RunHistoryService 批量入口（注入与未注入 session_ownership 两种装配）均拒绝。
                 statuses = SimpleNamespace(
                     list_run_summaries=lambda: [
                         SimpleNamespace(run_id=RUN_ID, run_status=RunStatus.INTERRUPTED)
                     ]
                 )
-                history = RunHistoryService(
-                    statuses=statuses,
-                    deletions=FileRunDeletion(runs=repository),
-                    session_ownership=ownership,
-                )
-                outcome = history.delete_runs([RUN_ID])
-                self.assertEqual(outcome.deleted_run_ids, ())
-                self.assertEqual(tuple(item.run_id for item in outcome.failures), (RUN_ID,))
+                for injected_ownership in (ownership, None):
+                    history = RunHistoryService(
+                        statuses=statuses,
+                        deletions=FileRunDeletion(runs=repository),
+                        session_ownership=injected_ownership,
+                    )
+                    outcome = history.delete_runs([RUN_ID])
+                    self.assertEqual(outcome.deleted_run_ids, ())
+                    self.assertEqual(tuple(item.run_id for item in outcome.failures), (RUN_ID,))
                 self.assertTrue((root / RUN_ID / "manifest.json").is_file())
+                self.assertTrue((root / RUN_ID / "resume.sqlite3").is_file())
+                # 子进程租约的 ACTIVE 尝试仍保持未关闭 ACTIVE。
+                self.assertIs(
+                    discovery.load_task(stage_task_id).attempts[-1].outcome,
+                    AttemptOutcome.ACTIVE,
+                )
                 self.assertEqual(fake_instrument.call_count, 0)
 
                 # 信号通知子进程 os._exit(7) 终止：释放会话锁，随后可继续授权/删除。
@@ -583,25 +647,24 @@ class MultiProcessOwnershipTests(unittest.TestCase):
                     child.join(timeout=5)
                 child.close()
 
-            # 进程死亡后：继续授权入口取得会话所有权并返回合法续测起点（不碰仪器）。
+            # 进程死亡后：新所有者取得测量租约，遗留 ACTIVE 已异常未知关闭，并在同一租约内重检授权起点。
             writer_store = SqliteResumeStore(root / RUN_ID / "resume.sqlite3", journal_mode="WAL")
-            management = ResumeManagementService(
-                writer_store,
-                ownership=ResumeSessionOwnership(root),
-                storage_locks=RunRepository(root),
-            )
+            ownership_after = ResumeSessionOwnership(root)
             stage_task_id = f"{RUN_ID}:cable_loss"
             start = _start_position(stage_task_id)
-            authorized = management.continue_task(
-                _safety_request(stage_task_id), resume_start=start
-            )
-            self.assertEqual(authorized, start)
+            with ownership_after.session(RUN_ID, writer_store) as lease:
+                self.assertTrue(lease.reconciled_attempts, "子进程崩溃遗留 ACTIVE 必须由新租约关闭")
+                self.assertIs(
+                    writer_store.read_summary(stage_task_id).resume_state,
+                    ResumeLifecycleState.INTERRUPTED,
+                )
+                authorized = resume_in_active_lease(
+                    lease, _safety_request(stage_task_id), resume_start=start
+                )
+                self.assertEqual(authorized, start)
+                # 纯重检不写新尝试：租约内不新增 ACTIVE 尝试。
+                self.assertEqual(lease._open_attempts, {})
             self.assertEqual(fake_instrument.call_count, 0)
-            # 已取得会话所有权 -> ACTIVE 尝试已被记为异常未知中断。
-            self.assertIs(
-                writer_store.read_summary(stage_task_id).resume_state,
-                ResumeLifecycleState.INTERRUPTED,
-            )
 
 
 class DiscoveryAndManagementInstrumentBoundaryTests(unittest.TestCase):
@@ -644,7 +707,6 @@ class DiscoveryAndManagementInstrumentBoundaryTests(unittest.TestCase):
                 store,
                 ownership=ownership,
                 storage_locks=repository,
-                run_deletions=FileRunDeletion(runs=repository),
             )
             discovery = ResumeDiscoveryService(store)
 
@@ -696,18 +758,31 @@ class DiscoveryAndManagementInstrumentBoundaryTests(unittest.TestCase):
             self.assertEqual(renamed.display_name, "线损-显式命名")
             self.assertIsNone(store.read_summary(task_b).display_name)
 
-            # 继续（安全检查通过 + 显式确认 + 状态机允许）只授权起点，不做任何仪器动作。
+            # 租约内纯重检（安全检查通过 + 显式确认 + 状态机允许）只授权起点，不写 ACTIVE 也不碰仪器。
+            self.assertFalse(hasattr(management, "continue_task"))
             start = _start_position(task_a)
-            authorized = management.continue_task(
-                _safety_request(task_a), resume_start=start
-            )
-            self.assertEqual(authorized, start)
-
-            # 未通过安全检查的继续被拒绝（不触发任何仪器动作）。
-            with self.assertRaises(ResumeManagementError):
-                management.continue_task(
-                    _safety_request(task_a, wiring_confirmed=False), resume_start=start
+            with ownership.session(RUN_ID, store) as lease:
+                authorized = resume_in_active_lease(
+                    lease, _safety_request(task_a), resume_start=start
                 )
+                self.assertEqual(authorized, start)
+
+                # 未通过安全检查的继续被拒绝（不触发任何仪器动作）。
+                with self.assertRaises(ResumeManagementError) as unconfirmed:
+                    resume_in_active_lease(
+                        lease,
+                        _safety_request(task_a, wiring_confirmed=False),
+                        resume_start=start,
+                    )
+                self.assertEqual(unconfirmed.exception.reason_code, "safety_check_failed")
+                # 租约内纯重检未调用 start_attempt，_open_attempts 仍为空，task_a 不产生新 ACTIVE。
+                self.assertEqual(lease._open_attempts, {})
+
+            # 租约退出后旧租约引用不再可用于重检；无租约对象调用同样拒绝。
+            with self.assertRaises(ResumeOwnershipError):
+                resume_in_active_lease(lease, _safety_request(task_a), resume_start=start)
+            with self.assertRaises(ResumeOwnershipError):
+                resume_in_active_lease(None, _safety_request(task_a), resume_start=start)
 
             # 重新开始：新阶段任务身份创建，原任务不变。
             new_run_id = "20261224T120000Z_newcont"
@@ -866,6 +941,20 @@ class DeletionSingleProtocolTests(unittest.TestCase):
             self.assertTrue(shm_path.is_file(), "测试预置要求 -shm 文件存在")
             wal_sha_before = hashlib.sha256(wal_path.read_bytes()).hexdigest()
             wal_size_before = wal_path.stat().st_size
+            self.assertGreater(
+                wal_size_before,
+                0,
+                "persistent_wal=True 必须留下带真实已提交帧的非空 WAL（非 0 字节）",
+            )
+            # 在清单读取前另行确认库内可见该非业务标记（mode=ro 不折叠 WAL）。
+            ro_check = sqlite3.connect(f"file:{wal_path.parent / 'resume.sqlite3'}?mode=ro", uri=True)
+            try:
+                marker_row = ro_check.execute(
+                    "SELECT value FROM resume_meta WHERE key = 's14b_nonbusiness_wal_marker'"
+                ).fetchone()
+            finally:
+                ro_check.close()
+            self.assertIsNotNone(marker_row, "未 checkpoint WAL 中的非业务标记必须可读")
 
             # 会话租约文件（未持有会话，文件已存在过）不随运行容器删除而删除。
             session_file = session_lock_path(root, RUN_ID)
@@ -1409,6 +1498,166 @@ class LegacyClaimFixtureTests(unittest.TestCase):
                 repository.recover_interrupted_deletions()
             self.assertTrue(claim_path.exists())
             self.assertEqual((other_quarantine / "keep.txt").read_text(encoding="utf-8"), "do not delete")
+
+
+class RealCrossProcessS14bRegressionTests(unittest.TestCase):
+    """S1.4b 跨进程/跨线程真实边界回归（B2/B3/PC1 跨进程与接管正对照）。"""
+
+    def test_cross_process_session_blocks_container_discard_and_recovery_then_releases(self):
+        """PC1/B3 跨进程：子进程持锁期间父进程 discard/FileRunDeletion/恢复全拒且零事件增量；
+        子进程释放锁后按原 operation_id 完成续清并幂等。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "runs"
+            repository = RunRepository(root)
+            repository.create_run({"pc1": True}, run_id=RUN_ID)
+            layout = repository.layout(RUN_ID)
+            ident = run_lock_identity(root, RUN_ID)
+
+            with patch(
+                "infrastructure.persistence.run_repository.shutil.rmtree",
+                side_effect=OSError("injected quarantine busy"),
+            ):
+                with self.assertRaises(RunRepositoryLockError):
+                    repository.discard_run(RUN_ID)
+            quarantine = next(
+                p for p in (ident.control_directory / "runs").glob(f"{ident.digest}-*")
+                if p.is_dir()
+            )
+            self.assertTrue(quarantine.is_dir())
+            ops_dir = ident.control_directory / "operations"
+            before_ops = _tree_bytes(ops_dir)
+            before_quarantine = _tree_bytes(quarantine)
+
+            signal_path = Path(directory) / "holder-signal.txt"
+            ctx = multiprocessing.get_context("spawn")
+            holder = ctx.Process(
+                target=_child_hold_lock_for_recovery_skip,
+                args=(str(root), str(signal_path.with_suffix(".ready")), str(signal_path)),
+            )
+            holder.start()
+            try:
+                deadline = time.monotonic() + 20.0
+                ready = signal_path.with_suffix(".ready")
+                while time.monotonic() < deadline and not ready.exists():
+                    self.assertTrue(holder.is_alive(), "持锁子进程在就绪前异常退出")
+                    time.sleep(0.05)
+                self.assertTrue(ready.exists(), "持锁子进程未在超时内就绪")
+                self.assertTrue(is_session_lock_active(root, RUN_ID))
+
+                # 跨进程持锁期间：父进程 discard_run / FileRunDeletion / 管理删除 / 守卫获取全拒。
+                # mgmt 持有另一个正常容器的真实 SQLite store；对 RUN_ID 的操作在进入
+                # 会话守卫时即被拒绝，不会读写 store（目标 run 目录此时已入隔离区）。
+                helper_layout, _ = RunRepository(root).create_run(
+                    {"helper": True}, run_id=OTHER_RUN_ID
+                )
+                mgmt_store = SqliteResumeStore(
+                    helper_layout.resume_store_path, journal_mode="WAL"
+                )
+                # 目标目录已隔离，阶段任务已随目录入隔离区；管理删除在会话守卫阶段即拒绝（不依赖任务存在）。
+                mgmt = ResumeManagementService(
+                    mgmt_store,
+                    ownership=ResumeSessionOwnership(root),
+                    storage_locks=repository,
+                )
+                for action in (
+                    lambda: repository.discard_run(RUN_ID),
+                    lambda: FileRunDeletion(runs=repository).delete_run(RUN_ID),
+                    lambda: mgmt.rename_task(
+                        RenameResumeTaskRequest(
+                            stage_task_id=f"{RUN_ID}:cable_loss", new_name="blocked"
+                        )
+                    ),
+                    lambda: mgmt.delete_task(
+                        DeleteResumeTaskRequest(stage_task_id=f"{RUN_ID}:cable_loss")
+                    ),
+                ):
+                    with self.assertRaises(RunRepositoryBusyError):
+                        action()
+                with self.assertRaises(RunRepositoryBusyError):
+                    with hold_session_guard(root, RUN_ID, operation="cross_check"):
+                        pass
+                self.assertEqual(repository.recover_interrupted_deletions(), ())
+                self.assertEqual(_tree_bytes(ops_dir), before_ops)
+                self.assertEqual(_tree_bytes(quarantine), before_quarantine)
+                self.assertTrue(quarantine.is_dir())
+            finally:
+                signal_path.write_text("release", encoding="utf-8")
+                holder.join(timeout=20)
+                if holder.is_alive():
+                    holder.kill()
+                    holder.join(timeout=5)
+                exitcode = holder.exitcode
+                holder.close()
+            self.assertEqual(exitcode, 0)
+            self.assertFalse(is_session_lock_active(root, RUN_ID))
+
+            # 释放全部锁后：按原 operation_id 完成续清，且再次调用幂等 ()。
+            recovered = repository.recover_interrupted_deletions()
+            self.assertEqual(len(recovered), 1)
+            self.assertFalse(quarantine.exists())
+            self.assertEqual(repository.recover_interrupted_deletions(), ())
+            after_ops = _tree_bytes(ops_dir)
+            added = sorted(set(after_ops) - set(before_ops))
+            self.assertEqual(len(added), 1)
+            self.assertTrue(added[0].startswith(recovered[0] + "/"))
+
+    def test_b2_cross_process_session_blocks_history_and_file_deletion(self):
+        """B2 跨进程：另一进程持会话锁时独立整运行入口、FileRunDeletion 与 discard_run 拒绝且现场保留。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "runs"
+            repo, (task_a, _task_b) = _populate_container(root, RUN_ID, persistent_wal=False)
+            layout = repo.layout(RUN_ID)
+            manifest_sha = hashlib.sha256(layout.manifest_path.read_bytes()).hexdigest()
+            signal_path = Path(directory) / "holder2-signal.txt"
+            ctx = multiprocessing.get_context("spawn")
+            holder = ctx.Process(
+                target=_child_hold_lock_for_recovery_skip,
+                args=(str(root), str(signal_path.with_suffix(".ready")), str(signal_path)),
+            )
+            holder.start()
+            try:
+                deadline = time.monotonic() + 20.0
+                ready = signal_path.with_suffix(".ready")
+                while time.monotonic() < deadline and not ready.exists():
+                    self.assertTrue(holder.is_alive())
+                    time.sleep(0.05)
+                self.assertTrue(ready.exists())
+                ownership = ResumeSessionOwnership(root)
+                with self.assertRaises(RunRepositoryBusyError):
+                    FileRunDeletion(runs=repo).delete_run(RUN_ID)
+                with self.assertRaises(RunRepositoryBusyError):
+                    repo.discard_run(RUN_ID)
+                statuses = SimpleNamespace(
+                    list_run_summaries=lambda: [
+                        SimpleNamespace(run_id=RUN_ID, run_status=RunStatus.INTERRUPTED)
+                    ]
+                )
+                for injected in (ownership, None):
+                    outcome = RunHistoryService(
+                        statuses=statuses,
+                        deletions=FileRunDeletion(runs=repo),
+                        session_ownership=injected,
+                    ).delete_runs([RUN_ID])
+                    self.assertEqual(outcome.deleted_run_ids, ())
+                    self.assertTrue(outcome.failures)
+                # 只读浏览仍读到子进程持有的未关闭 ACTIVE（不自行推断关闭）。
+                ro = SqliteResumeStore(
+                    layout.resume_store_path, read_only=True, create_schema=False
+                )
+                loaded = ResumeDiscoveryService(ro).load_task(task_a)
+                self.assertIs(loaded.attempts[-1].outcome, AttemptOutcome.ACTIVE)
+            finally:
+                signal_path.write_text("release", encoding="utf-8")
+                holder.join(timeout=20)
+                if holder.is_alive():
+                    holder.kill()
+                    holder.join(timeout=5)
+                holder.close()
+
+            self.assertTrue(layout.run_directory.is_dir())
+            self.assertTrue(layout.manifest_path.is_file())
+            self.assertTrue(layout.resume_store_path.is_file())
+            self.assertEqual(hashlib.sha256(layout.manifest_path.read_bytes()).hexdigest(), manifest_sha)
 
 
 if __name__ == "__main__":

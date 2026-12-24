@@ -4,18 +4,25 @@
 
 - :class:`ResumeDiscoveryService` 只依赖只读存档端口，不取得测量会话锁、不写任何
   行、不导入仪器/基础设施模块；它只反映已持久化的事实，不自行推断异常退出。
-- 异常退出推断只在成功取得会话排他所有权之后发生
-  （:func:`reconcile_unclosed_attempts`）：未关闭尝试关闭为 ``INTERRUPTED``，
-  时间未知写 ``interrupted_at=None, time_known=False``，原因未知写
-  ``kind=None, reason_known=False`` 且 ``abnormal=True``，点与进度保持最后成功提交。
+- 异常退出推断只在成功取得会话排他所有权并持有有效租约凭证之后发生
+  （私有 :func:`_reconcile_unclosed_attempts_with_lease`，仅供 ``ResumeSessionLease``
+  进入时调用）：遗留未关闭尝试在 store 单事务内关闭为 ``INTERRUPTED``，时间未知写
+  ``interrupted_at=None, time_known=False``，原因未知写 ``kind=None, reason_known=False``
+  且 ``abnormal=True``，点与进度保持最后成功提交。包级不导出无保护重整函数。
 - :class:`ResumeManagementService` 实现 S1.1 冻结的 ``ResumeManagementPort``，并按
-  「会话排他守卫 -> 短存储锁 -> 存档事务」固定顺序协调所有权与存储锁；活动会话持有时
-  继续与删除立即被拒绝。所有入口均不依赖仪器端口，不触发上电、射频或自动续测。
+  「非重入会话守卫 -> 短存储锁 -> 存档事务」固定顺序协调所有权与存储锁；本线程、
+  其它线程或其它进程持会话锁/租约时，命名/删除/重新开始均立即被拒绝。本服务不提供
+  公开 ``continue_task`` 或 ``delete_run_container`` 旁路，也不接收 ``run_deletions``。
+- 显式继续的重检通过模块级纯函数 :func:`resume_in_active_lease` 在同一持锁
+  ``ResumeSessionLease`` 内完成：只读重读事实、重跑安全门与状态机判定并返回授权起点，
+  不写尝试/恢复行、不触发仪器；S3.2 必须在同一租约内调用后再做仪器启动与开测登记。
 """
 
 from __future__ import annotations
 
+import threading
 from contextlib import AbstractContextManager, ExitStack, nullcontext
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable
 
@@ -45,9 +52,7 @@ from application.ports.run_repository import (
     SessionOwnershipPort,
 )
 from domain.resume.models import (
-    AttemptOutcome,
     AttemptRecord,
-    InterruptionRecord,
     PlannedMeasurementGrid,
     ResumeContractError,
     ResumeEvent,
@@ -58,7 +63,6 @@ from domain.resume.models import (
     determine_resume_start,
     evaluate_resume_transition,
     parse_stage_task_id,
-    validate_run_id_for_resume,
 )
 
 
@@ -81,65 +85,215 @@ class ResumeManagementError(ConfigurationError):
         self.blocking_reasons = tuple(blocking_reasons)
 
 
-def reconcile_unclosed_attempts(
+class ResumeOwnershipError(ValueError):
+    """租约凭证缺失、伪造、跨线程借用或已失效；继承 ``ValueError`` 便于锁清理。"""
+
+
+_LEASE_TOKEN_PROVENANCE = object()
+
+
+@dataclass(eq=False)
+class _LeaseToken:
+    """私有测量租约凭证；由 ``ResumeSessionLease.__enter__`` 持 OS 锁后创建。
+
+    字段绑定 ``run_id``、所属 ``store`` 实例、所属租约实例 ``lease_ref``、持有者
+    线程 ``owner_thread_id``、OS 锁持有探针闭包 ``held_check`` 与 ``active`` 标志。
+    直接实例化缺少内部签发来源标记，不能通过凭证核验。
+    """
+
+    run_id: str
+    store: ResumeStorePort
+    lease_ref: Any
+    owner_thread_id: int
+    held_check: Callable[[], bool]
+    active: bool = True
+    _provenance: object | None = None
+
+    @classmethod
+    def _issue(
+        cls,
+        *,
+        run_id: str,
+        store: ResumeStorePort,
+        lease_ref: Any,
+        owner_thread_id: int,
+        held_check: Callable[[], bool],
+    ) -> "_LeaseToken":
+        return cls(
+            run_id=run_id,
+            store=store,
+            lease_ref=lease_ref,
+            owner_thread_id=owner_thread_id,
+            held_check=held_check,
+            active=True,
+            _provenance=_LEASE_TOKEN_PROVENANCE,
+        )
+
+
+def _token_has_valid_provenance(token: Any) -> bool:
+    return (
+        isinstance(token, _LeaseToken)
+        and token._provenance is _LEASE_TOKEN_PROVENANCE
+        and callable(token.held_check)
+    )
+
+
+def _reconcile_unclosed_attempts_with_lease(
     store: ResumeStorePort,
+    lease_token: _LeaseToken,
     run_id: str,
     *,
     stage_task_id: str | None = None,
 ) -> tuple[AttemptRecord, ...]:
-    """在已持有 ``run_id`` 会话排他所有权的前提下，关闭遗留未结束尝试。
+    """凭有效测量租约凭证在 store 单事务内关闭本容器遗留 ``ACTIVE`` 尝试。
 
-    只有调用方成功取得会话排他锁后才允许调用：此时其它进程不可能仍在该运行容器上
-    持有测量会话，因此库内仍为 ``ACTIVE`` 的尝试属于异常退出遗留。每次关闭仅写目标
-    阶段任务的尝试与中断行，不改变点、进度、完成标记或其它阶段任务的任何行。
-    已结束的尝试永不改写，重复调用幂等。
+    仅在持 ``ResumeSessionLease`` 上下文中允许：凭证类型/签发来源、``active``、
+    ``run_id``（含可选 ``stage_task_id`` 归属）、绑定 ``store``、持有线程与当前 OS
+    锁句柄探针全部核验通过后才调用 ``store.close_stale_active_attempts``；任一不符
+    抛 :class:`ResumeOwnershipError` 且不写任何行。
     """
-    checked_run_id = validate_run_id_for_resume(run_id)
-    closed: list[AttemptRecord] = []
+    if not _token_has_valid_provenance(lease_token):
+        raise ResumeOwnershipError("未持有有效测量租约凭证，禁止重整未关闭尝试")
+    token: _LeaseToken = lease_token
+    if token.active is not True:
+        raise ResumeOwnershipError("测量租约凭证已失效（租约已退出或关闭）")
+    if not isinstance(run_id, str) or token.run_id != run_id:
+        raise ResumeOwnershipError("测量租约凭证 run_id 与目标容器不一致")
     if stage_task_id is not None:
-        target_run_id, _stage = parse_stage_task_id(stage_task_id)
-        if target_run_id != checked_run_id:
-            raise ValueError("stage_task_id 的 run_id 与目标会话容器不一致")
-        stage_task_ids = [stage_task_id]
-    else:
-        stage_task_ids = [
-            item.stage_task_id
-            for item in sorted(
-                (item for item in store.list_tasks() if item.run_id == checked_run_id),
-                key=lambda item: item.stage_task_id,
+        try:
+            target_run_id, _stage = parse_stage_task_id(stage_task_id)
+        except ResumeContractError as error:
+            raise ResumeOwnershipError(f"stage_task_id 非法: {error}") from error
+        if target_run_id != run_id or target_run_id != token.run_id:
+            raise ResumeOwnershipError("stage_task_id 归属容器与租约凭证 run_id 不一致")
+    if token.store is not store:
+        raise ResumeOwnershipError("测量租约凭证绑定的 store 与目标 store 实例不一致")
+    if token.owner_thread_id != threading.get_ident():
+        raise ResumeOwnershipError("测量租约凭证不得跨线程借用")
+    if (
+        token.lease_ref is None
+        or getattr(token.lease_ref, "_lease_token", None) is not token
+        or getattr(token.lease_ref, "held", False) is not True
+    ):
+        raise ResumeOwnershipError("测量租约实例已不持有会话锁或凭证已失效")
+    if not bool(token.held_check()):
+        raise ResumeOwnershipError("当前线程未实际持有该测量租约的 OS 会话锁")
+    return store.close_stale_active_attempts(run_id, stage_task_id=stage_task_id)
+
+
+def resume_in_active_lease(
+    lease: Any,
+    request: ResumeSafetyCheckRequest,
+    *,
+    resume_start: ResumeStartPosition | None = None,
+    grid: PlannedMeasurementGrid | None = None,
+    clock: Callable[[], str] | None = None,
+) -> ResumeStartPosition:
+    """在同一持锁 ``ResumeSessionLease`` 内纯重检显式继续条件并返回授权起点。
+
+    核验租约凭证、``held``、持有线程与 OS 锁句柄后，在**同一未释放、未重取的租约**
+    内重读 ``summary``、重算安全门与 ``ResumeEvent.CONTINUE`` 状态机判定。本函数
+    不写 ``attempts``/``recoveries``/状态行，不调用 ``lease.start_attempt``（留给
+    S3.2 在同一租约内开测时登记），不触发仪器，也不挂到 ``ResumeManagementPort``。
+    """
+    token = getattr(lease, "_lease_token", None)
+    if (
+        not _token_has_valid_provenance(token)
+        or token.active is not True
+        or token.lease_ref is not lease
+        or getattr(lease, "held", False) is not True
+        or token.owner_thread_id != threading.get_ident()
+    ):
+        raise ResumeOwnershipError("续测重检必须持有当前线程的有效测量租约")
+    if not bool(token.held_check()):
+        raise ResumeOwnershipError("当前线程未实际持有该测量租约的 OS 会话锁")
+    if not isinstance(request, ResumeSafetyCheckRequest):
+        raise ResumeManagementError(
+            "显式继续必须提供 ResumeSafetyCheckRequest（含用户明确继续确认）",
+            reason_code="explicit_continue_required",
+        )
+    stage_task_id = request.stage_task_id
+    run_id, _stage = parse_stage_task_id(stage_task_id)
+    lease_run_id = getattr(lease, "run_id", None)
+    if run_id != lease_run_id or run_id != token.run_id:
+        raise ResumeManagementError(
+            "续测目标阶段不属于当前租约持有的运行容器",
+            reason_code="stage_mismatch",
+        )
+
+    store = getattr(lease, "store", None)
+    if store is not token.store:
+        raise ResumeOwnershipError("租约 store 与凭证绑定 store 不一致")
+    # 同一持锁租约内重读最新已提交事实；绝不重新获取或释放会话锁。
+    summary = store.read_summary(stage_task_id)
+    checked_at = clock() if clock is not None else _utc_now_text()
+    safety = evaluate_resume_safety_check(request, checked_at=checked_at)
+    if not safety.passed:
+        raise ResumeManagementError(
+            "续测前安全检查未通过: " + ", ".join(safety.blocking_reasons),
+            reason_code="safety_check_failed",
+            blocking_reasons=safety.blocking_reasons,
+        )
+
+    protection = summary.protection
+    triggered_next = (
+        protection.triggered_round + 1
+        if protection is not None and protection.triggered_round is not None
+        else 0
+    )
+    next_round = max(summary.progress.scan_round + 1, triggered_next)
+    start_position = resume_start
+    if start_position is None and grid is not None:
+        try:
+            start_position = determine_resume_start(
+                stage_task_id,
+                grid,
+                summary.progress.markers,
+                next_scan_round=next_round,
+                protection=protection,
             )
-        ]
-    for target_id in stage_task_ids:
-        detail = store.load_task(target_id)
-        active_attempts = [
-            item for item in detail.attempts if item.outcome is AttemptOutcome.ACTIVE
-        ]
-        if not active_attempts:
-            continue
-        position = detail.summary.progress.last_committed
-        for attempt in active_attempts:
-            interruption = InterruptionRecord(
-                stage_task_id=attempt.stage_task_id,
-                attempt_id=attempt.attempt_id,
-                started_at=attempt.started_at,
-                interrupted_at=None,
-                time_known=False,
-                reason_known=False,
-                kind=None,
-                abnormal=True,
-                recovery_position=position,
-            )
-            record = AttemptRecord(
-                stage_task_id=attempt.stage_task_id,
-                attempt_id=attempt.attempt_id,
-                started_at=attempt.started_at,
-                ended_at=None,
-                outcome=AttemptOutcome.INTERRUPTED,
-                interruption=interruption,
-            )
-            store.save_attempt(attempt.stage_task_id, record)
-            closed.append(record)
-    return tuple(closed)
+        except ResumeContractError as error:
+            raise ResumeManagementError(
+                str(error), reason_code="resume_start_invalid"
+            ) from error
+    if start_position is None:
+        raise ResumeManagementError(
+            "续测起点不可确定，需要提供恢复起点或冻结计划网格",
+            reason_code="resume_start_required",
+        )
+    if start_position.stage_task_id != stage_task_id:
+        raise ResumeManagementError(
+            "续测起点不属于目标阶段任务", reason_code="stage_mismatch"
+        )
+
+    protection_cleared = protection is None or (
+        not protection.active
+        and (not protection.triggered or protection.operator_cleared)
+    )
+    facts = ResumeFacts(
+        explicit_user_continue=request.explicit_user_continue,
+        safety_check_passed=safety.passed,
+        protection_cleared=protection_cleared,
+        protection_active=protection.active if protection is not None else False,
+        protection_triggered_point=(
+            protection.triggered_point
+            if protection is not None and protection.triggered
+            else None
+        ),
+        resume_start_position=start_position,
+    )
+    decision = evaluate_resume_transition(
+        summary.resume_state,
+        ResumeEvent.CONTINUE,
+        facts,
+        stage_task_id=stage_task_id,
+    )
+    if not decision.allowed:
+        raise ResumeManagementError(
+            f"当前恢复状态不允许继续测量: {decision.reason_code}",
+            reason_code=decision.reason_code or "continue_rejected",
+        )
+    return decision.rescan_start or start_position
 
 
 class ResumeDiscoveryService(ResumeDiscoveryPort):
@@ -230,7 +384,6 @@ class ResumeManagementService(ResumeManagementPort):
         *,
         ownership: SessionOwnershipPort,
         storage_locks: RunStorageLockPort | None = None,
-        run_deletions: Any = None,
         store_for_run: Callable[[str], ResumeStorePort] | None = None,
         clock: Callable[[], str] | None = None,
     ) -> None:
@@ -248,16 +401,11 @@ class ResumeManagementService(ResumeManagementPort):
             getattr(storage_locks, "hold_storage_lock", None)
         ):
             raise TypeError("storage_locks 必须提供 hold_storage_lock()")
-        if run_deletions is not None and not callable(
-            getattr(run_deletions, "delete_run", None)
-        ):
-            raise TypeError("run_deletions 必须提供 delete_run(run_id)")
         if store_for_run is not None and not callable(store_for_run):
             raise TypeError("store_for_run 必须是可调用对象或 None")
         self.store = store
         self.ownership = ownership
         self.storage_locks = storage_locks
-        self.run_deletions = run_deletions
         self._store_for_run = store_for_run
         self._clock = clock if clock is not None else _utc_now_text
 
@@ -310,7 +458,7 @@ class ResumeManagementService(ResumeManagementPort):
             raise TypeError("request 必须是 RestartResumeTaskRequest")
         original_run_id, _ = parse_stage_task_id(request.original_stage_task_id)
         replacement_run_id = request.replacement.identity.run_id
-        # 只读确认原任务存在；原任务存档不写不改。
+        # 只读确认原任务存在；原任务存档不写不改（目标容器创建归 S1.4e）。
         self._store(original_run_id).read_summary(request.original_stage_task_id)
         with ExitStack() as stack:
             for guarded_run_id in sorted({original_run_id, replacement_run_id}):
@@ -324,137 +472,11 @@ class ResumeManagementService(ResumeManagementPort):
                 )
             return self._store(replacement_run_id).create_task(request.replacement)
 
-    def continue_task(
-        self,
-        request: ResumeSafetyCheckRequest | str,
-        *,
-        resume_start: ResumeStartPosition | None = None,
-        grid: PlannedMeasurementGrid | None = None,
-    ) -> ResumeStartPosition:
-        """显式继续的所有权/安全门/状态机授权入口；不执行任何仪器动作。
-
-        先取得会话排他守卫（活动会话立即拒绝），再在守卫内识别异常退出并核对显式
-        继续安全检查与冻结生命周期转换；全部通过后返回授权续测起点供后续安全门与
-        会话启动步骤（S3.1/S3.2）在持有会话租约时消费。
-        """
-        if isinstance(request, ResumeSafetyCheckRequest):
-            stage_task_id = request.stage_task_id
-            safety_request = request
-        elif isinstance(request, str):
-            parse_stage_task_id(request)
-            stage_task_id = request
-            safety_request = None
-        else:
-            raise TypeError("request 必须是 ResumeSafetyCheckRequest 或 stage_task_id")
-
-        run_id, _stage = parse_stage_task_id(stage_task_id)
-        # 会话所有权守卫始终最先取得：活动会话持有期间直接拒绝，不评估网格或仪器。
-        with self.ownership.hold_session_guard(
-            run_id, timeout=0.0, operation="resume_continue"
-        ):
-            with self._storage_context(run_id, "resume_continue"):
-                target_store = self._store(run_id)
-                reconcile_unclosed_attempts(target_store, run_id)
-                summary = target_store.read_summary(stage_task_id)
-                checked_at = self._clock()
-                if safety_request is None:
-                    # 未携带显式用户继续确认的请求一律拒绝，绝不静默续测。
-                    safety_request = ResumeSafetyCheckRequest(
-                        stage_task_id=stage_task_id,
-                        explicit_user_continue=False,
-                        instrument_connection_verified=False,
-                        wiring_confirmed=False,
-                        power_confirmed=False,
-                        configuration_confirmed=False,
-                        calibration_confirmed=False,
-                        communication_recovered=False,
-                        protection_cause_cleared=False,
-                        device_actual_safety_confirmed=False,
-                    )
-                safety = evaluate_resume_safety_check(
-                    safety_request, checked_at=checked_at
-                )
-                if not safety.passed:
-                    raise ResumeManagementError(
-                        "续测前安全检查未通过: " + ", ".join(safety.blocking_reasons),
-                        reason_code="safety_check_failed",
-                        blocking_reasons=safety.blocking_reasons,
-                    )
-
-                protection = summary.protection
-                next_round = summary.progress.scan_round + 1
-                if protection is not None and protection.triggered_round is not None:
-                    next_round = max(next_round, protection.triggered_round + 1)
-                start_position = resume_start
-                if start_position is None and grid is not None:
-                    try:
-                        start_position = determine_resume_start(
-                            stage_task_id,
-                            grid,
-                            summary.progress.markers,
-                            next_scan_round=next_round,
-                            protection=protection,
-                        )
-                    except ResumeContractError as error:
-                        raise ResumeManagementError(
-                            str(error), reason_code="resume_start_invalid"
-                        ) from error
-                if start_position is None:
-                    raise ResumeManagementError(
-                        "续测起点不可确定，需要提供恢复起点或冻结计划网格",
-                        reason_code="resume_start_required",
-                    )
-                if start_position.stage_task_id != stage_task_id:
-                    raise ResumeManagementError(
-                        "续测起点不属于目标阶段任务", reason_code="stage_mismatch"
-                    )
-
-                protection_cleared = protection is None or (
-                    not protection.active
-                    and (not protection.triggered or protection.operator_cleared)
-                )
-                facts = ResumeFacts(
-                    explicit_user_continue=safety_request.explicit_user_continue,
-                    safety_check_passed=safety.passed,
-                    protection_cleared=protection_cleared,
-                    protection_active=protection.active if protection is not None else False,
-                    protection_triggered_point=(
-                        protection.triggered_point
-                        if protection is not None and protection.triggered
-                        else None
-                    ),
-                    resume_start_position=start_position,
-                )
-                decision = evaluate_resume_transition(
-                    summary.resume_state,
-                    ResumeEvent.CONTINUE,
-                    facts,
-                    stage_task_id=stage_task_id,
-                )
-                if not decision.allowed:
-                    raise ResumeManagementError(
-                        f"当前恢复状态不允许继续测量: {decision.reason_code}",
-                        reason_code=decision.reason_code or "continue_rejected",
-                    )
-                return decision.rescan_start or start_position
-
-    def delete_run_container(self, run_id: str) -> None:
-        """经既有删除端口删除整个运行容器（单协议委托），活动会话拒绝。"""
-        checked_run_id = validate_run_id_for_resume(run_id)
-        if self.run_deletions is None:
-            raise ResumeManagementError(
-                "未装配运行删除端口，无法删除运行容器",
-                reason_code="deletion_not_configured",
-            )
-        with self.ownership.hold_session_guard(
-            checked_run_id, timeout=0.0, operation="resume_delete_container"
-        ):
-            self.run_deletions.delete_run(checked_run_id)
-
 
 __all__ = [
     "ResumeDiscoveryService",
     "ResumeManagementError",
     "ResumeManagementService",
-    "reconcile_unclosed_attempts",
+    "ResumeOwnershipError",
+    "resume_in_active_lease",
 ]

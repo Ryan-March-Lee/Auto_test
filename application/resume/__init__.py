@@ -4,12 +4,10 @@ from application.resume.management_service import (
     ResumeDiscoveryService,
     ResumeManagementError,
     ResumeManagementService,
-    reconcile_unclosed_attempts,
 )
 
 __all__ = [
     "ResumeDiscoveryService",
     "ResumeManagementError",
     "ResumeManagementService",
-    "reconcile_unclosed_attempts",
 ]

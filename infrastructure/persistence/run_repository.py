@@ -32,9 +32,10 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import threading
 import uuid
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -71,6 +72,7 @@ from domain.run.models import (
     utc_now_iso,
     validate_run_id,
 )
+from domain.resume.models import TASK_SCOPED_TABLES
 from infrastructure.filesystem.atomic_json import publish_file_no_replace, read_json, write_json_atomic
 from infrastructure.filesystem.paths import PathService
 from infrastructure.persistence.json_encoder import NumpyJSONEncoder
@@ -93,6 +95,11 @@ from infrastructure.persistence.run_coordinator import (
     RunCoordinator,
     manifest_summary,
     run_lock_identity,
+)
+from infrastructure.persistence.resume_session_lock import (
+    ResumeSessionBusyError,
+    hold_session_lock,
+    is_session_lock_active,
 )
 from infrastructure.runtime.runtime_contract import software_version_tag
 
@@ -657,88 +664,282 @@ class RunRepository:
         target = layout.run_directory
         identity = run_lock_identity(self.root, run_id)
         operation_id = new_operation_id()
-        with self._coordinator.hold(
-            self.root, run_id, operation="discard_run", manifest_path=layout.manifest_path
+        # 锁顺序：先会话排他守卫（活动会话立即拒绝），再既有短存储协调锁。
+        with hold_session_lock(
+            self.root, run_id, timeout=0.0, operation="discard_run"
         ):
-            if (
-                target.is_symlink()
-                or (target.exists() and os.path.normcase(str(target.resolve())) != os.path.normcase(str(target)))
+            with self._coordinator.hold(
+                self.root, run_id, operation="discard_run", manifest_path=layout.manifest_path
             ):
-                raise ValueError(f"运行目录是符号链接或联接，拒绝撤销: {run_id}")
-            if not target.exists():
-                if self._has_pending_run_deletion(identity, run_id):
-                    raise RunRepositoryLockError(
-                        f"运行 {run_id} 存在未完成的删除认领，需先恢复或人工处理",
-                        run_id=run_id,
-                        operation="discard_run",
-                        commit_state="unknown",
-                    )
-                return layout.run_id
-            if not target.is_dir():
-                raise NotADirectoryError(f"运行路径不是目录，拒绝撤销: {target}")
-            latest = load_run_manifest(layout.manifest_path)
-            if expected_manifest is not None:
-                if not isinstance(expected_manifest, RunManifest):
-                    raise TypeError("expected_manifest 必须是 RunManifest")
-                if expected_manifest != latest:
-                    raise RunManifestConflictError(
-                        f"运行 {run_id} 删除基线已过期，拒绝撤销",
-                        run_id=run_id,
-                        operation="discard_run",
-                        manifest_summary=manifest_summary(layout.manifest_path),
-                    )
-            if latest.status is RunStatus.RUNNING:
-                raise ValueError(f"运行 {run_id} 正在进行中，不能删除")
-            quarantine = self._quarantine_path("runs", run_id, operation_id)
-            append_event(
-                identity, operation_id, "run_delete_intent", run_id=run_id,
-                details={
-                    "protocol": "pg01-run-deletion-v2",
-                    "quarantine": str(quarantine),
-                    "target": str(target),
-                    "manifest_sha256": hashlib.sha256(
-                        layout.manifest_path.read_bytes()
-                    ).hexdigest(),
-                },
-            )
-            try:
-                target.replace(quarantine)
-            except (OSError, ValueError, TypeError):
+                if (
+                    target.is_symlink()
+                    or (target.exists() and os.path.normcase(str(target.resolve())) != os.path.normcase(str(target)))
+                ):
+                    raise ValueError(f"运行目录是符号链接或联接，拒绝撤销: {run_id}")
+                if not target.exists():
+                    if self._has_pending_run_deletion(identity, run_id):
+                        raise RunRepositoryLockError(
+                            f"运行 {run_id} 存在未完成的删除认领，需先恢复或人工处理",
+                            run_id=run_id,
+                            operation="discard_run",
+                            commit_state="unknown",
+                        )
+                    return layout.run_id
+                if not target.is_dir():
+                    raise NotADirectoryError(f"运行路径不是目录，拒绝撤销: {target}")
+                latest = load_run_manifest(layout.manifest_path)
+                if latest.run_id != run_id:
+                    raise ValueError(f"运行目录 manifest 归属与 {run_id} 不一致，归属未知拒绝删除")
+                if expected_manifest is not None:
+                    if not isinstance(expected_manifest, RunManifest):
+                        raise TypeError("expected_manifest 必须是 RunManifest")
+                    if expected_manifest != latest:
+                        raise RunManifestConflictError(
+                            f"运行 {run_id} 删除基线已过期，拒绝撤销",
+                            run_id=run_id,
+                            operation="discard_run",
+                            manifest_summary=manifest_summary(layout.manifest_path),
+                        )
+                if latest.status is RunStatus.RUNNING:
+                    raise ValueError(f"运行 {run_id} 正在进行中，不能删除")
+                quarantine = self._quarantine_path("runs", run_id, operation_id)
+                inventory = self._build_run_deletion_inventory(layout, latest)
                 append_event(
-                    identity, operation_id, "run_delete_result", run_id=run_id,
-                    details={"state": "aborted"},
+                    identity, operation_id, "run_delete_intent", run_id=run_id,
+                    details={
+                        "protocol": "pg01-run-deletion-v2",
+                        "quarantine": str(quarantine),
+                        "target": str(target),
+                        "manifest_sha256": hashlib.sha256(
+                            layout.manifest_path.read_bytes()
+                        ).hexdigest(),
+                        "inventory": inventory,
+                    },
                 )
-                raise
-            try:
-                shutil.rmtree(quarantine)
-            except (OSError, ValueError, TypeError) as error:
+                try:
+                    target.replace(quarantine)
+                except (OSError, ValueError, TypeError):
+                    append_event(
+                        identity, operation_id, "run_delete_result", run_id=run_id,
+                        details={"state": "aborted"},
+                    )
+                    raise
+                try:
+                    shutil.rmtree(quarantine)
+                except (OSError, ValueError, TypeError) as error:
+                    try:
+                        append_event(
+                            identity, operation_id, "run_delete_result", run_id=run_id,
+                            details={"state": "cleanup_failed", "error": str(error)},
+                        )
+                    except OSError as record_error:
+                        raise RunRepositoryLockError(
+                            f"运行 {run_id} 已认领并隔离，且失败事实记录失败；保留 {quarantine} 供人工核查",
+                            run_id=run_id, operation="discard_run", commit_state="unknown",
+                        ) from record_error
+                    raise RunRepositoryLockError(
+                        f"运行 {run_id} 已认领并隔离，但清理失败；保留 {quarantine} 供重试",
+                        run_id=run_id,
+                        operation="discard_run",
+                        commit_state="committed",
+                    )
                 try:
                     append_event(
                         identity, operation_id, "run_delete_result", run_id=run_id,
-                        details={"state": "cleanup_failed", "error": str(error)},
+                        details={"state": "committed"},
                     )
-                except OSError as record_error:
+                except OSError as error:
                     raise RunRepositoryLockError(
-                        f"运行 {run_id} 已认领并隔离，且失败事实记录失败；保留 {quarantine} 供人工核查",
-                        run_id=run_id, operation="discard_run", commit_state="unknown",
-                    ) from record_error
-                raise RunRepositoryLockError(
-                    f"运行 {run_id} 已认领并隔离，但清理失败；保留 {quarantine} 供重试",
-                    run_id=run_id,
-                    operation="discard_run",
-                    commit_state="committed",
-                )
-            try:
-                append_event(
-                    identity, operation_id, "run_delete_result", run_id=run_id,
-                    details={"state": "committed"},
-                )
-            except OSError as error:
-                raise RunRepositoryLockError(
-                    f"运行 {run_id} 已删除，但结果事件记录失败，需人工核查",
-                    run_id=run_id, operation="discard_run", commit_state="committed",
-                ) from error
+                        f"运行 {run_id} 已删除，但结果事件记录失败，需人工核查",
+                        run_id=run_id, operation="discard_run", commit_state="committed",
+                    ) from error
         return layout.run_id
+
+    def hold_storage_lock(
+        self, run_id: str, *, operation: str = "storage", timeout: float | None = None
+    ):
+        """返回既有短存储协调锁（``runs.lock``）上下文，不新增长持锁协议。"""
+        layout = self.layout(run_id)
+        return self._coordinator.hold(
+            self.root, run_id, operation=operation, timeout=timeout,
+            manifest_path=layout.manifest_path,
+        )
+
+    def hold_session_guard(
+        self, run_id: str, *, timeout: float = 0.0, operation: str = "management"
+    ):
+        """返回会话排他守卫上下文（用于管理写入与删除协调）。"""
+        return hold_session_lock(
+            self.root, run_id, timeout=timeout, operation=operation
+        )
+
+    def is_session_active(self, run_id: str) -> bool:
+        """非阻塞探测是否有其它会话持有运行容器的会话锁。"""
+        return is_session_lock_active(self.root, run_id)
+
+    def _build_run_deletion_inventory(
+        self, layout: RunDirectoryLayout, manifest: RunManifest
+    ) -> dict[str, Any]:
+        """构建运行容器删除的受审扩展清单（随 ``run_delete_intent`` 记录在同一 operation_id）。
+
+        清单显式覆盖共置续测 SQLite 库、WAL/SHM/journal 伴随文件、冻结配置/校准
+        文件与库内正文索引、所有阶段任务标识与各表行数、结果/产物、会话与尝试
+        记录，以及运行目录内全部文件的字节摘要；清理仍只删除被隔离的运行目录。
+        """
+        run_directory = layout.run_directory
+        db_path = layout.resume_store_path
+        store_details: dict[str, Any] = {}
+        if db_path.is_file():
+            connection = None
+            try:
+                connection = sqlite3.connect(
+                    f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=0.25
+                )
+                connection.execute("PRAGMA query_only = ON")
+                existing_tables = {
+                    str(row[0])
+                    for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    ).fetchall()
+                }
+                if "stage_tasks" in existing_tables:
+                    store_details["stage_task_ids"] = [
+                        str(row[0])
+                        for row in connection.execute(
+                            "SELECT stage_task_id FROM stage_tasks ORDER BY stage_task_id"
+                        ).fetchall()
+                    ]
+                if "frozen_documents" in existing_tables:
+                    store_details["frozen_documents"] = [
+                        {
+                            "stage_task_id": str(row[0]),
+                            "kind": str(row[1]),
+                            "sha256": str(row[2]),
+                            "size_bytes": int(row[3]),
+                        }
+                        for row in connection.execute(
+                            "SELECT stage_task_id, kind, sha256, byte_size "
+                            "FROM frozen_documents ORDER BY stage_task_id, kind"
+                        ).fetchall()
+                    ]
+                row_counts: dict[str, dict[str, int]] = {}
+                table_totals: dict[str, int] = {}
+                for table in TASK_SCOPED_TABLES:
+                    if table not in existing_tables:
+                        continue
+                    rows = connection.execute(
+                        f'SELECT stage_task_id, COUNT(*) FROM "{table}" '
+                        "GROUP BY stage_task_id ORDER BY stage_task_id"
+                    ).fetchall()
+                    row_counts[table] = {
+                        str(row[0]): int(row[1]) for row in rows
+                    }
+                    table_totals[table] = sum(int(row[1]) for row in rows)
+                store_details["stage_task_row_counts"] = row_counts
+                store_details["table_row_totals"] = table_totals
+            except (sqlite3.Error, OSError) as error:
+                store_details["store_read_error"] = f"{type(error).__name__}: {error}"
+            finally:
+                if connection is not None:
+                    try:
+                        connection.close()
+                    except sqlite3.Error:
+                        pass
+
+        # 只读查询后再扫描目录文件，确保只读访问期间生成的 -shm 等伴随文件也进入清单。
+        entries: list[dict[str, Any]] = []
+        for path in sorted(run_directory.rglob("*"), key=lambda item: item.as_posix()):
+            relative = path.relative_to(run_directory).as_posix()
+            if path.is_symlink():
+                entries.append({"path": relative, "kind": "symlink"})
+            elif path.is_file():
+                try:
+                    digest, size = file_sha256_and_size(path)
+                    entries.append({
+                        "path": relative,
+                        "kind": "file",
+                        "sha256": digest,
+                        "size_bytes": size,
+                    })
+                except OSError as error:
+                    entries.append({
+                        "path": relative, "kind": "file", "error": str(error),
+                    })
+            elif path.is_dir():
+                entries.append({"path": relative, "kind": "dir"})
+
+        by_path = {item["path"]: item for item in entries}
+
+        def _file_entry(path: Path) -> dict[str, Any]:
+            relative = path.relative_to(run_directory).as_posix()
+            record = by_path.get(relative, {})
+            return {
+                "relative_path": relative,
+                "present": record.get("kind") == "file",
+                "sha256": record.get("sha256"),
+                "size_bytes": record.get("size_bytes"),
+            }
+
+        file_paths = {item["path"] for item in entries if item["kind"] == "file"}
+        result_files = sorted(
+            {item.path for item in manifest.outputs if item.path}
+            | {rel for rel in file_paths if rel.startswith(RESULTS_DIRNAME + "/")}
+        )
+        artifact_files = sorted(
+            {item.path for item in manifest.artifacts if item.path}
+            | {rel for rel in file_paths if rel.startswith(ARTIFACT_PATH_PREFIX)}
+        )
+        config_and_calibration = sorted(
+            rel
+            for rel in file_paths
+            if rel == CONFIG_FILENAME or rel.startswith(INPUTS_DIRNAME + "/")
+        )
+        table_totals = store_details.get("table_row_totals", {})
+        inventory: dict[str, Any] = {
+            "inventory_version": 1,
+            "container_run_id": layout.run_id,
+            "entries": entries,
+            "resume_store": _file_entry(db_path),
+            "resume_companions": [
+                _file_entry(path) for path in layout.resume_store_companion_paths
+            ],
+            "stage_task_ids": store_details.get("stage_task_ids", []),
+            "stage_task_row_counts": store_details.get("stage_task_row_counts", {}),
+            "frozen_documents": store_details.get("frozen_documents", []),
+            "config_and_calibration_files": config_and_calibration,
+            "result_files": result_files,
+            "artifact_files": artifact_files,
+            "session_and_attempt_records": {
+                "sqlite_tables": ["attempts", "interruptions", "recoveries"],
+                "attempt_rows": table_totals.get("attempts", 0),
+                "interruption_rows": table_totals.get("interruptions", 0),
+                "recovery_rows": table_totals.get("recoveries", 0),
+                "in_run_files": sorted(
+                    rel for rel in file_paths
+                    if "session" in rel.lower() or "attempt" in rel.lower()
+                ),
+            },
+            "preserved_control_items": [
+                "runs.lock",
+                "sessions/",
+                "operations/<non-current operation_id>",
+                "deletions/<other run claim>",
+            ],
+        }
+        if "store_read_error" in store_details:
+            inventory["store_read_error"] = store_details["store_read_error"]
+
+        # 扩展清单自校验：运行目录内已存在的普通文件必须全部进入受审清单，且清单
+        # 明确覆盖续测主库（若存在）、伴随文件、配置/校准、结果/产物与会话尝试记录。
+        listed_files = {
+            item["path"] for item in inventory["entries"] if item["kind"] == "file"
+        }
+        missing_entries = sorted(file_paths - listed_files)
+        if missing_entries:
+            raise ValueError("删除扩展清单遗漏运行目录文件，拒绝认领: " + ", ".join(missing_entries))
+        if db_path.is_file() and inventory["resume_store"]["relative_path"] not in listed_files:
+            raise ValueError("删除扩展清单未覆盖续测 SQLite 主库，拒绝认领")
+        return inventory
 
     def publish_artifact(
         self,
@@ -1204,7 +1405,11 @@ class RunRepository:
         return layout, manifest
 
     def recover_interrupted_deletions(self) -> tuple[str, ...]:
-        """显式续清已认领隔离项；重放复核身份与摘要，不触碰后来登记的文件。"""
+        """显式续清已认领隔离项；重放复核身份与摘要，不触碰后来登记的文件。
+
+        先按非阻塞方式取得目标运行的会话排他守卫，再在守卫内使用短存储锁：
+        已有活动测量会话持有会话锁的认领/隔离项不纳入自动恢复，保持原现场不动。
+        """
         identity = run_lock_identity(self.root, "recovery")
         recovered: list[str] = []
         operations = grouped_recovery_operations(identity)
@@ -1216,11 +1421,26 @@ class RunRepository:
             # 已收敛的历史操作只校验事件结构，不读取可能已删除的运行 manifest。
             if operation_id not in pending_ids:
                 continue
-            try:
-                changed = self._replay_operation(
-                    identity, operation_id, operation["intent"],
-                    [operation["result"]] if operation["result"] else [], self.layout(operation["intent"]["run_id"]),
+            intent = operation["intent"]
+            target_run_id = intent["run_id"]
+            session_guard = (
+                hold_session_lock(
+                    self.root, target_run_id, timeout=0.0,
+                    operation="recover_interrupted_deletions",
                 )
+                if isinstance(target_run_id, str) and target_run_id
+                else nullcontext()
+            )
+            try:
+                with session_guard:
+                    changed = self._replay_operation(
+                        identity, operation_id, intent,
+                        [operation["result"]] if operation["result"] else [],
+                        self.layout(target_run_id),
+                    )
+            except ResumeSessionBusyError:
+                # 活动会话仍持有排他租约：保留认领、隔离目录与事件，不纳入本次自动恢复。
+                continue
             except ValueError as error:
                 if isinstance(error, RecoveryOperationError):
                     raise
@@ -1230,7 +1450,13 @@ class RunRepository:
         # 旧版认领仍可读取；只处理隔离位置，不按旧 run_id 删除目录。
         for claim in legacy_recovery_claims(identity):
             try:
-                self._recover_legacy_claim(identity, claim)
+                with hold_session_lock(
+                    self.root, claim["run_id"], timeout=0.0,
+                    operation="recover_legacy_claim",
+                ):
+                    self._recover_legacy_claim(identity, claim)
+            except ResumeSessionBusyError:
+                continue
             except ValueError as error:
                 if isinstance(error, RecoveryOperationError):
                     raise
@@ -1339,6 +1565,7 @@ class RunRepository:
         if state == "committed":
             if event == "run_delete_intent":
                 if quarantine.exists():
+                    self._verify_quarantined_run(operation_id, quarantine, facts)
                     shutil.rmtree(quarantine)
                     return True
                 return False
@@ -1367,6 +1594,7 @@ class RunRepository:
                     raise ValueError(f"操作 {operation_id} 中止后 manifest 已变化，需人工核查")
                 recovered_state = "aborted"
             elif quarantine.exists():
+                self._verify_quarantined_run(operation_id, quarantine, facts)
                 shutil.rmtree(quarantine)
                 append_event(
                     identity, operation_id, "run_delete_recovery_result", run_id=layout.run_id,
@@ -1448,6 +1676,27 @@ class RunRepository:
         if digest != facts.get("expected_sha256") or size != facts.get("expected_size_bytes"):
             raise ValueError(f"操作 {operation_id} 隔离文件摘要变化，需人工核查")
 
+    @staticmethod
+    def _verify_quarantined_run(operation_id: str, quarantine: Path, facts: Mapping[str, Any]) -> None:
+        """续清隔离运行目录前复核隔离目录归属，绝不按同名 ``run_id`` 盲删内容。
+
+        若隔离目录内 ``manifest.json`` 已被部分清理删除，允许重试继续完成剩余清理；
+        只要 ``manifest.json`` 仍存在，就必须与认领时的 ``manifest_sha256`` 完全一致。
+        """
+        _ensure_quarantine_safe(quarantine)
+        if not quarantine.is_dir():
+            raise ValueError(f"操作 {operation_id} 隔离项不是普通目录，需人工核查")
+        expected_digest = facts.get("manifest_sha256")
+        manifest_path = quarantine / MANIFEST_FILENAME
+        if manifest_path.is_symlink():
+            raise ValueError(f"操作 {operation_id} 隔离 manifest 是链接，需人工核查")
+        if manifest_path.exists():
+            if not isinstance(expected_digest, str) or not expected_digest:
+                raise ValueError(f"操作 {operation_id} 缺少 manifest 摘要，需人工核查")
+            actual_digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+            if actual_digest != expected_digest:
+                raise ValueError(f"操作 {operation_id} 隔离目录 manifest 归属摘要不符，需人工核查")
+
     def _record_unknown_recovery(
         self, identity, operation_id: str, run_id: str, event: str
     ) -> bool:
@@ -1459,18 +1708,29 @@ class RunRepository:
         claim_path = claim["claim_path"]
         quarantine = claim["quarantine"]
         protocol = claim["event"]
+        run_identity = run_lock_identity(identity.root, claim["run_id"])
+        # 旧版认领仅清理隔离位置：校验隔离项归属前缀与非链接边界，绝不按 run_id 删原目录。
+        if quarantine.name != run_identity.digest and not quarantine.name.startswith(
+            f"{run_identity.digest}-"
+        ):
+            raise ValueError(f"旧版认领隔离目录归属与运行 {claim['run_id']} 不符，需人工核查")
+        _ensure_quarantine_safe(quarantine)
         if protocol == "pg01-run-deletion-v1":
             if quarantine.exists():
+                if not quarantine.is_dir():
+                    raise ValueError(f"旧版运行删除隔离项不是目录，需人工核查: {quarantine}")
                 shutil.rmtree(quarantine)
         elif protocol == "pg01-file-discard-v1":
-            run_id = claim["run_id"]
-            layout = RunRepository(identity.root).layout(run_id)
+            layout = RunRepository(identity.root).layout(claim["run_id"])
             if not layout.run_directory.exists():
-                quarantine.unlink(missing_ok=True)
+                if quarantine.exists():
+                    if not quarantine.is_file():
+                        raise ValueError(f"旧版文件撤销隔离项不是普通文件，需人工核查: {quarantine}")
+                    quarantine.unlink(missing_ok=True)
             else:
                 repository = RunRepository(identity.root)
                 with repository._coordinator.hold(
-                    identity.root, run_id, operation="recover-discard",
+                    identity.root, claim["run_id"], operation="recover-discard",
                     manifest_path=layout.manifest_path,
                 ):
                     target = repository._resolve_reference_path(layout, claim["relative_path"])
@@ -1482,6 +1742,8 @@ class RunRepository:
                     if registered and quarantine.exists() and not target.exists():
                         quarantine.replace(target)
                     elif quarantine.exists():
+                        if not quarantine.is_file():
+                            raise ValueError(f"旧版文件撤销隔离项不是普通文件，需人工核查: {quarantine}")
                         quarantine.unlink()
         claim_path.unlink(missing_ok=True)
 

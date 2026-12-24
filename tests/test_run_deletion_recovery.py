@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tempfile
+import threading
 import unittest
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -16,6 +17,7 @@ from application.run_history_service import RunHistoryService
 from application.run_stages import RunStageRecorder
 from domain.run.models import RunStatus, StageStatus
 from infrastructure.persistence.operation_log import append_event, iter_operations
+from infrastructure.persistence.resume_session_lock import hold_session_lock
 from infrastructure.persistence.run_coordinator import run_lock_identity
 from infrastructure.persistence.run_deletion import FileRunDeletion
 from infrastructure.filesystem.atomic_json import publish_file_no_replace
@@ -368,6 +370,150 @@ class PhaseDDeletionTests(unittest.TestCase):
         self.assertEqual({item.path for item in manifest.outputs}, {"results/main.json", "results/split.json"})
         self.assertEqual(reference.sha256, manifest.outputs[0].sha256)
         self.assertTrue(all(item.sha256 for item in manifest.outputs))
+
+    def test_active_session_is_excluded_from_automatic_deletion_recovery(self):
+        from infrastructure.persistence.resume_session_lock import hold_session_lock
+
+        with patch(
+            "infrastructure.persistence.run_repository.shutil.rmtree",
+            side_effect=OSError("busy"),
+        ):
+            with self.assertRaises(RunRepositoryLockError):
+                self.runs.discard_run(RUN_ID)
+        identity = run_lock_identity(self.root, RUN_ID)
+        quarantine = next(
+            Path(record["details"]["quarantine"])
+            for _path, record in iter_operations(identity)
+            if record["event"] == "run_delete_intent"
+        )
+        self.assertTrue(quarantine.is_dir())
+
+        held = threading.Event()
+        release = threading.Event()
+
+        def holder():
+            with hold_session_lock(self.root, RUN_ID):
+                held.set()
+                release.wait(timeout=5.0)
+
+        worker = threading.Thread(target=holder)
+        worker.start()
+        try:
+            self.assertTrue(held.wait(timeout=5.0))
+            # 会话锁仍被活动进程/线程持有时，不纳入自动恢复，现场完全保留。
+            self.assertEqual(self.runs.recover_interrupted_deletions(), ())
+            self.assertTrue(quarantine.is_dir())
+        finally:
+            release.set()
+            worker.join(timeout=5.0)
+
+        # 活动会话退出后，按同一 operation_id 续清完成。
+        self.assertEqual(len(self.runs.recover_interrupted_deletions()), 1)
+        self.assertFalse(quarantine.exists())
+        self.assertFalse(self.layout.run_directory.exists())
+
+    def test_recovery_rejects_quarantine_manifest_tampering(self):
+        import hashlib as _hashlib
+
+        with patch(
+            "infrastructure.persistence.run_repository.shutil.rmtree",
+            side_effect=OSError("busy"),
+        ):
+            with self.assertRaises(RunRepositoryLockError):
+                self.runs.discard_run(RUN_ID)
+        identity = run_lock_identity(self.root, RUN_ID)
+        quarantine = next(
+            Path(record["details"]["quarantine"])
+            for _path, record in iter_operations(identity)
+            if record["event"] == "run_delete_intent"
+        )
+        manifest_copy = quarantine / "manifest.json"
+        self.assertTrue(manifest_copy.is_file())
+        original = manifest_copy.read_bytes()
+        # 隔离目录内 manifest 摘要与认领记录不一致：拒绝清理，保护未知归属材料。
+        manifest_copy.write_bytes(b'{"run_id": "unknown-owner"}')
+        with self.assertRaisesRegex(ValueError, "人工核查"):
+            self.runs.recover_interrupted_deletions()
+        self.assertTrue(quarantine.is_dir())
+        self.assertNotEqual(
+            _hashlib.sha256(manifest_copy.read_bytes()).hexdigest(),
+            _hashlib.sha256(original).hexdigest(),
+        )
+
+        # 部分清理已经移除 manifest.json 的重试场景则允许完成剩余清理。
+        manifest_copy.unlink()
+        (quarantine / "leftover.txt").write_text("residue", encoding="utf-8")
+        self.assertEqual(len(self.runs.recover_interrupted_deletions()), 1)
+        self.assertFalse(quarantine.exists())
+
+    def test_legacy_deletion_claim_consumed_only_for_matching_quarantine(self):
+        import json as _json
+
+        other_layout, _ = self.runs.create_run({"other": True}, run_id="other-run-001", now=NOW)
+        identity = run_lock_identity(self.root, "recovery")
+        target_identity = run_lock_identity(self.root, RUN_ID)
+        other_identity = run_lock_identity(self.root, "other-run-001")
+
+        deletions_dir = identity.control_directory / "deletions"
+        runs_dir = identity.control_directory / "runs"
+        deletions_dir.mkdir(parents=True, exist_ok=True)
+        runs_dir.mkdir(parents=True, exist_ok=True)
+
+        target_quarantine = runs_dir / f"{target_identity.digest}-legacy"
+        target_quarantine.mkdir()
+        (target_quarantine / "stale.txt").write_text("stale", encoding="utf-8")
+        target_claim = deletions_dir / "legacy-target.json"
+        target_claim.write_text(
+            _json.dumps({
+                "root": str(identity.root),
+                "run_id": RUN_ID,
+                "quarantine": str(target_quarantine),
+                "protocol": "pg01-run-deletion-v1",
+            }),
+            encoding="utf-8",
+        )
+        other_quarantine = runs_dir / f"{other_identity.digest}-legacy"
+        other_quarantine.mkdir()
+        other_claim = deletions_dir / "legacy-other.json"
+        other_claim.write_text(
+            _json.dumps({
+                "root": str(identity.root),
+                "run_id": "other-run-001",
+                "quarantine": str(other_quarantine),
+                "protocol": "pg01-run-deletion-v1",
+            }),
+            encoding="utf-8",
+        )
+        # 另一个活动会话正持有 RUN_ID 的会话锁时：只跳过该运行的 legacy claim，
+        # 其它未被持有的 legacy claim 仍可被正常消费；RUN_ID claim 等释放后再消费。
+        release = threading.Event()
+        held = threading.Event()
+
+        def holder():
+            with hold_session_lock(self.root, RUN_ID):
+                held.set()
+                release.wait(timeout=5.0)
+
+        worker = threading.Thread(target=holder)
+        worker.start()
+        try:
+            self.assertTrue(held.wait(timeout=5.0))
+            recovered = self.runs.recover_interrupted_deletions()
+            self.assertIn("legacy-other", recovered)
+            self.assertNotIn("legacy-target", recovered)
+            self.assertFalse(other_claim.exists())
+            self.assertFalse(other_quarantine.exists())
+            self.assertTrue(other_layout.run_directory.is_dir(), "legacy 恢复绝不删除原运行目录")
+            self.assertTrue(target_claim.exists())
+            self.assertTrue(target_quarantine.is_dir())
+        finally:
+            release.set()
+            worker.join(timeout=5.0)
+
+        self.assertEqual(self.runs.recover_interrupted_deletions(), ("legacy-target",))
+        self.assertFalse(target_claim.exists())
+        self.assertFalse(target_quarantine.exists())
+        self.assertTrue(self.layout.run_directory.is_dir())
 
 
 if __name__ == "__main__":

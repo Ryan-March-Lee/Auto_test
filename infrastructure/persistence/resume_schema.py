@@ -11,6 +11,8 @@
 - 冻结配置/校准正文存于 ``frozen_documents``，以数据库内正文和 SHA-256 为恢复权威；
   来源路径只作追溯。
 - 日志/同步/忙等待参数不在此写死，由策略注入（见 S1.3 的存储策略）。
+- ``retired_stage_task_ids`` 为 schema ``"2"`` 新增的容器级删除墓碑表（8 列、无外键、
+  不加入 ``TASK_SCOPED_TABLES``，以 ``stage_task_id`` 关联持久保留已删身份与审计摘要）。
 
 SQL 中的 CHECK 只依赖单行事实；跨表一致（例如点属于阶段任务、坐标与阶段类型匹配）
 由 ``sqlite_resume_store`` 在同一事务内校验，外键同时提供最后一道约束。
@@ -32,8 +34,9 @@ from domain.resume.models import (
 )
 
 
-RESUME_SCHEMA_VERSION = "1"
+RESUME_SCHEMA_VERSION = "2"
 RESUME_META_TABLE = "resume_meta"
+RETIRED_STAGE_TASKS_TABLE = "retired_stage_task_ids"
 RESUME_META_SCHEMA_KEY = "schema_version"
 
 _TASK_DELIVERY_CHECK = "('" + "', '".join(TASK_DELIVERY_STATUS_VALUES) + "')"
@@ -414,6 +417,24 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     f"""
+    CREATE TABLE IF NOT EXISTS {RETIRED_STAGE_TASKS_TABLE} (
+        stage_task_id TEXT NOT NULL PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        stage TEXT NOT NULL CHECK (stage IN {_STAGE_CHECK}),
+        original_created_at TEXT NOT NULL CHECK (
+            original_created_at {_TIMESTAMP_CHECK}
+        ),
+        retired_at TEXT NOT NULL CHECK (retired_at {_TIMESTAMP_CHECK}),
+        delete_operation_id TEXT NOT NULL,
+        reason_code TEXT NOT NULL CHECK (length(trim(reason_code)) > 0),
+        audit_digest TEXT NOT NULL CHECK (
+            {_SHA256_CHECK.format(name='audit_digest')}
+        ),
+        UNIQUE (run_id, stage),
+        CHECK (stage_task_id = run_id || ':' || stage)
+    )
+    """,
+    f"""
     CREATE INDEX IF NOT EXISTS idx_points_stage_round
         ON points (stage_task_id, scan_round)
     """,
@@ -458,63 +479,122 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
 class ResumeSchemaError(RuntimeError):
     """续测 SQLite schema 不完整、版本不受支持或初始化失败。"""
 
+    def __init__(self, message: str, *, reason_code: str | None = None) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+
 
 def _existing_tables(connection: sqlite3.Connection) -> set[str]:
+    """返回用户表集合（排除 ``sqlite_%`` 内部表）。"""
     rows = connection.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table'"
+        "SELECT name FROM sqlite_master WHERE type = 'table' "
+        "AND name NOT LIKE 'sqlite_%'"
     ).fetchall()
     return {str(row[0]) for row in rows}
 
 
 def detect_schema_version(connection: sqlite3.Connection) -> str | None:
-    """读取已登记 schema 版本；库为空或缺少元数据表时返回 ``None``。"""
+    """读取已登记 schema 版本；库为空或缺少元数据表/键时返回 ``None``。"""
     if RESUME_META_TABLE not in _existing_tables(connection):
         return None
     row = connection.execute(
         f"SELECT value FROM {RESUME_META_TABLE} WHERE key = ?",
         (RESUME_META_SCHEMA_KEY,),
     ).fetchone()
-    return None if row is None else str(row[0])
+    return None if row is None or row[0] is None else str(row[0])
+
+
+def _require_current_schema_version(connection: sqlite3.Connection) -> None:
+    version = detect_schema_version(connection)
+    if version is None or not version.strip():
+        raise ResumeSchemaError(
+            f"schema_version_missing: 续测 SQLite 库缺少 schema 版本登记（{version!r}）",
+            reason_code="schema_version_missing",
+        )
+    if version != RESUME_SCHEMA_VERSION:
+        raise ResumeSchemaError(
+            f"version_unsupported: 续测 SQLite schema 版本不受支持: {version!r}，"
+            f"期望 {RESUME_SCHEMA_VERSION}",
+            reason_code="version_unsupported",
+        )
 
 
 def create_resume_schema(connection: sqlite3.Connection) -> None:
-    """创建基础表并登记 schema 版本；已存在同版本库按幂等处理。"""
-    for statement in SCHEMA_STATEMENTS:
-        connection.execute(statement)
-    current = detect_schema_version(connection)
-    if current is None:
+    """空库先验版本后建表写当前版本；非空非当前版本在写前拒绝。
+
+    - 真正无任何用户表的空库：在同一事务执行 ``SCHEMA_STATEMENTS`` 并写入当前版本。
+    - 非空库：先读 ``detect_schema_version``，缺版本/空白抛 ``schema_version_missing``，
+      不等于当前版本（含 ``"1"``）抛 ``version_unsupported``；均不执行任何 DDL/DML。
+      版本等于当前常量仅走 ``ensure_resume_schema`` 核验，不建表不改版本。
+    """
+    user_tables = _existing_tables(connection)
+    if user_tables:
+        _require_current_schema_version(connection)
+        ensure_resume_schema(connection)
+        return
+
+    owns_transaction = not connection.in_transaction
+    if owns_transaction:
+        connection.execute("BEGIN IMMEDIATE")
+    try:
+        for statement in SCHEMA_STATEMENTS:
+            connection.execute(statement)
         connection.execute(
             f"INSERT INTO {RESUME_META_TABLE} (key, value) VALUES (?, ?)",
             (RESUME_META_SCHEMA_KEY, RESUME_SCHEMA_VERSION),
         )
-    elif current != RESUME_SCHEMA_VERSION:
-        raise ResumeSchemaError(
-            f"续测 SQLite schema 版本不受支持: {current!r}，期望 {RESUME_SCHEMA_VERSION}"
-        )
-    ensure_resume_schema(connection)
+        ensure_resume_schema(connection)
+    except (sqlite3.Error, ResumeSchemaError):
+        if owns_transaction and connection.in_transaction:
+            connection.rollback()
+        raise
+    if owns_transaction and connection.in_transaction:
+        connection.commit()
 
 
 def ensure_resume_schema(connection: sqlite3.Connection) -> None:
-    """校验版本与全部任务级表存在；不创建或静默迁移。"""
-    version = detect_schema_version(connection)
-    if version is None:
-        raise ResumeSchemaError("续测 SQLite 库缺少 schema 版本登记")
-    if version != RESUME_SCHEMA_VERSION:
-        raise ResumeSchemaError(
-            f"续测 SQLite schema 版本不受支持: {version!r}，期望 {RESUME_SCHEMA_VERSION}"
-        )
+    """严格写门禁：要求当前版本且全部预期表（含墓碑表）存在；不建表不改版本。"""
+    _require_current_schema_version(connection)
+    existing = _existing_tables(connection)
     missing = [
-        name for name in TASK_SCOPED_TABLES if name not in _existing_tables(connection)
+        name for name in expected_table_names() if name not in existing
     ]
     if missing:
         raise ResumeSchemaError(
-            "续测 SQLite 库缺少任务级表: " + ", ".join(missing)
+            "续测 SQLite 库缺少预期表: " + ", ".join(missing)
+        )
+
+
+def ensure_read_compatible_resume_schema(connection: sqlite3.Connection) -> None:
+    """只读兼容门禁：允许 ``"1"`` 或当前版本，只核 ``resume_meta`` 与 12 张基础表。
+
+    不要求也不创建 ``retired_stage_task_ids``；对未知版本、缺版本或缺基础表抛
+    ``ResumeSchemaError``（只读 SELECT，不执行任何写 PRAGMA/DDL/DML）。
+    """
+    version = detect_schema_version(connection)
+    if version is None or not version.strip():
+        raise ResumeSchemaError(
+            f"schema_version_missing: 只读库缺少 schema 版本登记（{version!r}）",
+            reason_code="schema_version_missing",
+        )
+    if version not in ("1", RESUME_SCHEMA_VERSION):
+        raise ResumeSchemaError(
+            f"version_unsupported: 只读库版本不受支持: {version!r}",
+            reason_code="version_unsupported",
+        )
+    existing = _existing_tables(connection)
+    required = (RESUME_META_TABLE, *TASK_SCOPED_TABLES)
+    missing = [name for name in required if name not in existing]
+    if missing:
+        raise ResumeSchemaError(
+            "只读库缺少基础表: " + ", ".join(missing),
+            reason_code="schema_tables_missing",
         )
 
 
 def expected_table_names() -> tuple[str, ...]:
-    """返回本步 schema 必须存在的表名（含元数据表）。"""
-    return (RESUME_META_TABLE, *TASK_SCOPED_TABLES)
+    """返回当前 schema 必须存在的表名（元数据表 + 12 任务表 + 墓碑表）。"""
+    return (RESUME_META_TABLE, *TASK_SCOPED_TABLES, RETIRED_STAGE_TASKS_TABLE)
 
 
 def statements() -> Iterable[str]:
@@ -526,10 +606,12 @@ __all__ = [
     "RESUME_META_SCHEMA_KEY",
     "RESUME_META_TABLE",
     "RESUME_SCHEMA_VERSION",
+    "RETIRED_STAGE_TASKS_TABLE",
     "SCHEMA_STATEMENTS",
     "ResumeSchemaError",
     "create_resume_schema",
     "detect_schema_version",
+    "ensure_read_compatible_resume_schema",
     "ensure_resume_schema",
     "expected_table_names",
     "statements",

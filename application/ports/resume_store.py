@@ -34,7 +34,7 @@ from domain.resume.models import (
 
 
 class ResumeStoreError(RuntimeError):
-    """阶段任务存档端口错误基类。"""
+    """阶段任务存档端口错误基类；``reason_code`` 为可选稳定机器可读原因码。"""
 
     def __init__(
         self,
@@ -42,10 +42,12 @@ class ResumeStoreError(RuntimeError):
         *,
         stage_task_id: str | None = None,
         operation: str | None = None,
+        reason_code: str | None = None,
     ) -> None:
         super().__init__(message)
         self.stage_task_id = stage_task_id
         self.operation = operation
+        self.reason_code = reason_code
 
 
 class ResumeStoreCorruptionError(ResumeStoreError):
@@ -126,8 +128,21 @@ class ResumeStorePort(ResumeReadOnlyStorePort, Protocol):
     def update_display_name(self, stage_task_id: str, display_name: str) -> ResumeTaskSummary:
         """修改目标阶段任务显示名称，不影响其它阶段任务。"""
 
-    def delete_task(self, stage_task_id: str) -> None:
-        """删除目标阶段任务存档；由管理服务与所有权/存储锁协调后调用。"""
+    def retire_unfinished_task(
+        self,
+        stage_task_id: str,
+        *,
+        reason_code: str = "unfinished_stage_retired",
+    ) -> str:
+        """只由管理服务在会话守卫与存储锁内调用的未完成阶段删除原语。
+
+        仅删除目标 ``stage_task_id`` 行，同一事务写入持久 ``retired_stage_task_ids``
+        墓碑与 ``audit_digest``；任一步失败整体回滚。已删身份先查墓碑幂等返回既有
+        ``delete_operation_id``（不重复产生副作用），同 ``stage_task_id`` 不得重生。
+        返回本次新建或既有墓碑的 ``delete_operation_id``；不伪造 ``STOP``、不自行
+        重整未核清 ``ACTIVE`` 尝试，也不触碰兄弟阶段或容器/manifest 文件。
+        本方法不在 :class:`ResumeReadOnlyStorePort` 暴露。
+        """
 
 
 __all__ = [

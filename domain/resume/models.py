@@ -596,6 +596,7 @@ RESUME_TRANSITIONS: Mapping[
                 ResumeEvent.INTERRUPT: ResumeLifecycleState.INTERRUPTED,
                 ResumeEvent.PROTECTION_ABORT: ResumeLifecycleState.PROTECTION_BLOCKED,
                 ResumeEvent.MEASUREMENT_COMPLETE: ResumeLifecycleState.MEASUREMENT_COMPLETE,
+                ResumeEvent.DELETE: ResumeLifecycleState.DELETED,
             }
         ),
         ResumeLifecycleState.STOPPED: MappingProxyType(
@@ -616,11 +617,7 @@ RESUME_TRANSITIONS: Mapping[
                 ResumeEvent.DELETE: ResumeLifecycleState.DELETED,
             }
         ),
-        ResumeLifecycleState.MEASUREMENT_COMPLETE: MappingProxyType(
-            {
-                ResumeEvent.DELETE: ResumeLifecycleState.DELETED,
-            }
-        ),
+        ResumeLifecycleState.MEASUREMENT_COMPLETE: MappingProxyType({}),
         ResumeLifecycleState.DELETED: MappingProxyType({}),
     }
 )
@@ -642,6 +639,9 @@ class ResumeFacts:
     grid_complete: bool = False
     complete_valid_round_exists: bool = False
     rescan_requested: bool = False
+    # 阶段删除资格双事实：交付资格（交付态 MEASURING 且未测完/未占用）与归属安全。
+    delete_delivery_eligible: bool = False
+    delete_ownership_clear: bool = False
 
     def __post_init__(self) -> None:
         for name in (
@@ -654,6 +654,8 @@ class ResumeFacts:
             "grid_complete",
             "complete_valid_round_exists",
             "rescan_requested",
+            "delete_delivery_eligible",
+            "delete_ownership_clear",
         ):
             _require_bool(getattr(self, name), name)
         if self.protection_triggered_point is not None and not isinstance(
@@ -767,15 +769,19 @@ def evaluate_resume_transition(
     if current is None:
         return _resume_reject(None, checked_event, "task_not_created")
 
-    if current is ResumeLifecycleState.MEASURING and checked_event is ResumeEvent.DELETE:
-        return _resume_reject(current, checked_event, "must_stop_before_delete")
-
     events = RESUME_TRANSITIONS.get(current, MappingProxyType({}))
     if checked_event not in events:
         return _resume_reject(current, checked_event, "invalid_transition")
     target = events[checked_event]
 
-    if checked_event is ResumeEvent.COMMIT_POINT:
+    if checked_event is ResumeEvent.DELETE:
+        # 生命周期 DELETE 仅覆盖 MEASURING/STOPPED/INTERRUPTED/PROTECTION_BLOCKED；
+        # 仍需交付资格与归属安全双显式事实，不要求先伪造 STOP。
+        if not facts.delete_delivery_eligible:
+            return _resume_reject(current, checked_event, "delete_delivery_not_eligible")
+        if not facts.delete_ownership_clear:
+            return _resume_reject(current, checked_event, "delete_ownership_not_clear")
+    elif checked_event is ResumeEvent.COMMIT_POINT:
         if not facts.point_valid or facts.point_identity is None:
             return _resume_reject(current, checked_event, "point_invalid")
     elif checked_event is ResumeEvent.PROTECTION_ABORT:

@@ -1,6 +1,9 @@
 """S1.2 续测 SQLite 存档适配器行为测试（逐点事务、冻结正文、阶段隔离）。"""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+import hashlib
+import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -43,9 +46,11 @@ from domain.resume.models import (
     TaskDeliveryStatus,
     build_stage_task_id,
 )
+from infrastructure.persistence import resume_schema
 from infrastructure.persistence.resume_files import (
     backup_resume_database,
     build_stage_config_document_body,
+    canonical_json_bytes,
     read_frozen_document_from_file,
     resume_companion_paths,
     resume_files_present,
@@ -1831,7 +1836,7 @@ class ResumeStoreHistoryAndManagementTests(unittest.TestCase):
             _commit(self.store, stage_task_id, stage)
         driver_before = _stage_snapshot(self.database, driver)
         amplifier_before = _stage_snapshot(self.database, amplifier)
-        self.store.delete_task(cable)
+        self.store.retire_unfinished_task(cable)
         self.assertEqual(len(self.store.list_tasks()), 2)
         self.assertEqual(_stage_snapshot(self.database, driver), driver_before)
         self.assertEqual(_stage_snapshot(self.database, amplifier), amplifier_before)
@@ -2002,7 +2007,7 @@ class ResumeStoreFileBoundaryTests(unittest.TestCase):
         with self.assertRaises(ResumeStoreError):
             _commit(read_only, stage_task_id, "cable_loss")
         with self.assertRaises(ResumeStoreError):
-            read_only.delete_task(stage_task_id)
+            read_only.retire_unfinished_task(stage_task_id)
 
     def test_injected_journal_mode_is_applied(self):
         store = _store(self._directory.name, journal_mode="DELETE")
@@ -2064,6 +2069,1686 @@ class ResumeConfigCrossCheckTests(unittest.TestCase):
         )
         with self.assertRaises(RunIntegrityError):
             verify_stage_task_config_snapshot(missing_hardware, self.store, stage_task_id)
+
+
+@contextmanager
+def _raw_conn(path, *, isolation_level=None):
+    connection = sqlite3.connect(str(path), isolation_level=isolation_level)
+    try:
+        yield connection
+        if isolation_level is not None:
+            connection.commit()
+    finally:
+        connection.close()
+
+
+def _sha256_file(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest() if Path(path).exists() else None
+
+
+def _directory_snapshot(directory):
+    """目录项快照：按 a ③ 对 ``-shm`` 共享内存只记录存在性，主库/``-wal`` 记 SHA-256。"""
+    snapshot = {}
+    for path in sorted(Path(directory).iterdir()):
+        if path.name.endswith("-shm"):
+            snapshot[path.name] = "<shm-exists>"
+        else:
+            snapshot[path.name] = _sha256_file(path) if path.is_file() else "<dir>"
+    return snapshot
+
+
+class ResumeRetireUnfinishedTaskTests(unittest.TestCase):
+    """S1.4a ⑦ ``retire_unfinished_task`` 基础原语、墓碑防复用与审计摘要。"""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self._directory.cleanup)
+        self.directory = Path(self._directory.name)
+        self.database = self.directory / "resume.sqlite3"
+        self.store = SqliteResumeStore(
+            self.database,
+            journal_mode="WAL",
+            synchronous="FULL",
+            clock=lambda: "2026-12-24T12:00:00Z",
+        )
+
+    def _close_attempt(self, stage_task_id, outcome, *, attempt_id=1):
+        ended = outcome is not AttemptOutcome.INTERRUPTED
+        interruption = InterruptionRecord(
+            stage_task_id=stage_task_id,
+            attempt_id=attempt_id,
+            started_at=ROUND_STARTED,
+            interrupted_at=ROUND_ENDED if ended or outcome is AttemptOutcome.INTERRUPTED else None,
+            time_known=True,
+            reason_known=True,
+            kind=(
+                InterruptionKind.MANUAL_STOP
+                if outcome is AttemptOutcome.STOPPED
+                else InterruptionKind.ABNORMAL_EXIT
+            ),
+            abnormal=outcome is not AttemptOutcome.STOPPED,
+        )
+        record = AttemptRecord(
+            stage_task_id=stage_task_id,
+            attempt_id=attempt_id,
+            started_at=ROUND_STARTED,
+            ended_at=ROUND_ENDED if ended else None,
+            outcome=outcome,
+            interruption=interruption,
+        )
+        self.store.save_attempt(stage_task_id, record)
+
+    def _tombstone_rows(self):
+        with _connect(self.database) as connection:
+            return tuple(
+                dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM retired_stage_task_ids ORDER BY stage_task_id"
+                ).fetchall()
+            )
+
+    def test_non_measuring_delivery_states_and_pseudo_lifecycle_all_rejected(self):
+        # 交付态为 PENDING_PUBLISH 但生命周期为 STOPPED 的组合同样拒绝。
+        cable = _create(self.store, "cable_loss")
+        grid = _grid(cable, "cable_loss")
+        _commit_full_grid(self.store, cable, "cable_loss", grid)
+        self.store.save_attempt(
+            cable,
+            AttemptRecord(
+                stage_task_id=cable,
+                attempt_id=1,
+                started_at=ROUND_STARTED,
+                ended_at=ROUND_ENDED,
+                outcome=AttemptOutcome.STOPPED,
+                interruption=InterruptionRecord(
+                    stage_task_id=cable,
+                    attempt_id=1,
+                    started_at=ROUND_STARTED,
+                    interrupted_at=ROUND_ENDED,
+                    time_known=True,
+                    reason_known=True,
+                    kind=InterruptionKind.MANUAL_STOP,
+                    abnormal=False,
+                ),
+            ),
+        )
+        from domain.resume.models import ResumeLifecycleState
+
+        self.assertIs(
+            self.store.read_summary(cable).resume_state, ResumeLifecycleState.STOPPED
+        )
+        self.store.transition_delivery_status(
+            DeliveryTransitionRequest(
+                stage_task_id=cable,
+                expected_current=TaskDeliveryStatus.MEASURING,
+                target=TaskDeliveryStatus.PENDING_PUBLISH,
+                facts=_full_facts(),
+            )
+        )
+        with self.assertRaises(ResumeStoreError) as caught:
+            self.store.retire_unfinished_task(cable)
+        self.assertEqual(caught.exception.reason_code, "delivery_state_not_measuring")
+        self.assertIsNotNone(self.store.read_summary(cable))
+
+        # 其余五种非 MEASURING 交付态逐一在 store 层验证拒绝。
+        statuses = [
+            TaskDeliveryStatus.PENDING_PUBLISH,
+            TaskDeliveryStatus.PENDING_DELIVERY,
+            TaskDeliveryStatus.DELIVERY_FAILED,
+            TaskDeliveryStatus.REPAIRING,
+            TaskDeliveryStatus.DELIVERED,
+        ]
+        for status in statuses:
+            with self.subTest(delivery_status=status.value):
+                # 每个交付态用独立临时库保证阶段隔离不串扰。
+                sub_dir = self.directory / f"deliv-{status.value}"
+                sub_dir.mkdir()
+                sub_store = SqliteResumeStore(sub_dir / "resume.sqlite3")
+                sid = build_stage_task_id(RUN_ID, "amplifier")
+                sub_store.create_task(
+                    CreateResumeTaskRequest(
+                        identity=StageTaskIdentity.create(RUN_ID, "amplifier"),
+                        grid=_grid(sid, "amplifier"),
+                        created_at=CREATED_AT,
+                        frozen_documents=(_config_document(sid),),
+                    )
+                )
+                # 直接以 SQL 设置 delivery_status（状态表结构与镜像触发器保持同步，
+                # 此处只测原语交付态守卫，不越权重写正式转换表测试）。
+                with _raw_conn(sub_dir / "resume.sqlite3", isolation_level=None) as raw:
+                    raw.execute(
+                        "UPDATE stage_tasks SET delivery_status = ? WHERE stage_task_id = ?",
+                        (status.value, sid),
+                    )
+                with self.assertRaises(ResumeStoreError) as state_error:
+                    sub_store.retire_unfinished_task(sid)
+                self.assertEqual(
+                    state_error.exception.reason_code, "delivery_state_not_measuring"
+                )
+                self.assertIsNotNone(sub_store.read_summary(sid))
+
+    def test_four_lifecycle_positive_controls_all_allowed_without_fake_stop(self):
+        from domain.resume.models import ResumeLifecycleState
+
+        # 1) 无尝试 MEASURING
+        m0 = _create(self.store, "cable_loss")
+        # 2) STOPPED 已关闭尝试
+        m_stop = build_stage_task_id(RUN_ID, "amplifier")
+        self.store.create_task(
+            CreateResumeTaskRequest(
+                identity=StageTaskIdentity.create(RUN_ID, "amplifier"),
+                grid=_grid(m_stop, "amplifier"),
+                created_at=CREATED_AT,
+                frozen_documents=(_config_document(m_stop),),
+            )
+        )
+        self._close_attempt(m_stop, AttemptOutcome.STOPPED)
+        # 3) INTERRUPTED 已关闭尝试
+        m_int = build_stage_task_id("20261223T010204Z_beef0001", "cable_loss")
+        self.store.create_task(
+            CreateResumeTaskRequest(
+                identity=StageTaskIdentity.create("20261223T010204Z_beef0001", "cable_loss"),
+                grid=_grid(m_int, "cable_loss"),
+                created_at=CREATED_AT,
+                frozen_documents=(_config_document(m_int),),
+            )
+        )
+        self._close_attempt(m_int, AttemptOutcome.INTERRUPTED)
+        # 4) PROTECTION_BLOCKED（保护状态 active=True 但无 ACTIVE 尝试、交付态仍 MEASURING）
+        m_prot = build_stage_task_id("20261223T010205Z_beef0002", "amplifier")
+        self.store.create_task(
+            CreateResumeTaskRequest(
+                identity=StageTaskIdentity.create("20261223T010205Z_beef0002", "amplifier"),
+                grid=_grid(m_prot, "amplifier"),
+                created_at=CREATED_AT,
+                frozen_documents=(_config_document(m_prot),),
+            )
+        )
+        self.store.save_protection(
+            m_prot,
+            ProtectionRecord(
+                stage_task_id=m_prot,
+                triggered=True,
+                active=True,
+                operator_cleared=False,
+                trigger_reason="保护触发但尝试未 ACTIVE",
+                triggered_round=1,
+                triggered_point=_point(m_prot, "amplifier").point,
+            ),
+        )
+        cases = (
+            (m0, ResumeLifecycleState.MEASURING),
+            (m_stop, ResumeLifecycleState.STOPPED),
+            (m_int, ResumeLifecycleState.INTERRUPTED),
+            (m_prot, ResumeLifecycleState.PROTECTION_BLOCKED),
+        )
+        for sid, expected_state in cases:
+            with self.subTest(stage_task_id=sid, expected_state=expected_state):
+                self.assertIs(
+                    self.store.read_summary(sid).resume_state, expected_state
+                )
+                self.assertIs(
+                    self.store.read_summary(sid).delivery_status,
+                    TaskDeliveryStatus.MEASURING,
+                )
+                op_id = self.store.retire_unfinished_task(sid)
+                self.assertTrue(op_id)
+                self.assertEqual(len(op_id), 32)
+                with self.assertRaises(ResumeStoreError):
+                    self.store.read_summary(sid)
+        self.assertEqual(len(self.store.list_tasks()), 0)
+        self.assertEqual(len(self._tombstone_rows()), 4)
+
+    def test_active_attempt_rejected_then_reconciled_by_lease_and_deleted_after_release(self):
+        from infrastructure.persistence.resume_session_lock import ResumeSessionOwnership
+
+        sid = _create(self.store, "cable_loss")
+        self.store.save_attempt(
+            sid,
+            AttemptRecord(
+                stage_task_id=sid,
+                attempt_id=1,
+                started_at=ROUND_STARTED,
+                ended_at=None,
+                outcome=AttemptOutcome.ACTIVE,
+            ),
+        )
+        before_attempt = self.store.load_task(sid).attempts
+        with self.assertRaises(ResumeStoreError) as caught:
+            self.store.retire_unfinished_task(sid)
+        self.assertEqual(caught.exception.reason_code, "active_attempt_unresolved")
+        # 原 ACTIVE 行保持原样未被删除或推断改写
+        self.assertEqual(self.store.load_task(sid).attempts, before_attempt)
+        self.assertEqual(self._tombstone_rows(), ())
+
+        # 合法测量租约持有者进入会话上下文独立凭证重整 ACTIVE -> INTERRUPTED
+        ownership = ResumeSessionOwnership(self.directory)
+        with ownership.session(RUN_ID, self.store) as lease:
+            self.assertEqual(len(lease.reconciled_attempts), 1)
+            reconciled = self.store.load_task(sid).attempts[0]
+            self.assertIs(reconciled.outcome, AttemptOutcome.INTERRUPTED)
+            self.assertFalse(reconciled.interruption.time_known)
+            self.assertFalse(reconciled.interruption.reason_known)
+            # 仍在租约上下文内 ACTIVE 已关闭；a 原语同事务检查 outcome='active'，管理锁在 b 收口
+            # 本步按 a 范围验证租约退出释放会话锁后管理服务可删。
+        from application.dto.resume import DeleteResumeTaskRequest
+        from application.resume.management_service import ResumeManagementService
+
+        management = ResumeManagementService(
+            self.store, ownership=ownership
+        )
+        result = management.delete_task(DeleteResumeTaskRequest(stage_task_id=sid))
+        self.assertIsNone(result)
+        self.assertEqual(len(self._tombstone_rows()), 1)
+        tomb = self._tombstone_rows()[0]
+        # 幂等重试经管理服务 → store 墓碑分支返回同一 delete_operation_id，墓碑字段不变。
+        self.assertIsNone(management.delete_task(DeleteResumeTaskRequest(stage_task_id=sid)))
+        self.assertEqual(self._tombstone_rows()[0], tomb)
+        with _raw_conn(self.database) as raw:
+            self.assertEqual(
+                raw.execute(
+                    "SELECT delete_operation_id FROM retired_stage_task_ids WHERE stage_task_id = ?",
+                    (sid,),
+                ).fetchone()[0],
+                tomb["delete_operation_id"],
+            )
+
+    def test_publish_intents_not_found_idempotency_conflicts_digest_and_reuse_guard(self):
+        sid = _create(self.store, "cable_loss")
+        _commit(self.store, sid, "cable_loss")
+        sibling = build_stage_task_id(RUN_ID, "amplifier")
+        self.store.create_task(
+            CreateResumeTaskRequest(
+                identity=StageTaskIdentity.create(RUN_ID, "amplifier"),
+                grid=_grid(sibling, "amplifier"),
+                created_at=CREATED_AT,
+                frozen_documents=(_config_document(sibling),),
+            )
+        )
+        _commit(self.store, sibling, "amplifier")
+        sibling_before = _stage_snapshot(self.database, sibling)
+
+        # 存在任意状态 publish_intents 均拒绝（注意先确保 delivery 为 MEASURING）
+        with _raw_conn(self.database, isolation_level=None) as raw:
+            raw.execute(
+                "INSERT INTO publish_intents (stage_task_id, intent_id, status, created_at, updated_at) VALUES (?, 'i1', 'pending', ?, ?)",
+                (sid, CREATED_AT, CREATED_AT),
+            )
+        with self.assertRaises(ResumeStoreError) as intent_error:
+            self.store.retire_unfinished_task(sid)
+        self.assertEqual(intent_error.exception.reason_code, "publish_intent_exists")
+        with _raw_conn(self.database, isolation_level=None) as raw:
+            raw.execute("DELETE FROM publish_intents WHERE stage_task_id = ?", (sid,))
+
+        # 无目标行无墓碑拒绝且不写墓碑
+        missing_id = build_stage_task_id("20261223T099999Z_nope0001", "cable_loss")
+        with self.assertRaises(ResumeStoreError) as missing_error:
+            self.store.retire_unfinished_task(missing_id)
+        self.assertEqual(missing_error.exception.reason_code, "stage_task_not_found")
+        self.assertEqual(self._tombstone_rows(), ())
+
+        # 收集各表删前真实行数，验证 deleted_row_counts 与 audit_digest 独立重算
+        counts_before = {}
+        with _connect(self.database) as connection:
+            from domain.resume.models import TASK_SCOPED_TABLES
+
+            for table in TASK_SCOPED_TABLES:
+                counts_before[table] = int(
+                    connection.execute(
+                        f"SELECT COUNT(*) FROM {table} WHERE stage_task_id = ?",
+                        (sid,),
+                    ).fetchone()[0]
+                )
+            task_row = dict(
+                connection.execute(
+                    "SELECT * FROM stage_tasks WHERE stage_task_id = ?", (sid,)
+                ).fetchone()
+            )
+
+        reason = "unit_test_retire"
+        op_id = self.store.retire_unfinished_task(sid, reason_code=reason)
+        self.assertEqual(len(op_id), 32)
+        int(op_id, 16)  # UUID4 hex
+        tombstones = self._tombstone_rows()
+        self.assertEqual(len(tombstones), 1)
+        tomb = tombstones[0]
+        self.assertEqual(tomb["stage_task_id"], sid)
+        self.assertEqual(tomb["run_id"], RUN_ID)
+        self.assertEqual(tomb["stage"], "cable_loss")
+        self.assertEqual(tomb["original_created_at"], CREATED_AT)
+        self.assertEqual(tomb["retired_at"], "2026-12-24T12:00:00Z")
+        self.assertEqual(tomb["delete_operation_id"], op_id)
+        self.assertEqual(tomb["reason_code"], reason)
+
+        # 所有目标行被删且兄弟行逐字段不变
+        for table, remaining in _stage_snapshot(self.database, sid).items():
+            self.assertEqual(remaining, (), f"{table} 残留目标行")
+        self.assertEqual(_stage_snapshot(self.database, sibling), sibling_before)
+
+        # 独立重算 11 键 canonical JSON audit_digest（键集合与计划 ① 完全一致）
+        expected_keys = {
+            "stage_task_id", "run_id", "stage", "measurement_type",
+            "formal_result_schema_version", "original_created_at", "delivery_status",
+            "retired_at", "delete_operation_id", "reason_code", "deleted_row_counts",
+        }
+        audit_input = {
+            "stage_task_id": sid,
+            "run_id": RUN_ID,
+            "stage": "cable_loss",
+            "measurement_type": task_row["measurement_type"],
+            "formal_result_schema_version": task_row["formal_result_schema_version"],
+            "original_created_at": CREATED_AT,
+            "delivery_status": "MEASURING",
+            "retired_at": tomb["retired_at"],
+            "delete_operation_id": op_id,
+            "reason_code": reason,
+            "deleted_row_counts": {k: counts_before[k] for k in counts_before},
+        }
+        self.assertEqual(set(audit_input), expected_keys)
+        self.assertTrue(all(isinstance(v, int) for v in audit_input["deleted_row_counts"].values()))
+        self.assertEqual(len(audit_input["deleted_row_counts"]), 12)
+        expected_digest = hashlib.sha256(
+            json.dumps(
+                audit_input,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(tomb["audit_digest"], expected_digest)
+
+        # 幂等重试返回同一 delete_operation_id，墓碑行数与全部字段不变
+        again = self.store.retire_unfinished_task(sid, reason_code="different_reason")
+        self.assertEqual(again, op_id)
+        self.assertEqual(self._tombstone_rows(), tombstones)
+        self.assertEqual(_stage_snapshot(self.database, sibling), sibling_before)
+
+        # create_task 防复用：同 stage_task_id（即使新 created_at）被墓碑拒绝
+        with self.assertRaises(ResumeStoreError) as reuse_error:
+            self.store.create_task(
+                CreateResumeTaskRequest(
+                    identity=StageTaskIdentity.create(RUN_ID, "cable_loss"),
+                    grid=_grid(sid, "cable_loss"),
+                    created_at="2026-12-25T00:00:00Z",
+                    frozen_documents=(_config_document(sid),),
+                )
+            )
+        self.assertEqual(reuse_error.exception.reason_code, "stage_task_id_retired")
+
+        # 墓碑+活动行并存冲突拒绝（手工植入活动行验证冲突分支回滚）
+        with _connect(self.database) as connection:
+            connection.execute(
+                """
+                INSERT INTO stage_tasks (
+                    stage_task_id, run_id, stage, created_at, measurement_type,
+                    formal_result_schema_version, formal_result_status, delivery_status,
+                    planned_frequencies_json, planned_paths_json, planned_target_inputs_json,
+                    planned_power_points_json, planned_points_total
+                ) VALUES (?, ?, 'cable_loss', ?, 'cable_loss', '1.0', 'completed', 'MEASURING',
+                          '[1.0]', '["path1"]', '[]', '[]', 1)
+                """,
+                (sid, RUN_ID, CREATED_AT),
+            )
+        with self.assertRaises(ResumeStoreError) as conflict_error:
+            self.store.retire_unfinished_task(sid)
+        self.assertEqual(conflict_error.exception.reason_code, "tombstone_active_conflict")
+        self.assertEqual(self._tombstone_rows(), tombstones)
+
+        # 墓碑身份冲突防御分支（通过包装游标模拟 CHECK 外的损坏墓碑）：
+        other_sid = build_stage_task_id(RUN_ID, "driver_mapping")
+        forged = dict(
+            stage_task_id=other_sid,
+            run_id=RUN_ID,
+            stage="cable_loss",  # 与 other_sid 解析的 driver_mapping 不一致
+            delete_operation_id="a" * 32,
+        )
+
+        real_open_rw = self.store._open_rw_connection
+
+        def open_with_forged(path_arg):
+            conn = real_open_rw(path_arg)
+            orig_execute = conn.execute
+
+            def exec_proxy(sql, *a, **kw):
+                result = orig_execute(sql, *a, **kw)
+                if isinstance(sql, str) and "SELECT * FROM retired_stage_task_ids WHERE stage_task_id = ?" in sql and a and a[0] in ((other_sid,), other_sid):
+                    class _OneRow:
+                        def fetchone(inner):
+                            return forged
+                    return _OneRow()
+                return result
+
+            return _ConnectionMethodProxy(conn, exec_proxy)
+
+        with patch.object(self.store, "_open_rw_connection", side_effect=open_with_forged):
+            with self.assertRaises(ResumeStoreError) as forge_err:
+                self.store.retire_unfinished_task(other_sid)
+        self.assertEqual(forge_err.exception.reason_code, "tombstone_identity_conflict")
+        # 冲突拒绝整体回滚零写入：目标阶段其它兄弟行也未被误删（本例尚未删任何行）。
+        self.assertNotIn(other_sid, [t["stage_task_id"] for t in self._tombstone_rows()])
+
+        # 镜像不一致也拒绝：手工令 delivery_states 镜像与 stage_tasks 不同步。
+        mirror_sid = _create(self.store, "driver_mapping")
+        with _raw_conn(self.database, isolation_level=None) as raw:
+            raw.execute("DROP TRIGGER stage_tasks_delivery_update")
+            raw.execute(
+                "UPDATE delivery_states SET delivery_status = 'PENDING_PUBLISH' WHERE stage_task_id = ?",
+                (mirror_sid,),
+            )
+        with self.assertRaises(ResumeStoreError) as mirror_error:
+            self.store.retire_unfinished_task(mirror_sid)
+        self.assertEqual(mirror_error.exception.reason_code, "delivery_state_not_measuring")
+
+    def test_injected_midway_failure_rolls_back_all_rows_and_tombstone(self):
+        sid = _create(self.store, "cable_loss")
+        _commit(self.store, sid, "cable_loss")
+        before_tasks = _stage_snapshot(self.database, sid)
+        before_tombstones = self._tombstone_rows()
+
+        # 在 12 张目标行 DELETE 已执行后、墓碑 INSERT 前注入故障 → 整体回滚。
+        with patch.object(
+            self.store,
+            "_compute_audit_digest",
+            side_effect=sqlite3.OperationalError("injected tombstone audit failure"),
+        ):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.store.retire_unfinished_task(sid)
+
+        self.assertEqual(_stage_snapshot(self.database, sid), before_tasks)
+        self.assertEqual(self._tombstone_rows(), before_tombstones)
+
+    def test_service_delete_maps_store_errors_and_preserves_active_attempt(self):
+        from application.dto.resume import DeleteResumeTaskRequest
+        from application.resume.management_service import (
+            ResumeManagementError,
+            ResumeManagementService,
+        )
+        from infrastructure.persistence.resume_session_lock import ResumeSessionOwnership
+
+        sid = _create(self.store, "cable_loss")
+        self.store.save_attempt(
+            sid,
+            AttemptRecord(
+                stage_task_id=sid,
+                attempt_id=1,
+                started_at=ROUND_STARTED,
+                ended_at=None,
+                outcome=AttemptOutcome.ACTIVE,
+            ),
+        )
+        management = ResumeManagementService(
+            self.store, ownership=ResumeSessionOwnership(self.directory)
+        )
+        # a 范围：hold_session_guard（当前候选可同线程重入，b 改非重入），管理服务不自行
+        # 重整 ACTIVE，由原语拒绝 active_attempt_unresolved 并转为 ResumeManagementError。
+        with self.assertRaises(ResumeManagementError) as caught:
+            management.delete_task(DeleteResumeTaskRequest(stage_task_id=sid))
+        self.assertEqual(caught.exception.reason_code, "active_attempt_unresolved")
+        self.assertIs(
+            self.store.load_task(sid).attempts[0].outcome, AttemptOutcome.ACTIVE
+        )
+
+
+class _ConnectionMethodProxy:
+    """仅包装 ``execute`` 与上下文管理的连接代理，其余属性委托底层连接。"""
+
+    def __init__(self, connection, execute_fn):
+        self._connection = connection
+        self._execute = execute_fn
+
+    def execute(self, sql, *args, **kwargs):
+        return self._execute(sql, *args, **kwargs)
+
+    def __enter__(self):
+        self._connection.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return self._connection.__exit__(exc_type, exc, tb)
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+
+class ResumeSchemaV2AndVersionGateTests(unittest.TestCase):
+    """S1.4a ②③④ 版本写前拒绝、只读预检顺序、防路径变化与 v1 只读兼容。"""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self._directory.cleanup)
+        self.root = Path(self._directory.name)
+
+    def _make_fixture(
+        self,
+        version_mode,
+        *,
+        journal_mode="DELETE",
+        with_wal=False,
+        name=None,
+        include_completed_round=False,
+    ):
+        sub = self.root / (name or f"{version_mode}-{journal_mode}-{with_wal}")
+        sub.mkdir(parents=True, exist_ok=True)
+        db = sub / "resume.sqlite3"
+        conn = sqlite3.connect(str(db), isolation_level=None)
+        try:
+            mode = conn.execute(f"PRAGMA journal_mode={journal_mode}").fetchone()[0]
+            assert str(mode).upper() == journal_mode
+            for statement in resume_schema.SCHEMA_STATEMENTS:
+                sql = str(statement)
+                if f"CREATE TABLE IF NOT EXISTS {resume_schema.RETIRED_STAGE_TASKS_TABLE}" in sql:
+                    continue
+                conn.execute(sql)
+            conn.execute("BEGIN IMMEDIATE")
+            if version_mode == "v1":
+                conn.execute(
+                    f"INSERT INTO {resume_schema.RESUME_META_TABLE} (key, value) VALUES ('schema_version', '1')"
+                )
+            elif version_mode == "v99":
+                conn.execute(
+                    f"INSERT INTO {resume_schema.RESUME_META_TABLE} (key, value) VALUES ('schema_version', '99')"
+                )
+            elif version_mode == "blank":
+                conn.execute(
+                    f"INSERT INTO {resume_schema.RESUME_META_TABLE} (key, value) VALUES ('schema_version', '   ')"
+                )
+            elif version_mode == "missing_key":
+                # 非空库（有 12 表）但 resume_meta 缺 schema_version 键
+                pass
+            else:
+                raise AssertionError(version_mode)
+            conn.execute(
+                """
+                INSERT INTO stage_tasks (
+                    stage_task_id, run_id, stage, created_at, measurement_type,
+                    formal_result_schema_version, formal_result_status, delivery_status,
+                    planned_frequencies_json, planned_paths_json, planned_target_inputs_json,
+                    planned_power_points_json, planned_points_total
+                ) VALUES (?, ?, 'cable_loss', ?, 'cable_loss', '1.0', 'completed', 'MEASURING',
+                          '[1.0,2.0]', '["path1","path2"]', '[]', '[]', 4)
+                """,
+                (f"{RUN_ID}:cable_loss", RUN_ID, CREATED_AT),
+            )
+            body = b'{"fixture":"frozen-config"}'
+            conn.execute(
+                """
+                INSERT INTO frozen_documents (
+                    stage_task_id, kind, schema_version, sha256, byte_size, source_path, body, created_at
+                ) VALUES (?, 'config', 'stage-config/1.0', ?, ?, NULL, ?, ?)
+                """,
+                (f"{RUN_ID}:cable_loss", hashlib.sha256(body).hexdigest(), len(body), body, CREATED_AT),
+            )
+            conn.execute(
+                "INSERT INTO progress_snapshots (stage_task_id, scan_round, planned_points_total, committed_valid_points, updated_at) "
+                "VALUES (?, 1, 4, 0, ?)",
+                (f"{RUN_ID}:cable_loss", CREATED_AT),
+            )
+            conn.execute(
+                "INSERT INTO completion_markers (stage_task_id, scan_round, completed_paths_json, completed_path_frequencies_json, completed_frequencies_json, completed_target_points_json, updated_at) "
+                "VALUES (?, 1, '[]', '[]', '[]', '[]', ?)",
+                (f"{RUN_ID}:cable_loss", CREATED_AT),
+            )
+            if include_completed_round:
+                conn.execute(
+                    "INSERT INTO scan_rounds (stage_task_id, scan_round, status, started_at, ended_at, protection_triggered) "
+                    "VALUES (?, 1, 'completed', ?, ?, 0)",
+                    (f"{RUN_ID}:cable_loss", ROUND_STARTED, "2026-12-23T01:05:00Z"),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        if journal_mode == "WAL" and with_wal:
+            # 子进程写 WAL 帧后硬退出，确保已提交 WAL 帧未被 checkpoint 删除。
+            import subprocess
+            import sys
+
+            code = (
+                "import sqlite3, os, sys; "
+                "c = sqlite3.connect(sys.argv[1], isolation_level=None); "
+                "c.execute('PRAGMA journal_mode=WAL'); "
+                "c.execute('PRAGMA synchronous=FULL'); "
+                "c.execute('BEGIN IMMEDIATE'); "
+                "c.execute('INSERT INTO completion_markers (stage_task_id, scan_round, completed_paths_json, completed_path_frequencies_json, completed_frequencies_json, completed_target_points_json, updated_at) VALUES (?, 77, ?, ?, ?, ?, ?)', "
+                "(sys.argv[2], '[]', '[]', '[]', '[]', '2026-12-23T01:02:03Z')); "
+                "c.execute('COMMIT'); "
+                "os._exit(0)"
+            )
+            proc = subprocess.run([sys.executable, "-c", code, str(db), f"{RUN_ID}:cable_loss"], check=False)
+            self.assertEqual(proc.returncode, 0)
+            self.assertTrue(Path(f"{db}-wal").is_file())
+            self.assertGreater(Path(f"{db}-wal").stat().st_size, 0)
+            # 主库确保包含 resume_meta 页（前面已 checkpoint 过建表与版本），WAL 含后续已提交事务。
+        return db
+
+    def test_schema_v2_constants_tombstone_shape_no_fk_and_table_set(self):
+        self.assertEqual(resume_schema.RESUME_SCHEMA_VERSION, "2")
+        from domain.resume.models import TASK_SCOPED_TABLES
+
+        self.assertEqual(len(TASK_SCOPED_TABLES), 12)
+        self.assertNotIn("retired_stage_task_ids", TASK_SCOPED_TABLES)
+        self.assertEqual(
+            resume_schema.expected_table_names(),
+            ("resume_meta", *TASK_SCOPED_TABLES, "retired_stage_task_ids"),
+        )
+        db = self.root / "empty" / "resume.sqlite3"
+        db.parent.mkdir()
+        store = SqliteResumeStore.for_production(str(db))
+        self.assertTrue(db.is_file())
+        self.assertEqual(resume_storage_policy_journal_mode(db), "wal")
+        self.assertEqual(resume_storage_policy_sync_mode(db, store), 2)  # PRAGMA synchronous FULL=2
+
+        with _raw_conn(db) as conn:
+            conn.row_factory = sqlite3.Row
+            self.assertEqual(resume_schema.detect_schema_version(conn), "2")
+            for name in resume_schema.expected_table_names():
+                row = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+                ).fetchone()
+                self.assertIsNotNone(row, f"缺少表 {name}")
+            cols = [row["name"] for row in conn.execute("PRAGMA table_info(retired_stage_task_ids)")]
+            self.assertEqual(
+                cols,
+                [
+                    "stage_task_id",
+                    "run_id",
+                    "stage",
+                    "original_created_at",
+                    "retired_at",
+                    "delete_operation_id",
+                    "reason_code",
+                    "audit_digest",
+                ],
+            )
+            fks = conn.execute("PRAGMA foreign_key_list(retired_stage_task_ids)").fetchall()
+            self.assertEqual(len(fks), 0)
+            unique_indexes = [
+                idx for idx in conn.execute("PRAGMA index_list(retired_stage_task_ids)")
+                if int(idx[2]) == 1
+            ]
+            unique_cols = [
+                tuple(
+                    r[2]
+                    for r in conn.execute(f"PRAGMA index_info({idx[1]})").fetchall()
+                )
+                for idx in unique_indexes
+            ]
+            self.assertIn(("run_id", "stage"), unique_cols)
+            # 无外键、无 FK REFERENCES 文本
+            ddl = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='retired_stage_task_ids'"
+            ).fetchone()[0]
+            self.assertNotIn("REFERENCES", ddl.upper())
+            self.assertNotIn("FOREIGN KEY", ddl.upper())
+            # stage_tasks 原有外键未被破坏；状态/意图表未改
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM stage_tasks").fetchone()[0], 0
+            )
+
+        # create_resume_schema 直接对非空 v1 库抛 ResumeSchemaError 且不建墓碑表/不改版本
+        v1_db = self._make_fixture("v1", journal_mode="DELETE", name="create-schema-v1")
+        with _raw_conn(v1_db, isolation_level=None) as raw:
+            with self.assertRaises(resume_schema.ResumeSchemaError) as caught:
+                resume_schema.create_resume_schema(raw)
+            self.assertEqual(caught.exception.reason_code, "version_unsupported")
+            self.assertEqual(resume_schema.detect_schema_version(raw), "1")
+            has_tomb = raw.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='retired_stage_task_ids'"
+            ).fetchone()
+            self.assertIsNone(has_tomb)
+
+        # ensure_resume_schema 缺墓碑表也严格拒绝；ensure_read_compatible 对 v1 放行
+        with _raw_conn(v1_db, isolation_level=None) as raw:
+            with self.assertRaises(resume_schema.ResumeSchemaError):
+                resume_schema.ensure_resume_schema(raw)
+            resume_schema.ensure_read_compatible_resume_schema(raw)
+
+    def test_non_current_write_open_rejected_before_any_write_or_journal_change(self):
+        """无 keeper 冷/热 WAL 与 DELETE 非当前版本写构造拒绝（第二次批准修订 ③/④ 口径）。
+
+        每个构造入口用独立全新无 keeper 夹具：主库与既有 -wal 字节/SHA-256 完全不变，
+        零写连接/零写 PRAGMA/DDL/日志模式切换；冷 WAL 仅允许 SQLite 自建 0 字节 -wal
+        及创建或更新 -shm，其余目录项与字节完全不变。
+        """
+        shm_observations = []
+        for version_mode in ("v1", "v99", "missing_key", "blank"):
+            expected_reason = (
+                "schema_version_missing"
+                if version_mode in ("missing_key", "blank")
+                else "version_unsupported"
+            )
+            for journal_mode in ("DELETE", "WAL"):
+                for with_wal in ((False, True) if journal_mode == "WAL" else (False,)):
+                    ctor_specs = (
+                        ("for_production", lambda p: SqliteResumeStore.for_production(str(p), read_only=False)),
+                        ("cs_true_WAL", lambda p: SqliteResumeStore(str(p), read_only=False, create_schema=True, journal_mode="WAL")),
+                        ("cs_true_DELETE", lambda p: SqliteResumeStore(str(p), read_only=False, create_schema=True, journal_mode="DELETE")),
+                        ("cs_false_WAL", lambda p: SqliteResumeStore(str(p), read_only=False, create_schema=False, journal_mode="WAL")),
+                        ("cs_false_DELETE", lambda p: SqliteResumeStore(str(p), read_only=False, create_schema=False, journal_mode="DELETE")),
+                    )
+                    for ctor_name, make_factory in ctor_specs:
+                        with self.subTest(
+                            version=version_mode,
+                            journal=journal_mode,
+                            wal=with_wal,
+                            ctor=ctor_name,
+                        ):
+                            case_name = f"cold-{version_mode}-{journal_mode}-{with_wal}-{ctor_name}"
+                            db = self._make_fixture(
+                                version_mode,
+                                journal_mode=journal_mode,
+                                with_wal=with_wal,
+                                name=case_name,
+                            )
+                            sub = db.parent
+                            wal_path = Path(f"{db}-wal")
+                            shm_path = Path(f"{db}-shm")
+                            self.assertFalse(wal_path.exists() and not with_wal, "冷夹具不得预置 -wal")
+
+                            before_main = db.read_bytes()
+                            before_main_sha = hashlib.sha256(before_main).hexdigest()
+                            before_wal_bytes = (
+                                wal_path.read_bytes() if wal_path.exists() else None
+                            )
+                            before_wal_sha = (
+                                hashlib.sha256(before_wal_bytes).hexdigest()
+                                if before_wal_bytes is not None
+                                else None
+                            )
+                            before_other = {
+                                p.name: _sha256_file(p)
+                                for p in sub.iterdir()
+                                if p.name not in (db.name, wal_path.name, shm_path.name)
+                            }
+                            before_shm_size = (
+                                shm_path.stat().st_size if shm_path.exists() else None
+                            )
+
+                            connect_calls: list[tuple[tuple, dict]] = []
+                            trace_sqls: list[str] = []
+                            real_connect = sqlite3.connect
+
+                            def recording_connect(*args, **kwargs):
+                                connect_calls.append((args, kwargs))
+                                conn = real_connect(*args, **kwargs)
+                                conn.set_trace_callback(trace_sqls.append)
+                                return conn
+
+                            with patch(
+                                "infrastructure.persistence.sqlite_resume_store.sqlite3.connect",
+                                side_effect=recording_connect,
+                            ), patch.object(
+                                SqliteResumeStore, "_apply_journal_mode", autospec=True
+                            ) as journal_spy, patch.object(
+                                SqliteResumeStore, "_open_rw_connection", autospec=True
+                            ) as rw_spy:
+                                # 统一在构造调用处断言抛错，且预检拒绝前不得开写连接。
+                                with self.assertRaises(resume_schema.ResumeSchemaError) as caught:
+                                    make_factory(db)
+
+                            self.assertEqual(caught.exception.reason_code, expected_reason)
+                            journal_spy.assert_not_called()
+                            rw_spy.assert_not_called()
+
+                            # 预检期间只开过 mode=ro + uri=True 连接（零写连接打开）
+                            self.assertTrue(connect_calls, "必须存在 mode=ro 预检连接")
+                            for args, kwargs in connect_calls:
+                                self.assertTrue(kwargs.get("uri"), f"非 URI 连接: {args}")
+                                uri_text = str(args[0])
+                                self.assertIn("mode=ro", uri_text)
+                                self.assertNotIn("mode=rw", uri_text)
+                                self.assertNotIn("mode=rwc", uri_text)
+                                self.assertNotIn("immutable", uri_text.lower())
+                            for sql in trace_sqls:
+                                up = sql.upper().lstrip()
+                                self.assertFalse(
+                                    up.startswith((
+                                        "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP",
+                                        "BEGIN IMMEDIATE", "COMMIT", "ROLLBACK",
+                                    )),
+                                    f"预检不得执行写 SQL/事务: {sql}",
+                                )
+                                if up.startswith("PRAGMA"):
+                                    self.assertNotIn("SYNCHRONOUS", up)
+                                    self.assertNotIn("JOURNAL_MODE", up)
+
+                            # 主库与既有 -wal 字节/SHA-256 完全相等
+                            self.assertEqual(db.read_bytes(), before_main)
+                            self.assertEqual(_sha256_file(db), before_main_sha)
+                            if before_wal_bytes is not None:
+                                self.assertTrue(wal_path.is_file(), "既有 -wal 被删除")
+                                self.assertEqual(wal_path.read_bytes(), before_wal_bytes)
+                                self.assertEqual(_sha256_file(wal_path), before_wal_sha)
+                                self.assertGreater(len(before_wal_bytes), 0)
+                            elif journal_mode == "WAL":
+                                # 冷 WAL 仅允许 SQLite 初始化 0 字节 -wal
+                                if wal_path.exists():
+                                    self.assertEqual(
+                                        wal_path.stat().st_size, 0,
+                                        "冷 WAL 只允许 0 字节 -wal，不得写 WAL 帧",
+                                    )
+                            else:
+                                # DELETE 模式库即便传 journal_mode="WAL" 也绝不新增 -wal
+                                self.assertFalse(wal_path.exists(), "DELETE 模式库被切出 -wal")
+
+                            # 除 -wal/-shm 外的其余目录项名称与内容完全不变
+                            after_other = {
+                                p.name: _sha256_file(p)
+                                for p in sub.iterdir()
+                                if p.name not in (db.name, wal_path.name, shm_path.name)
+                            }
+                            self.assertEqual(after_other, before_other)
+
+                            # 辅助文件 -shm 存在性与大小记录（允许创建或更新）
+                            after_shm_size = (
+                                shm_path.stat().st_size if shm_path.exists() else None
+                            )
+                            shm_observations.append({
+                                "case": case_name,
+                                "before_size": before_shm_size,
+                                "after_size": after_shm_size,
+                            })
+
+                            # 通过 mode=ro 只读查询核实磁盘文件头 journal_mode 未被切换
+                            with closing(
+                                sqlite3.connect(
+                                    f"{db.resolve().as_uri()}?mode=ro",
+                                    uri=True,
+                                    isolation_level=None,
+                                )
+                            ) as ro_check:
+                                ro_check.execute("PRAGMA query_only = ON")
+                                current_jm = str(
+                                    ro_check.execute("PRAGMA journal_mode").fetchone()[0]
+                                ).lower()
+                            self.assertEqual(current_jm, journal_mode.lower())
+
+    def test_ro_precheck_and_query_only_precede_apply_journal_mode_and_write_connect(self):
+        for version_mode, expected_reason in (
+            ("v1", "version_unsupported"),
+            ("v99", "version_unsupported"),
+            ("missing_key", "schema_version_missing"),
+            ("blank", "schema_version_missing"),
+        ):
+            db = self._make_fixture(version_mode, journal_mode="DELETE", name=f"order-{version_mode}")
+            trace_calls: list[list[str]] = []
+            real_connect = sqlite3.connect
+
+            def traced_connect(*args, **kwargs):
+                conn = real_connect(*args, **kwargs)
+                statements: list[str] = []
+                trace_calls.append(statements)
+                conn.set_trace_callback(statements.append)
+                return conn
+
+            with patch("infrastructure.persistence.sqlite_resume_store.sqlite3.connect", side_effect=traced_connect):
+                with patch.object(SqliteResumeStore, "_apply_journal_mode", wraps=SqliteResumeStore._apply_journal_mode) as journal_spy:
+                    with patch.object(SqliteResumeStore, "_connect", autospec=True) as connect_spy:
+                        with self.assertRaises(resume_schema.ResumeSchemaError) as caught:
+                            SqliteResumeStore(
+                                db, read_only=False, create_schema=True, journal_mode="WAL"
+                            )
+                        self.assertEqual(caught.exception.reason_code, expected_reason)
+                        journal_spy.assert_not_called()
+                        self.assertFalse(
+                            [c for c in connect_spy.call_args_list if c.kwargs.get("write") is True],
+                            f"版本不符时不得调用写 _connect: {connect_spy.call_args_list}",
+                        )
+
+            self.assertTrue(trace_calls, "必须有 mode=ro 预检连接")
+            # 直接断言第一次连接 SQL 序列：query_only=ON 先于版本 SELECT，且全是只读语句。
+            first_sqls = trace_calls[0]
+            self.assertIn("PRAGMA query_only = ON", first_sqls)
+            query_index = first_sqls.index("PRAGMA query_only = ON")
+            select_indexes = [
+                i for i, sql in enumerate(first_sqls) if sql.upper().startswith("SELECT")
+            ]
+            self.assertTrue(select_indexes)
+            self.assertLess(query_index, select_indexes[0])
+            for sql in first_sqls:
+                upper = sql.upper().lstrip()
+                self.assertFalse(
+                    upper.startswith((
+                        "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP",
+                        "BEGIN IMMEDIATE", "COMMIT", "ROLLBACK",
+                    )),
+                    f"只读预检不允许执行写/事务语句: {sql}",
+                )
+                if upper.startswith("PRAGMA"):
+                    self.assertIn("PRAGMA QUERY_ONLY = ON", upper)
+            self.assertNotIn("immutable=1", str(trace_calls).lower())
+
+    def test_precheck_records_mode_ro_uri_and_query_only_before_reads(self):
+        db = self._make_fixture("v1", journal_mode="DELETE", name="uri-check")
+        connect_args: list[tuple[tuple, dict]] = []
+        real_connect = sqlite3.connect
+
+        def recording_connect(*args, **kwargs):
+            connect_args.append((args, kwargs))
+            return real_connect(*args, **kwargs)
+
+        with patch("infrastructure.persistence.sqlite_resume_store.sqlite3.connect", side_effect=recording_connect):
+            with self.assertRaises(resume_schema.ResumeSchemaError):
+                SqliteResumeStore(db, read_only=False, create_schema=True, journal_mode="WAL")
+        self.assertTrue(connect_args)
+        args, kwargs = connect_args[0]
+        self.assertTrue(kwargs.get("uri"))
+        self.assertIn("mode=ro", str(args[0]))
+        self.assertNotIn("immutable", str(args[0]).lower())
+
+    def test_path_replacement_and_symlink_between_precheck_and_write_rejected(self):
+        # 1) 非空合规 v2 库：预检后替换 inode（删旧建新）→ 拒写且不改新文件
+        db = self.root / "swap" / "resume.sqlite3"
+        db.parent.mkdir()
+        SqliteResumeStore(db, journal_mode="WAL", synchronous="FULL")
+
+        original_precheck = SqliteResumeStore._precheck_for_write
+        replacement_fixture = self.root / "swap" / "replacement-fixture.sqlite3"
+        SqliteResumeStore(replacement_fixture, journal_mode="DELETE")
+
+        replaced_bytes_before: bytes | None = None
+        swapped = {"done": False}
+
+        def capture_and_check(self_store, *, create_schema):
+            nonlocal replaced_bytes_before
+            result = original_precheck(self_store, create_schema=create_schema)
+            if self_store._path.resolve() == db.resolve() and not swapped["done"]:
+                swapped["done"] = True
+                os.replace(replacement_fixture, result[0])
+            replaced_bytes_before = result[0].read_bytes()
+            return result
+
+        with patch.object(SqliteResumeStore, "_precheck_for_write", new=capture_and_check):
+            with self.assertRaises(resume_schema.ResumeSchemaError) as caught:
+                SqliteResumeStore(db, read_only=False, create_schema=False, journal_mode="DELETE")
+            self.assertEqual(caught.exception.reason_code, "path_identity_changed")
+        self.assertIsNotNone(replaced_bytes_before)
+        self.assertEqual(db.read_bytes(), replaced_bytes_before)
+
+        # 2) 模拟同一 inode 的 st_size/st_mtime_ns 指纹漂移（预检后写外部字节）
+        db2 = self.root / "mutate" / "resume.sqlite3"
+        db2.parent.mkdir()
+        SqliteResumeStore(db2, journal_mode="DELETE")
+        real_p = SqliteResumeStore._precheck_for_write
+
+        def mutate_precheck(self_store, *, create_schema):
+            result = real_p(self_store, create_schema=create_schema)
+            Path(result[0]).write_bytes(Path(result[0]).read_bytes() + b"x" * 128)
+            return result
+
+        before_mut = None
+
+        def mutate_capture(self_store, *, create_schema):
+            nonlocal before_mut
+            r = mutate_precheck(self_store, create_schema=create_schema)
+            before_mut = Path(r[0]).read_bytes()
+            return r
+
+        with patch.object(SqliteResumeStore, "_precheck_for_write", new=mutate_capture):
+            with self.assertRaises(resume_schema.ResumeSchemaError) as caught2:
+                SqliteResumeStore(db2, read_only=False, create_schema=False, journal_mode="DELETE")
+            self.assertEqual(caught2.exception.reason_code, "path_identity_changed")
+        self.assertEqual(db2.read_bytes(), before_mut)
+
+        # 3) self._path.is_symlink() 时直接拒绝（不跟随链接写目标）
+        real_target = self.root / "real-target" / "resume.sqlite3"
+        real_target.parent.mkdir()
+        SqliteResumeStore(real_target, journal_mode="DELETE")
+        before_target = real_target.read_bytes()
+        link_path = self.root / "link-resume.sqlite3"
+        link_created = False
+        try:
+            link_path.symlink_to(real_target)
+            link_created = True
+        except OSError:
+            link_created = False
+        if link_created:
+            with self.assertRaises(resume_schema.ResumeSchemaError) as link_err:
+                SqliteResumeStore(link_path, read_only=False, create_schema=True, journal_mode="WAL")
+            self.assertEqual(link_err.exception.reason_code, "path_identity_changed")
+        else:
+            # Windows 无符号链接权限时以路径级 is_symlink 桩等价验证同一拒绝分支，不 skip。
+            real_is_symlink = Path.is_symlink
+            with patch.object(
+                Path,
+                "is_symlink",
+                autospec=True,
+                side_effect=lambda p: True if p == link_path else real_is_symlink(p),
+            ):
+                with self.assertRaises(resume_schema.ResumeSchemaError) as link_err:
+                    SqliteResumeStore(
+                        link_path, read_only=False, create_schema=True, journal_mode="WAL"
+                    )
+                self.assertEqual(link_err.exception.reason_code, "path_identity_changed")
+        self.assertEqual(real_target.read_bytes(), before_target)
+
+    def test_new_and_zero_byte_empty_database_branches(self):
+        # 不存在路径 create_schema=True：建 v2+墓碑表且生产 journal_mode 生效
+        new_db = self.root / "new" / "resume.sqlite3"
+        new_db.parent.mkdir()
+        s = SqliteResumeStore.for_production(str(new_db))
+        self.assertTrue(new_db.is_file())
+        self.assertEqual(resume_storage_policy_journal_mode(new_db), "wal")
+        with _raw_conn(new_db) as c:
+            self.assertEqual(resume_schema.detect_schema_version(c), "2")
+            self.assertIsNotNone(
+                c.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='retired_stage_task_ids'"
+                ).fetchone()
+            )
+        self.assertIsNotNone(s)
+
+        # 不存在路径 create_schema=False：抛错且不创建文件
+        missing_db = self.root / "missing-no-create.sqlite3"
+        with self.assertRaises((ResumeStoreError, FileNotFoundError)):
+            SqliteResumeStore(missing_db, read_only=False, create_schema=False)
+        self.assertFalse(missing_db.exists())
+
+        # 已存在 0 字节文件：create_schema=True 且 mode=ro 核实无用户表 → 建 v2
+        zero_db = self.root / "zero" / "resume.sqlite3"
+        zero_db.parent.mkdir()
+        zero_db.write_bytes(b"")
+        SqliteResumeStore(zero_db, read_only=False, create_schema=True, journal_mode="WAL")
+        with _raw_conn(zero_db) as c:
+            self.assertEqual(resume_schema.detect_schema_version(c), "2")
+
+        # 已存在 0 字节文件 create_schema=False → 拒且不写（仍 0 字节）
+        zero2 = self.root / "zero-no-create" / "resume.sqlite3"
+        zero2.parent.mkdir()
+        zero2.write_bytes(b"")
+        before_entries = _directory_snapshot(zero2.parent)
+        with self.assertRaises(resume_schema.ResumeSchemaError):
+            SqliteResumeStore(zero2, read_only=False, create_schema=False)
+        self.assertEqual(_directory_snapshot(zero2.parent), before_entries)
+
+        # 非空非 SQLite 损坏文件 → ResumeSchemaError 保留字节
+        bad_db = self.root / "corrupt" / "resume.sqlite3"
+        bad_db.parent.mkdir()
+        bad_db.write_bytes(b"THIS IS NOT A SQLITE DATABASE" + b"\x00" * 200)
+        before_bad = bad_db.read_bytes()
+        with self.assertRaises(resume_schema.ResumeSchemaError):
+            SqliteResumeStore(bad_db, read_only=False, create_schema=True, journal_mode="WAL")
+        self.assertEqual(bad_db.read_bytes(), before_bad)
+
+        # 0 字节库文件其实写入了非空垃圾字节不可属于 0 字节；构造 WAL 含 schema_version='1' 而主库 0 字节罕见场景：
+        # 非空库缺版本元数据走 v1 缺版本夹具已覆盖；验证含用户表但非 0 字节缺元数据表分支：
+        nometa_db = self.root / "no-meta-table" / "resume.sqlite3"
+        nometa_db.parent.mkdir()
+        with _raw_conn(nometa_db, isolation_level=None) as c:
+            c.execute("CREATE TABLE business_data (x INTEGER)")
+            c.execute("INSERT INTO business_data VALUES (1)")
+        before_nometa = nometa_db.read_bytes()
+        before_nometa_dir = _directory_snapshot(nometa_db.parent)
+        with self.assertRaises(resume_schema.ResumeSchemaError) as nm_err:
+            SqliteResumeStore(nometa_db, read_only=False, create_schema=True, journal_mode="WAL")
+        self.assertEqual(nm_err.exception.reason_code, "schema_version_missing")
+        self.assertEqual(nometa_db.read_bytes(), before_nometa)
+        self.assertEqual(_directory_snapshot(nometa_db.parent), before_nometa_dir)
+
+    def test_post_construct_version_drift_pre_and_post_begin_gates(self):
+        from domain.resume.models import AttemptOutcome, AttemptRecord
+
+        db = self.root / "drift" / "resume.sqlite3"
+        db.parent.mkdir()
+        store = SqliteResumeStore(
+            db, create_schema=True, journal_mode="WAL", synchronous="FULL"
+        )
+        # 另构造 create_schema=False 的合规写实例（实例真实存在）
+        write_store = SqliteResumeStore(
+            db, create_schema=False, journal_mode="WAL", synchronous="FULL"
+        )
+        sid = _create(write_store, "cable_loss")
+        before_snapshot = _stage_snapshot(db, sid)
+
+        active_attempt = AttemptRecord(
+            stage_task_id=sid,
+            attempt_id=1,
+            started_at=ROUND_STARTED,
+            ended_at=None,
+            outcome=AttemptOutcome.ACTIVE,
+        )
+        create_request = CreateResumeTaskRequest(
+            identity=StageTaskIdentity.create("20261223T010210Z_driftrun", "cable_loss"),
+            grid=PlannedMeasurementGrid(
+                stage_task_id=build_stage_task_id("20261223T010210Z_driftrun", "cable_loss"),
+                stage="cable_loss",
+                frequencies=(1.0,),
+                paths=("path1",),
+            ),
+            created_at=CREATED_AT,
+            frozen_documents=(
+                _config_document(build_stage_task_id("20261223T010210Z_driftrun", "cable_loss")),
+            ),
+        )
+
+        # A. 真实版本漂移（写 resume_meta 改成 '1' / '99'）：在事务外 synchronous 设置前拒绝
+        for bad_version in ("1", "99"):
+            with self.subTest(drift_kind="real_version_change", bad_version=bad_version):
+                # 先恢复版本为 '2' 再改目标 bad_version
+                with _raw_conn(db, isolation_level=None) as raw:
+                    raw.execute(
+                        "UPDATE resume_meta SET value='2' WHERE key='schema_version'"
+                    )
+                    raw.execute(
+                        "UPDATE resume_meta SET value=? WHERE key='schema_version'",
+                        (bad_version,),
+                    )
+                real_open_rw = write_store._open_rw_connection
+                sync_sqls: list[str] = []
+
+                def make_conn_spy():
+                    c = real_open_rw(db)
+                    c.set_trace_callback(lambda s: sync_sqls.append(s))
+                    return c
+
+                with patch.object(write_store, "_open_rw_connection", side_effect=lambda p: make_conn_spy()):
+                    for op_name, action, expected_exc in (
+                        ("create_task", lambda: write_store.create_task(create_request), resume_schema.ResumeSchemaError),
+                        ("save_attempt", lambda: write_store.save_attempt(sid, active_attempt), resume_schema.ResumeSchemaError),
+                        ("retire_unfinished_task", lambda: write_store.retire_unfinished_task(sid), ResumeStoreError),
+                    ):
+                        with self.subTest(op=op_name):
+                            with self.assertRaises(expected_exc) as caught:
+                                action()
+                            if expected_exc is ResumeStoreError:
+                                self.assertEqual(caught.exception.reason_code, "schema_version_unsupported")
+                # 所有 mode=rw 连接 trace 中均不得包含 synchronous（synchronous 设置前已拒）
+                self.assertFalse(
+                    [s for s in sync_sqls if "synchronous" in s.lower()],
+                    f"真实版本漂移必须在设置 synchronous 前拒绝: {sync_sqls}",
+                )
+                # 恢复 v2
+                with _raw_conn(db, isolation_level=None) as raw:
+                    raw.execute("UPDATE resume_meta SET value='2' WHERE key='schema_version'")
+                self.assertEqual(_stage_snapshot(db, sid), before_snapshot)
+                with _raw_conn(db) as raw:
+                    self.assertEqual(
+                        raw.execute("SELECT COUNT(*) FROM retired_stage_task_ids").fetchone()[0],
+                        0,
+                    )
+
+        # B. 仅在 BEGIN IMMEDIATE 后注入版本失配：在任何 DML/DDL 或 yield 前回滚
+        for op_name, action, expected_exc in (
+            ("create_task", lambda: write_store.create_task(create_request), resume_schema.ResumeSchemaError),
+            ("save_attempt", lambda: write_store.save_attempt(sid, active_attempt), resume_schema.ResumeSchemaError),
+            ("retire_unfinished_task", lambda: write_store.retire_unfinished_task(sid), ResumeStoreError),
+        ):
+            with self.subTest(drift_kind="after_begin_immediate", op=op_name):
+                real_detect = resume_schema.detect_schema_version
+                in_tx_calls = {"count": 0}
+
+                def fake_detect(connection):
+                    # 直接通过 connection.in_transaction 判定是否在 BEGIN IMMEDIATE 内
+                    if getattr(connection, "in_transaction", False):
+                        in_tx_calls["count"] += 1
+                        return "99"
+                    return real_detect(connection)
+
+                dml_sqls: list[str] = []
+
+                def spy_open_rw(p):
+                    c = real_open_rw(p)
+                    # 用 trace_callback 记录 BEGIN 后 yield 前的业务 SQL
+                    after_begin = {"flag": False}
+                    def on_trace(stmt):
+                        up = stmt.upper().lstrip()
+                        if up.startswith("BEGIN"):
+                            after_begin["flag"] = True
+                        elif after_begin["flag"] and up.startswith(("INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP")):
+                            # 排除 _ensure_integrity 无 DML；仅记录业务写入
+                            dml_sqls.append(stmt)
+                    c.set_trace_callback(on_trace)
+                    return c
+
+                with patch("infrastructure.persistence.resume_schema.detect_schema_version", side_effect=fake_detect):
+                    with patch.object(write_store, "_open_rw_connection", side_effect=spy_open_rw):
+                        with self.assertRaises(expected_exc) as caught:
+                            action()
+                        self.assertGreaterEqual(in_tx_calls["count"], 1, "必须走到 BEGIN 后复核分支")
+                        if expected_exc is ResumeStoreError:
+                            self.assertEqual(caught.exception.reason_code, "schema_version_unsupported")
+                self.assertEqual(dml_sqls, [], f"BEGIN 后版本失配不得执行 DML/DDL: {dml_sqls}")
+                self.assertEqual(_stage_snapshot(db, sid), before_snapshot)
+                with _raw_conn(db) as raw:
+                    self.assertEqual(
+                        raw.execute("SELECT COUNT(*) FROM retired_stage_task_ids").fetchone()[0],
+                        0,
+                    )
+
+        # C. 真实 WAL 库验证事务外设置 synchronous=FULL 后事务内仍为 FULL(2)
+        real_wal_db = self.root / "wal-full" / "resume.sqlite3"
+        real_wal_db.parent.mkdir(parents=True, exist_ok=True)
+        wal_store = SqliteResumeStore(
+            real_wal_db,
+            journal_mode="WAL",
+            synchronous="FULL",
+            busy_timeout_ms=250,
+        )
+        with wal_store._transaction() as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+            self.assertEqual(conn.execute("PRAGMA synchronous").fetchone()[0], 2)
+            self.assertTrue(conn.in_transaction)
+
+    def _crash_wal_commits(self, db: Path, statements: list[tuple[str, tuple]]) -> Path:
+        """子进程在 WAL+FULL 下提交语句后 ``os._exit(23)``，留下未 checkpoint 热 WAL 帧。"""
+        import subprocess
+        import sys
+
+        code = (
+            "import json, os, sqlite3, sys; "
+            "c = sqlite3.connect(sys.argv[1], isolation_level=None); "
+            "c.execute('PRAGMA journal_mode=WAL'); "
+            "c.execute('PRAGMA synchronous=FULL'); "
+            "c.execute('BEGIN IMMEDIATE'); "
+            "stmts = json.loads(sys.argv[2]); "
+            "[c.execute(s, tuple(p)) for s, p in stmts]; "
+            "c.execute('COMMIT'); "
+            "os._exit(23)"
+        )
+        payload = json.dumps(
+            [[sql, list(params)] for sql, params in statements], ensure_ascii=False
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", code, str(db), payload], check=False
+        )
+        self.assertEqual(proc.returncode, 23)
+        wal_path = Path(f"{db}-wal")
+        self.assertTrue(wal_path.is_file())
+        self.assertGreater(wal_path.stat().st_size, 0)
+        return wal_path
+
+    @contextmanager
+    def _ro_uri_conn(self, db: Path):
+        """仅用于核验现场文件的纯 ``mode=ro``+``query_only=ON`` 连接（不 checkpoint）。"""
+        uri = f"{db.resolve().as_uri()}?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, isolation_level=None)
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only = ON")
+            yield connection
+        finally:
+            connection.close()
+
+    def test_v1_read_only_compatibility_and_unknown_v99_read_rejection(self):
+        sid = f"{RUN_ID}:cable_loss"
+
+        # A. DELETE 模式真实 v1：六个只读方法（含 read_formal_result_round）+ verify_integrity 可读
+        db = self._make_fixture(
+            "v1", journal_mode="DELETE", name="v1-ro", include_completed_round=True
+        )
+        before_main = db.read_bytes()
+        before_dir = _directory_snapshot(db.parent)
+
+        connect_calls: list[tuple[tuple, dict]] = []
+        trace_sqls: list[str] = []
+        real_connect = sqlite3.connect
+
+        def recording_connect(*args, **kwargs):
+            connect_calls.append((args, kwargs))
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(trace_sqls.append)
+            return conn
+
+        with patch(
+            "infrastructure.persistence.sqlite_resume_store.sqlite3.connect",
+            side_effect=recording_connect,
+        ), patch(
+            "infrastructure.persistence.resume_schema.ensure_resume_schema",
+            wraps=resume_schema.ensure_resume_schema,
+        ) as strict_gate_spy:
+            # read_only=True 构造即使传入 journal_mode 参数也不得切日志模式
+            ro = SqliteResumeStore(
+                db, read_only=True, create_schema=False, journal_mode="WAL"
+            )
+            listed = ro.list_tasks()
+            self.assertEqual([item.stage_task_id for item in listed], [sid])
+            self.assertEqual(ro.load_task(sid).summary.stage_task_id, sid)
+            self.assertEqual(ro.read_summary(sid).stage_task_id, sid)
+            self.assertEqual(ro.read_progress(sid).planned_points_total, 4)
+            rnd = ro.read_formal_result_round(sid)
+            self.assertEqual(rnd.scan_round, 1)
+            self.assertTrue(rnd.is_valid_completed)
+            self.assertEqual(
+                ro.read_frozen_document(sid, FrozenDocumentKind.CONFIG).body,
+                b'{"fixture":"frozen-config"}',
+            )
+            ro.verify_integrity()
+
+            # 只读 store 的所有写调用在打开任何连接/写事务前抛 ResumeStoreError
+            calls_before_writes = len(connect_calls)
+            for write_call in (
+                lambda: ro.retire_unfinished_task(sid),
+                lambda: ro.update_display_name(sid, "只读拒绝命名"),
+                lambda: ro.create_task(CreateResumeTaskRequest(
+                    identity=StageTaskIdentity.create(RUN_ID, "amplifier"),
+                    grid=_grid(f"{RUN_ID}:amplifier", "amplifier"),
+                    created_at=CREATED_AT,
+                    frozen_documents=(_config_document(f"{RUN_ID}:amplifier"),),
+                )),
+                lambda: ro.save_attempt(
+                    sid,
+                    AttemptRecord(
+                        stage_task_id=sid,
+                        attempt_id=1,
+                        started_at=ROUND_STARTED,
+                        ended_at=None,
+                        outcome=AttemptOutcome.ACTIVE,
+                    ),
+                ),
+                lambda: _commit(ro, sid, "cable_loss"),
+            ):
+                with self.assertRaises(ResumeStoreError):
+                    write_call()
+            self.assertEqual(
+                len(connect_calls), calls_before_writes,
+                "只读写拒绝前不得再开新连接",
+            )
+
+        # 只读读取全部走 mode=ro URI、query_only=ON、未调强制当前版本写门禁
+        self.assertTrue(connect_calls)
+        for args, kwargs in connect_calls:
+            self.assertTrue(kwargs.get("uri"))
+            uri_text = str(args[0])
+            self.assertTrue(uri_text.startswith("file:") and "mode=ro" in uri_text)
+            self.assertNotIn("immutable", uri_text.lower())
+        for sql in trace_sqls:
+            up = sql.upper().lstrip()
+            self.assertFalse(
+                up.startswith((
+                    "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP",
+                    "BEGIN IMMEDIATE", "PRAGMA JOURNAL_MODE", "PRAGMA SYNCHRONOUS",
+                    "PRAGMA WAL_CHECKPOINT",
+                )),
+                f"只读链路出现写/模式切换 SQL: {sql}",
+            )
+        strict_gate_spy.assert_not_called()
+
+        self.assertEqual(db.read_bytes(), before_main)
+        self.assertEqual(_directory_snapshot(db.parent), before_dir)
+        with self._ro_uri_conn(db) as raw:
+            has_tomb = raw.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='retired_stage_task_ids'"
+            ).fetchone()
+            self.assertIsNone(has_tomb, "v1 只读不得补建墓碑表")
+            self.assertEqual(resume_schema.detect_schema_version(raw), "1")
+            self.assertEqual(
+                str(raw.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "delete"
+            )
+        self.assertEqual(db.read_bytes(), before_main)
+
+        # B. 冷 clean WAL（无 keeper、无既有 -wal/-shm）v1 只读：主库字节不变，仅按 ③ 允许 SQLite 0 字节 -wal/-shm
+        cold_wal = self._make_fixture(
+            "v1", journal_mode="WAL", with_wal=False, name="v1-cold-wal-ro",
+            include_completed_round=True,
+        )
+        before_cw_main = cold_wal.read_bytes()
+        cw_wal_path = Path(f"{cold_wal}-wal")
+        ro_cw = SqliteResumeStore(
+            cold_wal, read_only=True, create_schema=False, journal_mode="DELETE"
+        )
+        self.assertEqual(len(ro_cw.list_tasks()), 1)
+        self.assertEqual(ro_cw.read_formal_result_round(sid).scan_round, 1)
+        self.assertTrue(ro_cw.read_frozen_document(sid, FrozenDocumentKind.CONFIG).body)
+        ro_cw.verify_integrity()
+        self.assertEqual(cold_wal.read_bytes(), before_cw_main)
+        if cw_wal_path.exists():
+            self.assertEqual(cw_wal_path.stat().st_size, 0)
+        with self._ro_uri_conn(cold_wal) as raw:
+            self.assertIsNone(
+                raw.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='retired_stage_task_ids'"
+                ).fetchone()
+            )
+            self.assertEqual(
+                str(raw.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "wal"
+            )
+
+        # C. 未知 "99" 与非空缺版本键在 DELETE 下只读报错且不补表、不改任何文件字节/目录
+        for version_mode, expected_reason in (
+            ("v99", "version_unsupported"),
+            ("missing_key", "schema_version_missing"),
+        ):
+            bad_db = self._make_fixture(version_mode, journal_mode="DELETE", name=f"{version_mode}-ro-del")
+            before_bad = bad_db.read_bytes()
+            before_bad_dir = _directory_snapshot(bad_db.parent)
+            ro_bad = SqliteResumeStore(bad_db, read_only=True, create_schema=False)
+            for read_call in (
+                ro_bad.list_tasks,
+                lambda s=sid: ro_bad.read_summary(s),
+                lambda s=sid: ro_bad.load_task(s),
+                ro_bad.verify_integrity,
+            ):
+                with self.assertRaises(ResumeStoreError) as caught:
+                    read_call()
+                self.assertEqual(caught.exception.reason_code, expected_reason)
+            self.assertEqual(bad_db.read_bytes(), before_bad)
+            self.assertEqual(_directory_snapshot(bad_db.parent), before_bad_dir)
+
+    def test_hot_wal_no_keeper_read_only_matrix_and_uri_proof(self):
+        """无 keeper 热 WAL（子进程崩溃遗留已提交未 checkpoint 帧）只读保护与版本拒绝。"""
+        sid = f"{RUN_ID}:cable_loss"
+
+        # 1) v1 热 WAL：轮次 7 与 display_name 仅提交在 WAL 内，主库文件中尚无这些事实
+        db = self._make_fixture(
+            "v1", journal_mode="WAL", with_wal=False, name="v1-hot-wal-no-keeper"
+        )
+        wal_path = self._crash_wal_commits(db, [
+            (
+                "INSERT INTO scan_rounds (stage_task_id, scan_round, status, started_at, ended_at, protection_triggered) "
+                "VALUES (?, 7, 'completed', ?, ?, 0)",
+                (sid, "2026-12-23T01:06:00Z", "2026-12-23T01:07:00Z"),
+            ),
+            (
+                "UPDATE stage_tasks SET display_name = ? WHERE stage_task_id = ?",
+                ("WAL_COMMITTED_ONLY_DISPLAY", sid),
+            ),
+        ])
+        before_main = db.read_bytes()
+        before_main_sha = hashlib.sha256(before_main).hexdigest()
+        before_wal = wal_path.read_bytes()
+        before_wal_sha = hashlib.sha256(before_wal).hexdigest()
+        before_wal_size = len(before_wal)
+        self.assertIn(b"WAL_COMMITTED_ONLY_DISPLAY", before_wal)
+        self.assertNotIn(b"WAL_COMMITTED_ONLY_DISPLAY", before_main, "标记必须只在 WAL 中")
+        before_other = {
+            p.name: _sha256_file(p)
+            for p in db.parent.iterdir()
+            if p.name not in (db.name, wal_path.name, f"{db.name}-shm")
+        }
+
+        connect_calls: list[tuple[tuple, dict]] = []
+        trace_sqls: list[str] = []
+        real_connect = sqlite3.connect
+
+        def recording_connect(*args, **kwargs):
+            connect_calls.append((args, kwargs))
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(trace_sqls.append)
+            return conn
+
+        with patch(
+            "infrastructure.persistence.sqlite_resume_store.sqlite3.connect",
+            side_effect=recording_connect,
+        ), patch(
+            "infrastructure.persistence.resume_schema.ensure_resume_schema",
+            wraps=resume_schema.ensure_resume_schema,
+        ) as strict_gate_spy:
+            # 无 keeper、每次全新只读实例读完关闭，重复三次验证关闭也不 checkpoint
+            for cycle in range(3):
+                ro = SqliteResumeStore(
+                    db, read_only=True, create_schema=False,
+                    journal_mode="WAL", synchronous="FULL",
+                )
+                listed = ro.list_tasks()
+                self.assertEqual(len(listed), 1)
+                self.assertEqual(listed[0].display_name, "WAL_COMMITTED_ONLY_DISPLAY")
+                self.assertEqual(
+                    ro.load_task(sid).summary.display_name, "WAL_COMMITTED_ONLY_DISPLAY"
+                )
+                self.assertEqual(
+                    ro.read_summary(sid).display_name, "WAL_COMMITTED_ONLY_DISPLAY"
+                )
+                self.assertEqual(ro.read_progress(sid).planned_points_total, 4)
+                rnd = ro.read_formal_result_round(sid)
+                self.assertEqual(rnd.scan_round, 7, "必须读到仅存在于 WAL 的轮次 7")
+                self.assertTrue(rnd.is_valid_completed)
+                self.assertEqual(
+                    ro.read_frozen_document(sid, FrozenDocumentKind.CONFIG).body,
+                    b'{"fixture":"frozen-config"}',
+                )
+                ro.verify_integrity()
+                with self.subTest(cycle=cycle):
+                    self.assertEqual(db.read_bytes(), before_main)
+                    self.assertEqual(wal_path.read_bytes(), before_wal)
+
+            # 热 WAL 上只读写调用抛 ResumeStoreError 且零文件副作用
+            calls_before_writes = len(connect_calls)
+            for write_call in (
+                lambda: ro.retire_unfinished_task(sid),
+                lambda: ro.update_display_name(sid, "hot-write-deny"),
+                lambda: ro.save_attempt(
+                    sid,
+                    AttemptRecord(
+                        stage_task_id=sid,
+                        attempt_id=2,
+                        started_at=ROUND_STARTED,
+                        ended_at=None,
+                        outcome=AttemptOutcome.ACTIVE,
+                    ),
+                ),
+                lambda: _commit(ro, sid, "cable_loss"),
+            ):
+                with self.assertRaises(ResumeStoreError):
+                    write_call()
+            self.assertEqual(len(connect_calls), calls_before_writes)
+
+        strict_gate_spy.assert_not_called()
+        self.assertTrue(connect_calls)
+        for args, kwargs in connect_calls:
+            self.assertTrue(kwargs.get("uri"), f"非 URI 只读连接: {args}")
+            uri_text = str(args[0])
+            self.assertTrue(uri_text.startswith("file:") and "mode=ro" in uri_text, uri_text)
+            self.assertNotIn("immutable", uri_text.lower())
+            self.assertNotIn("mode=rw", uri_text)
+        for sql in trace_sqls:
+            up = sql.upper().lstrip()
+            self.assertFalse(
+                up.startswith((
+                    "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP",
+                    "BEGIN IMMEDIATE", "PRAGMA JOURNAL_MODE", "PRAGMA SYNCHRONOUS",
+                    "PRAGMA WAL_CHECKPOINT",
+                )),
+                f"只读事务期间出现非只读 SQL: {sql}",
+            )
+
+        # 物理保护：主库与已提交未 checkpoint WAL 字节/SHA-256 完全不变，WAL 未删未截断，无关闭 checkpoint
+        self.assertEqual(db.read_bytes(), before_main)
+        self.assertEqual(_sha256_file(db), before_main_sha)
+        self.assertTrue(wal_path.is_file(), "关闭只读连接后 -wal 被删除")
+        self.assertEqual(wal_path.read_bytes(), before_wal)
+        self.assertEqual(_sha256_file(wal_path), before_wal_sha)
+        self.assertEqual(wal_path.stat().st_size, before_wal_size)
+        after_other = {
+            p.name: _sha256_file(p)
+            for p in db.parent.iterdir()
+            if p.name not in (db.name, wal_path.name, f"{db.name}-shm")
+        }
+        self.assertEqual(after_other, before_other)
+        with self._ro_uri_conn(db) as raw:
+            self.assertIsNone(
+                raw.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='retired_stage_task_ids'"
+                ).fetchone(),
+                "v1 热 WAL 只读不得创建墓碑表",
+            )
+            self.assertEqual(resume_schema.detect_schema_version(raw), "1")
+
+        # 2) 热 WAL 下版本被 WAL 改为 "99" 或 WAL 删除版本键：读取/校验均拒绝且不 checkpoint、不改文件
+        hot_cases = (
+            (
+                "99-in-wal",
+                [("UPDATE resume_meta SET value='99' WHERE key='schema_version'", ())],
+                "version_unsupported",
+                "99",
+            ),
+            (
+                "missing-key-in-wal",
+                [("DELETE FROM resume_meta WHERE key='schema_version'", ())],
+                "schema_version_missing",
+                None,
+            ),
+            (
+                "99-inserted-in-wal-on-missing-main",
+                [("INSERT INTO resume_meta (key, value) VALUES ('schema_version', '99')", ())],
+                "version_unsupported",
+                "99",
+            ),
+        )
+        for idx, (label, statements, expected_reason, expected_in_msg) in enumerate(hot_cases):
+            base_mode = "missing_key" if "missing-main" in label else "v1"
+            hdb = self._make_fixture(
+                base_mode, journal_mode="WAL", with_wal=False, name=f"hot-bad-{idx}-{label}"
+            )
+            hwal = self._crash_wal_commits(hdb, statements)
+            # 再提交一条展示名帧确保 WAL 尾部有业务行写入页（兼测读取 WAL 后的连接关闭行为）
+            self._crash_wal_commits(hdb, [
+                ("UPDATE stage_tasks SET display_name = ? WHERE stage_task_id = ?", (f"HOT_{idx}_NAME", sid)),
+            ])
+            self.assertTrue(hwal.is_file() and hwal.stat().st_size > 0)
+            before_hm = hdb.read_bytes()
+            before_hw = hwal.read_bytes()
+            before_h_other = {
+                p.name: _sha256_file(p)
+                for p in hdb.parent.iterdir()
+                if p.name not in (hdb.name, hwal.name, f"{hdb.name}-shm")
+            }
+            ro_bad = SqliteResumeStore(
+                hdb, read_only=True, create_schema=False, journal_mode="WAL"
+            )
+            for name, read_call in (
+                ("list_tasks", ro_bad.list_tasks),
+                ("read_summary", lambda: ro_bad.read_summary(sid)),
+                ("load_task", lambda: ro_bad.load_task(sid)),
+                ("read_progress", lambda: ro_bad.read_progress(sid)),
+                ("verify_integrity", ro_bad.verify_integrity),
+            ):
+                with self.subTest(hot_case=label, entry=name):
+                    with self.assertRaises(ResumeStoreError) as caught:
+                        read_call()
+                    self.assertEqual(caught.exception.reason_code, expected_reason)
+                    if expected_in_msg is not None:
+                        self.assertIn(expected_in_msg, str(caught.exception))
+
+            self.assertEqual(hdb.read_bytes(), before_hm, f"{label}: 主库字节被改变/checkpoint")
+            self.assertTrue(hwal.is_file(), f"{label}: -wal 被删除")
+            self.assertEqual(hwal.read_bytes(), before_hw, f"{label}: -wal 字节被改写/截断")
+            after_h_other = {
+                p.name: _sha256_file(p)
+                for p in hdb.parent.iterdir()
+                if p.name not in (hdb.name, hwal.name, f"{hdb.name}-shm")
+            }
+            self.assertEqual(after_h_other, before_h_other)
+            with self._ro_uri_conn(hdb) as raw:
+                self.assertIsNone(
+                    raw.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='retired_stage_task_ids'"
+                    ).fetchone(),
+                    f"{label}: 拒绝后不得自动补建墓碑表",
+                )
+            self.assertEqual(hdb.read_bytes(), before_hm)
+            self.assertEqual(hwal.read_bytes(), before_hw)
+
+
+def resume_storage_policy_journal_mode(db_path):
+    with _raw_conn(db_path) as c:
+        return str(c.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+
+
+def resume_storage_policy_sync_mode(db_path, store):
+    # 在 store 写事务内实测 synchronous（FULL=2），与真实 WAL 连接语义一致。
+    with store._transaction() as conn:
+        return int(conn.execute("PRAGMA synchronous").fetchone()[0])
 
 
 if __name__ == "__main__":

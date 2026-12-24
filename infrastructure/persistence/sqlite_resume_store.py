@@ -19,11 +19,13 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Union
+from uuid import uuid4
 
 from application.dto.resume import (
     CreateResumeTaskRequest,
@@ -68,6 +70,7 @@ from domain.resume.models import (
     ScanRound,
     ScanRoundStatus,
     StageTaskIdentity,
+    TASK_SCOPED_TABLES,
     TaskDeliveryStatus,
     evaluate_delivery_transition,
     evaluate_measurement_completion,
@@ -175,9 +178,38 @@ class SqliteResumeStore(ResumeStorePort):
             raise FileNotFoundError(
                 f"续测 SQLite 库必须位于已存在的运行容器目录: {self._path.parent}"
             )
-        if self._journal_mode is not None and not self._read_only:
+        self._resolved_path: Path = self._path.resolve()
+        self._identity: tuple[int, int] | None = None
+        self._write_precheck_done = False
+
+        if self._read_only:
+            return
+
+        # 写打开必须先只读预检版本与路径/文件指纹，先于任何 journal_mode/写连接。
+        resolved, fingerprint, is_empty_branch = self._precheck_for_write(
+            create_schema=create_schema
+        )
+        self._resolved_path = resolved
+        self._assert_write_target_unchanged(
+            resolved, fingerprint, is_empty_branch=is_empty_branch
+        )
+
+        if is_empty_branch:
+            self._initialize_empty_database(resolved, fingerprint)
+            self._write_precheck_done = True
+            self._capture_identity(resolved)
+            if self._journal_mode is not None:
+                self._apply_journal_mode()
+            with closing(self._open_rw_connection(resolved)) as connection:
+                self._require_current_schema_version(connection)
+                resume_schema.ensure_resume_schema(connection)
+            return
+
+        self._write_precheck_done = True
+        self._capture_identity(resolved)
+        if self._journal_mode is not None:
             self._apply_journal_mode()
-        if not self._read_only and create_schema:
+        if create_schema:
             with self._transaction() as connection:
                 resume_schema.create_resume_schema(connection)
 
@@ -234,26 +266,250 @@ class SqliteResumeStore(ResumeStorePort):
     # 连接、事务与完整性
     # ------------------------------------------------------------------
 
-    def _apply_journal_mode(self) -> None:
-        connection = sqlite3.connect(str(self._path))
+    @staticmethod
+    def _stat_fingerprint(path: Path) -> tuple[int, int, int, int] | None:
         try:
-            connection.execute(f"PRAGMA journal_mode = {self._journal_mode}").fetchone()
+            info = os.stat(path, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        return (
+            int(info.st_dev),
+            int(info.st_ino),
+            int(info.st_size),
+            int(info.st_mtime_ns),
+        )
+
+    def _capture_identity(self, resolved: Path) -> None:
+        fingerprint = self._stat_fingerprint(resolved)
+        self._identity = (
+            None if fingerprint is None else (fingerprint[0], fingerprint[1])
+        )
+
+    def _assert_write_target_unchanged(
+        self,
+        resolved: Path,
+        fingerprint: tuple[int, int, int, int] | None,
+        *,
+        is_empty_branch: bool,
+    ) -> None:
+        """复核 resolved 路径、非链接与文件身份指纹仍与预检一致。"""
+        if self._path.is_symlink() or self._path.resolve() != resolved:
+            raise resume_schema.ResumeSchemaError(
+                "写打开目标路径在预检后发生变化或为符号链接",
+                reason_code="path_identity_changed",
+            )
+        current = self._stat_fingerprint(resolved)
+        if current != fingerprint:
+            raise resume_schema.ResumeSchemaError(
+                "写打开目标文件身份/指纹在预检后发生变化",
+                reason_code="path_identity_changed",
+            )
+        if is_empty_branch and fingerprint is not None and current is not None:
+            if current[2] != 0:
+                raise resume_schema.ResumeSchemaError(
+                    "空库分支目标文件大小已变化", reason_code="path_identity_changed"
+                )
+
+    @staticmethod
+    def _open_ro_uri(path: Path) -> sqlite3.Connection:
+        """以 ``mode=ro`` URI + ``query_only=ON`` 打开（禁 immutable/写 PRAGMA）。"""
+        uri = f"{path.resolve().as_uri()}?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA query_only = ON")
+        return connection
+
+    @staticmethod
+    def _open_rw_connection(path: Path) -> sqlite3.Connection:
+        uri = f"{path.resolve().as_uri()}?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    @staticmethod
+    def _require_current_schema_version(connection: sqlite3.Connection) -> None:
+        try:
+            version = resume_schema.detect_schema_version(connection)
+        except sqlite3.Error as error:
+            raise resume_schema.ResumeSchemaError(
+                f"读取续测 SQLite schema 版本失败: {error}",
+                reason_code="version_unsupported",
+            ) from error
+        if version is None or not version.strip():
+            raise resume_schema.ResumeSchemaError(
+                "schema_version_missing: 续测 SQLite 库缺少有效 schema 版本",
+                reason_code="schema_version_missing",
+            )
+        if version != resume_schema.RESUME_SCHEMA_VERSION:
+            raise resume_schema.ResumeSchemaError(
+                f"version_unsupported: 续测 SQLite schema 版本不受支持: {version!r}，"
+                f"期望 {resume_schema.RESUME_SCHEMA_VERSION}",
+                reason_code="version_unsupported",
+            )
+
+    def _precheck_for_write(
+        self, *, create_schema: bool
+    ) -> tuple[Path, tuple[int, int, int, int] | None, bool]:
+        """写打开只读预检；先于任何写连接/journal_mode/DDL。
+
+        返回 ``(resolved, fingerprint, is_empty_branch)``。拒绝时不创建/改写目标文件，
+        不切日志模式，主库与既有 WAL 字节保持不变。
+        """
+        if self._path.is_symlink():
+            raise resume_schema.ResumeSchemaError(
+                f"写打开拒绝符号链接路径: {self._path}",
+                reason_code="path_identity_changed",
+            )
+        resolved = self._path.resolve()
+        fingerprint = self._stat_fingerprint(resolved)
+
+        if fingerprint is None:
+            if not create_schema:
+                raise ResumeStoreError(
+                    f"续测 SQLite 库不存在且 create_schema=False: {resolved}",
+                    operation="precheck_write",
+                    reason_code="store_not_found",
+                )
+            return resolved, None, True
+
+        if fingerprint[2] == 0:
+            # 已存在 0 字节文件：须 create_schema=True 且 mode=ro 核实无用户表。
+            if not create_schema:
+                raise resume_schema.ResumeSchemaError(
+                    "0 字节续测库文件无 schema 版本且 create_schema=False",
+                    reason_code="schema_version_missing",
+                )
+            try:
+                with closing(self._open_ro_uri(resolved)) as connection:
+                    user_tables = self._user_tables(connection)
+            except sqlite3.Error as error:
+                raise resume_schema.ResumeSchemaError(
+                    f"0 字节续测库只读预检失败: {error}",
+                    reason_code="schema_version_missing",
+                ) from error
+            if user_tables:
+                raise resume_schema.ResumeSchemaError(
+                    "非空续测库缺少有效 schema 版本",
+                    reason_code="schema_version_missing",
+                )
+            self._assert_write_target_unchanged(
+                resolved, fingerprint, is_empty_branch=True
+            )
+            return resolved, fingerprint, True
+
+        # 分支 B：已存在非空库，严格在 mode=ro + query_only=ON 下读版本。
+        try:
+            with closing(self._open_ro_uri(resolved)) as connection:
+                version = resume_schema.detect_schema_version(connection)
+        except sqlite3.Error as error:
+            raise resume_schema.ResumeSchemaError(
+                f"续测 SQLite 库文件损坏或不是有效 SQLite 数据库: {error}",
+                reason_code="version_unsupported",
+            ) from error
+        if version is None or not version.strip():
+            raise resume_schema.ResumeSchemaError(
+                "schema_version_missing: 非空续测库缺少 schema 版本元数据或版本空白",
+                reason_code="schema_version_missing",
+            )
+        if version != resume_schema.RESUME_SCHEMA_VERSION:
+            raise resume_schema.ResumeSchemaError(
+                f"version_unsupported: 续测 SQLite schema 版本不受支持: {version!r}，"
+                f"期望 {resume_schema.RESUME_SCHEMA_VERSION}",
+                reason_code="version_unsupported",
+            )
+        self._assert_write_target_unchanged(
+            resolved, fingerprint, is_empty_branch=False
+        )
+        return resolved, fingerprint, False
+
+    @staticmethod
+    def _user_tables(connection: sqlite3.Connection) -> tuple[str, ...]:
+        rows = connection.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ).fetchall()
+        return tuple(str(row[0]) for row in rows)
+
+    def _initialize_empty_database(
+        self,
+        resolved: Path,
+        fingerprint: tuple[int, int, int, int] | None,
+    ) -> None:
+        """空库受控初始化：事务内复查仍空再建 v2 表并写版本 ``"2"``。"""
+        self._assert_write_target_unchanged(
+            resolved, fingerprint, is_empty_branch=True
+        )
+        if fingerprint is None:
+            uri = f"{resolved.as_uri()}?mode=rwc"
+        else:
+            uri = f"{resolved.as_uri()}?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("PRAGMA foreign_keys = ON")
+            if self._busy_timeout_ms is not None:
+                connection.execute(f"PRAGMA busy_timeout = {int(self._busy_timeout_ms)}")
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                if self._user_tables(connection):
+                    raise resume_schema.ResumeSchemaError(
+                        "初始化空库事务内发现已有用户表，拒绝覆盖",
+                        reason_code="version_unsupported",
+                    )
+                if resume_schema.detect_schema_version(connection) is not None:
+                    raise resume_schema.ResumeSchemaError(
+                        "初始化空库事务内发现已有版本登记，拒绝覆盖",
+                        reason_code="version_unsupported",
+                    )
+                resume_schema.create_resume_schema(connection)
         finally:
             connection.close()
 
+    def _assert_transaction_identity(self, resolved: Path) -> None:
+        if self._path.is_symlink() or self._path.resolve() != resolved:
+            raise resume_schema.ResumeSchemaError(
+                "写事务目标路径已变化", reason_code="path_identity_changed"
+            )
+        fingerprint = self._stat_fingerprint(resolved)
+        if fingerprint is None:
+            raise resume_schema.ResumeSchemaError(
+                "写事务目标库文件不存在", reason_code="path_identity_changed"
+            )
+        if self._identity is not None and (fingerprint[0], fingerprint[1]) != self._identity:
+            raise resume_schema.ResumeSchemaError(
+                "写事务目标库 inode 身份已变化", reason_code="path_identity_changed"
+            )
+
+    def _apply_journal_mode(self) -> None:
+        resolved = self._resolved_path
+        self._assert_transaction_identity(resolved)
+        with closing(self._open_rw_connection(resolved)) as connection:
+            connection.execute(f"PRAGMA journal_mode = {self._journal_mode}").fetchone()
+
     def _connect(self, *, write: bool) -> sqlite3.Connection:
-        connection = sqlite3.connect(
-            str(self._path), isolation_level=None
-        )
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        if self._busy_timeout_ms is not None:
-            connection.execute(f"PRAGMA busy_timeout = {int(self._busy_timeout_ms)}")
         if write:
-            if self._synchronous is not None:
-                connection.execute(f"PRAGMA synchronous = {self._synchronous}")
-        else:
+            return self._open_rw_connection(self._resolved_path)
+        # S1.4a ④ / S1.4c ①：所有只读查询连接统一真 mode=ro URI + query_only=ON，
+        # 禁 immutable=1、不写 synchronous、不切 journal_mode、不建表、不靠 keeper，
+        # 关闭时不做最后连接 checkpoint、不删/改主库或既有 WAL。
+        uri = f"{self._path.resolve().as_uri()}?mode=ro"
+        timeout_seconds = (
+            float(self._busy_timeout_ms) / 1000.0
+            if self._busy_timeout_ms is not None
+            else 5.0
+        )
+        connection = sqlite3.connect(
+            uri, uri=True, isolation_level=None, timeout=timeout_seconds
+        )
+        try:
+            connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA query_only = ON")
+            connection.execute("PRAGMA foreign_keys = ON")
+            if self._busy_timeout_ms is not None:
+                connection.execute(f"PRAGMA busy_timeout = {int(self._busy_timeout_ms)}")
+        except sqlite3.Error:
+            connection.close()
+            raise
         return connection
 
     @contextmanager
@@ -262,6 +518,18 @@ class SqliteResumeStore(ResumeStorePort):
             raise ResumeStoreError("续测 SQLite 库不存在")
         connection = self._connect(write=False)
         try:
+            try:
+                resume_schema.ensure_read_compatible_resume_schema(connection)
+            except resume_schema.ResumeSchemaError as error:
+                raise ResumeStoreError(
+                    str(error),
+                    reason_code=error.reason_code or "schema_version_unsupported",
+                ) from error
+            except sqlite3.Error as error:
+                raise ResumeStoreError(
+                    f"续测 SQLite 只读元数据读取失败: {error}",
+                    reason_code="store_read_error",
+                ) from error
             yield connection
         finally:
             connection.close()
@@ -269,12 +537,26 @@ class SqliteResumeStore(ResumeStorePort):
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
         self._ensure_writable()
+        resolved = self._resolved_path
+        # 1) mode=ro 预检版本与文件身份（先于 mode=rw 写连接与 synchronous）。
+        self._assert_transaction_identity(resolved)
+        with closing(self._open_ro_uri(resolved)) as ro_connection:
+            self._require_current_schema_version(ro_connection)
+        self._assert_transaction_identity(resolved)
+
+        # 2) 仅打开同一 resolved 路径的 mode=rw 写连接，事务外先复核版本再设 synchronous。
         connection = self._connect(write=True)
         try:
-            # 显式 BEGIN IMMEDIATE 在读取资格/计数前取得写锁，避免并发丢更新；
-            # connection 上下文管理器负责正常提交、异常回滚并重新抛出。
+            self._require_current_schema_version(connection)
+            connection.execute("PRAGMA foreign_keys = ON")
+            if self._busy_timeout_ms is not None:
+                connection.execute(f"PRAGMA busy_timeout = {int(self._busy_timeout_ms)}")
+            if self._synchronous is not None:
+                connection.execute(f"PRAGMA synchronous = {self._synchronous}")
             connection.execute("BEGIN IMMEDIATE")
+            # 3) BEGIN IMMEDIATE 后、任何 DDL/业务 DML 或 yield 前再次复核版本；不符回滚。
             with connection:
+                self._require_current_schema_version(connection)
                 yield connection
         finally:
             connection.close()
@@ -357,8 +639,21 @@ class SqliteResumeStore(ResumeStorePort):
         self._ensure_frozen_documents(rows)
 
     def verify_integrity(self) -> None:
-        """只读校验全库结构与冻结正文摘要；失败即拒绝继续/写入。"""
+        """只读校验全库结构与冻结正文摘要；``"1"`` 只读兼容，失败即拒绝继续/写入。"""
         with self._read_connection() as connection:
+            if self._read_only:
+                try:
+                    resume_schema.ensure_read_compatible_resume_schema(connection)
+                except resume_schema.ResumeSchemaError as error:
+                    raise ResumeStoreError(
+                        str(error), reason_code=error.reason_code
+                    ) from error
+                self._quick_check(connection)
+                rows = connection.execute(
+                    "SELECT stage_task_id, kind, sha256, byte_size, body FROM frozen_documents"
+                ).fetchall()
+                self._ensure_frozen_documents(rows)
+                return
             self._ensure_integrity(connection, structural=True)
 
     def _require_task(self, connection: sqlite3.Connection, stage_task_id: str):
@@ -386,6 +681,18 @@ class SqliteResumeStore(ResumeStorePort):
             self._ensure_integrity(
                 connection, stage_task_id=identity.stage_task_id, structural=True
             )
+            retired = connection.execute(
+                f"SELECT 1 FROM {resume_schema.RETIRED_STAGE_TASKS_TABLE} "
+                "WHERE stage_task_id = ?",
+                (identity.stage_task_id,),
+            ).fetchone()
+            if retired is not None:
+                raise ResumeStoreError(
+                    f"阶段任务身份已删除并受墓碑保护，不得复用: {identity.stage_task_id}",
+                    stage_task_id=identity.stage_task_id,
+                    operation="create_task",
+                    reason_code="stage_task_id_retired",
+                )
             existing = connection.execute(
                 "SELECT 1 FROM stage_tasks WHERE stage_task_id = ?",
                 (identity.stage_task_id,),
@@ -1305,32 +1612,254 @@ class SqliteResumeStore(ResumeStorePort):
             self._require_task(connection, stage_task_id)
         return self.read_summary(stage_task_id)
 
-    def delete_task(self, stage_task_id: str) -> None:
-        parse_stage_task_id(stage_task_id)
-        with self._transaction() as connection:
-            self._ensure_integrity(connection, stage_task_id=stage_task_id)
-            self._require_task(connection, stage_task_id)
-            for table in (
-                "delivery_states",
-                "publish_intents",
-                "protection_states",
-                "recoveries",
-                "interruptions",
-                "attempts",
-                "frozen_documents",
-                "scan_rounds",
-                "completion_markers",
-                "progress_snapshots",
-                "points",
-            ):
-                connection.execute(
-                    f"DELETE FROM {table} WHERE stage_task_id = ?",
+    def retire_unfinished_task(
+        self,
+        stage_task_id: str,
+        *,
+        reason_code: str = "unfinished_stage_retired",
+    ) -> str:
+        """单事务删除目标未完成阶段行并写入持久墓碑与审计摘要。
+
+        返回新建或既有幂等墓碑的 ``delete_operation_id``；失败整体回滚。
+        """
+        parsed = parse_stage_task_id(stage_task_id)
+        run_id, stage = parsed
+        if (
+            not isinstance(reason_code, str)
+            or not reason_code.strip()
+            or reason_code != reason_code.strip()
+        ):
+            raise ResumeStoreError(
+                "reason_code 必须是非空且无首尾空白的字符串",
+                stage_task_id=stage_task_id,
+                operation="retire_unfinished_task",
+                reason_code="invalid_reason_code",
+            )
+        tombstone_table = resume_schema.RETIRED_STAGE_TASKS_TABLE
+        try:
+            with self._transaction() as connection:
+                self._require_current_schema_version(connection)
+                self._ensure_integrity(
+                    connection, stage_task_id=stage_task_id, structural=True
+                )
+                tombstone = connection.execute(
+                    f"SELECT * FROM {tombstone_table} WHERE stage_task_id = ?",
+                    (stage_task_id,),
+                ).fetchone()
+                active_row = connection.execute(
+                    "SELECT * FROM stage_tasks WHERE stage_task_id = ?",
+                    (stage_task_id,),
+                ).fetchone()
+
+                # 先查墓碑再判活动行：幂等优先且防墓碑/活动行冲突。
+                if tombstone is not None:
+                    if (
+                        str(tombstone["run_id"]) != run_id
+                        or str(tombstone["stage"]) != stage
+                        or f"{tombstone['run_id']}:{tombstone['stage']}" != stage_task_id
+                    ):
+                        raise self._retire_error(
+                            "墓碑身份与请求不一致",
+                            stage_task_id,
+                            "tombstone_identity_conflict",
+                        )
+                    if active_row is not None:
+                        raise self._retire_error(
+                            "墓碑与活动阶段任务行并存冲突",
+                            stage_task_id,
+                            "tombstone_active_conflict",
+                        )
+                    return str(tombstone["delete_operation_id"])
+
+                if active_row is None:
+                    raise self._retire_error(
+                        f"阶段任务不存在: {stage_task_id}",
+                        stage_task_id,
+                        "stage_task_not_found",
+                    )
+                if (
+                    str(active_row["run_id"]) != run_id
+                    or str(active_row["stage"]) != stage
+                    or f"{active_row['run_id']}:{active_row['stage']}" != stage_task_id
+                ):
+                    raise self._retire_error(
+                        "阶段任务行身份与请求不一致",
+                        stage_task_id,
+                        "stage_task_identity_conflict",
+                    )
+                self._guard_retire_eligibility(connection, active_row)
+
+                delete_operation_id = uuid4().hex
+                retired_at = self._clock()
+                original_created_at = str(active_row["created_at"])
+                delivery_status = str(active_row["delivery_status"])
+                deleted_counts: dict[str, int] = {}
+                child_tables = [t for t in TASK_SCOPED_TABLES if t != "stage_tasks"]
+                for table in child_tables:
+                    before_count = int(
+                        connection.execute(
+                            f"SELECT COUNT(*) FROM {table} WHERE stage_task_id = ?",
+                            (stage_task_id,),
+                        ).fetchone()[0]
+                    )
+                    cursor = connection.execute(
+                        f"DELETE FROM {table} WHERE stage_task_id = ?",
+                        (stage_task_id,),
+                    )
+                    deleted = int(cursor.rowcount)
+                    if deleted != before_count:
+                        raise self._retire_error(
+                            f"子表 {table} 删除行数与删前计数不一致: {deleted} != {before_count}",
+                            stage_task_id,
+                            "delete_rowcount_mismatch",
+                        )
+                    deleted_counts[table] = deleted
+
+                stage_before = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM stage_tasks WHERE stage_task_id = ?",
+                        (stage_task_id,),
+                    ).fetchone()[0]
+                )
+                cursor = connection.execute(
+                    "DELETE FROM stage_tasks WHERE stage_task_id = ?",
                     (stage_task_id,),
                 )
-            connection.execute(
-                "DELETE FROM stage_tasks WHERE stage_task_id = ?",
-                (stage_task_id,),
+                stage_deleted = int(cursor.rowcount)
+                if stage_deleted != stage_before:
+                    raise self._retire_error(
+                        "stage_tasks 删除行数与删前计数不一致",
+                        stage_task_id,
+                        "delete_rowcount_mismatch",
+                    )
+                deleted_counts["stage_tasks"] = stage_deleted
+
+                digest = self._compute_audit_digest(
+                    stage_task_id=stage_task_id,
+                    run_id=run_id,
+                    stage=stage,
+                    measurement_type=str(active_row["measurement_type"]),
+                    formal_result_schema_version=str(
+                        active_row["formal_result_schema_version"]
+                    ),
+                    original_created_at=original_created_at,
+                    delivery_status=delivery_status,
+                    retired_at=retired_at,
+                    delete_operation_id=delete_operation_id,
+                    reason_code=reason_code,
+                    deleted_row_counts={
+                        table: deleted_counts[table] for table in TASK_SCOPED_TABLES
+                    },
+                )
+                connection.execute(
+                    f"""
+                    INSERT INTO {tombstone_table} (
+                        stage_task_id, run_id, stage, original_created_at,
+                        retired_at, delete_operation_id, reason_code, audit_digest
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        stage_task_id,
+                        run_id,
+                        stage,
+                        original_created_at,
+                        retired_at,
+                        delete_operation_id,
+                        reason_code,
+                        digest,
+                    ),
+                )
+                return delete_operation_id
+        except resume_schema.ResumeSchemaError as error:
+            raise ResumeStoreError(
+                str(error),
+                stage_task_id=stage_task_id,
+                operation="retire_unfinished_task",
+                reason_code="schema_version_unsupported",
+            ) from error
+
+    @staticmethod
+    def _retire_error(
+        message: str, stage_task_id: str, reason_code: str
+    ) -> ResumeStoreError:
+        return ResumeStoreError(
+            message,
+            stage_task_id=stage_task_id,
+            operation="retire_unfinished_task",
+            reason_code=reason_code,
+        )
+
+    def _guard_retire_eligibility(
+        self, connection: sqlite3.Connection, task_row: Any
+    ) -> None:
+        """基础删除资格守卫：交付态 MEASURING + 镜像一致 + 无 ACTIVE + 无 intent。"""
+        stage_task_id = str(task_row["stage_task_id"])
+        delivery_row = connection.execute(
+            "SELECT delivery_status FROM delivery_states WHERE stage_task_id = ?",
+            (stage_task_id,),
+        ).fetchone()
+        task_delivery = str(task_row["delivery_status"])
+        mirror_delivery = None if delivery_row is None else str(delivery_row["delivery_status"])
+        if (
+            task_delivery != TaskDeliveryStatus.MEASURING.value
+            or mirror_delivery != TaskDeliveryStatus.MEASURING.value
+        ):
+            raise self._retire_error(
+                f"交付状态非 {TaskDeliveryStatus.MEASURING.value} 或镜像不一致: "
+                f"{task_delivery!r}/{mirror_delivery!r}",
+                stage_task_id,
+                "delivery_state_not_measuring",
             )
+        active_attempt = connection.execute(
+            "SELECT 1 FROM attempts WHERE stage_task_id = ? AND outcome = 'active' LIMIT 1",
+            (stage_task_id,),
+        ).fetchone()
+        if active_attempt is not None:
+            raise self._retire_error(
+                "存在未核清 ACTIVE 尝试，须先由合法测量租约持有者独立重整后再删",
+                stage_task_id,
+                "active_attempt_unresolved",
+            )
+        intent_row = connection.execute(
+            "SELECT 1 FROM publish_intents WHERE stage_task_id = ? LIMIT 1",
+            (stage_task_id,),
+        ).fetchone()
+        if intent_row is not None:
+            raise self._retire_error(
+                "存在发布意图记录，拒绝删除未完成阶段任务",
+                stage_task_id,
+                "publish_intent_exists",
+            )
+
+    @staticmethod
+    def _compute_audit_digest(
+        *,
+        stage_task_id: str,
+        run_id: str,
+        stage: str,
+        measurement_type: str,
+        formal_result_schema_version: str,
+        original_created_at: str,
+        delivery_status: str,
+        retired_at: str,
+        delete_operation_id: str,
+        reason_code: str,
+        deleted_row_counts: Mapping[str, int],
+    ) -> str:
+        payload = {
+            "stage_task_id": stage_task_id,
+            "run_id": run_id,
+            "stage": stage,
+            "measurement_type": measurement_type,
+            "formal_result_schema_version": formal_result_schema_version,
+            "original_created_at": original_created_at,
+            "delivery_status": delivery_status,
+            "retired_at": retired_at,
+            "delete_operation_id": delete_operation_id,
+            "reason_code": reason_code,
+            "deleted_row_counts": dict(deleted_row_counts),
+        }
+        return sha256_bytes(canonical_json_bytes(payload))
 
     # ------------------------------------------------------------------
     # 只读入口

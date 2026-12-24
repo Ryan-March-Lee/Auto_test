@@ -593,6 +593,74 @@ class DiscardRunTests(unittest.TestCase):
         self.assertTrue(self.repository.run_exists(RUN_ID))
         self.assertEqual(self._other_run_digest(), before)
 
+    def test_discard_run_records_extended_inventory_and_session_lock_is_fixed(self):
+        from infrastructure.persistence.resume_session_lock import (
+            session_lock_path,
+        )
+        from infrastructure.persistence.run_coordinator import run_lock_identity
+        from infrastructure.persistence.operation_log import iter_operations
+
+        result_file = self.layout.results_dir / "result.json"
+        result_file.write_text('{"ok": true}', encoding="utf-8")
+        self.repository.register_file(RUN_ID, result_file)
+        session_file = self.layout.run_directory / "session-record.json"
+        session_file.write_text('{"attempt": 1}', encoding="utf-8")
+
+        fixed_lock = session_lock_path(self.repository.root, RUN_ID)
+        run_identity = run_lock_identity(self.repository.root, RUN_ID)
+        self.assertEqual(
+            fixed_lock,
+            run_identity.control_directory / "sessions" / f"{run_identity.digest}.lock",
+        )
+
+        self.repository.discard_run(RUN_ID)
+
+        intent_records = [
+            record
+            for _path, record in iter_operations(run_identity)
+            if record["event"] == "run_delete_intent"
+        ]
+        self.assertEqual(len(intent_records), 1)
+        details = intent_records[0]["details"]
+        self.assertEqual(details["protocol"], "pg01-run-deletion-v2")
+        inventory = details["inventory"]
+        self.assertEqual(inventory["container_run_id"], RUN_ID)
+        listed_paths = {item["path"] for item in inventory["entries"]}
+        self.assertIn("config.json", listed_paths)
+        self.assertIn("manifest.json", listed_paths)
+        self.assertIn("results/result.json", listed_paths)
+        self.assertIn("session-record.json", listed_paths)
+        self.assertTrue(inventory["resume_store"]["relative_path"].endswith("resume.sqlite3"))
+        self.assertEqual(len(inventory["resume_companions"]), 3)
+        self.assertTrue(fixed_lock.exists(), "删除过程取得的会话锁文件保留不删除")
+        self.assertFalse(self.repository.is_session_active(RUN_ID))
+
+    def test_discard_run_rejected_while_session_guard_held_by_other_thread(self):
+        import threading
+
+        from infrastructure.persistence.resume_session_lock import hold_session_lock
+        from application.ports.run_repository import RunRepositoryBusyError
+
+        held = threading.Event()
+        release = threading.Event()
+
+        def holder():
+            with hold_session_lock(self.repository.root, RUN_ID):
+                held.set()
+                release.wait(timeout=5.0)
+
+        worker = threading.Thread(target=holder)
+        worker.start()
+        try:
+            self.assertTrue(held.wait(timeout=5.0))
+            with self.assertRaises((ValueError, RunRepositoryBusyError)):
+                self.repository.discard_run(RUN_ID)
+            self.assertTrue(self.layout.run_directory.is_dir())
+            self.assertFalse(self.repository.is_session_active(OTHER_ID))
+        finally:
+            release.set()
+            worker.join(timeout=5.0)
+
 
 class RepositoryRootTests(unittest.TestCase):
     def test_root_defaults_to_result_directory_runs(self):

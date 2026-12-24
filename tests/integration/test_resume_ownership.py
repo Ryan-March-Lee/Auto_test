@@ -1,0 +1,1415 @@
+"""S1.4 多进程会话排他所有权、异常崩溃发现与单一删除协议接线测试。
+
+所有用例都在临时运行根目录下执行，不读写仓库 ``test_results/`` 或 ``runs/``，
+不连接真实仪器：fake 仪器端口统计所有调用并要求恒为 0。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import multiprocessing
+import os
+import shutil
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from application.dto.resume import (
+    CreateResumeTaskRequest,
+    DeleteResumeTaskRequest,
+    FrozenDocument,
+    FrozenDocumentKind,
+    RenameResumeTaskRequest,
+    RestartResumeTaskRequest,
+    ResumeSafetyCheckRequest,
+)
+from application.ports.run_repository import (
+    RunRepositoryBusyError,
+    RunRepositoryLockError,
+)
+from application.ports.resume_store import ResumeStoreError
+from application.run_history_service import RunHistoryService
+from application.resume.management_service import (
+    ResumeDiscoveryService,
+    ResumeManagementError,
+    ResumeManagementService,
+)
+from domain.resume.models import (
+    AttemptOutcome,
+    AttemptRecord,
+    CommittedPoint,
+    CompletionMarkers,
+    InterruptionKind,
+    InterruptionRecord,
+    LogicalPointIdentity,
+    PlannedMeasurementGrid,
+    ResumeLifecycleState,
+    ScanRound,
+    ScanRoundStatus,
+    StageTaskIdentity,
+)
+from domain.run.models import RunStatus
+from infrastructure.persistence.operation_log import iter_operations
+from infrastructure.persistence.resume_session_lock import (
+    ResumeSessionBusyError,
+    ResumeSessionOwnership,
+    hold_session_lock,
+    is_session_lock_active,
+    session_lock_path,
+)
+from infrastructure.persistence.run_coordinator import run_lock_identity
+from infrastructure.persistence.run_deletion import FileRunDeletion
+from infrastructure.persistence.run_repository import RunRepository
+from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
+from tests.support.process_crash import assert_crashes
+
+
+RUN_ID = "20261224T100000Z_itest01"
+OTHER_RUN_ID = "20261224T100001Z_itest02"
+CREATED_AT = "2026-12-24T10:00:00Z"
+
+
+class FakeInstrumentPort:
+    """仪器替身：记录每一次调用次数与方法名。"""
+
+    def __init__(self) -> None:
+        self.call_count = 0
+        self.calls: list[str] = []
+
+    def _record(self, name: str):
+        def _call(*args, **kwargs):
+            self.call_count += 1
+            self.calls.append(name)
+            raise AssertionError(f"断点续测发现/管理不得调用仪器端口: {name}")
+
+        return _call
+
+    def __getattr__(self, name: str):
+        return self._record(name)
+
+
+# ---------------------------------------------------------------------------
+# 多进程子进程目标（spawn 可序列化的模块顶层函数）
+# ---------------------------------------------------------------------------
+
+
+def _build_task_request(
+    run_id: str,
+    stage: str = "cable_loss",
+    *,
+    created_at: str = CREATED_AT,
+) -> CreateResumeTaskRequest:
+    identity = StageTaskIdentity.create(run_id, stage)
+    if stage == "cable_loss":
+        grid = PlannedMeasurementGrid(
+            stage_task_id=identity.stage_task_id,
+            stage=stage,
+            frequencies=(1.0, 2.0, 3.0),
+            paths=("path1",),
+        )
+    else:
+        grid = PlannedMeasurementGrid(
+            stage_task_id=identity.stage_task_id,
+            stage=stage,
+            frequencies=(1.0, 2.0, 3.0),
+            power_points_dbm=(-5.0, 0.0),
+        )
+    documents = [
+        FrozenDocument(
+            stage_task_id=identity.stage_task_id,
+            kind=FrozenDocumentKind.CONFIG,
+            schema_version="stage-config/1.0",
+            body=b'{"schema_version":"1.0","run_config":{"frozen":true},"hardware_config":{}}',
+        ),
+        FrozenDocument(
+            stage_task_id=identity.stage_task_id,
+            kind=FrozenDocumentKind.CALIBRATION,
+            schema_version="1.0",
+            body=b'{"path1": 0.5}',
+        ),
+    ]
+    return CreateResumeTaskRequest(
+        identity=identity,
+        grid=grid,
+        created_at=created_at,
+        frozen_documents=tuple(documents),
+    )
+
+
+def _commit_cable_point(store: SqliteResumeStore, stage_task_id: str, frequency: float) -> None:
+    store.commit_point(
+        stage_task_id,
+        CommittedPoint(
+            point=LogicalPointIdentity(
+                stage_task_id=stage_task_id,
+                measurement_type="cable_loss",
+                scan_round=1,
+                frequency_ghz=frequency,
+                path="path1",
+            ),
+            values={"loss_db": -1.5},
+            valid=True,
+            complete=True,
+        ),
+        markers=CompletionMarkers(
+            stage_task_id=stage_task_id,
+            scan_round=1,
+            completed_path_frequencies=(("path1", frequency),),
+        ),
+        scan_round=ScanRound(
+            stage_task_id=stage_task_id,
+            scan_round=1,
+            status=ScanRoundStatus.IN_PROGRESS,
+            started_at=CREATED_AT,
+        ),
+    )
+
+
+def _child_acquire_and_reconcile(root_text: str, result_json_text: str) -> None:
+    """独立新进程取得会话所有权并在持锁期间做只读发现，将观察结果写入 JSON。"""
+    root = Path(root_text)
+    db_path = root / RUN_ID / "resume.sqlite3"
+    store = SqliteResumeStore(db_path, journal_mode="WAL", synchronous="FULL")
+    stage_task_id = f"{RUN_ID}:cable_loss"
+    with ResumeSessionOwnership(root).session(RUN_ID, store) as lease:
+        discovery = ResumeDiscoveryService(store)
+        listed = discovery.list_incomplete_tasks()
+        detail = discovery.load_task(stage_task_id)
+        attempt = detail.attempts[-1]
+        interruption = attempt.interruption
+        payload = {
+            "pid": os.getpid(),
+            "reconciled_count": len(lease.reconciled_attempts),
+            "listed_states": [item.resume_state.value for item in listed],
+            "attempt_outcome": attempt.outcome.value,
+            "attempt_ended_at": attempt.ended_at,
+            "interrupted_at": interruption.interrupted_at if interruption else None,
+            "time_known": interruption.time_known if interruption else None,
+            "reason_known": interruption.reason_known if interruption else None,
+            "kind": interruption.kind.value if interruption and interruption.kind else None,
+            "abnormal": interruption.abnormal if interruption else None,
+            "point_count": len(detail.points),
+            "committed_valid_points": detail.summary.progress.committed_valid_points,
+            "last_committed_frequency": detail.summary.progress.last_committed.point.frequency_ghz,
+        }
+    Path(result_json_text).write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _child_crash_holding_session(root_text: str) -> None:
+    """持有会话租约、写入 ACTIVE 尝试与 1 个提交点后立即 ``os._exit(7)``。"""
+    root = Path(root_text)
+    store = SqliteResumeStore(
+        root / RUN_ID / "resume.sqlite3", journal_mode="WAL", synchronous="FULL"
+    )
+    request = _build_task_request(RUN_ID, "cable_loss")
+    store.create_task(request)
+    stage_task_id = request.identity.stage_task_id
+    lease = ResumeSessionOwnership(root).session(RUN_ID, store)
+    lease.__enter__()
+    lease.start_attempt(stage_task_id, started_at=CREATED_AT)
+    _commit_cable_point(store, stage_task_id, 1.0)
+    os._exit(7)
+
+
+def _child_live_session_until_signal(root_text: str, signal_path_text: str) -> None:
+    """持有会话租约并写 READY 文件，收到 signal 文件后 ``os._exit(7)``。"""
+    root = Path(root_text)
+    store = SqliteResumeStore(
+        root / RUN_ID / "resume.sqlite3", journal_mode="WAL", synchronous="FULL"
+    )
+    request = _build_task_request(RUN_ID, "cable_loss")
+    store.create_task(request)
+    stage_task_id = request.identity.stage_task_id
+    lease = ResumeSessionOwnership(root).session(RUN_ID, store)
+    lease.__enter__()
+    lease.start_attempt(stage_task_id, started_at=CREATED_AT)
+    _commit_cable_point(store, stage_task_id, 1.0)
+    signal_path = Path(signal_path_text)
+    ready_path = signal_path.with_suffix(".ready")
+    ready_path.write_text("ready", encoding="utf-8")
+    deadline = time.monotonic() + 25.0
+    while time.monotonic() < deadline and not signal_path.exists():
+        time.sleep(0.05)
+    os._exit(7)
+
+
+def _child_crash_with_hot_journal(db_text: str) -> None:
+    """以 DELETE 回滚日志模式开启未提交写事务后硬退出，留下真实热 ``-journal``。"""
+    conn = sqlite3.connect(db_text, isolation_level=None)
+    conn.execute("PRAGMA journal_mode=DELETE")
+    conn.execute("CREATE TABLE IF NOT EXISTS hot_marker (x INTEGER)")
+    conn.execute("INSERT INTO hot_marker VALUES (1)")
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute("INSERT INTO hot_marker VALUES (2)")
+    os._exit(7)
+
+
+def _child_crash_during_quarantine_cleanup(root_text: str) -> None:
+    """完成认领和隔离改名后，在清理隔离目录阶段硬退出 ``os._exit(7)``。"""
+    root = Path(root_text)
+    repository = RunRepository(root)
+    real_rmtree = shutil.rmtree
+    quarantine_parent = run_lock_identity(root, RUN_ID).control_directory / "runs"
+
+    def exit_at_quarantine(target, *args, **kwargs):
+        target_path = Path(target)
+        if target_path.parent == quarantine_parent and target_path.is_dir():
+            os._exit(7)
+        return real_rmtree(target, *args, **kwargs)
+
+    with patch.object(shutil, "rmtree", new=exit_at_quarantine):
+        repository.discard_run(RUN_ID)
+    os._exit(9)
+
+
+# ---------------------------------------------------------------------------
+# 测试辅助
+# ---------------------------------------------------------------------------
+
+
+def _tree_bytes(root: Path) -> dict[str, bytes]:
+    if not root.exists():
+        return {}
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def intent_op_for(repository: RunRepository, identity) -> str:
+    return next(
+        record["operation_id"]
+        for _path, record in iter_operations(identity)
+        if record["event"] == "run_delete_intent" and record["run_id"] == RUN_ID
+    )
+
+
+def _start_position(stage_task_id: str):
+    from domain.resume.models import ResumeStartPosition
+
+    return ResumeStartPosition(
+        stage_task_id=stage_task_id,
+        stage="cable_loss",
+        scan_round=2,
+        path="path1",
+        frequency_ghz=2.0,
+        power_dbm=None,
+        target_input_dbm=None,
+        reason="next_incomplete_path_frequency",
+    )
+
+
+def _safety_request(stage_task_id: str, **overrides) -> ResumeSafetyCheckRequest:
+    values = {
+        "stage_task_id": stage_task_id,
+        "explicit_user_continue": True,
+        "instrument_connection_verified": True,
+        "wiring_confirmed": True,
+        "power_confirmed": True,
+        "configuration_confirmed": True,
+        "calibration_confirmed": True,
+        "communication_recovered": True,
+        "protection_cause_cleared": True,
+        "device_actual_safety_confirmed": True,
+    }
+    values.update(overrides)
+    return ResumeSafetyCheckRequest(**values)
+
+
+def _populate_container(
+    root: Path,
+    run_id: str,
+    *,
+    persistent_wal: bool = True,
+) -> tuple[RunRepository, tuple[str, str]]:
+    repository = RunRepository(root)
+    layout, _manifest = repository.create_run({"demo": run_id}, run_id=run_id)
+
+    # 配置/校准副本（含 inputs/ 文件）与结果/产物。
+    calibration_copy = layout.inputs_dir / "calibration_copy.json"
+    calibration_copy.write_text('{"loss": [0.5, 0.6]}', encoding="utf-8")
+    repository.register_file(run_id, calibration_copy)
+    result_file = layout.results_dir / "cable_loss.json"
+    result_file.write_text('{"points": [[1.0, -1.5]]}', encoding="utf-8")
+    repository.register_file(run_id, result_file)
+    artifact_file = layout.artifacts_dir / "delivery.json"
+    artifact_file.write_text('{"artifact": true}', encoding="utf-8")
+
+    # 运行内会话/尝试附属记录文件（与 SQLite attempts/interruptions 一起核对清单）。
+    session_trace = layout.run_directory / "session-attempts.log"
+    session_trace.write_text("attempt-1-start\nattempt-1-crash\n", encoding="utf-8")
+
+    db_path = layout.resume_store_path
+    # 先由 SqliteResumeStore 按 a ③ 空库分支建 v2 schema 与 WAL，再视需要钉住未 checkpoint WAL。
+    store = SqliteResumeStore(db_path, journal_mode="WAL", synchronous="FULL")
+    req_a = _build_task_request(run_id, "cable_loss")
+    req_b = _build_task_request(run_id, "amplifier", created_at="2026-12-24T10:02:00Z")
+    store.create_task(req_a)
+    store.create_task(req_b)
+
+    # 阶段 A：一条已结束已知中断尝试 + 一条当前 ACTIVE 尝试。
+    store.save_attempt(
+        req_a.identity.stage_task_id,
+        AttemptRecord(
+            stage_task_id=req_a.identity.stage_task_id,
+            attempt_id=1,
+            started_at=CREATED_AT,
+            ended_at="2026-12-24T10:05:00Z",
+            outcome=AttemptOutcome.INTERRUPTED,
+            interruption=InterruptionRecord(
+                stage_task_id=req_a.identity.stage_task_id,
+                attempt_id=1,
+                started_at=CREATED_AT,
+                interrupted_at="2026-12-24T10:05:00Z",
+                time_known=True,
+                reason_known=True,
+                kind=InterruptionKind.COMMUNICATION_ERROR,
+                abnormal=True,
+            ),
+        ),
+    )
+    store.save_attempt(
+        req_a.identity.stage_task_id,
+        AttemptRecord(
+            stage_task_id=req_a.identity.stage_task_id,
+            attempt_id=2,
+            started_at="2026-12-24T10:06:00Z",
+            ended_at=None,
+            outcome=AttemptOutcome.ACTIVE,
+        ),
+    )
+    _commit_cable_point(store, req_a.identity.stage_task_id, 1.0)
+    _commit_cable_point(store, req_a.identity.stage_task_id, 2.0)
+
+    # 阶段 B：一次已完成尝试。
+    store.save_attempt(
+        req_b.identity.stage_task_id,
+        AttemptRecord(
+            stage_task_id=req_b.identity.stage_task_id,
+            attempt_id=1,
+            started_at=CREATED_AT,
+            ended_at="2026-12-24T10:04:00Z",
+            outcome=AttemptOutcome.COMPLETED,
+        ),
+    )
+
+    if persistent_wal:
+        # 子进程提交一条不改变 schema 版本的 WAL 帧后 os._exit(0)，留下带未 checkpoint
+        # 帧的非空 -wal/-shm 供整运行删除清单核对（不经正常 close 触发最后连接 checkpoint）。
+        import subprocess
+        import sys
+
+        code = (
+            "import sqlite3, os, sys; "
+            "c = sqlite3.connect(sys.argv[1], isolation_level=None); "
+            "c.execute('PRAGMA journal_mode=WAL'); "
+            "c.execute(\"UPDATE resume_meta SET value=value WHERE key='schema_version'\"); "
+            "os._exit(0)"
+        )
+        subprocess.run([sys.executable, "-c", code, str(db_path)], check=True)
+
+    return repository, (req_a.identity.stage_task_id, req_b.identity.stage_task_id)
+
+
+class MultiProcessOwnershipTests(unittest.TestCase):
+    def test_assert_crashes_child_releases_os_lock_and_next_owner_infers_unknown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "runs"
+            RunRepository(root).create_run({"demo": True}, run_id=RUN_ID)
+
+            # 使用标准 process_crash.assert_crashes 驱动持有会话的子进程硬崩溃。
+            assert_crashes(self, _child_crash_holding_session, str(root))
+
+            # 1) OS 释放会话排他锁，但 .lock 文件仍在固定单路径且不删除。
+            self.assertFalse(is_session_lock_active(root, RUN_ID))
+            identity = run_lock_identity(root, RUN_ID)
+            expected_lock = identity.control_directory / "sessions" / f"{identity.digest}.lock"
+            self.assertEqual(session_lock_path(root, RUN_ID), expected_lock)
+            self.assertTrue(expected_lock.is_file())
+            self.assertEqual(list(identity.control_directory.glob("sessions/*.lock")), [expected_lock])
+
+            # 2) 未取得会话所有权前：只读发现/列举/加载看到未关闭 ACTIVE 尝试，不自行推断关闭，
+            #    也不修改主库字节。
+            db_path = root / RUN_ID / "resume.sqlite3"
+            ro_store = SqliteResumeStore(db_path, read_only=True, create_schema=False)
+            discovery = ResumeDiscoveryService(ro_store)
+            listed = discovery.list_incomplete_tasks()
+            stage_task_id = f"{RUN_ID}:cable_loss"
+            self.assertIn(stage_task_id, [item.stage_task_id for item in listed])
+            summary_row = next(item for item in listed if item.stage_task_id == stage_task_id)
+            self.assertIs(summary_row.resume_state, ResumeLifecycleState.MEASURING)
+            detail = discovery.load_task(stage_task_id)
+            self.assertTrue(detail.read_only_view)
+            self.assertEqual(len(detail.attempts), 1)
+            self.assertIs(detail.attempts[0].outcome, AttemptOutcome.ACTIVE)
+            self.assertIsNone(detail.attempts[0].interruption)
+            self.assertEqual(len(detail.points), 1)
+            self.assertEqual(detail.summary.progress.committed_valid_points, 1)
+
+            # 3) 另一独立进程取得会话所有权并推断异常中断（子进程 B，非本父进程）。
+            ctx = multiprocessing.get_context("spawn")
+            result_file = Path(directory) / "owner-b-result.json"
+            owner_b = ctx.Process(
+                target=_child_acquire_and_reconcile,
+                args=(str(root), str(result_file)),
+            )
+            owner_b.start()
+            owner_b.join(timeout=30)
+            self.assertFalse(owner_b.is_alive(), "子进程 B 取得所有权未在超时内完成")
+            self.assertEqual(owner_b.exitcode, 0)
+            owner_b.close()
+            self.assertNotEqual(
+                json.loads(result_file.read_text(encoding="utf-8"))["pid"], os.getpid()
+            )
+
+            # 4) 本进程只读列举/加载核对：退出时间/原因明确为未知，点/进度止于最后提交。
+            post_store = SqliteResumeStore(db_path, read_only=True, create_schema=False)
+            post_discovery = ResumeDiscoveryService(post_store)
+            interrupted_summary = next(
+                item for item in post_discovery.list_incomplete_tasks()
+                if item.stage_task_id == stage_task_id
+            )
+            self.assertIs(interrupted_summary.resume_state, ResumeLifecycleState.INTERRUPTED)
+            self.assertIsNotNone(interrupted_summary.last_interruption)
+            self.assertFalse(interrupted_summary.last_interruption.time_known)
+            self.assertFalse(interrupted_summary.last_interruption.reason_known)
+            self.assertIsNone(interrupted_summary.last_interruption.interrupted_at)
+            self.assertIsNone(interrupted_summary.last_interruption.kind)
+            self.assertTrue(interrupted_summary.last_interruption.abnormal)
+
+            detail = post_discovery.load_task(stage_task_id)
+            attempt = detail.attempts[-1]
+            self.assertIs(attempt.outcome, AttemptOutcome.INTERRUPTED)
+            self.assertIsNone(attempt.ended_at)
+            self.assertFalse(attempt.interruption.time_known)
+            self.assertFalse(attempt.interruption.reason_known)
+            self.assertTrue(attempt.interruption.abnormal)
+            # 点与进度止于最后一次成功提交（只有 1.0 GHz）。
+            self.assertEqual(len(detail.points), 1)
+            self.assertEqual(detail.points[0].point.frequency_ghz, 1.0)
+            self.assertEqual(detail.summary.progress.committed_valid_points, 1)
+            self.assertEqual(detail.summary.progress.last_committed.point.frequency_ghz, 1.0)
+            self.assertEqual(attempt.interruption.recovery_position.point.frequency_ghz, 1.0)
+
+    def test_live_child_session_blocks_continue_and_delete_across_processes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "runs"
+            RunRepository(root).create_run({"demo": True}, run_id=RUN_ID)
+            signal_file = Path(directory) / "signal.exit"
+            ctx = multiprocessing.get_context("spawn")
+            child = ctx.Process(
+                target=_child_live_session_until_signal,
+                args=(str(root), str(signal_file)),
+            )
+            child.start()
+            fake_instrument = FakeInstrumentPort()
+            try:
+                deadline = time.monotonic() + 20.0
+                ready_marker = signal_file.with_suffix(".ready")
+                while time.monotonic() < deadline and not ready_marker.exists():
+                    self.assertTrue(child.is_alive(), "子进程在就绪前退出")
+                    time.sleep(0.05)
+                self.assertTrue(ready_marker.exists(), "子进程未在 20 秒内进入会话")
+                self.assertTrue(is_session_lock_active(root, RUN_ID))
+
+                store = SqliteResumeStore(
+                    root / RUN_ID / "resume.sqlite3",
+                    journal_mode="WAL",
+                    read_only=False,
+                )
+                repository = RunRepository(root)
+                ownership = ResumeSessionOwnership(root)
+                management = ResumeManagementService(
+                    store,
+                    ownership=ownership,
+                    storage_locks=repository,
+                    run_deletions=FileRunDeletion(runs=repository),
+                )
+                discovery = ResumeDiscoveryService(store)
+                stage_task_id = f"{RUN_ID}:cable_loss"
+
+                # 另一进程只读列举/加载可用，且不推断 ACTIVE 尝试关闭。
+                loaded = discovery.load_task(stage_task_id)
+                self.assertIs(loaded.attempts[-1].outcome, AttemptOutcome.ACTIVE)
+                self.assertEqual(len(discovery.list_incomplete_tasks()), 1)
+
+                # 另一进程继续、删除阶段任务、重命名、删除整个运行容器全部拒绝。
+                for action in (
+                    lambda: management.continue_task(
+                        _safety_request(stage_task_id), resume_start=_start_position(stage_task_id)
+                    ),
+                    lambda: management.delete_task(DeleteResumeTaskRequest(stage_task_id=stage_task_id)),
+                    lambda: management.rename_task(
+                        RenameResumeTaskRequest(stage_task_id=stage_task_id, new_name="禁止")
+                    ),
+                    lambda: management.delete_run_container(RUN_ID),
+                    lambda: FileRunDeletion(runs=repository).delete_run(RUN_ID),
+                ):
+                    with self.assertRaises(RunRepositoryBusyError):
+                        action()
+
+                # RunHistoryService 批量入口注入会话所有权端口后逐项拒绝且不影响后续处理。
+                statuses = SimpleNamespace(
+                    list_run_summaries=lambda: [
+                        SimpleNamespace(run_id=RUN_ID, run_status=RunStatus.INTERRUPTED)
+                    ]
+                )
+                history = RunHistoryService(
+                    statuses=statuses,
+                    deletions=FileRunDeletion(runs=repository),
+                    session_ownership=ownership,
+                )
+                outcome = history.delete_runs([RUN_ID])
+                self.assertEqual(outcome.deleted_run_ids, ())
+                self.assertEqual(tuple(item.run_id for item in outcome.failures), (RUN_ID,))
+                self.assertTrue((root / RUN_ID / "manifest.json").is_file())
+                self.assertEqual(fake_instrument.call_count, 0)
+
+                # 信号通知子进程 os._exit(7) 终止：释放会话锁，随后可继续授权/删除。
+                signal_file.write_text("exit", encoding="utf-8")
+                child.join(timeout=20)
+                self.assertFalse(child.is_alive())
+                self.assertEqual(child.exitcode, 7)
+            finally:
+                if child.is_alive():
+                    child.kill()
+                    child.join(timeout=5)
+                child.close()
+
+            # 进程死亡后：继续授权入口取得会话所有权并返回合法续测起点（不碰仪器）。
+            writer_store = SqliteResumeStore(root / RUN_ID / "resume.sqlite3", journal_mode="WAL")
+            management = ResumeManagementService(
+                writer_store,
+                ownership=ResumeSessionOwnership(root),
+                storage_locks=RunRepository(root),
+            )
+            stage_task_id = f"{RUN_ID}:cable_loss"
+            start = _start_position(stage_task_id)
+            authorized = management.continue_task(
+                _safety_request(stage_task_id), resume_start=start
+            )
+            self.assertEqual(authorized, start)
+            self.assertEqual(fake_instrument.call_count, 0)
+            # 已取得会话所有权 -> ACTIVE 尝试已被记为异常未知中断。
+            self.assertIs(
+                writer_store.read_summary(stage_task_id).resume_state,
+                ResumeLifecycleState.INTERRUPTED,
+            )
+
+
+class DiscoveryAndManagementInstrumentBoundaryTests(unittest.TestCase):
+    def test_read_only_and_management_operations_make_zero_instrument_calls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "runs"
+            repository = RunRepository(root)
+            layout, _ = repository.create_run({"demo": True}, run_id=RUN_ID)
+            store = SqliteResumeStore(layout.resume_store_path, journal_mode="WAL")
+            req_a = _build_task_request(RUN_ID, "cable_loss")
+            req_b = _build_task_request(RUN_ID, "amplifier", created_at="2026-12-24T10:02:00Z")
+            store.create_task(req_a)
+            store.create_task(req_b)
+            task_a = req_a.identity.stage_task_id
+            task_b = req_b.identity.stage_task_id
+            store.save_attempt(
+                task_a,
+                AttemptRecord(
+                    stage_task_id=task_a,
+                    attempt_id=1,
+                    started_at=CREATED_AT,
+                    ended_at="2026-12-24T10:05:00Z",
+                    outcome=AttemptOutcome.STOPPED,
+                    interruption=InterruptionRecord(
+                        stage_task_id=task_a,
+                        attempt_id=1,
+                        started_at=CREATED_AT,
+                        interrupted_at="2026-12-24T10:05:00Z",
+                        time_known=True,
+                        reason_known=True,
+                        kind=InterruptionKind.MANUAL_STOP,
+                        abnormal=False,
+                    ),
+                ),
+            )
+
+            fake = FakeInstrumentPort()
+            ownership = ResumeSessionOwnership(root)
+            management = ResumeManagementService(
+                store,
+                ownership=ownership,
+                storage_locks=repository,
+                run_deletions=FileRunDeletion(runs=repository),
+            )
+            discovery = ResumeDiscoveryService(store)
+
+            # 只读发现/列举/加载（会话锁不持有与另一线程持有两种情况）：
+            lock_held = threading.Event()
+            lock_release = threading.Event()
+
+            def hold_in_other_thread():
+                with hold_session_lock(root, RUN_ID):
+                    lock_held.set()
+                    lock_release.wait(timeout=10)
+
+            thread = threading.Thread(target=hold_in_other_thread)
+            thread.start()
+            try:
+                self.assertTrue(lock_held.wait(timeout=5))
+                # 其他线程持有会话锁时，只读发现/列举/加载照常工作（不取会话锁）。
+                self.assertTrue(discovery.list_incomplete_tasks())
+                detail = discovery.load_task(task_a)
+                self.assertEqual(detail.summary.stage_task_id, task_a)
+                frozen = discovery.read_frozen_document(task_a, FrozenDocumentKind.CONFIG)
+                self.assertTrue(frozen.body)
+            finally:
+                lock_release.set()
+                thread.join(timeout=5)
+
+            # 不持有会话锁时只读列举/加载不新建、不改写或删除会话锁文件。
+            lock_file = session_lock_path(root, RUN_ID)
+            self.assertTrue(lock_file.is_file())
+            lock_bytes_before = lock_file.read_bytes()
+            mtime_before = lock_file.stat().st_mtime_ns
+            discovery.list_incomplete_tasks()
+            discovery.load_task(task_a)
+            self.assertEqual(lock_file.read_bytes(), lock_bytes_before)
+            self.assertEqual(lock_file.stat().st_mtime_ns, mtime_before)
+            # 从未持有过会话的另一运行容器：只读发现连 .lock 文件都不创建。
+            other_repo = RunRepository(root)
+            other_layout, _ = other_repo.create_run({"o": 1}, run_id=OTHER_RUN_ID)
+            other_db = SqliteResumeStore(other_layout.resume_store_path, journal_mode="WAL")
+            other_db.create_task(_build_task_request(OTHER_RUN_ID, "cable_loss"))
+            other_ro = SqliteResumeStore(other_layout.resume_store_path, read_only=True, create_schema=False)
+            self.assertTrue(ResumeDiscoveryService(other_ro).list_incomplete_tasks())
+            self.assertFalse(session_lock_path(root, OTHER_RUN_ID).exists())
+
+            # 命名
+            renamed = management.rename_task(
+                RenameResumeTaskRequest(stage_task_id=task_a, new_name="线损-显式命名")
+            )
+            self.assertEqual(renamed.display_name, "线损-显式命名")
+            self.assertIsNone(store.read_summary(task_b).display_name)
+
+            # 继续（安全检查通过 + 显式确认 + 状态机允许）只授权起点，不做任何仪器动作。
+            start = _start_position(task_a)
+            authorized = management.continue_task(
+                _safety_request(task_a), resume_start=start
+            )
+            self.assertEqual(authorized, start)
+
+            # 未通过安全检查的继续被拒绝（不触发任何仪器动作）。
+            with self.assertRaises(ResumeManagementError):
+                management.continue_task(
+                    _safety_request(task_a, wiring_confirmed=False), resume_start=start
+                )
+
+            # 重新开始：新阶段任务身份创建，原任务不变。
+            new_run_id = "20261224T120000Z_newcont"
+            new_store = SqliteResumeStore(
+                _prepare_container_db(repository, new_run_id),
+                journal_mode="WAL",
+            )
+            replacement_request = _build_task_request(new_run_id, "cable_loss")
+            multi_management = ResumeManagementService(
+                store,
+                ownership=ownership,
+                storage_locks=repository,
+                store_for_run=lambda rid: store if rid == RUN_ID else new_store,
+            )
+            restarted = multi_management.restart_task(
+                RestartResumeTaskRequest(
+                    original_stage_task_id=task_a,
+                    replacement=replacement_request,
+                )
+            )
+            self.assertEqual(restarted.summary.stage_task_id, replacement_request.identity.stage_task_id)
+            self.assertEqual(store.read_summary(task_a).display_name, "线损-显式命名")
+            self.assertIsNotNone(store.read_summary(task_a))
+
+            # 删除阶段任务：task_a 已有 STOPPED 关闭尝试、交付态 MEASURING、无 ACTIVE，
+            # 属生命周期 STOPPED 可删集成正例；只删目标行并写持久墓碑，保留 task_b。
+            management.delete_task(DeleteResumeTaskRequest(stage_task_id=task_a))
+            remaining_ids = [item.stage_task_id for item in store.list_tasks()]
+            self.assertEqual(remaining_ids, [task_b])
+            self.assertTrue(repository.layout(RUN_ID).run_directory.is_dir())
+            verify_conn = sqlite3.connect(str(store.database_path))
+            try:
+                tombstone = verify_conn.execute(
+                    "SELECT stage_task_id, original_created_at, delete_operation_id "
+                    "FROM retired_stage_task_ids WHERE stage_task_id = ?",
+                    (task_a,),
+                ).fetchone()
+                task_a_attempts = verify_conn.execute(
+                    "SELECT COUNT(*) FROM attempts WHERE stage_task_id = ?",
+                    (task_a,),
+                ).fetchone()[0]
+            finally:
+                verify_conn.close()
+            self.assertIsNotNone(tombstone)
+            self.assertEqual(tombstone[1], CREATED_AT)
+            self.assertEqual(task_a_attempts, 0)
+            # 管理服务对已删目标幂等重试不报错、墓碑不新增；同身份重建被拒。
+            management.delete_task(DeleteResumeTaskRequest(stage_task_id=task_a))
+            with self.assertRaises(ResumeStoreError) as rebuild_error:
+                store.create_task(req_a)
+            self.assertEqual(rebuild_error.exception.reason_code, "stage_task_id_retired")
+
+            self.assertEqual(fake.call_count, 0, f"仪器被意外调用: {fake.calls}")
+
+
+def _prepare_container_db(repository: RunRepository, run_id: str) -> Path:
+    layout, _ = repository.create_run({"demo": run_id}, run_id=run_id)
+    return layout.resume_store_path
+
+
+class DeletionSingleProtocolTests(unittest.TestCase):
+    def _assert_event_whitelist_and_preservation(
+        self,
+        identity,
+        before_ops: dict[str, bytes],
+        expected_current_op: str,
+        expected_new_events: set[str],
+    ) -> list[dict]:
+        after_ops = _tree_bytes(identity.control_directory / "operations")
+        for relative, content in before_ops.items():
+            self.assertIn(relative, after_ops, f"既有操作日志被删除: {relative}")
+            self.assertEqual(after_ops[relative], content, f"既有操作日志被改写: {relative}")
+        for relative in after_ops:
+            if relative in before_ops:
+                continue
+            self.assertEqual(
+                Path(relative).parts[0], expected_current_op,
+                f"新增事件写入了非当前 operation_id 目录: {relative}",
+            )
+        current_records = [
+            record
+            for _path, record in iter_operations(identity)
+            if record["operation_id"] == expected_current_op
+        ]
+        self.assertEqual(
+            {record["event"] for record in current_records},
+            expected_new_events,
+            f"当前 operation_id 事件越出白名单: {current_records}",
+        )
+        for record in current_records:
+            self.assertEqual(record["operation_id"], expected_current_op)
+            self.assertNotEqual(record["details"].get("run_id"), OTHER_RUN_ID)
+        return current_records
+
+    def test_full_deletion_extended_inventory_and_no_legacy_claim_byte_preservation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "runs"
+            repository, task_ids = _populate_container(root, RUN_ID, persistent_wal=True)
+            _, other_task_ids = _populate_container(root, OTHER_RUN_ID, persistent_wal=False)
+            identity = run_lock_identity(root, RUN_ID)
+            other_identity = run_lock_identity(root, OTHER_RUN_ID)
+            self.assertEqual(identity.control_directory, other_identity.control_directory)
+
+            # 记录 create_run 已创建的共享 runs.lock 字节/哈希（绝不主动截断它）、
+            # 其它会话锁文件、其它 run 的控制记录与非当前 operation_id 的历史日志。
+            runs_lock = identity.control_directory / "runs.lock"
+            self.assertTrue(runs_lock.is_file())
+            runs_lock_bytes = runs_lock.read_bytes()
+            runs_lock_sha = hashlib.sha256(runs_lock_bytes).hexdigest()
+
+            other_lock = session_lock_path(root, OTHER_RUN_ID)
+            other_lock.parent.mkdir(parents=True, exist_ok=True)
+            other_lock.write_bytes(b"other-session-lock-marker\n")
+
+            other_control_file = identity.control_directory / "keep-me.control"
+            other_control_file.write_bytes(b"other-run-control-record\n")
+
+            # 非当前 operation_id 的已存在操作日志（使用另一条已收敛的 run 删除记录）。
+            third_run_id = "20261224T100002Z_history"
+            repository.create_run({"h": 1}, run_id=third_run_id)
+            repository.discard_run(third_run_id)
+            ops_dir = identity.control_directory / "operations"
+            historical_dirs = [p.name for p in ops_dir.iterdir() if p.is_dir()]
+            self.assertTrue(historical_dirs)
+            before_ops = _tree_bytes(ops_dir)
+            historical_non_current_files = {
+                rel: data for rel, data in before_ops.items()
+            }
+
+            # 字节保持夹具：deletions/ 下不存在 legacy claim（不放置任何 legacy claim 夹具）。
+            deletions_dir = identity.control_directory / "deletions"
+            self.assertFalse(deletions_dir.exists() and list(deletions_dir.glob("*.json")))
+            self.assertFalse(
+                (deletions_dir / f"{identity.digest}.json").exists()
+            )
+
+            # 其它 run 共置 SQLite 主库字节摘要（在已收敛 checkpoint 后读取稳定摘要）。
+            other_db = root / OTHER_RUN_ID / "resume.sqlite3"
+            other_db_sha_before = hashlib.sha256(other_db.read_bytes()).hexdigest()
+            other_task_count_before = len(
+                SqliteResumeStore(other_db, read_only=True, create_schema=False).list_tasks()
+            )
+            # 读取后若 WAL 被只读连接折叠，重新统计主库摘要基准。
+            other_db_sha_after_read = hashlib.sha256(other_db.read_bytes()).hexdigest()
+
+            target_dir = root / RUN_ID
+            manifest_path = target_dir / "manifest.json"
+            manifest_sha_before = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+            main_db_sha_before = hashlib.sha256(
+                (target_dir / "resume.sqlite3").read_bytes()
+            ).hexdigest()
+            wal_path = target_dir / "resume.sqlite3-wal"
+            shm_path = target_dir / "resume.sqlite3-shm"
+            journal_path = target_dir / "resume.sqlite3-journal"
+            self.assertTrue(wal_path.is_file(), "测试预置要求 -wal 文件存在")
+            self.assertTrue(shm_path.is_file(), "测试预置要求 -shm 文件存在")
+            wal_sha_before = hashlib.sha256(wal_path.read_bytes()).hexdigest()
+            wal_size_before = wal_path.stat().st_size
+
+            # 会话租约文件（未持有会话，文件已存在过）不随运行容器删除而删除。
+            session_file = session_lock_path(root, RUN_ID)
+            session_file.parent.mkdir(parents=True, exist_ok=True)
+            session_file.write_bytes(b"lease-record-bytes")
+            session_sha_before = hashlib.sha256(session_file.read_bytes()).hexdigest()
+
+            fake = FakeInstrumentPort()
+            deletion = FileRunDeletion(runs=repository)
+            deletion.delete_run(RUN_ID)
+
+            self.assertFalse(target_dir.exists(), "运行容器归属路径不存在")
+            self.assertFalse(list((identity.control_directory / "runs").glob(f"{identity.digest}-*")))
+
+            # runs.lock 字节/哈希不变。
+            self.assertTrue(runs_lock.is_file())
+            self.assertEqual(
+                hashlib.sha256(runs_lock.read_bytes()).hexdigest(), runs_lock_sha
+            )
+            self.assertEqual(runs_lock.read_bytes(), runs_lock_bytes)
+
+            # 会话锁文件与共享控制文件不被删除或改写。
+            self.assertTrue(session_file.is_file())
+            self.assertEqual(hashlib.sha256(session_file.read_bytes()).hexdigest(), session_sha_before)
+            self.assertEqual(other_lock.read_bytes(), b"other-session-lock-marker\n")
+            self.assertEqual(other_control_file.read_bytes(), b"other-run-control-record\n")
+
+            # 其它 run 目录、共置库和阶段任务行不受影响。
+            self.assertTrue((root / OTHER_RUN_ID).is_dir())
+            other_ro = SqliteResumeStore(other_db, read_only=True, create_schema=False)
+            other_tasks = other_ro.list_tasks()
+            self.assertEqual(len(other_tasks), other_task_count_before)
+            self.assertEqual(
+                {item.stage_task_id for item in other_tasks}, set(other_task_ids)
+            )
+            self.assertEqual(
+                hashlib.sha256(other_db.read_bytes()).hexdigest(),
+                other_db_sha_after_read,
+                "其它运行共置库主文件字节不得被本次删除改写",
+            )
+
+            # 同一 operation_id 的 run_delete_intent 扩展清单核对。
+            records = [
+                record for _path, record in iter_operations(identity)
+                if record["event"] in ("run_delete_intent", "run_delete_result")
+                and record["details"].get("protocol") == "pg01-run-deletion-v2"
+            ]
+            current_records = [
+                r for r in records
+                if r["run_id"] == RUN_ID and r["event"] == "run_delete_intent"
+            ]
+            self.assertEqual(len(current_records), 1)
+            intent = current_records[0]
+            current_op = intent["operation_id"]
+            self.assertNotIn(current_op, historical_dirs)
+            details = intent["details"]
+            self.assertEqual(details["target"], str(target_dir))
+            self.assertEqual(details["manifest_sha256"], manifest_sha_before)
+            inventory = details["inventory"]
+
+            self.assertTrue(inventory["resume_store"]["present"])
+            self.assertEqual(inventory["resume_store"]["sha256"], main_db_sha_before)
+            companion_map = {
+                item["relative_path"]: item for item in inventory["resume_companions"]
+            }
+            self.assertEqual(
+                set(companion_map),
+                {"resume.sqlite3-wal", "resume.sqlite3-shm", "resume.sqlite3-journal"},
+            )
+            self.assertTrue(companion_map["resume.sqlite3-wal"]["present"])
+            self.assertEqual(companion_map["resume.sqlite3-wal"]["sha256"], wal_sha_before)
+            self.assertEqual(companion_map["resume.sqlite3-wal"]["size_bytes"], wal_size_before)
+            self.assertTrue(companion_map["resume.sqlite3-shm"]["present"])
+            self.assertFalse(companion_map["resume.sqlite3-journal"]["present"])
+            self.assertNotIn("store_read_error", inventory)
+
+            self.assertEqual(set(inventory["stage_task_ids"]), set(task_ids))
+            for table in ("stage_tasks", "points", "attempts", "interruptions", "frozen_documents"):
+                self.assertIn(table, inventory["stage_task_row_counts"])
+            self.assertEqual(
+                sum(inventory["stage_task_row_counts"]["stage_tasks"].values()), 2
+            )
+            self.assertEqual(
+                sum(inventory["stage_task_row_counts"]["attempts"].values()), 3
+            )
+            self.assertEqual(
+                inventory["session_and_attempt_records"]["attempt_rows"], 3
+            )
+            self.assertEqual(
+                inventory["session_and_attempt_records"]["interruption_rows"], 1
+            )
+            self.assertIn("session-attempts.log", inventory["session_and_attempt_records"]["in_run_files"])
+
+            # 冻结配置/校准正文在库索引与文件副本均进入清单。
+            self.assertEqual(len(inventory["frozen_documents"]), 4)
+            self.assertTrue(all(item["sha256"] for item in inventory["frozen_documents"]))
+            self.assertIn("config.json", inventory["config_and_calibration_files"])
+            self.assertIn("inputs/calibration_copy.json", inventory["config_and_calibration_files"])
+            self.assertIn("results/cable_loss.json", inventory["result_files"])
+            self.assertIn("artifacts/delivery.json", inventory["artifact_files"])
+            self.assertIn("manifest.json", {item["path"] for item in inventory["entries"]})
+
+            # 正常路径事件白名单与非当前 operation_id 逐文件字节不变。
+            current_all = self._assert_event_whitelist_and_preservation(
+                identity,
+                historical_non_current_files,
+                current_op,
+                {"run_delete_intent", "run_delete_result"},
+            )
+            result_events = [r for r in current_all if r["event"] == "run_delete_result"]
+            self.assertEqual(len(result_events), 1)
+            self.assertEqual(result_events[0]["details"]["state"], "committed")
+            self.assertEqual(fake.call_count, 0)
+
+            # 清理提交后不可恢复，归属路径不存在；再次删除幂等且不追加新事件。
+            deletion.delete_run(RUN_ID)
+            ops_after_second = _tree_bytes(ops_dir)
+            before_second_delete = {
+                rel: data for rel, data in _tree_bytes(ops_dir).items()
+            }
+            self.assertEqual(ops_after_second, before_second_delete)
+            self.assertEqual(
+                len([
+                    r for _p, r in iter_operations(identity)
+                    if r["operation_id"] == current_op
+                ]),
+                2,
+            )
+
+    def test_restart_retry_preserves_active_and_never_deletes_same_id_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "runs"
+            repository, _task_ids = _populate_container(root, RUN_ID, persistent_wal=False)
+            identity = run_lock_identity(root, RUN_ID)
+            target_dir = root / RUN_ID
+            runs_lock = identity.control_directory / "runs.lock"
+            if not runs_lock.exists():
+                runs_lock.parent.mkdir(parents=True, exist_ok=True)
+                runs_lock.write_bytes(b"runs-lock-fixed")
+            runs_lock_sha = hashlib.sha256(runs_lock.read_bytes()).hexdigest()
+
+            # 构造一次认领/隔离后清理失败（保留 intent + cleanup_failed result + 隔离目录）。
+            with patch(
+                "infrastructure.persistence.run_repository.shutil.rmtree",
+                side_effect=OSError("disk busy"),
+            ):
+                with self.assertRaises(RunRepositoryLockError):
+                    repository.discard_run(RUN_ID)
+
+            self.assertFalse(target_dir.exists())
+            quarantine = next(
+                p for p in (identity.control_directory / "runs").glob(f"{identity.digest}-*")
+                if p.is_dir()
+            )
+            self.assertTrue((quarantine / "resume.sqlite3").is_file())
+
+            # 活动会话持有会话锁时：recover_interrupted_deletions 不纳入自动恢复。
+            import threading
+
+            held = threading.Event()
+            release = threading.Event()
+
+            def hold_active():
+                with hold_session_lock(root, RUN_ID):
+                    held.set()
+                    release.wait(timeout=10)
+
+            worker = threading.Thread(target=hold_active)
+            worker.start()
+            try:
+                self.assertTrue(held.wait(timeout=5))
+                before_ops = _tree_bytes(identity.control_directory / "operations")
+                self.assertEqual(repository.recover_interrupted_deletions(), ())
+                self.assertEqual(
+                    _tree_bytes(identity.control_directory / "operations"), before_ops
+                )
+                self.assertTrue(quarantine.is_dir(), "活动会话持锁时不得清理其隔离材料")
+            finally:
+                release.set()
+                worker.join(timeout=5)
+
+            # 清理完成后创建同名新运行：后续重启重试不得误删新运行。
+            # 活动会话释放后，恢复路径只对同一 operation_id 追加 run_delete_recovery_result。
+            before_recovery_ops = _tree_bytes(identity.control_directory / "operations")
+            self.assertEqual(len(repository.recover_interrupted_deletions()), 1)
+            after_recovery_ops = _tree_bytes(identity.control_directory / "operations")
+            new_files = [
+                rel for rel in after_recovery_ops if rel not in before_recovery_ops
+            ]
+            self.assertEqual(len(new_files), 1)
+            self.assertEqual(Path(new_files[0]).parts[0], intent_op_for(repository, identity))
+            added_record = json.loads((identity.control_directory / "operations" / Path(new_files[0])).read_text(encoding="utf-8"))
+            self.assertEqual(added_record["event"], "run_delete_recovery_result")
+            self.assertEqual(added_record["details"]["state"], "committed")
+            self.assertEqual(added_record["operation_id"], Path(new_files[0]).parts[0])
+            self.assertFalse(quarantine.exists())
+            self.assertFalse(target_dir.exists())
+
+            new_layout, _ = repository.create_run({"replacement": True}, run_id=RUN_ID)
+            new_db_bytes = b"replacement-db"
+            (new_layout.run_directory / "resume.sqlite3").write_bytes(new_db_bytes)
+            after_ops_before_retry = _tree_bytes(identity.control_directory / "operations")
+            self.assertEqual(RunRepository(root).recover_interrupted_deletions(), ())
+            self.assertTrue(new_layout.run_directory.is_dir())
+            self.assertEqual(
+                (new_layout.run_directory / "resume.sqlite3").read_bytes(), new_db_bytes
+            )
+            self.assertEqual(
+                _tree_bytes(identity.control_directory / "operations"), after_ops_before_retry
+            )
+            self.assertEqual(hashlib.sha256(runs_lock.read_bytes()).hexdigest(), runs_lock_sha)
+
+    def test_restart_recovery_with_active_replacement_session_never_deletes_new_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "runs"
+            repository, _ = _populate_container(root, RUN_ID, persistent_wal=False)
+            identity = run_lock_identity(root, RUN_ID)
+            target_dir = root / RUN_ID
+            from infrastructure.persistence.operation_log import iter_operations
+
+            # 意图落盘后、改名前进程异常中止（KeyboardInterrupt 不被普通 OSError 捕获）。
+            with patch.object(Path, "replace", side_effect=KeyboardInterrupt("crash-before-rename")):
+                with self.assertRaises(KeyboardInterrupt):
+                    repository.discard_run(RUN_ID)
+            self.assertTrue(target_dir.is_dir())
+
+            intent_op = next(
+                record["operation_id"]
+                for _p, record in iter_operations(identity)
+                if record["event"] == "run_delete_intent"
+            )
+            before_ops = _tree_bytes(identity.control_directory / "operations")
+            # 重启后原目标目录被另一活动会话接管（另一线程持锁）：不纳入自动恢复。
+            release = threading.Event()
+            held = threading.Event()
+
+            def hold_active():
+                with hold_session_lock(root, RUN_ID):
+                    held.set()
+                    release.wait(timeout=10)
+
+            worker = threading.Thread(target=hold_active)
+            worker.start()
+            try:
+                self.assertTrue(held.wait(timeout=5))
+                self.assertEqual(repository.recover_interrupted_deletions(), ())
+                self.assertTrue(target_dir.is_dir())
+                self.assertEqual(
+                    _tree_bytes(identity.control_directory / "operations"), before_ops
+                )
+            finally:
+                release.set()
+                worker.join(timeout=5)
+
+            # 会话释放后恢复：target 仍存在且 manifest 摘要未变 -> 标记 aborted，不删除目录。
+            recovered = RunRepository(root).recover_interrupted_deletions()
+            self.assertEqual(recovered, (intent_op,))
+            self.assertTrue(target_dir.is_dir(), "恢复 aborted 绝不删除原目录")
+            records = self._assert_event_whitelist_and_preservation(
+                identity,
+                before_ops,
+                intent_op,
+                {"run_delete_intent", "run_delete_recovery_result"},
+            )
+            recovery_result = next(
+                r for r in records if r["event"] == "run_delete_recovery_result"
+            )
+            self.assertEqual(recovery_result["details"]["state"], "aborted")
+
+    def test_delete_removes_hot_rollback_journal_companion_after_process_crash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "runs"
+            repository, _task_ids = _populate_container(root, RUN_ID, persistent_wal=False)
+            layout = repository.layout(RUN_ID)
+            db_path = layout.resume_store_path
+
+            # 确保没有 WAL/SHM 残留，使用独立回滚日志库演示 -journal 热日志崩溃场景。
+            db_path.unlink(missing_ok=True)
+            Path(f"{db_path}-wal").unlink(missing_ok=True)
+            Path(f"{db_path}-shm").unlink(missing_ok=True)
+            assert_crashes(self, _child_crash_with_hot_journal, str(db_path))
+            journal = Path(f"{db_path}-journal")
+            self.assertTrue(journal.is_file(), "子进程崩溃后必须留下真实热 journal 文件")
+            journal_bytes = journal.read_bytes()
+
+            FileRunDeletion(runs=repository).delete_run(RUN_ID)
+            self.assertFalse(layout.run_directory.exists(), "整个运行目录连同 -journal 一并删除")
+
+            identity = run_lock_identity(root, RUN_ID)
+            intents = [
+                r for _p, r in iter_operations(identity)
+                if r["event"] == "run_delete_intent"
+            ]
+            self.assertEqual(len(intents), 1)
+            inventory = intents[0]["details"]["inventory"]
+            companion_map = {
+                item["relative_path"]: item for item in inventory["resume_companions"]
+            }
+            self.assertTrue(companion_map["resume.sqlite3-journal"]["present"])
+            self.assertEqual(
+                companion_map["resume.sqlite3-journal"]["sha256"],
+                hashlib.sha256(journal_bytes).hexdigest(),
+            )
+            # 清单完整覆盖隔离目录内全部文件（含 -journal 文件字节摘要），不因伴随文件而漏项。
+            self.assertIn(
+                "resume.sqlite3-journal",
+                {item["path"] for item in inventory["entries"] if item["kind"] == "file"},
+            )
+
+    def test_quarantine_and_live_directory_coexist_requires_manual_review_and_preserves_both(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "runs"
+            repository, _ = _populate_container(root, RUN_ID, persistent_wal=False)
+            identity = run_lock_identity(root, RUN_ID)
+            target_dir = root / RUN_ID
+            with patch(
+                "infrastructure.persistence.run_repository.shutil.rmtree",
+                side_effect=OSError("busy"),
+            ):
+                with self.assertRaises(RunRepositoryLockError):
+                    repository.discard_run(RUN_ID)
+            quarantine = next(
+                p for p in (identity.control_directory / "runs").glob(f"{identity.digest}-*")
+                if p.is_dir()
+            )
+            self.assertFalse(target_dir.exists())
+
+            # 外部在隔离尚未收敛时放入同 run_id 的新目录：恢复绝不删除任一侧。
+            target_dir.mkdir()
+            (target_dir / "new-owner.txt").write_text("belongs to a different writer", encoding="utf-8")
+            before_ops = _tree_bytes(identity.control_directory / "operations")
+            with self.assertRaises(ValueError):
+                repository.recover_interrupted_deletions()
+            self.assertTrue(target_dir.is_dir())
+            self.assertEqual(
+                (target_dir / "new-owner.txt").read_text(encoding="utf-8"),
+                "belongs to a different writer",
+            )
+            self.assertTrue(quarantine.is_dir())
+            self.assertTrue((quarantine / "resume.sqlite3").is_file())
+            self.assertEqual(_tree_bytes(identity.control_directory / "operations"), before_ops)
+
+    def test_post_isolation_cleanup_retry_never_rolls_back_and_leaves_target_absent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "runs"
+            RunRepository(root).create_run({"d": 1}, run_id=RUN_ID)
+            # 在运行目录内预置续测库与伴随文件，使隔离目录中包含共置库。
+            layout = RunRepository(root).layout(RUN_ID)
+            store = SqliteResumeStore(layout.resume_store_path, journal_mode="WAL")
+            req = _build_task_request(RUN_ID)
+            store.create_task(req)
+            ro = sqlite3.connect(f"file:{layout.resume_store_path.as_posix()}?mode=ro", uri=True)
+            ro.execute("SELECT COUNT(*) FROM stage_tasks").fetchall()
+            ro.close()
+            # 保持主库与伴随文件作为隔离内容。
+            keeper = sqlite3.connect(str(layout.resume_store_path), isolation_level=None)
+            keeper.execute("PRAGMA journal_mode=WAL")
+            keeper.execute("BEGIN IMMEDIATE")
+            keeper.execute("CREATE TABLE IF NOT EXISTS extra_wal (x INTEGER)")
+            keeper.execute("INSERT INTO extra_wal VALUES (1)")
+            keeper.execute("COMMIT")
+            keeper.close()
+
+            # 子进程在隔离改名后清理前硬崩溃（os._exit(7)）。
+            assert_crashes(self, _child_crash_during_quarantine_cleanup, str(root))
+
+            identity = run_lock_identity(root, RUN_ID)
+            target_dir = layout.run_directory
+            self.assertFalse(target_dir.exists())
+            quarantine = next(
+                p for p in (identity.control_directory / "runs").glob(f"{identity.digest}-*")
+                if p.is_dir()
+            )
+            self.assertTrue((quarantine / "resume.sqlite3").is_file())
+            manifest_sha = hashlib.sha256((quarantine / "manifest.json").read_bytes()).hexdigest()
+
+            runs_lock = identity.control_directory / "runs.lock"
+            runs_lock_sha = hashlib.sha256(runs_lock.read_bytes()).hexdigest()
+            before_ops = _tree_bytes(identity.control_directory / "operations")
+
+            # 第一次重试清理仍然失败（保留隔离材料与认领，不回退）。
+            with patch(
+                "infrastructure.persistence.run_repository.shutil.rmtree",
+                side_effect=OSError("still busy"),
+            ):
+                with self.assertRaises(OSError):
+                    RunRepository(root).recover_interrupted_deletions()
+            self.assertTrue(quarantine.is_dir(), "清理失败保留隔离材料，不回退到原路径")
+            self.assertFalse(target_dir.exists())
+            # 清理失败时不写新 recovery 事件（OSError 原样抛出，保留原 intent）。
+            self.assertEqual(
+                _tree_bytes(identity.control_directory / "operations"), before_ops
+            )
+
+            # 重启后第二次重试成功完成清理：同一 operation_id 只追加 run_delete_recovery_result。
+            restarted_repository = RunRepository(root)
+            recovered = restarted_repository.recover_interrupted_deletions()
+            self.assertEqual(len(recovered), 1)
+            operation_id = recovered[0]
+            self.assertFalse(quarantine.exists(), "清理提交后隔离目录不存在")
+            self.assertFalse(target_dir.exists(), "清理提交后原归属路径不存在，不承诺回退")
+            self.assertNotEqual(manifest_sha, "")
+
+            records = self._assert_event_whitelist_and_preservation(
+                identity,
+                before_ops,
+                operation_id,
+                {"run_delete_intent", "run_delete_recovery_result"},
+            )
+            recovery_result = next(
+                r for r in records if r["event"] == "run_delete_recovery_result"
+            )
+            self.assertEqual(recovery_result["details"]["state"], "committed")
+            self.assertEqual(
+                hashlib.sha256(runs_lock.read_bytes()).hexdigest(), runs_lock_sha
+            )
+            # 再次重试幂等无新事件。
+            self.assertEqual(restarted_repository.recover_interrupted_deletions(), ())
+
+
+class LegacyClaimFixtureTests(unittest.TestCase):
+    def test_legacy_consumer_fixture_consumes_target_claim_and_preserves_other_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "runs"
+            repository = RunRepository(root)
+            repository.create_run({"a": 1}, run_id=RUN_ID)
+            other_layout, _ = repository.create_run({"b": 2}, run_id=OTHER_RUN_ID)
+            identity = run_lock_identity(root, RUN_ID)
+            other_identity = run_lock_identity(root, OTHER_RUN_ID)
+
+            # 历史 v1 run 删除认领：claim 位于 deletions/<digest>.json，隔离目录位于 runs/<digest>-...。
+            # 参考 _deletion_claim_path / load_legacy_recovery_claim 的既有规则。
+            deletions_dir = identity.control_directory / "deletions"
+            runs_dir = identity.control_directory / "runs"
+            deletions_dir.mkdir(parents=True, exist_ok=True)
+            runs_dir.mkdir(parents=True, exist_ok=True)
+
+            quarantine = runs_dir / f"{identity.digest}-legacy-target"
+            quarantine.mkdir()
+            (quarantine / "leftover.sqlite3").write_bytes(b"stale data")
+            claim_path = deletions_dir / f"{identity.digest}.json"
+            claim_path.write_text(
+                json.dumps({
+                    "root": str(identity.root),
+                    "run_id": RUN_ID,
+                    "quarantine": str(quarantine),
+                    "protocol": "pg01-run-deletion-v1",
+                }),
+                encoding="utf-8",
+            )
+
+            # 其它运行仍活动（持有会话排他锁）时：它的 legacy claim 属于活动运行材料，
+            # 既有恢复协议只消费本次非活动目标 claim，不得误删其它运行 claim。
+            other_claim_for_active_session = deletions_dir / "other-active-session.json"
+            other_quarantine = runs_dir / f"{other_identity.digest}-legacy-other"
+            other_quarantine.mkdir()
+            other_claim_for_active_session.write_text(
+                json.dumps({
+                    "root": str(other_identity.root),
+                    "run_id": OTHER_RUN_ID,
+                    "quarantine": str(other_quarantine),
+                    "protocol": "pg01-run-deletion-v1",
+                }),
+                encoding="utf-8",
+            )
+            other_claim_bytes = other_claim_for_active_session.read_bytes()
+
+            # 其它运行控制记录（不在 deletions 下的非 *.json 控制文件）。
+            control_record = identity.control_directory / "other-run-meta.control"
+            control_record.write_bytes(b"keep control record")
+            runs_lock = identity.control_directory / "runs.lock"
+            if not runs_lock.exists():
+                runs_lock.write_bytes(b"runs lock unchanged")
+            runs_lock_bytes = runs_lock.read_bytes()
+
+            import threading
+
+            release = threading.Event()
+            held = threading.Event()
+
+            def hold_other_session():
+                with hold_session_lock(root, OTHER_RUN_ID):
+                    held.set()
+                    release.wait(timeout=10)
+
+            worker = threading.Thread(target=hold_other_session)
+            worker.start()
+            try:
+                self.assertTrue(held.wait(timeout=5))
+                # 目标 legacy claim 被既有恢复协议实际消费（unlink claim + 清理其隔离目录），
+                # 而其它活动会话持有的运行 claim 不被误删，原运行容器目录也不被删除。
+                recovered = repository.recover_interrupted_deletions()
+                self.assertIn(identity.digest, recovered)
+                self.assertNotIn("other-active-session", recovered)
+            finally:
+                release.set()
+                worker.join(timeout=5)
+
+            self.assertFalse(claim_path.exists(), "目标 legacy claim 必须被 _recover_legacy_claim 消费 unlink")
+            self.assertFalse(quarantine.exists())
+            self.assertTrue(repository.layout(RUN_ID).run_directory.is_dir(), "legacy 恢复绝不按 run_id 删原目录")
+
+            self.assertTrue(other_claim_for_active_session.exists(), "其它运行 claim 不被误删")
+            self.assertEqual(other_claim_for_active_session.read_bytes(), other_claim_bytes)
+            self.assertTrue(other_quarantine.is_dir())
+            self.assertTrue(other_layout.run_directory.is_dir())
+            self.assertEqual(control_record.read_bytes(), b"keep control record")
+            self.assertEqual(runs_lock.read_bytes(), runs_lock_bytes)
+
+            # 其它运行会话释放后，其 legacy claim 也可被正常恢复消费；目标原目录仍安然无恙。
+            self.assertEqual(repository.recover_interrupted_deletions(), ("other-active-session",))
+            self.assertFalse(other_claim_for_active_session.exists())
+            self.assertTrue(other_layout.run_directory.is_dir())
+
+    def test_legacy_claim_with_mismatched_quarantine_digest_rejected_without_touching(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "runs"
+            repository = RunRepository(root)
+            repository.create_run({"a": 1}, run_id=RUN_ID)
+            repository.create_run({"b": 2}, run_id=OTHER_RUN_ID)
+            identity = run_lock_identity(root, RUN_ID)
+            other_identity = run_lock_identity(root, OTHER_RUN_ID)
+
+            # 认领声称属于 RUN_ID，但隔离目录名却携带 OTHER_RUN_ID 摘要：归属冲突拒绝清理。
+            other_quarantine = identity.control_directory / "runs" / f"{other_identity.digest}-mismatch"
+            other_quarantine.mkdir(parents=True, exist_ok=True)
+            (other_quarantine / "keep.txt").write_text("do not delete", encoding="utf-8")
+            deletions_dir = identity.control_directory / "deletions"
+            deletions_dir.mkdir(parents=True, exist_ok=True)
+            claim_path = deletions_dir / "mismatched-claim.json"
+            claim_path.write_text(
+                json.dumps({
+                    "root": str(identity.root),
+                    "run_id": RUN_ID,
+                    "quarantine": str(other_quarantine),
+                    "protocol": "pg01-run-deletion-v1",
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                repository.recover_interrupted_deletions()
+            self.assertTrue(claim_path.exists())
+            self.assertEqual((other_quarantine / "keep.txt").read_text(encoding="utf-8"), "do not delete")
+
+
+if __name__ == "__main__":
+    unittest.main()

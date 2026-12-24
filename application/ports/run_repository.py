@@ -9,9 +9,10 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol, runtime_checkable
 
 from domain.run.models import ArtifactRecord, FileReference, RunManifest, RunStatus
 
@@ -241,7 +242,7 @@ class RunRepositoryPort(Protocol):
     def discard_run(
         self, run_id: str, *, expected_manifest: RunManifest | None = None
     ) -> str:
-        """撤销整个运行目录，用于创建失败后的补偿清理。
+        """撤销整个运行目录，用于创建失败后的补偿清理与显式删除。
 
         只删除 ``run_id`` 对应的运行目录，不触碰其他运行、全局配置或兼容结果。
         ``expected_manifest`` 是调用方业务复核所用的实际基线；仓储在锁内重读并比较，
@@ -249,7 +250,24 @@ class RunRepositoryPort(Protocol):
         运行目录不存在时按幂等无操作处理；``run_id`` 不合法（例如包含路径穿越
         片段）或目标路径不是目录（普通文件、符号链接）时拒绝执行并抛出异常，
         避免误删运行根目录之外或非本仓储创建的内容。
+        存在活动测量会话（会话排他租约仍被持有）或运行状态为 ``running`` 时拒绝删除。
         """
+
+    def recover_interrupted_deletions(self) -> tuple[str, ...]:
+        """按既有认领/隔离协议续清未完成删除，返回本次推进的 ``operation_id``。"""
+
+    def hold_storage_lock(
+        self, run_id: str, *, operation: str = "storage", timeout: float | None = None
+    ) -> AbstractContextManager[Any]:
+        """取得既有短存储协调锁（``runs.lock`` 区域锁），用于管理写入协调。"""
+
+    def hold_session_guard(
+        self, run_id: str, *, timeout: float = 0.0, operation: str = "management"
+    ) -> AbstractContextManager[Any]:
+        """限时取得会话排他守卫；活动会话持有时拒绝进入而不等待其测量。"""
+
+    def is_session_active(self, run_id: str) -> bool:
+        """非阻塞探测会话排他锁是否被活动会话持有（只供管理/协调判断使用）。"""
 
     def publish_artifact(
         self,
@@ -293,6 +311,36 @@ class RunRepositoryPort(Protocol):
         """列出运行根目录下的运行标识。"""
 
 
+@runtime_checkable
+class SessionOwnershipPort(Protocol):
+    """会话排他所有权协调端口；由基础设施会话锁适配器实现。
+
+    锁顺序约束：先取得会话排他守卫，再在守卫内使用短存储锁；不得在持有短存储锁时
+    阻塞等待会话锁。只读发现/浏览/加载不得调用本端口。
+    """
+
+    def hold_session_guard(
+        self, run_id: str, *, timeout: float = 0.0, operation: str = "management"
+    ) -> AbstractContextManager[Any]:
+        """返回会话排他守卫上下文；已有活动会话持锁时在 ``timeout`` 内拒绝。"""
+        ...
+
+    def is_session_active(self, run_id: str) -> bool:
+        """非阻塞探测会话锁是否正被持有（不改变尝试或存档状态）。"""
+        ...
+
+
+@runtime_checkable
+class RunStorageLockPort(Protocol):
+    """运行短存储锁协调端口；与既有 ``runs.lock`` 区域锁同一协议。"""
+
+    def hold_storage_lock(
+        self, run_id: str, *, operation: str = "storage", timeout: float | None = None
+    ) -> AbstractContextManager[Any]:
+        """返回短存储锁上下文，用于管理写入的检查与提交协调。"""
+        ...
+
+
 __all__ = [
     "ManifestMutation",
     "RecursiveManifestMutationError",
@@ -303,4 +351,6 @@ __all__ = [
     "RunRepositoryError",
     "RunRepositoryLockError",
     "RunRepositoryPort",
+    "RunStorageLockPort",
+    "SessionOwnershipPort",
 ]

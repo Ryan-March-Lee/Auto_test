@@ -1725,13 +1725,13 @@ class ResumeLifecycleStateMachineTests(unittest.TestCase):
             (ResumeLifecycleState.MEASURING, ResumeEvent.INTERRUPT): ResumeLifecycleState.INTERRUPTED,
             (ResumeLifecycleState.MEASURING, ResumeEvent.PROTECTION_ABORT): ResumeLifecycleState.PROTECTION_BLOCKED,
             (ResumeLifecycleState.MEASURING, ResumeEvent.MEASUREMENT_COMPLETE): ResumeLifecycleState.MEASUREMENT_COMPLETE,
+            (ResumeLifecycleState.MEASURING, ResumeEvent.DELETE): ResumeLifecycleState.DELETED,
             (ResumeLifecycleState.STOPPED, ResumeEvent.CONTINUE): ResumeLifecycleState.MEASURING,
             (ResumeLifecycleState.INTERRUPTED, ResumeEvent.CONTINUE): ResumeLifecycleState.MEASURING,
             (ResumeLifecycleState.PROTECTION_BLOCKED, ResumeEvent.CONTINUE): ResumeLifecycleState.MEASURING,
             (ResumeLifecycleState.STOPPED, ResumeEvent.DELETE): ResumeLifecycleState.DELETED,
             (ResumeLifecycleState.INTERRUPTED, ResumeEvent.DELETE): ResumeLifecycleState.DELETED,
             (ResumeLifecycleState.PROTECTION_BLOCKED, ResumeEvent.DELETE): ResumeLifecycleState.DELETED,
-            (ResumeLifecycleState.MEASUREMENT_COMPLETE, ResumeEvent.DELETE): ResumeLifecycleState.DELETED,
         }
         actual = {
             (state, event): target
@@ -1842,16 +1842,26 @@ class ResumeLifecycleStateMachineTests(unittest.TestCase):
         )
         self.assertTrue(complete.allowed)
         self.assertEqual(complete.to_state, ResumeLifecycleState.MEASUREMENT_COMPLETE)
+        delete_facts = ResumeFacts(delete_delivery_eligible=True, delete_ownership_clear=True)
         for state in (
+            ResumeLifecycleState.MEASURING,
             ResumeLifecycleState.STOPPED,
             ResumeLifecycleState.INTERRUPTED,
             ResumeLifecycleState.PROTECTION_BLOCKED,
-            ResumeLifecycleState.MEASUREMENT_COMPLETE,
         ):
             with self.subTest(delete_from=state):
-                decision = evaluate_resume_transition(state, ResumeEvent.DELETE, ResumeFacts())
+                decision = evaluate_resume_transition(state, ResumeEvent.DELETE, delete_facts)
                 self.assertTrue(decision.allowed)
-                self.assertEqual(decision.to_state, ResumeLifecycleState.DELETED)
+                self.assertIs(decision.from_state, state)
+                self.assertIs(decision.to_state, ResumeLifecycleState.DELETED)
+        for facts in (ResumeFacts(), delete_facts):
+            with self.subTest(delete_from=ResumeLifecycleState.MEASUREMENT_COMPLETE, facts=facts):
+                decision = evaluate_resume_transition(
+                    ResumeLifecycleState.MEASUREMENT_COMPLETE, ResumeEvent.DELETE, facts
+                )
+                self.assertFalse(decision.allowed)
+                self.assertEqual(decision.reason_code, "invalid_transition")
+                self.assertIs(decision.to_state, ResumeLifecycleState.MEASUREMENT_COMPLETE)
 
     def test_illegal_and_guarded_lifecycle_transitions_are_rejected(self):
         identity = _identity()
@@ -1879,7 +1889,10 @@ class ResumeLifecycleStateMachineTests(unittest.TestCase):
             ("point_invalid", ResumeLifecycleState.MEASURING, ResumeEvent.COMMIT_POINT, ResumeFacts(point_valid=False)),
             ("point_identity_mismatch", ResumeLifecycleState.MEASURING, ResumeEvent.COMMIT_POINT, ResumeFacts(point_valid=True, point_identity=_point(_identity(stage=STAGE_AMPLIFIER)))),
             ("protection_active", ResumeLifecycleState.MEASURING, ResumeEvent.RESCAN, ResumeFacts(rescan_requested=True, protection_active=True)),
-            ("must_stop_before_delete", ResumeLifecycleState.MEASURING, ResumeEvent.DELETE, ResumeFacts()),
+            ("delete_delivery_not_eligible", ResumeLifecycleState.MEASURING, ResumeEvent.DELETE, ResumeFacts()),
+            ("delete_delivery_not_eligible", ResumeLifecycleState.STOPPED, ResumeEvent.DELETE, ResumeFacts(delete_ownership_clear=True)),
+            ("delete_ownership_not_clear", ResumeLifecycleState.INTERRUPTED, ResumeEvent.DELETE, ResumeFacts(delete_delivery_eligible=True)),
+            ("delete_ownership_not_clear", ResumeLifecycleState.PROTECTION_BLOCKED, ResumeEvent.DELETE, ResumeFacts(delete_delivery_eligible=True)),
         ]
         for expected_reason, state, event, facts in cases:
             with self.subTest(reason=expected_reason, state=state, event=event):
@@ -1908,8 +1921,6 @@ class ResumeLifecycleStateMachineTests(unittest.TestCase):
                     self.assertEqual(decision.to_state, state)
                     if event is ResumeEvent.CREATE:
                         self.assertEqual(decision.reason_code, "already_created")
-                    elif state is ResumeLifecycleState.MEASURING and event is ResumeEvent.DELETE:
-                        self.assertEqual(decision.reason_code, "must_stop_before_delete")
                     else:
                         self.assertEqual(decision.reason_code, "invalid_transition")
         for event in ResumeEvent:
@@ -1945,10 +1956,12 @@ class ResumeLifecycleStateMachineTests(unittest.TestCase):
                 "save_recovery",
                 "save_protection",
                 "update_display_name",
-                "delete_task",
+                "retire_unfinished_task",
             }
             <= store
         )
+        self.assertNotIn("delete_task", store)
+        self.assertNotIn("retire_unfinished_task", read_only)
         forbidded_read_only_actions = {
             "start",
             "start_measurement",
@@ -2288,40 +2301,158 @@ class ResumeDtoTests(unittest.TestCase):
             )
 
     def test_management_requests_and_restart_preserve_original_task(self):
-        identity = _identity()
-        replacement_identity = _identity(stage=STAGE_AMPLIFIER)
-        config = FrozenDocument(
-            stage_task_id=replacement_identity.stage_task_id,
-            kind=FrozenDocumentKind.CONFIG,
-            schema_version="1.0",
-            body=b"{}",
+        original = _identity(run_id="20261222T100000Z_a1b2c3d4", stage=STAGE_CABLE_LOSS)
+        replacement_identity = _identity(
+            run_id="20261222T110000Z_b2c3d4e5", stage=STAGE_CABLE_LOSS
         )
-        replacement = CreateResumeTaskRequest(
-            identity=replacement_identity,
-            grid=_grid(replacement_identity),
-            created_at=_T1,
-            frozen_documents=(config,),
-        )
+
+        def _request_for(candidate_identity: StageTaskIdentity) -> CreateResumeTaskRequest:
+            config = FrozenDocument(
+                stage_task_id=candidate_identity.stage_task_id,
+                kind=FrozenDocumentKind.CONFIG,
+                schema_version="1.0",
+                body=b"{}",
+            )
+            return CreateResumeTaskRequest(
+                identity=candidate_identity,
+                grid=_grid(candidate_identity),
+                created_at=_T1,
+                frozen_documents=(config,),
+            )
+
+        replacement = _request_for(replacement_identity)
         request = RestartResumeTaskRequest(
-            original_stage_task_id=identity.stage_task_id,
+            original_stage_task_id=original.stage_task_id,
             replacement=replacement,
         )
+        self.assertNotEqual(original.run_id, replacement.identity.run_id)
+        self.assertEqual(original.stage, replacement.identity.stage)
         self.assertNotEqual(request.original_stage_task_id, replacement.identity.stage_task_id)
         self.assertEqual(
-            RenameResumeTaskRequest(stage_task_id=identity.stage_task_id, new_name="新名称").new_name,
+            RenameResumeTaskRequest(stage_task_id=original.stage_task_id, new_name="新名称").new_name,
             "新名称",
         )
         self.assertEqual(
-            DeleteResumeTaskRequest(stage_task_id=identity.stage_task_id).stage_task_id,
-            identity.stage_task_id,
+            DeleteResumeTaskRequest(stage_task_id=original.stage_task_id).stage_task_id,
+            original.stage_task_id,
         )
+        # 原 stage_task_id 相等、同 run_id 同 stage、同 run_id 异 stage、新 run_id 异 stage 全部拒绝。
+        same_run_same_stage = _identity(
+            run_id=original.run_id, stage=STAGE_CABLE_LOSS
+        )
+        same_run_other_stage = _identity(
+            run_id=original.run_id, stage=STAGE_AMPLIFIER
+        )
+        new_run_other_stage = _identity(
+            run_id="20261222T120000Z_c3d4e5f6", stage=STAGE_AMPLIFIER
+        )
+        for bad_replacement in (
+            _request_for(same_run_same_stage),
+            _request_for(same_run_other_stage),
+            _request_for(new_run_other_stage),
+        ):
+            with self.subTest(bad_stage_task_id=bad_replacement.identity.stage_task_id):
+                with self.assertRaises(ResumeContractError):
+                    RestartResumeTaskRequest(
+                        original_stage_task_id=original.stage_task_id,
+                        replacement=bad_replacement,
+                    )
         with self.assertRaises(ResumeContractError):
             RestartResumeTaskRequest(
                 original_stage_task_id=replacement_identity.stage_task_id,
                 replacement=replacement,
             )
         with self.assertRaises(ResumeContractError):
-            RenameResumeTaskRequest(stage_task_id=identity.stage_task_id, new_name="  ")
+            RenameResumeTaskRequest(stage_task_id=original.stage_task_id, new_name="  ")
+
+    def test_delete_domain_matrix_two_state_domains_and_bool_flags(self):
+        delete_sources = {
+            state: RESUME_TRANSITIONS[state][ResumeEvent.DELETE]
+            for state in ResumeLifecycleState
+            if ResumeEvent.DELETE in RESUME_TRANSITIONS.get(state, {})
+        }
+        expected_delete_states = {
+            ResumeLifecycleState.MEASURING,
+            ResumeLifecycleState.STOPPED,
+            ResumeLifecycleState.INTERRUPTED,
+            ResumeLifecycleState.PROTECTION_BLOCKED,
+        }
+        self.assertEqual(set(delete_sources), expected_delete_states)
+        for target in delete_sources.values():
+            self.assertIs(target, ResumeLifecycleState.DELETED)
+
+        for state in sorted(expected_delete_states, key=lambda item: item.value):
+            with self.subTest(state=state):
+                default_denied = evaluate_resume_transition(
+                    state, ResumeEvent.DELETE, ResumeFacts()
+                )
+                self.assertFalse(default_denied.allowed)
+                self.assertEqual(default_denied.reason_code, "delete_delivery_not_eligible")
+                self.assertIs(default_denied.to_state, state)
+
+                ownership_denied = evaluate_resume_transition(
+                    state,
+                    ResumeEvent.DELETE,
+                    ResumeFacts(delete_delivery_eligible=True),
+                )
+                self.assertFalse(ownership_denied.allowed)
+                self.assertEqual(ownership_denied.reason_code, "delete_ownership_not_clear")
+
+                delivery_first = evaluate_resume_transition(
+                    state,
+                    ResumeEvent.DELETE,
+                    ResumeFacts(delete_ownership_clear=True),
+                )
+                self.assertEqual(
+                    delivery_first.reason_code, "delete_delivery_not_eligible"
+                )
+
+                allowed = evaluate_resume_transition(
+                    state,
+                    ResumeEvent.DELETE,
+                    ResumeFacts(
+                        delete_delivery_eligible=True, delete_ownership_clear=True
+                    ),
+                )
+                self.assertTrue(allowed.allowed)
+                self.assertIs(allowed.from_state, state)
+                self.assertIs(allowed.to_state, ResumeLifecycleState.DELETED)
+
+        both_true = ResumeFacts(
+            delete_delivery_eligible=True, delete_ownership_clear=True
+        )
+        for state in (ResumeLifecycleState.MEASUREMENT_COMPLETE, ResumeLifecycleState.DELETED):
+            for facts in (ResumeFacts(), both_true):
+                decision = evaluate_resume_transition(state, ResumeEvent.DELETE, facts)
+                self.assertFalse(decision.allowed)
+                self.assertEqual(decision.reason_code, "invalid_transition")
+
+        for bad_value in (1, 0, None, "true", "false"):
+            for field_name in ("delete_delivery_eligible", "delete_ownership_clear"):
+                with self.subTest(field=field_name, bad_value=bad_value):
+                    with self.assertRaises(ResumeContractError):
+                        ResumeFacts(**{field_name: bad_value})
+
+        # 领域与应用源码无 must_stop_before_delete 与先 STOP 后 DELETE 分支。
+        for package_dir in (ROOT / "domain", ROOT / "application"):
+            for source_path in package_dir.rglob("*.py"):
+                self.assertNotIn(
+                    "must_stop_before_delete",
+                    source_path.read_text(encoding="utf-8"),
+                    str(source_path),
+                )
+        management_source = (
+            ROOT / "application/resume/management_service.py"
+        ).read_text(encoding="utf-8")
+        management_tree = ast.parse(management_source)
+        for node in ast.walk(management_tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "delete_task":
+                attributes = [
+                    attr.attr
+                    for attr in ast.walk(node)
+                    if isinstance(attr, ast.Attribute)
+                ]
+                self.assertNotIn("STOP", attributes)
 
     def test_point_commit_result_and_delivery_request_validate(self):
         identity = _identity(stage=STAGE_AMPLIFIER)
@@ -3431,7 +3562,8 @@ class FailClosedMissingTargetStageTests(unittest.TestCase):
                 ),
                 ResumeLifecycleState.MEASUREMENT_COMPLETE,
             ),
-            (ResumeLifecycleState.STOPPED, ResumeEvent.DELETE, ResumeFacts(), ResumeLifecycleState.DELETED),
+            (ResumeLifecycleState.STOPPED, ResumeEvent.DELETE, ResumeFacts(delete_delivery_eligible=True, delete_ownership_clear=True), ResumeLifecycleState.DELETED),
+            (ResumeLifecycleState.MEASURING, ResumeEvent.DELETE, ResumeFacts(delete_delivery_eligible=True, delete_ownership_clear=True), ResumeLifecycleState.DELETED),
         ]
         for state, event, facts, expected_state in cases:
             with self.subTest(state=state, event=event):

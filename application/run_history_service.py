@@ -55,7 +55,7 @@ from application.ports.gui_data_service import (
     RunLocationPort,
 )
 from application.ports.result_artifacts import ArtifactGenerationError
-from application.ports.run_repository import RunRepositoryError
+from application.ports.run_repository import RunRepositoryError, SessionOwnershipPort
 from application.ports.stage_result_repository import measurement_stage_for_type
 from domain.run.models import ArtifactKind, RunStatus
 
@@ -85,6 +85,7 @@ class RunHistoryService:
         locations: RunLocationPort | None = None,
         deletions: RunDeletionPort | None = None,
         results: ResultQueryPort | None = None,
+        session_ownership: SessionOwnershipPort | None = None,
     ) -> None:
         if not callable(getattr(statuses, "list_run_summaries", None)):
             raise TypeError("历史运行服务需要状态端口提供 list_run_summaries()")
@@ -98,6 +99,10 @@ class RunHistoryService:
             getattr(deletions, "delete_run", None)
         ):
             raise TypeError("历史运行服务的删除入口必须提供 delete_run(run_id)")
+        if session_ownership is not None and not callable(
+            getattr(session_ownership, "is_session_active", None)
+        ):
+            raise TypeError("历史运行服务的会话所有权端口必须提供 is_session_active()")
         if results is not None and (
             not callable(getattr(results, "list_results", None))
             or not callable(getattr(results, "load", None))
@@ -110,6 +115,7 @@ class RunHistoryService:
         self.locations = locations
         self.deletions = deletions
         self.results = results
+        self.session_ownership = session_ownership
 
     # -- 查询 ---------------------------------------------------------------
 
@@ -204,6 +210,19 @@ class RunHistoryService:
                     RunDeletionFailure(run_id, "运行正在进行中，不能删除")
                 )
                 continue
+            if self.session_ownership is not None:
+                try:
+                    active_session = self.session_ownership.is_session_active(run_id)
+                except (OSError, ValueError, RunRepositoryError) as error:
+                    failures.append(
+                        RunDeletionFailure(run_id, f"无法确认会话所有权，拒绝删除: {error}")
+                    )
+                    continue
+                if active_session:
+                    failures.append(
+                        RunDeletionFailure(run_id, "运行存在活动测量会话，不能删除")
+                    )
+                    continue
             try:
                 self.deletions.delete_run(run_id)
             except (OSError, ValueError, RunRepositoryError) as error:

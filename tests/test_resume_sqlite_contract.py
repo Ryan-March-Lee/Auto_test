@@ -707,5 +707,267 @@ class ResumeSchemaContractTests(unittest.TestCase):
             )
 
 
+class ResumeSchemaV2TombstoneContractTests(unittest.TestCase):
+    """S1.4a ①② ``schema "2"`` 与 ``retired_stage_task_ids`` 墓碑表唯一冻结定义。"""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.path = Path(self._directory.name) / "resume.sqlite3"
+        self.connection = _open(self.path)
+        self.addCleanup(self._directory.cleanup)
+        self.addCleanup(self.connection.close)
+
+    def _tombstone_values(self, stage="cable_loss", run_id=RUN_ID, **overrides):
+        values = {
+            "stage_task_id": f"{run_id}:{stage}",
+            "run_id": run_id,
+            "stage": stage,
+            "original_created_at": CREATED_AT,
+            "retired_at": "2026-12-24T00:00:00Z",
+            "delete_operation_id": "a" * 32,
+            "reason_code": "unfinished_stage_retired",
+            "audit_digest": hashlib.sha256(b"audit").hexdigest(),
+        }
+        values.update(overrides)
+        return values
+
+    def _insert_tombstone(self, **overrides):
+        values = self._tombstone_values(**overrides)
+        self.connection.execute(
+            """
+            INSERT INTO retired_stage_task_ids (
+                stage_task_id, run_id, stage, original_created_at,
+                retired_at, delete_operation_id, reason_code, audit_digest
+            ) VALUES (
+                :stage_task_id, :run_id, :stage, :original_created_at,
+                :retired_at, :delete_operation_id, :reason_code, :audit_digest
+            )
+            """,
+            values,
+        )
+        return values
+
+    def test_v2_metadata_eight_columns_unique_and_no_foreign_keys(self):
+        self.assertEqual(resume_schema.RESUME_SCHEMA_VERSION, "2")
+        self.assertEqual(len(TASK_SCOPED_TABLES), 12)
+        self.assertNotIn("retired_stage_task_ids", TASK_SCOPED_TABLES)
+        self.assertEqual(
+            resume_schema.expected_table_names(),
+            ("resume_meta", *TASK_SCOPED_TABLES, "retired_stage_task_ids"),
+        )
+        self.assertEqual(
+            resume_schema.detect_schema_version(self.connection), "2"
+        )
+        rows = self.connection.execute(
+            "PRAGMA table_info(retired_stage_task_ids)"
+        ).fetchall()
+        self.assertEqual(
+            [row["name"] for row in rows],
+            [
+                "stage_task_id",
+                "run_id",
+                "stage",
+                "original_created_at",
+                "retired_at",
+                "delete_operation_id",
+                "reason_code",
+                "audit_digest",
+            ],
+        )
+        for row in rows:
+            self.assertEqual(row["type"], "TEXT")
+            self.assertEqual(row["notnull"], 1)
+            if row["name"] == "stage_task_id":
+                self.assertEqual(row["pk"], 1)
+            else:
+                self.assertEqual(row["pk"], 0)
+
+        fks = self.connection.execute(
+            "PRAGMA foreign_key_list(retired_stage_task_ids)"
+        ).fetchall()
+        self.assertEqual(len(fks), 0)
+        ddl = self.connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='retired_stage_task_ids'"
+        ).fetchone()[0]
+        self.assertNotIn("REFERENCES", ddl.upper())
+        self.assertNotIn("FOREIGN KEY", ddl.upper())
+
+        unique_indexes = [
+            row
+            for row in self.connection.execute(
+                "PRAGMA index_list(retired_stage_task_ids)"
+            ).fetchall()
+            if int(row[2]) == 1
+        ]
+        unique_cols = [
+            tuple(
+                info[2]
+                for info in self.connection.execute(
+                    f"PRAGMA index_info({idx[1]})"
+                ).fetchall()
+            )
+            for idx in unique_indexes
+        ]
+        self.assertIn(("run_id", "stage"), unique_cols)
+
+    def test_tombstone_survives_stage_row_delete_under_foreign_keys(self):
+        _insert_stage(self.connection, "cable_loss")
+        _insert_stage(self.connection, "driver_mapping")
+        self.connection.commit()
+        self.connection.execute("PRAGMA foreign_keys = ON")
+        tomb = self._insert_tombstone()
+        self.connection.commit()
+        self.connection.execute(
+            "DELETE FROM stage_tasks WHERE stage_task_id = ?",
+            (tomb["stage_task_id"],),
+        )
+        self.connection.commit()
+        self.assertIsNone(
+            self.connection.execute(
+                "SELECT 1 FROM stage_tasks WHERE stage_task_id = ?",
+                (tomb["stage_task_id"],),
+            ).fetchone()
+        )
+        kept = self.connection.execute(
+            "SELECT * FROM retired_stage_task_ids WHERE stage_task_id = ?",
+            (tomb["stage_task_id"],),
+        ).fetchone()
+        self.assertEqual(dict(kept), tomb)
+        # 兄弟阶段行不受影响
+        self.assertIsNotNone(
+            self.connection.execute(
+                "SELECT 1 FROM stage_tasks WHERE stage_task_id = ?",
+                (f"{RUN_ID}:driver_mapping",),
+            ).fetchone()
+        )
+
+    def test_tombstone_check_and_unique_constraints(self):
+        self.connection.execute("PRAGMA foreign_keys = ON")
+        # 合法基线
+        self._insert_tombstone()
+        self.connection.commit()
+
+        # 主键与 UNIQUE(run_id, stage)（同 run+stage 不能二次写入）
+        with self.assertRaises(sqlite3.IntegrityError):
+            self._insert_tombstone()
+        self.connection.rollback()
+
+        invalid_cases = (
+            {"run_id": "20261223T030405Z_different1"},  # stage_task_id 与 run_id:stage 不符
+            {"stage": "legacy_stage"},
+            {"stage_task_id": f"{RUN_ID}:amplifier"},  # 与 stage 字段不一致
+            {"original_created_at": "2026-12-23"},
+            {"original_created_at": "2026-12-23T01:02:03"},
+            {"original_created_at": "2026-12-23T01:02:03+08:00"},
+            {"retired_at": "2026-12-24T00:00:00.000Z"},
+            {"retired_at": "not-a-time"},
+            {"reason_code": ""},
+            {"reason_code": "   "},
+            {"audit_digest": "a" * 63},
+            {"audit_digest": "A" * 64},  # 大写 hex 不允许
+            {"audit_digest": "g" * 64},
+            {"stage_task_id": None},
+            {"original_created_at": None},
+            {"reason_code": None},
+            {"audit_digest": None},
+        )
+        for overrides in invalid_cases:
+            with self.subTest(overrides=overrides):
+                values = self._tombstone_values()
+                values["stage"] = "amplifier"
+                values["run_id"] = SECOND_RUN_ID
+                values["stage_task_id"] = f"{SECOND_RUN_ID}:amplifier"
+                values.update(overrides)
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.connection.execute(
+                        """
+                        INSERT INTO retired_stage_task_ids (
+                            stage_task_id, run_id, stage, original_created_at,
+                            retired_at, delete_operation_id, reason_code, audit_digest
+                        ) VALUES (
+                            :stage_task_id, :run_id, :stage, :original_created_at,
+                            :retired_at, :delete_operation_id, :reason_code, :audit_digest
+                        )
+                        """,
+                        values,
+                    )
+                self.connection.rollback()
+
+        # 合法第二行仍可插入（前面失败回滚未留下半行）
+        self._insert_tombstone(stage="amplifier", run_id=SECOND_RUN_ID)
+        self.connection.commit()
+        count = self.connection.execute(
+            "SELECT COUNT(*) FROM retired_stage_task_ids"
+        ).fetchone()[0]
+        self.assertEqual(count, 2)
+
+    def test_create_and_read_gate_version_rules_without_side_effects(self):
+        # 当前版本库 create_resume_schema 幂等不改版本、不重复建行
+        resume_schema.create_resume_schema(self.connection)
+        self.assertEqual(
+            self.connection.execute("SELECT COUNT(*) FROM resume_meta").fetchone()[0],
+            1,
+        )
+
+        # 构造显式 v1 库（12 基础表 + resume_meta.schema_version='1'，无墓碑表）
+        v1_path = Path(self._directory.name) / "v1.sqlite3"
+        v1_conn = sqlite3.connect(str(v1_path))
+        try:
+            for statement in resume_schema.SCHEMA_STATEMENTS:
+                sql = str(statement)
+                if resume_schema.RETIRED_STAGE_TASKS_TABLE in sql and sql.lstrip().upper().startswith("CREATE TABLE"):
+                    continue
+                v1_conn.execute(sql)
+            v1_conn.execute(
+                "INSERT INTO resume_meta (key, value) VALUES ('schema_version', '1')"
+            )
+            v1_conn.commit()
+            # 只读兼容门禁放行 v1；严格写门禁拒绝 v1
+            resume_schema.ensure_read_compatible_resume_schema(v1_conn)
+            with self.assertRaises(resume_schema.ResumeSchemaError) as caught:
+                resume_schema.ensure_resume_schema(v1_conn)
+            self.assertEqual(caught.exception.reason_code, "version_unsupported")
+            with self.assertRaises(resume_schema.ResumeSchemaError) as caught_create:
+                resume_schema.create_resume_schema(v1_conn)
+            self.assertEqual(
+                caught_create.exception.reason_code, "version_unsupported"
+            )
+            v1_conn.rollback()
+            self.assertEqual(
+                resume_schema.detect_schema_version(v1_conn), "1"
+            )
+            tables = {
+                row[0]
+                for row in v1_conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            self.assertNotIn("retired_stage_task_ids", tables)
+
+            # 未知高版本只读门禁拒绝
+            v1_conn.execute(
+                "UPDATE resume_meta SET value='99' WHERE key='schema_version'"
+            )
+            v1_conn.commit()
+            with self.assertRaises(resume_schema.ResumeSchemaError) as caught_99:
+                resume_schema.ensure_read_compatible_resume_schema(v1_conn)
+            self.assertEqual(caught_99.exception.reason_code, "version_unsupported")
+            v1_conn.rollback()
+
+            # 版本空白只读门禁报 schema_version_missing
+            v1_conn.execute(
+                "UPDATE resume_meta SET value='   ' WHERE key='schema_version'"
+            )
+            v1_conn.commit()
+            with self.assertRaises(resume_schema.ResumeSchemaError) as caught_blank:
+                resume_schema.ensure_read_compatible_resume_schema(v1_conn)
+            self.assertEqual(
+                caught_blank.exception.reason_code, "schema_version_missing"
+            )
+            v1_conn.rollback()
+        finally:
+            v1_conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

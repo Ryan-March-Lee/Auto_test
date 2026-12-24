@@ -10,7 +10,9 @@ FileRunHistoryRepository` 承担；本模块单独提供删除能力，避免查
 - 目录存在且 manifest 可解析时再次确认运行不是 ``running``，缩小“页面选中后运行
   才启动”的竞态窗口；
 - 实际删除委托 :meth:`RunRepositoryPort.discard_run`，不触碰其它运行、全局配置或
-  兼容结果；目录已不存在时按幂等无操作处理。
+  兼容结果；目录已不存在时按幂等无操作处理；
+- 本适配器保持薄校验职责，不自行实现第二套删除协议：会话排他锁、认领隔离与扩展
+  清单（含续测 SQLite 库与 WAL/SHM/journal 伴随文件）统一由 ``discard_run`` 在锁内执行。
 """
 
 from __future__ import annotations

@@ -356,6 +356,8 @@ class RenameResumeTaskRequest:
 
 @dataclass(frozen=True)
 class DeleteResumeTaskRequest:
+    """删除单个未完成阶段任务请求；仅含目标 ``stage_task_id``，取消时不构造写入。"""
+
     stage_task_id: str
 
     def __post_init__(self) -> None:
@@ -364,16 +366,21 @@ class DeleteResumeTaskRequest:
 
 @dataclass(frozen=True)
 class RestartResumeTaskRequest:
-    """重新开始：为原任务创建替换任务，原阶段任务身份与存档保持不变。"""
+    """重新开始：在全新 ``run_id`` 容器为同 ``stage`` 建独立新任务，原任务不变。"""
 
     original_stage_task_id: str
     replacement: CreateResumeTaskRequest
 
     def __post_init__(self) -> None:
-        parse_stage_task_id(self.original_stage_task_id)
+        original_run_id, original_stage = parse_stage_task_id(self.original_stage_task_id)
         if not isinstance(self.replacement, CreateResumeTaskRequest):
             raise ResumeContractError("replacement 必须是 CreateResumeTaskRequest")
-        if self.replacement.identity.stage_task_id == self.original_stage_task_id:
+        replacement_identity = self.replacement.identity
+        if replacement_identity.stage != original_stage:
+            raise ResumeContractError("重新开始必须保持原阶段 stage 不变")
+        if replacement_identity.run_id == original_run_id:
+            raise ResumeContractError("重新开始必须创建新的 run_id 容器，不能复用原 run_id")
+        if replacement_identity.stage_task_id == self.original_stage_task_id:
             raise ResumeContractError("重新开始必须创建新的阶段任务，不能复用原身份")
 
 

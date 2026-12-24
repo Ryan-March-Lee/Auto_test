@@ -391,23 +391,46 @@ class RunCoordinator:
 
     def _acquire_region(self, handle, offset: int, deadline: float) -> bool:
         while True:
-            handle.seek(offset)
-            try:
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            if acquire_byte_nonblocking(handle, offset):
                 return True
-            except OSError as error:
-                if getattr(error, "errno", None) not in _BUSY_ERRNOS:
-                    raise
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                time.sleep(min(self.poll_interval, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(self.poll_interval, remaining))
+
+
+def acquire_byte_nonblocking(handle, offset: int) -> bool:
+    """在文件对象 ``handle`` 的 ``offset`` 处非阻塞尝试锁定 1 字节。
+
+    成功返回 ``True``；被其它句柄/进程占用时返回 ``False``；其它 ``OSError`` 原样上抛。
+    与 :class:`RunCoordinator` 共用同一 ``msvcrt`` 区域锁原语，避免维护第二套字节锁实现。
+    """
+    if msvcrt is None:  # pragma: no cover - 当前部署只承诺 Windows。
+        raise OSError("当前平台不支持 msvcrt 字节区域锁")
+    handle.seek(offset)
+    try:
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        return True
+    except OSError as error:
+        if getattr(error, "errno", None) in _BUSY_ERRNOS:
+            return False
+        raise
+
+
+def release_byte_lock(handle, offset: int) -> None:
+    """释放 ``acquire_byte_nonblocking`` 取得的同一 1 字节区域锁。"""
+    if msvcrt is None:  # pragma: no cover - 当前部署只承诺 Windows。
+        return
+    handle.seek(offset)
+    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 __all__ = [
     "RunCoordinator",
     "RunLockIdentity",
+    "acquire_byte_nonblocking",
     "active_process_lock_count",
     "manifest_summary",
+    "release_byte_lock",
     "run_lock_identity",
 ]

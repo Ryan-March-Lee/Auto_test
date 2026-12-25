@@ -97,6 +97,15 @@ def _require_result_saver(
     raise TypeError("result_repository 必须提供 save(result) 方法或本身可调用")
 
 
+def _require_checkpoint(checkpoint: Any) -> Any:
+    """Validate optional per-point checkpoint injection (S2.1)."""
+    if checkpoint is None:
+        return None
+    if not callable(getattr(checkpoint, "commit_point", None)):
+        raise TypeError("checkpoint must provide commit_point(...)")
+    return checkpoint
+
+
 def _loss_table(loss_data: Any) -> CableLossTable:
     """把线损输入文档（``{"cable_losses": {频率键: {...}}}``）解析为值对象表。
 
@@ -139,6 +148,10 @@ class _Service:
 
     ``config`` 由各服务按自己的输入契约解释：线损/驱动映射仍是历史映射，主功放
     使用正式输入模型 :class:`AmplifierMeasurementInputs`（技术债步骤 8）。
+
+    ``checkpoint`` (S2.1) is an optional per-point commit adapter injection
+    (``None`` by default, keeping legacy construction unchanged). Cleanup never
+    waits on checkpoint storage or database locks.
     """
 
     measurement_type = "measurement"
@@ -151,7 +164,8 @@ class _Service:
                  sleep_fn: Callable[[float], None] | None = None,
                  settle_delay_s: float,
                  owns_measurement_port: bool = True,
-                 cleanup_events: CleanupEventPort | None = None):
+                 cleanup_events: CleanupEventPort | None = None,
+                 checkpoint: Any | None = None):
         if not isinstance(run_id, str) or not run_id.strip():
             raise ValueError("测量服务必须提供有效运行 ID")
         if isinstance(settle_delay_s, bool) or not isinstance(settle_delay_s, (int, float)):
@@ -176,6 +190,7 @@ class _Service:
             instrument=self.inst_ctrl, safety_cleanup=safety_cleanup
         )
         self.event_sink = _require_event_sink(event_sink)
+        self.checkpoint = _require_checkpoint(checkpoint)
         self.cleanup_events = cleanup_events
         # 一次阶段执行的最终清理与取消/失败终态共享身份；正常完成只保留清理事件。
         # 线损路径 2 等待期间继续复用同一服务，因此身份不能按每次 run() 调用重新生成。
@@ -227,8 +242,50 @@ class _Service:
             return result
         return self._save_result(result)
 
+    def _commit_checkpoint(
+        self,
+        point: Any,
+        *,
+        markers: Any,
+        scan_round: Any,
+        cancelled: bool = False,
+        **kwargs: Any,
+    ) -> Any | None:
+        """Delegate one point to the optional checkpoint adapter.
+
+        Returns None when no checkpoint adapter is injected. Passes ``cancelled``
+        when the service cancellation token is already cancelled so cancelled
+        points never commit; progress and realtime events remain the adapter's
+        store-committed facts only.
+        """
+        if self.checkpoint is None:
+            return None
+        token_cancelled = bool(
+            getattr(self.cancellation_token, "is_cancelled", False)
+        )
+        return self.checkpoint.commit_point(
+            point,
+            markers=markers,
+            scan_round=scan_round,
+            cancelled=cancelled or token_cancelled,
+            **kwargs,
+        )
+
+    def request_safety_shutdown(self, failure: Any | None = None) -> None:
+        """Request stop on the cancellation token without touching checkpoint DB."""
+        reason = "checkpoint_storage_failure"
+        if failure is not None and getattr(failure, "error", None) is not None:
+            reason = f"{reason}: {type(failure.error).__name__}"
+        request_stop = getattr(self.cancellation_token, "request_stop", None)
+        if callable(request_stop):
+            request_stop(reason=reason)
+
     def _cleanup(self, power_cleanup: Callable[[], None] | None = None) -> CleanupRecord:
-        """执行安全清理并保存结构化记录；失败记录同样保留在服务上。"""
+        """执行安全清理并保存结构化记录；失败记录同样保留在服务上。
+
+        Never reads checkpoint state, acquires adapter commit locks, or waits on
+        checkpoint database transactions; safety cleanup stays on its own path.
+        """
         self.last_cleanup_record = None
         self.last_cleanup_error = None
         try:

@@ -456,5 +456,79 @@ class CableLossServiceCleanupRecordTests(unittest.TestCase):
         self.assertEqual(cleanup.calls[0][1], True)
 
 
+class CableLossServiceS22CompatibilityTests(unittest.TestCase):
+    """S2.2 兼容边界：缺省不启用续测、S2.1 通用 checkpoint 注入语义不被改写。"""
+
+    def _make_service(self, instrument, **kwargs):
+        return CableLossService(
+            {"test_frequencies": [1.0, 2.0], "driver_enabled": False},
+            instrument,
+            run_id="run-cable-s22",
+            safety_cleanup=safety_cleanup_for(instrument),
+            sleep_fn=lambda seconds: None,
+            **kwargs,
+        )
+
+    def test_default_service_keeps_legacy_behavior_and_local_only_point_helper(self):
+        instrument = _Instrument()
+        service = self._make_service(instrument)
+        self.assertFalse(service.resume_enabled)
+        self.assertIsNone(service.stage_task_id)
+
+        # 未注入 checkpoint 时 commit_path_point 只更新内存视图，不写库、返回 None。
+        self.assertIsNone(service.commit_path_point("path1", 1.0, 3.0))
+        self.assertEqual(service.path1_losses, {1.0: 3.0})
+
+        # 越界读数即使直接调辅助入口也拒绝且不污染内存。
+        for bad in (-1.5, 80.5, float("nan"), float("inf")):
+            with self.assertRaises(MeasurementError):
+                service.commit_path_point("path1", 2.0, bad)
+        self.assertEqual(service.path1_losses, {1.0: 3.0})
+
+    def test_s21_plain_checkpoint_injection_keeps_legacy_service_run(self):
+        class _StubCheckpoint:
+            def __init__(self):
+                self.calls = []
+
+            def commit_point(self, *args, **kwargs):
+                self.calls.append((args, kwargs))
+                return None
+
+        stub = _StubCheckpoint()
+        instrument = _Instrument()
+        service = self._make_service(instrument, checkpoint=stub)
+        self.assertIs(service.checkpoint, stub)
+        self.assertFalse(service.resume_enabled, "仅注入 S2.1 适配器不应隐式改写服务 run() 语义")
+
+        result = service.run()
+        self.assertIn("cable_losses", result)
+        self.assertEqual(instrument.measured, 4)
+        self.assertEqual(stub.calls, [], "旧 run() 不自动向通用桩 checkpoint 发点")
+
+    def test_stage_and_grid_identity_mismatches_fail_before_any_instrument_action(self):
+        from domain.resume.models import PlannedMeasurementGrid, build_stage_task_id
+
+        instrument = _Instrument()
+        wrong_stage_sid = build_stage_task_id("run-cable-s22", "driver_mapping")
+        with self.assertRaises(ValueError):
+            self._make_service(instrument, stage_task_id=wrong_stage_sid)
+
+        other_run_sid = build_stage_task_id("another-run", "cable_loss")
+        with self.assertRaises(ValueError):
+            self._make_service(instrument, stage_task_id=other_run_sid)
+
+        sid = build_stage_task_id("run-cable-s22", "cable_loss")
+        mismatched_grid = PlannedMeasurementGrid(
+            stage_task_id=sid,
+            stage="cable_loss",
+            frequencies=(9.0, 10.0),
+            paths=("path1", "path2"),
+        )
+        with self.assertRaises(ValueError):
+            self._make_service(instrument, stage_task_id=sid, grid=mismatched_grid)
+
+        self.assertEqual(instrument.measured, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

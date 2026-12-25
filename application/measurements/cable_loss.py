@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
+from application.errors import MeasurementError
 from application.ports.cancellation import CancellationMode, CancellationToken, MeasurementCancelled
 from application.archival_service import ArchivalOutcome, archive_completed_stage
 from application.dto import (
@@ -66,6 +67,10 @@ class CableLossUseCase:
         request: CableLossMeasurementRequest,
         *,
         sleep_fn: Callable[[float], None] | None = None,
+        checkpoint: Any | None = None,
+        resume_store: Any | None = None,
+        stage_task_id: str | None = None,
+        grid: Any | None = None,
     ) -> None:
         self.request = request
         if request.measurement_port is None:
@@ -115,6 +120,10 @@ class CableLossUseCase:
             settle_delay_s=settle_delay_s,
             owns_measurement_port=self.owns_measurement_port,
             cleanup_events=request.cleanup_events,
+            checkpoint=checkpoint,
+            resume_store=resume_store,
+            stage_task_id=stage_task_id,
+            grid=grid,
         )
         self._waiting_for_path2 = False
         self._started = False
@@ -155,15 +164,53 @@ class CableLossUseCase:
     def measure_path_loss(self, frequency: float) -> float:
         return self._service.measure_path_loss(frequency)
 
-    def measure_all_frequencies(self) -> MeasurementResult:
+    def resume_state(self) -> Any:
+        """只读返回当前线损存档恢复视图（不触发仪器或写库）。"""
+        return self._service.resume_state()
+
+    def confirm_wiring(self, confirmed_path: str | int) -> None:
+        """在当前尝试内显式确认接线对应路径（属于尝试状态，跨重启不继承）。"""
+        self._service.confirm_wiring(confirmed_path)
+
+    def measure_all_frequencies(
+        self,
+        *,
+        path2_confirmed: bool | None = None,
+        confirmed_path: str | int | None = None,
+    ) -> MeasurementResult:
+        """首轮测路径 1 后等待路径 2 确认；续测部分路径 1 存档须先确认路径 1 接线。"""
         if self._terminal:
             raise RuntimeError("线损测量已经结束，不能重复执行")
         if self._started:
             raise RuntimeError("线损测量已经开始，不能重复开始")
+        run_path2: bool | None = False
+        run_confirmed: str | int | None = None
+        if self._service.resume_enabled:
+            state = self._service.resume_state()
+            if (
+                confirmed_path is None
+                and state.pending_path == "path1"
+                and (
+                    state.committed_valid_points > 0
+                    or state.completed_path_frequencies
+                )
+                and state.attempt_confirmed_path != "path1"
+            ):
+                raise MeasurementError("当前待测路径 1 接线尚未确认，拒绝自动开测")
+            if path2_confirmed is not None:
+                run_path2 = path2_confirmed
+            # 接线确认与存档状态预检必须在 stage_recorder.start 和任何仪器动作之前：
+            # 预检失败时阶段保持未开始且用例非终态，操作者确认正确接线后可重新发起。
+            self._service.preflight_resume(
+                path2_confirmed=run_path2, confirmed_path=confirmed_path
+            )
+            run_confirmed = confirmed_path
         self._started = True
         try:
             self._begin_stage()
-            payload = self._service.run(path2_confirmed=False)
+            payload = self._service.run(
+                path2_confirmed=run_path2, confirmed_path=run_confirmed
+            )
             self._waiting_for_path2 = payload.get("status") == "waiting"
             result = CableLossMeasurementResult.from_service_payload(
                 payload,
@@ -172,6 +219,13 @@ class CableLossUseCase:
             self.last_result = result
             if self._waiting_for_path2 and self._step_pause_callback:
                 self._step_pause_callback("请连接路径2")
+            if self._service.resume_enabled and not self._waiting_for_path2:
+                if not self._service.is_formal_result_complete():
+                    raise MeasurementError("线损双路径未完成，拒绝生成或保存正式结果")
+                result = self._save(result)
+                self.last_result = result
+                self._completed = True
+                self._terminal = True
             return result
         except MeasurementCancelled as error:
             self._finish_cancelled(error)
@@ -198,13 +252,32 @@ class CableLossUseCase:
             if not self._waiting_for_path2:
                 self._started = False
 
-    def continue_to_step2(self) -> MeasurementResult:
+    def continue_to_step2(
+        self, *, confirmed_path: str | int | None = None
+    ) -> MeasurementResult:
         if self._terminal:
             raise RuntimeError("线损测量已经结束，不能继续")
         if not self._waiting_for_path2:
-            raise RuntimeError("线损测量当前不在等待路径2确认状态")
+            reopened_path2 = self._service.resume_enabled and (
+                self._service.resume_state().pending_path == "path2"
+            )
+            if not reopened_path2:
+                raise RuntimeError("线损测量当前不在等待路径2确认状态")
+        if self._service.resume_enabled:
+            self._service.preflight_resume(
+                path2_confirmed=True, confirmed_path=confirmed_path
+            )
         try:
-            payload = self._service.run(path2_confirmed=True)
+            if self._service.resume_enabled and not self._stage_open:
+                self._begin_stage()
+            payload = self._service.run(
+                path2_confirmed=True, confirmed_path=confirmed_path
+            )
+            if self._service.resume_enabled and (
+                payload.get("status") == "waiting"
+                or not self._service.is_formal_result_complete()
+            ):
+                raise MeasurementError("线损双路径未完成，拒绝生成或保存正式结果")
             result = CableLossMeasurementResult.from_service_payload(
                 payload,
                 run_id=self.run_id,

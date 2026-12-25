@@ -576,5 +576,91 @@ class CableLossUseCaseTests(unittest.TestCase):
             use_case.continue_to_step2()
 
 
+class CableLossUseCaseS22ResumeInjectionTests(unittest.TestCase):
+    """S2.2 用例续测依赖注入校验与两阶段接线确认闭环。"""
+
+    def test_invalid_checkpoint_dependency_still_fails_at_construction(self):
+        instrument = _Instrument()
+        with self.assertRaises(TypeError):
+            CableLossUseCase(
+                _request(instrument),
+                sleep_fn=lambda _: None,
+                checkpoint=object(),
+            )
+        self.assertEqual(instrument.measured, 0)
+
+    def test_injected_resume_dependencies_keep_stage_save_once_and_expose_state(self):
+        import tempfile
+
+        from application.dto.resume import CreateResumeTaskRequest, FrozenDocument, FrozenDocumentKind
+        from application.resume.checkpoint import PointCommitAdapter
+        from domain.resume.models import PlannedMeasurementGrid, StageTaskIdentity, build_stage_task_id, parse_stage_task_id
+        from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SqliteResumeStore.for_production(Path(tmp) / "resume.sqlite3")
+            run_id = "run-cable"
+            sid = build_stage_task_id(run_id, "cable_loss")
+            _r, stage = parse_stage_task_id(sid)
+            self.assertEqual(stage, "cable_loss")
+            grid = PlannedMeasurementGrid(
+                stage_task_id=sid,
+                stage="cable_loss",
+                frequencies=(1.0, 2.0),
+                paths=("path1", "path2"),
+            )
+            store.create_task(
+                CreateResumeTaskRequest(
+                    identity=StageTaskIdentity.create(run_id, "cable_loss"),
+                    grid=grid,
+                    created_at="2026-12-25T01:02:03Z",
+                    frozen_documents=(
+                        FrozenDocument(
+                            stage_task_id=sid,
+                            kind=FrozenDocumentKind.CONFIG,
+                            schema_version="1.0",
+                            body=b'{"stage":"cable_loss"}',
+                        ),
+                    ),
+                )
+            )
+            adapter = PointCommitAdapter(store, stage_task_id=sid)
+            instrument = _Instrument()
+            stage_repo = _StageRepository()
+            recorder = RecordingStageRecorder(run_id)
+            request = _request(
+                instrument,
+                frequencies=(1.0, 2.0),
+                driver_enabled=True,
+                recorder=recorder,
+                stage_repository=stage_repo,
+            )
+            use_case = CableLossUseCase(
+                request,
+                sleep_fn=lambda _: None,
+                checkpoint=adapter,
+                resume_store=store,
+                stage_task_id=sid,
+                grid=grid,
+            )
+            self.assertIs(use_case._service.checkpoint, adapter)
+
+            first = use_case.measure_all_frequencies()
+            self.assertEqual(first.status.value, "waiting_for_continue")
+            self.assertEqual(stage_repo.calls, [])
+            state = use_case.resume_state()
+            self.assertEqual(state.committed_valid_points, 2)
+            self.assertEqual(state.pending_path, "path2")
+            self.assertFalse(state.attempt_path2_confirmed)
+
+            use_case.confirm_wiring("path2")
+            second = use_case.continue_to_step2(confirmed_path="path2")
+            self.assertEqual(second.status.value, "completed")
+            self.assertEqual(len(second.points), 2)
+            self.assertEqual(len(stage_repo.calls), 1)
+            self.assertEqual(len(recorder.stage_references), 1)
+            self.assertEqual(store.read_progress(sid).committed_valid_points, 4)
+
+
 if __name__ == "__main__":
     unittest.main()

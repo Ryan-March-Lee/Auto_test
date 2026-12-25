@@ -12,7 +12,17 @@ FileRunHistoryRepository` 承担；本模块单独提供删除能力，避免查
 - 实际删除委托 :meth:`RunRepositoryPort.discard_run`，不触碰其它运行、全局配置或
   兼容结果；目录已不存在时按幂等无操作处理；
 - 本适配器保持薄校验职责，不自行实现第二套删除协议：会话排他锁、认领隔离与扩展
-  清单（含续测 SQLite 库与 WAL/SHM/journal 伴随文件）统一由 ``discard_run`` 在锁内执行。
+  清单（含续测 SQLite 库与 WAL/SHM/journal 伴随文件）统一由 ``discard_run`` 在锁内执行；
+  后续续清统一由 ``recover_interrupted_deletions`` 按 ``pg01-run-deletion-v2`` 完成。
+
+独立授权边界：
+- 本适配器仅服务独立历史入口的单独明确授权整运行删除，确认范围明确覆盖整个
+  ``run_id`` 运行容器及其全部阶段、正式结果与产物；
+- 「未完成测量」中的阶段删除只走 ``ResumeManagementPort.delete_task``，不得借用
+  本适配器或 ``discard_run`` 升级为整容器删除；本适配器也不调用阶段删除；
+- 活动会话占用（同线程/跨线程/跨进程持锁）时底层抛 ``ResumeSessionBusyError``
+  （``RunRepositoryBusyError`` 子类）原样上抛；续测库损坏、读取失败或归属不明时
+  在写 ``run_delete_intent`` 与改名隔离前抛 ``ValueError``，现场原样保留。
 """
 
 from __future__ import annotations

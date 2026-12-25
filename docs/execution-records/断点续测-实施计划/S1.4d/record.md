@@ -3,7 +3,7 @@
 ## 判定
 - 判定：通过。
 - 交付：完成未完成阶段删除的唯一管理入口与目标容器路由；仅允许交付态 `TaskDeliveryStatus.MEASURING` 且无活动会话、未核清 ACTIVE、测量完成事实、发布意图或正式结果登记的目标删除。删除只作用于目标 `stage_task_id`，在同一事务内删除 12 张任务表目标行并写入 8 列墓碑和 11 键 `audit_digest`，支持失败回滚、崩溃恢复、幂等重试与身份防复用；兄弟阶段、manifest、正式结果、校准、CSV 和报告保持不变。应用层无 SQLite/整运行删除旁路，异常均归一为带非空 `reason_code` 的端口异常。
-- 独立审查：通过，0 阻断、0 需裁决；返修增量复审报告 `artifacts/resume-plan/S1.4d/review/l3-rereview-20261225-022722-cd6ee47c/review-report.md`。原独审发现的 B1/B2/B3/P2b 阻断均由修复前后反例和独立复审关闭。
+- 独立审查：通过，0 阻断、0 需裁决；返修增量复审总结 `artifacts/resume-plan/S1.4d/review/l3-rereview-20261225-022722-cd6ee47c/final_review_summary.json`。原独审发现的 B1/B2/B3/P2b 阻断均由修复前后反例和独立复审关闭。
 - 缺口：Windows `WinError 1314` 导致真实符号链接逃逸行为未验证；真实硬件、断电耐久性不在本步授权范围；`launcher.py --check`/`--validate-config` 留待 `A-exit`。这些限制不阻断本步判定。
 - 责任编号：`S1.4-N2` 已按本步解决并转为 `fixed`；S1.2-N4、S1.4-N3、S1.4-N4 仍由后续责任步骤负责。
 - 出口：未触发；`A-exit` 仍待 S1.4e、S1.4f 交付后统一核验。

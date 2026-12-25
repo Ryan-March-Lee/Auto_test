@@ -41,6 +41,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping, Union
 
+from application.ports.resume_store import ResumeStoreError
 from application.ports.run_repository import (
     ManifestMutation,
     RecursiveManifestMutationError,
@@ -77,6 +78,7 @@ from infrastructure.filesystem.atomic_json import publish_file_no_replace, read_
 from infrastructure.filesystem.paths import PathService
 from infrastructure.persistence.json_encoder import NumpyJSONEncoder
 from infrastructure.persistence.operation_log import append_event, iter_operations, new_operation_id
+from infrastructure.persistence.resume_files import RESUME_STORE_FILENAME
 from infrastructure.persistence.run_recovery import (
     RecoveryOperationError,
     grouped_recovery_operations,
@@ -702,8 +704,14 @@ class RunRepository:
                         )
                 if latest.status is RunStatus.RUNNING:
                     raise ValueError(f"运行 {run_id} 正在进行中，不能删除")
-                quarantine = self._quarantine_path("runs", run_id, operation_id)
+                manifest_bytes_before = layout.manifest_path.read_bytes()
                 inventory = self._build_run_deletion_inventory(layout, latest)
+                self._ensure_inventory_clean_for_discard(inventory)
+                if layout.manifest_path.read_bytes() != manifest_bytes_before:
+                    raise ValueError(
+                        f"运行 {run_id} 清单采集期间 manifest 已变化，拒绝认领删除"
+                    )
+                quarantine = self._quarantine_path("runs", run_id, operation_id)
                 append_event(
                     identity, operation_id, "run_delete_intent", run_id=run_id,
                     details={
@@ -711,7 +719,7 @@ class RunRepository:
                         "quarantine": str(quarantine),
                         "target": str(target),
                         "manifest_sha256": hashlib.sha256(
-                            layout.manifest_path.read_bytes()
+                            manifest_bytes_before
                         ).hexdigest(),
                         "inventory": inventory,
                     },
@@ -785,66 +793,29 @@ class RunRepository:
         清单显式覆盖共置续测 SQLite 库、WAL/SHM/journal 伴随文件、冻结配置/校准
         文件与库内正文索引、所有阶段任务标识与各表行数、结果/产物、会话与尝试
         记录，以及运行目录内全部文件的字节摘要；清理仍只删除被隔离的运行目录。
+        共置库读取在 ``mode=ro`` URI + ``query_only=ON`` + 显式 ``BEGIN`` 的同一
+        只读事务内完成；无续测库的旧运行按 ``present=False`` 记录且不写读错标记。
         """
         run_directory = layout.run_directory
         db_path = layout.resume_store_path
+        expected_run_id = manifest.run_id or layout.run_id
+        if manifest.run_id != layout.run_id:
+            raise ValueError(
+                f"运行目录 manifest 归属与 {layout.run_id} 不一致，归属未知拒绝删除"
+            )
+        if db_path.is_symlink():
+            raise ValueError(f"续测库路径是符号链接，归属未知拒绝删除: {db_path}")
+        if db_path.exists():
+            resolved_run_dir = run_directory.resolve()
+            resolved_db = db_path.resolve()
+            if not _is_strictly_within(resolved_run_dir, resolved_db):
+                raise ValueError(f"续测库路径越出运行容器目录，拒绝删除: {db_path}")
+        has_resume_store = db_path.is_file()
         store_details: dict[str, Any] = {}
-        if db_path.is_file():
-            connection = None
-            try:
-                connection = sqlite3.connect(
-                    f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=0.25
-                )
-                connection.execute("PRAGMA query_only = ON")
-                existing_tables = {
-                    str(row[0])
-                    for row in connection.execute(
-                        "SELECT name FROM sqlite_master WHERE type = 'table'"
-                    ).fetchall()
-                }
-                if "stage_tasks" in existing_tables:
-                    store_details["stage_task_ids"] = [
-                        str(row[0])
-                        for row in connection.execute(
-                            "SELECT stage_task_id FROM stage_tasks ORDER BY stage_task_id"
-                        ).fetchall()
-                    ]
-                if "frozen_documents" in existing_tables:
-                    store_details["frozen_documents"] = [
-                        {
-                            "stage_task_id": str(row[0]),
-                            "kind": str(row[1]),
-                            "sha256": str(row[2]),
-                            "size_bytes": int(row[3]),
-                        }
-                        for row in connection.execute(
-                            "SELECT stage_task_id, kind, sha256, byte_size "
-                            "FROM frozen_documents ORDER BY stage_task_id, kind"
-                        ).fetchall()
-                    ]
-                row_counts: dict[str, dict[str, int]] = {}
-                table_totals: dict[str, int] = {}
-                for table in TASK_SCOPED_TABLES:
-                    if table not in existing_tables:
-                        continue
-                    rows = connection.execute(
-                        f'SELECT stage_task_id, COUNT(*) FROM "{table}" '
-                        "GROUP BY stage_task_id ORDER BY stage_task_id"
-                    ).fetchall()
-                    row_counts[table] = {
-                        str(row[0]): int(row[1]) for row in rows
-                    }
-                    table_totals[table] = sum(int(row[1]) for row in rows)
-                store_details["stage_task_row_counts"] = row_counts
-                store_details["table_row_totals"] = table_totals
-            except (sqlite3.Error, OSError) as error:
-                store_details["store_read_error"] = f"{type(error).__name__}: {error}"
-            finally:
-                if connection is not None:
-                    try:
-                        connection.close()
-                    except sqlite3.Error:
-                        pass
+        if has_resume_store:
+            store_details = self._read_resume_store_inventory(
+                db_path, expected_run_id=expected_run_id
+            )
 
         # 只读查询后再扫描目录文件，确保只读访问期间生成的 -shm 等伴随文件也进入清单。
         entries: list[dict[str, Any]] = []
@@ -880,21 +851,6 @@ class RunRepository:
                 "size_bytes": record.get("size_bytes"),
             }
 
-        file_paths = {item["path"] for item in entries if item["kind"] == "file"}
-        result_files = sorted(
-            {item.path for item in manifest.outputs if item.path}
-            | {rel for rel in file_paths if rel.startswith(RESULTS_DIRNAME + "/")}
-        )
-        artifact_files = sorted(
-            {item.path for item in manifest.artifacts if item.path}
-            | {rel for rel in file_paths if rel.startswith(ARTIFACT_PATH_PREFIX)}
-        )
-        config_and_calibration = sorted(
-            rel
-            for rel in file_paths
-            if rel == CONFIG_FILENAME or rel.startswith(INPUTS_DIRNAME + "/")
-        )
-        table_totals = store_details.get("table_row_totals", {})
         inventory: dict[str, Any] = {
             "inventory_version": 1,
             "container_run_id": layout.run_id,
@@ -906,19 +862,10 @@ class RunRepository:
             "stage_task_ids": store_details.get("stage_task_ids", []),
             "stage_task_row_counts": store_details.get("stage_task_row_counts", {}),
             "frozen_documents": store_details.get("frozen_documents", []),
-            "config_and_calibration_files": config_and_calibration,
-            "result_files": result_files,
-            "artifact_files": artifact_files,
-            "session_and_attempt_records": {
-                "sqlite_tables": ["attempts", "interruptions", "recoveries"],
-                "attempt_rows": table_totals.get("attempts", 0),
-                "interruption_rows": table_totals.get("interruptions", 0),
-                "recovery_rows": table_totals.get("recoveries", 0),
-                "in_run_files": sorted(
-                    rel for rel in file_paths
-                    if "session" in rel.lower() or "attempt" in rel.lower()
-                ),
-            },
+            "config_and_calibration_files": [],
+            "result_files": [],
+            "artifact_files": [],
+            "session_and_attempt_records": {},
             "preserved_control_items": [
                 "runs.lock",
                 "sessions/",
@@ -926,20 +873,230 @@ class RunRepository:
                 "deletions/<other run claim>",
             ],
         }
-        if "store_read_error" in store_details:
-            inventory["store_read_error"] = store_details["store_read_error"]
+        for key in ("store_read_error", "ownership_error"):
+            if key in store_details:
+                inventory[key] = store_details[key]
+        inventory["table_row_totals"] = store_details.get("table_row_totals", {})
 
-        # 扩展清单自校验：运行目录内已存在的普通文件必须全部进入受审清单，且清单
-        # 明确覆盖续测主库（若存在）、伴随文件、配置/校准、结果/产物与会话尝试记录。
+        # 清单项来自 entries，磁盘文件集合来自独立遍历 _scan_run_regular_files，双向核对。
         listed_files = {
-            item["path"] for item in inventory["entries"] if item["kind"] == "file"
+            item["path"] for item in inventory["entries"] if item.get("kind") == "file"
         }
-        missing_entries = sorted(file_paths - listed_files)
-        if missing_entries:
-            raise ValueError("删除扩展清单遗漏运行目录文件，拒绝认领: " + ", ".join(missing_entries))
-        if db_path.is_file() and inventory["resume_store"]["relative_path"] not in listed_files:
-            raise ValueError("删除扩展清单未覆盖续测 SQLite 主库，拒绝认领")
+        disk_files = _scan_run_regular_files(run_directory)
+        missing_entries = sorted(disk_files - listed_files)
+        extra_entries = sorted(listed_files - disk_files)
+        if missing_entries or extra_entries:
+            raise ValueError(
+                "删除扩展清单与磁盘文件不一致，拒绝认领: "
+                f"磁盘有而清单漏列={missing_entries}，清单多列={extra_entries}"
+            )
+        if has_resume_store or inventory["resume_store"]["present"] is True:
+            if (
+                inventory["resume_store"]["relative_path"] != RESUME_STORE_FILENAME
+                or RESUME_STORE_FILENAME not in disk_files
+            ):
+                raise ValueError("删除扩展清单未正确覆盖续测 SQLite 主库，拒绝认领")
+
+        file_paths = set(listed_files)
+        inventory["result_files"] = sorted(
+            {item.path for item in manifest.outputs if item.path}
+            | {rel for rel in file_paths if rel.startswith(RESULTS_DIRNAME + "/")}
+        )
+        inventory["artifact_files"] = sorted(
+            {item.path for item in manifest.artifacts if item.path}
+            | {rel for rel in file_paths if rel.startswith(ARTIFACT_PATH_PREFIX)}
+        )
+        inventory["config_and_calibration_files"] = sorted(
+            rel
+            for rel in file_paths
+            if rel == CONFIG_FILENAME or rel.startswith(INPUTS_DIRNAME + "/")
+        )
+        table_totals = inventory.get("table_row_totals", {})
+        inventory["session_and_attempt_records"] = {
+            "sqlite_tables": ["attempts", "interruptions", "recoveries"],
+            "attempt_rows": table_totals.get("attempts", 0),
+            "interruption_rows": table_totals.get("interruptions", 0),
+            "recovery_rows": table_totals.get("recoveries", 0),
+            "in_run_files": sorted(
+                rel for rel in file_paths
+                if "session" in rel.lower() or "attempt" in rel.lower()
+            ),
+        }
         return inventory
+
+    def _read_resume_store_inventory(
+        self, db_path: Path, *, expected_run_id: str
+    ) -> dict[str, Any]:
+        """在单个 ``mode=ro`` 读事务内采集续测库汇总；读错/归属错误写入诊断标记。"""
+        details: dict[str, Any] = {}
+        connection = None
+        try:
+            connection = sqlite3.connect(
+                f"{db_path.resolve().as_uri()}?mode=ro",
+                uri=True,
+                timeout=0.25,
+                isolation_level=None,
+            )
+            connection.execute("PRAGMA query_only = ON")
+            connection.execute("BEGIN")
+            quick_check = [
+                tuple(row)
+                for row in connection.execute("PRAGMA quick_check").fetchall()
+            ]
+            if quick_check != [("ok",)]:
+                raise sqlite3.DatabaseError(f"quick_check 未通过: {quick_check!r}")
+            existing_tables = {
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            if "stage_tasks" in existing_tables:
+                if self._table_has_column(connection, "stage_tasks", "run_id"):
+                    owners = [
+                        str(row[0])
+                        for row in connection.execute(
+                            "SELECT DISTINCT run_id FROM stage_tasks"
+                        ).fetchall()
+                    ]
+                else:
+                    owners = [
+                        str(row[0]).split(":", 1)[0]
+                        for row in connection.execute(
+                            "SELECT DISTINCT stage_task_id FROM stage_tasks"
+                        ).fetchall()
+                    ]
+                mismatched = sorted(
+                    owner for owner in set(owners) if owner != expected_run_id
+                )
+                details["stage_task_ids"] = [
+                    str(row[0])
+                    for row in connection.execute(
+                        "SELECT stage_task_id FROM stage_tasks ORDER BY stage_task_id"
+                    ).fetchall()
+                ]
+                if mismatched:
+                    ownership_message = (
+                        f"库内 stage_tasks 归属 {mismatched} 与目标运行 {expected_run_id} 不符"
+                    )
+                    details["ownership_error"] = ownership_message
+                    details["store_read_error"] = ownership_message
+            if "frozen_documents" in existing_tables:
+                details["frozen_documents"] = [
+                    {
+                        "stage_task_id": str(row[0]),
+                        "kind": str(row[1]),
+                        "sha256": str(row[2]),
+                        "size_bytes": int(row[3]),
+                    }
+                    for row in connection.execute(
+                        "SELECT stage_task_id, kind, sha256, byte_size "
+                        "FROM frozen_documents ORDER BY stage_task_id, kind"
+                    ).fetchall()
+                ]
+            row_counts: dict[str, dict[str, int]] = {}
+            table_totals: dict[str, int] = {}
+            for table in TASK_SCOPED_TABLES:
+                if table not in existing_tables:
+                    continue
+                rows = connection.execute(
+                    f'SELECT stage_task_id, COUNT(*) FROM "{table}" '
+                    "GROUP BY stage_task_id ORDER BY stage_task_id"
+                ).fetchall()
+                counts = {str(row[0]): int(row[1]) for row in rows}
+                total_row = connection.execute(
+                    f'SELECT COUNT(*) FROM "{table}"'
+                ).fetchone()
+                total_count = int(total_row[0]) if total_row is not None else 0
+                if sum(counts.values()) != total_count:
+                    raise sqlite3.DatabaseError(
+                        f"表 {table} 分组计数和与总计数 {total_count} 不一致"
+                    )
+                row_counts[table] = counts
+                table_totals[table] = total_count
+            details["stage_task_row_counts"] = row_counts
+            details["table_row_totals"] = table_totals
+        except (sqlite3.Error, OSError, ResumeStoreError, TypeError, KeyError, ValueError) as error:
+            details["store_read_error"] = f"{type(error).__name__}: {error}"
+        finally:
+            if connection is not None:
+                try:
+                    connection.rollback()
+                except sqlite3.Error:
+                    pass
+                try:
+                    connection.close()
+                except sqlite3.Error:
+                    pass
+        return details
+
+    @staticmethod
+    def _table_has_column(
+        connection: sqlite3.Connection, table: str, column: str
+    ) -> bool:
+        rows = connection.execute(f'PRAGMA table_info("{table}")').fetchall()
+        return any(str(row[1]) == column for row in rows)
+
+    @staticmethod
+    def _ensure_inventory_clean_for_discard(inventory: Mapping[str, Any]) -> None:
+        """认领前拒清钩子：坏库/归属/`store_read_error`/计数不自洽一律抛 ``ValueError``。"""
+        store_read_error = inventory.get("store_read_error")
+        ownership_error = inventory.get("ownership_error")
+        if store_read_error or ownership_error:
+            raise ValueError(
+                "续测库读取失败/归属不明，拒绝认领删除: "
+                f"{store_read_error or ''} {ownership_error or ''}".strip()
+            )
+        stage_task_ids = list(inventory.get("stage_task_ids") or [])
+        row_counts = inventory.get("stage_task_row_counts") or {}
+        table_totals = inventory.get("table_row_totals")
+        task_id_set = set(stage_task_ids)
+        if len(task_id_set) != len(stage_task_ids):
+            raise ValueError("续测库 stage_task_ids 存在重复标识，拒绝认领删除")
+        if "stage_tasks" in row_counts:
+            if set((row_counts.get("stage_tasks") or {}).keys()) != task_id_set:
+                raise ValueError(
+                    "续测库 stage_task_ids 与 stage_tasks 计数键集合不一致，拒绝认领删除"
+                )
+        for table, counts in row_counts.items():
+            if not isinstance(counts, Mapping):
+                raise ValueError(f"续测库表 {table} 计数结构无效，拒绝认领删除")
+            orphan_ids = {
+                str(key)
+                for key, value in counts.items()
+                if int(value) > 0 and str(key) not in task_id_set
+            }
+            if orphan_ids:
+                raise ValueError(
+                    f"续测库表 {table} 存在孤儿阶段引用 {sorted(orphan_ids)}，拒绝认领删除"
+                )
+            total = sum(int(value) for value in counts.values())
+            if table_totals is not None and table in table_totals:
+                if total != int(table_totals[table]):
+                    raise ValueError(
+                        f"续测库表 {table} 计数总和与 table_row_totals 不符，拒绝认领删除"
+                    )
+        session_records = inventory.get("session_and_attempt_records") or {}
+        if table_totals is not None:
+            for field, table in (
+                ("attempt_rows", "attempts"),
+                ("interruption_rows", "interruptions"),
+                ("recovery_rows", "recoveries"),
+            ):
+                if field in session_records and table in table_totals:
+                    if int(session_records[field]) != int(table_totals[table]):
+                        raise ValueError(
+                            f"会话/尝试汇总 {field} 与 {table} 总计数不一致，拒绝认领删除"
+                        )
+        resume_store = inventory.get("resume_store") or {}
+        entries = inventory.get("entries") or []
+        listed_files = {
+            item["path"] for item in entries if item.get("kind") == "file"
+        }
+        if resume_store.get("present") is True:
+            relative = resume_store.get("relative_path")
+            if not relative or relative not in listed_files:
+                raise ValueError("删除扩展清单未覆盖续测 SQLite 主库，拒绝认领")
 
     def publish_artifact(
         self,
@@ -1566,7 +1723,13 @@ class RunRepository:
         if state == "committed":
             if event == "run_delete_intent":
                 if quarantine.exists():
+                    self._verify_run_delete_claim_for_cleanup(
+                        operation_id, facts
+                    )
                     self._verify_quarantined_run(operation_id, quarantine, facts)
+                    self._verify_quarantined_store_for_cleanup(
+                        operation_id, quarantine, facts, layout.run_id
+                    )
                     shutil.rmtree(quarantine)
                     return True
                 return False
@@ -1595,7 +1758,13 @@ class RunRepository:
                     raise ValueError(f"操作 {operation_id} 中止后 manifest 已变化，需人工核查")
                 recovered_state = "aborted"
             elif quarantine.exists():
+                self._verify_run_delete_claim_for_cleanup(
+                    operation_id, facts
+                )
                 self._verify_quarantined_run(operation_id, quarantine, facts)
+                self._verify_quarantined_store_for_cleanup(
+                    operation_id, quarantine, facts, layout.run_id
+                )
                 shutil.rmtree(quarantine)
                 append_event(
                     identity, operation_id, "run_delete_recovery_result", run_id=layout.run_id,
@@ -1697,6 +1866,129 @@ class RunRepository:
             actual_digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
             if actual_digest != expected_digest:
                 raise ValueError(f"操作 {operation_id} 隔离目录 manifest 归属摘要不符，需人工核查")
+
+    @staticmethod
+    def _verify_run_delete_claim_for_cleanup(
+        operation_id: str, facts: Mapping[str, Any]
+    ) -> None:
+        """隔离清理前拒绝携带 ``store_read_error``/``ownership_error`` 标记的认领。"""
+        sources: list[Mapping[str, Any]] = [facts]
+        inventory = facts.get("inventory")
+        if isinstance(inventory, Mapping):
+            sources.append(inventory)
+        for source in sources:
+            for key in ("store_read_error", "ownership_error"):
+                value = source.get(key)
+                if value:
+                    raise ValueError(
+                        f"操作 {operation_id} 认领含续测库读取/归属错误（{key}={value}），需人工核查"
+                    )
+
+    @staticmethod
+    def _verify_quarantined_store_for_cleanup(
+        operation_id: str,
+        quarantine: Path,
+        facts: Mapping[str, Any],
+        run_id: str,
+    ) -> None:
+        """隔离清理前核验仍在隔离目录且 ``manifest.json`` 已核验的续测库可读与归属。
+
+        若 ``manifest.json`` 或续测主库已被先前部分清理删除而不存在，则跳过本项重开
+        核验，按既有协议完成剩余清理；绝不修改或 checkpoint 被读取的库文件。
+        """
+        manifest_path = quarantine / MANIFEST_FILENAME
+        if not manifest_path.exists():
+            return
+        inventory = facts.get("inventory")
+        relative_value: Any = None
+        if isinstance(inventory, Mapping):
+            resume_store = inventory.get("resume_store")
+            if isinstance(resume_store, Mapping):
+                relative_value = resume_store.get("relative_path")
+        relative_text = (
+            relative_value
+            if isinstance(relative_value, str) and relative_value.strip()
+            else "resume.sqlite3"
+        )
+        try:
+            relative = normalize_relative_path(
+                relative_text, field_name="续测库相对路径"
+            )
+        except ValueError as error:
+            raise ValueError(
+                f"操作 {operation_id} 认领续测库路径非法，需人工核查: {error}"
+            ) from error
+        store_path = quarantine / Path(relative)
+        if store_path.is_symlink() or (
+            store_path.exists()
+            and os.path.normcase(str(store_path.resolve()))
+            != os.path.normcase(str(store_path))
+        ):
+            raise ValueError(
+                f"操作 {operation_id} 隔离续测库是链接或越界路径，需人工核查"
+            )
+        resolved_store = store_path.resolve()
+        if not _is_strictly_within(quarantine.resolve(), resolved_store):
+            raise ValueError(
+                f"操作 {operation_id} 隔离续测库越出隔离目录，需人工核查"
+            )
+        connection = None
+        try:
+            if not store_path.is_file():
+                return
+            connection = sqlite3.connect(
+                f"{resolved_store.as_uri()}?mode=ro",
+                uri=True,
+                timeout=0.25,
+                isolation_level=None,
+            )
+            connection.execute("PRAGMA query_only = ON")
+            quick_check = [
+                tuple(row)
+                for row in connection.execute("PRAGMA quick_check").fetchall()
+            ]
+            if quick_check != [("ok",)]:
+                raise sqlite3.DatabaseError(f"quick_check 未通过: {quick_check!r}")
+            tables = {
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            if "stage_tasks" in tables:
+                if RunRepository._table_has_column(
+                    connection, "stage_tasks", "run_id"
+                ):
+                    owners = [
+                        str(row[0])
+                        for row in connection.execute(
+                            "SELECT DISTINCT run_id FROM stage_tasks"
+                        ).fetchall()
+                    ]
+                else:
+                    owners = [
+                        str(row[0]).split(":", 1)[0]
+                        for row in connection.execute(
+                            "SELECT DISTINCT stage_task_id FROM stage_tasks"
+                        ).fetchall()
+                    ]
+                mismatched = sorted(
+                    owner for owner in set(owners) if owner != run_id
+                )
+                if mismatched:
+                    raise sqlite3.DatabaseError(
+                        f"隔离库归属 {mismatched} 与认领运行 {run_id} 不符"
+                    )
+        except (sqlite3.Error, OSError) as error:
+            raise ValueError(
+                f"操作 {operation_id} 隔离续测库损坏或归属不明，需人工核查: {error}"
+            ) from error
+        finally:
+            if connection is not None:
+                try:
+                    connection.close()
+                except sqlite3.Error:
+                    pass
 
     def _record_unknown_recovery(
         self, identity, operation_id: str, run_id: str, event: str
@@ -1936,6 +2228,23 @@ def _ensure_quarantine_safe(quarantine: Path) -> None:
         raise ValueError(f"隔离项不得是符号链接: {quarantine}")
     if quarantine.exists() and os.path.normcase(str(quarantine.resolve())) != os.path.normcase(str(quarantine)):
         raise ValueError(f"隔离项不得解析到其它位置: {quarantine}")
+
+
+def _is_strictly_within(parent: Path, candidate: Path) -> bool:
+    parent_text = os.path.normcase(str(parent)).rstrip(os.sep) + os.sep
+    candidate_text = os.path.normcase(str(candidate))
+    return candidate_text.startswith(parent_text)
+
+
+def _scan_run_regular_files(run_directory: Path) -> set[str]:
+    """独立遍历运行目录收集普通文件相对 POSIX 路径（不读取清单 ``entries``）。"""
+    found: set[str] = set()
+    for path in sorted(run_directory.rglob("*"), key=lambda item: item.as_posix()):
+        if path.is_symlink():
+            continue
+        if path.is_file():
+            found.add(path.relative_to(run_directory).as_posix())
+    return found
 
 
 __all__ = ["PathLike", "RunRepository"]

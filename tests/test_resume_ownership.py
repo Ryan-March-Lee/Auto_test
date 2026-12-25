@@ -5327,5 +5327,299 @@ def dc_replace_manifest(manifest, **changes):
     return replace(manifest, **changes)
 
 
+class WholeRunDeletionS14fTests(unittest.TestCase):
+    """S1.4f：整运行独立历史授权链与阶段删除严格分离、会话所有权预检与硬锁防线。"""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name) / "runs"
+        self.repo = RunRepository(self.root)
+        self.ownership = ResumeSessionOwnership(self.root)
+        self.instrument = FakeInstrumentRecorder()
+
+    def _make_run(self, run_id: str, stages=("cable_loss", "amplifier")):
+        layout, _ = self.repo.create_run({"demo": run_id}, run_id=run_id)
+        store = SqliteResumeStore.for_production(layout.resume_store_path)
+        sids = [_create_task(store, run_id, stage) for stage in stages]
+        return layout, store, sids
+
+    def test_signatures_and_ast_dual_entry_separation(self) -> None:
+        from application.ports.gui_data_service import (
+            RunDeletionPort,
+            RunHistoryServicePort,
+        )
+        from application.ports.resume_management import ResumeManagementPort
+
+        sig_delete_run = inspect.signature(RunDeletionPort.delete_run)
+        self.assertEqual(list(sig_delete_run.parameters), ["self", "run_id"])
+        sig_hist_delete = inspect.signature(RunHistoryService.delete_runs)
+        self.assertEqual(list(sig_hist_delete.parameters), ["self", "run_ids"])
+        sig_port_delete = inspect.signature(RunHistoryServicePort.delete_runs)
+        self.assertEqual(list(sig_port_delete.parameters), ["self", "run_ids"])
+        sig_mgmt_delete = inspect.signature(ResumeManagementService.delete_task)
+        self.assertEqual(list(sig_mgmt_delete.parameters), ["self", "request"])
+        self.assertEqual(
+            list(inspect.signature(RunHistoryService.__init__).parameters),
+            ["self", "statuses", "archival", "locations", "deletions", "results", "session_ownership"],
+        )
+        sig_repo_discard = inspect.signature(RunRepository.discard_run)
+        self.assertEqual(
+            list(sig_repo_discard.parameters), ["self", "run_id", "expected_manifest"]
+        )
+
+        for cls in (RunDeletionPort, RunHistoryService, RunHistoryServicePort, ResumeManagementService):
+            for forbidden in ("delete_run_container", "run_deletions"):
+                self.assertNotIn(forbidden, dir(cls))
+        self.assertNotIn("delete_run", dir(ResumeManagementPort))
+        self.assertNotIn("retire_unfinished_task", dir(RunDeletionPort))
+
+        import ast as _ast
+        from pathlib import Path as _Path
+
+        repo_root = _Path(__file__).resolve().parents[1]
+        # 1) run_history_service.py 不导入 ResumeManagementPort / retire_unfinished_task / sqlite3。
+        history_tree = _ast.parse(
+            (repo_root / "application" / "run_history_service.py").read_text(encoding="utf-8")
+        )
+        history_names = {
+            node.attr if isinstance(node, _ast.Attribute) else node.id
+            for node in _ast.walk(history_tree)
+            if isinstance(node, (_ast.Attribute, _ast.Name))
+        }
+        history_imports = [
+            node.module or ""
+            for node in _ast.walk(history_tree)
+            if isinstance(node, _ast.ImportFrom)
+        ]
+        self.assertFalse(any("resume_management" in mod for mod in history_imports), history_imports)
+        self.assertNotIn("ResumeManagementPort", history_names)
+        self.assertNotIn("retire_unfinished_task", history_names)
+        self.assertNotIn("sqlite3", history_imports)
+
+        # 2) RunDeletionPort 类节点不引用 ResumeManagementPort。
+        gui_tree = _ast.parse(
+            (repo_root / "application" / "ports" / "gui_data_service.py").read_text(encoding="utf-8")
+        )
+        run_del_class = next(
+            node for node in gui_tree.body
+            if isinstance(node, _ast.ClassDef) and node.name == "RunDeletionPort"
+        )
+        rd_names = {
+            node.attr if isinstance(node, _ast.Attribute) else node.id
+            for node in _ast.walk(run_del_class)
+            if isinstance(node, (_ast.Attribute, _ast.Name))
+        }
+        self.assertNotIn("ResumeManagementPort", rd_names)
+
+        # 3) management_service.py delete_task 函数不引用整运行删除链。
+        mgmt_source = inspect.getsource(ResumeManagementService.delete_task)
+        for forbidden in (
+            "RunDeletionPort",
+            "FileRunDeletion",
+            "discard_run",
+            "run_deletions",
+            "RunHistoryService",
+            "delete_run",
+        ):
+            self.assertNotIn(forbidden, mgmt_source)
+        self.assertIn("retire_unfinished_task", mgmt_source)
+
+    def test_independent_history_chain_and_stage_delete_do_not_borrow_each_other(self) -> None:
+        from application.dto.run_deletion import RunDeletionFailure
+        from infrastructure.persistence.run_deletion import FileRunDeletion
+
+        layout_a, store_a, sids_a = self._make_run(RUN_ID)
+        other_id = OTHER_RUN_ID
+        layout_b, store_b, sids_b = self._make_run(other_id)
+
+        # 在 RUN_A 登记正式结果文件引用（整运行删除确认覆盖全部阶段/结果/产物）。
+        result_file = layout_a.results_dir / "cable_loss_result.json"
+        result_file.write_text('{"formal": true}', encoding="utf-8")
+        self.repo.register_file(RUN_ID, result_file)
+
+        runs_lock = run_lock_identity(self.root, RUN_ID).control_directory / "runs.lock"
+        runs_lock_bytes = runs_lock.read_bytes()
+        calls: list[tuple[str, str]] = []
+
+        real_frd = FileRunDeletion.delete_run
+        real_discard = RunRepository.discard_run
+
+        def trace_frd(self_arg, run_id):
+            calls.append(("FileRunDeletion.delete_run", run_id))
+            return real_frd(self_arg, run_id)
+
+        def trace_discard(self_arg, run_id, *args, **kwargs):
+            calls.append(("RunRepository.discard_run", run_id))
+            return real_discard(self_arg, run_id, *args, **kwargs)
+
+        # 整运行删除链绝不调用阶段删除原语与 ResumeManagementPort.delete_task。
+        with patch.object(
+            SqliteResumeStore,
+            "retire_unfinished_task",
+            side_effect=AssertionError("整运行删除不得借用 retire_unfinished_task"),
+        ), patch.object(
+            ResumeManagementService,
+            "delete_task",
+            side_effect=AssertionError("整运行删除不得借用管理 delete_task"),
+        ), patch.object(FileRunDeletion, "delete_run", trace_frd), patch.object(
+            RunRepository, "discard_run", trace_discard
+        ):
+            statuses = SimpleNamespace(
+                list_run_summaries=lambda: [
+                    SimpleNamespace(run_id=RUN_ID, run_status=RunStatus.CREATED),
+                    SimpleNamespace(run_id=other_id, run_status=RunStatus.CREATED),
+                ]
+            )
+            service = RunHistoryService(
+                statuses=statuses,
+                deletions=FileRunDeletion(runs=self.repo),
+                session_ownership=self.ownership,
+            )
+            outcome = service.delete_runs([RUN_ID])
+
+        self.assertEqual(outcome.deleted_run_ids, (RUN_ID,))
+        self.assertEqual(outcome.failures, ())
+        self.assertEqual(
+            calls,
+            [("FileRunDeletion.delete_run", RUN_ID), ("RunRepository.discard_run", RUN_ID)],
+        )
+        self.assertFalse(layout_a.run_directory.exists(), "整运行删除移除整个容器")
+        self.assertTrue(layout_b.run_directory.is_dir())
+        self.assertEqual(runs_lock.read_bytes(), runs_lock_bytes)
+
+        # 独立授权且协议标识统一 pg01-run-deletion-v2，事件仅 run_delete_intent/run_delete_result。
+        identity = run_lock_identity(self.root, RUN_ID)
+        records = [
+            r for _p, r in iter_operations(identity)
+            if r.get("run_id") == RUN_ID and r["event"].startswith("run_delete")
+        ]
+        self.assertEqual(len(records), 2)
+        self.assertEqual(len({r["operation_id"] for r in records}), 1)
+        for record in records:
+            self.assertEqual(
+                record["details"].get("protocol", "pg01-run-deletion-v2"),
+                "pg01-run-deletion-v2",
+            )
+            self.assertIn(record["event"], {"run_delete_intent", "run_delete_result"})
+
+        # 反向：阶段删除只走 retire_unfinished_task，绝不调用 FileRunDeletion/discard_run/delete_runs。
+        target_sid = sids_b[0]
+        sibling_sid = sids_b[1]
+        mgmt_layout = layout_b
+        mgmt_store = SqliteResumeStore.for_production(mgmt_layout.resume_store_path)
+        mgmt = ResumeManagementService(
+            mgmt_store,
+            ownership=self.ownership,
+            storage_locks=self.repo,
+            run_repository=self.repo,
+            resume_store_factory=lambda p: SqliteResumeStore(
+                Path(p), journal_mode="WAL", create_schema=False
+            ),
+            restart_store_factory=lambda p: SqliteResumeStore(
+                Path(p), journal_mode="WAL", create_schema=True
+            ),
+        )
+        manifest_before = mgmt_layout.manifest_path.read_bytes()
+        with patch.object(
+            FileRunDeletion,
+            "delete_run",
+            side_effect=AssertionError("阶段删除不得调用 FileRunDeletion"),
+        ), patch.object(
+            RunRepository,
+            "discard_run",
+            side_effect=AssertionError("阶段删除不得调用 discard_run"),
+        ), patch.object(
+            RunHistoryService,
+            "delete_runs",
+            side_effect=AssertionError("阶段删除不得调用 delete_runs"),
+        ):
+            mgmt.delete_task(DeleteResumeTaskRequest(stage_task_id=target_sid))
+        self.assertTrue(mgmt_layout.run_directory.is_dir(), "阶段删除保留容器目录")
+        self.assertEqual(mgmt_layout.manifest_path.read_bytes(), manifest_before)
+        self.assertIsNotNone(mgmt_store.load_task(sibling_sid))
+        from application.ports.resume_store import ResumeStoreError
+
+        with self.assertRaises(ResumeStoreError):
+            mgmt_store.load_task(target_sid)
+        self.assertEqual(self.instrument.calls, [])
+
+    def test_session_ownership_precheck_errors_and_hard_lock_defense_without_precheck(self) -> None:
+        from application.dto.run_deletion import RunDeletionFailure, RunDeletionOutcome
+        from infrastructure.persistence.run_deletion import FileRunDeletion
+
+        layout_a, _store_a, _sids_a = self._make_run(RUN_ID)
+        layout_b, _store_b, _sids_b = self._make_run(OTHER_RUN_ID)
+        rid_c = "20261224T080002Z_thirdrun"
+        layout_c, _store_c, _sids_c = self._make_run(rid_c)
+        statuses = SimpleNamespace(
+            list_run_summaries=lambda: [
+                SimpleNamespace(run_id=RUN_ID, run_status=RunStatus.CREATED),
+                SimpleNamespace(run_id=OTHER_RUN_ID, run_status=RunStatus.CREATED),
+                SimpleNamespace(run_id=rid_c, run_status=RunStatus.CREATED),
+            ]
+        )
+
+        class _PrecheckProbe:
+            def is_session_active(self, run_id):
+                if run_id == RUN_ID:
+                    return True
+                if run_id == OTHER_RUN_ID:
+                    raise OSError("ownership probe I/O failure")
+                return False
+
+        before_a = _sha256(layout_a.manifest_path)
+        before_b = _sha256(layout_b.manifest_path)
+        service = RunHistoryService(
+            statuses=statuses,
+            deletions=FileRunDeletion(runs=self.repo),
+            session_ownership=_PrecheckProbe(),
+        )
+        outcome = service.delete_runs([RUN_ID, OTHER_RUN_ID, rid_c])
+        self.assertIsInstance(outcome, RunDeletionOutcome)
+        self.assertEqual(outcome.deleted_run_ids, (rid_c,))
+        self.assertEqual(tuple(f.run_id for f in outcome.failures), (RUN_ID, OTHER_RUN_ID))
+        self.assertTrue(all(isinstance(f, RunDeletionFailure) for f in outcome.failures))
+        self.assertIn("活动测量会话", outcome.failures[0].reason)
+        self.assertIn("无法确认会话所有权", outcome.failures[1].reason)
+        self.assertEqual(_sha256(layout_a.manifest_path), before_a)
+        self.assertEqual(_sha256(layout_b.manifest_path), before_b)
+
+        # session_ownership 预检报“未活动”（存在 TOCTOU 窗口），底层 discard_run 硬会话锁仍拒绝。
+        class _InactiveLyingPrecheck:
+            def is_session_active(self, run_id):
+                return False
+
+        for use_lease in (False, True):
+            with self.subTest(use_lease=use_lease):
+                guard = (
+                    self.ownership.session(RUN_ID, _store_a)
+                    if use_lease
+                    else hold_session_lock(self.root, RUN_ID)
+                )
+                with guard:
+                    service_hard = RunHistoryService(
+                        statuses=statuses,
+                        deletions=FileRunDeletion(runs=self.repo),
+                        session_ownership=_InactiveLyingPrecheck(),
+                    )
+                    hard_outcome = service_hard.delete_runs([RUN_ID])
+                    self.assertEqual(hard_outcome.deleted_run_ids, ())
+                    self.assertEqual(len(hard_outcome.failures), 1)
+                    self.assertEqual(hard_outcome.failures[0].run_id, RUN_ID)
+                    # session_ownership=None 同样拒绝。
+                    service_none = RunHistoryService(
+                        statuses=statuses,
+                        deletions=FileRunDeletion(runs=self.repo),
+                        session_ownership=None,
+                    )
+                    none_outcome = service_none.delete_runs([RUN_ID])
+                    self.assertEqual(none_outcome.deleted_run_ids, ())
+                    self.assertEqual(len(none_outcome.failures), 1)
+                self.assertTrue(layout_a.run_directory.is_dir())
+                self.assertEqual(_sha256(layout_a.manifest_path), before_a)
+        self.assertEqual(self.instrument.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

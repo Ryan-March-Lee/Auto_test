@@ -247,7 +247,7 @@ class RunRepositoryPort(Protocol):
     def discard_run(
         self, run_id: str, *, expected_manifest: RunManifest | None = None
     ) -> str:
-        """撤销整个运行目录，用于创建失败后的补偿清理与显式删除。
+        """撤销整个运行目录，用于创建失败后的补偿清理与独立授权的历史整运行删除。
 
         只删除 ``run_id`` 对应的运行目录，不触碰其他运行、全局配置或兼容结果。
         ``expected_manifest`` 是调用方业务复核所用的实际基线；仓储在锁内重读并比较，
@@ -255,12 +255,31 @@ class RunRepositoryPort(Protocol):
         运行目录不存在时按幂等无操作处理；``run_id`` 不合法（例如包含路径穿越
         片段）或目标路径不是目录（普通文件、符号链接）时拒绝执行并抛出异常，
         避免误删运行根目录之外或非本仓储创建的内容。
-        存在活动测量会话（会话排他租约仍被持有，含当前线程非重入持有）或运行状态
-        为 ``running`` 时抛 ``RunRepositoryBusyError``（会话锁占用）或按既有路径拒绝。
+        存在活动测量会话（会话排他租约仍被持有，含当前线程非重入持有）时抛
+        ``RunRepositoryBusyError``（``ResumeSessionBusyError``），运行状态为
+        ``running`` 或 manifest/目标目录归属不明时拒绝删除。
+        认领隔离前在同一 ``mode=ro`` 读事务内采集续测库清单并与独立磁盘扫描交叉核对；
+        若续测库读取失败（``store_read_error``）、损坏、归属不明或清单交叉核对失败，
+        在写 ``run_delete_intent`` 与目录改名前直接抛 ``ValueError``，做到零认领、
+        零事件、零改名并保留原目录全部字节。
         """
 
     def recover_interrupted_deletions(self) -> tuple[str, ...]:
-        """按既有认领/隔离协议续清未完成删除，返回本次推进的 ``operation_id``。"""
+        """按既有认领/隔离协议续清未完成删除，返回本次推进或消费的 ``operation_id``。
+
+        结果与异常严格分为三类（互斥）：
+        1. 活动会话占用（本线程、其它线程或其它进程持有非重入会话锁）：正常跳过该项，
+           不抛错、不写事件、不改隔离目录/认领材料，返回元组不含该项；释放锁后再次调用
+           可按原 ``operation_id`` 完成续清。
+        2. 认领携带 ``store_read_error``/``ownership_error``，或隔离 ``manifest.json``
+           摘要冲突、隔离续测库损坏/归属不明：抛含「人工核查」的 ``ValueError``
+           （``RecoveryOperationError``），不执行清理与新增恢复事件，现场完整保留
+           （既有 ``_record_unknown_recovery`` 标记 ``unknown`` 的路径除外）。
+        3. 既有须抛错路径原样保留：清理 ``shutil.rmtree`` 的普通 ``OSError`` 不捕获、
+           原样外抛且不写恢复结果事件；协议事件封套/路径冲突按既有路径抛
+           ``RecoveryOperationError``。legacy ``deletions/*.json`` 认领同样按会话锁
+           跳过或仅消费自身隔离项，不按旧 ``run_id`` 删除原目录。
+        """
 
     def hold_storage_lock(
         self, run_id: str, *, operation: str = "storage", timeout: float | None = None

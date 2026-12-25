@@ -186,11 +186,20 @@ class RunHistoryService:
     # -- 删除 ---------------------------------------------------------------
 
     def delete_runs(self, run_ids: Iterable[str]) -> RunDeletionOutcome:
-        """删除选中的历史运行目录。
+        """经独立历史授权链删除选中的历史运行容器目录（整运行及其全部阶段、结果与产物）。
+
+        本入口仅用于用户对整运行容器单独明确确认后的历史批量删除，授权范围覆盖整个
+        ``run_id`` 及全部阶段、正式结果与产物；与「未完成测量」阶段删除
+        （``ResumeManagementPort.delete_task``）互不替代、互不借用。本服务不依赖
+        ``ResumeManagementPort``；底层 ``RunDeletionPort.delete_run`` 统一经
+        ``FileRunDeletion.delete_run`` → ``RunRepositoryPort.discard_run`` →
+        ``recover_interrupted_deletions``（``pg01-run-deletion-v2``）执行。
 
         ``run_ids`` 必须是历史列表中已登记的运行标识：用例先重新列出摘要并核对，
-        页面无法用任意字符串触发目录删除。进行中的运行、未知运行与单个删除失败
-        按 :class:`RunDeletionFailure` 逐项返回，**不中断**同一批次的其它运行。
+        页面无法用任意字符串触发目录删除。进行中的运行、未知运行、活动会话占用
+        （无论 ``session_ownership`` 是否装配，底层非重入会话锁均硬拒）、续测库
+        损坏/归属不明或 ``store_read_error`` 拒清，以及单个删除失败都按
+        :class:`RunDeletionFailure` 逐项返回，**不中断**同一批次的其它运行。
         """
         normalized = _unique_run_ids(run_ids)
         if self.deletions is None:

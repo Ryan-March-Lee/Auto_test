@@ -3668,7 +3668,28 @@ class _MigrationWizardHarness(unittest.TestCase):
         return json.loads(fixture.read_text(encoding="utf-8"))
 
     def _fill_migration_inputs(self):
+        dialog = self.migration_dialog()
+        deadline = monotonic() + 5
+        previous_geometry = None
+        stable_samples = 0
+        while stable_samples < 3:
+            self.app.processEvents()
+            geometry = tuple(
+                float(dialog.property(name))
+                for name in ("x", "y", "width", "height")
+            )
+            if dialog.property("visible") and geometry == previous_geometry:
+                stable_samples += 1
+            else:
+                stable_samples = 0
+            previous_geometry = geometry
+            if monotonic() >= deadline:
+                self.fail("配置迁移对话框未完成定位")
+            sleep(0.01)
+
         self.click("migrationPowerReferenceConfirm")
+        checkbox = self.visible_control("migrationPowerReferenceConfirm")
+        self.assertTrue(checkbox.property("checked"), "迁移功率参考复选框未勾选")
         field = self.visible_control("migrationMaxInputPowerField")
         field.setProperty("text", "12.5")
         self.app.processEvents()

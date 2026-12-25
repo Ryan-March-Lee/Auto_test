@@ -52,6 +52,7 @@ from domain.run.models import (
 RUN_CONFIG_SNAPSHOT_SCHEMA_VERSION = 1
 STAGE_CONFIG_DOCUMENT_RUN_CONFIG_KEY = "run_config"
 STAGE_CONFIG_DOCUMENT_HARDWARE_KEY = "hardware_config"
+STAGE_CONFIG_DOCUMENT_SCHEMA_VERSION = "stage-config/1.0"
 
 # 挂到项目专用 ``pa_auto_test`` logger 树下（与 infrastructure.logging.get_logger
 # 的命名规则一致），清理失败的 ERROR 日志才能进入 ``setup_logging`` 的日志文件；
@@ -613,6 +614,32 @@ def find_run_hardware_config(
         ) from error
 
 
+def build_stage_config_document_body(
+    run_config: Mapping[str, Any],
+    hardware_config: Mapping[str, Any],
+) -> bytes:
+    """构建阶段任务冻结配置正文（运行配置 + 硬件装配快照的规范 JSON）。
+
+    与 ``infrastructure.persistence.resume_files.build_stage_config_document_body``
+    逐字节一致，供应用层组装 ``FrozenDocument`` 而不反向依赖基础设施。
+    """
+    if not isinstance(run_config, Mapping):
+        raise TypeError("run_config 必须是配置映射")
+    if not isinstance(hardware_config, Mapping):
+        raise TypeError("hardware_config 必须是配置映射")
+    return json.dumps(
+        {
+            "schema_version": STAGE_CONFIG_DOCUMENT_SCHEMA_VERSION,
+            STAGE_CONFIG_DOCUMENT_RUN_CONFIG_KEY: dict(run_config),
+            STAGE_CONFIG_DOCUMENT_HARDWARE_KEY: dict(hardware_config),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+
+
 def verify_stage_task_config_snapshot(
     run_repository: RunRepositoryPort,
     resume_store: ResumeReadOnlyStorePort,
@@ -711,6 +738,8 @@ __all__ = [
     "RunInspection",
     "FileCheck",
     "RunSnapshot",
+    "STAGE_CONFIG_DOCUMENT_SCHEMA_VERSION",
+    "build_stage_config_document_body",
     "configuration_snapshot",
     "create_run_snapshot",
     "discard_unstarted_run",

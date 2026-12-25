@@ -35,6 +35,13 @@ from application.ports.run_repository import (
 )
 from application.ports.resume_store import ResumeStoreError
 from application.run_history_service import RunHistoryService
+from application.run_service import (
+    RunIntegrityError,
+    build_stage_config_document_body,
+    create_run_snapshot,
+    verify_stage_task_config_snapshot,
+)
+from application.ports.config_repository import ConfigurationLoadResult
 from application.resume.management_service import (
     ResumeDiscoveryService,
     ResumeManagementError,
@@ -44,6 +51,7 @@ from application.resume.management_service import (
 )
 from domain.resume.models import (
     AttemptOutcome,
+    TaskDeliveryStatus,
     AttemptRecord,
     CommittedPoint,
     CompletionMarkers,
@@ -71,6 +79,43 @@ from infrastructure.persistence.run_deletion import FileRunDeletion
 from infrastructure.persistence.run_repository import RunRepository
 from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
 from tests.support.process_crash import assert_crashes
+
+
+class _PersistentWalKeepers:
+    """测试级持有已提交未 checkpoint WAL 的常驻只读连接（析构/close_all 时关闭）。"""
+
+    def __init__(self) -> None:
+        self._keepers: list[sqlite3.Connection] = []
+
+    def open_for(self, db_path: Path) -> tuple[bytes, bytes]:
+        keeper = sqlite3.connect(str(db_path), isolation_level=None)
+        self._keepers.append(keeper)
+        keeper.execute("PRAGMA busy_timeout = 5000")
+        keeper.execute("PRAGMA wal_autocheckpoint = 0")
+        # 写页 1 元数据产生真实已提交 WAL 帧，不改动任何业务表行内容。
+        keeper.execute("PRAGMA user_version = 20261225")
+        reader = sqlite3.connect(str(db_path), isolation_level=None)
+        try:
+            reader.execute("PRAGMA query_only = ON")
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM stage_tasks").fetchone()
+            reader.execute("COMMIT")
+        finally:
+            reader.close()
+        wal_path = Path(f"{db_path}-wal")
+        main_bytes = Path(db_path).read_bytes()
+        wal_bytes = wal_path.read_bytes()
+        if not wal_bytes:
+            raise AssertionError("常驻连接持有下已提交 WAL 必须存在且非空")
+        return main_bytes, wal_bytes
+
+    def close_all(self) -> None:
+        while self._keepers:
+            conn = self._keepers.pop()
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
 
 
 RUN_ID = "20261224T100000Z_itest01"
@@ -573,6 +618,9 @@ class MultiProcessOwnershipTests(unittest.TestCase):
                     resume_store_factory=lambda p: SqliteResumeStore(
                         Path(p), journal_mode="WAL", create_schema=False
                     ),
+                    restart_store_factory=lambda p: SqliteResumeStore(
+                        Path(p), journal_mode="WAL", create_schema=True
+                    ),
                 )
                 discovery = ResumeDiscoveryService(store)
                 stage_task_id = f"{RUN_ID}:cable_loss"
@@ -792,31 +840,88 @@ class DiscoveryAndManagementInstrumentBoundaryTests(unittest.TestCase):
             with self.assertRaises(ResumeOwnershipError):
                 resume_in_active_lease(None, _safety_request(task_a), resume_start=start)
 
-            # 重新开始：新阶段任务身份创建，原任务不变。
-            new_run_id = "20261224T120000Z_newcont"
-            new_store = SqliteResumeStore(
-                _prepare_container_db(repository, new_run_id),
-                journal_mode="WAL",
-            )
-            replacement_request = _build_task_request(new_run_id, "cable_loss")
-            multi_management = ResumeManagementService(
-                store,
-                ownership=ownership,
-                storage_locks=repository,
-                store_for_run=lambda rid: store if rid == RUN_ID else new_store,
-            )
-            restarted = multi_management.restart_task(
-                RestartResumeTaskRequest(
-                    original_stage_task_id=task_a,
-                    replacement=replacement_request,
+            # 重新开始：迁移到真实 run_repository + resume_store_factory + restart_store_factory
+            # 与真实有效 create_run_snapshot 原容器路径（不预建 new_store，不传 store_for_run）。
+            with tempfile.TemporaryDirectory() as restart_tmp:
+                restart_root = Path(restart_tmp) / "runs"
+                restart_repo = RunRepository(restart_root)
+                restart_ownership = ResumeSessionOwnership(restart_root)
+                orig_run = "20261224T119900Z_origcfg"
+                orig_snap = _create_valid_run_snapshot(
+                    restart_repo, orig_run
                 )
-            )
-            self.assertEqual(restarted.summary.stage_task_id, replacement_request.identity.stage_task_id)
-            self.assertEqual(store.read_summary(task_a).display_name, "线损-显式命名")
-            self.assertIsNotNone(store.read_summary(task_a))
+                orig_config_store = SqliteResumeStore.for_production(
+                    orig_snap.run_directory / "resume.sqlite3", create_schema=True
+                )
+                orig_run_config = restart_repo.read_config(orig_run)
+                orig_hw_config = restart_repo.read_run_json(
+                    orig_run, "inputs/hardware_config.json"
+                )
+                orig_req = CreateResumeTaskRequest(
+                    identity=StageTaskIdentity.create(orig_run, "cable_loss"),
+                    grid=_build_task_request(orig_run, "cable_loss").grid,
+                    created_at=CREATED_AT,
+                    frozen_documents=(
+                        FrozenDocument(
+                            stage_task_id=f"{orig_run}:cable_loss",
+                            kind=FrozenDocumentKind.CONFIG,
+                            schema_version="stage-config/1.0",
+                            body=build_stage_config_document_body(
+                                orig_run_config, orig_hw_config
+                            ),
+                        ),
+                        FrozenDocument(
+                            stage_task_id=f"{orig_run}:cable_loss",
+                            kind=FrozenDocumentKind.CALIBRATION,
+                            schema_version="1.0",
+                            body=b'{"path1":[0.25,0.5]}',
+                            source_path="inputs/calibration_source.json",
+                        ),
+                    ),
+                )
+                orig_config_store.create_task(orig_req)
+                orig_config_store.update_display_name(
+                    f"{orig_run}:cable_loss", "线损-显式命名"
+                )
+                restart_new_run = "20261224T120000Z_newcont"
+                restart_mgmt = ResumeManagementService(
+                    orig_config_store,
+                    ownership=restart_ownership,
+                    storage_locks=restart_repo,
+                    run_repository=restart_repo,
+                    resume_store_factory=lambda p: SqliteResumeStore.for_production(
+                        Path(p), create_schema=False
+                    ),
+                    restart_store_factory=lambda p: SqliteResumeStore.for_production(
+                        Path(p), create_schema=True
+                    ),
+                )
+                restarted = restart_mgmt.restart_task(
+                    RestartResumeTaskRequest(
+                        original_stage_task_id=f"{orig_run}:cable_loss",
+                        replacement=_build_task_request(restart_new_run, "cable_loss"),
+                    )
+                )
+                self.assertEqual(
+                    restarted.summary.stage_task_id,
+                    f"{restart_new_run}:cable_loss",
+                )
+                self.assertTrue(
+                    (
+                        restart_repo.layout(restart_new_run).run_directory
+                        / "resume.sqlite3"
+                    ).is_file()
+                )
+                self.assertEqual(
+                    orig_config_store.read_summary(f"{orig_run}:cable_loss").display_name,
+                    "线损-显式命名",
+                )
 
             # 删除阶段任务：task_a 已有 STOPPED 关闭尝试、交付态 MEASURING、无 ACTIVE，
             # 属生命周期 STOPPED 可删集成正例；只删目标行并写持久墓碑，保留 task_b。
+            # task_a 已在前面改名为“线损-显式命名”，断言重启只读原库未改动该命名。
+            self.assertEqual(store.read_summary(task_a).display_name, "线损-显式命名")
+            self.assertIsNotNone(store.read_summary(task_a))
             management.delete_task(DeleteResumeTaskRequest(stage_task_id=task_a))
             remaining_ids = [item.stage_task_id for item in store.list_tasks()]
             self.assertEqual(remaining_ids, [task_b])
@@ -846,9 +951,89 @@ class DiscoveryAndManagementInstrumentBoundaryTests(unittest.TestCase):
             self.assertEqual(fake.call_count, 0, f"仪器被意外调用: {fake.calls}")
 
 
-def _prepare_container_db(repository: RunRepository, run_id: str) -> Path:
-    layout, _ = repository.create_run({"demo": run_id}, run_id=run_id)
-    return layout.resume_store_path
+def _restart_valid_run_config():
+    from domain.configuration.document import RunConfiguration
+    from domain.configuration.mapping import (
+        InstrumentMapping,
+        PowerSupplyMapping,
+        RunResourceMapping,
+    )
+    from domain.configuration.plan import TestPlan
+    from domain.configuration.validation_document import validate_run_configuration
+
+    plan = TestPlan(
+        schema_version="1.2",
+        frequencies=[2.2, 2.4],
+        start_power=-10.0,
+        stop_power=0.0,
+        power_step=1.0,
+        power_reference="dut_input",
+        compression_point="5dB",
+        attenuator_value=30.0,
+        max_input_power=30.0,
+        drain_channel={"supply_id": "PS", "channel": "CH1"},
+        channel_settings=[
+            {
+                "supply_id": "PS",
+                "channel": "CH1",
+                "voltage": 2.0,
+                "current": 1.0,
+                "voltage_protection": None,
+                "current_protection": None,
+                "unit_voltage": "V",
+                "unit_current": "A",
+            }
+        ],
+        driver_enabled=False,
+    )
+    mapping = RunResourceMapping(
+        schema_version="1.2",
+        instruments={
+            "signal_generator": InstrumentMapping("SG", "sim::sg"),
+            "spectrum_analyzer": InstrumentMapping("SA", "sim::sa"),
+        },
+        power_supplies={
+            "PS": PowerSupplyMapping(
+                label="PS",
+                model="PS",
+                full_code="PS",
+                device_key="sim:ps",
+                visa_address="sim::ps",
+            )
+        },
+        dut_power_plan={
+            "power_sequence": [{"supply_id": "PS", "channel": "CH1"}],
+            "inter_channel_delay_s": 0.0,
+        },
+        driver_power_plan={"power_sequence": [], "inter_channel_delay_s": 0.0},
+    )
+    cfg = RunConfiguration(test_plan=plan, run_mapping=mapping)
+    validation = validate_run_configuration(cfg)
+    assert validation.valid, [i.message for i in validation.errors]
+    return cfg, ConfigurationLoadResult(configuration=cfg, validation=validation)
+
+
+def _create_valid_run_snapshot(repository: RunRepository, run_id: str):
+    from datetime import datetime, timezone
+
+    cfg, loaded = _restart_valid_run_config()
+    hardware_config = {
+        "test_frequencies": [2.2, 2.4],
+        "instruments": {
+            "signal_generator": {"model": "SG", "address": "sim::sg", "enabled": True},
+            "spectrum_analyzer": {"model": "SA", "address": "sim::sa", "enabled": True},
+        },
+    }
+    now = datetime(2026, 12, 24, 10, 0, 0, tzinfo=timezone.utc)
+    snapshot = create_run_snapshot(
+        loaded,
+        run_repository=repository,
+        run_id=run_id,
+        hardware_config=hardware_config,
+        now=now,
+    )
+    assert snapshot.run_id == run_id
+    return snapshot
 
 
 class DeletionSingleProtocolTests(unittest.TestCase):
@@ -3065,6 +3250,799 @@ class RealCrossProcessS14dRegressionTests(unittest.TestCase):
                         tuple(r for r in before_snap[table] if dict(r).get("stage_task_id") == sibling),
                     )
                 self.assertEqual(self.instrument.calls, [])
+
+
+class _TrackedManagementPorts:
+    """跟踪会话守卫与短存储锁当前持有集合的端口代理（非重入透传真实实现）。"""
+
+    def __init__(self, ownership, storage_locks):
+        self._ownership = ownership
+        self._storage_locks = storage_locks
+        self.active_guards: set[str] = set()
+        self.active_storage: set[str] = set()
+        self.events: list[str] = []
+
+    def is_session_active(self, run_id: str) -> bool:
+        return self._ownership.is_session_active(run_id)
+
+    def hold_session_guard(self, run_id: str, *, timeout: float = 0.0, operation: str = "management"):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _ctx():
+            with self._ownership.hold_session_guard(run_id, timeout=timeout, operation=operation):
+                self.active_guards.add(run_id)
+                self.events.append(f"guard_enter:{run_id}:{operation}")
+                try:
+                    yield
+                finally:
+                    self.events.append(f"guard_exit:{run_id}:{operation}")
+                    self.active_guards.discard(run_id)
+
+        return _ctx()
+
+    def hold_storage_lock(self, run_id: str, *, operation: str = "storage", timeout=None):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _ctx():
+            kwargs = {"operation": operation}
+            if timeout is not None:
+                kwargs["timeout"] = timeout
+            with self._storage_locks.hold_storage_lock(run_id, **kwargs):
+                self.active_storage.add(run_id)
+                self.events.append(f"storage_enter:{run_id}:{operation}")
+                try:
+                    yield
+                finally:
+                    self.events.append(f"storage_exit:{run_id}:{operation}")
+                    self.active_storage.discard(run_id)
+
+        return _ctx()
+
+
+def _dir_sha256_map(root: Path) -> dict[str, str]:
+    if not root.exists():
+        return {}
+    return {
+        path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def _bypass_restart_dto(original_stage_task_id: str, replacement: CreateResumeTaskRequest) -> RestartResumeTaskRequest:
+    req = object.__new__(RestartResumeTaskRequest)
+    object.__setattr__(req, "original_stage_task_id", original_stage_task_id)
+    object.__setattr__(req, "replacement", replacement)
+    return req
+
+
+class RestartTaskS14eIntegrationTests(unittest.TestCase):
+    """S1.4e ①②③④：真实 `RunRepository` + `SqliteResumeStore` 默认装配重启正反对照与补偿。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._keepers = _PersistentWalKeepers()
+        self.addCleanup(self._keepers.close_all)
+        self.base = Path(self._tmp.name)
+        self.root = self.base / "runs"
+        self.repo = RunRepository(self.root)
+        self.ownership = ResumeSessionOwnership(self.root)
+        self.instrument = FakeInstrumentPort()
+        self.tracked = _TrackedManagementPorts(self.ownership, self.repo)
+
+    @staticmethod
+    def _noncreate_factory(path):
+        return SqliteResumeStore.for_production(Path(path), create_schema=False)
+
+    @staticmethod
+    def _restart_create_factory(path):
+        return SqliteResumeStore.for_production(Path(path), create_schema=True)
+
+    def _make_mgmt(self, default_store, *, restart_factory=..., repo=..., run_factory=...):
+        return ResumeManagementService(
+            default_store,
+            ownership=self.ownership,
+            storage_locks=self.repo,
+            run_repository=self.repo if repo is ... else repo,
+            resume_store_factory=(
+                self._noncreate_factory if run_factory is ... else run_factory
+            ),
+            restart_store_factory=(
+                self._restart_create_factory if restart_factory is ... else restart_factory
+            ),
+        )
+
+    def _create_original_fixture(self, run_id: str, stage: str = "cable_loss"):
+        snap = _create_valid_run_snapshot(self.repo, run_id)
+        layout = self.repo.layout(run_id)
+        db_path = Path(layout.resume_store_path)
+        store = SqliteResumeStore.for_production(db_path, create_schema=True)
+        run_config = self.repo.read_config(run_id)
+        hw_config = self.repo.read_run_json(run_id, "inputs/hardware_config.json")
+        identity = StageTaskIdentity.create(run_id, stage)
+        base_req = _s14d_build_request(run_id, stage, CREATED_AT)
+        cal_doc = FrozenDocument(
+            stage_task_id=identity.stage_task_id,
+            kind=FrozenDocumentKind.CALIBRATION,
+            schema_version="1.0",
+            body=json.dumps(
+                {"cable_loss_calibration": [0.5, 0.75], "unit": "dB", "note": "校准"},
+                ensure_ascii=False,
+            ).encode("utf-8"),
+            source_path="inputs/calibration_source.json",
+        ) if stage == "cable_loss" else None
+        docs = [
+            FrozenDocument(
+                stage_task_id=identity.stage_task_id,
+                kind=FrozenDocumentKind.CONFIG,
+                schema_version="stage-config/1.0",
+                body=build_stage_config_document_body(run_config, hw_config),
+            )
+        ]
+        if cal_doc is not None:
+            docs.append(cal_doc)
+        req = CreateResumeTaskRequest(
+            identity=identity,
+            grid=base_req.grid,
+            created_at=CREATED_AT,
+            frozen_documents=tuple(docs),
+        )
+        store.create_task(req)
+        sid = identity.stage_task_id
+        _s14d_commit_coord(store, sid, stage, 1.0)
+        if stage == "cable_loss":
+            _s14d_commit_coord(store, sid, stage, 2.0)
+        store.update_display_name(sid, f"原始-{stage}-名称")
+        # 已关闭的 STOPPED 尝试与中断记录（验证不继承尝试/中断历史）
+        store.save_attempt(
+            sid,
+            AttemptRecord(
+                stage_task_id=sid,
+                attempt_id=1,
+                started_at=CREATED_AT,
+                ended_at="2026-12-24T10:05:00Z",
+                outcome=AttemptOutcome.STOPPED,
+                interruption=InterruptionRecord(
+                    stage_task_id=sid,
+                    attempt_id=1,
+                    started_at=CREATED_AT,
+                    interrupted_at="2026-12-24T10:05:00Z",
+                    time_known=True,
+                    reason_known=True,
+                    kind=InterruptionKind.MANUAL_STOP,
+                    abnormal=False,
+                ),
+            ),
+        )
+        # 兄弟阶段任务（验证新库只有目标新阶段任务，原库兄弟不变）
+        sibling_stage = "amplifier" if stage != "amplifier" else "cable_loss"
+        sibling_req = _s14d_build_request(run_id, sibling_stage, "2026-12-24T10:01:00Z")
+        store.create_task(sibling_req)
+        _s14d_commit_coord(store, sibling_req.identity.stage_task_id, sibling_stage, 1.0)
+        return store, db_path, sid, sibling_req.identity.stage_task_id
+
+    def test_b6_restart_writes_replacement_into_its_own_container(self):
+        for idx, stage in enumerate(("cable_loss", "amplifier")):
+            with self.subTest(stage=stage):
+                base = self.base / f"pos{idx}"
+                base.mkdir(parents=True, exist_ok=True)
+                root = base / "runs"
+                repository = RunRepository(root)
+                ownership = ResumeSessionOwnership(root)
+                instrument = FakeInstrumentPort()
+                orig_run = f"20261225T0100{idx:02d}Z_origs14e"[:27]
+                new_run = f"20261225T0200{idx:02d}Z_news14e"[:27]
+                snap = _create_valid_run_snapshot(repository, orig_run)
+                layout = repository.layout(orig_run)
+                db_path = Path(layout.resume_store_path)
+                writer = SqliteResumeStore.for_production(db_path, create_schema=True)
+                run_config = repository.read_config(orig_run)
+                hw_config = repository.read_run_json(orig_run, "inputs/hardware_config.json")
+                base_req = _s14d_build_request(orig_run, stage, CREATED_AT)
+                identity = StageTaskIdentity.create(orig_run, stage)
+                docs = [
+                    FrozenDocument(
+                        stage_task_id=identity.stage_task_id,
+                        kind=FrozenDocumentKind.CONFIG,
+                        schema_version="stage-config/1.0",
+                        body=build_stage_config_document_body(run_config, hw_config),
+                    )
+                ]
+                if stage == "cable_loss":
+                    docs.append(
+                        FrozenDocument(
+                            stage_task_id=identity.stage_task_id,
+                            kind=FrozenDocumentKind.CALIBRATION,
+                            schema_version="1.0",
+                            body='{"cable_loss_calibration":[0.5,0.75],"note":"冻结校准"}'.encode("utf-8"),
+                            source_path="inputs/calibration_source.json",
+                        )
+                    )
+                store_req = CreateResumeTaskRequest(
+                    identity=identity,
+                    grid=base_req.grid,
+                    created_at=CREATED_AT,
+                    frozen_documents=tuple(docs),
+                )
+                writer.create_task(store_req)
+                sid = identity.stage_task_id
+                _s14d_commit_coord(writer, sid, stage, 1.0)
+                _s14d_commit_coord(writer, sid, stage, 2.0)
+                writer.save_attempt(
+                    sid,
+                    AttemptRecord(
+                        stage_task_id=sid,
+                        attempt_id=1,
+                        started_at=CREATED_AT,
+                        ended_at="2026-12-24T10:05:00Z",
+                        outcome=AttemptOutcome.STOPPED,
+                        interruption=InterruptionRecord(
+                            stage_task_id=sid,
+                            attempt_id=1,
+                            started_at=CREATED_AT,
+                            interrupted_at="2026-12-24T10:05:00Z",
+                            time_known=True,
+                            reason_known=True,
+                            kind=InterruptionKind.MANUAL_STOP,
+                            abnormal=False,
+                        ),
+                    ),
+                )
+                sibling_req = _s14d_build_request(
+                    orig_run, "amplifier" if stage != "amplifier" else "cable_loss", "2026-12-24T10:01:00Z"
+                )
+                writer.create_task(sibling_req)
+                _s14d_commit_coord(writer, sibling_req.identity.stage_task_id, sibling_req.identity.stage, 1.0)
+
+                # keeper 锁定未 checkpoint 已提交 WAL，保证读取前后主库与 WAL 字节可逐字节对比
+                main_before, wal_before = self._keepers.open_for(db_path)
+                wal_path = Path(f"{db_path}-wal")
+
+                tables_before = _s14d_tables_snapshot(db_path)
+                orig_detail_before = writer.load_task(sid)
+                sibling_before = writer.load_task(sibling_req.identity.stage_task_id)
+                manifest_sha_before = _sha256_hex(Path(layout.manifest_path))
+
+                new_layout = repository.layout(new_run)
+                self.assertFalse(Path(new_layout.run_directory).exists(), "事先不预建 new_run_id 目录")
+
+                # 运行探针：create_run 只由 restart_task 内部以 new_run_id 调用，且调用时不持有 storage 锁
+                tracked = _TrackedManagementPorts(ownership, repository)
+                real_create_run = repository.create_run
+                create_run_calls: list[str] = []
+
+                def spy_create_run(config, *, run_id=None, **kwargs):
+                    self.assertEqual(tracked.active_storage, set(), "create_run_snapshot 不得持有 _storage_context")
+                    self.assertEqual(tracked.active_guards, set(), "create_run_snapshot 在守卫块外执行")
+                    create_run_calls.append(run_id)
+                    return real_create_run(config, run_id=run_id, **kwargs)
+
+                default_store = writer
+                mgmt = ResumeManagementService(
+                    default_store,
+                    ownership=tracked,
+                    storage_locks=tracked,
+                    run_repository=repository,
+                    resume_store_factory=self._noncreate_factory,
+                    restart_store_factory=self._restart_create_factory,
+                    clock=lambda: "2026-12-25T03:00:00Z",
+                )
+                replacement_req = _s14d_build_request(
+                    new_run, stage, created_at="2026-12-25T02:59:00Z"
+                )
+                with patch.object(repository, "create_run", side_effect=spy_create_run) as create_probe:
+                    self.assertEqual(create_probe.call_count, 0, "create_run 不得由测试预调用")
+                    restarted = mgmt.restart_task(
+                        RestartResumeTaskRequest(
+                            original_stage_task_id=sid,
+                            replacement=replacement_req,
+                        )
+                    )
+                self.assertEqual(create_run_calls, [new_run])
+                self.assertEqual(create_probe.call_count, 1)
+
+                try:
+                    new_sid = f"{new_run}:{stage}"
+                    self.assertEqual(restarted.summary.stage_task_id, new_sid)
+                    self.assertNotEqual(new_run, orig_run)
+                    self.assertEqual(restarted.summary.stage, stage)
+                    self.assertEqual(restarted.summary.measurement_type, orig_detail_before.summary.measurement_type)
+                    self.assertEqual(
+                        restarted.summary.formal_result_schema_version,
+                        orig_detail_before.summary.formal_result_schema_version,
+                    )
+                    self.assertTrue(restarted.summary.created_at.endswith("Z"))
+                    self.assertNotEqual(restarted.summary.created_at, orig_detail_before.summary.created_at)
+                    self.assertEqual(restarted.summary.created_at, "2026-12-25T03:00:00Z")
+
+                    new_dir = Path(new_layout.run_directory)
+                    self.assertTrue(new_dir.is_dir())
+                    self.assertTrue((new_dir / "manifest.json").is_file())
+                    self.assertTrue((new_dir / "config.json").is_file())
+                    self.assertTrue((new_dir / "inputs" / "hardware_config.json").is_file())
+                    self.assertTrue(Path(new_layout.resume_store_path).is_file())
+                    new_manifest = repository.load_manifest(new_run)
+                    self.assertEqual(new_manifest.run_id, new_run)
+                    self.assertIs(new_manifest.status, RunStatus.CREATED)
+                    new_cfg_json = repository.read_config(new_run)
+                    self.assertEqual(new_cfg_json["run_id"], new_run)
+
+                    # 只读独立连接重开新库核实物理库内只有这一个新任务、墓碑 0、无历史行
+                    new_ro = SqliteResumeStore(
+                        Path(new_layout.resume_store_path), read_only=True, create_schema=False
+                    )
+                    new_listed = new_ro.list_tasks()
+                    self.assertEqual([s.stage_task_id for s in new_listed], [new_sid])
+                    new_tables = _s14d_tables_snapshot(Path(new_layout.resume_store_path))
+                    self.assertEqual(new_tables["retired_stage_task_ids"], ())
+                    self.assertEqual(new_tables["attempts"], ())
+                    self.assertEqual(new_tables["interruptions"], ())
+                    self.assertEqual(new_tables["recoveries"], ())
+                    self.assertEqual(new_tables["scan_rounds"], ())
+                    self.assertEqual(len(new_tables["points"]), 0)
+                    self.assertEqual(restarted.points, ())
+                    self.assertEqual(restarted.attempts, ())
+                    self.assertEqual(restarted.recoveries, ())
+                    self.assertEqual(restarted.rounds, ())
+                    self.assertIs(restarted.summary.delivery_status, TaskDeliveryStatus.MEASURING)
+                    self.assertEqual(restarted.summary.progress.committed_valid_points, 0)
+                    self.assertIsNone(restarted.summary.progress.last_committed)
+                    self.assertEqual(len(restarted.frozen_documents), len(docs))
+
+                    # verify_stage_task_config_snapshot 通过且 CONFIG 正文来自新容器落盘快照
+                    new_store_check = self._restart_create_factory(Path(new_layout.resume_store_path))
+                    verified_doc = verify_stage_task_config_snapshot(repository, new_store_check, new_sid)
+                    self.assertEqual(verified_doc.kind, FrozenDocumentKind.CONFIG)
+                    import json as _json
+
+                    parsed_cfg = _json.loads(verified_doc.body.decode("utf-8"))
+                    self.assertEqual(parsed_cfg["run_config"], new_cfg_json)
+                    self.assertEqual(
+                        parsed_cfg["hardware_config"],
+                        repository.read_run_json(new_run, "inputs/hardware_config.json"),
+                    )
+                    if stage == "cable_loss":
+                        orig_cal = orig_detail_before
+                        orig_cal_sha = next(r.sha256 for r in orig_cal.frozen_documents if r.kind is FrozenDocumentKind.CALIBRATION)
+                        new_cal_sha = next(r.sha256 for r in restarted.frozen_documents if r.kind is FrozenDocumentKind.CALIBRATION)
+                        self.assertEqual(new_cal_sha, orig_cal_sha)
+                    else:
+                        self.assertFalse(
+                            any(r.kind is FrozenDocumentKind.CALIBRATION for r in restarted.frozen_documents)
+                        )
+
+                    # 原库主文件与已提交 WAL 字节/SHA-256 与原阶段行前后完全相等，原任务独立加载一致
+                    self.assertEqual(db_path.read_bytes(), main_before)
+                    self.assertEqual(hashlib.sha256(db_path.read_bytes()).hexdigest(), hashlib.sha256(main_before).hexdigest())
+                    self.assertTrue(wal_path.is_file())
+                    self.assertEqual(wal_path.read_bytes(), wal_before)
+                    self.assertEqual(hashlib.sha256(wal_path.read_bytes()).hexdigest(), hashlib.sha256(wal_before).hexdigest())
+                    self.assertEqual(_s14d_tables_snapshot(db_path), tables_before)
+                    self.assertEqual(writer.load_task(sid), orig_detail_before)
+                    self.assertEqual(writer.load_task(sibling_req.identity.stage_task_id), sibling_before)
+                    self.assertEqual(_sha256_hex(Path(layout.manifest_path)), manifest_sha_before)
+                    orig_ro = SqliteResumeStore(db_path, read_only=True, create_schema=False)
+                    self.assertEqual(ResumeDiscoveryService(orig_ro).load_task(sid), orig_detail_before)
+                    self.assertEqual(tracked.active_guards, set())
+                    self.assertEqual(tracked.active_storage, set())
+                    self.assertEqual(instrument.call_count, 0)
+                finally:
+                    self._keepers.close_all()
+
+    def test_b6_fixture_setup_helper_positive_default_store_decoy(self):
+        """默认库句柄故意指向另一个运行 B 的库作诱饵：restart 只写新容器库，绝不写 B 库或原库。"""
+        store_a, db_a, sid_a, _sib_a = self._create_original_fixture(RUN_ID, "cable_loss")
+        run_b = OTHER_RUN_ID
+        _store_b, db_b, sid_b, _sib_b = self._create_original_fixture(run_b, "amplifier")
+        main_a, wal_a = self._keepers.open_for(db_path=db_a)
+        wal_path_a = Path(f"{db_a}-wal")
+        db_b_files_before = _dir_sha256_map(Path(self.repo.layout(run_b).run_directory))
+        try:
+            new_run = "20261225T030000Z_decoyok"
+            # default_store 故意传 _store_b（run_B 的库），若 restart 错用 default_store 必然写进 B 库
+            mgmt = self._make_mgmt(_store_b)
+            detail = mgmt.restart_task(
+                RestartResumeTaskRequest(
+                    original_stage_task_id=sid_a,
+                    replacement=_s14d_build_request(new_run, "cable_loss"),
+                )
+            )
+            self.assertEqual(detail.summary.stage_task_id, f"{new_run}:cable_loss")
+            self.assertEqual(_dir_sha256_map(Path(self.repo.layout(run_b).run_directory)), db_b_files_before)
+            self.assertNotIn(f"{new_run}:cable_loss", [s.stage_task_id for s in _store_b.list_tasks()])
+            self.assertEqual(db_a.read_bytes(), main_a)
+            self.assertEqual(wal_path_a.read_bytes(), wal_a)
+            self.assertIsNotNone(store_a.load_task(sid_a))
+            self.assertIsNotNone(detail.summary)
+        finally:
+            self._keepers.close_all()
+
+    def test_restart_rejection_matrix_real_repository(self):
+        store_a, db_a, sid_a, _ = self._create_original_fixture(RUN_ID, "cable_loss")
+        main_a, wal_a = self._keepers.open_for(db_a)
+        wal_path_a = Path(f"{db_a}-wal")
+        rows_before = _s14d_tables_snapshot(db_a)
+        dirs_before = {p.name for p in self.root.iterdir() if p.is_dir()}
+        mgmt = self._make_mgmt(store_a)
+
+        from domain.resume.models import ResumeContractError
+
+        # 1) same run_id 与换 stage：DTO 直接构造先拒绝
+        for new_run, stage in ((RUN_ID, "cable_loss"), (RUN_ID, "amplifier"), ("20261225T031000Z_stgmis", "driver_mapping")):
+            with self.subTest(kind="dto_reject", new_run=new_run, stage=stage):
+                with self.assertRaises(ResumeContractError):
+                    RestartResumeTaskRequest(
+                        original_stage_task_id=sid_a,
+                        replacement=_s14d_build_request(new_run, stage),
+                    )
+
+        # 2) 绕过 DTO __post_init__：服务层二次防御在创建任何目录前拒绝
+        bypass_cases = (
+            _bypass_restart_dto(sid_a, _s14d_build_request(RUN_ID, "cable_loss")),
+            _bypass_restart_dto(sid_a, _s14d_build_request(RUN_ID, "amplifier")),
+            _bypass_restart_dto(sid_a, _s14d_build_request("20261225T031001Z_stgbyp", "driver_mapping")),
+        )
+        for req in bypass_cases:
+            with self.subTest(kind="service_defense", target=req.replacement.identity.stage_task_id):
+                with self.assertRaises(ResumeManagementError) as caught:
+                    mgmt.restart_task(req)
+                self.assertIn(caught.exception.reason_code, {"restart_identity_invalid", "stage_mismatch"})
+        self.assertEqual({p.name for p in self.root.iterdir() if p.is_dir()}, dirs_before)
+        self.assertEqual(db_a.read_bytes(), main_a)
+        self.assertEqual(wal_path_a.read_bytes(), wal_a)
+
+        # 3) 目标容器路径预置已存在：空目录、仅 manifest.json、仅 resume.sqlite3、完整运行
+        pre_cases = ("empty_dir", "manifest_only", "db_only", "full_run")
+        for idx, kind in enumerate(pre_cases):
+            with self.subTest(kind=kind):
+                target_run = f"20261225T0320{idx:02d}Z_preex"
+                target_dir = self.root / target_run
+                if kind == "full_run":
+                    _create_valid_run_snapshot(self.repo, target_run)
+                else:
+                    target_dir.mkdir(parents=True)
+                    if kind == "manifest_only":
+                        (target_dir / "manifest.json").write_bytes(b'{"sentinel":"manifest"}')
+                    elif kind == "db_only":
+                        (target_dir / "resume.sqlite3").write_bytes(b"SENTINEL-RESUME-SQLITE")
+                files_before = _dir_sha256_map(target_dir)
+                dirs_now = {p.name for p in self.root.iterdir() if p.is_dir()}
+                with self.assertRaises(ResumeManagementError) as caught:
+                    mgmt.restart_task(
+                        RestartResumeTaskRequest(
+                            original_stage_task_id=sid_a,
+                            replacement=_s14d_build_request(target_run, "cable_loss"),
+                        )
+                    )
+                self.assertEqual(caught.exception.reason_code, "run_id_already_exists")
+                self.assertEqual(_dir_sha256_map(target_dir), files_before, "已存在目标文件不得被覆盖")
+                self.assertEqual({p.name for p in self.root.iterdir() if p.is_dir()}, dirs_now)
+                self.assertEqual(db_a.read_bytes(), main_a)
+                self.assertEqual(wal_path_a.read_bytes(), wal_a)
+
+        # 4) run_repository / resume_store_factory / restart_store_factory 为 None：restart_dependency_unavailable 零回退
+        # self.store 故意放无关诱饵库 decoy_store，其行数/主库字节/SHA-256 与原库 A 都不得变化
+        decoy_run = "20261225T029999Z_decoy"
+        decoy_store, decoy_db, _decoy_sid, _decoy_sib = self._create_original_fixture(
+            decoy_run, "cable_loss"
+        )
+        decoy_main_before = decoy_db.read_bytes()
+        decoy_sha_before = hashlib.sha256(decoy_main_before).hexdigest()
+        decoy_rows_before = len(decoy_store.list_tasks())
+        for kwargs in (
+            dict(repo=None),
+            dict(run_factory=None),
+            dict(restart_factory=None),
+        ):
+            with self.subTest(missing_dep=tuple(kwargs)[0]):
+                m = self._make_mgmt(decoy_store, **kwargs)
+                for s in (store_a, decoy_store):
+                    calls_before = len(s.list_tasks())
+                    with self.assertRaises(ResumeManagementError) as caught:
+                        m.restart_task(
+                            RestartResumeTaskRequest(
+                                original_stage_task_id=sid_a,
+                                replacement=_s14d_build_request("20261225T033000Z_nodep", "cable_loss"),
+                            )
+                        )
+                    self.assertEqual(caught.exception.reason_code, "restart_dependency_unavailable")
+                    self.assertEqual(len(s.list_tasks()), calls_before)
+                    self.assertFalse((self.root / "20261225T033000Z_nodep").exists())
+                self.assertEqual(db_a.read_bytes(), main_a)
+                self.assertEqual(wal_path_a.read_bytes(), wal_a)
+                self.assertEqual(decoy_db.read_bytes(), decoy_main_before)
+                self.assertEqual(
+                    hashlib.sha256(decoy_db.read_bytes()).hexdigest(), decoy_sha_before
+                )
+                self.assertEqual(len(decoy_store.list_tasks()), decoy_rows_before)
+
+        # 5) 原任务已墓碑化（经 S1.4d delete_task 删除）→ original_stage_task_retired 且墓碑不变
+        retired_run = "20261225T034000Z_retorig"
+        r_store, r_db, r_sid, _ = self._create_original_fixture(retired_run, "cable_loss")
+        # 先停掉进度便于满足删除守卫（本任务交付态仍 MEASURING，无 ACTIVE，可删）
+        self.assertIsNone(
+            self._make_mgmt(r_store).delete_task(DeleteResumeTaskRequest(stage_task_id=r_sid))
+        )
+        main_r, wal_r = self._keepers.open_for(r_db)
+        wal_pr = Path(f"{r_db}-wal")
+        rows_r_before = _s14d_tables_snapshot(r_db)
+        tomb_before = rows_r_before["retired_stage_task_ids"]
+        self.assertEqual(len(tomb_before), 1)
+        with self.assertRaises(ResumeManagementError) as ret_err:
+            self._make_mgmt(r_store).restart_task(
+                RestartResumeTaskRequest(
+                    original_stage_task_id=r_sid,
+                    replacement=_s14d_build_request("20261225T034099Z_retn", "cable_loss"),
+                )
+            )
+        self.assertEqual(ret_err.exception.reason_code, "original_stage_task_retired")
+        self.assertEqual(_s14d_tables_snapshot(r_db)["retired_stage_task_ids"], tomb_before)
+        self.assertFalse((self.root / "20261225T034099Z_retn").exists())
+        self.assertEqual(r_db.read_bytes(), main_r)
+        self.assertEqual(wal_pr.read_bytes(), wal_r)
+        self.assertEqual(_s14d_tables_snapshot(db_a), rows_before)
+        self._keepers.close_all()
+        self.assertEqual(self.instrument.calls, [])
+
+    def test_restart_fault_injection_compensation_matrix_real_repository(self):
+        cases = (
+            "a_create_run_internal",
+            "b_hardware_freeze_write",
+            "c_create_task_write_stage",
+            "d_after_create_before_verify",
+            "d2_during_verify_snapshot",
+            "e_load_task_after_verify",
+            "f_comp_tamper_running",
+            "g_comp_tamper_run_id",
+            "h_comp_tamper_stage_status",
+        )
+        for case_idx, case_name in enumerate(cases):
+            with self.subTest(case=case_name):
+                self._run_fault_case(case_name, case_idx)
+
+    def _run_fault_case(self, case_name: str, case_idx: int) -> None:
+        base = self.base / f"fault_{case_idx}"
+        base.mkdir(parents=True, exist_ok=True)
+        root = base / "runs"
+        repository = RunRepository(root)
+        ownership = ResumeSessionOwnership(root)
+        orig_run = f"20261225T0400{case_idx:02d}Z_forig"[:27]
+        unrelated_run = f"20261225T0500{case_idx:02d}Z_funrel"[:27]
+        new_run = f"20261225T0600{case_idx:02d}Z_fnew"[:27]
+        _create_valid_run_snapshot(repository, orig_run)
+        _create_valid_run_snapshot(repository, unrelated_run)
+        orig_layout = repository.layout(orig_run)
+        unrel_layout = repository.layout(unrelated_run)
+        orig_db = Path(orig_layout.resume_store_path)
+        unrel_db = Path(unrel_layout.resume_store_path)
+        orig_store = SqliteResumeStore.for_production(orig_db, create_schema=True)
+        unrel_store = SqliteResumeStore.for_production(unrel_db, create_schema=True)
+        orig_req = _s14d_build_request(orig_run, "cable_loss")
+        orig_store.create_task(orig_req)
+        _s14d_commit_coord(orig_store, orig_req.identity.stage_task_id, "cable_loss", 1.0)
+        unrel_req = _s14d_build_request(unrelated_run, "cable_loss")
+        unrel_store.create_task(unrel_req)
+        _s14d_commit_coord(unrel_store, unrel_req.identity.stage_task_id, "cable_loss", 1.0)
+
+        main_o, wal_o = self._keepers.open_for(orig_db)
+        wal_po = Path(f"{orig_db}-wal")
+        main_u, wal_u = self._keepers.open_for(unrel_db)
+        wal_pu = Path(f"{unrel_db}-wal")
+        non_sqlite_orig = {
+            k: v for k, v in _dir_sha256_map(Path(orig_layout.run_directory)).items()
+            if not k.startswith("resume.sqlite3")
+        }
+        non_sqlite_unrel = {
+            k: v for k, v in _dir_sha256_map(Path(unrel_layout.run_directory)).items()
+            if not k.startswith("resume.sqlite3")
+        }
+        orig_rows_before = _s14d_tables_snapshot(orig_db)
+        unrel_rows_before = _s14d_tables_snapshot(unrel_db)
+
+        tracked = _TrackedManagementPorts(ownership, repository)
+        discard_calls: list[str] = []
+        create_calls: list[str] = []
+        real_discard_run = repository.discard_run
+        real_create_run = repository.create_run
+
+        def spy_discard_run(run_id, **kwargs):
+            self.assertEqual(tracked.active_storage, set(), "补偿 discard_run 不得持有 _storage_context")
+            self.assertEqual(tracked.active_guards, set(), "补偿 discard_run 不得持有会话守卫")
+            discard_calls.append(run_id)
+            return real_discard_run(run_id, **kwargs)
+
+        def spy_create_run(config, *, run_id=None, **kwargs):
+            self.assertEqual(tracked.active_storage, set(), "create_run 不得持有 _storage_context")
+            create_calls.append(run_id)
+            return real_create_run(config, run_id=run_id, **kwargs)
+
+        from infrastructure.persistence import run_repository as infra_run_repo_module
+
+        real_save_manifest = infra_run_repo_module.save_run_manifest
+
+        def spy_save_manifest(path, manifest, *args, **kwargs):
+            if case_name == "a_create_run_internal" and Path(path).parent.name == new_run:
+                raise injected
+            return real_save_manifest(path, manifest, *args, **kwargs)
+
+        injected: Exception = (
+            RunIntegrityError(f"injected original failure for {case_name}")
+            if case_name == "d2_during_verify_snapshot"
+            else RuntimeError(f"injected original failure for {case_name}")
+        )
+        comp_tamper_snapshot: dict[str, bytes] = {}
+
+        def _tamper_manifest(tamper_kind: str) -> None:
+            layout_new = repository.layout(new_run)
+            m_path = Path(layout_new.manifest_path)
+            data = json.loads(m_path.read_text(encoding="utf-8"))
+            if tamper_kind == "running":
+                data["status"] = "running"
+            elif tamper_kind == "run_id":
+                data["run_id"] = unrelated_run
+            elif tamper_kind == "stage":
+                data["stages"]["amplifier"]["status"] = "completed"
+                data["stages"]["amplifier"]["result"] = "results/amplifier.json"
+            m_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+        def restart_factory(path):
+            path = Path(path)
+            store = SqliteResumeStore.for_production(path, create_schema=True)
+            if case_name == "c_create_task_write_stage":
+                orig_create_task = store.create_task
+
+                def failing_create_task(req):
+                    orig_create_task(req)
+                    raise injected
+
+                store.create_task = failing_create_task
+            elif case_name == "d_after_create_before_verify":
+                # create_task 已落库返回、进入 verify 前立即失败
+                orig_create_task = store.create_task
+
+                def fail_after_create(req):
+                    orig_create_task(req)
+                    raise injected
+
+                store.create_task = fail_after_create
+            elif case_name == "d2_during_verify_snapshot":
+                # verify 内部读取新库 CONFIG 冻结正文时抛 RunIntegrityError
+                orig_read_doc = store.read_frozen_document
+
+                def fail_in_verify_read(sid, kind):
+                    if kind is FrozenDocumentKind.CONFIG:
+                        raise injected
+                    return orig_read_doc(sid, kind)
+
+                store.read_frozen_document = fail_in_verify_read
+            elif case_name == "e_load_task_after_verify":
+                orig_load = store.load_task
+
+                def failing_load(sid):
+                    orig_load(sid)
+                    raise injected
+
+                store.load_task = failing_load
+            elif case_name in ("f_comp_tamper_running", "g_comp_tamper_run_id", "h_comp_tamper_stage_status"):
+                orig_create_task = store.create_task
+                tamper_kind = {
+                    "f_comp_tamper_running": "running",
+                    "g_comp_tamper_run_id": "run_id",
+                    "h_comp_tamper_stage_status": "stage",
+                }[case_name]
+
+                def failing_after_tamper(req):
+                    orig_create_task(req)
+                    _tamper_manifest(tamper_kind)
+                    comp_tamper_snapshot.update(_dir_sha256_map(Path(path).parent))
+                    raise injected
+
+                store.create_task = failing_after_tamper
+            return store
+
+        mgmt = ResumeManagementService(
+            orig_store,
+            ownership=tracked,
+            storage_locks=tracked,
+            run_repository=repository,
+            resume_store_factory=self._noncreate_factory,
+            restart_store_factory=restart_factory,
+        )
+
+        try:
+            with patch.object(repository, "create_run", side_effect=spy_create_run), \
+                 patch.object(repository, "discard_run", side_effect=spy_discard_run), \
+                 patch.object(infra_run_repo_module, "save_run_manifest", side_effect=spy_save_manifest):
+                req = RestartResumeTaskRequest(
+                    original_stage_task_id=orig_req.identity.stage_task_id,
+                    replacement=_s14d_build_request(new_run, "cable_loss"),
+                )
+                if case_name == "b_hardware_freeze_write":
+                    real_write_json = repository.write_run_json
+
+                    def failing_write_json(run_id, rel, payload, **kw):
+                        res = real_write_json(run_id, rel, payload, **kw)
+                        if run_id == new_run and rel == "inputs/hardware_config.json":
+                            raise injected
+                        return res
+
+                    with patch.object(repository, "write_run_json", side_effect=failing_write_json):
+                        with self.assertRaises(RuntimeError) as caught:
+                            mgmt.restart_task(req)
+                elif case_name == "d2_during_verify_snapshot":
+                    with self.assertRaises(RunIntegrityError) as caught:
+                        mgmt.restart_task(req)
+                    self.assertIs(caught.exception, injected)
+                else:
+                    with self.assertRaises(RuntimeError) as caught:
+                        mgmt.restart_task(req)
+            exc = caught.exception
+
+            self.assertIsNotNone(exc)
+            self.assertFalse(isinstance(exc, RunRepositoryBusyError), f"不得因 runs.lock 自锁误报繁忙: {exc!r}")
+            self.assertIn(case_name, str(exc), f"必须因注入原始原因失败而非其它原因: {exc!r}")
+
+            new_dir = root / new_run
+            if case_name in ("f_comp_tamper_running", "g_comp_tamper_run_id", "h_comp_tamper_stage_status"):
+                # 补偿拒绝强删：新目录与现场文件原样保留，add_note 记录原因，原异常原样向外抛
+                self.assertIs(exc, injected)
+                self.assertTrue(new_dir.is_dir(), "归属/未开始核验失败必须保留现场目录")
+                self.assertEqual(_dir_sha256_map(new_dir), comp_tamper_snapshot)
+                notes = "\n".join(getattr(exc, "__notes__", []))
+                self.assertIn("已保留现场", notes)
+                self.assertIn(str(new_dir), notes)
+                self.assertTrue(
+                    all(d == new_run for d in discard_calls),
+                    "任何补偿底层 discard_run 都不得指向原运行或无关运行",
+                )
+            elif case_name == "a_create_run_internal":
+                # create_run 在产出目录与 config.json 后内部写 manifest 失败：由 create_run 自身回滚清理；
+                # restart_task 收到 create_run_snapshot 失败不再二次盲删（discard_calls 无 new_run）。
+                self.assertIs(exc, injected)
+                self.assertFalse(new_dir.exists())
+                self.assertEqual(create_calls, [new_run])
+                self.assertNotIn(new_run, discard_calls)
+            else:
+                # 其余注入点（b/c/d/e）：补偿后新容器目录不存在，且原始异常身份原样保留
+                self.assertIs(exc, injected, "原始异常对象必须原样向外传播")
+                self.assertFalse(new_dir.exists(), f"{case_name} 补偿后 runs/{new_run} 必须不存在")
+
+            # 原容器与无关运行全部文件/库行/created_at/进度/WAL 完全不变（keepers 仍持锁防 checkpoint）
+            self.assertEqual(orig_db.read_bytes(), main_o)
+            self.assertEqual(hashlib.sha256(orig_db.read_bytes()).hexdigest(), hashlib.sha256(main_o).hexdigest())
+            self.assertTrue(wal_po.is_file())
+            self.assertEqual(wal_po.read_bytes(), wal_o)
+            self.assertEqual(hashlib.sha256(wal_po.read_bytes()).hexdigest(), hashlib.sha256(wal_o).hexdigest())
+            self.assertEqual(unrel_db.read_bytes(), main_u)
+            self.assertEqual(hashlib.sha256(unrel_db.read_bytes()).hexdigest(), hashlib.sha256(main_u).hexdigest())
+            self.assertTrue(wal_pu.is_file())
+            self.assertEqual(wal_pu.read_bytes(), wal_u)
+            self.assertEqual(hashlib.sha256(wal_pu.read_bytes()).hexdigest(), hashlib.sha256(wal_u).hexdigest())
+            after_orig_non_sqlite = {
+                k: v for k, v in _dir_sha256_map(Path(orig_layout.run_directory)).items()
+                if not k.startswith("resume.sqlite3")
+            }
+            after_unrel_non_sqlite = {
+                k: v for k, v in _dir_sha256_map(Path(unrel_layout.run_directory)).items()
+                if not k.startswith("resume.sqlite3")
+            }
+            self.assertEqual(after_orig_non_sqlite, non_sqlite_orig)
+            self.assertEqual(after_unrel_non_sqlite, non_sqlite_unrel)
+            self.assertEqual(_s14d_tables_snapshot(orig_db), orig_rows_before)
+            self.assertEqual(_s14d_tables_snapshot(unrel_db), unrel_rows_before)
+            self.assertIsNotNone(orig_store.load_task(orig_req.identity.stage_task_id))
+        except BaseException:
+            self._keepers.close_all()
+            raise
+        else:
+            self._keepers.close_all()
+
+
+def _sha256_hex(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 if __name__ == "__main__":

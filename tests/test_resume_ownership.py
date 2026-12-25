@@ -43,6 +43,7 @@ from application.ports.resume_management import (
 )
 from application.ports.run_repository import (
     RunRepositoryBusyError,
+    RunRepositoryError,
     RunRepositoryLockError,
     RunStorageLockPort,
     SessionOwnershipPort,
@@ -136,6 +137,13 @@ def _grid(stage_task_id: str, stage: str = "cable_loss") -> PlannedMeasurementGr
             stage=stage,
             frequencies=(1.0, 2.0),
             paths=("path1",),
+        )
+    if stage == "driver_mapping":
+        return PlannedMeasurementGrid(
+            stage_task_id=stage_task_id,
+            stage=stage,
+            frequencies=(1.0, 2.0),
+            target_inputs_dbm=(-20.0, -10.0),
         )
     return PlannedMeasurementGrid(
         stage_task_id=stage_task_id,
@@ -332,6 +340,8 @@ class InMemoryResumeStore:
         self.tombstones: dict[str, dict[str, str]] = {}
         self._retire_counter = 0
         self.frozen_documents: dict[tuple[str, FrozenDocumentKind], FrozenDocument] = {}
+        self.points: dict[str, list[CommittedPoint]] = {}
+        self.rounds: dict[str, list[ScanRound]] = {}
 
     def seed(self, run_id: str, stage: str) -> str:
         identity = StageTaskIdentity.create(run_id, stage)
@@ -361,6 +371,12 @@ class InMemoryResumeStore:
         self.attempts[identity.stage_task_id] = []
         self.interruptions[identity.stage_task_id] = []
         self.recoveries[identity.stage_task_id] = []
+        self.points[identity.stage_task_id] = []
+        self.rounds[identity.stage_task_id] = []
+        self.frozen_documents.setdefault(
+            (identity.stage_task_id, FrozenDocumentKind.CONFIG),
+            _config_document(identity.stage_task_id),
+        )
         self._rebuild_detail(identity.stage_task_id)
         return identity.stage_task_id
 
@@ -399,14 +415,23 @@ class InMemoryResumeStore:
             last_interruption=last_interruption,
             display_name=name,
         )
+        docs = tuple(
+            doc
+            for key, doc in sorted(
+                self.frozen_documents.items(), key=lambda item: item[0][1].value
+            )
+            if key[0] == stage_task_id
+        )
+        points = tuple(self.points.get(stage_task_id, ()))
+        rounds = tuple(self.rounds.get(stage_task_id, ()))
         self.summaries[stage_task_id] = updated
         self.details[stage_task_id] = ResumeTaskDetail(
             summary=updated,
-            frozen_documents=(),
-            rounds=(),
+            frozen_documents=tuple(doc.reference for doc in docs),
+            rounds=rounds,
             attempts=attempts,
             recoveries=tuple(self.recoveries.get(stage_task_id, ())),
-            points=(),
+            points=points,
         )
 
     def list_tasks(self):
@@ -415,11 +440,27 @@ class InMemoryResumeStore:
 
     def read_summary(self, stage_task_id: str):
         self.calls.append(("read_summary", stage_task_id))
-        return self.summaries[stage_task_id]
+        summary = self.summaries.get(stage_task_id)
+        if summary is None:
+            raise ResumeStoreError(
+                f"阶段任务不存在: {stage_task_id}",
+                stage_task_id=stage_task_id,
+                operation="read_summary",
+                reason_code="stage_task_not_found",
+            )
+        return summary
 
     def load_task(self, stage_task_id: str):
         self.calls.append(("load_task", stage_task_id))
-        return self.details[stage_task_id]
+        detail = self.details.get(stage_task_id)
+        if detail is None:
+            raise ResumeStoreError(
+                f"阶段任务不存在: {stage_task_id}",
+                stage_task_id=stage_task_id,
+                operation="load_task",
+                reason_code="stage_task_not_found",
+            )
+        return detail
 
     def save_attempt(self, stage_task_id: str, attempt: AttemptRecord) -> None:
         self.calls.append(("save_attempt", stage_task_id))
@@ -623,19 +664,96 @@ class InMemoryResumeStore:
         self.summaries.pop(stage_task_id, None)
         self.details.pop(stage_task_id, None)
         self.attempts.pop(stage_task_id, None)
+        for store_dict in (self.points, self.rounds):
+            store_dict.pop(stage_task_id, None)
+        for key in [k for k in self.frozen_documents if k[0] == stage_task_id]:
+            self.frozen_documents.pop(key, None)
         return operation_id
+
+    def commit_point(self, stage_task_id, point, *, markers, scan_round):
+        self.calls.append(("commit_point", stage_task_id))
+        points = self.points.setdefault(stage_task_id, [])
+        item = CommittedPoint(
+            point=point.point if hasattr(point, "point") else point,
+            values=getattr(point, "values", {"reading_db": -2.5}),
+            valid=True,
+            complete=True,
+        )
+        if all(p.point != item.point for p in points):
+            points.append(item)
+        self.rounds[stage_task_id] = [scan_round] + [
+            r for r in self.rounds.get(stage_task_id, ()) if r.scan_round != scan_round.scan_round
+        ]
+        summary = self.summaries[stage_task_id]
+        from domain.resume.models import ProgressSnapshot, RecoveryPosition
+
+        progress = ProgressSnapshot(
+            stage_task_id=stage_task_id,
+            scan_round=scan_round.scan_round,
+            planned_points_total=max(summary.progress.planned_points_total, len(points)),
+            committed_valid_points=len(points),
+            markers=markers,
+            last_committed=RecoveryPosition(
+                stage_task_id=stage_task_id,
+                scan_round=scan_round.scan_round,
+                point=item.point,
+                valid_points=len(points),
+            ),
+        )
+        self.summaries[stage_task_id] = replace(summary, progress=progress)
+        self._rebuild_detail(stage_task_id)
+        from application.dto.resume import PointCommitResult
+
+        return PointCommitResult(
+            stage_task_id=stage_task_id,
+            accepted=True,
+            idempotent_duplicate=False,
+            last_committed=progress.last_committed,
+            progress=progress,
+        )
 
     def create_task(self, request: CreateResumeTaskRequest):
         self.calls.append(("create_task", request.identity.stage_task_id))
+        if request.identity.stage_task_id in self.tombstones:
+            raise ResumeStoreError(
+                "身份已墓碑化，拒绝复用",
+                stage_task_id=request.identity.stage_task_id,
+                reason_code="stage_task_id_retired",
+            )
+        if request.identity.stage_task_id in self.summaries:
+            raise ResumeStoreError(
+                "阶段任务已存在",
+                stage_task_id=request.identity.stage_task_id,
+                operation="create_task",
+            )
         stage = request.identity.stage
         self.seed(request.identity.run_id, stage)
+        self.summaries[request.identity.stage_task_id] = replace(
+            self.summaries[request.identity.stage_task_id],
+            created_at=request.created_at,
+            delivery_status=TaskDeliveryStatus.MEASURING,
+            resume_state=ResumeLifecycleState.MEASURING,
+        )
+        for doc in request.frozen_documents:
+            self.frozen_documents[(doc.stage_task_id, doc.kind)] = doc
+        self._rebuild_detail(request.identity.stage_task_id)
         return self.details[request.identity.stage_task_id]
 
     def read_progress(self, stage_task_id: str):
+        self.calls.append(("read_progress", stage_task_id))
         return self.summaries[stage_task_id].progress
 
     def read_frozen_document(self, stage_task_id: str, kind: FrozenDocumentKind):
-        return self.frozen_documents[(stage_task_id, kind)]
+        self.calls.append(("read_frozen_document", stage_task_id))
+        doc = self.frozen_documents.get((stage_task_id, kind))
+        if doc is None:
+            raise ResumeStoreError(
+                "冻结正文不存在",
+                stage_task_id=stage_task_id,
+                operation="read_frozen_document",
+                reason_code="stage_task_not_found",
+            )
+        return doc
 
 
 class FakeOwnership:
@@ -685,34 +803,324 @@ class FakeStorageLocks:
 
 
 class FakeManagementRunRepository:
-    """S1.4d 阶段删除目标容器路由的内存 ``RunRepositoryPort`` 最小夹具。"""
+    """S1.4d/S1.4e 内存 ``RunRepositoryPort`` 夹具：维护各容器快照/manifest 并落盘目录骨架。
 
-    def __init__(self) -> None:
+    目录骨架建在注入的临时 ``root`` 下（默认 ``Path("memory-runs")`` 未传时不落盘），
+    ``load_manifest``/``read_config``/``read_run_json`` 仍从内存字典返回，使
+    ``discard_unstarted_run`` 与布局存在性预检可按真实路径语义执行。
+    """
+
+    def __init__(self, root: Path | None = None) -> None:
+        self.root = Path(root) if root is not None else None
         self.layouts: dict[str, object] = {}
         self.manifests: dict[str, object] = {}
+        self.configs: dict[str, dict] = {}
+        self.hardware_configs: dict[str, dict] = {}
         self.layout_calls: list[str] = []
         self.manifest_calls: list[str] = []
+        self.create_run_calls: list[str] = []
+        self.discard_run_calls: list[str] = []
+        self.write_json_calls: list[tuple[str, str]] = []
+        self.faults: dict[str, list] = {}
+        self.fault_tamper: dict[str, object] = {}
 
     def layout(self, run_id: str):
         self.layout_calls.append(run_id)
         if run_id in self.layouts:
             return self.layouts[run_id]
-        run_dir = Path("memory-runs") / run_id
+        base = self.root if self.root is not None else Path("memory-runs")
+        run_dir = base / run_id
         return SimpleNamespace(
             run_id=run_id,
             run_directory=run_dir,
             config_path=run_dir / "config.json",
+            manifest_path=run_dir / "manifest.json",
             resume_store_path=run_dir / "resume.sqlite3",
         )
 
+    def _maybe_fault(self, stage_name: str, run_id: str) -> None:
+        import copy
+
+        queue = self.faults.get(stage_name)
+        if not queue:
+            return
+        item = queue.pop(0)
+        exc = item(run_id) if callable(item) and not isinstance(item, BaseException) else item
+        if exc is not None:
+            raise exc
+
+    def _write_manifest_file(self, run_id: str) -> None:
+        import json
+
+        layout = self.layout(run_id)
+        manifest = self.manifests[run_id]
+        if Path(layout.run_directory).is_dir() and hasattr(manifest, "to_dict"):
+            Path(layout.manifest_path).write_text(
+                json.dumps(manifest.to_dict(), ensure_ascii=False), encoding="utf-8"
+            )
+
+    def seed_container(
+        self,
+        run_id: str,
+        *,
+        config_payload: dict | None = None,
+        hardware_config: dict | None = None,
+        created_at: str = CREATED_AT,
+    ) -> None:
+        """预置一个已存在容器（供原配置/硬件快照读取，不计入 create_run 调用）。"""
+        import json
+
+        from domain.run.models import FileReference, default_manifest
+
+        layout = self.layout(run_id)
+        self._ensure_real_container_dir(run_id)
+        if config_payload is None:
+            config_payload = _valid_snapshot_config_payload(run_id, created_at)
+        self.configs[run_id] = copy_json(config_payload)
+        self.hardware_configs[run_id] = copy_json(
+            hardware_config if hardware_config is not None else _unit_hardware_config()
+        )
+        body = json.dumps(config_payload, ensure_ascii=False).encode("utf-8")
+        config_ref = FileReference(
+            path="config.json",
+            sha256=hashlib.sha256(body).hexdigest(),
+            size_bytes=len(body),
+            created_at=created_at,
+            description="运行配置快照",
+        )
+        self.manifests[run_id] = default_manifest(
+            run_id, created_at=created_at, config=config_ref
+        )
+        self._write_manifest_file(run_id)
+
+    def _ensure_real_container_dir(self, run_id: str) -> None:
+        if self.root is None:
+            return
+        layout = self.layout(run_id)
+        run_dir = Path(layout.run_directory)
+        if run_dir.exists():
+            return
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "inputs").mkdir(exist_ok=True)
+        (run_dir / "results").mkdir(exist_ok=True)
+        (run_dir / "artifacts").mkdir(exist_ok=True)
+
+    def create_run(
+        self,
+        config,
+        *,
+        run_id=None,
+        software_version=None,
+        notes=None,
+        product_name=None,
+        now=None,
+    ):
+        from domain.run.models import FileReference, default_manifest, utc_now_iso
+
+        import json
+
+        run_id = run_id if run_id is not None else f"{CREATED_AT}_generated"
+        self._maybe_fault("create_run", run_id)
+        layout = self.layout(run_id)
+        if run_id in self.manifests or Path(layout.run_directory).exists():
+            raise FileExistsError(f"运行目录已存在: {run_id}")
+        self.create_run_calls.append(run_id)
+        self._ensure_real_container_dir(run_id)
+        self.configs[run_id] = copy_json(config)
+        created_at = utc_now_iso(now) if now is not None else CREATED_AT
+        body = json.dumps(config, ensure_ascii=False).encode("utf-8")
+        config_ref = FileReference(
+            path="config.json",
+            sha256=hashlib.sha256(body).hexdigest(),
+            size_bytes=len(body),
+            created_at=created_at,
+            description="运行配置快照",
+        )
+        manifest = default_manifest(
+            run_id, created_at=created_at, config=config_ref
+        )
+        if notes is not None or product_name is not None:
+            manifest = replace(manifest, notes=notes, product_name=product_name)
+        self.manifests[run_id] = manifest
+        self._write_manifest_file(run_id)
+        self._maybe_fault("after_create_run", run_id)
+        return layout, manifest
+
+    def read_config(self, run_id: str, *, verify: bool = True):
+        self._maybe_fault("read_config", run_id)
+        if run_id not in self.configs:
+            raise FileNotFoundError(f"运行配置不存在: {run_id}")
+        return copy_json(self.configs[run_id])
+
+    def write_run_json(self, run_id: str, relative_path: str, payload, *, overwrite: bool = False):
+        from domain.run.models import HARDWARE_CONFIG_INPUT_PATH
+
+        self.write_json_calls.append((run_id, relative_path))
+        self._maybe_fault("write_run_json", run_id)
+        if run_id not in self.manifests:
+            raise FileNotFoundError(f"运行不存在: {run_id}")
+        if relative_path == HARDWARE_CONFIG_INPUT_PATH:
+            self.hardware_configs[run_id] = copy_json(payload)
+        layout = self.layout(run_id)
+        target = Path(layout.run_directory) / relative_path
+        if Path(layout.run_directory).is_dir():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            import json
+
+            target.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return relative_path
+
+    def register_file(
+        self, run_id: str, path: str, *, stage=None, description=None, now=None
+    ):
+        from domain.run.models import FileReference
+
+        if run_id not in self.manifests:
+            raise FileNotFoundError(f"运行不存在: {run_id}")
+        ref = FileReference(
+            path=str(path),
+            sha256="b" * 64,
+            size_bytes=2,
+            created_at=utc_now_iso_for_test(now),
+            stage=stage,
+            description=description,
+        )
+        manifest = self.manifests[run_id]
+        inputs = [r for r in manifest.inputs if r.path != ref.path] + [ref]
+        self.manifests[run_id] = replace(manifest, inputs=tuple(inputs))
+        self._write_manifest_file(run_id)
+        self._maybe_fault("register_file", run_id)
+        return ref
+
+    def read_run_json(self, run_id: str, relative_path: str, *, verify: bool = True):
+        from domain.run.models import HARDWARE_CONFIG_INPUT_PATH
+
+        self._maybe_fault("read_run_json", run_id)
+        if relative_path != HARDWARE_CONFIG_INPUT_PATH or run_id not in self.hardware_configs:
+            raise FileNotFoundError(f"运行文件未登记: {run_id}/{relative_path}")
+        return copy_json(self.hardware_configs[run_id])
+
+    def run_exists(self, run_id: str) -> bool:
+        return Path(self.layout(run_id).run_directory).is_dir() and run_id in self.manifests
+
     def load_manifest(self, run_id: str):
         self.manifest_calls.append(run_id)
+        self._maybe_fault("load_manifest", run_id)
         if run_id in self.manifests:
             value = self.manifests[run_id]
             return value(run_id) if callable(value) else value
         from domain.run.models import default_manifest
 
         return default_manifest(run_id, created_at=CREATED_AT)
+
+    def discard_run(self, run_id: str, *, expected_manifest=None) -> str:
+        import shutil
+
+        self.discard_run_calls.append(run_id)
+        self._maybe_fault("discard_run", run_id)
+        layout = self.layout(run_id)
+        directory = Path(layout.run_directory)
+        if not directory.is_dir():
+            return layout.run_id
+        latest = self.load_manifest(run_id)
+        if latest.run_id != run_id:
+            raise ValueError(f"运行目录 manifest 归属与 {run_id} 不一致")
+        if expected_manifest is not None and expected_manifest != latest:
+            raise ValueError(f"运行 {run_id} 删除基线已过期，拒绝撤销")
+        from domain.run.models import RunStatus, StageStatus
+
+        if latest.status is RunStatus.RUNNING:
+            raise ValueError(f"运行 {run_id} 正在进行中，不能删除")
+        shutil.rmtree(directory)
+        self.manifests.pop(run_id, None)
+        self.configs.pop(run_id, None)
+        self.hardware_configs.pop(run_id, None)
+        return layout.run_id
+
+
+def utc_now_iso_for_test(now=None) -> str:
+    from domain.run.models import utc_now_iso
+
+    return utc_now_iso(now)
+
+
+def copy_json(payload):
+    import copy
+
+    return copy.deepcopy(payload)
+
+
+def _unit_run_configuration():
+    from domain.configuration.document import RunConfiguration
+    from domain.configuration.mapping import (
+        InstrumentMapping,
+        PowerSupplyMapping,
+        RunResourceMapping,
+    )
+    from domain.configuration.plan import TestPlan
+
+    plan = TestPlan(
+        schema_version="1.2",
+        frequencies=[2.2, 2.4],
+        start_power=-10.0,
+        stop_power=0.0,
+        power_step=1.0,
+        power_reference="dut_input",
+        compression_point="5dB",
+        attenuator_value=30.0,
+        max_input_power=30.0,
+        drain_channel={"supply_id": "PS", "channel": "CH1"},
+        channel_settings=[
+            {
+                "supply_id": "PS",
+                "channel": "CH1",
+                "voltage": 2.0,
+                "current": 1.0,
+                "voltage_protection": None,
+                "current_protection": None,
+                "unit_voltage": "V",
+                "unit_current": "A",
+            }
+        ],
+        driver_enabled=False,
+    )
+    mapping = RunResourceMapping(
+        schema_version="1.2",
+        instruments={
+            "signal_generator": InstrumentMapping("SG", "sim::sg"),
+            "spectrum_analyzer": InstrumentMapping("SA", "sim::sa"),
+        },
+        power_supplies={
+            "PS": PowerSupplyMapping(
+                label="PS",
+                model="PS",
+                full_code="PS",
+                device_key="sim:ps",
+                visa_address="sim::ps",
+            )
+        },
+        dut_power_plan={
+            "power_sequence": [{"supply_id": "PS", "channel": "CH1"}],
+            "inter_channel_delay_s": 0.0,
+        },
+        driver_power_plan={"power_sequence": [], "inter_channel_delay_s": 0.0},
+    )
+    return RunConfiguration(test_plan=plan, run_mapping=mapping)
+
+
+def _unit_hardware_config() -> dict:
+    return {
+        "test_frequencies": [2.2, 2.4],
+        "instruments": {"signal_generator": {"address": "sim::sg", "model": "SG"}},
+    }
+
+
+def _valid_snapshot_config_payload(run_id: str, created_at: str) -> dict:
+    from application.run_service import configuration_snapshot
+
+    return configuration_snapshot(
+        _unit_run_configuration(), run_id=run_id, created_at=created_at
+    )
 
 
 class SessionLockUnitTests(unittest.TestCase):
@@ -1079,13 +1487,27 @@ class ManagementServiceUnitTests(unittest.TestCase):
         self.ownership = FakeOwnership()
         self.storage_locks = FakeStorageLocks(self.ownership)
         self.instrument = FakeInstrumentRecorder()
-        self.run_repository = FakeManagementRunRepository()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.tmp_root = Path(temporary.name)
+        self.run_repository = FakeManagementRunRepository(self.tmp_root / "runs")
+        self.run_repository.seed_container(RUN_ID, created_at=CREATED_AT)
+        self.restart_stores: dict[str, InMemoryResumeStore] = {}
+
+        def _restart_factory(path: Path) -> InMemoryResumeStore:
+            container_run_id = Path(path).parent.name
+            store = InMemoryResumeStore()
+            self.restart_stores[container_run_id] = store
+            return store
+
+        self.restart_store_factory = _restart_factory
         self.management = ResumeManagementService(
             self.store,
             ownership=self.ownership,
             storage_locks=self.storage_locks,
             run_repository=self.run_repository,
             resume_store_factory=lambda p: self.store,
+            restart_store_factory=self.restart_store_factory,
         )
         self.discovery = ResumeDiscoveryService(self.store)
 
@@ -1304,6 +1726,47 @@ class ManagementServiceUnitTests(unittest.TestCase):
             "read_summary", [name for name, _target in self.store.calls]
         )
 
+    def test_restart_uses_new_container_store_not_self_store_and_create_run(self):
+        from application.run_service import verify_stage_task_config_snapshot
+
+        task_id = _create_task(self.store, RUN_ID, "cable_loss")
+        _commit_point(self.store, task_id, 1.0)
+        orig_summary_before = self.store.load_task(task_id)
+        self.store.calls.clear()
+        new_run = "20261224T091500Z_newcon1"
+        self.run_repository.create_run_calls.clear()
+
+        detail = self.management.restart_task(
+            _restart_request(task_id, replacement_run_id=new_run)
+        )
+
+        new_sid = f"{new_run}:cable_loss"
+        self.assertEqual(detail.summary.stage_task_id, new_sid)
+        new_store = self.restart_stores[new_run]
+        self.assertIsNot(new_store, self.store)
+        self.assertEqual(set(new_store.summaries), {new_sid})
+        self.assertEqual(detail.summary.progress.committed_valid_points, 0)
+        self.assertEqual(detail.points, ())
+        self.assertEqual(detail.attempts, ())
+        self.assertEqual(detail.recoveries, ())
+        self.assertIs(detail.summary.delivery_status, TaskDeliveryStatus.MEASURING)
+        self.assertEqual(detail.summary.created_at, new_store.summaries[new_sid].created_at)
+        self.assertNotEqual(new_store.summaries[new_sid].created_at, CREATED_AT)
+        self.assertEqual(self.run_repository.create_run_calls, [new_run])
+        self.assertEqual(self.store.load_task(task_id), orig_summary_before)
+        self.assertNotIn(new_sid, self.store.summaries)
+        self.assertNotIn(("create_task", new_sid), self.store.calls)
+        verify_stage_task_config_snapshot(self.run_repository, new_store, new_sid)
+
+        # 已持有其它容器非重入守卫时不额外嵌套冲突；新 run_id 守卫不嵌套存储锁自锁。
+        with self.ownership.hold_session_guard(OTHER_RUN_ID, operation="outer_unit"):
+            second_run = "20261224T091501Z_newcon2"
+            second = self.management.restart_task(
+                _restart_request(task_id, replacement_run_id=second_run)
+            )
+            self.assertEqual(second.summary.stage_task_id, f"{second_run}:cable_loss")
+        self.assertEqual(self.ownership._guarded, set())
+
 
 class RealOwnershipBoundaryTests(unittest.TestCase):
     """真实 ``RunRepository`` + ``SqliteResumeStore`` + OS 锁的 S1.4b 正式回归。"""
@@ -1329,6 +1792,9 @@ class RealOwnershipBoundaryTests(unittest.TestCase):
             run_repository=self.repo,
             resume_store_factory=lambda p: SqliteResumeStore(
                 Path(p), journal_mode="WAL", synchronous="FULL", create_schema=False
+            ),
+            restart_store_factory=lambda p: SqliteResumeStore(
+                Path(p), journal_mode="WAL", synchronous="FULL", create_schema=True
             ),
         )
 
@@ -3659,7 +4125,8 @@ class ResumeManagementDeleteTaskS14dTests(unittest.TestCase):
         for method_call in spy_store.method_calls:
             self.fail(f"缺依赖时不得调用 self.store 方法: {method_call}")
 
-        # 即使注入 store_for_run 与 self.store 指向不同库，delete_task 也不调用它们，只调 target_store。
+        # 即使 default store 与目标库指向不同容器，delete_task 也不调用 self.store，只调 target_store；
+        # 已退役的 store_for_run 形参再传入直接抛 TypeError。
         class _CloseTrackingStore:
             def __init__(self, inner):
                 self._inner = inner
@@ -3678,14 +4145,21 @@ class ResumeManagementDeleteTaskS14dTests(unittest.TestCase):
 
         raw_target = self._prod_factory(layout.resume_store_path)
         target_spy = _CloseTrackingStore(raw_target)
-        map_spy = MagicMock(return_value=InMemoryResumeStore())
         spy_default = MagicMock(wraps=InMemoryResumeStore())
         spy_default.retire_unfinished_task.return_value = "should-not-be-called"
+        with self.assertRaises(TypeError):
+            ResumeManagementService(
+                spy_default,
+                ownership=self.ownership,
+                storage_locks=self.repo,
+                store_for_run=MagicMock(return_value=InMemoryResumeStore()),
+                run_repository=self.repo,
+                resume_store_factory=lambda p: target_spy,
+            )
         m_isolated = ResumeManagementService(
             spy_default,
             ownership=self.ownership,
             storage_locks=self.repo,
-            store_for_run=map_spy,
             run_repository=self.repo,
             resume_store_factory=lambda p: target_spy,
         )
@@ -3694,7 +4168,6 @@ class ResumeManagementDeleteTaskS14dTests(unittest.TestCase):
             FileRunDeletion, "delete_run", deletion_spy
         ):
             self.assertIsNone(m_isolated.delete_task(self._req(sid)))
-        self.assertEqual(map_spy.call_count, 0, "不得调用 store_for_run 回退")
         self.assertEqual(target_spy.retire_calls, [(sid, "stage_task_delete")])
         for call in spy_default.method_calls:
             self.fail(f"delete_task 不得调用 self.store 方法: {call}")
@@ -4087,6 +4560,771 @@ def _row_count_for_sid(layout, table: str, sid: str) -> int:
 
 def _tombstone_count_for_sid(layout, sid: str) -> int:
     return _row_count_for_sid(layout, "retired_stage_task_ids", sid)
+
+
+class ResumeManagementRestartTaskS14eUnitTests(unittest.TestCase):
+    """S1.4e `ResumeManagementService.restart_task` 服务层 fake DI 正反对照与补偿单元测试。"""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        self.runs_root = self.base / "runs"
+        self.store = InMemoryResumeStore()
+        self.ownership = FakeOwnership()
+        self.storage_locks = FakeStorageLocks(self.ownership)
+        self.repo = FakeManagementRunRepository(self.runs_root)
+        self.repo.seed_container(RUN_ID, created_at=CREATED_AT)
+        self.repo.seed_container(OTHER_RUN_ID, created_at=CREATED_AT)
+        self.unrelated_dir = Path(self.repo.layout(OTHER_RUN_ID).run_directory)
+        self.instrument = FakeInstrumentRecorder()
+        self.restart_stores: dict[str, InMemoryResumeStore] = {}
+        self.restart_factory_calls: list[Path] = []
+
+        def _restart_factory(path: Path) -> InMemoryResumeStore:
+            path = Path(path)
+            self.restart_factory_calls.append(path)
+            store = InMemoryResumeStore()
+            self.restart_stores[path.parent.name] = store
+            return store
+
+        self._restart_factory = _restart_factory
+        self.management = ResumeManagementService(
+            self.store,
+            ownership=self.ownership,
+            storage_locks=self.storage_locks,
+            clock=lambda: "2026-12-24T09:30:00Z",
+            run_repository=self.repo,
+            resume_store_factory=lambda p: self.store,
+            restart_store_factory=_restart_factory,
+        )
+        self.orig_sid = _create_task(self.store, RUN_ID, "cable_loss")
+        self.sibling_sid = _create_task(self.store, RUN_ID, "amplifier")
+        _commit_point(self.store, self.orig_sid, 1.0)
+        self.store.update_display_name(self.orig_sid, "原线损任务")
+
+    def _assert_original_and_unrelated_unchanged(
+        self, orig_sid: str, before_detail, before_tree: dict[str, bytes]
+    ) -> None:
+        self.assertEqual(self.store.load_task(orig_sid), before_detail)
+        self.assertEqual(_tree_bytes(self.unrelated_dir), before_tree)
+        self.assertEqual(self.instrument.calls, [])
+
+    def _bypass_restart_request(
+        self,
+        original_stage_task_id: str,
+        *,
+        new_run_id: str,
+        stage: str,
+        identity_overrides: dict | None = None,
+        grid_overrides: dict | None = None,
+        replacement_override=None,
+    ) -> RestartResumeTaskRequest:
+
+        identity_values = {
+            "stage_task_id": f"{new_run_id}:{stage}",
+            "run_id": new_run_id,
+            "stage": stage,
+            "measurement_type": (
+                "cable_loss" if stage == "cable_loss" else (
+                    "driver_power_mapping" if stage == "driver_mapping" else "amplifier"
+                )
+            ),
+            "formal_result_schema_version": "2.0" if stage == "driver_mapping" else "1.0",
+        }
+        if identity_overrides:
+            identity_values.update(identity_overrides)
+        identity = object.__new__(StageTaskIdentity)
+        for key, value in identity_values.items():
+            object.__setattr__(identity, key, value)
+
+        grid_values = {
+            "stage_task_id": identity_values["stage_task_id"],
+            "stage": stage,
+            "frequencies": (1.0, 2.0),
+            "paths": ("path1",) if stage == "cable_loss" else (),
+            "power_points_dbm": (-5.0, 0.0) if stage == "amplifier" else (),
+            "target_inputs_dbm": (-20.0, -10.0) if stage == "driver_mapping" else (),
+        }
+        if grid_overrides:
+            grid_values.update(grid_overrides)
+        grid = object.__new__(PlannedMeasurementGrid)
+        for key, value in grid_values.items():
+            object.__setattr__(grid, key, value)
+
+        create_req = object.__new__(CreateResumeTaskRequest)
+        for key, value in {
+            "identity": identity,
+            "grid": grid,
+            "created_at": "2026-12-24T09:00:00Z",
+            "frozen_documents": (_config_document(f"{new_run_id}:{stage}"),),
+        }.items():
+            object.__setattr__(create_req, key, value)
+
+        if replacement_override is not None:
+            replacement = replacement_override
+        else:
+            replacement = create_req
+        req = object.__new__(RestartResumeTaskRequest)
+        object.__setattr__(req, "original_stage_task_id", original_stage_task_id)
+        object.__setattr__(req, "replacement", replacement)
+        return req
+
+    def _assert_no_new_run_dirs(self, *extra_allowed: str) -> None:
+        allowed = {RUN_ID, OTHER_RUN_ID, *extra_allowed}
+        self.assertTrue(self.runs_root.is_dir())
+        actual_dirs = {
+            p.name for p in self.runs_root.iterdir() if p.is_dir()
+        }
+        self.assertTrue(
+            actual_dirs <= allowed,
+            f"出现了非预期新建目录: {sorted(actual_dirs - allowed)}",
+        )
+        self.assertEqual(self.repo.create_run_calls, [])
+
+    def test_store_for_run_removed_and_store_routing_rules(self):
+        sig = inspect.signature(ResumeManagementService.__init__)
+        self.assertNotIn("store_for_run", sig.parameters)
+        self.assertNotIn("run_deletions", sig.parameters)
+        self.assertIn("restart_store_factory", sig.parameters)
+        self.assertIn("run_repository", sig.parameters)
+        self.assertIn("resume_store_factory", sig.parameters)
+        self.assertNotIn("store_for_run", dir(self.management))
+        self.assertFalse(hasattr(self.management, "store_for_run"))
+        self.assertFalse(hasattr(self.management, "_store_for_run"))
+        self.assertFalse(hasattr(self.management, "run_deletions"))
+        with self.assertRaises(TypeError):
+            ResumeManagementService(
+                self.store,
+                ownership=self.ownership,
+                store_for_run=lambda rid: self.store,
+            )
+        with self.assertRaises(TypeError):
+            ResumeManagementService(
+                self.store,
+                ownership=self.ownership,
+                restart_store_factory="not-callable",
+            )
+
+        # 1) 同时注入 run_repository + resume_store_factory：按布局 resume_store_path 路由
+        routed_calls: list[Path] = []
+        routed_target = InMemoryResumeStore()
+        routed_target.seed(RUN_ID, "driver_mapping")
+        mgmt_routed = ResumeManagementService(
+            self.store,
+            ownership=self.ownership,
+            run_repository=self.repo,
+            resume_store_factory=lambda p: (routed_calls.append(Path(p)) or routed_target),
+            restart_store_factory=self._restart_factory,
+        )
+        resolved = mgmt_routed._store(RUN_ID)
+        self.assertIs(resolved, routed_target)
+        self.assertIsNot(resolved, self.store)
+        self.assertEqual(
+            routed_calls,
+            [Path(self.repo.layout(RUN_ID).resume_store_path)],
+        )
+        renamed = mgmt_routed.rename_task(
+            RenameResumeTaskRequest(
+                stage_task_id=f"{RUN_ID}:driver_mapping", new_name="路由命名"
+            )
+        )
+        self.assertEqual(renamed.display_name, "路由命名")
+        self.assertEqual(self.store.read_summary(self.orig_sid).display_name, "原线损任务")
+
+        # 2) 无 run_repository 时：_store 回退 self.store（仅单库模式命名等既有路径）
+        mgmt_single = ResumeManagementService(
+            self.store, ownership=self.ownership
+        )
+        self.assertIs(mgmt_single._store("anything"), self.store)
+        ok = mgmt_single.rename_task(
+            RenameResumeTaskRequest(stage_task_id=self.sibling_sid, new_name="单库命名")
+        )
+        self.assertEqual(ok.display_name, "单库命名")
+        # 无 run_repository 时 delete_task/restart_task 绝不回退 self.store 执行写删除/建任务
+        with self.assertRaises(ResumeManagementError) as del_err:
+            mgmt_single.delete_task(DeleteResumeTaskRequest(stage_task_id=self.sibling_sid))
+        self.assertEqual(del_err.exception.reason_code, "delete_dependency_unavailable")
+
+        # 3) 有 run_repository 但缺 resume_store_factory：_store 拒绝静默回退 self.store
+        mgmt_half = ResumeManagementService(
+            self.store,
+            ownership=self.ownership,
+            run_repository=self.repo,
+            resume_store_factory=None,
+            restart_store_factory=self._restart_factory,
+        )
+        with self.assertRaises(ResumeManagementError) as half_err:
+            mgmt_half._store(RUN_ID)
+        self.assertEqual(half_err.exception.reason_code, "resume_store_factory_unavailable")
+        calls_before = list(self.store.calls)
+        with self.assertRaises(ResumeManagementError):
+            mgmt_half.rename_task(
+                RenameResumeTaskRequest(stage_task_id=self.sibling_sid, new_name="禁止")
+            )
+        self.assertEqual(
+            [c for c in self.store.calls[len(calls_before):] if c[0] == "update_display_name"],
+            [],
+        )
+
+    def test_restart_missing_dependencies_never_falls_back_to_self_store(self):
+        before_detail = self.store.load_task(self.orig_sid)
+        before_tree = _tree_bytes(self.unrelated_dir)
+        cases = (
+            dict(run_repository=None, resume_store_factory=lambda p: self.store, restart_store_factory=self._restart_factory),
+            dict(run_repository=self.repo, resume_store_factory=None, restart_store_factory=self._restart_factory),
+            dict(run_repository=self.repo, resume_store_factory=lambda p: self.store, restart_store_factory=None),
+            dict(run_repository=None, resume_store_factory=None, restart_store_factory=None),
+        )
+        for kwargs in cases:
+            with self.subTest(missing=tuple(k for k, v in kwargs.items() if v is None)):
+                calls_before = list(self.store.calls)
+                self.repo.create_run_calls.clear()
+                self.restart_factory_calls.clear()
+                mgmt = ResumeManagementService(
+                    self.store, ownership=self.ownership, **kwargs
+                )
+                with self.assertRaises(ResumeManagementError) as caught:
+                    mgmt.restart_task(
+                        _restart_request(self.orig_sid, replacement_run_id="20261224T093100Z_nodep")
+                    )
+                self.assertEqual(caught.exception.reason_code, "restart_dependency_unavailable")
+                self.assertEqual(self.store.calls, calls_before)
+                self.assertEqual(self.restart_factory_calls, [])
+                self._assert_no_new_run_dirs()
+        self._assert_original_and_unrelated_unchanged(self.orig_sid, before_detail, before_tree)
+
+    def test_restart_service_identity_defense_before_any_directory(self):
+        from domain.resume.models import ResumeContractError
+
+        before_detail = self.store.load_task(self.orig_sid)
+        before_tree = _tree_bytes(self.unrelated_dir)
+        new_run = "20261224T093200Z_iddef"
+        cases = {
+            "same_run_same_stage": self._bypass_restart_request(
+                self.orig_sid, new_run_id=RUN_ID, stage="cable_loss"
+            ),
+            "same_run_different_stage": self._bypass_restart_request(
+                self.orig_sid, new_run_id=RUN_ID, stage="amplifier"
+            ),
+            "different_run_different_stage": self._bypass_restart_request(
+                self.orig_sid, new_run_id=new_run, stage="amplifier"
+            ),
+            "task_id_mismatch": self._bypass_restart_request(
+                self.orig_sid,
+                new_run_id=new_run,
+                stage="cable_loss",
+                identity_overrides={"stage_task_id": f"{new_run}:amplifier"},
+            ),
+            "grid_task_id_mismatch": self._bypass_restart_request(
+                self.orig_sid,
+                new_run_id=new_run,
+                stage="cable_loss",
+                grid_overrides={"stage_task_id": f"{RUN_ID}:cable_loss"},
+            ),
+            "measurement_type_mismatch": self._bypass_restart_request(
+                self.orig_sid,
+                new_run_id=new_run,
+                stage="cable_loss",
+                identity_overrides={"measurement_type": "amplifier"},
+            ),
+            "schema_version_mismatch": self._bypass_restart_request(
+                self.orig_sid,
+                new_run_id=new_run,
+                stage="cable_loss",
+                identity_overrides={"formal_result_schema_version": "2.0"},
+            ),
+            "bad_replacement_type": self._bypass_restart_request(
+                self.orig_sid,
+                new_run_id=new_run,
+                stage="cable_loss",
+                replacement_override="not-a-request",
+            ),
+        }
+        for label, req in cases.items():
+            with self.subTest(case=label):
+                self.repo.create_run_calls.clear()
+                with self.assertRaises((ResumeManagementError, ResumeContractError)) as caught:
+                    self.management.restart_task(req)
+                err = caught.exception
+                if isinstance(err, ResumeManagementError):
+                    self.assertIn(
+                        err.reason_code,
+                        {"restart_identity_invalid", "stage_mismatch"},
+                    )
+                self._assert_no_new_run_dirs()
+
+        with self.assertRaises(TypeError):
+            self.management.restart_task("not-a-restart-request")
+        with self.assertRaises(ValueError):
+            self.management.restart_task(
+                self._bypass_restart_request(
+                    "bad-original-id", new_run_id=new_run, stage="cable_loss"
+                )
+            )
+        self._assert_no_new_run_dirs()
+        self._assert_original_and_unrelated_unchanged(self.orig_sid, before_detail, before_tree)
+
+    def test_restart_target_already_exists_matrix_and_create_race(self):
+        import json
+
+        before_detail = self.store.load_task(self.orig_sid)
+        before_tree = _tree_bytes(self.unrelated_dir)
+        target_run = "20261224T093300Z_exists"
+        target_dir = self.runs_root / target_run
+        scenarios = ("empty_dir", "manifest_only", "resume_db_only", "full_run")
+        for index, kind in enumerate(scenarios):
+            with self.subTest(kind=kind):
+                rid = f"20261224T0933{index:02d}Z_exists"
+                tdir = self.runs_root / rid
+                if kind == "full_run":
+                    self.repo.seed_container(rid)
+                    sentinel_before = (Path(self.repo.layout(rid).manifest_path)).read_bytes()
+                else:
+                    tdir.mkdir(parents=True)
+                    if kind == "manifest_only":
+                        (tdir / "manifest.json").write_text(
+                            json.dumps({"run_id": rid, "sentinel": True}), encoding="utf-8"
+                        )
+                    elif kind == "resume_db_only":
+                        (tdir / "resume.sqlite3").write_bytes(b"SENTINEL-DB-BYTES")
+                    sentinel_before = _tree_bytes(tdir)
+                self.repo.create_run_calls.clear()
+                self.restart_factory_calls.clear()
+                with self.assertRaises(ResumeManagementError) as caught:
+                    self.management.restart_task(
+                        _restart_request(self.orig_sid, replacement_run_id=rid)
+                    )
+                self.assertEqual(caught.exception.reason_code, "run_id_already_exists")
+                self.assertEqual(self.repo.create_run_calls, [])
+                self.assertEqual(self.restart_factory_calls, [])
+                if kind == "full_run":
+                    self.assertEqual(
+                        Path(self.repo.layout(rid).manifest_path).read_bytes(),
+                        sentinel_before,
+                    )
+                else:
+                    self.assertEqual(_tree_bytes(tdir), sentinel_before)
+        # create_run 竞争 FileExistsError 也映射 run_id_already_exists 且不盲删目录
+        race_run = "20261224T093399Z_raceex"
+        real_create = self.repo.create_run
+
+        def race_create(config, *, run_id=None, **kw):
+            Path(self.runs_root / run_id).mkdir(parents=True, exist_ok=False)
+            raise FileExistsError("concurrent mkdir")
+
+        self.repo.create_run = race_create
+        try:
+            with self.assertRaises(ResumeManagementError) as race_err:
+                self.management.restart_task(
+                    _restart_request(self.orig_sid, replacement_run_id=race_run)
+                )
+            self.assertEqual(race_err.exception.reason_code, "run_id_already_exists")
+            self.assertTrue((self.runs_root / race_run).is_dir())
+            self.assertEqual(self.repo.discard_run_calls, [])
+        finally:
+            self.repo.create_run = real_create
+        self._assert_original_and_unrelated_unchanged(self.orig_sid, before_detail, before_tree)
+
+    def test_restart_retired_missing_and_unavailable_original_no_directory(self):
+        import copy
+
+        before_tree = _tree_bytes(self.unrelated_dir)
+        # 1) 已通过 S1.4d delete_task 墓碑化的原任务 -> original_stage_task_retired 且墓碑不变
+        del_target = _create_task(self.store, OTHER_RUN_ID, "cable_loss")
+        self.management.delete_task(DeleteResumeTaskRequest(stage_task_id=del_target))
+        tomb_before = copy.deepcopy(self.store.tombstones)
+        with self.assertRaises(ResumeManagementError) as retired_err:
+            self.management.restart_task(
+                _restart_request(
+                    del_target, replacement_run_id="20261224T093400Z_retired"
+                )
+            )
+        self.assertEqual(retired_err.exception.reason_code, "original_stage_task_retired")
+        self.assertEqual(self.store.tombstones, tomb_before)
+
+        # 2) reason_code=None 的 read_summary ResumeStoreError（如真库 _require_task 缺行） -> retired
+        missing_dm_sid = self.store.seed(RUN_ID, "driver_mapping")
+        for reason_code, expected in (
+            (None, "original_stage_task_retired"),
+            ("store_corrupt", "original_stage_task_unavailable"),
+        ):
+            with self.subTest(reason_code=reason_code):
+                with patch.object(
+                    self.store,
+                    "read_summary",
+                    side_effect=ResumeStoreError("injected", reason_code=reason_code),
+                ):
+                    self.repo.create_run_calls.clear()
+                    with self.assertRaises(ResumeManagementError) as caught:
+                        self.management.restart_task(
+                            _restart_request(
+                                missing_dm_sid,
+                                stage="driver_mapping",
+                                replacement_run_id="20261224T093412Z_missing",
+                            )
+                        )
+                    self.assertEqual(caught.exception.reason_code, expected)
+                    self.assertEqual(self.repo.create_run_calls, [])
+        self.assertEqual(self.store.tombstones, tomb_before)
+        self._assert_no_new_run_dirs()
+
+    def test_restart_original_config_or_hardware_unavailable_before_directory(self):
+        for index, kind in enumerate(("missing_hw", "invalid_config", "missing_config")):
+            with self.subTest(kind=kind):
+                orig_run = f"20261224T0935{index:02d}Z_cfgbad"
+                self.repo.seed_container(orig_run)
+                store = self.store
+                orig_sid_local = _create_task(store, orig_run, "cable_loss")
+                if kind == "missing_hw":
+                    self.repo.hardware_configs.pop(orig_run, None)
+                elif kind == "missing_config":
+                    self.repo.configs.pop(orig_run, None)
+                else:
+                    bad_payload = _valid_snapshot_config_payload(orig_run, CREATED_AT)
+                    bad_payload["test_plan"] = dict(bad_payload["test_plan"])
+                    bad_payload["test_plan"]["frequencies"] = []
+                    self.repo.configs[orig_run] = bad_payload
+                self.repo.create_run_calls.clear()
+                with self.assertRaises(ResumeManagementError) as caught:
+                    self.management.restart_task(
+                        _restart_request(
+                            orig_sid_local,
+                            replacement_run_id="20261224T093599Z_cfgout",
+                        )
+                    )
+                self.assertEqual(caught.exception.reason_code, "original_config_unavailable")
+                self.assertEqual(self.repo.create_run_calls, [])
+                self.assertFalse(
+                    (self.runs_root / "20261224T093599Z_cfgout").exists()
+                )
+                store.retire_unfinished_task(orig_sid_local)
+
+        # 校准正文摘要与引用不一致：锁内只读阶段即拒绝，不建任何新目录
+        from dataclasses import replace as dc_replace
+
+        orig_doc = self.store.frozen_documents[
+            (self.orig_sid, FrozenDocumentKind.CALIBRATION)
+        ]
+        bad_doc = dc_replace(orig_doc, body=b'{"tampered": true}')
+        self.repo.create_run_calls.clear()
+        with patch.object(
+            self.store, "read_frozen_document", return_value=bad_doc
+        ):
+            with self.assertRaises(ResumeManagementError) as cal_err:
+                self.management.restart_task(
+                    _restart_request(
+                        self.orig_sid, replacement_run_id="20261224T093598Z_calbad"
+                    )
+                )
+        self.assertEqual(cal_err.exception.reason_code, "original_stage_task_unavailable")
+        self.assertEqual(self.repo.create_run_calls, [])
+        self.assertFalse((self.runs_root / "20261224T093598Z_calbad").exists())
+
+    def test_restart_created_at_utc_strictly_differs_from_future_original(self):
+        # 即使原 created_at 晚于当前 clock（如时钟回拨），新 created_at 也严格晚于原 created_at 且为 UTC
+        future_created = "2026-12-24T09:30:05Z"
+        future_run = "20261224T093600Z_futureo"
+        self.repo.seed_container(future_run, created_at=future_created)
+        future_sid = f"{future_run}:cable_loss"
+        req = CreateResumeTaskRequest(
+            identity=StageTaskIdentity.create(future_run, "cable_loss"),
+            grid=_grid(future_sid, "cable_loss"),
+            created_at=future_created,
+            frozen_documents=(_config_document(future_sid),),
+        )
+        self.store.create_task(req)
+        detail = self.management.restart_task(
+            _restart_request(
+                future_sid, replacement_run_id="20261224T093601Z_futuren"
+            )
+        )
+        self.assertTrue(detail.summary.created_at.endswith("Z"))
+        self.assertEqual(detail.summary.created_at, "2026-12-24T09:30:06Z")
+        self.assertGreater(detail.summary.created_at, future_created)
+
+    def test_restart_fault_compensation_matrix_outside_all_locks(self):
+        from application.run_service import RunIntegrityError
+
+        before_orig = self.store.load_task(self.orig_sid)
+        before_sibling = self.store.load_task(self.sibling_sid)
+        before_tree = _tree_bytes(self.unrelated_dir)
+
+        # 记录每次 discard_run 时的守卫/存储锁状态，证明补偿发生在所有守卫与存储锁退出之后
+        real_discard = self.repo.discard_run
+        discard_lock_snapshots: list[tuple[set[str], list[str]]] = []
+
+        def spy_discard(run_id, *, expected_manifest=None):
+            discard_lock_snapshots.append(
+                (set(self.ownership._guarded), list(self.ownership.events))
+            )
+            self.assertEqual(
+                self.ownership._guarded,
+                set(),
+                "补偿 discard_run 时不得仍持有任何会话守卫",
+            )
+            last_enter_idx = max(
+                (i for i, e in enumerate(self.ownership.events) if e.startswith("storage_enter:")),
+                default=-1,
+            )
+            last_exit_idx = max(
+                (i for i, e in enumerate(self.ownership.events) if e.startswith("storage_exit:")),
+                default=-1,
+            )
+            self.assertGreaterEqual(
+                last_exit_idx, last_enter_idx, "补偿时存储锁必须已退出"
+            )
+            return real_discard(run_id, expected_manifest=expected_manifest)
+
+        self.repo.discard_run = spy_discard
+        try:
+            # a) create_run 内部在产出目录前失败：无目录、不触发二次盲删
+            with self.subTest(point="create_run_before_dir"):
+                self.repo.faults["create_run"] = [RuntimeError("injected create_run pre-dir failure")]
+                with self.assertRaisesRegex(RuntimeError, "injected create_run pre-dir"):
+                    self.management.restart_task(
+                        _restart_request(self.orig_sid, replacement_run_id="20261224T094000Z_fa")
+                    )
+                self.assertFalse((self.runs_root / "20261224T094000Z_fa").exists())
+
+            # b) 硬件快照冻结写入后失败（create_run_snapshot 内部 _discard_created_run 补偿）
+            with self.subTest(point="hardware_freeze_failure"):
+                self.repo.faults["write_run_json"] = [OSError("injected hardware snapshot write failure")]
+                with self.assertRaises(OSError) as hw_err:
+                    self.management.restart_task(
+                        _restart_request(self.orig_sid, replacement_run_id="20261224T094001Z_fb")
+                    )
+                self.assertIn("injected hardware snapshot write failure", str(hw_err.exception))
+                self.assertFalse(isinstance(hw_err.exception, RunRepositoryBusyError))
+                self.assertFalse((self.runs_root / "20261224T094001Z_fb").exists())
+                self.assertIn("20261224T094001Z_fb", self.repo.discard_run_calls)
+
+            # c) 新库 create_task 写入中途失败（先落部分数据再抛 RuntimeError） -> restart_task 锁外补偿
+            with self.subTest(point="create_task_partial_write_failure"):
+                partial_run = "20261224T094002Z_fc"
+
+                def partial_factory(path: Path):
+                    inner = self._restart_factory(path)
+
+                    class _PartialFailStore:
+                        def __getattr__(self, name):
+                            return getattr(inner, name)
+
+                        def create_task(self, req):
+                            inner.create_task(req)  # 模拟已部分落库后抛错
+                            raise RuntimeError("injected create_task mid-write failure")
+
+                    return _PartialFailStore()
+
+                self.management.restart_store_factory = partial_factory
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "injected create_task mid-write failure"):
+                        self.management.restart_task(
+                            _restart_request(self.orig_sid, replacement_run_id=partial_run)
+                        )
+                finally:
+                    self.management.restart_store_factory = self._restart_factory
+                self.assertFalse((self.runs_root / partial_run).exists())
+                self.assertIn(partial_run, self.repo.discard_run_calls)
+
+            # d) create_task 成功后 verify_stage_task_config_snapshot 前/中失败
+            for verify_point in ("before_verify", "during_verify"):
+                with self.subTest(point=verify_point):
+                    v_run = f"20261224T09401{0 if verify_point == 'before_verify' else 1}Z_vfy"
+                    expected_exc = RunIntegrityError(f"injected verify failure {verify_point}")
+                    if verify_point == "before_verify":
+                        # create_task 包装器在 create_task 返回后立即抛错（进入 verify 之前）
+                        def failing_after_create_factory(path: Path, _inner_f=self._restart_factory):
+                            inner = _inner_f(path)
+
+                            class _AfterCreateFailStore:
+                                def __getattr__(self, name):
+                                    return getattr(inner, name)
+
+                                def create_task(self, req):
+                                    inner.create_task(req)
+                                    raise RuntimeError(f"injected failure after create_task {v_run}")
+
+                            return _AfterCreateFailStore()
+
+                        self.management.restart_store_factory = failing_after_create_factory
+                        patch_cm = None
+                    else:
+                        self.management.restart_store_factory = self._restart_factory
+                        patch_cm = patch(
+                            "application.resume.management_service.verify_stage_task_config_snapshot",
+                            side_effect=expected_exc,
+                        )
+                    try:
+                        if patch_cm is not None:
+                            with patch_cm:
+                                with self.assertRaises(RunIntegrityError):
+                                    self.management.restart_task(
+                                        _restart_request(self.orig_sid, replacement_run_id=v_run)
+                                    )
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "injected failure after create_task"):
+                                self.management.restart_task(
+                                    _restart_request(self.orig_sid, replacement_run_id=v_run)
+                                )
+                    finally:
+                        self.management.restart_store_factory = self._restart_factory
+                    self.assertFalse(
+                        (self.runs_root / v_run).exists(),
+                        f"{verify_point} 失败补偿后新目录必须已删除",
+                    )
+        finally:
+            self.repo.discard_run = real_discard
+
+        self.assertEqual(len(discard_lock_snapshots) >= 4, True)
+        self._assert_original_and_unrelated_unchanged(self.orig_sid, before_orig, before_tree)
+        self.assertEqual(self.store.load_task(self.sibling_sid), before_sibling)
+
+    def test_restart_compensation_refuses_started_or_wrong_owner_and_keeps_scene(self):
+        before_orig = self.store.load_task(self.orig_sid)
+        before_tree = _tree_bytes(self.unrelated_dir)
+
+        # Case A: 补偿前 manifest 被篡改为 RUNNING
+        run_a = "20261224T094100Z_tamprun"
+
+        def factory_tamper_run(path: Path):
+            inner = self._restart_factory(path)
+            run_id = Path(path).parent.name
+            real_manifest = self.repo.manifests[run_id]
+            self.repo.manifests[run_id] = dc_replace_manifest(real_manifest, status=RunStatus.RUNNING)
+            inner.create_task_called = True
+
+            class _Store:
+                def __getattr__(self, name):
+                    return getattr(inner, name)
+
+                def create_task(self, req):
+                    raise RuntimeError("injected failure with RUNNING manifest")
+
+            return _Store()
+
+        with self.assertRaisesRegex(RuntimeError, "injected failure with RUNNING manifest") as caught_a:
+            with patch.object(
+                self.management,
+                "restart_store_factory",
+                factory_tamper_run,
+            ):
+                self.management.restart_task(
+                    _restart_request(self.orig_sid, replacement_run_id=run_a)
+                )
+        self.assertTrue((self.runs_root / run_a / "manifest.json").is_file(), "RUNNING 现场必须保留")
+        notes_a = "\n".join(getattr(caught_a.exception, "__notes__", []))
+        self.assertIn("已保留现场", notes_a)
+        self.assertIn(str(self.runs_root / run_a), notes_a)
+        # 不残留内存 manifest 被覆盖影响后续子用例
+        self.repo.manifests.pop(run_a, None)
+        import shutil
+
+        shutil.rmtree(self.runs_root / run_a)
+
+        # Case B: 某阶段被改为非 PENDING（例如 RUNNING）
+        run_b = "20261224T094101Z_tampstg"
+
+        def factory_tamper_stage(path: Path):
+            inner = self._restart_factory(path)
+            from domain.run.models import StageRecord, StageStatus
+
+            m = self.repo.manifests[run_b]
+            stages = dict(m.stages)
+            stages["amplifier"] = StageRecord(name="amplifier", status=StageStatus.RUNNING, started_at=CREATED_AT)
+            self.repo.manifests[run_b] = dc_replace_manifest(m, stages=stages)
+
+            class _Store:
+                def __getattr__(self, name):
+                    return getattr(inner, name)
+
+                def create_task(self, req):
+                    raise RuntimeError("injected failure with started stage")
+
+            return _Store()
+
+        with self.assertRaisesRegex(RuntimeError, "injected failure with started stage") as caught_b:
+            with patch.object(self.management, "restart_store_factory", factory_tamper_stage):
+                self.management.restart_task(
+                    _restart_request(self.orig_sid, replacement_run_id=run_b)
+                )
+        self.assertTrue((self.runs_root / run_b / "manifest.json").is_file(), "非 PENDING 阶段现场必须保留")
+        self.assertIn("已保留现场", "\n".join(getattr(caught_b.exception, "__notes__", [])))
+        self.repo.manifests.pop(run_b, None)
+        shutil.rmtree(self.runs_root / run_b)
+
+        # Case C: 补偿时 load_manifest 返回 manifest.run_id 不符（归属不明）
+        run_c = "20261224T094102Z_tampown"
+        real_load_manifest = self.repo.load_manifest
+
+        def fake_load_manifest(rid):
+            m = real_load_manifest(rid)
+            if rid == run_c and Path(self.repo.layout(rid).manifest_path).is_file():
+                return dc_replace_manifest(m, run_id=OTHER_RUN_ID)
+            return m
+
+        with patch.object(self.repo, "load_manifest", side_effect=fake_load_manifest):
+            with patch.object(
+                self.management,
+                "restart_store_factory",
+                lambda p: (_ for _ in ()).throw(RuntimeError("injected factory failure after snapshot")),
+            ):
+                with self.assertRaises(ResumeManagementError) as caught_c:
+                    self.management.restart_task(
+                        _restart_request(self.orig_sid, replacement_run_id=run_c)
+                    )
+        self.assertEqual(
+            caught_c.exception.reason_code, "restart_store_unavailable"
+        )
+        self.assertIsInstance(caught_c.exception.__cause__, RuntimeError)
+        self.assertIn("injected factory failure after snapshot", str(caught_c.exception))
+        self.assertTrue((self.runs_root / run_c / "manifest.json").is_file(), "归属不符现场必须保留")
+        self.assertIn("已保留现场", "\n".join(getattr(caught_c.exception, "__notes__", [])))
+        # run_c 目录未被删除，且 OTHER_RUN_ID 完全未被误删
+        self.assertTrue((self.runs_root / run_c).is_dir())
+        self._assert_original_and_unrelated_unchanged(self.orig_sid, before_orig, before_tree)
+
+    def test_ast_probes_restart_no_self_store_write_no_forbidden_imports(self):
+        import ast
+        import textwrap
+
+        tree = ast.parse(inspect.getsource(ms_module))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn(alias.name.split(".")[0], {"sqlite3", "infrastructure"})
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertNotIn(node.module.split(".")[0], {"sqlite3", "infrastructure"})
+            elif isinstance(node, ast.Attribute):
+                self.assertNotEqual(node.attr, "database_path")
+
+        restart_src = textwrap.dedent(inspect.getsource(ResumeManagementService.restart_task))
+        restart_tree = ast.parse(restart_src)
+        # restart_task 自身不引用 self.store，也不直接持有 runs.lock
+        for node in ast.walk(restart_tree):
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self":
+                self.assertNotEqual(node.attr, "store")
+
+        # AST 断言真正 create_run_snapshot 与 discard_unstarted_run 调用发生在 with 守卫块之外
+        with_nodes = [n for n in ast.walk(restart_tree) if isinstance(n, ast.With)]
+        for w in with_nodes:
+            for sub in ast.walk(w):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                    self.assertNotIn(sub.func.id, {"create_run_snapshot", "discard_unstarted_run"})
+        called_names = {
+            sub.func.id for sub in ast.walk(restart_tree)
+            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name)
+        }
+        self.assertIn("create_run_snapshot", called_names)
+        comp_tree = ast.parse(textwrap.dedent(inspect.getsource(ResumeManagementService._compensate_failed_restart)))
+        self.assertTrue(
+            any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "discard_unstarted_run" for n in ast.walk(comp_tree))
+        )
+        self.assertEqual(self.instrument.calls, [])
+
+
+def dc_replace_manifest(manifest, **changes):
+    return replace(manifest, **changes)
 
 
 if __name__ == "__main__":

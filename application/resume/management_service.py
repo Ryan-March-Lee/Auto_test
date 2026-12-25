@@ -28,14 +28,16 @@ from __future__ import annotations
 # 以 builtins.Exception 显式引用同一内建类型，避免扩大不在本步白名单内的静态门
 # BROAD_CATCH_BASELINE（tests/test_static_quality_gate.py）中 except Exception 字面站点基线。
 import builtins
+import hashlib
 import threading
-from contextlib import AbstractContextManager, ExitStack, nullcontext
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 
 from application.dto.resume import (
+    CreateResumeTaskRequest,
     DeleteResumeTaskRequest,
     FrozenDocument,
     FrozenDocumentKind,
@@ -62,7 +64,15 @@ from application.ports.run_repository import (
     RunStorageLockPort,
     SessionOwnershipPort,
 )
-from domain.run.models import StageStatus
+from application.run_service import (
+    STAGE_CONFIG_DOCUMENT_SCHEMA_VERSION,
+    build_stage_config_document_body,
+    create_run_snapshot,
+    discard_unstarted_run,
+    load_run_configuration,
+    verify_stage_task_config_snapshot,
+)
+from domain.run.models import HARDWARE_CONFIG_INPUT_PATH, MANIFEST_FILENAME, StageStatus, utc_now_iso
 from domain.resume.models import (
     AttemptRecord,
     PlannedMeasurementGrid,
@@ -75,6 +85,8 @@ from domain.resume.models import (
     TaskDeliveryStatus,
     determine_resume_start,
     evaluate_resume_transition,
+    formal_result_schema_for_stage,
+    measurement_type_for_stage,
     parse_stage_task_id,
 )
 
@@ -405,10 +417,10 @@ class ResumeManagementService(ResumeManagementPort):
         *,
         ownership: SessionOwnershipPort,
         storage_locks: RunStorageLockPort | None = None,
-        store_for_run: Callable[[str], ResumeStorePort] | None = None,
         clock: Callable[[], str] | None = None,
         run_repository: RunRepositoryPort | None = None,
         resume_store_factory: Callable[[Path], ResumeStorePort] | None = None,
+        restart_store_factory: Callable[[Path], ResumeStorePort] | None = None,
     ) -> None:
         for name, method in (
             ("store.save_attempt", getattr(store, "save_attempt", None)),
@@ -424,8 +436,6 @@ class ResumeManagementService(ResumeManagementPort):
             getattr(storage_locks, "hold_storage_lock", None)
         ):
             raise TypeError("storage_locks 必须提供 hold_storage_lock()")
-        if store_for_run is not None and not callable(store_for_run):
-            raise TypeError("store_for_run 必须是可调用对象或 None")
         if run_repository is not None and not callable(
             getattr(run_repository, "layout", None)
         ):
@@ -436,18 +446,27 @@ class ResumeManagementService(ResumeManagementPort):
             raise TypeError("run_repository 必须提供 load_manifest()")
         if resume_store_factory is not None and not callable(resume_store_factory):
             raise TypeError("resume_store_factory 必须是可调用对象或 None")
+        if restart_store_factory is not None and not callable(restart_store_factory):
+            raise TypeError("restart_store_factory 必须是可调用对象或 None")
         self.store = store
         self.ownership = ownership
         self.storage_locks = storage_locks
-        self._store_for_run = store_for_run
         self._clock = clock if clock is not None else _utc_now_text
         self.run_repository = run_repository
         self.resume_store_factory = resume_store_factory
+        self.restart_store_factory = restart_store_factory
 
     def _store(self, run_id: str) -> ResumeStorePort:
-        if self._store_for_run is not None:
-            return self._store_for_run(run_id)
-        return self.store
+        """跨容器按 ``RunLayout.resume_store_path`` 路由；仅单库模式回退默认句柄。"""
+        if self.run_repository is not None and self.resume_store_factory is not None:
+            layout = self.run_repository.layout(run_id)
+            return self.resume_store_factory(Path(layout.resume_store_path))
+        if self.run_repository is None:
+            return self.store
+        raise ResumeManagementError(
+            "已注入 run_repository 时缺少 resume_store_factory，拒绝回退共享默认句柄",
+            reason_code="resume_store_factory_unavailable",
+        )
 
     def _storage_context(
         self, run_id: str, operation: str
@@ -656,24 +675,428 @@ class ResumeManagementService(ResumeManagementPort):
                     self._close_retire_target_store(target_store, primary_error)
 
     def restart_task(self, request: RestartResumeTaskRequest) -> ResumeTaskDetail:
-        """以新阶段任务身份重新开始；原阶段任务存档与进度保持不变。"""
+        """在全新 ``run_id`` 容器创建同 ``stage`` 独立新任务；原任务与原库保持不变。
+
+        固定顺序：入口类型/身份校验与依赖检查 → 原容器会话守卫与短存储锁内只读读取
+        原摘要/明细/校准正文与原配置/硬件快照、预检目标容器不存在 → 退出全部守卫与
+        ``_storage_context`` 后调用 ``create_run_snapshot`` 建新容器（不持非重入
+        ``runs.lock``）→ 按新容器 ``RunLayout.resume_store_path`` 经
+        ``restart_store_factory`` 建独立新库并 ``create_task``（初始 ``MEASURING``、
+        进度/点/尝试/恢复全为 0/空）→ ``verify_stage_task_config_snapshot`` 后返回
+        ``load_task`` 明细并关闭新库句柄。
+        快照成功后的任何失败都在全部守卫与存储锁之外仅通过 ``discard_unstarted_run``
+        补偿本次新建且未开始的新容器；补偿失败保留现场并给原异常 ``add_note`` 诊断。
+        """
         if not isinstance(request, RestartResumeTaskRequest):
             raise TypeError("request 必须是 RestartResumeTaskRequest")
-        original_run_id, _ = parse_stage_task_id(request.original_stage_task_id)
-        replacement_run_id = request.replacement.identity.run_id
-        # 只读确认原任务存在；原任务存档不写不改（目标容器创建归 S1.4e）。
-        self._store(original_run_id).read_summary(request.original_stage_task_id)
-        with ExitStack() as stack:
-            for guarded_run_id in sorted({original_run_id, replacement_run_id}):
-                stack.enter_context(
-                    self.ownership.hold_session_guard(
-                        guarded_run_id, timeout=0.0, operation="resume_restart_task"
+        original_run_id, original_stage = parse_stage_task_id(
+            request.original_stage_task_id
+        )
+        if (
+            self.run_repository is None
+            or self.resume_store_factory is None
+            or self.restart_store_factory is None
+        ):
+            raise ResumeManagementError(
+                "重新开始必须注入 run_repository、resume_store_factory 与 restart_store_factory",
+                reason_code="restart_dependency_unavailable",
+            )
+        new_run_id = self._validate_restart_identity(
+            request, original_run_id, original_stage
+        )
+        new_stage_task_id = f"{new_run_id}:{original_stage}"
+
+        with self.ownership.hold_session_guard(
+            original_run_id, timeout=0.0, operation="resume_restart_task"
+        ):
+            with self._storage_context(original_run_id, "resume_restart_task"):
+                self._check_restart_target_absent(new_run_id)
+                summary, cal_docs = self._read_original_restart_documents(
+                    original_run_id, request
+                )
+                loaded, hardware_config = self._load_original_restart_config(
+                    original_run_id
+                )
+
+        # 从此处起已退出所有会话守卫与 _storage_context（不持 runs.lock），
+        # create_run_snapshot 与后续补偿内部可安全获取 runs.lock / 会话守卫。
+        now_dt = self._restart_clock_now()
+        try:
+            snapshot = create_run_snapshot(
+                loaded,
+                run_repository=self.run_repository,
+                run_id=new_run_id,
+                hardware_config=dict(hardware_config),
+                now=now_dt,
+            )
+        except FileExistsError as error:
+            raise ResumeManagementError(
+                f"新运行容器已存在，拒绝覆盖: {new_run_id}",
+                reason_code="run_id_already_exists",
+            ) from error
+
+        try:
+            if snapshot.run_id != new_run_id:
+                raise ResumeManagementError(
+                    f"快照返回 run_id {snapshot.run_id!r} 与目标 {new_run_id!r} 不符",
+                    reason_code="stage_task_container_mismatch",
+                )
+            target_layout = self.run_repository.layout(new_run_id)
+            resume_path = self._validated_container_resume_path(
+                new_run_id, target_layout, mismatch_reason="stage_task_container_mismatch"
+            )
+            new_store = self._open_restart_store(resume_path)
+            primary_error: BaseException | None = None
+            try:
+                new_run_config = self.run_repository.read_config(new_run_id)
+                new_hw_config = self.run_repository.read_run_json(
+                    new_run_id, HARDWARE_CONFIG_INPUT_PATH
+                )
+                config_body = build_stage_config_document_body(
+                    new_run_config, new_hw_config
+                )
+                documents: list[FrozenDocument] = [
+                    FrozenDocument(
+                        stage_task_id=new_stage_task_id,
+                        kind=FrozenDocumentKind.CONFIG,
+                        schema_version=STAGE_CONFIG_DOCUMENT_SCHEMA_VERSION,
+                        body=config_body,
                     )
+                ]
+                for orig_doc in cal_docs:
+                    documents.append(
+                        FrozenDocument(
+                            stage_task_id=new_stage_task_id,
+                            kind=FrozenDocumentKind.CALIBRATION,
+                            schema_version=orig_doc.schema_version,
+                            body=orig_doc.body,
+                            source_path=orig_doc.source_path,
+                        )
+                    )
+                new_created_at = utc_now_iso(now_dt)
+                bump_dt = now_dt
+                while new_created_at <= summary.created_at:
+                    bump_dt = bump_dt + timedelta(seconds=1)
+                    new_created_at = utc_now_iso(bump_dt)
+                create_req = replace(
+                    request.replacement,
+                    created_at=new_created_at,
+                    frozen_documents=tuple(documents),
                 )
-                stack.enter_context(
-                    self._storage_context(guarded_run_id, "resume_restart_task")
+                new_store.create_task(create_req)
+                verify_stage_task_config_snapshot(
+                    self.run_repository, new_store, new_stage_task_id
                 )
-            return self._store(replacement_run_id).create_task(request.replacement)
+                return new_store.load_task(new_stage_task_id)
+            except builtins.Exception as error:
+                primary_error = error
+                raise
+            finally:
+                self._close_restart_store_handle(new_store, primary_error)
+        except builtins.Exception as error:
+            self._compensate_failed_restart(new_run_id, original_run_id, error)
+            raise
+
+    def _validate_restart_identity(
+        self,
+        request: RestartResumeTaskRequest,
+        original_run_id: str,
+        original_stage: str,
+    ) -> str:
+        """服务层二次校验目标身份；任何不符在创建目录前拒绝。"""
+        replacement = request.replacement
+        if not isinstance(replacement, CreateResumeTaskRequest):
+            raise ResumeManagementError(
+                "replacement 必须是 CreateResumeTaskRequest",
+                reason_code="restart_identity_invalid",
+            )
+        try:
+            identity = replacement.identity
+            grid = replacement.grid
+            new_run_id = identity.run_id
+            identity_stage = identity.stage
+            identity_task_id = identity.stage_task_id
+            measurement_type = identity.measurement_type
+            schema_version = identity.formal_result_schema_version
+            grid_stage = grid.stage
+            grid_task_id = grid.stage_task_id
+            parsed_run_id, parsed_stage = parse_stage_task_id(identity_task_id)
+            expected_measurement = measurement_type_for_stage(original_stage)
+            expected_schema = formal_result_schema_for_stage(original_stage)
+        except (AttributeError, TypeError, ValueError) as error:
+            raise ResumeManagementError(
+                f"重新开始目标身份非法: {error}",
+                reason_code="restart_identity_invalid",
+            ) from error
+
+        if new_run_id == original_run_id:
+            raise ResumeManagementError(
+                "重新开始必须创建新的 run_id 容器，不能复用原 run_id",
+                reason_code="restart_identity_invalid",
+            )
+        if identity_stage != original_stage or grid_stage != original_stage:
+            raise ResumeManagementError(
+                f"重新开始必须保持原阶段 stage（{original_stage!r}）不变",
+                reason_code="stage_mismatch",
+            )
+        expected_task_id = f"{new_run_id}:{original_stage}"
+        if (
+            parsed_run_id != new_run_id
+            or parsed_stage != original_stage
+            or identity_task_id != expected_task_id
+            or grid_task_id != expected_task_id
+            or measurement_type != expected_measurement
+            or schema_version != expected_schema
+        ):
+            raise ResumeManagementError(
+                "重新开始目标 stage_task_id/measurement_type/schema/grid 与原阶段不一致",
+                reason_code="restart_identity_invalid",
+            )
+        return new_run_id
+
+    @staticmethod
+    def _validated_container_resume_path(
+        run_id: str, layout: Any, *, mismatch_reason: str
+    ) -> Path:
+        """核对 ``RunLayout`` 的 ``resume_store_path`` 位于该容器目录内。"""
+        layout_run_id = getattr(layout, "run_id", None)
+        try:
+            resume_path = Path(layout.resume_store_path)
+            run_directory = Path(layout.run_directory)
+            resolved_directory = run_directory.resolve()
+            resolved_store = resume_path.resolve()
+        except (AttributeError, TypeError, ValueError, OSError, RuntimeError) as error:
+            raise ResumeManagementError(
+                f"目标运行容器布局缺少有效路径: {error}",
+                reason_code=mismatch_reason,
+            ) from error
+        if layout_run_id != run_id:
+            raise ResumeManagementError(
+                f"布局 run_id {layout_run_id!r} 与目标容器 {run_id!r} 不一致",
+                reason_code=mismatch_reason,
+            )
+        if (
+            resume_path.parent != run_directory
+            or resolved_store.parent != resolved_directory
+            or resolved_store == resolved_directory
+        ):
+            raise ResumeManagementError(
+                f"续测库路径 {resume_path} 不在目标容器目录 {run_directory} 内",
+                reason_code=mismatch_reason,
+            )
+        return resume_path
+
+    def _check_restart_target_absent(self, new_run_id: str) -> None:
+        """目标容器存在（空目录/manifest/resume.sqlite3/run_exists）一律拒绝。"""
+        run_repository = self.run_repository
+        try:
+            target_layout = run_repository.layout(new_run_id)
+        except (OSError, ValueError, TypeError, RunRepositoryError) as error:
+            raise ResumeManagementError(
+                f"无法读取目标新运行容器布局 {new_run_id}: {error}",
+                reason_code="stage_task_container_mismatch",
+            ) from error
+        resume_path = self._validated_container_resume_path(
+            new_run_id, target_layout, mismatch_reason="stage_task_container_mismatch"
+        )
+        run_directory = Path(target_layout.run_directory)
+        manifest_path = run_directory / MANIFEST_FILENAME
+        try:
+            exists_flag = bool(run_repository.run_exists(new_run_id))
+        except (OSError, ValueError, TypeError, RunRepositoryError) as error:
+            raise ResumeManagementError(
+                f"无法核验目标新运行容器存在性 {new_run_id}: {error}",
+                reason_code="run_id_already_exists",
+            ) from error
+        if (
+            run_directory.exists()
+            or run_directory.is_symlink()
+            or exists_flag
+            or manifest_path.exists()
+            or resume_path.exists()
+        ):
+            raise ResumeManagementError(
+                f"目标新运行容器已存在，拒绝覆盖: {new_run_id}",
+                reason_code="run_id_already_exists",
+            )
+
+    def _read_original_restart_documents(
+        self, original_run_id: str, request: RestartResumeTaskRequest
+    ) -> tuple[ResumeTaskSummary, tuple[FrozenDocument, ...]]:
+        """在原容器布局经 ``resume_store_factory`` 只读读取原摘要与校准正文。"""
+        run_repository = self.run_repository
+        try:
+            layout = run_repository.layout(original_run_id)
+        except (OSError, ValueError, TypeError, RunRepositoryError) as error:
+            raise ResumeManagementError(
+                f"无法读取原容器布局 {original_run_id}: {error}",
+                reason_code="original_stage_task_unavailable",
+            ) from error
+        resume_path = self._validated_container_resume_path(
+            original_run_id, layout, mismatch_reason="stage_task_container_mismatch"
+        )
+        try:
+            orig_store = self.resume_store_factory(resume_path)
+        except ResumeManagementError:
+            raise
+        except builtins.Exception as error:
+            raise ResumeManagementError(
+                str(error), reason_code="original_stage_task_unavailable"
+            ) from error
+        if orig_store is None:
+            raise ResumeManagementError(
+                "resume_store_factory 未返回有效原任务读取句柄",
+                reason_code="original_stage_task_unavailable",
+            )
+        owns_handle = orig_store is not self.store
+        primary_error: BaseException | None = None
+        try:
+            original_stage = parse_stage_task_id(request.original_stage_task_id)[1]
+            try:
+                summary = orig_store.read_summary(request.original_stage_task_id)
+                orig_detail = orig_store.load_task(request.original_stage_task_id)
+            except ResumeStoreError as error:
+                mapped = (
+                    "original_stage_task_retired"
+                    if error.reason_code in (None, "stage_task_not_found")
+                    else "original_stage_task_unavailable"
+                )
+                raise ResumeManagementError(str(error), reason_code=mapped) from error
+            if summary.identity.stage_task_id != request.original_stage_task_id:
+                raise ResumeManagementError(
+                    f"原任务摘要身份 {summary.identity.stage_task_id!r} 与请求不符",
+                    reason_code="original_stage_task_unavailable",
+                )
+            rep_identity = request.replacement.identity
+            if (
+                summary.identity.stage != original_stage
+                or rep_identity.measurement_type != summary.identity.measurement_type
+                or rep_identity.formal_result_schema_version
+                != summary.identity.formal_result_schema_version
+            ):
+                raise ResumeManagementError(
+                    "重新开始目标类型/schema 与原任务不一致",
+                    reason_code="stage_mismatch",
+                )
+            cal_docs: list[FrozenDocument] = []
+            for ref in orig_detail.frozen_documents:
+                if ref.kind is not FrozenDocumentKind.CALIBRATION:
+                    continue
+                try:
+                    doc = orig_store.read_frozen_document(
+                        request.original_stage_task_id, ref.kind
+                    )
+                except ResumeStoreError as error:
+                    raise ResumeManagementError(
+                        str(error), reason_code="original_stage_task_unavailable"
+                    ) from error
+                if hashlib.sha256(doc.body).hexdigest() != ref.sha256:
+                    raise ResumeManagementError(
+                        "原任务冻结校准正文摘要与引用不一致",
+                        reason_code="original_stage_task_unavailable",
+                    )
+                cal_docs.append(doc)
+            return summary, tuple(cal_docs)
+        except builtins.Exception as error:
+            primary_error = error
+            raise
+        finally:
+            if owns_handle:
+                self._close_restart_store_handle(orig_store, primary_error)
+
+    def _load_original_restart_config(
+        self, original_run_id: str
+    ) -> tuple[Any, Mapping[str, Any]]:
+        """端口读取原配置并校验有效、读取原硬件快照；失败不建目录。"""
+        run_repository = self.run_repository
+        try:
+            loaded = load_run_configuration(run_repository, original_run_id)
+            if not loaded.valid:
+                raise ValueError("原运行配置完整校验未通过")
+            hardware_config = run_repository.read_run_json(
+                original_run_id, HARDWARE_CONFIG_INPUT_PATH
+            )
+            if not isinstance(hardware_config, Mapping):
+                raise ValueError("原硬件配置快照根节点必须是对象")
+        except (OSError, ValueError, TypeError, KeyError, RunRepositoryError) as error:
+            raise ResumeManagementError(
+                f"读取原运行配置或硬件快照失败: {error}",
+                reason_code="original_config_unavailable",
+            ) from error
+        return loaded, hardware_config
+
+    def _restart_clock_now(self) -> datetime:
+        """取 UTC ``datetime`` 供 ``create_run_snapshot(now=...)`` 使用。"""
+        clock_text = self._clock()
+        now_dt = datetime.fromisoformat(clock_text.replace("Z", "+00:00"))
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        return now_dt.astimezone(timezone.utc)
+
+    def _open_restart_store(self, resume_path: Path) -> ResumeStorePort:
+        """经 ``restart_store_factory`` 按新容器路径建独立新库（create_schema=True 由工厂保证）。"""
+        try:
+            new_store = self.restart_store_factory(resume_path)
+        except ResumeManagementError:
+            raise
+        except builtins.Exception as error:
+            raise ResumeManagementError(
+                f"新建容器独立续测库打开失败: {error}",
+                reason_code="restart_store_unavailable",
+            ) from error
+        if new_store is None:
+            raise ResumeManagementError(
+                "restart_store_factory 未返回有效新库句柄",
+                reason_code="restart_store_unavailable",
+            )
+        return new_store
+
+    def _close_restart_store_handle(
+        self, target_store: Any, active_error: BaseException | None
+    ) -> None:
+        if target_store is self.store:
+            return
+        try:
+            close_method = getattr(target_store, "close", None)
+            if not callable(close_method):
+                return
+            close_method()
+        except builtins.Exception as close_error:
+            if active_error is not None:
+                add_note = getattr(active_error, "add_note", None)
+                if callable(add_note):
+                    add_note(f"关闭重新开始目标 store 句柄时出现异常: {close_error}")
+
+    def _compensate_failed_restart(
+        self, new_run_id: str, original_run_id: str, cause: BaseException
+    ) -> None:
+        """仅在全部守卫/存储锁外补偿本次新建且归属/未开始核验通过的新容器。"""
+        target_text = f"runs/{new_run_id}"
+        try:
+            if not new_run_id or new_run_id == original_run_id:
+                raise ValueError(
+                    f"补偿目标 {new_run_id!r} 为空或与原容器 {original_run_id!r} 相同，拒绝补偿"
+                )
+            run_repository = self.run_repository
+            if run_repository is None:
+                raise ValueError("缺少 run_repository，拒绝补偿")
+            layout = run_repository.layout(new_run_id)
+            if getattr(layout, "run_id", None) != new_run_id:
+                raise ValueError(
+                    f"补偿布局 run_id {getattr(layout, 'run_id', None)!r} 与 {new_run_id!r} 不符，拒绝补偿"
+                )
+            directory = Path(layout.run_directory)
+            resume_path = Path(layout.resume_store_path)
+            if resume_path.parent != directory:
+                raise ValueError(f"补偿目标续测库路径越界: {resume_path}，拒绝补偿")
+            target_text = str(directory)
+            discard_unstarted_run(run_repository, new_run_id)
+        except builtins.Exception as comp_exc:
+            add_note = getattr(cause, "add_note", None)
+            if callable(add_note):
+                add_note(
+                    f"重启失败补偿未执行或失败，已保留现场 {target_text}: {comp_exc}"
+                )
 
 
 __all__ = [

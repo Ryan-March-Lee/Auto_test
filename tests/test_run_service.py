@@ -13,11 +13,14 @@ from application.dto.prepared_run import PreparedRun
 from app.run_context import create_prepared_run, load_prepared_run
 from application.dto.amplifier_inputs import DrainChannel, PowerPlan, SupplyChannel
 from application.ports.config_repository import ConfigurationLoadResult
+import application.run_service as run_service_module
 from application.run_service import (
     RUN_CONFIG_SNAPSHOT_SCHEMA_VERSION,
+    STAGE_CONFIG_DOCUMENT_SCHEMA_VERSION,
     RunNotDiscardable,
     RunNotResumable,
     RunSnapshot,
+    build_stage_config_document_body,
     configuration_snapshot,
     create_run_snapshot,
     discard_unstarted_run,
@@ -27,6 +30,7 @@ from application.run_service import (
     load_run_configuration,
     inspect_run,
 )
+from infrastructure.persistence import resume_files as infra_resume_files
 from domain.configuration.document import RunConfiguration
 from domain.configuration.mapping import (
     InstrumentMapping,
@@ -1343,6 +1347,91 @@ class CreatePreparedRunTests(unittest.TestCase):
                     run_repository=repository,
                 )
             self.assertEqual(repository.list_run_ids(), ())
+
+
+class StageConfigDocumentBodyTests(unittest.TestCase):
+    """S1.4e：应用层纯函数 ``build_stage_config_document_body`` 与基础设施逐字节一致。"""
+
+    def test_schema_version_constant_and_module_boundaries(self):
+        import ast
+
+        self.assertEqual(STAGE_CONFIG_DOCUMENT_SCHEMA_VERSION, "stage-config/1.0")
+        self.assertEqual(
+            STAGE_CONFIG_DOCUMENT_SCHEMA_VERSION,
+            infra_resume_files.STAGE_CONFIG_DOCUMENT_SCHEMA_VERSION,
+        )
+        self.assertIn(
+            "STAGE_CONFIG_DOCUMENT_SCHEMA_VERSION", run_service_module.__all__
+        )
+        self.assertIn("build_stage_config_document_body", run_service_module.__all__)
+
+        source = Path(run_service_module.__file__).read_text(encoding="utf-8")
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names = [node.module]
+            else:
+                continue
+            for name in names:
+                self.assertNotEqual(name.split(".", 1)[0], "infrastructure")
+                self.assertNotEqual(name.split(".", 1)[0], "sqlite3")
+
+    def test_body_is_byte_for_byte_identical_to_infrastructure_helper(self):
+        run_cfg = _gui_config(start_power=-12.5)
+        cases = (
+            ({"b": 2, "a": 1}, {"z": 1, "a": [1, 2, 3]}),
+            (run_cfg, {"硬件": {"供电": {"电压": 2.8, "说明": "中文/é/😀"}, "开关": True}}),
+            ({}, {}),
+            ({"嵌套": {"频率": [1.0, 2.4, 1e-3], "整数": 7}}, {"nested": {"k": "v"}}),
+            ({"order": {"x": 1, "y": 2, "z": 3}}, {"order": {"3": 3, "1": 1}}),
+        )
+        for run_config, hardware_config in cases:
+            with self.subTest(run_keys=tuple(sorted(run_config)[:3])):
+                app_body = build_stage_config_document_body(run_config, hardware_config)
+                infra_body = infra_resume_files.build_stage_config_document_body(
+                    run_config, hardware_config
+                )
+                self.assertIsInstance(app_body, bytes)
+                self.assertEqual(app_body, infra_body)
+                self.assertEqual(
+                    json.loads(app_body.decode("utf-8")),
+                    {
+                        "schema_version": "stage-config/1.0",
+                        "run_config": run_config,
+                        "hardware_config": hardware_config,
+                    },
+                )
+        # 键插入顺序不影响规范输出
+        self.assertEqual(
+            build_stage_config_document_body({"a": 1, "b": 2}, {"c": 3}),
+            build_stage_config_document_body({"b": 2, "a": 1}, {"c": 3}),
+        )
+        self.assertNotIn(b'": ', build_stage_config_document_body({"a": 1}, {"b": 2}))
+
+    def test_non_mapping_and_non_finite_inputs_rejected_identically(self):
+        for bad_run, bad_hw in (
+            (None, {}),
+            ([], {}),
+            ("not-mapping", {}),
+            ({}, None),
+            ({}, ["list"]),
+            (42, {}),
+        ):
+            with self.subTest(bad_run=bad_run, bad_hw=bad_hw):
+                with self.assertRaises(TypeError) as app_err:
+                    build_stage_config_document_body(bad_run, bad_hw)
+                with self.assertRaises(TypeError) as infra_err:
+                    infra_resume_files.build_stage_config_document_body(bad_run, bad_hw)
+                self.assertEqual(str(app_err.exception), str(infra_err.exception))
+        for bad_float in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(bad_float=bad_float):
+                with self.assertRaises(ValueError):
+                    build_stage_config_document_body({"x": bad_float}, {})
+                with self.assertRaises(ValueError):
+                    infra_resume_files.build_stage_config_document_body(
+                        {"x": bad_float}, {}
+                    )
 
 
 if __name__ == "__main__":

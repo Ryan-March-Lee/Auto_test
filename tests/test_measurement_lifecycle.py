@@ -106,5 +106,38 @@ class MeasurementLifecycleTests(unittest.TestCase):
                     preparing.transition(MeasurementStatus.FAILED, error=error)
 
 
+class MeasurementLifecycleS31OwnershipTests(unittest.TestCase):
+    """S3.1：UI 控制生命周期只表达单次 worker 停靠，不充当阶段任务存档状态机。"""
+
+    def test_stopped_worker_does_not_encode_resume_archive_lifecycle(self):
+        fields = {item.name for item in MeasurementLifecycle.__dataclass_fields__.values()}
+        self.assertNotIn("resume_state", fields)
+        self.assertNotIn("delivery_status", fields)
+        self.assertNotIn("attempt_id", fields)
+        self.assertNotIn("interruption_kind", fields)
+
+        # 同一个控制终态 CANCELLED 可以对应存档里的手动停止、通信失败或写失败；
+        # 三者后续能否续测只能由续测存档状态机与测量租约决定，不能由 RunStatus/UI 推断。
+        stopped = (
+            MeasurementLifecycle()
+            .prepare()
+            .start()
+            .request_stop("用户停止")
+            .worker_stopped("worker 已安全停靠")
+        )
+        self.assertEqual(stopped.status, MeasurementStatus.CANCELLED)
+        self.assertEqual(stopped.reason, "worker 已安全停靠")
+
+    def test_repeated_stop_requests_and_worker_stopped_keep_single_stop_fact(self):
+        stopping = MeasurementLifecycle().prepare().start().request_stop("第一次停止")
+        second = stopping.request_stop("第二次停止")
+        third = second.request_stop("第三次停止")
+        self.assertIs(second, stopping)
+        self.assertIs(third, stopping)
+        stopped = third.worker_stopped()
+        self.assertEqual(stopped.status, MeasurementStatus.CANCELLED)
+        self.assertEqual(stopped.reason, "第一次停止")
+
+
 if __name__ == "__main__":
     unittest.main()

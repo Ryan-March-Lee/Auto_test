@@ -23,6 +23,10 @@ from application.dto import (
     generate_measurement_id,
 )
 from application.errors import ConfigurationError, MeasurementError
+from application.lifecycle.measurement_runtime import (
+    MeasurementInterruptionCoordinator,
+    finish_usecase_interruption,
+)
 from application.measurements.cleanup import attach_secondary_error, cleanup_facts
 from application.measurements.driver_target_grid import require_driver_target_grid
 from application.measurements.amplifier_service import (
@@ -105,6 +109,9 @@ class AmplifierMeasurementUseCase:
         grid: Any | None = None,
         resume_safety_check_passed: bool = True,
         resume_explicit_continue: bool = True,
+        lease: Any | None = None,
+        session_ownership: Any | None = None,
+        auto_begin_attempt: bool = True,
     ) -> None:
         self.request = request
         if request.measurement_port is None:
@@ -194,6 +201,78 @@ class AmplifierMeasurementUseCase:
         self.last_partial_result: MeasurementResult | None = None
         self.last_partial_error: BaseException | None = None
         self._partial_saved = False
+        options = request.safety_options if isinstance(request.safety_options, Mapping) else {}
+        self._lease = lease if lease is not None else options.get("resume_lease")
+        self._session_ownership = session_ownership
+        self._interruptions = MeasurementInterruptionCoordinator(
+            run_id=self.run_id,
+            stage=STAGE_AMPLIFIER,
+            stage_task_id=self._service.stage_task_id,
+            store=resume_store if resume_store is not None else getattr(self._service, "_resume_store", None),
+            checkpoint=self._service.checkpoint,
+            lease=self._lease,
+            token=self._token,
+            event_sink=request.event_sink,
+            grid=grid,
+            auto_begin_attempt=auto_begin_attempt,
+        )
+
+    @property
+    def last_stop_report(self) -> Any | None:
+        """最近一次停止/中断统一收尾产出的停机报告。"""
+
+        return self._interruptions.last_stop_report
+
+    @property
+    def stop_report(self) -> Any | None:
+        """``last_stop_report`` 的等价别名。"""
+
+        return self._interruptions.last_stop_report
+
+    @property
+    def interruption_coordinator(self) -> MeasurementInterruptionCoordinator:
+        return self._interruptions
+
+    def _uses_resume_archive(self) -> bool:
+        return bool(self._service.resume_enabled)
+
+    def begin_authorized_resume(
+        self,
+        safety_check_request: Any,
+        *,
+        safety_check_id: str,
+    ) -> int | None:
+        """在调用方持有的同一租约内登记显式继续握手（供 S3.2 安全门调用）。"""
+
+        return self._interruptions.begin_attempt(
+            store=getattr(self._service, "_resume_store", None),
+            grid=getattr(self._service, "_grid", None),
+            explicit_continue=True,
+            safety_check_request=safety_check_request,
+            safety_check_id=safety_check_id,
+        )
+
+    def _handle_resumable_stop(self, error: BaseException) -> None:
+        finish_usecase_interruption(
+            coordinator=self._interruptions,
+            error=error,
+            service=self._service,
+            token=self._token,
+            event_sink=self.request.event_sink,
+            cleanup_events=self.request.cleanup_events,
+            run_id=self.run_id,
+            stage=STAGE_AMPLIFIER,
+            cleanup_action=lambda: self._service._cleanup_amplifier(
+                self._service.inst_ctrl.power_off_sequence
+            ),
+            stage_recorder=self.stage_recorder,
+            stage_open=self._stage_open,
+            use_resume_archive=True,
+            cleanup_facts_fn=self._cleanup_facts,
+            operation_id=self._service.cleanup_operation_id,
+            legacy_failure_recorder=self._record_failure,
+        )
+        self._stage_open = False
 
     @property
     def last_cleanup_record(self) -> CleanupRecord | None:
@@ -201,7 +280,8 @@ class AmplifierMeasurementUseCase:
         return self._service.last_cleanup_record
 
     def stop_measurement(self) -> None:
-        self._token.request_stop(reason="用户停止")
+        if not self._token.is_cancelled:
+            self._token.request_stop(reason="用户停止")
 
     def calculate_actual_power(self, frequency: float, measured_power: float) -> float:
         """按强类型值对象补偿 DUT 输出功率，对外仍返回 dBm 浮点数。
@@ -222,6 +302,10 @@ class AmplifierMeasurementUseCase:
 
     def measure_all_frequencies(self) -> MeasurementResult:
         try:
+            self._interruptions.begin_attempt(
+                store=getattr(self._service, "_resume_store", None),
+                grid=getattr(self._service, "_grid", None),
+            )
             self._begin_stage()
             payload = self._service.run()
             if _is_protection_service_payload(payload):
@@ -245,29 +329,38 @@ class AmplifierMeasurementUseCase:
             }
             result = self._save(result)
             self.last_result = result
+            self._interruptions.complete_attempt()
             return result
         except MeasurementCancelled as error:
-            try:
-                self._save_partial(error.reason, primary=error)
-            finally:
-                # 停止必须是确定的终态：部分结果保存（含意外异常）不得让阶段
-                # 停留在 running，也不得改动“本次已停止”的语义。
-                self._record_cancel(
-                    self._cancellation_reason(
-                        getattr(error, "reason", None) or "测量已取消", error
-                    ),
-                    primary=error,
-                )
+            if self._uses_resume_archive():
+                self._handle_resumable_stop(error)
+            else:
+                try:
+                    self._save_partial(error.reason, primary=error)
+                finally:
+                    # 停止必须是确定的终态：部分结果保存（含意外异常）不得让阶段
+                    # 停留在 running，也不得改动“本次已停止”的语义。
+                    self._record_cancel(
+                        self._cancellation_reason(
+                            getattr(error, "reason", None) or "测量已取消", error
+                        ),
+                        primary=error,
+                    )
+                self._interruptions.close_attempt_for_error(error)
             raise
         except Exception as error:  # 任何测量失败都要登记阶段失败后原样上抛
-            self._record_failure(error)
+            if self._uses_resume_archive():
+                self._handle_resumable_stop(error)
+            else:
+                self._record_failure(error)
+                self._interruptions.close_attempt_for_error(error)
             raise
 
     def _save_partial(
         self, reason: str, *, primary: BaseException | None = None
     ) -> None:
-        """保存停止前已经完整扫完的频点，失败不覆盖取消主异常。"""
-        if self._partial_saved or not self._stage_open:
+        """保存停止前已经完整扫完的频点，失败不覆盖取消主异常（仅旧非续测路径）。"""
+        if self._uses_resume_archive() or self._partial_saved or not self._stage_open:
             return
         try:
             payload = self._service.partial_payload()

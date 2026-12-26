@@ -108,5 +108,56 @@ class MeasurementEventContractTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class MeasurementS31EventBoundaryTests(unittest.TestCase):
+    """S3.1：写失败报警与停机报告复用既有事件集合，不新增“已保存”事件。"""
+
+    def test_write_failure_alarm_reuses_message_event_and_keeps_union_unchanged(self):
+        self.assertEqual(
+            set(get_args(measurement_events.MeasurementEventType)),
+            {getattr(measurement_events, name) for name in _EVENT_NAMES},
+        )
+        from application.lifecycle.measurement_runtime import (
+            InterruptionCause,
+            MeasurementInterruptionCoordinator,
+        )
+        from domain.resume.models import InterruptionKind
+
+        class _Sink:
+            def __init__(self):
+                self.events = []
+
+            def publish(self, event):
+                self.events.append(event)
+
+        sink = _Sink()
+        coordinator = MeasurementInterruptionCoordinator(
+            run_id="20261226T010203Z_evnt0001",
+            stage="cable_loss",
+            event_sink=sink,
+        )
+        report = coordinator.build_report(
+            InterruptionCause(
+                kind=InterruptionKind.WRITE_FAILURE,
+                reason="存档写入失败",
+                reason_code="write_failure",
+                abnormal=True,
+            )
+        )
+        enriched = coordinator.publish_write_failure_alarm(
+            RuntimeError("存储介质不可写"), report
+        )
+        self.assertEqual(len(sink.events), 1)
+        event = sink.events[0]
+        self.assertIsInstance(event, measurement_events.MessageEvent)
+        self.assertEqual(event.level, "error")
+        self.assertIn("RuntimeError", event.message)
+        self.assertIn("存储介质不可写", event.message)
+        self.assertNotIn("保存成功", event.message)
+        self.assertNotIn("成功保存", event.message)
+        self.assertFalse(enriched.save_confirmation_requested)
+        self.assertFalse(enriched.partial_result_saved)
+        self.assertFalse(enriched.formal_result_saved)
+
+
 if __name__ == "__main__":
     unittest.main()

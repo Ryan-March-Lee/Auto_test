@@ -789,6 +789,41 @@ class RunStageRecorder:
                 f"阶段结果引用与阶段目录文件不一致: {reference.path}"
             )
 
+    def record_resumable_interruption(
+        self,
+        stage: str,
+        reason: str,
+        *,
+        kind: str | None = None,
+        cleanup: CleanupFacts | None = None,
+        now: datetime | None = None,
+    ) -> RunManifest:
+        """在阶段未进入终态时写入中断备注，不复制阶段任务存档生命周期状态。
+
+        断点续测阶段任务的 ``ResumeLifecycleState``、尝试/中断/恢复历史只由续测存档
+        状态机拥有；停止/写失败/通信失败的中断恢复不调用 :meth:`cancel` / :meth:`fail`
+        把 manifest 阶段和运行推入 ``cancelled`` / ``failed`` 终态（否则后续显式继续会被
+        ``STAGE_STATUS_TRANSITIONS`` / ``TERMINAL_RUN_STATUSES`` 永久拒绝）。
+        本方法只追加 ``note`` 文本：非终态阶段保持原状态，已 ``completed`` 的阶段不改写，
+        且不写任何部分结果文件或终态待记账记录。
+        """
+
+        del cleanup  # 清理详情已在续测报告与清理事件中留痕，不写入阶段终态记账。
+        detail = reason.strip() if isinstance(reason, str) and reason.strip() else "测量中断"
+        prefix = f"[{kind}] " if kind else ""
+
+        from dataclasses import replace
+
+        def apply(current: RunManifest) -> RunManifest:
+            record = current.stage(stage)
+            if record.status in TERMINAL_STAGE_STATUSES:
+                return current
+            return current.with_stage(replace(record, note=f"{prefix}{detail}"), now=now)
+
+        return self.repository.mutate_manifest(
+            self.run_id, apply, operation=f"resumable_interruption:{stage}", now=now
+        )
+
     def save_partial(
         self,
         stage: str,
@@ -798,9 +833,13 @@ class RunStageRecorder:
         description: str | None = None,
         now: datetime | None = None,
     ) -> FileReference:
-        """保存用户停止时已完成的部分结果，但不把阶段标记为完成。
+        """保存用户停止时的部分结果（仅保留旧历史兼容，不作为新阶段任务续测来源）。
 
-        部分结果写在 ``results/`` 下并登记为输出，阶段随后仍由 :meth:`cancel`
+        新阶段任务（绑定续测存档 ``stage_task_id``）的尝试/中断/恢复历史以续测存档库为
+        唯一权威来源，停止/中断路径不再调用本方法落盘部分结果；本方法仅为未接入续测
+        存档的旧非续测调用及历史浏览/导出兼容保留。
+
+        部分结果写在 ``results/`` 下并登记为输出，旧非续测阶段随后仍由 :meth:`cancel`
         标记为 ``cancelled``。因此：
 
         - 后续阶段的 :meth:`verified_result_path` 不会接受它（阶段不是 completed）；

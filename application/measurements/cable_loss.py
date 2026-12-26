@@ -24,6 +24,11 @@ from application.measurements.cleanup import (
     cleanup_facts,
     finish_cleanup_with_events,
 )
+from application.lifecycle.measurement_runtime import (
+    InterruptionCause,
+    MeasurementInterruptionCoordinator,
+    finish_usecase_interruption,
+)
 from application.measurements.cable_loss_service import CableLossService
 from application.measurements.timing import (
     DEFAULT_CABLE_LOSS_SETTLE_DELAY_S,
@@ -39,6 +44,7 @@ from application.ports.terminal_accounting import (
     attach_terminal_accounting_error,
 )
 from application.run_stages import StageResultNotRecorded
+from domain.resume.models import InterruptionKind
 from domain.run.models import STAGE_CABLE_LOSS, default_stage_result_path
 
 
@@ -71,6 +77,9 @@ class CableLossUseCase:
         resume_store: Any | None = None,
         stage_task_id: str | None = None,
         grid: Any | None = None,
+        lease: Any | None = None,
+        session_ownership: Any | None = None,
+        auto_begin_attempt: bool = True,
     ) -> None:
         self.request = request
         if request.measurement_port is None:
@@ -135,6 +144,86 @@ class CableLossUseCase:
         self.last_result: MeasurementResult | None = None
         self.last_partial_result: MeasurementResult | None = None
         self.last_partial_error: BaseException | None = None
+        # S3.1：测量会话租约由调用方持有并注入（不在用例内重取非重入租约，也不释放它）。
+        options = request.safety_options if isinstance(request.safety_options, Mapping) else {}
+        self._lease = lease if lease is not None else options.get("resume_lease")
+        self._session_ownership = session_ownership
+        self._interruptions = MeasurementInterruptionCoordinator(
+            run_id=self.run_id,
+            stage=STAGE_CABLE_LOSS,
+            stage_task_id=self._service.stage_task_id,
+            store=resume_store if resume_store is not None else getattr(self._service, "_resume_store", None),
+            checkpoint=self._service.checkpoint,
+            lease=self._lease,
+            token=self._token,
+            event_sink=request.event_sink,
+            grid=grid,
+            auto_begin_attempt=auto_begin_attempt,
+        )
+
+    @property
+    def last_stop_report(self) -> Any | None:
+        """最近一次停止/中断统一收尾产出的停机报告（含最后提交位置与进度）。"""
+
+        return self._interruptions.last_stop_report
+
+    @property
+    def stop_report(self) -> Any | None:
+        """``last_stop_report`` 的等价别名。"""
+
+        return self._interruptions.last_stop_report
+
+    @property
+    def interruption_coordinator(self) -> MeasurementInterruptionCoordinator:
+        """暴露当前用例的中断/租约尝试协调器（用于报告与凭租约重整）。"""
+
+        return self._interruptions
+
+    def _uses_resume_archive(self) -> bool:
+        return bool(self._service.resume_enabled)
+
+    def begin_authorized_resume(
+        self,
+        safety_check_request: Any,
+        *,
+        safety_check_id: str,
+    ) -> int | None:
+        """在调用方持有的同一租约内登记显式继续握手（供 S3.2 安全门调用）。
+
+        顺序：租约内重检授权起点 → ``lease.start_attempt`` → 持久化 ``RecoveryRecord``。
+        不进入 ``lease`` 上下文、不释放租约。
+        """
+
+        return self._interruptions.begin_attempt(
+            store=getattr(self._service, "_resume_store", None),
+            grid=getattr(self._service, "_grid", None),
+            explicit_continue=True,
+            safety_check_request=safety_check_request,
+            safety_check_id=safety_check_id,
+        )
+
+    def _handle_resumable_stop(
+        self,
+        error: BaseException,
+    ) -> None:
+        finish_usecase_interruption(
+            coordinator=self._interruptions,
+            error=error,
+            service=self._service,
+            token=self._token,
+            event_sink=self.request.event_sink,
+            cleanup_events=self.request.cleanup_events,
+            run_id=self.run_id,
+            stage=STAGE_CABLE_LOSS,
+            cleanup_action=self._service.cleanup,
+            stage_recorder=self.stage_recorder,
+            stage_open=self._stage_open,
+            use_resume_archive=True,
+            cleanup_facts_fn=self._cleanup_facts,
+            operation_id=self._service.cleanup_operation_id,
+            legacy_failure_recorder=self._record_failure,
+        )
+        self._stage_open = False
 
     @property
     def path1_losses(self) -> dict[Any, float]:
@@ -207,6 +296,10 @@ class CableLossUseCase:
             run_confirmed = confirmed_path
         self._started = True
         try:
+            self._interruptions.begin_attempt(
+                store=getattr(self._service, "_resume_store", None),
+                grid=getattr(self._service, "_grid", None),
+            )
             self._begin_stage()
             payload = self._service.run(
                 path2_confirmed=run_path2, confirmed_path=run_confirmed
@@ -226,27 +319,40 @@ class CableLossUseCase:
                 self.last_result = result
                 self._completed = True
                 self._terminal = True
+                self._interruptions.complete_attempt()
+            elif not self._waiting_for_path2:
+                self._interruptions.complete_attempt()
             return result
         except MeasurementCancelled as error:
-            self._finish_cancelled(error)
+            if self._uses_resume_archive():
+                self._handle_resumable_stop(error)
+            else:
+                self._finish_cancelled(error)
+                self._interruptions.close_attempt_for_error(error)
             raise
         except Exception as error:
-            if self._waiting_for_path2:
-                # waiting 是服务有意保留资源的边界；后续 DTO/回调失败仍须由
-                # 用例补做清理，不能留下已打开但未登记的所有权。
-                try:
-                    finish_cleanup_with_events(
-                        self._service.cleanup,
-                        events=self.request.cleanup_events,
-                        run_id=self.run_id,
-                        stage=STAGE_CABLE_LOSS,
-                        reason="cable_waiting_boundary_cleanup",
-                        operation_id=self._service.cleanup_operation_id,
-                    )
-                finally:
-                    self._waiting_for_path2 = False
-            self._record_failure(error)
-            self._terminal = True
+            if self._uses_resume_archive():
+                self._waiting_for_path2 = False
+                self._handle_resumable_stop(error)
+                self._terminal = True
+            else:
+                if self._waiting_for_path2:
+                    # waiting 是服务有意保留资源的边界；后续 DTO/回调失败仍须由
+                    # 用例补做清理，不能留下已打开但未登记的所有权。
+                    try:
+                        finish_cleanup_with_events(
+                            self._service.cleanup,
+                            events=self.request.cleanup_events,
+                            run_id=self.run_id,
+                            stage=STAGE_CABLE_LOSS,
+                            reason="cable_waiting_boundary_cleanup",
+                            operation_id=self._service.cleanup_operation_id,
+                        )
+                    finally:
+                        self._waiting_for_path2 = False
+                self._record_failure(error)
+                self._interruptions.close_attempt_for_error(error)
+                self._terminal = True
             raise
         finally:
             if not self._waiting_for_path2:
@@ -268,6 +374,10 @@ class CableLossUseCase:
                 path2_confirmed=True, confirmed_path=confirmed_path
             )
         try:
+            self._interruptions.begin_attempt(
+                store=getattr(self._service, "_resume_store", None),
+                grid=getattr(self._service, "_grid", None),
+            )
             if self._service.resume_enabled and not self._stage_open:
                 self._begin_stage()
             payload = self._service.run(
@@ -287,12 +397,21 @@ class CableLossUseCase:
             self.last_result = result
             self._completed = True
             self._terminal = True
+            self._interruptions.complete_attempt()
             return result
         except MeasurementCancelled as error:
-            self._finish_cancelled(error)
+            if self._uses_resume_archive():
+                self._handle_resumable_stop(error)
+            else:
+                self._finish_cancelled(error)
+                self._interruptions.close_attempt_for_error(error)
             raise
         except Exception as error:
-            self._record_failure(error)
+            if self._uses_resume_archive():
+                self._handle_resumable_stop(error)
+            else:
+                self._record_failure(error)
+                self._interruptions.close_attempt_for_error(error)
             self._terminal = True
             raise
         finally:
@@ -300,8 +419,9 @@ class CableLossUseCase:
             self._started = False
 
     def stop_measurement(self) -> None:
-        """只表达停止意图；worker 在自己的收尾边界完成清理和记账。"""
-        self._token.request_stop(reason="用户停止")
+        """只表达停止意图（幂等且不覆盖首因）；worker 在自己的收尾边界完成清理和记账。"""
+        if not self._token.is_cancelled:
+            self._token.request_stop(reason="用户停止")
 
     def finish_pending_stop(self) -> None:
         """Finish a path-2 wait on the worker, exactly once, as cancellation."""
@@ -309,7 +429,6 @@ class CableLossUseCase:
             return
         self._waiting_for_path2 = False
         self._started = False
-        self._terminal = True
         self._cleaned_after_stop = True
         primary = MeasurementCancelled(
             self._token.mode or CancellationMode.STOP,
@@ -326,13 +445,31 @@ class CableLossUseCase:
                 operation_id=self._service.cleanup_operation_id,
             )
         finally:
-            # 路径 1、路径 2 与等待点共用同一取消收尾：清理后保存部分结果，
-            # 再登记 cancelled；保存或记账失败均不能改写取消主异常。
+            # 非续测路径保持“清理后保存部分结果，再登记 cancelled”；
+            # 续测存档路径只按 S1.4b 租约关闭本次尝试并生成停机报告（不写部分 JSON、
+            # 不把阶段/运行推入终态，保证后续显式继续可恢复）。
             self._finish_cancelled(primary)
         raise primary
 
     def _finish_cancelled(self, primary: MeasurementCancelled) -> None:
-        """在同一 worker 收尾边界完成部分结果保存与 cancelled 记账。"""
+        """在同一 worker 收尾边界完成取消记账（续测存档路径不写部分 JSON）。"""
+        if self._uses_resume_archive():
+            cause = InterruptionCause(
+                kind=InterruptionKind.MANUAL_STOP,
+                reason=getattr(primary, "reason", None) or "用户停止",
+                reason_code="manual_stop",
+            )
+            closed, notes = self._interruptions.close_attempt(InterruptionKind.MANUAL_STOP)
+            report = self._interruptions.build_report(
+                cause,
+                cleanup_record=self.last_cleanup_record,
+                closed_attempt=closed,
+                partial_result_saved=False,
+                extra_notes=notes,
+            )
+            self._interruptions.attach_report_to_error(primary, report)
+            self._stage_open = False
+            return
         try:
             self._save_partial(primary.reason, primary=primary)
         finally:
@@ -345,16 +482,13 @@ class CableLossUseCase:
                 ),
                 primary=primary,
             )
+        self._interruptions.close_attempt_for_error(primary)
 
     def _save_partial(
         self, reason: str, *, primary: BaseException | None = None
     ) -> None:
-        """保存停止前已经完整测完的频点。
-
-        可预期的持久化失败（I/O、数据契约）只记录日志；意外异常附加到取消
-        主异常，保证调用点的 ``finally`` 落到 cancelled 后仍原样传播取消。
-        """
-        if self._partial_saved or not self._stage_open:
+        """保存停止前已经完整测完的频点（仅非续测历史兼容路径调用）。"""
+        if self._uses_resume_archive() or self._partial_saved or not self._stage_open:
             return
         try:
             payload = self._service.partial_payload()

@@ -9,6 +9,8 @@ from application.ports.measurement_session import (
     CleanupStepStatus,
     MeasurementSessionBinding,
     MeasurementSessionPort,
+    ReconnectableMeasurementSessionBinding,
+    ReconnectableMeasurementSessionPort,
     SafetyCleanupError,
 )
 from tests.fakes import NullSafetyCleanup, safety_cleanup_for
@@ -150,6 +152,62 @@ class CleanupRecordTests(unittest.TestCase):
         self.assertTrue(str(error).startswith("测量安全清理存在失败"))
         self.assertIn("power", str(error))
         self.assertIn("close", str(error))
+
+
+class ReconnectableMeasurementSessionTests(unittest.TestCase):
+    """S3.2：可重连测量会话端口不改变既有 ``MeasurementSessionPort`` 契约，并正确衔接重连与清理。"""
+
+    def test_existing_measurement_session_port_methods_unchanged(self):
+        methods = {
+            name
+            for name, value in MeasurementSessionPort.__dict__.items()
+            if not name.startswith("_") and callable(value) or name == "instrument"
+        }
+        self.assertEqual(methods, {"instrument", "cleanup"})
+
+    def test_reconnectable_binding_satisfies_both_ports_and_updates_active_port(self):
+        first = _Instrument()
+        second = _Instrument()
+        cleanup_first = NullSafetyCleanup()
+        cleanup_second = NullSafetyCleanup()
+        cleans_by_port = {id(first): cleanup_first, id(second): cleanup_second}
+
+        binding = ReconnectableMeasurementSessionBinding(
+            instrument=first,
+            safety_cleanup=cleanup_first,
+            reconnect_factory=lambda: second,
+            cleanup_factory=lambda port: cleans_by_port[id(port)],
+        )
+        self.assertIsInstance(binding, MeasurementSessionPort)
+        self.assertIsInstance(binding, ReconnectableMeasurementSessionPort)
+        self.assertIs(binding.instrument, first)
+
+        got = binding.reconnect()
+        self.assertIs(got, second)
+        self.assertIs(binding.instrument, second)
+        binding.cleanup(release_resources=False)
+        self.assertEqual(len(cleanup_second.calls), 1)
+        self.assertEqual(len(cleanup_first.calls), 0)
+
+    def test_reconnectable_binding_validates_dependencies(self):
+        inst = _Instrument()
+        with self.assertRaisesRegex(ValueError, "instrument"):
+            ReconnectableMeasurementSessionBinding(None, NullSafetyCleanup())
+        with self.assertRaisesRegex(ValueError, "safety_cleanup"):
+            ReconnectableMeasurementSessionBinding(inst, object())
+        with self.assertRaisesRegex(ValueError, "reconnect_factory"):
+            ReconnectableMeasurementSessionBinding(inst, NullSafetyCleanup(), reconnect_factory="bad")
+
+        binding = ReconnectableMeasurementSessionBinding(
+            inst, NullSafetyCleanup(), reconnect_factory=lambda: None
+        )
+        with self.assertRaisesRegex(ValueError, "reconnect_factory"):
+            binding.reconnect()
+
+    def test_reconnectable_binding_without_factory_returns_existing_port(self):
+        inst = _Instrument()
+        binding = ReconnectableMeasurementSessionBinding(inst, NullSafetyCleanup())
+        self.assertIs(binding.reconnect(), inst)
 
 
 if __name__ == "__main__":

@@ -674,5 +674,132 @@ class CleanupEntryEquivalenceTests(unittest.TestCase):
                 self.assertEqual(calls, ["close"])
 
 
+class ResumeStartupSafetyCleanupFlowTests(unittest.TestCase):
+    """S3.2 启动失败与同一租约清理衔接：真实 ``SafetyCleanupAdapter`` 保证 RF->电源->连接 顺序。"""
+
+    def test_gate_power_on_failure_uses_real_safety_cleanup_adapter_before_lease_exit(self):
+        import tempfile
+        import json
+        from pathlib import Path
+
+        from application.dto.resume import CreateResumeTaskRequest, FrozenDocument, FrozenDocumentKind
+        from application.ports.measurement_session import ReconnectableMeasurementSessionBinding
+        from application.resume.safety_gate import ExplicitContinueRequest, ResumeSafetyGate, ResumeStartupFailureError
+        from domain.resume.models import (
+            AttemptOutcome,
+            AttemptRecord,
+            InterruptionKind,
+            InterruptionRecord,
+            PlannedMeasurementGrid,
+            StageTaskIdentity,
+        )
+        from infrastructure.persistence.resume_session_lock import ResumeSessionOwnership
+        from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
+
+        events: list[str] = []
+
+        class _Port:
+            signal_gen = object()
+
+            def set_power(self, p):
+                events.append(("set_power", p))
+
+            def rf_output_off(self):
+                events.append("rf_off")
+
+            def power_off_sequence(self):
+                events.append("power_off")
+
+            def setup_dut_power(self):
+                events.append("setup_dut")
+
+            def power_on_sequence(self):
+                events.append("power_on_start")
+                raise RuntimeError("dut rail fault")
+
+            def close_all(self, *, close_rf=False):
+                events.append(("close", close_rf))
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = SqliteResumeStore.for_production(root / "resume.sqlite3")
+            run_id = "20261226T130000Z_flowtest"
+            sid = f"{run_id}:amplifier"
+            grid = PlannedMeasurementGrid(
+                stage_task_id=sid, stage="amplifier", frequencies=(1.0, 2.0), power_points_dbm=(-10.0, -5.0)
+            )
+            cfg = json.dumps({"driver_mode": {"enabled": False}, "other_parameters": {"settle_delay_s": 0.0}}).encode()
+            store.create_task(
+                CreateResumeTaskRequest(
+                    identity=StageTaskIdentity.create(run_id, "amplifier"),
+                    grid=grid,
+                    created_at="2026-12-26T13:00:00Z",
+                    frozen_documents=(FrozenDocument(stage_task_id=sid, kind=FrozenDocumentKind.CONFIG, schema_version="stage-config/1.0", body=cfg),),
+                )
+            )
+            store.save_attempt(
+                sid,
+                AttemptRecord(
+                    stage_task_id=sid,
+                    attempt_id=1,
+                    started_at="2026-12-26T13:00:01Z",
+                    ended_at="2026-12-26T13:00:02Z",
+                    outcome=AttemptOutcome.STOPPED,
+                    interruption=InterruptionRecord(
+                        stage_task_id=sid,
+                        attempt_id=1,
+                        started_at="2026-12-26T13:00:01Z",
+                        interrupted_at="2026-12-26T13:00:02Z",
+                        time_known=True,
+                        reason_known=True,
+                        kind=InterruptionKind.MANUAL_STOP,
+                        abnormal=False,
+                    ),
+                ),
+            )
+            port = _Port()
+            session = ReconnectableMeasurementSessionBinding(port, SafetyCleanupAdapter(port))
+            gate = ResumeSafetyGate(
+                store=store,
+                ownership=ResumeSessionOwnership(root),
+                session_factory=lambda req: session,
+                grid=grid,
+                sleep_fn=lambda s: None,
+            )
+            opts = ExplicitContinueRequest(
+                stage_task_id=sid,
+                explicit_user_continue=True,
+                instrument_connection_verified=True,
+                wiring_confirmed=True,
+                power_confirmed=True,
+                configuration_confirmed=True,
+                calibration_confirmed=True,
+                communication_recovered=True,
+                protection_cause_cleared=True,
+                device_actual_safety_confirmed=True,
+                dut_confirmed=True,
+                original_data_applicable=True,
+            )
+            measured = []
+            with self.assertRaises(ResumeStartupFailureError) as raised:
+                gate.explicit_continue(opts, measure=lambda ctx: measured.append(ctx))
+
+        self.assertIn("未开测", str(raised.exception))
+        self.assertEqual(measured, [])
+        # 安全启动阶段 set_power 低值在 power_on 之前；失败后清理严格 rf_off -> power_off -> close。
+        idx_safe_power = next(i for i, e in enumerate(events) if isinstance(e, tuple) and e[0] == "set_power")
+        self.assertEqual(events[idx_safe_power][1], -40.0)
+        self.assertLess(idx_safe_power, events.index("power_on_start"))
+        idx_pw_start = events.index("power_on_start")
+        idx_rf = events.index("rf_off", idx_pw_start)
+        idx_pw = events.index("power_off", idx_rf)
+        idx_close = next(i for i, e in enumerate(events) if i > idx_pw and isinstance(e, tuple) and e[0] == "close")
+        self.assertLess(idx_rf, idx_pw)
+        self.assertLess(idx_pw, idx_close)
+        self.assertIsInstance(raised.exception.__cause__, RuntimeError)
+        self.assertIn("dut rail fault", str(raised.exception.__cause__))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -21,6 +21,8 @@ __all__ = [
     "CleanupStepStatus",
     "MeasurementSessionBinding",
     "MeasurementSessionPort",
+    "ReconnectableMeasurementSessionBinding",
+    "ReconnectableMeasurementSessionPort",
     "SafetyCleanupError",
     "SafetyCleanupPort",
 ]
@@ -162,6 +164,88 @@ class MeasurementSessionBinding:
         release_resources: bool = True,
     ) -> CleanupRecord:
         return self.safety_cleanup.cleanup(
+            power_cleanup=power_cleanup,
+            release_resources=release_resources,
+        )
+
+
+@runtime_checkable
+class ReconnectableMeasurementSessionPort(MeasurementSessionPort, Protocol):
+    """支持显式续测重连与按阶段下电的测量会话端口（S3.2）。
+
+    显式继续安全门在持有同一 ``ResumeSessionLease`` 时通过本端口重新初始化/重连
+    仪器（``reconnect``）与释放本阶段电源输出（``power_off_for_stage``），再执行
+    安全启动顺序；清理仍复用 ``cleanup``（RF -> 电源 -> 连接）。
+    """
+
+    def reconnect(self) -> MeasurementInstrumentPort:
+        """重新建立/初始化仪器连接并返回本次测量使用的设备控制端口。"""
+
+    def power_off_for_stage(self, stage: str) -> None:
+        """按目标阶段关闭其管理的电源输出（驱放或 DUT 上电通道）。"""
+
+
+class ReconnectableMeasurementSessionBinding:
+    """把测量端口、重连工厂和安全清理端口绑定为可重连的测量会话。
+
+    ``reconnect_factory`` 返回已重新连接/初始化的设备控制端口（或其工厂由
+    ``app/gui_runtime.py`` 在组合边界按冻结硬件快照装配）；若端口变化，后续
+    ``instrument`` 与 ``cleanup`` 均指向当前端口对应的安全清理端口。未注入
+    ``reconnect_factory`` 时仅返回既有 ``instrument``（已由外部完成重连）。
+    """
+
+    def __init__(
+        self,
+        instrument: MeasurementInstrumentPort,
+        safety_cleanup: SafetyCleanupPort,
+        *,
+        reconnect_factory: Callable[[], MeasurementInstrumentPort] | None = None,
+        cleanup_factory: Callable[[MeasurementInstrumentPort], SafetyCleanupPort] | None = None,
+    ) -> None:
+        if instrument is None:
+            raise ValueError("测量会话必须包含 instrument")
+        if safety_cleanup is None or not callable(getattr(safety_cleanup, "cleanup", None)):
+            raise ValueError("测量会话的 safety_cleanup 必须提供 cleanup() 方法")
+        if reconnect_factory is not None and not callable(reconnect_factory):
+            raise ValueError("reconnect_factory 必须是可调用对象或 None")
+        if cleanup_factory is not None and not callable(cleanup_factory):
+            raise ValueError("cleanup_factory 必须是可调用对象或 None")
+        self._reconnect_factory = reconnect_factory
+        self._cleanup_factory = cleanup_factory
+        self._active_instrument: MeasurementInstrumentPort = instrument
+        self._active_cleanup: SafetyCleanupPort = safety_cleanup
+
+    @property
+    def instrument(self) -> MeasurementInstrumentPort:
+        return self._active_instrument
+
+    def reconnect(self) -> MeasurementInstrumentPort:
+        if self._reconnect_factory is not None:
+            port = self._reconnect_factory()
+            if port is None:
+                raise ValueError("reconnect_factory 未返回有效测量端口")
+            self._active_instrument = port
+            if self._cleanup_factory is not None:
+                cleanup = self._cleanup_factory(port)
+                if cleanup is None or not callable(getattr(cleanup, "cleanup", None)):
+                    raise ValueError("cleanup_factory 未返回有效的安全清理端口")
+                self._active_cleanup = cleanup
+        return self._active_instrument
+
+    def power_off_for_stage(self, stage: str) -> None:
+        target: MeasurementInstrumentPort = self._active_instrument
+        if stage == "driver_mapping":
+            target.power_off_driver()
+        elif stage == "amplifier":
+            target.power_off_sequence()
+
+    def cleanup(
+        self,
+        *,
+        power_cleanup: Callable[[], None] | None = None,
+        release_resources: bool = True,
+    ) -> CleanupRecord:
+        return self._active_cleanup.cleanup(
             power_cleanup=power_cleanup,
             release_resources=release_resources,
         )

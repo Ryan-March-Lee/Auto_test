@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import re
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -51,6 +52,9 @@ STAGE_TASK_ID_SEPARATOR = ":"
 POINT_KIND_TARGET = "target"
 POINT_KIND_DRIVER_RAW = "driver_raw_point"
 _POINT_KINDS = (POINT_KIND_TARGET, POINT_KIND_DRIVER_RAW)
+DRIVER_MAPPING_HIT_TOLERANCE_DB = 0.2
+DRIVER_MAPPING_SOURCE_EPSILON_DB = 1e-9
+MAX_SCAN_ROUND = 2**63 - 1
 
 _UTC_TIMESTAMP_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _CABLE_PATHS = ("path1", "path2")
@@ -105,7 +109,10 @@ def _require_bool(value: Any, label: str) -> bool:
 def _finite_number(value: Any, label: str, *, positive: bool = False) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ResumeContractError(f"{label} 必须是数值，收到 {type(value).__name__}")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError as error:
+        raise ResumeContractError(f"{label} 必须是有限数值") from error
     if not (number == number and number not in (float("inf"), float("-inf"))):
         raise ResumeContractError(f"{label} 必须是有限数值")
     if positive and number <= 0:
@@ -114,7 +121,12 @@ def _finite_number(value: Any, label: str, *, positive: bool = False) -> float:
 
 
 def _positive_int(value: Any, label: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < 1
+        or value > MAX_SCAN_ROUND
+    ):
         raise ResumeContractError(f"{label} 必须是正整数")
     return value
 
@@ -931,8 +943,15 @@ def select_formal_result_round(
     *,
     stage_task_id: str,
 ) -> ScanRound:
-    """只允许一个完成且非保护的有效轮次进入正式结果。"""
+    """选择正式结果轮次；仅驱放映射允许跨轮，非驱放维持单轮语义。
+
+    - 线损/主功放：只允许唯一一个完成且非保护的有效轮次进入正式结果；
+    - 驱放映射：同一频点可能跨轮重试，正式结果按频点选择最新完整非保护轮
+      （由 :func:`select_driver_mapping_formal_rounds` 结合点事实核验）；这里返回
+      这些贡献轮次中最新的完成非保护轮作为阶段正式结果轮次。
+    """
     parse_stage_task_id(stage_task_id)
+    _run_id, stage = parse_stage_task_id(stage_task_id)
     items = tuple(rounds)
     for item in items:
         if not isinstance(item, ScanRound):
@@ -942,9 +961,250 @@ def select_formal_result_round(
     valid = [item for item in items if item.is_valid_completed]
     if not valid:
         raise ResumeContractError("没有完整有效的扫描轮次可进入正式结果")
+    if stage == STAGE_DRIVER_MAPPING:
+        return max(valid, key=lambda item: item.scan_round)
     if len(valid) > 1:
         raise ResumeContractError("只允许一个完成且非保护的有效轮次进入正式结果")
     return valid[0]
+
+
+def _validate_driver_mapping_round_inputs(
+    rounds: Iterable[ScanRound],
+    points: Iterable[CommittedPoint],
+    grid: PlannedMeasurementGrid,
+) -> tuple[tuple[ScanRound, ...], tuple[CommittedPoint, ...]]:
+    """校验驱放映射逐频点完成判据的输入归属与合法性。"""
+    if not isinstance(grid, PlannedMeasurementGrid):
+        raise ResumeContractError("grid 必须是 PlannedMeasurementGrid")
+    if grid.stage != STAGE_DRIVER_MAPPING:
+        raise ResumeContractError("驱放映射逐频点完成判据只适用于 driver_mapping 阶段")
+    round_items = tuple(rounds)
+    seen_rounds: set[int] = set()
+    for item in round_items:
+        if not isinstance(item, ScanRound):
+            raise ResumeContractError("rounds 必须全部是 ScanRound")
+        if item.stage_task_id != grid.stage_task_id:
+            raise ResumeContractError("轮次必须属于目标阶段任务")
+        if item.scan_round in seen_rounds:
+            raise ResumeContractError("同一阶段任务的扫描轮次号不能重复")
+        seen_rounds.add(item.scan_round)
+    point_items = tuple(points)
+    for item in point_items:
+        if not isinstance(item, CommittedPoint):
+            raise ResumeContractError("points 必须全部是 CommittedPoint")
+        if item.point.stage_task_id != grid.stage_task_id:
+            raise ResumeContractError("点事实必须属于目标阶段任务")
+        if item.point.measurement_type != STAGE_SPECS[STAGE_DRIVER_MAPPING].measurement_type:
+            raise ResumeContractError("点事实 measurement_type 与驱放映射阶段不一致")
+    return round_items, point_items
+
+
+def driver_mapping_frequency_round_has_distinct_raw_support(
+    points: Iterable[CommittedPoint],
+    *,
+    frequency_ghz: float,
+    scan_round: int,
+    target_inputs_dbm: Iterable[float],
+) -> bool:
+    """Require every target hit to match a distinct same-round raw probe."""
+    try:
+        targets = tuple(float(target) for target in target_inputs_dbm)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    frequency_points = tuple(
+        item
+        for item in points
+        if item.is_valid_measured_point
+        and item.point.frequency_ghz == frequency_ghz
+        and item.point.scan_round == scan_round
+    )
+    raw_rows: list[tuple[float, float]] = []
+    target_rows: dict[float, tuple[float, float, float]] = {}
+    try:
+        for item in frequency_points:
+            values = item.values
+            if item.point.kind == POINT_KIND_DRIVER_RAW:
+                source = values["source_power_dbm"]
+                output = values["driver_output_power_dbm"]
+                gain = values["gain_db"]
+                analyzer_raw = values["analyzer_raw_dbm"]
+                if (
+                    any(isinstance(value, bool) for value in (source, output, gain, analyzer_raw))
+                    or any(not isinstance(value, (int, float)) for value in (source, output, gain, analyzer_raw))
+                    or any(not math.isfinite(float(value)) for value in (source, output, gain, analyzer_raw))
+                    or abs(float(gain) - (float(output) - float(source))) > DRIVER_MAPPING_SOURCE_EPSILON_DB
+                ):
+                    return False
+                if item.point.source_power_dbm is None or abs(
+                    float(source) - float(item.point.source_power_dbm)
+                ) > DRIVER_MAPPING_SOURCE_EPSILON_DB:
+                    return False
+                raw_rows.append((float(source), float(output)))
+            elif item.point.kind == POINT_KIND_TARGET:
+                target = item.point.target_input_dbm
+                if target is None or target not in targets or target in target_rows:
+                    return False
+                source = values["source_power_dbm"]
+                output = values["driver_output_power_dbm"]
+                target_body = values["target_input_power_dbm"]
+                gain = values["gain_db"]
+                if any(
+                    isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(float(value))
+                    for value in (source, output, target_body, gain)
+                ):
+                    return False
+                if (
+                    abs(float(gain) - (float(output) - float(source)))
+                    > DRIVER_MAPPING_SOURCE_EPSILON_DB
+                ):
+                    return False
+                target_rows[float(target)] = (
+                    float(source), float(output), float(target_body)
+                )
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    if not raw_rows or set(target_rows) != set(targets):
+        return False
+
+    candidates: list[list[int]] = []
+    for target in targets:
+        source, output, target_body = target_rows[target]
+        if (
+            abs(target_body - target) > DRIVER_MAPPING_SOURCE_EPSILON_DB
+            or abs(output - target)
+            > DRIVER_MAPPING_HIT_TOLERANCE_DB + DRIVER_MAPPING_SOURCE_EPSILON_DB
+        ):
+            return False
+        matching_raw = [
+            index
+            for index, (raw_source, raw_output) in enumerate(raw_rows)
+            if abs(raw_source - source) <= DRIVER_MAPPING_SOURCE_EPSILON_DB
+            and abs(raw_output - output) <= DRIVER_MAPPING_HIT_TOLERANCE_DB
+        ]
+        if not matching_raw:
+            return False
+        candidates.append(matching_raw)
+
+    raw_to_target: dict[int, int] = {}
+
+    def assign(target_index: int, visited: set[int]) -> bool:
+        for raw_index in candidates[target_index]:
+            if raw_index in visited:
+                continue
+            visited.add(raw_index)
+            previous_target = raw_to_target.get(raw_index)
+            if previous_target is None or assign(previous_target, visited):
+                raw_to_target[raw_index] = target_index
+                return True
+        return False
+
+    return all(assign(index, set()) for index in range(len(targets)))
+
+
+def _driver_frequency_round_views(
+    round_items: tuple[ScanRound, ...],
+    point_items: tuple[CommittedPoint, ...],
+    grid: PlannedMeasurementGrid,
+) -> dict[float, tuple[ScanRound | None, bool, bool]]:
+    """独立派生每个冻结频点的最新相关轮、目标齐备与同轮 raw 事实。
+
+    同一频点取包含有效已提交点（target 或 raw）的最新轮次（包含未完成轮与
+    保护中止轮），不向更旧轮次回退拼接。该最新轮本身还必须完整有效且非保护；
+    目标覆盖全部冻结目标输入且同一轮内存在有效 raw probe 才能闭合。
+    """
+    valid_points = tuple(
+        item for item in point_items if item.is_valid_measured_point
+    )
+    target_set = set(grid.target_inputs_dbm)
+    views: dict[float, tuple[ScanRound | None, bool, bool]] = {}
+    for frequency in grid.frequencies:
+        relevant_rounds = sorted(
+            {
+                item.scan_round: item
+                for item in round_items
+                if any(
+                    point.point.scan_round == item.scan_round
+                    and point.point.frequency_ghz == frequency
+                    and point.point.kind in (POINT_KIND_TARGET, POINT_KIND_DRIVER_RAW)
+                    for point in valid_points
+                )
+            }.values(),
+            key=lambda item: item.scan_round,
+        )
+        if not relevant_rounds:
+            views[frequency] = (None, False, False)
+            continue
+        latest = relevant_rounds[-1]
+        covered_targets = {
+            point.point.target_input_dbm
+            for point in valid_points
+            if point.point.scan_round == latest.scan_round
+            and point.point.frequency_ghz == frequency
+            and point.point.kind == POINT_KIND_TARGET
+            and point.point.target_input_dbm in target_set
+        }
+        targets_complete = target_set <= covered_targets
+        raw_present = any(
+            point.point.scan_round == latest.scan_round
+            and point.point.frequency_ghz == frequency
+            and point.point.kind == POINT_KIND_DRIVER_RAW
+            for point in valid_points
+        )
+        raw_support_complete = raw_present and driver_mapping_frequency_round_has_distinct_raw_support(
+            valid_points,
+            frequency_ghz=frequency,
+            scan_round=latest.scan_round,
+            target_inputs_dbm=grid.target_inputs_dbm,
+        )
+        views[frequency] = (latest, targets_complete, raw_support_complete)
+    return views
+
+
+def select_driver_mapping_formal_rounds(
+    rounds: Iterable[ScanRound],
+    points: Iterable[CommittedPoint],
+    grid: PlannedMeasurementGrid,
+    *,
+    require_all_frequencies: bool = True,
+) -> dict[float, ScanRound]:
+    """按冻结目标网格逐频点选择驱放映射最新完整有效非保护轮次。
+
+    每个频点独立取包含有效已提交点的最新相关轮次（不向更旧轮次回退），该轮次
+    自身必须完整有效且非保护中止，并在同一轮覆盖全部目标输入且存在同轮有效
+    raw probe；正式 target 命中与 raw probe 只来自这一个轮次。不同频点可以来自
+    不同扫描轮次，但每个被选频点轮次都必须自身满足完成条件。
+    """
+    round_items, point_items = _validate_driver_mapping_round_inputs(
+        rounds, points, grid
+    )
+    views = _driver_frequency_round_views(round_items, point_items, grid)
+    selected: dict[float, ScanRound] = {}
+    problems: list[str] = []
+    for frequency in grid.frequencies:
+        latest, targets_complete, raw_present = views[frequency]
+        if latest is None:
+            problems.append(f"{frequency:g} GHz 缺少包含有效点的扫描轮次")
+            continue
+        if not latest.is_valid_completed:
+            problems.append(
+                f"{frequency:g} GHz 最新扫描轮次 {latest.scan_round} 未完成或受保护"
+            )
+            continue
+        if not targets_complete:
+            problems.append(
+                f"{frequency:g} GHz 最新扫描轮次 {latest.scan_round} 目标输入未齐"
+            )
+            continue
+        if not raw_present:
+            problems.append(
+                f"{frequency:g} GHz 最新扫描轮次 {latest.scan_round} 缺少同轮原始探测"
+            )
+            continue
+        selected[frequency] = latest
+    if require_all_frequencies and problems:
+        raise ResumeContractError("驱放映射完成事实不完整: " + "; ".join(problems))
+    return selected
 
 
 # ---------------------------------------------------------------------------
@@ -1692,6 +1952,36 @@ def _valid_points_complete(
     return progress.all_planned_points_valid
 
 
+def _driver_mapping_completion_flags(
+    round_items: tuple[ScanRound, ...],
+    points: Iterable[CommittedPoint] | None,
+    grid: PlannedMeasurementGrid,
+) -> tuple[bool, bool, bool]:
+    """驱放映射完成事实：持久化逐频点轮次/点判据，不读取当前轮进度声明。"""
+    if points is None:
+        return False, False, False
+    round_items, point_items = _validate_driver_mapping_round_inputs(
+        round_items, points, grid
+    )
+    views = _driver_frequency_round_views(round_items, point_items, grid)
+    complete_valid_round_exists = bool(views) and all(
+        latest is not None and latest.is_valid_completed
+        for latest, _targets_complete, _raw_present in views.values()
+    )
+    grid_complete = complete_valid_round_exists and all(
+        targets_complete
+        for _latest, targets_complete, _raw_present in views.values()
+    )
+    valid_points_complete = grid_complete and all(
+        raw_present for _latest, _targets_complete, raw_present in views.values()
+    )
+    return (
+        valid_points_complete,
+        grid_complete,
+        complete_valid_round_exists,
+    )
+
+
 def evaluate_measurement_completion(
     *,
     markers: CompletionMarkers,
@@ -1699,8 +1989,15 @@ def evaluate_measurement_completion(
     progress: ProgressSnapshot,
     rounds: Iterable[ScanRound],
     protection: ProtectionRecord | None = None,
+    points: Iterable[CommittedPoint] | None = None,
 ) -> CompletionAssessment:
-    """综合有效点、网格、轮次与保护状态判定测量完成/可发布。"""
+    """综合有效点、网格、轮次与保护状态判定测量完成/可发布。
+
+    - 线损/主功放保持当前单轮完成语义；
+    - 驱放映射按 ``points`` 中的持久化逐频点轮次/点事实独立核验：每个冻结频点
+      各自取最新非保护轮覆盖全部目标输入且同轮存在 raw probe，跨频点可来自不同
+      轮次；``ProgressSnapshot``/``CompletionMarkers`` 仍只表示当前扫描轮概览。
+    """
     if not isinstance(markers, CompletionMarkers):
         raise ResumeContractError("markers 必须是 CompletionMarkers")
     if not isinstance(grid, PlannedMeasurementGrid):
@@ -1729,13 +2026,20 @@ def evaluate_measurement_completion(
             raise ResumeContractError("轮次必须属于同一阶段任务")
 
     _run_id, stage = parse_stage_task_id(stage_task_id)
-    valid_points_complete = _valid_points_complete(stage, progress, grid)
-    grid_complete = progress.markers.is_grid_complete(grid)
-    try:
-        selected = select_formal_result_round(round_items, stage_task_id=stage_task_id)
-        complete_valid_round_exists = selected.scan_round == progress.scan_round
-    except ResumeContractError:
-        complete_valid_round_exists = False
+    if stage == STAGE_DRIVER_MAPPING:
+        (
+            valid_points_complete,
+            grid_complete,
+            complete_valid_round_exists,
+        ) = _driver_mapping_completion_flags(round_items, points, grid)
+    else:
+        valid_points_complete = _valid_points_complete(stage, progress, grid)
+        grid_complete = progress.markers.is_grid_complete(grid)
+        try:
+            selected = select_formal_result_round(round_items, stage_task_id=stage_task_id)
+            complete_valid_round_exists = selected.scan_round == progress.scan_round
+        except ResumeContractError:
+            complete_valid_round_exists = False
     protection_cleared = protection is None or (
         not protection.active
         and (not protection.triggered or protection.operator_cleared)
@@ -2030,6 +2334,7 @@ __all__ = [
     "formal_result_schema_for_stage",
     "measurement_type_for_stage",
     "parse_stage_task_id",
+    "select_driver_mapping_formal_rounds",
     "select_formal_result_round",
     "validate_run_id_for_resume",
     "validate_stage",

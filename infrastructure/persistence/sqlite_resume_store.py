@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 from contextlib import closing, contextmanager
@@ -51,6 +52,7 @@ from domain.resume.models import (
     POINT_KIND_DRIVER_RAW,
     POINT_KIND_TARGET,
     STAGE_AMPLIFIER,
+    STAGE_DRIVER_MAPPING,
     AttemptOutcome,
     AttemptRecord,
     CommittedPoint,
@@ -74,7 +76,9 @@ from domain.resume.models import (
     TaskDeliveryStatus,
     evaluate_delivery_transition,
     evaluate_measurement_completion,
+    driver_mapping_frequency_round_has_distinct_raw_support,
     parse_stage_task_id,
+    select_driver_mapping_formal_rounds,
     select_formal_result_round,
     validate_run_id_for_resume,
     validate_utc_timestamp,
@@ -133,13 +137,178 @@ def _number_key(value: float | None) -> str:
 def _coerce_float(value: Any, label: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ResumeStoreError(f"{label} 必须是数值")
-    return float(value)
+    try:
+        return float(value)
+    except OverflowError as error:
+        raise ResumeStoreError(f"{label} 必须是有限数值") from error
 
 
 def _coerce_bool(value: Any, label: str) -> bool:
     if value not in (0, 1):
         raise ResumeStoreError(f"{label} 必须是 0/1")
     return bool(value)
+
+
+# 驱放映射逐点正文（S2.3 冻结）与命中核验边界；持久化守卫独立复核，不信任调用方 facts。
+_DRIVER_VALUE_SOURCE_POWER_DBM = "source_power_dbm"
+_DRIVER_VALUE_DRIVER_OUTPUT_POWER_DBM = "driver_output_power_dbm"
+_DRIVER_VALUE_GAIN_DB = "gain_db"
+_DRIVER_VALUE_ANALYZER_RAW_DBM = "analyzer_raw_dbm"
+_DRIVER_VALUE_TARGET_INPUT_POWER_DBM = "target_input_power_dbm"
+_DRIVER_HIT_TOLERANCE_DB = 0.2
+_DRIVER_SOURCE_EPSILON_DB = 1e-9
+_DRIVER_HIT_TOLERANCE = _DRIVER_HIT_TOLERANCE_DB + _DRIVER_SOURCE_EPSILON_DB
+_MAX_BUSY_TIMEOUT_MS = 2**31 - 1
+_DRIVER_RAW_VALUE_KEYS = (
+    _DRIVER_VALUE_SOURCE_POWER_DBM,
+    _DRIVER_VALUE_DRIVER_OUTPUT_POWER_DBM,
+    _DRIVER_VALUE_GAIN_DB,
+    _DRIVER_VALUE_ANALYZER_RAW_DBM,
+)
+_DRIVER_TARGET_VALUE_KEYS = (
+    _DRIVER_VALUE_TARGET_INPUT_POWER_DBM,
+    _DRIVER_VALUE_SOURCE_POWER_DBM,
+    _DRIVER_VALUE_DRIVER_OUTPUT_POWER_DBM,
+    _DRIVER_VALUE_GAIN_DB,
+)
+
+
+def _driver_value_number(values: Mapping[str, Any], key: str) -> float:
+    if key not in values:
+        raise ResumeStoreError(f"驱放映射点正文缺少字段 {key}")
+    value = values[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ResumeStoreError(f"驱放映射点正文字段 {key} 必须是有限数值")
+    try:
+        number = float(value)
+    except OverflowError as error:
+        raise ResumeStoreError(
+            f"驱放映射点正文字段 {key} 必须是有限数值"
+        ) from error
+    if not math.isfinite(number):
+        raise ResumeStoreError(f"驱放映射点正文字段 {key} 必须是有限数值")
+    return number
+
+
+def _same_driver_number(left: float, right: float) -> bool:
+    return abs(float(left) - float(right)) <= _DRIVER_SOURCE_EPSILON_DB
+
+
+def _validate_driver_point_body(
+    point: LogicalPointIdentity, values: Mapping[str, Any]
+) -> None:
+    """按点种类核验驱放映射正文完整业务字段、数值有限且与身份坐标一致。"""
+    if not isinstance(values, dict):
+        raise ResumeStoreError("驱放映射点正文必须是映射")
+    if point.kind == POINT_KIND_DRIVER_RAW:
+        keys = _DRIVER_RAW_VALUE_KEYS
+    elif point.kind == POINT_KIND_TARGET:
+        keys = _DRIVER_TARGET_VALUE_KEYS
+    else:
+        raise ResumeStoreError(f"未知驱放映射点种类: {point.kind!r}")
+    numbers = {key: _driver_value_number(values, key) for key in keys}
+    source = numbers[_DRIVER_VALUE_SOURCE_POWER_DBM]
+    output = numbers[_DRIVER_VALUE_DRIVER_OUTPUT_POWER_DBM]
+    gain = numbers[_DRIVER_VALUE_GAIN_DB]
+    if not _same_driver_number(gain, output - source):
+        raise ResumeStoreError("驱放映射点正文增益与输出/源功率不一致")
+    if point.kind == POINT_KIND_DRIVER_RAW:
+        if point.source_power_dbm is None or not _same_driver_number(
+            source, point.source_power_dbm
+        ):
+            raise ResumeStoreError("驱放原始探测正文 source_power_dbm 与身份坐标不一致")
+    else:
+        target = numbers[_DRIVER_VALUE_TARGET_INPUT_POWER_DBM]
+        if point.target_input_dbm is None or not _same_driver_number(
+            target, point.target_input_dbm
+        ):
+            raise ResumeStoreError("驱放目标命中正文 target_input_power_dbm 与身份坐标不一致")
+        if abs(output - target) > _DRIVER_HIT_TOLERANCE:
+            raise ResumeStoreError("驱放目标命中正文输出功率超出目标命中容差")
+
+
+def _driver_formal_point_relation_valid(
+    selected_rounds: Mapping[float, ScanRound],
+    points: tuple[CommittedPoint, ...],
+    grid: PlannedMeasurementGrid,
+) -> bool:
+    """核验每个被选频点轮次内目标命中与同轮 raw probe 的数值对照关系。"""
+    for frequency, selected_round in selected_rounds.items():
+        if not driver_mapping_frequency_round_has_distinct_raw_support(
+            points,
+            frequency_ghz=frequency,
+            scan_round=selected_round.scan_round,
+            target_inputs_dbm=grid.target_inputs_dbm,
+        ):
+            return False
+        raw_points = [
+            item
+            for item in points
+            if item.point.kind == POINT_KIND_DRIVER_RAW
+            and item.point.scan_round == selected_round.scan_round
+            and _same_driver_number(item.point.frequency_ghz, frequency)
+            and item.is_valid_measured_point
+        ]
+        if not raw_points:
+            return False
+        try:
+            raw_rows = [
+                (
+                    _driver_value_number(item.values, _DRIVER_VALUE_SOURCE_POWER_DBM),
+                    _driver_value_number(
+                        item.values, _DRIVER_VALUE_DRIVER_OUTPUT_POWER_DBM
+                    ),
+                )
+                for item in raw_points
+            ]
+            target_points = [
+                item
+                for item in points
+                if item.point.kind == POINT_KIND_TARGET
+                and item.point.scan_round == selected_round.scan_round
+                and _same_driver_number(item.point.frequency_ghz, frequency)
+                and item.is_valid_measured_point
+                and item.point.target_input_dbm in set(grid.target_inputs_dbm)
+            ]
+            raw_sources = [row[0] for row in raw_rows]
+            raw_min = min(raw_sources)
+            raw_max = max(raw_sources)
+            for target in grid.target_inputs_dbm:
+                matching = [
+                    item
+                    for item in target_points
+                    if item.point.target_input_dbm is not None
+                    and _same_driver_number(item.point.target_input_dbm, target)
+                ]
+                if not matching:
+                    return False
+                for item in matching:
+                    source = _driver_value_number(
+                        item.values, _DRIVER_VALUE_SOURCE_POWER_DBM
+                    )
+                    output = _driver_value_number(
+                        item.values, _DRIVER_VALUE_DRIVER_OUTPUT_POWER_DBM
+                    )
+                    target_body = _driver_value_number(
+                        item.values, _DRIVER_VALUE_TARGET_INPUT_POWER_DBM
+                    )
+                    if abs(target_body - target) > _DRIVER_SOURCE_EPSILON_DB:
+                        return False
+                    if abs(output - target) > _DRIVER_HIT_TOLERANCE:
+                        return False
+                    if source < raw_min - _DRIVER_SOURCE_EPSILON_DB or source > (
+                        raw_max + _DRIVER_SOURCE_EPSILON_DB
+                    ):
+                        return False
+                    if not any(
+                        _same_driver_number(raw_source, source)
+                        and abs(raw_output - output) <= _DRIVER_HIT_TOLERANCE_DB
+                        for raw_source, raw_output in raw_rows
+                    ):
+                        return False
+        except ResumeStoreError:
+            return False
+    return True
 
 
 class SqliteResumeStore(ResumeStorePort):
@@ -169,8 +338,11 @@ class SqliteResumeStore(ResumeStorePort):
                 isinstance(busy_timeout_ms, bool)
                 or not isinstance(busy_timeout_ms, int)
                 or busy_timeout_ms < 0
+                or busy_timeout_ms > _MAX_BUSY_TIMEOUT_MS
             ):
-                raise ValueError("busy_timeout_ms 必须是非负整数或 None")
+                raise ValueError(
+                    "busy_timeout_ms 必须是 0 到 2^31-1 的整数或 None"
+                )
         self._busy_timeout_ms = busy_timeout_ms
         self._clock = clock if clock is not None else _utc_now_text
         if not callable(self._clock):
@@ -557,22 +729,28 @@ class SqliteResumeStore(ResumeStorePort):
                 yield connection
             except sqlite3.Error as error:
                 raise self._read_sqlite_error(error) from error
+            except (ResumeContractError, TypeError, ValueError, KeyError, OverflowError) as error:
+                raise ResumeStoreCorruptionError(
+                    f"续测 SQLite 行数据无法构造有效领域事实: {error}",
+                    reason_code="store_corrupt",
+                ) from error
         finally:
             connection.close()
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
         self._ensure_writable()
-        resolved = self._resolved_path
-        # 1) mode=ro 预检版本与文件身份（先于 mode=rw 写连接与 synchronous）。
-        self._assert_transaction_identity(resolved)
-        with closing(self._open_ro_uri(resolved)) as ro_connection:
-            self._require_current_schema_version(ro_connection)
-        self._assert_transaction_identity(resolved)
-
-        # 2) 仅打开同一 resolved 路径的 mode=rw 写连接，事务外先复核版本再设 synchronous。
-        connection = self._connect(write=True)
+        connection: sqlite3.Connection | None = None
         try:
+            resolved = self._resolved_path
+            # 1) mode=ro 预检版本与文件身份（先于 mode=rw 写连接与 synchronous）。
+            self._assert_transaction_identity(resolved)
+            with closing(self._open_ro_uri(resolved)) as ro_connection:
+                self._require_current_schema_version(ro_connection)
+            self._assert_transaction_identity(resolved)
+
+            # 2) 仅打开同一 resolved 路径的 mode=rw 写连接，事务外先复核版本再设 synchronous。
+            connection = self._connect(write=True)
             self._require_current_schema_version(connection)
             connection.execute("PRAGMA foreign_keys = ON")
             if self._busy_timeout_ms is not None:
@@ -584,8 +762,20 @@ class SqliteResumeStore(ResumeStorePort):
             with connection:
                 self._require_current_schema_version(connection)
                 yield connection
+        except sqlite3.Error as error:
+            raise ResumeStoreError(
+                f"续测 SQLite 写事务失败: {error}",
+                reason_code="store_write_error",
+                operation="sqlite_transaction",
+            ) from error
+        except (ResumeContractError, TypeError, ValueError, KeyError, OverflowError) as error:
+            raise ResumeStoreCorruptionError(
+                f"续测 SQLite 写事务读取到非法领域事实: {error}",
+                reason_code="store_corrupt",
+            ) from error
         finally:
-            connection.close()
+            if connection is not None:
+                connection.close()
 
     def _ensure_writable(self) -> None:
         if self._read_only:
@@ -885,6 +1075,15 @@ class SqliteResumeStore(ResumeStorePort):
                         stage_task_id=stage_task_id,
                         operation="commit_point",
                     ) from error
+                if str(task["stage"]) == STAGE_DRIVER_MAPPING:
+                    try:
+                        _validate_driver_point_body(point.point, dict(point.values))
+                    except ResumeStoreError as error:
+                        raise ResumeStoreError(
+                            str(error),
+                            stage_task_id=stage_task_id,
+                            operation="commit_point",
+                        ) from error
             progress_row = connection.execute(
                 "SELECT * FROM progress_snapshots WHERE stage_task_id = ?",
                 (stage_task_id,),
@@ -901,6 +1100,20 @@ class SqliteResumeStore(ResumeStorePort):
                 raise ResumeStoreError(
                     "旧扫描轮次只读可查看，不允许原地改写",
                     stage_task_id=stage_task_id,
+                )
+            closed_round = connection.execute(
+                "SELECT status FROM scan_rounds WHERE stage_task_id = ? AND scan_round = ?",
+                (stage_task_id, scan_round.scan_round),
+            ).fetchone()
+            if (
+                str(task["stage"]) == STAGE_DRIVER_MAPPING
+                and closed_round is not None
+                and closed_round["status"] != ScanRoundStatus.IN_PROGRESS.value
+            ):
+                raise ResumeStoreError(
+                    "已结束扫描轮次只读可查看，不允许写入点事实",
+                    stage_task_id=stage_task_id,
+                    operation="commit_point",
                 )
             self._upsert_scan_round(connection, scan_round)
             write_result = self._write_point_row(connection, point)
@@ -1642,10 +1855,56 @@ class SqliteResumeStore(ResumeStorePort):
         正式结果轮次一致；当前轮完成标记覆盖冻结网格；已计入有效点数等于网格计划
         总数且与库内点行一致；不存在活动保护。库内已计入点还必须持有含本点实测值
         的非空正文（F1），仅 flags 为真不足以完成。
+
+        驱放映射按 ``S2.3`` 授权协调增补独立复核持久化逐频点轮次/点事实：每频点
+        最新相关轮自身必须完整有效且非保护、覆盖全部冻结目标输入且同轮存在有效
+        raw probe，跨频点可跨轮；正文还必须满足驱放 canonical 业务字段、有限数值、
+        身份一致、目标容差与同轮 raw 对照关系。不信任调用方传入的完成声明，也不
+        复用当前轮进度计数替代跨轮事实。
         """
         task = self._require_task(connection, stage_task_id)
+        stage = str(task["stage"])
         grid = self._grid_from_stage_row(task)
         progress = self._read_progress(connection, stage_task_id, task)
+        markers_row = connection.execute(
+            """
+            SELECT * FROM completion_markers
+            WHERE stage_task_id = ? AND scan_round = ?
+            """,
+            (stage_task_id, progress.scan_round),
+        ).fetchone()
+        if markers_row is None:
+            return False
+        markers = self._markers_from_row(
+            stage_task_id, progress.scan_round, markers_row
+        )
+        rounds = self._read_rounds(connection, stage_task_id)
+        protection = self._read_protection(connection, stage_task_id)
+        if stage == STAGE_DRIVER_MAPPING:
+            driver_points = self._persisted_driver_points(connection, stage_task_id)
+            if driver_points is None:
+                return False
+            try:
+                selected = select_driver_mapping_formal_rounds(
+                    rounds, driver_points, grid
+                )
+                assessment = evaluate_measurement_completion(
+                    markers=markers,
+                    grid=grid,
+                    progress=progress,
+                    rounds=rounds,
+                    protection=protection,
+                    points=driver_points,
+                )
+            except (ResumeContractError, TypeError, ValueError, OverflowError):
+                return False
+            if not assessment.measurement_complete:
+                return False
+            if max(selected.values(), key=lambda item: item.scan_round).scan_round != progress.scan_round:
+                return False
+            return _driver_formal_point_relation_valid(
+                selected, driver_points, grid
+            )
         point_rows = connection.execute(
             """
             SELECT point_kind, values_json FROM points
@@ -1664,20 +1923,6 @@ class SqliteResumeStore(ResumeStorePort):
         )
         if actual_count != progress.committed_valid_points:
             return False
-        markers_row = connection.execute(
-            """
-            SELECT * FROM completion_markers
-            WHERE stage_task_id = ? AND scan_round = ?
-            """,
-            (stage_task_id, progress.scan_round),
-        ).fetchone()
-        if markers_row is None:
-            return False
-        markers = self._markers_from_row(
-            stage_task_id, progress.scan_round, markers_row
-        )
-        rounds = self._read_rounds(connection, stage_task_id)
-        protection = self._read_protection(connection, stage_task_id)
         try:
             assessment = evaluate_measurement_completion(
                 markers=markers,
@@ -1694,6 +1939,69 @@ class SqliteResumeStore(ResumeStorePort):
         if not assessment.measurement_complete:
             return False
         return selected.scan_round == progress.scan_round
+
+    @staticmethod
+    def _persisted_driver_points(
+        connection: sqlite3.Connection, stage_task_id: str
+    ) -> tuple[CommittedPoint, ...] | None:
+        """从库内点行独立重建驱放映射有效测量点；正文不合约或损坏立即拒判。"""
+        rows = connection.execute(
+            """
+            SELECT * FROM points
+            WHERE stage_task_id = ? AND valid = 1 AND complete = 1
+            ORDER BY scan_round, frequency_ghz, point_kind, source_key, target_key
+            """,
+            (stage_task_id,),
+        ).fetchall()
+        points: list[CommittedPoint] = []
+        for row in rows:
+            if not _stored_values_have_measured_value(row["values_json"]):
+                return None
+            try:
+                values = _json_value(row["values_json"])
+                identity = LogicalPointIdentity(
+                    stage_task_id=stage_task_id,
+                    measurement_type=str(row["measurement_type"]),
+                    scan_round=int(row["scan_round"]),
+                    frequency_ghz=_coerce_float(row["frequency_ghz"], "frequency_ghz"),
+                    path=row["path"],
+                    target_input_dbm=(
+                        None
+                        if row["target_input_dbm"] is None
+                        else _coerce_float(row["target_input_dbm"], "target_input_dbm")
+                    ),
+                    power_dbm=(
+                        None
+                        if row["power_dbm"] is None
+                        else _coerce_float(row["power_dbm"], "power_dbm")
+                    ),
+                    kind=str(row["point_kind"]),
+                    source_power_dbm=(
+                        None
+                        if row["source_power_dbm"] is None
+                        else _coerce_float(row["source_power_dbm"], "source_power_dbm")
+                    ),
+                )
+                if not isinstance(values, dict):
+                    return None
+                _validate_driver_point_body(identity, values)
+                points.append(
+                    CommittedPoint(
+                        point=identity,
+                        values=values,
+                        valid=True,
+                        complete=True,
+                    )
+                )
+            except (
+                ResumeContractError,
+                ResumeStoreError,
+                TypeError,
+                ValueError,
+                OverflowError,
+            ):
+                return None
+        return tuple(points)
 
     def _persist_unresolved_intent(
         self,
@@ -1971,7 +2279,13 @@ class SqliteResumeStore(ResumeStorePort):
                         stage_task_id,
                         converted.reason_code or "store_read_error",
                     ) from error
-                except (ResumeContractError, TypeError, KeyError, ValueError) as error:
+                except (
+                    ResumeContractError,
+                    TypeError,
+                    KeyError,
+                    ValueError,
+                    OverflowError,
+                ) as error:
                     # SQL CHECK 仅约束长度/基础类型的域非法 JSON/字段内容视为存档损坏，
                     # 统一归一为 ResumeStoreError 族（损坏优先 ResumeStoreCorruptionError），
                     # 非空原因码 store_corrupt，保留原始原因链且整体回滚、现场原样留存。
@@ -2094,7 +2408,13 @@ class SqliteResumeStore(ResumeStorePort):
                 stage_task_id,
                 converted.reason_code or "store_read_error",
             ) from error
-        except (ResumeContractError, ValueError, TypeError, KeyError) as error:
+        except (
+            ResumeContractError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OverflowError,
+        ) as error:
             # 事务后段（如提交前墓碑/后条件复核）若仍出现域损坏解析异常，同样在回滚后归入损坏族。
             raise ResumeStoreCorruptionError(
                 f"目标阶段存档内容损坏，拒绝删除: {error}",
@@ -2331,6 +2651,36 @@ class SqliteResumeStore(ResumeStorePort):
 
     def read_formal_result_round(self, stage_task_id: str) -> ScanRound:
         parse_stage_task_id(stage_task_id)
+        _run_id, stage = parse_stage_task_id(stage_task_id)
+        if stage == STAGE_DRIVER_MAPPING:
+            with self._read_connection() as connection:
+                task = self._require_task(connection, stage_task_id)
+                grid = self._grid_from_stage_row(task)
+                rounds = self._read_rounds(connection, stage_task_id)
+                points = self._persisted_driver_points(connection, stage_task_id)
+                if points is None:
+                    raise ResumeStoreError(
+                        "驱放映射持久点正文不合约，无法读取正式结果轮次",
+                        stage_task_id=stage_task_id,
+                        operation="read_formal_result_round",
+                    )
+                try:
+                    selected = select_driver_mapping_formal_rounds(
+                        rounds, points, grid
+                    )
+                except ResumeContractError as error:
+                    raise ResumeStoreError(
+                        str(error),
+                        stage_task_id=stage_task_id,
+                        operation="read_formal_result_round",
+                    ) from error
+                if not _driver_formal_point_relation_valid(selected, points, grid):
+                    raise ResumeStoreError(
+                        "驱放映射目标命中与同轮原始探测对照不合格，无法读取正式结果轮次",
+                        stage_task_id=stage_task_id,
+                        operation="read_formal_result_round",
+                    )
+                return max(selected.values(), key=lambda item: item.scan_round)
         rounds = self._read_rounds_for(stage_task_id)
         try:
             return select_formal_result_round(rounds, stage_task_id=stage_task_id)

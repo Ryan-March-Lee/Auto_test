@@ -79,6 +79,7 @@ from domain.resume.models import (
     evaluate_measurement_completion,
     evaluate_resume_transition,
     parse_stage_task_id,
+    select_driver_mapping_formal_rounds,
     select_formal_result_round,
     validate_stage,
     validate_utc_timestamp,
@@ -229,6 +230,64 @@ def _complete_markers(identity: StageTaskIdentity, *, scan_round: int = 1) -> Co
         scan_round=scan_round,
         completed_frequencies=(2.4, 2.5),
     )
+
+
+def _driver_committed_points(
+    identity: StageTaskIdentity,
+    *,
+    scan_round: int = 1,
+    frequencies: tuple[float, ...] = (2.4, 2.5),
+    target_frequencies: tuple[float, ...] | None = None,
+    targets: tuple[float, ...] = (10.0, 12.0),
+    include_raw: bool = True,
+) -> tuple[CommittedPoint, ...]:
+    points: list[CommittedPoint] = []
+    if include_raw:
+        for frequency in frequencies:
+            for target in targets:
+                raw_source = target - 1.0
+                raw_identity = _raw_point(
+                    identity,
+                    scan_round=scan_round,
+                    frequency=frequency,
+                    source_power_dbm=raw_source,
+                )
+                points.append(
+                    CommittedPoint(
+                        point=raw_identity,
+                        values={
+                            "source_power_dbm": raw_source,
+                            "driver_output_power_dbm": target,
+                            "gain_db": target - raw_source,
+                            "analyzer_raw_dbm": raw_source - 9.0,
+                        },
+                        valid=True,
+                        complete=True,
+                    )
+                )
+    for frequency in (
+        frequencies if target_frequencies is None else target_frequencies
+    ):
+        for target in targets:
+            points.append(
+                CommittedPoint(
+                    point=_point(
+                        identity,
+                        scan_round=scan_round,
+                        frequency=frequency,
+                        target=target,
+                    ),
+                    values={
+                        "target_input_power_dbm": target,
+                        "source_power_dbm": target - 1.0,
+                        "driver_output_power_dbm": target,
+                        "gain_db": 1.0,
+                    },
+                    valid=True,
+                    complete=True,
+                )
+            )
+    return tuple(points)
 
 
 def _complete_facts(**overrides) -> DeliveryFacts:
@@ -1323,12 +1382,14 @@ class PointIdentityAndProgressTests(unittest.TestCase):
             started_at=_T0,
             ended_at=_T1,
         )
+        driver_points = _driver_committed_points(identity)
         assessment = evaluate_measurement_completion(
             markers=markers,
             grid=grid,
             progress=progress,
             rounds=(completed_round,),
             protection=None,
+            points=driver_points,
         )
         self.assertTrue(assessment.measurement_complete)
         self.assertEqual(assessment.reasons, ())
@@ -1348,13 +1409,7 @@ class PointIdentityAndProgressTests(unittest.TestCase):
 
         cases = {
             "valid_points_incomplete": dict(
-                progress=ProgressSnapshot(
-                    stage_task_id=identity.stage_task_id,
-                    scan_round=1,
-                    planned_points_total=4,
-                    committed_valid_points=3,
-                    markers=markers,
-                )
+                points=_driver_committed_points(identity, include_raw=False)
             ),
             "grid_incomplete": dict(
                 markers=CompletionMarkers(
@@ -1362,7 +1417,10 @@ class PointIdentityAndProgressTests(unittest.TestCase):
                     scan_round=1,
                     completed_frequencies=(2.4,),
                     completed_target_points=((2.4, 10.0), (2.4, 12.0)),
-                )
+                ),
+                points=_driver_committed_points(
+                    identity, target_frequencies=(2.4,)
+                ),
             ),
             "no_complete_valid_round": dict(rounds=()),
             "protection_not_cleared": dict(
@@ -1384,6 +1442,7 @@ class PointIdentityAndProgressTests(unittest.TestCase):
                     "progress": progress,
                     "rounds": (completed_round,),
                     "protection": None,
+                    "points": driver_points,
                 }
                 values.update(override)
                 if reason == "grid_incomplete":
@@ -1403,6 +1462,333 @@ class PointIdentityAndProgressTests(unittest.TestCase):
                     failed.as_delivery_facts(),
                 )
                 self.assertFalse(blocked.allowed)
+
+    def test_driver_mapping_cross_frequency_round_completion_and_rejections(self):
+        identity = _identity(stage=STAGE_DRIVER_MAPPING)
+        grid = _grid(identity)
+
+        def round_for(
+            number: int,
+            status: ScanRoundStatus = ScanRoundStatus.COMPLETED,
+            *,
+            protected: bool = False,
+        ) -> ScanRound:
+            return ScanRound(
+                stage_task_id=identity.stage_task_id,
+                scan_round=number,
+                status=status,
+                started_at=_T0,
+                ended_at=(
+                    None if status is ScanRoundStatus.IN_PROGRESS else _T2
+                ),
+                protection_triggered=protected,
+            )
+
+        def point_for(
+            frequency: float,
+            *,
+            scan_round: int,
+            target: float | None = None,
+            raw: bool = False,
+        ) -> CommittedPoint:
+            if raw:
+                raw_identity = _raw_point(
+                    identity,
+                    scan_round=scan_round,
+                    frequency=frequency,
+                    source_power_dbm=(10.0 if target is None else target - 1.0),
+                )
+                raw_source = raw_identity.source_power_dbm
+                raw_output = 10.0 if target is None else target
+                return CommittedPoint(
+                    point=raw_identity,
+                    values={
+                        "source_power_dbm": raw_source,
+                        "driver_output_power_dbm": raw_output,
+                        "gain_db": raw_output - raw_source,
+                        "analyzer_raw_dbm": raw_source - 9.0,
+                    },
+                    valid=True,
+                    complete=True,
+                )
+            return CommittedPoint(
+                point=_point(
+                    identity,
+                    scan_round=scan_round,
+                    frequency=frequency,
+                    target=target,
+                ),
+                values={
+                    "target_input_power_dbm": target,
+                    "source_power_dbm": target - 1.0,
+                    "driver_output_power_dbm": target,
+                    "gain_db": 1.0,
+                },
+                valid=True,
+                complete=True,
+            )
+
+        def full_points(
+            frequency: float,
+            *,
+            scan_round: int,
+            targets: tuple[float, ...] = (10.0, 12.0),
+            include_raw: bool = True,
+            include_targets: bool = True,
+        ) -> list[CommittedPoint]:
+            items: list[CommittedPoint] = []
+            if include_raw:
+                items.extend(
+                    point_for(
+                        frequency,
+                        scan_round=scan_round,
+                        target=target,
+                        raw=True,
+                    )
+                    for target in targets
+                )
+            if include_targets:
+                items.extend(
+                    point_for(frequency, scan_round=scan_round, target=target)
+                    for target in targets
+                )
+            return items
+
+        round1 = round_for(1)
+        round1_in_progress = round_for(1, ScanRoundStatus.IN_PROGRESS)
+        round2 = round_for(2)
+        cross_points = tuple(
+            full_points(2.4, scan_round=1)
+            + full_points(2.5, scan_round=2)
+        )
+        current_markers = CompletionMarkers(
+            stage_task_id=identity.stage_task_id,
+            scan_round=2,
+            completed_frequencies=(2.5,),
+            completed_target_points=((2.5, 10.0), (2.5, 12.0)),
+        )
+        current_progress = ProgressSnapshot(
+            stage_task_id=identity.stage_task_id,
+            scan_round=2,
+            planned_points_total=4,
+            committed_valid_points=2,
+            markers=current_markers,
+        )
+        # 当前轮进度概览保持真实（2/4，仅 2.5 完成），不复制旧轮点或伪造全计划；
+        # 跨频点完成判据仍基于逐频点最新轮次/点事实允许整体完成。
+        selected = select_driver_mapping_formal_rounds(
+            (round1, round2), cross_points, grid
+        )
+        self.assertEqual(selected, {2.4: round1, 2.5: round2})
+        self.assertEqual(
+            select_formal_result_round(
+                (round1, round2), stage_task_id=identity.stage_task_id
+            ),
+            round2,
+        )
+        assessment = evaluate_measurement_completion(
+            markers=current_markers,
+            grid=grid,
+            progress=current_progress,
+            rounds=(round1, round2),
+            points=cross_points,
+        )
+        self.assertTrue(assessment.measurement_complete)
+        self.assertEqual(assessment.reasons, ())
+        self.assertFalse(current_progress.all_planned_points_valid)
+        self.assertFalse(current_markers.is_grid_complete(grid))
+        self.assertTrue(
+            evaluate_delivery_transition(
+                TaskDeliveryStatus.MEASURING,
+                TaskDeliveryStatus.PENDING_PUBLISH,
+                assessment.as_delivery_facts(),
+            ).allowed
+        )
+
+        # 拒绝：任一频点最新轮未完成（即使其它频点最新轮已完成）、缺频点、目标不齐、
+        # 只有 raw、保护中止轮、无完成轮、旧完整轮遇到更高未完成/保护轮与跨轮拼点。
+        with self.assertRaises(ResumeContractError):
+            select_driver_mapping_formal_rounds(
+                (round1_in_progress, round2), cross_points, grid
+            )
+        in_progress_assessment = evaluate_measurement_completion(
+            markers=current_markers,
+            grid=grid,
+            progress=current_progress,
+            rounds=(round1_in_progress, round2),
+            points=cross_points,
+        )
+        self.assertFalse(in_progress_assessment.measurement_complete)
+        self.assertFalse(in_progress_assessment.complete_valid_round_exists)
+        self.assertIn("no_complete_valid_round", in_progress_assessment.reasons)
+        self.assertFalse(
+            evaluate_delivery_transition(
+                TaskDeliveryStatus.MEASURING,
+                TaskDeliveryStatus.PENDING_PUBLISH,
+                in_progress_assessment.as_delivery_facts(),
+            ).allowed
+        )
+        missing_frequency = tuple(full_points(2.4, scan_round=2))
+        with self.assertRaises(ResumeContractError):
+            select_driver_mapping_formal_rounds(
+                (round1, round2), missing_frequency, grid
+            )
+        missing_target = tuple(
+            full_points(2.4, scan_round=1, targets=(10.0,))
+            + full_points(2.5, scan_round=2)
+        )
+        with self.assertRaises(ResumeContractError):
+            select_driver_mapping_formal_rounds(
+                (round1, round2), missing_target, grid
+            )
+        raw_only = tuple(
+            full_points(2.4, scan_round=2, include_targets=False)
+            + full_points(2.5, scan_round=2, include_targets=False)
+        )
+        with self.assertRaises(ResumeContractError):
+            select_driver_mapping_formal_rounds(
+                (round1, round2), raw_only, grid
+            )
+        protected_round = round_for(
+            3, ScanRoundStatus.PROTECTION_ABORTED, protected=True
+        )
+        protected_points = tuple(
+            full_points(2.4, scan_round=3)
+            + full_points(2.5, scan_round=3)
+        )
+        with self.assertRaises(ResumeContractError):
+            select_driver_mapping_formal_rounds(
+                (protected_round,), protected_points, grid
+            )
+        # 仅非保护进行中/未完成轮（全目标点齐）也因无完成轮拒绝。
+        in_progress_points = tuple(
+            full_points(2.4, scan_round=1)
+            + full_points(2.5, scan_round=1)
+        )
+        with self.assertRaises(ResumeContractError):
+            select_driver_mapping_formal_rounds(
+                (round1_in_progress,), in_progress_points, grid
+            )
+        # 即使旧完成轮保留了另一个频点的事实，最新贡献轮仍未完成时整体仍拒绝。
+        mixed_status_points = tuple(
+            full_points(2.4, scan_round=2)
+            + full_points(2.5, scan_round=1)
+        )
+        with self.assertRaises(ResumeContractError):
+            select_driver_mapping_formal_rounds(
+                (round_for(1), round_for(2, ScanRoundStatus.IN_PROGRESS)),
+                mixed_status_points,
+                grid,
+            )
+        # 每频点最新轮未完成时即使该频点旧轮完整也不得回退。
+        old_complete = tuple(
+            full_points(2.4, scan_round=1)
+            + full_points(2.5, scan_round=1)
+        )
+        newest_f1_incomplete = tuple(
+            full_points(2.4, scan_round=2)
+        )
+        with self.assertRaises(ResumeContractError):
+            select_driver_mapping_formal_rounds(
+                (round1, round_for(2, ScanRoundStatus.IN_PROGRESS)),
+                old_complete + newest_f1_incomplete,
+                grid,
+            )
+        # 保护中止的更高轮带了该频点有效点时，也不得回退到旧完整轮。
+        protected_higher_points = tuple(
+            old_complete + protected_points
+        )
+        with self.assertRaises(ResumeContractError):
+            select_driver_mapping_formal_rounds(
+                (round1, protected_round), protected_higher_points, grid
+            )
+        protected_higher_assessment = evaluate_measurement_completion(
+            markers=current_markers,
+            grid=grid,
+            progress=current_progress,
+            rounds=(round1, protected_round),
+            points=protected_higher_points,
+        )
+        self.assertFalse(protected_higher_assessment.measurement_complete)
+        self.assertIn("no_complete_valid_round", protected_higher_assessment.reasons)
+        # 跨轮凑点：旧轮只有 raw，新完整轮只有 target（缺同轮 raw）必须拒绝，
+        # 不得回退/拼接旧轮 raw。
+        mixed_points = tuple(
+            [point_for(2.4, scan_round=1, raw=True)]
+            + [point_for(2.5, scan_round=1, raw=True)]
+            + [
+                point_for(2.4, scan_round=2, target=target)
+                for target in (10.0, 12.0)
+            ]
+            + [
+                point_for(2.5, scan_round=2, target=target)
+                for target in (10.0, 12.0)
+            ]
+        )
+        with self.assertRaises(ResumeContractError):
+            select_driver_mapping_formal_rounds(
+                (round1, round2), mixed_points, grid
+            )
+        # 旧完整轮存在但当前新轮只有 target 无 raw 时，不得回退旧完整轮拼接。
+        new_targets_only = tuple(
+            point_for(2.4, scan_round=2, target=target)
+            for target in (10.0, 12.0)
+        )
+        with self.assertRaises(ResumeContractError):
+            select_driver_mapping_formal_rounds(
+                (round2, round1),
+                old_complete + new_targets_only,
+                grid,
+            )
+        # 同频点旧完整轮 1、新完整轮 2 同时存在时只选最新完成轮 2；保护中止轮 3
+        # 若带点则拒绝整体完成，不得把旧完整轮当作正式结果来源。
+        rounds_three = (round1, round2, protected_round)
+        points_three = (
+            old_complete
+            + tuple(full_points(2.4, scan_round=2))
+            + tuple(full_points(2.5, scan_round=2))
+            + protected_points
+        )
+        with self.assertRaises(ResumeContractError):
+            select_driver_mapping_formal_rounds(
+                rounds_three, points_three, grid
+            )
+        latest_selected = select_driver_mapping_formal_rounds(
+            (round1, round2),
+            tuple(
+                old_complete
+                + tuple(full_points(2.4, scan_round=2))
+                + tuple(full_points(2.5, scan_round=2))
+            ),
+            grid,
+        )
+        self.assertEqual(
+            {freq: item.scan_round for freq, item in latest_selected.items()},
+            {2.4: 2, 2.5: 2},
+        )
+        self.assertEqual(
+            select_formal_result_round(
+                (round1, round2), stage_task_id=identity.stage_task_id
+            ).scan_round,
+            2,
+        )
+
+        # 非驱放阶段仍保持单轮完成语义：多个完成非保护轮一律拒绝。
+        amplifier = _identity(stage=STAGE_AMPLIFIER)
+        amplifier_rounds = tuple(
+            ScanRound(
+                stage_task_id=amplifier.stage_task_id,
+                scan_round=number,
+                status=ScanRoundStatus.COMPLETED,
+                started_at=_T0,
+                ended_at=_T2,
+            )
+            for number in (1, 2)
+        )
+        with self.assertRaises(ResumeContractError):
+            select_formal_result_round(
+                amplifier_rounds, stage_task_id=amplifier.stage_task_id
+            )
 
     def test_scan_round_history_and_formal_round_selection(self):
         identity = _identity(stage=STAGE_AMPLIFIER)

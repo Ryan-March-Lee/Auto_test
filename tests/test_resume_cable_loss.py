@@ -1091,7 +1091,12 @@ class CableLossResumeSafetyAndBoundaryTests(_TempStoreMixin, unittest.TestCase):
                 frequency_ghz=1.0,
                 target_input_dbm=-10.0,
             ),
-            {"gain_db": 15.0},
+            {
+                "target_input_power_dbm": -10.0,
+                "source_power_dbm": -11.0,
+                "driver_output_power_dbm": -10.0,
+                "gain_db": 1.0,
+            },
             True,
             True,
         )

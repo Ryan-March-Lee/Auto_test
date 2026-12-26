@@ -2461,6 +2461,73 @@ def _s14d_commit_coord(store, sid: str, stage: str, freq: float) -> None:
     )
 
 
+def _s14d_commit_scenario8_driver_target(store, sid: str, freq: float) -> None:
+    """场景 8 专用：提交符合 S2.3 canonical 契约的 driver target 与同轮 raw 配套点。"""
+    from domain.resume.models import POINT_KIND_DRIVER_RAW, POINT_KIND_TARGET
+
+    target_input_dbm = -10.0
+    source_power_dbm = -11.0
+    driver_output_power_dbm = target_input_dbm
+    markers = CompletionMarkers(
+        stage_task_id=sid,
+        scan_round=1,
+        completed_frequencies=(freq,),
+        completed_target_points=((freq, target_input_dbm),),
+    )
+    scan_round = ScanRound(
+        stage_task_id=sid,
+        scan_round=1,
+        status=ScanRoundStatus.IN_PROGRESS,
+        started_at=CREATED_AT,
+    )
+    store.commit_point(
+        sid,
+        CommittedPoint(
+            point=LogicalPointIdentity(
+                stage_task_id=sid,
+                measurement_type="driver_power_mapping",
+                scan_round=1,
+                frequency_ghz=freq,
+                kind=POINT_KIND_DRIVER_RAW,
+                source_power_dbm=source_power_dbm,
+            ),
+            values={
+                "source_power_dbm": source_power_dbm,
+                "driver_output_power_dbm": driver_output_power_dbm,
+                "gain_db": driver_output_power_dbm - source_power_dbm,
+                "analyzer_raw_dbm": -20.0,
+            },
+            valid=True,
+            complete=True,
+        ),
+        markers=markers,
+        scan_round=scan_round,
+    )
+    store.commit_point(
+        sid,
+        CommittedPoint(
+            point=LogicalPointIdentity(
+                stage_task_id=sid,
+                measurement_type="driver_power_mapping",
+                scan_round=1,
+                frequency_ghz=freq,
+                kind=POINT_KIND_TARGET,
+                target_input_dbm=target_input_dbm,
+            ),
+            values={
+                "target_input_power_dbm": target_input_dbm,
+                "source_power_dbm": source_power_dbm,
+                "driver_output_power_dbm": driver_output_power_dbm,
+                "gain_db": driver_output_power_dbm - source_power_dbm,
+            },
+            valid=True,
+            complete=True,
+        ),
+        markers=markers,
+        scan_round=scan_round,
+    )
+
+
 class RealCrossProcessS14dRegressionTests(unittest.TestCase):
     """S1.4d ②③④⑤ 跨进程/跨线程活动会话拒删、容器隔离、场景 8、竞态与崩溃恢复。"""
 
@@ -2838,7 +2905,7 @@ class RealCrossProcessS14dRegressionTests(unittest.TestCase):
         dm_req = _s14d_build_request(run_id, "driver_mapping")
         store.create_task(dm_req)
         dm_sid = dm_req.identity.stage_task_id
-        _s14d_commit_coord(store, dm_sid, "driver_mapping", 1.0)
+        _s14d_commit_scenario8_driver_target(store, dm_sid, 1.0)
 
         # 3) 校准来源文件、硬件配置、普通未归属文件。
         calib_file = Path(layout.run_directory) / "inputs" / "calibration_source.json"

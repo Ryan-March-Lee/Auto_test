@@ -187,9 +187,19 @@ def _point(
             frequency_ghz=frequency,
             power_dbm=power_dbm,
         )
+    if stage == "driver_mapping":
+        driver_source = target_input_dbm - 1.0
+        default_values = {
+            "target_input_power_dbm": target_input_dbm,
+            "source_power_dbm": driver_source,
+            "driver_output_power_dbm": target_input_dbm,
+            "gain_db": target_input_dbm - driver_source,
+        }
+    else:
+        default_values = {"raw": 0.25}
     return CommittedPoint(
         point=identity,
-        values={"raw": 0.25} if values is None else values,
+        values=default_values if values is None else values,
         valid=True,
         complete=True,
     )
@@ -213,9 +223,16 @@ def _raw_point(
         kind=POINT_KIND_DRIVER_RAW,
         source_power_dbm=source_power_dbm,
     )
+    raw_output = source_power_dbm + 1.0
+    default_values = {
+        "source_power_dbm": source_power_dbm,
+        "driver_output_power_dbm": raw_output,
+        "gain_db": raw_output - source_power_dbm,
+        "analyzer_raw_dbm": raw_output - 10.0,
+    }
     return CommittedPoint(
         point=identity,
-        values={"raw_dbm": -20.0} if values is None else values,
+        values=default_values if values is None else values,
         valid=valid,
         complete=complete,
     )
@@ -253,12 +270,21 @@ def _round(stage_task_id, *, scan_round=1, ended=True):
     )
 
 
-def _commit(store, stage_task_id, stage, *, scan_round=1, frequency=1.0, point=None):
+def _commit(
+    store,
+    stage_task_id,
+    stage,
+    *,
+    scan_round=1,
+    frequency=1.0,
+    point=None,
+    ended=True,
+):
     return store.commit_point(
         stage_task_id,
         point if point is not None else _point(stage_task_id, stage, scan_round=scan_round, frequency=frequency),
         markers=_markers(stage_task_id, stage, scan_round=scan_round, frequency=frequency),
-        scan_round=_round(stage_task_id, scan_round=scan_round),
+        scan_round=_round(stage_task_id, scan_round=scan_round, ended=ended),
     )
 
 
@@ -296,7 +322,22 @@ def _full_markers(grid, *, scan_round=1):
 def _commit_full_grid(store, stage_task_id, stage, grid, *, scan_round=1, ended=True):
     markers = _full_markers(grid, scan_round=scan_round)
     round_value = _round(stage_task_id, scan_round=scan_round, ended=ended)
+    commit_round = _round(stage_task_id, scan_round=scan_round, ended=False)
     result = None
+    if stage == "driver_mapping":
+        for frequency in grid.frequencies:
+            result = _commit_driver_round_frequency(
+                store,
+                stage_task_id,
+                grid,
+                scan_round=scan_round,
+                round_value=commit_round,
+                frequency=frequency,
+                markers=markers,
+            )
+        if ended:
+            store.save_scan_round(stage_task_id, round_value)
+        return result
     if stage == "cable_loss":
         coordinates = (
             {"path": path, "frequency": frequency}
@@ -325,8 +366,70 @@ def _commit_full_grid(store, stage_task_id, stage, grid, *, scan_round=1, ended=
                 **coordinate,
             ),
             markers=markers,
-            scan_round=round_value,
+            scan_round=commit_round,
         )
+    if ended:
+        store.save_scan_round(stage_task_id, round_value)
+    return result
+
+
+def _commit_driver_round_frequency(
+    store,
+    stage_task_id,
+    grid,
+    *,
+    scan_round,
+    round_value,
+    frequency,
+    markers,
+    include_raw=True,
+    include_targets=True,
+    targets=None,
+):
+    result = None
+    commit_round = _round(
+        stage_task_id,
+        scan_round=scan_round,
+        ended=False,
+    )
+    target_values = tuple(
+        grid.target_inputs_dbm if targets is None else targets
+    )
+    if include_raw:
+        for target in target_values:
+            result = store.commit_point(
+                stage_task_id,
+                _raw_point(
+                    stage_task_id,
+                    scan_round=scan_round,
+                    frequency=frequency,
+                    source_power_dbm=target - 1.0,
+                ),
+                markers=markers,
+                scan_round=commit_round,
+            )
+    if include_targets:
+        for target in target_values:
+            result = store.commit_point(
+                stage_task_id,
+                _point(
+                    stage_task_id,
+                    "driver_mapping",
+                    scan_round=scan_round,
+                    frequency=frequency,
+                    target_input_dbm=target,
+                ),
+                markers=markers,
+                scan_round=commit_round,
+            )
+    if (
+        round_value.status is not ScanRoundStatus.IN_PROGRESS
+        and (
+            frequency == max(grid.frequencies)
+            or markers.completed_frequencies == (frequency,)
+        )
+    ):
+        store.save_scan_round(stage_task_id, round_value)
     return result
 
 
@@ -403,6 +506,18 @@ class ResumeStoreLifecycleTests(unittest.TestCase):
 
     def tearDown(self):
         self._directory.cleanup()
+
+    def test_write_transaction_wraps_sqlite_driver_errors(self):
+        with patch.object(
+            self.store,
+            "_require_current_schema_version",
+            side_effect=sqlite3.OperationalError("injected write I/O failure"),
+        ):
+            with self.assertRaises(ResumeStoreError) as caught:
+                with self.store._transaction():
+                    self.fail("transaction must reject before yielding")
+        self.assertEqual(caught.exception.reason_code, "store_write_error")
+        self.assertIsInstance(caught.exception.__cause__, sqlite3.OperationalError)
 
     def test_create_initializes_measuring_and_freezes_three_stage_metadata(self):
         stage_task_ids = {}
@@ -486,13 +601,25 @@ class ResumeStoreLifecycleTests(unittest.TestCase):
 
     def test_progress_write_failure_keeps_last_successful_position(self):
         stage_task_id = _create(self.store, "driver_mapping")
-        first = _commit(self.store, stage_task_id, "driver_mapping", frequency=1.0)
+        first = _commit(
+            self.store,
+            stage_task_id,
+            "driver_mapping",
+            frequency=1.0,
+            ended=False,
+        )
         snapshot = _stage_snapshot(self.database, stage_task_id)
         with patch.object(
             self.store, "_write_progress", side_effect=RuntimeError("模拟进度写失败")
         ):
             with self.assertRaises(RuntimeError):
-                _commit(self.store, stage_task_id, "driver_mapping", frequency=2.0)
+                _commit(
+                    self.store,
+                    stage_task_id,
+                    "driver_mapping",
+                    frequency=2.0,
+                    ended=False,
+                )
         self.assertEqual(_stage_snapshot(self.database, stage_task_id), snapshot)
         progress = self.store.read_progress(stage_task_id)
         self.assertEqual(progress.committed_valid_points, 1)
@@ -608,7 +735,7 @@ class ResumeStoreLifecycleTests(unittest.TestCase):
         )
         _create(self.store, "driver_mapping", grid=grid)
         markers = _full_markers(grid)
-        round_value = _round(stage_task_id)
+        round_value = _round(stage_task_id, ended=False)
         results = []
         for frequency, source in (
             (1.0, -3.0),
@@ -692,7 +819,7 @@ class ResumeStoreLifecycleTests(unittest.TestCase):
         )
         _create(self.store, "driver_mapping", grid=grid)
         markers = _full_markers(grid)
-        round_value = _round(stage_task_id)
+        round_value = _round(stage_task_id, ended=False)
         self.store.commit_point(
             stage_task_id,
             _raw_point(stage_task_id, frequency=1.0, source_power_dbm=-10.0),
@@ -884,8 +1011,12 @@ class ResumeStoreLifecycleTests(unittest.TestCase):
             (
                 driver,
                 "driver_mapping",
-                {"raw_points": [{"target_input_dbm": -10.0, "output_dbm": -3.5}],
-                 "target_mapping": [{"frequency_ghz": 1.0, "target_input_dbm": -10.0}]},
+                {
+                    "target_input_power_dbm": -10.0,
+                    "source_power_dbm": -11.0,
+                    "driver_output_power_dbm": -10.0,
+                    "gain_db": 1.0,
+                },
             ),
             (amplifier, "amplifier", {"results": [{"power_dbm": 0.0, "gain_db": 12.5}]}),
         )
@@ -1255,7 +1386,7 @@ class ResumeStoreDeliveryTests(unittest.TestCase):
         )
         _create(self.store, "cable_loss", grid=grid)
         markers = _full_markers(grid)
-        round_value = _round(stage_task_id)
+        round_value = _round(stage_task_id, ended=False)
         for path in grid.paths:
             for frequency in grid.frequencies:
                 identity = _point(
@@ -1273,6 +1404,7 @@ class ResumeStoreDeliveryTests(unittest.TestCase):
                     scan_round=round_value,
                 )
                 self.assertTrue(result.accepted)
+        self.store.save_scan_round(stage_task_id, _round(stage_task_id))
         progress = self.store.read_progress(stage_task_id)
         self.assertEqual(progress.committed_valid_points, 6)
         self.assertTrue(progress.all_planned_points_valid)
@@ -1452,7 +1584,7 @@ class ResumeStoreDeliveryTests(unittest.TestCase):
         )
         _create(self.store, "amplifier", grid=grid)
         markers = _full_markers(grid)
-        round_value = _round(stage_task_id)
+        round_value = _round(stage_task_id, ended=False)
         for frequency, power in (
             (1.0, 0.0),
             (1.0, 10.0),
@@ -1472,6 +1604,7 @@ class ResumeStoreDeliveryTests(unittest.TestCase):
                 scan_round=round_value,
             )
             self.assertTrue(result.accepted)
+        self.store.save_scan_round(stage_task_id, _round(stage_task_id))
         progress = self.store.read_progress(stage_task_id)
         self.assertEqual(progress.planned_points_total, 6)
         self.assertEqual(progress.committed_valid_points, 5)
@@ -1511,7 +1644,7 @@ class ResumeStoreDeliveryTests(unittest.TestCase):
                 )
                 _create(store, "amplifier", grid=grid)
                 markers = _full_markers(grid)
-                round_value = _round(stage_task_id)
+                round_value = _round(stage_task_id, ended=False)
                 if scenario == "missing_frequency":
                     coordinates = (
                         (1.0, 0.0),
@@ -1544,6 +1677,7 @@ class ResumeStoreDeliveryTests(unittest.TestCase):
                         markers=markers,
                         scan_round=round_value,
                     )
+                store.save_scan_round(stage_task_id, _round(stage_task_id))
                 if scenario == "unfinished_round":
                     second_round = _round(stage_task_id, scan_round=2, ended=False)
                     store.commit_point(
@@ -1630,7 +1764,7 @@ class ResumeStoreDeliveryTests(unittest.TestCase):
             )
             _create(raw_store, "driver_mapping", grid=raw_grid)
             markers = _full_markers(raw_grid)
-            round_value = _round(raw_stage)
+            round_value = _round(raw_stage, ended=False)
             for frequency, source in ((1.0, -3.0), (2.0, -4.0)):
                 raw_store.commit_point(
                     raw_stage,
@@ -1659,6 +1793,849 @@ class ResumeStoreDeliveryTests(unittest.TestCase):
             self.assertIs(
                 raw_store.read_summary(raw_stage).delivery_status,
                 TaskDeliveryStatus.MEASURING,
+            )
+
+    def test_driver_closed_rounds_reject_invalid_upgrade_and_protected_append(self):
+        stage_task_id = build_stage_task_id(RUN_ID, "driver_mapping")
+        grid = _grid(
+            stage_task_id,
+            "driver_mapping",
+            frequencies=(1.0, 2.0),
+            targets=(-10.0,),
+        )
+        _create(self.store, "driver_mapping", grid=grid)
+        markers = _full_markers(grid)
+        in_progress = _round(stage_task_id, ended=False)
+        self.store.commit_point(
+            stage_task_id,
+            _raw_point(
+                stage_task_id,
+                frequency=1.0,
+                source_power_dbm=-10.0,
+                valid=False,
+                complete=False,
+            ),
+            markers=markers,
+            scan_round=in_progress,
+        )
+        self.store.save_scan_round(stage_task_id, _round(stage_task_id))
+        with self.assertRaises(ResumeStoreError):
+            self.store.commit_point(
+                stage_task_id,
+                _raw_point(stage_task_id, frequency=1.0, source_power_dbm=-10.0),
+                markers=markers,
+                scan_round=_round(stage_task_id),
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            protected_store = _store(directory)
+            protected_id = build_stage_task_id(RUN_ID, "driver_mapping")
+            protected_grid = _grid(
+                protected_id,
+                "driver_mapping",
+                frequencies=(1.0, 2.0),
+                targets=(-10.0,),
+            )
+            _create(protected_store, "driver_mapping", grid=protected_grid)
+            protected_round = ScanRound(
+                stage_task_id=protected_id,
+                scan_round=1,
+                status=ScanRoundStatus.PROTECTION_ABORTED,
+                started_at=ROUND_STARTED,
+                ended_at=ROUND_ENDED,
+                protection_triggered=True,
+            )
+            protected_store.commit_point(
+                protected_id,
+                _raw_point(protected_id, frequency=1.0),
+                markers=_full_markers(protected_grid),
+                scan_round=_round(protected_id, ended=False),
+            )
+            protected_store.save_scan_round(protected_id, protected_round)
+            with self.assertRaises(ResumeStoreError):
+                protected_store.commit_point(
+                    protected_id,
+                    _raw_point(protected_id, frequency=2.0),
+                    markers=_full_markers(protected_grid),
+                    scan_round=protected_round,
+                )
+    def test_driver_mapping_cross_frequency_cross_round_publishes_and_dedupes_request(self):
+        stage_task_id = build_stage_task_id(RUN_ID, "driver_mapping")
+        grid = _grid(
+            stage_task_id,
+            "driver_mapping",
+            frequencies=(1.0, 2.0),
+            targets=(-20.0, -19.0),
+        )
+        _create(self.store, "driver_mapping", grid=grid)
+        round1 = ScanRound(
+            stage_task_id=stage_task_id,
+            scan_round=1,
+            status=ScanRoundStatus.COMPLETED,
+            started_at=ROUND_STARTED,
+            ended_at=ROUND_ENDED,
+        )
+        markers1 = CompletionMarkers(
+            stage_task_id=stage_task_id,
+            scan_round=1,
+            completed_frequencies=(1.0,),
+            completed_target_points=((1.0, -20.0), (1.0, -19.0)),
+        )
+        _commit_driver_round_frequency(
+            self.store,
+            stage_task_id,
+            grid,
+            scan_round=1,
+            round_value=round1,
+            frequency=1.0,
+            markers=markers1,
+        )
+        round2 = ScanRound(
+            stage_task_id=stage_task_id,
+            scan_round=2,
+            status=ScanRoundStatus.COMPLETED,
+            started_at=ROUND_STARTED,
+            ended_at=ROUND_ENDED,
+        )
+        markers2 = CompletionMarkers(
+            stage_task_id=stage_task_id,
+            scan_round=2,
+            completed_frequencies=(2.0,),
+            completed_target_points=((2.0, -20.0), (2.0, -19.0)),
+        )
+        _commit_driver_round_frequency(
+            self.store,
+            stage_task_id,
+            grid,
+            scan_round=2,
+            round_value=round2,
+            frequency=2.0,
+            markers=markers2,
+        )
+        progress = self.store.read_progress(stage_task_id)
+        self.assertEqual(progress.scan_round, 2)
+        self.assertEqual(progress.planned_points_total, 4)
+        self.assertEqual(progress.committed_valid_points, 2)
+        self.assertEqual(progress.markers.completed_frequencies, (2.0,))
+        self.assertEqual(
+            progress.markers.completed_target_points,
+            ((2.0, -20.0), (2.0, -19.0)),
+        )
+        self.assertFalse(progress.all_planned_points_valid)
+        self.assertFalse(progress.markers.is_grid_complete(grid))
+        self.assertEqual(
+            self.store.read_formal_result_round(stage_task_id).scan_round, 2
+        )
+        with _connect(self.database) as connection:
+            self.assertTrue(
+                self.store._persisted_measurement_complete(connection, stage_task_id)
+            )
+        decision = self.store.transition_delivery_status(
+            DeliveryTransitionRequest(
+                stage_task_id=stage_task_id,
+                expected_current=TaskDeliveryStatus.MEASURING,
+                target=TaskDeliveryStatus.PENDING_PUBLISH,
+                facts=_full_facts(),
+            )
+        )
+        self.assertTrue(decision.allowed)
+        self.assertIs(
+            self.store.read_summary(stage_task_id).delivery_status,
+            TaskDeliveryStatus.PENDING_PUBLISH,
+        )
+        before = _stage_snapshot(self.database, stage_task_id)
+        with self.assertRaises(ResumeStoreError):
+            self.store.transition_delivery_status(
+                DeliveryTransitionRequest(
+                    stage_task_id=stage_task_id,
+                    expected_current=TaskDeliveryStatus.MEASURING,
+                    target=TaskDeliveryStatus.PENDING_PUBLISH,
+                    facts=_full_facts(),
+                )
+            )
+        repeated = self.store.transition_delivery_status(
+            DeliveryTransitionRequest(
+                stage_task_id=stage_task_id,
+                expected_current=TaskDeliveryStatus.PENDING_PUBLISH,
+                target=TaskDeliveryStatus.PENDING_PUBLISH,
+                facts=_full_facts(),
+            )
+        )
+        self.assertFalse(repeated.allowed)
+        self.assertEqual(repeated.reason_code, "invalid_transition")
+        self.assertEqual(_stage_snapshot(self.database, stage_task_id), before)
+        self.assertIs(
+            _store(self._directory.name)
+            .read_summary(stage_task_id)
+            .delivery_status,
+            TaskDeliveryStatus.PENDING_PUBLISH,
+        )
+
+    def test_driver_mapping_guard_rejects_incomplete_protected_raw_only_and_mixed_rounds(self):
+        scenarios = (
+            "missing_frequency",
+            "incomplete_targets",
+            "raw_only",
+            "protected_round",
+            "incomplete_round",
+            "old_complete_plus_current_incomplete",
+            "old_complete_plus_latest_incomplete_one_frequency",
+            "old_complete_plus_protected_higher",
+            "mixed_status_in_progress_completed",
+            "mixed_rounds_raw_target",
+            "old_complete_not_stitched_with_target_only_new_round",
+        )
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                store = _store(directory)
+                stage_task_id = build_stage_task_id(RUN_ID, "driver_mapping")
+                grid = _grid(
+                    stage_task_id,
+                    "driver_mapping",
+                    frequencies=(1.0, 2.0),
+                    targets=(-20.0, -19.0),
+                )
+                _create(store, "driver_mapping", grid=grid)
+
+                def round_value(
+                    number: int,
+                    status: ScanRoundStatus = ScanRoundStatus.COMPLETED,
+                    *,
+                    protected: bool = False,
+                ) -> ScanRound:
+                    return ScanRound(
+                        stage_task_id=stage_task_id,
+                        scan_round=number,
+                        status=status,
+                        started_at=ROUND_STARTED,
+                        ended_at=(
+                            None
+                            if status is ScanRoundStatus.IN_PROGRESS
+                            else ROUND_ENDED
+                        ),
+                        protection_triggered=protected,
+                    )
+
+                def markers(number: int) -> CompletionMarkers:
+                    return _full_markers(grid, scan_round=number)
+
+                def commit_full(number: int, frequency: float, *, status=ScanRoundStatus.COMPLETED):
+                    _commit_driver_round_frequency(
+                        store,
+                        stage_task_id,
+                        grid,
+                        scan_round=number,
+                        round_value=round_value(number, status),
+                        frequency=frequency,
+                        markers=markers(number),
+                    )
+
+                if scenario == "missing_frequency":
+                    commit_full(1, 1.0)
+                elif scenario == "incomplete_targets":
+                    _commit_driver_round_frequency(
+                        store,
+                        stage_task_id,
+                        grid,
+                        scan_round=1,
+                        round_value=round_value(1),
+                        frequency=1.0,
+                        markers=markers(1),
+                        targets=(-20.0,),
+                    )
+                    commit_full(1, 2.0)
+                elif scenario == "raw_only":
+                    for frequency in (1.0, 2.0):
+                        _commit_driver_round_frequency(
+                            store,
+                            stage_task_id,
+                            grid,
+                            scan_round=1,
+                            round_value=round_value(1),
+                            frequency=frequency,
+                            markers=markers(1),
+                            include_targets=False,
+                        )
+                elif scenario == "protected_round":
+                    for frequency in (1.0, 2.0):
+                        _commit_driver_round_frequency(
+                            store,
+                            stage_task_id,
+                            grid,
+                            scan_round=1,
+                            round_value=round_value(
+                                1,
+                                ScanRoundStatus.PROTECTION_ABORTED,
+                                protected=True,
+                            ),
+                            frequency=frequency,
+                            markers=markers(1),
+                        )
+                elif scenario == "incomplete_round":
+                    for frequency in (1.0, 2.0):
+                        commit_full(
+                            1,
+                            frequency,
+                            status=ScanRoundStatus.IN_PROGRESS,
+                        )
+                elif scenario == "old_complete_plus_current_incomplete":
+                    for frequency in (1.0, 2.0):
+                        commit_full(1, frequency)
+                    for frequency in (1.0, 2.0):
+                        commit_full(
+                            2,
+                            frequency,
+                            status=ScanRoundStatus.IN_PROGRESS,
+                        )
+                elif scenario == "old_complete_plus_latest_incomplete_one_frequency":
+                    for frequency in (1.0, 2.0):
+                        commit_full(1, frequency)
+                    commit_full(
+                        2,
+                        1.0,
+                        status=ScanRoundStatus.IN_PROGRESS,
+                    )
+                elif scenario == "old_complete_plus_protected_higher":
+                    for frequency in (1.0, 2.0):
+                        commit_full(1, frequency)
+                    for frequency in (1.0, 2.0):
+                        _commit_driver_round_frequency(
+                            store,
+                            stage_task_id,
+                            grid,
+                            scan_round=2,
+                            round_value=round_value(
+                                2,
+                                ScanRoundStatus.PROTECTION_ABORTED,
+                                protected=True,
+                            ),
+                            frequency=frequency,
+                            markers=markers(2),
+                        )
+                elif scenario == "mixed_status_in_progress_completed":
+                    _commit_driver_round_frequency(
+                        store,
+                        stage_task_id,
+                        grid,
+                        scan_round=1,
+                        round_value=round_value(
+                            1, ScanRoundStatus.IN_PROGRESS
+                        ),
+                        frequency=1.0,
+                        markers=markers(1),
+                    )
+                    commit_full(2, 2.0)
+                elif scenario == "mixed_rounds_raw_target":
+                    for frequency in (1.0, 2.0):
+                        _commit_driver_round_frequency(
+                            store,
+                            stage_task_id,
+                            grid,
+                            scan_round=1,
+                            round_value=round_value(
+                                1, ScanRoundStatus.IN_PROGRESS
+                            ),
+                            frequency=frequency,
+                            markers=markers(1),
+                            include_targets=False,
+                        )
+                    for frequency in (1.0, 2.0):
+                        _commit_driver_round_frequency(
+                            store,
+                            stage_task_id,
+                            grid,
+                            scan_round=2,
+                            round_value=round_value(2),
+                            frequency=frequency,
+                            markers=markers(2),
+                            include_raw=False,
+                        )
+                elif scenario == "old_complete_not_stitched_with_target_only_new_round":
+                    for frequency in (1.0, 2.0):
+                        commit_full(1, frequency)
+                    _commit_driver_round_frequency(
+                        store,
+                        stage_task_id,
+                        grid,
+                        scan_round=2,
+                        round_value=round_value(2),
+                        frequency=1.0,
+                        markers=markers(2),
+                        include_raw=False,
+                    )
+                with _connect(store.database_path) as connection:
+                    self.assertFalse(
+                        store._persisted_measurement_complete(
+                            connection, stage_task_id
+                        ),
+                        scenario,
+                    )
+                decision = store.transition_delivery_status(
+                    DeliveryTransitionRequest(
+                        stage_task_id=stage_task_id,
+                        expected_current=TaskDeliveryStatus.MEASURING,
+                        target=TaskDeliveryStatus.PENDING_PUBLISH,
+                        facts=_full_facts(),
+                    )
+                )
+                self.assertFalse(decision.allowed, scenario)
+                self.assertEqual(
+                    decision.reason_code,
+                    "persisted_measurement_incomplete",
+                    scenario,
+                )
+                self.assertIs(
+                    store.read_summary(stage_task_id).delivery_status,
+                    TaskDeliveryStatus.MEASURING,
+                    scenario,
+                )
+
+    def test_driver_mapping_formal_round_selects_latest_complete_non_protected(self):
+        stage_task_id = build_stage_task_id(RUN_ID, "driver_mapping")
+        grid = _grid(
+            stage_task_id,
+            "driver_mapping",
+            frequencies=(1.0,),
+            targets=(-10.0,),
+        )
+        _create(self.store, "driver_mapping", grid=grid)
+        for scan_round, status, protected in (
+            (1, ScanRoundStatus.COMPLETED, False),
+            (2, ScanRoundStatus.COMPLETED, False),
+        ):
+            round_value = ScanRound(
+                stage_task_id=stage_task_id,
+                scan_round=scan_round,
+                status=status,
+                started_at=ROUND_STARTED,
+                ended_at=ROUND_ENDED,
+                protection_triggered=protected,
+            )
+            _commit_driver_round_frequency(
+                self.store,
+                stage_task_id,
+                grid,
+                scan_round=scan_round,
+                round_value=round_value,
+                frequency=1.0,
+                markers=_full_markers(grid, scan_round=scan_round),
+            )
+        self.assertEqual(
+            self.store.read_formal_result_round(stage_task_id).scan_round, 2
+        )
+        with _connect(self.database) as connection:
+            self.assertTrue(
+                self.store._persisted_measurement_complete(connection, stage_task_id)
+            )
+        decision = self.store.transition_delivery_status(
+            DeliveryTransitionRequest(
+                stage_task_id=stage_task_id,
+                expected_current=TaskDeliveryStatus.MEASURING,
+                target=TaskDeliveryStatus.PENDING_PUBLISH,
+                facts=_full_facts(),
+            )
+        )
+        self.assertTrue(decision.allowed)
+        self.assertIs(
+            self.store.read_summary(stage_task_id).delivery_status,
+            TaskDeliveryStatus.PENDING_PUBLISH,
+        )
+
+    def test_driver_mapping_formal_round_rejects_higher_unfinished_or_protected_with_points(self):
+        for scenario in ("in_progress", "protected"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                store = _store(directory)
+                stage_task_id = build_stage_task_id(RUN_ID, "driver_mapping")
+                grid = _grid(
+                    stage_task_id,
+                    "driver_mapping",
+                    frequencies=(1.0, 2.0),
+                    targets=(-10.0,),
+                )
+                _create(store, "driver_mapping", grid=grid)
+                round1 = ScanRound(
+                    stage_task_id=stage_task_id,
+                    scan_round=1,
+                    status=ScanRoundStatus.COMPLETED,
+                    started_at=ROUND_STARTED,
+                    ended_at=ROUND_ENDED,
+                )
+                for frequency in (1.0, 2.0):
+                    _commit_driver_round_frequency(
+                        store,
+                        stage_task_id,
+                        grid,
+                        scan_round=1,
+                        round_value=round1,
+                        frequency=frequency,
+                        markers=_full_markers(grid, scan_round=1),
+                    )
+                if scenario == "in_progress":
+                    round2 = ScanRound(
+                        stage_task_id=stage_task_id,
+                        scan_round=2,
+                        status=ScanRoundStatus.IN_PROGRESS,
+                        started_at=ROUND_STARTED,
+                    )
+                else:
+                    round2 = ScanRound(
+                        stage_task_id=stage_task_id,
+                        scan_round=2,
+                        status=ScanRoundStatus.PROTECTION_ABORTED,
+                        started_at=ROUND_STARTED,
+                        ended_at=ROUND_ENDED,
+                        protection_triggered=True,
+                    )
+                _commit_driver_round_frequency(
+                    store,
+                    stage_task_id,
+                    grid,
+                    scan_round=2,
+                    round_value=round2,
+                    frequency=1.0,
+                    markers=_full_markers(grid, scan_round=2),
+                )
+                with _connect(store.database_path) as connection:
+                    self.assertFalse(
+                        store._persisted_measurement_complete(
+                            connection, stage_task_id
+                        )
+                    )
+                with self.assertRaises(ResumeStoreError):
+                    store.read_formal_result_round(stage_task_id)
+                decision = store.transition_delivery_status(
+                    DeliveryTransitionRequest(
+                        stage_task_id=stage_task_id,
+                        expected_current=TaskDeliveryStatus.MEASURING,
+                        target=TaskDeliveryStatus.PENDING_PUBLISH,
+                        facts=_full_facts(),
+                    )
+                )
+                self.assertFalse(decision.allowed)
+                self.assertEqual(
+                    decision.reason_code, "persisted_measurement_incomplete"
+                )
+                self.assertIs(
+                    store.read_summary(stage_task_id).delivery_status,
+                    TaskDeliveryStatus.MEASURING,
+                )
+
+    def test_driver_mapping_point_body_contract_rejects_missing_invalid_and_mismatched_fields(self):
+        canonical_raw = {
+            "source_power_dbm": -11.0,
+            "driver_output_power_dbm": -10.0,
+            "gain_db": 1.0,
+            "analyzer_raw_dbm": -20.0,
+        }
+        canonical_target = {
+            "target_input_power_dbm": -10.0,
+            "source_power_dbm": -11.0,
+            "driver_output_power_dbm": -10.0,
+            "gain_db": 1.0,
+        }
+        bad_raw_bodies = {
+            "missing_analyzer_raw": {
+                key: value for key, value in canonical_raw.items()
+                if key != "analyzer_raw_dbm"
+            },
+            "null_source": {**canonical_raw, "source_power_dbm": None},
+            "bool_gain": {**canonical_raw, "gain_db": True},
+            "non_finite_raw": {**canonical_raw, "analyzer_raw_dbm": float("nan")},
+            "raw_identity_mismatch": {
+                **canonical_raw,
+                "source_power_dbm": -12.0,
+                "gain_db": 2.0,
+            },
+            "raw_gain_mismatch": {**canonical_raw, "gain_db": 2.0},
+        }
+        bad_target_bodies = {
+            "missing_gain": {
+                key: value for key, value in canonical_target.items()
+                if key != "gain_db"
+            },
+            "null_output": {**canonical_target, "driver_output_power_dbm": None},
+            "bool_target": {**canonical_target, "target_input_power_dbm": True},
+            "non_finite_output": {
+                **canonical_target, "driver_output_power_dbm": float("inf")
+            },
+            "target_identity_mismatch": {
+                **canonical_target,
+                "target_input_power_dbm": -9.0,
+                "source_power_dbm": -10.0,
+                "driver_output_power_dbm": -9.0,
+                "gain_db": 1.0,
+            },
+            "target_output_out_of_tolerance": {
+                **canonical_target,
+                "driver_output_power_dbm": -9.5,
+                "gain_db": 1.5,
+            },
+        }
+        for kind, bad_bodies in (
+            ("raw", bad_raw_bodies),
+            ("target", bad_target_bodies),
+        ):
+            for label, bad_values in bad_bodies.items():
+                with self.subTest(kind=kind, body=label), tempfile.TemporaryDirectory() as directory:
+                    store = _store(directory)
+                    stage_task_id = build_stage_task_id(RUN_ID, "driver_mapping")
+                    grid = _grid(
+                        stage_task_id,
+                        "driver_mapping",
+                        frequencies=(1.0,),
+                        targets=(-10.0,),
+                    )
+                    _create(store, "driver_mapping", grid=grid)
+                    if kind == "raw":
+                        bad_point = _raw_point(
+                            stage_task_id,
+                            frequency=1.0,
+                            source_power_dbm=-11.0,
+                            values=bad_values,
+                        )
+                    else:
+                        bad_point = _point(
+                            stage_task_id,
+                            "driver_mapping",
+                            frequency=1.0,
+                            target_input_dbm=-10.0,
+                            values=bad_values,
+                        )
+                    before = _stage_snapshot(store.database_path, stage_task_id)
+                    with self.assertRaises(ResumeStoreError):
+                        store.commit_point(
+                            stage_task_id,
+                            bad_point,
+                            markers=_full_markers(grid),
+                            scan_round=_round(stage_task_id),
+                        )
+                    self.assertEqual(
+                        _stage_snapshot(store.database_path, stage_task_id), before
+                    )
+
+    def test_driver_mapping_persisted_guard_rejects_tampered_point_bodies_and_relations(self):
+        bad_target_bodies = {
+            "missing_field": {
+                "target_input_power_dbm": -10.0,
+                "source_power_dbm": -11.0,
+                "gain_db": 1.0,
+            },
+            "null_field": {
+                "target_input_power_dbm": -10.0,
+                "source_power_dbm": None,
+                "driver_output_power_dbm": -10.0,
+                "gain_db": 1.0,
+            },
+            "bool_field": {
+                "target_input_power_dbm": -10.0,
+                "source_power_dbm": -11.0,
+                "driver_output_power_dbm": -10.0,
+                "gain_db": True,
+            },
+            "non_finite_field": {
+                "target_input_power_dbm": -10.0,
+                "source_power_dbm": -11.0,
+                "driver_output_power_dbm": -10.0,
+                "gain_db": float("nan"),
+            },
+            "identity_mismatch": {
+                "target_input_power_dbm": -9.0,
+                "source_power_dbm": -10.0,
+                "driver_output_power_dbm": -9.0,
+                "gain_db": 1.0,
+            },
+            "output_out_of_tolerance": {
+                "target_input_power_dbm": -10.0,
+                "source_power_dbm": -11.0,
+                "driver_output_power_dbm": -9.5,
+                "gain_db": 1.5,
+            },
+        }
+        for label, body in bad_target_bodies.items():
+            with self.subTest(tamper=label), tempfile.TemporaryDirectory() as directory:
+                store = _store(directory)
+                stage_task_id = build_stage_task_id(RUN_ID, "driver_mapping")
+                grid = _grid(
+                    stage_task_id,
+                    "driver_mapping",
+                    frequencies=(1.0,),
+                    targets=(-10.0,),
+                )
+                _create(store, "driver_mapping", grid=grid)
+                _commit_driver_round_frequency(
+                    store,
+                    stage_task_id,
+                    grid,
+                    scan_round=1,
+                    round_value=_round(stage_task_id),
+                    frequency=1.0,
+                    markers=_full_markers(grid),
+                )
+                with _connect(store.database_path) as connection:
+                    self.assertTrue(
+                        store._persisted_measurement_complete(
+                            connection, stage_task_id
+                        )
+                    )
+                    connection.execute(
+                        "UPDATE points SET values_json = ? "
+                        "WHERE stage_task_id = ? AND point_kind = ?",
+                        (
+                            json.dumps(body, ensure_ascii=False),
+                            stage_task_id,
+                            POINT_KIND_TARGET,
+                        ),
+                    )
+                with _connect(store.database_path) as connection:
+                    self.assertIsNone(
+                        store._persisted_driver_points(
+                            connection, stage_task_id
+                        )
+                    )
+                    self.assertFalse(
+                        store._persisted_measurement_complete(
+                            connection, stage_task_id
+                        )
+                    )
+                with self.assertRaises(ResumeStoreError):
+                    store.read_formal_result_round(stage_task_id)
+                decision = store.transition_delivery_status(
+                    DeliveryTransitionRequest(
+                        stage_task_id=stage_task_id,
+                        expected_current=TaskDeliveryStatus.MEASURING,
+                        target=TaskDeliveryStatus.PENDING_PUBLISH,
+                        facts=_full_facts(),
+                    )
+                )
+                self.assertFalse(decision.allowed)
+                self.assertEqual(
+                    decision.reason_code,
+                    "persisted_measurement_incomplete",
+                )
+                self.assertIs(
+                    store.read_summary(stage_task_id).delivery_status,
+                    TaskDeliveryStatus.MEASURING,
+                )
+
+        relation_tampers = {
+            "raw_output_not_matching_target": (
+                POINT_KIND_DRIVER_RAW,
+                {
+                    "source_power_dbm": -11.0,
+                    "driver_output_power_dbm": -9.5,
+                    "gain_db": 1.5,
+                    "analyzer_raw_dbm": -19.5,
+                },
+            ),
+            "target_source_outside_raw_range": (
+                POINT_KIND_TARGET,
+                {
+                    "target_input_power_dbm": -10.0,
+                    "source_power_dbm": 50.0,
+                    "driver_output_power_dbm": -10.0,
+                    "gain_db": -60.0,
+                },
+            ),
+        }
+        for label, (kind, body) in relation_tampers.items():
+            with self.subTest(tamper=label), tempfile.TemporaryDirectory() as directory:
+                store = _store(directory)
+                stage_task_id = build_stage_task_id(RUN_ID, "driver_mapping")
+                grid = _grid(
+                    stage_task_id,
+                    "driver_mapping",
+                    frequencies=(1.0,),
+                    targets=(-10.0,),
+                )
+                _create(store, "driver_mapping", grid=grid)
+                _commit_driver_round_frequency(
+                    store,
+                    stage_task_id,
+                    grid,
+                    scan_round=1,
+                    round_value=_round(stage_task_id),
+                    frequency=1.0,
+                    markers=_full_markers(grid),
+                )
+                with _connect(store.database_path) as connection:
+                    connection.execute(
+                        "UPDATE points SET values_json = ? "
+                        "WHERE stage_task_id = ? AND point_kind = ?",
+                        (
+                            json.dumps(body, ensure_ascii=False),
+                            stage_task_id,
+                            kind,
+                        ),
+                    )
+                with _connect(store.database_path) as connection:
+                    self.assertIsNotNone(
+                        store._persisted_driver_points(
+                            connection, stage_task_id
+                        )
+                    )
+                    self.assertFalse(
+                        store._persisted_measurement_complete(
+                            connection, stage_task_id
+                        )
+                    )
+                with self.assertRaises(ResumeStoreError):
+                    store.read_formal_result_round(stage_task_id)
+                decision = store.transition_delivery_status(
+                    DeliveryTransitionRequest(
+                        stage_task_id=stage_task_id,
+                        expected_current=TaskDeliveryStatus.MEASURING,
+                        target=TaskDeliveryStatus.PENDING_PUBLISH,
+                        facts=_full_facts(),
+                    )
+                )
+                self.assertFalse(decision.allowed)
+                self.assertEqual(
+                    decision.reason_code,
+                    "persisted_measurement_incomplete",
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = _store(directory)
+            stage_task_id = build_stage_task_id(RUN_ID, "driver_mapping")
+            grid = _grid(
+                stage_task_id,
+                "driver_mapping",
+                frequencies=(1.0,),
+                targets=(-10.0,),
+            )
+            _create(store, "driver_mapping", grid=grid)
+            _commit_driver_round_frequency(
+                store,
+                stage_task_id,
+                grid,
+                scan_round=1,
+                round_value=_round(stage_task_id),
+                frequency=1.0,
+                markers=_full_markers(grid),
+            )
+            with _connect(store.database_path) as connection:
+                connection.execute(
+                    "DELETE FROM points WHERE stage_task_id = ? AND point_kind = ?",
+                    (stage_task_id, POINT_KIND_DRIVER_RAW),
+                )
+            with _connect(store.database_path) as connection:
+                self.assertFalse(
+                    store._persisted_measurement_complete(
+                        connection, stage_task_id
+                    )
+                )
+            decision = store.transition_delivery_status(
+                DeliveryTransitionRequest(
+                    stage_task_id=stage_task_id,
+                    expected_current=TaskDeliveryStatus.MEASURING,
+                    target=TaskDeliveryStatus.PENDING_PUBLISH,
+                    facts=_full_facts(),
+                )
+            )
+            self.assertFalse(decision.allowed)
+            self.assertEqual(
+                decision.reason_code,
+                "persisted_measurement_incomplete",
             )
 
     def test_published_stage_rejects_point_round_and_protection_writes(self):
@@ -1710,9 +2687,10 @@ class ResumeStoreDeliveryTests(unittest.TestCase):
         with self.store._transaction() as connection:
             self.assertIsNone(connection.isolation_level)
             self.assertTrue(connection.in_transaction)
-            with self.assertRaises(sqlite3.OperationalError):
+            with self.assertRaises(ResumeStoreError) as caught:
                 with other._transaction():
                     pass
+            self.assertIsInstance(caught.exception.__cause__, sqlite3.OperationalError)
         self.assertEqual(
             self.store.read_progress(stage_task_id).committed_valid_points, 0
         )
@@ -1965,6 +2943,18 @@ class ResumeStoreFileBoundaryTests(unittest.TestCase):
 
     def tearDown(self):
         self._directory.cleanup()
+
+    def test_busy_timeout_rejects_values_outside_sqlite_integer_range(self):
+        with self.assertRaises(ValueError):
+            SqliteResumeStore(
+                self.database,
+                busy_timeout_ms=2**31,
+            )
+        with self.assertRaises(ValueError):
+            SqliteResumeStore(
+                self.database,
+                busy_timeout_ms=10**400,
+            )
 
     def test_run_store_path_and_companions_are_derived_without_creation(self):
         run_directory = Path(self._directory.name) / "runs" / RUN_ID
@@ -2808,8 +3798,9 @@ class CloseStaleActiveAttemptsTests(unittest.TestCase):
             return real_save_row(connection, stage_task_id, attempt)
 
         with patch.object(self.store, "_save_attempt_row", side_effect=fail_on_second):
-            with self.assertRaises(sqlite3.OperationalError):
+            with self.assertRaises(ResumeStoreError) as caught:
                 self.store.close_stale_active_attempts(RUN_ID)
+        self.assertIsInstance(caught.exception.__cause__, sqlite3.OperationalError)
         self.assertEqual(calls["n"], 2, "确在第二阶段写入时注入失败（证明跨阶段回滚）")
         self.assertEqual(_stage_snapshot(self.database, cable), before_cable)
         self.assertEqual(_stage_snapshot(self.database, amp), before_amp)

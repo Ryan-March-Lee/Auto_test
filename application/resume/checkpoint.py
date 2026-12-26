@@ -247,6 +247,7 @@ class PointCommitAdapter:
             {initial_progress.stage_task_id} if initial_progress is not None else set()
         )
         self._last_storage_failure: CheckpointStorageFailure | None = None
+        self._last_storage_failure_alarm_published = False
         self._last_event_publish_error: BaseException | None = None
 
     @property
@@ -272,6 +273,11 @@ class PointCommitAdapter:
     def last_storage_failure(self) -> CheckpointStorageFailure | None:
         """Most recent storage failure record, including any callback errors."""
         return self._last_storage_failure
+
+    @property
+    def last_storage_failure_alarm_published(self) -> bool:
+        """Whether the latest storage failure alarm was successfully published."""
+        return self._last_storage_failure_alarm_published
 
     @property
     def last_event_publish_error(self) -> BaseException | None:
@@ -560,7 +566,12 @@ class PointCommitAdapter:
                     ),
                 )
 
-        self._attempt_safely(errors, lambda: self._publish_alarm(error, failure))
+        alarm_published = False
+        try:
+            self._publish_alarm(error, failure)
+            alarm_published = self._event_sink is not None
+        except builtins.Exception as callback_error:
+            errors.append(callback_error)
 
         for callback_error in errors:
             error.add_note(
@@ -570,6 +581,7 @@ class PointCommitAdapter:
         updated = replace(failure, callback_errors=tuple(errors))
         with self._lock:
             self._last_storage_failure = updated
+            self._last_storage_failure_alarm_published = alarm_published
 
     @staticmethod
     def _format_identity(identity: LogicalPointIdentity | None) -> str:

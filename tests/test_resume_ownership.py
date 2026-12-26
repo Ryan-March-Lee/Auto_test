@@ -3172,6 +3172,12 @@ class ResumeManagementDeleteTaskS14dTests(unittest.TestCase):
         run_id, layout, store, sid = self._create_named_container("20261224T093000Z_compA")
         import sqlite3 as _sq
 
+        commit_round = ScanRound(
+            stage_task_id=sid,
+            scan_round=1,
+            status=ScanRoundStatus.IN_PROGRESS,
+            started_at=CREATED_AT,
+        )
         for freq in (1.0, 2.0):
             store.commit_point(
                 sid,
@@ -3187,14 +3193,18 @@ class ResumeManagementDeleteTaskS14dTests(unittest.TestCase):
                     completed_paths=("path1",),
                     completed_path_frequencies=(("path1", 1.0), ("path1", 2.0)),
                 ),
-                scan_round=ScanRound(
-                    stage_task_id=sid,
-                    scan_round=1,
-                    status=ScanRoundStatus.COMPLETED,
-                    started_at=CREATED_AT,
-                    ended_at="2026-12-24T08:10:00Z",
-                ),
+                scan_round=commit_round,
             )
+        store.save_scan_round(
+            sid,
+            ScanRound(
+                stage_task_id=sid,
+                scan_round=1,
+                status=ScanRoundStatus.COMPLETED,
+                started_at=CREATED_AT,
+                ended_at="2026-12-24T08:10:00Z",
+            ),
+        )
         raw_conn = _sq.connect(str(layout.resume_store_path))
         raw_conn.row_factory = _sq.Row
         try:

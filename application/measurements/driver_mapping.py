@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
+from application.errors import MeasurementError
 from application.ports.cancellation import CancellationToken, MeasurementCancelled
 from application.archival_service import ArchivalOutcome, archive_completed_stage
 from application.dto import (
@@ -62,6 +63,10 @@ class DriverPowerMappingUseCase:
         request: DriverPowerMappingRequest,
         *,
         sleep_fn: Callable[[float], None] | None = None,
+        checkpoint: Any | None = None,
+        resume_store: Any | None = None,
+        stage_task_id: str | None = None,
+        grid: Any | None = None,
     ) -> None:
         self.request = request
         if request.measurement_port is None:
@@ -116,6 +121,10 @@ class DriverPowerMappingUseCase:
             settle_delay_s=settle_delay_s,
             owns_measurement_port=self.owns_measurement_port,
             cleanup_events=request.cleanup_events,
+            checkpoint=checkpoint,
+            resume_store=resume_store,
+            stage_task_id=stage_task_id,
+            grid=grid,
         )
         self.last_result: MeasurementResult | None = None
         self.last_partial_result: MeasurementResult | None = None
@@ -135,6 +144,13 @@ class DriverPowerMappingUseCase:
         try:
             self._begin_stage()
             payload = self._service.run()
+            if (
+                self._service.resume_enabled
+                and not self._service.is_formal_result_complete()
+            ):
+                raise MeasurementError(
+                    "驱动映射目标网格尚未完整覆盖，拒绝生成或保存正式结果"
+                )
             result = DriverPowerMappingMeasurementResult.from_service_payload(
                 payload,
                 run_id=self.run_id,

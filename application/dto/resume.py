@@ -28,6 +28,7 @@ from domain.resume.models import (
     ResumeContractError,
     ResumeLifecycleState,
     ScanRound,
+    STAGE_DRIVER_MAPPING,
     StageTaskIdentity,
     TaskDeliveryStatus,
     parse_stage_task_id,
@@ -246,6 +247,12 @@ class ResumeTaskDetail:
     @property
     def formal_result_round(self) -> ScanRound | None:
         """返回唯一完成且非保护的有效轮次；缺失/冲突时返回 None 供只读查看。"""
+        _run_id, stage = parse_stage_task_id(self.summary.stage_task_id)
+        if (
+            stage == STAGE_DRIVER_MAPPING
+            and self.summary.delivery_status is TaskDeliveryStatus.MEASURING
+        ):
+            return None
         try:
             return select_formal_result_round(
                 self.rounds, stage_task_id=self.summary.stage_task_id

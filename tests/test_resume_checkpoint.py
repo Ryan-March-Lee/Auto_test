@@ -528,6 +528,12 @@ class CheckpointIdempotencyAndRoundTests(unittest.TestCase):
                 stage="driver_mapping",
                 kind=POINT_KIND_DRIVER_RAW,
                 source_power=-18.5,
+                values={
+                    "source_power_dbm": -18.5,
+                    "driver_output_power_dbm": 1.5,
+                    "gain_db": 20.0,
+                    "analyzer_raw_dbm": -8.5,
+                },
             )
             result = adapter.commit_point(
                 raw,
@@ -787,7 +793,7 @@ class CheckpointStorageFailureTests(unittest.TestCase):
             with patch.object(
                 store, "_write_progress", failing_write_progress
             ):
-                with self.assertRaises(sqlite3.OperationalError) as caught:
+                with self.assertRaises(ResumeStoreError) as caught:
                     adapter.commit_point(
                         _committed(
                             stage_task_id,
@@ -802,6 +808,7 @@ class CheckpointStorageFailureTests(unittest.TestCase):
                         progress_stage="amplifier",
                     )
             self.assertIn("injected disk I/O error", str(caught.exception))
+            self.assertIsInstance(caught.exception.__cause__, sqlite3.OperationalError)
 
             # 1) Database rolled back to exact pre-commit row snapshot.
             self.assertEqual(

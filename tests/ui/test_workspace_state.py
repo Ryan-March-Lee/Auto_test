@@ -345,5 +345,60 @@ class SimpleState:
     status = MeasurementStatus.RUNNING
 
 
+class LoadTargetCategoryMutualExclusionTests(unittest.TestCase):
+    """S3.3：加载分类模型与 WorkspaceRunState 互不污染。"""
+
+    def test_build_load_categories_are_mutually_exclusive_and_guard_calibration(self):
+        from presentation.qt.load_target_model import (
+            LOAD_CATEGORIES,
+            LOAD_CATEGORY_CALIBRATION,
+            LOAD_CATEGORY_FORMAL_RESULT,
+            LOAD_CATEGORY_LABELS,
+            LOAD_CATEGORY_UNFINISHED,
+            UNFINISHED_LOAD_KEY,
+            LoadTarget,
+            build_load_categories,
+            unfinished_load_target,
+        )
+
+        cal = LoadTarget("cable_loss", "线损数据", "a.json")
+        formal = LoadTarget("formal_cable", "正式线损", "f.json", LOAD_CATEGORY_FORMAL_RESULT)
+        for selected in LOAD_CATEGORIES:
+            with self.subTest(selected=selected):
+                cats = build_load_categories(
+                    calibration_targets=(cal,),
+                    formal_result_targets=(formal,),
+                    selected_category=selected,
+                )
+                self.assertEqual([c.key for c in cats], list(LOAD_CATEGORIES))
+                self.assertEqual(
+                    [c.key for c in cats if c.selected], [selected]
+                )
+                self.assertEqual(cats[2].target_keys(), (UNFINISHED_LOAD_KEY,))
+                self.assertNotIn(UNFINISHED_LOAD_KEY, cats[0].target_keys())
+
+        with self.assertRaises(ValueError):
+            build_load_categories(
+                calibration_targets=(unfinished_load_target(),)
+            )
+        with self.assertRaises(ValueError):
+            build_load_categories(selected_category="unknown")
+        self.assertEqual(
+            LOAD_CATEGORY_LABELS[LOAD_CATEGORY_UNFINISHED], "未完成测量"
+        )
+        self.assertEqual(LOAD_CATEGORY_LABELS[LOAD_CATEGORY_CALIBRATION], "校准输入")
+
+    def test_workspace_run_state_ignores_unfinished_category_keys(self):
+        from presentation.qt.load_target_model import UNFINISHED_LOAD_KEY
+
+        state = WorkspaceRunState()
+        before = dict(state.snapshot())
+        state.observe(ControllerState())
+        self.assertNotIn(UNFINISHED_LOAD_KEY, state.stage_keys())
+        with self.assertRaises(KeyError):
+            state.state_for(UNFINISHED_LOAD_KEY)
+        self.assertEqual(dict(state.snapshot()), before)
+
+
 if __name__ == "__main__":
     unittest.main()

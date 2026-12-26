@@ -21,6 +21,11 @@ from application.ports.stage_result_repository import MeasurementStage
 from infrastructure.logging.app_logging import get_logger
 
 from .measurement_state import MeasurementKind, MeasurementResultReference
+from .load_target_model import (
+    UNFINISHED_LOAD_KEY,
+    LoadTarget,
+    unfinished_load_target,
+)
 
 logger = get_logger(__name__)
 
@@ -376,11 +381,58 @@ def backfill_simulated_calibration(window: Any, reference: Any) -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# 「未完成测量」分类入口辅助（只读 S1.4c 发现端口，不进入校准选择或正式结果登记）
+# ---------------------------------------------------------------------------
+
+
+def is_unfinished_load_key(key: Any) -> bool:
+    """判断加载来源键是否属于「未完成测量」分类（独立于校准键与正式结果键）。"""
+    return key == UNFINISHED_LOAD_KEY
+
+
+def resume_load_category_target(source: str | None = None) -> LoadTarget:
+    """「加载数据」入口中「未完成测量」分类的入口目标。"""
+    return unfinished_load_target(source)
+
+
+def list_unfinished_resume_tasks(discovery: Any) -> tuple[Any, ...]:
+    """通过 S1.4c ``ResumeDiscoveryPort.list_incomplete_tasks`` 只读列举未完成摘要。
+
+    不取会话锁、不写库/WAL、不调用 ``load_task``、不触发任何仪器动作。
+    """
+    if discovery is None or not callable(getattr(discovery, "list_incomplete_tasks", None)):
+        return ()
+    return tuple(discovery.list_incomplete_tasks())
+
+
+def load_unfinished_resume_task(
+    discovery: Any,
+    stage_task_id: str,
+    *,
+    view_model: Any = None,
+) -> Any:
+    """只读加载目标 ``stage_task_id`` 明细（绝不调用 ``adopt_external_stage_result``）。
+
+    提供 ``view_model``（``ResumeManagementViewModel``）时走其只读加载与投影逻辑；
+    否则直接返回 ``ResumeDiscoveryPort.load_task`` 的只读明细。
+    """
+    if view_model is not None and callable(getattr(view_model, "load_task", None)):
+        return view_model.load_task(stage_task_id)
+    if discovery is None or not callable(getattr(discovery, "load_task", None)):
+        raise ValueError("未提供有效的 ResumeDiscoveryPort 只读发现端口")
+    return discovery.load_task(stage_task_id)
+
+
 __all__ = [
     "backfill_simulated_calibration",
+    "is_unfinished_load_key",
+    "list_unfinished_resume_tasks",
     "load_amplifier_cable_loss",
     "load_amplifier_driver_mapping",
     "load_cable_loss_result",
     "load_driver_mapping_cable_loss",
     "load_selected_result",
+    "load_unfinished_resume_task",
+    "resume_load_category_target",
 ]

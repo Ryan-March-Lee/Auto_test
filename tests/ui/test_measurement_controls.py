@@ -324,5 +324,56 @@ class MeasurementControlsModuleTests(unittest.TestCase):
         self.assertNotIn("Signal(", source)
 
 
+class ResumeStartAndRestartControlTests(unittest.TestCase):
+    """S3.3：加载未完成任务后按钮文案切换为「继续测量」，支持重新开始可用性。"""
+
+    def test_start_button_text_switches_only_with_resume_loaded(self):
+        from presentation.qt.measurement_controls import (
+            CONTINUE_BUTTON_TEXT,
+            RESTART_BUTTON_TEXT,
+            START_BUTTON_TEXT,
+            start_button_text,
+        )
+
+        self.assertEqual(start_button_text(), START_BUTTON_TEXT)
+        self.assertEqual(start_button_text(False), "开始测试")
+        self.assertEqual(start_button_text(True), "继续测量")
+        self.assertEqual(CONTINUE_BUTTON_TEXT, "继续测量")
+        self.assertEqual(RESTART_BUTTON_TEXT, "重新开始")
+        with self.assertRaises(TypeError):
+            start_button_text("yes")
+
+    def test_restart_action_only_available_when_resume_loaded_and_idle(self):
+        restart_sink = _Sink()
+        presenter = _presenter(
+            MeasurementKind.AMPLIFIER,
+            {
+                MeasurementAction.START: _Sink(),
+                MeasurementAction.RESTART: restart_sink,
+            },
+        )
+        idle = presenter.availability(
+            ControllerState(), resume_loaded=True
+        )
+        self.assertTrue(idle.is_enabled(MeasurementAction.START))
+        self.assertTrue(idle.is_enabled(MeasurementAction.RESTART))
+
+        idle_plain = presenter.availability(ControllerState(), resume_loaded=False)
+        self.assertTrue(idle_plain.is_enabled(MeasurementAction.START))
+        self.assertFalse(idle_plain.is_enabled(MeasurementAction.RESTART))
+
+        running = presenter.apply(
+            _controller_state(MeasurementKind.AMPLIFIER), resume_loaded=True
+        )
+        self.assertFalse(running.is_enabled(MeasurementAction.START))
+        self.assertFalse(running.is_enabled(MeasurementAction.RESTART))
+        self.assertFalse(restart_sink.enabled)
+
+    def test_presenter_still_declares_pure_python_without_qt_signals(self):
+        source = CONTROLS_SOURCE.read_text(encoding="utf-8")
+        self.assertIn("def start_button_text(", source)
+        self.assertNotIn("Signal(", source)
+
+
 if __name__ == "__main__":
     unittest.main()

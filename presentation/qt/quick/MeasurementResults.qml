@@ -15,6 +15,7 @@ ColumnLayout {
     property bool detailsVisible: false
     readonly property var result: session.result
     readonly property bool cableLoss: session.key === "cable_loss"
+    readonly property bool resumeLoaded: session.resumeLoaded === true
     //: 与 measurement_readout.MeasurementReadout.MINIMUM_HEIGHT 一致。
     readonly property int readoutHeight: 96
     readonly property int monitorHeight: 108
@@ -153,6 +154,99 @@ ColumnLayout {
                     border.width: 1
                     border.color: root.theme.border
                     radius: root.theme.radiusControl
+                }
+            }
+        }
+    }
+
+    // ---- 已加载未完成阶段任务的续测位置与操作摘要 ----------------------------
+    Rectangle {
+        objectName: "resumeLoadedBanner"
+        Layout.fillWidth: true
+        Layout.preferredHeight: resumeBannerColumn.implicitHeight + 14
+        visible: root.resumeLoaded
+        radius: root.theme.radiusCard
+        color: root.theme.surface_sunken
+        border.width: 1
+        border.color: root.theme.primary_soft_border
+
+        ColumnLayout {
+            id: resumeBannerColumn
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: 7
+            spacing: 3
+            readonly property var detail: root.session.resumeDetail || ({})
+
+            Label {
+                objectName: "resumeLoadedBannerTitle"
+                Layout.fillWidth: true
+                text: (resumeBannerColumn.detail.progressText || "") + "  " + (resumeBannerColumn.detail.deliveryLabel || "")
+                color: root.theme.text
+                font.pointSize: root.theme.fontBody
+                font.weight: Font.DemiBold
+                wrapMode: Text.Wrap
+            }
+            Label {
+                objectName: "resumeLoadedSavedPosition"
+                Layout.fillWidth: true
+                text: resumeBannerColumn.detail.savedPositionText || ""
+                color: root.theme.text_secondary
+                font.pointSize: root.theme.fontSmall
+                wrapMode: Text.Wrap
+            }
+            Label {
+                objectName: "resumeLoadedNextPosition"
+                Layout.fillWidth: true
+                text: resumeBannerColumn.detail.nextPositionText || ""
+                color: root.theme.primary
+                font.pointSize: root.theme.fontSmall
+                wrapMode: Text.Wrap
+            }
+            Label {
+                objectName: "resumeLoadedInterruption"
+                Layout.fillWidth: true
+                text: resumeBannerColumn.detail.interruptionText || ""
+                color: root.theme.text_secondary
+                font.pointSize: root.theme.fontSmall
+                wrapMode: Text.Wrap
+            }
+            Label {
+                objectName: "resumeLoadedPowerPoint"
+                Layout.fillWidth: true
+                text: (resumeBannerColumn.detail.pathAndFrequencyText || "") + "；" + (resumeBannerColumn.detail.powerPointText || "")
+                color: root.theme.text_muted
+                font.pointSize: root.theme.fontSmall
+                wrapMode: Text.Wrap
+            }
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                MeasurementButton {
+                    objectName: "resumeContinueFromBannerButton"
+                    theme: root.theme
+                    text: qsTr("继续测量")
+                    highlighted: true
+                    onClicked: root.session.continue_resume_measurement({})
+                }
+                MeasurementButton {
+                    objectName: "resumeRestoreFrozenButton"
+                    theme: root.theme
+                    text: qsTr("恢复原配置继续")
+                    onClicked: root.session.continue_resume_measurement({}, "restore_frozen")
+                }
+                MeasurementButton {
+                    objectName: "resumeNewConfigTaskFromBannerButton"
+                    theme: root.theme
+                    text: qsTr("按新配置另建任务")
+                    onClicked: root.session.continue_resume_measurement({}, "new_task")
+                }
+                MeasurementButton {
+                    objectName: "resumeRestartFromBannerButton"
+                    theme: root.theme
+                    text: qsTr("重新开始")
+                    onClicked: root.session.restart_loaded_resume_task()
                 }
             }
         }
@@ -385,7 +479,7 @@ ColumnLayout {
     // ---- 结果表：等宽数字、右对齐、带表头与横向网格 ----------------------------
     RowLayout {
         Layout.fillWidth: true
-        visible: root.detailsVisible && root.result.rows.length > 0
+        visible: (root.detailsVisible || root.resumeLoaded) && root.result.rows.length > 0
         spacing: 0
         Repeater {
             model: root.result.columns
@@ -406,7 +500,7 @@ ColumnLayout {
     Rectangle {
         Layout.fillWidth: true
         Layout.preferredHeight: 1
-        visible: root.detailsVisible && root.result.rows.length > 0
+        visible: (root.detailsVisible || root.resumeLoaded) && root.result.rows.length > 0
         color: root.theme.border
     }
     ListView {
@@ -414,7 +508,7 @@ ColumnLayout {
         objectName: "measurementResultTable"
         Layout.fillWidth: true
         Layout.preferredHeight: Math.min(contentHeight, Math.max(0, Math.round(24 * 4.2)))
-        visible: root.detailsVisible && count > 0
+        visible: (root.detailsVisible || root.resumeLoaded) && count > 0
         clip: true
         spacing: 0
         model: root.result.rows
@@ -462,7 +556,7 @@ ColumnLayout {
         Layout.fillWidth: true
         Layout.fillHeight: false
         text: root.result.summary
-        visible: root.cableLoss && text.length > 0
+        visible: (root.cableLoss || root.resumeLoaded) && text.length > 0
         wrapMode: Text.Wrap
         color: root.theme.text_secondary
         font.pointSize: root.theme.fontSmall

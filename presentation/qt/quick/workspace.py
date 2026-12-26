@@ -16,8 +16,17 @@ from ..stage_result_loading import (
     load_driver_mapping_cable_loss,
 )
 from ..workspace_state import WorkspaceRunState, mode_text
+from ..load_target_model import (
+    LOAD_CATEGORIES,
+    LOAD_CATEGORY_CALIBRATION,
+    LOAD_CATEGORY_FORMAL_RESULT,
+    LOAD_CATEGORY_LABELS,
+    LOAD_CATEGORY_UNFINISHED,
+    UNFINISHED_LOAD_KEY,
+)
 from .history_session import HistorySession
 from .measurement_session import AmplifierSession, CableLossSession, DriverMappingSession
+from .resume_session import ResumeSession
 from .stage_result_picker_adapter import PickerAdapter
 from .stage_rail_adapter import StageRailAdapter, stage_rail_theme
 from .status_line_adapter import StatusAdapter
@@ -42,7 +51,16 @@ class Workspace(QObject):
     stageChanged = Signal(int)
     calibrationChanged = Signal()
 
-    def __init__(self, wizard):
+    def __init__(
+        self,
+        wizard,
+        *,
+        resume_discovery=None,
+        resume_management=None,
+        resume_safety_gate=None,
+        current_config_provider=None,
+        restart_run_id_factory=None,
+    ):
         super().__init__(wizard)
         self.wizard = wizard
         self._window = None
@@ -72,6 +90,26 @@ class Workspace(QObject):
         self._picker.selection_cancelled.connect(self._result_cancelled)
         self._pending_result = None
         self._calibration_open = False
+
+        # S3.3「未完成测量」：端口从显式关键字参数或 coordinator 注入取得；未注入时
+        # 发现端口的替身返回空列表，绝不触碰文件、锁或仪器。
+        coordinator_discovery = getattr(self.coordinator, "resume_discovery", None) or getattr(self.coordinator, "resume_discovery_port", None)
+        coordinator_management = getattr(self.coordinator, "resume_management", None) or getattr(self.coordinator, "resume_management_port", None)
+        coordinator_gate = getattr(self.coordinator, "resume_safety_gate", None) or getattr(self.coordinator, "resume_continue_gate", None)
+        self._load_category = LOAD_CATEGORY_CALIBRATION
+        self._resume_panel_open = False
+        self._resume_session = ResumeSession(
+            discovery=resume_discovery if resume_discovery is not None else coordinator_discovery,
+            management=resume_management if resume_management is not None else coordinator_management,
+            safety_gate=resume_safety_gate if resume_safety_gate is not None else coordinator_gate,
+            parent=self,
+            current_config_provider=current_config_provider,
+            restart_run_id_factory=restart_run_id_factory,
+            log=wizard.add_log_message,
+        )
+        for stage_session in self._sessions.values():
+            stage_session._attach_shared_resume_session(self._resume_session)
+
         self._simulation_history_services = None
         self._history = HistorySession(
             self.coordinator.gui_data_service.results,
@@ -130,6 +168,83 @@ class Workspace(QObject):
     driverMappingSession = Property(QObject, lambda self: self.driver_mapping_page, constant=True)
     amplifierSession = Property(QObject, lambda self: self.amplifier_page, constant=True)
     calibrationOpen = Property(bool, lambda self: self._calibration_open, notify=calibrationChanged)
+    resumeSession = Property(QObject, lambda self: self._resume_session, constant=True)
+    resume = Property(QObject, lambda self: self._resume_session, constant=True)
+    loadCategory = Property(str, lambda self: self._load_category, notify=calibrationChanged)
+    resumePanelOpen = Property(bool, lambda self: self._resume_panel_open, notify=calibrationChanged)
+    resumeStartupPromptVisible = Property(
+        bool,
+        lambda self: self._resume_session.startupPromptVisible,
+        notify=changed,
+    )
+    loadCategories = Property(
+        "QVariantList",
+        lambda self: [
+            {
+                "key": key,
+                "label": LOAD_CATEGORY_LABELS[key],
+                "selected": self._load_category == key,
+            }
+            for key in LOAD_CATEGORIES
+        ],
+        notify=calibrationChanged,
+    )
+
+    @property
+    def resume_session_obj(self):
+        return self._resume_session
+
+    @Slot(str)
+    def chooseLoadCategory(self, category):
+        """选择「加载数据」分类：校准输入 / 完整结果 / 未完成测量互斥。"""
+        normalized = {
+            UNFINISHED_LOAD_KEY: LOAD_CATEGORY_UNFINISHED,
+            LOAD_CATEGORY_UNFINISHED: LOAD_CATEGORY_UNFINISHED,
+            LOAD_CATEGORY_CALIBRATION: LOAD_CATEGORY_CALIBRATION,
+            LOAD_CATEGORY_FORMAL_RESULT: LOAD_CATEGORY_FORMAL_RESULT,
+        }.get(category)
+        if normalized is None or self.dialog_blocked() or self.controller.is_busy:
+            return False
+        previous_category = self._load_category
+        self._load_category = normalized
+        self._resume_panel_open = normalized == LOAD_CATEGORY_UNFINISHED
+        if self._resume_panel_open:
+            # 只读刷新摘要列表，不自动加载明细、不触碰安全门或仪器。
+            self._resume_session.refresh()
+        elif normalized != previous_category:
+            # 切回校准/完整结果分类时，清除页面的未完成加载标记，恢复「开始测试」。
+            for stage_session in self._sessions.values():
+                if stage_session.resumeLoaded:
+                    stage_session.clear_resume()
+        self.calibrationChanged.emit()
+        self.changed.emit()
+        return True
+
+    def enter_unfinished_category(self, *, stage_key=None):
+        del stage_key
+        return bool(self.chooseLoadCategory(LOAD_CATEGORY_UNFINISHED))
+
+    def route_load_category(self, category, *, stage_key=None):
+        del stage_key
+        return bool(self.chooseLoadCategory(category))
+
+    @Slot()
+    def closeUnfinishedCategory(self):
+        self._resume_panel_open = False
+        self.calibrationChanged.emit()
+
+    @Slot(str)
+    def loadUnfinishedTask(self, stage_task_id):
+        """从当前页面显式加载一个未完成阶段任务（只读；不上电、不续测）。"""
+        self._resume_session.loadTask(stage_task_id)
+
+    def _route_resume_continue_finished(self, outcome_map):
+        for stage_session in self._sessions.values():
+            stage_session._on_resume_continue_finished(outcome_map)
+
+    def _route_resume_loaded(self, detail_map):
+        for stage_session in self._sessions.values():
+            stage_session._on_resume_loaded_signal(detail_map)
 
     @property
     def closing(self):
@@ -140,7 +255,8 @@ class Workspace(QObject):
 
     def _other_dialog_blocked(self):
         return (self.closing or self.wizard.closeConfirmationOpen or self._wiring.dialogOpen
-                or self._pending_result is not None or self._calibration_open)
+                or self._pending_result is not None or self._calibration_open
+                or self._resume_session.confirmDeleteOpen)
 
     def add_log_message(self, message):
         self.wizard.add_log_message(message)
@@ -195,6 +311,7 @@ class Workspace(QObject):
             raise RuntimeError("历史任务仍在运行，无法关闭窗口，请稍后重试")
         for session in self._sessions.values():
             session.close()
+        self._resume_session.reset_loaded()
 
     def image_providers(self):
         return (self.wiring, self._history.plot, *(session.plot for session in self._sessions.values()))
@@ -286,6 +403,9 @@ class Workspace(QObject):
         self._progress.set_active(False)
         self._status.clear_log()
         self._history.actionsChanged.emit()
+        self._resume_session.reset_loaded()
+        self._resume_panel_open = False
+        self._load_category = LOAD_CATEGORY_CALIBRATION
 
     def _observe_state(self, state):
         if self._run_state.run_id() is not None:

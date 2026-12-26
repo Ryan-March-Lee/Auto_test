@@ -102,5 +102,60 @@ class ExternalStageResultAdoptionCoordinatorTests(unittest.TestCase):
             )
 
 
+class UnfinishedLoadNeverAdoptsExternalResultTests(unittest.TestCase):
+    """S3.3：未完成存档只读浏览/加载绝不走正式结果采用与校准登记通道。"""
+
+    def test_browse_and_load_never_call_adopt_external_stage_result(self):
+        from presentation.qt.stage_result_loading import (
+            list_unfinished_resume_tasks,
+            load_unfinished_resume_task,
+            resume_load_category_target,
+        )
+
+        summary = SimpleNamespace(
+            stage_task_id="20261224T010000Z_a1b2c3d4:amplifier",
+            run_id="20261224T010000Z_a1b2c3d4",
+        )
+        detail = SimpleNamespace(summary=summary, points=("p1", "p2"))
+        discovery = Mock()
+        discovery.list_incomplete_tasks.return_value = (summary,)
+        discovery.load_task.return_value = detail
+
+        coordinator = _coordinator()
+        adopt_spy = Mock(wraps=coordinator.adopt_external_stage_result)
+        window = SimpleNamespace(
+            coordinator=SimpleNamespace(
+                measurement_session=SimpleNamespace(
+                    adopt_external_stage_result=adopt_spy,
+                    adopt=adopt_spy,
+                ),
+                results=Mock(),
+                resume_discovery=discovery,
+            ),
+            adopt_external_stage_result=adopt_spy,
+            cable_loss_page=Mock(),
+            driver_mapping_page=Mock(),
+            amplifier_page=Mock(),
+        )
+
+        # 浏览列表（含纯数据目标构造）只调 list_incomplete_tasks
+        listed = list_unfinished_resume_tasks(window.coordinator.resume_discovery)
+        self.assertEqual(listed, (summary,))
+        target = resume_load_category_target()
+        self.assertEqual(target.category, "unfinished")
+        discovery.load_task.assert_not_called()
+
+        # 显式加载明细只调 load_task(stage_task_id)，绝不采用为外部正式结果
+        loaded = load_unfinished_resume_task(
+            window.coordinator.resume_discovery, summary.stage_task_id
+        )
+        self.assertIs(loaded, detail)
+        discovery.load_task.assert_called_once_with(summary.stage_task_id)
+        adopt_spy.assert_not_called()
+        coordinator._measurement_session._stage_result_adoption_factory.assert_not_called()
+        window.cable_loss_page.show_loaded_result.assert_not_called()
+        window.amplifier_page.show_loaded_cable_loss.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

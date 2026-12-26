@@ -174,5 +174,84 @@ class MeasurementSessionTests(unittest.TestCase):
         self.host._set_state.assert_called_once_with(RunFlowState.MANUAL_CLEANUP_REQUIRED)
 
 
+class PageSessionUnfinishedResumeProjectionTests(unittest.TestCase):
+    """S3.3：共享页面会话与只读加载辅助的未完成加载投影边界。"""
+
+    def test_attach_and_clear_resume_task_only_changes_label_not_run_state(self):
+        from presentation.qt.measurement_page_session import (
+            MeasurementPageSession,
+            PagePhase,
+        )
+
+        session = MeasurementPageSession(MeasurementKind.CABLE_LOSS)
+        self.assertFalse(session.resume_loaded)
+        self.assertEqual(session.start_text, "开始测试")
+
+        self.assertTrue(
+            session.attach_resume_task("20261224T010000Z_a1b2c3d4:cable_loss")
+        )
+        self.assertTrue(session.resume_loaded)
+        self.assertEqual(session.start_text, "继续测量")
+        snap = session.snapshot()
+        self.assertEqual(snap.phase, PagePhase.IDLE)
+        self.assertEqual(snap.start_commits, 0)
+        self.assertEqual(snap.status, MeasurementStatus.IDLE)
+        # 绑定未完成存档后仍不自动进入测量态
+        self.assertFalse(session.confirm_start(True))
+
+        session.clear_resume_task()
+        self.assertFalse(session.resume_loaded)
+        self.assertEqual(session.start_text, "开始测试")
+
+        session.attach_resume_task("20261224T010000Z_a1b2c3d4:cable_loss")
+        session.close()
+        self.assertFalse(session.resume_loaded)
+        self.assertFalse(
+            session.attach_resume_task("20261224T010000Z_a1b2c3d4:cable_loss")
+        )
+        with self.assertRaises(ValueError):
+            MeasurementPageSession(MeasurementKind.AMPLIFIER).attach_resume_task("  ")
+
+    def test_stage_result_loading_unfinished_helpers_never_adopt_or_touch_results(self):
+        from presentation.qt.stage_result_loading import (
+            is_unfinished_load_key,
+            list_unfinished_resume_tasks,
+            load_unfinished_resume_task,
+            resume_load_category_target,
+        )
+
+        discovery = Mock()
+        summary = SimpleNamespace(stage_task_id="run:cable_loss")
+        detail = SimpleNamespace(summary=summary, points=())
+        discovery.list_incomplete_tasks.return_value = (summary,)
+        discovery.load_task.return_value = detail
+        results = Mock()
+
+        self.assertEqual(list_unfinished_resume_tasks(None), ())
+        listed = list_unfinished_resume_tasks(discovery)
+        self.assertEqual(listed, (summary,))
+        discovery.load_task.assert_not_called()
+
+        loaded = load_unfinished_resume_task(discovery, summary.stage_task_id)
+        self.assertIs(loaded, detail)
+        discovery.load_task.assert_called_once_with(summary.stage_task_id)
+        results.method_calls.clear()
+        self.assertTrue(is_unfinished_load_key(resume_load_category_target().key))
+        self.assertFalse(is_unfinished_load_key("cable_loss"))
+        self.assertEqual(results.method_calls, [])
+
+        # 传入 view_model 时委托其只读加载，不触碰 discovery.load_task 或校准结果
+        vm = Mock()
+        vm.load_task.return_value = "projection"
+        self.assertEqual(
+            load_unfinished_resume_task(
+                discovery, summary.stage_task_id, view_model=vm
+            ),
+            "projection",
+        )
+        vm.load_task.assert_called_once_with(summary.stage_task_id)
+        self.assertEqual(discovery.load_task.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

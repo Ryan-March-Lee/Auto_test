@@ -41,6 +41,13 @@ from ..realtime_page import format_latest_number
 from ..plot_figure import ALL_PANELS, CABLE_LOSS_PANELS, DRIVER_MAPPING_PANELS
 from ..recovery_progress import RecoveryProgressWindow
 from ..stage_summary import frequency_headline
+from ..resume_view_model import (
+    CONFIG_ACTION_NEW_TASK,
+    CONFIG_ACTION_NONE,
+    CONFIG_ACTION_RESTORE_FROZEN,
+    CONTINUE_BUTTON_TEXT,
+    ResumeManagementViewModel,
+)
 from ..window_close import Path2Handoff
 from .measurement_controls_adapter import ControlAdapter
 from .measurement_session_adapter import (
@@ -48,6 +55,49 @@ from .measurement_session_adapter import (
     QuickMeasurementSessionAdapter,
 )
 from .plot import QuickPlot
+from .resume_session import ResumeSession
+
+
+def _is_float_text(value) -> bool:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return False
+    return isfinite(number)
+
+
+def _workspace_resume_ports(workspace):
+    """从 workspace/coordinator 读取可选注入的续测端口（未注入时全为 ``None``）。"""
+    coordinator = workspace.coordinator
+    sources = (workspace, coordinator)
+    discovery = next(
+        (
+            getattr(src, name, None)
+            for src in sources
+            for name in ("resume_discovery", "resume_discovery_port")
+            if getattr(src, name, None) is not None
+        ),
+        None,
+    )
+    management = next(
+        (
+            getattr(src, name, None)
+            for src in sources
+            for name in ("resume_management", "resume_management_port")
+            if getattr(src, name, None) is not None
+        ),
+        None,
+    )
+    safety_gate = next(
+        (
+            getattr(src, name, None)
+            for src in sources
+            for name in ("resume_safety_gate", "resume_continue_gate")
+            if getattr(src, name, None) is not None
+        ),
+        None,
+    )
+    return discovery, management, safety_gate
 
 
 class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject):
@@ -70,6 +120,9 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         self._controls = ControlAdapter(self, {})
         self._controls.action_requested.connect(self._act)
         self._presenter = MeasurementControlPresenter(kind, (MeasurementAction.START, MeasurementAction.STOP))
+        self._resume_session = None
+        self._resume_projection = None
+        self._resume_gate_calls: list[dict] = []
         coordinator = workspace.coordinator
         self._start_facade = MeasurementStartFacade(config_path_provider=coordinator.measurement_session.measurement_config_path)
         self._start_facade.set_stage_start_reason_provider(
@@ -86,8 +139,148 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
     loadToolTip = Property(str, lambda self: self.load_tooltip_text(), notify=loadToolTipChanged)
     result = Property("QVariantMap", lambda self: self._result, notify=resultChanged)
 
+    resumeSession = Property(QObject, lambda self: self.resume_session_obj, constant=True)
+
+    @property
+    def resume_session_obj(self):
+        """当前页面的未完成测量会话（共享工作台 ``ResumeSession``）。"""
+        if self._resume_session is not None:
+            return self._resume_session
+        workspace_session = getattr(self.workspace, "resume_session_obj", None)
+        if workspace_session is not None:
+            self._resume_session = workspace_session
+            return self._resume_session
+        discovery, management, safety_gate = _workspace_resume_ports(self.workspace)
+        session = ResumeSession(
+            discovery=discovery,
+            management=management,
+            safety_gate=safety_gate,
+            parent=self,
+            log=self._log_callback,
+        )
+        self._resume_session = session
+        session.taskLoaded.connect(self._on_resume_loaded_signal)
+        session.continueFinished.connect(self._on_resume_continue_finished)
+        return session
+
+    def _attach_shared_resume_session(self, session: ResumeSession) -> None:
+        self._resume_session = session
+        session.taskLoaded.connect(self._on_resume_loaded_signal)
+        session.continueFinished.connect(self._on_resume_continue_finished)
+
+    resumeLoaded = Property(bool, lambda self: self._page_session.resume_loaded, notify=resultChanged)
+
+    @Property("QVariantMap", notify=resultChanged)
+    def resumeDetail(self):
+        projection = self._resume_projection
+        if projection is None:
+            return {}
+        return projection.to_detail_map()
+
+    @property
+    def resume_loaded(self):
+        return self._page_session.resume_loaded
+
+    @property
+    def resume_stage_task_id(self):
+        return self._page_session.resume_stage_task_id
+
+    def load_resume_task(self, stage_task_id: str) -> bool:
+        """只读加载一个属于本测量阶段的未完成阶段任务并恢复曲线/表格显示。
+
+        只经 S1.4c 只读发现端口（通过 ``ResumeSession`` -> ``ResumeManagementViewModel``）
+        读取；绝不自动进入安全门或仪器测量。
+        """
+        vm = self.resume_session_obj.view_model
+        projection = vm.load_task(stage_task_id)
+        if projection is None:
+            self._log_callback(vm.last_error or vm.status_message)
+            return False
+        self.show_resume_projection(projection)
+        return True
+
+    def _on_resume_loaded_signal(self, detail_map):
+        stage_task_id = detail_map.get("stageTaskId", "") if isinstance(detail_map, Mapping) else ""
+        if not stage_task_id:
+            return
+        vm = self.resume_session_obj.view_model
+        projection = vm.projection
+        if (
+            projection is not None
+            and projection.stage_task_id == stage_task_id
+            and projection.stage == self.key
+        ):
+            self.show_resume_projection(projection)
+
+    def _on_resume_continue_finished(self, outcome_map):
+        if not isinstance(outcome_map, Mapping):
+            return
+        stage_task_id = outcome_map.get("stageTaskId", "")
+        current_sid = self._page_session.resume_stage_task_id
+        if not current_sid and not stage_task_id:
+            return
+        self._resume_gate_calls.append(dict(outcome_map))
+        sid = outcome_map.get("newStageTaskId") or ""
+        if sid and stage_task_id != current_sid and sid != current_sid:
+            # 别的阶段任务触发了续测，不改变本页加载标记。
+            vm = self.resume_session_obj.view_model
+            if vm.projection is not None and vm.projection.stage == self.key and vm.projection.stage_task_id == sid:
+                self.show_resume_projection(vm.projection)
+            return
+        if current_sid or sid == current_sid:
+            target_sid = sid or current_sid
+            if target_sid:
+                vm = self.resume_session_obj.view_model
+                projection = vm.load_task(target_sid)
+                if projection is not None and projection.stage == self.key:
+                    self.show_resume_projection(projection)
+                    self._log_callback(vm.status_message)
+            self.refresh_controls()
+
+    def show_resume_projection(self, projection) -> None:
+        """把只读投影显示到结果曲线/表格与主按钮（不启动测量）。"""
+        stage_name = self.kind.value
+        if projection.stage != stage_name:
+            self._log_callback(
+                f"已加载「{projection.stage}」阶段任务摘要；当前页面为 {stage_name}，"
+                "可前往对应测量阶段查看曲线"
+            )
+        self._resume_projection = projection
+        self._resume_session = self.resume_session_obj
+        self._page_session.attach_resume_task(projection.stage_task_id)
+        self._apply_resume_projection_to_view(projection)
+        self.refresh_controls()
+
+    def _apply_resume_projection_to_view(self, projection) -> None:
+        raise NotImplementedError
+
+    def clear_resume(self) -> None:
+        self._resume_projection = None
+        self._page_session.clear_resume_task()
+        self._controls.set_labels(start_text="开始测试")
+        self._controls.set_resume_loaded(False)
+        self.refresh_controls()
+        self.resultChanged.emit()
+
+    def choose_load_category(self, category: str) -> bool:
+        """「加载数据」入口的分类路由：校准/完整结果走原文件选择，未完成测量进入管理列表。
+
+        三者互斥：未完成分类不会修改校准候选或正式结果来源；校准/正式结果分类也不会
+        混入未完成阶段任务。
+        """
+        if self.dialog_blocked_for_resume():
+            return False
+        return self.workspace.route_load_category(category, stage_key=self.key)
+
+    def dialog_blocked_for_resume(self) -> bool:
+        return bool(
+            self._closed
+            or self.workspace.dialog_blocked()
+            or bool(getattr(self.controller, "is_busy", False))
+        )
+
     def load_tooltip_text(self):
-        return ""
+        return "加载数据分类：校准输入 / 完整结果 / 未完成测量（三类互斥，未完成阶段任务只读浏览）"
 
     @Property(str, notify=archivalChanged)
     def archivalText(self):
@@ -149,6 +342,9 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         self.refresh_controls()
 
     def _act(self, action):
+        if action == "unfinished" and not self._closed:
+            self.open_unfinished_measurements()
+            return
         if self._closed or self.workspace.stage != self.kind.value or self.workspace.dialog_blocked():
             return
         if action == "start" and not self.controller.is_busy and not self._start_pending and not self._submitting:
@@ -157,14 +353,78 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
             self.stop()
         elif action == "load" and self._controls.canLoad:
             self.load()
+        elif action == "unfinished":
+            self.open_unfinished_measurements()
+        elif action == "restart" and self._page_session.resume_loaded:
+            self.restart_loaded_resume_task()
         elif action == "diagram":
             self.workspace.wiring.open(self.diagram(view_only=True), f"{self._title}连接图")
+
+    def open_unfinished_measurements(self) -> bool:
+        """打开「未完成测量」分类（只读浏览；不自动加载/续测）。"""
+        if not self.workspace.enter_unfinished_category(stage_key=self.key):
+            return False
+        self.refresh_controls()
+        return True
+
+    def load_unfinished_resume(self, stage_task_id: str) -> bool:
+        return self.load_resume_task(stage_task_id)
+
+    @Slot()
+    @Slot("QVariantMap")
+    @Slot("QVariantMap", str)
+    def continue_resume_measurement(self, confirmations=None, config_action=None):
+        """显式进入 S3.2 安全门：不直接调用 ``controller``/仪器或管理 ``continue_task``。"""
+        if not self._page_session.resume_loaded:
+            return None
+        vm = self.resume_session_obj.view_model
+        outcome = vm.continue_measurement(
+            confirmations=confirmations or {},
+            config_action=config_action,
+        )
+        self._on_resume_continue_finished(
+            self.resume_session_obj._outcome_map(outcome)
+        )
+        self.refresh_controls()
+        return outcome
+
+    @Slot()
+    def restart_loaded_resume_task(self):
+        if not self._page_session.resume_loaded:
+            return None
+        orig_sid = self._page_session.resume_stage_task_id
+        session = self.resume_session_obj
+        session.restartTask(orig_sid or "")
+        vm = session.view_model
+        current_sid = self._page_session.resume_stage_task_id
+        if (
+            vm.projection is not None
+            and vm.projection.stage == self.key
+            and vm.projection.stage_task_id == current_sid
+        ):
+            self.show_resume_projection(vm.projection)
+        self.refresh_controls()
+        if (
+            vm.projection is not None
+            and vm.projection.stage_task_id == current_sid
+            and current_sid is not None
+        ):
+            return vm.projection.detail
+        return None
 
     def diagram(self, *, view_only=False):
         return self._diagram
 
     def load(self):
         raise NotImplementedError
+
+    def _route_load_if_unfinished(self) -> bool:
+        """当前「加载数据」分类为「未完成测量」时只进入该管理列表，不开校准文件框。"""
+        category = getattr(self.workspace, "loadCategory", None)
+        if category == "unfinished":
+            self.open_unfinished_measurements()
+            return True
+        return False
 
     def _request(self):
         return StartMeasurementRequest.from_session(
@@ -186,6 +446,9 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         return None
 
     def start(self):
+        if self._page_session.resume_loaded:
+            # 已加载未完成阶段任务：「继续测量」只进入 S3.2 显式继续安全门契约。
+            return self.continue_resume_measurement()
         if not self.workspace.coordinator.measurement_session.measurement_session_ready():
             self._error_callback(self.workspace.coordinator.measurement_session.run_status_text())
             return
@@ -271,19 +534,38 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
             status = MeasurementStatus.IDLE
         available = self._presenter.availability(state)
         coordinator = self.workspace.coordinator.measurement_session
-        self._controls.publish(**self._session_adapter.controls(
-            start_enabled=(
-                coordinator.measurement_session_ready()
-                and not self.workspace.stage_start_reason(self.kind)
-                and available.is_enabled(MeasurementAction.START)
+        resume_loaded = self._page_session.resume_loaded
+        self._controls.publish(
+            **self._session_adapter.controls(
+                start_enabled=(
+                    available.is_enabled(MeasurementAction.START)
+                    if resume_loaded
+                    else (
+                        coordinator.measurement_session_ready()
+                        and not self.workspace.stage_start_reason(self.kind)
+                        and available.is_enabled(MeasurementAction.START)
+                    )
+                ),
+                stop_enabled=available.is_enabled(MeasurementAction.STOP),
+                ready=controller is not None,
+                busy=bool(getattr(controller, "is_busy", False))
+                if controller is not None
+                else False,
+                status=status,
             ),
-            stop_enabled=available.is_enabled(MeasurementAction.STOP),
-            ready=controller is not None,
-            busy=bool(getattr(controller, "is_busy", False))
-            if controller is not None
-            else False,
-            status=status,
-        ))
+            start_text=(
+                CONTINUE_BUTTON_TEXT if resume_loaded else self._controls.startText
+            ),
+            restart_enabled=bool(resume_loaded and not getattr(controller, "is_busy", False)),
+        )
+        self._controls.set_labels(
+            start_text=(
+                self._page_session.start_text
+                if resume_loaded
+                else self._controls._labels["start"]
+            )
+        )
+        self._controls.resumeSession = self.resume_session_obj
 
     def _state_changed(self, state):
         self._page_session.observe(state)
@@ -334,6 +616,7 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         pass
 
     def reset(self):
+        self.clear_resume()
         self.invalidate_wiring()
         self._clear_archival_summary()
         self.clear_results()
@@ -378,7 +661,10 @@ class CableLossSession(MeasurementSession):
         return "确认线损路径 1 接线"
 
     def load(self):
+        if self._route_load_if_unfinished():
+            return False
         self.workspace.choose_result("cable_loss")
+        return None
 
     def bind_controller(self, controller):
         if controller is not self.controller:
@@ -445,6 +731,7 @@ class CableLossSession(MeasurementSession):
         self.flush_results()
 
     def show_loaded_result(self, reference, *, filename):
+        self.clear_resume()
         rows = cable_loss_rows(reference.value) if reference.kind is self.kind else None
         if rows is None:
             self._error_callback("线损测量结果不是正式结果模型，无法显示")
@@ -460,12 +747,81 @@ class CableLossSession(MeasurementSession):
         self._log_callback(f"已加载线损测量结果，共 {self._results.point_count} 个频点")
 
     def clear_results(self):
+        self.clear_resume()
         self._result_timer.stop()
         self._results.clear()
         self._plot.clear_plots()
         self._publish_result()
         # 与 Widgets 页清空时写同一条日志：开始新一轮时两端“最近状态”显示同一事实。
         self._log_callback("已清空上一次线损测量结果")
+
+    def _apply_resume_projection_to_view(self, projection) -> None:
+        self._result_timer.stop()
+        self._plot.clear_plots()
+        current_map = projection.to_detail_map()
+        series_map = current_map.get("series") or {}
+        path1_x = list(series_map.get("path1_x") or [])
+        path1_y = list(series_map.get("path1_y") or [])
+        path2_x = list(series_map.get("path2_x") or [])
+        path2_y = list(series_map.get("path2_y") or [])
+
+        # 通过共享 CableLossResults 生成标准快照 series 键名与结果行，避免手写线缆字段名。
+        panel_keys = list(CABLE_LOSS_PANELS)
+        p1_map = dict(zip(path1_x, path1_y, strict=False))
+        p2_map = dict(zip(path2_x, path2_y, strict=False))
+        points_map: dict[float, dict[str, float]] = {}
+        last_by_path: dict[str, float] = {}
+        for freq in sorted(set(path1_x) | set(path2_x)):
+            v1 = p1_map.get(freq, p2_map.get(freq, 0.0))
+            v2 = p2_map.get(freq, p1_map.get(freq, 0.0))
+            losses_map = {
+                panel_keys[index]: (v1 if index == 0 else (v2 if index == 1 else 0.0))
+                for index in range(len(panel_keys))
+            }
+            points_map[float(freq)] = losses_map
+            last_by_path["path1"] = v1
+            last_by_path["path2"] = v2
+
+        self._results.load(
+            (
+                {"frequency": freq, "cable_losses": losses_map}
+                for freq, losses_map in points_map.items()
+            ),
+            filename=f"未完成测量存档 {projection.stage_task_id}",
+        )
+        snapshot = self._results.flush()
+        self._plot.update_plot_snapshot(lambda: {"series": snapshot.series})
+        self._publish_result(snapshot)
+        self._result = {
+            **self._result,
+            "columns": list(projection.columns),
+            "rows": [list(row) for row in projection.rows],
+            "summary": (
+                f"{projection.progress_text}\n"
+                f"{projection.saved_position_text}\n"
+                f"{projection.next_position_text}\n"
+                f"{projection.path_and_frequency_text}\n"
+                f"{projection.power_point_text}\n"
+                f"{projection.interruption_text}"
+            ),
+            "source": f"未完成测量存档：{projection.stage_task_id}",
+            "metrics": [
+                {
+                    "label": label,
+                    "value": (
+                        f"{last_by_path[key]:.3f} dB"
+                        if key in last_by_path
+                        else "—"
+                    ),
+                }
+                for label, key in zip(
+                    CABLE_LABELS,
+                    ("path1", "path2", "path1", "path2"),
+                    strict=True,
+                )
+            ],
+        }
+        self.resultChanged.emit()
 
     def close(self):
         self._path2.cancel(stop_waiting=True)
@@ -585,10 +941,90 @@ class CalibratedSession(MeasurementSession):
         return None
 
     def clear_results(self):
+        self.clear_resume()
         self._buffer.clear()
         self._plot.clear_plots()
         self.workspace.coordinator.clear_realtime_data()
         self.flush_results()
+
+    def _apply_resume_projection_to_view(self, projection) -> None:
+        self._result_timer.stop()
+        self._buffer.clear()
+        self._plot.clear_plots()
+        current_map = projection.to_detail_map()
+        detail_rows = list(current_map.get("currentRows") or [])
+        columns = [list(pair) for pair in self.result_columns()]
+        labels_units = [f"{label} ({unit})" for _, label, unit in self.result_columns()]
+
+        # 依据表格行直接构建曲线 sweep_data（主功放行与列一致；驱放映射按目标行生成）。
+        sweep_data: dict[str, list[float]] = {}
+        if projection.stage == "amplifier":
+            keys = ["input_power_dut", "output_power_dut", "gain", "efficiency"]
+            col_indices = [2, 3, 4, 5]
+        else:
+            keys = ["input_power_sg", "output_power_driver", "gain"]
+            col_indices = [2, 3, 4]
+        for key, idx in zip(keys, col_indices, strict=True):
+            vals = []
+            for row in detail_rows:
+                try:
+                    vals.append(float(row[idx]))
+                except (ValueError, TypeError, IndexError):
+                    continue
+            sweep_data[key] = vals
+
+        record = {
+            "frequency": projection.next_start.frequency_ghz if projection.next_start else 0.0,
+            "sweep_data": sweep_data,
+        }
+        self._plot.update_plot(record)
+
+        all_rows = [list(row) for row in projection.rows]
+        if projection.stage == "driver_mapping":
+            target_rows = [row for row in all_rows if len(row) > 1 and str(row[1]).startswith("目标")]
+            shown_rows = [
+                [row[2], row[3], row[4]] for row in target_rows
+            ] or [list(r) for r in projection.current_frequency_rows]
+        else:
+            shown_rows = [list(row) for row in detail_rows] or all_rows
+
+        metrics = []
+        last_row = detail_rows[-1] if detail_rows else None
+        for idx, (key, label, unit) in enumerate(self.result_columns()):
+            if projection.stage == "amplifier":
+                col_pos = (2, 3, 4, 5, 6)[idx]
+                val_text = last_row[col_pos] if last_row is not None and col_pos < len(last_row) else "—"
+            else:
+                col_pos = (2, 3, 4)[idx] if idx < 3 else None
+                val_text = last_row[col_pos] if last_row is not None and col_pos is not None and col_pos < len(last_row) else "—"
+            if key == "efficiency" and last_row is not None:
+                val_text = last_row[5] if len(last_row) > 5 else val_text
+            metrics.append({"label": label, "value": str(val_text), "unit": unit})
+
+        freqs = sorted({
+            float(row[0]) for row in all_rows if row and _is_float_text(row[0])
+        })
+        current_freq = record["frequency"] if record["frequency"] else (freqs[-1] if freqs else 0.0)
+        self._result = {
+            "frequencies": freqs,
+            "current": current_freq,
+            "active": False,
+            "metrics": metrics,
+            "overview": [],
+            "summary": f"{projection.progress_text}\n{projection.saved_position_text}\n{projection.next_position_text}\n{projection.interruption_text}",
+            "source": f"未完成测量存档：{projection.stage_task_id}（{projection.calibration_summary}）",
+            "columns": labels_units,
+            "rows": shown_rows if projection.stage == "driver_mapping" else [list(r) for r in projection.rows],
+            "browsing": False,
+        }
+        # 在 result 字典中同时附带完整恢复行，供逐项核对已保存的测量数据。
+        self._result["resumeRows"] = all_rows
+        self._result["resumeCurrentRows"] = [list(r) for r in detail_rows]
+        self.workspace.rail.set_summary(
+            self.kind.value,
+            f"续测存档 {projection.summary.progress.committed_valid_points}/{projection.summary.progress.planned_points_total} 点",
+        )
+        self.resultChanged.emit()
 
     def close(self):
         self._result_timer.stop()
@@ -701,7 +1137,8 @@ class CalibratedSession(MeasurementSession):
         self.loadToolTipChanged.emit()
 
     def load_tooltip_text(self):
-        return self._calibration_adapter.load_tooltip_text()
+        base = self._calibration_adapter.load_tooltip_text()
+        return f"{base}\n也可选择「未完成测量」分类（只读查看，不作为校准输入）"
 
     def reset(self):
         self._calibration = CalibrationSelection()
@@ -737,7 +1174,10 @@ class DriverMappingSession(CalibratedSession):
             self._error_callback("驱动映射结果包含无效功率点，已跳过无效数据")
 
     def load(self):
+        if self._route_load_if_unfinished():
+            return False
         self.workspace.choose_result("driver_cable_loss")
+        return None
 
     def result_columns(self):
         return (("input_power_sg", "输入功率", "dBm"),
@@ -799,10 +1239,13 @@ class AmplifierSession(CalibratedSession):
         return "amplifier_test" if self.requires_driver_mapping() else "amplifier_test_no_driver"
 
     def load(self):
+        if self._route_load_if_unfinished():
+            return False
         if self.requires_driver_mapping():
             self.workspace.open_calibration_choices()
         else:
             self.workspace.choose_result("amplifier_cable_loss")
+        return None
 
     def _apply_archived_bands(self, result):
         """正式结果按频点整体替换目标带来源（本次载入，不与实时点混用）。"""

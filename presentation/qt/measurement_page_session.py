@@ -257,6 +257,7 @@ class MeasurementPageSession:
         self._path2_prompts = 0
         self._launch_events: list[tuple[Any, tuple[Any, ...]]] | None = None
         self._launch_error_feedback: tuple[Any, ...] = ()
+        self._resume_stage_task_id: str | None = None
 
     # ---- 只读事实 ----
 
@@ -601,12 +602,49 @@ class MeasurementPageSession:
         self._path2_pending = False
         return True
 
+    # ---- 未完成阶段任务加载投影（不替代 controller 运行状态机） -------------
+
+    @property
+    def resume_stage_task_id(self) -> str | None:
+        """当前页面已加载的未完成阶段任务标识；未加载时为 ``None``。"""
+        return self._resume_stage_task_id
+
+    @property
+    def resume_loaded(self) -> bool:
+        return self._resume_stage_task_id is not None and not self._closed
+
+    @property
+    def start_text(self) -> str:
+        """主按钮文案：加载未完成阶段任务后显示「继续测量」，否则「开始测试」。"""
+        from .measurement_controls import start_button_text
+
+        return start_button_text(self.resume_loaded)
+
+    def attach_resume_task(self, stage_task_id: str) -> bool:
+        """绑定已只读加载的 ``stage_task_id``；不启动测量、不触碰 controller。
+
+        活动测量中拒绝覆盖；空闲时绑定并清除旧的启动待确认状态。
+        """
+        if self._closed or self._is_active:
+            return False
+        if not isinstance(stage_task_id, str) or not stage_task_id.strip():
+            raise ValueError("stage_task_id 必须是非空字符串")
+        self._resume_stage_task_id = stage_task_id.strip()
+        self._clear_confirmation()
+        self._submitting = False
+        return True
+
+    def clear_resume_task(self) -> None:
+        """清除页面未完成加载标记（恢复正常「开始测试」文案）。"""
+        self._resume_stage_task_id = None
+
     def close(self) -> None:
         """页面关闭：清掉弹窗流程并固定为 ``CLOSED`` 相位；关闭不可逆。"""
         self._closed = True
         self._clear_confirmation()
         self._submitting = False
         self._path2_pending = False
+        self._resume_stage_task_id = None
 
 
 def control_state(

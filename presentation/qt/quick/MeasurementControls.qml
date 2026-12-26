@@ -12,7 +12,25 @@ ColumnLayout {
     required property var adapter
     required property var theme
     property string loadToolTip: ""
+    // 默认关闭的分类展开属性（支持独立 QML 组件测试直接开启）。
+    property bool expandLoadCategories: false
+    property bool showResumeCategory: false
+    readonly property var resumeSession: root.adapter && root.adapter.resumeSession
+        ? root.adapter.resumeSession : null
+    readonly property bool unfinishedOpen: root.showResumeCategory || root.expandLoadCategories
     spacing: 8
+
+    // 启动只读提示：发现未完成存档时提示可查看，不自动加载或续测。
+    UnfinishedMeasurements {
+        id: startupBannerPanel
+        Layout.fillWidth: true
+        visible: root.resumeSession !== null && root.resumeSession.startupPromptVisible && !root.showResumeCategory
+        resume: root.resumeSession
+        theme: root.theme
+        listSectionVisible: false
+        startupBannerVisible: true
+        onRequestStartupArchiveOpened: root.showResumeCategory = true
+    }
 
     Label {
         Layout.fillWidth: true
@@ -69,5 +87,35 @@ ColumnLayout {
             square: true
             onClicked: root.adapter.request("diagram")
         }
+    }
+
+    // 「加载数据」分类入口行：校准输入、完整结果与「未完成测量」三类互斥分开。
+    MeasurementButton {
+        objectName: "loadCategorySelectorButton"
+        theme: root.theme
+        Layout.fillWidth: true
+        text: root.unfinishedOpen ? qsTr("收起未完成测量分类") : qsTr("加载数据分类：校准 / 完整 / 未完成测量")
+        enabled: root.resumeSession !== null
+        onClicked: {
+            if (root.showResumeCategory) {
+                root.showResumeCategory = false;
+                root.expandLoadCategories = false;
+            } else {
+                root.expandLoadCategories = true;
+                root.showResumeCategory = true;
+            }
+            if (root.showResumeCategory && root.resumeSession !== null)
+                root.resumeSession.refresh();
+        }
+    }
+
+    UnfinishedMeasurements {
+        id: fullResumePanel
+        Layout.fillWidth: true
+        visible: root.unfinishedOpen && root.resumeSession !== null
+        resume: root.resumeSession
+        theme: root.theme
+        listSectionVisible: true
+        startupBannerVisible: true
     }
 }

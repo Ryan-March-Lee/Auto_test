@@ -25,6 +25,20 @@ class MeasurementAction(str, Enum):
 
     START = "start"
     STOP = "stop"
+    RESTART = "restart"
+
+
+#: 开始按钮默认文案与加载未完成阶段任务后的续测文案。
+START_BUTTON_TEXT = "开始测试"
+CONTINUE_BUTTON_TEXT = "继续测量"
+RESTART_BUTTON_TEXT = "重新开始"
+
+
+def start_button_text(resume_loaded: bool = False) -> str:
+    """主操作按钮文案：未加载未完成任务为「开始测试」，加载后为「继续测量」。"""
+    if not isinstance(resume_loaded, bool):
+        raise TypeError("resume_loaded 必须是 bool")
+    return CONTINUE_BUTTON_TEXT if resume_loaded else START_BUTTON_TEXT
 
 
 @runtime_checkable
@@ -149,16 +163,25 @@ class MeasurementControlPresenter:
     def supported_actions(self) -> frozenset[MeasurementAction]:
         return self._actions
 
-    def availability(self, state: Any) -> MeasurementControlAvailability:
+    def availability(
+        self, state: Any, *, resume_loaded: bool = False
+    ) -> MeasurementControlAvailability:
         """计算某个 controller 状态下本页面各动作的可用性，不写控件。"""
+        if not isinstance(resume_loaded, bool):
+            raise TypeError("resume_loaded 必须是 bool")
         kind, _status, active = _state_snapshot(state)
         if kind is not self._kind or not active:
-            return self._availability({MeasurementAction.START})
+            enabled = {MeasurementAction.START}
+            if resume_loaded:
+                enabled.add(MeasurementAction.RESTART)
+            return self._availability(enabled)
         return self._availability({MeasurementAction.STOP})
 
-    def apply(self, state: Any) -> MeasurementControlAvailability:
+    def apply(
+        self, state: Any, *, resume_loaded: bool = False
+    ) -> MeasurementControlAvailability:
         """按 controller 状态更新已登记按钮，并返回本次可用性。"""
-        availability = self.availability(state)
+        availability = self.availability(state, resume_loaded=resume_loaded)
         self._write(availability)
         return availability
 
@@ -182,10 +205,14 @@ class MeasurementControlPresenter:
 
 
 __all__ = [
+    "CONTINUE_BUTTON_TEXT",
     "EnableSink",
     "MeasurementAction",
     "MeasurementControlAvailability",
     "MeasurementControlPresenter",
+    "RESTART_BUTTON_TEXT",
+    "START_BUTTON_TEXT",
     "set_auxiliary_inputs_enabled",
+    "start_button_text",
     "state_is_active",
 ]

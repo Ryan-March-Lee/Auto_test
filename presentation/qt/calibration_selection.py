@@ -27,7 +27,14 @@ from typing import Any
 
 from application.dto.measurement_requests import StageResultDigest
 
-from .load_target_model import LoadTarget, load_tooltip, selection_source_text
+from .load_target_model import (
+    LOAD_CATEGORY_CALIBRATION,
+    LoadTarget,
+    build_load_categories,
+    load_tooltip,
+    selection_source_text,
+    unfinished_load_target,
+)
 from .measurement_console_model import (
     CheckState,
     ConsoleCheck,
@@ -175,15 +182,26 @@ class CalibrationSelection:
     # ---- 页面规则 ----
 
     def load_targets(
-        self, *, requires_driver_mapping: bool
+        self,
+        *,
+        requires_driver_mapping: bool,
+        include_unfinished: bool = False,
+        unfinished_source: str | None = None,
     ) -> tuple[LoadTarget, ...]:
-        """当前驱动模式下“加载数据”列出的来源与已选文案。"""
+        """当前驱动模式下“加载数据”列出的来源与已选文案。
+
+        ``CalibrationSelection`` 只保存校准输入事实；默认 ``include_unfinished=False``
+        保持原有校准来源列表。显式传入 ``include_unfinished=True`` 时仅在末尾附加独立的
+        「未完成测量」分类入口（``category='unfinished'``，不在 ``CALIBRATION_KEYS`` 内），
+        它不会成为 ``select``/``record``/``launch_inputs`` 的校准输入。
+        """
         mode = _require_mode(requires_driver_mapping)
         targets = [
             LoadTarget(
                 CABLE_LOSS_KEY,
                 CALIBRATION_LOAD_LABELS[CABLE_LOSS_KEY],
                 selection_source_text(self.cable_loss),
+                LOAD_CATEGORY_CALIBRATION,
             )
         ]
         if mode:
@@ -192,14 +210,48 @@ class CalibrationSelection:
                     DRIVER_MAPPING_KEY,
                     CALIBRATION_LOAD_LABELS[DRIVER_MAPPING_KEY],
                     selection_source_text(self.driver_mapping),
+                    LOAD_CATEGORY_CALIBRATION,
                 )
             )
+        if include_unfinished:
+            targets.append(unfinished_load_target(unfinished_source))
         return tuple(targets)
 
-    def load_tooltip(self, *, requires_driver_mapping: bool) -> str:
+    def load_categories(
+        self,
+        *,
+        requires_driver_mapping: bool,
+        unfinished_source: str | None = None,
+    ):
+        """「加载数据」入口的三类互斥分类（校准输入 / 完整结果 / 未完成测量）。
+
+        校准输入分类只含正式校准来源；未完成阶段任务只通过独立的
+        ``unfinished_measurements`` 入口进入「未完成测量」分类，绝不混入校准候选。
+        """
+        return build_load_categories(
+            calibration_targets=self.load_targets(
+                requires_driver_mapping=requires_driver_mapping
+            ),
+            formal_result_targets=self.load_targets(
+                requires_driver_mapping=requires_driver_mapping
+            ),
+            unfinished_target=unfinished_load_target(unfinished_source),
+        )
+
+    def load_tooltip(
+        self,
+        *,
+        requires_driver_mapping: bool,
+        include_unfinished: bool = False,
+        unfinished_source: str | None = None,
+    ) -> str:
         """“加载数据”按钮 tooltip；口径与 :meth:`load_targets` 相同。"""
         return load_tooltip(
-            self.load_targets(requires_driver_mapping=requires_driver_mapping)
+            self.load_targets(
+                requires_driver_mapping=requires_driver_mapping,
+                include_unfinished=include_unfinished,
+                unfinished_source=unfinished_source,
+            )
         )
 
     def missing_inputs(self, *, requires_driver_mapping: bool) -> tuple[str, ...]:

@@ -22,10 +22,13 @@ from application.dto import (
     MeasurementStatus,
     generate_measurement_id,
 )
-from application.errors import ConfigurationError
+from application.errors import ConfigurationError, MeasurementError
 from application.measurements.cleanup import attach_secondary_error, cleanup_facts
 from application.measurements.driver_target_grid import require_driver_target_grid
-from application.measurements.amplifier_service import AmplifierMeasurementService
+from application.measurements.amplifier_service import (
+    AmplifierMeasurementService,
+    AmplifierProtectionError,
+)
 from application.measurements.timing import (
     DEFAULT_AMPLIFIER_SETTLE_DELAY_S,
     settle_delay_from_config,
@@ -68,6 +71,13 @@ _UNSAFE_FILENAME = re.compile(r"[^A-Za-z0-9._-]+")
 AMPLIFIER_SPLIT_SCHEMA_VERSION = 1
 
 
+def _is_protection_service_payload(payload: Any) -> bool:
+    return isinstance(payload, Mapping) and (
+        payload.get("protection_triggered") is True
+        or payload.get("status") == "protection_aborted"
+    )
+
+
 class AmplifierCalibrationError(ConfigurationError):
     """主功放校准输入（线损 / 驱动映射）结构无效。"""
 
@@ -89,6 +99,12 @@ class AmplifierMeasurementUseCase:
         request: AmplifierMeasurementRequest,
         *,
         sleep_fn: Callable[[float], None] | None = None,
+        checkpoint: Any | None = None,
+        stage_task_id: str | None = None,
+        resume_store: Any | None = None,
+        grid: Any | None = None,
+        resume_safety_check_passed: bool = True,
+        resume_explicit_continue: bool = True,
     ) -> None:
         self.request = request
         if request.measurement_port is None:
@@ -166,6 +182,12 @@ class AmplifierMeasurementUseCase:
             owns_measurement_port=self.owns_measurement_port,
             configuration_snapshot=request.configuration_snapshot,
             cleanup_events=request.cleanup_events,
+            checkpoint=checkpoint,
+            stage_task_id=stage_task_id,
+            resume_store=resume_store,
+            grid=grid,
+            resume_safety_check_passed=resume_safety_check_passed,
+            resume_explicit_continue=resume_explicit_continue,
         )
         self.measurement_results: dict[str, Any] = {}
         self.last_result: MeasurementResult | None = None
@@ -202,6 +224,18 @@ class AmplifierMeasurementUseCase:
         try:
             self._begin_stage()
             payload = self._service.run()
+            if _is_protection_service_payload(payload):
+                raise AmplifierProtectionError(
+                    "主功放扫描触发 DUT 输入功率保护，拒绝发布正式结果或完成记账",
+                    reason_code=str(
+                        payload.get("reason_code") or "dut_input_power_protection"
+                    ),
+                    protection_result=payload,
+                )
+            if self._service.resume_enabled and not self._service.is_formal_result_complete():
+                raise MeasurementError(
+                    "主功放冻结频点尚未被有效闭合轮覆盖，拒绝发布正式结果或完成记账"
+                )
             result = AmplifierMeasurementResult.from_service_payload(
                 payload,
                 run_id=self.run_id,
@@ -528,6 +562,7 @@ class AmplifierMeasurementUseCase:
         提交后尽力生成同目录 CSV 与报告，失败只记录日志，正式结果、阶段和运行状态
         都不受影响。
         """
+        self._require_publishable_result(result)
         if self.stage_result_repository is not None:
             return self._save_stage_result(result)
         reference = self._record_complete(result)
@@ -539,8 +574,18 @@ class AmplifierMeasurementUseCase:
         archive_path = Path(self.run_directory) / reference.path
         return result.with_saved_result(archive_path=str(archive_path))
 
+    def _require_publishable_result(self, result: MeasurementResult) -> None:
+        """防御性发布守卫：保护/非完整结果绝不进入正式保存、完成记账或归档。"""
+        if self._service.resume_enabled and not self._service.is_formal_result_complete():
+            raise MeasurementError(
+                "主功放续测存档未满足正式完成判据，禁止保存正式结果"
+            )
+        if result.status is not MeasurementStatus.COMPLETED:
+            raise MeasurementError("非完整/已取消的主功放结果禁止走正式保存路径")
+
     def _save_stage_result(self, result: MeasurementResult) -> MeasurementResult:
         """把主功放正式结果写入阶段目录，并尽力生成同目录交付产物。"""
+        self._require_publishable_result(result)
         if result.measurement_id is None:
             result = replace(result, measurement_id=generate_measurement_id())
         payload = result.to_dict()

@@ -584,3 +584,97 @@ class SweepRecoveryTests(unittest.TestCase):
         self.assertEqual(instrument.actions.count("rf_on"), 1)
         self.assertEqual(instrument.actions.count("power_off"), 2)
         self.assertIn(("drain", False), instrument.actions)
+
+class S24AmplifierRecoveryRoundIndependenceTests(unittest.TestCase):
+    """S2.4：主功放通信重试整频点新建扫描轮次（电源与频谱仪恢复路径）。"""
+
+    def test_service_retry_after_spectrum_fault_uses_fresh_scan_round(self):
+        import tempfile
+        from types import MethodType
+
+        from application.dto.amplifier_inputs import AmplifierMeasurementInputs
+        from application.errors import SpectrumAnalyzerCommunicationError
+        from domain.measurement.values import Frequency, PowerDbm, Decibels
+        from domain.resume.models import ScanRoundStatus, build_stage_task_id
+        from tests.test_resume_amplifier import (
+            RUN_ID,
+            _Instrument,
+            _loss_for,
+            _make_store,
+            _planned_grid,
+            _service,
+        )
+        from application.dto import PowerPlan, PowerScanSchedule, PowerSweep, DrainChannel, SupplyChannel, ChannelSetting
+        from dataclasses import replace
+
+        base = _make_amp_inputs_single()
+        sid = build_stage_task_id(RUN_ID, "amplifier")
+        with tempfile.TemporaryDirectory() as tmp:
+            grid = _planned_grid(sid, base)
+            store, sid = _make_store(tmp, grid)
+            instrument = _Instrument()
+            recover_log = []
+
+            def confirm_rf_off(self):
+                recover_log.append("confirm_rf_off")
+
+            def recover_spectrum_analyzer(self, *, check_cancelled):
+                check_cancelled()
+                recover_log.append("recover_spectrum")
+
+            def verify_active_bias(self, *, check_cancelled):
+                check_cancelled()
+                recover_log.append("verify_bias")
+
+            def recover_power_supply(self, supply_id, *, report=None, check_cancelled=None, verify_bias=True):
+                recover_log.append(f"recover_power:{supply_id}")
+
+            instrument.confirm_rf_off = MethodType(confirm_rf_off, instrument)
+            instrument.recover_spectrum_analyzer = MethodType(recover_spectrum_analyzer, instrument)
+            instrument.verify_active_bias = MethodType(verify_active_bias, instrument)
+            instrument.recover_power_supply = MethodType(recover_power_supply, instrument)
+
+            real_measure = instrument.measure_power_with_average
+            failed_once = [False]
+
+            def measure():
+                if not failed_once[0] and len(instrument.measured_points) == 1:
+                    failed_once[0] = True
+                    raise SpectrumAnalyzerCommunicationError("模拟频谱仪断线")
+                return real_measure()
+
+            instrument.measure_power_with_average = measure
+            service = _service(base, instrument, store, sid, grid)
+            service.recovery.spectrum_recovery = instrument
+            service.recovery.power_recovery = instrument
+            payload = service.run()
+            self.assertEqual(len(payload["results"]), 1)
+            self.assertTrue(recover_log, "频谱仪恢复端口必须被调用")
+            detail = store.load_task(sid)
+            rounds = sorted(detail.rounds, key=lambda item: item.scan_round)
+            self.assertEqual(len(rounds), 2, "频谱仪通信恢复重扫必须新建独立 ScanRound")
+            self.assertEqual(rounds[0].status, ScanRoundStatus.INTERRUPTED)
+            self.assertEqual(rounds[1].status, ScanRoundStatus.COMPLETED)
+            first_round_powers = sorted(
+                p.point.power_dbm for p in detail.points if p.point.scan_round == rounds[0].scan_round
+            )
+            second_round_powers = sorted(
+                p.point.power_dbm for p in detail.points if p.point.scan_round == rounds[1].scan_round
+            )
+            self.assertEqual(first_round_powers, [-20.0])
+            self.assertEqual(second_round_powers, [-20.0, -15.0, -10.0])
+            self.assertEqual(store.read_progress(sid).committed_valid_points, 3)
+
+
+def _make_amp_inputs_single():
+    from tests.contract_doubles import amplifier_inputs
+
+    return amplifier_inputs(
+        frequency_ghz=1.0,
+        start_power_dbm=-20.0,
+        stop_power_dbm=-10.0,
+        step_db=5.0,
+        supplies=(("PS1", "CH1"), ("PS2", "CH2")),
+        drain=("PS2", "CH2"),
+        attenuator_db=0.0,
+    )

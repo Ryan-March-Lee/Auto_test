@@ -74,10 +74,12 @@ from domain.resume.models import (
     StageTaskIdentity,
     TASK_SCOPED_TABLES,
     TaskDeliveryStatus,
+    amplifier_point_body_values_valid,
     evaluate_delivery_transition,
     evaluate_measurement_completion,
     driver_mapping_frequency_round_has_distinct_raw_support,
     parse_stage_task_id,
+    select_amplifier_formal_rounds,
     select_driver_mapping_formal_rounds,
     select_formal_result_round,
     validate_run_id_for_resume,
@@ -1029,6 +1031,7 @@ class SqliteResumeStore(ResumeStorePort):
         if not isinstance(scan_round, ScanRound):
             raise TypeError("scan_round 必须是 ScanRound")
         parse_stage_task_id(stage_task_id)
+        is_amplifier = parse_stage_task_id(stage_task_id)[1] == STAGE_AMPLIFIER
         if point.point.stage_task_id != stage_task_id:
             raise ResumeStoreError("点不属于目标阶段任务", stage_task_id=stage_task_id)
         if markers.stage_task_id != stage_task_id:
@@ -1050,6 +1053,24 @@ class SqliteResumeStore(ResumeStorePort):
                 raise ResumeStoreError(
                     "点身份 measurement_type 与阶段任务不一致",
                     stage_task_id=stage_task_id,
+                )
+            protection = (
+                self._read_protection(connection, stage_task_id)
+                if is_amplifier
+                else None
+            )
+            if protection is not None and protection.blocks_resume:
+                raise ResumeStoreError(
+                    "保护未由操作者清除，禁止提交主功放测量点",
+                    stage_task_id=stage_task_id,
+                    operation="commit_point",
+                    reason_code="protection_active",
+                )
+            if is_amplifier and scan_round.status is not ScanRoundStatus.IN_PROGRESS and scan_round.status is not ScanRoundStatus.COMPLETED:
+                raise ResumeStoreError(
+                    "主功放点只能提交到进行中或正常闭合轮次",
+                    stage_task_id=stage_task_id,
+                    operation="commit_point",
                 )
             grid = self._grid_from_stage_row(task)
             if not grid.contains_point(point.point):
@@ -1115,8 +1136,24 @@ class SqliteResumeStore(ResumeStorePort):
                     stage_task_id=stage_task_id,
                     operation="commit_point",
                 )
-            self._upsert_scan_round(connection, scan_round)
-            write_result = self._write_point_row(connection, point)
+            skip_closed_duplicate = False
+            if (
+                is_amplifier
+                and closed_round is not None
+                and closed_round["status"] != ScanRoundStatus.IN_PROGRESS.value
+            ):
+                if not self._point_is_counted_duplicate(connection, point):
+                    raise ResumeStoreError(
+                        "已结束扫描轮次只读可查看，不允许写入点事实",
+                        stage_task_id=stage_task_id,
+                        operation="commit_point",
+                    )
+                skip_closed_duplicate = True
+            if skip_closed_duplicate:
+                write_result = "duplicate"
+            else:
+                self._upsert_scan_round(connection, scan_round)
+                write_result = self._write_point_row(connection, point)
             if int(progress_row["scan_round"]) == scan_round.scan_round:
                 count = int(progress_row["committed_valid_points"])
             else:
@@ -1129,7 +1166,8 @@ class SqliteResumeStore(ResumeStorePort):
                     stage_task_id=stage_task_id,
                     operation="commit_point",
                 )
-            self._upsert_markers(connection, markers)
+            if not skip_closed_duplicate:
+                self._upsert_markers(connection, markers)
             if write_result != "duplicate" and point.is_valid_measured_point:
                 # raw 也可成为最后成功位置；计数仍只增加 target 有效点。
                 last_point = point.point
@@ -1137,6 +1175,10 @@ class SqliteResumeStore(ResumeStorePort):
                 last_point = self._point_from_progress(task, progress_row)
             else:
                 last_point = None
+            if is_amplifier:
+                count, valid_frequencies = self._amplifier_union_progress(
+                    connection, task, stage_task_id=stage_task_id, grid=grid
+                )
             self._write_progress(
                 connection,
                 stage_task_id=stage_task_id,
@@ -1146,6 +1188,26 @@ class SqliteResumeStore(ResumeStorePort):
                 last_point=last_point,
                 updated_at=self._clock(),
             )
+            if is_amplifier:
+                progress = self._read_progress(
+                    connection,
+                    stage_task_id,
+                    task,
+                    _union_progress=(count, valid_frequencies),
+                )
+                last_committed = progress.last_committed or RecoveryPosition(
+                    stage_task_id=stage_task_id,
+                    scan_round=scan_round.scan_round,
+                    point=None,
+                    valid_points=progress.committed_valid_points,
+                )
+                return PointCommitResult(
+                    stage_task_id=stage_task_id,
+                    accepted=write_result != "duplicate",
+                    idempotent_duplicate=write_result == "duplicate",
+                    last_committed=last_committed,
+                    progress=progress,
+                )
             valid_frequencies = self._valid_frequencies_for_round(
                 connection,
                 task,
@@ -1364,6 +1426,259 @@ class SqliteResumeStore(ResumeStorePort):
             ),
         )
 
+    @staticmethod
+    def _point_is_counted_duplicate(
+        connection: sqlite3.Connection, point: CommittedPoint
+    ) -> bool:
+        identity = point.point
+        row = connection.execute(
+            """
+            SELECT valid, complete FROM points
+            WHERE stage_task_id = ? AND scan_round = ? AND frequency_ghz = ?
+              AND path_key = ? AND target_key = ? AND power_key = ?
+              AND point_kind = ? AND source_key = ?
+            """,
+            (
+                identity.stage_task_id,
+                identity.scan_round,
+                identity.frequency_ghz,
+                identity.path or "",
+                _number_key(identity.target_input_dbm),
+                _number_key(identity.power_dbm),
+                identity.kind,
+                _number_key(identity.source_power_dbm),
+            ),
+        ).fetchone()
+        return row is not None and bool(row["valid"]) and bool(row["complete"])
+
+    def _markers_by_round(
+        self, connection: sqlite3.Connection, stage_task_id: str
+    ) -> dict[int, CompletionMarkers]:
+        rows = connection.execute(
+            "SELECT * FROM completion_markers WHERE stage_task_id = ?",
+            (stage_task_id,),
+        ).fetchall()
+        return {
+            int(row["scan_round"]): self._markers_from_row(
+                stage_task_id, int(row["scan_round"]), row
+            )
+            for row in rows
+        }
+
+    @staticmethod
+    def _persisted_amplifier_points(
+        connection: sqlite3.Connection, stage_task_id: str
+    ) -> tuple[CommittedPoint, ...] | None:
+        """从库内点行独立重建主功放已提交点；损坏或非对象正文立即拒判。"""
+        rows = connection.execute(
+            """
+            SELECT * FROM points
+            WHERE stage_task_id = ? AND valid = 1 AND complete = 1
+            ORDER BY scan_round, frequency_ghz, power_key, point_kind
+            """,
+            (stage_task_id,),
+        ).fetchall()
+        points: list[CommittedPoint] = []
+        for row in rows:
+            if not _stored_values_have_measured_value(row["values_json"]):
+                return None
+            try:
+                values = _json_value(row["values_json"])
+                if not isinstance(values, dict):
+                    return None
+                identity = LogicalPointIdentity(
+                    stage_task_id=stage_task_id,
+                    measurement_type=str(row["measurement_type"]),
+                    scan_round=int(row["scan_round"]),
+                    frequency_ghz=_coerce_float(row["frequency_ghz"], "frequency_ghz"),
+                    path=row["path"],
+                    target_input_dbm=(
+                        None
+                        if row["target_input_dbm"] is None
+                        else _coerce_float(row["target_input_dbm"], "target_input_dbm")
+                    ),
+                    power_dbm=(
+                        None
+                        if row["power_dbm"] is None
+                        else _coerce_float(row["power_dbm"], "power_dbm")
+                    ),
+                    kind=str(row["point_kind"]),
+                    source_power_dbm=(
+                        None
+                        if row["source_power_dbm"] is None
+                        else _coerce_float(row["source_power_dbm"], "source_power_dbm")
+                    ),
+                )
+                points.append(
+                    CommittedPoint(
+                        point=identity, values=values, valid=True, complete=True
+                    )
+                )
+            except (
+                ResumeContractError,
+                ResumeStoreError,
+                KeyError,
+                TypeError,
+                ValueError,
+                OverflowError,
+            ):
+                return None
+        return tuple(points)
+
+    def _amplifier_union_progress(
+        self,
+        connection: sqlite3.Connection,
+        task_row: Any,
+        *,
+        stage_task_id: str,
+        grid: PlannedMeasurementGrid,
+    ) -> tuple[int, tuple[float, ...]]:
+        """轻量派生主功放进度并集与已闭合进度频点（与领域视图规则一致）。
+
+        计数仅依赖点行坐标/标志与既有进度快照（同事务已保证单调不减），
+        不逐点反序列化历史所有轮次的 ``values_json``；严格 canonical 正文与
+        早停公式复核由 ``_persisted_measurement_complete`` / 正式选轮把关。
+        """
+        rounds = self._read_rounds(connection, stage_task_id)
+        markers_by_round = self._markers_by_round(connection, stage_task_id)
+        rows = connection.execute(
+            """
+            SELECT DISTINCT scan_round, frequency_ghz
+            FROM points
+            WHERE stage_task_id = ? AND point_kind = ? AND valid = 1 AND complete = 1
+            """,
+            (stage_task_id, POINT_KIND_TARGET),
+        ).fetchall()
+        freq_lookup = {round(float(f), 9): float(f) for f in grid.frequencies}
+        power_lookup = {round(float(p), 9): float(p) for p in grid.power_points_dbm}
+        max_round_by_freq: dict[float, int] = {}
+        for r in rows:
+            raw_freq = float(r["frequency_ghz"])
+            freq_val = freq_lookup.get(round(raw_freq, 9))
+            if freq_val is None:
+                freq_val = next(
+                    (f for f in grid.frequencies if abs(float(f) - raw_freq) <= 1e-9),
+                    None,
+                )
+            if freq_val is None:
+                continue
+            rn = int(r["scan_round"])
+            if rn > max_round_by_freq.get(freq_val, 0):
+                max_round_by_freq[freq_val] = rn
+
+        round_map = {item.scan_round: item for item in rounds}
+        latest_by_freq: dict[float, ScanRound] = {}
+        for freq_val, max_rn in max_round_by_freq.items():
+            rnd = round_map.get(max_rn)
+            if rnd is not None:
+                latest_by_freq[freq_val] = rnd
+
+        candidate_rounds = sorted({rnd.scan_round for rnd in latest_by_freq.values()})
+        valid_powers: dict[int, dict[float, set[float]]] = {}
+        candidate_bodies: dict[int, dict[float, dict[float, dict[str, Any]]]] = {}
+        if candidate_rounds:
+            placeholders = ",".join("?" for _ in candidate_rounds)
+            measured_rows = connection.execute(
+                f"""
+                SELECT scan_round, frequency_ghz, power_dbm, values_json
+                FROM points
+                WHERE stage_task_id = ? AND point_kind = ? AND valid = 1 AND complete = 1
+                  AND scan_round IN ({placeholders})
+                """,
+                (stage_task_id, POINT_KIND_TARGET, *candidate_rounds),
+            ).fetchall()
+            for item in measured_rows:
+                raw_body = item["values_json"]
+                if not isinstance(raw_body, str) or raw_body in ("", "{}"):
+                    continue
+                try:
+                    parsed = json.loads(raw_body)
+                except (TypeError, ValueError):
+                    continue
+                if (
+                    not isinstance(parsed, dict)
+                    or not parsed
+                    or not any(value is not None for value in parsed.values())
+                ):
+                    continue
+                raw_power = float(item["power_dbm"])
+                matched_power = power_lookup.get(round(raw_power, 9))
+                if matched_power is None:
+                    matched_power = next(
+                        (p for p in grid.power_points_dbm if abs(p - raw_power) <= 1e-9),
+                        None,
+                    )
+                if matched_power is None:
+                    continue
+                raw_freq = float(item["frequency_ghz"])
+                matched_freq = freq_lookup.get(round(raw_freq, 9))
+                if matched_freq is None:
+                    matched_freq = next(
+                        (f for f in grid.frequencies if abs(float(f) - raw_freq) <= 1e-9),
+                        None,
+                    )
+                if matched_freq is None:
+                    continue
+                rnd_num = int(item["scan_round"])
+                freq_val = float(matched_freq)
+                valid_powers.setdefault(rnd_num, {}).setdefault(freq_val, set()).add(matched_power)
+                candidate_bodies.setdefault(rnd_num, {}).setdefault(freq_val, {})[
+                    matched_power
+                ] = parsed
+
+        count = 0
+        closed_freqs: list[float] = []
+        powers_order = tuple(float(p) for p in grid.power_points_dbm)
+        total = len(powers_order)
+        for freq in grid.frequencies:
+            freq_val = float(freq)
+            rnd = latest_by_freq.get(freq_val)
+            if rnd is None or rnd.status is ScanRoundStatus.PROTECTION_ABORTED:
+                continue
+            bucket = valid_powers.get(rnd.scan_round, {}).get(freq_val, set())
+            if not bucket:
+                continue
+            ordered = [p for p in powers_order if p in bucket]
+            if rnd.status in (ScanRoundStatus.IN_PROGRESS, ScanRoundStatus.INTERRUPTED):
+                count += len(ordered)
+                continue
+            if not (rnd.is_valid_completed and not rnd.protection_triggered):
+                continue
+            count += len(ordered)
+            marker = markers_by_round.get(rnd.scan_round)
+            if marker is None or not marker.is_frequency_completed(freq_val):
+                continue
+            bodies = candidate_bodies.get(rnd.scan_round, {}).get(freq_val, {})
+            if self._bodies_closure_valid(bodies, ordered, powers_order):
+                closed_freqs.append(freq_val)
+        return count, tuple(closed_freqs)
+
+    @staticmethod
+    def _bodies_closure_valid(
+        bodies: dict[float, dict[str, Any]],
+        ordered: list[float],
+        powers_order: tuple[float, ...],
+    ) -> bool:
+        """与领域 ``amplifier_point_body_values_valid`` 同源的正文闭合复核（含重建附带字段）。"""
+        gains: list[float] = []
+        for power in ordered:
+            body = bodies.get(power)
+            if body is None or not amplifier_point_body_values_valid(power, body):
+                return False
+            gains.append(float(body["gain_db"]))
+        total = len(powers_order)
+        if len(ordered) == total:
+            return True
+        if total < 3 or len(ordered) <= 3 or ordered != list(powers_order[: len(ordered)]):
+            return False
+        compression_db = bodies[ordered[-1]].get("compression_db")
+        if isinstance(compression_db, bool) or not isinstance(compression_db, (int, float)):
+            return False
+        if not math.isfinite(float(compression_db)) or float(compression_db) <= 0:
+            return False
+        baseline = sum(gains[:3]) / 3.0
+        return (baseline - gains[-1]) >= float(compression_db) - 1e-9
+
     def _valid_frequencies_for_round(
         self,
         connection: sqlite3.Connection,
@@ -1466,6 +1781,22 @@ class SqliteResumeStore(ResumeStorePort):
                 task, stage_task_id=stage_task_id, operation="save_scan_round"
             )
             self._upsert_scan_round(connection, scan_round)
+            if str(task["stage"]) == STAGE_AMPLIFIER:
+                grid = self._grid_from_stage_row(task)
+                count, _valid_frequencies = self._amplifier_union_progress(
+                    connection, task, stage_task_id=stage_task_id, grid=grid
+                )
+                connection.execute(
+                    """
+                    UPDATE progress_snapshots
+                    SET committed_valid_points = ?,
+                        last_valid_points = CASE
+                            WHEN last_scan_round IS NULL THEN NULL ELSE ?
+                        END
+                    WHERE stage_task_id = ?
+                    """,
+                    (count, count, stage_task_id),
+                )
 
     def save_attempt(self, stage_task_id: str, attempt: AttemptRecord) -> None:
         self._ensure_writable()
@@ -1905,6 +2236,37 @@ class SqliteResumeStore(ResumeStorePort):
             return _driver_formal_point_relation_valid(
                 selected, driver_points, grid
             )
+        if stage == STAGE_AMPLIFIER:
+            amplifier_points = self._persisted_amplifier_points(
+                connection, stage_task_id
+            )
+            if amplifier_points is None or not amplifier_points:
+                return False
+            markers_by_round = self._markers_by_round(connection, stage_task_id)
+            try:
+                selected = select_amplifier_formal_rounds(
+                    rounds,
+                    amplifier_points,
+                    grid,
+                    markers_by_round=markers_by_round,
+                    require_all_frequencies=True,
+                    require_markers=True,
+                    protection=protection,
+                )
+                assessment = evaluate_measurement_completion(
+                    markers=markers,
+                    grid=grid,
+                    progress=progress,
+                    rounds=rounds,
+                    protection=protection,
+                    points=amplifier_points,
+                    amplifier_round_markers=tuple(markers_by_round.values()),
+                )
+            except (ResumeContractError, TypeError, ValueError, OverflowError):
+                return False
+            if not assessment.measurement_complete or not selected:
+                return False
+            return True
         point_rows = connection.execute(
             """
             SELECT point_kind, values_json FROM points
@@ -2649,9 +3011,31 @@ class SqliteResumeStore(ResumeStorePort):
             task = self._require_task(connection, stage_task_id)
             return self._read_progress(connection, stage_task_id, task)
 
-    def read_formal_result_round(self, stage_task_id: str) -> ScanRound:
+    def read_formal_result_round(
+        self, stage_task_id: str, *, frequency_ghz: float | None = None
+    ) -> ScanRound:
+        if frequency_ghz is not None:
+            _run_id, freq_stage = parse_stage_task_id(stage_task_id)
+            if freq_stage == STAGE_AMPLIFIER:
+                selected = self.read_formal_result_rounds(stage_task_id)
+                for freq, item in selected.items():
+                    if abs(float(freq) - float(frequency_ghz)) <= 1e-9:
+                        return item
+                raise ResumeStoreError(
+                    f"频点 {frequency_ghz} 不在主功放正式结果选轮内",
+                    stage_task_id=stage_task_id,
+                    operation="read_formal_result_round",
+                )
+        return self._read_formal_result_round_default(stage_task_id)
+
+    def _read_formal_result_round_default(self, stage_task_id: str) -> ScanRound:
         parse_stage_task_id(stage_task_id)
         _run_id, stage = parse_stage_task_id(stage_task_id)
+        if stage == STAGE_AMPLIFIER:
+            return max(
+                self.read_formal_result_rounds(stage_task_id).values(),
+                key=lambda item: item.scan_round,
+            )
         if stage == STAGE_DRIVER_MAPPING:
             with self._read_connection() as connection:
                 task = self._require_task(connection, stage_task_id)
@@ -2688,6 +3072,62 @@ class SqliteResumeStore(ResumeStorePort):
             raise ResumeStoreError(
                 str(error), stage_task_id=stage_task_id, operation="read_formal_result_round"
             ) from error
+
+    def read_completion_markers(
+        self, stage_task_id: str
+    ) -> dict[int, CompletionMarkers]:
+        """按扫描轮次只读查询持久完成标记（供存储测试/审计使用；应用服务不依赖此扩展方法）。"""
+        parse_stage_task_id(stage_task_id)
+        with self._read_connection() as connection:
+            self._require_task(connection, stage_task_id)
+            return self._markers_by_round(connection, stage_task_id)
+
+    def read_formal_result_rounds(
+        self, stage_task_id: str
+    ) -> dict[float, ScanRound]:
+        """主功放逐频点正式曲线来源轮次；覆盖全部冻结频点且无活动保护时返回。
+
+        每个频点取最新已完成、非保护且经点/标记复核闭合的扫描轮次；同一频点
+        的正式曲线只使用该轮次的点。存在未闭合频点或活动保护时抛
+        :class:`ResumeStoreError`。
+        """
+        parse_stage_task_id(stage_task_id)
+        with self._read_connection() as connection:
+            task = self._require_task(connection, stage_task_id)
+            grid = self._grid_from_stage_row(task)
+            if grid.stage != STAGE_AMPLIFIER:
+                raise ResumeStoreError(
+                    "read_formal_result_rounds 只适用于 amplifier 阶段",
+                    stage_task_id=stage_task_id,
+                    operation="read_formal_result_rounds",
+                )
+            rounds = self._read_rounds(connection, stage_task_id)
+            protection = self._read_protection(connection, stage_task_id)
+            points = self._persisted_amplifier_points(connection, stage_task_id)
+            if points is None:
+                raise ResumeStoreError(
+                    "主功放持久点正文不合约，无法读取正式结果轮次",
+                    stage_task_id=stage_task_id,
+                    operation="read_formal_result_rounds",
+                )
+            try:
+                return select_amplifier_formal_rounds(
+                    rounds,
+                    points,
+                    grid,
+                    markers_by_round=self._markers_by_round(
+                        connection, stage_task_id
+                    ),
+                    require_all_frequencies=True,
+                    require_markers=True,
+                    protection=protection,
+                )
+            except ResumeContractError as error:
+                raise ResumeStoreError(
+                    str(error),
+                    stage_task_id=stage_task_id,
+                    operation="read_formal_result_rounds",
+                ) from error
 
     def read_frozen_document(
         self, stage_task_id: str, kind: FrozenDocumentKind
@@ -2823,6 +3263,8 @@ class SqliteResumeStore(ResumeStorePort):
         connection: sqlite3.Connection,
         stage_task_id: str,
         task_row: Any,
+        *,
+        _union_progress: tuple[int, tuple[float, ...]] | None = None,
     ) -> ProgressSnapshot:
         row = connection.execute(
             "SELECT * FROM progress_snapshots WHERE stage_task_id = ?",
@@ -2863,6 +3305,29 @@ class SqliteResumeStore(ResumeStorePort):
                 valid_points=int(row["committed_valid_points"]),
             )
         )
+        if str(task_row["stage"]) == STAGE_AMPLIFIER:
+            if _union_progress is not None:
+                count, valid_frequencies = _union_progress
+            else:
+                count, valid_frequencies = self._amplifier_union_progress(
+                    connection, task_row, stage_task_id=stage_task_id, grid=grid
+                )
+            if last_point is not None:
+                last_committed = RecoveryPosition(
+                    stage_task_id=stage_task_id,
+                    scan_round=last_point.scan_round,
+                    point=last_point,
+                    valid_points=count,
+                )
+            return ProgressSnapshot(
+                stage_task_id=stage_task_id,
+                scan_round=scan_round,
+                planned_points_total=int(row["planned_points_total"]),
+                committed_valid_points=count,
+                markers=markers,
+                last_committed=last_committed,
+                valid_frequencies=valid_frequencies,
+            )
         valid_frequencies = self._valid_frequencies_for_round(
             connection,
             task_row,

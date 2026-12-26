@@ -19,7 +19,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
 from typing import NamedTuple
 
@@ -29,14 +29,17 @@ from application.dto.amplifier_inputs import (
 )
 from application.dto.measurement_results import DriverMappingTargetPoint
 from domain.measurement.values import CableLossTable, Frequency, PowerDbm
+from domain.resume.models import PlannedMeasurementGrid, STAGE_AMPLIFIER
 
 __all__ = [
     "SIGNAL_SOURCE_POWER_MAX_DBM",
     "SIGNAL_SOURCE_POWER_MIN_DBM",
     "SIGNAL_SOURCE_POWER_EPSILON_DB",
     "AmplifierScanPoint",
+    "pending_amplifier_resume_frequencies",
     "plan_amplifier_run_points",
     "plan_amplifier_scan_points",
+    "planned_amplifier_grid",
     "require_driver_source_power_in_range",
     "require_source_power_in_range",
 ]
@@ -216,3 +219,52 @@ def plan_amplifier_run_points(
             driver_targets=driver_targets,
         )
     return MappingProxyType(plans)
+
+
+def planned_amplifier_grid(
+    inputs: AmplifierMeasurementInputs, stage_task_id: str
+) -> PlannedMeasurementGrid:
+    """由冻结输入构造主功放续测计划网格（纯计算，不接触存储或仪器）。"""
+    if not isinstance(inputs, AmplifierMeasurementInputs):
+        raise TypeError("inputs 必须是 AmplifierMeasurementInputs")
+    if not isinstance(stage_task_id, str) or not stage_task_id.strip():
+        raise TypeError("stage_task_id 必须是非空字符串")
+    return PlannedMeasurementGrid(
+        stage_task_id=stage_task_id,
+        stage=STAGE_AMPLIFIER,
+        frequencies=tuple(float(item.ghz) for item in inputs.frequencies),
+        power_points_dbm=tuple(float(item.dbm) for item in inputs.target_input_powers),
+    )
+
+
+def pending_amplifier_resume_frequencies(
+    grid: PlannedMeasurementGrid,
+    closed_frequencies: Iterable[float],
+    *,
+    protection_frequency_ghz: float | None = None,
+) -> tuple[Frequency, ...]:
+    """计算续测待扫频点顺序：保护触发频点优先重扫，其余按冻结网格顺序。
+
+    - 已在 ``closed_frequencies`` 中的频点跳过（保护触发频点即使先前有旧闭合
+      轮也必须按裁决新建轮次重扫，因此 ``protection_frequency_ghz`` 不跳过）；
+    - 未闭合频点包含从未开始或仅有中断/保护/被替代旧点的频点。
+    """
+    if not isinstance(grid, PlannedMeasurementGrid) or grid.stage != STAGE_AMPLIFIER:
+        raise TypeError("grid 必须是主功放 PlannedMeasurementGrid")
+    closed = {float(value) for value in closed_frequencies}
+    pending = [
+        frequency
+        for frequency in grid.frequencies
+        if float(frequency) not in closed
+    ]
+    if protection_frequency_ghz is not None:
+        target = float(protection_frequency_ghz)
+        pending = [
+            frequency
+            for frequency in pending
+            if abs(float(frequency) - target) > 1e-9
+        ]
+        ordered: list[float] = [target, *pending]
+    else:
+        ordered = pending
+    return tuple(Frequency.from_ghz(value) for value in ordered)

@@ -664,5 +664,102 @@ class RecorderFailureRetryBoundaryTests(unittest.TestCase):
         )
 
 
+class SweepWithRecoveryCallbackTests(unittest.TestCase):
+    """S2.4：``on_before_retry`` 只在恢复成功后、下一次整频点重扫前执行。"""
+
+    def test_on_before_retry_runs_once_per_successful_recovery_before_rescan(self):
+        coordinator, _, _ = _coordinator(_RecoveryInstrument())
+        order = []
+        attempts = [0]
+
+        def sweep():
+            attempts[0] += 1
+            order.append(f"sweep:{attempts[0]}")
+            if attempts[0] <= 2:
+                raise PowerCommunicationError(DRAIN, TimeoutError("断线"))
+            return "done"
+
+        def before_retry():
+            order.append("before_retry")
+
+        result = coordinator.sweep_with_recovery(
+            sweep, frequency=FREQUENCY, on_before_retry=before_retry
+        )
+        self.assertEqual(result, "done")
+        self.assertEqual(
+            order,
+            ["sweep:1", "before_retry", "sweep:2", "before_retry", "sweep:3"],
+        )
+
+    def test_on_before_retry_not_called_when_no_retry_or_recovery_fails(self):
+        coordinator, _, _ = _coordinator(_RecoveryInstrument())
+        calls = []
+        self.assertEqual(
+            coordinator.sweep_with_recovery(
+                lambda: "ok",
+                frequency=FREQUENCY,
+                on_before_retry=lambda: calls.append(1),
+            ),
+            "ok",
+        )
+        self.assertEqual(calls, [])
+
+        # 缺少恢复端口时原通信错误直接上抛，不调用 on_before_retry。
+        bare_coordinator, _, _ = _coordinator(_SignalGeneratorOnly())
+        with self.assertRaises(PowerCommunicationError):
+            bare_coordinator.sweep_with_recovery(
+                lambda: (_ for _ in ()).throw(PowerCommunicationError(DRAIN, TimeoutError("断线"))),
+                frequency=FREQUENCY,
+                on_before_retry=lambda: calls.append(2),
+            )
+        self.assertEqual(calls, [])
+
+        # 恢复端口本身抛出不可重试异常时也不调用 on_before_retry。
+        instrument = _RecoveryInstrument()
+
+        class BadBias(_RecoveryInstrument):
+            def recover_power_supply(self, supply_id, *, report, check_cancelled, verify_bias):
+                raise DeviceCapabilityError("保护状态不符")
+
+            def hold_power_shutdown(self, reason, *, supply_id):
+                pass
+
+        bad_coordinator, _, _ = _coordinator(BadBias())
+        with self.assertRaises(MeasurementError):
+            bad_coordinator.sweep_with_recovery(
+                lambda: (_ for _ in ()).throw(PowerCommunicationError(DRAIN, TimeoutError("断线"))),
+                frequency=FREQUENCY,
+                on_before_retry=lambda: calls.append(3),
+            )
+        self.assertEqual(calls, [])
+
+    def test_on_before_retry_error_is_not_swallowed_as_communication_fault(self):
+        coordinator, _, _ = _coordinator(_RecoveryInstrument())
+        sweeps = [0]
+
+        def sweep():
+            sweeps[0] += 1
+            raise PowerCommunicationError(DRAIN, TimeoutError("断线"))
+
+        marker = RuntimeError("写入中断轮次失败")
+
+        def before_retry():
+            raise marker
+
+        with self.assertRaises(RuntimeError) as raised:
+            coordinator.sweep_with_recovery(
+                sweep, frequency=FREQUENCY, on_before_retry=before_retry
+            )
+        self.assertIs(raised.exception, marker)
+        self.assertEqual(sweeps[0], 1, "on_before_retry 失败不得再发起第二次仪器扫描")
+
+    def test_non_callable_on_before_retry_is_rejected(self):
+        coordinator, _, _ = _coordinator(_RecoveryInstrument())
+        with self.assertRaises(TypeError):
+            coordinator.sweep_with_recovery(
+                lambda: "ok", frequency=FREQUENCY, on_before_retry=object()
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

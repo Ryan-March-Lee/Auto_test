@@ -195,6 +195,13 @@ def _point(
             "driver_output_power_dbm": target_input_dbm,
             "gain_db": target_input_dbm - driver_source,
         }
+    elif stage == "amplifier":
+        default_values = {
+            "target_input_power_dbm": float(power_dbm),
+            "input_power_dut_dbm": float(power_dbm),
+            "output_power_dut_dbm": float(power_dbm) + 20.0,
+            "gain_db": 20.0,
+        }
     else:
         default_values = {"raw": 0.25}
     return CommittedPoint(
@@ -1574,41 +1581,75 @@ class ResumeStoreDeliveryTests(unittest.TestCase):
             TaskDeliveryStatus.PENDING_PUBLISH,
         )
 
-    def test_amplifier_five_of_six_with_all_frequencies_closed_publishes(self):
+    def test_amplifier_early_stop_publishes_without_unsampled_tail_and_keeps_plan_count(self):
         stage_task_id = build_stage_task_id(RUN_ID, "amplifier")
         grid = _grid(
             stage_task_id,
             "amplifier",
             frequencies=(1.0, 2.0),
-            powers=(0.0, 10.0, 20.0),
+            powers=(0.0, 10.0, 20.0, 30.0, 40.0),
         )
         _create(self.store, "amplifier", grid=grid)
-        markers = _full_markers(grid)
-        round_value = _round(stage_task_id, ended=False)
-        for frequency, power in (
-            (1.0, 0.0),
-            (1.0, 10.0),
-            (1.0, 20.0),
-            (2.0, 0.0),
-            (2.0, 10.0),
-        ):
-            result = self.store.commit_point(
-                stage_task_id,
-                _point(
-                    stage_task_id,
-                    "amplifier",
-                    frequency=frequency,
-                    power_dbm=power,
+        # 两个频点各自独立闭合轮次：1.0 全量扫完 5 点，2.0 第 4 点满足压缩早停。
+        for scan_round, frequency, coordinates in (
+            (1, 1.0, ((0.0, 20.0), (10.0, 20.0), (20.0, 19.5), (30.0, 19.0), (40.0, 18.0))),
+            (
+                2,
+                2.0,
+                (
+                    (0.0, 20.0),
+                    (10.0, 20.0),
+                    (20.0, 20.0),
+                    (30.0, 16.5),
                 ),
-                markers=markers,
-                scan_round=round_value,
+            ),
+        ):
+            markers = CompletionMarkers(
+                stage_task_id=stage_task_id,
+                scan_round=scan_round,
+                completed_frequencies=(frequency,),
             )
-            self.assertTrue(result.accepted)
-        self.store.save_scan_round(stage_task_id, _round(stage_task_id))
+            coordinates_count = len(coordinates)
+            for index, (power, gain) in enumerate(coordinates):
+                is_last = index == coordinates_count - 1
+                values = {
+                    "target_input_power_dbm": power,
+                    "input_power_dut_dbm": power,
+                    "output_power_dut_dbm": power + gain,
+                    "gain_db": gain,
+                    "compression_db": 3.0,
+                }
+                if scan_round == 2 and is_last:
+                    values["compression_reached"] = True
+                scan_round_value = ScanRound(
+                    stage_task_id=stage_task_id,
+                    scan_round=scan_round,
+                    status=(
+                        ScanRoundStatus.COMPLETED
+                        if is_last
+                        else ScanRoundStatus.IN_PROGRESS
+                    ),
+                    started_at=ROUND_STARTED,
+                    ended_at=ROUND_ENDED if is_last else None,
+                )
+                result = self.store.commit_point(
+                    stage_task_id,
+                    _point(
+                        stage_task_id,
+                        "amplifier",
+                        scan_round=scan_round,
+                        frequency=frequency,
+                        power_dbm=power,
+                        values=values,
+                    ),
+                    markers=markers,
+                    scan_round=scan_round_value,
+                )
+                self.assertTrue(result.accepted)
         progress = self.store.read_progress(stage_task_id)
-        self.assertEqual(progress.planned_points_total, 6)
-        self.assertEqual(progress.committed_valid_points, 5)
-        self.assertEqual(progress.valid_frequencies, (1.0, 2.0))
+        self.assertEqual(progress.planned_points_total, 10)
+        self.assertEqual(progress.committed_valid_points, 9)
+        self.assertFalse(progress.all_planned_points_valid)
         decision = self.store.transition_delivery_status(
             DeliveryTransitionRequest(
                 stage_task_id=stage_task_id,
@@ -1622,6 +1663,10 @@ class ResumeStoreDeliveryTests(unittest.TestCase):
             self.store.read_summary(stage_task_id).delivery_status,
             TaskDeliveryStatus.PENDING_PUBLISH,
         )
+        formal_rounds = self.store.read_formal_result_rounds(stage_task_id)
+        self.assertEqual({freq: rnd.scan_round for freq, rnd in formal_rounds.items()}, {1.0: 1, 2.0: 2})
+        detail = self.store.load_task(stage_task_id)
+        self.assertEqual(len(detail.points), 9, "压缩早停不得补写未采样功率点")
 
     def test_amplifier_publish_rejects_missing_frequency_unclosed_protection_and_unfinished_round(
         self,
@@ -1629,6 +1674,7 @@ class ResumeStoreDeliveryTests(unittest.TestCase):
         scenarios = (
             "missing_frequency",
             "unclosed",
+            "fewer_than_three_partial",
             "protection",
             "unfinished_round",
         )
@@ -1651,6 +1697,12 @@ class ResumeStoreDeliveryTests(unittest.TestCase):
                         (1.0, 10.0),
                         (1.0, 20.0),
                     )
+                elif scenario == "fewer_than_three_partial":
+                    coordinates = (
+                        (1.0, 0.0),
+                        (2.0, 0.0),
+                        (2.0, 10.0),
+                    )
                 else:
                     coordinates = (
                         (1.0, 0.0),
@@ -1658,6 +1710,7 @@ class ResumeStoreDeliveryTests(unittest.TestCase):
                         (1.0, 20.0),
                         (2.0, 0.0),
                         (2.0, 10.0),
+                        (2.0, 20.0),
                     )
                 if scenario == "unclosed":
                     markers = CompletionMarkers(
@@ -7071,6 +7124,219 @@ def _raw_table_dicts(db_path, table):
         return [
             dict(row) for row in connection.execute(f"SELECT * FROM {table}").fetchall()
         ]
+
+
+class AmplifierS24StoreContractTests(unittest.TestCase):
+    """S2.4 主功放存储守卫：跨轮选轮、并集进度、保护阻断与完成独立复核。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = _store(self._tmp.name)
+        self.database = Path(self._tmp.name) / "resume.sqlite3"
+        self.sid = build_stage_task_id(RUN_ID, "amplifier")
+        self.grid = _grid(
+            self.sid,
+            "amplifier",
+            frequencies=(1.0, 2.0),
+            powers=(0.0, 10.0, 20.0),
+        )
+        _create(self.store, "amplifier", grid=self.grid)
+
+    def _commit_freq_round(
+        self, scan_round, frequency, powers=(0.0, 10.0, 20.0), *, closed=True, gain=20.0
+    ):
+        closed_freqs = (frequency,) if closed else ()
+        markers = CompletionMarkers(
+            stage_task_id=self.sid,
+            scan_round=scan_round,
+            completed_frequencies=closed_freqs,
+        )
+        powers_tuple = tuple(powers)
+        result = None
+        for index, power in enumerate(powers_tuple):
+            is_last = index == len(powers_tuple) - 1
+            status = (
+                ScanRoundStatus.COMPLETED
+                if (is_last and closed)
+                else ScanRoundStatus.IN_PROGRESS
+            )
+            rnd = ScanRound(
+                stage_task_id=self.sid,
+                scan_round=scan_round,
+                status=status,
+                started_at=ROUND_STARTED,
+                ended_at=ROUND_ENDED if status is ScanRoundStatus.COMPLETED else None,
+            )
+            result = self.store.commit_point(
+                self.sid,
+                _point(
+                    self.sid,
+                    "amplifier",
+                    scan_round=scan_round,
+                    frequency=frequency,
+                    power_dbm=power,
+                    values={
+                        "target_input_power_dbm": float(power),
+                        "input_power_dut_dbm": float(power),
+                        "output_power_dut_dbm": float(power) + gain,
+                        "gain_db": gain,
+                    },
+                ),
+                markers=markers,
+                scan_round=rnd,
+            )
+        return result
+
+    def test_cross_frequency_formal_rounds_and_progress_union(self):
+        # 轮 1 闭合频点 1.0；轮 2 闭合频点 2.0（跨轮正式曲线覆盖）
+        self._commit_freq_round(1, 1.0)
+        self.assertIsNone(self.store.load_task(self.sid).formal_result_round)
+        self.assertEqual(
+            self.store.read_progress(self.sid).committed_valid_points, 3
+        )
+        with self.assertRaises(ResumeStoreError):
+            self.store.read_formal_result_round(self.sid)
+        self._commit_freq_round(2, 2.0, gain=18.0)
+        formal_by_freq = self.store.read_formal_result_rounds(self.sid)
+        self.assertEqual({f: r.scan_round for f, r in formal_by_freq.items()}, {1.0: 1, 2.0: 2})
+        self.assertEqual(self.store.read_formal_result_round(self.sid).scan_round, 2)
+        self.assertEqual(
+            self.store.read_formal_result_round(self.sid, frequency_ghz=1.0).scan_round, 1
+        )
+        progress = self.store.read_progress(self.sid)
+        self.assertEqual(progress.committed_valid_points, 6)
+        self.assertEqual(progress.planned_points_total, 6)
+
+        decision = self.store.transition_delivery_status(
+            DeliveryTransitionRequest(
+                stage_task_id=self.sid,
+                expected_current=TaskDeliveryStatus.MEASURING,
+                target=TaskDeliveryStatus.PENDING_PUBLISH,
+                facts=_full_facts(),
+            )
+        )
+        self.assertTrue(decision.allowed)
+        detail = self.store.load_task(self.sid)
+        self.assertIsNotNone(detail.formal_result_round)
+
+    def test_in_progress_round_replaces_old_closed_for_progress_and_blocks_complete(self):
+        self._commit_freq_round(1, 1.0)
+        self.assertEqual(self.store.read_progress(self.sid).committed_valid_points, 3)
+        self.assertEqual(self.store.read_progress(self.sid).valid_frequencies, (1.0,))
+        # 频点 1 开启新一轮重扫：只提交 1 点后，旧轮 3 点被替代，进度并集变为 1 点
+        self._commit_freq_round(2, 1.0, powers=(0.0,), closed=False)
+        progress = self.store.read_progress(self.sid)
+        self.assertEqual(progress.committed_valid_points, 1)
+        self.assertEqual(progress.valid_frequencies, ())
+        self.assertLessEqual(progress.committed_valid_points, progress.planned_points_total)
+        # 旧轮 3 点在库内仍只读可查看，但发布被当前未完成轮拒绝
+        detail = self.store.load_task(self.sid)
+        self.assertEqual(
+            sum(1 for p in detail.points if p.point.scan_round == 1 and p.point.frequency_ghz == 1.0),
+            3,
+        )
+        decision = self.store.transition_delivery_status(
+            DeliveryTransitionRequest(
+                stage_task_id=self.sid,
+                expected_current=TaskDeliveryStatus.MEASURING,
+                target=TaskDeliveryStatus.PENDING_PUBLISH,
+                facts=_full_facts(),
+            )
+        )
+        self.assertFalse(decision.allowed)
+        self.assertEqual(decision.reason_code, "persisted_measurement_incomplete")
+
+    def test_active_protection_blocks_point_commit_and_closed_round_rejects_new_writes(self):
+        self._commit_freq_round(1, 1.0, powers=(0.0,), closed=False)
+        self.store.save_protection(
+            self.sid,
+            ProtectionRecord(
+                stage_task_id=self.sid,
+                triggered=True,
+                active=True,
+                trigger_reason="DUT 输入功率保护",
+                triggered_round=1,
+                triggered_point=_point(self.sid, "amplifier", power_dbm=10.0).point,
+            ),
+        )
+        before = _stage_snapshot(self.database, self.sid)
+        with self.assertRaises(ResumeStoreError) as caught:
+            self._commit_freq_round(2, 1.0, powers=(10.0,), closed=False)
+        self.assertEqual(caught.exception.reason_code, "protection_active")
+        self.assertEqual(_stage_snapshot(self.database, self.sid), before)
+
+        # 操作者显式清除保护后允许新轮次提交；闭合后新点拒写、同点幂等重试允许
+        self.store.save_protection(
+            self.sid,
+            ProtectionRecord(
+                stage_task_id=self.sid,
+                triggered=True,
+                active=False,
+                operator_cleared=True,
+                trigger_reason="DUT 输入功率保护",
+                triggered_round=1,
+                triggered_point=_point(self.sid, "amplifier", power_dbm=10.0).point,
+                cleared_at=ROUND_ENDED,
+            ),
+        )
+        self._commit_freq_round(2, 1.0)
+        closed_dup = self.store.commit_point(
+            self.sid,
+            _point(self.sid, "amplifier", scan_round=2, frequency=1.0, power_dbm=0.0),
+            markers=CompletionMarkers(
+                stage_task_id=self.sid, scan_round=2, completed_frequencies=(1.0,)
+            ),
+            scan_round=_round(self.sid, scan_round=2, ended=True),
+        )
+        self.assertFalse(closed_dup.accepted)
+        self.assertTrue(closed_dup.idempotent_duplicate)
+        with self.assertRaises(ResumeStoreError):
+            self.store.commit_point(
+                self.sid,
+                _point(self.sid, "amplifier", scan_round=2, frequency=2.0, power_dbm=0.0),
+                markers=CompletionMarkers(
+                    stage_task_id=self.sid, scan_round=2, completed_frequencies=(1.0, 2.0)
+                ),
+                scan_round=_round(self.sid, scan_round=2, ended=True),
+            )
+
+    def test_persisted_guard_rejects_tampered_body_or_missing_completed_marker(self):
+        self._commit_freq_round(1, 1.0)
+        self._commit_freq_round(2, 2.0)
+
+        def attempt_publish():
+            return self.store.transition_delivery_status(
+                DeliveryTransitionRequest(
+                    stage_task_id=self.sid,
+                    expected_current=TaskDeliveryStatus.MEASURING,
+                    target=TaskDeliveryStatus.PENDING_PUBLISH,
+                    facts=_full_facts(),
+                )
+            )
+
+        with _connect(self.database) as connection:
+            connection.execute(
+                "UPDATE points SET values_json = ? WHERE stage_task_id = ? AND power_dbm = 10.0 AND scan_round = 1",
+                ('{"target_input_power_dbm": 10.0, "gain_db": 99.0, "output_power_dut_dbm": 30.0}', self.sid),
+            )
+        self.assertFalse(attempt_publish().allowed)
+
+        # 恢复正文，改为删除持久完成标记（调用方 facts 仍声明全部完成）
+        with _connect(self.database) as connection:
+            connection.execute(
+                "UPDATE points SET values_json = ? WHERE stage_task_id = ? AND power_dbm = 10.0 AND scan_round = 1",
+                ('{"target_input_power_dbm": 10.0, "input_power_dut_dbm": 10.0, "output_power_dut_dbm": 30.0, "gain_db": 20.0}', self.sid),
+            )
+            connection.execute(
+                "UPDATE completion_markers SET completed_frequencies_json = '[]' WHERE stage_task_id = ?",
+                (self.sid,),
+            )
+        self.assertFalse(attempt_publish().allowed)
+        self.assertIs(
+            self.store.read_summary(self.sid).delivery_status,
+            TaskDeliveryStatus.MEASURING,
+        )
 
 
 if __name__ == "__main__":

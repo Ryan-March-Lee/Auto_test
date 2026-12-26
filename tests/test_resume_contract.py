@@ -81,6 +81,10 @@ from domain.resume.models import (
     parse_stage_task_id,
     select_driver_mapping_formal_rounds,
     select_formal_result_round,
+    amplifier_frequency_round_closure_valid,
+    amplifier_progress_summary,
+    select_amplifier_formal_rounds,
+    select_amplifier_progress_rounds,
     validate_stage,
     validate_utc_timestamp,
 )
@@ -229,6 +233,34 @@ def _complete_markers(identity: StageTaskIdentity, *, scan_round: int = 1) -> Co
         stage_task_id=identity.stage_task_id,
         scan_round=scan_round,
         completed_frequencies=(2.4, 2.5),
+    )
+
+
+def _amp_committed(
+    identity: StageTaskIdentity,
+    *,
+    scan_round: int = 1,
+    frequency: float = 2.4,
+    power: float = 10.0,
+    gain: float = 20.0,
+    compression_db: float | None = None,
+    compression_reached: bool | None = None,
+) -> CommittedPoint:
+    point_identity = _point(
+        identity, scan_round=scan_round, frequency=frequency, power=power
+    )
+    values: dict[str, object] = {
+        "target_input_power_dbm": float(power),
+        "input_power_dut_dbm": float(power),
+        "output_power_dut_dbm": float(power) + float(gain),
+        "gain_db": float(gain),
+    }
+    if compression_db is not None:
+        values["compression_db"] = float(compression_db)
+    if compression_reached is not None:
+        values["compression_reached"] = compression_reached
+    return CommittedPoint(
+        point=point_identity, values=values, valid=True, complete=True
     )
 
 
@@ -1156,7 +1188,7 @@ class PointIdentityAndProgressTests(unittest.TestCase):
             stage_task_id=identity.stage_task_id,
             stage=STAGE_AMPLIFIER,
             frequencies=(2.4, 2.5),
-            power_points_dbm=(10.0, 20.0, 30.0),
+            power_points_dbm=(10.0, 20.0, 30.0, 40.0, 50.0),
         )
         markers = CompletionMarkers(
             stage_task_id=identity.stage_task_id,
@@ -1170,101 +1202,110 @@ class PointIdentityAndProgressTests(unittest.TestCase):
             started_at=_T0,
             ended_at=_T1,
         )
+        # 2.4 全 5 点闭合；2.5 前 3 点增益 20、第 4 点降到 16（压缩 4 dB >= 目标 3 dB）早停。
+        early_points = tuple(
+            _amp_committed(identity, frequency=2.4, power=p)
+            for p in (10.0, 20.0, 30.0, 40.0, 50.0)
+        ) + tuple(
+            _amp_committed(
+                identity,
+                frequency=2.5,
+                power=p,
+                gain=g,
+                compression_db=3.0,
+                compression_reached=(g == 16.0),
+            )
+            for p, g in ((10.0, 20.0), (20.0, 20.0), (30.0, 20.0), (40.0, 16.0))
+        )
 
-        def progress_for(
-            *,
-            scan_round=1,
-            committed=5,
-            valid_frequencies=(2.4, 2.5),
-            complete_markers=markers,
-        ):
-            return ProgressSnapshot(
+        def assess(points=early_points, round_markers=(markers,), rnds=(completed_round,), protection=None):
+            from domain.resume.models import amplifier_progress_summary
+
+            if points is None:
+                committed, closed_freqs = 0, ()
+            else:
+                union, closed = amplifier_progress_summary(
+                    rnds, points, grid, markers_by_round={m.scan_round: m for m in round_markers}, require_markers=True
+                )
+                committed, closed_freqs = len(union), closed
+            # progress.markers 必须等于传入的 markers；跨轮时 markers_by_round 独立核验
+            round_one_markers = next(
+                (m for m in round_markers if m.scan_round == 1), markers
+            )
+            progress = ProgressSnapshot(
                 stage_task_id=identity.stage_task_id,
-                scan_round=scan_round,
-                planned_points_total=6,
+                scan_round=1,
+                planned_points_total=grid.planned_points_total,
                 committed_valid_points=committed,
-                markers=complete_markers,
-                valid_frequencies=valid_frequencies,
+                markers=round_one_markers,
+                valid_frequencies=closed_freqs,
+            )
+            return evaluate_measurement_completion(
+                markers=round_one_markers,
+                grid=grid,
+                progress=progress,
+                rounds=rnds,
+                protection=protection,
+                points=points,
+                amplifier_round_markers=round_markers,
             )
 
-        early_stop = evaluate_measurement_completion(
-            markers=markers,
-            grid=grid,
-            progress=progress_for(),
-            rounds=(completed_round,),
-        )
+        early_stop = assess()
         self.assertTrue(early_stop.valid_points_complete)
         self.assertTrue(early_stop.measurement_complete)
         self.assertEqual(early_stop.reasons, ())
 
-        missing_frequency = evaluate_measurement_completion(
-            markers=markers,
-            grid=grid,
-            progress=progress_for(valid_frequencies=(2.4,)),
-            rounds=(completed_round,),
-        )
-        self.assertFalse(missing_frequency.valid_points_complete)
-        self.assertIn("valid_points_incomplete", missing_frequency.reasons)
-
-        no_data = evaluate_measurement_completion(
-            markers=markers,
-            grid=grid,
-            progress=progress_for(committed=0, valid_frequencies=()),
-            rounds=(completed_round,),
-        )
-        self.assertFalse(no_data.valid_points_complete)
-
-        partial_markers = CompletionMarkers(
-            stage_task_id=identity.stage_task_id,
-            scan_round=1,
-            completed_frequencies=(2.4,),
-        )
-        unclosed = evaluate_measurement_completion(
-            markers=partial_markers,
-            grid=grid,
-            progress=progress_for(complete_markers=partial_markers),
-            rounds=(completed_round,),
-        )
-        self.assertFalse(unclosed.grid_complete)
-        self.assertIn("grid_incomplete", unclosed.reasons)
-
-        markers_round2 = CompletionMarkers(
-            stage_task_id=identity.stage_task_id,
-            scan_round=2,
-            completed_frequencies=(2.4, 2.5),
-        )
-        current_unfinished = evaluate_measurement_completion(
-            markers=markers_round2,
-            grid=grid,
-            progress=progress_for(
-                scan_round=2, complete_markers=markers_round2
-            ),
-            rounds=(completed_round,),
-        )
-        self.assertFalse(current_unfinished.complete_valid_round_exists)
-        self.assertIn("no_complete_valid_round", current_unfinished.reasons)
-
-        second_completed = ScanRound(
+        # 2.5 未满 3 点（2 点）却强行闭合轮次与标记：不闭合
+        two_point_round2 = ScanRound(
             stage_task_id=identity.stage_task_id,
             scan_round=2,
             status=ScanRoundStatus.COMPLETED,
             started_at=_T1,
             ended_at=_T2,
         )
-        multiple_rounds = evaluate_measurement_completion(
-            markers=markers,
-            grid=grid,
-            progress=progress_for(),
-            rounds=(completed_round, second_completed),
+        only_two = tuple(
+            _amp_committed(identity, scan_round=2, frequency=2.5, power=p)
+            for p in (10.0, 20.0)
         )
-        self.assertFalse(multiple_rounds.complete_valid_round_exists)
-        self.assertIn("no_complete_valid_round", multiple_rounds.reasons)
+        fake_markers = CompletionMarkers(
+            stage_task_id=identity.stage_task_id,
+            scan_round=2,
+            completed_frequencies=(2.5,),
+        )
+        two_pt_assessment = assess(
+            points=early_points[:5] + only_two,
+            round_markers=(markers, fake_markers),
+            rnds=(completed_round, two_point_round2),
+        )
+        self.assertFalse(two_pt_assessment.measurement_complete)
 
-        protected = evaluate_measurement_completion(
+        # 不传持久 points：不信任 flags/markers，不判完成
+        no_points = evaluate_measurement_completion(
             markers=markers,
             grid=grid,
-            progress=progress_for(),
+            progress=ProgressSnapshot(
+                stage_task_id=identity.stage_task_id,
+                scan_round=1,
+                planned_points_total=10,
+                committed_valid_points=9,
+                markers=markers,
+                valid_frequencies=(2.4, 2.5),
+            ),
             rounds=(completed_round,),
+        )
+        self.assertFalse(no_points.measurement_complete)
+
+        # 持久 completion_markers 缺少 2.5 闭合标记：即使轮次 COMPLETED 也不闭合
+        partial_markers = CompletionMarkers(
+            stage_task_id=identity.stage_task_id,
+            scan_round=1,
+            completed_frequencies=(2.4,),
+        )
+        unclosed = assess(round_markers=(partial_markers,))
+        self.assertFalse(unclosed.measurement_complete)
+        self.assertFalse(unclosed.grid_complete)
+
+        protected = assess(
             protection=ProtectionRecord(
                 stage_task_id=identity.stage_task_id,
                 triggered=True,
@@ -1275,6 +1316,7 @@ class PointIdentityAndProgressTests(unittest.TestCase):
             ),
         )
         self.assertFalse(protected.protection_cleared)
+        self.assertFalse(protected.measurement_complete)
         self.assertIn("protection_not_cleared", protected.reasons)
 
     def test_completion_markers_validate_and_measure_grid_completion(self):
@@ -1773,7 +1815,7 @@ class PointIdentityAndProgressTests(unittest.TestCase):
             2,
         )
 
-        # 非驱放阶段仍保持单轮完成语义：多个完成非保护轮一律拒绝。
+        # S2.4 起主功放与驱放一样允许多个完成非保护轮并选最新；线损仍保持唯一完成轮。
         amplifier = _identity(stage=STAGE_AMPLIFIER)
         amplifier_rounds = tuple(
             ScanRound(
@@ -1785,9 +1827,26 @@ class PointIdentityAndProgressTests(unittest.TestCase):
             )
             for number in (1, 2)
         )
-        with self.assertRaises(ResumeContractError):
+        self.assertEqual(
             select_formal_result_round(
                 amplifier_rounds, stage_task_id=amplifier.stage_task_id
+            ).scan_round,
+            2,
+        )
+        cable = _identity(stage=STAGE_CABLE_LOSS)
+        with self.assertRaises(ResumeContractError):
+            select_formal_result_round(
+                tuple(
+                    ScanRound(
+                        stage_task_id=cable.stage_task_id,
+                        scan_round=item.scan_round,
+                        status=item.status,
+                        started_at=item.started_at,
+                        ended_at=item.ended_at,
+                    )
+                    for item in amplifier_rounds
+                ),
+                stage_task_id=cable.stage_task_id,
             )
 
     def test_scan_round_history_and_formal_round_selection(self):
@@ -1842,8 +1901,31 @@ class PointIdentityAndProgressTests(unittest.TestCase):
             )
         with self.assertRaises(ResumeContractError):
             select_formal_result_round((interrupted, protected), stage_task_id=identity.stage_task_id)
+        # 主功放 S2.4 允许多个有效完成轮，代表轮取 scan_round 最大者；线损仍拒绝多轮
+        later = ScanRound(
+            stage_task_id=identity.stage_task_id,
+            scan_round=4,
+            status=ScanRoundStatus.COMPLETED,
+            started_at=_T3,
+            ended_at=_T3,
+        )
+        self.assertEqual(
+            select_formal_result_round((completed, later), stage_task_id=identity.stage_task_id),
+            later,
+        )
+        cable_id = _identity(stage=STAGE_CABLE_LOSS)
+        cable_rounds = tuple(
+            ScanRound(
+                stage_task_id=cable_id.stage_task_id,
+                scan_round=r.scan_round,
+                status=r.status,
+                started_at=r.started_at,
+                ended_at=r.ended_at,
+            )
+            for r in (completed, later)
+        )
         with self.assertRaises(ResumeContractError):
-            select_formal_result_round((completed, completed), stage_task_id=identity.stage_task_id)
+            select_formal_result_round(cable_rounds, stage_task_id=cable_id.stage_task_id)
 
     def test_resume_start_for_three_types_skips_completed_and_rewinds_power_grid(self):
         cable = _identity(stage=STAGE_CABLE_LOSS)
@@ -2939,12 +3021,33 @@ class IndependentReviewRegressionTests(unittest.TestCase):
                 rounds=(completed_round,),
                 protection=None,
             )
+        from domain.resume.models import amplifier_progress_summary
+
+        points = tuple(
+            _amp_committed(identity, frequency=freq, power=p)
+            for freq in grid.frequencies
+            for p in grid.power_points_dbm
+        )
+        union, closed_freqs = amplifier_progress_summary(
+            (completed_round,), points, grid,
+            markers_by_round={1: complete_markers}, require_markers=True,
+        )
+        full_progress = ProgressSnapshot(
+            stage_task_id=identity.stage_task_id,
+            scan_round=1,
+            planned_points_total=grid.planned_points_total,
+            committed_valid_points=len(union),
+            markers=complete_markers,
+            valid_frequencies=closed_freqs,
+        )
         matched = evaluate_measurement_completion(
             markers=complete_markers,
             grid=grid,
-            progress=progress,
+            progress=full_progress,
             rounds=(completed_round,),
             protection=None,
+            points=points,
+            amplifier_round_markers=(complete_markers,),
         )
         self.assertTrue(matched.measurement_complete)
         self.assertIn("grid_complete", vars(matched))
@@ -3990,6 +4093,200 @@ class FailClosedMissingTargetStageTests(unittest.TestCase):
         )
         self.assertTrue(allowed.allowed)
         self.assertEqual(allowed.to_state, ResumeLifecycleState.MEASURING)
+
+
+class AmplifierS24DomainContractTests(unittest.TestCase):
+    """S2.4 用户定案：主功放跨轮选轮、选中轮并集进度、短网格/早停与保护边界。"""
+
+    def setUp(self):
+        self.identity = _identity(stage=STAGE_AMPLIFIER)
+
+    def _grid(self, frequencies=(1.0, 2.0), powers=(0.0, 10.0, 20.0, 30.0, 40.0)):
+        return PlannedMeasurementGrid(
+            stage_task_id=self.identity.stage_task_id,
+            stage=STAGE_AMPLIFIER,
+            frequencies=tuple(frequencies),
+            power_points_dbm=tuple(powers),
+        )
+
+    def _round(self, number, status=ScanRoundStatus.COMPLETED, started=_T0, ended=_T1):
+        return ScanRound(
+            stage_task_id=self.identity.stage_task_id,
+            scan_round=number,
+            status=status,
+            started_at=started,
+            ended_at=ended if status is not ScanRoundStatus.IN_PROGRESS else None,
+            protection_triggered=status is ScanRoundStatus.PROTECTION_ABORTED,
+        )
+
+    def test_formal_curve_selects_latest_closed_round_per_frequency_not_stale_or_protected(self):
+        identity = self.identity
+        grid = self._grid()
+        r1 = self._round(1)
+        r2 = self._round(2, started=_T1, ended=_T2)
+        r3_prot = self._round(3, status=ScanRoundStatus.PROTECTION_ABORTED, started=_T2, ended=_T3)
+        rounds = (r1, r2, r3_prot)
+        # 频点 1 在轮 1 和轮 2 都闭合（新值覆盖旧值）；轮 3 在频点 2 保护中止（2 点）
+        points = tuple(
+            _amp_committed(identity, scan_round=1, frequency=1.0, power=p, gain=20.0)
+            for p in grid.power_points_dbm
+        ) + tuple(
+            _amp_committed(identity, scan_round=1, frequency=2.0, power=p, gain=20.0)
+            for p in grid.power_points_dbm
+        ) + tuple(
+            _amp_committed(identity, scan_round=2, frequency=1.0, power=p, gain=15.0)
+            for p in grid.power_points_dbm
+        ) + tuple(
+            _amp_committed(identity, scan_round=3, frequency=2.0, power=p)
+            for p in (0.0, 10.0)
+        )
+        markers_by_round = {
+            1: CompletionMarkers(
+                stage_task_id=identity.stage_task_id, scan_round=1, completed_frequencies=(1.0, 2.0)
+            ),
+            2: CompletionMarkers(
+                stage_task_id=identity.stage_task_id, scan_round=2, completed_frequencies=(1.0,)
+            ),
+        }
+        selected = select_amplifier_formal_rounds(
+            rounds, points, grid, markers_by_round=markers_by_round, require_markers=True
+        )
+        self.assertEqual({f: r.scan_round for f, r in selected.items()}, {1.0: 2, 2.0: 1})
+        self.assertEqual(select_formal_result_round(rounds, stage_task_id=identity.stage_task_id), r2)
+
+        # 进度：频点 1 有最新 IN_PROGRESS 轮 4（2 点），替代轮 2 的旧闭合 5 点；
+        # 频点 2 最新保护中止轮 3 不计进度（0 点）——保护后需从首功率点新轮重扫。
+        r4_ip = self._round(4, status=ScanRoundStatus.IN_PROGRESS, started=_T3, ended=None)
+        p_ip = tuple(
+            _amp_committed(identity, scan_round=4, frequency=1.0, power=p)
+            for p in (0.0, 10.0)
+        )
+        all_points = points + p_ip
+        all_rounds = rounds + (r4_ip,)
+        progress_rounds = select_amplifier_progress_rounds(
+            all_rounds, all_points, grid, markers_by_round=markers_by_round, require_markers=True
+        )
+        self.assertEqual(set(progress_rounds), {1.0})
+        self.assertEqual(progress_rounds[1.0].scan_round, 4)
+        union, closed_freqs = amplifier_progress_summary(
+            all_rounds, all_points, grid, markers_by_round=markers_by_round, require_markers=True
+        )
+        self.assertEqual(len(union), 2)
+        self.assertEqual(closed_freqs, ())
+        self.assertLessEqual(len(union), grid.planned_points_total)
+
+    def test_short_grid_full_sweep_closes_but_partial_does_not(self):
+        identity = self.identity
+        for powers in ((0.0,), (0.0, 10.0)):
+            grid = self._grid(powers=powers)
+            r1 = self._round(1)
+            markers = CompletionMarkers(
+                stage_task_id=identity.stage_task_id, scan_round=1, completed_frequencies=(1.0,)
+            )
+            # 两个频点，只测 1.0 测满、2.0 差 1 点或全部测满
+            full_points = tuple(
+                _amp_committed(identity, frequency=f, power=p)
+                for f in grid.frequencies
+                for p in powers
+            )
+            closed_rnd = self._round(1)
+            self.assertTrue(
+                amplifier_frequency_round_closure_valid(
+                    full_points, frequency_ghz=1.0, scan_round=1, grid=grid, closed=True, protected=False
+                )
+            )
+            self.assertFalse(
+                amplifier_frequency_round_closure_valid(
+                    full_points, frequency_ghz=2.0, scan_round=2, grid=grid, closed=True, protected=False
+                )
+            )
+            self.assertFalse(
+                amplifier_frequency_round_closure_valid(
+                    full_points, frequency_ghz=1.0, scan_round=1, grid=grid, closed=False, protected=False
+                )
+            )
+            self.assertFalse(
+                amplifier_frequency_round_closure_valid(
+                    full_points, frequency_ghz=1.0, scan_round=1, grid=grid, closed=True, protected=True
+                )
+            )
+            partial_points = tuple(
+                _amp_committed(identity, frequency=1.0, power=p)
+                for p in powers[:-1]
+            )
+            self.assertFalse(
+                amplifier_frequency_round_closure_valid(
+                    partial_points,
+                    frequency_ghz=1.0,
+                    scan_round=1,
+                    grid=grid,
+                    closed=True,
+                    protected=False,
+                )
+            )
+            self.assertEqual(
+                select_amplifier_formal_rounds(
+                    (closed_rnd,),
+                    full_points,
+                    grid,
+                    markers_by_round={1: markers},
+                    require_all_frequencies=False,
+                    require_markers=True,
+                )[1.0],
+                r1,
+            )
+            self.assertRaises(
+                ResumeContractError,
+                select_amplifier_formal_rounds,
+                (closed_rnd,),
+                full_points,
+                grid,
+                markers_by_round={1: markers},
+                require_all_frequencies=True,
+                require_markers=True,
+            )
+
+    def test_early_stop_formula_and_fourth_point_trigger_verified(self):
+        identity = self.identity
+        grid = self._grid(frequencies=(1.0,), powers=(0.0, 10.0, 20.0, 30.0, 40.0))
+        # 仅 3 点即使压缩达标也不闭合（触发位置 index >= 3，至少 4 点采样）
+        three_pts = (
+            _amp_committed(identity, frequency=1.0, power=0.0, gain=20.0, compression_db=3.0),
+            _amp_committed(identity, frequency=1.0, power=10.0, gain=20.0, compression_db=3.0),
+            _amp_committed(identity, frequency=1.0, power=20.0, gain=20.0, compression_db=3.0),
+        )
+        self.assertFalse(
+            amplifier_frequency_round_closure_valid(
+                three_pts, frequency_ghz=1.0, scan_round=1, grid=grid, closed=True, protected=False
+            )
+        )
+        # 4 点但压缩差 2 dB < 3 dB：不满足早停公式，不闭合
+        four_weak = three_pts + (
+            _amp_committed(identity, frequency=1.0, power=30.0, gain=18.0, compression_db=3.0),
+        )
+        self.assertFalse(
+            amplifier_frequency_round_closure_valid(
+                four_weak, frequency_ghz=1.0, scan_round=1, grid=grid, closed=True, protected=False
+            )
+        )
+        # 第 4 点压缩 4.5 dB >= 3 dB：正常早停闭合，未采样的 40.0 不补写
+        four_valid = three_pts + (
+            _amp_committed(
+                identity, frequency=1.0, power=30.0, gain=15.5, compression_db=3.0, compression_reached=True
+            ),
+        )
+        self.assertTrue(
+            amplifier_frequency_round_closure_valid(
+                four_valid, frequency_ghz=1.0, scan_round=1, grid=grid, closed=True, protected=False
+            )
+        )
+        # 跳点（缺 10.0 却采了 20.0/30.0）不满足连续前缀，不闭合
+        non_prefix = (four_valid[0], four_valid[2], four_valid[3])
+        self.assertFalse(
+            amplifier_frequency_round_closure_valid(
+                non_prefix, frequency_ghz=1.0, scan_round=1, grid=grid, closed=True, protected=False
+            )
+        )
 
 
 if __name__ == "__main__":

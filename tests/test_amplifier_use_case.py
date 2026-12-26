@@ -740,3 +740,120 @@ class AmplifierMeasurementUseCaseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AmplifierProtectionPublicationBoundaryTests(unittest.TestCase):
+    """S2.4：用例层在保护触发时禁止正式保存、完成记账、产物生成与归档。"""
+
+    def _legacy_protection_use_case(self):
+        from application.measurements.amplifier_scan_plan import AmplifierScanPoint
+        from domain.measurement.values import PowerDbm
+
+        instrument = _Instrument()
+        # 无驱动模式 dut_input = dut_target；令目标点本身越限以触发真实保护。
+        inputs = amplifier_inputs(
+            frequency_ghz=1.0,
+            start_power_dbm=0.0,
+            stop_power_dbm=10.0,
+            step_db=10.0,
+            max_input_power_dbm=5.0,
+            supplies=(("PS1", "CH2"),),
+            drain=("PS1", "CH2"),
+        )
+        recorder = RecordingStageRecorder("run-amplifier")
+        stage_repo = _StageRepository()
+        artifacts = _ArtifactStore()
+        repo = _Repository()
+        request = _request(
+            instrument,
+            recorder=recorder,
+            stage_repository=stage_repo,
+            artifacts=artifacts,
+            repository=repo,
+        )
+        request = replace(request, inputs=inputs)
+        use_case = AmplifierMeasurementUseCase(request, sleep_fn=lambda _: None)
+        return use_case, instrument, recorder, stage_repo, artifacts, repo
+
+    def test_legacy_protection_raises_protection_error_and_never_saves_or_archives(self):
+        from application.measurements.amplifier_service import AmplifierProtectionError
+        from application.measurements.amplifier_scan_plan import AmplifierScanPoint
+        from domain.measurement.values import PowerDbm
+
+        use_case, instrument, recorder, stage_repo, artifacts, repo = self._legacy_protection_use_case()
+        custom_points = (
+            AmplifierScanPoint(PowerDbm(-20.0), PowerDbm(-20.0), None),
+            AmplifierScanPoint(PowerDbm(20.0), PowerDbm(20.0), None),
+        )
+        use_case.inputs = replace(
+            use_case.inputs,
+            max_dut_input_power=PowerDbm(10.0),
+        )
+        use_case._service.inputs = use_case.inputs
+        patched_plans = {
+            frequency: custom_points for frequency in use_case.inputs.frequencies
+        }
+        with patch(
+            "application.measurements.amplifier_service.plan_amplifier_run_points",
+            return_value=patched_plans,
+        ):
+            with self.assertRaises(AmplifierProtectionError):
+                use_case.measure_all_frequencies()
+        self.assertEqual(instrument.measured, 1, "触发保护的第二个点不得执行采样")
+        self.assertEqual(stage_repo.saved, [])
+        self.assertEqual(artifacts.calls, [])
+        self.assertEqual(recorder.completed, [])
+        self.assertEqual(recorder.stage_references, [])
+        self.assertEqual(recorder.completed_runs, 0)
+        self.assertEqual(repo.calls, [], "保护结果绝不写入 legacy result_repository")
+        self.assertEqual(len(recorder.failed), 1)
+        self.assertTrue(use_case.last_cleanup_record is not None)
+        self.assertGreater(instrument.close_calls, 0)
+
+    def test_legacy_protection_after_valid_prefix_does_not_calculate_protected_sweep(self):
+        from application.measurements.amplifier_service import AmplifierProtectionError
+        from application.measurements.amplifier_scan_plan import AmplifierScanPoint
+        from domain.measurement.values import PowerDbm
+        import domain.measurement.calculations as dc
+        from unittest.mock import patch as _patch
+
+        inputs = amplifier_inputs(
+            frequency_ghz=1.0,
+            start_power_dbm=-20.0,
+            stop_power_dbm=-10.0,
+            step_db=5.0,
+            max_input_power_dbm=10.0,
+            supplies=(("PS1", "CH2"),),
+            drain=("PS1", "CH2"),
+        )
+        # 把第 3 个点的 driver_output（dut_input）抬到 50 dBm 触发保护，前 2 点正常采样。
+        custom_points = (
+            AmplifierScanPoint(PowerDbm(-20.0), PowerDbm(-20.0), None),
+            AmplifierScanPoint(PowerDbm(-15.0), PowerDbm(-15.0), None),
+            AmplifierScanPoint(PowerDbm(-10.0), PowerDbm(-10.0), PowerDbm(50.0)),
+        )
+        instrument = _Instrument()
+        use_case, recorder, stage_repo, artifacts = None, None, None, None
+        recorder = RecordingStageRecorder("run-amplifier")
+        stage_repo = _StageRepository()
+        artifacts = _ArtifactStore()
+        repo = _Repository()
+        request = replace(
+            _request(instrument, recorder=recorder, stage_repository=stage_repo, artifacts=artifacts, repository=repo),
+            inputs=inputs,
+        )
+        use_case = AmplifierMeasurementUseCase(request, sleep_fn=lambda _: None)
+        patched_plans = {frequency: custom_points for frequency in inputs.frequencies}
+        with _patch(
+            "application.measurements.amplifier_service.plan_amplifier_run_points",
+            return_value=patched_plans,
+        ), _patch.object(
+            dc, "calculate_compression_result", wraps=dc.calculate_compression_result
+        ) as calc_spy:
+            with self.assertRaises(AmplifierProtectionError):
+                use_case.measure_all_frequencies()
+        self.assertEqual(calc_spy.call_count, 0, "已有 2 点有效采样但触发保护时也不得调用压缩计算")
+        self.assertEqual(stage_repo.saved, [])
+        self.assertEqual(artifacts.calls, [])
+        self.assertEqual(repo.calls, [])
+        self.assertEqual(recorder.completed_runs, 0)

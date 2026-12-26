@@ -324,14 +324,25 @@ class AmplifierRecoveryCoordinator:
         sweep: Callable[[], _T],
         *,
         frequency: Frequency,
+        on_before_retry: Callable[[], None] | None = None,
     ) -> _T:
         """执行一次扫描；通信故障被恢复后重扫同一频点。
 
         缺少对应恢复端口时原故障直接上抛。被恢复消费的故障若还带有清理失败
         事实，必须转移到随后上抛的恢复异常上，不能因为重试而丢失。
+        ``on_before_retry``（S2.4）在每次恢复成功、即将发起下一次整频点扫描前
+        调用（默认 ``None`` 完全兼容旧调用方）：用于把上一轮未完成轮标为
+        ``INTERRUPTED`` 并分配新轮次，保证整频点重扫落在独立新 ``ScanRound``。
+        首次扫描前不调用；恢复本身抛异常时不调用（不会发起重试扫描）。
         """
+        if on_before_retry is not None and not callable(on_before_retry):
+            raise TypeError("on_before_retry 必须是可调用对象或 None")
+        retry_prepared = False
         while True:
             self._check_cancelled()
+            if retry_prepared and on_before_retry is not None:
+                on_before_retry()
+            retry_prepared = False
             try:
                 return sweep()
             except PowerCommunicationError as error:
@@ -340,6 +351,7 @@ class AmplifierRecoveryCoordinator:
                     raise
                 try:
                     self.recover_power(error, frequency)
+                    retry_prepared = True
                 finally:
                     recovery_error = sys.exception()
                     if recovery_error is not None:
@@ -352,6 +364,7 @@ class AmplifierRecoveryCoordinator:
                     raise
                 try:
                     self.recover_spectrum(error, frequency)
+                    retry_prepared = True
                 finally:
                     recovery_error = sys.exception()
                     if recovery_error is not None:

@@ -943,12 +943,12 @@ def select_formal_result_round(
     *,
     stage_task_id: str,
 ) -> ScanRound:
-    """选择正式结果轮次；仅驱放映射允许跨轮，非驱放维持单轮语义。
+    """选择代表阶段的正式轮次概览；驱放/主功放允许多个完成非保护轮。
 
-    - 线损/主功放：只允许唯一一个完成且非保护的有效轮次进入正式结果；
-    - 驱放映射：同一频点可能跨轮重试，正式结果按频点选择最新完整非保护轮
-      （由 :func:`select_driver_mapping_formal_rounds` 结合点事实核验）；这里返回
-      这些贡献轮次中最新的完成非保护轮作为阶段正式结果轮次。
+    - 线损：只允许唯一一个完成且非保护的有效轮次进入正式结果；
+    - 驱放映射/主功放：逐频点可跨轮闭合，完整正式来源由
+      :func:`select_driver_mapping_formal_rounds` / :func:`select_amplifier_formal_rounds`
+      核验；本函数返回其中最新的完成非保护轮作为阶段代表轮次。
     """
     parse_stage_task_id(stage_task_id)
     _run_id, stage = parse_stage_task_id(stage_task_id)
@@ -961,7 +961,7 @@ def select_formal_result_round(
     valid = [item for item in items if item.is_valid_completed]
     if not valid:
         raise ResumeContractError("没有完整有效的扫描轮次可进入正式结果")
-    if stage == STAGE_DRIVER_MAPPING:
+    if stage in (STAGE_DRIVER_MAPPING, STAGE_AMPLIFIER):
         return max(valid, key=lambda item: item.scan_round)
     if len(valid) > 1:
         raise ResumeContractError("只允许一个完成且非保护的有效轮次进入正式结果")
@@ -1930,26 +1930,588 @@ class CompletionAssessment:
         )
 
 
-def _valid_points_complete(
-    stage: str,
-    progress: ProgressSnapshot,
-    grid: PlannedMeasurementGrid,
-) -> bool:
-    """有效点完成判据。
+# ---------------------------------------------------------------------------
+# 主功放逐频点选轮、累计进度与完成边界（S2.4 用户定案）
+# ---------------------------------------------------------------------------
 
-    - 线损/驱放：沿用严格判据，已计入点数必须等于冻结计划总数；
-    - 主功放：允许压缩早停造成计划功率点少于计划总数，但本轮必须覆盖全部
-      冻结频点，且每个已闭合频点至少有一条计入的有效目标数据。当前实现只
-      接受由持久数据推导的 ``valid_frequencies``，调用方不能只凭 flags 放行。
+_AMPLIFIER_POWER_EPSILON_DB = 1e-9
+AMPLIFIER_SMALL_SIGNAL_BASELINE_POINTS = 3
+
+
+def _same_amplifier_power(left: float, right: float) -> bool:
+    return abs(float(left) - float(right)) <= _AMPLIFIER_POWER_EPSILON_DB
+
+
+def _match_amplifier_power(value: float | None, powers: tuple[float, ...]) -> float | None:
+    if value is None:
+        return None
+    for power in powers:
+        if _same_amplifier_power(value, power):
+            return power
+    return None
+
+
+def _validate_amplifier_round_inputs(
+    rounds: Iterable[ScanRound],
+    points: Iterable[CommittedPoint],
+    grid: PlannedMeasurementGrid,
+) -> tuple[tuple[ScanRound, ...], tuple[CommittedPoint, ...]]:
+    if not isinstance(grid, PlannedMeasurementGrid):
+        raise ResumeContractError("grid 必须是 PlannedMeasurementGrid")
+    if grid.stage != STAGE_AMPLIFIER:
+        raise ResumeContractError("主功放逐频点完成判据只适用于 amplifier 阶段")
+    round_items = tuple(rounds)
+    seen_rounds: set[int] = set()
+    for item in round_items:
+        if not isinstance(item, ScanRound):
+            raise ResumeContractError("rounds 必须全部是 ScanRound")
+        if item.stage_task_id != grid.stage_task_id:
+            raise ResumeContractError("轮次必须属于目标阶段任务")
+        if item.scan_round in seen_rounds:
+            raise ResumeContractError("同一阶段任务的扫描轮次号不能重复")
+        seen_rounds.add(item.scan_round)
+    point_items = tuple(points)
+    for item in point_items:
+        if not isinstance(item, CommittedPoint):
+            raise ResumeContractError("points 必须全部是 CommittedPoint")
+        if item.point.stage_task_id != grid.stage_task_id:
+            raise ResumeContractError("点事实必须属于目标阶段任务")
+        if item.point.measurement_type != STAGE_SPECS[STAGE_AMPLIFIER].measurement_type:
+            raise ResumeContractError("点事实 measurement_type 与主功放阶段不一致")
+    return round_items, point_items
+
+
+def amplifier_round_valid_power_points(
+    points: Iterable[CommittedPoint],
+    *,
+    frequency_ghz: float,
+    scan_round: int,
+    grid: PlannedMeasurementGrid,
+) -> dict[float, CommittedPoint]:
+    """返回指定轮次/频点内属于冻结功率网格的有效已提交点（按计划功率去重）。"""
+    powers = tuple(float(value) for value in grid.power_points_dbm)
+    found: dict[float, CommittedPoint] = {}
+    for item in points:
+        if not item.is_counted_valid_point:
+            continue
+        if item.point.scan_round != scan_round:
+            continue
+        if not _same_amplifier_power(item.point.frequency_ghz, frequency_ghz):
+            continue
+        matched = _match_amplifier_power(item.point.power_dbm, powers)
+        if matched is not None:
+            found[matched] = item
+    return found
+
+
+def _amplifier_point_value(values: Mapping[str, Any], key: str) -> float:
+    value = values[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ResumeContractError(f"主功放点正文 {key} 必须是有限数值")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ResumeContractError(f"主功放点正文 {key} 必须是有限数值")
+    return number
+
+
+def _amplifier_rebuild_mapping_valid(value: Any) -> bool:
+    """``voltages``/``currents`` 重建输入契约：非空值必须为叶值有限的映射。"""
+    if value is None:
+        return True
+    if not isinstance(value, Mapping):
+        return False
+    for item in value.values():
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return False
+        if not math.isfinite(float(item)):
+            return False
+    return True
+
+
+def _amplifier_point_rebuild_fields_valid(values: Mapping[str, Any]) -> bool:
+    """主功放正式结果重建（``_rebuild_frequency_result`` 与结果 DTO 列校验）的附带字段契约。
+
+    - ``sg_power_dbm``/``efficiency_percent``/``dc_power_w`` 缺失或为 ``None`` 时沿用
+      ``_rebuild_frequency_result`` 既有回退；一旦给出非 ``None`` 值，必须是有限且非
+      布尔的数值（字符串数字、bool、NaN/inf、列表/字典一律不闭合）；
+    - ``voltages``/``currents`` 缺失或为 ``None`` 时回退为空映射；一旦给出非 ``None``
+      值，必须是叶值为有限非布尔数值的映射（list、标量、字符串、bool、非数值叶值均拒绝）。
     """
-    if stage == STAGE_AMPLIFIER:
-        frequencies = set(progress.valid_frequencies)
-        return (
-            progress.committed_valid_points > 0
-            and progress.committed_valid_points >= len(frequencies)
-            and frequencies == set(grid.frequencies)
+    for key in ("sg_power_dbm", "efficiency_percent", "dc_power_w"):
+        if key in values and values[key] is not None:
+            try:
+                _amplifier_point_value(values, key)
+            except (KeyError, ResumeContractError, TypeError, ValueError, OverflowError):
+                return False
+    for key in ("voltages", "currents"):
+        if key in values and not _amplifier_rebuild_mapping_valid(values[key]):
+            return False
+    return True
+
+
+def amplifier_point_body_values_valid(
+    power_dbm: float,
+    values: Mapping[str, Any],
+) -> bool:
+    """按身份功率与正文值复核主功放点 canonical 与正式结果可重建性（存储同源共用）。
+
+    只有满足该判据的点正文才能构成闭合轮次进入 ``valid_frequencies``，保证闭合
+    事实与实际可重建/可发布正式结果严格一致。
+    """
+    if not isinstance(values, Mapping):
+        return False
+    try:
+        target_body = _amplifier_point_value(values, "target_input_power_dbm")
+        gain = _amplifier_point_value(values, "gain_db")
+        output = _amplifier_point_value(values, "output_power_dut_dbm")
+        input_dut = (
+            _amplifier_point_value(values, "input_power_dut_dbm")
+            if "input_power_dut_dbm" in values
+            else target_body
         )
-    return progress.all_planned_points_valid
+    except (KeyError, ResumeContractError, TypeError, ValueError, OverflowError):
+        return False
+    return (
+        abs(target_body - float(power_dbm)) <= _AMPLIFIER_POWER_EPSILON_DB
+        and abs(gain - (output - input_dut)) <= 1e-6
+        and _amplifier_point_rebuild_fields_valid(values)
+    )
+
+
+def amplifier_point_body_valid(
+    point: LogicalPointIdentity,
+    values: Mapping[str, Any],
+) -> bool:
+    """闭合/正式结果处的 canonical 主功放点正文与身份功率自洽复核。
+
+    只在频点闭合复核、正式结果重建与完成守卫处严格核验；通用 ``commit_point``
+    写入接口不强制所有调用方使用 canonical 字段名，保持基础契约兼容。
+    """
+    if point.power_dbm is None:
+        return False
+    return amplifier_point_body_values_valid(float(point.power_dbm), values)
+
+
+def _amplifier_early_stop_valid(
+    valid_points: Mapping[float, CommittedPoint],
+    ordered_pows: list[float],
+) -> bool:
+    """复核正常压缩早停：至少第 4 点触发，满足既有小信号基线压缩公式。
+
+    触发位置对齐 ``amplifier_service.py``（``baseline`` 取前 3 点均值，
+    ``index >= baseline_points`` 即第 4 点起触发），不补写未采样功率点。
+    """
+    count = len(ordered_pows)
+    if count <= AMPLIFIER_SMALL_SIGNAL_BASELINE_POINTS:
+        return False
+    last_values = valid_points[ordered_pows[-1]].values
+    compression_raw = last_values.get("compression_db")
+    if compression_raw is None:
+        return False
+    try:
+        compression_db = _amplifier_point_value(last_values, "compression_db")
+        gains = [
+            _amplifier_point_value(valid_points[power].values, "gain_db")
+            for power in ordered_pows
+        ]
+    except (KeyError, ResumeContractError, TypeError, ValueError, OverflowError):
+        return False
+    if compression_db <= 0:
+        return False
+    baseline = (
+        sum(gains[:AMPLIFIER_SMALL_SIGNAL_BASELINE_POINTS])
+        / AMPLIFIER_SMALL_SIGNAL_BASELINE_POINTS
+    )
+    return (baseline - gains[-1]) >= compression_db - 1e-9
+
+
+def amplifier_frequency_round_closure_valid(
+    points: Iterable[CommittedPoint],
+    *,
+    frequency_ghz: float,
+    scan_round: int,
+    grid: PlannedMeasurementGrid,
+    closed: bool,
+    protected: bool,
+) -> bool:
+    """独立复核主功放某轮某频点的闭合事实（S2.4 短网格/早停/保护规则）。
+
+    - 保护中止（轮次保护标志或 ``protected=True``）、主动声明未闭合一律不闭合；
+    - 计划 1–2 点短网格只有扫满全部计划点才可闭合；
+    - 计划 >=3 点网格：未采满时必须是从首计划功率点开始的连续前缀、至少包含
+      第 4 个采样点（``index >= 3``）且满足压缩早停公式；绝不补写未采样点；
+    - 闭合频点的每个点正文必须满足 canonical 实测值与身份自洽。
+    """
+    if protected or not closed:
+        return False
+    powers = tuple(float(value) for value in grid.power_points_dbm)
+    valid_points = amplifier_round_valid_power_points(
+        points, frequency_ghz=frequency_ghz, scan_round=scan_round, grid=grid
+    )
+    count = len(valid_points)
+    if count == 0:
+        return False
+    ordered_pows = [power for power in powers if power in valid_points]
+    total = len(powers)
+    for power in ordered_pows:
+        if not amplifier_point_body_valid(
+            valid_points[power].point, valid_points[power].values
+        ):
+            return False
+    if count == total:
+        return True
+    if total < AMPLIFIER_SMALL_SIGNAL_BASELINE_POINTS:
+        return False
+    if ordered_pows != list(powers[:count]):
+        return False
+    return _amplifier_early_stop_valid(valid_points, ordered_pows)
+
+
+def _amplifier_views_and_buckets(
+    round_items: tuple[ScanRound, ...],
+    point_items: tuple[CommittedPoint, ...],
+    grid: PlannedMeasurementGrid,
+    markers_by_round: Mapping[int, CompletionMarkers] | None = None,
+    *,
+    require_markers: bool = False,
+) -> tuple[
+    dict[float, tuple[ScanRound | None, bool, tuple[float, ...], ScanRound | None]],
+    dict[tuple[int, float], dict[float, CommittedPoint]],
+]:
+    """按频点派生 ``(progress_round, progress_closed, progress_powers, formal_round)`` 与预分桶点索引。
+
+    - 每个频点取 ``scan_round`` 最大的有点轮次作为进度选中轮：新轮一旦建立即替代
+      该频点所有旧轮（旧 IN_PROGRESS/中断/保护轮只读、不计进度），避免旧未完成轮
+      抢占新闭合轮进度或跨轮点数叠加超过计划网格；
+    - 选中轮为 `PROTECTION_ABORTED` 时不计进度；为 ``IN_PROGRESS``/``INTERRUPTED``
+      时按该轮已提交有效网格点计进度（未闭合）；
+    - 选中轮为 ``COMPLETED`` 且通过闭合判据时计该轮闭合点集并集与闭合频点；否则
+      该频点不计进度（无闭合旧轮兜底混入进度）；
+    - 正式曲线轮独立取最新 ``is_valid_completed``、具备完成标记（传入
+      ``markers_by_round`` 或 ``require_markers=True`` 时强制）且点闭合复核通过的轮次。
+    """
+    valid_points = tuple(
+        item for item in point_items if item.is_counted_valid_point
+    )
+    progress_map = markers_by_round if markers_by_round is not None else {}
+
+    # 按 (scan_round, frequency) 预分桶，避免 O(频点×轮次×全量点) 嵌套扫描。
+    grouped: dict[tuple[int, float], dict[float, CommittedPoint]] = {}
+    rounds_with_points: set[int] = set()
+    powers_grid = tuple(float(v) for v in grid.power_points_dbm)
+    power_lookup: dict[float, float] = {round(value, 9): value for value in powers_grid}
+    freq_lookup: dict[float, float] = {
+        round(float(value), 9): float(value) for value in grid.frequencies
+    }
+    round_map = {item.scan_round: item for item in round_items}
+    for item in valid_points:
+        matched_round = round_map.get(item.point.scan_round)
+        if matched_round is None or item.point.power_dbm is None:
+            continue
+        matched_power = power_lookup.get(round(float(item.point.power_dbm), 9))
+        if matched_power is None:
+            matched_power = _match_amplifier_power(item.point.power_dbm, powers_grid)
+        grid_freq = freq_lookup.get(round(float(item.point.frequency_ghz), 9))
+        if matched_power is None or grid_freq is None:
+            continue
+        key = (matched_round.scan_round, grid_freq)
+        grouped.setdefault(key, {})[matched_power] = item
+        rounds_with_points.add(matched_round.scan_round)
+
+    sorted_rounds = [
+        item for item in sorted(round_items, key=lambda r: r.scan_round)
+        if item.scan_round in rounds_with_points
+    ]
+
+    views: dict[float, tuple[ScanRound | None, bool, tuple[float, ...], ScanRound | None]] = {}
+    for frequency in grid.frequencies:
+        freq_key = float(frequency)
+        freq_rounds = [
+            item for item in sorted_rounds
+            if (item.scan_round, freq_key) in grouped
+        ]
+
+        def round_is_closed(candidate: ScanRound) -> bool:
+            if not candidate.is_valid_completed or candidate.protection_triggered:
+                return False
+            if candidate.scan_round in progress_map:
+                if not progress_map[candidate.scan_round].is_frequency_completed(frequency):
+                    return False
+            elif require_markers:
+                return False
+            bucket = grouped.get((candidate.scan_round, freq_key), {})
+            return amplifier_frequency_round_closure_valid(
+                tuple(bucket.values()),
+                frequency_ghz=frequency,
+                scan_round=candidate.scan_round,
+                grid=grid,
+                closed=True,
+                protected=False,
+            )
+
+        formal_round: ScanRound | None = None
+        for candidate in reversed(freq_rounds):
+            if round_is_closed(candidate):
+                formal_round = candidate
+                break
+
+        progress_round: ScanRound | None = None
+        progress_closed = False
+        progress_powers: tuple[float, ...] = ()
+        if freq_rounds:
+            candidate = freq_rounds[-1]
+            bucket = grouped.get((candidate.scan_round, freq_key), {})
+            if bucket and candidate.status is not ScanRoundStatus.PROTECTION_ABORTED:
+                if candidate.is_valid_completed and not candidate.protection_triggered:
+                    progress_round = candidate
+                    progress_closed = round_is_closed(candidate)
+                    progress_powers = tuple(p for p in powers_grid if p in bucket)
+                elif candidate.status in (
+                    ScanRoundStatus.IN_PROGRESS,
+                    ScanRoundStatus.INTERRUPTED,
+                ):
+                    progress_round = candidate
+                    progress_closed = False
+                    progress_powers = tuple(p for p in powers_grid if p in bucket)
+
+        views[frequency] = (
+            progress_round,
+            progress_closed,
+            progress_powers,
+            formal_round,
+        )
+    return views, grouped
+
+
+def _amplifier_frequency_views(
+    round_items: tuple[ScanRound, ...],
+    point_items: tuple[CommittedPoint, ...],
+    grid: PlannedMeasurementGrid,
+    markers_by_round: Mapping[int, CompletionMarkers] | None = None,
+    *,
+    require_markers: bool = False,
+) -> dict[float, tuple[ScanRound | None, bool, tuple[float, ...], ScanRound | None]]:
+    return _amplifier_views_and_buckets(
+        round_items,
+        point_items,
+        grid,
+        markers_by_round,
+        require_markers=require_markers,
+    )[0]
+
+
+def select_amplifier_formal_rounds(
+    rounds: Iterable[ScanRound],
+    points: Iterable[CommittedPoint],
+    grid: PlannedMeasurementGrid,
+    *,
+    markers_by_round: Mapping[int, CompletionMarkers] | None = None,
+    require_all_frequencies: bool = True,
+    require_markers: bool = False,
+    protection: ProtectionRecord | None = None,
+) -> dict[float, ScanRound]:
+    """主功放正式曲线逐频点选轮：最新已完成、非保护且有效闭合的扫描轮次。
+
+    全阶段完成由这些选中轮覆盖全部冻结频点判定；保护/中断/被替代旧轮本身
+    不进入正式曲线。``require_markers=True`` 时要求对应轮 ``CompletionMarkers``
+    显式包含该频点；``protection`` 为活动保护时拒绝全量选轮。
+    """
+    round_items, point_items = _validate_amplifier_round_inputs(
+        rounds, points, grid
+    )
+    views = _amplifier_frequency_views(
+        round_items,
+        point_items,
+        grid,
+        markers_by_round,
+        require_markers=require_markers,
+    )
+    selected: dict[float, ScanRound] = {}
+    problems: list[str] = []
+    for frequency in grid.frequencies:
+        _pr, _pc, _powers, formal_round = views[frequency]
+        if formal_round is not None:
+            selected[frequency] = formal_round
+        else:
+            problems.append(f"{frequency:g} GHz 缺少已完成非保护的有效闭合轮")
+    if protection is not None and protection.blocks_resume:
+        problems.append("存在未由操作者清除的活动保护状态")
+    if require_all_frequencies and problems:
+        raise ResumeContractError("主功放正式曲线未完成: " + "; ".join(problems))
+    return selected
+
+
+def select_amplifier_progress_rounds(
+    rounds: Iterable[ScanRound],
+    points: Iterable[CommittedPoint],
+    grid: PlannedMeasurementGrid,
+    *,
+    markers_by_round: Mapping[int, CompletionMarkers] | None = None,
+    require_markers: bool = False,
+) -> dict[float, ScanRound]:
+    """主功放累计进度选轮：仅返回当前计入进度的选中轮次（按频点）。"""
+    round_items, point_items = _validate_amplifier_round_inputs(
+        rounds, points, grid
+    )
+    views = _amplifier_frequency_views(
+        round_items,
+        point_items,
+        grid,
+        markers_by_round,
+        require_markers=require_markers,
+    )
+    return {
+        frequency: progress_round
+        for frequency, (progress_round, _closed, powers, _formal) in views.items()
+        if progress_round is not None and powers
+    }
+
+
+def amplifier_progress_union_points(
+    rounds: Iterable[ScanRound],
+    points: Iterable[CommittedPoint],
+    grid: PlannedMeasurementGrid,
+    *,
+    markers_by_round: Mapping[int, CompletionMarkers] | None = None,
+    require_markers: bool = False,
+) -> tuple[CommittedPoint, ...]:
+    """返回主功放进度并集中的有效点（每频点只取选中轮，按逻辑坐标排序）。"""
+    round_items, point_items = _validate_amplifier_round_inputs(
+        rounds, points, grid
+    )
+    views, grouped = _amplifier_views_and_buckets(
+        round_items,
+        point_items,
+        grid,
+        markers_by_round,
+        require_markers=require_markers,
+    )
+    union: list[CommittedPoint] = []
+    for frequency in grid.frequencies:
+        progress_round, _closed, powers, _formal = views[frequency]
+        if progress_round is None:
+            continue
+        bucket = grouped.get((progress_round.scan_round, float(frequency)), {})
+        for power in powers:
+            if power in bucket:
+                union.append(bucket[power])
+    return tuple(union)
+
+
+def amplifier_progress_summary(
+    rounds: Iterable[ScanRound],
+    points: Iterable[CommittedPoint],
+    grid: PlannedMeasurementGrid,
+    *,
+    markers_by_round: Mapping[int, CompletionMarkers] | None = None,
+    require_markers: bool = False,
+) -> tuple[tuple[CommittedPoint, ...], tuple[float, ...]]:
+    """返回主功放进度并集点与当前已闭合有效频点元组（与存储共用同一实现）。"""
+    round_items, point_items = _validate_amplifier_round_inputs(
+        rounds, points, grid
+    )
+    views, grouped = _amplifier_views_and_buckets(
+        round_items,
+        point_items,
+        grid,
+        markers_by_round,
+        require_markers=require_markers,
+    )
+    union: list[CommittedPoint] = []
+    closed_frequencies: list[float] = []
+    for frequency in grid.frequencies:
+        progress_round, progress_closed, powers, _formal = views[frequency]
+        if progress_round is not None:
+            bucket = grouped.get((progress_round.scan_round, float(frequency)), {})
+            for power in powers:
+                if power in bucket:
+                    union.append(bucket[power])
+            if progress_closed:
+                closed_frequencies.append(frequency)
+    return tuple(union), tuple(closed_frequencies)
+
+
+def _amplifier_completion_flags(
+    round_items: tuple[ScanRound, ...],
+    point_items: tuple[CommittedPoint, ...] | None,
+    grid: PlannedMeasurementGrid,
+    progress: ProgressSnapshot,
+    protection: ProtectionRecord | None,
+    *,
+    markers_by_round: Mapping[int, CompletionMarkers] | None = None,
+    require_markers: bool = False,
+) -> tuple[bool, bool, bool, dict[float, ScanRound]]:
+    """主功放全阶段完成事实：由持久逐频点轮次、标记与点事实独立推导。"""
+    protection_cleared = protection is None or (
+        not protection.active
+        and (not protection.triggered or protection.operator_cleared)
+    )
+    if point_items is None:
+        return False, False, False, {}
+    try:
+        round_items, point_items = _validate_amplifier_round_inputs(
+            round_items, point_items, grid
+        )
+    except ResumeContractError:
+        return False, False, False, {}
+    union_points, closed_progress_freqs = amplifier_progress_summary(
+        round_items,
+        point_items,
+        grid,
+        markers_by_round=markers_by_round,
+        require_markers=require_markers,
+    )
+    if markers_by_round is None:
+        # 未传逐轮持久 marker 映射（如冻结端口服务侧）：以 ``progress.valid_frequencies``
+        # 为权威持久闭合频点集（存储已按 marker-required 与最新进度选中轮计算），再与
+        # 点/轮次闭合事实取交集，避免把缺完成标记的 COMPLETED 轮误判为已闭合。
+        progress_valid = {float(value) for value in progress.valid_frequencies}
+        effective_closed_freqs = tuple(
+            float(value) for value in closed_progress_freqs if float(value) in progress_valid
+        )
+        progress_consistent = (
+            progress.committed_valid_points == len(union_points)
+        )
+    else:
+        effective_closed_freqs = closed_progress_freqs
+        progress_consistent = (
+            progress.committed_valid_points == len(union_points)
+            and tuple(float(value) for value in progress.valid_frequencies)
+            == closed_progress_freqs
+        )
+    # S2.4 主控 B1 裁决：完成口径统一以各频点最新进度选中轮的闭合事实为准；
+    # 旧 COMPLETED 轮不能在后继 IN_PROGRESS/INTERRUPTED 轮存在时把该频点算作已完成。
+    closed_set = set(effective_closed_freqs)
+    grid_complete = (
+        closed_set == set(float(f) for f in grid.frequencies) and protection_cleared
+    )
+    formal_selected = {
+        frequency: rnd
+        for frequency, rnd in select_amplifier_formal_rounds(
+            round_items,
+            point_items,
+            grid,
+            markers_by_round=markers_by_round,
+            require_all_frequencies=False,
+            require_markers=require_markers,
+            protection=None,
+        ).items()
+        if frequency in closed_set
+    }
+    complete_valid_round_exists = grid_complete and all(
+        item.is_valid_completed for item in formal_selected.values()
+    )
+    valid_points_complete = (
+        grid_complete
+        and progress_consistent
+        and len(effective_closed_freqs) == len(grid.frequencies)
+    )
+    return (
+        valid_points_complete,
+        grid_complete,
+        complete_valid_round_exists,
+        formal_selected,
+    )
 
 
 def _driver_mapping_completion_flags(
@@ -1990,13 +2552,18 @@ def evaluate_measurement_completion(
     rounds: Iterable[ScanRound],
     protection: ProtectionRecord | None = None,
     points: Iterable[CommittedPoint] | None = None,
+    amplifier_round_markers: Iterable[CompletionMarkers] | None = None,
 ) -> CompletionAssessment:
     """综合有效点、网格、轮次与保护状态判定测量完成/可发布。
 
-    - 线损/主功放保持当前单轮完成语义；
+    - 线损保持单轮完成语义；
     - 驱放映射按 ``points`` 中的持久化逐频点轮次/点事实独立核验：每个冻结频点
       各自取最新非保护轮覆盖全部目标输入且同轮存在 raw probe，跨频点可来自不同
       轮次；``ProgressSnapshot``/``CompletionMarkers`` 仍只表示当前扫描轮概览。
+    - 主功放（S2.4）按持久逐频点选中有效闭合轮并集核验：正式曲线逐频点取最新
+      已完成非保护有效闭合轮，进度取选中有效轮并集；``all_planned_points_valid``
+      对正常压缩早停可为假，不单独否决主功放完成；保护未清除一律不完成；未提供
+      ``points`` 时不凭调用方 markers/flags 判定完成。
     """
     if not isinstance(markers, CompletionMarkers):
         raise ResumeContractError("markers 必须是 CompletionMarkers")
@@ -2032,8 +2599,34 @@ def evaluate_measurement_completion(
             grid_complete,
             complete_valid_round_exists,
         ) = _driver_mapping_completion_flags(round_items, points, grid)
+    elif stage == STAGE_AMPLIFIER:
+        point_items: tuple[CommittedPoint, ...] | None = None
+        if points is not None:
+            try:
+                point_items = tuple(points)
+            except TypeError:
+                point_items = None
+        amplifier_markers_by_round = {
+            item.scan_round: item for item in tuple(amplifier_round_markers or ())
+        }
+        (
+            valid_points_complete,
+            grid_complete,
+            complete_valid_round_exists,
+            _formal_selected,
+        ) = _amplifier_completion_flags(
+            round_items,
+            point_items,
+            grid,
+            progress,
+            protection,
+            markers_by_round=(
+                amplifier_markers_by_round if amplifier_round_markers is not None else None
+            ),
+            require_markers=amplifier_round_markers is not None,
+        )
     else:
-        valid_points_complete = _valid_points_complete(stage, progress, grid)
+        valid_points_complete = progress.all_planned_points_valid
         grid_complete = progress.markers.is_grid_complete(grid)
         try:
             selected = select_formal_result_round(round_items, stage_task_id=stage_task_id)
@@ -2268,6 +2861,7 @@ TASK_SCOPED_TABLE_RULES: Mapping[str, str] = MappingProxyType(
 )
 
 __all__ = [
+    "AMPLIFIER_SMALL_SIGNAL_BASELINE_POINTS",
     "DELIVERY_CONFLICT_DETECTION_ENTRY",
     "DELIVERY_CONFLICT_HANDLING_STEP",
     "DELIVERY_CONFLICT_INTENT_STATUS",
@@ -2326,6 +2920,11 @@ __all__ = [
     "StageSpec",
     "StageTaskIdentity",
     "TaskDeliveryStatus",
+    "amplifier_frequency_round_closure_valid",
+    "amplifier_point_body_valid",
+    "amplifier_progress_summary",
+    "amplifier_progress_union_points",
+    "amplifier_round_valid_power_points",
     "build_stage_task_id",
     "determine_resume_start",
     "evaluate_delivery_transition",
@@ -2334,6 +2933,8 @@ __all__ = [
     "formal_result_schema_for_stage",
     "measurement_type_for_stage",
     "parse_stage_task_id",
+    "select_amplifier_formal_rounds",
+    "select_amplifier_progress_rounds",
     "select_driver_mapping_formal_rounds",
     "select_formal_result_round",
     "validate_run_id_for_resume",

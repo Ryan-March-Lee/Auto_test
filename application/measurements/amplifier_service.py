@@ -21,12 +21,17 @@ from __future__ import annotations
 import logging
 import sys
 from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from application.dto.measurement_events import (
+    MessageEvent,
     RealtimeDataEvent,
     StoppedEvent,
 )
+from application.dto.resume import DeliveryTransitionRequest
+from application.errors import MeasurementError
 from application.ports.cancellation import MeasurementCancelled
 from application.ports.measurement_session import (
     CleanupRecord,
@@ -44,9 +49,13 @@ from application.measurements.cleanup import (
 from application.measurements.amplifier_recovery import AmplifierRecoveryCoordinator
 from application.measurements.amplifier_scan_plan import (
     AmplifierScanPoint,
+    pending_amplifier_resume_frequencies,
     plan_amplifier_run_points,
     plan_amplifier_scan_points,
+    planned_amplifier_grid,
 )
+from application.ports.resume_store import ResumeStoreError
+from application.resume.checkpoint import PointCommitAdapter
 from application.measurements.driver_target_grid import require_driver_target_grid
 from application.measurements.service_base import (
     DEFAULT_MEASUREMENT_SPAN_MHZ,
@@ -75,9 +84,71 @@ from application.ports.measurement_instrument import (
     SIGNAL_MEASUREMENT_CAPABILITIES,
     MeasurementInstrumentPort,
 )
+from domain.resume.models import (
+    POINT_KIND_TARGET,
+    STAGE_AMPLIFIER,
+    STAGE_SPECS,
+    AttemptOutcome,
+    CommittedPoint,
+    CompletionMarkers,
+    LogicalPointIdentity,
+    PlannedMeasurementGrid,
+    ProtectionRecord,
+    ResumeContractError,
+    ResumeEvent,
+    ResumeFacts,
+    ResumeLifecycleState,
+    ResumeStartPosition,
+    ScanRound,
+    ScanRoundStatus,
+    TaskDeliveryStatus,
+    amplifier_frequency_round_closure_valid,
+    amplifier_progress_summary,
+    build_stage_task_id,
+    evaluate_measurement_completion,
+    evaluate_resume_transition,
+    parse_stage_task_id,
+    select_amplifier_formal_rounds,
+)
 
 
 logger = logging.getLogger("pa_auto_test." + __name__)
+
+
+class AmplifierProtectionError(MeasurementError):
+    """主功放 DUT 输入功率保护阻断（保护未清除或运行以非完整保护结束）。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str = "protection_triggered",
+        protection_result: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.protection_result = dict(protection_result) if protection_result is not None else None
+
+
+@dataclass(frozen=True)
+class _AmplifierResumePlan:
+    mode: str  # "run" | "complete_existing" | "finalize_existing"
+    pending_frequencies: tuple[Frequency, ...] = ()
+    protection_rescan: bool = False
+
+
+def _utc_now_text() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _is_protection_payload(payload: Any) -> bool:
+    return bool(
+        isinstance(payload, Mapping)
+        and (
+            payload.get("protection_triggered") is True
+            or payload.get("status") == "protection_aborted"
+        )
+    )
 
 
 class AmplifierMeasurementService(_Service):
@@ -99,7 +170,14 @@ class AmplifierMeasurementService(_Service):
     def __init__(self, inputs: AmplifierMeasurementInputs, instrument: MeasurementInstrumentPort,
                  loss_data: Mapping[str, Any],
                  driver_input: DriverMappingInput | None = None,
-                 *, configuration_snapshot: Mapping[str, Any] | None = None, **kwargs: Any):
+                 *, configuration_snapshot: Mapping[str, Any] | None = None,
+                 checkpoint: Any | None = None,
+                 stage_task_id: str | None = None,
+                 resume_store: Any | None = None,
+                 grid: PlannedMeasurementGrid | None = None,
+                 resume_safety_check_passed: bool = True,
+                 resume_explicit_continue: bool = True,
+                 **kwargs: Any):
         if not isinstance(inputs, AmplifierMeasurementInputs):
             raise TypeError(
                 "AmplifierMeasurementService 输入必须是 AmplifierMeasurementInputs，"
@@ -115,7 +193,29 @@ class AmplifierMeasurementService(_Service):
             )
         self.inputs = inputs
         kwargs.setdefault("settle_delay_s", self.default_settle_delay_s)
+        if checkpoint is not None:
+            kwargs["checkpoint"] = checkpoint
         super().__init__(inputs, instrument, **kwargs)
+        self._resume_store = resume_store
+        self._stage_task_id: str | None = None
+        self._grid: PlannedMeasurementGrid | None = None
+        self._resume_enabled = False
+        self._resume_safety_check_passed = bool(resume_safety_check_passed)
+        self._resume_explicit_continue = bool(resume_explicit_continue)
+        self._reported_storage_errors: list[ResumeStoreError] = []
+        self._allocated_rounds: set[int] = set()
+        # 仅实例内部持有的扫描上下文令牌：公开签名不暴露、不可由请求参数伪造。
+        self._internal_sweep_token = object()
+        self._round_started_at = _utc_now_text()
+        self._round_start_times: dict[int, str] = {}
+        self._last_protection_payload: dict[str, Any] | None = None
+        self._last_run_complete = False
+        self._bind_resume_checkpoint(
+            checkpoint=checkpoint,
+            stage_task_id=stage_task_id,
+            resume_store=resume_store,
+            grid=grid,
+        )
         # 校准输入在构造阶段收敛为值对象，缺字段或错误单位不会等到扫描中途才暴露；
         # 服务只保留解析后的表，不再同时持有原始文档副本。
         self.loss_table = _loss_table(loss_data)
@@ -139,6 +239,92 @@ class AmplifierMeasurementService(_Service):
             rf_output_off=self.inst_ctrl.rf_output_off,
         )
 
+    @staticmethod
+    def _store_is_read_only(store: Any) -> bool:
+        flag = getattr(store, "read_only", False)
+        value = flag() if callable(flag) else flag
+        return bool(value)
+
+    def _bind_resume_checkpoint(
+        self,
+        *,
+        checkpoint: Any | None,
+        stage_task_id: str | None,
+        resume_store: Any | None,
+        grid: PlannedMeasurementGrid | None,
+    ) -> None:
+        """绑定显式注入的续测存档；绝不从 ``checkpoint._store`` 推断存储。
+
+        - 只有显式传入 ``resume_store`` 且可读任务/进度时才进入持久续测模式；
+        - 显式 ``resume_store`` 未给 ``checkpoint`` 且非只读时，自建
+          ``PointCommitAdapter``（事件在 store 提交成功后发出）；
+        - 仅有 ``checkpoint`` 而没有显式 ``resume_store`` 时保持普通测量流程，
+          只把逐点事实委托给注入的 ``checkpoint``（若可解析 stage_task_id）。
+        """
+        adapter_stage_id = (
+            getattr(checkpoint, "stage_task_id", None)
+            if checkpoint is not None
+            else None
+        )
+        resolved_stage_id = stage_task_id or adapter_stage_id
+        if resolved_stage_id is None and (
+            resume_store is not None or grid is not None
+        ):
+            try:
+                resolved_stage_id = build_stage_task_id(self.run_id, STAGE_AMPLIFIER)
+            except ResumeContractError:
+                resolved_stage_id = None
+        if resolved_stage_id is not None:
+            run_part, stage_part = parse_stage_task_id(resolved_stage_id)
+            if stage_part != STAGE_AMPLIFIER or run_part != self.run_id:
+                raise ValueError("stage_task_id 必须是本运行的 amplifier 阶段任务")
+            self._stage_task_id = resolved_stage_id
+            default_grid = planned_amplifier_grid(self.inputs, resolved_stage_id)
+            if grid is not None:
+                if not isinstance(grid, PlannedMeasurementGrid) or grid.stage != STAGE_AMPLIFIER:
+                    raise TypeError("grid 必须是主功放 PlannedMeasurementGrid")
+                if grid.stage_task_id != resolved_stage_id:
+                    raise ValueError("grid 必须属于本阶段任务")
+                self._grid = grid
+            else:
+                self._grid = default_grid
+
+        if self.checkpoint is None and resume_store is not None and not self._store_is_read_only(resume_store):
+            if self._stage_task_id is not None and callable(getattr(resume_store, "commit_point", None)):
+                self.checkpoint = PointCommitAdapter(
+                    resume_store,
+                    stage_task_id=self._stage_task_id,
+                    event_sink=self.event_sink,
+                    request_safety_shutdown=self.request_safety_shutdown,
+                    cancellation_token=self.cancellation_token,
+                    progress_stage="scan",
+                    realtime_measurement=self.measurement_type,
+                )
+
+        if (
+            resume_store is not None
+            and self._grid is not None
+            and callable(getattr(resume_store, "read_summary", None))
+            and callable(getattr(resume_store, "load_task", None))
+            and callable(getattr(resume_store, "read_progress", None))
+        ):
+            summary = resume_store.read_summary(self._grid.stage_task_id)
+            if summary.identity.run_id != self.run_id or summary.stage != STAGE_AMPLIFIER:
+                raise ValueError("存档阶段任务身份与当前服务不一致")
+            self._resume_enabled = True
+
+    @property
+    def resume_enabled(self) -> bool:
+        return self._resume_enabled
+
+    @property
+    def stage_task_id(self) -> str | None:
+        return self._stage_task_id
+
+    @property
+    def grid(self) -> PlannedMeasurementGrid | None:
+        return self._grid
+
     @property
     def recovered_cleanup_failures(self) -> tuple[tuple[str, BaseException | str], ...]:
         """恢复前已被消费的异常所携带的清理失败事实（兼容读取入口）。"""
@@ -146,8 +332,17 @@ class AmplifierMeasurementService(_Service):
 
     def partial_payload(self) -> dict[str, Any]:
         """返回已经完整扫完的主功放频点结果。"""
+        if self._resume_enabled and self._grid is not None and self._resume_store is not None:
+            return {
+                "results": self._completed_formal_results_for_resume(),
+                "configuration_snapshot": dict(self.configuration_snapshot),
+            }
         return {
-            "results": dict(self._results),
+            "results": {
+                key: value
+                for key, value in self._results.items()
+                if not _is_protection_payload(value)
+            },
             "configuration_snapshot": dict(self.configuration_snapshot),
         }
 
@@ -196,15 +391,130 @@ class AmplifierMeasurementService(_Service):
         frequency_index: int = 0,
         frequency_count: int = 1,
         scan_points: tuple[AmplifierScanPoint, ...] | None = None,
+        scan_round_number: int | None = None,
     ) -> dict[str, Any]:
-        """扫描一个频点，并按**整次测量**发布进度。
+        """公开直接扫频入口：在任何仪器/硬件动作前先核验保护与租约授权。
+
+        - 活动保护（``protection.blocks_resume``）：一律抛 ``AmplifierProtectionError``
+          （``reason_code='protection_active'``），仪器零调用、不做多余下电动作；
+        - 保护触发过的任务或生命周期 ``PROTECTION_BLOCKED``：必须存在合法同租约握手
+          （``ACTIVE`` attempt + 匹配 ``RecoveryRecord``）才可扫频，不能靠闭合轮行、
+          新轮次行、``scan_points``/``scan_round_number`` 参数或 caller flags 放行；
+        - 从未触发保护的一般扫描保持原兼容行为（门禁通过后走私有已授权核心）。
+        """
+        if frequency_count < 1:
+            raise ValueError("frequency_count 必须至少为 1")
+        if not 0 <= frequency_index < frequency_count:
+            raise ValueError("frequency_index 必须落在 [0, frequency_count) 内")
+        if scan_round_number is not None:
+            if isinstance(scan_round_number, bool) or not isinstance(scan_round_number, int) or scan_round_number < 1:
+                raise ValueError("scan_round_number 必须是正整数或 None")
+        self._guard_public_power_sweep(float(frequency), scan_round_number)
+        if self._resume_store is None or self._stage_task_id is None:
+            return self._perform_power_sweep_authorized(
+                frequency,
+                frequency_index=frequency_index,
+                frequency_count=frequency_count,
+                scan_points=scan_points,
+                scan_round_number=scan_round_number,
+            )
+        try:
+            return self._perform_power_sweep_authorized(
+                frequency,
+                frequency_index=frequency_index,
+                frequency_count=frequency_count,
+                scan_points=scan_points,
+                scan_round_number=scan_round_number,
+            )
+        except (MeasurementError, ResumeStoreError, MeasurementCancelled):
+            # 公开直接调用缺少 run() 的 finally 清理：一旦开测后异常退出必须补安全下电
+            # （门禁拒绝发生在本 try 之外，保护 active 拒绝仍为仪器零调用）。
+            self._cleanup_after_run()
+            raise
+
+    def _guard_public_power_sweep(
+        self, frequency_ghz: float, scan_round_number: int | None
+    ) -> None:
+        """公开 ``perform_power_sweep`` 专用门禁（纯只读存储与状态机判断，零仪器动作）。"""
+        if self._resume_store is None or self._stage_task_id is None:
+            return
+        summary = self._resume_store.read_summary(self._stage_task_id)
+        protection = summary.protection
+        if protection is not None and protection.blocks_resume:
+            raise AmplifierProtectionError(
+                "DUT 输入功率保护尚未由操作者排除，禁止公开直接扫频",
+                reason_code="protection_active",
+            )
+        if self._store_is_read_only(self._resume_store):
+            raise MeasurementError("只读续测存档不允许公开扫频写入")
+        if summary.delivery_status is not TaskDeliveryStatus.MEASURING:
+            raise MeasurementError(
+                f"主功放存档交付状态为 {summary.delivery_status.value}，不允许公开直接扫频写入"
+            )
+        protection_history = protection is not None and protection.triggered
+        if (
+            summary.resume_state is not ResumeLifecycleState.PROTECTION_BLOCKED
+            and not protection_history
+        ):
+            # 未受保护一般扫描兼容（保护从未触发且当前非保护阻断生命周期）。
+            return
+
+        detail = self._load_detail()
+        handshake = self._lease_authorized_resume(detail, summary)
+        if handshake is None:
+            self._reject_direct_protection_resume(summary, protection, detail)
+        assert handshake is not None
+        if protection_history:
+            closed_progress = set(self._progress_closed_frequencies(detail))
+            protection_needs_rescan = self._protection_still_requires_priority_rescan(
+                detail, protection, closed_progress
+            )
+            if protection_needs_rescan:
+                start = handshake[0]
+                if (
+                    start.reason != "protection_rescan"
+                    or abs(float(start.frequency_ghz) - float(frequency_ghz)) > 1e-9
+                ):
+                    raise AmplifierProtectionError(
+                        "保护触发频点尚未完成授权重扫，公开扫频须指向租约授权的保护重扫触发频点",
+                        reason_code="protection_rescan_start_required",
+                    )
+            # 保护后公开扫频只允许新建更大轮次，禁止指定改写既有轮次。
+            max_existing_round = max(
+                max((int(r.scan_round) for r in detail.rounds), default=0),
+                int(self._load_progress().scan_round),
+            )
+            if scan_round_number is not None and scan_round_number <= max_existing_round:
+                raise AmplifierProtectionError(
+                    "保护后授权扫频必须新建扫描轮次，不允许复用既有轮号",
+                    reason_code="protection_rescan_requires_new_round",
+                )
+
+    def _perform_power_sweep_authorized(
+        self,
+        frequency: float,
+        *,
+        frequency_index: int = 0,
+        frequency_count: int = 1,
+        scan_points: tuple[AmplifierScanPoint, ...] | None = None,
+        scan_round_number: int | None = None,
+    ) -> dict[str, Any]:
+        """已授权上下文内的单频点扫描核心（内部 ``run`` 路径或公开门禁通过后调用）。
 
         ``frequency_index`` / ``frequency_count`` 描述本频点在整次主功放测量里的
         位置：进度始终是 0～1 的整体比例，不在每个频点重新从 0 开始。只扫单个频点
         的调用方保留默认值，此时整体进度就等于本频点进度。
 
-        压缩提前结束是正常完成：显式补发本频点结尾的整体进度，下个频点因此从正确
-        的起点继续；DUT 输入保护触发时属于异常停止，不补发结尾进度。
+        压缩提前结束是正常完成：进度只累计真实已采样的有效计划功率点，不补写未采样点、
+        不为视觉边界伪造满额进度事件（仅无 checkpoint 的 legacy 路径保留本地频点边界
+        补发兼容）；DUT 输入功率保护触发时属于异常停止，不补发结尾进度，且不调用
+        ``calculate_compression_result``，直接返回显式非完整保护结果。
+
+        S2.4：显式注入 ``resume_store``（或提供 ``checkpoint`` 且给定轮次/适配器）时，
+        每个完成补偿与供电采样的有效功率点立即经提交适配器写入当前频点专属
+        ``ScanRound``；正常扫完最后一点或压缩早停点在同一事务闭合该轮并写入
+        ``completed_frequencies`` 标记，保护触发轮标为 ``PROTECTION_ABORTED`` 并写入
+        ``ProtectionRecord``。未注入时完全保持旧兼容行为。
         """
         if frequency_count < 1:
             raise ValueError("frequency_count 必须至少为 1")
@@ -212,6 +522,9 @@ class AmplifierMeasurementService(_Service):
             raise ValueError(
                 "frequency_index 必须落在 [0, frequency_count) 内"
             )
+        if scan_round_number is not None:
+            if isinstance(scan_round_number, bool) or not isinstance(scan_round_number, int) or scan_round_number < 1:
+                raise ValueError("scan_round_number 必须是正整数或 None")
         compression_value = self.compression_value
         attenuator_value = self.attenuator_value
         frequency_value = Frequency.from_ghz(frequency)
@@ -227,6 +540,44 @@ class AmplifierMeasurementService(_Service):
             planned_points = scan_points
         else:
             raise TypeError("scan_points 必须是 AmplifierScanPoint 元组")
+
+        persist_capable = self._can_persist_points()
+        round_number = scan_round_number
+        if persist_capable and round_number is None:
+            if self._resume_enabled and self._resume_store is not None:
+                round_number = self._next_scan_round_number(self._load_detail())
+            else:
+                # checkpoint-only 委托不读取私有 ``checkpoint._store``：以适配器公开
+                # ``progress``（含 initial_progress 种子）和本实例已分配轮次为下界新建轮次，
+                # 避免复用/改写已闭合旧轮；跨实例委托可经 ``initial_progress`` 传入公开进度。
+                progress_snapshot = getattr(self.checkpoint, "progress", None)
+                last_progress_round = int(getattr(progress_snapshot, "scan_round", 0) or 0)
+                round_number = (
+                    max(last_progress_round, max(self._allocated_rounds, default=0)) + 1
+                )
+        if persist_capable and round_number is not None:
+            self._allocated_rounds.add(round_number)
+        round_started_at = self._round_start_times.get(round_number) if round_number is not None else None
+        if round_started_at is None:
+            round_started_at = _utc_now_text()
+            if round_number is not None:
+                self._round_start_times[round_number] = round_started_at
+        prior_closed_in_round = (
+            self._prior_closed_markers_for(round_number)
+            if persist_capable and round_number is not None
+            else set()
+        )
+        prior_round_points: tuple[CommittedPoint, ...] = ()
+        if persist_capable and round_number is not None and self._resume_store is not None:
+            detail_snapshot = self._load_detail()
+            prior_round_points = tuple(
+                item for item in detail_snapshot.points
+                if item.point.scan_round == round_number
+                and item.is_counted_valid_point
+            )
+        local_round_points: list[CommittedPoint] = []
+        committed_freqs_this_round: set[float] = set(prior_closed_in_round)
+
         # 驱动链路的初始化设定也受驱放输入上限约束；无驱动模式保持原来的 -40 dBm。
         initial_source_power = -40.0
         if self.inputs.driver_enabled:
@@ -257,6 +608,7 @@ class AmplifierMeasurementService(_Service):
         baseline = None
         baseline_points = 3
         compression_type = f"{compression_value.db:g}dB"
+        protection_info: dict[str, Any] | None = None
         try:
             self._check_cancelled()
             self.inst_ctrl.rf_output_on()
@@ -268,14 +620,50 @@ class AmplifierMeasurementService(_Service):
                 sg_power = sg_set
                 dut_input = driver_output if driver_output is not None else dut_target
                 if dut_input.dbm > maximum:
-                    self._message(
+                    reason_text = (
                         f"DUT 输入保护触发: {frequency} GHz, {dut_input.dbm:.2f} dBm > {maximum:.2f} dBm"
                     )
+                    self._message(reason_text)
                     _publish(
                         self.event_sink,
                         StoppedEvent(self.run_id, reason="DUT 输入功率保护", emergency=True),
                     )
                     frequency_complete = False
+                    trigger_point = self._protection_trigger_identity(
+                        frequency, dut_target, round_number
+                    )
+                    protection_info = {
+                        "trigger_reason": reason_text,
+                        "reason_code": "dut_input_power_protection",
+                        "frequency_ghz": frequency,
+                        "triggered_index": index,
+                        "target_input_power_dbm": dut_target.dbm,
+                        "driver_output_power_dbm": driver_output.dbm if driver_output is not None else None,
+                        "estimated_dut_input_power_dbm": dut_input.dbm,
+                        "max_dut_input_power_dbm": maximum,
+                        "power_dbm": dut_target.dbm,
+                        "scan_round": round_number,
+                        "triggered_point": trigger_point,
+                        "logged": False,
+                    }
+                    if (
+                        self._resume_store is not None
+                        and self._stage_task_id is not None
+                        and round_number is not None
+                        and trigger_point is not None
+                    ):
+                        protection_info = self._persist_protection_event(
+                            protection_info,
+                            round_number=round_number,
+                            started_at=round_started_at,
+                            trigger_identity=trigger_point,
+                            scanned_frequency=frequency,
+                        )
+                    self._last_protection_payload = self._build_protection_sweep_payload(
+                        compression_type=compression_type,
+                        data=data,
+                        protection_info=protection_info,
+                    )
                     break
                 self.inst_ctrl.set_power(sg_power.dbm)
                 self._wait_or_cancel(self.settle_delay_s)
@@ -321,23 +709,95 @@ class AmplifierMeasurementService(_Service):
                 data["dc_power"].append(dc_power); data["efficiency"].append(efficiency.percent)
                 if len(data["gain"]) == baseline_points:
                     baseline = calculate_small_signal_gain(map(Decibels, data["gain"]), baseline_points)
-                _publish(self.event_sink, RealtimeDataEvent(self.run_id, measurement=self.measurement_type,
-                    data={"frequency": frequency, "sweep_data": {key: list(value) for key, value in data.items()},
-                          "compression_type": compression_type,
-                          "small_signal_gain_db": baseline.db if baseline is not None else None,
-                          "current_point": {"sg_power": sg_power.dbm, "dut_input_power": dut_input.dbm,
-                                            "output_power": output.dbm, "gain": gain.db,
-                                            "efficiency": data["efficiency"][-1],
-                                            "dc_power": dc_power}}))
+                compression_reached = (
+                    baseline is not None
+                    and index >= baseline_points
+                    and (baseline - gain).db >= compression_value.db
+                )
+                realtime_payload = {
+                    "frequency": frequency,
+                    "sweep_data": {key: list(value) for key, value in data.items()},
+                    "compression_type": compression_type,
+                    "small_signal_gain_db": baseline.db if baseline is not None else None,
+                    "current_point": {"sg_power": sg_power.dbm, "dut_input_power": dut_input.dbm,
+                                      "output_power": output.dbm, "gain": gain.db,
+                                      "efficiency": data["efficiency"][-1],
+                                      "dc_power": dc_power},
+                }
                 last_progress = (
                     frequency_index + (index + 1) / point_count
                 ) / frequency_count
-                self._progress(last_progress, "scan")
-                if baseline is not None and index >= baseline_points and (baseline - gain).db >= compression_value.db:
+                if compression_reached:
+                    frequency_complete = True
+
+                committed_via_store = False
+                if self.checkpoint is not None and round_number is not None and self._stage_task_id is not None:
+                    point_values = {
+                        "target_input_power_dbm": float(dut_target.dbm),
+                        "input_power_dut_dbm": float(dut_input.dbm),
+                        "sg_power_dbm": float(sg_power.dbm),
+                        "output_power_dut_dbm": float(output.dbm),
+                        "gain_db": float(gain.db),
+                        "dc_power_w": float(dc_power),
+                        "efficiency_percent": float(efficiency.percent),
+                        "voltages": dict(voltage),
+                        "currents": dict(current),
+                        "compression_db": float(compression_value.db),
+                        "compression_reached": bool(compression_reached),
+                    }
+                    point = CommittedPoint(
+                        point=LogicalPointIdentity(
+                            stage_task_id=self._stage_task_id,
+                            measurement_type=STAGE_SPECS[STAGE_AMPLIFIER].measurement_type,
+                            scan_round=round_number,
+                            frequency_ghz=float(frequency),
+                            power_dbm=float(dut_target.dbm),
+                            kind=POINT_KIND_TARGET,
+                        ),
+                        values=point_values,
+                        valid=True,
+                        complete=True,
+                    )
+                    local_round_points.append(point)
+                    closes_frequency = self._is_frequency_closure_satisfied(
+                        frequency, round_number, prior_round_points, local_round_points
+                    )
+                    committed_freqs_this_round.update(prior_closed_in_round)
+                    if closes_frequency:
+                        committed_freqs_this_round.add(frequency)
+                    markers = self._markers_for_round(
+                        round_number, committed_freqs_this_round
+                    )
+                    scan_round = self._build_scan_round_for_commit(
+                        round_number,
+                        round_started_at,
+                        close_frequency=closes_frequency,
+                    )
+                    self._commit_amplifier_point(
+                        point,
+                        markers=markers,
+                        scan_round=scan_round,
+                        realtime_data=realtime_payload,
+                        publish_progress=True,
+                    )
+                    committed_via_store = True
+                if not committed_via_store:
+                    _publish(
+                        self.event_sink,
+                        RealtimeDataEvent(
+                            self.run_id,
+                            measurement=self.measurement_type,
+                            data=realtime_payload,
+                        ),
+                    )
+                    self._progress(last_progress, "scan")
+                if compression_reached:
                     break
-            # 压缩提前结束也代表本频点完成：补发结尾进度，避免进度停在中途、
-            # 下个频点又从本频点起点倒退。正常扫完整组点时结尾已发布过，不重复。
-            if frequency_complete:
+            # 无提交适配器的 legacy 路径保留本频点本地边界进度补发（避免下一频点回退）。
+            # 提交模式（含 checkpoint-only 适配器）进度只反映持久化真实有效已采样点的
+            # 并集比例，由提交适配器在 commit_point 成功后发出；压缩早停不补写未采样点，
+            # 也不为满足视觉边界伪造 1.0 进度事件。
+            if frequency_complete and self.checkpoint is None:
                 boundary = (frequency_index + 1) / frequency_count
                 if last_progress < boundary:
                     self._progress(boundary, "scan")
@@ -348,6 +808,14 @@ class AmplifierMeasurementService(_Service):
                 label="扫频后的 RF 关闭",
                 defer_successful_cancellation=True,
             )
+        if not frequency_complete:
+            payload = self._build_protection_sweep_payload(
+                compression_type=compression_type,
+                data=data,
+                protection_info=protection_info,
+            )
+            self._last_protection_payload = payload
+            return payload
         result = calculate_compression_result(
             [Decibels(value) for value in data["gain"]],
             [PowerDbm(value) for value in data["input_power_dut"]],
@@ -358,22 +826,364 @@ class AmplifierMeasurementService(_Service):
             small_gain_points=baseline_points,
         )
         return {"compression_type": compression_type,
+                "status": "completed",
+                "frequency_complete": True,
+                "protection_triggered": False,
                 "compression_point": result.compression_point.to_mapping(),
                 "small_signal_gain": result.small_signal_gain.db, "sweep_data": data,
                 "compression_achieved": result.compression_achieved}
 
+    @staticmethod
+    def _build_protection_sweep_payload(
+        *,
+        compression_type: str,
+        data: Mapping[str, Any],
+        protection_info: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        info = dict(protection_info or {})
+        info.pop("triggered_point", None)
+        return {
+            "status": "protection_aborted",
+            "complete": False,
+            "frequency_complete": False,
+            "protection_triggered": True,
+            "protection": info,
+            "trigger_reason": info.get("trigger_reason", "DUT 输入功率保护"),
+            "reason_code": info.get("reason_code", "dut_input_power_protection"),
+            "compression_type": compression_type,
+            "compression_point": None,
+            "small_signal_gain": None,
+            "compression_achieved": False,
+            "sweep_data": {key: list(values) for key, values in data.items()},
+        }
+
+    def _protection_trigger_identity(
+        self, frequency: float, dut_target: PowerDbm, round_number: int | None
+    ) -> LogicalPointIdentity | None:
+        if self._stage_task_id is None:
+            return None
+        return LogicalPointIdentity(
+            stage_task_id=self._stage_task_id,
+            measurement_type=STAGE_SPECS[STAGE_AMPLIFIER].measurement_type,
+            scan_round=int(round_number or 1),
+            frequency_ghz=float(frequency),
+            power_dbm=float(dut_target.dbm),
+            kind=POINT_KIND_TARGET,
+        )
+
+    def _can_persist_points(self) -> bool:
+        return self.checkpoint is not None and self._stage_task_id is not None
+
+    def _load_detail(self) -> Any:
+        if self._resume_store is None or self._stage_task_id is None:
+            raise MeasurementError("主功放未注入续测存档，无法读取存档明细")
+        return self._resume_store.load_task(self._stage_task_id)
+
+    def _prior_closed_markers_for(self, round_number: int) -> set[float]:
+        """仅通过冻结端口 ``read_progress`` 读取当前进度轮的已闭合频点标记。"""
+        if (
+            not self._resume_enabled
+            or self._resume_store is None
+            or self._stage_task_id is None
+        ):
+            return set()
+        progress = self._resume_store.read_progress(self._stage_task_id)
+        if progress.scan_round != round_number:
+            return set()
+        return set(progress.markers.completed_frequencies)
+
+    def _next_scan_round_number(self, detail: Any | None = None) -> int:
+        if self._stage_task_id is None or self._resume_store is None:
+            raise MeasurementError("缺少续测 stage_task_id 或 resume_store，无法分配新轮次")
+        loaded = detail if detail is not None else self._load_detail()
+        progress_round = self._resume_store.read_progress(self._stage_task_id).scan_round
+        maximum = max(
+            [int(item.scan_round) for item in loaded.rounds]
+            + [int(item.point.scan_round) for item in loaded.points]
+            + [int(progress_round)]
+            + list(self._allocated_rounds)
+            + [0]
+        )
+        candidate = maximum + 1
+        self._allocated_rounds.add(candidate)
+        return candidate
+
+    def _markers_for_round(
+        self, round_number: int, completed_frequencies: set[float]
+    ) -> CompletionMarkers:
+        assert self._stage_task_id is not None
+        ordered = tuple(
+            frequency
+            for frequency in (self._grid.frequencies if self._grid is not None else ())
+            if frequency in completed_frequencies
+        )
+        extra = tuple(
+            sorted(f for f in completed_frequencies if f not in set(ordered))
+        )
+        return CompletionMarkers(
+            stage_task_id=self._stage_task_id,
+            scan_round=round_number,
+            completed_frequencies=ordered + extra,
+        )
+
+    def _build_scan_round_for_commit(
+        self,
+        round_number: int,
+        started_at: str,
+        *,
+        close_frequency: bool,
+    ) -> ScanRound:
+        assert self._stage_task_id is not None
+        started = self._round_start_times.get(round_number, started_at)
+        ended: str | None = None
+        if close_frequency:
+            ended = max(_utc_now_text(), started)
+        return ScanRound(
+            stage_task_id=self._stage_task_id,
+            scan_round=round_number,
+            status=(
+                ScanRoundStatus.COMPLETED if close_frequency else ScanRoundStatus.IN_PROGRESS
+            ),
+            started_at=started,
+            ended_at=ended,
+            protection_triggered=False,
+        )
+
+    def _is_frequency_closure_satisfied(
+        self,
+        frequency: float,
+        round_number: int,
+        prior_round_points: tuple[CommittedPoint, ...],
+        local_round_points: list[CommittedPoint],
+    ) -> bool:
+        """用领域闭合判据复核本频点已采样点集（含当前点）能否闭合。
+
+        与 ``evaluate_measurement_completion`` / SQLite 发布守卫共用同一函数，
+        因此只有满足真实闭合（短网格扫满、或连续前缀压缩早停）才传 COMPLETED
+        与 ``completed_frequencies`` 标记；中途停止/保护/非闭合早停保持未闭合。
+        """
+        if self._grid is None or self._stage_task_id is None:
+            return False
+        merged = {
+            item.point.power_dbm: item
+            for item in prior_round_points
+            if abs(item.point.frequency_ghz - frequency) <= 1e-9
+        }
+        for item in local_round_points:
+            merged[item.point.power_dbm] = item
+        return amplifier_frequency_round_closure_valid(
+            tuple(merged.values()),
+            frequency_ghz=float(frequency),
+            scan_round=round_number,
+            grid=self._grid,
+            closed=True,
+            protected=False,
+        )
+
+    def _commit_amplifier_point(
+        self,
+        point: CommittedPoint,
+        *,
+        markers: CompletionMarkers,
+        scan_round: ScanRound,
+        realtime_data: Mapping[str, Any],
+        publish_progress: bool,
+    ) -> Any | None:
+        try:
+            return self._commit_checkpoint(
+                point,
+                markers=markers,
+                scan_round=scan_round,
+                realtime_data=realtime_data,
+                progress_stage="scan",
+                measurement=self.measurement_type,
+                publish_realtime=True,
+                publish_progress=publish_progress,
+            )
+        except ResumeStoreError as error:
+            self._handle_storage_failure(error)
+            raise
+
+    def _handle_storage_failure(self, error: ResumeStoreError) -> None:
+        failure = (
+            None
+            if self.checkpoint is None
+            else getattr(self.checkpoint, "last_storage_failure", None)
+        )
+        already_reported = (
+            failure is not None
+            and getattr(failure, "error", None) is error
+            and bool(getattr(self.checkpoint, "last_storage_failure_alarm_published", False))
+        )
+        if already_reported:
+            try:
+                self.request_safety_shutdown(error)
+            except MeasurementError:
+                pass
+            return
+        if any(item is error for item in self._reported_storage_errors):
+            return
+        self._reported_storage_errors.append(error)
+        callback_errors: list[BaseException] = []
+        PointCommitAdapter._attempt_safely(
+            callback_errors, lambda: self.request_safety_shutdown(error)
+        )
+        if self.event_sink is not None:
+            position = (
+                None
+                if self.checkpoint is None
+                else getattr(self.checkpoint, "last_success_position", None)
+            )
+            PointCommitAdapter._attempt_safely(
+                callback_errors,
+                lambda: self.event_sink.publish(
+                    MessageEvent(
+                        self.run_id,
+                        message=(
+                            f"Resume storage failed: {error}; "
+                            f"last committed position: {position or 'none'}"
+                        ),
+                        level="error",
+                    )
+                ),
+            )
+        for callback_error in callback_errors:
+            error.add_note(
+                f"主功放续测存档失败通知回调异常 ({type(callback_error).__name__}): {callback_error}"
+            )
+
+    def _persist_protection_event(
+        self,
+        protection_info: Mapping[str, Any],
+        *,
+        round_number: int,
+        started_at: str,
+        trigger_identity: LogicalPointIdentity,
+        scanned_frequency: float,
+    ) -> dict[str, Any]:
+        """持久化保护事实与 ``PROTECTION_ABORTED`` 轮次（主控 S3.1/S3.2 边界裁决）。
+
+        S2.4 服务不自行调用 ``save_attempt``/``save_recovery`` 写入或关闭任何测量
+        尝试、不推进生命周期：测量尝试的开闭由同一 ``ResumeSessionLease`` 持有者负责。
+        由于 ``active=True`` 的保护记录本身使生命周期为 ``PROTECTION_BLOCKED``
+        （``summary.protection.blocks_resume``），保护阻断在租约收尾 ACTIVE 尝试前后均保持。
+        若保护事实写入失败，当前轮次已可能标为 ``PROTECTION_ABORTED``；报警/停机/清理
+        由 ``_handle_storage_failure`` 与 ``finally`` 照常执行，且保护轮永不进入正式曲线。
+        """
+        store = self._resume_store
+        assert store is not None and self._stage_task_id is not None
+        info = dict(protection_info)
+        try:
+            summary = store.read_summary(self._stage_task_id)
+            if summary.delivery_status is not TaskDeliveryStatus.MEASURING:
+                return info
+            detail = store.load_task(self._stage_task_id)
+            existing_round = next(
+                (item for item in detail.rounds if item.scan_round == round_number),
+                None,
+            )
+            now = max(_utc_now_text(), started_at)
+            record = ProtectionRecord(
+                stage_task_id=self._stage_task_id,
+                triggered=True,
+                active=True,
+                operator_cleared=False,
+                trigger_reason=str(info.get("trigger_reason") or "DUT 输入功率保护"),
+                triggered_round=round_number,
+                triggered_point=trigger_identity,
+            )
+            aborted_round = ScanRound(
+                stage_task_id=self._stage_task_id,
+                scan_round=round_number,
+                status=ScanRoundStatus.PROTECTION_ABORTED,
+                started_at=existing_round.started_at if existing_round is not None else started_at,
+                ended_at=now,
+                protection_triggered=True,
+            )
+            # 先写保护事实再结束当前轮：即便后续轮状态写入失败，保护事实也已落库阻断。
+            store.save_protection(self._stage_task_id, record)
+            store.save_scan_round(self._stage_task_id, aborted_round)
+            info["logged"] = True
+            info["frequency_ghz"] = float(scanned_frequency)
+        except ResumeStoreError as error:
+            self._handle_storage_failure(error)
+            raise
+        return info
+
     def _sweep_with_recovery(
         self, frequency, *, frequency_index, frequency_count, scan_points=None,
+        scan_round_number: int | None = None, _internal_token: object | None = None,
     ):
-        """执行单频点扫描；扫描服务只把通信故障交给恢复编排。"""
-        return self.recovery.sweep_with_recovery(
-            lambda: self.perform_power_sweep(
+        """执行单频点扫描；通信故障恢复后整频点新建扫描轮次重扫。
+
+        恢复成功后通过 ``on_before_retry`` 把上一轮（若仍 ``IN_PROGRESS``）标记为
+        ``INTERRUPTED``（只读保留），随后下一次 ``perform_power_sweep`` 以
+        ``scan_round_number=None`` 自动分配 ``max(库内轮次, 已分配轮次)+1`` 的新轮次。
+        ``_internal_token`` 仅由对象内部 ``run`` 路径传入实例私有令牌；未持有效令牌
+        的外部调用一律回落到受门禁保护的公开 ``perform_power_sweep``。
+        """
+        resumable_round_tracking = (
+            self._resume_store is not None and self._stage_task_id is not None
+        )
+
+        def mark_interrupted_before_retry() -> None:
+            if self._resume_store is None or self._stage_task_id is None:
+                return
+            try:
+                detail = self._load_detail()
+                now = _utc_now_text()
+                for rnd in detail.rounds:
+                    if rnd.status is not ScanRoundStatus.IN_PROGRESS:
+                        continue
+                    ended = max(now, rnd.started_at)
+                    self._resume_store.save_scan_round(
+                        self._stage_task_id,
+                        ScanRound(
+                            stage_task_id=self._stage_task_id,
+                            scan_round=rnd.scan_round,
+                            status=ScanRoundStatus.INTERRUPTED,
+                            started_at=rnd.started_at,
+                            ended_at=ended,
+                            protection_triggered=False,
+                        ),
+                    )
+            except ResumeStoreError as error:
+                self._handle_storage_failure(error)
+                raise
+
+        def run_once() -> dict[str, Any]:
+            effective_round = (
+                scan_round_number if not retry_started[0] else None
+            )
+            if not resumable_round_tracking and scan_round_number is None and self.checkpoint is None:
+                effective_round = None
+            if _internal_token is self._internal_sweep_token:
+                return self._perform_power_sweep_authorized(
+                    frequency.ghz,
+                    frequency_index=frequency_index,
+                    frequency_count=frequency_count,
+                    scan_points=scan_points,
+                    scan_round_number=effective_round,
+                )
+            return self.perform_power_sweep(
                 frequency.ghz,
                 frequency_index=frequency_index,
                 frequency_count=frequency_count,
                 scan_points=scan_points,
-            ),
+                scan_round_number=effective_round,
+            )
+
+        retry_started = [False]
+
+        def on_retry() -> None:
+            retry_started[0] = True
+            if resumable_round_tracking:
+                mark_interrupted_before_retry()
+
+        return self.recovery.sweep_with_recovery(
+            run_once,
             frequency=frequency,
+            on_before_retry=on_retry,
         )
 
     def _power_off_with_recovery(self, power_off: Callable[[], None]) -> None:
@@ -381,7 +1191,13 @@ class AmplifierMeasurementService(_Service):
         self.recovery.power_off_with_recovery(power_off)
 
     def run(self) -> dict[str, Any]:
+        if self._resume_enabled:
+            return self._run_resumable()
+        return self._run_legacy()
+
+    def _run_legacy(self) -> dict[str, Any]:
         results = self._results
+        protection_payload: dict[str, Any] | None = None
         try:
             self._check_cancelled()
             # 整次运行的扫描点必须在任何设备动作前确定：多频点配置里后一个频点的
@@ -399,21 +1215,737 @@ class AmplifierMeasurementService(_Service):
             frequencies = tuple(self.inputs.frequencies)
             for frequency_index, frequency in enumerate(frequencies):
                 self._check_cancelled()
-                results[frequency.key] = self._sweep_with_recovery(
+                sweep = self._sweep_with_recovery(
                     frequency,
                     frequency_index=frequency_index,
                     frequency_count=len(frequencies),
                     scan_points=plans[frequency],
+                    _internal_token=self._internal_sweep_token,
                 )
-            result = {"results": results, "configuration_snapshot": self.configuration_snapshot}
+                if _is_protection_payload(sweep):
+                    # 保护频点不登记到正式 results，也不继续扫后续频点。
+                    protection_payload = {
+                        "status": "protection_aborted",
+                        "complete": False,
+                        "frequency_complete": False,
+                        "protection_triggered": True,
+                        "reason_code": sweep.get("reason_code", "dut_input_power_protection"),
+                        "protection": sweep.get("protection", {}),
+                        "trigger_reason": sweep.get("trigger_reason", "DUT 输入功率保护"),
+                        "failed_frequency": frequency.key,
+                        "results": dict(results),
+                        "configuration_snapshot": dict(self.configuration_snapshot),
+                    }
+                    break
+                results[frequency.key] = sweep
+            if protection_payload is not None:
+                result = protection_payload
+            else:
+                self._last_run_complete = True
+                result = {
+                    "status": "completed",
+                    "complete": True,
+                    "protection_triggered": False,
+                    "results": results,
+                    "configuration_snapshot": self.configuration_snapshot,
+                }
         finally:
-            self._finish_action(
-                lambda: self._cleanup_amplifier(self.inst_ctrl.power_off_sequence),
-                "主功放安全清理",
-            )
+            self._cleanup_after_run()
         self._check_cancelled()
-        self._save(result)
+        if protection_payload is None:
+            self._save(result)
         return result
+
+    def _cleanup_after_run(self) -> None:
+        """所有主功放运行路径共用的唯一安全清理入口（保持清理能力调用单点收敛）。"""
+        self._finish_action(
+            lambda: self._cleanup_amplifier(self.inst_ctrl.power_off_sequence),
+            "主功放安全清理",
+        )
+
+    def _run_resumable(self) -> dict[str, Any]:
+        protection_payload: dict[str, Any] | None = None
+        try:
+            plan = self._plan_resume()
+            self._check_cancelled()
+            if plan.mode == "complete_existing":
+                self._last_run_complete = True
+                return self._build_formal_payload_from_detail(self._load_detail())
+            if plan.mode == "finalize_existing":
+                result = self._try_finalize_completed_storage()
+                self._last_run_complete = True
+                return result
+
+            plans = plan_amplifier_run_points(
+                self.inputs,
+                loss_table=self.loss_table,
+                driver_targets=self._driver_targets,
+            )
+            if self.inputs.driver_enabled:
+                self.inst_ctrl.setup_driver_amplifier_power()
+            self.inst_ctrl.setup_dut_power()
+            self.inst_ctrl.power_on_sequence()
+            self._wait_or_cancel(2)
+            total_frequencies = max(len(self.inputs.frequencies), 1)
+            for position, frequency in enumerate(plan.pending_frequencies):
+                self._check_cancelled()
+                # 每扫一个频点前纯读复核保护阻断：若外部在运行中重新触发保护，
+                # 立即抛保护异常停止后续扫描，绝不绕过保护状态。
+                latest_summary = self._resume_store.read_summary(self._stage_task_id)
+                if latest_summary.protection is not None and latest_summary.protection.blocks_resume:
+                    raise AmplifierProtectionError(
+                        "主功放运行中出现未清除的活动保护，禁止继续扫描",
+                        reason_code="protection_active",
+                    )
+                frequency_index = next(
+                    (
+                        index for index, item in enumerate(self.inputs.frequencies)
+                        if item.key == frequency.key
+                    ),
+                    position,
+                )
+                sweep = self._sweep_with_recovery(
+                    frequency,
+                    frequency_index=frequency_index,
+                    frequency_count=total_frequencies,
+                    scan_points=plans[frequency],
+                    scan_round_number=None,
+                    _internal_token=self._internal_sweep_token,
+                )
+                if _is_protection_payload(sweep):
+                    protection_payload = {
+                        "status": "protection_aborted",
+                        "complete": False,
+                        "frequency_complete": False,
+                        "protection_triggered": True,
+                        "reason_code": sweep.get("reason_code", "dut_input_power_protection"),
+                        "protection": sweep.get("protection", {}),
+                        "trigger_reason": sweep.get("trigger_reason", "DUT 输入功率保护"),
+                        "failed_frequency": frequency.key,
+                        "results": self._completed_formal_results_for_resume(),
+                        "configuration_snapshot": dict(self.configuration_snapshot),
+                    }
+                    break
+            if protection_payload is not None:
+                self._last_run_complete = False
+                result = protection_payload
+            else:
+                self._check_cancelled()
+                result = self._try_finalize_completed_storage()
+                self._last_run_complete = True
+        except ResumeStoreError as error:
+            self._handle_storage_failure(error)
+            raise
+        finally:
+            self._cleanup_after_run()
+        self._check_cancelled()
+        return result
+
+    def is_formal_result_complete(self) -> bool:
+        """持久事实是否满足统一测量完成判据且无活动保护（仅使用冻结端口）。"""
+        if not self._resume_enabled or self._grid is None or self._resume_store is None:
+            return False
+        try:
+            detail = self._load_detail()
+            if not self._all_frequencies_complete(detail):
+                return False
+            self._select_formal_rounds(detail)
+        except ResumeStoreError as error:
+            self._handle_storage_failure(error)
+            raise
+        except (MeasurementError, ValueError, ResumeContractError):
+            return False
+        return True
+
+    def _load_progress(self) -> Any:
+        if self._resume_store is None or self._stage_task_id is None:
+            raise MeasurementError("主功放未注入续测存档，无法读取进度快照")
+        return self._resume_store.read_progress(self._stage_task_id)
+
+    def _progress_closed_frequencies(self, detail: Any) -> tuple[float, ...]:
+        """持久进度快照 ``read_progress`` 的权威闭合频点集合（与存储发布判据同源）。
+
+        SQLite ``_amplifier_union_progress`` 计算 ``valid_frequencies`` 时已强制要求
+        最新进度选中轮为有效 ``COMPLETED`` 非保护轮、具备 ``CompletionMarkers`` 且
+        正文闭合；缺 marker、缺点或非法轮次不会出现在其中，因此必入 ``pending`` 重扫。
+        服务不再用 ``require_markers=False`` 自算另一套闭合集造成口径分裂。
+        """
+        del detail
+        if self._resume_store is None or self._stage_task_id is None:
+            return ()
+        progress = self._load_progress()
+        valid_freqs = tuple(float(value) for value in progress.valid_frequencies)
+        if self._grid is None:
+            return valid_freqs
+        grid_freqs = {float(value) for value in self._grid.frequencies}
+        return tuple(value for value in valid_freqs if value in grid_freqs)
+
+    def _select_formal_rounds(self, detail: Any) -> dict[float, ScanRound]:
+        """仅用端口 ``load_task`` 的轮次/点事实与 ``read_summary`` 保护事实选正式轮。"""
+        assert self._grid is not None
+        summary = detail.summary
+        return select_amplifier_formal_rounds(
+            detail.rounds,
+            detail.points,
+            self._grid,
+            markers_by_round=None,
+            require_all_frequencies=True,
+            require_markers=False,
+            protection=summary.protection,
+        )
+
+    def _completion_assessment(self, detail: Any) -> Any | None:
+        """与存储/领域一致的测量完成判据（仅用端口事实，不传具体类标记扩展）。"""
+        if self._grid is None:
+            return None
+        progress = self._load_progress()
+        return evaluate_measurement_completion(
+            markers=progress.markers,
+            grid=self._grid,
+            progress=progress,
+            rounds=detail.rounds,
+            protection=detail.summary.protection,
+            points=detail.points,
+        )
+
+    def _all_frequencies_complete(self, detail: Any) -> bool:
+        """全阶段完成口径：最新进度选中轮闭合、正式选轮覆盖全网格且无活动保护。"""
+        assert self._grid is not None and self._resume_store is not None
+        try:
+            assessment = self._completion_assessment(detail)
+            if assessment is None or not assessment.measurement_complete:
+                return False
+            self._select_formal_rounds(detail)
+        except (ResumeContractError, ResumeStoreError, ValueError, TypeError):
+            return False
+        return True
+
+    @staticmethod
+    def _derive_resume_lifecycle(
+        protection: ProtectionRecord | None,
+        attempts: Any,
+    ) -> ResumeLifecycleState:
+        """按存储同一推导规则计算尝试序列对应的生命周期状态（纯函数）。"""
+        if protection is not None and protection.blocks_resume:
+            return ResumeLifecycleState.PROTECTION_BLOCKED
+        ordered = sorted(attempts, key=lambda item: item.attempt_id)
+        if not ordered:
+            return ResumeLifecycleState.MEASURING
+        latest = ordered[-1].outcome
+        if latest is AttemptOutcome.ACTIVE:
+            return ResumeLifecycleState.MEASURING
+        if latest is AttemptOutcome.STOPPED:
+            return ResumeLifecycleState.STOPPED
+        if latest is AttemptOutcome.INTERRUPTED:
+            return ResumeLifecycleState.INTERRUPTED
+        if latest.value == "protection_aborted":
+            return ResumeLifecycleState.PROTECTION_BLOCKED
+        return ResumeLifecycleState.MEASUREMENT_COMPLETE
+
+    def _lease_authorized_resume(
+        self, detail: Any, summary: Any
+    ) -> tuple[ResumeStartPosition, ResumeLifecycleState] | None:
+        """识别同一租约内由外部开测方登记的已授权恢复握手（服务本身不写尝试/恢复）。
+
+        S3.2 顺序为：同一 ``ResumeSessionLease`` 内 ``resume_in_active_lease`` →
+        ``lease.start_attempt(sid)`` → 以该 ``attempt_id`` 持久化 ``RecoveryRecord``。
+        服务据此核验端口 ``load_task`` 暴露的 ``ACTIVE`` 尝试与 ``RecoveryRecord``，
+        重放该 ACTIVE 尝试登记之前的纯状态机 ``CONTINUE`` 门禁，确认：
+        - 用户显式继续且安全检查通过（同时尊重服务构造参数上的 False 覆盖）；
+        - 保护已清除、``ProtectionRecord.active=False``；
+        - 保护重扫起点为触发频点首个计划功率点且为新扫描轮次。
+        """
+        assert self._grid is not None and self._stage_task_id is not None
+        active_attempts = [
+            item for item in detail.attempts if item.outcome is AttemptOutcome.ACTIVE
+        ]
+        if not active_attempts:
+            return None
+        current_attempt = max(active_attempts, key=lambda item: item.attempt_id)
+        recoveries = [
+            item
+            for item in detail.recoveries
+            if item.attempt_id == current_attempt.attempt_id
+        ]
+        if not recoveries:
+            return None
+        recovery = max(recoveries, key=lambda item: item.resumed_at)
+        if not recovery.explicit_continue or not str(recovery.safety_check_id).strip():
+            return None
+        if not self._resume_explicit_continue or not self._resume_safety_check_passed:
+            raise AmplifierProtectionError(
+                "租约恢复握手存在，但服务显式继续/安全检查参数显式关闭，拒绝开测",
+                reason_code="protection_continue_disabled",
+            )
+
+        protection = summary.protection
+        start = recovery.start_position
+        is_protection_rescan = (
+            recovery.protection_rescan or start.reason == "protection_rescan"
+        )
+        if is_protection_rescan:
+            if protection is None or not protection.triggered or protection.triggered_point is None:
+                raise AmplifierProtectionError(
+                    "恢复记录声明保护重扫，但库内无对应保护触发事实",
+                    reason_code="protection_rescan_record_mismatch",
+                )
+            if protection.blocks_resume or not protection.operator_cleared or protection.active:
+                raise AmplifierProtectionError(
+                    "保护尚未由操作者排除，禁止按恢复记录开测",
+                    reason_code="protection_active",
+                )
+            if protection.cleared_at is not None and recovery.resumed_at < protection.cleared_at:
+                raise AmplifierProtectionError(
+                    "恢复记录早于本次保护清除时间，属于过期授权，拒绝开测",
+                    reason_code="stale_protection_recovery",
+                )
+            triggered = protection.triggered_point
+            if (
+                abs(float(start.frequency_ghz) - float(triggered.frequency_ghz)) > 1e-9
+                or start.power_dbm is None
+                or abs(float(start.power_dbm) - float(self._grid.power_points_dbm[0])) > 1e-9
+                or start.scan_round <= int(triggered.scan_round)
+            ):
+                raise AmplifierProtectionError(
+                    "保护重扫起点必须指向触发频点首个计划功率点的新扫描轮次",
+                    reason_code="protection_rescan_wrong_start",
+                )
+
+        prior_attempts = tuple(
+            item for item in detail.attempts if item.attempt_id != current_attempt.attempt_id
+        )
+        prior_state = self._derive_resume_lifecycle(protection, prior_attempts)
+        facts = ResumeFacts(
+            explicit_user_continue=bool(recovery.explicit_continue),
+            safety_check_passed=True,
+            protection_cleared=(
+                protection is None
+                or (not protection.active and (not protection.triggered or protection.operator_cleared))
+            ),
+            protection_active=bool(protection is not None and protection.active),
+            protection_triggered_point=(
+                protection.triggered_point
+                if protection is not None and protection.triggered
+                else None
+            ),
+            resume_start_position=start,
+        )
+        if prior_state in (
+            ResumeLifecycleState.STOPPED,
+            ResumeLifecycleState.INTERRUPTED,
+            ResumeLifecycleState.PROTECTION_BLOCKED,
+        ):
+            decision = evaluate_resume_transition(
+                prior_state,
+                ResumeEvent.CONTINUE,
+                facts,
+                stage_task_id=self._stage_task_id,
+            )
+            if not decision.allowed:
+                raise AmplifierProtectionError(
+                    f"租约恢复起点未通过状态机 CONTINUE 复核: {decision.reason_code}",
+                    reason_code=decision.reason_code or "continue_rejected",
+                )
+        return start, prior_state
+
+    def _protection_still_requires_priority_rescan(
+        self, detail: Any, protection: ProtectionRecord | None, closed_progress: set[float]
+    ) -> bool:
+        """保护触发频点是否仍需从首计划功率点优先重扫。
+
+        不能仅凭触发轮之后出现闭合轮或更大轮号就判定已重扫：闭合轮还必须落在
+        有效租约 ``RecoveryRecord``（保护重扫起点、晚于本次保护清除、对应真实尝试）
+        授权的轮次范围内。非授权 ``commit_point`` 闭合轮或外部扫频轮不能豁免重扫。
+        """
+        assert self._grid is not None
+        if protection is None or not protection.triggered or protection.triggered_point is None:
+            return False
+        if protection.blocks_resume:
+            return True
+        target_freq = float(protection.triggered_point.frequency_ghz)
+        if target_freq not in set(float(f) for f in self._grid.frequencies):
+            return True
+        if target_freq not in closed_progress:
+            return True
+        triggered_round = int(protection.triggered_round or 0)
+        round_numbers = sorted(
+            {
+                int(item.point.scan_round)
+                for item in detail.points
+                if item.is_counted_valid_point
+                and abs(float(item.point.frequency_ghz) - target_freq) <= 1e-9
+            }
+        )
+        if not round_numbers:
+            return True
+        latest_round = round_numbers[-1]
+        if latest_round <= triggered_round or not self._round_closed_for_frequency(
+            detail, latest_round, target_freq
+        ):
+            return True
+        round_obj = next(
+            (item for item in detail.rounds if item.scan_round == latest_round), None
+        )
+        if round_obj is None:
+            return True
+        attempts_by_id = {item.attempt_id: item for item in detail.attempts}
+        for recovery in detail.recoveries:
+            if not recovery.protection_rescan or recovery.start_position.reason != "protection_rescan":
+                continue
+            if not recovery.explicit_continue or not str(recovery.safety_check_id).strip():
+                continue
+            if protection.cleared_at is not None and recovery.resumed_at < protection.cleared_at:
+                continue
+            start = recovery.start_position
+            if abs(float(start.frequency_ghz) - target_freq) > 1e-9:
+                continue
+            attempt = attempts_by_id.get(recovery.attempt_id)
+            if attempt is None:
+                continue
+            if latest_round < int(start.scan_round):
+                continue
+            if round_obj.started_at < recovery.resumed_at or round_obj.started_at < attempt.started_at:
+                continue
+            if attempt.ended_at is not None and round_obj.started_at > attempt.ended_at:
+                continue
+            return False
+        return True
+
+    def _round_closed_for_frequency(self, detail: Any, scan_round: int, frequency: float) -> bool:
+        assert self._grid is not None
+        round_obj = next(
+            (item for item in detail.rounds if item.scan_round == scan_round), None
+        )
+        if round_obj is None or not round_obj.is_valid_completed or round_obj.protection_triggered:
+            return False
+        return amplifier_frequency_round_closure_valid(
+            detail.points,
+            frequency_ghz=float(frequency),
+            scan_round=int(scan_round),
+            grid=self._grid,
+            closed=True,
+            protected=False,
+        )
+
+    def _plan_resume(self) -> _AmplifierResumePlan:
+        """纯规划续测执行：在任何硬件动作和 DB 写入前完成状态/保护/起点校验。
+
+        主控 S2.4/S3.2 边界裁决：
+        - 保护未由操作者排除（``protection.blocks_resume``）：一律拒绝；
+        - 生命周期为 ``PROTECTION_BLOCKED``、处于 ``STOPPED``/``INTERRUPTED``，或保护触发后
+          尚未在已授权租约尝试下完成重扫：无 S3.2 租约握手（``ACTIVE`` 尝试 + 同次
+          ``RecoveryRecord``）时服务拒绝直接开测，绝不写 ``save_attempt``/``save_recovery``
+          推进生命周期，也不依据“存在更大轮号行”跳过门禁；
+        - 有合法租约握手时消费其已授权 ``ResumeStartPosition``，触发频点未完成重扫前
+          优先从首计划功率点重扫；
+        - 待测频点只跳过“当前最新进度选中轮已有效闭合”的频点，旧 ``COMPLETED`` 轮
+          不能掩盖其后新的 ``IN_PROGRESS``/``INTERRUPTED`` 轮。
+        """
+        assert self._resume_store is not None and self._stage_task_id is not None and self._grid is not None
+        summary = self._resume_store.read_summary(self._stage_task_id)
+        protection = summary.protection
+        if protection is not None and protection.blocks_resume:
+            raise AmplifierProtectionError(
+                "DUT 输入功率保护尚未由操作者排除，禁止直接续测主功放任务",
+                reason_code="protection_active",
+            )
+        detail = self._load_detail()
+        closed_progress = set(self._progress_closed_frequencies(detail))
+        all_complete = self._all_frequencies_complete(detail)
+
+        if summary.delivery_status is not TaskDeliveryStatus.MEASURING:
+            if summary.delivery_status is TaskDeliveryStatus.PENDING_PUBLISH and all_complete:
+                return _AmplifierResumePlan("complete_existing")
+            raise MeasurementError(
+                f"主功放存档交付状态为 {summary.delivery_status.value}，不允许直接续测写入"
+            )
+        if self._store_is_read_only(self._resume_store):
+            raise MeasurementError("只读续测存档不允许启动主功放续测写入")
+
+        handshake = self._lease_authorized_resume(detail, summary)
+        protection_needs_rescan = self._protection_still_requires_priority_rescan(
+            detail, protection, closed_progress
+        )
+        protection_history = protection is not None and protection.triggered
+
+        if (
+            summary.resume_state is ResumeLifecycleState.PROTECTION_BLOCKED
+            or protection_history
+        ):
+            # 保护曾触发或生命周期处于保护阻断：无合法租约握手一律拒绝开测/finalize，
+            # 不能因非授权闭合轮、轮次行或 resume_state 回到 MEASURING 而放行。
+            if handshake is None:
+                self._reject_direct_protection_resume(summary, protection, detail)
+            if protection_needs_rescan and (
+                handshake is None or handshake[0].reason != "protection_rescan"
+            ):
+                raise AmplifierProtectionError(
+                    "保护触发频点尚未完成授权重扫，租约恢复起点必须为 protection_rescan",
+                    reason_code="protection_rescan_start_required",
+                )
+
+        protection_priority_freq: float | None = None
+        if protection_needs_rescan and protection is not None and protection.triggered_point is not None:
+            # 触发频点尚未在授权租约重扫轮有效闭合：必须排入 pending 首位从首计划功率重扫，
+            # 部分重扫中断留下的 IN_PROGRESS 轮不会改变这一优先级，也不会导致死锁。
+            protection_priority_freq = float(protection.triggered_point.frequency_ghz)
+
+        pending = pending_amplifier_resume_frequencies(
+            self._grid,
+            closed_progress,
+            protection_frequency_ghz=protection_priority_freq,
+        )
+        if not pending and not all_complete:
+            # 缺 marker 已并入 closed_progress 差集，正常不会走到空 pending 且未完成；
+            # 对进度快照与领域点闭合仍不一致的频点兜底重扫，绝不以空 pending 死锁。
+            _union, domain_closed = amplifier_progress_summary(
+                detail.rounds,
+                detail.points,
+                self._grid,
+                markers_by_round=None,
+                require_markers=False,
+            )
+            effective_closed = closed_progress & {float(v) for v in domain_closed}
+            pending = pending_amplifier_resume_frequencies(
+                self._grid,
+                effective_closed,
+                protection_frequency_ghz=protection_priority_freq,
+            )
+            if not pending:
+                pending = tuple(
+                    Frequency.from_ghz(float(value)) for value in self._grid.frequencies
+                )
+
+        if all_complete and protection_priority_freq is None:
+            return _AmplifierResumePlan("finalize_existing")
+        return _AmplifierResumePlan(
+            "run",
+            tuple(pending),
+            protection_rescan=protection_priority_freq is not None,
+        )
+
+    def _reject_direct_protection_resume(
+        self, summary: Any, protection: ProtectionRecord | None, detail: Any
+    ) -> None:
+        """对无租约握手的保护态/保护后未授权直接续测执行纯状态机门禁复核并拒绝。"""
+        assert self._grid is not None and self._stage_task_id is not None
+        protection_frequency = (
+            float(protection.triggered_point.frequency_ghz)
+            if protection is not None and protection.triggered_point is not None
+            else float(self._grid.frequencies[0])
+        )
+        next_round = max(
+            max((item.scan_round for item in detail.rounds), default=0),
+            int(protection.triggered_round or 0) + 1 if protection is not None else 1,
+            self._resume_store.read_progress(self._stage_task_id).scan_round + 1
+            if self._resume_store is not None else 1,
+            max(self._allocated_rounds, default=0) + 1,
+        )
+        start_position = ResumeStartPosition(
+            stage_task_id=self._stage_task_id,
+            stage=STAGE_AMPLIFIER,
+            scan_round=next_round,
+            path=None,
+            frequency_ghz=protection_frequency,
+            power_dbm=float(self._grid.power_points_dbm[0]),
+            target_input_dbm=None,
+            reason="protection_rescan",
+        )
+        facts = ResumeFacts(
+            explicit_user_continue=self._resume_explicit_continue,
+            safety_check_passed=self._resume_safety_check_passed,
+            protection_cleared=not (protection is not None and protection.blocks_resume),
+            protection_active=bool(protection is not None and protection.active),
+            protection_triggered_point=(
+                protection.triggered_point
+                if protection is not None and protection.triggered
+                else None
+            ),
+            resume_start_position=start_position,
+        )
+        decision = evaluate_resume_transition(
+            summary.resume_state,
+            ResumeEvent.CONTINUE,
+            facts,
+            stage_task_id=self._stage_task_id,
+        )
+        reason_code = (
+            decision.reason_code
+            if not decision.allowed and decision.reason_code
+            else "protection_continue_requires_lease_handshake"
+        )
+        raise AmplifierProtectionError(
+            "S2.4 保护阻断或保护后未授权状态禁止服务直接开测；"
+            "须在 S3.2 同一 ResumeSessionLease 安全门握手后开测"
+            f"（状态机判定原因: {reason_code}）",
+            reason_code=reason_code,
+        )
+
+    def _try_finalize_completed_storage(self) -> dict[str, Any]:
+        """先基于持久明细构建并校验完整正式 payload，再迁移到 ``PENDING_PUBLISH``。
+
+        纵深防御：即便正文闭合判据之外仍出现正式结果重建失败，任务也保持
+        ``MEASURING`` 而不进入不可逆的 ``PENDING_PUBLISH``；成功迁移后直接返回已
+        构建的正式 payload，避免重复加载明细与重复重建。
+        """
+        if self._resume_store is None or self._stage_task_id is None or self._grid is None:
+            raise MeasurementError("主功放未启用持久存档，无法完成迁移")
+        summary = self._resume_store.read_summary(self._stage_task_id)
+        if (
+            summary.delivery_status is not TaskDeliveryStatus.MEASURING
+            or self._store_is_read_only(self._resume_store)
+        ):
+            return self._build_formal_payload_from_detail(self._load_detail())
+        detail = self._load_detail()
+        if not self._all_frequencies_complete(detail):
+            raise MeasurementError("主功放最新进度选中轮次尚未闭合全部冻结频点，拒绝迁移 PENDING_PUBLISH")
+        assessment = self._completion_assessment(detail)
+        if assessment is None or not assessment.measurement_complete:
+            reasons = assessment.reasons if assessment is not None else ("incomplete",)
+            raise MeasurementError(
+                "主功放持久完成判据未满足: " + ", ".join(reasons)
+            )
+        payload = self._build_formal_payload_from_detail(detail)
+        decision = self._resume_store.transition_delivery_status(
+            DeliveryTransitionRequest(
+                stage_task_id=self._stage_task_id,
+                expected_current=TaskDeliveryStatus.MEASURING,
+                target=TaskDeliveryStatus.PENDING_PUBLISH,
+                facts=assessment.as_delivery_facts(),
+            )
+        )
+        if not decision.allowed:
+            raise ResumeStoreError(
+                f"主功放完成后迁移 PENDING_PUBLISH 被拒绝: {decision.reason_code}",
+                stage_task_id=self._stage_task_id,
+                operation="transition_delivery_status",
+            )
+        return payload
+
+    def _completed_formal_results_for_resume(self) -> dict[str, Any]:
+        if self._grid is None or self._resume_store is None:
+            return {}
+        detail = self._load_detail()
+        selected = select_amplifier_formal_rounds(
+            detail.rounds,
+            detail.points,
+            self._grid,
+            markers_by_round=None,
+            require_all_frequencies=False,
+            require_markers=False,
+        )
+        results: dict[str, Any] = {}
+        for frequency in self._grid.frequencies:
+            rnd = selected.get(float(frequency))
+            if rnd is None:
+                continue
+            try:
+                results[Frequency.from_ghz(float(frequency)).key] = self._rebuild_frequency_result(
+                    detail.points, float(frequency), rnd.scan_round
+                )
+            except MeasurementError:
+                continue
+        return results
+
+    def _rebuild_frequency_result(
+        self, points: Any, frequency: float, scan_round: int
+    ) -> dict[str, Any]:
+        """从同一选中轮次的持久有效点重建该频点正式结果（不跨轮拼点、不补点）。"""
+        assert self._grid is not None
+        by_power: dict[float, Any] = {}
+        for item in points:
+            identity = item.point
+            if (
+                identity.kind != POINT_KIND_TARGET
+                or identity.scan_round != scan_round
+                or abs(identity.frequency_ghz - frequency) > 1e-9
+                or not item.is_counted_valid_point
+            ):
+                continue
+            matched = next(
+                (
+                    power
+                    for power in self._grid.power_points_dbm
+                    if abs(power - float(identity.power_dbm)) <= 1e-9
+                ),
+                None,
+            )
+            if matched is not None:
+                by_power[matched] = item
+        ordered_powers = [power for power in self._grid.power_points_dbm if power in by_power]
+        if not ordered_powers:
+            raise MeasurementError(f"{frequency:g} GHz 选中轮次没有有效功率点")
+        ordered_values = [by_power[power].values for power in ordered_powers]
+        data: dict[str, list[Any]] = {
+            "input_power_dut": [self._value(values, "input_power_dut_dbm", "target_input_power_dbm") for values in ordered_values],
+            "output_power_dut": [self._value(values, "output_power_dut_dbm") for values in ordered_values],
+            "gain": [self._value(values, "gain_db") for values in ordered_values],
+            "sg_power": [self._value(values, "sg_power_dbm", "target_input_power_dbm") for values in ordered_values],
+            "voltages": [dict(values.get("voltages") or {}) for values in ordered_values],
+            "currents": [dict(values.get("currents") or {}) for values in ordered_values],
+            "dc_power": [self._value(values, "dc_power_w", default=0.0) for values in ordered_values],
+            "efficiency": [self._value(values, "efficiency_percent", default=0.0) for values in ordered_values],
+        }
+        result = calculate_compression_result(
+            [Decibels(value) for value in data["gain"]],
+            [PowerDbm(value) for value in data["input_power_dut"]],
+            [PowerDbm(value) for value in data["output_power_dut"]],
+            [Percent(value) for value in data["efficiency"]],
+            [PowerDbm(value) for value in data["sg_power"]],
+            self.compression_value,
+            small_gain_points=3,
+        )
+        return {
+            "compression_type": f"{self.compression_value.db:g}dB",
+            "status": "completed",
+            "frequency_complete": True,
+            "protection_triggered": False,
+            "compression_point": result.compression_point.to_mapping(),
+            "small_signal_gain": result.small_signal_gain.db,
+            "sweep_data": data,
+            "compression_achieved": result.compression_achieved,
+        }
+
+    @staticmethod
+    def _value(values: Mapping[str, Any], *keys: str, default: float | None = None) -> float:
+        for key in keys:
+            if key in values and values[key] is not None:
+                value = values[key]
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise MeasurementError(f"主功放持久字段 {key} 必须是数值")
+                return float(value)
+        if default is not None:
+            return default
+        raise MeasurementError(f"主功放持久正文缺少字段 {keys[0]}")
+
+    def _build_formal_payload_from_detail(self, detail: Any) -> dict[str, Any]:
+        assert self._grid is not None and self._resume_store is not None
+        if not self._all_frequencies_complete(detail):
+            raise MeasurementError(
+                "主功放冻结频点尚未被当前最新有效闭合轮覆盖，拒绝形成正式结果"
+            )
+        try:
+            selected = self._select_formal_rounds(detail)
+        except ResumeContractError as error:
+            raise MeasurementError(
+                f"主功放冻结频点尚未被有效闭合轮覆盖，拒绝形成正式结果: {error}"
+            ) from error
+        results = {
+            Frequency.from_ghz(float(frequency)).key: self._rebuild_frequency_result(
+                detail.points, float(frequency), selected[float(frequency)].scan_round
+            )
+            for frequency in self._grid.frequencies
+        }
+        return {
+            "status": "completed",
+            "complete": True,
+            "protection_triggered": False,
+            "results": results,
+            "configuration_snapshot": dict(self.configuration_snapshot),
+            "formal_result_rounds": {
+                frequency: rnd.scan_round for frequency, rnd in selected.items()
+            },
+        }
 
     def _cleanup_amplifier(self, power_off: Callable[[], None]) -> CleanupRecord:
         return super()._cleanup(lambda: self._power_off_with_recovery(power_off))
@@ -440,4 +1972,4 @@ class AmplifierMeasurementService(_Service):
             raise
 
 
-__all__ = ["AmplifierMeasurementService"]
+__all__ = ["AmplifierMeasurementService", "AmplifierProtectionError"]

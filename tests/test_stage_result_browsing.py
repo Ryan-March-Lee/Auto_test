@@ -31,7 +31,7 @@ from application.ports.gui_data_service import (
     RESULT_SOURCE_RUN,
     RESULT_SOURCE_STAGE,
 )
-from application.ports.stage_result_repository import MeasurementStage
+from application.ports.stage_result_repository import MeasurementStage, StageResultError
 from application.run_stages import RunStageRecorder
 from domain.run.models import STAGE_AMPLIFIER, STAGE_CABLE_LOSS, STAGE_DRIVER_MAPPING
 from infrastructure.filesystem.paths import PathService
@@ -463,6 +463,118 @@ class StageResultBrowsingTests(unittest.TestCase):
         self.assertEqual({row.source for row in rows}, {RESULT_SOURCE_RUN})
         with self.assertRaises(ValueError):
             adapter.load(f"stage::cable_loss::{CABLE_ID}")
+
+
+class S41BrowsingAndUnfinishedIsolationTests(unittest.TestCase):
+    """S4.1 浏览/加载/显式校准选择隔离：暂存与部分结果不进正式，旧 v1/v2 与 completed 不变。"""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.paths = PathService(self.root)
+        self.runs = RunRepository(self.root / "runs")
+        self.stage_repository = FileStageResultRepository(paths=self.paths)
+        self.adapter = ResultQueryAdapter(
+            self.paths,
+            run_history=FileRunHistoryRepository(runs=self.runs),
+            stage_results=self.stage_repository,
+        )
+
+    def _save_v1_v2_and_stage_completed(self):
+        import hashlib
+
+        v1_run = "20261110T000000Z_v1leg001"
+        v2_run = "20261110T010000Z_v2leg001"
+        self.runs.create_run({"run_id": v1_run}, run_id=v1_run)
+        self.runs.create_run({"run_id": v2_run}, run_id=v2_run)
+
+        # 手工写入 schema_version=1 / 2 manifest 以模拟旧历史清单
+        from infrastructure.filesystem.atomic_json import write_json_atomic
+
+        for version, run_id in ((1, v1_run), (2, v2_run)):
+            layout = self.runs.layout(run_id)
+            rel = "inputs/cable_loss.json"
+            doc = {
+                "run_id": run_id, "measurement_type": "cable_loss",
+                "status": "completed", "cable_losses": {"1.0": {"cable2": 1.5}},
+            }
+            target = layout.run_directory / rel
+            write_json_atomic(target, doc)
+            manifest_dict = json.loads(layout.manifest_path.read_text(encoding="utf-8"))
+            manifest_dict["schema_version"] = version
+            manifest_dict["stages"]["cable_loss"]["status"] = "completed"
+            manifest_dict["stages"]["cable_loss"]["result"] = rel
+            manifest_dict["inputs"] = [item for item in manifest_dict["inputs"] if item["path"] != rel] + [
+                {"path": rel, "sha256": hashlib.sha256(target.read_bytes()).hexdigest(), "size_bytes": target.stat().st_size}
+            ]
+            layout.manifest_path.write_text(json.dumps(manifest_dict), encoding="utf-8")
+
+        stage_ref = self.stage_repository.save(MeasurementStage.CABLE_LOSS, _cable_loss_result())
+        tracked = [
+            self.runs.layout(v1_run).manifest_path,
+            self.runs.layout(v2_run).manifest_path,
+            stage_ref.path,
+        ]
+        before_hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in tracked}
+        before_rows = sorted((row.result_id, row.status if hasattr(row, "status") else row.file_type, row.run_id) for row in self.adapter.list_results())
+        before_list_results = self.stage_repository.list_results(MeasurementStage.CABLE_LOSS)
+
+        # 随后发生 S4.1 相关的暂存与部分文件写入
+        staging = stage_ref.path.parent / ".resume_staging"
+        staging.mkdir(parents=True, exist_ok=True)
+        (staging / f"{stage_ref.measurement_id}.op-crash.tmp.json").write_bytes(stage_ref.path.read_bytes())
+        (stage_ref.path.parent / f"{stage_ref.measurement_id}_partial.json").write_text(
+            stage_ref.path.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+
+        # 校验 v1/v2 manifest 与 completed 正式文件 SHA-256、状态、列举完全不变
+        after_hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in tracked}
+        self.assertEqual(after_hashes, before_hashes)
+        after_rows = sorted((row.result_id, row.status if hasattr(row, "status") else row.file_type, row.run_id) for row in self.adapter.list_results())
+        self.assertEqual(after_rows, before_rows)
+        self.assertEqual(self.stage_repository.list_results(MeasurementStage.CABLE_LOSS), before_list_results)
+        self.assertFalse(any(".resume_staging" in row.filename or "_partial" in row.filename for row in self.adapter.list_results()))
+
+    def test_legacy_v1_v2_manifests_and_completed_results_unchanged_with_staging_and_partial_files(self):
+        self._save_v1_v2_and_stage_completed()
+
+    def test_stage_directory_partial_and_staging_rejected_by_explicit_calibration_selection(self):
+        from application.inputs.explicit_stage_input import load_selected_stage_result
+        from presentation.qt.stage_result_loading import load_selected_result
+
+        mid = CABLE_ID
+        stage_dir = self.paths.cable_loss_results_dir
+        staging_dir = stage_dir / ".resume_staging"
+        staging_dir.mkdir(parents=True)
+
+        full_doc = _cable_loss_result().to_dict()
+        partial_named = stage_dir / f"{mid}_partial.json"
+        partial_named.write_text(json.dumps(full_doc), encoding="utf-8")
+
+        # 携带合法 termination/created_at/measurement_id 的 cancelled 文档仍因非 completed 被拒
+        cancelled_doc = dict(full_doc, status="cancelled", termination={"intent": "stop", "reason": "user"})
+        cancelled_named = stage_dir / f"{mid}.json"
+        cancelled_named.write_text(json.dumps(cancelled_doc), encoding="utf-8")
+        staging_copy = staging_dir / f"{mid}.op-1.tmp.json"
+        staging_copy.write_text(json.dumps(full_doc), encoding="utf-8")
+
+        from application.run_stages import StageInputUnavailable
+
+        for bad_path in (partial_named, cancelled_named, staging_copy):
+            with self.subTest(path=str(bad_path)):
+                with self.assertRaises((StageResultError, StageInputUnavailable)):
+                    load_selected_stage_result(
+                        self.stage_repository, MeasurementStage.CABLE_LOSS, bad_path, label="线损"
+                    )
+                logs = []
+                result = load_selected_result(
+                    str(bad_path), results=self.adapter,
+                    stage=MeasurementStage.CABLE_LOSS, label="线损",
+                    log=logs.append,
+                )
+                self.assertIsNone(result)
+                self.assertTrue(logs)
 
 
 if __name__ == "__main__":

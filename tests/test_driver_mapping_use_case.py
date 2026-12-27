@@ -211,6 +211,7 @@ def _request(
     )
 
 
+
 class DriverPowerMappingUseCaseTests(unittest.TestCase):
     def test_explicit_cable_loss_path_replaces_the_run_reference(self):
         """显式选择的线损直接作为输入来源，不读当前运行登记的引用。"""
@@ -612,6 +613,149 @@ class DriverPowerMappingUseCaseTests(unittest.TestCase):
         self.assertTrue(recorder.cancelled[0][1].startswith("用户停止\n部分结果保存失败"))
         self.assertEqual(recorder.failed, [])
         self.assertIsNone(use_case.last_partial_result)
+
+
+class S41DriverMappingFormalPublishUseCaseTests(unittest.TestCase):
+    """S4.1 驱放用例正式结果发布：真实续测扫描 → intent → 阶段目录，无 not_applicable。"""
+
+    def setUp(self):
+        import tempfile
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.run_id = "20261227T050203Z_ucdrv0001"
+
+    def _env(self):
+        from infrastructure.filesystem.paths import PathService
+        from infrastructure.persistence.run_repository import RunRepository
+        from infrastructure.persistence.stage_result_repository import FileStageResultRepository
+        from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
+        from application.run_stages import RunStageRecorder
+        from application.dto import CableLossMeasurementResult
+
+        runs_repo = RunRepository(self.root / "runs")
+        layout, _ = runs_repo.create_run({"run_id": self.run_id}, run_id=self.run_id)
+        store = SqliteResumeStore(layout.resume_store_path, create_schema=True, journal_mode="WAL")
+        stage_repo = FileStageResultRepository(paths=PathService(self.root))
+        recorder = RunStageRecorder(runs_repo, self.run_id, stage_results=stage_repo)
+        cl_res = CableLossMeasurementResult.from_service_payload(
+            {"cable_losses": {"1.0": {"cable1": 0.5, "cable2": 2.0, "cable3": 0.5, "cable4": 0.5, "total_path1": 1.5, "total_path2": 1.0}}},
+            run_id=self.run_id, measurement_id="20261227T010000Z_cable001",
+        )
+        cl_ref = stage_repo.save(MeasurementStage.CABLE_LOSS, cl_res)
+        return store, stage_repo, runs_repo, recorder, layout, cl_ref.path
+
+    def _make_grid(self):
+        from domain.resume.models import PlannedMeasurementGrid
+
+        return PlannedMeasurementGrid(
+            stage_task_id=f"{self.run_id}:driver_mapping", stage="driver_mapping",
+            frequencies=(1.0,), target_inputs_dbm=(-20.0,),
+        )
+
+    def _use_case(self, store, stage_repo, recorder, layout, cable_loss_path, grid):
+        from dataclasses import replace
+        from application.resume.checkpoint import PointCommitAdapter
+        from application.dto.resume import FrozenDocument, FrozenDocumentKind, CreateResumeTaskRequest
+        from domain.resume.models import StageTaskIdentity
+
+        sid = grid.stage_task_id
+        store.create_task(CreateResumeTaskRequest(
+            identity=StageTaskIdentity.create(self.run_id, "driver_mapping"), grid=grid,
+            created_at="2026-12-27T01:02:03Z",
+            frozen_documents=(FrozenDocument(
+                stage_task_id=sid, kind=FrozenDocumentKind.CONFIG, schema_version="stage-config/1.0",
+                body=b'{"run_config": {}}',
+            ),),
+        ))
+        req = replace(
+            _request(
+                _Instrument(), frequencies=(1.0,), stage_repository=stage_repo,
+                recorder=recorder, cable_loss_path=cable_loss_path,
+            ),
+            context=SimpleNamespace(run_id=self.run_id),
+            run_directory=layout.run_directory,
+        )
+        return DriverPowerMappingUseCase(
+            req, sleep_fn=lambda _: None,
+            checkpoint=PointCommitAdapter(store, stage_task_id=sid),
+            resume_store=store, stage_task_id=sid, grid=grid,
+        )
+
+    def test_resume_driver_run_publishes_single_formal_result_without_artifacts(self):
+        from domain.resume.models import TaskDeliveryStatus
+        from domain.run.models import StageStatus
+        from application.dto import measurement_result_from_document
+        import json
+
+        store, stage_repo, runs_repo, recorder, layout, cable_loss_path = self._env()
+        grid = self._make_grid()
+        sid = grid.stage_task_id
+        use_case = self._use_case(store, stage_repo, recorder, layout, cable_loss_path, grid)
+        result = use_case.measure_all_frequencies()
+
+        self.assertEqual(result.status.value, "completed")
+        formal_dir = self.root / "test_results" / "driver_mapping"
+        formal_files = [p for p in formal_dir.iterdir() if p.is_file()]
+        self.assertEqual(len(formal_files), 1)
+        self.assertEqual(formal_files[0].name, f"{result.measurement_id}.json")
+        self.assertFalse((formal_dir / ".resume_staging").exists() and any((formal_dir / ".resume_staging").iterdir()))
+        self.assertEqual(Path(result.result_reference["archive_path"]), formal_files[0])
+        self.assertEqual(len(stage_repo.list_results("driver_mapping")), 1)
+        self.assertEqual(len(stage_repo.list_results("cable_loss")), 1)
+
+        manifest = runs_repo.load_manifest(self.run_id)
+        self.assertEqual(manifest.stage("driver_mapping").status, StageStatus.COMPLETED)
+        self.assertEqual(manifest.artifacts, (), "驱放首次发布不写 not_applicable 或 CSV/报告")
+        self.assertEqual(list((layout.run_directory / "results").iterdir()), [])
+
+        intents = store.read_publish_intents(sid)
+        self.assertEqual(len(intents), 1)
+        intent = intents[0]
+        self.assertEqual(intent["status"], "registered")
+        self.assertEqual(intent["schema_version"], "2.0")
+        for col in (
+            "measurement_id", "result_path", "staging_path", "planned_sha256",
+            "size_bytes", "source_rounds", "source_rounds_digest", "points_digest",
+        ):
+            self.assertIsNotNone(intent[col], col)
+        body = formal_files[0].read_bytes()
+        self.assertEqual(intent["planned_sha256"], __import__("hashlib").sha256(body).hexdigest())
+        self.assertEqual(intent["size_bytes"], len(body))
+        dto = measurement_result_from_document(json.loads(body.decode("utf-8")))
+        self.assertEqual(dto.measurement_id, result.measurement_id)
+        self.assertEqual(dto.run_id, self.run_id)
+        self.assertEqual(store.read_summary(sid).delivery_status, TaskDeliveryStatus.PENDING_PUBLISH)
+
+    def test_measuring_unfinished_grid_rejected_without_publish_or_partial_files(self):
+        from domain.resume.models import TaskDeliveryStatus
+
+        store, stage_repo, runs_repo, recorder, layout, cable_loss_path = self._env()
+        grid = self._make_grid()
+        sid = grid.stage_task_id
+        use_case = self._use_case(store, stage_repo, recorder, layout, cable_loss_path, grid)
+
+        from application.dto import DriverPowerMappingMeasurementResult, DriverMappingRawPoint
+
+        dto = DriverPowerMappingMeasurementResult(
+            run_id=self.run_id,
+            measurement_id="20261227T050000Z_m0000001",
+            raw_points=(DriverMappingRawPoint(
+                frequency_ghz="1.0", source_power_dbm=-21.0, driver_output_power_dbm=-20.0,
+            ),),
+            target_points=(),
+        )
+        with self.assertRaises(ValueError):
+            use_case._save(dto)
+        self.assertEqual(store.read_publish_intents(sid), ())
+        self.assertEqual(store.read_summary(sid).delivery_status, TaskDeliveryStatus.MEASURING)
+        formal_dir = self.root / "test_results" / "driver_mapping"
+        self.assertFalse(formal_dir.exists() and any(p.is_file() for p in formal_dir.rglob("*")))
+        self.assertFalse(use_case._service.is_formal_result_complete())
+
+        # 运行目录也无部分结果文件
+        self.assertFalse(list((layout.run_directory / "results").glob("*_partial.json")))
 
 
 if __name__ == "__main__":

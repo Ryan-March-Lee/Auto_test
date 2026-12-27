@@ -594,64 +594,117 @@ class ResumeSchemaContractTests(unittest.TestCase):
                         ),
                     )
 
-    def test_publish_intents_are_stage_scoped_and_unresolved_requires_metadata(self):
+    def test_publish_intent_schema_constraints_and_stage_isolation(self):
         _insert_stage(self.connection, "cable_loss")
         _insert_stage(self.connection, "driver_mapping")
         self._commit()
-        self.connection.execute(
-            """
-            INSERT INTO publish_intents (
-                stage_task_id, intent_id, status, reason, detection_entry,
-                handling_step, created_at, updated_at
-            ) VALUES (?, 'intent-1', 'pending', NULL, NULL, NULL, ?, ?)
-            """,
-            (f"{RUN_ID}:cable_loss", CREATED_AT, CREATED_AT),
+        base = {
+            "stage_task_id": f"{RUN_ID}:cable_loss", "run_id": RUN_ID,
+            "measurement_type": "cable_loss", "stage": "cable_loss",
+            "created_at": CREATED_AT, "schema_version": "1.0",
+            "formal_status": "completed", "operation_id": "op-1",
+            "status": "pending", "updated_at": CREATED_AT,
+            "measurement_id": "cable_loss_" + "a" * 32,
+            "result_path": "test_results/cable_loss/id.json",
+            "staging_path": "test_results/cable_loss/.resume_staging/id.op-1.tmp.json",
+            "planned_sha256": "a" * 64, "size_bytes": 1,
+            "source_rounds": "{}", "source_rounds_digest": "b" * 64,
+            "points_digest": "c" * 64, "reason": None,
+        }
+        columns = tuple(base)
+        sql = (
+            f"INSERT INTO publish_intents ({', '.join(columns)}) VALUES "
+            f"({', '.join(':' + name for name in columns)})"
         )
-        self.connection.execute(
-            """
-            INSERT INTO publish_intents (
-                stage_task_id, intent_id, status, reason, detection_entry,
-                handling_step, created_at, updated_at
-            ) VALUES (?, 'intent-1', 'pending', NULL, NULL, NULL, ?, ?)
-            """,
-            (f"{RUN_ID}:driver_mapping", CREATED_AT, CREATED_AT),
-        )
+        self.connection.execute(sql, base)
+        sibling = dict(base, stage_task_id=f"{RUN_ID}:driver_mapping",
+                       measurement_type="driver_power_mapping", stage="driver_mapping",
+                       schema_version="2.0", operation_id="op-1",
+                       measurement_id="driver_mapping_" + "d" * 32)
+        self.connection.execute(sql, sibling)
         self._commit()
         with self.assertRaises(sqlite3.IntegrityError):
-            self.connection.execute(
-                """
-                INSERT INTO publish_intents (
-                    stage_task_id, intent_id, status, reason, detection_entry,
-                    handling_step, created_at, updated_at
-                ) VALUES (?, 'intent-1', 'pending', NULL, NULL, NULL, ?, ?)
-                """,
-                (f"{RUN_ID}:cable_loss", CREATED_AT, CREATED_AT),
-            )
+            self.connection.execute(sql, base)
+        unresolved = dict(base, operation_id="op-unresolved", status="unresolved",
+                          measurement_id=None, result_path=None, staging_path=None,
+                          planned_sha256=None, size_bytes=None, source_rounds=None,
+                          source_rounds_digest=None, points_digest=None,
+                          reason="missing_source_round")
+        self.connection.execute(sql, unresolved)
+        partial = dict(unresolved, operation_id="op-partial", measurement_id=base["measurement_id"])
         with self.assertRaises(sqlite3.IntegrityError):
-            self.connection.execute(
-                """
-                INSERT INTO publish_intents (
-                    stage_task_id, intent_id, status, reason, detection_entry,
-                    handling_step, created_at, updated_at
-                ) VALUES (?, 'intent-unresolved', 'unresolved', NULL, NULL, NULL, ?, ?)
-                """,
-                (f"{RUN_ID}:cable_loss", CREATED_AT, CREATED_AT),
-            )
-        self.connection.execute(
-            """
-            INSERT INTO publish_intents (
-                stage_task_id, intent_id, status, reason, detection_entry,
-                handling_step, created_at, updated_at
-            ) VALUES (?, 'intent-unresolved', 'unresolved', 'delivery_state_conflict',
-                      'domain.resume.models.evaluate_delivery_transition', 'S4.2', ?, ?)
-            """,
-            (f"{RUN_ID}:cable_loss", CREATED_AT, CREATED_AT),
-        )
+            self.connection.execute(sql, partial)
         self._commit()
         rows = self.connection.execute(
-            "SELECT stage_task_id, intent_id, status FROM publish_intents ORDER BY stage_task_id, intent_id"
+            "SELECT stage_task_id, operation_id, status FROM publish_intents ORDER BY stage_task_id, operation_id"
         ).fetchall()
         self.assertEqual(len(rows), 3)
+
+    def test_publish_intent_nullability_reason_and_partial_unique_indexes(self):
+        _insert_stage(self.connection, "cable_loss")
+        self._commit()
+        base = {
+            "stage_task_id": f"{RUN_ID}:cable_loss", "run_id": RUN_ID,
+            "measurement_type": "cable_loss", "stage": "cable_loss",
+            "created_at": CREATED_AT, "schema_version": "1.0",
+            "formal_status": "completed", "operation_id": "op-base",
+            "status": "pending", "updated_at": CREATED_AT,
+            "measurement_id": "cable_loss_" + "a" * 32,
+            "result_path": "test_results/cable_loss/result.json",
+            "staging_path": "test_results/cable_loss/.resume_staging/result.op-base.tmp.json",
+            "planned_sha256": "a" * 64, "size_bytes": 1,
+            "source_rounds": "{}", "source_rounds_digest": "b" * 64,
+            "points_digest": "c" * 64, "reason": None,
+        }
+        columns = tuple(base)
+        sql = (
+            f"INSERT INTO publish_intents ({', '.join(columns)}) VALUES "
+            f"({', '.join(':' + name for name in columns)})"
+        )
+        for column in (
+            "measurement_id", "result_path", "staging_path", "planned_sha256",
+            "size_bytes", "source_rounds", "source_rounds_digest", "points_digest",
+        ):
+            with self.subTest(pending_null_column=column):
+                invalid = dict(base, operation_id=f"null-{column}", **{column: None})
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.connection.execute(sql, invalid)
+
+        for reason in (None, "", "   "):
+            with self.subTest(unresolved_reason=reason):
+                invalid = dict(
+                    base, operation_id=f"unresolved-{reason!r}", status="unresolved",
+                    measurement_id=None, result_path=None, staging_path=None,
+                    planned_sha256=None, size_bytes=None, source_rounds=None,
+                    source_rounds_digest=None, points_digest=None, reason=reason,
+                )
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.connection.execute(sql, invalid)
+
+        self.connection.execute(sql, base)
+        for index, column in enumerate(("measurement_id", "result_path", "staging_path")):
+            with self.subTest(unique_column=column):
+                duplicate = dict(
+                    base,
+                    operation_id=f"duplicate-{index}",
+                )
+                if column != "measurement_id":
+                    duplicate["measurement_id"] = "cable_loss_" + f"{index + 1:032x}"
+                if column != "result_path":
+                    duplicate["result_path"] = f"test_results/cable_loss/result-{index}.json"
+                if column != "staging_path":
+                    duplicate["staging_path"] = (
+                        f"test_results/cable_loss/.resume_staging/result.duplicate-{index}.tmp.json"
+                    )
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.connection.execute(sql, duplicate)
+        partial = dict(
+            base, operation_id="unresolved-partial", status="unresolved",
+            measurement_id=None, reason="missing_source_round",
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.connection.execute(sql, partial)
+        self._commit()
 
     def test_delivery_states_mirror_and_cascade_with_stage_task(self):
         _insert_stage(self.connection, "cable_loss")
@@ -748,7 +801,7 @@ class ResumeSchemaV2TombstoneContractTests(unittest.TestCase):
         return values
 
     def test_v2_metadata_eight_columns_unique_and_no_foreign_keys(self):
-        self.assertEqual(resume_schema.RESUME_SCHEMA_VERSION, "2")
+        self.assertEqual(resume_schema.RESUME_SCHEMA_VERSION, "3")
         self.assertEqual(len(TASK_SCOPED_TABLES), 12)
         self.assertNotIn("retired_stage_task_ids", TASK_SCOPED_TABLES)
         self.assertEqual(
@@ -756,7 +809,7 @@ class ResumeSchemaV2TombstoneContractTests(unittest.TestCase):
             ("resume_meta", *TASK_SCOPED_TABLES, "retired_stage_task_ids"),
         )
         self.assertEqual(
-            resume_schema.detect_schema_version(self.connection), "2"
+            resume_schema.detect_schema_version(self.connection), "3"
         )
         rows = self.connection.execute(
             "PRAGMA table_info(retired_stage_task_ids)"
@@ -1181,7 +1234,7 @@ class RetireSchemaAndPortContractS14dTests(unittest.TestCase):
 
         self.assertEqual(len(TASK_SCOPED_TABLES), 12)
         self.assertNotIn("retired_stage_task_ids", TASK_SCOPED_TABLES)
-        self.assertEqual(resume_schema.RESUME_SCHEMA_VERSION, "2")
+        self.assertEqual(resume_schema.RESUME_SCHEMA_VERSION, "3")
         self.assertEqual(len(list(TaskDeliveryStatus)), 6)
         self.assertFalse(hasattr(ResumeStorePort, "delete_task"))
         self.assertFalse(hasattr(ResumeReadOnlyStorePort, "delete_task"))
@@ -1235,23 +1288,36 @@ class RetireSchemaAndPortContractS14dTests(unittest.TestCase):
                     if isinstance(target, ast.Name) and target.id == "RESUME_SCHEMA_VERSION":
                         self.fail("sqlite_resume_store 不应自行硬编码 RESUME_SCHEMA_VERSION")
 
-    def test_publish_intents_ddl_and_status_check_unchanged(self):
+    def test_publish_intents_ddl_has_full_metadata_and_registered_status(self):
         from infrastructure.persistence import resume_schema as rs
 
         self.assertEqual(
-            rs._PUBLISH_INTENT_STATUS_CHECK, "status IN ('pending', 'unresolved')"
+            rs._PUBLISH_INTENT_STATUS_CHECK,
+            "status IN ('pending', 'unresolved', 'registered')",
         )
         conn = _open(self.root / "publish_ddl.sqlite3")
         self.addCleanup(conn.close)
         ddl = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='publish_intents'"
         ).fetchone()[0]
-        self.assertIn("PRIMARY KEY (stage_task_id, intent_id)", ddl)
+        self.assertIn("PRIMARY KEY (stage_task_id, operation_id)", ddl)
         self.assertIn("FOREIGN KEY (stage_task_id) REFERENCES stage_tasks (stage_task_id)", ddl)
         self.assertIn("ON DELETE CASCADE", ddl)
-        self.assertIn("status IN ('pending', 'unresolved')", ddl)
-        self.assertIn("status = 'pending'", ddl)
-        self.assertIn("status = 'unresolved'", ddl)
+        self.assertIn("status IN ('pending', 'unresolved', 'registered')", ddl)
+        for column in (
+            "run_id", "measurement_type", "stage", "created_at", "schema_version",
+            "formal_status", "operation_id", "measurement_id", "result_path",
+            "staging_path", "planned_sha256", "size_bytes", "source_rounds",
+            "source_rounds_digest", "points_digest", "reason",
+        ):
+            self.assertIn(column, ddl)
+        indexes = {
+            row["name"]: row["sql"]
+            for row in conn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='publish_intents'"
+            )
+        }
+        self.assertEqual(len([name for name in indexes if name.startswith("idx_publish_intents_")]), 3)
 
     def test_tombstone_written_by_real_primitive_keeps_eight_column_ddl_no_fk_and_digest(self):
         import json
@@ -1379,6 +1445,231 @@ class RetireSchemaAndPortContractS14dTests(unittest.TestCase):
         ).encode("utf-8")
         self.assertEqual(len(digest_input), 11)
         self.assertEqual(row["audit_digest"], hashlib.sha256(canonical).hexdigest())
+
+
+class S12N4PublishIntentFinalizedSchemaTests(unittest.TestCase):
+    """S1.2-N4 定版：publish_intents 列/约束/3 个 partial unique index 与非定版写前拒绝。"""
+
+    FIXED_NOT_NULL = (
+        "stage_task_id", "run_id", "measurement_type", "stage", "created_at",
+        "schema_version", "formal_status", "operation_id", "status", "updated_at",
+    )
+    PRECOMPUTED_NULLABLE = (
+        "measurement_id", "result_path", "staging_path", "planned_sha256",
+        "size_bytes", "source_rounds", "source_rounds_digest", "points_digest",
+    )
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self._directory.cleanup)
+        self.root = Path(self._directory.name)
+        self.path = self.root / "schema.sqlite3"
+        self.connection = _open(self.path)
+        self.addCleanup(self.connection.close)
+        _insert_stage(self.connection, "cable_loss")
+        _insert_stage(self.connection, "driver_mapping")
+        _insert_stage(self.connection, "amplifier")
+        self.connection.commit()
+
+    def _row(self, stage="cable_loss", operation_id="op-1", **overrides):
+        measurement_type, schema_version = STAGE_MAP[stage]
+        measurement_id = f"{stage}_" + hashlib.sha256(
+            f"{operation_id}-{stage}".encode("utf-8")
+        ).hexdigest()[:32]
+        values = {
+            "stage_task_id": f"{RUN_ID}:{stage}",
+            "run_id": RUN_ID,
+            "measurement_type": measurement_type,
+            "stage": stage,
+            "created_at": CREATED_AT,
+            "schema_version": schema_version,
+            "formal_status": "completed",
+            "operation_id": operation_id,
+            "status": "pending",
+            "updated_at": CREATED_AT,
+            "measurement_id": measurement_id,
+            "result_path": f"test_results/{stage}/{measurement_id}.json",
+            "staging_path": (
+                f"test_results/{stage}/.resume_staging/"
+                f"{measurement_id}.{operation_id}.tmp.json"
+            ),
+            "planned_sha256": hashlib.sha256(b"body").hexdigest(),
+            "size_bytes": 4,
+            "source_rounds": '{"1.0":1}',
+            "source_rounds_digest": hashlib.sha256(b"rounds").hexdigest(),
+            "points_digest": hashlib.sha256(b"points").hexdigest(),
+            "reason": None,
+        }
+        values.update(overrides)
+        return values
+
+    def _unresolved_all_null(self, operation_id="op-u", **overrides):
+        row_overrides = {"status": "unresolved", "reason": "missing_source_round", **overrides}
+        values = self._row(operation_id=operation_id, **row_overrides)
+        for name in self.PRECOMPUTED_NULLABLE:
+            if name not in overrides:
+                values[name] = None
+        return values
+
+    def _insert(self, values):
+        columns = tuple(values)
+        sql = (
+            f"INSERT INTO publish_intents ({', '.join(columns)}) VALUES "
+            f"({', '.join(':' + name for name in columns)})"
+        )
+        self.connection.execute(sql, values)
+
+    def test_exact_19_columns_notnull_and_primary_key_and_no_body_column(self):
+        info = self.connection.execute("PRAGMA table_info(publish_intents)").fetchall()
+        by_name = {row["name"]: row for row in info}
+        self.assertEqual(
+            set(by_name), set(self.FIXED_NOT_NULL) | set(self.PRECOMPUTED_NULLABLE) | {"reason"}
+        )
+        self.assertEqual(len(info), 19)
+        for name in self.FIXED_NOT_NULL:
+            self.assertEqual(by_name[name]["notnull"], 1, name)
+            self.assertNotIn(by_name[name]["type"], ("BLOB",), name)
+        for name in (*self.PRECOMPUTED_NULLABLE, "reason"):
+            self.assertEqual(by_name[name]["notnull"], 0, name)
+        self.assertEqual(by_name["size_bytes"]["type"], "INTEGER")
+        for name in ("measurement_id", "result_path", "staging_path", "planned_sha256", "source_rounds", "source_rounds_digest", "points_digest", "reason"):
+            self.assertEqual(by_name[name]["type"], "TEXT", name)
+        pk_columns = [
+            row["name"]
+            for row in sorted(info, key=lambda item: item["pk"]) if row["pk"]
+        ]
+        self.assertEqual(pk_columns, ["stage_task_id", "operation_id"])
+        # 无外键指向墓碑表，也没有正文列
+        ddl = self.connection.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'publish_intents'"
+        ).fetchone()[0].lower()
+        self.assertNotIn("retired_stage_task_ids", ddl)
+        self.assertNotIn("body", ddl.split("(")[1].split(")")[0])
+        self.assertNotIn("content", ddl)
+
+    def test_three_partial_unique_index_columns_and_predicates(self):
+        expected = {
+            "idx_publish_intents_measurement": (
+                ["stage_task_id", "stage", "measurement_id"], "measurement_id IS NOT NULL"
+            ),
+            "idx_publish_intents_result_path": (
+                ["stage_task_id", "result_path"], "result_path IS NOT NULL"
+            ),
+            "idx_publish_intents_staging_path": (
+                ["stage_task_id", "staging_path"], "staging_path IS NOT NULL"
+            ),
+        }
+        found = {
+            row["name"]: row
+            for row in self.connection.execute("PRAGMA index_list(publish_intents)").fetchall()
+            if row["name"] in expected
+        }
+        self.assertEqual(set(found), set(expected))
+        for name, (columns, predicate) in expected.items():
+            self.assertEqual(found[name]["unique"], 1)
+            self.assertEqual(found[name]["partial"], 1)
+            idx_info = self.connection.execute(f"PRAGMA index_info({name})").fetchall()
+            self.assertEqual([r["name"] for r in idx_info], columns)
+            sql = self.connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (name,)
+            ).fetchone()[0]
+            where_clause = sql.split("WHERE", 1)[1].strip()
+            self.assertEqual(where_clause, predicate)
+            self.assertIn(f"ON publish_intents ({', '.join(columns)})", sql)
+
+        # 同非空三元组（含不同 operation_id）拒绝；多个全 NULL unresolved 不互相冲突；跨阶段同 measurement_id 不冲突
+        base = self._row("cable_loss", "op-a")
+        self._insert(base)
+        for op_id in ("op-b", "op-c", "op-d"):
+            with self.subTest(unique_case=op_id):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self._insert(dict(base, operation_id=op_id))
+        for idx in range(3):
+            self._insert(self._unresolved_all_null(operation_id=f"null-u-{idx}"))
+        driver_same_id = self._row(
+            "driver_mapping", "op-driver-same", measurement_id=base["measurement_id"],
+            result_path=f"test_results/driver_mapping/{base['measurement_id']}.json",
+            staging_path=f"test_results/driver_mapping/.resume_staging/{base['measurement_id']}.op-driver-same.tmp.json",
+        )
+        self._insert(driver_same_id)
+        self.connection.commit()
+
+    def test_reason_check_precomputed_null_matrix_and_statuses(self):
+        for status in ("pending", "registered"):
+            for reason in (None, "operator_note"):
+                self._insert(self._row("cable_loss", f"{status}-{reason}", status=status, reason=reason))
+        # unresolved 非空 reason + 全 NULL / 全 NOT NULL 合法
+        self._insert(self._unresolved_all_null("u-null", reason="source_round_conflict"))
+        self._insert(self._row("cable_loss", "u-full", status="unresolved", reason="publish_digest_conflict"))
+
+        # unresolved reason NULL/空/纯空白均拒绝
+        for bad_reason in (None, "", "   ", "\t\n"):
+            with self.subTest(bad_reason=bad_reason):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self._insert(self._unresolved_all_null(f"u-bad-r-{bad_reason!r}", reason=bad_reason))
+
+        # pending/registered 任一预计算列 NULL 均拒绝；unresolved 部分 NULL 混合拒绝
+        for status in ("pending", "registered"):
+            for column in self.PRECOMPUTED_NULLABLE:
+                with self.subTest(status=status, null_col=column):
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        self._insert(self._row("cable_loss", f"n-{status}-{column}", status=status, **{column: None}))
+        for column in self.PRECOMPUTED_NULLABLE:
+            with self.subTest(unresolved_partial_null=column):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self._insert(self._unresolved_all_null(f"u-partial-{column}", **{column: self._row()[column]}))
+
+        # 状态/身份/路径/measurement_id 伪造、schema 映射不符均拒绝
+        for bad in (
+            self._row("cable_loss", "bad-status", status="unknown"),
+            self._row("cable_loss", "bad-stage-task", stage_task_id=f"{RUN_ID}:amplifier"),
+            self._row("cable_loss", "bad-schema-map", schema_version="2.0"),
+            self._row("cable_loss", "bad-formal-status", formal_status="partial"),
+            self._row("cable_loss", "bad-size", size_bytes=0),
+            self._row("cable_loss", "bad-sha", planned_sha256="A" * 64),
+        ):
+            with self.assertRaises(sqlite3.IntegrityError):
+                self._insert(bad)
+        self.connection.rollback()
+
+    def test_fixed_metadata_not_null_constraints_enforced(self):
+        for column in self.FIXED_NOT_NULL:
+            with self.subTest(column=column):
+                values = self._row("cable_loss", f"nn-{column}")
+                values[column] = None
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self._insert(values)
+
+    def test_create_resume_schema_refuses_non_current_versions_without_touching_db(self):
+        import sqlite3 as sqlite_mod
+
+        for bad_version in ("1", "2", "999"):
+            db = self.root / f"old-{bad_version}.sqlite3"
+            raw = sqlite_mod.connect(str(db), isolation_level=None)
+            try:
+                raw.execute("PRAGMA journal_mode=WAL")
+                resume_schema.create_resume_schema(raw)
+                raw.execute("UPDATE resume_meta SET value=? WHERE key='schema_version'", (bad_version,))
+                raw.close()
+                raw = sqlite_mod.connect(str(db), isolation_level=None)
+                wal = db.with_name(db.name + "-wal")
+                shm = db.with_name(db.name + "-shm")
+                # 触发一次查询使 WAL/SHM 伴随文件真实创建（raw 保持打开期间不消失）后再取基线
+                raw.execute("PRAGMA journal_mode=WAL").fetchall()
+                raw.execute("SELECT value FROM resume_meta").fetchall()
+
+                def snapshot():
+                    return {
+                        p.name: (p.exists(), hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else None)
+                        for p in (db, wal, shm)
+                    }
+
+                before = snapshot()
+                with self.assertRaises(resume_schema.ResumeSchemaError):
+                    resume_schema.create_resume_schema(raw)
+                self.assertEqual(snapshot(), before)
+            finally:
+                raw.close()
 
 
 if __name__ == "__main__":

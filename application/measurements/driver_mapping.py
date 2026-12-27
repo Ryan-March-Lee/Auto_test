@@ -116,6 +116,7 @@ class DriverPowerMappingUseCase:
         self._record_calibration_sources()
         self.sleep_fn = time.sleep if sleep_fn is None else sleep_fn
         self._token = request.cancellation_token or CancellationToken()
+        self._resume_store = resume_store
         self._service = DriverPowerMappingService(
             self.config,
             self.inst_ctrl,
@@ -538,9 +539,28 @@ class DriverPowerMappingUseCase:
         引用登记失败”，错误说明里给出阶段文件位置；这份结果仍可通过阶段结果仓库
         的显式路径加载或阶段目录列举找到，不依赖运行 manifest。阶段结果提交后立即
         触发自动归档：驱动映射没有 CSV/报告交付产物，因此按契约登记为
-        ``not_applicable``。
+        续测路径（S4.1）改经 ``publish_formal_result`` 先落 intent 再原子发布正文与 manifest
+        引用，保持 ``PENDING_PUBLISH`` 且不生成 ``not_applicable``；交付产物与状态推进交 S4.2。
         """
         formal = self._formal_result(result)
+        resume_task_id = self._service.stage_task_id
+        if self._service.resume_enabled and self._resume_store is not None and resume_task_id:
+            from application.dto.measurement_results import measurement_result_from_document
+            from application.resume.formal_publish_intent import publish_formal_result
+
+            stage_reference, plan = publish_formal_result(
+                self._resume_store,
+                self.stage_result_repository,
+                self.stage_recorder,
+                STAGE_DRIVER_MAPPING,
+                resume_task_id,
+                None,
+                advance_delivery_status=False,
+            )
+            self._stage_open = False
+            formal = measurement_result_from_document(plan.document)
+            return formal.with_saved_result(archive_path=str(stage_reference.path))
+
         stage_reference = self.stage_result_repository.save(
             MeasurementStage.DRIVER_MAPPING, formal
         )

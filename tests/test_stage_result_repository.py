@@ -674,5 +674,139 @@ class StageResultListTests(unittest.TestCase):
             self.repository.list_results("runs")
 
 
+class S41FormalBoundaryIsolationTests(unittest.TestCase):
+    """S4.1 阶段结果仓储边界：部分文件/.resume_staging/暂存原语与金样交叉读取。"""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.paths = PathService(self.root)
+        self.repository = FileStageResultRepository(paths=self.paths)
+
+    def test_partial_filename_and_partial_flag_documents_never_load_or_list(self):
+        valid = cable_loss_result(identity="20261111T010203Z_abc12345")
+        doc = valid.to_dict()
+        stage_dir = self.paths.cable_loss_results_dir
+        stage_dir.mkdir(parents=True)
+
+        # 1) 合法 DTO 内容但 *_partial.json 文件名 → load 拒、list_results 不列
+        partial_name = f"{doc['measurement_id']}_partial.json"
+        (stage_dir / partial_name).write_text(json.dumps(doc), encoding="utf-8")
+        with self.assertRaises(StageResultError):
+            self.repository.load(MeasurementStage.CABLE_LOSS, stage_dir / partial_name)
+        self.assertEqual(self.repository.list_results(MeasurementStage.CABLE_LOSS), ())
+
+        # 2) partial=True / is_partial=True 标记文档（即便文件名合规）→ load 拒、list_results 跳过
+        flagged_id = "20261111T010203Z_deadbeef"
+        flagged = dict(doc, measurement_id=flagged_id, partial=True)
+        (stage_dir / f"{flagged_id}.json").write_text(json.dumps(flagged), encoding="utf-8")
+        flagged2_id = "20261111T010203Z_cafebabe"
+        flagged2 = dict(doc, measurement_id=flagged2_id, is_partial=True)
+        (stage_dir / f"{flagged2_id}.json").write_text(json.dumps(flagged2), encoding="utf-8")
+        self.assertEqual(self.repository.list_results(MeasurementStage.CABLE_LOSS), ())
+
+        # 3) status=cancelled 的旧运行部分结果内容放到阶段目录 → load/list 拒
+        cancelled = dict(doc, status="cancelled")
+        cancelled_id = "20261111T010203Z_ba5eba11"
+        (stage_dir / f"{cancelled_id}.json").write_text(json.dumps(cancelled), encoding="utf-8")
+        self.assertEqual(self.repository.list_results(MeasurementStage.CABLE_LOSS), ())
+
+        # 4) 同目录一份真实 completed 正式结果仍正常列出/加载，不受上述干扰
+        ref = self.repository.save(MeasurementStage.CABLE_LOSS, valid)
+        entries = self.repository.list_results(MeasurementStage.CABLE_LOSS)
+        self.assertEqual([e.measurement_id for e in entries], [ref.measurement_id])
+
+    def test_resume_staging_never_listed_and_load_rejects_subdirectory_paths(self):
+        plan_doc = cable_loss_result(identity="20261111T010203Z_11223344")
+        body = json.dumps(plan_doc.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        mid = plan_doc.measurement_id
+        staging_rel = f"test_results/cable_loss/.resume_staging/{mid}.op-x.tmp.json"
+        staging_abs = self.repository.resolve_intent_staging_path(
+            MeasurementStage.CABLE_LOSS, staging_rel
+        )
+        self.repository.write_intent_staging(MeasurementStage.CABLE_LOSS, staging_rel, body)
+        self.assertEqual(self.repository.list_results(MeasurementStage.CABLE_LOSS), ())
+
+        # 即便在 .resume_staging 下放一个符合 <measurement_id>.json 名称与内容的文件，load 也因非直接子文件拒绝
+        nested_valid = staging_abs.parent / f"{mid}.json"
+        nested_valid.write_bytes(body)
+        with self.assertRaises(StageResultError):
+            self.repository.load(MeasurementStage.CABLE_LOSS, nested_valid)
+        self.assertEqual(self.repository.list_results(MeasurementStage.CABLE_LOSS), ())
+
+    def test_staging_primitives_exclusive_non_overwrite_and_owned_cleanup(self):
+        body1 = b'{"version": 1}'
+        body2 = b'{"version": 2}'
+        mid1 = "20261111T010203Z_55556666"
+        mid2 = "20261111T010203Z_77778888"
+        s1 = f"test_results/cable_loss/.resume_staging/{mid1}.op-a.tmp.json"
+        r1 = f"test_results/cable_loss/{mid1}.json"
+        s2 = f"test_results/cable_loss/.resume_staging/{mid2}.op-b.tmp.json"
+
+        self.repository.write_intent_staging("cable_loss", s1, body1)
+        # 非独占覆盖拒绝且不改原暂存
+        with self.assertRaises(StageResultError):
+            self.repository.write_intent_staging("cable_loss", s1, body2)
+        self.assertEqual(
+            self.repository.read_intent_file_bytes("cable_loss", s1, staging=True), body1
+        )
+
+        # 转正后目标存在：同摘要幂等、不同摘要拒绝覆盖
+        sha1 = hashlib.sha256(body1).hexdigest()
+        self.repository.promote_intent_staging(
+            "cable_loss", s1, r1,
+            expected_measurement_id=mid1, expected_sha256=sha1, expected_size_bytes=len(body1),
+        )
+        self.assertIsNone(self.repository.read_intent_file_bytes("cable_loss", s1, staging=True))
+
+        self.repository.write_intent_staging("cable_loss", s2, body2)
+        with self.assertRaises(StageResultError):
+            self.repository.promote_intent_staging(
+                "cable_loss", s2, r1,
+                expected_measurement_id=mid2, expected_sha256=hashlib.sha256(body2).hexdigest(), expected_size_bytes=len(body2),
+            )
+        # 即使 mid2 目标独立，错误 expected_measurement_id / 路径不符也拒绝
+        with self.assertRaises(StageResultError):
+            self.repository.resolve_intent_result_path("cable_loss", "test_results/amplifier/x.json")
+        # 不同 measurement_id 对应不同 result_path 不冲突；显式构造指向同一 mid1 不同 sha 目标拒绝覆盖
+        s2_wrong_mid = f"test_results/cable_loss/.resume_staging/{mid1}.op-c.tmp.json"
+        self.repository.write_intent_staging("cable_loss", s2_wrong_mid, body2)
+        with self.assertRaises(StageResultError):
+            self.repository.promote_intent_staging(
+                "cable_loss", s2_wrong_mid, r1,
+                expected_measurement_id=mid1, expected_sha256=hashlib.sha256(body2).hexdigest(), expected_size_bytes=len(body2),
+            )
+        self.assertEqual(
+            self.repository.resolve_intent_result_path("cable_loss", r1).read_bytes(), body1
+        )
+        # 只清理指定归属暂存；s2 仍在
+        self.assertTrue(self.repository.remove_intent_staging("cable_loss", s2_wrong_mid))
+        self.assertFalse(self.repository.remove_intent_staging("cable_loss", s2_wrong_mid))
+        self.assertIn(s2, self.repository.list_staging_residuals("cable_loss"))
+
+    def test_shared_builder_golden_outputs_cross_checked_with_real_repository(self):
+        from application.resume.formal_result_builder import build_formal_result
+        from tests.test_resume_formal_result_builder import GOLDEN_CASES, build_golden_store
+
+        for stage, golden in GOLDEN_CASES.items():
+            with self.subTest(stage=stage):
+                db_dir = self.root / stage / "db"
+                db_dir.mkdir(parents=True)
+                store, sid = build_golden_store(db_dir, stage)
+                plan = build_formal_result(store.read_formal_publish_snapshot(sid))
+                self.assertEqual(plan.body.decode("utf-8"), golden["body_text"])
+                self.assertEqual(plan.planned_sha256, golden["planned_sha256"])
+                self.assertEqual(plan.size_bytes, golden["size_bytes"])
+                self.assertEqual(plan.measurement_id, golden["measurement_id"])
+                ref = self.repository.save_canonical_bytes(stage, plan.measurement_id, plan.body, operation_id=f"g-{stage}")
+                loaded = self.repository.load(stage, ref.path)
+                self.assertEqual(loaded.sha256, golden["planned_sha256"])
+                self.assertEqual(loaded.result.run_id, "20261227T010203Z_g01")
+                self.assertEqual(loaded.measurement_id, plan.measurement_id)
+                listed = self.repository.list_results(stage)
+                self.assertIn(plan.measurement_id, [item.measurement_id for item in listed])
+
+
 if __name__ == "__main__":
     unittest.main()

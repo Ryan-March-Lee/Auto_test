@@ -28,6 +28,7 @@ from infrastructure.gui_data_service import ResultQueryAdapter
 from infrastructure.persistence.result_repository import FileMeasurementResultRepository
 from infrastructure.persistence.run_history_repository import FileRunHistoryRepository
 from infrastructure.persistence.run_repository import RunRepository
+from infrastructure.persistence.stage_result_repository import FileStageResultRepository
 
 
 RUN_ID = "20261023T090000Z_a1b2c3d4"
@@ -147,6 +148,67 @@ class HistoryIsolationTests(unittest.TestCase):
             json.loads(verified.read_text(encoding="utf-8"))["cable_losses"],
             RUN_LOSSES,
         )
+
+
+class PartialResultHistoricalViewOnlyTests(unittest.TestCase):
+    """S4.1 旧 results/*_partial.json 与旧运行部分结果仅历史查看，不进正式仓储/校准输入。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.paths = PathService(self.base)
+        self.runs = RunRepository(self.base / "runs")
+        self.history = FileRunHistoryRepository(runs=self.runs)
+        self.stage_repo = FileStageResultRepository(paths=self.paths)
+        self.adapter = ResultQueryAdapter(
+            self.paths, run_history=self.history, stage_results=self.stage_repo
+        )
+
+    def test_old_partial_json_is_historically_readable_but_rejected_as_calibration_input(self):
+        run_id = "20261023T100000Z_part0001"
+        self.runs.create_run({"run_id": run_id}, run_id=run_id)
+        recorder = RunStageRecorder(self.runs, run_id)
+        partial_doc = {
+            "run_id": run_id, "measurement_type": "cable_loss",
+            "status": "cancelled",
+            "termination": {"intent": "stop", "reason": "用户停止"},
+            "cable_losses": {"1.0": {"cable2": 2.0}},
+        }
+        recorder.save_partial("cable_loss", partial_doc, now=CREATED_AT)
+        recorder.cancel("cable_loss", reason="用户停止", now=CREATED_AT)
+
+        # 1) 历史查看仍能读取它（FileRunHistoryRepository 与 ResultQueryAdapter 原始读取）
+        hist_entries = self.history.list_results(run_id)
+        self.assertEqual([e.result_id for e in hist_entries], ["results/cable_loss_partial.json"])
+        loaded_hist = self.history.load(run_id, "results/cable_loss_partial.json")
+        self.assertEqual(loaded_hist["status"], "cancelled")
+        raw_bytes = self.history.read_bytes(run_id, "results/cable_loss_partial.json")
+        self.assertIn(b"cable_losses", raw_bytes)
+
+        # 2) 阶段结果仓储不列它，也不能加载它（即便复制到阶段目录或使用 *_partial.json 名称）
+        self.assertEqual(self.stage_repo.list_results("cable_loss"), ())
+        with self.assertRaises(ValueError):
+            self.stage_repo.load("cable_loss", self.runs.layout(run_id).run_directory / "results" / "cable_loss_partial.json")
+
+        stage_dir = self.paths.cable_loss_results_dir
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        (stage_dir / "cable_loss_partial.json").write_text(json.dumps(partial_doc), encoding="utf-8")
+        self.assertEqual(self.stage_repo.list_results("cable_loss"), ())
+        with self.assertRaises(ValueError):
+            self.stage_repo.load("cable_loss", stage_dir / "cable_loss_partial.json")
+
+        # 3) 正式校准输入读取（load_selected_stage_result）拒绝 cancelled/部分/暂存文件；
+        # RunStageRecorder.verified_result_path 拒绝未 completed 阶段
+        from application.inputs.explicit_stage_input import load_selected_stage_result
+        from application.run_stages import StageInputUnavailable
+
+        for bad_path in (stage_dir / "cable_loss_partial.json", self.runs.layout(run_id).run_directory / "results" / "cable_loss_partial.json"):
+            with self.assertRaises(ValueError):
+                load_selected_stage_result(self.stage_repo, "cable_loss", bad_path, label="线损")
+
+        with self.assertRaises(StageInputUnavailable):
+            recorder.verified_result_path("cable_loss")
 
 
 if __name__ == "__main__":

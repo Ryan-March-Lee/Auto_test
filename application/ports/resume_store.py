@@ -13,7 +13,7 @@
   不执行 ``journal_mode``/``synchronous``/``wal_checkpoint`` 或任何 DDL，不自动补表、
   不依赖 keeper 连接，关闭时不主动 checkpoint。主库与已提交未 checkpoint 的 ``-wal``
   字节保持不变；``-shm`` 属 SQLite 共享内存文件，允许按平台语义创建或更新。
-- 只读版本兼容：``"1"``（12 张基础表齐全，不要求也不创建墓碑表）与当前 ``"2"`` 可读；
+- 只读版本兼容：``"1"``/``"2"``（12 张基础表齐全，不要求也不创建墓碑表）与当前定版版本可读；
   未知版本、缺失或空白版本元数据统一受控抛 ``ResumeStoreError``（``reason_code``
   标明 ``version_unsupported``/``schema_version_missing``/``schema_tables_missing``），
   绝不补表或改写文件；存储 schema 层函数自身抛出的 ``ResumeSchemaError`` 在 store
@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
+from typing import Any, Mapping
 
 from application.dto.resume import (
     CreateResumeTaskRequest,
@@ -207,7 +208,59 @@ class ResumeStorePort(ResumeReadOnlyStorePort, Protocol):
         """
 
 
+@runtime_checkable
+class FormalPublishStorePort(ResumeStorePort, Protocol):
+    """S4.1 正式发布资格/发布意图扩展端口（不改变 S1.1 ``ResumeStorePort`` 方法集）。"""
+
+    def read_formal_publish_snapshot(self, stage_task_id: str) -> Mapping[str, Any]:
+        """读取目标阶段的固定元数据、网格、轮次、点与保护/完成事实。"""
+
+    def create_publish_intent(self, intent: Mapping[str, Any]) -> Mapping[str, Any]:
+        """在同一事务重验资格并持久化完整 pending/unresolved 发布意图。"""
+
+    def read_stage_task_presence(self, stage_task_id: str) -> Mapping[str, Any]:
+        """只读返回目标 ``stage_task_id`` 在 ``stage_tasks``/墓碑表中的存在事实。"""
+
+    def read_publish_intents(
+        self, stage_task_id: str
+    ) -> tuple[Mapping[str, Any], ...]:
+        """只读返回目标阶段任务自己的发布意图。"""
+
+    def mark_publish_intent(
+        self, stage_task_id: str, operation_id: str, *, status: str,
+        reason: str | None = None,
+    ) -> Mapping[str, Any]:
+        """只更新目标意图状态，不改变任务交付状态与八列预计算值。"""
+
+    def record_unresolved_publish_intent(
+        self,
+        stage_task_id: str,
+        *,
+        reason: str,
+        operation_id: str | None = None,
+        precomputed_intent: Mapping[str, Any] | None = None,
+    ) -> Mapping[str, Any] | None:
+        """持久/保持目标阶段 ``unresolved`` intent；墓碑/已删行拒绝写入。"""
+
+    def mark_publish_intent_conflict_unresolved(
+        self,
+        stage_task_id: str,
+        *,
+        reason: str,
+        operation_id: str | None = None,
+    ) -> Mapping[str, Any] | None:
+        """仅将库内已有 intent 行标 ``unresolved``（保留八列原值、不插新行、保留版本/墓碑拒绝）。"""
+
+    def preflight_publish_integrity(self, stage_task_id: str) -> Mapping[str, Any]:
+        """只读完整性预检（临时快照副本 ``PRAGMA quick_check``，原库零写零 checkpoint）。
+
+        任何发布/恢复/对账写动作（正文、manifest、状态、intent）前必须先通过本预检；
+        目标 ``delivery_status`` 非法时原样返回字符串而不抛枚举转换异常。
+        """
+
+
 __all__ = [
+    "FormalPublishStorePort",
     "ResumeReadOnlyStorePort",
     "ResumeStoreCorruptionError",
     "ResumeStoreError",

@@ -1039,6 +1039,10 @@ class CableLossService(_Service):
     ) -> dict[str, Any]:
         assert self._grid is not None and self._resume_store is not None
         # 预检与已完成只读分支都在 try/cleanup 之前：失败零仪器动作，已完成零清理零写入。
+        # S2.2-N3 契约论证：complete_existing 保持 S2.2 冻结的「零清理零写入」只读重入边界
+        # （已完成实例重入 run 不重复触碰硬件/连接、不重复保存结果）；该边界成立的前提是
+        # 下方所有「首次使双路径到达完整状态」的分支（含越序补齐守卫）绝不以 waiting 跳过
+        # 各自 try/finally 中的 finish_cleanup_with_events 终结清理。
         plan = self._plan_resume(path2_confirmed=path2_confirmed, confirmed_path=confirmed_path)
         self._check_cancelled()
 
@@ -1122,8 +1126,19 @@ class CableLossService(_Service):
                     )
                     self._check_cancelled()
 
-            if plan.target_path == "path1" and not plan.confirm_all_for_call:
-                # 本次调用只确认了路径 1 且路径 1 已补齐：停在路径 2 确认点，不产出正式结果。
+            # S2.2-N3：仅确认路径 1 时，只有当前持久网格确实未全部完成才可返回 waiting。
+            # 若路径 2 曾被越序提前提交齐全，本次补齐路径 1 最后一笔 commit_path_point 已把
+            # 双路径闭合并将交付态推进至 PENDING_PUBLISH，绝不能再返回 waiting 跳过本次
+            # finally 终结清理，而必须落入下方完整结果重建分支并由 finally 执行安全清理。
+            if (
+                plan.target_path == "path1"
+                and not plan.confirm_all_for_call
+                and not (
+                    self._is_full_plan_complete_in_memory()
+                    and self.is_formal_result_complete()
+                )
+            ):
+                # 本次调用只确认了路径 1 且路径 2 仍未齐：停在路径 2 确认点，不产出正式结果。
                 self._check_cancelled()
                 _publish(
                     self.event_sink,

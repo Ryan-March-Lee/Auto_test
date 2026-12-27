@@ -3262,27 +3262,61 @@ class ResumeManagementDeleteTaskS14dTests(unittest.TestCase):
     def test_publish_intents_pending_and_unresolved_rejected_at_service(self):
         import sqlite3
 
+        columns = (
+            "stage_task_id", "run_id", "measurement_type", "stage", "created_at",
+            "schema_version", "formal_status", "operation_id", "status", "updated_at",
+            "measurement_id", "result_path", "staging_path", "planned_sha256",
+            "size_bytes", "source_rounds", "source_rounds_digest", "points_digest",
+            "reason",
+        )
         mgmt = self._management()
-        for idx, (status, extra) in enumerate(
-            [
-                ("pending", (None, None, None)),
-                ("unresolved", ("delivery_state_conflict", "S4.1 扫描", "S4.2")),
-            ]
+        for idx, (status, reason) in enumerate(
+            [("pending", None), ("unresolved", "delivery_state_conflict")]
         ):
             with self.subTest(status=status):
                 run_id, layout, store, sid = self._create_named_container(
                     f"20261224T093100Z_int{idx}"
                 )
-                conn = sqlite3.connect(str(layout.resume_store_path), isolation_level=None)
-                try:
-                    conn.execute("PRAGMA foreign_keys = ON")
-                    conn.execute(
-                        "INSERT INTO publish_intents (stage_task_id, intent_id, status, reason, detection_entry, handling_step, created_at, updated_at) "
-                        "VALUES (?, 'pi-1', ?, ?, ?, ?, ?, ?)",
-                        (sid, status, *extra, CREATED_AT, CREATED_AT),
+                operation_id = f"pi-op-{idx}"
+                if status == "unresolved":
+                    # 公开 store API 持久 unresolved intent（八列全 NULL + 非空 reason），
+                    # 不携带 S4.1 定版 schema 已移除的旧 detection_entry/handling_step 列。
+                    store.record_unresolved_publish_intent(
+                        sid, reason=reason, operation_id=operation_id
                     )
-                finally:
-                    conn.close()
+                else:
+                    # 目标刻意保持 MEASURING 未完成（无 intent 时本可删），公开 pending 准入
+                    # 只收 PENDING_PUBLISH 完成任务，故此处按定版 19 列 schema 与公式直接落
+                    # pending 行，隔离验证「任意状态 publish_intents 存在即拒删」。
+                    row = _s41_pending_intent_row(
+                        store.read_formal_publish_snapshot(sid)["task"],
+                        operation_id,
+                    )
+                    col_sql = ", ".join(columns)
+                    placeholders = ", ".join(f":{name}" for name in columns)
+                    conn = sqlite3.connect(str(layout.resume_store_path), isolation_level=None)
+                    try:
+                        conn.execute("PRAGMA foreign_keys = ON")
+                        conn.execute(
+                            f"INSERT INTO publish_intents ({col_sql}) VALUES ({placeholders})",
+                            row,
+                        )
+                    finally:
+                        conn.close()
+                intents = store.read_publish_intents(sid)
+                self.assertEqual(len(intents), 1)
+                self.assertEqual(intents[0]["stage_task_id"], sid)
+                self.assertEqual(intents[0]["operation_id"], operation_id)
+                self.assertEqual(intents[0]["status"], status)
+                self.assertEqual(intents[0]["reason"], reason)
+                if status == "unresolved":
+                    self.assertIsNone(intents[0]["measurement_id"])
+                else:
+                    self.assertIsNotNone(intents[0]["measurement_id"])
+                self.assertIs(
+                    store.read_summary(sid).delivery_status,
+                    TaskDeliveryStatus.MEASURING,
+                )
                 scene = self._capture_scene(run_id, layout)
                 with self.assertRaises(ResumeManagementError) as caught:
                     mgmt.delete_task(self._req(sid))
@@ -4440,7 +4474,8 @@ class ResumeManagementDeleteTaskS14dTests(unittest.TestCase):
         from infrastructure.persistence import resume_schema
 
         self.assertEqual(len(TASK_SCOPED_TABLES), 12)
-        self.assertEqual(resume_schema.RESUME_SCHEMA_VERSION, "2")
+        # S4.1 扩展 publish_intents 定版 schema 后唯一写入定版常量为 "3"。
+        self.assertEqual(resume_schema.RESUME_SCHEMA_VERSION, "3")
         self.assertEqual(self.instrument.calls, [])
 
 
@@ -4473,6 +4508,57 @@ def _create_task_with_clock(store, run_id: str, stage: str, created_at: str) -> 
         )
     )
     return identity.stage_task_id
+
+
+def _s41_pending_intent_row(task_row, operation_id: str) -> dict:
+    """按 S4.1 定版 schema v3 与共享公式构造合法 ``pending`` publish_intents 元数据行。
+
+    固定元数据逐字段取自目标 stage_tasks 持久行；八列预计算值按共享公式真实计算
+    （不伪造 measurement_id/路径/摘要），通过 DDL CHECK 与路径/摘要公式约束。
+    """
+    from application.resume.formal_result_builder import (
+        canonical_json_bytes,
+        compute_measurement_id,
+        result_path_for,
+        sha256_hex,
+        staging_path_for,
+    )
+
+    stage = str(task_row["stage"])
+    stage_task_id = str(task_row["stage_task_id"])
+    rounds_mapping = (
+        {"path1": {"1.0": 1}, "path2": {"1.0": 1}}
+        if stage == "cable_loss"
+        else {"1.0": 1}
+    )
+    rounds_text = canonical_json_bytes(rounds_mapping).decode("utf-8")
+    rounds_digest = sha256_hex(rounds_text.encode("utf-8"))
+    points_digest = sha256_hex(b"s41-ownership-points")
+    measurement_id = compute_measurement_id(
+        stage_task_id, stage, rounds_digest, points_digest
+    )
+    body = b"s41-ownership-formal-body"
+    return {
+        "stage_task_id": stage_task_id,
+        "run_id": str(task_row["run_id"]),
+        "measurement_type": str(task_row["measurement_type"]),
+        "stage": stage,
+        "created_at": str(task_row["created_at"]),
+        "schema_version": str(task_row["formal_result_schema_version"]),
+        "formal_status": str(task_row["formal_result_status"]),
+        "operation_id": operation_id,
+        "status": "pending",
+        "updated_at": CREATED_AT,
+        "measurement_id": measurement_id,
+        "result_path": result_path_for(stage, measurement_id),
+        "staging_path": staging_path_for(stage, measurement_id, operation_id),
+        "planned_sha256": sha256_hex(body),
+        "size_bytes": len(body),
+        "source_rounds": rounds_text,
+        "source_rounds_digest": rounds_digest,
+        "points_digest": points_digest,
+        "reason": None,
+    }
 
 
 def _s14d_db_logical_rows(db_path: Path):

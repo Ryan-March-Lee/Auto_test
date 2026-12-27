@@ -2351,6 +2351,51 @@ def _s14d_sibling_counts(db_path: Path, sid: str) -> dict[str, int]:
         conn.close()
 
 
+def _s41_race_pending_intent_row(store, sid: str, operation_id: str) -> dict:
+    """按 S4.1 定版 schema v3 与共享公式构造并发竞态用的 ``pending`` 意图元数据行。"""
+    from application.resume.formal_result_builder import (
+        canonical_json_bytes,
+        compute_measurement_id,
+        result_path_for,
+        sha256_hex,
+        staging_path_for,
+    )
+
+    task = store.read_formal_publish_snapshot(sid)["task"]
+    stage = str(task["stage"])
+    rounds = (
+        {"path1": {"1.0": 1}, "path2": {"1.0": 1}}
+        if stage == "cable_loss"
+        else {"1.0": 1}
+    )
+    rounds_text = canonical_json_bytes(rounds).decode("utf-8")
+    rounds_digest = sha256_hex(rounds_text.encode("utf-8"))
+    points_digest = sha256_hex(b"s41-race-points")
+    measurement_id = compute_measurement_id(sid, stage, rounds_digest, points_digest)
+    body = b"s41-race-formal-body"
+    return {
+        "stage_task_id": sid,
+        "run_id": str(task["run_id"]),
+        "measurement_type": str(task["measurement_type"]),
+        "stage": stage,
+        "created_at": str(task["created_at"]),
+        "schema_version": str(task["formal_result_schema_version"]),
+        "formal_status": str(task["formal_result_status"]),
+        "operation_id": operation_id,
+        "status": "pending",
+        "updated_at": CREATED_AT,
+        "measurement_id": measurement_id,
+        "result_path": result_path_for(stage, measurement_id),
+        "staging_path": staging_path_for(stage, measurement_id, operation_id),
+        "planned_sha256": sha256_hex(body),
+        "size_bytes": len(body),
+        "source_rounds": rounds_text,
+        "source_rounds_digest": rounds_digest,
+        "points_digest": points_digest,
+        "reason": None,
+    }
+
+
 def _s14d_build_request(run_id: str, stage: str, created_at: str = CREATED_AT):
     identity = StageTaskIdentity.create(run_id, stage)
     if stage == "cable_loss":
@@ -3215,14 +3260,15 @@ class RealCrossProcessS14dRegressionTests(unittest.TestCase):
             # 任何情况下都绝不出现墓碑与活动行并存、绝不半批残留。
             self.assertFalse(tomb_count == 1 and row_counts["stage_tasks"] == 1)
 
-        # B. 并发写 publish_intents（独立 SQLite BEGIN IMMEDIATE 写事务）vs delete_task：10 轮。
+        # B. 并发写 publish_intents（独立 SQLite BEGIN IMMEDIATE 写事务，S4.1 定版 v3 19 列
+        # schema）vs delete_task：10 轮。
         for idx in range(10):
             run_id = f"20261224T1230{idx:02d}Z_irace{idx:03d}"
             layout, _ = self.repo.create_run({"race": "intent"}, run_id=run_id)
             store = self._make_store(run_id)
-            writer_store = self._prod_noncreate(layout.resume_store_path)
             sid = f"{run_id}:cable_loss"
             store.create_task(_s14d_build_request(run_id, "cable_loss"))
+            intent_row = _s41_race_pending_intent_row(store, sid, f"race-intent-{idx}")
             mgmt = self._make_mgmt(store)
             barrier = threading.Barrier(2)
             outcomes = {}
@@ -3239,13 +3285,29 @@ class RealCrossProcessS14dRegressionTests(unittest.TestCase):
 
             def run_intent():
                 barrier.wait(timeout=10)
+                # 独立原生连接立即拿 BEGIN IMMEDIATE 写锁（timeout=0），异常保持原生
+                # sqlite3 类型（不经 store._transaction 包装为 ResumeStoreError）。
+                conn = sqlite3.connect(
+                    str(layout.resume_store_path), isolation_level=None, timeout=0.0
+                )
                 try:
-                    with writer_store._transaction() as conn:
-                        conn.execute(
-                            "INSERT INTO publish_intents (stage_task_id, intent_id, status, created_at, updated_at) "
-                            "VALUES (?, 'race-intent', 'pending', ?, ?)",
-                            (sid, CREATED_AT, CREATED_AT),
-                        )
+                    conn.execute("PRAGMA foreign_keys = ON")
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(
+                        "INSERT INTO publish_intents ("
+                        "stage_task_id, run_id, measurement_type, stage, created_at, "
+                        "schema_version, formal_status, operation_id, status, updated_at, "
+                        "measurement_id, result_path, staging_path, planned_sha256, "
+                        "size_bytes, source_rounds, source_rounds_digest, points_digest, reason"
+                        ") VALUES ("
+                        ":stage_task_id, :run_id, :measurement_type, :stage, :created_at, "
+                        ":schema_version, :formal_status, :operation_id, :status, :updated_at, "
+                        ":measurement_id, :result_path, :staging_path, :planned_sha256, "
+                        ":size_bytes, :source_rounds, :source_rounds_digest, :points_digest, :reason"
+                        ")",
+                        intent_row,
+                    )
+                    conn.execute("COMMIT")
                     outcomes["intent"] = ("ok", None)
                 except sqlite3.IntegrityError as error:
                     # 删除先提交时 publish_intents 外键指向已删除 stage_tasks，INSERT 失败。
@@ -3253,6 +3315,8 @@ class RealCrossProcessS14dRegressionTests(unittest.TestCase):
                 except sqlite3.OperationalError as error:
                     # 删除写事务持锁未释放时 intent 写入立即 busy 拒绝。
                     outcomes["intent"] = ("busy", error)
+                finally:
+                    conn.close()
 
             t1 = threading.Thread(target=run_delete_i)
             t2 = threading.Thread(target=run_intent)
@@ -3261,6 +3325,8 @@ class RealCrossProcessS14dRegressionTests(unittest.TestCase):
             t1.join(timeout=20)
             t2.join(timeout=20)
             self.assertFalse(t1.is_alive() or t2.is_alive(), f"intent 竞态线程超时 (round {idx})")
+            self.assertIn("delete", outcomes, f"删除线程未产生结果 (round {idx}): {outcomes}")
+            self.assertIn("intent", outcomes, f"intent 线程未产生结果 (round {idx}): {outcomes}")
 
             after = _s14d_tables_snapshot(layout.resume_store_path)
             tomb_count = len(after["retired_stage_task_ids"])

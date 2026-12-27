@@ -118,6 +118,7 @@ class CableLossUseCase:
         self.last_archival_outcome: ArchivalOutcome | None = None
         self.sleep_fn = time.sleep if sleep_fn is None else sleep_fn
         self._token = request.cancellation_token or CancellationToken()
+        self._resume_store = resume_store
         self._service = CableLossService(
             self.config,
             self.inst_ctrl,
@@ -646,15 +647,31 @@ class CableLossUseCase:
         return None
 
     def _save(self, result: MeasurementResult) -> MeasurementResult:
-        """正式完成保存：结果写入 ``cable_loss/``，运行 manifest 只登记引用。
+        """正式完成保存：续测任务经 S4.1 发布意图登记，旧路径保持原样。
 
-        顺序固定为“构造带身份的正式 DTO → 原子写入阶段目录 → 登记运行引用”，
-        因此阶段目录文件是正式结果的权威来源，运行目录不再复制同一份结果。阶段
-        文件保存与引用登记是两个提交边界：阶段文件已提交后登记失败，不删除这份
-        正式结果，而是以 :class:`StageResultNotRecorded` 明确报告“结果已保存、
-        运行引用登记失败”，错误说明里给出阶段文件位置。阶段结果提交后立即触发
-        自动归档：线损没有 CSV/报告交付产物，因此按契约登记为 ``not_applicable``。
+        非续测旧路径顺序为“构造带身份的正式 DTO → 原子写入阶段目录 → 登记运行引用 →
+        旧归档契约”；续测路径经 ``publish_formal_result`` 先落 intent 再原子发布并登记
+        manifest 引用，首次发布停在 ``PENDING_PUBLISH``（``PENDING_PUBLISH→PENDING_DELIVERY``
+        与 CSV/报告产物由 S4.2 组合链路或 W1 对账接续），不生成 ``not_applicable`` 或第二份结果。
         """
+        resume_task_id = self._service.stage_task_id
+        if self._service.resume_enabled and self._resume_store is not None and resume_task_id:
+            from application.dto.measurement_results import measurement_result_from_document
+            from application.resume.formal_publish_intent import publish_formal_result
+
+            stage_reference, plan = publish_formal_result(
+                self._resume_store,
+                self.stage_result_repository,
+                self.stage_recorder,
+                STAGE_CABLE_LOSS,
+                resume_task_id,
+                None,
+                advance_delivery_status=False,
+            )
+            self._stage_open = False
+            formal = measurement_result_from_document(plan.document)
+            return formal.with_saved_result(archive_path=str(stage_reference.path))
+
         formal = self._formal_result(result)
         stage_reference = self.stage_result_repository.save(
             MeasurementStage.CABLE_LOSS, formal

@@ -857,3 +857,214 @@ class AmplifierProtectionPublicationBoundaryTests(unittest.TestCase):
         self.assertEqual(artifacts.calls, [])
         self.assertEqual(repo.calls, [])
         self.assertEqual(recorder.completed_runs, 0)
+
+
+class S41AmplifierFormalPublishUseCaseTests(unittest.TestCase):
+    """S4.1 主功放用例续测正式发布：唯一正文、无 not_applicable、不写 DELIVERED。"""
+
+    def setUp(self):
+        import tempfile
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.run_id = "20261227T050203Z_ucamp0001"
+
+    def _env(self, *, provide_stage_repo=True):
+        from infrastructure.filesystem.paths import PathService
+        from infrastructure.persistence.run_repository import RunRepository
+        from infrastructure.persistence.stage_result_repository import FileStageResultRepository
+        from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
+        from application.run_stages import RunStageRecorder
+        from application.dto import CableLossMeasurementResult
+
+        runs_repo = RunRepository(self.root / "runs")
+        layout, _ = runs_repo.create_run({"run_id": self.run_id}, run_id=self.run_id)
+        store = SqliteResumeStore(layout.resume_store_path, create_schema=True, journal_mode="WAL")
+        stage_repo = FileStageResultRepository(paths=PathService(self.root)) if provide_stage_repo else None
+        recorder = RunStageRecorder(runs_repo, self.run_id, stage_results=stage_repo)
+        cl_res = CableLossMeasurementResult.from_service_payload(
+            {"cable_losses": {"1.0": {"cable1": 0.0, "cable2": 0.0, "cable3": 0.0, "cable4": 0.0, "total_path1": 0.0, "total_path2": 0.0}}},
+            run_id=self.run_id, measurement_id="20261227T010000Z_cable002",
+        )
+        cl_ref = FileStageResultRepository(paths=PathService(self.root)).save(MeasurementStage.CABLE_LOSS, cl_res)
+        return store, stage_repo, runs_repo, recorder, layout, cl_ref.path
+
+    def _make_grid_and_task(self, store, *, commit_point=True):
+        from application.measurements.amplifier_service import planned_amplifier_grid
+        from application.dto.resume import CreateResumeTaskRequest, FrozenDocument, FrozenDocumentKind
+        from domain.resume.models import (
+            CommittedPoint, CompletionMarkers, LogicalPointIdentity,
+            ScanRound, ScanRoundStatus, StageTaskIdentity,
+        )
+
+        inputs = amplifier_inputs(frequency_ghz=1.0, start_power_dbm=-20.0, stop_power_dbm=-20.0)
+        sid = f"{self.run_id}:amplifier"
+        grid = planned_amplifier_grid(inputs, sid)
+        store.create_task(CreateResumeTaskRequest(
+            identity=StageTaskIdentity.create(self.run_id, "amplifier"), grid=grid,
+            created_at="2026-12-27T01:02:03Z",
+            frozen_documents=(FrozenDocument(
+                stage_task_id=sid, kind=FrozenDocumentKind.CONFIG, schema_version="stage-config/1.0",
+                body=b'{"run_config": {}}',
+            ),),
+        ))
+        if commit_point:
+            p = float(grid.power_points_dbm[0])
+            vals = {
+                "target_input_power_dbm": p, "input_power_dut_dbm": p, "sg_power_dbm": p,
+                "output_power_dut_dbm": p + 20.0, "gain_db": 20.0, "dc_power_w": 28.0, "efficiency_percent": 50.0,
+                "voltages": {"PS1_CH2": 28.0}, "currents": {"PS1_CH2": 1.0},
+                "compression_db": 0.0, "compression_reached": True,
+            }
+            store.commit_point(
+                sid,
+                CommittedPoint(
+                    point=LogicalPointIdentity(
+                        stage_task_id=sid, measurement_type="amplifier", scan_round=1,
+                        frequency_ghz=1.0, power_dbm=p, kind="target",
+                    ),
+                    values=vals, valid=True, complete=True,
+                ),
+                markers=CompletionMarkers(stage_task_id=sid, scan_round=1, completed_frequencies=(1.0,)),
+                scan_round=ScanRound(
+                    stage_task_id=sid, scan_round=1, status=ScanRoundStatus.COMPLETED,
+                    started_at="2026-12-27T01:02:03Z", ended_at="2026-12-27T01:05:00Z",
+                ),
+            )
+        return sid, grid, inputs
+
+    def _use_case(self, store, stage_repo, recorder, layout, cable_loss_path, grid, inputs):
+        from application.resume.checkpoint import PointCommitAdapter
+
+        sid = grid.stage_task_id
+        req = replace(
+            _request(
+                _Instrument(), stage_repository=stage_repo,
+                recorder=recorder, cable_loss_path=cable_loss_path,
+            ),
+            context=SimpleNamespace(run_id=self.run_id),
+            run_directory=layout.run_directory,
+            inputs=inputs,
+        )
+        return AmplifierMeasurementUseCase(
+            req, sleep_fn=lambda _: None,
+            checkpoint=PointCommitAdapter(store, stage_task_id=sid),
+            resume_store=store, stage_task_id=sid, grid=grid,
+        )
+
+    def test_resume_amplifier_run_publishes_single_formal_result_without_artifacts(self):
+        from domain.resume.models import TaskDeliveryStatus
+        from domain.run.models import RunStatus, StageStatus
+        from application.dto import measurement_result_from_document
+        import hashlib
+        import json
+
+        store, stage_repo, runs_repo, recorder, layout, cable_loss_path = self._env()
+        sid, grid, inputs = self._make_grid_and_task(store)
+        use_case = self._use_case(store, stage_repo, recorder, layout, cable_loss_path, grid, inputs)
+
+        result = use_case.measure_all_frequencies()
+
+        self.assertEqual(result.status.value, "completed")
+        formal_dir = self.root / "test_results" / "amplifier"
+        formal_files = [p for p in formal_dir.iterdir() if p.is_file()]
+        self.assertEqual(len(formal_files), 1)
+        self.assertEqual(formal_files[0].name, f"{result.measurement_id}.json")
+        self.assertEqual(Path(result.result_reference["archive_path"]), formal_files[0])
+        self.assertEqual(len(stage_repo.list_results("amplifier")), 1)
+
+        manifest = runs_repo.load_manifest(self.run_id)
+        self.assertEqual(manifest.stage("amplifier").status, StageStatus.COMPLETED)
+        self.assertEqual(manifest.artifacts, (), "主功放首次发布不写 not_applicable 或 CSV/报告")
+        # 本测试线损与驱放阶段仍 pending，RunStatus 不得被强行标成 COMPLETED；SQLite 交付态也不写 DELIVERED。
+        self.assertNotEqual(manifest.status, RunStatus.COMPLETED)
+        self.assertNotEqual(store.read_summary(sid).delivery_status, TaskDeliveryStatus.DELIVERED)
+        # 运行目录只有指针引用文档（不含结果正文副本），正文唯一在阶段目录
+        run_results = list((layout.run_directory / "results").iterdir())
+        self.assertEqual([p.name for p in run_results], ["amplifier_measurement.json"])
+        pointer_doc = json.loads(run_results[0].read_text(encoding="utf-8"))
+        self.assertEqual(Path(pointer_doc["path"]), formal_files[0])
+        self.assertEqual(pointer_doc["measurement_id"], result.measurement_id)
+        self.assertEqual(pointer_doc["sha256"], hashlib.sha256(formal_files[0].read_bytes()).hexdigest())
+        self.assertNotIn("frequency_results", pointer_doc)
+
+        intents = store.read_publish_intents(sid)
+        self.assertEqual(len(intents), 1)
+        intent = intents[0]
+        self.assertEqual(intent["status"], "registered")
+        self.assertEqual(intent["schema_version"], "1.0")
+        for col in (
+            "measurement_id", "result_path", "staging_path", "planned_sha256",
+            "size_bytes", "source_rounds", "source_rounds_digest", "points_digest",
+        ):
+            self.assertIsNotNone(intent[col], col)
+        self.assertEqual(intent["result_path"], f"test_results/amplifier/{result.measurement_id}.json")
+        body = formal_files[0].read_bytes()
+        self.assertEqual(intent["planned_sha256"], hashlib.sha256(body).hexdigest())
+        self.assertEqual(intent["size_bytes"], len(body))
+        dto = measurement_result_from_document(json.loads(body.decode("utf-8")))
+        self.assertEqual(dto.measurement_id, result.measurement_id)
+        self.assertEqual(dto.run_id, self.run_id)
+        self.assertEqual(store.read_summary(sid).delivery_status, TaskDeliveryStatus.PENDING_PUBLISH)
+
+    def test_resume_without_stage_repository_refuses_run_directory_fallback(self):
+        from application.errors import MeasurementError
+        from domain.resume.models import TaskDeliveryStatus
+
+        store, _unused, runs_repo, recorder, layout, cable_loss_path = self._env(provide_stage_repo=False)
+        sid, grid, inputs = self._make_grid_and_task(store)
+        use_case = self._use_case(store, None, recorder, layout, cable_loss_path, grid, inputs)
+        use_case.stage_result_repository = None
+
+        from application.dto import AmplifierMeasurementResult
+
+        dto = AmplifierMeasurementResult.from_service_payload(
+            {"status": "completed", "results": {}}, run_id=self.run_id,
+        )
+        with self.assertRaises(MeasurementError):
+            use_case._save(dto)
+        self.assertEqual(store.read_publish_intents(sid), ())
+        self.assertEqual(store.read_summary(sid).delivery_status, TaskDeliveryStatus.MEASURING)
+        self.assertFalse(list((layout.run_directory / "results").glob("*.json")))
+
+    def test_measuring_all_points_and_active_protection_rejected_without_publish(self):
+        from application.errors import MeasurementError
+        from domain.resume.models import ProtectionRecord, TaskDeliveryStatus
+        from application.resume.formal_result_builder import build_formal_result
+        from application.dto import measurement_result_from_document
+
+        store, stage_repo, runs_repo, recorder, layout, cable_loss_path = self._env()
+        sid, grid, inputs = self._make_grid_and_task(store)
+        use_case = self._use_case(store, stage_repo, recorder, layout, cable_loss_path, grid, inputs)
+
+        # 点齐但仍为 MEASURING：_save 拒绝，不写 intent/正式文件/部分结果
+        snap = store.read_formal_publish_snapshot(sid)
+        dto = measurement_result_from_document(build_formal_result(snap).document)
+        with self.assertRaises((ValueError, MeasurementError)):
+            use_case._save(dto)
+        self.assertEqual(store.read_publish_intents(sid), ())
+        self.assertEqual(store.read_summary(sid).delivery_status, TaskDeliveryStatus.MEASURING)
+        self.assertEqual(stage_repo.list_results("amplifier"), ())
+
+        # 激活保护同样拒绝发布，且无 partial/正式文件落入 amplifier 目录
+        from domain.resume.models import LogicalPointIdentity
+
+        point = LogicalPointIdentity(
+            stage_task_id=sid, measurement_type="amplifier", scan_round=1,
+            frequency_ghz=1.0, power_dbm=float(grid.power_points_dbm[0]), kind="target",
+        )
+        store.save_protection(
+            sid,
+            ProtectionRecord(
+                stage_task_id=sid, triggered=True, active=True,
+                trigger_reason="过功率保护", triggered_round=1, triggered_point=point,
+            ),
+        )
+        with self.assertRaises((ValueError, MeasurementError)):
+            use_case._save(dto)
+        self.assertEqual(store.read_publish_intents(sid), ())
+        self.assertEqual(stage_repo.list_results("amplifier"), ())
+        self.assertFalse((self.root / "test_results" / "amplifier").exists() and any(
+            p.is_file() for p in (self.root / "test_results" / "amplifier").rglob("*")
+        ))

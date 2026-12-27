@@ -34,7 +34,7 @@ from domain.resume.models import (
 )
 
 
-RESUME_SCHEMA_VERSION = "2"
+RESUME_SCHEMA_VERSION = "3"
 RESUME_META_TABLE = "resume_meta"
 RETIRED_STAGE_TASKS_TABLE = "retired_stage_task_ids"
 RESUME_META_SCHEMA_KEY = "schema_version"
@@ -58,6 +58,14 @@ _STAGE_MAPPING_CHECK = (
     "AND formal_result_schema_version = '2.0') OR "
     f"(stage = '{STAGE_AMPLIFIER}' AND measurement_type = 'amplifier' "
     "AND formal_result_schema_version = '1.0')"
+    ")"
+)
+
+_PUBLISH_STAGE_MAPPING_CHECK = (
+    "("
+    "(stage = 'cable_loss' AND measurement_type = 'cable_loss' AND schema_version = '1.0') OR "
+    "(stage = 'driver_mapping' AND measurement_type = 'driver_power_mapping' AND schema_version = '2.0') OR "
+    "(stage = 'amplifier' AND measurement_type = 'amplifier' AND schema_version = '1.0')"
     ")"
 )
 
@@ -100,7 +108,7 @@ _INTERRUPTION_KIND_CHECK = (
     "'abnormal_exit', 'protection_triggered', 'write_failure')"
 )
 _FROZEN_KIND_CHECK = "kind IN ('config', 'calibration')"
-_PUBLISH_INTENT_STATUS_CHECK = "status IN ('pending', 'unresolved')"
+_PUBLISH_INTENT_STATUS_CHECK = "status IN ('pending', 'unresolved', 'registered')"
 
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -391,31 +399,65 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     f"""
     CREATE TABLE IF NOT EXISTS publish_intents (
         stage_task_id TEXT NOT NULL,
-        intent_id TEXT NOT NULL CHECK (length(trim(intent_id)) > 0),
-        status TEXT NOT NULL CHECK ({_PUBLISH_INTENT_STATUS_CHECK}),
-        reason TEXT CHECK (reason IS NULL OR length(trim(reason)) > 0),
-        detection_entry TEXT CHECK (
-            detection_entry IS NULL OR length(trim(detection_entry)) > 0
-        ),
-        handling_step TEXT CHECK (
-            handling_step IS NULL OR length(trim(handling_step)) > 0
-        ),
+        run_id TEXT NOT NULL,
+        measurement_type TEXT NOT NULL,
+        stage TEXT NOT NULL CHECK (stage IN {_STAGE_CHECK}),
         created_at TEXT NOT NULL CHECK (created_at {_TIMESTAMP_CHECK}),
+        schema_version TEXT NOT NULL CHECK (length(trim(schema_version)) > 0),
+        formal_status TEXT NOT NULL CHECK (formal_status = 'completed'),
+        operation_id TEXT NOT NULL CHECK (length(trim(operation_id)) > 0),
+        status TEXT NOT NULL CHECK ({_PUBLISH_INTENT_STATUS_CHECK}),
         updated_at TEXT NOT NULL CHECK (updated_at {_TIMESTAMP_CHECK}),
-        PRIMARY KEY (stage_task_id, intent_id),
+        measurement_id TEXT,
+        result_path TEXT,
+        staging_path TEXT,
+        planned_sha256 TEXT CHECK (
+            planned_sha256 IS NULL OR ({_SHA256_CHECK.format(name='planned_sha256')})
+        ),
+        size_bytes INTEGER CHECK (size_bytes IS NULL OR size_bytes > 0),
+        source_rounds TEXT CHECK (source_rounds IS NULL OR length(trim(source_rounds)) > 0),
+        source_rounds_digest TEXT CHECK (
+            source_rounds_digest IS NULL OR ({_SHA256_CHECK.format(name='source_rounds_digest')})
+        ),
+        points_digest TEXT CHECK (
+            points_digest IS NULL OR ({_SHA256_CHECK.format(name='points_digest')})
+        ),
+        reason TEXT CHECK (
+            reason IS NULL
+            OR length(trim(reason, ' ' || char(9) || char(10) || char(13))) > 0
+        ),
+        PRIMARY KEY (stage_task_id, operation_id),
         FOREIGN KEY (stage_task_id) REFERENCES stage_tasks (stage_task_id)
             ON DELETE CASCADE,
+        CHECK (stage_task_id = run_id || ':' || stage),
+        CHECK ({_PUBLISH_STAGE_MAPPING_CHECK}),
+        CHECK (measurement_id IS NULL OR length(trim(measurement_id)) > 0),
         CHECK (
-            status = 'pending'
-            OR (status = 'unresolved'
-                AND reason IS NOT NULL AND length(trim(reason)) > 0
-                AND detection_entry IS NOT NULL
-                AND length(trim(detection_entry)) > 0
-                AND handling_step IS NOT NULL
-                AND length(trim(handling_step)) > 0)
+            (status = 'unresolved' AND reason IS NOT NULL
+             AND length(trim(reason, ' ' || char(9) || char(10) || char(13))) > 0
+             AND ((measurement_id IS NULL AND result_path IS NULL AND staging_path IS NULL
+                   AND planned_sha256 IS NULL AND size_bytes IS NULL AND source_rounds IS NULL
+                   AND source_rounds_digest IS NULL AND points_digest IS NULL)
+                  OR (measurement_id IS NOT NULL AND result_path IS NOT NULL
+                      AND staging_path IS NOT NULL AND planned_sha256 IS NOT NULL
+                      AND size_bytes IS NOT NULL AND source_rounds IS NOT NULL
+                      AND source_rounds_digest IS NOT NULL AND points_digest IS NOT NULL)))
+            OR
+            (status IN ('pending', 'registered')
+             AND measurement_id IS NOT NULL AND result_path IS NOT NULL
+             AND staging_path IS NOT NULL AND planned_sha256 IS NOT NULL
+             AND size_bytes IS NOT NULL AND source_rounds IS NOT NULL
+             AND source_rounds_digest IS NOT NULL AND points_digest IS NOT NULL)
         )
     )
     """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_publish_intents_measurement "
+    "ON publish_intents (stage_task_id, stage, measurement_id) "
+    "WHERE measurement_id IS NOT NULL",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_publish_intents_result_path "
+    "ON publish_intents (stage_task_id, result_path) WHERE result_path IS NOT NULL",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_publish_intents_staging_path "
+    "ON publish_intents (stage_task_id, staging_path) WHERE staging_path IS NOT NULL",
     f"""
     CREATE TABLE IF NOT EXISTS {RETIRED_STAGE_TASKS_TABLE} (
         stage_task_id TEXT NOT NULL PRIMARY KEY,
@@ -566,7 +608,7 @@ def ensure_resume_schema(connection: sqlite3.Connection) -> None:
 
 
 def ensure_read_compatible_resume_schema(connection: sqlite3.Connection) -> None:
-    """只读兼容门禁：允许 ``"1"`` 或当前版本，只核 ``resume_meta`` 与 12 张基础表。
+    """只读兼容门禁：允许已知旧版本或当前版本，只核元数据与 12 张基础表。
 
     不要求也不创建 ``retired_stage_task_ids``；对未知版本、缺版本或缺基础表抛
     ``ResumeSchemaError``（只读 SELECT，不执行任何写 PRAGMA/DDL/DML）。
@@ -577,7 +619,7 @@ def ensure_read_compatible_resume_schema(connection: sqlite3.Connection) -> None
             f"schema_version_missing: 只读库缺少 schema 版本登记（{version!r}）",
             reason_code="schema_version_missing",
         )
-    if version not in ("1", RESUME_SCHEMA_VERSION):
+    if version not in ("1", "2", RESUME_SCHEMA_VERSION):
         raise ResumeSchemaError(
             f"version_unsupported: 只读库版本不受支持: {version!r}",
             reason_code="version_unsupported",

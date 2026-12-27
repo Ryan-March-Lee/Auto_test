@@ -44,6 +44,7 @@ from application.dto.measurement_results import (
     MeasurementResult,
     measurement_result_filename,
     measurement_result_from_document,
+    validate_measurement_id,
     validate_measurement_result_filename,
 )
 from application.ports.stage_result_repository import (
@@ -114,6 +115,239 @@ class FileStageResultRepository:
             size_bytes=size_bytes,
         )
 
+    def save_canonical_bytes(
+        self, stage: MeasurementStage | str, measurement_id: str, body: bytes,
+        *, operation_id: str,
+    ) -> StageResultReference:
+        """Publish precomputed canonical bytes without overwriting a different result."""
+        target_stage = coerce_measurement_stage(stage)
+        if not isinstance(body, bytes) or not body:
+            raise StageResultError("canonical result body must be non-empty bytes")
+        try:
+            validated_id = validate_measurement_id(measurement_id)
+        except ValueError as error:
+            raise StageResultError(str(error)) from error
+        staging_relative = (
+            f"test_results/{target_stage.value}/.resume_staging/"
+            f"{validated_id}.{operation_id}.tmp.json"
+        )
+        result_relative = (
+            f"test_results/{target_stage.value}/{measurement_result_filename(validated_id)}"
+        )
+        digest = hashlib.sha256(body).hexdigest()
+        staging_path = self.resolve_intent_staging_path(target_stage, staging_relative)
+        target_path = self.resolve_intent_result_path(target_stage, result_relative)
+        if target_path.exists():
+            existing = target_path.read_bytes()
+            if existing != body:
+                raise StageResultError(f"阶段结果已存在且摘要不同，拒绝覆盖: {target_path}")
+            return self.load(target_stage, target_path).reference
+        if staging_path.exists() and staging_path.read_bytes() == body:
+            return self.promote_intent_staging(
+                target_stage,
+                staging_relative,
+                result_relative,
+                expected_measurement_id=validated_id,
+                expected_sha256=digest,
+                expected_size_bytes=len(body),
+            )
+        self.write_intent_staging(
+            target_stage,
+            staging_relative,
+            body,
+            replace_corrupt_owned=True,
+        )
+        return self.promote_intent_staging(
+            target_stage,
+            staging_relative,
+            result_relative,
+            expected_measurement_id=validated_id,
+            expected_sha256=digest,
+            expected_size_bytes=len(body),
+        )
+
+    # -- S4.1 R1–R5 仓储级暂存/原子提升/残留隔离原语 --------------------------
+
+    def resolve_intent_result_path(
+        self, stage: MeasurementStage | str, relative_result_path: str
+    ) -> Path:
+        """校验 intent ``result_path`` 精确对应目标阶段目录下 ``<id>.json`` 绝对路径。"""
+        target_stage = coerce_measurement_stage(stage)
+        expected_prefix = f"test_results/{target_stage.value}/"
+        if (
+            not isinstance(relative_result_path, str)
+            or not relative_result_path.startswith(expected_prefix)
+        ):
+            raise StageResultError(f"result_path 不在目标阶段目录内: {relative_result_path!r}")
+        filename = relative_result_path[len(expected_prefix):]
+        try:
+            validated = validate_measurement_result_filename(filename)
+        except ValueError as error:
+            raise StageResultError(f"result_path 文件名非法: {filename!r}") from error
+        if filename != validated or Path(validated).name != validated:
+            raise StageResultError(f"result_path 文件名非法: {filename!r}")
+        return self._directory_for(target_stage) / validated
+
+    def resolve_intent_staging_path(
+        self, stage: MeasurementStage | str, relative_staging_path: str
+    ) -> Path:
+        """校验 intent ``staging_path`` 精确位于目标阶段 ``.resume_staging`` 下。"""
+        target_stage = coerce_measurement_stage(stage)
+        expected_prefix = f"test_results/{target_stage.value}/.resume_staging/"
+        if (
+            not isinstance(relative_staging_path, str)
+            or not relative_staging_path.startswith(expected_prefix)
+        ):
+            raise StageResultError(
+                f"staging_path 不在目标阶段 .resume_staging 内: {relative_staging_path!r}"
+            )
+        filename = relative_staging_path[len(expected_prefix):]
+        if (
+            not filename
+            or "/" in filename
+            or "\\" in filename
+            or ".." in filename
+            or not filename.endswith(".tmp.json")
+        ):
+            raise StageResultError(f"staging_path 文件名非法: {filename!r}")
+        return self._directory_for(target_stage) / ".resume_staging" / filename
+
+    def read_intent_file_bytes(
+        self, stage: MeasurementStage | str, relative_path: str, *, staging: bool
+    ) -> bytes | None:
+        """只读返回目标 intent 对应正式/暂存文件的原始字节（不存在返回 ``None``）。"""
+        target = (
+            self.resolve_intent_staging_path(stage, relative_path)
+            if staging
+            else self.resolve_intent_result_path(stage, relative_path)
+        )
+        if not target.exists():
+            return None
+        if not target.is_file():
+            raise StageResultError(f"路径存在但不是普通文件: {target}")
+        return target.read_bytes()
+
+    def write_intent_staging(
+        self,
+        stage: MeasurementStage | str,
+        relative_staging_path: str,
+        body: bytes,
+        *,
+        replace_corrupt_owned: bool = False,
+    ) -> tuple[str, int]:
+        """独占 ``O_CREAT|O_EXCL`` 写 intent 暂存正文并 ``fsync`` 复核大小与摘要。
+
+        只有显式 ``replace_corrupt_owned=True``（R4 已确认归属本 intent）时才先移除
+        当前 ``staging_path`` 残留；绝不触碰其它路径。
+        """
+        target_stage = coerce_measurement_stage(stage)
+        if not isinstance(body, bytes) or not body:
+            raise StageResultError("staging body 必须是非空 bytes")
+        staging = self.resolve_intent_staging_path(target_stage, relative_staging_path)
+        staging.parent.mkdir(parents=True, exist_ok=True)
+        if replace_corrupt_owned and staging.exists():
+            staging.unlink()
+        try:
+            descriptor = os.open(staging, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError as error:
+            raise StageResultError(f"暂存文件已存在，拒绝覆盖: {staging}") from error
+        except OSError as error:
+            raise StageResultError(f"无法独占创建暂存文件 {staging}: {error}") from error
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(body)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError:
+            self._discard(staging)
+            raise
+        digest, size = _file_facts(staging)
+        expected_digest = hashlib.sha256(body).hexdigest()
+        if digest != expected_digest or size != len(body):
+            self._discard(staging)
+            raise StageResultError(f"暂存文件大小或 SHA-256 校验失败: {staging}")
+        return digest, size
+
+    def promote_intent_staging(
+        self,
+        stage: MeasurementStage | str,
+        relative_staging_path: str,
+        relative_result_path: str,
+        *,
+        expected_measurement_id: str,
+        expected_sha256: str,
+        expected_size_bytes: int,
+    ) -> StageResultReference:
+        """原子提升本 intent 暂存到目标路径；目标不同摘要拒绝覆盖，相同摘要不重写。"""
+        target_stage = coerce_measurement_stage(stage)
+        target = self.resolve_intent_result_path(target_stage, relative_result_path)
+        staging = self.resolve_intent_staging_path(target_stage, relative_staging_path)
+        if target.name != measurement_result_filename(expected_measurement_id):
+            raise StageResultError("result_path 文件名与 measurement_id 不一致")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            existing = target.read_bytes()
+            if hashlib.sha256(existing).hexdigest() != expected_sha256 or len(existing) != expected_size_bytes:
+                raise StageResultError(f"目标结果已存在且摘要不同，拒绝覆盖: {target}")
+            staging.unlink(missing_ok=True)
+            return StageResultReference(
+                stage=target_stage,
+                measurement_id=expected_measurement_id,
+                path=target,
+                sha256=expected_sha256,
+                size_bytes=expected_size_bytes,
+            )
+        if not staging.is_file():
+            raise StageResultError(f"暂存文件不存在，无法转正: {staging}")
+        staging_digest, staging_size = _file_facts(staging)
+        if staging_digest != expected_sha256 or staging_size != expected_size_bytes:
+            raise StageResultError(f"暂存文件大小/摘要与 intent 不符: {staging}")
+        try:
+            # 同卷硬链接创建：原子且不覆盖任何已存在目标（含并发竞态）。
+            os.link(staging, target)
+        except FileExistsError:
+            existing = target.read_bytes()
+            if hashlib.sha256(existing).hexdigest() != expected_sha256:
+                raise StageResultError(f"目标结果已被其他结果占用，拒绝覆盖: {target}")
+        except OSError:
+            # 文件系统不支持硬链接时退回同卷原子替换（已核对目标不存在或同摘要）。
+            if target.exists() and target.read_bytes() != staging.read_bytes():
+                raise StageResultError(f"目标结果已存在不同内容，拒绝覆盖: {target}")
+            os.replace(staging, target)
+        staging.unlink(missing_ok=True)
+        return StageResultReference(
+            stage=target_stage,
+            measurement_id=expected_measurement_id,
+            path=target,
+            sha256=expected_sha256,
+            size_bytes=expected_size_bytes,
+        )
+
+    def remove_intent_staging(
+        self, stage: MeasurementStage | str, relative_staging_path: str
+    ) -> bool:
+        """仅删除经路径边界校验的本 intent ``staging_path`` 文件；其它残留不动。"""
+        staging = self.resolve_intent_staging_path(stage, relative_staging_path)
+        if not staging.exists():
+            return False
+        if not staging.is_file():
+            raise StageResultError(f"暂存路径不是普通文件，拒绝删除: {staging}")
+        staging.unlink()
+        return True
+
+    def list_staging_residuals(self, stage: MeasurementStage | str) -> tuple[str, ...]:
+        """列出目标阶段 ``.resume_staging`` 下所有残留文件的相对 POSIX 路径（只读）。"""
+        target_stage = coerce_measurement_stage(stage)
+        staging_dir = self._directory_for(target_stage) / ".resume_staging"
+        if not staging_dir.exists() or not staging_dir.is_dir():
+            return ()
+        items = [
+            f"test_results/{target_stage.value}/.resume_staging/{item.name}"
+            for item in sorted(staging_dir.iterdir(), key=lambda p: p.name)
+            if item.is_file()
+        ]
+        return tuple(items)
+
     def _directory_for(self, stage: MeasurementStage) -> Path:
         directories = {
             MeasurementStage.CABLE_LOSS: self._paths.cable_loss_results_dir,
@@ -145,6 +379,10 @@ class FileStageResultRepository:
         resolved = require_stage_result_path(
             path, stage=target_stage, stage_directory=directory
         )
+        if _is_partial_result_filename(resolved.name):
+            raise StageResultError(
+                f"部分结果文件不属于正式阶段结果仓储，仅可历史查看: {resolved.name}"
+            )
         if not resolved.is_file():
             raise StageResultError(f"阶段结果文件不存在或不是普通文件: {resolved}")
         try:
@@ -154,6 +392,8 @@ class FileStageResultRepository:
                 f"无法读取阶段结果文件 {resolved}: {error}"
             ) from error
         document = _decode_result_document(raw_bytes, resolved)
+        if document.get("partial") is True or document.get("is_partial") is True:
+            raise StageResultError(f"部分结果标记文档不能作为正式阶段结果加载: {resolved}")
         try:
             result = measurement_result_from_document(document)
         except (TypeError, ValueError) as error:
@@ -265,6 +505,15 @@ class FileStageResultRepository:
             path.unlink(missing_ok=True)
         except Exception as error:  # noqa: BLE001 - 清理失败不得覆盖原始写入异常
             logger.warning("无法清理阶段结果临时文件 %s: %s", path, error)
+
+
+def _is_partial_result_filename(filename: str) -> bool:
+    stem = (
+        filename[: -len(MEASUREMENT_RESULT_SUFFIX)]
+        if filename.endswith(MEASUREMENT_RESULT_SUFFIX)
+        else filename
+    )
+    return stem.endswith("_partial")
 
 
 def _decode_result_document(raw_bytes: bytes, path: Path) -> Mapping[str, Any]:

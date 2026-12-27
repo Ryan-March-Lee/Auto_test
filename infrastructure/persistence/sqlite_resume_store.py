@@ -25,6 +25,7 @@ import sqlite3
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+import tempfile
 from typing import Any, Callable, Iterator, Mapping, Union
 from uuid import uuid4
 
@@ -44,14 +45,13 @@ from application.ports.resume_store import (
     ResumeStorePort,
 )
 from domain.resume.models import (
-    DELIVERY_CONFLICT_DETECTION_ENTRY,
-    DELIVERY_CONFLICT_HANDLING_STEP,
     DELIVERY_CONFLICT_REASON,
     FORMAL_RESULT_STATUS_COMPLETED,
     INITIAL_TASK_DELIVERY_STATUS,
     POINT_KIND_DRIVER_RAW,
     POINT_KIND_TARGET,
     STAGE_AMPLIFIER,
+    STAGE_CABLE_LOSS,
     STAGE_DRIVER_MAPPING,
     AttemptOutcome,
     AttemptRecord,
@@ -610,7 +610,7 @@ class SqliteResumeStore(ResumeStorePort):
         resolved: Path,
         fingerprint: tuple[int, int, int, int] | None,
     ) -> None:
-        """空库受控初始化：事务内复查仍空再建 v2 表并写版本 ``"2"``。"""
+        """空库受控初始化：事务内复查仍空再建当前定版 schema。"""
         self._assert_write_target_unchanged(
             resolved, fingerprint, is_empty_branch=True
         )
@@ -806,7 +806,8 @@ class SqliteResumeStore(ResumeStorePort):
         messages = [str(row[0]) for row in rows]
         if messages != ["ok"]:
             raise ResumeStoreCorruptionError(
-                "续测 SQLite 库结构校验失败: " + "; ".join(messages)
+                "续测 SQLite 库结构校验失败: " + "; ".join(messages),
+                reason_code="store_corrupt",
             )
 
     @staticmethod
@@ -884,9 +885,38 @@ class SqliteResumeStore(ResumeStorePort):
         ).fetchone()
         if row is None:
             raise ResumeStoreError(
-                f"阶段任务不存在: {stage_task_id}", stage_task_id=stage_task_id
+                f"阶段任务不存在: {stage_task_id}",
+                stage_task_id=stage_task_id,
+                reason_code="stage_task_not_found",
             )
         return row
+
+    def _tombstone_exists(
+        self, connection: sqlite3.Connection, stage_task_id: str
+    ) -> bool:
+        tables = self._user_tables(connection)
+        if resume_schema.RETIRED_STAGE_TASKS_TABLE not in tables:
+            return False
+        row = connection.execute(
+            f"SELECT 1 FROM {resume_schema.RETIRED_STAGE_TASKS_TABLE} "
+            "WHERE stage_task_id = ?",
+            (stage_task_id,),
+        ).fetchone()
+        return row is not None
+
+    def _active_stage_task_or_raise(
+        self, connection: sqlite3.Connection, stage_task_id: str, *, operation: str
+    ):
+        """先核墓碑再核目标行存在；绝不把已删 ``stage_task_id`` 写回 ``stage_tasks``。"""
+        parse_stage_task_id(stage_task_id)
+        if self._tombstone_exists(connection, stage_task_id):
+            raise ResumeStoreError(
+                f"阶段任务已删除/存在墓碑，拒绝正式发布: {stage_task_id}",
+                stage_task_id=stage_task_id,
+                operation=operation,
+                reason_code="stage_task_retired",
+            )
+        return self._require_task(connection, stage_task_id)
 
     # ------------------------------------------------------------------
     # 创建与冻结正文
@@ -2117,8 +2147,14 @@ class SqliteResumeStore(ResumeStorePort):
         if not isinstance(request, DeliveryTransitionRequest):
             raise TypeError("request 必须是 DeliveryTransitionRequest")
         with self._transaction() as connection:
-            self._ensure_integrity(connection, stage_task_id=request.stage_task_id)
-            row = self._require_task(connection, request.stage_task_id)
+            self._ensure_integrity(
+                connection, stage_task_id=request.stage_task_id, structural=True
+            )
+            row = self._active_stage_task_or_raise(
+                connection,
+                request.stage_task_id,
+                operation="transition_delivery_status",
+            )
             current = TaskDeliveryStatus(row["delivery_status"])
             if current is not request.expected_current:
                 raise ResumeStoreError(
@@ -2161,6 +2197,884 @@ class SqliteResumeStore(ResumeStorePort):
                 (request.target.value, reason, request.stage_task_id),
             )
             return decision
+
+    _PUBLISH_INTENT_COLUMNS = (
+        "stage_task_id", "run_id", "measurement_type", "stage", "created_at",
+        "schema_version", "formal_status", "operation_id", "status", "updated_at",
+        "measurement_id", "result_path", "staging_path", "planned_sha256",
+        "size_bytes", "source_rounds", "source_rounds_digest", "points_digest",
+        "reason",
+    )
+    _PUBLISH_INTENT_PRECOMPUTED_COLUMNS = (
+        "measurement_id", "result_path", "staging_path", "planned_sha256",
+        "size_bytes", "source_rounds", "source_rounds_digest", "points_digest",
+    )
+    _HEX64_CHARS = frozenset("0123456789abcdef")
+
+    @staticmethod
+    def _is_sha256_hex(value: Any) -> bool:
+        return (
+            isinstance(value, str)
+            and len(value) == 64
+            and all(ch in SqliteResumeStore._HEX64_CHARS for ch in value)
+        )
+
+    def _validate_publish_intent_plan_fields(
+        self, payload: Mapping[str, Any], *, require_full_plan: bool
+    ) -> None:
+        """校验八个预计算列同 NULL/全非 NULL 与公式/路径/摘要一致（防伪造）。"""
+        from application.resume.formal_result_builder import (
+            FormalResultBuildError,
+            canonical_json_bytes,
+            compute_measurement_id,
+            result_path_for,
+            sha256_hex,
+            staging_path_for,
+            validate_source_rounds,
+        )
+
+        precomputed = self._PUBLISH_INTENT_PRECOMPUTED_COLUMNS
+        non_null_count = sum(payload.get(key) is not None for key in precomputed)
+        if non_null_count not in (0, len(precomputed)):
+            raise ResumeStoreError(
+                "八个预计算列必须全 NULL 或全非 NULL",
+                stage_task_id=str(payload.get("stage_task_id")),
+                operation="validate_publish_intent",
+                reason_code="publish_intent_precomputed_partial_null",
+            )
+        if require_full_plan and non_null_count == 0:
+            raise ResumeStoreError(
+                "pending/registered 意图八个预计算列必须全非 NULL",
+                stage_task_id=str(payload.get("stage_task_id")),
+                operation="validate_publish_intent",
+                reason_code="publish_intent_precomputed_missing",
+            )
+        if non_null_count == 0:
+            return
+
+        stage = str(payload["stage"])
+        stage_task_id = str(payload["stage_task_id"])
+        measurement_id = payload["measurement_id"]
+        operation_id = payload["operation_id"]
+        if not isinstance(measurement_id, str) or not measurement_id.strip():
+            raise ResumeStoreError(
+                "measurement_id 必须非空",
+                stage_task_id=stage_task_id,
+                operation="validate_publish_intent",
+                reason_code="publish_intent_invalid_identity",
+            )
+        try:
+            expected_result_path = result_path_for(stage, measurement_id)
+            expected_staging_path = staging_path_for(
+                stage, measurement_id, str(operation_id)
+            )
+        except FormalResultBuildError as error:
+            raise ResumeStoreError(
+                str(error),
+                stage_task_id=stage_task_id,
+                operation="validate_publish_intent",
+                reason_code="publish_intent_path_conflict",
+            ) from error
+        if payload["result_path"] != expected_result_path:
+            raise ResumeStoreError(
+                "result_path 不符合冻结公式",
+                stage_task_id=stage_task_id,
+                operation="validate_publish_intent",
+                reason_code="publish_intent_path_conflict",
+            )
+        if payload["staging_path"] != expected_staging_path:
+            raise ResumeStoreError(
+                "staging_path 不符合冻结公式",
+                stage_task_id=stage_task_id,
+                operation="validate_publish_intent",
+                reason_code="publish_intent_path_conflict",
+            )
+        size_bytes = payload["size_bytes"]
+        if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes <= 0:
+            raise ResumeStoreError(
+                "size_bytes 必须是正整数",
+                stage_task_id=stage_task_id,
+                operation="validate_publish_intent",
+                reason_code="publish_intent_invalid_size",
+            )
+        if (
+            not self._is_sha256_hex(payload["planned_sha256"])
+            or not self._is_sha256_hex(payload["source_rounds_digest"])
+            or not self._is_sha256_hex(payload["points_digest"])
+        ):
+            raise ResumeStoreError(
+                "摘要字段必须是 64 位小写 hex",
+                stage_task_id=stage_task_id,
+                operation="validate_publish_intent",
+                reason_code="publish_intent_invalid_digest",
+            )
+        try:
+            raw_rounds = json.loads(str(payload["source_rounds"]))
+        except ValueError as error:
+            raise ResumeStoreError(
+                f"source_rounds 不是合法 JSON: {error}",
+                stage_task_id=stage_task_id,
+                operation="validate_publish_intent",
+                reason_code="publish_intent_invalid_source_rounds",
+            ) from error
+        try:
+            rounds_mapping = validate_source_rounds(stage, raw_rounds)
+            canonical_rounds_text = canonical_json_bytes(rounds_mapping).decode("utf-8")
+        except FormalResultBuildError as error:
+            raise ResumeStoreError(
+                str(error),
+                stage_task_id=stage_task_id,
+                operation="validate_publish_intent",
+                reason_code="publish_intent_invalid_source_rounds",
+            ) from error
+        if str(payload["source_rounds"]) != canonical_rounds_text:
+            raise ResumeStoreError(
+                "source_rounds 列不是规范 canonical JSON",
+                stage_task_id=stage_task_id,
+                operation="validate_publish_intent",
+                reason_code="publish_intent_invalid_source_rounds",
+            )
+        recomputed_rounds_digest = sha256_hex(canonical_rounds_text.encode("utf-8"))
+        if recomputed_rounds_digest != payload["source_rounds_digest"]:
+            raise ResumeStoreError(
+                "source_rounds_digest 与 source_rounds 不匹配",
+                stage_task_id=stage_task_id,
+                operation="validate_publish_intent",
+                reason_code="publish_intent_digest_conflict",
+            )
+        expected_measurement_id = compute_measurement_id(
+            stage_task_id,
+            stage,
+            str(payload["source_rounds_digest"]),
+            str(payload["points_digest"]),
+        )
+        if measurement_id != expected_measurement_id:
+            raise ResumeStoreError(
+                "measurement_id 不符合冻结公式",
+                stage_task_id=stage_task_id,
+                operation="validate_publish_intent",
+                reason_code="publish_intent_digest_conflict",
+            )
+
+    def _frozen_config_for_publish(
+        self, connection: sqlite3.Connection, stage_task_id: str
+    ) -> Mapping[str, Any] | None:
+        row = connection.execute(
+            "SELECT kind, body, sha256, byte_size FROM frozen_documents "
+            "WHERE stage_task_id = ? AND kind = 'config'",
+            (stage_task_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        body = bytes(row["body"])
+        try:
+            self._ensure_frozen_documents((row,))
+        except ResumeStoreCorruptionError as error:
+            raise ResumeStoreCorruptionError(
+                str(error),
+                stage_task_id=stage_task_id,
+                operation="read_formal_publish_snapshot",
+                reason_code=error.reason_code or "frozen_document_corrupt",
+            ) from error
+        try:
+            decoded = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as error:
+            raise ResumeStoreCorruptionError(
+                f"冻结正文 {row['kind']} 不是合法 UTF-8 JSON: {error}",
+                stage_task_id=stage_task_id,
+                operation="read_formal_publish_snapshot",
+                reason_code="frozen_document_corrupt",
+            ) from error
+        if not isinstance(decoded, dict):
+            raise ResumeStoreCorruptionError(
+                f"冻结正文 {row['kind']} 必须是 JSON 对象",
+                stage_task_id=stage_task_id,
+                operation="read_formal_publish_snapshot",
+                reason_code="frozen_document_corrupt",
+            )
+        inner = decoded.get("run_config")
+        if isinstance(inner, Mapping):
+            return inner
+        return decoded
+
+    def mark_publish_intent_conflict_unresolved(
+        self,
+        stage_task_id: str,
+        *,
+        reason: str,
+        operation_id: str | None = None,
+    ) -> Mapping[str, Any] | None:
+        """冲突/不可重建阻断专用原语：仅将库内已有目标 intent 行标为 ``unresolved``。
+
+        - 只更新库内已存在行的 ``status``/``reason``/``updated_at``，**绝不修改八列预计算值**
+          与其它固定列，也**绝不因八列公式或固定元数据与当前任务不符而拒绝落 unresolved**；
+        - 库内目标行不存在时返回 ``None``，**绝不 INSERT 新行**；
+        - 已持久 ``unresolved`` 的行原样返回，不改写首个非空 ``reason``（跨重启幂等不回退）；
+        - 严格保留 ``_transaction`` 写前 schema 版本守卫、``PRAGMA quick_check`` 物理 CHECK
+          完整性守卫与墓碑/已删行拒绝语义（物理 CHECK/quick_check 失败时拒绝写入，不绕过
+          完整性检查；绝不复活已删 ``stage_tasks`` 行、绝不修改墓碑表）。
+        """
+        self._ensure_writable()
+        parse_stage_task_id(stage_task_id)
+        if not isinstance(reason, str) or not reason.strip():
+            raise ResumeStoreError(
+                "unresolved intent reason 必须非空且非空白",
+                stage_task_id=stage_task_id,
+                operation="mark_publish_intent_conflict_unresolved",
+                reason_code="publish_intent_reason_required",
+            )
+        reason_text = reason.strip()
+        with self._transaction() as connection:
+            try:
+                resume_schema.ensure_resume_schema(connection)
+            except resume_schema.ResumeSchemaError as error:
+                raise ResumeStoreError(
+                    str(error),
+                    stage_task_id=stage_task_id,
+                    operation="mark_publish_intent_conflict_unresolved",
+                    reason_code=getattr(error, "reason_code", None) or "schema_version_unsupported",
+                ) from error
+            self._quick_check(connection)
+            if self._tombstone_exists(connection, stage_task_id):
+                raise ResumeStoreError(
+                    "目标阶段已删除/存在墓碑，拒绝写入发布意图",
+                    stage_task_id=stage_task_id,
+                    operation="mark_publish_intent_conflict_unresolved",
+                    reason_code="stage_task_retired",
+                )
+            task = connection.execute(
+                "SELECT stage_task_id FROM stage_tasks WHERE stage_task_id = ?",
+                (stage_task_id,),
+            ).fetchone()
+            if task is None:
+                raise ResumeStoreError(
+                    f"阶段任务不存在: {stage_task_id}",
+                    stage_task_id=stage_task_id,
+                    operation="mark_publish_intent_conflict_unresolved",
+                    reason_code="stage_task_not_found",
+                )
+
+            target_row = None
+            if operation_id is not None:
+                target_row = connection.execute(
+                    "SELECT * FROM publish_intents WHERE stage_task_id = ? "
+                    "AND operation_id = ?",
+                    (stage_task_id, operation_id),
+                ).fetchone()
+            if target_row is None:
+                # 调用方给了库外候选 intent 的 operation_id 时，仍只定位库内已有目标行更新。
+                target_row = connection.execute(
+                    "SELECT * FROM publish_intents WHERE stage_task_id = ? "
+                    "ORDER BY CASE WHEN status = 'pending' THEN 0 "
+                    "WHEN status = 'registered' THEN 1 ELSE 2 END, "
+                    "updated_at DESC, operation_id ASC LIMIT 1",
+                    (stage_task_id,),
+                ).fetchone()
+            if target_row is None:
+                return None
+
+            if target_row["status"] == "unresolved" and (
+                isinstance(target_row["reason"], str) and target_row["reason"].strip()
+            ):
+                return dict(target_row)
+
+            try:
+                connection.execute(
+                    "UPDATE publish_intents SET status = 'unresolved', reason = ?, "
+                    "updated_at = ? WHERE stage_task_id = ? AND operation_id = ?",
+                    (reason_text, self._clock(), stage_task_id, target_row["operation_id"]),
+                )
+            except sqlite3.IntegrityError as error:
+                raise ResumeStoreError(
+                    f"unresolved intent 更新违反约束: {error}",
+                    stage_task_id=stage_task_id,
+                    operation="mark_publish_intent_conflict_unresolved",
+                    reason_code="publish_intent_constraint_conflict",
+                ) from error
+            updated = connection.execute(
+                "SELECT * FROM publish_intents WHERE stage_task_id = ? AND operation_id = ?",
+                (stage_task_id, target_row["operation_id"]),
+            ).fetchone()
+            return dict(updated)
+
+    def record_unresolved_publish_intent(
+        self,
+        stage_task_id: str,
+        *,
+        reason: str,
+        operation_id: str | None = None,
+        precomputed_intent: Mapping[str, Any] | None = None,
+    ) -> Mapping[str, Any] | None:
+        """单事务持久/保持目标阶段 ``unresolved`` intent；不复活已删行、不改墓碑。
+
+        已存在对应意图行时仅改 ``status='unresolved'`` 与非空 ``reason``，已真实预计算的
+        八列保持逐字段不变；尚无目标行且任务未删除时插入新 ``unresolved`` 行（未给
+        ``precomputed_intent`` 则八列全 NULL，给出则校验并写入真实预计算值）。
+        若目标行已不存在或墓碑已存在，抛 ``ResumeStoreError(stage_task_retired)``，
+        不写任何 intent、不重建 ``stage_tasks``、不触碰墓碑表。
+        """
+        self._ensure_writable()
+        parse_stage_task_id(stage_task_id)
+        if not isinstance(reason, str) or not reason.strip():
+            raise ResumeStoreError(
+                "unresolved intent reason 必须非空且非空白",
+                stage_task_id=stage_task_id,
+                operation="record_unresolved_publish_intent",
+                reason_code="publish_intent_reason_required",
+            )
+        full: Mapping[str, Any] | None = None
+        if precomputed_intent is not None:
+            normalized = self._normalize_publish_intent_input(precomputed_intent)
+            normalized["status"] = "unresolved"
+            normalized["reason"] = reason.strip()
+            self._validate_publish_intent_plan_fields(normalized, require_full_plan=True)
+            full = normalized
+        with self._transaction() as connection:
+            if precomputed_intent is None:
+                # 纯 R5/冲突阻断标记（八列全 NULL，不携带任何正文）：保留 schema 版本守卫与物理
+                # quick_check 守卫，但不以冻结正文应用层 SHA 阻断落盘（冻结损坏正需落 unresolved）。
+                try:
+                    resume_schema.ensure_resume_schema(connection)
+                except resume_schema.ResumeSchemaError as error:
+                    raise ResumeStoreError(
+                        str(error),
+                        stage_task_id=stage_task_id,
+                        operation="record_unresolved_publish_intent",
+                        reason_code=getattr(error, "reason_code", None)
+                        or "schema_version_unsupported",
+                    ) from error
+                self._quick_check(connection)
+            else:
+                self._ensure_integrity(
+                    connection, stage_task_id=stage_task_id, structural=True
+                )
+            if self._tombstone_exists(connection, stage_task_id):
+                raise ResumeStoreError(
+                    "目标阶段已删除/存在墓碑，拒绝写入发布意图",
+                    stage_task_id=stage_task_id,
+                    operation="record_unresolved_publish_intent",
+                    reason_code="stage_task_retired",
+                )
+            task = self._require_task(connection, stage_task_id)
+            if full is not None:
+                self._validate_intent_fixed_metadata_matches_task(full, task)
+
+            target_row = None
+            if operation_id is not None:
+                target_row = connection.execute(
+                    "SELECT * FROM publish_intents WHERE stage_task_id = ? "
+                    "AND operation_id = ?",
+                    (stage_task_id, operation_id),
+                ).fetchone()
+            if target_row is None and full is not None:
+                target_row = connection.execute(
+                    "SELECT * FROM publish_intents WHERE stage_task_id = ? "
+                    "AND operation_id = ?",
+                    (stage_task_id, full["operation_id"]),
+                ).fetchone()
+            if target_row is None and operation_id is None and full is None:
+                target_row = connection.execute(
+                    "SELECT * FROM publish_intents WHERE stage_task_id = ? "
+                    "AND status IN ('pending', 'unresolved') "
+                    "ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, "
+                    "updated_at DESC, operation_id LIMIT 1",
+                    (stage_task_id,),
+                ).fetchone()
+
+            reason_text = reason.strip()
+            now = self._clock()
+            if target_row is not None:
+                if target_row["status"] == "unresolved" and (
+                    isinstance(target_row["reason"], str) and target_row["reason"].strip()
+                ):
+                    # 已持久 unresolved 不回退、不改写首个非空原因，保证跨重启幂等稳定。
+                    return dict(target_row)
+                try:
+                    connection.execute(
+                        "UPDATE publish_intents SET status = 'unresolved', reason = ?, "
+                        "updated_at = ? WHERE stage_task_id = ? AND operation_id = ?",
+                        (reason_text, now, stage_task_id, target_row["operation_id"]),
+                    )
+                except sqlite3.IntegrityError as error:
+                    raise ResumeStoreError(
+                        f"unresolved intent 更新违反约束: {error}",
+                        stage_task_id=stage_task_id,
+                        operation="record_unresolved_publish_intent",
+                        reason_code="publish_intent_constraint_conflict",
+                    ) from error
+                updated = connection.execute(
+                    "SELECT * FROM publish_intents WHERE stage_task_id = ? AND operation_id = ?",
+                    (stage_task_id, target_row["operation_id"]),
+                ).fetchone()
+                return dict(updated)
+
+            if full is not None:
+                values = dict(full, updated_at=now)
+            else:
+                values = {
+                    "stage_task_id": stage_task_id,
+                    "run_id": str(task["run_id"]),
+                    "measurement_type": str(task["measurement_type"]),
+                    "stage": str(task["stage"]),
+                    "created_at": str(task["created_at"]),
+                    "schema_version": str(task["formal_result_schema_version"]),
+                    "formal_status": str(task["formal_result_status"]),
+                    "operation_id": operation_id or f"unresolved-{uuid4().hex}",
+                    "status": "unresolved",
+                    "updated_at": now,
+                    "measurement_id": None,
+                    "result_path": None,
+                    "staging_path": None,
+                    "planned_sha256": None,
+                    "size_bytes": None,
+                    "source_rounds": None,
+                    "source_rounds_digest": None,
+                    "points_digest": None,
+                    "reason": reason_text,
+                }
+            try:
+                columns = ", ".join(self._PUBLISH_INTENT_COLUMNS)
+                placeholders = ", ".join(f":{name}" for name in self._PUBLISH_INTENT_COLUMNS)
+                connection.execute(
+                    f"INSERT INTO publish_intents ({columns}) VALUES ({placeholders})",
+                    values,
+                )
+            except sqlite3.IntegrityError as error:
+                raise ResumeStoreError(
+                    f"unresolved intent 插入违反约束: {error}",
+                    stage_task_id=stage_task_id,
+                    operation="record_unresolved_publish_intent",
+                    reason_code="publish_intent_constraint_conflict",
+                ) from error
+            row = connection.execute(
+                "SELECT * FROM publish_intents WHERE stage_task_id = ? AND operation_id = ?",
+                (stage_task_id, values["operation_id"]),
+            ).fetchone()
+            return dict(row)
+
+    def read_formal_publish_snapshot(self, stage_task_id: str) -> Mapping[str, Any]:
+        """只读返回目标阶段的固定元数据、网格、轮次、点与保护/完成事实（单快照）。"""
+        from application.resume.formal_result_builder import (
+            FormalResultBuildError,
+            SourceRoundSelectionError,
+            project_point_entries,
+            select_formal_source_rounds,
+        )
+
+        parse_stage_task_id(stage_task_id)
+        with self._read_connection() as connection:
+            connection.execute("BEGIN")
+            task = self._require_task(connection, stage_task_id)
+            retired = self._tombstone_exists(connection, stage_task_id)
+            grid = self._grid_from_stage_row(task)
+            scan_rounds = self._read_rounds(connection, stage_task_id)
+            try:
+                committed_points = self._read_points(connection, stage_task_id)
+            except ResumeStoreError as error:
+                raise ResumeStoreError(
+                    str(error),
+                    stage_task_id=stage_task_id,
+                    operation="read_formal_publish_snapshot",
+                    reason_code=error.reason_code or "point_json_corrupt",
+                ) from error
+            except (ResumeContractError, TypeError, ValueError, KeyError) as error:
+                raise ResumeStoreCorruptionError(
+                    f"点正文 JSON/结构损坏不可重建: {error}",
+                    stage_task_id=stage_task_id,
+                    operation="read_formal_publish_snapshot",
+                    reason_code="point_json_corrupt",
+                ) from error
+            markers_by_round = self._markers_by_round(connection, stage_task_id)
+            protection_record = self._read_protection(connection, stage_task_id)
+            protection_dict = (
+                None
+                if protection_record is None
+                else {
+                    "stage_task_id": protection_record.stage_task_id,
+                    "triggered": protection_record.triggered,
+                    "active": protection_record.active,
+                    "operator_cleared": protection_record.operator_cleared,
+                    "blocks_resume": protection_record.blocks_resume,
+                    "triggered_round": protection_record.triggered_round,
+                    "trigger_reason": protection_record.trigger_reason,
+                }
+            )
+            measurement_complete = False
+            if not retired:
+                try:
+                    measurement_complete = self._persisted_measurement_complete(
+                        connection, stage_task_id
+                    )
+                except (ResumeStoreError, ResumeContractError, ValueError, TypeError):
+                    measurement_complete = False
+
+            source_rounds: Mapping[str, Any] | None = None
+            point_entries: tuple[Mapping[str, Any], ...] = ()
+            selected_points: tuple[CommittedPoint, ...] = ()
+            source_round_error: str | None = None
+            stage = str(task["stage"])
+            try:
+                selected_mapping, selected_points = select_formal_source_rounds(
+                    stage,
+                    grid,
+                    scan_rounds,
+                    committed_points,
+                    markers_by_round=markers_by_round,
+                    protection=protection_record,
+                )
+                source_rounds = selected_mapping
+                point_entries = project_point_entries(
+                    stage, grid, selected_points, selected_mapping
+                )
+            except SourceRoundSelectionError as error:
+                # 源轮次选择本身失败：builder 未运行，source_rounds 与 point_entries 均不可用。
+                source_rounds = None
+                selected_points = ()
+                point_entries = ()
+                source_round_error = error.reason_code
+            except FormalResultBuildError as error:
+                # 源轮次已选出，但点数值/投影预检失败（如非有限测量值）：source_rounds 仍保留，
+                # 但 point_entries 为空触发 builder 预计算未完成分支（八列全 NULL、不伪造身份）。
+                point_entries = ()
+                source_round_error = error.reason_code
+            except (ResumeContractError, ValueError, TypeError):
+                source_round_error = "source_round_conflict"
+
+            config = self._frozen_config_for_publish(connection, stage_task_id)
+            summary_progress = self._read_progress(connection, stage_task_id, task)
+            return {
+                "task": dict(task),
+                "grid": grid,
+                "rounds": scan_rounds,
+                "points": committed_points,
+                "selected_points": selected_points,
+                "markers_by_round": markers_by_round,
+                "progress": summary_progress,
+                "protection": protection_dict,
+                "protection_record": protection_record,
+                "source_rounds": source_rounds,
+                "source_round_error": source_round_error,
+                "point_entries": point_entries if point_entries else None,
+                "config": config,
+                "retired": retired,
+                "measurement_complete": bool(measurement_complete),
+            }
+
+    def _normalize_publish_intent_input(
+        self, intent: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        if not isinstance(intent, Mapping):
+            raise TypeError("intent 必须是映射")
+        if set(intent) != set(self._PUBLISH_INTENT_COLUMNS):
+            missing = sorted(set(self._PUBLISH_INTENT_COLUMNS) - set(intent))
+            extra = sorted(set(intent) - set(self._PUBLISH_INTENT_COLUMNS))
+            raise ResumeStoreError(
+                f"发布意图字段与冻结 schema 不一致 missing={missing} extra={extra}",
+                operation="publish_intent",
+                reason_code="publish_intent_fields_conflict",
+            )
+        payload = {key: intent[key] for key in self._PUBLISH_INTENT_COLUMNS}
+        for key in (
+            "stage_task_id", "run_id", "measurement_type", "stage", "created_at",
+            "schema_version", "formal_status", "operation_id", "status", "updated_at",
+        ):
+            value = payload[key]
+            if not isinstance(value, str) or not value.strip() or value != value.strip():
+                raise ResumeStoreError(
+                    f"intent.{key} 必须是非空且无首尾空白的字符串",
+                    operation="publish_intent",
+                    reason_code="publish_intent_invalid_field",
+                )
+        if payload["status"] not in ("pending", "unresolved", "registered"):
+            raise ResumeStoreError(
+                f"intent.status 非法: {payload['status']!r}",
+                operation="publish_intent",
+                reason_code="publish_intent_invalid_status",
+            )
+        return payload
+
+    def create_publish_intent(self, intent: Mapping[str, Any]) -> Mapping[str, Any]:
+        """在同一事务重验资格/固定元数据并持久化 pending 或 unresolved 意图。"""
+        self._ensure_writable()
+        payload = self._normalize_publish_intent_input(intent)
+        if payload["status"] == "registered":
+            raise ResumeStoreError(
+                "首次创建发布意图只能是 pending 或 unresolved",
+                stage_task_id=payload["stage_task_id"],
+                operation="create_publish_intent",
+                reason_code="publish_intent_invalid_status",
+            )
+        stage_task_id = payload["stage_task_id"]
+        parse_stage_task_id(stage_task_id)
+        self._validate_publish_intent_plan_fields(
+            payload, require_full_plan=(payload["status"] == "pending")
+        )
+        with self._transaction() as connection:
+            self._ensure_integrity(connection, stage_task_id=stage_task_id, structural=True)
+            task = self._active_stage_task_or_raise(
+                connection, stage_task_id, operation="create_publish_intent"
+            )
+            self._validate_intent_fixed_metadata_matches_task(payload, task)
+            if payload["status"] == "pending":
+                if task["delivery_status"] != TaskDeliveryStatus.PENDING_PUBLISH.value:
+                    raise ResumeStoreError(
+                        "首次正式发布只允许 PENDING_PUBLISH 阶段",
+                        stage_task_id=stage_task_id,
+                        operation="create_publish_intent",
+                        reason_code="stage_not_publishable",
+                    )
+                if not self._persisted_measurement_complete(connection, stage_task_id):
+                    raise ResumeStoreError(
+                        "阶段任务测量未完成或存在保护状态",
+                        stage_task_id=stage_task_id,
+                        operation="create_publish_intent",
+                        reason_code="measurement_incomplete",
+                    )
+            existing = connection.execute(
+                "SELECT * FROM publish_intents WHERE stage_task_id = ? AND operation_id = ?",
+                (stage_task_id, payload["operation_id"]),
+            ).fetchone()
+            if existing is not None:
+                if any(
+                    existing[key] != payload[key]
+                    for key in self._PUBLISH_INTENT_COLUMNS
+                    if key != "updated_at"
+                ):
+                    raise ResumeStoreError(
+                        "相同 operation_id 的发布意图内容不一致",
+                        stage_task_id=stage_task_id,
+                        operation="create_publish_intent",
+                        reason_code="publish_intent_conflict",
+                    )
+                return dict(existing)
+            try:
+                columns = ", ".join(self._PUBLISH_INTENT_COLUMNS)
+                placeholders = ", ".join(f":{name}" for name in self._PUBLISH_INTENT_COLUMNS)
+                connection.execute(
+                    f"INSERT INTO publish_intents ({columns}) VALUES ({placeholders})",
+                    payload,
+                )
+            except sqlite3.IntegrityError as error:
+                raise ResumeStoreError(
+                    f"发布意图违反唯一约束或 CHECK: {error}",
+                    stage_task_id=stage_task_id,
+                    operation="create_publish_intent",
+                    reason_code="publish_intent_constraint_conflict",
+                ) from error
+            row = connection.execute(
+                "SELECT * FROM publish_intents WHERE stage_task_id = ? AND operation_id = ?",
+                (stage_task_id, payload["operation_id"]),
+            ).fetchone()
+            return dict(row)
+
+    @staticmethod
+    def _validate_intent_fixed_metadata_matches_task(
+        payload: Mapping[str, Any], task: Any
+    ) -> None:
+        expected = {
+            "run_id": task["run_id"],
+            "stage": task["stage"],
+            "measurement_type": task["measurement_type"],
+            "created_at": task["created_at"],
+            "schema_version": task["formal_result_schema_version"],
+            "formal_status": task["formal_result_status"],
+        }
+        if any(payload[key] != value for key, value in expected.items()):
+            raise ResumeStoreError(
+                "发布意图固定元数据与目标阶段任务行不一致",
+                stage_task_id=str(task["stage_task_id"]),
+                operation="publish_intent",
+                reason_code="fixed_metadata_conflict",
+            )
+        if payload["stage_task_id"] != f"{task['run_id']}:{task['stage']}":
+            raise ResumeStoreError(
+                "intent.stage_task_id 不是规范 {run_id}:{stage}",
+                stage_task_id=str(task["stage_task_id"]),
+                operation="publish_intent",
+                reason_code="stage_task_identity_conflict",
+            )
+
+    def read_stage_task_presence(self, stage_task_id: str) -> Mapping[str, Any]:
+        """只读返回目标 ``stage_task_id`` 在 ``stage_tasks``/墓碑表中的存在事实。"""
+        parse_stage_task_id(stage_task_id)
+        with self._read_connection() as connection:
+            retired = self._tombstone_exists(connection, stage_task_id)
+            row = connection.execute(
+                "SELECT * FROM stage_tasks WHERE stage_task_id = ?",
+                (stage_task_id,),
+            ).fetchone()
+            return {
+                "stage_task_id": stage_task_id,
+                "exists": row is not None,
+                "retired": retired,
+                "task": None if row is None else dict(row),
+                "delivery_status": None if row is None else str(row["delivery_status"]),
+            }
+
+    def preflight_publish_integrity(self, stage_task_id: str) -> Mapping[str, Any]:
+        """发布/恢复/对账统一只读完整性预检（副本快照 ``PRAGMA quick_check``，原库零写零触）。
+
+        - 直接以只读文件方式读取主库与 ``-wal`` 原始字节，写入一次性临时副本（临时目录位于
+          系统临时区，检查后清理）；在副本上执行 SQLite 原生 ``PRAGMA quick_check``（包含全部
+          B-tree 物理检查与全部 DDL CHECK 约束求值）与原始只读 SELECT；
+        - 为什么不在原库路径开 ``mode=rw`` 或 ``mode=ro`` 连接跑 ``quick_check``：
+          ① SQLite 3.54 实测在 ``mode=ro`` 下 ``quick_check`` 跳过表内 CHECK 约束求值恒报 ``ok``；
+          ② 在原库路径开 ``mode=rw`` 连接，最后连接关闭时若库内有未 checkpoint 的 WAL 帧会触发
+          自动 checkpoint 改写主库/WAL 字节；临时副本预检从根源上杜绝这两种副作用，保证原库
+          ``.db``/``-wal``/``-shm`` 存在性与字节 100% 不变；
+        - schema 版本不符抛 ``ResumeStoreError``（保留 ``version_unsupported`` 等原拒绝码）；
+          物理 ``quick_check`` 失败抛 ``ResumeStoreCorruptionError(reason_code='store_corrupt')``；
+        - 不跑冻结正文应用层 SHA 全库扫描（冻结 SHA/JSON 损坏属 R5 不可重建，应在物理 CHECK
+          正常时落 ``unresolved``，不当作物理库损坏拒写）；
+        - ``delivery_status`` 用原始 SQL 读字符串（不经枚举强转），非法字符串原样返回。
+        """
+        import time
+
+        parse_stage_task_id(stage_task_id)
+        db_path = self._path
+        if not db_path.is_file():
+            raise ResumeStoreError("续测 SQLite 库不存在", reason_code="store_not_found")
+        wal_path = Path(f"{db_path}-wal")
+
+        main_bytes = db_path.read_bytes()
+        wal_bytes: bytes | None = None
+        # 若并发写者正在提交 WAL 帧，做极短重读保证主库/WAL 配对一致（自身绝不写原库）。
+        for _ in range(3):
+            wal_bytes = wal_path.read_bytes() if wal_path.is_file() else None
+            time.sleep(0.001)
+            if (
+                db_path.read_bytes() == main_bytes
+                and (wal_path.read_bytes() if wal_path.is_file() else None) == wal_bytes
+            ):
+                break
+
+        with tempfile.TemporaryDirectory(prefix="s41-publish-qc-") as tmp_dir:
+            tmp_db = Path(tmp_dir) / "snapshot.sqlite3"
+            tmp_db.write_bytes(main_bytes)
+            if wal_bytes is not None:
+                Path(f"{tmp_db}-wal").write_bytes(wal_bytes)
+            try:
+                with closing(
+                    sqlite3.connect(str(tmp_db), isolation_level=None)
+                ) as connection:
+                    connection.row_factory = sqlite3.Row
+                    connection.execute("BEGIN")
+                    try:
+                        resume_schema.ensure_read_compatible_resume_schema(connection)
+                    except resume_schema.ResumeSchemaError as error:
+                        raise ResumeStoreError(
+                            str(error),
+                            reason_code=getattr(error, "reason_code", None)
+                            or "schema_version_unsupported",
+                        ) from error
+                    rows = connection.execute("PRAGMA quick_check").fetchall()
+                    messages = [str(row[0]) for row in rows]
+                    quick_check_ok = messages == ["ok"]
+                    retired = self._tombstone_exists(connection, stage_task_id)
+                    row = connection.execute(
+                        "SELECT delivery_status FROM stage_tasks WHERE stage_task_id = ?",
+                        (stage_task_id,),
+                    ).fetchone()
+                    delivery_status = (
+                        None if row is None else str(row["delivery_status"])
+                    )
+                    return {
+                        "quick_check_ok": quick_check_ok,
+                        "quick_check_messages": tuple(messages),
+                        "exists": row is not None,
+                        "retired": retired,
+                        "delivery_status": delivery_status,
+                    }
+            except ResumeStoreError:
+                raise
+            except sqlite3.Error as error:
+                raise ResumeStoreCorruptionError(
+                    f"续测 SQLite 库结构校验失败: {error}",
+                    reason_code="store_corrupt",
+                ) from error
+
+    def read_publish_intents(
+        self, stage_task_id: str
+    ) -> tuple[Mapping[str, Any], ...]:
+        """只读返回目标阶段任务自己的发布意图。"""
+        parse_stage_task_id(stage_task_id)
+        with self._read_connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM publish_intents WHERE stage_task_id = ? "
+                "ORDER BY created_at, operation_id",
+                (stage_task_id,),
+            ).fetchall()
+            return tuple(dict(row) for row in rows)
+
+    def mark_publish_intent(
+        self, stage_task_id: str, operation_id: str, *, status: str,
+        reason: str | None = None,
+    ) -> Mapping[str, Any]:
+        """只更新目标意图 ``status``/``reason``，不触碰任务交付状态与八列预计算值。"""
+        self._ensure_writable()
+        if status not in {"pending", "registered", "unresolved"}:
+            raise ValueError("status 只能为 pending、registered 或 unresolved")
+        if status == "unresolved" and (
+            not isinstance(reason, str) or not reason.strip()
+        ):
+            raise ValueError("status=unresolved 时 reason 必须非空")
+        if reason is not None and (not isinstance(reason, str) or not reason.strip()):
+            raise ValueError("reason 若提供则必须非空且非空白")
+        parse_stage_task_id(stage_task_id)
+        with self._transaction() as connection:
+            self._ensure_integrity(
+                connection, stage_task_id=stage_task_id, structural=True
+            )
+            self._active_stage_task_or_raise(
+                connection, stage_task_id, operation="mark_publish_intent"
+            )
+            current = connection.execute(
+                "SELECT * FROM publish_intents WHERE stage_task_id = ? AND operation_id = ?",
+                (stage_task_id, operation_id),
+            ).fetchone()
+            if current is None:
+                raise ResumeStoreError(
+                    "发布意图不存在",
+                    stage_task_id=stage_task_id,
+                    operation="mark_publish_intent",
+                    reason_code="publish_intent_not_found",
+                )
+            stored_reason = reason.strip() if isinstance(reason, str) else None
+            if status == "unresolved" and current["status"] != "unresolved":
+                self._validate_publish_intent_plan_fields(
+                    dict(current, status="unresolved", reason=stored_reason or current["reason"]),
+                    require_full_plan=False,
+                )
+            if current["status"] == "unresolved" and status != "unresolved":
+                raise ResumeStoreError(
+                    "unresolved 发布意图不得回退为 pending/registered",
+                    stage_task_id=stage_task_id,
+                    operation="mark_publish_intent",
+                    reason_code="publish_intent_unresolved_irreversible",
+                )
+            if status == "registered" and current["status"] != "registered":
+                self._validate_publish_intent_plan_fields(
+                    dict(current, status="registered", reason=stored_reason),
+                    require_full_plan=True,
+                )
+            try:
+                connection.execute(
+                    "UPDATE publish_intents SET status = ?, reason = ?, updated_at = ? "
+                    "WHERE stage_task_id = ? AND operation_id = ?",
+                    (status, stored_reason, self._clock(), stage_task_id, operation_id),
+                )
+            except sqlite3.IntegrityError as error:
+                raise ResumeStoreError(
+                    f"发布意图状态更新违反约束: {error}",
+                    stage_task_id=stage_task_id,
+                    operation="mark_publish_intent",
+                    reason_code="publish_intent_constraint_conflict",
+                ) from error
+            updated = connection.execute(
+                "SELECT * FROM publish_intents WHERE stage_task_id = ? AND operation_id = ?",
+                (stage_task_id, operation_id),
+            ).fetchone()
+            return dict(updated)
 
     def _delivery_reason_for(
         self,
@@ -2373,29 +3287,32 @@ class SqliteResumeStore(ResumeStorePort):
     ) -> None:
         now = self._clock()
         reason = decision.intent_reason or DELIVERY_CONFLICT_REASON
-        detection = decision.detection_entry or DELIVERY_CONFLICT_DETECTION_ENTRY
-        handling = decision.handling_step or DELIVERY_CONFLICT_HANDLING_STEP
+        task = self._require_task(connection, stage_task_id)
         connection.execute(
             """
             INSERT INTO publish_intents (
-                stage_task_id, intent_id, status, reason, detection_entry,
-                handling_step, created_at, updated_at
-            ) VALUES (?, ?, 'unresolved', ?, ?, ?, ?, ?)
-            ON CONFLICT (stage_task_id, intent_id) DO UPDATE SET
+                stage_task_id, run_id, measurement_type, stage, created_at,
+                schema_version, formal_status, operation_id, status, updated_at,
+                measurement_id, result_path, staging_path, planned_sha256,
+                size_bytes, source_rounds, source_rounds_digest, points_digest, reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unresolved', ?, NULL, NULL, NULL,
+                      NULL, NULL, NULL, NULL, NULL, ?)
+            ON CONFLICT (stage_task_id, operation_id) DO UPDATE SET
                 status = 'unresolved',
                 reason = excluded.reason,
-                detection_entry = excluded.detection_entry,
-                handling_step = excluded.handling_step,
                 updated_at = excluded.updated_at
             """,
             (
                 stage_task_id,
+                task["run_id"],
+                task["measurement_type"],
+                task["stage"],
+                task["created_at"],
+                task["formal_result_schema_version"],
+                task["formal_result_status"],
                 _DELIVERY_CONFLICT_INTENT_ID,
+                now,
                 reason,
-                detection,
-                handling,
-                now,
-                now,
             ),
         )
 
@@ -3552,6 +4469,14 @@ class SqliteResumeStore(ResumeStorePort):
             """,
             (stage_task_id,),
         ).fetchall()
+        for row in rows:
+            decoded_values = _json_value(row["values_json"])
+            if not isinstance(decoded_values, Mapping):
+                raise ResumeStoreError(
+                    "存储的点 values_json 必须是 JSON 对象",
+                    stage_task_id=stage_task_id,
+                    reason_code="point_json_corrupt",
+                )
         return tuple(
             CommittedPoint(
                 point=LogicalPointIdentity(
@@ -3634,7 +4559,9 @@ class SqliteResumeStore(ResumeStorePort):
         stage_task_id: str, payload: Mapping[str, Any]
     ) -> LogicalPointIdentity:
         if not isinstance(payload, Mapping):
-            raise ResumeStoreError("存储的点身份必须是对象")
+            raise ResumeStoreError(
+                "存储的点身份必须是对象", reason_code="point_json_corrupt"
+            )
         if payload.get("stage_task_id") != stage_task_id:
             raise ResumeStoreError("存储的点身份属于其它阶段任务")
         return LogicalPointIdentity(

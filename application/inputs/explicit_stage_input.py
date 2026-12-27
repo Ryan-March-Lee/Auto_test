@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from application.dto.calibration_inputs import CalibrationInputSource
 from application.dto.measurement_requests import StageResultDigest
 from application.dto.measurement_results import MeasurementType
@@ -64,13 +66,23 @@ def load_selected_stage_result(
     """按显式路径加载阶段结果，并复核选择时的摘要与大小。
 
     ``repository.load()`` 已完成阶段目录边界、文件名身份、UTF-8/JSON、正式 DTO、
-    类型、状态与 schema 校验；这里只追加“内容仍是用户选择的那一份”的判断。返回的
-    是**同一次读取**得到的结果对象，调用方应直接用它构造测量输入，不再按路径二次
+    类型、状态与 schema 校验；这里在加载前后同时拒绝旧 ``*_partial.json`` 部分结果
+    文件名与非 ``completed`` 状态，再追加“内容仍是用户选择的那一份”的判断。返回
+    的是**同一次读取**得到的结果对象，调用方应直接用它构造测量输入，不再按路径二次
     读取。
     """
-    return require_selected_result_unchanged(
-        repository.load(stage, path), digest, label=label
-    )
+    name = Path(str(path)).name if path is not None else ""
+    if name.endswith("_partial.json") or Path(str(path)).name.endswith(".tmp.json"):
+        raise StageInputUnavailable(
+            f"{label}不能选择部分结果或暂存文件作为正式校准输入: {path}"
+        )
+    loaded = repository.load(stage, path)
+    status = getattr(getattr(loaded, "result", None), "status", None)
+    if status is not None and getattr(status, "value", str(status)) != "completed":
+        raise StageInputUnavailable(
+            f"{label}结果不是 completed 正式结果，拒绝作为校准输入: {path}"
+        )
+    return require_selected_result_unchanged(loaded, digest, label=label)
 
 
 def calibration_input_source(

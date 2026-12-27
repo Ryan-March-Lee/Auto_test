@@ -174,6 +174,7 @@ class AmplifierMeasurementUseCase:
         self._record_calibration_sources()
         self.sleep_fn = time.sleep if sleep_fn is None else sleep_fn
         self._token = request.cancellation_token or CancellationToken()
+        self._resume_store = resume_store
         self._service = AmplifierMeasurementService(
             self.inputs,
             self.inst_ctrl,
@@ -656,6 +657,15 @@ class AmplifierMeasurementUseCase:
         都不受影响。
         """
         self._require_publishable_result(result)
+        if (
+            self._service.resume_enabled
+            and self._resume_store is not None
+            and self._service.stage_task_id
+            and self.stage_result_repository is None
+        ):
+            raise MeasurementError(
+                "主功放续测正式结果必须写入阶段结果仓储，拒绝退回运行目录保存"
+            )
         if self.stage_result_repository is not None:
             return self._save_stage_result(result)
         reference = self._record_complete(result)
@@ -677,8 +687,34 @@ class AmplifierMeasurementUseCase:
             raise MeasurementError("非完整/已取消的主功放结果禁止走正式保存路径")
 
     def _save_stage_result(self, result: MeasurementResult) -> MeasurementResult:
-        """把主功放正式结果写入阶段目录，并尽力生成同目录交付产物。"""
+        """把主功放正式结果写入阶段目录；非续测路径尽力生成同目录附属产物。"""
         self._require_publishable_result(result)
+        resume_task_id = self._service.stage_task_id
+        if self._service.resume_enabled and self._resume_store is not None and resume_task_id:
+            from application.dto.measurement_results import measurement_result_from_document
+            from application.resume.formal_publish_intent import publish_formal_result
+
+            reference, plan = publish_formal_result(
+                self._resume_store,
+                self.stage_result_repository,
+                self.stage_recorder,
+                STAGE_AMPLIFIER,
+                resume_task_id,
+                None,
+                result_path=AMPLIFIER_RESULT_PATH,
+                advance_delivery_status=False,
+            )
+            self._stage_open = False
+            # 运行容器级 RunStatus 仅当 manifest 其它阶段均已 completed/skipped 时收敛为 COMPLETED
+            # （由 RunStageRecorder.complete_run 原子守卫；仍有未完成兄弟阶段时保持原 RunStatus，
+            # 不改动任何兄弟阶段，也不写 SQLite TaskDeliveryStatus.DELIVERED）。
+            try:
+                self.stage_recorder.complete_run()
+            except ValueError:
+                pass
+            formal = measurement_result_from_document(plan.document)
+            return formal.with_saved_result(archive_path=str(reference.path))
+
         if result.measurement_id is None:
             result = replace(result, measurement_id=generate_measurement_id())
         payload = result.to_dict()

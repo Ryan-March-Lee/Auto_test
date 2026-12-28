@@ -580,7 +580,6 @@ class ResultArchivalService:
         formal_result = self._formal_result(manifest, request, test_status)
         applicable = test_status in _DELIVERABLE_TEST_STATUSES
         # 新归档不写 not_applicable；FAILED/CANCELLED 只在本次返回中表达不适用。
-        persists_not_applicable = False
 
         task_id: str | None = None
         store: Any | None = None
@@ -612,7 +611,6 @@ class ResultArchivalService:
                 manifest,
                 source_result=formal_result,
                 applicable=applicable,
-                persists_not_applicable=persists_not_applicable,
                 retry_failed=effective_retry_failed,
                 now=now,
             )
@@ -1971,21 +1969,19 @@ class ResultArchivalService:
         *,
         source_result: str | None,
         applicable: bool,
-        persists_not_applicable: bool,
         retry_failed: bool,
         now: datetime | None,
     ) -> RunManifest:
-        """把适用的两类交付产物初始化到 pending，并按需登记显式重试。"""
-        if not applicable and not persists_not_applicable:
+        """把适用的两类交付产物初始化到 pending，并按需登记显式重试。
+
+        新归档从不写入 ``not_applicable``（无临时兼容写入分支）；历史已登记的
+        ``not_applicable`` 与 ``completed`` 记录一律保持原样，绝不改判。
+        """
+        if not applicable:
             # 取消/失败不写产物记录，也不改判任何历史已登记产物。
             return manifest
         for kind in _DELIVERABLES:
             existing = manifest.find_artifact(kind, source_result=source_result)
-            if not applicable:
-                manifest = self._record_not_applicable(
-                    manifest, kind, source_result, existing, now=now
-                )
-                continue
             if existing is not None and existing.status is ArtifactStatus.NOT_APPLICABLE:
                 # 历史 not_applicable 绝不改判；拒绝在同一来源结果上强行改生成。
                 raise ArchivalRequestError(
@@ -2042,37 +2038,6 @@ class ResultArchivalService:
                 f"已完成产物 {record.kind.value} 与 manifest 登记不一致，拒绝复用: "
                 f"{record.path}（{error}）"
             ) from error
-
-    def _record_not_applicable(
-        self,
-        manifest: RunManifest,
-        kind: ArtifactKind,
-        source_result: str | None,
-        existing: ArtifactRecord | None,
-        *,
-        now: datetime | None,
-    ) -> RunManifest:
-        """保留旧兼容辅助；S4.2 正式归档不再调用它写入新 not_applicable。"""
-        if existing is None:
-            return self._commit(
-                manifest.run_id,
-                lambda current: current.with_artifact(
-                    ArtifactRecord(
-                        kind=kind,
-                        status=ArtifactStatus.NOT_APPLICABLE,
-                        source_result=source_result,
-                        created_at=utc_now_iso(now),
-                    ),
-                    now=now,
-                ),
-                now=now,
-            )
-        if existing.status is ArtifactStatus.NOT_APPLICABLE:
-            return manifest
-        raise ArchivalRequestError(
-            f"产物 {kind.value} 已登记为 {existing.status.value}，"
-            f"不能在同一来源结果上改判为不适用: {source_result or '无正式结果'}"
-        )
 
     def _generate_pending(
         self,

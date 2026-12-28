@@ -211,5 +211,53 @@ class PartialResultHistoricalViewOnlyTests(unittest.TestCase):
             recorder.verified_result_path("cable_loss")
 
 
+class S43HistoryCompatibilityIsolationTests(unittest.TestCase):
+    """S4.3：部分结果与旧副本在多种目录残留并存时仍不进入正式输入。"""
+
+    def test_partial_in_outputs_does_not_resolve_as_formal_stage_reference(self):
+        from application.dto import measurement_result_from_document
+        from application.inputs.explicit_stage_input import load_selected_stage_result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            paths = PathService(base)
+            runs = RunRepository(base / "runs")
+            run_id = "20261023T110000Z_iso0001"
+            layout, _ = runs.create_run({"run_id": run_id}, run_id=run_id)
+            recorder = RunStageRecorder(runs, run_id, stage_results=None)
+            partial_doc = {
+                "run_id": run_id,
+                "measurement_type": "cable_loss",
+                "status": "cancelled",
+                "termination": {"intent": "stop", "reason": "stop"},
+                "cable_losses": {"1.0": {"cable2": 1.1}},
+            }
+            recorder.save_partial("cable_loss", partial_doc, now=CREATED_AT)
+            recorder.cancel("cable_loss", reason="用户停止", now=CREATED_AT)
+
+            # 旧部分结果在运行目录只读可读，但 parse 为 DTO 后仍非 completed。
+            hist = FileRunHistoryRepository(runs=runs)
+            loaded_doc = hist.load(run_id, "results/cable_loss_partial.json")
+            dto = measurement_result_from_document(loaded_doc)
+            self.assertEqual(dto.status.value, "cancelled")
+            self.assertIsNone(runs.load_manifest(run_id).stage("cable_loss").result)
+
+            # 若有人把 partial 内容放到阶段目录伪装成 <id>.json，阶段仓储仍拒加载。
+            stage_repo = FileStageResultRepository(paths=paths)
+            fake_mid = "20261023T110000Z_abcd1234"
+            fake_stage_file = (
+                paths.cable_loss_results_dir / f"{fake_mid}.json"
+            )
+            fake_stage_file.parent.mkdir(parents=True, exist_ok=True)
+            fake_doc = dict(loaded_doc, measurement_id=fake_mid, created_at="2026-10-23T11:00:00Z")
+            fake_stage_file.write_text(json.dumps(fake_doc), encoding="utf-8")
+            self.assertEqual(stage_repo.list_results("cable_loss"), ())
+            with self.assertRaises(ValueError):
+                load_selected_stage_result(
+                    stage_repo, "cable_loss", fake_stage_file, label="线损"
+                )
+            self.assertFalse(layout.resume_store_path.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

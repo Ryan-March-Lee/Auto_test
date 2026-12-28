@@ -516,5 +516,52 @@ class UnfinishedLoadCategoryIsolationTests(unittest.TestCase):
                 self.assertIsNone(state.launch_inputs(requires_driver_mapping=True).cable_loss_path)
 
 
+class S43CalibrationConsumerCompatibilityTests(unittest.TestCase):
+    """S4.3：旧消费者校准选择保持原接口，未完成阶段任务严格排除在校准候选之外。"""
+
+    def test_completed_historical_and_new_results_keep_launch_snapshot_contract(self):
+        state = CalibrationSelection().record(
+            CABLE_LOSS_KEY,
+            path=f"test_results/cable_loss/cable_loss_{'a' * 32}.json",
+            filename=f"cable_loss_{'a' * 32}.json",
+            created_at="2026-10-28T01:02:03Z",
+            sha256="a" * 64,
+            size_bytes=256,
+        )
+        snapshot = state.launch_inputs(requires_driver_mapping=False)
+        self.assertEqual(snapshot.cable_loss_path, state.cable_loss.path)
+        self.assertEqual(snapshot.cable_loss_digest.sha256, "a" * 64)
+        self.assertIsNone(snapshot.driver_mapping_path)
+
+    def test_unfinished_stage_task_ids_partial_keys_and_summaries_cannot_be_selected(self):
+        from presentation.qt.load_target_model import UNFINISHED_LOAD_KEY
+
+        state = CalibrationSelection()
+        forbidden_keys = (
+            UNFINISHED_LOAD_KEY,
+            "20261227T010203Z_a1b2:cable_loss",
+            "20261227T010203Z_a1b2:driver_mapping",
+            "amplifier",
+            "",
+        )
+        for key in forbidden_keys:
+            with self.subTest(key=key):
+                with self.assertRaises(ValueError):
+                    state.record(
+                        key,
+                        path="test_results/cable_loss/cable_loss_partial.json",
+                        filename="cable_loss_partial.json",
+                        created_at="2026-10-28T01:02:03Z",
+                        sha256="0" * 64,
+                        size_bytes=10,
+                    )
+        for bad_target_key in (UNFINISHED_LOAD_KEY, "20261227T010203Z_a1b2:amplifier"):
+            targets = state.load_targets(requires_driver_mapping=True)
+            self.assertNotIn(bad_target_key, [t.key for t in targets])
+        categories = state.load_categories(requires_driver_mapping=True)
+        for category in categories:
+            self.assertNotIn("20261227T010203Z_a1b2:cable_loss", category.target_keys())
+
+
 if __name__ == "__main__":
     unittest.main()

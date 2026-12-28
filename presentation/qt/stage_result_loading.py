@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from typing import Any, Callable
 
 from application.ports.gui_data_service import LoadedResultDto
+from application.dto.measurement_results import MeasurementStatus
 from application.dto.measurement_requests import StageResultDigest
 from application.ports.stage_result_repository import MeasurementStage
 from infrastructure.logging.app_logging import get_logger
@@ -49,6 +50,12 @@ def load_selected_result(
         return None
     try:
         loaded = results.load_stage_result(stage, path)
+        # S4.3：显式阶段文件加载只接受 completed 正式结果；即使查询替身返回了部分/
+        # 未完成 DTO 也拒绝回传给页面与校准链路，页面原选择保持不变。
+        if getattr(loaded.result, "status", None) is not MeasurementStatus.COMPLETED:
+            raise ValueError(
+                f"{label}结果不是 completed 正式状态，不能作为正式结果或校准输入加载"
+            )
     except (OSError, ValueError) as error:
         logger.warning("加载%s失败: %s", label, error)
         log(f"加载{label}失败: {error}")

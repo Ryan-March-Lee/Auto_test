@@ -383,7 +383,11 @@ class HistorySession(QObject):
                 self._set_feedback(message)
             return
         location = report.location if report.state is ResultReportState.AVAILABLE else None
-        hint = "打开归档报告" if location else report.reason or "当前结果没有可打开的最终报告"
+        hint = (
+            "打开归档报告"
+            if location
+            else (report.reason or self._default_report_hint(report.state))
+        )
         self._set_report(location, hint)
         if not open_after_success:
             return
@@ -401,6 +405,17 @@ class HistorySession(QObject):
         self._set_report(None, message)
         if open_after_success:
             self._set_feedback(message)
+
+    @staticmethod
+    def _default_report_hint(state):
+        """端口未给出 ``reason`` 时的按状态兜底提示；有 ``reason`` 时原样透传保持旧契约。"""
+
+        return {
+            ResultReportState.PENDING: "测试报告待生成（pending），完成后可打开",
+            ResultReportState.MISSING: "归档报告文件缺失",
+            ResultReportState.UNAVAILABLE: "当前测试报告不可用，无法打开",
+            ResultReportState.NOT_APPLICABLE: "该结果不适用测试报告",
+        }.get(state, "当前结果没有可打开的最终报告")
 
     def _set_report(self, location, hint):
         self._report_available = location is not None

@@ -413,6 +413,65 @@ class HistoryWindowShutdownTests(unittest.TestCase):
             for close in session_closes:
                 close.assert_called_once_with()
 
+    def test_pending_report_hint_does_not_block_normal_window_close_or_retry_shutdown(self):
+        """S4.3：新 ``PENDING`` 报告状态只读展示，关窗有界停机不触发报告生成或重试。"""
+        from application.dto import CableLossMeasurementResult, CableLossRow
+
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        engine, window, wizard = build_configuration_window(
+            paths=PathService(Path(temporary.name)), scanner_factory=lambda: None,
+        )
+
+        def cleanup():
+            wizard.workspace.release_sessions()
+            if not engine.is_destroyed:
+                destroy_qml_window(window, engine, close=False)
+            else:
+                flush_deferred_deletes()
+
+        self.addCleanup(cleanup)
+        window.show()
+        self.app.processEvents()
+        history = wizard.workspace.history
+        locate_calls = []
+
+        class _PendingReports:
+            def report_for_result(self, result_id):
+                locate_calls.append(result_id)
+                return ResultReportLocation(
+                    result_id,
+                    ResultReportState.PENDING,
+                    reason="测试报告正在生成（pending）",
+                )
+
+        history.use_services(SimpleNamespace(
+            results=history.history.query,
+            run_history=_PendingReports(),
+            export_requests=history._exports,
+        ))
+        loaded = history.history.show(LoadedResultDto(
+            "stage::cable_loss::cable_loss_" + "c" * 32,
+            "cable.json",
+            CableLossMeasurementResult(
+                run_id="close",
+                measurement_id="cable_loss_" + "c" * 32,
+                points=(CableLossRow(frequency_ghz="5.2", cable_losses={"cable1": 1.0}),),
+            ),
+        ))
+        history.refresh_report()
+        self.assertTrue(wait_for_quick(lambda: not history.busy and locate_calls))
+        self.assertIn("pending", history.reportHint)
+        self.assertFalse(history.reportAvailable)
+        self.assertFalse(history.historyActions.canOpenReport)
+        self.assertIs(history.history.loaded, loaded)
+
+        wizard.close_binding.requestClose()
+        self.app.processEvents()
+        self.assertTrue(wait_for_quick(lambda: not window.isVisible()))
+        self.assertTrue(history._closed)
+        self.assertEqual(len(locate_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -128,10 +128,20 @@ class RunArtifactSummary:
 
 
 class ResultReportState(str, Enum):
-    """一条历史结果能否打开它所属运行的最终报告。
+    """一条历史结果能否打开它的归档报告。
+
+    既有四值语义保持不变：
+    - ``AVAILABLE``：已定位可打开的报告位置（携带非空 ``location``）；
+    - ``NOT_APPLICABLE``：不适用（旧非主功放历史结果，或旧历史结果匹配的 manifest 历史
+      ``not_applicable`` 记录），不携带 ``location``；已归属新阶段任务的结果不返回此状态；
+    - ``MISSING``：应有/已登记完成的报告文件缺失（仅用于可缺失的兼容定位），不携带
+      ``location``；
+    - ``UNAVAILABLE``：失败、读取/校验异常、无法确认归属，或新阶段任务异常出现
+      ``not_applicable`` 报告记录等不可打开状态，不携带 ``location``。
 
     ``PENDING``（S4.3 向后兼容新增）：已归属新阶段任务，报告产物为 ``pending`` 或
-    尚无产物记录，报告待生成；仅用于只读提示，不携带 ``location``。
+    尚无产物记录（含正式结果尚未完成 manifest 登记），报告待生成；仅用于只读提示，
+    不携带 ``location``。
     """
 
     AVAILABLE = "available"

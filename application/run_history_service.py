@@ -10,18 +10,23 @@
    （另存副本走 :class:`application.export_service.ResultExportUseCase`）；
 3. **删除用户选中的历史运行**：整目录删除，只接受历史列表中的运行标识；进行中的
    运行明确拒绝，未知运行与单个删除失败按运行逐项返回，不影响同批次的其它运行；
-4. **按结果定位最终报告**（S4.3）：经只读发现端口的只读查询方法与规范
-   ``stage_task_id={run_id}:{stage}``、确定性 ``measurement_id`` 只读核对归属
-   （只读发现端口由 ``_report_discovery`` 或只读依赖的 ``report_discovery`` 属性提供，
-   不改变本用例公开的构造签名，也不接入任何管理写入端口）：
+4. **按结果定位最终报告**（S4.3）：经 S1.1 只读发现/摘要端口的只读方法
+   （``load_task`` / ``read_summary``）与规范 ``stage_task_id={run_id}:{stage}``、
+   确定性 ``measurement_id`` 只读核对归属（只读发现端口由 ``_report_discovery``
+   或只读依赖的 ``report_discovery`` 属性提供，不改变本用例公开的构造签名，
+   也不接入任何管理写入端口、不打开 SQLite 连接、不执行 SQL）：
    已确认归属新阶段任务的正式结果（覆盖线损、驱放、主功放，未完成阶段任务除外）按所属
    运行 manifest 中该阶段正式结果 ``source_result`` 的 ``REPORT`` ``ArtifactRecord`` 定位，
    并复用 ``RunRepositoryPort.verify_artifact`` 校验文件存在性与摘要/大小（``completed``
    且校验通过→``AVAILABLE``、``pending`` 或无记录→``PENDING``、``failed``→``UNAVAILABLE``
-   含原因、``completed`` 文件缺失→``MISSING``、摘要/读取异常→``UNAVAILABLE`` 提示显式修复）；
-   定位绝不触发产物生成、不写库、不取会话锁、不调用仪器。无阶段任务归属的旧历史结果
-   保持原兼容路径：旧非主功放固定 ``NOT_APPLICABLE``；旧运行目录结果按来源路径精确定位；
-   无匹配 manifest 报告的遗留阶段目录结果仅只读定位既有 ``<id>_report.html`` sidecar。
+   含原因、``completed`` 文件缺失→``MISSING``、摘要/读取异常→``UNAVAILABLE`` 提示显式修复；
+   新阶段任务不继承历史 ``not_applicable``（若 manifest 异常残留该记录则返回 ``UNAVAILABLE``
+   且不携带位置，manifest 原记录不改写）。
+   定位绝不触发产物生成、不写库、不取会话锁、不调用仪器、不产生 stage-dir 报告。无阶段任务
+   归属的旧历史结果保持原兼容路径：旧非主功放固定 ``NOT_APPLICABLE``；旧运行目录完整结果按
+   运行内来源路径精确定位；无匹配 manifest 报告的遗留阶段目录结果仅只读定位既有
+   ``<id>_report.html`` sidecar。旧部分结果与非 ``completed`` 结果仅供只读历史查看，
+   不作为正式报告来源。
 
 边界：
 
@@ -40,9 +45,13 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
+from pathlib import Path
 from typing import Any, Iterable
 
 from application.archival_service import ResultArchivalService
+from application.dto.measurement_results import MeasurementStatus
 from application.dto.archival import (
     ArchivalOutcome,
     ArchivalRequest,
@@ -77,9 +86,18 @@ from domain.run.models import (
     ArtifactKind,
     ArtifactStatus,
     RunStatus,
+    StageStatus,
 )
 
 logger = logging.getLogger("pa_auto_test." + __name__)
+
+# S4.1 冻结公式 ``f"{stage}_{SHA256(...)[:32]}"`` 的身份形态；完整公式与计算只归
+# ``application.resume.formal_result_builder`` 所有，这里只做只读归属形态匹配。
+_DETERMINISTIC_STAGE_MID_PATTERN = {
+    "cable_loss": re.compile(r"^cable_loss_[0-9a-f]{32}$"),
+    "driver_mapping": re.compile(r"^driver_mapping_[0-9a-f]{32}$"),
+    "amplifier": re.compile(r"^amplifier_[0-9a-f]{32}$"),
+}
 
 
 class RunHistoryRequestError(ValueError):
@@ -347,11 +365,17 @@ class RunHistoryService:
         except (ValueError, TypeError):
             stage_name = None
 
+        owner_run_id = row.run_id or (
+            loaded.result.run_id if row.source == RESULT_SOURCE_STAGE else None
+        )
         ownership = "not_task"
         task_summary = None
-        if row.run_id and stage_name is not None:
+        if owner_run_id and stage_name is not None:
             ownership, task_summary = self._resolve_stage_task_ownership(
-                row.run_id, stage_name, loaded.result.measurement_type, measurement_id
+                owner_run_id,
+                stage_name,
+                loaded.result.measurement_type,
+                measurement_id,
             )
 
         if ownership == "unresolved":
@@ -363,7 +387,7 @@ class RunHistoryService:
 
         if ownership == "task":
             # 已确认属于新阶段任务（含三阶段）：严格按 manifest REPORT ArtifactRecord 映射，
-            # 绝不回退 stage-dir sidecar 或伪作旧记录，也不把未完成任务当正式结果打开。
+            # 绝不回退 stage-dir sidecar 或伪作旧记录，也不把未完成/非 completed 结果当正式来源打开。
             assert task_summary is not None
             if task_summary.delivery_status is TaskDeliveryStatus.MEASURING:
                 return ResultReportLocation(
@@ -376,6 +400,12 @@ class RunHistoryService:
                     result_id,
                     ResultReportState.UNAVAILABLE,
                     reason="阶段任务已删除，不能作为正式结果定位或打开测试报告",
+                )
+            if getattr(loaded.result, "status", None) is not MeasurementStatus.COMPLETED:
+                return ResultReportLocation(
+                    result_id,
+                    ResultReportState.UNAVAILABLE,
+                    reason="该结果不是 completed 正式状态，仅作只读查看，不能作为正式报告来源",
                 )
             if not isinstance(measurement_id, str) or not measurement_id.strip():
                 return ResultReportLocation(
@@ -391,17 +421,43 @@ class RunHistoryService:
                     reason="未装配运行只读仓储，无法校验新阶段任务报告 manifest 记录",
                 )
             try:
-                manifest = run_repo.load_manifest(row.run_id)
+                manifest = run_repo.load_manifest(owner_run_id)
             except (OSError, ValueError, RunRepositoryError) as error:
                 return ResultReportLocation(
                     result_id,
                     ResultReportState.UNAVAILABLE,
                     reason=f"读取所属运行 manifest 失败: {error}",
                 )
+            # 来源与确定性身份核对：行来源（run::...）或同阶段新身份与 manifest 已登记
+            # 正式指针不一致时，不冒充该阶段任务的正式结果；旧非主功放仍回旧历史
+            # NOT_APPLICABLE，旧完整主功放回旧运行目录精确定位。
+            registered_source = self._registered_stage_source(stage_name, manifest)
+            belongs_to_stage_task = self._matches_stage_task_result(
+                row,
+                stage_name,
+                measurement_id,
+                registered_source,
+            )
+            if not belongs_to_stage_task:
+                return self._legacy_non_task_result_report(
+                    result_id, loaded, row, stage_name, measurement_id
+                )
             stage_record = manifest.stages.get(stage_name)
-            expected_source = self._stage_source_result(stage_name, manifest)
+            if (
+                registered_source is None
+                or stage_record is None
+                or stage_record.status is not StageStatus.COMPLETED
+            ):
+                # 新阶段任务正式结果尚未在 manifest 完成登记：不借用默认路径上可能存在的
+                # 旧产物记录，也不回退 stage-dir sidecar，明确按“尚无产物记录”返回 PENDING。
+                return ResultReportLocation(
+                    result_id,
+                    ResultReportState.PENDING,
+                    reason="新阶段任务正式结果尚未在 manifest 完成登记，测试报告尚无产物记录（待生成后可打开）",
+                )
+            expected_source = registered_source
             pointer_error = self._pointer_measurement_mismatch(
-                run_repo, row.run_id, stage_record, measurement_id
+                run_repo, owner_run_id, stage_record, measurement_id
             )
             if pointer_error is not None:
                 return ResultReportLocation(
@@ -410,21 +466,36 @@ class RunHistoryService:
             record = manifest.find_artifact(
                 ArtifactKind.REPORT, source_result=expected_source
             )
-            if record is None and row.source_result:
-                record = manifest.find_artifact(
-                    ArtifactKind.REPORT, source_result=row.source_result
-                )
             return self._report_from_manifest_record(
-                run_repo, row.run_id, record, result_id
+                run_repo, owner_run_id, record, result_id, new_stage_task=True
             )
 
-        # 未归属新阶段任务行：旧历史兼容路径。旧非主功放历史结果（无论无 SQLite 库还是
-        # 有 manifest 三类产物登记）固定 NOT_APPLICABLE，不查位置端口、不伪作 PENDING。
+        return self._legacy_non_task_result_report(
+            result_id, loaded, row, stage_name, measurement_id
+        )
+
+    def _legacy_non_task_result_report(
+        self,
+        result_id: str,
+        loaded: Any,
+        row: Any,
+        stage_name: str | None,
+        measurement_id: str | None,
+    ) -> ResultReportLocation:
+        """未归属（或未命中）新阶段任务正式结果时的旧历史兼容定位。"""
         if not loaded.result.is_amplifier:
             return ResultReportLocation(
                 result_id,
                 ResultReportState.NOT_APPLICABLE,
                 reason="只有主功放测试结果会生成测试报告",
+            )
+        if getattr(loaded.result, "status", None) is not MeasurementStatus.COMPLETED:
+            # 旧部分结果（如 results/*_partial.json）只读可见，但不是正式报告来源，
+            # 绝不返回可供打开或引导生成正式报告的 MISSING/AVAILABLE 位置。
+            return ResultReportLocation(
+                result_id,
+                ResultReportState.UNAVAILABLE,
+                reason="部分/非完成历史结果仅供只读查看，不是正式报告来源",
             )
         if row.source != RESULT_SOURCE_STAGE:
             return self._legacy_run_report(result_id, row)
@@ -450,15 +521,71 @@ class RunHistoryService:
     # -- 报告归属与 manifest 只读定位辅助（S4.3） ----------------------------
 
     @staticmethod
-    def _stage_source_result(stage_name: str, manifest: Any) -> str:
+    def _stage_source_result(stage_name: str, manifest: Any) -> str | None:
         stage_record = manifest.stages.get(stage_name)
-        if stage_record is not None and isinstance(stage_record.result, str) and stage_record.result:
+        if (
+            stage_record is not None
+            and isinstance(stage_record.result, str)
+            and stage_record.result
+            and stage_record.status is StageStatus.COMPLETED
+        ):
             return stage_record.result
-        return {
-            "cable_loss": CABLE_LOSS_INPUT_PATH,
-            "driver_mapping": DRIVER_MAPPING_INPUT_PATH,
-            "amplifier": AMPLIFIER_RESULT_PATH,
-        }[stage_name]
+        return None
+
+    @staticmethod
+    def _registered_stage_source(stage_name: str | None, manifest: Any) -> str | None:
+        if stage_name is None:
+            return None
+        return RunHistoryService._stage_source_result(stage_name, manifest)
+
+    def _matches_stage_task_result(
+        self,
+        row: Any,
+        stage_name: str,
+        measurement_id: str,
+        registered_source: str | None,
+    ) -> bool:
+        """判断当前结果是否就是该 ``stage_task_id`` 的正式结果（而非同 run_id 旧/旁支结果）。"""
+        run_id = row.run_id
+        if row.source != RESULT_SOURCE_STAGE:
+            # 旧运行目录文档（含经引用指针解析到正式正文的情形）：仅当它的运行内来源
+            # 正是 manifest 该阶段登记的正式结果路径时才属于该阶段任务。
+            return (
+                registered_source is not None
+                and row.source_result == registered_source
+            )
+
+        run_repo = self._run_repository()
+        pointer_mid = (
+            self._read_pointer_measurement_id(run_repo, run_id, registered_source)
+            if run_repo is not None and registered_source is not None
+            else None
+        )
+        if pointer_mid is not None:
+            # manifest 来源指针已明确绑定 measurement_id：只有身份精确相等的结果才是
+            # 该阶段正式结果，其它阶段目录文件不借用本阶段任务的 manifest 报告。
+            return pointer_mid == measurement_id
+        # 尚无已绑定身份的 manifest 来源指针：按 S4.1 冻结确定性身份格式核对
+        # ``<stage>_<32位小写 hex>``（公式本身由 S4.1 builder 唯一拥有，此处只识别形态）。
+        pattern = _DETERMINISTIC_STAGE_MID_PATTERN.get(stage_name)
+        return pattern is not None and pattern.fullmatch(measurement_id) is not None
+
+    @staticmethod
+    def _read_pointer_measurement_id(
+        run_repo: Any, run_id: str, relative_path: str
+    ) -> str | None:
+        try:
+            try:
+                document = run_repo.read_run_json(run_id, relative_path, verify=False)
+            except TypeError:
+                document = run_repo.read_run_json(run_id, relative_path)
+        except (OSError, ValueError, RunRepositoryError):
+            return None
+        if isinstance(document, dict):
+            value = document.get("measurement_id")
+            if isinstance(value, str) and value:
+                return value
+        return None
 
     def _run_repository(self) -> Any | None:
         """从已注入只读端口取得 ``RunRepositoryPort`` 兼容对象（不导入基础设施）。"""
@@ -474,14 +601,24 @@ class RunHistoryService:
                 return candidate
         return None
 
-    def _has_resume_store_file(self, run_id: str) -> bool:
+    def _resume_store_file_exists(self, run_id: str) -> bool | None:
+        """返回 ``resume_store_path`` 是否已存在；无法解析布局时返回 ``None``（不建库）。"""
         run_repo = self._run_repository()
         if run_repo is None:
-            return False
+            return None
         try:
-            return bool(run_repo.layout(run_id).resume_store_path.is_file())
-        except (OSError, ValueError, RunRepositoryError):
-            return False
+            path = run_repo.layout(run_id).resume_store_path
+        except (OSError, ValueError, RunRepositoryError, AttributeError):
+            return None
+        if not isinstance(path, (str, Path)) and not hasattr(path, "is_file"):
+            return None
+        try:
+            return bool(path.is_file() if hasattr(path, "is_file") else os.path.isfile(path))
+        except OSError:
+            return None
+
+    def _has_resume_store_file(self, run_id: str) -> bool:
+        return self._resume_store_file_exists(run_id) is True
 
     def _report_discovery_port(self) -> Any | None:
         """取得报告归属专用只读发现端口（不改动公开构造签名，也不暴露写管理入口）。"""
@@ -503,15 +640,29 @@ class RunHistoryService:
         measurement_type: Any,
         measurement_id: str | None,
     ) -> tuple[str, Any | None]:
-        """经 S1.1 只读发现端口核对规范 ``stage_task_id`` 行归属。
+        """经 S1.1 只读发现/摘要端口核对规范 ``stage_task_id`` 行归属。
 
         返回 ``("task", summary)`` / ``("not_task", None)`` / ``("unresolved", None)``。
-        仅调用发现端口的只读方法，不新增 SQL、不打开 SQLite 连接、不取会话锁。
+        仅调用只读发现端口的 ``load_task`` / ``read_summary`` 只读方法，不执行 SQL、
+        不直接打开 SQLite 连接、不取会话锁、不重整尝试。
+
+        已确认无 ``resume.sqlite3`` 的旧运行直接判 ``not_task``；有库时按规范
+        ``stage_task_id={run_id}:{stage}`` 查行并核对行内 ``run_id``/``stage``/
+        ``measurement_type``。返回 ``task`` 后由调用方继续核对确定性
+        ``measurement_id``（``<stage>_<32位小写 hex>`` 形态或 manifest 正式来源指针
+        ``measurement_id`` 精确绑定），确保同容器内的旧身份结果不会冒充新阶段任务
+        正式结果，而新阶段任务身份也不会回退到旧 sidecar。
         """
         canonical_sid = f"{run_id}:{stage_name}"
         try:
             parse_stage_task_id(canonical_sid)
         except (ValueError, TypeError):
+            return "not_task", None
+
+        # 明确确认运行目录无 resume.sqlite3 时直接按旧运行兼容处理：不打开数据库、
+        # 不创建库文件、也不把无库旧结果伪装成新阶段任务 PENDING/归属查询。
+        db_exists = self._resume_store_file_exists(run_id)
+        if db_exists is False:
             return "not_task", None
 
         discovery = self._report_discovery_port()
@@ -533,15 +684,23 @@ class RunHistoryService:
                         else ("not_task", None)
                     )
             except ResumeStoreError as error:
-                reason_code = getattr(error, "reason_code", None) or ""
+                reason_code = getattr(error, "reason_code", None)
                 if reason_code in (
                     "stage_task_not_found",
                     "task_not_found",
                     "not_found",
-                    "stage_task_retired",
-                    "stage_task_deleted",
-                ) or not self._has_resume_store_file(run_id):
+                    "store_not_found",
+                ):
                     return "not_task", None
+                if reason_code is None and not self._has_resume_store_file(run_id):
+                    # 仅确认库文件不存在且端口未给出结构化 reason_code 时视为无行；
+                    # 有库但读取失败（含无 reason_code 的读异常）绝不降级为旧历史。
+                    return "not_task", None
+                return "unresolved", None
+            except (ValueError, TypeError) as error:
+                # 端口解析 stage_task_id 失败或返回的只读 DTO 契约不符，属于无法确认归属，
+                # 不能静默当作无任务行。
+                logger.warning("只读发现端口归属核对参数/契约异常 sid=%s: %s", canonical_sid, error)
                 return "unresolved", None
             if summary is None:
                 return "not_task", None
@@ -585,19 +744,37 @@ class RunHistoryService:
         return None
 
     def _report_from_manifest_record(
-        self, run_repo: Any, run_id: str, record: Any, result_id: str
+        self,
+        run_repo: Any,
+        run_id: str,
+        record: Any,
+        result_id: str,
+        *,
+        new_stage_task: bool = True,
     ) -> ResultReportLocation:
-        """把 manifest ``ArtifactRecord`` 映射为报告状态；completed 走 S4.2 ``verify_artifact``。"""
+        """把 manifest ``ArtifactRecord`` 映射为报告状态；completed 走 S4.2 ``verify_artifact``。
+
+        ``new_stage_task=True`` 仅用于已确认归属新阶段任务的正式结果：新阶段任务
+        不继承历史 ``not_applicable``，若 manifest 异常残留该记录返回 ``UNAVAILABLE``。
+        """
         if record is None:
             return ResultReportLocation(
                 result_id,
                 ResultReportState.PENDING,
                 reason="测试报告尚未生成（尚无产物记录），待生成后可打开",
             )
-        return self._map_manifest_record(run_repo, run_id, record, result_id)
+        return self._map_manifest_record(
+            run_repo, run_id, record, result_id, new_stage_task=new_stage_task
+        )
 
     def _map_manifest_record(
-        self, run_repo: Any, run_id: str, record: Any, result_id: str
+        self,
+        run_repo: Any,
+        run_id: str,
+        record: Any,
+        result_id: str,
+        *,
+        new_stage_task: bool = False,
     ) -> ResultReportLocation:
         status = record.status
         if status is ArtifactStatus.PENDING:
@@ -614,10 +791,23 @@ class RunHistoryService:
                 reason=f"测试报告生成失败：{detail}；请显式重试或修复",
             )
         if status is ArtifactStatus.NOT_APPLICABLE:
+            if new_stage_task:
+                # 新阶段任务冻结契约不允许继承旧历史 NOT_APPLICABLE；同时保持
+                # manifest 记录原样不改写、不回退 stage-dir sidecar、不误报 PENDING/AVAILABLE。
+                return ResultReportLocation(
+                    result_id,
+                    ResultReportState.UNAVAILABLE,
+                    reason=(
+                        "新阶段任务的报告产物记录异常为历史不适用（not_applicable），"
+                        "新阶段任务不继承历史不适用状态；请核对产物登记并显式修复"
+                    ),
+                )
+            # 旧历史路径：manifest 存有历史 not_applicable 记录时如实返回 NOT_APPLICABLE，
+            # 绝不改写 manifest 中的历史 not_applicable 记录本身。
             return ResultReportLocation(
                 result_id,
                 ResultReportState.NOT_APPLICABLE,
-                reason="该运行的测试报告记录为不适用",
+                reason="该运行的测试报告记录为历史不适用（not_applicable，不改判）",
             )
         if status is not ArtifactStatus.COMPLETED:
             return ResultReportLocation(

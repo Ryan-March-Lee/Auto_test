@@ -96,5 +96,107 @@ class StageResultFileSelectionTests(unittest.TestCase):
             )
 
 
+class S43StageFileSelectionCompatibilityTests(unittest.TestCase):
+    """S4.3：加载数据/阶段结果加载只消费 completed 正式结果，旧部分与暂存文件不进入。"""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.paths = PathService(Path(temporary.name))
+        self.repository = FileStageResultRepository(paths=self.paths)
+        self.query = self._adapter()
+
+    def _adapter(self):
+        return ResultQueryAdapter(
+            self.paths, run_history=None, stage_results=self.repository
+        )
+
+    def _write_stage_doc(self, name: str, payload: dict) -> Path:
+        target_dir = self.paths.cable_loss_results_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        path = target_dir / name
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    def test_partial_staging_and_non_completed_documents_rejected_without_fallback(self):
+        from application.dto import MeasurementStatus
+        from application.inputs.explicit_stage_input import load_selected_stage_result
+        from presentation.qt.stage_result_loading import load_selected_result
+
+        good = CableLossMeasurementResult(
+            run_id=RUN_ID,
+            measurement_id=generate_measurement_id(),
+            points=(CableLossRow(frequency_ghz="3.5", cable_losses={"cable1": 1.0}),),
+        )
+        ref = self.repository.save(MeasurementStage.CABLE_LOSS, good)
+        base_doc = good.to_dict()
+
+        # 1) cancelled 正文放在合规 <measurement_id>.json 名下：load / load_stage_result / 显式选择全拒。
+        cancelled_id = generate_measurement_id()
+        cancelled_doc = dict(
+            base_doc,
+            measurement_id=cancelled_id,
+            status="cancelled",
+            termination={"intent": "stop", "reason": "stop"},
+        )
+        cancelled_path = self._write_stage_doc(
+            f"{cancelled_id}.json", cancelled_doc
+        )
+        partial_named_path = self._write_stage_doc(
+            f"{good.measurement_id}_partial.json", base_doc
+        )
+        staging_path = (
+            self.paths.cable_loss_results_dir
+            / ".resume_staging"
+            / f"{good.measurement_id}.op1.tmp.json"
+        )
+        staging_path.parent.mkdir(parents=True, exist_ok=True)
+        staging_path.write_text(json.dumps(base_doc), encoding="utf-8")
+
+        for bad_path in (cancelled_path, partial_named_path, staging_path):
+            with self.assertRaises(ValueError):
+                self.query.load_stage_result(
+                    MeasurementStage.CABLE_LOSS, str(bad_path)
+                )
+            with self.assertRaises(ValueError):
+                load_selected_stage_result(
+                    self.repository, "cable_loss", bad_path, label="线损"
+                )
+            logs: list[str] = []
+            self.assertIsNone(
+                load_selected_result(
+                    str(bad_path),
+                    results=self.query,
+                    stage="cable_loss",
+                    label="线损",
+                    log=logs.append,
+                )
+            )
+            self.assertTrue(logs, "拒绝旧部分/暂存文件必须给用户可见日志原因")
+
+        # 2) 正常 completed 文件仍原样加载；文件里出现诱饵 CSV/报告也不会混入校准路径。
+        decoy_csv = ref.path.parent / f"{good.measurement_id}.csv"
+        decoy_csv.write_text("a,b\n1,2\n", encoding="utf-8")
+        loaded = self.query.load_stage_result(
+            MeasurementStage.CABLE_LOSS, str(ref.path)
+        )
+        self.assertIs(loaded.result.status, MeasurementStatus.COMPLETED)
+        self.assertEqual(loaded.sha256, ref.sha256)
+        self.assertEqual(loaded.result.measurement_id, good.measurement_id)
+
+        # 3) 选择时摘要被改后再次复核拒绝（不回退到最新 completed 文件）。
+        from application.dto.measurement_requests import StageResultDigest
+        from application.run_stages import StageInputUnavailable
+
+        with self.assertRaises(StageInputUnavailable):
+            load_selected_stage_result(
+                self.repository,
+                MeasurementStage.CABLE_LOSS,
+                ref.path,
+                digest=StageResultDigest(sha256="0" * 64, size_bytes=ref.size_bytes),
+                label="线损",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

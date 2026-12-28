@@ -899,5 +899,50 @@ class S42StageRepairAndApplicabilityDtoTests(unittest.TestCase):
         self.assertEqual([f.name for f in fields(ArtifactRepairFailure)], ["kind", "reason"])
 
 
+class S43HistoricalNotApplicableContractPreservationTests(unittest.TestCase):
+    """S4.3：历史 v1 无 artifacts 与 v2 历史 not_applicable 契约语义不变。"""
+
+    def test_v1_v2_not_applicable_round_trip_is_immutable_and_never_retried(self):
+        v1 = RunManifest(
+            run_id=RUN_ID,
+            created_at="2026-10-28T01:02:03Z",
+            schema_version=1,
+            stages={name: StageRecord(name=name) for name in DEFAULT_STAGE_NAMES},
+        )
+        v1_dict = v1.to_dict()
+        self.assertEqual(v1_dict["schema_version"], 1)
+        self.assertNotIn("artifacts", v1_dict)
+
+        na = ArtifactRecord(
+            kind=ArtifactKind.REPORT,
+            status=ArtifactStatus.NOT_APPLICABLE,
+            source_result=CABLE_LOSS_INPUT_PATH,
+            created_at="2026-10-28T01:02:03Z",
+        )
+        self.assertEqual(na.to_dict(), ArtifactRecord.from_dict(na.to_dict()).to_dict())
+        self.assertEqual(na.status.value, "not_applicable")
+        self.assertIsNone(na.path)
+        self.assertIsNone(na.sha256)
+        self.assertIsNone(na.size_bytes)
+        self.assertEqual(ArtifactStatus.NOT_APPLICABLE.value, "not_applicable")
+        # 终态不可经 with_artifact 改写为 pending/completed，也不能 retry 回 pending。
+        m_v2 = default_manifest(RUN_ID).with_artifact(na)
+        with self.assertRaises(ValueError):
+            m_v2.retry_artifact(
+                ArtifactKind.REPORT, source_result=CABLE_LOSS_INPUT_PATH
+            )
+        with self.assertRaises(ValueError):
+            m_v2.with_artifact(
+                ArtifactRecord(
+                    kind=ArtifactKind.REPORT,
+                    status=ArtifactStatus.COMPLETED,
+                    path="artifacts/cable_loss_report.html",
+                    source_result=CABLE_LOSS_INPUT_PATH,
+                    sha256="0" * 64,
+                    size_bytes=1,
+                )
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

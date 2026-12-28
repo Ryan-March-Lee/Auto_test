@@ -13,6 +13,7 @@
   ``MISSING``，不退回“该运行第一份报告”。
 """
 
+import json
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -51,6 +52,8 @@ from application.run_history_service import (
 from application.run_stages import RunStageRecorder
 from domain.run.models import (
     AMPLIFIER_RESULT_PATH,
+    CABLE_LOSS_INPUT_PATH,
+    DRIVER_MAPPING_INPUT_PATH,
     STAGE_AMPLIFIER,
     STAGE_CABLE_LOSS,
     STAGE_DRIVER_MAPPING,
@@ -1326,6 +1329,110 @@ class S43ReportLocatingIntegrationTests(unittest.TestCase):
                 self.assertEqual(decoy.read_bytes(), decoy_before)
                 self.assertEqual(runs.load_manifest(golden.RUN_ID), manifest_before)
 
+    def test_new_task_not_applicable_report_record_is_unavailable_never_inherited(self):
+        """S4.3 返修：新阶段任务不继承 manifest not_applicable（三阶段 + 同容器兄弟隔离）。"""
+        # 1) 单阶段三类新任务：即使 manifest 被异常写入 REPORT not_applicable，定位恒为
+        #    UNAVAILABLE（非 NOT_APPLICABLE/PENDING/AVAILABLE），且不调用 verify_artifact。
+        for stage in ("cable_loss", "driver_mapping", "amplifier"):
+            with self.subTest(stage=stage):
+                source_path = self._default_report_source(stage)
+                base, paths, repo, runs, layout, store, golden = self._new_container(
+                    f"na_single_{stage}"
+                )
+                sid = self._seed_task(base, store, stage, golden)
+                mid = self._publish(store, repo, runs, stage, sid, golden)
+                runs.mutate_manifest(
+                    golden.RUN_ID,
+                    lambda m, sp=source_path: m.with_artifact(
+                        ArtifactRecord(
+                            kind=ArtifactKind.REPORT,
+                            status=ArtifactStatus.NOT_APPLICABLE,
+                            source_result=sp,
+                            created_at=CREATED_AT.isoformat(),
+                        )
+                    ),
+                    operation="test-force-na-on-new-task",
+                )
+                # 即使磁盘上碰巧存在同名 manifest 报告与 stage-dir sidecar，也绝不打开。
+                manifest_decoy_report = layout.run_directory / "artifacts" / f"{stage}_report.html"
+                manifest_decoy_report.parent.mkdir(parents=True, exist_ok=True)
+                manifest_decoy_report.write_text("<html>unexpected-file</html>", encoding="utf-8")
+                decoy = base / "test_results" / stage / f"{mid}_report.html"
+                decoy.parent.mkdir(parents=True, exist_ok=True)
+                decoy.write_text("<html>stale-sidecar-must-not-open</html>", encoding="utf-8")
+
+                _ro_store, discovery = self._read_only_discovery(layout)
+                service = self._make_service(paths, repo, runs, discovery=discovery)
+                manifest_before = runs.load_manifest(golden.RUN_ID)
+                manifest_bytes_before = layout.manifest_path.read_bytes()
+                db_before = layout.resume_store_path.read_bytes()
+                decoy_before = decoy.read_bytes()
+
+                with (
+                    patch.object(
+                        RunRepository,
+                        "verify_artifact",
+                        side_effect=AssertionError("not_applicable 记录不得走 completed 校验"),
+                    ),
+                    patch.object(ResultArchivalService, "archive", side_effect=AssertionError("不得触发生成")),
+                    patch.object(ResultArchivalService, "repair_artifacts", side_effect=AssertionError("不得触发修复")),
+                ):
+                    loc = service.report_for_result(f"stage::{stage}::{mid}")
+
+                self.assertIs(loc.state, ResultReportState.UNAVAILABLE, loc.reason)
+                self.assertIsNone(loc.location)
+                self.assertNotEqual(loc.state, ResultReportState.NOT_APPLICABLE)
+                self.assertNotEqual(loc.state, ResultReportState.PENDING)
+                self.assertIn("新阶段任务", loc.reason)
+                self.assertIn("不继承", loc.reason)
+                self.assertIn("not_applicable", loc.reason)
+                self.assertEqual(runs.load_manifest(golden.RUN_ID), manifest_before)
+                self.assertEqual(layout.manifest_path.read_bytes(), manifest_bytes_before)
+                self.assertEqual(layout.resume_store_path.read_bytes(), db_before)
+                self.assertEqual(decoy.read_bytes(), decoy_before)
+
+        # 2) 同一运行容器同时有 3 个新阶段任务：只有一个阶段的 REPORT 被登记 not_applicable，
+        #    该阶段定位 UNAVAILABLE，其余两个阶段 AVAILABLE 与状态完全不受影响。
+        base, paths, repo, runs, layout, store, golden = self._new_container("na_sibling")
+        for stage in ("cable_loss", "driver_mapping", "amplifier"):
+            sid = self._seed_task(base, store, stage, golden)
+            self._publish(store, repo, runs, stage, sid, golden)
+            if stage != "driver_mapping":
+                self._archive_stage(runs, golden.RUN_ID, stage)
+
+        driver_source = self._default_report_source("driver_mapping")
+        runs.mutate_manifest(
+            golden.RUN_ID,
+            lambda m: m.with_artifact(
+                ArtifactRecord(
+                    kind=ArtifactKind.REPORT,
+                    status=ArtifactStatus.NOT_APPLICABLE,
+                    source_result=driver_source,
+                    created_at=CREATED_AT.isoformat(),
+                )
+            ),
+            operation="test-force-na-driver-only",
+        )
+        manifest_before = runs.load_manifest(golden.RUN_ID)
+        _ro_store, discovery = self._read_only_discovery(layout)
+        service = self._make_service(paths, repo, runs, discovery=discovery)
+
+        loc_c = service.report_for_result(
+            f"stage::cable_loss::{golden.GOLDEN_CASES['cable_loss']['measurement_id']}"
+        )
+        loc_d = service.report_for_result(
+            f"stage::driver_mapping::{golden.GOLDEN_CASES['driver_mapping']['measurement_id']}"
+        )
+        loc_a = service.report_for_result(
+            f"stage::amplifier::{golden.GOLDEN_CASES['amplifier']['measurement_id']}"
+        )
+        self.assertIs(loc_c.state, ResultReportState.AVAILABLE, loc_c.reason)
+        self.assertIs(loc_a.state, ResultReportState.AVAILABLE, loc_a.reason)
+        self.assertIs(loc_d.state, ResultReportState.UNAVAILABLE, loc_d.reason)
+        self.assertIsNone(loc_d.location)
+        self.assertIn("新阶段任务", loc_d.reason)
+        self.assertEqual(runs.load_manifest(golden.RUN_ID), manifest_before)
+
     def test_same_container_multiple_stage_tasks_report_states_independent(self):
         base, paths, repo, runs, layout, store, golden = self._new_container("multi")
         for stage in ("cable_loss", "driver_mapping", "amplifier"):
@@ -1547,6 +1654,518 @@ class S43ReportLocatingIntegrationTests(unittest.TestCase):
         self.assertEqual(layout.manifest_path.read_bytes(), manifest_bytes_before)
         self.assertEqual(csv_d.read_bytes(), csv_d_bytes)
         self.assertEqual(rep_d.read_bytes(), rep_d_bytes)
+
+    # -- S4.3 完整矩阵、端口调用记录与确定性身份边界 --------------------------
+
+    def _default_report_source(self, stage: str) -> str:
+        return {
+            "cable_loss": CABLE_LOSS_INPUT_PATH,
+            "driver_mapping": DRIVER_MAPPING_INPUT_PATH,
+            "amplifier": AMPLIFIER_RESULT_PATH,
+        }[stage]
+
+    def test_all_three_stages_six_states_spy_verify_artifact_and_read_only_port_calls(self):
+        for stage in ("cable_loss", "driver_mapping", "amplifier"):
+            source_path = self._default_report_source(stage)
+            for mode in (
+                "completed_ok",
+                "pending",
+                "no_record",
+                "failed",
+                "completed_missing",
+                "completed_tamper",
+                "completed_read_error",
+                "not_applicable_record",
+            ):
+                with self.subTest(stage=stage, mode=mode):
+                    base, paths, repo, runs, layout, store, golden = self._new_container(
+                        f"m2_{stage}_{mode}"
+                    )
+                    sid = self._seed_task(base, store, stage, golden)
+                    self._publish(store, repo, runs, stage, sid, golden)
+
+                    if mode == "pending":
+                        runs.mutate_manifest(
+                            golden.RUN_ID,
+                            lambda m, sp=source_path: m.with_artifact(
+                                ArtifactRecord(
+                                    kind=ArtifactKind.REPORT,
+                                    status=ArtifactStatus.PENDING,
+                                    source_result=sp,
+                                )
+                            ),
+                            operation="test-seed-pending-report-s43",
+                        )
+                    elif mode == "not_applicable_record":
+                        runs.mutate_manifest(
+                            golden.RUN_ID,
+                            lambda m, sp=source_path: m.with_artifact(
+                                ArtifactRecord(
+                                    kind=ArtifactKind.REPORT,
+                                    status=ArtifactStatus.NOT_APPLICABLE,
+                                    source_result=sp,
+                                    created_at=CREATED_AT.isoformat(),
+                                )
+                            ),
+                            operation="test-seed-na-report-on-new-task-s43",
+                        )
+                    elif mode != "no_record":
+                        self._archive_stage(
+                            runs,
+                            golden.RUN_ID,
+                            stage,
+                            failing_report=(mode == "failed"),
+                        )
+                    # not_applicable_record 模式不走归档，上面直接首次登记 not_applicable 记录。
+
+                    rec = runs.load_manifest(golden.RUN_ID).find_artifact(
+                        ArtifactKind.REPORT, source_result=source_path
+                    )
+                    if mode in ("completed_missing", "completed_tamper"):
+                        target = layout.run_directory / rec.path
+                        if mode == "completed_missing":
+                            target.unlink()
+                        else:
+                            target.write_bytes(target.read_bytes() + b"tampered-body")
+
+                    mid = golden.GOLDEN_CASES[stage]["measurement_id"]
+                    decoy = base / "test_results" / stage / f"{mid}_report.html"
+                    decoy.parent.mkdir(parents=True, exist_ok=True)
+                    decoy.write_text("<html>decoy-sidecar</html>", encoding="utf-8")
+                    decoy_before = decoy.read_bytes()
+
+                    _ro_store, real_discovery = self._read_only_discovery(layout)
+                    port_calls: list[tuple[str, str]] = []
+                    real_load_task = real_discovery.load_task
+
+                    class _RecordingDiscovery:
+                        # 只暴露 S1.1 ResumeDiscoveryPort.load_task，写方法即使存在也直接抛错。
+                        def load_task(self, stage_task_id):
+                            port_calls.append(("load_task", stage_task_id))
+                            return real_load_task(stage_task_id)
+
+                    service = self._make_service(
+                        paths, repo, runs, discovery=_RecordingDiscovery()
+                    )
+
+                    verify_calls: list[tuple[str, str, str]] = []
+                    real_verify = RunRepository.verify_artifact
+
+                    def spy_verify(self_r, run_id, record):
+                        verify_calls.append(
+                            (run_id, record.kind.value, record.source_result)
+                        )
+                        if mode == "completed_read_error":
+                            raise OSError("模拟磁盘读取异常 S43")
+                        return real_verify(self_r, run_id, record)
+
+                    db_bytes_before = layout.resume_store_path.read_bytes()
+                    wal_path = layout.resume_store_path.parent / (
+                        layout.resume_store_path.name + "-wal"
+                    )
+                    wal_before = wal_path.read_bytes() if wal_path.exists() else None
+                    manifest_before = runs.load_manifest(golden.RUN_ID)
+                    manifest_bytes_before = layout.manifest_path.read_bytes()
+
+                    forbidden = AssertionError(
+                        "报告定位不得触发写库/归档/生成/会话锁/删除/仪器调用"
+                    )
+                    with (
+                        patch.object(RunRepository, "verify_artifact", new=spy_verify),
+                        patch.object(RunRepository, "mutate_manifest", side_effect=forbidden),
+                        patch.object(RunRepository, "update_manifest", side_effect=forbidden),
+                        patch.object(RunRepository, "publish_artifact", side_effect=forbidden),
+                        patch.object(RunRepository, "hold_session_guard", side_effect=forbidden),
+                        patch.object(RunRepository, "hold_storage_lock", side_effect=forbidden),
+                        patch.object(ResultArchivalService, "archive", side_effect=forbidden),
+                        patch.object(ResultArchivalService, "repair_artifacts", side_effect=forbidden),
+                        patch("app.gui_runtime.connect_instruments", side_effect=forbidden),
+                    ):
+                        loc = service.report_for_result(f"stage::{stage}::{mid}")
+
+                    self.assertEqual(port_calls, [("load_task", sid)], port_calls)
+                    if mode == "completed_ok":
+                        self.assertIs(loc.state, ResultReportState.AVAILABLE, loc.reason)
+                        expected_report = layout.run_directory / "artifacts" / f"{stage}_report.html"
+                        self.assertEqual(
+                            Path(loc.location).resolve(), expected_report.resolve()
+                        )
+                        self.assertNotEqual(Path(loc.location).resolve(), decoy.resolve())
+                        self.assertEqual(
+                            verify_calls, [(golden.RUN_ID, "report", source_path)]
+                        )
+                    else:
+                        self.assertIsNone(loc.location)
+                        self.assertEqual(
+                            verify_calls,
+                            [] if mode in ("pending", "no_record", "failed", "not_applicable_record")
+                            else [(golden.RUN_ID, "report", source_path)],
+                            (stage, mode, verify_calls),
+                        )
+                        if mode in ("pending", "no_record"):
+                            self.assertIs(loc.state, ResultReportState.PENDING, loc.reason)
+                            self.assertIn("生成", loc.reason)
+                        elif mode == "failed":
+                            self.assertIs(loc.state, ResultReportState.UNAVAILABLE, loc.reason)
+                            self.assertIn("report 端口故障 XYZ", loc.reason)
+                        elif mode == "not_applicable_record":
+                            self.assertIs(loc.state, ResultReportState.UNAVAILABLE, loc.reason)
+                            self.assertIn("新阶段任务", loc.reason)
+                            self.assertIn("不继承", loc.reason)
+                            self.assertIsNone(loc.location)
+                            na_rec = runs.load_manifest(golden.RUN_ID).find_artifact(
+                                ArtifactKind.REPORT, source_result=source_path
+                            )
+                            self.assertIs(na_rec.status, ArtifactStatus.NOT_APPLICABLE)
+                        elif mode == "completed_missing":
+                            self.assertIs(loc.state, ResultReportState.MISSING, loc.reason)
+                            self.assertIn("缺失", loc.reason)
+                        elif mode == "completed_tamper":
+                            self.assertIs(loc.state, ResultReportState.UNAVAILABLE, loc.reason)
+                            self.assertIn("修复", loc.reason)
+                        elif mode == "completed_read_error":
+                            self.assertIs(loc.state, ResultReportState.UNAVAILABLE, loc.reason)
+                            self.assertIn("修复", loc.reason)
+                            self.assertIn("模拟磁盘读取异常 S43", loc.reason)
+
+                    self.assertNotEqual(loc.state, ResultReportState.NOT_APPLICABLE)
+                    self.assertEqual(decoy.read_bytes(), decoy_before)
+                    self.assertEqual(layout.manifest_path.read_bytes(), manifest_bytes_before)
+                    self.assertEqual(runs.load_manifest(golden.RUN_ID), manifest_before)
+                    self.assertEqual(layout.resume_store_path.read_bytes(), db_bytes_before)
+                    if wal_before is not None:
+                        self.assertEqual(wal_path.read_bytes(), wal_before)
+                    # 阶段目录不产生新报告/CSV；本次报告定位未写任何新文件。
+                    self.assertEqual(
+                        list((base / "test_results").rglob("*.csv")), []
+                    )
+                    self.assertEqual(
+                        [
+                            p for p in (base / "test_results").rglob("*_report.html")
+                            if p != decoy
+                        ],
+                        [],
+                    )
+
+    def test_summary_only_discovery_port_and_call_record_no_direct_sql(self):
+        from application.dto.resume import ResumeTaskSummary
+        from application.resume.management_service import ResumeDiscoveryService
+
+        base, paths, repo, runs, layout, store, golden = self._new_container("summary_port")
+        sid = self._seed_task(base, store, "cable_loss", golden)
+        mid = self._publish(store, repo, runs, "cable_loss", sid, golden)
+        self._archive_stage(runs, golden.RUN_ID, "cable_loss")
+        _ro_store, real_discovery = self._read_only_discovery(layout)
+        self.assertIsInstance(real_discovery, ResumeDiscoveryService)
+
+        class _SummaryOnlyPort:
+            def __init__(self):
+                self.summary_calls = []
+
+            def read_summary(self, stage_task_id):
+                self.summary_calls.append(stage_task_id)
+                result = real_discovery.read_summary(stage_task_id)
+                if not isinstance(result, ResumeTaskSummary):
+                    raise AssertionError("read_summary 必须返回 ResumeTaskSummary DTO")
+                return result
+
+        summary_port = _SummaryOnlyPort()
+        service = self._make_service(paths, repo, runs, discovery=summary_port)
+
+        # 用真实连接的 SQLite trace 回调记录全部 SQL，证明归属查询只执行只读语句。
+        import sqlite3 as _sqlite3
+
+        traced_sql: list[str] = []
+        real_connect = _sqlite3.connect
+
+        def strict_ro_connect(*args, **kwargs):
+            target = str(args[0]) if args else ""
+            if not (kwargs.get("uri") and "mode=ro" in target):
+                raise AssertionError(f"不得打开非 mode=ro 连接: {target} {kwargs}")
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(traced_sql.append)
+            return conn
+
+        with patch("sqlite3.connect", side_effect=strict_ro_connect):
+            loc = service.report_for_result(f"stage::cable_loss::{mid}")
+        self.assertIs(loc.state, ResultReportState.AVAILABLE, loc.reason)
+        self.assertEqual(summary_port.summary_calls, [sid])
+        self.assertTrue(traced_sql, "应确有经只读连接执行的 SQL 被记录")
+        for statement in traced_sql:
+            head = statement.lstrip().split(None, 1)[0].upper()
+            self.assertNotIn(
+                head,
+                ("INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "REPLACE", "ATTACH"),
+                f"只读归属查询不得执行写 SQL: {statement}",
+            )
+
+    def test_multi_stage_manifest_states_are_independent_per_stage_and_source_result(self):
+        base, paths, repo, runs, layout, store, golden = self._new_container("s43_indep")
+        for stage in ("cable_loss", "driver_mapping", "amplifier"):
+            sid = self._seed_task(base, store, stage, golden)
+            self._publish(store, repo, runs, stage, sid, golden)
+
+        # cable_loss completed，driver_mapping no_record，amplifier failed。
+        self._archive_stage(runs, golden.RUN_ID, "cable_loss")
+        self._archive_stage(runs, golden.RUN_ID, "amplifier", failing_report=True)
+
+        # 给 driver_mapping 放置同目录旧 sidecar 诱饵：无 record 也不得回退 sidecar。
+        mid_d = golden.GOLDEN_CASES["driver_mapping"]["measurement_id"]
+        decoy_d = layout.run_directory.parent.parent / "test_results" / "driver_mapping" / f"{mid_d}_report.html"
+        decoy_d.parent.mkdir(parents=True, exist_ok=True)
+        decoy_d.write_text("<html>decoy driver sidecar</html>", encoding="utf-8")
+
+        _ro, discovery = self._read_only_discovery(layout)
+        service = self._make_service(paths, repo, runs, discovery=discovery)
+        manifest_before = runs.load_manifest(golden.RUN_ID)
+
+        def _rid(stage):
+            return f"stage::{stage}::{golden.GOLDEN_CASES[stage]['measurement_id']}"
+
+        loc_c1 = service.report_for_result(_rid("cable_loss"))
+        loc_d1 = service.report_for_result(_rid("driver_mapping"))
+        loc_a1 = service.report_for_result(_rid("amplifier"))
+        self.assertIs(loc_c1.state, ResultReportState.AVAILABLE, loc_c1.reason)
+        self.assertIs(loc_d1.state, ResultReportState.PENDING, loc_d1.reason)
+        self.assertIs(loc_a1.state, ResultReportState.UNAVAILABLE, loc_a1.reason)
+        self.assertIn("report 端口故障 XYZ", loc_a1.reason)
+        self.assertIsNone(loc_d1.location)
+        self.assertIsNone(loc_a1.location)
+
+        # 仅为 driver_mapping 补 pending 记录后，cable_loss 与 amplifier 状态/记录不变。
+        runs.mutate_manifest(
+            golden.RUN_ID,
+            lambda m: m.with_artifact(
+                ArtifactRecord(
+                    kind=ArtifactKind.REPORT,
+                    status=ArtifactStatus.PENDING,
+                    source_result=DRIVER_MAPPING_INPUT_PATH,
+                )
+            ),
+            operation="test-seed-driver-pending",
+        )
+        loc_c2 = service.report_for_result(_rid("cable_loss"))
+        loc_d2 = service.report_for_result(_rid("driver_mapping"))
+        loc_a2 = service.report_for_result(_rid("amplifier"))
+        self.assertIs(loc_c2.state, ResultReportState.AVAILABLE)
+        self.assertEqual(loc_c2.location, loc_c1.location)
+        self.assertIs(loc_d2.state, ResultReportState.PENDING)
+        self.assertIs(loc_a2.state, ResultReportState.UNAVAILABLE)
+        self.assertIn("report 端口故障 XYZ", loc_a2.reason)
+
+        manifest_after = runs.load_manifest(golden.RUN_ID)
+        for stage in ("cable_loss", "driver_mapping", "amplifier"):
+            source = self._default_report_source(stage)
+            before_rec = manifest_before.find_artifact(ArtifactKind.REPORT, source_result=source)
+            after_rec = manifest_after.find_artifact(ArtifactKind.REPORT, source_result=source)
+            if stage == "driver_mapping":
+                self.assertIsNotNone(after_rec)
+                self.assertIs(after_rec.status, ArtifactStatus.PENDING)
+            else:
+                self.assertEqual(before_rec, after_rec)
+
+    def test_read_errors_with_missing_or_corrupt_codes_never_fall_back_to_not_task(self):
+        from application.ports.resume_store import ResumeStoreError
+
+        base, paths, repo, runs, layout, store, golden = self._new_container("s43_err")
+        sid = self._seed_task(base, store, "cable_loss", golden)
+        mid = self._publish(store, repo, runs, "cable_loss", sid, golden)
+        rid = f"stage::cable_loss::{mid}"
+
+        for reason_code in ("store_read_error", "schema_version_unsupported", None):
+            class _FailDiscovery:
+                def load_task(self, stage_task_id):
+                    raise ResumeStoreError(
+                        "模拟读库故障", reason_code=reason_code
+                    )
+
+            service = self._make_service(paths, repo, runs, discovery=_FailDiscovery())
+            loc = service.report_for_result(rid)
+            self.assertIs(loc.state, ResultReportState.UNAVAILABLE, (reason_code, loc))
+            self.assertIsNone(loc.location)
+            self.assertIn("归属", loc.reason)
+
+        # 明确 stage_task_not_found（库存在但无该 stage 行）才判 not_task -> 旧历史 NOT_APPLICABLE。
+        class _MissingRowDiscovery:
+            def load_task(self, stage_task_id):
+                raise ResumeStoreError("行不存在", reason_code="stage_task_not_found")
+
+        service = self._make_service(
+            paths, repo, runs, discovery=_MissingRowDiscovery()
+        )
+        self.assertIs(
+            service.report_for_result(rid).state, ResultReportState.NOT_APPLICABLE
+        )
+
+    def test_same_container_old_results_and_partials_never_hijack_new_task_reports(self):
+        base, paths, repo, runs, layout, store, golden = self._new_container("s43_old_vs_new")
+        sid = self._seed_task(base, store, "cable_loss", golden)
+        new_mid = self._publish(store, repo, runs, "cable_loss", sid, golden)
+        self._archive_stage(runs, golden.RUN_ID, "cable_loss")
+
+        # 同容器运行目录另存一份旧身份完整线损文档与一份 cancelled 部分文档（登记在 outputs）。
+        legacy_rel = "results/legacy_cable_loss_full.json"
+        legacy_doc = {
+            "run_id": golden.RUN_ID,
+            "measurement_type": "cable_loss",
+            "status": "completed",
+            "cable_losses": {"1.0": {"cable2": 2.0}},
+            "measurement_id": "20261001T010203Z_legacyc1",
+            "created_at": CREATED_AT.isoformat(),
+        }
+        runs.write_run_json(golden.RUN_ID, legacy_rel, legacy_doc)
+        runs.register_file(golden.RUN_ID, legacy_rel, stage="cable_loss")
+
+        partial_rel = "results/cable_loss_partial.json"
+        partial_doc = dict(
+            legacy_doc,
+            status="cancelled",
+            termination={"intent": "stop", "reason": "stop"},
+            measurement_id="20261001T010203Z_partialc",
+        )
+        runs.write_run_json(golden.RUN_ID, partial_rel, partial_doc)
+        runs.register_file(golden.RUN_ID, partial_rel, stage="cable_loss")
+
+        # 另在阶段目录放一份旧时间戳身份的 completed 正式结果（非当前新任务正式指针所指身份）。
+        legacy_stage_mid = "20261002T010203Z_oldstg01"
+        stage_dir = base / "test_results" / "cable_loss"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        (stage_dir / f"{legacy_stage_mid}.json").write_text(
+            json.dumps(legacy_doc), encoding="utf-8"
+        )
+        legacy_sidecar = stage_dir / f"{legacy_stage_mid}_report.html"
+        legacy_sidecar.write_text("<html>legacy stage sidecar</html>", encoding="utf-8")
+        new_task_report = layout.run_directory / "artifacts" / "cable_loss_report.html"
+
+        _ro, discovery = self._read_only_discovery(layout)
+        service = self._make_service(paths, repo, runs, discovery=discovery)
+        rows = {r.result_id: r for r in service.results.list_results()}
+        db_bytes_before = layout.resume_store_path.read_bytes()
+
+        # 新任务正式结果仍走 manifest AVAILABLE。
+        new_loc = service.report_for_result(f"stage::cable_loss::{new_mid}")
+        self.assertIs(new_loc.state, ResultReportState.AVAILABLE, new_loc.reason)
+        self.assertEqual(Path(new_loc.location).resolve(), new_task_report.resolve())
+
+        # 旧运行目录完整文档（非 manifest 正式来源路径）：旧非主功放保持 NOT_APPLICABLE，不借新任务报告。
+        legacy_rid = f"run::{golden.RUN_ID}::{legacy_rel}"
+        self.assertIn(legacy_rid, rows)
+        old_loc = service.report_for_result(legacy_rid)
+        self.assertIs(old_loc.state, ResultReportState.NOT_APPLICABLE, old_loc.reason)
+        self.assertIsNone(old_loc.location)
+
+        # 旧运行目录部分文档：不当作正式报告来源（非主功放 NOT_APPLICABLE 且无路径）。
+        part_rid = f"run::{golden.RUN_ID}::{partial_rel}"
+        part_loc = service.report_for_result(part_rid)
+        self.assertIsNone(part_loc.location)
+        self.assertNotEqual(part_loc.state, ResultReportState.AVAILABLE)
+
+        # 同容器内旧身份的遗留阶段目录主功放结果：走 sidecar 只读兼容，不拿新主功放任务的 manifest 报告。
+        base_a, paths_a, repo_a, runs_a, layout_a, store_a, golden_a = self._new_container("s43_amp_legacy")
+        sid_a = self._seed_task(base_a, store_a, "amplifier", golden_a)
+        amp_mid = self._publish(store_a, repo_a, runs_a, "amplifier", sid_a, golden_a)
+        self._archive_stage(runs_a, golden_a.RUN_ID, "amplifier")
+
+        amp_old_mid = "20261002T010203Z_oldamp01"
+        amp_dir = base_a / "test_results" / "amplifier"
+        amp_dir.mkdir(parents=True, exist_ok=True)
+        amp_doc = _amplifier_payload(run_id=golden_a.RUN_ID)
+        amp_doc["measurement_id"] = amp_old_mid
+        amp_doc["created_at"] = CREATED_AT.isoformat()
+        (amp_dir / f"{amp_old_mid}.json").write_text(json.dumps(amp_doc), encoding="utf-8")
+        amp_sidecar = amp_dir / f"{amp_old_mid}_report.html"
+        amp_sidecar.write_text("<html>old amp sidecar</html>", encoding="utf-8")
+
+        _ro_a, disc_a = self._read_only_discovery(layout_a)
+        service_a = self._make_service(paths_a, repo_a, runs_a, discovery=disc_a)
+        new_amp_loc = service_a.report_for_result(f"stage::amplifier::{amp_mid}")
+        old_amp_loc = service_a.report_for_result(f"stage::amplifier::{amp_old_mid}")
+        self.assertIs(new_amp_loc.state, ResultReportState.AVAILABLE)
+        self.assertEqual(
+            Path(new_amp_loc.location).resolve(),
+            (layout_a.run_directory / "artifacts" / "amplifier_report.html").resolve(),
+        )
+        self.assertIs(old_amp_loc.state, ResultReportState.AVAILABLE, old_amp_loc.reason)
+        self.assertEqual(Path(old_amp_loc.location).resolve(), amp_sidecar.resolve())
+        self.assertEqual(layout.resume_store_path.read_bytes(), db_bytes_before)
+
+    def test_history_session_end_to_end_with_real_service_opens_manifest_reports_for_all_three_types(self):
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QUrl
+        from PySide6.QtWidgets import QApplication
+        from PySide6.QtGui import QDesktopServices
+        from app.qt_composition import build_gui_data_service
+        from presentation.qt.quick.history_session import HistorySession
+        from tests.support.background_task_controls import pump_until
+        from tests.support.qt_cleanup import destroy_widgets, flush_deferred_deletes
+
+        app = QApplication.instance() or QApplication([])
+        del app
+
+        # 构建真实生产组合根（覆盖 app/qt_composition.py 自动注入只读发现端口的路径）。
+        base, paths, repo, runs, layout, store, golden = self._new_container("e2e_hist")
+        for stage in ("cable_loss", "driver_mapping", "amplifier"):
+            sid = self._seed_task(base, store, stage, golden)
+            self._publish(store, repo, runs, stage, sid, golden)
+            self._archive_stage(runs, golden.RUN_ID, stage)
+
+        facade = build_gui_data_service(
+            paths, config_path=paths.config_file, runs_root=runs.root
+        )
+        run_history = facade.run_history
+        exports = facade.export_requests
+        db_before = layout.resume_store_path.read_bytes()
+        manifest_before = layout.manifest_path.read_bytes()
+
+        for stage in ("cable_loss", "driver_mapping", "amplifier"):
+            with self.subTest(stage=stage):
+                rid = f"stage::{stage}::{golden.GOLDEN_CASES[stage]['measurement_id']}"
+                session = HistorySession(
+                    run_history.results,
+                    reports=run_history,
+                    exports=exports,
+                    parent=None,
+                    can_open=lambda: True,
+                    log=lambda _m: None,
+                )
+                self.addCleanup(destroy_widgets, session)
+                self.addCleanup(flush_deferred_deletes)
+                session.history.show(run_history.results.load(rid))
+                with patch.object(QDesktopServices, "openUrl", return_value=True) as open_url:
+                    session.refresh_report()
+                    self.assertTrue(pump_until(lambda: session.reportAvailable and not session.busy, timeout_ms=5000), (stage, session.reportHint))
+                    self.assertEqual(session.reportHint, "打开归档报告")
+                    session.openReport()
+                    self.assertTrue(pump_until(lambda: open_url.call_count == 1 and not session.busy, timeout_ms=5000))
+                    expected = layout.run_directory / "artifacts" / f"{stage}_report.html"
+                    self.assertEqual(open_url.call_args.args[0], QUrl.fromLocalFile(str(expected)))
+
+        # 将主功放 manifest 报告文件移走后，定位返回 MISSING，UI 不打开任何 URL 并提示缺失。
+        amp_report = layout.run_directory / "artifacts" / "amplifier_report.html"
+        moved = amp_report.with_name("amplifier_report.moved.html")
+        amp_report.rename(moved)
+        self.addCleanup(lambda: moved.rename(amp_report) if moved.exists() else None)
+        rid_amp = f"stage::amplifier::{golden.GOLDEN_CASES['amplifier']['measurement_id']}"
+        session = HistorySession(
+            run_history.results, reports=run_history, exports=exports,
+            parent=None, can_open=lambda: True, log=lambda _m: None,
+        )
+        self.addCleanup(destroy_widgets, session)
+        self.addCleanup(flush_deferred_deletes)
+        session.history.show(run_history.results.load(rid_amp))
+        with patch.object(QDesktopServices, "openUrl", return_value=True) as open_url:
+            session.openReport()
+            self.assertTrue(pump_until(lambda: session.feedback and not session.busy, timeout_ms=5000))
+            open_url.assert_not_called()
+            self.assertIn("缺失", session.reportHint)
+            self.assertIn("repair", session.reportHint)
+            self.assertEqual(session.feedback, session.reportHint)
+            self.assertFalse(session.reportAvailable)
+
+        self.assertEqual(layout.resume_store_path.read_bytes(), db_before)
+        self.assertEqual(layout.manifest_path.read_bytes(), manifest_before)
 
 
 class ProductionCompositionReportDiscoveryTests(unittest.TestCase):

@@ -23,6 +23,9 @@ from domain.run.models import (
     STAGE_AMPLIFIER,
     STAGE_CABLE_LOSS,
     STAGE_DRIVER_MAPPING,
+    ArtifactKind,
+    ArtifactRecord,
+    ArtifactStatus,
     default_manifest,
     utc_now_iso,
 )
@@ -326,6 +329,90 @@ class RunHistoryRepositoryTests(unittest.TestCase):
 
     def test_repository_satisfies_the_port_contract(self):
         self.assertIsInstance(self.history, RunHistoryRepository)
+
+
+class S43PartialAndNotApplicableHistoryBoundaryTests(unittest.TestCase):
+    """S4.3：部分结果在历史仓储可见但状态清晰，not_applicable 位置不可作为可打开文件。"""
+
+    def test_partial_output_listed_but_not_counted_as_completed_formal_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            runs = RunRepository(base / "runs")
+            layout, _ = runs.create_run(CONFIG, run_id=RUN_ID, now=CREATED_AT)
+            recorder = RunStageRecorder(runs, RUN_ID)
+            recorder.start(STAGE_CABLE_LOSS, now=CREATED_AT)
+            recorder.save_partial(
+                STAGE_CABLE_LOSS,
+                {
+                    "run_id": RUN_ID,
+                    "measurement_type": "cable_loss",
+                    "status": "cancelled",
+                    "termination": {"intent": "stop", "reason": "stop"},
+                    "cable_losses": {"1.0": {"cable2": 1.2}},
+                },
+                now=CREATED_AT,
+            )
+            recorder.cancel(STAGE_CABLE_LOSS, reason="用户停止", now=CREATED_AT)
+            history = FileRunHistoryRepository(runs=runs)
+
+            summaries = history.list_run_summaries()
+            self.assertEqual(len(summaries), 1)
+            self.assertEqual(summaries[0].result_count, 0)
+            entries = history.list_results(RUN_ID)
+            self.assertEqual(
+                [e.result_id for e in entries],
+                ["results/cable_loss_partial.json"],
+            )
+            partial_doc = history.load(RUN_ID, "results/cable_loss_partial.json")
+            self.assertEqual(partial_doc["status"], "cancelled")
+            # 无 resume.sqlite3 库文件生成，manifest 未被浏览改写。
+            manifest_before = layout.manifest_path.read_bytes()
+            history.read_bytes(RUN_ID, "results/cable_loss_partial.json")
+            self.assertEqual(layout.manifest_path.read_bytes(), manifest_before)
+            self.assertFalse(layout.resume_store_path.exists())
+
+    def test_not_applicable_artifact_has_no_openable_location_and_is_never_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            runs = RunRepository(base / "runs")
+            layout, _ = runs.create_run(CONFIG, run_id=RUN_ID, now=CREATED_AT)
+            recorder = RunStageRecorder(runs, RUN_ID)
+            recorder.complete(
+                STAGE_CABLE_LOSS,
+                {"run_id": RUN_ID, "measurement_type": "cable_loss", "status": "completed",
+                 "cable_losses": {"1.0": {"cable2": 1.5}}},
+                now=CREATED_AT,
+            )
+            runs.mutate_manifest(
+                RUN_ID,
+                lambda m: m.with_artifact(
+                    ArtifactRecord(
+                        kind=ArtifactKind.REPORT,
+                        status=ArtifactStatus.NOT_APPLICABLE,
+                        source_result=CABLE_LOSS_INPUT_PATH,
+                        created_at="2026-10-24T08:00:00Z",
+                    )
+                ),
+                operation="seed-historical-na",
+            )
+            history = FileRunHistoryRepository(runs=runs)
+            self.assertIsNone(
+                history.artifact_location(
+                    RUN_ID,
+                    ArtifactKind.REPORT,
+                    source_result=CABLE_LOSS_INPUT_PATH,
+                )
+            )
+            manifest_after = runs.load_manifest(RUN_ID)
+            rec = manifest_after.find_artifact(
+                ArtifactKind.REPORT, source_result=CABLE_LOSS_INPUT_PATH
+            )
+            self.assertIs(rec.status, ArtifactStatus.NOT_APPLICABLE)
+            with self.assertRaises(ValueError):
+                manifest_after.retry_artifact(
+                    ArtifactKind.REPORT, source_result=CABLE_LOSS_INPUT_PATH
+                )
+            self.assertFalse(layout.resume_store_path.exists())
 
 
 if __name__ == "__main__":

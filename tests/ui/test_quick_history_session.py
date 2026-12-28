@@ -18,6 +18,12 @@ from application.dto.export_requests import ExportFormat, ExportOutcome
 from application.dto.run_history import ResultReportLocation, ResultReportState
 from application.ports.gui_data_service import LoadedResultDto, ResultFileDto
 from presentation.qt.quick.history_session import HistorySession
+from presentation.qt.stage_result_loading import (
+    is_unfinished_load_key,
+    list_unfinished_resume_tasks,
+    load_selected_result,
+    load_unfinished_resume_task,
+)
 from tests.support.background_task_controls import pump_until
 
 RESULT_ID = "run::quick::results/amplifier.json"
@@ -464,6 +470,7 @@ from application.dto import (
     CableLossMeasurementResult,
     CableLossRow,
     DriverPowerMappingMeasurementResult,
+    MeasurementStatus,
 )
 
 
@@ -545,13 +552,14 @@ class S43HistorySessionAllStageReportTests(unittest.TestCase):
                             self.assertTrue(_wait_until(lambda: open_url.call_count == 1 and not session.busy))
                             open_url.assert_called_once_with(QUrl.fromLocalFile(f"artifacts/{stage}_report.html"))
                         else:
+                            expected_hint = f"{stage} {state.value} 提示原因"
                             self.assertFalse(session.reportAvailable)
                             self.assertFalse(session.historyActions.canOpenReport)
-                            self.assertIn(state.value, session.reportHint)
+                            self.assertEqual(session.reportHint, expected_hint)
                             session.openReport()
                             self.assertTrue(_wait_until(lambda: session.feedback and not session.busy))
                             open_url.assert_not_called()
-                            self.assertIn(state.value, session.feedback)
+                            self.assertEqual(session.feedback, expected_hint)
                         self.assertEqual(exports.requests, [], "报告定位/打开不得触发导出或生成")
 
     def test_legacy_non_amplifier_not_applicable_report_hint_never_opens_url(self):
@@ -569,6 +577,164 @@ class S43HistorySessionAllStageReportTests(unittest.TestCase):
             session.openReport()
             self.assertTrue(_wait_until(lambda: session.feedback and not session.busy))
             open_url.assert_not_called()
+
+    def test_amplifier_and_non_applicable_states_render_state_specific_hints(self):
+        for stage in ("cable_loss", "driver_mapping", "amplifier"):
+            for state in (
+                ResultReportState.NOT_APPLICABLE,
+                ResultReportState.PENDING,
+                ResultReportState.MISSING,
+                ResultReportState.UNAVAILABLE,
+            ):
+                with self.subTest(stage=stage, state=state.value):
+                    rid = f"stage::{stage}::hint_{state.value}"
+                    loaded = self._loaded_for(stage, rid)
+                    session, _q, reports, exports = self._make_session(loaded)
+                    reports.report = ResultReportLocation(
+                        rid, state, reason=f"具体原因 {state.value}"
+                    )
+                    with patch("presentation.qt.quick.history_session.QDesktopServices.openUrl", return_value=True) as open_url:
+                        self._load_into(session)
+                        self.assertTrue(_wait_until(lambda: reports.result_ids and not session.busy))
+                        self.assertTrue(_wait_until(lambda: not session.busy))
+                        expected_hint = f"具体原因 {state.value}"
+                        self.assertFalse(session.reportAvailable)
+                        self.assertFalse(session.historyActions.canOpenReport)
+                        self.assertEqual(session.reportHint, expected_hint)
+                        session.openReport()
+                        self.assertTrue(_wait_until(lambda: session.feedback == expected_hint and not session.busy))
+                        open_url.assert_not_called()
+                    self.assertEqual(exports.requests, [])
+
+    def test_blank_reason_falls_back_to_state_specific_default_hint(self):
+        cases = (
+            (ResultReportState.PENDING, "pending"),
+            (ResultReportState.MISSING, "缺失"),
+            (ResultReportState.UNAVAILABLE, "不可用"),
+            (ResultReportState.NOT_APPLICABLE, "不适用"),
+        )
+        for state, token in cases:
+            with self.subTest(state=state.value):
+                rid = f"stage::cable_loss::blank_{state.value}"
+                session, _q, reports, _e = self._make_session(
+                    self._loaded_for("cable_loss", rid)
+                )
+                reports.report = ResultReportLocation(rid, state, reason=None)
+                self._load_into(session)
+                self.assertTrue(_wait_until(lambda: reports.result_ids and not session.busy))
+                self.assertTrue(_wait_until(lambda: token in session.reportHint and not session.busy))
+                self.assertFalse(session.reportAvailable)
+
+    def test_switching_between_new_task_and_legacy_result_refreshes_report_state_cleanly(self):
+        rid_new = "stage::cable_loss::cable_loss_" + "a" * 32
+        session, _q, reports, _exports = self._make_session(
+            self._loaded_for("cable_loss", rid_new)
+        )
+        reports.report = ResultReportLocation(
+            rid_new,
+            ResultReportState.AVAILABLE,
+            location="runs/20261227T010203Z_a1b2c3d4/artifacts/cable_loss_report.html",
+        )
+        with patch("presentation.qt.quick.history_session.QDesktopServices.openUrl", return_value=True) as open_url:
+            self._load_into(session)
+            self.assertTrue(_wait_until(lambda: session.reportAvailable and not session.busy))
+            self.assertEqual(session.reportHint, "打开归档报告")
+            session.openReport()
+            self.assertTrue(_wait_until(lambda: open_url.call_count == 1 and not session.busy))
+
+            # 切换到旧非主功放结果（NOT_APPLICABLE）：不残留旧可用位置或打开动作。
+            rid_legacy = "run::20261020T010203Z_oldleg01::inputs/cable_loss.json"
+            legacy_dto = self._loaded_for("cable_loss", rid_legacy)
+            reports.report = ResultReportLocation(
+                rid_legacy, ResultReportState.NOT_APPLICABLE, reason="只有主功放测试结果会生成测试报告"
+            )
+            session.history.show(legacy_dto)
+            session.refresh_report()
+            self.assertTrue(_wait_until(lambda: not session.busy and reports.result_ids[-1] == rid_legacy))
+            self.assertTrue(
+                _wait_until(lambda: session.reportHint == "只有主功放测试结果会生成测试报告")
+            )
+            self.assertFalse(session.reportAvailable)
+            self.assertFalse(session.historyActions.canOpenReport)
+            calls_before = open_url.call_count
+            session.openReport()
+            self.assertTrue(_wait_until(lambda: session.feedback and not session.busy))
+            self.assertEqual(open_url.call_count, calls_before)
+
+    def test_explicit_stage_result_loading_rejects_non_completed_double_and_never_overwrites_selection(self):
+        mid = "cable_loss_" + "b" * 32
+
+        def _make_loaded(status):
+            extra = (
+                {"termination": {"intent": "stop", "reason": "用户停止"}}
+                if status is MeasurementStatus.CANCELLED
+                else {"error": "模拟失败"}
+            )
+            dto = CableLossMeasurementResult(
+                run_id="quick", measurement_id=mid, status=status,
+                points=(CableLossRow(frequency_ghz="5.2", cable_losses={"cable1": 1.0}),),
+                **extra,
+            )
+            return LoadedResultDto(f"stage::cable_loss::{mid}", f"{mid}.json", dto)
+
+        class _LooseQuery:
+            def __init__(self, loaded):
+                self._loaded = loaded
+
+            def load_stage_result(self, stage, path):
+                return self._loaded
+
+        for status in (MeasurementStatus.CANCELLED, MeasurementStatus.FAILED):
+            logs = []
+            result = load_selected_result(
+                f"/tmp/{mid}.json",
+                results=_LooseQuery(_make_loaded(status)),
+                stage="cable_loss",
+                label="线损",
+                log=logs.append,
+            )
+            self.assertIsNone(result, status)
+            self.assertTrue(any("completed" in line for line in logs), logs)
+
+        ok = load_selected_result(
+            f"/tmp/{mid}.json",
+            results=_LooseQuery(_make_loaded(MeasurementStatus.COMPLETED)),
+            stage="cable_loss",
+            label="线损",
+            log=lambda _m: None,
+        )
+        self.assertIsNotNone(ok)
+        self.assertEqual(ok[0], f"/tmp/{mid}.json")
+
+    def test_unfinished_loading_helpers_use_only_readonly_port_and_reject_unfinished_keys(self):
+        summary = SimpleNamespace(stage_task_id="20261227T010203Z_u1a2:amplifier")
+        detail = SimpleNamespace(summary=summary)
+
+        class _Discovery:
+            def __init__(self):
+                self.list_calls = 0
+                self.load_calls = []
+                self.write_calls = []
+
+            def list_incomplete_tasks(self):
+                self.list_calls += 1
+                return (summary,)
+
+            def load_task(self, sid):
+                self.load_calls.append(sid)
+                return detail
+
+            def delete_task(self, request):
+                self.write_calls.append(request)
+
+        disc = _Discovery()
+        self.assertTrue(is_unfinished_load_key("unfinished_measurements"))
+        self.assertFalse(is_unfinished_load_key("cable_loss"))
+        self.assertEqual(len(list_unfinished_resume_tasks(disc)), 1)
+        self.assertIs(load_unfinished_resume_task(disc, summary.stage_task_id), detail)
+        self.assertEqual(disc.list_calls, 1)
+        self.assertEqual(disc.load_calls, [summary.stage_task_id])
+        self.assertEqual(disc.write_calls, [])
 
 
 if __name__ == "__main__":

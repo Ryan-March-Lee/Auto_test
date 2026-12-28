@@ -360,6 +360,82 @@ Rectangle {
             spacing: 4
             visible: root.listSectionVisible && root.resume !== null && root.resume !== undefined && root.resume.hasLoadedTask
             readonly property var detail: root.resume !== null && root.resume !== undefined ? root.resume.detail : ({})
+            readonly property string loadedSid: root.resume !== null && root.resume !== undefined
+                ? String(root.resume.loadedStageTaskId || "") : ""
+            readonly property string selectedSid: root.resume !== null && root.resume !== undefined
+                ? String(root.resume.selectedStageTaskId || "") : ""
+            // 任务/尝试/选择隔离键：切换加载目标、重载同任务（loadGeneration 递增）、清空加载、
+            // 列表选择变化（选择≠加载）或分类显示切换都会显式复位全部 11 项确认。
+            property string confirmationScopeKey: loadedSid
+                + "|sel:" + selectedSid
+                + "|gen:" + String(root.resume !== null && root.resume !== undefined ? root.resume.loadGeneration : 0)
+                + "|has:" + (root.resume !== null && root.resume !== undefined && root.resume.hasLoadedTask ? "1" : "0")
+                + "|list:" + (root.listSectionVisible ? "1" : "0")
+            onConfirmationScopeKeyChanged: resetResumeConfirmations()
+
+            Connections {
+                target: root.resume
+                function onConfirmationsReset() {
+                    detailColumn.resetResumeConfirmations();
+                }
+            }
+
+            function resetResumeConfirmations() {
+                unfinishedConfirmInstrumentConnection.checked = false;
+                unfinishedConfirmWiring.checked = false;
+                unfinishedConfirmPower.checked = false;
+                unfinishedConfirmConfiguration.checked = false;
+                unfinishedConfirmCalibration.checked = false;
+                unfinishedConfirmCommunication.checked = false;
+                unfinishedConfirmProtectionCleared.checked = false;
+                unfinishedConfirmDeviceActualSafety.checked = false;
+                unfinishedConfirmDut.checked = false;
+                unfinishedConfirmOriginalDataApplicable.checked = false;
+                unfinishedConfirmPath2Wiring.checked = false;
+            }
+
+            function isConfirmationScopeCurrent() {
+                if (root.resume === null || root.resume === undefined || !root.resume.hasLoadedTask)
+                    return false;
+                if (loadedSid.length === 0 || String(detail.stageTaskId || "") !== loadedSid)
+                    return false;
+                // 选择≠加载：仅选中其他列表行而尚未加载时，不得把旧加载任务的勾选带入继续请求。
+                if (selectedSid.length > 0 && selectedSid !== loadedSid)
+                    return false;
+                return true;
+            }
+
+            function resumeConfirmationMap() {
+                if (!isConfirmationScopeCurrent()) {
+                    resetResumeConfirmations();
+                    return {
+                        "instrument_connection_verified": false,
+                        "wiring_confirmed": false,
+                        "power_confirmed": false,
+                        "configuration_confirmed": false,
+                        "calibration_confirmed": false,
+                        "communication_recovered": false,
+                        "protection_cause_cleared": false,
+                        "device_actual_safety_confirmed": false,
+                        "dut_confirmed": false,
+                        "original_data_applicable": false,
+                        "path2_confirmed": false
+                    };
+                }
+                return {
+                    "instrument_connection_verified": unfinishedConfirmInstrumentConnection.checked,
+                    "wiring_confirmed": unfinishedConfirmWiring.checked,
+                    "power_confirmed": unfinishedConfirmPower.checked,
+                    "configuration_confirmed": unfinishedConfirmConfiguration.checked,
+                    "calibration_confirmed": unfinishedConfirmCalibration.checked,
+                    "communication_recovered": unfinishedConfirmCommunication.checked,
+                    "protection_cause_cleared": unfinishedConfirmProtectionCleared.checked,
+                    "device_actual_safety_confirmed": unfinishedConfirmDeviceActualSafety.checked,
+                    "dut_confirmed": unfinishedConfirmDut.checked,
+                    "original_data_applicable": unfinishedConfirmOriginalDataApplicable.checked,
+                    "path2_confirmed": unfinishedConfirmPath2Wiring.checked
+                };
+            }
 
             Label {
                 objectName: "unfinishedDetailTitle"
@@ -455,17 +531,141 @@ Rectangle {
                 }
             }
 
-            // 配置变化分支：恢复原配置继续 / 按新配置另建任务
+            // 操作者现场安全确认输入：默认全部未勾选，只把操作者实际勾选项传给 S3.2 安全门。
+            Label {
+                objectName: "unfinishedResumeConfirmationHint"
+                Layout.fillWidth: true
+                text: qsTr("续测安全确认（未勾全将被安全门拒绝并保留存档）：")
+                color: root.theme.text_secondary
+                font.pointSize: root.theme.fontSmall
+                wrapMode: Text.Wrap
+            }
+            GridLayout {
+                Layout.fillWidth: true
+                columns: 3
+                columnSpacing: 10
+                rowSpacing: 2
+
+                CheckBox {
+                    id: unfinishedConfirmInstrumentConnection
+                    objectName: "unfinishedConfirmInstrumentConnection"
+                    property string confirmationField: "instrument_connection_verified"
+                    text: qsTr("仪器连接已核实")
+                    checked: false
+                    font.pointSize: root.theme.fontSmall
+                    Layout.fillWidth: true
+                }
+                CheckBox {
+                    id: unfinishedConfirmWiring
+                    objectName: "unfinishedConfirmWiring"
+                    property string confirmationField: "wiring_confirmed"
+                    text: qsTr("现场接线已确认")
+                    checked: false
+                    font.pointSize: root.theme.fontSmall
+                    Layout.fillWidth: true
+                }
+                CheckBox {
+                    id: unfinishedConfirmPower
+                    objectName: "unfinishedConfirmPower"
+                    property string confirmationField: "power_confirmed"
+                    text: qsTr("供电状态已确认")
+                    checked: false
+                    font.pointSize: root.theme.fontSmall
+                    Layout.fillWidth: true
+                }
+                CheckBox {
+                    id: unfinishedConfirmConfiguration
+                    objectName: "unfinishedConfirmConfiguration"
+                    property string confirmationField: "configuration_confirmed"
+                    text: qsTr("冻结配置已核对")
+                    checked: false
+                    font.pointSize: root.theme.fontSmall
+                    Layout.fillWidth: true
+                }
+                CheckBox {
+                    id: unfinishedConfirmCalibration
+                    objectName: "unfinishedConfirmCalibration"
+                    property string confirmationField: "calibration_confirmed"
+                    text: qsTr("校准数据已核对")
+                    checked: false
+                    font.pointSize: root.theme.fontSmall
+                    Layout.fillWidth: true
+                }
+                CheckBox {
+                    id: unfinishedConfirmCommunication
+                    objectName: "unfinishedConfirmCommunication"
+                    property string confirmationField: "communication_recovered"
+                    text: qsTr("仪器通信已恢复")
+                    checked: false
+                    font.pointSize: root.theme.fontSmall
+                    Layout.fillWidth: true
+                }
+                CheckBox {
+                    id: unfinishedConfirmProtectionCleared
+                    objectName: "unfinishedConfirmProtectionCleared"
+                    property string confirmationField: "protection_cause_cleared"
+                    text: qsTr("保护原因已排除")
+                    checked: false
+                    font.pointSize: root.theme.fontSmall
+                    Layout.fillWidth: true
+                }
+                CheckBox {
+                    id: unfinishedConfirmDeviceActualSafety
+                    objectName: "unfinishedConfirmDeviceActualSafety"
+                    property string confirmationField: "device_actual_safety_confirmed"
+                    text: qsTr("设备实际安全状态确认")
+                    checked: false
+                    font.pointSize: root.theme.fontSmall
+                    Layout.fillWidth: true
+                }
+                CheckBox {
+                    id: unfinishedConfirmDut
+                    objectName: "unfinishedConfirmDut"
+                    property string confirmationField: "dut_confirmed"
+                    text: qsTr("被测件状态已确认")
+                    checked: false
+                    font.pointSize: root.theme.fontSmall
+                    Layout.fillWidth: true
+                }
+                CheckBox {
+                    id: unfinishedConfirmOriginalDataApplicable
+                    objectName: "unfinishedConfirmOriginalDataApplicable"
+                    property string confirmationField: "original_data_applicable"
+                    text: qsTr("原测数据仍适用")
+                    checked: false
+                    font.pointSize: root.theme.fontSmall
+                    Layout.fillWidth: true
+                }
+                CheckBox {
+                    id: unfinishedConfirmPath2Wiring
+                    objectName: "unfinishedConfirmPath2Wiring"
+                    property string confirmationField: "path2_confirmed"
+                    text: qsTr("路径 2 接线已确认")
+                    checked: false
+                    font.pointSize: root.theme.fontSmall
+                    Layout.fillWidth: true
+                }
+            }
+
+            // 继续入口：主继续 + 配置变化分支均携带当前确认面板的勾选值进入 S3.2 安全门
             Flow {
                 Layout.fillWidth: true
                 spacing: 8
+                MeasurementButton {
+                    objectName: "unfinishedContinueMeasurementButton"
+                    theme: root.theme
+                    text: qsTr("继续测量")
+                    highlighted: root.resume === null || root.resume === undefined || root.resume.configAction === ""
+                    enabled: root.resume !== null && root.resume !== undefined && root.resume.hasLoadedTask
+                    onClicked: root.resume.continueMeasurementWithConfirmations(detailColumn.resumeConfirmationMap())
+                }
                 MeasurementButton {
                     objectName: "resumeRestoreConfigButton"
                     theme: root.theme
                     text: qsTr("恢复原配置继续")
                     highlighted: root.resume !== null && root.resume !== undefined && root.resume.configAction === "restore_frozen"
                     enabled: root.resume !== null && root.resume !== undefined
-                    onClicked: root.resume.restoreOriginalConfigAndContinue()
+                    onClicked: root.resume.restoreOriginalConfigAndContinue(detailColumn.resumeConfirmationMap())
                 }
                 MeasurementButton {
                     objectName: "resumeNewConfigTaskButton"
@@ -473,7 +673,7 @@ Rectangle {
                     text: qsTr("按新配置另建任务")
                     highlighted: root.resume !== null && root.resume !== undefined && root.resume.configAction === "new_task"
                     enabled: root.resume !== null && root.resume !== undefined
-                    onClicked: root.resume.continueWithNewConfigTask()
+                    onClicked: root.resume.continueWithNewConfigTask(detailColumn.resumeConfirmationMap())
                 }
                 MeasurementButton {
                     objectName: "resumeRestartButton"
@@ -491,6 +691,16 @@ Rectangle {
             Layout.fillWidth: true
             text: root.resume !== null && root.resume !== undefined ? root.resume.statusMessage : ""
             color: root.theme.text_secondary
+            font.pointSize: root.theme.fontSmall
+            wrapMode: Text.Wrap
+        }
+
+        Label {
+            objectName: "unfinishedResumeLastError"
+            visible: root.resume !== null && root.resume !== undefined && text.length > 0
+            Layout.fillWidth: true
+            text: root.resume !== null && root.resume !== undefined ? root.resume.lastError : ""
+            color: root.theme.danger
             font.pointSize: root.theme.fontSmall
             wrapMode: Text.Wrap
         }

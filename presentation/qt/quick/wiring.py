@@ -20,6 +20,10 @@ class Wiring(QObject):
         self._reason = ""
         self._preferred_height = 280
         self._confirm = None
+        coordinator = getattr(parent, "coordinator", None)
+        installer = getattr(getattr(coordinator, "gui_data_service", None), "resume_ports_installer", None)
+        if callable(installer):
+            installer(coordinator)
 
     def register_provider(self, engine):
         engine.addImageProvider("measurement-wiring", self._provider)

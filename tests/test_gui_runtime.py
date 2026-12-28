@@ -1387,5 +1387,101 @@ class MockConfigurationRepository:
         raise AssertionError("应用服务应通过 load 后自行执行运行前门禁")
 
 
+class S51CompositionDefaultsTests(unittest.TestCase):
+    """S5.1 生产组合根默认参数与工厂注入探针（轻量、无硬件、无 Qt）。"""
+
+    def test_factories_and_safety_gate_default_to_legacy_without_archive_switch(self):
+        import inspect
+
+        from app.gui_runtime import create_resume_safety_gate
+
+        for fn in (
+            create_cable_loss_measurement,
+            create_driver_mapping_measurement,
+            create_amplifier_measurement,
+        ):
+            sig = inspect.signature(fn)
+            self.assertIn("enable_resume_archive", sig.parameters)
+            self.assertIs(sig.parameters["enable_resume_archive"].default, False)
+            self.assertEqual(sig.parameters["enable_resume_archive"].kind, inspect.Parameter.KEYWORD_ONLY)
+        gate_sig = inspect.signature(create_resume_safety_gate)
+        self.assertIs(gate_sig.parameters["enable_delivery_archive"].default, False)
+
+    def test_management_service_factories_and_production_resume_services_ports(self):
+        import inspect
+
+        from app.gui_runtime import ProductionResumeServices, create_resume_management_service
+        from application.resume.management_service import ResumeManagementService
+        from infrastructure.persistence.run_repository import RunRepository
+        from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        runs = RunRepository(root=root / "runs")
+
+        sig = inspect.signature(ResumeManagementService.__init__)
+        self.assertNotIn("run_deletions", sig.parameters)
+        self.assertNotIn("store_for_run", sig.parameters)
+        for cls_or_fn in (ResumeManagementService,):
+            with self.assertRaises(TypeError):
+                cls_or_fn(
+                    store=Mock(),
+                    ownership=Mock(),
+                    run_deletions=None,
+                )
+
+        mgmt = create_resume_management_service(run_repository=runs)
+        self.assertIsNotNone(mgmt.resume_store_factory)
+        self.assertIsNotNone(mgmt.restart_store_factory)
+        self.assertFalse(hasattr(mgmt, "run_deletions"))
+        self.assertFalse(hasattr(mgmt, "store_for_run"))
+        missing_db = root / "missing-container" / "resume.sqlite3"
+        missing_db.parent.mkdir(parents=True)
+        with self.assertRaises(Exception):
+            mgmt.resume_store_factory(missing_db)
+        self.assertFalse(missing_db.exists())
+
+        fresh_db = root / "new-container" / "resume.sqlite3"
+        fresh_db.parent.mkdir(parents=True)
+        fresh_store = mgmt.restart_store_factory(fresh_db)
+        self.assertIsInstance(fresh_store, SqliteResumeStore)
+        self.assertTrue(fresh_db.is_file())
+        self.assertEqual(fresh_store.list_tasks(), ())
+
+        gate_calls = []
+
+        def _fake_gate_factory(**kwargs):
+            gate_calls.append(kwargs)
+            return SimpleNamespace(kind="production-gate")
+
+        services = ProductionResumeServices(
+            runs_root=runs.root,
+            run_repository=runs,
+            safety_gate_factory=_fake_gate_factory,
+        )
+        self.assertEqual(len(gate_calls), 1)
+        self.assertIs(gate_calls[0]["enable_delivery_archive"], True)
+        self.assertIs(gate_calls[0]["run_repository"], runs)
+        self.assertIsNotNone(gate_calls[0]["ownership"])
+        self.assertTrue(services.discovery_store.read_only)
+        self.assertIs(services.management.ownership, services.ownership)
+        self.assertEqual(Path(mgmt.ownership.root), Path(runs.root))
+
+        coordinator = SimpleNamespace()
+        self.assertIs(services.install_on_coordinator(coordinator), services)
+        self.assertIs(coordinator.resume_services, services)
+        self.assertIs(coordinator.resume_discovery, services.discovery)
+        self.assertIs(coordinator.resume_management, services.management)
+        self.assertIs(coordinator.resume_safety_gate, services.safety_gate)
+        self.assertIs(coordinator.resume_session_ownership, services.ownership)
+        self.assertIs(coordinator.resume_recovery, services)
+        self.assertEqual(coordinator.resume_startup_recovery, services.startup_recover)
+        self.assertEqual(coordinator.resume_explicit_continue_recovery, services.explicit_continue_recover)
+        self.assertEqual(coordinator.resume_management_recovery, services.management_recover)
+        # 重复 install 幂等
+        self.assertIs(services.install_on_coordinator(coordinator), services)
+
+
 if __name__ == "__main__":
     unittest.main()

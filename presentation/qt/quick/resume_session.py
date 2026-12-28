@@ -48,6 +48,7 @@ class ResumeSession(QObject):
     renameFinished = Signal(bool, str)
     deleteFinished = Signal(bool, str)
     restartFinished = Signal(str)
+    confirmationsReset = Signal()
 
     def __init__(
         self,
@@ -76,6 +77,7 @@ class ResumeSession(QObject):
                 startup_check=startup_check,
                 log=log,
             )
+        self._load_generation = 0
 
     @property
     def view_model(self) -> ResumeManagementViewModel:
@@ -142,6 +144,7 @@ class ResumeSession(QObject):
         lambda self: self._vm.projection.stage_task_id if self._vm.projection else "",
         notify=changed,
     )
+    loadGeneration = Property(int, lambda self: self._load_generation, notify=changed)
     statusMessage = Property(
         str, lambda self: self._vm.status_message, notify=changed
     )
@@ -206,6 +209,9 @@ class ResumeSession(QObject):
     @Slot(str)
     def loadTask(self, stage_task_id: str) -> None:
         projection = self._vm.load_task(stage_task_id)
+        self._load_generation += 1
+        # 先显式复位确认再广播加载完成，杜绝同步信号监听者读到旧勾选。
+        self.confirmationsReset.emit()
         self.changed.emit()
         if projection is not None:
             self.taskLoaded.emit(projection.to_detail_map())
@@ -273,7 +279,10 @@ class ResumeSession(QObject):
 
     @Slot(str)
     def restartTask(self, original_stage_task_id: str) -> None:
+        self.confirmationsReset.emit()
         detail = self._vm.restart_task(original_stage_task_id or None)
+        if detail is not None:
+            self._load_generation += 1
         self.changed.emit()
         new_sid = detail.summary.stage_task_id if detail is not None else ""
         self.restartFinished.emit(new_sid)
@@ -291,17 +300,24 @@ class ResumeSession(QObject):
         self.changed.emit()
 
     @Slot()
-    def restoreOriginalConfigAndContinue(self) -> None:
-        outcome = self._vm.continue_with_restored_config()
-        self.changed.emit()
-        self.continueFinished.emit(self._outcome_map(outcome))
+    @Slot("QVariantMap")
+    def restoreOriginalConfigAndContinue(self, confirmations: dict | None = None) -> None:
+        self._run_continue(
+            confirmations or {},
+            config_action=CONFIG_ACTION_RESTORE_FROZEN,
+            origin_key="unfinished_panel",
+            use_restored_entry=True,
+        )
 
     @Slot()
-    def continueWithNewConfigTask(self) -> None:
+    @Slot("QVariantMap")
+    def continueWithNewConfigTask(self, confirmations: dict | None = None) -> None:
         self._vm.set_config_action(CONFIG_ACTION_NEW_TASK)
-        outcome = self._vm.continue_measurement(config_action=CONFIG_ACTION_NEW_TASK)
-        self.changed.emit()
-        self.continueFinished.emit(self._outcome_map(outcome))
+        self._run_continue(
+            confirmations or {},
+            config_action=CONFIG_ACTION_NEW_TASK,
+            origin_key="unfinished_panel",
+        )
 
     # ---- 继续测量（唯一进入 S3.2 安全门流程的槽） ---------------------------
 
@@ -311,9 +327,11 @@ class ResumeSession(QObject):
 
     @Slot("QVariantMap")
     def continueMeasurementWithConfirmations(self, confirmations: dict) -> None:
-        outcome = self._vm.continue_measurement(confirmations=confirmations or {})
-        self.changed.emit()
-        self.continueFinished.emit(self._outcome_map(outcome))
+        self._run_continue(
+            confirmations or {},
+            config_action=None,
+            origin_key="unfinished_panel",
+        )
 
     @Slot("QVariantMap")
     def continueWithConfigAction(self, payload: dict) -> None:
@@ -321,37 +339,163 @@ class ResumeSession(QObject):
         action = payload.pop("configAction", None) or self._vm.config_action
         if action in (None, CONFIG_ACTION_NONE, ""):
             action = None
-        outcome = self._vm.continue_measurement(
-            confirmations=payload, config_action=action
+        self._run_continue(payload, config_action=action, origin_key="unfinished_panel")
+
+    def continueFromMeasurementPage(
+        self,
+        target_stage_task_id: str,
+        confirmations: dict | None = None,
+        config_action: str | None = None,
+        origin_key: str = "",
+    ) -> Any:
+        """供测量阶段页横幅调用的显式续测入口：绑定本页展示的任务标识并分发结果事件。
+
+        只有 ``target_stage_task_id`` 与共享 VM 当前加载投影一致时才进入安全门；
+        无论来自哪个页面，结果均经 ``continueFinished`` 携带 ``stageTaskId`` 与 ``originKey``
+        分发一次，供各页面按任务/来源归属处理。
+        """
+        return self._run_continue(
+            confirmations or {},
+            config_action=config_action,
+            origin_key=origin_key or "measurement_page",
+            expected_stage_task_id=target_stage_task_id or None,
         )
+
+    def _run_continue(
+        self,
+        confirmations: dict,
+        *,
+        config_action: str | None,
+        origin_key: str,
+        expected_stage_task_id: str | None = None,
+        use_restored_entry: bool = False,
+    ) -> Any:
+        current_proj = self._vm.projection
+        target_sid = str(
+            expected_stage_task_id
+            or (current_proj.stage_task_id if current_proj is not None else "")
+            or ""
+        )
+        # 调用安全门前冻结本次确认快照（布尔值拷贝），同步信号期间任何勾选复位都不影响本次快照。
+        snapshot = {
+            str(k): v for k, v in dict(confirmations or {}).items()
+            if k not in ("stage_task_id", "explicit_user_continue")
+        }
+
+        def _emit_local_refusal(message: str) -> None:
+            self._vm.record_local_refusal(message, target_sid)
+            out_map = {
+                "handled": False,
+                "passed": False,
+                "action": "blocked",
+                "stageTaskId": target_sid,
+                "newStageTaskId": "",
+                "safetyCheckId": "",
+                "measurementStarted": False,
+                "error": message,
+                "blockingReasons": [message],
+                "originKey": origin_key,
+            }
+            self.confirmationsReset.emit()
+            self.changed.emit()
+            self.continueFinished.emit(out_map)
+
+        if current_proj is None or current_proj.stage_task_id != target_sid:
+            _emit_local_refusal(
+                f"续测目标与共享投影不一致（目标 {target_sid or '无'}，共享投影 "
+                f"{current_proj.stage_task_id if current_proj is not None else '无'}），"
+                "已拒绝进入安全门，请重新加载目标任务"
+            )
+            return None
+
+        # 若列表选中项与已加载投影不一致（选择≠加载），拒绝携带任何确认进门，提示先加载。
+        selected_sid = str(self._vm.selected_stage_task_id or "")
+        if selected_sid and selected_sid != target_sid:
+            _emit_local_refusal(
+                f"当前列表选中任务 {selected_sid} 与已加载任务 {target_sid} 不一致（尚未加载选中项），"
+                "已拒绝继续测量；请先加载目标任务再确认"
+            )
+            return None
+
+        # 调用安全门前冻结本次确认快照（已在 snapshot 中隔离）；若确认被本次尝试消费
+        # （进入测量、通过门恢复或另建新任务），尝试结束后显式复位全部确认供下一次尝试重勾；
+        # 若仅在矩阵阶段被拒（未进入尝试），保留当前勾选供操作者核对补勾，显示与传入值一致。
+        if use_restored_entry:
+            outcome = self._vm.continue_with_restored_config(
+                confirmations=snapshot, stage_task_id=target_sid
+            )
+        else:
+            outcome = self._vm.continue_measurement(
+                confirmations=snapshot,
+                config_action=config_action,
+                stage_task_id=target_sid,
+            )
+        consumed = bool(
+            outcome is not None
+            and (
+                getattr(outcome, "measurement_started", False)
+                or getattr(outcome, "new_stage_task_id", None)
+                or getattr(getattr(outcome, "report", None), "passed", False)
+            )
+        )
+        # 在任何信号 emit 之前立即冻结本次结果与拒因快照，避免同步监听者改动共享消息后串改本次事件。
+        out_map = self._outcome_map(outcome, target_sid=target_sid, origin_key=origin_key)
+        if consumed:
+            self.confirmationsReset.emit()
         self.changed.emit()
-        self.continueFinished.emit(self._outcome_map(outcome))
+        self.continueFinished.emit(out_map)
+        return outcome
 
     def reset_loaded(self) -> None:
         """窗口运行复位时清除本地加载投影（不触碰端口存储）。"""
         self._vm.clear_loaded_task()
+        self._load_generation += 1
+        self.confirmationsReset.emit()
         self.changed.emit()
 
-    @staticmethod
-    def _outcome_map(outcome: Any) -> dict[str, Any]:
+    def _outcome_map(
+        self,
+        outcome: Any,
+        *,
+        target_sid: str | None = None,
+        origin_key: str = "",
+    ) -> dict[str, Any]:
+        fallback_sid = str(
+            target_sid
+            if target_sid is not None
+            else (self._vm.projection.stage_task_id if self._vm.projection else "")
+        )
         if outcome is None:
+            message = self._vm.last_error or self._vm.status_message or "安全门拒绝继续测量"
             return {
                 "handled": False,
                 "passed": False,
                 "action": "blocked",
-                "stageTaskId": "",
+                "stageTaskId": fallback_sid,
+                "newStageTaskId": "",
+                "safetyCheckId": "",
+                "measurementStarted": False,
+                "error": message,
+                "blockingReasons": [message],
+                "originKey": origin_key,
             }
         report = getattr(outcome, "report", None)
         passed = getattr(report, "passed", None)
         if passed is None:
             passed = getattr(outcome, "passed", False)
         new_sid = getattr(outcome, "new_stage_task_id", None)
+        action = str(getattr(outcome, "action", "continue"))
+        blocking_reasons = [str(r) for r in (getattr(report, "blocking_reasons", ()) or ())]
+        error_text = "" if (passed or new_sid) else (self._vm.last_error or "、".join(blocking_reasons))
         return {
             "handled": True,
-            "passed": bool(passed) if passed is not None else False,
-            "action": str(getattr(outcome, "action", "continue")),
-            "stageTaskId": str(getattr(outcome, "stage_task_id", "") or ""),
+            "passed": True if (new_sid and action == "new_task") else (bool(passed) if passed is not None else False),
+            "action": action,
+            "stageTaskId": str(getattr(outcome, "stage_task_id", "") or fallback_sid),
             "newStageTaskId": str(new_sid) if new_sid else "",
             "safetyCheckId": str(getattr(outcome, "safety_check_id", "") or ""),
             "measurementStarted": bool(getattr(outcome, "measurement_started", False)),
+            "error": error_text,
+            "blockingReasons": blocking_reasons,
+            "originKey": origin_key,
         }

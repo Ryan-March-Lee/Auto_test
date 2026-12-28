@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import builtins
+import hashlib
 import json
+import threading
 import time
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
+from uuid import uuid4
 
 from application.configuration_service import load_for_run
 from application.archival_service import ResultArchivalService
-from application.errors import ConfigurationError, FailureRecord
+from application.errors import AutoTestError, ConfigurationError, FailureRecord
+from application.ports.run_repository import RunRepositoryError
 from application.ports.config_repository import ConfigurationRepository
 from application.ports.measurement_session import (
     CleanupRecord,
@@ -74,7 +80,7 @@ from application.run_stage_adoption import (
     test_frequencies as _test_frequencies,
     validate_imported_cable_loss as _validate_imported_cable_loss,
 )
-from application.simulation_run import reject_simulated_prepared_run
+from application.simulation_run import is_simulated_run, reject_simulated_prepared_run
 from application.dto.measurement_events import (
     MessageEvent,
     ProgressEvent,
@@ -95,22 +101,37 @@ from application.dto import (
     measurement_result_from_document,
 )
 from application.dto.calibration_inputs import CalibrationInputSource
-from application.dto.resume import FrozenDocumentKind
+from application.dto.resume import (
+    CreateResumeTaskRequest,
+    DeleteResumeTaskRequest,
+    FrozenDocument,
+    FrozenDocumentKind,
+    RenameResumeTaskRequest,
+    RestartResumeTaskRequest,
+)
 from application.dto.measurement_requests import (
     StageResultDigest,
     coerce_input_path,
     coerce_stage_digest,
 )
 from application.ports.cancellation import CancellationToken
-from application.resume.management_service import ResumeManagementService
+from application.resume import formal_publish_intent
+from application.resume.management_service import ResumeDiscoveryService, ResumeManagementService
 from application.resume.safety_gate import (
+    ExplicitContinueOutcome,
+    ExplicitContinueRequest,
     ResumePrepareContext,
     ResumeSafetyGate,
+    ResumeSafetyGateError,
     ResumeSessionRequest,
     ResumeStartupContext,
     run_cable_loss_resume,
 )
-from application.run_service import load_run_configuration
+from application.run_service import (
+    STAGE_CONFIG_DOCUMENT_SCHEMA_VERSION,
+    build_stage_config_document_body,
+    load_run_configuration,
+)
 from application.ports.resume_store import ResumeStoreError
 from domain.configuration.document import RunConfiguration
 from domain.measurement.calculations import calculate_cable_losses
@@ -119,17 +140,26 @@ from domain.models import RunContext
 from domain.resume.models import (
     POINT_KIND_DRIVER_RAW,
     POINT_KIND_TARGET,
+    InterruptionKind,
     PlannedMeasurementGrid,
     ResumeContractError,
+    StageTaskIdentity,
     TaskDeliveryStatus,
     driver_mapping_frequency_round_has_distinct_raw_support,
+    parse_stage_task_id,
     select_driver_mapping_formal_rounds,
 )
 from domain.run.models import (
+    AMPLIFIER_RESULT_PATH,
+    CABLE_LOSS_INPUT_PATH,
+    DRIVER_MAPPING_INPUT_PATH,
+    HARDWARE_CONFIG_INPUT_PATH,
     RunStatus,
     StageStatus,
     TERMINAL_RUN_STATUSES,
     TERMINAL_STAGE_STATUSES,
+    default_stage_result_path,
+    utc_now_iso,
 )
 from infrastructure.filesystem.paths import DEFAULT_PATHS, PathService
 from infrastructure.persistence.resume_session_lock import ResumeSessionOwnership
@@ -137,6 +167,19 @@ from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
 
 
 logger = get_logger(__name__)
+
+# 组合根启动协调与恢复边界的预期业务/存储/文件系统异常元组（不使用宽泛 Exception）。
+_RECOVERY_BOUNDARY_ERRORS = (
+    AutoTestError,
+    ResumeStoreError,
+    RunRepositoryError,
+    OSError,
+    TimeoutError,
+    ValueError,
+    TypeError,
+    KeyError,
+    RuntimeError,
+)
 
 
 class _CallbackEventSink:
@@ -741,11 +784,394 @@ def _request_kwargs(
     }
 
 
-def create_cable_loss_measurement(*, prepared_run: PreparedRun, **callbacks: Any) -> Any:
+def _resume_stage_grid(
+    configuration: Any, stage: str, stage_task_id: str
+) -> PlannedMeasurementGrid:
+    """按冻结配置构造目标阶段任务计划网格（与 S2.2/S2.3/S2.4 服务侧同源公式）。"""
+    freqs = tuple(float(value) for value in configuration.test_plan.frequencies)
+    if stage == "cable_loss":
+        return PlannedMeasurementGrid(
+            stage_task_id=stage_task_id,
+            stage=stage,
+            frequencies=freqs,
+            paths=("path1", "path2"),
+        )
+    if stage == "driver_mapping":
+        from application.measurements.driver_mapping import _service_config
+        from application.measurements.driver_mapping_service import (
+            DriverPowerMappingService,
+        )
+
+        targets = tuple(
+            item.dbm
+            for item in DriverPowerMappingService._target_powers(_service_config(configuration))
+        )
+        return PlannedMeasurementGrid(
+            stage_task_id=stage_task_id,
+            stage=stage,
+            frequencies=freqs,
+            target_inputs_dbm=targets,
+        )
+    if stage == "amplifier":
+        from application.measurements.amplifier_scan_plan import planned_amplifier_grid
+
+        inputs = AmplifierMeasurementInputs.from_run_configuration(configuration)
+        return planned_amplifier_grid(inputs, stage_task_id)
+    raise ValueError(f"未知阶段 {stage!r}，无法构造阶段任务网格")
+
+
+def _stage_source_reference_path(stage: str) -> str:
+    mapping = {
+        "cable_loss": CABLE_LOSS_INPUT_PATH,
+        "driver_mapping": DRIVER_MAPPING_INPUT_PATH,
+        "amplifier": AMPLIFIER_RESULT_PATH,
+    }
+    value = mapping.get(stage)
+    if value:
+        return value
+    fallback = default_stage_result_path(stage)
+    if fallback:
+        return fallback
+    raise ValueError(f"阶段 {stage} 没有固定正式结果引用路径")
+
+
+def _resume_archival_service(
+    run_repository: Any,
+    stage_results: Any,
+    stage_recorder: Any,
+) -> ResultArchivalService:
+    """S4.2 唯一权威归档服务：CSV/报告只落 ``runs/<run_id>/artifacts/``。"""
+    return ResultArchivalService(
+        runs=run_repository,
+        generator=ArchiveArtifactGenerator(run_repository),
+        resume_store_factory=lambda rid: open_resume_store(run_repository, rid),
+        stage_results=stage_results,
+        stage_recorder=stage_recorder,
+    )
+
+
+def _read_calibration_body_for_resume(
+    paths: PathService,
+    stage: str,
+    *,
+    cable_loss_path: Path | None,
+) -> bytes | None:
+    """读取本阶段要冻结的校准正式正文原始字节（正文而非路径引用文档）。"""
+    if stage == "cable_loss":
+        return None
+    if cable_loss_path is None:
+        raise ValueError(f"阶段 {stage} 创建断点续测存档需要显式线损校准输入路径")
+    stage_results = FileStageResultRepository(paths=paths)
+    loaded = stage_results.load(MeasurementStage.CABLE_LOSS, Path(cable_loss_path))
+    if loaded.raw_bytes is None:
+        return loaded.reference.path.read_bytes()
+    return bytes(loaded.raw_bytes)
+
+
+def _ensure_resume_stage_task(
+    prepared_run: PreparedRun,
+    paths: PathService,
+    stage: str,
+    *,
+    cable_loss_path: Path | None = None,
+) -> tuple[SqliteResumeStore, str, PlannedMeasurementGrid]:
+    """按 ``stage_task_id={run_id}:{stage}`` 幂等确保独立阶段任务行与冻结正文。
+
+    已存在的任务行不重复创建、不覆盖冻结正文；新任务行同事务写入冻结配置/校准正文。
+    只在生产组合根显式开启 ``enable_resume_archive`` 时调用。
+    """
+    run_repository = prepared_run.run_repository
+    run_id = prepared_run.context.run_id
+    stage_task_id = f"{run_id}:{stage}"
+    db_path = Path(run_repository.layout(run_id).resume_store_path)
+    store = SqliteResumeStore.for_production(db_path, create_schema=True)
+    presence = store.read_stage_task_presence(stage_task_id)
+    if presence.get("retired"):
+        raise ResumeStoreError(
+            f"阶段任务身份已删除并受墓碑保护，拒绝复用: {stage_task_id}",
+            stage_task_id=stage_task_id,
+            operation="create_task",
+            reason_code="stage_task_id_retired",
+        )
+    if not presence.get("exists"):
+        config_body = build_stage_config_document_body(
+            run_repository.read_config(run_id),
+            run_repository.read_run_json(run_id, HARDWARE_CONFIG_INPUT_PATH),
+        )
+        documents = [
+            FrozenDocument(
+                stage_task_id=stage_task_id,
+                kind=FrozenDocumentKind.CONFIG,
+                schema_version=STAGE_CONFIG_DOCUMENT_SCHEMA_VERSION,
+                body=config_body,
+            )
+        ]
+        cal_body = _read_calibration_body_for_resume(
+            paths, stage, cable_loss_path=cable_loss_path
+        )
+        if cal_body is not None:
+            documents.append(
+                FrozenDocument(
+                    stage_task_id=stage_task_id,
+                    kind=FrozenDocumentKind.CALIBRATION,
+                    schema_version="1.0",
+                    body=cal_body,
+                )
+            )
+        grid = _resume_stage_grid(prepared_run.configuration, stage, stage_task_id)
+        store.create_task(
+            CreateResumeTaskRequest(
+                identity=StageTaskIdentity.create(run_id, stage),
+                grid=grid,
+                created_at=utc_now_iso(),
+                frozen_documents=tuple(documents),
+            )
+        )
+    else:
+        grid = store.read_formal_publish_snapshot(stage_task_id)["grid"]
+    return store, stage_task_id, grid
+
+
+def _prepare_resume_options(
+    prepared_run: PreparedRun,
+    paths: PathService | None,
+    stage: str,
+    *,
+    cable_loss_path: Path | None = None,
+    session_ownership: Any = None,
+) -> dict[str, Any]:
+    resolved_paths = paths or DEFAULT_PATHS
+    store, stage_task_id, grid = _ensure_resume_stage_task(
+        prepared_run, resolved_paths, stage, cable_loss_path=cable_loss_path
+    )
+    run_repository = prepared_run.run_repository
+    run_id = prepared_run.context.run_id
+    stage_results = FileStageResultRepository(paths=resolved_paths)
+    real_recorder = RunStageRecorder(
+        run_repository, run_id, stage_results=stage_results
+    )
+    recorder_adapter = _ResumeStageRecorderAdapter(
+        real_recorder, run_repository, run_id
+    )
+    ownership = session_ownership or create_resume_session_ownership(
+        run_repository=run_repository
+    )
+    return {
+        "store": store,
+        "stage_task_id": stage_task_id,
+        "grid": grid,
+        "ownership": ownership,
+        "run_repository": run_repository,
+        "stage_results": stage_results,
+        "stage_recorder": recorder_adapter,
+        "archival_service": _resume_archival_service(
+            run_repository, stage_results, real_recorder
+        ),
+    }
+
+
+def _wrap_cable_loss_idempotent_refresh(use_case: Any) -> None:
+    """S2.2-N2：幂等重复点提交后让服务可见路径视图立即回到库内首次确认值。
+
+    不改动 ``CableLossService.commit_path_point`` 本体：仅在生产组合根开启续测存档
+    时包装实例级 ``commit_path_point``，当 ``idempotent_duplicate=True`` 时调用既有
+    ``_refresh_losses_from_committed`` 以持久点重建内存路径字典。
+    """
+    service = use_case._service
+    original_commit = service.commit_path_point
+
+    def commit_path_point(*args: Any, **kwargs: Any) -> Any:
+        result = original_commit(*args, **kwargs)
+        if result is not None and bool(getattr(result, "idempotent_duplicate", False)):
+            service._refresh_losses_from_committed()
+        return result
+
+    service.commit_path_point = commit_path_point
+
+
+def _wrap_resume_method_with_lease(
+    use_case: Any,
+    method_name: str,
+    *,
+    ownership: Any,
+    run_id: str,
+    store: Any,
+    stage_task_id: str,
+) -> None:
+    """让续测用例的测量入口在持有 S1.4b 租约时执行（调用方已持租约则直接复用）。"""
+    original = getattr(use_case, method_name)
+    if not callable(original):
+        return
+
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        external_lease = kwargs.pop("_resume_lease", None)
+        if external_lease is not None and getattr(external_lease, "held", False):
+            lease_cm: AbstractContextManager[Any] = _NullLeaseContext(external_lease)
+        else:
+            lease_cm = ownership.session(run_id, store)
+        with lease_cm as lease:
+            previous_lease = use_case._lease
+            previous_coord_lease = use_case._interruptions.lease
+            use_case._lease = lease
+            use_case._interruptions.lease = lease
+            clean = False
+            try:
+                result = original(*args, **kwargs)
+                clean = True
+                return result
+            finally:
+                use_case._lease = previous_lease
+                use_case._interruptions.lease = previous_coord_lease
+                open_map = getattr(lease, "_open_attempts", None) or {}
+                if (
+                    clean
+                    and getattr(lease, "held", False)
+                    and stage_task_id in open_map
+                ):
+                    try:
+                        lease.close_attempt(
+                            stage_task_id, kind=InterruptionKind.NORMAL_EXIT
+                        )
+                    except (ResumeStoreError, OSError, ValueError) as close_error:
+                        logger.warning(
+                            "正常等待边界关闭测量尝试失败 stage_task_id=%s: %s",
+                            stage_task_id,
+                            close_error,
+                        )
+
+    setattr(use_case, method_name, wrapped)
+
+
+class _NullLeaseContext(AbstractContextManager[Any]):
+    def __init__(self, lease: Any) -> None:
+        self._lease = lease
+
+    def __enter__(self) -> Any:
+        return self._lease
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        return False
+
+
+def _simulation_root_for_paths(paths: Any) -> Path:
+    """推导 ``is_simulated_run`` 所需的 ``default_simulation_root``（不含 ``runs`` 层）。
+
+    仿真 worker 注入的 ``paths`` 是 ``PathService.simulation_paths``（其 ``root`` 本身即
+    ``<数据根>/temp/simulation_runs``）；正式路径服务则经 ``simulation_root`` 派生。
+    """
+    if isinstance(paths, PathService):
+        root = Path(paths.root).resolve()
+        if root.name == "simulation_runs" and root.parent.name == "temp":
+            return root
+        return Path(paths.simulation_root).resolve()
+    return Path(DEFAULT_PATHS.simulation_root).resolve()
+
+
+def _is_simulated_prepared_run(prepared_run: Any, paths: Any = None) -> bool:
+    """用权威 ``application.simulation_run.is_simulated_run`` 判定一次性仿真运行。
+
+    与 ``load_prepared_run`` / ``connect_instruments`` 的仿真守卫同一判据：运行目录位于
+    仿真根下或 manifest 已登记 ``inputs/simulation.json`` 标记；标记损坏时由上游失败关闭。
+    """
+    repository = getattr(prepared_run, "run_repository", None)
+    run_id = (
+        getattr(getattr(prepared_run, "context", None), "run_id", None)
+        or getattr(prepared_run, "run_id", None)
+    )
+    run_dir = getattr(prepared_run, "run_directory", None)
+    default_sim_root = _simulation_root_for_paths(paths)
+    if run_dir is not None and default_sim_root is not None:
+        if Path(run_dir).resolve().is_relative_to(Path(default_sim_root).resolve()):
+            return True
+    if repository is not None and callable(getattr(repository, "layout", None)):
+        layout = repository.layout(run_id)
+        if not Path(layout.manifest_path).is_file():
+            # 纯内存/未落盘 run_id（无 manifest 文件）不可能有已登记仿真标记。
+            return False
+    return bool(
+        is_simulated_run(
+            repository,
+            run_id,
+            run_directory=run_dir,
+            default_simulation_root=default_sim_root,
+        )
+    )
+
+
+def _simulation_root_has_container(default_simulation_root: Path, run_id: str) -> bool:
+    """判断 ``default_simulation_root/runs/<run_id>`` 是否存在真实仿真容器目录。"""
+    if not run_id or Path(run_id).name != run_id or "/" in run_id or "\\" in run_id:
+        return False
+    root_resolved = Path(default_simulation_root).resolve()
+    candidate = (root_resolved / "runs" / run_id).resolve()
+    return candidate.is_dir() and candidate.is_relative_to(root_resolved)
+
+
+def _is_simulated_container_repository(
+    repository: Any, run_id: str, default_simulation_root: Path
+) -> bool:
+    """对已知 ``run_id`` 的运行容器做仿真判据核验（供生产续测三入口失败关闭使用）。
+
+    容器 ``manifest`` 文件不存在（例如纯内存 store 或未落盘 ``run_id``）时返回 ``False``，
+    交由既有 B6/库不存在分支报告原有错误；目录或已登记仿真标记判据完全复用权威
+    ``is_simulated_run``（使用本容器自身 ``run_directory``）；manifest 存在但损坏、或
+    已登记仿真标记校验失败时向上抛出异常，由调用方失败关闭。
+    """
+    if repository is None or not callable(getattr(repository, "load_manifest", None)):
+        return False
+    run_dir = None
+    if callable(getattr(repository, "layout", None)):
+        layout = repository.layout(run_id)
+        run_dir = layout.run_directory
+        if not Path(layout.manifest_path).is_file():
+            return False
+    return bool(
+        is_simulated_run(
+            repository,
+            run_id,
+            run_directory=run_dir,
+            default_simulation_root=default_simulation_root,
+        )
+    )
+
+
+def _bind_resume_use_case_lease_calls(
+    use_case: Any, options: dict[str, Any], *, is_cable_loss: bool = False
+) -> Any:
+    if is_cable_loss:
+        _wrap_cable_loss_idempotent_refresh(use_case)
+    names = ["measure_all_frequencies"]
+    if is_cable_loss:
+        names.extend(["continue_to_step2", "finish_pending_stop"])
+    for name in names:
+        _wrap_resume_method_with_lease(
+            use_case,
+            name,
+            ownership=options["ownership"],
+            run_id=use_case.run_id,
+            store=options["store"],
+            stage_task_id=options["stage_task_id"],
+        )
+    return use_case
+
+
+def create_cable_loss_measurement(
+    *,
+    prepared_run: PreparedRun,
+    enable_resume_archive: bool = False,
+    **callbacks: Any,
+) -> Any:
     """装配线损测量用例：运行契约是唯一权威。
 
     硬件配置一律来自 ``prepared_run`` 的冻结快照，没有第二个配置来源：本函数不解析、
     也不接收硬件配置路径，端口由 :func:`connect_instruments` 按运行快照装配（D12）。
+
+    ``enable_resume_archive`` 由生产组合根显式注入为 ``True`` 时，对非仿真正式
+    ``PreparedRun`` 按 ``{run_id}:cable_loss`` 创建/复用阶段任务存档并显式传入
+    ``resume_store``、``stage_task_id``、``grid`` 与事件/停机依赖；默认 ``False`` 保持
+    旧调用方行为不变。一次性仿真运行（``is_simulated_run``）复用同一工厂、用例、阶段
+    记录与归档契约流程，但不建立真实设备续测 SQLite 租约存档，避免仿真回放时序失真
+    或仿真结果成为真实设备续测依据。
     """
     prepared_run = require_run_contract(prepared_run)
     callbacks.update(
@@ -758,12 +1184,39 @@ def create_cable_loss_measurement(*, prepared_run: PreparedRun, **callbacks: Any
         # 运行固定使用运行目录内冻结的硬件配置；连接仪器前分别按领域和硬件两套
         # 职责校验冻结快照，避免用被篡改或损坏的快照打开仪器。
         _ensure_run_snapshots_are_intact(prepared_run)
+        resume_options = None
+        request_overrides: dict[str, Any] = {}
+        if (
+            enable_resume_archive
+            and isinstance(prepared_run, PreparedRun)
+            and not _is_simulated_prepared_run(prepared_run, callbacks.get("paths"))
+        ):
+            resume_options = _prepare_resume_options(
+                prepared_run,
+                callbacks.get("paths"),
+                "cable_loss",
+                session_ownership=callbacks.get("session_ownership"),
+            )
+            request_overrides["stage_recorder"] = resume_options["stage_recorder"]
+            request_overrides["archival_service"] = resume_options["archival_service"]
         if owned_port:
             callbacks["measurement_port"] = connect_instruments(prepared_run)
         callbacks["owns_measurement_port"] = owned_port
         callbacks.setdefault("result_repository", FileMeasurementResultRepository(paths=callbacks.get("paths") or DEFAULT_PATHS))
         callbacks.setdefault("event_sink", _CallbackEventSink(callbacks))
-        request = CableLossMeasurementRequest(**_request_kwargs(prepared_run, callbacks))
+        request = CableLossMeasurementRequest(
+            **{**_request_kwargs(prepared_run, callbacks), **request_overrides}
+        )
+        if resume_options is not None:
+            use_case = CableLossUseCase(
+                request,
+                sleep_fn=callbacks.get("sleep_fn"),
+                resume_store=resume_options["store"],
+                stage_task_id=resume_options["stage_task_id"],
+                grid=resume_options["grid"],
+                session_ownership=resume_options["ownership"],
+            )
+            return _bind_resume_use_case_lease_calls(use_case, resume_options, is_cable_loss=True)
         return CableLossUseCase(request, sleep_fn=callbacks.get("sleep_fn"))
     except Exception as error:
         if owned_port and callbacks.get("measurement_port") is not None:
@@ -776,6 +1229,7 @@ def create_driver_mapping_measurement(
     prepared_run: PreparedRun,
     cable_loss_path: Path | str | None = None,
     cable_loss_digest: StageResultDigest | None = None,
+    enable_resume_archive: bool = False,
     **callbacks: Any,
 ) -> Any:
     """装配驱动映射测量用例：运行契约是唯一运行权威，线损可显式选择。
@@ -820,22 +1274,52 @@ def create_driver_mapping_measurement(
             cable_loss_digest=cable_loss_digest,
             before_adoption=lambda: _ensure_run_snapshots_are_intact(prepared_run),
         )
+        resume_options = None
+        request_overrides: dict[str, Any] = {}
+        if (
+            enable_resume_archive
+            and isinstance(prepared_run, PreparedRun)
+            and not _is_simulated_prepared_run(prepared_run, paths)
+        ):
+            resume_options = _prepare_resume_options(
+                prepared_run,
+                paths,
+                "driver_mapping",
+                cable_loss_path=cable_loss_path,
+                session_ownership=callbacks.get("session_ownership"),
+            )
+            request_overrides["stage_recorder"] = resume_options["stage_recorder"]
+            request_overrides["archival_service"] = resume_options["archival_service"]
         if owned_port:
             callbacks["measurement_port"] = connect_instruments(prepared_run)
         callbacks["owns_measurement_port"] = owned_port
         callbacks["result_repository"] = repository
         callbacks["input_reader"] = input_reader
         callbacks.setdefault("event_sink", _CallbackEventSink(callbacks))
-        request = DriverPowerMappingRequest(
+        base_kwargs = {
             **_request_kwargs(
                 prepared_run,
                 callbacks,
                 cable_loss_path=cable_loss_path,
                 cable_loss_digest=cable_loss_digest,
             ),
+            **request_overrides,
+        }
+        request = DriverPowerMappingRequest(
+            **base_kwargs,
             # 预检读取并校验过的同一份线损文档：用例直接复用，不再二次读取。
             loss_data=loss_data,
         )
+        if resume_options is not None:
+            use_case = DriverPowerMappingUseCase(
+                request,
+                sleep_fn=callbacks.get("sleep_fn"),
+                resume_store=resume_options["store"],
+                stage_task_id=resume_options["stage_task_id"],
+                grid=resume_options["grid"],
+                session_ownership=resume_options["ownership"],
+            )
+            return _bind_resume_use_case_lease_calls(use_case, resume_options)
         return DriverPowerMappingUseCase(request, sleep_fn=callbacks.get("sleep_fn"))
     except Exception as error:
         if owned_port:
@@ -852,6 +1336,7 @@ def create_amplifier_measurement(
     driver_mapping_path: Path | str | None = None,
     cable_loss_digest: StageResultDigest | None = None,
     driver_mapping_digest: StageResultDigest | None = None,
+    enable_resume_archive: bool = False,
     **callbacks: Any,
 ) -> Any:
     """装配主功放测量用例：运行契约是唯一运行权威，校准输入可显式选择。
@@ -912,13 +1397,29 @@ def create_amplifier_measurement(
         inputs = AmplifierMeasurementInputs.from_run_configuration(
             prepared_run.configuration
         )
+        resume_options = None
+        request_overrides: dict[str, Any] = {}
+        if (
+            enable_resume_archive
+            and isinstance(prepared_run, PreparedRun)
+            and not _is_simulated_prepared_run(prepared_run, paths)
+        ):
+            resume_options = _prepare_resume_options(
+                prepared_run,
+                paths,
+                "amplifier",
+                cable_loss_path=cable_loss_path,
+                session_ownership=callbacks.get("session_ownership"),
+            )
+            request_overrides["stage_recorder"] = resume_options["stage_recorder"]
+            request_overrides["archival_service"] = resume_options["archival_service"]
         if owned_port:
             callbacks["measurement_port"] = connect_instruments(prepared_run)
         callbacks["owns_measurement_port"] = owned_port
         callbacks["result_repository"] = repository
         callbacks["input_reader"] = input_reader
         callbacks.setdefault("event_sink", _CallbackEventSink(callbacks))
-        request = AmplifierMeasurementRequest(
+        base_kwargs = {
             **_request_kwargs(
                 prepared_run,
                 callbacks,
@@ -927,10 +1428,24 @@ def create_amplifier_measurement(
                 cable_loss_digest=cable_loss_digest,
                 driver_mapping_digest=driver_mapping_digest,
             ),
+            **request_overrides,
+        }
+        request = AmplifierMeasurementRequest(
+            **base_kwargs,
             inputs=inputs,
             # 预检已经读取并校验过同一份校准输入；用例直接复用，不再二次读取。
             calibration_inputs=calibration_inputs,
         )
+        if resume_options is not None:
+            use_case = AmplifierMeasurementUseCase(
+                request,
+                sleep_fn=callbacks.get("sleep_fn"),
+                resume_store=resume_options["store"],
+                stage_task_id=resume_options["stage_task_id"],
+                grid=resume_options["grid"],
+                session_ownership=resume_options["ownership"],
+            )
+            return _bind_resume_use_case_lease_calls(use_case, resume_options)
         return AmplifierMeasurementUseCase(request, sleep_fn=callbacks.get("sleep_fn"))
     except Exception as error:
         if owned_port and callbacks.get("measurement_port") is not None:
@@ -985,26 +1500,115 @@ def _default_restart_store_factory(path: Path) -> SqliteResumeStore:
     return SqliteResumeStore.for_production(Path(path), create_schema=True)
 
 
+class _RoutedDefaultManagementStore:
+    """跨容器管理服务默认句柄占位：仅满足端口形状，实际路由经 ``resume_store_factory``。
+
+    ``ResumeManagementService`` 在注入 ``run_repository`` 与 ``resume_store_factory``
+    后，所有读写都经 ``self._store(run_id)`` 按目标容器布局定位库；本对象绝不承担
+    整运行删除职责，也不暴露 ``delete_run`` 等整运行旁路。
+    """
+
+    def __init__(self, run_repository: Any) -> None:
+        self._run_repository = run_repository
+
+    def _target(self, stage_task_id: str) -> SqliteResumeStore:
+        run_id, _stage = parse_stage_task_id(stage_task_id)
+        return open_resume_store(self._run_repository, run_id, create_schema=False)
+
+    def save_attempt(self, stage_task_id: str, *args: Any, **kwargs: Any) -> Any:
+        return self._target(stage_task_id).save_attempt(stage_task_id, *args, **kwargs)
+
+    def retire_unfinished_task(self, stage_task_id: str, *args: Any, **kwargs: Any) -> Any:
+        return self._target(stage_task_id).retire_unfinished_task(
+            stage_task_id, *args, **kwargs
+        )
+
+    def create_task(self, request: CreateResumeTaskRequest) -> Any:
+        stage_task_id = request.identity.stage_task_id
+        return self._target(stage_task_id).create_task(request)
+
+    def update_display_name(self, stage_task_id: str, *args: Any, **kwargs: Any) -> Any:
+        return self._target(stage_task_id).update_display_name(
+            stage_task_id, *args, **kwargs
+        )
+
+
+def _is_publish_recovery_window_status(
+    status_value: Any, *, intent_pending: bool = False
+) -> bool:
+    """只读预筛：仅发布/对账窗口允许非显式继续入口触发 S4.1（普通 MEASURING 绝不由管理/启动写入）。
+
+    包含：``PENDING_PUBLISH``/``PENDING_DELIVERY``/``DELIVERY_FAILED``/``REPAIRING``、
+    带未完成 publish intent 的任务，或 manifest 已登记但交付态未收敛的 DELIVERED 对账窗口。
+    普通测量中 ``MEASURING``（无 pending intent）与非矛盾 ``DELIVERED`` 一律返回 False。
+    """
+    raw = getattr(status_value, "value", status_value)
+    if raw is None:
+        return False
+    text = str(raw)
+    if text in (
+        TaskDeliveryStatus.PENDING_PUBLISH.value,
+        TaskDeliveryStatus.PENDING_DELIVERY.value,
+        TaskDeliveryStatus.DELIVERY_FAILED.value,
+        TaskDeliveryStatus.REPAIRING.value,
+    ):
+        return True
+    return bool(intent_pending and text != TaskDeliveryStatus.MEASURING.value)
+
+
+class _ManagedWriteResumeManagementService(ResumeManagementService):
+    """生产 ``ResumeManagementPort``：在「重新开始」这一管理写入动作后驱动原目标管理恢复。
+
+    - 只挂 ``restart_task``（不挂 ``rename_task``/``delete_task``，不改冻结端口签名）：
+      重启动作针对明确的 ``original_stage_task_id`` 管理写入，且重启本身只读原库（在新容器
+      写快照），返回后原容器无本流程持锁；
+    - 具体是否触发、如何只在已持有效 ``ResumeSessionLease`` 内执行 S4.1 R1–R5/W1–W7，
+      全部委托组合根 ``ProductionResumeServices.run_management_recovery_for_target``，
+      本类不复制任何 S4.1 规则。
+    """
+
+    _post_restart_recovery_hook: Callable[[str], Any] | None = None
+
+    def restart_task(self, request: Any) -> Any:
+        detail = super().restart_task(request)
+        hook = self._post_restart_recovery_hook
+        if callable(hook) and isinstance(request, RestartResumeTaskRequest):
+            hook(request.original_stage_task_id)
+        return detail
+
+
 def create_resume_management_service(
     *,
-    store: Any,
+    store: Any = None,
     run_repository: Any,
     ownership: Any = None,
     storage_locks: Any = None,
     clock: Callable[[], str] | None = None,
 ) -> ResumeManagementService:
-    """装配 S1.4b/e 管理写入服务（只含 S1.1 端口方法，无端口外继续旁路）。"""
+    """装配 S1.4b/e 管理写入服务（只含 S1.1 端口方法，无端口外继续旁路）。
+
+    生产组合根必须显式注入 ``run_repository``；``resume_store_factory`` 固定
+    ``create_schema=False``、``restart_store_factory`` 固定 ``create_schema=True``
+    （仅供重启全新容器建库），绝不注入整运行删除端口或 ``store_for_run``。
+    """
     resolved_ownership = ownership or create_resume_session_ownership(
         run_repository=run_repository
     )
-    return ResumeManagementService(
-        store,
+    default_store = (
+        store if store is not None else _RoutedDefaultManagementStore(run_repository)
+    )
+    return _ManagedWriteResumeManagementService(
+        default_store,
         ownership=resolved_ownership,
         storage_locks=storage_locks if storage_locks is not None else run_repository,
         clock=clock,
         run_repository=run_repository,
-        resume_store_factory=_default_resume_store_factory,
-        restart_store_factory=_default_restart_store_factory,
+        resume_store_factory=lambda db_path: SqliteResumeStore.for_production(
+            Path(db_path), create_schema=False
+        ),
+        restart_store_factory=lambda db_path: SqliteResumeStore.for_production(
+            Path(db_path), create_schema=True
+        ),
     )
 
 
@@ -1040,6 +1644,15 @@ def build_frozen_prepared_run(
     )
 
 
+def _unconfirmed_path2_default(_path: str) -> bool:
+    """默认路径 2 确认回调：绝不代替操作者自动确认（恒返回 False）。
+
+    保留可调用形态是为了与 S3.2 ``path2_confirm_fn`` 契约兼容；只有操作者显式勾选
+    ``path2_confirmed=True`` 或调用方显式注入确认回调时，续测才会进入路径 2。
+    """
+    return False
+
+
 def create_resume_safety_gate(
     *,
     run_repository: Any,
@@ -1060,6 +1673,9 @@ def create_resume_safety_gate(
     stage_probe: Callable[[str, Any], None] | None = None,
     mode: str = "hardware",
     simulation_readings: Any = None,
+    store_for_run: Callable[[str], Any] | None = None,
+    enable_delivery_archive: bool = False,
+    real_device_resume_enabled: bool = False,
 ) -> ResumeSafetyGate:
     """装配 S3.2 ``ResumeSafetyGate``（Widgets/Quick/仿真共用同一应用端口契约）。
 
@@ -1078,14 +1694,15 @@ def create_resume_safety_gate(
     resolved_ownership = ownership or create_resume_session_ownership(
         run_repository=run_repository
     )
+    resolved_paths = paths or DEFAULT_PATHS
 
-    def store_for_run(run_id: str) -> Any:
+    def _store_for_run_resolver(run_id: str) -> Any:
+        if store_for_run is not None:
+            return store_for_run(run_id)
         if store is not None:
             return store
-        return open_resume_store(run_repository, run_id)
+        return open_resume_store(run_repository, run_id, create_schema=False)
 
-    if store is None:
-        raise ValueError("create_resume_safety_gate 需要显式传入目标容器的 store（用于管理写入服务默认句柄）")
     resolved_management = management_service or create_resume_management_service(
         store=store,
         run_repository=run_repository,
@@ -1100,8 +1717,30 @@ def create_resume_safety_gate(
             if simulation_readings is not None:
                 from instrument.simulation_port import SimulationRunPort
 
-                return SimulationRunPort(simulation_readings)
+                sim_port = SimulationRunPort(simulation_readings)
+                sim_stage_types = {
+                    "cable_loss": MeasurementType.CABLE_LOSS,
+                    "driver_mapping": MeasurementType.DRIVER_POWER_MAPPING,
+                    "amplifier": MeasurementType.AMPLIFIER,
+                }
+                sim_port.activate(sim_stage_types.get(request.stage, MeasurementType.CABLE_LOSS))
+                return sim_port
             return create_measurement_port(None, mode="simulation")
+        # 真实设备端口装配授权门（计划红线：未获另行授权不启用真实设备主动续测）。
+        # 未注入仿真/模型 instrument_port_factory 且非 mode="simulation" 时，默认一律拒绝
+        # 进入任何真实硬件连接函数（connect_instruments / mode="hardware" create_measurement_port），
+        # 即使调用方绕过安全门直接触发会话工厂 _connect_port 也保持失败关闭。
+        if not real_device_resume_enabled:
+            sid_text = getattr(request, "stage_task_id", None) or (
+                f"{getattr(request, 'run_id', '')}:{getattr(request, 'stage', '')}"
+            )
+            raise ResumeSafetyGateError(
+                "未获另行授权，生产默认安全门拒绝连接真实设备进行主动续测"
+                "（real_device_resume_not_authorized）",
+                stage_task_id=sid_text or None,
+                reason_code="real_device_resume_not_authorized",
+                blocking_reasons=("real_device_resume_not_authorized",),
+            )
         # 硬件模式：任务副本冻结配置/硬件快照构造 PreparedRun；若容器硬件快照与任务副本
         # 一致则走完整 manifest 校验的 connect_instruments，否则按任务副本硬件快照装配。
         prepared = build_frozen_prepared_run(
@@ -1113,7 +1752,10 @@ def create_resume_safety_gate(
         current_hw = load_hardware_config(run_repository, request.run_id)
         if current_hw == dict(request.hardware_config):
             return connect_instruments(prepared)
-        reject_simulated_prepared_run(prepared, default_simulation_root=DEFAULT_PATHS.simulation_root)
+        reject_simulated_prepared_run(
+            prepared,
+            default_simulation_root=_simulation_root_for_paths(resolved_paths),
+        )
         return create_measurement_port(
             dict(request.hardware_config),
             mode="hardware",
@@ -1134,7 +1776,6 @@ def create_resume_safety_gate(
             raise
 
     resolved_session_factory = session_factory or _default_session_factory
-    resolved_paths = paths or DEFAULT_PATHS
     owned_port_refs: list[Any] = []
     if session_factory is None:
         base_session_factory = _default_session_factory
@@ -1202,6 +1843,15 @@ def create_resume_safety_gate(
             cleanup_port = SafetyCleanupAdapter(port)
             result_repo = FileMeasurementResultRepository(paths=resolved_paths)
             stage_repo = FileStageResultRepository(paths=resolved_paths)
+            delivery_archival = (
+                _resume_archival_service(
+                    run_repository,
+                    stage_repo,
+                    _stage_recorder(prepared, resolved_paths),
+                )
+                if enable_delivery_archive
+                else None
+            )
             # 续测权威生命周期在阶段任务库内；不把当前阶段未完成阶段误归档到旧 manifest。
             base_kwargs = dict(
                 configuration=configuration,
@@ -1217,7 +1867,7 @@ def create_resume_safety_gate(
                 result_repository=result_repo,
                 stage_result_repository=stage_repo,
                 stage_artifact_repository=None,
-                archival_service=None,
+                archival_service=delivery_archival,
                 safety_options={
                     # 默认会话工厂（含注入 instrument_port_factory）为本次继续新建的端口：
                     # 由用例在正常/异常收尾时释放 RF、电源与 VISA 连接，避免 keep-open 或
@@ -1238,6 +1888,8 @@ def create_resume_safety_gate(
                     grid=context.grid,
                     lease=context.lease,
                 )
+                if enable_delivery_archive:
+                    _wrap_cable_loss_idempotent_refresh(uc)
                 return run_cable_loss_resume(uc, context)
 
             if context.stage == "driver_mapping":
@@ -1274,9 +1926,9 @@ def create_resume_safety_gate(
 
         return _run
 
-    return ResumeSafetyGate(
+    gate = _ProductionResumeSafetyGate(
         store=store,
-        store_for_run=store_for_run,
+        store_for_run=_store_for_run_resolver,
         ownership=resolved_ownership,
         safety_port=safety_port,
         run_repository=run_repository,
@@ -1291,6 +1943,327 @@ def create_resume_safety_gate(
         safe_start_power_dbm=safe_start_power_dbm,
         stage_probe=stage_probe,
     )
+    gate.paths = paths
+    gate._real_device_resume_enabled = bool(real_device_resume_enabled)
+    gate._simulation_or_injected_ports = bool(
+        mode == "simulation"
+        or instrument_port_factory is not None
+        or session_factory is not None
+    )
+    return gate
+
+
+class _ProductionResumeSafetyGate(ResumeSafetyGate):
+    """生产组合根 S3.2 安全门：网格解析 + 显式继续门内单租约接入 S4.1 R1–R5/W1–W7。
+
+    - 未绑定 ``_recovery_owner``（如直接调用 ``create_resume_safety_gate`` 默认构造）时
+      行为与 S3.2 原门完全一致；
+    - 绑定后 ``explicit_continue``（UI 点击真实入口）与 ``continue_with_lease`` 汇聚到
+      ``_continue_held``：门自己获取唯一一次 ``ResumeSessionLease``（调用方已传 ``lease``
+      时不重复进入）；普通 ``MEASURING`` 且无 pending intent 的任务完全走原 S3.2 七类矩阵
+      测量路径（绝不提前做发布恢复写）；发布/对账窗口在同一 ``lease.store`` 上先核对
+      S3.2 操作者确认矩阵（``check``）与冻结配置/校准正文 SHA-256，通过后再在同一 ``lease``
+      内委托 ``ProductionResumeServices._run_s41_under_lease``（零仪器、不开测量尝试）；
+    - B6 物理完整性/非法交付状态在取租约前经只读 store 前置拒绝，库字节与锁均零变化。
+    """
+
+    _recovery_owner: Any = None
+    _recovery_call_options: Mapping[str, Any] | None = None
+    _real_device_resume_enabled: bool = False
+    _simulation_or_injected_ports: bool = False
+
+    def _real_device_resume_refusal(self, sid: str) -> ResumeSafetyGateError:
+        return ResumeSafetyGateError(
+            "未获另行授权，生产默认安全门未启用真实设备主动续测（real_device_resume_not_authorized），"
+            "已拒绝进入会话租约与仪器连接；请使用仿真/注入仿真端口或先取得实机授权",
+            stage_task_id=sid,
+            reason_code="real_device_resume_not_authorized",
+            blocking_reasons=("real_device_resume_not_authorized",),
+        )
+
+    def _assert_real_device_resume_allowed(self, sid: str) -> None:
+        if not self._real_device_resume_enabled and not self._simulation_or_injected_ports:
+            raise self._real_device_resume_refusal(sid)
+
+    def _resolve_grid(
+        self, stage_task_id: str, grid: PlannedMeasurementGrid | None
+    ) -> PlannedMeasurementGrid | None:
+        resolved = super()._resolve_grid(stage_task_id, grid)
+        if resolved is not None:
+            return resolved
+        run_id, _stage = parse_stage_task_id(stage_task_id)
+        target_store = self._store_for_run(run_id)
+        snapshot = target_store.read_formal_publish_snapshot(stage_task_id)
+        loaded = snapshot.get("grid") if isinstance(snapshot, Mapping) else None
+        return loaded if isinstance(loaded, PlannedMeasurementGrid) else None
+
+    def _b6_safety_report(self, sid: str, reason: str) -> Any:
+        """构造不通过的合规七类报告（全部确认默认 False，矩阵自身必不通过，不伪造通过）。"""
+        opts_probe = ExplicitContinueRequest(stage_task_id=sid)
+        cfg_doc = FrozenDocument(
+            stage_task_id=sid,
+            kind=FrozenDocumentKind.CONFIG,
+            schema_version="stage-config/1.0",
+            body=b"{}",
+        )
+        base_report = self.evaluate_matrix(opts_probe, summary=None, config_document=cfg_doc)
+        return replace(
+            base_report,
+            checked_at=self._clock(),
+            safety_check_id=self._new_safety_check_id(sid, self._clock()),
+            blocking_reasons=(reason,),
+        )
+
+    def _b6_error(self, sid: str, reason: str) -> ResumeSafetyGateError:
+        return ResumeSafetyGateError(
+            f"续测物理完整性预检拒绝（已零写保留现场）: {reason}",
+            stage_task_id=sid,
+            reason_code=reason or "publish_recovery_refused",
+            blocking_reasons=(reason or "publish_recovery_refused",),
+            report=self._b6_safety_report(sid, reason),
+        )
+
+    def _reject_simulated_stage_task(self, run_id: str, sid: str) -> None:
+        """仿真运行（或仿真标记不可核验）绝不作为真实设备续测依据（失败关闭，零租约零写）。"""
+        default_sim_root = _simulation_root_for_paths(getattr(self, "paths", None))
+        if _simulation_root_has_container(default_sim_root, run_id):
+            raise ResumeSafetyGateError(
+                f"运行 {run_id} 是仿真根下的一次性仿真运行：仿真结果不得作为真实设备续测依据",
+                stage_task_id=sid,
+                reason_code="simulation_run_not_resume_basis",
+                blocking_reasons=("simulation_run_not_resume_basis",),
+            )
+        try:
+            is_sim = _is_simulated_container_repository(
+                self.run_repository, run_id, default_sim_root
+            )
+        except _RECOVERY_BOUNDARY_ERRORS as error:
+            raise ResumeSafetyGateError(
+                f"无法证明运行 {run_id} 非仿真运行，拒绝作为真实设备续测依据: {error}",
+                stage_task_id=sid,
+                reason_code="simulation_marker_unverifiable",
+                blocking_reasons=("simulation_marker_unverifiable",),
+            ) from error
+        if is_sim:
+            raise ResumeSafetyGateError(
+                f"运行 {run_id} 是一次性仿真运行：仿真结果不得作为真实设备续测依据",
+                stage_task_id=sid,
+                reason_code="simulation_run_not_resume_basis",
+                blocking_reasons=("simulation_run_not_resume_basis",),
+            )
+
+    def explicit_continue(self, request: Any, **kwargs: Any) -> Any:
+        owner = self._recovery_owner
+        if owner is not None and kwargs.get("lease") is None:
+            opts = self._coerce_options(
+                request,
+                **{
+                    k: kwargs[k]
+                    for k in (
+                        "dut_confirmed",
+                        "original_data_applicable",
+                        "config_action",
+                        "config_mismatch_observed",
+                        "calibration_source_changed",
+                        "restart_request",
+                    )
+                    if k in kwargs
+                },
+            )
+            if opts.config_action != "new_task":
+                sid = opts.stage_task_id
+                run_id, _stage = parse_stage_task_id(sid)
+                self._reject_simulated_stage_task(run_id, sid)
+                ro_store = open_resume_store(
+                    self.run_repository, run_id, read_only=True, create_schema=False
+                )
+                preflight = formal_publish_intent._preflight_integrity_guard(ro_store, sid)
+                if preflight is not None:
+                    raise self._b6_error(sid, str(preflight[0]))
+                # 实机主动续测授权边界（阻断 4）：对于将走真实测量循环（连接/上电/开测）的目标，
+                # 未授权生产默认门在进入 ownership.session 租约（会重整 ACTIVE 写库）之前即拒绝，
+                # 保持零租约、零仪器、.db/-wal/-shm 零字节变化。
+                # 发布/交付对账窗口本身零仪器、不开测，仍进入 S3.2 门内完整七类矩阵把关与恢复。
+                if not self._real_device_resume_enabled and not self._simulation_or_injected_ports:
+                    summary = ro_store.read_summary(sid)
+                    status_val = getattr(summary.delivery_status, "value", summary.delivery_status)
+                    needs_recovery = bool(owner._needs_recovery_window(ro_store, sid))
+                    if status_val == TaskDeliveryStatus.MEASURING.value and not needs_recovery:
+                        # 先只读核对完整七类矩阵（不写库、不取租约）：未勾全确认项时给出矩阵具体阻断原因；
+                        # 确认齐全仍属未授权实机主动续测时给出 real_device_resume_not_authorized。
+                        # 两条分支都在 ownership.session 之前抛出，.db/-wal/-shm 与锁均零变化。
+                        detail = ro_store.load_task(sid)
+                        cfg_doc = ro_store.read_frozen_document(sid, FrozenDocumentKind.CONFIG)
+                        cal_ref = next(
+                            (r for r in detail.frozen_documents if r.kind is FrozenDocumentKind.CALIBRATION),
+                            None,
+                        )
+                        cal_doc = (
+                            ro_store.read_frozen_document(sid, FrozenDocumentKind.CALIBRATION)
+                            if (cal_ref is not None or summary.frozen_calibration_sha256 is not None)
+                            else None
+                        )
+                        container_mismatch, _mm_reason = self._check_container_config_snapshot(run_id, cfg_doc)
+                        pre_matrix = self.evaluate_matrix(
+                            opts,
+                            summary=summary,
+                            config_document=cfg_doc,
+                            calibration_document=cal_doc,
+                            calibration_ref_sha256=cal_ref.sha256 if cal_ref is not None else None,
+                            calibration_ref_size=cal_ref.byte_size if cal_ref is not None else None,
+                            container_mismatch=container_mismatch,
+                        )
+                        if not pre_matrix.passed:
+                            raise ResumeSafetyGateError(
+                                f"续测前 S3.2 安全矩阵检查未通过，未进入租约且仪器未连接: {', '.join(pre_matrix.blocking_reasons)}",
+                                stage_task_id=sid,
+                                reason_code="safety_check_failed",
+                                blocking_reasons=pre_matrix.blocking_reasons,
+                                report=pre_matrix,
+                                check_result=pre_matrix.base_result,
+                            )
+                        raise self._real_device_resume_refusal(sid)
+        return super().explicit_continue(request, **kwargs)
+
+    def _continue_held(self, lease: Any, opts: Any, **kwargs: Any) -> Any:
+        owner = self._recovery_owner
+        config_action = getattr(opts, "config_action", None)
+        if owner is None or config_action == "new_task":
+            return super()._continue_held(lease, opts, **kwargs)
+
+        sid = opts.stage_task_id
+        run_id, _stage = parse_stage_task_id(sid)
+        self._reject_simulated_stage_task(run_id, sid)
+        self._require_live_lease(lease, run_id)
+        target_store = lease.store
+
+        preflight = formal_publish_intent._preflight_integrity_guard(target_store, sid)
+        if preflight is not None:
+            raise self._b6_error(sid, str(preflight[0]))
+
+        needs_recovery, status_raw = owner._classify_lease_recovery_target(target_store, sid)
+        status_val = getattr(status_raw, "value", status_raw)
+        # 仅真正未完成测量（MEASURING 且无发布/对账窗口）走原 S3.2 测量路径；
+        # MEASURING 但有 pending intent（崩溃在测量完成/发布切换边界）与所有非 MEASURING
+        # （PENDING_PUBLISH / PENDING_DELIVERY / DELIVERY_FAILED / REPAIRING / DELIVERED 对账）
+        # 都在本方法同一租约内先过安全门再做 S4.1/S4.2 幂等恢复与交付收敛。
+        if not needs_recovery and status_val == TaskDeliveryStatus.MEASURING.value:
+            # 防御直接经 continue_with_lease / 传入 lease 绕过 explicit_continue 租约前预检的调用。
+            self._assert_real_device_resume_allowed(sid)
+            return super()._continue_held(lease, opts, **kwargs)
+
+        # 发布/对账恢复窗口（同一持有租约内、恢复写之前先做 S3.2 完整七类安全矩阵判定；零仪器、不开测量尝试）：
+        # 完整矩阵（与 S3.2 原 _continue_held 同一参数口径）为唯一判据：操作者确认项、DUT/接线/原数据适用性、
+        # 配置变化分支选择、保护清除、冻结配置/校准正文与引用 SHA-256 及容器配置快照核对全部通过才放行。
+        self._emit_probe("safety_check_begin", lease, sid)
+        summary = target_store.read_summary(sid)
+        detail = target_store.load_task(sid)
+        config_doc = target_store.read_frozen_document(sid, FrozenDocumentKind.CONFIG)
+        cal_ref = next(
+            (ref for ref in detail.frozen_documents if ref.kind is FrozenDocumentKind.CALIBRATION),
+            None,
+        )
+        summary_cal_sha = summary.frozen_calibration_sha256
+        cal_doc: FrozenDocument | None = None
+        if cal_ref is not None or summary_cal_sha is not None:
+            cal_doc = target_store.read_frozen_document(sid, FrozenDocumentKind.CALIBRATION)
+        container_mismatch, _mismatch_reason = self._check_container_config_snapshot(
+            run_id, config_doc
+        )
+        self._require_lease_still_held(lease)
+        full_report = self.evaluate_matrix(
+            opts,
+            summary=summary,
+            config_document=config_doc,
+            calibration_document=cal_doc,
+            calibration_ref_sha256=cal_ref.sha256 if cal_ref is not None else None,
+            calibration_ref_size=cal_ref.byte_size if cal_ref is not None else None,
+            container_mismatch=container_mismatch,
+        )
+        self._emit_probe("safety_check", lease, sid, {"passed": full_report.passed, "report": full_report})
+        if not full_report.passed:
+            raise ResumeSafetyGateError(
+                f"续测前 S3.2 安全矩阵检查未通过，未执行发布恢复且仪器未连接: {', '.join(full_report.blocking_reasons)}",
+                stage_task_id=sid,
+                reason_code="safety_check_failed",
+                blocking_reasons=full_report.blocking_reasons,
+                report=full_report,
+                check_result=full_report.base_result,
+            )
+        self._require_lease_still_held(lease)
+
+        cfg_ok = hashlib.sha256(config_doc.body).hexdigest() == summary.frozen_config_sha256
+        cal_ok = True
+        if summary_cal_sha is not None:
+            cal_ok = cal_doc is not None and (
+                hashlib.sha256(cal_doc.body).hexdigest() == summary_cal_sha
+            )
+        if not (cfg_ok and cal_ok):
+            reasons = []
+            if not cfg_ok:
+                reasons.append("frozen_config_mismatch")
+            if not cal_ok:
+                reasons.append("frozen_calibration_digest_mismatch")
+            raise ResumeSafetyGateError(
+                f"续测前冻结副本核对未通过: {', '.join(reasons)}",
+                stage_task_id=sid,
+                reason_code="safety_check_failed",
+                blocking_reasons=tuple(reasons),
+                report=full_report,
+                check_result=full_report.base_result,
+            )
+
+        call_opts = self._recovery_call_options or {}
+        self._require_lease_still_held(lease)
+        self._emit_probe("publish_recovery_begin", lease, sid, {"delivery_status": summary.delivery_status.value})
+        rec_outcome = owner._run_s41_under_lease(
+            entry="explicit_continue",
+            stage_task_id=sid,
+            store=target_store,
+            ledger_sink_extra=call_opts.get("ledger_sink_extra") or owner._external_ledger_sink,
+            hook=call_opts.get("hook"),
+            safety_check_passed=True,
+            retry_failed=bool(call_opts.get("retry_failed", False)),
+            repair=bool(call_opts.get("repair", False)),
+        )
+        self._require_lease_still_held(lease)
+        self._emit_probe("publish_recovery_done", lease, sid, {"window": rec_outcome.window, "success": rec_outcome.success})
+
+        if not rec_outcome.success:
+            err = ResumeSafetyGateError(
+                f"发布/交付恢复未收敛到已交付（已保留现场，未启动测量）: {rec_outcome.reason or rec_outcome.delivery_status or rec_outcome.window}",
+                stage_task_id=sid,
+                reason_code=(
+                    str(rec_outcome.intent.get("reason") or "publish_recovery_unresolved")
+                    if rec_outcome.unresolved and isinstance(rec_outcome.intent, Mapping)
+                    else "delivery_not_completed"
+                ),
+                blocking_reasons=(str(rec_outcome.reason or "publish_recovery_unresolved"),),
+                report=full_report,
+                check_result=full_report.base_result,
+            )
+            err.recovery_outcome = rec_outcome
+            raise err
+
+        return ExplicitContinueOutcome(
+            stage_task_id=sid,
+            action="publish_recovery",
+            safety_check_id=full_report.safety_check_id,
+            report=full_report,
+            start_position=None,
+            attempt_id=None,
+            recovery=None,
+            config_sha256=hashlib.sha256(config_doc.body).hexdigest(),
+            config_body=config_doc.body,
+            calibration_sha256=cal_doc.sha256 if cal_doc is not None else summary.frozen_calibration_sha256,
+            calibration_body=cal_doc.body if cal_doc is not None else None,
+            measurement_result=rec_outcome,
+            measurement_started=False,
+            measurement_completed=bool(
+                rec_outcome.success and rec_outcome.delivery_status == TaskDeliveryStatus.DELIVERED.value
+            ),
+            lease_used=lease,
+        )
 
 
 class _ResumeStartupPortFacade:
@@ -1515,7 +2488,12 @@ def _decode_resume_calibration_inputs(
             if own_kind == "driver_power_mapping" and driver_mapping is not None:
                 # 本行冻结驱放映射，线损取自同一库已完成交付的兄弟线损任务副本。
                 loss_data = (
-                    _sibling_cable_loss_inputs(store, run_id, target_frequencies=freqs)
+                    _sibling_cable_loss_inputs(
+                        store,
+                        run_id,
+                        target_frequencies=freqs,
+                        run_repository=run_repository,
+                    )
                     if store is not None
                     else None
                 )
@@ -1618,6 +2596,27 @@ def _sibling_cable_loss_inputs(
     run_id: str,
     *,
     target_frequencies: tuple[float, ...] = (),
+    run_repository: Any = None,
+) -> Mapping[str, Any] | None:
+    """优先从同库已完成交付的线损兄弟任务重建；兄弟行缺失时回退容器 manifest 已登记线损。"""
+    result = _sibling_cable_loss_inputs_from_store(
+        store, run_id, target_frequencies=target_frequencies
+    )
+    if result is not None:
+        return result
+    return _manifest_cable_loss_inputs(
+        run_repository,
+        run_id,
+        target_frequencies=target_frequencies,
+        paths=getattr(store, "_run_paths", None),
+    )
+
+
+def _sibling_cable_loss_inputs_from_store(
+    store: Any,
+    run_id: str,
+    *,
+    target_frequencies: tuple[float, ...] = (),
 ) -> Mapping[str, Any] | None:
     """从同一续测库内已完成交付的线损兄弟任务正式轮次重建线损校准文档。"""
     sid = f"{run_id}:cable_loss"
@@ -1691,6 +2690,30 @@ def _sibling_driver_mapping_input(
     目标功率网格取自兄弟任务自身冻结配置；每个频点选取最新完整有效非保护且目标点
     齐、具有不同 raw probe 支撑的扫描轮次，再通过正式输入校验生成 ``DriverMappingInput``。
     """
+    from_store = _sibling_driver_mapping_input_from_store(
+        store,
+        run_id,
+        run_repository,
+        target_frequencies=target_frequencies,
+    )
+    if from_store is not None:
+        return from_store
+    return _manifest_driver_mapping_input(
+        run_repository,
+        run_id,
+        target_frequencies=target_frequencies,
+        paths=getattr(store, "_run_paths", None),
+    )
+
+
+def _sibling_driver_mapping_input_from_store(
+    store: Any,
+    run_id: str,
+    run_repository: Any,
+    *,
+    target_frequencies: tuple[float, ...] = (),
+) -> DriverMappingInput | None:
+    """从同一续测库内已完成交付的驱放兄弟任务重建 ``DriverMappingInput``（不含 manifest 回退）。"""
     sid = f"{run_id}:driver_mapping"
     try:
         summary = store.read_summary(sid)
@@ -1851,3 +2874,1335 @@ def _sibling_driver_mapping_input(
         return dm_input
     except (ValueError, TypeError, KeyError):
         return None
+
+
+def _container_paths_for_repository(
+    run_repository: Any, explicit: PathService | None = None
+) -> PathService:
+    if explicit is not None:
+        return explicit
+    root = Path(run_repository.root).expanduser().resolve()
+    for parent in (root, *root.parents):
+        if parent.name == "test_results":
+            return PathService(parent.parent)
+    return DEFAULT_PATHS
+
+
+def _manifest_calibration_loaded(
+    run_repository: Any,
+    run_id: str,
+    stage: str,
+    *,
+    paths: PathService | None = None,
+) -> LoadedStageResult | None:
+    """只加载同一容器 manifest 已登记的指定阶段正式结果（经引用与阶段仓储双重校验）。"""
+    if run_repository is None:
+        return None
+    from application.run_stages import resolve_stage_result_reference
+
+    try:
+        manifest = run_repository.load_manifest(run_id)
+        stage_record = manifest.stage(stage)
+        rel_pointer = getattr(stage_record, "result", None)
+        if not isinstance(rel_pointer, str) or not rel_pointer:
+            return None
+        pointer_doc = run_repository.read_run_json(run_id, rel_pointer)
+        reference = read_stage_result_reference(pointer_doc)
+        if reference is None:
+            return None
+        ref_path = Path(reference.path)
+        resolved_paths = paths
+        if resolved_paths is None:
+            # 指针路径形如 <root>/test_results/<stage>/<file>：回推数据根以匹配阶段目录边界。
+            for parent in (ref_path.parent, *ref_path.parent.parents):
+                if parent.name == "test_results":
+                    resolved_paths = PathService(parent.parent)
+                    break
+        resolved_paths = _container_paths_for_repository(run_repository, resolved_paths)
+        stage_repo = FileStageResultRepository(paths=resolved_paths)
+        return resolve_stage_result_reference(
+            pointer_doc, stage_repo, stage=stage
+        )
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, ResumeStoreError, StageInputUnavailable):
+        return None
+
+
+def _manifest_driver_mapping_input(
+    run_repository: Any,
+    run_id: str,
+    *,
+    target_frequencies: tuple[float, ...] = (),
+    paths: PathService | None = None,
+) -> DriverMappingInput | None:
+    """回退只读取同一容器 manifest 已登记的驱放正式结果（绝不读外部可变路径）。"""
+    loaded = _manifest_calibration_loaded(
+        run_repository, run_id, "driver_mapping", paths=paths
+    )
+    if loaded is None:
+        return None
+    try:
+        dm_input = LoadedResultInputReader().read_driver_mapping_result(loaded.result)
+    except (ValueError, TypeError, KeyError, StageInputUnavailable):
+        return None
+    if not isinstance(dm_input, DriverMappingInput):
+        return None
+    if target_frequencies:
+        covered = {
+            Frequency.from_document_key(point.frequency_ghz)
+            for point in dm_input.target_points
+        }
+        for freq in target_frequencies:
+            if Frequency.from_ghz(float(freq)) not in covered:
+                return None
+    return dm_input
+
+
+def _manifest_cable_loss_inputs(
+    run_repository: Any,
+    run_id: str,
+    *,
+    target_frequencies: tuple[float, ...] = (),
+    paths: PathService | None = None,
+) -> Mapping[str, Any] | None:
+    """回退只读取同一容器 manifest 已登记的线损正式结果（绝不读外部可变路径）。"""
+    loaded = _manifest_calibration_loaded(
+        run_repository, run_id, "cable_loss", paths=paths
+    )
+    if loaded is None:
+        return None
+    try:
+        loss_doc = dict(LoadedResultInputReader().read_cable_loss_result(loaded.result))
+        table = CableLossTable.from_mapping(loss_doc["cable_losses"], source="线损输入")
+        if not table.profiles:
+            return None
+        _validate_loss_for_frequencies(
+            loss_doc, target_frequencies, consumer="driver_mapping"
+        )
+    except (ValueError, TypeError, KeyError, StageInputUnavailable):
+        return None
+    return loss_doc
+
+
+# ---------------------------------------------------------------------------
+# S5.1 生产组合根续测收口：只读发现、管理写入、安全门与三入口 S4.1 唯一恢复委托。
+# 本段只做组合与委托：R1–R5 唯一分类/执行引用 ``formal_publish_intent``，W1–W7
+# 唯一分类/对账引用 ``formal_publish_intent``，正式正文构造引用同一
+# ``application.resume.formal_result_builder``（经 S4.1 内部调用）；不写第二套规则。
+# ---------------------------------------------------------------------------
+
+
+class _ReadOnlyContainerStoreRouter:
+    """按 ``stage_task_id`` 把只读调用路由到目标容器 ``read_only=True`` store。
+
+    每次底层句柄都以 ``SqliteResumeStore.for_production(path, read_only=True,
+    create_schema=False)`` 构造，``SqliteResumeStore`` 每次查询自行以 ``mode=ro`` +
+    ``PRAGMA query_only=ON`` 短连接读取并在返回前关闭；本路由不缓存任何 SQLite 连接、
+    不建库、不建 schema、不打开写连接、不取会话锁、不做 WAL checkpoint。
+    """
+
+    read_only = True
+
+    def __init__(
+        self, roots: tuple[Path, ...], *, layout_repository: Any = None
+    ) -> None:
+        self._roots = tuple(Path(root) for root in roots if root is not None)
+        self._layout_repository = layout_repository
+
+    def _db_path_for(self, root: Path, run_id: str) -> Path:
+        if self._layout_repository is not None and Path(self._layout_repository.root) == Path(root):
+            return Path(self._layout_repository.layout(run_id).resume_store_path)
+        return Path(root) / run_id / "resume.sqlite3"
+
+    def _existing_db_paths(self) -> tuple[Path, ...]:
+        seen: set[str] = set()
+        paths: list[Path] = []
+        for root in self._roots:
+            if not root.is_dir():
+                continue
+            for child in sorted(root.iterdir(), key=lambda item: item.name):
+                if not child.is_dir() or child.is_symlink():
+                    continue
+                db_path = self._db_path_for(root, child.name)
+                if not db_path.is_file():
+                    continue
+                key = str(db_path.resolve())
+                if key not in seen:
+                    seen.add(key)
+                    paths.append(db_path)
+        return tuple(paths)
+
+    def _store_for_db(self, db_path: Path) -> SqliteResumeStore:
+        return SqliteResumeStore.for_production(
+            db_path, read_only=True, create_schema=False
+        )
+
+    def _store_for_sid(self, stage_task_id: str) -> SqliteResumeStore:
+        run_id, _stage = parse_stage_task_id(stage_task_id)
+        for root in self._roots:
+            db_path = self._db_path_for(root, run_id)
+            if db_path.is_file():
+                return self._store_for_db(db_path)
+        raise ResumeStoreError(
+            f"续测 SQLite 库不存在: {run_id}",
+            stage_task_id=stage_task_id,
+            operation="read_only_discovery",
+            reason_code="store_not_found",
+        )
+
+    def list_tasks(self) -> tuple[Any, ...]:
+        summaries: list[Any] = []
+        for db_path in self._existing_db_paths():
+            summaries.extend(self._store_for_db(db_path).list_tasks())
+        return tuple(summaries)
+
+    def load_task(self, stage_task_id: str) -> Any:
+        return self._store_for_sid(stage_task_id).load_task(stage_task_id)
+
+    def read_summary(self, stage_task_id: str) -> Any:
+        return self._store_for_sid(stage_task_id).read_summary(stage_task_id)
+
+    def read_progress(self, stage_task_id: str) -> Any:
+        return self._store_for_sid(stage_task_id).read_progress(stage_task_id)
+
+    def read_frozen_document(self, stage_task_id: str, kind: FrozenDocumentKind) -> Any:
+        return self._store_for_sid(stage_task_id).read_frozen_document(stage_task_id, kind)
+
+
+@dataclass(frozen=True)
+class ResumeRecoveryOutcome:
+    """S5.1 三个生产恢复入口的统一结构化返回（内部完全委托 S4.1）。"""
+
+    entry: str
+    stage_task_id: str
+    success: bool
+    window: str
+    windows: tuple[str, ...] = ()
+    rule: str | None = None
+    delivery_status: Any = None
+    intent: Mapping[str, Any] | None = None
+    reference: Any = None
+    measurement_id: str | None = None
+    removed_staging: tuple[str, ...] = ()
+    retained_staging: tuple[str, ...] = ()
+    manifest_initialized: bool = False
+    manifest_registered_now: bool = False
+    reason: str | None = None
+    ledger_entries: tuple[Mapping[str, Any], ...] = ()
+    safety_check_passed: bool | None = None
+    continue_outcome: Any = None
+    s41_outcome: Any = None
+    s42_outcome: Any = None
+    reason_code: str | None = None
+
+    @property
+    def unresolved(self) -> bool:
+        return bool(
+            isinstance(self.intent, Mapping)
+            and self.intent.get("status") == "unresolved"
+        )
+
+
+@dataclass(frozen=True)
+class StartupCoordinationReport:
+    """一次生产启动协调恢复钩子的结构化报告（只读预筛 + 租约内逐目标恢复）。"""
+
+    targets: tuple[str, ...] = ()
+    outcomes: tuple[ResumeRecoveryOutcome, ...] = ()
+    skipped_non_windows: tuple[str, ...] = ()
+
+    @property
+    def all_success(self) -> bool:
+        return all(out.success for out in self.outcomes)
+
+
+class ProductionResumeServices:
+    """生产组合根注入到 coordinator 的续测端口集合与三入口恢复门面。
+
+    三个恢复入口（``startup_recover`` / ``explicit_continue_recover`` /
+    ``management_recover``）均在自身内部通过同一 ``ResumeSessionOwnership``
+    取得 S1.4b ``ResumeSessionLease``（进入时自动重整遗留 ACTIVE 尝试），
+    随后只对目标 ``stage_task_id`` 调用 S4.1 分类与执行实现：
+
+    - 启动协调 / 管理写入恢复：零仪器连接、零校准输入重读外部路径；
+    - ``MEASURING`` 且无发布/对账窗口时委托 S3.2 原测量循环（在同一租约内先检查后连接/上电/开测）；
+      发布/对账窗口先在同一租约内执行 S3.2 确认矩阵与冻结副本 SHA-256 核对，通过后再委托 S4.1 恢复。
+    """
+
+    def __init__(
+        self,
+        *,
+        runs_root: Path,
+        run_repository: Any,
+        ownership: Any = None,
+        discovery_roots: tuple[Path, ...] | None = None,
+        paths: PathService | None = None,
+        simulation_paths: PathService | None = None,
+        safety_gate_factory: Callable[..., Any] | None = None,
+        ledger_sink: Callable[[Mapping[str, Any]], Any] | None = None,
+        real_device_resume_enabled: bool = False,
+    ) -> None:
+        self.runs_root = Path(runs_root)
+        self.run_repository = run_repository
+        self.paths = paths
+        self.simulation_paths = simulation_paths
+        self.real_device_resume_enabled = bool(real_device_resume_enabled)
+        self.ownership = (
+            ownership
+            if ownership is not None
+            else create_resume_session_ownership(run_repository=run_repository)
+        )
+        self._external_ledger_sink = ledger_sink
+        self.ledger_entries: list[dict[str, Any]] = []
+        self._safety_gate_factory = safety_gate_factory
+        roots = (
+            tuple(discovery_roots)
+            if discovery_roots is not None
+            else (self.runs_root,)
+        )
+        self.discovery_store = _ReadOnlyContainerStoreRouter(
+            roots, layout_repository=run_repository
+        )
+        self.discovery = ResumeDiscoveryService(store=self.discovery_store)
+        self.management = create_resume_management_service(
+            run_repository=run_repository,
+            ownership=self.ownership,
+            storage_locks=run_repository,
+        )
+        self._startup_hook_lock = threading.Lock()
+        self._startup_hook_completed = False
+        self.last_startup_report: StartupCoordinationReport | None = None
+        self.last_management_recovery_outcomes: list[ResumeRecoveryOutcome] = []
+        self._management_recovery_hook_enabled = True
+        # 管理写入入口恢复挂接在 ResumeManagementService 的「重新开始」动作（真实 ResumeManagementPort
+        # 调用链：UI restart_loaded_resume_task / ResumeSession.restartTask / VM.restart_task →
+        # management.restart_task）。本类只做锁外预检与调度，恢复写本身只在持有有效租约内执行。
+        post_restart_hook = getattr(self, "_on_management_restart_completed", None)
+        if callable(getattr(self.management, "restart_task", None)) and isinstance(
+            self.management, _ManagedWriteResumeManagementService
+        ):
+            self.management._post_restart_recovery_hook = post_restart_hook
+        self.safety_gate = self.create_safety_gate(
+            enable_delivery_archive=True
+        )
+
+    def install_on_coordinator(self, coordinator: Any) -> "ProductionResumeServices":
+        """把生产续测端口注入协调器（重复传入同一实例时幂等返回），并挂启动协调钩子。
+
+        - 端口引用照常幂等赋值；``resume_startup_recovery`` / ``resume_explicit_continue_recovery`` /
+          ``resume_management_recovery`` 也直接指向三入口方法（保持既有检视契约）；
+        - 同时在生产协调器挂载 ``resume_startup_coordination_hook``（启动协调恢复入口），供
+          启动收尾回调（如 QML ``add_finalization_settled_observer`` / ``add_instrument_recovery_settled_observer``）
+          调用；首次安装到生产协调器时触发一次幂等启动协调恢复（失败只记日志不阻断启动）。
+        """
+        if coordinator is None:
+            return self
+        first_install = getattr(coordinator, "resume_services", None) is not self
+        coordinator.resume_services = self
+        coordinator.resume_discovery = self.discovery
+        coordinator.resume_management = self.management
+        coordinator.resume_safety_gate = self.safety_gate
+        coordinator.resume_session_ownership = self.ownership
+        coordinator.resume_recovery = self
+        coordinator.resume_startup_recovery = self.startup_recover
+        coordinator.resume_explicit_continue_recovery = self.explicit_continue_recover
+        coordinator.resume_management_recovery = self.management_recover
+        coordinator.resume_startup_coordination_hook = self.startup_coordination_hook
+        # 保证 QML/控制器里若已提前构造过 ResumeManagementViewModel，其安全门引用同步为最新实例
+        coordinator.resume_startup_coordinator = self
+        if first_install:
+            self.run_startup_coordination_safely()
+        return self
+
+    # -- ResumeManagementPort 形状便利方法（委托自身 management） --------------
+    def rename_task(self, request: RenameResumeTaskRequest) -> Any:
+        return self.management.rename_task(request)
+
+    def delete_task(self, request: DeleteResumeTaskRequest) -> None:
+        return self.management.delete_task(request)
+
+    def restart_task(self, request: RestartResumeTaskRequest) -> Any:
+        return self.management.restart_task(request)
+
+    def create_safety_gate(self, **overrides: Any) -> ResumeSafetyGate:
+        # 默认参数遵循计划红线与 S3.2 契约：
+        # - sleep_fn 默认 None → ResumeSafetyGate._sleep_fn = time.sleep，_ResumeStartupSleep 经 token.wait 可取消等待；
+        # - path2_confirm_fn 默认 _unconfirmed_path2_default（恒 False）→ 未显式确认 path2_confirmed 时
+        #   停在 waiting，绝不自动续跑路径 2；显式传入 path2_confirm_fn=None 同样不自动确认；
+        # - real_device_resume_enabled 默认 False（除非组合根本身已获另行授权 true）；
+        # - 调用方显式 override（如 sleep_fn=... 供离线测试加速）原样透传。
+        kwargs: dict[str, Any] = dict(
+            run_repository=self.run_repository,
+            ownership=self.ownership,
+            management_service=self.management,
+            store=None,
+            enable_delivery_archive=True,
+            real_device_resume_enabled=self.real_device_resume_enabled,
+            path2_confirm_fn=_unconfirmed_path2_default,
+        )
+        if self.paths is not None:
+            kwargs["paths"] = self.paths
+        kwargs.update(overrides)
+        if self._safety_gate_factory is not None:
+            gate = self._safety_gate_factory(**kwargs)
+        else:
+            gate = create_resume_safety_gate(**kwargs)
+        if isinstance(gate, _ProductionResumeSafetyGate):
+            gate._recovery_owner = self
+        return gate
+
+    # -- 生产启动协调与管理写入恢复钩子（真实调用链入口，S4.1 委托不复制规则） --------
+
+    def _recovery_window_classification(
+        self, store: Any, stage_task_id: str
+    ) -> tuple[str, Any]:
+        """只读复用 S4.1 ``classify_reconciliation_window`` 分类当前窗口（绝不写库）。
+
+        返回 ``(window, delivery_status_enum_or_raw)``；若读预检抛可预期读取异常则向上抛给调用方边界处理。
+        """
+        run_id, stage = parse_stage_task_id(stage_task_id)
+        _run_paths, stage_results, recorder = self._recovery_ports_for(run_id, stage)
+        intents = tuple(store.read_publish_intents(stage_task_id))
+        active = [
+            row for row in intents if row.get("status") in ("pending", "registered")
+        ]
+        chosen: Mapping[str, Any] | None = (
+            active[0] if len(active) == 1 else (active[-1] if active else (intents[-1] if intents else None))
+        )
+        facts = formal_publish_intent._collect_reconciliation_facts(
+            store,
+            stage_results,
+            recorder,
+            MeasurementStage(stage),
+            stage_task_id,
+            chosen,
+        )
+        decision = formal_publish_intent.classify_reconciliation_window(facts)
+        return decision.window, facts.delivery_status
+
+    def _needs_recovery_window(self, store: Any, stage_task_id: str) -> bool:
+        window, status = self._recovery_window_classification(store, stage_task_id)
+        return self._is_window_requiring_s41(window, status)
+
+    @staticmethod
+    def _is_window_requiring_s41(window: str, status: Any) -> bool:
+        """只读分类结果到「需要进入租约委托 S4.1」的布尔映射。
+
+        - ``CONTINUE_R`` / ``W1``–``W7``：必须进入租约委托 S4.1（R 续发或 W 对账/unresolved）；
+        - ``NOT_PUBLISHING`` / ``CONSISTENT``：S4.1 自身为零写，无需进入租约写事务；
+          若 ``DELIVERED`` 出现在非 ``CONSISTENT`` 的窗口，分类结果本身已是 W7（上方已覆盖）。
+        """
+        if window in ("CONTINUE_R", "W1", "W2", "W3", "W4", "W5", "W6", "W7"):
+            return True
+        if window in ("CONSISTENT", "NOT_PUBLISHING"):
+            return False
+        # 未知窗口保守交由 S4.1 分类器自身裁定（其 preflight/守卫会拒绝非法输入）。
+        return _is_publish_recovery_window_status(status)
+
+    def _classify_lease_recovery_target(
+        self, store: Any, stage_task_id: str
+    ) -> tuple[bool, Any]:
+        window, status = self._recovery_window_classification(store, stage_task_id)
+        return self._is_window_requiring_s41(window, status), status
+
+    def _read_only_candidates_from_router(self) -> tuple[str, ...]:
+        """仅通过 ``read_only=True`` 的存储路由枚举非终态摘要（纯只读，不取会话锁）。"""
+        seen: list[str] = []
+        sids: set[str] = set()
+        for summary in self.discovery_store.list_tasks():
+            sid = getattr(getattr(summary, "identity", None), "stage_task_id", None)
+            if not sid or sid in sids:
+                continue
+            sids.add(sid)
+            status = getattr(summary, "delivery_status", None)
+            status_val = getattr(status, "value", status)
+            if status_val != TaskDeliveryStatus.DELIVERED.value:
+                seen.append(str(sid))
+        return tuple(seen)
+
+    def _default_simulation_root(self) -> Path:
+        return _simulation_root_for_paths(self.paths)
+
+    def _simulation_refusal_reason(self, run_id: str) -> str | None:
+        """返回仿真拒续原因码；非仿真目标返回 ``None``，标记不可核验一律失败关闭。"""
+        if _simulation_root_has_container(self._default_simulation_root(), run_id):
+            return "simulation_run_not_resume_basis"
+        try:
+            if _is_simulated_container_repository(
+                self.run_repository, run_id, self._default_simulation_root()
+            ):
+                return "simulation_run_not_resume_basis"
+            return None
+        except _RECOVERY_BOUNDARY_ERRORS:
+            return "simulation_marker_unverifiable"
+
+    def _is_simulation_target(self, run_id: str) -> bool:
+        """判断目标容器是否应按仿真拒绝续测（含仿真标记损坏失败关闭）。"""
+        return self._simulation_refusal_reason(run_id) is not None
+
+    @staticmethod
+    def _simulation_refused_outcome(
+        entry: str,
+        stage_task_id: str,
+        reason: str = "simulation_run_not_resume_basis",
+    ) -> "ResumeRecoveryOutcome":
+        return ResumeRecoveryOutcome(
+            entry=entry,
+            stage_task_id=stage_task_id,
+            success=False,
+            window="SIMULATION_REFUSED",
+            windows=(),
+            rule=None,
+            reason=reason,
+        )
+
+    def startup_coordination_hook(
+        self, *, force: bool = False
+    ) -> StartupCoordinationReport:
+        """生产启动协调恢复钩子：只读预筛后，在各自容器的有效会话租约内委托 S4.1。
+
+        - 只处理处于 S4.1 恢复/对账窗口（R/W 窗口）的 ``stage_task_id``；普通 ``MEASURING``
+          未完成任务和 ``CONSISTENT``/``NOT_PUBLISHING`` 只读掠过，绝不在启动时改写它们的状态、
+          尝试或结果；
+        - 活跃会话持锁/其它入口已处理过的目标：非重入租约立即失败并记录为跳过，不阻塞其余容器；
+        - 每个目标独立调用 ``startup_recover(sid)``（内部自行取得一次 ``ownership.session`` 租约）。
+        """
+        with self._startup_hook_lock:
+            if self._startup_hook_completed and not force:
+                report = self.last_startup_report or StartupCoordinationReport()
+                return report
+            outcomes: list[ResumeRecoveryOutcome] = []
+            targets: list[str] = []
+            skipped: list[str] = []
+            for sid in self._read_only_candidates_from_router():
+                run_id, _stage = parse_stage_task_id(sid)
+                if self._is_simulation_target(run_id):
+                    skipped.append(sid)
+                    continue
+                try:
+                    ro_store = open_resume_store(
+                        self.run_repository, run_id, read_only=True, create_schema=False
+                    )
+                    if formal_publish_intent._preflight_integrity_guard(ro_store, sid) is not None:
+                        # 物理完整性/非法状态异常属于恢复窗口：交给 startup_recover 的 B6 只读拒写出口记录台账
+                        outcomes.append(self.startup_recover(sid))
+                        targets.append(sid)
+                        continue
+                    if not self._needs_recovery_window(ro_store, sid):
+                        skipped.append(sid)
+                        continue
+                    out = self.startup_recover(sid)
+                    outcomes.append(out)
+                    targets.append(sid)
+                except _RECOVERY_BOUNDARY_ERRORS as error:
+                    logger.warning(
+                        "启动协调恢复跳过目标 stage_task_id=%s（会话忙或读取拒绝）: %s",
+                        sid, error,
+                    )
+                    skipped.append(sid)
+            report = StartupCoordinationReport(
+                targets=tuple(targets),
+                outcomes=tuple(outcomes),
+                skipped_non_windows=tuple(skipped),
+            )
+            self.last_startup_report = report
+            self._startup_hook_completed = True
+            return report
+
+    def run_startup_coordination_safely(self) -> StartupCoordinationReport:
+        """启动收尾安全边界：恢复/读取失败记日志并保留现场，不阻断生产 UI 启动。"""
+
+        try:
+            return self.startup_coordination_hook()
+        except _RECOVERY_BOUNDARY_ERRORS as error:
+            logger.warning("启动协调恢复未完成（保留现场供显式恢复重试）: %s", error)
+            return self.last_startup_report or StartupCoordinationReport()
+
+    def run_management_recovery_for_target(self, original_stage_task_id: str) -> None:
+        """管理写入动作（``restart_task`` 原目标任务）后的管理恢复调度边界。
+
+        只在以下条件全部满足时进入管理恢复：
+        1. 管理钩子启用且原任务确属当前组合根管理的容器（布局与库文件存在）；
+        2. 原任务当前**不在**活跃测量会话中（无他人在测量；本方法自身也尚未持非重入租约）；
+        3. 只读分类确认原目标确在发布/对账恢复窗口（避免普通 MEASURING 原任务被写库或改 WAL）；
+        4. 原目标 manifest 阶段尚未完成登记（``restart_task`` 后若原任务已正式登记，由只读一致性保证，
+           不对已完结行做多余写事务）。
+
+        满足后经 ``management_recover(sid)`` 自行取得一次有效 ``ResumeSessionLease`` 并在租约内
+        执行 S4.1；任何并发抢占/忙锁只记录日志，不使已完成的 ``restart_task`` 失败或返回错误结果。
+        """
+        if not self._management_recovery_hook_enabled:
+            return
+        sid = str(original_stage_task_id or "")
+        try:
+            run_id, _stage = parse_stage_task_id(sid)
+        except _RECOVERY_BOUNDARY_ERRORS:
+            return
+        if self._is_simulation_target(run_id):
+            return
+        try:
+            layout = self.run_repository.layout(run_id)
+            db_path = Path(layout.resume_store_path)
+            if not db_path.is_file():
+                return
+            if self.ownership.is_session_active(run_id):
+                # 有其它活跃测量会话占用：非重入守卫/租约本也会拒绝，这里直接跳过零写入。
+                return
+            ro_store = open_resume_store(
+                self.run_repository, run_id, read_only=True, create_schema=False
+            )
+            if formal_publish_intent._preflight_integrity_guard(ro_store, sid) is not None:
+                out = self.management_recover(sid)
+                self.last_management_recovery_outcomes.append(out)
+                return
+            if not self._needs_recovery_window(ro_store, sid):
+                return
+            out = self.management_recover(sid)
+            self.last_management_recovery_outcomes.append(out)
+        except _RECOVERY_BOUNDARY_ERRORS as error:
+            logger.warning(
+                "管理写入后的原目标恢复未执行或跳过 stage_task_id=%s: %s", sid, error
+            )
+
+    def _on_management_restart_completed(self, original_stage_task_id: str) -> None:
+        self.run_management_recovery_for_target(original_stage_task_id)
+
+    def gate_for(self, overrides: Mapping[str, Any] | None = None) -> Any:
+        if overrides:
+            return self.create_safety_gate(**dict(overrides))
+        return self.safety_gate
+
+    # -- S4.1 唯一恢复委托 -----------------------------------------------------
+
+    def _ledger_bridge(self, extra: list[Mapping[str, Any]]) -> Callable[[Mapping[str, Any]], Any]:
+        def _sink(entry: Mapping[str, Any]) -> None:
+            row = dict(entry)
+            extra.append(row)
+            self.ledger_entries.append(row)
+            if self._external_ledger_sink is not None:
+                self._external_ledger_sink(row)
+
+        return _sink
+
+    def _paths_for_run(self, run_id: str) -> PathService:
+        sim_root = (
+            self.simulation_paths.root.resolve()
+            if self.simulation_paths is not None
+            else None
+        )
+        run_dir = (Path(self.run_repository.root) / run_id).resolve()
+        if sim_root is not None and (sim_root == run_dir or sim_root in run_dir.parents):
+            return self.simulation_paths
+        if self.paths is not None:
+            return self.paths
+        root = Path(self.run_repository.root).resolve()
+        for parent in (root, *root.parents):
+            if parent.name == "test_results":
+                return PathService(parent.parent)
+        return DEFAULT_PATHS
+
+    def _recovery_ports_for(self, run_id: str, stage: str) -> tuple[PathService, Any, Any]:
+        run_paths = self._paths_for_run(run_id)
+        stage_results = FileStageResultRepository(paths=run_paths)
+        real_recorder = RunStageRecorder(
+            self.run_repository, run_id, stage_results=stage_results
+        )
+        recorder = _ResumeStageRecorderAdapter(
+            real_recorder, self.run_repository, run_id
+        )
+        return run_paths, stage_results, recorder
+
+    def _raw_delivery_status(self, store: Any, stage_task_id: str) -> str:
+        try:
+            summary = store.read_summary(stage_task_id)
+            return summary.delivery_status.value
+        except (ResumeStoreError, ValueError):
+            presence = store.read_stage_task_presence(stage_task_id)
+            raw = presence.get("delivery_status")
+            return "UNKNOWN" if raw is None else str(raw)
+
+    def _persisted_intent_for(
+        self, store: Any, stage_task_id: str, fallback: Mapping[str, Any] | None
+    ) -> Mapping[str, Any] | None:
+        try:
+            intents = tuple(store.read_publish_intents(stage_task_id))
+        except ResumeStoreError:
+            return fallback
+        if not intents:
+            return fallback
+        if isinstance(fallback, Mapping) and fallback.get("operation_id"):
+            op = str(fallback["operation_id"])
+            for row in reversed(intents):
+                if str(row.get("operation_id")) == op:
+                    return row
+        return intents[-1]
+
+    def _s42_service_for_store(
+        self,
+        *,
+        store: Any,
+        stage_results: Any,
+        recorder: Any,
+        ledger_sink: Callable[[Mapping[str, Any]], Any] | None = None,
+    ) -> Any:
+        """构造绑定当前已持有 ``store``（同一 ``lease.store``）的 S4.2 组合发布服务。
+
+        直接复用 S4.2 ``StageFormalPublishService`` + ``ResultArchivalService`` +
+        ``ArchiveArtifactGenerator`` 权威实现（不重定义规则、不手写 completed 产物），
+        并显式把 ``store`` 传给归档服务，保证内部 ``_store_for_run`` 使用同一租约连接。
+        """
+        from application.resume.formal_publish import StageFormalPublishService
+
+        archival = ResultArchivalService(
+            runs=self.run_repository,
+            generator=ArchiveArtifactGenerator(self.run_repository),
+            store=store,
+            stage_results=stage_results,
+            stage_recorder=recorder,
+        )
+        return StageFormalPublishService(
+            runs=self.run_repository,
+            archival=archival,
+            stage_results=stage_results,
+            store=store,
+            stage_recorder=recorder,
+            ledger_sink=ledger_sink,
+        )
+
+    def _continue_s42_delivery_under_lease(
+        self,
+        s41_result: ResumeRecoveryOutcome,
+        *,
+        store: Any,
+        stage_results: Any,
+        recorder: Any,
+        sink: Callable[[Mapping[str, Any]], Any],
+        ledger_collected: list[Mapping[str, Any]],
+        retry_failed: bool,
+        repair: bool = False,
+    ) -> ResumeRecoveryOutcome:
+        """在 S4.1 对账/续发之后、同一租约同一 ``store`` 上接续 S4.2 交付/修复链。
+
+        - R5/W7、持久 ``unresolved`` intent、``MEASURING``/``PENDING_PUBLISH`` 一律不调用 S4.2，
+          完整保留 S4.1 非成功与现场零改动结果；
+        - 对 ``PENDING_DELIVERY`` / ``DELIVERY_FAILED`` / ``REPAIRING`` / ``DELIVERED`` 调用 S4.2
+          ``publish_and_archive(retry_failed=...)``：默认 ``retry_failed=False`` 不自动重试
+          ``DELIVERY_FAILED``，``REPAIRING`` 经 S4.2 repair 按真实文件校验收敛，``PENDING_DELIVERY``
+          经 S4.2 归档真实生成 CSV/报告并登记 manifest 后推进 ``DELIVERED``；
+        - 返回值的 ``window`` / ``windows`` / ``rule`` / ``s41_outcome`` 保留 S4.1 窗口事实，
+          ``delivery_status`` / ``success`` 如实反映 S4.2 之后的库内真实交付状态（绝不把
+          非 ``DELIVERED`` 状态报告为成功）。
+        """
+        final_status_before = self._raw_delivery_status(store, s41_result.stage_task_id)
+        intents_now = tuple(store.read_publish_intents(s41_result.stage_task_id))
+        has_unresolved = any(str(r.get("status")) == "unresolved" for r in intents_now)
+        skip_s42 = (
+            s41_result.window in ("W7", "R5", "SIMULATION_REFUSED")
+            or s41_result.rule == "R5"
+            or has_unresolved
+            or final_status_before
+            in (TaskDeliveryStatus.MEASURING.value, TaskDeliveryStatus.PENDING_PUBLISH.value)
+        )
+        if skip_s42:
+            return replace(
+                s41_result,
+                ledger_entries=tuple(ledger_collected) if ledger_collected else s41_result.ledger_entries,
+            )
+
+        s42_service = self._s42_service_for_store(
+            store=store,
+            stage_results=stage_results,
+            recorder=recorder,
+            ledger_sink=sink,
+        )
+        if repair and final_status_before in (
+            TaskDeliveryStatus.REPAIRING.value,
+            TaskDeliveryStatus.DELIVERED.value,
+        ):
+            s42_out = s42_service.repair(
+                s41_result.stage_task_id,
+                retry_failed=bool(retry_failed),
+                ledger_sink=sink,
+            )
+        else:
+            s42_out = s42_service.publish_and_archive(
+                s41_result.stage_task_id,
+                retry_failed=bool(retry_failed),
+                result_path=None,
+            )
+        merged_ledger: list[Mapping[str, Any]] = list(ledger_collected)
+        for item in s42_out.ledger_entries or ():
+            if dict(item) not in [dict(x) for x in merged_ledger]:
+                merged_ledger.append(dict(item))
+
+        final_delivery = self._raw_delivery_status(store, s41_result.stage_task_id)
+        final_success = bool(
+            s42_out.success and final_delivery == TaskDeliveryStatus.DELIVERED.value
+        )
+        reason: str | None = None
+        if not final_success:
+            reason = (
+                s42_out.reason
+                or s41_result.reason
+                or f"S4.2 交付未收敛到 DELIVERED（当前 {final_delivery}）"
+            )
+        ref = s41_result.reference or s42_out.reference
+        measurement_id = s41_result.measurement_id
+        if measurement_id is None and ref is not None:
+            measurement_id = getattr(ref, "measurement_id", None)
+        if measurement_id is None and s42_out.plan is not None:
+            measurement_id = s42_out.plan.measurement_id
+        intent_row = self._persisted_intent_for(store, s41_result.stage_task_id, s41_result.intent)
+        return replace(
+            s41_result,
+            success=final_success,
+            delivery_status=final_delivery,
+            intent=intent_row,
+            reference=ref,
+            measurement_id=measurement_id,
+            reason=reason,
+            reason_code=None if final_success else (s42_out.reason_code or "delivery_not_completed"),
+            ledger_entries=tuple(merged_ledger),
+            s42_outcome=s42_out,
+        )
+
+    def _run_s41_under_lease(
+        self,
+        *,
+        entry: str,
+        stage_task_id: str,
+        store: Any,
+        ledger_sink_extra: Callable[[Mapping[str, Any]], Any] | None = None,
+        hook: Callable[..., Any] | None = None,
+        safety_check_passed: bool | None = None,
+        retry_failed: bool = False,
+        repair: bool = False,
+    ) -> ResumeRecoveryOutcome:
+        """在已持有租约的上下文内先委托 S4.1 续发/对账，再在同一 ``store`` 接续 S4.2 交付。"""
+        run_id, stage = parse_stage_task_id(stage_task_id)
+        _run_paths, stage_results, recorder = self._recovery_ports_for(run_id, stage)
+        stage_value = MeasurementStage(stage)
+        result_path = _stage_source_reference_path(stage)
+        ledger_collected: list[Mapping[str, Any]] = []
+
+        def sink(entry_row: Mapping[str, Any]) -> None:
+            self._ledger_bridge(ledger_collected)(entry_row)
+            if ledger_sink_extra is not None:
+                ledger_sink_extra(entry_row)
+
+        intents_before = tuple(store.read_publish_intents(stage_task_id))
+        active = [
+            row for row in intents_before if row.get("status") in ("pending", "registered")
+        ]
+        chosen: Mapping[str, Any] | None = (
+            active[0]
+            if len(active) == 1
+            else (active[-1] if active else (intents_before[-1] if intents_before else None))
+        )
+
+        s4_decision = None
+        try:
+            facts = formal_publish_intent._collect_reconciliation_facts(
+                store, stage_results, recorder, stage_value, stage_task_id, chosen
+            )
+            s4_decision = formal_publish_intent.classify_reconciliation_window(facts)
+        except (
+            formal_publish_intent.FormalPublishError,
+            ResumeStoreError,
+            ValueError,
+            KeyError,
+            TypeError,
+        ):
+            # 仅分类预读失败时交回 S4.1 公开执行器自身的前置守卫与分类，本层不写分支规则。
+            s4_decision = None
+
+        rule: str | None = None
+        removed: tuple[str, ...] = ()
+        retained: tuple[str, ...] = ()
+        manifest_initialized = False
+        manifest_registered_now = False
+        reason: str | None = None
+        reference: Any = None
+        s41_outcome: Any = None
+
+        if s4_decision is not None and s4_decision.window == "CONTINUE_R":
+            window = "CONTINUE_R"
+            windows = ("CONTINUE_R",)
+            target_intent = chosen
+            precompute_error: str | None = None
+            precompute_failed = False
+            if target_intent is None:
+                try:
+                    target_intent, created_plan = formal_publish_intent.prepare_publish_intent(
+                        store, stage_task_id, None, ledger_sink=sink
+                    )
+                    if target_intent.get("status") != "pending" or created_plan is None:
+                        precompute_failed = True
+                except formal_publish_intent.FormalPublishError as error:
+                    precompute_failed = True
+                    precompute_error = str(
+                        getattr(error, "reason_code", None) or "formal_publish_rejected"
+                    )
+                    target_intent = self._persisted_intent_for(
+                        store, stage_task_id, None
+                    )
+            if precompute_failed:
+                persisted_reason = (
+                    str(target_intent.get("reason"))
+                    if isinstance(target_intent, Mapping) and target_intent.get("reason")
+                    else None
+                )
+                reason = precompute_error or persisted_reason or "publish_intent_missing"
+                if not ledger_collected:
+                    sink(
+                        formal_publish_intent._make_ledger_entry(
+                            stage_task_id,
+                            reason,
+                            handling_step="S4.1",
+                            detail=f"S5.1 {entry} 入口发布预计算未完成: {reason}",
+                        )
+                    )
+                success = False
+                rule = "R5"
+                intent_row = target_intent
+                delivery_status = self._raw_delivery_status(store, stage_task_id)
+            else:
+                r_out = formal_publish_intent.recover_publish_intent(
+                    store, stage_results, recorder, stage_value, stage_task_id,
+                    target_intent, result_path=result_path, ledger_sink=sink, hook=hook,
+                )
+                s41_outcome = r_out
+                success = r_out.success
+                rule = r_out.rule
+                intent_row = self._persisted_intent_for(store, stage_task_id, r_out.intent)
+                reference = r_out.reference
+                removed = tuple(r_out.removed_staging)
+                retained = tuple(r_out.retained_staging)
+                manifest_registered_now = r_out.manifest_registered_now
+                reason = r_out.reason
+                delivery_status = self._raw_delivery_status(store, stage_task_id)
+            measurement_id = None
+            if reference is not None:
+                measurement_id = getattr(reference, "measurement_id", None)
+            if measurement_id is None and isinstance(intent_row, Mapping):
+                measurement_id = intent_row.get("measurement_id")
+            s41_result = ResumeRecoveryOutcome(
+                entry=entry,
+                stage_task_id=stage_task_id,
+                success=success,
+                window=window,
+                windows=tuple(windows),
+                rule=rule,
+                delivery_status=delivery_status,
+                intent=intent_row,
+                reference=reference,
+                measurement_id=measurement_id,
+                removed_staging=removed,
+                retained_staging=retained,
+                manifest_initialized=manifest_initialized,
+                manifest_registered_now=manifest_registered_now,
+                reason=reason,
+                ledger_entries=tuple(ledger_collected),
+                safety_check_passed=safety_check_passed,
+                s41_outcome=s41_outcome,
+            )
+            return self._continue_s42_delivery_under_lease(
+                s41_result,
+                store=store,
+                stage_results=stage_results,
+                recorder=recorder,
+                sink=sink,
+                ledger_collected=ledger_collected,
+                retry_failed=retry_failed,
+                repair=repair,
+            )
+
+        w_result = self._delegate_w_outcome(
+            entry=entry,
+            store=store,
+            stage_results=stage_results,
+            recorder=recorder,
+            stage_value=stage_value,
+            stage_task_id=stage_task_id,
+            chosen=chosen,
+            result_path=result_path,
+            sink=sink,
+            hook=hook,
+            safety_check_passed=safety_check_passed,
+        )
+        merged_w_ledger: list[Mapping[str, Any]] = list(ledger_collected)
+        for item in w_result.ledger_entries or ():
+            if dict(item) not in merged_w_ledger:
+                merged_w_ledger.append(dict(item))
+        return self._continue_s42_delivery_under_lease(
+            w_result,
+            store=store,
+            stage_results=stage_results,
+            recorder=recorder,
+            sink=sink,
+            ledger_collected=merged_w_ledger,
+            retry_failed=retry_failed,
+            repair=repair,
+        )
+
+    def _delegate_w_outcome(
+        self,
+        *,
+        entry: str,
+        store: Any,
+        stage_results: Any,
+        recorder: Any,
+        stage_value: MeasurementStage,
+        stage_task_id: str,
+        chosen: Mapping[str, Any] | None,
+        result_path: str,
+        sink: Callable[[Mapping[str, Any]], Any],
+        hook: Callable[..., Any] | None,
+        safety_check_passed: bool | None,
+    ) -> ResumeRecoveryOutcome:
+        collected: list[Mapping[str, Any]] = []
+
+        def _collecting_sink(entry_row: Mapping[str, Any]) -> None:
+            collected.append(dict(entry_row))
+            sink(entry_row)
+
+        w_out = formal_publish_intent.reconcile_publish_windows(
+            store, stage_results, recorder, stage_value, stage_task_id, chosen,
+            result_path=result_path, ledger_sink=_collecting_sink, hook=hook,
+        )
+        intent_row = self._persisted_intent_for(store, stage_task_id, w_out.intent)
+        merged_ledger: list[Mapping[str, Any]] = list(collected)
+        for item in w_out.ledger_entries or ():
+            if dict(item) not in merged_ledger:
+                merged_ledger.append(dict(item))
+        return ResumeRecoveryOutcome(
+            entry=entry,
+            stage_task_id=stage_task_id,
+            success=w_out.success,
+            window=w_out.window,
+            windows=w_out.windows,
+            rule="R5" if w_out.window == "R5" else None,
+            delivery_status=w_out.delivery_status,
+            intent=intent_row,
+            measurement_id=(
+                intent_row.get("measurement_id")
+                if isinstance(intent_row, Mapping)
+                else None
+            ),
+            manifest_initialized=w_out.manifest_initialized,
+            reason=w_out.reason,
+            ledger_entries=tuple(merged_ledger),
+            safety_check_passed=safety_check_passed,
+            s41_outcome=w_out,
+        )
+
+    def _b6_readonly_refusal(
+        self,
+        *,
+        entry: str,
+        store: Any,
+        stage_task_id: str,
+        ledger_sink_extra: Callable[[Mapping[str, Any]], Any] | None = None,
+        hook: Callable[..., Any] | None = None,
+        safety_check_passed: bool | None = None,
+    ) -> ResumeRecoveryOutcome:
+        """物理完整性/非法交付状态只读拒写：纯委托 S4.1 最前预检守卫，store 零字节写。"""
+        run_id, stage = parse_stage_task_id(stage_task_id)
+        _run_paths, stage_results, recorder = self._recovery_ports_for(run_id, stage)
+        ledger_collected: list[Mapping[str, Any]] = []
+
+        def sink(entry_row: Mapping[str, Any]) -> None:
+            self._ledger_bridge(ledger_collected)(entry_row)
+            if ledger_sink_extra is not None:
+                ledger_sink_extra(entry_row)
+
+        w_out = formal_publish_intent.reconcile_publish_windows(
+            store,
+            stage_results,
+            recorder,
+            MeasurementStage(stage),
+            stage_task_id,
+            None,
+            result_path=_stage_source_reference_path(stage),
+            ledger_sink=sink,
+            hook=hook,
+        )
+        merged: list[Mapping[str, Any]] = list(ledger_collected)
+        for item in w_out.ledger_entries or ():
+            if dict(item) not in merged:
+                merged.append(dict(item))
+        return ResumeRecoveryOutcome(
+            entry=entry,
+            stage_task_id=stage_task_id,
+            success=False,
+            window=w_out.window,
+            windows=w_out.windows,
+            rule=None,
+            delivery_status=w_out.delivery_status,
+            intent=w_out.intent,
+            measurement_id=(
+                w_out.intent.get("measurement_id")
+                if isinstance(w_out.intent, Mapping)
+                else None
+            ),
+            reason=w_out.reason,
+            ledger_entries=tuple(merged),
+            safety_check_passed=safety_check_passed,
+            s41_outcome=w_out,
+        )
+
+    @staticmethod
+    def _manifest_stage_has_result(
+        run_id: str, stage: str, recorder: Any
+    ) -> bool:
+        try:
+            manifest = recorder.manifest()
+            record = manifest.stage(stage)
+        except (OSError, ValueError, KeyError, AttributeError):
+            return False
+        return getattr(record, "result", None) is not None
+
+    def startup_recover(
+        self,
+        stage_task_id: str,
+        *,
+        hook: Callable[..., Any] | None = None,
+        ledger_sink: Callable[[Mapping[str, Any]], Any] | None = None,
+        gate_options: Mapping[str, Any] | None = None,
+        retry_failed: bool = False,
+        repair: bool = False,
+    ) -> ResumeRecoveryOutcome:
+        """启动协调恢复入口：自行取得 S1.4b 租约后委托 S4.1 → S4.2，零仪器调用。"""
+        del gate_options
+        return self._recover_publish_entry(
+            entry="startup",
+            stage_task_id=stage_task_id,
+            hook=hook,
+            ledger_sink=ledger_sink,
+            retry_failed=retry_failed,
+            repair=repair,
+        )
+
+    def management_recover(
+        self,
+        stage_task_id: str,
+        *,
+        hook: Callable[..., Any] | None = None,
+        ledger_sink: Callable[[Mapping[str, Any]], Any] | None = None,
+        gate_options: Mapping[str, Any] | None = None,
+        retry_failed: bool = False,
+        repair: bool = False,
+    ) -> ResumeRecoveryOutcome:
+        """管理写入恢复入口：自行取得 S1.4b 租约后委托 S4.1 → S4.2，零仪器调用。"""
+        del gate_options
+        return self._recover_publish_entry(
+            entry="management",
+            stage_task_id=stage_task_id,
+            hook=hook,
+            ledger_sink=ledger_sink,
+            retry_failed=retry_failed,
+            repair=repair,
+        )
+
+    def _recover_publish_entry(
+        self,
+        *,
+        entry: str,
+        stage_task_id: str,
+        hook: Callable[..., Any] | None = None,
+        ledger_sink: Callable[[Mapping[str, Any]], Any] | None = None,
+        safety_check: Callable[[], bool | None] | None = None,
+        retry_failed: bool = False,
+        repair: bool = False,
+    ) -> ResumeRecoveryOutcome:
+        run_id, _stage = parse_stage_task_id(stage_task_id)
+        sim_reason = self._simulation_refusal_reason(run_id)
+        if sim_reason is not None:
+            return self._simulation_refused_outcome(entry, stage_task_id, sim_reason)
+        ro_store = open_resume_store(
+            self.run_repository, run_id, read_only=True, create_schema=False
+        )
+        # S4.1 RB-B6 物理完整性前置守卫：先于任何 mode=rw 打开、租约写/尝试重整与 S3.2 库读取。
+        # 只读句柄不打开 mode=rw 连接，因此原库 .db/-wal/-shm 字节 100% 不变。
+        preflight = formal_publish_intent._preflight_integrity_guard(ro_store, stage_task_id)
+        if preflight is not None:
+            return self._b6_readonly_refusal(
+                entry=entry,
+                store=ro_store,
+                stage_task_id=stage_task_id,
+                ledger_sink_extra=ledger_sink,
+                hook=hook,
+            )
+        store = open_resume_store(self.run_repository, run_id, create_schema=False)
+        with self.ownership.session(run_id, store) as lease:
+            safety_passed = safety_check() if safety_check is not None else None
+            try:
+                return self._run_s41_under_lease(
+                    entry=entry,
+                    stage_task_id=stage_task_id,
+                    store=lease.store,
+                    ledger_sink_extra=ledger_sink,
+                    hook=hook,
+                    safety_check_passed=safety_passed,
+                    retry_failed=retry_failed,
+                    repair=repair,
+                )
+            except formal_publish_intent.FormalPublishError as error:
+                extra: list[Mapping[str, Any]] = []
+                bridge = self._ledger_bridge(extra)
+                reason = str(getattr(error, "reason_code", None) or "formal_publish_rejected")
+                bridge(
+                    formal_publish_intent._make_ledger_entry(
+                        stage_task_id,
+                        reason,
+                        handling_step="S4.1",
+                        detail=f"S5.1 {entry} 入口发布恢复拒绝: {error}",
+                    )
+                )
+                return ResumeRecoveryOutcome(
+                    entry=entry,
+                    stage_task_id=stage_task_id,
+                    success=False,
+                    window="W7",
+                    windows=("W7",),
+                    rule=None,
+                    delivery_status=self._raw_delivery_status(lease.store, stage_task_id),
+                    intent=self._persisted_intent_for(lease.store, stage_task_id, None),
+                    reason=str(error),
+                    reason_code=str(reason),
+                    ledger_entries=tuple(extra),
+                    safety_check_passed=safety_passed,
+                )
+
+    def explicit_continue_recover(
+        self,
+        request: ExplicitContinueRequest | str,
+        *,
+        confirmations: Mapping[str, Any] | None = None,
+        measure: Callable[[ResumeStartupContext], Any] | None = None,
+        instrument_port_factory: Callable[[ResumeSessionRequest], Any] | None = None,
+        gate: Any = None,
+        path2_confirmed: bool | None = None,
+        retry_failed: bool = False,
+        repair: bool = False,
+        hook: Callable[..., Any] | None = None,
+        ledger_sink: Callable[[Mapping[str, Any]], Any] | None = None,
+        **gate_overrides: Any,
+    ) -> ResumeRecoveryOutcome:
+        """显式继续恢复入口：统一委托生产 S3.2 ``gate.explicit_continue``。
+
+        - 安全门（``_ProductionResumeSafetyGate``）自行取得**唯一一个**会话租约并在同一租约内
+          执行 S3.2 七类安全矩阵 → 发布/对账窗口在同一 ``lease`` 内接续 S4.1 → S4.2（零仪器、不开新尝试）；
+          ``MEASURING`` 且无 pending intent 的目标在同一租约内执行原 S3.2 测量循环（实机主动续测
+          未获另行授权时在进入租约前失败关闭）；
+        - 字符串 ``request`` 绝不替操作者默认填 True：仅构造 ``explicit_user_continue=True``，
+          所有确认项必须来自显式传入的 ``confirmations``（未提供时安全门矩阵 fail-closed）；
+        - 安全门拒绝（矩阵/授权/保护未通过）向外抛 ``ResumeSafetyGateError`` 供上层捕获显示原因；
+          恢复/交付未收敛（如 W7 unresolved 或非 retry 下 DELIVERY_FAILED）返回非成功 ``ResumeRecoveryOutcome``。
+        """
+        allowed_fields = set(ExplicitContinueRequest.__dataclass_fields__)
+        clean_confirmations = (
+            {k: v for k, v in dict(confirmations).items() if k in allowed_fields and k != "stage_task_id"}
+            if confirmations
+            else {}
+        )
+        if isinstance(request, ExplicitContinueRequest):
+            opts = request
+        elif isinstance(request, str):
+            values: dict[str, Any] = {
+                "stage_task_id": request,
+                "explicit_user_continue": True,
+            }
+            values.update(clean_confirmations)
+            opts = ExplicitContinueRequest(**values)
+        else:
+            raise TypeError("request 必须是 ExplicitContinueRequest 或 stage_task_id 字符串")
+        if clean_confirmations and isinstance(request, ExplicitContinueRequest):
+            opts = replace(opts, **clean_confirmations)
+        if path2_confirmed is not None:
+            opts = replace(opts, path2_confirmed=bool(path2_confirmed))
+        sid = opts.stage_task_id
+        run_id, _stage = parse_stage_task_id(sid)
+
+        sim_reason = self._simulation_refusal_reason(run_id)
+        if sim_reason is not None:
+            return self._simulation_refused_outcome("explicit_continue", sid, sim_reason)
+
+        overrides = dict(gate_overrides)
+        if instrument_port_factory is not None:
+            overrides["instrument_port_factory"] = instrument_port_factory
+
+        # B6 物理完整性前置只读拒写：不进入会话租约（租约 __enter__ 会重整 ACTIVE 写库），
+        # 保持 ``.db/-wal/-shm`` 逐字节 100% 不变并返回非成功 ResumeRecoveryOutcome。
+        ro_store = open_resume_store(
+            self.run_repository, run_id, read_only=True, create_schema=False
+        )
+        preflight = formal_publish_intent._preflight_integrity_guard(ro_store, sid)
+        if preflight is not None:
+            out_b6 = self._b6_readonly_refusal(
+                entry="explicit_continue",
+                store=ro_store,
+                stage_task_id=sid,
+                ledger_sink_extra=ledger_sink,
+                hook=hook,
+            )
+            return out_b6
+
+        active_gate = gate if gate is not None else self.gate_for(overrides)
+        call_hook = {
+            "hook": hook,
+            "ledger_sink_extra": ledger_sink or self._external_ledger_sink,
+            "retry_failed": bool(retry_failed),
+            "repair": bool(repair),
+        }
+        previous_call_opts = getattr(active_gate, "_recovery_call_options", None)
+        owns_recovery_seam = isinstance(active_gate, _ProductionResumeSafetyGate)
+        if owns_recovery_seam:
+            if active_gate._recovery_owner is None:
+                active_gate._recovery_owner = self
+            active_gate._recovery_call_options = call_hook
+        try:
+            cont = active_gate.explicit_continue(opts, measure=measure)
+        except ResumeSafetyGateError as error:
+            rec_out = getattr(error, "recovery_outcome", None)
+            if isinstance(rec_out, ResumeRecoveryOutcome):
+                return rec_out
+            raise
+        finally:
+            if owns_recovery_seam:
+                active_gate._recovery_call_options = previous_call_opts
+
+        after_delivery = self._raw_delivery_status_safe(ro_store, sid)
+        if isinstance(getattr(cont, "measurement_result", None), ResumeRecoveryOutcome):
+            rec = cont.measurement_result
+            return replace(rec, continue_outcome=cont)
+        return ResumeRecoveryOutcome(
+            entry="explicit_continue",
+            stage_task_id=sid,
+            success=bool(cont.measurement_completed),
+            window="MEASUREMENT",
+            windows=("MEASUREMENT",),
+            delivery_status=after_delivery,
+            measurement_id=(
+                getattr(cont.measurement_result, "measurement_id", None)
+                if cont.measurement_result is not None
+                else None
+            ),
+            safety_check_passed=True,
+            continue_outcome=cont,
+        )
+
+    @staticmethod
+    def _raw_delivery_status_safe(store: Any, stage_task_id: str) -> str:
+        try:
+            return store.read_summary(stage_task_id).delivery_status.value
+        except _RECOVERY_BOUNDARY_ERRORS:
+            return "UNKNOWN"
+
+
+__all__ = [
+    "ProductionResumeServices",
+    "ResumeRecoveryOutcome",
+    "create_resume_management_service",
+    "create_resume_safety_gate",
+    "create_resume_session_ownership",
+]

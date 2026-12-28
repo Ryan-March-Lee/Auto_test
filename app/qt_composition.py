@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping
 
 from app.gui_runtime import (
     GuiRunPreparation,
+    ProductionResumeServices,
     connect_instruments,
     create_amplifier_measurement,
     create_cable_loss_measurement,
@@ -78,6 +79,7 @@ from infrastructure.persistence.run_recovery import (
     grouped_recovery_operations,
     legacy_recovery_claims,
 )
+from infrastructure.persistence.resume_session_lock import ResumeSessionOwnership
 from infrastructure.persistence.run_repository import RunRepository
 from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
 from infrastructure.persistence.stage_artifact_repository import (
@@ -268,11 +270,14 @@ def build_gui_data_service(
         deletions=deletion,
         # 按历史结果定位所属运行的归档报告：页面只拿状态与位置，不解析结果标识。
         results=query,
+        # S5.1：历史整运行删除在组合根层显式注入会话所有权（与生产测量同 root），
+        # 保证同线程/跨线程/跨进程活动会话预检与底层 discard_run 会话守卫双保险。
+        session_ownership=ResumeSessionOwnership(runs.root),
     )
     # S4.3 报告归属只读发现端口：保持 RunHistoryService.__init__ 冻结签名不变，在组合根
     # 经现有受控属性注入按 run_id 路由的只读 ResumeDiscoveryService（mode=ro，不取锁）。
     history_service._report_discovery = build_report_discovery(runs)
-    return GuiDataService(
+    gui_data_service = GuiDataService(
         JsonConfigurationAdapter(config_path or paths),
         query,
         ResultExportAdapter(
@@ -281,6 +286,28 @@ def build_gui_data_service(
         ),
         run_history=history_service,
     )
+    # S5.1：在生产数据服务实例上挂载幂等续测端口安装器。协调器由默认 composition
+    # 构造（measurement_workers）与 QML Workspace（Wiring）都会调用它，确保无论
+    # 哪条路径创建 coordinator 都能在同一 root 的 ownership/只读发现/管理/安全门下工作。
+    resume_services = ProductionResumeServices(
+        runs_root=Path(runs.root),
+        run_repository=runs,
+        ownership=history_service.session_ownership,
+        paths=paths,
+        simulation_paths=paths.simulation_paths,
+        ledger_sink=None,
+    )
+
+    def resume_ports_installer(coordinator: Any) -> ProductionResumeServices:
+        return resume_services.install_on_coordinator(coordinator)
+
+    gui_data_service.resume_ports_installer = resume_ports_installer
+    gui_data_service.resume_services = resume_services
+    # S5.1 启动协调恢复入口：在组合根启动恢复段（与上方 runs.recover_interrupted_deletions 同一阶段）
+    # 对发布/对账窗口任务做只读预筛 + 会话租约内 S4.1 恢复；只读浏览/列表/加载本身仍绝不触发写。
+    startup_report = resume_services.run_startup_coordination_safely()
+    gui_data_service.resume_startup_report = startup_report
+    return gui_data_service
 
 
 def build_stage_result_adoption_factory() -> Callable[[PathService], ExternalStageResultAdoption]:
@@ -359,26 +386,49 @@ def build_runtime_factories(
     simulation = GuiSimulationLifecycle(time_scale=simulation_time_scale)
     service = paths or DEFAULT_PATHS
     # 正式测量与窗口历史共用同一数据根；仿真 worker 会按当前上下文覆盖 paths。
+    # S5.1：三类生产测量工厂显式开启阶段任务存档（{run_id}:{stage} 独立行、冻结配置/校准
+    # 正文、S2.1 逐点提交、S3.1 生命周期、S4.2 唯一权威发布）；默认工厂函数自身保持
+    # enable_resume_archive=False 以兼容直接调用方。
     measurements = {
         "create_cable_loss_measurement": partial(
-            create_cable_loss_measurement, paths=service
+            create_cable_loss_measurement, paths=service, enable_resume_archive=True
         ),
         "create_driver_mapping_measurement": partial(
-            create_driver_mapping_measurement, paths=service
+            create_driver_mapping_measurement, paths=service, enable_resume_archive=True
         ),
         "create_amplifier_measurement": partial(
-            create_amplifier_measurement, paths=service
+            create_amplifier_measurement, paths=service, enable_resume_archive=True
         ),
     }
+    build_workers = partial(
+        build_measurement_worker_factories,
+        measurement_factories=measurements,
+    )
+
+    def measurement_workers(*args: Any, **kwargs: Any) -> Any:
+        # ApplicationCoordinator 在 __init__ 内以 simulated_context_provider=
+        # self.current_simulated_run 调用本工厂：借 bound method.__self__ 在创建
+        # MeasurementController / Workspace 之前把同一生产续测端口安装到 coordinator。
+        provider = kwargs.get("simulated_context_provider")
+        if provider is None and args:
+            provider = args[0]
+        coordinator = getattr(provider, "__self__", None)
+        if coordinator is not None:
+            installer = getattr(
+                getattr(coordinator, "gui_data_service", None),
+                "resume_ports_installer",
+                None,
+            )
+            if callable(installer):
+                installer(coordinator)
+        return build_workers(*args, **kwargs)
+
     return CoordinatorFactories(
         run_preparation=GuiRunPreparation(paths=service),
         simulation_preparation=simulation,
         simulation_discard=simulation,
         simulation_port=build_simulation_port,
-        measurement_workers=partial(
-            build_measurement_worker_factories,
-            measurement_factories=measurements,
-        ),
+        measurement_workers=measurement_workers,
     )
 
 

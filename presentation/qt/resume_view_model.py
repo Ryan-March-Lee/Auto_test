@@ -1557,6 +1557,10 @@ class ResumeManagementViewModel:
         self._confirm_delete_stage_task_id: str | None = None
         self._confirm_delete_text: str = ""
         self._startup_prompt_dismissed = False
+        # 加载代次（每次成功加载/切换投影/清空加载递增，重载同一 stage_task_id 也递增）
+        # 与状态消息归属任务标识：供 QML 横幅区分「消息属于本任务」还是其他任务的投影。
+        self._load_epoch: int = 0
+        self._status_stage_task_id: str = ""
 
         # 启动只读发现：只列举摘要并生成可查看提示；绝不 load_task / continue / 仪器调用。
         self._startup_prompt = ""
@@ -1611,6 +1615,16 @@ class ResumeManagementViewModel:
     @property
     def status_message(self) -> str:
         return self._status_message
+
+    @property
+    def load_epoch(self) -> int:
+        """只读加载代次（单调递增；重载同一任务也会变化，用于确认框按尝试隔离）。"""
+        return self._load_epoch
+
+    @property
+    def status_stage_task_id(self) -> str:
+        """当前 ``status_message``/``last_error`` 主要关联的阶段任务标识（无关联为空串）。"""
+        return self._status_stage_task_id
 
     @property
     def last_error(self) -> str:
@@ -1746,8 +1760,10 @@ class ResumeManagementViewModel:
                     self._status_message = item.delete_disabled_reason
                 else:
                     self._status_message = f"已选中：{item.name_text}（{item.stage_task_id}）"
+                self._status_stage_task_id = ""
                 return item
         self._status_message = f"未在列表中找到阶段任务 {stage_task_id}"
+        self._status_stage_task_id = ""
         return None
 
     def load_task(self, stage_task_id: str | None = None) -> ResumeTaskProjection | None:
@@ -1758,6 +1774,7 @@ class ResumeManagementViewModel:
         sid = stage_task_id or self._selected_stage_task_id
         if not sid:
             self._status_message = "请先选择一个未完成阶段任务再加载"
+            self._status_stage_task_id = ""
             return self._projection
         try:
             parse_stage_task_id(sid)
@@ -1767,6 +1784,7 @@ class ResumeManagementViewModel:
         except RESUME_OPERATION_ERRORS as error:
             self._last_error = error_reason_text(error, prefix=f"加载阶段任务 {sid} 失败")
             self._status_message = self._last_error
+            self._status_stage_task_id = sid
             self._emit_log(self._last_error)
             return None
 
@@ -1778,8 +1796,10 @@ class ResumeManagementViewModel:
             current_config_sha256=current_sha,
         )
         self._projection = projection
+        self._load_epoch += 1
         self._config_action = projection.config_action
         self._selected_stage_task_id = sid
+        self._status_stage_task_id = sid
         self._last_error = ""
         self._status_message = (
             f"已只读加载 {projection.summary.display_name or sid}（{sid}）：{projection.progress_text}；"
@@ -1799,9 +1819,56 @@ class ResumeManagementViewModel:
             return None
         return self.load_task(self._projection.stage_task_id)
 
+    def record_local_refusal(self, message: str, stage_task_id: str | None = None) -> None:
+        """记录一次未进入安全门的 UI 层拒绝原因（同时写入 last_error 与 status_message）。"""
+        self._last_error = str(message or "安全门拒绝继续测量")
+        self._status_message = self._last_error
+        self._status_stage_task_id = str(stage_task_id or "") or (
+            self._projection.stage_task_id if self._projection is not None else ""
+        )
+        self._emit_log(self._status_message)
+
     def clear_loaded_task(self) -> None:
         self._projection = None
         self._config_action = CONFIG_ACTION_NONE
+        self._load_epoch += 1
+        self._status_stage_task_id = ""
+
+    def build_projection_for(self, stage_task_id: str) -> ResumeTaskProjection | None:
+        """纯只读构建指定任务的最新投影（不改写 ``self._projection`` 或任何状态消息）。"""
+        sid = str(stage_task_id or "").strip()
+        if not sid:
+            return None
+        try:
+            parse_stage_task_id(sid)
+            detail = self._discovery.load_task(sid)
+            config_doc = self._read_optional_document(sid, FrozenDocumentKind.CONFIG)
+            cal_doc = self._read_optional_document(sid, FrozenDocumentKind.CALIBRATION)
+        except RESUME_OPERATION_ERRORS:
+            return None
+        if detail is None:
+            return None
+        return build_resume_projection(
+            detail,
+            config_document=config_doc,
+            calibration_document=cal_doc,
+            current_config_sha256=self._current_config_sha(),
+        )
+
+    def refresh_projection_preserving_status(self, stage_task_id: str) -> ResumeTaskProjection | None:
+        """仅当共享投影当前仍是 ``stage_task_id`` 时静默刷新其进度快照。
+
+        绝不改写 ``status_message``/``last_error``（保留本次续测结果或拒因），不递增
+        ``load_epoch``（不触发任务重载语义），也绝不覆盖其他任务的共享投影。
+        """
+        sid = str(stage_task_id or "").strip()
+        if self._projection is None or self._projection.stage_task_id != sid:
+            return self.build_projection_for(sid)
+        fresh = self.build_projection_for(sid)
+        if fresh is not None and self._projection is not None and self._projection.stage_task_id == sid:
+            self._projection = fresh
+            self._sync_selected_summary(fresh.summary)
+        return fresh
 
     def _read_optional_document(
         self, stage_task_id: str, kind: FrozenDocumentKind
@@ -2155,12 +2222,14 @@ class ResumeManagementViewModel:
         self._insert_or_update_summary(new_detail.summary)
         self._load_detail_projection(new_detail, fallback_config_doc=seed_doc)
         self._selected_stage_task_id = new_sid_result
+        self._load_epoch += 1
         self._last_error = ""
         self._status_message = (
             f"已重新开始为新运行 {new_detail.summary.run_id} 的阶段任务 {new_sid_result}"
             f"（同类型 {stage_label_for(new_detail.summary.stage)}，进度 0）；"
             f"原任务 {orig_sid} 的存档与进度保持不变，仍可重新加载。"
         )
+        self._status_stage_task_id = new_sid_result
         self._emit_log(self._status_message)
         return new_detail
 
@@ -2427,29 +2496,50 @@ class ResumeManagementViewModel:
         """用户显式点击「继续测量」后的唯一动作：进入 S3.2 显式继续安全门。
 
         加载任务、浏览列表、查看启动提示都不会调用本方法；安全门未通过前仪器
-        调用保持为 0（由 S3.2 安全门自身保证）。
+        调用保持为 0（由 S3.2 安全门自身保证）。调用方可通过 ``stage_task_id`` 显式
+        指定按钮/面板当前展示的目标任务，只有它与共享投影一致时才允许进入安全门。
         """
+        requested_sid = str(kwargs.pop("stage_task_id", "") or "").strip()
         if self._projection is None:
             self._last_error = "请先加载未完成阶段任务，再点击「继续测量」"
             self._status_message = self._last_error
+            self._status_stage_task_id = requested_sid
+            return None
+        if requested_sid and requested_sid != self._projection.stage_task_id:
+            self._last_error = (
+                f"续测目标不一致（当前展示 {requested_sid}，共享会话投影为 {self._projection.stage_task_id}），"
+                "已拒绝继续测量并保留存档；请重新加载目标任务后再确认"
+            )
+            self._status_message = self._last_error
+            self._status_stage_task_id = requested_sid
+            self._emit_log(self._last_error)
             return None
         gate = self._safety_gate
         if gate is None:
             self._last_error = "未注入 S3.2 显式继续安全门，无法启动续测"
             self._status_message = self._last_error
+            self._status_stage_task_id = self._projection.stage_task_id
             return None
 
         sid = self._projection.stage_task_id
+        self._status_stage_task_id = sid
+        self._last_safety_outcome = None
         action = config_action if config_action is not None else self._config_action
         options: dict[str, Any] = {
             "stage_task_id": sid,
             "explicit_user_continue": True,
         }
         if confirmations:
-            options.update(dict(confirmations))
+            # 确认字典绝不允许改写目标 stage_task_id 或隐式关闭 explicit_user_continue。
+            options.update(
+                {
+                    k: v
+                    for k, v in confirmations.items()
+                    if k not in ("stage_task_id", "explicit_user_continue")
+                }
+            )
         if action in (CONFIG_ACTION_RESTORE_FROZEN, CONFIG_ACTION_NEW_TASK):
             options["config_action"] = action
-            options.setdefault("configuration_confirmed", True)
         if action == CONFIG_ACTION_NEW_TASK and restart_request is None:
             try:
                 restart_request, _ = self._build_restart_request_data(
@@ -2505,24 +2595,55 @@ class ResumeManagementViewModel:
             message = error_reason_text(error, prefix="安全门拒绝继续测量（已保留存档，未开测）")
             self._last_error = message
             self._status_message = message
+            self._status_stage_task_id = sid
             self._emit_log(message)
             return None
 
         self._last_safety_outcome = outcome
-        self._last_error = ""
+        self._status_stage_task_id = sid
         new_sid = getattr(outcome, "new_stage_task_id", None)
         if new_sid and new_sid != sid:
+            self._last_error = ""
             detail = getattr(outcome, "new_task_detail", None)
             if detail is not None and hasattr(detail, "summary"):
                 self._insert_or_update_summary(detail.summary)
                 self._load_detail_projection(detail)
                 self._selected_stage_task_id = new_sid
-            self._status_message = f"按新配置另建任务完成：已切换到新阶段任务 {new_sid}（进度 0），原任务保持不变"
+                self._load_epoch += 1
+                self._status_stage_task_id = new_sid
+            self._status_message = f"按新配置另建任务完成：已切换到新阶段任务 {new_sid}（进度 0），原任务 {sid} 保持不变"
         else:
-            passed = bool(getattr(getattr(outcome, "report", None), "passed", True))
-            self._status_message = (
-                "续测安全门已通过并进入测量流程" if passed else "已退出续测安全门流程"
-            )
+            report = getattr(outcome, "report", None)
+            passed_raw = getattr(report, "passed", None)
+            if passed_raw is None:
+                passed_raw = getattr(outcome, "passed", True)
+            passed = bool(passed_raw)
+            action_name = str(getattr(outcome, "action", "") or "")
+            if not passed:
+                # Spec：检查未通过时说明阻止续测的原因并保留存档；绝不重跑 load_task 清掉拒绝原因。
+                reasons = list(getattr(report, "blocking_reasons", ()) or ()) or list(
+                    getattr(outcome, "blocking_reasons", ()) or ()
+                )
+                reason_text = "、".join(str(r) for r in reasons if str(r).strip()) or "safety_check_failed"
+                message = (
+                    f"安全门拒绝继续测量（任务 {sid}，已保留存档，未开测）：{reason_text}"
+                    f"；请核对安全确认项、DUT/接线与原数据适用性、保护原因及配置分支后重试"
+                )
+                self._last_error = message
+                self._status_message = message
+                self._emit_log(message)
+                return outcome
+            self._last_error = ""
+            if action_name == "publish_recovery":
+                rec = getattr(outcome, "measurement_result", None)
+                ds = str(getattr(rec, "delivery_status", "") or "")
+                self._status_message = (
+                    f"任务 {sid} 续测安全门已通过并在同一租约内完成发布/交付恢复（{ds or '已处理'}）"
+                    if bool(getattr(rec, "success", True))
+                    else f"任务 {sid} 发布/交付恢复已在同一租约内执行"
+                )
+            else:
+                self._status_message = f"任务 {sid} 续测安全门已通过并进入测量流程"
         self._emit_log(self._status_message)
         return outcome
 

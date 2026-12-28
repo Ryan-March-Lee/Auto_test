@@ -105,6 +105,7 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
     resultChanged = Signal()
     archivalChanged = Signal()
     loadToolTipChanged = Signal()
+    resumeConfirmationsReset = Signal()
 
     def __init__(self, workspace, kind, diagram, title):
         QObject.__init__(self, workspace)
@@ -121,7 +122,13 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         self._controls.action_requested.connect(self._act)
         self._presenter = MeasurementControlPresenter(kind, (MeasurementAction.START, MeasurementAction.STOP))
         self._resume_session = None
+        self._resume_signal_source = None
         self._resume_projection = None
+        self._resume_load_epoch = 0
+        self._resume_local_status = ""
+        self._resume_local_error = ""
+        self._resume_feedback_sid = None
+        self._continue_origin_key = f"measurement_session:{kind.value}:{id(self)}"
         self._resume_gate_calls: list[dict] = []
         coordinator = workspace.coordinator
         self._start_facade = MeasurementStartFacade(config_path_provider=coordinator.measurement_session.measurement_config_path)
@@ -145,11 +152,13 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
     def resume_session_obj(self):
         """当前页面的未完成测量会话（共享工作台 ``ResumeSession``）。"""
         if self._resume_session is not None:
+            self._bind_resume_session_signals(self._resume_session)
             return self._resume_session
         workspace_session = getattr(self.workspace, "resume_session_obj", None)
         if workspace_session is not None:
             self._resume_session = workspace_session
-            return self._resume_session
+            self._bind_resume_session_signals(workspace_session)
+            return workspace_session
         discovery, management, safety_gate = _workspace_resume_ports(self.workspace)
         session = ResumeSession(
             discovery=discovery,
@@ -159,23 +168,55 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
             log=self._log_callback,
         )
         self._resume_session = session
+        self._bind_resume_session_signals(session)
+        return session
+
+    def _bind_resume_session_signals(self, session: ResumeSession) -> None:
+        if self._resume_signal_source is session:
+            return
         session.taskLoaded.connect(self._on_resume_loaded_signal)
         session.continueFinished.connect(self._on_resume_continue_finished)
-        return session
+        self._resume_signal_source = session
 
     def _attach_shared_resume_session(self, session: ResumeSession) -> None:
         self._resume_session = session
-        session.taskLoaded.connect(self._on_resume_loaded_signal)
-        session.continueFinished.connect(self._on_resume_continue_finished)
+        self._bind_resume_session_signals(session)
 
     resumeLoaded = Property(bool, lambda self: self._page_session.resume_loaded, notify=resultChanged)
+
+    resumeLoadEpoch = Property(int, lambda self: self._resume_load_epoch, notify=resultChanged)
 
     @Property("QVariantMap", notify=resultChanged)
     def resumeDetail(self):
         projection = self._resume_projection
-        if projection is None:
+        if projection is None or not self._page_session.resume_loaded:
             return {}
         return projection.to_detail_map()
+
+    @Property(str, notify=resultChanged)
+    def resumeStatusMessage(self) -> str:
+        """当前本页展示任务对应的状态/阻止原因（不串用其他任务的共享状态消息）。"""
+        current_sid = self._page_session.resume_stage_task_id
+        if not current_sid or not self._page_session.resume_loaded:
+            return self._resume_local_status or self._resume_local_error or ""
+        if self._resume_feedback_sid == current_sid and (self._resume_local_error or self._resume_local_status):
+            return self._resume_local_error or self._resume_local_status
+        vm = self.resume_session_obj.view_model
+        status_owner = str(getattr(vm, "status_stage_task_id", "") or "")
+        if not status_owner or status_owner == current_sid:
+            return vm.last_error or vm.status_message
+        return ""
+
+    @Property(str, notify=resultChanged)
+    def resumeLastError(self) -> str:
+        current_sid = self._page_session.resume_stage_task_id
+        if current_sid and self._resume_feedback_sid == current_sid and self._resume_local_error:
+            return self._resume_local_error
+        vm = self.resume_session_obj.view_model
+        status_owner = str(getattr(vm, "status_stage_task_id", "") or "")
+        if current_sid and (not status_owner or status_owner == current_sid):
+            return vm.last_error
+        return ""
 
     @property
     def resume_loaded(self):
@@ -185,71 +226,145 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
     def resume_stage_task_id(self):
         return self._page_session.resume_stage_task_id
 
+    def _reset_resume_feedback(self, sid: str | None, status: str = "", error: str = "") -> None:
+        self._resume_feedback_sid = sid
+        self._resume_local_status = str(status or "")
+        self._resume_local_error = str(error or "")
+
+    def _bump_resume_load_epoch(self) -> None:
+        self._resume_load_epoch += 1
+
     def load_resume_task(self, stage_task_id: str) -> bool:
         """只读加载一个属于本测量阶段的未完成阶段任务并恢复曲线/表格显示。
 
-        只经 S1.4c 只读发现端口（通过 ``ResumeSession`` -> ``ResumeManagementViewModel``）
-        读取；绝不自动进入安全门或仪器测量。
+        只经 S1.4c 只读发现端口读取；绝不自动进入安全门或仪器测量。
+        加载异阶段任务或目标加载失败时清理/保留本页一致性并返回 ``False``。
         """
         vm = self.resume_session_obj.view_model
         projection = vm.load_task(stage_task_id)
         if projection is None:
             self._log_callback(vm.last_error or vm.status_message)
+            self.resultChanged.emit()
             return False
+        if projection.stage != self.key or projection.stage_task_id != str(stage_task_id or ""):
+            # 异阶段任务由共享会话投影与其他对应阶段页展示，本页清除旧横幅避免错位。
+            self.clear_resume()
+            return False
+        self._reset_resume_feedback(projection.stage_task_id, status=vm.status_message)
         self.show_resume_projection(projection)
+        self.resultChanged.emit()
         return True
 
     def _on_resume_loaded_signal(self, detail_map):
         stage_task_id = detail_map.get("stageTaskId", "") if isinstance(detail_map, Mapping) else ""
-        if not stage_task_id:
-            return
         vm = self.resume_session_obj.view_model
         projection = vm.projection
-        if (
-            projection is not None
-            and projection.stage_task_id == stage_task_id
-            and projection.stage == self.key
-        ):
-            self.show_resume_projection(projection)
+        if not stage_task_id or projection is None or projection.stage_task_id != stage_task_id:
+            if not stage_task_id and (self._resume_projection is not None or self._page_session.resume_loaded):
+                self.clear_resume()
+            return
+        if projection.stage != self.key:
+            # 跨阶段任务进入共享会话：明确清理本页旧的续测加载横幅与标记，消除「显示 A 目标 B」。
+            if self._resume_projection is not None or self._page_session.resume_loaded:
+                self.clear_resume()
+            return
+        # 同阶段任务加载（含重载同一任务）：更新本页投影并复位确认（递增 epoch）。
+        self._reset_resume_feedback(projection.stage_task_id, status=vm.status_message)
+        self.show_resume_projection(projection)
+        self.resultChanged.emit()
 
     def _on_resume_continue_finished(self, outcome_map):
         if not isinstance(outcome_map, Mapping):
             return
-        stage_task_id = outcome_map.get("stageTaskId", "")
+        origin_key = str(outcome_map.get("originKey") or "")
+        stage_task_id = str(outcome_map.get("stageTaskId") or "")
+        sid = str(outcome_map.get("newStageTaskId") or "")
         current_sid = self._page_session.resume_stage_task_id
-        if not current_sid and not stage_task_id:
+        disp_sid = self._resume_projection.stage_task_id if self._resume_projection is not None else None
+
+        # 本页未加载任务，或结果事件对应的请求/新任务与本页当前加载任务无关：
+        # 绝不调用 vm.load_task 覆盖共享投影、其他任务状态或本次失败提示。
+        if not current_sid:
             return
+        if stage_task_id != current_sid and sid != current_sid:
+            return
+        # 本页当前展示投影与加载标记不一致时也不代为重载覆盖。
+        if disp_sid != current_sid:
+            return
+        # 来自其他来源（如未完成面板）的回调：只在它替换的正是本页当前展示的旧任务（new_task 新 ID）时
+        # 允许本页同步切到新任务；同任务普通续测仅在本页自身发起时处理，避免多来源相互改写显示。
+        is_self_initiated = (not origin_key) or (origin_key == self._continue_origin_key)
+        replaces_current_with_new = bool(sid and stage_task_id == current_sid)
+        if not is_self_initiated and not replaces_current_with_new:
+            return
+
         self._resume_gate_calls.append(dict(outcome_map))
-        sid = outcome_map.get("newStageTaskId") or ""
-        if sid and stage_task_id != current_sid and sid != current_sid:
-            # 别的阶段任务触发了续测，不改变本页加载标记。
-            vm = self.resume_session_obj.view_model
-            if vm.projection is not None and vm.projection.stage == self.key and vm.projection.stage_task_id == sid:
-                self.show_resume_projection(vm.projection)
-            return
-        if current_sid or sid == current_sid:
-            target_sid = sid or current_sid
-            if target_sid:
-                vm = self.resume_session_obj.view_model
-                projection = vm.load_task(target_sid)
-                if projection is not None and projection.stage == self.key:
-                    self.show_resume_projection(projection)
-                    self._log_callback(vm.status_message)
+        handled = bool(outcome_map.get("handled", True))
+        passed = bool(outcome_map.get("passed", False)) or bool(sid)
+        vm = self.resume_session_obj.view_model
+
+        if not handled or not passed:
+            # 安全门拒绝/未通过：绝不重新 load_task 覆盖 last_error 与 status_message。
+            reasons = [str(r) for r in (outcome_map.get("blockingReasons") or ()) if str(r).strip()]
+            fallback = f"安全门拒绝继续测量（任务 {current_sid}）" + (f"：{'、'.join(reasons)}" if reasons else "")
+            event_error = str(outcome_map.get("error") or "").strip()
+            status_owner = str(getattr(vm, "status_stage_task_id", "") or "")
+            if origin_key == self._continue_origin_key or not status_owner or status_owner == current_sid:
+                message = event_error or vm.last_error or vm.status_message or fallback
+            else:
+                message = event_error or fallback
+            self._reset_resume_feedback(current_sid, status=message, error=message)
+            self._log_callback(message)
+            # 确认仅在未进入测量尝试时保留（与本次传入值一致）；若发起方已因消费复位，此处不强制回写。
+            self.resultChanged.emit()
             self.refresh_controls()
+            return
+
+        target_sid = sid or stage_task_id or current_sid
+        projection = None
+        if vm.projection is not None and vm.projection.stage_task_id == target_sid and vm.projection.stage == self.key:
+            # 共享投影已是目标任务（例如续测后 VM 仍指向该任务或 new_task 已切换）：直接静默刷新快照，
+            # 绝不调用 vm.load_task 改写状态消息/共享投影归属。
+            if sid and target_sid != current_sid:
+                projection = vm.projection
+            else:
+                projection = vm.refresh_projection_preserving_status(target_sid)
+        else:
+            # 共享投影已被切到别的任务：仅只读构建本任务的投影用于本页显示，绝不回写共享 VM。
+            projection = vm.build_projection_for(target_sid)
+
+        if projection is not None and projection.stage == self.key and projection.stage_task_id == target_sid:
+            self._resume_projection = projection
+            self._resume_session = self.resume_session_obj
+            self._page_session.attach_resume_task(projection.stage_task_id)
+            self._apply_resume_projection_to_view(projection)
+            self._bump_resume_load_epoch()
+            self.resumeConfirmationsReset.emit()
+            self._reset_resume_feedback(
+                target_sid,
+                status=str(vm.status_message or f"任务 {target_sid} 续测流程已处理"),
+            )
+            self.refresh_controls()
+        else:
+            # 目标投影不可用或已离开本阶段：清理本页陈旧横幅但保留本次结果提示。
+            self._bump_resume_load_epoch()
+            self.clear_resume()
+            self._reset_resume_feedback(None, status=str(vm.status_message or ""))
+        self.resultChanged.emit()
 
     def show_resume_projection(self, projection) -> None:
         """把只读投影显示到结果曲线/表格与主按钮（不启动测量）。"""
-        stage_name = self.kind.value
-        if projection.stage != stage_name:
-            self._log_callback(
-                f"已加载「{projection.stage}」阶段任务摘要；当前页面为 {stage_name}，"
-                "可前往对应测量阶段查看曲线"
-            )
+        if projection is None or projection.stage != self.key:
+            self.clear_resume()
+            return
         self._resume_projection = projection
         self._resume_session = self.resume_session_obj
         self._page_session.attach_resume_task(projection.stage_task_id)
         self._apply_resume_projection_to_view(projection)
+        self._bump_resume_load_epoch()
+        self.resumeConfirmationsReset.emit()
         self.refresh_controls()
+        self.resultChanged.emit()
 
     def _apply_resume_projection_to_view(self, projection) -> None:
         raise NotImplementedError
@@ -257,8 +372,11 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
     def clear_resume(self) -> None:
         self._resume_projection = None
         self._page_session.clear_resume_task()
+        self._bump_resume_load_epoch()
+        self._reset_resume_feedback(None)
         self._controls.set_labels(start_text="开始测试")
         self._controls.set_resume_loaded(False)
+        self.resumeConfirmationsReset.emit()
         self.refresh_controls()
         self.resultChanged.emit()
 
@@ -374,17 +492,52 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
     @Slot("QVariantMap")
     @Slot("QVariantMap", str)
     def continue_resume_measurement(self, confirmations=None, config_action=None):
-        """显式进入 S3.2 安全门：不直接调用 ``controller``/仪器或管理 ``continue_task``。"""
-        if not self._page_session.resume_loaded:
+        """显式进入 S3.2 安全门：不直接调用 ``controller``/仪器或管理 ``continue_task``。
+
+        调用前严格校验「本页展示任务 == 本页加载标记 == 共享 VM 投影」三者身份一致；
+        不一致时失败关闭（不进入安全门），绝不用本页旧确认去续测另一个任务。
+        """
+        session = self.resume_session_obj
+        vm = session.view_model
+        current_sid = self._page_session.resume_stage_task_id
+        display_sid = self._resume_projection.stage_task_id if self._resume_projection is not None else None
+        shared_sid = vm.projection.stage_task_id if vm.projection is not None else None
+
+        consistent = bool(
+            self._page_session.resume_loaded
+            and current_sid
+            and display_sid == current_sid
+            and shared_sid == current_sid
+            and self._resume_projection is not None
+            and self._resume_projection.stage == self.key
+            and vm.projection is not None
+            and vm.projection.stage == self.key
+        )
+        if not consistent:
+            message = (
+                f"续测目标与当前展示不一致或本页未加载该任务（展示 {display_sid or '无'}，"
+                f"当前已加载 {shared_sid or '无'}），已拒绝继续测量，请重新加载目标任务后再确认"
+            )
+            self._reset_resume_feedback(current_sid or display_sid, status=message, error=message)
+            self._bump_resume_load_epoch()
+            self.resumeConfirmationsReset.emit()
+            self._log_callback(message)
+            self.resultChanged.emit()
+            self.refresh_controls()
             return None
-        vm = self.resume_session_obj.view_model
-        outcome = vm.continue_measurement(
+
+        # 复用共享会话统一入口执行并发出一次 continueFinished（带本页 originKey），
+        # 本页 _on_resume_continue_finished 负责处理自身投影与提示。
+        outcome = session.continueFromMeasurementPage(
+            current_sid,
             confirmations=confirmations or {},
             config_action=config_action,
+            origin_key=self._continue_origin_key,
         )
-        self._on_resume_continue_finished(
-            self.resume_session_obj._outcome_map(outcome)
-        )
+        if self._resume_signal_source is not session:
+            # 兜底：若信号未连接（异常装配），手动分发给本页一次。
+            self._on_resume_continue_finished(session._outcome_map(outcome, target_sid=current_sid, origin_key=self._continue_origin_key))
+        self.resultChanged.emit()
         self.refresh_controls()
         return outcome
 

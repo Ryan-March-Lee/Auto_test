@@ -113,16 +113,38 @@ def summarize_archival(outcome: ArchivalOutcome) -> ArchivalSummary:
             run_id=run_id,
         )
     if test_status is ArchivalTestStatus.PARTIAL:
+        return _summarize_partial(outcome, label=label, run_id=run_id)
+    return _summarize_completed(outcome, label=label, run_id=run_id)
+
+
+def _summarize_partial(
+    outcome: ArchivalOutcome, *, label: str, run_id: str
+) -> ArchivalSummary:
+    """本阶段完成、整体运行未完成：按实际产物状态展示（含历史 ``not_applicable``）。"""
+    lines = "；".join(_artifact_line(item) for item in outcome.artifacts)
+    base_detail = f"正式结果 {outcome.formal_result_path} 已写入运行 {run_id}；{lines}。"
+    status = outcome.archive_status
+    if status is ArchivalStatus.COMPLETED:
         return ArchivalSummary(
             headline=f"{label}阶段结果已自动归档",
-            detail=(
-                f"正式结果 {outcome.formal_result_path} 已写入运行 {run_id}；"
-                "后续阶段尚未完成，CSV 与测试报告不适用于本阶段。"
-            ),
+            detail=base_detail,
             tone=TONE_SUCCESS,
             run_id=run_id,
         )
-    return _summarize_completed(outcome, label=label, run_id=run_id)
+    if status is ArchivalStatus.PENDING:
+        return ArchivalSummary(
+            headline=f"{label}阶段结果已保存，交付产物仍在生成",
+            detail=base_detail,
+            tone=TONE_INFO,
+            run_id=run_id,
+        )
+    return ArchivalSummary(
+        headline=f"{label}阶段结果已保存，但部分交付产物生成失败",
+        detail=f"{base_detail}正式结果已保留；补生成能力保留在应用层。",
+        tone=TONE_WARNING,
+        run_id=run_id,
+        can_regenerate=True,
+    )
 
 
 def _summarize_completed(

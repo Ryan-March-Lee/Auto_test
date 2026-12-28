@@ -1,24 +1,13 @@
-"""阶段目录交付产物适配器：把 CSV 与测试报告写到正式结果旁边。
+"""阶段目录附属产物兼容适配器（S4.2 起新阶段任务只保留旧产物读取/定位）。
 
-主功放等阶段的交付产物与正式结果同处
-``test_results/<stage>/``，文件名由结果的 ``measurement_id`` 决定：
+新阶段任务的唯一权威 CSV/报告位于运行目录 ``runs/<run_id>/artifacts/<stage>.csv``
+与 ``<stage>_report.html``，由 ``ResultArchivalService`` / ``ArchiveArtifactGenerator``
+生成并按 manifest ``ArtifactRecord`` 登记。``locate`` 继续为历史查看兼容定位旧阶段
+目录附属文件 ``test_results/<stage>/<id>.csv`` 与 ``<id>_report.html``。
 
-```text
-test_results/amplifier/<id>.json
-test_results/amplifier/<id>.csv
-test_results/amplifier/<id>_report.html
-```
-
-本模块实现 :class:`application.ports.stage_artifacts.StageArtifactRepository`：
-
-- 输入是已校验的正式结果 DTO 与明确的阶段/测量身份；不接受运行目录或任意路径；
-- 目标只能是阶段目录内的直接文件，文件名由身份构造；写入使用同目录临时文件加
-  原子替换，不会覆盖正式结果 JSON，也不会留下半截产物；
-- CSV 复用 :func:`analysis.reporting.export_csv`，报告复用
-  :func:`analysis.reporting.render_html_report`；报告只链接真实存在、且与本次
-  测量身份相同的 CSV；
-- 可预期失败统一抛出 :class:`ArtifactGenerationError`，由调用方降级为“该产物
-  不可用”，不改变正式结果或阶段状态。
+``save`` 仅为旧直写调用方保留的历史兼容方法：新阶段任务组合（S4.2 组合链路、
+``ResultArchivalService``、三类测量用例的正式完成边界）不得调用其 ``save``，生产
+组装也不再把本适配器默认注入新测量用例。
 """
 
 from __future__ import annotations
@@ -78,7 +67,10 @@ def _default_report_plots(
 
 
 class FileStageArtifactRepository:
-    """基于阶段目录的 CSV/报告交付产物写入与定位适配器。"""
+    """基于阶段目录的旧附属产物适配器：``locate`` 为权威定位能力；``save`` 仅限旧兼容直写。
+
+    新阶段任务组合（用例、S4.2 正式发布与 ``ResultArchivalService``）不会调用 ``save``。
+    """
 
     def __init__(
         self,
@@ -100,7 +92,7 @@ class FileStageArtifactRepository:
         kind: ArtifactKind | str,
         result: MeasurementResult,
     ) -> StageArtifactReference:
-        """把一份交付产物原子写入其阶段目录，返回实际文件事实。"""
+        """把一份交付产物原子写入其阶段目录，返回实际文件事实（仅限旧兼容直写）。"""
         target_stage = coerce_measurement_stage(stage)
         artifact_kind = coerce_status(kind, ArtifactKind, field_name="产物类型")
         try:

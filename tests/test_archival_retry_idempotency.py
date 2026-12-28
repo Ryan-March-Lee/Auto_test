@@ -659,5 +659,53 @@ class ApplicationLogRoutingTests(RunDirectoryFixture):
         )
 
 
+
+
+class S42PerStageRepairIdempotencyTests(unittest.TestCase):
+    def test_repair_stage_artifacts_does_not_touch_other_stage_records_or_history_na(self):
+        from domain.run.models import CABLE_LOSS_INPUT_PATH, STAGE_DRIVER_MAPPING
+        from infrastructure.persistence.artifact_generator import ArchiveArtifactGenerator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "runs"
+            runs = RunRepository(root)
+            layout, _ = runs.create_run({"run_id": RUN_ID}, run_id=RUN_ID, now=CREATED_AT)
+            rec = RunStageRecorder(runs, RUN_ID)
+            rec.start(STAGE_CABLE_LOSS)
+            rec.complete(
+                STAGE_CABLE_LOSS,
+                {
+                    "measurement_type": "cable_loss", "status": "completed",
+                    "run_id": RUN_ID, "measurement_id": "20261028T010203Z_cl01",
+                    "created_at": "2026-10-28T01:02:03Z", "schema_version": "1.0",
+                    "cable_losses": {"1.0": {"cable1": 0.5}},
+                },
+                result_path=CABLE_LOSS_INPUT_PATH,
+            )
+            # 驱动映射只有旧 NA 产物记录，且阶段仍 running（不可交付完成）。
+            rec.skip(STAGE_DRIVER_MAPPING)
+
+            def fake_plots(_r, _o):
+                return {}, ()
+
+            gen = ArchiveArtifactGenerator(runs, report_plot_renderer=fake_plots)
+            svc = ResultArchivalService(runs=runs, generator=gen)
+            first = svc.archive(ArchivalRequest(RUN_ID, STAGE_CABLE_LOSS))
+            self.assertEqual(first.csv.status, ArtifactStatus.COMPLETED)
+            manifest_before = runs.load_manifest(RUN_ID)
+            rec_cable_csv_before = manifest_before.find_artifact(ArtifactKind.CSV, source_result=CABLE_LOSS_INPUT_PATH)
+
+            # 重复 repair：completed 保持 completed 且记录不变。
+            r1 = svc.repair_stage_artifacts(RUN_ID, STAGE_CABLE_LOSS, retry_failed=True)
+            r2 = svc.repair_stage_artifacts(RUN_ID, STAGE_CABLE_LOSS, retry_failed=True)
+            self.assertEqual(r1.repaired, ())
+            self.assertEqual(r2.repaired, ())
+            self.assertEqual(
+                runs.load_manifest(RUN_ID).find_artifact(ArtifactKind.CSV, source_result=CABLE_LOSS_INPUT_PATH),
+                rec_cable_csv_before,
+            )
+            self.assertEqual(runs.load_manifest(RUN_ID).artifacts, manifest_before.artifacts)
+
+
 if __name__ == "__main__":
     unittest.main()

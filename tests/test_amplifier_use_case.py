@@ -599,38 +599,110 @@ class AmplifierMeasurementUseCaseTests(unittest.TestCase):
         self.assertEqual(use_case.last_stage_artifact_references, ())
 
     def test_artifact_failure_keeps_the_formal_result_and_tries_both_kinds(self):
-        """产物是可选派生物：CSV 意外抛错也不影响正式结果与报告尝试。"""
-        recorder = RecordingStageRecorder("run-amplifier")
-        stage_repository = _StageRepository()
-        artifacts = _ArtifactStore(
-            failing={ArtifactKind.CSV}, error_type=TypeError
-        )
-        use_case = AmplifierMeasurementUseCase(
-            _request(
-                _Instrument(),
-                recorder=recorder,
-                stage_repository=stage_repository,
-                artifacts=artifacts,
-            ),
-            sleep_fn=lambda _: None,
+        """S4.2：CSV 归档失败不影响正式结果与报告尝试；权威产物只经 manifest 归档。
+
+        权威归档按 (CSV, REPORT) 顺序分别尝试：CSV 失败登记为 manifest ``failed`` 并记录
+        WARNING，报告仍生成 ``completed``；正式结果 JSON 与阶段完成保持不变，且不再调用
+        阶段目录 sidecar ``save``、不输出旧 sidecar 专属 ERROR 日志。
+        """
+        import tempfile
+
+        from application.archival_service import ResultArchivalService
+        from application.dto.archival import ArchivalStatus
+        from application.dto.measurement_results import MeasurementStatus
+        from application.ports.result_artifacts import ArtifactGenerationError
+        from application.run_stages import RunStageRecorder
+        from domain.run.models import ArtifactStatus, StageStatus
+        from infrastructure.filesystem.paths import PathService
+        from infrastructure.persistence.artifact_generator import ArchiveArtifactGenerator
+        from infrastructure.persistence.run_repository import RunRepository
+        from infrastructure.persistence.stage_result_repository import (
+            FileStageResultRepository,
         )
 
-        with self.assertLogs(
-            "application.measurements.amplifier_test", level="ERROR"
-        ):
-            result = use_case.measure_all_frequencies()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runs = RunRepository(root=root / "runs")
+            run_id = "20261227T010203Z_amfail1"
+            layout, _ = runs.create_run({"run_id": run_id}, run_id=run_id)
+            stage_repo = FileStageResultRepository(paths=PathService(root))
+            recorder = RunStageRecorder(runs, run_id, stage_results=stage_repo)
+            recorder.skip("cable_loss")
+            recorder.skip("driver_mapping")
+            recorder.start(STAGE_AMPLIFIER)
+            sidecar = _ArtifactStore(failing={ArtifactKind.CSV}, error_type=TypeError)
 
-        self.assertIs(result, use_case.last_result)
-        self.assertEqual(
-            [kind for _, _, kind in artifacts.calls],
-            [ArtifactKind.CSV, ArtifactKind.REPORT],
-        )
-        self.assertEqual(
-            [reference.kind for reference in use_case.last_stage_artifact_references],
-            [ArtifactKind.REPORT],
-        )
-        self.assertEqual(recorder.completed_runs, 1)
-        self.assertEqual(len(stage_repository.saved), 1)
+            real_gen = ArchiveArtifactGenerator(runs)
+
+            class _FailingCsvGenerator:
+                def __init__(self):
+                    self.kinds = []
+
+                def generate(self, gen_request):
+                    self.kinds.append(gen_request.kind)
+                    if gen_request.kind is ArtifactKind.CSV:
+                        raise ArtifactGenerationError("模拟 CSV 写盘失败")
+                    return real_gen.generate(gen_request)
+
+            gen = _FailingCsvGenerator()
+            base_req = _request(_Instrument(), stage_repository=stage_repo)
+            request = replace(
+                base_req,
+                cable_loss_path=None,
+                cable_loss_digest=None,
+                calibration_inputs=AmplifierCalibrationInputs(
+                    loss_data={"cable_losses": CABLE_LOSSES}
+                ),
+                context=SimpleNamespace(run_id=run_id),
+                run_directory=layout.run_directory,
+                stage_recorder=recorder,
+                stage_artifact_repository=sidecar,
+                archival_service=ResultArchivalService(runs=runs, generator=gen),
+            )
+            use_case = AmplifierMeasurementUseCase(request, sleep_fn=lambda _: None)
+
+            with self.assertLogs(
+                "pa_auto_test.application.archival_service", level="WARNING"
+            ):
+                result = use_case.measure_all_frequencies()
+
+            self.assertIs(result, use_case.last_result)
+            self.assertIs(result.status, MeasurementStatus.COMPLETED)
+            outcome = use_case.last_archival_outcome
+            self.assertIsNotNone(outcome)
+            self.assertIs(outcome.archive_status, ArchivalStatus.PARTIAL)
+            self.assertIs(outcome.csv.status, ArtifactStatus.FAILED)
+            self.assertIn("模拟 CSV 写盘失败", outcome.csv.reason)
+            self.assertIs(outcome.report.status, ArtifactStatus.COMPLETED)
+            self.assertEqual(outcome.report.path, "artifacts/amplifier_report.html")
+            self.assertEqual(gen.kinds, [ArtifactKind.CSV, ArtifactKind.REPORT])
+            self.assertTrue(
+                (layout.run_directory / "artifacts" / "amplifier_report.html").is_file()
+            )
+            self.assertFalse(
+                (layout.run_directory / "artifacts" / "amplifier.csv").exists()
+            )
+
+            manifest = runs.load_manifest(run_id)
+            self.assertIs(manifest.stage(STAGE_AMPLIFIER).status, StageStatus.COMPLETED)
+            self.assertEqual(
+                manifest.stage(STAGE_AMPLIFIER).result, AMPLIFIER_RESULT_PATH
+            )
+            self.assertEqual(
+                {r.kind: r.status for r in manifest.artifacts},
+                {
+                    ArtifactKind.CSV: ArtifactStatus.FAILED,
+                    ArtifactKind.REPORT: ArtifactStatus.COMPLETED,
+                },
+            )
+            self.assertEqual(sidecar.calls, [])
+            self.assertEqual(use_case.last_stage_artifact_references, ())
+            stage_files = sorted(
+                item.name
+                for item in (root / "test_results" / "amplifier").iterdir()
+                if item.is_file()
+            )
+            self.assertEqual(stage_files, [f"{result.measurement_id}.json"])
 
     def test_measurement_port_is_required_before_input_loading(self):
         request = _request(None)

@@ -647,30 +647,25 @@ class CableLossUseCase:
         return None
 
     def _save(self, result: MeasurementResult) -> MeasurementResult:
-        """正式完成保存：续测任务经 S4.1 发布意图登记，旧路径保持原样。
-
-        非续测旧路径顺序为“构造带身份的正式 DTO → 原子写入阶段目录 → 登记运行引用 →
-        旧归档契约”；续测路径经 ``publish_formal_result`` 先落 intent 再原子发布并登记
-        manifest 引用，首次发布停在 ``PENDING_PUBLISH``（``PENDING_PUBLISH→PENDING_DELIVERY``
-        与 CSV/报告产物由 S4.2 组合链路或 W1 对账接续），不生成 ``not_applicable`` 或第二份结果。
-        """
+        """正式完成保存：续测任务经 S4.2 组合链路发布并归档，非续测走权威归档。"""
         resume_task_id = self._service.stage_task_id
         if self._service.resume_enabled and self._resume_store is not None and resume_task_id:
             from application.dto.measurement_results import measurement_result_from_document
-            from application.resume.formal_publish_intent import publish_formal_result
+            from application.resume.formal_publish import publish_resume_stage_delivery
 
-            stage_reference, plan = publish_formal_result(
-                self._resume_store,
-                self.stage_result_repository,
-                self.stage_recorder,
-                STAGE_CABLE_LOSS,
-                resume_task_id,
-                None,
-                advance_delivery_status=False,
+            reference, plan, archival_outcome = publish_resume_stage_delivery(
+                store=self._resume_store,
+                runs=getattr(self.stage_recorder, "repository", None),
+                stage_results=self.stage_result_repository,
+                stage_recorder=self.stage_recorder,
+                archival_service=self.archival_service,
+                stage=STAGE_CABLE_LOSS,
+                stage_task_id=resume_task_id,
             )
             self._stage_open = False
+            self.last_archival_outcome = archival_outcome
             formal = measurement_result_from_document(plan.document)
-            return formal.with_saved_result(archive_path=str(stage_reference.path))
+            return formal.with_saved_result(archive_path=str(reference.path))
 
         formal = self._formal_result(result)
         stage_reference = self.stage_result_repository.save(

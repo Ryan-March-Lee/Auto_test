@@ -529,35 +529,29 @@ class DriverPowerMappingUseCase:
     # -- 运行契约：结果持久化 ----------------------------------------------
 
     def _save(self, result: MeasurementResult) -> MeasurementResult:
-        """正式完成保存：结果写入 ``driver_mapping/``，运行 manifest 只登记引用。
+        """正式完成保存：正文写入阶段目录，manifest 登记引用并生成权威 CSV/报告。
 
-        顺序固定为“构造带身份的正式 DTO → 原子写入阶段目录 → 登记运行引用”，
-        因此阶段目录文件是正式结果的权威来源，运行目录不再复制同一份结果。目标网格
-        与原始实测点都保留在正式 DTO 中：前者是后续测量的目标输入，后者是审计依据。
-        阶段文件保存与引用登记是两个提交边界：阶段文件已提交后登记失败，不删除这份
-        正式结果，而是以 :class:`StageResultNotRecorded` 明确报告“结果已保存、运行
-        引用登记失败”，错误说明里给出阶段文件位置；这份结果仍可通过阶段结果仓库
-        的显式路径加载或阶段目录列举找到，不依赖运行 manifest。阶段结果提交后立即
-        触发自动归档：驱动映射没有 CSV/报告交付产物，因此按契约登记为
-        续测路径（S4.1）改经 ``publish_formal_result`` 先落 intent 再原子发布正文与 manifest
-        引用，保持 ``PENDING_PUBLISH`` 且不生成 ``not_applicable``；交付产物与状态推进交 S4.2。
+        非续测旧路径顺序为“构造带身份的正式 DTO → 原子写入阶段目录 → 登记运行引用
+        → ``ResultArchivalService`` 生成 ``runs/<run_id>/artifacts/`` CSV 与报告”；
+        续测路径经 S4.2 组合链路（S4.1 发布 + 唯一权威归档）交付目标阶段任务。
         """
         formal = self._formal_result(result)
         resume_task_id = self._service.stage_task_id
         if self._service.resume_enabled and self._resume_store is not None and resume_task_id:
             from application.dto.measurement_results import measurement_result_from_document
-            from application.resume.formal_publish_intent import publish_formal_result
+            from application.resume.formal_publish import publish_resume_stage_delivery
 
-            stage_reference, plan = publish_formal_result(
-                self._resume_store,
-                self.stage_result_repository,
-                self.stage_recorder,
-                STAGE_DRIVER_MAPPING,
-                resume_task_id,
-                None,
-                advance_delivery_status=False,
+            stage_reference, plan, archival_outcome = publish_resume_stage_delivery(
+                store=self._resume_store,
+                runs=getattr(self.stage_recorder, "repository", None),
+                stage_results=self.stage_result_repository,
+                stage_recorder=self.stage_recorder,
+                archival_service=self.archival_service,
+                stage=STAGE_DRIVER_MAPPING,
+                stage_task_id=resume_task_id,
             )
             self._stage_open = False
+            self.last_archival_outcome = archival_outcome
             formal = measurement_result_from_document(plan.document)
             return formal.with_saved_result(archive_path=str(stage_reference.path))
 

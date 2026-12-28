@@ -265,5 +265,78 @@ class ArchivalFallbackSummaryTests(unittest.TestCase):
             )
 
 
+
+
+class S42PartialActualStatusDisplayTests(unittest.TestCase):
+    def _build_outcome(self, stage, formal_path, csv, report):
+        return ArchivalOutcome(
+            run_id=RUN_ID,
+            stage=stage,
+            test_status=ArchivalTestStatus.PARTIAL,
+            formal_result_path=formal_path,
+            artifacts=(csv, report),
+        )
+
+    def test_partial_completed_cable_loss_and_driver_mapping_show_completed_deliverables(self):
+        for stage, formal, csv_path, rep_path in (
+            ("cable_loss", "inputs/cable_loss.json", "artifacts/cable_loss.csv", "artifacts/cable_loss_report.html"),
+            ("driver_mapping", "inputs/driver_mapping.json", "artifacts/driver_mapping.csv", "artifacts/driver_mapping_report.html"),
+        ):
+            with self.subTest(stage=stage):
+                summary = summarize_archival(self._build_outcome(
+                    stage, formal,
+                    ArchivedArtifact.completed(ArtifactKind.CSV, csv_path),
+                    ArchivedArtifact.completed(ArtifactKind.REPORT, rep_path),
+                ))
+                self.assertEqual(summary.tone, TONE_SUCCESS)
+                self.assertFalse(summary.can_regenerate)
+                self.assertIn("已生成", summary.detail)
+                self.assertIn(csv_path, summary.detail)
+                self.assertIn(rep_path, summary.detail)
+                self.assertNotIn("不适用", summary.detail)
+                self.assertNotIn("不适用于本阶段", summary.headline)
+
+    def test_partial_shows_pending_and_failed_actual_states_not_na(self):
+        for stage, formal in (
+            ("cable_loss", "inputs/cable_loss.json"),
+            ("driver_mapping", "inputs/driver_mapping.json"),
+            ("amplifier", "results/amplifier_measurement.json"),
+        ):
+            with self.subTest(stage=stage, kind="pending"):
+                pending_summary = summarize_archival(self._build_outcome(
+                    stage, formal,
+                    ArchivedArtifact.completed(ArtifactKind.CSV, f"artifacts/{stage}.csv"),
+                    ArchivedArtifact.pending(ArtifactKind.REPORT),
+                ))
+                self.assertEqual(pending_summary.tone, TONE_INFO)
+                self.assertFalse(pending_summary.can_regenerate)
+                self.assertIn("CSV 数据已生成", pending_summary.detail)
+                self.assertIn("测试报告正在生成", pending_summary.detail)
+                self.assertNotIn("不适用", pending_summary.detail)
+
+            with self.subTest(stage=stage, kind="failed"):
+                failed_summary = summarize_archival(self._build_outcome(
+                    stage, formal,
+                    ArchivedArtifact.failed(ArtifactKind.CSV, "磁盘已满"),
+                    ArchivedArtifact.completed(ArtifactKind.REPORT, f"artifacts/{stage}_report.html"),
+                ))
+                self.assertEqual(failed_summary.tone, TONE_WARNING)
+                self.assertTrue(failed_summary.can_regenerate)
+                self.assertIn("生成失败", failed_summary.detail)
+                self.assertIn("磁盘已满", failed_summary.detail)
+                self.assertIn("测试报告已生成", failed_summary.detail)
+                self.assertNotIn("不适用于本阶段", failed_summary.detail)
+
+    def test_historical_partial_not_applicable_still_displays_not_applicable(self):
+        summary = summarize_archival(self._build_outcome(
+            "driver_mapping", "inputs/driver_mapping.json",
+            ArchivedArtifact.not_applicable(ArtifactKind.CSV),
+            ArchivedArtifact.not_applicable(ArtifactKind.REPORT),
+        ))
+        self.assertEqual(summary.tone, TONE_SUCCESS)
+        self.assertIn("CSV 数据不适用", summary.detail)
+        self.assertIn("测试报告不适用", summary.detail)
+
+
 if __name__ == "__main__":
     unittest.main()

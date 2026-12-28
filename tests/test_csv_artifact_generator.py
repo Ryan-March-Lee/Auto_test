@@ -24,6 +24,10 @@ from unittest.mock import patch
 
 from application.archival_service import ArchivalRequestError, ResultArchivalService
 from application.dto.archival import ArchivalRequest, ArchivalStatus
+from application.dto.measurement_results import (
+    CableLossMeasurementResult,
+    CableLossRow,
+)
 from application.ports.result_artifacts import (
     ArtifactGenerationError,
     ArtifactGenerationRequest,
@@ -156,10 +160,19 @@ class RunDirectoryFixture(unittest.TestCase):
 
     def _complete_cable_loss(self):
         recorder = self._recorder()
+        payload = CableLossMeasurementResult(
+            run_id=RUN_ID,
+            measurement_id="20261028T010203Z_cable01",
+            created_at="2026-10-28T01:02:03Z",
+            points=tuple(
+                CableLossRow(frequency_ghz=freq, cable_losses=values)
+                for freq, values in CABLE_LOSSES.items()
+            ),
+        ).to_dict()
         recorder.start(STAGE_CABLE_LOSS, now=CREATED_AT)
         recorder.complete(
             STAGE_CABLE_LOSS,
-            {"run_id": RUN_ID, "cable_losses": CABLE_LOSSES},
+            payload,
             now=CREATED_AT,
         )
 
@@ -238,15 +251,30 @@ class CsvArtifactGeneratorTests(RunDirectoryFixture):
         self.assertFalse(self._csv_file().exists())
         self.assertEqual(self._temporary_files(), [])
 
-    def test_non_amplifier_stage_is_rejected(self):
+    def test_cable_loss_stage_generates_csv_and_driver_mapping_generates_csv(self):
         self._complete_cable_loss()
 
-        with self.assertRaisesRegex(ArtifactGenerationError, "只有主功放"):
+        generated = CsvArtifactGenerator(self.repository).generate(
+            _csv_request(
+                stage=STAGE_CABLE_LOSS,
+                source_result=CABLE_LOSS_INPUT_PATH,
+                target_path="artifacts/cable_loss.csv",
+            )
+        )
+        target = self.run_directory / "artifacts" / "cable_loss.csv"
+        self.assertEqual(generated.path, "artifacts/cable_loss.csv")
+        self.assertTrue(target.is_file())
+
+    def test_stage_and_measurement_type_mismatch_is_rejected(self):
+        self._complete_cable_loss()
+
+        # 线损结果冒充驱放路径/阶段：阶段与 DTO measurement_type 不符，显式拒绝。
+        with self.assertRaisesRegex(ArtifactGenerationError, "阶段|不符|必须来自"):
             CsvArtifactGenerator(self.repository).generate(
                 _csv_request(
-                    stage=STAGE_CABLE_LOSS,
+                    stage=STAGE_DRIVER_MAPPING,
                     source_result=CABLE_LOSS_INPUT_PATH,
-                    target_path="artifacts/cable_loss.csv",
+                    target_path="artifacts/driver_mapping.csv",
                 )
             )
 
@@ -733,10 +761,22 @@ class ArtifactRepairTests(RunDirectoryFixture):
         )
         self.assertFalse((self.run_directory / "artifacts" / "amplifier.csv").exists())
 
-    def test_repair_rejects_a_partial_run(self):
+    def test_completed_cable_loss_without_artifact_records_is_traversed_not_rejected(self):
+        # 只完成线损：按阶段遍历语义，线损是可交付完成阶段，未登记记录记为 skipped。
         self._complete_cable_loss()
 
-        with self.assertRaisesRegex(ArchivalRequestError, "不是完整成功|尚未完成"):
+        outcome = self._archive_service().repair_artifacts(RUN_ID, now=NOW)
+        self.assertEqual(outcome.repaired, ())
+        self.assertFalse(outcome.has_failures)
+        self.assertEqual(
+            [item.stage for item in outcome.stages], [STAGE_CABLE_LOSS]
+        )
+        self.assertEqual(
+            set(outcome.skipped), {ArtifactKind.CSV, ArtifactKind.REPORT}
+        )
+
+    def test_repair_artifacts_rejects_run_without_any_completed_stage(self):
+        with self.assertRaisesRegex(ArchivalRequestError, "可交付阶段|已完成"):
             self._archive_service().repair_artifacts(RUN_ID, now=NOW)
 
     def test_repair_without_a_generator_reports_the_missing_capability(self):

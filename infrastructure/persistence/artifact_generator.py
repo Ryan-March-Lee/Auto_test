@@ -39,9 +39,12 @@ from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from uuid import uuid4
 
+import json
+
 from analysis.reporting import export_csv, render_html_report
 from application.dto.measurement_results import (
-    AmplifierMeasurementResult,
+    MeasurementResult,
+    MeasurementStatus,
     MeasurementType,
     measurement_result_from_document,
 )
@@ -51,10 +54,14 @@ from application.ports.result_artifacts import (
     GeneratedArtifact,
 )
 from application.ports.run_repository import RunLayout, RunRepositoryPort
+from application.run_stages import read_stage_result_reference
 from domain.run.models import (
     ARTIFACTS_DIRNAME,
     ARTIFACT_PATH_PREFIX,
+    DEFAULT_STAGE_NAMES,
     STAGE_AMPLIFIER,
+    STAGE_CABLE_LOSS,
+    STAGE_DRIVER_MAPPING,
     ArtifactKind,
     ArtifactStatus,
 )
@@ -72,19 +79,29 @@ _REPORT_TITLE = "PA 测量报告"
 # 报告图表渲染入口：返回 ``(图表名称 -> PNG 路径, 失败原因)``。默认实现留在 analysis
 # 边界，报告生成器只消费结果，不直接依赖 matplotlib。
 ReportPlotSet = tuple[dict[str, Path], tuple[str, ...]]
-ReportPlotRenderer = Callable[[AmplifierMeasurementResult, Path], ReportPlotSet]
+ReportPlotRenderer = Callable[[MeasurementResult, Path], ReportPlotSet]
+
+# 三类标准阶段对应的正式结果测量类型。
+_STAGE_MEASUREMENT_TYPES: dict[str, MeasurementType] = {
+    STAGE_CABLE_LOSS: MeasurementType.CABLE_LOSS,
+    STAGE_DRIVER_MAPPING: MeasurementType.DRIVER_POWER_MAPPING,
+    STAGE_AMPLIFIER: MeasurementType.AMPLIFIER,
+}
 
 
 def _default_report_plots(
-    result: AmplifierMeasurementResult, output_dir: Path
+    result: MeasurementResult, output_dir: Path
 ) -> ReportPlotSet:
     """渲染自动报告使用的 PNG 图表；标题前缀避免与 CSV/报告文件混淆。"""
+    # 默认图表集是主功放曲线图；线损/驱放没有这组曲线，默认不画空图。
+    if result.measurement_type is not MeasurementType.AMPLIFIER:
+        return {}, ()
     # 延迟导入：只有真正生成报告时才需要 matplotlib，测试可以注入轻量替身。
     from analysis.visualization import DataVisualization
 
     visualizer = DataVisualization(
         output_dir=output_dir,
-        filename_prefix="amplifier_",
+        filename_prefix=f"{result.measurement_type.value}_",
         include_pdf=False,
         dpi=150,
         quiet=True,
@@ -130,11 +147,10 @@ class _RegisteredResultGenerator:
             raise ArtifactGenerationError(
                 f"本适配器只生成 {self.kind_label} 产物，收到: {request.kind.value}"
             )
-        if request.stage != STAGE_AMPLIFIER:
-            # 契约 2.2：线损与驱动映射没有交付产物，它们应登记 not_applicable。
+        if request.stage not in DEFAULT_STAGE_NAMES:
             raise ArtifactGenerationError(
-                f"阶段 {request.stage} 没有 {self.kind_label} 交付产物，"
-                f"只有主功放结果可以生成 {self.kind_label}"
+                f"阶段 {request.stage} 不支持 {self.kind_label} 交付产物；"
+                f"支持的标准阶段: {', '.join(DEFAULT_STAGE_NAMES)}"
             )
         return request
 
@@ -169,10 +185,16 @@ class _RegisteredResultGenerator:
         _require_inside_artifacts(run_directory, target, relative_path)
         return target
 
-    def _amplifier_result(
+    def _stage_result(
         self, request: ArtifactGenerationRequest
-    ) -> AmplifierMeasurementResult:
-        """读取已登记的正式结果并确认它是可导出交付产物的主功放结果。"""
+    ) -> MeasurementResult:
+        """读取已登记的正式结果并确认它是可导出交付产物的对应阶段结果。
+
+        新阶段任务的 ``source_result`` 指向运行目录内的引用文档（pointer）：先经
+        ``read_run_json`` 核对引用文档自身的 manifest 登记摘要/大小，再按引用解析
+        阶段目录权威正文，核对正文 SHA-256 与大小，最后解析为正式结果 DTO。旧运行
+        目录内直接保存的完整结果文档继续按旧格式解析。
+        """
         try:
             document = self.runs.read_run_json(
                 request.run_id, request.source_result
@@ -187,12 +209,77 @@ class _RegisteredResultGenerator:
             raise ArtifactGenerationError(
                 f"正式结果不是 JSON 对象: {request.source_result}"
             )
+
+        body_document = document
         try:
-            result = measurement_result_from_document(document)
+            reference = read_stage_result_reference(document)
+        except ValueError as error:
+            raise ArtifactGenerationError(
+                f"阶段结果引用文档不自洽: {error}"
+            ) from error
+
+        if reference is not None:
+            if reference.stage.value != request.stage:
+                raise ArtifactGenerationError(
+                    f"正式结果引用阶段是 {reference.stage.value}，"
+                    f"与归档阶段 {request.stage} 不一致"
+                )
+            pointer_run_id = document.get("run_id")
+            if pointer_run_id is not None and pointer_run_id != request.run_id:
+                raise ArtifactGenerationError(
+                    f"阶段结果引用声明的运行标识 {pointer_run_id!r} "
+                    f"与归档运行 {request.run_id!r} 不一致"
+                )
+            body_path = Path(reference.path)
+            try:
+                resolved_body = body_path.resolve()
+                if (
+                    resolved_body.parent.name != request.stage
+                    or resolved_body.name
+                    != f"{reference.measurement_id}.json"
+                    or not resolved_body.is_file()
+                ):
+                    raise ArtifactGenerationError(
+                        f"阶段结果正文路径不合法或不存在: {body_path}"
+                    )
+                actual_sha, actual_size = file_sha256_and_size(resolved_body)
+                raw_body = resolved_body.read_bytes()
+            except ArtifactGenerationError:
+                raise
+            except OSError as error:
+                raise ArtifactGenerationError(
+                    f"阶段结果正文不可读: {body_path}（{error}）"
+                ) from error
+            if (actual_sha, actual_size) != (
+                reference.sha256,
+                reference.size_bytes,
+            ):
+                raise ArtifactGenerationError(
+                    f"阶段结果正文摘要或大小与引用登记不一致: {body_path}"
+                )
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                raise ArtifactGenerationError(
+                    f"阶段结果正文不是有效 JSON: {body_path}（{error}）"
+                ) from error
+            if not isinstance(parsed, Mapping):
+                raise ArtifactGenerationError(
+                    f"阶段结果正文不是 JSON 对象: {body_path}"
+                )
+            body_document = parsed
+
+        try:
+            result = measurement_result_from_document(body_document)
         except ValueError as error:
             raise ArtifactGenerationError(
                 f"正式结果无法解析为正式结果 DTO: {error}"
             ) from error
+        if reference is not None and result.measurement_id != reference.measurement_id:
+            raise ArtifactGenerationError(
+                f"阶段结果正文 measurement_id 与引用不一致: "
+                f"{result.measurement_id!r} != {reference.measurement_id!r}"
+            )
         if result.run_id != request.run_id:
             # 文件落在本运行目录、登记也齐全，但内容自称属于另一个运行：它可能是
             # 被复制/替换过的结果，不能当作本次运行的正式结果生成交付产物。
@@ -201,10 +288,16 @@ class _RegisteredResultGenerator:
                 f"{request.source_result} 声明 {result.run_id!r}，"
                 f"归档运行 {request.run_id!r}"
             )
-        if result.measurement_type is not MeasurementType.AMPLIFIER:
+        expected_type = _STAGE_MEASUREMENT_TYPES.get(request.stage)
+        if expected_type is None or result.measurement_type is not expected_type:
             raise ArtifactGenerationError(
-                f"{self.kind_label}交付产物只来自主功放结果，实际为 "
+                f"{request.stage} 阶段的 {self.kind_label} 交付产物必须来自 "
+                f"{expected_type.value if expected_type else '对应'} 结果，实际为 "
                 f"{result.measurement_type.value}: {request.source_result}"
+            )
+        if result.status is not MeasurementStatus.COMPLETED:
+            raise ArtifactGenerationError(
+                f"正式结果状态不是 completed: {result.status.value}"
             )
         if not result.report_rows():
             # 空数据是显式失败：不写空文件，也不靠 print 或 FileNotFoundError 表达。
@@ -213,6 +306,12 @@ class _RegisteredResultGenerator:
                 f"{request.source_result}"
             )
         return result
+
+    # 旧内部方法名保留为同一实现的别名，避免外部旧调用方断裂。
+    def _amplifier_result(
+        self, request: ArtifactGenerationRequest
+    ) -> MeasurementResult:
+        return self._stage_result(request)
 
     # -- 写入边界 -----------------------------------------------------------
 
@@ -244,7 +343,7 @@ class _RegisteredResultGenerator:
 
 
 class CsvArtifactGenerator(_RegisteredResultGenerator):
-    """主功放 CSV 交付产物的生成端口实现。"""
+    """三类标准阶段 CSV 交付产物的生成端口实现。"""
 
     kind_label = "CSV"
     supported_kinds = frozenset({ArtifactKind.CSV})
@@ -254,7 +353,7 @@ class CsvArtifactGenerator(_RegisteredResultGenerator):
         request = self._require_request(request, ArtifactKind.CSV)
         layout = self._layout(request.run_id)
         target = self._target_path(layout, request.target_path)
-        result = self._amplifier_result(request)
+        result = self._stage_result(request)
         self._publish(
             target,
             lambda destination: export_csv(result, destination),
@@ -264,7 +363,7 @@ class CsvArtifactGenerator(_RegisteredResultGenerator):
 
 
 class ReportArtifactGenerator(_RegisteredResultGenerator):
-    """主功放测试报告产物的生成端口实现。"""
+    """三类标准阶段测试报告产物的生成端口实现。"""
 
     kind_label = "报告"
     supported_kinds = frozenset({ArtifactKind.REPORT})
@@ -291,7 +390,7 @@ class ReportArtifactGenerator(_RegisteredResultGenerator):
         request = self._require_request(request, ArtifactKind.REPORT)
         layout = self._layout(request.run_id)
         target = self._target_path(layout, request.target_path)
-        result = self._amplifier_result(request)
+        result = self._stage_result(request)
         data_file = self._csv_sibling_name(request)
         staging = target.name.endswith(".tmp")
         plot_dir = target.parent / f"{target.name}.plots" if staging else target.parent
@@ -373,7 +472,7 @@ class ReportArtifactGenerator(_RegisteredResultGenerator):
         return linked
 
     def _render_plots(
-        self, result: AmplifierMeasurementResult, output_dir: Path
+        self, result: MeasurementResult, output_dir: Path
     ) -> ReportPlotSet:
         """调用图表渲染入口；渲染器不可用时退化为无图报告，而不是让报告失败。"""
         try:

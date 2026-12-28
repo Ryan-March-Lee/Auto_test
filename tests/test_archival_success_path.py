@@ -4,7 +4,8 @@
 
 - 主功放阶段 ``complete()`` + ``complete_run()`` 都成功后自动归档，CSV 出现在运行目录
   ``artifacts/`` 的约定位置，路径登记在归档结果与 manifest 中；
-- 线损与驱动映射的成功边界同样接入归档，但按契约把 CSV/报告登记为 ``not_applicable``；
+- 线损与驱动映射的成功边界同样接入权威归档：本阶段完成即生成 ``runs/<run_id>/artifacts/``
+  下的 CSV/报告并登记 manifest，整体运行仍为 ``RUNNING``（``ArchivalTestStatus.PARTIAL``）；
 - 产物失败（CSV 写不进去）只把该产物标为 ``failed``：正式 JSON、阶段状态和运行状态都不变；
 - 归档本身的可预期失败（请求不合法、manifest 写回失败）只写错误日志，不改变测量结果；
 - 未注入归档服务（旧兼容流程）时不产生任何交付产物。
@@ -452,9 +453,9 @@ class SuccessPathArchivalTests(unittest.TestCase):
         self.assertIs(record.status, ArtifactStatus.FAILED)
         self.assertIsNone(record.path)
 
-    # -- 线损 / 驱动映射：不适用产物 -----------------------------------------
+    # -- 线损 / 驱动映射：权威 CSV 与报告产物 ---------------------------------
 
-    def test_cable_loss_success_path_registers_not_applicable_artifacts(self):
+    def test_cable_loss_success_path_generates_manifest_csv_and_report(self):
         use_case = CableLossUseCase(
             self._cable_loss_request(self._archival_service()), sleep_fn=lambda _: None
         )
@@ -465,9 +466,14 @@ class SuccessPathArchivalTests(unittest.TestCase):
         outcome = use_case.last_archival_outcome
         self.assertIs(outcome.test_status, ArchivalTestStatus.PARTIAL)
         self.assertEqual(outcome.formal_result_path, CABLE_LOSS_INPUT_PATH)
-        self.assertIs(outcome.csv.status, ArtifactStatus.NOT_APPLICABLE)
-        self.assertIs(outcome.report.status, ArtifactStatus.NOT_APPLICABLE)
+        self.assertIs(outcome.csv.status, ArtifactStatus.COMPLETED)
+        self.assertIs(outcome.report.status, ArtifactStatus.COMPLETED)
+        self.assertEqual(outcome.csv.path, "artifacts/cable_loss.csv")
+        self.assertEqual(outcome.report.path, "artifacts/cable_loss_report.html")
 
+        run_dir = self._run_directory()
+        self.assertTrue((run_dir / outcome.csv.path).is_file())
+        self.assertTrue((run_dir / outcome.report.path).is_file())
         manifest = self.repository.load_manifest(RUN_ID)
         records = {
             record.kind: record
@@ -477,14 +483,19 @@ class SuccessPathArchivalTests(unittest.TestCase):
         self.assertEqual(
             {kind: record.status for kind, record in records.items()},
             {
-                ArtifactKind.CSV: ArtifactStatus.NOT_APPLICABLE,
-                ArtifactKind.REPORT: ArtifactStatus.NOT_APPLICABLE,
+                ArtifactKind.CSV: ArtifactStatus.COMPLETED,
+                ArtifactKind.REPORT: ArtifactStatus.COMPLETED,
             },
         )
-        # 线损阶段完成但运行仍在进行：不被伪装成完整成功。
+        self.repository.verify_artifact_files(RUN_ID)
+        # 线损阶段完成但运行仍在进行：不被伪装成完整成功；阶段目录无 sidecar。
         self.assertEqual(manifest.status, RunStatus.RUNNING)
+        self.assertFalse(list(self.paths.cable_loss_results_dir.glob("*.csv")))
+        self.assertFalse(
+            list(self.paths.cable_loss_results_dir.glob("*_report.html"))
+        )
 
-    def test_driver_mapping_success_path_registers_not_applicable_artifacts(self):
+    def test_driver_mapping_success_path_generates_manifest_csv_and_report(self):
         self._create_run()
         self._complete_cable_loss()
         use_case = DriverPowerMappingUseCase(
@@ -495,8 +506,9 @@ class SuccessPathArchivalTests(unittest.TestCase):
         use_case.measure_all_frequencies()
 
         outcome = use_case.last_archival_outcome
-        self.assertIs(outcome.csv.status, ArtifactStatus.NOT_APPLICABLE)
-        self.assertIs(outcome.report.status, ArtifactStatus.NOT_APPLICABLE)
+        self.assertIs(outcome.test_status, ArchivalTestStatus.PARTIAL)
+        self.assertIs(outcome.csv.status, ArtifactStatus.COMPLETED)
+        self.assertIs(outcome.report.status, ArtifactStatus.COMPLETED)
         manifest = self.repository.load_manifest(RUN_ID)
         self.assertEqual(
             {
@@ -504,7 +516,11 @@ class SuccessPathArchivalTests(unittest.TestCase):
                 for record in manifest.artifacts
                 if record.source_result == DRIVER_MAPPING_INPUT_PATH
             },
-            {ArtifactStatus.NOT_APPLICABLE},
+            {ArtifactStatus.COMPLETED},
+        )
+        self.assertTrue((self._run_directory() / "artifacts/driver_mapping.csv").is_file())
+        self.assertTrue(
+            (self._run_directory() / "artifacts/driver_mapping_report.html").is_file()
         )
         self.assertEqual(manifest.status, RunStatus.RUNNING)
 
@@ -638,51 +654,48 @@ class CompositionWiringTests(unittest.TestCase):
             sleep_fn=lambda _: None,
         )
         self.assertIsInstance(amplifier_case.archival_service, ResultArchivalService)
+        self.assertIsNone(amplifier_case.stage_artifact_repository)
         result = amplifier_case.measure_all_frequencies()
 
-        # 正式结果与交付产物在同一阶段目录，运行目录只保留引用。
+        # 正式结果 JSON 在阶段目录；权威 CSV/报告只在 runs/<run_id>/artifacts/。
         stage_path = Path(result.result_reference["archive_path"])
         self.assertTrue(stage_path.is_file())
         self.assertEqual(stage_path.parent.name, MeasurementStage.AMPLIFIER.value)
-        csv_path = stage_path.with_suffix(".csv")
-        report_path = stage_path.with_name(f"{stage_path.stem}_report.html")
+        self.assertFalse(stage_path.with_suffix(".csv").exists())
+        self.assertFalse(stage_path.with_name(f"{stage_path.stem}_report.html").exists())
+
+        run_directory = Path(prepared.run_directory)
+        csv_path = run_directory / "artifacts" / "amplifier.csv"
+        report_path = run_directory / "artifacts" / "amplifier_report.html"
         self.assertTrue(csv_path.is_file())
         self.assertTrue(report_path.is_file())
 
-        run_directory = Path(prepared.run_directory)
         pointer = json.loads(
             (run_directory / AMPLIFIER_RESULT_PATH).read_text(encoding="utf-8")
         )
         self.assertEqual(pointer["schema"], "pa_auto_test.stage_result_reference")
         manifest = self.repository.load_manifest(RUN_ID)
+        amp_records = {
+            record.kind: record
+            for record in manifest.artifacts
+            if record.source_result == AMPLIFIER_RESULT_PATH
+        }
         self.assertEqual(
-            tuple(
-                record
-                for record in manifest.artifacts
-                if record.source_result == AMPLIFIER_RESULT_PATH
-            ),
-            (),
+            {kind: rec.status for kind, rec in amp_records.items()},
+            {ArtifactKind.CSV: ArtifactStatus.COMPLETED, ArtifactKind.REPORT: ArtifactStatus.COMPLETED},
         )
+        self.repository.verify_artifact_files(RUN_ID)
         self.assertEqual(manifest.stage(STAGE_AMPLIFIER).status, StageStatus.COMPLETED)
 
-    def test_composition_report_locator_finds_the_stage_report_without_run_page(self):
-        """数据可视化按阶段结果直接打开同目录报告，不依赖历史运行页。"""
+    def test_composition_report_record_points_to_run_artifacts_report(self):
+        """新阶段任务的报告只落 ``runs/<run_id>/artifacts/``，manifest 可精确定位。"""
         from app.gui_runtime import (
             create_amplifier_measurement,
             create_cable_loss_measurement,
             prepare_configuration,
         )
-        from application.run_history_service import RunHistoryService
-        from application.dto.run_history import ResultReportState
-        from infrastructure.gui_data_service import ResultQueryAdapter
         from infrastructure.persistence.run_history_repository import (
             FileRunHistoryRepository,
-        )
-        from infrastructure.persistence.stage_artifact_repository import (
-            FileStageArtifactRepository,
-        )
-        from infrastructure.persistence.stage_result_repository import (
-            FileStageResultRepository,
         )
 
         prepared = prepare_configuration(
@@ -712,40 +725,29 @@ class CompositionWiringTests(unittest.TestCase):
         ).measure_all_frequencies()
 
         history = FileRunHistoryRepository(runs=self.repository)
-        query = ResultQueryAdapter(
-            self.paths,
-            run_history=history,
-            stage_results=FileStageResultRepository(paths=self.paths),
-            # 与生产装配一致：产物定位由阶段产物仓库负责目录边界与身份派生。
-            stage_artifacts=FileStageArtifactRepository(paths=self.paths),
+        report_loc = history.artifact_location(
+            RUN_ID, ArtifactKind.REPORT, source_result=AMPLIFIER_RESULT_PATH
         )
-        [row] = [
-            item
-            for item in query.list_results()
-            if item.result_id.startswith("stage::amplifier::")
-        ]
-        service = RunHistoryService(
-            statuses=history, locations=history, results=query
-        )
-
-        report = service.report_for_result(row.result_id)
-
-        self.assertIs(report.state, ResultReportState.AVAILABLE)
-        self.assertTrue(Path(report.location).is_file())
+        self.assertIsNotNone(report_loc)
+        self.assertTrue(Path(report_loc).is_file())
+        self.assertEqual(Path(report_loc).name, "amplifier_report.html")
         self.assertEqual(
-            Path(report.location).parent, self.paths.amplifier_results_dir
+            Path(report_loc).resolve().parent,
+            (Path(prepared.run_directory) / "artifacts").resolve(),
         )
 
     def test_artifact_generation_failure_keeps_the_formal_result(self):
-        """CSV/报告是可选派生物，生成失败不改变正式 JSON、阶段或运行状态。"""
+        """CSV/报告生成失败只登记 manifest failed，不改变正式 JSON、阶段或运行状态。"""
         from app.gui_runtime import (
             create_amplifier_measurement,
             create_cable_loss_measurement,
             prepare_configuration,
         )
 
-        class _BrokenArtifacts:
-            def save(self, *args, **kwargs):
+        class _BrokenGenerator:
+            supported_kinds = frozenset({ArtifactKind.CSV, ArtifactKind.REPORT})
+
+            def generate(self, request):
                 raise OSError("磁盘已满")
 
         prepared = prepare_configuration(
@@ -765,29 +767,34 @@ class CompositionWiringTests(unittest.TestCase):
                 encoding="utf-8"
             )
         )
-        amplifier_case = create_amplifier_measurement(
-            prepared_run=prepared,
-            measurement_port=_Instrument(),
-            result_repository=self.result_repository,
-            paths=self.paths,
-            cable_loss_path=Path(pointer["path"]),
-            stage_artifact_repository=_BrokenArtifacts(),
-            sleep_fn=lambda _: None,
-        )
-
-        with self.assertLogs(
-            "application.measurements.amplifier_test", level="ERROR"
+        with patch(
+            "infrastructure.persistence.artifact_generator.CsvArtifactGenerator.generate",
+            side_effect=OSError("磁盘已满"),
         ):
+            amplifier_case = create_amplifier_measurement(
+                prepared_run=prepared,
+                measurement_port=_Instrument(),
+                result_repository=self.result_repository,
+                paths=self.paths,
+                cable_loss_path=Path(pointer["path"]),
+                sleep_fn=lambda _: None,
+            )
             result = amplifier_case.measure_all_frequencies()
 
         stage_path = Path(result.result_reference["archive_path"])
         self.assertTrue(stage_path.is_file())
-        self.assertEqual(amplifier_case.last_stage_artifact_references, ())
         self.assertFalse(stage_path.with_suffix(".csv").exists())
         self.assertFalse(
             stage_path.with_name(f"{stage_path.stem}_report.html").exists()
         )
         manifest = self.repository.load_manifest(RUN_ID)
+        csv_rec = manifest.find_artifact(
+            ArtifactKind.CSV, source_result=AMPLIFIER_RESULT_PATH
+        )
+        self.assertIsNotNone(csv_rec)
+        self.assertIs(csv_rec.status, ArtifactStatus.FAILED)
+        self.assertIsNone(csv_rec.path)
+        self.assertIn("磁盘已满", csv_rec.error or "")
         self.assertEqual(manifest.stage(STAGE_AMPLIFIER).status, StageStatus.COMPLETED)
         self.assertEqual(manifest.status, RunStatus.COMPLETED)
 

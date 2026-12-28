@@ -36,9 +36,6 @@ from infrastructure.persistence.result_repository import FileMeasurementResultRe
 from infrastructure.persistence.stage_result_repository import FileStageResultRepository
 from infrastructure.persistence.terminal_accounting import FileTerminalAccounting
 from infrastructure.persistence.cleanup_events import FileCleanupEvents
-from infrastructure.persistence.stage_artifact_repository import (
-    FileStageArtifactRepository,
-)
 from infrastructure.persistence.artifact_generator import ArchiveArtifactGenerator
 from application.inputs import ResultInputReader
 from application.inputs.result_input_reader import LoadedResultInputReader
@@ -691,10 +688,19 @@ def _request_kwargs(
     paths = callbacks.get("paths") or DEFAULT_PATHS
     repository = callbacks.get("result_repository") or FileMeasurementResultRepository(paths=paths)
     run_repository = prepared_run.run_repository
-    # CSV 与测试报告都落到当前运行的 artifacts/ 下。
+    # CSV 与测试报告都落到当前运行的 artifacts/ 下，是唯一权威归档入口。
+    # 生产注入不再附带 FileStageArtifactRepository 阶段目录 sidecar 写入仓库，
+    # 避免同一阶段结果同时生成运行目录与阶段目录两份产物。
+    from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
+
+    def _resume_store_factory(run_id: str):
+        db_path = run_repository.layout(run_id).resume_store_path
+        return SqliteResumeStore.for_production(db_path, create_schema=False)
+
     archival_service = ResultArchivalService(
         runs=run_repository,
         generator=ArchiveArtifactGenerator(run_repository),
+        resume_store_factory=_resume_store_factory,
     )
     return {
         "configuration": prepared_run.configuration,
@@ -721,12 +727,10 @@ def _request_kwargs(
             callbacks.get("stage_result_repository")
             or FileStageResultRepository(paths=paths)
         ),
-        # 步骤 20：CSV/报告与阶段结果同目录，由 measurement_id 关联。正式结果落盘位置
-        # 由 stage_result_repository 决定；本仓库只负责派生产物，失败不改变正式结果。
-        "stage_artifact_repository": (
-            callbacks.get("stage_artifact_repository")
-            or FileStageArtifactRepository(paths=paths)
-        ),
+        # S4.2：新阶段任务不再默认注入阶段目录 sidecar 写入仓库；CSV/报告统一由
+        # archival_service（ResultArchivalService + ArchiveArtifactGenerator）落到
+        # runs/<run_id>/artifacts/ 并登记 manifest ArtifactRecord。
+        "stage_artifact_repository": callbacks.get("stage_artifact_repository"),
         "stage_recorder": _stage_recorder(prepared_run, paths),
         "archival_service": archival_service,
         "safety_options": {
@@ -1198,7 +1202,6 @@ def create_resume_safety_gate(
             cleanup_port = SafetyCleanupAdapter(port)
             result_repo = FileMeasurementResultRepository(paths=resolved_paths)
             stage_repo = FileStageResultRepository(paths=resolved_paths)
-            stage_artifact_repo = FileStageArtifactRepository(paths=resolved_paths)
             # 续测权威生命周期在阶段任务库内；不把当前阶段未完成阶段误归档到旧 manifest。
             base_kwargs = dict(
                 configuration=configuration,

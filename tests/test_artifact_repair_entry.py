@@ -16,6 +16,10 @@ from unittest.mock import patch
 import launcher
 from application.archival_service import ResultArchivalService
 from application.dto.archival import ArchivalRequest
+from application.dto.measurement_results import (
+    CableLossMeasurementResult,
+    CableLossRow,
+)
 from application.ports.result_artifacts import ArtifactGenerationError
 from application.ports.run_repository import RunRepositoryLockError
 from application.run_stages import RunStageRecorder
@@ -144,20 +148,26 @@ class ArtifactRepairEntryTests(unittest.TestCase):
 
     def _complete_cable_loss(self):
         recorder = RunStageRecorder(self.runs, RUN_ID)
-        recorder.start(STAGE_CABLE_LOSS, now=CREATED_AT)
-        recorder.complete(
-            STAGE_CABLE_LOSS,
-            {
-                "run_id": RUN_ID,
-                "cable_losses": {
-                    "1.0": {
+        payload = CableLossMeasurementResult(
+            run_id=RUN_ID,
+            measurement_id="20261207T010203Z_cable01",
+            created_at="2026-12-07T01:02:03Z",
+            points=(
+                CableLossRow(
+                    frequency_ghz="1.0",
+                    cable_losses={
                         "cable1": 0.5,
                         "cable2": 0.5,
                         "cable3": 0.0,
                         "cable4": 0.0,
-                    }
-                },
-            },
+                    },
+                ),
+            ),
+        ).to_dict()
+        recorder.start(STAGE_CABLE_LOSS, now=CREATED_AT)
+        recorder.complete(
+            STAGE_CABLE_LOSS,
+            payload,
             now=CREATED_AT,
         )
 
@@ -369,13 +379,14 @@ class ArtifactRepairEntryTests(unittest.TestCase):
         self.assertIn("无需修复", output)
         self.assertEqual(failing.csv_attempts, 2)
 
-    def test_non_amplifier_run_is_rejected_without_generating_artifacts(self):
+    def test_cable_loss_only_run_traverses_cable_loss_without_sidecars(self):
         self._complete_cable_loss()
 
         code, _output, error = self._call()
 
-        self.assertEqual(code, launcher.EXIT_RUN_INTEGRITY_ERROR)
-        self.assertIn("阶段 amplifier 尚未完成", error)
+        # 线损是可交付完成阶段；没有已登记产物记录时不伪造修复成功，也不写 sidecar。
+        self.assertEqual(code, launcher.EXIT_RUN_INVALID)
+        self.assertIn("没有可修复的已登记交付产物", error)
         self.assertEqual(list((self.root / RUN_ID / "artifacts").glob("*")), [])
 
     def test_run_without_registered_artifacts_is_rejected(self):

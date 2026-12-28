@@ -128,10 +128,15 @@ class RunArtifactSummary:
 
 
 class ResultReportState(str, Enum):
-    """一条历史结果能否打开它所属运行的最终报告。"""
+    """一条历史结果能否打开它所属运行的最终报告。
+
+    ``PENDING``（S4.3 向后兼容新增）：已归属新阶段任务，报告产物为 ``pending`` 或
+    尚无产物记录，报告待生成；仅用于只读提示，不携带 ``location``。
+    """
 
     AVAILABLE = "available"
     NOT_APPLICABLE = "not_applicable"
+    PENDING = "pending"
     MISSING = "missing"
     UNAVAILABLE = "unavailable"
 

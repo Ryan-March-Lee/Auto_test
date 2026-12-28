@@ -55,7 +55,15 @@ from infrastructure.discovery.instrument_discovery import (
 from infrastructure.filesystem.line_endings import canonical_file_sha256
 from infrastructure.filesystem.paths import MockDataPathService, PathService
 from infrastructure.persistence.cleanup_events import FileCleanupEvents
-from domain.run.models import RunStatus, StageStatus
+from domain.run.models import (
+    AMPLIFIER_RESULT_PATH,
+    CABLE_LOSS_INPUT_PATH,
+    DRIVER_MAPPING_INPUT_PATH,
+    ArtifactKind,
+    ArtifactStatus,
+    RunStatus,
+    StageStatus,
+)
 from presentation.qt.run_flow_state import RunFlowState
 from presentation.qt.discovery_flow import DiscoveryPhase
 from presentation.qt.config_projection import DEFAULT_POWER_ON_DELAY_S
@@ -1734,9 +1742,14 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertEqual(view.history.loaded.result.measurement_id, amplifier.measurement_id)
         self.assertEqual(self.visible_control("historyLoadedName").property("text"), amplifier_path.name)
         with patch("presentation.qt.quick.history_session.QDesktopServices.openUrl", return_value=True) as open_url:
+            report_loc = view._reports.report_for_result(view.history.loaded.result_id)
+            self.assertIs(report_loc.state, ResultReportState.AVAILABLE, report_loc.reason)
+            self.assertIsNotNone(report_loc.location)
+            report_path = Path(report_loc.location)
+            expected_manifest_report = Path(run.run_directory) / "artifacts" / "amplifier_report.html"
+            self.assertEqual(report_path.resolve(), expected_manifest_report.resolve())
             self.click("openReport")
             self.wait_for_history(view, timeout_ms=60000)
-            report_path = amplifier_path.with_name(f"{amplifier_path.stem}_report.html")
             open_url.assert_called_once_with(QUrl.fromLocalFile(str(report_path)))
         self.assertEqual(coordinator.gui_data_service.results.list_results(), [])
         archive = self.check_no_driver_archive(run, paths, cable_path, amplifier_path, amplifier, report_path)
@@ -1774,7 +1787,14 @@ class IndependentWizardTests(unittest.TestCase):
         for profile in losses.values():
             self.assertNotIn("cable3", profile)
             self.assertAlmostEqual(profile["cable4"], profile["total_path2"] - profile["total_path1"])
-        csv_path = amplifier_path.with_suffix(".csv")
+        # S4.2/S4.3：权威 CSV/报告位于运行目录 manifest 登记的 artifacts/ 下，阶段目录无 sidecar。
+        manifest_full = run.run_repository.load_manifest(run.run_id)
+        csv_rec = manifest_full.find_artifact(ArtifactKind.CSV, source_result=AMPLIFIER_RESULT_PATH)
+        self.assertIsNotNone(csv_rec)
+        self.assertIs(csv_rec.status, ArtifactStatus.COMPLETED)
+        csv_path = Path(run.run_repository.verify_artifact(run.run_id, csv_rec))
+        self.assertEqual(csv_path.resolve(), (Path(run.run_directory) / "artifacts" / "amplifier.csv").resolve())
+        self.assertEqual(csv_path.parent, report_path.parent)
         with csv_path.open(encoding="utf-8-sig", newline="") as handle:
             rows = list(csv.DictReader(handle))
         self.assertTrue(rows)
@@ -1790,13 +1810,18 @@ class IndependentWizardTests(unittest.TestCase):
             "p_in_vs_p_out", "p_out_vs_gain", "p_out_vs_efficiency", "p_out_vs_eff_gain_combined",
             "freq_vs_sat_efficiency", "freq_vs_sat_pout_gain", "freq_vs_all_sat_metrics",
         )
-        self.assertCountEqual(images, [f"{amplifier_path.stem}_{plot}.png" for plot in expected_plots])
+        self.assertCountEqual(
+            [name.split(".", 1)[0] for name in images],
+            [f"{csv_path.stem}_{plot}" for plot in expected_plots],
+        )
         for image in images:
             self.assertTrue((report_path.parent / image).read_bytes().startswith(b"\x89PNG\r\n\x1a\n"), image)
 
         stage_root = paths.simulation_paths.test_results_dir
         files = {path.relative_to(stage_root).as_posix() for path in stage_root.rglob("*") if path.is_file()}
-        artifacts = [cable_path, amplifier_path, csv_path, report_path, *(report_path.parent / image for image in images)]
+        self.assertFalse(list(stage_root.rglob("*.csv")), "阶段目录不得生成 CSV sidecar")
+        self.assertFalse(list(stage_root.rglob("*_report.html")), "阶段目录不得生成报告 sidecar")
+        artifacts = [cable_path, amplifier_path]
         self.assertEqual(files, {path.relative_to(stage_root).as_posix() for path in artifacts})
         run_files = sorted(path.relative_to(run.run_directory).as_posix()
                            for path in run.run_directory.rglob("*") if path.is_file())
@@ -2333,9 +2358,47 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertTrue(images, html)
             for image in images:
                 self.assertTrue((report_path.parent / image).read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
-            archived_csv = archive.with_suffix(".csv")
-            archive_files.update((archived_csv.resolve(), report_path.resolve()))
-            archive_files.update((report_path.parent / image).resolve() for image in images)
+            # 权威 CSV/报告在运行目录 artifacts/ 下（不在 test_results 阶段目录）：
+            # 阶段目录 archive_root 只应包含三份正式结果 JSON，不混入交付产物。
+            manifest_after = run.run_repository.load_manifest(run.run_id)
+            csv_rec = manifest_after.find_artifact(
+                ArtifactKind.CSV, source_result=AMPLIFIER_RESULT_PATH
+            )
+            self.assertIsNotNone(csv_rec)
+            self.assertIs(csv_rec.status, ArtifactStatus.COMPLETED)
+            archived_csv = Path(run.run_repository.verify_artifact(run.run_id, csv_rec))
+            self.assertEqual(
+                archived_csv.resolve(),
+                (Path(run.run_directory) / "artifacts" / "amplifier.csv").resolve(),
+            )
+            self.assertEqual(
+                report_path.resolve(),
+                (Path(run.run_directory) / "artifacts" / "amplifier_report.html").resolve(),
+            )
+            # 该普通运行无阶段任务 SQLite 库（非新阶段任务归属）：主功放按已登记的 manifest
+            # REPORT 权威定位可用；线损/驱放按 S4.3 无阶段任务库非主功放规则保持 NOT_APPLICABLE，
+            # 且只读定位不创建 resume.sqlite3、不改 manifest 与已登记产物。
+            db_path = Path(run.run_directory) / "resume.sqlite3"
+            self.assertFalse(db_path.exists())
+            manifest_before_lookup = run.run_repository.load_manifest(run.run_id)
+            amp_loc = view._reports.report_for_result(
+                f"stage::amplifier::{completed.measurement_id}"
+            )
+            self.assertIs(amp_loc.state, ResultReportState.AVAILABLE, amp_loc.reason)
+            self.assertEqual(
+                Path(amp_loc.location).resolve(),
+                (Path(run.run_directory) / "artifacts" / "amplifier_report.html").resolve(),
+            )
+            for stage_name in ("cable_loss", "driver_mapping"):
+                rid = f"stage::{stage_name}::{stage_results[stage_name].measurement_id}"
+                located = view._reports.report_for_result(rid)
+                self.assertIs(located.state, ResultReportState.NOT_APPLICABLE, (stage_name, located.reason))
+                self.assertIsNone(located.location)
+            self.assertFalse(db_path.exists(), "报告定位不得创建阶段任务 SQLite 库")
+            self.assertEqual(
+                run.run_repository.load_manifest(run.run_id), manifest_before_lookup
+            )
+            run.run_repository.verify_artifact_files(run.run_id)
             actual_archive_files = {
                 path.resolve()
                 for path in archive_root.rglob("*")

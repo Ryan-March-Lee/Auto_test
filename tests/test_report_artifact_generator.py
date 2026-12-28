@@ -25,6 +25,10 @@ from unittest.mock import patch
 
 from application.archival_service import ArchivalRequestError, ResultArchivalService
 from application.dto.archival import ArchivalRequest, ArchivalStatus
+from application.dto.measurement_results import (
+    CableLossMeasurementResult,
+    CableLossRow,
+)
 from application.ports.result_artifacts import (
     ArtifactGenerationError,
     ArtifactGenerationRequest,
@@ -178,10 +182,19 @@ class RunDirectoryFixture(unittest.TestCase):
 
     def _complete_cable_loss(self):
         recorder = self._recorder()
+        payload = CableLossMeasurementResult(
+            run_id=RUN_ID,
+            measurement_id="20261028T010203Z_cable01",
+            created_at="2026-10-28T01:02:03Z",
+            points=tuple(
+                CableLossRow(frequency_ghz=freq, cable_losses=values)
+                for freq, values in CABLE_LOSSES.items()
+            ),
+        ).to_dict()
         recorder.start(STAGE_CABLE_LOSS, now=CREATED_AT)
         recorder.complete(
             STAGE_CABLE_LOSS,
-            {"run_id": RUN_ID, "cable_losses": CABLE_LOSSES},
+            payload,
             now=CREATED_AT,
         )
 
@@ -682,8 +695,8 @@ class ArchivalReportIntegrationTests(RunDirectoryFixture):
             {entry.result_id for entry in history.list_results(RUN_ID)},
         )
 
-    def test_partial_run_does_not_generate_a_report(self):
-        """主功放阶段完成但运行仍未完成：只在本次结果里表达不适用，不写产物记录。"""
+    def test_partial_run_generates_report_for_completed_amplifier_stage(self):
+        """主功放阶段完成但运行仍未完成：按阶段完成规则生成 CSV 与报告并登记 manifest。"""
         self._complete_cable_loss()
         self._complete_amplifier(complete_run=False)
 
@@ -692,11 +705,11 @@ class ArchivalReportIntegrationTests(RunDirectoryFixture):
         )
 
         self.assertEqual(outcome.test_status.value, "partial")
-        self.assertIs(outcome.report.status, ArtifactStatus.NOT_APPLICABLE)
-        self.assertIs(outcome.csv.status, ArtifactStatus.NOT_APPLICABLE)
-        self.assertFalse(self._report_file().exists())
+        self.assertIs(outcome.report.status, ArtifactStatus.COMPLETED)
+        self.assertIs(outcome.csv.status, ArtifactStatus.COMPLETED)
+        self.assertTrue(self._report_file().exists())
         manifest = self.repository.load_manifest(RUN_ID)
-        self.assertIsNone(
+        self.assertIsNotNone(
             manifest.find_artifact(
                 ArtifactKind.REPORT, source_result=AMPLIFIER_RESULT_PATH
             )
@@ -815,16 +828,17 @@ class ArchivalReportIntegrationTests(RunDirectoryFixture):
         with self.assertRaises(FileNotFoundError):
             self.repository.verify_artifact_files(RUN_ID)
 
-    def test_non_amplifier_stages_do_not_produce_a_report(self):
+    def test_cable_loss_stage_produces_manifest_report_under_artifacts_dir(self):
         self._complete_cable_loss()
 
         outcome = self._service().archive(
             ArchivalRequest(RUN_ID, STAGE_CABLE_LOSS), now=NOW
         )
 
-        self.assertIs(outcome.report.status, ArtifactStatus.NOT_APPLICABLE)
-        self.assertFalse(
-            (self.run_directory / "artifacts" / "cable_loss_report.html").exists()
+        self.assertIs(outcome.report.status, ArtifactStatus.COMPLETED)
+        self.assertIs(outcome.csv.status, ArtifactStatus.COMPLETED)
+        self.assertTrue(
+            (self.run_directory / "artifacts" / "cable_loss_report.html").is_file()
         )
         manifest = self.repository.load_manifest(RUN_ID)
         self.assertEqual(
@@ -837,10 +851,16 @@ class ArchivalReportIntegrationTests(RunDirectoryFixture):
         )
         self.assertTrue(
             all(
-                record.status is ArtifactStatus.NOT_APPLICABLE
+                record.status is ArtifactStatus.COMPLETED
                 for record in manifest.artifacts
+                if record.source_result == CABLE_LOSS_INPUT_PATH
             )
         )
+        # 报告链接真实存在的同目录 CSV。
+        html = (
+            self.run_directory / "artifacts" / "cable_loss_report.html"
+        ).read_text(encoding="utf-8")
+        self.assertIn('href="cable_loss.csv"', html)
 
 
 if __name__ == "__main__":

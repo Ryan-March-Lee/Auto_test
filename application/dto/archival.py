@@ -24,23 +24,24 @@
 
 状态组合规则（非法组合直接 ``ValueError``）：
 
-- ``completed``：正式结果必填且必须是阶段固定路径；产物允许 ``pending`` /
-  ``completed`` / ``failed``，但**不允许** ``not_applicable``——完整成功必须生成
-  全部交付产物，否则交付契约就退化成“报告缺失也算成功”。
-- ``partial``：正式结果必填；产物必须全部 ``not_applicable``（不生成交付产物）。
+- ``completed``：正式结果必填且必须是阶段固定路径；三类阶段的 CSV 与报告均适用，
+  允许 ``pending`` / ``completed`` / ``failed``，但**不允许** ``not_applicable``。
+- ``partial``：表示本阶段已完成而运行整体尚未完成（包括旧运行里的部分完成语义）；
+  正式结果必填。三类阶段产物均适用，允许 ``pending`` / ``completed`` / ``failed``；
+  同时保留全部 ``not_applicable`` 的历史组合以兼容既有历史归档结果。混合
+  ``not_applicable`` 与待生成/已生成/失败产物属于非法组合。
 - ``failed``：正式结果可选（运行级失败前保存的结果仍可归档）；产物必须全部
   ``not_applicable``。
 - ``cancelled``：禁止携带正式结果路径；产物必须全部 ``not_applicable``（取消会清理
   阶段结果）。
-
-只有 ``amplifier`` 阶段且 ``test_status=completed`` 时才允许 CSV/报告不是
-``not_applicable``；线损、驱动映射、取消、异常与部分完成一律不生成完整报告。
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 from domain.run.models import (
     AMPLIFIER_RESULT_PATH,
@@ -161,16 +162,142 @@ class ArtifactRepairFailure:
         object.__setattr__(self, "reason", self.reason.strip())
 
 
+def _validate_repair_lists(
+    repaired: object,
+    failures: object,
+    skipped: object,
+    unchanged: object,
+) -> tuple[tuple[ArtifactKind, ...], ...]:
+    """校验单阶段补生成四列表的 kind 唯一与互斥约束。"""
+    normalized_repaired = _artifact_kinds(repaired, "repaired")
+    normalized_skipped = _artifact_kinds(skipped, "skipped")
+    normalized_unchanged = _artifact_kinds(unchanged, "unchanged")
+    if isinstance(failures, (str, bytes)) or not isinstance(failures, (list, tuple)):
+        raise ValueError("failures 必须是 ArtifactRepairFailure 序列")
+    normalized_failures = tuple(failures)
+    if not all(isinstance(item, ArtifactRepairFailure) for item in normalized_failures):
+        raise ValueError("failures 中的每项必须是 ArtifactRepairFailure")
+    failure_kinds = tuple(item.kind for item in normalized_failures)
+    if len(set(failure_kinds)) != len(failure_kinds):
+        raise ValueError("同一产物类型只能记录一次补生成失败")
+    recorded = (
+        *normalized_repaired,
+        *normalized_unchanged,
+        *normalized_skipped,
+        *failure_kinds,
+    )
+    if len(set(recorded)) != len(recorded):
+        raise ValueError("同一产物类型不能同时出现在补生成结果的不同列表中")
+    return normalized_repaired, normalized_failures, normalized_skipped, normalized_unchanged
+
+
+def _merge_repair_stage_summary(
+    stages: tuple["StageArtifactRepairOutcome", ...],
+) -> tuple[tuple[ArtifactKind, ...], tuple[ArtifactRepairFailure, ...], tuple[ArtifactKind, ...], tuple[ArtifactKind, ...]]:
+    """按固定阶段顺序汇总 ``(failure > repaired > unchanged > skipped)`` 顶层四字段。"""
+    winners: dict[ArtifactKind, tuple[int, ArtifactRepairFailure | None]] = {}
+    # 严格按父项在 stages 中的顺序（即固定阶段顺序）扫描：同优先级先出现者保留，
+    # 因此 failures 的 reason 自然取固定阶段顺序中最早失败阶段者。
+    for item in stages:
+        candidates: list[tuple[ArtifactKind, int, ArtifactRepairFailure | None]] = [
+            (failure.kind, 0, failure) for failure in item.failures
+        ]
+        candidates.extend((kind, 1, None) for kind in item.repaired)
+        candidates.extend((kind, 2, None) for kind in item.unchanged)
+        candidates.extend((kind, 3, None) for kind in item.skipped)
+        for kind, priority, failure in candidates:
+            current = winners.get(kind)
+            if current is None or priority < current[0]:
+                winners[kind] = (priority, failure)
+
+    ordered = [
+        (kind, winners[kind])
+        for kind in _REPAIR_KIND_ORDER
+        if kind in winners
+    ]
+    repaired = tuple(kind for kind, (prio, _f) in ordered if prio == 1)
+    failures = tuple(
+        failure
+        for _kind, (prio, failure) in ordered
+        if prio == 0 and failure is not None
+    )
+    skipped = tuple(kind for kind, (prio, _f) in ordered if prio == 3)
+    unchanged = tuple(kind for kind, (prio, _f) in ordered if prio == 2)
+    return repaired, failures, skipped, unchanged
+
+
+_REPAIR_KIND_ORDER = (ArtifactKind.CSV, ArtifactKind.REPORT)
+
+
+def _normalize_ledger_entries(value: Any) -> tuple[dict[str, Any], ...]:
+    """规范化结构化台账条目（S4.1 ledger handling contract 的结构化承载）。"""
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise ValueError("ledger_entries 必须是台账映射序列")
+    entries: list[dict[str, Any]] = []
+    for item in value:
+        if not isinstance(item, Mapping):
+            raise ValueError("ledger_entries 每项必须是映射")
+        entries.append(dict(item))
+    return tuple(entries)
+
+
+@dataclass(frozen=True)
+class StageArtifactRepairOutcome:
+    """单个阶段任务的交付产物补生成完整结果。
+
+    ``failures`` 保留完整的 ``kind/reason`` 细节，``stage`` 由本项提供，因此
+    :class:`ArtifactRepairFailure` 不需要也不允许增加 ``stage`` 字段。
+    ``ledger_entries`` 携带本次拒绝/冲突阻断产生的 S4.1 台账记录事实。
+    """
+
+    run_id: str
+    stage: str
+    repaired: tuple[ArtifactKind, ...] = ()
+    failures: tuple[ArtifactRepairFailure, ...] = ()
+    skipped: tuple[ArtifactKind, ...] = ()
+    unchanged: tuple[ArtifactKind, ...] = ()
+    ledger_entries: tuple[Mapping[str, Any], ...] = ()
+
+    def __post_init__(self) -> None:
+        validate_run_id(self.run_id)
+        if self.stage not in DEFAULT_STAGE_NAMES:
+            raise ValueError(
+                "阶段补生成结果的阶段必须是标准阶段: "
+                + ", ".join(DEFAULT_STAGE_NAMES)
+            )
+        repaired, failures, skipped, unchanged = _validate_repair_lists(
+            self.repaired, self.failures, self.skipped, self.unchanged
+        )
+        object.__setattr__(self, "repaired", repaired)
+        object.__setattr__(self, "failures", failures)
+        object.__setattr__(self, "skipped", skipped)
+        object.__setattr__(self, "unchanged", unchanged)
+        object.__setattr__(
+            self, "ledger_entries", _normalize_ledger_entries(self.ledger_entries)
+        )
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.repaired)
+
+    @property
+    def has_failures(self) -> bool:
+        return bool(self.failures)
+
+
 @dataclass(frozen=True)
 class ArtifactRepairOutcome:
     """一次交付产物补生成的结构化结果。
 
     补生成只修复**已登记产物**：``completed`` 文件缺失时按原样重建，``failed``
     产物在显式允许重试时重试一次。它不创建新的产物记录，也不改写 ``completed``
-    记录；因此 manifest 的 ``completed`` 终态约束保持不变。``repaired`` 是本次实际
-    恢复的产物，``unchanged`` 是复核后确认完整的产物，``failures`` 是仍未能恢复的
-    产物，``skipped`` 是无需处理、不适用或本次未获重试许可的产物。调用方可据此区分
-    幂等无操作与没有已登记产物。
+    记录；因此 manifest 的 ``completed`` 终态约束保持不变。
+
+    多阶段遍历时 ``stages`` 按 ``cable_loss → driver_mapping → amplifier`` 固定顺序
+    给出每阶段完整结果；顶层四字段是按 ``csv → report`` 固定 kind 序去重后的摘要
+    （优先级 ``failure > repaired > unchanged > skipped``，失败原因取固定阶段顺序
+    中最早失败阶段）。单阶段时顶层四字段与唯一阶段项完全一致。旧构造
+    ``ArtifactRepairOutcome(run_id, ...)``（``stages=()``）保持兼容。
     """
 
     run_id: str
@@ -178,25 +305,113 @@ class ArtifactRepairOutcome:
     failures: tuple[ArtifactRepairFailure, ...] = ()
     skipped: tuple[ArtifactKind, ...] = ()
     unchanged: tuple[ArtifactKind, ...] = ()
+    stages: tuple[StageArtifactRepairOutcome, ...] = ()
+    ledger_entries: tuple[Mapping[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         validate_run_id(self.run_id)
-        repaired = _artifact_kinds(self.repaired, "repaired")
-        skipped = _artifact_kinds(self.skipped, "skipped")
-        unchanged = _artifact_kinds(self.unchanged, "unchanged")
-        failures = tuple(self.failures)
-        if not all(isinstance(item, ArtifactRepairFailure) for item in failures):
-            raise ValueError("failures 中的每项必须是 ArtifactRepairFailure")
-        failure_kinds = tuple(item.kind for item in failures)
-        if len(set(failure_kinds)) != len(failure_kinds):
-            raise ValueError("同一产物类型只能记录一次补生成失败")
-        recorded = (*repaired, *unchanged, *skipped, *failure_kinds)
-        if len(set(recorded)) != len(recorded):
-            raise ValueError("同一产物类型不能同时出现在补生成结果的不同列表中")
+        if isinstance(self.stages, (str, bytes)) or not isinstance(
+            self.stages, (list, tuple)
+        ):
+            raise ValueError("stages 必须是 StageArtifactRepairOutcome 序列")
+        stages = tuple(self.stages)
+        if not all(isinstance(item, StageArtifactRepairOutcome) for item in stages):
+            raise ValueError("stages 中的每项必须是 StageArtifactRepairOutcome")
+        stage_names = [item.stage for item in stages]
+        if len(set(stage_names)) != len(stage_names):
+            raise ValueError("stages 中每个阶段只能出现一次")
+        expected_order = [
+            name for name in DEFAULT_STAGE_NAMES if name in stage_names
+        ]
+        if list(stage_names) != expected_order:
+            raise ValueError(
+                "stages 必须按固定阶段顺序 cable_loss→driver_mapping→amplifier 排列"
+            )
+        for item in stages:
+            if item.run_id != self.run_id:
+                raise ValueError("stages 中每项的 run_id 必须与顶层一致")
+
+        if not stages:
+            repaired, failures, skipped, unchanged = _validate_repair_lists(
+                self.repaired, self.failures, self.skipped, self.unchanged
+            )
+        elif len(stages) == 1:
+            only = stages[0]
+            given = (
+                tuple(self.repaired),
+                tuple(self.failures),
+                tuple(self.skipped),
+                tuple(self.unchanged),
+            )
+            expected = (
+                only.repaired,
+                only.failures,
+                only.skipped,
+                only.unchanged,
+            )
+            if given != expected:
+                raise ValueError(
+                    "单阶段时顶层 repaired/failures/skipped/unchanged 必须与唯一阶段项一致"
+                )
+            repaired, failures, skipped, unchanged = expected
+        else:
+            expected_summary = _merge_repair_stage_summary(stages)
+            given = (
+                tuple(self.repaired),
+                tuple(self.failures),
+                tuple(self.skipped),
+                tuple(self.unchanged),
+            )
+            if given != expected_summary:
+                raise ValueError(
+                    "多阶段时顶层 repaired/failures/skipped/unchanged 必须是按固定 kind 序"
+                    "（csv→report）与优先级 failure>repaired>unchanged>skipped 去重后的摘要"
+                )
+            repaired, failures, skipped, unchanged = expected_summary
+
         object.__setattr__(self, "repaired", repaired)
         object.__setattr__(self, "failures", failures)
         object.__setattr__(self, "skipped", skipped)
         object.__setattr__(self, "unchanged", unchanged)
+        object.__setattr__(self, "stages", stages)
+        normalized_ledger = _normalize_ledger_entries(self.ledger_entries)
+        if not normalized_ledger and stages:
+            merged: list[dict[str, Any]] = []
+            seen: set[tuple[tuple[str, str], ...]] = set()
+            for item in stages:
+                for entry in item.ledger_entries:
+                    key = tuple(sorted((str(k), str(v)) for k, v in entry.items()))
+                    if key not in seen:
+                        seen.add(key)
+                        merged.append(dict(entry))
+            normalized_ledger = tuple(merged)
+        object.__setattr__(self, "ledger_entries", normalized_ledger)
+
+    @classmethod
+    def from_stages(
+        cls, run_id: str, stages: tuple[StageArtifactRepairOutcome, ...] | list[StageArtifactRepairOutcome]
+    ) -> "ArtifactRepairOutcome":
+        """按 ``stages`` 构造并自动填充顶层摘要（多阶段）或单阶段原值。"""
+        normalized = tuple(stages)
+        if len(normalized) == 1:
+            only = normalized[0]
+            return cls(
+                run_id=run_id,
+                repaired=only.repaired,
+                failures=only.failures,
+                skipped=only.skipped,
+                unchanged=only.unchanged,
+                stages=normalized,
+            )
+        summary = _merge_repair_stage_summary(normalized)
+        return cls(
+            run_id=run_id,
+            repaired=summary[0],
+            failures=summary[1],
+            skipped=summary[2],
+            unchanged=summary[3],
+            stages=normalized,
+        )
 
     @property
     def changed(self) -> bool:
@@ -261,9 +476,13 @@ class ArchivalOutcome:
     formal_result_path: str | None = None
     artifacts: tuple[ArchivedArtifact, ...] = ()
     archived_at: str | None = None
+    ledger_entries: tuple[Mapping[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         validate_run_id(self.run_id)
+        object.__setattr__(
+            self, "ledger_entries", _normalize_ledger_entries(self.ledger_entries)
+        )
         if self.stage not in DEFAULT_STAGE_NAMES:
             raise ValueError(
                 "归档结果的阶段必须是标准阶段: " + ", ".join(DEFAULT_STAGE_NAMES)
@@ -312,22 +531,32 @@ class ArchivalOutcome:
                 "归档结果必须显式登记每种交付产物（含 not_applicable）: "
                 + ", ".join(sorted(item.value for item in missing))
             )
-        applicable = (
-            self.stage == STAGE_AMPLIFIER
-            and test_status is ArchivalTestStatus.COMPLETED
+        applicable = test_status in (
+            ArchivalTestStatus.COMPLETED,
+            ArchivalTestStatus.PARTIAL,
         )
         if applicable:
-            # 完整成功必须交付完整产物；省略报告或 CSV 等于放宽“完整成功”的定义。
-            offenders = [
-                item.kind.value
-                for item in records
-                if item.status is ArtifactStatus.NOT_APPLICABLE
-            ]
-            if offenders:
-                raise ValueError(
-                    "主功放完整成功必须生成全部交付产物，不能标记为 not_applicable: "
-                    + ", ".join(sorted(offenders))
-                )
+            has_not_applicable = any(
+                item.status is ArtifactStatus.NOT_APPLICABLE for item in records
+            )
+            if has_not_applicable:
+                # 历史全量 not_applicable 归档结果保持可读；适用阶段本身混合 NA
+                # 与实际产物属于状态不一致。
+                if any(
+                    item.status is not ArtifactStatus.NOT_APPLICABLE
+                    for item in records
+                ):
+                    raise ValueError(
+                        "交付产物的 not_applicable 不能与 pending/completed/failed 混合: "
+                        f"{self.stage}/{test_status.value}"
+                    )
+                if test_status is ArchivalTestStatus.COMPLETED:
+                    raise ValueError(
+                        f"{self.stage} 完整成功必须生成全部交付产物，"
+                        "不能全部标记为 not_applicable"
+                    )
+                # 纯历史 PARTIAL + not_applicable 组合兼容保留。
+            # applicable 且无 not_applicable 时，其余 pending/completed/failed 均合法。
         else:
             offenders = [
                 item.kind.value
@@ -336,9 +565,8 @@ class ArchivalOutcome:
             ]
             if offenders:
                 raise ValueError(
-                    "只有完整成功的主功放运行才能生成交付产物；"
-                    f"当前 {self.stage}/{test_status.value} 不允许: "
-                    + ", ".join(sorted(offenders))
+                    f"{self.stage}/{test_status.value} 不生成交付产物，产物必须全部 "
+                    "not_applicable，当前不允许: " + ", ".join(sorted(offenders))
                 )
         object.__setattr__(
             self, "artifacts", tuple(sorted(records, key=lambda item: item.kind.value))
@@ -410,4 +638,5 @@ __all__ = [
     "ArchivedArtifact",
     "ArtifactRepairFailure",
     "ArtifactRepairOutcome",
+    "StageArtifactRepairOutcome",
 ]

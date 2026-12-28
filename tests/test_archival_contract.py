@@ -805,5 +805,99 @@ class ArchivalContractLayeringTests(unittest.TestCase):
                 self.assertNotIn("label", annotated)
 
 
+
+
+class S42StageRepairAndApplicabilityDtoTests(unittest.TestCase):
+    def test_applicability_rules_for_completed_partial_and_historical_na(self):
+        from application.dto.archival import StageArtifactRepairOutcome
+
+        del StageArtifactRepairOutcome
+        csv_c = ArchivedArtifact.completed(ArtifactKind.CSV, "artifacts/cable_loss.csv")
+        rep_c = ArchivedArtifact.completed(ArtifactKind.REPORT, "artifacts/cable_loss_report.html")
+        for stage, path in (
+            (STAGE_CABLE_LOSS, CABLE_LOSS_INPUT_PATH),
+            (STAGE_DRIVER_MAPPING, DRIVER_MAPPING_INPUT_PATH),
+            (STAGE_AMPLIFIER, AMPLIFIER_RESULT_PATH),
+        ):
+            with self.subTest(stage=stage):
+                for ts in (ArchivalTestStatus.COMPLETED, ArchivalTestStatus.PARTIAL):
+                    out = ArchivalOutcome(
+                        run_id=RUN_ID, stage=stage, test_status=ts,
+                        formal_result_path=path,
+                        artifacts=(
+                            ArchivedArtifact.pending(ArtifactKind.CSV) if ts is ArchivalTestStatus.PARTIAL else csv_c,
+                            rep_c,
+                        ) if ts is ArchivalTestStatus.PARTIAL else (
+                            ArchivedArtifact.completed(ArtifactKind.CSV, path.replace("inputs/", "artifacts/").replace("results/", "artifacts/").replace(".json", ".csv")),
+                            ArchivedArtifact.completed(ArtifactKind.REPORT, "artifacts/amplifier_report.html" if stage == STAGE_AMPLIFIER else f"artifacts/{stage}_report.html"),
+                        ),
+                    )
+                    if ts is ArchivalTestStatus.COMPLETED:
+                        self.assertIs(out.archive_status, ArchivalStatus.COMPLETED)
+                    else:
+                        # csv pending + report completed → archive_status pending
+                        self.assertIs(out.archive_status, ArchivalStatus.PENDING)
+                # COMPLETED 禁止 not_applicable
+                with self.assertRaises(ValueError):
+                    ArchivalOutcome(
+                        run_id=RUN_ID, stage=stage, test_status=ArchivalTestStatus.COMPLETED,
+                        formal_result_path=path,
+                        artifacts=(
+                            ArchivedArtifact.not_applicable(ArtifactKind.CSV),
+                            ArchivedArtifact.not_applicable(ArtifactKind.REPORT),
+                        ),
+                    )
+                # 禁止混用 not_applicable 与 pending/completed/failed
+                with self.assertRaises(ValueError):
+                    ArchivalOutcome(
+                        run_id=RUN_ID, stage=stage, test_status=ArchivalTestStatus.PARTIAL,
+                        formal_result_path=path,
+                        artifacts=(
+                            ArchivedArtifact.not_applicable(ArtifactKind.CSV),
+                            rep_c,
+                        ),
+                    )
+
+    def test_stage_repair_outcome_kind_uniqueness_and_top_level_merge(self):
+        from application.dto.archival import StageArtifactRepairOutcome
+
+        s_cable = StageArtifactRepairOutcome(
+            run_id=RUN_ID, stage=STAGE_CABLE_LOSS,
+            repaired=(ArtifactKind.CSV,), unchanged=(ArtifactKind.REPORT,),
+        )
+        s_amp = StageArtifactRepairOutcome(
+            run_id=RUN_ID, stage=STAGE_AMPLIFIER,
+            failures=(ArtifactRepairFailure(ArtifactKind.CSV, "功放 CSV 失败"),),
+        )
+        merged = ArtifactRepairOutcome.from_stages(RUN_ID, (s_cable, s_amp))
+        # CSV：failure 优先于 repaired，顶层 repaired 不再含 CSV。
+        self.assertEqual(merged.repaired, ())
+        self.assertEqual(len(merged.failures), 1)
+        self.assertEqual(merged.failures[0].reason, "功放 CSV 失败")
+        self.assertEqual(merged.unchanged, (ArtifactKind.REPORT,))
+        self.assertTrue(merged.has_failures)
+        # 单阶段时顶层四字段与唯一阶段项完全一致。
+        single = ArtifactRepairOutcome.from_stages(RUN_ID, (s_amp,))
+        self.assertEqual(single.failures, s_amp.failures)
+        self.assertEqual(single.repaired, s_amp.repaired)
+        self.assertEqual(single.skipped, s_amp.skipped)
+        self.assertEqual(single.unchanged, s_amp.unchanged)
+        # 旧构造保持兼容。
+        legacy = ArtifactRepairOutcome(run_id=RUN_ID, repaired=(ArtifactKind.CSV,))
+        self.assertEqual(legacy.stages, ())
+        # 重复阶段、乱序、跨阶段项同列表内重复 kind 均拒绝。
+        with self.assertRaises(ValueError):
+            ArtifactRepairOutcome.from_stages(RUN_ID, (s_amp, s_amp))
+        with self.assertRaises(ValueError):
+            ArtifactRepairOutcome.from_stages(RUN_ID, (s_amp, s_cable))
+        with self.assertRaises(ValueError):
+            StageArtifactRepairOutcome(
+                run_id=RUN_ID, stage=STAGE_CABLE_LOSS,
+                repaired=(ArtifactKind.CSV,), skipped=(ArtifactKind.CSV,),
+            )
+        # ArtifactRepairFailure 字段只有 kind/reason。
+        self.assertEqual([f.name for f in fields(ArtifactRepairFailure)], ["kind", "reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

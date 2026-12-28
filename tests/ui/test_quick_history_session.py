@@ -458,5 +458,118 @@ class QuickHistorySessionTests(unittest.TestCase):
         self.assertNotIn("已另存", self.session.feedback)
 
 
+
+
+from application.dto import (
+    CableLossMeasurementResult,
+    CableLossRow,
+    DriverPowerMappingMeasurementResult,
+)
+
+
+class S43HistorySessionAllStageReportTests(unittest.TestCase):
+    """S4.3：HistorySession 去掉非功放拦截，三类报告按 report_for_result 状态展示/打开。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _loaded_for(self, stage: str, result_id: str) -> LoadedResultDto:
+        if stage == "cable_loss":
+            dto = CableLossMeasurementResult(
+                run_id="quick", measurement_id="m_cable",
+                points=(CableLossRow(frequency_ghz="5.2", cable_losses={"cable1": 1.0, "cable2": 1.0}),),
+            )
+        elif stage == "driver_mapping":
+            from application.dto import DriverMappingRawPoint
+            dto = DriverPowerMappingMeasurementResult(
+                run_id="quick", measurement_id="m_driver",
+                raw_points=(DriverMappingRawPoint(frequency_ghz="5.2", source_power_dbm=-20.0, driver_output_power_dbm=0.0),),
+            )
+        else:
+            dto = _loaded(result_id).result
+        return LoadedResultDto(result_id, f"{stage}.json", dto)
+
+    def _make_session(self, loaded):
+        query = _Query()
+        query.list_release.set()
+        query.load_release.set()
+        query.result = loaded
+        query.rows = [
+            ResultFileDto(loaded.result_id, loaded.filename, "测试", datetime(2026, 12, 8), run_id="quick")
+        ]
+        reports = _Reports()
+        exports = _Exports()
+        session = HistorySession(
+            query, reports=reports, exports=exports, parent=None,
+            can_open=lambda: True, log=lambda _m: None,
+        )
+        self.addCleanup(session.close)
+        return session, query, reports, exports
+
+    def _load_into(self, session):
+        session.openPicker()
+        self.assertTrue(_wait_until(lambda: not session.busy))
+        session.select(0)
+        session.loadSelected()
+        self.assertTrue(_wait_until(lambda: session.history.loaded is not None and not session.busy))
+
+    def test_non_amplifier_new_stage_tasks_delegate_to_report_for_result_and_open_available(self):
+        for stage in ("cable_loss", "driver_mapping"):
+            for state, expected_open in (
+                (ResultReportState.AVAILABLE, True),
+                (ResultReportState.PENDING, False),
+                (ResultReportState.UNAVAILABLE, False),
+                (ResultReportState.MISSING, False),
+            ):
+                with self.subTest(stage=stage, state=state.value):
+                    rid = f"stage::{stage}::mid_{stage}"
+                    session, _query, reports, exports = self._make_session(self._loaded_for(stage, rid))
+                    if state is ResultReportState.AVAILABLE:
+                        reports.report = ResultReportLocation(rid, state, location=f"artifacts/{stage}_report.html")
+                    else:
+                        reports.report = ResultReportLocation(
+                            rid, state, reason=f"{stage} {state.value} 提示原因"
+                        )
+
+                    with patch("presentation.qt.quick.history_session.QDesktopServices.openUrl", return_value=True) as open_url:
+                        self._load_into(session)
+                        self.assertTrue(_wait_until(lambda: reports.result_ids and not session.busy))
+                        self.assertIn(rid, reports.result_ids, "非功放不得被 HistorySession 本地拦截")
+                        self.assertTrue(_wait_until(lambda: not session.busy))
+                        if expected_open:
+                            self.assertTrue(_wait_until(lambda: session.reportAvailable and not session.busy))
+                            self.assertTrue(session.historyActions.canOpenReport)
+                            open_url.reset_mock()
+                            session.openReport()
+                            self.assertTrue(_wait_until(lambda: open_url.call_count == 1 and not session.busy))
+                            open_url.assert_called_once_with(QUrl.fromLocalFile(f"artifacts/{stage}_report.html"))
+                        else:
+                            self.assertFalse(session.reportAvailable)
+                            self.assertFalse(session.historyActions.canOpenReport)
+                            self.assertIn(state.value, session.reportHint)
+                            session.openReport()
+                            self.assertTrue(_wait_until(lambda: session.feedback and not session.busy))
+                            open_url.assert_not_called()
+                            self.assertIn(state.value, session.feedback)
+                        self.assertEqual(exports.requests, [], "报告定位/打开不得触发导出或生成")
+
+    def test_legacy_non_amplifier_not_applicable_report_hint_never_opens_url(self):
+        rid = "stage::cable_loss::legacy_1"
+        session, _q, reports, _e = self._make_session(self._loaded_for("cable_loss", rid))
+        reports.report = ResultReportLocation(
+            rid, ResultReportState.NOT_APPLICABLE, reason="只有主功放测试结果会生成测试报告"
+        )
+        with patch("presentation.qt.quick.history_session.QDesktopServices.openUrl", return_value=True) as open_url:
+            self._load_into(session)
+            self.assertTrue(_wait_until(lambda: reports.result_ids and not session.busy))
+            self.assertIn(rid, reports.result_ids)
+            self.assertFalse(session.reportAvailable)
+            self.assertIn("主功放", session.reportHint)
+            session.openReport()
+            self.assertTrue(_wait_until(lambda: session.feedback and not session.busy))
+            open_url.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

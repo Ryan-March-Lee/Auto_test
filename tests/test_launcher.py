@@ -757,5 +757,97 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(launcher.main(["--silent"]), launcher.EXIT_GUI_ERROR)
 
 
+
+
+class LauncherRepairArtifactsS42Tests(unittest.TestCase):
+    def test_repair_artifacts_signature_has_no_stage_argument(self):
+        self.assertNotIn("stage", inspect.signature(launcher.repair_artifacts).parameters)
+
+    def test_single_stage_cli_stdout_stderr_and_exit_codes_byte_identical(self):
+        from application.dto.archival import ArtifactRepairFailure, ArtifactRepairOutcome, StageArtifactRepairOutcome
+        from domain.run.models import ArtifactKind
+
+        run_id = "20261227T010203Z_abcdef12"
+        for label, outcome, expected_code, expected_out, expected_err in (
+            (
+                "repaired",
+                ArtifactRepairOutcome.from_stages(run_id, (StageArtifactRepairOutcome(
+                    run_id=run_id, stage="cable_loss", repaired=(ArtifactKind.CSV,)
+                ),)),
+                launcher.EXIT_SUCCESS,
+                f"已修复产物: csv\n运行 {run_id} 的归档产物修复完成。\n",
+                "",
+            ),
+            (
+                "unchanged",
+                ArtifactRepairOutcome.from_stages(run_id, (StageArtifactRepairOutcome(
+                    run_id=run_id, stage="cable_loss", unchanged=(ArtifactKind.CSV,)
+                ),)),
+                launcher.EXIT_SUCCESS,
+                f"运行 {run_id} 的交付产物均已完整，无需修复。\n",
+                "",
+            ),
+            (
+                "skipped_only",
+                ArtifactRepairOutcome(run_id=run_id, skipped=(ArtifactKind.CSV,)),
+                launcher.EXIT_RUN_INVALID,
+                "",
+                "没有可修复的已登记交付产物。\n",
+            ),
+            (
+                "failed",
+                ArtifactRepairOutcome(run_id=run_id, failures=(ArtifactRepairFailure(ArtifactKind.CSV, "写盘失败"),)),
+                launcher.EXIT_RUN_INTEGRITY_ERROR,
+                "",
+                "产物 csv 修复失败: 写盘失败\n部分产物未修复，需人工核查。\n",
+            ),
+        ):
+            with self.subTest(case=label):
+                fake = Mock()
+                fake.repair_artifacts.return_value = outcome
+                out, err = io.StringIO(), io.StringIO()
+                with (
+                    patch.object(launcher, "_artifact_repair_service", return_value=fake),
+                    redirect_stdout(out),
+                    redirect_stderr(err),
+                ):
+                    code = launcher.repair_artifacts(run_id, retry_failed=True)
+                self.assertEqual(code, expected_code)
+                self.assertEqual(out.getvalue(), expected_out)
+                self.assertEqual(err.getvalue(), expected_err)
+
+    def test_multi_stage_cli_appends_stage_details_keeps_top_summary_and_failure_exit(self):
+        from application.dto.archival import ArtifactRepairFailure, ArtifactRepairOutcome, StageArtifactRepairOutcome
+        from domain.run.models import ArtifactKind
+
+        run_id = "20261227T010203Z_abcdef12"
+        s_cable = StageArtifactRepairOutcome(
+            run_id=run_id, stage="cable_loss", repaired=(ArtifactKind.CSV,)
+        )
+        s_amp = StageArtifactRepairOutcome(
+            run_id=run_id, stage="amplifier",
+            failures=(ArtifactRepairFailure(ArtifactKind.REPORT, "渲染失败"),),
+        )
+        outcome = ArtifactRepairOutcome.from_stages(run_id, (s_cable, s_amp))
+        # 顶层 repaired=(csv,) 而 failures=(report failure,)。
+        self.assertEqual(outcome.repaired, (ArtifactKind.CSV,))
+        fake = Mock()
+        fake.repair_artifacts.return_value = outcome
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch.object(launcher, "_artifact_repair_service", return_value=fake),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = launcher.repair_artifacts(run_id, retry_failed=True)
+        self.assertEqual(code, launcher.EXIT_RUN_INTEGRITY_ERROR)
+        self.assertIn("已修复产物: csv", out.getvalue())
+        self.assertIn("[cable_loss] 已修复产物: csv", out.getvalue())
+        self.assertIn("产物 report 修复失败: 渲染失败", err.getvalue())
+        self.assertIn("[amplifier] 产物 report 修复失败: 渲染失败", err.getvalue())
+        self.assertIn("部分产物未修复，需人工核查。", err.getvalue())
+        self.assertLess(out.getvalue().index("[cable_loss]"), out.getvalue().index("部分") if "部分" in out.getvalue() else len(out.getvalue()))
+
+
 if __name__ == "__main__":
     unittest.main()

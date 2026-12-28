@@ -808,5 +808,35 @@ class S41FormalBoundaryIsolationTests(unittest.TestCase):
                 self.assertIn(plan.measurement_id, [item.measurement_id for item in listed])
 
 
+
+
+class S42StageDirectoryHasOnlyFormalJsonTests(unittest.TestCase):
+    def test_saving_formal_results_never_creates_csv_or_report_sidecars(self):
+        from application.ports.stage_artifacts import StageArtifactReference
+
+        del StageArtifactReference
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = PathService(Path(tmp))
+            repo = FileStageResultRepository(paths=paths)
+            for stage, result in (
+                (MeasurementStage.CABLE_LOSS, cable_loss_result()),
+                (MeasurementStage.DRIVER_MAPPING, driver_mapping_result()),
+                (MeasurementStage.AMPLIFIER, amplifier_result()),
+            ):
+                ref = repo.save(stage, result)
+                self.assertTrue(ref.path.is_file())
+                self.assertEqual(ref.path.name, f"{result.measurement_id}.json")
+                loaded = repo.load(stage, ref.path)
+                self.assertEqual(loaded.result.measurement_id, result.measurement_id)
+                listed = repo.list_results(stage)
+                self.assertEqual([r.measurement_id for r in listed], [result.measurement_id])
+            for sub in ("cable_loss", "driver_mapping", "amplifier"):
+                d = Path(tmp) / "test_results" / sub
+                names = sorted(p.name for p in d.iterdir() if p.is_file())
+                self.assertTrue(all(n.endswith(".json") for n in names), names)
+                self.assertFalse(list(d.glob("*.csv")))
+                self.assertFalse(list(d.glob("*_report.html")))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -308,15 +308,38 @@ def _artifact_repair_service(*, runs_root=None):
     from infrastructure.persistence.artifact_generator import ArchiveArtifactGenerator
     from infrastructure.persistence.run_history_repository import FileRunHistoryRepository
     from infrastructure.persistence.run_repository import RunRepository
+    from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
 
     runs = RunRepository(root=runs_root) if runs_root is not None else RunRepository()
+
+    def _store_factory(run_id: str):
+        path = runs.layout(run_id).resume_store_path
+        return SqliteResumeStore.for_production(path, create_schema=False)
+
     return RunHistoryService(
         statuses=FileRunHistoryRepository(runs=runs),
         archival=ResultArchivalService(
             runs=runs,
             generator=ArchiveArtifactGenerator(runs),
+            resume_store_factory=_store_factory,
         ),
     )
+
+
+def _print_stage_repair_details(stages) -> None:
+    """多阶段修复时按固定阶段顺序从 ``stages[]`` 输出逐阶段明细。"""
+    for item in stages:
+        stage = item.stage
+        for kind in item.repaired:
+            print(f"[{stage}] 已修复产物: {kind.value}")
+        for failure in item.failures:
+            print(
+                f"[{stage}] 产物 {failure.kind.value} 修复失败: {failure.reason}",
+                file=sys.stderr,
+            )
+        if item.unchanged and not item.repaired and not item.failures:
+            kinds = ", ".join(kind.value for kind in item.unchanged)
+            print(f"[{stage}] 无需修复的产物: {kinds}")
 
 
 def repair_artifacts(
@@ -343,6 +366,7 @@ def repair_artifacts(
         print(f"归档产物修复失败，需人工核查: {error}", file=sys.stderr)
         return EXIT_RUN_INTEGRITY_ERROR
 
+    multi_stage = len(outcome.stages) > 1
     for kind in outcome.repaired:
         print(f"已修复产物: {kind.value}")
     if outcome.has_failures:
@@ -351,14 +375,22 @@ def repair_artifacts(
                 f"产物 {failure.kind.value} 修复失败: {failure.reason}",
                 file=sys.stderr,
             )
+        if multi_stage:
+            _print_stage_repair_details(outcome.stages)
         print("部分产物未修复，需人工核查。", file=sys.stderr)
         return EXIT_RUN_INTEGRITY_ERROR
     if not outcome.changed:
         if outcome.unchanged:
+            if multi_stage:
+                _print_stage_repair_details(outcome.stages)
             print(f"运行 {run_id} 的交付产物均已完整，无需修复。")
             return EXIT_SUCCESS
+        if multi_stage:
+            _print_stage_repair_details(outcome.stages)
         print("没有可修复的已登记交付产物。", file=sys.stderr)
         return EXIT_RUN_INVALID
+    if multi_stage:
+        _print_stage_repair_details(outcome.stages)
     print(f"运行 {run_id} 的归档产物修复完成。")
     return EXIT_SUCCESS
 

@@ -55,9 +55,12 @@ from domain.measurement.values import (
     PowerDbm,
 )
 from domain.run.models import (
+    AMPLIFIER_RESULT_PATH,
     STAGE_AMPLIFIER,
     STAGE_CABLE_LOSS,
     STAGE_DRIVER_MAPPING,
+    ArtifactKind,
+    ArtifactStatus,
     RunStatus,
     StageStatus,
     generate_run_id,
@@ -883,19 +886,36 @@ class AmplifierSimulationChainTests(SimulationChainTestCase):
                             msg=f"{item.frequency_ghz} GHz {column}[{index}]",
                         )
 
-        references = case.last_stage_artifact_references
-        self.assertEqual(
-            {reference.kind.value for reference in references}, {"csv", "report"}
-        )
-        for reference in references:
-            self.assertTrue(reference.path.is_file())
-            self._assert_under_simulation_root(reference.path)
-            self.assertTrue(
-                reference.path.resolve().is_relative_to(
+        # S4.2：不再产生阶段目录 CSV/报告 sidecar（last_stage_artifact_references 恒为空）；
+        # 唯一权威 CSV/报告落在 runs/<run_id>/artifacts/ 并登记 manifest ArtifactRecord。
+        self.assertEqual(case.last_stage_artifact_references, ())
+        manifest = self._manifest(prepared)
+        outcome = case.last_archival_outcome
+        self.assertIsNotNone(outcome)
+        for kind, expected_rel in (
+            (ArtifactKind.CSV, "artifacts/amplifier.csv"),
+            (ArtifactKind.REPORT, "artifacts/amplifier_report.html"),
+        ):
+            record = manifest.find_artifact(kind, source_result=AMPLIFIER_RESULT_PATH)
+            self.assertIsNotNone(record, f"manifest 缺少 {kind.value} 产物记录")
+            self.assertIs(record.status, ArtifactStatus.COMPLETED)
+            self.assertEqual(record.path, expected_rel)
+            expected_path = Path(prepared.run_directory) / expected_rel
+            self.assertTrue(expected_path.is_file(), expected_path)
+            self._assert_under_simulation_root(expected_path)
+            self.assertFalse(
+                expected_path.resolve().is_relative_to(
                     self.paths.amplifier_results_dir.resolve()
                 ),
-                f"{reference.path} 不在仿真主功放结果目录",
+                "交付产物不得写入阶段目录",
             )
+            self.runs.verify_artifact(prepared.run_id, record)
+        stage_sidecars = [
+            p
+            for p in self.paths.amplifier_results_dir.iterdir()
+            if p.is_file() and p.suffix in {".csv", ".html"}
+        ]
+        self.assertEqual(stage_sidecars, [], "阶段目录不得残留 CSV/HTML 附属副本")
 
         # 实时数据逐条必须是结果扫描列的前缀；最后一条覆盖整个频点。
         self.assertEqual(len(events.data), 312)

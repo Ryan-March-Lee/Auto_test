@@ -351,5 +351,43 @@ class ResultQueryStageArtifactTests(unittest.TestCase):
             )
 
 
+
+
+class S42StageArtifactLocateOnlyTests(unittest.TestCase):
+    def test_locate_does_not_generate_or_create_sidecars_and_runtime_does_not_inject_repo(self):
+        import inspect
+        import app.gui_runtime
+
+        import ast
+
+        tree = ast.parse(inspect.getsource(app.gui_runtime._request_kwargs))
+        calls = [
+            node for node in ast.walk(tree) if isinstance(node, ast.Call)
+        ]
+        names = []
+        for node in calls:
+            func = node.func
+            if isinstance(func, ast.Name):
+                names.append(func.id)
+            elif isinstance(func, ast.Attribute):
+                names.append(func.attr)
+        self.assertNotIn(
+            "FileStageArtifactRepository", names,
+            "生产 _request_kwargs 不应再把 FileStageArtifactRepository 作为默认 sidecar 写入仓库",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = PathService(Path(tmp))
+            repo = FileStageArtifactRepository(paths=paths, report_plot_renderer=_fake_plots)
+            csv_loc = repo.locate(MeasurementStage.AMPLIFIER, MEASUREMENT_ID, ArtifactKind.CSV)
+            self.assertIsNone(csv_loc)
+            target_dir = paths.amplifier_results_dir
+            target_dir.mkdir(parents=True, exist_ok=True)
+            expected_csv = target_dir / f"{MEASUREMENT_ID}.csv"
+            expected_csv.write_text("legacy\n", encoding="utf-8")
+            self.assertEqual(repo.locate(MeasurementStage.AMPLIFIER, MEASUREMENT_ID, ArtifactKind.CSV), expected_csv)
+            self.assertIsNone(repo.locate(MeasurementStage.AMPLIFIER, MEASUREMENT_ID, ArtifactKind.REPORT))
+            self.assertEqual(list(target_dir.glob("*.html")), [])
+
+
 if __name__ == "__main__":
     unittest.main()

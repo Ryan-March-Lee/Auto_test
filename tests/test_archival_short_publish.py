@@ -429,5 +429,34 @@ class PhaseCResultRecoveryTests(unittest.TestCase):
         self.assertIs(self.runs.load_manifest(RUN_ID).stage(STAGE_CABLE_LOSS).status, StageStatus.FAILED)
 
 
+class S42ShortPublishMultiStageTests(unittest.TestCase):
+    def test_missing_pointer_registration_keeps_records_unpublished(self):
+        """未在 manifest 登记来源时，短发布拒绝并保留记录原状态且不残留正式 CSV。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "runs"
+            runs = RunRepository(root)
+            layout, _ = runs.create_run({"run_id": RUN_ID}, run_id=RUN_ID, now=CREATED_AT)
+            rec = RunStageRecorder(runs, RUN_ID)
+            rec.skip(STAGE_CABLE_LOSS, now=CREATED_AT)
+            rec.start(STAGE_AMPLIFIER, now=CREATED_AT)
+            rec.complete(
+                STAGE_AMPLIFIER, {"run_id": RUN_ID},
+                result_path=AMPLIFIER_RESULT_PATH, now=CREATED_AT,
+            )
+            # 把来源引用从 outputs 移除（模拟未登记正式结果引用），使 publish_artifact 的 source 复核失败。
+            manifest = runs.load_manifest(RUN_ID)
+            runs.mutate_manifest(
+                RUN_ID,
+                lambda m: replace(m, outputs=tuple(o for o in m.outputs if o.path != AMPLIFIER_RESULT_PATH)),
+                operation="test-drop-source-ref",
+                now=NOW,
+            )
+            with self.assertRaises((RunManifestConflictError, ValueError)):
+                ResultArchivalService(runs=runs, generator=_Generator(layout)).archive(
+                    ArchivalRequest(RUN_ID, STAGE_AMPLIFIER), now=NOW
+                )
+            self.assertEqual(runs.load_manifest(RUN_ID).artifacts, manifest.artifacts)
+
+
 if __name__ == "__main__":
     unittest.main()

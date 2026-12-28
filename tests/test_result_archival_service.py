@@ -478,21 +478,21 @@ class PartialStageArchiveTests(unittest.TestCase):
         self.repository = InMemoryRunRepository(_cable_loss_manifest())
         self.service = ResultArchivalService(runs=self.repository)
 
-    def test_cable_loss_stage_completion_archives_without_deliverables(self):
+    def test_cable_loss_stage_completion_registers_pending_deliverables_without_generator(self):
         outcome = self.service.archive(
             ArchivalRequest(RUN_ID, STAGE_CABLE_LOSS), now=NOW
         )
         self.assertEqual(outcome.test_status, ArchivalTestStatus.PARTIAL)
         self.assertEqual(outcome.formal_result_path, CABLE_LOSS_INPUT_PATH)
-        self.assertEqual(outcome.csv.status, ArtifactStatus.NOT_APPLICABLE)
-        self.assertEqual(outcome.report.status, ArtifactStatus.NOT_APPLICABLE)
-        self.assertEqual(outcome.archive_status, ArchivalStatus.COMPLETED)
+        self.assertEqual(outcome.csv.status, ArtifactStatus.PENDING)
+        self.assertEqual(outcome.report.status, ArtifactStatus.PENDING)
+        self.assertEqual(outcome.archive_status, ArchivalStatus.PENDING)
         self.assertEqual(outcome.archived_at, "2026-10-28T02:03:04Z")
 
         records = self.repository.manifest.artifacts
         self.assertEqual(len(records), 2)
         for record in records:
-            self.assertIs(record.status, ArtifactStatus.NOT_APPLICABLE)
+            self.assertIs(record.status, ArtifactStatus.PENDING)
             self.assertEqual(record.source_result, CABLE_LOSS_INPUT_PATH)
         self.assertEqual(self.repository.write_calls, [])
 
@@ -515,7 +515,9 @@ class PartialStageArchiveTests(unittest.TestCase):
         outcome = service.archive(ArchivalRequest(RUN_ID, STAGE_DRIVER_MAPPING), now=NOW)
         self.assertEqual(outcome.formal_result_path, DRIVER_MAPPING_INPUT_PATH)
         self.assertEqual(outcome.test_status, ArchivalTestStatus.PARTIAL)
-        self.assertEqual(outcome.archive_status, ArchivalStatus.COMPLETED)
+        self.assertEqual(outcome.archive_status, ArchivalStatus.PENDING)
+        sources = {record.source_result for record in repository.manifest.artifacts}
+        self.assertEqual(sources, {DRIVER_MAPPING_INPUT_PATH})
 
 
 # -- 主功放产物编排 -------------------------------------------------------
@@ -745,7 +747,7 @@ class AmplifierArchiveTests(unittest.TestCase):
         with self.assertRaises(OSError):
             service.archive(ArchivalRequest(RUN_ID, STAGE_AMPLIFIER), now=NOW)
 
-    def test_partial_amplifier_run_never_generates_deliverables(self):
+    def test_partial_amplifier_run_generates_deliverables_for_completed_stage(self):
         generator = RecordingGenerator()
         service = self._service(
             _amplifier_manifest(run_status=RunStatus.RUNNING), generator=generator
@@ -754,11 +756,13 @@ class AmplifierArchiveTests(unittest.TestCase):
 
         self.assertEqual(outcome.test_status, ArchivalTestStatus.PARTIAL)
         self.assertEqual(outcome.formal_result_path, AMPLIFIER_RESULT_PATH)
-        self.assertEqual(outcome.csv.status, ArtifactStatus.NOT_APPLICABLE)
-        self.assertEqual(outcome.report.status, ArtifactStatus.NOT_APPLICABLE)
-        self.assertEqual(generator.calls, [])
-        # 不写 manifest，避免以后的完整成功被本次 not_applicable 挡住。
-        self.assertEqual(self.repository.manifest.artifacts, ())
+        self.assertEqual(outcome.csv.status, ArtifactStatus.COMPLETED)
+        self.assertEqual(outcome.report.status, ArtifactStatus.COMPLETED)
+        self.assertEqual(len(generator.calls), 2)
+        self.assertEqual(len(self.repository.manifest.artifacts), 2)
+        for record in self.repository.manifest.artifacts:
+            self.assertIs(record.status, ArtifactStatus.COMPLETED)
+            self.assertEqual(record.source_result, AMPLIFIER_RESULT_PATH)
 
     def test_failed_run_with_registered_result_keeps_the_result(self):
         generator = RecordingGenerator()
@@ -773,15 +777,18 @@ class AmplifierArchiveTests(unittest.TestCase):
         self.assertEqual(outcome.report.status, ArtifactStatus.NOT_APPLICABLE)
         self.assertEqual(generator.calls, [])
 
-    def test_partial_amplifier_run_with_registered_artifacts_is_rejected(self):
+    def test_partial_amplifier_run_with_registered_artifacts_is_accepted_and_reused(self):
         manifest = _amplifier_manifest(
             run_status=RunStatus.RUNNING,
             artifacts=(_completed_artifact(ArtifactKind.CSV),),
         )
-        service = self._service(manifest)
-        with self.assertRaises(ArchivalRequestError):
-            service.archive(ArchivalRequest(RUN_ID, STAGE_AMPLIFIER), now=NOW)
-        self.assertEqual(self.repository.manifest.artifacts, manifest.artifacts)
+        generator = RecordingGenerator()
+        service = self._service(manifest, generator=generator)
+        outcome = service.archive(ArchivalRequest(RUN_ID, STAGE_AMPLIFIER), now=NOW)
+        self.assertEqual(outcome.csv.status, ArtifactStatus.COMPLETED)
+        self.assertEqual(outcome.report.status, ArtifactStatus.COMPLETED)
+        # CSV 已 completed 直接复用，生成端口只为缺失的 report 调用一次。
+        self.assertEqual([call.kind for call in generator.calls], [ArtifactKind.REPORT])
 
     def test_not_applicable_artifact_blocks_later_generation(self):
         manifest = _amplifier_manifest(
@@ -885,10 +892,12 @@ class RealRunDirectoryArchiveTests(unittest.TestCase):
         self.assertEqual(len(stored.artifacts), 2)
         self.assertTrue(
             all(
-                record.status is ArtifactStatus.NOT_APPLICABLE
+                record.status is ArtifactStatus.PENDING
                 for record in stored.artifacts
             )
         )
+        for record in stored.artifacts:
+            self.assertEqual(record.source_result, CABLE_LOSS_INPUT_PATH)
         payload = json.loads(self.layout.manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(len(payload["artifacts"]), 2)
 

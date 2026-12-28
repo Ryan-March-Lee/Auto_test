@@ -33,8 +33,11 @@ from application.configuration_migration import (
 )
 from application.device_registration import DeviceRegistrationService
 from application.gui_data_service import GuiDataService
+from application.ports.resume_store import ResumeStoreError
+from application.resume.management_service import ResumeDiscoveryService
 from application.run_history_service import RunHistoryService
 from application.run_stage_adoption import ExternalStageResultAdoption
+from domain.resume.models import parse_stage_task_id
 from infrastructure.config.config_templates import (
     load_config_template,
     selected_config_template,
@@ -76,6 +79,7 @@ from infrastructure.persistence.run_recovery import (
     legacy_recovery_claims,
 )
 from infrastructure.persistence.run_repository import RunRepository
+from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
 from infrastructure.persistence.stage_artifact_repository import (
     FileStageArtifactRepository,
 )
@@ -139,6 +143,69 @@ def build_configuration_migration_audit_log(
     )
 
 
+class _RunScopedReportDiscovery:
+    """按 ``stage_task_id`` 的 ``run_id`` 路由到该运行库的单库只读发现服务。
+
+    只读边界：
+    - 每个运行库每次查询独立构造 ``SqliteResumeStore(..., read_only=True,
+      create_schema=False)`` 并交给单库 ``ResumeDiscoveryService``，连接仅在查询期间以
+      ``mode=ro`` + ``query_only=ON`` 短暂打开并在返回前关闭，不持有常驻句柄、不建表、
+      不 checkpoint、不取会话锁、不触发归档或任何仪器动作；
+    - 单库 ``ResumeDiscoveryService`` 原样透传 ``SqliteResumeStore`` 的 ``ResumeStoreError``，
+      不重包装也不丢弃 ``reason_code``（避免多 store ``_store_for_task`` 循环后丢失
+      ``stage_task_not_found`` 与 ``store_read_error`` 的区别）；绝不跨 ``run_id`` 串查其它库。
+    """
+
+    def __init__(self, runs: RunRepository) -> None:
+        self._runs = runs
+
+    def _open_discovery(self, run_id: str, stage_task_id: str, operation: str) -> ResumeDiscoveryService:
+        database_path = Path(self._runs.layout(run_id).resume_store_path)
+        if not database_path.is_file():
+            raise ResumeStoreError(
+                "续测 SQLite 库不存在",
+                stage_task_id=stage_task_id,
+                operation=operation,
+                reason_code="store_not_found",
+            )
+        store = SqliteResumeStore(
+            database_path, read_only=True, create_schema=False
+        )
+        return ResumeDiscoveryService(store=store)
+
+    def list_incomplete_tasks(self):
+        rows = []
+        seen: set[str] = set()
+        for run_id in self._runs.list_run_ids():
+            database_path = Path(self._runs.layout(run_id).resume_store_path)
+            if not database_path.is_file():
+                continue
+            store = SqliteResumeStore(
+                database_path, read_only=True, create_schema=False
+            )
+            for summary in ResumeDiscoveryService(store=store).list_incomplete_tasks():
+                if summary.stage_task_id not in seen:
+                    seen.add(summary.stage_task_id)
+                    rows.append(summary)
+        rows.sort(key=lambda item: (item.created_at, item.stage_task_id))
+        return tuple(rows)
+
+    def load_task(self, stage_task_id: str):
+        run_id, _stage = parse_stage_task_id(stage_task_id)
+        return self._open_discovery(run_id, stage_task_id, "load_task").load_task(stage_task_id)
+
+    def read_summary(self, stage_task_id: str):
+        run_id, _stage = parse_stage_task_id(stage_task_id)
+        return self._open_discovery(
+            run_id, stage_task_id, "read_summary"
+        ).read_summary(stage_task_id)
+
+
+def build_report_discovery(runs: RunRepository) -> _RunScopedReportDiscovery:
+    """为历史报告定位装配按运行路由的只读 ``ResumeDiscoveryPort`` 适配器。"""
+    return _RunScopedReportDiscovery(runs)
+
+
 def build_gui_data_service(
     paths: PathService | None = None, *, config_path: Path | None = None,
     runs_root: Path | None = None, formal_export_paths: PathService | None = None,
@@ -191,6 +258,20 @@ def build_gui_data_service(
     )
     # 删除是独立的写入口：只读历史仓储不获得写权限，页面也不能直接删目录。
     deletion = FileRunDeletion(runs=runs)
+    history_service = RunHistoryService(
+        statuses=run_history,
+        archival=archival,
+        # 同一运行目录仓储同时提供只读产物位置：数据可视化页的“打开测试报告”
+        # 不自行拼路径。
+        locations=run_history,
+        # 用户明确发起的删除：整目录删除，进行中的运行由用例与适配器双重拒绝。
+        deletions=deletion,
+        # 按历史结果定位所属运行的归档报告：页面只拿状态与位置，不解析结果标识。
+        results=query,
+    )
+    # S4.3 报告归属只读发现端口：保持 RunHistoryService.__init__ 冻结签名不变，在组合根
+    # 经现有受控属性注入按 run_id 路由的只读 ResumeDiscoveryService（mode=ro，不取锁）。
+    history_service._report_discovery = build_report_discovery(runs)
     return GuiDataService(
         JsonConfigurationAdapter(config_path or paths),
         query,
@@ -198,17 +279,7 @@ def build_gui_data_service(
             query, paths, formal_paths=formal_export_paths,
             protected_roots=(runs.root, default_runs_root(paths=formal_export_paths or paths)),
         ),
-        run_history=RunHistoryService(
-            statuses=run_history,
-            archival=archival,
-            # 同一运行目录仓储同时提供只读产物位置：数据可视化页的“打开测试报告”
-            # 不自行拼路径。
-            locations=run_history,
-            # 用户明确发起的删除：整目录删除，进行中的运行由用例与适配器双重拒绝。
-            deletions=deletion,
-            # 按历史结果定位所属运行的归档报告：页面只拿状态与位置，不解析结果标识。
-            results=query,
-        ),
+        run_history=history_service,
     )
 
 

@@ -349,12 +349,8 @@ class HistorySession(QObject):
         if loaded is None or self._closed:
             self._set_report(None, "请先加载一条历史结果")
             return None
-        if not loaded.result.is_amplifier:
-            message = "只有功放测试结果有归档报告"
-            self._set_report(None, message)
-            if open_after_success:
-                self._set_feedback(message)
-            return None
+        # S4.3：三类报告统一由应用层 report_for_result 按归属判定（新阶段任务三类都查
+        # manifest REPORT；旧历史非主功放仍返回 NOT_APPLICABLE）。这里不提前按阶段拦截。
         self._set_report(None, "正在定位测试报告…")
         self._report_refresh_pending = True
         self.busyChanged.emit()

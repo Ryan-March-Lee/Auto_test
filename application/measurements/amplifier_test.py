@@ -687,27 +687,28 @@ class AmplifierMeasurementUseCase:
             raise MeasurementError("非完整/已取消的主功放结果禁止走正式保存路径")
 
     def _save_stage_result(self, result: MeasurementResult) -> MeasurementResult:
-        """把主功放正式结果写入阶段目录；非续测路径尽力生成同目录附属产物。"""
+        """把主功放正式结果写入阶段目录；交付产物只经 manifest 权威归档生成。"""
         self._require_publishable_result(result)
         resume_task_id = self._service.stage_task_id
         if self._service.resume_enabled and self._resume_store is not None and resume_task_id:
             from application.dto.measurement_results import measurement_result_from_document
-            from application.resume.formal_publish_intent import publish_formal_result
+            from application.resume.formal_publish import publish_resume_stage_delivery
 
-            reference, plan = publish_formal_result(
-                self._resume_store,
-                self.stage_result_repository,
-                self.stage_recorder,
-                STAGE_AMPLIFIER,
-                resume_task_id,
-                None,
+            reference, plan, archival_outcome = publish_resume_stage_delivery(
+                store=self._resume_store,
+                runs=getattr(self.stage_recorder, "repository", None),
+                stage_results=self.stage_result_repository,
+                stage_recorder=self.stage_recorder,
+                archival_service=self.archival_service,
+                stage=STAGE_AMPLIFIER,
+                stage_task_id=resume_task_id,
                 result_path=AMPLIFIER_RESULT_PATH,
-                advance_delivery_status=False,
             )
             self._stage_open = False
+            self.last_archival_outcome = archival_outcome
             # 运行容器级 RunStatus 仅当 manifest 其它阶段均已 completed/skipped 时收敛为 COMPLETED
             # （由 RunStageRecorder.complete_run 原子守卫；仍有未完成兄弟阶段时保持原 RunStatus，
-            # 不改动任何兄弟阶段，也不写 SQLite TaskDeliveryStatus.DELIVERED）。
+            # 不改动任何兄弟阶段状态）。
             try:
                 self.stage_recorder.complete_run()
             except ValueError:
@@ -746,7 +747,13 @@ class AmplifierMeasurementUseCase:
                 operation=operation,
                 cause=error,
             ) from error
-        self._generate_stage_artifacts(result)
+        # S4.2：新阶段任务不再写 test_results/<stage>/<id>.csv/_report.html 附属副本，
+        # 唯一权威 CSV/报告只经 ResultArchivalService 落入 runs/<run_id>/artifacts/。
+        self.last_archival_outcome = archive_completed_stage(
+            self.archival_service,
+            run_id=self.run_id,
+            stage=STAGE_AMPLIFIER,
+        )
         return result.with_saved_result(archive_path=str(reference.path))
 
     def _generate_stage_artifacts(self, result: MeasurementResult) -> None:

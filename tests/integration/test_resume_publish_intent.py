@@ -31,6 +31,7 @@ from application.dto.resume import (
     FrozenDocumentKind,
 )
 from application.ports.resume_store import ResumeStoreCorruptionError
+from application.ports.stage_result_repository import coerce_measurement_stage
 from application.resume.formal_eligibility import check_formal_eligibility
 from application.resume.formal_publish_intent import (
     FormalPublishError,
@@ -3312,6 +3313,442 @@ class S41NB1NB2ReworkTests(unittest.TestCase):
                 self.assertEqual(_formal_files(sub), formal_before)
                 self.assertEqual(self._all_result_tree_files(sub), tree_before)
                 self.assertEqual(manifest_path.read_bytes(), manifest_before)
+
+
+class S41DeliveredArtifactRepairWindowTests(unittest.TestCase):
+    """S4.1 裁决回流：DELIVERED 全部 completed 记录但文件缺失/摘要异常进入修复窗口。
+
+    裁决边界：
+    - ``DELIVERED`` + manifest CSV/REPORT 均 ``completed`` + 至少一个文件缺失/摘要不符
+      → 唯一分类器命中现有修复窗口 W5 扩展，action ``DELIVERED→REPAIRING`` 且 reason 非空；
+    - 当前已是 ``REPAIRING`` 且同样损坏 → ``REPAIRING→REPAIRING``+非空 reason（现有 W5 自环）；
+    - 记录齐全且文件校验通过 → ``DELIVERED`` 保持 ``CONSISTENT``，``REPAIRING`` 按现有 W5→``DELIVERED``；
+    - 半套 pending/failed/not_applicable/completed、状态或 identity 冲突、正式结果未登记、
+      不满足明确 completed repair 前提的其它组合 → 仍严格 W7/unresolved。
+    所有状态写入只经 ``SqliteResumeStore``，manifest ``completed`` 记录与产物字节不被对账改写。
+    """
+
+    STAGES = ("cable_loss", "driver_mapping", "amplifier")
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self._run_counter = 0
+
+    def _new_env(self, label: str):
+        self._run_counter += 1
+        run_id = f"20261228T0{self._run_counter // 3600:02d}{(self._run_counter // 60) % 60:02d}{self._run_counter % 60:02d}Z_s41drep"[:26]
+        sub_root = self.root / f"{label}_{self._run_counter}"
+        store, repo, runs_repo, recorder, layout = _ensure_run(sub_root, run_id=run_id)
+        return sub_root, store, repo, runs_repo, recorder, layout, run_id
+
+    @staticmethod
+    def _make_stage_task(store, run_id: str, stage: str, *, to_pending: bool = True) -> str:
+        if stage == "cable_loss":
+            return make_cable_task(store, run_id=run_id, to_pending=to_pending)
+        if stage == "driver_mapping":
+            return make_driver_task(store, run_id=run_id, to_pending=to_pending)
+        return make_amp_task(store, run_id=run_id, to_pending=to_pending)
+
+    def _sibling_state(self, db_path: Path, sid: str) -> tuple:
+        with closing(sqlite3.connect(str(db_path))) as raw:
+            t_rows = tuple(raw.execute(
+                "SELECT * FROM stage_tasks WHERE stage_task_id=?", (sid,)
+            ).fetchall())
+            d_rows = tuple(raw.execute(
+                "SELECT * FROM delivery_states WHERE stage_task_id=?", (sid,)
+            ).fetchall())
+            intents = tuple(raw.execute(
+                "SELECT * FROM publish_intents WHERE stage_task_id=?", (sid,)
+            ).fetchall())
+        return t_rows, d_rows, intents
+
+    def _publish_delivered_with_completed(self, store, repo, runs_repo, recorder, stage: str, run_id: str, sid: str):
+        publish_formal_result(store, repo, recorder, stage, sid, None)
+        sr = runs_repo.load_manifest(run_id).stage(stage).result
+        self.assertIsNotNone(sr)
+        completed = _write_real_artifacts(runs_repo, run_id, sr, stage)
+        _set_artifacts(runs_repo, run_id, completed)
+        out = reconcile_publish_windows(store, repo, recorder, stage, sid)
+        self.assertEqual(out.window, "W3", out)
+        self.assertTrue(out.success, out)
+        self.assertEqual(out.delivery_status, "DELIVERED")
+        self.assertEqual(store.read_summary(sid).delivery_status, TaskDeliveryStatus.DELIVERED)
+        return sr, completed
+
+    # -- 1. 纯分类器边界矩阵 --------------------------------------------------
+
+    def test_pure_classifier_delivered_completed_damaged_extends_w5_and_keeps_w7_boundaries(self):
+        base = dict(
+            stage_task_id=f"{RUN_ID}:amplifier",
+            delivery_status=TaskDeliveryStatus.DELIVERED.value,
+            intent_present=True,
+            intent_status="registered",
+            manifest_has_result=True,
+            manifest_registered=True,
+            csv_status="completed",
+            report_status="completed",
+            completed_files_verified=False,
+        )
+        # 正例：DELIVERED + 两 completed + 文件缺失/摘要未通过 → W5 扩展，DELIVERED→REPAIRING + reason
+        for intent_status in ("pending", "registered", None):
+            f = ReconciliationFacts(**{**base, "intent_status": intent_status, "intent_present": intent_status is not None})
+            d = classify_reconciliation_window(f)
+            self.assertEqual(d.window, "W5", d)
+            self.assertEqual(d.windows, ("W5",), d)
+            self.assertNotIn("W7", d.windows)
+            self.assertEqual(d.target_status, TaskDeliveryStatus.REPAIRING.value)
+            self.assertEqual(d.action, "to_repairing")
+            self.assertTrue(d.reason and str(d.reason).strip(), d)
+            self.assertFalse(d.w6_applied, d)
+
+        # 记录齐全且文件校验通过时 DELIVERED 保持 CONSISTENT
+        d_ok = classify_reconciliation_window(ReconciliationFacts(**{**base, "completed_files_verified": True}))
+        self.assertEqual(d_ok.window, "CONSISTENT")
+        self.assertEqual(d_ok.target_status, TaskDeliveryStatus.DELIVERED.value)
+        self.assertEqual(d_ok.action, "none")
+        self.assertFalse(d_ok.w6_applied)
+
+        # REPAIRING：同样损坏保持 REPAIRING→REPAIRING+reason；校验通过按现有 W5→DELIVERED
+        d_rep_bad = classify_reconciliation_window(ReconciliationFacts(**{
+            **base, "delivery_status": TaskDeliveryStatus.REPAIRING.value,
+        }))
+        self.assertEqual(d_rep_bad.window, "W5")
+        self.assertEqual(d_rep_bad.target_status, TaskDeliveryStatus.REPAIRING.value)
+        self.assertEqual(d_rep_bad.action, "repair_failed_keep")
+        self.assertTrue(d_rep_bad.reason and str(d_rep_bad.reason).strip())
+        self.assertNotIn("W7", d_rep_bad.windows)
+
+        d_rep_ok = classify_reconciliation_window(ReconciliationFacts(**{
+            **base, "delivery_status": TaskDeliveryStatus.REPAIRING.value,
+            "completed_files_verified": True,
+        }))
+        self.assertEqual(d_rep_ok.window, "W5")
+        self.assertEqual(d_rep_ok.target_status, TaskDeliveryStatus.DELIVERED.value)
+        self.assertEqual(d_rep_ok.action, "repair_to_delivered")
+
+        # 严格 W7 反例：半套 pending/failed/not_applicable/completed、结果未登记、identity/元数据冲突等
+        w7_overrides = (
+            {"csv_status": "pending", "report_status": "pending"},
+            {"csv_status": "failed", "report_status": "pending"},
+            {"csv_status": "pending", "report_status": "failed"},
+            {"csv_status": "failed", "report_status": "failed"},
+            {"csv_status": "not_applicable", "report_status": "not_applicable"},
+            # 半套记录：即使有一条 completed 且文件损坏也不满足明确 completed repair 前提
+            {"csv_status": "completed", "report_status": None, "completed_files_verified": False},
+            {"csv_status": None, "report_status": "completed", "completed_files_verified": False},
+            {"csv_status": "completed", "report_status": "pending", "completed_files_verified": False},
+            {"csv_status": "completed", "report_status": "failed", "completed_files_verified": False},
+            {"csv_status": "completed", "report_status": "not_applicable", "completed_files_verified": False},
+            {"csv_status": None, "report_status": None, "completed_files_verified": False},
+            {"manifest_registered": False, "manifest_has_result": False},
+            {"manifest_registered": False, "manifest_has_result": True},
+            {"manifest_result_conflict": True},
+            {"fixed_metadata_valid": False},
+            {"intent_metadata_valid": False},
+            {"presence_exists": False},
+            {"presence_retired": True},
+            {"extra_artifact_facts": True},
+            {"delivery_status": "BOGUS_STATUS"},
+        )
+        for override in w7_overrides:
+            with self.subTest(w7_override=override):
+                d_w7 = classify_reconciliation_window(ReconciliationFacts(**{**base, **override}))
+                self.assertEqual(d_w7.window, "W7", override)
+                self.assertEqual(d_w7.windows, ("W7",), override)
+                self.assertIsNone(d_w7.target_status, override)
+                self.assertEqual(d_w7.action, "unresolved_no_transition", override)
+                self.assertFalse(d_w7.w6_applied, override)
+                self.assertTrue(d_w7.reason and str(d_w7.reason).strip(), override)
+
+        # REPAIRING 半套损坏也绝不误放入本扩展（保持原 W7）
+        for override in (
+            {"delivery_status": "REPAIRING", "csv_status": "completed", "report_status": "pending", "completed_files_verified": False},
+            {"delivery_status": "REPAIRING", "csv_status": "completed", "report_status": "failed", "completed_files_verified": False},
+            {"delivery_status": "REPAIRING", "csv_status": "pending", "report_status": "failed", "completed_files_verified": False},
+            {"delivery_status": "REPAIRING", "csv_status": "not_applicable", "report_status": "not_applicable"},
+        ):
+            with self.subTest(repairing_half_set_w7=override):
+                d_r = classify_reconciliation_window(ReconciliationFacts(**{**base, **override}))
+                self.assertEqual(d_r.window, "W7", override)
+                self.assertEqual(d_r.windows, ("W7",), override)
+
+    # -- 2. 三类型持久集成：DELIVERED 损坏 → REPAIRING →（修复后）DELIVERED ----
+
+    def test_delivered_completed_file_missing_or_tampered_enters_repairing_and_closes_via_store(self):
+        for stage in self.STAGES:
+            for damage in ("csv_missing", "report_missing", "csv_tampered", "report_tampered"):
+                with self.subTest(stage=stage, damage=damage):
+                    sub_root, store, repo, runs_repo, recorder, _layout, run_id = self._new_env(
+                        f"{stage}_{damage}"
+                    )
+                    sid = self._make_stage_task(store, run_id, stage)
+                    # 兄弟阶段（选不同于目标的标准阶段）保持独立状态与 intent 供隔离核验。
+                    sib_stage = "driver_mapping" if stage != "driver_mapping" else "cable_loss"
+                    sib_sid = self._make_stage_task(store, run_id, sib_stage)
+                    publish_formal_result(store, repo, recorder, sib_stage, sib_sid, None)
+
+                    sr, comp = self._publish_delivered_with_completed(
+                        store, repo, runs_repo, recorder, stage, run_id, sid
+                    )
+                    csv_rec = next(r for r in comp if r.kind is ArtifactKind.CSV)
+                    report_rec = next(r for r in comp if r.kind is ArtifactKind.REPORT)
+                    run_dir = runs_repo.layout(run_id).run_directory
+                    manifest_path = runs_repo.layout(run_id).manifest_path
+
+                    # 破坏至少一个 completed 文件（缺失或摘要篡改）
+                    if damage == "csv_missing":
+                        (run_dir / csv_rec.path).unlink()
+                    elif damage == "report_missing":
+                        (run_dir / report_rec.path).unlink()
+                    elif damage == "csv_tampered":
+                        (run_dir / csv_rec.path).write_bytes(b"tampered-csv-content")
+                    else:
+                        (run_dir / report_rec.path).write_bytes(b"tampered-report-content")
+
+                    manifest_bytes_before = manifest_path.read_bytes()
+                    manifest_records_before = runs_repo.load_manifest(run_id).artifacts
+                    formal_files_before = _formal_files(sub_root)
+                    artifact_files_before = {
+                        str(p.relative_to(run_dir)).replace("\\", "/"): p.read_bytes()
+                        for p in sorted((run_dir / "artifacts").rglob("*"))
+                        if p.is_file()
+                    }
+                    intent_rows_before = store.read_publish_intents(sid)
+                    sib_before = self._sibling_state(store._path, sib_sid)
+                    self.assertTrue(intent_rows_before)
+                    self.assertTrue(all(r["status"] == "registered" for r in intent_rows_before))
+
+                    # 重开 store（模拟跨进程/重启后直接对原始事实执行对账/repair，不预改状态）
+                    store, repo, runs_repo, recorder, _layout = _reopen_env(sub_root, run_id=run_id)
+                    facts0 = __import__(
+                        "application.resume.formal_publish_intent", fromlist=["_collect_reconciliation_facts"]
+                    )._collect_reconciliation_facts(
+                        store, repo, recorder, coerce_measurement_stage(stage), sid, intent_rows_before[0]
+                    )
+                    self.assertTrue(facts0.all_completed)
+                    self.assertFalse(facts0.completed_files_verified)
+                    d0 = classify_reconciliation_window(facts0)
+                    self.assertEqual(d0.window, "W5", d0)
+                    self.assertEqual(d0.action, "to_repairing", d0)
+
+                    transition_calls = []
+                    orig_transition = store.transition_delivery_status
+
+                    def spy_transition(req, *a, _orig=orig_transition, **kw):
+                        transition_calls.append(req)
+                        return _orig(req, *a, **kw)
+
+                    store.transition_delivery_status = spy_transition  # type: ignore[method-assign]
+                    try:
+                        out1 = reconcile_publish_windows(store, repo, recorder, stage, sid)
+                    finally:
+                        store.transition_delivery_status = orig_transition  # type: ignore[method-assign]
+
+                    self.assertEqual(out1.window, "W5", out1)
+                    self.assertNotIn("W7", out1.windows)
+                    self.assertEqual(out1.decision.action, "to_repairing")
+                    self.assertFalse(out1.success, out1)
+                    self.assertEqual(out1.delivery_status, "REPAIRING")
+                    self.assertTrue(out1.reason and str(out1.reason).strip())
+                    self.assertTrue(transition_calls, "必须真实经 store.transition_delivery_status 持久转换")
+                    self.assertTrue(any(
+                        c.expected_current is TaskDeliveryStatus.DELIVERED
+                        and c.target is TaskDeliveryStatus.REPAIRING
+                        for c in transition_calls
+                    ), transition_calls)
+
+                    row1 = _raw_task_status_and_reason(store._path, sid)
+                    self.assertEqual(row1[0], "REPAIRING")
+                    self.assertTrue(row1[1] and str(row1[1]).strip(), row1)
+                    self.assertEqual(row1[1], out1.reason)
+                    # 跨重启持久保持 REPAIRING 与非空 delivery_reason
+                    store_re, repo_re, runs_repo_re, recorder_re, _ = _reopen_env(sub_root, run_id=run_id)
+                    self.assertEqual(_raw_task_status_and_reason(store_re._path, sid), row1)
+
+                    # intent 保持 registered、八列与元数据原值不变、绝不落 unresolved
+                    intents1 = store_re.read_publish_intents(sid)
+                    self.assertEqual(intents1, intent_rows_before, "修复窗口不得改写或 unresolved 化 intent")
+                    # manifest completed 记录、manifest 字节、正式结果正文与产物现场字节全部不被 S4.1 对账改写
+                    self.assertEqual(manifest_path.read_bytes(), manifest_bytes_before)
+                    self.assertEqual(runs_repo.load_manifest(run_id).artifacts, manifest_records_before)
+                    self.assertEqual(_formal_files(sub_root), formal_files_before)
+                    artifacts_now = {
+                        str(p.relative_to(run_dir)).replace("\\", "/"): p.read_bytes()
+                        for p in sorted((run_dir / "artifacts").rglob("*"))
+                        if p.is_file()
+                    }
+                    self.assertEqual(artifacts_now, artifact_files_before, "对账不修写/不伪造损坏产物文件")
+                    self.assertEqual(self._sibling_state(store_re._path, sib_sid), sib_before)
+
+                    # 第二次：当前已是 REPAIRING 且同样损坏 → W5 repair_failed_keep（REPAIRING→REPAIRING+reason）
+                    ledger2 = []
+                    out2 = reconcile_publish_windows(
+                        store_re, repo_re, recorder_re, stage, sid,
+                        ledger_sink=lambda e: ledger2.append(dict(e)),
+                    )
+                    self.assertEqual(out2.window, "W5", out2)
+                    self.assertNotIn("W7", out2.windows)
+                    self.assertEqual(out2.decision.action, "repair_failed_keep")
+                    self.assertFalse(out2.success, out2)
+                    self.assertEqual(out2.delivery_status, "REPAIRING")
+                    row2 = _raw_task_status_and_reason(store_re._path, sid)
+                    self.assertEqual(row2[0], "REPAIRING")
+                    self.assertTrue(row2[1] and str(row2[1]).strip())
+                    self.assertEqual(row2[1], "repair_artifact_digest_mismatch")
+                    self.assertTrue(
+                        all(r["status"] == "registered" for r in store_re.read_publish_intents(sid))
+                    )
+                    self.assertEqual(manifest_path.read_bytes(), manifest_bytes_before)
+                    self.assertEqual(_formal_files(sub_root), formal_files_before)
+                    self.assertEqual(self._sibling_state(store_re._path, sib_sid), sib_before)
+
+                    # 文件经显式修复恢复为登记摘要后 → 现有 W5 闭环 REPAIRING→DELIVERED，再对账保持 CONSISTENT
+                    for rec, orig_bytes in (
+                        (csv_rec, f"artifact:{stage}:{ArtifactKind.CSV.value}".encode("utf-8")),
+                        (report_rec, f"artifact:{stage}:{ArtifactKind.REPORT.value}".encode("utf-8")),
+                    ):
+                        (run_dir / rec.path).parent.mkdir(parents=True, exist_ok=True)
+                        (run_dir / rec.path).write_bytes(orig_bytes)
+                    out3 = reconcile_publish_windows(store_re, repo_re, recorder_re, stage, sid)
+                    self.assertEqual(out3.window, "W5", out3)
+                    self.assertTrue(out3.success, out3)
+                    self.assertEqual(out3.delivery_status, "DELIVERED")
+                    self.assertEqual(_raw_task_status_and_reason(store_re._path, sid), ("DELIVERED", None))
+                    self.assertTrue(all(r["status"] == "registered" for r in store_re.read_publish_intents(sid)))
+                    self.assertEqual(runs_repo.load_manifest(run_id).artifacts, manifest_records_before)
+
+                    out4 = reconcile_publish_windows(store_re, repo_re, recorder_re, stage, sid)
+                    self.assertEqual(out4.window, "CONSISTENT")
+                    self.assertTrue(out4.success)
+                    self.assertEqual(out4.delivery_status, "DELIVERED")
+                    self.assertEqual(self._sibling_state(store_re._path, sib_sid), sib_before)
+
+    # -- 3. 持久反例：其它 DELIVERED 组合仍严格 W7/unresolved ----------------
+
+    def test_delivered_half_set_or_identity_conflict_still_strict_w7_persisted(self):
+        cases = (
+            "half_set_csv_completed_missing_file",
+            "half_set_csv_completed_verified",
+            "intent_metadata_conflict",
+            "manifest_pointer_identity_conflict",
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                sub_root, store, repo, runs_repo, recorder, _layout, run_id = self._new_env(f"w7_{case}")
+                sid = self._make_stage_task(store, run_id, "amplifier")
+                sib_sid = self._make_stage_task(store, run_id, "cable_loss")
+                publish_formal_result(store, repo, recorder, "cable_loss", sib_sid, None)
+                sr, comp = self._publish_delivered_with_completed(
+                    store, repo, runs_repo, recorder, "amplifier", run_id, sid
+                )
+                run_dir = runs_repo.layout(run_id).run_directory
+
+                if case in ("half_set_csv_completed_missing_file", "half_set_csv_completed_verified"):
+                    # 外部矛盾事实现场：DELIVERED 但 manifest 只剩单 CSV completed 记录。
+                    # 直接改磁盘 manifest JSON 的 artifacts 列表（仓储 API 禁止删已登记产物记录）。
+                    csv_rec = next(r for r in comp if r.kind is ArtifactKind.CSV)
+                    manifest_json_path = runs_repo.layout(run_id).manifest_path
+                    doc = json.loads(manifest_json_path.read_text(encoding="utf-8"))
+                    doc["artifacts"] = [
+                        a for a in doc.get("artifacts", ())
+                        if a.get("kind") == ArtifactKind.CSV.value
+                    ]
+                    manifest_json_path.write_text(
+                        json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2), encoding="utf-8"
+                    )
+                    if case == "half_set_csv_completed_missing_file":
+                        (run_dir / csv_rec.path).unlink()
+                elif case == "intent_metadata_conflict":
+                    (run_dir / comp[0].path).unlink()
+                    with closing(sqlite3.connect(str(store._path), isolation_level=None)) as raw:
+                        raw.execute(
+                            "UPDATE publish_intents SET created_at='2026-12-28T09:59:59Z' WHERE stage_task_id=?",
+                            (sid,),
+                        )
+                else:
+                    (run_dir / comp[0].path).unlink()
+                    # 篡改 manifest 指针文件中的 measurement_id 使 manifest result identity 冲突
+                    m_now = runs_repo.load_manifest(run_id)
+                    ptr_path = m_now.stage("amplifier").result
+                    ptr_abs = run_dir / ptr_path
+                    ptr_doc = json.loads(ptr_abs.read_text(encoding="utf-8"))
+                    ptr_doc["measurement_id"] = "amplifier_" + "0" * 32
+                    ptr_abs.write_text(json.dumps(ptr_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+                manifest_bytes_before = runs_repo.layout(run_id).manifest_path.read_bytes()
+                formal_before = _formal_files(sub_root)
+                artifacts_before = {
+                    str(p.relative_to(run_dir)).replace("\\", "/"): p.read_bytes()
+                    for p in sorted((run_dir / "artifacts").rglob("*"))
+                    if p.is_file()
+                }
+                sib_before = self._sibling_state(store._path, sib_sid)
+                status_before = store.read_summary(sid).delivery_status
+                self.assertEqual(status_before, TaskDeliveryStatus.DELIVERED)
+
+                ledger = []
+                out1 = reconcile_publish_windows(
+                    store, repo, recorder, "amplifier", sid,
+                    ledger_sink=lambda e: ledger.append(dict(e)),
+                )
+                self.assertFalse(out1.success, out1)
+                self.assertEqual(out1.window, "W7", (case, out1))
+                self.assertEqual(out1.windows, ("W7",), out1)
+                self.assertEqual(out1.delivery_status, "DELIVERED")
+                self.assertEqual(store.read_summary(sid).delivery_status, TaskDeliveryStatus.DELIVERED)
+                unres1 = [r for r in store.read_publish_intents(sid) if r["status"] == "unresolved"]
+                self.assertTrue(unres1, case)
+                self.assertTrue(unres1[0]["reason"])
+                self.assertTrue(ledger)
+                self.assertEqual(len(ledger), len(out1.ledger_entries))
+                self.assertEqual(runs_repo.layout(run_id).manifest_path.read_bytes(), manifest_bytes_before)
+                self.assertEqual(_formal_files(sub_root), formal_before)
+                self.assertEqual(self._sibling_state(store._path, sib_sid), sib_before)
+
+                # 跨重启再对账：仍 W7、DELIVERED 不变、首个 unresolved reason 不改写
+                reason_first = unres1[0]["reason"]
+                store_re, repo_re, runs_repo_re, recorder_re, _ = _reopen_env(sub_root, run_id=run_id)
+                out2 = reconcile_publish_windows(store_re, repo_re, recorder_re, "amplifier", sid)
+                self.assertFalse(out2.success)
+                self.assertEqual(out2.window, "W7")
+                self.assertEqual(_raw_task_status_and_reason(store_re._path, sid)[0], "DELIVERED")
+                unres2 = [r for r in store_re.read_publish_intents(sid) if r["status"] == "unresolved"]
+                self.assertTrue(unres2 and all(r["reason"] == reason_first for r in unres2))
+                self.assertEqual(self._sibling_state(store_re._path, sib_sid), sib_before)
+                artifacts_after = {
+                    str(p.relative_to(run_dir)).replace("\\", "/"): p.read_bytes()
+                    for p in sorted((run_dir / "artifacts").rglob("*"))
+                    if p.is_file()
+                }
+                self.assertEqual(artifacts_after, artifacts_before)
+
+    def test_delivered_damaged_without_intent_row_reconciles_to_repairing_without_new_intent(self):
+        sub_root, store, repo, runs_repo, recorder, _layout, run_id = self._new_env("no_intent_delivered")
+        sid = self._make_stage_task(store, run_id, "amplifier")
+        sr, comp = self._publish_delivered_with_completed(
+            store, repo, runs_repo, recorder, "amplifier", run_id, sid
+        )
+        # 删除 intent 行，保留已登记的正式结果与 completed 产物记录（模拟无 intent 的 DELIVERED 现场）
+        with closing(sqlite3.connect(str(store._path), isolation_level=None)) as raw:
+            raw.execute("PRAGMA foreign_keys = ON")
+            raw.execute("DELETE FROM publish_intents WHERE stage_task_id=?", (sid,))
+        run_dir = runs_repo.layout(run_id).run_directory
+        (run_dir / comp[0].path).unlink()
+        manifest_before = runs_repo.layout(run_id).manifest_path.read_bytes()
+
+        store_re, repo_re, runs_repo_re, recorder_re, _ = _reopen_env(sub_root, run_id=run_id)
+        out = reconcile_publish_windows(store_re, repo_re, recorder_re, "amplifier", sid)
+        self.assertEqual(out.window, "W5", out)
+        self.assertNotIn("W7", out.windows)
+        self.assertEqual(out.decision.action, "to_repairing")
+        self.assertEqual(out.delivery_status, "REPAIRING")
+        row = _raw_task_status_and_reason(store_re._path, sid)
+        self.assertEqual(row[0], "REPAIRING")
+        self.assertTrue(row[1] and row[1].strip())
+        self.assertEqual(store_re.read_publish_intents(sid), (), "后状态无 intent 行对账不得伪造/插入新 intent")
+        self.assertEqual(runs_repo_re.layout(run_id).manifest_path.read_bytes(), manifest_before)
 
 
 def stage_for(stage_task_id: str) -> str:

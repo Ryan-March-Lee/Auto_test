@@ -1518,11 +1518,20 @@ def _base_window(facts: ReconciliationFacts) -> str:
     ):
         return "W4"
 
-    # W5: manifest result 已登记 + SQLite REPAIRING + 两 artifact 均 completed（含摘要失败自环）。
+    # W5（修复窗口）：manifest result 已登记 + 两 artifact 均 completed，且当前为 REPAIRING（含摘要失败自环），
+    # 或为 DELIVERED 但 completed 文件缺失/摘要异常（按 S1.1 合法 DELIVERED→REPAIRING 修复分流）。
+    # 半套记录、pending/failed/not_applicable、extra 事实或身份/元数据冲突均不满足前提，仍严格落 W7。
     if (
         facts.manifest_registered
-        and status == TaskDeliveryStatus.REPAIRING.value
         and facts.all_completed
+        and (
+            status == TaskDeliveryStatus.REPAIRING.value
+            or (
+                status == TaskDeliveryStatus.DELIVERED.value
+                and not facts.completed_files_verified
+                and not facts.extra_artifact_facts
+            )
+        )
     ):
         return "W5"
 
@@ -1607,6 +1616,11 @@ def classify_reconciliation_window(facts: ReconciliationFacts) -> Reconciliation
         if facts.completed_files_verified:
             target_status = TaskDeliveryStatus.DELIVERED.value
             action = "repair_to_delivered"
+        elif facts.delivery_status == TaskDeliveryStatus.DELIVERED.value:
+            # DELIVERED 下全部 completed 记录但文件缺失/摘要异常：DELIVERED→REPAIRING+非空 reason。
+            target_status = TaskDeliveryStatus.REPAIRING.value
+            reason = "completed_artifact_missing_or_digest_mismatch"
+            action = "to_repairing"
         else:
             target_status = TaskDeliveryStatus.REPAIRING.value
             reason = "repair_artifact_digest_mismatch"
@@ -1618,11 +1632,17 @@ def classify_reconciliation_window(facts: ReconciliationFacts) -> Reconciliation
         and facts.intent_status in ("pending", "registered")
         and facts.intent_metadata_valid
         and facts.fixed_metadata_valid
-        # 非全 completed 的 completed 文件损坏修复分流不叠加 W6 回写 registered。
+        # 文件损坏修复分流不叠加 W6 回写 registered（W3 非全 completed 与 DELIVERED 损坏修复分流）。
         and not (
-            base == "W3"
-            and not facts.all_completed
-            and not facts.completed_files_verified
+            (
+                base == "W3"
+                and not facts.all_completed
+                and not facts.completed_files_verified
+            )
+            or (
+                base == "W5"
+                and facts.delivery_status == TaskDeliveryStatus.DELIVERED.value
+            )
         )
     )
     return ReconciliationDecision(

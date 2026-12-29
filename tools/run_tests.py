@@ -2,7 +2,7 @@
 
 本入口取代原先的 ``run_tests.ps1`` / ``run_tests.bat``。分层、门禁顺序和并行排除清单与
 脚本一致，但规则写在 Python 里：可以被 ``tests/test_test_runner_contract.py`` 断言，
-不依赖 PowerShell，也不必先手动 activate conda 环境。
+不依赖 PowerShell；直接用项目解释器启动时无需预先激活虚拟环境。
 
 ```powershell
 # 全量离线测试（默认使用 fast 有界并发调度）
@@ -408,8 +408,8 @@ def build_plan(
     return plan
 
 
-def conda_runtime_directories(prefix: Path) -> tuple[Path, ...]:
-    """返回 conda 环境中存放原生依赖的目录。"""
+def environment_runtime_directories(prefix: Path) -> tuple[Path, ...]:
+    """返回虚拟环境中存放原生依赖的目录。"""
     candidates = (
         prefix,
         prefix / "Library" / "mingw-w64" / "bin",
@@ -424,7 +424,7 @@ def conda_runtime_directories(prefix: Path) -> tuple[Path, ...]:
 def prepend_runtime_path(environment: dict[str, str], prefix: Path) -> int:
     """把原生依赖目录前置到 ``PATH``，返回实际新增的目录数。
 
-    conda 环境的 freetype、libpng、openssl 等 DLL 位于 ``<env>\\Library\\bin`` 等目录。
+    Windows 虚拟环境的原生依赖 DLL 位于 ``<env>\\Library\\bin`` 等目录。
     只按绝对路径调用 python.exe 而不激活环境时这些目录不在 ``PATH`` 上：纯 Python 逻辑
     正常，但 matplotlib 渲染与 Qt 插件会在延迟加载阶段直接崩溃（退出码 0xC06D007F）。
     """
@@ -432,7 +432,7 @@ def prepend_runtime_path(environment: dict[str, str], prefix: Path) -> int:
     known = {entry.rstrip("\\/").casefold() for entry in existing}
     added = [
         directory
-        for directory in conda_runtime_directories(prefix)
+        for directory in environment_runtime_directories(prefix)
         if str(directory).rstrip("\\/").casefold() not in known
     ]
     if added:
@@ -655,7 +655,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"Python: {Path(sys.executable).resolve()}")
     print(f"Run ID: {environment['AUTO_TEST_RUN_ID']}")
     if added_directories:
-        print(f"Runtime PATH: 已前置 {added_directories} 个 conda 目录（无需预先 activate）")
+        print(f"Runtime PATH: 已前置 {added_directories} 个虚拟环境运行时目录（无需预先激活）")
 
     print(f"实际范围: {scope['mode']} / {scope['selection']}")
     if scope.get("schedule"):

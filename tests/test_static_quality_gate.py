@@ -19,7 +19,14 @@ r"""门禁：异常写法、输出、旧模块导入、动态设备路由与运�
 验证方式：
 
 ```powershell
-& "D:\Anaconda\envs\Auto_test\python.exe" -m unittest tests.test_static_quality_gate -v
+    $python = (Get-Content .env -Encoding UTF8 | ForEach-Object {
+        $line = $_.Trim()
+        if (-not $line -or $line.StartsWith('#') -or -not $line.Contains('=')) { return }
+        $key, $value = $line.Split('=', 2)
+        if ($key.Trim() -ceq 'AUTO_TEST_PYTHON') { $value.Trim().Trim('"').Trim("'") }
+    } | Select-Object -First 1)
+    if (-not (Test-Path -LiteralPath $python)) { throw "Configured Python interpreter not found: $python" }
+    & $python -m unittest tests.test_static_quality_gate -v
 ```
 """
 

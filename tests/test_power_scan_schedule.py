@@ -20,7 +20,7 @@ r"""步骤 1.1 测试：DUT 功率扫描计划的不可变值对象。
 只跑单个模块可改用 ``-m unittest tests.test_power_scan_schedule``，但不替代交付验证）：
 
 ```powershell
-& "D:\Anaconda\envs\Auto_test\python.exe" tools/run_tests.py
+& ".venv\Scripts\python.exe" tools/run_tests.py
 ```
 """
 

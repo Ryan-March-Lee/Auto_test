@@ -655,22 +655,34 @@ class LauncherTests(unittest.TestCase):
             packages = launcher.check_packages(silent=True)
         self.assertTrue(packages["numpy"]["installed"])
 
-    def test_environment_name_uses_python_prefix_when_conda_variable_is_missing(self):
-        with patch.dict("os.environ", {}, clear=True), patch.object(sys, "prefix", r"C:\envs\Auto_test"):
-            self.assertEqual(launcher.get_conda_environment_name(), "Auto_test")
+    def test_environment_name_uses_python_prefix_when_no_environment_variable_is_set(self):
+        with patch.dict("os.environ", {}, clear=True), patch.object(sys, "prefix", r"D:\project\.venv"):
+            self.assertEqual(launcher.environment_name(), ".venv")
 
-    def test_environment_variable_takes_precedence_over_python_prefix(self):
-        with patch.dict("os.environ", {"CONDA_DEFAULT_ENV": "Auto_test"}), patch.object(
-            sys, "prefix", r"C:\envs\other"
+    def test_virtual_env_variable_takes_precedence_over_python_prefix(self):
+        with patch.dict("os.environ", {"VIRTUAL_ENV": r"D:\project\.venv"}), patch.object(
+            sys, "prefix", r"D:\other"
         ):
-            self.assertEqual(launcher.get_conda_environment_name(), "Auto_test")
+            self.assertEqual(launcher.environment_name(), ".venv")
 
-    def test_environment_check_rejects_non_project_environment(self):
-        with patch.dict("os.environ", {"CONDA_DEFAULT_ENV": "base"}, clear=True), redirect_stdout(io.StringIO()):
+    def test_environment_check_rejects_base_interpreter(self):
+        with (
+            patch.object(launcher, "python_version_supported", return_value=(True, "3.11.16")),
+            patch.object(launcher, "validate_python_interpreter", return_value=(True, "ok")),
+            patch.object(sys, "prefix", r"C:\Python311"),
+            patch.object(sys, "base_prefix", r"C:\Python311"),
+            redirect_stdout(io.StringIO()),
+        ):
             self.assertFalse(launcher.check_environment(silent=True))
 
-    def test_environment_check_accepts_auto_test_environment(self):
-        with patch.dict("os.environ", {"CONDA_DEFAULT_ENV": "Auto_test"}, clear=True), redirect_stdout(io.StringIO()):
+    def test_environment_check_accepts_project_uv_environment(self):
+        with (
+            patch.object(launcher, "python_version_supported", return_value=(True, "3.11.16")),
+            patch.object(launcher, "validate_python_interpreter", return_value=(True, "ok")),
+            patch.object(sys, "prefix", r"D:\project\.venv"),
+            patch.object(sys, "base_prefix", r"C:\Users\dell\AppData\Roaming\uv\python\cpython-3.11"),
+            redirect_stdout(io.StringIO()),
+        ):
             self.assertTrue(launcher.check_environment(silent=True))
 
     def test_validate_config_does_not_initialize_logging(self):

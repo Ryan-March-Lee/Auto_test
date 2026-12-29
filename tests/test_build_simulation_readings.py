@@ -11,7 +11,7 @@ r"""工具契约：``tools/build_simulation_readings.py``。
 验证方式：
 
 ```powershell
-& "D:\Anaconda\envs\Auto_test\python.exe" -m unittest tests.test_build_simulation_readings -v
+& ".venv\Scripts\python.exe" -m unittest tests.test_build_simulation_readings -v
 ```
 """
 

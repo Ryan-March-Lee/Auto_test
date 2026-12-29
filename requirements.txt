@@ -1,8 +1,8 @@
 # PA 自动测试系统 - 主系统直接依赖（精确版本）
 #
-# 环境要求：Conda 环境 Auto_test，Python 3.11.x（解释器由 .env 的 AUTO_TEST_PYTHON 指定）
+# 环境要求：uv 虚拟环境（默认 .venv），Python 3.11.x（解释器由 .env 的 AUTO_TEST_PYTHON 指定）
 # 新环境请按**锁定清单**安装，不要单独安装本文件的行：
-#     & $env:AUTO_TEST_PYTHON -m pip install -r requirements.lock.txt
+#     uv pip install -r requirements.lock.txt --python $env:AUTO_TEST_PYTHON
 # 本文件只声明主系统直接依赖；传递依赖的固定版本见 requirements.lock.txt。
 PySide6==6.11.2
 matplotlib==3.11.2

@@ -16,7 +16,7 @@
 验证方式：
 
 ```powershell
-& "D:\Anaconda\envs\Auto_test\python.exe" -m unittest tests.test_amplifier_inputs -v
+& ".venv\Scripts\python.exe" -m unittest tests.test_amplifier_inputs -v
 ```
 """
 

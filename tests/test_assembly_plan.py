@@ -20,7 +20,7 @@
 验证方式：
 
 ```powershell
-& "D:\Anaconda\envs\Auto_test\python.exe" -m unittest tests.test_assembly_plan -v
+& ".venv\Scripts\python.exe" -m unittest tests.test_assembly_plan -v
 ```
 """
 

@@ -506,7 +506,7 @@ voltages / currents / dc_power / efficiency
 正式结果文档一致。批量校验：
 
 ```powershell
-& "D:\Anaconda\envs\Auto_test\python.exe" -c "import json; from application.dto.measurement_results import measurement_result_from_document; [measurement_result_from_document(json.load(open(p, encoding='utf-8'))) for p in [r'mock_data/cable_loss/20261117T060245Z_9b2e7d10.json', r'mock_data/driver_mapping/20261117T060600Z_5c1d9e42.json', r'mock_data/amplifier/20261117T070237Z_7b3d9f21.json']]"
+& ".venv\Scripts\python.exe" -c "import json; from application.dto.measurement_results import measurement_result_from_document; [measurement_result_from_document(json.load(open(p, encoding='utf-8'))) for p in [r'mock_data/cable_loss/20261117T060245Z_9b2e7d10.json', r'mock_data/driver_mapping/20261117T060600Z_5c1d9e42.json', r'mock_data/amplifier/20261117T070237Z_7b3d9f21.json']]"
 ```
 
 界面中的使用方式：

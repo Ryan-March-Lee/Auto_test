@@ -13,7 +13,7 @@ r"""步骤 5 测试：按物理路由校验上电计划与漏极，不再校验�
 验证方式：
 
 ```powershell
-& "D:\Anaconda\envs\Auto_test\python.exe" -m unittest tests.test_power_plan_rules -v
+& ".venv\Scripts\python.exe" -m unittest tests.test_power_plan_rules -v
 ```
 """
 

@@ -8,7 +8,7 @@ r"""契约：``application/dto/simulation_readings.py``。
 验证方式：
 
 ```powershell
-& "D:\Anaconda\envs\Auto_test\python.exe" -m unittest tests.test_simulation_readings -v
+& ".venv\Scripts\python.exe" -m unittest tests.test_simulation_readings -v
 ```
 """
 

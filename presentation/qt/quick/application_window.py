@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import QCoreApplication, QUrl
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
@@ -19,6 +19,23 @@ class ApplicationWindowEngine(QQmlApplicationEngine):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._destroyed = False
+        self._exclude_application_directory_import_path()
+
+    def _exclude_application_directory_import_path(self) -> None:
+        """移除 Qt 默认加入的 applicationDirPath，避免从解释器目录解析 QML。
+
+        Windows 上 uv/venv 通过启动器运行基础解释器，applicationDirPath 会指向
+        共享的基础 Python 安装目录而不是项目虚拟环境；该目录不属于发布边界。
+        """
+        application_directory = Path(QCoreApplication.applicationDirPath()).resolve()
+        import_paths = list(self.importPathList())
+        filtered = [
+            entry
+            for entry in import_paths
+            if entry.startswith("qrc:") or Path(entry).resolve() != application_directory
+        ]
+        if filtered != import_paths:
+            self.setImportPathList(filtered)
 
     @property
     def is_destroyed(self):

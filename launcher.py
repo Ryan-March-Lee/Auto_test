@@ -15,6 +15,8 @@ from infrastructure.config.validation import validate_config_file
 from infrastructure.logging.app_logging import setup_logging
 from infrastructure.runtime import (
     DEPENDENCY_LOCK_FILE,
+    dependency_install_command,
+    environment_name,
     interpreter_command,
     python_version_requirement,
     python_version_supported,
@@ -42,7 +44,6 @@ EXIT_RUN_NOT_RESUMABLE = 8
 EXIT_RUN_INTEGRITY_ERROR = 9
 EXIT_RUN_INVALID = 10
 EXIT_INTERRUPTED = 130
-EXPECTED_CONDA_ENV = "Auto_test"
 
 
 def inspect_run(run_id: str, *, resume: bool = False, verify: bool = False, runs_root=None) -> int:
@@ -416,14 +417,10 @@ def check_environment(silent: bool = False) -> bool:
             print(f"   {python_detail}")
         return False
     if not silent:
-        print(f"   Conda 环境: {get_conda_environment_name()}")
-    environment_name = get_conda_environment_name()
-    if environment_name.lower() != EXPECTED_CONDA_ENV.lower():
+        print(f"   运行环境: {environment_name()}")
+    if not is_isolated_environment():
         if not silent:
-            print(
-                f"   环境错误: 本项目必须使用 {EXPECTED_CONDA_ENV}，"
-                f"当前为 {environment_name}。"
-            )
+            print("   环境错误: 必须使用项目的独立虚拟环境（uv 创建的 .venv），不能使用 base/系统解释器。")
         return False
     interpreter_ok, interpreter_detail = validate_python_interpreter()
     if not interpreter_ok:
@@ -435,13 +432,12 @@ def check_environment(silent: bool = False) -> bool:
     return True
 
 
-def get_conda_environment_name() -> str:
-    """获取当前 Conda 环境名，兼容直接调用环境解释器的场景。"""
-    configured_name = os.environ.get("CONDA_DEFAULT_ENV")
-    if configured_name:
-        return configured_name
-    prefix_name = Path(sys.prefix).name
-    return prefix_name or "base"
+def is_isolated_environment() -> bool:
+    """当前解释器是否位于独立虚拟环境，而不是 base/系统 Python。"""
+    try:
+        return Path(sys.prefix).resolve() != Path(sys.base_prefix).resolve()
+    except OSError:
+        return False
 
 
 def locked_dependency_drift(lock_file=None, installed=None) -> LockDrift:
@@ -603,11 +599,11 @@ def show_installation_guide(packages: Dict[str, Dict[str, object]]) -> None:
     print("缺少必需依赖: " + ", ".join(missing_required))
     commands = verification_commands()
     print(f"安装命令（{DEPENDENCY_LOCK_FILE} 已固定版本）:")
-    print(f"    {interpreter_command('-m', 'pip', 'install', '-r', DEPENDENCY_LOCK_FILE)}")
+    print(f"    {dependency_install_command()}")
     print("安装后核对锁定清单与解释器:")
     print(f"    {commands['dependency_lock']}")
     print(f"    {commands['launcher_check']}")
-    print("推荐环境: conda activate Auto_test")
+    print("推荐环境: uv 虚拟环境（默认 .venv，解释器取自 .env 的 AUTO_TEST_PYTHON）")
 
 
 def show_help() -> None:

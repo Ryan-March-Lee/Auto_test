@@ -69,7 +69,7 @@ class TestRunnerPlanTests(unittest.TestCase):
                 self.assertIn("tools/compile_check.py", plan[0].arguments)
                 self.assertIn("tools/export_dependency_lock.py", plan[1].arguments)
 
-    def test_compile_source_discovery_prunes_only_repository_output_roots(self):
+    def test_compile_source_discovery_prunes_repository_output_and_environment_roots(self):
         from tools.compile_check import python_sources
 
         with tempfile.TemporaryDirectory() as directory:
@@ -78,7 +78,14 @@ class TestRunnerPlanTests(unittest.TestCase):
             included.parent.mkdir(parents=True)
             included.write_text('x = 1', encoding='utf-8')
             excluded = []
-            for relative in ('artifacts/probe.py', 'test_results/probe.py', 'runs/probe.py', '.git/probe.py'):
+            for relative in (
+                'artifacts/probe.py',
+                'test_results/probe.py',
+                'runs/probe.py',
+                '.git/probe.py',
+                '.venv/Lib/site-packages/probe.py',
+                'venv/Lib/site-packages/probe.py',
+            ):
                 path = root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text('x = 1', encoding='utf-8')

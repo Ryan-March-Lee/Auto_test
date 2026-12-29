@@ -23,7 +23,7 @@ r"""步骤 1 测试：目标 DUT 输入功率网格的纯计算契约。
 验证方式：
 
 ```powershell
-& "D:\Anaconda\envs\Auto_test\python.exe" -m unittest tests.test_target_input_power_grid -v
+& ".venv\Scripts\python.exe" -m unittest tests.test_target_input_power_grid -v
 ```
 """
 

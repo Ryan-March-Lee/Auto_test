@@ -477,6 +477,18 @@ class UnifiedCommandTests(unittest.TestCase):
             command = interpreter_command("-m", "unittest")
         self.assertTrue(command.startswith('"C:\\Program Files\\Python311\\python.exe" '))
 
+    def test_dependency_install_command_uses_uv_and_configured_interpreter(self):
+        from infrastructure.runtime import dependency_install_command
+
+        with patch(
+            "infrastructure.runtime.runtime_contract.interpreter_path",
+            return_value=Path(r"C:\Program Files\Auto_test\.venv\Scripts\python.exe"),
+        ):
+            command = dependency_install_command()
+        self.assertTrue(command.startswith("uv pip install --python "))
+        self.assertIn('"C:\\Program Files\\Auto_test\\.venv\\Scripts\\python.exe"', command)
+        self.assertIn("-r requirements.lock.txt", command)
+
     def test_launcher_help_uses_the_shared_commands(self):
         import io
         from contextlib import redirect_stdout
@@ -516,8 +528,10 @@ class RuntimeContractDocumentationTests(unittest.TestCase):
         # 先确定并写入 AUTO_TEST_PYTHON，再用同一个解释器安装锁文件。
         self.assertLess(
             document.index("AUTO_TEST_PYTHON"),
-            document.index("pip install -r requirements.lock.txt"),
+            document.index("uv pip install -r requirements.lock.txt"),
         )
+        self.assertIn("uv venv --python 3.11 .venv", document)
+        self.assertNotIn("conda create", document)
         self.assertIn("--validate-config", document)
 
 

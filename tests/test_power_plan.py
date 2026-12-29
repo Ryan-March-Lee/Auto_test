@@ -12,7 +12,7 @@ r"""步骤 4 测试：有序通道计划与可选漏极路由的值对象。
 验证方式：
 
 ```powershell
-& "D:\Anaconda\envs\Auto_test\python.exe" -m unittest tests.test_power_plan -v
+& ".venv\Scripts\python.exe" -m unittest tests.test_power_plan -v
 ```
 """
 

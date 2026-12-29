@@ -24,10 +24,10 @@ r"""从 Mock 场景与打包正式结果反算原始读数，生成 ``mock_data/
 
 ```powershell
 # 重建三份读数包
-& "D:\Anaconda\envs\Auto_test\python.exe" tools/build_simulation_readings.py
+& ".venv\Scripts\python.exe" tools/build_simulation_readings.py
 
 # 只校验仓库文件是否仍可由数据重建
-& "D:\Anaconda\envs\Auto_test\python.exe" tools/build_simulation_readings.py --check
+& ".venv\Scripts\python.exe" tools/build_simulation_readings.py --check
 ```
 
 参数 ``--stage`` 可以只处理一个阶段（可重复）。退出码：0 表示一致/写入成功，1 表示

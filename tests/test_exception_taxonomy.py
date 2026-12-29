@@ -10,7 +10,7 @@ r"""门禁：异常分类的语义、归类与核心路径的异常收窄。
 验证方式：
 
 ```powershell
-& "D:\Anaconda\envs\Auto_test\python.exe" -m unittest tests.test_exception_taxonomy -v
+& ".venv\Scripts\python.exe" -m unittest tests.test_exception_taxonomy -v
 ```
 """
 

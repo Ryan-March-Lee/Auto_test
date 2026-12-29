@@ -6,9 +6,16 @@ from pathlib import Path
 
 
 def python_sources(root: Path):
-    """Prune local output trees before walking; keep similarly named nested source packages."""
+    """Prune local output and environment trees before walking; keep nested source packages."""
     root = Path(root).resolve()
-    excluded = {root / "artifacts", root / "test_results", root / "runs", root / ".git"}
+    excluded = {
+        root / "artifacts",
+        root / "test_results",
+        root / "runs",
+        root / ".git",
+        root / ".venv",
+        root / "venv",
+    }
     for directory, names, files in os.walk(root):
         current = Path(directory)
         names[:] = [

@@ -11,7 +11,7 @@
 验证方式：
 
 ```powershell
-& "D:\\Anaconda\\envs\\Auto_test\\python.exe" -m unittest tests.test_driver_mapping_result_contract -v
+& ".venv\\Scripts\\python.exe" -m unittest tests.test_driver_mapping_result_contract -v
 ```
 """
 

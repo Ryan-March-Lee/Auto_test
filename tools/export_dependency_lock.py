@@ -41,19 +41,19 @@ EXIT_OK = 0
 EXIT_DRIFT = 1
 
 LOCK_HEADER = """\
-# PA 自动测试系统 - 主系统完整依赖锁定（Python 3.11 / Conda 环境 Auto_test）
+# PA 自动测试系统 - 主系统完整依赖锁定（Python 3.11 / uv 虚拟环境）
 #
 # 本文件是新环境复现项目依赖的唯一依据，由已验证环境导出：
 #     & $env:AUTO_TEST_PYTHON tools/export_dependency_lock.py
-# 安装：
-#     & $env:AUTO_TEST_PYTHON -m pip install -r requirements.lock.txt
+# 安装（解释器取自项目根目录 .env 的 AUTO_TEST_PYTHON）：
+#     uv pip install -r requirements.lock.txt --python $env:AUTO_TEST_PYTHON
 #
 # 约定：
 # - 每个条目必须是 == 精确版本；传递依赖也固定在这里。
 # - requirements.txt 中的直接依赖版本必须与本文件一致。
 # - 打包工具（pip / setuptools / wheel）由安装环境自带，不属于应用依赖，不锁定。
 #
-# 手工编辑无效：请改依赖后在 Auto_test 环境重新运行本脚本生成。
+# 手工编辑无效：请改依赖后在项目 uv 虚拟环境重新运行本脚本生成。
 """
 
 

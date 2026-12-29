@@ -93,6 +93,23 @@ def interpreter_command(*arguments: str) -> str:
     return " ".join((executable, *arguments))
 
 
+def environment_name() -> str:
+    """返回当前项目环境名称，兼容 uv 虚拟环境与 Conda 激活环境。"""
+    for variable in ("VIRTUAL_ENV", "CONDA_DEFAULT_ENV"):
+        value = os.environ.get(variable)
+        if value:
+            return Path(value).name if variable == "VIRTUAL_ENV" else value
+    return Path(sys.prefix).name or "base"
+
+
+def dependency_install_command() -> str:
+    """返回按锁定清单安装依赖的 uv 命令，解释器仍取自项目 ``.env``。"""
+    executable = str(interpreter_path())
+    if " " in executable:
+        executable = f'"{executable}"'
+    return f"uv pip install --python {executable} -r {DEPENDENCY_LOCK_FILE}"
+
+
 def verification_commands() -> dict[str, str]:
     """测试、编译、启动检查、静态门禁和配置校验的官方命令集合。
 
@@ -135,6 +152,6 @@ def current_runtime() -> dict[str, Any]:
         "interpreter_check": detail,
         "python_version": platform.python_version(),
         "python_requirement": python_version_requirement(),
-        "conda_environment": os.environ.get("CONDA_DEFAULT_ENV") or Path(sys.prefix).name,
+        "environment_name": environment_name(),
         "run_id": runtime_id(),
     }

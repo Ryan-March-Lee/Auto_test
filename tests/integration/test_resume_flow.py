@@ -5084,7 +5084,7 @@ class S51N5CoverageAndGateTests(unittest.TestCase):
         self.assertEqual(len(single_steps), 1)
         self.assertEqual(tuple(single_steps[0].arguments), ("-m", "unittest", self_flow, "-v"))
 
-        # 条件白名单三文件未修改（与 HEAD 内容一致，换行归一化避免 autocrlf 差异），且未减少测试方法数、未放宽门禁基线
+        # 七个文件按换行归一化后与经审查候选提交 HEAD 做全文比较；候选提交前此门禁预期失败。
         def git_show(rel: str) -> str:
             return subprocess.run(["git", "show", f"HEAD:{rel}"], cwd=str(ROOT), capture_output=True, check=True).stdout.decode("utf-8").replace("\r\n", "\n")
 

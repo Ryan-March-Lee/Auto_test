@@ -45,6 +45,7 @@ $originalEnvBytes = $null
 $envExisted = $false
 $writtenEnvBytes = $null
 $envWasCommitted = $false
+$envBackupPaths = New-Object 'System.Collections.Generic.List[string]'
 $backupPath = $null
 $createdVenv = $false
 $environmentReady = $false
@@ -52,6 +53,12 @@ $environmentReady = $false
 function Quote-ProcessArgument([string]$Value) {
     if ($Value.Contains('"')) {
         throw 'A process argument unexpectedly contains a quote character.'
+    }
+    $trailingSlash = [regex]::Match($Value, '\\+$')
+    if ($trailingSlash.Success) {
+        $prefix = $Value.Substring(0, $Value.Length - $trailingSlash.Length)
+        $escapedSlashes = [string]::new([char]92, $trailingSlash.Length * 2)
+        return '"' + $prefix + $escapedSlashes + '"'
     }
     return '"' + $Value + '"'
 }
@@ -183,6 +190,28 @@ function Read-EnvBytes {
     return ,([byte[]]@())
 }
 
+function New-EnvOriginalBackup([byte[]]$Bytes) {
+    $path = Join-Path $root ('.env.prepare-' + [Guid]::NewGuid().ToString('N') + '.original')
+    [System.IO.File]::WriteAllBytes($path, $Bytes)
+    [void]$envBackupPaths.Add($path)
+    return $path
+}
+
+function Release-EnvOriginalBackups {
+    foreach ($path in @($envBackupPaths)) {
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            [System.IO.File]::Delete($path)
+        }
+    }
+    $envBackupPaths.Clear()
+}
+
+function Get-EnvBackupReport {
+    $paths = @($envBackupPaths | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+    if ($paths.Count -eq 0) { return 'No durable .env original-byte backup remains.' }
+    return 'Original .env bytes are preserved at: ' + ($paths -join '; ')
+}
+
 function Get-FirstConfiguredPython([string]$Text) {
     foreach ($line in ($Text -split "`r`n|`n|`r")) {
         $trimmed = $line.Trim()
@@ -304,6 +333,9 @@ function Test-BytesEqual([byte[]]$Left, [byte[]]$Right) {
 
 function Write-EnvAtomically([bool]$ExpectedExists, [byte[]]$ExpectedBytes, [byte[]]$NewBytes) {
     Assert-EnvironmentSnapshot $ExpectedExists $ExpectedBytes 'atomic write precheck'
+    if ($ExpectedExists) {
+        [void](New-EnvOriginalBackup $ExpectedBytes)
+    }
     $temporary = Join-Path $root ('.env.prepare-' + [Guid]::NewGuid().ToString('N') + '.tmp')
     $replaceBackup = Join-Path $root ('.env.prepare-' + [Guid]::NewGuid().ToString('N') + '.bak')
     $preserveReplaceBackup = $false
@@ -348,13 +380,8 @@ function Write-EnvAtomically([bool]$ExpectedExists, [byte[]]$ExpectedBytes, [byt
         }
         Assert-EnvironmentSnapshot $true $NewBytes 'post-write verification'
     } catch {
-        if (Test-Path -LiteralPath $replaceBackup) {
-            $backupBytes = [System.IO.File]::ReadAllBytes($replaceBackup)
-            if (-not $ExpectedExists -or -not (Test-BytesEqual $backupBytes $ExpectedBytes)) {
-                $preserveReplaceBackup = $true
-            }
-        }
-        throw
+        if (Test-Path -LiteralPath $replaceBackup) { $preserveReplaceBackup = $true }
+        throw "$($_.Exception.Message) $(Get-EnvBackupReport)"
     } finally {
         try {
             if (Test-Path -LiteralPath $temporary) { [System.IO.File]::Delete($temporary) }
@@ -634,6 +661,8 @@ try {
     $pythonPath = [System.IO.Path]::GetFullPath($configuredAfterWrite)
     Invoke-ProjectCheck (Join-Path $root 'tools\export_dependency_lock.py') @('--check')
     Invoke-ProjectCheck (Join-Path $root 'launcher.py') @('--check')
+    Assert-EnvironmentSnapshot $true $writtenEnvBytes 'post-project-check verification'
+    Release-EnvOriginalBackups
     Write-Host "Environment prepared successfully: $pythonPath"
     if ($backupPath) { Write-Host "Previous environment backup retained at: $backupPath" }
 } catch {
@@ -643,17 +672,26 @@ try {
         try {
             $current = Read-EnvBytes
             if (-not (Test-BytesEqual $current $writtenEnvBytes)) {
-                throw ".env changed after this script wrote it; current data is preserved at $envPath and original bytes were not restored."
+                throw ".env changed after this script wrote it; current data is preserved at $envPath and original bytes were not restored. $(Get-EnvBackupReport)"
             }
             if ($envExisted) {
                 Write-EnvAtomically $true $writtenEnvBytes $originalEnvBytes
             } else {
                 Remove-EnvIfMatches $writtenEnvBytes
             }
+            if ($envExisted) {
+                Assert-EnvironmentSnapshot $true $originalEnvBytes 'post-recovery verification'
+            } else {
+                Assert-EnvironmentSnapshot $false ([byte[]]@()) 'post-recovery verification'
+            }
             Write-Host 'Original .env bytes restored.'
+            Release-EnvOriginalBackups
         } catch {
             $recoveryProblems.Add($_.Exception.Message)
         }
+    }
+    if ($envBackupPaths.Count -gt 0) {
+        $recoveryProblems.Add((Get-EnvBackupReport))
     }
     if ($createdVenv -and (Test-Path -LiteralPath $venvPath)) {
         try {

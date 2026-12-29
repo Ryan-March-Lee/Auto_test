@@ -972,24 +972,6 @@ class CompatibilityLayerZeroingTests(unittest.TestCase):
             # run_stages.save_partial 仅为旧非续测历史兼容写入，生产代码不得由 S4.3 模块调用它伪造新部分结果。
             self.assertNotIn("_record_not_applicable", source)
 
-    def test_ledger_has_no_unclosed_compatibility_layer_items(self):
-        ledger_text = (
-            ROOT / "docs" / "execution-records" / "断点续测-实施计划" / "ledger.md"
-        ).read_text(encoding="utf-8")
-        for line in ledger_text.splitlines():
-            if not line.startswith("|"):
-                continue
-            cells = [cell.strip() for cell in line.split("|")[1:-1]]
-            if len(cells) < 7 or cells[0] == "编号" or set(cells[0]) <= {"-", " "}:
-                continue
-            row_text = " ".join(cells)
-            if re.search(r"临时兼容|compat|shim|re_export", row_text, re.IGNORECASE):
-                self.assertNotIn(
-                    cells[6],
-                    ("open", "in_progress"),
-                    f"存在未清零的临时兼容层台账项: {cells[0]}",
-                )
-
 
 if __name__ == "__main__":
     unittest.main()

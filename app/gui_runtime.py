@@ -1832,9 +1832,18 @@ def create_resume_safety_gate(
 
         def _run(context: ResumeStartupContext) -> Any:
             port = context.instrument
-            facade = _ResumeStartupPortFacade(port, context.mark_measurement_started)
-            run_sleep = _ResumeStartupSleep(sleep_fn, facade)
             token = CancellationToken()
+            facade = _ResumeStartupPortFacade(
+                port,
+                context.mark_measurement_started,
+                check_before_rf=token.raise_if_cancelled,
+                deduplicate_driver_mapping_startup=context.stage == "driver_mapping",
+            )
+            if context.power_ready_handoff is not None:
+                # 测量用例消费的是同一端口的启动门面；交接身份随绑定对象一次性转移，
+                # 不允许后续换端口或绕过阶段/计划校验。
+                context.power_ready_handoff.session_identity = facade
+            run_sleep = _ResumeStartupSleep(sleep_fn)
             recorder = _ResumeStageRecorderAdapter(
                 _stage_recorder(prepared, resolved_paths), run_repository, context.run_id
             )
@@ -1875,6 +1884,7 @@ def create_resume_safety_gate(
                     "owns_measurement_port": any(port is item for item in owned_port_refs),
                     "close_rf_on_cleanup": True,
                     "power_cleanup_required": True,
+                    "power_ready_handoff": context.power_ready_handoff,
                 },
             )
             context.calibration_inputs = (loss_data, driver_mapping_input)
@@ -2267,20 +2277,10 @@ class _ProductionResumeSafetyGate(ResumeSafetyGate):
 
 
 class _ResumeStartupPortFacade:
-    """续测默认装配门面：去重门已完成的开机 setup/power-on 及其紧接的稳定等待。
+    """续测装配门面：映射阶段去重门内启动，并标记首次真实扫描动作。"""
 
-    仅在进入扫描/RF 动作之前吞掉服务 `_run_resumable` 开头的重复上电段；一旦进入
-    扫描循环（``set_power``/``set_frequency``/``rf_output_on``/采样等），后续任何调用
-    （含恢复流程的电源动作）原样透传。``power_off_*`` 与 ``rf_output_off`` 永不吞掉。
-    """
-
-    _POWER_DEDUP_METHODS = frozenset(
-        {
-            "setup_driver_amplifier_power",
-            "power_on_driver",
-            "setup_dut_power",
-            "power_on_sequence",
-        }
+    _DRIVER_MAPPING_STARTUP_METHODS = frozenset(
+        {"setup_driver_amplifier_power", "power_on_driver"}
     )
     _LEAVES_STARTUP_METHODS = frozenset(
         {
@@ -2299,65 +2299,69 @@ class _ResumeStartupPortFacade:
         }
     )
 
-    def __init__(self, target: Any, on_scan_start: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        target: Any,
+        on_scan_start: Callable[[], None],
+        *,
+        check_before_rf: Callable[[], None] | None = None,
+        deduplicate_driver_mapping_startup: bool = False,
+    ) -> None:
         self._target = target
         self._on_scan_start = on_scan_start
-        self._startup_open = True
-        self._startup_wait_pending = False
+        self._check_before_rf = check_before_rf
+        self._driver_mapping_startup_open = deduplicate_driver_mapping_startup
+        self._driver_mapping_startup_pending = set(
+            self._DRIVER_MAPPING_STARTUP_METHODS
+            if deduplicate_driver_mapping_startup
+            else ()
+        )
 
     def __getattr__(self, name: str) -> Any:
         target = object.__getattribute__(self, "_target")
-        if name in self._POWER_DEDUP_METHODS:
-            def _dedup_power(*args: Any, **kwargs: Any) -> Any:
-                if object.__getattribute__(self, "_startup_open"):
-                    if name == "power_on_sequence":
-                        object.__setattr__(self, "_startup_wait_pending", True)
-                    return None
-                return getattr(target, name)(*args, **kwargs)
-
-            return _dedup_power
-
         attr = getattr(target, name)
         if not callable(attr):
             return attr
         on_scan_start = object.__getattribute__(self, "_on_scan_start")
+        check_before_rf = object.__getattribute__(self, "_check_before_rf")
+        deduplicate_startup = name in self._DRIVER_MAPPING_STARTUP_METHODS
+        leaves_startup = name in self._LEAVES_STARTUP_METHODS
 
         def _forward(*args: Any, **kwargs: Any) -> Any:
-            if name in self._LEAVES_STARTUP_METHODS:
-                object.__setattr__(self, "_startup_open", False)
-                object.__setattr__(self, "_startup_wait_pending", False)
+            if deduplicate_startup:
+                pending = object.__getattribute__(self, "_driver_mapping_startup_pending")
+                if (
+                    object.__getattribute__(self, "_driver_mapping_startup_open")
+                    and name in pending
+                ):
+                    pending.remove(name)
+                    if not pending:
+                        object.__setattr__(self, "_driver_mapping_startup_open", False)
+                    return None
+            if leaves_startup:
+                object.__setattr__(self, "_driver_mapping_startup_open", False)
             if name in ("set_frequency", "rf_output_on", "measure_power_with_average"):
                 on_scan_start()
+            if name == "rf_output_on" and check_before_rf is not None:
+                check_before_rf()
             return attr(*args, **kwargs)
 
         return _forward
 
-    def consume_startup_wait(self) -> bool:
-        if self._startup_open and self._startup_wait_pending:
-            self._startup_wait_pending = False
-            return True
-        return False
-
 
 class _ResumeStartupSleep:
-    """与 `_ResumeStartupPortFacade` 配对的续测等待器：跳过服务重复的首次上电稳定等待。"""
+    """续测稳定等待器：保留真实等待及取消令牌响应。"""
 
-    def __init__(self, base: Callable[[float], None] | None, facade: _ResumeStartupPortFacade) -> None:
+    def __init__(self, base: Callable[[float], None] | None) -> None:
         self._base = base
-        self._facade = facade
 
     def __call__(self, seconds: float) -> None:
-        if self._facade.consume_startup_wait():
-            return
         if self._base is not None:
             self._base(seconds)
         else:
             time.sleep(seconds)
 
     def wait_cancellable(self, seconds: float, token: CancellationToken) -> None:
-        if self._facade.consume_startup_wait():
-            token.raise_if_cancelled()
-            return
         if self._base is not None and callable(getattr(self._base, "wait_cancellable", None)):
             self._base.wait_cancellable(seconds, token)
             return

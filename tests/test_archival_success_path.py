@@ -61,7 +61,7 @@ from infrastructure.persistence.run_repository import RunRepository
 from infrastructure.persistence.stage_result_repository import FileStageResultRepository
 from application.configuration_authoring import author_official_configuration
 from tests.contract_doubles import MappingInputReader, amplifier_inputs
-from tests.fakes import safety_cleanup_for
+from tests.fakes import MainAmplifierPowerTestDouble, safety_cleanup_for
 
 
 RUN_ID = "20261022T153000Z_a1b2c3d4"
@@ -84,7 +84,7 @@ def _fake_report_plots(result, output_dir):
     return {"p_in_vs_p_out": path}, ()
 
 
-class _Instrument:
+class _Instrument(MainAmplifierPowerTestDouble):
     """同时满足线损、驱动映射和主功放服务的最小仪器替身。"""
 
     def __init__(self):

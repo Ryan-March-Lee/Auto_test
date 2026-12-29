@@ -33,6 +33,7 @@ from domain.configuration.mapping import RunResourceMapping
 from domain.configuration.plan import TestPlan
 from domain.run.models import STAGE_AMPLIFIER, STAGE_CABLE_LOSS, STAGE_DRIVER_MAPPING
 from tests.contract_doubles import MappingInputReader, RecordingStageRecorder, amplifier_inputs
+from tests.fakes import MainAmplifierPowerTestDouble
 from tests.fakes import safety_cleanup_for
 
 
@@ -56,7 +57,7 @@ def _configuration(delay=_UNSET):
     )
 
 
-class _Instrument:
+class _Instrument(MainAmplifierPowerTestDouble):
     def __init__(self, stage):
         self.stage = stage
         self.events = []

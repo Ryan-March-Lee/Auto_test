@@ -18,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from tests.fakes import MainAmplifierPowerTestDouble
 from application.dto.prepared_run import PreparedRun
 from app.run_context import load_prepared_run
 from app.gui_runtime import (
@@ -179,7 +180,7 @@ class _MappingService:
         pass
 
 
-class _AmplifierSweepInstrument:
+class _AmplifierSweepInstrument(MainAmplifierPowerTestDouble):
     """测量链路假仪器：记录下发功率，按源功率返回固定增益读数。
 
     既可驱动主功放扫描，也可驱动映射服务；映射用例通过不同的 ``gain_db`` 表示

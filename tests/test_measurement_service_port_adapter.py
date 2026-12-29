@@ -134,12 +134,12 @@ class MeasurementServicePortAdapterTests(unittest.TestCase):
 
         self.assertEqual(
             adapter.emergency_channels,
-            ((0, "B"), (0, "A"), (0, "D"), (0, "C")),
+            ((0, "A"), (0, "B"), (0, "C"), (0, "D")),
         )
         self.assertEqual(adapter.emergency_power_off_all(), [])
         self.assertEqual(
             [item[2] for item in recorder.commands if item[:2] == ("power_supply", "output_off")],
-            ["B", "A", "D", "C"],
+            ["D", "C", "B", "A"],
         )
 
     def test_emergency_power_off_returns_failures_and_records_only_confirmed_off(self):
@@ -152,7 +152,7 @@ class MeasurementServicePortAdapterTests(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertEqual(
             adapter._last_emergency_power_off_succeeded,
-            [(0, "A"), (0, "D"), (0, "C")],
+            [(0, "C"), (0, "B"), (0, "A")],
         )
 
     def test_emergency_log_names_the_short_label_and_keeps_the_routing_token(self):

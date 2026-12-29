@@ -60,6 +60,7 @@ from domain.resume.models import (
 )
 from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
 from tests.contract_doubles import amplifier_inputs
+from tests.fakes import MainAmplifierPowerTestDouble
 
 
 RUN_ID = "20261225T010203Z_abcd1234"
@@ -93,7 +94,7 @@ class _RecordingSink:
             return list(self.events)
 
 
-class _FakeInstrument:
+class _FakeInstrument(MainAmplifierPowerTestDouble):
     """Offline simulated instrument and safety cleanup port."""
 
     def __init__(self) -> None:

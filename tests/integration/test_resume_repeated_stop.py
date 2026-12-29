@@ -61,7 +61,7 @@ from infrastructure.persistence.run_repository import RunRepository
 from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
 from infrastructure.persistence.stage_result_repository import FileStageResultRepository
 from tests.contract_doubles import amplifier_inputs
-from tests.fakes import safety_cleanup_for
+from tests.fakes import MainAmplifierPowerTestDouble, safety_cleanup_for
 
 
 CREATED_AT = "2026-12-26T15:00:00Z"
@@ -171,7 +171,7 @@ class _DriverInstrument:
         return []
 
 
-class _AmplifierInstrument:
+class _AmplifierInstrument(MainAmplifierPowerTestDouble):
     signal_gen = object()
 
     def __init__(self):

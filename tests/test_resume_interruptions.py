@@ -46,6 +46,7 @@ from application.lifecycle.measurement_runtime import (
 )
 from application.ports.cancellation import CancellationToken, MeasurementCancelled
 from application.ports.measurement_session import CleanupRecord, CleanupStepStatus
+from tests.fakes import MainAmplifierPowerTestDouble
 from application.ports.resume_store import ResumeStoreError
 from application.ports.stage_result_repository import StageResultReference
 from application.resume.checkpoint import PointCommitAdapter
@@ -110,7 +111,7 @@ class _StageResultSpy:
         )
 
 
-class _Instrument:
+class _Instrument(MainAmplifierPowerTestDouble):
     """记录带时间戳动作的线损仪器替身；``cleanup`` 严格按 RF→电源→连接执行。"""
 
     signal_gen = object()

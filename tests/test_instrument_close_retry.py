@@ -26,6 +26,8 @@ class _Resource:
     def query(self, command):
         if self.events is not None:
             self.events.append((self.name, "query", command))
+        if command.startswith("OUTP?") or command == "OUTP:STAT?":
+            return "0"
         return "OK"
 
     def close(self):
@@ -152,7 +154,10 @@ class InstrumentCloseRetryTests(unittest.TestCase):
             write_count,
             "重试不得重复 RF 或电源命令",
         )
-        self.assertEqual(len(events), write_count + 4, "重试只补做失败的资源关闭")
+        self.assertEqual(
+            len(events), write_count + 6,
+            "首次关断包含两条逐路回读，重试只补做失败的资源关闭",
+        )
         self.assertIs(session.state, InstrumentState.CLEANED)
         self.assertEqual([resource.close_calls for resource in resources], [2, 1, 1])
 

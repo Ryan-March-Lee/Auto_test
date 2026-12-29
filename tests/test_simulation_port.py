@@ -672,6 +672,22 @@ class SimulationAmplifierReadingTests(unittest.TestCase):
 class SimulationPortSafetyCleanupTests(unittest.TestCase):
     """能力、安全清理与导入边界。"""
 
+    def test_unified_main_amplifier_power_uses_frozen_channel_scope(self):
+        port = _activated_port(_amplifier_readings(), MeasurementType.AMPLIFIER)
+        plan = port.main_amplifier_power_plan()
+        self.assertEqual(plan, ("SUP_CH1", "SUP_CH2"))
+        self.assertEqual(port.power_on_main_amplifier(), plan)
+        port.verify_main_amplifier_power()
+        port.power_off_main_amplifier()
+        self.assertEqual(
+            [name for name, _value in port.recorded_commands[-3:]],
+            [
+                "power_on_main_amplifier",
+                "verify_main_amplifier_power",
+                "power_off_main_amplifier",
+            ],
+        )
+
     def test_cleanup_closes_the_port_and_reports_every_step(self):
         port = _activated_port(
             _amplifier_readings(), MeasurementType.AMPLIFIER

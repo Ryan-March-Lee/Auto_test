@@ -23,6 +23,7 @@ from instrument.simulation import (
     SimulatedSignalGenerator,
     SimulatedSpectrumAnalyzer,
 )
+from tests.fakes import MainAmplifierPowerTestDouble
 
 
 class SafetyFlowTests(unittest.TestCase):
@@ -698,7 +699,7 @@ class ResumeStartupSafetyCleanupFlowTests(unittest.TestCase):
 
         events: list[str] = []
 
-        class _Port:
+        class _Port(MainAmplifierPowerTestDouble):
             signal_gen = object()
 
             def set_power(self, p):

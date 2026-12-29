@@ -30,6 +30,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from tests.fakes import MainAmplifierPowerTestDouble
 from app.gui_runtime import (
     create_resume_management_service,
     create_resume_safety_gate,
@@ -219,7 +220,7 @@ class _CableInstrument:
         return []
 
 
-class _AmplifierInstrument:
+class _AmplifierInstrument(MainAmplifierPowerTestDouble):
     signal_gen = object()
 
     def __init__(self, *, gain_db: float = 20.0, events: list[str] | None = None):
@@ -1323,7 +1324,7 @@ class EndToEndResumeWithUseCasesTests(_IntegrationBase):
 # ---------------------------------------------------------------------------
 
 
-class _DefaultFakePort:
+class _DefaultFakePort(MainAmplifierPowerTestDouble):
     """默认组合根离线端口：记录逐次调用顺序，按阶段物理模型返回读数。"""
 
     signal_gen = object()
@@ -1352,6 +1353,8 @@ class _DefaultFakePort:
         self.set_freqs: list[float] = []
         self.close_all_count = 0
         self.events: list[str] = []
+        self.main_amplifier_channels = ("PS1/CH1", "PS1/CH2")
+        self.main_amplifier_driver_enabled = True
 
     def _rec(self, text: str) -> None:
         self.events.append(text)

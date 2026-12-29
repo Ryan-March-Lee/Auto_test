@@ -290,6 +290,23 @@ class ModelMeasurementPort:
     def power_off_sequence(self) -> None:
         self.events.append("power_off_sequence")
 
+    def main_amplifier_power_plan(self) -> tuple[str, ...]:
+        return ("PS1/CH1", "PS1/CH2")
+
+    def power_on_main_amplifier(self, *, check_cancelled=None) -> tuple[str, ...]:
+        if check_cancelled is not None:
+            check_cancelled()
+        self.events.append("power_on_main_amplifier")
+        return self.main_amplifier_power_plan()
+
+    def verify_main_amplifier_power(self, *, check_cancelled=None) -> None:
+        if check_cancelled is not None:
+            check_cancelled()
+        self.events.append("verify_main_amplifier_power")
+
+    def power_off_main_amplifier(self, *, timeout_s: float = 10.0) -> None:
+        self.events.append("power_off_main_amplifier")
+
     def read_voltage(self, supply_id: Any, channel: Any) -> float:
         self.events.append("read_voltage")
         return 28.0
@@ -3253,6 +3270,7 @@ class S51ThreeStageProductionFlowTests(unittest.TestCase):
         run_id: str,
         *,
         prior_paths: Mapping[str, Path],
+        power_routes: tuple[tuple[str, ...], tuple[str, ...]] | None = None,
     ) -> str:
         from application.ports import CancellationToken, MeasurementCancelled
 
@@ -3290,21 +3308,122 @@ class S51ThreeStageProductionFlowTests(unittest.TestCase):
             kwargs["driver_mapping_path"] = prior_paths["driver_mapping"]
             factory = __import__("app.gui_runtime", fromlist=["create_amplifier_measurement"]).create_amplifier_measurement
 
-        port = ModelMeasurementPort(stage, [], on_measure=cb)
-        uc = factory(
-            prepared_run=prepared,
-            enable_resume_archive=True,
-            paths=paths,
-            measurement_port=port,
-            cancellation_token=token,
-            sleep_fn=lambda _: None,
-            **{k: v for k, v in kwargs.items() if v is not None},
-        )
-        with self.assertRaises(MeasurementCancelled, msg=f"{stage} 必须在令牌取消处中断"):
-            if stage == "cable_loss":
-                uc.measure_all_frequencies(path2_confirmed=False, confirmed_path="path1")
-            else:
-                uc.measure_all_frequencies()
+        if stage in ("amplifier", "cable_loss"):
+            from tests.test_main_amplifier_power_production import _build as build_visa_port
+            from tests.test_main_amplifier_power_production import _config as visa_config
+            from tests.test_main_amplifier_power_production import _trace as trace_visa_port
+
+            with patch.dict(
+                "tests.test_main_amplifier_power_production.ADDRESSES",
+                {
+                    supply_id: f"PS{index + 1}"
+                    for index, supply_id in enumerate(
+                        dict.fromkeys(
+                            supply_id
+                            for route_group in (power_routes or (("DP8B1519/CH1",), ("DP8B1519/CH2",)))
+                            for supply_id in (token.split("/", 1)[0] for token in route_group)
+                        )
+                    )
+                }, clear=True,
+            ), patch.dict(
+                "tests.test_main_amplifier_power_production.FULL_CODES",
+                {
+                    supply_id: f"DP8B21490{supply_id[-4:]}"
+                    for supply_id in dict.fromkeys(
+                        supply_id
+                        for route_group in (power_routes or (("DP8B1519/CH1",), ("DP8B1519/CH2",)))
+                        for supply_id in (token.split("/", 1)[0] for token in route_group)
+                    )
+                }, clear=True,
+            ):
+                dut_routes, driver_routes = power_routes or (
+                    ("DP8B1519/CH1",),
+                    ("DP8B1519/CH2",),
+                )
+                port, manager, events = build_visa_port(
+                    config=visa_config(
+                        dut=dut_routes,
+                        driver=driver_routes,
+                        drain=dut_routes[0],
+                    )
+                )
+                manager.resources["SA"].read_overrides["CALC:MARK1:X?"] = lambda: next(
+                    item[2].split(None, 1)[1]
+                    for item in reversed(events)
+                    if item[:2] == ("write", "SA") and item[2].startswith("FREQ:CENT ")
+                )
+                measure_count = 0
+                measure_power = port.measure_power_with_average
+
+                def _measure_with_interruption(*args: Any, **measure_kwargs: Any) -> float:
+                    nonlocal measure_count
+                    value = measure_power(*args, **measure_kwargs)
+                    measure_count += 1
+                    if measure_count >= stop_at:
+                        token.request_stop(reason="production VISA seed interruption")
+                    return value
+
+                port.measure_power_with_average = _measure_with_interruption
+                before = {
+                    address: {
+                        "outputs": dict(resource.outputs),
+                        "closed": resource.closed,
+                        "setpoints": dict(resource.setpoints),
+                    }
+                    for address, resource in manager.resources.items()
+                }
+                uc = factory(
+                    prepared_run=prepared,
+                    enable_resume_archive=True,
+                    paths=paths,
+                    measurement_port=port,
+                    cancellation_token=token,
+                    sleep_fn=lambda seconds: events.append(("service_wait", seconds)),
+                    **{k: v for k, v in kwargs.items() if v is not None},
+                )
+                with self.assertRaises(MeasurementCancelled, msg=f"{stage} 生产 VISA 首次测量必须真实中断"):
+                    if stage == "amplifier":
+                        uc.measure_all_frequencies()
+                    else:
+                        uc.measure_all_frequencies(path2_confirmed=False, confirmed_path="path1")
+                scenario = (
+                    "first_breakpoint_production_interruption"
+                    if stage == "amplifier"
+                    else "cable_loss_production_no_dc"
+                )
+                trace_visa_port(scenario, before, manager, events)
+                on_events = [
+                    item[1]
+                    for item in events
+                    if item[0] == "output_command" and item[2] == "ON"
+                ]
+                if stage == "amplifier":
+                    expected_on = list(dut_routes) + list(driver_routes)
+                    self.assertEqual(on_events, expected_on)
+                    for token in expected_on:
+                        self.assertEqual(on_events.count(token), 1)
+                    self.assertEqual(
+                        [item[1] for item in events if item[0] == "service_wait"].count(2.0),
+                        1,
+                    )
+                else:
+                    self.assertEqual(on_events, [], "线损生产入口不得开启直流输出")
+        else:
+            port = ModelMeasurementPort(stage, [], on_measure=cb)
+            uc = factory(
+                prepared_run=prepared,
+                enable_resume_archive=True,
+                paths=paths,
+                measurement_port=port,
+                cancellation_token=token,
+                sleep_fn=lambda _: None,
+                **{k: v for k, v in kwargs.items() if v is not None},
+            )
+            with self.assertRaises(MeasurementCancelled, msg=f"{stage} 必须在令牌取消处中断"):
+                if stage == "cable_loss":
+                    uc.measure_all_frequencies(path2_confirmed=False, confirmed_path="path1")
+                else:
+                    uc.measure_all_frequencies()
 
         sid = f"{run_id}:{stage}"
         ro = open_resume_store(run_repo, run_id, read_only=True, create_schema=False)
@@ -3434,6 +3553,22 @@ class S51ThreeStageProductionFlowTests(unittest.TestCase):
         paths = PathService(tmp)
         freqs = (1.0, 2.0, 3.0)
         cpath = _write_official_config(tmp, freqs=freqs, driver_enabled=True)
+        from application.configuration_authoring import author_official_configuration
+
+        config_document = json.loads(cpath.read_text(encoding="utf-8"))
+        config_document.pop("test_plan")
+        config_document.pop("run_mapping")
+        config_document["dut_config"]["drain_channel"]["channel"] = "CH1"
+        config_document["power_supply_assignment"]["dut_amplifier"]["power_plan"]["power_sequence"] = [
+            {"supply_id": "DP8B1519", "channel": "CH1"}
+        ]
+        config_document["power_supply_assignment"]["driver_amplifier"]["power_plan"]["power_sequence"] = [
+            {"supply_id": "DP8B1519", "channel": "CH2"}
+        ]
+        cpath.write_text(
+            json.dumps(author_official_configuration(config_document), ensure_ascii=False),
+            encoding="utf-8",
+        )
         run_repo = RunRepository(root=paths.test_results_dir / "runs", paths=paths)
         run_id = "20261228T110001Z_e2e3stg"
         from app.gui_runtime import prepare_configuration
@@ -3503,11 +3638,321 @@ class S51ThreeStageProductionFlowTests(unittest.TestCase):
         services4 = ProductionResumeServices(
             runs_root=run_repo.root, run_repository=run_repo, paths=paths,
         )
-        out_amp = _run_cable_resume_via_gate(
-            services4, sid_amp, paths=paths, run_repository=run_repo,
-            instrument_port_factory=lambda req: ModelMeasurementPort("amplifier", []),
-        )
+        from tests.test_main_amplifier_power_production import _build as build_visa_port
+        from tests.test_main_amplifier_power_production import _config as visa_config
+        from tests.test_main_amplifier_power_production import _trace as trace_visa_port
+
+        # Keep the official run's DP8B1519 identity aligned with the production VISA
+        # fixture for the entire gate callback, including the service's RF scan/cleanup.
+        with patch.dict(
+            "tests.test_main_amplifier_power_production.ADDRESSES",
+            {"DP8B1519": "PS1"}, clear=True,
+        ), patch.dict(
+            "tests.test_main_amplifier_power_production.FULL_CODES",
+            {"DP8B1519": "DP8B214901519"}, clear=True,
+        ):
+            refused_factories: list[Any] = []
+            denied_gate = services4.create_safety_gate(
+                paths=paths,
+                instrument_port_factory=lambda req: refused_factories.append(req),
+                sleep_fn=lambda _seconds: None,
+            )
+            from application.resume.safety_gate import ResumeSafetyGateError
+
+            with self.assertRaises(ResumeSafetyGateError):
+                denied_gate.explicit_continue(
+                    _safety_request(sid_amp, power_confirmed=False),
+                    path2_confirmed=True,
+                )
+            self.assertEqual(refused_factories, [], "未授权续测必须在仪器工厂之前拒绝")
+
+            from application.ports.cancellation import CancellationToken, MeasurementCancelled
+
+            emergency_token = CancellationToken()
+            emergency_ports: list[Any] = []
+            emergency_managers: list[Any] = []
+            emergency_before_snapshots: list[dict[str, Any]] = []
+            emergency_event_streams: list[list[Any]] = []
+
+            def _emergency_factory(_req: Any) -> Any:
+                current_port, current_manager, current_events = build_visa_port(
+                    config=visa_config(
+                        dut=("DP8B1519/CH1",),
+                        driver=("DP8B1519/CH2",),
+                        drain="DP8B1519/CH1",
+                    )
+                )
+                emergency_ports.append(current_port)
+                emergency_managers.append(current_manager)
+                emergency_event_streams.append(current_events)
+                emergency_before_snapshots.append({
+                    address: {
+                        "outputs": dict(resource.outputs),
+                        "closed": resource.closed,
+                        "setpoints": dict(resource.setpoints),
+                    }
+                    for address, resource in current_manager.resources.items()
+                })
+                current_manager.resources["SA"].read_overrides["CALC:MARK1:X?"] = lambda: next(
+                    item[2].split(None, 1)[1]
+                    for item in reversed(current_events)
+                    if item[:2] == ("write", "SA") and item[2].startswith("FREQ:CENT ")
+                )
+                return current_port
+
+            def _emergency_probe(stage_name: str, _info: Mapping[str, Any]) -> None:
+                if stage_name == "measurement_begin":
+                    emergency_token.request_stop(reason="emergency after ready callback began")
+                    emergency_ports[-1].power_off_main_amplifier()
+
+            emergency_gate = services4.create_safety_gate(
+                paths=paths,
+                instrument_port_factory=_emergency_factory,
+                stage_probe=_emergency_probe,
+                sleep_fn=lambda _seconds: None,
+            )
+            with patch("app.gui_runtime.CancellationToken", return_value=emergency_token):
+                with self.assertRaises(MeasurementCancelled):
+                    emergency_gate.explicit_continue(
+                        _safety_request(sid_amp), path2_confirmed=True
+                    )
+            emergency_events = emergency_event_streams[-1]
+            self.assertFalse(
+                any(item == ("rf_command", "ON") for item in emergency_events),
+                emergency_events,
+            )
+            trace_visa_port(
+                "ready_then_emergency_late_callback",
+                emergency_before_snapshots[-1], emergency_managers[-1], emergency_events,
+                unresolved=emergency_ports[-1].session.possible_power_channels,
+            )
+
+            amp_port, amp_manager, amp_events = build_visa_port(
+                config=visa_config(
+                    dut=("DP8B1519/CH1",),
+                    driver=("DP8B1519/CH2",),
+                    drain="DP8B1519/CH1",
+                )
+            )
+            spectrum_resource = amp_manager.resources["SA"]
+
+            def _marker_frequency() -> str:
+                center_writes = [
+                    item[2]
+                    for item in amp_events
+                    if item[:2] == ("write", "SA")
+                    and item[2].startswith("FREQ:CENT ")
+                ]
+                return center_writes[-1].split(None, 1)[1]
+
+            spectrum_resource.read_overrides["CALC:MARK1:X?"] = _marker_frequency
+            resume_wait_probes: list[tuple[str, float | None]] = []
+
+            def _resume_probe(name: str, info: Mapping[str, Any]) -> None:
+                if name in ("wait_stable_begin", "wait_stable"):
+                    resume_wait_probes.append((name, info.get("settle_delay_s")))
+
+            amp_before = {
+                address: {
+                    "outputs": dict(resource.outputs),
+                    "closed": resource.closed,
+                    "setpoints": dict(resource.setpoints),
+                }
+                for address, resource in amp_manager.resources.items()
+            }
+            out_amp = _run_cable_resume_via_gate(
+                services4, sid_amp, paths=paths, run_repository=run_repo,
+                instrument_port_factory=lambda _req: amp_port,
+                gate_options={"stage_probe": _resume_probe},
+            )
+            amp_on = [
+                item[1]
+                for item in amp_events
+                if item[0] == "output_command" and item[2] == "ON"
+            ]
+            self.assertEqual(amp_on, ["DP8B1519/CH1", "DP8B1519/CH2"])
+            self.assertEqual(amp_on.count("DP8B1519/CH1"), 1)
+            self.assertEqual(amp_on.count("DP8B1519/CH2"), 1)
+            self.assertEqual(
+                resume_wait_probes,
+                [("wait_stable_begin", 2.0), ("wait_stable", 2.0)],
+            )
+            first_rf_on = next(
+                index for index, item in enumerate(amp_events)
+                if item == ("rf_command", "ON")
+            )
+            last_supply_on = max(
+                index for index, item in enumerate(amp_events)
+                if item[0] == "output_command" and item[2] == "ON"
+            )
+            for channel in ("CH1", "CH2"):
+                self.assertTrue(any(
+                    item[0] == "readback" and item[2] == f"OUTP? {channel}"
+                    for item in amp_events[last_supply_on + 1:first_rf_on]
+                ), f"{channel} 输出必须在 RF ON 前确认")
+            off_order = [
+                item[1]
+                for item in amp_events
+                if item[0] == "output_command" and item[2] == "OFF"
+            ]
+            self.assertEqual(off_order[-2:], ["DP8B1519/CH2", "DP8B1519/CH1"])
+            trace_visa_port(
+                "authorized_resume_default_wiring", amp_before,
+                amp_manager, amp_events,
+            )
         self.assertTrue(out_amp.measurement_completed, out_amp)
+
+        # Repeat the same production safety-gate handoff with a frozen two-supply plan.
+        multi_root = tmp / "multi-supply-run"
+        multi_root.mkdir()
+        multi_paths = PathService(multi_root)
+        multi_run_repo = RunRepository(
+            root=multi_paths.test_results_dir / "runs", paths=multi_paths,
+        )
+        import shutil
+
+        multi_prior_paths: dict[str, Path] = {}
+        for stage, source in prior_paths.items():
+            target_dir = {
+                "cable_loss": multi_paths.cable_loss_results_dir,
+                "driver_mapping": multi_paths.driver_mapping_results_dir,
+            }[stage]
+            target_dir.mkdir(parents=True, exist_ok=True)
+            target = target_dir / source.name
+            shutil.copy2(source, target)
+            multi_prior_paths[stage] = target
+        multi_run_id = "20261228T110002Z_e2e3stg"
+        multi_config = json.loads(cpath.read_text(encoding="utf-8"))
+        second_supply = json.loads(json.dumps(multi_config["instruments"]["power_supplies"]["DP8B1519"]))
+        second_supply.update({
+            "label": "DP8B1518",
+            "device_key": "rigol technologies:dp8b214901518",
+            "full_code": "DP8B214901518",
+            "address": "sim::ps2",
+        })
+        multi_config["instruments"]["power_supplies"]["DP8B1518"] = second_supply
+        second_binding = json.loads(json.dumps(multi_config["device_bindings"]["power_supplies"]["DP8B1519"]))
+        second_binding.update({
+            "device_key": "rigol technologies:dp8b214901518",
+            "full_code": "DP8B214901518",
+            "visa_address": "sim::ps2",
+        })
+        multi_config["device_bindings"]["power_supplies"]["DP8B1518"] = second_binding
+        multi_config["power_supply_assignment"]["dut_amplifier"]["power_plan"]["power_sequence"] = [
+            {"supply_id": "DP8B1519", "channel": "CH1"},
+            {"supply_id": "DP8B1518", "channel": "CH2"},
+        ]
+        multi_config["power_supply_assignment"]["driver_amplifier"]["power_plan"]["power_sequence"] = [
+            {"supply_id": "DP8B1518", "channel": "CH1"},
+            {"supply_id": "DP8B1519", "channel": "CH2"},
+        ]
+        multi_config["dut_config"]["drain_channel"] = {
+            "supply_id": "DP8B1519", "channel": "CH1",
+        }
+        multi_cpath = multi_root / "config-multi-supply.json"
+        multi_cpath.write_text(
+            json.dumps(author_official_configuration(multi_config), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        multi_prepared = prepare_configuration(
+            str(multi_cpath), run_id=multi_run_id,
+            paths=multi_paths, run_repository=multi_run_repo,
+        )
+        multi_routes = (
+            ("DP8B1519/CH1", "DP8B1518/CH2"),
+            ("DP8B1518/CH1", "DP8B1519/CH2"),
+        )
+        multi_sid = self._seed_and_interrupt_stage(
+            "amplifier", multi_paths, multi_run_repo, multi_prepared, multi_run_id,
+            prior_paths=multi_prior_paths, power_routes=multi_routes,
+        )
+        multi_services = ProductionResumeServices(
+            runs_root=multi_run_repo.root,
+            run_repository=multi_run_repo, paths=multi_paths,
+        )
+        multi_identity_patch = {
+            "DP8B1519": "DP8B214901519",
+            "DP8B1518": "DP8B214901518",
+        }
+        with patch.dict(
+            "tests.test_main_amplifier_power_production.ADDRESSES",
+            {"DP8B1519": "PS1", "DP8B1518": "PS2"}, clear=True,
+        ), patch.dict(
+            "tests.test_main_amplifier_power_production.FULL_CODES",
+            multi_identity_patch, clear=True,
+        ):
+            multi_port, multi_manager, multi_events = build_visa_port(
+                config=visa_config(
+                    dut=multi_routes[0], driver=multi_routes[1], drain="DP8B1519/CH1",
+                )
+            )
+            multi_manager.resources["SA"].read_overrides["CALC:MARK1:X?"] = lambda: next(
+                item[2].split(None, 1)[1]
+                for item in reversed(multi_events)
+                if item[:2] == ("write", "SA") and item[2].startswith("FREQ:CENT ")
+            )
+            multi_wait_probes: list[tuple[str, float | None]] = []
+
+            def _multi_resume_probe(name: str, info: Mapping[str, Any]) -> None:
+                if name in ("wait_stable_begin", "wait_stable"):
+                    multi_wait_probes.append((name, info.get("settle_delay_s")))
+
+            multi_before = {
+                address: {
+                    "outputs": dict(resource.outputs),
+                    "closed": resource.closed,
+                    "setpoints": dict(resource.setpoints),
+                }
+                for address, resource in multi_manager.resources.items()
+            }
+            multi_out = _run_cable_resume_via_gate(
+                multi_services, multi_sid, paths=multi_paths,
+                run_repository=multi_run_repo,
+                instrument_port_factory=lambda _req: multi_port,
+                gate_options={"stage_probe": _multi_resume_probe},
+            )
+            multi_on = [
+                item[1]
+                for item in multi_events
+                if item[0] == "output_command" and item[2] == "ON"
+            ]
+            self.assertEqual(multi_on, [
+                "DP8B1519/CH1", "DP8B1518/CH2",
+                "DP8B1518/CH1", "DP8B1519/CH2",
+            ])
+            self.assertTrue(all(multi_on.count(token) == 1 for token in multi_routes[0] + multi_routes[1]))
+            self.assertEqual(
+                multi_wait_probes,
+                [("wait_stable_begin", 2.0), ("wait_stable", 2.0)],
+            )
+            multi_first_rf = next(
+                index for index, item in enumerate(multi_events)
+                if item == ("rf_command", "ON")
+            )
+            multi_last_on = max(
+                index for index, item in enumerate(multi_events)
+                if item[0] == "output_command" and item[2] == "ON"
+            )
+            for token in multi_routes[0] + multi_routes[1]:
+                channel = token.split("/", 1)[1]
+                self.assertTrue(any(
+                    item[0] == "readback" and item[2].startswith(f"OUTP? {channel}")
+                    for item in multi_events[multi_last_on + 1:multi_first_rf]
+                ), f"{token} 必须在首次 RF ON 前回读确认")
+            multi_off = [
+                item[1]
+                for item in multi_events
+                if item[0] == "output_command" and item[2] == "OFF"
+            ]
+            self.assertEqual(multi_off, [
+                "DP8B1519/CH2", "DP8B1518/CH1",
+                "DP8B1519/CH1", "DP8B1518/CH2",
+            ])
+            trace_visa_port(
+                "authorized_resume_multi_supply", multi_before,
+                multi_manager, multi_events,
+            )
+        self.assertTrue(multi_out.measurement_completed, multi_out)
 
         # ---- 收口总核验：容器 COMPLETED、三阶段 COMPLETED/DELIVERED、唯一正式文件/指针/CSV/报告 ----
         manifest = run_repo.load_manifest(run_id)
@@ -7658,12 +8103,9 @@ class S51Blocker3And4DefaultGateAndAuthorizationTests(unittest.TestCase):
         self.assertIsNotNone(gate2.path2_confirm_fn)
         self.assertFalse(bool(gate2.path2_confirm_fn("path2")), "默认路径 2 确认回调必须返回 False（未确认）")
 
-        # _ResumeStartupSleep：startup wait 消费后非启动等待委托 token.wait（可取消），__call__ 委托 time.sleep
+        # _ResumeStartupSleep：续测供电由显式交接完成，稳定等待仍真实且可取消。
         facade = _ResumeStartupPortFacade(SimpleNamespace(), lambda: None)
-        facade.consume_startup_wait()
-        facade._startup_open = False
-        facade._startup_wait_pending = False
-        run_sleep = _ResumeStartupSleep(gate._sleep_fn, facade)
+        run_sleep = _ResumeStartupSleep(gate._sleep_fn)
         token = CancellationToken()
         waits: list[float] = []
         orig_wait = token.wait

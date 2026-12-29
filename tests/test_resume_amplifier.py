@@ -58,7 +58,7 @@ from domain.resume.models import (
 from infrastructure.persistence.resume_files import build_stage_config_document_body
 from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
 from tests.contract_doubles import RecordingStageRecorder, amplifier_inputs
-from tests.fakes import safety_cleanup_for
+from tests.fakes import MainAmplifierPowerTestDouble, safety_cleanup_for
 
 
 RUN_ID = "20261223T010203Z_abcd1234"
@@ -178,7 +178,7 @@ class _PowerRecoveryPort:
             report("reconnecting", "重连电源", 1, 1)
 
 
-class _Instrument:
+class _Instrument(MainAmplifierPowerTestDouble):
     """可控离线仪器：按频点/下发源功率或调用序号返回设定增益曲线，记录全部动作。"""
 
     def __init__(

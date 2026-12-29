@@ -30,14 +30,20 @@ class _FakePowerSupply:
         self.fail_on = set(fail_on or ())
         self.fail_off = set(fail_off or ())
         self.events = events
+        self.outputs = {}
 
     def set_output_enabled(self, channel, enabled, *, timeout_s=5.0):
         self.commands.append((channel, bool(enabled), timeout_s))
         if self.events is not None:
             self.events.append(("on" if enabled else "off", channel))
         failures = self.fail_on if enabled else self.fail_off
+        if channel not in failures:
+            self.outputs[channel] = bool(enabled)
         if channel in failures:
             raise RuntimeError(f"simulated output failure: {channel}")
+
+    def read_output_enabled(self, channel, *, timeout_s=5.0):
+        return self.outputs.get(channel, False)
 
 
 class _Cancel(RuntimeError):
@@ -140,7 +146,8 @@ class PowerControllerSequenceTests(unittest.TestCase):
             controller.power_on()
 
         # 只开启到失败项为止；没有开启 D。失败通道 C 的命令已经发出，可能已经
-        # 在设备侧生效，因此同样要尝试关闭；逆序为 C、B、A。
+        # 在设备侧生效，因此同样要尝试关闭；逆序为 C、B、A。B 的 OFF 失败且
+        # 回读仍为 ON，其余通道均确认关闭。
         self.assertEqual(
             [(channel, enabled) for channel, enabled, _timeout in supply.commands],
             [

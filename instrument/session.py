@@ -123,6 +123,11 @@ class ManagedInstrumentSession:
                 merged.append(token)
         self._powered_channels = tuple(merged)
 
+    @property
+    def possible_power_channels(self) -> tuple[str, ...]:
+        """Channels not yet confirmed OFF, in the original ON-attempt order."""
+        return self._powered_channels
+
     def _sync_after_off(
         self, attempted: Iterable[str], remaining: Iterable[str]
     ) -> None:
@@ -143,6 +148,12 @@ class ManagedInstrumentSession:
             if channel not in kept:
                 kept.append(channel)
         self._powered_channels = tuple(kept)
+
+    def record_power_off_result(
+        self, attempted: Iterable[str], remaining: Iterable[str]
+    ) -> None:
+        """Reconcile an emergency controller's per-channel OFF result."""
+        self._sync_after_off(attempted, remaining)
 
     def power_on(self, *, channels: Iterable[str] | None = None,
                  inter_channel_delay_s: float = 0.0,

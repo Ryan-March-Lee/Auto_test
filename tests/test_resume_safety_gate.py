@@ -250,6 +250,22 @@ class _FakeInstrument:
     def power_off_sequence(self):
         self._rec("power_off_sequence")
 
+    def main_amplifier_power_plan(self):
+        return ("PS1/CH1", "PS1/CH2")
+
+    def power_on_main_amplifier(self, *, check_cancelled=None):
+        if check_cancelled is not None:
+            check_cancelled()
+        self._rec("power_on_main_amplifier")
+
+    def verify_main_amplifier_power(self, *, check_cancelled=None):
+        if check_cancelled is not None:
+            check_cancelled()
+        self._rec("verify_main_amplifier_power")
+
+    def power_off_main_amplifier(self, *, timeout_s=10.0):
+        self._rec("power_off_main_amplifier")
+
     def read_voltage(self, supply_name, channel):
         self._rec("read_voltage")
         return 28.0
@@ -1129,7 +1145,7 @@ class StartupOrderAndLeaseContinuityTests(ResumeSafetyGateUnitTestCase):
         guards = {item[4] for item in probe_records}
         self.assertEqual(len(guards), 1, "全程同一 OS 锁守卫对象，不释放重取")
 
-        # 事件顺序：重连 -> set_power(安全低值) -> 上电 setup_dut_power/power_on_sequence -> sleep(等待稳定)
+        # 事件顺序：重连 -> set_power(安全低值) -> 统一主功放上电 -> sleep(等待稳定)
         # -> 登记尝试/恢复记录 -> 测量开始。__exit__ 最后。
         names = events
         i_reconnect = names.index("sess:reconnect")
@@ -1138,15 +1154,13 @@ class StartupOrderAndLeaseContinuityTests(ResumeSafetyGateUnitTestCase):
         set_power_indices = [idx for idx, item in enumerate(names) if item.startswith("inst:set_power:")]
         self.assertTrue(set_power_indices)
         i_set_safe = set_power_indices[0]
-        i_setup_dut = names.index("inst:setup_dut_power")
-        i_power_on = names.index("inst:power_on_sequence")
+        i_power_on = names.index("inst:power_on_main_amplifier")
         i_sleep = next(idx for idx, item in enumerate(names) if item.startswith("sleep:"))
         i_measure = names.index("measure:first_point")
         i_exit = names.index("lease:__exit__")
         self.assertLess(i_stage_power_off, i_set_safe)
         self.assertLess(i_reconnect, i_set_safe)
-        self.assertLess(i_set_safe, i_setup_dut)
-        self.assertLess(i_setup_dut, i_power_on)
+        self.assertLess(i_set_safe, i_power_on)
         self.assertLess(i_power_on, i_sleep)
         self.assertLess(i_sleep, i_measure)
         self.assertLess(i_measure, i_exit)
@@ -1224,7 +1238,7 @@ class StartupFailureCleanupTests(ResumeSafetyGateUnitTestCase):
         events: list[str] = self.shared_events
 
         class _FailingInstrument(_FakeInstrument):
-            def power_on_sequence(self):
+            def power_on_main_amplifier(self, *, check_cancelled=None):
                 self.events.append("inst:power_on_failed_attempt")
                 raise RuntimeError("power rail overcurrent")
 
@@ -1402,8 +1416,7 @@ class StartupFailureCleanupTests(ResumeSafetyGateUnitTestCase):
 
         # 扫描与 RF 动作从未发生；上电序列确实执行过（在 start_attempt 之前）。
         inst_names = [c[0] for c in inst.calls]
-        self.assertIn("power_on_sequence", inst_names)
-        self.assertIn("power_on_driver", inst_names)
+        self.assertIn("power_on_main_amplifier", inst_names)
         self.assertNotIn("rf_output_on", inst_names)
         self.assertNotIn("measure_power_with_average", inst_names)
         self.assertNotIn("set_frequency", inst_names)
@@ -1411,15 +1424,14 @@ class StartupFailureCleanupTests(ResumeSafetyGateUnitTestCase):
         # 同一持有租约内 RF→电源→连接清理先于尝试关闭与租约退出。
         self.assertEqual(len(cleanup.calls), 1)
         self.assertTrue(cleanup.calls[0]["release_resources"])
-        i_power_on = events.index("inst:power_on_sequence")
+        i_power_on = events.index("inst:power_on_main_amplifier")
         i_close_attempt_done = events.index("close_attempt:done")
         i_lease_exit = events.index("lease:__exit__")
         i_rf_off_ev = events.index("inst:rf_output_off", i_power_on)
-        i_pw_seq_off_ev = events.index("inst:power_off_sequence", i_rf_off_ev)
-        i_pw_drv_off_ev = events.index("inst:power_off_driver", i_pw_seq_off_ev)
-        i_close_all_ev = events.index("close_all", i_pw_drv_off_ev)
+        i_power_off_ev = events.index("inst:power_off_main_amplifier", i_rf_off_ev)
+        i_close_all_ev = events.index("close_all", i_power_off_ev)
         self.assertTrue(
-            i_power_on < i_rf_off_ev < i_pw_seq_off_ev < i_pw_drv_off_ev < i_close_all_ev < i_close_attempt_done < i_lease_exit
+            i_power_on < i_rf_off_ev < i_power_off_ev < i_close_all_ev < i_close_attempt_done < i_lease_exit
         )
         self.assertEqual(inst_names.count("rf_output_off"), 1)
 
@@ -1599,7 +1611,7 @@ class NonBlockingContractHardeningTests(ResumeSafetyGateUnitTestCase):
         self.assertIn("reconnect", str(caught.exception.__cause__))
         self.assertNotIn("inst:rf_output_on", events)
         self.assertNotIn("inst:measure_power_with_average", events)
-        self.assertNotIn("inst:power_on_sequence", events)
+        self.assertNotIn("inst:power_on_main_amplifier", events)
         self.assertNotIn("inst:set_frequency", events)
         self.assertIn("close_all", events)
         self.assertEqual(len(store.load_task(sid).attempts), attempts_before)
@@ -1639,8 +1651,8 @@ class NonBlockingContractHardeningTests(ResumeSafetyGateUnitTestCase):
         self.assertIs(binding.instrument, new_port)
         old_names = [c[0] for c in old_port.calls]
         new_names = [c[0] for c in new_port.calls]
-        self.assertNotIn("power_on_sequence", old_names, "旧端口不得再被上电")
-        self.assertIn("power_on_sequence", new_names)
+        self.assertNotIn("power_on_main_amplifier", old_names, "旧端口不得再被上电")
+        self.assertIn("power_on_main_amplifier", new_names)
         self.assertIn("close_all", new_names)
 
     def test_n3_forged_lease_token_provenance_and_cached_report_rejected_with_zero_factory_calls(self):
@@ -1870,7 +1882,11 @@ class SameLeaseUseCaseHandshakeTests(ResumeSafetyGateUnitTestCase):
         self.assertLess(max(measure_indices), rf_off_cleanup_idx)
         self.assertLess(rf_off_cleanup_idx, close_idx)
         self.assertLess(close_idx, lease_exit_idx)
-        self.assertLess(events.index("inst:power_on_sequence") if "inst:power_on_sequence" in events else max(measure_indices), close_idx)
+        self.assertLess(
+            events.index("inst:power_on_main_amplifier")
+            if "inst:power_on_main_amplifier" in events else max(measure_indices),
+            close_idx,
+        )
 
         # 路径 2 未被测量或提交点。
         points = store.load_task(sid).points

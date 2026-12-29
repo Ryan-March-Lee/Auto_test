@@ -22,6 +22,7 @@ from infrastructure.persistence.run_coordinator import run_lock_identity
 from infrastructure.persistence.run_repository import RunRepository
 from infrastructure.persistence.terminal_accounting import FileTerminalAccounting
 from tests.contract_doubles import MappingInputReader, RecordingStageRecorder
+from tests.fakes import MainAmplifierPowerTestDouble
 from tests.test_amplifier_use_case import _request as amplifier_request
 from tests.test_cable_loss_use_case import _Instrument as CableInstrument
 from tests.test_cable_loss_use_case import _request as cable_request
@@ -31,7 +32,7 @@ from tests.test_driver_mapping_use_case import _request as mapping_request
 RUN_ID = "20261208T020304Z_abcdef12"
 
 
-class _BrokenInstrument:
+class _BrokenInstrument(MainAmplifierPowerTestDouble):
     def __init__(self, *, cancel=False, measurement_error=None, cleanup_error=None):
         self.cancel = cancel
         self.measurement_error = measurement_error

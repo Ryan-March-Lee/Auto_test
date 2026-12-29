@@ -82,6 +82,8 @@ from application.ports.measurement_instrument import (
     DRIVER_POWER_CAPABILITIES,
     DUT_POWER_CAPABILITIES,
     SIGNAL_MEASUREMENT_CAPABILITIES,
+    MainAmplifierPowerPort,
+    MainAmplifierPowerHandoff,
     MeasurementInstrumentPort,
 )
 from domain.resume.models import (
@@ -176,8 +178,9 @@ class AmplifierMeasurementService(_Service):
                  resume_store: Any | None = None,
                  grid: PlannedMeasurementGrid | None = None,
                  resume_safety_check_passed: bool = True,
-                 resume_explicit_continue: bool = True,
-                 **kwargs: Any):
+                  resume_explicit_continue: bool = True,
+                  power_ready_handoff: MainAmplifierPowerHandoff | None = None,
+                  **kwargs: Any):
         if not isinstance(inputs, AmplifierMeasurementInputs):
             raise TypeError(
                 "AmplifierMeasurementService 输入必须是 AmplifierMeasurementInputs，"
@@ -202,6 +205,7 @@ class AmplifierMeasurementService(_Service):
         self._resume_enabled = False
         self._resume_safety_check_passed = bool(resume_safety_check_passed)
         self._resume_explicit_continue = bool(resume_explicit_continue)
+        self._power_ready_handoff = power_ready_handoff
         self._reported_storage_errors: list[ResumeStoreError] = []
         self._allocated_rounds: set[int] = set()
         # 仅实例内部持有的扫描上下文令牌：公开签名不暴露、不可由请求参数伪造。
@@ -1207,11 +1211,10 @@ class AmplifierMeasurementService(_Service):
                 loss_table=self.loss_table,
                 driver_targets=self._driver_targets,
             )
-            if self.inputs.driver_enabled:
-                self.inst_ctrl.setup_driver_amplifier_power()
-            self.inst_ctrl.setup_dut_power()
-            self.inst_ctrl.power_on_sequence()
-            self._wait_or_cancel(2)
+            startup_settled = self._start_main_amplifier_power()
+            if not startup_settled:
+                self._wait_or_cancel(2)
+            self._verify_main_amplifier_power()
             frequencies = tuple(self.inputs.frequencies)
             for frequency_index, frequency in enumerate(frequencies):
                 self._check_cancelled()
@@ -1263,6 +1266,32 @@ class AmplifierMeasurementService(_Service):
             "主功放安全清理",
         )
 
+    def _start_main_amplifier_power(self) -> bool:
+        """建立主功放完整供电；返回是否已由安全门完成稳定等待。
+
+        统一流程（:class:`MainAmplifierPowerPort`）先 RF OFF 回读、全量配置/保护准备，
+        再依 DUT 后 Driver 顺序开启。已授权续测通过一次性 handoff 复用门内完成的
+        供电和稳定等待。
+        """
+        inst = self.inst_ctrl
+        if not isinstance(inst, MainAmplifierPowerPort):
+            raise MeasurementError("主功放必须使用统一供电端口，拒绝降级为旧分组上电")
+        channels = inst.main_amplifier_power_plan()
+        handoff = self._power_ready_handoff
+        if handoff is not None:
+            handoff.consume(
+                session=inst,
+                stage_task_id=self._stage_task_id or self.run_id,
+                channels=channels,
+            )
+            return True
+        inst.power_on_main_amplifier(check_cancelled=self._check_cancelled)
+        return False
+
+    def _verify_main_amplifier_power(self) -> None:
+        """首路 RF 前按完整应开范围核验供电。"""
+        self.inst_ctrl.verify_main_amplifier_power(check_cancelled=self._check_cancelled)
+
     def _run_resumable(self) -> dict[str, Any]:
         protection_payload: dict[str, Any] | None = None
         try:
@@ -1281,11 +1310,10 @@ class AmplifierMeasurementService(_Service):
                 loss_table=self.loss_table,
                 driver_targets=self._driver_targets,
             )
-            if self.inputs.driver_enabled:
-                self.inst_ctrl.setup_driver_amplifier_power()
-            self.inst_ctrl.setup_dut_power()
-            self.inst_ctrl.power_on_sequence()
-            self._wait_or_cancel(2)
+            startup_settled = self._start_main_amplifier_power()
+            if not startup_settled:
+                self._wait_or_cancel(2)
+            self._verify_main_amplifier_power()
             total_frequencies = max(len(self.inputs.frequencies), 1)
             for position, frequency in enumerate(plan.pending_frequencies):
                 self._check_cancelled()
@@ -1948,7 +1976,15 @@ class AmplifierMeasurementService(_Service):
         }
 
     def _cleanup_amplifier(self, power_off: Callable[[], None]) -> CleanupRecord:
-        return super()._cleanup(lambda: self._power_off_with_recovery(power_off))
+        # 生产端口提供统一关断时优先使用（RF OFF -> Driver 逆序 -> DUT 安全规则）；
+        # 最小仪器替身保持传入的单组关断，维持既有单测语义。
+        inst = self.inst_ctrl
+        actual = (
+            inst.power_off_main_amplifier
+            if isinstance(inst, MainAmplifierPowerPort)
+            else power_off
+        )
+        return super()._cleanup(lambda: self._power_off_with_recovery(actual))
 
     def _finish_action(
         self, action: Callable[[], CleanupRecord], description: str

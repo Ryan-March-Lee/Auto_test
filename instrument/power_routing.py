@@ -134,8 +134,8 @@ def resolve_channel_routing(
         raise ValueError(
             "DUT 与驱动功放占用了同一个电源通道: " + ", ".join(sorted(overlap))
         )
-    # 全局上电顺序：先驱动功放、后 DUT；急停与收尾按这个顺序的逆序执行。
-    all_channels = driver_plan.tokens + dut_plan.tokens
+    # 全局上电顺序：DUT 后 Driver；关断控制器只逆序一次，得到 Driver 后 DUT。
+    all_channels = dut_plan.tokens + driver_plan.tokens
     return ChannelRouting(
         dut_power_plan=dut_plan,
         driver_power_plan=driver_plan,
@@ -349,13 +349,11 @@ def _emergency_channels(
 ) -> tuple[tuple[int, str], ...]:
     """Return the outputs an emergency shutdown must switch off.
 
-    顺序是全局上电顺序的逆序（先 DUT、再驱动功放；组内也逆序），只覆盖计划里的
-    通道。第一个元素是电源在装配顺序里的下标，与驱动创建顺序一致。
+    提供全局上电顺序，调用方只让 PowerController 做一次逆序，避免双重反转。
     """
     positions = {name: index for index, name in enumerate(supply_ids)}
     ordered: list[str] = []
-    # 全局上电顺序是驱动功放 -> DUT；逆序因此是 DUT 逆序 -> 驱动功放逆序。
-    for token in reversed(driver_plan.tokens + dut_plan.tokens):
+    for token in dut_plan.tokens + driver_plan.tokens:
         if token not in ordered:
             ordered.append(token)
     return tuple((positions[token.split("/", 1)[0]], token) for token in ordered)

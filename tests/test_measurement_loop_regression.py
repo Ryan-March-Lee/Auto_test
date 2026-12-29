@@ -17,10 +17,10 @@ from application.dto import AmplifierInputError, DrainChannel
 from application.measurements.amplifier_service import AmplifierMeasurementService
 from domain.measurement.values import Frequency
 from tests.contract_doubles import amplifier_inputs
-from tests.fakes import safety_cleanup_for
+from tests.fakes import MainAmplifierPowerTestDouble, safety_cleanup_for
 
 
-class FakeMeasurementInstrument:
+class FakeMeasurementInstrument(MainAmplifierPowerTestDouble):
     """记录测量循环动作，并返回由当前信号源功率推导的固定读数。"""
 
     def __init__(self):

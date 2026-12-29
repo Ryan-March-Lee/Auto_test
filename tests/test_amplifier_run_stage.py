@@ -198,6 +198,14 @@ class _Instrument:
     def power_on_driver(self): pass
     def setup_dut_power(self): pass
     def power_on_sequence(self): pass
+    def main_amplifier_power_plan(self): return ("PS1/CH2",)
+    def power_on_main_amplifier(self, *, check_cancelled=None):
+        if check_cancelled is not None:
+            check_cancelled()
+    def verify_main_amplifier_power(self, *, check_cancelled=None):
+        if check_cancelled is not None:
+            check_cancelled()
+    def power_off_main_amplifier(self, *, timeout_s=10.0): pass
     def power_off_sequence(self): pass
     def set_power(self, power): self.powers.append(power)
     def set_frequency(self, _frequency): pass
@@ -1163,6 +1171,9 @@ class AmplifierRunStageTests(unittest.TestCase):
                 self.rf_on = False
                 self.center_hz = 1.9e9
                 self.primary_visa_fault = None
+                self.outputs = {}
+                self.voltage_settings = {}
+                self.current_settings = {}
 
             def write(self, command):
                 self.commands.append(("write", command))
@@ -1179,6 +1190,15 @@ class AmplifierRunStageTests(unittest.TestCase):
                         self.rf_on = True
                     elif command == "OUTP:STAT OFF":
                         self.rf_on = False
+                elif self.address == "PS" and command.startswith(":OUTPut "):
+                    channel, state = command.removeprefix(":OUTPut ").split(",", 1)
+                    self.outputs[channel] = state == "ON"
+                elif self.address == "PS" and command.startswith(":SOURce") and (
+                    ":VOLTage " in command or ":CURRent " in command
+                ):
+                    prefix, value = command.split(" ", 1)
+                    target = self.voltage_settings if ":VOLTage " in command else self.current_settings
+                    target[prefix.removeprefix(":SOURce").split(":", 1)[0]] = float(value)
 
             def query(self, command):
                 self.commands.append(("query", command))
@@ -1213,7 +1233,12 @@ class AmplifierRunStageTests(unittest.TestCase):
                     if command == "*IDN?":
                         return "RIGOL TECHNOLOGIES,DP832A,TEST,1.0"
                     if command.startswith("OUTP?"):
-                        return "OFF"
+                        channel = command.split(" ", 1)[1]
+                        return "ON" if self.outputs.get(channel, False) else "OFF"
+                    if command.startswith(":SOURce") and command.endswith("?"):
+                        channel = command.removeprefix(":SOURce").split(":", 1)[0]
+                        target = self.voltage_settings if ":VOLTage?" in command else self.current_settings
+                        return str(target.get(channel, 0.0))
                     if command.startswith((":OUTP:OVP:QUES? ", ":OUTP:OCP:QUES? ")):
                         return "NO"
                     if command.startswith((":OUTP:OVP? ", ":OUTP:OCP? ")):
@@ -1266,6 +1291,7 @@ class AmplifierRunStageTests(unittest.TestCase):
                     "PS1": {
                         "address": "PS",
                         "enabled": True,
+                        "full_code": "TEST",
                         "channels": {
                             "CH1": {
                                 "role": "gate",
@@ -1376,6 +1402,9 @@ class AmplifierRunStageTests(unittest.TestCase):
                 self.center_hz = 1.9e9
                 self.primary_visa_fault = None
                 self.restore_failure = None
+                self.outputs = {}
+                self.voltage_settings = {}
+                self.current_settings = {}
 
             def write(self, command):
                 self.commands.append(("write", command))
@@ -1394,6 +1423,15 @@ class AmplifierRunStageTests(unittest.TestCase):
                         self.rf_on = True
                     elif command == "OUTP:STAT OFF":
                         self.rf_on = False
+                elif self.address == "PS" and command.startswith(":OUTPut "):
+                    channel, state = command.removeprefix(":OUTPut ").split(",", 1)
+                    self.outputs[channel] = state == "ON"
+                elif self.address == "PS" and command.startswith(":SOURce") and (
+                    ":VOLTage " in command or ":CURRent " in command
+                ):
+                    prefix, value = command.split(" ", 1)
+                    target = self.voltage_settings if ":VOLTage " in command else self.current_settings
+                    target[prefix.removeprefix(":SOURce").split(":", 1)[0]] = float(value)
 
             def query(self, command):
                 self.commands.append(("query", command))
@@ -1428,7 +1466,12 @@ class AmplifierRunStageTests(unittest.TestCase):
                     if command == "*IDN?":
                         return "RIGOL TECHNOLOGIES,DP832A,TEST,1.0"
                     if command.startswith("OUTP?"):
-                        return "OFF"
+                        channel = command.split(" ", 1)[1]
+                        return "ON" if self.outputs.get(channel, False) else "OFF"
+                    if command.startswith(":SOURce") and command.endswith("?"):
+                        channel = command.removeprefix(":SOURce").split(":", 1)[0]
+                        target = self.voltage_settings if ":VOLTage?" in command else self.current_settings
+                        return str(target.get(channel, 0.0))
                     if command.startswith((":OUTP:OVP:QUES? ", ":OUTP:OCP:QUES? ")):
                         return "NO"
                     if command.startswith((":OUTP:OVP? ", ":OUTP:OCP? ")):
@@ -1503,6 +1546,7 @@ class AmplifierRunStageTests(unittest.TestCase):
                     "PS1": {
                         "address": "PS",
                         "enabled": True,
+                        "full_code": "TEST",
                         "channels": {
                             "CH1": {
                                 "role": "gate",
@@ -1536,7 +1580,7 @@ class AmplifierRunStageTests(unittest.TestCase):
         manager = _Manager()
         with patch("instrument.measurement_factory.pyvisa.ResourceManager", return_value=manager):
             port = create_measurement_port(
-                hardware_config, mode="hardware", recovery_scanner_factory=_unused_scanner
+                hardware_config, mode="hardware", recovery_scanner_factory=_unused_scanner,
             )
         self.addCleanup(port.close_all, close_rf=True)
         spectrum = manager.resources["SA"]

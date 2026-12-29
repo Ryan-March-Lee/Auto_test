@@ -242,7 +242,7 @@ class AssemblyPlanValidationTests(unittest.TestCase):
 
 
 class EmergencyChannelOrderTests(unittest.TestCase):
-    """急停按全局上电顺序的逆序关闭，只覆盖计划里的通道。"""
+    """急停计划保留全局上电顺序，由控制器只逆序一次。"""
 
     def test_two_supplies_shut_down_in_reverse_global_order(self):
         plan = hardware_assembly_plan(_config(driver="DP8B0950"))
@@ -250,10 +250,10 @@ class EmergencyChannelOrderTests(unittest.TestCase):
         self.assertEqual(
             plan.emergency_channels,
             (
-                (1, "DP8B1519/CH2"),
                 (1, "DP8B1519/CH1"),
-                (0, "DP8B0950/CH2"),
+                (1, "DP8B1519/CH2"),
                 (0, "DP8B0950/CH1"),
+                (0, "DP8B0950/CH2"),
             ),
         )
 
@@ -267,7 +267,7 @@ class EmergencyChannelOrderTests(unittest.TestCase):
 
         self.assertEqual(
             [token for _index, token in plan.emergency_channels],
-            ["DP8B1519/CH2", "DP8B1519/CH1"],
+            ["DP8B1519/CH1", "DP8B1519/CH2"],
         )
         # 但初始输出检查要覆盖**声明**的全部通道：CH3 也在供电前被查一遍。
         self.assertEqual(plan.supplies[0].declared_channels, ("CH1", "CH2", "CH3"))

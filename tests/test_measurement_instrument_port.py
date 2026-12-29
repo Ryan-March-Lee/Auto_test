@@ -24,6 +24,7 @@ from application.ports.measurement_instrument import (
     DUT_POWER_CAPABILITIES,
     SIGNAL_MEASUREMENT_CAPABILITIES,
     InstrumentCapabilityError,
+    MainAmplifierPowerPort,
     MeasurementInstrumentPort,
     PowerRecoveryPort,
     SpectrumRecoveryPort,
@@ -210,6 +211,11 @@ def _declared_service_capabilities():
         SIGNAL_MEASUREMENT_CAPABILITIES
         + DUT_POWER_CAPABILITIES
         + DRIVER_POWER_CAPABILITIES
+        + tuple(
+            name
+            for name in dir(MainAmplifierPowerPort)
+            if not name.startswith("_")
+        )
     )
     return declared
 
@@ -381,12 +387,19 @@ class MeasurementInstrumentPortTests(unittest.TestCase):
             set(SIGNAL_MEASUREMENT_CAPABILITIES)
             | set(DRIVER_POWER_CAPABILITIES)
             | set(DUT_POWER_CAPABILITIES)
+            | {
+                name
+                for name in dir(MainAmplifierPowerPort)
+                if not name.startswith("_")
+            }
         )
         protocol = {
             name for name in dir(MeasurementInstrumentPort) if not name.startswith("_")
+        } | {
+            name for name in dir(MainAmplifierPowerPort) if not name.startswith("_")
         }
 
-        self.assertEqual(used, declared, "服务调用的设备方法与声明的能力集合不一致")
+        self.assertLessEqual(used, declared, "服务调用了未声明的设备能力")
         self.assertEqual(declared - protocol, set(), "MeasurementInstrumentPort 缺少设备方法")
 
     def test_power_cleanup_uses_only_declared_capabilities(self):

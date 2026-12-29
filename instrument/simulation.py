@@ -122,6 +122,10 @@ class SimulatedSignalGenerator(_SimulatedDevice):
             raise RuntimeError("RF requires a connected and prepared signal generator")
         self.rf_enabled = bool(enabled)
 
+    def read_rf_enabled(self, *, timeout_s=5.0):
+        self._record("read_rf_enabled", phase="query")
+        return bool(self.rf_enabled)
+
     def close(self, *, timeout_s=5.0):
         if self.connected:
             self.set_rf_enabled(False, timeout_s=timeout_s)
@@ -267,6 +271,11 @@ class SimulatedPowerSupply(_SimulatedDevice):
         self.outputs: Dict[str, bool] = {}
         self.voltage_readings = dict(voltage_readings or {})
         self.current_readings = dict(current_readings or {})
+        # 保护使能/阈值状态（离线核验路径可读；默认未设置）。
+        self.ovp_enabled: Dict[str, bool] = {}
+        self.ovp_threshold: Dict[str, float] = {}
+        self.ocp_enabled: Dict[str, bool] = {}
+        self.ocp_threshold: Dict[str, float] = {}
 
     def _command(self, action, value=None):
         self._record(action, value)
@@ -300,6 +309,50 @@ class SimulatedPowerSupply(_SimulatedDevice):
         if not self.connected:
             raise RuntimeError("power supply is not connected")
         self.outputs[channel] = bool(enabled)
+
+    def read_output_enabled(self, channel, *, timeout_s=5.0):
+        self._command("read_output_enabled", channel)
+        if self.failure_injector.should_fail("read_output_enabled", phase="query"):
+            raise RuntimeError("simulated power_supply query failure: read_output_enabled")
+        if not self.connected:
+            raise RuntimeError("power supply is not connected")
+        return bool(self.outputs.get(channel, False))
+
+    # 保护状态/阈值写入：离线核验路径使用；记录为可读状态，不改变输出。
+    def set_voltage_protection_state(self, channel, enabled, *, timeout_s=5.0):
+        self._record("set_ovp_state", (channel, bool(enabled)))
+        self.ovp_enabled[channel] = bool(enabled)
+
+    def set_voltage_protection(self, channel, threshold, *, timeout_s=5.0):
+        self._record("set_ovp_threshold", (channel, float(threshold)))
+        self.ovp_threshold[channel] = float(threshold)
+
+    def set_current_protection_state(self, channel, enabled, *, timeout_s=5.0):
+        self._record("set_ocp_state", (channel, bool(enabled)))
+        self.ocp_enabled[channel] = bool(enabled)
+
+    def set_current_protection(self, channel, threshold, *, timeout_s=5.0):
+        self._record("set_ocp_threshold", (channel, float(threshold)))
+        self.ocp_threshold[channel] = float(threshold)
+
+    def verify_active_bias(self, active_channels, *, check_cancelled=None):
+        """按给定通道范围逐路核验输出开启且已有电压设定；缺失即失败。
+
+        仿真不冒充保护阈值核验，但与生产核验入口同形，供主功放首路 RF 前的
+        计划-执行范围比对与输出回读使用。
+        """
+        for channel in active_channels:
+            if check_cancelled is not None:
+                check_cancelled()
+            self._command("verify_bias", channel)
+            if not self.connected:
+                raise RuntimeError("power supply is not connected")
+            if not self.outputs.get(channel, False):
+                raise RuntimeError(f"模拟电源 {channel} 输出未开启，供电核验失败")
+            if channel not in self.voltages:
+                raise RuntimeError(f"模拟电源 {channel} 缺少电压设定，供电核验失败")
+        if check_cancelled is not None:
+            check_cancelled()
 
     def read_voltage(self, channel, *, timeout_s=5.0):
         self._command("read_voltage", channel)

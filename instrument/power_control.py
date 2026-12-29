@@ -404,6 +404,8 @@ class PowerController:
                     )
                 else:
                     self.power_supply.set_output_enabled(channel, False, timeout_s=timeout_s)
+                    if self.power_supply.read_output_enabled(channel, timeout_s=timeout_s) is not False:
+                        raise PowerOffInterlock(f"{channel} 输出关闭后仍未确认 OFF")
                 if policy is not None and channel in dut_channels and pending_dut:
                     if delay := policy.delays_s.get(channel, 0.0):
                         self.sleep_fn(delay)

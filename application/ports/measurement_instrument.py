@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import threading
+from dataclasses import dataclass, field
 from typing import Callable, Iterable, Protocol, cast, runtime_checkable
 
 from application.errors import DeviceCapabilityError
@@ -18,6 +20,8 @@ __all__ = [
     "DUT_POWER_CAPABILITIES",
     "SIGNAL_MEASUREMENT_CAPABILITIES",
     "InstrumentCapabilityError",
+    "MainAmplifierPowerPort",
+    "MainAmplifierPowerHandoff",
     "MeasurementInstrumentPort",
     "PowerRecoveryPort",
     "SpectrumRecoveryPort",
@@ -105,6 +109,61 @@ class PowerRecoveryPort(Protocol):
     ) -> None: ...
 
     def hold_power_shutdown(self, reason: str, *, supply_id: str) -> None: ...
+
+
+@runtime_checkable
+class MainAmplifierPowerPort(Protocol):
+    """主功放统一供电时序的可选端口能力。
+
+    与 :class:`PowerRecoveryPort` / :class:`SpectrumRecoveryPort` 同属可选设备能力：
+    只有实现了本协议的生产适配器才走统一流程（RF OFF 回读 -> 全量配置/保护 ->
+    DUT 后 Driver -> 完整范围核验 -> RF OFF/Driver/DUT 关断）；最小仪器替身与
+    仿真执行端口不实现本协议，保持既有单组调用语义，由服务按 ``isinstance`` 判定。
+    """
+
+    def power_on_main_amplifier(
+        self, *, check_cancelled: Callable[[], None] | None = None
+    ) -> tuple[str, ...]: ...
+
+    def verify_main_amplifier_power(
+        self, *, check_cancelled: Callable[[], None] | None = None
+    ) -> None: ...
+
+    def power_off_main_amplifier(self, *, timeout_s: float = 10.0) -> None: ...
+
+    def main_amplifier_power_plan(self) -> tuple[str, ...]: ...
+
+
+@dataclass
+class MainAmplifierPowerHandoff:
+    """一次安全门主功放供电结果，只能由同一阶段消费一次。"""
+
+    session_identity: object
+    stage_task_id: str
+    channels: tuple[str, ...]
+    consumed: bool = False
+    invalidated: bool = False
+    _lock: object = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
+
+    def consume(self, *, session: object, stage_task_id: str, channels: tuple[str, ...]) -> None:
+        with self._lock:
+            if self.invalidated:
+                raise RuntimeError("主功放供电交接已失效")
+            if self.consumed:
+                raise RuntimeError("主功放供电交接只能消费一次")
+            if self.session_identity is not session:
+                raise RuntimeError("主功放供电交接的会话不匹配")
+            if self.stage_task_id != stage_task_id:
+                raise RuntimeError("主功放供电交接的阶段不匹配")
+            if self.channels != channels:
+                raise RuntimeError("主功放供电交接的冻结计划不匹配")
+            self.consumed = True
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self.invalidated = True
 
 
 @runtime_checkable

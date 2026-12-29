@@ -470,7 +470,8 @@ def _create_hardware_measurement_port(
             # 通道动作日志用 ``短标签/CHx``；物理路由仍是上面的 token。
             power_channel_labels=plan.channel_labels,
             shutdown_policy=plan.drain_shutdown_policy,
-            halt_power_off_on_failure=True,
+            # 逐路清理必须继续处理其余安全通道；漏极联锁仍由 DrainShutdownPolicy 强制。
+            halt_power_off_on_failure=False,
         )
         session.validate()
         try:

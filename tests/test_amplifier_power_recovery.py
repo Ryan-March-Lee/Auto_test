@@ -161,6 +161,21 @@ class _InterruptedSweep(_Instrument):
         self.recovery_failures = 0
         self.recovery_error = DeviceConnectionError("电源暂不可达")
 
+    def main_amplifier_power_plan(self):
+        return ("gate/CH1", "drain/CH2")
+
+    def power_on_main_amplifier(self, *, check_cancelled=None):
+        if check_cancelled is not None:
+            check_cancelled()
+        self.actions.append("power_on")
+
+    def verify_main_amplifier_power(self, *, check_cancelled=None):
+        if check_cancelled is not None:
+            check_cancelled()
+
+    def power_off_main_amplifier(self, *, timeout_s=10.0):
+        self.power_off_sequence()
+
     def rf_output_on(self):
         self.rf = True
         self.actions.append("rf_on")
@@ -615,6 +630,25 @@ class S24AmplifierRecoveryRoundIndependenceTests(unittest.TestCase):
             instrument = _Instrument()
             recover_log = []
 
+            def main_amplifier_power_plan(self):
+                return ("PS1/CH1", "PS2/CH2")
+
+            def power_on_main_amplifier(self, *, check_cancelled=None):
+                if check_cancelled is not None:
+                    check_cancelled()
+                self.setup_dut_power()
+                self.power_on_sequence()
+                self.setup_driver_amplifier_power()
+                self.power_on_driver()
+
+            def verify_main_amplifier_power(self, *, check_cancelled=None):
+                if check_cancelled is not None:
+                    check_cancelled()
+
+            def power_off_main_amplifier(self, *, timeout_s=10.0):
+                self.power_off_driver()
+                self.power_off_sequence()
+
             def confirm_rf_off(self):
                 recover_log.append("confirm_rf_off")
 
@@ -630,6 +664,10 @@ class S24AmplifierRecoveryRoundIndependenceTests(unittest.TestCase):
                 recover_log.append(f"recover_power:{supply_id}")
 
             instrument.confirm_rf_off = MethodType(confirm_rf_off, instrument)
+            instrument.main_amplifier_power_plan = MethodType(main_amplifier_power_plan, instrument)
+            instrument.power_on_main_amplifier = MethodType(power_on_main_amplifier, instrument)
+            instrument.verify_main_amplifier_power = MethodType(verify_main_amplifier_power, instrument)
+            instrument.power_off_main_amplifier = MethodType(power_off_main_amplifier, instrument)
             instrument.recover_spectrum_analyzer = MethodType(recover_spectrum_analyzer, instrument)
             instrument.verify_active_bias = MethodType(verify_active_bias, instrument)
             instrument.recover_power_supply = MethodType(recover_power_supply, instrument)

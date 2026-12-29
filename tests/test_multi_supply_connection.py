@@ -148,6 +148,7 @@ class _FakeResource:
         self.closed_at = None
         self.commands = []
         self.center_frequency_hz = 0.0
+        self.rf_enabled = False
         # 频谱仪的带宽持续状态：装配时下发一次，之后一直继承（与真机一致）。
         self.bandwidth = BandwidthState()
         self._outputs = outputs
@@ -158,6 +159,9 @@ class _FakeResource:
 
     def write(self, command):
         self.commands.append(("write", command))
+        if command.startswith("OUTP:STAT "):
+            self.rf_enabled = command.rsplit(" ", 1)[1].upper() == "ON"
+            return
         header, _, value = command.partition(" ")
         if header.startswith(":SOURce") and ":PROTection" in header:
             self.protection_settings[header] = value
@@ -172,6 +176,8 @@ class _FakeResource:
             return bandwidth
         if command == "*IDN?":
             return self._identity
+        if command == "OUTP:STAT?":
+            return "1" if self.rf_enabled else "0"
         if command.startswith("OUTP?"):
             return self.output_overrides.get(command.split()[1], self._outputs)
         if command in self.protection_readback_overrides:
@@ -473,10 +479,10 @@ class MultiSupplyConnectionTests(unittest.TestCase):
         self.assertEqual(
             port._last_emergency_power_off_succeeded,
             [
-                (1, "DP8B1519/CH2"),
-                (1, "DP8B1519/CH1"),
                 (0, "DP8B0950/CH2"),
                 (0, "DP8B0950/CH1"),
+                (1, "DP8B1519/CH2"),
+                (1, "DP8B1519/CH1"),
             ],
         )
         self.assertIn(("write", ":OUTPut CH2,OFF"), manager.resource(SUPPLY_B).commands)
@@ -928,10 +934,10 @@ class MultiSupplyConnectionTests(unittest.TestCase):
         self.assertEqual(
             port._last_emergency_power_off_succeeded,
             [
-                (1, "DP8B1519/CH2"),
-                (1, "DP8B1519/CH1"),
                 (0, "DP8B0950/CH2"),
                 (0, "DP8B0950/CH1"),
+                (1, "DP8B1519/CH2"),
+                (1, "DP8B1519/CH1"),
             ],
         )
         # 日志说人话：短标签 + 通道。

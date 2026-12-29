@@ -69,6 +69,10 @@ from application.ports.measurement_session import (
     ReconnectableMeasurementSessionPort,
     SafetyCleanupError,
 )
+from application.ports.measurement_instrument import (
+    MainAmplifierPowerHandoff,
+    MainAmplifierPowerPort,
+)
 from application.ports.resume_safety import ResumeSafetyCheckError, ResumeSafetyCheckPort
 from application.ports.resume_store import ResumeStoreError
 from application.resume.management_service import (
@@ -391,6 +395,7 @@ class ResumeStartupContext:
     # 路径 2 接线确认（仅本次显式继续有效）：布尔或 ``(path) -> bool`` 回调。
     path2_confirmed: bool = False
     path2_confirm_fn: Callable[[str], bool | None] | None = None
+    power_ready_handoff: MainAmplifierPowerHandoff | None = None
     _on_measurement_begin: Callable[[], None] | None = field(default=None, repr=False, compare=False)
     _measurement_begin_emitted: bool = field(default=False, init=False, repr=False, compare=False)
 
@@ -1498,12 +1503,22 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
             self._emit_probe("safe_power", lease, sid, {"power_dbm": safe_power})
 
             self._emit_probe("power_on", lease, sid)
-            self._execute_power_on(reconnect_instrument, stage, driver_enabled=driver_enabled)
+            uses_main_amplifier = self._uses_main_amplifier_power(reconnect_instrument, stage)
+            self._execute_power_on(
+                reconnect_instrument,
+                stage,
+                driver_enabled=driver_enabled,
+                check_cancelled=lambda: self._require_lease_still_held(lease),
+            )
             self._require_lease_still_held(lease)
 
-            delay = resolved_settle_delay
+            # 主功放统一供电使用一次独立的 2 秒可取消上电等待，不借用逐点 settle_delay。
+            delay = 2.0 if uses_main_amplifier else resolved_settle_delay
             self._emit_probe("wait_stable_begin", lease, sid, {"settle_delay_s": delay})
-            self._sleep_fn(delay)
+            if uses_main_amplifier:
+                self._sleep_cancellable(delay, lease)
+            else:
+                self._sleep_fn(delay)
             self._require_lease_still_held(lease)
             self._emit_probe("wait_stable", lease, sid, {"settle_delay_s": delay})
 
@@ -1576,6 +1591,15 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
             measurement_started=False,
             path2_confirmed=opts.path2_confirmed,
             path2_confirm_fn=path2_confirm_fn,
+            power_ready_handoff=(
+                MainAmplifierPowerHandoff(
+                    session_identity=reconnect_instrument,
+                    stage_task_id=sid,
+                    channels=reconnect_instrument.main_amplifier_power_plan(),
+                )
+                if uses_main_amplifier
+                else None
+            ),
             _on_measurement_begin=lambda: self._emit_probe(
                 "measurement_begin", lease, sid, {"start": context.start}
             ),
@@ -1588,6 +1612,8 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
             else:
                 measurement_result = self._run_default_use_case(use_case, context)
         except builtins.Exception as error:
+            if context.power_ready_handoff is not None:
+                context.power_ready_handoff.invalidate()
             if not context.measurement_started:
                 # 尚未进入真实扫描循环（构造/入口/预检失败）：同租约先做 RF→电源→连接安全清理，
                 # 再按原异常类型关闭本次已开尝试，并以带「未开测」的启动失败异常包装抛出。
@@ -1645,6 +1671,8 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
                 and summary_after.delivery_status is not TaskDeliveryStatus.MEASURING
             )
         self._require_lease_still_held(lease)
+        if context.power_ready_handoff is not None:
+            context.power_ready_handoff.invalidate()
 
         return ExplicitContinueOutcome(
             stage_task_id=sid,
@@ -1907,19 +1935,41 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
             safe_power = min(safe_power, interrupted_power - _SAFE_POWER_SAFETY_MARGIN_DB)
         return safe_power
 
-    def _execute_power_on(self, target: Any, stage: str, *, driver_enabled: bool) -> None:
+    def _execute_power_on(
+        self,
+        target: Any,
+        stage: str,
+        *,
+        driver_enabled: bool,
+        check_cancelled: Callable[[], None] | None = None,
+    ) -> None:
         if stage == "driver_mapping":
             target.setup_driver_amplifier_power()
             target.power_on_driver()
         elif stage == "amplifier":
-            if driver_enabled:
-                target.setup_driver_amplifier_power()
-                target.power_on_driver()
-            target.setup_dut_power()
-            target.power_on_sequence()
+            # 生产端口提供统一主功放供电：RF OFF 回读 -> 全量配置/保护 -> DUT 后 Driver。
+            if not isinstance(target, MainAmplifierPowerPort):
+                raise ResumeStartupFailureError(
+                    "主功放端口不支持统一供电流程，拒绝续测上电",
+                    reason_code="main_amplifier_power_port_missing",
+                )
+            target.power_on_main_amplifier(check_cancelled=check_cancelled)
         else:
             # 线损为无源链路：安全低功率已在前面设置，RF 保持关闭，不打开 DUT 电源。
             target.rf_output_off()
+
+    @staticmethod
+    def _uses_main_amplifier_power(target: Any, stage: str) -> bool:
+        return stage == "amplifier" and isinstance(target, MainAmplifierPowerPort)
+
+    def _sleep_cancellable(self, seconds: float, lease: Any) -> None:
+        """把稳定等待切成可检查租约的片段，停止/失效不得等满 2 秒。"""
+        remaining = float(seconds)
+        while remaining > 0:
+            self._require_lease_still_held(lease)
+            interval = min(0.1, remaining)
+            self._sleep_fn(interval)
+            remaining -= interval
 
     def _resolve_settle_delay(
         self, run_config: Mapping[str, Any], stage: str, override: float | None
@@ -1965,9 +2015,13 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
             if stage == "driver_mapping":
                 target.power_off_driver()
             elif stage == "amplifier":
-                target.power_off_sequence()
-                if driver_enabled:
-                    target.power_off_driver()
+                # 生产端口统一关断：RF OFF -> Driver 逆序 -> DUT 安全规则。
+                if not isinstance(target, MainAmplifierPowerPort):
+                    raise ResumeStartupFailureError(
+                        "主功放端口不支持统一安全关断流程",
+                        reason_code="main_amplifier_power_port_missing",
+                    )
+                target.power_off_main_amplifier()
 
         try:
             return active_session.cleanup(power_cleanup=power_cleanup, release_resources=True)

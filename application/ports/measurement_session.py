@@ -13,7 +13,10 @@ from enum import Enum
 from typing import Any, Callable, Protocol, runtime_checkable
 
 from application.errors import CleanupError, FailureRecord
-from application.ports.measurement_instrument import MeasurementInstrumentPort
+from application.ports.measurement_instrument import (
+    MainAmplifierPowerPort,
+    MeasurementInstrumentPort,
+)
 
 
 __all__ = [
@@ -237,7 +240,11 @@ class ReconnectableMeasurementSessionBinding:
         if stage == "driver_mapping":
             target.power_off_driver()
         elif stage == "amplifier":
-            target.power_off_sequence()
+            # 生产端口统一关断：RF OFF -> Driver 逆序 -> DUT 安全规则；残留释放同样覆盖两组。
+            if isinstance(target, MainAmplifierPowerPort):
+                target.power_off_main_amplifier()
+            else:
+                target.power_off_sequence()
 
     def cleanup(
         self,

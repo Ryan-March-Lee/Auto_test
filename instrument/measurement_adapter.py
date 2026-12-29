@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from typing import Callable, Iterable, Mapping
 
-from application.errors import FailureRecord, SpectrumAnalyzerCommunicationError
+from application.errors import (
+    DeviceCapabilityError,
+    FailureRecord,
+    SpectrumAnalyzerCommunicationError,
+)
 
 from ._logging import get_logger
 from .power_control import PowerControlError, PowerController, PowerGroupPlan, PowerOffInterlock
@@ -77,17 +81,17 @@ class PortMeasurementAdapter:
         self.emergency_channels: tuple[tuple[int, str], ...] = (
             tuple(emergency_channels)
             if emergency_channels is not None
-            else tuple(
-                (0, token)
-                for token in reversed(
-                    self.driver_power_plan.tokens + self.dut_power_plan.tokens
-                )
-            )
+            else tuple((0, token) for token in self.dut_power_plan.tokens + self.driver_power_plan.tokens)
         )
         self._session_cleaned = False
         self._held_supply_id: str | None = None
         self._active_power_groups: dict[str, tuple[str, ...]] = {}
-        # 组本次尝试上电的先后顺序：阶段结算按它逆序关闭，先 DUT 后驱动功放。
+        # 冻结计划只用于整组核验；清理只处理确实发出过 ON 的通道。
+        self._frozen_main_scope = self.dut_power_plan.tokens + self.driver_power_plan.tokens
+        self._possible_power_groups: dict[str, tuple[str, ...]] = {}
+        self._confirmed_power_off_channels: set[str] = set()
+        self._main_amplifier_started = False
+        # 组本次尝试上电的先后顺序：阶段结算按它逆序关闭，先驱动功放后 DUT。
         self._powered_group_order: list[str] = []
         # 急停成功关闭的通道；与 ``emergency_power_off_all`` 的返回值（失败项）区分。
         self._last_emergency_power_off_succeeded: list[tuple[int, str]] = []
@@ -159,6 +163,9 @@ class PortMeasurementAdapter:
         self._reconnect_spectrum(check_cancelled)
 
     def verify_active_bias(self, *, check_cancelled: Callable[[], None]) -> None:
+        if self._main_amplifier_started:
+            self.verify_main_amplifier_power(check_cancelled=check_cancelled)
+            return
         self.power_supply.verify_active_bias(self._active_channels(), check_cancelled=check_cancelled)
 
     def rf_output_on(self, *, timeout_s: float = 5.0) -> None:
@@ -174,9 +181,14 @@ class PortMeasurementAdapter:
     def recover_power_supply(
         self, supply_id: str, *, report, check_cancelled, verify_bias: bool
     ) -> None:
+        if verify_bias:
+            self._require_main_amplifier_execution_complete()
         self.power_supply.recover_supply(
             supply_id, report=report, check_cancelled=check_cancelled,
-            verify_bias=verify_bias, active_channels=self._active_channels(),
+            verify_bias=verify_bias,
+            active_channels=(
+                self._main_amplifier_scope() if verify_bias else self._active_channels()
+            ),
         )
 
     def _active_channels(self) -> tuple[str, ...]:
@@ -224,16 +236,24 @@ class PortMeasurementAdapter:
         if self._session_cleaned:
             raise RuntimeError("instrument session has already been cleaned")
         failures = []
+        try:
+            self.rf_output_off(timeout_s=timeout_s)
+            self.confirm_rf_off(timeout_s=timeout_s)
+        except Exception as error:
+            failures.append(FailureRecord("rf_output_off", error))
         for group in reversed(tuple(self._powered_group_order)):
             try:
                 self._power_off_group(group, timeout_s=timeout_s)
-            except Exception as error:  # 清理聚合：一组失败不阻止尝试其余组
+            except (DeviceCapabilityError, InstrumentSafetyError, OSError, RuntimeError, ValueError) as error:
+                # 清理聚合：一组失败不阻止尝试其余组
                 failures.append(FailureRecord("power_supplies", error))
         if failures:
             raise InstrumentSafetyError("阶段结束前的电源关闭失败", failures)
         self.session.end_stage(timeout_s=timeout_s)
         self._active_power_groups.clear()
+        self._possible_power_groups.clear()
         self._powered_group_order.clear()
+        self._main_amplifier_started = False
 
     def emergency_power_off_all(self, *, timeout_s: float = 5.0) -> list[BaseException]:
         """Switch off the explicitly configured channels before closing.
@@ -251,7 +271,7 @@ class PortMeasurementAdapter:
         """
         errors = []
         self._last_emergency_power_off_succeeded = []
-        targets = tuple(channel for _, channel in reversed(self.emergency_channels))
+        targets = tuple(channel for _, channel in self.emergency_channels)
         controller = self._controller(PowerGroupPlan(), channels=targets)
         try:
             if isinstance(self.session, ManagedInstrumentSession):
@@ -260,10 +280,27 @@ class PortMeasurementAdapter:
         except PowerControlError as error:
             errors.extend(error.errors)
         except PowerOffInterlock as error:
+            # The hold is checked before the controller attempts any channel.
+            # Its empty remaining list is not an OFF result and must not clear
+            # the session's unresolved powered channels.
             return [error]
         remaining = set(controller.remaining_channels)
+        if isinstance(self.session, ManagedInstrumentSession):
+            self.session.record_power_off_result(targets, controller.remaining_channels)
+        self._confirmed_power_off_channels.update(
+            channel for channel in targets if channel not in remaining
+        )
+        for group, channels in tuple(self._possible_power_groups.items()):
+            unsettled = tuple(
+                channel for channel in channels
+                if channel not in targets or channel in remaining
+            )
+            if unsettled:
+                self._possible_power_groups[group] = unsettled
+            else:
+                self._possible_power_groups.pop(group, None)
         self._last_emergency_power_off_succeeded = [
-            pair for pair in self.emergency_channels if pair[1] not in remaining
+            pair for pair in reversed(self.emergency_channels) if pair[1] not in remaining
         ]
         for _, channel in self._last_emergency_power_off_succeeded:
             logger.info("紧急关闭电源通道 %s", self._channel_display(channel))
@@ -327,22 +364,167 @@ class PortMeasurementAdapter:
         if isinstance(self.session, ManagedInstrumentSession):
             self.session.require_power_shutdown_allowed()
 
-    def _power_group_on(self, group: str, plan: PowerGroupPlan) -> None:
+    def _power_group_on(
+        self,
+        group: str,
+        plan: PowerGroupPlan,
+        *,
+        prepare: bool = True,
+        check_cancelled: Callable[[], None] | None = None,
+    ) -> None:
         if plan.is_empty:
             return
         self._require_power_plan_ready()
-        if self._prepare_power_group is not None:
-            self._prepare_power_group(plan.tokens, self.cancellation_check)
-        # 先登记整组计划：上电中途失败或取消时，后续清理仍会重试所有可能已有输出的
-        # 通道；控制器内部的 best-effort 回滚只是第一道清理，不是最后一道。会话
-        # 同步登记同样的通道，这样 close()/end_stage() 不依赖适配器内部状态。
-        self._active_power_groups[group] = plan.tokens
+        check = check_cancelled if check_cancelled is not None else self.cancellation_check
+        if prepare and self._prepare_power_group is not None:
+            self._prepare_power_group(plan.tokens, check)
         if group not in self._powered_group_order:
             self._powered_group_order.append(group)
+        self._active_power_groups[group] = plan.tokens
+        self._possible_power_groups[group] = plan.tokens
         self.session.mark_powered(channels=plan.tokens)
-        powered = self._controller(plan).power_on(check_cancelled=self.cancellation_check)
-        # 成功返回时只保留实际开启的通道（正常路径与计划相同）。
+        controller = self._controller(plan)
+        powered = controller.power_on(check_cancelled=check)
         self._active_power_groups[group] = powered
+        self._possible_power_groups[group] = powered
+        self._confirmed_power_off_channels.difference_update(powered)
+        self.session.mark_powered(channels=powered)
+
+    # ------------------------------------------------------------------
+    # 主功放统一供电时序（DUT + 适用的非空 Driver 计划）
+    # ------------------------------------------------------------------
+    def _main_amplifier_scope(self) -> tuple[str, ...]:
+        """本次应受控的完整通道范围：有序 DUT 计划 + 非空 Driver 计划。"""
+        return self._frozen_main_scope
+
+    def main_amplifier_power_plan(self) -> tuple[str, ...]:
+        return self._frozen_main_scope
+
+    def power_state_snapshot(self) -> dict[str, object]:
+        """Return distinct planned, successful, possible, unresolved and confirmed-off state."""
+        return {
+            "planned": self._frozen_main_scope,
+            "successful_by_group": dict(self._active_power_groups),
+            "possible_by_group": dict(self._possible_power_groups),
+            "unresolved": tuple(getattr(self.session, "possible_power_channels", ())),
+            "confirmed_off": tuple(
+                token for token in self._frozen_main_scope
+                if token in self._confirmed_power_off_channels
+            ),
+        }
+
+    def power_on_main_amplifier(
+        self, *, check_cancelled: Callable[[], None] | None = None
+    ) -> tuple[str, ...]:
+        """按 Spec 建立主功放完整供电：RF OFF 回读 -> 全量配置/保护 -> DUT 后 Driver。
+
+        - 先发 RF OFF 并回读确认（端口提供 ``confirm_rf_off`` 时）。
+        - 把原先按组临开前的保护准备移到首路 ON 前：对**全部**受控通道做写前
+          OFF 检查、写后告警复查与 OVP/OCP 应用/复查，任一路失败则整次不上电。
+        - 依两组各自顺序和间隔开启输出：DUT 全组成功后才开首个 Driver 通道；
+          通道发令前检查取消。组间不加延时。
+        - 本方法不等待稳定；一次性 2 秒可取消等待仍由调用方（服务/安全门）执行，
+          保证与逐点 ``settle_delay_s`` 解耦。
+        """
+        check = check_cancelled if check_cancelled is not None else self.cancellation_check
+        self._require_power_plan_ready()
+        dut_plan = self.dut_power_plan
+        driver_plan = self.driver_power_plan
+        scope = self._main_amplifier_scope()
+        self._main_amplifier_started = True
+        # 1) RF OFF 并回读确认（先消除射频激励信号）。
+        self.rf_output_off()
+        self.confirm_rf_off()
+        if not scope:
+            return ()
+        # 2) 全量配置与保护准备（写前 OFF 检查、写设定值、写后告警复查、OVP/OCP 应用与复查）
+        self._configure_full_scope(scope, dut_plan, driver_plan, check)
+        self._confirmed_power_off_channels.update(scope)
+        # 3) 先 DUT 后 Driver：每组内部顺序、组内间隔、取消检查由控制器执行。
+        self._power_group_on("dut", dut_plan, prepare=False, check_cancelled=check)
+        self._power_group_on("driver", driver_plan, prepare=False, check_cancelled=check)
+        return scope
+
+    def _configure_full_scope(
+        self,
+        scope: tuple[str, ...],
+        dut_plan: PowerGroupPlan,
+        driver_plan: PowerGroupPlan,
+        check: Callable[[], None] | None,
+    ) -> None:
+        protection = self._prepare_power_group
+        if protection is not None:
+            protection.check_before_writes(
+                scope, check, phase="写入电压/限流前", clear_history=True
+            )
+        for plan in (dut_plan, driver_plan):
+            for step in plan.channels:
+                if step.voltage_v is not None:
+                    self.power_supply.set_voltage_v(step.channel, step.voltage_v)
+                if step.current_a is not None:
+                    self.power_supply.set_current_limit_a(step.channel, step.current_a)
+        if protection is not None:
+            protection.check_alarms(scope, check, phase="写入电压/限流后")
+            # 应用并复查 OVP/OCP 使能与阈值，全部在首路 ON 之前完成。
+            protection(scope, check)
+
+    def verify_main_amplifier_power(
+        self, *, check_cancelled: Callable[[], None] | None = None
+    ) -> None:
+        """首次 RF 前按**完整应开范围**逐路核验实际输出、保护、告警与设定/实测值。
+
+        与组级调用无关：即使整组未执行、漏路或单路 OFF，也会因范围比对或输出回读
+        失败而拒绝放行，避免只核对“已登记开启”的通道漏掉整组未执行。复用
+        ``power_supply.verify_active_bias``（生产即 ``PowerSupplyRecovery`` 的逐路
+        偏置/保护判据）。核验能力缺失时拒绝放行（失败关闭）。
+        """
+        check = check_cancelled if check_cancelled is not None else self.cancellation_check
+        if check is None:
+            check = lambda: None
+        scope = self._main_amplifier_scope()
+        if not scope:
+            return
+        self._require_main_amplifier_execution_complete()
+        verify = self.power_supply.verify_active_bias
+        if not callable(verify):
+            raise RuntimeError("电源核验能力不可用，禁止在主功放首路 RF 前放行")
+        verify(scope, check_cancelled=check)
+
+    def _require_main_amplifier_execution_complete(self) -> None:
+        scope = self._main_amplifier_scope()
+        # 先比对应开计划与实际执行记录：整组未执行/漏路时即便回读恰好显示 ON 也拒绝。
+        executed = {
+            channel
+            for channels in self._active_power_groups.values()
+            for channel in channels
+        }
+        missing = [token for token in scope if token not in executed]
+        if missing:
+            raise RuntimeError(
+                "主功放供电未按计划执行，缺少通道: " + ", ".join(missing)
+            )
+
+    def power_off_main_amplifier(self, *, timeout_s: float = 10.0) -> None:
+        """统一安全关断：RF OFF -> Driver 组内逆序 -> DUT 安全规则。
+
+        一处失败继续尝试其余可安全关断的组，保留失败明细与待重试通道；未确认关闭
+        的通道留在会话的“可能已上电”集合里，供下一次 ``close_all`` 重试。
+        """
+        errors: list = []
+        try:
+            self.rf_output_off(timeout_s=timeout_s)
+            self.confirm_rf_off(timeout_s=timeout_s)
+        except (DeviceCapabilityError, InstrumentSafetyError, OSError, RuntimeError, ValueError) as error:
+            # RF 关闭失败仍继续处理电源；异常分类保留给清理记录。
+            errors.append(FailureRecord("rf_output_off", error))
+        for group in ("driver", "dut"):
+            try:
+                self._power_off_group(group, timeout_s=timeout_s)
+            except (DeviceCapabilityError, InstrumentSafetyError, OSError, RuntimeError, ValueError) as error:
+                # 一组失败不阻止尝试其余组。
+                errors.append(FailureRecord(f"power_off_{group}", error))
+        if errors:
+            raise PowerControlError("主功放统一安全关断存在失败", errors)
 
     def power_off_driver(self) -> None:
         self._power_off_group("driver")
@@ -351,13 +533,25 @@ class PortMeasurementAdapter:
         self._power_off_group("dut")
 
     def _power_off_group(self, group: str, *, timeout_s: float = 10.0) -> None:
-        channels = self._active_power_groups.get(group)
+        channels = self._possible_power_groups.get(group)
         if not channels:
             return
         # 关断交给会话执行：会话同时维护“可能已上电”的全局集合，失败的通道会
         # 留在集合里，供下一次清理重试，而不是只存在于这个适配器实例中。
-        self.session.power_off(channels=channels, timeout_s=timeout_s)
-        self._active_power_groups.pop(group, None)
+        try:
+            self.session.power_off(channels=channels, timeout_s=timeout_s)
+        finally:
+            remaining = set(self.session.possible_power_channels)
+            unsettled = tuple(channel for channel in channels if channel in remaining)
+            self._confirmed_power_off_channels.update(
+                token for token in channels if token not in remaining
+            )
+            if unsettled:
+                self._possible_power_groups[group] = unsettled
+            else:
+                self._possible_power_groups.pop(group, None)
+        self._confirmed_power_off_channels.update(channels)
+        self._possible_power_groups.pop(group, None)
         if group in self._powered_group_order:
             self._powered_group_order.remove(group)
 
@@ -380,7 +574,7 @@ class PortMeasurementAdapter:
                     self.session.set_rf_enabled(False, timeout_s=timeout_s)
                 except Exception as error:
                     errors.append(error)
-        # 会话按全局上电顺序的逆序关闭所有“可能已上电”的通道（先 DUT、后驱放，
+        # 会话按全局上电顺序的逆序关闭所有“可能已上电”的通道（先驱放、后 DUT，
         # 组内再逆序）；不在这里重复遍历电源组，避免一次 close_all 里对同一通道
         # 发起两轮关断。会话关闭失败时保留通道记录，下一次 close_all 会重试。
         try:

@@ -134,6 +134,33 @@ class RecordingSafetyCleanup:
         return record
 
 
+class MainAmplifierPowerTestDouble:
+    """Provide the unified main-power port shape for minimal instrument doubles."""
+
+    def main_amplifier_power_plan(self) -> tuple[str, ...]:
+        return tuple(getattr(self, "main_amplifier_channels", ()))
+
+    def power_on_main_amplifier(self, *, check_cancelled=None) -> tuple[str, ...]:
+        if check_cancelled is not None:
+            check_cancelled()
+        if getattr(self, "main_amplifier_driver_enabled", False):
+            self.setup_driver_amplifier_power()
+        self.setup_dut_power()
+        self.power_on_sequence()
+        if getattr(self, "main_amplifier_driver_enabled", False):
+            self.power_on_driver()
+        return self.main_amplifier_power_plan()
+
+    def verify_main_amplifier_power(self, *, check_cancelled=None) -> None:
+        if check_cancelled is not None:
+            check_cancelled()
+
+    def power_off_main_amplifier(self, *, timeout_s: float = 10.0) -> None:
+        if getattr(self, "main_amplifier_driver_enabled", False):
+            self.power_off_driver()
+        self.power_off_sequence()
+
+
 def safety_cleanup_for(instrument):
     """返回测量请求使用的清理端口：有设备时用真实适配器，否则用无动作替身。"""
     from instrument.flow.cleanup import SafetyCleanupAdapter

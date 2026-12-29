@@ -59,6 +59,15 @@ class _Instrument:
     def setup_driver_amplifier_power(self): pass
     def power_on_driver(self): pass
     def power_off_driver(self): pass
+    def main_amplifier_power_plan(self): return ()
+    def power_on_main_amplifier(self, *, check_cancelled=None):
+        if check_cancelled is not None:
+            check_cancelled()
+        return ()
+    def verify_main_amplifier_power(self, *, check_cancelled=None):
+        if check_cancelled is not None:
+            check_cancelled()
+    def power_off_main_amplifier(self, *, timeout_s=10.0): pass
     def close_all(self, close_rf=False):
         self.close_calls += 1
         return []

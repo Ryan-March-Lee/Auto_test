@@ -190,7 +190,7 @@ class ChannelRoutingTests(unittest.TestCase):
             routing.driver_power_plan.tokens,
             ("DP8B0950/CH1", "DP8B0950/CH2"),
         )
-        self.assertEqual(routing.all_channels, routing.driver_power_plan.tokens + routing.dut_power_plan.tokens)
+        self.assertEqual(routing.all_channels, routing.dut_power_plan.tokens + routing.driver_power_plan.tokens)
         self.assertEqual(routing.dut_power_plan.channels[1].voltage_v, 28.0)
 
     def test_log_text_uses_the_short_label_and_routing_keeps_the_token(self):
@@ -236,10 +236,10 @@ class ChannelRoutingTests(unittest.TestCase):
         self.assertEqual(
             routing.emergency_channels,
             (
-                (1, "DP8B1519/CH2"),
                 (1, "DP8B1519/CH1"),
-                (0, "DP8B0950/CH2"),
+                (1, "DP8B1519/CH2"),
                 (0, "DP8B0950/CH1"),
+                (0, "DP8B0950/CH2"),
             ),
         )
 
@@ -252,7 +252,7 @@ class ChannelRoutingTests(unittest.TestCase):
         self.assertNotIn("DP8B1519/CH3", routing.channel_labels)
         self.assertEqual(
             [token for _index, token in routing.emergency_channels],
-            ["DP8B1519/CH2", "DP8B1519/CH1"],
+            ["DP8B1519/CH1", "DP8B1519/CH2"],
         )
 
     def test_channel_role_is_neither_required_nor_used_for_order(self):

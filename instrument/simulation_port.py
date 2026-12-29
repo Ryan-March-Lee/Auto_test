@@ -465,6 +465,44 @@ class SimulationRunPort:
         self._dut_powered = False
         self._record("power_off_sequence")
 
+    def main_amplifier_power_plan(self) -> tuple[str, ...]:
+        """从当前冻结主功放读数取得完整通道范围，不推断生产电源路由。"""
+        self._require_stage(MeasurementType.AMPLIFIER, "读取主功放供电计划")
+        readings = self._active_readings
+        if readings is None:
+            raise SimulationPortStateError("主功放仿真读数尚未激活")
+        payload = readings.payload
+        frequency = next(iter(payload.frequencies.values()))
+        return tuple(frequency.points[0].voltages)
+
+    def power_on_main_amplifier(self, *, check_cancelled=None) -> tuple[str, ...]:
+        """记录统一主功放上电；仿真只更新内部状态。"""
+        self._require_open("主功放上电")
+        if check_cancelled is not None:
+            check_cancelled()
+        channels = self.main_amplifier_power_plan()
+        self._dut_powered = True
+        self._driver_powered = True
+        self._record("power_on_main_amplifier")
+        return channels
+
+    def verify_main_amplifier_power(self, *, check_cancelled=None) -> None:
+        """核对冻结读数中的完整通道集合，并记录模拟放行检查。"""
+        self._require_open("核验主功放供电")
+        if check_cancelled is not None:
+            check_cancelled()
+        if not self._dut_powered:
+            raise SimulationPortStateError("主功放 DUT 供电尚未登记")
+        self.main_amplifier_power_plan()
+        self._record("verify_main_amplifier_power")
+
+    def power_off_main_amplifier(self, *, timeout_s: float = 10.0) -> None:
+        """记录统一主功放关断；仿真只更新内部状态。"""
+        self._require_open("主功放下电")
+        self._driver_powered = False
+        self._dut_powered = False
+        self._record("power_off_main_amplifier")
+
     # -- 读数：按激活阶段解释冻结读数 ---------------------------------------
 
     def measure_power_with_average(self) -> float:

@@ -11,10 +11,10 @@ from infrastructure.persistence.json_result_repository import save_measurement_m
 from analysis.reporting import export_csv, render_html_report
 from release_manifest import build_manifest
 from tests.contract_doubles import amplifier_inputs
-from tests.fakes import safety_cleanup_for
+from tests.fakes import MainAmplifierPowerTestDouble, safety_cleanup_for
 
 
-class _Instrument:
+class _Instrument(MainAmplifierPowerTestDouble):
     signal_gen = object()
 
     def __init__(self):

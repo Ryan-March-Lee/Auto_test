@@ -175,6 +175,7 @@ class AmplifierMeasurementUseCase:
         self.sleep_fn = time.sleep if sleep_fn is None else sleep_fn
         self._token = request.cancellation_token or CancellationToken()
         self._resume_store = resume_store
+        options = request.safety_options if isinstance(request.safety_options, Mapping) else {}
         self._service = AmplifierMeasurementService(
             self.inputs,
             self.inst_ctrl,
@@ -196,13 +197,13 @@ class AmplifierMeasurementUseCase:
             grid=grid,
             resume_safety_check_passed=resume_safety_check_passed,
             resume_explicit_continue=resume_explicit_continue,
+            power_ready_handoff=options.get("power_ready_handoff"),
         )
         self.measurement_results: dict[str, Any] = {}
         self.last_result: MeasurementResult | None = None
         self.last_partial_result: MeasurementResult | None = None
         self.last_partial_error: BaseException | None = None
         self._partial_saved = False
-        options = request.safety_options if isinstance(request.safety_options, Mapping) else {}
         self._lease = lease if lease is not None else options.get("resume_lease")
         self._session_ownership = session_ownership
         self._interruptions = MeasurementInterruptionCoordinator(

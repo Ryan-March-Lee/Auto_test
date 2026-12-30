@@ -493,7 +493,7 @@ Rectangle {
                     text: root.form.state.finalizeText
                     highlighted: true
                     enabled: root.form.state.finalize
-                    ToolTip.visible: hovered
+                    ToolTip.visible: hovered && root.form.state.finalizeTip.length > 0
                     ToolTip.text: root.form.state.finalizeTip
                     visible: !root.form.state.connecting && !root.form.state.cleanupRequired
                         && !root.form.state.returnToMeasurement

@@ -1189,29 +1189,6 @@ QFrame#measurementHairline {
     max-height: 1px;
     min-height: 1px;
 }
-/* 结果面里的表格不再自带外框：面本身已经给出白底、细边与圆角，表格再画一层边框
-   就成了“卡片里套卡片”。表头底色、网格线、选中底色与行高仍全部保留。 */
-QFrame#measurementResultSurface QTableWidget,
-QFrame#measurementResultSurface QTableView {
-    border: none;
-    border-radius: 0;
-}
-/* 测量结果表：行高、等宽数字与行内数据条由 MeasurementTable / 委托负责；样式表只
-   统一交替行底色与表头，避免默认表格的浅灰行几乎看不见。 */
-QTableWidget#measurementResultTable {
-    alternate-background-color: $surface_sunken;
-    background-color: $surface;
-    gridline-color: transparent;
-}
-QTableWidget#measurementResultTable QHeaderView::section {
-    background-color: $surface_sunken;
-    border: none;
-    border-bottom: 1px solid $border;
-    color: $header_text;
-    font-size: $font_small;
-    font-weight: 600;
-    padding: 8px 9px;
-}
 /* 结果面底部的读数摘要：只给范围和最大值，并提醒条长只是相对大小。 */
 QLabel#measurementResultSummary {
     background-color: $surface_sunken;

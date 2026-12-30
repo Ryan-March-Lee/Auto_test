@@ -96,7 +96,6 @@ ColumnLayout {
         id: measurementStage
         objectName: "measurementStagePage"
         required property var session
-        property bool detailsVisible: false
         spacing: 12
         ColumnLayout {
             objectName: "measurementLeftPanel"
@@ -165,23 +164,12 @@ ColumnLayout {
             measurementInsets: true
             title: qsTr("测量结果")
             theme: root.theme
-            accessory: MeasurementButton {
-                objectName: "measurementResultDetails"
-                height: 28
-                theme: root.theme
-                ghost: true
-                checkable: true
-                visible: measurementStage.session.result.frequencies.length > 0
-                text: checked ? qsTr("收起明细") : qsTr("查看明细")
-                onToggled: measurementStage.detailsVisible = checked
-            }
             MeasurementResults {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 session: measurementStage.session
                 theme: root.theme
                 motionEnabled: root.wizard.motionEnabled
-                detailsVisible: measurementStage.detailsVisible
             }
         }
     }

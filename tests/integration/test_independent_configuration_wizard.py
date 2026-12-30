@@ -2041,10 +2041,9 @@ class IndependentWizardTests(unittest.TestCase):
                 expected = [point.cable_losses.to_mapping()[f"cable{index}"] for point in archived.points]
                 self.assertEqual(list(axis.lines[0].get_ydata()), expected)
             self.assertIn("归档", session.archivalText)
-            self.click("measurementResultDetails")
-            self.visible_control("measurementFrequency1")
-            self.assertIn("dB", quick_control(self.window, "measurementMetric线缆1").property("text"))
-            self.assertIn("dB", quick_control(self.window, "measurementMetric线缆4").property("text"))
+            metrics = {metric["label"]: metric["value"] for metric in session.result["metrics"]}
+            self.assertIn("dB", metrics["线缆1"])
+            self.assertIn("dB", metrics["线缆4"])
 
     def test_cable_live_frequency_follows_latest_sample_across_paths(self):
         self.wizard.motionEnabled = False
@@ -2064,18 +2063,17 @@ class IndependentWizardTests(unittest.TestCase):
             point(1.0, cable1=3)
             point(2.0, cable1=4)
             point(1.0, cable3=5)
-            self.click("measurementResultDetails")
             self.assertEqual(session.result["frequencies"], [1.0, 2.0])
             self.assertEqual(session.result["current"], 1.0)
-            self.assertTrue(self.visible_control("measurementFrequency1").property("highlighted"))
-            self.assertIn("5.000", quick_control(self.window, "measurementMetric线缆3").property("text"))
-            self.visible_control("measurementFrequencies")
-            self.click("measurementFrequency2")
-            self.assertTrue(self.visible_control("measurementFrequency2").property("highlighted"))
+            metrics = {metric["label"]: metric["value"] for metric in session.result["metrics"]}
+            self.assertIn("5.000", metrics["线缆3"])
+            session.selectFrequency(2.0)
+            self.assertEqual(session.result["current"], 2.0)
             point(1.0, cable3=6)
             self.assertEqual(session.result["current"], 2.0)
-            self.click("measurementFollowLatest")
-            self.assertIn("6.000", quick_control(self.window, "measurementMetric线缆3").property("text"))
+            session.followLatest()
+            metrics = {metric["label"]: metric["value"] for metric in session.result["metrics"]}
+            self.assertIn("6.000", metrics["线缆3"])
         finally:
             controller._state = ControllerState()
 
@@ -2250,9 +2248,6 @@ class IndependentWizardTests(unittest.TestCase):
                 self.assertEqual(command.cable_loss_digest, selected.digest)
             self.assertEqual(len(driver.plot.figure.axes), 2)
             self.assertTrue(driver.result["rows"])
-            self.click("measurementResultDetails")
-            self.assertEqual(self.visible_control("measurementResultTable").property("count"), len(driver.result["rows"]))
-            self.click("measurementResultDetails")
             self.assertIn("频点", workspace.rail.item("driver_mapping").summary)
             self.assertGreater(len(driver.result["frequencies"]), 1)
             first = driver.result["frequencies"][0]
@@ -2290,9 +2285,6 @@ class IndependentWizardTests(unittest.TestCase):
             controller.signals.data_update.disconnect(observe_live_band)
             self.assertEqual(len(amplifier.plot.figure.axes), 4)
             self.assertTrue(amplifier.result["rows"])
-            self.click("measurementResultDetails")
-            self.assertEqual(self.visible_control("measurementResultTable").property("count"), len(amplifier.result["rows"]))
-            self.click("measurementResultDetails")
             self.assertEqual(len(amplifier.result["frequencies"]), len(completed.frequencies))
             self.assertIn("归档", amplifier.archivalText)
             series, frequencies = result_plot_series(completed)

@@ -3,16 +3,15 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
-// 测量结果：与 Widgets 入口的结果面同一内容顺序与配色。
+// 测量结果：来源、可浏览频点的曲线与底部读数摘要。
 //
-// 线损显示来源、曲线和摘要；驱动映射与功放显示可浏览频点的曲线。
-// 独立窗口原有的详细数据通过标题栏入口按需展开。
+// 深色读数条、线损统计带，以及「查看明细」开关与其展开的表格 / 统计芯片行 /
+// 频点胶片条均已移除；续测安全确认横幅仍按需展开。
 ColumnLayout {
     id: root
     required property var session
     required property var theme
     required property bool motionEnabled
-    property bool detailsVisible: false
     readonly property var result: session.result
     readonly property bool cableLoss: session.key === "cable_loss"
     readonly property bool resumeLoaded: session.resumeLoaded === true
@@ -32,30 +31,6 @@ ColumnLayout {
         bottomPadding: 6
         color: root.theme.text_muted
         font.pointSize: root.theme.fontSmall
-    }
-
-    // ---- 线损页的统计芯片行 --------------------------------------------------
-    Flow {
-        Layout.fillWidth: true
-        visible: root.detailsVisible && root.cableLoss && root.result.frequencies.length > 0
-        spacing: 8
-        Repeater {
-            model: root.result.metrics
-            delegate: Label {
-                required property var modelData
-                objectName: "measurementMetric" + modelData.label
-                text: modelData.label + "  " + modelData.value
-                color: root.theme.text_secondary
-                font.pointSize: root.theme.fontSmall
-                padding: 6
-                background: Rectangle {
-                    color: root.theme.surface_sunken
-                    border.width: 1
-                    border.color: root.theme.border
-                    radius: root.theme.radiusControl
-                }
-            }
-        }
     }
 
     // ---- 已加载未完成阶段任务的续测位置与操作摘要 ----------------------------
@@ -354,27 +329,6 @@ ColumnLayout {
         }
     }
 
-    // ---- 频点胶片条 + 跟随最新 -----------------------------------------------
-    RowLayout {
-        Layout.fillWidth: true
-        visible: root.detailsVisible && root.cableLoss && root.result.frequencies.length > 0
-        spacing: 8
-        FrequencyStrip {
-            Layout.fillWidth: true
-            theme: root.theme
-            frequencies: root.result.frequencies
-            selectedIndex: frequencies.indexOf(root.result.current)
-            onFrequencySelected: frequency => root.session.selectFrequency(frequency)
-        }
-        MeasurementButton {
-            objectName: "measurementFollowLatest"
-            theme: root.theme
-            visible: root.result.browsing
-            text: qsTr("跟随最新")
-            onClicked: root.session.followLatest()
-        }
-    }
-
     PlotFrame {
         objectName: "measurementPlot"
         Layout.fillWidth: true
@@ -388,81 +342,6 @@ ColumnLayout {
         theme: root.theme
     }
 
-    // ---- 结果表：等宽数字、右对齐、带表头与横向网格 ----------------------------
-    RowLayout {
-        Layout.fillWidth: true
-        visible: (root.detailsVisible || root.resumeLoaded) && root.result.rows.length > 0
-        spacing: 0
-        Repeater {
-            model: root.result.columns
-            delegate: Label {
-                required property string modelData
-                Layout.fillWidth: true
-                Layout.preferredWidth: 1
-                text: modelData
-                font.pointSize: root.theme.fontSmall
-                font.weight: Font.DemiBold
-                color: root.theme.header_text
-                horizontalAlignment: Text.AlignRight
-                topPadding: 6
-                bottomPadding: 6
-            }
-        }
-    }
-    Rectangle {
-        Layout.fillWidth: true
-        Layout.preferredHeight: 1
-        visible: (root.detailsVisible || root.resumeLoaded) && root.result.rows.length > 0
-        color: root.theme.border
-    }
-    ListView {
-        id: resultTable
-        objectName: "measurementResultTable"
-        Layout.fillWidth: true
-        Layout.preferredHeight: Math.min(contentHeight, Math.max(0, Math.round(24 * 4.2)))
-        visible: (root.detailsVisible || root.resumeLoaded) && count > 0
-        clip: true
-        spacing: 0
-        model: root.result.rows
-        ScrollBar.vertical: ScrollBar { }
-        delegate: Column {
-            id: resultRow
-            required property var modelData
-            required property int index
-            width: resultTable.width - (resultTable.contentHeight > resultTable.height ? 12 : 0)
-            //: 交替行底色与 Widgets 的 measurementResultTable 一致。
-            Rectangle {
-                width: parent.width
-                height: rowLayout.implicitHeight
-                color: resultRow.index % 2 ? root.theme.surface_sunken : root.theme.surface
-                RowLayout {
-                    id: rowLayout
-                    anchors.fill: parent
-                    spacing: 0
-                    Repeater {
-                        model: resultRow.modelData
-                        delegate: Label {
-                            required property string modelData
-                            Layout.fillWidth: true
-                            Layout.preferredWidth: 1
-                            text: modelData
-                            color: root.theme.text
-                            font.family: root.theme.font_mono
-                            font.pointSize: root.theme.fontSmall
-                            horizontalAlignment: Text.AlignRight
-                            topPadding: 5
-                            bottomPadding: 5
-                        }
-                    }
-                }
-            }
-            Rectangle {
-                width: parent.width
-                height: 1
-                color: root.theme.table_grid
-            }
-        }
-    }
     Label {
         objectName: "measurementResultSummary"
         Layout.fillWidth: true

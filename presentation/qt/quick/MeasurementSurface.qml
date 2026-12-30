@@ -14,7 +14,6 @@ Item {
     required property var theme
     property string title: ""
     property bool measurementInsets: false
-    property alias accessory: headerAccessory.data
     default property alias content: surfaceContent.data
 
     implicitWidth: surfaceContent.implicitWidth + surfaceContent.anchors.leftMargin + surfaceContent.anchors.rightMargin
@@ -59,13 +58,5 @@ Item {
             font.pointSize: root.theme.fontSmall
             font.weight: Font.Bold
         }
-    }
-    Item {
-        id: headerAccessory
-        anchors.right: parent.right
-        anchors.rightMargin: 17
-        y: 7
-        width: childrenRect.width
-        height: childrenRect.height
     }
 }

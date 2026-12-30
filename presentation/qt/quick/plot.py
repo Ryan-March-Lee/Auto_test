@@ -33,6 +33,7 @@ class _PlotAdapter(QObject):
     zoom_requested = Signal(int)
     previous_requested = Signal()
     next_requested = Signal()
+    follow_latest_requested = Signal()
     frequency_selected = Signal(float)
 
     def __init__(self, parent, provider_name):
@@ -40,6 +41,7 @@ class _PlotAdapter(QObject):
         self._provider_name = provider_name
         self.revision = 0
         self.zoom_level = 0
+        self.wheel_zoomed = False
         self.has_data = False
         self._frequency_navigation = ((), -1, False)
 
@@ -53,7 +55,7 @@ class _PlotAdapter(QObject):
 
     @Property(bool, notify=changed)
     def canReset(self):
-        return self.zoom_level > 0
+        return self.zoom_level > 0 or self.wheel_zoomed
 
     @Slot(int)
     def zoom(self, delta):
@@ -81,6 +83,10 @@ class _PlotAdapter(QObject):
     def nextFrequency(self):
         self.next_requested.emit()
 
+    @Slot()
+    def followLatest(self):
+        self.follow_latest_requested.emit()
+
     @Slot(float)
     def selectFrequency(self, frequency):
         self.frequency_selected.emit(frequency)
@@ -101,6 +107,7 @@ class _AggPlot(PlotFigure):
         self._timer.timeout.connect(self.flush_pending)
         self._pending_record = None
         self._frame_failed = False
+        self._wheel_views = {}
 
     def _create_canvas(self, figure):
         return FigureCanvasAgg(figure)
@@ -110,7 +117,7 @@ class _AggPlot(PlotFigure):
 
     def _discard_canvas(self):
         self._pending_record = None
-        self._adapter.zoom_level = 0
+        self._reset_zoom()
 
     def invalidate_background(self):
         self._static_dirty = True
@@ -126,8 +133,13 @@ class _AggPlot(PlotFigure):
 
     def clear_plots(self):
         self._pending_record = None
-        self._adapter.zoom_level = 0
+        self._reset_zoom()
         super().clear_plots()
+
+    def _reset_zoom(self):
+        self._adapter.zoom_level = 0
+        self._adapter.wheel_zoomed = False
+        self._wheel_views.clear()
 
     def _request_draw(self):
         if self.isVisible() and not self._timer.isActive() and self._needs_frame():
@@ -149,7 +161,7 @@ class _AggPlot(PlotFigure):
             if snapshot is not None:
                 super().update_plot(snapshot())
                 if not any(panel.has_data for panel in self._panels):
-                    self._adapter.zoom_level = 0
+                    self._reset_zoom()
                 self._apply_zoom()
             self._publish_frame()
         except (ArithmeticError, AttributeError, MemoryError, OSError, RuntimeError, TypeError, ValueError):
@@ -182,7 +194,9 @@ class _AggPlot(PlotFigure):
         if not self._adapter.has_data:
             return
         level = max(0, min(6, self._adapter.zoom_level + delta)) if delta else 0
-        if level != self._adapter.zoom_level:
+        if level != self._adapter.zoom_level or (not delta and self._wheel_views):
+            if not delta:
+                self._reset_zoom()
             self._adapter.zoom_level = level
             self._apply_zoom()
             self.invalidate_background()
@@ -190,17 +204,78 @@ class _AggPlot(PlotFigure):
     def _apply_zoom(self):
         scale = 0.8 ** self._adapter.zoom_level
         for panel in self._panels:
-            for bounds, setter, getter in (
+            if not panel.has_data:
+                self._wheel_views.pop(panel.spec.key, None)
+            wheel_view = self._wheel_views.get(panel.spec.key)
+            for index, (bounds, setter, getter) in enumerate((
                 (panel.xlim, panel.axis.set_xlim, panel.axis.get_xlim),
                 (panel.ylim, panel.axis.set_ylim, panel.axis.get_ylim),
-            ):
+            ), start=1):
                 low, high = bounds
                 trim = (high - low) * (1 - scale) / 2 if panel.has_data else 0
-                limits = (low + trim, high - trim)
+                limits = wheel_view[index] if wheel_view else (low + trim, high - trim)
                 if getter() != limits:
                     setter(*limits)
                     self._static_dirty = True
             self._place_annotation(panel)
+        self._adapter.wheel_zoomed = bool(self._wheel_views)
+
+    def _panel_at(self, x, y):
+        frame = self._provider.frame
+        if not self.isVisible() or frame.isNull() or not (0 <= x <= 1 and 0 <= y <= 1):
+            return None
+        px, py = x * frame.width(), (1 - y) * frame.height()
+        return next(((panel, px, py) for panel in self._panels
+                     if panel.has_data and panel.axis.bbox.contains(px, py)), None)
+
+    def _zoom_at(self, x, y, delta):
+        hit = self._panel_at(x, y)
+        if hit is None or not delta:
+            return False
+        panel, px, py = hit
+        key = panel.spec.key
+        level = self._wheel_views.get(key, (0,))[0]
+        new_level = max(0, min(6, level + (1 if delta > 0 else -1)))
+        if new_level == level:
+            return True
+        if new_level == 0:
+            self._wheel_views.pop(key, None)
+        else:
+            cx, cy = panel.axis.transData.inverted().transform((px, py))
+            scale = 0.8 ** (new_level - level)
+            xlim = tuple(cx + (limit - cx) * scale for limit in panel.axis.get_xlim())
+            ylim = tuple(cy + (limit - cy) * scale for limit in panel.axis.get_ylim())
+            self._wheel_views[key] = new_level, xlim, ylim
+        self._apply_zoom()
+        self.invalidate_background()
+        return True
+
+    def _point_at(self, x, y, radius_x, radius_y):
+        hit = self._panel_at(x, y)
+        if hit is None or radius_x <= 0 or radius_y <= 0:
+            return ""
+        panel, px, py = hit
+        frame = self._provider.frame
+        rx, ry = radius_x * frame.width(), radius_y * frame.height()
+        traces = list(panel.reference_lines.items())
+        if panel.line.get_visible() and panel.selected_frequency is not None:
+            traces.insert(0, (panel.selected_frequency, panel.line))
+        nearest = None
+        best_distance = 1.0
+        for frequency, line in traces:
+            points = line.get_xydata()
+            display = panel.axis.transData.transform(points)
+            for (vx, vy), (dx, dy) in zip(points, display):
+                distance = ((dx - px) / rx) ** 2 + ((dy - py) / ry) ** 2
+                if distance < best_distance and panel.axis.bbox.contains(dx, dy):
+                    nearest = frequency, vx, vy
+                    best_distance = distance
+        if nearest is None:
+            return ""
+        frequency, vx, vy = nearest
+        axis = panel.axis
+        return (f"{frequency:g} GHz\n{axis.get_xlabel()}  {vx:.3f}"
+                f"\n{axis.get_ylabel()}  {vy:.3f}")
 
 
 class QuickPlot(QObject, _AggPlot):
@@ -230,6 +305,14 @@ class QuickPlot(QObject, _AggPlot):
 
     def _frame_size(self):
         return self._size
+
+    @Slot(float, float, int, result=bool)
+    def zoomAt(self, x, y, delta):
+        return self._zoom_at(x, y, delta)
+
+    @Slot(float, float, float, float, result=str)
+    def pointAt(self, x, y, radius_x, radius_y):
+        return self._point_at(x, y, radius_x, radius_y)
 
     @Slot(bool, float, float, float)
     def setViewport(self, visible, width, height, ratio):

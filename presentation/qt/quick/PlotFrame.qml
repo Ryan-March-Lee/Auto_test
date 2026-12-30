@@ -14,8 +14,8 @@ ColumnLayout {
     required property var theme
     property var plot: null
     property bool frequencyNavigation: false
-    //: 实时测量结果页不提供缩放；历史结果页与共享曲线组件保留该能力。
     property bool zoomControls: true
+    property bool traceInteraction: false
     readonly property real plotHeight: frame.height
     readonly property real pixelRatio: Screen.devicePixelRatio
     readonly property bool viewportVisible: visible && Window.window !== null && Window.window.visible
@@ -64,6 +64,20 @@ ColumnLayout {
                 enabled: root.adapter.frequencyIndex < root.adapter.frequencies.length - 1
                     || root.adapter.frequencyBrowsing
                 onClicked: root.adapter.nextFrequency()
+            }
+            MeasurementButton {
+                objectName: "plotFollowLatest"
+                visible: root.traceInteraction && root.adapter.frequencyBrowsing
+                theme: root.theme
+                text: qsTr("跟随实时")
+                onClicked: root.adapter.followLatest()
+            }
+            MeasurementButton {
+                objectName: "plotResetWheelZoom"
+                visible: root.traceInteraction && root.adapter.canReset
+                theme: root.theme
+                text: qsTr("复位缩放")
+                onClicked: root.adapter.zoom(0)
             }
         }
     }
@@ -130,6 +144,7 @@ ColumnLayout {
             color: root.theme.card_shadow
         }
         Image {
+            id: image
             objectName: "plotFrame"
             anchors.fill: parent
             anchors.margins: 1
@@ -138,6 +153,56 @@ ColumnLayout {
             asynchronous: false
             fillMode: Image.PreserveAspectFit
             Accessible.name: qsTr("测量曲线")
+
+            MouseArea {
+                id: pointer
+                objectName: "plotPointer"
+                anchors.fill: parent
+                enabled: root.traceInteraction && root.plot !== null
+                acceptedButtons: Qt.NoButton
+                hoverEnabled: enabled
+
+                function imageX(x) {
+                    return (x - (width - image.paintedWidth) / 2) / image.paintedWidth;
+                }
+                function imageY(y) {
+                    return (y - (height - image.paintedHeight) / 2) / image.paintedHeight;
+                }
+
+                onWheel: wheel => {
+                    const delta = wheel.angleDelta.y || wheel.pixelDelta.y;
+                    wheel.accepted = image.paintedWidth > 0 && image.paintedHeight > 0
+                        && root.plot.zoomAt(imageX(wheel.x), imageY(wheel.y), delta);
+                }
+
+                readonly property string pointText: {
+                    if (!enabled || !containsMouse || !image.source.toString()
+                        || image.paintedWidth <= 0 || image.paintedHeight <= 0)
+                        return "";
+                    return root.plot.pointAt(imageX(mouseX), imageY(mouseY),
+                                             8 / image.paintedWidth, 8 / image.paintedHeight);
+                }
+
+                Rectangle {
+                    id: pointTip
+                    visible: pointer.pointText !== ""
+                    x: Math.max(0, Math.min(pointer.mouseX + 12, pointer.width - width))
+                    y: pointer.mouseY + height + 12 <= pointer.height
+                        ? pointer.mouseY + 12 : Math.max(0, pointer.mouseY - height - 12)
+                    width: pointLabel.implicitWidth + 16
+                    height: pointLabel.implicitHeight + 12
+                    radius: 6
+                    color: root.theme.tooltip_bg
+                    border.color: root.theme.tooltip_border
+
+                    Label {
+                        id: pointLabel
+                        anchors.centerIn: parent
+                        color: root.theme.tooltip_text
+                        text: pointer.pointText
+                    }
+                }
+            }
         }
     }
 }

@@ -1046,7 +1046,7 @@ class CalibratedSession(MeasurementSession):
             selection=lambda: self._calibration,
             requires_driver_mapping=self.requires_driver_mapping,
         )
-        self._buffer = self.buffer_type()
+        self._buffer = self.buffer_type(follow_arrivals=True)
         self._plot = QuickPlot(kind.value, self, panels)
         self._result = {"overview": [], "metrics": self.readout_metrics({}, ()), "frequencies": [], "current": 0.0,
                         "active": False,
@@ -1055,6 +1055,7 @@ class CalibratedSession(MeasurementSession):
         self._result_timer.timeout.connect(self.flush_results)
         self._plot.adapter.previous_requested.connect(self.previous_frequency)
         self._plot.adapter.next_requested.connect(self.next_frequency)
+        self._plot.adapter.follow_latest_requested.connect(self.followLatest)
         self._plot.adapter.frequency_selected.connect(self.selectFrequency)
 
     plot = Property(QObject, lambda self: self._plot, constant=True)
@@ -1203,7 +1204,10 @@ class CalibratedSession(MeasurementSession):
             frequencies, self._buffer.current_index, self._buffer.user_browsing,
         )
         self._plot.set_target_bands(self._buffer.bands_for(record.get("frequency")))
-        self._plot.update_plot(record)
+        self._plot.update_plot_snapshot(lambda: {
+            "frequency": record.get("frequency"),
+            "frequency_records": self._buffer.data.values(),
+        })
         self._plot.flush_pending()
         headline = frequency_headline(len(frequencies)) if frequencies else ""
         self.workspace.rail.set_summary(self.kind.value, headline)

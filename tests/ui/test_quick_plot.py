@@ -6,7 +6,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtCore import QCoreApplication, QEvent, QSize
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QSize, Qt
+from PySide6.QtGui import QMouseEvent, QWheelEvent
 from PySide6.QtQuick import QQuickItem
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -157,6 +158,77 @@ ApplicationWindow {{
         chart.flush_pending()
         self.assertGreater(chart.adapter.revision, revision)
         self.assertEqual(len(chart._overlay_regions), 1)
+
+    def test_frequency_traces_can_be_read_and_zoomed_while_measurement_updates(self):
+        host = QmlTestHost()
+        self.addCleanup(destroy_widgets, host)
+        chart = QuickPlot("traces", host, panels=("input_output", "gain"), draw_interval_ms=0)
+        chart.register_provider(host.engine())
+        host.load_component("PlotFrame.qml", {
+            "plot": chart, "adapter": chart.adapter, "zoomControls": False,
+            "traceInteraction": True, "frequencyNavigation": True,
+        })
+        host.resize(840, 500)
+        host.show()
+        chart.adapter.set_frequency_navigation([2.4, 3.5], 1, False)
+        self.app.processEvents()
+        # QQuickWidget's offscreen window is hidden, unlike the production window.
+        chart.setViewport(True, host.width(), host.rootObject().property("plotHeight"), 1.0)
+
+        def update(selected, inputs, outputs):
+            chart.update_plot({"frequency": selected, "frequency_records": [
+                {"frequency": 2.4, "sweep_data": {
+                    "input_power_dut": [-20, -10], "output_power_dut": [10, 20], "gain": [30, 30],
+                }},
+                {"frequency": 3.5, "sweep_data": {
+                    "input_power_dut": inputs, "output_power_dut": outputs, "gain": [25] * len(inputs),
+                }},
+            ]})
+            chart.flush_pending()
+
+        update(3.5, [-20, -10], [5, 15])
+        self.assertTrue(wait_for_quick(lambda: chart.adapter.has_data))
+        panel, gain_panel = chart._panels
+        self.assertEqual([panel.selected_frequency, gain_panel.selected_frequency], [3.5, 3.5])
+        self.assertEqual(list(panel.reference_lines), [2.4])
+
+        frame = quick_control(host, "plotFrame")
+        pointer = quick_control(host, "plotPointer")
+        px, py = panel.axis.transData.transform((-20, 10))
+        width, height = frame.property("paintedWidth"), frame.property("paintedHeight")
+        pos = frame.mapToScene(QPointF(
+            (frame.width() - width) / 2 + px / chart._provider.frame.width() * width,
+            (frame.height() - height) / 2 + (1 - py / chart._provider.frame.height()) * height,
+        ))
+        global_pos = QPointF(host.mapToGlobal(pos.toPoint()))
+        move = QMouseEvent(QEvent.Type.MouseMove, pos, global_pos, Qt.NoButton, Qt.NoButton, Qt.NoModifier)
+        self.app.sendEvent(host, move)
+        self.assertIn("2.4 GHz", pointer.property("pointText"))
+        self.assertIn("输入功率 (dBm)  -20.000", pointer.property("pointText"))
+
+        original_limits = panel.axis.get_xlim()
+        gain_limits = gain_panel.axis.get_xlim()
+        wheel = QWheelEvent(pos, global_pos, QPoint(), QPoint(0, 120), Qt.NoButton,
+                            Qt.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+        self.app.sendEvent(host, wheel)
+        chart.flush_pending()
+        zoomed_limits = panel.axis.get_xlim()
+        self.assertNotEqual(zoomed_limits, original_limits)
+        self.assertEqual(gain_panel.axis.get_xlim(), gain_limits)
+        self.assertAlmostEqual(panel.axis.transData.transform((-20, 10))[0], px)
+
+        chart.adapter.set_frequency_navigation([2.4, 3.5], 0, True)
+        update(2.4, [-20, -10, 2], [5, 15, 27])
+        self.assertEqual(panel.selected_frequency, 2.4)
+        self.assertEqual(list(panel.reference_lines[3.5].get_ydata()), [5, 15, 27])
+        self.assertEqual(panel.axis.get_xlim(), zoomed_limits)
+        click_quick_control(host, "plotResetWheelZoom")
+        chart.flush_pending()
+        self.assertGreater(panel.axis.get_xlim()[1], 2)
+        chart.clear_plots()
+        chart.flush_pending()
+        self.assertEqual(panel.reference_lines, {})
+        self.assertFalse(chart.adapter.has_data)
 
     def test_plot_without_zoom_controls_keeps_fitted_frame_and_refreshes_data(self):
         chart = _TestPlotHost(panels=CABLE_LOSS_PANELS, zoom_controls=False)

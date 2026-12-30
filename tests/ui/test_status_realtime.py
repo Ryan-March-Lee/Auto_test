@@ -18,6 +18,19 @@ from tests.support.qt_cleanup import destroy_widgets
 
 
 class RealtimeBufferTests(unittest.TestCase):
+    def test_arrival_tracking_keeps_frequency_list_sorted_during_manual_browsing(self):
+        buffer = RealtimeMeasurementBuffer(follow_arrivals=True)
+        buffer.store({"frequency": 5.8})
+        buffer.store({"frequency": 2.4})
+        self.assertEqual(buffer.frequencies, [2.4, 5.8])
+        self.assertEqual(buffer.current()["frequency"], 2.4)
+        self.assertTrue(buffer.select(1))
+        self.assertTrue(buffer.user_browsing)
+        buffer.store({"frequency": 3.5})
+        self.assertEqual(buffer.current()["frequency"], 5.8)
+        buffer.follow_latest()
+        self.assertEqual(buffer.current()["frequency"], 3.5)
+
     def test_sorts_frequencies_and_follows_latest_until_user_browses(self):
         buffer = RealtimeMeasurementBuffer()
         buffer.store({"frequency": "5.8", "value": 1})

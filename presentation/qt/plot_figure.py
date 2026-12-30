@@ -174,6 +174,8 @@ class _PanelArtists:
     marker: Any
     hint: Any | None
     annotation: Any | None = None
+    reference_lines: dict[float, Any] = field(default_factory=dict)
+    selected_frequency: float | None = None
     bands: list[Any] = field(default_factory=list)
     xlim: tuple[float, float] = (0.0, 1.0)
     ylim: tuple[float, float] = (0.0, 1.0)
@@ -183,7 +185,7 @@ class _PanelArtists:
 
     def dynamics(self) -> list[Any]:
         """需要每帧重画的艺术家；没有数据的面板只有隐藏的空曲线。"""
-        artists = [self.line, self.marker]
+        artists = [*self.reference_lines.values(), self.line, self.marker]
         if self.annotation is not None:
             artists.append(self.annotation)
         return artists
@@ -581,7 +583,12 @@ class PlotFigure:
         try:
             series: dict[str, tuple[list[float], list[float]] | None]
             has_output = False
-            if "series" in data:
+            static_changed = False
+            if "frequency_records" in data:
+                static_changed, has_output = self._apply_frequency_records(
+                    data["frequency_records"], data.get("frequency"),
+                )
+            elif "series" in data:
                 # 调用方已经按面板键准备好 (x, y) 序列（线损页的“线损 vs 频率”）。
                 series = self._direct_series(data.get("series"))
             else:
@@ -589,12 +596,13 @@ class PlotFigure:
                 if not isinstance(sweep, Mapping):
                     sweep = {}
                 series, has_output = self._sweep_series(sweep)
-            static_changed = False
-            for panel in self._panels:
-                static_changed = (
-                    self._apply_series(panel, series.get(panel.spec.key), data.get("marker_frequency"))
-                    or static_changed
-                )
+            if "frequency_records" not in data:
+                for panel in self._panels:
+                    self._remove_reference_lines(panel)
+                    static_changed = (
+                        self._apply_series(panel, series.get(panel.spec.key), data.get("marker_frequency"))
+                        or static_changed
+                    )
             # 增益图的横轴是输出功率；没有输出功率时退回“测量点”。面板不在时跳过。
             gain_panel = self._panel("gain")
             if gain_panel is not None and has_output != self._output_axis:
@@ -607,6 +615,52 @@ class PlotFigure:
         except Exception as error:  # noqa: BLE001 - 绘图失败不得中断测量线程
             # 绘图是展示副作用：失败记日志并保持上一帧，不向测量线程抛出。
             logger.warning("绘图更新失败: %s", error)
+
+    def _apply_frequency_records(self, records, selected_frequency):
+        """叠加同一指标的各频点，并让每个子图使用所有迹线的量程。"""
+        sweeps = {
+            record["frequency"]: self._sweep_series(record["sweep_data"])
+            for record in records
+            if isinstance(record.get("sweep_data"), Mapping)
+        }
+        # 同一个增益子图只使用一种横轴，避免把点序号混入输出功率坐标。
+        has_output = not sweeps or any(has_output for _, has_output in sweeps.values())
+        static_changed = False
+        for panel in self._panels:
+            traces = {}
+            for frequency, (series, uses_output) in sweeps.items():
+                values = series.get(panel.spec.key)
+                if values is not None and (panel.spec.key != "gain" or uses_output == has_output):
+                    traces[frequency] = values
+            selected = traces.pop(selected_frequency, None)
+            for frequency in panel.reference_lines.keys() - traces.keys():
+                panel.reference_lines.pop(frequency).remove()
+            for frequency, (xs, ys) in traces.items():
+                line = panel.reference_lines.get(frequency)
+                if line is None:
+                    line = panel.axis.plot([], [], color="#929292", alpha=0.65, marker="o",
+                                           markersize=2, linewidth=1.1, zorder=1.8)[0]
+                    panel.reference_lines[frequency] = line
+                if list(line.get_xdata()) != xs or list(line.get_ydata()) != ys:
+                    line.set_data(xs, ys)
+
+            panel.selected_frequency = selected_frequency if selected is not None else None
+            static_changed = self._apply_series(panel, selected) or static_changed
+            if traces and not panel.has_data:
+                panel.has_data = True
+                panel.hint.remove()
+                panel.hint = None
+                static_changed = True
+            for xs, ys in traces.values():
+                static_changed = self._expand_view(panel, xs, ys) or static_changed
+        return static_changed, has_output
+
+    @staticmethod
+    def _remove_reference_lines(panel: _PanelArtists) -> None:
+        for line in panel.reference_lines.values():
+            line.remove()
+        panel.reference_lines.clear()
+        panel.selected_frequency = None
 
     def _direct_series(
         self, series: Any
@@ -675,6 +729,12 @@ class PlotFigure:
         轴标签切换和量程扩展属于静态内容变化，各只发生一次。
         """
         if series is None:
+            if panel.reference_lines:
+                panel.line.set_visible(False)
+                panel.marker.set_visible(False)
+                if panel.annotation is not None:
+                    panel.annotation.set_visible(False)
+                return False
             if not panel.has_data and panel.hint is not None:
                 return False
             panel.has_data = False
@@ -807,7 +867,8 @@ class PlotFigure:
         x_low, x_high = panel.xlim
         y_low, y_high = panel.ylim
         if (
-            x_low <= min(xs)
+            panel.view_from_data
+            and x_low <= min(xs)
             and max(xs) <= x_high
             and y_low <= min(ys)
             and max(ys) <= y_high
@@ -842,6 +903,7 @@ class PlotFigure:
         """清空数据、目标带与视窗，回到“等待数据”空态（可视化页统一入口）。"""
         for panel in self._panels:
             self._remove_bands(panel)
+            self._remove_reference_lines(panel)
             panel.line.set_data([], [])
             panel.line.set_visible(False)
             panel.marker.set_data([], [])
@@ -920,7 +982,7 @@ class PlotFigure:
         """Restore the cached background and redraw dynamic artists."""
         self.canvas.restore_region(self._background)
         for panel in self._panels:
-            for artist in (panel.line, panel.marker):
+            for artist in (*panel.reference_lines.values(), panel.line, panel.marker):
                 if artist.get_visible():
                     self.figure.draw_artist(artist)
         # 目标带标签在完整绘制里盖住曲线：先画曲线，再恢复它们的区域，

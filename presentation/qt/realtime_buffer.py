@@ -27,9 +27,11 @@ def normalize_frequency(value: Any) -> float | None:
 class RealtimeMeasurementBuffer:
     """按频率保存实时数据，并维护用户浏览与自动跟随语义。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, follow_arrivals: bool = False) -> None:
         self._data: dict[str, dict[str, Any]] = {}
         self._frequencies: list[float] = []
+        self._follow_arrivals = follow_arrivals
+        self._latest_frequency: float | None = None
         self.current_index = 0
         self.user_browsing = False
 
@@ -56,11 +58,12 @@ class RealtimeMeasurementBuffer:
         normalized = dict(value)
         normalized["frequency"] = frequency
         self._data[key] = normalized
+        self._latest_frequency = frequency
         if frequency not in self._frequencies:
             self._frequencies.append(frequency)
             self._frequencies.sort()
         if not self.user_browsing and self._frequencies:
-            self.current_index = len(self._frequencies) - 1
+            self.current_index = self._latest_index()
         elif current_frequency is not None:
             self.current_index = self._frequencies.index(current_frequency)
         return True
@@ -76,7 +79,7 @@ class RealtimeMeasurementBuffer:
         if self.current_index <= 0:
             return self.current()
         self.current_index -= 1
-        self.user_browsing = True
+        self.user_browsing = self.current_index != self._latest_index()
         return self.current()
 
     def next(self) -> dict[str, Any] | None:
@@ -85,7 +88,7 @@ class RealtimeMeasurementBuffer:
             self.follow_latest()
             return self.current()
         self.current_index += 1
-        self.user_browsing = self.current_index != len(self._frequencies) - 1
+        self.user_browsing = self.current_index != self._latest_index()
         return self.current()
 
     def index_of(self, value: Any) -> int | None:
@@ -110,14 +113,19 @@ class RealtimeMeasurementBuffer:
         if not 0 <= index < len(self._frequencies):
             return False
         self.current_index = index
-        self.user_browsing = index != len(self._frequencies) - 1
+        self.user_browsing = index != self._latest_index()
         return True
+
+    def _latest_index(self) -> int:
+        if self._follow_arrivals and self._latest_frequency is not None:
+            return self._frequencies.index(self._latest_frequency)
+        return len(self._frequencies) - 1
 
     def follow_latest(self) -> None:
         """回到自动跟随最新频点的状态；空列表时保持索引 0。"""
         self.user_browsing = False
         if self._frequencies:
-            self.current_index = len(self._frequencies) - 1
+            self.current_index = self._latest_index()
 
     def bands_for(self, frequency: Any) -> tuple[Any, ...]:
         """某个频点的绘图目标带；没有目标带的测量类型返回空元组。
@@ -130,6 +138,7 @@ class RealtimeMeasurementBuffer:
     def clear(self) -> None:
         self._data.clear()
         self._frequencies.clear()
+        self._latest_frequency = None
         self.current_index = 0
         self.user_browsing = False
 
@@ -231,8 +240,8 @@ class AmplifierResults(RealtimeMeasurementBuffer):
     两处不会各算一份。Widgets 视图当前不绘制目标带，因此这里的状态不改变其画面。
     """
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, *, follow_arrivals: bool = False) -> None:
+        super().__init__(follow_arrivals=follow_arrivals)
         self._bands: dict[float, tuple[PlotTargetBand, ...]] = {}
         self._pending = False
 

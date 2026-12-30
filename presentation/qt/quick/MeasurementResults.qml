@@ -674,6 +674,7 @@ ColumnLayout {
         Layout.preferredHeight: 1
         frequencyNavigation: !root.cableLoss
         zoomControls: false
+        traceInteraction: !root.cableLoss
         plot: root.session.plot
         adapter: root.session.plot.adapter
         theme: root.theme

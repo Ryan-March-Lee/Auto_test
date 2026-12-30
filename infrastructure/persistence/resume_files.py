@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Mapping, Union
 
 from application.dto.resume import FrozenDocument, FrozenDocumentKind
+from infrastructure.filesystem.atomic_json import open_binary_atomic
 
 
 PathLike = Union[str, Path]
@@ -102,6 +103,56 @@ def read_frozen_document_from_file(
     )
 
 
+def write_frozen_bytes_snapshot(
+    destination: PathLike,
+    body: bytes,
+    *,
+    allowed_root: PathLike,
+    overwrite: bool = False,
+) -> Path:
+    """把冻结原始字节原子写入运行容器内的受控路径，拒绝越界与静默覆盖。"""
+    if not isinstance(body, bytes):
+        raise TypeError("body 必须是 bytes")
+    target = Path(destination)
+    root = Path(allowed_root).expanduser().resolve()
+    parent = target.parent.resolve()
+    if parent != root and root not in parent.parents:
+        raise ValueError(f"冻结快照目标越出运行容器受控根: {target}")
+    if target.is_symlink():
+        raise ValueError(f"冻结快照目标不能是链接: {target}")
+    if target.exists() and not overwrite:
+        raise FileExistsError(f"冻结快照已存在，不允许覆盖: {target}")
+    parent.mkdir(parents=True, exist_ok=True)
+    with open_binary_atomic(target) as handle:
+        handle.write(body)
+    return target
+
+
+def read_verified_bytes_snapshot(
+    path: PathLike,
+    *,
+    expected_sha256: str,
+    expected_size_bytes: int,
+    allowed_root: PathLike,
+) -> bytes:
+    """只读校验冻结字节快照：受控根内、普通文件、SHA-256 与大小均匹配。"""
+    target = Path(path)
+    root = Path(allowed_root).expanduser().resolve()
+    if target.is_symlink():
+        raise ValueError(f"冻结快照不能是链接: {target}")
+    resolved = target.resolve()
+    if resolved.parent != root and root not in resolved.parents:
+        raise ValueError(f"冻结快照越出运行容器受控根: {target}")
+    if not resolved.is_file():
+        raise FileNotFoundError(f"冻结快照不存在或不是普通文件: {target}")
+    body = resolved.read_bytes()
+    if len(body) != int(expected_size_bytes):
+        raise ValueError(f"冻结快照大小与登记不一致: {target}")
+    if sha256_bytes(body) != expected_sha256:
+        raise ValueError(f"冻结快照 SHA-256 与登记不一致: {target}")
+    return body
+
+
 def backup_resume_database(source_path: PathLike, destination_path: PathLike) -> Path:
     """用 SQLite 在线备份得到一致副本，返回写入后的目标路径。
 
@@ -132,8 +183,10 @@ __all__ = [
     "build_stage_config_document_body",
     "canonical_json_bytes",
     "read_frozen_document_from_file",
+    "read_verified_bytes_snapshot",
     "resume_companion_paths",
     "resume_files_present",
     "resume_store_path",
     "sha256_bytes",
+    "write_frozen_bytes_snapshot",
 ]

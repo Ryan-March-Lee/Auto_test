@@ -85,6 +85,23 @@ from tests.support.quick_controls import click_quick_control, quick_control
 from tests.support.quick_stage_rail import wait_for_quick
 
 
+def _wait_for_worker_quick(predicate, timeout_ms=1500):
+    """等待后台测量 worker 事件：处理 Qt 事件后让出 GIL。
+
+    Mock 线损启用持久断点后，worker 内 SQLite 提交是纯 Python/磁盘工作；
+    测试里若只用 ``QTest.qWait`` 忙等会饿死后台线程，导致本机慢盘上误超时。
+    """
+    deadline = monotonic() + timeout_ms / 1000
+    app = QCoreApplication.instance()
+    while not predicate():
+        if monotonic() >= deadline:
+            return False
+        if app is not None:
+            app.processEvents()
+        sleep(0.005)
+    return True
+
+
 class _SingleIdnProbe:
     def __init__(self, host, port, idn):
         self.key = (host, port)
@@ -1714,7 +1731,7 @@ class IndependentWizardTests(unittest.TestCase):
         run = coordinator.prepared_run
         controller = coordinator.controller
         port = coordinator.instrument_ctrl
-        self.assertTrue(run.run_directory.is_relative_to(paths.simulation_runs_root))
+        self.assertTrue(run.run_directory.is_relative_to(paths.simulation_resume_runs_root))
         workspace = wizard.workspace
         self.assertFalse(self.visible_control("stage_driver_mapping").isEnabled())
         cable = self.run_cable_loss(controller)
@@ -1782,7 +1799,7 @@ class IndependentWizardTests(unittest.TestCase):
         statuses = {name: stage.status.value for name, stage in manifest.stages.items()}
         self.assertEqual(statuses, {"cable_loss": "completed", "driver_mapping": "skipped", "amplifier": "completed"})
         self.assertIsNone(manifest.stages["driver_mapping"].result)
-        events = FileCleanupEvents(paths.simulation_runs_root).list_cleanup(run_id=run.run_id)
+        events = FileCleanupEvents(paths.simulation_resume_runs_root).list_cleanup(run_id=run.run_id)
         stage_cleanup = sorted((event.stage, event.cleanup.state.value) for event in events)
         self.assertEqual(stage_cleanup, [("amplifier", "succeeded"), ("cable_loss", "succeeded")])
         losses = json.loads(cable_path.read_text(encoding="utf-8"))["cable_losses"]
@@ -1820,7 +1837,7 @@ class IndependentWizardTests(unittest.TestCase):
         for image in images:
             self.assertTrue((report_path.parent / image).read_bytes().startswith(b"\x89PNG\r\n\x1a\n"), image)
 
-        stage_root = paths.simulation_paths.test_results_dir
+        stage_root = paths.simulation_resume_paths.test_results_dir
         files = {path.relative_to(stage_root).as_posix() for path in stage_root.rglob("*") if path.is_file()}
         self.assertFalse(list(stage_root.rglob("*.csv")), "阶段目录不得生成 CSV sidecar")
         self.assertFalse(list(stage_root.rglob("*_report.html")), "阶段目录不得生成报告 sidecar")
@@ -1835,7 +1852,7 @@ class IndependentWizardTests(unittest.TestCase):
 
     @staticmethod
     def stage_archive_hashes(paths):
-        root = paths.simulation_paths.test_results_dir
+        root = paths.simulation_resume_paths.test_results_dir
         return {path.relative_to(root).as_posix(): sha256(path.read_bytes()).hexdigest()
                 for path in root.rglob("*") if path.is_file()}
 
@@ -1860,7 +1877,7 @@ class IndependentWizardTests(unittest.TestCase):
               patch.object(coordinator._instrument_workers, "_connection_worker_factory", side_effect=AssertionError("仿真不得连接仪器"))):
             controller = self.enter_mock_measurement(bundled_data=False)
             run = coordinator.prepared_run
-            self.assertTrue(run.run_directory.is_relative_to(coordinator.paths.simulation_runs_root))
+            self.assertTrue(run.run_directory.is_relative_to(coordinator.paths.simulation_resume_runs_root))
             workspace = wizard.workspace
             workspace.navigate("driver_mapping")
             self.assertEqual(workspace.stage, "cable_loss")
@@ -1882,8 +1899,11 @@ class IndependentWizardTests(unittest.TestCase):
                 (controller.state.status, wizard.message, workspace.status.messages_list[-5:]),
             )
             self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
+            # Mock 线损启用持久断点后，路径 2 等待中的手动停止只关闭本次尝试并保留
+            # 可续测容器；阶段不写入终止的 CANCELLED 结果，也不暴露停止的部分结果。
             self.assertIs(run.run_repository.load_manifest(run.run_id).stages["cable_loss"].status,
-                          StageStatus.CANCELLED)
+                          StageStatus.RUNNING)
+            self.assertTrue((Path(run.run_directory) / "resume.sqlite3").is_file())
             workspace.navigate("visualization")
             view = workspace.history
             view.openPicker()
@@ -1938,8 +1958,8 @@ class IndependentWizardTests(unittest.TestCase):
 
     def wait_for_wiring(self, title):
         wiring = self.wizard.workspace.wiring
-        self.assertTrue(wait_for_quick(lambda: wiring.dialogOpen and title in wiring.title and wiring._ready,
-                                       timeout_ms=15000), self.wizard.message)
+        self.assertTrue(_wait_for_worker_quick(lambda: wiring.dialogOpen and title in wiring.title and wiring._ready,
+                                               timeout_ms=15000), self.wizard.message)
         return wiring
 
     def test_cable_wiring_cancel_and_close_during_path2_ignore_late_confirmation(self):
@@ -1984,7 +2004,7 @@ class IndependentWizardTests(unittest.TestCase):
             # Close before queued worker events can open the second dialog.
             click_quick_control(self.window, "acceptWiring")
             self.assertFalse(self.window.close())
-            self.assertTrue(wait_for_quick(lambda: controller.state.status is MeasurementStatus.WAITING_FOR_CONTINUE))
+            self.assertTrue(_wait_for_worker_quick(lambda: controller.state.status is MeasurementStatus.WAITING_FOR_CONTINUE, timeout_ms=15000))
             self.assertTrue(self.wizard.closeConfirmationOpen)
             self.assertFalse(wiring.dialogOpen)
             self.click("cancelWizardClose")
@@ -2000,7 +2020,7 @@ class IndependentWizardTests(unittest.TestCase):
             revision = wiring.revision
             click_quick_control(self.window, "acceptWiring")
             self.assertFalse(self.window.close())
-            self.assertTrue(wait_for_quick(lambda: controller.state.status is MeasurementStatus.WAITING_FOR_CONTINUE))
+            self.assertTrue(_wait_for_worker_quick(lambda: controller.state.status is MeasurementStatus.WAITING_FOR_CONTINUE, timeout_ms=15000))
             self.assertFalse(wiring.dialogOpen)
             self.click("confirmWizardClose")
             self.assertTrue(wait_for_quick(lambda: not self.window.isVisible()))
@@ -2370,11 +2390,12 @@ class IndependentWizardTests(unittest.TestCase):
                 report_path.resolve(),
                 (Path(run.run_directory) / "artifacts" / "amplifier_report.html").resolve(),
             )
-            # 该普通运行无阶段任务 SQLite 库（非新阶段任务归属）：主功放按已登记的 manifest
+            # Mock 线损启用持久断点后，本运行已有阶段任务 SQLite 库；主功放按已登记的 manifest
             # REPORT 权威定位可用；线损/驱放按 S4.3 无阶段任务库非主功放规则保持 NOT_APPLICABLE，
-            # 且只读定位不创建 resume.sqlite3、不改 manifest 与已登记产物。
+            # 且只读定位不得改写 resume.sqlite3、manifest 与已登记产物。
             db_path = Path(run.run_directory) / "resume.sqlite3"
-            self.assertFalse(db_path.exists())
+            self.assertTrue(db_path.is_file())
+            db_before_lookup = (db_path.read_bytes(), db_path.stat().st_mtime_ns)
             manifest_before_lookup = run.run_repository.load_manifest(run.run_id)
             amp_loc = view._reports.report_for_result(
                 f"stage::amplifier::{completed.measurement_id}"
@@ -2384,12 +2405,21 @@ class IndependentWizardTests(unittest.TestCase):
                 Path(amp_loc.location).resolve(),
                 (Path(run.run_directory) / "artifacts" / "amplifier_report.html").resolve(),
             )
-            for stage_name in ("cable_loss", "driver_mapping"):
-                rid = f"stage::{stage_name}::{stage_results[stage_name].measurement_id}"
-                located = view._reports.report_for_result(rid)
-                self.assertIs(located.state, ResultReportState.NOT_APPLICABLE, (stage_name, located.reason))
-                self.assertIsNone(located.location)
-            self.assertFalse(db_path.exists(), "报告定位不得创建阶段任务 SQLite 库")
+            # 新 Mock 线损已有阶段任务存档与正式发布记录，报告按 manifest 权威定位；
+            # 驱放仍是非阶段任务结果，保持旧非主功放 NOT_APPLICABLE 规则。
+            cable_rid = f"stage::cable_loss::{stage_results['cable_loss'].measurement_id}"
+            cable_loc = view._reports.report_for_result(cable_rid)
+            self.assertIs(cable_loc.state, ResultReportState.AVAILABLE, cable_loc.reason)
+            self.assertEqual(
+                Path(cable_loc.location).resolve(),
+                (Path(run.run_directory) / "artifacts" / "cable_loss_report.html").resolve(),
+            )
+            driver_rid = f"stage::driver_mapping::{stage_results['driver_mapping'].measurement_id}"
+            driver_loc = view._reports.report_for_result(driver_rid)
+            self.assertIs(driver_loc.state, ResultReportState.NOT_APPLICABLE, driver_loc.reason)
+            self.assertIsNone(driver_loc.location)
+            self.assertEqual((db_path.read_bytes(), db_path.stat().st_mtime_ns), db_before_lookup,
+                             "报告定位不得改写阶段任务 SQLite 库")
             self.assertEqual(
                 run.run_repository.load_manifest(run.run_id), manifest_before_lookup
             )

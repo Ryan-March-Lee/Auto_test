@@ -76,7 +76,7 @@ ATOMIC_WRITE_IMPORTERS = {
         "阶段目录正式测量结果（原子独占创建，不覆盖历史）"
     ),
     "app/simulation_runtime.py": (
-        "仿真输入草稿（temp/simulation_runs/configs，规范化后的当前编辑文档）"
+        "仿真输入草稿（simulation_resume/configs，规范化后的当前编辑文档）"
     ),
 }
 

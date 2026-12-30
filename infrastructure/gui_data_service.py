@@ -69,7 +69,9 @@ from infrastructure.config.json_config_repository import JsonConfigurationReposi
 from infrastructure.config.json_io import load_config_file
 from infrastructure.filesystem.atomic_json import open_binary_atomic
 from infrastructure.filesystem.paths import (
+    PathScope,
     PathService,
+    is_link_or_junction,
     unique_directory_name,
 )
 
@@ -122,6 +124,15 @@ def _decode_stage_result_id(
     except ValueError:
         return None
     return stage, measurement_id
+
+
+def _validated_scope_paths(paths: PathService) -> PathService:
+    """校验 Mock 作用域物理隔离；正规数据根保持原样。"""
+    if paths.scope is PathScope.SIMULATION_RESUME:
+        return paths.require_isolated_simulation_resume()
+    if paths.scope is PathScope.SIMULATION:
+        return paths.require_isolated_simulation_legacy()
+    return paths
 
 
 def _stage_directory(paths: PathService, stage: MeasurementStage) -> Path:
@@ -267,8 +278,9 @@ class ResultQueryAdapter:
         run_history: RunHistoryRepository,
         stage_results: StageResultRepository | None = None,
         stage_artifacts: StageArtifactRepository | None = None,
+        additional_scopes: tuple[Mapping[str, Any], ...] = (),
     ):
-        self.paths = paths
+        self.paths = _validated_scope_paths(paths)
         self.run_history = run_history
         # 引用解析必须经过阶段结果仓库（端口实现由组装层注入）。省略时只能读取旧运行
         # 目录里的完整结果文档：遇到阶段结果引用会明确失败，绝不退回引用文档本身。
@@ -276,6 +288,28 @@ class ResultQueryAdapter:
         # 阶段交付产物定位由组装层注入（与本适配器不写运行快照的边界一致）：目录
         # 边界、身份派生文件名与“普通文件”判断只由该端口实现一次。
         self.stage_artifacts = stage_artifacts
+        self._scopes: list[dict[str, Any]] = [
+            {
+                "paths": self.paths,
+                "run_history": run_history,
+                "stage_results": stage_results,
+                "stage_artifacts": stage_artifacts,
+            }
+        ]
+        for item in additional_scopes:
+            scope_paths = item.get("paths")
+            scope_history = item.get("run_history")
+            if not isinstance(scope_paths, PathService) or scope_history is None:
+                raise TypeError("附加结果范围必须提供 paths 与 run_history")
+            validated_scope_paths = _validated_scope_paths(scope_paths)
+            self._scopes.append(
+                {
+                    "paths": validated_scope_paths,
+                    "run_history": scope_history,
+                    "stage_results": item.get("stage_results"),
+                    "stage_artifacts": item.get("stage_artifacts"),
+                }
+            )
 
     # -- 列表 ---------------------------------------------------------------
 
@@ -296,106 +330,137 @@ class ResultQueryAdapter:
         return sorted(rows, key=_result_sort_key, reverse=True)
 
     def _list_stage_results(self) -> list[ResultFileDto]:
-        """扫描三类阶段目录，把可用正式结果转成列表行。"""
-        if self.stage_results is None:
-            return []
+        """扫描各来源范围的三类阶段目录，把可用正式结果转成列表行。"""
         rows: list[ResultFileDto] = []
-        for stage in MeasurementStage:
-            try:
-                entries = self.stage_results.list_results(stage)
-            except (OSError, ValueError) as error:
-                logger.warning("跳过无法列出的阶段目录 %s: %s", stage.value, error)
+        seen_ids: set[str] = set()
+        for scope in self._scopes:
+            stage_results = scope["stage_results"]
+            if stage_results is None:
                 continue
-            for entry in entries:
-                if entry.measurement_type is not stage.measurement_type:
+            for stage in MeasurementStage:
+                try:
+                    entries = stage_results.list_results(stage)
+                except (OSError, ValueError) as error:
                     logger.warning(
-                        "跳过类型与阶段不一致的结果 %s: %s != %s",
-                        entry.path,
-                        entry.measurement_type.value,
-                        stage.measurement_type.value,
+                        "跳过无法列出的阶段目录 %s: %s", stage.value, error
                     )
                     continue
-                kind = result_type_for_result(stage.value, entry.path.name)
-                rows.append(
-                    ResultFileDto(
-                        result_id=_encode_stage_result_id(
-                            stage, entry.measurement_id
-                        ),
-                        filename=entry.path.name,
-                        file_type=self._LABELS.get(kind, kind),
-                        modified_at=_stage_result_modified_at(entry),
-                        source=RESULT_SOURCE_STAGE,
-                        run_id=entry.run_id,
-                        source_result=None,
+                for entry in entries:
+                    if entry.measurement_type is not stage.measurement_type:
+                        logger.warning(
+                            "跳过类型与阶段不一致的结果 %s: %s != %s",
+                            entry.path,
+                            entry.measurement_type.value,
+                            stage.measurement_type.value,
+                        )
+                        continue
+                    result_id = _encode_stage_result_id(
+                        stage, entry.measurement_id
                     )
-                )
+                    if result_id in seen_ids:
+                        continue
+                    seen_ids.add(result_id)
+                    kind = result_type_for_result(stage.value, entry.path.name)
+                    rows.append(
+                        ResultFileDto(
+                            result_id=result_id,
+                            filename=entry.path.name,
+                            file_type=self._LABELS.get(kind, kind),
+                            modified_at=_stage_result_modified_at(entry),
+                            source=RESULT_SOURCE_STAGE,
+                            run_id=entry.run_id,
+                            source_result=None,
+                        )
+                    )
         return rows
 
     def _list_run_results(self) -> list[ResultFileDto]:
         """旧运行目录的只读兼容分支：只列出仍完整的正式结果文档。"""
         rows: list[ResultFileDto] = []
-        for run in self.run_history.list_runs():
-            if not run.browsable:
-                continue
+        seen_run_results: set[tuple[str, str]] = set()
+        seen_run_ids: set[str] = set()
+        for scope in self._scopes:
+            history = scope["run_history"]
             try:
-                entries = self.run_history.list_results(run.run_id)
+                runs = history.list_runs()
             except (OSError, ValueError) as error:
-                logger.warning("跳过无法列出的运行 %s 的历史结果: %s", run.run_id, error)
+                logger.warning("跳过无法列出的旧运行目录结果: %s", error)
                 continue
-            for entry in entries:
-                expected = measurement_type_for_result_type(entry.result_type)
-                if expected is None:
+            for run in runs:
+                if run.run_id in seen_run_ids:
                     continue
-                name = Path(entry.result_id).name
-                if (
-                    entry.result_type == RESULT_TYPE_AMPLIFIER
-                    and name.startswith(f"{RESULT_TYPE_AMPLIFIER}_")
-                ):
-                    # 主功放逐频拆分明细采用固定 schema，不是正式测量结果。历史列表
-                    # 无需先完整读取、校验路径与摘要再丢弃它们；正式结果读取入口仍
-                    # 会拒绝这些文件，兼容分支这里只优化列表，不改变仓储的校验契约。
+                seen_run_ids.add(run.run_id)
+                if not run.browsable:
                     continue
-                result_id = _encode_run_result_id(run.run_id, entry.result_id)
                 try:
-                    document = self.run_history.load(run.run_id, entry.result_id)
+                    entries = history.list_results(run.run_id)
                 except (OSError, ValueError) as error:
-                    logger.warning("跳过无法校验的运行结果 %s: %s", result_id, error)
-                    continue
-                try:
-                    if read_stage_result_reference(document) is not None:
-                        # 阶段正式结果已由阶段目录列表给出；运行目录里只是引用指针，
-                        # 不再以第二个标识重复呈现同一条结果。
-                        continue
-                except (TypeError, ValueError) as error:
-                    logger.debug("跳过不可解析的阶段结果引用 %s: %s", result_id, error)
-                    continue
-                try:
-                    result = measurement_result_from_document(document)
-                except (OSError, ValueError) as error:
-                    # 拆分明细等非正式文档属于预期情况，不刷警告。
-                    logger.debug("跳过非正式结果文档 %s: %s", result_id, error)
-                    continue
-                if result.measurement_type is not expected:
                     logger.warning(
-                        "跳过类型与 manifest 登记不一致的结果 %s: %s != %s",
-                        result_id,
-                        result.measurement_type.value,
-                        expected.value,
+                        "跳过无法列出的运行 %s 的历史结果: %s", run.run_id, error
                     )
                     continue
-                rows.append(
-                    ResultFileDto(
-                        result_id=result_id,
-                        filename=Path(entry.result_id).name,
-                        file_type=self._LABELS.get(
-                            entry.result_type, entry.result_type
-                        ),
-                        modified_at=entry.modified_at,
-                        source=RESULT_SOURCE_RUN,
-                        run_id=run.run_id,
-                        source_result=entry.result_id,
+                for entry in entries:
+                    expected = measurement_type_for_result_type(entry.result_type)
+                    if expected is None:
+                        continue
+                    name = Path(entry.result_id).name
+                    if (
+                        entry.result_type == RESULT_TYPE_AMPLIFIER
+                        and name.startswith(f"{RESULT_TYPE_AMPLIFIER}_")
+                    ):
+                        # 主功放逐频拆分明细采用固定 schema，不是正式测量结果。历史列表
+                        # 无需先完整读取、校验路径与摘要再丢弃它们；正式结果读取入口仍
+                        # 会拒绝这些文件，兼容分支这里只优化列表，不改变仓储的校验契约。
+                        continue
+                    key = (run.run_id, entry.result_id)
+                    if key in seen_run_results:
+                        continue
+                    result_id = _encode_run_result_id(run.run_id, entry.result_id)
+                    try:
+                        document = history.load(run.run_id, entry.result_id)
+                    except (OSError, ValueError) as error:
+                        logger.warning(
+                            "跳过无法校验的运行结果 %s: %s", result_id, error
+                        )
+                        continue
+                    try:
+                        if read_stage_result_reference(document) is not None:
+                            # 阶段正式结果已由阶段目录列表给出；运行目录里只是引用指针，
+                            # 不再以第二个标识重复呈现同一条结果。
+                            continue
+                    except (TypeError, ValueError) as error:
+                        logger.debug(
+                            "跳过不可解析的阶段结果引用 %s: %s", result_id, error
+                        )
+                        continue
+                    try:
+                        result = measurement_result_from_document(document)
+                    except (OSError, ValueError) as error:
+                        # 拆分明细等非正式文档属于预期情况，不刷警告。
+                        logger.debug("跳过非正式结果文档 %s: %s", result_id, error)
+                        continue
+                    if result.measurement_type is not expected:
+                        logger.warning(
+                            "跳过类型与 manifest 登记不一致的结果 %s: %s != %s",
+                            result_id,
+                            result.measurement_type.value,
+                            expected.value,
+                        )
+                        continue
+                    seen_run_results.add(key)
+                    rows.append(
+                        ResultFileDto(
+                            result_id=result_id,
+                            filename=Path(entry.result_id).name,
+                            file_type=self._LABELS.get(
+                                entry.result_type, entry.result_type
+                            ),
+                            modified_at=entry.modified_at,
+                            source=RESULT_SOURCE_RUN,
+                            run_id=run.run_id,
+                            source_result=entry.result_id,
+                        )
                     )
-                )
         return rows
 
     # -- 读取 ---------------------------------------------------------------
@@ -413,10 +478,12 @@ class ResultQueryAdapter:
                 size_bytes=loaded.size_bytes,
             )
         run_id, relative_path = self._decode(result_id)
-        expected = self._expected_measurement_type(run_id, relative_path)
+        history, expected = self._run_history_for_result(run_id, relative_path)
         if expected is None:
             raise ValueError(f"结果不是正式测量结果类型: {relative_path}")
-        result = self._load_verified(run_id, relative_path, expected)
+        result = self._load_verified(
+            run_id, relative_path, expected, history=history
+        )
         return LoadedResultDto(
             result_id,
             Path(relative_path).name,
@@ -435,11 +502,17 @@ class ResultQueryAdapter:
         if stage_target is not None:
             return _verified_stage_bytes(self._load_stage_by_id(*stage_target))
         run_id, relative_path = self._decode(result_id)
-        document = self.run_history.load(run_id, relative_path)
-        resolved = resolve_stage_result_reference(document, self.stage_results)
+        history, expected = self._run_history_for_result(run_id, relative_path)
+        if expected is None:
+            raise ValueError(f"结果不是正式测量结果类型: {relative_path}")
+        scope = self._scope_for_history(history)
+        document = history.load(run_id, relative_path)
+        resolved = resolve_stage_result_reference(
+            document, scope.get("stage_results") if scope is not None else self.stage_results
+        )
         if resolved is not None:
             return _verified_stage_bytes(resolved)
-        return self.run_history.read_bytes(run_id, relative_path)
+        return history.read_bytes(run_id, relative_path)
 
     def _load_stage_by_id(
         self, stage: MeasurementStage, measurement_id: str
@@ -449,15 +522,25 @@ class ResultQueryAdapter:
         标识只给出阶段与测量身份；实际文件路径由阶段目录派生，目录边界、正式 DTO、
         类型、状态与身份仍由阶段结果仓库重新校验。
         """
-        if self.stage_results is None:
+        any_results = False
+        for scope in self._scopes:
+            stage_results = scope["stage_results"]
+            if stage_results is None:
+                continue
+            any_results = True
+            try:
+                path = _stage_result_path(scope["paths"], stage, measurement_id)
+            except ValueError as error:
+                raise ValueError(
+                    f"无效的结果标识: {measurement_id!r}: {error}"
+                ) from error
+            if path.exists() or path.is_symlink():
+                return stage_results.load(stage, path)
+        if not any_results:
             raise ValueError("阶段结果仓储未装配，无法读取阶段结果")
-        try:
-            path = _stage_result_path(self.paths, stage, measurement_id)
-        except ValueError as error:
-            raise ValueError(
-                f"无效的结果标识: {measurement_id!r}: {error}"
-            ) from error
-        return self.stage_results.load(stage, path)
+        raise ValueError(
+            f"阶段结果不存在: {stage.value} · {measurement_id!r}"
+        )
 
     def load_stage_result(
         self, stage: MeasurementStage | str, path: str
@@ -468,8 +551,37 @@ class ResultQueryAdapter:
         类型/状态/身份与 schema 都由阶段结果仓库校验。适配器不扫描目录，也不在
         失败时回退到“最新结果”，因此一次选择只会读取用户选中的那份文件。
         """
+        stage_value = MeasurementStage(stage)
+        requested = Path(path)
+        try:
+            resolved_parent = requested.resolve().parent
+        except (OSError, RuntimeError):
+            resolved_parent = requested.parent
+        for scope in self._scopes:
+            stage_results = scope["stage_results"]
+            if stage_results is None:
+                continue
+            stage_directory = _stage_directory(scope["paths"], stage_value)
+            try:
+                matches_scope = resolved_parent == stage_directory.resolve()
+            except (OSError, RuntimeError):
+                matches_scope = False
+            if not matches_scope:
+                continue
+            loaded = stage_results.load(stage, path)
+            return LoadedResultDto(
+                result_id=_encode_stage_result_id(
+                    loaded.reference.stage, loaded.measurement_id
+                ),
+                filename=loaded.path.name,
+                result=loaded.result,
+                run_id=loaded.result.run_id,
+                sha256=loaded.sha256,
+                size_bytes=loaded.size_bytes,
+            )
         if self.stage_results is None:
             raise ValueError("阶段结果仓储未装配，无法按文件加载正式结果")
+        # 没有匹配到任何 Mock/附加范围时交给主仓库给出既有目录边界错误。
         loaded = self.stage_results.load(stage, path)
         return LoadedResultDto(
             result_id=_encode_stage_result_id(
@@ -495,15 +607,23 @@ class ResultQueryAdapter:
         边界不成立时抛出 ``ValueError``（页面据此报告“不可用”），文件确实不存在
         时才返回 ``None``。
         """
-        if self.stage_artifacts is None:
+        any_artifacts = False
+        for scope in self._scopes:
+            stage_artifacts = scope["stage_artifacts"]
+            if stage_artifacts is None:
+                continue
+            any_artifacts = True
+            try:
+                target = stage_artifacts.locate(stage, measurement_id, kind)
+            except ArtifactGenerationError as error:
+                # 端口用产物异常表达“目录边界不成立”；查询边界统一成参数/路径错误，
+                # 让上层按同一个可预期失败分支处理，而不是区分实现细节。
+                raise ValueError(f"阶段产物定位参数非法: {error}") from error
+            if target is not None:
+                return str(target)
+        if not any_artifacts:
             raise ValueError("未装配阶段产物定位，无法定位阶段结果产物")
-        try:
-            target = self.stage_artifacts.locate(stage, measurement_id, kind)
-        except ArtifactGenerationError as error:
-            # 端口用产物异常表达“目录边界不成立”；查询边界统一成参数/路径错误，
-            # 让上层按同一个可预期失败分支处理，而不是区分实现细节。
-            raise ValueError(f"阶段产物定位参数非法: {error}") from error
-        return str(target) if target is not None else None
+        return None
 
     # -- 内部工具 -----------------------------------------------------------
 
@@ -517,17 +637,75 @@ class ResultQueryAdapter:
     def _expected_measurement_type(
         self, run_id: str, relative_path: str
     ) -> MeasurementType | None:
-        for entry in self.run_history.list_results(run_id):
-            if entry.result_id == relative_path:
-                return measurement_type_for_result_type(entry.result_type)
+        _history, expected = self._run_history_for_result(run_id, relative_path)
+        return expected
+
+    @staticmethod
+    def _history_owns_run(history: Any, run_id: str) -> bool | None:
+        """判断历史来源是否拥有该运行目录；无法判断时返回 ``None``。"""
+        runs = getattr(history, "runs", None)
+        root = getattr(runs, "root", None)
+        if root is None:
+            return None
+        try:
+            layout = runs.layout(run_id)
+        except (OSError, ValueError, TypeError):
+            return None
+        directory = Path(layout.run_directory)
+        try:
+            if is_link_or_junction(directory):
+                return True
+            return directory.exists()
+        except OSError:
+            return None
+
+    def _run_history_for_result(
+        self, run_id: str, relative_path: str
+    ) -> tuple[Any, MeasurementType | None]:
+        for scope in self._scopes:
+            history = scope["run_history"]
+            owns = self._history_owns_run(history, run_id)
+            if owns is False:
+                continue
+            try:
+                entries = history.list_results(run_id)
+            except (OSError, ValueError):
+                if owns is True:
+                    return history, None
+                continue
+            for entry in entries:
+                if entry.result_id == relative_path:
+                    return history, measurement_type_for_result_type(
+                        entry.result_type
+                    )
+            if owns is True:
+                return history, None
+        return self._scopes[0]["run_history"], None
+
+    def _scope_for_history(self, history: Any) -> Mapping[str, Any] | None:
+        for scope in self._scopes:
+            if scope["run_history"] is history:
+                return scope
         return None
 
     def _load_verified(
-        self, run_id: str, relative_path: str, expected: MeasurementType
+        self,
+        run_id: str,
+        relative_path: str,
+        expected: MeasurementType,
+        *,
+        history: Any | None = None,
     ) -> MeasurementResult:
         """读取已登记结果并解析为正式 DTO，同时校验与 manifest 登记类型一致。"""
-        document = self.run_history.load(run_id, relative_path)
-        result = self._measurement_result(document)
+        selected_history = history if history is not None else self.run_history
+        document = selected_history.load(run_id, relative_path)
+        scope = self._scope_for_history(selected_history)
+        result = self._measurement_result(
+            document,
+            stage_results=(
+                scope.get("stage_results") if scope is not None else self.stage_results
+            ),
+        )
         if result.measurement_type is not expected:
             raise ValueError(
                 "结果文件类型与 manifest 登记不一致: "
@@ -535,16 +713,21 @@ class ResultQueryAdapter:
             )
         return result
 
-    def _measurement_result(self, document: Mapping[str, Any]) -> MeasurementResult:
+    def _measurement_result(
+        self, document: Mapping[str, Any], *, stage_results: Any = None
+    ) -> MeasurementResult:
         """把运行目录登记的结果文档解析为正式结果 DTO。
 
         运行目录里可能只是阶段结果引用（阶段正式结果）：此时按引用中的
         阶段、路径与校验值读取阶段目录里的权威结果，列表和导出因此看到同一份已校验
         的正式 DTO。引用不是正式结果文档时仍按原路径解析，保持旧运行目录的读取语义。
         """
-        loaded = resolve_stage_result_reference(document, self.stage_results)
-        if loaded is not None:
-            return loaded.result
+        resolved = resolve_stage_result_reference(
+            document,
+            stage_results if stage_results is not None else self.stage_results,
+        )
+        if resolved is not None:
+            return resolved.result
         return measurement_result_from_document(document)
 
 
@@ -552,11 +735,19 @@ class ResultExportAdapter:
     def __init__(self, query: ResultQueryAdapter, paths: PathService, *,
                  protected_roots: tuple[Path, ...] = (), formal_paths: PathService | None = None):
         self.query = query
-        self.paths = paths
-        formal_paths = formal_paths or paths
-        archive_paths = (formal_paths, formal_paths.simulation_paths)
+        self.paths = _validated_scope_paths(paths)
+        formal_paths = _validated_scope_paths(formal_paths or self.paths)
+        archive_paths = (
+            formal_paths,
+            formal_paths.simulation_paths,
+            formal_paths.simulation_resume_paths,
+        )
         self._protected_roots = (
-            formal_paths.simulation_root, formal_paths.simulation_runs_root, *protected_roots,
+            formal_paths.simulation_root,
+            formal_paths.simulation_runs_root,
+            formal_paths.simulation_resume_root,
+            formal_paths.simulation_resume_runs_root,
+            *protected_roots,
             *(root for scope in archive_paths for root in (
                 scope.test_results_dir, scope.cable_loss_results_dir,
                 scope.driver_mapping_results_dir, scope.amplifier_results_dir,

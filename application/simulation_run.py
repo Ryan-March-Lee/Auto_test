@@ -31,6 +31,24 @@ from domain.run.models import SHA256_PATTERN
 
 #: 仿真运行标记在运行目录内的固定相对路径；只写在 ``inputs/`` 下。
 SIMULATION_MARKER_PATH = "inputs/simulation.json"
+#: 可独立重开的冻结读数快照目录（位于运行容器 ``inputs/`` 下）。
+SIMULATION_FROZEN_READINGS_DIR = "inputs/simulation_readings"
+#: 冻结快照按测量类型固定映射为阶段目录同名文件。
+_FROZEN_READING_FILENAMES = {
+    MeasurementType.CABLE_LOSS: "cable_loss.json",
+    MeasurementType.DRIVER_POWER_MAPPING: "driver_mapping.json",
+    MeasurementType.AMPLIFIER: "amplifier.json",
+}
+
+
+def frozen_simulation_readings_path(measurement_type: MeasurementType | str) -> str:
+    """返回某测量阶段冻结读数快照在运行容器内的规范相对路径。"""
+    kind = (
+        measurement_type
+        if isinstance(measurement_type, MeasurementType)
+        else _coerce_measurement_type(measurement_type)
+    )
+    return f"{SIMULATION_FROZEN_READINGS_DIR}/{_FROZEN_READING_FILENAMES[kind]}"
 #: 标记文档类型与版本；升级版本必须同时升级解析与守卫，不允许静默降级。
 SIMULATION_MARKER_KIND = "simulation_run"
 SIMULATION_MARKER_SCHEMA_VERSION = 1
@@ -282,16 +300,24 @@ def is_simulated_run(
     *,
     run_directory: str | Path | None = None,
     default_simulation_root: str | Path | None = None,
+    default_simulation_roots: Sequence[str | Path] | None = None,
 ) -> bool:
     """判断一个运行是否是仿真运行；这是连接/加载守卫的唯一判据。
 
-    - 运行目录位于 ``default_simulation_root`` 之下时直接判定为仿真运行：运行创建、
-      标记写入与 manifest 登记不是一次原子操作，崩溃窗口里可能只有目录没有标记；
+    - 运行目录位于任一受控仿真根（旧临时根或持久续测根）之下时直接判定为仿真
+      运行：运行创建、标记写入与 manifest 登记不是一次原子操作，崩溃窗口里可能只有
+      目录没有标记；
     - 其它根（测试或自定义注入）以 manifest 登记的标记为准；
     - 无法读取/解释已登记标记时抛 :class:`RunNotResumable`（失败关闭）。
     """
-    if run_directory is not None and default_simulation_root is not None:
-        if _is_within(Path(run_directory), Path(default_simulation_root)):
+    roots: list[Path] = []
+    if default_simulation_root is not None:
+        roots.append(Path(default_simulation_root))
+    if default_simulation_roots is not None:
+        roots.extend(Path(root) for root in default_simulation_roots if root is not None)
+    if run_directory is not None:
+        run_path = Path(run_directory)
+        if any(_is_within(run_path, root) for root in roots):
             return True
     if not callable(getattr(run_repository, "load_manifest", None)):
         # 没有运行契约仓储的对象连“是不是仿真运行”都无法表达；后续运行契约校验会
@@ -306,6 +332,7 @@ def reject_simulated_run(
     *,
     run_directory: str | Path | None = None,
     default_simulation_root: str | Path | None = None,
+    default_simulation_roots: Sequence[str | Path] | None = None,
 ) -> None:
     """已被判定为仿真运行时抛出 :class:`RunNotResumable`。"""
     if not is_simulated_run(
@@ -313,6 +340,7 @@ def reject_simulated_run(
         run_id,
         run_directory=run_directory,
         default_simulation_root=default_simulation_root,
+        default_simulation_roots=default_simulation_roots,
     ):
         return
     raise RunNotResumable(
@@ -322,7 +350,10 @@ def reject_simulated_run(
 
 
 def reject_simulated_prepared_run(
-    prepared_run: Any, *, default_simulation_root: str | Path | None = None
+    prepared_run: Any,
+    *,
+    default_simulation_root: str | Path | None = None,
+    default_simulation_roots: Sequence[str | Path] | None = None,
 ) -> None:
     """对 ``PreparedRun`` 形态的运行对象执行同一条守卫。
 
@@ -338,6 +369,7 @@ def reject_simulated_prepared_run(
         run_id,
         run_directory=getattr(prepared_run, "run_directory", None),
         default_simulation_root=default_simulation_root,
+        default_simulation_roots=default_simulation_roots,
     )
 
 
@@ -436,12 +468,14 @@ def _is_within(path: Path, directory: Path) -> bool:
 
 
 __all__ = [
+    "SIMULATION_FROZEN_READINGS_DIR",
     "SIMULATION_MARKER_KIND",
     "SIMULATION_MARKER_PATH",
     "SIMULATION_MARKER_SCHEMA_VERSION",
     "SIMULATION_MARKER_SCHEMA_VERSIONS",
     "SimulationMarker",
     "SimulationReadingsDigest",
+    "frozen_simulation_readings_path",
     "is_simulated_run",
     "read_simulation_marker",
     "reject_simulated_prepared_run",

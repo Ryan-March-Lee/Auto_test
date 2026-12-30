@@ -177,6 +177,26 @@ class DirectoryOnlyCrashWindowTests(SimulatedRunGuardTestCase):
             )
         )
 
+    def test_persistent_simulation_resume_directory_is_rejected_without_marker(self):
+        run_directory = (
+            self.base / "simulation_resume" / "runs" / "crash-window"
+        )
+        run_directory.mkdir(parents=True)
+        repository = RunRepository(
+            root=self.base / "simulation_resume" / "runs"
+        )
+        self.assertTrue(
+            is_simulated_run(
+                repository,
+                "crash-window",
+                run_directory=run_directory,
+                default_simulation_roots=(
+                    self.base / "temp" / "simulation_runs",
+                    self.base / "simulation_resume",
+                ),
+            )
+        )
+
     def test_custom_root_without_marker_is_not_simulated(self):
         prepared = self._prepare_formal()
         self.assertFalse(

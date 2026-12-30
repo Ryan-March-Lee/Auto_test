@@ -74,11 +74,26 @@ def _driver_result() -> DriverPowerMappingMeasurementResult:
     )
 
 
-def _wait_for_session(session, timeout_ms=5000):
+_DEFAULT_SESSION_WAIT_TIMEOUT_MS = 5000
+# 真实报告导出会同步渲染多张 300dpi PNG/PDF 图表并写盘；给该用例及其清理
+# 明确的独立预算，避免把快速历史查询的 5 秒等待误用到真实报告生成上。
+_REPORT_EXPORT_WAIT_TIMEOUT_MS = 60_000
+
+
+def _wait_for_session(session, timeout_ms=_DEFAULT_SESSION_WAIT_TIMEOUT_MS):
     from tests.support.background_task_controls import pump_until
 
     if not pump_until(lambda: not session.busy, timeout_ms=timeout_ms):
-        raise AssertionError("历史会话后台任务未在有界时间内完成")
+        diagnostics = (
+            f"timeout_ms={timeout_ms}, busy={session.busy}, "
+            f"exportRevision={session.exportRevision}, "
+            f"loadedName={session.loadedName!r}, "
+            f"errorText={session.errorText!r}, feedback={session.feedback!r}, "
+            f"reportHint={session.reportHint!r}"
+        )
+        raise AssertionError(
+            f"历史会话后台任务未在有界时间内完成: {diagnostics}"
+        )
 
 
 class _SessionReports:
@@ -366,14 +381,23 @@ class HistorySessionExportRequestTests(unittest.TestCase):
         self.logs: list[str] = []
         self.export_requests = []
         self.sessions = []
+        self._session_timeouts: list[int] = []
         self.addCleanup(self._cleanup_sessions)
 
     def _cleanup_sessions(self):
-        for session in reversed(self.sessions):
-            _wait_for_session(session)
+        for session, timeout_ms in zip(
+            reversed(self.sessions), reversed(self._session_timeouts)
+        ):
+            _wait_for_session(session, timeout_ms=timeout_ms)
             self.assertTrue(session.close())
 
-    def _session(self, *, kind="amplifier", load=True):
+    def _session(
+        self,
+        *,
+        kind="amplifier",
+        load=True,
+        wait_timeout_ms=_DEFAULT_SESSION_WAIT_TIMEOUT_MS,
+    ):
         from application.export_service import ResultExportUseCase
 
         paths = PathService(self.root)
@@ -435,6 +459,7 @@ class HistorySessionExportRequestTests(unittest.TestCase):
             query, export_service, self.logs, self.export_requests
         )
         self.sessions.append(session)
+        self._session_timeouts.append(wait_timeout_ms)
         if load:
             loaded = query.load(query.list_results()[0].result_id)
             session.history.show(loaded)
@@ -475,10 +500,10 @@ class HistorySessionExportRequestTests(unittest.TestCase):
         self.assertFalse(target.is_file())
 
     def test_report_export_shows_the_generated_location(self):
-        session = self._session()
+        session = self._session(wait_timeout_ms=_REPORT_EXPORT_WAIT_TIMEOUT_MS)
 
         session.requestExport("report")
-        _wait_for_session(session)
+        _wait_for_session(session, timeout_ms=_REPORT_EXPORT_WAIT_TIMEOUT_MS)
 
         self.assertIn("test_report.html", session.feedback)
         location = Path(session.feedback.split("已另存：", 1)[1])
@@ -621,6 +646,9 @@ class ResultExportDestinationTests(unittest.TestCase):
         adapter = ResultExportAdapter(self.query, self.paths, protected_roots=(external_runs,))
         for folder in (self.paths.amplifier_results_dir, self.paths.test_results_dir / "runs",
                        self.paths.simulation_runs_root, self.paths.simulation_paths.amplifier_results_dir,
+                       self.paths.simulation_resume_root, self.paths.simulation_resume_runs_root,
+                       self.paths.simulation_resume_paths.test_results_dir,
+                       self.paths.simulation_resume_paths.amplifier_results_dir,
                        external_runs):
             folder.mkdir(parents=True, exist_ok=True)
             for suffix, export in (("json", adapter.export_json), ("csv", adapter.export_csv)):
@@ -647,6 +675,27 @@ class ResultExportDestinationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "受保护"):
             self.adapter.export_json("loaded", str(alias / archive.name))
         self.assertEqual(archive.read_bytes(), b"original")
+
+    def test_directory_alias_to_mock_roots_cannot_overwrite_archive(self):
+        from tests.test_mock_data_paths import _create_directory_link, _remove_link
+
+        for protected in (
+            self.paths.simulation_resume_root,
+            self.paths.simulation_resume_runs_root,
+            self.paths.simulation_runs_root,
+        ):
+            with self.subTest(protected=protected):
+                protected.mkdir(parents=True, exist_ok=True)
+                archive = protected / "other.json"
+                archive.write_bytes(b"original")
+                alias = self.paths.root / f"alias-{protected.name}-{len(list(self.paths.root.iterdir()))}"
+                _create_directory_link(self, protected, alias)
+                try:
+                    with self.assertRaisesRegex(ValueError, "受保护"):
+                        self.adapter.export_json("loaded", str(alias / archive.name))
+                    self.assertEqual(archive.read_bytes(), b"original")
+                finally:
+                    _remove_link(alias)
 
     def test_relocated_stage_directory_is_protected_by_both_scopes(self):
         relocated = self.paths.root / "relocated-stage"

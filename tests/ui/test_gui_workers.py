@@ -38,6 +38,41 @@ class _CableService:
         self.stop_called.set()
 
 
+class _ControlledPauseCableService:
+    """在 measure_all_frequencies 内发布路径 2 提示并可控阻塞，确定性地覆盖确认时序。"""
+
+    def __init__(self):
+        self.last_result = {"cable_losses": {"2.4": {"cable1": 1.0}}}
+        self.step_pause_callback = None
+        self.measure_entered = threading.Event()
+        self.allow_pause = threading.Event()
+        self.pause_published = threading.Event()
+        self.allow_return = threading.Event()
+        self.continue_called = threading.Event()
+        self.continue_calls = 0
+        self.finish_calls = 0
+
+    def set_step_pause_callback(self, callback):
+        self.step_pause_callback = callback
+
+    def measure_all_frequencies(self):
+        self.measure_entered.set()
+        if not self.allow_pause.wait(2):
+            raise RuntimeError("测试未释放路径 2 提示边界")
+        self.step_pause_callback("请连接路径2")
+        self.pause_published.set()
+        if not self.allow_return.wait(2):
+            raise RuntimeError("测试未释放路径 1 返回边界")
+
+    def continue_to_step2(self):
+        self.continue_calls += 1
+        self.continue_called.set()
+
+    def finish_pending_stop(self):
+        self.finish_calls += 1
+        raise RuntimeError("unexpected direct finish")
+
+
 class _DriverMappingService:
     def __init__(self):
         self.last_result = {
@@ -161,6 +196,127 @@ class GuiWorkerTests(unittest.TestCase):
 
         self.assertIs(worker.measurement_factory.call_args.kwargs["prepared_run"], prepared)
         self.assertTrue(service.continue_called.is_set())
+        self.assertFalse(worker.isRunning())
+
+    def test_cable_loss_prompt_is_published_after_worker_can_accept_confirmation(self):
+        service = _ControlledPauseCableService()
+        worker = CableLossWorker(
+            prepared_run=self._contract_run(),
+            sleep_fn=lambda _: None,
+            measurement_factory=Mock(return_value=service),
+        )
+        results = []
+        errors = []
+        stopped = []
+        worker.signals.result.connect(results.append)
+        worker.signals.error.connect(errors.append)
+        worker.signals.stopped.connect(stopped.append)
+        worker.start()
+        try:
+            self.assertTrue(service.measure_entered.wait(1))
+            service.allow_pause.set()
+            self.assertTrue(service.pause_published.wait(1))
+            # 路径 2 提示已从 worker 发出，但 measure_all_frequencies 尚未返回：
+            # worker 必须先进入可确认状态，页面立即到达的确认才不会丢失。
+            self.assertTrue(worker._waiting_for_continue)
+            worker.continue_stage2_measurement()
+            worker.continue_stage2_measurement()
+            self.assertTrue(worker._continue_requested)
+            service.allow_return.set()
+            self.assertTrue(service.continue_called.wait(1))
+            self.assertTrue(worker.wait(2000))
+        finally:
+            service.allow_pause.set()
+            service.allow_return.set()
+            worker.stop()
+            worker.wait(2000)
+            QCoreApplication.processEvents()
+
+        self.assertEqual(service.continue_calls, 1)
+        self.assertEqual(service.finish_calls, 0)
+        self.assertEqual(errors, [])
+        self.assertEqual(stopped, [])
+        self.assertEqual(len(results), 1)
+        self.assertFalse(worker.isRunning())
+
+    def test_cable_loss_stale_confirmation_is_ignored_and_path2_is_not_auto_confirmed(self):
+        service = _ControlledPauseCableService()
+        worker = CableLossWorker(
+            prepared_run=self._contract_run(),
+            sleep_fn=lambda _: None,
+            measurement_factory=Mock(return_value=service),
+        )
+        errors = []
+        stopped = []
+        worker.signals.error.connect(errors.append)
+        worker.signals.stopped.connect(stopped.append)
+        worker.start()
+        try:
+            self.assertTrue(service.measure_entered.wait(1))
+            # 路径 2 提示发布前的确认（旧/早信号）不得预置继续意图。
+            worker.continue_stage2_measurement()
+            self.assertFalse(worker._continue_requested)
+            self.assertEqual(service.continue_calls, 0)
+
+            service.allow_pause.set()
+            self.assertTrue(service.pause_published.wait(1))
+            service.allow_return.set()
+            self.assertTrue(worker._waiting_for_continue)
+            self.assertFalse(service.continue_called.wait(0.05))
+            self.assertTrue(worker.isRunning())
+
+            worker.continue_stage2_measurement()
+            self.assertTrue(service.continue_called.wait(1))
+            self.assertTrue(worker.wait(2000))
+        finally:
+            service.allow_pause.set()
+            service.allow_return.set()
+            worker.stop()
+            worker.wait(2000)
+            QCoreApplication.processEvents()
+
+        self.assertEqual(service.continue_calls, 1)
+        self.assertEqual(service.finish_calls, 0)
+        self.assertEqual(errors, [])
+        self.assertEqual(stopped, [])
+        self.assertFalse(worker.isRunning())
+
+    def test_cable_loss_stop_at_prompt_rejects_late_confirmation_without_path2(self):
+        service = _ControlledPauseCableService()
+        worker = CableLossWorker(
+            prepared_run=self._contract_run(),
+            sleep_fn=lambda _: None,
+            measurement_factory=Mock(return_value=service),
+        )
+        results = []
+        errors = []
+        stopped = []
+        worker.signals.result.connect(results.append)
+        worker.signals.error.connect(errors.append)
+        worker.signals.stopped.connect(stopped.append)
+        worker.start()
+        try:
+            self.assertTrue(service.measure_entered.wait(1))
+            service.allow_pause.set()
+            self.assertTrue(service.pause_published.wait(1))
+            self.assertTrue(worker._waiting_for_continue)
+
+            worker.stop()
+            worker.continue_stage2_measurement()
+            service.allow_return.set()
+            self.assertTrue(worker.wait(2000))
+        finally:
+            service.allow_pause.set()
+            service.allow_return.set()
+            worker.stop()
+            worker.wait(2000)
+            QCoreApplication.processEvents()
+
+        self.assertEqual(service.continue_calls, 0)
+        self.assertEqual(service.finish_calls, 1)
+        self.assertEqual(results, [])
+        self.assertEqual(errors, [])
+        self.assertEqual(stopped, ["用户停止"])
         self.assertFalse(worker.isRunning())
 
     def test_stopping_at_cable_loss_checkpoint_releases_worker(self):

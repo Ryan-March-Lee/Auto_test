@@ -26,6 +26,31 @@ from ..resume_view_model import (
 __all__ = ["ResumeSession"]
 
 
+def _binding_error_for(mode: Any, discovery: Any, management: Any, safety_gate: Any) -> str:
+    """返回显式模式绑定的非空拒绝原因；全部端口与模式合法时返回空串。"""
+    if mode not in ("formal", "mock"):
+        return "无法确认当前工作模式（正式/Mock），已拒绝未完成测量操作"
+    label = "Mock" if mode == "mock" else "正式"
+    if (
+        discovery is None
+        or not callable(getattr(discovery, "list_incomplete_tasks", None))
+        or not callable(getattr(discovery, "load_task", None))
+    ):
+        return f"{label}续测发现服务缺失，已拒绝未完成测量操作"
+    if management is None or not all(
+        callable(getattr(management, name, None))
+        for name in ("rename_task", "delete_task", "restart_task")
+    ):
+        return f"{label}续测管理服务缺失，已拒绝未完成测量操作"
+    if safety_gate is None or not (
+        callable(getattr(safety_gate, "explicit_continue", None))
+        or callable(getattr(safety_gate, "continue_explicitly", None))
+        or callable(safety_gate)
+    ):
+        return f"{label}续测继续安全门服务缺失，已拒绝未完成测量操作"
+    return ""
+
+
 class _EmptyResumeDiscovery:
     """未注入 S1.4c 发现端口时的只读空替身（零文件、零锁、零仪器）。"""
 
@@ -62,27 +87,148 @@ class ResumeSession(QObject):
         restart_run_id_factory: Callable[[], str] | None = None,
         log: Callable[[str], Any] | None = None,
         startup_check: bool = True,
+        mode: str | None = None,
+        explicit_binding: bool = False,
+        binding_error: str = "",
+        mode_provider: Callable[[], str | None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._log = log
+        self._load_generation = 0
+        self._mode = ""
+        self._binding_ready = True
+        self._binding_error = ""
+        self._mode_provider = mode_provider
         if view_model is not None:
             self._vm = view_model
-        else:
+            return
+        if explicit_binding:
+            normalized = mode if mode in ("formal", "mock") else ""
+            error = binding_error or _binding_error_for(
+                normalized, discovery, management, safety_gate
+            )
+            if not error:
+                self._vm = ResumeManagementViewModel(
+                    discovery,
+                    management=management,
+                    safety_gate=safety_gate,
+                    current_config_provider=current_config_provider,
+                    restart_run_id_factory=restart_run_id_factory,
+                    startup_check=startup_check,
+                    log=log,
+                )
+                self._mode = normalized
+                self._vm._mode = normalized
+                return
             self._vm = ResumeManagementViewModel(
-                discovery if discovery is not None else _EmptyResumeDiscovery(),
-                management=management,
-                safety_gate=safety_gate,
+                _EmptyResumeDiscovery(),
+                management=None,
+                safety_gate=None,
                 current_config_provider=current_config_provider,
                 restart_run_id_factory=restart_run_id_factory,
-                startup_check=startup_check,
+                startup_check=False,
                 log=log,
             )
-        self._load_generation = 0
+            self._mode = normalized
+            self._binding_ready = False
+            self._binding_error = error
+            self._vm._mode = normalized
+            self._vm.reset_for_mode_switch(error_message=error)
+            return
+        self._vm = ResumeManagementViewModel(
+            discovery if discovery is not None else _EmptyResumeDiscovery(),
+            management=management,
+            safety_gate=safety_gate,
+            current_config_provider=current_config_provider,
+            restart_run_id_factory=restart_run_id_factory,
+            startup_check=startup_check,
+            log=log,
+        )
 
     @property
     def view_model(self) -> ResumeManagementViewModel:
         """供测试/组合根只读检视 ViewModel 状态（窄构造器的后端绑定）。"""
         return self._vm
+
+    @property
+    def mode(self) -> str:
+        """当前显式绑定的工作模式（``formal``/``mock``，未知或未绑定为空串）。"""
+        return self._mode
+
+    @property
+    def bindingError(self) -> str:
+        return self._binding_error
+
+    def _current_binding_error(self) -> str:
+        if not self._binding_ready:
+            return self._binding_error or "续测服务模式绑定失败，已拒绝未完成测量操作"
+        if self._mode_provider is not None:
+            try:
+                expected = self._mode_provider()
+            except (AttributeError, TypeError, ValueError, RuntimeError):
+                expected = None
+            if expected not in ("formal", "mock"):
+                return "无法确认当前工作模式（正式/Mock），已拒绝未完成测量操作"
+            if expected != self._mode:
+                return (
+                    f"当前工作模式已切换为 {expected}，续测服务尚未绑定，"
+                    "已拒绝未完成测量操作"
+                )
+        return ""
+
+    def _refuse_if_unbound(self, stage_task_id: str = "") -> bool:
+        """绑定无效或模式已漂移时记录本地拒绝并返回 True；不调用任何端口。"""
+        message = self._current_binding_error()
+        if not message:
+            return False
+        self._vm.record_local_refusal(message, stage_task_id or None)
+        return True
+
+    def bind_mode(
+        self,
+        mode: str | None,
+        *,
+        discovery: Any = None,
+        management: Any = None,
+        safety_gate: Any = None,
+        binding_error: str = "",
+    ) -> bool:
+        """按显式工作模式重绑续测端口；切换或失败时清除跨模式状态与确认。"""
+        normalized = mode if mode in ("formal", "mock") else ""
+        error = binding_error or _binding_error_for(
+            normalized, discovery, management, safety_gate
+        )
+        if error:
+            self._mode = normalized
+            self._binding_ready = False
+            self._binding_error = error
+            self._vm.bind_service_ports(
+                discovery=_EmptyResumeDiscovery(),
+                management=None,
+                safety_gate=None,
+                mode=normalized,
+            )
+            self._vm.reset_for_mode_switch(error_message=error)
+            self._load_generation += 1
+            self.confirmationsReset.emit()
+            self.changed.emit()
+            return False
+        mode_changed = (not self._binding_ready) or (self._mode != normalized)
+        self._mode = normalized
+        self._binding_ready = True
+        self._binding_error = ""
+        self._vm.bind_service_ports(
+            discovery=discovery,
+            management=management,
+            safety_gate=safety_gate,
+            mode=normalized,
+        )
+        if mode_changed:
+            self._vm.reset_for_mode_switch()
+            self._load_generation += 1
+            self.confirmationsReset.emit()
+        self.changed.emit()
+        return True
 
     def attach_ports(
         self,
@@ -198,16 +344,26 @@ class ResumeSession(QObject):
 
     @Slot()
     def refresh(self) -> None:
+        if self._refuse_if_unbound():
+            self.changed.emit()
+            return
         self._vm.refresh()
         self.changed.emit()
 
     @Slot(str)
     def selectTask(self, stage_task_id: str) -> None:
+        if self._refuse_if_unbound(stage_task_id):
+            self.changed.emit()
+            return
         self._vm.select_task(stage_task_id)
         self.changed.emit()
 
     @Slot(str)
     def loadTask(self, stage_task_id: str) -> None:
+        if self._refuse_if_unbound(stage_task_id):
+            self.confirmationsReset.emit()
+            self.changed.emit()
+            return
         projection = self._vm.load_task(stage_task_id)
         self._load_generation += 1
         # 先显式复位确认再广播加载完成，杜绝同步信号监听者读到旧勾选。
@@ -222,11 +378,17 @@ class ResumeSession(QObject):
 
     @Slot()
     def dismissStartupPrompt(self) -> None:
+        if self._refuse_if_unbound():
+            self.changed.emit()
+            return
         self._vm.dismiss_startup_prompt()
         self.changed.emit()
 
     @Slot()
     def viewStartupArchive(self) -> None:
+        if self._refuse_if_unbound():
+            self.changed.emit()
+            return
         self._vm.open_startup_prompt()
         self.changed.emit()
 
@@ -234,30 +396,39 @@ class ResumeSession(QObject):
 
     @Slot(str, str)
     def renameTask(self, stage_task_id: str, new_name: str) -> None:
+        if self._refuse_if_unbound(stage_task_id):
+            message = self._vm.last_error
+            self.changed.emit()
+            self.renameFinished.emit(False, message)
+            return
         ok, message = self._vm.rename_task(stage_task_id, new_name)
         self.changed.emit()
         self.renameFinished.emit(ok, message)
 
     @Slot(str)
     def renameSelected(self, new_name: str) -> None:
-        ok, message = self._vm.rename_task(self._vm.selected_stage_task_id, new_name)
-        self.changed.emit()
-        self.renameFinished.emit(ok, message)
+        self.renameTask(self._vm.selected_stage_task_id or "", new_name)
 
     # ---- 删除槽函数（确认框 → 取消零调用 / 确认仅 delete_task） ------------
 
     @Slot(str)
     def requestDelete(self, stage_task_id: str) -> None:
-        self._vm.request_delete(stage_task_id or self._vm.selected_stage_task_id)
+        target = stage_task_id or self._vm.selected_stage_task_id
+        if self._refuse_if_unbound(target or ""):
+            self.changed.emit()
+            return
+        self._vm.request_delete(target)
         self.changed.emit()
 
     @Slot()
     def requestDeleteSelected(self) -> None:
-        self._vm.request_delete(self._vm.selected_stage_task_id)
-        self.changed.emit()
+        self.requestDelete(self._vm.selected_stage_task_id or "")
 
     @Slot()
     def cancelDelete(self) -> None:
+        if self._refuse_if_unbound():
+            self.changed.emit()
+            return
         self._vm.cancel_delete()
         self.changed.emit()
 
@@ -266,8 +437,14 @@ class ResumeSession(QObject):
         target = (
             self._vm.pending_delete_stage_task_id
             or self._vm.selected_stage_task_id
+            or ""
         )
-        ok, message = self._vm.confirm_delete(target)
+        if self._refuse_if_unbound(target):
+            message = self._vm.last_error
+            self.changed.emit()
+            self.deleteFinished.emit(False, message)
+            return
+        ok, message = self._vm.confirm_delete(target or None)
         self.changed.emit()
         self.deleteFinished.emit(ok, message)
 
@@ -279,6 +456,11 @@ class ResumeSession(QObject):
 
     @Slot(str)
     def restartTask(self, original_stage_task_id: str) -> None:
+        if self._refuse_if_unbound(original_stage_task_id):
+            self.confirmationsReset.emit()
+            self.changed.emit()
+            self.restartFinished.emit("")
+            return
         self.confirmationsReset.emit()
         detail = self._vm.restart_task(original_stage_task_id or None)
         if detail is not None:
@@ -291,11 +473,17 @@ class ResumeSession(QObject):
 
     @Slot()
     def chooseRestoreFrozen(self) -> None:
+        if self._refuse_if_unbound():
+            self.changed.emit()
+            return
         self._vm.choose_restore_frozen_config()
         self.changed.emit()
 
     @Slot()
     def chooseNewConfig(self) -> None:
+        if self._refuse_if_unbound():
+            self.changed.emit()
+            return
         self._vm.choose_new_config_task()
         self.changed.emit()
 
@@ -312,7 +500,8 @@ class ResumeSession(QObject):
     @Slot()
     @Slot("QVariantMap")
     def continueWithNewConfigTask(self, confirmations: dict | None = None) -> None:
-        self._vm.set_config_action(CONFIG_ACTION_NEW_TASK)
+        if not self._current_binding_error():
+            self._vm.set_config_action(CONFIG_ACTION_NEW_TASK)
         self._run_continue(
             confirmations or {},
             config_action=CONFIG_ACTION_NEW_TASK,
@@ -399,6 +588,24 @@ class ResumeSession(QObject):
             self.confirmationsReset.emit()
             self.changed.emit()
             self.continueFinished.emit(out_map)
+
+        if self._refuse_if_unbound(target_sid):
+            message = self._vm.last_error
+            self.confirmationsReset.emit()
+            self.changed.emit()
+            self.continueFinished.emit({
+                "handled": False,
+                "passed": False,
+                "action": "blocked",
+                "stageTaskId": target_sid,
+                "newStageTaskId": "",
+                "safetyCheckId": "",
+                "measurementStarted": False,
+                "error": message,
+                "blockingReasons": [message],
+                "originKey": origin_key,
+            })
+            return None
 
         if current_proj is None or current_proj.stage_task_id != target_sid:
             _emit_local_refusal(

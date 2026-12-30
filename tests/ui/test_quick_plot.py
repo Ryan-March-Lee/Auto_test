@@ -23,6 +23,24 @@ from tests.support.quick_stage_rail import wait_for_quick
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
+def _plot_image_coords(chart, panel, point):
+    """面板数据坐标 -> 图表帧内的归一化 (x, y)，与 QML 传给绘图槽的约定一致。"""
+    frame = chart._provider.frame
+    px, py = panel.axis.transData.transform(point)
+    return px / frame.width(), 1 - py / frame.height()
+
+
+def _plot_scene_position(host, chart, panel, point):
+    """面板数据坐标 -> 组件场景坐标，用于把鼠标事件投到对应采样点上。"""
+    frame = quick_control(host, "plotFrame")
+    px, py = panel.axis.transData.transform(point)
+    width, height = frame.property("paintedWidth"), frame.property("paintedHeight")
+    return frame.mapToScene(QPointF(
+        (frame.width() - width) / 2 + px / chart._provider.frame.width() * width,
+        (frame.height() - height) / 2 + (1 - py / chart._provider.frame.height()) * height,
+    ))
+
+
 class _TestPlotHost(QmlTestHost, _AggPlot):
     """Test-only Qt Quick widget mount around the shared plot scheduling mixin."""
 
@@ -222,13 +240,71 @@ ApplicationWindow {{
         self.assertEqual(panel.selected_frequency, 2.4)
         self.assertEqual(list(panel.reference_lines[3.5].get_ydata()), [5, 15, 27])
         self.assertEqual(panel.axis.get_xlim(), zoomed_limits)
+        # 频点行出现后绘图区才会下移；等工具栏落到绘图区之上再点复位，
+        # 否则按下会落到绘图区的悬停/点击层上。
+        reset = quick_control(host, "plotResetWheelZoom")
+        self.assertTrue(wait_for_quick(
+            lambda: reset.mapToScene(QPointF(0, reset.height())).y()
+            <= frame.mapToScene(QPointF(0, 0)).y()))
         click_quick_control(host, "plotResetWheelZoom")
         chart.flush_pending()
         self.assertGreater(panel.axis.get_xlim()[1], 2)
         chart.clear_plots()
+        # 离屏测试宿主没有真实可见窗口，QML 会把视口标记回不可见；显式恢复后再刷新。
+        chart.setViewport(True, host.width(), host.rootObject().property("plotHeight"), 1.0)
         chart.flush_pending()
         self.assertEqual(panel.reference_lines, {})
         self.assertFalse(chart.adapter.has_data)
+
+    def test_clicking_a_trace_highlights_it_and_cycles_on_overlap(self):
+        host = QmlTestHost()
+        self.addCleanup(destroy_widgets, host)
+        chart = QuickPlot("pick", host, panels=("input_output",), draw_interval_ms=0)
+        chart.register_provider(host.engine())
+        host.load_component("PlotFrame.qml", {
+            "plot": chart, "adapter": chart.adapter, "zoomControls": False,
+            "traceInteraction": True, "frequencyNavigation": True,
+        })
+        host.resize(840, 520)
+        host.show()
+        chart.adapter.set_frequency_navigation([2.4, 3.5], 1, False)
+        self.app.processEvents()
+        chart.setViewport(True, host.width(), host.rootObject().property("plotHeight"), 1.0)
+        chart.update_plot({"frequency": 2.4, "frequency_records": [
+            {"frequency": 2.4, "sweep_data": {
+                "input_power_dut": [-20, -10], "output_power_dut": [10, 20]}},
+            {"frequency": 3.5, "sweep_data": {
+                "input_power_dut": [-30, -10], "output_power_dut": [5, 20]}},
+        ]})
+        chart.flush_pending()
+        self.assertTrue(wait_for_quick(lambda: chart.adapter.has_data))
+        panel = chart._panels[0]
+        self.assertEqual(panel.selected_frequency, 2.4)
+        self.assertEqual(list(panel.reference_lines), [3.5])
+
+        pointer = quick_control(host, "plotPointer")
+        picked = []
+        chart.adapter.frequency_selected.connect(picked.append)
+
+        # 灰色迹线的独有采样点：悬停给出可点击提示，单击把高亮切到 3.5。
+        scene = _plot_scene_position(host, chart, panel, (-30, 5))
+        global_pos = QPointF(host.mapToGlobal(scene.toPoint()))
+        self.app.sendEvent(host, QMouseEvent(
+            QEvent.Type.MouseMove, scene, global_pos, Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+        self.assertTrue(pointer.property("hoverTrace"))
+        self.assertEqual(pointer.property("cursorShape"), Qt.CursorShape.PointingHandCursor)
+        QTest.mouseClick(host, Qt.MouseButton.LeftButton, pos=scene.toPoint())
+        self.assertEqual(picked, [3.5])
+
+        # 交叉点：两条迹线都在 (-10, 20)，原地重复点击依次切换到另一条。
+        x, y = _plot_image_coords(chart, panel, (-10, 20))
+        frame = chart._provider.frame
+        radius = (10 / frame.width(), 10 / frame.height())
+        self.assertEqual({chart._pick_at(x, y, *radius), chart._pick_at(x, y, *radius)}, {2.4, 3.5})
+
+        # 空白处不改变高亮：绘图侧返回 -1，QML 侧据此不发选择信号。
+        self.assertEqual(chart._pick_at(0.02, 0.02, *radius), -1.0)
+        self.assertEqual(picked, [3.5])
 
     def test_plot_without_zoom_controls_keeps_fitted_frame_and_refreshes_data(self):
         chart = _TestPlotHost(panels=CABLE_LOSS_PANELS, zoom_controls=False)

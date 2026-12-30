@@ -108,6 +108,7 @@ class _AggPlot(PlotFigure):
         self._pending_record = None
         self._frame_failed = False
         self._wheel_views = {}
+        self._last_pick = None
 
     def _create_canvas(self, figure):
         return FigureCanvasAgg(figure)
@@ -117,6 +118,7 @@ class _AggPlot(PlotFigure):
 
     def _discard_canvas(self):
         self._pending_record = None
+        self._last_pick = None
         self._reset_zoom()
 
     def invalidate_background(self):
@@ -133,6 +135,7 @@ class _AggPlot(PlotFigure):
 
     def clear_plots(self):
         self._pending_record = None
+        self._last_pick = None
         self._reset_zoom()
         super().clear_plots()
 
@@ -254,28 +257,69 @@ class _AggPlot(PlotFigure):
         hit = self._panel_at(x, y)
         if hit is None or radius_x <= 0 or radius_y <= 0:
             return ""
-        panel, px, py = hit
-        frame = self._provider.frame
-        rx, ry = radius_x * frame.width(), radius_y * frame.height()
-        traces = list(panel.reference_lines.items())
-        if panel.line.get_visible() and panel.selected_frequency is not None:
-            traces.insert(0, (panel.selected_frequency, panel.line))
-        nearest = None
-        best_distance = 1.0
-        for frequency, line in traces:
-            points = line.get_xydata()
-            display = panel.axis.transData.transform(points)
-            for (vx, vy), (dx, dy) in zip(points, display):
-                distance = ((dx - px) / rx) ** 2 + ((dy - py) / ry) ** 2
-                if distance < best_distance and panel.axis.bbox.contains(dx, dy):
-                    nearest = frequency, vx, vy
-                    best_distance = distance
-        if nearest is None:
+        panel, candidates = self._trace_candidates(hit, radius_x, radius_y)
+        if not candidates:
             return ""
-        frequency, vx, vy = nearest
+        _, frequency, vx, vy = candidates[0]
         axis = panel.axis
         return (f"{frequency:g} GHz\n{axis.get_xlabel()}  {vx:.3f}"
                 f"\n{axis.get_ylabel()}  {vy:.3f}")
+
+    def _trace_at(self, x, y, radius_x, radius_y):
+        hit = self._panel_at(x, y)
+        if hit is None or radius_x <= 0 or radius_y <= 0:
+            return False
+        return bool(self._trace_candidates(hit, radius_x, radius_y)[1])
+
+    def _pick_at(self, x, y, radius_x, radius_y):
+        """返回点击位置下的频点；原地重复点击依次切换到下一条重叠迹线。
+
+        只有落在采样点半径内的迹线参与命中，空白处返回 ``-1``，由调用方保持当前
+        高亮。候选按到鼠标的距离排序，所以第一次点击选最近的一条；在几乎同一位置
+        再次点击时，按上次记住的候选顺序前进一格，让交叉或重叠的迹线都能被选中。
+        """
+        hit = self._panel_at(x, y)
+        if hit is None or radius_x <= 0 or radius_y <= 0:
+            return -1.0
+        panel, candidates = self._trace_candidates(hit, radius_x, radius_y)
+        if not candidates:
+            return -1.0
+        ordered = [frequency for _, frequency, _, _ in candidates]
+        previous = self._last_pick
+        if (previous is not None and previous[0] == panel.spec.key
+                and previous[1] == ordered
+                and abs(previous[2] - x) <= 0.01 and abs(previous[3] - y) <= 0.01):
+            index = (previous[4] + 1) % len(ordered)
+        else:
+            index = 0
+        self._last_pick = (panel.spec.key, ordered, x, y, index)
+        return float(ordered[index])
+
+    def _trace_candidates(self, hit, radius_x, radius_y):
+        """命中半径内的采样点，按到鼠标的距离（其次按频率）排序。"""
+        panel, px, py = hit
+        frame = self._provider.frame
+        rx, ry = radius_x * frame.width(), radius_y * frame.height()
+        candidates = []
+        for frequency, line in self._traces(panel):
+            points = line.get_xydata()
+            display = panel.axis.transData.transform(points)
+            for (vx, vy), (dx, dy) in zip(points, display):
+                if not panel.axis.bbox.contains(dx, dy):
+                    continue
+                distance = ((dx - px) / rx) ** 2 + ((dy - py) / ry) ** 2
+                if distance <= 1.0:
+                    candidates.append((distance, frequency, vx, vy))
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        return panel, candidates
+
+    @staticmethod
+    def _traces(panel):
+        """一个子图当前可见的迹线：彩色选中迹线 + 灰色历史迹线。"""
+        traces = list(panel.reference_lines.items())
+        if panel.line.get_visible() and panel.selected_frequency is not None:
+            traces.insert(0, (panel.selected_frequency, panel.line))
+        return traces
 
 
 class QuickPlot(QObject, _AggPlot):
@@ -313,6 +357,14 @@ class QuickPlot(QObject, _AggPlot):
     @Slot(float, float, float, float, result=str)
     def pointAt(self, x, y, radius_x, radius_y):
         return self._point_at(x, y, radius_x, radius_y)
+
+    @Slot(float, float, float, float, result=bool)
+    def traceAt(self, x, y, radius_x, radius_y):
+        return self._trace_at(x, y, radius_x, radius_y)
+
+    @Slot(float, float, float, float, result=float)
+    def pickAt(self, x, y, radius_x, radius_y):
+        return self._pick_at(x, y, radius_x, radius_y)
 
     @Slot(bool, float, float, float)
     def setViewport(self, visible, width, height, ratio):

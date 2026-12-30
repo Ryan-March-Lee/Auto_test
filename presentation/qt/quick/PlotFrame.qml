@@ -67,14 +67,15 @@ ColumnLayout {
             }
             MeasurementButton {
                 objectName: "plotFollowLatest"
-                visible: root.traceInteraction && root.adapter.frequencyBrowsing
+                //: 常驻但未浏览时不激活，避免按钮出现/消失让整行控件左右跳动。
+                enabled: root.adapter.frequencyBrowsing
                 theme: root.theme
                 text: qsTr("跟随实时")
                 onClicked: root.adapter.followLatest()
             }
             MeasurementButton {
                 objectName: "plotResetWheelZoom"
-                visible: root.traceInteraction && root.adapter.canReset
+                enabled: root.adapter.canReset
                 theme: root.theme
                 text: qsTr("复位缩放")
                 onClicked: root.adapter.zoom(0)
@@ -159,8 +160,9 @@ ColumnLayout {
                 objectName: "plotPointer"
                 anchors.fill: parent
                 enabled: root.traceInteraction && root.plot !== null
-                acceptedButtons: Qt.NoButton
+                acceptedButtons: Qt.LeftButton
                 hoverEnabled: enabled
+                cursorShape: hoverTrace ? Qt.PointingHandCursor : Qt.ArrowCursor
 
                 function imageX(x) {
                     return (x - (width - image.paintedWidth) / 2) / image.paintedWidth;
@@ -168,19 +170,34 @@ ColumnLayout {
                 function imageY(y) {
                     return (y - (height - image.paintedHeight) / 2) / image.paintedHeight;
                 }
+                readonly property real hitRadius: 10
+                function hitX() { return hitRadius / image.paintedWidth; }
+                function hitY() { return hitRadius / image.paintedHeight; }
+                readonly property bool traceReady: enabled && image.source.toString()
+                    && image.paintedWidth > 0 && image.paintedHeight > 0
+
+                readonly property bool hoverTrace: traceReady && containsMouse
+                    && root.plot.traceAt(imageX(mouseX), imageY(mouseY), hitX(), hitY())
 
                 onWheel: wheel => {
                     const delta = wheel.angleDelta.y || wheel.pixelDelta.y;
-                    wheel.accepted = image.paintedWidth > 0 && image.paintedHeight > 0
+                    wheel.accepted = traceReady
                         && root.plot.zoomAt(imageX(wheel.x), imageY(wheel.y), delta);
                 }
 
+                onClicked: mouse => {
+                    if (!traceReady)
+                        return;
+                    const frequency = root.plot.pickAt(imageX(mouse.x), imageY(mouse.y),
+                                                       hitX(), hitY());
+                    if (frequency >= 0)
+                        root.adapter.selectFrequency(frequency);
+                }
+
                 readonly property string pointText: {
-                    if (!enabled || !containsMouse || !image.source.toString()
-                        || image.paintedWidth <= 0 || image.paintedHeight <= 0)
+                    if (!traceReady || !containsMouse)
                         return "";
-                    return root.plot.pointAt(imageX(mouseX), imageY(mouseY),
-                                             8 / image.paintedWidth, 8 / image.paintedHeight);
+                    return root.plot.pointAt(imageX(mouseX), imageY(mouseY), hitX(), hitY());
                 }
 
                 Rectangle {

@@ -35,11 +35,6 @@ from .load_target_model import (
     selection_source_text,
     unfinished_load_target,
 )
-from .measurement_console_model import (
-    CheckState,
-    ConsoleCheck,
-    input_check,
-)
 from .measurement_state import StageResultSelection
 
 #: 校准输入的稳定键；页面、加载入口与启动快照共用。
@@ -62,9 +57,6 @@ CALIBRATION_INPUT_LABELS = MappingProxyType(
         DRIVER_MAPPING_KEY: "驱动映射测量结果",
     }
 )
-
-#: 控制台在无驱放模式下对映射输入给出的说明（不当作必需输入）。
-DRIVER_UNUSED_DETAIL = "无驱放模式不使用"
 
 
 def _require_key(key: Any) -> str:
@@ -279,37 +271,6 @@ class CalibrationSelection:
             return None
         return f"请先加载{owner.strip()}使用的" + "和".join(missing)
 
-    def input_checks(
-        self,
-        *,
-        requires_driver_mapping: bool,
-        driver_row_when_unused: str | None = None,
-    ) -> tuple[ConsoleCheck, ...]:
-        """控制台的校准输入检查行；无驱放时映射行可省略或标为可选。"""
-        mode = _require_mode(requires_driver_mapping)
-        checks = [
-            input_check(
-                "线损结果", self.cable_loss is not None
-            )
-        ]
-        if mode:
-            checks.append(
-                input_check(
-                    "驱动映射结果", self.driver_mapping is not None
-                )
-            )
-        elif driver_row_when_unused is not None:
-            if not isinstance(driver_row_when_unused, str):
-                raise TypeError("driver_row_when_unused 必须是字符串或 None")
-            checks.append(
-                ConsoleCheck(
-                    "驱动映射结果",
-                    CheckState.OPTIONAL,
-                    driver_row_when_unused,
-                )
-            )
-        return tuple(checks)
-
     def launch_inputs(
         self, *, requires_driver_mapping: bool
     ) -> LaunchInputSnapshot:
@@ -331,7 +292,6 @@ __all__ = [
     "CALIBRATION_KEYS",
     "CALIBRATION_LOAD_LABELS",
     "DRIVER_MAPPING_KEY",
-    "DRIVER_UNUSED_DETAIL",
     "CalibrationSelection",
     "LaunchInputSnapshot",
 ]

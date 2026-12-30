@@ -84,14 +84,6 @@ class QuickCalibrationSelectionAdapter:
             requires_driver_mapping=self._requires_driver()
         ).request_fields()
 
-    def input_checks(self, *, driver_row_when_unused: str | None = None):
-        """控制台校准输入检查行；无驱放时映射行可省略或标为可选。"""
-        return self.selection.input_checks(
-            requires_driver_mapping=self._requires_driver(),
-            driver_row_when_unused=driver_row_when_unused,
-        )
-
-
 class QuickMeasurementSessionAdapter:
     """把共享会话快照适配成双端控制面载荷的唯一入口。
 

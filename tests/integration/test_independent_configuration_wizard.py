@@ -1634,12 +1634,15 @@ class IndependentWizardTests(unittest.TestCase):
             session = workspace.cable_loss_page
             self.assertTrue(session.result["frequencies"])
             self.assertEqual(session.result["metrics"][-1]["value"], "—")
-            self.assertEqual(session.console["checks"][0]["state"], "waiting")
-            run_id = session.console["runId"]
+            # 运行控制台组件已删除：执行会话的运行标识与就绪状态直接查共享会话，
+            # 不再经由页面发布的控制台快照。
+            session_state = self.wizard.coordinator.measurement_session
+            self.assertFalse(session_state.measurement_session_ready())
+            run_id = session_state.current_run_id()
             self.click("cableLossReturn")
             self.click("configurationFinalize")
-            self.assertEqual(session.console["runId"], run_id)
-            self.assertEqual(session.console["checks"][0]["state"], "ready")
+            self.assertEqual(session_state.current_run_id(), run_id)
+            self.assertTrue(session_state.measurement_session_ready())
 
     def enter_mock_measurement(self, *, bundled_data=True, motion=False):
         self.wizard.motionEnabled = motion
@@ -2208,7 +2211,8 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertEqual(selected.path, cable.result_reference["archive_path"])
             self.assertEqual(amplifier.cable_loss_selection, selected)
             workspace.navigate("driver_mapping")
-            self.assertEqual(driver.console["runId"], amplifier.console["runId"])
+            # 运行标识只有 coordinator 测量会话这一个来源，各页不再各自发布控制台快照。
+            self.assertIsNotNone(coordinator.measurement_session.current_run_id())
             self.assertIn(selected.filename, quick_control(self.window, "loadCableLoss").property("loadTip"))
             # 查看只表达查看意图（只有关闭）；启动时的现场确认是另一个操作。
             self.click("viewCableDiagram")

@@ -7,8 +7,8 @@ import QtQuick.Layouts
 //
 // 顶栏 52px（白到极浅蓝的竖向渐变 + 底部 1px 冷蓝分隔线）：左侧阶段条，右侧 1px 分隔线、
 // 模式徽标、动效开关与“配置”。其下是 2px 进度发丝线，再下面是内容槽：
-// 左栏固定 288（MEASUREMENT_LEFT_PANEL_WIDTH）放运行控制台、测量控制、归档提示与最近
-// 状态；右侧是结果面。阶段切换沿用 Widgets 的 220ms 淡入 + 10px 轻移。
+// 左栏固定 288（MEASUREMENT_LEFT_PANEL_WIDTH）放测量控制、归档提示与最近状态；
+// 右侧是结果面。阶段切换沿用 Widgets 的 220ms 淡入 + 10px 轻移。
 ColumnLayout {
     id: root
     required property var workspace
@@ -107,11 +107,6 @@ ColumnLayout {
             Layout.alignment: Qt.AlignTop
             Layout.topMargin: 4
             spacing: 12
-            RunConsole {
-                Layout.fillWidth: true
-                facts: measurementStage.session.console
-                theme: root.theme
-            }
             MeasurementSurface {
                 objectName: "measurementControlSurface"
                 Layout.fillWidth: true

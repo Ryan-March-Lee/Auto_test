@@ -51,7 +51,6 @@ QT_FREE_PRESENTATION_MODULES = (
     "calibration_selection.py",
     "load_target_model.py",
     "measurement_state.py",
-    "measurement_console_model.py",
     "measurement_stage.py",
     "measurement_page_session.py",
     "quick/measurement_session_adapter.py",

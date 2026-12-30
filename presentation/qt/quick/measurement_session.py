@@ -14,20 +14,11 @@ from ..cable_loss_projection import CABLE_LABELS, CableLossResults, cable_loss_r
 from ..calibration_selection import (
     CABLE_LOSS_KEY,
     DRIVER_MAPPING_KEY,
-    DRIVER_UNUSED_DETAIL,
     CalibrationSelection,
 )
 from ..connection_diagram_model import cable_loss_path2_diagram_type
 from ..controller_binding import PageControllerBindingMixin
 from ..history_view_model import result_plot_series
-from ..measurement_console_model import (
-    CheckState,
-    ConsoleCheck,
-    archive_check,
-    run_session_check,
-    run_started_text,
-    wiring_check,
-)
 from ..measurement_controls import MeasurementAction, MeasurementControlPresenter
 from ..measurement_page_session import MeasurementPageSession
 from ..measurement_start_facade import MeasurementStartFacade, StartMeasurementRequest
@@ -101,7 +92,6 @@ def _workspace_resume_ports(workspace):
 
 
 class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject):
-    consoleChanged = Signal()
     resultChanged = Signal()
     archivalChanged = Signal()
     loadToolTipChanged = Signal()
@@ -418,37 +408,12 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         super()._clear_archival_summary()
         self.archivalChanged.emit()
 
-    def input_checks(self):
-        return ()
-
     def update_activity(self, active):
         result = getattr(self, "_result", None)
         if result is None or result.get("active") == active:
             return
         self._result = {**result, "active": active}
         self.resultChanged.emit()
-
-    @Property("QVariantMap", notify=consoleChanged)
-    def console(self):
-        coordinator = self.workspace.coordinator
-        run_id = coordinator.measurement_session.current_run_id()
-        directory = self._archival_directory(run_id)
-        archive_configured = self._archival_location_provider is not None
-        ready = coordinator.measurement_session.measurement_session_ready()
-        checks = (
-            ConsoleCheck(
-                "执行会话",
-                CheckState.READY if ready else CheckState.WAITING,
-                run_session_check(run_id).detail if ready else coordinator.measurement_session.run_status_text(),
-            ),
-            *self.input_checks(), wiring_check(),
-            archive_check(directory, configured=archive_configured),
-        )
-        return {"runId": run_id or "", "started": run_started_text(run_id) or "",
-                "directory": directory or "", "archiveConfigured": archive_configured,
-                "checks": [
-                    {"label": item.label, "state": item.state.value, "detail": item.detail} for item in checks
-                ]}
 
     def _connect_controller_signals(self, controller):
         signals = controller.signals
@@ -1254,9 +1219,6 @@ class CalibratedSession(MeasurementSession):
     def requires_driver_mapping(self):
         return False
 
-    def input_checks(self):
-        return self._calibration_adapter.input_checks()
-
     def start_block_reason(self):
         return self._calibration_adapter.start_block_reason()
 
@@ -1290,7 +1252,6 @@ class CalibratedSession(MeasurementSession):
 
     def _report_selection(self, selection):
         self._log_callback(f"已选择{self._title}的校准输入：{selection.filename}（{selection.created_at}）")
-        self.consoleChanged.emit()
         self.loadToolTipChanged.emit()
 
     def load_tooltip_text(self):
@@ -1300,7 +1261,6 @@ class CalibratedSession(MeasurementSession):
     def reset(self):
         self._calibration = CalibrationSelection()
         super().reset()
-        self.consoleChanged.emit()
         self.loadToolTipChanged.emit()
 
 
@@ -1386,11 +1346,6 @@ class AmplifierSession(CalibratedSession):
 
     def requires_driver_mapping(self):
         return self.workspace.coordinator.measurement_session.amplifier_driver_mode()
-
-    def input_checks(self):
-        return self._calibration_adapter.input_checks(
-            driver_row_when_unused=DRIVER_UNUSED_DETAIL
-        )
 
     def diagram(self, *, view_only=False):
         return "amplifier_test" if self.requires_driver_mapping() else "amplifier_test_no_driver"

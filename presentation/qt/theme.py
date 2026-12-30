@@ -205,7 +205,7 @@ LABEL_ROLES = (
 PAGE_CONTENT_MAX_WIDTH = 1180
 
 #: 四个左栏页面（线损、驱动映射、功放、数据可视化）的统一固定宽度：左栏只放控制
-#: 面、运行控制台与共享状态面板，切页时整栏不能横向跳动。这里必须是单一固定值，
+#: 面与共享状态面板，切页时整栏不能横向跳动。这里必须是单一固定值，
 #: 不能写成 min/max 区间：区间会让每页按自己的 sizeHint 取宽度（功放的校准说明曾把
 #: 它推到 417，而其余三页停在 400）。288 是“动作按钮纵向排列 + 频点图标按钮 +
 #: 状态面板收到 260”之后的统一值；任何页面再往左栏加更宽的控件，都应先在这里
@@ -1188,7 +1188,7 @@ QLabel[role="sectionCaption"] {
     font-size: $font_small;
     font-weight: 600;
 }
-/* 面标题：测量卡片的标题（测量控制 / 测量结果 / 运行控制台），只比面内小标题
+/* 面标题：测量卡片的标题（测量控制 / 测量结果），只比面内小标题
    用更强的主色字重，不增加新的标题层级或图标控件。 */
 QLabel#measurementSurfaceTitle {
     color: $primary_pressed;
@@ -1327,44 +1327,6 @@ QPushButton#frequencyChip[current="true"] {
     color: $primary_pressed;
     font-weight: 700;
 }
-/* 运行控制台：左栏的运行事实与前置检查。标签用小字，值用正文并加粗；LED 只有
-   “已满足 / 还缺 / 不使用”三种状态，不在控制台里表达失败（失败由日志与提示条承担）。 */
-QLabel#consoleFactLabel {
-    color: $text_muted;
-    font-size: $font_small;
-}
-QLabel#consoleFactValue {
-    color: $text;
-    font-size: $font_small;
-    font-weight: 600;
-}
-QLabel#consoleCheckLabel {
-    color: $text;
-    font-size: $font_small;
-}
-QLabel#consoleCheckDetail {
-    color: $text_secondary;
-    font-size: $font_small;
-}
-QLabel#consoleLed {
-    background-color: $disabled_text;
-    border: none;
-    border-radius: 4px;
-    max-height: 8px;
-    max-width: 8px;
-    min-height: 8px;
-    min-width: 8px;
-}
-QLabel#consoleLed[tone="ready"] {
-    background-color: $success;
-}
-QLabel#consoleLed[tone="waiting"] {
-    background-color: $warning;
-}
-QLabel#consoleLed[tone="optional"] {
-    background-color: $disabled_text;
-}
-
 /* ===== 状态区 ===== */
 /* 状态面板嵌在测量页左栏里：不画自己的外框，由“测量控制”分组框与日志凹槽给出边界。 */
 QFrame#statusPanel {

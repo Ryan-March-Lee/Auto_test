@@ -4,7 +4,7 @@
 
 - 选择事实只有 ``CalibrationSelection`` 一份，``StageResultDigest`` 只在 ``record()``
   生成一次；
-- “加载数据”目标、来源文案、缺失输入提示与控制台检查由同一实现给出；
+- “加载数据”目标、来源文案与缺失输入提示由同一实现给出；
 - 无驱放模式保留映射选择，但启动快照省略该输入；有驱放模式必须包含；
 - Quick 适配器只把同一规则映射成会话载荷，不缓存第二份状态。
 
@@ -29,11 +29,9 @@ from presentation.qt.calibration_selection import (
     CALIBRATION_KEYS,
     CALIBRATION_LOAD_LABELS,
     DRIVER_MAPPING_KEY,
-    DRIVER_UNUSED_DETAIL,
     CalibrationSelection,
     LaunchInputSnapshot,
 )
-from presentation.qt.measurement_console_model import CheckState
 from presentation.qt.measurement_start_facade import StartMeasurementRequest
 from presentation.qt.measurement_state import MeasurementKind, StageResultSelection
 from presentation.qt.quick.measurement_session_adapter import (
@@ -108,7 +106,6 @@ class CalibrationSelectionContractTests(unittest.TestCase):
             "CALIBRATION_KEYS",
             "CALIBRATION_LOAD_LABELS",
             "DRIVER_MAPPING_KEY",
-            "DRIVER_UNUSED_DETAIL",
             "CalibrationSelection",
             "LaunchInputSnapshot",
         }
@@ -311,34 +308,6 @@ class CalibrationSelectionContractTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             LaunchInputSnapshot(cable_loss_path="x", cable_loss_digest=object())
 
-    def test_input_checks_omit_the_driver_row_without_driver(self):
-        checks = CalibrationSelection().input_checks(
-            requires_driver_mapping=False
-        )
-        self.assertEqual([check.label for check in checks], ["线损结果"])
-        self.assertIs(checks[0].state, CheckState.WAITING)
-
-    def test_input_checks_mark_driver_optional_when_unused(self):
-        checks = CalibrationSelection().input_checks(
-            requires_driver_mapping=False,
-            driver_row_when_unused=DRIVER_UNUSED_DETAIL,
-        )
-        self.assertEqual(
-            [check.label for check in checks], ["线损结果", "驱动映射结果"]
-        )
-        self.assertIs(checks[1].state, CheckState.OPTIONAL)
-        self.assertEqual(checks[1].detail, "无驱放模式不使用")
-
-    def test_input_checks_require_mapping_with_driver(self):
-        checks = _record(CalibrationSelection()).input_checks(
-            requires_driver_mapping=True
-        )
-        self.assertEqual(
-            [check.label for check in checks], ["线损结果", "驱动映射结果"]
-        )
-        self.assertIs(checks[0].state, CheckState.READY)
-        self.assertIs(checks[1].state, CheckState.WAITING)
-
     def test_boolean_driver_mode_is_enforced(self):
         with self.assertRaises(TypeError):
             CalibrationSelection().load_targets(requires_driver_mapping="yes")
@@ -403,20 +372,6 @@ class QuickCalibrationAdapterTests(unittest.TestCase):
         self.assertEqual(
             adapter.selection.cable_loss.filename, "20261111T010203Z_a1b2c3d4.json"
         )
-
-    def test_adapter_marks_the_mapping_optional_when_driver_is_off(self):
-        adapter = QuickCalibrationSelectionAdapter(
-            owner="主功放",
-            selection=lambda: CalibrationSelection(),
-            requires_driver_mapping=lambda: False,
-        )
-        checks = adapter.input_checks(
-            driver_row_when_unused=DRIVER_UNUSED_DETAIL
-        )
-        self.assertEqual(
-            [check.label for check in checks], ["线损结果", "驱动映射结果"]
-        )
-        self.assertIs(checks[1].state, CheckState.OPTIONAL)
 
     def test_adapter_rejects_bad_owner_and_providers(self):
         with self.assertRaises(ValueError):

@@ -161,9 +161,13 @@ Rectangle {
                     if (!event.isAutoRepeat) stage.click();
                 }
 
+                //: 提示必须用 Item 弹层：Window 弹层会新建顶层窗口并抓住鼠标，悬停
+                //: 满 delay 后再点阶段，第一次点击只会关掉提示、不会激活阶段，看起来
+                //: 像界面卡住（第一次点无效、第二次才切页）。Item 弹层挂在窗口 overlay
+                //: 上，不受 rail 的 clip 裁剪，提示位置与可见性不变。
                 ToolTip {
                     objectName: "stageTooltip"
-                    popupType: Popup.Window
+                    popupType: Popup.Item
                     visible: stage.hovered && !stage.down
                     delay: 500
                     text: stage.modelData.number + " " + stage.text + "：" + stage.description

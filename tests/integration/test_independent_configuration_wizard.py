@@ -2253,8 +2253,7 @@ class IndependentWizardTests(unittest.TestCase):
             self.click("measurementResultDetails")
             self.assertEqual(self.visible_control("measurementResultTable").property("count"), len(driver.result["rows"]))
             self.click("measurementResultDetails")
-            self.assertIn("点", quick_control(self.window, "measurementMetric扫频点").property("text"))
-            self.assertIn("个", quick_control(self.window, "measurementMetric已测频点").property("text"))
+            self.assertIn("频点", workspace.rail.item("driver_mapping").summary)
             self.assertGreater(len(driver.result["frequencies"]), 1)
             first = driver.result["frequencies"][0]
             self.click("plotPreviousFrequency")

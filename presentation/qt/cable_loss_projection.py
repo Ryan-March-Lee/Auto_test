@@ -1,6 +1,6 @@
 """Shared cable-loss point merging and display projection.
 
-本模块同时持有双端线损页面的结果状态：频点合并、统计、来源文件与最新/浏览频点。
+本模块同时持有双端线损页面的结果状态：频点合并、来源文件与最新/浏览频点。
 Widgets 线损页与独立 QML 的 ``CableLossSession`` 只消费 :class:`CableLossResults`
 的快照并负责各自的刷新计时与绘制，不再各自保存一份投影或来源。
 """
@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from application.dto import CableLossMeasurementResult
 from domain.measurement.values import Frequency
 
-from .cable_loss_stats import CableLossStats
 from .measurement_state import CableLossPageResultState
 from .realtime_buffer import normalize_frequency
 
@@ -69,11 +68,6 @@ class CableLossProjection:
                 point.text = text
         return True
 
-    def stats(self):
-        return tuple(CableLossStats.from_values(
-            point.losses[index] for point in self.points.values() if index in point.losses
-        ) for index in range(1, 5))
-
     def summary(self):
         if not self.points:
             return ""
@@ -107,7 +101,6 @@ class CableLossSnapshot:
     selected: float | None
     source: str
     summary: str
-    stats: tuple[CableLossStats, ...]
     series: dict[str, tuple[list[float], list[float]]]
 
     @property
@@ -215,9 +208,6 @@ class CableLossResults:
         self._selected = None
         self._pending = True
 
-    def stats(self) -> tuple[CableLossStats, ...]:
-        return self._projection.stats()
-
     def series(self) -> dict[str, tuple[list[float], list[float]]]:
         return self._projection.series()
 
@@ -234,7 +224,6 @@ class CableLossResults:
             selected=self._selected,
             source=self.source_text,
             summary=self._projection.summary(),
-            stats=self._projection.stats(),
             series=self._projection.series(),
         )
 

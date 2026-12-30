@@ -7,7 +7,7 @@
 
 因此 QML 只从一张字典取外观数值：:func:`quick_theme` 返回原有 :data:`TOKENS`，再补上
 
-- 字号（``fontPageTitle`` / ``fontReadout`` …）：从 ``TOKENS`` 的 ``font_*`` 令牌解析成
+- 字号（``fontPageTitle`` / ``fontBody`` …）：从 ``TOKENS`` 的 ``font_*`` 令牌解析成
   磅值，与样式表里写的 ``28pt`` 是同一个数；
 - 圆角（``radiusCard`` / ``radiusSoft`` / ``radiusControl``）：取 ``CARD_RADIUS`` 等常量；
 - 版面尺寸（``cardWidth`` / ``cardHeight`` / ``rackTileWidth`` / ``powerCardWidth`` …）：
@@ -203,8 +203,7 @@ MOTION_MORPH_MS = 520
 #: 主题字典里由本模块补上的键（颜色之外的数值），``tests/ui`` 用它核对两边同源。
 DERIVED_KEY_SUFFIXES = (
     "fontPageTitle", "fontTitle", "fontSection", "fontBody", "fontBase", "fontSmall",
-    "fontField", "fontCardName", "fontCode", "fontCardAddress", "fontReadout",
-    "fontMonitorValue",
+    "fontField", "fontCardName", "fontCode", "fontCardAddress",
     "radiusCard", "radiusSoft", "radiusControl",
     "motionRevealMs", "motionDataMs", "motionStageMs", "motionCompleteMs",
     "motionBreathMs", "motionSlidePx", "motionCardIntroMs", "motionMorphMs",
@@ -284,8 +283,6 @@ def quick_theme() -> dict:
         "fontCardName": point_size("font_card_name"),
         "fontCode": point_size("font_code"),
         "fontCardAddress": point_size("font_card_address"),
-        "fontReadout": point_size("font_readout"),
-        "fontMonitorValue": point_size("font_monitor_value"),
         "radiusCard": float(CARD_RADIUS),
         "radiusSoft": float(SOFT_CARD_RADIUS),
         "radiusControl": float(str(TOKENS["radius_control"]).removesuffix("px")),

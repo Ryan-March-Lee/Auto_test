@@ -408,13 +408,6 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         super()._clear_archival_summary()
         self.archivalChanged.emit()
 
-    def update_activity(self, active):
-        result = getattr(self, "_result", None)
-        if result is None or result.get("active") == active:
-            return
-        self._result = {**result, "active": active}
-        self.resultChanged.emit()
-
     def _connect_controller_signals(self, controller):
         signals = controller.signals
         self._connect_archival_signals(controller)
@@ -961,8 +954,6 @@ class CableLossSession(MeasurementSession):
         self._result = {
             "frequencies": list(snapshot.frequencies),
             "current": snapshot.current_frequency,
-            "active": (self.workspace.controller.state.kind is self.kind
-                       and self.workspace.controller.state.is_active),
             "summary": snapshot.summary,
             "source": snapshot.source,
             "columns": [], "rows": [], "browsing": snapshot.browsing,
@@ -970,19 +961,6 @@ class CableLossSession(MeasurementSession):
                 {"label": label, "value": f"{current.losses[index]:.3f} dB"
                  if current and index in current.losses else "—"}
                 for index, label in enumerate(CABLE_LABELS, 1)
-            ],
-            "overview": [
-                {
-                    "label": label,
-                    "value": " / ".join(
-                        f"{value:.3f}" if value is not None else "—"
-                        for value in (stats.maximum, stats.minimum, stats.average)
-                    ),
-                    "maximum": f"{stats.maximum:.3f}" if stats.maximum is not None else "—",
-                    "minimum": f"{stats.minimum:.3f}" if stats.minimum is not None else "—",
-                    "average": f"{stats.average:.3f}" if stats.average is not None else "—",
-                }
-                for label, stats in zip(CABLE_LABELS, snapshot.stats, strict=True)
             ],
         }
         self.workspace.rail.set_summary(self.kind.value, frequency_headline(snapshot.point_count) if snapshot.point_count else "")
@@ -1013,8 +991,7 @@ class CalibratedSession(MeasurementSession):
         )
         self._buffer = self.buffer_type(follow_arrivals=True)
         self._plot = QuickPlot(kind.value, self, panels)
-        self._result = {"overview": [], "metrics": self.readout_metrics({}, ()), "frequencies": [], "current": 0.0,
-                        "active": False,
+        self._result = {"metrics": self.readout_metrics({}, ()), "frequencies": [], "current": 0.0,
                         "summary": "", "source": "", "columns": [], "rows": [], "browsing": False}
         self._result_timer = QTimer(self, singleShot=True, interval=QuickPlot.DRAW_INTERVAL_MS)
         self._result_timer.timeout.connect(self.flush_results)
@@ -1127,9 +1104,7 @@ class CalibratedSession(MeasurementSession):
         self._result = {
             "frequencies": freqs,
             "current": current_freq,
-            "active": False,
             "metrics": metrics,
-            "overview": [],
             "summary": f"{projection.progress_text}\n{projection.saved_position_text}\n{projection.next_position_text}\n{projection.interruption_text}",
             "source": f"未完成测量存档：{projection.stage_task_id}（{projection.calibration_summary}）",
             "columns": labels_units,
@@ -1178,9 +1153,7 @@ class CalibratedSession(MeasurementSession):
         self.workspace.rail.set_summary(self.kind.value, headline)
         self._result = {
             "frequencies": frequencies, "current": record.get("frequency", 0.0),
-            "active": (self.workspace.controller.state.kind is self.kind
-                       and self.workspace.controller.state.is_active),
-            "metrics": metrics, "overview": [], "summary": headline, "source": "",
+            "metrics": metrics, "summary": headline, "source": "",
             "columns": [f"{label} ({unit})" for _, label, unit in columns],
             "rows": rows, "browsing": self._buffer.user_browsing,
         }
@@ -1299,15 +1272,6 @@ class DriverMappingSession(CalibratedSession):
     def result_columns(self):
         return (("input_power_sg", "输入功率", "dBm"),
                 ("output_power_driver", "输出功率", "dBm"), ("gain", "增益", "dB"))
-
-    def readout_metrics(self, sweep, frequencies):
-        points = max((len(values) for key in ("input_power_sg", "output_power_driver")
-                      if isinstance(values := sweep.get(key), (list, tuple))), default=0)
-        return [
-            *super().readout_metrics(sweep, frequencies)[:2],
-            {"label": "扫频点", "value": str(points) if points else "—", "unit": "点"},
-            {"label": "已测频点", "value": str(len(frequencies)) if frequencies else "—", "unit": "个"},
-        ]
 
 
 class AmplifierSession(CalibratedSession):

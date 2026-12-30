@@ -126,19 +126,10 @@ TOKENS = {
     "series_2": "#16A34A",
     "series_3": "#D97706",
     "series_4": "#7C3AED",
-    # 测量读数条：结果面顶部的一条深色玻璃带。它借用电源通道滚筒的深色语言，
-    # 但只占一条带，不把整页变暗；读数条上的文字、芯片与呼吸点都从这组令牌取色。
-    # 柔光主题把这条带压成深海军蓝，呼吸点用天蓝，和浅蓝内容页仍属同一色系。
+    # 深色玻璃语言：欢迎页的深色底与其它深底元素共用这组令牌（测量结果面已不再使用深色读数条）。
     "readout_body": "#0F1B33",
-    "readout_body_bottom": "#0A1226",
-    "readout_border": "#25395C",
     "readout_text": "#F8FAFC",
-    "readout_text_muted": "#9FB0C9",
-    "readout_chip_bg": "#15233D",
-    "readout_chip_border": "#263A5A",
     "readout_accent": "#38BDF8",
-    # 自定义绘制用的网格线：只取颜色，透明度由绘制代码按屏幕像素比决定。
-    "readout_grid": "#FFFFFF",
     # 控件表面：输入区“凹”、按钮“凸”。
     # 输入区用浅灰底 + 细边，按钮用白面 + 稍深的下边；两者因此不靠文字也能分辨。
     "button_face_top": "#FFFFFF",
@@ -169,10 +160,6 @@ TOKENS = {
     "font_code": "18pt",
     # 设备卡片最下面的 IP：灰色小字，只作连接信息。
     "font_card_address": "8pt",
-    # 测量读数条的当前频点：结果面上最大的一个数，现场读数时先看到它。
-    "font_readout": "28pt",
-    # 线损监控台的一行统计：比正文大一号的等宽数字，四格并排时仍能快速对读。
-    "font_monitor_value": "12pt",
     "font_mono": "Consolas",
 }
 
@@ -1194,66 +1181,6 @@ QLabel#measurementSurfaceTitle {
     color: $primary_pressed;
     font-size: $font_small;
     font-weight: 700;
-}
-/* 读数条：深色玻璃带由 MeasurementReadout 自绘背景与网格，样式表只负责文字与芯片；
-   背景留空，避免 QSS 再铺一层把自绘的渐变和细网格盖掉。 */
-QFrame#measurementReadout {
-    background: transparent;
-    border: none;
-}
-QLabel#measurementReadoutCaption {
-    color: $readout_text_muted;
-    font-size: $font_small;
-    font-weight: 600;
-}
-QLabel#measurementReadoutValue {
-    color: $readout_text;
-    font-family: "$font_mono";
-    font-size: $font_readout;
-    font-weight: 700;
-}
-QLabel#measurementReadoutUnit {
-    color: $readout_text_muted;
-    font-size: $font_body;
-}
-QLabel#measurementReadoutChipLabel {
-    color: $readout_text_muted;
-    font-size: $font_small;
-    font-weight: 600;
-}
-QLabel#measurementReadoutChipTitle {
-    color: $readout_text_muted;
-    font-size: $font_small;
-    font-weight: 600;
-}
-QLabel#measurementReadoutChipValue {
-    color: $readout_text;
-    font-family: "$font_mono";
-    font-size: 11pt;
-    font-weight: 600;
-}
-QLabel#measurementReadoutChipUnit {
-    color: $readout_text_muted;
-    font-size: $font_small;
-}
-QLabel#measurementReadoutChipDelta {
-    color: $readout_text_muted;
-    font-size: $font_small;
-}
-QFrame#measurementReadoutLive {
-    background-color: $readout_chip_bg;
-    border: 1px solid $readout_accent;
-    border-radius: 999px;
-}
-QLabel#measurementReadoutLiveText {
-    color: $readout_accent;
-    font-size: $font_small;
-    font-weight: 600;
-}
-QFrame#measurementReadoutChip {
-    background-color: $readout_chip_bg;
-    border: 1px solid $readout_chip_border;
-    border-radius: 8px;
 }
 /* 面内分隔：只是一条 1px 的线，不加边距，也不使用 QFrame 的立体边框。 */
 QFrame#measurementHairline {

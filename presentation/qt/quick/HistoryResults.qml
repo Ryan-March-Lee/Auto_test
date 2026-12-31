@@ -5,22 +5,22 @@ import QtQuick.Layouts
 
 // 历史结果选择弹窗：列出已归档结果的同一张表。
 //
-// 每行一条记录：文件名（左上，可省略）、类型/来源/修改时间（右侧小字）；选中行用主色
-// 浅底与主色描边，鼠标悬停转浅底；底部三个动作（刷新 / 取消 / 加载选中结果），主操作
-// 在最右。
+// 每行一条记录：文件名（左上，可省略）与类型/来源/修改时间（右侧小字）；选中行用主色
+// 浅底与主色描边，悬停转浅底。底部三个动作里只有「加载选中结果」是主操作。
+
 ColumnLayout {
     id: root
     required property var adapter
-    required property var theme
+    required property var ds
     property bool grouped: false
-    spacing: 8
+    spacing: root.ds.space3
 
     Label {
         Layout.fillWidth: true
         text: qsTr("选择一条已归档的历史结果，加载到数据可视化页查看。")
         wrapMode: Text.Wrap
-        font.pointSize: root.theme.fontBody
-        color: root.theme.text
+        font.pointSize: root.ds.fontBody
+        color: root.ds.text
     }
     ListView {
         id: results
@@ -28,7 +28,7 @@ ColumnLayout {
         Layout.fillWidth: true
         Layout.fillHeight: true
         clip: true
-        spacing: 4
+        spacing: root.ds.space1
         model: root.adapter.rows
         ScrollBar.vertical: ScrollBar { }
         delegate: ColumnLayout {
@@ -43,8 +43,9 @@ ColumnLayout {
                 text: rowDelegate.modelData.group ?? ""
                 textFormat: Text.PlainText
                 font.bold: true
-                font.pointSize: root.theme.fontSmall
-                color: root.theme.text_secondary
+                font.pointSize: root.ds.fontCaption
+                color: root.ds.textSecondary
+                bottomPadding: 2
             }
             ItemDelegate {
                 id: resultButton
@@ -65,8 +66,8 @@ ColumnLayout {
                         text: rowDelegate.modelData.filename
                         textFormat: Text.PlainText
                         elide: Text.ElideRight
-                        font.pointSize: root.theme.fontBody
-                        color: resultButton.highlighted ? root.theme.primary_pressed : root.theme.text
+                        font.pointSize: root.ds.fontBody
+                        color: resultButton.highlighted ? root.ds.accentText : root.ds.text
                     }
                     Label {
                         Layout.fillWidth: true
@@ -74,17 +75,17 @@ ColumnLayout {
                             + qsTr("    ") + rowDelegate.modelData.modified
                         textFormat: Text.PlainText
                         elide: Text.ElideRight
-                        font.pointSize: root.theme.fontSmall
-                        color: root.theme.text_secondary
+                        font.pointSize: root.ds.fontCaption
+                        color: root.ds.textSecondary
                     }
                 }
                 background: Rectangle {
-                    radius: root.theme.radiusControl
-                    color: resultButton.highlighted || resultButton.hovered
-                        ? root.theme.primary_soft : root.theme.surface
+                    radius: root.ds.radiusControl
+                    color: resultButton.highlighted ? root.ds.accentSoft
+                        : resultButton.hovered ? root.ds.surfaceSubtle : root.ds.surface
                     border.width: 1
                     border.color: resultButton.highlighted || resultButton.visualFocus
-                        ? root.theme.primary : root.theme.border
+                        ? root.ds.accent : root.ds.border
                 }
             }
         }
@@ -93,8 +94,8 @@ ColumnLayout {
         Layout.fillWidth: true
         visible: root.adapter.empty && !root.adapter.busy && !pickerError.visible
         text: root.adapter.emptyText
-        color: root.theme.text_muted
-        font.pointSize: root.theme.fontBody
+        color: root.ds.textMuted
+        font.pointSize: root.ds.fontBody
         wrapMode: Text.Wrap
     }
     Label {
@@ -103,8 +104,8 @@ ColumnLayout {
         visible: root.adapter.busy
         text: qsTr("正在处理历史结果，请稍候…")
         textFormat: Text.PlainText
-        color: root.theme.text_secondary
-        font.pointSize: root.theme.fontBody
+        color: root.ds.textSecondary
+        font.pointSize: root.ds.fontBody
         wrapMode: Text.Wrap
     }
     Label {
@@ -115,31 +116,35 @@ ColumnLayout {
         visible: text.length > 0
         textFormat: Text.PlainText
         wrapMode: Text.WrapAnywhere
-        color: root.theme.danger
-        font.pointSize: root.theme.fontBody
+        color: root.ds.danger
+        font.pointSize: root.ds.fontBody
     }
     RowLayout {
         Layout.fillWidth: true
-        spacing: 10
+        spacing: root.ds.space2
         Item { Layout.fillWidth: true }
-        MeasurementButton {
+        WorkspaceButton {
             objectName: "historyRefresh"
-            theme: root.theme
+            ds: root.ds
+            size: "sm"
             text: qsTr("刷新")
             enabled: !root.adapter.busy
             onClicked: root.adapter.refresh()
         }
-        MeasurementButton {
+        WorkspaceButton {
             objectName: "historyCancel"
-            theme: root.theme
+            ds: root.ds
+            size: "sm"
+            variant: "ghost"
             text: qsTr("取消")
             onClicked: root.adapter.cancel()
         }
-        MeasurementButton {
+        WorkspaceButton {
             objectName: "historyLoad"
-            theme: root.theme
+            ds: root.ds
+            size: "sm"
+            variant: "primary"
             text: qsTr("加载选中结果")
-            highlighted: true
             enabled: root.adapter.hasSelection && !root.adapter.busy
             onClicked: root.adapter.loadSelected()
         }

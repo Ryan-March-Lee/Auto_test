@@ -79,18 +79,8 @@ from domain.resume.models import validate_run_id_for_resume
 from domain.run.models import generate_run_id
 
 
-# 加载来源分类键（与 calibration_selection / load_target_model 对齐）。
-LOAD_CATEGORY_CALIBRATION = "calibration"
-LOAD_CATEGORY_FORMAL_RESULT = "formal_result"
-LOAD_CATEGORY_UNFINISHED = "unfinished"
-LOAD_CATEGORIES = (
-    LOAD_CATEGORY_CALIBRATION,
-    LOAD_CATEGORY_FORMAL_RESULT,
-    LOAD_CATEGORY_UNFINISHED,
-)
+# 统一加载入口中未完成测量的标题文案。
 UNFINISHED_CATEGORY_LABEL = "未完成测量"
-CALIBRATION_CATEGORY_LABEL = "校准输入"
-FORMAL_RESULT_CATEGORY_LABEL = "完整结果"
 
 # 主按钮文案。
 START_BUTTON_TEXT = "开始测试"
@@ -1708,14 +1698,6 @@ class ResumeManagementViewModel:
     def prompt_visible(self) -> bool:
         return self.has_startup_prompt
 
-    @property
-    def category_key(self) -> str:
-        return LOAD_CATEGORY_UNFINISHED
-
-    @property
-    def category_label(self) -> str:
-        return UNFINISHED_CATEGORY_LABEL
-
     # ---- 只读发现与加载 --------------------------------------------------
 
     def refresh(self, *, startup: bool = False) -> tuple[ResumeListItem, ...]:
@@ -2728,46 +2710,6 @@ class ResumeManagementViewModel:
             self._log(message)
 
 
-# ---------------------------------------------------------------------------
-# 页面「加载数据」分类组合辅助（校准输入 / 完整结果 / 未完成测量互斥分开）
-# ---------------------------------------------------------------------------
-
-
-def measurement_load_categories(
-    calibration_targets: tuple[Any, ...] = (),
-    *,
-    formal_results: tuple[Any, ...] = (),
-    unfinished_items: tuple[ResumeListItem, ...] = (),
-    include_unfinished: bool = True,
-) -> dict[str, dict[str, Any]]:
-    """把「加载数据」入口的三类来源分开返回；互不混入候选。
-
-    - ``calibration``：上游校准输入候选（正式线损/驱放结果选择器），不包含任何
-      未完成阶段任务；
-    - ``formal_result``：完整正式结果查看候选，不包含未完成阶段任务；
-    - ``unfinished``：未完成/待交付阶段任务管理列表，由只读发现端口提供。
-    """
-    categories: dict[str, dict[str, Any]] = {
-        LOAD_CATEGORY_CALIBRATION: {
-            "key": LOAD_CATEGORY_CALIBRATION,
-            "label": CALIBRATION_CATEGORY_LABEL,
-            "items": tuple(calibration_targets),
-        },
-        LOAD_CATEGORY_FORMAL_RESULT: {
-            "key": LOAD_CATEGORY_FORMAL_RESULT,
-            "label": FORMAL_RESULT_CATEGORY_LABEL,
-            "items": tuple(formal_results),
-        },
-    }
-    if include_unfinished:
-        categories[LOAD_CATEGORY_UNFINISHED] = {
-            "key": LOAD_CATEGORY_UNFINISHED,
-            "label": UNFINISHED_CATEGORY_LABEL,
-            "items": tuple(unfinished_items),
-        }
-    return categories
-
-
 __all__ = [
     # 便于 tests/ui 仅经 presentation / DTO / 端口边界取得领域值类型构造替身数据。
     "AttemptRecord",
@@ -2789,17 +2731,11 @@ __all__ = [
     "PlannedMeasurementGrid",
     "parse_stage_task_id",
     "build_stage_task_id",
-    "CALIBRATION_CATEGORY_LABEL",
     "CONFIG_ACTION_NEW_TASK",
     "CONFIG_ACTION_NONE",
     "CONFIG_ACTION_RESTORE_FROZEN",
     "CONTINUE_BUTTON_TEXT",
     "CONTINUE_CONFIG_BUTTON_TEXT",
-    "FORMAL_RESULT_CATEGORY_LABEL",
-    "LOAD_CATEGORY_CALIBRATION",
-    "LOAD_CATEGORY_FORMAL_RESULT",
-    "LOAD_CATEGORY_UNFINISHED",
-    "LOAD_CATEGORIES",
     "NEW_CONFIG_TASK_BUTTON_TEXT",
     "RESTART_BUTTON_TEXT",
     "START_BUTTON_TEXT",
@@ -2816,7 +2752,6 @@ __all__ = [
     "is_delete_delivery_eligible",
     "is_rename_delivery_eligible",
     "lifecycle_label_for",
-    "measurement_load_categories",
     "planned_grid_from_config",
     "rename_ineligible_reason",
     "stage_label_for",

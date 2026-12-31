@@ -5,39 +5,39 @@ import QtQuick.Layouts
 
 // 数据可视化的结果浏览动作：加载测试数据 / 打开测试报告 / 另存为，以及频点浏览。
 //
-// 与其它测量页共用 MeasurementButton，层级与配色因此一致：加载是主操作，
-// 打开报告与另存为是次要操作，频点浏览用两枚方向按钮夹住当前频点文字。
+// 「加载测试数据」是这一页唯一的主操作；报告与导出是它的下游动作，频点浏览是看图
+// 动作，三者用同一条分隔线分成两段，不再挤成一个按钮墙。
+
 ColumnLayout {
     id: root
     required property var adapter
-    required property var theme
-    spacing: 8
-    MeasurementButton {
+    required property var ds
+    spacing: root.ds.space2
+
+    WorkspaceButton {
         objectName: "loadHistory"
         Layout.fillWidth: true
-        Layout.preferredHeight: 34
-        theme: root.theme
+        ds: root.ds
+        size: "md"
+        variant: "primary"
         text: qsTr("加载测试数据")
-        glyph: "↓"
-        highlighted: true
         onClicked: root.adapter.request("load")
     }
-    MeasurementButton {
+    WorkspaceButton {
         objectName: "openReport"
         Layout.fillWidth: true
-        Layout.preferredHeight: 34
-        theme: root.theme
+        ds: root.ds
+        size: "sm"
         text: qsTr("打开测试报告")
-        ToolTip.text: root.adapter.reportHint
-        ToolTip.visible: hovered && root.adapter.reportHint.length > 0
+        tip: root.adapter.reportHint
         enabled: root.adapter.canOpenReport
         onClicked: root.adapter.request("report")
     }
-    MeasurementButton {
+    WorkspaceButton {
         objectName: "saveAs"
         Layout.fillWidth: true
-        Layout.preferredHeight: 34
-        theme: root.theme
+        ds: root.ds
+        size: "sm"
         text: qsTr("另存为…")
         enabled: root.adapter.canSave
         onClicked: menu.open()
@@ -48,50 +48,32 @@ ColumnLayout {
         MenuItem { objectName: "saveCsv"; text: qsTr("CSV…"); onTriggered: root.adapter.request("csv") }
         MenuItem { objectName: "saveReport"; text: qsTr("测试报告…"); onTriggered: root.adapter.request("reportCopy") }
     }
-    Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: root.adapter.borderColor }
-    Label {
-        text: qsTr("频点浏览")
-        color: root.adapter.secondaryText
-        font.pointSize: root.theme.fontUiSmall
-        font.weight: Font.DemiBold
+
+    Rectangle {
+        Layout.fillWidth: true
+        Layout.preferredHeight: 1
+        color: root.ds.hairline
     }
+
+    //: 频点翻页与胶片条都在右侧曲线面的工具行里；这里只留一行读数，说明当前看的是哪个频点。
     RowLayout {
         Layout.fillWidth: true
-        spacing: 8
-        MeasurementButton {
-            objectName: "previousFrequency"
-            theme: root.theme
-            text: "◀"
-            square: true
-            Layout.preferredWidth: 40
-            Layout.preferredHeight: 34
-            Accessible.name: qsTr("上一个频点")
-            ToolTip.text: Accessible.name
-            ToolTip.visible: hovered
-            enabled: root.adapter.hasPrevious
-            onClicked: root.adapter.request("previous")
+        spacing: root.ds.space2
+
+        Label {
+            text: qsTr("当前频点")
+            color: root.ds.textSecondary
+            font.pointSize: root.ds.fontCaption
         }
         Label {
             objectName: "frequencyLabel"
             Layout.fillWidth: true
-            horizontalAlignment: Text.AlignHCenter
+            horizontalAlignment: Text.AlignRight
             text: root.adapter.frequencyText
-            color: root.theme.text
-            font.pointSize: root.theme.fontUiSmall
+            color: root.ds.text
+            font.pointSize: root.ds.fontCaption
             font.weight: Font.DemiBold
-        }
-        MeasurementButton {
-            objectName: "nextFrequency"
-            theme: root.theme
-            text: "▶"
-            square: true
-            Layout.preferredWidth: 40
-            Layout.preferredHeight: 34
-            Accessible.name: qsTr("下一个频点")
-            ToolTip.text: Accessible.name
-            ToolTip.visible: hovered
-            enabled: root.adapter.hasNext
-            onClicked: root.adapter.request("next")
+            elide: Text.ElideRight
         }
     }
 }

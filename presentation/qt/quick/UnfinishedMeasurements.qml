@@ -3,11 +3,12 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
-// S3.3「未完成测量」分类面板：
-// - 只读列表/加载/启动提示（不自动上电、不自动续测）；
-// - 命名/删除/重新开始只经 ResumeSession 转交 S1.4e 管理端口；
-// - 删除仅针对目标 stage_task_id：确认前显示明确范围文案，取消零改动，
-//   不在本分类提供任何整运行容器删除按钮或确认框。
+// 「未完成测量」管理面板：只读浏览与加载、命名、单阶段删除、重新开始。
+//
+// 面板始终是"管理"语境：它列任务、选任务、看详情，不自动加载、不上电、不续测。
+// 真正的续测提交仍在测量页的「继续测量」主按钮里；这里的安全确认与配置意图只是
+// 为那次提交做准备。
+
 Rectangle {
     id: root
     required property var resume
@@ -18,11 +19,61 @@ Rectangle {
 
     signal requestStartupArchiveOpened()
 
-    implicitHeight: mainColumn.implicitHeight + 24
-    color: root.theme.surface
-    radius: root.theme.radiusCard
+    MeasurementDesign { id: design; theme: root.theme }
+
+    implicitHeight: mainColumn.implicitHeight + 2 * design.space4
+    color: design.surface
+    radius: design.radiusCard
     border.width: 1
-    border.color: root.theme.border
+    border.color: design.border
+
+    function scopeToken() {
+        return root.resume !== null && root.resume !== undefined
+            ? String(root.resume.confirmationScopeToken) : "";
+    }
+
+    // 会切换选中/投影的列表操作前先捕获此刻作用域；操作落定后若作用域变化、旧任务/旧代次
+    // 的确认不可再被新任务主按钮消费，Python 端作废确认（QML 侧不能自行伪造作用域）。
+    function invalidateConfirmationsIfScopeChanged(before) {
+        var resume = root.resume;
+        if (resume === null || resume === undefined)
+            return;
+        if (before === "" || String(resume.confirmationScopeToken) === before)
+            return;
+        if (resume.clear_confirmations)
+            resume.clear_confirmations();
+    }
+
+    function refreshList() {
+        var token = root.scopeToken();
+        root.resume.refresh();
+        root.invalidateConfirmationsIfScopeChanged(token);
+    }
+
+    function selectRow(sid) {
+        var token = root.scopeToken();
+        root.resume.selectTask(sid);
+        root.invalidateConfirmationsIfScopeChanged(token);
+    }
+
+    function loadSelectedTask() {
+        var token = root.scopeToken();
+        root.resume.loadSelected();
+        root.invalidateConfirmationsIfScopeChanged(token);
+    }
+
+    function loadRow(sid) {
+        var token = root.scopeToken();
+        root.resume.selectTask(sid);
+        root.resume.loadTask(sid);
+        root.invalidateConfirmationsIfScopeChanged(token);
+    }
+
+    function restartTask() {
+        var token = root.scopeToken();
+        root.resume.restartSelected();
+        root.invalidateConfirmationsIfScopeChanged(token);
+    }
 
     function currentItems() {
         if (root.resume === null || root.resume === undefined)
@@ -63,65 +114,72 @@ Rectangle {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
-        anchors.margins: 12
-        spacing: 8
+        anchors.margins: design.space4
+        spacing: design.space3
 
         RowLayout {
             Layout.fillWidth: true
             visible: root.listSectionVisible
-            spacing: 8
+            spacing: design.space2
             Label {
                 Layout.fillWidth: true
                 objectName: "unfinishedCategoryTitle"
                 text: qsTr("未完成测量")
-                color: root.theme.text
-                font.pointSize: root.theme.fontSection
+                color: design.text
+                font.pointSize: design.fontSection
                 font.weight: Font.DemiBold
             }
-            MeasurementButton {
+            WorkspaceButton {
                 objectName: "refreshUnfinishedButton"
-                theme: root.theme
+                ds: design
+                size: "sm"
+                variant: "ghost"
                 text: qsTr("刷新列表")
                 enabled: root.resume !== null && root.resume !== undefined
-                onClicked: root.resume.refresh()
+                onClicked: root.refreshList()
             }
         }
 
         // 启动只读提示：只提示「有存档可查看」，绝不自动加载或续测。
         Rectangle {
             Layout.fillWidth: true
-            implicitHeight: startupBannerRow.implicitHeight + 14
-            radius: root.theme.radiusControl
-            color: root.theme.surface_sunken
+            implicitHeight: startupBannerRow.implicitHeight + 2 * design.space3
+            radius: design.radiusControl
+            color: design.surfaceSunken
             border.width: 1
-            border.color: root.theme.primary_soft_border
-            visible: root.startupBannerVisible && root.resume !== null && root.resume !== undefined && root.resume.startupPromptVisible
+            border.color: design.accentBorder
+            visible: root.startupBannerVisible && root.resume !== null
+                && root.resume !== undefined && root.resume.startupPromptVisible
 
             RowLayout {
                 id: startupBannerRow
                 anchors.fill: parent
-                anchors.margins: 7
-                spacing: 8
+                anchors.margins: design.space3
+                spacing: design.space2
                 Label {
                     Layout.fillWidth: true
                     objectName: "unfinishedStartupPromptText"
-                    text: root.resume !== null && root.resume !== undefined ? root.resume.startupPrompt : ""
+                    text: root.resume !== null && root.resume !== undefined
+                        ? root.resume.startupPrompt : ""
                     wrapMode: Text.Wrap
-                    color: root.theme.text_secondary
-                    font.pointSize: root.theme.fontSmall
+                    color: design.textSecondary
+                    font.pointSize: design.fontCaption
                 }
-                MeasurementButton {
+                WorkspaceButton {
                     objectName: "startupViewUnfinishedButton"
-                    theme: root.theme
+                    ds: design
+                    size: "sm"
                     text: qsTr("查看存档")
                     onClicked: {
                         root.resume.viewStartupArchive();
                         root.requestStartupArchiveOpened();
                     }
                 }
-                MeasurementButton {
+                WorkspaceButton {
                     objectName: "startupDismissUnfinishedButton"
-                    theme: root.theme
+                    ds: design
+                    size: "sm"
+                    variant: "ghost"
                     text: qsTr("暂不处理")
                     onClicked: root.resume.dismissStartupPrompt()
                 }
@@ -133,46 +191,46 @@ Rectangle {
             visible: root.listSectionVisible
             text: qsTr("只读浏览与加载：不取会话锁、不改写状态、不触发仪器上电；与校准输入、完整结果互斥分开。")
             wrapMode: Text.Wrap
-            color: root.theme.text_muted
-            font.pointSize: root.theme.fontSmall
+            color: design.textMuted
+            font.pointSize: design.fontCaption
         }
 
         // 列表表头
         RowLayout {
             Layout.fillWidth: true
             visible: root.listSectionVisible
-            spacing: 8
+            spacing: design.space2
             Label {
                 Layout.preferredWidth: 1.5
                 Layout.fillWidth: true
                 text: qsTr("名称")
-                color: root.theme.header_text
+                color: design.textMuted
                 font.weight: Font.DemiBold
-                font.pointSize: root.theme.fontSmall
+                font.pointSize: design.fontCaption
             }
             Label {
                 Layout.preferredWidth: 1.0
                 Layout.fillWidth: true
                 text: qsTr("测量类型")
-                color: root.theme.header_text
+                color: design.textMuted
                 font.weight: Font.DemiBold
-                font.pointSize: root.theme.fontSmall
+                font.pointSize: design.fontCaption
             }
             Label {
                 Layout.preferredWidth: 1.0
                 Layout.fillWidth: true
                 text: qsTr("进度")
-                color: root.theme.header_text
+                color: design.textMuted
                 font.weight: Font.DemiBold
-                font.pointSize: root.theme.fontSmall
+                font.pointSize: design.fontCaption
             }
             Label {
                 Layout.preferredWidth: 1.2
                 Layout.fillWidth: true
                 text: qsTr("中断原因/状态")
-                color: root.theme.header_text
+                color: design.textMuted
                 font.weight: Font.DemiBold
-                font.pointSize: root.theme.fontSmall
+                font.pointSize: design.fontCaption
             }
         }
 
@@ -183,7 +241,7 @@ Rectangle {
             Layout.fillWidth: true
             Layout.preferredHeight: Math.min(Math.max(count * 96, 40), 300)
             clip: true
-            spacing: 4
+            spacing: design.space1
             model: root.resume !== null && root.resume !== undefined ? root.resume.items : []
             ScrollBar.vertical: ScrollBar { }
 
@@ -193,15 +251,15 @@ Rectangle {
                 required property int index
                 readonly property bool isSelected: root.selectedId() === taskDelegate.modelData.stageTaskId
                 width: ListView.view ? ListView.view.width : taskListView.width
-                height: rowContent.implicitHeight + 12
-                radius: root.theme.radiusControl
-                color: taskDelegate.isSelected ? root.theme.primary_soft : root.theme.surface
+                height: rowContent.implicitHeight + design.space3
+                radius: design.radiusControl
+                color: taskDelegate.isSelected ? design.accentSoft : design.surface
                 border.width: taskDelegate.isSelected ? 2 : 1
-                border.color: taskDelegate.isSelected ? root.theme.primary : root.theme.border
+                border.color: taskDelegate.isSelected ? design.accent : design.border
 
                 MouseArea {
                     anchors.fill: parent
-                    onClicked: root.resume.selectTask(taskDelegate.modelData.stageTaskId)
+                    onClicked: root.selectRow(taskDelegate.modelData.stageTaskId)
                 }
 
                 ColumnLayout {
@@ -209,20 +267,20 @@ Rectangle {
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.top: parent.top
-                    anchors.margins: 6
-                    spacing: 2
+                    anchors.margins: design.space2
+                    spacing: design.space1
 
                     RowLayout {
                         Layout.fillWidth: true
-                        spacing: 8
+                        spacing: design.space2
                         Label {
                             objectName: "unfinishedItemName_" + taskDelegate.index
                             Layout.preferredWidth: 1.5
                             Layout.fillWidth: true
                             text: taskDelegate.modelData.name
                             elide: Text.ElideRight
-                            color: root.theme.text
-                            font.pointSize: root.theme.fontBody
+                            color: design.text
+                            font.pointSize: design.fontBody
                             font.weight: Font.Medium
                         }
                         Label {
@@ -231,8 +289,8 @@ Rectangle {
                             Layout.fillWidth: true
                             text: taskDelegate.modelData.typeText
                             elide: Text.ElideRight
-                            color: root.theme.text_secondary
-                            font.pointSize: root.theme.fontSmall
+                            color: design.textSecondary
+                            font.pointSize: design.fontCaption
                         }
                         Label {
                             objectName: "unfinishedItemProgress_" + taskDelegate.index
@@ -240,45 +298,46 @@ Rectangle {
                             Layout.fillWidth: true
                             text: taskDelegate.modelData.progressText
                             elide: Text.ElideRight
-                            color: root.theme.text_secondary
-                            font.pointSize: root.theme.fontSmall
+                            color: design.textSecondary
+                            font.pointSize: design.fontCaption
                         }
                         Label {
                             objectName: "unfinishedItemInterruption_" + taskDelegate.index
                             Layout.preferredWidth: 1.2
                             Layout.fillWidth: true
-                            text: taskDelegate.modelData.interruptionReason + " · " + taskDelegate.modelData.statusText
+                            text: taskDelegate.modelData.interruptionReason
+                                + " · " + taskDelegate.modelData.statusText
                             elide: Text.ElideRight
-                            color: root.theme.text_muted
-                            font.pointSize: root.theme.fontSmall
+                            color: design.textMuted
+                            font.pointSize: design.fontCaption
                         }
                     }
                     RowLayout {
                         Layout.fillWidth: true
-                        spacing: 8
+                        spacing: design.space2
                         Label {
                             Layout.fillWidth: true
                             text: taskDelegate.modelData.stageTaskId
-                            color: root.theme.text_muted
+                            color: design.textMuted
                             font.family: root.theme.font_mono
-                            font.pointSize: root.theme.fontSmall
+                            font.pointSize: design.fontCaption
                             elide: Text.ElideMiddle
                         }
-                        MeasurementButton {
+                        WorkspaceButton {
                             objectName: "unfinishedRowLoad_" + taskDelegate.index
                             property string stageTaskIdValue: taskDelegate.modelData.stageTaskId
-                            theme: root.theme
+                            ds: design
+                            size: "sm"
                             text: qsTr("加载")
-                            onClicked: {
-                                root.resume.selectTask(taskDelegate.modelData.stageTaskId);
-                                root.resume.loadTask(taskDelegate.modelData.stageTaskId);
-                            }
+                            onClicked: root.loadRow(taskDelegate.modelData.stageTaskId)
                         }
-                        MeasurementButton {
+                        WorkspaceButton {
                             objectName: "unfinishedRowDelete_" + taskDelegate.index
                             property string stageTaskIdValue: taskDelegate.modelData.stageTaskId
                             property string disabledReason: taskDelegate.modelData.deleteDisabledReason
-                            theme: root.theme
+                            ds: design
+                            size: "sm"
+                            variant: "stop"
                             text: qsTr("删除")
                             enabled: taskDelegate.modelData.canDelete === true
                             onClicked: root.resume.requestDelete(taskDelegate.modelData.stageTaskId)
@@ -287,10 +346,11 @@ Rectangle {
                     Label {
                         Layout.fillWidth: true
                         visible: text.length > 0
-                        text: taskDelegate.modelData.canDelete === true ? "" : taskDelegate.modelData.deleteDisabledReason
+                        text: taskDelegate.modelData.canDelete === true
+                            ? "" : taskDelegate.modelData.deleteDisabledReason
                         wrapMode: Text.Wrap
-                        color: root.theme.text_muted
-                        font.pointSize: root.theme.fontSmall
+                        color: design.textMuted
+                        font.pointSize: design.fontCaption
                     }
                 }
             }
@@ -301,8 +361,8 @@ Rectangle {
                 anchors.centerIn: parent
                 visible: taskListView.count === 0
                 text: qsTr("当前没有未完成阶段任务存档")
-                color: root.theme.text_muted
-                font.pointSize: root.theme.fontSmall
+                color: design.textMuted
+                font.pointSize: design.fontCaption
             }
         }
 
@@ -310,42 +370,57 @@ Rectangle {
         Flow {
             Layout.fillWidth: true
             visible: root.listSectionVisible
-            spacing: 8
+            spacing: design.space2
 
             RowLayout {
-                spacing: 6
+                spacing: design.space1
                 TextField {
                     id: renameField
                     objectName: "unfinishedRenameInput"
-                    Layout.preferredWidth: 160
-                    text: root.selectedId().length > 0 && root.resume !== null ? (root.resume.selectedItem.displayName || "") : root.renameDraft
+                    Layout.preferredWidth: 180
+                    text: root.selectedId().length > 0 && root.resume !== null
+                        ? (root.resume.selectedItem.displayName || "") : root.renameDraft
                     onTextChanged: root.renameDraft = text
                     placeholderText: qsTr("输入新名称")
-                    font.pointSize: root.theme.fontBody
+                    font.pointSize: design.fontBody
+                    color: design.text
+                    background: Rectangle {
+                        radius: design.radiusControl
+                        color: design.surfaceSunken
+                        border.width: 1
+                        border.color: renameField.activeFocus ? design.accent : design.border
+                    }
                 }
-                MeasurementButton {
+                WorkspaceButton {
                     objectName: "unfinishedRenameButton"
-                    theme: root.theme
+                    ds: design
+                    size: "sm"
                     text: qsTr("命名")
                     enabled: root.selectedCanRename() && renameField.text.trim().length > 0
                     onClicked: root.resume.renameTask(root.selectedId(), renameField.text)
                 }
             }
-            MeasurementButton {
+            WorkspaceButton {
                 objectName: "unfinishedLoadButton"
-                theme: root.theme
+                ds: design
+                size: "sm"
+                variant: "primary"
                 text: qsTr("查看并加载所选")
                 enabled: root.selectedId().length > 0
-                onClicked: root.resume.loadSelected()
+                onClicked: root.loadSelectedTask()
             }
-            MeasurementButton {
+            WorkspaceButton {
                 objectName: "unfinishedDeleteButton"
                 property string disabledReason: {
-                    if (root.resume === null || root.resume === undefined || root.selectedId().length === 0)
+                    if (root.resume === null || root.resume === undefined
+                            || root.selectedId().length === 0)
                         return "";
-                    return root.resume.selectedItem ? (root.resume.selectedItem.deleteDisabledReason || "") : "";
+                    return root.resume.selectedItem
+                        ? (root.resume.selectedItem.deleteDisabledReason || "") : "";
                 }
-                theme: root.theme
+                ds: design
+                size: "sm"
+                variant: "stop"
                 text: qsTr("删除所选阶段任务")
                 enabled: root.selectedCanDeleteValue()
                 onClicked: root.resume.requestDelete(root.selectedId())
@@ -357,158 +432,119 @@ Rectangle {
             id: detailColumn
             objectName: "unfinishedDetailSection"
             Layout.fillWidth: true
-            spacing: 4
-            visible: root.listSectionVisible && root.resume !== null && root.resume !== undefined && root.resume.hasLoadedTask
-            readonly property var detail: root.resume !== null && root.resume !== undefined ? root.resume.detail : ({})
-            readonly property string loadedSid: root.resume !== null && root.resume !== undefined
-                ? String(root.resume.loadedStageTaskId || "") : ""
-            readonly property string selectedSid: root.resume !== null && root.resume !== undefined
-                ? String(root.resume.selectedStageTaskId || "") : ""
-            // 任务/尝试/选择隔离键：切换加载目标、重载同任务（loadGeneration 递增）、清空加载、
-            // 列表选择变化（选择≠加载）或分类显示切换都会显式复位全部 11 项确认。
-            property string confirmationScopeKey: loadedSid
-                + "|sel:" + selectedSid
-                + "|gen:" + String(root.resume !== null && root.resume !== undefined ? root.resume.loadGeneration : 0)
-                + "|has:" + (root.resume !== null && root.resume !== undefined && root.resume.hasLoadedTask ? "1" : "0")
-                + "|list:" + (root.listSectionVisible ? "1" : "0")
-            onConfirmationScopeKeyChanged: resetResumeConfirmations()
+            spacing: design.space1
+            visible: root.listSectionVisible && root.resume !== null
+                && root.resume !== undefined && root.resume.hasLoadedTask
+            readonly property var detail: root.resume !== null && root.resume !== undefined
+                ? root.resume.detail : ({})
 
-            Connections {
-                target: root.resume
-                function onConfirmationsReset() {
-                    detailColumn.resetResumeConfirmations();
-                }
+            function confirmationValue(field) {
+                return root.resume !== null && root.resume !== undefined
+                    && root.resume.confirmationValue
+                    ? root.resume.confirmationValue(field) : false;
             }
 
-            function resetResumeConfirmations() {
-                unfinishedConfirmInstrumentConnection.checked = false;
-                unfinishedConfirmWiring.checked = false;
-                unfinishedConfirmPower.checked = false;
-                unfinishedConfirmConfiguration.checked = false;
-                unfinishedConfirmCalibration.checked = false;
-                unfinishedConfirmCommunication.checked = false;
-                unfinishedConfirmProtectionCleared.checked = false;
-                unfinishedConfirmDeviceActualSafety.checked = false;
-                unfinishedConfirmDut.checked = false;
-                unfinishedConfirmOriginalDataApplicable.checked = false;
-                unfinishedConfirmPath2Wiring.checked = false;
+            readonly property string confirmationScopeToken: root.resume !== null
+                && root.resume !== undefined ? String(root.resume.confirmationScopeToken) : ""
+
+            function setConfirmation(field, value, scopeToken) {
+                if (root.resume === null || root.resume === undefined)
+                    return false;
+                var token = scopeToken === undefined ? detailColumn.confirmationScopeToken
+                    : String(scopeToken);
+                if (root.resume.setScopedConfirmation)
+                    return root.resume.setScopedConfirmation(token, field, value);
+                return false;
             }
 
-            function isConfirmationScopeCurrent() {
-                if (root.resume === null || root.resume === undefined || !root.resume.hasLoadedTask)
-                    return false;
-                if (loadedSid.length === 0 || String(detail.stageTaskId || "") !== loadedSid)
-                    return false;
-                // 选择≠加载：仅选中其他列表行而尚未加载时，不得把旧加载任务的勾选带入继续请求。
-                if (selectedSid.length > 0 && selectedSid !== loadedSid)
-                    return false;
-                return true;
-            }
-
-            function resumeConfirmationMap() {
-                if (!isConfirmationScopeCurrent()) {
-                    resetResumeConfirmations();
-                    return {
-                        "instrument_connection_verified": false,
-                        "wiring_confirmed": false,
-                        "power_confirmed": false,
-                        "configuration_confirmed": false,
-                        "calibration_confirmed": false,
-                        "communication_recovered": false,
-                        "protection_cause_cleared": false,
-                        "device_actual_safety_confirmed": false,
-                        "dut_confirmed": false,
-                        "original_data_applicable": false,
-                        "path2_confirmed": false
-                    };
-                }
-                return {
-                    "instrument_connection_verified": unfinishedConfirmInstrumentConnection.checked,
-                    "wiring_confirmed": unfinishedConfirmWiring.checked,
-                    "power_confirmed": unfinishedConfirmPower.checked,
-                    "configuration_confirmed": unfinishedConfirmConfiguration.checked,
-                    "calibration_confirmed": unfinishedConfirmCalibration.checked,
-                    "communication_recovered": unfinishedConfirmCommunication.checked,
-                    "protection_cause_cleared": unfinishedConfirmProtectionCleared.checked,
-                    "device_actual_safety_confirmed": unfinishedConfirmDeviceActualSafety.checked,
-                    "dut_confirmed": unfinishedConfirmDut.checked,
-                    "original_data_applicable": unfinishedConfirmOriginalDataApplicable.checked,
-                    "path2_confirmed": unfinishedConfirmPath2Wiring.checked
-                };
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 1
+                color: design.hairline
             }
 
             Label {
                 objectName: "unfinishedDetailTitle"
+                visible: text.length > 0
                 Layout.fillWidth: true
-                text: detailColumn.detail.displayName ? (detailColumn.detail.displayName + "（" + detailColumn.detail.stageTaskId + "）") : ""
-                color: root.theme.text
+                text: detailColumn.detail.displayName
+                    ? (detailColumn.detail.displayName + "（" + detailColumn.detail.stageTaskId + "）") : ""
+                color: design.text
                 font.weight: Font.DemiBold
-                font.pointSize: root.theme.fontBody
+                font.pointSize: design.fontBody
                 wrapMode: Text.Wrap
             }
             Label {
                 objectName: "unfinishedDetailProgress"
+                visible: text.length > 0
                 Layout.fillWidth: true
                 text: detailColumn.detail.progressText || ""
-                color: root.theme.text_secondary
-                font.pointSize: root.theme.fontBody
+                color: design.textSecondary
+                font.pointSize: design.fontCaption
                 wrapMode: Text.Wrap
             }
             Label {
                 objectName: "unfinishedDetailSavedPosition"
+                visible: text.length > 0
                 Layout.fillWidth: true
                 text: detailColumn.detail.savedPositionText || ""
-                color: root.theme.text
-                font.pointSize: root.theme.fontBody
+                color: design.textSecondary
+                font.pointSize: design.fontCaption
                 wrapMode: Text.Wrap
             }
             Label {
                 objectName: "unfinishedDetailNextPosition"
+                visible: text.length > 0
                 Layout.fillWidth: true
                 text: detailColumn.detail.nextPositionText || ""
-                color: root.theme.primary
+                color: design.accentText
                 font.weight: Font.Medium
-                font.pointSize: root.theme.fontBody
+                font.pointSize: design.fontCaption
                 wrapMode: Text.Wrap
             }
             Label {
                 objectName: "unfinishedDetailPathFrequency"
+                visible: text.length > 0
                 Layout.fillWidth: true
                 text: detailColumn.detail.pathAndFrequencyText || ""
-                color: root.theme.text_secondary
-                font.pointSize: root.theme.fontSmall
+                color: design.textSecondary
+                font.pointSize: design.fontCaption
                 wrapMode: Text.Wrap
             }
             Label {
                 objectName: "unfinishedDetailPowerPoint"
+                visible: text.length > 0
                 Layout.fillWidth: true
                 text: detailColumn.detail.powerPointText || ""
-                color: root.theme.text_secondary
-                font.pointSize: root.theme.fontSmall
+                color: design.textSecondary
+                font.pointSize: design.fontCaption
                 wrapMode: Text.Wrap
             }
             Label {
                 objectName: "unfinishedDetailInterruption"
+                visible: text.length > 0
                 Layout.fillWidth: true
                 text: detailColumn.detail.interruptionText || ""
-                color: root.theme.text_secondary
-                font.pointSize: root.theme.fontSmall
+                color: design.textSecondary
+                font.pointSize: design.fontCaption
                 wrapMode: Text.Wrap
             }
             Label {
                 objectName: "unfinishedDetailConfigSummary"
+                visible: text.length > 0
                 Layout.fillWidth: true
                 text: detailColumn.detail.configSummary || ""
-                color: root.theme.text_muted
-                font.pointSize: root.theme.fontSmall
+                color: design.textMuted
+                font.pointSize: design.fontCaption
                 wrapMode: Text.Wrap
             }
             Label {
                 objectName: "unfinishedDetailCalibrationSummary"
+                visible: text.length > 0
                 Layout.fillWidth: true
                 text: detailColumn.detail.calibrationSummary || ""
-                color: root.theme.text_muted
-                font.pointSize: root.theme.fontSmall
+                color: design.textMuted
+                font.pointSize: design.fontCaption
                 wrapMode: Text.Wrap
             }
 
@@ -524,163 +560,157 @@ Rectangle {
                 delegate: Label {
                     required property var modelData
                     text: (modelData || []).join("  |  ")
-                    color: root.theme.text
+                    color: design.text
                     font.family: root.theme.font_mono
-                    font.pointSize: root.theme.fontSmall
+                    font.pointSize: design.fontCaption
                     elide: Text.ElideRight
                 }
             }
 
-            // 操作者现场安全确认输入：默认全部未勾选，只把操作者实际勾选项传给 S3.2 安全门。
             Label {
                 objectName: "unfinishedResumeConfirmationHint"
                 Layout.fillWidth: true
-                text: qsTr("续测安全确认（未勾全将被安全门拒绝并保留存档）：")
-                color: root.theme.text_secondary
-                font.pointSize: root.theme.fontSmall
+                text: qsTr("续测安全确认（请按实际状态勾选；由测量页「继续测量」主按钮提交一次）：")
+                color: design.textSecondary
+                font.pointSize: design.fontCaption
                 wrapMode: Text.Wrap
             }
             GridLayout {
                 Layout.fillWidth: true
                 columns: 3
-                columnSpacing: 10
+                columnSpacing: design.space2
                 rowSpacing: 2
+                Repeater {
+                    model: [
+                        ["instrument_connection_verified", qsTr("仪器连接已核实")],
+                        ["wiring_confirmed", qsTr("现场接线已确认")],
+                        ["power_confirmed", qsTr("供电状态已确认")],
+                        ["configuration_confirmed", qsTr("冻结配置已核对")],
+                        ["calibration_confirmed", qsTr("校准数据已核对")],
+                        ["communication_recovered", qsTr("仪器通信已恢复")],
+                        ["protection_cause_cleared", qsTr("保护原因已排除")],
+                        ["device_actual_safety_confirmed", qsTr("设备实际安全状态确认")],
+                        ["dut_confirmed", qsTr("被测件状态已确认")],
+                        ["original_data_applicable", qsTr("原测数据仍适用")],
+                        ["path2_confirmed", qsTr("路径 2 接线已确认")]
+                    ]
+                    delegate: CheckBox {
+                        id: confirmBox
+                        required property var modelData
+                        objectName: "resumeConfirm_" + modelData[0]
+                        property bool syncing: false
+                        text: modelData[1]
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        implicitHeight: 28
+                        padding: 0
+                        spacing: design.space2
+                        hoverEnabled: true
+                        focusPolicy: Qt.StrongFocus
+                        font.pointSize: design.fontCaption
 
-                CheckBox {
-                    id: unfinishedConfirmInstrumentConnection
-                    objectName: "unfinishedConfirmInstrumentConnection"
-                    property string confirmationField: "instrument_connection_verified"
-                    text: qsTr("仪器连接已核实")
-                    checked: false
-                    font.pointSize: root.theme.fontSmall
-                    Layout.fillWidth: true
-                }
-                CheckBox {
-                    id: unfinishedConfirmWiring
-                    objectName: "unfinishedConfirmWiring"
-                    property string confirmationField: "wiring_confirmed"
-                    text: qsTr("现场接线已确认")
-                    checked: false
-                    font.pointSize: root.theme.fontSmall
-                    Layout.fillWidth: true
-                }
-                CheckBox {
-                    id: unfinishedConfirmPower
-                    objectName: "unfinishedConfirmPower"
-                    property string confirmationField: "power_confirmed"
-                    text: qsTr("供电状态已确认")
-                    checked: false
-                    font.pointSize: root.theme.fontSmall
-                    Layout.fillWidth: true
-                }
-                CheckBox {
-                    id: unfinishedConfirmConfiguration
-                    objectName: "unfinishedConfirmConfiguration"
-                    property string confirmationField: "configuration_confirmed"
-                    text: qsTr("冻结配置已核对")
-                    checked: false
-                    font.pointSize: root.theme.fontSmall
-                    Layout.fillWidth: true
-                }
-                CheckBox {
-                    id: unfinishedConfirmCalibration
-                    objectName: "unfinishedConfirmCalibration"
-                    property string confirmationField: "calibration_confirmed"
-                    text: qsTr("校准数据已核对")
-                    checked: false
-                    font.pointSize: root.theme.fontSmall
-                    Layout.fillWidth: true
-                }
-                CheckBox {
-                    id: unfinishedConfirmCommunication
-                    objectName: "unfinishedConfirmCommunication"
-                    property string confirmationField: "communication_recovered"
-                    text: qsTr("仪器通信已恢复")
-                    checked: false
-                    font.pointSize: root.theme.fontSmall
-                    Layout.fillWidth: true
-                }
-                CheckBox {
-                    id: unfinishedConfirmProtectionCleared
-                    objectName: "unfinishedConfirmProtectionCleared"
-                    property string confirmationField: "protection_cause_cleared"
-                    text: qsTr("保护原因已排除")
-                    checked: false
-                    font.pointSize: root.theme.fontSmall
-                    Layout.fillWidth: true
-                }
-                CheckBox {
-                    id: unfinishedConfirmDeviceActualSafety
-                    objectName: "unfinishedConfirmDeviceActualSafety"
-                    property string confirmationField: "device_actual_safety_confirmed"
-                    text: qsTr("设备实际安全状态确认")
-                    checked: false
-                    font.pointSize: root.theme.fontSmall
-                    Layout.fillWidth: true
-                }
-                CheckBox {
-                    id: unfinishedConfirmDut
-                    objectName: "unfinishedConfirmDut"
-                    property string confirmationField: "dut_confirmed"
-                    text: qsTr("被测件状态已确认")
-                    checked: false
-                    font.pointSize: root.theme.fontSmall
-                    Layout.fillWidth: true
-                }
-                CheckBox {
-                    id: unfinishedConfirmOriginalDataApplicable
-                    objectName: "unfinishedConfirmOriginalDataApplicable"
-                    property string confirmationField: "original_data_applicable"
-                    text: qsTr("原测数据仍适用")
-                    checked: false
-                    font.pointSize: root.theme.fontSmall
-                    Layout.fillWidth: true
-                }
-                CheckBox {
-                    id: unfinishedConfirmPath2Wiring
-                    objectName: "unfinishedConfirmPath2Wiring"
-                    property string confirmationField: "path2_confirmed"
-                    text: qsTr("路径 2 接线已确认")
-                    checked: false
-                    font.pointSize: root.theme.fontSmall
-                    Layout.fillWidth: true
+                        function syncFromResume() {
+                            var next = detailColumn.confirmationValue(confirmBox.modelData[0]);
+                            if (confirmBox.checked === next)
+                                return;
+                            confirmBox.syncing = true;
+                            confirmBox.checked = next;
+                            confirmBox.syncing = false;
+                        }
+
+                        Component.onCompleted: confirmBox.syncFromResume()
+
+                        onToggled: {
+                            if (confirmBox.syncing)
+                                return;
+                            detailColumn.setConfirmation(confirmBox.modelData[0], confirmBox.checked,
+                                detailColumn.confirmationScopeToken);
+                        }
+                        Connections {
+                            target: root.resume
+                            function onVerification(field) {
+                                if (field !== confirmBox.modelData[0])
+                                    return;
+                                confirmBox.syncFromResume();
+                            }
+                            function onConfirmationsReset() {
+                                confirmBox.syncFromResume();
+                            }
+                            function onChanged() {
+                                confirmBox.syncFromResume();
+                            }
+                        }
+
+                        indicator: Item {
+                            implicitWidth: 0
+                            implicitHeight: 0
+                        }
+                        contentItem: RowLayout {
+                            spacing: design.space2
+                            Rectangle {
+                                Layout.preferredWidth: 16
+                                Layout.preferredHeight: 16
+                                Layout.alignment: Qt.AlignVCenter
+                                radius: 5
+                                color: confirmBox.checked ? design.accent : design.surface
+                                border.width: 1
+                                border.color: confirmBox.checked ? design.accent
+                                    : confirmBox.hovered ? design.accent : design.borderStrong
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "✓"
+                                    color: design.textOnAccent
+                                    font.pointSize: design.fontCaption
+                                    font.weight: Font.Bold
+                                    visible: confirmBox.checked
+                                }
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: confirmBox.text
+                                color: confirmBox.checked ? design.text : design.textSecondary
+                                font.pointSize: design.fontCaption
+                                elide: Text.ElideRight
+                                verticalAlignment: Text.AlignVCenter
+                            }
+                        }
+                    }
                 }
             }
 
-            // 继续入口：主继续 + 配置变化分支均携带当前确认面板的勾选值进入 S3.2 安全门
+            // 配置意图与重开：只准备意图或经管理端口留档，不直接调用续测安全门。
             Flow {
                 Layout.fillWidth: true
-                spacing: 8
-                MeasurementButton {
-                    objectName: "unfinishedContinueMeasurementButton"
-                    theme: root.theme
-                    text: qsTr("继续测量")
-                    highlighted: root.resume === null || root.resume === undefined || root.resume.configAction === ""
-                    enabled: root.resume !== null && root.resume !== undefined && root.resume.hasLoadedTask
-                    onClicked: root.resume.continueMeasurementWithConfirmations(detailColumn.resumeConfirmationMap())
-                }
-                MeasurementButton {
+                spacing: design.space2
+                WorkspaceButton {
                     objectName: "resumeRestoreConfigButton"
-                    theme: root.theme
-                    text: qsTr("恢复原配置继续")
-                    highlighted: root.resume !== null && root.resume !== undefined && root.resume.configAction === "restore_frozen"
+                    ds: design
+                    size: "sm"
+                    text: qsTr("准备恢复原配置")
+                    variant: root.resume !== null && root.resume !== undefined
+                        && root.resume.configAction === "restore_frozen" ? "primary" : "secondary"
                     enabled: root.resume !== null && root.resume !== undefined
-                    onClicked: root.resume.restoreOriginalConfigAndContinue(detailColumn.resumeConfirmationMap())
+                    onClicked: root.resume.chooseRestoreFrozen()
                 }
-                MeasurementButton {
+                WorkspaceButton {
                     objectName: "resumeNewConfigTaskButton"
-                    theme: root.theme
-                    text: qsTr("按新配置另建任务")
-                    highlighted: root.resume !== null && root.resume !== undefined && root.resume.configAction === "new_task"
+                    ds: design
+                    size: "sm"
+                    text: qsTr("准备按新配置另建任务")
+                    variant: root.resume !== null && root.resume !== undefined
+                        && root.resume.configAction === "new_task" ? "primary" : "secondary"
                     enabled: root.resume !== null && root.resume !== undefined
-                    onClicked: root.resume.continueWithNewConfigTask(detailColumn.resumeConfirmationMap())
+                    onClicked: root.resume.chooseNewConfig()
                 }
-                MeasurementButton {
+                WorkspaceButton {
                     objectName: "resumeRestartButton"
-                    theme: root.theme
+                    ds: design
+                    size: "sm"
+                    variant: "ghost"
                     text: qsTr("重新开始")
-                    enabled: root.resume !== null && root.resume !== undefined && root.resume.canRestart
-                    onClicked: root.resume.restartSelected()
+                    enabled: root.resume !== null && root.resume !== undefined
+                        && root.resume.canRestart
+                    onClicked: root.restartTask()
                 }
             }
         }
@@ -690,8 +720,8 @@ Rectangle {
             visible: root.listSectionVisible || text.length > 0
             Layout.fillWidth: true
             text: root.resume !== null && root.resume !== undefined ? root.resume.statusMessage : ""
-            color: root.theme.text_secondary
-            font.pointSize: root.theme.fontSmall
+            color: design.textSecondary
+            font.pointSize: design.fontCaption
             wrapMode: Text.Wrap
         }
 
@@ -700,8 +730,8 @@ Rectangle {
             visible: root.resume !== null && root.resume !== undefined && text.length > 0
             Layout.fillWidth: true
             text: root.resume !== null && root.resume !== undefined ? root.resume.lastError : ""
-            color: root.theme.danger
-            font.pointSize: root.theme.fontSmall
+            color: design.danger
+            font.pointSize: design.fontCaption
             wrapMode: Text.Wrap
         }
     }
@@ -712,11 +742,12 @@ Rectangle {
         objectName: "unfinishedDeleteConfirmDialog"
         anchors.fill: parent
         z: 50
-        visible: root.listSectionVisible && root.resume !== null && root.resume !== undefined && root.resume.confirmDeleteOpen
-        color: root.theme.surface
-        radius: root.theme.radiusCard
+        visible: root.listSectionVisible && root.resume !== null && root.resume !== undefined
+            && root.resume.confirmDeleteOpen
+        color: design.surface
+        radius: design.radiusCard
         border.width: 2
-        border.color: root.theme.primary
+        border.color: design.accent
 
         MouseArea { anchors.fill: parent }
 
@@ -724,31 +755,34 @@ Rectangle {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: parent.top
-            anchors.margins: 12
-            spacing: 8
+            anchors.margins: design.space4
+            spacing: design.space3
 
             Label {
                 objectName: "unfinishedDeleteConfirmText"
                 Layout.fillWidth: true
-                text: root.resume !== null && root.resume !== undefined ? root.resume.confirmDeleteText : ""
+                text: root.resume !== null && root.resume !== undefined
+                    ? root.resume.confirmDeleteText : ""
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
-                color: root.theme.text
-                font.pointSize: root.theme.fontBody
+                color: design.text
+                font.pointSize: design.fontBody
             }
             RowLayout {
-                spacing: 10
-                MeasurementButton {
+                spacing: design.space2
+                WorkspaceButton {
                     objectName: "confirmDeleteStageTaskButton"
                     property string dialogKind: "stage_only"
-                    theme: root.theme
+                    ds: design
+                    size: "sm"
+                    variant: "danger"
                     text: qsTr("确认删除该阶段任务")
-                    highlighted: true
                     onClicked: root.resume.confirmDelete()
                 }
-                MeasurementButton {
+                WorkspaceButton {
                     objectName: "cancelDeleteStageTaskButton"
-                    theme: root.theme
+                    ds: design
+                    size: "sm"
                     text: qsTr("取消（不做任何改动）")
                     onClicked: root.resume.cancelDelete()
                 }

@@ -390,7 +390,7 @@ class QuickCalibrationAdapterTests(unittest.TestCase):
 
 
 class UnfinishedLoadCategoryIsolationTests(unittest.TestCase):
-    """S3.3：「未完成测量」分类与校准输入/正式结果互斥，未完成存档不进入校准候选。"""
+    """S3.3/A2：未完成存档绝不混入校准候选，独立分类 API 已退役。"""
 
     def test_default_load_targets_remain_only_calibration_keys(self):
         state = _record(CalibrationSelection())
@@ -403,53 +403,11 @@ class UnfinishedLoadCategoryIsolationTests(unittest.TestCase):
                     else [CABLE_LOSS_KEY]
                 )
                 self.assertEqual([t.key for t in targets], expected)
-                self.assertTrue(all(t.category == "calibration" for t in targets))
+                self.assertTrue(all(not hasattr(t, "category") for t in targets))
                 self.assertNotIn(
                     "unfinished_measurements", [t.key for t in targets]
                 )
-
-    def test_explicit_unfinished_option_appends_separate_target_only(self):
-        from presentation.qt.load_target_model import (
-            LOAD_CATEGORY_CALIBRATION,
-            LOAD_CATEGORY_FORMAL_RESULT,
-            LOAD_CATEGORY_UNFINISHED,
-            UNFINISHED_LOAD_KEY,
-        )
-
-        state = _record(CalibrationSelection())
-        targets = state.load_targets(
-            requires_driver_mapping=True,
-            include_unfinished=True,
-            unfinished_source="2 个未完成阶段任务",
-        )
-        self.assertEqual(
-            [t.key for t in targets],
-            [CABLE_LOSS_KEY, DRIVER_MAPPING_KEY, UNFINISHED_LOAD_KEY],
-        )
-        self.assertEqual(targets[-1].category, LOAD_CATEGORY_UNFINISHED)
-        self.assertEqual(targets[-1].label, "未完成测量")
-
-        # 加入未完成入口后，校准记录与启动输入完全不受影响
-        self.assertEqual(targets[0].key, CABLE_LOSS_KEY)
-        self.assertIsNotNone(state.cable_loss)
-        self.assertEqual(state.cable_loss.filename, "20261111T010203Z_a1b2c3d4.json")
-        snapshot = state.launch_inputs(requires_driver_mapping=True)
-        self.assertEqual(snapshot.cable_loss_path, state.cable_loss.path)
-        self.assertIsNone(snapshot.driver_mapping_path)
-
-        categories = state.load_categories(requires_driver_mapping=True)
-        self.assertEqual(
-            [c.key for c in categories],
-            [
-                LOAD_CATEGORY_CALIBRATION,
-                LOAD_CATEGORY_FORMAL_RESULT,
-                LOAD_CATEGORY_UNFINISHED,
-            ],
-        )
-        self.assertEqual(sum(1 for c in categories if c.selected), 1)
-        self.assertNotIn(
-            UNFINISHED_LOAD_KEY, categories[0].target_keys()
-        )
+        self.assertFalse(hasattr(state, "load_categories"))
 
     def test_unfinished_keys_cannot_be_recorded_or_selected_as_calibration(self):
         from presentation.qt.load_target_model import UNFINISHED_LOAD_KEY
@@ -472,7 +430,7 @@ class UnfinishedLoadCategoryIsolationTests(unittest.TestCase):
 
 
 class S43CalibrationConsumerCompatibilityTests(unittest.TestCase):
-    """S4.3：旧消费者校准选择保持原接口，未完成阶段任务严格排除在校准候选之外。"""
+    """S4.3：完整结果的校准选择保持原接口，未完成阶段任务严格排除在候选之外。"""
 
     def test_completed_historical_and_new_results_keep_launch_snapshot_contract(self):
         state = CalibrationSelection().record(
@@ -513,10 +471,6 @@ class S43CalibrationConsumerCompatibilityTests(unittest.TestCase):
         for bad_target_key in (UNFINISHED_LOAD_KEY, "20261227T010203Z_a1b2:amplifier"):
             targets = state.load_targets(requires_driver_mapping=True)
             self.assertNotIn(bad_target_key, [t.key for t in targets])
-        categories = state.load_categories(requires_driver_mapping=True)
-        for category in categories:
-            self.assertNotIn("20261227T010203Z_a1b2:cable_loss", category.target_keys())
-
 
 if __name__ == "__main__":
     unittest.main()

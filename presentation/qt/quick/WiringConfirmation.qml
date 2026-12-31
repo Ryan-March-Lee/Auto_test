@@ -8,12 +8,16 @@ import QtQuick.Layouts
 // 连接图由 Python 侧用 Matplotlib 渲染成位图（与 Widgets 共用 build_diagram），这里只负责
 // PreserveAspectFit 铺满、加载失败时用警示红说明原因，底部“取消/关闭”与“我已正确连接”
 // （主操作，只有图真的加载出来后可用）。
+
 ColumnLayout {
     id: root
     required property var adapter
     required property var theme
     property bool confirmation: true
     property int revision: -1
+
+    MeasurementDesign { id: design; theme: root.theme }
+
     function reportReady() {
         if (revision < 0) adapter.setImageReady(imageReady);
         else adapter.imageReady(revision, imageReady);
@@ -30,49 +34,62 @@ ColumnLayout {
     onImageReadyChanged: reportReady()
     onRevisionChanged: reportReady()
     Component.onCompleted: reportReady()
-    spacing: 12
+    spacing: design.space3
 
-    Image {
-        id: diagram
-        objectName: "wiringDiagram"
+    Rectangle {
         Layout.fillWidth: true
         Layout.fillHeight: true
-        visible: root.imageReady
-        source: root.adapter.source
-        fillMode: Image.PreserveAspectFit
-        cache: false
-        Accessible.name: qsTr("测量接线图")
+        radius: design.radiusControl
+        color: design.surfaceSubtle
+        border.width: 1
+        border.color: design.border
+
+        Image {
+            id: diagram
+            objectName: "wiringDiagram"
+            anchors.fill: parent
+            anchors.margins: design.space2
+            visible: root.imageReady
+            source: root.adapter.source
+            fillMode: Image.PreserveAspectFit
+            cache: false
+            Accessible.name: qsTr("测量接线图")
+        }
+        Label {
+            objectName: "wiringUnavailable"
+            anchors.fill: parent
+            anchors.margins: design.space4
+            visible: !root.imageReady
+            text: !root.adapter.available ? root.adapter.reason
+                : diagram.status === Image.Loading ? qsTr("正在加载连接图…") : qsTr("无法显示连接图")
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            color: design.danger
+            font.pointSize: design.fontBody
+            verticalAlignment: Text.AlignVCenter
+            horizontalAlignment: Text.AlignHCenter
+        }
     }
-    Label {
-        objectName: "wiringUnavailable"
-        Layout.fillWidth: true
-        Layout.fillHeight: true
-        visible: !root.imageReady
-        text: !root.adapter.available ? root.adapter.reason
-            : diagram.status === Image.Loading ? qsTr("正在加载连接图…") : qsTr("无法显示连接图")
-        textFormat: Text.PlainText
-        wrapMode: Text.Wrap
-        color: root.theme.danger
-        font.pointSize: root.theme.fontBody
-        verticalAlignment: Text.AlignVCenter
-    }
+
     RowLayout {
         Layout.alignment: Qt.AlignRight
-        spacing: 10
-        MeasurementButton {
+        spacing: design.space2
+        WorkspaceButton {
             id: rejectButton
-            theme: root.theme
             objectName: "rejectWiring"
-            text: root.confirmation ? qsTr("取消") : qsTr("关闭")
+            ds: design
+            size: "md"
             //: 查看态只有关闭动作，Widgets 把该按钮作为主操作；确认态的取消是次要操作。
-            highlighted: !root.confirmation
+            variant: root.confirmation ? "secondary" : "primary"
+            text: root.confirmation ? qsTr("取消") : qsTr("关闭")
             onClicked: root.finish(false)
         }
-        MeasurementButton {
-            theme: root.theme
+        WorkspaceButton {
             objectName: "acceptWiring"
+            ds: design
+            size: "md"
+            variant: "primary"
             text: qsTr("我已正确连接")
-            highlighted: true
             visible: root.confirmation
             enabled: root.imageReady
             onClicked: root.finish(true)

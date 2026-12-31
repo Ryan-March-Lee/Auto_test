@@ -57,13 +57,7 @@ from presentation.qt.calibration_selection import (
     CABLE_LOSS_KEY,
     CalibrationSelection,
 )
-from presentation.qt.load_target_model import (
-    LOAD_CATEGORY_CALIBRATION,
-    LOAD_CATEGORY_FORMAL_RESULT,
-    LOAD_CATEGORY_UNFINISHED,
-    UNFINISHED_LOAD_KEY,
-    build_load_categories,
-)
+from presentation.qt.load_target_model import UNFINISHED_LOAD_KEY
 from presentation.qt.measurement_controls import (
     CONTINUE_BUTTON_TEXT,
     MeasurementAction,
@@ -78,7 +72,6 @@ from presentation.qt.stage_result_loading import (
     is_unfinished_load_key,
     list_unfinished_resume_tasks,
     load_unfinished_resume_task,
-    resume_load_category_target,
 )
 from presentation.qt.quick.measurement_controls_adapter import ControlAdapter
 from presentation.qt.quick.resume_session import ResumeSession
@@ -98,7 +91,6 @@ from presentation.qt.resume_view_model import (
     ResumeManagementViewModel,
     build_delete_confirmation_text,
     build_stage_task_id,
-    measurement_load_categories,
 )
 from presentation.qt.theme import TOKENS  # noqa: F401
 
@@ -1251,16 +1243,11 @@ class ResumeDiscoveryAndCategoryTests(unittest.TestCase):
         self.assertEqual([t.key for t in default_targets], list(CALIBRATION_KEYS))
         for target in default_targets:
             self.assertFalse(is_unfinished_load_key(target.key))
-            self.assertNotEqual(target.category, LOAD_CATEGORY_UNFINISHED)
+            self.assertFalse(hasattr(target, "category"))
 
         # 未完成入口键与校准键完全不同，也不能作为校准输入写入。
-        unfinished_target = resume_load_category_target(
-            f"{len(vm.items)} 个未完成"
-        )
-        self.assertEqual(unfinished_target.key, UNFINISHED_LOAD_KEY)
-        self.assertEqual(unfinished_target.category, LOAD_CATEGORY_UNFINISHED)
-        self.assertNotIn(unfinished_target.key, CALIBRATION_KEYS)
-        for bad_key in (unfinished_target.key, task.sid, "unfinished"):
+        self.assertNotIn(UNFINISHED_LOAD_KEY, CALIBRATION_KEYS)
+        for bad_key in (UNFINISHED_LOAD_KEY, task.sid, "unfinished"):
             with self.assertRaises(ValueError):
                 selection.record(
                     bad_key,
@@ -1273,28 +1260,20 @@ class ResumeDiscoveryAndCategoryTests(unittest.TestCase):
         snapshot = selection.launch_inputs(requires_driver_mapping=False)
         self.assertIsNone(snapshot.cable_loss_path)
 
-        categories = selection.load_categories(requires_driver_mapping=True)
-        self.assertEqual([c.key for c in categories], [LOAD_CATEGORY_CALIBRATION, LOAD_CATEGORY_FORMAL_RESULT, LOAD_CATEGORY_UNFINISHED])
-        self.assertEqual(sum(1 for c in categories if c.selected), 1)
-        self.assertEqual(categories[2].label, "未完成测量")
+        import presentation.qt.load_target_model as load_model_module
+        import presentation.qt.resume_view_model as view_model_module
 
-        build_model_categories = build_load_categories(
-            selected_category=LOAD_CATEGORY_UNFINISHED
-        )
-        self.assertEqual(
-            [c.key for c in build_model_categories if c.selected],
-            [LOAD_CATEGORY_UNFINISHED],
-        )
-
-        # measurement_load_categories 三类各自独立，互不染指。
-        grouped = measurement_load_categories(
-            calibration_targets=default_targets,
-            formal_results=("formal-1",),
-            unfinished_items=vm.items,
-        )
-        self.assertEqual(len(grouped[LOAD_CATEGORY_CALIBRATION]["items"]), len(default_targets))
-        self.assertTrue(all(i.key != UNFINISHED_LOAD_KEY for i in grouped[LOAD_CATEGORY_CALIBRATION]["items"]))
-        self.assertEqual(grouped[LOAD_CATEGORY_UNFINISHED]["items"], vm.items)
+        for retired in (
+            "LOAD_CATEGORIES",
+            "LOAD_CATEGORY_CALIBRATION",
+            "LOAD_CATEGORY_FORMAL_RESULT",
+            "LOAD_CATEGORY_UNFINISHED",
+            "build_load_categories",
+            "unfinished_load_target",
+        ):
+            self.assertFalse(hasattr(load_model_module, retired))
+        self.assertFalse(hasattr(CalibrationSelection, "load_categories"))
+        self.assertFalse(hasattr(view_model_module, "measurement_load_categories"))
 
         # stage_result_loading 入口辅助只走只读发现端口，绝不进校准/正式登记。
         self.assertEqual(len(list_unfinished_resume_tasks(vm._discovery)), 1)
@@ -2266,6 +2245,42 @@ class ResumeSessionAndPageIntegrationTests(unittest.TestCase):
         # QML 主按钮文案变为「继续测量」且点击仅进入安全门
         self._verify_controls_qml_with_session(session, gate, controller, inst, mgmt)
 
+    def test_measurement_page_continue_rejects_stale_confirmation_map_with_current_token(self):
+        backend = FakeStorageBackend()
+        task_a = make_cable_task(backend, RUN_A, name="页快照A", path2_done=2)
+        task_b = make_cable_task(backend, RUN_B, name="页快照B", path2_done=2)
+        ws, controller, wizard, inst, mgmt, gate, disc = self._make_workspace(backend)
+        page = ws.cable_loss_page
+        ws._stage = "cable_loss"
+        self.assertTrue(page.load_resume_task(task_a.sid))
+        session = ws.resume_session_obj
+        token_a = session.confirmationScopeToken
+        self.assertTrue(token_a)
+        self.assertTrue(session.setScopedConfirmation(token_a, "wiring_confirmed", True))
+        stale_map = dict(session.confirmationMap)
+        self.assertTrue(stale_map["wiring_confirmed"])
+
+        self.assertTrue(page.load_resume_task(task_b.sid))
+        token_b = session.confirmationScopeToken
+        self.assertNotEqual(token_a, token_b)
+        self.assertFalse(any(session.confirmationMap.values()))
+
+        # 旧 map + 当前 token：测量页入口必须失败关闭，不进入安全门。
+        gate.calls.clear()
+        self.assertIsNone(page.continue_resume_measurement(stale_map, None))
+        self.assertEqual(gate.calls, [])
+        self.assertFalse(any(session.confirmationMap.values()))
+
+        # 当前作用域真实勾选后，正常 start 路径保留实际勾选值进入安全门。
+        self.assertTrue(session.setScopedConfirmation(token_b, "wiring_confirmed", True))
+        gate.calls.clear()
+        outcome = page.start()
+        self.assertIsNotNone(outcome)
+        self.assertEqual(len(gate.calls), 1)
+        self.assertTrue(gate.calls[-1][0].wiring_confirmed)
+        self.assertEqual(inst.calls, [])
+        self.assertEqual(controller.start_calls, [])
+
     def _verify_controls_qml_with_session(self, session, gate, controller, inst, mgmt):
         adapter = session.controls
         self.assertEqual(adapter.startText, "继续测量")
@@ -2288,23 +2303,25 @@ class ResumeSessionAndPageIntegrationTests(unittest.TestCase):
             backend, RUN_A, name="路由功放", closed_freqs=2, partial_power_count=4
         )
         ws, controller, _, inst, mgmt, gate, disc = self._make_workspace(backend)
+        ws._stage = "amplifier"
 
-        # 默认校准分类
-        self.assertEqual(ws.loadCategory, LOAD_CATEGORY_CALIBRATION)
-        self.assertFalse(ws.resumePanelOpen)
         amp_cal_before = ws.amplifier_page.cable_loss_selection
-
-        # 进入未完成测量分类：不修改校准输入，不自动加载任务、不调用安全门
-        self.assertTrue(ws.chooseLoadCategory("unfinished"))
-        self.assertEqual(ws.loadCategory, LOAD_CATEGORY_UNFINISHED)
-        self.assertTrue(ws.resumePanelOpen)
+        self.assertTrue(ws.openLoadSelector("amplifier"))
+        self.assertTrue(ws.picker.selectorOpen)
+        keys = [row["key"] for row in ws.picker.selectorOptions]
+        self.assertEqual(
+            keys, ["amplifier", "amplifier_cable_loss", "amplifier_driver_mapping"]
+        )
+        self.assertEqual(
+            [row["stageTaskId"] for row in ws.picker.selectorUnfinished], [amp.sid]
+        )
         self.assertEqual(ws.amplifier_page.cable_loss_selection, amp_cal_before)
         self.assertEqual(disc.load_calls, [])
         self.assertEqual(gate.calls, [])
 
-        # 显式加载未完成功放任务 -> 只读恢复曲线/表格与位置摘要，按钮变「继续测量」
-        ws.loadUnfinishedTask(amp.sid)
+        ws.picker.selectUnfinished(amp.sid)
         self.app.processEvents()
+        self.assertFalse(ws.picker.selectorOpen)
         amp_session = ws.amplifier_page
         self.assertTrue(amp_session.resumeLoaded)
         self.assertEqual(amp_session.controls.startText, "继续测量")
@@ -2315,21 +2332,17 @@ class ResumeSessionAndPageIntegrationTests(unittest.TestCase):
         self.assertEqual(ws.cable_loss_page.resumeLoaded, False)
         self.assertEqual(ws.driver_mapping_page.resumeLoaded, False)
 
-        # 在「未完成测量」分类下点击加载按钮不会打开文件选择器/校准对话框
-        self.assertEqual(ws.loadCategory, LOAD_CATEGORY_UNFINISHED)
-        ws.amplifier_page.load()
-        self.assertIsNone(getattr(ws, "_pending_result", None))
+        self.assertTrue(ws.openLoadSelector("amplifier"))
+        ws.picker.selectOption("amplifier_cable_loss")
+        self.assertIsNotNone(getattr(ws, "_pending_result", None))
         self.assertFalse(getattr(ws, "_calibration_open", False))
-
-        # 切回校准分类互斥，且不清除校准候选边界；未完成加载标记清除，按钮恢复开始测试
-        self.assertTrue(ws.chooseLoadCategory("calibration"))
-        self.assertEqual(ws.loadCategory, LOAD_CATEGORY_CALIBRATION)
-        self.assertFalse(ws.resumePanelOpen)
+        ws.picker.cancel()
         self.assertIsNone(ws.amplifier_page.cable_loss_selection)
-        self.assertFalse(amp_session.resumeLoaded)
-        self.assertEqual(amp_session.controls.startText, "开始测试")
+
+        self.assertTrue(amp_session.resumeLoaded)
         self.assertEqual(inst.calls, [])
         self.assertEqual(mgmt.delete_calls, [])
+
 
     def test_restart_from_session_updates_to_new_detail_progress_zero(self):
         backend = FakeStorageBackend()
@@ -2398,7 +2411,8 @@ class ResumeSessionAndPageIntegrationTests(unittest.TestCase):
         self.assertIs(resume.view_model._discovery, formal_disc)
         self.assertIn(formal_task.sid, [item["stageTaskId"] for item in resume.items])
 
-        ws.loadUnfinishedTask(formal_task.sid)
+        self.assertTrue(ws.openLoadSelector("cable_loss"))
+        ws.picker.selectUnfinished(formal_task.sid)
         self.assertTrue(resume.hasLoadedTask)
         resume.requestDelete(formal_task.sid)
         self.assertTrue(resume.confirmDeleteOpen)
@@ -2427,8 +2441,6 @@ class ResumeSessionAndPageIntegrationTests(unittest.TestCase):
         self.assertFalse(resume.hasLoadedTask)
         self.assertFalse(resume.confirmDeleteOpen)
         self.assertEqual(resume.selectedStageTaskId, "")
-        self.assertFalse(ws.resumePanelOpen)
-        self.assertEqual(ws.loadCategory, LOAD_CATEGORY_CALIBRATION)
         self.assertFalse(ws.cable_loss_page.resumeLoaded)
         self.assertEqual(
             self._port_call_snapshot(formal_disc, formal_mgmt, formal_gate),
@@ -2440,17 +2452,18 @@ class ResumeSessionAndPageIntegrationTests(unittest.TestCase):
         )
 
         # Mock 正常操作入口：发现、加载、管理、继续门均只命中 Mock 端口。
-        self.assertTrue(ws.chooseLoadCategory("unfinished"))
+        self.assertTrue(ws.openLoadSelector("cable_loss"))
         self.assertEqual(
             [item["stageTaskId"] for item in resume.items], [mock_task.sid]
         )
         self.assertEqual(len(mock_disc.list_calls), 1)
-        ws.loadUnfinishedTask(mock_task.sid)
+        self.assertTrue(ws.openLoadSelector("cable_loss"))
+        ws.picker.selectUnfinished(mock_task.sid)
         self.assertTrue(resume.hasLoadedTask)
         self.assertEqual(mock_disc.load_calls, [mock_task.sid])
         resume.renameTask(mock_task.sid, "Mock改名")
         self.assertEqual(len(mock_mgmt.rename_calls), 1)
-        resume.continueMeasurementWithConfirmations({})
+        resume.continueFromMeasurementPage(resume.loadedStageTaskId, {})
         self.assertEqual(len(mock_gate.calls), 1)
         resume.restartTask(mock_task.sid)
         self.assertEqual(len(mock_mgmt.restart_calls), 1)
@@ -2481,15 +2494,16 @@ class ResumeSessionAndPageIntegrationTests(unittest.TestCase):
         )
 
         # 正式正常刷新/加载/继续仍走正式端口。
-        self.assertTrue(ws.chooseLoadCategory("unfinished"))
+        self.assertTrue(ws.openLoadSelector("cable_loss"))
         self.assertEqual(
             [item["stageTaskId"] for item in resume.items], [formal_task.sid]
         )
         self.assertEqual(len(formal_disc.list_calls), formal_before[0] + 1)
-        ws.loadUnfinishedTask(formal_task.sid)
+        self.assertTrue(ws.openLoadSelector("cable_loss"))
+        ws.picker.selectUnfinished(formal_task.sid)
         self.assertTrue(resume.hasLoadedTask)
         self.assertEqual(len(formal_disc.load_calls), formal_before[1] + 1)
-        resume.continueMeasurementWithConfirmations({})
+        resume.continueFromMeasurementPage(resume.loadedStageTaskId, {})
         self.assertEqual(len(formal_gate.calls), formal_before[5] + 1)
         self.assertEqual(
             self._port_call_snapshot(mock_disc, mock_mgmt, mock_gate), mock_after
@@ -2522,7 +2536,8 @@ class ResumeSessionAndPageIntegrationTests(unittest.TestCase):
                     gate=formal_gate,
                 )
                 resume = ws.resume_session_obj
-                ws.loadUnfinishedTask(formal_task.sid)
+                self.assertTrue(ws.openLoadSelector("cable_loss"))
+                ws.picker.selectUnfinished(formal_task.sid)
                 resume.requestDelete(formal_task.sid)
                 self.assertTrue(resume.hasLoadedTask)
                 self.assertTrue(resume.confirmDeleteOpen)
@@ -2613,10 +2628,10 @@ class ResumeSessionAndPageIntegrationTests(unittest.TestCase):
                 resume.confirmDelete()
                 resume.restartTask(formal_task.sid)
                 resume.restartTask(mock_task.sid)
-                resume.continueMeasurement()
-                resume.continueMeasurementWithConfirmations({})
+                resume.continueFromMeasurementPage(resume.loadedStageTaskId, {})
+                resume.continueFromMeasurementPage(resume.loadedStageTaskId, {})
                 resume.continueFromMeasurementPage(formal_task.sid, {})
-                ws.chooseLoadCategory("unfinished")
+                ws.openLoadSelector("cable_loss")
 
                 self.assertEqual(
                     self._port_call_snapshot(formal_disc, formal_mgmt, formal_gate),
@@ -2888,6 +2903,217 @@ class MeasurementControlsAndResumeUiContractTests(unittest.TestCase):
             for param in sig.parameters.values():
                 self.assertNotIn(param.kind, (param.VAR_POSITIONAL, param.VAR_KEYWORD))
 
+    def test_scoped_confirmation_binds_generation_and_task_identity(self):
+        backend = FakeStorageBackend()
+        task_a = make_cable_task(backend, RUN_A, name="作用域A", path2_done=2)
+        task_b = make_cable_task(backend, RUN_B, name="作用域B", path2_done=2)
+        disc = FakeDiscoveryPort(backend)
+        mgmt = FakeManagementPort(backend)
+        gate = FakeSafetyGate(backend, FakeInstrumentPort())
+        session = ResumeSession(
+            discovery=disc, management=mgmt, safety_gate=gate, startup_check=True
+        )
+        self.addCleanup(session.deleteLater)
+
+        # 1) 加载 A 并勾选：作用域 token 绑定 loadedStageTaskId + loadGeneration
+        session.loadTask(task_a.sid)
+        token_a = session.confirmationScopeToken
+        self.assertTrue(token_a)
+        self.assertTrue(session.setScopedConfirmation(token_a, "wiring_confirmed", True))
+        self.assertTrue(session.confirmationMap["wiring_confirmed"])
+
+        # 2) 切换到同阶段任务 B：旧确认全 false；旧 token 写入被拒绝且不污染 B
+        session.loadTask(task_b.sid)
+        token_b = session.confirmationScopeToken
+        self.assertNotEqual(token_a, token_b)
+        self.assertFalse(any(session.confirmationMap.values()))
+        self.assertFalse(session.setScopedConfirmation(token_a, "wiring_confirmed", True))
+        self.assertFalse(any(session.confirmationMap.values()))
+
+        # 3) 旧 token/旧快照进续测入口：请求确认全 false（绝不消费旧任务勾选）
+        gate.calls.clear()
+        session.continueFromMeasurementPage(
+            task_b.sid, session.confirmationMap, None, "scope-test", token_a
+        )
+        self.assertEqual(len(gate.calls), 1)
+        req_stale = gate.calls[-1][0]
+        self.assertEqual(req_stale.stage_task_id, task_b.sid)
+        self.assertFalse(req_stale.wiring_confirmed)
+        self.assertFalse(req_stale.dut_confirmed)
+
+        # 4) 仅正确作用域的 scoped 复选框写入才进入续测请求
+        gate.calls.clear()
+        self.assertTrue(session.setScopedConfirmation(token_b, "wiring_confirmed", True))
+        self.assertTrue(session.setScopedConfirmation(token_b, "dut_confirmed", True))
+        self.assertTrue(session.confirmationMap["wiring_confirmed"])
+        session.continueFromMeasurementPage(
+            task_b.sid, session.confirmationMap, None, "scope-test", token_b
+        )
+        self.assertEqual(len(gate.calls), 1)
+        req_ok = gate.calls[-1][0]
+        self.assertTrue(req_ok.wiring_confirmed)
+        self.assertTrue(req_ok.dut_confirmed)
+
+        # 5) 重载同一任务（新加载代次）同样作废旧确认与旧 token
+        old_token_b = session.confirmationScopeToken
+        session.loadTask(task_b.sid)
+        token_b2 = session.confirmationScopeToken
+        self.assertNotEqual(token_b2, old_token_b)
+        self.assertFalse(any(session.confirmationMap.values()))
+        self.assertFalse(session.setScopedConfirmation(old_token_b, "wiring_confirmed", True))
+        self.assertFalse(any(session.confirmationMap.values()))
+
+    def test_legacy_set_confirmation_rejected_after_invalidation_until_scoped_rewrite(self):
+        backend = FakeStorageBackend()
+        task_a = make_cable_task(backend, RUN_A, name="作废A", path2_done=2)
+        task_b = make_cable_task(backend, RUN_B, name="作废B", path2_done=2)
+        disc = FakeDiscoveryPort(backend)
+        mgmt = FakeManagementPort(backend)
+        gate = FakeSafetyGate(backend, FakeInstrumentPort())
+        session = ResumeSession(
+            discovery=disc,
+            management=mgmt,
+            safety_gate=gate,
+            restart_run_id_factory=lambda: RUN_C,
+            startup_check=True,
+        )
+        self.addCleanup(session.deleteLater)
+
+        def assert_locked():
+            self.assertFalse(session.setConfirmation("wiring_confirmed", True))
+            self.assertFalse(session.confirmationValue("wiring_confirmed"))
+            self.assertFalse(any(session.confirmationMap.values()))
+
+        def recover_with_scoped(token):
+            self.assertTrue(
+                session.setScopedConfirmation(token, "wiring_confirmed", True)
+            )
+            self.assertTrue(session.confirmationMap["wiring_confirmed"])
+
+        # 初始兼容阶段（未经 session 生命周期作废）仍按既有契约工作。
+        session.view_model.load_task(task_a.sid)
+        self.assertTrue(session.setConfirmation("wiring_confirmed", True))
+        self.assertTrue(session.confirmationMap["wiring_confirmed"])
+
+        # 初始兼容阶段（全新实例、尚未被 session 生命周期作废）仍按既有契约工作。
+        compat_session = ResumeSession(
+            discovery=disc,
+            management=mgmt,
+            safety_gate=gate,
+            startup_check=True,
+        )
+        self.addCleanup(compat_session.deleteLater)
+        compat_session.view_model.load_task(task_a.sid)
+        self.assertTrue(compat_session.setConfirmation("wiring_confirmed", True))
+        self.assertTrue(compat_session.confirmationMap["wiring_confirmed"])
+
+        # loadTask 作废：无 token 旧 setter 被拒绝，map 全 false；scoped 当前 token 可恢复。
+        session.loadTask(task_a.sid)
+        token_a = session.confirmationScopeToken
+        self.assertTrue(token_a)
+        assert_locked()
+        recover_with_scoped(token_a)
+
+        # restart 作废：同样拒绝旧 setter；新作用域 scoped 写入可恢复。
+        session.restartTask(task_a.sid)
+        assert_locked()
+        token_after_restart = session.confirmationScopeToken
+        self.assertTrue(token_after_restart)
+        recover_with_scoped(token_after_restart)
+
+        # reset_loaded 作废：清空投影与代次；重新加载后 scoped 可恢复。
+        session.reset_loaded()
+        assert_locked()
+        session.loadTask(task_b.sid)
+        token_b = session.confirmationScopeToken
+        self.assertTrue(token_b)
+        recover_with_scoped(token_b)
+
+        # 显式 clear_confirmations 作废：旧 setter 被拒绝，scoped 当前 token 可恢复。
+        session.clear_confirmations()
+        assert_locked()
+        recover_with_scoped(token_b)
+
+        # consume 作废：全部确认通过安全门后被消费，旧 setter 永远拒绝，scoped 可重新建立。
+        gate.passed = True
+        required = (
+            "instrument_connection_verified",
+            "wiring_confirmed",
+            "power_confirmed",
+            "configuration_confirmed",
+            "calibration_confirmed",
+            "communication_recovered",
+            "protection_cause_cleared",
+            "device_actual_safety_confirmed",
+        )
+        for field in required:
+            self.assertTrue(session.setScopedConfirmation(token_b, field, True))
+        self.assertTrue(session.confirmationMap["wiring_confirmed"])
+        session.continueFromMeasurementPage(
+            task_b.sid, session.confirmationMap, None, "consume-test", token_b
+        )
+        assert_locked()
+        recover_with_scoped(token_b)
+
+        # mode rebind 作废：旧 setter 被拒绝，新作用域加载任务后 scoped 写入可恢复。
+        self.assertTrue(
+            session.bind_mode(
+                "mock",
+                discovery=disc,
+                management=mgmt,
+                safety_gate=gate,
+            )
+        )
+        assert_locked()
+        session.loadTask(task_a.sid)
+        token_mock = session.confirmationScopeToken
+        self.assertTrue(token_mock)
+        recover_with_scoped(token_mock)
+
+    def test_continue_rejects_stale_snapshot_with_current_scope_token(self):
+        backend = FakeStorageBackend()
+        task_a = make_cable_task(backend, RUN_A, name="快照A", path2_done=2)
+        task_b = make_cable_task(backend, RUN_B, name="快照B", path2_done=2)
+        disc = FakeDiscoveryPort(backend)
+        mgmt = FakeManagementPort(backend)
+        gate = FakeSafetyGate(backend, FakeInstrumentPort())
+        session = ResumeSession(
+            discovery=disc,
+            management=mgmt,
+            safety_gate=gate,
+            startup_check=True,
+        )
+        self.addCleanup(session.deleteLater)
+        session.loadTask(task_a.sid)
+        token_a = session.confirmationScopeToken
+        self.assertTrue(session.setScopedConfirmation(token_a, "wiring_confirmed", True))
+        stale_map = dict(session.confirmationMap)
+        self.assertTrue(stale_map["wiring_confirmed"])
+
+        session.loadTask(task_b.sid)
+        token_b = session.confirmationScopeToken
+        self.assertNotEqual(token_a, token_b)
+        self.assertFalse(any(session.confirmationMap.values()))
+
+        # 旧 map + 当前 token：底层入口同样失败关闭，绝不携带旧 true。
+        gate.calls.clear()
+        session.continueFromMeasurementPage(
+            task_b.sid, stale_map, None, "stale-snapshot", token_b
+        )
+        self.assertEqual(len(gate.calls), 1)
+        stale_req = gate.calls[-1][0]
+        self.assertFalse(stale_req.wiring_confirmed)
+        self.assertFalse(stale_req.dut_confirmed)
+
+        # 当前作用域真实勾选后，携带当前快照 + 当前 token 才携带 true。
+        self.assertTrue(session.setScopedConfirmation(token_b, "wiring_confirmed", True))
+        gate.calls.clear()
+        session.continueFromMeasurementPage(
+            task_b.sid, session.confirmationMap, None, "fresh-snapshot", token_b
+        )
+        self.assertEqual(len(gate.calls), 1)
+        fresh_req = gate.calls[-1][0]
+        self.assertTrue(fresh_req.wiring_confirmed)
 
     def test_qml_restart_and_config_branch_buttons_call_only_ports_with_zero_instrument(self):
         backend = FakeStorageBackend()
@@ -2967,17 +3193,23 @@ class MeasurementControlsAndResumeUiContractTests(unittest.TestCase):
         detail_rows = _deep_find(root, "unfinishedDetailRows")
         self.assertEqual(detail_rows.property("count"), len(session.detail.get("rows") or []))
 
-        # 「恢复原配置继续」按钮 -> S3.2 显式安全门 restore_frozen（同 stage_task_id）
+        # 配置按钮只准备页面意图，不直接调用续测安全门或开测
         _click_item(_deep_find(root, "resumeRestoreConfigButton"))
         self.app.processEvents()
-        self.assertTrue(len(gate.calls) >= 1)
+        self.assertEqual(gate.calls, [])
+        self.assertEqual(session.configAction, CONFIG_ACTION_RESTORE_FROZEN)
+        session.continueFromMeasurementPage(task.sid, session.confirmationMap, session.configAction)
+        self.assertEqual(len(gate.calls), 1)
         self.assertEqual(gate.calls[-1][0].config_action, CONFIG_ACTION_RESTORE_FROZEN)
         self.assertEqual(gate.calls[-1][0].stage_task_id, task.sid)
         self.assertEqual(inst.calls, [])
 
-        # 「按新配置另建任务」按钮 -> S3.2 new_task 分支 -> 新 run_id/stage_task_id
+        gate_before = len(gate.calls)
         _click_item(_deep_find(root, "resumeNewConfigTaskButton"))
         self.app.processEvents()
+        self.assertEqual(len(gate.calls), gate_before)
+        self.assertEqual(session.configAction, CONFIG_ACTION_NEW_TASK)
+        session.continueFromMeasurementPage(task.sid, session.confirmationMap, session.configAction)
         self.assertEqual(gate.calls[-1][0].config_action, CONFIG_ACTION_NEW_TASK)
         new_sid = session.detail.get("stageTaskId")
         self.assertIsNotNone(new_sid)
@@ -3170,12 +3402,8 @@ class MeasurementComponentsResumeQmlTests(unittest.TestCase):
         self.assertEqual(inst.calls, [])
         self.assertEqual(controller.start_calls, [])
 
-        # 分类按钮展开未完成分类 -> 只读 refresh，不 load_task、不开测
-        cat_btn = _deep_find(root, "loadCategorySelectorButton")
-        self.assertTrue(cat_btn.property("enabled"))
-        _click_item(cat_btn)
-        QTest.qWait(60)
-        self.assertTrue(root.property("showResumeCategory"))
+        # 分类入口已退役；原按钮只打开统一选择器，不再展开独立分类
+        self.assertIsNone(_deep_find(root, "loadCategorySelectorButton"))
         self.assertEqual(gate.calls, [])
         self.assertEqual(inst.calls, [])
 
@@ -3190,7 +3418,7 @@ class MeasurementComponentsResumeQmlTests(unittest.TestCase):
         self.assertEqual(controller.start_calls, [])
         self.assertEqual(mgmt.continue_calls, [])
 
-    def test_results_qml_banner_labels_and_action_buttons(self):
+    def test_controls_qml_resume_panel_labels_and_action_buttons(self):
         backend = FakeStorageBackend()
         task = make_amplifier_task(
             backend,
@@ -3220,8 +3448,8 @@ class MeasurementComponentsResumeQmlTests(unittest.TestCase):
         self.assertEqual(gate.calls, [])
 
         _, root = self._load(
-            "MeasurementResults.qml",
-            {"session": session, "motionEnabled": False},
+            "MeasurementControls.qml",
+            {"adapter": session.controls, "session": session},
         )
         banner = _deep_find(root, "resumeLoadedBanner")
         self.assertIsNotNone(banner)
@@ -3235,20 +3463,19 @@ class MeasurementComponentsResumeQmlTests(unittest.TestCase):
         self.assertTrue(inter_text.strip())
         self.assertTrue(power_text.strip())
 
-        # 恢复原配置按钮：仅进入安全门
+        # 恢复原配置按钮只准备意图，不调用安全门或开测
         _click_item(_deep_find(root, "resumeRestoreFrozenButton"))
         QTest.qWait(60)
-        self.assertTrue(gate.calls)
-        self.assertEqual(gate.calls[-1][0].config_action, CONFIG_ACTION_RESTORE_FROZEN)
+        self.assertEqual(gate.calls, [])
+        self.assertEqual(session.resume_session_obj.configAction, CONFIG_ACTION_RESTORE_FROZEN)
         self.assertEqual(inst.calls, [])
         self.assertEqual(controller.start_calls, [])
 
-        # 按新配置另建任务按钮：经安全门 new_task 分支调用管理 restart_task，生成新 sid
+        # 按新配置另建任务按钮只准备 new_task 意图
         _click_item(_deep_find(root, "resumeNewConfigTaskFromBannerButton"))
         QTest.qWait(60)
-        self.assertEqual(gate.calls[-1][0].config_action, CONFIG_ACTION_NEW_TASK)
-        new_sid = session.resume_stage_task_id
-        self.assertNotEqual(new_sid, task.sid)
+        self.assertEqual(gate.calls, [])
+        self.assertEqual(session.resume_session_obj.configAction, CONFIG_ACTION_NEW_TASK)
         self.assertEqual(inst.calls, [])
         self.assertEqual(controller.start_calls, [])
 
@@ -3266,14 +3493,10 @@ class MeasurementComponentsResumeQmlTests(unittest.TestCase):
         self.assertEqual(inst.calls, [])
         self.assertEqual(controller.start_calls, [])
 
-        # 横幅「继续测量」按钮同样只进入安全门
-        gate_before = len(gate.calls)
-        _click_item(_deep_find(root, "resumeContinueFromBannerButton"))
-        QTest.qWait(60)
-        self.assertEqual(len(gate.calls), gate_before + 1)
-        self.assertTrue(gate.calls[-1][0].explicit_user_continue)
+        # 结果区已退役重复继续按钮
+        self.assertIsNone(_deep_find(root, "resumeContinueFromBannerButton"))
+        self.assertEqual(gate.calls, [])
         self.assertEqual(inst.calls, [])
-        self.assertEqual(controller.start_calls, [])
 
 
 if __name__ == "__main__":

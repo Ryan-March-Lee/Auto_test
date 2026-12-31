@@ -217,7 +217,6 @@ class PageSessionUnfinishedResumeProjectionTests(unittest.TestCase):
             is_unfinished_load_key,
             list_unfinished_resume_tasks,
             load_unfinished_resume_task,
-            resume_load_category_target,
         )
 
         discovery = Mock()
@@ -236,7 +235,9 @@ class PageSessionUnfinishedResumeProjectionTests(unittest.TestCase):
         self.assertIs(loaded, detail)
         discovery.load_task.assert_called_once_with(summary.stage_task_id)
         results.method_calls.clear()
-        self.assertTrue(is_unfinished_load_key(resume_load_category_target().key))
+        from presentation.qt.load_target_model import UNFINISHED_LOAD_KEY
+
+        self.assertTrue(is_unfinished_load_key(UNFINISHED_LOAD_KEY))
         self.assertFalse(is_unfinished_load_key("cable_loss"))
         self.assertEqual(results.method_calls, [])
 

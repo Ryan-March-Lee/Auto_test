@@ -22,11 +22,7 @@ from application.ports.stage_result_repository import MeasurementStage
 from infrastructure.logging.app_logging import get_logger
 
 from .measurement_state import MeasurementKind, MeasurementResultReference
-from .load_target_model import (
-    UNFINISHED_LOAD_KEY,
-    LoadTarget,
-    unfinished_load_target,
-)
+from .load_target_model import UNFINISHED_LOAD_KEY
 
 logger = get_logger(__name__)
 
@@ -129,6 +125,19 @@ def _choose(
     )
 
 
+def _missing_digest(loaded: Any) -> bool:
+    """显式加载的阶段结果必须带文件事实摘要，缺失或非法时拒绝采用与显示。"""
+    sha256 = getattr(loaded, "sha256", None)
+    size_bytes = getattr(loaded, "size_bytes", None)
+    return (
+        not isinstance(sha256, str)
+        or not sha256.strip()
+        or isinstance(size_bytes, bool)
+        or not isinstance(size_bytes, int)
+        or size_bytes < 0
+    )
+
+
 def _choose_and_show(
     window: Any,
     stage: MeasurementStage,
@@ -154,12 +163,12 @@ def _choose_and_show(
     if selected is None:
         return
     path, loaded = selected
-    sha256 = getattr(loaded, "sha256", None)
-    size_bytes = getattr(loaded, "size_bytes", None)
-    if sha256 is None or size_bytes is None:
+    if _missing_digest(loaded):
         logger.warning("阶段结果 %s 缺少文件摘要，不能作为测量输入", loaded.filename)
         window.add_log_message(f"加载{label}失败: 结果缺少文件摘要")
         return
+    sha256 = loaded.sha256
+    size_bytes = loaded.size_bytes
     try:
         _adopt_selected_result(
             window,
@@ -226,13 +235,19 @@ def load_cable_loss_result(window: Any, selected_path: str | None = None) -> Non
     if selected is None:
         return
     path, loaded = selected
+    if _missing_digest(loaded):
+        logger.warning("线损测量结果 %s 缺少文件摘要，不能作为测量输入", loaded.filename)
+        window.add_log_message("加载线损测量结果失败: 结果缺少文件摘要")
+        return
+    sha256 = loaded.sha256
+    size_bytes = loaded.size_bytes
     try:
         _adopt_selected_result(
             window,
             MeasurementStage.CABLE_LOSS,
             path,
-            sha256=loaded.sha256,
-            size_bytes=loaded.size_bytes,
+            sha256=sha256,
+            size_bytes=size_bytes,
             consumer="cable_loss",
         )
     except (OSError, RuntimeError, TypeError, ValueError) as error:
@@ -284,6 +299,90 @@ def load_amplifier_driver_mapping(window: Any, selected_path: str | None = None)
         label="主功放使用的驱动映射结果",
         directory=_result_paths(window).driver_mapping_results_dir,
         show=window.amplifier_page.show_loaded_driver_mapping,
+        consumer="amplifier",
+        selected_path=selected_path,
+    )
+
+
+def _load_full_stage_result(
+    window: Any,
+    stage: MeasurementStage,
+    *,
+    kind: MeasurementKind,
+    title: str,
+    label: str,
+    page_attribute: str,
+    directory_name: str,
+    consumer: str,
+    selected_path: str | None = None,
+) -> None:
+    """显式选择本阶段的完整正式结果并显示；只校验并采用，不改校准输入。"""
+    selected = _select_result(
+        window,
+        results=_result_query(window),
+        directory=getattr(_result_paths(window), directory_name),
+        stage=stage,
+        title=title,
+        label=label,
+        log=window.add_log_message,
+        selected_path=selected_path,
+    )
+    if selected is None:
+        return
+    path, loaded = selected
+    if _missing_digest(loaded):
+        window.add_log_message(f"加载{label}失败: 结果缺少文件摘要")
+        return
+    try:
+        _adopt_selected_result(
+            window,
+            stage,
+            path,
+            sha256=loaded.sha256,
+            size_bytes=loaded.size_bytes,
+            consumer=consumer,
+        )
+    except (OSError, RuntimeError, TypeError, ValueError) as error:
+        logger.warning("登记%s阶段导入失败: %s", label, error)
+        window.add_log_message(f"导入{label}失败: {error}")
+        return
+    page = getattr(window, page_attribute)
+    page.show_loaded_result(
+        MeasurementResultReference(
+            result_id=loaded.result_id,
+            kind=kind,
+            value=loaded.result,
+            source="stage_result",
+        ),
+        filename=loaded.filename,
+    )
+
+
+def load_driver_mapping_result(window: Any, selected_path: str | None = None) -> None:
+    """显式选择驱动映射页展示的完整结果。"""
+    _load_full_stage_result(
+        window,
+        MeasurementStage.DRIVER_MAPPING,
+        kind=MeasurementKind.DRIVER_MAPPING,
+        title="选择驱动映射测量结果",
+        label="驱动映射测量结果",
+        page_attribute="driver_mapping_page",
+        directory_name="driver_mapping_results_dir",
+        consumer="driver_mapping",
+        selected_path=selected_path,
+    )
+
+
+def load_amplifier_result(window: Any, selected_path: str | None = None) -> None:
+    """显式选择主功放页展示的完整结果。"""
+    _load_full_stage_result(
+        window,
+        MeasurementStage.AMPLIFIER,
+        kind=MeasurementKind.AMPLIFIER,
+        title="选择主功放测量结果",
+        label="主功放测量结果",
+        page_attribute="amplifier_page",
+        directory_name="amplifier_results_dir",
         consumer="amplifier",
         selected_path=selected_path,
     )
@@ -398,11 +497,6 @@ def is_unfinished_load_key(key: Any) -> bool:
     return key == UNFINISHED_LOAD_KEY
 
 
-def resume_load_category_target(source: str | None = None) -> LoadTarget:
-    """「加载数据」入口中「未完成测量」分类的入口目标。"""
-    return unfinished_load_target(source)
-
-
 def list_unfinished_resume_tasks(discovery: Any) -> tuple[Any, ...]:
     """通过 S1.4c ``ResumeDiscoveryPort.list_incomplete_tasks`` 只读列举未完成摘要。
 
@@ -437,9 +531,10 @@ __all__ = [
     "list_unfinished_resume_tasks",
     "load_amplifier_cable_loss",
     "load_amplifier_driver_mapping",
+    "load_amplifier_result",
     "load_cable_loss_result",
     "load_driver_mapping_cable_loss",
+    "load_driver_mapping_result",
     "load_selected_result",
     "load_unfinished_resume_task",
-    "resume_load_category_target",
 ]

@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QApplication
 
 from presentation.qt.quick.application_window import load_application_window
 from presentation.qt.quick.plot import QuickPlot, _AggPlot
+from presentation.qt.quick.theme import quick_theme
 from presentation.qt.plot_figure import CABLE_LOSS_PANELS, PlotTargetBand
 from tests.support.qml_test_host import QmlTestHost
 from tests.support.qt_cleanup import destroy_widgets
@@ -105,20 +106,22 @@ ApplicationWindow {{
     id: root
     required property var first
     required property var second
+    required property var theme
     property bool showFirst: true
     Local.PlotFrame {{
         width: parent.width / 2; height: parent.height
         visible: root.showFirst; plot: root.first; adapter: root.first.adapter
-        theme: ({{surface: "white"}})
+        theme: root.theme
     }}
     Local.PlotFrame {{
         x: parent.width / 2; width: parent.width / 2; height: parent.height
-        plot: root.second; adapter: root.second.adapter; theme: ({{surface: "white"}})
+        plot: root.second; adapter: root.second.adapter; theme: root.theme
     }}
 }}
 ''', encoding="utf-8")
             engine, window = load_application_window(
-                {"first": first, "second": second}, source=source, plots=(first, second),
+                {"first": first, "second": second, "theme": quick_theme()},
+                source=source, plots=(first, second),
             )
         try:
             window.show()

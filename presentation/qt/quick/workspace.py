@@ -2,6 +2,7 @@
 
 import math
 import weakref
+from collections.abc import Mapping
 
 import shiboken6
 from PySide6.QtCore import QObject, Property, Signal, Slot
@@ -12,18 +13,12 @@ from ..stage_result_loading import (
     backfill_simulated_calibration,
     load_amplifier_cable_loss,
     load_amplifier_driver_mapping,
+    load_amplifier_result,
     load_cable_loss_result,
     load_driver_mapping_cable_loss,
+    load_driver_mapping_result,
 )
 from ..workspace_state import WorkspaceRunState, mode_text
-from ..load_target_model import (
-    LOAD_CATEGORIES,
-    LOAD_CATEGORY_CALIBRATION,
-    LOAD_CATEGORY_FORMAL_RESULT,
-    LOAD_CATEGORY_LABELS,
-    LOAD_CATEGORY_UNFINISHED,
-    UNFINISHED_LOAD_KEY,
-)
 from .history_session import HistorySession
 from .measurement_session import AmplifierSession, CableLossSession, DriverMappingSession
 from .resume_session import ResumeSession
@@ -37,6 +32,9 @@ from .wiring import Wiring
 
 _RESULT_PICKERS = {
     "cable_loss": ("选择线损测量结果", "cable_loss_results_dir", load_cable_loss_result),
+    "driver_mapping": ("选择驱动映射测量结果", "driver_mapping_results_dir",
+                       load_driver_mapping_result),
+    "amplifier": ("选择主功放测量结果", "amplifier_results_dir", load_amplifier_result),
     "driver_cable_loss": ("选择驱动映射使用的线损测量结果", "cable_loss_results_dir",
                           load_driver_mapping_cable_loss),
     "amplifier_cable_loss": ("选择主功放使用的线损测量结果", "cable_loss_results_dir",
@@ -88,7 +86,16 @@ class Workspace(QObject):
         self._picker = PickerAdapter(self)
         self._picker.selected.connect(self._result_selected)
         self._picker.selection_cancelled.connect(self._result_cancelled)
+        self._picker.optionSelected.connect(self._selector_option_selected)
+        self._picker.unfinishedSelected.connect(self._selector_unfinished_selected)
         self._pending_result = None
+        # 选择器打开时固定本阶段的选项 key 与上下文；迟到/伪造/跨阶段 key 绝不触发加载。
+        self._selector_context = None
+        self._selector_keys = frozenset()
+        # 打开选择器时列出的当前阶段未完成任务 stage_task_id 白名单（只读刷新结果），
+        # 与 selector context 同生命周期清理；未列出的同阶段/伪造/迟到 sid 一律拒绝。
+        self._selector_unfinished = frozenset()
+        self._load_generation = 0
         self._calibration_open = False
 
         # S3.3「未完成测量」：端口从显式关键字参数或 coordinator 注入取得；未注入时
@@ -100,8 +107,6 @@ class Workspace(QObject):
             resume_management,
             resume_safety_gate,
         )
-        self._load_category = LOAD_CATEGORY_CALIBRATION
-        self._resume_panel_open = False
         self._resume_mode = ""
         self._resume_binding_ok = False
         initial_mode, initial_ports, initial_error = self._initial_resume_binding()
@@ -190,72 +195,148 @@ class Workspace(QObject):
     calibrationOpen = Property(bool, lambda self: self._calibration_open, notify=calibrationChanged)
     resumeSession = Property(QObject, lambda self: self._resume_session, constant=True)
     resume = Property(QObject, lambda self: self._resume_session, constant=True)
-    loadCategory = Property(str, lambda self: self._load_category, notify=calibrationChanged)
-    resumePanelOpen = Property(bool, lambda self: self._resume_panel_open, notify=calibrationChanged)
     resumeStartupPromptVisible = Property(
         bool,
         lambda self: self._resume_session.startupPromptVisible,
         notify=changed,
-    )
-    loadCategories = Property(
-        "QVariantList",
-        lambda self: [
-            {
-                "key": key,
-                "label": LOAD_CATEGORY_LABELS[key],
-                "selected": self._load_category == key,
-            }
-            for key in LOAD_CATEGORIES
-        ],
-        notify=calibrationChanged,
     )
 
     @property
     def resume_session_obj(self):
         return self._resume_session
 
-    @Slot(str)
-    def chooseLoadCategory(self, category):
-        """选择「加载数据」分类：校准输入 / 完整结果 / 未完成测量互斥。"""
-        normalized = {
-            UNFINISHED_LOAD_KEY: LOAD_CATEGORY_UNFINISHED,
-            LOAD_CATEGORY_UNFINISHED: LOAD_CATEGORY_UNFINISHED,
-            LOAD_CATEGORY_CALIBRATION: LOAD_CATEGORY_CALIBRATION,
-            LOAD_CATEGORY_FORMAL_RESULT: LOAD_CATEGORY_FORMAL_RESULT,
-        }.get(category)
-        if normalized is None or self.dialog_blocked() or self.controller.is_busy:
+    def _load_selector_options(self, stage):
+        rows = [
+            {"key": stage, "label": "完整结果", "purpose": "complete_result"},
+        ]
+        if stage == "driver_mapping":
+            rows.append({
+                "key": "driver_cable_loss",
+                "label": "校准输入：线损测量结果",
+                "purpose": "calibration",
+            })
+        elif stage == "amplifier":
+            rows.append({
+                "key": "amplifier_cable_loss",
+                "label": "校准输入：线损测量结果",
+                "purpose": "calibration",
+            })
+            session = self._sessions.get("amplifier")
+            if session is not None and session.requires_driver_mapping():
+                rows.append({
+                    "key": "amplifier_driver_mapping",
+                    "label": "校准输入：驱动映射测量结果",
+                    "purpose": "calibration",
+                })
+        return rows
+
+    def _selector_context_valid(self, context):
+        if context is None:
             return False
-        previous_category = self._load_category
-        self._load_category = normalized
-        self._resume_panel_open = normalized == LOAD_CATEGORY_UNFINISHED
-        if self._resume_panel_open:
-            # 只读刷新摘要列表，不自动加载明细、不触碰安全门或仪器。
-            self._resume_session.refresh()
-        elif normalized != previous_category:
-            # 切回校准/完整结果分类时，清除页面的未完成加载标记，恢复「开始测试」。
-            for stage_session in self._sessions.values():
-                if stage_session.resumeLoaded:
-                    stage_session.clear_resume()
-        self.calibrationChanged.emit()
-        self.changed.emit()
+        run_id, stage, mode, generation = context
+        return bool(
+            not self.dialog_blocked()
+            and not self.controller.is_busy
+            and self._load_generation == generation
+            and self._stage == stage
+            and self.coordinator.measurement_session.current_run_id() == run_id
+            and self._current_resume_mode() == mode
+        )
+
+    @Slot(str)
+    def openLoadSelector(self, stage_key=""):
+        """打开同一「加载数据」选择器：完整结果、校准输入与未完成任务共用。"""
+        stage = stage_key or self._stage
+        session = self._sessions.get(stage)
+        if session is None or self.dialog_blocked() or self.controller.is_busy:
+            return False
+        mode = self._current_resume_mode()
+        if mode not in ("formal", "mock") or not self._resume_binding_ok:
+            self.add_log_message("无法确认当前工作模式或续测服务，已拒绝打开加载选择")
+            return False
+        # 只读刷新未完成任务摘要；不自动加载明细、不取锁、不触碰仪器。
+        self._resume_session.refresh()
+        options = self._load_selector_options(stage)
+        unfinished = []
+        for item in self._resume_session.items:
+            if isinstance(item, Mapping) and str(item.get("stage") or "") == stage:
+                unfinished.append(dict(item))
+        # 本次只读刷新后的当前阶段列表即唯一选择依据：保存 sid 白名单，
+        # 未列出的同阶段 sid、伪造或迟到 sid 在 loadUnfinishedTask 中直接拒绝。
+        listed = frozenset(
+            str(item.get("stageTaskId") or "")
+            for item in unfinished
+            if str(item.get("stageTaskId") or "")
+        )
+        context = (
+            self.coordinator.measurement_session.current_run_id(),
+            stage,
+            mode,
+            self._load_generation,
+        )
+        self._selector_context = context
+        self._selector_keys = frozenset(str(row.get("key") or "") for row in options)
+        self._selector_unfinished = listed
+        self._picker.open_load_selector(f"加载数据 · {session.title}", options, unfinished)
         return True
 
-    def enter_unfinished_category(self, *, stage_key=None):
-        del stage_key
-        return bool(self.chooseLoadCategory(LOAD_CATEGORY_UNFINISHED))
+    def _selector_option_selected(self, key):
+        context, self._selector_context, keys = (
+            self._selector_context,
+            None,
+            self._selector_keys,
+        )
+        self._selector_keys = frozenset()
+        self._selector_unfinished = frozenset()
+        if not self._selector_context_valid(context):
+            return
+        normalized = str(key or "")
+        # key 必须属于本次打开上下文为该阶段构造的 options，且不能是无效用途；
+        # 不能借全局 _RESULT_PICKERS 放行跨阶段或伪造 key。
+        if not normalized or normalized not in keys or normalized not in _RESULT_PICKERS:
+            self.add_log_message("所选加载项不属于当前阶段加载选择器，已拒绝")
+            return
+        self.choose_result(normalized)
 
-    def route_load_category(self, category, *, stage_key=None):
-        del stage_key
-        return bool(self.chooseLoadCategory(category))
-
-    @Slot()
-    def closeUnfinishedCategory(self):
-        self._resume_panel_open = False
-        self.calibrationChanged.emit()
+    def _selector_unfinished_selected(self, stage_task_id):
+        """把已由选择器确认的未完成任务交给公共只读加载槽。"""
+        context, listed = self._selector_context, self._selector_unfinished
+        if not self._selector_context_valid(context):
+            self._selector_context = None
+            self._selector_keys = frozenset()
+            self._selector_unfinished = frozenset()
+            return
+        sid = str(stage_task_id or "")
+        if sid not in listed:
+            self._selector_context = None
+            self._selector_keys = frozenset()
+            self._selector_unfinished = frozenset()
+            self.add_log_message("所选未完成任务不在本次选择器列出的当前阶段任务中，已拒绝加载")
+            return
+        self.loadUnfinishedTask(stage_task_id)
 
     @Slot(str)
     def loadUnfinishedTask(self, stage_task_id):
-        """从当前页面显式加载一个未完成阶段任务（只读；不上电、不续测）。"""
+        """从统一选择器显式加载一个未完成阶段任务（只读；不上电、不续测）。
+
+        公共槽只接受由 ``openLoadSelector`` 为本阶段构造且仍有效的上下文：
+        模式/运行/阶段/加载代次任一变化、选择器迟到回调或控制器忙碌时拒绝，且
+        ``stage_task_id`` 必须是打开选择器时列出的当前阶段未完成任务（白名单），
+        绝不替换共享投影、不改页面显示或触发安全门。
+        """
+        context, self._selector_context = self._selector_context, None
+        listed, self._selector_unfinished = self._selector_unfinished, frozenset()
+        self._selector_keys = frozenset()
+        if not self._selector_context_valid(context):
+            self.add_log_message("当前加载选项上下文已失效，已拒绝加载未完成任务")
+            return
+        sid = str(stage_task_id or "")
+        if not sid or sid.split(":")[-1] != context[1]:
+            self.add_log_message("所选未完成任务不属于当前测量阶段，已拒绝加载")
+            return
+        if sid not in listed:
+            self.add_log_message("所选未完成任务不在本次选择器列出的当前阶段任务中，已拒绝加载")
+            return
         self._resume_session.loadTask(stage_task_id)
 
     def _route_resume_continue_finished(self, outcome_map):
@@ -285,10 +366,17 @@ class Workspace(QObject):
         backfill_simulated_calibration(self, reference)
 
     def choose_result(self, target):
-        if self.dialog_blocked() or self.controller.is_busy:
+        if target not in _RESULT_PICKERS or self.dialog_blocked() or self.controller.is_busy:
             return
         title, directory_name, loader = _RESULT_PICKERS[target]
-        self._pending_result = (self.coordinator.measurement_session.current_run_id(), self._stage, loader)
+        pending = (
+            self.coordinator.measurement_session.current_run_id(),
+            self._stage,
+            loader,
+            self._current_resume_mode(),
+            self._load_generation,
+        )
+        self._pending_result = pending
         self._history.actionsChanged.emit()
         directory = getattr(self.coordinator.measurement_session.current_result_paths(), directory_name)
         self._picker.open(title, directory)
@@ -309,10 +397,19 @@ class Workspace(QObject):
     def _result_selected(self, path):
         pending, self._pending_result = self._pending_result, None
         self._history.actionsChanged.emit()
+        if not path:
+            if pending is not None:
+                self.add_log_message("已取消选择加载目标")
+            return
         if pending is None or self.closing or self.wizard.closeConfirmationOpen or self.controller.is_busy:
             return
-        run_id, stage, loader = pending
-        if (self.coordinator.measurement_session.current_run_id(), self._stage) == (run_id, stage):
+        run_id, stage, loader, mode, generation = pending
+        current = (
+            self.coordinator.measurement_session.current_run_id(),
+            self._stage,
+            self._current_resume_mode(),
+        )
+        if current == (run_id, stage, mode) and generation == self._load_generation:
             loader(self, path)
 
     def _result_cancelled(self):
@@ -576,8 +673,12 @@ class Workspace(QObject):
         self._status.clear_log()
         self._history.actionsChanged.emit()
         self._resume_session.reset_loaded()
-        self._resume_panel_open = False
-        self._load_category = LOAD_CATEGORY_CALIBRATION
+        self._pending_result = None
+        self._selector_context = None
+        self._selector_keys = frozenset()
+        self._selector_unfinished = frozenset()
+        self._load_generation += 1
+        self._picker.closeSelector()
 
     def _observe_state(self, state):
         if self._run_state.run_id() is not None:
@@ -617,7 +718,15 @@ class Workspace(QObject):
     def _sync_page(self):
         previous = self._stages.get(self._stage)
         current = self._stages.get(self.wizard.page)
+        old_stage = previous.key if previous else ""
         self._stage = current.key if current else ""
+        if self._stage != old_stage:
+            self._pending_result = None
+            self._selector_context = None
+            self._selector_keys = frozenset()
+            self._selector_unfinished = frozenset()
+            self._load_generation += 1
+            self._picker.closeSelector()
         if self._stage != "visualization":
             self._history.cancel()
             self._history.invalidate_export()

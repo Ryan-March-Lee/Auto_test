@@ -6,8 +6,9 @@ import QtQuick.Layouts
 
 // 数据可视化的右侧结果面：频点带 + 曲线面，以及结果选择与另存对话框。
 //
-// 结果浏览的三个动作与频点浏览在左侧栏的“结果浏览”卡片里（HistoryActions），
-// 本组件只负责曲线区与它自己的弹层：选择测试结果的对话框与“另存为”对话框。
+// 结果浏览的三个动作与频点翻页在左栏的"结果浏览"卡片里（HistoryActions），本组件
+// 只负责曲线区与它自己的弹层：选择测试结果的对话框与"另存为"对话框。
+
 Item {
     id: root
     objectName: "historyWorkspace"
@@ -16,65 +17,53 @@ Item {
     property FileDialog saveDialog: null
     readonly property bool loaded: root.history.loadedName.length > 0
 
+    MeasurementDesign { id: design; theme: root.theme }
+
     ColumnLayout {
         anchors.fill: parent
-        spacing: 10
-        //: 频点带与曲线面高度保持稳定：有频点时 30px + 10px 间隔，空态完全收起。
-        Item {
-            objectName: "historyFrequencyStrip"
-            Layout.fillWidth: true
-            Layout.preferredHeight: root.loaded ? 32 : 0
-            Layout.maximumHeight: root.loaded ? 32 : 0
-            visible: root.loaded
-            clip: true
-            FrequencyStrip {
-                anchors.fill: parent
-                anchors.topMargin: 3
-                anchors.bottomMargin: 3
-                theme: root.theme
-                frequencies: root.history.plot.adapter.frequencies
-                selectedIndex: root.history.plot.adapter.frequencyIndex
-                onFrequencySelected: frequency => root.history.plot.adapter.selectFrequency(frequency)
-            }
-        }
+        spacing: design.space2
+
         PlotFrame {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.minimumHeight: 120
+            Layout.minimumHeight: 160
             adapter: root.history.plot.adapter
             plot: root.history.plot
             theme: root.theme
-            frequencyNavigation: false
+            frequencyNavigation: true
             zoomControls: true
+            followControls: false
         }
     }
+
     Popup {
         objectName: "independentHistoryPicker"
         anchors.centerIn: Overlay.overlay
         //: 结果面比整窗窄得多，选择器按窗口取尺寸，列表因此仍有足够宽度与行数。
-        //: 用 Overlay（窗口覆盖层）而不是 Window.window：弹层内容不在窗口项树里。
         width: Math.min(760, (Overlay.overlay ? Overlay.overlay.width : root.width) - 48)
-        height: Math.min(480, (Overlay.overlay ? Overlay.overlay.height : root.height) - 64)
+        height: Math.min(520, (Overlay.overlay ? Overlay.overlay.height : root.height) - 64)
         modal: true
         focus: true
+        padding: 0
         visible: root.history.pickerOpen
         closePolicy: Popup.CloseOnEscape
         onClosed: root.history.cancel()
-        contentItem: Rectangle {
-            color: root.theme.canvas
-            radius: root.theme.radiusSoft
+        background: Rectangle {
+            color: design.surface
+            radius: design.radiusCard
             border.width: 1
-            border.color: root.theme.border
-            HistoryResults {
-                anchors.fill: parent
-                anchors.margins: 14
-                adapter: root.history
-                grouped: true
-                theme: root.theme
-            }
+            border.color: design.border
+        }
+        contentItem: HistoryResults {
+            anchors.fill: parent
+            anchors.margins: design.space4
+            adapter: root.history
+            grouped: true
+            ds: design
         }
     }
-    // 每次“另存为”都用新的 FileDialog 实例。QQuickAbstractDialog 对原生对话框
+
+    // 每次"另存为"都用新的 FileDialog 实例。QQuickAbstractDialog 对原生对话框
     // 会一直复用同一个 QPlatformDialogHelper；程序化取消后立刻再次打开时，上一次的
     // Windows 原生窗口尚未退出，qwindows.dll 会以 0xC0000005 中止（G3 桌面探针
     // 10/10 复现）。改为一次性实例并在关闭后销毁，新的请求就不会复用旧句柄。
@@ -124,7 +113,7 @@ Item {
                 root.saveDialog.revision = revision;
                 root.saveDialog.title = qsTr("另存 %1").arg(label);
                 root.saveDialog.defaultSuffix = suffix;
-                root.saveDialog.nameFilters = [label + " (*." + suffix + ")"]; 
+                root.saveDialog.nameFilters = [label + " (*." + suffix + ")"];
                 root.saveDialog.selectedFile = suggestedFile;
                 root.saveDialog.open();
             } catch (error) {

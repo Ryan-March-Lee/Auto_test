@@ -370,16 +370,6 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         self.refresh_controls()
         self.resultChanged.emit()
 
-    def choose_load_category(self, category: str) -> bool:
-        """「加载数据」入口的分类路由：校准/完整结果走原文件选择，未完成测量进入管理列表。
-
-        三者互斥：未完成分类不会修改校准候选或正式结果来源；校准/正式结果分类也不会
-        混入未完成阶段任务。
-        """
-        if self.dialog_blocked_for_resume():
-            return False
-        return self.workspace.route_load_category(category, stage_key=self.key)
-
     def dialog_blocked_for_resume(self) -> bool:
         return bool(
             self._closed
@@ -388,7 +378,7 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         )
 
     def load_tooltip_text(self):
-        return "加载数据分类：校准输入 / 完整结果 / 未完成测量（三类互斥，未完成阶段任务只读浏览）"
+        return "加载数据：当前模式与阶段的完整结果、校准输入和未完成测量任务（只读浏览）"
 
     @Property(str, notify=archivalChanged)
     def archivalText(self):
@@ -418,9 +408,6 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         self.refresh_controls()
 
     def _act(self, action):
-        if action == "unfinished" and not self._closed:
-            self.open_unfinished_measurements()
-            return
         if self._closed or self.workspace.stage != self.kind.value or self.workspace.dialog_blocked():
             return
         if action == "start" and not self.controller.is_busy and not self._start_pending and not self._submitting:
@@ -429,19 +416,10 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
             self.stop()
         elif action == "load" and self._controls.canLoad:
             self.load()
-        elif action == "unfinished":
-            self.open_unfinished_measurements()
         elif action == "restart" and self._page_session.resume_loaded:
             self.restart_loaded_resume_task()
         elif action == "diagram":
             self.workspace.wiring.open(self.diagram(view_only=True), f"{self._title}连接图")
-
-    def open_unfinished_measurements(self) -> bool:
-        """打开「未完成测量」分类（只读浏览；不自动加载/续测）。"""
-        if not self.workspace.enter_unfinished_category(stage_key=self.key):
-            return False
-        self.refresh_controls()
-        return True
 
     def load_unfinished_resume(self, stage_task_id: str) -> bool:
         return self.load_resume_task(stage_task_id)
@@ -454,8 +432,12 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
 
         调用前严格校验「本页展示任务 == 本页加载标记 == 共享 VM 投影」三者身份一致；
         不一致时失败关闭（不进入安全门），绝不用本页旧确认去续测另一个任务。
+        确认快照与 scope token 从 ``ResumeSession`` 当前作用域原子读取，绝不把调用方
+        传入的旧映射与当前 token 拼接；若调用方提供了映射，它必须与当前作用域生效
+        快照完全一致，否则失败关闭。
         """
         session = self.resume_session_obj
+        scope_token, scoped_map = session.scoped_confirmation_snapshot()
         vm = session.view_model
         current_sid = self._page_session.resume_stage_task_id
         display_sid = self._resume_projection.stage_task_id if self._resume_projection is not None else None
@@ -478,19 +460,34 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
             )
             self._reset_resume_feedback(current_sid or display_sid, status=message, error=message)
             self._bump_resume_load_epoch()
+            session.clear_confirmations()
             self.resumeConfirmationsReset.emit()
             self._log_callback(message)
             self.resultChanged.emit()
             self.refresh_controls()
             return None
 
+        if confirmations is not None:
+            supplied = session.normalized_confirmation_snapshot(confirmations)
+            if supplied != scoped_map:
+                message = "续测确认快照与当前作用域不一致，已拒绝继续测量，请重新确认"
+                self._reset_resume_feedback(current_sid, status=message, error=message)
+                self._bump_resume_load_epoch()
+                session.clear_confirmations()
+                self.resumeConfirmationsReset.emit()
+                self._log_callback(message)
+                self.resultChanged.emit()
+                self.refresh_controls()
+                return None
+
         # 复用共享会话统一入口执行并发出一次 continueFinished（带本页 originKey），
         # 本页 _on_resume_continue_finished 负责处理自身投影与提示。
         outcome = session.continueFromMeasurementPage(
             current_sid,
-            confirmations=confirmations or {},
+            confirmations=scoped_map,
             config_action=config_action,
             origin_key=self._continue_origin_key,
+            scope_token=str(scope_token or ""),
         )
         if self._resume_signal_source is not session:
             # 兜底：若信号未连接（异常装配），手动分发给本页一次。
@@ -529,14 +526,6 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
     def load(self):
         raise NotImplementedError
 
-    def _route_load_if_unfinished(self) -> bool:
-        """当前「加载数据」分类为「未完成测量」时只进入该管理列表，不开校准文件框。"""
-        category = getattr(self.workspace, "loadCategory", None)
-        if category == "unfinished":
-            self.open_unfinished_measurements()
-            return True
-        return False
-
     def _request(self):
         return StartMeasurementRequest.from_session(
             self.kind, self.workspace.coordinator.measurement_session.resolve_measurement_session(),
@@ -558,8 +547,13 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
 
     def start(self):
         if self._page_session.resume_loaded:
-            # 已加载未完成阶段任务：「继续测量」只进入 S3.2 显式继续安全门契约。
-            return self.continue_resume_measurement()
+            # 唯一主按钮：携带此刻真实勾选值与已准备的配置意图进入续测安全门；
+            # 确认快照在同一时刻按当前作用域（加载代次+任务身份）取得并核对。
+            session = self.resume_session_obj
+            return self.continue_resume_measurement(
+                session.confirmationMap,
+                session.configAction or None,
+            )
         if not self.workspace.coordinator.measurement_session.measurement_session_ready():
             self._error_callback(self.workspace.coordinator.measurement_session.run_status_text())
             return
@@ -772,10 +766,7 @@ class CableLossSession(MeasurementSession):
         return "确认线损路径 1 接线"
 
     def load(self):
-        if self._route_load_if_unfinished():
-            return False
-        self.workspace.choose_result("cable_loss")
-        return None
+        return self.workspace.openLoadSelector(self.key)
 
     def bind_controller(self, controller):
         if controller is not self.controller:
@@ -1043,6 +1034,12 @@ class CalibratedSession(MeasurementSession):
         self.workspace.coordinator.clear_realtime_data()
         self.flush_results()
 
+    def show_loaded_result(self, reference, *, filename):
+        self.clear_results()
+        self.clear_resume()
+        self._receive_result(reference)
+        self._log_callback(f"已加载{self._title}完整结果：{filename}")
+
     def _apply_resume_projection_to_view(self, projection) -> None:
         self._result_timer.stop()
         self._buffer.clear()
@@ -1229,7 +1226,7 @@ class CalibratedSession(MeasurementSession):
 
     def load_tooltip_text(self):
         base = self._calibration_adapter.load_tooltip_text()
-        return f"{base}\n也可选择「未完成测量」分类（只读查看，不作为校准输入）"
+        return f"{base}\n也可在同一选择器选择完整结果与未完成任务（只读查看，不作为校准输入）"
 
     def reset(self):
         self._calibration = CalibrationSelection()
@@ -1264,10 +1261,7 @@ class DriverMappingSession(CalibratedSession):
             self._error_callback("驱动映射结果包含无效功率点，已跳过无效数据")
 
     def load(self):
-        if self._route_load_if_unfinished():
-            return False
-        self.workspace.choose_result("driver_cable_loss")
-        return None
+        return self.workspace.openLoadSelector(self.key)
 
     def result_columns(self):
         return (("input_power_sg", "输入功率", "dBm"),
@@ -1315,13 +1309,7 @@ class AmplifierSession(CalibratedSession):
         return "amplifier_test" if self.requires_driver_mapping() else "amplifier_test_no_driver"
 
     def load(self):
-        if self._route_load_if_unfinished():
-            return False
-        if self.requires_driver_mapping():
-            self.workspace.open_calibration_choices()
-        else:
-            self.workspace.choose_result("amplifier_cable_loss")
-        return None
+        return self.workspace.openLoadSelector(self.key)
 
     def _apply_archived_bands(self, result):
         """正式结果按频点整体替换目标带来源（本次载入，不与实时点混用）。"""

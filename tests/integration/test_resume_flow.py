@@ -3826,11 +3826,7 @@ class S51ThreeStageProductionFlowTests(unittest.TestCase):
 
     def _assert_not_in_formal_views(self, gds: Any, paths: Any, stage: str, run_id: str) -> None:
         from presentation.qt.calibration_selection import CALIBRATION_KEYS, CalibrationSelection
-        from presentation.qt.load_target_model import (
-            LOAD_CATEGORY_CALIBRATION,
-            LOAD_CATEGORY_FORMAL_RESULT,
-            LOAD_CATEGORY_UNFINISHED,
-        )
+        from presentation.qt.load_target_model import UNFINISHED_LOAD_KEY
 
         rows = gds.results.list_results()
         stage_rows = [
@@ -3851,11 +3847,9 @@ class S51ThreeStageProductionFlowTests(unittest.TestCase):
         self.assertIsNone(sel.selection("cable_loss"))
         self.assertIsNone(sel.selection("driver_mapping"))
         self.assertFalse(sel.is_selected(CALIBRATION_KEYS[0]))
-        categories = sel.load_categories(requires_driver_mapping=True, unfinished_source="startup")
-        keys = [c.key for c in categories]
-        self.assertEqual(keys, [LOAD_CATEGORY_CALIBRATION, LOAD_CATEGORY_FORMAL_RESULT, LOAD_CATEGORY_UNFINISHED])
-        cal_keys = categories[0].target_keys()
-        self.assertNotIn("unfinished_measurements", cal_keys)
+        self.assertFalse(hasattr(sel, "load_categories"))
+        cal_keys = tuple(t.key for t in sel.load_targets(requires_driver_mapping=True))
+        self.assertNotIn(UNFINISHED_LOAD_KEY, cal_keys)
         self.assertNotIn("unfinished", cal_keys)
         self.assertEqual(cal_keys, ("cable_loss", "driver_mapping"))
 
@@ -4941,9 +4935,21 @@ class S51SafetyGateAndQmlContinueTests(unittest.TestCase):
         QTest.qWait(120)
         self.assertEqual(host.status(), QmlTestHost.Status.Ready, host.errors())
         root_item = host.rootObject()
-        btn_item = _deep_find_item(root_item, "resumeContinueFromBannerButton")
-        self.assertIsNotNone(btn_item, "QML 中应存在『继续测量』横幅按钮 resumeContinueFromBannerButton")
-        self.assertTrue(btn_item.property("visible"))
+        self.assertIsNone(_deep_find_item(root_item, "startCableLoss"))
+        wizard.workspace._stage = "cable_loss"
+        controls_host = QmlTestHost()
+        controls_host.resize(600, 2600)
+        controls_host.show()
+        controls_host.rootObject()
+        self.addCleanup(destroy_widgets, controls_host)
+        controls_host.load_component("MeasurementControls.qml", {"theme": quick_theme(), "adapter": session_page.controls, "session": session_page})
+        QTest.qWait(120)
+        self.assertEqual(controls_host.status(), QmlTestHost.Status.Ready, controls_host.errors())
+        controls_root = controls_host.rootObject()
+        btn_item = _deep_find_item(controls_root, "startCableLoss")
+        self.assertIsNotNone(btn_item, "QML 主按钮 startCableLoss 必须是唯一继续测量入口")
+        self.assertTrue(btn_item.property("enabled"))
+        self.assertEqual(btn_item.property("text"), "继续测量")
         orig_method = type(offline_gate).explicit_continue
 
         def _counted_gate(self_gate, request, *args, **kwargs):
@@ -4978,26 +4984,26 @@ class S51SafetyGateAndQmlContinueTests(unittest.TestCase):
         self.assertTrue(ws_vm.last_error and ws_vm.last_error.strip(), "拒绝后 VM last_error 必须保留非空阻止原因")
         self.assertIn("safety_check_failed", ws_vm.last_error)
         self.assertEqual(ws_vm.status_message, ws_vm.last_error, "status_message 同样展示拒绝原因而非已只读加载提示")
-        status_lbl = _deep_find_item(root_item, "resumeConfirmationStatusLabel")
+        status_lbl = _deep_find_item(controls_root, "resumeConfirmationStatusLabel")
         self.assertIsNotNone(status_lbl)
         self.assertTrue(str(status_lbl.property("text")).strip(), "QML 拒绝原因标签必须可见且有文本")
 
         # 阶段 B1（反例）：只勾一部分复选框（缺 dut / original_data_applicable）→ 仍 fail-closed，一次门调用、原因更新、零开测
         box_names = (
-            "resumeConfirmInstrumentConnection",
-            "resumeConfirmWiring",
-            "resumeConfirmPower",
-            "resumeConfirmConfiguration",
-            "resumeConfirmCalibration",
-            "resumeConfirmCommunication",
-            "resumeConfirmProtectionCleared",
-            "resumeConfirmDeviceActualSafety",
-            "resumeConfirmDut",
-            "resumeConfirmOriginalDataApplicable",
-            "resumeConfirmPath2Wiring",
+            "resumeConfirm_instrument_connection_verified",
+            "resumeConfirm_wiring_confirmed",
+            "resumeConfirm_power_confirmed",
+            "resumeConfirm_configuration_confirmed",
+            "resumeConfirm_calibration_confirmed",
+            "resumeConfirm_communication_recovered",
+            "resumeConfirm_protection_cause_cleared",
+            "resumeConfirm_device_actual_safety_confirmed",
+            "resumeConfirm_dut_confirmed",
+            "resumeConfirm_original_data_applicable",
+            "resumeConfirm_path2_confirmed",
         )
         for name in box_names[:8]:
-            cb = _deep_find_item(root_item, name)
+            cb = _deep_find_item(controls_root, name)
             self.assertIsNotNone(cb, f"QML 缺少真实确认复选框 {name}")
             self.assertFalse(bool(cb.property("checked")), f"{name} 必须默认未勾选")
             cb.click()
@@ -5021,7 +5027,7 @@ class S51SafetyGateAndQmlContinueTests(unittest.TestCase):
 
         # 阶段 B2（正向）：把剩余 3 个复选框（含路径 2 确认）经真实 .click() 勾选，再真实点击 QML 主按钮 → 门内同一租约检查、启动、交付完成
         for name in box_names[8:]:
-            _deep_find_item(root_item, name).click()
+            _deep_find_item(controls_root, name).click()
         order_before_b = len(order)
         gate_calls.clear()
         s42_calls: list[Any] = []
@@ -6675,7 +6681,20 @@ class S51ProductionRecoveryEntryWiringTests(unittest.TestCase):
         )
         QTest.qWait(80)
         self.assertEqual(host.status(), QmlTestHost.Status.Ready, host.errors())
-        btn = _deep_find_item(host.rootObject(), "resumeContinueFromBannerButton")
+        wizard.workspace._stage = "cable_loss"
+        controls_host = QmlTestHost()
+        controls_host.resize(600, 2600)
+        controls_host.show()
+        controls_host.rootObject()
+        self.addCleanup(destroy_widgets, controls_host)
+        controls_host.load_component(
+            "MeasurementControls.qml",
+            {"theme": quick_theme(), "adapter": session_page.controls, "session": session_page},
+        )
+        QTest.qWait(80)
+        self.assertEqual(controls_host.status(), QmlTestHost.Status.Ready, controls_host.errors())
+        controls_root = controls_host.rootObject()
+        btn = _deep_find_item(controls_root, "startCableLoss")
         self.assertIsNotNone(btn)
         self.assertTrue(btn.property("visible"))
 
@@ -6697,7 +6716,7 @@ class S51ProductionRecoveryEntryWiringTests(unittest.TestCase):
         self.assertEqual(conn_spy.call_count, 0)
         vm_ws = wizard.workspace.resume_session_obj.view_model
         self.assertTrue(vm_ws.last_error and vm_ws.last_error.strip(), "QML 拒绝后必须保留非空 last_error")
-        lbl = _deep_find_item(host.rootObject(), "resumeConfirmationStatusLabel")
+        lbl = _deep_find_item(controls_root, "resumeConfirmationStatusLabel")
         self.assertIsNotNone(lbl)
         self.assertIn("wiring", str(lbl.property("text")), f"QML 标签必须显示阻止原因: {lbl.property('text')}")
 
@@ -6732,20 +6751,20 @@ class S51ProductionRecoveryEntryWiringTests(unittest.TestCase):
             return orig_s42_for_store(**kw)
 
         cb_names = (
-            "resumeConfirmInstrumentConnection",
-            "resumeConfirmWiring",
-            "resumeConfirmPower",
-            "resumeConfirmConfiguration",
-            "resumeConfirmCalibration",
-            "resumeConfirmCommunication",
-            "resumeConfirmProtectionCleared",
-            "resumeConfirmDeviceActualSafety",
-            "resumeConfirmDut",
-            "resumeConfirmOriginalDataApplicable",
-            "resumeConfirmPath2Wiring",
+            "resumeConfirm_instrument_connection_verified",
+            "resumeConfirm_wiring_confirmed",
+            "resumeConfirm_power_confirmed",
+            "resumeConfirm_configuration_confirmed",
+            "resumeConfirm_calibration_confirmed",
+            "resumeConfirm_communication_recovered",
+            "resumeConfirm_protection_cause_cleared",
+            "resumeConfirm_device_actual_safety_confirmed",
+            "resumeConfirm_dut_confirmed",
+            "resumeConfirm_original_data_applicable",
+            "resumeConfirm_path2_confirmed",
         )
         for nm in cb_names:
-            cb = _deep_find_item(host.rootObject(), nm)
+            cb = _deep_find_item(controls_root, nm)
             self.assertIsNotNone(cb, f"缺少复选框 {nm}")
             cb.click()
             self.assertTrue(bool(cb.property("checked")))
@@ -7287,27 +7306,33 @@ class S51ProductionRecoveryEntryWiringTests(unittest.TestCase):
             _QTestB6.qWait(80)
             self.assertEqual(host_b6.status(), _QmlTestHostB6.Status.Ready, host_b6.errors())
             root_b6 = host_b6.rootObject()
-            for nm in (
-                "unfinishedConfirmInstrumentConnection", "unfinishedConfirmWiring", "unfinishedConfirmPower",
-                "unfinishedConfirmConfiguration", "unfinishedConfirmCalibration", "unfinishedConfirmCommunication",
-                "unfinishedConfirmProtectionCleared", "unfinishedConfirmDeviceActualSafety", "unfinishedConfirmDut",
-                "unfinishedConfirmOriginalDataApplicable", "unfinishedConfirmPath2Wiring",
-            ):
-                cb = _deep_find_item(root_b6, nm)
-                self.assertIsNotNone(cb, nm)
-                cb.click()
+            session_b6 = wizard2.workspace.resume_session_obj
+            # B6 场景为损坏存档：加载阶段任务失败，投影为空，因此任何 scoped 写入都必须
+            # 失败关闭（旧无 token setter 同样拒绝），不得伪造可续测确认。
+            token_b6 = session_b6.confirmationScopeToken
+            for _obj_name, field in _QML_UNFINISHED_BOX_NAMES:
+                self.assertFalse(
+                    session_b6.setScopedConfirmation(token_b6, field, True),
+                    field,
+                )
+            self.assertFalse(any(session_b6.confirmationMap.values()))
+            self.assertFalse(session_b6.confirmationValue("wiring_confirmed"))
             btn_b6 = _deep_find_item(root_b6, "resumeRestoreConfigButton")
             self.assertIsNotNone(btn_b6)
             self.assertTrue(bool(btn_b6.property("enabled")), "恢复原配置按钮必须可点击以验证真实点击路径拒写")
             with patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("B6 不得连仪器")):
                 btn_b6.click()
+                _QTestB6.qWait(60)
+                self.assertEqual(wizard2.workspace.resume_session_obj.configAction, "restore_frozen")
+                self.assertEqual(tracking_b6.session_enters, 0, "准备阶段不取租约")
+                self.assertEqual(maps_b6, [], "准备按钮不得直接提交续测")
+                wizard2.workspace.cable_loss_page.controls.request("start")
                 _QTestB6.qWait(80)
             err_label_b6 = _deep_find_item(root_b6, "unfinishedResumeLastError")
             self.assertIsNotNone(err_label_b6)
             self.assertTrue(str(err_label_b6.property("text")).strip(), "QML 错误标签须显示 B6 拒写原因")
             self.assertEqual(tracking_b6.session_enters, 0, "B6 物理完整性拒写绝不进入会话租约")
-            self.assertTrue(vm_b6.last_error, "B6 拒绝必须在 VM 显示非空原因")
-            self.assertTrue(maps_b6 and maps_b6[-1]["handled"] is False, maps_b6)
+            self.assertIn("store_corrupt", vm_b6.last_error, vm_b6.last_error)
             self.assertEqual(inst_calls, [])
             self.assertEqual(_db_files_bytes(db_path), files_before, "B6 .db/-wal/-shm 字节必须 100% 不变")
             self.assertEqual(Path(layout_b6.manifest_path).read_bytes(), manifest_b6_before)
@@ -7797,32 +7822,20 @@ class S51SimulationContractBoundaryTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 _QML_MEASUREMENT_BOX_NAMES = (
-    ("resumeConfirmInstrumentConnection", "instrument_connection_verified"),
-    ("resumeConfirmWiring", "wiring_confirmed"),
-    ("resumeConfirmPower", "power_confirmed"),
-    ("resumeConfirmConfiguration", "configuration_confirmed"),
-    ("resumeConfirmCalibration", "calibration_confirmed"),
-    ("resumeConfirmCommunication", "communication_recovered"),
-    ("resumeConfirmProtectionCleared", "protection_cause_cleared"),
-    ("resumeConfirmDeviceActualSafety", "device_actual_safety_confirmed"),
-    ("resumeConfirmDut", "dut_confirmed"),
-    ("resumeConfirmOriginalDataApplicable", "original_data_applicable"),
-    ("resumeConfirmPath2Wiring", "path2_confirmed"),
+    ("resumeConfirm_instrument_connection_verified", "instrument_connection_verified"),
+    ("resumeConfirm_wiring_confirmed", "wiring_confirmed"),
+    ("resumeConfirm_power_confirmed", "power_confirmed"),
+    ("resumeConfirm_configuration_confirmed", "configuration_confirmed"),
+    ("resumeConfirm_calibration_confirmed", "calibration_confirmed"),
+    ("resumeConfirm_communication_recovered", "communication_recovered"),
+    ("resumeConfirm_protection_cause_cleared", "protection_cause_cleared"),
+    ("resumeConfirm_device_actual_safety_confirmed", "device_actual_safety_confirmed"),
+    ("resumeConfirm_dut_confirmed", "dut_confirmed"),
+    ("resumeConfirm_original_data_applicable", "original_data_applicable"),
+    ("resumeConfirm_path2_confirmed", "path2_confirmed"),
 )
 
-_QML_UNFINISHED_BOX_NAMES = (
-    ("unfinishedConfirmInstrumentConnection", "instrument_connection_verified"),
-    ("unfinishedConfirmWiring", "wiring_confirmed"),
-    ("unfinishedConfirmPower", "power_confirmed"),
-    ("unfinishedConfirmConfiguration", "configuration_confirmed"),
-    ("unfinishedConfirmCalibration", "calibration_confirmed"),
-    ("unfinishedConfirmCommunication", "communication_recovered"),
-    ("unfinishedConfirmProtectionCleared", "protection_cause_cleared"),
-    ("unfinishedConfirmDeviceActualSafety", "device_actual_safety_confirmed"),
-    ("unfinishedConfirmDut", "dut_confirmed"),
-    ("unfinishedConfirmOriginalDataApplicable", "original_data_applicable"),
-    ("unfinishedConfirmPath2Wiring", "path2_confirmed"),
-)
+_QML_UNFINISHED_BOX_NAMES = _QML_MEASUREMENT_BOX_NAMES
 
 
 def _official_production_env(testcase: unittest.TestCase, tag: str) -> tuple[Path, Any, Path, Any, str]:
@@ -10477,6 +10490,29 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
                 cb.click()
             self.assertTrue(bool(cb.property("checked")), f"{obj_name} 点击后必须为勾选状态")
 
+    def _load_controls_host(self, session_page: Any) -> Any:
+        from PySide6.QtTest import QTest
+        from presentation.qt.quick.theme import quick_theme
+        from tests.support.qml_test_host import QmlTestHost
+        from tests.support.qt_cleanup import destroy_widgets
+
+        session_page.workspace._stage = session_page.key
+        controls_host = QmlTestHost()
+        controls_host.resize(600, 2600)
+        controls_host.show()
+        controls_host.rootObject()
+        self.addCleanup(destroy_widgets, controls_host)
+        controls_host.load_component(
+            "MeasurementControls.qml",
+            {"theme": quick_theme(), "adapter": session_page.controls, "session": session_page},
+        )
+        QTest.qWait(90)
+        self.assertEqual(controls_host.status(), QmlTestHost.Status.Ready, controls_host.errors())
+        root = controls_host.rootObject()
+        btn = _deep_find_item(root, "startCableLoss")
+        self.assertIsNotNone(btn)
+        return controls_host, root, btn
+
     def test_results_qml_partial_and_full_checks_on_default_gate_sim_measuring_and_unauthorized(self):
         """默认生产门（未换 safety_gate、未给 VM 注入端口）真实 QML 点击：
         - MEASURING 部分确认 → 1 次门调用、矩阵拒绝原因保留在 VM 与 QML 标签、零 S4.1 写、零仪器；
@@ -10508,6 +10544,7 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
         self.assertTrue(session_page.load_resume_task(sid_m), ws_vm.last_error)
         host = self._load_results_host(session_page)
         root_item = host.rootObject()
+        controls_host, root_item, btn_continue = self._load_controls_host(session_page)
 
         gate_calls: list[Any] = []
         orig_explicit = type(services.safety_gate).explicit_continue
@@ -10521,9 +10558,8 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
         self.addCleanup(setattr, services.safety_gate, "ownership", services.ownership)
 
         db_path_m = Path(run_repo.layout(run_id_m).resume_store_path)
-        btn_continue = _deep_find_item(root_item, "resumeContinueFromBannerButton")
-        self.assertIsNotNone(btn_continue)
         self.assertTrue(bool(btn_continue.property("visible")))
+        self.assertIsNone(_deep_find_item(host.rootObject(), "resumeContinueFromBannerButton"))
 
         with patch.object(type(services.safety_gate), "explicit_continue", _spy_explicit), \
              patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("禁止 connect_instruments")) as conn_spy, \
@@ -10554,7 +10590,7 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
             self.assertIn("dut_unconfirmed", str(lbl.property("text")), f"QML 标签须显示真实阻止原因: {lbl.property('text')}")
             self.assertEqual(tracking_m.session_enters, 0)
 
-            # A3) 勾全 11 项再点「恢复原配置继续」→ 安全矩阵通过，但未获实机授权 → real_device_resume_not_authorized 保留在 UI，0 租约、库字节不变
+            # A3) 勾全 11 项并准备恢复原配置，再由主按钮一次提交 → 未授权拒绝，0 租约、库字节不变
             self._click_checkboxes(root_item, _QML_MEASUREMENT_BOX_NAMES, None)
             gate_calls.clear()
             files_before = _db_files_bytes(db_path_m)
@@ -10562,6 +10598,9 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
             btn_restore = _deep_find_item(root_item, "resumeRestoreFrozenButton")
             self.assertIsNotNone(btn_restore)
             btn_restore.click()
+            QTest.qWait(60)
+            self.assertEqual(gate_calls, [], "准备按钮不得直接调用续测安全门")
+            btn_continue.click()
             QTest.qWait(100)
             self.assertEqual(len(gate_calls), 1)
             self.assertTrue(gate_calls[-1].dut_confirmed and gate_calls[-1].original_data_applicable and gate_calls[-1].path2_confirmed)
@@ -10592,6 +10631,8 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
         self.assertTrue(page2.load_resume_task(sid_p), vm2.last_error)
         host2 = self._load_results_host(page2)
         root2 = host2.rootObject()
+        controls_host2, root2, btn_b_on = self._load_controls_host(page2)
+        btn_on = lambda _root: btn_b_on
 
         tracking_p = TrackingOwnership(services2.ownership)
         services2.safety_gate.ownership = tracking_p
@@ -10629,7 +10670,7 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
         with patch.object(type(services2.safety_gate), "explicit_continue", _spy_explicit2), \
              patch.object(services2, "_run_s41_under_lease", side_effect=_spy_s41), \
              patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("发布恢复禁止 connect_instruments")) as cspy_b:
-            _deep_find_item(root2, "resumeContinueFromBannerButton").click()
+            btn_on(root2).click()
             QTest.qWait(90)
         self.assertEqual(len(gate2_calls), 1)
         self.assertEqual(s41_stores, [])
@@ -10644,7 +10685,7 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
              patch.object(services2, "_run_s41_under_lease", side_effect=_spy_s41), \
              patch.object(services2, "_s42_service_for_store", side_effect=_spy_s42), \
              patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("发布恢复禁止 connect_instruments")) as cspy_b2:
-            _deep_find_item(root2, "resumeContinueFromBannerButton").click()
+            btn_on(root2).click()
             QTest.qWait(160)
         self.assertEqual(len(gate2_calls), 1, f"正向一次 QML 点击只进一次安全门: {vm2.last_error}")
         self.assertTrue(gate2_calls[0].dut_confirmed and gate2_calls[0].original_data_applicable)
@@ -10714,6 +10755,8 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
         self.assertTrue(bool(resume_obj.hasLoadedTask), resume_obj.lastError)
         host = self._load_unfinished_host(resume_obj)
         root_item = host.rootObject()
+        controls_host, root_item, btn_continue = self._load_controls_host(ws.cable_loss_page)
+        self.assertIsNone(_deep_find_item(host.rootObject(), "unfinishedContinueMeasurementButton"))
 
         # 所有 11 个复选框默认全未勾选
         for obj_name, field in _QML_UNFINISHED_BOX_NAMES:
@@ -10728,9 +10771,7 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
             gate_requests.append(request)
             return orig_explicit(self_g, request, *a, **k)
 
-        btn_continue = _deep_find_item(root_item, "unfinishedContinueMeasurementButton")
-        self.assertIsNotNone(btn_continue)
-        err_label = _deep_find_item(root_item, "unfinishedResumeLastError")
+        err_label = _deep_find_item(host.rootObject(), "unfinishedResumeLastError")
         self.assertIsNotNone(err_label)
 
         with patch.object(type(gate), "explicit_continue", _spy_explicit), \
@@ -10787,6 +10828,7 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
         resume_obj2.loadTask(sid2)
         host_b = self._load_unfinished_host(resume_obj2)
         root_b = host_b.rootObject()
+        controls_host_b, _controls_root_b, btn_b = self._load_controls_host(wizard2.workspace.cable_loss_page)
         captured_b: list[Any] = []
 
         from application.resume.safety_gate import ResumeSafetyGateError
@@ -10798,18 +10840,26 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
             )
 
         with patch.object(type(gate_b), "explicit_continue", _spy_capture_b):
-            # 未勾选就点「恢复原配置继续」→ 传入的确认仍全 False（不自动补 True）、config_action == restore_frozen
+            # 未勾选准备「恢复原配置」不调用安全门；主按钮提交时确认仍全 False、config_action == restore_frozen
             _deep_find_item(root_b, "resumeRestoreConfigButton").click()
+            QTest.qWait(60)
+            self.assertEqual(captured_b, [])
+            self.assertEqual(resume_obj2.configAction, "restore_frozen")
+            btn_b.click()
             QTest.qWait(60)
             self.assertEqual(len(captured_b), 1)
             self.assertEqual(captured_b[-1].config_action, "restore_frozen")
             self.assertFalse(captured_b[-1].wiring_confirmed and captured_b[-1].dut_confirmed, "QML 未勾选项不得被槽或 VM 填成 True")
             self.assertIn("captured", resume_obj2.lastError)
 
-            # 勾选后点「按新配置另建任务」→ config_action == new_task、勾选值如实传递
+            # 勾选后准备「按新配置另建任务」，由主按钮提交 → config_action == new_task、勾选值如实传递
             self._click_checkboxes(root_b, _QML_UNFINISHED_BOX_NAMES, None)
             captured_b.clear()
             _deep_find_item(root_b, "resumeNewConfigTaskButton").click()
+            QTest.qWait(60)
+            self.assertEqual(captured_b, [])
+            self.assertEqual(resume_obj2.configAction, "new_task")
+            btn_b.click()
             QTest.qWait(60)
             self.assertEqual(len(captured_b), 1)
             self.assertEqual(captured_b[-1].config_action, "new_task")
@@ -11451,6 +11501,32 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
         self.assertEqual(host.status(), QmlTestHost.Status.Ready, host.errors())
         return host, host.rootObject()
 
+    def _load_results_host_with_controls(self, session_page: Any):
+        results_host, results_root = self._load_results_host(session_page)
+        controls_host, controls_root, button = self._load_controls_host(session_page)
+        return results_host, results_root, controls_host, controls_root, button
+
+    def _load_controls_host(self, session_page: Any):
+        from presentation.qt.quick.theme import quick_theme
+        from tests.support.qml_test_host import QmlTestHost
+        from PySide6.QtTest import QTest
+        from tests.support.qt_cleanup import destroy_widgets
+
+        session_page.workspace._stage = session_page.key
+        host = QmlTestHost()
+        host.resize(600, 2600)
+        host.show()
+        host.rootObject()
+        self.addCleanup(destroy_widgets, host)
+        host.load_component(
+            "MeasurementControls.qml",
+            {"theme": quick_theme(), "adapter": session_page.controls, "session": session_page},
+        )
+        QTest.qWait(100)
+        self.assertEqual(host.status(), QmlTestHost.Status.Ready, host.errors())
+        root = host.rootObject()
+        return host, root, _deep_find_item(root, "startCableLoss")
+
     def _click_row_load(self, u_root: Any, resume_obj: Any, sid: str) -> None:
         from PySide6.QtTest import QTest
         lv = _deep_find_item(u_root, "unfinishedTaskList")
@@ -11590,19 +11666,18 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
         u_host, u_root = self._load_unfinished_host(resume_obj)
         self._click_row_load(u_root, resume_obj, sid_a)
         r_host, r_root = self._load_results_host(page)
+        c_host, c_root, btn_continue = self._load_controls_host(page)
         self.assertEqual((page.resumeDetail or {}).get("stageTaskId"), sid_a)
-        self._assert_boxes_unchecked(r_root, _QML_MEASUREMENT_BOX_NAMES, "初始加载 A")
-
-        btn_continue = _deep_find_item(r_root, "resumeContinueFromBannerButton")
+        self._assert_boxes_unchecked(c_root, _QML_MEASUREMENT_BOX_NAMES, "初始加载 A")
 
         with patch.object(type(gate), "explicit_continue", _spy_exp), \
              patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("禁止真实 connect_instruments")) as hw_spy:
             # 1) 只为 A 勾全 11 项（含路径 2 确认）
-            self._click_boxes(r_root, _QML_MEASUREMENT_BOX_NAMES, None)
+            self._click_boxes(c_root, _QML_MEASUREMENT_BOX_NAMES, None)
             # 2) 通过 QML 列表行「加载」按钮切到跨 run 任务 B（不为 B 勾任何确认）
             self._click_row_load(u_root, resume_obj, sid_b)
             self.assertEqual((page.resumeDetail or {}).get("stageTaskId"), sid_b)
-            self._assert_boxes_unchecked(r_root, _QML_MEASUREMENT_BOX_NAMES, "切换到 B 后未重新勾选")
+            self._assert_boxes_unchecked(c_root, _QML_MEASUREMENT_BOX_NAMES, "切换到 B 后未重新勾选")
 
             # 3) 未对 B 点任何复选框直接点横幅「继续测量」→ 门收到 B 全 False 确认，不跑路径 2，拒因保留在 QML 可见标签
             gate_reqs.clear()
@@ -11613,7 +11688,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             self.assertFalse(gate_reqs[-1].path2_confirmed)
             self.assertFalse(gate_reqs[-1].dut_confirmed)
             self.assertFalse(gate_reqs[-1].original_data_applicable)
-            status_lbl = _deep_find_item(r_root, "resumeConfirmationStatusLabel")
+            status_lbl = _deep_find_item(u_root, "unfinishedStatusMessage")
             self.assertIsNotNone(status_lbl)
             self.assertIn("safety_check_failed", str(status_lbl.property("text")), f"跨任务切换后拒绝原因必须在 QML 标签保留: {status_lbl.property('text')}")
             self.assertNotIn("已只读加载", vm.status_message, "拒绝原因不得被只读加载提示覆盖")
@@ -11630,7 +11705,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             resume_obj.refresh()
             QTest.qWait(60)
             self._click_row_load(u_root, resume_obj, sid_b)
-            self._click_boxes(r_root, _QML_MEASUREMENT_BOX_NAMES, None)
+            self._click_boxes(c_root, _QML_MEASUREMENT_BOX_NAMES, None)
             from presentation.qt.quick.resume_session import ResumeSession as _ResumeSession
             helper = _ResumeSession(view_model=vm)
             self.addCleanup(helper.deleteLater)
@@ -11642,19 +11717,19 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             btn_continue.click()
             QTest.qWait(100)
             self.assertEqual(gate_reqs, [], "横幅展示 B 而共享投影为跨阶段 C 时绝不进入安全门")
-            identity_msg = str(_deep_find_item(r_root, "resumeConfirmationStatusLabel").property("text"))
+            identity_msg = str(page.resumeLastError)
             self.assertTrue("展示 无" in identity_msg or "不一致" in identity_msg, identity_msg)
-            self._assert_boxes_unchecked(r_root, _QML_MEASUREMENT_BOX_NAMES, "跨阶段身份不一致拒绝后")
+            self._assert_boxes_unchecked(c_root, _QML_MEASUREMENT_BOX_NAMES, "跨阶段身份不一致拒绝后")
             self.assertEqual(vm.projection.stage_task_id, sid_cr, "共享投影不得被改写为 B")
             self.assertEqual(self._points_and_status(run_repo, sid_b), ({"path1": 1, "path2": 0}, "MEASURING"))
 
             # 恢复线损页对 B 的正向路径（重新经 QML 加载 B 并对 B 重新勾 11 项）
             self._click_row_load(u_root, resume_obj, sid_b)
             self.assertEqual((page.resumeDetail or {}).get("stageTaskId"), sid_b)
-            self._assert_boxes_unchecked(r_root, _QML_MEASUREMENT_BOX_NAMES, "身份不一致拒绝后重新加载 B")
+            self._assert_boxes_unchecked(c_root, _QML_MEASUREMENT_BOX_NAMES, "身份不一致拒绝后重新加载 B")
 
             # 4) 重勾前 10 项（路径 2 不勾）→ B 补齐路径 1 后停在等待路径 2，确认被本次尝试消费复位
-            self._click_boxes(r_root, _QML_MEASUREMENT_BOX_NAMES, 10)
+            self._click_boxes(c_root, _QML_MEASUREMENT_BOX_NAMES, 10)
             gate_reqs.clear()
             btn_continue.click()
             for _ in range(40):
@@ -11668,7 +11743,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             self.assertEqual(b_status, "MEASURING")
             self.assertTrue(gate_reqs and gate_reqs[-1].path2_confirmed is False)
             # 本次尝试已消费确认：进入下一次尝试时 11 项必须显式复位 False
-            self._assert_boxes_unchecked(r_root, _QML_MEASUREMENT_BOX_NAMES, "消费确认进入下一次尝试后")
+            self._assert_boxes_unchecked(c_root, _QML_MEASUREMENT_BOX_NAMES, "消费确认进入下一次尝试后")
 
             # 5) 下一次尝试不重勾直接点 → 立即矩阵拒绝，不继承上一次尝试的任何 True
             gate_reqs.clear()
@@ -11680,7 +11755,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             self.assertEqual(self._points_and_status(run_repo, sid_b)[0]["path2"], 0)
 
             # 6) 操作者显式重勾全 11 项（含路径 2）→ 正常仿真续测完成路径 2 并权威交付
-            self._click_boxes(r_root, _QML_MEASUREMENT_BOX_NAMES, None)
+            self._click_boxes(c_root, _QML_MEASUREMENT_BOX_NAMES, None)
             gate_reqs.clear()
             btn_continue.click()
             for _ in range(80):
@@ -11717,20 +11792,20 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
         QTest.qWait(60)
 
         u_host, u_root = self._load_unfinished_host(resume_obj)
+        c_host, c_root, btn_continue = self._load_controls_host(ws.cable_loss_page)
         names = _QML_UNFINISHED_BOX_NAMES
         btn_load_sel = _deep_find_item(u_root, "unfinishedLoadButton")
-        btn_continue = _deep_find_item(u_root, "unfinishedContinueMeasurementButton")
 
         self._click_row_load(u_root, resume_obj, sid_e)
-        self._assert_boxes_unchecked(u_root, names, "E 初始加载")
+        self._assert_boxes_unchecked(c_root, names, "E 初始加载")
 
         with patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("禁止 connect_instruments")) as cspy, \
              patch.object(type(services.safety_gate), "explicit_continue", wraps=services.safety_gate.explicit_continue) as gate_spy:
             # 1) 为 E 勾全 11 项 → 行「加载」按钮切到跨 run 的 PENDING_PUBLISH F
-            self._click_boxes(u_root, names, None)
+            self._click_boxes(c_root, names, None)
             self._click_row_load(u_root, resume_obj, sid_f)
             self.assertEqual(resume_obj.detail.get("stageTaskId"), sid_f)
-            self._assert_boxes_unchecked(u_root, names, "切换到 F 后未重新勾选")
+            self._assert_boxes_unchecked(c_root, names, "切换到 F 后未重新勾选")
             btn_continue.click()
             QTest.qWait(120)
             self.assertEqual(gate_spy.call_count, 1, "F 的全 False 确认应进门并拒绝")
@@ -11741,11 +11816,11 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             self.assertEqual(self._status_only(run_repo, sid_f), "PENDING_PUBLISH", "无确认的 F 不得被陈旧勾选交付")
 
             # 2) 选择≠加载：先为 F 重勾几项，再只选中 E（未加载）→ 11 项立即复位；点继续失败关闭提示先加载
-            self._click_boxes(u_root, names, 5)
+            self._click_boxes(c_root, names, 5)
             gate_spy.reset_mock()
             resume_obj.selectTask(sid_e)  # 行点击 MouseArea 调用的同一公开选择槽
             QTest.qWait(40)
-            self._assert_boxes_unchecked(u_root, names, "列表选择切到未加载的 E 后（选择≠加载）")
+            self._assert_boxes_unchecked(c_root, names, "列表选择切到未加载的 E 后（选择≠加载）")
             btn_continue.click()
             QTest.qWait(60)
             self.assertEqual(gate_spy.call_count, 0, "选择≠加载时绝不携带旧确认进入安全门")
@@ -11754,22 +11829,22 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
 
             # 3) 重载同一任务：加载 F → 全勾 11 项 → 真实点击「查看并加载所选」按钮重载同一 F → 11 项全 False
             self._click_row_load(u_root, resume_obj, sid_f)
-            self._click_boxes(u_root, names, None)
+            self._click_boxes(c_root, names, None)
             btn_load_sel.click()
             QTest.qWait(80)
             self.assertEqual(resume_obj.detail.get("stageTaskId"), sid_f)
-            self._assert_boxes_unchecked(u_root, names, "重载同一任务 F 后")
+            self._assert_boxes_unchecked(c_root, names, "重载同一任务 F 后")
 
             # 4) 清空加载：重新勾选后清空加载 → 11 项全部 False
-            self._click_boxes(u_root, names, 7)
+            self._click_boxes(c_root, names, 7)
             resume_obj.reset_loaded()
             QTest.qWait(60)
             self.assertFalse(bool(resume_obj.hasLoadedTask))
-            self._assert_boxes_unchecked(u_root, names, "清空加载后")
+            self._assert_boxes_unchecked(c_root, names, "清空加载后")
 
-            # 4b) 重载同任务后未重勾直接点「继续测量」：门收到该任务全 False、拒因保留在未完成面板标签
+            # 4b) 重载同任务后未重勾直接点「继续测量」：门收到该任务全 False、拒因保留在面板标签
             self._click_row_load(u_root, resume_obj, sid_f)
-            self._assert_boxes_unchecked(u_root, names, "清空后重新加载 F")
+            self._assert_boxes_unchecked(c_root, names, "清空后重新加载 F")
             gate_spy.reset_mock()
             btn_continue.click()
             QTest.qWait(100)
@@ -11783,12 +11858,13 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             self.assertIn("safety_check_failed", str(err_lbl.property("text")), f"重载后拒绝原因必须保留在面板标签: {err_lbl.property('text')}")
             self.assertEqual(self._status_only(run_repo, sid_f), "PENDING_PUBLISH")
 
-            # 5) 分类显示切换（收起未完成面板）→ 确认立即复位
+            # 5) 统一选择器重载同一任务清空确认
             self._click_row_load(u_root, resume_obj, sid_f)
-            self._click_boxes(u_root, names, None)
-            u_host.rootObject().setProperty("listSectionVisible", False)
+            self._click_boxes(c_root, names, None)
+            self.assertTrue(ws.openLoadSelector("cable_loss"))
+            ws.picker.selectUnfinished(sid_f)
             QTest.qWait(40)
-            self._assert_boxes_unchecked(u_root, names, "收起/切换未完成面板后")
+            self._assert_boxes_unchecked(c_root, names, "重新从统一入口加载同一任务后")
 
         self.assertEqual(cspy.call_count, 0)
 
@@ -11828,39 +11904,37 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
         u_host, u_root = self._load_unfinished_host(resume_obj)
         c_host, c_root = self._load_results_host(cable_page)
         d_host, d_root = self._load_results_host(driver_page)
+        cable_controls_host, cable_controls_root, cable_continue = self._load_controls_host(cable_page)
 
         with patch.object(type(sim_gate), "explicit_continue", _spy_exp), \
              patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("禁止真实 connect_instruments")) as hw_spy:
             # 方向 1：线损横幅加载 A 全勾 → 列表行按钮加载驱放 B
             self._click_row_load(u_root, resume_obj, sid_a)
             self.assertEqual((cable_page.resumeDetail or {}).get("stageTaskId"), sid_a)
-            self.assertTrue(bool(_deep_find_item(c_root, "resumeLoadedBanner").property("visible")))
-            self._click_boxes(c_root, _QML_MEASUREMENT_BOX_NAMES, None)
+            self.assertTrue(bool(_deep_find_item(cable_controls_root, "resumeLoadedBanner").property("visible")))
+            self._click_boxes(cable_controls_root, _QML_MEASUREMENT_BOX_NAMES, None)
             b_pts_before, b_st_before = self._point_total(run_repo, sid_b), self._status_only(run_repo, sid_b)
             a_pts_before, a_st_before = self._point_total(run_repo, sid_a), self._status_only(run_repo, sid_a)
 
             self._click_row_load(u_root, resume_obj, sid_b)
             # 线损旧横幅已清理且不可继续（真实点击每个旧继续按钮都不进门、不改任何任务）
             self.assertFalse(bool(cable_page.resumeLoaded), "跨阶段加载 B 后线损页旧加载标记必须清除")
-            self.assertFalse(bool(_deep_find_item(c_root, "resumeLoadedBanner").property("visible")), "陈旧横幅不可见")
+            self.assertFalse(bool(_deep_find_item(cable_controls_root, "resumeLoadedBanner").property("visible")), "陈旧横幅不可见")
             self.assertFalse((cable_page.resumeDetail or {}).get("stageTaskId"), "陈旧横幅 resumeDetail 已清空")
-            self._assert_boxes_unchecked(c_root, _QML_MEASUREMENT_BOX_NAMES, "线损陈旧横幅复选框已复位")
+            self._assert_boxes_unchecked(cable_controls_root, _QML_MEASUREMENT_BOX_NAMES, "线损陈旧横幅复选框已复位")
 
             gate_reqs.clear()
             for old_btn_name in (
-                "resumeContinueFromBannerButton",
                 "resumeRestoreFrozenButton",
                 "resumeNewConfigTaskFromBannerButton",
             ):
-                old_btn = _deep_find_item(c_root, old_btn_name)
+                old_btn = _deep_find_item(cable_controls_root, old_btn_name)
                 self.assertIsNotNone(old_btn, old_btn_name)
                 old_btn.click()
+            cable_continue.click()
             QTest.qWait(100)
-            self.assertEqual(gate_reqs, [], "线损陈旧横幅按钮绝不把任务 B 或任何请求送入安全门")
+            self.assertEqual(gate_reqs, [], "线损陈旧横幅/主按钮绝不把任务 B 或任何请求送入安全门")
             self.assertEqual(resume_obj.selectedStageTaskId, sid_b, "跨阶段加载后共享选中/投影仍是 B")
-            stale_label = str(_deep_find_item(c_root, "resumeConfirmationStatusLabel").property("text"))
-            self.assertIn("展示 无", stale_label, f"旧横幅点击拒绝后保留明确原因: {stale_label}")
-            self.assertTrue("不一致" in stale_label or "重新加载" in stale_label, stale_label)
             self.assertEqual(self._status_only(run_repo, sid_b), b_st_before)
             self.assertEqual(self._point_total(run_repo, sid_b), b_pts_before)
             self.assertEqual(self._status_only(run_repo, sid_a), a_st_before)
@@ -11870,16 +11944,17 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             self._click_row_load(u_root, resume_obj, sid_b)
             self.assertTrue(bool(driver_page.resumeLoaded))
             self.assertEqual((driver_page.resumeDetail or {}).get("stageTaskId"), sid_b)
-            self.assertTrue(bool(_deep_find_item(d_root, "resumeLoadedBanner").property("visible")))
-            self._click_boxes(d_root, _QML_MEASUREMENT_BOX_NAMES, None)
+            driver_controls_host, driver_controls_root, driver_continue = self._load_controls_host(driver_page)
+            self.assertTrue(bool(_deep_find_item(driver_controls_root, "resumeLoadedBanner").property("visible")))
+            self._click_boxes(driver_controls_root, _QML_MEASUREMENT_BOX_NAMES, None)
 
             self._click_row_load(u_root, resume_obj, sid_a)
             self.assertFalse(bool(driver_page.resumeLoaded), "加载线损 A 后驱放页旧加载标记必须清除")
-            self.assertFalse(bool(_deep_find_item(d_root, "resumeLoadedBanner").property("visible")))
-            self._assert_boxes_unchecked(d_root, _QML_MEASUREMENT_BOX_NAMES, "驱放陈旧横幅复选框已复位")
+            self.assertFalse(bool(_deep_find_item(driver_controls_root, "resumeLoadedBanner").property("visible")))
+            self._assert_boxes_unchecked(driver_controls_root, _QML_MEASUREMENT_BOX_NAMES, "驱放陈旧横幅复选框已复位")
 
             gate_reqs.clear()
-            _deep_find_item(d_root, "resumeContinueFromBannerButton").click()
+            driver_continue.click()
             QTest.qWait(100)
             self.assertEqual(gate_reqs, [], "驱放陈旧横幅按钮绝不把任务 A 送入安全门")
             self.assertEqual(self._status_only(run_repo, sid_a), a_st_before)
@@ -11897,16 +11972,17 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
         page = ws.cable_loss_page
         self.assertTrue(page.load_resume_task(sid_a))
         r_host, r_root = self._load_results_host(page)
+        controls_host, controls_root, controls_button = self._load_controls_host(page)
         u_host, u_root = self._load_unfinished_host(resume_obj)
 
-        self._click_boxes(r_root, _QML_MEASUREMENT_BOX_NAMES, None)
+        self._click_boxes(controls_root, _QML_MEASUREMENT_BOX_NAMES, None)
         # 通过 QML 行「加载」按钮重载同一任务 A
         self._click_row_load(u_root, resume_obj, sid_a)
         self.assertEqual((page.resumeDetail or {}).get("stageTaskId"), sid_a)
-        self._assert_boxes_unchecked(r_root, _QML_MEASUREMENT_BOX_NAMES, "横幅同任务经 QML 行按钮重载后")
+        self._assert_boxes_unchecked(controls_root, _QML_MEASUREMENT_BOX_NAMES, "横幅同任务经 QML 行按钮重载后")
 
         # 重勾 11 项 → 点横幅「重新开始」真实按钮 → 新 sid、11 项全 False、继续时门收新 sid 且全 False
-        self._click_boxes(r_root, _QML_MEASUREMENT_BOX_NAMES, None)
+        self._click_boxes(controls_root, _QML_MEASUREMENT_BOX_NAMES, None)
         gate_reqs: list[Any] = []
         orig_exp = type(ws.coordinator.resume_services.safety_gate).explicit_continue
 
@@ -11917,7 +11993,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
         gate_inst = ws.coordinator.resume_services.safety_gate
         with patch.object(type(gate_inst), "explicit_continue", _spy_exp), \
              patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("重开不得连仪器")) as cspy:
-            restart_btn = _deep_find_item(r_root, "resumeRestartFromBannerButton")
+            restart_btn = _deep_find_item(controls_root, "resumeRestartFromBannerButton")
             self.assertIsNotNone(restart_btn)
             restart_btn.click()
             QTest.qWait(120)
@@ -11926,10 +12002,10 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             vm_sid = page.resume_session_obj.view_model.projection.stage_task_id
             self.assertEqual(vm_sid, new_sid)
             self.assertNotEqual(vm_sid.split(":")[0], sid_a.split(":")[0], "重开应创建全新 run 容器")
-            self._assert_boxes_unchecked(r_root, _QML_MEASUREMENT_BOX_NAMES, "重新开始切换新任务后")
+            self._assert_boxes_unchecked(controls_root, _QML_MEASUREMENT_BOX_NAMES, "重新开始切换新任务后")
             self.assertEqual(gate_reqs, [], "重新开始是管理操作，不得自动进入安全门")
             # 对新任务未重新勾选直接点继续 → 门收到的目标是可见的新任务且确认全 False
-            _deep_find_item(r_root, "resumeContinueFromBannerButton").click()
+            controls_button.click()
             QTest.qWait(80)
             self.assertEqual(len(gate_reqs), 1)
             self.assertEqual(gate_reqs[0].stage_task_id, new_sid, "实际进门目标必须等于可见的新任务 ID")
@@ -11965,11 +12041,11 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
         self.assertFalse(bool(driver_page.resumeLoaded), "页面 1 旧横幅已被跨阶段加载清理")
 
         names = _QML_UNFINISHED_BOX_NAMES
-        btn_continue = _deep_find_item(u_root, "unfinishedContinueMeasurementButton")
+        line_controls_host, line_controls_root, btn_continue = self._load_controls_host(ws.cable_loss_page)
         orig_vm_load = vm.load_task
         with patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("禁止 connect_instruments")) as cspy, \
              patch.object(vm, "load_task", side_effect=lambda *a, **kw: orig_vm_load(*a, **kw)) as load_spy:
-            self._click_boxes(u_root, names, 8)
+            self._click_boxes(line_controls_root, names, 8)
             btn_continue.click()
             QTest.qWait(120)
             self.assertEqual(vm.projection.stage_task_id, sid_y)
@@ -11977,7 +12053,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             self.assertNotIn("已只读加载", vm.status_message)
 
             # 补勾剩余项交付 Y → 成功状态消息不被页面 1 的任何回调覆盖
-            self._click_boxes(u_root, names, None)
+            self._click_boxes(line_controls_root, names, None)
             load_spy.reset_mock()
             btn_continue.click()
             for _ in range(50):
@@ -12020,15 +12096,14 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
         with patch.object(type(services.safety_gate), "explicit_continue", _spy_g), \
              patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("禁止连仪器")) as cspy2, \
              patch.object(vm, "load_task", side_effect=lambda *a, **kw: orig_vm_load(*a, **kw)) as load_spy2:
-            self._click_boxes(u_root, names, 4)
+            self._click_boxes(line_controls_root, names, 4)
             btn_continue.click()
             QTest.qWait(120)
-            self.assertEqual(len(gate_reqs), 1)
-            self.assertEqual(gate_reqs[-1].stage_task_id, sid_y2, "门收到的任务必须等于未完成面板展示的目标 Y2")
-            self.assertFalse(gate_reqs[-1].wiring_confirmed and gate_reqs[-1].dut_confirmed)
+            self.assertEqual(gate_reqs, [], "页面 1 仍展示 X2 而共享投影为同阶段 Y2 时拒绝，不串用确认")
             self.assertEqual(vm.projection.stage_task_id, sid_y2, "共享投影不得被页面 1 覆盖回 X2")
-            self.assertIn("safety_check_failed", vm.status_message)
-            self.assertNotIn("已只读加载", vm.status_message)
+            self.assertEqual(driver_page.resume_stage_task_id, sid_x2, "页面 1 仍展示 X2")
+            self.assertEqual(resume_obj.loadedStageTaskId, sid_y2, "共享会话展示 Y2")
+            self.assertEqual(cspy2.call_count, 0)
             self.assertFalse(any(a and a[0] == sid_x2 for a in load_spy2.call_args_list), "不得为 X2 调 load_task 覆盖状态")
 
             # 直接注入一条不带 originKey 的、属于 X2 的伪造「成功」回调广播：因本页 dispatch_sid/shared 非 X2 或非同源，也绝不 load_task(X2)
@@ -12111,6 +12186,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
         sid_nt = _seed_official_interrupt_measuring(run_repo, paths, cpath, "20261229T106003Z_cbnt", stop_reads=2)
         self.assertTrue(cable_page.load_resume_task(sid_nt))
         r_host, r_root = self._load_results_host(cable_page)
+        nt_controls_host, nt_controls_root, nt_btn = self._load_controls_host(cable_page)
         # 直接走捕获型安全门（不经网络/硬件），模拟门内 new_task 分支返回新任务明细 DTO
         orig_restart = resume_obj.view_model.restart_task
         created_new: list[str] = []
@@ -12147,9 +12223,13 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
         resume_obj.continueFinished.connect(sub)
         self.addCleanup(resume_obj.continueFinished.disconnect, sub)
 
-        self._click_boxes(r_root, _QML_MEASUREMENT_BOX_NAMES, None)
+        self._click_boxes(nt_controls_root, _QML_MEASUREMENT_BOX_NAMES, None)
         with patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("new_task 仿真测试禁止连仪器")) as cspy:
-            _deep_find_item(r_root, "resumeNewConfigTaskFromBannerButton").click()
+            _deep_find_item(nt_controls_root, "resumeNewConfigTaskFromBannerButton").click()
+            QTest.qWait(60)
+            self.assertEqual(finish_maps, [], "准备按钮不得直接提交 new_task")
+            self.assertEqual(cable_page.resume_session_obj.configAction, "new_task")
+            nt_btn.click()
             QTest.qWait(120)
         self.assertTrue(created_new and finish_maps, "new_task 必须产生新任务并发出 continueFinished")
         ev = finish_maps[-1]
@@ -12158,7 +12238,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
         new_sid_now = (cable_page.resumeDetail or {}).get("stageTaskId")
         self.assertEqual(new_sid_now, created_new[-1], "发起回调应把本页横幅切到新任务 ID")
         self.assertEqual(cable_page.resume_stage_task_id, new_sid_now)
-        self._assert_boxes_unchecked(r_root, _QML_MEASUREMENT_BOX_NAMES, "切到新任务后确认不继承")
+        self._assert_boxes_unchecked(nt_controls_root, _QML_MEASUREMENT_BOX_NAMES, "切到新任务后确认不继承")
         self.assertEqual(cspy.call_count, 0)
 
     def test_stale_banner_and_recheck_preserves_unauthorized_gate_and_publish_path(self):
@@ -12175,7 +12255,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
         sid_m = _seed_official_interrupt_measuring(run_repo, paths, cpath, "20261229T107001Z_authm", stop_reads=2)
         self.assertTrue(page.load_resume_task(sid_m))
         host, r_root = self._load_results_host(page)
-        btn_continue = _deep_find_item(r_root, "resumeContinueFromBannerButton")
+        m_controls_host, m_controls_root, btn_continue = self._load_controls_host(page)
 
         gate_reqs: list[Any] = []
         orig_exp = type(services.safety_gate).explicit_continue
@@ -12193,7 +12273,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
         with patch.object(type(services.safety_gate), "explicit_continue", _spy_exp), \
              patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("实机未授权禁止连接")) as cspy, \
              patch("app.gui_runtime.create_measurement_port", side_effect=AssertionError("实机未授权禁止建端口")) as pspy:
-            self._click_boxes(r_root, _QML_MEASUREMENT_BOX_NAMES, None)
+            self._click_boxes(m_controls_root, _QML_MEASUREMENT_BOX_NAMES, None)
             files_before = _db_files_bytes(db_path)
             btn_continue.click()
             QTest.qWait(100)
@@ -12218,7 +12298,8 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
         self.assertTrue(page2.load_resume_task(sid_p) or (page2.resumeDetail or {}).get("stageTaskId") == sid_p, resume2.lastError)
         self.assertEqual((page2.resumeDetail or {}).get("stageTaskId"), sid_p)
         host2, r_root2 = self._load_results_host(page2)
-        self._assert_boxes_unchecked(r_root2, _QML_MEASUREMENT_BOX_NAMES, "发布任务初始加载")
+        p_controls_host, p_controls_root, p_continue = self._load_controls_host(page2)
+        self._assert_boxes_unchecked(p_controls_root, _QML_MEASUREMENT_BOX_NAMES, "发布任务初始加载")
 
         p_calls: list[Any] = []
 
@@ -12228,8 +12309,8 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
 
         with patch.object(type(services2.safety_gate), "explicit_continue", _spy_p), \
              patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("发布恢复禁止连仪器")) as cspy2:
-            self._click_boxes(r_root2, _QML_MEASUREMENT_BOX_NAMES, None)
-            _deep_find_item(r_root2, "resumeContinueFromBannerButton").click()
+            self._click_boxes(p_controls_root, _QML_MEASUREMENT_BOX_NAMES, None)
+            p_continue.click()
             for _ in range(50):
                 QTest.qWait(60)
                 if self._status_only(run_repo2, sid_p) == "DELIVERED":

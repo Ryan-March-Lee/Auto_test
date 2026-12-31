@@ -2111,8 +2111,11 @@ class IndependentWizardTests(unittest.TestCase):
         self.click("acceptWiring")
         return self.finish_measurement(controller)
 
-    def pick_measurement_file(self, path=None):
+    def pick_measurement_file(self, path=None, *, option=None):
         workspace = self.wizard.workspace
+        if option is not None:
+            self.assertTrue(workspace.picker.selectorOpen, "统一加载选择器应已打开")
+            workspace.picker.selectOption(option)
         self.assertIsNotNone(workspace._pending_result)
         if path is None:
             workspace.picker.cancel()
@@ -2239,12 +2242,12 @@ class IndependentWizardTests(unittest.TestCase):
             self.click("rejectWiring")
             with patch.object(workspace.picker, "open"):
                 driver.controls.request("load")
-                self.pick_measurement_file()
+                self.pick_measurement_file(option="driver_cable_loss")
                 self.assertIs(driver.cable_loss_selection, selected)
                 corrupt = Path(selected.path).with_name("corrupt.json")
                 corrupt.write_text("{", encoding="utf-8")
                 driver.controls.request("load")
-                self.pick_measurement_file(corrupt)
+                self.pick_measurement_file(corrupt, option="driver_cable_loss")
                 self.assertIs(driver.cable_loss_selection, selected)
                 self.assertIn("失败", workspace.status.text)
                 workspace.navigate("amplifier")
@@ -2594,10 +2597,15 @@ class IndependentWizardTests(unittest.TestCase):
         self.assertFalse(workspace.wiring.dialogOpen)
         with patch.object(workspace.picker, "open") as picker:
             self.click("loadCableLoss")
+            self.assertTrue(workspace.picker.selectorOpen)
+            option_keys = [row["key"] for row in workspace.picker.selectorOptions]
+            self.assertIn("amplifier", option_keys)
+            self.assertIn("amplifier_cable_loss", option_keys)
+            self.assertNotIn("amplifier_driver_mapping", option_keys)
+            self.assertFalse(workspace.calibrationOpen)
+            self.pick_measurement_file(option="amplifier_cable_loss")
             picker.assert_called_once()
             self.assertIn("线损", picker.call_args.args[0])
-            self.assertFalse(workspace.calibrationOpen)
-            self.pick_measurement_file()
         amplifier = workspace.amplifier_page
         amplifier.show_loaded_cable_loss(path="cable.json", filename="cable.json",
                                          created_at="2026-11-28", sha256="a" * 64, size_bytes=10)
@@ -2754,11 +2762,11 @@ class IndependentWizardTests(unittest.TestCase):
             session = self.wizard.workspace.session
             with patch.object(self.wizard.workspace.picker, "open"):
                 self.click("loadCableLoss")
-                self.pick_measurement_file(result.result_reference["archive_path"])
+                self.pick_measurement_file(result.result_reference["archive_path"], option="cable_loss")
                 projected = session.result
                 self.assertIn(Path(result.result_reference["archive_path"]).name, projected["source"])
                 self.click("loadCableLoss")
-                self.pick_measurement_file()
+                self.pick_measurement_file(option="cable_loss")
                 self.assertEqual(session.result, projected)
             manifest = run.run_repository.load_manifest(run.run_id)
             self.assertIs(manifest.stages["cable_loss"].status, StageStatus.COMPLETED)

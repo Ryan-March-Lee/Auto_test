@@ -77,7 +77,6 @@ from presentation.qt.calibration_selection import (
     CalibrationSelection,
 )
 from presentation.qt.load_target_model import (
-    LOAD_CATEGORY_CALIBRATION,
     UNFINISHED_LOAD_KEY,
 )
 from presentation.qt.stage_result_loading import load_selected_result
@@ -772,7 +771,8 @@ class OldPartialResultsReadOnlyCompatibilityTests(_TreeFixture):
                     size_bytes=len(partial_bytes_before[STAGE_CABLE_LOSS]),
                 )
         targets = selection.load_targets(requires_driver_mapping=True)
-        self.assertTrue(all(t.category == LOAD_CATEGORY_CALIBRATION for t in targets))
+        self.assertEqual([t.key for t in targets], ["cable_loss", "driver_mapping"])
+        self.assertTrue(all(not hasattr(t, "category") for t in targets))
         snapshot = selection.launch_inputs(requires_driver_mapping=True)
         self.assertIsNone(snapshot.cable_loss_path)
         self.assertIsNone(snapshot.driver_mapping_path)

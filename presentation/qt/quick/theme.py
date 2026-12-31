@@ -26,6 +26,8 @@
 
 from __future__ import annotations
 
+from PySide6.QtGui import QFont
+
 from .. import action_button_style
 from ..card_deal_scene import (
     DEAL_ARC_LIFT,
@@ -93,6 +95,7 @@ from ..theme import (
     PAGE_CONTENT_MAX_WIDTH,
     SOFT_CARD_RADIUS,
     TOKENS,
+    base_font,
 )
 from ..welcome_paint import (
     ARROW_GLYPH_HEIGHT,
@@ -116,7 +119,7 @@ from ..welcome_paint import (
     TITLE_POINT_SIZE,
 )
 
-__all__ = ["quick_theme", "point_size", "DERIVED_KEY_SUFFIXES"]
+__all__ = ["quick_theme", "point_size", "ui_base_font", "ui_font", "DERIVED_KEY_SUFFIXES"]
 
 # ---- 与 Widgets 侧逐项同源的版面常量 ---------------------------------
 #: 仪器排布页的设计画布：与 ``rack_paint._DESIGN_WIDTH`` / ``_DESIGN_HEIGHT`` 同值。
@@ -196,6 +199,15 @@ CARD_STATUS_LINE_HEIGHT = 11
 #: ``tests/ui/test_quick_theme.py`` 在应用就绪后与 Widgets 比对。
 PAGE_TITLE_LINE_HEIGHT = 47
 
+# ---- 独立 QML 窗口的界面字号 ---------------------------------------------
+#: 界面基准字号相对样式表字号（:data:`TOKENS` 的 ``font_*``）统一放大的档位。
+#:
+#: Widgets 入口已退役，样式表只作为配色与度量的参照保留；独立 QML 窗口是现场唯一
+#: 使用的界面，在 1080p 及以上全屏使用时 8.5pt 的说明文字、9.5pt 的正文与按钮
+#: 都偏小。这里用一个统一的档位把整套界面文字放大一档，层级关系不变，只提高
+#: 可读性；卡片行高等与样式表同源的度量仍按 ``TOKENS`` 计算，不受影响。
+UI_FONT_BOOST = 1.5
+
 #: 卡片形的变与卡片墙共用的时轴：排布页入场 700ms、电源卡片形变 520ms。
 MOTION_CARD_INTRO_MS = RACK_TRANSITION_MS
 MOTION_MORPH_MS = 520
@@ -204,6 +216,7 @@ MOTION_MORPH_MS = 520
 DERIVED_KEY_SUFFIXES = (
     "fontPageTitle", "fontTitle", "fontSection", "fontBody", "fontBase", "fontSmall",
     "fontField", "fontCardName", "fontCode", "fontCardAddress",
+    "fontUiTitle", "fontUiSection", "fontUiBody", "fontUiBase", "fontUiSmall",
     "radiusCard", "radiusSoft", "radiusControl",
     "motionRevealMs", "motionDataMs", "motionStageMs", "motionCompleteMs",
     "motionBreathMs", "motionSlidePx", "motionCardIntroMs", "motionMorphMs",
@@ -268,6 +281,41 @@ def point_size(token: str) -> float:
     return float(raw[: -len("pt")])
 
 
+#: 界面基准字号（正文 / 按钮）：样式表 ``font_base`` 加上一档 ``UI_FONT_BOOST``。
+UI_BASE_POINT_SIZE = point_size("font_base") + UI_FONT_BOOST
+#: 界面正文 / 小字 / 小标题：样式表同名令牌加上同一档，整套界面文字一起放大。
+#: 配置向导与测量工作台因此共用一档字号，不会一个界面大、一个界面小。
+UI_BODY_POINT_SIZE = point_size("font_body") + UI_FONT_BOOST
+UI_SMALL_POINT_SIZE = point_size("font_small") + UI_FONT_BOOST
+UI_SECTION_POINT_SIZE = point_size("font_section") + UI_FONT_BOOST
+
+
+def ui_font(point_size_value: float, *, demibold: bool = False, mono: bool = False) -> QFont:
+    """按界面字号构造一份字体（QML ``font:`` 属性用）。
+
+    ``point_size_value`` 一般取 :func:`quick_theme` 里的 ``fontUi*`` 键，因此阶段条、
+    卡片标题与按钮不会各自写第三套数字；默认字体族与 :func:`ui_base_font` 一致。
+    """
+    font = ui_base_font()
+    font.setPointSizeF(float(point_size_value))
+    if mono:
+        font.setFamily(str(TOKENS["font_mono"]))
+    if demibold:
+        font.setWeight(QFont.Weight.DemiBold)
+    return font
+
+
+def ui_base_font() -> QFont:
+    """独立 QML 窗口的应用默认字体：中文字体回退链 + 放大一档的基准字号。
+
+    QML 里没写 ``font.family`` 的文字沿用这份字体，因此工作台的标题、提示与自绘
+    文字默认就比样式表字号大一档，不需要每个组件各自声明。
+    """
+    font = base_font()
+    font.setPointSizeF(UI_BASE_POINT_SIZE)
+    return font
+
+
 def quick_theme() -> dict:
     """返回 QML 组件使用的完整主题字典（颜色令牌 + 数值化的字号 / 圆角 / 尺寸 / 动效）。"""
     return {
@@ -275,14 +323,22 @@ def quick_theme() -> dict:
         "contentWidth": PAGE_CONTENT_MAX_WIDTH,
         "fontPageTitle": point_size("font_page_title"),
         "fontTitle": point_size("font_title"),
-        "fontSection": point_size("font_section"),
-        "fontBody": point_size("font_body"),
-        "fontBase": point_size("font_base"),
-        "fontSmall": point_size("font_small"),
+        #: 正文 / 小字 / 小标题：独立 QML 窗口统一放大一档（见 ``UI_FONT_BOOST``），
+        #: 配置向导与测量工作台因此读同一组更大的数值。
+        "fontSection": UI_SECTION_POINT_SIZE,
+        "fontBody": UI_BODY_POINT_SIZE,
+        "fontBase": UI_BASE_POINT_SIZE,
+        "fontSmall": UI_SMALL_POINT_SIZE,
         "fontField": point_size("font_field"),
         "fontCardName": point_size("font_card_name"),
         "fontCode": point_size("font_code"),
         "fontCardAddress": point_size("font_card_address"),
+        #: ``fontUi*`` 是同一组界面字号的工作台别名（保留更明确的语义名字）。
+        "fontUiTitle": point_size("font_title") + UI_FONT_BOOST,
+        "fontUiSection": UI_SECTION_POINT_SIZE,
+        "fontUiBody": UI_BODY_POINT_SIZE,
+        "fontUiBase": UI_BASE_POINT_SIZE,
+        "fontUiSmall": UI_SMALL_POINT_SIZE,
         "radiusCard": float(CARD_RADIUS),
         "radiusSoft": float(SOFT_CARD_RADIUS),
         "radiusControl": float(str(TOKENS["radius_control"]).removesuffix("px")),

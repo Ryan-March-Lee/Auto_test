@@ -16,10 +16,10 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
         text: root.adapter.text
         padding: 3
-        leftPadding: 11
-        rightPadding: 11
+        leftPadding: 13
+        rightPadding: 13
         color: root.adapter.textColor
-        font.pointSize: 9
+        font.pointSize: 10
         font.weight: Font.DemiBold
         background: Rectangle {
             objectName: "workspaceModeBadgeBackground"

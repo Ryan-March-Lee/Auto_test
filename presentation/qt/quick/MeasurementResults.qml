@@ -3,10 +3,11 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
-// 测量结果：来源、可浏览频点的曲线与底部读数摘要。
+// 测量结果：来源与频点信息、可浏览频点的曲线、底部读数芯片与摘要。
 //
-// 深色读数条、线损统计带，以及「查看明细」开关与其展开的表格 / 统计芯片行 /
-// 频点胶片条均已移除；续测安全确认横幅仍按需展开。
+// 顶部一行是结果来源与频点芯片；中部曲线面占满剩余高度；底部把会话给出的
+// ``result.metrics``（每根线缆 / 每个指标的最新值）排成一排读数芯片，并保留
+// 结果摘要。续测安全确认横幅仍按需展开。
 ColumnLayout {
     id: root
     required property var session
@@ -15,22 +16,62 @@ ColumnLayout {
     readonly property var result: session.result
     readonly property bool cableLoss: session.key === "cable_loss"
     readonly property bool resumeLoaded: session.resumeLoaded === true
-    spacing: 10
+    readonly property var metrics: session.result.metrics ? session.result.metrics : []
+    readonly property int frequencyCount: session.result.frequencies ? session.result.frequencies.length : 0
+    readonly property real currentFrequency: session.result.current ? session.result.current : 0
+    spacing: 12
 
-    Label {
-        objectName: "measurementResultSource"
+    RowLayout {
         Layout.fillWidth: true
         Layout.fillHeight: false
-        text: root.result.source
-        textFormat: Text.PlainText
-        visible: root.cableLoss && text.length > 0
-        elide: Text.ElideMiddle
-        leftPadding: 2
-        rightPadding: 2
-        topPadding: 6
-        bottomPadding: 6
-        color: root.theme.text_muted
-        font.pointSize: root.theme.fontSmall
+        spacing: 8
+
+        Label {
+            objectName: "measurementResultSource"
+            Layout.fillWidth: true
+            text: root.result.source
+            textFormat: Text.PlainText
+            visible: text.length > 0
+            elide: Text.ElideMiddle
+            color: root.theme.text_muted
+            font.pointSize: root.theme.fontUiSmall
+            Layout.alignment: Qt.AlignVCenter
+        }
+        Label {
+            objectName: "measurementFrequencyCount"
+            visible: root.frequencyCount > 0
+            text: qsTr("%1 频点").arg(root.frequencyCount)
+            color: root.theme.primary_pressed
+            font.pointSize: root.theme.fontUiSmall
+            font.weight: Font.DemiBold
+            Layout.alignment: Qt.AlignVCenter
+            padding: 4
+            leftPadding: 13
+            rightPadding: 13
+            background: Rectangle {
+                radius: root.theme.radiusControl
+                color: root.theme.primary_soft
+                border.width: 1
+                border.color: root.theme.primary_soft_border
+            }
+        }
+        Label {
+            objectName: "measurementCurrentFrequency"
+            visible: root.currentFrequency > 0
+            text: qsTr("当前 %1 GHz").arg(root.currentFrequency.toFixed(2))
+            color: root.theme.text_secondary
+            font.pointSize: root.theme.fontUiSmall
+            Layout.alignment: Qt.AlignVCenter
+            padding: 4
+            leftPadding: 13
+            rightPadding: 13
+            background: Rectangle {
+                radius: root.theme.radiusControl
+                color: root.theme.surface_sunken
+                border.width: 1
+                border.color: root.theme.border
+            }
+        }
     }
 
     // ---- 已加载未完成阶段任务的续测位置与操作摘要 ----------------------------
@@ -136,7 +177,7 @@ ColumnLayout {
                 Layout.fillWidth: true
                 text: (resumeBannerColumn.detail.progressText || "") + "  " + (resumeBannerColumn.detail.deliveryLabel || "")
                 color: root.theme.text
-                font.pointSize: root.theme.fontBody
+                font.pointSize: root.theme.fontUiBody
                 font.weight: Font.DemiBold
                 wrapMode: Text.Wrap
             }
@@ -145,7 +186,7 @@ ColumnLayout {
                 Layout.fillWidth: true
                 text: resumeBannerColumn.detail.savedPositionText || ""
                 color: root.theme.text_secondary
-                font.pointSize: root.theme.fontSmall
+                font.pointSize: root.theme.fontUiSmall
                 wrapMode: Text.Wrap
             }
             Label {
@@ -153,7 +194,7 @@ ColumnLayout {
                 Layout.fillWidth: true
                 text: resumeBannerColumn.detail.nextPositionText || ""
                 color: root.theme.primary
-                font.pointSize: root.theme.fontSmall
+                font.pointSize: root.theme.fontUiSmall
                 wrapMode: Text.Wrap
             }
             Label {
@@ -161,7 +202,7 @@ ColumnLayout {
                 Layout.fillWidth: true
                 text: resumeBannerColumn.detail.interruptionText || ""
                 color: root.theme.text_secondary
-                font.pointSize: root.theme.fontSmall
+                font.pointSize: root.theme.fontUiSmall
                 wrapMode: Text.Wrap
             }
             Label {
@@ -169,7 +210,7 @@ ColumnLayout {
                 Layout.fillWidth: true
                 text: (resumeBannerColumn.detail.pathAndFrequencyText || "") + "；" + (resumeBannerColumn.detail.powerPointText || "")
                 color: root.theme.text_muted
-                font.pointSize: root.theme.fontSmall
+                font.pointSize: root.theme.fontUiSmall
                 wrapMode: Text.Wrap
             }
             Flow {
@@ -208,7 +249,7 @@ ColumnLayout {
                 Layout.fillWidth: true
                 text: qsTr("续测安全确认（未勾全将被安全门拒绝并保留存档）：")
                 color: root.theme.text_secondary
-                font.pointSize: root.theme.fontSmall
+                font.pointSize: root.theme.fontUiSmall
                 wrapMode: Text.Wrap
             }
             GridLayout {
@@ -223,7 +264,7 @@ ColumnLayout {
                     property string confirmationField: "instrument_connection_verified"
                     text: qsTr("仪器连接已核实")
                     checked: false
-                    font.pointSize: root.theme.fontSmall
+                    font.pointSize: root.theme.fontUiSmall
                     Layout.fillWidth: true
                 }
                 CheckBox {
@@ -232,7 +273,7 @@ ColumnLayout {
                     property string confirmationField: "wiring_confirmed"
                     text: qsTr("现场接线已确认")
                     checked: false
-                    font.pointSize: root.theme.fontSmall
+                    font.pointSize: root.theme.fontUiSmall
                     Layout.fillWidth: true
                 }
                 CheckBox {
@@ -241,7 +282,7 @@ ColumnLayout {
                     property string confirmationField: "power_confirmed"
                     text: qsTr("供电状态已确认")
                     checked: false
-                    font.pointSize: root.theme.fontSmall
+                    font.pointSize: root.theme.fontUiSmall
                     Layout.fillWidth: true
                 }
                 CheckBox {
@@ -250,7 +291,7 @@ ColumnLayout {
                     property string confirmationField: "configuration_confirmed"
                     text: qsTr("冻结配置已核对")
                     checked: false
-                    font.pointSize: root.theme.fontSmall
+                    font.pointSize: root.theme.fontUiSmall
                     Layout.fillWidth: true
                 }
                 CheckBox {
@@ -259,7 +300,7 @@ ColumnLayout {
                     property string confirmationField: "calibration_confirmed"
                     text: qsTr("校准数据已核对")
                     checked: false
-                    font.pointSize: root.theme.fontSmall
+                    font.pointSize: root.theme.fontUiSmall
                     Layout.fillWidth: true
                 }
                 CheckBox {
@@ -268,7 +309,7 @@ ColumnLayout {
                     property string confirmationField: "communication_recovered"
                     text: qsTr("仪器通信已恢复")
                     checked: false
-                    font.pointSize: root.theme.fontSmall
+                    font.pointSize: root.theme.fontUiSmall
                     Layout.fillWidth: true
                 }
                 CheckBox {
@@ -277,7 +318,7 @@ ColumnLayout {
                     property string confirmationField: "protection_cause_cleared"
                     text: qsTr("保护原因已排除")
                     checked: false
-                    font.pointSize: root.theme.fontSmall
+                    font.pointSize: root.theme.fontUiSmall
                     Layout.fillWidth: true
                 }
                 CheckBox {
@@ -286,7 +327,7 @@ ColumnLayout {
                     property string confirmationField: "device_actual_safety_confirmed"
                     text: qsTr("设备实际安全状态确认")
                     checked: false
-                    font.pointSize: root.theme.fontSmall
+                    font.pointSize: root.theme.fontUiSmall
                     Layout.fillWidth: true
                 }
                 CheckBox {
@@ -295,7 +336,7 @@ ColumnLayout {
                     property string confirmationField: "dut_confirmed"
                     text: qsTr("被测件状态已确认")
                     checked: false
-                    font.pointSize: root.theme.fontSmall
+                    font.pointSize: root.theme.fontUiSmall
                     Layout.fillWidth: true
                 }
                 CheckBox {
@@ -304,7 +345,7 @@ ColumnLayout {
                     property string confirmationField: "original_data_applicable"
                     text: qsTr("原测数据仍适用")
                     checked: false
-                    font.pointSize: root.theme.fontSmall
+                    font.pointSize: root.theme.fontUiSmall
                     Layout.fillWidth: true
                 }
                 CheckBox {
@@ -313,7 +354,7 @@ ColumnLayout {
                     property string confirmationField: "path2_confirmed"
                     text: qsTr("路径 2 接线已确认")
                     checked: false
-                    font.pointSize: root.theme.fontSmall
+                    font.pointSize: root.theme.fontUiSmall
                     Layout.fillWidth: true
                 }
             }
@@ -323,7 +364,7 @@ ColumnLayout {
                 visible: text.length > 0
                 text: root.session.resumeStatusMessage || ""
                 color: root.session.resumeLastError.length > 0 ? root.theme.danger : root.theme.text_secondary
-                font.pointSize: root.theme.fontSmall
+                font.pointSize: root.theme.fontUiSmall
                 wrapMode: Text.Wrap
             }
         }
@@ -334,12 +375,56 @@ ColumnLayout {
         Layout.fillWidth: true
         Layout.fillHeight: true
         Layout.preferredHeight: 1
+        //: 曲线面必须有下限：读数芯片与摘要够高时，列布局不能把曲线压到 0 高。
+        Layout.minimumHeight: 120
         frequencyNavigation: !root.cableLoss
         zoomControls: false
         traceInteraction: !root.cableLoss
         plot: root.session.plot
         adapter: root.session.plot.adapter
         theme: root.theme
+    }
+
+    //: 读数芯片带：每根线缆 / 每个指标一枚，标签小字、数值大字。
+    Flow {
+        objectName: "measurementMetricStrip"
+        Layout.fillWidth: true
+        Layout.fillHeight: false
+        Layout.maximumHeight: 104
+        visible: root.metrics.length > 0
+        spacing: 8
+        Repeater {
+            model: root.metrics
+            delegate: Rectangle {
+                id: chip
+                required property var modelData
+                required property int index
+                objectName: "measurementMetric" + index
+                implicitWidth: chipColumn.implicitWidth + 24
+                implicitHeight: chipColumn.implicitHeight + 14
+                radius: root.theme.radiusControl
+                color: root.theme.surface_sunken
+                border.width: 1
+                border.color: root.theme.border
+                ColumnLayout {
+                    id: chipColumn
+                    anchors.centerIn: parent
+                    spacing: 0
+                    Label {
+                        text: chip.modelData.label || ""
+                        color: root.theme.text_muted
+                        font.pointSize: root.theme.fontUiSmall
+                    }
+                    Label {
+                        text: (chip.modelData.value || "—")
+                            + (chip.modelData.unit ? " " + chip.modelData.unit : "")
+                        color: root.theme.text
+                        font.pointSize: root.theme.fontUiBody
+                        font.weight: Font.DemiBold
+                    }
+                }
+            }
+        }
     }
 
     Label {
@@ -350,11 +435,11 @@ ColumnLayout {
         visible: (root.cableLoss || root.resumeLoaded) && text.length > 0
         wrapMode: Text.Wrap
         color: root.theme.text_secondary
-        font.pointSize: root.theme.fontSmall
-        leftPadding: 10
-        rightPadding: 10
-        topPadding: 7
-        bottomPadding: 7
+        font.pointSize: root.theme.fontUiSmall
+        leftPadding: 12
+        rightPadding: 12
+        topPadding: 8
+        bottomPadding: 8
         background: Rectangle {
             color: root.theme.surface_sunken
             border.width: 1

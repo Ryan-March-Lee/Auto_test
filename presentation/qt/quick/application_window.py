@@ -7,8 +7,8 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
 
-from ..theme import base_font
 from ..window_geometry import fit_window_to_screen
+from .theme import ui_base_font
 
 CONFIGURATION_WINDOW = Path(__file__).resolve().with_name("ConfigurationWindow.qml")
 
@@ -56,17 +56,17 @@ class ApplicationWindowEngine(QQmlApplicationEngine):
 
 
 def apply_base_font() -> None:
-    """把 Widgets 的 ``base_font()`` 装到当前应用，QML 的默认文字度量才会与之一致。
+    """把独立 QML 窗口的默认字体装到当前应用。
 
     QML 里没写 ``font.family`` 的文字沿用应用默认字体。不装这份字体时 Qt 只回落到
-    ``Sans Serif``（9pt），中文字形的上下伸与行距都和 ``Microsoft YaHei UI`` 不同：
-    28pt 标题会从 Widgets 的 47px 变成 49px，整页内容因此向下错开 2px。字体族与磅值
-    都取自同一份常量，两个入口的默认文字因此同源。
+    ``Sans Serif``（9pt），中文字形的上下伸与行距都与 ``Microsoft YaHei UI`` 不同。
+    字体族与磅值都取自同一份常量（:func:`presentation.qt.quick.theme.ui_base_font`），
+    并且比样式表字号大一档，工作台的默认文字因此统一、可读。
     """
     app = QGuiApplication.instance()
     if app is None:
         return
-    font = base_font()
+    font = ui_base_font()
     current = app.font()
     if list(current.families()) == list(font.families()) and current.pointSizeF() == font.pointSizeF():
         return

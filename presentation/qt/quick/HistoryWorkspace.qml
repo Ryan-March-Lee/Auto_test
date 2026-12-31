@@ -4,130 +4,57 @@ import QtQuick.Controls.Basic
 import QtQuick.Dialogs
 import QtQuick.Layouts
 
-// 历史结果页：QML 工作台中的只读历史浏览页。
+// 数据可视化的右侧结果面：频点带 + 曲线面，以及结果选择与另存对话框。
 //
-// 左栏固定 288 放结果浏览的三个动作与频点浏览；动作与频点浏览由 HistoryActions.qml
-// 及适配器提供。右侧是“可视化结果”测量面：已加载频点带与 PlotFrame 曲线面。
-// 两块面都与其他测量页共用 MeasurementSurface（白底、细边、14px 圆角、底部承托边）。
+// 结果浏览的三个动作与频点浏览在左侧栏的“结果浏览”卡片里（HistoryActions），
+// 本组件只负责曲线区与它自己的弹层：选择测试结果的对话框与“另存为”对话框。
 Item {
     id: root
     objectName: "historyWorkspace"
     required property var history
     required property var theme
     property FileDialog saveDialog: null
-    //: 固定左栏宽度，供结果浏览动作与频点控件对齐。
-    readonly property int leftPanelWidth: 288
     readonly property bool loaded: root.history.loadedName.length > 0
 
-    RowLayout {
+    ColumnLayout {
         anchors.fill: parent
-        spacing: 12
-        ColumnLayout {
-            objectName: "historyLeftPanel"
-            Layout.minimumWidth: root.leftPanelWidth
-            Layout.preferredWidth: root.leftPanelWidth
-            Layout.maximumWidth: root.leftPanelWidth
-            Layout.fillHeight: true
-            Layout.alignment: Qt.AlignTop
-            spacing: 8
-            MeasurementSurface {
-                objectName: "historyLeftSurface"
-                Layout.fillWidth: true
-                Layout.fillHeight: false
-                measurementInsets: true
+        spacing: 10
+        //: 频点带与曲线面高度保持稳定：有频点时 30px + 10px 间隔，空态完全收起。
+        Item {
+            objectName: "historyFrequencyStrip"
+            Layout.fillWidth: true
+            Layout.preferredHeight: root.loaded ? 32 : 0
+            Layout.maximumHeight: root.loaded ? 32 : 0
+            visible: root.loaded
+            clip: true
+            FrequencyStrip {
+                anchors.fill: parent
+                anchors.topMargin: 3
+                anchors.bottomMargin: 3
                 theme: root.theme
-                title: qsTr("结果浏览")
-                HistoryActions {
-                    objectName: "historyActions"
-                    Layout.fillWidth: true
-                    adapter: root.history.historyActions
-                }
+                frequencies: root.history.plot.adapter.frequencies
+                selectedIndex: root.history.plot.adapter.frequencyIndex
+                onFrequencySelected: frequency => root.history.plot.adapter.selectFrequency(frequency)
             }
-            //: 文件名、忙碌/报告缺失提示与反馈放在控制面下方的留白里，
-            //: 不参与关键矩形对照，只在业务事实上核对。
-            Label {
-                objectName: "historyLoadedName"
-                Layout.fillWidth: true
-                visible: root.loaded
-                text: root.history.loadedName
-                textFormat: Text.PlainText
-                elide: Text.ElideMiddle
-                color: root.theme.text
-                font.pointSize: root.theme.fontBody
-            }
-            Label {
-                objectName: "historyHint"
-                Layout.fillWidth: true
-                visible: text.length > 0
-                text: !root.history.actionsEnabled && !root.history.pickerOpen && !root.history.exportRevision
-                      ? qsTr("工作台忙碌，暂不能操作历史结果")
-                      : root.loaded && !root.history.reportAvailable
-                        ? root.history.reportHint : ""
-                textFormat: Text.PlainText
-                wrapMode: Text.WrapAnywhere
-                color: root.theme.text_secondary
-                font.pointSize: root.theme.fontSmall
-            }
-            Label {
-                objectName: "historyFeedback"
-                Layout.fillWidth: true
-                text: root.history.feedback
-                visible: text.length > 0
-                textFormat: Text.PlainText
-                wrapMode: Text.WrapAnywhere
-                color: root.theme.text_secondary
-                font.pointSize: root.theme.fontSmall
-            }
-            Item { Layout.fillHeight: true }
         }
-        MeasurementSurface {
-            objectName: "historyResultsSurface"
+        PlotFrame {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            measurementInsets: true
+            Layout.minimumHeight: 120
+            adapter: root.history.plot.adapter
+            plot: root.history.plot
             theme: root.theme
-            title: qsTr("可视化结果")
-            ColumnLayout {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                spacing: 0
-                //: 频点带与曲线面高度保持稳定：有频点时 30px + 10px 间隔，
-                //: 空态完全收起。
-                Item {
-                    objectName: "historyFrequencyStrip"
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: root.loaded ? 30 : 0
-                    Layout.maximumHeight: root.loaded ? 30 : 0
-                    Layout.bottomMargin: root.loaded ? 10 : 0
-                    visible: root.loaded
-                    clip: true
-                    FrequencyStrip {
-                        anchors.fill: parent
-                        anchors.topMargin: 4
-                        anchors.bottomMargin: 4
-                        theme: root.theme
-                        frequencies: root.history.plot.adapter.frequencies
-                        selectedIndex: root.history.plot.adapter.frequencyIndex
-                        onFrequencySelected: frequency => root.history.plot.adapter.selectFrequency(frequency)
-                    }
-                }
-                PlotFrame {
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    adapter: root.history.plot.adapter
-                    plot: root.history.plot
-                    theme: root.theme
-                    frequencyNavigation: false
-                    zoomControls: true
-                }
-            }
+            frequencyNavigation: false
+            zoomControls: true
         }
     }
     Popup {
         objectName: "independentHistoryPicker"
         anchors.centerIn: Overlay.overlay
-        width: Math.min(760, root.width)
-        height: Math.min(480, root.height)
+        //: 结果面比整窗窄得多，选择器按窗口取尺寸，列表因此仍有足够宽度与行数。
+        //: 用 Overlay（窗口覆盖层）而不是 Window.window：弹层内容不在窗口项树里。
+        width: Math.min(760, (Overlay.overlay ? Overlay.overlay.width : root.width) - 48)
+        height: Math.min(480, (Overlay.overlay ? Overlay.overlay.height : root.height) - 64)
         modal: true
         focus: true
         visible: root.history.pickerOpen
@@ -197,7 +124,7 @@ Item {
                 root.saveDialog.revision = revision;
                 root.saveDialog.title = qsTr("另存 %1").arg(label);
                 root.saveDialog.defaultSuffix = suffix;
-                root.saveDialog.nameFilters = [label + " (*." + suffix + ")"];
+                root.saveDialog.nameFilters = [label + " (*." + suffix + ")"]; 
                 root.saveDialog.selectedFile = suggestedFile;
                 root.saveDialog.open();
             } catch (error) {

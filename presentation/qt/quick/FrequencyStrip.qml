@@ -54,14 +54,14 @@ Flickable {
                 highlighted: current
                 text: modelData + qsTr(" GHz")
                 padding: 0
-                leftPadding: 9
-                rightPadding: 9
-                implicitHeight: 22
-                implicitWidth: contentItem.implicitWidth + 2 * 9
+                leftPadding: 11
+                rightPadding: 11
+                implicitHeight: 26
+                implicitWidth: contentItem.implicitWidth + 2 * 11
                 hoverEnabled: true
                 focusPolicy: Qt.StrongFocus
                 font.family: strip.theme.font_mono
-                font.pointSize: strip.theme.fontSmall
+                font.pointSize: strip.theme.fontUiSmall
                 font.weight: current ? Font.Bold : Font.Normal
                 Accessible.description: current ? qsTr("当前频点") : qsTr("已测频点")
                 onClicked: strip.frequencySelected(modelData)

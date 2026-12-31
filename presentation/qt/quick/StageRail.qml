@@ -3,11 +3,15 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
-// 阶段条：与 Widgets 的 MeasurementStageRail 同一外观与时间轴。
+// 阶段导航：同一个组件既支持顶栏的横向条（默认），也支持侧栏的纵向列表。
 //
-// 每个阶段是一个真实按钮：编号徽章（26px 圆）+ 标题（正文半粗）+ 摘要（小字），
+// 每个阶段是一个真实按钮：编号徽章（圆）+ 标题（界面小标题半粗）+ 摘要（小字），
 // 右侧状态标记；当前阶段底下是一枚浅主色圆角指示块（180ms 移动）。状态颜色、呼吸点
 // （1600ms 循环）与完成态的一次性绿色扫过（260ms）全部取 theme.motion*Ms。
+//
+// 方向只改版面：``orientation`` 为 ``Qt.Horizontal`` 时是历史版顶栏阶段条（单元格
+// 等宽、指示块左右滑动），为 ``Qt.Vertical`` 时单元格等高、指示块上下滑动。
+// 两种方向共用同一个适配器、同一份配色与同一套时间轴。
 Rectangle {
     id: rail
     required property var adapter
@@ -15,24 +19,30 @@ Rectangle {
     objectName: "measurementStageRailRoot"
     enabled: adapter.hostEnabled
 
-    //: 与 measurement_stage_rail 的几何常量一致；``stageGap`` 保持可写，宿主与测试可改。
+    //: 与共享几何常量一致；``stageGap`` 保持可写，宿主与测试可改。
     property int stageGap: 8
-    //: 阶段最小宽度：128（QML 阶段条的历史版面宽度，与 Widgets 的 116 不冲突——
-    //: 两者都只是“再窄就放不下编号 + 标题”的下限，测试按 128 断言最小宽度）。
-    readonly property int stageMinimumWidth: 128
+    //: 单元格的最小尺寸：横向是宽度下限（测试按 128 断言），纵向是高度下限。
+    property int stageMinimumWidth: 128
+    property int stageMinimumHeight: 66
+    property int badgeDiameter: 26
+    property int orientation: Qt.Horizontal
+    //: 是否画自己的白底与底部分隔线：顶栏版本需要，卡内版本由卡片提供背景。
+    property bool showFrame: true
     readonly property int inset: 2
-    readonly property int badgeDiameter: 26
+    readonly property bool vertical: orientation === Qt.Vertical
     readonly property int currentIndex: adapter.currentIndex
     readonly property bool hasSelection: currentIndex >= 0
     readonly property bool motionAllowed: adapter.motionEnabled && hasSelection
-    readonly property real cellWidth: stages.count > 0
-        ? Math.max(0, (width - (stages.count - 1) * stageGap) / stages.count) : 0
-    readonly property real stride: cellWidth + stageGap
+    readonly property real cellWidth: !vertical && stages.count > 0
+        ? Math.max(0, (width - (stages.count - 1) * stageGap) / stages.count) : width
+    readonly property real cellHeight: vertical && stages.count > 0
+        ? Math.max(0, (height - (stages.count - 1) * stageGap) / stages.count) : height
+    readonly property real stride: vertical ? cellHeight + stageGap : cellWidth + stageGap
     readonly property var stateLabels: ({
         pending: qsTr("未开始"), active: qsTr("进行中"), completed: qsTr("已完成"),
         stopped: qsTr("已停止"), failed: qsTr("失败"), disabled: qsTr("未启用")
     })
-    //: 状态色与 Widgets 的 _BADGE_TOKENS 一致。
+    //: 状态色与共享语义色一致。
     readonly property var stateColors: ({
         pending: theme.border_strong, active: theme.primary, completed: theme.success_pressed,
         stopped: theme.warning, failed: theme.danger, disabled: theme.disabled_text
@@ -43,10 +53,16 @@ Rectangle {
     property int previousIndex: -1
     property real pulseOpacity: 1
 
-    implicitHeight: 52
-    implicitWidth: stages.count * stageMinimumWidth + Math.max(0, stages.count - 1) * stageGap
+    implicitHeight: vertical
+        ? stages.count * stageMinimumHeight + Math.max(0, stages.count - 1) * stageGap : 52
+    implicitWidth: vertical
+        ? stageMinimumWidth
+        : stages.count * stageMinimumWidth + Math.max(0, stages.count - 1) * stageGap
     clip: true
-    gradient: Gradient {
+    gradient: showFrame ? frameGradient : null
+
+    Gradient {
+        id: frameGradient
         GradientStop { position: 0; color: rail.theme.surface }
         GradientStop { position: 1; color: rail.theme.surface_tint }
     }
@@ -88,16 +104,18 @@ Rectangle {
         }
     }
 
-    //: 当前阶段指示块：浅主色底 + 主色浅边（QSS 的 primary_soft / primary_soft_border）。
+    //: 当前阶段指示块：浅主色底 + 主色浅边（primary_soft / primary_soft_border）。
     Rectangle {
         id: indicator
         objectName: "stageIndicator"
         property real offset: 0
         visible: rail.hasSelection
-        x: rail.currentIndex * rail.stride + rail.inset + offset
-        y: rail.inset
-        width: Math.max(0, rail.cellWidth - 2 * rail.inset)
-        height: rail.height - 2 * rail.inset
+        x: rail.vertical ? rail.inset : rail.currentIndex * rail.stride + rail.inset + offset
+        y: rail.vertical ? rail.currentIndex * rail.stride + rail.inset + offset : rail.inset
+        width: rail.vertical ? Math.max(0, rail.width - 2 * rail.inset)
+            : Math.max(0, rail.cellWidth - 2 * rail.inset)
+        height: rail.vertical ? Math.max(0, rail.cellHeight - 2 * rail.inset)
+            : rail.height - 2 * rail.inset
         radius: rail.theme.radiusControl
         color: rail.theme.primary_soft
         border.width: 1
@@ -113,11 +131,13 @@ Rectangle {
         }
     }
 
-    RowLayout {
+    GridLayout {
+        id: stageRow
         objectName: "stageButtons"
         anchors.fill: parent
-        spacing: rail.stageGap
-        uniformCellSizes: true
+        columns: rail.vertical ? 1 : Math.max(1, stages.count)
+        columnSpacing: rail.vertical ? 0 : rail.stageGap
+        rowSpacing: rail.vertical ? rail.stageGap : 0
 
         Repeater {
             id: stages
@@ -144,8 +164,10 @@ Rectangle {
                 objectName: "stage_" + modelData.key
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                Layout.preferredWidth: rail.stageMinimumWidth
+                Layout.preferredWidth: rail.vertical ? -1 : rail.stageMinimumWidth
+                Layout.preferredHeight: rail.vertical ? rail.stageMinimumHeight : -1
                 Layout.minimumWidth: 0
+                Layout.minimumHeight: 0
                 enabled: modelData.available
                 text: modelData.title
                 hoverEnabled: true
@@ -205,6 +227,17 @@ Rectangle {
 
                 background: Item {
                     Rectangle {
+                        //: 纵向列表用一条极细的分隔线把每一行分开，行距较大时不散。
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        anchors.leftMargin: rail.inset + 4
+                        anchors.rightMargin: rail.inset + 4
+                        height: 1
+                        color: rail.theme.border
+                        visible: rail.vertical
+                    }
+                    Rectangle {
                         anchors.fill: parent
                         anchors.margins: rail.inset
                         color: rail.theme.success_soft
@@ -223,12 +256,13 @@ Rectangle {
                 }
 
                 contentItem: RowLayout {
-                    spacing: 8
+                    spacing: 10
 
-                    Item { Layout.preferredWidth: 2 }
+                    Item { Layout.preferredWidth: rail.vertical ? 10 : 2 }
                     Rectangle {
                         Layout.preferredWidth: rail.badgeDiameter
                         Layout.preferredHeight: rail.badgeDiameter
+                        Layout.alignment: Qt.AlignVCenter
                         radius: width / 2
                         color: !stage.enabled ? rail.theme.disabled_bg
                             : stage.displayState === "pending" ? rail.theme.surface_sunken
@@ -251,6 +285,7 @@ Rectangle {
                     ColumnLayout {
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
+                        Layout.alignment: Qt.AlignVCenter
                         spacing: 1
                         Text {
                             Layout.fillWidth: true
@@ -264,6 +299,8 @@ Rectangle {
                         Text {
                             objectName: "stageDetail"
                             Layout.fillWidth: true
+                            //: 纵向列表被压得很矮时只留标题：副标题会先被裁掉，不如先隐藏。
+                            visible: !rail.vertical || rail.cellHeight >= 52
                             text: !stage.enabled && stage.modelData.measurable ? stage.statusText
                                 : stage.showSummary ? stage.modelData.summary : stage.modelData.subtitle
                             textFormat: Text.PlainText
@@ -275,8 +312,9 @@ Rectangle {
 
                     Text {
                         objectName: "stageStatus"
-                        Layout.preferredWidth: 12
-                        Layout.rightMargin: 6
+                        Layout.preferredWidth: 14
+                        Layout.rightMargin: rail.vertical ? 12 : 6
+                        Layout.alignment: Qt.AlignVCenter
                         visible: stage.modelData.measurable
                         text: rail.stateMarks[stage.displayState]
                         font: rail.theme.badgeFont
@@ -293,5 +331,6 @@ Rectangle {
         width: parent.width
         height: 1
         color: rail.theme.border
+        visible: rail.showFrame && !rail.vertical
     }
 }

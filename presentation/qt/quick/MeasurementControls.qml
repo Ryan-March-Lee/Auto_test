@@ -3,10 +3,11 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
-// 测量控制：状态行 + 2×2 动作按钮，与 Widgets 的 measurement_controls 同一组动作。
+// 测量控制：状态行 + 2×2 动作按钮，与共享的控制适配器一一对应。
 //
-// 按钮层级与 QSS 一致：开始用主操作（highlighted），停止/加载/查看连接图用次要；
-// 2×2 网格等宽等高，与左栏 288 宽的控制面正好排成两列。
+// 动作层级不变：开始（highlighted）、停止/加载/查看连接图（次要）。状态行用一枚
+// 语义色圆点 + 状态文字，按钮更大并带引导字形，2×2 网格等宽等高，在 352px 宽的
+// 侧栏里正好排成两列。
 ColumnLayout {
     id: root
     required property var adapter
@@ -18,7 +19,10 @@ ColumnLayout {
     readonly property var resumeSession: root.adapter && root.adapter.resumeSession
         ? root.adapter.resumeSession : null
     readonly property bool unfinishedOpen: root.showResumeCategory || root.expandLoadCategories
-    spacing: 8
+    //: 状态圆点：正在测量用主色，就绪用成功色，其余回到中性边色。
+    readonly property color stateColor: root.adapter.canStop ? root.theme.primary
+        : root.adapter.canStart ? root.theme.success : root.theme.border_strong
+    spacing: 12
 
     // 启动只读提示：发现未完成存档时提示可查看，不自动加载或续测。
     UnfinishedMeasurements {
@@ -32,14 +36,27 @@ ColumnLayout {
         onRequestStartupArchiveOpened: root.showResumeCategory = true
     }
 
-    Label {
+    RowLayout {
         Layout.fillWidth: true
-        objectName: "cableMeasurementStatus"
-        text: root.adapter.statusText
-        color: root.theme.text_secondary
-        font.pointSize: root.theme.fontBody
-        wrapMode: Text.Wrap
+        spacing: 10
+        Rectangle {
+            Layout.preferredWidth: 10
+            Layout.preferredHeight: 10
+            Layout.alignment: Qt.AlignVCenter
+            radius: 5
+            color: root.stateColor
+        }
+        Label {
+            Layout.fillWidth: true
+            objectName: "cableMeasurementStatus"
+            text: root.adapter.statusText
+            textFormat: Text.PlainText
+            color: root.theme.text
+            font.pointSize: root.theme.fontUiBody
+            wrapMode: Text.Wrap
+        }
     }
+
     GridLayout {
         Layout.fillWidth: true
         columns: 2
@@ -50,28 +67,31 @@ ColumnLayout {
         MeasurementButton {
             theme: root.theme
             Layout.fillWidth: true
+            Layout.preferredHeight: 40
             objectName: "startCableLoss"
             text: root.adapter.startText
+            glyph: "▶"
             highlighted: true
-            square: true
             enabled: root.adapter.canStart
             onClicked: root.adapter.request("start")
         }
         MeasurementButton {
             theme: root.theme
             Layout.fillWidth: true
+            Layout.preferredHeight: 40
             objectName: "stopCableLoss"
             text: root.adapter.stopText
-            square: true
+            glyph: "■"
             enabled: root.adapter.canStop
             onClicked: root.adapter.request("stop")
         }
         MeasurementButton {
             theme: root.theme
             Layout.fillWidth: true
+            Layout.preferredHeight: 40
             objectName: "loadCableLoss"
             text: root.adapter.loadText
-            square: true
+            glyph: "↓"
             readonly property string loadTip: root.loadToolTip
             ToolTip.text: loadTip
             ToolTip.visible: hovered && root.loadToolTip.length > 0
@@ -82,9 +102,10 @@ ColumnLayout {
         MeasurementButton {
             theme: root.theme
             Layout.fillWidth: true
+            Layout.preferredHeight: 40
             objectName: "viewCableDiagram"
             text: root.adapter.diagramText
-            square: true
+            glyph: "⇄"
             onClicked: root.adapter.request("diagram")
         }
     }
@@ -94,6 +115,8 @@ ColumnLayout {
         objectName: "loadCategorySelectorButton"
         theme: root.theme
         Layout.fillWidth: true
+        glyph: root.unfinishedOpen ? "▴" : "▾"
+        ghost: true
         text: root.unfinishedOpen ? qsTr("收起未完成测量分类") : qsTr("加载数据分类：校准 / 完整 / 未完成测量")
         enabled: root.resumeSession !== null
         onClicked: {

@@ -18,8 +18,7 @@ ColumnLayout {
     WorkspaceTopBar {
         Layout.fillWidth: true
         theme: root.theme
-        railAdapter: root.workspace.rail
-        railTheme: root.workspace.railTheme
+        title: qsTr("测试配置")
         badgeAdapter: root.workspace.badge
         motionVisible: false
         //: Widgets 的工具页仍显示“配置”，只是它此时没有去处（禁用，灰底灰字）。

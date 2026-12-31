@@ -7,11 +7,9 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QObject, Property, Signal, Slot
-from PySide6.QtGui import QFont
 
 from ..measurement_stage import StageDescriptor, StageState
-from ..theme import base_font, card_status_font
-from .theme import quick_theme
+from .theme import quick_theme, ui_font
 
 
 class StageItem(QObject):
@@ -185,19 +183,18 @@ def stage_rail_theme() -> dict:
     """阶段条主题：颜色与字号与 QML 主题同源，动效时长取 ``MOTION_*`` 常量。
 
     ``titleFont`` / ``badgeFont`` / ``smallFont`` 是给 QML ``font:`` 属性用的字体对象，
-    其余数值（圆角、时长）直接来自 :func:`quick_theme`，因此阶段条的指示块、呼吸点与
-    切页过渡和 Widgets 入口的 ``measurement_stage_rail`` 用同一份时间轴。
+    取 :func:`quick_theme` 的界面字号（比样式表大一档），其余数值（圆角、时长）同样
+    来自 :func:`quick_theme`，因此阶段条的指示块、呼吸点与切页过渡沿用同一份时间轴。
     """
     theme = quick_theme()
-    title = base_font()
-    title.setWeight(QFont.Weight.DemiBold)
-    badge = card_status_font()
+    title = ui_font(theme["fontUiSection"], demibold=True)
+    badge = ui_font(theme["fontUiBody"])
     badge.setBold(True)
     return {
         **theme,
         "titleFont": title,
         "badgeFont": badge,
-        "smallFont": card_status_font(),
+        "smallFont": ui_font(theme["fontUiSmall"]),
         "slideMs": theme["motionStageMs"],
         "completionMs": theme["motionCompleteMs"],
         "pulseMs": theme["motionBreathMs"],

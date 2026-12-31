@@ -122,7 +122,62 @@ class QtCompositionFactoryTests(unittest.TestCase):
             paths = PathService(Path(directory))
             service = build_simulation_history_service_factory(paths)()
 
-            self.assertEqual(service.results.paths.root, paths.simulation_paths.root)
+            self.assertEqual(
+                service.results.paths.root, paths.simulation_resume_paths.root
+            )
+            self.assertEqual(
+                service.resume_services.mode, "mock"
+            )
+            self.assertEqual(
+                Path(service.run_history.statuses._histories[0].runs.root),
+                paths.simulation_resume_runs_root,
+            )
+
+    def test_simulation_history_factory_rejects_linked_mock_roots_before_scanning(self):
+        from application.errors import ConfigurationError
+        from tests.test_mock_data_paths import (
+            _create_directory_link,
+            _remove_link,
+        )
+
+        for kind in ("resume_root", "legacy_root"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                paths = PathService(root)
+                target = root / "test_results"
+                target.mkdir()
+                sentinel = target / "sentinel.txt"
+                sentinel.write_text("keep", encoding="utf-8")
+                if kind == "resume_root":
+                    link = root / "simulation_resume"
+                else:
+                    (root / "temp").mkdir()
+                    link = root / "temp" / "simulation_runs"
+                _create_directory_link(self, target, link)
+                try:
+                    factory = build_simulation_history_service_factory(paths)
+                    with self.assertRaises(ConfigurationError):
+                        factory()
+                    self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+                    self.assertEqual(
+                        sorted(item.name for item in target.iterdir()),
+                        ["sentinel.txt"],
+                    )
+                finally:
+                    _remove_link(link)
+
+    def test_simulation_history_factory_keeps_nested_root_named_simulation_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "simulation_resume"
+            paths = PathService(root)
+            service = build_simulation_history_service_factory(paths)()
+            expected_resume = (root / "simulation_resume").resolve()
+            self.assertEqual(service.results.paths.root, expected_resume)
+            self.assertEqual(
+                Path(service.run_history.statuses._histories[0].runs.root),
+                expected_resume / "runs",
+            )
+            self.assertFalse((root / "test_results").exists())
 
     def test_production_connection_workers_receive_connect_factory(self):
         connect = Mock()

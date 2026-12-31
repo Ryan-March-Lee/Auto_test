@@ -355,6 +355,7 @@ class ResumeSessionRequest:
     calibration_body: bytes | None
     config_sha256: str
     calibration_sha256: str | None
+    resume_start: Any = None
 
 
 @dataclass
@@ -1486,6 +1487,7 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
                 summary_cal_sha=summary_cal_sha,
                 session=session,
                 session_factory=session_factory,
+                resume_start=start,
             )
             self._require_lease_still_held(lease)
 
@@ -1848,6 +1850,7 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
         summary_cal_sha: str | None,
         session: MeasurementSessionPort | None,
         session_factory: Callable[[ResumeSessionRequest], MeasurementSessionPort] | None,
+        resume_start: ResumeStartPosition,
     ) -> MeasurementSessionPort:
         self._emit_probe("session_acquire", lease, opts.stage_task_id)
         if session is not None:
@@ -1868,6 +1871,7 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
                 calibration_body=cal_doc.body if cal_doc is not None else None,
                 config_sha256=config_doc.sha256,
                 calibration_sha256=(cal_doc.sha256 if cal_doc is not None else summary_cal_sha),
+                resume_start=resume_start,
             )
             resolved = factory(request)
         if resolved is None or not isinstance(resolved, MeasurementSessionPort):
@@ -2175,7 +2179,12 @@ def run_cable_loss_resume(use_case: Any, context: ResumeStartupContext) -> Any:
     - 未给出路径 2 确认时原样返回 ``waiting`` 结果，由安全门在同一租约内先执行
       RF→电源→连接安全清理，再按 ``NORMAL_EXIT``（非手动停止）收尾尝试。
     """
-    result = use_case.measure_all_frequencies(confirmed_path=context.start.path)
+    start_path = context.start.path
+    # 路径 1 的部分进度与续测起点都需要操作者确认路径 1 接线；路径 2 的首笔
+    # 读数只能由显式 path2_confirmed / path2_confirm_fn 确认，不能因起点落在
+    # path2 就自动确认接线。
+    confirmed_path = start_path if start_path == "path1" else None
+    result = use_case.measure_all_frequencies(confirmed_path=confirmed_path)
     if not _is_waiting_result(result):
         return result
     confirmed = bool(context.options.path2_confirmed)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from threading import Event
+from threading import Event, Lock
 import time
 
 from PySide6.QtCore import QThread, QObject, Signal
@@ -294,6 +294,7 @@ class CableLossWorker(BaseWorker):
         self.measurement_factory = measurement_factory
         self.prepared_run = prepared_run
         self._continue_event = Event()
+        self._continue_lock = Lock()
         self._waiting_for_continue = False
         self._continue_requested = False
 
@@ -319,15 +320,20 @@ class CableLossWorker(BaseWorker):
                 return
             # 停止可能发生在装配期间。即使令牌已设置，也必须进入用例的取消路径，
             # 让 worker 线程完成清理、部分结果保存和 cancelled 记账后再发 stopped。
-            self._service.set_step_pause_callback(self.signals.step_pause.emit)
+            self._service.set_step_pause_callback(self._on_step_pause)
             self._service.measure_all_frequencies()
-            self._waiting_for_continue = True
+            # 路径 2 提示发布前 _on_step_pause 已进入可确认状态；这里保留同一
+            # 等待边界，并兼容不发布检查点的服务替身。
+            with self._continue_lock:
+                if not self._stop_requested:
+                    self._waiting_for_continue = True
             # 继续与停止共用同一个唤醒点，但分支互斥：停止只走用例的取消
             # 收尾（清理、部分结果、cancelled 记账），绝不启动路径 2。
             self._continue_event.wait()
+            with self._continue_lock:
+                self._waiting_for_continue = False
             if self._stop_requested:
                 self._service.finish_pending_stop()
-            self._waiting_for_continue = False
             self._service.continue_to_step2()
             result = getattr(self._service, "last_result", None)
             if result is None:
@@ -339,18 +345,34 @@ class CableLossWorker(BaseWorker):
         except Exception as error:
             self._failed("线损测量失败", error)
         finally:
-            self._waiting_for_continue = False
+            with self._continue_lock:
+                self._waiting_for_continue = False
             self.measurement_port = None
 
+    def _on_step_pause(self, message: str) -> None:
+        """先让本次等待可接收确认，再发布路径 2 提示，避免早到确认被丢弃。"""
+        with self._continue_lock:
+            if self._stop_requested or self._continue_requested:
+                return
+            self._waiting_for_continue = True
+        self.signals.step_pause.emit(message)
+
     def continue_stage2_measurement(self) -> None:
-        if self._service is None or not self._waiting_for_continue or self._continue_requested:
-            return
-        self._continue_requested = True
+        with self._continue_lock:
+            if (
+                self._service is None
+                or not self._waiting_for_continue
+                or self._continue_requested
+                or self._stop_requested
+            ):
+                return
+            self._continue_requested = True
         self._continue_event.set()
 
     def stop(self) -> None:
-        super().stop()
-        self._continue_event.set()
+        with self._continue_lock:
+            super().stop()
+            self._continue_event.set()
 
 
 class DriverMappingWorker(BaseWorker):

@@ -1561,6 +1561,7 @@ class ResumeManagementViewModel:
         # 与状态消息归属任务标识：供 QML 横幅区分「消息属于本任务」还是其他任务的投影。
         self._load_epoch: int = 0
         self._status_stage_task_id: str = ""
+        self._mode: str = ""
 
         # 启动只读发现：只列举摘要并生成可查看提示；绝不 load_task / continue / 仪器调用。
         self._startup_prompt = ""
@@ -1620,6 +1621,11 @@ class ResumeManagementViewModel:
     def load_epoch(self) -> int:
         """只读加载代次（单调递增；重载同一任务也会变化，用于确认框按尝试隔离）。"""
         return self._load_epoch
+
+    @property
+    def mode(self) -> str:
+        """当前显式绑定的工作模式（``formal``/``mock``，未绑定或未知为空串）。"""
+        return self._mode
 
     @property
     def status_stage_task_id(self) -> str:
@@ -1831,6 +1837,38 @@ class ResumeManagementViewModel:
     def clear_loaded_task(self) -> None:
         self._projection = None
         self._config_action = CONFIG_ACTION_NONE
+        self._load_epoch += 1
+        self._status_stage_task_id = ""
+
+    def bind_service_ports(
+        self,
+        *,
+        discovery: Any,
+        management: Any,
+        safety_gate: Any,
+        mode: str = "",
+    ) -> None:
+        """原子替换当前模式的三个续测端口，不触发任何发现/加载/管理/安全门调用。"""
+        self._discovery = discovery
+        self._management = management
+        self._safety_gate = safety_gate
+        self._mode = mode if mode in ("formal", "mock") else ""
+
+    def reset_for_mode_switch(self, *, error_message: str = "") -> None:
+        """模式切换/绑定失败时清除跨模式旧列表、目标、确认与提示状态。"""
+        self._summaries = ()
+        self._items = ()
+        self._selected_stage_task_id = None
+        self._projection = None
+        self._config_action = CONFIG_ACTION_NONE
+        self._status_message = str(error_message or "")
+        self._last_error = str(error_message or "")
+        self._last_safety_outcome = None
+        self._confirm_delete_stage_task_id = None
+        self._confirm_delete_text = ""
+        self._startup_prompt = ""
+        self._startup_task_count = 0
+        self._startup_prompt_dismissed = False
         self._load_epoch += 1
         self._status_stage_task_id = ""
 

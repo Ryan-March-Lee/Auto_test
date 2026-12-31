@@ -94,6 +94,8 @@ class EvidencePathTests(unittest.TestCase):
             project = Path(folder)
             for value in (project / 'test_results' / 'evidence', project / 'artifacts-old' / 'log.txt',
                           project / 'runs' / 'probe', project / 'temp/simulation_runs/probe',
+                          project / 'simulation_resume' / 'probe',
+                          project / 'simulation_resume' / 'runs' / 'probe',
                           project / 'artifacts/../test_results/probe'):
                 with self.subTest(value=value), self.assertRaises(ValueError):
                     check_output(value, project=project)
@@ -117,6 +119,26 @@ class EvidencePathTests(unittest.TestCase):
                     check_output(link / 'capture', project=project)
             finally:
                 _remove_link(link)
+
+    def test_link_under_artifacts_cannot_point_to_mock_data_roots(self):
+        from tests.test_mock_data_paths import _create_directory_link, _remove_link
+
+        for relative in (("simulation_resume",), ("temp", "simulation_runs")):
+            with self.subTest(target=relative), tempfile.TemporaryDirectory() as folder:
+                project = Path(folder).resolve()
+                target = project.joinpath(*relative)
+                target.mkdir(parents=True)
+                link = project / "artifacts" / "linked"
+                link.parent.mkdir()
+                _create_directory_link(self, target, link)
+                try:
+                    with self.assertRaises(ValueError):
+                        evidence_path("linked/review", project=project)
+                    with self.assertRaises(ValueError):
+                        check_output(link / "capture", project=project)
+                    self.assertEqual(list(target.iterdir()), [])
+                finally:
+                    _remove_link(link)
 
     def test_external_output_directory_is_allowed(self):
         with tempfile.TemporaryDirectory() as project_folder, tempfile.TemporaryDirectory() as external:

@@ -1,7 +1,9 @@
 """项目文件系统路径服务及兼容路径导出。"""
 
+import os
+import stat
 from pathlib import Path
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from types import MappingProxyType
@@ -14,17 +16,119 @@ from application.errors import ConfigurationError
 PathLike = Union[str, Path]
 
 
+class PathScope(str, Enum):
+    """路径服务作用域：显式区分正规数据根与两类 Mock 作用域。"""
+
+    DATA_ROOT = "data_root"
+    SIMULATION = "simulation"
+    SIMULATION_RESUME = "simulation_resume"
+
+
+def same_absolute_path(first: PathLike, second: PathLike) -> bool:
+    """按平台大小写规则比较两个路径的规范化绝对路径（不跟随链接）。"""
+    first_text = os.path.normcase(os.path.abspath(os.fspath(first)))
+    second_text = os.path.normcase(os.path.abspath(os.fspath(second)))
+    return first_text == second_text
+
+
+def is_link_or_junction(path: PathLike) -> bool:
+    """判断路径本身是否为符号链接或 Windows 目录联接（不跟随链接）。"""
+    candidate = Path(path)
+    try:
+        if candidate.is_symlink():
+            return True
+    except OSError:
+        return True
+    try:
+        info = os.lstat(candidate)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    attributes = getattr(info, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if attributes & reparse_flag:
+        return True
+    try:
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError):
+        return True
+    return not same_absolute_path(candidate, resolved)
+
+
+def _require_no_link_components(
+    target: Path, *, base: Path, description: str
+) -> None:
+    """要求 ``base`` 到 ``target`` 的每一级已存在路径都不是链接/联接。"""
+    try:
+        relative = Path(target).relative_to(Path(base))
+    except ValueError as error:
+        raise ConfigurationError(
+            f"{description}必须位于受控数据根内: {target}"
+        ) from error
+    current = Path(base)
+    for part in relative.parts:
+        current = current / part
+        if not os.path.lexists(current):
+            break
+        if is_link_or_junction(current):
+            raise ConfigurationError(
+                f"{description}不能经过符号链接或目录联接: {current}"
+            )
+
+
+def _resolved_normcase(path: PathLike) -> str:
+    return os.path.normcase(os.path.abspath(str(Path(path).resolve())))
+
+
+def _paths_overlap(first: PathLike, second: PathLike) -> bool:
+    """解析后的两个路径是否相等或互相包含。"""
+    first_text = _resolved_normcase(first)
+    second_text = _resolved_normcase(second)
+    if first_text == second_text:
+        return True
+    first_prefix = first_text.rstrip(os.sep) + os.sep
+    second_prefix = second_text.rstrip(os.sep) + os.sep
+    return first_text.startswith(second_prefix) or second_text.startswith(first_prefix)
+
+
 @dataclass(frozen=True)
 class PathService:
     """从一个数据根目录派生应用所需的全部文件系统路径。
 
     服务不创建目录，也不读取环境变量，因此可以安全地在测试中注入临时根目录。
+    默认构造总是正规数据根；Mock 作用域必须通过 ``simulation_paths`` /
+    ``simulation_resume_paths`` 显式派生并携带父数据根，不能按目录名猜测。
     """
 
     root: Path
+    _scope: PathScope = field(default=PathScope.DATA_ROOT, repr=False)
+    _data_root: Optional[Path] = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "root", Path(self.root).expanduser().resolve())
+        resolved_root = Path(self.root).expanduser().resolve()
+        scope = PathScope(self._scope)
+        if scope is PathScope.DATA_ROOT:
+            if self._data_root is not None:
+                raise ValueError("正规数据根不能携带作用域数据根")
+            data_root = resolved_root
+        else:
+            if self._data_root is None:
+                raise ValueError("Mock 作用域路径必须显式携带父数据根")
+            data_root = Path(self._data_root).expanduser().resolve()
+        object.__setattr__(self, "root", resolved_root)
+        object.__setattr__(self, "_scope", scope)
+        object.__setattr__(self, "_data_root", data_root)
+
+    @property
+    def scope(self) -> PathScope:
+        return self._scope
+
+    @property
+    def data_root(self) -> Path:
+        return self._data_root if self._data_root is not None else self.root
 
     @property
     def project_root(self) -> Path:
@@ -92,9 +196,12 @@ class PathService:
         """仿真运行的数据根：与真实 ``runs/``、``test_results/`` 完全隔离。
 
         派生关系固定为 ``temp/simulation_runs``；整目录可删，运行与结果都在其下，
-        因此仿真运行既不会读真实结果，也不会污染正式结果。
+        因此仿真运行既不会读真实结果，也不会污染正式结果。旧临时作用域返回自身；
+        正规数据根即使恰好名为 ``simulation_resume`` 也不会被改写成别的根。
         """
-        return self.temp_dir / SIMULATION_ROOT_DIRNAME
+        if self._scope is PathScope.SIMULATION:
+            return self.root
+        return self.data_root / "temp" / SIMULATION_ROOT_DIRNAME
 
     @property
     def simulation_runs_root(self) -> Path:
@@ -113,7 +220,151 @@ class PathService:
     @property
     def simulation_paths(self) -> "PathService":
         """仿真作用域的路径服务：``test_results/<stage>`` 等全部从仿真根派生。"""
-        return PathService(root=self.simulation_root)
+        if self._scope is PathScope.SIMULATION:
+            return self
+        return PathService(
+            root=self.simulation_root,
+            _scope=PathScope.SIMULATION,
+            _data_root=self.data_root,
+        )
+
+    @property
+    def simulation_resume_root(self) -> Path:
+        """可续测 Mock 运行的持久数据根：与 ``temp/simulation_runs`` 分离。
+
+        Mock 线损断点所在运行容器、冻结读数快照、阶段结果与正式结果都保存在
+        ``<数据根>/simulation_resume/`` 下；旧临时目录清理不影响该根。持久作用域
+        返回自身；正规数据根即使恰好名为 ``simulation_resume`` 仍在其下派生。
+        """
+        if self._scope is PathScope.SIMULATION_RESUME:
+            return self.root
+        return self.data_root / SIMULATION_RESUME_ROOT_DIRNAME
+
+    @property
+    def simulation_resume_runs_root(self) -> Path:
+        """可续测 Mock 运行目录根：``<数据根>/simulation_resume/runs``。"""
+        return self.simulation_resume_root / SIMULATION_RUNS_DIRNAME
+
+    @property
+    def simulation_resume_configs_dir(self) -> Path:
+        """可续测 Mock 输入草稿目录：``<数据根>/simulation_resume/configs``。"""
+        return self.simulation_resume_root / SIMULATION_CONFIGS_DIRNAME
+
+    @property
+    def simulation_resume_paths(self) -> "PathService":
+        """可续测 Mock 作用域的路径服务（阶段结果等从持久根派生）。"""
+        if self._scope is PathScope.SIMULATION_RESUME:
+            return self
+        return PathService(
+            root=self.simulation_resume_root,
+            _scope=PathScope.SIMULATION_RESUME,
+            _data_root=self.data_root,
+        )
+
+    def require_isolated_simulation_resume(self) -> "PathService":
+        """校验并返回持久 Mock 作用域；任何链接/联接或物理重叠均失败关闭。"""
+        scope = (
+            self
+            if self._scope is PathScope.SIMULATION_RESUME
+            else self.simulation_resume_paths
+        )
+        data_root = scope.data_root
+        resume_root = data_root / SIMULATION_RESUME_ROOT_DIRNAME
+        legacy_root = data_root / "temp" / SIMULATION_ROOT_DIRNAME
+        formal_results = data_root / "test_results"
+        formal_runs = data_root / "runs"
+        _require_no_link_components(
+            resume_root, base=data_root, description="Mock 持久数据根"
+        )
+        for relative in (
+            ("configs",),
+            ("runs",),
+            ("test_results",),
+            ("test_results", "cable_loss"),
+            ("test_results", "driver_mapping"),
+            ("test_results", "amplifier"),
+        ):
+            _require_no_link_components(
+                resume_root.joinpath(*relative),
+                base=data_root,
+                description=f"Mock 持久路径 {'/'.join(relative)}",
+            )
+        if not same_absolute_path(scope.root, resume_root):
+            raise ConfigurationError(
+                f"Mock 持久作用域与受控数据根不一致: {scope.root}"
+            )
+        roots = (
+            ("Mock 持久根", resume_root),
+            ("旧 Mock 临时根", legacy_root),
+            ("正式结果根", formal_results),
+            ("正式运行根", formal_runs),
+        )
+        for index, (first_name, first) in enumerate(roots):
+            for second_name, second in roots[index + 1:]:
+                if _paths_overlap(first, second):
+                    raise ConfigurationError(
+                        f"{first_name}与{second_name}物理路径重叠或互为别名: "
+                        f"{first} -> {second}"
+                    )
+        return scope
+
+    def require_isolated_simulation_legacy(self) -> "PathService":
+        """校验并返回旧 Mock 只读兼容作用域；不要求旧完整结果具有新标记。"""
+        scope = (
+            self
+            if self._scope is PathScope.SIMULATION
+            else self.simulation_paths
+        )
+        data_root = scope.data_root
+        legacy_root = data_root / "temp" / SIMULATION_ROOT_DIRNAME
+        resume_root = data_root / SIMULATION_RESUME_ROOT_DIRNAME
+        formal_results = data_root / "test_results"
+        formal_runs = data_root / "runs"
+        _require_no_link_components(
+            legacy_root, base=data_root, description="旧 Mock 临时根"
+        )
+        for relative in (
+            ("runs",),
+            ("test_results",),
+            ("test_results", "cable_loss"),
+            ("test_results", "driver_mapping"),
+            ("test_results", "amplifier"),
+        ):
+            _require_no_link_components(
+                legacy_root.joinpath(*relative),
+                base=data_root,
+                description=f"旧 Mock 临时路径 {'/'.join(relative)}",
+            )
+        if not same_absolute_path(scope.root, legacy_root):
+            raise ConfigurationError(
+                f"旧 Mock 作用域与受控数据根不一致: {scope.root}"
+            )
+        roots = (
+            ("旧 Mock 临时根", legacy_root),
+            ("Mock 持久根", resume_root),
+            ("正式结果根", formal_results),
+            ("正式运行根", formal_runs),
+        )
+        for index, (first_name, first) in enumerate(roots):
+            for second_name, second in roots[index + 1:]:
+                if _paths_overlap(first, second):
+                    raise ConfigurationError(
+                        f"{first_name}与{second_name}物理路径重叠或互为别名: "
+                        f"{first} -> {second}"
+                    )
+        return scope
+
+    def require_controlled_simulation_resume_runs_root(
+        self, candidate: PathLike
+    ) -> "PathService":
+        """校验候选运行根就是显式持久作用域的运行根，返回持久作用域。"""
+        scope = self.require_isolated_simulation_resume()
+        expected = scope.simulation_resume_runs_root
+        if not same_absolute_path(candidate, expected):
+            raise ConfigurationError(
+                f"Mock 续测运行仓储根不在受控持久根: {candidate}"
+            )
+        return scope
 
 
 MOCK_DATA_DIRNAME = "mock_data"
@@ -127,6 +378,8 @@ MOCK_READINGS_FILENAME = "readings.json"
 SIMULATION_ROOT_DIRNAME = "simulation_runs"
 SIMULATION_RUNS_DIRNAME = "runs"
 SIMULATION_CONFIGS_DIRNAME = "configs"
+#: 可续测 Mock 专用持久根：位于同一数据根下，不属于可整目录清理的 temp/。
+SIMULATION_RESUME_ROOT_DIRNAME = "simulation_resume"
 
 
 class MockDataPathError(ConfigurationError):
@@ -572,11 +825,13 @@ __all__ = [
     "MOCK_SCENARIO_FILENAME",
     "MOCK_STAGE_INDEX", "MockDataPathError", "MockDataPathService",
     "MockStage", "MockStageEntry", "PathLike",
-    "DEFAULT_PATHS", "PathService", "PROJECT_ROOT",
-    "SIMULATION_CONFIGS_DIRNAME", "SIMULATION_ROOT_DIRNAME",
+    "DEFAULT_PATHS", "PathScope", "PathService", "PROJECT_ROOT",
+    "SIMULATION_CONFIGS_DIRNAME", "SIMULATION_RESUME_ROOT_DIRNAME",
+    "SIMULATION_ROOT_DIRNAME",
     "SIMULATION_RUNS_DIRNAME",
     "TEMP_DIR", "TEST_RESULTS_DIR",
-    "coerce_mock_stage", "ensure_directory", "mock_measurement_type_for_stage",
+    "coerce_mock_stage", "ensure_directory", "is_link_or_junction",
+    "mock_measurement_type_for_stage",
     "mock_stage_entry", "mock_stage_for_measurement_type", "resolve_path",
-    "unique_directory_name",
+    "same_absolute_path", "unique_directory_name",
 ]

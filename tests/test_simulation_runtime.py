@@ -22,6 +22,7 @@ from unittest.mock import patch
 from app.simulation_runtime import (
     DEFAULT_SIMULATION_TIME_SCALE,
     discard_simulated_run,
+    load_frozen_simulation_readings,
     prepare_simulated_run,
 )
 from application.configuration_authoring import (
@@ -30,6 +31,7 @@ from application.configuration_authoring import (
 )
 from application.dto.measurement_results import MeasurementType
 from application.dto.simulation_readings import SimulationReadingsError
+from application.errors import ConfigurationError
 from application.dto.simulated_run import (
     SimulatedRunAssembly,
     SimulationDiscardOutcome as ApplicationDiscardOutcome,
@@ -37,7 +39,11 @@ from application.dto.simulated_run import (
 from application.inputs.mock_scenario import load_mock_scenario
 from application.measurements.timing import simulation_sleep_fn
 from application.mock_configuration_matcher import MockConfigurationMatcher
-from application.simulation_run import SIMULATION_MARKER_PATH, read_simulation_marker
+from application.simulation_run import (
+    SIMULATION_MARKER_PATH,
+    frozen_simulation_readings_path,
+    read_simulation_marker,
+)
 from infrastructure.filesystem.paths import DEFAULT_MOCK_DATA_PATHS, DEFAULT_PATHS, PathService
 from infrastructure.persistence.run_repository import RunRepository
 from tests.support.directory_guard import DirectoryGuard
@@ -73,7 +79,9 @@ class SimulationRuntimeTestCase(unittest.TestCase):
         self.base = Path(self._temporary.name)
         self.paths = PathService(self.base)
         self.simulation_root = self.paths.simulation_root
-        self.runs_root = self.paths.simulation_runs_root
+        self.runs_root = self.paths.simulation_resume_runs_root
+        self.configs_dir = self.paths.simulation_resume_configs_dir
+        self.resume_root = self.paths.simulation_resume_root
         self._guard = DirectoryGuard(DEFAULT_PATHS.root)
 
     def tearDown(self):
@@ -213,6 +221,8 @@ class PrepareSimulatedRunTests(SimulationRuntimeTestCase):
         prepared = assembly.prepared_run
         self.assertTrue(prepared.has_run_contract)
         self.assertEqual(Path(prepared.run_directory).parent, self.runs_root)
+        self.assertTrue(Path(prepared.run_directory).is_relative_to(self.resume_root))
+        self.assertFalse(self.paths.simulation_root.exists())
         self.assertTrue(prepared.hardware_connection_path().is_file())
         self.assertTrue((Path(prepared.run_directory) / "config.json").is_file())
 
@@ -221,7 +231,7 @@ class PrepareSimulatedRunTests(SimulationRuntimeTestCase):
         )
         for measurement_type, readings in assembly.readings.items():
             self.assertIs(readings.measurement_type, measurement_type)
-        self.assertEqual(assembly.paths.root, self.simulation_root)
+        self.assertEqual(assembly.paths.root, self.paths.simulation_resume_paths.root)
         self.assertIsNone(assembly.results.list_results() or None)
 
         marker_path = Path(prepared.run_directory) / SIMULATION_MARKER_PATH
@@ -237,12 +247,78 @@ class PrepareSimulatedRunTests(SimulationRuntimeTestCase):
         for item in marker.readings:
             self.assertTrue(item.readings_path.startswith("mock_data/"))
             self.assertTrue(item.scenario_path.endswith("scenario.json"))
+            frozen_relative = frozen_simulation_readings_path(item.measurement_type)
+            frozen_path = Path(prepared.run_directory) / Path(*frozen_relative.split("/"))
+            self.assertTrue(frozen_path.is_file(), frozen_relative)
+            raw = frozen_path.read_bytes()
+            self.assertEqual(len(raw), item.readings_size_bytes)
+            self.assertEqual(
+                __import__("hashlib").sha256(raw).hexdigest(),
+                item.readings_sha256,
+            )
+        manifest_inputs = {
+            reference.path for reference in assembly.run_repository.load_manifest(
+                prepared.run_id
+            ).inputs
+        }
+        for measurement_type in MOCK_TYPES:
+            self.assertIn(
+                frozen_simulation_readings_path(measurement_type),
+                manifest_inputs,
+            )
+        reopened = load_frozen_simulation_readings(
+            assembly.run_repository, prepared.run_id
+        )
+        self.assertEqual(set(reopened), set(MOCK_TYPES))
+        for measurement_type, loaded in reopened.items():
+            self.assertEqual(
+                loaded.readings, assembly.readings[measurement_type]
+            )
 
         self.assertTrue(assembly.config_draft.is_file())
-        self.assertEqual(assembly.config_draft.parent, self.paths.simulation_configs_dir)
+        self.assertEqual(assembly.config_draft.parent, self.configs_dir)
         self.assertEqual(
             sorted(path.name for path in self.runs_root.iterdir()),
             [prepared.run_id],
+        )
+
+    def test_frozen_snapshot_missing_drift_and_marker_missing_are_rejected(self):
+        from application.run_service import RunNotResumable
+
+        assembly = self._prepare()
+        run_id = assembly.prepared_run.run_id
+        run_dir = Path(assembly.prepared_run.run_directory)
+        frozen = run_dir / Path(
+            *frozen_simulation_readings_path(
+                MeasurementType.CABLE_LOSS
+            ).split("/")
+        )
+        original = frozen.read_bytes()
+
+        # 缺快照：删除文件后重新加载失败关闭。
+        frozen.unlink()
+        with self.assertRaises(SimulationReadingsError):
+            load_frozen_simulation_readings(assembly.run_repository, run_id)
+        frozen.write_bytes(original)
+
+        # 摘要漂移：同大小但内容变化也必须拒绝。
+        drifted = bytearray(original)
+        drifted[-1] ^= 0x01
+        frozen.write_bytes(bytes(drifted))
+        with self.assertRaises(SimulationReadingsError):
+            load_frozen_simulation_readings(assembly.run_repository, run_id)
+        frozen.write_bytes(original)
+
+        # 标记缺失或未登记：无法证明 Mock 身份。
+        marker_path = run_dir / SIMULATION_MARKER_PATH
+        marker_bytes = marker_path.read_bytes()
+        marker_path.unlink()
+        with self.assertRaises(RunNotResumable):
+            load_frozen_simulation_readings(assembly.run_repository, run_id)
+        marker_path.write_bytes(marker_bytes)
+        self.assertEqual(
+            set(load_frozen_simulation_readings(assembly.run_repository, run_id)),
+            set(MOCK_TYPES),
         )
 
     def test_draft_names_are_unique_across_entries(self):
@@ -253,7 +329,7 @@ class PrepareSimulatedRunTests(SimulationRuntimeTestCase):
             first.prepared_run.run_id, second.prepared_run.run_id
         )
         self.assertEqual(
-            len(list(self.paths.simulation_configs_dir.iterdir())), 2
+            len(list(self.configs_dir.iterdir())), 2
         )
 
     def test_readings_grid_mismatch_fails_before_any_run_is_created(self):
@@ -270,7 +346,7 @@ class PrepareSimulatedRunTests(SimulationRuntimeTestCase):
                     paths=self.paths,
                 )
         self.assertFalse((self.runs_root).exists())
-        self.assertFalse(self.paths.simulation_configs_dir.exists())
+        self.assertFalse(self.configs_dir.exists())
 
     def test_source_digest_mismatch_fails_before_any_run_is_created(self):
         candidate, match = _candidate_and_match()
@@ -297,7 +373,7 @@ class PrepareSimulatedRunTests(SimulationRuntimeTestCase):
                     paths=self.paths,
                 )
         self.assertFalse((self.runs_root).exists())
-        self.assertFalse(self.paths.simulation_configs_dir.exists())
+        self.assertFalse(self.configs_dir.exists())
 
     def test_marker_registration_failure_discards_the_run_and_draft(self):
         candidate, match = _candidate_and_match()
@@ -315,7 +391,7 @@ class PrepareSimulatedRunTests(SimulationRuntimeTestCase):
                     paths=self.paths,
                 )
         self.assertEqual(list(self.runs_root.iterdir()), [])
-        self.assertEqual(list(self.paths.simulation_configs_dir.iterdir()), [])
+        self.assertEqual(list(self.configs_dir.iterdir()), [])
 
     def test_time_scale_must_be_positive(self):
         candidate, match = _candidate_and_match()
@@ -330,6 +406,107 @@ class PrepareSimulatedRunTests(SimulationRuntimeTestCase):
                         time_scale=value,
                     )
         self.assertFalse(self.paths.simulation_root.exists())
+        self.assertFalse(self.paths.simulation_resume_root.exists())
+
+    def test_persistent_root_link_to_formal_or_legacy_is_rejected_before_write(self):
+        from tests.test_mock_data_paths import (
+            _create_directory_link,
+            _remove_link,
+        )
+
+        candidate, match = _candidate_and_match()
+        for relative in (("test_results",), ("temp", "simulation_runs")):
+            with self.subTest(target=relative), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                paths = PathService(root)
+                target = root.joinpath(*relative)
+                target.mkdir(parents=True)
+                sentinel = target / "sentinel.txt"
+                sentinel.write_text("keep", encoding="utf-8")
+                link = root / "simulation_resume"
+                _create_directory_link(self, target, link)
+                try:
+                    with self.assertRaises(ConfigurationError):
+                        prepare_simulated_run(
+                            candidate,
+                            match,
+                            mock_paths=DEFAULT_MOCK_DATA_PATHS,
+                            paths=paths,
+                        )
+                    self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+                    self.assertEqual(
+                        sorted(item.name for item in target.iterdir()),
+                        ["sentinel.txt"],
+                    )
+                    self.assertFalse((link / "configs").exists())
+                    self.assertFalse((link / "runs").exists())
+                finally:
+                    _remove_link(link)
+
+    def test_persistent_subdirectory_link_is_rejected_before_write(self):
+        from tests.test_mock_data_paths import (
+            _create_directory_link,
+            _remove_link,
+        )
+
+        candidate, match = _candidate_and_match()
+        for relative in (
+            ("configs",),
+            ("runs",),
+            ("test_results",),
+            ("test_results", "cable_loss"),
+        ):
+            with self.subTest(subdir=relative), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                paths = PathService(root)
+                target = root / "test_results"
+                if relative[-1] == "cable_loss":
+                    target = target / "cable_loss"
+                target.mkdir(parents=True)
+                sentinel = target / "sentinel.txt"
+                sentinel.write_text("keep", encoding="utf-8")
+                resume_root = root / "simulation_resume"
+                parent = resume_root.joinpath(*relative[:-1])
+                parent.mkdir(parents=True)
+                link = parent / relative[-1]
+                _create_directory_link(self, target, link)
+                try:
+                    with self.assertRaises(ConfigurationError):
+                        prepare_simulated_run(
+                            candidate,
+                            match,
+                            mock_paths=DEFAULT_MOCK_DATA_PATHS,
+                            paths=paths,
+                        )
+                    self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+                    self.assertEqual(
+                        sorted(item.name for item in target.iterdir()),
+                        ["sentinel.txt"],
+                    )
+                finally:
+                    _remove_link(link)
+
+    def test_data_root_named_simulation_resume_writes_nested_persistent_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "simulation_resume"
+            paths = PathService(root)
+            candidate, match = _candidate_and_match()
+            assembly = prepare_simulated_run(
+                candidate,
+                match,
+                mock_paths=DEFAULT_MOCK_DATA_PATHS,
+                paths=paths,
+            )
+            expected_resume = (root / "simulation_resume").resolve()
+            self.assertEqual(assembly.paths.root, expected_resume)
+            self.assertTrue(
+                Path(assembly.prepared_run.run_directory).is_relative_to(
+                    expected_resume / "runs"
+                )
+            )
+            self.assertTrue(assembly.config_draft.is_relative_to(expected_resume))
+            self.assertFalse((root / "test_results").exists())
+            self.assertFalse((root / "temp").exists())
 
 
 class DiscardSimulatedRunTests(SimulationRuntimeTestCase):

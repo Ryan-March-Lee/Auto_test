@@ -92,25 +92,41 @@ class Workspace(QObject):
         self._calibration_open = False
 
         # S3.3「未完成测量」：端口从显式关键字参数或 coordinator 注入取得；未注入时
-        # 发现端口的替身返回空列表，绝不触碰文件、锁或仪器。
-        coordinator_discovery = getattr(self.coordinator, "resume_discovery", None) or getattr(self.coordinator, "resume_discovery_port", None)
-        coordinator_management = getattr(self.coordinator, "resume_management", None) or getattr(self.coordinator, "resume_management_port", None)
-        coordinator_gate = getattr(self.coordinator, "resume_safety_gate", None) or getattr(self.coordinator, "resume_continue_gate", None)
+        # 发现端口的替身返回空列表，绝不触碰文件、锁或仪器。工作台同时显式绑定当前
+        # 正式/Mock 模式：模式切换或绑定失败时清除跨模式列表/目标/确认并拒绝操作。
+        self._simulation_history_services = None
+        self._explicit_resume_ports = (
+            resume_discovery,
+            resume_management,
+            resume_safety_gate,
+        )
         self._load_category = LOAD_CATEGORY_CALIBRATION
         self._resume_panel_open = False
+        self._resume_mode = ""
+        self._resume_binding_ok = False
+        initial_mode, initial_ports, initial_error = self._initial_resume_binding()
         self._resume_session = ResumeSession(
-            discovery=resume_discovery if resume_discovery is not None else coordinator_discovery,
-            management=resume_management if resume_management is not None else coordinator_management,
-            safety_gate=resume_safety_gate if resume_safety_gate is not None else coordinator_gate,
+            discovery=initial_ports[0] if initial_ports is not None else None,
+            management=initial_ports[1] if initial_ports is not None else None,
+            safety_gate=initial_ports[2] if initial_ports is not None else None,
             parent=self,
             current_config_provider=current_config_provider,
             restart_run_id_factory=restart_run_id_factory,
             log=wizard.add_log_message,
+            mode=initial_mode,
+            explicit_binding=True,
+            binding_error=initial_error,
+            mode_provider=self._current_resume_mode,
+        )
+        self._resume_mode = initial_mode if initial_mode in ("formal", "mock") else ""
+        self._resume_binding_ok = bool(
+            initial_ports is not None
+            and not initial_error
+            and not self._resume_session.bindingError
         )
         for stage_session in self._sessions.values():
             stage_session._attach_shared_resume_session(self._resume_session)
 
-        self._simulation_history_services = None
         self._history = HistorySession(
             self.coordinator.gui_data_service.results,
             reports=self.coordinator.gui_data_service.run_history,
@@ -119,6 +135,10 @@ class Workspace(QObject):
                               and not self.controller.is_busy),
             log=wizard.add_log_message,
         )
+        if initial_mode == "mock" and self._history_service_ready(
+            self._simulation_history_services
+        ):
+            self._history.use_services(self._simulation_history_services)
         self.controller.signals.state_changed.connect(self._observe_state)
         self._wiring.changed.connect(self._history.actionsChanged.emit)
         self.calibrationChanged.connect(self._history.actionsChanged.emit)
@@ -328,13 +348,166 @@ class Workspace(QObject):
     def canAnimate(self):
         return self.wizard.motionEnabled and not self.controller.is_busy
 
+    def _current_resume_mode(self):
+        """解析当前工作模式：仅接受显式布尔 True/False，其余一律视为未知。"""
+        facade = getattr(self.coordinator, "measurement_session", None)
+        active_fn = getattr(facade, "is_simulated_run_active", None)
+        if not callable(active_fn):
+            return None
+        try:
+            active = active_fn()
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            return None
+        if active is True:
+            return "mock"
+        if active is False:
+            return "formal"
+        return None
+
+    def _formal_resume_services(self):
+        services = []
+        gui_service = getattr(self.coordinator, "gui_data_service", None)
+        for candidate in (
+            getattr(gui_service, "resume_services", None),
+            getattr(self.coordinator, "resume_services", None),
+        ):
+            if candidate is not None and all(candidate is not item for item in services):
+                services.append(candidate)
+        return services
+
+    @staticmethod
+    def _resume_ports_from_service(service, expected_mode):
+        label = "Mock" if expected_mode == "mock" else "正式"
+        if service is None:
+            return None, f"{label}续测服务缺失，已拒绝未完成测量操作"
+        resume_services = getattr(service, "resume_services", None)
+        if resume_services is None and any(
+            hasattr(service, name)
+            for name in ("discovery", "management", "safety_gate")
+        ):
+            # 正式组合根直接挂载 ProductionResumeServices；Mock 工厂返回的
+            # GuiDataService 则把同一服务集合放在 ``resume_services`` 属性下。
+            resume_services = service
+        if resume_services is None:
+            return None, f"{label}续测服务缺失，已拒绝未完成测量操作"
+        actual_mode = getattr(resume_services, "mode", None)
+        if actual_mode not in ("formal", "mock"):
+            return None, f"续测服务模式未知（{actual_mode!r}），已拒绝未完成测量操作"
+        if actual_mode != expected_mode:
+            return None, (
+                f"续测服务模式 {actual_mode!r} 与当前工作模式 {expected_mode!r} 不一致，"
+                "已拒绝未完成测量操作"
+            )
+        return (
+            getattr(resume_services, "discovery", None),
+            getattr(resume_services, "management", None),
+            getattr(resume_services, "safety_gate", None),
+        ), ""
+
+    def _resolve_formal_resume_ports(self):
+        for service in self._formal_resume_services():
+            _ports, error = self._resume_ports_from_service(service, "formal")
+            if error:
+                return None, error
+
+        def pick(index, names):
+            explicit = self._explicit_resume_ports[index]
+            if explicit is not None:
+                return explicit
+            for name in names:
+                value = getattr(self.coordinator, name, None)
+                if value is not None:
+                    return value
+            return None
+
+        discovery = pick(0, ("resume_discovery", "resume_discovery_port"))
+        management = pick(1, ("resume_management", "resume_management_port"))
+        safety_gate = pick(2, ("resume_safety_gate", "resume_continue_gate"))
+        if discovery is None or management is None or safety_gate is None:
+            services = self._formal_resume_services()
+            if services:
+                service = services[0]
+                if discovery is None:
+                    discovery = getattr(service, "discovery", None)
+                if management is None:
+                    management = getattr(service, "management", None)
+                if safety_gate is None:
+                    safety_gate = getattr(service, "safety_gate", None)
+        return (discovery, management, safety_gate), ""
+
+    @staticmethod
+    def _history_service_ready(service):
+        return service is not None and all(
+            getattr(service, name, None) is not None
+            for name in ("results", "run_history", "export_requests")
+        )
+
+    def _build_simulation_history_service(self):
+        if self._simulation_history_services is not None:
+            return self._simulation_history_services, ""
+        factory = getattr(self.wizard, "simulation_history_service_factory", None)
+        if not callable(factory):
+            return None, "Quick 工作台必须显式注入仿真历史服务工厂，已拒绝未完成测量操作"
+        try:
+            service = factory()
+        except (AttributeError, OSError, TypeError, ValueError, RuntimeError) as error:
+            return None, f"仿真历史服务创建失败：{error}；已拒绝未完成测量操作"
+        if service is None:
+            return None, "仿真历史服务缺失，已拒绝未完成测量操作"
+        self._simulation_history_services = service
+        return service, ""
+
+    def _resolve_resume_binding(self, mode):
+        if mode == "formal":
+            return self._resolve_formal_resume_ports()
+        if mode == "mock":
+            service, error = self._build_simulation_history_service()
+            if service is None:
+                return None, error
+            return self._resume_ports_from_service(service, "mock")
+        return None, "无法确认当前工作模式（正式/Mock），已拒绝未完成测量操作"
+
+    def _initial_resume_binding(self):
+        mode = self._current_resume_mode()
+        ports, error = self._resolve_resume_binding(mode)
+        return mode, ports, error
+
+    def _bind_resume_mode(self, mode):
+        normalized = mode if mode in ("formal", "mock") else ""
+        ports, error = self._resolve_resume_binding(normalized or None)
+        if not error and ports is None:
+            error = "续测服务缺失，已拒绝未完成测量操作"
+        if (
+            not error
+            and normalized == self._resume_mode
+            and self._resume_binding_ok
+            and not self._resume_session.bindingError
+        ):
+            return True
+        ok = self._resume_session.bind_mode(
+            normalized or None,
+            discovery=None if error else ports[0],
+            management=None if error else ports[1],
+            safety_gate=None if error else ports[2],
+            binding_error=error,
+        )
+        self._resume_mode = normalized
+        self._resume_binding_ok = bool(ok)
+        return bool(ok)
+
     def bind_run(self):
         run_id = self.coordinator.measurement_session.current_run_id()
-        if run_id != self._run_state.run_id():
+        mode = self._current_resume_mode()
+        mode_key = mode if mode in ("formal", "mock") else ""
+        if (
+            run_id != self._run_state.run_id()
+            or mode_key != self._resume_mode
+            or not self._resume_binding_ok
+        ):
             self.reset(run_id)
         driver_enabled = self.coordinator.measurement_session.amplifier_driver_mode()
         self._rail.set_stage_enabled("driver_mapping", driver_enabled)
-        self._badge.set_text(mode_text(driver_enabled, simulation=self.coordinator.measurement_session.is_simulated_run_active()))
+        self._badge.set_text(mode_text(driver_enabled, simulation=mode == "mock"))
         self._session_changed()
 
     def set_session_mode(self, driver_enabled):
@@ -347,7 +520,7 @@ class Workspace(QObject):
         enabled = True if driver_enabled else False
         self._rail.set_stage_enabled("driver_mapping", enabled)
         self._badge.set_text(mode_text(
-            enabled, simulation=self.coordinator.measurement_session.is_simulated_run_active()))
+            enabled, simulation=self._current_resume_mode() == "mock"))
         self.changed.emit()
 
     def stage_status(self, kind):
@@ -382,15 +555,14 @@ class Workspace(QObject):
         self._pending_result = None
         self._history.cancel()
         self._history.invalidate_export()
-        if self.coordinator.measurement_session.is_simulated_run_active():
-            if self._simulation_history_services is None:
-                factory = self.wizard.simulation_history_service_factory
-                if not callable(factory):
-                    raise RuntimeError("Quick 工作台必须显式注入仿真历史服务工厂")
-                self._simulation_history_services = factory()
-            self._history.use_services(self._simulation_history_services)
-        else:
+        mode = self._current_resume_mode()
+        if mode == "mock":
+            service, _error = self._build_simulation_history_service()
+            if self._history_service_ready(service):
+                self._history.use_services(service)
+        elif mode == "formal":
             self._history.use_services(self.coordinator.gui_data_service)
+        self._bind_resume_mode(mode)
         self._stage_statuses.clear()
         self._start_blocks.clear()
         self.invalidate_wiring()

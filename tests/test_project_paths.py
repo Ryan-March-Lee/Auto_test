@@ -10,6 +10,7 @@ from infrastructure.filesystem.paths import (
     PROJECT_ROOT,
     TEMP_DIR,
     TEST_RESULTS_DIR,
+    PathScope,
     PathService,
     ensure_directory,
     resolve_path,
@@ -86,6 +87,85 @@ class ProjectPathsTests(unittest.TestCase):
                 paths.simulation_configs_dir, simulation_root / "configs"
             )
             self.assertFalse(paths.simulation_root.exists())
+
+    def test_simulation_resume_root_is_a_stable_sibling_of_temp(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            paths = PathService(temporary_directory)
+            resume_root = Path(temporary_directory) / "simulation_resume"
+
+            self.assertEqual(paths.simulation_resume_root, resume_root)
+            self.assertEqual(
+                paths.simulation_resume_runs_root, resume_root / "runs"
+            )
+            self.assertEqual(
+                paths.simulation_resume_configs_dir, resume_root / "configs"
+            )
+            self.assertEqual(
+                paths.simulation_resume_paths.root, resume_root.resolve()
+            )
+            self.assertNotEqual(paths.simulation_resume_root, paths.simulation_root)
+            self.assertNotIn(
+                paths.simulation_resume_root, paths.simulation_root.parents
+            )
+            self.assertNotIn(
+                paths.simulation_resume_root, paths.simulation_resume_root.parents
+            )
+            self.assertFalse(paths.simulation_resume_root.exists())
+            # 持久作用域再次派生仍保持自身，便于服务复用而不意外嵌套第二层。
+            scoped = paths.simulation_resume_paths
+            self.assertEqual(scoped.simulation_resume_root, resume_root.resolve())
+            self.assertEqual(
+                scoped.simulation_resume_runs_root,
+                resume_root.resolve() / "runs",
+            )
+            # 持久作用域仍指回同一数据根下的旧临时仿真根，不会嵌套第二层。
+            self.assertEqual(scoped.simulation_root, paths.simulation_root)
+            self.assertEqual(scoped.simulation_runs_root, paths.simulation_runs_root)
+
+    def test_data_root_named_simulation_resume_keeps_formal_scope(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory) / "simulation_resume"
+            paths = PathService(root)
+
+            self.assertIs(paths.scope, PathScope.DATA_ROOT)
+            self.assertEqual(paths.data_root, root.resolve())
+            self.assertEqual(
+                paths.simulation_root, root / "temp" / "simulation_runs"
+            )
+            self.assertEqual(paths.simulation_resume_root, root / "simulation_resume")
+
+            resume_scope = paths.simulation_resume_paths
+            self.assertIs(resume_scope.scope, PathScope.SIMULATION_RESUME)
+            self.assertEqual(resume_scope.root, (root / "simulation_resume").resolve())
+            self.assertEqual(resume_scope.simulation_resume_root, resume_scope.root)
+            self.assertEqual(
+                resume_scope.simulation_root, root / "temp" / "simulation_runs"
+            )
+            self.assertIs(resume_scope.simulation_resume_paths, resume_scope)
+
+            legacy_scope = resume_scope.simulation_paths
+            self.assertIs(legacy_scope.scope, PathScope.SIMULATION)
+            self.assertEqual(
+                legacy_scope.root,
+                (root / "temp" / "simulation_runs").resolve(),
+            )
+            self.assertEqual(legacy_scope.simulation_root, legacy_scope.root)
+            self.assertEqual(legacy_scope.simulation_resume_root, resume_scope.root)
+            self.assertIs(legacy_scope.simulation_paths, legacy_scope)
+            self.assertEqual(
+                paths.simulation_paths.simulation_resume_paths,
+                paths.simulation_resume_paths,
+            )
+
+    def test_data_root_named_simulation_runs_is_not_treated_as_scoped_root(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory) / "simulation_runs"
+            paths = PathService(root)
+            self.assertIs(paths.scope, PathScope.DATA_ROOT)
+            self.assertEqual(
+                paths.simulation_root, root / "temp" / "simulation_runs"
+            )
+            self.assertEqual(paths.simulation_resume_root, root / "simulation_resume")
 
     def test_simulation_paths_scope_every_result_directory_to_the_simulation_root(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

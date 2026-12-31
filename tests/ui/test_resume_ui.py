@@ -2356,6 +2356,278 @@ class ResumeSessionAndPageIntegrationTests(unittest.TestCase):
         self.assertIn(new_sid, backend.tasks)
         self.assertEqual(inst.calls, [])
 
+    def _mode_service(self, discovery, management, safety_gate, *, mode="mock"):
+        return SimpleNamespace(
+            results=SimpleNamespace(),
+            run_history=SimpleNamespace(),
+            export_requests=SimpleNamespace(),
+            resume_services=SimpleNamespace(
+                mode=mode,
+                discovery=discovery,
+                management=management,
+                safety_gate=safety_gate,
+            ),
+        )
+
+    def _port_call_snapshot(self, discovery, management, safety_gate):
+        return (
+            len(discovery.list_calls),
+            len(discovery.load_calls),
+            len(management.rename_calls),
+            len(management.delete_calls),
+            len(management.restart_calls),
+            len(safety_gate.calls),
+        )
+
+    def test_workspace_resume_services_switch_formal_mock_formal_and_clear_cross_mode_state(self):
+        formal_backend = FakeStorageBackend()
+        formal_task = make_cable_task(
+            formal_backend, RUN_A, name="正式线损任务", path2_done=2
+        )
+        formal_disc = FakeDiscoveryPort(formal_backend)
+        formal_mgmt = FakeManagementPort(formal_backend)
+        formal_gate = FakeSafetyGate(formal_backend, FakeInstrumentPort())
+        ws, _, wizard, _, _, _, _ = self._make_workspace(
+            formal_backend,
+            discovery=formal_disc,
+            management=formal_mgmt,
+            gate=formal_gate,
+        )
+        resume = ws.resume_session_obj
+        self.assertEqual(resume.mode, "formal")
+        self.assertIs(resume.view_model._discovery, formal_disc)
+        self.assertIn(formal_task.sid, [item["stageTaskId"] for item in resume.items])
+
+        ws.loadUnfinishedTask(formal_task.sid)
+        self.assertTrue(resume.hasLoadedTask)
+        resume.requestDelete(formal_task.sid)
+        self.assertTrue(resume.confirmDeleteOpen)
+        self.assertEqual(ws.cable_loss_page.resumeLoaded, True)
+
+        mock_backend = FakeStorageBackend()
+        mock_task = make_cable_task(
+            mock_backend, RUN_B, name="Mock线损任务", path2_done=2
+        )
+        mock_disc = FakeDiscoveryPort(mock_backend)
+        mock_mgmt = FakeManagementPort(mock_backend)
+        mock_gate = FakeSafetyGate(mock_backend, FakeInstrumentPort())
+        mock_service = self._mode_service(mock_disc, mock_mgmt, mock_gate, mode="mock")
+        wizard.simulation_history_service_factory = lambda: mock_service
+        formal_before = self._port_call_snapshot(formal_disc, formal_mgmt, formal_gate)
+        mock_before = self._port_call_snapshot(mock_disc, mock_mgmt, mock_gate)
+
+        # 正式→Mock：同一 run_id 下 bind_run 也必须识别模式切换并清除跨模式旧状态。
+        ws.coordinator.measurement_session.is_simulated_run_active = lambda: True
+        ws.bind_run()
+        self.assertEqual(resume.mode, "mock")
+        self.assertIs(resume.view_model._discovery, mock_disc)
+        self.assertIs(resume.view_model._management, mock_mgmt)
+        self.assertIs(resume.view_model._safety_gate, mock_gate)
+        self.assertEqual(resume.items, [])
+        self.assertFalse(resume.hasLoadedTask)
+        self.assertFalse(resume.confirmDeleteOpen)
+        self.assertEqual(resume.selectedStageTaskId, "")
+        self.assertFalse(ws.resumePanelOpen)
+        self.assertEqual(ws.loadCategory, LOAD_CATEGORY_CALIBRATION)
+        self.assertFalse(ws.cable_loss_page.resumeLoaded)
+        self.assertEqual(
+            self._port_call_snapshot(formal_disc, formal_mgmt, formal_gate),
+            formal_before,
+        )
+        self.assertEqual(
+            self._port_call_snapshot(mock_disc, mock_mgmt, mock_gate),
+            mock_before,
+        )
+
+        # Mock 正常操作入口：发现、加载、管理、继续门均只命中 Mock 端口。
+        self.assertTrue(ws.chooseLoadCategory("unfinished"))
+        self.assertEqual(
+            [item["stageTaskId"] for item in resume.items], [mock_task.sid]
+        )
+        self.assertEqual(len(mock_disc.list_calls), 1)
+        ws.loadUnfinishedTask(mock_task.sid)
+        self.assertTrue(resume.hasLoadedTask)
+        self.assertEqual(mock_disc.load_calls, [mock_task.sid])
+        resume.renameTask(mock_task.sid, "Mock改名")
+        self.assertEqual(len(mock_mgmt.rename_calls), 1)
+        resume.continueMeasurementWithConfirmations({})
+        self.assertEqual(len(mock_gate.calls), 1)
+        resume.restartTask(mock_task.sid)
+        self.assertEqual(len(mock_mgmt.restart_calls), 1)
+        resume.requestDelete(mock_task.sid)
+        resume.confirmDelete()
+        self.assertEqual(len(mock_mgmt.delete_calls), 1)
+        self.assertEqual(
+            self._port_call_snapshot(formal_disc, formal_mgmt, formal_gate),
+            formal_before,
+        )
+
+        # Mock→正式：恢复正式端口、清除 Mock 状态；Mock 旧端口零新增调用。
+        mock_after = self._port_call_snapshot(mock_disc, mock_mgmt, mock_gate)
+        ws.coordinator.measurement_session.is_simulated_run_active = lambda: False
+        ws.bind_run()
+        self.assertEqual(resume.mode, "formal")
+        self.assertIs(resume.view_model._discovery, formal_disc)
+        self.assertIs(resume.view_model._management, formal_mgmt)
+        self.assertIs(resume.view_model._safety_gate, formal_gate)
+        self.assertEqual(resume.items, [])
+        self.assertFalse(resume.hasLoadedTask)
+        self.assertEqual(
+            self._port_call_snapshot(mock_disc, mock_mgmt, mock_gate), mock_after
+        )
+        self.assertEqual(
+            self._port_call_snapshot(formal_disc, formal_mgmt, formal_gate),
+            formal_before,
+        )
+
+        # 正式正常刷新/加载/继续仍走正式端口。
+        self.assertTrue(ws.chooseLoadCategory("unfinished"))
+        self.assertEqual(
+            [item["stageTaskId"] for item in resume.items], [formal_task.sid]
+        )
+        self.assertEqual(len(formal_disc.list_calls), formal_before[0] + 1)
+        ws.loadUnfinishedTask(formal_task.sid)
+        self.assertTrue(resume.hasLoadedTask)
+        self.assertEqual(len(formal_disc.load_calls), formal_before[1] + 1)
+        resume.continueMeasurementWithConfirmations({})
+        self.assertEqual(len(formal_gate.calls), formal_before[5] + 1)
+        self.assertEqual(
+            self._port_call_snapshot(mock_disc, mock_mgmt, mock_gate), mock_after
+        )
+
+    def test_workspace_resume_switch_failure_refuses_all_operations_with_zero_wrong_root_calls(self):
+        scenarios = (
+            "mode_unknown",
+            "factory_missing",
+            "service_none",
+            "resume_services_missing",
+            "resume_service_mode_unknown",
+            "resume_service_mode_mismatch",
+            "resume_service_ports_missing",
+            "formal_service_mode_unknown",
+        )
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                formal_backend = FakeStorageBackend()
+                formal_task = make_cable_task(
+                    formal_backend, RUN_A, name="正式拒绝任务", path2_done=2
+                )
+                formal_disc = FakeDiscoveryPort(formal_backend)
+                formal_mgmt = FakeManagementPort(formal_backend)
+                formal_gate = FakeSafetyGate(formal_backend, FakeInstrumentPort())
+                ws, _, wizard, _, _, _, _ = self._make_workspace(
+                    formal_backend,
+                    discovery=formal_disc,
+                    management=formal_mgmt,
+                    gate=formal_gate,
+                )
+                resume = ws.resume_session_obj
+                ws.loadUnfinishedTask(formal_task.sid)
+                resume.requestDelete(formal_task.sid)
+                self.assertTrue(resume.hasLoadedTask)
+                self.assertTrue(resume.confirmDeleteOpen)
+
+                mock_backend = FakeStorageBackend()
+                mock_task = make_cable_task(
+                    mock_backend, RUN_B, name="Mock拒绝任务", path2_done=2
+                )
+                mock_disc = FakeDiscoveryPort(mock_backend)
+                mock_mgmt = FakeManagementPort(mock_backend)
+                mock_gate = FakeSafetyGate(mock_backend, FakeInstrumentPort())
+                mock_service = self._mode_service(
+                    mock_disc, mock_mgmt, mock_gate, mode="mock"
+                )
+                if scenario == "mode_unknown":
+                    ws.coordinator.measurement_session.is_simulated_run_active = (
+                        lambda: None
+                    )
+                    wizard.simulation_history_service_factory = lambda: mock_service
+                elif scenario == "factory_missing":
+                    ws.coordinator.measurement_session.is_simulated_run_active = (
+                        lambda: True
+                    )
+                    wizard.simulation_history_service_factory = None
+                elif scenario == "service_none":
+                    ws.coordinator.measurement_session.is_simulated_run_active = (
+                        lambda: True
+                    )
+                    wizard.simulation_history_service_factory = lambda: None
+                elif scenario == "resume_services_missing":
+                    ws.coordinator.measurement_session.is_simulated_run_active = (
+                        lambda: True
+                    )
+                    wizard.simulation_history_service_factory = lambda: SimpleNamespace(
+                        results=SimpleNamespace(),
+                        run_history=SimpleNamespace(),
+                        export_requests=SimpleNamespace(),
+                    )
+                elif scenario == "resume_service_mode_unknown":
+                    ws.coordinator.measurement_session.is_simulated_run_active = (
+                        lambda: True
+                    )
+                    mock_service.resume_services.mode = None
+                    wizard.simulation_history_service_factory = lambda: mock_service
+                elif scenario == "resume_service_mode_mismatch":
+                    ws.coordinator.measurement_session.is_simulated_run_active = (
+                        lambda: True
+                    )
+                    mock_service.resume_services.mode = "formal"
+                    wizard.simulation_history_service_factory = lambda: mock_service
+                elif scenario == "resume_service_ports_missing":
+                    ws.coordinator.measurement_session.is_simulated_run_active = (
+                        lambda: True
+                    )
+                    mock_service.resume_services.discovery = None
+                    wizard.simulation_history_service_factory = lambda: mock_service
+                else:
+                    ws.coordinator.gui_data_service.resume_services = SimpleNamespace(
+                        mode="unknown",
+                        discovery=formal_disc,
+                        management=formal_mgmt,
+                        safety_gate=formal_gate,
+                    )
+                    wizard.simulation_history_service_factory = lambda: mock_service
+
+                formal_before = self._port_call_snapshot(
+                    formal_disc, formal_mgmt, formal_gate
+                )
+                mock_before = self._port_call_snapshot(mock_disc, mock_mgmt, mock_gate)
+                ws.reset()
+
+                self.assertEqual(resume.items, [])
+                self.assertFalse(resume.hasLoadedTask)
+                self.assertFalse(resume.confirmDeleteOpen)
+                self.assertEqual(resume.selectedStageTaskId, "")
+                self.assertFalse(ws.cable_loss_page.resumeLoaded)
+                self.assertTrue(resume.lastError.strip())
+
+                resume.refresh()
+                resume.selectTask(formal_task.sid)
+                resume.loadTask(formal_task.sid)
+                resume.loadTask(mock_task.sid)
+                resume.loadSelected()
+                resume.renameTask(formal_task.sid, "拒绝改名")
+                resume.renameTask(mock_task.sid, "拒绝改名")
+                resume.requestDelete(formal_task.sid)
+                resume.requestDelete(mock_task.sid)
+                resume.confirmDelete()
+                resume.restartTask(formal_task.sid)
+                resume.restartTask(mock_task.sid)
+                resume.continueMeasurement()
+                resume.continueMeasurementWithConfirmations({})
+                resume.continueFromMeasurementPage(formal_task.sid, {})
+                ws.chooseLoadCategory("unfinished")
+
+                self.assertEqual(
+                    self._port_call_snapshot(formal_disc, formal_mgmt, formal_gate),
+                    formal_before,
+                )
+                self.assertEqual(
+                    self._port_call_snapshot(mock_disc, mock_mgmt, mock_gate),
+                    mock_before,
+                )
+                self.assertTrue(resume.lastError.strip())
+
 
 # ---------------------------------------------------------------------------
 # 离屏 QML 组件与按钮级测试

@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins
 import hashlib
 import json
+import os
 import threading
 import time
 from collections.abc import Mapping
@@ -81,6 +82,7 @@ from application.run_stage_adoption import (
     validate_imported_cable_loss as _validate_imported_cable_loss,
 )
 from application.simulation_run import is_simulated_run, reject_simulated_prepared_run
+from application.dto.simulation_readings import SimulationReadingsError
 from application.dto.measurement_events import (
     MessageEvent,
     ProgressEvent,
@@ -131,6 +133,7 @@ from application.run_service import (
     STAGE_CONFIG_DOCUMENT_SCHEMA_VERSION,
     build_stage_config_document_body,
     load_run_configuration,
+    verify_stage_task_config_snapshot,
 )
 from application.ports.resume_store import ResumeStoreError
 from domain.configuration.document import RunConfiguration
@@ -161,7 +164,13 @@ from domain.run.models import (
     default_stage_result_path,
     utc_now_iso,
 )
-from infrastructure.filesystem.paths import DEFAULT_PATHS, PathService
+from infrastructure.filesystem.paths import (
+    DEFAULT_PATHS,
+    PathScope,
+    PathService,
+    is_link_or_junction,
+    same_absolute_path,
+)
 from infrastructure.persistence.resume_session_lock import ResumeSessionOwnership
 from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
 
@@ -220,7 +229,11 @@ def connect_instruments(prepared_run: PreparedRun, *, recorder: Any = None) -> A
     绝不能按冻结的演示地址连接真实仪器。
     """
     reject_simulated_prepared_run(
-        prepared_run, default_simulation_root=DEFAULT_PATHS.simulation_root
+        prepared_run,
+        default_simulation_roots=(
+            DEFAULT_PATHS.simulation_root,
+            DEFAULT_PATHS.simulation_resume_root,
+        ),
     )
     prepared_run = require_run_contract(prepared_run)
     # 保留运行契约对快照路径、登记与可用性的既有守卫；实际消费仍由仓储对同一次
@@ -989,6 +1002,199 @@ def _wrap_cable_loss_idempotent_refresh(use_case: Any) -> None:
     service.commit_path_point = commit_path_point
 
 
+def _mock_cable_loss_alignment_rejection(
+    message: str, stage_task_id: str | None
+) -> ResumeSafetyGateError:
+    return ResumeSafetyGateError(
+        message,
+        stage_task_id=stage_task_id,
+        reason_code="simulation_frozen_readings_invalid",
+        blocking_reasons=("simulation_frozen_readings_invalid",),
+    )
+
+
+def _align_mock_cable_loss_port_under_lease(
+    use_case: Any,
+    *,
+    prepared_run: Any,
+    paths: Any,
+    store: Any,
+    stage_task_id: str,
+    grid: Any,
+    lease: Any,
+) -> None:
+    """Mock 线损开测前在同一租约内重读核对冻结事实并对齐仿真游标。
+
+    仅在调用方（Mock 线损工厂）显式传入受控持久根上下文时执行。重连本身不猜测
+    位置；安全门或同一尝试已对齐/消费到相同位置的端口不得二次重置，路径 2 是否
+    确认仍由用例预检决定，本入口绝不注入确认值。
+    """
+    from instrument.simulation_port import SimulationRunPort
+
+    if not bool(getattr(lease, "held", False)):
+        raise _mock_cable_loss_alignment_rejection(
+            "Mock 线损开测前租约未持有，拒绝核对冻结事实并对齐端口",
+            stage_task_id,
+        )
+    run_id = str(getattr(use_case, "run_id", "") or "")
+    prepared_run_id = str(
+        getattr(getattr(prepared_run, "context", None), "run_id", "")
+        or getattr(prepared_run, "run_id", "")
+    )
+    try:
+        parsed_run_id, parsed_stage = parse_stage_task_id(stage_task_id)
+    except (ResumeContractError, ValueError, TypeError) as error:
+        raise _mock_cable_loss_alignment_rejection(
+            f"Mock 线损阶段任务标识非法: {stage_task_id!r}",
+            stage_task_id,
+        ) from error
+    if (
+        not run_id
+        or run_id != prepared_run_id
+        or parsed_run_id != run_id
+        or parsed_stage != "cable_loss"
+        or stage_task_id != f"{run_id}:cable_loss"
+    ):
+        raise _mock_cable_loss_alignment_rejection(
+            "Mock 线损阶段任务身份与当前仿真运行不一致，拒绝开测",
+            stage_task_id,
+        )
+    repository = getattr(prepared_run, "run_repository", None)
+    if repository is None:
+        raise _mock_cable_loss_alignment_rejection(
+            "Mock 线损缺少运行仓储，无法核对冻结读数",
+            stage_task_id,
+        )
+    try:
+        scope = _controlled_mock_scope_for_run(prepared_run, paths)
+    except (
+        ConfigurationError,
+        OSError,
+        ValueError,
+        TypeError,
+        RuntimeError,
+    ) as error:
+        raise _mock_cable_loss_alignment_rejection(
+            f"Mock 线损受控根/标记核对失败，拒绝开测: {error}",
+            stage_task_id,
+        ) from error
+    if scope is None:
+        raise _mock_cable_loss_alignment_rejection(
+            "Mock 线损必须绑定受控持久根与已登记仿真标记，拒绝开测",
+            stage_task_id,
+        )
+    try:
+        layout = repository.layout(run_id)
+        store_path = getattr(store, "path", None)
+        if store_path is not None and not same_absolute_path(
+            Path(store_path), Path(layout.resume_store_path)
+        ):
+            raise ValueError("续测库路径与当前运行容器不一致")
+        _ensure_run_snapshots_are_intact(prepared_run)
+        verify_stage_task_config_snapshot(repository, store, stage_task_id)
+        presence = store.read_stage_task_presence(stage_task_id)
+        if not presence.get("exists") or presence.get("retired"):
+            raise ValueError("阶段任务不存在或已受墓碑保护")
+        detail = store.load_task(stage_task_id)
+        summary = detail.summary
+        if (
+            summary.identity.run_id != run_id
+            or summary.identity.stage != "cable_loss"
+            or summary.identity.stage_task_id != stage_task_id
+            or summary.progress.stage_task_id != stage_task_id
+        ):
+            raise ValueError("阶段任务身份与当前运行/阶段不一致")
+        if not isinstance(grid, PlannedMeasurementGrid):
+            raise ValueError("缺少有效的阶段任务计划网格")
+        expected_frequencies = tuple(
+            float(value) for value in prepared_run.configuration.test_plan.frequencies
+        )
+        if (
+            grid.stage_task_id != stage_task_id
+            or grid.stage != "cable_loss"
+            or tuple(float(value) for value in grid.frequencies) != expected_frequencies
+            or len(grid.paths) != 2
+            or set(grid.paths) != {"path1", "path2"}
+        ):
+            raise ValueError("阶段任务计划网格与冻结配置不一致")
+        if summary.progress.planned_points_total != grid.planned_points_total:
+            raise ValueError("阶段任务计划点数与存档进度不一致")
+        loaded = _load_mock_frozen_readings_for_run(
+            repository,
+            run_id,
+            paths=scope,
+            expected_frequencies_ghz=expected_frequencies,
+        )
+        loaded_cable = loaded.get(MeasurementType.CABLE_LOSS)
+        if loaded_cable is None:
+            raise ValueError("缺少冻结线损读数快照")
+        port = use_case.inst_ctrl
+        if not isinstance(port, SimulationRunPort):
+            raise ValueError("Mock 线损端口不是仿真运行端口，拒绝对齐")
+        if port.closed:
+            raise ValueError("仿真端口已关闭，拒绝对齐")
+        if port.readings.get(MeasurementType.CABLE_LOSS) != loaded_cable.readings:
+            raise ValueError("仿真端口冻结读数与容器冻结快照不一致")
+        markers = summary.progress.markers
+        probe = SimulationRunPort({MeasurementType.CABLE_LOSS: loaded_cable.readings})
+        probe.activate(MeasurementType.CABLE_LOSS)
+        expected_next = probe.align_cable_loss(
+            completed_path_frequencies=markers.completed_path_frequencies,
+            completed_paths=markers.completed_paths,
+        )
+    except (
+        ConfigurationError,
+        ResumeStoreError,
+        ResumeContractError,
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+    ) as error:
+        raise _mock_cable_loss_alignment_rejection(
+            f"Mock 线损冻结事实/任务进度核对失败，拒绝开测: {error}",
+            stage_task_id,
+        ) from error
+    if summary.delivery_status is not TaskDeliveryStatus.MEASURING:
+        return
+    if markers.is_grid_complete(grid):
+        return
+    if port.active_stage is None:
+        try:
+            port.activate(MeasurementType.CABLE_LOSS)
+        except (ConfigurationError, OSError, ValueError, TypeError) as error:
+            raise _mock_cable_loss_alignment_rejection(
+                f"Mock 线损端口激活失败，拒绝开测: {error}",
+                stage_task_id,
+            ) from error
+    if port.active_stage is not MeasurementType.CABLE_LOSS:
+        raise _mock_cable_loss_alignment_rejection(
+            f"仿真端口当前阶段为 {port.active_stage!r}，不能对齐线损游标",
+            stage_task_id,
+        )
+    current_index = int(port.cable_index)
+    if current_index == expected_next:
+        return
+    if current_index != 0:
+        raise _mock_cable_loss_alignment_rejection(
+            f"仿真线损端口游标 {current_index} 与已提交进度 {expected_next} 不一致，"
+            "拒绝猜测或重置",
+            stage_task_id,
+        )
+    if expected_next == 0:
+        return
+    try:
+        port.align_cable_loss(
+            completed_path_frequencies=markers.completed_path_frequencies,
+            completed_paths=markers.completed_paths,
+        )
+    except (ConfigurationError, OSError, ValueError, TypeError) as error:
+        raise _mock_cable_loss_alignment_rejection(
+            f"Mock 线损续测游标无法按冻结序列对齐，拒绝开测: {error}",
+            stage_task_id,
+        ) from error
+
+
 def _wrap_resume_method_with_lease(
     use_case: Any,
     method_name: str,
@@ -997,6 +1203,9 @@ def _wrap_resume_method_with_lease(
     run_id: str,
     store: Any,
     stage_task_id: str,
+    grid: Any = None,
+    mock_prepared_run: Any = None,
+    mock_paths: Any = None,
 ) -> None:
     """让续测用例的测量入口在持有 S1.4b 租约时执行（调用方已持租约则直接复用）。"""
     original = getattr(use_case, method_name)
@@ -1016,6 +1225,20 @@ def _wrap_resume_method_with_lease(
             use_case._interruptions.lease = lease
             clean = False
             try:
+                if (
+                    method_name == "measure_all_frequencies"
+                    and mock_prepared_run is not None
+                    and mock_paths is not None
+                ):
+                    _align_mock_cable_loss_port_under_lease(
+                        use_case,
+                        prepared_run=mock_prepared_run,
+                        paths=mock_paths,
+                        store=store,
+                        stage_task_id=stage_task_id,
+                        grid=grid,
+                        lease=lease,
+                    )
                 result = original(*args, **kwargs)
                 clean = True
                 return result
@@ -1053,18 +1276,41 @@ class _NullLeaseContext(AbstractContextManager[Any]):
         return False
 
 
-def _simulation_root_for_paths(paths: Any) -> Path:
-    """推导 ``is_simulated_run`` 所需的 ``default_simulation_root``（不含 ``runs`` 层）。
+def _simulation_roots_for_paths(paths: Any) -> tuple[Path, ...]:
+    """按显式作用域推导受控仿真根（旧临时根 + 持久续测根，均不含 ``runs`` 层）。
 
-    仿真 worker 注入的 ``paths`` 是 ``PathService.simulation_paths``（其 ``root`` 本身即
-    ``<数据根>/temp/simulation_runs``）；正式路径服务则经 ``simulation_root`` 派生。
+    仿真 worker 注入的 ``paths`` 可能是 ``PathService.simulation_paths`` 或
+    ``PathService.simulation_resume_paths``；正式路径服务则同时派生旧临时根与持久根。
+    不再根据目录名推断作用域，正规数据根即使同名也保持正规根语义。
     """
     if isinstance(paths, PathService):
-        root = Path(paths.root).resolve()
-        if root.name == "simulation_runs" and root.parent.name == "temp":
-            return root
-        return Path(paths.simulation_root).resolve()
-    return Path(DEFAULT_PATHS.simulation_root).resolve()
+        if paths.scope is PathScope.SIMULATION:
+            return (
+                Path(paths.root).resolve(),
+                Path(paths.simulation_resume_root).resolve(),
+            )
+        if paths.scope is PathScope.SIMULATION_RESUME:
+            return (
+                Path(paths.simulation_root).resolve(),
+                Path(paths.root).resolve(),
+            )
+        return (
+            Path(paths.simulation_root).resolve(),
+            Path(paths.simulation_resume_root).resolve(),
+        )
+    if isinstance(paths, (tuple, list)):
+        return tuple(Path(item).resolve() for item in paths)
+    if paths is not None:
+        return (Path(paths).resolve(),)
+    return (
+        Path(DEFAULT_PATHS.simulation_root).resolve(),
+        Path(DEFAULT_PATHS.simulation_resume_root).resolve(),
+    )
+
+
+def _simulation_root_for_paths(paths: Any) -> Path:
+    """兼容旧调用方：返回第一个受控仿真根。"""
+    return _simulation_roots_for_paths(paths)[0]
 
 
 def _is_simulated_prepared_run(prepared_run: Any, paths: Any = None) -> bool:
@@ -1079,10 +1325,15 @@ def _is_simulated_prepared_run(prepared_run: Any, paths: Any = None) -> bool:
         or getattr(prepared_run, "run_id", None)
     )
     run_dir = getattr(prepared_run, "run_directory", None)
-    default_sim_root = _simulation_root_for_paths(paths)
-    if run_dir is not None and default_sim_root is not None:
-        if Path(run_dir).resolve().is_relative_to(Path(default_sim_root).resolve()):
-            return True
+    sim_roots = _simulation_roots_for_paths(paths)
+    if run_dir is not None:
+        resolved_run = Path(run_dir).resolve()
+        for sim_root in sim_roots:
+            try:
+                if resolved_run.is_relative_to(sim_root.resolve()):
+                    return True
+            except (OSError, RuntimeError, ValueError):
+                continue
     if repository is not None and callable(getattr(repository, "layout", None)):
         layout = repository.layout(run_id)
         if not Path(layout.manifest_path).is_file():
@@ -1093,18 +1344,127 @@ def _is_simulated_prepared_run(prepared_run: Any, paths: Any = None) -> bool:
             repository,
             run_id,
             run_directory=run_dir,
-            default_simulation_root=default_sim_root,
+            default_simulation_roots=sim_roots,
         )
     )
 
 
 def _simulation_root_has_container(default_simulation_root: Path, run_id: str) -> bool:
-    """判断 ``default_simulation_root/runs/<run_id>`` 是否存在真实仿真容器目录。"""
+    """判断受控仿真根 ``<root>/runs/<run_id>`` 是否存在真实仿真容器目录。"""
     if not run_id or Path(run_id).name != run_id or "/" in run_id or "\\" in run_id:
         return False
     root_resolved = Path(default_simulation_root).resolve()
     candidate = (root_resolved / "runs" / run_id).resolve()
     return candidate.is_dir() and candidate.is_relative_to(root_resolved)
+
+
+def _simulation_roots_have_container(simulation_roots: tuple[Path, ...], run_id: str) -> bool:
+    return any(_simulation_root_has_container(root, run_id) for root in simulation_roots)
+
+
+def _simulation_resume_scope_for_paths(paths: Any) -> PathService:
+    """返回并校验持久可续测 Mock 根作用域路径服务（受控根）。"""
+    if isinstance(paths, PathService):
+        return paths.require_isolated_simulation_resume()
+    if paths is not None:
+        return PathService(paths).require_isolated_simulation_resume()
+    return DEFAULT_PATHS.require_isolated_simulation_resume()
+
+
+def _controlled_mock_scope_for_run(
+    prepared_run: Any, paths: Any = None
+) -> PathService | None:
+    """返回受控持久根作用域；非受控 Mock 返回 None，身份/混根错误失败关闭。"""
+    from application.simulation_run import read_simulation_marker
+
+    repository = getattr(prepared_run, "run_repository", None)
+    run_id = (
+        getattr(getattr(prepared_run, "context", None), "run_id", None)
+        or getattr(prepared_run, "run_id", None)
+    )
+    run_dir_raw = getattr(prepared_run, "run_directory", None)
+    if repository is None or not run_id or run_dir_raw is None or paths is None:
+        return None
+    scope = _simulation_resume_scope_for_paths(paths)
+    expected_runs_root = scope.simulation_resume_runs_root
+    repo_root = getattr(repository, "root", None)
+    if repo_root is None or not same_absolute_path(repo_root, expected_runs_root):
+        return None
+    run_dir = Path(run_dir_raw)
+    if is_link_or_junction(run_dir):
+        raise RunNotResumable(
+            f"Mock 运行目录不能是符号链接或目录联接: {run_dir}"
+        )
+    try:
+        resolved_run = run_dir.resolve()
+    except (OSError, RuntimeError) as error:
+        raise RunNotResumable(f"无法解析 Mock 运行目录: {run_dir}") from error
+    expected_resolved = expected_runs_root.resolve()
+    inside_persistent = (
+        same_absolute_path(run_dir.parent, expected_runs_root)
+        and resolved_run.parent == expected_resolved
+        and resolved_run.is_relative_to(expected_resolved)
+    )
+    manifest_path = Path(repository.layout(run_id).manifest_path)
+    marker = None
+    if manifest_path.is_file():
+        marker = read_simulation_marker(repository, run_id)
+    if marker is None:
+        if inside_persistent:
+            raise RunNotResumable(
+                f"持久 Mock 根下的运行 {run_id} 缺少已登记的仿真标记，拒绝按正式或 Mock 续测处理"
+            )
+        return None
+    if not inside_persistent:
+        return None
+    return scope
+
+
+def _load_mock_frozen_readings_for_run(
+    run_repository: Any,
+    run_id: str,
+    *,
+    paths: Any,
+    expected_frequencies_ghz: Any = None,
+) -> dict[MeasurementType, Any]:
+    """按显式受控持久根读取并核对 Mock 容器冻结读数，拒绝混根与越界。"""
+    from app.simulation_runtime import load_frozen_simulation_readings
+
+    scope = _simulation_resume_scope_for_paths(paths)
+    repo_root = getattr(run_repository, "root", None)
+    if repo_root is None:
+        raise ConfigurationError(
+            "Mock 续测必须绑定受控持久根运行仓储；拒绝从其它运行根读取冻结读数"
+        )
+    scope.require_controlled_simulation_resume_runs_root(repo_root)
+    expected_runs_root = scope.simulation_resume_runs_root
+    run_id = str(run_id or "")
+    if not run_id or Path(run_id).name != run_id or "/" in run_id or "\\" in run_id:
+        raise ConfigurationError(f"非法 Mock 运行标识: {run_id!r}")
+    layout = run_repository.layout(run_id)
+    run_directory = Path(layout.run_directory)
+    if is_link_or_junction(run_directory):
+        raise ConfigurationError(
+            f"Mock 运行 {run_id} 容器不能是符号链接或目录联接，拒绝跨根命中"
+        )
+    try:
+        resolved_run = run_directory.resolve()
+    except (OSError, RuntimeError) as error:
+        raise ConfigurationError(f"无法解析 Mock 运行容器: {run_directory}") from error
+    expected_resolved = expected_runs_root.resolve()
+    if (
+        not same_absolute_path(run_directory.parent, expected_runs_root)
+        or resolved_run.parent != expected_resolved
+        or not resolved_run.is_relative_to(expected_resolved)
+    ):
+        raise ConfigurationError(
+            f"Mock 运行 {run_id} 不在受控持久根容器内，拒绝跨根命中"
+        )
+    return load_frozen_simulation_readings(
+        run_repository,
+        run_id,
+        expected_frequencies_ghz=expected_frequencies_ghz,
+    )
 
 
 def _is_simulated_container_repository(
@@ -1130,13 +1490,22 @@ def _is_simulated_container_repository(
             repository,
             run_id,
             run_directory=run_dir,
-            default_simulation_root=default_simulation_root,
+            default_simulation_roots=(
+                default_simulation_root
+                if isinstance(default_simulation_root, (tuple, list))
+                else (Path(default_simulation_root),)
+            ),
         )
     )
 
 
 def _bind_resume_use_case_lease_calls(
-    use_case: Any, options: dict[str, Any], *, is_cable_loss: bool = False
+    use_case: Any,
+    options: dict[str, Any],
+    *,
+    is_cable_loss: bool = False,
+    mock_prepared_run: Any = None,
+    mock_paths: Any = None,
 ) -> Any:
     if is_cable_loss:
         _wrap_cable_loss_idempotent_refresh(use_case)
@@ -1151,6 +1520,9 @@ def _bind_resume_use_case_lease_calls(
             run_id=use_case.run_id,
             store=options["store"],
             stage_task_id=options["stage_task_id"],
+            grid=options.get("grid"),
+            mock_prepared_run=mock_prepared_run,
+            mock_paths=mock_paths,
         )
     return use_case
 
@@ -1174,6 +1546,69 @@ def create_cable_loss_measurement(
     或仿真结果成为真实设备续测依据。
     """
     prepared_run = require_run_contract(prepared_run)
+    mock_scope = (
+        _controlled_mock_scope_for_run(
+            prepared_run, callbacks.get("paths")
+        )
+        if enable_resume_archive
+        else None
+    )
+    if mock_scope is not None:
+        # 受控持久 Mock 根启用线损断点存档：容器自包含冻结配置、校准与读数快照，
+        # 重建测量前按受控根与运行标记核对三份冻结读数，只使用调用方注入的仿真端口，
+        # 绝不打开任何真实仪器。
+        _ensure_run_snapshots_are_intact(prepared_run)
+        _load_mock_frozen_readings_for_run(
+            prepared_run.run_repository,
+            prepared_run.context.run_id,
+            paths=mock_scope,
+            expected_frequencies_ghz=tuple(
+                float(value)
+                for value in prepared_run.configuration.test_plan.frequencies
+            ),
+        )
+        resume_options = _prepare_resume_options(
+            prepared_run,
+            mock_scope,
+            "cable_loss",
+            session_ownership=callbacks.get("session_ownership"),
+        )
+        callbacks["paths"] = mock_scope
+        callbacks.update(
+            run_id=prepared_run.context.run_id,
+            run_directory=prepared_run.run_directory,
+        )
+        callbacks["owns_measurement_port"] = False
+        callbacks.setdefault(
+            "result_repository", FileMeasurementResultRepository(paths=mock_scope)
+        )
+        callbacks.setdefault("event_sink", _CallbackEventSink(callbacks))
+        request_overrides = {
+            "stage_recorder": resume_options["stage_recorder"],
+            "archival_service": resume_options["archival_service"],
+        }
+        request = CableLossMeasurementRequest(
+            **{
+                **_request_kwargs(prepared_run, callbacks),
+                **request_overrides,
+            }
+        )
+        use_case = CableLossUseCase(
+            request,
+            sleep_fn=callbacks.get("sleep_fn"),
+            resume_store=resume_options["store"],
+            stage_task_id=resume_options["stage_task_id"],
+            grid=resume_options["grid"],
+            lease=callbacks.get("resume_lease"),
+            session_ownership=resume_options["ownership"],
+        )
+        return _bind_resume_use_case_lease_calls(
+            use_case,
+            resume_options,
+            is_cable_loss=True,
+            mock_prepared_run=prepared_run,
+            mock_paths=mock_scope,
+        )
     callbacks.update(
         run_id=prepared_run.context.run_id,
         run_directory=prepared_run.run_directory,
@@ -1577,6 +2012,174 @@ class _ManagedWriteResumeManagementService(ResumeManagementService):
         return detail
 
 
+class _MockResumeManagementService(_ManagedWriteResumeManagementService):
+    """Mock 模式管理写入：只允许受控持久根合法容器，重启后保留 Mock 身份与冻结读数。
+
+    管理动作与正式模式共享同一 ``ResumeManagementService`` 规则，但 Mock 模式必须额外
+    核对目标容器具备受控根、已登记仿真标记与可核对冻结读数；``restart_task`` 在通用
+    新容器创建成功后再冻结同一份标记/读数快照并登记 manifest，避免在持久根里留下
+    没有仿真身份、无法续测也无法由正式入口接收的半成品容器。任何材料化失败都撤销
+    本次新建且尚未开始的容器。
+    """
+
+    _mock_scope: PathService | None = None
+
+    def _require_mock_management_target(self, stage_task_id: Any) -> str:
+        from application.resume.management_service import ResumeManagementError
+
+        try:
+            run_id, _stage = parse_stage_task_id(stage_task_id)
+        except (ResumeContractError, TypeError, ValueError) as error:
+            raise ResumeManagementError(
+                f"Mock 管理目标阶段任务标识非法: {stage_task_id!r}",
+                reason_code="mock_run_not_in_controlled_root",
+            ) from error
+        try:
+            _load_mock_frozen_readings_for_run(
+                self.run_repository,
+                run_id,
+                paths=self._mock_scope,
+            )
+        except RunNotResumable as error:
+            raise ResumeManagementError(
+                str(error), reason_code="simulation_marker_unverifiable"
+            ) from error
+        except SimulationReadingsError as error:
+            raise ResumeManagementError(
+                str(error), reason_code="simulation_frozen_readings_invalid"
+            ) from error
+        except _RECOVERY_BOUNDARY_ERRORS as error:
+            raise ResumeManagementError(
+                str(error), reason_code="mock_run_not_in_controlled_root"
+            ) from error
+        return run_id
+
+    def rename_task(self, request: Any) -> Any:
+        if isinstance(request, RenameResumeTaskRequest):
+            self._require_mock_management_target(request.stage_task_id)
+        return super().rename_task(request)
+
+    def delete_task(self, request: Any) -> None:
+        if isinstance(request, DeleteResumeTaskRequest):
+            self._require_mock_management_target(request.stage_task_id)
+        return super().delete_task(request)
+
+    def _capture_mock_material(self, run_id: str) -> tuple[Any, tuple[tuple[Any, bytes], ...]]:
+        from application.simulation_run import (
+            frozen_simulation_readings_path,
+            read_simulation_marker,
+        )
+        from infrastructure.persistence.resume_files import read_verified_bytes_snapshot
+
+        marker = read_simulation_marker(self.run_repository, run_id)
+        if marker is None:
+            raise RunNotResumable(f"运行 {run_id} 缺少已登记的仿真运行标记")
+        layout = self.run_repository.layout(run_id)
+        run_directory = Path(layout.run_directory).resolve()
+        snapshots: list[tuple[Any, bytes]] = []
+        for digest in marker.readings:
+            relative = frozen_simulation_readings_path(digest.measurement_type)
+            target = run_directory / Path(*relative.split("/"))
+            raw = read_verified_bytes_snapshot(
+                target,
+                expected_sha256=digest.readings_sha256,
+                expected_size_bytes=digest.readings_size_bytes,
+                allowed_root=run_directory,
+            )
+            snapshots.append((digest, raw))
+        return marker, tuple(snapshots)
+
+    def _freeze_mock_material(
+        self,
+        new_run_id: str,
+        marker: Any,
+        snapshots: tuple[tuple[Any, bytes], ...],
+    ) -> None:
+        from application.simulation_run import (
+            SIMULATION_MARKER_PATH,
+            SimulationMarker,
+            frozen_simulation_readings_path,
+        )
+        from infrastructure.persistence.resume_files import write_frozen_bytes_snapshot
+
+        if self._mock_scope is None:
+            raise ResumeManagementError(
+                f"Mock 重启目标 {new_run_id} 缺少受控持久根作用域",
+                reason_code="mock_run_not_in_controlled_root",
+            )
+        scope = self._mock_scope.require_isolated_simulation_resume()
+        expected_runs_root = scope.simulation_resume_runs_root
+        scope.require_controlled_simulation_resume_runs_root(
+            getattr(self.run_repository, "root", None)
+        )
+        layout = self.run_repository.layout(new_run_id)
+        new_directory = Path(layout.run_directory).resolve()
+        if (
+            is_link_or_junction(layout.run_directory)
+            or not same_absolute_path(layout.run_directory.parent, expected_runs_root)
+            or new_directory.parent != expected_runs_root.resolve()
+            or not new_directory.is_relative_to(expected_runs_root.resolve())
+        ):
+            raise ResumeManagementError(
+                f"Mock 重启目标 {new_run_id} 不在受控持久根内",
+                reason_code="mock_run_not_in_controlled_root",
+            )
+        for digest, raw in snapshots:
+            relative = frozen_simulation_readings_path(digest.measurement_type)
+            target = new_directory / Path(*relative.split("/"))
+            write_frozen_bytes_snapshot(
+                target, raw, allowed_root=new_directory, overwrite=False
+            )
+            self.run_repository.register_file(
+                new_run_id,
+                relative,
+                description="冻结仿真读数快照",
+            )
+        new_marker = SimulationMarker(
+            schema_version=marker.schema_version,
+            run_id=new_run_id,
+            created_at=utc_now_iso(),
+            time_scale=marker.time_scale,
+            snapshot_name=marker.snapshot_name,
+            readings=marker.readings,
+        )
+        relative = self.run_repository.write_run_json(
+            new_run_id, SIMULATION_MARKER_PATH, new_marker.to_document()
+        )
+        self.run_repository.register_file(
+            new_run_id, relative, description="仿真运行标记"
+        )
+
+    def restart_task(self, request: Any) -> Any:
+        from application.resume.management_service import ResumeManagementError
+        from application.run_service import discard_unstarted_run
+
+        if isinstance(request, RestartResumeTaskRequest):
+            original_run_id = self._require_mock_management_target(
+                request.original_stage_task_id
+            )
+            marker, snapshots = self._capture_mock_material(original_run_id)
+            detail = super().restart_task(request)
+            new_run_id = detail.summary.identity.run_id
+            try:
+                self._freeze_mock_material(new_run_id, marker, snapshots)
+            except builtins.Exception as error:
+                try:
+                    discard_unstarted_run(self.run_repository, new_run_id)
+                except builtins.Exception as cleanup_error:
+                    error.add_note(
+                        f"Mock 重启材料化失败后撤销新容器也失败: {cleanup_error}"
+                    )
+                if isinstance(error, ResumeManagementError):
+                    raise
+                raise ResumeManagementError(
+                    f"Mock 重新开始容器无法冻结仿真标记/读数，已撤销: {error}",
+                    reason_code="mock_restart_materialization_failed",
+                ) from error
+            return detail
+        return super().restart_task(request)
+
+
 def create_resume_management_service(
     *,
     store: Any = None,
@@ -1584,6 +2187,7 @@ def create_resume_management_service(
     ownership: Any = None,
     storage_locks: Any = None,
     clock: Callable[[], str] | None = None,
+    mock_scope: PathService | None = None,
 ) -> ResumeManagementService:
     """装配 S1.4b/e 管理写入服务（只含 S1.1 端口方法，无端口外继续旁路）。
 
@@ -1594,10 +2198,17 @@ def create_resume_management_service(
     resolved_ownership = ownership or create_resume_session_ownership(
         run_repository=run_repository
     )
+    if mock_scope is not None:
+        mock_scope = mock_scope.require_isolated_simulation_resume()
     default_store = (
         store if store is not None else _RoutedDefaultManagementStore(run_repository)
     )
-    return _ManagedWriteResumeManagementService(
+    service_type = (
+        _MockResumeManagementService
+        if mock_scope is not None
+        else _ManagedWriteResumeManagementService
+    )
+    service = service_type(
         default_store,
         ownership=resolved_ownership,
         storage_locks=storage_locks if storage_locks is not None else run_repository,
@@ -1610,6 +2221,9 @@ def create_resume_management_service(
             Path(db_path), create_schema=True
         ),
     )
+    if isinstance(service, _MockResumeManagementService):
+        service._mock_scope = mock_scope
+    return service
 
 
 def build_frozen_prepared_run(
@@ -1691,10 +2305,14 @@ def create_resume_safety_gate(
       仿真端口（不打开任何 VISA 资源）；硬件模式从任务副本冻结硬件快照装配，且仍受
       ``connect_instruments`` 的运行快照校验与仿真标记拒绝约束。
     """
+    if mode not in ("hardware", "simulation", "mock"):
+        raise ValueError(f"未知续测模式: {mode!r}")
     resolved_ownership = ownership or create_resume_session_ownership(
         run_repository=run_repository
     )
     resolved_paths = paths or DEFAULT_PATHS
+    if mode == "mock":
+        resolved_paths = _simulation_resume_scope_for_paths(resolved_paths)
 
     def _store_for_run_resolver(run_id: str) -> Any:
         if store_for_run is not None:
@@ -1713,6 +2331,65 @@ def create_resume_safety_gate(
     def _connect_port(request: ResumeSessionRequest) -> Any:
         if instrument_port_factory is not None:
             return instrument_port_factory(request)
+        if mode == "mock":
+            grid = None
+            try:
+                snapshot = request.store.read_formal_publish_snapshot(request.stage_task_id)
+                candidate_grid = snapshot.get("grid") if isinstance(snapshot, Mapping) else None
+                if isinstance(candidate_grid, PlannedMeasurementGrid):
+                    grid = candidate_grid
+            except (OSError, ValueError, KeyError, TypeError):
+                grid = None
+            expected_frequencies = (
+                tuple(grid.frequencies) if grid is not None else None
+            )
+            try:
+                readings = _load_mock_frozen_readings_for_run(
+                    run_repository,
+                    request.run_id,
+                    paths=resolved_paths,
+                    expected_frequencies_ghz=expected_frequencies,
+                )
+            except (ConfigurationError, OSError, ValueError, TypeError) as error:
+                raise ResumeSafetyGateError(
+                    f"Mock 续测冻结输入不可核对，拒绝连接/重建端口: {error}",
+                    stage_task_id=request.stage_task_id,
+                    reason_code="simulation_frozen_readings_invalid",
+                    blocking_reasons=("simulation_frozen_readings_invalid",),
+                ) from error
+            from instrument.simulation_port import SimulationRunPort
+
+            sim_port = SimulationRunPort(
+                {
+                    stage: item.readings
+                    for stage, item in readings.items()
+                }
+            )
+            sim_stage_types = {
+                "cable_loss": MeasurementType.CABLE_LOSS,
+                "driver_mapping": MeasurementType.DRIVER_POWER_MAPPING,
+                "amplifier": MeasurementType.AMPLIFIER,
+            }
+            sim_port.activate(
+                sim_stage_types.get(request.stage, MeasurementType.CABLE_LOSS)
+            )
+            if request.stage == "cable_loss":
+                try:
+                    progress = request.store.read_progress(request.stage_task_id)
+                    markers = progress.markers
+                    sim_port.align_cable_loss(
+                        completed_path_frequencies=markers.completed_path_frequencies,
+                        completed_paths=markers.completed_paths,
+                    )
+                except (OSError, ValueError, TypeError, RuntimeError) as error:
+                    sim_port.close_all()
+                    raise ResumeSafetyGateError(
+                        f"Mock 线损续测游标无法按冻结序列对齐，拒绝开测: {error}",
+                        stage_task_id=request.stage_task_id,
+                        reason_code="simulation_frozen_readings_invalid",
+                        blocking_reasons=("simulation_frozen_readings_invalid",),
+                    ) from error
+            return sim_port
         if mode == "simulation":
             if simulation_readings is not None:
                 from instrument.simulation_port import SimulationRunPort
@@ -1754,7 +2431,7 @@ def create_resume_safety_gate(
             return connect_instruments(prepared)
         reject_simulated_prepared_run(
             prepared,
-            default_simulation_root=_simulation_root_for_paths(resolved_paths),
+            default_simulation_roots=_simulation_roots_for_paths(resolved_paths),
         )
         return create_measurement_port(
             dict(request.hardware_config),
@@ -1953,10 +2630,11 @@ def create_resume_safety_gate(
         safe_start_power_dbm=safe_start_power_dbm,
         stage_probe=stage_probe,
     )
-    gate.paths = paths
+    gate.paths = resolved_paths
     gate._real_device_resume_enabled = bool(real_device_resume_enabled)
+    gate._mock_mode = mode == "mock"
     gate._simulation_or_injected_ports = bool(
-        mode == "simulation"
+        mode in ("simulation", "mock")
         or instrument_port_factory is not None
         or session_factory is not None
     )
@@ -1981,6 +2659,7 @@ class _ProductionResumeSafetyGate(ResumeSafetyGate):
     _recovery_call_options: Mapping[str, Any] | None = None
     _real_device_resume_enabled: bool = False
     _simulation_or_injected_ports: bool = False
+    _mock_mode: bool = False
 
     def _real_device_resume_refusal(self, sid: str) -> ResumeSafetyGateError:
         return ResumeSafetyGateError(
@@ -2033,10 +2712,51 @@ class _ProductionResumeSafetyGate(ResumeSafetyGate):
             report=self._b6_safety_report(sid, reason),
         )
 
+    def _require_mock_stage_task(self, run_id: str, sid: str) -> None:
+        """Mock 模式显式继续前核对受控根、身份、冻结读数与阶段范围（零租约零写）。"""
+        _run_id, stage = parse_stage_task_id(sid)
+        if stage != "cable_loss":
+            raise ResumeSafetyGateError(
+                f"Mock 模式当前只交付线损续测，拒绝阶段 {stage!r} 的续测请求",
+                stage_task_id=sid,
+                reason_code="mock_stage_not_resumable",
+                blocking_reasons=("mock_stage_not_resumable",),
+            )
+        try:
+            _load_mock_frozen_readings_for_run(
+                self.run_repository,
+                run_id,
+                paths=getattr(self, "paths", None),
+            )
+        except RunNotResumable as error:
+            raise ResumeSafetyGateError(
+                f"无法证明运行 {run_id} 的 Mock 身份或标记完整，拒绝续测: {error}",
+                stage_task_id=sid,
+                reason_code="simulation_marker_unverifiable",
+                blocking_reasons=("simulation_marker_unverifiable",),
+            ) from error
+        except SimulationReadingsError as error:
+            raise ResumeSafetyGateError(
+                f"运行 {run_id} 的冻结 Mock 读数快照不可核对，拒绝续测: {error}",
+                stage_task_id=sid,
+                reason_code="simulation_frozen_readings_invalid",
+                blocking_reasons=("simulation_frozen_readings_invalid",),
+            ) from error
+        except (ConfigurationError, OSError, ValueError, TypeError) as error:
+            raise ResumeSafetyGateError(
+                f"运行 {run_id} 不在受控 Mock 持久根或身份不明，拒绝续测: {error}",
+                stage_task_id=sid,
+                reason_code="mock_run_not_in_controlled_root",
+                blocking_reasons=("mock_run_not_in_controlled_root",),
+            ) from error
+
     def _reject_simulated_stage_task(self, run_id: str, sid: str) -> None:
         """仿真运行（或仿真标记不可核验）绝不作为真实设备续测依据（失败关闭，零租约零写）。"""
-        default_sim_root = _simulation_root_for_paths(getattr(self, "paths", None))
-        if _simulation_root_has_container(default_sim_root, run_id):
+        if self._mock_mode:
+            self._require_mock_stage_task(run_id, sid)
+            return
+        sim_roots = _simulation_roots_for_paths(getattr(self, "paths", None))
+        if _simulation_roots_have_container(sim_roots, run_id):
             raise ResumeSafetyGateError(
                 f"运行 {run_id} 是仿真根下的一次性仿真运行：仿真结果不得作为真实设备续测依据",
                 stage_task_id=sid,
@@ -2045,7 +2765,7 @@ class _ProductionResumeSafetyGate(ResumeSafetyGate):
             )
         try:
             is_sim = _is_simulated_container_repository(
-                self.run_repository, run_id, default_sim_root
+                self.run_repository, run_id, sim_roots
             )
         except _RECOVERY_BOUNDARY_ERRORS as error:
             raise ResumeSafetyGateError(
@@ -2062,8 +2782,34 @@ class _ProductionResumeSafetyGate(ResumeSafetyGate):
                 blocking_reasons=("simulation_run_not_resume_basis",),
             )
 
+    def _mock_mode_check(self, run_id: str, sid: str) -> None:
+        """Mock 安全门的零租约、零写前置核对；非法身份/冻结输入直接拒绝。"""
+        self._require_mock_stage_task(run_id, sid)
+
     def explicit_continue(self, request: Any, **kwargs: Any) -> Any:
         owner = self._recovery_owner
+        if self._mock_mode:
+            # 显式继续（含发布恢复窗口）在进入租约前先核对模式、阶段与冻结输入；
+            # 拒绝分支保持零租约、零库写、零仪器调用。
+            opts = self._coerce_options(
+                request,
+                **{
+                    k: kwargs[k]
+                    for k in (
+                        "dut_confirmed",
+                        "original_data_applicable",
+                        "config_action",
+                        "config_mismatch_observed",
+                        "calibration_source_changed",
+                        "restart_request",
+                    )
+                    if k in kwargs
+                },
+            )
+            if opts.config_action != "new_task":
+                sid = opts.stage_task_id
+                run_id, _stage = parse_stage_task_id(sid)
+                self._mock_mode_check(run_id, sid)
         if owner is not None and kwargs.get("lease") is None:
             opts = self._coerce_options(
                 request,
@@ -2136,6 +2882,9 @@ class _ProductionResumeSafetyGate(ResumeSafetyGate):
         return super().explicit_continue(request, **kwargs)
 
     def _continue_held(self, lease: Any, opts: Any, **kwargs: Any) -> Any:
+        if self._mock_mode:
+            run_id, _stage = parse_stage_task_id(opts.stage_task_id)
+            self._reject_simulated_stage_task(run_id, opts.stage_task_id)
         owner = self._recovery_owner
         config_action = getattr(opts, "config_action", None)
         if owner is None or config_action == "new_task":
@@ -3017,19 +3766,52 @@ class _ReadOnlyContainerStoreRouter:
             return Path(self._layout_repository.layout(run_id).resume_store_path)
         return Path(root) / run_id / "resume.sqlite3"
 
+    def _controlled_db_path(self, root: Path, run_id: str) -> Path | None:
+        """返回受控根内且不经过链接/联接的库路径；越界、别名或非候选返回 None。"""
+        if is_link_or_junction(root) or not root.is_dir():
+            return None
+        db_path = self._db_path_for(root, run_id)
+        run_directory = db_path.parent
+        if is_link_or_junction(run_directory) or is_link_or_junction(db_path):
+            return None
+        try:
+            resolved_root = root.resolve()
+            resolved_run = run_directory.resolve()
+            resolved_db = db_path.resolve()
+        except (OSError, RuntimeError):
+            return None
+        if (
+            not same_absolute_path(run_directory.parent, root)
+            or resolved_run.parent != resolved_root
+            or not resolved_run.is_relative_to(resolved_root)
+            or not same_absolute_path(db_path.parent, run_directory)
+            or resolved_db.parent != resolved_run
+            or not resolved_db.is_relative_to(resolved_run)
+        ):
+            return None
+        try:
+            info = os.stat(db_path, follow_symlinks=False)
+        except FileNotFoundError:
+            info = None
+        except OSError:
+            return None
+        if info is not None and info.st_nlink > 1:
+            return None
+        return db_path
+
     def _existing_db_paths(self) -> tuple[Path, ...]:
         seen: set[str] = set()
         paths: list[Path] = []
         for root in self._roots:
-            if not root.is_dir():
+            if is_link_or_junction(root) or not root.is_dir():
                 continue
             for child in sorted(root.iterdir(), key=lambda item: item.name):
-                if not child.is_dir() or child.is_symlink():
+                if not child.is_dir() or is_link_or_junction(child):
                     continue
-                db_path = self._db_path_for(root, child.name)
-                if not db_path.is_file():
+                db_path = self._controlled_db_path(root, child.name)
+                if db_path is None or not db_path.is_file():
                     continue
-                key = str(db_path.resolve())
+                key = os.path.normcase(os.path.abspath(str(db_path.resolve())))
                 if key not in seen:
                     seen.add(key)
                     paths.append(db_path)
@@ -3043,8 +3825,8 @@ class _ReadOnlyContainerStoreRouter:
     def _store_for_sid(self, stage_task_id: str) -> SqliteResumeStore:
         run_id, _stage = parse_stage_task_id(stage_task_id)
         for root in self._roots:
-            db_path = self._db_path_for(root, run_id)
-            if db_path.is_file():
+            db_path = self._controlled_db_path(root, run_id)
+            if db_path is not None and db_path.is_file():
                 return self._store_for_db(db_path)
         raise ResumeStoreError(
             f"续测 SQLite 库不存在: {run_id}",
@@ -3141,14 +3923,29 @@ class ProductionResumeServices:
         discovery_roots: tuple[Path, ...] | None = None,
         paths: PathService | None = None,
         simulation_paths: PathService | None = None,
+        simulation_resume_paths: PathService | None = None,
         safety_gate_factory: Callable[..., Any] | None = None,
         ledger_sink: Callable[[Mapping[str, Any]], Any] | None = None,
         real_device_resume_enabled: bool = False,
+        mode: str = "formal",
     ) -> None:
+        if mode not in ("formal", "hardware", "mock", "simulation_mock"):
+            raise ValueError(f"未知续测服务模式: {mode!r}")
+        self.mode = "mock" if mode in ("mock", "simulation_mock") else "formal"
         self.runs_root = Path(runs_root)
         self.run_repository = run_repository
         self.paths = paths
         self.simulation_paths = simulation_paths
+        self.simulation_resume_paths = simulation_resume_paths
+        if self.mode == "mock":
+            candidate = (
+                simulation_resume_paths
+                if simulation_resume_paths is not None
+                else paths if paths is not None else DEFAULT_PATHS
+            )
+            self._mock_scope = _simulation_resume_scope_for_paths(candidate)
+        else:
+            self._mock_scope = None
         self.real_device_resume_enabled = bool(real_device_resume_enabled)
         self.ownership = (
             ownership
@@ -3158,11 +3955,22 @@ class ProductionResumeServices:
         self._external_ledger_sink = ledger_sink
         self.ledger_entries: list[dict[str, Any]] = []
         self._safety_gate_factory = safety_gate_factory
-        roots = (
-            tuple(discovery_roots)
-            if discovery_roots is not None
-            else (self.runs_root,)
-        )
+        if self.mode == "mock" and self._mock_scope is not None:
+            expected_discovery_root = self._mock_scope.simulation_resume_runs_root
+            if discovery_roots is not None and any(
+                not same_absolute_path(root, expected_discovery_root)
+                for root in discovery_roots
+            ):
+                raise ConfigurationError(
+                    "Mock 续测发现根必须绑定显式持久根运行目录"
+                )
+            roots = (Path(expected_discovery_root),)
+        else:
+            roots = (
+                tuple(discovery_roots)
+                if discovery_roots is not None
+                else (self.runs_root,)
+            )
         self.discovery_store = _ReadOnlyContainerStoreRouter(
             roots, layout_repository=run_repository
         )
@@ -3171,6 +3979,7 @@ class ProductionResumeServices:
             run_repository=run_repository,
             ownership=self.ownership,
             storage_locks=run_repository,
+            mock_scope=self._mock_scope if self.mode == "mock" else None,
         )
         self._startup_hook_lock = threading.Lock()
         self._startup_hook_completed = False
@@ -3218,13 +4027,38 @@ class ProductionResumeServices:
         return self
 
     # -- ResumeManagementPort 形状便利方法（委托自身 management） --------------
+    def _guard_management_target(self, stage_task_id: Any) -> None:
+        """管理入口按显式模式拒绝跨模式/越界目标，校验失败保持零写入。"""
+        from application.resume.management_service import ResumeManagementError
+
+        try:
+            run_id, _stage = parse_stage_task_id(stage_task_id)
+        except (ResumeContractError, TypeError, ValueError) as error:
+            raise ResumeManagementError(
+                f"管理目标阶段任务标识非法: {stage_task_id!r}",
+                reason_code="stage_task_identity_invalid",
+            ) from error
+        reason = self._target_refusal_reason(run_id)
+        if reason is not None:
+            raise ResumeManagementError(
+                f"管理目标 {stage_task_id} 不属于当前显式模式受控根: {reason}",
+                reason_code=reason,
+                blocking_reasons=(reason,),
+            )
+
     def rename_task(self, request: RenameResumeTaskRequest) -> Any:
+        if isinstance(request, RenameResumeTaskRequest):
+            self._guard_management_target(request.stage_task_id)
         return self.management.rename_task(request)
 
     def delete_task(self, request: DeleteResumeTaskRequest) -> None:
+        if isinstance(request, DeleteResumeTaskRequest):
+            self._guard_management_target(request.stage_task_id)
         return self.management.delete_task(request)
 
     def restart_task(self, request: RestartResumeTaskRequest) -> Any:
+        if isinstance(request, RestartResumeTaskRequest):
+            self._guard_management_target(request.original_stage_task_id)
         return self.management.restart_task(request)
 
     def create_safety_gate(self, **overrides: Any) -> ResumeSafetyGate:
@@ -3243,7 +4077,10 @@ class ProductionResumeServices:
             real_device_resume_enabled=self.real_device_resume_enabled,
             path2_confirm_fn=_unconfirmed_path2_default,
         )
-        if self.paths is not None:
+        if self.mode == "mock":
+            kwargs["mode"] = "mock"
+            kwargs["paths"] = self._mock_scope
+        elif self.paths is not None:
             kwargs["paths"] = self.paths
         kwargs.update(overrides)
         if self._safety_gate_factory is not None:
@@ -3327,21 +4164,43 @@ class ProductionResumeServices:
         return _simulation_root_for_paths(self.paths)
 
     def _simulation_refusal_reason(self, run_id: str) -> str | None:
-        """返回仿真拒续原因码；非仿真目标返回 ``None``，标记不可核验一律失败关闭。"""
-        if _simulation_root_has_container(self._default_simulation_root(), run_id):
+        """返回正式模式对仿真目标的拒续原因；非仿真目标返回 ``None``。"""
+        sim_roots = _simulation_roots_for_paths(self.paths)
+        if _simulation_roots_have_container(sim_roots, run_id):
             return "simulation_run_not_resume_basis"
         try:
             if _is_simulated_container_repository(
-                self.run_repository, run_id, self._default_simulation_root()
+                self.run_repository, run_id, sim_roots
             ):
                 return "simulation_run_not_resume_basis"
             return None
         except _RECOVERY_BOUNDARY_ERRORS:
             return "simulation_marker_unverifiable"
 
+    def _mock_refusal_reason(self, run_id: str) -> str | None:
+        """返回 Mock 模式对目标身份/冻结输入的拒续原因；合法受控容器返回 None。"""
+        try:
+            _load_mock_frozen_readings_for_run(
+                self.run_repository,
+                run_id,
+                paths=self._mock_scope,
+            )
+        except RunNotResumable:
+            return "simulation_marker_unverifiable"
+        except SimulationReadingsError:
+            return "simulation_frozen_readings_invalid"
+        except _RECOVERY_BOUNDARY_ERRORS:
+            return "mock_run_not_in_controlled_root"
+        return None
+
+    def _target_refusal_reason(self, run_id: str) -> str | None:
+        if self.mode == "mock":
+            return self._mock_refusal_reason(run_id)
+        return self._simulation_refusal_reason(run_id)
+
     def _is_simulation_target(self, run_id: str) -> bool:
-        """判断目标容器是否应按仿真拒绝续测（含仿真标记损坏失败关闭）。"""
-        return self._simulation_refusal_reason(run_id) is not None
+        """目标是否需要拒绝进入本服务的恢复调度（含身份不可核验失败关闭）。"""
+        return self._target_refusal_reason(run_id) is not None
 
     @staticmethod
     def _simulation_refused_outcome(
@@ -3488,14 +4347,17 @@ class ProductionResumeServices:
         return _sink
 
     def _paths_for_run(self, run_id: str) -> PathService:
-        sim_root = (
-            self.simulation_paths.root.resolve()
-            if self.simulation_paths is not None
-            else None
-        )
+        if self.mode == "mock" and self._mock_scope is not None:
+            return self._mock_scope
         run_dir = (Path(self.run_repository.root) / run_id).resolve()
-        if sim_root is not None and (sim_root == run_dir or sim_root in run_dir.parents):
-            return self.simulation_paths
+        for candidate in (self.simulation_resume_paths, self.simulation_paths):
+            if candidate is None:
+                continue
+            sim_root = candidate.root.resolve()
+            if sim_root == run_dir or sim_root in run_dir.parents:
+                return candidate
+        if self.mode == "mock" and self._mock_scope is not None:
+            return self._mock_scope
         if self.paths is not None:
             return self.paths
         root = Path(self.run_repository.root).resolve()
@@ -4018,8 +4880,12 @@ class ProductionResumeServices:
         retry_failed: bool = False,
         repair: bool = False,
     ) -> ResumeRecoveryOutcome:
-        run_id, _stage = parse_stage_task_id(stage_task_id)
-        sim_reason = self._simulation_refusal_reason(run_id)
+        run_id, stage = parse_stage_task_id(stage_task_id)
+        if self.mode == "mock" and stage != "cable_loss":
+            return self._simulation_refused_outcome(
+                entry, stage_task_id, "mock_stage_not_resumable"
+            )
+        sim_reason = self._target_refusal_reason(run_id)
         if sim_reason is not None:
             return self._simulation_refused_outcome(entry, stage_task_id, sim_reason)
         ro_store = open_resume_store(
@@ -4125,9 +4991,12 @@ class ProductionResumeServices:
         if path2_confirmed is not None:
             opts = replace(opts, path2_confirmed=bool(path2_confirmed))
         sid = opts.stage_task_id
-        run_id, _stage = parse_stage_task_id(sid)
-
-        sim_reason = self._simulation_refusal_reason(run_id)
+        run_id, stage = parse_stage_task_id(sid)
+        if self.mode == "mock" and stage != "cable_loss":
+            return self._simulation_refused_outcome(
+                "explicit_continue", sid, "mock_stage_not_resumable"
+            )
+        sim_reason = self._target_refusal_reason(run_id)
         if sim_reason is not None:
             return self._simulation_refused_outcome("explicit_continue", sid, sim_reason)
 

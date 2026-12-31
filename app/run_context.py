@@ -129,12 +129,21 @@ def load_prepared_run(
         raise FileNotFoundError(f"运行不存在或结构不完整: {run_id}")
     ensure_run_resumable(repository.load_manifest(run_id))
     # 仿真运行是一次性运行：不提供“加载运行”恢复入口，也不能被当成真机运行继续
-    # 测量。标记缺失/损坏时失败关闭；生产默认仿真根下的目录按仿真运行拒绝。
+    # 测量。标记缺失/损坏时失败关闭；旧临时仿真根与持久 Mock 根下的目录都按仿真拒绝。
+    default_roots = (
+        DEFAULT_PATHS.simulation_root,
+        DEFAULT_PATHS.simulation_resume_root,
+    )
+    if paths is not None:
+        default_roots = default_roots + (
+            paths.simulation_root,
+            paths.simulation_resume_root,
+        )
     reject_simulated_run(
         repository,
         run_id,
         run_directory=repository.layout(run_id).run_directory,
-        default_simulation_root=DEFAULT_PATHS.simulation_root,
+        default_simulation_roots=default_roots,
     )
     payload = read_run_configuration_snapshot(repository, run_id)
     hardware_config_path = find_run_hardware_config(repository, run_id)

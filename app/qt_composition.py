@@ -33,6 +33,7 @@ from application.configuration_migration import (
     preview_configuration_migration,
 )
 from application.device_registration import DeviceRegistrationService
+from application.errors import ConfigurationError
 from application.gui_data_service import GuiDataService
 from application.ports.resume_store import ResumeStoreError
 from application.resume.management_service import ResumeDiscoveryService
@@ -53,7 +54,10 @@ from infrastructure.filesystem.paths import (
     DEFAULT_PATHS,
     MOCK_CONFIG_FILENAME,
     MockDataPathService,
+    PathScope,
     PathService,
+    is_link_or_junction,
+    same_absolute_path,
 )
 from infrastructure.gui_data_service import (
     JsonConfigurationAdapter,
@@ -158,37 +162,67 @@ class _RunScopedReportDiscovery:
       ``stage_task_not_found`` 与 ``store_read_error`` 的区别）；绝不跨 ``run_id`` 串查其它库。
     """
 
-    def __init__(self, runs: RunRepository) -> None:
-        self._runs = runs
+    def __init__(self, runs: RunRepository, additional_runs: tuple[RunRepository, ...] = ()) -> None:
+        self._runs = (runs, *additional_runs)
+
+    def _repositories(self) -> tuple[RunRepository, ...]:
+        return self._runs
+
+    @staticmethod
+    def _owns_run(runs: RunRepository, run_id: str) -> bool:
+        try:
+            layout = runs.layout(run_id)
+        except (OSError, ValueError, TypeError):
+            return False
+        directory = Path(layout.run_directory)
+        try:
+            if is_link_or_junction(directory):
+                return False
+            return directory.exists()
+        except OSError:
+            return False
+
+    def _runs_for_run(self, run_id: str) -> RunRepository:
+        for runs in self._repositories():
+            if self._owns_run(runs, run_id):
+                return runs
+        raise ValueError(f"运行不存在或越界: {run_id}")
 
     def _open_discovery(self, run_id: str, stage_task_id: str, operation: str) -> ResumeDiscoveryService:
-        database_path = Path(self._runs.layout(run_id).resume_store_path)
-        if not database_path.is_file():
-            raise ResumeStoreError(
-                "续测 SQLite 库不存在",
-                stage_task_id=stage_task_id,
-                operation=operation,
-                reason_code="store_not_found",
+        for runs in self._repositories():
+            if not self._owns_run(runs, run_id):
+                continue
+            database_path = Path(runs.layout(run_id).resume_store_path)
+            if not database_path.is_file():
+                break
+            store = SqliteResumeStore(
+                database_path, read_only=True, create_schema=False
             )
-        store = SqliteResumeStore(
-            database_path, read_only=True, create_schema=False
+            return ResumeDiscoveryService(store=store)
+        raise ResumeStoreError(
+            "续测 SQLite 库不存在",
+            stage_task_id=stage_task_id,
+            operation=operation,
+            reason_code="store_not_found",
         )
-        return ResumeDiscoveryService(store=store)
 
     def list_incomplete_tasks(self):
         rows = []
         seen: set[str] = set()
-        for run_id in self._runs.list_run_ids():
-            database_path = Path(self._runs.layout(run_id).resume_store_path)
-            if not database_path.is_file():
-                continue
-            store = SqliteResumeStore(
-                database_path, read_only=True, create_schema=False
-            )
-            for summary in ResumeDiscoveryService(store=store).list_incomplete_tasks():
-                if summary.stage_task_id not in seen:
-                    seen.add(summary.stage_task_id)
-                    rows.append(summary)
+        for runs in self._repositories():
+            for run_id in runs.list_run_ids():
+                if not self._owns_run(runs, run_id):
+                    continue
+                database_path = Path(runs.layout(run_id).resume_store_path)
+                if not database_path.is_file():
+                    continue
+                store = SqliteResumeStore(
+                    database_path, read_only=True, create_schema=False
+                )
+                for summary in ResumeDiscoveryService(store=store).list_incomplete_tasks():
+                    if summary.stage_task_id not in seen:
+                        seen.add(summary.stage_task_id)
+                        rows.append(summary)
         rows.sort(key=lambda item: (item.created_at, item.stage_task_id))
         return tuple(rows)
 
@@ -203,16 +237,195 @@ class _RunScopedReportDiscovery:
         ).read_summary(stage_task_id)
 
 
-def build_report_discovery(runs: RunRepository) -> _RunScopedReportDiscovery:
+def build_report_discovery(
+    runs: RunRepository,
+    *,
+    additional_runs: tuple[RunRepository, ...] = (),
+) -> _RunScopedReportDiscovery:
     """为历史报告定位装配按运行路由的只读 ``ResumeDiscoveryPort`` 适配器。"""
-    return _RunScopedReportDiscovery(runs)
+    return _RunScopedReportDiscovery(runs, additional_runs=additional_runs)
+
+
+class _CombinedRunHistoryRepository:
+    """组合多个只读运行历史来源；按运行路由，同名运行优先主来源不跨根。"""
+
+    def __init__(self, histories: tuple[Any, ...]) -> None:
+        self._histories = tuple(history for history in histories if history is not None)
+
+    def list_runs(self) -> tuple[Any, ...]:
+        rows: list[Any] = []
+        seen: set[str] = set()
+        for history in self._histories:
+            try:
+                entries = history.list_runs()
+            except (OSError, ValueError):
+                continue
+            for entry in entries:
+                if entry.run_id in seen:
+                    continue
+                seen.add(entry.run_id)
+                rows.append(entry)
+        return tuple(rows)
+
+    def list_run_summaries(self) -> tuple[Any, ...]:
+        rows: list[Any] = []
+        seen: set[str] = set()
+        for history in self._histories:
+            try:
+                summaries = history.list_run_summaries()
+            except (OSError, ValueError):
+                continue
+            for summary in summaries:
+                run_id = getattr(summary, "run_id", "")
+                if run_id in seen:
+                    continue
+                seen.add(run_id)
+                rows.append(summary)
+        return tuple(rows)
+
+    @staticmethod
+    def _owns_run(history: Any, run_id: str) -> bool:
+        runs = getattr(history, "runs", None)
+        if runs is None:
+            return True
+        try:
+            layout = runs.layout(run_id)
+        except (OSError, ValueError, TypeError):
+            return False
+        directory = Path(layout.run_directory)
+        try:
+            if is_link_or_junction(directory):
+                return False
+            return directory.exists()
+        except OSError:
+            return False
+
+    def _history_for_run(self, run_id: str) -> Any:
+        for history in self._histories:
+            if not self._owns_run(history, run_id):
+                continue
+            try:
+                history.list_results(run_id)
+            except (OSError, ValueError):
+                continue
+            return history
+        raise ValueError(f"运行不存在或无法读取: {run_id}")
+
+    def _runs_for_run(self, run_id: str) -> Any:
+        for history in self._histories:
+            if not self._owns_run(history, run_id):
+                continue
+            runs = getattr(history, "runs", None)
+            if runs is not None:
+                return runs
+        raise ValueError(f"运行不存在或无法读取: {run_id}")
+
+    def layout(self, run_id: str) -> Any:
+        return self._runs_for_run(run_id).layout(run_id)
+
+    def load_manifest(self, run_id: str) -> Any:
+        return self._runs_for_run(run_id).load_manifest(run_id)
+
+    def read_run_json(self, run_id: str, relative_path: str, **kwargs: Any) -> Any:
+        return self._runs_for_run(run_id).read_run_json(
+            run_id, relative_path, **kwargs
+        )
+
+    def verify_artifact(self, run_id: str, artifact: Any) -> Any:
+        return self._runs_for_run(run_id).verify_artifact(run_id, artifact)
+
+    def list_results(self, run_id: str) -> tuple[Any, ...]:
+        return self._history_for_run(run_id).list_results(run_id)
+
+    def load(self, run_id: str, result_id: str) -> Any:
+        return self._history_for_run(run_id).load(run_id, result_id)
+
+    def read_bytes(self, run_id: str, result_id: str) -> bytes:
+        return self._history_for_run(run_id).read_bytes(run_id, result_id)
+
+    def artifact_location(
+        self, run_id: str, kind: Any, *, source_result: str | None = None
+    ) -> str | None:
+        return self._history_for_run(run_id).artifact_location(
+            run_id, kind, source_result=source_result
+        )
+
+
+class _RoutedRunDeletion:
+    """按运行所属来源路由整运行删除，避免同名旧档误删主根中的运行。"""
+
+    def __init__(self, runs: tuple[RunRepository, ...]) -> None:
+        self._entries = tuple((repo, FileRunDeletion(runs=repo)) for repo in runs)
+
+    def delete_run(self, run_id: str) -> None:
+        for repo, deletion in self._entries:
+            if _RunScopedReportDiscovery._owns_run(repo, run_id):
+                return deletion.delete_run(run_id)
+        return self._entries[0][1].delete_run(run_id)
+
+
+class _RoutedArchivalService:
+    """按运行所属来源路由归档/修复；未匹配时保持主来源既有错误。"""
+
+    def __init__(
+        self,
+        primary: ResultArchivalService,
+        additional: tuple[tuple[RunRepository, ResultArchivalService], ...],
+    ) -> None:
+        self._entries = ((primary.runs, primary), *additional)
+
+    def _service_for(self, run_id: str) -> ResultArchivalService:
+        for repo, service in self._entries:
+            if _RunScopedReportDiscovery._owns_run(repo, run_id):
+                return service
+        return self._entries[0][1]
+
+    def archive(self, request: Any, **kwargs: Any) -> Any:
+        return self._service_for(request.run_id).archive(request, **kwargs)
+
+    def repair_artifacts(self, run_id: str, **kwargs: Any) -> Any:
+        return self._service_for(run_id).repair_artifacts(run_id, **kwargs)
 
 
 def build_gui_data_service(
     paths: PathService | None = None, *, config_path: Path | None = None,
     runs_root: Path | None = None, formal_export_paths: PathService | None = None,
+    mode: str = "formal",
+    additional_result_scopes: tuple[Mapping[str, Any], ...] = (),
+    additional_run_repositories: tuple[RunRepository, ...] = (),
 ) -> GuiDataService:
     paths = paths or DEFAULT_PATHS
+    if mode in ("mock", "simulation_mock"):
+        # Mock 数据服务在任何恢复写入/发现/查询之前锁定显式持久根并做物理隔离校验。
+        paths = paths.require_isolated_simulation_resume()
+        if runs_root is None:
+            runs_root = paths.simulation_resume_runs_root
+        else:
+            paths.require_controlled_simulation_resume_runs_root(runs_root)
+        validated_scopes: list[Mapping[str, Any]] = []
+        legacy_runs_roots: list[Path] = []
+        for scope in additional_result_scopes:
+            scope_paths = scope.get("paths")
+            if (
+                not isinstance(scope_paths, PathService)
+                or scope_paths.scope is not PathScope.SIMULATION
+            ):
+                raise ConfigurationError(
+                    "Mock 数据服务的附加结果范围只能是显式旧临时仿真作用域"
+                )
+            legacy_scope = scope_paths.require_isolated_simulation_legacy()
+            validated_scopes.append({**scope, "paths": legacy_scope})
+            legacy_runs_roots.append(legacy_scope.simulation_runs_root)
+        additional_result_scopes = tuple(validated_scopes)
+        for repository in additional_run_repositories:
+            repository_root = getattr(repository, "root", None)
+            if repository_root is None or not any(
+                same_absolute_path(repository_root, root)
+                for root in legacy_runs_roots
+            ):
+                raise ConfigurationError(
+                    "Mock 数据服务的附加运行仓储必须绑定显式旧临时仿真运行根"
+                )
     # 历史查看/导出只注入运行目录历史：旧全局兼容副本已退役，正式测量结果仓储
     # 不进入 GUI 数据服务，从依赖关系上保证历史数据不会成为新运行的输入。
     runs = RunRepository(root=runs_root, paths=paths)
@@ -242,6 +455,16 @@ def build_gui_data_service(
             ", ".join(operation_ids) or "无法发现", recovery_error,
         )
     run_history = FileRunHistoryRepository(runs=runs)
+    additional_histories: list[Any] = []
+    for scope in additional_result_scopes:
+        scope_history = scope.get("run_history")
+        if scope_history is not None:
+            additional_histories.append(scope_history)
+    combined_history = (
+        _CombinedRunHistoryRepository((run_history, *additional_histories))
+        if additional_histories
+        else run_history
+    )
     query = ResultQueryAdapter(
         paths,
         run_history=run_history,
@@ -251,6 +474,7 @@ def build_gui_data_service(
         # 步骤 20 起 CSV/报告与正式阶段结果同目录：报告定位复用阶段产物仓库的目录
         # 边界与身份派生规则，适配器不自行拼路径或退回运行目录。
         stage_artifacts=FileStageArtifactRepository(paths=paths),
+        additional_scopes=additional_result_scopes,
     )
     # 历史管理的“重新生成失败产物”复用同一个归档服务与产物生成端口：产物写回原运行
     # 目录的受控路径，页面既不需要拼接路径，也不需要另写一份导出规则。
@@ -258,14 +482,41 @@ def build_gui_data_service(
         runs=runs,
         generator=ArchiveArtifactGenerator(runs),
     )
+    if additional_run_repositories:
+        additional_archivals: list[tuple[RunRepository, ResultArchivalService]] = []
+        for repo in additional_run_repositories:
+            scope_paths = None
+            for scope in additional_result_scopes:
+                scope_history = scope.get("run_history")
+                if getattr(scope_history, "runs", None) is repo:
+                    scope_paths = scope.get("paths")
+                    break
+            legacy_stage_results = (
+                FileStageResultRepository(paths=scope_paths)
+                if isinstance(scope_paths, PathService)
+                else None
+            )
+            additional_archivals.append(
+                (
+                    repo,
+                    ResultArchivalService(
+                        runs=repo,
+                        generator=ArchiveArtifactGenerator(repo),
+                        stage_results=legacy_stage_results,
+                    ),
+                )
+            )
+        archival = _RoutedArchivalService(archival, tuple(additional_archivals))
     # 删除是独立的写入口：只读历史仓储不获得写权限，页面也不能直接删目录。
-    deletion = FileRunDeletion(runs=runs)
+    deletion: Any = FileRunDeletion(runs=runs)
+    if additional_run_repositories:
+        deletion = _RoutedRunDeletion((runs, *additional_run_repositories))
     history_service = RunHistoryService(
-        statuses=run_history,
+        statuses=combined_history,
         archival=archival,
         # 同一运行目录仓储同时提供只读产物位置：数据可视化页的“打开测试报告”
         # 不自行拼路径。
-        locations=run_history,
+        locations=combined_history,
         # 用户明确发起的删除：整目录删除，进行中的运行由用例与适配器双重拒绝。
         deletions=deletion,
         # 按历史结果定位所属运行的归档报告：页面只拿状态与位置，不解析结果标识。
@@ -276,27 +527,48 @@ def build_gui_data_service(
     )
     # S4.3 报告归属只读发现端口：保持 RunHistoryService.__init__ 冻结签名不变，在组合根
     # 经现有受控属性注入按 run_id 路由的只读 ResumeDiscoveryService（mode=ro，不取锁）。
-    history_service._report_discovery = build_report_discovery(runs)
+    history_service._report_discovery = build_report_discovery(
+        runs, additional_runs=additional_run_repositories
+    )
+    formal_paths = formal_export_paths or paths
     gui_data_service = GuiDataService(
-        JsonConfigurationAdapter(config_path or paths),
+        JsonConfigurationAdapter(config_path or formal_paths),
         query,
         ResultExportAdapter(
-            query, paths, formal_paths=formal_export_paths,
-            protected_roots=(runs.root, default_runs_root(paths=formal_export_paths or paths)),
+            query, paths, formal_paths=formal_paths,
+            protected_roots=(
+                runs.root,
+                default_runs_root(paths=formal_paths),
+                *(Path(repo.root) for repo in additional_run_repositories),
+            ),
         ),
         run_history=history_service,
     )
     # S5.1：在生产数据服务实例上挂载幂等续测端口安装器。协调器由默认 composition
     # 构造（measurement_workers）与 QML Workspace（Wiring）都会调用它，确保无论
     # 哪条路径创建 coordinator 都能在同一 root 的 ownership/只读发现/管理/安全门下工作。
-    resume_services = ProductionResumeServices(
-        runs_root=Path(runs.root),
-        run_repository=runs,
-        ownership=history_service.session_ownership,
-        paths=paths,
-        simulation_paths=paths.simulation_paths,
-        ledger_sink=None,
-    )
+    resolve_mode = "mock" if mode in ("mock", "simulation_mock") else "formal"
+    if resolve_mode == "mock":
+        resume_services = ProductionResumeServices(
+            runs_root=Path(runs.root),
+            run_repository=runs,
+            ownership=history_service.session_ownership,
+            paths=paths,
+            simulation_resume_paths=paths.simulation_resume_paths,
+            ledger_sink=None,
+            mode="mock",
+        )
+    else:
+        resume_services = ProductionResumeServices(
+            runs_root=Path(runs.root),
+            run_repository=runs,
+            ownership=history_service.session_ownership,
+            paths=paths,
+            simulation_paths=paths.simulation_paths,
+            simulation_resume_paths=paths.simulation_resume_paths,
+            ledger_sink=None,
+            mode="formal",
+        )
 
     def resume_ports_installer(coordinator: Any) -> ProductionResumeServices:
         return resume_services.install_on_coordinator(coordinator)
@@ -515,12 +787,28 @@ def build_coordinator_kwargs(
 
 
 def build_simulation_history_service_factory(paths: PathService) -> Callable[[], GuiDataService]:
-    """Bind the isolated history service used after entering a simulated run."""
+    """Bind the isolated history service used after entering a simulated run.
+
+    新 Mock 结果与续测任务绑定持久根；旧 ``temp/simulation_runs`` 只作为只读兼容
+    浏览来源注入，不进入新增续测发现或领取。
+    """
     def build() -> GuiDataService:
+        resume_paths = paths.require_isolated_simulation_resume()
+        legacy_paths = paths.require_isolated_simulation_legacy()
+        legacy_repository = RunRepository(root=legacy_paths.simulation_runs_root)
+        legacy_scope = {
+            "paths": legacy_paths,
+            "run_history": FileRunHistoryRepository(runs=legacy_repository),
+            "stage_results": FileStageResultRepository(paths=legacy_paths),
+            "stage_artifacts": FileStageArtifactRepository(paths=legacy_paths),
+        }
         return build_gui_data_service(
-            paths.simulation_paths,
-            runs_root=paths.simulation_runs_root,
+            resume_paths,
+            runs_root=resume_paths.simulation_resume_runs_root,
             formal_export_paths=paths,
+            mode="mock",
+            additional_result_scopes=(legacy_scope,),
+            additional_run_repositories=(legacy_repository,),
         )
 
     return build

@@ -25,7 +25,12 @@ def check_output(path: Path, *, project: Path = PROJECT_ROOT) -> Path:
             raise ValueError(f'仓库内的工程证据须写到 artifacts/ 子目录: {path}')
     if requested.is_relative_to(base) and base not in destination.parents:
         raise ValueError(f'证据目录不能通过链接离开 artifacts/: {path}')
-    for root in (project / 'runs', project / 'test_results', project / 'temp' / 'simulation_runs'):
+    for root in (
+        project / 'runs',
+        project / 'test_results',
+        project / 'temp' / 'simulation_runs',
+        project / 'simulation_resume',
+    ):
         resolved = root.resolve()
         if destination.is_relative_to(resolved) or resolved.is_relative_to(destination):
             raise ValueError(f'证据目录与业务目录重叠: {path}')

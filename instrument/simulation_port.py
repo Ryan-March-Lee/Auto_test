@@ -264,9 +264,81 @@ class SimulationRunPort:
         return self._readings_by_stage
 
     @property
+    def cable_index(self) -> int:
+        """线损阶段当前已消费的冻结序列下标（未激活/其它阶段为 0）。"""
+        return int(self._cable_index)
+
+    @property
     def active_stage(self) -> MeasurementType | None:
         """当前激活的测量阶段；``None`` 表示尚未激活或已经结算。"""
         return self._active_stage
+
+    def align_cable_loss(
+        self,
+        *,
+        completed_path_frequencies: Any = (),
+        completed_paths: Any = (),
+    ) -> int:
+        """按已提交路径/频点对齐线损冻结序列，返回下一待读项下标。
+
+        只允许在激活线损阶段且尚未消费任何读数时调用。任何不在冻结序列内的已提交
+        路径/频点，或非前缀进度（跳过中间项），都明确拒绝，绝不猜测进度。
+        """
+        stage = self._require_stage(MeasurementType.CABLE_LOSS, "对齐线损续测游标")
+        del stage
+        if self._cable_index != 0:
+            raise SimulationPortError("线损游标已推进，不能重新对齐已提交进度")
+        payload = self._readings_payload(SimulationCableLossPayload, "线损")
+        measurements = payload.measurements
+        path1_count = len(payload.path_frequencies(1))
+        pairs = set()
+        for item in completed_path_frequencies or ():
+            if not isinstance(item, (tuple, list)) or len(item) != 2:
+                raise SimulationPortError(
+                    f"已提交路径/频点格式非法: {item!r}"
+                )
+            pairs.add((str(item[0]), float(item[1])))
+        completed_paths_set = {str(item) for item in completed_paths or ()}
+        if not pairs and not completed_paths_set:
+            return 0
+        expected_order = [
+            ("path1" if index < path1_count else "path2", item)
+            for index, item in enumerate(measurements)
+        ]
+        positions: list[int] = []
+        for path, frequency_ghz in pairs:
+            if path not in ("path1", "path2"):
+                raise SimulationPortError(f"已提交路径非法: {path!r}")
+            matched = [
+                index
+                for index, (item_path, item) in enumerate(expected_order)
+                if item_path == path
+                and abs(item.frequency_ghz - frequency_ghz)
+                <= SIMULATION_FREQUENCY_TOLERANCE_GHZ
+            ]
+            if len(matched) != 1:
+                raise SimulationPortError(
+                    f"已提交点 {path} {frequency_ghz:g} GHz 不在冻结线损序列内"
+                )
+            positions.append(matched[0])
+        for path in completed_paths_set:
+            if path not in ("path1", "path2"):
+                raise SimulationPortError(f"已完成路径非法: {path!r}")
+            path_indices = [
+                index
+                for index, (item_path, _item) in enumerate(expected_order)
+                if item_path == path
+            ]
+            positions.extend(path_indices)
+        next_index = len(positions)
+        positions_set = set(positions)
+        if sorted(positions_set) != list(range(len(positions_set))):
+            raise SimulationPortError(
+                "已提交线损进度不是冻结序列的连续前缀，拒绝猜测下一待测点"
+            )
+        next_index = len(positions_set)
+        self._cable_index = next_index
+        return next_index
 
     @property
     def interpolation_counts(self) -> Mapping[Frequency, int]:
@@ -293,13 +365,21 @@ class SimulationRunPort:
                 "成功阶段必须先 end_stage()，失败或取消由协调器关闭端口"
             )
 
-    def activate(self, measurement_type: MeasurementType | str) -> None:
+    def activate(
+        self,
+        measurement_type: MeasurementType | str,
+        *,
+        cable_loss_start_index: int = 0,
+    ) -> None:
         """把端口绑定到一个测量阶段，并清空该阶段的游标与查找状态。
 
         先判生命周期、再查读数包：已有未结算阶段时，即使目标阶段没有加载，也按
         生命周期误用报告，而不是把问题说成“读数包缺失”。阶段绑定成功后清空上一阶段
         留下的频率/功率设定，避免下一阶段漏设 ``set_frequency`` / ``set_power`` 时
         悄悄复用旧值。
+
+        ``cable_loss_start_index`` 仅用于线损续测：重建端口时按冻结序列对齐到已提交
+        路径/频点之后的首个待读项；驱动映射/主功放或非法值拒绝。
         """
         self._require_open("激活测量阶段")
         if self._active_stage is not None:
@@ -317,13 +397,32 @@ class SimulationRunPort:
                 f"本次仿真运行没有加载 {stage.value} 阶段的读数包，不能激活该阶段；"
                 f"已加载: {available}；请检查运行装配"
             )
+        if isinstance(cable_loss_start_index, bool) or not isinstance(
+            cable_loss_start_index, int
+        ):
+            raise SimulationPortError("cable_loss_start_index 必须是非负整数")
+        if cable_loss_start_index < 0:
+            raise SimulationPortError("cable_loss_start_index 不能为负数")
+        if cable_loss_start_index:
+            if stage is not MeasurementType.CABLE_LOSS:
+                raise SimulationPortError(
+                    "只有线损阶段可以指定续测起始游标；驱动映射/主功放按频点与功率查找"
+                )
+            payload = package.payload
+            if not isinstance(payload, SimulationCableLossPayload):
+                raise SimulationPortError("线损阶段冻结读数载荷类型不正确")
+            if cable_loss_start_index > len(payload.measurements):
+                raise SimulationPortError(
+                    f"线损续测起始游标 {cable_loss_start_index} 超出冻结序列长度 "
+                    f"{len(payload.measurements)}"
+                )
         self._active_stage = stage
         self._active_readings = package
         self._frequency_ghz = None
         self._center_frequency_ghz = None
         self._span_mhz = None
         self._power_dbm = None
-        self._cable_index = 0
+        self._cable_index = cable_loss_start_index if stage is MeasurementType.CABLE_LOSS else 0
         self._amplifier_point = None
         self._driver_cache.clear()
         self._interpolations.clear()

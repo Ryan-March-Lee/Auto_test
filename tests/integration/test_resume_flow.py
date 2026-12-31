@@ -215,6 +215,397 @@ def _child_hold_session_lease(
     os._exit(0)
 
 
+def _a1_mock_candidate_and_match():
+    from application.configuration_authoring import (
+        ConfigurationAuthoringService,
+        ConfigurationEditingDocument,
+    )
+    from application.dto.measurement_results import MeasurementType
+    from application.inputs.mock_scenario import load_mock_scenario
+    from application.mock_configuration_matcher import MockConfigurationMatcher
+    from infrastructure.filesystem.paths import DEFAULT_MOCK_DATA_PATHS
+
+    raw = json.loads((ROOT / "config.mock.json").read_text(encoding="utf-8"))
+    candidate = ConfigurationAuthoringService().author_document(
+        ConfigurationEditingDocument.from_mapping(raw)
+    )
+    scenarios = tuple(
+        load_mock_scenario(
+            DEFAULT_MOCK_DATA_PATHS.require_scenario_path_for(kind.value),
+            expected_measurement_type=kind,
+        )
+        for kind in (
+            MeasurementType.CABLE_LOSS,
+            MeasurementType.DRIVER_POWER_MAPPING,
+            MeasurementType.AMPLIFIER,
+        )
+    )
+    return candidate, MockConfigurationMatcher(scenarios).match("Mock", candidate)
+
+
+def _a1_mock_assembly(paths, *, time_scale: float = 10_000.0):
+    from app.qt_composition import build_runtime_factories
+    from infrastructure.filesystem.paths import DEFAULT_MOCK_DATA_PATHS
+
+    candidate, match = _a1_mock_candidate_and_match()
+    factories = build_runtime_factories(paths, simulation_time_scale=time_scale)
+    assembly = factories.simulation_preparation.prepare(
+        candidate,
+        match,
+        mock_paths=DEFAULT_MOCK_DATA_PATHS,
+        paths=paths,
+    )
+    return factories, assembly
+
+
+def _a1_mock_resume_child(
+    root_str: str, run_id: str, sid: str, reads_log_str: str
+) -> None:
+    """子进程：只按持久根定位并恢复 Mock 线损，记录实际读数地址后完成。"""
+    from app.gui_runtime import ProductionResumeServices
+    from infrastructure.filesystem.paths import PathService
+    from infrastructure.persistence.run_repository import RunRepository
+    from instrument.simulation_port import SimulationRunPort
+
+    root = Path(root_str)
+    paths = PathService(root)
+    mock_repo = RunRepository(root=paths.simulation_resume_runs_root)
+    services = ProductionResumeServices(
+        runs_root=mock_repo.root,
+        run_repository=mock_repo,
+        paths=paths.simulation_resume_paths,
+        simulation_resume_paths=paths.simulation_resume_paths,
+        mode="mock",
+    )
+    incomplete = {item.stage_task_id for item in services.discovery.list_incomplete_tasks()}
+    if sid not in incomplete:
+        os._exit(88)
+
+    reads_log = Path(reads_log_str)
+    original_read = SimulationRunPort.measure_power_with_average
+
+    def logged_read(self):
+        before_index = int(self.cable_index)
+        frequency = getattr(self, "_frequency_ghz", None)
+        value = original_read(self)
+        with reads_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {
+                        "index": before_index,
+                        "frequency_ghz": float(frequency) if frequency is not None else None,
+                    }
+                )
+                + "\n"
+            )
+        return value
+
+    SimulationRunPort.measure_power_with_average = logged_read
+    out1 = services.explicit_continue_recover(
+        _safety_request(sid, path2_confirmed=False, config_action="restore_frozen"),
+        path2_confirmed=False,
+        sleep_fn=lambda _s: None,
+        ledger_sink=lambda _row: None,
+    )
+    if out1.success:
+        os._exit(87)
+    out2 = services.explicit_continue_recover(
+        _safety_request(sid, path2_confirmed=True, config_action="restore_frozen"),
+        path2_confirmed=True,
+        sleep_fn=lambda _s: None,
+        ledger_sink=lambda _row: None,
+    )
+    if not out2.success or out2.delivery_status != "DELIVERED":
+        os._exit(86)
+    os._exit(0)
+
+
+def _a1_mock_commit_crash_child(root_str: str, mode: str, info_path_str: str) -> None:
+    """子进程：Mock 线损在第 2 个点提交前/后直接 os._exit(7) 终止。"""
+    from app.gui_runtime import create_cable_loss_measurement
+    from application.dto.measurement_results import MeasurementType
+    from application.resume.checkpoint import PointCommitAdapter
+    from infrastructure.filesystem.paths import PathService
+    from presentation.qt.simulated_run import SimulatedRunContext
+
+    paths = PathService(Path(root_str))
+    factories, assembly = _a1_mock_assembly(paths)
+    run_id = assembly.prepared_run.run_id
+    sid = f"{run_id}:cable_loss"
+    Path(info_path_str).write_text(
+        json.dumps({"run_id": run_id, "sid": sid}), encoding="utf-8"
+    )
+    context = SimulatedRunContext.from_assembly(
+        assembly, port_factory=factories.simulation_port
+    )
+    context.port.activate(MeasurementType.CABLE_LOSS)
+    original_commit = PointCommitAdapter.commit_point
+    state = {"count": 0}
+
+    def crashing_commit(self, *args, **kwargs):
+        state["count"] += 1
+        if state["count"] == 2 and mode == "before":
+            os._exit(7)
+        result = original_commit(self, *args, **kwargs)
+        if state["count"] == 2 and mode == "after":
+            os._exit(7)
+        return result
+
+    PointCommitAdapter.commit_point = crashing_commit
+    uc = create_cable_loss_measurement(
+        prepared_run=assembly.prepared_run,
+        enable_resume_archive=True,
+        paths=assembly.paths,
+        measurement_port=context.port,
+        sleep_fn=lambda _s: None,
+    )
+    try:
+        uc.measure_all_frequencies()
+    except BaseException:
+        os._exit(89)
+    os._exit(99)
+
+
+class _A1EvidenceLog:
+    """把 A1 测试的库/manifest/端口/发布事实写成可审计的 JSONL 原始证据。"""
+
+    def __init__(self, test: unittest.TestCase) -> None:
+        self.test = test
+        self.path: Path | None = None
+        try:
+            from tools.evidence_paths import check_output, unique_name
+
+            base = Path(tempfile.gettempdir()) / "a1_evidence"
+            root = check_output(base)
+            root.mkdir(parents=True, exist_ok=True)
+            safe = "".join(
+                ch if ch.isalnum() or ch in "._-" else "_" for ch in test.id()
+            )
+            self.path = root / f"{safe}__{unique_name()}.jsonl"
+        except (OSError, RuntimeError, ValueError):
+            self.path = None
+
+    def record(self, event: str, **payload: Any) -> None:
+        if self.path is None:
+            return
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "test": self.test.id(),
+            "event": event,
+            **payload,
+        }
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(entry, ensure_ascii=False, sort_keys=True, default=str)
+                + "\n"
+            )
+
+    def sibling(self, name: str) -> Path:
+        if self.path is None:
+            return Path(tempfile.gettempdir()) / name
+        return self.path.parent / f"{self.path.stem}__{name}"
+
+
+def _a1_file_hashes(path: Path) -> dict[str, Any] | None:
+    candidate = Path(path)
+    if not candidate.is_file() or candidate.is_symlink():
+        return None
+    data = candidate.read_bytes()
+    return {"size": len(data), "sha256": _sha256_bytes(data)}
+
+
+def _a1_bytes_digest_map(files: Mapping[str, bytes | None]) -> dict[str, Any]:
+    return {
+        key: (
+            None
+            if value is None
+            else {"size": len(value), "sha256": _sha256_bytes(value)}
+        )
+        for key, value in files.items()
+    }
+
+
+def _a1_tree_snapshot(
+    root: Path, *, include_content: bool = False
+) -> list[dict[str, Any]]:
+    root = Path(root)
+    if not root.exists():
+        return []
+    entries: list[dict[str, Any]] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(
+            name
+            for name in dirnames
+            if not Path(dirpath, name).is_symlink()
+        )
+        for name in sorted(filenames):
+            path = Path(dirpath, name)
+            relative = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                try:
+                    target = os.readlink(path)
+                except OSError:
+                    target = None
+                entries.append({"path": relative, "symlink": target})
+                continue
+            try:
+                data = path.read_bytes()
+            except OSError as error:
+                entries.append({"path": relative, "error": str(error)})
+                continue
+            item: dict[str, Any] = {
+                "path": relative,
+                "size": len(data),
+                "sha256": _sha256_bytes(data),
+            }
+            if (
+                include_content
+                and path.suffix.lower()
+                in (".json", ".jsonl", ".csv", ".html", ".txt")
+                and len(data) <= 131072
+            ):
+                item["text"] = data.decode("utf-8", errors="replace")
+            entries.append(item)
+    return entries
+
+
+def _a1_db_snapshot(
+    db_path: Path, sids: tuple[str, ...] = ()
+) -> dict[str, Any]:
+    db_path = Path(db_path)
+    files = {
+        label: _a1_file_hashes(Path(f"{db_path}{suffix}"))
+        for suffix, label in (("", "main"), ("-wal", "wal"), ("-shm", "shm"))
+    }
+    rows: dict[str, Any] = {}
+    if db_path.is_file():
+        try:
+            uri = db_path.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as raw:
+                table_names = {
+                    row[0]
+                    for row in raw.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                for table in (
+                    "stage_tasks",
+                    "delivery_states",
+                    "publish_intents",
+                    "attempts",
+                    "interruptions",
+                    "recoveries",
+                    "completion_markers",
+                    "progress_snapshots",
+                    "points",
+                    "protection_states",
+                    "retired_stage_task_ids",
+                ):
+                    if table not in table_names:
+                        continue
+                    columns = [
+                        row[1]
+                        for row in raw.execute(f"PRAGMA table_info({table})")
+                    ]
+                    if sids and "stage_task_id" in columns:
+                        placeholders = ",".join("?" for _ in sids)
+                        cursor = raw.execute(
+                            f"SELECT * FROM {table} WHERE stage_task_id IN ({placeholders})",
+                            tuple(sids),
+                        )
+                    else:
+                        cursor = raw.execute(f"SELECT * FROM {table}")
+                    rows[table] = [
+                        dict(zip(columns, row)) for row in cursor.fetchall()
+                    ]
+        except (sqlite3.Error, OSError, ValueError) as error:
+            rows["error"] = str(error)
+    return {"path": str(db_path), "files": files, "rows": rows}
+
+
+def _a1_manifest_snapshot(repo: Any, run_id: str) -> dict[str, Any]:
+    layout = repo.layout(run_id)
+    path = Path(layout.manifest_path)
+    info = _a1_file_hashes(path)
+    if info is None:
+        return {"path": str(path), "exists": False}
+    data = path.read_bytes()
+    try:
+        document = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as error:
+        document = {"parse_error": str(error)}
+    return {"path": str(path), "exists": True, **info, "document": document}
+
+
+def _a1_snapshot_payload(
+    root: Path,
+    *,
+    repo: Any = None,
+    run_id: str | None = None,
+    sids: tuple[str, ...] = (),
+    include_content: bool = False,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "root": str(root),
+        "tree": _a1_tree_snapshot(root, include_content=include_content),
+    }
+    if repo is not None and run_id:
+        layout = repo.layout(run_id)
+        payload["db"] = _a1_db_snapshot(
+            Path(layout.resume_store_path), tuple(sids)
+        )
+        payload["manifest"] = _a1_manifest_snapshot(repo, run_id)
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+class _A1SimulationReconnectHost:
+    """仅实现 ``SimulationSession.reconnect`` 所需的最小宿主接口。"""
+
+    def __init__(self, prepared_run):
+        from presentation.qt.run_flow_state import RunFlowState
+
+        self._reconnect_state = RunFlowState.RECONNECT_REQUIRED
+        self._state = self._reconnect_state
+        self.prepared_run = prepared_run
+        self.logs = []
+        self.warnings = []
+        self.accepted_ports = []
+
+    def _should_reconnect(self):
+        return (
+            self._state is self._reconnect_state
+            and self.prepared_run is not None
+        )
+
+    def accept_instrument_controller(self, port, *, run=None):
+        self.accepted_ports.append(port)
+        return True
+
+    def has_unreleased_ports(self):
+        return False
+
+    def _set_state(self, state):
+        self._state = state
+
+    def _refresh_run_status_safely(self):
+        return None
+
+    def _log(self, message):
+        self.logs.append(message)
+
+    def _warn(self, title, message):
+        self.warnings.append((title, message))
+
+    def _enter_manual_cleanup(self, reason):
+        from presentation.qt.run_flow_state import RunFlowState
+
+        self._state = RunFlowState.MANUAL_CLEANUP_REQUIRED
+
+
 # ---------------------------------------------------------------------------
 # 共享夹具与测试替身（仅位于本模块或 tests/support、tests 根模块；不跨接线模块导入）
 # ---------------------------------------------------------------------------
@@ -6997,7 +7388,10 @@ class S51SimulationContractBoundaryTests(unittest.TestCase):
         factories, assembly = self._prepare_simulation(paths)
         run_id = assembly.prepared_run.run_id
         sim_run_dir = Path(assembly.prepared_run.run_directory)
-        self.assertTrue(str(sim_run_dir).startswith(str(paths.simulation_root)))
+        self.assertTrue(
+            sim_run_dir.is_relative_to(paths.simulation_resume_runs_root)
+        )
+        self.assertFalse(paths.simulation_root.exists())
 
         context = SimulatedRunContext.from_assembly(
             assembly, port_factory=factories.simulation_port
@@ -7045,11 +7439,17 @@ class S51SimulationContractBoundaryTests(unittest.TestCase):
                     self.assertTrue(thread.is_alive(), "worker 线程在到达路径 2 等待点之前提前退出")
                     sync_event.wait(0.01)
                 self.assertTrue(getattr(worker, "_waiting_for_continue", False), "worker 未进入路径 2 等待状态")
-                # 仿真 worker 与正式 worker 是同一 CableLossWorker 用例驱动流程
+                # 仿真 worker 与正式 worker 是同一 CableLossWorker 用例驱动流程；
+                # 受控持久 Mock 根上的线损阶段启用断点存档。
                 uc = worker.service
                 self.assertEqual(type(uc).__module__, "application.measurements.cable_loss")
-                self.assertFalse(uc._service.resume_enabled)
-                self.assertIsNone(uc._resume_store)
+                self.assertTrue(uc._service.resume_enabled)
+                self.assertIsNotNone(uc._resume_store)
+                self.assertTrue(
+                    Path(
+                        assembly.run_repository.layout(run_id).resume_store_path
+                    ).is_file()
+                )
                 worker.continue_stage2_measurement()
             thread.join(timeout=45.0)
             self.assertFalse(thread.is_alive(), f"{kind} 仿真 worker 未在预算内完成")
@@ -7094,9 +7494,10 @@ class S51SimulationContractBoundaryTests(unittest.TestCase):
             )
             self.assertTrue(csv_path.is_file(), f"缺少归档 CSV: {csv_path}")
 
-        # 一次性仿真不生成续测库；仿真结果查询只看见仿真结果，真实 test_results 完全不被写入
-        self.assertFalse(
-            Path(assembly.run_repository.layout(run_id).resume_store_path).exists()
+        # 线损 Mock 生成容器内共置断点库，驱动映射/主功放阶段不启用断点；
+        # 仿真结果查询只看见仿真结果，真实 test_results 完全不被写入
+        self.assertTrue(
+            Path(assembly.run_repository.layout(run_id).resume_store_path).is_file()
         )
         self.assertGreaterEqual(len(assembly.results.list_results()), 3)
         self.assertEqual(real_srepo.list_results("cable_loss"), ())
@@ -7114,7 +7515,8 @@ class S51SimulationContractBoundaryTests(unittest.TestCase):
             load_prepared_run(
                 run_id, paths=paths, run_repository=assembly.run_repository
             )
-        # 显式传入无 resume.sqlite3 的一次性仿真运行：生产 partial 不会隐式生成续测库
+        # 受控持久 Mock 的线损工厂同样启用断点存档，且拒绝重复创建第二份运行；
+        # 显式禁用续测存档时仍保持旧行为。
         uc_direct = create_cable_loss_measurement(
             prepared_run=assembly.prepared_run,
             enable_resume_archive=True,
@@ -7122,11 +7524,21 @@ class S51SimulationContractBoundaryTests(unittest.TestCase):
             measurement_port=factories.simulation_port(assembly.readings),
             sleep_fn=lambda _s: None,
         )
-        self.assertFalse(uc_direct._service.resume_enabled)
-        self.assertIsNone(uc_direct._resume_store)
-        self.assertFalse(
-            Path(assembly.run_repository.layout(run_id).resume_store_path).exists()
+        self.assertTrue(uc_direct._service.resume_enabled)
+        self.assertIsNotNone(uc_direct._resume_store)
+        self.assertEqual(
+            Path(assembly.run_repository.layout(run_id).resume_store_path).is_file(),
+            True,
         )
+        uc_legacy = create_cable_loss_measurement(
+            prepared_run=assembly.prepared_run,
+            enable_resume_archive=False,
+            paths=assembly.paths,
+            measurement_port=factories.simulation_port(assembly.readings),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertFalse(uc_legacy._service.resume_enabled)
+        self.assertIsNone(uc_legacy._resume_store)
 
     def test_production_resume_entries_and_gate_refuse_simulation_containers_with_zero_writes(self):
         from app.gui_runtime import ProductionResumeServices, ResumeSafetyGateError
@@ -7526,6 +7938,2492 @@ def _seed_official_publish_pending(
     _s41_to_pending_publish(store, sid)
     intent = fpi.prepare_publish_intent(store, sid, None)[0] if with_intent else None
     return layout, sid, intent
+
+
+class A1MockPersistentResumeAcceptanceTests(unittest.TestCase):
+    """A1：受控持久 Mock 根上的真实线损断点、跨进程恢复与模式隔离。"""
+
+    def setUp(self):
+        self._a1_evidence = _A1EvidenceLog(self)
+
+    def _snapshot(
+        self,
+        label: str,
+        root: Path,
+        *,
+        assembly: Any = None,
+        run_id: str | None = None,
+        sids: tuple[str, ...] = (),
+        include_content: bool = False,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        repo = (
+            getattr(assembly, "run_repository", None)
+            if assembly is not None
+            else None
+        )
+        payload = _a1_snapshot_payload(
+            root,
+            repo=repo,
+            run_id=run_id,
+            sids=sids,
+            include_content=include_content,
+            extra={"label": label, **extra},
+        )
+        self._a1_evidence.record("snapshot", **payload)
+        return payload
+
+    def _setup_mock(self, subdir: str | None = None):
+        from infrastructure.filesystem.paths import PathService
+
+        tmp = _temporary_dir(self)
+        root = tmp / subdir if subdir else tmp
+        paths = PathService(root)
+        factories, assembly = _a1_mock_assembly(paths)
+        return tmp, paths, factories, assembly
+
+    @staticmethod
+    def _mock_services(paths: Any, assembly: Any):
+        from app.gui_runtime import ProductionResumeServices
+        from infrastructure.persistence.run_repository import RunRepository
+
+        repo = RunRepository(root=paths.simulation_resume_runs_root)
+        services = ProductionResumeServices(
+            runs_root=repo.root,
+            run_repository=repo,
+            paths=paths.simulation_resume_paths,
+            simulation_resume_paths=paths.simulation_resume_paths,
+            mode="mock",
+        )
+        return services, repo
+
+    @staticmethod
+    def _open_store(assembly: Any, run_id: str, *, read_only: bool = True):
+        return open_resume_store(
+            assembly.run_repository,
+            run_id,
+            read_only=read_only,
+            create_schema=False,
+        )
+
+    @staticmethod
+    def _point_set(store: Any, sid: str) -> tuple[tuple[str, float, float, float], ...]:
+        detail = store.load_task(sid)
+        rows = []
+        for item in detail.points:
+            if item.point.kind != "target" or not item.is_counted_valid_point:
+                continue
+            rows.append(
+                (
+                    item.point.path,
+                    round(float(item.point.frequency_ghz), 6),
+                    round(float(item.values["loss_db"]), 6),
+                    round(float(item.values["raw_dbm"]), 6),
+                )
+            )
+        return tuple(sorted(rows))
+
+    def _partial_cable_loss(
+        self,
+        paths: Any,
+        factories: Any,
+        assembly: Any,
+        *,
+        stop_after_reads: int = 3,
+    ) -> tuple[str, str]:
+        from app.gui_runtime import create_cable_loss_measurement
+        from application.dto.measurement_results import MeasurementType
+        from application.ports import CancellationToken, MeasurementCancelled
+        from presentation.qt.simulated_run import SimulatedRunContext
+
+        context = SimulatedRunContext.from_assembly(
+            assembly, port_factory=factories.simulation_port
+        )
+        context.port.activate(MeasurementType.CABLE_LOSS)
+        token = CancellationToken()
+        original_read = context.port.measure_power_with_average
+        state = {"reads": 0}
+
+        def limited_read():
+            value = original_read()
+            state["reads"] += 1
+            if state["reads"] >= stop_after_reads:
+                token.request_stop(reason="A1 部分测量中断")
+            return value
+
+        context.port.measure_power_with_average = limited_read
+        uc = create_cable_loss_measurement(
+            prepared_run=assembly.prepared_run,
+            enable_resume_archive=True,
+            paths=assembly.paths,
+            measurement_port=context.port,
+            cancellation_token=token,
+            sleep_fn=lambda _s: None,
+        )
+        try:
+            uc.measure_all_frequencies()
+        except MeasurementCancelled:
+            pass
+        else:
+            raise AssertionError("预期在第 3 个点提交后取消")
+        run_id = assembly.prepared_run.run_id
+        return run_id, f"{run_id}:cable_loss"
+
+    def _complete_direct(
+        self,
+        factories: Any,
+        assembly: Any,
+        *,
+        record_reads: bool = False,
+    ) -> tuple[Any, list[dict[str, Any]]]:
+        from app.gui_runtime import create_cable_loss_measurement
+        from application.dto.measurement_results import MeasurementType
+        from presentation.qt.simulated_run import SimulatedRunContext
+
+        context = SimulatedRunContext.from_assembly(
+            assembly, port_factory=factories.simulation_port
+        )
+        context.port.activate(MeasurementType.CABLE_LOSS)
+        reads: list[dict[str, Any]] = []
+        if record_reads:
+            original_read = context.port.measure_power_with_average
+
+            def logged_read():
+                index = int(context.port.cable_index)
+                frequency = getattr(context.port, "_frequency_ghz", None)
+                value = original_read()
+                reads.append(
+                    {
+                        "index": index,
+                        "frequency_ghz": float(frequency) if frequency is not None else None,
+                    }
+                )
+                return value
+
+            context.port.measure_power_with_average = logged_read
+        uc = create_cable_loss_measurement(
+            prepared_run=assembly.prepared_run,
+            enable_resume_archive=True,
+            paths=assembly.paths,
+            measurement_port=context.port,
+            sleep_fn=lambda _s: None,
+        )
+        uc.measure_all_frequencies()
+        result = uc.continue_to_step2(confirmed_path="path2")
+        return result, reads
+
+    @staticmethod
+    def _read_log(path: Path) -> list[dict[str, Any]]:
+        if not path.is_file():
+            return []
+        return [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def _reconnect_mock_context(
+        self, assembly: Any, factories: Any, context: Any | None = None
+    ) -> tuple[Any, Any]:
+        """经真实 ``SimulationSession.reconnect`` 重建端口；重连本身不猜测/对齐位置。"""
+        from presentation.qt.instrument_port_lifecycle import InstrumentPortManager
+        from presentation.qt.run_flow_state import RunFlowState
+        from presentation.qt.run_session_state import RunSessionState
+        from presentation.qt.simulated_run import SimulatedRunContext
+        from presentation.qt.simulation_session import SimulationSession
+
+        context = context or SimulatedRunContext.from_assembly(
+            assembly, port_factory=factories.simulation_port
+        )
+        host = _A1SimulationReconnectHost(assembly.prepared_run)
+        session_state = RunSessionState()
+        session_state.prepared_run = assembly.prepared_run
+        ports = InstrumentPortManager(log=host._log)
+        simulation = SimulationSession(
+            host=host,
+            session=session_state,
+            ports=ports,
+            configuration=object(),
+            preparation=object(),
+            discard=object(),
+            port_factory=factories.simulation_port,
+            mock_paths=None,
+        )
+        simulation._simulated_run = context
+        context.port.close_all()
+        self.assertTrue(simulation.reconnect())
+        rebuilt = simulation.context
+        self.assertIsNotNone(rebuilt)
+        self.assertIsNot(rebuilt.port, context.port)
+        self.assertIsNone(rebuilt.port.active_stage)
+        self.assertEqual(
+            rebuilt.port.cable_index,
+            0,
+            "重连只重建端口，不得在 reconnect 时猜测或提前对齐位置",
+        )
+        self.assertIs(host._state, RunFlowState.CONNECTED)
+        self.assertIs(rebuilt.prepared_run, assembly.prepared_run)
+        return simulation, rebuilt
+
+    @staticmethod
+    def _record_port_reads(port: Any) -> list[tuple[int, float, float]]:
+        reads: list[tuple[int, float, float]] = []
+        original_read = port.measure_power_with_average
+
+        def logged_read():
+            index = int(port.cable_index)
+            frequency = getattr(port, "_frequency_ghz", None)
+            value = original_read()
+            reads.append(
+                (
+                    index,
+                    float(frequency) if frequency is not None else float("nan"),
+                    float(value),
+                )
+            )
+            return value
+
+        port.measure_power_with_average = logged_read
+        return reads
+
+    @staticmethod
+    def _expected_reads(
+        assembly: Any, start_index: int
+    ) -> list[tuple[int, float, float]]:
+        from application.dto.measurement_results import MeasurementType
+
+        measurements = assembly.readings[
+            MeasurementType.CABLE_LOSS
+        ].payload.measurements
+        return [
+            (
+                index,
+                float(measurements[index].frequency_ghz),
+                float(measurements[index].raw_dbm),
+            )
+            for index in range(start_index, len(measurements))
+        ]
+
+    def _assert_single_delivered_result(
+        self, paths: Any, assembly: Any, run_id: str, sid: str
+    ) -> None:
+        from domain.run.models import StageStatus
+        from infrastructure.persistence.stage_result_repository import (
+            FileStageResultRepository,
+        )
+
+        store = self._open_store(assembly, run_id)
+        detail = store.load_task(sid)
+        self.assertEqual(detail.summary.delivery_status.value, "DELIVERED")
+        self.assertEqual(detail.summary.progress.committed_valid_points, 22)
+        points = self._point_set(store, sid)
+        self.assertEqual(len(points), 22)
+        self.assertEqual(len({(path, freq) for path, freq, _l, _r in points}), 22)
+        manifest = assembly.run_repository.load_manifest(run_id)
+        self.assertIs(manifest.stages["cable_loss"].status, StageStatus.COMPLETED)
+        self.assertIsNotNone(manifest.stages["cable_loss"].result)
+        stage_repo = FileStageResultRepository(paths=paths.simulation_resume_paths)
+        self.assertEqual(len(stage_repo.list_results("cable_loss")), 1)
+
+    def test_mock_reconnect_cable_loss_path1_partial_aligns_once_and_continues(self):
+        from app.gui_runtime import create_cable_loss_measurement
+        from application.dto.measurement_results import MeasurementType
+        from application.errors import MeasurementError
+
+        tmp, paths, factories, assembly = self._setup_mock("reconnect_path1")
+        run_id, sid = self._partial_cable_loss(
+            paths, factories, assembly, stop_after_reads=3
+        )
+        self.assertEqual(
+            self._open_store(assembly, run_id).read_summary(sid).progress.committed_valid_points,
+            2,
+        )
+        self._snapshot(
+            "partial_before_reconnect",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+        )
+
+        _simulation, rebuilt = self._reconnect_mock_context(assembly, factories)
+        port = rebuilt.port
+        port.activate(MeasurementType.CABLE_LOSS)
+        reads = self._record_port_reads(port)
+        uc = create_cable_loss_measurement(
+            prepared_run=assembly.prepared_run,
+            enable_resume_archive=True,
+            paths=assembly.paths,
+            measurement_port=port,
+            sleep_fn=lambda _s: None,
+        )
+
+        # 未确认路径 1 接线：拒绝开测且零采点；不得绕过确认或猜测位置。
+        with self.assertRaises(MeasurementError):
+            uc.measure_all_frequencies()
+        self.assertEqual(reads, [], "未确认路径 1 时不得发生任何采点")
+        self.assertEqual(port.cable_index, 2, "端口仅按已提交前缀对齐，不得消费读数")
+        self.assertEqual(
+            self._open_store(assembly, run_id).read_summary(sid).progress.committed_valid_points,
+            2,
+        )
+        self._a1_evidence.record(
+            "port_reads",
+            phase="unconfirmed_path1_refused",
+            port_reads=[list(item) for item in reads],
+            port_index=port.cable_index,
+            result="zero_reads",
+        )
+
+        # 同一用例显式确认路径 1 后：已对齐端口不二次重置，从下标 2 继续。
+        waiting = uc.measure_all_frequencies(confirmed_path="path1")
+        self.assertEqual(waiting.status.value, "waiting_for_continue")
+        self.assertEqual(
+            reads, self._expected_reads(assembly, 2)[: 11 - 2], "路径 1 续测首读与序列不符"
+        )
+        # 同一尝试内续接路径 2：不得重置/重新对齐端口，从下标 11 开始。
+        done = uc.continue_to_step2(confirmed_path="path2")
+        self.assertEqual(done.status.value, "completed")
+        self.assertEqual(reads, self._expected_reads(assembly, 2))
+        self.assertEqual(reads[0][0], 2)
+        self.assertEqual(reads[0][1], 1.2)
+        # 同频不同读数：路径 2 的 1.0 GHz 读数必须区别于路径 1 的 1.0 GHz。
+        path2_first = next(item for item in reads if item[0] == 11)
+        path1_first = self._expected_reads(assembly, 0)[0]
+        self.assertEqual(path2_first[1], 1.0)
+        self.assertEqual(path2_first[2], -3.418)
+        self.assertNotEqual(path2_first[2], path1_first[2])
+        self._assert_single_delivered_result(paths, assembly, run_id, sid)
+        self._a1_evidence.record(
+            "port_reads",
+            phase="reconnected_path1_then_path2",
+            port_reads=[list(item) for item in reads],
+            expected_reads=[list(item) for item in self._expected_reads(assembly, 2)],
+        )
+        self._snapshot(
+            "final_delivered",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+            include_content=True,
+            port_reads=[list(item) for item in reads],
+        )
+
+    def test_mock_reconnect_cable_loss_path2_waiting_zero_reads_then_confirmed_continues(self):
+        from app.gui_runtime import create_cable_loss_measurement
+        from application.dto.measurement_results import MeasurementType
+        from presentation.qt.simulated_run import SimulatedRunContext
+
+        tmp, paths, factories, assembly = self._setup_mock("reconnect_path2")
+        context = SimulatedRunContext.from_assembly(
+            assembly, port_factory=factories.simulation_port
+        )
+        context.port.activate(MeasurementType.CABLE_LOSS)
+        uc = create_cable_loss_measurement(
+            prepared_run=assembly.prepared_run,
+            enable_resume_archive=True,
+            paths=assembly.paths,
+            measurement_port=context.port,
+            sleep_fn=lambda _s: None,
+        )
+        first = uc.measure_all_frequencies()
+        self.assertEqual(first.status.value, "waiting_for_continue")
+        run_id = assembly.prepared_run.run_id
+        sid = f"{run_id}:cable_loss"
+        store = self._open_store(assembly, run_id)
+        self.assertEqual(store.read_summary(sid).progress.committed_valid_points, 11)
+        self.assertEqual(store.read_summary(sid).progress.markers.completed_paths, ("path1",))
+        self.assertFalse(
+            list(paths.simulation_resume_paths.cable_loss_results_dir.glob("*.json"))
+        )
+        self._snapshot(
+            "path1_waiting_before_reconnect",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+            completed_paths=("path1",),
+            committed_valid_points=11,
+        )
+
+        _simulation, rebuilt = self._reconnect_mock_context(assembly, factories, context)
+        port = rebuilt.port
+        port.activate(MeasurementType.CABLE_LOSS)
+        reads = self._record_port_reads(port)
+        resumed = create_cable_loss_measurement(
+            prepared_run=assembly.prepared_run,
+            enable_resume_archive=True,
+            paths=assembly.paths,
+            measurement_port=port,
+            sleep_fn=lambda _s: None,
+        )
+        # 路径 2 未确认：对齐到路径 2 首项但零采点，仍停在等待确认。
+        waiting = resumed.measure_all_frequencies()
+        self.assertEqual(waiting.status.value, "waiting_for_continue")
+        self.assertEqual(reads, [], "路径 2 未确认时必须零采点")
+        self.assertEqual(port.cable_index, 11, "对齐到路径 2 首项但不得消费读数")
+        self.assertEqual(store.read_summary(sid).progress.committed_valid_points, 11)
+        self.assertFalse(
+            list(paths.simulation_resume_paths.cable_loss_results_dir.glob("*.json"))
+        )
+        self._a1_evidence.record(
+            "port_reads",
+            phase="unconfirmed_path2_waiting",
+            port_reads=[list(item) for item in reads],
+            port_index=port.cable_index,
+            result="zero_reads",
+        )
+        self._snapshot(
+            "path2_unconfirmed_after_reconnect",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+            port_reads=[list(item) for item in reads],
+            port_index=port.cable_index,
+        )
+
+        # 同一尝试内显式确认路径 2 后从下标 11 继续，不重读路径 1。
+        done = resumed.continue_to_step2(confirmed_path="path2")
+        self.assertEqual(done.status.value, "completed")
+        self.assertEqual(reads, self._expected_reads(assembly, 11))
+        self.assertEqual(reads[0][0], 11)
+        self.assertEqual(reads[0][1], 1.0)
+        self.assertEqual(reads[0][2], -3.418)
+        path1_first = self._expected_reads(assembly, 0)[0]
+        self.assertNotEqual(reads[0][2], path1_first[2], "同频路径 2 读数不得误用路径 1 读数")
+        self._assert_single_delivered_result(paths, assembly, run_id, sid)
+        self._a1_evidence.record(
+            "port_reads",
+            phase="reconnected_path2_confirmed",
+            port_reads=[list(item) for item in reads],
+            expected_reads=[list(item) for item in self._expected_reads(assembly, 11)],
+        )
+        self._snapshot(
+            "final_delivered",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+            include_content=True,
+            port_reads=[list(item) for item in reads],
+        )
+
+    def test_mock_reconnect_cable_loss_already_aligned_port_is_not_reset(self):
+        from app.gui_runtime import create_cable_loss_measurement
+        from application.dto.measurement_results import MeasurementType
+
+        tmp, paths, factories, assembly = self._setup_mock("reconnect_aligned")
+        run_id, sid = self._partial_cable_loss(
+            paths, factories, assembly, stop_after_reads=3
+        )
+        store = self._open_store(assembly, run_id)
+        markers = store.read_progress(sid).markers
+        self.assertEqual(
+            tuple(markers.completed_path_frequencies),
+            (("path1", 1.0), ("path1", 1.1)),
+        )
+        self._snapshot(
+            "partial_before_reconnect",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+        )
+        _simulation, rebuilt = self._reconnect_mock_context(assembly, factories)
+        port = rebuilt.port
+        port.activate(MeasurementType.CABLE_LOSS)
+        port.align_cable_loss(
+            completed_path_frequencies=markers.completed_path_frequencies,
+            completed_paths=markers.completed_paths,
+        )
+        self.assertEqual(port.cable_index, 2, "模拟安全门已对齐端口")
+        reads = self._record_port_reads(port)
+        with patch.object(
+            port, "align_cable_loss", wraps=port.align_cable_loss
+        ) as align_spy:
+            uc = create_cable_loss_measurement(
+                prepared_run=assembly.prepared_run,
+                enable_resume_archive=True,
+                paths=assembly.paths,
+                measurement_port=port,
+                sleep_fn=lambda _s: None,
+            )
+            waiting = uc.measure_all_frequencies(confirmed_path="path1")
+        self.assertEqual(waiting.status.value, "waiting_for_continue")
+        align_spy.assert_not_called()
+        self.assertEqual(reads, self._expected_reads(assembly, 2)[: 11 - 2])
+        self.assertEqual(reads[0][0], 2)
+        self.assertEqual(
+            store.read_summary(sid).progress.committed_valid_points, 11
+        )
+        self._a1_evidence.record(
+            "port_reads",
+            phase="already_aligned_reconnect",
+            port_reads=[list(item) for item in reads],
+            align_call_count=align_spy.call_count,
+            expected_reads=[
+                list(item) for item in self._expected_reads(assembly, 2)[: 11 - 2]
+            ],
+        )
+        self._snapshot(
+            "path1_waiting_after_reconnect",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+            port_reads=[list(item) for item in reads],
+            align_call_count=align_spy.call_count,
+        )
+
+    def test_mock_reconnect_cable_loss_rejects_misaligned_port_and_tampered_frozen_readings(self):
+        from app.gui_runtime import create_cable_loss_measurement
+        from application.dto.measurement_results import MeasurementType
+        from application.resume.safety_gate import ResumeSafetyGateError
+        from application.simulation_run import frozen_simulation_readings_path
+
+        # 1) 端口游标与已提交进度不一致：拒绝猜测/重置，零采点，原档不变。
+        tmp, paths, factories, assembly = self._setup_mock("reconnect_misaligned")
+        run_id, sid = self._partial_cable_loss(
+            paths, factories, assembly, stop_after_reads=3
+        )
+        store = self._open_store(assembly, run_id)
+        before_progress = store.read_progress(sid)
+        _simulation, rebuilt = self._reconnect_mock_context(assembly, factories)
+        port = rebuilt.port
+        port.activate(MeasurementType.CABLE_LOSS)
+        port.align_cable_loss(completed_path_frequencies=(("path1", 1.0),))
+        self.assertEqual(port.cable_index, 1)
+        reads = self._record_port_reads(port)
+        uc = create_cable_loss_measurement(
+            prepared_run=assembly.prepared_run,
+            enable_resume_archive=True,
+            paths=assembly.paths,
+            measurement_port=port,
+            sleep_fn=lambda _s: None,
+        )
+        db_path = Path(assembly.run_repository.layout(run_id).resume_store_path)
+        manifest_path = Path(assembly.run_repository.layout(run_id).manifest_path)
+        self._snapshot(
+            "misaligned_before_refusal",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+            port_index=port.cable_index,
+        )
+        files_before = _db_files_bytes(db_path)
+        manifest_before = manifest_path.read_bytes()
+        with self.assertRaises(ResumeSafetyGateError) as caught:
+            uc.measure_all_frequencies(confirmed_path="path1")
+        self.assertEqual(caught.exception.reason_code, "simulation_frozen_readings_invalid")
+        self.assertEqual(reads, [])
+        self.assertEqual(port.cable_index, 1, "拒绝时不得改写端口游标")
+        self.assertEqual(store.read_progress(sid), before_progress)
+        self.assertFalse(
+            list(paths.simulation_resume_paths.cable_loss_results_dir.glob("*.json"))
+        )
+        files_after = _db_files_bytes(db_path)
+        self._snapshot(
+            "misaligned_after_refusal",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+            port_reads=[],
+            port_index=port.cable_index,
+            reason_code=caught.exception.reason_code,
+            db_files_before=_a1_bytes_digest_map(files_before),
+            db_files_after=_a1_bytes_digest_map(files_after),
+            manifest_before=_a1_file_hashes(manifest_path),
+            manifest_bytes_equal=manifest_path.read_bytes() == manifest_before,
+        )
+
+        # 2) 冻结读数快照摘要漂移：开测前重读核对拒绝，零采点，原档不变。
+        tmp2, paths2, factories2, assembly2 = self._setup_mock("reconnect_tamper")
+        run_id2, sid2 = self._partial_cable_loss(
+            paths2, factories2, assembly2, stop_after_reads=3
+        )
+        store2 = self._open_store(assembly2, run_id2)
+        before_progress2 = store2.read_progress(sid2)
+        _simulation2, rebuilt2 = self._reconnect_mock_context(assembly2, factories2)
+        port2 = rebuilt2.port
+        port2.activate(MeasurementType.CABLE_LOSS)
+        reads2 = self._record_port_reads(port2)
+        uc2 = create_cable_loss_measurement(
+            prepared_run=assembly2.prepared_run,
+            enable_resume_archive=True,
+            paths=assembly2.paths,
+            measurement_port=port2,
+            sleep_fn=lambda _s: None,
+        )
+        frozen_path = Path(assembly2.prepared_run.run_directory) / Path(
+            *frozen_simulation_readings_path("cable_loss").split("/")
+        )
+        original_frozen = frozen_path.read_bytes()
+        tampered = bytearray(original_frozen)
+        tampered[-1] ^= 0x01
+        frozen_path.write_bytes(bytes(tampered))
+        db_path2 = Path(assembly2.run_repository.layout(run_id2).resume_store_path)
+        manifest_path2 = Path(assembly2.run_repository.layout(run_id2).manifest_path)
+        self._snapshot(
+            "tampered_before_refusal",
+            paths2.root,
+            assembly=assembly2,
+            run_id=run_id2,
+            sids=(sid2,),
+            frozen_original_sha256=_sha256_bytes(original_frozen),
+            frozen_tampered_sha256=_sha256_bytes(bytes(tampered)),
+        )
+        files_before2 = _db_files_bytes(db_path2)
+        manifest_before2 = manifest_path2.read_bytes()
+        with self.assertRaises(ResumeSafetyGateError) as caught2:
+            uc2.measure_all_frequencies(confirmed_path="path1")
+        self.assertEqual(caught2.exception.reason_code, "simulation_frozen_readings_invalid")
+        self.assertEqual(reads2, [])
+        self.assertEqual(port2.cable_index, 0, "拒绝时不得推进端口游标")
+        self.assertEqual(store2.read_progress(sid2), before_progress2)
+        self.assertFalse(
+            list(paths2.simulation_resume_paths.cable_loss_results_dir.glob("*.json"))
+        )
+        files_after2 = _db_files_bytes(db_path2)
+        self._snapshot(
+            "tampered_after_refusal",
+            paths2.root,
+            assembly=assembly2,
+            run_id=run_id2,
+            sids=(sid2,),
+            port_reads=[],
+            port_index=port2.cable_index,
+            reason_code=caught2.exception.reason_code,
+            db_files_before=_a1_bytes_digest_map(files_before2),
+            db_files_after=_a1_bytes_digest_map(files_after2),
+            manifest_before=_a1_file_hashes(manifest_path2),
+            manifest_bytes_equal=manifest_path2.read_bytes() == manifest_before2,
+        )
+
+    def test_mock_line_loss_resume_across_process_after_old_temp_cleanup_and_baseline_parity(self):
+        from app.qt_composition import build_simulation_history_service_factory
+        from application.dto.measurement_results import MeasurementType
+        from infrastructure.filesystem.paths import PathService
+        from infrastructure.persistence.stage_result_repository import FileStageResultRepository
+
+        tmp, paths, factories, assembly = self._setup_mock()
+        baseline_paths = PathService(tmp / "baseline")
+        baseline_factories, baseline_assembly = _a1_mock_assembly(baseline_paths)
+        baseline_result, baseline_reads = self._complete_direct(
+            baseline_factories, baseline_assembly, record_reads=True
+        )
+        baseline_run_id = baseline_assembly.prepared_run.run_id
+        baseline_sid = f"{baseline_run_id}:cable_loss"
+        baseline_store = self._open_store(baseline_assembly, baseline_run_id)
+        baseline_points = self._point_set(baseline_store, baseline_sid)
+        self.assertEqual(len(baseline_reads), len(baseline_points))
+        self.assertEqual([item["index"] for item in baseline_reads], list(range(len(baseline_reads))))
+        self._snapshot(
+            "baseline_completed",
+            baseline_paths.root,
+            assembly=baseline_assembly,
+            run_id=baseline_run_id,
+            sids=(baseline_sid,),
+            baseline_reads=baseline_reads,
+            baseline_points=[list(item) for item in baseline_points],
+        )
+
+        run_id, sid = self._partial_cable_loss(paths, factories, assembly, stop_after_reads=3)
+        partial_store = self._open_store(assembly, run_id)
+        partial_summary = partial_store.read_summary(sid)
+        self.assertEqual(partial_summary.delivery_status.value, "MEASURING")
+        self.assertEqual(partial_summary.progress.committed_valid_points, 2)
+        self.assertEqual(partial_summary.progress.markers.completed_path_frequencies[:2],
+                         (("path1", 1.0), ("path1", 1.1)))
+        results_dir = Path(assembly.prepared_run.run_directory) / "results"
+        self.assertEqual(
+            list(results_dir.glob("*.json")) if results_dir.exists() else [],
+            [],
+            "持久续测取消不应写停止部分结果 JSON",
+        )
+        self._snapshot(
+            "partial_before_old_temp_cleanup",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+            committed_valid_points=2,
+            completed_path_frequencies=[
+                ["path1", 1.0],
+                ["path1", 1.1],
+            ],
+        )
+
+        # 旧临时目录（可整目录清理）存在残留，新进程只能凭持久根定位同一容器。
+        old_root = paths.simulation_root
+        stale = old_root / "runs" / "stale-probe"
+        stale.mkdir(parents=True)
+        (stale / "stale.txt").write_text("stale", encoding="utf-8")
+        shutil.rmtree(old_root)
+        self.assertFalse(old_root.exists())
+        self._a1_evidence.record(
+            "old_temp_cleanup",
+            old_root=str(old_root),
+            old_root_exists=old_root.exists(),
+            stale_exists=stale.exists(),
+        )
+
+        reads_log = self._a1_evidence.sibling(f"resumed_reads_{run_id}.jsonl")
+        ctx = multiprocessing.get_context("spawn")
+        proc = ctx.Process(
+            target=_a1_mock_resume_child,
+            args=(str(paths.root), run_id, sid, str(reads_log)),
+        )
+        proc.start()
+        try:
+            proc.join(timeout=60)
+            self.assertFalse(proc.is_alive(), "Mock 跨进程恢复子进程超时")
+            self.assertEqual(proc.exitcode, 0, "Mock 跨进程恢复子进程失败")
+        finally:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=5)
+            proc.close()
+
+        final_store = self._open_store(assembly, run_id)
+        final_detail = final_store.load_task(sid)
+        self.assertEqual(final_detail.summary.delivery_status.value, "DELIVERED")
+        self.assertTrue(final_detail.recoveries)
+        self.assertTrue(
+            all(item.explicit_continue and item.safety_check_id for item in final_detail.recoveries)
+        )
+        self.assertEqual(self._point_set(final_store, sid), baseline_points)
+        resumed_reads = self._read_log(reads_log)
+        self.assertEqual(resumed_reads, baseline_reads[2:])
+        self.assertEqual(resumed_reads[0]["index"], 2)
+        self._a1_evidence.record(
+            "port_reads",
+            phase="cross_process_resume_after_cleanup",
+            child_exitcode=0,
+            resumed_reads=resumed_reads,
+            baseline_reads=baseline_reads,
+            expected_reads=baseline_reads[2:],
+        )
+
+        manifest = assembly.run_repository.load_manifest(run_id)
+        self.assertIs(manifest.stages["cable_loss"].status, __import__("domain.run.models", fromlist=["StageStatus"]).StageStatus.COMPLETED)
+        self.assertIsNotNone(manifest.stages["cable_loss"].result)
+        stage_files = list(paths.simulation_resume_paths.cable_loss_results_dir.glob("*.json"))
+        self.assertEqual(len(stage_files), 1)
+        self.assertTrue((Path(assembly.prepared_run.run_directory) / "artifacts" / "cable_loss.csv").is_file())
+        self.assertTrue((Path(assembly.prepared_run.run_directory) / "artifacts" / "cable_loss_report.html").is_file())
+        self.assertFalse(paths.cable_loss_results_dir.exists())
+        self.assertFalse((paths.test_results_dir / "runs" / run_id).exists())
+
+        # 冻结输入仍可从容器独立重开并逐项核对；完成结果可按新根历史加载并保持身份/格式。
+        from app.simulation_runtime import load_frozen_simulation_readings
+
+        reopened = load_frozen_simulation_readings(assembly.run_repository, run_id)
+        self.assertEqual(set(reopened), set(MeasurementType))
+        mock_service = build_simulation_history_service_factory(paths)()
+        rows = mock_service.results.list_results()
+        row = next(row for row in rows if row.run_id == run_id and row.source == "stage")
+        loaded = mock_service.results.load(row.result_id)
+        self.assertEqual(loaded.result.status.value, "completed")
+        self.assertEqual(loaded.result.run_id, run_id)
+        self.assertEqual(loaded.result.measurement_id, stage_files[0].stem)
+        self.assertEqual(loaded.result.cable_losses(), baseline_result.cable_losses())
+        self.assertEqual(loaded.result.points, baseline_result.points)
+        # 阶段结果仓库仍按持久根校验，旧/正式目录没有同名写入。
+        persistent_repo = FileStageResultRepository(paths=paths.simulation_resume_paths)
+        self.assertEqual(len(persistent_repo.list_results("cable_loss")), 1)
+        self._snapshot(
+            "final_delivered_after_cross_process",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+            include_content=True,
+            child_exitcode=0,
+            resumed_reads=resumed_reads,
+            baseline_reads=baseline_reads,
+            baseline_points=[list(item) for item in baseline_points],
+            final_points=[list(item) for item in self._point_set(final_store, sid)],
+            stage_result_files=[path.name for path in stage_files],
+            frozen_types=sorted(item.value for item in reopened),
+            legacy_cable_loss_dir_exists=paths.cable_loss_results_dir.exists(),
+            formal_run_dir_exists=(paths.test_results_dir / "runs" / run_id).exists(),
+            history_rows=[
+                {
+                    "result_id": item.result_id,
+                    "run_id": item.run_id,
+                    "source": item.source,
+                    "filename": item.filename,
+                }
+                for item in rows
+            ],
+            loaded_measurement_id=loaded.result.measurement_id,
+        )
+
+    def test_mock_line_loss_commit_boundary_process_exit_before_and_after_commit(self):
+        for mode, expected_committed in (("before", 1), ("after", 2)):
+            with self.subTest(mode=mode):
+                tmp, paths, _factories, assembly = self._setup_mock(mode)
+                info = self._a1_evidence.sibling(f"crash_{mode}.json")
+                ctx = multiprocessing.get_context("spawn")
+                proc = ctx.Process(
+                    target=_a1_mock_commit_crash_child,
+                    args=(str(paths.root), mode, str(info)),
+                )
+                proc.start()
+                try:
+                    proc.join(timeout=60)
+                    self.assertFalse(proc.is_alive(), f"{mode} 崩溃子进程超时")
+                    self.assertEqual(proc.exitcode, 7, f"{mode} 崩溃子进程未到达 os._exit(7)")
+                finally:
+                    if proc.is_alive():
+                        proc.terminate()
+                        proc.join(timeout=5)
+                    proc.close()
+                data = json.loads(info.read_text(encoding="utf-8"))
+                run_id = data["run_id"]
+                sid = data["sid"]
+                store = self._open_store(assembly, run_id)
+                summary = store.read_summary(sid)
+                self.assertEqual(summary.delivery_status.value, "MEASURING")
+                self.assertEqual(summary.progress.committed_valid_points, expected_committed)
+                self.assertEqual(
+                    len(summary.progress.markers.completed_path_frequencies),
+                    expected_committed,
+                )
+                self.assertEqual(
+                    assembly.run_repository.load_manifest(run_id).stages["cable_loss"].status.value,
+                    "running",
+                )
+                self.assertFalse(
+                    list(paths.simulation_resume_paths.cable_loss_results_dir.glob("*.json"))
+                )
+                self._snapshot(
+                    f"crash_{mode}_before_resume",
+                    paths.root,
+                    assembly=assembly,
+                    run_id=run_id,
+                    sids=(sid,),
+                    mode=mode,
+                    crash_exitcode=7,
+                    expected_committed=expected_committed,
+                )
+                # 新进程从已提交前缀之后继续：未提交点不推进，已提交点不重复。
+                reads_log = self._a1_evidence.sibling(f"resume_{mode}.jsonl")
+                child = ctx.Process(
+                    target=_a1_mock_resume_child,
+                    args=(str(paths.root), run_id, sid, str(reads_log)),
+                )
+                child.start()
+                try:
+                    child.join(timeout=60)
+                    self.assertFalse(child.is_alive())
+                    self.assertEqual(child.exitcode, 0)
+                finally:
+                    if child.is_alive():
+                        child.terminate()
+                        child.join(timeout=5)
+                    child.close()
+                reads = self._read_log(reads_log)
+                self.assertEqual(reads[0]["index"], expected_committed)
+                self.assertEqual(
+                    [item["index"] for item in reads],
+                    list(range(expected_committed, 22)),
+                )
+                final = self._open_store(assembly, run_id).read_summary(sid)
+                self.assertEqual(final.delivery_status.value, "DELIVERED")
+                self.assertEqual(final.progress.committed_valid_points, 22)
+                self._a1_evidence.record(
+                    "port_reads",
+                    phase=f"commit_boundary_{mode}_resume",
+                    mode=mode,
+                    expected_first_index=expected_committed,
+                    child_exitcode=0,
+                    resumed_reads=reads,
+                )
+                self._snapshot(
+                    f"crash_{mode}_after_resume",
+                    paths.root,
+                    assembly=assembly,
+                    run_id=run_id,
+                    sids=(sid,),
+                    include_content=True,
+                    mode=mode,
+                    crash_exitcode=7,
+                    child_exitcode=0,
+                    expected_committed=expected_committed,
+                    resumed_reads=reads,
+                )
+
+    def test_mock_line_loss_read_storage_and_cancel_failures_do_not_advance_uncommitted_points(self):
+        from app.gui_runtime import create_cable_loss_measurement
+        from application.dto.measurement_results import MeasurementType
+        from application.errors import MeasurementError
+        from application.ports import CancellationToken, MeasurementCancelled
+        from application.ports.resume_store import ResumeStoreError
+        from application.resume.checkpoint import PointCommitAdapter
+        from presentation.qt.simulated_run import SimulatedRunContext
+
+        # 1) 读数失败：第 3 个点读取抛错，不提交第 3 点，恢复后从第 3 点开始。
+        tmp, paths, factories, assembly = self._setup_mock("read_fail")
+        context = SimulatedRunContext.from_assembly(
+            assembly, port_factory=factories.simulation_port
+        )
+        context.port.activate(MeasurementType.CABLE_LOSS)
+        original_read = context.port.measure_power_with_average
+        reads = {"count": 0}
+
+        def failing_read():
+            reads["count"] += 1
+            if reads["count"] == 3:
+                raise MeasurementError("注入读数失败")
+            return original_read()
+
+        context.port.measure_power_with_average = failing_read
+        uc = create_cable_loss_measurement(
+            prepared_run=assembly.prepared_run,
+            enable_resume_archive=True,
+            paths=assembly.paths,
+            measurement_port=context.port,
+            sleep_fn=lambda _s: None,
+        )
+        with self.assertRaises(MeasurementError):
+            uc.measure_all_frequencies()
+        run_id = assembly.prepared_run.run_id
+        sid = f"{run_id}:cable_loss"
+        store = self._open_store(assembly, run_id)
+        self.assertEqual(store.read_summary(sid).progress.committed_valid_points, 2)
+        self.assertEqual(store.read_summary(sid).delivery_status.value, "MEASURING")
+        self.assertNotIn(1.2, uc._service.resume_state().path1_losses)
+        self.assertFalse(list(paths.simulation_resume_paths.cable_loss_results_dir.glob("*.json")))
+        self._snapshot(
+            "read_failure_before_resume",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+            failure="read_error_at_third_point",
+            committed_valid_points=2,
+        )
+        services, _repo = self._mock_services(paths, assembly)
+        out = services.explicit_continue_recover(
+            _safety_request(sid, path2_confirmed=True, config_action="restore_frozen"),
+            path2_confirmed=True,
+            sleep_fn=lambda _s: None,
+            ledger_sink=lambda _row: None,
+        )
+        self.assertTrue(out.success, out)
+        self.assertEqual(out.delivery_status, "DELIVERED")
+        self.assertEqual(self._open_store(assembly, run_id).read_summary(sid).progress.committed_valid_points, 22)
+        self._snapshot(
+            "read_failure_after_resume",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+            include_content=True,
+            failure="read_error_at_third_point",
+            recovery_delivery_status=out.delivery_status,
+        )
+
+        # 2) 存储失败：第 3 个点提交抛错，既不提交也不进入内存视图。
+        tmp2, paths2, factories2, assembly2 = self._setup_mock("storage_fail")
+        context2 = SimulatedRunContext.from_assembly(
+            assembly2, port_factory=factories2.simulation_port
+        )
+        context2.port.activate(MeasurementType.CABLE_LOSS)
+        original_commit = PointCommitAdapter.commit_point
+        commits = {"count": 0}
+
+        def failing_commit(self, *args, **kwargs):
+            commits["count"] += 1
+            if commits["count"] == 3:
+                raise ResumeStoreError("注入存储失败", reason_code="store_write_error")
+            return original_commit(self, *args, **kwargs)
+
+        with patch.object(PointCommitAdapter, "commit_point", failing_commit):
+            uc2 = create_cable_loss_measurement(
+                prepared_run=assembly2.prepared_run,
+                enable_resume_archive=True,
+                paths=assembly2.paths,
+                measurement_port=context2.port,
+                sleep_fn=lambda _s: None,
+            )
+            with self.assertRaises(ResumeStoreError):
+                uc2.measure_all_frequencies()
+        run_id2 = assembly2.prepared_run.run_id
+        sid2 = f"{run_id2}:cable_loss"
+        store2 = self._open_store(assembly2, run_id2)
+        self.assertEqual(store2.read_summary(sid2).progress.committed_valid_points, 2)
+        self.assertEqual(store2.read_summary(sid2).delivery_status.value, "MEASURING")
+        self.assertNotIn(1.2, uc2._service.resume_state().path1_losses)
+        self.assertFalse(list(paths2.simulation_resume_paths.cable_loss_results_dir.glob("*.json")))
+        self._snapshot(
+            "storage_failure_before_resume",
+            paths2.root,
+            assembly=assembly2,
+            run_id=run_id2,
+            sids=(sid2,),
+            failure="store_write_error_at_third_commit",
+            committed_valid_points=2,
+        )
+        services2, _repo2 = self._mock_services(paths2, assembly2)
+        out2 = services2.explicit_continue_recover(
+            _safety_request(sid2, path2_confirmed=True, config_action="restore_frozen"),
+            path2_confirmed=True,
+            sleep_fn=lambda _s: None,
+            ledger_sink=lambda _row: None,
+        )
+        self.assertTrue(out2.success, out2)
+        self.assertEqual(out2.delivery_status, "DELIVERED")
+        self.assertEqual(self._open_store(assembly2, run_id2).read_summary(sid2).progress.committed_valid_points, 22)
+        self._snapshot(
+            "storage_failure_after_resume",
+            paths2.root,
+            assembly=assembly2,
+            run_id=run_id2,
+            sids=(sid2,),
+            include_content=True,
+            failure="store_write_error_at_third_commit",
+            recovery_delivery_status=out2.delivery_status,
+        )
+
+        # 3) 取消：已提交点保留，未开始点不推进，容器仍可继续。
+        tmp3, paths3, factories3, assembly3 = self._setup_mock("cancel")
+        context3 = SimulatedRunContext.from_assembly(
+            assembly3, port_factory=factories3.simulation_port
+        )
+        context3.port.activate(MeasurementType.CABLE_LOSS)
+        token = CancellationToken()
+        original_read3 = context3.port.measure_power_with_average
+        reads3 = {"count": 0}
+
+        def cancel_on_third():
+            value = original_read3()
+            reads3["count"] += 1
+            if reads3["count"] == 3:
+                token.request_stop(reason="A1 取消")
+            return value
+
+        context3.port.measure_power_with_average = cancel_on_third
+        uc3 = create_cable_loss_measurement(
+            prepared_run=assembly3.prepared_run,
+            enable_resume_archive=True,
+            paths=assembly3.paths,
+            measurement_port=context3.port,
+            cancellation_token=token,
+            sleep_fn=lambda _s: None,
+        )
+        with self.assertRaises(MeasurementCancelled):
+            uc3.measure_all_frequencies()
+        run_id3 = assembly3.prepared_run.run_id
+        sid3 = f"{run_id3}:cable_loss"
+        store3 = self._open_store(assembly3, run_id3)
+        self.assertEqual(store3.read_summary(sid3).progress.committed_valid_points, 2)
+        self.assertEqual(store3.read_summary(sid3).delivery_status.value, "MEASURING")
+        self._snapshot(
+            "cancel_before_resume",
+            paths3.root,
+            assembly=assembly3,
+            run_id=run_id3,
+            sids=(sid3,),
+            failure="cancelled_at_third_point",
+            committed_valid_points=2,
+        )
+        services3, _repo3 = self._mock_services(paths3, assembly3)
+        out3 = services3.explicit_continue_recover(
+            _safety_request(sid3, path2_confirmed=True, config_action="restore_frozen"),
+            path2_confirmed=True,
+            sleep_fn=lambda _s: None,
+            ledger_sink=lambda _row: None,
+        )
+        self.assertTrue(out3.success, out3)
+        self.assertEqual(out3.delivery_status, "DELIVERED")
+        self.assertEqual(self._open_store(assembly3, run_id3).read_summary(sid3).progress.committed_valid_points, 22)
+        self._snapshot(
+            "cancel_after_resume",
+            paths3.root,
+            assembly=assembly3,
+            run_id=run_id3,
+            sids=(sid3,),
+            include_content=True,
+            failure="cancelled_at_third_point",
+            recovery_delivery_status=out3.delivery_status,
+        )
+
+    def _seed_mock_publish_pending(self, paths: Any, assembly: Any) -> str:
+        from app.gui_runtime import _ensure_resume_stage_task
+        from domain.resume.models import (
+            CompletionMarkers,
+            CommittedPoint,
+            LogicalPointIdentity,
+            ScanRound,
+            ScanRoundStatus,
+        )
+
+        store, sid, grid = _ensure_resume_stage_task(
+            assembly.prepared_run, assembly.paths, "cable_loss"
+        )
+        rows = [
+            CommittedPoint(
+                point=LogicalPointIdentity(
+                    stage_task_id=sid,
+                    measurement_type="cable_loss",
+                    scan_round=1,
+                    frequency_ghz=float(freq),
+                    path=path,
+                ),
+                values={
+                    "loss_db": 1.0 + float(freq),
+                    "raw_dbm": -(1.0 + float(freq)),
+                },
+                valid=True,
+                complete=True,
+            )
+            for path in grid.paths
+            for freq in grid.frequencies
+        ]
+        ordered_pairs = [
+            (item.point.path, float(item.point.frequency_ghz)) for item in rows
+        ]
+        for index, item in enumerate(rows):
+            last = index == len(rows) - 1
+            store.commit_point(
+                sid,
+                item,
+                markers=CompletionMarkers(
+                    stage_task_id=sid,
+                    scan_round=1,
+                    completed_path_frequencies=tuple(ordered_pairs[: index + 1]),
+                ),
+                scan_round=ScanRound(
+                    stage_task_id=sid,
+                    scan_round=1,
+                    status=ScanRoundStatus.COMPLETED if last else ScanRoundStatus.IN_PROGRESS,
+                    started_at=S4_CREATED_AT,
+                    ended_at=S4_ROUND_ENDED if last else None,
+                ),
+            )
+        _s41_to_pending_publish(store, sid)
+        return sid
+
+    def test_mock_line_loss_path2_unconfirmed_zero_reads_and_publish_only_recovery_zero_port(self):
+        from app.gui_runtime import create_cable_loss_measurement
+        from application.dto.measurement_results import MeasurementType
+        from infrastructure.persistence.stage_result_repository import FileStageResultRepository
+        from instrument.simulation_port import SimulationRunPort
+        from presentation.qt.simulated_run import SimulatedRunContext
+
+        # A) 路径 1 完成 + 路径 2 未确认：显式继续零采点；确认后从路径 2 首项继续。
+        tmp, paths, factories, assembly = self._setup_mock("path2")
+        context = SimulatedRunContext.from_assembly(
+            assembly, port_factory=factories.simulation_port
+        )
+        context.port.activate(MeasurementType.CABLE_LOSS)
+        uc = create_cable_loss_measurement(
+            prepared_run=assembly.prepared_run,
+            enable_resume_archive=True,
+            paths=assembly.paths,
+            measurement_port=context.port,
+            sleep_fn=lambda _s: None,
+        )
+        first = uc.measure_all_frequencies()
+        self.assertEqual(getattr(first.status, "value", first.status), "waiting_for_continue")
+        run_id = assembly.prepared_run.run_id
+        sid = f"{run_id}:cable_loss"
+        store = self._open_store(assembly, run_id)
+        grid = store.read_formal_publish_snapshot(sid)["grid"]
+        path1_count = len(grid.frequencies)
+        total_count = path1_count * 2
+        self.assertEqual(store.read_summary(sid).progress.committed_valid_points, path1_count)
+        self.assertEqual(store.read_summary(sid).progress.markers.completed_paths, ("path1",))
+        self.assertEqual(store.read_summary(sid).progress.markers.completed_path_frequencies.__len__(), path1_count)
+        self._snapshot(
+            "path2_waiting_before_resume",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+            committed_valid_points=path1_count,
+            completed_paths=["path1"],
+        )
+        services, _repo = self._mock_services(paths, assembly)
+        read_indices: list[int] = []
+        original_read = SimulationRunPort.measure_power_with_average
+
+        def counted_read(self):
+            read_indices.append(int(self.cable_index))
+            return original_read(self)
+
+        with patch.object(SimulationRunPort, "measure_power_with_average", counted_read):
+            waiting = services.explicit_continue_recover(
+                _safety_request(sid, path2_confirmed=False, config_action="restore_frozen"),
+                path2_confirmed=False,
+                sleep_fn=lambda _s: None,
+                ledger_sink=lambda _row: None,
+            )
+            self.assertFalse(waiting.success)
+            self.assertEqual(read_indices, [])
+            self.assertEqual(store.read_summary(sid).progress.committed_valid_points, path1_count)
+            self.assertEqual(store.read_summary(sid).progress.markers.completed_paths, ("path1",))
+            self.assertEqual(store.read_summary(sid).progress.markers.completed_path_frequencies.__len__(), path1_count)
+            self._a1_evidence.record(
+                "port_reads",
+                phase="path2_unconfirmed_refused",
+                read_indices=read_indices,
+                result="zero_reads",
+            )
+            self._snapshot(
+                "path2_unconfirmed_refusal",
+                paths.root,
+                assembly=assembly,
+                run_id=run_id,
+                sids=(sid,),
+                read_indices=read_indices,
+            )
+            done = services.explicit_continue_recover(
+                _safety_request(sid, path2_confirmed=True, config_action="restore_frozen"),
+                path2_confirmed=True,
+                sleep_fn=lambda _s: None,
+                ledger_sink=lambda _row: None,
+            )
+            self.assertTrue(done.success, done)
+            self.assertEqual(done.delivery_status, "DELIVERED")
+            self.assertEqual(read_indices, list(range(path1_count, total_count)))
+        self.assertEqual(store.read_summary(sid).progress.committed_valid_points, total_count)
+        self.assertEqual(store.read_summary(sid).progress.markers.completed_paths, ("path1", "path2"))
+        self._a1_evidence.record(
+            "port_reads",
+            phase="path2_confirmed_continue",
+            read_indices=read_indices,
+            expected_indices=list(range(path1_count, total_count)),
+        )
+        self._snapshot(
+            "path2_confirmed_final_delivered",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+            include_content=True,
+            read_indices=read_indices,
+            expected_indices=list(range(path1_count, total_count)),
+        )
+
+        # B) 仅发布状态（PENDING_PUBLISH）：零采点、零端口调用恢复发布，提交点集不变。
+        tmp2, paths2, _factories2, assembly2 = self._setup_mock("publish_only")
+        sid2 = self._seed_mock_publish_pending(paths2, assembly2)
+        run_id2 = assembly2.prepared_run.run_id
+        store2 = self._open_store(assembly2, run_id2)
+        self.assertEqual(store2.read_summary(sid2).delivery_status.value, "PENDING_PUBLISH")
+        before_progress = store2.read_progress(sid2)
+        before_detail = store2.load_task(sid2)
+        before_intents = [dict(row) for row in store2.read_publish_intents(sid2)]
+        self._snapshot(
+            "publish_only_before_recovery",
+            paths2.root,
+            assembly=assembly2,
+            run_id=run_id2,
+            sids=(sid2,),
+            delivery_status="PENDING_PUBLISH",
+            publish_intents=before_intents,
+        )
+        services2, _repo2 = self._mock_services(paths2, assembly2)
+        port_calls: list[Any] = []
+
+        def forbid_port(*args: Any, **kwargs: Any) -> Any:
+            port_calls.append((args, kwargs))
+            raise AssertionError("仅发布恢复不得创建或调用仪器端口")
+
+        ledger: list[dict[str, Any]] = []
+        recovered = services2.explicit_continue_recover(
+            _safety_request(sid2, config_action="restore_frozen"),
+            instrument_port_factory=forbid_port,
+            sleep_fn=lambda _s: None,
+            ledger_sink=ledger.append,
+        )
+        self.assertTrue(recovered.success, recovered)
+        self.assertEqual(recovered.delivery_status, "DELIVERED")
+        self.assertEqual(port_calls, [])
+        after_store = self._open_store(assembly2, run_id2)
+        self.assertEqual(after_store.read_progress(sid2), before_progress)
+        self.assertEqual(after_store.load_task(sid2).points, before_detail.points)
+        after_intents = [dict(row) for row in after_store.read_publish_intents(sid2)]
+        manifest = assembly2.run_repository.load_manifest(run_id2)
+        self.assertEqual(manifest.stages["cable_loss"].status.value, "completed")
+        self.assertTrue((Path(assembly2.prepared_run.run_directory) / "artifacts" / "cable_loss.csv").is_file())
+        self.assertTrue((Path(assembly2.prepared_run.run_directory) / "artifacts" / "cable_loss_report.html").is_file())
+        result_repo = FileStageResultRepository(paths=paths2.simulation_resume_paths)
+        self.assertEqual(len(result_repo.list_results("cable_loss")), 1)
+        self._snapshot(
+            "publish_only_after_recovery",
+            paths2.root,
+            assembly=assembly2,
+            run_id=run_id2,
+            sids=(sid2,),
+            include_content=True,
+            delivery_status=recovered.delivery_status,
+            window=getattr(recovered, "window", None),
+            windows=getattr(recovered, "windows", None),
+            reason=getattr(recovered, "reason", None),
+            measurement_id=getattr(recovered, "measurement_id", None),
+            port_calls=[list(item) for item in port_calls],
+            ledger_entries=ledger,
+            publish_intents_before=before_intents,
+            publish_intents_after=after_intents,
+            progress_unchanged=True,
+            points_unchanged=True,
+            result_files=[
+                entry.reference.path.name
+                for entry in result_repo.list_results("cable_loss")
+            ],
+        )
+
+    def test_mock_resume_rejects_missing_marker_missing_snapshot_digest_drift_mixed_root_and_oob_write(self):
+        from app.gui_runtime import (
+            ProductionResumeServices,
+            ResumeSafetyGateError,
+            _load_mock_frozen_readings_for_run,
+        )
+        from application.resume.management_service import ResumeManagementError
+        from application.simulation_run import (
+            SIMULATION_MARKER_PATH,
+            frozen_simulation_readings_path,
+        )
+        from infrastructure.filesystem.paths import PathService
+        from infrastructure.persistence.resume_files import (
+            read_verified_bytes_snapshot,
+            write_frozen_bytes_snapshot,
+        )
+        from infrastructure.persistence.run_repository import RunRepository
+
+        tmp, paths, factories, assembly = self._setup_mock("tamper")
+        run_id, sid = self._partial_cable_loss(paths, factories, assembly, stop_after_reads=2)
+        run_dir = Path(assembly.prepared_run.run_directory)
+        marker_path = run_dir / Path(*SIMULATION_MARKER_PATH.split("/"))
+        frozen_path = run_dir / Path(
+            *frozen_simulation_readings_path("cable_loss").split("/")
+        )
+        marker_bytes = marker_path.read_bytes()
+        frozen_bytes = frozen_path.read_bytes()
+        db_path = Path(assembly.run_repository.layout(run_id).resume_store_path)
+        manifest_path = Path(assembly.run_repository.layout(run_id).manifest_path)
+        services, mock_repo = self._mock_services(paths, assembly)
+        forbid_calls: list[Any] = []
+
+        def forbid_port(*args: Any, **kwargs: Any) -> Any:
+            forbid_calls.append((args, kwargs))
+            raise AssertionError("拒绝分支不得调用端口")
+
+        def assert_refused(label: str, expected_reason: str) -> None:
+            files_before = _db_files_bytes(db_path)
+            manifest_before = manifest_path.read_bytes()
+            tree_before = _a1_tree_snapshot(paths.root)
+            out = services.explicit_continue_recover(
+                _safety_request(sid, config_action="restore_frozen"),
+                instrument_port_factory=forbid_port,
+                sleep_fn=lambda _s: None,
+                ledger_sink=lambda _row: None,
+            )
+            self.assertFalse(out.success, out)
+            self.assertEqual(out.window, "SIMULATION_REFUSED")
+            self.assertEqual(out.reason, expected_reason)
+            self.assertEqual(forbid_calls, [])
+            self.assertEqual(_db_files_bytes(db_path), files_before)
+            self.assertEqual(manifest_path.read_bytes(), manifest_before)
+            gate = services.create_safety_gate()
+            with self.assertRaises(ResumeSafetyGateError) as caught:
+                gate.explicit_continue(
+                    _safety_request(sid, config_action="restore_frozen"),
+                    instrument_port_factory=forbid_port,
+                )
+            self.assertEqual(caught.exception.reason_code, expected_reason)
+            self.assertEqual(forbid_calls, [])
+            self.assertEqual(_db_files_bytes(db_path), files_before)
+            self.assertEqual(manifest_path.read_bytes(), manifest_before)
+            self.assertEqual(
+                list(paths.simulation_resume_paths.cable_loss_results_dir.glob("*.json")),
+                [],
+            )
+            artifacts_dir = run_dir / "artifacts"
+            self.assertEqual(
+                sorted(p.name for p in artifacts_dir.iterdir())
+                if artifacts_dir.is_dir()
+                else [],
+                [],
+            )
+            self._a1_evidence.record(
+                "refusal",
+                label=label,
+                expected_reason=expected_reason,
+                outcome_window=out.window,
+                outcome_reason=out.reason,
+                gate_reason_code=caught.exception.reason_code,
+                port_calls=[list(item) for item in forbid_calls],
+                db_files_before=_a1_bytes_digest_map(files_before),
+                db_files_after=_a1_bytes_digest_map(_db_files_bytes(db_path)),
+                manifest_before=_a1_file_hashes(manifest_path),
+                manifest_bytes_equal=manifest_path.read_bytes() == manifest_before,
+                tree_before=tree_before,
+                tree_after=_a1_tree_snapshot(paths.root),
+            )
+
+        # 1) 缺失标记
+        marker_path.unlink()
+        try:
+            assert_refused("missing_marker", "simulation_marker_unverifiable")
+        finally:
+            marker_path.write_bytes(marker_bytes)
+        # 2) 缺冻结快照
+        frozen_path.unlink()
+        try:
+            assert_refused("missing_frozen_snapshot", "simulation_frozen_readings_invalid")
+        finally:
+            frozen_path.write_bytes(frozen_bytes)
+        # 3) 同大小摘要漂移
+        drifted = bytearray(frozen_bytes)
+        drifted[-1] ^= 0x01
+        frozen_path.write_bytes(bytes(drifted))
+        try:
+            assert_refused("frozen_digest_drift", "simulation_frozen_readings_invalid")
+        finally:
+            frozen_path.write_bytes(frozen_bytes)
+
+        # 4) 混根：旧临时根仓储/作用域不能读取持久 Mock 容器；正式模式拒绝持久根。
+        wrong_repo = RunRepository(root=paths.simulation_runs_root)
+        wrong_services = ProductionResumeServices(
+            runs_root=wrong_repo.root,
+            run_repository=wrong_repo,
+            paths=paths.simulation_resume_paths,
+            simulation_resume_paths=paths.simulation_resume_paths,
+            mode="mock",
+        )
+        self.assertEqual(
+            wrong_services._mock_refusal_reason(run_id),
+            "mock_run_not_in_controlled_root",
+        )
+        with self.assertRaises(Exception):
+            _load_mock_frozen_readings_for_run(
+                assembly.run_repository,
+                run_id,
+                paths=PathService(tmp / "other-root").simulation_resume_paths,
+            )
+        formal_repo = RunRepository(root=paths.test_results_dir / "runs")
+        formal_services = ProductionResumeServices(
+            runs_root=formal_repo.root,
+            run_repository=formal_repo,
+            paths=paths,
+        )
+        self.assertEqual(
+            formal_services._simulation_refusal_reason(run_id),
+            "simulation_run_not_resume_basis",
+        )
+        with self.assertRaises(ResumeManagementError) as caught:
+            formal_services.rename_task(
+                __import__("application.dto.resume", fromlist=["RenameResumeTaskRequest"]).RenameResumeTaskRequest(
+                    stage_task_id=sid, new_name="cross-mode"
+                )
+            )
+        self.assertEqual(caught.exception.reason_code, "simulation_run_not_resume_basis")
+        with self.assertRaises(ResumeManagementError) as caught_mock:
+            services.rename_task(
+                __import__("application.dto.resume", fromlist=["RenameResumeTaskRequest"]).RenameResumeTaskRequest(
+                    stage_task_id="20261230T120000Z_oldmock:cable_loss",
+                    new_name="old-root",
+                )
+            )
+        self.assertEqual(caught_mock.exception.reason_code, "mock_run_not_in_controlled_root")
+
+        # 5) 路径别名/越界读写隔离
+        with self.assertRaises(Exception):
+            _load_mock_frozen_readings_for_run(
+                mock_repo,
+                "../escape",
+                paths=paths.simulation_resume_paths,
+            )
+        outside = tmp / "outside-frozen.json"
+        with self.assertRaises(ValueError):
+            write_frozen_bytes_snapshot(
+                outside, b"x", allowed_root=run_dir, overwrite=True
+            )
+        self.assertFalse(outside.exists())
+        with self.assertRaises(ValueError):
+            read_verified_bytes_snapshot(
+                outside,
+                expected_sha256="0" * 64,
+                expected_size_bytes=1,
+                allowed_root=run_dir,
+            )
+        self._a1_evidence.record(
+            "mixed_root_and_oob_refusals",
+            wrong_root_reason=wrong_services._mock_refusal_reason(run_id),
+            formal_refusal_reason=formal_services._simulation_refusal_reason(run_id),
+            formal_management_reason=caught.exception.reason_code,
+            mock_management_reason=caught_mock.exception.reason_code,
+            outside_frozen_exists=outside.exists(),
+            marker_restored_sha256=_a1_file_hashes(marker_path),
+            frozen_restored_sha256=_a1_file_hashes(frozen_path),
+        )
+        self._snapshot(
+            "after_error_cases_restored",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+            marker_restored=True,
+            frozen_restored=True,
+        )
+
+    def test_mock_runtime_rejects_linked_persistent_root_and_run_directory_without_hit(self):
+        from app.gui_runtime import (
+            ProductionResumeServices,
+            _load_mock_frozen_readings_for_run,
+        )
+        from application.errors import ConfigurationError
+        from infrastructure.filesystem.paths import PathService
+        from infrastructure.persistence.run_repository import RunRepository
+        from tests.test_mock_data_paths import (
+            _create_directory_link,
+            _remove_link,
+        )
+
+        tmp = _temporary_dir(self)
+        root = (tmp / "data").resolve()
+        paths = PathService(root)
+        formal_target = root / "test_results"
+        formal_target.mkdir(parents=True)
+        sentinel = formal_target / "sentinel.txt"
+        sentinel.write_text("keep", encoding="utf-8")
+        resume_link = root / "simulation_resume"
+        _create_directory_link(self, formal_target, resume_link)
+        try:
+            tree_before = _a1_tree_snapshot(root)
+            with self.assertRaises(ConfigurationError):
+                ProductionResumeServices(
+                    runs_root=paths.simulation_resume_runs_root,
+                    run_repository=RunRepository(
+                        root=paths.simulation_resume_runs_root
+                    ),
+                    paths=paths.simulation_resume_paths,
+                    simulation_resume_paths=paths.simulation_resume_paths,
+                    mode="mock",
+                )
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+            self.assertEqual(
+                sorted(item.name for item in formal_target.iterdir()),
+                ["sentinel.txt"],
+            )
+            self._a1_evidence.record(
+                "linked_root_refusal",
+                root=str(root),
+                link=str(resume_link),
+                formal_target=str(formal_target),
+                tree_before=tree_before,
+                tree_after=_a1_tree_snapshot(root),
+                sentinel_sha256=_a1_file_hashes(sentinel),
+            )
+        finally:
+            _remove_link(resume_link)
+
+        root2 = (tmp / "run-alias").resolve()
+        paths2 = PathService(root2)
+        resume_runs = paths2.simulation_resume_runs_root
+        resume_runs.mkdir(parents=True)
+        formal_run = paths2.test_results_dir / "runs" / "20261230T120000Z_alias"
+        formal_run.mkdir(parents=True)
+        formal_sentinel = formal_run / "sentinel.txt"
+        formal_sentinel.write_text("keep", encoding="utf-8")
+        run_link = resume_runs / formal_run.name
+        _create_directory_link(self, formal_run, run_link)
+        try:
+            repo = RunRepository(root=resume_runs)
+            tree_before2 = _a1_tree_snapshot(root2)
+            with self.assertRaises(ConfigurationError):
+                _load_mock_frozen_readings_for_run(
+                    repo,
+                    formal_run.name,
+                    paths=paths2.simulation_resume_paths,
+                )
+            services = ProductionResumeServices(
+                runs_root=resume_runs,
+                run_repository=repo,
+                paths=paths2.simulation_resume_paths,
+                simulation_resume_paths=paths2.simulation_resume_paths,
+                mode="mock",
+            )
+            self.assertEqual(
+                services._mock_refusal_reason(formal_run.name),
+                "mock_run_not_in_controlled_root",
+            )
+            self.assertEqual(
+                formal_sentinel.read_text(encoding="utf-8"), "keep"
+            )
+            self.assertEqual(
+                sorted(item.name for item in formal_run.iterdir()),
+                ["sentinel.txt"],
+            )
+            self._a1_evidence.record(
+                "linked_run_directory_refusal",
+                root=str(root2),
+                link=str(run_link),
+                formal_run=str(formal_run),
+                refusal_reason="mock_run_not_in_controlled_root",
+                tree_before=tree_before2,
+                tree_after=_a1_tree_snapshot(root2),
+                sentinel_sha256=_a1_file_hashes(formal_sentinel),
+            )
+        finally:
+            _remove_link(run_link)
+
+    def test_read_only_router_rejects_linked_run_directory_and_db_file_for_discovery_and_direct_load(self):
+        from app.gui_runtime import ProductionResumeServices
+        from application.dto.resume import FrozenDocumentKind
+        from application.ports.resume_store import ResumeStoreError
+        from infrastructure.persistence.run_repository import RunRepository
+        from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
+        from tests.test_mock_data_paths import _create_directory_link, _remove_link
+
+        tmp, paths, factories, assembly = self._setup_mock("router-links")
+        mock_run_id, mock_sid = self._partial_cable_loss(
+            paths, factories, assembly, stop_after_reads=2
+        )
+        services, mock_repo = self._mock_services(paths, assembly)
+        mock_db = Path(mock_repo.layout(mock_run_id).resume_store_path)
+        mock_manifest = Path(mock_repo.layout(mock_run_id).manifest_path)
+
+        # 有效持久 Mock 档仍可发现和直接加载。
+        self.assertIn(
+            mock_sid,
+            {item.stage_task_id for item in services.discovery.list_incomplete_tasks()},
+        )
+        self.assertEqual(
+            services.discovery.load_task(mock_sid).summary.stage_task_id, mock_sid
+        )
+
+        # 有效正式档仍可发现和直接加载。
+        formal_repo = RunRepository(root=paths.test_results_dir / "runs")
+        formal_run_id = "20261230T120100Z_formal01"
+        formal_layout, _manifest = formal_repo.create_run(
+            {"schema_version": 1, "run_id": formal_run_id}, run_id=formal_run_id
+        )
+        formal_store = SqliteResumeStore.for_production(
+            Path(formal_layout.resume_store_path), create_schema=True
+        )
+        formal_sid = _s41_create_grid_task(
+            formal_store,
+            formal_run_id,
+            "cable_loss",
+            {"frequencies": (1.0,), "paths": ("path1",)},
+        )
+        formal_db = Path(formal_layout.resume_store_path)
+        formal_manifest = Path(formal_layout.manifest_path)
+        formal_services = ProductionResumeServices(
+            runs_root=formal_repo.root,
+            run_repository=formal_repo,
+            paths=paths,
+        )
+        self.assertIn(
+            formal_sid,
+            {
+                item.stage_task_id
+                for item in formal_services.discovery.list_incomplete_tasks()
+            },
+        )
+        self.assertEqual(
+            formal_services.discovery.load_task(formal_sid).summary.stage_task_id,
+            formal_sid,
+        )
+
+        formal_db_before = _db_files_bytes(formal_db)
+        formal_manifest_before = formal_manifest.read_bytes()
+        mock_db_before = _db_files_bytes(mock_db)
+        mock_manifest_before = mock_manifest.read_bytes()
+        read_calls: list[tuple[str, str, dict[str, Any]]] = []
+        orig_for_prod = SqliteResumeStore.for_production.__func__
+
+        def _spy_for_prod(cls, path, **kwargs):
+            read_calls.append(
+                (str(path), str(Path(path).resolve()), dict(kwargs))
+            )
+            return orig_for_prod(cls, path, **kwargs)
+
+        def _assert_no_wrong_root_io() -> None:
+            self.assertTrue(read_calls)
+            self.assertTrue(
+                all(
+                    kw.get("read_only") is True
+                    and kw.get("create_schema") is False
+                    for _raw, _resolved, kw in read_calls
+                ),
+                read_calls,
+            )
+            self.assertFalse(
+                any(
+                    resolved == str(formal_db.resolve())
+                    for _raw, resolved, _kw in read_calls
+                ),
+                read_calls,
+            )
+            self.assertEqual(_db_files_bytes(formal_db), formal_db_before)
+            self.assertEqual(formal_manifest.read_bytes(), formal_manifest_before)
+            mock_now = _db_files_bytes(mock_db)
+            for suffix in ("", "-wal"):
+                self.assertEqual(mock_now[suffix], mock_db_before[suffix])
+            self.assertEqual(mock_manifest.read_bytes(), mock_manifest_before)
+
+        # 1) 持久 Mock 根内同名运行目录联接指向正式档：发现跳过、按 ID 拒绝。
+        cross_link = paths.simulation_resume_runs_root / formal_run_id
+        _create_directory_link(self, formal_layout.run_directory, cross_link)
+        try:
+            read_calls.clear()
+            with patch.object(
+                SqliteResumeStore, "for_production", classmethod(_spy_for_prod)
+            ):
+                listed = {
+                    item.stage_task_id
+                    for item in services.discovery.list_incomplete_tasks()
+                }
+                self.assertNotIn(formal_sid, listed)
+                self.assertIn(mock_sid, listed)
+                for method_name in (
+                    "load_task",
+                    "read_summary",
+                    "read_progress",
+                ):
+                    with self.assertRaises(ResumeStoreError):
+                        getattr(services.discovery, method_name)(formal_sid)
+                with self.assertRaises(ResumeStoreError):
+                    services.discovery.read_frozen_document(
+                        formal_sid, FrozenDocumentKind.CONFIG
+                    )
+            self.assertFalse(
+                any(formal_run_id in Path(raw).parts for raw, _r, _k in read_calls),
+                read_calls,
+            )
+            self.assertFalse(
+                any(
+                    resolved == str(formal_db.resolve())
+                    for _raw, resolved, _k in read_calls
+                ),
+                read_calls,
+            )
+            _assert_no_wrong_root_io()
+        finally:
+            _remove_link(cross_link)
+
+        # 2) 同根运行目录联接别名指向有效持久 Mock 档：不得经别名误读。
+        alias_run_id = "20261230T120200Z_alias001"
+        alias_link = paths.simulation_resume_runs_root / alias_run_id
+        alias_sid = f"{alias_run_id}:cable_loss"
+        _create_directory_link(
+            self, mock_repo.layout(mock_run_id).run_directory, alias_link
+        )
+        try:
+            read_calls.clear()
+            with patch.object(
+                SqliteResumeStore, "for_production", classmethod(_spy_for_prod)
+            ):
+                listed = {
+                    item.stage_task_id
+                    for item in services.discovery.list_incomplete_tasks()
+                }
+                self.assertIn(mock_sid, listed)
+                self.assertNotIn(alias_sid, listed)
+                with self.assertRaises(ResumeStoreError):
+                    services.discovery.load_task(alias_sid)
+                with self.assertRaises(ResumeStoreError):
+                    services.discovery.read_summary(alias_sid)
+                self.assertEqual(
+                    services.discovery.load_task(mock_sid).summary.stage_task_id,
+                    mock_sid,
+                )
+            self.assertFalse(
+                any(alias_run_id in Path(raw).parts for raw, _r, _k in read_calls),
+                read_calls,
+            )
+            _assert_no_wrong_root_io()
+        finally:
+            _remove_link(alias_link)
+
+        # 3) 持久 Mock 根内数据库文件链接（符号链接或同卷硬链接）指向正式档：
+        #    发现跳过、按 ID 拒绝，不读取正式库且无写入。
+        db_link_run_id = "20261230T120300Z_dblink01"
+        db_link_dir = paths.simulation_resume_runs_root / db_link_run_id
+        db_link_dir.mkdir()
+        linked_db = db_link_dir / "resume.sqlite3"
+        link_kind: str | None = None
+        try:
+            linked_db.symlink_to(formal_db)
+            link_kind = "symlink"
+        except (OSError, NotImplementedError):
+            try:
+                os.link(formal_db, linked_db)
+                link_kind = "hardlink"
+            except OSError:
+                link_kind = None
+        try:
+            if link_kind is not None:
+                read_calls.clear()
+                with patch.object(
+                    SqliteResumeStore, "for_production", classmethod(_spy_for_prod)
+                ):
+                    listed = {
+                        item.stage_task_id
+                        for item in services.discovery.list_incomplete_tasks()
+                    }
+                    self.assertNotIn(formal_sid, listed)
+                    self.assertIn(mock_sid, listed)
+                    with self.assertRaises(ResumeStoreError):
+                        services.discovery.load_task(
+                            f"{db_link_run_id}:cable_loss"
+                        )
+                self.assertFalse(
+                    any(
+                        db_link_run_id in Path(raw).parts
+                        for raw, _r, _k in read_calls
+                    ),
+                    read_calls,
+                )
+                self.assertFalse(
+                    any(
+                        resolved == str(formal_db.resolve())
+                        for _raw, resolved, _k in read_calls
+                    ),
+                    read_calls,
+                )
+                _assert_no_wrong_root_io()
+        finally:
+            if linked_db.is_symlink() or linked_db.exists():
+                linked_db.unlink()
+            if db_link_dir.exists():
+                db_link_dir.rmdir()
+
+        # 有效正式档与持久 Mock 档在链接清理后仍保持原能力。
+        self.assertEqual(
+            formal_services.discovery.load_task(formal_sid).summary.stage_task_id,
+            formal_sid,
+        )
+        self.assertEqual(
+            services.discovery.load_task(mock_sid).summary.stage_task_id, mock_sid
+        )
+        self._a1_evidence.record(
+            "read_only_router_link_refusals",
+            mock_run_id=mock_run_id,
+            mock_sid=mock_sid,
+            formal_run_id=formal_run_id,
+            formal_sid=formal_sid,
+            alias_run_id=alias_run_id,
+            db_link_kind=link_kind,
+            formal_db_before=_a1_bytes_digest_map(formal_db_before),
+            formal_db_after=_a1_bytes_digest_map(_db_files_bytes(formal_db)),
+            mock_db_before=_a1_bytes_digest_map(mock_db_before),
+            mock_db_after=_a1_bytes_digest_map(_db_files_bytes(mock_db)),
+            read_calls=[list(item) for item in read_calls],
+        )
+
+    def test_legacy_mock_results_browse_by_source_and_same_run_id_new_root_wins(self):
+        from app.qt_composition import build_simulation_history_service_factory
+        from application.dto import CableLossMeasurementResult, CableLossRow, generate_measurement_id
+        from application.ports.gui_data_service import RESULT_SOURCE_RUN, RESULT_SOURCE_STAGE
+        from application.ports.stage_result_repository import MeasurementStage
+        from application.run_stages import RunStageRecorder
+        from infrastructure.filesystem.paths import PathService
+        from infrastructure.gui_data_service import ResultQueryAdapter
+        from infrastructure.persistence.run_history_repository import FileRunHistoryRepository
+        from infrastructure.persistence.run_repository import RunRepository
+        from infrastructure.persistence.stage_result_repository import FileStageResultRepository
+
+        tmp, paths, factories, assembly = self._setup_mock("browse")
+        persistent_result, _reads = self._complete_direct(factories, assembly)
+        persistent_run_id = assembly.prepared_run.run_id
+        persistent_mid = persistent_result.measurement_id
+
+        old_repo = RunRepository(root=paths.simulation_runs_root)
+        legacy_run_id = "20261230T120000Z_legacy01"
+        old_repo.create_run({"run_id": legacy_run_id}, run_id=legacy_run_id)
+        legacy_recorder = RunStageRecorder(old_repo, legacy_run_id)
+        legacy_recorder.start("cable_loss")
+        legacy_recorder.complete(
+            "cable_loss",
+            {
+                "run_id": legacy_run_id,
+                "measurement_type": "cable_loss",
+                "status": "completed",
+                "cable_losses": {"1.0": {"cable2": 77.0}},
+            },
+        )
+        legacy_stage_repo = FileStageResultRepository(paths=paths.simulation_paths)
+        legacy_stage_result = CableLossMeasurementResult(
+            run_id=legacy_run_id,
+            measurement_id=generate_measurement_id(token="1e6a0c02"),
+            created_at="2026-11-12T01:00:00+00:00",
+            points=(
+                CableLossRow(
+                    frequency_ghz="1.0",
+                    cable_losses={"cable2": 88.0},
+                ),
+            ),
+        )
+        legacy_stage_repo.save(MeasurementStage.CABLE_LOSS, legacy_stage_result)
+
+        # 同名运行：旧根复制同一 run_id 的整运行结果，主来源（持久根）必须优先且不串根。
+        old_same = RunRepository(root=paths.simulation_runs_root)
+        old_same.create_run({"run_id": persistent_run_id}, run_id=persistent_run_id)
+        same_recorder = RunStageRecorder(old_same, persistent_run_id)
+        same_recorder.start("cable_loss")
+        same_recorder.complete(
+            "cable_loss",
+            {
+                "run_id": persistent_run_id,
+                "measurement_type": "cable_loss",
+                "status": "completed",
+                "cable_losses": {"1.0": {"cable2": 999.0}},
+            },
+        )
+
+        service = build_simulation_history_service_factory(paths)()
+        query = service.results
+        rows = query.list_results()
+        stage_rows = [row for row in rows if row.source == RESULT_SOURCE_STAGE]
+        run_rows = [row for row in rows if row.source == RESULT_SOURCE_RUN]
+        # 旧根已完成的阶段结果与旧运行结果仍可按原用途浏览。
+        legacy_stage_row = next(
+            row for row in stage_rows
+            if row.run_id == legacy_run_id and row.filename.endswith(".json")
+        )
+        self.assertEqual(
+            query.load(legacy_stage_row.result_id).result.measurement_id,
+            legacy_stage_result.measurement_id,
+        )
+        legacy_run_row = next(row for row in run_rows if row.run_id == legacy_run_id)
+        self.assertEqual(
+            query.load(legacy_run_row.result_id).result.cable_losses()["1.0"]["cable2"],
+            77.0,
+        )
+        # 新根阶段结果可见，旧根同 run_id 的整运行结果被主来源遮蔽；run:: 标识按持久根路由。
+        self.assertTrue(
+            any(row.run_id == persistent_run_id and row.source == RESULT_SOURCE_STAGE
+                for row in rows)
+        )
+        self.assertFalse(
+            any(row.run_id == persistent_run_id and row.source == RESULT_SOURCE_RUN
+                for row in rows)
+        )
+        loaded_same = query.load(f"run::{persistent_run_id}::inputs/cable_loss.json")
+        self.assertEqual(loaded_same.result.measurement_id, persistent_mid)
+        self.assertNotEqual(
+            loaded_same.result.cable_losses()["1.0"]["cable2"], 999.0
+        )
+        # 正式查询完全不接触旧/新 Mock 根。
+        formal_query = ResultQueryAdapter(
+            paths,
+            run_history=FileRunHistoryRepository(
+                runs=RunRepository(root=paths.test_results_dir / "runs")
+            ),
+            stage_results=FileStageResultRepository(paths=paths),
+        )
+        self.assertEqual(formal_query.list_results(), [])
+        self._a1_evidence.record(
+            "legacy_and_same_run_id_browse",
+            persistent_run_id=persistent_run_id,
+            legacy_run_id=legacy_run_id,
+            persistent_measurement_id=persistent_mid,
+            legacy_stage_measurement_id=legacy_stage_result.measurement_id,
+            loaded_same_measurement_id=loaded_same.result.measurement_id,
+            loaded_same_cable2=loaded_same.result.cable_losses()["1.0"]["cable2"],
+            legacy_run_cable2=query.load(legacy_run_row.result_id).result.cable_losses()["1.0"]["cable2"],
+            result_rows=[
+                {
+                    "result_id": item.result_id,
+                    "run_id": item.run_id,
+                    "source": item.source,
+                    "filename": item.filename,
+                    "stage": getattr(item, "stage", None),
+                }
+                for item in rows
+            ],
+            formal_rows=[],
+            persistent_tree=_a1_tree_snapshot(paths.simulation_resume_root),
+            legacy_tree=_a1_tree_snapshot(paths.simulation_root),
+        )
+
+    def test_mock_management_rename_restart_delete_preserve_identity_and_cross_mode_rejected(self):
+        from app.gui_runtime import ProductionResumeServices
+        from application.dto.resume import (
+            CreateResumeTaskRequest,
+            DeleteResumeTaskRequest,
+            FrozenDocument,
+            FrozenDocumentKind,
+            RenameResumeTaskRequest,
+            RestartResumeTaskRequest,
+        )
+        from application.resume.management_service import ResumeManagementError
+        from app.simulation_runtime import load_frozen_simulation_readings
+        from domain.resume.models import PlannedMeasurementGrid, StageTaskIdentity
+        from infrastructure.persistence.run_repository import RunRepository
+
+        tmp, paths, factories, assembly = self._setup_mock("management")
+        run_id, sid = self._partial_cable_loss(paths, factories, assembly, stop_after_reads=2)
+        services, mock_repo = self._mock_services(paths, assembly)
+        store = self._open_store(assembly, run_id)
+        self._snapshot(
+            "before_management_actions",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+        )
+
+        renamed = services.rename_task(
+            RenameResumeTaskRequest(stage_task_id=sid, new_name="Mock 持久任务")
+        )
+        self.assertEqual(renamed.display_name, "Mock 持久任务")
+        self.assertEqual(store.read_summary(sid).display_name, "Mock 持久任务")
+        original_bytes = _db_files_bytes(Path(assembly.run_repository.layout(run_id).resume_store_path))
+        self._snapshot(
+            "after_management_rename",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+            display_name=renamed.display_name,
+        )
+
+        snapshot = store.read_formal_publish_snapshot(sid)
+        grid = snapshot["grid"]
+        config_doc = store.read_frozen_document(sid, FrozenDocumentKind.CONFIG)
+        new_run_id = "20261230T120000Z_mockrst1"
+        new_sid = f"{new_run_id}:cable_loss"
+        replacement = CreateResumeTaskRequest(
+            identity=StageTaskIdentity.create(new_run_id, "cable_loss"),
+            grid=PlannedMeasurementGrid(
+                stage_task_id=new_sid,
+                stage="cable_loss",
+                frequencies=tuple(grid.frequencies),
+                paths=tuple(grid.paths),
+            ),
+            created_at="2026-12-30T12:00:00Z",
+            frozen_documents=(
+                FrozenDocument(
+                    stage_task_id=new_sid,
+                    kind=FrozenDocumentKind.CONFIG,
+                    schema_version=config_doc.schema_version,
+                    body=config_doc.body,
+                ),
+            ),
+        )
+        new_detail = services.restart_task(
+            RestartResumeTaskRequest(original_stage_task_id=sid, replacement=replacement)
+        )
+        self.assertEqual(new_detail.summary.stage_task_id, new_sid)
+        self.assertEqual(new_detail.summary.progress.committed_valid_points, 0)
+        self.assertEqual(_db_files_bytes(Path(assembly.run_repository.layout(run_id).resume_store_path)), original_bytes)
+        self.assertIsNone(services._mock_refusal_reason(new_run_id))
+        self.assertEqual(set(load_frozen_simulation_readings(mock_repo, new_run_id)),
+                         set(assembly.readings))
+        self.assertTrue(
+            Path(mock_repo.layout(new_run_id).run_directory).is_relative_to(
+                paths.simulation_resume_runs_root
+            )
+        )
+        incomplete = {item.stage_task_id for item in services.discovery.list_incomplete_tasks()}
+        self.assertIn(new_sid, incomplete)
+        self._snapshot(
+            "after_management_restart_original_unchanged",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+            new_run_id=new_run_id,
+            new_sid=new_sid,
+            original_db_bytes_equal=True,
+        )
+        self._snapshot(
+            "after_management_restart_new_container",
+            paths.root,
+            assembly=assembly,
+            run_id=new_run_id,
+            sids=(new_sid,),
+            original_run_id=run_id,
+            original_sid=sid,
+        )
+
+        services.delete_task(DeleteResumeTaskRequest(new_sid))
+        presence = self._open_store(assembly, new_run_id).read_stage_task_presence(new_sid)
+        self.assertTrue(presence["retired"])
+        self._snapshot(
+            "after_management_delete_new_task",
+            paths.root,
+            assembly=assembly,
+            run_id=new_run_id,
+            sids=(new_sid,),
+            retired=presence["retired"],
+        )
+
+        # 跨模式：正式模式不能管理持久 Mock 容器；Mock 模式不能管理旧根/其它根容器。
+        formal_repo = RunRepository(root=paths.test_results_dir / "runs")
+        formal_services = ProductionResumeServices(
+            runs_root=formal_repo.root,
+            run_repository=formal_repo,
+            paths=paths,
+        )
+        db_path = Path(assembly.run_repository.layout(run_id).resume_store_path)
+        manifest_path = Path(assembly.run_repository.layout(run_id).manifest_path)
+        files_before_cross = _db_files_bytes(db_path)
+        manifest_before_cross = manifest_path.read_bytes()
+        with self.assertRaises(ResumeManagementError) as caught:
+            formal_services.delete_task(DeleteResumeTaskRequest(sid))
+        self.assertEqual(caught.exception.reason_code, "simulation_run_not_resume_basis")
+        with self.assertRaises(ResumeManagementError) as caught_mock:
+            services.delete_task(
+                DeleteResumeTaskRequest("20261230T120000Z_oldmock:cable_loss")
+            )
+        self.assertEqual(caught_mock.exception.reason_code, "mock_run_not_in_controlled_root")
+        self.assertEqual(_db_files_bytes(db_path), files_before_cross)
+        self.assertEqual(manifest_path.read_bytes(), manifest_before_cross)
+        self._a1_evidence.record(
+            "cross_mode_management_refusals",
+            formal_reason=caught.exception.reason_code,
+            mock_reason=caught_mock.exception.reason_code,
+            db_files_before=_a1_bytes_digest_map(files_before_cross),
+            db_files_after=_a1_bytes_digest_map(_db_files_bytes(db_path)),
+            manifest_before=_a1_file_hashes(manifest_path),
+            manifest_bytes_equal=manifest_path.read_bytes() == manifest_before_cross,
+            tree=_a1_tree_snapshot(paths.root),
+        )
+
+    def test_mock_unsupported_stages_refused_at_real_entries_with_zero_side_effects_and_management_legal(self):
+        from app.gui_runtime import ProductionResumeServices
+        from application.dto.resume import (
+            CreateResumeTaskRequest,
+            DeleteResumeTaskRequest,
+            FrozenDocument,
+            FrozenDocumentKind,
+            RenameResumeTaskRequest,
+        )
+        from application.resume.safety_gate import ResumeSafetyGateError
+        from domain.resume.models import PlannedMeasurementGrid, StageTaskIdentity
+        from infrastructure.persistence.run_repository import RunRepository
+
+        tmp, paths, factories, assembly = self._setup_mock("unsupported_stage")
+        run_id, cable_sid = self._partial_cable_loss(
+            paths, factories, assembly, stop_after_reads=2
+        )
+        store = open_resume_store(
+            assembly.run_repository, run_id, read_only=False, create_schema=False
+        )
+        cable_grid = store.read_formal_publish_snapshot(cable_sid)["grid"]
+        config_doc = store.read_frozen_document(cable_sid, FrozenDocumentKind.CONFIG)
+        unsupported_sids: dict[str, str] = {}
+        for stage, grid in (
+            (
+                "driver_mapping",
+                PlannedMeasurementGrid(
+                    stage_task_id=f"{run_id}:driver_mapping",
+                    stage="driver_mapping",
+                    frequencies=tuple(cable_grid.frequencies),
+                    target_inputs_dbm=(-10.0, -5.0),
+                ),
+            ),
+            (
+                "amplifier",
+                PlannedMeasurementGrid(
+                    stage_task_id=f"{run_id}:amplifier",
+                    stage="amplifier",
+                    frequencies=tuple(cable_grid.frequencies),
+                    power_points_dbm=(-15.0, -10.0),
+                ),
+            ),
+        ):
+            sid = grid.stage_task_id
+            store.create_task(
+                CreateResumeTaskRequest(
+                    identity=StageTaskIdentity.create(run_id, stage),
+                    grid=grid,
+                    created_at="2026-12-30T12:00:00Z",
+                    frozen_documents=(
+                        FrozenDocument(
+                            stage_task_id=sid,
+                            kind=FrozenDocumentKind.CONFIG,
+                            schema_version=config_doc.schema_version,
+                            body=config_doc.body,
+                        ),
+                    ),
+                )
+            )
+            unsupported_sids[stage] = sid
+        dm_sid = unsupported_sids["driver_mapping"]
+        amp_sid = unsupported_sids["amplifier"]
+        self._snapshot(
+            "unsupported_stage_tasks_created",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(cable_sid, dm_sid, amp_sid),
+        )
+
+        # 管理动作对未交付 Mock 续测的阶段仍合法：改名不进入采点。
+        services, _repo = self._mock_services(paths, assembly)
+        renamed = services.rename_task(
+            RenameResumeTaskRequest(stage_task_id=dm_sid, new_name="Mock 驱动映射管理")
+        )
+        self.assertEqual(renamed.display_name, "Mock 驱动映射管理")
+        self._a1_evidence.record(
+            "unsupported_stage_management_rename_legal",
+            renamed_stage_task_id=dm_sid,
+            display_name=renamed.display_name,
+            delivery_status=self._open_store(assembly, run_id)
+            .read_summary(dm_sid)
+            .delivery_status.value,
+        )
+        self._snapshot(
+            "unsupported_stage_after_management_rename",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(cable_sid, dm_sid, amp_sid),
+        )
+
+        # 采点/续测实际入口必须拒绝不支持的阶段，且零端口、零租约、零库/归档写入。
+        repo = RunRepository(root=paths.simulation_resume_runs_root)
+        refusal_services = ProductionResumeServices(
+            runs_root=repo.root,
+            run_repository=repo,
+            paths=paths.simulation_resume_paths,
+            simulation_resume_paths=paths.simulation_resume_paths,
+            mode="mock",
+        )
+        gate = refusal_services.create_safety_gate()
+        lease_calls: list[str] = []
+
+        def forbid_session(*args: Any, **kwargs: Any) -> Any:
+            lease_calls.append("session")
+            raise AssertionError("不支持阶段拒绝不得进入会话租约")
+
+        def forbid_guard(*args: Any, **kwargs: Any) -> Any:
+            lease_calls.append("hold_session_guard")
+            raise AssertionError("不支持阶段拒绝不得进入会话守卫")
+
+        refusal_services.ownership.session = forbid_session
+        refusal_services.ownership.hold_session_guard = forbid_guard
+        port_calls: list[Any] = []
+
+        def forbid_port(*args: Any, **kwargs: Any) -> Any:
+            port_calls.append((args, kwargs))
+            raise AssertionError("不支持阶段拒绝不得创建或调用仪器端口")
+
+        db_path = Path(assembly.run_repository.layout(run_id).resume_store_path)
+        manifest_path = Path(assembly.run_repository.layout(run_id).manifest_path)
+        result_dirs = (
+            paths.simulation_resume_paths.cable_loss_results_dir,
+            paths.simulation_resume_paths.driver_mapping_results_dir,
+            paths.simulation_resume_paths.amplifier_results_dir,
+        )
+        for stage, sid in (("driver_mapping", dm_sid), ("amplifier", amp_sid)):
+            # 两个活动未交付任务都验证实际入口拒绝。
+            files_before = _db_files_bytes(db_path)
+            manifest_before = manifest_path.read_bytes()
+            tree_before = _a1_tree_snapshot(paths.root)
+            outcomes: dict[str, Any] = {}
+            for entry, call in (
+                (
+                    "explicit_continue_recover",
+                    lambda: refusal_services.explicit_continue_recover(
+                        _safety_request(sid, path2_confirmed=True, config_action="restore_frozen"),
+                        path2_confirmed=True,
+                        instrument_port_factory=forbid_port,
+                        sleep_fn=lambda _s: None,
+                        ledger_sink=lambda _row: None,
+                    ),
+                ),
+                ("startup_recover", lambda: refusal_services.startup_recover(sid)),
+                ("management_recover", lambda: refusal_services.management_recover(sid)),
+            ):
+                out = call()
+                self.assertFalse(out.success, out)
+                self.assertEqual(out.window, "SIMULATION_REFUSED", (entry, out))
+                self.assertEqual(out.reason, "mock_stage_not_resumable", (entry, out))
+                outcomes[entry] = {
+                    "success": out.success,
+                    "window": out.window,
+                    "reason": out.reason,
+                }
+            with self.assertRaises(ResumeSafetyGateError) as caught:
+                gate.explicit_continue(
+                    _safety_request(sid, path2_confirmed=True, config_action="restore_frozen"),
+                    instrument_port_factory=forbid_port,
+                )
+            self.assertEqual(caught.exception.reason_code, "mock_stage_not_resumable")
+            outcomes["safety_gate_explicit_continue"] = {
+                "reason_code": caught.exception.reason_code,
+                "blocking_reasons": list(caught.exception.blocking_reasons),
+            }
+            files_after = _db_files_bytes(db_path)
+            self.assertEqual(files_after, files_before)
+            self.assertEqual(manifest_path.read_bytes(), manifest_before)
+            self.assertEqual(_a1_tree_snapshot(paths.root), tree_before)
+            self.assertEqual(lease_calls, [])
+            self.assertEqual(port_calls, [])
+            self.assertEqual(
+                sorted(p.name for p in db_path.parent.glob("artifacts/*"))
+                if (db_path.parent / "artifacts").is_dir()
+                else [],
+                [],
+            )
+            for result_dir in result_dirs:
+                self.assertEqual(
+                    sorted(p.name for p in result_dir.glob("*"))
+                    if result_dir.is_dir()
+                    else [],
+                    [],
+                )
+            self._a1_evidence.record(
+                "unsupported_stage_refusal",
+                stage=stage,
+                stage_task_id=sid,
+                entries=outcomes,
+                lease_calls=lease_calls,
+                port_calls=[list(item) for item in port_calls],
+                db_files_before=_a1_bytes_digest_map(files_before),
+                db_files_after=_a1_bytes_digest_map(files_after),
+                manifest_before=_a1_file_hashes(manifest_path),
+                manifest_bytes_equal=manifest_path.read_bytes() == manifest_before,
+                tree_before=tree_before,
+                tree_after=_a1_tree_snapshot(paths.root),
+            )
+        after_store = self._open_store(assembly, run_id)
+        self.assertEqual(tuple(after_store.read_publish_intents(amp_sid)), ())
+        self.assertEqual(after_store.read_summary(amp_sid).progress.committed_valid_points, 0)
+        self.assertEqual(after_store.read_summary(dm_sid).progress.committed_valid_points, 0)
+
+        # 管理动作删除未交付的不支持阶段任务仍合法，且不改动采点与端口事实。
+        services.delete_task(DeleteResumeTaskRequest(dm_sid))
+        presence = self._open_store(assembly, run_id).read_stage_task_presence(dm_sid)
+        self.assertTrue(presence["retired"])
+        self._a1_evidence.record(
+            "unsupported_stage_management_delete_legal",
+            deleted_stage_task_id=dm_sid,
+            retired=presence["retired"],
+            lease_calls=lease_calls,
+            port_calls=[],
+        )
+        self._snapshot(
+            "unsupported_stage_after_refusals_and_management_delete",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(cable_sid, dm_sid, amp_sid),
+            lease_calls=lease_calls,
+            port_calls=[],
+        )
+
+    def test_mock_lease_contention_single_holder_rejects_second_process_with_zero_port_calls(self):
+        from app.gui_runtime import ProductionResumeServices
+        from infrastructure.persistence.resume_session_lock import ResumeSessionBusyError
+
+        tmp, paths, factories, assembly = self._setup_mock("contention")
+        run_id, sid = self._partial_cable_loss(paths, factories, assembly, stop_after_reads=2)
+        services, _repo = self._mock_services(paths, assembly)
+        ready_file = tmp / "holder-ready.flag"
+        release_file = tmp / "holder-release.flag"
+        ctx = multiprocessing.get_context("spawn")
+        proc = ctx.Process(
+            target=_child_hold_session_lease,
+            args=(str(paths.simulation_resume_runs_root), run_id, str(ready_file), str(release_file)),
+        )
+        proc.start()
+        try:
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline and not ready_file.exists():
+                self.assertTrue(proc.is_alive(), "持租约子进程提前退出")
+                time.sleep(0.05)
+            self.assertTrue(ready_file.exists(), "子进程未及时持有 Mock 会话租约")
+            db_path = Path(assembly.run_repository.layout(run_id).resume_store_path)
+            manifest_path = Path(assembly.run_repository.layout(run_id).manifest_path)
+            files_before = _db_files_bytes(db_path)
+            manifest_before = manifest_path.read_bytes()
+            port_calls: list[Any] = []
+
+            def forbid_port(*args: Any, **kwargs: Any) -> Any:
+                port_calls.append((args, kwargs))
+                raise AssertionError("拒绝方不得调用端口")
+
+            self._snapshot(
+                "contention_before_refusal",
+                paths.root,
+                assembly=assembly,
+                run_id=run_id,
+                sids=(sid,),
+                holder_ready=True,
+                release_ready=release_file.exists(),
+            )
+            with self.assertRaises(ResumeSessionBusyError):
+                services.explicit_continue_recover(
+                    _safety_request(sid, path2_confirmed=False, config_action="restore_frozen"),
+                    path2_confirmed=False,
+                    instrument_port_factory=forbid_port,
+                    sleep_fn=lambda _s: None,
+                    ledger_sink=lambda _row: None,
+                )
+            self.assertEqual(port_calls, [])
+            self.assertEqual(_db_files_bytes(db_path), files_before)
+            self.assertEqual(manifest_path.read_bytes(), manifest_before)
+            self.assertEqual(
+                self._open_store(assembly, run_id).read_summary(sid).delivery_status.value,
+                "MEASURING",
+            )
+            self._snapshot(
+                "contention_after_refusal",
+                paths.root,
+                assembly=assembly,
+                run_id=run_id,
+                sids=(sid,),
+                holder_ready=True,
+                release_ready=release_file.exists(),
+                port_calls=[list(item) for item in port_calls],
+                db_files_before=_a1_bytes_digest_map(files_before),
+                db_files_after=_a1_bytes_digest_map(_db_files_bytes(db_path)),
+                manifest_before=_a1_file_hashes(manifest_path),
+                manifest_bytes_equal=manifest_path.read_bytes() == manifest_before,
+                delivery_status="MEASURING",
+            )
+        finally:
+            release_file.write_text("release", encoding="utf-8")
+            proc.join(timeout=15)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=5)
+            exitcode = proc.exitcode
+            proc.close()
+        self.assertEqual(exitcode, 0)
+        self._a1_evidence.record(
+            "lease_holder_released",
+            holder_exitcode=exitcode,
+            release_file_exists=release_file.exists(),
+        )
+
+        # 持租约方释放后，同一持久容器可由第二个显式继续完成。
+        out = services.explicit_continue_recover(
+            _safety_request(sid, path2_confirmed=True, config_action="restore_frozen"),
+            path2_confirmed=True,
+            sleep_fn=lambda _s: None,
+            ledger_sink=lambda _row: None,
+        )
+        self.assertTrue(out.success, out)
+        self.assertEqual(out.delivery_status, "DELIVERED")
+        self._snapshot(
+            "contention_after_holder_release_delivered",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+            include_content=True,
+            holder_exitcode=exitcode,
+            delivery_status=out.delivery_status,
+            refusal_port_calls=[],
+        )
 
 
 class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):

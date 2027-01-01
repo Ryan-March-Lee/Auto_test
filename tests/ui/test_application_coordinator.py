@@ -200,6 +200,119 @@ def _coordinator(*, page=None, controller=None, service=None, **overrides):
 
 
 class PortCleanupContractTests(unittest.TestCase):
+    def _terminal_settlement(self, run_id="run-a"):
+        from types import SimpleNamespace
+        from application.lifecycle.measurement_runtime import (
+            MeasurementLaunchIdentity,
+            MeasurementTerminalFact,
+            MeasurementTerminalSettlement,
+        )
+
+        report = SimpleNamespace(
+            run_id=run_id, stage="cable_loss",
+            stage_task_id=f"{run_id}:cable_loss", attempt_id=1,
+        )
+        fact = MeasurementTerminalFact(
+            mode="formal", run_id=run_id, stage="cable_loss",
+            stage_task_id=f"{run_id}:cable_loss", attempt_id=1,
+            outcome="stopped", reason="用户停止", stop_report=report,
+            cleanup_record=object(), attempt_end_confirmed=True,
+            output_closed=True, cleanup_succeeded=True,
+        )
+        launch = MeasurementLaunchIdentity(
+            mode="formal", run_id=run_id, stage="cable_loss",
+            stage_task_id=f"{run_id}:cable_loss", attempt_id=1,
+        )
+        return MeasurementTerminalSettlement(
+            stage="cable_loss", fact=fact, thread_exited=True,
+            port_released=None, launch=launch,
+        )
+
+    def test_terminal_settlement_merges_thread_exit_and_port_release_for_observer(self):
+        controller = MagicMock()
+        controller.current_worker = None
+        coordinator = _coordinator(controller=controller)
+        seen = []
+        coordinator.add_terminal_settlement_observer(seen.append)
+
+        settlement = self._terminal_settlement()
+        coordinator._on_measurement_terminal_settled(settlement)
+
+        self.assertEqual(len(seen), 1)
+        final = seen[0]
+        self.assertTrue(final.thread_exited)
+        self.assertTrue(final.port_released)
+        self.assertEqual(final.gaps(), ())
+        self.assertIs(coordinator.last_terminal_settlement(), final)
+
+    def test_terminal_settlement_adopted_unreleased_port_blocks_resume(self):
+        port = _FlakyPort()
+        worker = SimpleNamespace(unreleased_port=port)
+        controller = MagicMock()
+        controller.current_worker = worker
+        coordinator = _coordinator(controller=controller)
+        seen = []
+        coordinator.add_terminal_settlement_observer(seen.append)
+
+        coordinator._on_measurement_terminal_settled(self._terminal_settlement())
+
+        self.assertEqual(len(seen), 1)
+        final = seen[0]
+        self.assertFalse(final.port_released)
+        self.assertIn("端口释放未确认", final.gaps())
+        self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+
+    def test_terminal_settlement_preserves_unconfirmed_thread_exit_without_release(self):
+        from dataclasses import replace
+
+        port = _OkPort()
+        controller = MagicMock()
+        controller.current_worker = None
+        controller.is_busy = True
+        controller.state.kind = MeasurementKind.CABLE_LOSS
+        controller.state.status = MeasurementStatus.CANCELLED
+        controller.state.is_active = True
+        coordinator = _coordinator(controller=controller)
+        coordinator.instrument_ctrl = port
+        seen = []
+        coordinator.add_terminal_settlement_observer(seen.append)
+
+        settlement = replace(self._terminal_settlement(), thread_exited=False)
+        coordinator._on_measurement_terminal_settled(settlement)
+
+        self.assertEqual(len(seen), 1)
+        final = seen[0]
+        self.assertFalse(final.thread_exited, "不得把未确认的线程退出改写为 True")
+        self.assertFalse(final.port_released)
+        self.assertEqual(port.close_calls, 0, "线程退出未确认时不得释放端口")
+        self.assertIs(coordinator.instrument_ctrl, port)
+        self.assertIn("线程退出未确认", final.gaps())
+        self.assertIn("端口释放未确认", final.gaps())
+
+    def test_terminal_settlement_port_release_failure_blocks_resume(self):
+        port = _FailingPort("RF 未确认关闭")
+        controller = MagicMock()
+        controller.current_worker = None
+        controller.is_busy = False
+        controller.state.kind = MeasurementKind.CABLE_LOSS
+        controller.state.status = MeasurementStatus.FAILED
+        controller.state.is_active = False
+        coordinator = _coordinator(controller=controller)
+        coordinator.instrument_ctrl = port
+        seen = []
+        coordinator.add_terminal_settlement_observer(seen.append)
+
+        coordinator._on_measurement_terminal_settled(self._terminal_settlement())
+
+        self.assertEqual(len(seen), 1)
+        final = seen[0]
+        self.assertTrue(final.thread_exited)
+        self.assertFalse(final.port_released)
+        self.assertIn("端口释放未确认", final.gaps())
+        self.assertEqual(port.close_calls, 1)
+        self.assertTrue(coordinator.has_unreleased_ports())
+        self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+
     def test_measurement_worker_cleanup_failure_is_adopted_for_manual_retry(self):
         port = _FlakyPort()
         self.assertTrue(port.close_all(close_rf=True))
@@ -215,6 +328,59 @@ class PortCleanupContractTests(unittest.TestCase):
         self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
         self.assertTrue(coordinator.retry_unreleased_ports())
         self.assertFalse(coordinator.has_unreleased_ports())
+        self.assertEqual(port.attempts, 2)
+
+    def test_borrowed_resume_worker_port_is_never_adopted_or_closed_by_retry(self):
+        port = _FlakyPort()
+        worker = SimpleNamespace(
+            is_resume_worker=True,
+            owns_measurement_port=False,
+            unreleased_port=port,
+        )
+        controller = MagicMock()
+        controller.current_worker = worker
+        coordinator = _coordinator(controller=controller)
+
+        coordinator._on_measurement_worker_error("借入会话失败")
+
+        self.assertIsNone(worker.unreleased_port)
+        self.assertFalse(coordinator.has_unreleased_ports())
+        self.assertIsNot(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+        self.assertTrue(coordinator.retry_unreleased_ports())
+        self.assertEqual(port.attempts, 0, "借入/注入外部会话端口不得被 retry cleanup 关闭")
+
+        # 终态结算路径同样不得收管借入端口。
+        worker.unreleased_port = port
+        coordinator._on_measurement_terminal_settled(self._terminal_settlement())
+        self.assertIsNone(worker.unreleased_port)
+        self.assertFalse(coordinator.has_unreleased_ports())
+        self.assertEqual(port.attempts, 0)
+
+    def test_owned_resume_worker_cleanup_failure_locks_until_retry_actually_releases(self):
+        port = _FlakyPort()
+        worker = SimpleNamespace(
+            is_resume_worker=True,
+            owns_measurement_port=True,
+            unreleased_port=port,
+        )
+        controller = MagicMock()
+        controller.current_worker = worker
+        coordinator = _coordinator(controller=controller)
+
+        coordinator._on_measurement_worker_error("拥有端口清理失败")
+
+        self.assertIsNone(worker.unreleased_port)
+        self.assertTrue(coordinator.has_unreleased_ports())
+        self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+        # 第一次重试真实关闭仍失败：必须继续锁住并保留未决端口。
+        self.assertFalse(coordinator.retry_unreleased_ports())
+        self.assertTrue(coordinator.has_unreleased_ports())
+        self.assertIs(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+        self.assertEqual(port.attempts, 1)
+        # 第二次真实关闭全部成功后才解除。
+        self.assertTrue(coordinator.retry_unreleased_ports())
+        self.assertFalse(coordinator.has_unreleased_ports())
+        self.assertIsNot(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
         self.assertEqual(port.attempts, 2)
 
     def test_real_worker_signal_chain_adopts_port_before_controller_cleanup(self):

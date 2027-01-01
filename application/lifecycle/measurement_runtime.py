@@ -1278,11 +1278,329 @@ def token_is_cancelled(token: Any) -> bool:
     return bool(getattr(token, "is_cancelled", False)) if token is not None else False
 
 
+@dataclass(frozen=True)
+class MeasurementAttemptEndReport:
+    """完成或正常收尾分支（没有手动停止报告）的尝试结束事实。
+
+    成功交付与路径 2 等待均不是手动停止，绝不复用手动停机报告；该报告只记录
+    真实收尾事实，身份字段与 ``MeasurementTerminalFact`` 逐项核对。
+    """
+
+    run_id: str | None
+    stage: str | None
+    stage_task_id: str | None
+    attempt_id: int | None
+    outcome: str
+    delivery_status: str | None = None
+    cleanup_record: Any = None
+    attempt_end_confirmed: bool = False
+
+
+@dataclass(frozen=True)
+class MeasurementTerminalFact:
+    """测量 worker 在仍持有用例时提取的终态事实包。
+
+    该对象只携带启动时绑定的身份（模式/运行/阶段/任务/尝试）与停止/报错报告
+    （或成功交付/正常收尾报告）、清理记录；是否足以刷新原任务由 :meth:`gaps`
+    判定，任何缺口都必须阻断继续。
+    """
+
+    mode: str | None
+    run_id: str | None
+    stage: str | None
+    stage_task_id: str | None
+    attempt_id: int | None
+    outcome: str
+    reason: str
+    stop_report: Any = None
+    cleanup_record: Any = None
+    attempt_end_confirmed: bool = False
+    output_closed: bool = False
+    cleanup_succeeded: bool = False
+    completion_report: Any = None
+    delivery_status: str | None = None
+
+    def _identity_mismatches(self, report: Any) -> list[str]:
+        missing: list[str] = []
+        if getattr(report, "run_id", None) != self.run_id:
+            missing.append("报告运行身份不匹配")
+        if getattr(report, "stage", None) != self.stage:
+            missing.append("报告阶段身份不匹配")
+        if getattr(report, "stage_task_id", None) != self.stage_task_id:
+            missing.append("报告任务身份不匹配")
+        if getattr(report, "attempt_id", None) != self.attempt_id:
+            missing.append("报告尝试身份不匹配")
+        return missing
+
+    def gaps(self) -> tuple[str, ...]:
+        missing: list[str] = []
+        if self.mode not in ("formal", "mock"):
+            missing.append("启动模式")
+        if not isinstance(self.run_id, str) or not self.run_id.strip():
+            missing.append("运行标识")
+        if not isinstance(self.stage, str) or not self.stage.strip():
+            missing.append("阶段标识")
+        if not isinstance(self.stage_task_id, str) or not self.stage_task_id.strip():
+            missing.append("阶段任务标识")
+        if self.attempt_id is None:
+            missing.append("尝试标识")
+        requires_completion_report = self.outcome in ("completed", "waiting")
+        if requires_completion_report:
+            end_report = self.completion_report
+            if end_report is None:
+                missing.append("完成/收尾报告")
+            else:
+                missing.extend(self._identity_mismatches(end_report))
+            if self.stop_report is not None:
+                missing.extend(self._identity_mismatches(self.stop_report))
+            if (
+                self.outcome == "completed"
+                and self.delivery_status != "DELIVERED"
+            ):
+                missing.append("交付状态未确认")
+        else:
+            report = self.stop_report
+            if report is None:
+                missing.append("停止/报错报告")
+            else:
+                missing.extend(self._identity_mismatches(report))
+        if not self.attempt_end_confirmed:
+            missing.append("尝试结束未确认")
+        if not self.output_closed:
+            missing.append("输出关闭未确认")
+        if not self.cleanup_succeeded:
+            missing.append("所需清理未确认成功")
+        return tuple(missing)
+
+    def identity_matches(
+        self,
+        *,
+        mode: str | None,
+        run_id: str | None,
+        stage: str | None,
+        stage_task_id: str | None = None,
+        attempt_id: int | None = None,
+    ) -> bool:
+        """按完整启动身份核对；任务与尝试必须显式相等，不能只比运行/阶段。"""
+
+        if not (
+            self.mode == mode
+            and self.run_id == run_id
+            and self.stage == stage
+        ):
+            return False
+        if stage_task_id is not None and self.stage_task_id != stage_task_id:
+            return False
+        if attempt_id is not None and self.attempt_id != attempt_id:
+            return False
+        return True
+
+
+@dataclass(frozen=True)
+class MeasurementLaunchIdentity:
+    """本次测量启动时冻结的身份快照，供 controller 与 workspace 核对迟到事实。"""
+
+    mode: str | None
+    run_id: str | None
+    stage: str | None
+    stage_task_id: str | None = None
+    attempt_id: int | None = None
+
+    def gaps(self) -> tuple[str, ...]:
+        missing: list[str] = []
+        if self.mode not in ("formal", "mock"):
+            missing.append("启动模式")
+        if not isinstance(self.run_id, str) or not self.run_id.strip():
+            missing.append("运行标识")
+        if not isinstance(self.stage, str) or not self.stage.strip():
+            missing.append("阶段标识")
+        if not isinstance(self.stage_task_id, str) or not self.stage_task_id.strip():
+            missing.append("阶段任务标识")
+        if self.attempt_id is None:
+            missing.append("尝试标识")
+        return tuple(missing)
+
+    def identity_matches(self, fact: Any) -> bool:
+        """完整身份必须逐项相等，包括任务与尝试标识（不能跳过 None）。"""
+
+        if not isinstance(fact, MeasurementTerminalFact):
+            return False
+        return bool(
+            self.mode == fact.mode
+            and self.run_id == fact.run_id
+            and self.stage == fact.stage
+            and self.stage_task_id == fact.stage_task_id
+            and self.attempt_id == fact.attempt_id
+        )
+
+
+@dataclass(frozen=True)
+class MeasurementTerminalSettlement:
+    """coordinator 汇合线程退出与端口释放结论后的最终事实包。"""
+
+    stage: str | None
+    fact: MeasurementTerminalFact | None
+    thread_exited: bool = False
+    port_released: bool | None = None
+    launch: MeasurementLaunchIdentity | None = None
+
+    def gaps(self) -> tuple[str, ...]:
+        missing: list[str] = []
+        if self.launch is None:
+            missing.append("启动身份快照")
+        else:
+            missing.extend(self.launch.gaps())
+        if not self.thread_exited:
+            missing.append("线程退出未确认")
+        if self.port_released is not True:
+            missing.append("端口释放未确认")
+        if self.fact is None:
+            missing.append("停止/报错报告与清理事实")
+        else:
+            missing.extend(self.fact.gaps())
+            if self.launch is not None and not self.launch.identity_matches(self.fact):
+                missing.append("终态身份与启动快照不匹配")
+        return tuple(missing)
+
+
+def build_measurement_terminal_fact(
+    *,
+    mode: str | None,
+    prepared_run: Any,
+    stage: str | None,
+    service: Any,
+    outcome: str,
+    reason: str,
+    error: BaseException | None = None,
+) -> MeasurementTerminalFact:
+    """从仍存活的用例提取停机报告、清理记录与身份事实。"""
+
+    report = None
+    if error is not None:
+        report = getattr(error, "stop_report", None)
+    if report is None and service is not None:
+        report = getattr(service, "last_stop_report", None)
+    cleanup = getattr(report, "cleanup_record", None) if report is not None else None
+    if cleanup is None and error is not None:
+        cleanup = getattr(error, "cleanup_record", None)
+    if cleanup is None and service is not None:
+        cleanup = getattr(service, "last_cleanup_record", None)
+    run_id = getattr(prepared_run, "run_id", None)
+    if not isinstance(run_id, str) or not run_id.strip():
+        run_id = getattr(report, "run_id", None) if report is not None else None
+    stage_task_id = getattr(report, "stage_task_id", None) if report is not None else None
+    if not stage_task_id and service is not None:
+        stage_task_id = getattr(service, "stage_task_id", None)
+    resolved_stage = stage or (getattr(report, "stage", None) if report is not None else None)
+    attempt_id = getattr(report, "attempt_id", None) if report is not None else None
+    close_notes = tuple(getattr(report, "close_notes", ()) or ()) if report is not None else ()
+    attempt_end_confirmed = bool(
+        report is not None
+        and attempt_id is not None
+        and bool(getattr(report, "time_known", False))
+        and getattr(report, "ended_at", None) is not None
+        and getattr(report, "interruption_kind", None) is not None
+        and not any("关闭测量尝试失败" in note for note in close_notes)
+    )
+    statuses = {
+        name: getattr(getattr(cleanup, name, None), "value", getattr(cleanup, name, None))
+        for name in ("rf_output", "power_supplies", "resources")
+    }
+    output_closed = bool(
+        cleanup is not None
+        and statuses["rf_output"] in ("performed", "skipped")
+        and statuses["power_supplies"] in ("performed", "skipped")
+    )
+    cleanup_succeeded = bool(cleanup is not None and getattr(cleanup, "succeeded", False))
+    return MeasurementTerminalFact(
+        mode=mode,
+        run_id=run_id,
+        stage=resolved_stage,
+        stage_task_id=stage_task_id,
+        attempt_id=attempt_id,
+        outcome=outcome,
+        reason=str(reason or ""),
+        stop_report=report,
+        cleanup_record=cleanup,
+        attempt_end_confirmed=attempt_end_confirmed,
+        output_closed=output_closed,
+        cleanup_succeeded=cleanup_succeeded,
+    )
+
+
+def build_measurement_completion_fact(
+    *,
+    mode: str | None,
+    run_id: str | None,
+    stage: str | None,
+    stage_task_id: str | None,
+    attempt_id: int | None,
+    outcome: str,
+    reason: str,
+    cleanup_record: Any,
+    attempt_end_confirmed: bool,
+    delivery_status: str | None = None,
+    port_release_confirmed: bool = True,
+) -> MeasurementTerminalFact:
+    """构造成功交付或正常收尾（路径 2 等待）的终态事实，不伪造手动停止报告。
+
+    ``cleanup_record`` 必须已确认资源释放（若本次端口所有权要求释放）；
+    ``port_release_confirmed`` 为 ``False`` 时把清理结论降级为失败，触发原页阻断。
+    """
+
+    statuses = {
+        name: getattr(getattr(cleanup_record, name, None), "value", getattr(cleanup_record, name, None))
+        for name in ("rf_output", "power_supplies", "resources")
+    }
+    output_closed = bool(
+        cleanup_record is not None
+        and statuses["rf_output"] in ("performed", "skipped")
+        and statuses["power_supplies"] in ("performed", "skipped")
+    )
+    cleanup_succeeded = bool(
+        cleanup_record is not None
+        and getattr(cleanup_record, "succeeded", False)
+        and port_release_confirmed
+    )
+    end_report = MeasurementAttemptEndReport(
+        run_id=run_id,
+        stage=stage,
+        stage_task_id=stage_task_id,
+        attempt_id=attempt_id,
+        outcome=outcome,
+        delivery_status=delivery_status,
+        cleanup_record=cleanup_record,
+        attempt_end_confirmed=bool(attempt_end_confirmed),
+    )
+    return MeasurementTerminalFact(
+        mode=mode,
+        run_id=run_id,
+        stage=stage,
+        stage_task_id=stage_task_id,
+        attempt_id=attempt_id,
+        outcome=outcome,
+        reason=str(reason or ""),
+        stop_report=None,
+        cleanup_record=cleanup_record,
+        attempt_end_confirmed=bool(attempt_end_confirmed),
+        output_closed=output_closed,
+        cleanup_succeeded=cleanup_succeeded,
+        completion_report=end_report,
+        delivery_status=delivery_status,
+    )
+
+
 __all__ = [
     "RuntimeDecision",
     "MeasurementRuntimeCoordinator",
     "InterruptionCause",
     "MeasurementStopReport",
+    "MeasurementAttemptEndReport",
+    "MeasurementTerminalFact",
+    "MeasurementLaunchIdentity",
+    "MeasurementTerminalSettlement",
+    "build_measurement_terminal_fact",
+    "build_measurement_completion_fact",
     "MeasurementInterruptionCoordinator",
     "classify_interruption",
     "is_storage_failure",

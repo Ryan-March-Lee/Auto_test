@@ -91,7 +91,10 @@ from infrastructure.persistence.stage_artifact_repository import (
 )
 from infrastructure.persistence.stage_result_repository import FileStageResultRepository
 from presentation.qt.coordinator_factories import CoordinatorFactories
-from presentation.qt.measurement_worker_factories import build_measurement_worker_factories
+from presentation.qt.measurement_worker_factories import (
+    build_measurement_worker_factories,
+    build_resume_cable_loss_worker,
+)
 
 
 _LOG = get_logger(__name__)
@@ -701,6 +704,7 @@ def build_runtime_factories(
         simulation_discard=simulation,
         simulation_port=build_simulation_port,
         measurement_workers=measurement_workers,
+        resume_workers=build_resume_cable_loss_worker,
     )
 
 

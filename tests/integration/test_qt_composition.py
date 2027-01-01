@@ -191,9 +191,10 @@ class QtCompositionFactoryTests(unittest.TestCase):
             set(factories.__dataclass_fields__),
             {
                 "run_preparation", "simulation_preparation", "simulation_discard",
-                "simulation_port", "measurement_workers",
+                "simulation_port", "measurement_workers", "resume_workers",
             },
         )
+        self.assertTrue(callable(factories.resume_workers))
 
     def test_simulation_adapter_matches_the_preparation_port(self):
         import inspect

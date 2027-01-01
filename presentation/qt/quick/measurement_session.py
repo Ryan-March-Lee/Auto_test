@@ -118,6 +118,10 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         self._resume_local_status = ""
         self._resume_local_error = ""
         self._resume_feedback_sid = None
+        self._terminal_block_reason = ""
+        self._terminal_block_run_id = None
+        self._terminal_block_mode = None
+        self._async_resume_prepared = None
         self._continue_origin_key = f"measurement_session:{kind.value}:{id(self)}"
         self._resume_gate_calls: list[dict] = []
         coordinator = workspace.coordinator
@@ -207,6 +211,15 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         if current_sid and (not status_owner or status_owner == current_sid):
             return vm.last_error
         return ""
+
+    @Property(bool, notify=resultChanged)
+    def terminalBlocked(self) -> bool:
+        """终态安全阻断是否生效；解除只走显式清理确认动作或重置。"""
+        return bool(self._terminal_block_reason)
+
+    @Property(str, notify=resultChanged)
+    def terminalBlockMessage(self) -> str:
+        return self._terminal_block_reason
 
     @property
     def resume_loaded(self):
@@ -303,9 +316,41 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
                 message = event_error or vm.last_error or vm.status_message or fallback
             else:
                 message = event_error or fallback
+            # 续测已进入测量循环后因读数/存储故障再次中断：失败尝试和最新已提交进度
+            # 已在库内，页面必须只读刷新到该进度并作废旧确认；纯安全门拒绝不改库，
+            # 投影不变，仍保留原投影与确认供操作者补勾。异步 worker 路径的投影刷新
+            # 必须等完整终态事实结算后由 workspace 执行，缺事实时保持阻断。
+            if is_self_initiated and not outcome_map.get("asyncWorker"):
+                self._refresh_projection_after_interrupted_continue(current_sid, vm)
             self._reset_resume_feedback(current_sid, status=message, error=message)
             self._log_callback(message)
             # 确认仅在未进入测量尝试时保留（与本次传入值一致）；若发起方已因消费复位，此处不强制回写。
+            self.resultChanged.emit()
+            self.refresh_controls()
+            return
+
+        async_worker = bool(outcome_map.get("asyncWorker"))
+        action_name = str(outcome_map.get("action") or outcome_map.get("kind") or "")
+        if action_name == "publish_recovery":
+            # 发布/交付恢复动作成功完成后任务已交付：退出续测加载态、恢复非继续
+            # 按钮文案并只读刷新未完成列表（交付任务不再属于未完成列表）。
+            status_message = str(vm.status_message or f"任务 {current_sid} 发布/交付恢复已完成")
+            self._bump_resume_load_epoch()
+            self.clear_resume()
+            self.resume_session_obj.refresh()
+            self._reset_resume_feedback(None, status=status_message)
+            self._log_callback(status_message)
+            self.resultChanged.emit()
+            self.refresh_controls()
+            return
+        if async_worker and action_name == "continue":
+            # 异步续测成功/等待：VM 状态已更新；原页投影与 resumeLoaded/结果按钮的切换
+            # 必须由完整终态事实结算后的 workspace 刷新决定，避免缺事实时提前放行。
+            self._reset_resume_feedback(
+                current_sid,
+                status=str(vm.status_message or f"任务 {current_sid} 续测流程已处理"),
+            )
+            self.resumeConfirmationsReset.emit()
             self.resultChanged.emit()
             self.refresh_controls()
             return
@@ -342,10 +387,62 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
             self._reset_resume_feedback(None, status=str(vm.status_message or ""))
         self.resultChanged.emit()
 
+    def show_terminal_settlement_block(
+        self, message: str, *, run_id: str | None = None, mode: str | None = None
+    ) -> None:
+        """终态事实缺失/不匹配/失败时阻断原页启动并展示缺口与恢复条件。
+
+        已被阻断的旧投影可以保留显示，但启动/继续/重启入口一律 fail-closed。
+        """
+        reason = str(message or "测量终态事实不完整，已阻断继续")
+        self._terminal_block_reason = reason
+        self._terminal_block_run_id = run_id if isinstance(run_id, str) and run_id.strip() else None
+        self._terminal_block_mode = mode if mode in ("formal", "mock") else None
+        sid = self._page_session.resume_stage_task_id if self._page_session.resume_loaded else None
+        self._reset_resume_feedback(sid, status=reason, error=reason)
+        self.resultChanged.emit()
+        self.refresh_controls()
+
+    def clear_terminal_block(self) -> None:
+        """显式解除终态安全阻断。
+
+        仅在操作者确认仪器端口已安全释放、或绑定新运行/重置页面时由上层显式调用；
+        普通重投影、异步刷新或重新加载同一任务不得自动清除。
+        """
+        if not self._terminal_block_reason:
+            return
+        self._terminal_block_reason = ""
+        self._terminal_block_run_id = None
+        self._terminal_block_mode = None
+        if self._page_session.resume_loaded:
+            self._reset_resume_feedback(
+                self._page_session.resume_stage_task_id, status=""
+            )
+        else:
+            self._reset_resume_feedback(None)
+        self.resultChanged.emit()
+        self.refresh_controls()
+
+    @property
+    def terminal_blocked(self) -> bool:
+        return bool(self._terminal_block_reason)
+
     def show_resume_projection(self, projection) -> None:
         """把只读投影显示到结果曲线/表格与主按钮（不启动测量）。"""
         if projection is None or projection.stage != self.key:
             self.clear_resume()
+            return
+        if self._terminal_block_reason:
+            # 终态安全锁未解除前，新的/旧的重投影都不能覆盖阻断反馈或绕开启动门。
+            target_sid = getattr(projection, "stage_task_id", None)
+            if isinstance(target_sid, str) and target_sid.strip():
+                self._reset_resume_feedback(
+                    target_sid,
+                    status=self._terminal_block_reason,
+                    error=self._terminal_block_reason,
+                )
+            self.refresh_controls()
+            self.resultChanged.emit()
             return
         self._resume_projection = projection
         self._resume_session = self.resume_session_obj
@@ -353,8 +450,41 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         self._apply_resume_projection_to_view(projection)
         self._bump_resume_load_epoch()
         self.resumeConfirmationsReset.emit()
+        if self._terminal_block_reason:
+            self._reset_resume_feedback(
+                projection.stage_task_id,
+                status=self._terminal_block_reason,
+                error=self._terminal_block_reason,
+            )
         self.refresh_controls()
         self.resultChanged.emit()
+
+    def _refresh_projection_after_interrupted_continue(self, current_sid, vm) -> bool:
+        previous = self._resume_projection
+        previous_map = None
+        if previous is not None and callable(getattr(previous, "to_detail_map", None)):
+            previous_map = previous.to_detail_map()
+        fresh = vm.refresh_projection_preserving_status(current_sid)
+        if (
+            fresh is None
+            or fresh.stage != self.key
+            or fresh.stage_task_id != current_sid
+            or not callable(getattr(fresh, "to_detail_map", None))
+        ):
+            return False
+        if previous_map == fresh.to_detail_map():
+            return False
+        self._resume_projection = fresh
+        self._resume_session = self.resume_session_obj
+        self._page_session.attach_resume_task(fresh.stage_task_id)
+        self._apply_resume_projection_to_view(fresh)
+        self._bump_resume_load_epoch()
+        # 已进入过测量尝试：旧确认不得跨失败尝试复用。
+        self.resume_session_obj.clear_confirmations()
+        self.resumeConfirmationsReset.emit()
+        self.refresh_controls()
+        self.resultChanged.emit()
+        return True
 
     def _apply_resume_projection_to_view(self, projection) -> None:
         raise NotImplementedError
@@ -405,6 +535,80 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         self._connect_signal(signals.error, self._on_error)
         self._connect_signal(signals.stopped, self._on_stopped)
         self._connect_signal(signals.finished, self._on_finished)
+        resume_finished = getattr(signals, "resume_finished", None)
+        if resume_finished is not None:
+            self._connect_signal(resume_finished, self._on_resume_worker_finished)
+        self.refresh_controls()
+
+    def _on_resume_worker_finished(self, payload):
+        prepared = self._async_resume_prepared
+        if prepared is None or not isinstance(payload, Mapping):
+            return
+        self._async_resume_prepared = None
+        try:
+            session = self.resume_session_obj
+            outcome_map = session.applyContinueWorkerPayload(prepared, payload)
+            # 失败/拒绝/等待的页面提示由 _on_resume_continue_finished 统一处理；终态投影刷新
+            # 等 workspace 在完整事实结算后执行，避免缺事实时提前刷新。
+            if self._resume_signal_source is not session:
+                self._on_resume_continue_finished(outcome_map)
+        finally:
+            self.resultChanged.emit()
+            self.refresh_controls()
+
+    @Slot(result=bool)
+    def retry_terminal_cleanup(self) -> bool:
+        """显式重试未释放端口清理；只有真正确认释放后才解除终态安全阻断。"""
+        coordinator = self.workspace.coordinator
+        retry = getattr(coordinator, "retry_unreleased_ports", None)
+        if not callable(retry):
+            message = "当前协调器不支持端口清理重试，无法解除安全阻断"
+            self._reset_resume_feedback(
+                self._page_session.resume_stage_task_id
+                if self._page_session.resume_loaded
+                else None,
+                status=message,
+                error=message,
+            )
+            self.resultChanged.emit()
+            self.refresh_controls()
+            return False
+        try:
+            cleaned = bool(retry())
+        except (OSError, RuntimeError, ValueError, TypeError) as error:
+            cleaned = False
+            message = f"重试清理未释放端口失败：{error}"
+        else:
+            message = ""
+        still_unreleased = False
+        has_unreleased = getattr(coordinator, "has_unreleased_ports", None)
+        if callable(has_unreleased):
+            try:
+                still_unreleased = bool(has_unreleased())
+            except (OSError, RuntimeError, ValueError, TypeError):
+                still_unreleased = True
+        state = getattr(coordinator, "state", None)
+        state_name = getattr(state, "name", str(state))
+        if not cleaned or still_unreleased or state_name == "MANUAL_CLEANUP_REQUIRED":
+            reason = message or "未释放端口仍未确认安全关闭，终态安全阻断保持有效"
+            self._reset_resume_feedback(
+                self._page_session.resume_stage_task_id
+                if self._page_session.resume_loaded
+                else None,
+                status=reason,
+                error=reason,
+            )
+            self.resultChanged.emit()
+            self.refresh_controls()
+            return False
+        self.clear_terminal_block()
+        return True
+
+    def finish_resume_delivery(self):
+        """成功交付且终态结算完整后退出续测加载态，保留正式结果与完成按钮。"""
+        self.clear_resume()
+        self._reset_resume_feedback(None, status="续测已完成并交付")
+        self.resultChanged.emit()
         self.refresh_controls()
 
     def _act(self, action):
@@ -416,7 +620,11 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
             self.stop()
         elif action == "load" and self._controls.canLoad:
             self.load()
-        elif action == "restart" and self._page_session.resume_loaded:
+        elif (
+            action == "restart"
+            and self._page_session.resume_loaded
+            and not self._terminal_block_reason
+        ):
             self.restart_loaded_resume_task()
         elif action == "diagram":
             self.workspace.wiring.open(self.diagram(view_only=True), f"{self._title}连接图")
@@ -436,6 +644,15 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         传入的旧映射与当前 token 拼接；若调用方提供了映射，它必须与当前作用域生效
         快照完全一致，否则失败关闭。
         """
+        if self._terminal_block_reason:
+            message = self._terminal_block_reason
+            sid = self._page_session.resume_stage_task_id if self._page_session.resume_loaded else None
+            self._reset_resume_feedback(sid, status=message, error=message)
+            self._log_callback(message)
+            self.resultChanged.emit()
+            self.refresh_controls()
+            return None
+
         session = self.resume_session_obj
         scope_token, scoped_map = session.scoped_confirmation_snapshot()
         vm = session.view_model
@@ -480,6 +697,57 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
                 self.refresh_controls()
                 return None
 
+        start_resume = getattr(self.controller, "start_resume_cable_loss", None)
+        if self.kind is MeasurementKind.CABLE_LOSS and callable(start_resume):
+            if getattr(self.controller, "is_busy", False) or self._async_resume_prepared is not None:
+                message = "续测测量正在进行中，请等待结束或先点击停止"
+                self._reset_resume_feedback(current_sid, status=message, error=message)
+                self._log_callback(message)
+                self.resultChanged.emit()
+                self.refresh_controls()
+                return None
+            prepared = session.prepareContinueFromMeasurementPage(
+                current_sid,
+                confirmations=scoped_map,
+                config_action=config_action,
+                origin_key=self._continue_origin_key,
+                scope_token=str(scope_token or ""),
+            )
+            if prepared is None:
+                self.resultChanged.emit()
+                self.refresh_controls()
+                return None
+            gate = prepared.get("gate") or getattr(vm, "_safety_gate", None)
+            if gate is None:
+                message = "未注入 S3.2 显式继续安全门，无法启动续测"
+                self._reset_resume_feedback(current_sid, status=message, error=message)
+                self._log_callback(message)
+                self.resultChanged.emit()
+                self.refresh_controls()
+                return None
+            mode = session.mode or None
+            if mode not in ("formal", "mock"):
+                current_mode = getattr(self.workspace, "_current_resume_mode", None)
+                if callable(current_mode):
+                    mode = current_mode()
+            self._async_resume_prepared = prepared
+            if not start_resume(
+                gate=gate,
+                request=prepared["request"],
+                stage_task_id=current_sid,
+                mode=mode if mode in ("formal", "mock") else None,
+            ):
+                self._async_resume_prepared = None
+                message = vm.last_error or "无法启动续测 worker，请检查续测服务装配"
+                self._reset_resume_feedback(current_sid, status=message, error=message)
+                self._log_callback(message)
+                self.resultChanged.emit()
+                self.refresh_controls()
+                return None
+            self.resultChanged.emit()
+            self.refresh_controls()
+            return None
+
         # 复用共享会话统一入口执行并发出一次 continueFinished（带本页 originKey），
         # 本页 _on_resume_continue_finished 负责处理自身投影与提示。
         outcome = session.continueFromMeasurementPage(
@@ -498,6 +766,14 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
 
     @Slot()
     def restart_loaded_resume_task(self):
+        if self._terminal_block_reason:
+            message = self._terminal_block_reason
+            sid = self._page_session.resume_stage_task_id if self._page_session.resume_loaded else None
+            self._reset_resume_feedback(sid, status=message, error=message)
+            self._log_callback(message)
+            self.resultChanged.emit()
+            self.refresh_controls()
+            return None
         if not self._page_session.resume_loaded:
             return None
         orig_sid = self._page_session.resume_stage_task_id
@@ -532,7 +808,7 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         )
 
     def start_block_reason(self):
-        return None
+        return self._terminal_block_reason or None
 
     def _preflight_start(self):
         reason = self.workspace.stage_start_reason(self.kind, refresh=True) or self.start_block_reason()
@@ -546,6 +822,14 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         return None
 
     def start(self):
+        if self._terminal_block_reason:
+            message = self._terminal_block_reason
+            sid = self._page_session.resume_stage_task_id if self._page_session.resume_loaded else None
+            self._reset_resume_feedback(sid, status=message, error=message)
+            self._error_callback(message)
+            self.resultChanged.emit()
+            self.refresh_controls()
+            return
         if self._page_session.resume_loaded:
             # 唯一主按钮：携带此刻真实勾选值与已准备的配置意图进入续测安全门；
             # 确认快照在同一时刻按当前作用域（加载代次+任务身份）取得并核对。
@@ -640,28 +924,40 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         available = self._presenter.availability(state)
         coordinator = self.workspace.coordinator.measurement_session
         resume_loaded = self._page_session.resume_loaded
+        busy = bool(getattr(controller, "is_busy", False)) if controller is not None else False
+        start_available = bool(
+            not self._terminal_block_reason
+            and not busy
+            and self._async_resume_prepared is None
+        )
         self._controls.publish(
             **self._session_adapter.controls(
                 start_enabled=(
-                    available.is_enabled(MeasurementAction.START)
-                    if resume_loaded
+                    False
+                    if not start_available
                     else (
-                        coordinator.measurement_session_ready()
-                        and not self.workspace.stage_start_reason(self.kind)
-                        and available.is_enabled(MeasurementAction.START)
+                        available.is_enabled(MeasurementAction.START)
+                        if resume_loaded
+                        else (
+                            coordinator.measurement_session_ready()
+                            and not self.workspace.stage_start_reason(self.kind)
+                            and available.is_enabled(MeasurementAction.START)
+                        )
                     )
                 ),
                 stop_enabled=available.is_enabled(MeasurementAction.STOP),
                 ready=controller is not None,
-                busy=bool(getattr(controller, "is_busy", False))
-                if controller is not None
-                else False,
+                busy=busy,
                 status=status,
             ),
             start_text=(
                 CONTINUE_BUTTON_TEXT if resume_loaded else self._controls.startText
             ),
-            restart_enabled=bool(resume_loaded and not getattr(controller, "is_busy", False)),
+            restart_enabled=bool(
+                resume_loaded
+                and not self._terminal_block_reason
+                and not busy
+            ),
         )
         self._controls.set_labels(
             start_text=(
@@ -721,6 +1017,10 @@ class MeasurementSession(ArchivalPageMixin, PageControllerBindingMixin, QObject)
         pass
 
     def reset(self):
+        self._terminal_block_reason = ""
+        self._terminal_block_run_id = None
+        self._terminal_block_mode = None
+        self._async_resume_prepared = None
         self.clear_resume()
         self.invalidate_wiring()
         self._clear_archival_summary()
@@ -874,15 +1174,18 @@ class CableLossSession(MeasurementSession):
         points_map: dict[float, dict[str, float]] = {}
         last_by_path: dict[str, float] = {}
         for freq in sorted(set(path1_x) | set(path2_x)):
-            v1 = p1_map.get(freq, p2_map.get(freq, 0.0))
-            v2 = p2_map.get(freq, p1_map.get(freq, 0.0))
-            losses_map = {
-                panel_keys[index]: (v1 if index == 0 else (v2 if index == 1 else 0.0))
-                for index in range(len(panel_keys))
-            }
+            v1 = p1_map.get(freq)
+            v2 = p2_map.get(freq)
+            losses_map = {}
+            if v1 is not None:
+                losses_map[panel_keys[0]] = v1
+                last_by_path["path1"] = v1
+            if v2 is not None and len(panel_keys) > 1:
+                losses_map[panel_keys[1]] = v2
+                last_by_path["path2"] = v2
+            if not losses_map:
+                continue
             points_map[float(freq)] = losses_map
-            last_by_path["path1"] = v1
-            last_by_path["path2"] = v2
 
         self._results.load(
             (
@@ -1190,7 +1493,7 @@ class CalibratedSession(MeasurementSession):
         return False
 
     def start_block_reason(self):
-        return self._calibration_adapter.start_block_reason()
+        return self._terminal_block_reason or self._calibration_adapter.start_block_reason()
 
     def _request(self):
         return StartMeasurementRequest.from_session(

@@ -142,6 +142,7 @@ class CableLossUseCase:
         self._cleaned_after_stop = False
         self._partial_saved = False
         self._step_pause_callback: Callable[[str], None] | None = None
+        self._attempt_observer: Callable[[], None] | None = None
         self.last_result: MeasurementResult | None = None
         self.last_partial_result: MeasurementResult | None = None
         self.last_partial_error: BaseException | None = None
@@ -161,6 +162,28 @@ class CableLossUseCase:
             grid=grid,
             auto_begin_attempt=auto_begin_attempt,
         )
+
+    @property
+    def stage_task_id(self) -> str | None:
+        """本次测量尝试绑定的阶段任务标识（未启用断点时为 None）。"""
+
+        return self._service.stage_task_id
+
+    @property
+    def attempt_id(self) -> int | None:
+        """当前未关闭尝试标识；未启用断点或尝试尚未开始时为 None。"""
+
+        return self._interruptions.active_attempt_id
+
+    def set_attempt_observer(self, callback: Callable[[], None] | None) -> None:
+        """在尝试真正绑定/复用后通知 worker 刷新启动身份快照。"""
+
+        self._attempt_observer = callback if callable(callback) else None
+
+    def _notify_attempt_bound(self) -> None:
+        observer = getattr(self, "_attempt_observer", None)
+        if callable(observer):
+            observer()
 
     @property
     def last_stop_report(self) -> Any | None:
@@ -195,13 +218,15 @@ class CableLossUseCase:
         不进入 ``lease`` 上下文、不释放租约。
         """
 
-        return self._interruptions.begin_attempt(
+        attempt_id = self._interruptions.begin_attempt(
             store=getattr(self._service, "_resume_store", None),
             grid=getattr(self._service, "_grid", None),
             explicit_continue=True,
             safety_check_request=safety_check_request,
             safety_check_id=safety_check_id,
         )
+        self._notify_attempt_bound()
+        return attempt_id
 
     def _handle_resumable_stop(
         self,
@@ -301,6 +326,7 @@ class CableLossUseCase:
                 store=getattr(self._service, "_resume_store", None),
                 grid=getattr(self._service, "_grid", None),
             )
+            self._notify_attempt_bound()
             self._begin_stage()
             payload = self._service.run(
                 path2_confirmed=run_path2, confirmed_path=run_confirmed
@@ -379,6 +405,7 @@ class CableLossUseCase:
                 store=getattr(self._service, "_resume_store", None),
                 grid=getattr(self._service, "_grid", None),
             )
+            self._notify_attempt_bound()
             if self._service.resume_enabled and not self._stage_open:
                 self._begin_stage()
             payload = self._service.run(

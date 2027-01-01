@@ -81,6 +81,47 @@ ColumnLayout {
         onClicked: root.adapter.request("stop")
     }
 
+    // ---- 终态安全阻断：显式清理确认后才允许解除 ----------------------------
+    Rectangle {
+        objectName: "terminalSettlementBlock"
+        Layout.fillWidth: true
+        visible: root.session !== null && root.session.terminalBlocked === true
+        radius: design.radiusControl
+        color: design.surfaceSunken
+        border.width: 1
+        border.color: design.danger
+        implicitHeight: blockColumn.implicitHeight + 2 * design.space3
+
+        ColumnLayout {
+            id: blockColumn
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: design.space3
+            spacing: design.space2
+
+            Label {
+                objectName: "terminalSettlementBlockMessage"
+                Layout.fillWidth: true
+                text: root.session ? root.session.terminalBlockMessage : ""
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                color: design.text
+                font.pointSize: design.fontCaption
+            }
+            WorkspaceButton {
+                objectName: "retryTerminalCleanupButton"
+                Layout.fillWidth: true
+                ds: design
+                size: "sm"
+                variant: "secondary"
+                text: qsTr("重试清理并解除阻断")
+                enabled: root.session !== null && root.session.terminalBlocked === true
+                onClicked: root.session.retry_terminal_cleanup()
+            }
+        }
+    }
+
     // ---- 运行进度 -----------------------------------------------------------
     ColumnLayout {
         Layout.fillWidth: true

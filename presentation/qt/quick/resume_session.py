@@ -559,6 +559,25 @@ class ResumeSession(QObject):
             self.taskLoaded.emit(projection.to_detail_map())
 
     @Slot()
+    def refreshTaskPreservingStatus(self, stage_task_id: str) -> Any:
+        """刷新当前已加载任务投影但保留现有状态/错误消息（终态结算后使用）。"""
+        sid = str(stage_task_id or "").strip()
+        if not sid:
+            return None
+        if self._refuse_if_unbound(sid):
+            self.changed.emit()
+            return None
+        projection = self._vm.refresh_projection_preserving_status(sid)
+        if projection is None:
+            return None
+        self._load_generation += 1
+        self._invalidate_confirmations()
+        self.confirmationsReset.emit()
+        self.changed.emit()
+        self.taskLoaded.emit(projection.to_detail_map())
+        return projection
+
+    @Slot()
     def loadSelected(self) -> None:
         self.loadTask(self._vm.selected_stage_task_id or "")
 
@@ -703,7 +722,34 @@ class ResumeSession(QObject):
             scope_token=scope_token or "",
         )
 
-    def _run_continue(
+    def _emit_prepare_refusal(
+        self,
+        message: str,
+        target_sid: str,
+        origin_key: str,
+        *,
+        invalidate: bool,
+    ) -> None:
+        if invalidate:
+            self._invalidate_confirmations()
+            self.confirmationsReset.emit()
+        out_map = {
+            "handled": False,
+            "passed": False,
+            "action": "blocked",
+            "stageTaskId": target_sid,
+            "newStageTaskId": "",
+            "safetyCheckId": "",
+            "measurementStarted": False,
+            "error": message,
+            "blockingReasons": [message],
+            "originKey": origin_key,
+            "asyncWorker": True,
+        }
+        self.changed.emit()
+        self.continueFinished.emit(out_map)
+
+    def _prepare_continue_request(
         self,
         confirmations: dict,
         *,
@@ -711,7 +757,8 @@ class ResumeSession(QObject):
         origin_key: str,
         expected_stage_task_id: str | None = None,
         scope_token: str | None = None,
-    ) -> Any:
+    ) -> dict[str, Any] | None:
+        """按作用域/目标身份校验并构造显式继续请求（同步与异步入口共用）。"""
         current_proj = self._vm.projection
         target_sid = str(
             expected_stage_task_id
@@ -723,25 +770,6 @@ class ResumeSession(QObject):
             str(k): v for k, v in dict(confirmations or {}).items()
             if k not in ("stage_task_id", "explicit_user_continue")
         }
-
-        def _emit_local_refusal(message: str) -> None:
-            self._vm.record_local_refusal(message, target_sid)
-            out_map = {
-                "handled": False,
-                "passed": False,
-                "action": "blocked",
-                "stageTaskId": target_sid,
-                "newStageTaskId": "",
-                "safetyCheckId": "",
-                "measurementStarted": False,
-                "error": message,
-                "blockingReasons": [message],
-                "originKey": origin_key,
-            }
-            self._invalidate_confirmations()
-            self.confirmationsReset.emit()
-            self.changed.emit()
-            self.continueFinished.emit(out_map)
 
         if self._refuse_if_unbound(target_sid):
             message = self._vm.last_error
@@ -759,15 +787,33 @@ class ResumeSession(QObject):
                 "error": message,
                 "blockingReasons": [message],
                 "originKey": origin_key,
+                "asyncWorker": True,
             })
             return None
 
         if current_proj is None or current_proj.stage_task_id != target_sid:
-            _emit_local_refusal(
+            message = (
                 f"续测目标与共享投影不一致（目标 {target_sid or '无'}，共享投影 "
                 f"{current_proj.stage_task_id if current_proj is not None else '无'}），"
                 "已拒绝进入安全门，请重新加载目标任务"
             )
+            self._vm.record_local_refusal(message, target_sid)
+            self._invalidate_confirmations()
+            self.confirmationsReset.emit()
+            self.changed.emit()
+            self.continueFinished.emit({
+                "handled": False,
+                "passed": False,
+                "action": "blocked",
+                "stageTaskId": target_sid,
+                "newStageTaskId": "",
+                "safetyCheckId": "",
+                "measurementStarted": False,
+                "error": message,
+                "blockingReasons": [message],
+                "originKey": origin_key,
+                "asyncWorker": True,
+            })
             return None
 
         # 确认必须绑定「此刻」的加载代次 + 任务身份：调用方携带的 scope token
@@ -791,20 +837,144 @@ class ResumeSession(QObject):
         # 若列表选中项与已加载投影不一致（选择≠加载），拒绝携带任何确认进门，提示先加载。
         selected_sid = str(self._vm.selected_stage_task_id or "")
         if selected_sid and selected_sid != target_sid:
-            _emit_local_refusal(
+            message = (
                 f"当前列表选中任务 {selected_sid} 与已加载任务 {target_sid} 不一致（尚未加载选中项），"
                 "已拒绝继续测量；请先加载目标任务再确认"
             )
+            self._vm.record_local_refusal(message, target_sid)
+            self._invalidate_confirmations()
+            self.confirmationsReset.emit()
+            self.changed.emit()
+            self.continueFinished.emit({
+                "handled": False,
+                "passed": False,
+                "action": "blocked",
+                "stageTaskId": target_sid,
+                "newStageTaskId": "",
+                "safetyCheckId": "",
+                "measurementStarted": False,
+                "error": message,
+                "blockingReasons": [message],
+                "originKey": origin_key,
+                "asyncWorker": True,
+            })
             return None
 
-        # 调用安全门前冻结本次确认快照（已在 snapshot 中隔离）；若确认被本次尝试消费
-        # （进入测量、通过门恢复或另建新任务），尝试结束后显式复位全部确认供下一次尝试重勾；
-        # 若仅在矩阵阶段被拒（未进入尝试），保留当前勾选供操作者核对补勾，显示与传入值一致。
-        outcome = self._vm.continue_measurement(
+        prepared = self._vm.prepare_continue_execution(
             confirmations=snapshot,
             config_action=config_action,
             stage_task_id=target_sid,
         )
+        if prepared is None:
+            message = self._vm.last_error or self._vm.status_message or "安全门拒绝继续测量"
+            self._emit_prepare_refusal(
+                message, target_sid, origin_key, invalidate=False
+            )
+            return None
+        result = dict(prepared)
+        result["origin_key"] = origin_key
+        result["target_sid"] = target_sid
+        result["snapshot"] = snapshot
+        return result
+
+    def prepareContinueFromMeasurementPage(
+        self,
+        target_stage_task_id: str,
+        confirmations: dict | None = None,
+        config_action: str | None = None,
+        origin_key: str = "",
+        scope_token: str = "",
+    ) -> dict[str, Any] | None:
+        """原页异步续测入口的准备阶段：只校验/构造请求，不进入安全门或仪器。"""
+        return self._prepare_continue_request(
+            confirmations or {},
+            config_action=config_action,
+            origin_key=origin_key or "measurement_page",
+            expected_stage_task_id=target_stage_task_id or None,
+            scope_token=scope_token or "",
+        )
+
+    def applyContinueWorkerPayload(
+        self, prepared: Mapping[str, Any], payload: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """应用异步续测 worker 完成载荷，保持确认消费/VM 状态与同步入口一致语义。"""
+        target_sid = str(prepared.get("target_sid") or "")
+        origin_key = str(prepared.get("origin_key") or "")
+        outcome = payload.get("outcome")
+        kind = str(payload.get("kind") or "")
+        error_text = str(payload.get("error") or payload.get("reason") or "")
+        sid = str(payload.get("stageTaskId") or outcome and getattr(outcome, "stage_task_id", "") or target_sid)
+        if outcome is not None:
+            self._vm.apply_continue_outcome(outcome, stage_task_id=sid)
+            consumed = bool(
+                getattr(outcome, "measurement_started", False)
+                or getattr(outcome, "new_stage_task_id", None)
+                or getattr(getattr(outcome, "report", None), "passed", False)
+            )
+            out_map = self._outcome_map(outcome, target_sid=target_sid, origin_key=origin_key)
+        else:
+            if kind in ("failed", "stopped"):
+                self._vm.record_continue_failure(
+                    error_text or ("续测失败" if kind == "failed" else "用户停止"),
+                    stage_task_id=sid,
+                    prefix="续测已中断（已保留存档）",
+                )
+            else:
+                req = prepared.get("request")
+                self._vm.record_continue_failure(
+                    error_text or "续测安全门拒绝继续测量",
+                    stage_task_id=sid,
+                    prefix="安全门拒绝继续测量（已保留存档，未开测）",
+                    reason_code=str(payload.get("reasonCode") or ""),
+                    blocking_reasons=tuple(payload.get("blockingReasons") or ()),
+                )
+            message = self._vm.last_error or error_text or "安全门拒绝继续测量"
+            consumed = False
+            out_map = {
+                "handled": False,
+                "passed": False,
+                "action": "blocked",
+                "stageTaskId": sid or target_sid,
+                "newStageTaskId": "",
+                "safetyCheckId": "",
+                "measurementStarted": False,
+                "error": message,
+                "blockingReasons": [message],
+                "originKey": origin_key,
+            }
+        out_map = dict(out_map)
+        out_map["asyncWorker"] = True
+        out_map["kind"] = kind
+        out_map["measurementCompleted"] = bool(
+            getattr(outcome, "measurement_completed", False)
+        ) if outcome is not None else False
+        if consumed:
+            self._invalidate_confirmations()
+            self.confirmationsReset.emit()
+        self.changed.emit()
+        self.continueFinished.emit(out_map)
+        return out_map
+
+    def _run_continue(
+        self,
+        confirmations: dict,
+        *,
+        config_action: str | None,
+        origin_key: str,
+        expected_stage_task_id: str | None = None,
+        scope_token: str | None = None,
+    ) -> Any:
+        prepared = self._prepare_continue_request(
+            confirmations,
+            config_action=config_action,
+            origin_key=origin_key,
+            expected_stage_task_id=expected_stage_task_id,
+            scope_token=scope_token,
+        )
+        if prepared is None:
+            return None
+        target_sid = str(prepared.get("target_sid") or "")
+        outcome = self._vm.execute_prepared_continue(prepared)
         consumed = bool(
             outcome is not None
             and (

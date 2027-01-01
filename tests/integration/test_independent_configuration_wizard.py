@@ -197,6 +197,9 @@ class IndependentWizardTests(unittest.TestCase):
             self.engine = None
             self.wizard = None
             del window
+            import gc
+
+            gc.collect()
             destruction.assert_released()
 
     def visible_control(self, name):
@@ -245,6 +248,18 @@ class IndependentWizardTests(unittest.TestCase):
             sleep(min(0.01, remaining))
             self.app.processEvents()
         return True
+
+    def wait_for_resume_worker(self, controller, *, timeout_ms=60000):
+        """等待原页异步续测 worker 线程退出、终态事件全部投递完成。"""
+        completed = self._wait_for_background(
+            lambda: controller.current_worker is None and not controller.is_busy,
+            timeout_ms=timeout_ms,
+        )
+        self.app.processEvents()
+        self.assertTrue(
+            completed,
+            f"续测 worker 未在有界时间内结束（busy={controller.is_busy}，status={controller.state.status}）",
+        )
 
     def wait_for_history(self, view, *, timeout_ms=15000):
         """等待真实历史线程及其后续报告定位任务结束。"""
@@ -1650,7 +1665,50 @@ class IndependentWizardTests(unittest.TestCase):
             self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
             session = workspace.cable_loss_page
             self.assertTrue(session.result["frequencies"])
-            self.assertEqual(session.result["metrics"][-1]["value"], "—")
+            self.assertTrue(session.resumeLoaded)
+            self.assertEqual(session.controls.startText, "继续测量")
+            metrics = session.result["metrics"]
+            self.assertEqual(metrics[0]["value"], "2.392 dB")
+            self.assertEqual(metrics[1]["value"], "—")
+            self.assertEqual(metrics[3]["value"], "—")
+            detail = session.resumeDetail
+            self.assertEqual(detail["stage"], "cable_loss")
+            self.assertEqual(detail["committedValidPoints"], 11)
+            self.assertEqual(detail["plannedPointsTotal"], 22)
+            self.assertEqual(detail["series"]["path2_x"], [])
+            self.assertEqual(detail["series"]["path2_y"], [])
+            self.assertEqual(len(detail["series"]["path1_x"]), 11)
+            self.assertTrue(session.result["rows"])
+            self.assertEqual(len(session.result["rows"]), 11)
+            self.assertTrue(
+                all(row[0] == "路径 1（path1）" for row in session.result["rows"])
+            )
+            # 不选档：原页勾选当前作用域确认后点击唯一主按钮继续，完成路径 2。
+            resume = session.resume_session_obj
+            scope_token = resume.confirmationScopeToken
+            for field in list(resume.confirmationMap):
+                self.assertTrue(
+                    resume.setScopedConfirmation(scope_token, field, True)
+                )
+            self.click("startCableLoss")
+            self.app.processEvents()
+            self.wait_for_resume_worker(controller)
+            outcome = session.resume_session_obj.view_model._last_safety_outcome
+            self.assertIsNotNone(outcome)
+            self.assertTrue(outcome.report.passed)
+            self.assertTrue(outcome.measurement_started)
+            self.assertTrue(outcome.measurement_completed)
+            result = outcome.measurement_result
+            self.assertIs(result.status, MeasurementStatus.COMPLETED)
+            self.assertEqual(len(result.points), 11)
+            for point in result.points:
+                losses = point.cable_losses.to_mapping()
+                self.assertTrue({"cable1", "cable2", "cable3", "cable4"} <= set(losses))
+            archive_path = Path(result.result_reference["archive_path"])
+            self.assertTrue(archive_path.is_file())
+            self.assertEqual(
+                len(list(archive_path.parent.glob("cable_loss_*.json"))), 1
+            )
             # 运行控制台组件已删除：执行会话的运行标识与就绪状态直接查共享会话，
             # 不再经由页面发布的控制台快照。
             session_state = self.wizard.coordinator.measurement_session
@@ -1660,6 +1718,579 @@ class IndependentWizardTests(unittest.TestCase):
             self.click("configurationFinalize")
             self.assertEqual(session_state.current_run_id(), run_id)
             self.assertTrue(session_state.measurement_session_ready())
+
+    def _mock_cable_loss_baseline(self):
+        """在不中断的同输入 Mock 运行上记录完整读序列、已提交点集与正式结果。"""
+        from app.gui_runtime import create_cable_loss_measurement, open_resume_store
+        from app.qt_composition import build_runtime_factories
+        from application.configuration_authoring import (
+            ConfigurationAuthoringService,
+            ConfigurationEditingDocument,
+        )
+        from application.dto.measurement_results import MeasurementType
+        from application.inputs.mock_scenario import load_mock_scenario
+        from application.mock_configuration_matcher import MockConfigurationMatcher
+        from infrastructure.filesystem.paths import DEFAULT_MOCK_DATA_PATHS
+        from presentation.qt.simulated_run import SimulatedRunContext
+
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        paths = PathService(Path(temporary.name) / "baseline")
+        raw = json.loads(
+            (Path(__file__).resolve().parents[2] / "config.mock.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        candidate = ConfigurationAuthoringService().author_document(
+            ConfigurationEditingDocument.from_mapping(raw)
+        )
+        scenarios = tuple(
+            load_mock_scenario(
+                DEFAULT_MOCK_DATA_PATHS.require_scenario_path_for(kind.value),
+                expected_measurement_type=kind,
+            )
+            for kind in (MeasurementType.CABLE_LOSS,)
+        )
+        match = MockConfigurationMatcher(scenarios).match("Mock", candidate)
+        factories = build_runtime_factories(paths, simulation_time_scale=10_000.0)
+        assembly = factories.simulation_preparation.prepare(
+            candidate, match, mock_paths=DEFAULT_MOCK_DATA_PATHS, paths=paths
+        )
+        context = SimulatedRunContext.from_assembly(
+            assembly, port_factory=factories.simulation_port
+        )
+        context.port.activate(MeasurementType.CABLE_LOSS)
+        reads = []
+        original_read = context.port.measure_power_with_average
+
+        def logged_read():
+            index = int(context.port.cable_index)
+            frequency = getattr(context.port, "_frequency_ghz", None)
+            value = original_read()
+            reads.append(
+                (
+                    index,
+                    float(frequency) if frequency is not None else None,
+                    float(value),
+                )
+            )
+            return value
+
+        context.port.measure_power_with_average = logged_read
+        use_case = create_cable_loss_measurement(
+            prepared_run=assembly.prepared_run,
+            enable_resume_archive=True,
+            paths=assembly.paths,
+            measurement_port=context.port,
+            sleep_fn=lambda _seconds: None,
+        )
+        use_case.measure_all_frequencies()
+        result = use_case.continue_to_step2(confirmed_path="path2")
+        run_id = assembly.prepared_run.run_id
+        sid = f"{run_id}:cable_loss"
+        store = open_resume_store(
+            assembly.run_repository, run_id, read_only=True, create_schema=False
+        )
+        return {
+            "reads": reads,
+            "points": self._cable_point_set(store, sid),
+            "result": result,
+            "losses": result.cable_losses(),
+        }
+
+    @staticmethod
+    def _cable_point_set(store, sid):
+        detail = store.load_task(sid)
+        rows = []
+        for item in detail.points:
+            if item.point.kind != "target" or not item.is_counted_valid_point:
+                continue
+            rows.append(
+                (
+                    item.point.path,
+                    round(float(item.point.frequency_ghz), 6),
+                    round(float(item.values["loss_db"]), 6),
+                    round(float(item.values["raw_dbm"]), 6),
+                )
+            )
+        return tuple(sorted(rows))
+
+    @staticmethod
+    def _archive_fingerprint(store, sid):
+        summary = store.read_summary(sid)
+        progress = store.read_progress(sid)
+        detail = store.load_task(sid)
+        return (
+            summary.delivery_status,
+            summary.resume_state,
+            progress,
+            tuple(
+                (item.attempt_id, item.outcome, item.ended_at, item.interruption.kind if item.interruption else None)
+                for item in detail.attempts
+            ),
+            tuple(
+                (item.attempt_id, item.start_position.path, item.start_position.frequency_ghz)
+                for item in detail.recoveries
+            ),
+            tuple(
+                (
+                    item.point.path,
+                    round(float(item.point.frequency_ghz), 6),
+                    item.is_counted_valid_point,
+                )
+                for item in detail.points
+            ),
+            tuple(store.read_publish_intents(sid)),
+        )
+
+    def test_mock_page_stop_read_failure_repeated_interruption_and_baseline_parity(self):
+        from app.gui_runtime import open_resume_store
+        from application.errors import PowerCommunicationError, ProtocolError
+        from instrument.simulation_port import SimulationRunPort
+
+        baseline = self._mock_cable_loss_baseline()
+        expected_reads = baseline["reads"]
+        self.assertEqual([item[0] for item in expected_reads], list(range(22)))
+
+        blocked = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        sleep_calls = {"n": 0}
+
+        def gated_sleep(_seconds):
+            sleep_calls["n"] += 1
+            if sleep_calls["n"] == 3:
+                blocked.set()
+                self.assertTrue(release.wait(15), "测试未释放第 3 个点等待阻塞")
+
+        with patch(
+            "presentation.qt.measurement_worker_factories.simulation_sleep_fn",
+            return_value=gated_sleep,
+        ):
+            controller = self.enter_mock_measurement(motion=False)
+            workspace = self.wizard.workspace
+            coordinator = self.wizard.coordinator
+            run = coordinator.prepared_run
+            run_id = run.run_id
+            sid = f"{run_id}:cable_loss"
+            services = coordinator.resume_services
+            port = coordinator.simulated_run.port
+            session = workspace.cable_loss_page
+            self.assertTrue(
+                Path(run.run_directory).is_relative_to(
+                    coordinator.paths.simulation_resume_runs_root
+                ),
+                run.run_directory,
+            )
+
+            # 第 1 段：执行中阻塞在第 3 个读数前的等待，实际点击停止按钮并快速补点两次。
+            phase1_reads = []
+            original_read = port.measure_power_with_average
+
+            def gated_read():
+                index = int(port.cable_index)
+                frequency = getattr(port, "_frequency_ghz", None)
+                value = original_read()
+                phase1_reads.append(
+                    (index, float(frequency) if frequency is not None else None, float(value))
+                )
+                return value
+
+            port.measure_power_with_average = gated_read
+            self.click("startCableLoss")
+            self.wait_for_wiring("路径 1")
+            self.click("acceptWiring")
+            self.assertTrue(blocked.wait(5), "线损 worker 未执行到第 3 个点")
+            self.assertTrue(controller.is_busy)
+            worker = controller.current_worker
+            self.assertIsNotNone(worker)
+            # 快速连续点击停止，并在收尾中尝试点击开始：不得产生第二个 worker/请求。
+            click_quick_control(self.window, "stopCableLoss")
+            click_quick_control(self.window, "stopCableLoss")
+            self.app.processEvents()
+            click_quick_control(self.window, "startCableLoss")
+            self.app.processEvents()
+            self.assertIs(controller.current_worker, worker)
+            self.assertEqual(len(phase1_reads), 2)
+            release.set()
+            self.assertTrue(
+                self._wait_for_background(lambda: not controller.is_busy, timeout_ms=15000)
+            )
+            self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
+            self.assertIsNone(controller.current_worker)
+            self.assertTrue(session.resumeLoaded)
+            self.assertEqual(session.controls.startText, "继续测量")
+            self.assertEqual(phase1_reads, expected_reads[:2])
+            store = open_resume_store(
+                run.run_repository, run_id, read_only=True, create_schema=False
+            )
+            progress = store.read_progress(sid)
+            self.assertEqual(progress.committed_valid_points, 2)
+            self.assertEqual(session.resumeDetail["committedValidPoints"], 2)
+            self.assertEqual(session.resumeDetail["currentFrequencyGhz"], expected_reads[2][1])
+            self.assertEqual(self._archive_fingerprint(store, sid)[3][0][1].value, "stopped")
+            settlement = coordinator.last_terminal_settlement()
+            self.assertIsNotNone(settlement)
+            self.assertEqual(settlement.gaps(), ())
+            self.assertTrue(settlement.thread_exited)
+            self.assertTrue(settlement.port_released)
+            self.assertIsNone(coordinator.instrument_ctrl)
+            self.assertFalse(
+                list(self.wizard.coordinator.paths.simulation_resume_paths.cable_loss_results_dir.glob("*.json"))
+            )
+
+            frozen_before_failed_reconnect = self._archive_fingerprint(store, sid)
+            resumed_reads = []
+            attempted_reads = []
+            failure_index = 5
+            original_class_read = SimulationRunPort.measure_power_with_average
+            fail_reads = {"enabled": False}
+
+            def scoped_read(port_self):
+                index = int(port_self.cable_index)
+                frequency = getattr(port_self, "_frequency_ghz", None)
+                if fail_reads["enabled"] and index == failure_index:
+                    attempted_reads.append(
+                        (
+                            index,
+                            float(frequency) if frequency is not None else None,
+                        )
+                    )
+                    raise PowerCommunicationError(
+                        "SA1/GPIB", ProtocolError("注入模拟读数故障")
+                    )
+                value = original_class_read(port_self)
+                resumed_reads.append(
+                    (index, float(frequency) if frequency is not None else None, float(value))
+                )
+                return value
+
+            # 模拟重连/端口重建失败：保留原任务与存档，零读数且不得产生新结果。
+            resume = session.resume_session_obj
+            token = resume.confirmationScopeToken
+            for field in list(resume.confirmationMap):
+                self.assertTrue(resume.setScopedConfirmation(token, field, True))
+            with patch.object(SimulationRunPort, "measure_power_with_average", scoped_read):
+                with patch.object(
+                    SimulationRunPort,
+                    "activate",
+                    side_effect=RuntimeError("注入仿真重连失败"),
+                ):
+                    self.click("startCableLoss")
+                    self.app.processEvents()
+                    self.wait_for_resume_worker(controller)
+                self.assertEqual(resumed_reads, [])
+                self.assertEqual(attempted_reads, [])
+                self.assertEqual(
+                    self._archive_fingerprint(store, sid), frozen_before_failed_reconnect
+                )
+                self.assertTrue(session.resumeLoaded)
+                self.assertEqual(session.resumeDetail["committedValidPoints"], 2)
+                self.assertTrue(session.resumeLastError)
+
+                # 第 2 段：恢复后在同一真实页继续，读到第 6 个绝对下标前注入读数故障；
+                # 失败读数不计入进度，页面必须刷新到最新 SQLite 进度 5。
+                fail_reads["enabled"] = True
+                resume = session.resume_session_obj
+                token = resume.confirmationScopeToken
+                for field in list(resume.confirmationMap):
+                    self.assertTrue(resume.setScopedConfirmation(token, field, True))
+                self.click("startCableLoss")
+                self.app.processEvents()
+                self.wait_for_resume_worker(controller)
+            self.assertEqual(
+                [item[0] for item in resumed_reads], [2, 3, 4], "失败点之前已提交读数应来自下标 2、3、4"
+            )
+            self.assertEqual(attempted_reads, [(5, expected_reads[5][1])])
+            progress2 = store.read_progress(sid)
+            self.assertEqual(progress2.committed_valid_points, 5)
+            self.assertEqual(session.resumeDetail["committedValidPoints"], 5)
+            self.assertEqual(session.resumeDetail["currentFrequencyGhz"], expected_reads[5][1])
+            self.assertTrue(session.resumeLoaded)
+            self.assertFalse(
+                list(self.wizard.coordinator.paths.simulation_resume_paths.cable_loss_results_dir.glob("*.json"))
+            )
+
+            # 第 2b 段：续测 worker 运行期间由真实停止按钮再次停止；仍在 worker 内
+            # 提取停止报告与清理事实，原页按末次提交进度刷新且不产生新读数。
+            stop_seen = threading.Event()
+            original_set_frequency = SimulationRunPort.set_frequency
+
+            def stop_point_set_frequency(port_self, frequency):
+                stop_seen.set()
+                return original_set_frequency(port_self, frequency)
+
+            resume = session.resume_session_obj
+            token = resume.confirmationScopeToken
+            for field in list(resume.confirmationMap):
+                self.assertTrue(resume.setScopedConfirmation(token, field, True))
+            with patch.object(SimulationRunPort, "set_frequency", stop_point_set_frequency):
+                self.click("startCableLoss")
+                self.app.processEvents()
+                self.assertTrue(stop_seen.wait(5), "续测 worker 未进入频点配置")
+                click_quick_control(self.window, "stopCableLoss")
+                self.app.processEvents()
+                self.wait_for_resume_worker(controller)
+            self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
+            self.assertEqual([item[0] for item in resumed_reads], [2, 3, 4])
+            self.assertEqual(attempted_reads, [(5, expected_reads[5][1])])
+            progress_stop = store.read_progress(sid)
+            self.assertEqual(progress_stop.committed_valid_points, 5)
+            self.assertEqual(session.resumeDetail["committedValidPoints"], 5)
+            self.assertTrue(session.resumeLoaded)
+            stop_settlement = coordinator.last_terminal_settlement()
+            self.assertIsNotNone(stop_settlement)
+            self.assertEqual(stop_settlement.gaps(), ())
+            self.assertTrue(stop_settlement.thread_exited)
+            self.assertTrue(stop_settlement.port_released)
+            stop_attempt = store.load_task(sid).attempts[-1]
+            self.assertEqual(stop_attempt.outcome.value, "stopped")
+            self.assertIsNotNone(stop_attempt.interruption)
+            self.assertEqual(stop_attempt.interruption.kind.value, "manual_stop")
+
+            # 第 3 段：再次原页继续直至完成，完整读序列与不中断基准逐项一致，只发布一次。
+            fail_reads["enabled"] = False
+            resume = session.resume_session_obj
+            token = resume.confirmationScopeToken
+            for field in list(resume.confirmationMap):
+                self.assertTrue(resume.setScopedConfirmation(token, field, True))
+            with patch.object(SimulationRunPort, "measure_power_with_average", scoped_read):
+                self.click("startCableLoss")
+                self.app.processEvents()
+                self.wait_for_resume_worker(controller)
+            self.assertEqual(resumed_reads, expected_reads[2:])
+            self.assertEqual(phase1_reads + resumed_reads, expected_reads)
+            outcome = resume.view_model._last_safety_outcome
+            self.assertIsNotNone(outcome)
+            self.assertTrue(outcome.report.passed)
+            self.assertTrue(outcome.measurement_started)
+            self.assertTrue(outcome.measurement_completed)
+            final_result = outcome.measurement_result
+            self.assertIs(final_result.status, MeasurementStatus.COMPLETED)
+            self.assertEqual(final_result.points, baseline["result"].points)
+            self.assertEqual(final_result.cable_losses(), baseline["losses"])
+            self.assertEqual(self._cable_point_set(store, sid), baseline["points"])
+            final_summary = store.read_summary(sid)
+            self.assertEqual(final_summary.delivery_status.value, "DELIVERED")
+            self.assertEqual(final_summary.progress.committed_valid_points, 22)
+            final_files = list(
+                self.wizard.coordinator.paths.simulation_resume_paths.cable_loss_results_dir.glob(
+                    "cable_loss_*.json"
+                )
+            )
+            self.assertEqual(len(final_files), 1)
+            self.assertFalse(session.resumeLoaded, "成功交付后必须退出续测加载态")
+            self.assertNotEqual(session.controls.startText, "继续测量")
+            self.assertNotIn(sid, {item.stage_task_id for item in resume.items})
+
+    def test_mock_page_unconfirmed_path2_blocks_reads_until_confirmed_then_publishes_once(self):
+        from app.gui_runtime import open_resume_store
+        from instrument.simulation_port import SimulationRunPort
+
+        with patch(
+            "presentation.qt.measurement_worker_factories.simulation_sleep_fn",
+            return_value=lambda _seconds: None,
+        ):
+            controller = self.enter_mock_measurement(motion=False)
+            workspace = self.wizard.workspace
+            coordinator = self.wizard.coordinator
+            run = coordinator.prepared_run
+            run_id = run.run_id
+            sid = f"{run_id}:cable_loss"
+            session = workspace.cable_loss_page
+
+            self.click("startCableLoss")
+            self.wait_for_wiring("路径 1")
+            self.click("acceptWiring")
+            self.wait_for_wiring("路径 2")
+            self.click("rejectWiring")
+            self.assertTrue(
+                self._wait_for_background(lambda: not controller.is_busy, timeout_ms=15000)
+            )
+            self.assertIs(controller.state.status, MeasurementStatus.CANCELLED)
+            port = coordinator.simulated_run.port
+            self.assertEqual(int(port.cable_index), 11)
+            store = open_resume_store(
+                run.run_repository, run_id, read_only=True, create_schema=False
+            )
+            self.assertEqual(store.read_progress(sid).committed_valid_points, 11)
+            self.assertTrue(session.resumeLoaded)
+            self.assertEqual(session.resumeDetail["committedValidPoints"], 11)
+            results_dir = coordinator.paths.simulation_resume_paths.cable_loss_results_dir
+            self.assertFalse(list(results_dir.glob("cable_loss_*.json")))
+
+            resumed_reads = []
+            original_read = SimulationRunPort.measure_power_with_average
+
+            def counted_read(port_self):
+                resumed_reads.append(int(port_self.cable_index))
+                return original_read(port_self)
+
+            resume = session.resume_session_obj
+            token = resume.confirmationScopeToken
+            self.assertIn("path2_confirmed", list(resume.confirmationMap))
+            for field in list(resume.confirmationMap):
+                if field == "path2_confirmed":
+                    self.assertFalse(resume.confirmationValue(field))
+                    continue
+                self.assertTrue(resume.setScopedConfirmation(token, field, True))
+
+            with patch.object(SimulationRunPort, "measure_power_with_average", counted_read):
+                # 其余确认全部勾选但唯独未确认路径 2：不得产生任何路径 2 读数或推进进度。
+                self.click("startCableLoss")
+                self.app.processEvents()
+                self.wait_for_resume_worker(controller)
+                self.assertEqual(resumed_reads, [], "未确认路径 2 不得读取任何频点")
+                self.assertEqual(int(port.cable_index), 11)
+                self.assertEqual(store.read_progress(sid).committed_valid_points, 11)
+                self.assertEqual(session.resumeDetail["committedValidPoints"], 11)
+                self.assertTrue(session.resumeLoaded)
+                self.assertFalse(
+                    list(results_dir.glob("cable_loss_*.json")),
+                    "未确认路径 2 不得生成正式结果",
+                )
+                # 补齐路径 2 确认后在同一真实页面继续，从下标 11 读完路径 2 并只发布一次。
+                resume = session.resume_session_obj
+                token = resume.confirmationScopeToken
+                for field in list(resume.confirmationMap):
+                    self.assertTrue(resume.setScopedConfirmation(token, field, True))
+                self.click("startCableLoss")
+                self.app.processEvents()
+                self.wait_for_resume_worker(controller)
+
+            self.assertEqual(resumed_reads, list(range(11, 22)))
+            outcome = resume.view_model._last_safety_outcome
+            self.assertIsNotNone(outcome)
+            self.assertTrue(outcome.report.passed)
+            self.assertTrue(outcome.measurement_started)
+            self.assertTrue(outcome.measurement_completed)
+            result = outcome.measurement_result
+            self.assertIs(result.status, MeasurementStatus.COMPLETED)
+            self.assertEqual(len(result.points), 11)
+            self.assertEqual(store.read_summary(sid).delivery_status.value, "DELIVERED")
+            self.assertEqual(store.read_progress(sid).committed_valid_points, 22)
+            self.assertEqual(len(list(results_dir.glob("cable_loss_*.json"))), 1)
+            self.assertFalse(session.resumeLoaded, "成功交付后必须退出续测加载态")
+            self.assertNotEqual(session.controls.startText, "继续测量")
+            self.assertNotIn(sid, {item.stage_task_id for item in resume.items})
+
+    def test_mock_page_resume_cleanup_failure_blocks_until_explicit_cleanup_confirmed(self):
+        from app.gui_runtime import open_resume_store
+        from application.errors import PowerCommunicationError, ProtocolError
+        from instrument.simulation_port import SimulationRunPort
+        from presentation.qt.run_flow_state import RunFlowState
+
+        with patch(
+            "presentation.qt.measurement_worker_factories.simulation_sleep_fn",
+            return_value=lambda _seconds: None,
+        ):
+            controller = self.enter_mock_measurement(motion=False)
+            workspace = self.wizard.workspace
+            coordinator = self.wizard.coordinator
+            run = coordinator.prepared_run
+            run_id = run.run_id
+            sid = f"{run_id}:cable_loss"
+            session = workspace.cable_loss_page
+
+            self.click("startCableLoss")
+            self.wait_for_wiring("路径 1")
+            self.click("acceptWiring")
+            self.wait_for_wiring("路径 2")
+            self.click("rejectWiring")
+            self.assertTrue(
+                self._wait_for_background(lambda: not controller.is_busy, timeout_ms=15000)
+            )
+            self.assertTrue(session.resumeLoaded)
+            store = open_resume_store(
+                run.run_repository, run_id, read_only=True, create_schema=False
+            )
+            self.assertEqual(store.read_progress(sid).committed_valid_points, 11)
+
+            attempted_reads = []
+            resumed_ports = []
+            original_read = SimulationRunPort.measure_power_with_average
+            original_close = SimulationRunPort.close_all
+            fail_close = {"enabled": False}
+
+            def fault_read(port_self):
+                index = int(port_self.cable_index)
+                if index == 11:
+                    attempted_reads.append(index)
+                    raise PowerCommunicationError(
+                        "SA1/GPIB", ProtocolError("注入续测读数故障")
+                    )
+                return original_read(port_self)
+
+            def failing_close(port_self, *, close_rf=False, timeout_s=30.0):
+                if fail_close["enabled"]:
+                    if not any(item is port_self for item in resumed_ports):
+                        resumed_ports.append(port_self)
+                    return [RuntimeError("注入端口关闭失败")]
+                return original_close(port_self, close_rf=close_rf, timeout_s=timeout_s)
+
+            resume = session.resume_session_obj
+            token = resume.confirmationScopeToken
+            self.assertIn("path2_confirmed", list(resume.confirmationMap))
+            for field in list(resume.confirmationMap):
+                self.assertTrue(resume.setScopedConfirmation(token, field, True))
+
+            fail_close["enabled"] = True
+            with patch.object(SimulationRunPort, "measure_power_with_average", fault_read), \
+                 patch.object(SimulationRunPort, "close_all", failing_close):
+                self.click("startCableLoss")
+                self.app.processEvents()
+                self.wait_for_resume_worker(controller)
+
+            self.assertEqual(attempted_reads, [11], "失败读数不得计为有效读数")
+            self.assertEqual(store.read_progress(sid).committed_valid_points, 11)
+            settlement = coordinator.last_terminal_settlement()
+            self.assertIsNotNone(settlement)
+            self.assertTrue(session.terminalBlocked, "清理失败必须锁住原页")
+            self.assertIn("清理", session.terminalBlockMessage)
+            self.assertIn("端口", session.terminalBlockMessage)
+            self.assertTrue(session.resumeLoaded)
+            self.assertIs(
+                coordinator.state,
+                RunFlowState.MANUAL_CLEANUP_REQUIRED,
+                {
+                    "gaps": settlement.gaps(),
+                    "unreleased": coordinator.has_unreleased_ports(),
+                    "message": session.terminalBlockMessage,
+                    "fact": settlement.fact,
+                },
+            )
+            self.assertTrue(coordinator.has_unreleased_ports(), settlement.gaps())
+            self.assertFalse(settlement.port_released)
+            self.assertTrue(
+                any("清理" in gap or "端口" in gap for gap in settlement.gaps()),
+                settlement.gaps(),
+            )
+            self.assertEqual(len(resumed_ports), 1)
+            self.assertFalse(getattr(resumed_ports[0], "closed", False))
+
+            # 阻断期间再次点击主按钮不得重连端口或产生任何读数。
+            resumed_reads = []
+            with patch.object(
+                SimulationRunPort,
+                "activate",
+                side_effect=AssertionError("终态阻断期间不得重连端口"),
+            ):
+                self.click("startCableLoss")
+                self.app.processEvents()
+            self.assertEqual(resumed_reads, [])
+            self.assertEqual(attempted_reads, [11])
+            self.assertTrue(session.terminalBlocked)
+            self.assertEqual(store.read_progress(sid).committed_valid_points, 11)
+
+            # 仅当显式重试清理真正关闭端口后才解除阻断并恢复原任务可继续。
+            fail_close["enabled"] = False
+            self.assertTrue(session.retry_terminal_cleanup())
+            self.assertFalse(session.terminalBlocked)
+            self.assertFalse(coordinator.has_unreleased_ports())
+            self.assertIsNot(coordinator.state, RunFlowState.MANUAL_CLEANUP_REQUIRED)
+            self.assertTrue(getattr(resumed_ports[0], "closed", False))
+            self.assertTrue(session.resumeLoaded)
+            self.assertEqual(store.read_progress(sid).committed_valid_points, 11)
 
     def enter_mock_measurement(self, *, bundled_data=True, motion=False):
         self.wizard.motionEnabled = motion
@@ -3432,6 +4063,9 @@ class RootConfigurationRebuildTests(unittest.TestCase):
             self.engine = None
             self.wizard = None
             del window
+            import gc
+
+            gc.collect()
             destruction.assert_released()
 
     def _visible_control(self, name):
@@ -3727,6 +4361,9 @@ class _MigrationWizardHarness(unittest.TestCase):
             self.engine = None
             self.wizard = None
             del window
+            import gc
+
+            gc.collect()
             destruction.assert_released()
 
     def visible_control(self, name):

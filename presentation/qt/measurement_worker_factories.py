@@ -10,7 +10,28 @@ from application.measurements.timing import simulation_sleep_fn
 
 from .measurement_controller_contract import MeasurementCommand, WorkerFactories
 from .measurement_state import MeasurementKind
-from .workers import AmplifierWorker, CableLossWorker, DriverMappingWorker
+from .workers import (
+    AmplifierWorker,
+    CableLossWorker,
+    DriverMappingWorker,
+    ResumeCableLossWorker,
+)
+
+
+def build_resume_cable_loss_worker(
+    *,
+    gate: Any,
+    request: Any,
+    stage_task_id: str | None = None,
+    mode: str | None = None,
+) -> ResumeCableLossWorker:
+    """构造原页异步续测 worker；只转发注入的安全门与请求。"""
+    return ResumeCableLossWorker(
+        gate=gate,
+        request=request,
+        stage_task_id=stage_task_id,
+        mode=mode,
+    )
 
 
 def build_measurement_worker_factories(
@@ -51,6 +72,7 @@ def build_measurement_worker_factories(
                 prepared_run=command.prepared_run,
                 measurement_port=measurement_port,
                 measurement_factory=factories["create_cable_loss_measurement"],
+                measurement_mode="formal",
             )
         return _simulated_worker(
             context,
@@ -62,6 +84,7 @@ def build_measurement_worker_factories(
                 measurement_factory=_measurement_factory(
                     "create_cable_loss_measurement", context, factories
                 ),
+                measurement_mode="mock",
             ),
         )
 
@@ -148,4 +171,4 @@ def _measurement_factory(
     return partial(factories[name], paths=context.paths)
 
 
-__all__ = ["build_measurement_worker_factories"]
+__all__ = ["build_measurement_worker_factories", "build_resume_cable_loss_worker"]

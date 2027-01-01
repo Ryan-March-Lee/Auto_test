@@ -8,7 +8,11 @@ from application.lifecycle import MeasurementRuntimeCoordinator, StopIntent
 from application.lifecycle.measurement_runtime import (
     InterruptionCause,
     MeasurementInterruptionCoordinator,
+    MeasurementLaunchIdentity,
     MeasurementStopReport,
+    MeasurementTerminalFact,
+    MeasurementTerminalSettlement,
+    build_measurement_terminal_fact,
     classify_interruption,
     is_communication_failure,
     is_storage_failure,
@@ -408,6 +412,115 @@ class MeasurementStopReportAndCoordinatorTests(unittest.TestCase):
         invalid_lease = SimpleNamespace(held=False, _lease_token=None)
         with self.assertRaises(ResumeOwnershipError):
             coordinator.reconcile_unclosed_attempts(lease=invalid_lease)
+
+
+class MeasurementTerminalFactTests(unittest.TestCase):
+    def _report_and_cleanup(self):
+        cleanup = SimpleNamespace(
+            rf_output="performed",
+            power_supplies="skipped",
+            resources="performed",
+            succeeded=True,
+        )
+        report = SimpleNamespace(
+            run_id=RUN_ID,
+            stage="cable_loss",
+            stage_task_id=SID,
+            attempt_id=3,
+            time_known=True,
+            ended_at=STAMP,
+            interruption_kind=InterruptionKind.MANUAL_STOP,
+            close_notes=(),
+            cleanup_record=cleanup,
+        )
+        return report, cleanup
+
+    def test_complete_fact_has_no_gaps_and_matches_identity(self):
+        report, cleanup = self._report_and_cleanup()
+        fact = build_measurement_terminal_fact(
+            mode="mock",
+            prepared_run=SimpleNamespace(run_id=RUN_ID),
+            stage="cable_loss",
+            service=SimpleNamespace(
+                last_stop_report=report,
+                last_cleanup_record=cleanup,
+                stage_task_id=SID,
+            ),
+            outcome="stopped",
+            reason="用户停止",
+        )
+        self.assertEqual(fact.gaps(), ())
+        self.assertTrue(fact.identity_matches(mode="mock", run_id=RUN_ID, stage="cable_loss"))
+        self.assertFalse(fact.identity_matches(mode="formal", run_id=RUN_ID, stage="cable_loss"))
+        self.assertFalse(fact.identity_matches(mode="mock", run_id="other", stage="cable_loss"))
+        self.assertFalse(
+            fact.identity_matches(
+                mode="mock", run_id=RUN_ID, stage="cable_loss",
+                stage_task_id="other:cable_loss",
+            )
+        )
+        self.assertFalse(
+            fact.identity_matches(
+                mode="mock", run_id=RUN_ID, stage="cable_loss",
+                stage_task_id=SID, attempt_id=4,
+            )
+        )
+        launch = MeasurementLaunchIdentity(
+            mode="mock", run_id=RUN_ID, stage="cable_loss",
+            stage_task_id=SID, attempt_id=3,
+        )
+        self.assertTrue(launch.identity_matches(fact))
+        self.assertFalse(
+            MeasurementLaunchIdentity(
+                mode="mock", run_id=RUN_ID, stage="cable_loss",
+                stage_task_id=SID, attempt_id=4,
+            ).identity_matches(fact)
+        )
+        settlement = MeasurementTerminalSettlement(
+            stage="cable_loss", fact=fact, thread_exited=True,
+            port_released=True, launch=launch,
+        )
+        self.assertEqual(settlement.gaps(), ())
+
+    def test_missing_or_failed_terminal_facts_are_reported_as_gaps(self):
+        report, cleanup = self._report_and_cleanup()
+        report.time_known = False
+        report.ended_at = None
+        cleanup.rf_output = "failed"
+        cleanup.succeeded = False
+        fact = build_measurement_terminal_fact(
+            mode=None,
+            prepared_run=SimpleNamespace(run_id=RUN_ID),
+            stage="cable_loss",
+            service=SimpleNamespace(
+                last_stop_report=report,
+                last_cleanup_record=cleanup,
+                stage_task_id=SID,
+            ),
+            outcome="failed",
+            reason="boom",
+        )
+        gaps = fact.gaps()
+        self.assertIn("启动模式", gaps)
+        self.assertIn("尝试结束未确认", gaps)
+        self.assertIn("输出关闭未确认", gaps)
+        self.assertIn("所需清理未确认成功", gaps)
+        launch = MeasurementLaunchIdentity(mode="mock", run_id=RUN_ID, stage="cable_loss")
+        settlement = MeasurementTerminalSettlement(
+            stage="cable_loss", fact=fact, thread_exited=False,
+            port_released=False, launch=launch,
+        )
+        self.assertIn("线程退出未确认", settlement.gaps())
+        self.assertIn("端口释放未确认", settlement.gaps())
+        no_fact = MeasurementTerminalSettlement(
+            stage="cable_loss", fact=None, thread_exited=True,
+            port_released=True, launch=launch,
+        )
+        self.assertIn("停止/报错报告与清理事实", no_fact.gaps())
+        no_launch = MeasurementTerminalSettlement(
+            stage="cable_loss", fact=None, thread_exited=True, port_released=True
+        )
+        self.assertIn("启动身份快照", no_launch.gaps())
 
 
 if __name__ == "__main__":

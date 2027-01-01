@@ -20,12 +20,15 @@ application 用例（运行创建/加载、仪器端口生命周期），不读�
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import (
     Any,
     Callable,
     Mapping,
 )
+
+from application.lifecycle.measurement_runtime import MeasurementTerminalSettlement
 
 from application.configuration_authoring import (
     ConfigurationAuthoringService,
@@ -112,6 +115,7 @@ class ApplicationCoordinator:
                 simulated_context_provider=self.current_simulated_run
             ),
             self.measurement_config_path,
+            resume_worker_factory=getattr(factories, "resume_workers", None),
         )
         # 阶段在 worker 创建前失败时没有线程结束事件；端口所有者必须自己收尾。
         self.controller.signals.stage_start_failed.connect(
@@ -126,6 +130,12 @@ class ApplicationCoordinator:
         thread_finished_signal = getattr(self.controller.signals, "thread_finished", None)
         if thread_finished_signal is not None:
             thread_finished_signal.connect(self._on_measurement_worker_thread_finished)
+        terminal_settled_signal = getattr(self.controller.signals, "terminal_settled", None)
+        if terminal_settled_signal is not None:
+            terminal_settled_signal.connect(self._on_measurement_terminal_settled)
+        self._terminal_settlement_observers: list[Callable[[Any], None]] = []
+        self._last_terminal_settlement: MeasurementTerminalSettlement | None = None
+        self._terminal_settling = False
         self.realtime_buffer = RealtimeMeasurementBuffer()
         self._log = log
         self._warn = warn
@@ -237,6 +247,18 @@ class ApplicationCoordinator:
     def _notify_finalization_settled(self) -> None:
         for observer in tuple(self._finalization_settled_observers):
             self._run_cleanup_safely(observer, "刷新最终化页面状态失败")
+
+    # ---- 测量终态结算观察 ----
+
+    def add_terminal_settlement_observer(self, observer: Callable[[Any], None]) -> None:
+        """登记测量尝试终态结算（身份事实+线程退出+端口释放结论）观察者。"""
+        if not callable(observer):
+            raise TypeError("测量终态结算观察者必须是可调用对象")
+        self._terminal_settlement_observers.append(observer)
+
+    def last_terminal_settlement(self) -> MeasurementTerminalSettlement | None:
+        """最近一次已汇合的测量尝试终态结算包（只读，供页面延迟挂载时取用）。"""
+        return self._last_terminal_settlement
 
     # ---- 配置迁移状态观察 ----
 
@@ -465,6 +487,10 @@ class ApplicationCoordinator:
         测量期间替换端口会让正在运行的用例失去设备，因此所有会保存配置、
         释放旧端口或重新打开仪器的入口都必须在动作前拒绝。
         """
+        if self._terminal_settling:
+            # 终态结算发生在 thread_finished 但 worker 引用尚未解除的窗口；
+            # 线程已退出，端口可以在同一身份上结算释放。
+            return False
         state = getattr(self.controller, "state", None)
         return (
             getattr(self.controller, "is_busy", False) is True
@@ -818,6 +844,44 @@ class ApplicationCoordinator:
     def _on_measurement_worker_thread_finished(self) -> None:
         if self._instrument_session.adopt_worker_unreleased_port():
             self._require_manual_cleanup("测量线程结束但仪器端口仍未确认关闭")
+
+    def _on_measurement_terminal_settled(self, settlement: Any) -> None:
+        """在同一身份上汇合线程退出事实与端口释放结论，再交给页面刷新原任务。"""
+        if not isinstance(settlement, MeasurementTerminalSettlement):
+            return
+        adopted = self._instrument_session.adopt_worker_unreleased_port()
+        if adopted:
+            self._require_manual_cleanup("测量线程结束但仪器端口仍未确认关闭")
+            port_released = False
+        elif self.has_unreleased_ports():
+            # 同一端口可能已在业务失败/停止信号到达时被收管；仍必须保持人工清理阻断，
+            # 绝不能在结算窗口把它降级成可重连状态。
+            port_released = False
+        elif not settlement.thread_exited:
+            # 线程退出事实未确认时不能借结算窗口绕过运行中测量保护去释放端口，
+            # 更不能把调用方传入的 thread_exited=False 改写为 True。
+            port_released = False
+        else:
+            self._terminal_settling = True
+            try:
+                released = bool(self.release_port_after_measurement())
+            finally:
+                self._terminal_settling = False
+            port_released = bool(
+                released
+                and not self.has_unreleased_ports()
+                and self._state is not RunFlowState.MANUAL_CLEANUP_REQUIRED
+            )
+        final = replace(settlement, port_released=port_released)
+        self._last_terminal_settlement = final
+        gaps = final.gaps()
+        if gaps:
+            self._log("测量终态事实不完整，已阻断原页续测：" + "、".join(gaps))
+        for observer in tuple(self._terminal_settlement_observers):
+            self._run_cleanup_safely(
+                lambda observer=observer: observer(final),
+                "刷新测量终态页面状态失败",
+            )
 
     def _adopt_worker_unreleased_port(self) -> bool:
         """最终化事务兼容入口；资源收管顺序由仪器会话唯一持有。"""

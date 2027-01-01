@@ -154,6 +154,12 @@ class Workspace(QObject):
         self.controller.signals.message.connect(wizard.add_log_message)
         self.controller.signals.rejected.connect(wizard.add_log_message)
         self.controller.signals.thread_finished.connect(self._thread_finished)
+        self._terminal_settlement_handled = False
+        add_terminal_observer = getattr(
+            self.coordinator, "add_terminal_settlement_observer", None
+        )
+        if callable(add_terminal_observer):
+            add_terminal_observer(self._on_terminal_settlement)
         self.controller.signals.result.connect(self._backfill_calibration)
         wizard.motionChanged.connect(self._sync_motion)
         wizard.pageChanged.connect(self._sync_page)
@@ -596,12 +602,31 @@ class Workspace(QObject):
         run_id = self.coordinator.measurement_session.current_run_id()
         mode = self._current_resume_mode()
         mode_key = mode if mode in ("formal", "mock") else ""
-        if (
-            run_id != self._run_state.run_id()
-            or mode_key != self._resume_mode
-            or not self._resume_binding_ok
-        ):
+        page = self.cable_loss_page
+        same_run = (
+            run_id == self._run_state.run_id()
+            and mode_key == self._resume_mode
+        )
+        block_reason = page._terminal_block_reason
+        block_run_id = getattr(page, "_terminal_block_run_id", None)
+        block_mode = getattr(page, "_terminal_block_mode", None)
+        preserved_block = bool(
+            block_reason
+            and (
+                same_run
+                or (
+                    block_run_id is not None
+                    and block_run_id == run_id
+                    and (block_mode is None or not mode_key or block_mode == mode_key)
+                )
+            )
+        )
+        if not same_run or not self._resume_binding_ok:
             self.reset(run_id)
+        if preserved_block:
+            page.show_terminal_settlement_block(
+                block_reason, run_id=block_run_id, mode=block_mode
+            )
         driver_enabled = self.coordinator.measurement_session.amplifier_driver_mode()
         self._rail.set_stage_enabled("driver_mapping", driver_enabled)
         self._badge.set_text(mode_text(driver_enabled, simulation=mode == "mock"))
@@ -695,13 +720,186 @@ class Workspace(QObject):
             self._progress.set_value(value)
 
     def _thread_finished(self):
+        handled = self._terminal_settlement_handled
+        self._terminal_settlement_handled = False
         if not self.closing:
-            self.coordinator.measurement_session.release_port_after_measurement()
+            if not handled:
+                self.coordinator.measurement_session.release_port_after_measurement()
             self._session_changed()
         else:
             self.refresh_controls()
         self._history.actionsChanged.emit()
         self.changed.emit()
+
+    def _clear_terminal_block(self):
+        page = self.cable_loss_page
+        clear = getattr(page, "clear_terminal_block", None)
+        if callable(clear):
+            clear()
+
+    def _show_terminal_block(self, message, launch=None):
+        page = self.cable_loss_page
+        setter = getattr(page, "show_terminal_settlement_block", None)
+        if callable(setter):
+            setter(
+                message,
+                run_id=getattr(launch, "run_id", None),
+                mode=getattr(launch, "mode", None),
+            )
+        self.add_log_message(message)
+
+    @staticmethod
+    def _projection_matches_attempt(projection, attempt_id) -> bool:
+        """按投影模型核对「最新尝试」标识；历史尝试、缺失或矛盾证据一律 fail-closed。"""
+        if isinstance(attempt_id, bool) or not isinstance(attempt_id, int):
+            return False
+        detail = getattr(projection, "detail", None)
+        attempts = getattr(detail, "attempts", ()) or ()
+        attempt_ids: list[int] = []
+        for item in attempts:
+            value = getattr(item, "attempt_id", None)
+            if isinstance(value, bool) or not isinstance(value, int):
+                return False
+            attempt_ids.append(value)
+        summary = getattr(projection, "summary", None)
+        interruption = getattr(summary, "last_interruption", None)
+        interruption_id = None
+        if interruption is not None:
+            interruption_id = getattr(interruption, "attempt_id", None)
+            if interruption_id is not None and (
+                isinstance(interruption_id, bool)
+                or not isinstance(interruption_id, int)
+            ):
+                return False
+        if attempt_ids:
+            latest = max(attempt_ids)
+            if interruption_id is not None and interruption_id > latest:
+                return False
+            return attempt_id == latest
+        if interruption_id is not None:
+            return attempt_id == interruption_id
+        return False
+
+    def _on_terminal_settlement(self, settlement):
+        """只在启动身份匹配且全部终态事实完整时刷新原任务；其余保持启动阻断并提示缺口。
+
+        身份一律与启动时冻结的 mode/run/stage/task/attempt 快照比较，不使用回调时
+        可能已经变化的当前模式；无 terminal 事实（stage/fact 缺失）也按当前线损页
+        fail-closed，显示具体缺口。
+        """
+        self._terminal_settlement_handled = True
+        if self.closing or settlement is None:
+            return
+        fact = getattr(settlement, "fact", None)
+        launch = getattr(settlement, "launch", None)
+        stage = getattr(settlement, "stage", None)
+        if not stage:
+            stage = getattr(launch, "stage", None) or getattr(fact, "stage", None)
+        if not stage:
+            if self._stage != "cable_loss":
+                return
+            stage = "cable_loss"
+        if stage != "cable_loss":
+            return
+        gaps_method = getattr(settlement, "gaps", None)
+        raw_gaps = list(gaps_method()) if callable(gaps_method) else ["终态事实缺失"]
+        if launch is None:
+            raw_gaps.append("启动身份快照")
+        if fact is None:
+            raw_gaps.append("停止/报错报告与清理事实")
+        identity_ok = bool(
+            launch is not None
+            and fact is not None
+            and callable(getattr(launch, "identity_matches", None))
+            and launch.identity_matches(fact)
+        )
+        if fact is not None and launch is not None and not identity_ok:
+            raw_gaps.append("终态身份与启动快照不匹配")
+        bound_mode = self._resume_mode
+        if (
+            launch is not None
+            and bound_mode in ("formal", "mock")
+            and launch.mode != bound_mode
+        ):
+            raw_gaps.append("终态启动模式与页面绑定模式不匹配")
+        gaps = list(dict.fromkeys(str(item) for item in raw_gaps if str(item)))
+        if gaps:
+            message = (
+                "测量已结束但终态事实不完整，已阻断原页继续："
+                + "、".join(gaps)
+                + "；请在确认仪器端口已安全释放并重新连接后，从“加载数据”核对未完成任务；"
+                "当前安全阻断仅在原页点击“重试清理并解除阻断”确认端口确已释放后解除，或重置页面"
+            )
+            self._show_terminal_block(message, launch)
+            return
+        sid = str(getattr(fact, "stage_task_id", "") or "")
+        if getattr(fact, "outcome", "") == "completed":
+            vm = self._resume_session.view_model
+            fresh = vm.build_projection_for(sid)
+            projection_ok = bool(
+                fresh is not None
+                and getattr(fresh, "stage", None) == stage
+                and getattr(fresh, "stage_task_id", None) == sid
+                and getattr(fresh, "run_id", None) == launch.run_id
+            )
+            attempt_ok = bool(
+                projection_ok
+                and self._projection_matches_attempt(fresh, fact.attempt_id)
+            )
+            if not projection_ok or not attempt_ok:
+                detail = (
+                    f"未找到任务 {sid or '（空）'} 的有效断点"
+                    if not projection_ok
+                    else f"任务 {sid} 的最新投影未确认本次尝试 #{fact.attempt_id}"
+                )
+                message = (
+                    f"{detail}，无法完成续测交付刷新（运行 {launch.run_id} / 线损）；"
+                    "已保持原任务身份，请确认仪器端口释放后点击“重试清理并解除阻断”或重置页面"
+                )
+                self._show_terminal_block(message, launch)
+                return
+            page = self.cable_loss_page
+            finish = getattr(page, "finish_resume_delivery", None)
+            self._resume_session.reset_loaded()
+            self._resume_session.refresh()
+            if callable(finish):
+                finish()
+            self._session_changed()
+            return
+        vm = self._resume_session.view_model
+        existing = vm.projection
+        if (
+            existing is not None
+            and getattr(existing, "stage_task_id", None) == sid
+        ):
+            self._resume_session.refreshTaskPreservingStatus(sid)
+            projection = vm.projection
+        else:
+            self._resume_session.loadTask(sid)
+            projection = vm.projection
+        projection_ok = bool(
+            projection is not None
+            and projection.stage == stage
+            and projection.stage_task_id == sid
+            and getattr(projection, "run_id", None) == launch.run_id
+        )
+        attempt_ok = bool(
+            projection_ok
+            and self._projection_matches_attempt(projection, fact.attempt_id)
+        )
+        if not projection_ok or not attempt_ok:
+            detail = (
+                f"未找到任务 {sid or '（空）'} 的有效断点"
+                if not projection_ok
+                else f"任务 {sid} 的最新投影未确认本次尝试 #{fact.attempt_id}"
+            )
+            message = (
+                f"{detail}，无法刷新原任务（运行 {launch.run_id} / 线损）；"
+                "已保持原任务身份，请确认仪器端口释放后点击“重试清理并解除阻断”或从“加载数据”核对未完成任务"
+            )
+            self._show_terminal_block(message, launch)
+            return
+        self._session_changed()
 
     def _session_changed(self):
         self._refresh_start_blocks()

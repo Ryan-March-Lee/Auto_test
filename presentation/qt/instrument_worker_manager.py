@@ -261,6 +261,13 @@ class InstrumentWorkerManager:
         port = vars(worker).get("unreleased_port") if worker is not None else None
         if port is None:
             return False
+        if getattr(worker, "is_resume_worker", False) is True and (
+            getattr(worker, "owns_measurement_port", None) is not True
+        ):
+            # 借入/外部注入会话的端口不归协调器所有：绝不进入未决清理或重试关闭。
+            worker.unreleased_port = None
+            self._log("续测 worker 携带借入会话端口；不纳入协调器重试清理")
+            return False
         self._adopt_unreleased_port(port, run=getattr(worker, "prepared_run", None))
         worker.unreleased_port = None
         self._log("工作线程未能确认关闭仪器端口；已登记为未决清理")

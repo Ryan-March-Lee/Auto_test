@@ -310,11 +310,12 @@ class MeasurementSession:
             if settled is not None:
                 return settled
         released = self._host.release_instrument_port()
-        if not released:
+        if not released or self._host.has_unreleased_ports():
             self._host._set_state(RunFlowState.MANUAL_CLEANUP_REQUIRED)
-        elif self._host.prepared_run is not None:
+            return False
+        if self._host.prepared_run is not None:
             self._host._set_state(RunFlowState.RECONNECT_REQUIRED)
-        return released
+        return True
 
 
 __all__ = ["MeasurementSession", "StageReport"]

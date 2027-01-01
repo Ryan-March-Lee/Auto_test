@@ -771,6 +771,30 @@ class TrackingOwnership:
         return _TrackingSessionCM()
 
 
+def _wait_for_controller_idle(
+    app: Any,
+    controller: Any,
+    *,
+    page: Any = None,
+    timeout_ms: int = 30000,
+) -> None:
+    """等待原页异步续测 worker 线程退出并投递全部终态事件。"""
+    deadline = time.monotonic() + timeout_ms / 1000
+    while (
+        controller.current_worker is not None
+        or controller.is_busy
+        or (page is not None and getattr(page, "_async_resume_prepared", None) is not None)
+    ):
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"续测 worker 未在有界时间内结束（busy={controller.is_busy}，"
+                f"status={controller.state.status}）"
+            )
+        app.processEvents()
+        time.sleep(0.01)
+    app.processEvents()
+
+
 def _temporary_dir(test: unittest.TestCase) -> Path:
     tmp = tempfile.TemporaryDirectory()
     test.addCleanup(tmp.cleanup)
@@ -4694,6 +4718,18 @@ class S51SafetyGateAndQmlContinueTests(unittest.TestCase):
 
         cls.app = QApplication.instance() or QApplication([])
 
+    def _wait_for_idle(self, controller, *, timeout_ms=20000):
+        """等待原页异步续测 worker 线程退出并投递全部终态事件。"""
+        deadline = time.monotonic() + timeout_ms / 1000
+        while controller.current_worker is not None or controller.is_busy:
+            if time.monotonic() >= deadline:
+                self.fail(
+                    f"续测 worker 未在有界时间内结束（busy={controller.is_busy}，status={controller.state.status}）"
+                )
+            self.app.processEvents()
+            time.sleep(0.01)
+        self.app.processEvents()
+
     def _seed_interrupted_cable(
         self, *, freqs=(1.0, 2.0, 3.0), driver_enabled=True, run_token: str = "sgate001"
     ) -> tuple[Path, Any, Path, Any, Any, str]:
@@ -4970,6 +5006,7 @@ class S51SafetyGateAndQmlContinueTests(unittest.TestCase):
              patch.object(ws_vm, "load_task", side_effect=_spy_load_task), \
              patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("QML 点击不得直接触发 connect_instruments")):
             btn_item.click()
+            self._wait_for_idle(coordinator.controller)
             QTest.qWait(120)
 
         ro = open_resume_store(runs_repo, run_id, read_only=True, create_schema=False)
@@ -5014,6 +5051,7 @@ class S51SafetyGateAndQmlContinueTests(unittest.TestCase):
         with patch.object(type(offline_gate), "explicit_continue", _counted_gate), \
              patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("禁止 connect_instruments")):
             btn_item.click()
+            self._wait_for_idle(coordinator.controller)
             QTest.qWait(100)
         self.assertEqual(len(gate_calls), 1)
         self.assertTrue(gate_calls[0].wiring_confirmed)
@@ -5045,6 +5083,7 @@ class S51SafetyGateAndQmlContinueTests(unittest.TestCase):
              patch.object(StageFormalPublishService, "publish_and_archive", _spy_paa), \
              patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("续测必须经 instrument_port_factory，不得直接 connect_instruments")):
             btn_item.click()
+            self._wait_for_idle(coordinator.controller)
             QTest.qWait(200)
         outcome = ws_vm._last_safety_outcome
         self.assertIsNotNone(outcome, ws_vm.last_error)
@@ -6703,6 +6742,7 @@ class S51ProductionRecoveryEntryWiringTests(unittest.TestCase):
              patch.object(services, "_run_s41_under_lease", side_effect=_spy_s41), \
              patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("禁止 connect_instruments")) as conn_spy:
             btn.click()
+            _wait_for_controller_idle(self.app, coordinator.controller, page=session_page)
             QTest.qWait(80)
 
         self.assertEqual(len(gate_calls), 1, "一次 QML 按钮点击恰好进入一次 gate.explicit_continue")
@@ -6733,12 +6773,13 @@ class S51ProductionRecoveryEntryWiringTests(unittest.TestCase):
         gate._stage_probe = _probe
         finish_maps: list[dict[str, Any]] = []
         session_obj = session_page
-        orig_continue_method = session_obj.continue_resume_measurement
+        resume_signal = session_obj.resume_session_obj
 
-        def _recording_continue(confirmations=None, config_action=None):
-            outcome = orig_continue_method(confirmations=confirmations, config_action=config_action)
-            finish_maps.append(dict(session_obj.resume_session_obj._outcome_map(outcome)))
-            return outcome
+        def _record_finish_map(outcome_map: Any) -> None:
+            finish_maps.append(dict(outcome_map))
+
+        resume_signal.continueFinished.connect(_record_finish_map)
+        self.addCleanup(resume_signal.continueFinished.disconnect, _record_finish_map)
 
         gate_calls.clear()
         s41_records.clear()
@@ -6771,12 +6812,12 @@ class S51ProductionRecoveryEntryWiringTests(unittest.TestCase):
 
         enters_before = tracking.session_enters
         exits_before = tracking.session_exits
-        with patch.object(session_obj, "continue_resume_measurement", side_effect=_recording_continue), \
-             patch.object(type(gate), "explicit_continue", _count_gate), \
+        with patch.object(type(gate), "explicit_continue", _count_gate), \
              patch.object(services, "_run_s41_under_lease", side_effect=_spy_s41), \
              patch.object(services, "_s42_service_for_store", side_effect=_spy_s42_for_store), \
              patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("恢复禁止 connect_instruments")) as conn_spy2:
             btn.click()
+            _wait_for_controller_idle(self.app, coordinator.controller, page=session_obj)
             QTest.qWait(120)
 
         self.assertEqual(len(gate_calls), 1)
@@ -10566,6 +10607,7 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
              patch("app.gui_runtime.create_measurement_port", side_effect=AssertionError("禁止 create_measurement_port")) as port_spy:
             # A1) 全部未勾直接点「继续测量」
             btn_continue.click()
+            _wait_for_controller_idle(self.app, ws.coordinator.controller, page=session_page)
             QTest.qWait(90)
             self.assertEqual(len(gate_calls), 1)
             self.assertFalse(gate_calls[-1].wiring_confirmed)
@@ -10577,6 +10619,7 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
             self._click_checkboxes(root_item, _QML_MEASUREMENT_BOX_NAMES, 8)
             gate_calls.clear()
             btn_continue.click()
+            _wait_for_controller_idle(self.app, ws.coordinator.controller, page=session_page)
             QTest.qWait(90)
             self.assertEqual(len(gate_calls), 1)
             self.assertTrue(gate_calls[-1].wiring_confirmed and gate_calls[-1].power_confirmed)
@@ -10601,6 +10644,7 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
             QTest.qWait(60)
             self.assertEqual(gate_calls, [], "准备按钮不得直接调用续测安全门")
             btn_continue.click()
+            _wait_for_controller_idle(self.app, ws.coordinator.controller, page=session_page)
             QTest.qWait(100)
             self.assertEqual(len(gate_calls), 1)
             self.assertTrue(gate_calls[-1].dut_confirmed and gate_calls[-1].original_data_applicable and gate_calls[-1].path2_confirmed)
@@ -10671,6 +10715,7 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
              patch.object(services2, "_run_s41_under_lease", side_effect=_spy_s41), \
              patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("发布恢复禁止 connect_instruments")) as cspy_b:
             btn_on(root2).click()
+            _wait_for_controller_idle(self.app, coord2.controller, page=page2)
             QTest.qWait(90)
         self.assertEqual(len(gate2_calls), 1)
         self.assertEqual(s41_stores, [])
@@ -10686,6 +10731,7 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
              patch.object(services2, "_s42_service_for_store", side_effect=_spy_s42), \
              patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("发布恢复禁止 connect_instruments")) as cspy_b2:
             btn_on(root2).click()
+            _wait_for_controller_idle(self.app, coord2.controller, page=page2)
             QTest.qWait(160)
         self.assertEqual(len(gate2_calls), 1, f"正向一次 QML 点击只进一次安全门: {vm2.last_error}")
         self.assertTrue(gate2_calls[0].dut_confirmed and gate2_calls[0].original_data_applicable)
@@ -10779,6 +10825,7 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
             # 1) 只勾前 9 项（保留 original_data_applicable 与 path2 未勾）→ 点「继续测量」被拒，一次门调用，QML 标签显示原因，零仪器
             self._click_checkboxes(root_item, _QML_UNFINISHED_BOX_NAMES, 9)
             btn_continue.click()
+            _wait_for_controller_idle(self.app, coordinator.controller, page=ws.cable_loss_page)
             QTest.qWait(90)
             self.assertEqual(len(gate_requests), 1)
             self.assertFalse(gate_requests[-1].original_data_applicable)
@@ -10799,6 +10846,7 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
             enters_before = tracking.session_enters
             exits_before = tracking.session_exits
             btn_continue.click()
+            _wait_for_controller_idle(self.app, coordinator.controller, page=ws.cable_loss_page)
             QTest.qWait(250)
             self.assertEqual(len(gate_requests), 1, f"正向一次 QML 点击须恰好一次安全门调用: {resume_obj.lastError}")
             self.assertTrue(gate_requests[-1].dut_confirmed and gate_requests[-1].path2_confirmed)
@@ -10846,6 +10894,7 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
             self.assertEqual(captured_b, [])
             self.assertEqual(resume_obj2.configAction, "restore_frozen")
             btn_b.click()
+            _wait_for_controller_idle(self.app, coord2.controller, page=wizard2.workspace.cable_loss_page)
             QTest.qWait(60)
             self.assertEqual(len(captured_b), 1)
             self.assertEqual(captured_b[-1].config_action, "restore_frozen")
@@ -10860,6 +10909,7 @@ class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
             self.assertEqual(captured_b, [])
             self.assertEqual(resume_obj2.configAction, "new_task")
             btn_b.click()
+            _wait_for_controller_idle(self.app, coord2.controller, page=wizard2.workspace.cable_loss_page)
             QTest.qWait(60)
             self.assertEqual(len(captured_b), 1)
             self.assertEqual(captured_b[-1].config_action, "new_task")
@@ -11682,6 +11732,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             # 3) 未对 B 点任何复选框直接点横幅「继续测量」→ 门收到 B 全 False 确认，不跑路径 2，拒因保留在 QML 可见标签
             gate_reqs.clear()
             btn_continue.click()
+            _wait_for_controller_idle(self.app, ws.coordinator.controller, page=page)
             QTest.qWait(120)
             self.assertEqual(len(gate_reqs), 1, f"未勾确认仍应如实把全 False 交给安全门拒绝: {vm.last_error}")
             self.assertEqual(gate_reqs[-1].stage_task_id, sid_b)
@@ -11715,6 +11766,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             self.assertEqual((page.resumeDetail or {}).get("stageTaskId"), sid_b, "线损页仍展示 B 横幅")
             gate_reqs.clear()
             btn_continue.click()
+            _wait_for_controller_idle(self.app, ws.coordinator.controller, page=page)
             QTest.qWait(100)
             self.assertEqual(gate_reqs, [], "横幅展示 B 而共享投影为跨阶段 C 时绝不进入安全门")
             identity_msg = str(page.resumeLastError)
@@ -11732,6 +11784,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             self._click_boxes(c_root, _QML_MEASUREMENT_BOX_NAMES, 10)
             gate_reqs.clear()
             btn_continue.click()
+            _wait_for_controller_idle(self.app, ws.coordinator.controller, page=page)
             for _ in range(40):
                 QTest.qWait(50)
                 if self._point_total(run_repo, sid_b) >= 2:
@@ -11748,6 +11801,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             # 5) 下一次尝试不重勾直接点 → 立即矩阵拒绝，不继承上一次尝试的任何 True
             gate_reqs.clear()
             btn_continue.click()
+            _wait_for_controller_idle(self.app, ws.coordinator.controller, page=page)
             QTest.qWait(120)
             self.assertEqual(len(gate_reqs), 1)
             self.assertFalse(gate_reqs[-1].wiring_confirmed and gate_reqs[-1].dut_confirmed)
@@ -11758,6 +11812,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             self._click_boxes(c_root, _QML_MEASUREMENT_BOX_NAMES, None)
             gate_reqs.clear()
             btn_continue.click()
+            _wait_for_controller_idle(self.app, ws.coordinator.controller, page=page)
             for _ in range(80):
                 QTest.qWait(50)
                 if self._status_only(run_repo, sid_b) == "DELIVERED":
@@ -11807,6 +11862,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             self.assertEqual(resume_obj.detail.get("stageTaskId"), sid_f)
             self._assert_boxes_unchecked(c_root, names, "切换到 F 后未重新勾选")
             btn_continue.click()
+            _wait_for_controller_idle(self.app, ws.coordinator.controller, page=ws.cable_loss_page)
             QTest.qWait(120)
             self.assertEqual(gate_spy.call_count, 1, "F 的全 False 确认应进门并拒绝")
             req_f = gate_spy.call_args_list[-1].args[0]
@@ -11822,6 +11878,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             QTest.qWait(40)
             self._assert_boxes_unchecked(c_root, names, "列表选择切到未加载的 E 后（选择≠加载）")
             btn_continue.click()
+            _wait_for_controller_idle(self.app, ws.coordinator.controller, page=ws.cable_loss_page)
             QTest.qWait(60)
             self.assertEqual(gate_spy.call_count, 0, "选择≠加载时绝不携带旧确认进入安全门")
             self.assertTrue(resume_obj.lastError and ("不一致" in resume_obj.lastError or "加载" in resume_obj.lastError), resume_obj.lastError)
@@ -11847,6 +11904,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             self._assert_boxes_unchecked(c_root, names, "清空后重新加载 F")
             gate_spy.reset_mock()
             btn_continue.click()
+            _wait_for_controller_idle(self.app, ws.coordinator.controller, page=ws.cable_loss_page)
             QTest.qWait(100)
             self.assertEqual(gate_spy.call_count, 1)
             req_f_reload = gate_spy.call_args_list[-1].args[0]
@@ -11932,6 +11990,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
                 self.assertIsNotNone(old_btn, old_btn_name)
                 old_btn.click()
             cable_continue.click()
+            _wait_for_controller_idle(self.app, ws.coordinator.controller, page=cable_page)
             QTest.qWait(100)
             self.assertEqual(gate_reqs, [], "线损陈旧横幅/主按钮绝不把任务 B 或任何请求送入安全门")
             self.assertEqual(resume_obj.selectedStageTaskId, sid_b, "跨阶段加载后共享选中/投影仍是 B")
@@ -11955,6 +12014,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
 
             gate_reqs.clear()
             driver_continue.click()
+            _wait_for_controller_idle(self.app, ws.coordinator.controller, page=driver_page)
             QTest.qWait(100)
             self.assertEqual(gate_reqs, [], "驱放陈旧横幅按钮绝不把任务 A 送入安全门")
             self.assertEqual(self._status_only(run_repo, sid_a), a_st_before)
@@ -12006,6 +12066,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             self.assertEqual(gate_reqs, [], "重新开始是管理操作，不得自动进入安全门")
             # 对新任务未重新勾选直接点继续 → 门收到的目标是可见的新任务且确认全 False
             controls_button.click()
+            _wait_for_controller_idle(self.app, ws.coordinator.controller, page=page)
             QTest.qWait(80)
             self.assertEqual(len(gate_reqs), 1)
             self.assertEqual(gate_reqs[0].stage_task_id, new_sid, "实际进门目标必须等于可见的新任务 ID")
@@ -12047,6 +12108,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
              patch.object(vm, "load_task", side_effect=lambda *a, **kw: orig_vm_load(*a, **kw)) as load_spy:
             self._click_boxes(line_controls_root, names, 8)
             btn_continue.click()
+            _wait_for_controller_idle(self.app, ws.coordinator.controller, page=ws.cable_loss_page)
             QTest.qWait(120)
             self.assertEqual(vm.projection.stage_task_id, sid_y)
             self.assertIn("dut_unconfirmed", vm.status_message)
@@ -12056,6 +12118,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             self._click_boxes(line_controls_root, names, None)
             load_spy.reset_mock()
             btn_continue.click()
+            _wait_for_controller_idle(self.app, ws.coordinator.controller, page=ws.cable_loss_page)
             for _ in range(50):
                 QTest.qWait(60)
                 if self._status_only(run_repo, sid_y) == "DELIVERED":
@@ -12098,6 +12161,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
              patch.object(vm, "load_task", side_effect=lambda *a, **kw: orig_vm_load(*a, **kw)) as load_spy2:
             self._click_boxes(line_controls_root, names, 4)
             btn_continue.click()
+            _wait_for_controller_idle(self.app, ws.coordinator.controller, page=ws.cable_loss_page)
             QTest.qWait(120)
             self.assertEqual(gate_reqs, [], "页面 1 仍展示 X2 而共享投影为同阶段 Y2 时拒绝，不串用确认")
             self.assertEqual(vm.projection.stage_task_id, sid_y2, "共享投影不得被页面 1 覆盖回 X2")
@@ -12230,6 +12294,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             self.assertEqual(finish_maps, [], "准备按钮不得直接提交 new_task")
             self.assertEqual(cable_page.resume_session_obj.configAction, "new_task")
             nt_btn.click()
+            _wait_for_controller_idle(self.app, ws.coordinator.controller, page=cable_page)
             QTest.qWait(120)
         self.assertTrue(created_new and finish_maps, "new_task 必须产生新任务并发出 continueFinished")
         ev = finish_maps[-1]
@@ -12276,6 +12341,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             self._click_boxes(m_controls_root, _QML_MEASUREMENT_BOX_NAMES, None)
             files_before = _db_files_bytes(db_path)
             btn_continue.click()
+            _wait_for_controller_idle(self.app, ws.coordinator.controller, page=page)
             QTest.qWait(100)
             self.assertEqual(len(gate_reqs), 1)
             self.assertTrue(gate_reqs[0].path2_confirmed)
@@ -12311,6 +12377,7 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
              patch("app.gui_runtime.connect_instruments", side_effect=AssertionError("发布恢复禁止连仪器")) as cspy2:
             self._click_boxes(p_controls_root, _QML_MEASUREMENT_BOX_NAMES, None)
             p_continue.click()
+            _wait_for_controller_idle(self.app, ws2.coordinator.controller, page=page2)
             for _ in range(50):
                 QTest.qWait(60)
                 if self._status_only(run_repo2, sid_p) == "DELIVERED":

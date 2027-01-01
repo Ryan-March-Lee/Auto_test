@@ -281,6 +281,30 @@ def _measurement_port_close_errors(
     return errors, None
 
 
+def _close_failed_mock_port(port: Any) -> BaseException | None:
+    """关闭 Mock 激活/对齐失败时已创建的仿真端口；失败返回真实错误。"""
+    close_all = getattr(port, "close_all", None)
+    if close_all is None:
+        return RuntimeError("Mock 续测端口缺少关闭入口")
+    try:
+        result = close_all(close_rf=True)
+    except (AutoTestError, OSError, RuntimeError, TypeError, ValueError, LookupError) as error:
+        return error
+    if result is None:
+        return None
+    if isinstance(result, BaseException):
+        return result
+    try:
+        items = tuple(result)
+    except TypeError:
+        return RuntimeError(f"Mock 端口关闭返回无法判定的结果: {result!r}")
+    errors = [item for item in items if item is not None]
+    if not errors:
+        return None
+    first = errors[0]
+    return first if isinstance(first, BaseException) else RuntimeError(str(first))
+
+
 def _close_owned_measurement_port(
     port: Any, *, primary: BaseException
 ) -> tuple[BaseException, ...]:
@@ -2370,9 +2394,21 @@ def create_resume_safety_gate(
                 "driver_mapping": MeasurementType.DRIVER_POWER_MAPPING,
                 "amplifier": MeasurementType.AMPLIFIER,
             }
-            sim_port.activate(
-                sim_stage_types.get(request.stage, MeasurementType.CABLE_LOSS)
-            )
+            try:
+                sim_port.activate(
+                    sim_stage_types.get(request.stage, MeasurementType.CABLE_LOSS)
+                )
+            except builtins.Exception as activate_error:
+                close_error = _close_failed_mock_port(sim_port)
+                if close_error is not None:
+                    attach_secondary_error(
+                        activate_error,
+                        "cleanup_error",
+                        "Mock 续测端口激活失败后的安全关闭未确认",
+                        close_error,
+                    )
+                    activate_error.unreleased_port = sim_port
+                raise
             if request.stage == "cable_loss":
                 try:
                     progress = request.store.read_progress(request.stage_task_id)
@@ -2382,13 +2418,24 @@ def create_resume_safety_gate(
                         completed_paths=markers.completed_paths,
                     )
                 except (OSError, ValueError, TypeError, RuntimeError) as error:
-                    sim_port.close_all()
-                    raise ResumeSafetyGateError(
+                    close_error = _close_failed_mock_port(sim_port)
+                    if close_error is not None:
+                        attach_secondary_error(
+                            error,
+                            "cleanup_error",
+                            "Mock 线损续测游标对齐失败后的安全关闭未确认",
+                            close_error,
+                        )
+                        error.unreleased_port = sim_port
+                    gate_error = ResumeSafetyGateError(
                         f"Mock 线损续测游标无法按冻结序列对齐，拒绝开测: {error}",
                         stage_task_id=request.stage_task_id,
                         reason_code="simulation_frozen_readings_invalid",
                         blocking_reasons=("simulation_frozen_readings_invalid",),
-                    ) from error
+                    )
+                    if close_error is not None:
+                        gate_error.unreleased_port = sim_port
+                    raise gate_error from error
             return sim_port
         if mode == "simulation":
             if simulation_readings is not None:
@@ -2453,6 +2500,25 @@ def create_resume_safety_gate(
             raise
 
     resolved_session_factory = session_factory or _default_session_factory
+
+    def _bind_attempt_observer(
+        use_case: Any, observer: Callable[[int], None] | None
+    ) -> None:
+        """把用例内真正绑定/复用的尝试编号实时回报给调用级观察者。"""
+        if not callable(observer):
+            return
+        setter = getattr(use_case, "set_attempt_observer", None)
+        if not callable(setter):
+            return
+
+        def _notify() -> None:
+            attempt_id = getattr(use_case, "attempt_id", None)
+            if isinstance(attempt_id, int) and not isinstance(attempt_id, bool):
+                observer(attempt_id)
+
+        setter(_notify)
+        _notify()
+
     owned_port_refs: list[Any] = []
     if session_factory is None:
         base_session_factory = _default_session_factory
@@ -2509,7 +2575,7 @@ def create_resume_safety_gate(
 
         def _run(context: ResumeStartupContext) -> Any:
             port = context.instrument
-            token = CancellationToken()
+            token = pre.cancellation_token or CancellationToken()
             facade = _ResumeStartupPortFacade(
                 port,
                 context.mark_measurement_started,
@@ -2565,6 +2631,8 @@ def create_resume_safety_gate(
                 },
             )
             context.calibration_inputs = (loss_data, driver_mapping_input)
+            if callable(pre.port_observer):
+                pre.port_observer(port)
             if context.stage == "cable_loss":
                 req = CableLossMeasurementRequest(**base_kwargs)
                 uc = CableLossUseCase(
@@ -2575,6 +2643,9 @@ def create_resume_safety_gate(
                     grid=context.grid,
                     lease=context.lease,
                 )
+                if callable(pre.use_case_observer):
+                    pre.use_case_observer(uc)
+                _bind_attempt_observer(uc, pre.attempt_observer)
                 if enable_delivery_archive:
                     _wrap_cable_loss_idempotent_refresh(uc)
                 return run_cable_loss_resume(uc, context)
@@ -2589,6 +2660,9 @@ def create_resume_safety_gate(
                     grid=context.grid,
                     lease=context.lease,
                 )
+                if callable(pre.use_case_observer):
+                    pre.use_case_observer(uc)
+                _bind_attempt_observer(uc, pre.attempt_observer)
                 return uc.measure_all_frequencies()
 
             inputs = AmplifierMeasurementInputs.from_run_configuration(configuration)
@@ -2609,6 +2683,9 @@ def create_resume_safety_gate(
                 resume_safety_check_passed=True,
                 resume_explicit_continue=True,
             )
+            if callable(pre.use_case_observer):
+                pre.use_case_observer(uc)
+            _bind_attempt_observer(uc, pre.attempt_observer)
             return uc.measure_all_frequencies()
 
         return _run
@@ -2629,6 +2706,7 @@ def create_resume_safety_gate(
         sleep_fn=sleep_fn,
         safe_start_power_dbm=safe_start_power_dbm,
         stage_probe=stage_probe,
+        owns_created_session_port=session_factory is None,
     )
     gate.paths = resolved_paths
     gate._real_device_resume_enabled = bool(real_device_resume_enabled)
@@ -2882,6 +2960,9 @@ class _ProductionResumeSafetyGate(ResumeSafetyGate):
         return super().explicit_continue(request, **kwargs)
 
     def _continue_held(self, lease: Any, opts: Any, **kwargs: Any) -> Any:
+        cancel_token = kwargs.get("cancellation_token")
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         if self._mock_mode:
             run_id, _stage = parse_stage_task_id(opts.stage_task_id)
             self._reject_simulated_stage_task(run_id, opts.stage_task_id)
@@ -2973,6 +3054,8 @@ class _ProductionResumeSafetyGate(ResumeSafetyGate):
             )
 
         call_opts = self._recovery_call_options or {}
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         self._require_lease_still_held(lease)
         self._emit_probe("publish_recovery_begin", lease, sid, {"delivery_status": summary.delivery_status.value})
         rec_outcome = owner._run_s41_under_lease(
@@ -3020,6 +3103,12 @@ class _ProductionResumeSafetyGate(ResumeSafetyGate):
             measurement_started=False,
             measurement_completed=bool(
                 rec_outcome.success and rec_outcome.delivery_status == TaskDeliveryStatus.DELIVERED.value
+            ),
+            delivery_status=(
+                TaskDeliveryStatus.DELIVERED
+                if rec_outcome.success
+                and rec_outcome.delivery_status == TaskDeliveryStatus.DELIVERED.value
+                else rec_outcome.delivery_status
             ),
             lease_used=lease,
         )

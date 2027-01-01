@@ -1,4 +1,4 @@
-"""S3.3「未完成测量」管理 UI、加载与重新开始的纯表现层测试。
+﻿"""S3.3「未完成测量」管理 UI、加载与重新开始的纯表现层测试。
 
 只导入 ``presentation``、``application`` DTO/端口与 Qt（以及 tests/support 的 Qt 测试宿主与销毁工具）。
 端口替身模拟 S1.4c 只读发现、S1.4e 命名/阶段删除/重新开始与 S3.2 显式继续安全门；
@@ -776,6 +776,9 @@ class FakeInstrumentPort:
 
     def start(self, *args, **kwargs):
         self.calls.append(("start", args, kwargs))
+
+    def measure_power_with_average(self, *args, **kwargs):
+        self.calls.append(("measure_power_with_average", args, kwargs))
 
 
 class FakeSafetyGate:
@@ -2119,6 +2122,8 @@ class ResumeSessionAndPageIntegrationTests(unittest.TestCase):
             recovery_progress = Signal(object)
             archival = Signal(object)
             stage_start_failed = Signal(object)
+            resume_finished = Signal(object)
+            terminal_settled = Signal(object)
 
         class FakeController(QObject):
             def __init__(self):
@@ -2281,6 +2286,592 @@ class ResumeSessionAndPageIntegrationTests(unittest.TestCase):
         self.assertEqual(inst.calls, [])
         self.assertEqual(controller.start_calls, [])
 
+    def test_workspace_terminal_settlement_refreshes_only_matching_complete_task(self):
+        from types import SimpleNamespace
+        from application.lifecycle.measurement_runtime import (
+            MeasurementLaunchIdentity,
+            MeasurementTerminalFact,
+            MeasurementTerminalSettlement,
+        )
+
+        def make_settlement(
+            task, *, mode="formal", run_id=RUN_A, attempt_id=1,
+            launch_attempt_id=None, thread_exited=True, port_released=True,
+            **overrides,
+        ):
+            report = SimpleNamespace(
+                run_id=run_id,
+                stage="cable_loss",
+                stage_task_id=task.sid,
+                attempt_id=attempt_id,
+            )
+            values = dict(
+                mode=mode,
+                run_id=run_id,
+                stage="cable_loss",
+                stage_task_id=task.sid,
+                attempt_id=attempt_id,
+                outcome="stopped",
+                reason="用户停止",
+                stop_report=report,
+                cleanup_record=object(),
+                attempt_end_confirmed=True,
+                output_closed=True,
+                cleanup_succeeded=True,
+            )
+            values.update(overrides)
+            fact = MeasurementTerminalFact(**values)
+            launch = MeasurementLaunchIdentity(
+                mode=mode,
+                run_id=run_id,
+                stage="cable_loss",
+                stage_task_id=task.sid,
+                attempt_id=(
+                    attempt_id if launch_attempt_id is None else launch_attempt_id
+                ),
+            )
+            return MeasurementTerminalSettlement(
+                stage="cable_loss", fact=fact, thread_exited=thread_exited,
+                port_released=port_released, launch=launch,
+            )
+
+        def assert_zero_io(gate_obj, inst_obj, controller_obj):
+            self.assertEqual(gate_obj.calls, [])
+            self.assertEqual(
+                [call for call in inst_obj.calls if call[0] == "connect"],
+                [],
+                "阻断时不得连接仪器",
+            )
+            self.assertEqual(
+                [
+                    call
+                    for call in inst_obj.calls
+                    if call[0] == "measure_power_with_average"
+                ],
+                [],
+                "阻断时不得采点/读数",
+            )
+            self.assertEqual(inst_obj.calls, [])
+            self.assertEqual(controller_obj.start_calls, [])
+
+        backend = FakeStorageBackend()
+        task = make_cable_task(backend, RUN_A, name="停止后续测", path2_done=2)
+        ws, controller, wizard, inst, mgmt, gate, disc = self._make_workspace(backend)
+        page = ws.cable_loss_page
+        ws._stage = "cable_loss"
+
+        ws._on_terminal_settlement(make_settlement(task))
+        self.assertTrue(page.resumeLoaded)
+        self.assertEqual(page.controls.startText, "继续测量")
+        assert_zero_io(gate, inst, controller)
+        self.assertFalse(page._terminal_block_reason)
+
+        # 输出关闭未确认：即使有有效断点也阻断刷新与启动，零连接/零读数/零安全门。
+        ws_b, controller_b, _w, inst_b, _m, gate_b, _d = self._make_workspace(backend)
+        page_b = ws_b.cable_loss_page
+        ws_b._stage = "cable_loss"
+        ws_b._on_terminal_settlement(make_settlement(task, output_closed=False))
+        self.assertFalse(page_b.resumeLoaded)
+        self.assertIn("输出关闭未确认", page_b._terminal_block_reason)
+        self.assertIn("输出关闭未确认", page_b.resumeStatusMessage)
+        page_b.start()
+        assert_zero_io(gate_b, inst_b, controller_b)
+
+        # 模式身份不匹配的终态事实不得归属当前原页（迟到回调阻断）。
+        ws_c, controller_c, _w, inst_c, _m, gate_c, _d = self._make_workspace(backend)
+        page_c = ws_c.cable_loss_page
+        ws_c._stage = "cable_loss"
+        ws_c._on_terminal_settlement(make_settlement(task, mode="mock"))
+        self.assertFalse(page_c.resumeLoaded)
+        self.assertIn("终态启动模式与页面绑定模式不匹配", page_c._terminal_block_reason)
+        page_c.start()
+        assert_zero_io(gate_c, inst_c, controller_c)
+
+        # 同 run/task 但不同 attempt 的迟到事实不得刷新原页。
+        ws_d, controller_d, _w, inst_d, _m, gate_d, _d = self._make_workspace(backend)
+        page_d = ws_d.cable_loss_page
+        ws_d._stage = "cable_loss"
+        ws_d._on_terminal_settlement(
+            make_settlement(task, attempt_id=2, launch_attempt_id=1)
+        )
+        self.assertIn("终态身份与启动快照不匹配", page_d._terminal_block_reason)
+        page_d.start()
+        assert_zero_io(gate_d, inst_d, controller_d)
+
+        # 迟到回调：启动身份与事实一致，但任务最新投影不确认本次尝试编号。
+        ws_l, controller_l, _w, inst_l, _m, gate_l, _d = self._make_workspace(backend)
+        page_l = ws_l.cable_loss_page
+        ws_l._stage = "cable_loss"
+        ws_l._on_terminal_settlement(
+            make_settlement(task, attempt_id=99, launch_attempt_id=99)
+        )
+        self.assertIn("最新投影未确认本次尝试 #99", page_l._terminal_block_reason)
+        page_l.start()
+        assert_zero_io(gate_l, inst_l, controller_l)
+
+        # 仅接受最新 attempt：旧尝试编号虽存在于投影历史中，但已不是最新尝试。
+        sid_old = build_stage_task_id(RUN_C, "cable_loss")
+        old_attempts = (
+            AttemptRecord(
+                stage_task_id=sid_old,
+                attempt_id=1,
+                started_at=STARTED_AT,
+                ended_at=INTERRUPTED_AT,
+                outcome=AttemptOutcome.COMPLETED,
+            ),
+            AttemptRecord(
+                stage_task_id=sid_old,
+                attempt_id=2,
+                started_at=STARTED_AT,
+                ended_at=INTERRUPTED_AT,
+                outcome=AttemptOutcome.COMPLETED,
+            ),
+        )
+        old_task = make_cable_task(
+            backend,
+            RUN_C,
+            name="旧尝试任务",
+            path2_done=2,
+            attempts=old_attempts,
+            interruption=_make_interruption(sid_old, attempt_id=2),
+        )
+        ws_m, controller_m, _w, inst_m, _m, gate_m, _d = self._make_workspace(backend)
+        page_m = ws_m.cable_loss_page
+        ws_m._stage = "cable_loss"
+        ws_m._on_terminal_settlement(
+            make_settlement(
+                old_task, run_id=RUN_C, attempt_id=1, launch_attempt_id=1
+            )
+        )
+        self.assertIn(
+            "最新投影未确认本次尝试 #1", page_m._terminal_block_reason
+        )
+        page_m.start()
+        assert_zero_io(gate_m, inst_m, controller_m)
+
+        # 清理结论缺失：即使已有有效断点也阻断，零连接/零读数。
+        ws_f, controller_f, _w, inst_f, _m, gate_f, _d = self._make_workspace(backend)
+        page_f = ws_f.cable_loss_page
+        ws_f._stage = "cable_loss"
+        ws_f._on_terminal_settlement(
+            make_settlement(task, cleanup_record=None, cleanup_succeeded=False)
+        )
+        self.assertFalse(page_f.resumeLoaded)
+        self.assertIn("所需清理未确认成功", page_f._terminal_block_reason)
+        page_f.start()
+        assert_zero_io(gate_f, inst_f, controller_f)
+
+        # 清理结论失败：清理记录存在但未成功同样阻断。
+        ws_g, controller_g, _w, inst_g, _m, gate_g, _d = self._make_workspace(backend)
+        page_g = ws_g.cable_loss_page
+        ws_g._stage = "cable_loss"
+        ws_g._on_terminal_settlement(
+            make_settlement(
+                task,
+                cleanup_record=SimpleNamespace(succeeded=False),
+                cleanup_succeeded=False,
+            )
+        )
+        self.assertFalse(page_g.resumeLoaded)
+        self.assertIn("所需清理未确认成功", page_g._terminal_block_reason)
+        page_g.start()
+        assert_zero_io(gate_g, inst_g, controller_g)
+
+        # 尝试结束未确认：阻断刷新与启动。
+        ws_h, controller_h, _w, inst_h, _m, gate_h, _d = self._make_workspace(backend)
+        page_h = ws_h.cable_loss_page
+        ws_h._stage = "cable_loss"
+        ws_h._on_terminal_settlement(make_settlement(task, attempt_end_confirmed=False))
+        self.assertFalse(page_h.resumeLoaded)
+        self.assertIn("尝试结束未确认", page_h._terminal_block_reason)
+        page_h.start()
+        assert_zero_io(gate_h, inst_h, controller_h)
+
+        # 端口释放失败：即使线程已退出且清理成功也阻断。
+        ws_i, controller_i, _w, inst_i, _m, gate_i, _d = self._make_workspace(backend)
+        page_i = ws_i.cable_loss_page
+        ws_i._stage = "cable_loss"
+        ws_i._on_terminal_settlement(make_settlement(task, port_released=False))
+        self.assertFalse(page_i.resumeLoaded)
+        self.assertIn("端口释放未确认", page_i._terminal_block_reason)
+        page_i.start()
+        assert_zero_io(gate_i, inst_i, controller_i)
+
+        # 线程退出未确认：不得改写为已退出或放行启动。
+        ws_j, controller_j, _w, inst_j, _m, gate_j, _d = self._make_workspace(backend)
+        page_j = ws_j.cable_loss_page
+        ws_j._stage = "cable_loss"
+        ws_j._on_terminal_settlement(make_settlement(task, thread_exited=False))
+        self.assertFalse(page_j.resumeLoaded)
+        self.assertIn("线程退出未确认", page_j._terminal_block_reason)
+        page_j.start()
+        assert_zero_io(gate_j, inst_j, controller_j)
+
+        # 无 terminal 事实必须 fail-closed 并显示具体缺口。
+        ws_e, controller_e, _w, inst_e, _m, gate_e, _d = self._make_workspace(backend)
+        page_e = ws_e.cable_loss_page
+        ws_e._stage = "cable_loss"
+        ws_e._on_terminal_settlement(
+            MeasurementTerminalSettlement(
+                stage=None,
+                fact=None,
+                thread_exited=True,
+                port_released=True,
+                launch=MeasurementLaunchIdentity(
+                    mode="formal", run_id=RUN_A, stage="cable_loss",
+                    stage_task_id=task.sid, attempt_id=1,
+                ),
+            )
+        )
+        self.assertIn("停止/报错报告与清理事实", page_e._terminal_block_reason)
+        page_e.start()
+        assert_zero_io(gate_e, inst_e, controller_e)
+
+        # 终态身份齐全但目标断点不存在（无断点）：阻断刷新与启动。
+        ws_k, controller_k, _w, inst_k, _m, gate_k, _d = self._make_workspace(backend)
+        page_k = ws_k.cable_loss_page
+        ws_k._stage = "cable_loss"
+        missing_sid = build_stage_task_id(RUN_B, "cable_loss")
+        ws_k._on_terminal_settlement(
+            make_settlement(SimpleNamespace(sid=missing_sid), run_id=RUN_B)
+        )
+        self.assertFalse(page_k.resumeLoaded)
+        self.assertIn("未找到任务", page_k._terminal_block_reason)
+        self.assertIn("有效断点", page_k._terminal_block_reason)
+        page_k.start()
+        assert_zero_io(gate_k, inst_k, controller_k)
+
+        # 普通同 run bind_run 与重投影不得绕开未确认清理的安全锁。
+        # 非线损阶段的终态结算不产生线损原页阻断或提示日志
+        ws_n, controller_n, wizard_n, inst_n, _m, gate_n, _d = self._make_workspace(backend)
+        page_n = ws_n.cable_loss_page
+        ws_n._stage = "cable_loss"
+        logs_before = len(wizard_n.logs)
+        ws_n._on_terminal_settlement(
+            MeasurementTerminalSettlement(
+                stage="driver_mapping",
+                fact=None,
+                thread_exited=True,
+                port_released=True,
+                launch=MeasurementLaunchIdentity(
+                    mode="formal", run_id=RUN_A, stage="driver_mapping"
+                ),
+            )
+        )
+        self.assertFalse(page_n.terminalBlocked)
+        self.assertEqual(page_n._terminal_block_reason, "")
+        self.assertEqual(len(wizard_n.logs), logs_before)
+        assert_zero_io(gate_n, inst_n, controller_n)
+
+        ws_e.bind_run()
+        self.assertTrue(page_e.terminal_blocked)
+        self.assertIn("停止/报错报告与清理事实", page_e._terminal_block_reason)
+        page_e.show_resume_projection(
+            SimpleNamespace(stage="cable_loss", stage_task_id=task.sid)
+        )
+        self.assertTrue(page_e.terminal_blocked)
+        self.assertEqual(page_e.resumeStatusMessage, page_e._terminal_block_reason)
+
+    def test_terminal_block_retry_cleanup_only_clears_after_confirmed_release(self):
+        backend = FakeStorageBackend()
+        task = make_cable_task(backend, RUN_A, name="清理阻断解除", path2_done=2)
+        ws, controller, wizard, inst, mgmt, gate, disc = self._make_workspace(backend)
+        page = ws.cable_loss_page
+        ws._stage = "cable_loss"
+        self.assertTrue(page.load_resume_task(task.sid))
+
+        page.show_terminal_settlement_block(
+            "测量已结束但终态事实不完整，已阻断原页继续：端口释放未确认；"
+            "当前安全阻断仅在原页点击“重试清理并解除阻断”确认端口确已释放后解除",
+            run_id=RUN_A,
+            mode="formal",
+        )
+        self.assertTrue(page.terminalBlocked)
+        self.assertIn("重试清理并解除阻断", page.terminalBlockMessage)
+        self.assertIn("端口释放未确认", page.resumeStatusMessage)
+
+        # 清理重试失败：阻断保持，不触发任何仪器/安全门动作。
+        ws.coordinator.retry_unreleased_ports = lambda: False
+        ws.coordinator.has_unreleased_ports = lambda: True
+        ws.coordinator.state = SimpleNamespace(name="MANUAL_CLEANUP_REQUIRED")
+        self.assertFalse(page.retry_terminal_cleanup())
+        self.assertTrue(page.terminalBlocked)
+
+        # 仍有未释放端口：即使重试返回 True 也不得解除。
+        ws.coordinator.retry_unreleased_ports = lambda: True
+        ws.coordinator.has_unreleased_ports = lambda: True
+        self.assertFalse(page.retry_terminal_cleanup())
+        self.assertTrue(page.terminalBlocked)
+
+        # 端口确已释放且状态不再要求人工清理：显式动作解除阻断并保留原任务。
+        ws.coordinator.has_unreleased_ports = lambda: False
+        ws.coordinator.state = SimpleNamespace(name="RECONNECT_REQUIRED")
+        self.assertTrue(page.retry_terminal_cleanup())
+        self.assertFalse(page.terminalBlocked)
+        self.assertEqual(page.terminalBlockMessage, "")
+        self.assertTrue(page.resumeLoaded)
+        self.assertEqual(inst.calls, [])
+        self.assertEqual(gate.calls, [])
+
+    def _confirm_all_resume(self, session):
+        token = session.confirmationScopeToken
+        for field in list(session.confirmationMap):
+            self.assertTrue(session.setScopedConfirmation(token, field, True))
+
+    def test_non_cable_loss_main_button_uses_own_continue_path_and_never_starts_cable_worker(self):
+        backend = FakeStorageBackend()
+        driver = make_driver_task(backend, RUN_A, name="驱放主按钮")
+        amp = make_amplifier_task(backend, RUN_B, name="功放主按钮")
+        ws, controller, wizard, inst, mgmt, gate, disc = self._make_workspace(backend)
+        async_calls = []
+
+        def start_resume_cable_loss(**kwargs):
+            async_calls.append(kwargs)
+            return True
+
+        controller.start_resume_cable_loss = start_resume_cable_loss
+        gate.passed = True
+        for kind, task in (("driver_mapping", driver), ("amplifier", amp)):
+            with self.subTest(kind=kind):
+                ws._stage = kind
+                page = ws.driver_mapping_page if kind == "driver_mapping" else ws.amplifier_page
+                self.assertTrue(page.load_resume_task(task.sid))
+                session = ws.resume_session_obj
+                self._confirm_all_resume(session)
+                gate.calls.clear()
+                outcome = page.start()
+                self.assertIsNotNone(outcome)
+                self.assertEqual(async_calls, [], "非线损页主按钮不得启动线损续测 worker")
+                self.assertEqual(len(gate.calls), 1)
+                self.assertEqual(gate.calls[-1][0].stage_task_id, task.sid)
+                self.assertEqual(controller.start_calls, [])
+                self.assertEqual(inst.calls, [])
+                self.assertEqual(mgmt.continue_calls, [])
+
+    def test_cable_loss_page_with_async_controller_starts_cable_resume_worker_only(self):
+        backend = FakeStorageBackend()
+        task = make_cable_task(backend, RUN_A, name="线损异步入口", path2_done=2)
+        ws, controller, wizard, inst, mgmt, gate, disc = self._make_workspace(backend)
+        async_calls = []
+
+        def start_resume_cable_loss(**kwargs):
+            async_calls.append(kwargs)
+            return False
+
+        controller.start_resume_cable_loss = start_resume_cable_loss
+        page = ws.cable_loss_page
+        ws._stage = "cable_loss"
+        self.assertTrue(page.load_resume_task(task.sid))
+        self._confirm_all_resume(ws.resume_session_obj)
+        gate.calls.clear()
+        self.assertIsNone(page.continue_resume_measurement())
+        self.assertEqual(len(async_calls), 1)
+        self.assertEqual(async_calls[0]["stage_task_id"], task.sid)
+        self.assertEqual(gate.calls, [], "线损异步路径不得回退同步直接进安全门")
+        self.assertEqual(inst.calls, [])
+        self.assertEqual(controller.start_calls, [])
+
+    def test_publish_recovery_action_result_clears_resume_and_unlocks_only_after_busy_ends(self):
+        backend = FakeStorageBackend()
+        task = make_cable_task(backend, RUN_A, name="发布恢复动作", path2_done=2)
+        ws, controller, wizard, inst, mgmt, gate, disc = self._make_workspace(backend)
+        ws.coordinator.measurement_session.measurement_session_ready = lambda: True
+        page = ws.cable_loss_page
+        ws._stage = "cable_loss"
+        self.assertTrue(page.load_resume_task(task.sid))
+        session = ws.resume_session_obj
+        self._confirm_all_resume(session)
+        async_calls = []
+
+        def start_resume_cable_loss(**kwargs):
+            async_calls.append(kwargs)
+            return True
+
+        controller.start_resume_cable_loss = start_resume_cable_loss
+        self.assertIsNone(page.continue_resume_measurement())
+        self.assertEqual(len(async_calls), 1)
+        self.assertIsNotNone(page._async_resume_prepared)
+        # worker 已返回结果但真实线程尚未退出：busy 期间主按钮不得可用。
+        controller.is_busy = True
+        page.refresh_controls()
+        self.assertFalse(page.controls.canStart)
+
+        backend.tasks[task.sid].delivery_status = TaskDeliveryStatus.DELIVERED
+        outcome = SimpleNamespace(
+            action="publish_recovery",
+            stage_task_id=task.sid,
+            report=SimpleNamespace(passed=True, blocking_reasons=()),
+            measurement_started=False,
+            measurement_completed=True,
+            delivery_status=TaskDeliveryStatus.DELIVERED,
+            measurement_result=SimpleNamespace(success=True, delivery_status="DELIVERED"),
+            new_stage_task_id=None,
+            new_task_detail=None,
+        )
+        controller.signals.resume_finished.emit(
+            {
+                "kind": "publish_recovery",
+                "outcome": outcome,
+                "stageTaskId": task.sid,
+                "attemptId": None,
+                "error": "",
+                "reason": "",
+            }
+        )
+        self.app.processEvents()
+        self.assertIsNone(page._async_resume_prepared)
+        self.assertFalse(page.resumeLoaded)
+        self.assertNotEqual(page.controls.startText, "继续测量")
+        self.assertEqual(page.controls.startText, "开始测试")
+        self.assertNotIn(task.sid, {item.stage_task_id for item in session.items})
+        self.assertFalse(page.terminalBlocked)
+        self.assertFalse(page.controls.canStart, "完成但线程未退出的 busy 期间 start 必须禁用")
+        controller.is_busy = False
+        page.refresh_controls()
+        self.assertTrue(page.controls.canStart)
+        self.assertEqual(inst.calls, [])
+        self.assertEqual(gate.calls, [])
+
+    def test_projection_attempt_matching_only_accepts_latest_and_failed_block_zero_io(self):
+        from application.lifecycle.measurement_runtime import (
+            MeasurementLaunchIdentity,
+            MeasurementTerminalFact,
+            MeasurementTerminalSettlement,
+        )
+
+        def make_settlement(
+            task, *, run_id=RUN_A, attempt_id=1, outcome="stopped",
+            cleanup_record=object(), cleanup_succeeded=True, **overrides,
+        ):
+            report = SimpleNamespace(
+                run_id=run_id, stage="cable_loss",
+                stage_task_id=task.sid, attempt_id=attempt_id,
+            )
+            values = dict(
+                mode="formal", run_id=run_id, stage="cable_loss",
+                stage_task_id=task.sid, attempt_id=attempt_id,
+                outcome=outcome, reason="失败/停止",
+                stop_report=report, cleanup_record=cleanup_record,
+                attempt_end_confirmed=True, output_closed=True,
+                cleanup_succeeded=cleanup_succeeded,
+            )
+            values.update(overrides)
+            fact = MeasurementTerminalFact(**values)
+            launch = MeasurementLaunchIdentity(
+                mode="formal", run_id=run_id, stage="cable_loss",
+                stage_task_id=task.sid, attempt_id=attempt_id,
+            )
+            return MeasurementTerminalSettlement(
+                stage="cable_loss", fact=fact, thread_exited=True,
+                port_released=True, launch=launch,
+            )
+
+        def assert_zero_io(gate_obj, inst_obj, controller_obj):
+            self.assertEqual(gate_obj.calls, [])
+            self.assertEqual(inst_obj.calls, [])
+            self.assertEqual(controller_obj.start_calls, [])
+
+        backend = FakeStorageBackend()
+        # 1) 最新尝试（attempts=[1,2] 且 last_interruption=2）接受。
+        sid_latest = build_stage_task_id(RUN_C, "cable_loss")
+        latest_attempts = (
+            AttemptRecord(
+                stage_task_id=sid_latest, attempt_id=1,
+                started_at=STARTED_AT, ended_at=INTERRUPTED_AT,
+                outcome=AttemptOutcome.COMPLETED,
+            ),
+            AttemptRecord(
+                stage_task_id=sid_latest, attempt_id=2,
+                started_at=STARTED_AT, ended_at=INTERRUPTED_AT,
+                outcome=AttemptOutcome.COMPLETED,
+            ),
+        )
+        latest_task = make_cable_task(
+            backend, RUN_C, name="最新尝试", path2_done=2,
+            attempts=latest_attempts,
+            interruption=_make_interruption(sid_latest, attempt_id=2),
+        )
+        ws, controller, _w, inst, _m, gate, _d = self._make_workspace(backend)
+        page = ws.cable_loss_page
+        ws._stage = "cable_loss"
+        ws._on_terminal_settlement(
+            make_settlement(latest_task, run_id=RUN_C, attempt_id=2)
+        )
+        self.assertFalse(page.terminalBlocked)
+        self.assertTrue(page.resumeLoaded)
+        assert_zero_io(gate, inst, controller)
+
+        # 2) 历史尝试 1 虽在 attempts 中但不是最新：拒绝并阻断启动。
+        ws_hist, controller_h, _w, inst_h, _m, gate_h, _d = self._make_workspace(backend)
+        page_h = ws_hist.cable_loss_page
+        ws_hist._stage = "cable_loss"
+        ws_hist._on_terminal_settlement(
+            make_settlement(latest_task, run_id=RUN_C, attempt_id=1)
+        )
+        self.assertIn("最新投影未确认本次尝试 #1", page_h._terminal_block_reason)
+        page_h.start()
+        assert_zero_io(gate_h, inst_h, controller_h)
+
+        # 3) 缺少尝试证据（attempts 空且无 last_interruption）：fail-closed。
+        sid_missing = build_stage_task_id(RUN_A, "cable_loss")
+        no_evidence_task = make_cable_task(
+            backend, RUN_A, name="无尝试证据", path2_done=2,
+            attempts=(), interruption=None,
+        )
+        ws_m, controller_m, _w, inst_m, _m, gate_m, _d = self._make_workspace(backend)
+        page_m = ws_m.cable_loss_page
+        ws_m._stage = "cable_loss"
+        ws_m._on_terminal_settlement(
+            make_settlement(no_evidence_task, attempt_id=1)
+        )
+        self.assertIn("最新投影未确认本次尝试 #1", page_m._terminal_block_reason)
+        page_m.start()
+        assert_zero_io(gate_m, inst_m, controller_m)
+
+        # 4) last_interruption 尝试号高于 attempts 最新：矛盾证据 fail-closed。
+        sid_contra = build_stage_task_id(RUN_B, "cable_loss")
+        contra_attempts = (
+            AttemptRecord(
+                stage_task_id=sid_contra, attempt_id=1,
+                started_at=STARTED_AT, ended_at=INTERRUPTED_AT,
+                outcome=AttemptOutcome.COMPLETED,
+            ),
+            AttemptRecord(
+                stage_task_id=sid_contra, attempt_id=2,
+                started_at=STARTED_AT, ended_at=INTERRUPTED_AT,
+                outcome=AttemptOutcome.COMPLETED,
+            ),
+        )
+        contra_task = make_cable_task(
+            backend, RUN_B, name="矛盾尝试证据", path2_done=2,
+            attempts=contra_attempts,
+            interruption=_make_interruption(sid_contra, attempt_id=3),
+        )
+        ws_c, controller_c, _w, inst_c, _m, gate_c, _d = self._make_workspace(backend)
+        page_c = ws_c.cable_loss_page
+        ws_c._stage = "cable_loss"
+        ws_c._on_terminal_settlement(
+            make_settlement(contra_task, run_id=RUN_B, attempt_id=3)
+        )
+        self.assertIn("最新投影未确认本次尝试 #3", page_c._terminal_block_reason)
+        page_c.start()
+        assert_zero_io(gate_c, inst_c, controller_c)
+
+        # 5) failed 终态且清理未确认：阻断且零 reconnect/零读数/零安全门。
+        ws_f, controller_f, _w, inst_f, _m, gate_f, _d = self._make_workspace(backend)
+        page_f = ws_f.cable_loss_page
+        ws_f._stage = "cable_loss"
+        ws_f._on_terminal_settlement(
+            make_settlement(
+                latest_task, run_id=RUN_C, attempt_id=2, outcome="failed",
+                cleanup_record=None, cleanup_succeeded=False,
+            )
+        )
+        self.assertFalse(page_f.resumeLoaded)
+        self.assertIn("所需清理未确认成功", page_f._terminal_block_reason)
+        page_f.start()
+        assert_zero_io(gate_f, inst_f, controller_f)
+
     def _verify_controls_qml_with_session(self, session, gate, controller, inst, mgmt):
         adapter = session.controls
         self.assertEqual(adapter.startText, "继续测量")
@@ -2296,6 +2887,70 @@ class ResumeSessionAndPageIntegrationTests(unittest.TestCase):
         self.assertEqual(mgmt.continue_calls, [])
         self.assertEqual(mgmt.delete_calls, [])
         self.assertEqual(mgmt.restart_calls, [])
+
+    def test_measurement_page_unconfirmed_path2_passes_false_and_zero_instrument_io(self):
+        backend = FakeStorageBackend()
+        task = make_cable_task(backend, RUN_A, name="未确认路径2", path2_done=0)
+        ws, controller, wizard, inst, mgmt, gate, disc = self._make_workspace(backend)
+        page = ws.cable_loss_page
+        ws._stage = "cable_loss"
+        self.assertTrue(page.load_resume_task(task.sid))
+        session = ws.resume_session_obj
+        token = session.confirmationScopeToken
+        self.assertIn("path2_confirmed", list(session.confirmationMap))
+        for field in list(session.confirmationMap):
+            if field != "path2_confirmed":
+                self.assertTrue(session.setScopedConfirmation(token, field, True))
+        self.assertFalse(session.confirmationValue("path2_confirmed"))
+        gate.calls.clear()
+
+        outcome = page.start()
+        self.assertIsNotNone(outcome)
+        self.assertEqual(len(gate.calls), 1)
+        request, _kwargs = gate.calls[-1]
+        self.assertTrue(request.explicit_user_continue)
+        self.assertFalse(request.path2_confirmed)
+        for field in (
+            "instrument_connection_verified",
+            "wiring_confirmed",
+            "power_confirmed",
+            "configuration_confirmed",
+            "calibration_confirmed",
+            "communication_recovered",
+            "protection_cause_cleared",
+            "device_actual_safety_confirmed",
+            "dut_confirmed",
+            "original_data_applicable",
+        ):
+            self.assertTrue(getattr(request, field), field)
+        self.assertEqual(
+            [call for call in inst.calls if call[0] == "connect"], []
+        )
+        self.assertEqual(
+            [
+                call
+                for call in inst.calls
+                if call[0] == "measure_power_with_average"
+            ],
+            [],
+        )
+        self.assertEqual(inst.calls, [])
+        self.assertEqual(controller.start_calls, [])
+
+        # 重新加载后显式补齐路径 2 确认：唯一主按钮把 True 传给安全门，仍零仪器调用。
+        self.assertTrue(page.load_resume_task(task.sid))
+        session = ws.resume_session_obj
+        token = session.confirmationScopeToken
+        for field in list(session.confirmationMap):
+            self.assertTrue(session.setScopedConfirmation(token, field, True))
+        gate.calls.clear()
+        outcome = page.start()
+        self.assertIsNotNone(outcome)
+        self.assertEqual(len(gate.calls), 1)
+        request, _kwargs = gate.calls[-1]
+        self.assertTrue(request.path2_confirmed)
+        self.assertEqual(inst.calls, [])
+        self.assertEqual(controller.start_calls, [])
 
     def test_workspace_routing_categories_and_load_unfinished_restores_view(self):
         backend = FakeStorageBackend()
@@ -3280,6 +3935,8 @@ class MeasurementComponentsResumeQmlTests(unittest.TestCase):
             thread_finished = Signal()
             archival = Signal(object)
             stage_start_failed = Signal(object)
+            resume_finished = Signal(object)
+            terminal_settled = Signal(object)
 
         class FakeController(QObject):
             def __init__(self):
@@ -3497,6 +4154,135 @@ class MeasurementComponentsResumeQmlTests(unittest.TestCase):
         self.assertIsNone(_deep_find(root, "resumeContinueFromBannerButton"))
         self.assertEqual(gate.calls, [])
         self.assertEqual(inst.calls, [])
+
+    def test_controls_qml_stop_click_and_busy_terminal_interval_disables_start(self):
+        from presentation.qt.measurement_state import MeasurementViewState
+
+        backend = FakeStorageBackend()
+        task = make_cable_task(backend, RUN_A, name="停止按钮实际点击", path2_done=2)
+        inst = FakeInstrumentPort()
+        ws, controller, inst, mgmt, gate, _ = self._make_ws(backend, inst)
+        session = ws.cable_loss_page
+        ws._stage = "cable_loss"
+        self.assertTrue(session.load_resume_task(task.sid))
+        running_view = MeasurementViewState(MeasurementKind.CABLE_LOSS).prepare().run()
+        running_state = ControllerState(
+            MeasurementKind.CABLE_LOSS, MeasurementStatus.RUNNING, running_view
+        )
+        controller.state = running_state
+        controller.is_busy = True
+        stop_calls = []
+        controller.stop = lambda: stop_calls.append("stop")
+        controller.signals.state_changed.emit(running_state)
+        self.app.processEvents()
+
+        _, root = self._load(
+            "MeasurementControls.qml",
+            {"adapter": session.controls, "session": session},
+        )
+        start_btn = _deep_find(root, "startCableLoss")
+        stop_btn = _deep_find(root, "stopCableLoss")
+        self.assertIsNotNone(start_btn)
+        self.assertIsNotNone(stop_btn)
+        self.assertTrue(stop_btn.property("visible"))
+        self.assertTrue(stop_btn.property("enabled"))
+        self.assertFalse(start_btn.property("enabled"))
+
+        _click_item(stop_btn)
+        QTest.qWait(40)
+        self.assertEqual(stop_calls, ["stop"], "QML 停止按钮必须真实触发 controller.stop")
+
+        # 业务终态已到但真实线程仍 busy：继续/开始按钮不得在 ready/finished 间变为可用。
+        terminal_view = (
+            MeasurementViewState(MeasurementKind.CABLE_LOSS)
+            .prepare().run().fail("线程尚未退出")
+        )
+        terminal_state = ControllerState(
+            MeasurementKind.CABLE_LOSS, MeasurementStatus.FAILED, terminal_view
+        )
+        controller.state = terminal_state
+        controller.is_busy = True
+        controller.signals.state_changed.emit(terminal_state)
+        QTest.qWait(40)
+        self.assertFalse(session.controls.canStart)
+        self.assertFalse(start_btn.property("enabled"))
+        controller.is_busy = False
+        session.refresh_controls()
+        QTest.qWait(40)
+        self.assertTrue(session.controls.canStart)
+        self.assertTrue(start_btn.property("enabled"))
+
+    def test_controls_qml_retry_cleanup_click_unlocks_only_after_owned_port_released(self):
+        from presentation.qt.instrument_port_lifecycle import InstrumentPortManager
+
+        backend = FakeStorageBackend()
+        task = make_cable_task(backend, RUN_A, name="重试清理点击", path2_done=2)
+        inst = FakeInstrumentPort()
+        ws, controller, inst, mgmt, gate, _ = self._make_ws(backend, inst)
+        session = ws.cable_loss_page
+        ws._stage = "cable_loss"
+        self.assertTrue(session.load_resume_task(task.sid))
+
+        class OwnedFlakyPort:
+            def __init__(self):
+                self.attempts = 0
+
+            def close_all(self, *, close_rf=False):
+                self.attempts += 1
+                return [RuntimeError("owned 端口仍在输出")] if self.attempts == 1 else []
+
+        manager = InstrumentPortManager(log=ws.wizard.logs.append)
+        owned_port = OwnedFlakyPort()
+        manager.remember_unreleased_port(owned_port)
+        state_box = {"value": SimpleNamespace(name="MANUAL_CLEANUP_REQUIRED")}
+        ws.coordinator.state = state_box["value"]
+
+        def retry_owned_ports():
+            cleaned = manager.retry_unreleased_ports()
+            if cleaned and not manager.has_unreleased_ports():
+                state_box["value"] = SimpleNamespace(name="RECONNECT_REQUIRED")
+                ws.coordinator.state = state_box["value"]
+            return cleaned
+
+        ws.coordinator.retry_unreleased_ports = retry_owned_ports
+        ws.coordinator.has_unreleased_ports = manager.has_unreleased_ports
+        session.show_terminal_settlement_block(
+            "测量已结束但终态事实不完整，已阻断原页继续：端口释放未确认",
+            run_id=RUN_A,
+            mode="formal",
+        )
+        _, root = self._load(
+            "MeasurementControls.qml",
+            {"adapter": session.controls, "session": session},
+        )
+        block = _deep_find(root, "terminalSettlementBlock")
+        retry_btn = _deep_find(root, "retryTerminalCleanupButton")
+        self.assertIsNotNone(block)
+        self.assertIsNotNone(retry_btn)
+        self.assertTrue(block.property("visible"))
+        self.assertTrue(retry_btn.property("enabled"))
+
+        # 第一次点击：owned 端口真实关闭失败 -> 仍保留未决并保持阻断。
+        _click_item(retry_btn)
+        QTest.qWait(50)
+        self.assertEqual(owned_port.attempts, 1)
+        self.assertTrue(manager.has_unreleased_ports())
+        self.assertTrue(session.terminalBlocked)
+        self.assertTrue(block.property("visible"))
+        self.assertEqual(inst.calls, [])
+        self.assertEqual(gate.calls, [])
+
+        # 第二次点击：owned 端口实际全部释放后才解除阻断并恢复原任务。
+        _click_item(retry_btn)
+        QTest.qWait(50)
+        self.assertEqual(owned_port.attempts, 2)
+        self.assertFalse(manager.has_unreleased_ports())
+        self.assertFalse(session.terminalBlocked)
+        self.assertFalse(block.property("visible"))
+        self.assertTrue(session.resumeLoaded)
+        self.assertEqual(session.controls.startText, "继续测量")
+        self.assertEqual(inst.calls, [])
+        self.assertEqual(gate.calls, [])
 
 
 if __name__ == "__main__":

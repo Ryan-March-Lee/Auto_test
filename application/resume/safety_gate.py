@@ -38,6 +38,7 @@ import json
 import math
 import threading
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
@@ -62,7 +63,7 @@ from application.measurements.timing import (
     settle_delay_from_config,
     settle_delay_seconds,
 )
-from application.ports.cancellation import MeasurementCancelled
+from application.ports.cancellation import CancellationMode, MeasurementCancelled
 from application.ports.measurement_session import (
     ReconnectableMeasurementSessionBinding,
     MeasurementSessionPort,
@@ -98,6 +99,35 @@ from domain.resume.models import (
     select_driver_mapping_formal_rounds,
 )
 from domain.run.models import HARDWARE_CONFIG_INPUT_PATH, generate_run_id
+
+# 当前线程/调用正在执行的显式继续取消令牌；只用于让既有的租约检查点、等待与
+# 测量循环自动感知停止请求，不在共享安全门对象上保存永久调用状态。
+_ACTIVE_RESUME_CANCELLATION_TOKEN: ContextVar[Any] = ContextVar(
+    "active_resume_cancellation_token", default=None
+)
+
+
+def _active_cancellation_token() -> Any:
+    return _ACTIVE_RESUME_CANCELLATION_TOKEN.get()
+
+
+def _raise_if_active_cancel_requested() -> None:
+    token = _active_cancellation_token()
+    if token is None:
+        return
+    raise_if_cancelled = getattr(token, "raise_if_cancelled", None)
+    if callable(raise_if_cancelled):
+        raise_if_cancelled()
+        return
+    if getattr(token, "is_cancelled", False):
+        mode = getattr(token, "mode", None) or CancellationMode.STOP
+        reason = getattr(token, "reason", None) or "用户停止"
+        raise MeasurementCancelled(mode, reason)
+
+
+def _notify_observer(observer: Callable[..., Any] | None, *args: Any) -> None:
+    if callable(observer):
+        observer(*args)
 
 
 # 七类矩阵条件键（顺序与 Spec「续测前检查与安全边界」表格一致）。
@@ -397,6 +427,11 @@ class ResumeStartupContext:
     path2_confirmed: bool = False
     path2_confirm_fn: Callable[[str], bool | None] | None = None
     power_ready_handoff: MainAmplifierPowerHandoff | None = None
+    cancellation_token: Any = None
+    use_case_observer: Callable[[Any], None] | None = None
+    attempt_observer: Callable[[int], None] | None = None
+    session_observer: Callable[[Any], None] | None = None
+    port_observer: Callable[[Any], None] | None = None
     _on_measurement_begin: Callable[[], None] | None = field(default=None, repr=False, compare=False)
     _measurement_begin_emitted: bool = field(default=False, init=False, repr=False, compare=False)
 
@@ -440,6 +475,11 @@ class ResumePrepareContext:
     driver_enabled: bool
     settle_delay_s: float
     safe_start_power_dbm: float
+    cancellation_token: Any = None
+    use_case_observer: Callable[[Any], None] | None = None
+    attempt_observer: Callable[[int], None] | None = None
+    session_observer: Callable[[Any], None] | None = None
+    port_observer: Callable[[Any], None] | None = None
 
 
 class _UseCaseScanPort:
@@ -487,6 +527,13 @@ class ExplicitContinueOutcome:
     attempt_close_kind: InterruptionKind | None = None
     cleanup_record: Any = None
     cleanup_error: BaseException | None = None
+    # 正常返回时由库内摘要确认的交付状态（完成交付必须为 DELIVERED）。
+    delivery_status: Any = None
+    # 正常返回/异常时尝试是否已由真实收尾确认结束（不是伪造的手动停止）。
+    attempt_end_confirmed: bool = False
+    # 显式端口所有权来源：仅由安全门自身默认会话工厂创建的端口为 True；
+    # 调用方借入/注入的会话端口必须为 False，绝不进入 worker 收管或协调器重试关闭。
+    owns_measurement_port: bool = False
 
     @property
     def new_stage_task_id(self) -> str | None:
@@ -558,6 +605,7 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
         safe_start_power_dbm: float = DEFAULT_SAFE_START_POWER_DBM,
         stage_probe: Callable[[str, Any], None] | None = None,
         id_factory: Callable[[], str] | None = None,
+        owns_created_session_port: bool = False,
     ) -> None:
         if store is None and store_for_run is None:
             raise ValueError("ResumeSafetyGate 必须注入 store 或 store_for_run(run_id)")
@@ -594,6 +642,9 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
         self.management_service = management_service
         self.restart_service = restart_service if restart_service is not None else management_service
         self.session_factory = session_factory
+        # 显式所有权来源：只有组合根用自身默认工厂创建的会话端口才归本次测量所有；
+        # 调用方注入的 session_factory / session 一律按借入处理。
+        self._owns_created_session_port = bool(owns_created_session_port)
         self.reconnect_fn = reconnect_fn
         self.grid = grid
         self.measure = measure
@@ -637,6 +688,12 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
         lease: Any = None,
         path2_confirmed: bool | None = None,
         path2_confirm_fn: Callable[[str], bool | None] | None = None,
+        cancellation_token: Any = None,
+        use_case_observer: Callable[[Any], None] | None = None,
+        attempt_observer: Callable[[int], None] | None = None,
+        session_observer: Callable[[Any], None] | None = None,
+        port_observer: Callable[[Any], None] | None = None,
+        ownership_observer: Callable[[bool], None] | None = None,
     ) -> ExplicitContinueOutcome:
         """用户显式点击「继续测量」后的唯一完整续测入口。
 
@@ -678,6 +735,12 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
                 safe_start_power_dbm=safe_start_power_dbm,
                 settle_delay_s=settle_delay_s,
                 path2_confirm_fn=resolved_path2_fn,
+                cancellation_token=cancellation_token,
+                use_case_observer=use_case_observer,
+                attempt_observer=attempt_observer,
+                session_observer=session_observer,
+                port_observer=port_observer,
+                ownership_observer=ownership_observer,
             )
 
         # 配置变化分支 (b)：另建新 run_id / 新阶段任务必须在进入旧租约前执行（非重入守卫）。
@@ -699,6 +762,12 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
                 safe_start_power_dbm=safe_start_power_dbm,
                 settle_delay_s=settle_delay_s,
                 path2_confirm_fn=resolved_path2_fn,
+                cancellation_token=cancellation_token,
+                use_case_observer=use_case_observer,
+                attempt_observer=attempt_observer,
+                session_observer=session_observer,
+                port_observer=port_observer,
+                ownership_observer=ownership_observer,
             )
 
     def continue_with_lease(
@@ -723,6 +792,12 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
         settle_delay_s: float | None = None,
         path2_confirmed: bool | None = None,
         path2_confirm_fn: Callable[[str], bool | None] | None = None,
+        cancellation_token: Any = None,
+        use_case_observer: Callable[[Any], None] | None = None,
+        attempt_observer: Callable[[int], None] | None = None,
+        session_observer: Callable[[Any], None] | None = None,
+        port_observer: Callable[[Any], None] | None = None,
+        ownership_observer: Callable[[bool], None] | None = None,
     ) -> ExplicitContinueOutcome:
         """在调用方已持有的同一 ``ResumeSessionLease`` 内执行显式继续安全门与开测。
 
@@ -760,6 +835,12 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
             safe_start_power_dbm=safe_start_power_dbm,
             settle_delay_s=settle_delay_s,
             path2_confirm_fn=resolved_path2_fn,
+            cancellation_token=cancellation_token,
+            use_case_observer=use_case_observer,
+            attempt_observer=attempt_observer,
+            session_observer=session_observer,
+            port_observer=port_observer,
+            ownership_observer=ownership_observer,
         )
 
     def restart_with_new_config(
@@ -1273,6 +1354,7 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
 
     @staticmethod
     def _require_lease_still_held(lease: Any) -> None:
+        _raise_if_active_cancel_requested()
         if getattr(lease, "held", False) is not True:
             raise ResumeOwnershipError("续测过程中租约被提前释放，拒绝继续")
         token = getattr(lease, "_lease_token", None)
@@ -1301,6 +1383,62 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
         safe_start_power_dbm: float | None,
         settle_delay_s: float | None,
         path2_confirm_fn: Callable[[str], bool | None] | None = None,
+        cancellation_token: Any = None,
+        use_case_observer: Callable[[Any], None] | None = None,
+        attempt_observer: Callable[[int], None] | None = None,
+        session_observer: Callable[[Any], None] | None = None,
+        port_observer: Callable[[Any], None] | None = None,
+        ownership_observer: Callable[[bool], None] | None = None,
+    ) -> ExplicitContinueOutcome:
+        token_ref = None
+        if cancellation_token is not None:
+            token_ref = _ACTIVE_RESUME_CANCELLATION_TOKEN.set(cancellation_token)
+        try:
+            return self._continue_held_impl(
+                lease,
+                opts,
+                grid=grid,
+                session=session,
+                session_factory=session_factory,
+                measure=measure,
+                prepare_measure=prepare_measure,
+                use_case=use_case,
+                resume_start=resume_start,
+                safe_start_power_dbm=safe_start_power_dbm,
+                settle_delay_s=settle_delay_s,
+                path2_confirm_fn=path2_confirm_fn,
+                cancellation_token=cancellation_token,
+                use_case_observer=use_case_observer,
+                attempt_observer=attempt_observer,
+                session_observer=session_observer,
+                port_observer=port_observer,
+                ownership_observer=ownership_observer,
+            )
+        finally:
+            if token_ref is not None:
+                _ACTIVE_RESUME_CANCELLATION_TOKEN.reset(token_ref)
+
+    def _continue_held_impl(
+        self,
+        lease: Any,
+        opts: ExplicitContinueRequest,
+        *,
+        grid: PlannedMeasurementGrid | None,
+        session: MeasurementSessionPort | None,
+        session_factory: Callable[[ResumeSessionRequest], MeasurementSessionPort] | None,
+        measure: Callable[[ResumeStartupContext], Any] | None,
+        prepare_measure: Callable[[ResumePrepareContext], Callable[[ResumeStartupContext], Any] | None] | None = None,
+        use_case: Any,
+        resume_start: ResumeStartPosition | None,
+        safe_start_power_dbm: float | None,
+        settle_delay_s: float | None,
+        path2_confirm_fn: Callable[[str], bool | None] | None = None,
+        cancellation_token: Any = None,
+        use_case_observer: Callable[[Any], None] | None = None,
+        attempt_observer: Callable[[int], None] | None = None,
+        session_observer: Callable[[Any], None] | None = None,
+        port_observer: Callable[[Any], None] | None = None,
+        ownership_observer: Callable[[bool], None] | None = None,
     ) -> ExplicitContinueOutcome:
         sid = opts.stage_task_id
         run_id, stage = parse_stage_task_id(sid)
@@ -1448,6 +1586,11 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
                 driver_enabled=driver_enabled,
                 settle_delay_s=resolved_settle_delay,
                 safe_start_power_dbm=resolved_safe_power,
+                cancellation_token=cancellation_token,
+                use_case_observer=use_case_observer,
+                attempt_observer=attempt_observer,
+                session_observer=session_observer,
+                port_observer=port_observer,
             )
             try:
                 prepared_measure = prepare_measure(pre_context)
@@ -1475,9 +1618,10 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
 
         # ③ 安全启动顺序 + ④ 登记尝试与恢复记录（同一租约内；任一失败安全清理并标明未开测）。
         active_session: MeasurementSessionPort | None = None
+        session_port_owned = False
         opened_attempt_here = False
         try:
-            active_session = self._acquire_session(
+            active_session, session_port_owned = self._acquire_session(
                 opts=opts,
                 lease=lease,
                 run_id=run_id,
@@ -1488,10 +1632,14 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
                 session=session,
                 session_factory=session_factory,
                 resume_start=start,
+                ownership_observer=ownership_observer,
             )
+            _notify_observer(session_observer, active_session)
+            _notify_observer(port_observer, getattr(active_session, "instrument", None))
             self._require_lease_still_held(lease)
 
             reconnect_instrument = self._reconnect_in_session(active_session, session_factory, session)
+            _notify_observer(port_observer, reconnect_instrument)
             self._require_lease_still_held(lease)
             self._emit_probe("reconnect", lease, sid, {"instrument": reconnect_instrument})
             if isinstance(active_session, ReconnectableMeasurementSessionPort):
@@ -1517,7 +1665,7 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
             # 主功放统一供电使用一次独立的 2 秒可取消上电等待，不借用逐点 settle_delay。
             delay = 2.0 if uses_main_amplifier else resolved_settle_delay
             self._emit_probe("wait_stable_begin", lease, sid, {"settle_delay_s": delay})
-            if uses_main_amplifier:
+            if uses_main_amplifier or _active_cancellation_token() is not None:
                 self._sleep_cancellable(delay, lease)
             else:
                 self._sleep_fn(delay)
@@ -1527,6 +1675,7 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
             self._emit_probe("start_attempt", lease, sid)
             attempt = lease.start_attempt(sid)
             opened_attempt_here = True
+            _notify_observer(attempt_observer, attempt.attempt_id)
             resumed_at = self._clock()
             if protection is not None and protection.cleared_at and resumed_at < protection.cleared_at:
                 resumed_at = protection.cleared_at
@@ -1602,6 +1751,11 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
                 if uses_main_amplifier
                 else None
             ),
+            cancellation_token=cancellation_token,
+            use_case_observer=use_case_observer,
+            attempt_observer=attempt_observer,
+            session_observer=session_observer,
+            port_observer=port_observer,
             _on_measurement_begin=lambda: self._emit_probe(
                 "measurement_begin", lease, sid, {"start": context.start}
             ),
@@ -1653,6 +1807,11 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
         attempt_close_kind: InterruptionKind | None = None
         cleanup_record: Any = None
         cleanup_error: BaseException | None = None
+        delivery_status = (
+            getattr(summary_after, "delivery_status", None)
+            if summary_after is not None
+            else None
+        )
         if summary_after is not None and summary_after.protection is not None and summary_after.protection.blocks_resume:
             if attempt_still_open:
                 cleanup_record, cleanup_error = self._close_open_attempt_after_cleanup(
@@ -1670,8 +1829,23 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
             measurement_completed = (
                 self._compute_completion_state(result=measurement_result)
                 and summary_after is not None
-                and summary_after.delivery_status is not TaskDeliveryStatus.MEASURING
+                and delivery_status is not TaskDeliveryStatus.MEASURING
             )
+        attempt_end_confirmed = False
+        if attempt.attempt_id is not None:
+            try:
+                attempts_after = target_store.load_task(sid).attempts
+            except (ResumeStoreError, OSError, ValueError):
+                attempts_after = ()
+            for attempt_record in attempts_after:
+                if getattr(attempt_record, "attempt_id", None) != attempt.attempt_id:
+                    continue
+                outcome_value = getattr(attempt_record, "outcome", None)
+                attempt_end_confirmed = bool(
+                    getattr(attempt_record, "ended_at", None) is not None
+                    and getattr(outcome_value, "value", outcome_value) != "active"
+                )
+                break
         self._require_lease_still_held(lease)
         if context.power_ready_handoff is not None:
             context.power_ready_handoff.invalidate()
@@ -1696,6 +1870,9 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
             attempt_close_kind=attempt_close_kind,
             cleanup_record=cleanup_record if not isinstance(cleanup_record, BaseException) else None,
             cleanup_error=cleanup_error,
+            delivery_status=delivery_status,
+            attempt_end_confirmed=attempt_end_confirmed,
+            owns_measurement_port=bool(session_port_owned),
         )
 
     def _close_open_attempt_after_cleanup(
@@ -1851,14 +2028,23 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
         session: MeasurementSessionPort | None,
         session_factory: Callable[[ResumeSessionRequest], MeasurementSessionPort] | None,
         resume_start: ResumeStartPosition,
-    ) -> MeasurementSessionPort:
+        ownership_observer: Callable[[bool], None] | None = None,
+    ) -> tuple[MeasurementSessionPort, bool]:
         self._emit_probe("session_acquire", lease, opts.stage_task_id)
         if session is not None:
             resolved = session
+            owns_port = False
+            _notify_observer(ownership_observer, False)
         else:
             factory = session_factory if session_factory is not None else self.session_factory
             if factory is None:
                 raise ValueError("未提供 session 也未注入 session_factory，无法重连/初始化仪器")
+            # 只有本次门自身默认工厂创建的端口归本次测量所有；调用方按次注入
+            # session_factory 或直接传入 session 都是借入会话，绝不越权关闭。
+            owns_port = bool(
+                session_factory is None and self._owns_created_session_port
+            )
+            _notify_observer(ownership_observer, owns_port)
             request = ResumeSessionRequest(
                 stage_task_id=opts.stage_task_id,
                 run_id=run_id,
@@ -1876,7 +2062,7 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
             resolved = factory(request)
         if resolved is None or not isinstance(resolved, MeasurementSessionPort):
             raise ValueError("session_factory 必须返回符合 MeasurementSessionPort 的会话对象")
-        return resolved
+        return resolved, owns_port
 
     def _reconnect_in_session(
         self,
@@ -1967,13 +2153,18 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
         return stage == "amplifier" and isinstance(target, MainAmplifierPowerPort)
 
     def _sleep_cancellable(self, seconds: float, lease: Any) -> None:
-        """把稳定等待切成可检查租约的片段，停止/失效不得等满 2 秒。"""
+        """把稳定等待切成可检查租约与取消令牌的片段，停止/失效不得等满 2 秒。"""
         remaining = float(seconds)
+        token = _active_cancellation_token()
         while remaining > 0:
             self._require_lease_still_held(lease)
             interval = min(0.1, remaining)
-            self._sleep_fn(interval)
+            if token is not None and callable(getattr(token, "wait", None)):
+                token.wait(interval)
+            else:
+                self._sleep_fn(interval)
             remaining -= interval
+        self._require_lease_still_held(lease)
 
     def _resolve_settle_delay(
         self, run_config: Mapping[str, Any], stage: str, override: float | None
@@ -2078,6 +2269,7 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
             target.add_note(f"租约内尝试异常收尾失败: {close_error}")
 
     def _run_default_use_case(self, use_case: Any, context: ResumeStartupContext) -> Any:
+        _notify_observer(context.use_case_observer, use_case)
         port = _UseCaseScanPort(context.instrument, context.mark_measurement_started)
         if hasattr(use_case, "inst_ctrl"):
             use_case.inst_ctrl = port

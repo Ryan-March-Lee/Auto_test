@@ -29,6 +29,7 @@ class CoordinatorFactories:
     simulation_discard: SimulationDiscardPort
     simulation_port: SimulationPortFactory
     measurement_workers: Callable[..., WorkerFactories]
+    resume_workers: Callable[..., Any] | None = None
 
     def __post_init__(self) -> None:
         for name, methods in (
@@ -44,6 +45,8 @@ class CoordinatorFactories:
             )
             if not valid:
                 raise TypeError(f"必须显式注入 {name} 工厂")
+        if self.resume_workers is not None and not callable(self.resume_workers):
+            raise TypeError("resume_workers 必须是可调用对象或 None")
 
 
 __all__ = ["CoordinatorFactories"]

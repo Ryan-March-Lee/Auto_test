@@ -2504,7 +2504,7 @@ class ResumeManagementViewModel:
 
     # ---- 显式继续：仅由「继续测量」按钮点击触发 S3.2 安全门 ----------------
 
-    def continue_measurement(
+    def prepare_continue_measurement(
         self,
         *,
         confirmations: Mapping[str, Any] | None = None,
@@ -2513,12 +2513,43 @@ class ResumeManagementViewModel:
         request_factory: Callable[..., Any] | None = None,
         **kwargs: Any,
     ) -> Any:
-        """用户显式点击「继续测量」后的唯一动作：进入 S3.2 显式继续安全门。
+        """校验目标/确认并构造显式继续请求；不进入安全门、不触碰仪器/锁。"""
+        prepared = self.prepare_continue_execution(
+            confirmations=confirmations,
+            config_action=config_action,
+            restart_request=restart_request,
+            request_factory=request_factory,
+            **kwargs,
+        )
+        return None if prepared is None else prepared["request"]
 
-        加载任务、浏览列表、查看启动提示都不会调用本方法；安全门未通过前仪器
-        调用保持为 0（由 S3.2 安全门自身保证）。调用方可通过 ``stage_task_id`` 显式
-        指定按钮/面板当前展示的目标任务，只有它与共享投影一致时才允许进入安全门。
-        """
+    def prepare_continue_execution(
+        self,
+        *,
+        confirmations: Mapping[str, Any] | None = None,
+        config_action: str | None = None,
+        restart_request: RestartResumeTaskRequest | None = None,
+        request_factory: Callable[..., Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any] | None:
+        """返回可直接交给同步入口或异步 worker 的显式继续请求准备结果。"""
+        return self._prepare_continue_data(
+            confirmations=confirmations,
+            config_action=config_action,
+            restart_request=restart_request,
+            request_factory=request_factory,
+            **kwargs,
+        )
+
+    def _prepare_continue_data(
+        self,
+        *,
+        confirmations: Mapping[str, Any] | None = None,
+        config_action: str | None = None,
+        restart_request: RestartResumeTaskRequest | None = None,
+        request_factory: Callable[..., Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any] | None:
         requested_sid = str(kwargs.pop("stage_task_id", "") or "").strip()
         if self._projection is None:
             self._last_error = "请先加载未完成阶段任务，再点击「继续测量」"
@@ -2584,7 +2615,57 @@ class ResumeManagementViewModel:
                 }
                 filtered = {k: v for k, v in options.items() if k in allowed_fields}
                 request = ExplicitContinueRequest(**filtered)
+        except RESUME_OPERATION_ERRORS as error:
+            message = error_reason_text(error, prefix="安全门拒绝继续测量（已保留存档，未开测）")
+            self._last_error = message
+            self._status_message = message
+            self._status_stage_task_id = sid
+            self._emit_log(message)
+            return None
+        return {
+            "request": request,
+            "options": options,
+            "action": action,
+            "sid": sid,
+            "gate": gate,
+        }
 
+    def continue_measurement(
+        self,
+        *,
+        confirmations: Mapping[str, Any] | None = None,
+        config_action: str | None = None,
+        restart_request: RestartResumeTaskRequest | None = None,
+        request_factory: Callable[..., Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """用户显式点击「继续测量」后的唯一动作：进入 S3.2 显式继续安全门。
+
+        加载任务、浏览列表、查看启动提示都不会调用本方法；安全门未通过前仪器
+        调用保持为 0（由 S3.2 安全门自身保证）。调用方可通过 ``stage_task_id`` 显式
+        指定按钮/面板当前展示的目标任务，只有它与共享投影一致时才允许进入安全门。
+        """
+        prepared = self.prepare_continue_execution(
+            confirmations=confirmations,
+            config_action=config_action,
+            restart_request=restart_request,
+            request_factory=request_factory,
+            **kwargs,
+        )
+        if prepared is None:
+            return None
+        return self.execute_prepared_continue(prepared)
+
+    def execute_prepared_continue(self, prepared: Mapping[str, Any]) -> Any:
+        """同步执行已准备的显式继续请求并应用结果（直接调用方保持同步语义）。"""
+        if not isinstance(prepared, Mapping) or "request" not in prepared:
+            return None
+        request = prepared["request"]
+        options = prepared["options"]
+        action = prepared["action"]
+        sid = prepared["sid"]
+        gate = prepared["gate"]
+        try:
             explicit_entry = getattr(gate, "explicit_continue", None)
             if callable(explicit_entry):
                 outcome = explicit_entry(request)
@@ -2612,13 +2693,53 @@ class ResumeManagementViewModel:
             else:
                 raise ResumeSafetyCheckError("注入的安全门对象不提供显式继续入口")
         except RESUME_OPERATION_ERRORS as error:
-            message = error_reason_text(error, prefix="安全门拒绝继续测量（已保留存档，未开测）")
+            self.record_continue_failure(error, stage_task_id=sid)
+            return None
+        return self.apply_continue_outcome(outcome, stage_task_id=sid)
+
+    def record_continue_failure(
+        self,
+        error: BaseException | str,
+        *,
+        stage_task_id: str | None = None,
+        prefix: str = "安全门拒绝继续测量（已保留存档，未开测）",
+        reason_code: str = "",
+        blocking_reasons: tuple[str, ...] | list[str] = (),
+    ) -> None:
+        """把异步续测拒绝/失败写入当前 VM 状态（不重载投影、不清空已有错误）。"""
+        sid = stage_task_id or (self._projection.stage_task_id if self._projection is not None else "")
+        if isinstance(error, BaseException):
+            message = error_reason_text(error, prefix=prefix) if prefix else error_reason_text(error)
+        else:
+            parts = [part for part in (prefix, str(error).strip()) if part]
+            if reason_code:
+                parts.append(f"原因码：{reason_code}")
+            extra_reasons = [str(item) for item in blocking_reasons if str(item).strip()]
+            if extra_reasons:
+                parts.append("明细：" + "；".join(extra_reasons))
+            message = "；".join(parts) or "安全门拒绝继续测量"
+        self._last_error = message
+        self._status_message = message
+        self._status_stage_task_id = sid
+        self._emit_log(message)
+
+    def apply_continue_outcome(
+        self, outcome: Any, *, stage_task_id: str | None = None
+    ) -> Any:
+        """应用安全门/续测 worker 返回的显式继续结果到 VM 状态与投影。"""
+        if outcome is None:
+            sid = stage_task_id or (
+                self._projection.stage_task_id if self._projection is not None else ""
+            )
+            message = self._last_error or self._status_message or "安全门拒绝继续测量"
             self._last_error = message
             self._status_message = message
             self._status_stage_task_id = sid
             self._emit_log(message)
             return None
-
+        sid = str(getattr(outcome, "stage_task_id", "") or stage_task_id or "")
+        if not sid and self._projection is not None:
+            sid = self._projection.stage_task_id
         self._last_safety_outcome = outcome
         self._status_stage_task_id = sid
         new_sid = getattr(outcome, "new_stage_task_id", None)
@@ -2662,8 +2783,19 @@ class ResumeManagementViewModel:
                     if bool(getattr(rec, "success", True))
                     else f"任务 {sid} 发布/交付恢复已在同一租约内执行"
                 )
+            elif bool(getattr(outcome, "measurement_completed", False)):
+                self._status_message = f"任务 {sid} 续测已完成并交付"
             else:
-                self._status_message = f"任务 {sid} 续测安全门已通过并进入测量流程"
+                status_value = None
+                result = getattr(outcome, "measurement_result", None)
+                status = result.get("status") if isinstance(result, Mapping) else getattr(result, "status", None)
+                status_value = getattr(status, "value", status)
+                if status_value in ("waiting", "waiting_for_continue"):
+                    self._status_message = (
+                        f"任务 {sid} 续测已停在路径 2 接线确认点，请确认路径 2 后再次继续"
+                    )
+                else:
+                    self._status_message = f"任务 {sid} 续测安全门已通过并进入测量流程"
         self._emit_log(self._status_message)
         return outcome
 

@@ -622,6 +622,73 @@ class PortContractAndLoadingBoundaryTests(ResumeSafetyGateUnitTestCase):
         self.assertFalse(self.ownership.is_session_active(RUN_ID))
         self.assertEqual(store.load_task(sid).attempts, before.attempts)
 
+    def test_ownership_observer_explicitly_distinguishes_owned_and_borrowed_sessions(self):
+        # 1) 门自身默认工厂创建端口：owned=True，且结果携带同一显式所有权事实。
+        run_id = "20261226T120095Z_owned"
+        store = self._store(run_id)
+        sid, grid = self._seed_task(store, run_id=run_id)
+        gate, _events, _instrument = self._make_gate(
+            store, sid, grid, owns_created_session_port=True
+        )
+        seen: list[bool] = []
+        outcome = gate.explicit_continue(
+            _options(sid),
+            measure=lambda _ctx: {"ok": True},
+            ownership_observer=seen.append,
+        )
+        self.assertEqual(seen, [True])
+        self.assertTrue(outcome.owns_measurement_port)
+
+        # 2) 构造时注入外部 session_factory：默认按借入处理，绝不标记 owned。
+        run_id = "20261226T120096Z_borrowed"
+        store = self._store(run_id)
+        sid, grid = self._seed_task(store, run_id=run_id)
+        gate, _events, _instrument = self._make_gate(store, sid, grid)
+        seen = []
+        outcome = gate.explicit_continue(
+            _options(sid),
+            measure=lambda _ctx: {"ok": True},
+            ownership_observer=seen.append,
+        )
+        self.assertEqual(seen, [False])
+        self.assertFalse(outcome.owns_measurement_port)
+
+        # 3) 单次调用显式传入 session：即使门自身标志为 owned，也必须是借入。
+        run_id = "20261226T120097Z_passed"
+        store = self._store(run_id)
+        sid, grid = self._seed_task(store, run_id=run_id)
+        instrument = _FakeInstrument()
+        session = _FakeSession(instrument)
+        gate, _events, _instrument = self._make_gate(
+            store, sid, grid, instrument=instrument, owns_created_session_port=True
+        )
+        seen = []
+        outcome = gate.explicit_continue(
+            _options(sid),
+            session=session,
+            measure=lambda _ctx: {"ok": True},
+            ownership_observer=seen.append,
+        )
+        self.assertEqual(seen, [False])
+        self.assertFalse(outcome.owns_measurement_port)
+
+        # 4) 单次调用显式传入 session_factory：同样按借入处理。
+        run_id = "20261226T120098Z_factory"
+        store = self._store(run_id)
+        sid, grid = self._seed_task(store, run_id=run_id)
+        gate, _events, _instrument = self._make_gate(
+            store, sid, grid, owns_created_session_port=True
+        )
+        seen = []
+        outcome = gate.explicit_continue(
+            _options(sid),
+            session_factory=lambda _req: _FakeSession(_FakeInstrument()),
+            measure=lambda _ctx: {"ok": True},
+            ownership_observer=seen.append,
+        )
+        self.assertEqual(seen, [False])
+        self.assertFalse(outcome.owns_measurement_port)
+
     def test_explicit_user_continue_false_is_rejected_even_with_all_other_confirmations(self):
         store = self._store()
         sid, grid = self._seed_task(store)

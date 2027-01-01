@@ -1182,7 +1182,9 @@ class SqliteResumeStore(ResumeStorePort):
             if skip_closed_duplicate:
                 write_result = "duplicate"
             else:
-                self._upsert_scan_round(connection, scan_round)
+                self._upsert_scan_round(
+                    connection, scan_round, operation="commit_point"
+                )
                 write_result = self._write_point_row(connection, point)
             if int(progress_row["scan_round"]) == scan_round.scan_round:
                 count = int(progress_row["committed_valid_points"])
@@ -1744,7 +1746,11 @@ class SqliteResumeStore(ResumeStorePort):
     # ------------------------------------------------------------------
 
     def _upsert_scan_round(
-        self, connection: sqlite3.Connection, scan_round: ScanRound
+        self,
+        connection: sqlite3.Connection,
+        scan_round: ScanRound,
+        *,
+        operation: str = "save_scan_round",
     ) -> None:
         existing = connection.execute(
             "SELECT * FROM scan_rounds WHERE stage_task_id = ? AND scan_round = ?",
@@ -1757,6 +1763,21 @@ class SqliteResumeStore(ResumeStorePort):
             1 if scan_round.protection_triggered else 0,
         )
         if existing is None:
+            _run_id, round_stage = parse_stage_task_id(scan_round.stage_task_id)
+            if round_stage == STAGE_DRIVER_MAPPING:
+                # 旧档可能只有点行而缺少轮次登记；缺失状态只读兼容，不推断也不
+                # 回填轮次，更不得把新点写入旧点所在轮次造成跨轮拼接。
+                legacy_point = connection.execute(
+                    "SELECT 1 FROM points WHERE stage_task_id = ? AND scan_round = ? "
+                    "LIMIT 1",
+                    (scan_round.stage_task_id, scan_round.scan_round),
+                ).fetchone()
+                if legacy_point is not None:
+                    raise ResumeStoreError(
+                        "旧存档缺少扫描轮次登记，只读兼容且不允许回填轮次状态或向旧轮写入新点",
+                        stage_task_id=scan_round.stage_task_id,
+                        operation=operation,
+                    )
             connection.execute(
                 """
                 INSERT INTO scan_rounds (
@@ -1810,7 +1831,9 @@ class SqliteResumeStore(ResumeStorePort):
             self._require_measuring(
                 task, stage_task_id=stage_task_id, operation="save_scan_round"
             )
-            self._upsert_scan_round(connection, scan_round)
+            self._upsert_scan_round(
+                connection, scan_round, operation="save_scan_round"
+            )
             if str(task["stage"]) == STAGE_AMPLIFIER:
                 grid = self._grid_from_stage_row(task)
                 count, _valid_frequencies = self._amplifier_union_progress(

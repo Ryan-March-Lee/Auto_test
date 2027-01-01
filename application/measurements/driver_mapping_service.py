@@ -1038,10 +1038,13 @@ class DriverPowerMappingService(_Service):
             for frequency in self._grid_frequencies()
             if frequency not in completed
         ]
-        next_round = max(
-            (item.scan_round for item in detail.rounds),
-            default=0,
-        ) + 1
+        # 新轮必须晚于库内所有已持久化的轮次与点事实，旧档缺失轮次登记时也不能复用
+        # 旧点所在轮号或回填缺失状态；全新任务尚无任何轮次/点时仍从第 1 轮开始。
+        observed_rounds = [item.scan_round for item in detail.rounds]
+        observed_rounds.extend(point.point.scan_round for point in detail.points)
+        if progress.scan_round > 1:
+            observed_rounds.append(progress.scan_round)
+        next_round = max(observed_rounds, default=0) + 1
         if next_round + len(incomplete_freqs) - 1 > 2**63 - 1:
             raise MeasurementError("续测扫描轮次已达到可持久化上限，拒绝启动硬件动作")
         frequency_rounds = tuple(

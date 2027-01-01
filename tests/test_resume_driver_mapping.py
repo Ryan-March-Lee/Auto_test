@@ -7,11 +7,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import os
+import re
 import sqlite3
 import tempfile
 import unittest
-from dataclasses import replace
+from collections.abc import Mapping
+from dataclasses import fields, is_dataclass, replace
+from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -66,6 +72,378 @@ RUN_ID = "20261225T020304Z_driver01"
 OTHER_RUN_ID = "20261225T030405Z_other02"
 CREATED_AT = "2026-12-25T02:03:04Z"
 ROUND_ENDED = "2026-12-25T02:03:05Z"
+
+C1_EVIDENCE_ENV = "AUTO_TEST_C1_EVIDENCE_DIR"
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_C1_SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_C1_FORBIDDEN_COMPONENTS = frozenset(
+    {"runs", "test_results", "simulation_resume", "presentation"}
+)
+
+
+def _resolve_c1_evidence_directory() -> Path | None:
+    """默认返回 None；仅在显式配置安全隔离目录时启用证据导出。"""
+    raw = os.environ.get(C1_EVIDENCE_ENV)
+    if raw is None:
+        return None
+    if not raw.strip():
+        raise ValueError(f"{C1_EVIDENCE_ENV} 不能为空")
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        raise ValueError(
+            f"{C1_EVIDENCE_ENV} 必须是绝对路径，拒绝相对路径: {raw!r}"
+        )
+    root = _REPO_ROOT.resolve()
+    artifacts_lexical = root / "artifacts"
+    artifacts_root = artifacts_lexical.resolve()
+    if artifacts_lexical.is_symlink() or artifacts_root.is_symlink():
+        raise ValueError("artifacts 证据根目录不得是符号链接")
+    resolved = candidate.resolve(strict=False)
+    try:
+        relative_to_root = resolved.relative_to(root)
+    except ValueError as error:
+        raise ValueError(
+            f"{C1_EVIDENCE_ENV} 必须位于仓库根内，拒绝越界路径: {resolved}"
+        ) from error
+    if not relative_to_root.parts:
+        raise ValueError(f"{C1_EVIDENCE_ENV} 不能指向仓库根目录")
+    if any(
+        part in _C1_FORBIDDEN_COMPONENTS for part in relative_to_root.parts
+    ):
+        raise ValueError(
+            f"{C1_EVIDENCE_ENV} 不得指向 UI/业务运行目录: {resolved}"
+        )
+    lexical = Path(os.path.abspath(raw))
+    try:
+        lexical_relative = lexical.relative_to(artifacts_lexical)
+    except ValueError as error:
+        raise ValueError(
+            f"{C1_EVIDENCE_ENV} 必须位于 Git 忽略的 artifacts 隔离目录内: {resolved}"
+        ) from error
+    if not lexical_relative.parts:
+        raise ValueError(f"{C1_EVIDENCE_ENV} 不能直接使用 artifacts 根目录")
+    if any(part in _C1_FORBIDDEN_COMPONENTS for part in lexical_relative.parts):
+        raise ValueError(
+            f"{C1_EVIDENCE_ENV} 不得指向 UI/业务运行目录: {resolved}"
+        )
+    probe = artifacts_lexical
+    for part in lexical_relative.parts:
+        probe = probe / part
+        if probe.is_symlink():
+            raise ValueError(
+                f"{C1_EVIDENCE_ENV} 路径不得包含符号链接组件: {probe}"
+            )
+    try:
+        resolved.relative_to(artifacts_root)
+    except ValueError as error:
+        raise ValueError(
+            f"{C1_EVIDENCE_ENV} 解析后越出 artifacts 隔离目录: {resolved}"
+        ) from error
+    if resolved == artifacts_root:
+        raise ValueError(f"{C1_EVIDENCE_ENV} 不能直接使用 artifacts 根目录")
+    if resolved.exists() and (resolved.is_symlink() or not resolved.is_dir()):
+        raise ValueError(f"{C1_EVIDENCE_ENV} 目标必须是非链接目录: {resolved}")
+    return resolved
+
+
+def _c1_json_value(value):
+    if isinstance(value, Enum):
+        return _c1_json_value(value.value)
+    if value is None or isinstance(value, (str, int, bool)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else repr(value)
+    if isinstance(value, Path):
+        return value.as_posix()
+    if isinstance(value, Mapping):
+        return {
+            str(key): _c1_json_value(item) for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_c1_json_value(item) for item in value]
+    if is_dataclass(value) and not isinstance(value, type):
+        return {
+            field.name: _c1_json_value(getattr(value, field.name))
+            for field in fields(value)
+        }
+    to_dict = getattr(value, "to_dict", None)
+    if callable(to_dict):
+        return _c1_json_value(to_dict())
+    return repr(value)
+
+
+def _c1_identity_snapshot(identity) -> dict:
+    return {
+        "logical_key": _c1_json_value(identity.logical_key),
+        "stage_task_id": identity.stage_task_id,
+        "measurement_type": identity.measurement_type,
+        "scan_round": identity.scan_round,
+        "frequency_ghz": identity.frequency_ghz,
+        "path": identity.path,
+        "target_input_dbm": identity.target_input_dbm,
+        "power_dbm": identity.power_dbm,
+        "kind": identity.kind,
+        "source_power_dbm": identity.source_power_dbm,
+    }
+
+
+def _c1_point_snapshot(point_item) -> dict:
+    return {
+        "point": _c1_identity_snapshot(point_item.point),
+        "values": _c1_json_value(dict(point_item.values)),
+        "valid": point_item.valid,
+        "complete": point_item.complete,
+    }
+
+
+def _c1_round_snapshot(round_item) -> dict:
+    return {
+        "scan_round": round_item.scan_round,
+        "status": _c1_json_value(round_item.status),
+        "started_at": round_item.started_at,
+        "ended_at": round_item.ended_at,
+        "protection_triggered": round_item.protection_triggered,
+    }
+
+
+def _c1_progress_snapshot(progress) -> dict | None:
+    if progress is None:
+        return None
+    markers = progress.markers
+    last_committed = None
+    if progress.last_committed is not None:
+        last = progress.last_committed
+        last_committed = {
+            "scan_round": last.scan_round,
+            "valid_points": last.valid_points,
+            "point": (
+                None
+                if last.point is None
+                else _c1_identity_snapshot(last.point)
+            ),
+        }
+    return {
+        "scan_round": progress.scan_round,
+        "planned_points_total": progress.planned_points_total,
+        "committed_valid_points": progress.committed_valid_points,
+        "valid_frequencies": _c1_json_value(progress.valid_frequencies),
+        "last_committed": last_committed,
+        "markers": {
+            "scan_round": markers.scan_round,
+            "completed_frequencies": _c1_json_value(
+                markers.completed_frequencies
+            ),
+            "completed_target_points": _c1_json_value(
+                markers.completed_target_points
+            ),
+        },
+    }
+
+
+def _c1_summary_snapshot(summary) -> dict | None:
+    if summary is None:
+        return None
+    return {
+        "stage_task_id": summary.stage_task_id,
+        "delivery_status": _c1_json_value(summary.delivery_status),
+        "resume_state": _c1_json_value(summary.resume_state),
+        "progress": _c1_progress_snapshot(summary.progress),
+        "requires_protection_clearance": summary.requires_protection_clearance,
+    }
+
+
+def _c1_archive_snapshot(detail, *, progress=None, summary=None) -> dict:
+    formal_round = detail.formal_result_round
+    return {
+        "stage_task_id": detail.summary.stage_task_id,
+        "delivery_status": _c1_json_value(detail.summary.delivery_status),
+        "resume_state": _c1_json_value(detail.summary.resume_state),
+        "formal_result_round": (
+            None if formal_round is None else formal_round.scan_round
+        ),
+        "rounds": [
+            _c1_round_snapshot(round_item) for round_item in detail.rounds
+        ],
+        "points": [
+            _c1_point_snapshot(point_item) for point_item in detail.points
+        ],
+        "point_count": len(detail.points),
+        "raw_point_count": sum(
+            1
+            for item in detail.points
+            if item.point.kind == POINT_KIND_DRIVER_RAW
+        ),
+        "target_point_count": sum(
+            1
+            for item in detail.points
+            if item.point.kind == POINT_KIND_TARGET
+        ),
+        "progress": _c1_progress_snapshot(progress),
+        "summary": _c1_summary_snapshot(summary),
+    }
+
+
+class _C1EvidenceRecorder:
+    """仅在 AUTO_TEST_C1_EVIDENCE_DIR 显式设置时写入隔离证据目录。"""
+
+    def __init__(self, root: Path, case: str, *, test: str, scenario: dict):
+        if not _C1_SAFE_NAME.fullmatch(case):
+            raise ValueError(f"非法 C1 证据用例名: {case!r}")
+        self.root = root
+        self.case = case
+        self.directory = root / case
+        if self.directory.is_symlink():
+            raise ValueError(f"C1 证据用例目录不得是符号链接: {self.directory}")
+        if self.directory.exists() and not self.directory.is_dir():
+            raise ValueError(f"C1 证据用例路径不是目录: {self.directory}")
+        self.directory.mkdir(parents=True, exist_ok=True)
+        if not self.directory.resolve().is_relative_to(root):
+            raise ValueError(f"C1 证据用例目录越出隔离目标目录: {self.directory}")
+        self._data = {
+            "schema_version": "c1-evidence/1",
+            "case": case,
+            "test": test,
+            "scenario": _c1_json_value(scenario),
+            "sqlite_snapshots": {},
+            "port_sequences": {},
+            "archive_states": {},
+            "publish_observations": [],
+            "observations": [],
+        }
+        self._write()
+
+    def _write(self) -> None:
+        target = self.directory / "evidence.json"
+        temporary = self.directory / "evidence.json.tmp"
+        temporary.write_bytes(
+            json.dumps(
+                self._data,
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            ).encode("utf-8")
+        )
+        temporary.replace(target)
+
+    def snapshot_database(self, label: str, db_path: Path | str) -> dict:
+        if not _C1_SAFE_NAME.fullmatch(label):
+            raise ValueError(f"非法 C1 证据快照标签: {label!r}")
+        source_path = Path(db_path)
+        if not source_path.is_file():
+            raise FileNotFoundError(f"临时 SQLite 库不存在: {source_path.name}")
+        destination = self.directory / f"{label}.sqlite3"
+        temporary = self.directory / f".{label}.sqlite3.tmp"
+        if destination.is_symlink() or temporary.is_symlink():
+            raise ValueError("C1 证据快照目标不得是符号链接")
+        if temporary.exists():
+            temporary.unlink()
+        source_uri = f"{source_path.resolve().as_uri()}?mode=ro"
+        source_connection = sqlite3.connect(source_uri, uri=True)
+        try:
+            source_connection.execute("PRAGMA query_only = ON")
+            destination_connection = sqlite3.connect(str(temporary))
+            try:
+                source_connection.backup(destination_connection)
+            finally:
+                destination_connection.close()
+        finally:
+            source_connection.close()
+        temporary.replace(destination)
+        payload = destination.read_bytes()
+        metadata = {
+            "file": destination.name,
+            "source_name": source_path.name,
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "size_bytes": len(payload),
+        }
+        self._data["sqlite_snapshots"][label] = metadata
+        self._write()
+        return metadata
+
+    def record_ports(self, label: str, instrument) -> None:
+        if not _C1_SAFE_NAME.fullmatch(label):
+            raise ValueError(f"非法 C1 端口证据标签: {label!r}")
+        measurements = _c1_json_value(instrument.measurements)
+        self._data["port_sequences"][label] = {
+            "operations": _c1_json_value(instrument.operations),
+            "measurements": measurements,
+            "first_measurement": (
+                None if not measurements else measurements[0]
+            ),
+            "measured_frequencies": _c1_json_value(
+                instrument.measured_frequencies
+            ),
+            "frequency_counts": {
+                str(key): value
+                for key, value in sorted(instrument.frequency_counts.items())
+            },
+            "rf_on_calls": instrument.rf_on_calls,
+            "rf_off_calls": instrument.rf_off_calls,
+            "driver_off_calls": instrument.driver_off_calls,
+            "cleanup_calls": instrument.cleanup_calls,
+        }
+        self._write()
+
+    def record_archive_state(
+        self,
+        label: str,
+        *,
+        detail,
+        progress=None,
+        summary=None,
+    ) -> None:
+        if not _C1_SAFE_NAME.fullmatch(label):
+            raise ValueError(f"非法 C1 归档状态标签: {label!r}")
+        self._data["archive_states"][label] = _c1_archive_snapshot(
+            detail, progress=progress, summary=summary
+        )
+        self._write()
+
+    def observe(self, step: str, **details) -> None:
+        self._data["observations"].append(
+            {
+                "seq": len(self._data["observations"]) + 1,
+                "step": step,
+                "details": _c1_json_value(details),
+            }
+        )
+        self._write()
+
+    def observe_publish(self, step: str, **details) -> None:
+        self._data["publish_observations"].append(
+            {
+                "seq": len(self._data["publish_observations"]) + 1,
+                "step": step,
+                "details": _c1_json_value(details),
+            }
+        )
+        self._write()
+
+    def observe_formal_result_round(self, step: str, store, sid: str) -> None:
+        try:
+            round_value = store.read_formal_result_round(sid)
+        except ResumeStoreError as error:
+            self.observe_publish(
+                step,
+                available=False,
+                error_type=type(error).__name__,
+                reason_code=getattr(error, "reason_code", None),
+            )
+        else:
+            self.observe_publish(
+                step,
+                available=True,
+                scan_round=round_value.scan_round,
+                status=_c1_json_value(round_value.status),
+                ended_at=round_value.ended_at,
+            )
+
+
+def _c1_evidence(case: str, *, test: str, scenario: dict):
+    root = _resolve_c1_evidence_directory()
+    if root is None:
+        return None
+    return _C1EvidenceRecorder(root, case, test=test, scenario=scenario)
 
 
 class _RecordingInstrument:
@@ -476,6 +854,42 @@ class _TempStoreMixin:
 class DriverMappingResumeCriterionTests(_TempStoreMixin, unittest.TestCase):
     """S2.3 计划审查判据的场景与反例对照。"""
 
+    def test_c1_evidence_directory_is_opt_in_and_rejects_unsafe_configuration(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(C1_EVIDENCE_ENV, None)
+            self.assertIsNone(_resolve_c1_evidence_directory())
+        unsafe_values = (
+            "",
+            "   ",
+            "artifacts/pg05/C1/evidence-probe",
+            str(_REPO_ROOT),
+            str(_REPO_ROOT / "artifacts"),
+            str(_REPO_ROOT / "artifacts" / ".." / "runs" / "probe"),
+            str(_REPO_ROOT / "runs" / "c1-probe"),
+            str(_REPO_ROOT / "test_results" / "c1-probe"),
+            str(_REPO_ROOT / "simulation_resume" / "c1-probe"),
+            str(_REPO_ROOT.parent / "c1-evidence-outside-probe"),
+        )
+        for raw_value in unsafe_values:
+            with self.subTest(raw=raw_value):
+                with patch.dict(
+                    os.environ, {C1_EVIDENCE_ENV: raw_value}
+                ):
+                    with self.assertRaises(ValueError):
+                        _resolve_c1_evidence_directory()
+        safe_value = str(
+            _REPO_ROOT
+            / "artifacts"
+            / "pg05"
+            / "C1"
+            / "validation-only-not-created"
+        )
+        with patch.dict(os.environ, {C1_EVIDENCE_ENV: safe_value}):
+            self.assertEqual(
+                _resolve_c1_evidence_directory(),
+                (_REPO_ROOT / "artifacts" / "pg05" / "C1" / "validation-only-not-created").resolve(),
+            )
+
     def test_legacy_frequency_validation_precedes_hardware_actions(self):
         for value in (10**400, True, "1.0"):
             with self.subTest(value=repr(value)):
@@ -655,6 +1069,17 @@ class DriverMappingResumeCriterionTests(_TempStoreMixin, unittest.TestCase):
         sid, grid = _make_task(
             store, frequencies=(1.0, 2.0), targets=(-20.0, -19.0)
         )
+        evidence = _c1_evidence(
+            "multi_frequency_resume_skip_completed_and_rescan_interrupted",
+            test="test_resume_skips_completed_frequency_and_rescans_interrupted_in_new_round",
+            scenario={
+                "description": "频点1已闭合跳过，频点2旧轮中断后新开轮重扫；旧点保留但不进入正式结果",
+                "frequencies": [1.0, 2.0],
+                "targets": [-20.0, -19.0],
+                "response": "frequency 2.0 -> source + 1.2; 其他 -> source + 1.0",
+                "injected_failure": "frequency 2.0 第 3 次测量抛 RuntimeError('通信中断')",
+            },
+        )
 
         def response1(frequency, source):
             if frequency == 2.0:
@@ -687,6 +1112,47 @@ class DriverMappingResumeCriterionTests(_TempStoreMixin, unittest.TestCase):
         self.assertGreater(len(round1_raw), 3)
         self.assertIn(1, {item.point.scan_round for item in round1_raw})
         progress_ro = readonly.read_progress(sid)
+        if evidence is not None:
+            evidence.snapshot_database("before_resume", self.db_path)
+            evidence.record_archive_state(
+                "before_resume",
+                detail=detail_ro,
+                progress=progress_ro,
+                summary=readonly.read_summary(sid),
+            )
+            evidence.record_ports("first_run_interrupted", instrument1)
+            evidence.observe_formal_result_round(
+                "before_resume_formal_result_round", readonly, sid
+            )
+            evidence.observe_publish(
+                "before_resume_state",
+                formal_result_round=(
+                    None
+                    if detail_ro.formal_result_round is None
+                    else detail_ro.formal_result_round.scan_round
+                ),
+                delivery_status=_c1_json_value(
+                    readonly.read_summary(sid).delivery_status
+                ),
+                old_round_2_raw_sources=sorted(
+                    {
+                        item.point.source_power_dbm
+                        for item in detail_ro.points
+                        if item.point.kind == POINT_KIND_DRIVER_RAW
+                        and item.point.frequency_ghz == 2.0
+                        and item.point.scan_round == 2
+                    }
+                ),
+                old_round_2_targets=sorted(
+                    {
+                        item.point.target_input_dbm
+                        for item in detail_ro.points
+                        if item.point.kind == POINT_KIND_TARGET
+                        and item.point.frequency_ghz == 2.0
+                        and item.point.scan_round == 2
+                    }
+                ),
+            )
         self.assertEqual(progress_ro.scan_round, 2)
         self.assertEqual(progress_ro.markers.completed_frequencies, ())
         self.assertTrue(
@@ -741,6 +1207,24 @@ class DriverMappingResumeCriterionTests(_TempStoreMixin, unittest.TestCase):
         )
         service2, _ = _build_service(reopened, sid, grid, instrument2)
         payload = service2.run()
+        if evidence is not None:
+            evidence.snapshot_database("after_resume", self.db_path)
+            evidence.record_ports("second_run_resume", instrument2)
+            evidence.observe(
+                "new_round_first_measurement",
+                first_measurement=(
+                    None
+                    if not instrument2.measurements
+                    else instrument2.measurements[0]
+                ),
+                measured_frequencies=instrument2.measured_frequencies,
+                frequency_counts={
+                    str(key): value
+                    for key, value in sorted(
+                        instrument2.frequency_counts.items()
+                    )
+                },
+            )
 
         self.assertTrue(instrument2.measured_frequencies)
         self.assertEqual(
@@ -857,6 +1341,62 @@ class DriverMappingResumeCriterionTests(_TempStoreMixin, unittest.TestCase):
         self.assertEqual(
             len(self._points(reopened, sid, kind=POINT_KIND_TARGET)), 5
         )
+        if evidence is not None:
+            evidence.record_archive_state(
+                "after_resume",
+                detail=detail_after,
+                progress=progress_after,
+                summary=reopened.read_summary(sid),
+            )
+            evidence.record_archive_state(
+                "after_idempotent_repeat",
+                detail=reopened.load_task(sid),
+                progress=reopened.read_progress(sid),
+                summary=reopened.read_summary(sid),
+            )
+            evidence.observe_formal_result_round(
+                "after_resume_formal_result_round", reopened, sid
+            )
+            evidence.observe_publish(
+                "after_resume_state",
+                payload_target_mapping_sources={
+                    frequency: sorted(
+                        row["source_power_dbm"] for row in rows
+                    )
+                    for frequency, rows in payload["target_mapping"].items()
+                },
+                payload_raw_point_sources={
+                    frequency: sorted(
+                        row["source_power_dbm"] for row in rows
+                    )
+                    for frequency, rows in payload["raw_points"].items()
+                },
+                completed_frequency_rounds={
+                    str(key): value
+                    for key, value in service2._completed_frequency_rounds(
+                        detail_after
+                    ).items()
+                },
+                is_formal_result_complete=service2.is_formal_result_complete(),
+                delivery_status=_c1_json_value(
+                    reopened.read_summary(sid).delivery_status
+                ),
+                old_round_2_points_before=len(old_round_f2),
+                old_round_2_points_after=len(old_points_after),
+                old_round_2_target_sources_after=sorted(
+                    {
+                        item.values["source_power_dbm"]
+                        for item in old_points_after
+                        if item.point.kind == POINT_KIND_TARGET
+                    }
+                ),
+                old_round_2_target_sources_before=sorted(
+                    {
+                        item.values["source_power_dbm"]
+                        for item in old_f2_target_rows
+                    }
+                ),
+            )
 
     def test_formal_result_uses_latest_complete_non_protected_round_per_frequency(self):
         store = self._open_store()
@@ -1841,6 +2381,17 @@ class DriverMappingResumeCriterionTests(_TempStoreMixin, unittest.TestCase):
         sid, grid = _make_task(
             store, frequencies=(1.0,), targets=(-20.0,)
         )
+        evidence = _c1_evidence(
+            "use_case_resume_unique_formal_publish",
+            test="test_use_case_resume_saves_one_formal_result_from_completed_rounds",
+            scenario={
+                "description": "单频点单目标第3次测量中断后经用例恢复，仅发布一次正式结果且新轮首点重测",
+                "frequencies": [1.0],
+                "targets": [-20.0],
+                "response": "source + 0.5",
+                "injected_failure": "第 3 次测量抛 RuntimeError('通信中断')",
+            },
+        )
         instrument = _RecordingInstrument(lambda _frequency, source: source + 0.5)
         counter = {"count": 0}
         original_measure = instrument.measure_power_with_average
@@ -1858,6 +2409,31 @@ class DriverMappingResumeCriterionTests(_TempStoreMixin, unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "通信中断"):
             first_uc.measure_all_frequencies()
         self.assertEqual(first_repo.calls, [])
+        if evidence is not None:
+            evidence.snapshot_database("before_resume", self.db_path)
+            detail_before = store.load_task(sid)
+            progress_before = store.read_progress(sid)
+            evidence.record_archive_state(
+                "before_resume",
+                detail=detail_before,
+                progress=progress_before,
+                summary=store.read_summary(sid),
+            )
+            evidence.record_ports("first_run_interrupted", instrument)
+            evidence.observe_formal_result_round(
+                "before_resume_formal_result_round", store, sid
+            )
+            evidence.observe_publish(
+                "first_run_failed_before_formal_publish",
+                stage_repository_call_count=len(first_repo.calls),
+                recorder_completed_count=len(first_recorder.completed),
+                recorder_partials_count=len(first_recorder.partials),
+                recorder_failed=[
+                    {"stage": _c1_json_value(stage), "error": error}
+                    for stage, error in first_recorder.failed
+                ],
+                is_formal_result_complete=first_uc._service.is_formal_result_complete(),
+            )
 
         reopened = self._open_store()
         instrument2 = _RecordingInstrument(lambda _frequency, source: source + 0.5)
@@ -1885,6 +2461,829 @@ class DriverMappingResumeCriterionTests(_TempStoreMixin, unittest.TestCase):
         self.assertEqual(
             reopened.read_formal_result_round(sid).scan_round, 2
         )
+        if evidence is not None:
+            evidence.snapshot_database("after_resume", self.db_path)
+            detail_after = reopened.load_task(sid)
+            progress_after = reopened.read_progress(sid)
+            evidence.record_archive_state(
+                "after_resume",
+                detail=detail_after,
+                progress=progress_after,
+                summary=reopened.read_summary(sid),
+            )
+            evidence.record_ports("second_run_resume", instrument2)
+            evidence.observe(
+                "new_round_first_measurement",
+                first_measurement=(
+                    None
+                    if not instrument2.measurements
+                    else instrument2.measurements[0]
+                ),
+                measurements=instrument2.measurements,
+                measured_frequencies=instrument2.measured_frequencies,
+            )
+            evidence.observe_formal_result_round(
+                "after_resume_formal_result_round", reopened, sid
+            )
+            evidence.observe_publish(
+                "second_run_published_formal_result",
+                stage_repository_call_count=len(second_repo.calls),
+                stage_repository_calls=[
+                    {
+                        "stage": _c1_json_value(stage),
+                        "measurement_id": getattr(
+                            result_value, "measurement_id", None
+                        ),
+                        "result": (
+                            _c1_json_value(result_value.to_dict())
+                            if hasattr(result_value, "to_dict")
+                            else None
+                        ),
+                    }
+                    for stage, result_value in second_repo.calls
+                ],
+                recorder_completed_count=len(second_recorder.completed),
+                recorder_completed=[
+                    {
+                        "stage": _c1_json_value(stage),
+                        "result_path": details.get("result_path"),
+                        "reference": _c1_json_value(reference),
+                    }
+                    for stage, reference, details in second_recorder.completed
+                ],
+                first_run_stage_repository_calls=len(first_repo.calls),
+                first_run_recorder_completed_count=len(
+                    first_recorder.completed
+                ),
+                is_formal_result_complete=second_uc._service.is_formal_result_complete(),
+                delivery_status=_c1_json_value(
+                    reopened.read_summary(sid).delivery_status
+                ),
+                progress=_c1_progress_snapshot(progress_after),
+            )
+
+    def test_resume_old_archive_without_round_state_starts_new_round_without_backfill(self):
+        store = self._open_store()
+        sid, grid = _make_task(
+            store, frequencies=(1.0,), targets=(-20.0, -19.0)
+        )
+        evidence = _c1_evidence(
+            "old_archive_missing_round_state_new_round_without_backfill",
+            test="test_resume_old_archive_without_round_state_starts_new_round_without_backfill",
+            scenario={
+                "description": "旧档仅有轮1点事实而缺失轮次登记；不推断/不回填，续测从轮2新起点重测且旧点保留",
+                "frequencies": [1.0],
+                "targets": [-20.0, -19.0],
+                "old_round_1_targets": [-20.0],
+                "response": "source + 3.0",
+            },
+        )
+        _commit_driver_round_frequency(
+            store,
+            sid,
+            grid,
+            scan_round=1,
+            status=ScanRoundStatus.IN_PROGRESS,
+            frequency=1.0,
+            include_raw=True,
+            include_targets=True,
+            targets=(-20.0,),
+            close_round=False,
+        )
+        # 模拟旧档：点事实保留但缺少扫描轮次登记；缺失状态只能只读兼容，不能推断或回填。
+        with store._transaction() as connection:
+            connection.execute(
+                "DELETE FROM scan_rounds WHERE stage_task_id = ?", (sid,)
+            )
+        readonly = self._open_store(read_only=True)
+        old_detail = readonly.load_task(sid)
+        self.assertEqual(old_detail.rounds, ())
+        self.assertTrue(old_detail.points)
+        old_snapshot = [
+            (item.point.logical_key, dict(item.values))
+            for item in old_detail.points
+        ]
+
+        service_ro, _ = _build_service(
+            readonly, sid, grid, _RecordingInstrument()
+        )
+        self.assertEqual(
+            service_ro._completed_frequency_rounds(old_detail), {}
+        )
+        self.assertFalse(service_ro.is_formal_result_complete())
+
+        # 直接向缺失轮次状态的旧轮写入或补写轮次行都必须被拒绝且不改档。
+        markers = CompletionMarkers(stage_task_id=sid, scan_round=1)
+        old_round = ScanRound(
+            stage_task_id=sid,
+            scan_round=1,
+            status=ScanRoundStatus.IN_PROGRESS,
+            started_at=CREATED_AT,
+            ended_at=None,
+        )
+        old_raw = CommittedPoint(
+            point=LogicalPointIdentity(
+                stage_task_id=sid,
+                measurement_type="driver_power_mapping",
+                scan_round=1,
+                frequency_ghz=1.0,
+                kind=POINT_KIND_DRIVER_RAW,
+                source_power_dbm=-55.0,
+            ),
+            values={
+                "source_power_dbm": -55.0,
+                "driver_output_power_dbm": -54.0,
+                "gain_db": 1.0,
+                "analyzer_raw_dbm": -64.0,
+            },
+            valid=True,
+            complete=True,
+        )
+        with self.assertRaisesRegex(
+            ResumeStoreError, "旧存档缺少扫描轮次登记"
+        ):
+            store.commit_point(
+                sid, old_raw, markers=markers, scan_round=old_round
+            )
+        closed_old_round = ScanRound(
+            stage_task_id=sid,
+            scan_round=1,
+            status=ScanRoundStatus.COMPLETED,
+            started_at=CREATED_AT,
+            ended_at=ROUND_ENDED,
+        )
+        with self.assertRaisesRegex(
+            ResumeStoreError, "旧存档缺少扫描轮次登记"
+        ):
+            store.save_scan_round(sid, closed_old_round)
+        self.assertEqual(readonly.load_task(sid).rounds, ())
+        self.assertEqual(
+            [
+                (item.point.logical_key, dict(item.values))
+                for item in readonly.load_task(sid).points
+            ],
+            old_snapshot,
+        )
+        if evidence is not None:
+            evidence.snapshot_database("before_resume", self.db_path)
+            detail_before = readonly.load_task(sid)
+            evidence.record_archive_state(
+                "before_resume",
+                detail=detail_before,
+                progress=readonly.read_progress(sid),
+                summary=readonly.read_summary(sid),
+            )
+            evidence.observe_formal_result_round(
+                "before_resume_formal_result_round", readonly, sid
+            )
+            evidence.observe_publish(
+                "before_resume_old_archive_state",
+                rounds=[_c1_round_snapshot(r) for r in detail_before.rounds],
+                point_count=len(detail_before.points),
+                completed_frequency_rounds={
+                    str(key): value
+                    for key, value in service_ro._completed_frequency_rounds(
+                        detail_before
+                    ).items()
+                },
+                is_formal_result_complete=service_ro.is_formal_result_complete(),
+                backfill_commit_rejected=True,
+                backfill_round_rejected=True,
+            )
+
+        # 续测从新轮起点重新测量；旧点保留在存档，不进入新轮正式结果。
+        instrument = _RecordingInstrument(
+            lambda _frequency, source: source + 3.0
+        )
+        service, _ = _build_service(store, sid, grid, instrument)
+        payload = service.run()
+
+        self.assertEqual(set(instrument.measured_frequencies), {1.0})
+        detail_after = store.load_task(sid)
+        progress_after = store.read_progress(sid)
+        self.assertEqual(progress_after.scan_round, 2)
+        self.assertEqual(
+            [item.scan_round for item in detail_after.rounds], [2]
+        )
+        self.assertEqual(
+            detail_after.rounds[0].status, ScanRoundStatus.COMPLETED
+        )
+        old_points_after = [
+            item for item in detail_after.points if item.point.scan_round == 1
+        ]
+        self.assertEqual(
+            [
+                (item.point.logical_key, dict(item.values))
+                for item in old_points_after
+            ],
+            old_snapshot,
+            "旧档缺失轮次状态不得被回填或改写",
+        )
+        round2_points = [
+            item for item in detail_after.points if item.point.scan_round == 2
+        ]
+        self.assertTrue(round2_points)
+        self.assertEqual(
+            {item.point.frequency_ghz for item in round2_points}, {1.0}
+        )
+        self.assertEqual(
+            {row["source_power_dbm"] for row in payload["target_mapping"]["1.0"]},
+            {-23.0, -22.0},
+        )
+        self.assertEqual(
+            {
+                row["source_power_dbm"]
+                for row in payload["raw_points"]["1.0"]
+            },
+            {
+                item.values["source_power_dbm"]
+                for item in round2_points
+                if item.point.kind == POINT_KIND_DRIVER_RAW
+            },
+            "正式 raw_points 只能来自新轮，旧轮探测不得混入",
+        )
+        self.assertEqual(
+            store.read_summary(sid).delivery_status,
+            TaskDeliveryStatus.PENDING_PUBLISH,
+        )
+        if evidence is not None:
+            evidence.snapshot_database("after_resume", self.db_path)
+            evidence.record_archive_state(
+                "after_resume",
+                detail=detail_after,
+                progress=progress_after,
+                summary=store.read_summary(sid),
+            )
+            evidence.record_ports("resume_new_round", instrument)
+            evidence.observe(
+                "new_round_first_measurement",
+                first_measurement=(
+                    None
+                    if not instrument.measurements
+                    else instrument.measurements[0]
+                ),
+                measured_frequencies=instrument.measured_frequencies,
+            )
+            evidence.observe_formal_result_round(
+                "after_resume_formal_result_round", store, sid
+            )
+            evidence.observe_publish(
+                "after_resume_state",
+                rounds=[
+                    _c1_round_snapshot(r) for r in detail_after.rounds
+                ],
+                old_points_preserved=old_snapshot,
+                old_points_after=old_points_after,
+                payload_target_sources=sorted(
+                    row["source_power_dbm"]
+                    for row in payload["target_mapping"]["1.0"]
+                ),
+                payload_raw_sources=sorted(
+                    row["source_power_dbm"]
+                    for row in payload["raw_points"]["1.0"]
+                ),
+                is_formal_result_complete=service.is_formal_result_complete(),
+                delivery_status=_c1_json_value(
+                    store.read_summary(sid).delivery_status
+                ),
+            )
+
+    def test_resume_does_not_fallback_when_latest_point_round_lacks_round_status(self):
+        store = self._open_store()
+        sid, grid = _make_task(
+            store, frequencies=(1.0,), targets=(-20.0,)
+        )
+        _commit_driver_round_frequency(
+            store,
+            sid,
+            grid,
+            scan_round=1,
+            status=ScanRoundStatus.COMPLETED,
+            frequency=1.0,
+            close_round=True,
+        )
+        seed_service, _ = _build_service(store, sid, grid, _RecordingInstrument())
+        self.assertEqual(
+            seed_service._completed_frequency_rounds(store.load_task(sid)),
+            {1.0: 1},
+        )
+        store.commit_point(
+            sid,
+            CommittedPoint(
+                point=LogicalPointIdentity(
+                    stage_task_id=sid,
+                    measurement_type="driver_power_mapping",
+                    scan_round=2,
+                    frequency_ghz=1.0,
+                    kind=POINT_KIND_DRIVER_RAW,
+                    source_power_dbm=-40.0,
+                ),
+                values={
+                    "source_power_dbm": -40.0,
+                    "driver_output_power_dbm": -39.0,
+                    "gain_db": 1.0,
+                    "analyzer_raw_dbm": -49.0,
+                },
+                valid=True,
+                complete=True,
+            ),
+            markers=CompletionMarkers(stage_task_id=sid, scan_round=2),
+            scan_round=ScanRound(
+                stage_task_id=sid,
+                scan_round=2,
+                status=ScanRoundStatus.IN_PROGRESS,
+                started_at=CREATED_AT,
+                ended_at=None,
+            ),
+        )
+        with store._transaction() as connection:
+            connection.execute(
+                "DELETE FROM scan_rounds WHERE stage_task_id = ? AND scan_round = 2",
+                (sid,),
+            )
+
+        detail_old = store.load_task(sid)
+        service, _ = _build_service(
+            store,
+            sid,
+            grid,
+            _RecordingInstrument(lambda _frequency, source: source + 2.0),
+        )
+        self.assertEqual(
+            service._completed_frequency_rounds(detail_old),
+            {},
+            "更高位置的点缺少轮次状态时不得回退到旧完整轮",
+        )
+        self.assertFalse(service.is_formal_result_complete())
+        with self.assertRaises(ResumeStoreError):
+            store.read_formal_result_round(sid)
+
+        instrument = _RecordingInstrument(
+            lambda _frequency, source: source + 2.0
+        )
+        service_run, _ = _build_service(store, sid, grid, instrument)
+        payload = service_run.run()
+        detail_after = store.load_task(sid)
+        self.assertEqual(store.read_progress(sid).scan_round, 3)
+        self.assertEqual(
+            [item.scan_round for item in detail_after.rounds], [1, 3]
+        )
+        old_round2 = [
+            item for item in detail_after.points if item.point.scan_round == 2
+        ]
+        self.assertEqual(len(old_round2), 1)
+        self.assertEqual(old_round2[0].values["source_power_dbm"], -40.0)
+        self.assertEqual(
+            {row["source_power_dbm"] for row in payload["target_mapping"]["1.0"]},
+            {-22.0},
+        )
+        self.assertEqual(
+            store.read_formal_result_round(sid).scan_round, 3
+        )
+
+    def test_single_frequency_multi_target_resume_after_interruptions_starts_from_new_round(self):
+        scenarios = (
+            ("before_first_raw_commit", 1, 1, 0, 0),
+            ("after_first_raw_before_target_commit", 2, 2, 1, 0),
+            ("after_first_target_hit", 3, 2, 2, 1),
+        )
+        for label, fail_at, expected_round, old_raw_count, old_target_count in scenarios:
+            with self.subTest(scenario=label):
+                db_dir = Path(self._tmp.name) / label
+                db_dir.mkdir()
+                db_path = db_dir / "resume.sqlite3"
+                store = SqliteResumeStore.for_production(db_path)
+                sid, grid = _make_task(
+                    store,
+                    frequencies=(1.0,),
+                    targets=(-20.0, -19.0),
+                )
+                evidence = _c1_evidence(
+                    f"single_frequency_multi_target_{label}",
+                    test="test_single_frequency_multi_target_resume_after_interruptions_starts_from_new_round",
+                    scenario={
+                        "description": "单频点双目标在指定中断边界失败后，续测从新轮起点重测且旧点保留",
+                        "scenario_label": label,
+                        "fail_at_measurement_count": fail_at,
+                        "expected_resume_round": expected_round,
+                        "expected_old_raw_count": old_raw_count,
+                        "expected_old_target_count": old_target_count,
+                        "frequencies": [1.0],
+                        "targets": [-20.0, -19.0],
+                        "response": "首轮 source + 1.0；续测 source + 3.0",
+                        "injected_failure": (
+                            f"frequency 1.0 第 {fail_at} 次测量抛 RuntimeError('读数中断')"
+                        ),
+                    },
+                )
+
+                def fail_measurement(inst, _fail_at=fail_at):
+                    if inst.frequency_counts.get(1.0) == _fail_at:
+                        raise RuntimeError("读数中断")
+
+                first = _RecordingInstrument(
+                    lambda _frequency, source: source + 1.0,
+                    on_measure=fail_measurement,
+                )
+                service_first, _ = _build_service(
+                    store, sid, grid, first
+                )
+                with self.assertRaisesRegex(RuntimeError, "读数中断"):
+                    service_first.run()
+
+                reopened = SqliteResumeStore.for_production(db_path)
+                readonly = SqliteResumeStore.for_production(
+                    db_path, read_only=True, create_schema=False
+                )
+                old_detail = readonly.load_task(sid)
+                old_points = [
+                    (item.point.logical_key, dict(item.values))
+                    for item in old_detail.points
+                ]
+                self.assertEqual(
+                    len(
+                        [
+                            item
+                            for item in old_detail.points
+                            if item.point.kind == POINT_KIND_DRIVER_RAW
+                        ]
+                    ),
+                    old_raw_count,
+                )
+                self.assertEqual(
+                    len(
+                        [
+                            item
+                            for item in old_detail.points
+                            if item.point.kind == POINT_KIND_TARGET
+                        ]
+                    ),
+                    old_target_count,
+                )
+                old_rounds = old_detail.rounds
+                if evidence is not None:
+                    evidence.snapshot_database("before_resume", db_path)
+                    evidence.record_archive_state(
+                        "before_resume",
+                        detail=old_detail,
+                        progress=readonly.read_progress(sid),
+                        summary=readonly.read_summary(sid),
+                    )
+                    evidence.record_ports("first_run_interrupted", first)
+                    evidence.observe_formal_result_round(
+                        "before_resume_formal_result_round", readonly, sid
+                    )
+                    evidence.observe_publish(
+                        "before_resume_state",
+                        old_rounds=[
+                            _c1_round_snapshot(r)
+                            for r in old_detail.rounds
+                        ],
+                        old_points=old_points,
+                        delivery_status=_c1_json_value(
+                            readonly.read_summary(sid).delivery_status
+                        ),
+                    )
+
+                second = _RecordingInstrument(
+                    lambda _frequency, source: source + 3.0
+                )
+                service_second, _ = _build_service(
+                    reopened, sid, grid, second
+                )
+                payload = service_second.run()
+
+                self.assertTrue(second.measurements)
+                self.assertEqual(
+                    second.measurements[0][1], -31.0,
+                    "新轮首笔探测必须从该频点新轮起点重新开始",
+                )
+                self.assertEqual(
+                    set(second.measured_frequencies), {1.0}
+                )
+                detail_after = reopened.load_task(sid)
+                self.assertEqual(
+                    reopened.read_progress(sid).scan_round,
+                    expected_round,
+                )
+                if old_points:
+                    old_after = [
+                        (item.point.logical_key, dict(item.values))
+                        for item in detail_after.points
+                        if item.point.scan_round == 1
+                    ]
+                    self.assertEqual(
+                        old_after, old_points, "旧轮已提交点必须原样保留只读"
+                    )
+                for old_round in old_rounds:
+                    current_old = next(
+                        (
+                            item
+                            for item in detail_after.rounds
+                            if item.scan_round == old_round.scan_round
+                        ),
+                        None,
+                    )
+                    self.assertEqual(current_old, old_round)
+                new_round_points = [
+                    item
+                    for item in detail_after.points
+                    if item.point.scan_round == expected_round
+                ]
+                self.assertTrue(new_round_points)
+                new_raw_points = [
+                    item
+                    for item in new_round_points
+                    if item.point.kind == POINT_KIND_DRIVER_RAW
+                ]
+                new_target_points = [
+                    item
+                    for item in new_round_points
+                    if item.point.kind == POINT_KIND_TARGET
+                ]
+                self.assertTrue(new_raw_points)
+                self.assertEqual(
+                    {item.point.target_input_dbm for item in new_target_points},
+                    {-20.0, -19.0},
+                )
+                self.assertEqual(
+                    len(payload["raw_points"]["1.0"]), len(new_raw_points)
+                )
+                self.assertEqual(
+                    {
+                        row["source_power_dbm"]
+                        for row in payload["raw_points"]["1.0"]
+                    },
+                    {
+                        item.values["source_power_dbm"]
+                        for item in new_raw_points
+                    },
+                )
+                self.assertEqual(
+                    len(payload["target_mapping"]["1.0"]),
+                    len(new_target_points),
+                )
+                self.assertEqual(
+                    {
+                        row["source_power_dbm"]
+                        for row in payload["target_mapping"]["1.0"]
+                    },
+                    {
+                        item.values["source_power_dbm"]
+                        for item in new_target_points
+                    },
+                )
+                self.assertEqual(
+                    {
+                        row["source_power_dbm"]
+                        for row in payload["target_mapping"]["1.0"]
+                    },
+                    {-23.0, -22.0},
+                    "正式目标表只能来自新轮目标命中",
+                )
+                self.assertEqual(
+                    set(
+                        row["target_input_power_dbm"]
+                        for row in payload["target_mapping"]["1.0"]
+                    ),
+                    {-20.0, -19.0},
+                )
+                self.assertEqual(
+                    reopened.read_summary(sid).delivery_status,
+                    TaskDeliveryStatus.PENDING_PUBLISH,
+                )
+                if evidence is not None:
+                    evidence.snapshot_database("after_resume", db_path)
+                    progress_after = reopened.read_progress(sid)
+                    evidence.record_archive_state(
+                        "after_resume",
+                        detail=detail_after,
+                        progress=progress_after,
+                        summary=reopened.read_summary(sid),
+                    )
+                    evidence.record_ports("second_run_resume", second)
+                    evidence.observe(
+                        "new_round_first_measurement",
+                        first_measurement=second.measurements[0],
+                        measurements=second.measurements,
+                        measured_frequencies=second.measured_frequencies,
+                        frequency_counts={
+                            str(key): value
+                            for key, value in sorted(
+                                second.frequency_counts.items()
+                            )
+                        },
+                    )
+                    evidence.observe_formal_result_round(
+                        "after_resume_formal_result_round", reopened, sid
+                    )
+                    evidence.observe_publish(
+                        "after_resume_state",
+                        scan_round=progress_after.scan_round,
+                        old_points_before=old_points,
+                        old_points_after=[
+                            _c1_point_snapshot(item)
+                            for item in detail_after.points
+                            if item.point.scan_round == 1
+                        ],
+                        new_round_raw_sources=sorted(
+                            item.values["source_power_dbm"]
+                            for item in new_raw_points
+                        ),
+                        new_round_target_sources=sorted(
+                            item.values["source_power_dbm"]
+                            for item in new_target_points
+                        ),
+                        payload_target_sources=sorted(
+                            row["source_power_dbm"]
+                            for row in payload["target_mapping"]["1.0"]
+                        ),
+                        payload_raw_sources=sorted(
+                            row["source_power_dbm"]
+                            for row in payload["raw_points"]["1.0"]
+                        ),
+                        is_formal_result_complete=service_second.is_formal_result_complete(),
+                        delivery_status=_c1_json_value(
+                            reopened.read_summary(sid).delivery_status
+                        ),
+                    )
+
+    def test_closed_and_publish_only_resume_uses_zero_measurements(self):
+        store = self._open_store()
+        sid, grid = _make_task(
+            store, frequencies=(1.0, 2.0), targets=(-20.0, -19.0)
+        )
+        evidence = _c1_evidence(
+            "publish_only_closed_resume_zero_measurements",
+            test="test_closed_and_publish_only_resume_uses_zero_measurements",
+            scenario={
+                "description": "双频点已分别由轮1/轮2闭合，仅发布/已完成恢复均零采点、零上电且存储不变",
+                "frequencies": [1.0, 2.0],
+                "targets": [-20.0, -19.0],
+                "round_1_frequency": 1.0,
+                "round_2_frequency": 2.0,
+                "injected_failure": None,
+            },
+        )
+        _commit_driver_round_frequency(
+            store,
+            sid,
+            grid,
+            scan_round=1,
+            status=ScanRoundStatus.COMPLETED,
+            frequency=1.0,
+            close_round=True,
+        )
+        _commit_driver_round_frequency(
+            store,
+            sid,
+            grid,
+            scan_round=2,
+            status=ScanRoundStatus.COMPLETED,
+            frequency=2.0,
+            close_round=True,
+        )
+        if evidence is not None:
+            detail_seed = store.load_task(sid)
+            evidence.snapshot_database(
+                "before_publish_only_resume", self.db_path
+            )
+            evidence.record_archive_state(
+                "before_publish_only_resume",
+                detail=detail_seed,
+                progress=store.read_progress(sid),
+                summary=store.read_summary(sid),
+            )
+            evidence.observe_formal_result_round(
+                "before_publish_only_formal_result_round", store, sid
+            )
+            evidence.observe_publish(
+                "before_publish_only_state",
+                formal_result_round=(
+                    None
+                    if detail_seed.formal_result_round is None
+                    else detail_seed.formal_result_round.scan_round
+                ),
+                delivery_status=_c1_json_value(
+                    store.read_summary(sid).delivery_status
+                ),
+            )
+
+        instrument = _RecordingInstrument()
+        service, _ = _build_service(store, sid, grid, instrument)
+        self.assertEqual(service._plan_resume().mode, "finalize_existing")
+        payload = service.run()
+        self.assertEqual(instrument.measured_frequencies, [])
+        self.assertEqual(instrument.rf_on_calls, 0)
+        self.assertNotIn(("setup_driver",), instrument.operations)
+        self.assertNotIn(("power_on_driver",), instrument.operations)
+        self.assertEqual(
+            store.read_summary(sid).delivery_status,
+            TaskDeliveryStatus.PENDING_PUBLISH,
+        )
+        self.assertEqual(
+            set(payload["target_mapping"]), {"1.0", "2.0"}
+        )
+        before_detail = store.load_task(sid)
+        before_progress = store.read_progress(sid)
+        if evidence is not None:
+            evidence.snapshot_database(
+                "after_publish_only_resume", self.db_path
+            )
+            evidence.record_archive_state(
+                "after_publish_only_resume",
+                detail=before_detail,
+                progress=before_progress,
+                summary=store.read_summary(sid),
+            )
+            evidence.record_ports("publish_only_resume", instrument)
+            evidence.observe_formal_result_round(
+                "after_publish_only_formal_result_round", store, sid
+            )
+            evidence.observe_publish(
+                "after_publish_only_state",
+                plan_mode="finalize_existing",
+                measured_frequencies=instrument.measured_frequencies,
+                rf_on_calls=instrument.rf_on_calls,
+                operations=instrument.operations,
+                payload_target_mapping_sources={
+                    frequency: sorted(
+                        row["source_power_dbm"] for row in rows
+                    )
+                    for frequency, rows in payload["target_mapping"].items()
+                },
+                payload_raw_point_sources={
+                    frequency: sorted(
+                        row["source_power_dbm"] for row in rows
+                    )
+                    for frequency, rows in payload["raw_points"].items()
+                },
+                is_formal_result_complete=service.is_formal_result_complete(),
+                delivery_status=_c1_json_value(
+                    store.read_summary(sid).delivery_status
+                ),
+                progress=_c1_progress_snapshot(before_progress),
+            )
+
+        instrument2 = _RecordingInstrument()
+        service2, _ = _build_service(
+            self._open_store(), sid, grid, instrument2
+        )
+        self.assertEqual(service2._plan_resume().mode, "complete_existing")
+        repeated = service2.run()
+        self.assertEqual(repeated, payload)
+        self.assertEqual(instrument2.measured_frequencies, [])
+        self.assertEqual(instrument2.rf_on_calls, 0)
+        self.assertNotIn(("setup_driver",), instrument2.operations)
+        self.assertNotIn(("power_on_driver",), instrument2.operations)
+        self.assertEqual(store.load_task(sid), before_detail)
+        self.assertEqual(store.read_progress(sid), before_progress)
+        self.assertEqual(
+            store.read_summary(sid).delivery_status,
+            TaskDeliveryStatus.PENDING_PUBLISH,
+        )
+
+        readonly = self._open_store(read_only=True)
+        instrument3 = _RecordingInstrument()
+        service3, _ = _build_service(
+            readonly, sid, grid, instrument3
+        )
+        self.assertEqual(service3._plan_resume().mode, "complete_existing")
+        self.assertEqual(service3.run(), payload)
+        self.assertEqual(instrument3.measured_frequencies, [])
+        self.assertEqual(instrument3.rf_on_calls, 0)
+        self.assertNotIn(("setup_driver",), instrument3.operations)
+        self.assertNotIn(("power_on_driver",), instrument3.operations)
+        self.assertEqual(
+            store.read_summary(sid).delivery_status,
+            TaskDeliveryStatus.PENDING_PUBLISH,
+        )
+        if evidence is not None:
+            evidence.record_ports(
+                "idempotent_complete_existing_repeat", instrument2
+            )
+            evidence.record_ports(
+                "readonly_complete_existing_repeat", instrument3
+            )
+            evidence.snapshot_database("after_zero_measurement_repeats", self.db_path)
+            evidence.record_archive_state(
+                "after_zero_measurement_repeats",
+                detail=store.load_task(sid),
+                progress=store.read_progress(sid),
+                summary=store.read_summary(sid),
+            )
+            evidence.observe_publish(
+                "after_zero_measurement_repeats_state",
+                repeated_payload_equal=repeated == payload,
+                readonly_payload_equal=True,
+                repeat_measured_frequencies=instrument2.measured_frequencies,
+                repeat_rf_on_calls=instrument2.rf_on_calls,
+                readonly_measured_frequencies=instrument3.measured_frequencies,
+                readonly_rf_on_calls=instrument3.rf_on_calls,
+                delivery_status=_c1_json_value(
+                    store.read_summary(sid).delivery_status
+                ),
+            )
 
 
 if __name__ == "__main__":

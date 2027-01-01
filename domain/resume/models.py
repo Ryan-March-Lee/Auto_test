@@ -1111,42 +1111,40 @@ def _driver_frequency_round_views(
 
     同一频点取包含有效已提交点（target 或 raw）的最新轮次（包含未完成轮与
     保护中止轮），不向更旧轮次回退拼接。该最新轮本身还必须完整有效且非保护；
-    目标覆盖全部冻结目标输入且同一轮内存在有效 raw probe 才能闭合。
+    目标覆盖全部冻结目标输入且同一轮内存在有效 raw probe 才能闭合。最新轮的
+    状态行缺失时返回 ``None``，不从未知状态推断完成，也不回填缺失轮次。
     """
     valid_points = tuple(
         item for item in point_items if item.is_valid_measured_point
     )
     target_set = set(grid.target_inputs_dbm)
+    round_map = {item.scan_round: item for item in round_items}
     views: dict[float, tuple[ScanRound | None, bool, bool]] = {}
     for frequency in grid.frequencies:
-        relevant_rounds = sorted(
+        point_round_ids = sorted(
             {
-                item.scan_round: item
-                for item in round_items
-                if any(
-                    point.point.scan_round == item.scan_round
-                    and point.point.frequency_ghz == frequency
-                    and point.point.kind in (POINT_KIND_TARGET, POINT_KIND_DRIVER_RAW)
-                    for point in valid_points
-                )
-            }.values(),
-            key=lambda item: item.scan_round,
+                point.point.scan_round
+                for point in valid_points
+                if point.point.frequency_ghz == frequency
+                and point.point.kind in (POINT_KIND_TARGET, POINT_KIND_DRIVER_RAW)
+            }
         )
-        if not relevant_rounds:
+        if not point_round_ids:
             views[frequency] = (None, False, False)
             continue
-        latest = relevant_rounds[-1]
+        latest_round_number = point_round_ids[-1]
+        latest = round_map.get(latest_round_number)
         covered_targets = {
             point.point.target_input_dbm
             for point in valid_points
-            if point.point.scan_round == latest.scan_round
+            if point.point.scan_round == latest_round_number
             and point.point.frequency_ghz == frequency
             and point.point.kind == POINT_KIND_TARGET
             and point.point.target_input_dbm in target_set
         }
         targets_complete = target_set <= covered_targets
         raw_present = any(
-            point.point.scan_round == latest.scan_round
+            point.point.scan_round == latest_round_number
             and point.point.frequency_ghz == frequency
             and point.point.kind == POINT_KIND_DRIVER_RAW
             for point in valid_points
@@ -1154,7 +1152,7 @@ def _driver_frequency_round_views(
         raw_support_complete = raw_present and driver_mapping_frequency_round_has_distinct_raw_support(
             valid_points,
             frequency_ghz=frequency,
-            scan_round=latest.scan_round,
+            scan_round=latest_round_number,
             target_inputs_dbm=grid.target_inputs_dbm,
         )
         views[frequency] = (latest, targets_complete, raw_support_complete)

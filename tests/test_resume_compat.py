@@ -902,6 +902,103 @@ class WholeRunDeletionIndependenceTests(_TreeFixture):
         self.assertFalse(hasattr(RunHistoryService, "delete_task"))
 
 
+class LegacyDriverArchiveReadOnlyStateTests(unittest.TestCase):
+    """旧驱放映射档缺失轮次状态时只读兼容，不推断、不回填、不改写文件。"""
+
+    def test_old_driver_mapping_archive_without_round_state_stays_read_only(self):
+        from application.dto.resume import (
+            CreateResumeTaskRequest,
+            FrozenDocument,
+            FrozenDocumentKind,
+        )
+        from domain.resume.models import (
+            POINT_KIND_DRIVER_RAW,
+            CommittedPoint,
+            CompletionMarkers,
+            LogicalPointIdentity,
+            PlannedMeasurementGrid,
+            ScanRound,
+            ScanRoundStatus,
+            StageTaskIdentity,
+        )
+        from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "resume.sqlite3"
+            store = SqliteResumeStore(db_path, create_schema=True)
+            run_id = "20261225T020304Z_legacy01"
+            identity = StageTaskIdentity.create(run_id, STAGE_DRIVER_MAPPING)
+            sid = identity.stage_task_id
+            grid = PlannedMeasurementGrid(
+                stage_task_id=sid,
+                stage=STAGE_DRIVER_MAPPING,
+                frequencies=(1.0,),
+                target_inputs_dbm=(-20.0,),
+            )
+            store.create_task(
+                CreateResumeTaskRequest(
+                    identity=identity,
+                    grid=grid,
+                    created_at=CREATED_AT_TEXT,
+                    frozen_documents=(
+                        FrozenDocument(
+                            stage_task_id=sid,
+                            kind=FrozenDocumentKind.CONFIG,
+                            schema_version="1.0",
+                            body=b'{"stage": "driver_mapping"}',
+                        ),
+                    ),
+                )
+            )
+            store.commit_point(
+                sid,
+                CommittedPoint(
+                    point=LogicalPointIdentity(
+                        stage_task_id=sid,
+                        measurement_type="driver_power_mapping",
+                        scan_round=1,
+                        frequency_ghz=1.0,
+                        kind=POINT_KIND_DRIVER_RAW,
+                        source_power_dbm=-21.0,
+                    ),
+                    values={
+                        "source_power_dbm": -21.0,
+                        "driver_output_power_dbm": -20.0,
+                        "gain_db": 1.0,
+                        "analyzer_raw_dbm": -30.0,
+                    },
+                    valid=True,
+                    complete=True,
+                ),
+                markers=CompletionMarkers(stage_task_id=sid, scan_round=1),
+                scan_round=ScanRound(
+                    stage_task_id=sid,
+                    scan_round=1,
+                    status=ScanRoundStatus.IN_PROGRESS,
+                    started_at=CREATED_AT_TEXT,
+                    ended_at=None,
+                ),
+            )
+            with store._transaction() as connection:
+                connection.execute(
+                    "DELETE FROM scan_rounds WHERE stage_task_id = ?", (sid,)
+                )
+            before = db_path.read_bytes()
+
+            readonly = SqliteResumeStore(
+                db_path, read_only=True, create_schema=False
+            )
+            self.assertEqual(len(readonly.list_tasks()), 1)
+            detail = readonly.load_task(sid)
+            self.assertEqual(detail.rounds, ())
+            self.assertEqual(len(detail.points), 1)
+            self.assertEqual(detail.points[0].point.scan_round, 1)
+            self.assertEqual(readonly.read_progress(sid).scan_round, 1)
+            self.assertEqual(db_path.read_bytes(), before)
+            self.assertEqual(readonly.load_task(sid).rounds, ())
+            self.assertEqual(db_path.read_bytes(), before)
+
+
 class ResultReportStateCompatibilityTests(unittest.TestCase):
     def test_result_report_state_adds_pending_backward_compatibly(self):
         for value in ("available", "not_applicable", "missing", "unavailable"):

@@ -412,6 +412,150 @@ class FormalResultGoldenTests(unittest.TestCase):
                 self.assertEqual(len(repo.list_results(stage)), 1)
 
 
+class DriverSourceRoundCompatibilityTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def _build_driver_store(self, name):
+        db_path = self.root / name / "resume.sqlite3"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        store = SqliteResumeStore(db_path, create_schema=True)
+        sid = f"{RUN_ID}:driver_mapping"
+        grid = PlannedMeasurementGrid(
+            stage_task_id=sid,
+            stage="driver_mapping",
+            frequencies=(1.0,),
+            target_inputs_dbm=(-10.0,),
+        )
+        _create_task(store, "driver_mapping", grid, {})
+        return store, sid, grid
+
+    @staticmethod
+    def _raw_point(sid, scan_round, source):
+        output = -10.0
+        return CommittedPoint(
+            point=LogicalPointIdentity(
+                stage_task_id=sid,
+                measurement_type="driver_power_mapping",
+                scan_round=scan_round,
+                frequency_ghz=1.0,
+                kind=POINT_KIND_DRIVER_RAW,
+                source_power_dbm=source,
+            ),
+            values={
+                "source_power_dbm": source,
+                "driver_output_power_dbm": output,
+                "gain_db": output - source,
+                "analyzer_raw_dbm": output - 10.0,
+            },
+            valid=True,
+            complete=True,
+        )
+
+    @staticmethod
+    def _target_point(sid, scan_round, source):
+        return CommittedPoint(
+            point=LogicalPointIdentity(
+                stage_task_id=sid,
+                measurement_type="driver_power_mapping",
+                scan_round=scan_round,
+                frequency_ghz=1.0,
+                target_input_dbm=-10.0,
+                kind=POINT_KIND_TARGET,
+            ),
+            values={
+                "target_input_power_dbm": -10.0,
+                "source_power_dbm": source,
+                "driver_output_power_dbm": -10.0,
+                "gain_db": -10.0 - source,
+            },
+            valid=True,
+            complete=True,
+        )
+
+    def test_driver_source_rounds_reject_cross_round_and_missing_round_status(self):
+        from application.ports.resume_store import ResumeStoreError
+
+        # 1) 旧完整轮存在，但更高位置新轮只有 target 没有同轮 raw：不得回退旧轮拼接。
+        store, sid, _grid = self._build_driver_store("cross-round")
+        markers1 = CompletionMarkers(
+            stage_task_id=sid,
+            scan_round=1,
+            completed_frequencies=(1.0,),
+            completed_target_points=((1.0, -10.0),),
+        )
+        _commit_point(
+            store, sid, self._raw_point(sid, 1, -11.0),
+            CompletionMarkers(stage_task_id=sid, scan_round=1),
+            completed_round=False,
+        )
+        _commit_point(
+            store, sid, self._target_point(sid, 1, -11.0),
+            markers1,
+            completed_round=True,
+        )
+        good_snapshot = store.read_formal_publish_snapshot(sid)
+        self.assertEqual(
+            dict(good_snapshot["source_rounds"]), {"1.0": 1}
+        )
+        _commit_point(
+            store, sid, self._target_point(sid, 2, -12.0),
+            CompletionMarkers(
+                stage_task_id=sid,
+                scan_round=2,
+                completed_target_points=((1.0, -10.0),),
+            ),
+            completed_round=False,
+        )
+        snapshot = store.read_formal_publish_snapshot(sid)
+        self.assertIsNone(
+            snapshot["source_rounds"],
+            "不得跨轮回退旧完整轮的 raw 与新轮 target 拼接",
+        )
+        self.assertEqual(snapshot["source_round_error"], "missing_source_round")
+
+        # 2) 更高位置只有点事实而缺少轮次状态：不推断、不回填、不回退旧完成轮。
+        store2, sid2, _grid2 = self._build_driver_store("missing-round-status")
+        markers2 = CompletionMarkers(
+            stage_task_id=sid2,
+            scan_round=1,
+            completed_frequencies=(1.0,),
+            completed_target_points=((1.0, -10.0),),
+        )
+        _commit_point(
+            store2, sid2, self._raw_point(sid2, 1, -11.0),
+            CompletionMarkers(stage_task_id=sid2, scan_round=1),
+            completed_round=False,
+        )
+        _commit_point(
+            store2, sid2, self._target_point(sid2, 1, -11.0),
+            markers2,
+            completed_round=True,
+        )
+        _commit_point(
+            store2, sid2, self._raw_point(sid2, 2, -12.0),
+            CompletionMarkers(stage_task_id=sid2, scan_round=2),
+            completed_round=False,
+        )
+        with store2._transaction() as connection:
+            connection.execute(
+                "DELETE FROM scan_rounds WHERE stage_task_id = ? AND scan_round = 2",
+                (sid2,),
+            )
+        snapshot2 = store2.read_formal_publish_snapshot(sid2)
+        self.assertIsNone(snapshot2["source_rounds"])
+        self.assertEqual(
+            snapshot2["source_round_error"], "missing_source_round"
+        )
+        self.assertEqual(
+            [item.scan_round for item in store2.load_task(sid2).rounds], [1]
+        )
+        with self.assertRaises(ResumeStoreError):
+            store2.read_formal_result_round(sid2)
+
+
 class CanonicalContractTests(unittest.TestCase):
     def _cable_snapshot(self):
         return {

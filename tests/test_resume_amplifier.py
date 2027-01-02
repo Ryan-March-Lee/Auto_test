@@ -2317,6 +2317,219 @@ class AmplifierS24ReviewFindingsRegressionTests(unittest.TestCase):
             self.assertEqual(len(new_points), 8, "第二实例 checkpoint-only 提交必须使用全新轮次")
 
 
+class AmplifierD2ProtectionPersistenceFailureTests(unittest.TestCase):
+    """D2：保护记录写失败与触发后落库前中断一律 fail-closed，且不留可续测后门。"""
+
+    @staticmethod
+    def _fail_save_protection(error_text: str, real_save):
+        """只让“保护触发事实”写入失败：风险窗口开始前的 armed 写入照常真实落库。
+
+        这正模拟“落库前中断/触发写失败”边界：armed 事实已显式持久化，恢复侧据此
+        fail-closed；若把 armed 写入也当成可选 best-effort，才会留下 fail-open 后门。
+        """
+
+        def _raiser(stage_task_id, protection):
+            if not protection.triggered:
+                return real_save(stage_task_id, protection)
+            raise ResumeStoreError(
+                error_text, stage_task_id=stage_task_id, operation="save_protection"
+            )
+
+        return _raiser
+
+    def _amp_inputs(self):
+        return _make_inputs(
+            frequencies=(1.0, 2.0),
+            powers=(-20.0, -15.0, -10.0, -5.0),
+            max_input_power_dbm=10.0,
+        )
+
+    def test_d2_protection_record_write_failure_leaves_trace_and_blocks_resume(self):
+        inputs = self._amp_inputs()
+        sid = build_stage_task_id(RUN_ID, "amplifier")
+        with tempfile.TemporaryDirectory() as tmp:
+            grid = _planned_grid(sid, inputs)
+            store, sid = _make_store(tmp, grid)
+            sink = _Sink()
+            inst = _Instrument()
+            with patch.object(
+                store, "save_protection", side_effect=self._fail_save_protection("模拟保护事实写入失败", store.save_protection)
+            ), patch(
+                "application.measurements.amplifier_service.plan_amplifier_run_points",
+                return_value=_protection_plans_for(inputs, 2.0, 1),
+            ):
+                with self.assertRaises(AmplifierProtectionError) as caught:
+                    _service(inputs, inst, store, sid, grid, sink=sink).run()
+            self.assertEqual(caught.exception.reason_code, "protection_persist_failed")
+            # 写失败路径照常报警 + 安全清理；保护轮绝不进入正式曲线。
+            self.assertTrue(
+                [e for e in sink.of_type(MessageEvent) if getattr(e, "level", None) == "error"]
+            )
+            self.assertGreaterEqual(inst.rf_off_calls, 1)
+            self.assertGreaterEqual(inst.power_off_calls, 1)
+            self.assertGreaterEqual(inst.close_calls, 1)
+            # 触发保护行确实未落库（触发写失败），但 armed 风险窗口事实已显式持久化，
+            # 且回退落了一条 PROTECTION_ABORTED 轮作为独立触发证据。
+            protection_after = store.read_summary(sid).protection
+            self.assertIsNotNone(protection_after)
+            self.assertFalse(protection_after.triggered)
+            self.assertTrue(protection_after.armed)
+            self.assertEqual(store.load_task(sid).attempts, ())
+            self.assertTrue(
+                [
+                    r for r in store.load_task(sid).rounds
+                    if r.status is ScanRoundStatus.PROTECTION_ABORTED
+                ]
+            )
+
+            # 续测必须 fail-closed：保护状态无法确认；零仪器动作、零采点、存档不改写。
+            points_before = store.load_task(sid).points
+            rounds_before = store.load_task(sid).rounds
+            inst_resume = _Instrument()
+            with self.assertRaises(AmplifierProtectionError) as resumed:
+                _service(inputs, inst_resume, store, sid, grid)._plan_resume()
+            self.assertEqual(resumed.exception.reason_code, "protection_state_unknown")
+            self.assertEqual(inst_resume.rf_on_calls, 0)
+            self.assertEqual(inst_resume.power_on_calls, 0)
+            self.assertEqual(inst_resume.measured_points, [])
+            # 拒绝不改写存档（无回填、点数/轮次不变），armed 风险窗口事实仍在。
+            protection_now = store.read_summary(sid).protection
+            self.assertIsNotNone(protection_now)
+            self.assertTrue(protection_now.armed)
+            self.assertEqual(store.load_task(sid).points, points_before)
+            self.assertEqual(store.load_task(sid).rounds, rounds_before)
+
+    def test_d2_protection_trigger_in_lease_with_write_failure_blocks_after_attempt_close(self):
+        from infrastructure.persistence.resume_session_lock import ResumeSessionLease
+
+        inputs = self._amp_inputs()
+        sid = build_stage_task_id(RUN_ID, "amplifier")
+        with tempfile.TemporaryDirectory() as tmp:
+            grid = _planned_grid(sid, inputs)
+            store, sid = _make_store(tmp, grid)
+            with ResumeSessionLease(Path(tmp), RUN_ID, store) as lease:
+                lease.start_attempt(sid)
+                with patch.object(
+                    store, "save_protection",
+                    side_effect=self._fail_save_protection("模拟触发后落库前中断", store.save_protection),
+                ), patch(
+                    "application.measurements.amplifier_service.plan_amplifier_run_points",
+                    return_value=_protection_plans_for(inputs, 2.0, 1),
+                ):
+                    with self.assertRaises(AmplifierProtectionError) as caught:
+                        _service(inputs, _Instrument(), store, sid, grid).run()
+                self.assertEqual(caught.exception.reason_code, "protection_persist_failed")
+                # 租约持有方按保护触发收尾本次尝试（触发事实落到 attempts）。
+                lease.close_attempt(sid, kind=InterruptionKind.PROTECTION_TRIGGERED)
+            detail = store.load_task(sid)
+            self.assertTrue(
+                any(a.outcome is AttemptOutcome.PROTECTION_ABORTED for a in detail.attempts)
+            )
+            protection_after = store.read_summary(sid).protection
+            self.assertIsNotNone(protection_after)
+            self.assertFalse(protection_after.triggered)
+            self.assertTrue(protection_after.armed)
+            self.assertIs(
+                store.read_summary(sid).resume_state,
+                ResumeLifecycleState.PROTECTION_BLOCKED,
+            )
+            inst_resume = _Instrument()
+            with self.assertRaises(AmplifierProtectionError) as resumed:
+                _service(inputs, inst_resume, store, sid, grid)._plan_resume()
+            self.assertEqual(resumed.exception.reason_code, "protection_state_unknown")
+            self.assertEqual(inst_resume.rf_on_calls, 0)
+            self.assertEqual(inst_resume.measured_points, [])
+
+    def test_d2_contradictory_protection_row_with_round_evidence_blocks_service_resume(self):
+        inputs = self._amp_inputs()
+        sid = build_stage_task_id(RUN_ID, "amplifier")
+        with tempfile.TemporaryDirectory() as tmp:
+            grid = _planned_grid(sid, inputs)
+            store, sid = _make_store(tmp, grid)
+            store.save_protection(
+                sid,
+                ProtectionRecord(
+                    stage_task_id=sid, triggered=False, active=False, operator_cleared=False
+                ),
+            )
+            store.save_scan_round(
+                sid,
+                ScanRound(
+                    stage_task_id=sid,
+                    scan_round=1,
+                    status=ScanRoundStatus.PROTECTION_ABORTED,
+                    started_at=ROUND_STARTED,
+                    ended_at=_utc_now(),
+                    protection_triggered=True,
+                ),
+            )
+            inst_resume = _Instrument()
+            with self.assertRaises(AmplifierProtectionError) as resumed:
+                _service(inputs, inst_resume, store, sid, grid)._plan_resume()
+            self.assertEqual(resumed.exception.reason_code, "protection_state_unknown")
+            self.assertEqual(inst_resume.rf_on_calls, 0)
+            self.assertEqual(inst_resume.measured_points, [])
+
+    def test_d2_protection_message_sink_raises_keeps_armed_true_and_blocks_resume(self):
+        """触发越限后 MessageEvent 回调抛异常：armed 不得被 finally 清掉，恢复仍 fail-closed。"""
+        from domain.resume.models import (
+            PROTECTION_STATE_UNKNOWN,
+            resolve_protection_state,
+        )
+
+        inputs = _make_inputs(
+            frequencies=(2.0,),
+            powers=(-20.0, -15.0, -10.0, -5.0),
+            max_input_power_dbm=10.0,
+        )
+        sid = build_stage_task_id(RUN_ID, "amplifier")
+        with tempfile.TemporaryDirectory() as tmp:
+            grid = _planned_grid(sid, inputs)
+            store, sid = _make_store(tmp, grid)
+            sink = _Sink()
+            inst = _Instrument()
+
+            def raise_on_protection_message(event):
+                if isinstance(event, MessageEvent) and "DUT 输入保护触发" in str(
+                    getattr(event, "message", "")
+                ):
+                    raise RuntimeError("模拟保护触发消息回调异常")
+
+            sink.on_publish = raise_on_protection_message
+            with patch(
+                "application.measurements.amplifier_service.plan_amplifier_run_points",
+                return_value=_protection_plans_for(inputs, 2.0, 0),
+            ):
+                with self.assertRaises(RuntimeError) as caught:
+                    _service(inputs, inst, store, sid, grid, sink=sink).run()
+            self.assertIn("消息回调异常", str(caught.exception))
+            # 状态不变量：越限必须先置不可清除状态，回调异常时 finally 不再 disarm。
+            protection = store.read_summary(sid).protection
+            self.assertIsNotNone(protection)
+            self.assertTrue(protection.armed, "回调异常不得把 armed 清成 False（否则恢复 fail-open）")
+            self.assertFalse(protection.triggered)
+            # 无触发记录时解析为 unknown；后续续测入口即拒绝且零仪器动作/采点。
+            summary = store.read_summary(sid)
+            detail = store.load_task(sid)
+            resolution = resolve_protection_state(
+                protection,
+                stage="amplifier",
+                resume_state=summary.resume_state,
+                rounds=detail.rounds,
+                attempts=detail.attempts,
+                last_interruption=summary.last_interruption,
+            )
+            self.assertEqual(resolution.status, PROTECTION_STATE_UNKNOWN)
+            self.assertTrue(resolution.blocks_resume)
+            inst_resume = _Instrument()
+            with self.assertRaises(AmplifierProtectionError) as resumed:
+                _service(inputs, inst_resume, store, sid, grid)._plan_resume()
+            self.assertEqual(resumed.exception.reason_code, "protection_state_unknown")
+            self.assertEqual(inst_resume.rf_on_calls, 0)
+            self.assertEqual(inst_resume.power_on_calls, 0)
+            self.assertEqual(inst_resume.measured_points, [])
+
+
 class AmplifierS24ReviewFinalRegressionTests(unittest.TestCase):
     """review-final 独审 B2（公开扫描旁路）与 B1 同族（缺 marker 闭合分裂）持久回归。"""
 

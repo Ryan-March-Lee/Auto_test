@@ -1716,7 +1716,15 @@ class ProgressSnapshot:
 
 @dataclass(frozen=True)
 class ProtectionRecord:
-    """保护触发/清除状态；未由操作者排除并记录清除时禁止直接续测。"""
+    """保护触发/清除状态；未由操作者排除并记录清除时禁止直接续测。
+
+    ``armed`` 是显式持久化的“保护状态可能变化”窗口标记：具有保护风险的测量扫描
+    开始前置 ``True``，确认本次未触发保护的安全结束（正常完成/普通停止/读数故障）
+    后复位 ``False``。``triggered=False`` 且保护行存在只构成占位事实，真正“已知
+    未触发”还要求 ``armed=False``；保护行缺失（旧档/写失败/触发后未持久化）一律
+    视为未知并 fail-closed。旧 schema 无 ``armed`` 列时，读出的保护适用事实按
+    ``armed=True``（不可确认）处理，安全门在创建端口/尝试之前即拒绝。
+    """
 
     stage_task_id: str
     triggered: bool
@@ -1726,12 +1734,14 @@ class ProtectionRecord:
     triggered_round: int | None = None
     triggered_point: LogicalPointIdentity | None = None
     cleared_at: str | None = None
+    armed: bool = False
 
     def __post_init__(self) -> None:
         _run_id, stage = parse_stage_task_id(self.stage_task_id)
         _require_bool(self.triggered, "triggered")
         _require_bool(self.active, "active")
         _require_bool(self.operator_cleared, "operator_cleared")
+        _require_bool(self.armed, "armed")
         if not self.triggered:
             if self.active or self.operator_cleared:
                 raise ResumeContractError("未触发保护不能处于活动或已清除状态")
@@ -2690,7 +2700,8 @@ def evaluate_measurement_completion(
         except ResumeContractError:
             complete_valid_round_exists = False
     protection_cleared = protection is None or (
-        not protection.active
+        not protection.armed
+        and not protection.active
         and (not protection.triggered or protection.operator_cleared)
     )
     reasons: list[str] = []
@@ -2833,6 +2844,208 @@ class AttemptRecord:
                 raise ResumeContractError("停止或保护中止尝试必须有结束时间")
 
 
+# ---------------------------------------------------------------------------
+# 保护状态解析（保护行缺失/矛盾/无法确认一律视为未知并 fail-closed）
+# ---------------------------------------------------------------------------
+
+PROTECTION_STATE_NOT_TRIGGERED = "not_triggered"
+PROTECTION_STATE_ACTIVE = "active"
+PROTECTION_STATE_CLEARED = "cleared"
+PROTECTION_STATE_UNKNOWN = "unknown"
+
+PROTECTION_REASON_RECORD_MISSING = "protection_record_missing"
+PROTECTION_REASON_STATE_CONTRADICTION = "protection_state_contradiction"
+PROTECTION_REASON_RECORD_INCONSISTENT = "protection_record_inconsistent"
+PROTECTION_REASON_ACTIVE = "protection_active"
+PROTECTION_REASON_ARMED = "protection_state_armed"
+
+# 只有实际会触发 DUT 输入功率保护的阶段才要求显式“已知未触发”事实；其余阶段
+# 的保护行缺失按“不适用”处理。当前生产实现中只有主功放会写入保护事实。
+PROTECTION_APPLICABLE_STAGES: tuple[str, ...] = (STAGE_AMPLIFIER,)
+
+_PROTECTION_STATES: tuple[str, ...] = (
+    PROTECTION_STATE_NOT_TRIGGERED,
+    PROTECTION_STATE_ACTIVE,
+    PROTECTION_STATE_CLEARED,
+    PROTECTION_STATE_UNKNOWN,
+)
+
+
+def _coerce_or_none(value: Any, enum_type: type[Enum]) -> Any:
+    if value is None or isinstance(value, enum_type):
+        return value
+    if isinstance(value, str):
+        try:
+            return enum_type(value)
+        except ValueError:
+            return None
+    return None
+
+
+@dataclass(frozen=True)
+class ProtectionResolution:
+    """保护状态解析结果；``blocks_resume`` 为真时调用方必须保留存档并阻止续测。
+
+    该结果只由持久事实推导，不推测、不回填缺失的保护状态。保护行缺失但存在
+    “保护曾触发”的独立证据（中止轮次/中止尝试/保护中断/``PROTECTION_BLOCKED``
+    生命周期）时判为 ``unknown``（fail-closed）；保护行与证据矛盾时同样判为
+    ``unknown``。
+    """
+
+    status: str
+    protection: ProtectionRecord | None
+    evidence: tuple[str, ...] = ()
+    reasons: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.status not in _PROTECTION_STATES:
+            raise ResumeContractError(f"未知保护状态: {self.status!r}")
+        if self.protection is not None and not isinstance(self.protection, ProtectionRecord):
+            raise ResumeContractError("protection 必须是 ProtectionRecord 或 None")
+        if self.status == PROTECTION_STATE_ACTIVE and not self.reasons:
+            raise ResumeContractError("活动保护必须给出阻止原因")
+        if self.status == PROTECTION_STATE_UNKNOWN and not self.reasons:
+            raise ResumeContractError("未知保护状态必须给出阻止原因")
+        object.__setattr__(self, "evidence", tuple(self.evidence))
+        object.__setattr__(self, "reasons", tuple(self.reasons))
+
+    @property
+    def is_unknown(self) -> bool:
+        return self.status == PROTECTION_STATE_UNKNOWN
+
+    @property
+    def blocks_resume(self) -> bool:
+        """活动保护或保护无法确认时必须阻止续测。"""
+        return self.status in (PROTECTION_STATE_ACTIVE, PROTECTION_STATE_UNKNOWN)
+
+    @property
+    def cleared(self) -> bool:
+        """能够确认保护未触发（或已由操作者明确清除）时才为真。"""
+        return self.status in (PROTECTION_STATE_NOT_TRIGGERED, PROTECTION_STATE_CLEARED)
+
+
+def protection_trigger_evidence(
+    protection: ProtectionRecord | None,
+    *,
+    resume_state: ResumeLifecycleState | str | None = None,
+    rounds: Iterable[Any] = (),
+    attempts: Iterable[Any] = (),
+    last_interruption: Any = None,
+) -> tuple[str, ...]:
+    """收集“保护曾触发”的独立持久证据；不推断、不回填缺失的保护状态。"""
+    evidence: list[str] = []
+
+    def _add(code: str) -> None:
+        if code not in evidence:
+            evidence.append(code)
+
+    if protection is not None and protection.triggered:
+        _add("protection_record_triggered")
+    state = _coerce_or_none(resume_state, ResumeLifecycleState)
+    if state is ResumeLifecycleState.PROTECTION_BLOCKED:
+        _add("resume_state_protection_blocked")
+    for item in rounds:
+        if getattr(item, "protection_triggered", False) or _coerce_or_none(
+            getattr(item, "status", None), ScanRoundStatus
+        ) is ScanRoundStatus.PROTECTION_ABORTED:
+            _add("scan_round_protection_aborted")
+            break
+    for item in attempts:
+        if _coerce_or_none(
+            getattr(item, "outcome", None), AttemptOutcome
+        ) is AttemptOutcome.PROTECTION_ABORTED:
+            _add("attempt_protection_aborted")
+            break
+    interruption = last_interruption
+    if _coerce_or_none(
+        getattr(interruption, "kind", None) if interruption is not None else None,
+        InterruptionKind,
+    ) is InterruptionKind.PROTECTION_TRIGGERED:
+        _add("last_interruption_protection_triggered")
+    return tuple(evidence)
+
+
+def resolve_protection_state(
+    protection: ProtectionRecord | None,
+    *,
+    stage: str | None = None,
+    resume_state: ResumeLifecycleState | str | None = None,
+    rounds: Iterable[Any] = (),
+    attempts: Iterable[Any] = (),
+    last_interruption: Any = None,
+) -> ProtectionResolution:
+    """唯一保护状态解析：保护事实缺失/armed 窗口/矛盾/无法确认一律 fail-closed。
+
+    - 保护适用的阶段（主功放）若缺少显式保护行（旧档/半持久化档），一律判 ``unknown``，
+      不得当作未触发或已清除，也不回填；
+    - 显式 ``triggered=False, armed=False`` 即“已知未触发”事实；
+    - ``armed=True`` 表示测量扫描进行中/保护状态未确认，恢复必须阻断；
+    - 存在独立触发证据却无触发记录时判矛盾 ``unknown``。
+    """
+    if protection is not None and not isinstance(protection, ProtectionRecord):
+        raise ResumeContractError("protection 必须是 ProtectionRecord 或 None")
+    evidence = protection_trigger_evidence(
+        protection,
+        resume_state=resume_state,
+        rounds=rounds,
+        attempts=attempts,
+        last_interruption=last_interruption,
+    )
+    applicable = stage in PROTECTION_APPLICABLE_STAGES
+    if protection is None:
+        if evidence or applicable:
+            # 保护行缺失（旧档/半持久化/写失败）：不得当作未触发或已清除。
+            return ProtectionResolution(
+                PROTECTION_STATE_UNKNOWN,
+                None,
+                evidence,
+                (PROTECTION_REASON_RECORD_MISSING,),
+            )
+        return ProtectionResolution(PROTECTION_STATE_NOT_TRIGGERED, None, evidence)
+    if protection.triggered:
+        if protection.active and not protection.operator_cleared:
+            return ProtectionResolution(
+                PROTECTION_STATE_ACTIVE,
+                protection,
+                evidence,
+                (PROTECTION_REASON_ACTIVE,),
+            )
+        if not protection.active and protection.operator_cleared:
+            if protection.armed:
+                # 已清除保护上的新一轮测量风险窗口：状态未确认，恢复阻断。
+                return ProtectionResolution(
+                    PROTECTION_STATE_UNKNOWN,
+                    protection,
+                    evidence,
+                    (PROTECTION_REASON_ARMED,),
+                )
+            return ProtectionResolution(PROTECTION_STATE_CLEARED, protection, evidence)
+        return ProtectionResolution(
+            PROTECTION_STATE_UNKNOWN,
+            protection,
+            evidence,
+            (PROTECTION_REASON_RECORD_INCONSISTENT,),
+        )
+    contradiction = tuple(
+        code for code in evidence if code != "protection_record_triggered"
+    )
+    if contradiction:
+        return ProtectionResolution(
+            PROTECTION_STATE_UNKNOWN,
+            protection,
+            evidence,
+            (PROTECTION_REASON_STATE_CONTRADICTION,),
+        )
+    if protection.armed:
+        return ProtectionResolution(
+            PROTECTION_STATE_UNKNOWN,
+            protection,
+            evidence,
+            (PROTECTION_REASON_ARMED,),
+        )
+    return ProtectionResolution(PROTECTION_STATE_NOT_TRIGGERED, protection, evidence)
+
+
 @dataclass(frozen=True)
 class RecoveryRecord:
     """一次恢复事实；必须由显式继续并经安全检查通过后才允许记录。"""
@@ -2960,7 +3173,18 @@ __all__ = [
     "LogicalPointIdentity",
     "PlannedMeasurementGrid",
     "ProgressSnapshot",
+    "PROTECTION_APPLICABLE_STAGES",
+    "PROTECTION_REASON_ACTIVE",
+    "PROTECTION_REASON_ARMED",
+    "PROTECTION_REASON_RECORD_INCONSISTENT",
+    "PROTECTION_REASON_RECORD_MISSING",
+    "PROTECTION_REASON_STATE_CONTRADICTION",
+    "PROTECTION_STATE_ACTIVE",
+    "PROTECTION_STATE_CLEARED",
+    "PROTECTION_STATE_NOT_TRIGGERED",
+    "PROTECTION_STATE_UNKNOWN",
     "ProtectionRecord",
+    "ProtectionResolution",
     "PublishIntent",
     "PublishIntentStatus",
     "RecoveryPosition",
@@ -2990,6 +3214,8 @@ __all__ = [
     "measurement_type_for_stage",
     "parse_stage_task_id",
     "plan_driver_mapping_resume_rounds",
+    "protection_trigger_evidence",
+    "resolve_protection_state",
     "select_amplifier_formal_rounds",
     "select_amplifier_progress_rounds",
     "select_driver_mapping_formal_rounds",

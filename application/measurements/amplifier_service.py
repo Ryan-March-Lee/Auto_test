@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 import sys
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -88,6 +88,7 @@ from application.ports.measurement_instrument import (
 )
 from domain.resume.models import (
     POINT_KIND_TARGET,
+    PROTECTION_STATE_UNKNOWN,
     STAGE_AMPLIFIER,
     STAGE_SPECS,
     AttemptOutcome,
@@ -110,6 +111,7 @@ from domain.resume.models import (
     evaluate_measurement_completion,
     evaluate_resume_transition,
     parse_stage_task_id,
+    resolve_protection_state,
     select_amplifier_formal_rounds,
 )
 
@@ -455,7 +457,13 @@ class AmplifierMeasurementService(_Service):
             raise MeasurementError(
                 f"主功放存档交付状态为 {summary.delivery_status.value}，不允许公开直接扫频写入"
             )
-        protection_history = protection is not None and protection.triggered
+        detail = self._load_detail()
+        resolution = self._protection_resolution(summary, detail)
+        # 保护行缺失/写失败/触发后未持久化/状态矛盾：无法确认时一律拒绝，绝不按未触发放行。
+        self._reject_unknown_protection(resolution)
+        protection_history = (
+            resolution.protection is not None and resolution.protection.triggered
+        )
         if (
             summary.resume_state is not ResumeLifecycleState.PROTECTION_BLOCKED
             and not protection_history
@@ -463,7 +471,6 @@ class AmplifierMeasurementService(_Service):
             # 未受保护一般扫描兼容（保护从未触发且当前非保护阻断生命周期）。
             return
 
-        detail = self._load_detail()
         handshake = self._lease_authorized_resume(detail, summary)
         if handshake is None:
             self._reject_direct_protection_resume(summary, protection, detail)
@@ -608,11 +615,17 @@ class AmplifierMeasurementService(_Service):
                 "voltages": [], "currents": [], "dc_power": [], "efficiency": []}
         point_count = max(len(planned_points), 1)
         frequency_complete = True
+        # 检测到保护越限即置真：该状态是不可清除的，必须先于任何会抛异常的回调/事件
+        # 设置，保证回调异常在 finally 里也不会把 armed 清成 False（fail-closed）。
+        protection_detected = False
         last_progress = 0.0
         baseline = None
         baseline_points = 3
         compression_type = f"{compression_value.db:g}dB"
         protection_info: dict[str, Any] | None = None
+        # 在保护监测的 RF 扫描（rf_output_on）之前显式持久化 armed；写失败即阻止本次扫描
+        # （非 best-effort），确保触发后即便事实/中止轮写入失败仍 fail-closed。
+        self._arm_protection_guard()
         try:
             self._check_cancelled()
             self.inst_ctrl.rf_output_on()
@@ -624,6 +637,11 @@ class AmplifierMeasurementService(_Service):
                 sg_power = sg_set
                 dut_input = driver_output if driver_output is not None else dut_target
                 if dut_input.dbm > maximum:
+                    # 先置“保护已检测/频点未确认不可清除”，再执行任何会抛异常的回调或
+                    # 事件发布；这样 MessageEvent/StoppedEvent sink 抛异常时，finally 仍
+                    # 保持 armed=True 而不 disarm，恢复侧解析为 unknown。
+                    protection_detected = True
+                    frequency_complete = False
                     reason_text = (
                         f"DUT 输入保护触发: {frequency} GHz, {dut_input.dbm:.2f} dBm > {maximum:.2f} dBm"
                     )
@@ -632,7 +650,6 @@ class AmplifierMeasurementService(_Service):
                         self.event_sink,
                         StoppedEvent(self.run_id, reason="DUT 输入功率保护", emergency=True),
                     )
-                    frequency_complete = False
                     trigger_point = self._protection_trigger_identity(
                         frequency, dut_target, round_number
                     )
@@ -812,6 +829,10 @@ class AmplifierMeasurementService(_Service):
                 label="扫频后的 RF 关闭",
                 defer_successful_cancellation=True,
             )
+            # 仅当本次频点已确认未触发保护（frequency_complete 为真且未检测到保护）
+            # 才复位 armed；保护触发或未确认（含回调异常）时保持 armed 事实。
+            if frequency_complete and not protection_detected:
+                self._disarm_protection_guard()
         if not frequency_complete:
             payload = self._build_protection_sweep_payload(
                 compression_type=compression_type,
@@ -882,6 +903,79 @@ class AmplifierMeasurementService(_Service):
         if self._resume_store is None or self._stage_task_id is None:
             raise MeasurementError("主功放未注入续测存档，无法读取存档明细")
         return self._resume_store.load_task(self._stage_task_id)
+
+    def _protection_resolution(self, summary: Any, detail: Any) -> Any:
+        """用持久事实解析保护状态：保护行缺失/矛盾/无法确认时判为未知。"""
+        return resolve_protection_state(
+            summary.protection,
+            stage=STAGE_AMPLIFIER,
+            resume_state=summary.resume_state,
+            rounds=getattr(detail, "rounds", ()),
+            attempts=getattr(detail, "attempts", ()),
+            last_interruption=getattr(summary, "last_interruption", None),
+        )
+
+    def _reject_unknown_protection(self, resolution: Any) -> None:
+        """保护状态无法确认：保留存档、阻止开测、端口/仪器零调用。"""
+        if resolution.status == PROTECTION_STATE_UNKNOWN:
+            raise AmplifierProtectionError(
+                "保护状态无法确认（保护记录缺失或与持久事实矛盾），"
+                "已保留存档并阻止主功放开测",
+                reason_code="protection_state_unknown",
+            )
+
+    def _arm_protection_guard(self) -> bool:
+        """在保护监测的 RF 扫描（``rf_output_on``）之前显式持久化 ``armed=True``。
+
+        该写发生在保护监测开始之前（可能晚于低功率/频率/上电等准备动作，但一定早于
+        RF 输出）且不是 best-effort：写失败会阻止本次扫描，因此保护触发后即便触发
+        记录/中止轮的写入失败，存档仍保留 ``armed`` 事实，恢复侧 fail-closed。
+        返回是否实际写入（未启用续测存档时返回 ``False``）。
+        """
+        store = self._resume_store
+        if store is None or self._stage_task_id is None:
+            return False
+        summary = store.read_summary(self._stage_task_id)
+        protection = summary.protection
+        if protection is not None and protection.armed:
+            return False
+        if protection is None:
+            protection = ProtectionRecord(
+                stage_task_id=self._stage_task_id,
+                triggered=False,
+                active=False,
+                operator_cleared=False,
+            )
+        store.save_protection(self._stage_task_id, replace(protection, armed=True))
+        persisted = store.read_summary(self._stage_task_id).protection
+        if persisted is None or not persisted.armed:
+            # 存档无法持久化 armed（例如旧档缺列）：绝不在保护状态不可确认时开测。
+            raise ResumeStoreError(
+                "保护风险窗口标记 armed 未能持久化，拒绝在保护状态不可确认时开测",
+                stage_task_id=self._stage_task_id,
+                operation="save_protection",
+            )
+        return True
+
+    def _disarm_protection_guard(self) -> None:
+        """确认本次未触发保护的安全结束后复位 ``armed=False``。
+
+        只在本次扫描已确认未触发保护（``frequency_complete`` 为真）时调用，绝不覆盖
+        触发/清除中的保护事实；复位失败保持 ``armed=True``（保守 fail-closed）。
+        """
+        store = self._resume_store
+        if store is None or self._stage_task_id is None:
+            return
+        try:
+            summary = store.read_summary(self._stage_task_id)
+            protection = summary.protection
+            if protection is None or not protection.armed:
+                return
+            store.save_protection(
+                self._stage_task_id, replace(protection, armed=False)
+            )
+        except ResumeStoreError:
+            return
 
     def _prior_closed_markers_for(self, round_number: int) -> set[float]:
         """仅通过冻结端口 ``read_progress`` 读取当前进度轮的已闭合频点标记。"""
@@ -1071,8 +1165,10 @@ class AmplifierMeasurementService(_Service):
         尝试、不推进生命周期：测量尝试的开闭由同一 ``ResumeSessionLease`` 持有者负责。
         由于 ``active=True`` 的保护记录本身使生命周期为 ``PROTECTION_BLOCKED``
         （``summary.protection.blocks_resume``），保护阻断在租约收尾 ACTIVE 尝试前后均保持。
-        若保护事实写入失败，当前轮次已可能标为 ``PROTECTION_ABORTED``；报警/停机/清理
-        由 ``_handle_storage_failure`` 与 ``finally`` 照常执行，且保护轮永不进入正式曲线。
+        保护事实写入失败时仍尽力落一条 ``PROTECTION_ABORTED`` 轮作为“保护确曾触发”的
+        独立持久证据，并以 ``AmplifierProtectionError``（``protection_persist_failed``）
+        上报，使保护状态无法确认时 fail-closed 而非被当作未触发；报警/停机/清理由
+        ``_handle_storage_failure`` 与 ``finally`` 照常执行，且保护轮永不进入正式曲线。
         """
         store = self._resume_store
         assert store is not None and self._stage_task_id is not None
@@ -1105,7 +1201,24 @@ class AmplifierMeasurementService(_Service):
                 protection_triggered=True,
             )
             # 先写保护事实再结束当前轮：即便后续轮状态写入失败，保护事实也已落库阻断。
-            store.save_protection(self._stage_task_id, record)
+            try:
+                store.save_protection(self._stage_task_id, record)
+            except ResumeStoreError as protection_error:
+                # 保护事实写入失败（含触发后落库前被中断）：仍尽力落一条
+                # ``PROTECTION_ABORTED`` 轮作为“保护确曾触发”的独立持久证据，使恢复时
+                # 无法把缺失的保护行当作未触发/已清除；随后以保护类型错误上报（保护确已
+                # 触发），让租约持有方把本次尝试收尾为 PROTECTION_ABORTED。
+                try:
+                    store.save_scan_round(self._stage_task_id, aborted_round)
+                except ResumeStoreError:
+                    pass
+                self._handle_storage_failure(protection_error)
+                raise AmplifierProtectionError(
+                    "保护事实写入失败，已保留存档并阻止后续续测: " f"{protection_error}",
+                    reason_code="protection_persist_failed",
+                    protection_result=info,
+                ) from protection_error
+            # 保护事实已落库后再结束当前轮。
             store.save_scan_round(self._stage_task_id, aborted_round)
             info["logged"] = True
             info["frequency_ghz"] = float(scanned_frequency)
@@ -1484,6 +1597,8 @@ class AmplifierMeasurementService(_Service):
         - 保护重扫起点为触发频点首个计划功率点且为新扫描轮次。
         """
         assert self._grid is not None and self._stage_task_id is not None
+        # 纵深防御：租约握手路径也不得把无法确认的保护状态当作已清除。
+        self._reject_unknown_protection(self._protection_resolution(summary, detail))
         active_attempts = [
             item for item in detail.attempts if item.outcome is AttemptOutcome.ACTIVE
         ]
@@ -1678,6 +1793,9 @@ class AmplifierMeasurementService(_Service):
                 reason_code="protection_active",
             )
         detail = self._load_detail()
+        resolution = self._protection_resolution(summary, detail)
+        # 保护状态无法确认（保护行缺失/写失败/触发后未持久化/状态矛盾）一律 fail-closed。
+        self._reject_unknown_protection(resolution)
         closed_progress = set(self._progress_closed_frequencies(detail))
         all_complete = self._all_frequencies_complete(detail)
 

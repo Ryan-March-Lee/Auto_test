@@ -2392,6 +2392,75 @@ class AdditionalSafetyIntegrationTests(_IntegrationBase):
                 # 本安全门绝不读取 source_path 打开文件或改变任务副本摘要。
                 self.assertEqual(outcome.config_sha256, store.read_summary(sid).frozen_config_sha256)
 
+    def test_d2_missing_protection_record_with_trigger_evidence_blocks_gate_zero_actions(self):
+        """D2 集成：真实 SQLite/租约下，保护行缺失但存在触发证据 → 安全门 fail-closed。"""
+        run_id = "20261226T123350Z_d2unknown"
+        freqs = (1.0, 2.0, 3.0)
+        cfg, _, _ = _valid_cfg_and_loaded(freqs, start_power=-20.0, stop_power=-14.0, step=2.0)
+        store, _ = self._create_container(run_id, freqs=freqs)
+        from application.dto import AmplifierMeasurementInputs
+
+        base_inputs = AmplifierMeasurementInputs.from_run_configuration(cfg)
+        sid = f"{run_id}:amplifier"
+        grid = planned_amplifier_grid(base_inputs, sid)
+        self._create_task(store, run_id, "amplifier", grid)
+
+        # 旧档/半提交形态：删除新建任务显式写入的保护基线行，使保护事实真实缺失。
+        with store._transaction() as connection:
+            connection.execute(
+                "DELETE FROM protection_states WHERE stage_task_id = ?", (sid,)
+            )
+        # 保护确曾触发的独立持久证据：PROTECTION_ABORTED 轮；保护行缺失（写失败/旧档形态）。
+        store.save_scan_round(
+            sid,
+            ScanRound(
+                stage_task_id=sid,
+                scan_round=1,
+                status=ScanRoundStatus.PROTECTION_ABORTED,
+                started_at="2026-12-26T11:10:00Z",
+                ended_at="2026-12-26T11:11:00Z",
+                protection_triggered=True,
+            ),
+        )
+        self.assertIsNone(store.read_summary(sid).protection)
+        detail_before = store.load_task(sid)
+        delivery_before = store.read_summary(sid).delivery_status
+
+        inst = _AmplifierInstrument(events=[])
+        gate = create_resume_safety_gate(
+            run_repository=self.repo,
+            store=store,
+            ownership=self.ownership,
+            grid=grid,
+            session_factory=lambda req: ReconnectableMeasurementSessionBinding(
+                inst, SafetyCleanupAdapter(inst)
+            ),
+            sleep_fn=lambda s: None,
+        )
+        called: list = []
+        with self.assertRaises(ResumeSafetyGateError) as caught:
+            gate.explicit_continue(
+                _options(sid),
+                measure=lambda ctx: (
+                    called.append(ctx),
+                    (_ for _ in ()).throw(AssertionError("保护未知不得进入测量")),
+                ),
+            )
+        error = caught.exception
+        self.assertEqual(error.reason_code, "safety_check_failed")
+        self.assertIn("protection_state_unknown", error.blocking_reasons)
+        self.assertIn("protection_record_missing", error.blocking_reasons)
+        # 拒绝时端口工厂/连接/尝试/采点为零。
+        self.assertEqual(called, [])
+        self.assertEqual(inst.events, [])
+        self.assertEqual(inst.rf_on_count, 0)
+        self.assertEqual(store.load_task(sid).attempts, detail_before.attempts)
+        # 存档不被改写：无回填保护行，点/轮次/交付状态不变。
+        self.assertIsNone(store.read_summary(sid).protection)
+        self.assertEqual(store.load_task(sid).points, detail_before.points)
+        self.assertEqual(store.load_task(sid).rounds, detail_before.rounds)
+        self.assertEqual(store.read_summary(sid).delivery_status, delivery_before)
+
     def test_gui_composition_default_port_factory_and_same_thread_reentrant_block(self):
         """验证 ``app/gui_runtime.create_resume_safety_gate`` 默认装配接缝（instrument_port_factory 注入）及同线程重入阻断。"""
         run_id = "20261226T123400Z_guirt"

@@ -360,6 +360,10 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         triggered INTEGER NOT NULL CHECK (triggered IN (0, 1)),
         active INTEGER NOT NULL CHECK (active IN (0, 1)),
         operator_cleared INTEGER NOT NULL CHECK (operator_cleared IN (0, 1)),
+        -- ``armed`` 是显式持久化的保护风险窗口标记（测量扫描期间为 1）；与触发/清除
+        -- 正交，用于区分“已知未触发”与“保护状态未确认”。旧 schema 缺列时读写按列
+        -- 存在性兼容：不建列也不回填，读出的保护适用事实按不可确认（armed=True）处理。
+        armed INTEGER NOT NULL DEFAULT 0 CHECK (armed IN (0, 1)),
         trigger_reason TEXT CHECK (
             trigger_reason IS NULL OR length(trim(trigger_reason)) > 0
         ),

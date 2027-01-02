@@ -1100,6 +1100,125 @@ class LegacyAmplifierArchiveReadOnlyStateTests(unittest.TestCase):
             self.assertEqual(db_path.read_bytes(), before)
 
 
+class LegacyProtectionStateMissingFailClosedTests(unittest.TestCase):
+    """旧档保护状态缺失（无保护行但有 PROTECTION_ABORTED 轮证据）：只读、阻断、不回填。"""
+
+    def test_old_archive_missing_protection_row_with_round_evidence_stays_read_only_and_unknown(self):
+        from application.dto.resume import (
+            CreateResumeTaskRequest,
+            FrozenDocument,
+            FrozenDocumentKind,
+        )
+        from domain.resume.models import (
+            PROTECTION_STATE_UNKNOWN,
+            CommittedPoint,
+            CompletionMarkers,
+            LogicalPointIdentity,
+            PlannedMeasurementGrid,
+            ScanRound,
+            ScanRoundStatus,
+            StageTaskIdentity,
+            resolve_protection_state,
+        )
+        from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "resume.sqlite3"
+            store = SqliteResumeStore(db_path, create_schema=True)
+            run_id = "20261225T030405Z_legacyprot"
+            identity = StageTaskIdentity.create(run_id, STAGE_AMPLIFIER)
+            sid = identity.stage_task_id
+            grid = PlannedMeasurementGrid(
+                stage_task_id=sid,
+                stage=STAGE_AMPLIFIER,
+                frequencies=(1.0,),
+                power_points_dbm=(-20.0, -15.0, -10.0, -5.0),
+            )
+            store.create_task(
+                CreateResumeTaskRequest(
+                    identity=identity,
+                    grid=grid,
+                    created_at=CREATED_AT_TEXT,
+                    frozen_documents=(
+                        FrozenDocument(
+                            stage_task_id=sid,
+                            kind=FrozenDocumentKind.CONFIG,
+                            schema_version="1.0",
+                            body=b'{"stage": "amplifier"}',
+                        ),
+                    ),
+                )
+            )
+            # 旧档/半提交形态：删除新建任务显式写入的保护基线行，使保护事实真实缺失。
+            with store._transaction() as connection:
+                connection.execute(
+                    "DELETE FROM protection_states WHERE stage_task_id = ?", (sid,)
+                )
+            store.commit_point(
+                sid,
+                CommittedPoint(
+                    point=LogicalPointIdentity(
+                        stage_task_id=sid,
+                        measurement_type="amplifier",
+                        scan_round=1,
+                        frequency_ghz=1.0,
+                        power_dbm=-20.0,
+                    ),
+                    values={
+                        "target_input_power_dbm": -20.0,
+                        "input_power_dut_dbm": -20.0,
+                        "output_power_dut_dbm": 0.0,
+                        "gain_db": 20.0,
+                    },
+                    valid=True,
+                    complete=True,
+                ),
+                markers=CompletionMarkers(stage_task_id=sid, scan_round=1),
+                scan_round=ScanRound(
+                    stage_task_id=sid,
+                    scan_round=1,
+                    status=ScanRoundStatus.IN_PROGRESS,
+                    started_at=CREATED_AT_TEXT,
+                    ended_at=None,
+                ),
+            )
+            # 保护触发轮作为“保护确曾触发”的独立证据；保护行缺失（旧档/半提交形态）。
+            store.save_scan_round(
+                sid,
+                ScanRound(
+                    stage_task_id=sid,
+                    scan_round=2,
+                    status=ScanRoundStatus.PROTECTION_ABORTED,
+                    started_at=CREATED_AT_TEXT,
+                    ended_at=CREATED_AT_TEXT,
+                    protection_triggered=True,
+                ),
+            )
+            before = db_path.read_bytes()
+
+            readonly = SqliteResumeStore(db_path, read_only=True, create_schema=False)
+            detail = readonly.load_task(sid)
+            self.assertIsNone(detail.summary.protection, "旧档保护行缺失不得被回填或推断")
+            self.assertTrue(
+                any(r.status is ScanRoundStatus.PROTECTION_ABORTED for r in detail.rounds)
+            )
+            resolution = resolve_protection_state(
+                None,
+                stage=STAGE_AMPLIFIER,
+                resume_state=detail.summary.resume_state,
+                rounds=detail.rounds,
+                attempts=detail.attempts,
+                last_interruption=detail.summary.last_interruption,
+            )
+            self.assertEqual(resolution.status, PROTECTION_STATE_UNKNOWN)
+            self.assertTrue(resolution.blocks_resume, "保护状态无法确认时必须阻断续测")
+            self.assertIn("protection_record_missing", resolution.reasons)
+            # 只读读取前后字节不变：不推断、不回填、不改写旧档。
+            self.assertEqual(db_path.read_bytes(), before)
+            self.assertEqual(readonly.load_task(sid).rounds, detail.rounds)
+            self.assertEqual(db_path.read_bytes(), before)
+
+
 class ResultReportStateCompatibilityTests(unittest.TestCase):
     def test_result_report_state_adds_pending_backward_compatibly(self):
         for value in ("available", "not_applicable", "missing", "unavailable"):

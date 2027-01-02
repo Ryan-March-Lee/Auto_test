@@ -801,6 +801,12 @@ class SqliteResumeStore(ResumeStorePort):
             )
 
     @staticmethod
+    def _has_armed_column(connection: sqlite3.Connection) -> bool:
+        """旧档可能缺少 ``armed`` 列；读取/写入时按列存在性兼容，绝不 ALTER 旧档结构。"""
+        rows = connection.execute("PRAGMA table_info(protection_states)").fetchall()
+        return any(str(item[1]) == "armed" for item in rows)
+
+    @staticmethod
     def _quick_check(connection: sqlite3.Connection) -> None:
         rows = connection.execute("PRAGMA quick_check").fetchall()
         messages = [str(row[0]) for row in rows]
@@ -1010,6 +1016,21 @@ class SqliteResumeStore(ResumeStorePort):
                 """,
                 (identity.stage_task_id, request.created_at),
             )
+            if identity.stage == STAGE_AMPLIFIER and self._has_armed_column(connection):
+                # 显式持久化“保护已知未触发”事实（triggered=0, armed=0）：保护适用的
+                # 主功放任务缺少该行时一律视为保护状态未确认（旧档只读 fail-closed）。
+                # 旧 schema 无 ``armed`` 列时不写这一行：该库无法表达 armed，读取保护行
+                # 一律按不可确认处理，安全门从入口即拒绝，亦不回填旧库。
+                connection.execute(
+                    """
+                    INSERT INTO protection_states (
+                        stage_task_id, triggered, active, operator_cleared,
+                        trigger_reason, triggered_round, triggered_point_json,
+                        cleared_at, armed, updated_at
+                    ) VALUES (?, 0, 0, 0, NULL, NULL, NULL, NULL, 0, ?)
+                    """,
+                    (identity.stage_task_id, request.created_at),
+                )
         return self.load_task(identity.stage_task_id)
 
     def _insert_frozen_document(
@@ -2131,6 +2152,7 @@ class SqliteResumeStore(ResumeStorePort):
                 1 if protection.triggered else 0,
                 1 if protection.active else 0,
                 1 if protection.operator_cleared else 0,
+                1 if protection.armed else 0,
                 protection.trigger_reason,
                 protection.triggered_round,
                 None
@@ -2139,17 +2161,41 @@ class SqliteResumeStore(ResumeStorePort):
                 protection.cleared_at,
                 self._clock(),
             )
+            if not self._has_armed_column(connection):
+                # 旧档无 ``armed`` 列：只保留触发/清除字段，绝不 ALTER 旧档结构。
+                values = values[:3] + values[4:]
+                connection.execute(
+                    """
+                    INSERT INTO protection_states (
+                        stage_task_id, triggered, active, operator_cleared,
+                        trigger_reason, triggered_round, triggered_point_json,
+                        cleared_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (stage_task_id) DO UPDATE SET
+                        triggered = excluded.triggered,
+                        active = excluded.active,
+                        operator_cleared = excluded.operator_cleared,
+                        trigger_reason = excluded.trigger_reason,
+                        triggered_round = excluded.triggered_round,
+                        triggered_point_json = excluded.triggered_point_json,
+                        cleared_at = excluded.cleared_at,
+                        updated_at = excluded.updated_at
+                    """,
+                    (stage_task_id, *values),
+                )
+                return
             connection.execute(
                 """
                 INSERT INTO protection_states (
-                    stage_task_id, triggered, active, operator_cleared,
+                    stage_task_id, triggered, active, operator_cleared, armed,
                     trigger_reason, triggered_round, triggered_point_json,
                     cleared_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (stage_task_id) DO UPDATE SET
                     triggered = excluded.triggered,
                     active = excluded.active,
                     operator_cleared = excluded.operator_cleared,
+                    armed = excluded.armed,
                     trigger_reason = excluded.trigger_reason,
                     triggered_round = excluded.triggered_round,
                     triggered_point_json = excluded.triggered_point_json,
@@ -2717,6 +2763,7 @@ class SqliteResumeStore(ResumeStorePort):
                     "triggered": protection_record.triggered,
                     "active": protection_record.active,
                     "operator_cleared": protection_record.operator_cleared,
+                    "armed": protection_record.armed,
                     "blocks_resume": protection_record.blocks_resume,
                     "triggered_round": protection_record.triggered_round,
                     "trigger_reason": protection_record.trigger_reason,
@@ -4546,6 +4593,13 @@ class SqliteResumeStore(ResumeStorePort):
             point = self._point_from_dict(
                 stage_task_id, _json_value(row["triggered_point_json"])
             )
+        if "armed" in row.keys():
+            armed = _coerce_bool(row["armed"], "armed")
+        else:
+            # 旧 schema 无 ``armed`` 列：无法证明“未武装”，对保护适用的主功放一律按
+            # 不可确认（armed=True）读取，使安全门/管理层在创建端口、打开尝试之前拒绝；
+            # 绝不 ALTER 旧库结构，也不回填。
+            armed = True
         return ProtectionRecord(
             stage_task_id=stage_task_id,
             triggered=_coerce_bool(row["triggered"], "triggered"),
@@ -4557,6 +4611,7 @@ class SqliteResumeStore(ResumeStorePort):
             ),
             triggered_point=point,
             cleared_at=row["cleared_at"],
+            armed=armed,
         )
 
     # ------------------------------------------------------------------

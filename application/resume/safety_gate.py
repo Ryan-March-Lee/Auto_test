@@ -87,6 +87,8 @@ from application.run_service import (
     STAGE_CONFIG_DOCUMENT_RUN_CONFIG_KEY,
 )
 from domain.resume.models import (
+    PROTECTION_STATE_ACTIVE,
+    PROTECTION_STATE_UNKNOWN,
     InterruptionKind,
     PlannedMeasurementGrid,
     RecoveryRecord,
@@ -97,6 +99,7 @@ from domain.resume.models import (
     TaskDeliveryStatus,
     parse_stage_task_id,
     plan_driver_mapping_resume_rounds,
+    resolve_protection_state,
 )
 from domain.run.models import HARDWARE_CONFIG_INPUT_PATH, generate_run_id
 
@@ -899,6 +902,7 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
         container_mismatch: bool = False,
         checked_at: str | None = None,
         safety_check_id: str | None = None,
+        resume_detail: Any = None,
     ) -> ResumeSafetyGateReport:
         """按七类 Spec 矩阵逐项核对条件并返回可审计报告（不触碰仪器、不写库）。"""
         opts = self._coerce_options(request)
@@ -918,13 +922,24 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
         time_known = getattr(interruption, "time_known", True) if interruption is not None else True
         reason_known = getattr(interruption, "reason_known", True) if interruption is not None else True
         protection = getattr(summary, "protection", None)
-        protection_triggered = bool(protection is not None and protection.triggered)
-        protection_active = bool(protection is not None and protection.active)
-        protection_blocks = bool(protection is not None and protection.blocks_resume)
-        protection_cleared = not protection_active and (
-            protection is None or (not protection.triggered or protection.operator_cleared)
-        )
         resume_state = getattr(summary, "resume_state", None)
+        # 保护状态一律由持久事实解析：保护行缺失/写失败/触发后未持久化/状态矛盾
+        # 时判为未知并 fail-closed，绝不把缺失的保护行当作未触发或已清除。
+        _run_id_for_stage, resolution_stage = parse_stage_task_id(opts.stage_task_id)
+        protection_resolution = resolve_protection_state(
+            protection,
+            stage=resolution_stage,
+            resume_state=resume_state,
+            rounds=getattr(resume_detail, "rounds", ()) if resume_detail is not None else (),
+            attempts=getattr(resume_detail, "attempts", ()) if resume_detail is not None else (),
+            last_interruption=getattr(summary, "last_interruption", None),
+        )
+        protection_triggered = bool(
+            protection is not None and protection.triggered
+        ) or bool(protection_resolution.evidence)
+        protection_active = bool(protection_resolution.status == PROTECTION_STATE_ACTIVE)
+        protection_blocks = bool(protection_resolution.blocks_resume)
+        protection_cleared = bool(protection_resolution.cleared)
 
         cfg_sha = hashlib.sha256(config_document.body).hexdigest()
         summary_cfg_sha = getattr(summary, "frozen_config_sha256", None)
@@ -1013,8 +1028,16 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
         )
 
         # -- 4. 功率保护触发 --------------------------------------------------
-        row4_applicable = protection_triggered or resume_state is ResumeLifecycleState.PROTECTION_BLOCKED
+        row4_applicable = (
+            protection_triggered
+            or resume_state is ResumeLifecycleState.PROTECTION_BLOCKED
+            or protection_resolution.blocks_resume
+        )
         row4_reasons: list[str] = []
+        if protection_resolution.status == PROTECTION_STATE_UNKNOWN:
+            for reason in protection_resolution.reasons:
+                _append_reason(row4_reasons, reason)
+            _append_reason(row4_reasons, "protection_state_unknown")
         if protection_blocks or protection_active:
             _append_reason(row4_reasons, "protection_active")
         if protection is not None and protection.triggered and not protection.operator_cleared:
@@ -1553,6 +1576,7 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
             calibration_ref_sha256=cal_ref.sha256 if cal_ref is not None else None,
             calibration_ref_size=cal_ref.byte_size if cal_ref is not None else None,
             container_mismatch=container_mismatch,
+            resume_detail=detail,
         )
         self._require_lease_still_held(lease)
         self._emit_probe("safety_check", lease, sid, {"passed": report.passed, "report": report})
@@ -1583,6 +1607,7 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
                 resume_start=aligned_start,
                 grid=grid,
                 clock=self._clock,
+                resume_detail=detail,
             )
         except ResumeOwnershipError:
             raise

@@ -2750,6 +2750,411 @@ class C2SafetyGateBoundaryRegressionTests(ResumeSafetyGateUnitTestCase):
         self.assertEqual(self._raw_attempt_count(db_path, sid), attempts_before)
 
 
+class D2ProtectionUnknownFailClosedTests(ResumeSafetyGateUnitTestCase):
+    """D2：保护记录缺失/矛盾/无法确认一律 fail-closed；不推定、不回填、不改写存档。"""
+
+    @staticmethod
+    def _db_bytes(db_path: Path) -> dict[str, bytes]:
+        result = {}
+        for suffix in ("", "-wal"):
+            candidate = Path(f"{db_path}{suffix}")
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                result[candidate.name] = candidate.read_bytes()
+        return result
+
+    @staticmethod
+    def _raw_counts(db_path: Path, sid: str) -> dict[str, int]:
+        connection = sqlite3.connect(str(db_path))
+        try:
+            return {
+                table: int(
+                    connection.execute(
+                        f"SELECT COUNT(*) FROM {table} WHERE stage_task_id = ?",
+                        (sid,),
+                    ).fetchone()[0]
+                )
+                for table in ("attempts", "points", "scan_rounds", "protection_states")
+            }
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _erase_protection_row(db_path: Path, sid: str) -> None:
+        """构造旧档/半持久化档：删除新建任务显式写入的保护基线行，使保护事实真实缺失。"""
+        connection = sqlite3.connect(str(db_path))
+        try:
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute(
+                "DELETE FROM protection_states WHERE stage_task_id = ?", (sid,)
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def _seed_amp_task_with_aborted_round_only(
+        self, run_id: str
+    ) -> tuple[SqliteResumeStore, str, PlannedMeasurementGrid]:
+        """普通停止 + 无保护行，但存在一条 PROTECTION_ABORTED 轮（保护确曾触发的独立证据）。"""
+        store = self._store(run_id)
+        sid, grid = self._seed_task(
+            store, run_id=run_id, stage="amplifier", kind=InterruptionKind.MANUAL_STOP
+        )
+        # 新建任务现在带“已知未触发”基线行；删除它以模拟没有任何保护事实的旧档。
+        self._erase_protection_row(self.root / f"{run_id}.sqlite3", sid)
+        store.save_scan_round(
+            sid,
+            ScanRound(
+                stage_task_id=sid,
+                scan_round=2,
+                status=ScanRoundStatus.PROTECTION_ABORTED,
+                started_at="2026-12-26T12:02:00Z",
+                ended_at="2026-12-26T12:03:00Z",
+                protection_triggered=True,
+            ),
+        )
+        return store, sid, grid
+
+    def test_d2_missing_protection_row_with_aborted_round_only_fails_closed_zero_actions(self):
+        run_id = "20261226T120400Z_d2round"
+        store, sid, grid = self._seed_amp_task_with_aborted_round_only(run_id)
+        # 先确认这是旧代码曾放行的形态：普通停止、无保护行、非 PROTECTION_BLOCKED 生命周期。
+        self.assertIsNone(store.read_summary(sid).protection)
+        self.assertIs(store.read_summary(sid).resume_state, ResumeLifecycleState.STOPPED)
+        db_path = self.root / f"{run_id}.sqlite3"
+        before = self._db_bytes(db_path)
+        counts_before = self._raw_counts(db_path, sid)
+        gate, events, inst = self._make_gate(store, sid, grid)
+        with self.assertRaises(ResumeSafetyGateError) as caught:
+            gate.explicit_continue(
+                _options(sid),
+                measure=lambda ctx: (
+                    (_ for _ in ()).throw(AssertionError("保护未知不得进入测量")),
+                ),
+            )
+        error = caught.exception
+        self.assertEqual(error.reason_code, "safety_check_failed")
+        self.assertIn("protection_state_unknown", error.blocking_reasons)
+        self.assertIn("protection_record_missing", error.blocking_reasons)
+        self.assertIsNotNone(error.report)
+        self.assertFalse(error.report.passed)
+        self.assertFalse(error.report.protection_cleared)
+        self.assertTrue(error.report.protection_triggered)
+        # 拒绝时端口工厂/连接/尝试/采点为零，存档不被改写（无回填保护行）。
+        self.assertEqual(events, [])
+        self.assertEqual(inst.calls, [])
+        self.assertEqual(self._db_bytes(db_path), before)
+        self.assertEqual(self._raw_counts(db_path, sid), counts_before)
+
+    def test_d2_missing_protection_row_with_aborted_attempt_fails_closed(self):
+        run_id = "20261226T120401Z_d2attempt"
+        store = self._store(run_id)
+        sid, grid = self._seed_task(
+            store,
+            run_id=run_id,
+            stage="amplifier",
+            kind=InterruptionKind.PROTECTION_TRIGGERED,
+        )
+        # 删除新建任务的保护基线行，模拟保护事实缺失但生命周期已阻塞的旧档。
+        self._erase_protection_row(self.root / f"{run_id}.sqlite3", sid)
+        self.assertIsNone(store.read_summary(sid).protection)
+        self.assertIs(
+            store.read_summary(sid).resume_state,
+            ResumeLifecycleState.PROTECTION_BLOCKED,
+        )
+        db_path = self.root / f"{run_id}.sqlite3"
+        before = self._db_bytes(db_path)
+        gate, events, inst = self._make_gate(store, sid, grid)
+        with self.assertRaises(ResumeSafetyGateError) as caught:
+            gate.explicit_continue(_options(sid), measure=lambda ctx: {})
+        self.assertIn("protection_state_unknown", caught.exception.blocking_reasons)
+        self.assertEqual(events, [])
+        self.assertEqual(inst.calls, [])
+        self.assertEqual(self._db_bytes(db_path), before)
+
+    def test_d2_contradictory_not_triggered_row_with_trigger_evidence_fails_closed(self):
+        run_id = "20261226T120402Z_d2contr"
+        store, sid, grid = self._seed_amp_task_with_aborted_round_only(run_id)
+        # 半提交/矛盾事实：写入“未触发”保护行，但库内仍有 PROTECTION_ABORTED 轮证据。
+        store.save_protection(
+            sid,
+            ProtectionRecord(
+                stage_task_id=sid, triggered=False, active=False, operator_cleared=False
+            ),
+        )
+        db_path = self.root / f"{run_id}.sqlite3"
+        before = self._db_bytes(db_path)
+        gate, events, inst = self._make_gate(store, sid, grid)
+        with self.assertRaises(ResumeSafetyGateError) as caught:
+            gate.explicit_continue(_options(sid), measure=lambda ctx: {})
+        self.assertIn("protection_state_unknown", caught.exception.blocking_reasons)
+        self.assertIn("protection_state_contradiction", caught.exception.blocking_reasons)
+        self.assertEqual(events, [])
+        self.assertEqual(inst.calls, [])
+        self.assertEqual(self._db_bytes(db_path), before)
+
+    def test_d2_normal_stop_and_read_failure_not_conflated_with_protection_clear(self):
+        run_id = "20261226T120403Z_d2normal"
+        store = self._store(run_id)
+        sid, grid = self._seed_task(
+            store, run_id=run_id, stage="amplifier", kind=InterruptionKind.MANUAL_STOP
+        )
+        # 新建任务带显式“保护已知未触发”事实（triggered=0, armed=0），无任何触发证据：
+        # 这是由持久事实支撑的可继续结论，报告必须明确 protection_cleared，而非把
+        # “保护行缺失”隐式当成已清除。
+        doc = store.read_frozen_document(sid, FrozenDocumentKind.CONFIG)
+        cal = store.read_frozen_document(sid, FrozenDocumentKind.CALIBRATION)
+        report = ResumeSafetyGate(store=store, ownership=self.ownership).evaluate_matrix(
+            _options(sid),
+            summary=store.read_summary(sid),
+            config_document=doc,
+            calibration_document=cal,
+        )
+        self.assertTrue(report.protection_cleared)
+        self.assertFalse(report.protection_triggered)
+
+        gate, events, inst = self._make_gate(store, sid, grid)
+        measured: list = []
+        outcome = gate.explicit_continue(
+            _options(sid), measure=lambda ctx: measured.append(ctx.start) or {"ok": True}
+        )
+        self.assertEqual(len(measured), 1)
+        self.assertTrue(outcome.measurement_started)
+
+        # 读数故障（通信异常）同样由显式持久事实解释：新建任务的 known-not-triggered
+        # 行存在时解析为未触发（不阻断），而不是把缺失/未知隐式当成清除。
+        from domain.resume.models import (
+            PROTECTION_STATE_NOT_TRIGGERED,
+            PROTECTION_STATE_UNKNOWN,
+            resolve_protection_state,
+        )
+
+        run_id2 = "20261226T120405Z_d2readfail"
+        store2 = self._store(run_id2)
+        sid2, _grid2 = self._seed_task(
+            store2,
+            run_id=run_id2,
+            stage="amplifier",
+            kind=InterruptionKind.COMMUNICATION_ERROR,
+        )
+        detail2 = store2.load_task(sid2)
+        summary2 = store2.read_summary(sid2)
+        resolution = resolve_protection_state(
+            summary2.protection,
+            stage="amplifier",
+            resume_state=summary2.resume_state,
+            rounds=detail2.rounds,
+            attempts=detail2.attempts,
+            last_interruption=summary2.last_interruption,
+        )
+        self.assertEqual(resolution.status, PROTECTION_STATE_NOT_TRIGGERED)
+        self.assertFalse(resolution.blocks_resume)
+        # 对照：删掉这条显式事实（旧档/半持久化形态）后同一读数故障存档必须 fail-closed。
+        self._erase_protection_row(self.root / f"{run_id2}.sqlite3", sid2)
+        detail2b = store2.load_task(sid2)
+        summary2b = store2.read_summary(sid2)
+        missing = resolve_protection_state(
+            summary2b.protection,
+            stage="amplifier",
+            resume_state=summary2b.resume_state,
+            rounds=detail2b.rounds,
+            attempts=detail2b.attempts,
+            last_interruption=summary2b.last_interruption,
+        )
+        self.assertEqual(missing.status, PROTECTION_STATE_UNKNOWN)
+        self.assertTrue(missing.blocks_resume)
+
+    def test_d2_operator_cleared_protection_resumes_but_active_is_rejected_repeatedly(self):
+        run_id = "20261226T120404Z_d2clear"
+        store, sid, grid = self._seed_amp_task_with_aborted_round_only(run_id)
+        trig = LogicalPointIdentity(
+            stage_task_id=sid,
+            measurement_type="amplifier",
+            scan_round=2,
+            frequency_ghz=2.0,
+            power_dbm=grid.power_points_dbm[0],
+        )
+        store.save_protection(
+            sid,
+            ProtectionRecord(
+                stage_task_id=sid,
+                triggered=True,
+                active=True,
+                operator_cleared=False,
+                trigger_reason="DUT input power exceeded limit",
+                triggered_round=2,
+                triggered_point=trig,
+            ),
+        )
+        # 活动保护：所有确认给齐也反复拒绝，零端口/零尝试，且绝不自动清除保护行。
+        before = store.read_summary(sid).protection
+        for attempt in range(2):
+            gate, events, inst = self._make_gate(store, sid, grid)
+            with self.subTest(attempt=attempt), self.assertRaises(ResumeSafetyGateError) as caught:
+                gate.explicit_continue(_options(sid), measure=lambda ctx: {})
+            self.assertIn("protection_active", caught.exception.blocking_reasons)
+            self.assertEqual(events, [])
+            self.assertEqual(inst.calls, [])
+            self.assertEqual(store.read_summary(sid).protection, before)
+
+        # 经既有受权路径明确确认保护已清除：解析为 cleared，可继续。
+        store.save_protection(
+            sid,
+            ProtectionRecord(
+                stage_task_id=sid,
+                triggered=True,
+                active=False,
+                operator_cleared=True,
+                trigger_reason="DUT input power exceeded limit",
+                triggered_round=2,
+                triggered_point=trig,
+                cleared_at="2026-12-26T12:10:00Z",
+            ),
+        )
+        gate, events, inst = self._make_gate(store, sid, grid)
+        measured: list = []
+        outcome = gate.explicit_continue(
+            _options(sid), measure=lambda ctx: measured.append(ctx.start) or {"ok": True}
+        )
+        self.assertEqual(len(measured), 1)
+        self.assertEqual(measured[0].frequency_ghz, 2.0)
+        self.assertEqual(measured[0].reason, "protection_rescan")
+        self.assertEqual(measured[0].power_dbm, grid.power_points_dbm[0])
+        self.assertTrue(outcome.recovery.protection_rescan)
+
+    def _build_old_schema_amplifier_store_without_armed(
+        self, run_id: str
+    ) -> tuple[SqliteResumeStore, Path]:
+        """建版本仍为 "3"、但 ``protection_states`` 实际缺 ``armed`` 列的旧 schema 库。
+
+        先用当前 schema 建库，再按当前 DDL 去掉 ``armed`` 相关行重建该表；不改版本、
+        不新增表，也不回填任何行，精确模拟未迁移但版本仍判为当前的旧库。
+        """
+        from infrastructure.persistence import resume_schema
+
+        db_path = self.root / f"{run_id}.sqlite3"
+        connection = sqlite3.connect(str(db_path))
+        try:
+            resume_schema.create_resume_schema(connection)
+            current = next(
+                statement
+                for statement in resume_schema.statements()
+                if "CREATE TABLE IF NOT EXISTS protection_states" in statement
+            )
+            old_ddl = "\n".join(
+                line for line in current.splitlines() if "armed" not in line
+            )
+            connection.execute("DROP TABLE protection_states")
+            connection.execute(old_ddl)
+            connection.commit()
+        finally:
+            connection.close()
+        check = sqlite3.connect(str(db_path))
+        try:
+            columns = {
+                row[1]
+                for row in check.execute("PRAGMA table_info(protection_states)")
+            }
+        finally:
+            check.close()
+        self.assertNotIn("armed", columns, "fixture 必须是真正无 armed 列的旧 schema")
+        store = SqliteResumeStore.for_production(db_path)
+        self._stores.append(store)
+        return store, db_path
+
+    def test_d2_old_schema_without_armed_column_rejected_at_gate_before_port(self):
+        """旧 schema 缺 armed 列：保护适用 AMP 事实从入口即不可确认并 fail-closed。"""
+        run_id = "20261226T120406Z_d2noarmed"
+        store, db_path = self._build_old_schema_amplifier_store_without_armed(run_id)
+        # create/read 在旧 schema 上照常可用；create_task 不写无 armed 的误导性基线行。
+        sid, grid = self._seed_task(
+            store, run_id=run_id, stage="amplifier", kind=InterruptionKind.MANUAL_STOP
+        )
+        self.assertIsNone(store.read_summary(sid).protection)
+        # 旧库若已有保护行（旧代码留下的未触发/清除形态），读出必须按 armed=True 不可确认。
+        raw = sqlite3.connect(str(db_path))
+        try:
+            raw.execute(
+                "INSERT INTO protection_states (stage_task_id, triggered, active, "
+                "operator_cleared, trigger_reason, triggered_round, triggered_point_json, "
+                "cleared_at, updated_at) VALUES (?, 0, 0, 0, NULL, NULL, NULL, NULL, ?)",
+                (sid, "2026-12-26T12:00:00Z"),
+            )
+            raw.commit()
+        finally:
+            raw.close()
+        protection = store.read_summary(sid).protection
+        self.assertIsNotNone(protection)
+        self.assertTrue(
+            protection.armed, "旧 schema 缺 armed 列时保护事实必须按不可确认读取"
+        )
+        self.assertFalse(protection.triggered)
+        counts_before = self._raw_counts(db_path, sid)
+        before = self._db_bytes(db_path)
+        gate, events, inst = self._make_gate(store, sid, grid)
+        with self.assertRaises(ResumeSafetyGateError) as caught:
+            gate.explicit_continue(
+                _options(sid),
+                measure=lambda ctx: (
+                    (_ for _ in ()).throw(
+                        AssertionError("旧 schema 保护不可确认不得进入测量")
+                    ),
+                ),
+            )
+        error = caught.exception
+        self.assertEqual(error.reason_code, "safety_check_failed")
+        self.assertIn("protection_state_unknown", error.blocking_reasons)
+        self.assertIn("protection_state_armed", error.blocking_reasons)
+        self.assertIsNotNone(error.report)
+        self.assertFalse(error.report.passed)
+        # 零端口工厂/连接/尝试/采点；存档字节/行不变（绝不 ALTER 或回填旧库）。
+        self.assertEqual(events, [])
+        self.assertEqual(inst.calls, [])
+        self.assertEqual(self._db_bytes(db_path), before)
+        self.assertEqual(self._raw_counts(db_path, sid), counts_before)
+
+    def test_d2_armed_window_without_trigger_record_blocks_gate_before_port(self):
+        """armed 风险窗口未清除（触发事实未落库）：安全门入口即 unknown，零端口/尝试/采点。"""
+        run_id = "20261226T120407Z_d2armed"
+        store = self._store(run_id)
+        sid, grid = self._seed_task(
+            store, run_id=run_id, stage="amplifier", kind=InterruptionKind.MANUAL_STOP
+        )
+        # 模拟“触发前已置 armed、触发事实未落库（如 MessageEvent 回调异常）”的持久状态；
+        # 普通停止证据不得把它当作已清除。
+        store.save_protection(
+            sid,
+            ProtectionRecord(
+                stage_task_id=sid,
+                triggered=False,
+                active=False,
+                operator_cleared=False,
+                armed=True,
+            ),
+        )
+        db_path = self.root / f"{run_id}.sqlite3"
+        before = self._db_bytes(db_path)
+        counts_before = self._raw_counts(db_path, sid)
+        gate, events, inst = self._make_gate(store, sid, grid)
+        with self.assertRaises(ResumeSafetyGateError) as caught:
+            gate.explicit_continue(
+                _options(sid),
+                measure=lambda ctx: (
+                    (_ for _ in ()).throw(AssertionError("armed 窗口不得进入测量")),
+                ),
+            )
+        error = caught.exception
+        self.assertEqual(error.reason_code, "safety_check_failed")
+        self.assertIn("protection_state_unknown", error.blocking_reasons)
+        self.assertIn("protection_state_armed", error.blocking_reasons)
+        self.assertIsNotNone(error.report)
+        self.assertFalse(error.report.passed)
+        self.assertFalse(error.report.protection_cleared)
+        self.assertEqual(events, [])
+        self.assertEqual(inst.calls, [])
+        self.assertEqual(self._db_bytes(db_path), before)
+        self.assertEqual(self._raw_counts(db_path, sid), counts_before)
+
+
 def report_id(outcome) -> str:
     return outcome.recovery.safety_check_id
 

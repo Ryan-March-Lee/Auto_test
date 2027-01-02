@@ -74,6 +74,7 @@ from application.run_service import (
 )
 from domain.run.models import HARDWARE_CONFIG_INPUT_PATH, MANIFEST_FILENAME, StageStatus, utc_now_iso
 from domain.resume.models import (
+    PROTECTION_STATE_ACTIVE,
     AttemptRecord,
     PlannedMeasurementGrid,
     ProgressSnapshot,
@@ -88,6 +89,7 @@ from domain.resume.models import (
     formal_result_schema_for_stage,
     measurement_type_for_stage,
     parse_stage_task_id,
+    resolve_protection_state,
 )
 
 
@@ -213,6 +215,7 @@ def resume_in_active_lease(
     resume_start: ResumeStartPosition | None = None,
     grid: PlannedMeasurementGrid | None = None,
     clock: Callable[[], str] | None = None,
+    resume_detail: Any = None,
 ) -> ResumeStartPosition:
     """在同一持锁 ``ResumeSessionLease`` 内纯重检显式继续条件并返回授权起点。
 
@@ -260,6 +263,23 @@ def resume_in_active_lease(
             blocking_reasons=safety.blocking_reasons,
         )
 
+    detail_rounds = getattr(resume_detail, "rounds", ()) if resume_detail is not None else ()
+    detail_attempts = getattr(resume_detail, "attempts", ()) if resume_detail is not None else ()
+    resolution = resolve_protection_state(
+        summary.protection,
+        stage=_stage,
+        resume_state=summary.resume_state,
+        rounds=detail_rounds,
+        attempts=detail_attempts,
+        last_interruption=summary.last_interruption,
+    )
+    if resolution.is_unknown:
+        # 保护行缺失/写失败/触发后未持久化/状态矛盾：无法确认时保留存档并阻止续测。
+        raise ResumeManagementError(
+            "保护状态无法确认（保护记录缺失或与持久事实矛盾），已保留存档并拒绝续测",
+            reason_code="protection_state_unknown",
+            blocking_reasons=tuple(resolution.reasons) or ("protection_state_unknown",),
+        )
     protection = summary.protection
     triggered_next = (
         protection.triggered_round + 1
@@ -291,15 +311,12 @@ def resume_in_active_lease(
             "续测起点不属于目标阶段任务", reason_code="stage_mismatch"
         )
 
-    protection_cleared = protection is None or (
-        not protection.active
-        and (not protection.triggered or protection.operator_cleared)
-    )
+    protection_cleared = resolution.cleared
     facts = ResumeFacts(
         explicit_user_continue=request.explicit_user_continue,
         safety_check_passed=safety.passed,
         protection_cleared=protection_cleared,
-        protection_active=protection.active if protection is not None else False,
+        protection_active=(resolution.status == PROTECTION_STATE_ACTIVE),
         protection_triggered_point=(
             protection.triggered_point
             if protection is not None and protection.triggered

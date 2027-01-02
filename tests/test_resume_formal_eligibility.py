@@ -299,5 +299,122 @@ class RealStoreEligibilityTests(unittest.TestCase):
         self.assertEqual(check_formal_eligibility(retired_store, sid).reason_code, "stage_task_retired")
 
 
+class AmplifierResumeEligibilityTests(unittest.TestCase):
+    """D1：续测新轮取代旧闭合轮后才可首次发布，source_rounds 取新轮而非旧轮。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.db = self.root / "container" / "resume.sqlite3"
+        self.db.parent.mkdir(parents=True)
+
+    @staticmethod
+    def _commit_amp_freq(
+        store: SqliteResumeStore,
+        sid: str,
+        *,
+        scan_round: int,
+        powers: tuple[float, ...],
+        closed: bool,
+    ) -> None:
+        for index, power in enumerate(powers):
+            last = index == len(powers) - 1
+            closes = closed and last
+            store.commit_point(
+                sid,
+                CommittedPoint(
+                    point=LogicalPointIdentity(
+                        stage_task_id=sid,
+                        measurement_type="amplifier",
+                        scan_round=scan_round,
+                        frequency_ghz=1.0,
+                        power_dbm=float(power),
+                    ),
+                    values={
+                        "target_input_power_dbm": float(power),
+                        "input_power_dut_dbm": float(power),
+                        "output_power_dut_dbm": float(power) + 20.0,
+                        "gain_db": 20.0,
+                    },
+                    valid=True,
+                    complete=True,
+                ),
+                markers=CompletionMarkers(
+                    stage_task_id=sid,
+                    scan_round=scan_round,
+                    completed_frequencies=(1.0,) if closes else (),
+                ),
+                scan_round=ScanRound(
+                    stage_task_id=sid,
+                    scan_round=scan_round,
+                    status=ScanRoundStatus.COMPLETED if closes else ScanRoundStatus.IN_PROGRESS,
+                    started_at=CREATED_AT,
+                    ended_at=ROUND_ENDED if closes else None,
+                ),
+            )
+
+    def test_old_closed_round_superseded_by_new_unclosed_round_blocks_then_source_rounds_new(self):
+        from domain.resume.models import evaluate_measurement_completion
+
+        store = SqliteResumeStore(self.db, create_schema=True)
+        powers = (-20.0, -15.0, -10.0, -5.0)
+        sid = _create_task(store, "amplifier", frequencies=(1.0,), powers=powers)
+        grid = store.read_formal_publish_snapshot(sid)["grid"]
+
+        # 旧完整闭合轮 1。
+        self._commit_amp_freq(store, sid, scan_round=1, powers=powers, closed=True)
+        self.assertEqual(set(store.read_progress(sid).valid_frequencies), {1.0})
+
+        # 新一未闭合轮 2（续测中断遗留）：最新进度轮取代旧闭合轮，任务不再计为完成。
+        self._commit_amp_freq(store, sid, scan_round=2, powers=powers[:2], closed=False)
+        progress = store.read_progress(sid)
+        self.assertEqual(progress.valid_frequencies, ())
+        self.assertFalse(store.read_formal_publish_snapshot(sid)["measurement_complete"])
+        elig = check_formal_eligibility(store, sid)
+        self.assertFalse(elig.eligible)
+        self.assertEqual(elig.reason_code, "stage_not_publishable")
+        decision = store.transition_delivery_status(
+            DeliveryTransitionRequest(
+                stage_task_id=sid,
+                expected_current=TaskDeliveryStatus.MEASURING,
+                target=TaskDeliveryStatus.PENDING_PUBLISH,
+                facts=evaluate_measurement_completion(
+                    markers=progress.markers,
+                    grid=grid,
+                    progress=progress,
+                    rounds=store.load_task(sid).rounds,
+                    points=store.load_task(sid).points,
+                ).as_delivery_facts(),
+            )
+        )
+        self.assertFalse(decision.allowed, "旧闭合轮不得在存在更新未闭合轮时直接发布")
+
+        # 完成新轮 3 后才可首次发布，正式来源轮取新轮 3 而非旧轮 1。
+        self._commit_amp_freq(store, sid, scan_round=3, powers=powers, closed=True)
+        progress2 = store.read_progress(sid)
+        self.assertEqual(set(progress2.valid_frequencies), {1.0})
+        decision2 = store.transition_delivery_status(
+            DeliveryTransitionRequest(
+                stage_task_id=sid,
+                expected_current=TaskDeliveryStatus.MEASURING,
+                target=TaskDeliveryStatus.PENDING_PUBLISH,
+                facts=evaluate_measurement_completion(
+                    markers=progress2.markers,
+                    grid=grid,
+                    progress=progress2,
+                    rounds=store.load_task(sid).rounds,
+                    points=store.load_task(sid).points,
+                ).as_delivery_facts(),
+            )
+        )
+        self.assertTrue(decision2.allowed, decision2.reason_code)
+        snapshot = store.read_formal_publish_snapshot(sid)
+        self.assertEqual(snapshot["source_rounds"], {"1.0": 3})
+        elig2 = check_formal_eligibility(store, sid)
+        self.assertTrue(elig2.eligible, elig2.reason_code)
+        self.assertIsNone(elig2.reason_code)
+
+
 if __name__ == "__main__":
     unittest.main()

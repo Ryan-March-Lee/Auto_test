@@ -999,6 +999,107 @@ class LegacyDriverArchiveReadOnlyStateTests(unittest.TestCase):
             self.assertEqual(db_path.read_bytes(), before)
 
 
+class LegacyAmplifierArchiveReadOnlyStateTests(unittest.TestCase):
+    """旧主功放档缺失轮次/功率状态时只读兼容：不推断闭合、不回填、不改写文件。"""
+
+    def test_old_amplifier_archive_without_round_state_stays_read_only(self):
+        from application.dto.resume import (
+            CreateResumeTaskRequest,
+            FrozenDocument,
+            FrozenDocumentKind,
+        )
+        from domain.resume.models import (
+            CommittedPoint,
+            CompletionMarkers,
+            LogicalPointIdentity,
+            PlannedMeasurementGrid,
+            ScanRound,
+            ScanRoundStatus,
+            StageTaskIdentity,
+        )
+        from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "resume.sqlite3"
+            store = SqliteResumeStore(db_path, create_schema=True)
+            run_id = "20261225T020304Z_legacyamp"
+            identity = StageTaskIdentity.create(run_id, STAGE_AMPLIFIER)
+            sid = identity.stage_task_id
+            grid = PlannedMeasurementGrid(
+                stage_task_id=sid,
+                stage=STAGE_AMPLIFIER,
+                frequencies=(1.0,),
+                power_points_dbm=(-20.0, -15.0),
+            )
+            store.create_task(
+                CreateResumeTaskRequest(
+                    identity=identity,
+                    grid=grid,
+                    created_at=CREATED_AT_TEXT,
+                    frozen_documents=(
+                        FrozenDocument(
+                            stage_task_id=sid,
+                            kind=FrozenDocumentKind.CONFIG,
+                            schema_version="1.0",
+                            body=b'{"stage": "amplifier"}',
+                        ),
+                    ),
+                )
+            )
+            for power in (-20.0, -15.0):
+                store.commit_point(
+                    sid,
+                    CommittedPoint(
+                        point=LogicalPointIdentity(
+                            stage_task_id=sid,
+                            measurement_type="amplifier",
+                            scan_round=1,
+                            frequency_ghz=1.0,
+                            power_dbm=power,
+                        ),
+                        values={
+                            "target_input_power_dbm": power,
+                            "input_power_dut_dbm": power,
+                            "output_power_dut_dbm": power + 20.0,
+                            "gain_db": 20.0,
+                        },
+                        valid=True,
+                        complete=True,
+                    ),
+                    markers=CompletionMarkers(stage_task_id=sid, scan_round=1),
+                    scan_round=ScanRound(
+                        stage_task_id=sid,
+                        scan_round=1,
+                        status=ScanRoundStatus.IN_PROGRESS,
+                        started_at=CREATED_AT_TEXT,
+                        ended_at=None,
+                    ),
+                )
+            with store._transaction() as connection:
+                connection.execute(
+                    "DELETE FROM scan_rounds WHERE stage_task_id = ?", (sid,)
+                )
+            before = db_path.read_bytes()
+
+            readonly = SqliteResumeStore(
+                db_path, read_only=True, create_schema=False
+            )
+            self.assertEqual(len(readonly.list_tasks()), 1)
+            detail = readonly.load_task(sid)
+            self.assertEqual(detail.rounds, (), "缺失轮次状态不得被推断或回填")
+            self.assertEqual(len(detail.points), 2, "旧功率点事实保留只读")
+            self.assertEqual(detail.points[0].point.scan_round, 1)
+            progress = readonly.read_progress(sid)
+            self.assertNotIn(
+                1.0,
+                progress.valid_frequencies,
+                "缺失轮次状态的旧功率点不得被推断为已闭合",
+            )
+            self.assertEqual(db_path.read_bytes(), before)
+            self.assertEqual(readonly.load_task(sid).rounds, ())
+            self.assertEqual(db_path.read_bytes(), before)
+
+
 class ResultReportStateCompatibilityTests(unittest.TestCase):
     def test_result_report_state_adds_pending_backward_compatibly(self):
         for value in ("available", "not_applicable", "missing", "unavailable"):

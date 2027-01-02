@@ -3016,5 +3016,375 @@ class AmplifierS24NonCanonicalBodyPoisonTests(unittest.TestCase):
                 )
 
 
+class AmplifierD1RescanSemanticsTests(unittest.TestCase):
+    """D1：未闭合频点续测从首个计划功率点新轮重扫、压缩闭合只按同轮前缀、旧档只读。"""
+
+    def _run_until_interrupt(
+        self,
+        inputs,
+        store,
+        sid: str,
+        grid: PlannedMeasurementGrid,
+        *,
+        stop_after: int,
+        freq: float = 1.0,
+    ) -> _Instrument:
+        """跑一次续测式服务，在指定频点第 ``stop_after`` 个有效采样提交后请求停止。"""
+        token = CancellationToken()
+        sink = _Sink()
+        seen = {"n": 0}
+
+        def on_event(event: Any) -> None:
+            if isinstance(event, RealtimeDataEvent) and abs(
+                float(event.data.get("frequency", 0.0)) - freq
+            ) <= 1e-9:
+                seen["n"] += 1
+                if seen["n"] == stop_after:
+                    token.request_stop(reason="D1 模拟中断")
+
+        sink.on_publish = on_event
+        instrument = _Instrument()
+        service = _service(inputs, instrument, store, sid, grid, token=token, sink=sink)
+        with self.assertRaises(MeasurementCancelled):
+            service.run()
+        return instrument
+
+    def test_repeated_interrupts_use_latest_progress_and_new_round_from_first_power(self):
+        powers = (-20.0, -15.0, -10.0, -5.0, 0.0, 5.0)
+        inputs = _make_inputs(frequencies=(1.0,), powers=powers)
+        sid = build_stage_task_id(RUN_ID, "amplifier")
+        with tempfile.TemporaryDirectory() as tmp:
+            grid = _planned_grid(sid, inputs)
+            store, sid = _make_store(tmp, grid)
+            inst1 = self._run_until_interrupt(inputs, store, sid, grid, stop_after=2)
+            self.assertEqual(inst1.power_history[1], powers[0])
+            detail1 = store.load_task(sid)
+            self.assertEqual(len(detail1.points), 2, "中断前只保留已提交的 2 个有效点")
+            self.assertEqual(
+                sorted(p.point.power_dbm for p in detail1.points), list(powers[:2])
+            )
+            round1 = detail1.rounds[0]
+            self.assertIs(round1.status, ScanRoundStatus.IN_PROGRESS)
+            self.assertNotIn(1.0, store.read_progress(sid).valid_frequencies)
+
+            # 第二次中断：以重开的 SQLite 连接恢复，仍从首个计划功率点新开轮。
+            reopened = SqliteResumeStore(Path(tmp) / "resume.sqlite3")
+            inst2 = self._run_until_interrupt(inputs, reopened, sid, grid, stop_after=2)
+            self.assertEqual(inst2.power_history[1], powers[0], "重复中断恢复首点仍为首个计划功率点")
+            detail2 = reopened.load_task(sid)
+            rounds2 = sorted(r.scan_round for r in detail2.rounds)
+            self.assertEqual(len(rounds2), 2)
+            self.assertGreater(rounds2[1], round1.scan_round, "第二次恢复必须新建更大轮次")
+            self.assertNotIn(1.0, reopened.read_progress(sid).valid_frequencies)
+
+            # 第三次完成：只按最新持久进度从首个计划功率点建新轮。
+            inst3 = _Instrument()
+            final = _service(inputs, inst3, reopened, sid, grid).run()
+            self.assertTrue(final.get("complete"))
+            self.assertEqual(inst3.power_history[1], powers[0])
+            after = reopened.load_task(sid)
+            formal = reopened.read_formal_result_rounds(sid)
+            newest_round = max(after.rounds, key=lambda r: r.scan_round).scan_round
+            self.assertEqual(formal[1.0].scan_round, newest_round)
+            formal_pts = sorted(
+                p.point.power_dbm
+                for p in after.points
+                if p.point.scan_round == newest_round
+            )
+            self.assertEqual(formal_pts, list(powers))
+            # 两次中断的历史点全部保留在存档，但不进入正式轮。
+            self.assertEqual(len(after.points), 2 + 2 + len(powers))
+            self.assertEqual(
+                sorted({p.point.scan_round for p in after.points}),
+                sorted({round1.scan_round, rounds2[1], newest_round}),
+            )
+            self.assertEqual(
+                reopened.read_progress(sid).committed_valid_points,
+                len(powers),
+                "进度只计最新选中轮，不跨轮累加历史点",
+            )
+            self.assertIs(
+                reopened.read_summary(sid).delivery_status,
+                TaskDeliveryStatus.PENDING_PUBLISH,
+            )
+
+    def test_closed_frequency_skipped_while_other_frequency_interrupted_rescans_new_round(self):
+        powers = (-20.0, -15.0, -10.0, -5.0)
+        inputs = _make_inputs(frequencies=(1.0, 2.0), powers=powers)
+        sid = build_stage_task_id(RUN_ID, "amplifier")
+        with tempfile.TemporaryDirectory() as tmp:
+            grid = _planned_grid(sid, inputs)
+            store, sid = _make_store(tmp, grid)
+            # f1 完整闭合（轮 1），f2 采 2 点后中断（轮 2）。
+            inst1 = self._run_until_interrupt(inputs, store, sid, grid, stop_after=2, freq=2.0)
+            self.assertEqual(
+                sorted(
+                    p.point.power_dbm for p in store.load_task(sid).points
+                    if abs(p.point.frequency_ghz - 1.0) <= 1e-9
+                ),
+                list(powers),
+            )
+            self.assertEqual(
+                sorted(
+                    p.point.power_dbm for p in store.load_task(sid).points
+                    if abs(p.point.frequency_ghz - 2.0) <= 1e-9
+                ),
+                list(powers[:2]),
+            )
+            progress_before = store.read_progress(sid)
+            self.assertIn(1.0, progress_before.valid_frequencies)
+            self.assertNotIn(2.0, progress_before.valid_frequencies)
+            detail_before = store.load_task(sid)
+            f1_round = next(
+                r.scan_round for r in detail_before.rounds
+                if any(
+                    p.point.scan_round == r.scan_round
+                    and abs(p.point.frequency_ghz - 1.0) <= 1e-9
+                    for p in detail_before.points
+                )
+            )
+            f2_round = next(
+                r.scan_round for r in detail_before.rounds
+                if any(
+                    p.point.scan_round == r.scan_round
+                    and abs(p.point.frequency_ghz - 2.0) <= 1e-9
+                    for p in detail_before.points
+                )
+            )
+            self.assertLess(f1_round, f2_round)
+
+            # 恢复规划：已闭合 f1 跳过，只重扫未闭合 f2。
+            reopened = SqliteResumeStore(Path(tmp) / "resume.sqlite3")
+            plan = _service(inputs, _Instrument(), reopened, sid, grid)._plan_resume()
+            self.assertEqual([f.ghz for f in plan.pending_frequencies], [2.0])
+
+            resumed_inst = _Instrument()
+            result = _service(inputs, resumed_inst, reopened, sid, grid).run()
+            self.assertTrue(result.get("complete"))
+            self.assertEqual(resumed_inst.power_history[1], powers[0])
+            self.assertNotIn(
+                1.0,
+                {round(f, 6) for f, _ in resumed_inst.measured_points},
+                "已闭合频点恢复时不得重复采点",
+            )
+            formal = reopened.read_formal_result_rounds(sid)
+            self.assertEqual(formal[1.0].scan_round, f1_round, "已闭合频点保留原正式轮")
+            self.assertGreater(formal[2.0].scan_round, f2_round, "未闭合频点必须来自新轮")
+            self.assertIs(
+                reopened.read_summary(sid).delivery_status,
+                TaskDeliveryStatus.PENDING_PUBLISH,
+            )
+
+    def test_cross_round_compression_prefix_never_splices_and_blocks_publish(self):
+        from domain.resume.models import amplifier_frequency_round_closure_valid
+
+        powers = (-20.0, -15.0, -10.0, -5.0, 0.0, 5.0)
+        inputs = _make_inputs(frequencies=(1.0,), powers=powers, compression_db=3.0)
+        sid = build_stage_task_id(RUN_ID, "amplifier")
+        with tempfile.TemporaryDirectory() as tmp:
+            grid = _planned_grid(sid, inputs)
+            store, sid = _make_store(tmp, grid)
+            # 轮 1：前 4 点早停闭合（第 4 点增益差 4.5 dB >= 3 dB）。
+            for index, power in enumerate(powers[:4]):
+                last = index == 3
+                store.commit_point(
+                    sid,
+                    _amp_point(
+                        sid, scan_round=1, frequency=1.0, power=power,
+                        gain=20.0 if index < 3 else 15.5, compression_db=3.0,
+                    ),
+                    markers=CompletionMarkers(
+                        stage_task_id=sid, scan_round=1,
+                        completed_frequencies=(1.0,) if last else (),
+                    ),
+                    scan_round=ScanRound(
+                        stage_task_id=sid, scan_round=1,
+                        status=ScanRoundStatus.COMPLETED if last else ScanRoundStatus.IN_PROGRESS,
+                        started_at=ROUND_STARTED,
+                        ended_at=_utc_now() if last else None,
+                        protection_triggered=False,
+                    ),
+                )
+            self.assertEqual(set(store.read_progress(sid).valid_frequencies), {1.0})
+
+            # 轮 2：只写尾部 2 点（非连续前缀），无闭合。最新进度轮未闭合必须重扫。
+            for power in powers[4:6]:
+                store.commit_point(
+                    sid,
+                    _amp_point(
+                        sid, scan_round=2, frequency=1.0, power=power,
+                        gain=15.5, compression_db=3.0,
+                    ),
+                    markers=CompletionMarkers(stage_task_id=sid, scan_round=2),
+                    scan_round=ScanRound(
+                        stage_task_id=sid, scan_round=2,
+                        status=ScanRoundStatus.IN_PROGRESS,
+                        started_at=ROUND_STARTED,
+                    ),
+                )
+            progress = store.read_progress(sid)
+            self.assertEqual(
+                progress.valid_frequencies, (),
+                "存在更新的未闭合轮时旧闭合轮不得使该频点计为闭合",
+            )
+            svc = _service(inputs, _Instrument(), store, sid, grid)
+            self.assertFalse(svc.is_formal_result_complete())
+            self.assertEqual(
+                [f.ghz for f in svc._plan_resume().pending_frequencies], [1.0]
+            )
+            # 存在更新的未闭合轮时：完成守卫与迁移门禁必须拒绝，旧闭合轮不得直接发布。
+            decision = store.transition_delivery_status(
+                DeliveryTransitionRequest(
+                    stage_task_id=sid,
+                    expected_current=TaskDeliveryStatus.MEASURING,
+                    target=TaskDeliveryStatus.PENDING_PUBLISH,
+                    facts=evaluate_measurement_completion(
+                        markers=progress.markers,
+                        grid=grid,
+                        progress=progress,
+                        rounds=store.load_task(sid).rounds,
+                        points=store.load_task(sid).points,
+                    ).as_delivery_facts(),
+                )
+            )
+            self.assertFalse(decision.allowed)
+            self.assertIs(
+                store.read_summary(sid).delivery_status, TaskDeliveryStatus.MEASURING
+            )
+
+            # 同轮判据绝不借用旧轮点：把两轮点合并作为轮 2 输入仍不闭合。
+            spliced = tuple(store.load_task(sid).points)
+            self.assertFalse(
+                amplifier_frequency_round_closure_valid(
+                    spliced, frequency_ghz=1.0, scan_round=2, grid=grid,
+                    closed=True, protected=False,
+                ),
+                "跨轮拼接的连续前缀不得使轮 2 闭合",
+            )
+            self.assertTrue(
+                amplifier_frequency_round_closure_valid(
+                    spliced, frequency_ghz=1.0, scan_round=1, grid=grid,
+                    closed=True, protected=False,
+                ),
+                "轮 1 自身的前 4 点早停闭合事实保持成立",
+            )
+
+            # 续测从首个计划功率点新轮重扫并唯一发布。
+            inst = _Instrument()
+            result = _service(inputs, inst, store, sid, grid).run()
+            self.assertTrue(result.get("complete"))
+            self.assertEqual(inst.power_history[1], powers[0])
+            after = store.load_task(sid)
+            formal = store.read_formal_result_rounds(sid)
+            self.assertGreater(formal[1.0].scan_round, 2)
+            formal_pts = sorted(
+                p.point.power_dbm for p in after.points
+                if p.point.scan_round == formal[1.0].scan_round
+            )
+            self.assertEqual(formal_pts, list(powers))
+            self.assertIs(
+                store.read_summary(sid).delivery_status,
+                TaskDeliveryStatus.PENDING_PUBLISH,
+            )
+
+    def test_legacy_truncated_power_state_not_inferred_and_rescans_from_first_power(self):
+        powers = (-20.0, -15.0, -10.0, -5.0, 0.0)
+        inputs = _make_inputs(frequencies=(1.0,), powers=powers, compression_db=3.0)
+        sid = build_stage_task_id(RUN_ID, "amplifier")
+        with tempfile.TemporaryDirectory() as tmp:
+            grid = _planned_grid(sid, inputs)
+            store, sid = _make_store(tmp, grid)
+            # 旧档：轮 1 标 COMPLETED 且带 marker，但只写了前 3 个功率点，
+            # 缺功率游标/压缩历史，绝不能被推断为已闭合。
+            _commit_freq(
+                store, sid, scan_round=1, frequency=1.0,
+                powers=powers[:3], closed=True, gain=20.0, compression_db=3.0,
+            )
+            progress = store.read_progress(sid)
+            self.assertEqual(
+                progress.valid_frequencies, (),
+                "截断功率状态的旧档不得推断为已闭合",
+            )
+            svc = _service(inputs, _Instrument(), store, sid, grid)
+            self.assertFalse(svc.is_formal_result_complete())
+            self.assertEqual(
+                [f.ghz for f in svc._plan_resume().pending_frequencies], [1.0]
+            )
+            with self.assertRaises(ResumeStoreError):
+                store.read_formal_result_rounds(sid)
+
+            inst = _Instrument()
+            result = _service(inputs, inst, store, sid, grid).run()
+            self.assertTrue(result.get("complete"))
+            self.assertEqual(inst.power_history[1], powers[0])
+            after = store.load_task(sid)
+            formal = store.read_formal_result_rounds(sid)
+            self.assertGreater(formal[1.0].scan_round, 1, "旧截断轮不得作为正式轮")
+            self.assertEqual(
+                sorted(
+                    p.point.power_dbm for p in after.points
+                    if p.point.scan_round == formal[1.0].scan_round
+                ),
+                list(powers),
+            )
+            # 旧截断轮保持只读可查看。
+            old_round = next(r for r in after.rounds if r.scan_round == 1)
+            self.assertIs(old_round.status, ScanRoundStatus.COMPLETED)
+            self.assertEqual(
+                sorted(
+                    p.point.power_dbm for p in after.points
+                    if p.point.scan_round == 1
+                ),
+                list(powers[:3]),
+            )
+            self.assertIs(
+                store.read_summary(sid).delivery_status,
+                TaskDeliveryStatus.PENDING_PUBLISH,
+            )
+
+    def test_publish_only_completed_task_does_zero_sampling(self):
+        powers = (-20.0, -15.0, -10.0, -5.0)
+        inputs = _make_inputs(frequencies=(1.0, 2.0), powers=powers)
+        sid = build_stage_task_id(RUN_ID, "amplifier")
+        with tempfile.TemporaryDirectory() as tmp:
+            grid = _planned_grid(sid, inputs)
+            store, sid = _make_store(tmp, grid)
+            _commit_freq(store, sid, scan_round=1, frequency=1.0, powers=powers, closed=True)
+            _commit_freq(store, sid, scan_round=2, frequency=2.0, powers=powers, closed=True)
+
+            # 全频点已闭合且仍 MEASURING：仅完成迁移，零采点。
+            inst1 = _Instrument()
+            svc1 = _service(inputs, inst1, store, sid, grid)
+            self.assertIs(svc1._plan_resume().mode, "finalize_existing")
+            result1 = svc1.run()
+            self.assertTrue(result1.get("complete"))
+            self.assertEqual(inst1.rf_on_calls, 0, "仅发布路径不得开启 RF")
+            self.assertEqual(inst1.power_on_calls, 0, "仅发布路径不得上电")
+            self.assertEqual(inst1.power_history, [], "仅发布路径不得下发任何 set_power")
+            self.assertEqual(inst1.measured_points, [], "仅发布路径必须零采点")
+            self.assertEqual(set(result1["results"]), {"1.0", "2.0"})
+            self.assertIs(
+                store.read_summary(sid).delivery_status, TaskDeliveryStatus.PENDING_PUBLISH
+            )
+
+            # 已 PENDING_PUBLISH 的重复恢复同样零采点且不重复发布。
+            inst2 = _Instrument()
+            svc2 = _service(inputs, inst2, store, sid, grid)
+            self.assertIs(svc2._plan_resume().mode, "complete_existing")
+            result2 = svc2.run()
+            self.assertEqual(inst2.rf_on_calls, 0)
+            self.assertEqual(inst2.measured_points, [])
+            self.assertEqual(set(result2["results"]), {"1.0", "2.0"})
+            self.assertEqual(
+                set(store.read_formal_result_rounds(sid)),
+                {1.0, 2.0},
+                "仅发布保留原正式轮次选择",
+            )
+            self.assertEqual(len(store.load_task(sid).rounds), 2, "仅发布不新增扫描轮次")
+            self.assertIs(
+                store.read_summary(sid).delivery_status, TaskDeliveryStatus.PENDING_PUBLISH
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

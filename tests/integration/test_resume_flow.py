@@ -12308,6 +12308,1244 @@ class A1MockPersistentResumeAcceptanceTests(unittest.TestCase):
         )
 
 
+class _E1EvidenceRecorder:
+    """E1 实际页面验收原始证据：SQLite 一致快照/哈希、manifest、端口顺序与发布记录。
+
+    目录在每次测试运行时于 ``artifacts/pg05/E1`` 下用唯一随机名新建；测试失败时
+    已写入的快照/事件仍保留，并由清理回调写出 ``summary.json``。
+    """
+
+    _SAFE_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
+
+    def __init__(self, test: unittest.TestCase) -> None:
+        from tools.evidence_paths import check_output
+
+        self.test = test
+        base = check_output(ROOT / "artifacts" / "pg05" / "E1")
+        base.mkdir(parents=True, exist_ok=True)
+        run_token = os.environ.get("AUTO_TEST_RUN_ID") or "manual"
+        safe_run = "".join(
+            ch if ch.isalnum() or ch in "._-" else "_" for ch in run_token
+        )[:48] or "manual"
+        safe_test = "".join(
+            ch if ch.isalnum() or ch in "._-" else "_" for ch in test.id()
+        )[:48] or "test"
+        self.root = Path(
+            tempfile.mkdtemp(
+                prefix=f"e1-{safe_run}-{safe_test}-", dir=str(base)
+            )
+        )
+        self._lock = threading.Lock()
+        self._port_seq = 0
+        self._events_count = 0
+        self._completed = False
+        self._finalized = False
+        self._metadata = {
+            "schema_version": "e1-page-evidence/1",
+            "test": test.id(),
+            "runner_run_id": run_token,
+            "python": sys.version,
+            "executable": sys.executable,
+            "cwd": str(Path.cwd()),
+            "pid": os.getpid(),
+            "started_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        self._write_json("metadata.json", self._metadata)
+        print(
+            f"[E1 evidence] test={test.id()} run={run_token} dir={self.root}",
+            flush=True,
+        )
+
+    def _write_json(self, name: str, payload: Any) -> Path:
+        target = self.root / name
+        temporary = target.with_suffix(target.suffix + ".tmp")
+        temporary.write_text(
+            json.dumps(
+                _c2_json_value(payload),
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+                default=str,
+            ),
+            encoding="utf-8",
+        )
+        os.replace(temporary, target)
+        return target
+
+    def record(self, event: str, **payload: Any) -> None:
+        with self._lock:
+            self._events_count += 1
+            entry = {
+                "seq": self._events_count,
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "test": self.test.id(),
+                "event": event,
+                **payload,
+            }
+            target = self.root / "events.jsonl"
+            with target.open("a", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        _c2_json_value(entry),
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        default=str,
+                    )
+                    + "\n"
+                )
+
+    def port_event(self, event: str, **payload: Any) -> None:
+        """从 Mock 端口回调线程按实际顺序追加端口事件。"""
+        with self._lock:
+            self._port_seq += 1
+            entry = {
+                "seq": self._port_seq,
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "test": self.test.id(),
+                "event": event,
+                **payload,
+            }
+            target = self.root / "port_events.jsonl"
+            with target.open("a", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        _c2_json_value(entry),
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        default=str,
+                    )
+                    + "\n"
+                )
+
+    def snapshot(
+        self,
+        label: str,
+        *,
+        repo: Any = None,
+        run_id: str | None = None,
+        sids: tuple[str, ...] = (),
+        roots: Mapping[str, Path] | None = None,
+    ) -> dict[str, Any]:
+        """用 sqlite backup 生成一致快照，并保留源文件/备份/ manifest 的 SHA256。"""
+        if not self._SAFE_LABEL.fullmatch(label):
+            raise ValueError(f"非法 E1 证据快照标签: {label!r}")
+        directory = self.root / "snapshots" / label
+        directory.mkdir(parents=True, exist_ok=False)
+        payload: dict[str, Any] = {
+            "label": label,
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "run_id": run_id,
+            "sids": list(sids),
+        }
+        if repo is not None and run_id is not None:
+            layout = repo.layout(run_id)
+            db_path = Path(layout.resume_store_path)
+            source_files = {
+                name: _a1_file_hashes(Path(f"{db_path}{suffix}"))
+                for suffix, name in (("", "main"), ("-wal", "wal"), ("-shm", "shm"))
+            }
+            backup_path = directory / "resume.sqlite3"
+            if db_path.is_file():
+                from contextlib import closing
+
+                uri = db_path.resolve().as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True)) as source:
+                    with closing(sqlite3.connect(backup_path)) as target:
+                        source.backup(target)
+                backup_hashes = _a1_file_hashes(backup_path)
+            else:
+                backup_hashes = None
+            payload["db"] = {
+                "path": str(db_path),
+                "source_files": source_files,
+                "backup_path": str(backup_path),
+                "backup": backup_hashes,
+            }
+            if backup_path.is_file():
+                payload["db"]["backup_sha256"] = _sha256_file(backup_path)
+            manifest_path = Path(layout.manifest_path)
+            manifest = _a1_manifest_snapshot(repo, run_id)
+            manifest_copy = directory / "manifest.json"
+            if manifest_path.is_file():
+                shutil.copy2(manifest_path, manifest_copy)
+            payload["manifest"] = {
+                **manifest,
+                "copy_path": str(manifest_copy) if manifest_copy.is_file() else None,
+                "copy_sha256": (
+                    _sha256_file(manifest_copy) if manifest_copy.is_file() else None
+                ),
+            }
+        if roots:
+            for name, root in roots.items():
+                if not self._SAFE_LABEL.fullmatch(str(name)):
+                    raise ValueError(f"非法 E1 证据根名称: {name!r}")
+                root_path = Path(root)
+                tree = _a1_tree_snapshot(root_path, include_content=False)
+                tree_copy = directory / f"{name}_tree.json"
+                self._write_json(
+                    str(tree_copy.relative_to(self.root)), tree
+                )
+                payload.setdefault("roots", {})[str(name)] = {
+                    "path": str(root_path),
+                    "tree_path": str(tree_copy),
+                    "entries": len(tree),
+                }
+        snapshot_path = self._write_json(
+            str((directory / "snapshot.json").relative_to(self.root)), payload
+        )
+        self.record(
+            "snapshot",
+            label=label,
+            snapshot_path=str(snapshot_path),
+            db_backup=(
+                str(directory / "resume.sqlite3")
+                if (directory / "resume.sqlite3").is_file()
+                else None
+            ),
+            manifest_copy=(
+                str(directory / "manifest.json")
+                if (directory / "manifest.json").is_file()
+                else None
+            ),
+        )
+        return payload
+
+    def publish_evidence(
+        self,
+        label: str,
+        *,
+        intents: Any,
+        result_files: Any,
+        artifacts: Any,
+        manifest_stage: Any,
+    ) -> None:
+        def describe(path: Any) -> dict[str, Any]:
+            candidate = Path(path)
+            return {
+                "path": str(candidate),
+                "relative": candidate.name,
+                "file": _a1_file_hashes(candidate),
+            }
+
+        self.record(
+            "publish",
+            label=label,
+            intents=_c2_json_value(intents),
+            result_files=[describe(path) for path in result_files],
+            artifacts=[describe(path) for path in artifacts],
+            manifest_stage=_c2_json_value(manifest_stage),
+        )
+
+    def mark_complete(self) -> None:
+        self._completed = True
+
+    def finalize(self) -> None:
+        if self._finalized:
+            return
+        self._finalized = True
+        self._write_json(
+            "summary.json",
+            {
+                "schema_version": "e1-page-evidence/1",
+                "test": self.test.id(),
+                "runner_run_id": self._metadata["runner_run_id"],
+                "evidence_dir": str(self.root),
+                "status": "completed" if self._completed else "incomplete_or_failed",
+                "event_count": self._events_count,
+                "port_event_count": self._port_seq,
+                "finished_utc": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+
+
+class E1MockCableLossActualPageAcceptanceTests(unittest.TestCase):
+    """E1：项目 Mock 线损阶段两条实际页面路径与反例（隔离持久根、真实测量页）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self._windows: list[dict[str, Any]] = []
+        self._windows_cleanup_registered = False
+        self._evidence = _E1EvidenceRecorder(self)
+        self.addCleanup(self._evidence.finalize)
+
+    def _dispose_window(self, entry: dict[str, Any]) -> None:
+        engine = entry.get("engine")
+        if engine is None:
+            return
+        window = entry.get("window")
+        wizard = entry.get("wizard")
+        entry["engine"] = None
+        entry["window"] = None
+        entry["wizard"] = None
+        try:
+            if wizard is not None:
+                wizard.workspace.release_sessions()
+        finally:
+            if window is not None and not engine.is_destroyed:
+                from tests.support.qt_cleanup import destroy_qml_window
+
+                destroy_qml_window(window, engine, close=False)
+
+    def _dispose_all_windows(self) -> None:
+        for entry in reversed(self._windows):
+            self._dispose_window(entry)
+        self._windows.clear()
+
+    def _prepare_root(self) -> Any:
+        from infrastructure.filesystem.paths import PathService
+        from tests.support.gui_contract_doubles import fully_valid_gui_config
+
+        tmp = _temporary_dir(self)
+        paths = PathService(tmp)
+        shutil.copy2(ROOT / "config.mock.json", paths.project_root)
+        paths.config_file.write_text(
+            json.dumps(fully_valid_gui_config()), encoding="utf-8"
+        )
+        return paths
+
+    def _new_window(self, paths: Any) -> dict[str, Any]:
+        from presentation.qt.quick.configuration_window import build_configuration_window
+
+        engine, window, wizard = build_configuration_window(
+            paths=paths, scanner_factory=lambda: None
+        )
+        entry = {"engine": engine, "window": window, "wizard": wizard}
+        self._windows.append(entry)
+        if not self._windows_cleanup_registered:
+            self._windows_cleanup_registered = True
+            self.addCleanup(self._dispose_all_windows)
+        window.show()
+        self.app.processEvents()
+        return entry
+
+    def _wait_visible_control(self, window: Any, name: str, timeout: float = 5.0) -> Any:
+        from tests.support.quick_controls import quick_control
+
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                item = quick_control(window, name)
+            except AssertionError:
+                item = None
+            if (
+                item is not None
+                and item.isVisible()
+                and item.width() > 0
+                and item.height() > 0
+            ):
+                return item
+            if time.monotonic() >= deadline:
+                self.fail(f"控件未就绪：{name}")
+            self.app.processEvents()
+            time.sleep(0.01)
+
+    def _click(self, window: Any, name: str) -> None:
+        from tests.support.quick_controls import click_quick_control
+
+        self._wait_visible_control(window, name)
+        click_quick_control(window, name)
+        self.app.processEvents()
+
+    def _wait_page(self, wizard: Any, page: str, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        while wizard.page != page:
+            if time.monotonic() >= deadline:
+                self.fail(f"页面未切到 {page}：当前 {wizard.page}（{wizard.message}）")
+            self.app.processEvents()
+            time.sleep(0.01)
+
+    def _wait_wiring(self, wizard: Any, title: str, timeout: float = 10.0) -> Any:
+        wiring = wizard.workspace.wiring
+        deadline = time.monotonic() + timeout
+        while not (wiring.dialogOpen and title in wiring.title and wiring._ready):
+            if time.monotonic() >= deadline:
+                self.fail(f"接线确认未就绪：{wiring.dialogOpen} {wiring.title}")
+            self.app.processEvents()
+            time.sleep(0.01)
+        return wiring
+
+    def _cable_loss_results_dir(self, entry: dict[str, Any]) -> Any:
+        return entry["wizard"].coordinator.paths.simulation_resume_paths.cable_loss_results_dir
+
+    def _enter_mock_measurement(self, entry: dict[str, Any], paths: Any) -> Any:
+        from infrastructure.filesystem.paths import MockDataPathService
+
+        wizard = entry["wizard"]
+        window = entry["window"]
+        wizard.coordinator._mock_paths = MockDataPathService(ROOT)
+        self._click(window, "welcomeLoadSnapshot")
+        entries = wizard.snapshots.entries
+        index = next(
+            i for i, item in enumerate(entries) if item["name"] == "Mock"
+        )
+        self._click(window, f"snapshotRow{index}")
+        self._click(window, "snapshotLoad")
+        self._wait_page(wizard, "test")
+        wizard.test.request("finalize")
+        self._wait_page(wizard, "cable_loss")
+        run = wizard.coordinator.prepared_run
+        self.assertIsNotNone(run)
+        self.assertTrue(
+            Path(run.run_directory).is_relative_to(
+                paths.simulation_resume_runs_root
+            ),
+            run.run_directory,
+        )
+        return run
+
+    def _interrupt_mock_cable_loss(self, entry: dict[str, Any]) -> dict[str, Any]:
+        from app.gui_runtime import open_resume_store
+
+        wizard = entry["wizard"]
+        window = entry["window"]
+        coordinator = wizard.coordinator
+        workspace = wizard.workspace
+        page = workspace.cable_loss_page
+        run = coordinator.prepared_run
+        run_id = run.run_id
+        sid = f"{run_id}:cable_loss"
+        port = coordinator.simulated_run.port
+        self.assertIsNotNone(port)
+        phase1_reads: list[dict[str, Any]] = []
+        original_read = port.measure_power_with_average
+
+        def logged_read() -> Any:
+            index = int(port.cable_index)
+            frequency = getattr(port, "_frequency_ghz", None)
+            value = original_read()
+            self._evidence.port_event(
+                "read",
+                phase="initial_stop",
+                index=index,
+                frequency_ghz=(
+                    float(frequency) if frequency is not None else None
+                ),
+                value=float(value),
+            )
+            phase1_reads.append(
+                {
+                    "index": index,
+                    "frequency_ghz": (
+                        float(frequency) if frequency is not None else None
+                    ),
+                    "value": float(value),
+                }
+            )
+            return value
+
+        port.measure_power_with_average = logged_read
+        blocked = threading.Event()
+        release = threading.Event()
+        sleep_calls = {"n": 0}
+
+        def gated_sleep(_seconds: float) -> None:
+            sleep_calls["n"] += 1
+            if sleep_calls["n"] == 3:
+                blocked.set()
+                if not release.wait(15):
+                    raise RuntimeError("测试未释放第 3 个点等待阻塞")
+
+        try:
+            with patch(
+                "presentation.qt.measurement_worker_factories.simulation_sleep_fn",
+                return_value=gated_sleep,
+            ):
+                self._click(window, "startCableLoss")
+                self._wait_wiring(wizard, "路径 1")
+                self._click(window, "acceptWiring")
+                self.assertTrue(blocked.wait(5), "线损 worker 未执行到第 3 个点")
+                self._click(window, "stopCableLoss")
+                release.set()
+                _wait_for_controller_idle(self.app, coordinator.controller, page=page)
+        finally:
+            release.set()
+
+        self.assertEqual(coordinator.controller.state.status.value, "cancelled")
+        self.assertTrue(page.resumeLoaded)
+        self.assertEqual(page.controls.startText, "继续测量")
+        detail = page.resumeDetail or {}
+        self.assertEqual(detail.get("stageTaskId"), sid)
+        self.assertEqual(detail.get("committedValidPoints"), 2)
+        self.assertEqual(detail.get("currentFrequencyGhz"), 1.2)
+        self.assertIn("1.2 GHz", str(detail.get("nextPositionText", "")))
+        settlement = coordinator.last_terminal_settlement()
+        self.assertIsNotNone(settlement)
+        self.assertEqual(settlement.gaps(), ())
+        self.assertTrue(settlement.thread_exited)
+        self.assertTrue(settlement.port_released)
+        self.assertEqual(settlement.fact.mode, "mock")
+        self.assertEqual(settlement.fact.outcome, "stopped")
+        self.assertTrue(settlement.fact.output_closed)
+        self.assertTrue(settlement.fact.attempt_end_confirmed)
+        self.assertTrue(settlement.fact.cleanup_succeeded)
+        store = open_resume_store(
+            run.run_repository, run_id, read_only=True, create_schema=False
+        )
+        progress = store.read_progress(sid)
+        self.assertEqual(progress.committed_valid_points, 2)
+        self.assertEqual(
+            tuple(progress.markers.completed_path_frequencies),
+            (("path1", 1.0), ("path1", 1.1)),
+        )
+        attempts = store.load_task(sid).attempts
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0].outcome.value, "stopped")
+        self.assertEqual(attempts[0].interruption.kind.value, "manual_stop")
+        self.assertFalse(
+            list(self._cable_loss_results_dir(entry).glob("*.json")),
+            "中断后不得提前生成正式结果",
+        )
+        return {
+            "run": run,
+            "run_id": run_id,
+            "sid": sid,
+            "phase1_reads": phase1_reads,
+            "settlement": settlement,
+        }
+
+    @staticmethod
+    def _complete_mock_baseline(factories: Any, assembly: Any) -> tuple[list[dict[str, Any]], Any]:
+        from app.gui_runtime import create_cable_loss_measurement, open_resume_store
+        from application.dto.measurement_results import MeasurementType
+        from presentation.qt.simulated_run import SimulatedRunContext
+
+        context = SimulatedRunContext.from_assembly(
+            assembly, port_factory=factories.simulation_port
+        )
+        context.port.activate(MeasurementType.CABLE_LOSS)
+        reads: list[dict[str, Any]] = []
+        original_read = context.port.measure_power_with_average
+
+        def logged_read() -> Any:
+            index = int(context.port.cable_index)
+            frequency = getattr(context.port, "_frequency_ghz", None)
+            value = original_read()
+            reads.append(
+                {
+                    "index": index,
+                    "frequency_ghz": (
+                        float(frequency) if frequency is not None else None
+                    ),
+                    "value": float(value),
+                }
+            )
+            return value
+
+        context.port.measure_power_with_average = logged_read
+        use_case = create_cable_loss_measurement(
+            prepared_run=assembly.prepared_run,
+            enable_resume_archive=True,
+            paths=assembly.paths,
+            measurement_port=context.port,
+            sleep_fn=lambda _seconds: None,
+        )
+        use_case.measure_all_frequencies()
+        result = use_case.continue_to_step2(confirmed_path="path2")
+        run_id = assembly.prepared_run.run_id
+        sid = f"{run_id}:cable_loss"
+        store = open_resume_store(
+            assembly.run_repository, run_id, read_only=True, create_schema=False
+        )
+        return reads, result, store, sid
+
+    @staticmethod
+    def _point_set(store: Any, sid: str) -> tuple[tuple[str, float, float, float], ...]:
+        detail = store.load_task(sid)
+        rows = []
+        for item in detail.points:
+            if item.point.kind != "target" or not item.is_counted_valid_point:
+                continue
+            rows.append(
+                (
+                    item.point.path,
+                    round(float(item.point.frequency_ghz), 6),
+                    round(float(item.values["loss_db"]), 6),
+                    round(float(item.values["raw_dbm"]), 6),
+                )
+            )
+        return tuple(sorted(rows))
+
+    def _click_checkboxes(self, window: Any, names: tuple[tuple[str, str], ...]) -> None:
+        for obj_name, field in names:
+            checkbox = self._wait_visible_control(window, obj_name)
+            if not bool(checkbox.property("checked")):
+                checkbox.click()
+            self.assertTrue(
+                bool(checkbox.property("checked")), f"{field} 点击后必须勾选"
+            )
+        self.app.processEvents()
+
+    def _wait_until(self, predicate: Any, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        while not predicate():
+            if time.monotonic() >= deadline:
+                self.fail("等待条件超时")
+            self.app.processEvents()
+            time.sleep(0.01)
+
+    def test_e1_mock_cable_loss_actual_page_path1_restart_load_data_zero_actions_confirmations_and_baseline(
+        self,
+    ):
+        from app.gui_runtime import open_resume_store
+        from infrastructure.filesystem.paths import PathService
+        from instrument.simulation_port import SimulationRunPort
+        from tests.support.quick_controls import quick_control
+
+        baseline_paths = PathService(_temporary_dir(self) / "baseline")
+        baseline_factories, baseline_assembly = _a1_mock_assembly(baseline_paths)
+        baseline_reads, baseline_result, baseline_store, baseline_sid = (
+            self._complete_mock_baseline(baseline_factories, baseline_assembly)
+        )
+        baseline_points = self._point_set(baseline_store, baseline_sid)
+        self.assertEqual(len(baseline_reads), 22)
+        self.assertEqual([item["index"] for item in baseline_reads], list(range(22)))
+        self.assertEqual(len(baseline_points), 22)
+        self._evidence.snapshot(
+            "baseline_completed",
+            repo=baseline_assembly.run_repository,
+            run_id=baseline_sid.split(":", 1)[0],
+            sids=(baseline_sid,),
+            roots={
+                "run": baseline_assembly.prepared_run.run_directory,
+                "stage_results": baseline_paths.simulation_resume_paths.cable_loss_results_dir,
+            },
+        )
+        self._evidence.record(
+            "baseline",
+            reads=baseline_reads,
+            points=baseline_points,
+            measurement_id=baseline_result.measurement_id,
+        )
+
+        paths = self._prepare_root()
+        with patch(
+            "app.gui_runtime.connect_instruments",
+            side_effect=AssertionError("Mock 页面路径禁止 connect_instruments"),
+        ) as connect_spy, patch(
+            "app.gui_runtime.create_measurement_port",
+            side_effect=AssertionError("Mock 页面路径禁止 create_measurement_port"),
+        ) as port_spy:
+            entry1 = self._new_window(paths)
+            run1 = self._enter_mock_measurement(entry1, paths)
+            phase1 = self._interrupt_mock_cable_loss(entry1)
+            run_id, sid = phase1["run_id"], phase1["sid"]
+            self.assertEqual(phase1["phase1_reads"], baseline_reads[:2])
+            self._evidence.snapshot(
+                "before_restart",
+                repo=run1.run_repository,
+                run_id=run_id,
+                sids=(sid,),
+                roots={
+                    "run": run1.run_directory,
+                    "stage_results": paths.simulation_resume_paths.cable_loss_results_dir,
+                },
+            )
+            self._dispose_window(entry1)
+
+            # 重启等价：销毁旧窗口后仅凭同一隔离持久根新建窗口与 Mock 运行。
+            entry2 = self._new_window(paths)
+            run2 = self._enter_mock_measurement(entry2, paths)
+            self.assertNotEqual(run2.run_id, run_id)
+            wizard2 = entry2["wizard"]
+            window2 = entry2["window"]
+            coordinator2 = wizard2.coordinator
+            workspace2 = wizard2.workspace
+            page2 = workspace2.cable_loss_page
+            self.assertFalse(page2.resumeLoaded)
+            self.assertEqual(page2.controls.startText, "开始测试")
+
+            resumed_reads: list[dict[str, Any]] = []
+            activate_calls: list[Any] = []
+            original_read = SimulationRunPort.measure_power_with_average
+            original_activate = SimulationRunPort.activate
+
+            def logged_read(port_self: Any) -> Any:
+                index = int(port_self.cable_index)
+                frequency = getattr(port_self, "_frequency_ghz", None)
+                value = original_read(port_self)
+                self._evidence.port_event(
+                    "read",
+                    phase="resume",
+                    index=index,
+                    frequency_ghz=(
+                        float(frequency) if frequency is not None else None
+                    ),
+                    value=float(value),
+                )
+                resumed_reads.append(
+                    {
+                        "index": index,
+                        "frequency_ghz": (
+                            float(frequency) if frequency is not None else None
+                        ),
+                        "value": float(value),
+                    }
+                )
+                return value
+
+            def logged_activate(port_self: Any, *args: Any, **kwargs: Any) -> Any:
+                self._evidence.port_event("activate", phase="resume")
+                activate_calls.append((args, kwargs))
+                return original_activate(port_self, *args, **kwargs)
+
+            with patch.object(
+                SimulationRunPort, "measure_power_with_average", logged_read
+            ), patch.object(SimulationRunPort, "activate", logged_activate):
+                # 原「加载数据」入口：取消选择不加载、不采点。
+                self._click(window2, "loadCableLoss")
+                self.app.processEvents()
+                self.assertTrue(workspace2.picker.selectorOpen)
+                self.assertEqual(workspace2.picker.selectorTitle, "加载数据 · 线损测量")
+                self.assertIn(
+                    sid,
+                    [row["stageTaskId"] for row in workspace2.picker.selectorUnfinished],
+                )
+                workspace2.picker.closeSelector()
+                self.app.processEvents()
+                self.assertFalse(workspace2.picker.selectorOpen)
+                self.assertFalse(page2.resumeLoaded)
+                self.assertEqual(page2.controls.startText, "开始测试")
+                self.assertEqual(resumed_reads, [])
+                self.assertEqual(activate_calls, [])
+
+                # 从原「加载数据」选中目标任务，恢复页面与进度，点击主按钮前零测量动作。
+                self._click(window2, "loadCableLoss")
+                self.app.processEvents()
+                self.assertTrue(workspace2.picker.selectorOpen)
+                self.assertIn(
+                    sid,
+                    [row["stageTaskId"] for row in workspace2.picker.selectorUnfinished],
+                )
+                workspace2.picker.selectUnfinished(sid)
+                self._wait_until(lambda: bool(page2.resumeLoaded))
+                self.assertEqual(page2.controls.startText, "继续测量")
+                detail = page2.resumeDetail or {}
+                self.assertEqual(detail.get("stageTaskId"), sid)
+                self.assertEqual(detail.get("committedValidPoints"), 2)
+                self.assertEqual(detail.get("currentFrequencyGhz"), 1.2)
+                self.assertIn("1.2 GHz", str(detail.get("nextPositionText", "")))
+                self.assertEqual(
+                    workspace2.resume_session_obj.view_model.projection.stage_task_id,
+                    sid,
+                )
+                self.assertEqual(resumed_reads, [], "点击主按钮前不得发生任何读数")
+                self.assertEqual(activate_calls, [], "点击主按钮前不得激活端口")
+                before_store = open_resume_store(
+                    run1.run_repository, run_id, read_only=True, create_schema=False
+                )
+                self.assertEqual(
+                    before_store.read_summary(sid).progress.committed_valid_points, 2
+                )
+                self.assertEqual(len(before_store.load_task(sid).attempts), 1)
+                self._evidence.snapshot(
+                    "after_load_before_click",
+                    repo=run1.run_repository,
+                    run_id=run_id,
+                    sids=(sid,),
+                    roots={
+                        "run": run1.run_directory,
+                        "stage_results": paths.simulation_resume_paths.cable_loss_results_dir,
+                    },
+                )
+                self._evidence.record(
+                    "page_loaded",
+                    stage_task_id=sid,
+                    committed_valid_points=2,
+                    next_frequency_ghz=1.2,
+                    resumed_reads=list(resumed_reads),
+                    activate_calls=len(activate_calls),
+                )
+
+                gate = workspace2.resume_session_obj.view_model._safety_gate
+                self.assertTrue(getattr(gate, "_mock_mode", False))
+                gate_requests: list[Any] = []
+                original_explicit = type(gate).explicit_continue
+
+                def spy_explicit(self_gate: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+                    gate_requests.append(request)
+                    return original_explicit(self_gate, request, *args, **kwargs)
+
+                with patch.object(type(gate), "explicit_continue", spy_explicit):
+                    # 未勾选任何确认：一次请求、全 False、零读数、保留原进度与存档。
+                    self._click(window2, "startCableLoss")
+                    _wait_for_controller_idle(
+                        self.app, coordinator2.controller, page=page2
+                    )
+                    self.assertEqual(len(gate_requests), 1)
+                    req = gate_requests[-1]
+                    self.assertEqual(req.stage_task_id, sid)
+                    self.assertTrue(req.explicit_user_continue)
+                    for field in (
+                        "instrument_connection_verified",
+                        "wiring_confirmed",
+                        "power_confirmed",
+                        "configuration_confirmed",
+                        "calibration_confirmed",
+                        "communication_recovered",
+                        "protection_cause_cleared",
+                        "device_actual_safety_confirmed",
+                        "dut_confirmed",
+                        "original_data_applicable",
+                        "path2_confirmed",
+                    ):
+                        self.assertFalse(getattr(req, field), field)
+                    self.assertEqual(resumed_reads, [])
+                    self.assertEqual(activate_calls, [])
+                    self.assertIn(
+                        "safety_check_failed",
+                        workspace2.resume_session_obj.view_model.last_error,
+                    )
+                    self.assertEqual(
+                        before_store.read_summary(sid).progress.committed_valid_points,
+                        2,
+                    )
+                    self.assertEqual(len(before_store.load_task(sid).attempts), 1)
+                    self.assertTrue(page2.resumeLoaded)
+                    self._evidence.snapshot(
+                        "after_unconfirmed_refusal",
+                        repo=run1.run_repository,
+                        run_id=run_id,
+                        sids=(sid,),
+                        roots={
+                            "run": run1.run_directory,
+                            "stage_results": paths.simulation_resume_paths.cable_loss_results_dir,
+                        },
+                    )
+                    self._evidence.record(
+                        "confirmation_refusal",
+                        phase="unconfirmed",
+                        gate_request=_c2_json_value(req),
+                        gate_request_count=1,
+                        last_error=workspace2.resume_session_obj.view_model.last_error,
+                        resumed_reads=list(resumed_reads),
+                        activate_calls=len(activate_calls),
+                        committed_valid_points=before_store.read_summary(
+                            sid
+                        ).progress.committed_valid_points,
+                        attempt_count=len(before_store.load_task(sid).attempts),
+                    )
+
+                    # 部分确认（缺路径 2）：一次请求且 path2_confirmed=False；只补完路径 1、零路径 2 读数。
+                    gate_requests.clear()
+                    self._click_checkboxes(window2, _QML_MEASUREMENT_BOX_NAMES[:-1])
+                    self.assertFalse(
+                        bool(
+                            quick_control(
+                                window2, "resumeConfirm_path2_confirmed"
+                            ).property("checked")
+                        )
+                    )
+                    self._click(window2, "startCableLoss")
+                    _wait_for_controller_idle(
+                        self.app, coordinator2.controller, page=page2
+                    )
+                    self.assertEqual(len(gate_requests), 1)
+                    req = gate_requests[-1]
+                    self.assertFalse(req.path2_confirmed)
+                    self.assertTrue(req.dut_confirmed and req.original_data_applicable)
+                    self.assertEqual(
+                        [item["index"] for item in resumed_reads],
+                        list(range(2, 11)),
+                    )
+                    self.assertEqual(resumed_reads, baseline_reads[2:11])
+                    self.assertEqual(
+                        before_store.read_summary(sid).progress.committed_valid_points,
+                        11,
+                    )
+                    self.assertEqual(
+                        before_store.read_summary(sid).progress.markers.completed_paths,
+                        ("path1",),
+                    )
+                    self.assertEqual(
+                        (page2.resumeDetail or {}).get("committedValidPoints"), 11
+                    )
+                    self.assertTrue(page2.resumeLoaded)
+                    self.assertFalse(
+                        list(self._cable_loss_results_dir(entry2).glob("*.json")),
+                        "路径 2 未确认时不得生成正式结果",
+                    )
+                    for obj_name, field in _QML_MEASUREMENT_BOX_NAMES:
+                        self.assertFalse(
+                            bool(
+                                quick_control(window2, obj_name).property("checked")
+                            ),
+                            f"本次尝试消费确认后 {field} 必须复位 False",
+                        )
+                    self._evidence.snapshot(
+                        "after_partial_path1",
+                        repo=run1.run_repository,
+                        run_id=run_id,
+                        sids=(sid,),
+                        roots={
+                            "run": run1.run_directory,
+                            "stage_results": paths.simulation_resume_paths.cable_loss_results_dir,
+                        },
+                    )
+                    self._evidence.record(
+                        "confirmation_partial",
+                        phase="path2_unconfirmed",
+                        gate_request=_c2_json_value(req),
+                        gate_request_count=1,
+                        resumed_read_indices=[item["index"] for item in resumed_reads],
+                        committed_valid_points=before_store.read_summary(
+                            sid
+                        ).progress.committed_valid_points,
+                        completed_paths=list(
+                            before_store.read_summary(sid).progress.markers.completed_paths
+                        ),
+                    )
+
+                    # 全部确认：一次请求且 path2_confirmed=True；从路径 2 首点续完并唯一交付。
+                    gate_requests.clear()
+                    self._click_checkboxes(window2, _QML_MEASUREMENT_BOX_NAMES)
+                    self._click(window2, "startCableLoss")
+                    _wait_for_controller_idle(
+                        self.app, coordinator2.controller, page=page2
+                    )
+                    self.assertEqual(len(gate_requests), 1)
+                    req = gate_requests[-1]
+                    self.assertTrue(
+                        req.path2_confirmed
+                        and req.dut_confirmed
+                        and req.original_data_applicable
+                    )
+                    self.assertEqual(
+                        [item["index"] for item in resumed_reads],
+                        list(range(2, 22)),
+                    )
+                    self.assertEqual(resumed_reads, baseline_reads[2:])
+                    self.assertEqual(resumed_reads[0]["index"], 2)
+                    self.assertEqual(resumed_reads[0]["frequency_ghz"], 1.2)
+                    self._evidence.record(
+                        "confirmation_all",
+                        phase="path2_confirmed",
+                        gate_request=_c2_json_value(req),
+                        gate_request_count=1,
+                        resumed_read_indices=[item["index"] for item in resumed_reads],
+                    )
+
+            outcome = workspace2.resume_session_obj.view_model._last_safety_outcome
+            self.assertIsNotNone(outcome)
+            self.assertTrue(outcome.report.passed)
+            self.assertTrue(outcome.measurement_started)
+            self.assertTrue(outcome.measurement_completed)
+            final_result = outcome.measurement_result
+            self.assertEqual(final_result.status.value, "completed")
+            self.assertEqual(final_result.points, baseline_result.points)
+            self.assertEqual(
+                final_result.cable_losses(), baseline_result.cable_losses()
+            )
+            final_store = open_resume_store(
+                run1.run_repository, run_id, read_only=True, create_schema=False
+            )
+            self.assertEqual(self._point_set(final_store, sid), baseline_points)
+            summary = final_store.read_summary(sid)
+            self.assertEqual(summary.delivery_status.value, "DELIVERED")
+            self.assertEqual(summary.progress.committed_valid_points, 22)
+            self.assertEqual(len(tuple(final_store.read_publish_intents(sid))), 1)
+            stage_files = sorted(
+                paths.simulation_resume_paths.cable_loss_results_dir.glob("*.json")
+            )
+            self.assertEqual(len(stage_files), 1, "正式结果唯一且只发布一次")
+            manifest = run1.run_repository.load_manifest(run1.run_id)
+            self.assertEqual(manifest.stages["cable_loss"].status.value, "completed")
+            csv_record, report_record = _assert_completed_csv_report(
+                self, run1.run_repository, run1.run_id, "cable_loss"
+            )
+            self.assertFalse(page2.resumeLoaded, "成功交付后退出续测加载态")
+            self.assertNotEqual(page2.controls.startText, "继续测量")
+            workspace2.resume_session_obj.refresh()
+            self.assertNotIn(
+                sid,
+                {item.stage_task_id for item in workspace2.resume_session_obj.items},
+                "完成后不再列为未完成",
+            )
+            self._evidence.snapshot(
+                "after_delivered",
+                repo=run1.run_repository,
+                run_id=run_id,
+                sids=(sid,),
+                roots={
+                    "run": run1.run_directory,
+                    "stage_results": paths.simulation_resume_paths.cable_loss_results_dir,
+                },
+            )
+            self._evidence.publish_evidence(
+                "cable_loss_delivery",
+                intents=final_store.read_publish_intents(sid),
+                result_files=stage_files,
+                artifacts=[
+                    Path(run1.run_directory) / csv_record.path,
+                    Path(run1.run_directory) / report_record.path,
+                ],
+                manifest_stage=manifest.stages["cable_loss"],
+            )
+        self.assertEqual(connect_spy.call_count, 0)
+        self.assertEqual(port_spy.call_count, 0)
+        self._evidence.mark_complete()
+
+    def test_e1_mock_cable_loss_actual_page_negative_cancel_corrupt_wrong_stage_and_missing_breakpoint(
+        self,
+    ):
+        from app.gui_runtime import open_resume_store
+        from instrument.simulation_port import SimulationRunPort
+
+        paths = self._prepare_root()
+        with patch(
+            "app.gui_runtime.connect_instruments",
+            side_effect=AssertionError("Mock 页面路径禁止 connect_instruments"),
+        ) as connect_spy, patch(
+            "app.gui_runtime.create_measurement_port",
+            side_effect=AssertionError("Mock 页面路径禁止 create_measurement_port"),
+        ) as port_spy:
+            entry1 = self._new_window(paths)
+            self._enter_mock_measurement(entry1, paths)
+            wizard1 = entry1["wizard"]
+            window1 = entry1["window"]
+            workspace1 = wizard1.workspace
+            page1 = workspace1.cable_loss_page
+
+            # 无有效断点 / 错阶段：加载选择器为空，取消或直接调用加载槽均不误启续测。
+            with patch.object(
+                SimulationRunPort,
+                "measure_power_with_average",
+                side_effect=AssertionError("无断点不得读数"),
+            ) as read_spy, patch.object(
+                SimulationRunPort,
+                "activate",
+                side_effect=AssertionError("无断点不得激活端口"),
+            ) as activate_spy:
+                self._click(window1, "loadCableLoss")
+                self.app.processEvents()
+                self.assertTrue(workspace1.picker.selectorOpen)
+                self.assertEqual(workspace1.picker.selectorUnfinished, [])
+                workspace1.picker.closeSelector()
+                self.app.processEvents()
+                self.assertFalse(workspace1.picker.selectorOpen)
+                self.assertFalse(page1.resumeLoaded)
+                self.assertEqual(page1.controls.startText, "开始测试")
+                workspace1.loadUnfinishedTask("20260101T000000Z_deadbeef:cable_loss")
+                self.app.processEvents()
+                self.assertFalse(page1.resumeLoaded)
+                self._click(window1, "loadCableLoss")
+                self.app.processEvents()
+                workspace1.loadUnfinishedTask("20260101T000000Z_deadbeef:amplifier")
+                self.app.processEvents()
+                self.assertFalse(page1.resumeLoaded)
+                workspace1.picker.closeSelector()
+                self.assertEqual(read_spy.call_count, 0)
+                self.assertEqual(activate_spy.call_count, 0)
+            self._evidence.record(
+                "no_breakpoint_wrong_stage_refusal",
+                selector_unfinished=[],
+                page_resume_loaded=False,
+                start_text=page1.controls.startText,
+                fake_sid_loaded=False,
+                wrong_stage_sid_loaded=False,
+                read_calls=read_spy.call_count,
+                activate_calls=activate_spy.call_count,
+            )
+
+            phase1 = self._interrupt_mock_cable_loss(entry1)
+            run1, run_id, sid = phase1["run"], phase1["run_id"], phase1["sid"]
+            self._evidence.snapshot(
+                "before_tamper",
+                repo=run1.run_repository,
+                run_id=run_id,
+                sids=(sid,),
+                roots={
+                    "run": run1.run_directory,
+                    "stage_results": paths.simulation_resume_paths.cable_loss_results_dir,
+                },
+            )
+            self._dispose_window(entry1)
+
+            layout = run1.run_repository.layout(run_id)
+            frozen_path = (
+                Path(run1.run_directory)
+                / "inputs"
+                / "simulation_readings"
+                / "cable_loss.json"
+            )
+            self.assertTrue(frozen_path.is_file())
+            original_frozen = frozen_path.read_bytes()
+            tampered = bytearray(original_frozen)
+            tampered[-1] ^= 0x01
+            frozen_path.write_bytes(bytes(tampered))
+            tampered_copy = self._evidence.root / "frozen_readings_tampered.json"
+            shutil.copy2(frozen_path, tampered_copy)
+            self._evidence.record(
+                "frozen_readings_tampered",
+                frozen_path=str(frozen_path),
+                original_sha256=_sha256_bytes(original_frozen),
+                tampered_sha256=_sha256_bytes(bytes(tampered)),
+                tampered_copy=str(tampered_copy),
+                tampered_copy_sha256=_sha256_file(tampered_copy),
+            )
+            db_path = Path(layout.resume_store_path)
+            files_before = _db_files_bytes(db_path)
+            manifest_before = Path(layout.manifest_path).read_bytes()
+            manifest_hash_before = _a1_file_hashes(Path(layout.manifest_path))
+            self._evidence.record(
+                "refusal_inputs_before",
+                db_files=_a1_bytes_digest_map(files_before),
+                manifest=manifest_hash_before,
+                manifest_document=_a1_manifest_snapshot(run1.run_repository, run_id),
+            )
+
+            entry2 = self._new_window(paths)
+            self._enter_mock_measurement(entry2, paths)
+            wizard2 = entry2["wizard"]
+            window2 = entry2["window"]
+            coordinator2 = wizard2.coordinator
+            workspace2 = wizard2.workspace
+            page2 = workspace2.cable_loss_page
+            resumed_reads: list[Any] = []
+            activate_calls: list[Any] = []
+            original_read = SimulationRunPort.measure_power_with_average
+            original_activate = SimulationRunPort.activate
+
+            def logged_read(port_self: Any) -> Any:
+                index = int(port_self.cable_index)
+                frequency = getattr(port_self, "_frequency_ghz", None)
+                value = original_read(port_self)
+                self._evidence.port_event(
+                    "read",
+                    phase="refused_resume",
+                    index=index,
+                    frequency_ghz=(
+                        float(frequency) if frequency is not None else None
+                    ),
+                    value=float(value),
+                )
+                resumed_reads.append((index, float(value)))
+                return value
+
+            def logged_activate(port_self: Any, *args: Any, **kwargs: Any) -> Any:
+                self._evidence.port_event("activate", phase="refused_resume")
+                activate_calls.append((args, kwargs))
+                return original_activate(port_self, *args, **kwargs)
+
+            with patch.object(
+                SimulationRunPort, "measure_power_with_average", logged_read
+            ), patch.object(SimulationRunPort, "activate", logged_activate):
+                # 有任务时取消选择不加载、零采点。
+                self._click(window2, "loadCableLoss")
+                self.app.processEvents()
+                self.assertIn(
+                    sid,
+                    [row["stageTaskId"] for row in workspace2.picker.selectorUnfinished],
+                )
+                workspace2.picker.closeSelector()
+                self.app.processEvents()
+                self.assertFalse(page2.resumeLoaded)
+                self.assertEqual(page2.controls.startText, "开始测试")
+                self.assertEqual(resumed_reads, [])
+                self.assertEqual(activate_calls, [])
+
+                # 错阶段 / 未列出的无断点目标：拒绝加载、零采点。
+                self._click(window2, "loadCableLoss")
+                self.app.processEvents()
+                workspace2.loadUnfinishedTask(sid.replace(":cable_loss", ":amplifier"))
+                self.app.processEvents()
+                self.assertFalse(page2.resumeLoaded)
+                self._click(window2, "loadCableLoss")
+                self.app.processEvents()
+                workspace2.loadUnfinishedTask("20260101T000000Z_deadbeef:cable_loss")
+                self.app.processEvents()
+                self.assertFalse(page2.resumeLoaded)
+                self.assertEqual(resumed_reads, [])
+                self.assertEqual(activate_calls, [])
+
+                # 选中真实任务：只读恢复页面进度；冻结读数被篡改后安全门拒绝、零端口/零读数/存档不变。
+                self._click(window2, "loadCableLoss")
+                self.app.processEvents()
+                workspace2.picker.selectUnfinished(sid)
+                self._wait_until(lambda: bool(page2.resumeLoaded))
+                self.assertEqual(
+                    (page2.resumeDetail or {}).get("committedValidPoints"), 2
+                )
+                self.assertEqual(resumed_reads, [])
+                self.assertEqual(activate_calls, [])
+                gate = workspace2.resume_session_obj.view_model._safety_gate
+                self.assertTrue(getattr(gate, "_mock_mode", False))
+                gate_requests: list[Any] = []
+                original_explicit = type(gate).explicit_continue
+
+                def spy_explicit(self_gate: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+                    gate_requests.append(request)
+                    return original_explicit(self_gate, request, *args, **kwargs)
+
+                with patch.object(type(gate), "explicit_continue", spy_explicit):
+                    self._click_checkboxes(window2, _QML_MEASUREMENT_BOX_NAMES)
+                    self._click(window2, "startCableLoss")
+                    _wait_for_controller_idle(
+                        self.app, coordinator2.controller, page=page2
+                    )
+                self.assertEqual(len(gate_requests), 1)
+                error_text = (
+                    workspace2.resume_session_obj.view_model.last_error
+                    + " "
+                    + str(page2.resumeLastError)
+                )
+                self.assertTrue(
+                    "simulation_frozen_readings_invalid" in error_text
+                    or "simulation_marker_unverifiable" in error_text,
+                    error_text,
+                )
+                self.assertEqual(resumed_reads, [])
+                self.assertEqual(activate_calls, [])
+                self.assertEqual(_db_files_bytes(db_path), files_before)
+                self.assertEqual(Path(layout.manifest_path).read_bytes(), manifest_before)
+                self.assertFalse(
+                    list(self._cable_loss_results_dir(entry2).glob("*.json")),
+                    "拒绝后不得生成正式结果",
+                )
+                self.assertEqual(
+                    open_resume_store(
+                        run1.run_repository, run_id, read_only=True, create_schema=False
+                    )
+                    .read_summary(sid)
+                    .delivery_status.value,
+                    "MEASURING",
+                )
+                self._evidence.snapshot(
+                    "after_refusal",
+                    repo=run1.run_repository,
+                    run_id=run_id,
+                    sids=(sid,),
+                    roots={
+                        "run": run1.run_directory,
+                        "stage_results": paths.simulation_resume_paths.cable_loss_results_dir,
+                    },
+                )
+                self._evidence.record(
+                    "refusal_after",
+                    gate_request_count=len(gate_requests),
+                    gate_requests=[_c2_json_value(item) for item in gate_requests],
+                    error_text=error_text,
+                    page_last_error=str(page2.resumeLastError),
+                    resumed_reads=list(resumed_reads),
+                    activate_calls=len(activate_calls),
+                    db_files_before=_a1_bytes_digest_map(files_before),
+                    db_files_after=_a1_bytes_digest_map(_db_files_bytes(db_path)),
+                    manifest_hash_before=manifest_hash_before,
+                    manifest_hash_after=_a1_file_hashes(Path(layout.manifest_path)),
+                    stage_result_files=[
+                        str(item)
+                        for item in self._cable_loss_results_dir(entry2).glob("*.json")
+                    ],
+                )
+        self.assertEqual(connect_spy.call_count, 0)
+        self.assertEqual(port_spy.call_count, 0)
+        self._evidence.mark_complete()
+
+
 class S51Blocker1QmlConfirmationFlowTests(unittest.TestCase):
     """阻断 1：真实 QML 复选框勾选与按钮点击 → 单次 S3.2 安全门 → 同一租约检查/启动/恢复；拒绝保留明确原因。"""
 
